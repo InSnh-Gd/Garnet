@@ -41,6 +41,7 @@ if [ "$legacy_only" -eq 0 ]; then
     for gpb in \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" \
         "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
         "$R/Library/GPUBundles/GarnetMediaExtension.appex"; do
         [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
@@ -86,6 +87,8 @@ managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMe
     'Library GarnetMetal'
 managed_bundle "$R/Library/GPUBundles/$VADRIVER_BUNDLE" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" \
     'Library GarnetVADriver'
+managed_bundle "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" "$ZINK_GL_BUNDLE_ID" "$ZINK_GL_EXECUTABLE" \
+    'Library GarnetZinkGLDriver'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -106,6 +109,7 @@ current_paths() {
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" \
         "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
         "$R/Library/GPUBundles/GarnetMediaExtension.appex" \
         "$R/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver" \
@@ -407,7 +411,10 @@ strip_garnet_java_tool_options() {  # $1 raw JAVA_TOOL_OPTIONS -> stdout cleaned
                             -Dorg.lwjgl.opengl.contextAPI=EGL|\
                             -Dorg.lwjgl.egl.libname=/Library/Vulkan/gl/libEGL.1.dylib|\
                             -Dorg.lwjgl.opengl.libname=/Library/Vulkan/gl/libGLzink.dylib|\
-                            -Dorg.lwjgl.glfw.libname=/Library/Vulkan/gl/libglfw.3.dylib)
+                            -Dorg.lwjgl.glfw.libname=/Library/Vulkan/gl/libglfw.3.dylib|\
+                            -Dorg.lwjgl.egl.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/Resources/libEGL.1.dylib|\
+                            -Dorg.lwjgl.opengl.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver|\
+                            -Dorg.lwjgl.glfw.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/Resources/libglfw.3.dylib)
                                 ;;
                             *)
                                 kept="${kept:+$kept }$tok"

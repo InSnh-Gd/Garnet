@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Ultra-thin OSMesaGetProcAddress shim for LWJGL 3 GL.java auto-detection.
- * Routes desktop OpenGL 4.6 lookups to Mesa Zink's eglGetProcAddress, and
- * falls back transparently to Apple OpenGL.framework when GARNET_GL_FALLBACK=1,
- * GLFW_ZINK_EGL=0, or opengl-denylist.json matches the current process.
+/* Ultra-thin OSMesaGetProcAddress shim (also packaged as GarnetZinkGLDriver)
+ * for LWJGL 3 GL.java auto-detection. Routes desktop OpenGL 4.6 lookups to
+ * Mesa Zink's eglGetProcAddress for whitelisted apps (opengl-routing.json v2,
+ * default whitelist mode, with legacy opengl-denylist.json fallback) and falls
+ * back transparently to Apple OpenGL.framework for non-whitelisted apps or
+ * when GARNET_GL_ZINK=0, GARNET_GL_FALLBACK=1, or GLFW_ZINK_EGL=0 is set.
  */
 
 #include "garnet_gl_denylist.h"

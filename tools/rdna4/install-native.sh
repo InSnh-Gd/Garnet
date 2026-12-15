@@ -492,6 +492,8 @@ managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMe
     'existing Library GarnetMetal'
 managed_bundle "$R/Library/GPUBundles/$VADRIVER_BUNDLE" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" \
     'existing Library GarnetVADriver'
+managed_bundle "$R/Library/GPUBundles/$ZINK_GL_BUNDLE" "$ZINK_GL_BUNDLE_ID" "$ZINK_GL_EXECUTABLE" \
+    'existing Library GarnetZinkGLDriver'
 managed_bundle "$oc/Kexts/RDNA4Bringup.kext" com.rdna4.bringup RDNA4Bringup \
     'legacy ESP RDNA4Bringup'
 managed_bundle "$oc/Kexts/RDNA4FB.kext" com.hackintosh.RDNA4FB RDNA4FB \
@@ -651,6 +653,21 @@ if [ -e "$vadriver_src" ] || [ -L "$vadriver_src" ]; then
     codesign --verify --deep --strict "$vadriver_src" \
         || fail "$VADRIVER_BUNDLE signature failed"
     has_vadriver=1
+fi
+
+has_zink_gl_bundle=0
+zink_bundle_src="$work/optional/$ZINK_GL_BUNDLE"
+zink_bundle_gallium_lib=
+if [ -e "$zink_bundle_src" ] || [ -L "$zink_bundle_src" ]; then
+    verify_zink_gl_bundle_layout "$zink_bundle_src" "payload $ZINK_GL_BUNDLE"
+    codesign --verify --deep --strict "$zink_bundle_src" \
+        || fail "$ZINK_GL_BUNDLE signature failed"
+    for z_cand in "$zink_bundle_src/Contents/Resources"/libgallium-*.dylib; do
+        [ -e "$z_cand" ] || continue
+        zink_bundle_gallium_lib=${z_cand##*/}
+        break
+    done
+    has_zink_gl_bundle=1
 fi
 
 has_vulkan_icd=0
@@ -1037,6 +1054,7 @@ if [ "$check" -eq 1 ]; then
         fi
     fi
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    [ "$has_zink_gl_bundle" -eq 0 ] || printf 'ZINK_GL_BUNDLE_INSTALL=%s\n' "$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
     [ "$has_smc" -eq 0 ] || printf 'SMC_INSTALL=%s ENABLED=%s\n' "$oc/Kexts/$SMC_BUNDLE" "$smc_enabled_in_config"
     [ "$has_display_audio" -eq 0 ] || printf 'DISPLAY_AUDIO_INSTALL=%s\n' "$audio_dst"
     [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
@@ -1196,6 +1214,7 @@ fi
 [ -z "$bootkc_stage_inj_src" ] || record_path "$oc/Kexts/GarnetAnchorInjector.kext"
 record_path "$R/Library/GPUBundles/$METAL_BUNDLE"
 record_path "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+record_path "$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
 if [ "$has_display_audio" -eq 1 ]; then
     record_path "$audio_dst"
 fi
@@ -1226,7 +1245,7 @@ fi
 if [ "$has_vulkan_bridge" -eq 1 ]; then
     record_path "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
 fi
-if [ "$has_opengl_gl" -eq 1 ]; then
+if [ "$has_opengl_gl" -eq 1 ] || [ "$has_zink_gl_bundle" -eq 1 ]; then
     record_path "$R/Library/Vulkan/gl"
     record_path "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
     record_path "$GARNET_SUPPORT_ROOT/opengl-routing.json"
@@ -1387,6 +1406,18 @@ if [ "$has_vadriver" -eq 1 ]; then
 elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
     rm -rf "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
 fi
+if [ "$has_zink_gl_bundle" -eq 1 ]; then
+    zink_dst="$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
+    install_item "$zink_bundle_src" "$zink_dst"
+    chmod -R u=rwX,go=rX "$zink_dst"
+    chmod 755 "$zink_dst" "$zink_dst/Contents" "$zink_dst/Contents/MacOS" \
+        "$zink_dst/Contents/MacOS/$ZINK_GL_EXECUTABLE" "$zink_dst/Contents/Resources"
+    chmod 644 "$zink_dst/Contents/Info.plist"
+    for zres in libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib "$zink_bundle_gallium_lib"; do
+        [ -f "$zink_dst/Contents/Resources/$zres" ] || continue
+        chmod 755 "$zink_dst/Contents/Resources/$zres"
+    done
+fi
 if [ "$has_display_audio" -eq 1 ]; then
     ensure_dir "${audio_dst%/*}"
     repair_private_install_dir "$R/Library/Audio"
@@ -1501,39 +1532,52 @@ if [ "$has_vulkan_bridge" -eq 1 ]; then
     install_item "$vulkan_bridge_src" "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
     chmod 755 "$R/Library/Vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
 fi
-if [ "$has_opengl_gl" -eq 1 ]; then
+if [ "$has_opengl_gl" -eq 1 ] || [ "$has_zink_gl_bundle" -eq 1 ]; then
     ensure_dir "$R/Library/Vulkan"
     ensure_dir "$R/Library/LaunchAgents"
     [ ! -L "$R/Library/Vulkan/gl" ] || fail "Refusing symbolic-link OpenGL runtime directory: $R/Library/Vulkan/gl"
     rm -rf "$R/Library/Vulkan/gl"
     mkdir -p "$R/Library/Vulkan/gl"
     chmod 755 "$R/Library/Vulkan" "$R/Library/Vulkan/gl" "$R/Library/LaunchAgents"
-    for gl_lib in libEGL.1.dylib "$opengl_gallium_lib" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
-        install_item "$opengl_gl_src/$gl_lib" "$R/Library/Vulkan/gl/$gl_lib"
-        chmod 755 "$R/Library/Vulkan/gl/$gl_lib"
-    done
-    rm -f "$R/Library/Vulkan/gl/libEGL.dylib" "$R/Library/Vulkan/gl/libGLESv2.dylib" "$R/Library/Vulkan/gl/libglfw.dylib"
-    ln -s libEGL.1.dylib "$R/Library/Vulkan/gl/libEGL.dylib"
-    ln -s libGLESv2.2.dylib "$R/Library/Vulkan/gl/libGLESv2.dylib"
-    ln -s libglfw.3.dylib "$R/Library/Vulkan/gl/libglfw.dylib"
-    if [ "$has_opengl_test" -eq 1 ]; then
-        install_item "$opengl_gl_src/garnet-gl-test" "$R/Library/Vulkan/gl/garnet-gl-test"
-        chmod 755 "$R/Library/Vulkan/gl/garnet-gl-test"
-    fi
-    if [ "$has_opengl_win64" -eq 1 ]; then
-        ensure_dir "$R/Library/Vulkan/gl/win64"
-        chmod 755 "$R/Library/Vulkan/gl/win64"
-        for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
-            install_item "$opengl_gl_src/win64/$wfile" "$R/Library/Vulkan/gl/win64/$wfile"
-            chmod 644 "$R/Library/Vulkan/gl/win64/$wfile"
+    if [ "$has_opengl_gl" -eq 1 ]; then
+        for gl_lib in libEGL.1.dylib "$opengl_gallium_lib" libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
+            install_item "$opengl_gl_src/$gl_lib" "$R/Library/Vulkan/gl/$gl_lib"
+            chmod 755 "$R/Library/Vulkan/gl/$gl_lib"
         done
+        rm -f "$R/Library/Vulkan/gl/libEGL.dylib" "$R/Library/Vulkan/gl/libGLESv2.dylib" "$R/Library/Vulkan/gl/libglfw.dylib"
+        ln -s libEGL.1.dylib "$R/Library/Vulkan/gl/libEGL.dylib"
+        ln -s libGLESv2.2.dylib "$R/Library/Vulkan/gl/libGLESv2.dylib"
+        ln -s libglfw.3.dylib "$R/Library/Vulkan/gl/libglfw.dylib"
+        if [ "$has_opengl_test" -eq 1 ]; then
+            install_item "$opengl_gl_src/garnet-gl-test" "$R/Library/Vulkan/gl/garnet-gl-test"
+            chmod 755 "$R/Library/Vulkan/gl/garnet-gl-test"
+        fi
+        if [ "$has_opengl_win64" -eq 1 ]; then
+            ensure_dir "$R/Library/Vulkan/gl/win64"
+            chmod 755 "$R/Library/Vulkan/gl/win64"
+            for wfile in opengl32.dll libgallium_wgl.dll MANIFEST.sha256; do
+                install_item "$opengl_gl_src/win64/$wfile" "$R/Library/Vulkan/gl/win64/$wfile"
+                chmod 644 "$R/Library/Vulkan/gl/win64/$wfile"
+            done
+        fi
+    else
+        # Compatibility symlinks into /Library/GPUBundles/GarnetZinkGLDriver.bundle
+        ln -s "/Library/GPUBundles/$ZINK_GL_BUNDLE/Contents/MacOS/$ZINK_GL_EXECUTABLE" \
+            "$R/Library/Vulkan/gl/libGLzink.dylib"
+        for zres in libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib "$zink_bundle_gallium_lib"; do
+            ln -s "/Library/GPUBundles/$ZINK_GL_BUNDLE/Contents/Resources/$zres" \
+                "$R/Library/Vulkan/gl/$zres"
+        done
+        ln -s libEGL.1.dylib "$R/Library/Vulkan/gl/libEGL.dylib"
+        ln -s libGLESv2.2.dylib "$R/Library/Vulkan/gl/libGLESv2.dylib"
+        ln -s libglfw.3.dylib "$R/Library/Vulkan/gl/libglfw.dylib"
     fi
     write_opengl_env_agent_plist "$stage/com.garnet.opengl-env.plist" "$vulkan_agent_garnetctl"
     install_item "$stage/com.garnet.opengl-env.plist" \
         "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
     chmod 644 "$R/Library/LaunchAgents/com.garnet.opengl-env.plist"
     if [ ! -e "$GARNET_SUPPORT_ROOT/opengl-routing.json" ]; then
-        printf '{\n  "enabled": true,\n  "globalLWJGLEnabled": false,\n  "version": 1\n}\n' \
+        printf '{\n  "allowed": [],\n  "denied": [],\n  "enabled": true,\n  "globalLWJGLEnabled": false,\n  "mode": "whitelist",\n  "version": 2\n}\n' \
             > "$stage/opengl-routing.json"
         install_item "$stage/opengl-routing.json" "$GARNET_SUPPORT_ROOT/opengl-routing.json"
         chmod 644 "$GARNET_SUPPORT_ROOT/opengl-routing.json"

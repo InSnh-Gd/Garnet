@@ -42,6 +42,9 @@ METAL_BUNDLE_ID=org.garnet.metal
 VADRIVER_BUNDLE=GarnetVADriver.bundle
 VADRIVER_BUNDLE_ID=org.garnet.GarnetVADriver
 VADRIVER_EXECUTABLE=GarnetVADriver
+ZINK_GL_BUNDLE=GarnetZinkGLDriver.bundle
+ZINK_GL_BUNDLE_ID=org.garnet.GarnetZinkGLDriver
+ZINK_GL_EXECUTABLE=GarnetZinkGLDriver
 DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -495,6 +498,30 @@ verify_vadriver_layout() {  # $1 bundle, $2 label
     [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
     dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
     [ -z "$dup" ] || fail "$label must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
+}
+verify_zink_gl_bundle_layout() {  # $1 bundle, $2 label
+    local bundle=$1 label=$2 links dup res_lib cand
+    local gallium_matches=()
+    verify_bundle_identity "$bundle" "$ZINK_GL_BUNDLE_ID" "$ZINK_GL_EXECUTABLE" "$label"
+    links=$(find "$bundle" -type l -print)
+    [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
+    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    [ -z "$dup" ] || fail "$label must load shared /Library/Vulkan/lib instead of bundling duplicate dylib: $dup"
+    [ -d "$bundle/Contents/Resources" ] && [ ! -L "$bundle/Contents/Resources" ] \
+        || fail "$label missing Contents/Resources directory"
+    for res_lib in libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib; do
+        [ -f "$bundle/Contents/Resources/$res_lib" ] && [ ! -L "$bundle/Contents/Resources/$res_lib" ] \
+            || fail "$label missing regular Contents/Resources/$res_lib"
+    done
+    for cand in "$bundle/Contents/Resources"/libgallium-*.dylib; do
+        [ -e "$cand" ] || continue
+        gallium_matches+=("${cand##*/}")
+    done
+    [ "${#gallium_matches[@]}" -eq 1 ] \
+        || fail "$label expected exactly 1 Contents/Resources/libgallium-*.dylib, found ${#gallium_matches[@]}"
+    [ -f "$bundle/Contents/Resources/${gallium_matches[0]}" ] \
+        && [ ! -L "$bundle/Contents/Resources/${gallium_matches[0]}" ] \
+        || fail "$label invalid Contents/Resources/${gallium_matches[0]}"
 }
 verify_legacy_bundles() {
     local path

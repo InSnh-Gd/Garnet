@@ -369,7 +369,271 @@ test_libglzink_dispatch(void)
     setenv("GLFW_ZINK_EGL", "0", 1);
     EXPECT_TRUE(OSMesaGetProcAddress("glViewport") == dummy_apple_proc);
     unsetenv("GLFW_ZINK_EGL");
+
+    setenv("GARNET_GL_ZINK", "0", 1);
+    EXPECT_TRUE(OSMesaGetProcAddress("glDrawArrays") == dummy_apple_proc);
+    unsetenv("GARNET_GL_ZINK");
     unsetenv("GARNET_GL_DENYLIST_PATH");
+
+    /* Default whitelist mode via OSMesaGetProcAddress falls back for non-whitelisted test binary */
+    char rdir_tmpl[] = "/tmp/garnet-gl-zink-dispatch-XXXXXX";
+    char *rdir = mkdtemp(rdir_tmpl);
+    EXPECT_TRUE(rdir != NULL);
+    if (rdir) {
+        char routing_wl[512];
+        char routing_dl[512];
+        snprintf(routing_wl, sizeof(routing_wl), "%s/routing-wl.json", rdir);
+        snprintf(routing_dl, sizeof(routing_dl), "%s/routing-dl.json", rdir);
+        write_text_file(routing_wl,
+            "{\"version\":2,\"enabled\":true,\"mode\":\"whitelist\",\"allowed\":[{\"basename\":\"test_gl_denylist\"}]}");
+        write_text_file(routing_dl,
+            "{\"version\":2,\"enabled\":true,\"mode\":\"whitelist\",\"allowed\":[]}");
+
+        setenv("GARNET_GL_ROUTING_PATH", routing_wl, 1);
+        EXPECT_TRUE(OSMesaGetProcAddress("glDispatchCompute") == dummy_egl_proc);
+        setenv("GARNET_GL_ZINK", "0", 1);
+        EXPECT_TRUE(OSMesaGetProcAddress("glDispatchCompute") == dummy_apple_proc);
+        unsetenv("GARNET_GL_ZINK");
+
+        setenv("GARNET_GL_ROUTING_PATH", routing_dl, 1);
+        EXPECT_TRUE(OSMesaGetProcAddress("glDispatchCompute") == dummy_apple_proc);
+        unsetenv("GARNET_GL_ROUTING_PATH");
+
+        unlink(routing_wl);
+        unlink(routing_dl);
+        rmdir(rdir);
+    }
+}
+
+static void
+test_routing_v2_whitelist_and_compat(void)
+{
+    /* 1. Explicit LWJGL -Dorg.lwjgl.opengl.libname argument detection */
+    EXPECT_TRUE(garnet_gl_has_explicit_lwjgl_zink_arg(
+        "-Dorg.lwjgl.opengl.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver"));
+    EXPECT_TRUE(garnet_gl_has_explicit_lwjgl_zink_arg(
+        "-Xmx8G -Dorg.lwjgl.opengl.libname=/Library/Vulkan/gl/libGLzink.dylib -XX:+UseG1GC"));
+    EXPECT_TRUE(garnet_gl_has_explicit_lwjgl_zink_arg(
+        "\"-Dorg.lwjgl.opengl.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver\""));
+    EXPECT_FALSE(garnet_gl_has_explicit_lwjgl_zink_arg(
+        "-Dorg.lwjgl.opengl.libname=/System/Library/Frameworks/OpenGL.framework/OpenGL"));
+    EXPECT_FALSE(garnet_gl_has_explicit_lwjgl_zink_arg("-Xmx4G -Dfile.encoding=UTF-8"));
+    EXPECT_FALSE(garnet_gl_has_explicit_lwjgl_zink_arg(NULL));
+
+    /* 2. Built-in whitelist targets (Minecraft/LWJGL + Blender) vs non-whitelisted apps */
+    garnet_gl_process_identity prism = {
+        .bundle_id = "org.prismlauncher.PrismLauncher",
+        .executable_path = "/Applications/Prism Launcher.app/Contents/MacOS/prismlauncher",
+        .basename = "prismlauncher",
+    };
+    garnet_gl_process_identity prism_upper = {
+        .bundle_id = "ORG.PRISMLAUNCHER.Beta",
+        .executable_path = "/Applications/Prism.app/Contents/MacOS/prism",
+        .basename = "prism",
+    };
+    garnet_gl_process_identity prism_spoof = {
+        .bundle_id = "org.prismlauncher2.Other",
+        .executable_path = "/Applications/Other.app/Contents/MacOS/other",
+        .basename = "other",
+    };
+    garnet_gl_process_identity mc_net = {
+        .bundle_id = "net.minecraft.client",
+        .executable_path = "/usr/bin/java",
+        .basename = "java",
+    };
+    garnet_gl_process_identity mc_mojang = {
+        .bundle_id = "com.mojang.minecraftlauncher",
+        .executable_path = "/Applications/Minecraft.app/Contents/MacOS/launcher",
+        .basename = "launcher",
+    };
+    garnet_gl_process_identity blender_app = {
+        .bundle_id = "org.blenderfoundation.blender",
+        .executable_path = "/Applications/Blender.app/Contents/MacOS/Blender",
+        .basename = "Blender",
+    };
+    garnet_gl_process_identity blender_cli = {
+        .bundle_id = NULL,
+        .executable_path = "/Applications/Blender.app/Contents/MacOS/Blender",
+        .basename = "Blender",
+    };
+    garnet_gl_process_identity java_plain = {
+        .bundle_id = "net.java.openjdk.java",
+        .executable_path = "/Library/Java/Home/bin/java",
+        .basename = "java",
+        .explicit_lwjgl_zink = false,
+    };
+    garnet_gl_process_identity java_explicit = {
+        .bundle_id = "net.java.openjdk.java",
+        .executable_path = "/Library/Java/Home/bin/java",
+        .basename = "java",
+        .explicit_lwjgl_zink = true,
+    };
+    garnet_gl_process_identity random_app = {
+        .bundle_id = "com.example.RandomOpenGLApp",
+        .executable_path = "/Applications/RandomOpenGLApp.app/Contents/MacOS/RandomOpenGLApp",
+        .basename = "RandomOpenGLApp",
+    };
+
+    const char *zink_java_opts =
+        "-Xmx4G -Dorg.lwjgl.opengl.libname=/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver";
+
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&prism, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&prism_upper, NULL));
+    EXPECT_FALSE(garnet_gl_is_builtin_whitelisted(&prism_spoof, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&mc_net, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&mc_mojang, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&blender_app, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&blender_cli, NULL));
+    EXPECT_FALSE(garnet_gl_is_builtin_whitelisted(&java_plain, NULL));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&java_plain, zink_java_opts));
+    EXPECT_TRUE(garnet_gl_is_builtin_whitelisted(&java_explicit, NULL));
+    EXPECT_FALSE(garnet_gl_is_builtin_whitelisted(&random_app, NULL));
+    /* Global JAVA_TOOL_OPTIONS must never whitelist non-Java native macOS apps */
+    EXPECT_FALSE(garnet_gl_is_builtin_whitelisted(&random_app, zink_java_opts));
+
+    /* 3. Default mode with zero config files on disk = whitelist */
+    garnet_gl_env_overrides empty_env = {0};
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&empty_env, &prism, "", ""));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&empty_env, &mc_net, "", ""));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&empty_env, &mc_mojang, "", ""));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&empty_env, &blender_app, "", ""));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&empty_env, &java_explicit, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&empty_env, &java_plain, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&empty_env, &random_app, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&empty_env, NULL, "", ""));
+
+    /* Kill-switches override built-in whitelist */
+    garnet_gl_env_overrides ks_zink0 = { .garnet_gl_zink = "0" };
+    garnet_gl_env_overrides ks_fb1 = { .garnet_gl_fallback = "1" };
+    garnet_gl_env_overrides ks_glfw0 = { .glfw_zink_egl = "0" };
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&ks_zink0, &blender_app, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&ks_zink0, &prism, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&ks_fb1, &blender_app, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&ks_glfw0, &mc_net, "", ""));
+
+    /* 4. Schema v2 JSON parsing (whitelist, denylist, wildcard, string entries, validation) */
+    garnet_gl_routing_parse_result pr;
+    const char *v2_wl_json =
+        "{\n"
+        "  \"version\": 2,\n"
+        "  \"enabled\": true,\n"
+        "  \"globalLWJGLEnabled\": false,\n"
+        "  \"mode\": \"whitelist\",\n"
+        "  \"allowed\": [\n"
+        "    { \"bundleId\": \"com.example.CustomGL.*\" },\n"
+        "    \"RandomOpenGLApp\"\n"
+        "  ],\n"
+        "  \"denied\": [\n"
+        "    { \"bundleId\": \"org.blenderfoundation.blender\" }\n"
+        "  ]\n"
+        "}\n";
+    garnet_gl_process_identity custom_wild = {
+        .bundle_id = "com.example.CustomGL.Studio",
+        .executable_path = "/Applications/Studio.app/Contents/MacOS/Studio",
+        .basename = "Studio",
+    };
+    EXPECT_TRUE(garnet_gl_routing_parse_json(v2_wl_json, strlen(v2_wl_json), &custom_wild, &pr));
+    EXPECT_TRUE(pr.valid && pr.version == 2 && pr.enabled && pr.mode == GARNET_GL_MODE_WHITELIST);
+    EXPECT_TRUE(pr.allowed_matched && !pr.denied_matched);
+
+    EXPECT_TRUE(garnet_gl_routing_parse_json(v2_wl_json, strlen(v2_wl_json), &random_app, &pr));
+    EXPECT_TRUE(pr.valid && pr.allowed_matched && !pr.denied_matched);
+
+    EXPECT_TRUE(garnet_gl_routing_parse_json(v2_wl_json, strlen(v2_wl_json), &blender_app, &pr));
+    EXPECT_TRUE(pr.valid && !pr.allowed_matched && pr.denied_matched);
+
+    /* Reject invalid mode, unsupported version, and bare "*" wildcard match */
+    const char *bad_mode = "{\"version\":2,\"mode\":\"allowall\"}";
+    EXPECT_FALSE(garnet_gl_routing_parse_json(bad_mode, strlen(bad_mode), &random_app, &pr));
+    const char *bad_ver = "{\"version\":3,\"mode\":\"whitelist\"}";
+    EXPECT_FALSE(garnet_gl_routing_parse_json(bad_ver, strlen(bad_ver), &random_app, &pr));
+    const char *bare_star = "{\"version\":2,\"mode\":\"whitelist\",\"allowed\":[{\"bundleId\":\"*\"}]}";
+    EXPECT_TRUE(garnet_gl_routing_parse_json(bare_star, strlen(bare_star), &random_app, &pr));
+    EXPECT_FALSE(pr.allowed_matched);
+
+    /* 5. File-backed v2 policy + legacy opengl-denylist.json fallback + symlink refusal */
+    char tmpdir[] = "/tmp/garnet-gl-v2-test-XXXXXX";
+    char *dir = mkdtemp(tmpdir);
+    EXPECT_TRUE(dir != NULL);
+    if (!dir)
+        return;
+
+    char sys_routing[512];
+    char sys_denylist[512];
+    char link_routing[512];
+    char udir1[512], udir2[512], udir3[512], user_routing[512];
+    snprintf(sys_routing, sizeof(sys_routing), "%s/opengl-routing.json", dir);
+    snprintf(sys_denylist, sizeof(sys_denylist), "%s/opengl-denylist.json", dir);
+    snprintf(link_routing, sizeof(link_routing), "%s/link-routing.json", dir);
+    snprintf(udir1, sizeof(udir1), "%s/Library", dir);
+    snprintf(udir2, sizeof(udir2), "%s/Library/Application Support", dir);
+    snprintf(udir3, sizeof(udir3), "%s/Library/Application Support/Garnet", dir);
+    snprintf(user_routing, sizeof(user_routing), "%s/Library/Application Support/Garnet/opengl-routing.json", dir);
+
+    EXPECT_TRUE(mkdir(udir1, 0700) == 0);
+    EXPECT_TRUE(mkdir(udir2, 0700) == 0);
+    EXPECT_TRUE(mkdir(udir3, 0700) == 0);
+
+    /* 5a. Legacy compat: NO v2 opengl-routing.json, ONLY legacy opengl-denylist.json -> denylist mode */
+    write_text_file(sys_denylist,
+        "{\"version\":1,\"denied\":[{\"bundleId\":\"com.example.BrokenLegacy\"}]}");
+    garnet_gl_process_identity broken_legacy = {
+        .bundle_id = "com.example.BrokenLegacy",
+        .executable_path = "/Applications/Broken.app/Contents/MacOS/Broken",
+        .basename = "Broken",
+    };
+    garnet_gl_env_overrides home_env = { .home_dir = dir };
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &broken_legacy, sys_routing, sys_denylist));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &random_app, sys_routing, sys_denylist));
+
+    /* Empty legacy denylist still engages legacy denylist mode */
+    write_text_file(sys_denylist, "{\"version\":1,\"denied\":[]}");
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &random_app, sys_routing, sys_denylist));
+
+    /* Legacy v1 opengl-routing.json with enabled=false forces fallback */
+    write_text_file(sys_routing, "{\"version\":1,\"enabled\":false,\"globalLWJGLEnabled\":false}");
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &blender_app, sys_routing, sys_denylist));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &random_app, sys_routing, sys_denylist));
+
+    /* 5b. v2 opengl-routing.json in whitelist mode supersedes legacy denylist mode */
+    write_text_file(sys_routing, v2_wl_json);
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &prism, sys_routing, sys_denylist));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &custom_wild, sys_routing, sys_denylist));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &random_app, sys_routing, sys_denylist));
+    /* Explicit deny in v2 overrides built-in Blender whitelist */
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &blender_app, sys_routing, sys_denylist));
+    /* Unlisted app falls back */
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &broken_legacy, sys_routing, sys_denylist));
+
+    /* 5c. User v2 opengl-routing.json can add custom allowed apps or switch mode to denylist */
+    write_text_file(user_routing,
+        "{\"version\":2,\"enabled\":true,\"mode\":\"whitelist\",\"allowed\":[{\"bundleId\":\"com.example.BrokenLegacy\"}]}");
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &broken_legacy, sys_routing, sys_denylist));
+
+    write_text_file(user_routing,
+        "{\"version\":2,\"enabled\":true,\"mode\":\"denylist\",\"denied\":[{\"bundleId\":\"com.example.RandomOpenGLApp\"}]}");
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&home_env, &random_app, sys_routing, sys_denylist));
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&home_env, &broken_legacy, sys_routing, sys_denylist));
+
+    /* 5d. Symlinked routing config override is refused and fails safe to built-in whitelist */
+    EXPECT_TRUE(symlink(sys_routing, link_routing) == 0);
+    garnet_gl_env_overrides sym_env = { .routing_path_override = link_routing };
+    EXPECT_FALSE(garnet_gl_should_fallback_v2(&sym_env, &prism, "", ""));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&sym_env, &random_app, "", ""));
+
+    /* 5e. GARNET_GL_ZINK=0 kills even user-whitelisted and denylist-mode apps */
+    garnet_gl_env_overrides zink0_home = { .home_dir = dir, .garnet_gl_zink = "0" };
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&zink0_home, &prism, sys_routing, sys_denylist));
+    EXPECT_TRUE(garnet_gl_should_fallback_v2(&zink0_home, &broken_legacy, sys_routing, sys_denylist));
+
+    unlink(link_routing);
+    unlink(sys_routing);
+    unlink(sys_denylist);
+    unlink(user_routing);
+    rmdir(udir3);
+    rmdir(udir2);
+    rmdir(udir1);
+    rmdir(dir);
 }
 
 static void
@@ -437,6 +701,7 @@ main(void)
     test_denylist_json_edge_cases();
     test_denylist_files_and_env();
     test_libglzink_dispatch();
+    test_routing_v2_whitelist_and_compat();
     test_kopper_metal_pure_helpers();
 
     printf("garnet-gl unit tests: %d passed, %d failed\n", g_passed, g_failed);

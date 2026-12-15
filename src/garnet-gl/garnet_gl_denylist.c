@@ -29,6 +29,7 @@
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #endif
 
@@ -298,6 +299,20 @@ skip_literal(json_cursor *c, const char *lit)
 }
 
 static bool
+parse_bool(json_cursor *c, bool *out)
+{
+    if (skip_literal(c, "true")) {
+        *out = true;
+        return true;
+    }
+    if (skip_literal(c, "false")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool
 skip_object(json_cursor *c)
 {
     if (!consume_char(c, '{'))
@@ -398,8 +413,44 @@ str_nonempty_ascii_caseeq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+/* Match pattern against candidate. Supports a trailing '*' prefix wildcard
+ * (requiring at least one literal prefix character and at least one trailing
+ * character in candidate, so "*" alone never matches everything).
+ */
 static bool
-parse_denied_entry(json_cursor *c, const garnet_gl_process_identity *proc,
+str_nonempty_pattern_match(const char *pattern, const char *candidate,
+                           bool case_insensitive)
+{
+    if (!pattern || !candidate || pattern[0] == '\0' || candidate[0] == '\0')
+        return false;
+
+    size_t plen = strlen(pattern);
+    if (pattern[plen - 1u] == '*') {
+        if (plen < 2u)
+            return false;
+        size_t prefix_len = plen - 1u;
+        size_t clen = strlen(candidate);
+        if (clen <= prefix_len)
+            return false;
+        if (case_insensitive) {
+            for (size_t i = 0; i < prefix_len; i++) {
+                if (tolower((unsigned char)pattern[i]) !=
+                    tolower((unsigned char)candidate[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return memcmp(pattern, candidate, prefix_len) == 0;
+    }
+
+    return case_insensitive
+        ? str_nonempty_ascii_caseeq(pattern, candidate)
+        : str_nonempty_eq(pattern, candidate);
+}
+
+static bool
+parse_entry_object(json_cursor *c, const garnet_gl_process_identity *proc,
                    bool *matched_out)
 {
     char key[64];
@@ -433,13 +484,13 @@ parse_denied_entry(json_cursor *c, const garnet_gl_process_identity *proc,
                 return false;
             if (!val_trunc && proc) {
                 if (strcmp(key, "bundleId") == 0 &&
-                    str_nonempty_ascii_caseeq(val, proc->bundle_id)) {
+                    str_nonempty_pattern_match(val, proc->bundle_id, true)) {
                     entry_matched = true;
                 } else if (strcmp(key, "executablePath") == 0 &&
-                           str_nonempty_eq(val, proc->executable_path)) {
+                           str_nonempty_pattern_match(val, proc->executable_path, false)) {
                     entry_matched = true;
                 } else if (strcmp(key, "basename") == 0 &&
-                           str_nonempty_eq(val, proc->basename)) {
+                           str_nonempty_pattern_match(val, proc->basename, false)) {
                     entry_matched = true;
                 }
             }
@@ -461,8 +512,8 @@ parse_denied_entry(json_cursor *c, const garnet_gl_process_identity *proc,
 }
 
 static bool
-parse_denied_array(json_cursor *c, const garnet_gl_process_identity *proc,
-                   bool *matched_out)
+parse_entry_array(json_cursor *c, const garnet_gl_process_identity *proc,
+                  bool allow_string_entries, bool *matched_out)
 {
     if (!consume_char(c, '['))
         return false;
@@ -475,8 +526,28 @@ parse_denied_array(json_cursor *c, const garnet_gl_process_identity *proc,
     }
 
     for (;;) {
-        if (!parse_denied_entry(c, proc, matched_out))
-            return false;
+        skip_ws(c);
+        if (allow_string_entries && c->pos < c->len && c->data[c->pos] == '"') {
+            char val[GARNET_GL_PATH_CAP];
+            bool val_trunc = false;
+            if (!parse_string(c, val, sizeof(val), &val_trunc))
+                return false;
+            if (!val_trunc && proc && val[0] != '\0') {
+                if (val[0] == '/') {
+                    if (str_nonempty_pattern_match(val, proc->executable_path, false) &&
+                        matched_out) {
+                        *matched_out = true;
+                    }
+                } else if ((str_nonempty_pattern_match(val, proc->bundle_id, true) ||
+                            str_nonempty_pattern_match(val, proc->basename, false)) &&
+                           matched_out) {
+                    *matched_out = true;
+                }
+            }
+        } else {
+            if (!parse_entry_object(c, proc, matched_out))
+                return false;
+        }
         if (consume_char(c, ','))
             continue;
         if (consume_char(c, ']')) {
@@ -487,11 +558,78 @@ parse_denied_array(json_cursor *c, const garnet_gl_process_identity *proc,
     }
 }
 
-bool
-garnet_gl_denylist_match_json(const char *json, size_t len,
-                              const garnet_gl_process_identity *proc)
+static char *
+read_regular_file_bounded(const char *path, size_t *out_len)
 {
-    if (!json || len == 0 || !proc)
+    if (out_len)
+        *out_len = 0;
+    if (!path || path[0] == '\0')
+        return NULL;
+
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return NULL;
+    if (!S_ISREG(st.st_mode))
+        return NULL;
+    if (st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)GARNET_GL_DENYLIST_MAX_FILE_BYTES) {
+        return NULL;
+    }
+
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0)
+        return NULL;
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+        fst.st_size <= 0 ||
+        (uint64_t)fst.st_size > (uint64_t)GARNET_GL_DENYLIST_MAX_FILE_BYTES) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t size = (size_t)fst.st_size;
+    char *buf = (char *)malloc(size + 1u);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t total = 0;
+    while (total < size) {
+        ssize_t n = read(fd, buf + total, size - total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0)
+            break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    if (out_len)
+        *out_len = total;
+    return buf;
+}
+
+static bool
+parse_legacy_denylist_json_internal(const char *json, size_t len,
+                                    const garnet_gl_process_identity *proc,
+                                    bool *valid_out, bool *matched_out)
+{
+    if (valid_out)
+        *valid_out = false;
+    if (matched_out)
+        *matched_out = false;
+    if (!json || len == 0)
         return false;
 
     json_cursor c = {
@@ -501,7 +639,6 @@ garnet_gl_denylist_match_json(const char *json, size_t len,
         .depth = 0,
     };
 
-    /* Skip UTF-8 BOM if present. */
     if (c.len >= 3 &&
         (unsigned char)c.data[0] == 0xEFu &&
         (unsigned char)c.data[1] == 0xBBu &&
@@ -530,7 +667,7 @@ garnet_gl_denylist_match_json(const char *json, size_t len,
                     return false;
                 has_version = true;
             } else if (!key_trunc && strcmp(key, "denied") == 0) {
-                if (!parse_denied_array(&c, proc, &matched))
+                if (!parse_entry_array(&c, proc, false, &matched))
                     return false;
             } else {
                 if (!skip_value(&c))
@@ -552,69 +689,441 @@ garnet_gl_denylist_match_json(const char *json, size_t len,
     if (has_version && version != GARNET_GL_DENYLIST_SCHEMA_VERSION)
         return false;
 
-    return matched;
+    if (valid_out)
+        *valid_out = true;
+    if (matched_out)
+        *matched_out = matched;
+    return true;
+}
+
+bool
+garnet_gl_denylist_match_json(const char *json, size_t len,
+                              const garnet_gl_process_identity *proc)
+{
+    if (!proc)
+        return false;
+    bool valid = false;
+    bool matched = false;
+    if (!parse_legacy_denylist_json_internal(json, len, proc, &valid, &matched))
+        return false;
+    return valid && matched;
+}
+
+static bool
+parse_legacy_denylist_file_internal(const char *path,
+                                    const garnet_gl_process_identity *proc,
+                                    bool *valid_out, bool *matched_out)
+{
+    if (valid_out)
+        *valid_out = false;
+    if (matched_out)
+        *matched_out = false;
+    size_t len = 0;
+    char *buf = read_regular_file_bounded(path, &len);
+    if (!buf)
+        return false;
+    bool ok = parse_legacy_denylist_json_internal(buf, len, proc, valid_out, matched_out);
+    free(buf);
+    return ok;
 }
 
 bool
 garnet_gl_denylist_match_file(const char *path,
                               const garnet_gl_process_identity *proc)
 {
-    if (!path || path[0] == '\0' || !proc)
+    if (!proc)
         return false;
+    bool valid = false;
+    bool matched = false;
+    if (!parse_legacy_denylist_file_internal(path, proc, &valid, &matched))
+        return false;
+    return valid && matched;
+}
 
-    struct stat st;
-    if (lstat(path, &st) != 0)
-        return false;
-    if (!S_ISREG(st.st_mode))
-        return false;
-    if (st.st_size <= 0 ||
-        (uint64_t)st.st_size > (uint64_t)GARNET_GL_DENYLIST_MAX_FILE_BYTES) {
-        return false;
+static bool
+is_java_basename(const char *basename)
+{
+    return str_nonempty_eq(basename, "java") || str_nonempty_eq(basename, "javaw");
+}
+
+static bool
+token_has_lwjgl_zink_libname(const char *tok, size_t tok_len)
+{
+    static const char prefix[] = "-Dorg.lwjgl.opengl.libname=";
+    const size_t prefix_len = sizeof(prefix) - 1u;
+
+    while (tok_len >= 2u &&
+           ((tok[0] == '"' && tok[tok_len - 1u] == '"') ||
+            (tok[0] == '\'' && tok[tok_len - 1u] == '\''))) {
+        tok++;
+        tok_len -= 2u;
     }
 
-    int flags = O_RDONLY;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    int fd = open(path, flags);
-    if (fd < 0)
+    if (tok_len <= prefix_len || memcmp(tok, prefix, prefix_len) != 0)
         return false;
 
-    struct stat fst;
-    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
-        fst.st_size <= 0 ||
-        (uint64_t)fst.st_size > (uint64_t)GARNET_GL_DENYLIST_MAX_FILE_BYTES) {
-        close(fd);
-        return false;
+    const char *val = tok + prefix_len;
+    size_t val_len = tok_len - prefix_len;
+    while (val_len >= 2u &&
+           ((val[0] == '"' && val[val_len - 1u] == '"') ||
+            (val[0] == '\'' && val[val_len - 1u] == '\''))) {
+        val++;
+        val_len -= 2u;
     }
 
-    size_t size = (size_t)fst.st_size;
-    char *buf = (char *)malloc(size + 1u);
-    if (!buf) {
-        close(fd);
+    if (val_len == 0)
         return false;
+
+    /* Match explicit GarnetZinkGLDriver bundle or libGLzink shim path/name. */
+    static const char needle_bundle[] = "GarnetZinkGLDriver";
+    static const char needle_shim[] = "libGLzink";
+    const size_t n1 = sizeof(needle_bundle) - 1u;
+    const size_t n2 = sizeof(needle_shim) - 1u;
+
+    for (size_t i = 0; i < val_len; i++) {
+        if (i + n1 <= val_len && memcmp(val + i, needle_bundle, n1) == 0)
+            return true;
+        if (i + n2 <= val_len && memcmp(val + i, needle_shim, n2) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool
+garnet_gl_has_explicit_lwjgl_zink_arg(const char *args_or_token)
+{
+    if (!args_or_token || args_or_token[0] == '\0')
+        return false;
+
+    const char *p = args_or_token;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+            p++;
+        if (*p == '\0')
+            break;
+
+        const char *start = p;
+        char quote = 0;
+        while (*p != '\0') {
+            if (quote != 0) {
+                if (*p == quote)
+                    quote = 0;
+                p++;
+            } else if (*p == '"' || *p == '\'') {
+                quote = *p++;
+            } else if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                break;
+            } else {
+                p++;
+            }
+        }
+        if (token_has_lwjgl_zink_libname(start, (size_t)(p - start)))
+            return true;
+    }
+    return false;
+}
+
+bool
+garnet_gl_is_builtin_whitelisted(const garnet_gl_process_identity *proc,
+                                 const char *java_tool_options)
+{
+    if (!proc)
+        return false;
+
+    /* Validated OpenGL 4.6 bundle targets: Minecraft/LWJGL launchers and Blender. */
+    static const char *const kBuiltinBundlePatterns[] = {
+        "org.prismlauncher.*",
+        "net.minecraft.*",
+        "com.mojang.*",
+        "org.blenderfoundation.blender",
+    };
+    for (size_t i = 0;
+         i < sizeof(kBuiltinBundlePatterns) / sizeof(kBuiltinBundlePatterns[0]);
+         i++) {
+        if (str_nonempty_pattern_match(kBuiltinBundlePatterns[i], proc->bundle_id, true))
+            return true;
     }
 
-    size_t total = 0;
-    while (total < size) {
-        ssize_t n = read(fd, buf + total, size - total);
-        if (n < 0) {
-            if (errno == EINTR)
+    /* CLI or unwrapped Blender executable launches without a main bundle ID. */
+    if (str_nonempty_eq(proc->basename, "Blender") &&
+        (!proc->bundle_id || proc->bundle_id[0] == '\0' ||
+         str_nonempty_ascii_caseeq(proc->bundle_id, "org.blenderfoundation.blender"))) {
+        return true;
+    }
+
+    /* Java/LWJGL processes explicitly loading GarnetZinkGLDriver via -Dorg.lwjgl.opengl.libname. */
+    if (is_java_basename(proc->basename)) {
+        if (proc->explicit_lwjgl_zink ||
+            garnet_gl_has_explicit_lwjgl_zink_arg(java_tool_options)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool
+garnet_gl_routing_parse_json(const char *json, size_t len,
+                             const garnet_gl_process_identity *proc,
+                             garnet_gl_routing_parse_result *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    out->enabled = true;
+    out->mode = GARNET_GL_MODE_WHITELIST;
+
+    if (!json || len == 0)
+        return false;
+
+    json_cursor c = {
+        .data = json,
+        .len = len,
+        .pos = 0,
+        .depth = 0,
+    };
+
+    if (c.len >= 3 &&
+        (unsigned char)c.data[0] == 0xEFu &&
+        (unsigned char)c.data[1] == 0xBBu &&
+        (unsigned char)c.data[2] == 0xBFu) {
+        c.pos = 3;
+    }
+
+    if (!consume_char(&c, '{'))
+        return false;
+
+    int64_t version = 0;
+    garnet_gl_routing_parse_result parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    parsed.enabled = true;
+    parsed.mode = GARNET_GL_MODE_WHITELIST;
+
+    if (!consume_char(&c, '}')) {
+        for (;;) {
+            char key[64];
+            bool key_trunc = false;
+            if (!parse_string(&c, key, sizeof(key), &key_trunc))
+                return false;
+            if (!consume_char(&c, ':'))
+                return false;
+
+            if (!key_trunc && strcmp(key, "version") == 0) {
+                if (!parse_int(&c, &version))
+                    return false;
+                parsed.has_version = true;
+            } else if (!key_trunc && strcmp(key, "enabled") == 0) {
+                if (!parse_bool(&c, &parsed.enabled))
+                    return false;
+                parsed.has_enabled = true;
+            } else if (!key_trunc && strcmp(key, "mode") == 0) {
+                char mode_str[32];
+                bool mode_trunc = false;
+                if (!parse_string(&c, mode_str, sizeof(mode_str), &mode_trunc))
+                    return false;
+                if (mode_trunc)
+                    return false;
+                if (str_nonempty_ascii_caseeq(mode_str, "whitelist")) {
+                    parsed.mode = GARNET_GL_MODE_WHITELIST;
+                    parsed.has_mode = true;
+                } else if (str_nonempty_ascii_caseeq(mode_str, "denylist")) {
+                    parsed.mode = GARNET_GL_MODE_DENYLIST;
+                    parsed.has_mode = true;
+                } else {
+                    return false;
+                }
+            } else if (!key_trunc && strcmp(key, "allowed") == 0) {
+                if (!parse_entry_array(&c, proc, true, &parsed.allowed_matched))
+                    return false;
+            } else if (!key_trunc && strcmp(key, "denied") == 0) {
+                if (!parse_entry_array(&c, proc, true, &parsed.denied_matched))
+                    return false;
+            } else {
+                if (!skip_value(&c))
+                    return false;
+            }
+
+            if (consume_char(&c, ','))
                 continue;
-            free(buf);
-            close(fd);
+            if (consume_char(&c, '}'))
+                break;
             return false;
         }
-        if (n == 0)
-            break;
-        total += (size_t)n;
     }
-    close(fd);
-    buf[total] = '\0';
 
-    bool matched = garnet_gl_denylist_match_json(buf, total, proc);
+    skip_ws(&c);
+    if (c.pos != c.len)
+        return false;
+
+    if (parsed.has_version) {
+        if (version < GARNET_GL_DENYLIST_SCHEMA_VERSION ||
+            version > GARNET_GL_ROUTING_SCHEMA_VERSION) {
+            return false;
+        }
+        parsed.version = (int)version;
+    }
+
+    parsed.valid = true;
+    *out = parsed;
+    return true;
+}
+
+bool
+garnet_gl_routing_parse_file(const char *path,
+                             const garnet_gl_process_identity *proc,
+                             garnet_gl_routing_parse_result *out)
+{
+    if (!out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    out->enabled = true;
+    out->mode = GARNET_GL_MODE_WHITELIST;
+
+    size_t len = 0;
+    char *buf = read_regular_file_bounded(path, &len);
+    if (!buf)
+        return false;
+
+    bool ok = garnet_gl_routing_parse_json(buf, len, proc, out);
     free(buf);
-    return matched;
+    return ok;
+}
+
+static bool
+env_forces_fallback(const garnet_gl_env_overrides *env)
+{
+    if (!env)
+        return false;
+    if (env->garnet_gl_zink && strcmp(env->garnet_gl_zink, "0") == 0)
+        return true;
+    if (env->garnet_gl_fallback && strcmp(env->garnet_gl_fallback, "1") == 0)
+        return true;
+    if (env->glfw_zink_egl && strcmp(env->glfw_zink_egl, "0") == 0)
+        return true;
+    return false;
+}
+
+static bool
+is_v2_routing_policy(const garnet_gl_routing_parse_result *r)
+{
+    return r && r->valid &&
+           ((r->has_version && r->version >= GARNET_GL_ROUTING_SCHEMA_VERSION) ||
+            r->has_mode);
+}
+
+bool
+garnet_gl_should_fallback_v2(const garnet_gl_env_overrides *env,
+                             const garnet_gl_process_identity *proc,
+                             const char *system_routing_path,
+                             const char *system_denylist_path)
+{
+    if (env_forces_fallback(env))
+        return true;
+
+    if (!proc)
+        return true;
+
+    const char *java_opts = env ? env->java_tool_options : NULL;
+
+    /* Explicit v2 routing config path override. */
+    if (env && env->routing_path_override && env->routing_path_override[0] != '\0') {
+        garnet_gl_routing_parse_result ov;
+        if (garnet_gl_routing_parse_file(env->routing_path_override, proc, &ov) &&
+            is_v2_routing_policy(&ov)) {
+            if (ov.has_enabled && !ov.enabled)
+                return true;
+            if (ov.mode == GARNET_GL_MODE_DENYLIST)
+                return ov.denied_matched;
+            if (ov.denied_matched)
+                return true;
+            return !(ov.allowed_matched ||
+                     garnet_gl_is_builtin_whitelisted(proc, java_opts));
+        }
+        /* Missing or malformed override fails safe to built-in whitelist mode. */
+        return !garnet_gl_is_builtin_whitelisted(proc, java_opts);
+    }
+
+    /* Backwards-compatible explicit legacy v1 denylist path override. */
+    if (env && env->denylist_path_override && env->denylist_path_override[0] != '\0') {
+        return garnet_gl_denylist_match_file(env->denylist_path_override, proc);
+    }
+
+    garnet_gl_routing_parse_result sys_cfg;
+    garnet_gl_routing_parse_result user_cfg;
+    memset(&sys_cfg, 0, sizeof(sys_cfg));
+    memset(&user_cfg, 0, sizeof(user_cfg));
+
+    if (system_routing_path && system_routing_path[0] != '\0')
+        (void)garnet_gl_routing_parse_file(system_routing_path, proc, &sys_cfg);
+
+    if (env && env->home_dir && env->home_dir[0] != '\0') {
+        char user_routing_path[GARNET_GL_PATH_CAP];
+        int n = snprintf(user_routing_path, sizeof(user_routing_path), "%s%s",
+                         env->home_dir, GARNET_GL_USER_ROUTING_SUFFIX);
+        if (n > 0 && (size_t)n < sizeof(user_routing_path))
+            (void)garnet_gl_routing_parse_file(user_routing_path, proc, &user_cfg);
+    }
+
+    /* Respect explicit disabled state even in legacy v1 opengl-routing.json. */
+    if ((sys_cfg.valid && sys_cfg.has_enabled && !sys_cfg.enabled) ||
+        (user_cfg.valid && user_cfg.has_enabled && !user_cfg.enabled)) {
+        return true;
+    }
+
+    bool sys_legacy_valid = false;
+    bool sys_legacy_denied = false;
+    if (system_denylist_path && system_denylist_path[0] != '\0') {
+        (void)parse_legacy_denylist_file_internal(system_denylist_path, proc,
+                                                  &sys_legacy_valid,
+                                                  &sys_legacy_denied);
+    }
+
+    bool user_legacy_valid = false;
+    bool user_legacy_denied = false;
+    if (env && env->home_dir && env->home_dir[0] != '\0') {
+        char user_deny_path[GARNET_GL_PATH_CAP];
+        int n = snprintf(user_deny_path, sizeof(user_deny_path), "%s%s",
+                         env->home_dir, GARNET_GL_USER_DENYLIST_SUFFIX);
+        if (n > 0 && (size_t)n < sizeof(user_deny_path)) {
+            (void)parse_legacy_denylist_file_internal(user_deny_path, proc,
+                                                      &user_legacy_valid,
+                                                      &user_legacy_denied);
+        }
+    }
+
+    bool sys_is_v2 = is_v2_routing_policy(&sys_cfg);
+    bool user_is_v2 = is_v2_routing_policy(&user_cfg);
+
+    if (sys_is_v2 || user_is_v2) {
+        garnet_gl_routing_mode mode = GARNET_GL_MODE_WHITELIST;
+        if (sys_is_v2 && sys_cfg.has_mode)
+            mode = sys_cfg.mode;
+        if (user_is_v2 && user_cfg.has_mode)
+            mode = user_cfg.mode;
+
+        bool denied = (sys_is_v2 && sys_cfg.denied_matched) ||
+                      (user_is_v2 && user_cfg.denied_matched) ||
+                      sys_legacy_denied || user_legacy_denied;
+        if (mode == GARNET_GL_MODE_DENYLIST)
+            return denied;
+
+        if (denied)
+            return true;
+
+        bool allowed = (sys_is_v2 && sys_cfg.allowed_matched) ||
+                       (user_is_v2 && user_cfg.allowed_matched) ||
+                       garnet_gl_is_builtin_whitelisted(proc, java_opts);
+        return !allowed;
+    }
+
+    /* No v2 opengl-routing.json exists: fall back to legacy opengl-denylist.json
+     * in denylist mode when a valid legacy denylist file is present.
+     */
+    if (sys_legacy_valid || user_legacy_valid)
+        return sys_legacy_denied || user_legacy_denied;
+
+    /* Default policy when no config exists: whitelist mode with built-in targets. */
+    return !garnet_gl_is_builtin_whitelisted(proc, java_opts);
 }
 
 bool
@@ -622,37 +1131,14 @@ garnet_gl_should_fallback_ex(const garnet_gl_env_overrides *env,
                              const garnet_gl_process_identity *proc,
                              const char *system_denylist_path)
 {
-    if (env) {
-        if (env->garnet_gl_fallback && strcmp(env->garnet_gl_fallback, "1") == 0)
-            return true;
-        if (env->glfw_zink_egl && strcmp(env->glfw_zink_egl, "0") == 0)
-            return true;
-    }
-
-    if (!proc)
-        return false;
-
-    if (env && env->denylist_path_override && env->denylist_path_override[0] != '\0') {
-        return garnet_gl_denylist_match_file(env->denylist_path_override, proc);
-    }
-
-    const char *sys_path = system_denylist_path
+    /* When a caller supplies an explicit system_denylist_path (such as unit tests),
+     * avoid reading the host's live system opengl-routing.json unless overridden.
+     */
+    const char *sys_routing = system_denylist_path ? "" : GARNET_GL_SYSTEM_ROUTING_PATH;
+    const char *sys_denylist = system_denylist_path
         ? system_denylist_path
         : GARNET_GL_SYSTEM_DENYLIST_PATH;
-    if (sys_path[0] != '\0' && garnet_gl_denylist_match_file(sys_path, proc))
-        return true;
-
-    if (env && env->home_dir && env->home_dir[0] != '\0') {
-        char user_path[GARNET_GL_PATH_CAP];
-        int n = snprintf(user_path, sizeof(user_path), "%s%s",
-                         env->home_dir, GARNET_GL_USER_DENYLIST_SUFFIX);
-        if (n > 0 && (size_t)n < sizeof(user_path)) {
-            if (garnet_gl_denylist_match_file(user_path, proc))
-                return true;
-        }
-    }
-
-    return false;
+    return garnet_gl_should_fallback_v2(env, proc, sys_routing, sys_denylist);
 }
 
 static const char *
@@ -666,20 +1152,74 @@ path_basename_ptr(const char *path)
     return slash[1] != '\0' ? (slash + 1) : NULL;
 }
 
+static bool
+current_process_has_explicit_lwjgl_zink_argv(void)
+{
+#ifdef __APPLE__
+    int *argc_p = _NSGetArgc();
+    char ***argv_p = _NSGetArgv();
+    if (argc_p && argv_p && *argv_p) {
+        int argc = *argc_p;
+        char **argv = *argv_p;
+        for (int i = 1; i < argc; i++) {
+            if (argv[i] && garnet_gl_has_explicit_lwjgl_zink_arg(argv[i]))
+                return true;
+        }
+    }
+    return false;
+#else
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0)
+        return false;
+
+    char buf[65536];
+    size_t total = 0;
+    while (total < sizeof(buf) - 1u) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1u - total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+
+    size_t pos = 0;
+    bool first = true;
+    while (pos < total) {
+        const char *arg = buf + pos;
+        size_t alen = strlen(arg);
+        if (!first && alen > 0 && garnet_gl_has_explicit_lwjgl_zink_arg(arg))
+            return true;
+        first = false;
+        pos += alen + 1u;
+    }
+    return false;
+#endif
+}
+
 bool
 garnet_gl_should_fallback_current_process(void)
 {
+    const char *java_tool_opts = getenv("JAVA_TOOL_OPTIONS");
+    const char *underscore_java_opts = getenv("_JAVA_OPTIONS");
+
     garnet_gl_env_overrides env = {
         .garnet_gl_fallback = getenv("GARNET_GL_FALLBACK"),
         .glfw_zink_egl = getenv("GLFW_ZINK_EGL"),
         .denylist_path_override = getenv("GARNET_GL_DENYLIST_PATH"),
         .home_dir = getenv("HOME"),
+        .garnet_gl_zink = getenv("GARNET_GL_ZINK"),
+        .routing_path_override = getenv("GARNET_GL_ROUTING_PATH"),
+        .java_tool_options = java_tool_opts,
     };
 
-    if ((env.garnet_gl_fallback && strcmp(env.garnet_gl_fallback, "1") == 0) ||
-        (env.glfw_zink_egl && strcmp(env.glfw_zink_egl, "0") == 0)) {
+    if (env_forces_fallback(&env))
         return true;
-    }
 
     char exec_buf[GARNET_GL_PATH_CAP];
     exec_buf[0] = '\0';
@@ -733,13 +1273,20 @@ garnet_gl_should_fallback_current_process(void)
         exec_path = heap_resolved ? heap_resolved : raw_exec;
     }
 
+    bool explicit_lwjgl = current_process_has_explicit_lwjgl_zink_argv() ||
+                          garnet_gl_has_explicit_lwjgl_zink_arg(java_tool_opts) ||
+                          garnet_gl_has_explicit_lwjgl_zink_arg(underscore_java_opts);
+
     garnet_gl_process_identity proc = {
         .bundle_id = bundle_buf[0] != '\0' ? bundle_buf : NULL,
         .executable_path = exec_path,
         .basename = path_basename_ptr(exec_path),
+        .explicit_lwjgl_zink = explicit_lwjgl,
     };
 
-    bool res = garnet_gl_should_fallback_ex(&env, &proc, GARNET_GL_SYSTEM_DENYLIST_PATH);
+    bool res = garnet_gl_should_fallback_v2(&env, &proc,
+                                            GARNET_GL_SYSTEM_ROUTING_PATH,
+                                            GARNET_GL_SYSTEM_DENYLIST_PATH);
     free(heap_resolved);
     free(heap_exec);
     return res;
