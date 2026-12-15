@@ -25,16 +25,20 @@ constexpr uint32_t kHdmiTmdsMaxCharRateKhz    = 600000u; // HDMI 2.0 TMDS DIO ce
 constexpr uint32_t kDviMaxPixelClockKhz       = 165000u; // Single-link DVI baseline
 constexpr uint32_t kMaxOtgPollIters           = 5000u;   // 50 ms at 10 us/step
 constexpr uint32_t kMaxFifoPollIters          = 2000u;   // 20 ms at 10 us/step
-constexpr uint32_t kMaxFrlReadyPolls          = 200u;    // 200 ms at 1 ms/step (HDMI 2.1a LTS:2)
+constexpr uint32_t kMaxFrlReadyPolls          = 200u;    // 1000 ms at 5 ms/step (HDMI 2.1a LTS:2)
 constexpr uint32_t kMaxFrlTrainSteps          = 64u;     // Bounded LTS:3 training pattern exchanges
 constexpr uint32_t kMaxFrlUpdatePolls         = 200u;    // 200 ms per LTS:3 FLT_UPDATE step (T_FLT)
 constexpr uint32_t kMaxFrlStartPolls          = 200u;    // 200 ms LTS:P FRL_START poll
 constexpr uint64_t kMaxFrlTrainBudgetUs       = 2000000ULL; // 2 s hard cap across all LTS:3 retries
-constexpr uint32_t kFrlPostXmitDisableSettleUs = 15000u; // 15 ms sink RX settle after TMDS xmit disable
+constexpr uint32_t kFrlPostXmitDisableSettleUs = 50000u; // 50 ms sink RX settle after TMDS xmit disable
 constexpr uint32_t kFrlScdcMaxRetries         = 12u;     // Bounded transient SCDC I2C retries (~55 ms window)
 constexpr uint32_t kFrlScdcRetryBackoffUs     = 5000u;   // 5 ms backoff between transient SCDC retries
-constexpr uint32_t kFrlPollNackBackoffUs      = 5000u;   // 5 ms backoff on transient NACK inside 200 ms poll loops
-constexpr uint32_t kFrlFallbackSettleMs       = 40u;     // 40 ms sink MCU settle before post-FRL fallback modeset
+constexpr uint32_t kFrlPollStepUs             = 5000u;   // 5 ms gentle SCDC poll interval (avoids 1 kHz MCU NACKs)
+constexpr uint32_t kFrlPollNackBackoffUs      = 5000u;   // 5 ms backoff on transient NACK inside poll loops
+constexpr uint32_t kFrlPostClearSettleUs      = 10000u;  // 10 ms sink settle after clearing FLT_UPDATE
+constexpr uint32_t kFrlFallbackSettleMs       = 40u;     // Minimum sink settle before post-FRL fallback modeset
+constexpr uint32_t kFrlFallbackReadyBudgetMs  = 400u;    // Bounded SCDC 0x01 readiness wait before fallback
+constexpr uint32_t kFrlFallbackReadyStepMs    = 20u;     // Poll step while waiting for sink SCDC recovery
 constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 
 // Default-ON boot-arg latch helpers for garnet-hdmi-frl (garnet-hdmi-frl=0 disables FRL).
@@ -781,7 +785,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 
 	bool fltReady = false;
 	bool fltReadyAnyReadOk = false;
-	const uint32_t readyBudgetUs = kMaxFrlReadyPolls * 1000u;
+	const uint32_t readyBudgetUs = kMaxFrlReadyPolls * kFrlPollStepUs;
 	for (uint32_t elapsedUs = 0u; elapsedUs < readyBudgetUs; ) {
 		uint8_t st0 = 0u;
 		if (!hw.scdcRead(hw.cookie, ddcLine, kScdcStatusFlags0, &st0, 1u)) {
@@ -796,8 +800,8 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			fltReady = true;
 			break;
 		}
-		hw.delayUs(hw.cookie, 1000u);
-		elapsedUs += 1000u;
+		hw.delayUs(hw.cookie, kFrlPollStepUs);
+		elapsedUs += kFrlPollStepUs;
 	}
 	if (!fltReady) {
 		recordDiag(FrlTrainStage::FltReadyPoll, kScdcStatusFlags0);
@@ -886,8 +890,8 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 				budgetExpired = true;
 				break;
 			}
-			hw.delayUs(hw.cookie, 1000u);
-			elapsedUs += 1000u;
+			hw.delayUs(hw.cookie, kFrlPollStepUs);
+			elapsedUs += kFrlPollStepUs;
 		}
 		if (!gotUpdate) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
@@ -1001,11 +1005,13 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			}
 		}
 
-		// Acknowledge FLT_UPDATE (W1C) after transmitter has applied new LTP/FFE.
+		// Acknowledge FLT_UPDATE (W1C) after transmitter has applied new LTP/FFE,
+		// then allow the sink RX to evaluate the new training pattern before polling.
 		const uint8_t clrUpd = kScdcUpdFltUpdate;
 		if (!scdcWriteRetry(FrlTrainStage::LtpClearUpdate, kScdcUpdateFlags0, &clrUpd, 1u)) {
 			return res;
 		}
+		hw.delayUs(hw.cookie, kFrlPostClearSettleUs);
 	}
 
 	if (!patternsPassed) {
@@ -1046,8 +1052,8 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			frlStarted = true;
 			break;
 		}
-		hw.delayUs(hw.cookie, 1000u);
-		elapsedUs += 1000u;
+		hw.delayUs(hw.cookie, kFrlPollStepUs);
+		elapsedUs += kFrlPollStepUs;
 	}
 	if (!frlStarted) {
 		const uint8_t zero = 0u;
@@ -1086,6 +1092,25 @@ struct HdmiPriorLink {
 	FrlRate  frlRate { FrlRate::None };
 	bool     scdcPresent { false };
 };
+
+// Return true when a failed FRL switch already rolled back to the exact non-FRL TMDS link
+// that a fallback plan would reprogram (same timing, transport, bpc, clock, SCDC config,
+// and SDR state), allowing callers to reuse the restored link without a redundant teardown.
+inline bool should_skip_redundant_tmds_fallback(bool rolledBack,
+                                                bool sameTiming,
+                                                bool priorHdr,
+                                                const HdmiPriorLink &prior,
+                                                const HdmiModePlan &fbPlan) {
+	if (!rolledBack || !sameTiming || priorHdr || fbPlan.hdr10) return false;
+	if (fbPlan.status != HdmiPlanStatus::Ok || fbPlan.useDsc) return false;
+	if (fbPlan.transport == HdmiTransport::None || fbPlan.transport == HdmiTransport::HdmiFrl) {
+		return false;
+	}
+	return prior.transport == fbPlan.transport &&
+	       prior.bpc == fbPlan.bpc &&
+	       prior.pixelClockKhz == fbPlan.pixelClockKhz &&
+	       prior.scdcTmdsConfig == fbPlan.scdcTmdsConfig;
+}
 
 enum class HdmiSwitchStatus : uint32_t {
 	Ok = 0u,

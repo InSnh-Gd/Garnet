@@ -91,10 +91,12 @@ static uint32_t mock_rd(void *cookie, uint32_t seg, uint32_t off)
             val |= DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK;
         }
     } else if (seg == 3u && off == DCN41_SEG3_HDMI_TB_ENC_CONTROL) {
+        val &= ~DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
         if ((val & DCN41_HDMI_TB_CTRL_RESET_MASK) != 0u) {
             val |= DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
         }
     } else if (seg == 3u && off == DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) {
+        val &= ~DCN41_HDMI_SE_FIFO_RESET_DONE_MASK;
         if ((val & DCN41_HDMI_SE_FIFO_RESET_MASK) != 0u) {
             val |= DCN41_HDMI_SE_FIFO_RESET_DONE_MASK;
         }
@@ -333,10 +335,12 @@ static void test_hpo_register_lifecycle(void)
           DCN41_HPO_TOP_CLK_HDMI_UNMASK && (DCN41_HPO_TOP_CLK_HDMI_UNMASK & 0x30u) == 0x30u,
           "HPO_TOP HDMI clocks unmasked including HPO_SOCCLK");
     CHECK((mock_get(&m, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL) & DCN41_HDMICHARCLK0_EN_MASK) == 0u &&
-          (mock_get(&m, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 2u) & DCN41_PHYSYMCLK_SRC_SEL_MASK) == 0u,
-          "enable_stream_clocks does not mux HDMICHARCLK0 or PHYCSYMCLK before PHY enable");
+          (mock_get(&m, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 2u) & DCN41_PHYSYMCLK_SRC_SEL_MASK) == 0u &&
+          (mock_get(&m, 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE) &
+           DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_DIG,
+          "enable_stream_clocks does not mux HDMICHARCLK0, PHYCSYMCLK, or PHY_MUX2 before PHY enable");
 
-    /* 1b. Enable char clocks on PHY 2 after PHY enable. */
+    /* 1b. Enable char clocks and PHY_MUX on PHY 2 after PHY enable. */
     CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, 2u) == DCN41_FRL_OK, "enable_char_clocks ok");
     CHECK((mock_get(&m, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL) &
            (DCN41_HDMICHARCLK0_SRC_SEL_MASK | DCN41_HDMICHARCLK0_EN_MASK)) ==
@@ -345,6 +349,10 @@ static void test_hpo_register_lifecycle(void)
     CHECK((mock_get(&m, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 2u) & DCN41_PHYSYMCLK_SRC_SEL_MASK) ==
           (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT),
           "PHYCSYMCLK sourced from PHYD18CLK");
+    CHECK((mock_get(&m, 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE) &
+           (DCN41_PHY_MUX_ENC_TYPE_MASK | DCN41_PHY_MUX_HPO_HDMI_SEL_MASK)) ==
+          DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL,
+          "PHY_MUX2 routed to HPO HDMI_FRL (1) with HPO_HDMI_ENC_SEL=0");
 
     /* 2. Enable FRL link encoder (FRL6 = 4 lanes) in training mode, set per-lane LTP, then exit training. */
     CHECK(dcn41_hpo_hdmi_link_enable(&io, 6u, true) == DCN41_FRL_OK, "link_enable FRL6 ok");
@@ -356,9 +364,21 @@ static void test_hpo_register_lifecycle(void)
     uint8_t ltps[4] = { 5u, 6u, 7u, 8u };
     CHECK(dcn41_hpo_hdmi_link_set_training(&io, 6u, true, ltps) == DCN41_FRL_OK, "set_training ok");
     uint32_t cfg = mock_get(&m, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG);
-    CHECK(((cfg >> 16) & 0x0Fu) == 5u && ((cfg >> 20) & 0x0Fu) == 6u &&
-          ((cfg >> 24) & 0x0Fu) == 7u && ((cfg >> 28) & 0x0Fu) == 8u,
-          "all 4 lane LTP nibbles programmed");
+    CHECK(((cfg >> 16) & 0x0Fu) == 4u && ((cfg >> 20) & 0x0Fu) == 5u &&
+          ((cfg >> 24) & 0x0Fu) == 6u && ((cfg >> 28) & 0x0Fu) == 7u,
+          "all 4 lane LTP nibbles programmed 0-based (SCDC 5..8 -> HW 4..7)");
+
+    uint8_t ltps_partial[4] = { 0u, 2u, 0u, 8u };
+    CHECK(dcn41_hpo_hdmi_link_set_training(&io, 6u, true, ltps_partial) == DCN41_FRL_OK,
+          "set_training partial update ok");
+    cfg = mock_get(&m, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG);
+    CHECK(((cfg >> 16) & 0x0Fu) == 4u && ((cfg >> 20) & 0x0Fu) == 1u &&
+          ((cfg >> 24) & 0x0Fu) == 6u && ((cfg >> 28) & 0x0Fu) == 7u,
+          "SCDC LTP=0 preserves existing lane pattern while 2->1 and 8->7");
+
+    uint8_t ltps_bad[4] = { 9u, 1u, 1u, 1u };
+    CHECK(dcn41_hpo_hdmi_link_set_training(&io, 6u, true, ltps_bad) == DCN41_FRL_E_ARG,
+          "SCDC LTP > 8 rejected with DCN41_FRL_E_ARG");
 
     CHECK(dcn41_hpo_hdmi_link_set_training(&io, 6u, false, NULL) == DCN41_FRL_OK, "exit training ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG) & DCN41_HDMI_FRL_CFG_TRAINING_EN_MASK) == 0u,
@@ -389,6 +409,15 @@ static void test_hpo_register_lifecycle(void)
     CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK, "stream_configure ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
           (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT), "TB DSC_MODE enabled");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_DB_CONTROL) & DCN41_HDMI_TB_DB_DISABLE_MASK) != 0u,
+          "TB DB_DISABLE set during initial configuration");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PACKET_CONTROL) & DCN41_HDMI_TB_PKT_MAX_PER_LINE_MASK) != 0u,
+          "TB MAX_PACKETS_PER_LINE programmed");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_VBI_PACKET_CONTROL1) &
+           (DCN41_HDMI_TB_VBI1_GC_SEND_MASK | DCN41_HDMI_TB_VBI1_GC_CONT_MASK |
+            DCN41_HDMI_TB_VBI1_ACP_SEND_MASK)) ==
+          (DCN41_HDMI_TB_VBI1_GC_SEND_MASK | DCN41_HDMI_TB_VBI1_GC_CONT_MASK),
+          "TB VBI1 enables GC_SEND|GC_CONT and clears ACP_SEND");
     CHECK(mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_HC_ACTIVE_BLANK) ==
           ((scfg.tb.hc_active_target & 0x7FFFu) | ((scfg.tb.hc_blank_target & 0x7FFFu) << 16)),
           "HC_ACTIVE_BLANK programmed");
@@ -427,6 +456,9 @@ static void test_hpo_register_lifecycle(void)
     CHECK(dcn41_hpo_hdmi_stream_disable(&io, 1u) == DCN41_FRL_OK, "stream_disable ok");
     CHECK(dcn41_hpo_hdmi_link_disable(&io) == DCN41_FRL_OK, "link_disable ok");
     CHECK(dcn41_hpo_hdmi_disable_clocks(&io, 1u, 2u) == DCN41_FRL_OK, "disable_clocks ok");
+    CHECK((mock_get(&m, 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE) &
+           DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_DIG,
+          "PHY_MUX2 restored to DIG (0)");
     CHECK((mock_get(&m, 2u, DCN41_SEG2_OTG0_CONTROL + 1u * DCN41_SEG2_OTG_STRIDE) &
            DCN41_OTG_OUT_MUX_MASK) == 0u, "OTG1 OUT_MUX restored to DIO (0)");
     CHECK(m.allow.refused == 0u, "zero allowlist refusals across full lifecycle");

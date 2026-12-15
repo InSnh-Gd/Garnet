@@ -416,13 +416,12 @@ inline bool build_dmub_hdmi_frl_phy_cmd(rdna4dpms::DmubCmd *cmd,
 		return true;
 	}
 	if (action == 2u) {
-		const uint8_t laneMask = static_cast<uint8_t>((1u << rate.lanes) - 1u);
 		rdna4dpms::build_dmub_transmitter_control(
 		    cmd, phyId, rdna4dpms::kAtomXmitSetDrive,
-		    static_cast<uint8_t>(ffeLevel & 0x0Fu),
+		    static_cast<uint8_t>(ffeLevel & 0x03u),
 		    rate.lanes, rate.char_clk_khz, hpdSel,
 		    /*digFeSel=*/0u, rdna4dpms::kConnObjIdHdmiA, /*hpoInstance=*/0u,
-		    laneMask);
+		    /*txffeLaneSel=*/0u);
 		return true;
 	}
 	return false;

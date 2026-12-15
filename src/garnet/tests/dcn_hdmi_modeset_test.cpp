@@ -512,9 +512,11 @@ struct FakeHdmiHw {
 			           ? (DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK)
 			           : 0u);
 		} else if (absDw == seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL) {
-			if ((val & DCN41_HDMI_TB_CTRL_RESET_MASK) != 0u) val |= DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
+			val = (val & ~DCN41_HDMI_TB_CTRL_RESET_DONE_MASK) |
+			      ((val & DCN41_HDMI_TB_CTRL_RESET_MASK) ? DCN41_HDMI_TB_CTRL_RESET_DONE_MASK : 0u);
 		} else if (absDw == seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) {
-			if ((val & DCN41_HDMI_SE_FIFO_RESET_MASK) != 0u) val |= DCN41_HDMI_SE_FIFO_RESET_DONE_MASK;
+			val = (val & ~DCN41_HDMI_SE_FIFO_RESET_DONE_MASK) |
+			      ((val & DCN41_HDMI_SE_FIFO_RESET_MASK) ? DCN41_HDMI_SE_FIFO_RESET_DONE_MASK : 0u);
 		}
 		s->regs[absDw] = val;
 		++s->writeCount;
@@ -938,7 +940,7 @@ void test_frl_training_state_machine() {
 	// 6. Exhausted SCDC I2C error populates complete FrlTrainDiag (stage/off/i2cStatus/arb/sw)
 	{
 		FakeHdmiHw hw {};
-		hw.failScdcReadCount = 100u; // persistent NACK across entire 200 ms FltReadyPoll window
+		hw.failScdcReadCount = 250u; // persistent NACK across entire 1000 ms FltReadyPoll window
 		hw.failScdcReadOff = kScdcStatusFlags0;
 		hw.scdcLastErrStatus = 7u; // RDNA4DR_NACK
 		hw.scdcLastErrArb = 0x00100004u;
@@ -1015,6 +1017,23 @@ void test_frl_training_state_machine() {
 		const auto fbHdrNoDsc = plan_hdmi_frl_fallback_mode(t4k60, capsNoDsc, scdcOk, base10Hdr, true, true, true);
 		expect(fbHdrNoDsc.status != HdmiPlanStatus::Ok,
 		       "4K60 10bpc HDR10 without DSC fails closed instead of downgrading HDR10 to 8bpc TMDS");
+
+		const HdmiPriorLink prior4k60Tmds8 {
+			HdmiTransport::HdmiTmds, 594000u, 8u,
+			static_cast<uint8_t>(kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+			FrlRate::None, true
+		};
+		expect(should_skip_redundant_tmds_fallback(true, true, false, prior4k60Tmds8, fbTmds),
+		       "rolled-back identical 8bpc TMDS fallback is reused without redundant teardown");
+		expect(!should_skip_redundant_tmds_fallback(false, true, false, prior4k60Tmds8, fbTmds) &&
+		       !should_skip_redundant_tmds_fallback(true, false, false, prior4k60Tmds8, fbTmds) &&
+		       !should_skip_redundant_tmds_fallback(true, true, true, prior4k60Tmds8, fbTmds) &&
+		       !should_skip_redundant_tmds_fallback(true, true, false, prior4k60Tmds8, fbDsc),
+		       "redundant TMDS fallback skip requires rollback, sameTiming, SDR, and non-FRL match");
+		expect(kMaxFrlReadyPolls == 200u && kFrlPollStepUs == 5000u &&
+		       kFrlPostXmitDisableSettleUs == 50000u && kFrlPostClearSettleUs == 10000u &&
+		       kFrlFallbackReadyBudgetMs == 400u,
+		       "FRL SCDC poll and settle timing budgets match HDMI 2.1a LTS:2/LTS:3 cadence");
 	}
 
 	// 10. Multi-ten-ms transient SCDC NACK burst during LTS:3 FltUpdatePoll recovers within 200 ms T_FLT;
@@ -2497,12 +2516,20 @@ void test_hpo_frl_dsc_cvtem_and_matrix() {
 		       "CVTEM EMP 6-packet round-trip reconstructs 128-byte DSC 1.2a PPS bit-exact");
 
 		// DMUB FRL PHY command builder for enable, FFE drive, and disable
+		static_assert(rdna4dpms::kDigModeHdmiFrl == 4u,
+		              "ATOM_ENCODER_MODE_HDMI_FRL must be 4 (not DP 128b/132b 6)");
 		rdna4dpms::DmubCmd cmdOn {}, cmdFfe {}, cmdOff {};
 		expect(build_dmub_hdmi_frl_phy_cmd(&cmdOn, 2u, 1u, 1u, 6u, 0u) &&
 		       build_dmub_hdmi_frl_phy_cmd(&cmdFfe, 2u, 1u, 2u, 6u, 3u) &&
 		       build_dmub_hdmi_frl_phy_cmd(&cmdOff, 2u, 1u, 0u, 0u, 0u) &&
 		       !build_dmub_hdmi_frl_phy_cmd(&cmdOn, 2u, 1u, 1u, 7u, 0u),
 		       "build_dmub_hdmi_frl_phy_cmd validates rate & builds enable/FFE/disable");
+		expect(((cmdOn.dw[1] >> 16) & 0xFFu) == rdna4dpms::kDigModeHdmiFrl &&
+		       cmdOn.dw[2] == 66666u &&
+		       ((cmdOff.dw[1] >> 16) & 0xFFu) == rdna4dpms::kDigModeHdmiFrl &&
+		       ((cmdFfe.dw[1] >> 16) & 0xFFu) == 3u &&
+		       (cmdFfe.dw[4] & 0xFFu) == 0u,
+		       "DMUB FRL PHY commands encode digmode=4, symclk_10khz, and TxFFE modeLaneSet=ffeLevel & 3, txffeLaneSel=0");
 	}
 
 	// 4. End-to-end switch_hdmi_mode: TMDS 4K60 -> HPO FRL6 + DSC 1.2a 4K160 HDR10 -> rollback -> clean TMDS switch.
@@ -2617,7 +2644,7 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] = priDivBits;
 		hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl]  = 0x6u; // sibling OTG0 DTBCLK_P on
 		hw.activeFramePeriodUs = 8333ULL;
-		hw.fltUpdateDelayPolls = 100u; // 100 ms per step (> old 64 ms cap)
+		hw.fltUpdateDelayPolls = 20u; // 100 ms per step at 5 ms/poll (> old 64 ms cap)
 		hw.frlScript = {
 			{ 0x55u, 0x55u }, // LTP5
 			{ 0xEEu, 0xEEu }, // FFE change -> must invoke action=4 (not action=1)

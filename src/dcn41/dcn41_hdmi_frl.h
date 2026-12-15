@@ -57,8 +57,17 @@ extern "C" {
 #define DCN41_SEG2_HDMISTREAMCLK_CNTL               0x0059u
 #define DCN41_SEG2_DCCG_GATE_DISABLE_CNTL3          0x005au
 #define DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM         0x005bu
+#define DCN41_SEG2_PHY_MUX0_CONTROL                 0x179au
+#define DCN41_SEG2_PHY_MUX_STRIDE                   0x0003u
 #define DCN41_SEG2_OTG0_CONTROL                     0x1b43u
 #define DCN41_SEG2_OTG_STRIDE                       0x0080u
+
+#define DCN41_PHY_MUX_ENC_TYPE_MASK                 0x00000003u
+#define DCN41_PHY_MUX_ENC_TYPE_DIG                  0u
+#define DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL             1u
+#define DCN41_PHY_MUX_ENC_TYPE_DP_128B132B          2u
+#define DCN41_PHY_MUX_HPO_HDMI_SEL_SHIFT            4u
+#define DCN41_PHY_MUX_HPO_HDMI_SEL_MASK             0x00000070u
 
 #define DCN41_HDMICHARCLK0_EN_MASK                  0x00000001u
 #define DCN41_HDMICHARCLK0_SRC_SEL_SHIFT            4u
@@ -157,6 +166,12 @@ extern "C" {
 #define DCN41_HDMI_TB_PF_DSC_MODE_SHIFT             24u
 #define DCN41_HDMI_TB_PF_DSC_MODE_MASK              0x03000000u
 
+#define DCN41_HDMI_TB_PKT_MAX_PER_LINE_MASK         0x0000001Fu
+#define DCN41_HDMI_TB_VBI1_GC_SEND_MASK             0x00000001u
+#define DCN41_HDMI_TB_VBI1_GC_CONT_MASK             0x00000002u
+#define DCN41_HDMI_TB_VBI1_ACP_SEND_MASK            0x00000100u
+#define DCN41_HDMI_TB_DB_DISABLE_MASK               0x00001000u
+
 #define DCN41_HDMI_TB_GC_AVMUTE_MASK                0x00000001u
 #define DCN41_HDMI_TB_GC_AVMUTE_CONT_MASK           0x00000004u
 #define DCN41_HDMI_TB_GC_DEFAULT_PHASE_MASK         0x00000010u
@@ -188,6 +203,7 @@ extern "C" {
 #define DCN41_HDMI_FRL_CFG_SCRAMBLER_DIS_MASK       0x00000004u
 #define DCN41_HDMI_FRL_CFG_LANE_LTP_SHIFT(lane)     (16u + (lane) * 4u)
 #define DCN41_HDMI_FRL_CFG_LANE_LTP_MASK(lane)      (0x0Fu << (16u + (lane) * 4u))
+#define DCN41_HDMI_FRL_CFG2_RC_COMPRESS_DIS_MASK    0x02000000u
 
 #define DCN41_HDMI_FRL_MEM_PWR_DIS_MASK             0x00000001u
 #define DCN41_HDMI_FRL_MEM_PWR_FORCE_MASK           0x00000006u
