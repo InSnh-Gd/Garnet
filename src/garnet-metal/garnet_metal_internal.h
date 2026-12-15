@@ -300,6 +300,13 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_fn)(VkDevice dev,
                                                    bool writable,
                                                    VkDeviceMemory *out_mem);
 
+typedef VkResult (*rdna4_darwin_import_vram_bo_v2_fn)(VkDevice dev,
+                                                      uint32_t bo_handle,
+                                                      uint64_t bo_size,
+                                                      bool writable,
+                                                      bool allow_dcc,
+                                                      VkDeviceMemory *out_mem);
+
 /* Startup RADV VK_IMAGE_TILING_LINEAR capability probe bits for IOAccelResource2 ioaccel_vram. */
 #define GM_IOACCEL_LIN_FMT_BGRA8      (1u << 0)
 #define GM_IOACCEL_LIN_FMT_RGBA8      (1u << 1)
@@ -707,8 +714,9 @@ typedef struct {
     uint32_t              pm4IbSize;
     uint32_t              pm4CtxId;
     gm_pm4_ib_ring_t      pm4IbRing;
-    rdna4_darwin_rdna4n_call_fn    radvRdna4nCall;
-    rdna4_darwin_import_vram_bo_fn radvImportVramBo;
+    rdna4_darwin_rdna4n_call_fn       radvRdna4nCall;
+    rdna4_darwin_import_vram_bo_fn    radvImportVramBo;
+    rdna4_darwin_import_vram_bo_v2_fn radvImportVramBoV2;
     uint32_t              ioAccelLinearFmtMask;
     char                  osVersion[64];
     char                  radvUuid8[16];

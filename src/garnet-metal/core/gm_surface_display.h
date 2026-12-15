@@ -558,16 +558,28 @@ static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
 /* GFX12 / DCN 4.01 ioaccel_vram swizzle modes (matches DML 2.1 and drm_fourcc.h). */
 #define GM_IOACCEL_SWIZZLE_LINEAR    0u
 #define GM_IOACCEL_SWIZZLE_64KB_2D   3u
+#define GM_IOACCEL_DCC_BLK_64B       0u
+#define GM_IOACCEL_DCC_BLK_128B      1u
+#define GM_IOACCEL_DCC_BLK_256B      2u
 
 /* Canonical AMD GFX12 DRM format modifiers (drm_fourcc.h):
- *   DRM_FORMAT_MOD_VENDOR_AMD (0x02) << 56 | TILE << 8 | TILE_VERSION (5 = GFX12). */
-#define GM_DRM_MOD_LINEAR            UINT64_C(0)
-#define GM_DRM_MOD_AMD_GFX12_64K_2D  ((UINT64_C(0x02) << 56) | (UINT64_C(3) << 8) | UINT64_C(5))
+ *   DRM_FORMAT_MOD_VENDOR_AMD (0x02) << 56 | DCC_MAX_COMPRESSED_BLOCK << 18 |
+ *   DCC << 13 | TILE << 8 | TILE_VERSION (5 = GFX12). */
+#define GM_DRM_MOD_LINEAR                     UINT64_C(0)
+#define GM_DRM_MOD_AMD_GFX12_64K_2D           ((UINT64_C(0x02) << 56) | (UINT64_C(3) << 8) | UINT64_C(5))
+#define GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B  (GM_DRM_MOD_AMD_GFX12_64K_2D | (UINT64_C(1) << 13) | (UINT64_C(1) << 18))
+#define GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B  (GM_DRM_MOD_AMD_GFX12_64K_2D | (UINT64_C(1) << 13) | (UINT64_C(2) << 18))
 
-/* Compatible ABI 2.2 import flag and packed status/swizzle decoding masks
+/* Compatible ABI 2.2 import flags and packed status/swizzle/DCC decoding masks
  * (kept in sync with src/garnet/src/GarnetNativeABI.h). */
 #ifndef RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D
 #define RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D (1u << 2)
+#endif
+#ifndef RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D   (1u << 3)
+#endif
+#ifndef RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B     (1u << 4)
 #endif
 #ifndef RDNA4N_IOACCEL_STATUS_CODE_MASK
 #define RDNA4N_IOACCEL_STATUS_CODE_MASK    0x0000FFFFu
@@ -578,9 +590,23 @@ static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
 #ifndef RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK  0x7u
 #endif
+#ifndef RDNA4N_IOACCEL_STATUS_DCC_BIT
+#define RDNA4N_IOACCEL_STATUS_DCC_BIT           (1u << 19)
+#endif
+#ifndef RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT
+#define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT 20u
+#endif
+#ifndef RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK
+#define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK  0x3u
+#endif
 
 /* Default-ON 2D tiled ioaccel_vram scanout unless GARNET_TILED_SCANOUT=0 is set. */
 static inline bool gm_ioaccel_tiled_scanout_env_enabled(const char *env_val) {
+    return !(env_val && env_val[0] == '0' && env_val[1] == '\0');
+}
+
+/* Default-ON GFX12 Inline DCC ioaccel_vram scanout unless GARNET_DCC_SCANOUT=0 is set. */
+static inline bool gm_ioaccel_dcc_scanout_env_enabled(const char *env_val) {
     return !(env_val && env_val[0] == '0' && env_val[1] == '\0');
 }
 
@@ -636,17 +662,29 @@ static inline uint32_t gm_ioaccel_import_status_swizzle(uint32_t raw_status) {
     return (raw_status >> RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT) & RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK;
 }
 
+static inline bool gm_ioaccel_import_status_dcc(uint32_t raw_status) {
+    return (raw_status & RDNA4N_IOACCEL_STATUS_DCC_BIT) != 0u;
+}
+
+static inline uint32_t gm_ioaccel_import_status_dcc_max_blk(uint32_t raw_status) {
+    return (raw_status >> RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT) & RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK;
+}
+
 /* Validate kernel-returned RDNA4N_SEL_IOACCEL_RES_IMPORT status/geometry and select the
- * matching DRM format modifier (linear or GFX12 64KB_2D). Fails closed on any mismatch. */
-static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
-                                                     bool caller_allowed_tiled,
-                                                     uint32_t width,
-                                                     uint32_t height,
-                                                     uint32_t bpe,
-                                                     uint32_t vram_pitch,
-                                                     uint64_t bo_size,
-                                                     uint32_t *out_swizzle,
-                                                     uint64_t *out_drm_modifier) {
+ * matching DRM format modifier (linear, GFX12 64KB_2D, or GFX12 64KB_2D + Inline DCC).
+ * Fails closed on any mismatch or unauthorized DCC return. */
+static inline bool gm_ioaccel_import_select_modifier_ex(uint32_t raw_status,
+                                                        bool caller_allowed_tiled,
+                                                        bool caller_allowed_dcc,
+                                                        uint32_t width,
+                                                        uint32_t height,
+                                                        uint32_t bpe,
+                                                        uint32_t vram_pitch,
+                                                        uint64_t bo_size,
+                                                        uint32_t *out_swizzle,
+                                                        bool *out_dcc,
+                                                        uint32_t *out_dcc_max_blk,
+                                                        uint64_t *out_drm_modifier) {
     if (gm_ioaccel_import_status_code(raw_status) != 0u) {
         return false;
     }
@@ -654,7 +692,9 @@ static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
         return false;
     }
     const uint32_t sw = gm_ioaccel_import_status_swizzle(raw_status);
+    const bool dcc = gm_ioaccel_import_status_dcc(raw_status);
     if (sw == GM_IOACCEL_SWIZZLE_LINEAR) {
+        if (dcc) return false;
         const uint64_t min_pitch = (uint64_t)width * (uint64_t)bpe;
         if (min_pitch == 0ull || (uint64_t)vram_pitch < min_pitch || (vram_pitch & 255u) != 0u) {
             return false;
@@ -664,6 +704,8 @@ static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
             return false;
         }
         if (out_swizzle) *out_swizzle = GM_IOACCEL_SWIZZLE_LINEAR;
+        if (out_dcc) *out_dcc = false;
+        if (out_dcc_max_blk) *out_dcc_max_blk = GM_IOACCEL_DCC_BLK_256B;
         if (out_drm_modifier) *out_drm_modifier = GM_DRM_MOD_LINEAR;
         return true;
     }
@@ -677,11 +719,40 @@ static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
         if (vram_pitch != exp_pitch || (vram_pitch & 255u) != 0u || bo_size < min_bytes) {
             return false;
         }
+        uint64_t mod = GM_DRM_MOD_AMD_GFX12_64K_2D;
+        uint32_t max_blk = GM_IOACCEL_DCC_BLK_256B;
+        if (dcc) {
+            if (!caller_allowed_dcc) return false;
+            max_blk = gm_ioaccel_import_status_dcc_max_blk(raw_status);
+            if (max_blk == GM_IOACCEL_DCC_BLK_256B) {
+                mod = GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B;
+            } else if (max_blk == GM_IOACCEL_DCC_BLK_128B) {
+                mod = GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B;
+            } else {
+                return false;
+            }
+        }
         if (out_swizzle) *out_swizzle = GM_IOACCEL_SWIZZLE_64KB_2D;
-        if (out_drm_modifier) *out_drm_modifier = GM_DRM_MOD_AMD_GFX12_64K_2D;
+        if (out_dcc) *out_dcc = dcc;
+        if (out_dcc_max_blk) *out_dcc_max_blk = max_blk;
+        if (out_drm_modifier) *out_drm_modifier = mod;
         return true;
     }
     return false;
+}
+
+static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
+                                                     bool caller_allowed_tiled,
+                                                     uint32_t width,
+                                                     uint32_t height,
+                                                     uint32_t bpe,
+                                                     uint32_t vram_pitch,
+                                                     uint64_t bo_size,
+                                                     uint32_t *out_swizzle,
+                                                     uint64_t *out_drm_modifier) {
+    return gm_ioaccel_import_select_modifier_ex(raw_status, caller_allowed_tiled, false,
+                                                width, height, bpe, vram_pitch, bo_size,
+                                                out_swizzle, NULL, NULL, out_drm_modifier);
 }
 
 /* Shared-VRAM IOSurface VkImage usage mask (linear and GFX12 SW_64KB_2D).

@@ -2671,18 +2671,72 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert((rws_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0u);
     assert((rws_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u);
 
-    /* 5. Production wiring check in garnet_textures.m: tiled modifier probe, import flag,
-     * shared-VRAM usage helper (with INPUT_ATTACHMENT_BIT), and fail-closed linear-fallback guard. */
+    /* 5. GFX12 Inline DCC kill-switch, modifier encoding, and v2-dlsym fail-closed fallback. */
+    assert(gm_ioaccel_dcc_scanout_env_enabled(NULL));
+    assert(gm_ioaccel_dcc_scanout_env_enabled(""));
+    assert(gm_ioaccel_dcc_scanout_env_enabled("1"));
+    assert(!gm_ioaccel_dcc_scanout_env_enabled("0"));
+    assert(GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B == UINT64_C(0x0200000000082305));
+    assert(GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B == UINT64_C(0x0200000000042305));
+    assert(RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D == (1u << 3));
+    assert(RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B == (1u << 4));
+    assert(RDNA4N_IOACCEL_STATUS_DCC_BIT == (1u << 19));
+
+    const uint32_t st_dcc_256 =
+        (GM_IOACCEL_SWIZZLE_64KB_2D << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT) |
+        RDNA4N_IOACCEL_STATUS_DCC_BIT |
+        (GM_IOACCEL_DCC_BLK_256B << RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT);
+    const uint32_t st_dcc_128 =
+        (GM_IOACCEL_SWIZZLE_64KB_2D << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT) |
+        RDNA4N_IOACCEL_STATUS_DCC_BIT |
+        (GM_IOACCEL_DCC_BLK_128B << RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT);
+    bool dcc_out = false;
+    uint32_t blk_out = 99u;
+    assert(gm_ioaccel_import_select_modifier_ex(st_dcc_256, true, true, 2560u, 1600u, 4u,
+                                               10240u, 10240ull * 1664ull,
+                                               &sw, &dcc_out, &blk_out, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_64KB_2D && dcc_out &&
+           blk_out == GM_IOACCEL_DCC_BLK_256B && mod == GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B);
+    assert(gm_ioaccel_import_select_modifier_ex(st_dcc_128, true, true, 2560u, 1600u, 4u,
+                                               10240u, 10240ull * 1664ull,
+                                               &sw, &dcc_out, &blk_out, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_64KB_2D && dcc_out &&
+           blk_out == GM_IOACCEL_DCC_BLK_128B && mod == GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B);
+    /* Fail closed when caller did NOT allow DCC (e.g. v2 dlsym absent or GARNET_DCC_SCANOUT=0). */
+    assert(!gm_ioaccel_import_select_modifier_ex(st_dcc_256, true, false, 2560u, 1600u, 4u,
+                                                10240u, 10240ull * 1664ull,
+                                                &sw, &dcc_out, &blk_out, &mod));
+    assert(!gm_ioaccel_import_select_modifier(st_dcc_256, true, 2560u, 1600u, 4u,
+                                              10240u, 10240ull * 1664ull, &sw, &mod));
+    /* Fail closed when linear status illegally carries DCC bit or unknown DCC block size. */
+    assert(!gm_ioaccel_import_select_modifier_ex(RDNA4N_IOACCEL_STATUS_DCC_BIT, true, true,
+                                                2560u, 1600u, 4u, 10240u, 16384000ull,
+                                                &sw, &dcc_out, &blk_out, &mod));
+    const uint32_t st_dcc_bad_blk =
+        (GM_IOACCEL_SWIZZLE_64KB_2D << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT) |
+        RDNA4N_IOACCEL_STATUS_DCC_BIT |
+        (3u << RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT);
+    assert(!gm_ioaccel_import_select_modifier_ex(st_dcc_bad_blk, true, true, 2560u, 1600u, 4u,
+                                                10240u, 10240ull * 1664ull,
+                                                &sw, &dcc_out, &blk_out, &mod));
+
+    /* 6. Production wiring check in garnet_textures.m: tiled/DCC modifier probe, import flags,
+     * v2-dlsym graceful fallback, shared-VRAM usage helper, and fail-closed linear-fallback guard. */
     char *tex_src = read_text_file_alloc("../garnet_textures.m");
     if (!tex_src) tex_src = read_text_file_alloc("src/garnet-metal/garnet_textures.m");
     assert(tex_src != NULL);
     const char *imp_fn = strstr(tex_src, "static BOOL gm_ioaccel_vram_import_vk_resources(");
     assert(imp_fn != NULL);
     assert(strstr(tex_src, "GARNET_TILED_SCANOUT") != NULL);
+    assert(strstr(tex_src, "GARNET_DCC_SCANOUT") != NULL);
     assert(strstr(imp_fn, "gm_ioaccel_vram_image_usage(") != NULL);
     assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D") != NULL);
+    assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B") != NULL);
+    assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B") != NULL);
     assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D") != NULL);
-    assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier(") != NULL);
+    assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D") != NULL);
+    assert(strstr(imp_fn, "radvImportVramBoV2") != NULL);
+    assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier_ex(") != NULL);
     assert(strstr(imp_fn, "swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR") != NULL);
     free(tex_src);
 }
