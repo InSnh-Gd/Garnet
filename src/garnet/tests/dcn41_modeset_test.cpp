@@ -1917,10 +1917,21 @@ __attribute__((noinline)) void testPhysicalResolutionSwitch2kTo4k160AndDownsize(
 }
 
 __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
+	// Verify non-contiguous DCN 4.01 DSCCLK3_DTO_PARAM mapping (0x0045, never 0x006f OTG_PIXEL_RATE_DIV).
+	static_assert(rdna4modeset::seg1DscClkDtoParam(0u) == 0x006cu, "DSCCLK0_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(1u) == 0x006du, "DSCCLK1_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(2u) == 0x006eu, "DSCCLK2_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(3u) == 0x0045u, "DSCCLK3_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(3u) != rdna4modeset::kSeg1OtgPixRateDiv,
+	              "DSCCLK3_DTO_PARAM must never alias OTG_PIXEL_RATE_DIV");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(4u) == 0xFFFFFFFFu, "invalid DSC instance fails closed");
+
 	// Case A: pixClk > maxSinglePipeDppClk triggers 2:1 ODM combine on non-OTG0 (OTG2 + partner 3).
 	{
 		MockDcn mock;
 		initUefiGop2kScaledState(mock, 2u);
+		// Seed OTG0 DPDTO0_INT = 1 (bits [4:1]) to verify DSC3 enable/disable never clobbers OTG_PIXEL_RATE_DIV.
+		mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] = (1u << 1u);
 		const auto hw = mock.makeHw();
 		auto out = makeOut();
 		out.otg = 2u;
@@ -1972,8 +1983,12 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		// Dual DSCC engines (DSC2 + DSC3) enabled with OPTC 2:1 combine + 21-seg DET split.
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 3u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
+		assert(mock.regs[kSeg1 + rdna4modeset::seg1DscClkDtoParam(2u)] == ((1u << 16u) | 1u));
+		assert(mock.regs[kSeg1 + rdna4modeset::kSeg1DscClk3DtoParam] == ((1u << 16u) | 1u));
+		// Sibling OTG0 DPDTO0_INT=1 in OTG_PIXEL_RATE_DIV (0x006f) must remain intact (never clobbered by DSC3).
+		assert(((mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] >> 1u) & 0xFu) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg2);
-		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == ((1u << 2u) | (1u << 3u)));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == 0x50u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl + ob] & 3u) == 1u);
 		assert(mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 3u * rdna4modeset::kSeg3MpccStride] == 3u);
 		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & 0x1fu) == 8u);
@@ -1991,6 +2006,8 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		const auto rDrop = rdna4modeset::applyMode(
 			hw, out, dpcd, t2k60, kDispMax, kDppMax, true, true, false, 8u, 8u, -1, &geom1p);
 		assert(rDrop.status == rdna4modeset::kOk && !rDrop.odmCombined && !rDrop.rolledBack);
+		assert(mock.regs[kSeg1 + rdna4modeset::kSeg1DscClk3DtoParam] == 0u);
+		assert(((mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] >> 1u) & 0xFu) == 1u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == ((1440u << 16) | 2560u));
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((1440u << 16) | 2560u));
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg1);

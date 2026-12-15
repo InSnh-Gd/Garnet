@@ -80,6 +80,45 @@ inline bool should_dispatch_vbl_edge(uint64_t nowNs, uint64_t lastDispatchedNs,
 	return (nowNs - lastDispatchedNs) >= minGapNs;
 }
 
+constexpr uint32_t kVblLeaseSpinRetries  = 10u;   // 10 x 100 us = 1 ms fast spin
+constexpr uint32_t kVblLeaseSleepRetries = 100u;  // 100 x 1 ms = 100 ms bounded wait across modeset/DML leases
+constexpr uint32_t kVblLeaseMaxRetries   = kVblLeaseSpinRetries + kVblLeaseSleepRetries;
+
+// Returns retry wait in microseconds for attempt index [0..kVblLeaseMaxRetries-1], or 0 when exhausted.
+// Uses short spin first (100 us) then sleep-paced waits (1000 us) so VBL arming survives 10..50 ms leases.
+constexpr uint32_t vbl_irq_lease_retry_wait_us(uint32_t attempt) {
+	if (attempt < kVblLeaseSpinRetries) return 100u;
+	if (attempt < kVblLeaseMaxRetries) return 1000u;
+	return 0u;
+}
+
+// Explicit re-arm requests (e.g. after modeset or online state transition) clear a stale
+// tripped storm guard before checking armed state so a transient burst cannot latch VBL off forever.
+inline bool prepare_storm_for_enable(RateStormGuard &g, bool explicitEnable) {
+	if (explicitEnable && g.tripped) {
+		reset_storm(g);
+		return true;
+	}
+	return false;
+}
+
+// Whether a display pipe has a live VBL source capable of retiring async VRAM flips.
+// When hardware VUPDATE_NO_LOCK IRQ remains armed across idle OS setInterruptState(0)
+// toggles, the pipe stays VBL-armed for flip retirement even while OS callback delivery
+// is temporarily muted; modeset, offline, DPMS, unregister, and stop disarm HW VBL.
+constexpr bool vbl_armed_for_flip(bool vblUsed, bool hasProc, bool vblEnabled,
+                                  bool hwVblArmed, bool hasTimer,
+                                  bool online, bool stopping) {
+	return vblUsed && hasProc && online && !stopping &&
+	       (hwVblArmed || (vblEnabled && hasTimer));
+}
+
+// Hardware VBL IRQ stays armed across idle setInterruptState(0) while online; only
+// offline/modeset/DPMS/unregister/stop transitions tear down hardware VBL IRQ.
+constexpr bool should_disarm_hw_vbl_on_state_toggle(bool online, bool stopping) {
+	return !online || stopping;
+}
+
 constexpr uint32_t kMaxOtgPipes = 4u;
 constexpr uint32_t kAllOtgMask  = (1u << kMaxOtgPipes) - 1u;
 

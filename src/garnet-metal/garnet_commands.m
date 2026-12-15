@@ -1099,8 +1099,9 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     }
     if (scheduleTimer) {
         __weak RDNA4CommandQueue *weakSelf = self;
+        const qos_class_t flushQos = rdna4_is_ws() ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)GM_HELD_CB_FLUSH_NS),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                       dispatch_get_global_queue(flushQos, 0), ^{
             RDNA4CommandQueue *strongSelf = weakSelf;
             if (!strongSelf) return;
             pthread_mutex_lock(&strongSelf->_heldMu);

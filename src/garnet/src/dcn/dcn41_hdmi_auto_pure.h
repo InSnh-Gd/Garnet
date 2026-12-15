@@ -428,9 +428,11 @@ struct HdmiNegotiatedMode {
 	rdna4edidmodes::DetailedTiming timing {};
 	uint32_t pixelClockKhz { 0u };
 	uint32_t tmdsCeilingKhz { 0u };
-	uint8_t bpc { 8u };         // Secondary HDMI is always capped at 8-bit SDR RGB 4:4:4
+	uint8_t bpc { 8u };         // Secondary HDMI default 8-bit SDR RGB 4:4:4; upgraded to 10-bit on HDR/30-bit modeset
 	bool hdrEnabled { false };  // Primary DP 10-bit/DSC/HDR10 remains isolated and untouched
 	bool dscEnabled { false };
+	uint8_t dscSlices { 0u };
+	uint16_t dscBppX16 { 0u };
 	bool isHdmiMode { false };
 	bool needsTmdsScrambling { false };
 	bool frlDowngraded { false };
@@ -1316,7 +1318,11 @@ inline rdna4_agdc_port_state build_secondary_agdc_port_state(
 		if (dpcd && dpcd->valid) {
 			st.dsc_supported = dpcd->dscSupported ? 1u : 0u;
 		}
+	} else {
+		st.dsc_supported = (mode.caps.valid && mode.caps.dsc12Supported) ? 1u : 0u;
 	}
+	st.dsc_active = mode.dscEnabled ? 1u : 0u;
+	st.dsc_bpp_x16 = mode.dscEnabled ? mode.dscBppX16 : 0u;
 	st.max_pipes = maxPipes;
 	return st;
 }

@@ -56,6 +56,7 @@ void autoSecondaryResetStop();
 void autoSecondaryShutdown();
 bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *out);
 bool querySecondarySlotLinkInfo(uint32_t displayIndex, SecondarySlotLinkInfo *out);
+bool secondaryCanUseDualDsc(uint32_t displayIndex);
 bool autoSecondarySwitchMode(GarnetDriver *owner,
                              uint32_t displayIndex,
                              const rdna4edidmodes::DetailedTiming &target,

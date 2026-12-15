@@ -9,6 +9,7 @@ namespace rdna4dcn {
 namespace {
 
 volatile uint32_t gFrlOptInLatch = rdna4hdmi::kLatchUnset;
+volatile uint32_t gHdmiDscForceLatch = 0xFFFFFFFFu;
 
 struct HdmiLeaseHolder {
     uint64_t token { 0ull };
@@ -588,19 +589,50 @@ bool hdmiFrlPhyReady() {
     return true;
 }
 
+uint16_t hdmiDscForcedBppX16() {
+    uint32_t state = __atomic_load_n(&gHdmiDscForceLatch, __ATOMIC_ACQUIRE);
+    if (state == 0xFFFFFFFFu) {
+        uint32_t forceVal = 0u;
+        const bool forcePresent = PE_parse_boot_argn("garnet-hdmi-force-dsc", &forceVal, sizeof(forceVal));
+        uint32_t bppVal = 0u;
+        const bool bppPresent = PE_parse_boot_argn("garnet-hdmi-dsc-bpp", &bppVal, sizeof(bppVal));
+        const uint16_t resolved = rdna4hdmi::hdmi_dsc_forced_bpp_override(
+            forcePresent, forceVal, bppPresent, bppVal);
+        uint32_t expected = 0xFFFFFFFFu;
+        __atomic_compare_exchange_n(&gHdmiDscForceLatch,
+                                    &expected,
+                                    static_cast<uint32_t>(resolved),
+                                    false,
+                                    __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        state = __atomic_load_n(&gHdmiDscForceLatch, __ATOMIC_ACQUIRE);
+        if (state == rdna4hdmifrl::kHdmiDscForceAutoBpp) {
+            RDNA4LOG("hdmi-modeset: garnet-hdmi-force-dsc=1 armed (diagnostic DSC 1.2a quality ladder)");
+        } else if (state != 0u) {
+            RDNA4LOG("hdmi-modeset: garnet-hdmi-dsc-bpp=%u (%u.%02u bpp) armed",
+                     state, state / 16u, ((state % 16u) * 100u) / 16u);
+        }
+    }
+    return static_cast<uint16_t>(state & 0xFFFFu);
+}
+
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
                                             bool hdr10,
                                             uint16_t dscBppX16,
-                                            bool allowSdrBpcFallback) {
+                                            bool allowSdrBpcFallback,
+                                            bool allowDualDsc,
+                                            uint32_t singlePipeMaxClkKhz) {
     const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+    const uint16_t effDscBpp = (dscBppX16 != 0u) ? dscBppX16 : hdmiDscForcedBppX16();
     if (allowSdrBpcFallback) {
         return rdna4hdmi::plan_hdmi_mode_with_sdr_fallback(
-            target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+            target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz);
     }
-    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+    return rdna4hdmi::plan_hdmi_mode(
+        target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
@@ -692,12 +724,23 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u detached=%u resized=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
+    const uint32_t dscBppWhole = plan.useDsc ? (plan.dscBppX16 / 16u) : 0u;
+    const uint32_t dscBppFrac  = plan.useDsc ? (((plan.dscBppX16 % 16u) * 100u) / 16u) : 0u;
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s dsc=%u(%ux@%u.%02ubpp,dual=%u) cvtem=%u/%u cold=%u detached=%u resized=%u odm=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
-             linkKind, coldStart ? 1u : 0u, plan.detachedPlane ? 1u : 0u, out.resized ? 1u : 0u, static_cast<uint32_t>(out.status),
+             linkKind, out.dscConfigured ? 1u : 0u,
+             static_cast<unsigned>(plan.useDsc ? plan.dscSlicesH : 0u), dscBppWhole, dscBppFrac,
+             plan.dscDualEngine ? 1u : 0u, out.cvtemUploaded ? 1u : 0u, out.cvtemNewCleared ? 1u : 0u,
+             coldStart ? 1u : 0u, plan.detachedPlane ? 1u : 0u, out.resized ? 1u : 0u,
+             out.odmCombined ? 1u : 0u, static_cast<uint32_t>(out.status),
              rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.frlTrainStatus),
              static_cast<uint32_t>(out.crbStatus),
              out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
+    if (out.status == rdna4hdmi::HdmiSwitchStatus::RateMismatch) {
+        RDNA4LOG("hdmi-rate-diag: OTG%u f0=%u f1=%u dtUs=%u otgCtrl=%#010x otgClk=%#010x dtoDiv=%#010x refClk=%uHz",
+                 route.otg, out.rateDiagF0, out.rateDiagF1, out.rateDiagDtUs,
+                 out.rateDiagOtgCtrl, out.rateDiagOtgClk, out.rateDiagDtoDiv, resolvedDpRefClkHz);
+    }
     if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
         out.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
         const auto &d = out.frlDiag;

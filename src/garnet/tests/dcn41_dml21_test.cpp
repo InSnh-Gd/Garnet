@@ -427,6 +427,12 @@ int main() {
 	Result dcc1Res {};
 	assert(solve(dcc1In, dcc1Res));
 	assert(dcc1Res.streams[0].mainHubpRegs[0].valid && dcc1Res.streams[0].detSegments[0] > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].dpteGroupSize > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].dstYPerVmVblank > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].refcycPerPteGroupVblankL > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].refcycPerVmGroupVblank > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].refcycPerPteGroupNomL > 0u);
+	assert(dcc1Res.streams[0].mainHubpRegs[0].vmpgBigkFragSize == 6u);
 	assert(dcc1Res.streams[0].mcache[0].valid);
 	assert(dcc1Res.streams[0].mcache[0].mcacheIdFirst < 16u);
 	assert(dcc1Res.streams[0].mcache[0].mcacheIdSecond < 16u);
@@ -436,6 +442,21 @@ int main() {
 	Result dccFp16Res {};
 	assert(solve(dccFp16In, dccFp16Res));
 	assert(dccFp16Res.streams[0].mcache[0].valid);
+	assert(dccFp16Res.streams[0].mainHubpRegs[0].dpteGroupSize > 0u);
+
+	// Dual-head Inline DCC assigns disjoint mcache IDs across active heads with non-zero GPUVM timing.
+	auto dccDualIn = makeInput(fixture_socs[0], fixture_modes[2]);
+	for (uint32_t i = 0u; i < dccDualIn.count; ++i) {
+		dccDualIn.streams[i].swizzleMode = 3u;
+		dccDualIn.streams[i].dccEnable = true;
+		dccDualIn.streams[i].pitchPixels = (dccDualIn.streams[i].hActive + 127u) & ~127u;
+	}
+	Result dccDualRes {};
+	assert(solve(dccDualIn, dccDualRes));
+	assert(dccDualRes.streams[0].mcache[0].valid && dccDualRes.streams[1].mcache[0].valid);
+	assert(dccDualRes.streams[0].mcache[0].mcacheIdFirst != dccDualRes.streams[1].mcache[0].mcacheIdFirst);
+	assert(dccDualRes.streams[0].mainHubpRegs[0].dpteGroupSize > 0u &&
+	       dccDualRes.streams[1].mainHubpRegs[0].dpteGroupSize > 0u);
 
 	// 2-pipe ODM (4K@144Hz / fixture_modes[1]) with Inline DCC populates mcache for both pipes.
 	auto dccOdmIn = makeInput(fixture_socs[0], fixture_modes[1]);
@@ -452,5 +473,5 @@ int main() {
 	badDccLin.streams[0].swizzleMode = 0u;
 	badDccLin.streams[0].dccEnable = true;
 	rejects(badDccLin);
-	puts("DML2.1 solved GFX12 Inline DCC + mcache (1-pipe 4/8-BPP and 2-pipe ODM) and rejected linear+DCC");
+	puts("DML2.1 solved GFX12 Inline DCC + GPUVM + mcache (single, dual-head, 2-pipe ODM) and rejected linear+DCC");
 }

@@ -20,6 +20,10 @@ namespace rdna4dcn {
 struct SecondaryPlaneDmlInput {
 	const rdna4dml::PipeHubpRegs *dmlHubp { nullptr };
 	const rdna4det::HubpTtuTiming *dmlTtu { nullptr };
+	const rdna4dml::PipeHubpRegs *dmlHubpPartner { nullptr };
+	const rdna4det::HubpTtuTiming *dmlTtuPartner { nullptr };
+	uint32_t partnerPipe { rdna4secplane::kNoPrimaryPipe };
+	uint32_t plannedDetSegsPartner { 0u };
 	uint32_t dchubRefClkKhz { 0u };
 	int32_t  planeDepth { 0 }; // 0 = ARGB8888 (fmt 8), 1 = ARGB2101010 (fmt 10)
 	// Optional stream metadata used for dynamic DML 2.1 solve when pre-solved
@@ -38,6 +42,7 @@ struct SecondaryPlaneInfo {
 	bool     blanked { false };
 	uint32_t displayIndex { 0u };
 	uint32_t pipe { 0u };
+	uint32_t partnerPipe { rdna4secplane::kNoPrimaryPipe };
 	uint32_t otg { 0u };
 	uint32_t width { 0u };
 	uint32_t height { 0u };
@@ -52,6 +57,7 @@ struct SecondaryPlaneInfo {
 	uint64_t mcB { 0ULL };
 	uint64_t aperPhysA { 0ULL };
 	uint32_t plannedDetSegs { 0u };
+	uint32_t plannedDetSegsPartner { 0u };
 	int32_t  planeDepth { 0 };
 };
 

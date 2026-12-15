@@ -288,6 +288,7 @@ struct dcn41_hpo_hdmi_stream_cfg {
     uint8_t  bpc;               /* 8, 10, 12 */
     uint8_t  pixel_encoding;    /* enum dcn41_frl_pixel_encoding */
     uint8_t  compressed;        /* 0 or 1 */
+    uint8_t  odm_combine;       /* 0 = 1:1, 1 = 2:1 ODM combine */
     struct dcn41_frl_tb_params tb;
 };
 
@@ -348,6 +349,14 @@ int dcn41_hpo_hdmi_upload_vpg4_packet(const struct dcn41_hdmi_frl_io *io,
                                       uint32_t line_num,
                                       bool is_emp,
                                       bool continuous);
+
+int dcn41_hpo_hdmi_upload_vpg4_packet_ex(const struct dcn41_hdmi_frl_io *io,
+                                         uint32_t slot,
+                                         const uint8_t pkt[DCN41_HPO_HDMI_PACKET_BYTES],
+                                         uint32_t line_num,
+                                         bool is_emp,
+                                         bool continuous,
+                                         bool frame_update);
 
 int dcn41_hpo_hdmi_disable_vpg4_slot(const struct dcn41_hdmi_frl_io *io, uint32_t slot);
 

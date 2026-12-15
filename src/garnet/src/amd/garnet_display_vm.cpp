@@ -176,8 +176,18 @@ bool ensure_live_root_locked(BringupContext &ctx) {
     (void)gmc_hdp_flush(dev);
 
     const uint64_t endPfn = (ctx.gmc.max_pfn > 0ull) ? (ctx.gmc.max_pfn - 1ull) : ((1ULL << 48) >> 12) - 1ull;
+    const uint64_t sysLow  = (ctx.gmc.agp_end > 0ull && ctx.gmc.agp_start < ctx.gmc.vram_start)
+                                 ? ctx.gmc.agp_start : ctx.gmc.vram_start;
+    const uint64_t sysHigh = (ctx.gmc.agp_end > ctx.gmc.vram_end) ? ctx.gmc.agp_end : ctx.gmc.vram_end;
+    rdna4dcn::dispSetVmSystemAperture(sysLow, sysHigh);
+
+    const uint32_t blockSz = (ctx.gmc.block_size >= 9u) ? (ctx.gmc.block_size - 9u) : 0u;
     write_mmhub_vmid15_regs(dev, ctx.gmc, rootPa, endPfn, true);
-    if (gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u) != kIOReturnSuccess) {
+    const bool dcnCtxOk = rdna4dcn::dispProgramDcnVmContext15(
+        rootPa, 0ull, endPfn, ctx.gmc.num_level, blockSz, true);
+    if (!dcnCtxOk ||
+        gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u) != kIOReturnSuccess) {
+        (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
         write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
         n1c_vram_free_excl(ctx, alloc);
         return false;
@@ -324,12 +334,14 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
                                        ? (layout.surfacePages - firstPage)
                                        : garnetdispvm::kEntriesPerPage;
         for (uint64_t j = 0ull; j < pageCount; ++j) {
-            const uint64_t pageMc = hw.currentMc + (firstPage + j) * garnetdispvm::kPageSize;
+            const uint64_t pageOffBytes = (firstPage + j) * garnetdispvm::kPageSize;
+            const uint64_t pageMc = hw.currentMc + pageOffBytes;
+            const bool frag256k = garnetdispvm::page_uses_256k_frag(hw.currentMc, alignedBytes, pageOffBytes);
             uint64_t pte = 0ull;
             if (!garnetdispvm::build_vram_leaf_pte_walker(pageMc, ctx.gmc.vram_start,
                                                           ctx.gmc.real_vram_size,
                                                           ctx.gmc.vram_base_offset,
-                                                          false /* linear probe */, &pte)) {
+                                                          false /* linear probe */, &pte, frag256k)) {
                 ptOk = false;
                 break;
             }
@@ -347,21 +359,43 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     storeFence();
     (void)gmc_hdp_flush(dev);
 
-    // Clear stale MMHUB faults and HUBP underflow sticky bits prior to probe.
+    // Clear stale MMHUB/DCN VM faults and HUBP underflow sticky bits prior to probe.
     clear_mmhub_fault_status(dev, ctx.gmc.mmhub);
+    (void)rdna4dcn::dispReadDcnVmFault(nullptr, nullptr, /*clearStatus=*/true);
     for (uint32_t i = 0u; i < hw.nHubps; ++i) {
         (void)rdna4dcn::dispReadHubpUnderflow(hw.hubps[i], nullptr, true);
     }
 
+    const uint64_t sysLow  = (ctx.gmc.agp_end > 0ull && ctx.gmc.agp_start < ctx.gmc.vram_start)
+                                 ? ctx.gmc.agp_start : ctx.gmc.vram_start;
+    const uint64_t sysHigh = (ctx.gmc.agp_end > ctx.gmc.vram_end) ? ctx.gmc.agp_end : ctx.gmc.vram_end;
+    rdna4dcn::dispSetVmSystemAperture(sysLow, sysHigh);
+
+    const uint8_t probeFrag = garnetdispvm::surface_uses_256k_frag(hw.currentMc, alignedBytes) ? 6u : 0u;
+    rdna4dcn::DispHubpVmSaved savedVmRegs[4] {};
+    if (!rdna4dcn::dispProgramHubpVmRegs(hw.hubps, hw.nHubps, sysLow, sysHigh,
+                                         /*programVmpg=*/true, probeFrag, savedVmRegs)) {
+        n1c_vram_free_excl(ctx, ptAlloc);
+        res.status = kIOReturnIOError;
+        res.reason = "hubp-vm-regs-failed";
+        return res;
+    }
+
     const uint64_t endPfn = (ctx.gmc.max_pfn > 0ull) ? (ctx.gmc.max_pfn - 1ull) : layout.vaEndPfn;
+    const uint32_t blockSz = (ctx.gmc.block_size >= 9u) ? (ctx.gmc.block_size - 9u) : 0u;
     write_mmhub_vmid15_regs(dev, ctx.gmc, rootPa, endPfn, true);
-    const kern_return_t flushKr = gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub,
-                                                    garnetdispvm::kDisplayVmid, 0u);
-    if (flushKr != kIOReturnSuccess) {
+    const bool dcnCtxOk = rdna4dcn::dispProgramDcnVmContext15(
+        rootPa, 0ull, endPfn, ctx.gmc.num_level, blockSz, true);
+    const kern_return_t flushKr = dcnCtxOk
+        ? gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u)
+        : kIOReturnIOError;
+    if (!dcnCtxOk || flushKr != kIOReturnSuccess) {
+        (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
         write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
+        (void)rdna4dcn::dispRestoreHubpVmRegs(hw.hubps, hw.nHubps, savedVmRegs);
         n1c_vram_free_excl(ctx, ptAlloc);
         res.status = flushKr;
-        res.reason = "mmhub-tlb-flush-failed";
+        res.reason = dcnCtxOk ? "mmhub-tlb-flush-failed" : "dcn-vm-ctx15-failed";
         return res;
     }
 
@@ -377,6 +411,7 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     }
 
     res.mmhubFaultStatus = read_mmhub_fault_status(dev, ctx.gmc.mmhub);
+    (void)rdna4dcn::dispReadDcnVmFault(&res.dcnVmFaultStatus, &res.dcnVmFaultAddr, /*clearStatus=*/false);
     uint32_t ufAcc = 0u;
     for (uint32_t i = 0u; i < hw.nHubps; ++i) {
         uint32_t uf = 0u;
@@ -386,25 +421,34 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     }
     res.hubpUnderflow = ufAcc;
 
-    // Always restore VMID 0 physical scanout before tearing down MMHUB VMID 15 PT!
+    // Always restore VMID 0 physical scanout before tearing down MMHUB/DCN VMID 15 PT.
     const bool revertOk = rdna4dcn::dispProgramVmidFlip(hw.otg, hw.hubps, hw.nHubps, hw.currentMc, 0u);
     const bool reverted = revertOk && wait_all_hubps_latched(hw.hubps, hw.nHubps, hw.currentMc);
 
-    write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
-    (void)gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u);
+    // Only tear down VMID 15 contexts, flush TLB, and restore HUBP VM regs if HUBP confirmed
+    // revert to VMID 0; tearing down while HUBP still scans VMID 15 causes continuous faults.
+    if (reverted) {
+        (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
+        write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
+        (void)gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u);
+        (void)rdna4dcn::dispRestoreHubpVmRegs(hw.hubps, hw.nHubps, savedVmRegs);
+    }
     if (res.mmhubFaultStatus != 0u && res.mmhubFaultStatus != 0xFFFFFFFFu) {
         gmc_log_vm_faults(dev, ctx.gmc);
         clear_mmhub_fault_status(dev, ctx.gmc.mmhub);
+    }
+    if (res.dcnVmFaultStatus != 0u && res.dcnVmFaultStatus != 0xFFFFFFFFu) {
+        (void)rdna4dcn::dispReadDcnVmFault(nullptr, nullptr, /*clearStatus=*/true);
     }
 
     // Only free temporary PT VRAM if HUBP confirmed revert to VMID 0 (prevents DMA UAF).
     if (reverted) {
         n1c_vram_free_excl(ctx, ptAlloc);
     } else {
-        AMDGPU_LOG("dispvm", "vmid15-probe: revert to VMID 0 not confirmed — keeping PT VRAM allocated");
+        AMDGPU_LOG("dispvm", "vmid15-probe: revert to VMID 0 not confirmed — keeping VMID 15 context and PT VRAM live");
     }
 
-    const bool faultFree = (res.mmhubFaultStatus == 0u);
+    const bool faultFree = (res.mmhubFaultStatus == 0u && res.dcnVmFaultStatus == 0u);
     if (flipOk && latchedVmid15 && faultFree && res.hubpUnderflow == 0u && reverted) {
         res.passed = true;
         res.status = kIOReturnSuccess;
@@ -415,9 +459,12 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     } else if (!latchedVmid15) {
         res.status = kIOReturnTimeout;
         res.reason = "hubp-vmid15-latch-timeout";
-    } else if (!faultFree) {
+    } else if (res.mmhubFaultStatus != 0u) {
         res.status = kIOReturnError;
         res.reason = "mmhub-protection-fault";
+    } else if (res.dcnVmFaultStatus != 0u) {
+        res.status = kIOReturnError;
+        res.reason = "dcn-vm-fault";
     } else if (res.hubpUnderflow != 0u) {
         res.status = kIOReturnUnderrun;
         res.reason = "hubp-underflow";
@@ -427,12 +474,14 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     }
 
     AMDGPU_LOG("dispvm",
-               "vmid15-probe: %s reason=%s va=0x%llx mc=0x%llx ptBytes=%llu mmhubPF=0x%x hubpUF=0x%x reverted=%u",
+               "vmid15-probe: %s reason=%s va=0x%llx mc=0x%llx ptBytes=%llu mmhubPF=0x%x dcnVF=0x%x(addr=0x%llx) hubpUF=0x%x reverted=%u",
                res.passed ? "PASS" : "FAIL", res.reason,
                static_cast<unsigned long long>(res.probedVa),
                static_cast<unsigned long long>(res.probedMc),
                static_cast<unsigned long long>(res.ptBytes),
-               res.mmhubFaultStatus, res.hubpUnderflow, reverted ? 1u : 0u);
+               res.mmhubFaultStatus, res.dcnVmFaultStatus,
+               static_cast<unsigned long long>(res.dcnVmFaultAddr),
+               res.hubpUnderflow, reverted ? 1u : 0u);
     return res;
 }
 
@@ -462,6 +511,33 @@ bool display_vm_map_vram_bo(uint64_t boToken, uint64_t vramMc, uint64_t sizeByte
     if (!ensure_live_root_locked(ctx)) {
         IOLockUnlock(lk);
         return false;
+    }
+
+    auto unmapSlotPtbLocked = [&](uint32_t sIdx, uint32_t sPtbPages) -> bool {
+        write_slot_pde0_entries_locked(ctx, sIdx, 0ull, sPtbPages, /*clear=*/true);
+        storeFence();
+        (void)gmc_hdp_flush(dev);
+        const kern_return_t fl = gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub,
+                                                   garnetdispvm::kDisplayVmid, 0u);
+        if (fl == kIOReturnSuccess && gDispVm.slotPtb[sIdx].size != 0ull) {
+            n1c_vram_free_excl(ctx, gDispVm.slotPtb[sIdx]);
+            gDispVm.slotPtb[sIdx] = VRAMAllocation {};
+            return true;
+        }
+        gDispVm.slotPtb[sIdx] = VRAMAllocation {};
+        return fl == kIOReturnSuccess;
+    };
+
+    uint32_t victimIdx = 0u, victimPtb = 0u;
+    if (gDispVm.table.find_evict_victim(boToken, vramMc, sizeBytes, enableDcc, &victimIdx, &victimPtb)) {
+        bool victimUnmap = false;
+        uint32_t consumedPtb = 0u;
+        if (gDispVm.table.consume_evict_victim(victimIdx, false, &victimUnmap, &consumedPtb) && victimUnmap) {
+            if (!unmapSlotPtbLocked(victimIdx, consumedPtb)) {
+                gDispVm.table.slots[victimIdx].state = garnetdispvm::DisplayVmSlotState::kQuarantined;
+                ++gDispVm.table.quarantinedCount;
+            }
+        }
     }
 
     uint32_t slotIdx = 0u;
@@ -511,12 +587,14 @@ bool display_vm_map_vram_bo(uint64_t boToken, uint64_t vramMc, uint64_t sizeByte
                                        ? (surfacePages - firstPage)
                                        : garnetdispvm::kEntriesPerPage;
         for (uint64_t j = 0ull; j < pageCount; ++j) {
-            const uint64_t pageMc = vramMc + (firstPage + j) * garnetdispvm::kPageSize;
+            const uint64_t pageOffBytes = (firstPage + j) * garnetdispvm::kPageSize;
+            const uint64_t pageMc = vramMc + pageOffBytes;
+            const bool frag256k = garnetdispvm::page_uses_256k_frag(vramMc, alignedBytes, pageOffBytes);
             uint64_t pte = 0ull;
             if (!garnetdispvm::build_vram_leaf_pte_walker(pageMc, ctx.gmc.vram_start,
                                                           ctx.gmc.real_vram_size,
                                                           ctx.gmc.vram_base_offset,
-                                                          enableDcc, &pte)) {
+                                                          enableDcc, &pte, frag256k)) {
                 ptOk = false;
                 break;
             }
@@ -553,6 +631,22 @@ bool display_vm_map_vram_bo(uint64_t boToken, uint64_t vramMc, uint64_t sizeByte
     return true;
 }
 
+static void unmap_and_free_slot_locked(uint32_t slotIdx, uint32_t ptbPages) {
+    if (!gCtx || !gCtx->dev || !gDispVm.rootReady) return;
+    write_slot_pde0_entries_locked(*gCtx, slotIdx, 0ull, ptbPages, /*clear=*/true);
+    storeFence();
+    (void)gmc_hdp_flush(*gCtx->dev);
+    const kern_return_t fl = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.mmhub,
+                                               garnetdispvm::kDisplayVmid, 0u);
+    if (fl == kIOReturnSuccess && gDispVm.slotPtb[slotIdx].size != 0ull) {
+        n1c_vram_free_excl(*gCtx, gDispVm.slotPtb[slotIdx]);
+        gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
+    } else if (fl != kIOReturnSuccess) {
+        // Failed TLB flush: quarantine PT VRAM safely (no DMA UAF).
+        gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
+    }
+}
+
 void display_vm_unmap_vram_bo(uint64_t boToken, bool leak) {
     if (boToken == 0ull) return;
     IOLock *lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
@@ -562,25 +656,37 @@ void display_vm_unmap_vram_bo(uint64_t boToken, bool leak) {
     uint32_t slotIdx = 0u;
     bool needsUnmap = false;
     uint32_t ptbPages = 0u;
-    if (!gDispVm.table.release(boToken, leak || n1c_hung(), &slotIdx, &needsUnmap, &ptbPages)) {
+    // Keep retired BOs cached (evictOnZero=false) until BO destruction or LRU eviction.
+    if (!gDispVm.table.release(boToken, leak || n1c_hung(), &slotIdx, &needsUnmap, &ptbPages,
+                               /*evictOnZero=*/false)) {
         IOLockUnlock(lk);
         return;
     }
-    if (needsUnmap && gCtx && gCtx->dev && gDispVm.rootReady) {
-        write_slot_pde0_entries_locked(*gCtx, slotIdx, 0ull, ptbPages, /*clear=*/true);
-        storeFence();
-        (void)gmc_hdp_flush(*gCtx->dev);
-        const kern_return_t fl = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.mmhub,
-                                                   garnetdispvm::kDisplayVmid, 0u);
-        if (fl == kIOReturnSuccess && gDispVm.slotPtb[slotIdx].size != 0ull) {
-            n1c_vram_free_excl(*gCtx, gDispVm.slotPtb[slotIdx]);
-            gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
-        } else if (fl != kIOReturnSuccess) {
-            // Failed TLB flush: quarantine PT VRAM safely (no DMA UAF).
-            gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
-        }
+    if (needsUnmap) {
+        unmap_and_free_slot_locked(slotIdx, ptbPages);
     }
     IOLockUnlock(lk);
+}
+
+void display_vm_evict_vram_bo(uint64_t boToken, bool leak) {
+    if (boToken == 0ull) return;
+    IOLock *lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+
+    uint32_t slotIdx = 0u;
+    bool needsUnmap = false;
+    uint32_t ptbPages = 0u;
+    if (gDispVm.table.evict_cached(boToken, leak || n1c_hung(), &slotIdx, &needsUnmap, &ptbPages) &&
+        needsUnmap) {
+        unmap_and_free_slot_locked(slotIdx, ptbPages);
+    }
+    IOLockUnlock(lk);
+}
+
+uint32_t display_vm_read_mmhub_fault_status() {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.inited || !gCtx->gmc.mmhub.inited) return 0u;
+    return read_mmhub_fault_status(*gCtx->dev, gCtx->gmc.mmhub);
 }
 
 void display_vm_teardown(bool leak) {
@@ -591,6 +697,7 @@ void display_vm_teardown(bool leak) {
     const bool effLeak = leak || n1c_hung();
     if (gDispVm.rootReady && gCtx && gCtx->dev) {
         if (!effLeak) {
+            (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
             write_mmhub_vmid15_regs(*gCtx->dev, gCtx->gmc, 0ull, 0ull, false);
             (void)gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.mmhub,
                                     garnetdispvm::kDisplayVmid, 0u);

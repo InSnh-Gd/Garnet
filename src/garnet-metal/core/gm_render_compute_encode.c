@@ -152,6 +152,13 @@ bool gm_render_should_emit_commands(bool ended, bool drop_writes,
     return !ended && !drop_writes && vk_cmd != VK_NULL_HANDLE;
 }
 
+bool gm_render_should_emit_clear_only_pass(bool pass_started, bool in_pass,
+                                           bool has_target, bool drop_writes,
+                                           VkCommandBuffer vk_cmd) {
+    return !pass_started && !in_pass && has_target &&
+           gm_render_should_emit_commands(false, drop_writes, vk_cmd);
+}
+
 bool gm_render_validate_attachments(gm_cb_state_t *cb,
                                     const bool *color_ro, uint32_t color_count,
                                     bool depth_ro, bool stencil_ro) {

@@ -100,7 +100,7 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 }
 
 void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &source,
-              const dml2_soc_bb &soc) {
+              const dml2_soc_bb &soc, uint32_t gpuvmPageSizeKbytes) {
 	destination.stream_index = index;
 	destination.pixel_format = (source.srcBytesPerPixel == 8u) ? dml2_444_64 : dml2_444_32;
 	destination.surface.tiling = (source.swizzleMode == 3u) ? dml2_sw_64kb_2d : dml2_sw_linear;
@@ -123,11 +123,13 @@ void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &
 		destination.cursor.cursor_width = source.cursorWidth;
 		destination.cursor.cursor_bpp = 32;
 	}
-	destination.overrides.gpuvm_min_page_size_kbytes = soc.gpuvm_min_page_size_kbytes;
+	destination.overrides.gpuvm_min_page_size_kbytes =
+		gpuvmPageSizeKbytes ? gpuvmPageSizeKbytes : soc.gpuvm_min_page_size_kbytes;
 	destination.overrides.hostvm_min_page_size_kbytes = soc.hostvm_min_page_size_kbytes;
 }
 
-PipeHubpRegs fillPipeHubpRegs(const dml2_dchub_per_pipe_register_set &pipeRegs) {
+PipeHubpRegs fillPipeHubpRegs(const dml2_dchub_per_pipe_register_set &pipeRegs,
+                              uint8_t vmpgBigkFragSize) {
 	const auto &rq = pipeRegs.rq_regs;
 	const auto &dlg = pipeRegs.dlg_regs;
 	const auto &ttu = pipeRegs.ttu_regs;
@@ -153,12 +155,17 @@ PipeHubpRegs fillPipeHubpRegs(const dml2_dchub_per_pipe_register_set &pipeRegs) 
 		dlg.refcyc_per_line_delivery_l, dlg.refcyc_per_line_delivery_c,
 		dlg.dst_y_delta_drq_limit,
 		ttu.min_ttu_vblank, ttu.qos_level_flip,
+		dlg.refcyc_per_vm_group_vblank, dlg.refcyc_per_vm_req_vblank,
+		dlg.refcyc_per_vm_group_flip, dlg.refcyc_per_vm_req_flip,
+		static_cast<uint8_t>(rq.pte_buffer_mode ? 1u : 0u),
+		vmpgBigkFragSize,
 	};
 }
 
 bool mapResult(const dml2_display_cfg_programming &programming,
                const dml2_build_mcache_programming_in_out &mcache,
                const Input &input,
+               uint8_t vmpgBigkFragSize,
                Result &result) {
 	const uint32_t count = input.count;
 	const auto &global = programming.global_regs;
@@ -226,7 +233,7 @@ bool mapResult(const dml2_display_cfg_programming &programming,
 			output.lumaTtu[pipe] = {mainTtu.qos_level_low_wm, mainTtu.qos_level_high_wm,
 			                        mainTtu.refcyc_per_req_delivery_l, mainTtu.qos_level_fixed_l,
 			                        mainTtu.qos_ramp_disable_l != 0u, mainTtu.refcyc_per_req_delivery_pre_l};
-			output.mainHubpRegs[pipe] = fillPipeHubpRegs(*plane.pipe_regs[pipe]);
+			output.mainHubpRegs[pipe] = fillPipeHubpRegs(*plane.pipe_regs[pipe], vmpgBigkFragSize);
 			const auto *mcRegs = mcache.per_plane_pipe_mcache_regs[index][pipe];
 			if (mcRegs) {
 				output.mcache[pipe] = {
@@ -259,7 +266,7 @@ bool mapResult(const dml2_display_cfg_programming &programming,
 				output.phantomLumaTtu[pipe] = {ttu.qos_level_low_wm, ttu.qos_level_high_wm,
 				                             ttu.refcyc_per_req_delivery_l, ttu.qos_level_fixed_l,
 				                             ttu.qos_ramp_disable_l != 0u, ttu.refcyc_per_req_delivery_pre_l};
-				output.phantomHubpRegs[pipe] = fillPipeHubpRegs(*phantom);
+				output.phantomHubpRegs[pipe] = fillPipeHubpRegs(*phantom, vmpgBigkFragSize);
 			}
 		}
 		const auto &base = stream.fams2_base_params.stream_v1.base;
@@ -293,6 +300,16 @@ bool solveWithDml21(const Input &input, Result &result, void *workspaceMemory, v
 	if (!dml2_initialize_instance(&workspace->init)) return false;
 	auto &display = workspace->display;
 	display.num_planes = display.num_streams = input.count;
+	bool anyGpuvm = input.gpuvmEnable;
+	for (uint32_t index = 0; index < input.count; ++index) {
+		if (input.streams[index].dccEnable) anyGpuvm = true;
+	}
+	const uint32_t effPageKb = anyGpuvm
+		? (input.gpuvmPageSizeKbytes ? input.gpuvmPageSizeKbytes
+		                             : static_cast<uint32_t>(workspace->init.soc_bb.gpuvm_min_page_size_kbytes))
+		: static_cast<uint32_t>(workspace->init.soc_bb.gpuvm_min_page_size_kbytes);
+	const uint8_t vmpgBigkFrag = (anyGpuvm && effPageKb >= 256u) ? 6u : 0u;
+	display.gpuvm_enable = anyGpuvm;
 	display.gpuvm_max_page_table_levels = 4;
 	display.minimize_det_reallocation = true;
 	display.overrides.enable_subvp_implicit_pmo = input.enableSubVp;
@@ -301,7 +318,8 @@ bool solveWithDml21(const Input &input, Result &result, void *workspaceMemory, v
 		if (sw != 0u && sw != 3u) return false;
 		if (input.streams[index].dccEnable && sw != 3u) return false;
 		setStream(display.stream_descriptors[index], input.streams[index]);
-		setPlane(display.plane_descriptors[index], index, input.streams[index], workspace->init.soc_bb);
+		setPlane(display.plane_descriptors[index], index, input.streams[index],
+		         workspace->init.soc_bb, effPageKb);
 	}
 	dml2_build_mode_programming_in_out request{workspace->init.dml2_instance, &display, &workspace->programming};
 	dml2_check_mode_supported_in_out support{workspace->init.dml2_instance, &display, false};
@@ -334,7 +352,7 @@ bool solveWithDml21(const Input &input, Result &result, void *workspaceMemory, v
 	if (!dml2_build_mcache_programming(&mcache)) {
 		return false;
 	}
-	return mapResult(workspace->programming, mcache, input, result);
+	return mapResult(workspace->programming, mcache, input, vmpgBigkFrag, result);
 }
 
 } // namespace rdna4dml

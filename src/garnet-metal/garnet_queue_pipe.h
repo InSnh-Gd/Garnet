@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define GARNET_QP_DEFAULT_MAX_INFLIGHT 4u
+#define GARNET_QP_DEFAULT_MAX_INFLIGHT 8u
 #define GARNET_QP_COMPUTE_MAX_INFLIGHT 16u
 #define GARNET_QP_SERIAL_MAX_INFLIGHT  1u
 #define GARNET_QP_CAP                  32u

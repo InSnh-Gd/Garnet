@@ -333,9 +333,14 @@ void test_odm_combine_planning_dml_and_regs() {
 	expect(regs.valid && regs.enableCombine, "compute_odm_combine_regs valid for 4K 8-slice DSC");
 	expect(regs.optcDataSourceSelect == (1u | (0u << 16) | (1u << 20) | (0xFu << 24) | (0xFu << 28)),
 	       "OPTC_DATA_SOURCE_SELECT encodes 2 segments OPP0+OPP1");
-	expect(regs.optcWidthControl == ((2880u) | (2880u << 16)),
-	       "OPTC_WIDTH_CONTROL encodes 4 slices * 720 bytes = 2880 per segment");
-	expect(regs.optcMemoryConfig == 0x3u, "OPTC_MEMORY_CONFIG allocates ODM mem 0 and 1");
+	expect(regs.optcWidthControl == ((1920u) | (480u << 16)),
+	       "OPTC_WIDTH_CONTROL encodes OPTC_SEGMENT_WIDTH=1920px and OPTC_DSC_SLICE_WIDTH=480px");
+	expect(regs.optcMemoryConfig == 0x5u,
+	       "OPTC_MEMORY_CONFIG allocates OPP0/OPP1 first preferred banks (2 bits/OPP: 0x01|0x04=0x05)");
+	expect(rdna4modeset::odmMemoryConfigMask(2u, 3u, true, 3840u) == 0x50u &&
+	       rdna4modeset::odmMemoryConfigMask(2u, 3u, true, 5120u) == 0xF0u &&
+	       rdna4modeset::odmMemoryConfigMask(2u, 3u, false, 3840u) == 0u,
+	       "odmMemoryConfigMask matches DCN 4.01 decide_odm_mem_bit_map (2 banks<=4096, 4 banks>4096, 0 bypass)");
 	expect(regs.otgHTimingCntl == 1u, "OTG_H_TIMING_CNTL sets 2 px/clk div mode");
 	expect(regs.dsclSplitSize == ((2160u << 16) | 1920u), "DSCL split width == 1920x2160");
 

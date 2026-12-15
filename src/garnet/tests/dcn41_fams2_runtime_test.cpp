@@ -1994,6 +1994,71 @@ void test_vm_mirror_compbuf_rsv_and_subvp_status() {
 	rdna4dml::Link rbrLink = rdna4dml::Link::HdmiTmds;
 	expect(rdna4fams2rt::map_dp_link_rate(0x06u, rbrLink) && rbrLink == rdna4dml::Link::DpRbr,
 	       "map_dp_link_rate maps DPCD 0x06 (RBR 1.62 Gbps) to Link::DpRbr");
+
+	// Verify HUBP GPUVM aperture/L1-TLB/VMPG, DCN_VM_CONTEXT15 ordering, VM DLG regs, and DCN VM fault read/clear.
+	{
+		MockRuntime hw(0u);
+		rdna4det::Hw detHw = hw.ops().hw;
+		const uint32_t pipe = 2u;
+		const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
+		hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + hb] = rdna4fams2rt::kHubpForceOneRowBit;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperLow + hb] = 0x1111u;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperHigh + hb] = 0x2222u;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl + hb] = 0u;
+
+		rdna4fams2rt::HubpVmRegsSnapshot saved {};
+		const uint64_t sysLow  = 0x0000008000000000ULL;
+		const uint64_t sysHigh = 0x00000083FFFFFFFFULL;
+		expect(rdna4fams2rt::program_hubp_vm_aperture_and_tlb(detHw, pipe, sysLow, sysHigh, true, 6u, &saved) &&
+		       saved.valid && !hw.allowlistViolation,
+		       "program_hubp_vm_aperture_and_tlb passes DCN allowlist and snapshots prior regs");
+		expect(hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperLow + hb] == static_cast<uint32_t>((sysLow >> 18) & 0x3fffffffu) &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmSysAperHigh + hb] == static_cast<uint32_t>((sysHigh >> 18) & 0x3fffffffu) &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl + hb] == rdna4fams2rt::kHubpVmL1TlbEnableVal &&
+		       hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + hb] == (rdna4fams2rt::kHubpForceOneRowBit | (6u << 2)),
+		       "HUBP VM aperture (>>18), L1 TLB (0x19), and VMPG BIGK_FRAGMENT_SIZE=6 preserve FORCE_ONE_ROW");
+		expect(rdna4fams2rt::restore_hubp_vm_regs(detHw, pipe, saved) &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0VmL1TlbCntl + hb] == 0u &&
+		       hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + hb] == rdna4fams2rt::kHubpForceOneRowBit,
+		       "restore_hubp_vm_regs restores exact original HUBP VM registers");
+
+		hw.writeLog.clear();
+		const uint64_t rootPa = 0x0000000123456000ULL;
+		const uint64_t endPfn = 0x0000000FFFFFFFFFULL;
+		expect(rdna4fams2rt::program_dcn_vm_context15(detHw, rootPa, 0ull, endPfn, 3u, 0u, true) &&
+		       !hw.allowlistViolation && !hw.writeLog.empty() &&
+		       hw.writeLog.back() == rdna4fams2rt::kSeg2DcnVmCtx15BaseLo,
+		       "program_dcn_vm_context15 writes BASE_LO last inside DCN allowlist");
+		expect(hw.regs[rdna4fams2rt::kSeg2DcnVmCtx15Cntl] == (3u << 1) &&
+		       hw.regs[rdna4fams2rt::kSeg2DcnVmCtx15BaseLo] == ((static_cast<uint32_t>(rootPa) & 0xfffff000u) | 1u) &&
+		       hw.regs[rdna4fams2rt::kSeg2DcnVmCtx15BaseHi] == static_cast<uint32_t>(rootPa >> 32),
+		       "DCN_VM_CONTEXT15 CNTL (depth=3, blockSize=0) and BASE_HI/LO encoded accurately");
+
+		rdna4dml::PipeHubpRegs vmRegs {};
+		vmRegs.valid = true;
+		vmRegs.dpteGroupSize = 5u;
+		vmRegs.refcycPerVmGroupVblank = 0x1234u;
+		vmRegs.refcycPerVmReqVblank = 0x2345u;
+		vmRegs.refcycPerVmGroupFlip = 0x3456u;
+		vmRegs.refcycPerVmReqFlip = 0x4567u;
+		vmRegs.pteBufferMode = 1u;
+		vmRegs.vmpgBigkFragSize = 6u;
+		expect(rdna4fams2rt::program_hubp_rq_dlg(detHw, pipe, 0x00e40000u, vmRegs) && !hw.allowlistViolation &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0Vblank5 + hb] == 0x1234u &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0Vblank6 + hb] == 0x2345u &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0Flip3 + hb] == 0x3456u &&
+		       hw.regs[rdna4fams2rt::kSeg2HubpReq0Flip4 + hb] == 0x4567u &&
+		       hw.regs[rdna4fams2rt::kSeg2Hubp0VmpgConfig + hb] == (rdna4fams2rt::kHubpForceOneRowBit | (1u << 1) | (6u << 2)),
+		       "program_hubp_rq_dlg writes VBLANK_5/6, FLIP_3/4, and VMPG_CONFIG inside allowlist");
+
+		hw.regs[rdna4fams2rt::kSeg2DcnVmFaultStatus] = 0x840F0001u;
+		hw.regs[rdna4fams2rt::kSeg2DcnVmFaultAddrMsb] = 0x00000010u;
+		hw.regs[rdna4fams2rt::kSeg2DcnVmFaultAddrLsb] = 0x08000000u;
+		rdna4fams2rt::DcnVmFaultSnapshot flt {};
+		expect(rdna4fams2rt::read_dcn_vm_fault_status(detHw, &flt, true) && !hw.allowlistViolation &&
+		       flt.status == 0x840F0001u && flt.addr == 0x0000001008000000ULL,
+		       "read_dcn_vm_fault_status reads status/addr and pulses fault clear cleanly");
+	}
 }
 
 } // namespace

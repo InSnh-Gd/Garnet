@@ -156,7 +156,7 @@ struct MockPlaneHw {
 				if (seg == 2u && off == kSeg2HubpReq0FlipCtrl + hb &&
 				    !m->flipStuck && m->flipLatchDelayUs > 0u &&
 				    m->elapsedUs >= m->flipWriteStartUs + m->flipLatchDelayUs) {
-					m->regs[key(seg, off)] = 0u;
+					m->regs[key(seg, off)] &= ~kFlipPendingMask;
 				}
 				if (seg == 2u && (off == kSeg2HubpReq0EarliestLo + hb || off == kSeg2HubpReq0EarliestHi + hb) &&
 				    !m->earliestMismatch && m->earliestLatchDelayUs > 0u &&
@@ -187,61 +187,82 @@ struct MockPlaneHw {
 				}
 				m->writes.push_back(WriteEvent { seg, off, val });
 
-				const uint32_t hb = m->pipe * kSeg2HubpStride;
 				const uint32_t ob = m->otg * kSeg2OtgStride;
 				const uint32_t odmB = m->otg * rdna4det::kSeg2OdmStride;
-				const uint32_t dpgB = m->otg * kSeg2DpgStride;
-				const uint32_t mb = m->pipe * kSeg3MpccStride;
 
-				// Simulate hardware register side effects accurately.
-				if (seg == 2u && off == kSeg2Domain0PgConfig + m->pipe * 2u) {
-					m->regs[key(seg, off)] = val;
-					if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
-						m->regs[key(2u, kSeg2Domain0PgStatus + m->pipe * 2u)] = 0u;
+				// Simulate hardware register side effects accurately across all 4 pipes/OPPs.
+				for (uint32_t p = 0u; p < kNumPipes; ++p) {
+					const uint32_t phb = p * kSeg2HubpStride;
+					const uint32_t pmb = p * kSeg3MpccStride;
+					const uint32_t pdpg = p * kSeg2DpgStride;
+					if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + p) {
+						const uint32_t req = val & rdna4det::kDetSizeMask;
+						m->regs[key(seg, off)] = (req << rdna4det::kDetCurShift) | req;
+						return true;
 					}
-					return true;
+					if (seg == 2u && off == kSeg2Domain0PgConfig + p * 2u) {
+						m->regs[key(seg, off)] = val;
+						if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
+							m->regs[key(2u, kSeg2Domain0PgStatus + p * 2u)] = 0u;
+						}
+						return true;
+					}
+					if (seg == 2u && off == kSeg2Hubp0Cntl + phb) {
+						uint32_t next = val & ~kHubpUnderflowClear;
+						if ((val & kHubpBlankEnMask) != 0u) {
+							if (!m->drainTimeout) next |= kHubpNoOutstandingReq | kHubpInBlankMask;
+							else next &= ~kHubpNoOutstandingReq;
+						} else {
+							next &= ~(kHubpNoOutstandingReq | kHubpInBlankMask);
+							if (m->hubpUnderflow) next |= (1u << 28);
+						}
+						m->regs[key(seg, off)] = next;
+						return true;
+					}
+					if (seg == 2u && off == kSeg2Hubp0ClkCntl + phb) {
+						uint32_t next = val & ~kHubpClkStatusMask;
+						if ((val & kHubpClkEnableMask) != 0u) next |= kHubpClkStatusMask;
+						m->regs[key(seg, off)] = next;
+						return true;
+					}
+					if (seg == 2u && off == kSeg2HubpReq0PriAddrLo + phb) {
+						m->regs[key(seg, off)] = val;
+						const uint32_t hi = m->regs[key(2u, kSeg2HubpReq0PriAddrHi + phb)];
+						if (p == m->pipe) {
+							m->pendingFlipTargetMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | val;
+							m->flipWriteStartUs = m->elapsedUs;
+						}
+						if (m->flipStuck || m->flipLatchDelayUs > 0u) {
+							m->regs[key(2u, kSeg2HubpReq0FlipCtrl + phb)] |= kFlipPendingMask;
+						} else {
+							m->regs[key(2u, kSeg2HubpReq0FlipCtrl + phb)] &= ~kFlipPendingMask;
+						}
+						if (!m->flipStuck && m->earliestLatchDelayUs == 0u) {
+							if (m->earliestMismatch) {
+								m->regs[key(2u, kSeg2HubpReq0EarliestLo + phb)] = val ^ 0x10000u;
+								m->regs[key(2u, kSeg2HubpReq0EarliestHi + phb)] = hi;
+							} else {
+								m->regs[key(2u, kSeg2HubpReq0EarliestLo + phb)] = val;
+								m->regs[key(2u, kSeg2HubpReq0EarliestHi + phb)] = hi;
+							}
+						}
+						return true;
+					}
+					if (seg == 2u && off == kSeg2Dpg0Control + pdpg) {
+						m->regs[key(seg, off)] = val;
+						if (p == m->otg) m->dpgWriteStartUs = m->elapsedUs;
+						m->regs[key(2u, kSeg2Dpg0Status + pdpg)] =
+						    (m->dpgPendingStuck || (val == 0u && m->dpgLatchDelayUs > 0u)) ? kDpgPendingMask : 0u;
+						return true;
+					}
+					if (seg == 3u && off == kSeg3Mpcc0Control + pmb) {
+						m->regs[key(seg, off)] = val;
+						m->regs[key(3u, kSeg3Mpcc0Status + pmb)] = ((val & 3u) == 0u) ? kMpccStatusIdleDisVal : 0u;
+						return true;
+					}
 				}
 				if (seg == 2u && off == kSeg2Otg0MasterLock + ob) {
 					m->regs[key(seg, off)] = (val & 1u) ? (1u | kOtgLockStatusMask) : 0u;
-					return true;
-				}
-				if (seg == 2u && off == kSeg2Hubp0Cntl + hb) {
-					uint32_t next = val & ~kHubpUnderflowClear;
-					if ((val & kHubpBlankEnMask) != 0u) {
-						if (!m->drainTimeout) next |= kHubpNoOutstandingReq | kHubpInBlankMask;
-						else next &= ~kHubpNoOutstandingReq;
-					} else {
-						next &= ~(kHubpNoOutstandingReq | kHubpInBlankMask);
-						if (m->hubpUnderflow) next |= (1u << 28);
-					}
-					m->regs[key(seg, off)] = next;
-					return true;
-				}
-				if (seg == 2u && off == kSeg2Hubp0ClkCntl + hb) {
-					uint32_t next = val & ~kHubpClkStatusMask;
-					if ((val & kHubpClkEnableMask) != 0u) next |= kHubpClkStatusMask;
-					m->regs[key(seg, off)] = next;
-					return true;
-				}
-				if (seg == 2u && off == kSeg2HubpReq0PriAddrLo + hb) {
-					m->regs[key(seg, off)] = val;
-					const uint32_t hi = m->regs[key(2u, kSeg2HubpReq0PriAddrHi + hb)];
-					m->pendingFlipTargetMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | val;
-					m->flipWriteStartUs = m->elapsedUs;
-					if (m->flipStuck || m->flipLatchDelayUs > 0u) {
-						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = kFlipPendingMask;
-					} else {
-						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = 0u;
-					}
-					if (!m->flipStuck && m->earliestLatchDelayUs == 0u) {
-						if (m->earliestMismatch) {
-							m->regs[key(2u, kSeg2HubpReq0EarliestLo + hb)] = val ^ 0x10000u;
-							m->regs[key(2u, kSeg2HubpReq0EarliestHi + hb)] = hi;
-						} else {
-							m->regs[key(2u, kSeg2HubpReq0EarliestLo + hb)] = val;
-							m->regs[key(2u, kSeg2HubpReq0EarliestHi + hb)] = hi;
-						}
-					}
 					return true;
 				}
 				if (seg == 2u && off == rdna4det::kSeg2Optc0Global + odmB) {
@@ -249,18 +270,6 @@ struct MockPlaneHw {
 					uint32_t next = val & ~rdna4det::kOptcWriteClearMask;
 					if (m->optcUnderflow) next |= rdna4det::kOptcUnderflowMask;
 					m->regs[key(seg, off)] = next;
-					return true;
-				}
-				if (seg == 2u && off == kSeg2Dpg0Control + dpgB) {
-					m->regs[key(seg, off)] = val;
-					m->dpgWriteStartUs = m->elapsedUs;
-					m->regs[key(2u, kSeg2Dpg0Status + dpgB)] =
-					    (m->dpgPendingStuck || (val == 0u && m->dpgLatchDelayUs > 0u)) ? kDpgPendingMask : 0u;
-					return true;
-				}
-				if (seg == 3u && off == kSeg3Mpcc0Control + mb) {
-					m->regs[key(seg, off)] = val;
-					m->regs[key(3u, kSeg3Mpcc0Status + mb)] = ((val & 3u) == 0u) ? kMpccStatusIdleDisVal : 0u;
 					return true;
 				}
 				m->regs[key(seg, off)] = val;
@@ -1071,6 +1080,99 @@ void test_dml21_and_fallback_across_profiles() {
 			       "vreadyAfterVsync=false clears DCHUBP_CNTL bit 8 while keeping VTG_SEL");
 		}
 	}
+
+	// DCSURF_FLIP_CONTROL bringup RMW must preserve SURFACE_FLIP_PENDING_DELAY[29:20]
+	// (hardware reset 0x04100000) while clearing SURFACE_FLIP_TYPE and SURFACE_UPDATE_LOCK.
+	{
+		const TimingProfile &prof = kProfiles[0];
+		const uint32_t hb = prof.pipe * kSeg2HubpStride;
+		MockPlaneHw mock;
+		mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+		mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0FlipCtrl + hb)] = 0x04100011u;
+		const BringupResult r = bringup_secondary_plane(mock.hw(), makeProfileConfig(prof));
+		bool sawFlipCtrlWrite = false;
+		uint32_t flipCtrlWritten = 0u;
+		for (const auto &w : mock.writes) {
+			if (w.seg == 2u && w.off == kSeg2HubpReq0FlipCtrl + hb) {
+				sawFlipCtrlWrite = true;
+				flipCtrlWritten = w.val;
+			}
+		}
+		expect(r.status == Status::Ok && sawFlipCtrlWrite &&
+		       flipCtrlWritten == 0x04100000u &&
+		       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0FlipCtrl + hb)] == 0x04100000u,
+		       "DCSURF_FLIP_CONTROL preserves SURFACE_FLIP_PENDING_DELAY while clearing flip/lock bits");
+	}
+}
+
+void test_secondary_odm_2to1_bringup_blank_and_rollback() {
+	using namespace rdna4secplane;
+
+	const TimingProfile prof {
+		"3840x2160@160-10b-odm", 3840u, 2160u, 4000u, 2275u, 3920u, 80u, 2260u, 100u,
+		1462630u, 2u, 2u, 6u, 50000u, 1
+	};
+	constexpr uint32_t kPartner = 3u;
+	MockPlaneHw mock;
+	mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/6u, /*detSec=*/6u);
+	// Seed partner PIPE3 DET and power/clock status identically to PIPE2.
+	mock.regs[MockPlaneHw::key(2u, rdna4det::kSeg2Det0Ctrl + kPartner)] =
+	    (6u << rdna4det::kDetCurShift) | 6u;
+	mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + kPartner * kSeg2HubpStride)] =
+	    kHubpBlankEnMask | kHubpNoOutstandingReq;
+	mock.regs[MockPlaneHw::key(2u, kSeg2OppPipe0Control + kPartner * kSeg2DpgStride)] = 0u;
+	mock.regs[MockPlaneHw::key(3u, kSeg3Mpcc0Status + kPartner * kSeg3MpccStride)] = kMpccStatusIdleDisVal;
+	mock.regs[MockPlaneHw::key(2u, kSeg2Domain0PgStatus + kPartner * 2u)] = 0u;
+
+	BringupConfig cfg = makeProfileConfig(prof);
+	cfg.partnerPipe = kPartner;
+	cfg.plannedDetSegs = 6u;
+	cfg.plannedDetSegsPartner = 6u;
+	rdna4dml::PipeHubpRegs dmlHubp {};
+	rdna4det::HubpTtuTiming dmlTtu {};
+	buildDmlRegsForProfile(prof, dmlHubp, dmlTtu);
+	cfg.dmlHubp = &dmlHubp;
+	cfg.dmlTtu = &dmlTtu;
+	cfg.dmlHubpPartner = &dmlHubp;
+	cfg.dmlTtuPartner = &dmlTtu;
+
+	const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+	const uint32_t hb2 = prof.pipe * kSeg2HubpStride;
+	const uint32_t hb3 = kPartner * kSeg2HubpStride;
+	const uint32_t m2 = prof.pipe * kSeg3MpccStride;
+	const uint32_t m3 = kPartner * kSeg3MpccStride;
+	expect(r.status == Status::Ok && !r.rolledBack && r.drainedOk &&
+	       mock.deniedWrites == 0u && mock.hazardTouches == 0u && mock.gatedDppReads == 0u,
+	       "2:1 ODM secondary plane bringup (PIPE2+PIPE3 on OTG2) succeeds cleanly within allowlist");
+	expect(mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0PriVpStart + hb2)] == 0u &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0PriVpDim + hb2)] == ((2160u << 16) | 1920u) &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0PriVpStart + hb3)] == 1920u &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0PriVpDim + hb3)] == ((2160u << 16) | 1920u),
+	       "2:1 ODM secondary plane programs left (0..1920) on HUBP2 and right (1920..3840) on HUBP3");
+	expect(mock.regs[MockPlaneHw::key(3u, kSeg3Mpcc0OppId + m2)] == 2u &&
+	       mock.regs[MockPlaneHw::key(3u, kSeg3Mpcc0OppId + m3)] == 3u &&
+	       mock.regs[MockPlaneHw::key(3u, kSeg3MpcOut0Mux + 2u * kSeg3MpcOutStride)] == 0x4102u &&
+	       mock.regs[MockPlaneHw::key(3u, kSeg3MpcOut0Mux + 3u * kSeg3MpcOutStride)] == 0x4103u &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Dpg0Control + 2u * kSeg2DpgStride)] == 0u &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Dpg0Control + 3u * kSeg2DpgStride)] == 0u,
+	       "2:1 ODM secondary plane wires MPCC2->OPP2, MPCC3->OPP3, and unblanks both DPG2 & DPG3");
+
+	expect(set_secondary_plane_blank(mock.hw(), prof.pipe, true, kPartner) &&
+	       (mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + hb2)] & kHubpBlankEnMask) != 0u &&
+	       (mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + hb3)] & kHubpBlankEnMask) != 0u,
+	       "set_secondary_plane_blank(true) blanks both HUBP2 and partner HUBP3");
+	expect(set_secondary_plane_blank(mock.hw(), prof.pipe, false, kPartner) &&
+	       (mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + hb2)] & kHubpBlankEnMask) == 0u &&
+	       (mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + hb3)] & kHubpBlankEnMask) == 0u,
+	       "set_secondary_plane_blank(false) unblanks both HUBP2 and partner HUBP3");
+
+	const RollbackResult rb = rollback_secondary_plane(mock.hw(), prof.pipe, prof.otg,
+	                                                   prof.width, prof.height, kPartner);
+	expect(rb.drainedOk && rb.detZeroed && rb.mpccIdle && rb.hubpClkOff &&
+	       mock.regs[MockPlaneHw::key(2u, rdna4det::kSeg2Det0Ctrl + prof.pipe)] == 0u &&
+	       mock.regs[MockPlaneHw::key(2u, rdna4det::kSeg2Det0Ctrl + kPartner)] == 0u &&
+	       (mock.regs[MockPlaneHw::key(2u, kSeg2OppPipe0Control + kPartner * kSeg2DpgStride)] & 1u) == 0u,
+	       "rollback_secondary_plane drains, zeroes DET, detaches MPCC, and gates clocks on both PIPE2 and PIPE3");
 }
 
 } // namespace
@@ -1085,6 +1187,7 @@ int main() {
 	test_power_domain_ip_request_rmw();
 	test_cold_start_primary_plane_bringup();
 	test_dml21_and_fallback_across_profiles();
+	test_secondary_odm_2to1_bringup_blank_and_rollback();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

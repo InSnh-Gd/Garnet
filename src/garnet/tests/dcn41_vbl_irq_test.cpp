@@ -137,6 +137,49 @@ int main() {
 	expect(!rearm_otg_after_modeset(true, true, kMaxOtgPipes, 6250u, true, 2u, 16667u, &outOtg, &outPeriodUs),
 	       "invalid updated OTG refuses re-arm");
 
+	// VBL IRQ lease retry window spans >100 ms (fast spin then sleep) and explicit enable clears tripped storm.
+	uint64_t totalWaitUs = 0ull;
+	for (uint32_t i = 0u; i < kVblLeaseMaxRetries; ++i) {
+		const uint32_t w = vbl_irq_lease_retry_wait_us(i);
+		expect(w == (i < kVblLeaseSpinRetries ? 100u : 1000u), "lease retry schedule matches spin/sleep tiers");
+		totalWaitUs += w;
+	}
+	expect(totalWaitUs >= 100000ull, "VBL lease retry window survives >100 ms modeset/DML exclusive leases");
+	expect(vbl_irq_lease_retry_wait_us(kVblLeaseMaxRetries) == 0u, "exhausted retry returns 0");
+	RateStormGuard secStorm {};
+	secStorm.tripped = true;
+	secStorm.windowCount = kStormWindowMaxIrqs + 1u;
+	expect(!prepare_storm_for_enable(secStorm, false) && secStorm.tripped,
+	       "non-enable call preserves tripped storm state");
+	expect(prepare_storm_for_enable(secStorm, true) && !secStorm.tripped && secStorm.windowCount == 0u,
+	       "explicit VBL re-arm resets stale tripped storm guard instead of latching secVbl=0 forever");
+
+	// Keep hardware VBL armed across idle setInterruptState(0) while online; only disarm
+	// on offline/stopping transitions, matching AMDGarnetPrimaryFramebuffer semantics.
+	// Signature: vbl_armed_for_flip(vblUsed, hasProc, vblEnabled, hwVblArmed, hasTimer, online, stopping)
+	expect(vbl_armed_for_flip(true, true, false, true, false, true, false),
+	       "online registered VBL with HW VBL armed stays flip-armed when vblEnabled=false");
+	expect(vbl_armed_for_flip(true, true, true, false, true, true, false),
+	       "online registered VBL with timer fallback (vblEnabled=true, hwArmed=false) is flip-armed");
+	expect(!vbl_armed_for_flip(true, true, true, false, false, true, false),
+	       "vblEnabled without HW VBL or timer fails closed to not flip-armed");
+	expect(!vbl_armed_for_flip(true, true, false, false, true, true, false),
+	       "muted timer-only VBL without HW VBL fails closed to not flip-armed");
+	expect(!vbl_armed_for_flip(true, true, true, true, true, false, false),
+	       "offline display reports not flip-armed");
+	expect(!vbl_armed_for_flip(true, true, true, true, true, true, true),
+	       "stopping display reports not flip-armed");
+	expect(!vbl_armed_for_flip(false, true, true, true, true, true, false),
+	       "unregistered VBL slot reports not flip-armed");
+	expect(!vbl_armed_for_flip(true, false, true, true, true, true, false),
+	       "null VBL proc reports not flip-armed");
+	expect(!should_disarm_hw_vbl_on_state_toggle(true, false),
+	       "online non-stopping setInterruptState(0) does not disarm hardware VBL");
+	expect(should_disarm_hw_vbl_on_state_toggle(false, false),
+	       "offline setInterruptState(0) disarms hardware VBL");
+	expect(should_disarm_hw_vbl_on_state_toggle(true, true),
+	       "stopping setInterruptState(0) disarms hardware VBL");
+
 	std::printf("dcn41_vbl_irq_test: %d checks, %d failed\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }

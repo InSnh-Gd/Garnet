@@ -1173,6 +1173,65 @@ void test_sim_joint_multihead_dml_and_blanked_det_rollback() {
 		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 2u) == 0x00000006u,
 		       "post-rollback program_multi_pipe_det grows DET2 0->6 with deferredCurMask on first try");
 	}
+
+	// 4. Fail-closed DCC MCACHE disjointness verifier (prevents two live DCC heads colliding on MCACHE 0).
+	{
+		rdna4mhdml::HeadStreamSpec specs[2] {};
+		specs[0].displayId = 1u;
+		specs[0].dccEnable = true;
+		specs[1].displayId = 3u;
+		specs[1].dccEnable = true;
+
+		rdna4mhdml::JointPlan jp {};
+		jp.ok = true;
+		jp.headCount = 2u;
+		jp.heads[0].valid = true;
+		jp.heads[0].displayId = 1u;
+		jp.heads[0].dppCount = 1u;
+		jp.heads[0].mcache[0] = { true, true, 0u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		jp.heads[1].valid = true;
+		jp.heads[1].displayId = 3u;
+		jp.heads[1].dppCount = 1u;
+		jp.heads[1].mcache[0] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts distinct MCACHE IDs (0 vs 1)");
+
+		jp.heads[1].mcache[0].mcacheIdFirst = 0u;
+		expect(!rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint rejects colliding MCACHE ID 0 across two live DCC heads");
+
+		// 2:1 ODM secondary (2 pipes) + 1-pipe primary:
+		// sibling ODM pipes of one plane legitimately share that plane's MCACHE ID (1, 1);
+		// distinct IDs (1, 2) also pass, while any overlap with primary MCACHE 0 fails.
+		jp.heads[1].dppCount = 2u;
+		jp.heads[1].mcache[0] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		jp.heads[1].mcache[1] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary sharing plane MCACHE (1, 1)");
+		jp.heads[1].mcache[1] = { true, true, 2u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary (1, 2)");
+		jp.heads[1].mcache[1].mcacheIdFirst = 0u;
+		expect(!rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint rejects 2:1 ODM partner pipe colliding with primary MCACHE 0");
+
+		// 5. Peer DCC preservation across transient post-modeset invalidation windows.
+		uint8_t sw = 0u;
+		bool dcc = false;
+		rdna4mhdml::resolve_peer_dcc_state(false, false, true, sw, dcc);
+		expect(dcc && sw == 3u,
+		       "resolve_peer_dcc_state preserves peer DCC+SW_64KB_2D when live HUBP still scans DCC after invalidation");
+		sw = 0u;
+		dcc = false;
+		rdna4mhdml::resolve_peer_dcc_state(false, true, false, sw, dcc);
+		expect(dcc && sw == 3u,
+		       "resolve_peer_dcc_state preserves peer DCC+SW_64KB_2D when peer DCC request is queued");
+		sw = 3u;
+		dcc = true;
+		rdna4mhdml::resolve_peer_dcc_state(false, false, false, sw, dcc);
+		expect(!dcc && sw == 3u,
+		       "resolve_peer_dcc_state clears DCC while keeping tiled non-DCC swizzle when all DCC signals are false");
+	}
 }
 
 } // namespace

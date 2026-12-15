@@ -42,7 +42,9 @@
 #include "../GarnetMetalOps.h"
 #include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
+#include "amdgpu_sysmem.h"
 #include "garnet_display_vm.h"
+#include "native_disp.h"
 #include "garnet_display_vm_pure.h"
 #include "garnet_ioaccel_offsets_pure.h"
 #include "garnet_ioaccel_res_pure.h"
@@ -214,6 +216,9 @@ IOLock            *gIovaCacheLock     { nullptr };
 IOLock            *gDccGartLock       { nullptr };
 uint64_t           gDccGartBaseMc     { 0ull };
 uint64_t           gDccGartBytes      { 0ull };
+uint64_t           gDccZeroLinearMc   { 0ull };
+SysMem             gDccZeroPage       {};
+bool               gDccZeroPteValid   { false };
 PmapFindPhysFn     gPmapFindPhysFn      { nullptr };
 garnet_pmap_t     *gKernelPmapPtr       { nullptr };
 ProcUniqueIdFn     gProcUniqueIdFn      { nullptr };
@@ -1321,13 +1326,43 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 
-    // Evict any cached persistent IOVA mapping & warm GART slot for this BO
-    // strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
-    iova_cache_invalidate_bo(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo)),
-                             leak || n1c_hung());
+    // Evict any cached persistent IOVA mapping, warm GART slot, and cached VMID 15
+    // display mapping strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
+    const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo));
+    const bool effLeak = leak || n1c_hung();
+    iova_cache_invalidate_bo(boKey, effLeak);
+    display_vm_evict_vram_bo(boKey, effLeak);
 
     if (!leak && !n1c_hung() && gCtx && bo->vram.size != 0ull) {
-        const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        // Flush/invalidate GL2 before recycling or reclaiming GFX12 Inline DCC blocks
+        // (both visible and hi-pool) so stale compressed GL2 lines can never write back
+        // onto reused non-DCC VRAM.
+        const bool needGl2Inv = bo->dcc || bo_needs_free_gl2_inv(bo->vis, bo->dcc);
+        uint64_t invSeq = 0ull;
+        bool invOk = true;
+        if (needGl2Inv) {
+            IOReturn irc = bo_gpu_gl2_inv_async(&invSeq);
+            if (irc != kIOReturnSuccess && !n1c_hung() && gCtx->cp.inited) {
+                const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+                const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+                if (curGfx > gfx_seq_read()) (void)wait_gfx_seq(curGfx, kWaitCapNs, nullptr);
+                if (curKcq > kcq_seq_read()) (void)kcq_wait(curKcq, kWaitCapNs, nullptr);
+                irc = bo_gpu_gl2_inv_async(&invSeq);
+            }
+            if (irc != kIOReturnSuccess) {
+                invOk = (!gCtx->cp.inited && !n1c_hung());
+            }
+        }
+        if (!invOk) {
+            IORES_LOG("release_bo: DCC GL2 inv failed (%llu KiB at mc %#llx, hung=%u); quarantining",
+                      static_cast<unsigned long long>(bo->vram.size >> 10),
+                      static_cast<unsigned long long>(bo->vram.gpu_va),
+                      n1c_hung() ? 1u : 0u);
+            IOFree(bo, sizeof(GarnetSharedVramBo));
+            return;
+        }
+        uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        if (invSeq > gfxE) gfxE = invSeq;
         const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
         if (PureVramRecyclePool::can_pool(bo->owner_uid, bo->owner_pid, bo->vram.size, bo->was_shared) &&
             gVramPoolLock) {
@@ -1390,7 +1425,7 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
                 }
             }
         }
-        vram_reclaim_or_defer(bo->vram, !bo->vis, gfxE, kcqE, false);
+        vram_reclaim_or_defer(bo->vram, !bo->vis, gfxE, kcqE, needGl2Inv && invSeq != 0ull);
     } else if (n1c_hung() && gVramPoolLock) {
         ScopedLock vp(gVramPoolLock);
         gRecyclePool.discard_on_hang();
@@ -1644,14 +1679,16 @@ IOReturn ensure_gart_paging_arena(BringupContext &ctx) {
     ctx.gmc.gart_bump_offset += arenaBytes;
 
     // Reserve a dedicated 64 KiB-aligned VMID 0 GART window for GFX12 Inline DCC
-    // SDMA7 detile/tile (requires PTE.DCC=1 on the tiled VRAM address) while preserving
-    // >= 64 MiB headroom for static rings/fences/UMQ/S3.
+    // SDMA7 detile/tile (requires PTE.DCC=1 on the tiled VRAM address) plus a 1 MiB
+    // read-only zero linear source window for coherent SDMA7 DCC zeroing, while
+    // preserving >= 64 MiB headroom for static rings/fences/UMQ/S3.
     const uint64_t dccOff = align_up_64k(ctx.gmc.gart_bump_offset);
     if (dccOff != 0ull && ctx.gmc.gart_size > dccOff &&
-        (ctx.gmc.gart_size - dccOff) >= (kDccGartWindowBytes + kHeadroomBytes)) {
-        gDccGartBaseMc = ctx.gmc.gart_start + dccOff;
-        gDccGartBytes  = kDccGartWindowBytes;
-        ctx.gmc.gart_bump_offset = dccOff + kDccGartWindowBytes;
+        (ctx.gmc.gart_size - dccOff) >= (kDccGartWindowBytes + kDccZeroLinearBytes + kHeadroomBytes)) {
+        gDccGartBaseMc   = ctx.gmc.gart_start + dccOff;
+        gDccGartBytes    = kDccGartWindowBytes;
+        gDccZeroLinearMc = gDccGartBaseMc + kDccGartWindowBytes;
+        ctx.gmc.gart_bump_offset = dccOff + kDccGartWindowBytes + kDccZeroLinearBytes;
     }
 
     {
@@ -2263,6 +2300,170 @@ void unmap_vram_dcc_gart_window_locked(BringupContext &ctx, uint32_t mappedPages
     }
 }
 
+// Lazily allocate a dedicated 4 KiB zeroed SysMem page and map all 256 pages of
+// gDccZeroLinearMc (1 MiB) strictly read-only to it for SDMA7 WRITE_CM=2 DCC zeroing.
+// Caller MUST hold gDccGartLock (strictly outside gGartSlotLock and Ranks 0..4).
+IOReturn ensure_dcc_zero_source_locked(BringupContext &ctx) {
+    if (!ctx.dev || !ctx.gmc.inited || gDccZeroLinearMc == 0ull) return kIOReturnNotReady;
+    if (gDccZeroPteValid && gDccZeroPage.bus != 0ull) return kIOReturnSuccess;
+    if (gDccZeroPage.bus == 0ull) {
+        SysMem page {};
+        const IOReturn akr = sysmem_alloc(page, kPage, kPage);
+        if (akr != kIOReturnSuccess || !page.cpu || page.bus == 0ull) {
+            sysmem_free(page);
+            return (akr != kIOReturnSuccess) ? akr : kIOReturnNoMemory;
+        }
+        bzero(page.cpu, kPage);
+        sysmem_wmb();
+        gDccZeroPage = page;
+    }
+    constexpr uint32_t kZeroPages = static_cast<uint32_t>(kDccZeroLinearBytes >> kPageShift);
+    const uint64_t firstPte = (gDccZeroLinearMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(kZeroPages) * 8ull)) {
+        return kIOReturnNoSpace;
+    }
+    constexpr uint64_t kRoZeroFlags =
+        PTEFlags::VALID | PTEFlags::SYSTEM | PTEFlags::SNOOPED |
+        PTEFlags::READABLE | PTEFlags::IS_PTE | PTEFlags::MTYPE_GFX12_UC;
+    const uint64_t roZeroPte = (gDccZeroPage.bus & ~0xFFFULL) | kRoZeroFlags;
+    for (uint32_t i = 0u; i < kZeroPages; ++i) {
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, roZeroPte);
+    }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    if (fl != kIOReturnSuccess) return fl;
+    gDccZeroPteValid = true;
+    return kIOReturnSuccess;
+}
+
+void clear_dcc_zero_source_locked(BringupContext &ctx, bool freePage) {
+    bool tlbOk = !gDccZeroPteValid;
+    if (ctx.dev && ctx.gmc.inited && gDccZeroLinearMc != 0ull && gDccZeroPteValid) {
+        constexpr uint32_t kZeroPages = static_cast<uint32_t>(kDccZeroLinearBytes >> kPageShift);
+        const uint64_t firstPte = (gDccZeroLinearMc - ctx.gmc.gart_start) >> kPageShift;
+        const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+        if (bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(kZeroPages) * 8ull)) {
+            for (uint32_t i = 0u; i < kZeroPages; ++i) {
+                WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, 0ull);
+            }
+            if (!n1c_hung()) {
+                ScopedGfxOffGuard gfxGuard(*ctx.dev);
+                if (gfxGuard.ok()) {
+                    ScopedLock tlb(gTlbLock);
+                    storeFence();
+                    (void)gmc_hdp_flush(*ctx.dev);
+                    tlbOk = (gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u) ==
+                             kIOReturnSuccess);
+                }
+            }
+        }
+    }
+    gDccZeroPteValid = false;
+    if (freePage && tlbOk && !n1c_hung() && gDccZeroPage.bus != 0ull) {
+        sysmem_free(gDccZeroPage);
+        gDccZeroPage = SysMem {};
+    }
+}
+
+// Coherently zero a 64 KiB-aligned GFX12 Inline DCC VRAM BO via SDMA7
+// COPY_TILED_SUB_WINDOW (WRITE_CM=2, format-agnostic uncompressed DCC metadata)
+// over the dedicated PTE.DCC=1 VMID 0 GART window. Never uses CP_DMA (which
+// ignores PTE.D on GFX12) or PTE.DCC=0 linear SDMA fills.
+IOReturn bo_zero_sdma7_dcc_unlocked(uint64_t gpuMc, uint64_t sizeBytes, uint8_t dccMaxBlock) {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.inited || !gCtx->sdma.instance[0].inited ||
+        !gCtx->sdma.instance[0].enabled || gCtx->sdma.instance[0].dma_unconfirmed) {
+        return kIOReturnNotReady;
+    }
+    if (n1c_hung()) return kIOReturnAborted;
+    if (dccMaxBlock != kDccMaxBlock128B && dccMaxBlock != kDccMaxBlock256B) {
+        return kIOReturnBadArgument;
+    }
+    ensure_locks();
+    IOReturn kr = ensure_gart_paging_arena(*gCtx);
+    if (kr != kIOReturnSuccess) return kr;
+    if (!gDccGartLock || gDccGartBaseMc == 0ull || gDccZeroLinearMc == 0ull) {
+        return kIOReturnNotReady;
+    }
+
+    DccZeroPlan plan {};
+    if (!plan_sdma7_dcc_zero(sizeBytes, gDccGartBytes, &plan)) {
+        return kIOReturnBadArgument;
+    }
+
+    IOLockLock(gDccGartLock);
+    kr = ensure_dcc_zero_source_locked(*gCtx);
+    if (kr != kIOReturnSuccess) {
+        IOLockUnlock(gDccGartLock);
+        return kr;
+    }
+    uint32_t mappedPages = 0u;
+    kr = map_vram_dcc_gart_window_locked(*gCtx, gpuMc, sizeBytes, &mappedPages);
+    if (kr != kIOReturnSuccess) {
+        IOLockUnlock(gDccGartLock);
+        return kr;
+    }
+
+    IOReturn rc = kIOReturnSuccess;
+    if (plan.bulkWidthPx != 0u && plan.bulkHeightPx != 0u) {
+        for (uint32_t y = 0u; y < plan.bulkHeightPx; y += plan.bulkStripHeightPx) {
+            SDMATiledSubWindowOp op {};
+            op.tiled_mc                 = gDccGartBaseMc;
+            op.linear_mc                = gDccZeroLinearMc;
+            op.tiled_x                  = 0u;
+            op.tiled_y                  = y;
+            op.tiled_width              = plan.bulkWidthPx;
+            op.tiled_height             = plan.bulkHeightPx;
+            op.linear_x                 = 0u;
+            op.linear_y                 = 0u;
+            op.linear_pitch_px          = plan.bulkWidthPx;
+            op.linear_slice_pitch_px    = plan.bulkWidthPx * plan.bulkStripHeightPx;
+            op.copy_width               = plan.bulkWidthPx;
+            op.copy_height              = plan.bulkStripHeightPx;
+            op.bpe                      = 4u;
+            op.swizzle_mode             = kSDMA7Sw64k2d;
+            op.detile                   = false;
+            op.dcc                      = true;
+            op.dcc_max_compressed_block = dccMaxBlock;
+            op.dcc_data_format          = kSDMA7ColorFmtInvalid; // WRITE_CM=2: uncompressed DCC metadata
+            rc = n1c_sdma_copy_tiled_locked(*gCtx, op, 2000000ull);
+            if (rc != kIOReturnSuccess) break;
+        }
+    }
+    if (rc == kIOReturnSuccess && plan.tailWidthPx != 0u && plan.tailHeightPx != 0u) {
+        SDMATiledSubWindowOp op {};
+        op.tiled_mc                 = gDccGartBaseMc + plan.tailByteOffset;
+        op.linear_mc                = gDccZeroLinearMc;
+        op.tiled_x                  = 0u;
+        op.tiled_y                  = 0u;
+        op.tiled_width              = plan.tailWidthPx;
+        op.tiled_height             = plan.tailHeightPx;
+        op.linear_x                 = 0u;
+        op.linear_y                 = 0u;
+        op.linear_pitch_px          = plan.tailWidthPx;
+        op.linear_slice_pitch_px    = plan.tailWidthPx * plan.tailHeightPx;
+        op.copy_width               = plan.tailWidthPx;
+        op.copy_height              = plan.tailHeightPx;
+        op.bpe                      = 4u;
+        op.swizzle_mode             = kSDMA7Sw64k2d;
+        op.detile                   = false;
+        op.dcc                      = true;
+        op.dcc_max_compressed_block = dccMaxBlock;
+        op.dcc_data_format          = kSDMA7ColorFmtInvalid; // WRITE_CM=2: uncompressed DCC metadata
+        rc = n1c_sdma_copy_tiled_locked(*gCtx, op, 2000000ull);
+    }
+
+    if (mappedPages != 0u) {
+        unmap_vram_dcc_gart_window_locked(*gCtx, mappedPages);
+    }
+    IOLockUnlock(gDccGartLock);
+    return rc;
+}
+
 IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &lease,
                                    const PagingSnap &sn, bool vramToSys) {
     if (!lease.rec || !lease.rec->dma.valid() || !sn.md) return kIOReturnNotReady;
@@ -2550,7 +2751,13 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     if (alignBytes < kVramPageSize || (alignBytes & (alignBytes - 1ull)) != 0ull) {
         alignBytes = kVramPageSize;
     }
-    allocBytes = (alignBytes >= kTiled64kAlign) ? align_up_64k(allocBytes) : align_up_page(allocBytes);
+    if (alignBytes >= kDcc256kAlign) {
+        allocBytes = align_up_256k(allocBytes);
+    } else if (alignBytes >= kTiled64kAlign) {
+        allocBytes = align_up_64k(allocBytes);
+    } else {
+        allocBytes = align_up_page(allocBytes);
+    }
     if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
         return kIOReturnBadArgument;
     }
@@ -2746,15 +2953,17 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     // Zero newly allocated VRAM (and recycled blocks whose size/swizzle/BPE/DCC changed)
     // outside gVramPoolLock to prevent stale-VRAM disclosure or tiled padding leaks.
-    // GFX12 Inline DCC BOs MUST zero through a PTE.DCC=1 GFX clear PT so hardware DCC
-    // metadata is initialized coherently (never fall back to PTE.DCC=0 SDMA zeroing).
+    // GFX12 Inline DCC BOs MUST zero through SDMA7 COPY_TILED_SUB_WINDOW (WRITE_CM=2)
+    // over a PTE.DCC=1 VMID 0 GART window so hardware DCC metadata is initialized
+    // coherently (CP_DMA ignores PTE.D on GFX12; never fall back to PTE.DCC=0 SDMA).
     const IoAccelBoZeroPath zeroPath = choose_ioaccel_bo_zero_path(needsZero, effDcc);
     if (zeroPath != IoAccelBoZeroPath::kSkip) {
-        const IOReturn zrc = (zeroPath == IoAccelBoZeroPath::kGfxPtDcc)
-            ? bo_zero_gfx_pt_unlocked(vramAlloc.gpu_va, vramAlloc.size, /*dcc=*/true)
+        const IOReturn zrc = (zeroPath == IoAccelBoZeroPath::kSdmaDcc)
+            ? bo_zero_sdma7_dcc_unlocked(vramAlloc.gpu_va, vramAlloc.size, dccMaxBlock)
             : bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
         if (zrc != kIOReturnSuccess) {
-            const bool sdmaUnconf = (zeroPath == IoAccelBoZeroPath::kSdma) &&
+            const bool sdmaUnconf = (zeroPath == IoAccelBoZeroPath::kSdma ||
+                                     zeroPath == IoAccelBoZeroPath::kSdmaDcc) &&
                                     (gCtx->sdma.instance[0].unresolved_fence ||
                                      gCtx->sdma.instance[0].dma_unconfirmed);
             if (should_quarantine_zero_failure(static_cast<int32_t>(zrc), sdmaUnconf)) {
@@ -2765,7 +2974,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                     vramAlloc.size, vramAlloc.alignment, allocatedVis);
                 IORES_LOG("quarantined VRAM [%#llx..%#llx) after %s zero failure (%#x)",
                           vramAlloc.gpu_va, vramAlloc.gpu_va + vramAlloc.size,
-                          (zeroPath == IoAccelBoZeroPath::kGfxPtDcc) ? "DCC GFX" : "SDMA",
+                          (zeroPath == IoAccelBoZeroPath::kSdmaDcc) ? "DCC SDMA7" : "SDMA",
                           static_cast<unsigned>(zrc));
             } else {
                 ScopedLock vp(gVramPoolLock);
@@ -3703,15 +3912,16 @@ bool is_prober_valid() {
     return gProber.is_valid();
 }
 
-bool note_display_source(void *res, void *surface, bool primary, void *md) {
-    if (!gResRegLock || !boot_enabled()) return false;
+bool note_display_source(void *res, void *surface, uint32_t dispIdx, void *md) {
+    if (!gResRegLock || !boot_enabled() || dispIdx == PrimarySurfaceSet::kUnknownDisp) return false;
+    const bool primary = (dispIdx == 0u);
     bool sharedBacking = false;
     uint32_t markedBos = 0u;
     {
         ScopedLock lk(gResRegLock);
         if (surface) {
-            gPrimarySurfaces.mark(
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), primary);
+            gPrimarySurfaces.mark_display(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), dispIdx);
         }
         if (gResTable) {
             for (uint32_t i = 0u; i < kResTableCap; ++i) {
@@ -3721,7 +3931,7 @@ bool note_display_source(void *res, void *surface, bool primary, void *md) {
                                        (surface == nullptr || e.surf_ptr == surface || e.surf_ptr == nullptr));
                 const bool matchSurf = (surface != nullptr && e.surf_ptr == surface);
                 if (!matchRes && !matchSurf) continue;
-                e.bo->display_index = primary ? 0u : 1u;
+                e.bo->display_index = dispIdx;
                 e.bo->primary_plane = primary;
                 ++markedBos;
                 if (md != nullptr && e.md_ptr == md) {
@@ -3776,6 +3986,10 @@ void shutdown() {
     }
     flush_recycle_pool_all();
     s3_evict_iova_cache();
+    if (gDccGartLock && gCtx) {
+        ScopedLock dl(gDccGartLock);
+        clear_dcc_zero_source_locked(*gCtx, /*freePage=*/true);
+    }
     for (uint32_t i = 0u; i < garnet_dma::kGartPagingMaxSlots; ++i) {
         SDMALinearCopyOp *ops = __atomic_exchange_n(&gSlotBatchOps[i], static_cast<SDMALinearCopyOp *>(nullptr), __ATOMIC_ACQ_REL);
         if (ops) {
@@ -3836,13 +4050,15 @@ void s3_evict_iova_cache() {
         }
     }
 
-    // Clear the dedicated VMID 0 DCC GART window PTEs and tear down MMHUB VMID 15
-    // display GPUVM tables before VRAM eviction / driver teardown.
-    if (gDccGartLock && gDccGartBaseMc != 0ull && gDccGartBytes != 0ull &&
-        gCtx && gCtx->dev && gCtx->gmc.inited) {
+    // Clear the dedicated VMID 0 DCC GART window + zero-source PTEs and tear down
+    // MMHUB VMID 15 display GPUVM tables before VRAM eviction / driver teardown.
+    if (gDccGartLock && gCtx && gCtx->dev && gCtx->gmc.inited) {
         ScopedLock dl(gDccGartLock);
-        const uint32_t dccPages = static_cast<uint32_t>(gDccGartBytes >> kPageShift);
-        unmap_vram_dcc_gart_window_locked(*gCtx, dccPages);
+        if (gDccGartBaseMc != 0ull && gDccGartBytes != 0ull) {
+            const uint32_t dccPages = static_cast<uint32_t>(gDccGartBytes >> kPageShift);
+            unmap_vram_dcc_gart_window_locked(*gCtx, dccPages);
+        }
+        clear_dcc_zero_source_locked(*gCtx, /*freePage=*/false);
     }
     display_vm_teardown(n1c_hung());
 
@@ -4190,11 +4406,16 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 negDcc = false;
             }
         }
-        // Cap Inline DCC BOs to 128 MiB so every DCC BO fits in both a VMID 15
-        // display slot (kDisplayVaSlotStride) and the VMID 0 SDMA7 DCC GART window.
+        // Align Inline DCC BOs to 256 KiB (matching DCN4 DML2.1 / VMID 15 FRAG=6
+        // 256 KiB leaf PTEs) and cap at 128 MiB so every DCC BO fits in both a
+        // VMID 15 display slot (kDisplayVaSlotStride) and the VMID 0 SDMA7 DCC GART window.
         if (negDcc && !e->bo) {
-            const uint64_t effAlloc = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
-            if (effAlloc > kDccGartWindowBytes) {
+            const uint64_t rawAlloc = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
+            uint64_t dccBytes = 0ull, dccAlign = 0ull;
+            if (compute_dcc_alloc_geometry(rawAlloc, wantAlign, true, &dccBytes, &dccAlign)) {
+                wantAllocBytes = dccBytes;
+                wantAlign      = dccAlign;
+            } else {
                 negDcc = false;
             }
         }
@@ -4519,9 +4740,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     const bool hasToken   = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN) != 0u;
     const bool skipPageon = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
                             ((in->flags & RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON) != 0u);
+    const bool forWrite   = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
+                            ((in->flags & RDNA4N_IOACCEL_SYNC_F_FOR_WRITE) != 0u);
     const uint32_t validFlags = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED)
         ? (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
-           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON)
+           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON | RDNA4N_IOACCEL_SYNC_F_FOR_WRITE)
         : (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN);
     if ((hasSyncobj && hasToken) || (in->flags & ~validFlags) != 0u) {
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
@@ -4666,6 +4889,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     PagingSnap sn {};
     bool needPageon = false;
     bool needPublishWait = false;
+    bool isDisplayPlane = false;
     bool permDenied = false;
     {
         ScopedLock lk(gResRegLock);
@@ -4712,6 +4936,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.prod_val      = bo->producer_fence_value;
         sn.prod_gfx      = bo->producer_gfx_seq;
         sn.prod_kcq      = bo->producer_kcq_seq;
+        isDisplayPlane   = bo->primary_plane || (bo->display_index != PrimarySurfaceSet::kUnknownDisp);
 
         const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
         needPublishWait = !skipPageon && bo->vram_valid && (pubInflight > 0u);
@@ -4760,6 +4985,12 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();
+    }
+
+    // Fence GPU writers targeting a display swapchain BO against active HUBP scanout
+    // retirement (primary or secondary head) strictly outside gResRegLock.
+    if (forWrite && isDisplayPlane && sn.bo) {
+        (void)rdna4disp_bo_wait_scanout_retire(sn.bo, 40ull * 1000000ull);
     }
 
     bool deliveredPrimary = false;

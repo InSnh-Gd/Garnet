@@ -18,6 +18,8 @@ namespace garnet_ioaccel {
 constexpr uint32_t kLinearPitchAlign       = 256u;
 constexpr uint64_t kVramPageSize           = 4096ull;
 constexpr uint64_t kTiled64kAlign          = 65536ull;
+constexpr uint64_t kDcc256kAlign           = 256ull * 1024ull; // Matches DCN4 DML2.1 / VMID 15 FRAG=6 256 KiB leaf PTEs.
+constexpr uint64_t kDccZeroLinearBytes     = 1ull << 20;       // 1 MiB (256-page) read-only zero source window in VMID 0 GART.
 constexpr uint8_t  kSwizzleLinear          = 0u;
 constexpr uint8_t  kSwizzle64k2d           = 3u;
 constexpr uint8_t  kDccMaxBlock64B         = 0u;
@@ -184,6 +186,32 @@ constexpr uint64_t align_up_64k(uint64_t v) {
     return (v == 0ull || v > (0xFFFFFFFFFFFFFFFFull - (kTiled64kAlign - 1ull)))
                ? 0ull
                : ((v + (kTiled64kAlign - 1ull)) & ~(kTiled64kAlign - 1ull));
+}
+
+constexpr uint64_t align_up_256k(uint64_t v) {
+    return (v == 0ull || v > (0xFFFFFFFFFFFFFFFFull - (kDcc256kAlign - 1ull)))
+               ? 0ull
+               : ((v + (kDcc256kAlign - 1ull)) & ~(kDcc256kAlign - 1ull));
+}
+
+// Compute base alignment and allocation size for an Inline DCC BO: rounds up to
+// 256 KiB so DCN4 MMHUB VMID 15 hits 100% FRAG=6 (256 KiB) leaf PTEs, and rejects
+// allocations exceeding the 128 MiB VMID 15 slot / VMID 0 DCC GART window.
+constexpr bool compute_dcc_alloc_geometry(uint64_t rawAllocBytes,
+                                          uint64_t rawAlign,
+                                          bool effDcc,
+                                          uint64_t *outBytes,
+                                          uint64_t *outAlign) {
+    if (outBytes) *outBytes = rawAllocBytes;
+    if (outAlign) *outAlign = rawAlign;
+    if (rawAllocBytes == 0ull) return false;
+    if (!effDcc) return rawAllocBytes <= kMaxIoAccelBoBytes;
+    const uint64_t alignedBytes = align_up_256k(rawAllocBytes);
+    if (alignedBytes == 0ull || alignedBytes > kDccGartWindowBytes) return false;
+    const uint64_t align = (rawAlign < kDcc256kAlign) ? kDcc256kAlign : rawAlign;
+    if (outBytes) *outBytes = alignedBytes;
+    if (outAlign) *outAlign = align;
+    return true;
 }
 
 constexpr bool tiled_64k_2d_align(uint32_t bpe, uint32_t *outWAlign, uint32_t *outHAlign) {
@@ -572,17 +600,61 @@ constexpr bool should_quarantine_zero_failure(int32_t zrc, bool sdmaUnconfirmed)
 }
 
 // Select the coherent VRAM zeroing path for an ioaccel_vram BO:
-// GFX12 Inline DCC BOs MUST zero through a PTE.DCC=1 GFX clear PT so hardware DCC
-// compression metadata is initialized; linear and non-DCC tiled BOs use SDMA zeroing.
+// GFX12 Inline DCC BOs MUST zero through SDMA7 COPY_TILED_SUB_WINDOW (WRITE_CM=2)
+// over a PTE.DCC=1 VMID 0 GART window so hardware DCC metadata is initialized
+// coherently (CP_DMA ignores PTE.D on GFX12); non-DCC BOs use linear SDMA zeroing.
 enum class IoAccelBoZeroPath : uint8_t {
-    kSkip     = 0u,
-    kSdma     = 1u,
-    kGfxPtDcc = 2u,
+    kSkip    = 0u,
+    kSdma    = 1u,
+    kSdmaDcc = 2u,
 };
 
 constexpr IoAccelBoZeroPath choose_ioaccel_bo_zero_path(bool needsZero, bool effDcc) {
     if (!needsZero) return IoAccelBoZeroPath::kSkip;
-    return effDcc ? IoAccelBoZeroPath::kGfxPtDcc : IoAccelBoZeroPath::kSdma;
+    return effDcc ? IoAccelBoZeroPath::kSdmaDcc : IoAccelBoZeroPath::kSdma;
+}
+
+// Pure tile-strip geometry for zeroing any 64 KiB-aligned GFX12 Inline DCC BO
+// (<= 128 MiB) via SDMA7 COPY_TILED_SUB_WINDOW (bpe=4, SW_64KB_2D, WRITE_CM=2)
+// from a 1 MiB read-only zero linear GART source window:
+//   - Bulk: full 1 MiB chunks as 2048 x (128 * fullMiB) in 128-row (1 MiB) strips.
+//   - Tail: remaining 1..15 64 KiB tiles at tailByteOffset as 128 x (128 * tailTiles).
+struct DccZeroPlan {
+    bool     valid             { false };
+    uint32_t bulkWidthPx       { 0u };
+    uint32_t bulkHeightPx      { 0u };
+    uint32_t bulkStripHeightPx { 0u };
+    uint64_t tailByteOffset    { 0ull };
+    uint32_t tailWidthPx       { 0u };
+    uint32_t tailHeightPx      { 0u };
+};
+
+constexpr bool plan_sdma7_dcc_zero(uint64_t sizeBytes,
+                                   uint64_t maxWindowBytes,
+                                   DccZeroPlan *out) {
+    if (!out) return false;
+    *out = DccZeroPlan {};
+    if (sizeBytes == 0ull || maxWindowBytes == 0ull) return false;
+    const uint64_t cap = (maxWindowBytes < kDccGartWindowBytes) ? maxWindowBytes : kDccGartWindowBytes;
+    if (sizeBytes > cap || (sizeBytes & (kTiled64kAlign - 1ull)) != 0ull) return false;
+
+    const uint64_t fullMiB = sizeBytes >> 20;
+    const uint32_t tailTiles = static_cast<uint32_t>((sizeBytes & 0xFFFFFull) >> 16);
+    if (fullMiB * 128ull > kMaxSurfaceDim) return false;
+    if (tailTiles * 128u > kMaxSurfaceDim) return false;
+
+    out->valid = true;
+    if (fullMiB > 0ull) {
+        out->bulkWidthPx       = 2048u;
+        out->bulkHeightPx      = static_cast<uint32_t>(fullMiB * 128ull);
+        out->bulkStripHeightPx = 128u;
+    }
+    if (tailTiles > 0u) {
+        out->tailByteOffset = fullMiB << 20;
+        out->tailWidthPx    = 128u;
+        out->tailHeightPx   = tailTiles * 128u;
+    }
+    return true;
 }
 
 // Monotonically advance a per-BO IOSurface unlock seed without regressing backwards

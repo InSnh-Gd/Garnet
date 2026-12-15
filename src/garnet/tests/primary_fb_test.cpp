@@ -2365,6 +2365,33 @@ int main() {
 		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 1920u, 1080u, 3840u, 2160u, false) ==
 		       RotationScanoutMode::GeometryMismatch,
 		       "mismatched surface dimensions return GeometryMismatch");
+
+		// Modeset DML resize trigger must cover refresh-rate/pixel-clock changes at identical geometry.
+		expect(need_modeset_dml_resize(false, true, false, false, 1140000000ull, 268500000ull),
+		       "same-geometry 60Hz->240Hz DP pixel clock increase triggers DML resize");
+		expect(need_modeset_dml_resize(false, true, false, false, 268500000ull, 1140000000ull),
+		       "same-geometry 240Hz->60Hz DP pixel clock decrease triggers DML resize");
+		expect(need_modeset_dml_resize(true, false, false, false, 148500000ull, 148500000ull),
+		       "geometry change triggers DML resize");
+		expect(need_modeset_dml_resize(false, true, true, false, 148500000ull, 148500000ull),
+		       "DP ODM entry triggers DML resize");
+		expect(need_modeset_dml_resize(false, false, true, false, 2227200000ull, 2227200000ull),
+		       "HDMI 2:1 ODM Dual-DSC entry triggers DML resize at unchanged geometry/clock");
+		expect(need_modeset_dml_resize(false, false, false, true, 2227200000ull, 2227200000ull),
+		       "HDMI 2:1 ODM Dual-DSC exit triggers DML resize at unchanged geometry/clock");
+		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 268500000ull),
+		       "identical geometry/clock non-ODM skips resize path");
+		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),
+		       "unknown prior pixel clock does not spuriously trigger resize");
+
+		// Dual-DSC timing range advertises up to 8 slices/line when explicitly requested, keeping 4 default.
+		{
+			const TimingRangeCaps dscCaps = buildTimingRangeCaps(10u, 10u, cta, 2400000000ull, 41386666000ull, true);
+			const TimingRangeV2Spec spec4 = buildTimingRangeV2Spec(dscCaps, lim, true, 10u, 10u, 2720u, true, false);
+			const TimingRangeV2Spec spec8 = buildTimingRangeV2Spec(dscCaps, lim, true, 10u, 10u, 2720u, true, false, 8u);
+			expect(spec4.dscMaxSlicePerLine == 4u && spec8.dscMaxSlicePerLine == 8u,
+			       "buildTimingRangeV2Spec defaults dscMaxSlicePerLine to 4 and supports 8 for 2:1 ODM Dual-DSC");
+		}
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

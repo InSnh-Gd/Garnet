@@ -135,7 +135,8 @@ int lit_otg();
 uint32_t otg_reg(uint32_t baseOff, uint32_t pipeIdx);
 uint32_t hubp_reg(uint32_t baseOff, uint32_t planeIdx);
 
-void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending);
+bool recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending);
+void dispatchHealedVblMask(uint32_t otgMask);
 
 void publishDalClockSnapshot(GarnetDriver *drv);
 void dcn_dal_clear_clock_snapshot();

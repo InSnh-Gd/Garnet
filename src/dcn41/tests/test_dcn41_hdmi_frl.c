@@ -444,11 +444,31 @@ static void test_hpo_register_lifecycle(void)
     CHECK(((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 4u) >> 16) & 0xFFFFu) == 0x8001u,
           "slot 9 high-half line=1 + EMP bit set");
 
-    /* 5. Enable stream & unmute, then disable & restore DIO clocks cleanly. */
+    /* 5. Enable stream & unmute, then test 2:1 ODM Dual-DSC + frame-update VPG4, then disable & restore DIO clocks cleanly. */
     CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK, "stream_enable ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_CONTROL) & DCN41_HDMI_TB_CTRL_EN_MASK) != 0u,
           "TB encoder enabled");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+          DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK,
+          "1:1 DSC sets FIFO ENC_TYPE=1 and COMP_FMT=0");
     CHECK(dcn41_hpo_hdmi_stream_set_avmute(&io, false) == DCN41_FRL_OK, "AVMUTE cleared");
+
+    /* 5a. Frame-synchronized VPG4 update (CVTEM New=0 transition) & 2:1 ODM Dual-DSC programming. */
+    pkt[4] = 0x06u;
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet_ex(&io, 4u, pkt, 1u, true, true, true) == DCN41_FRL_OK,
+          "VPG4 slot 4 frame-synchronized update ok");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_VPG4_GSP_FRAME_UPDATE_CTRL) & (1u << 4)) != 0u,
+          "frame_update=true triggers VPG4_GSP_FRAME_UPDATE_CTRL");
+    scfg.odm_combine = 1u;
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM Dual-DSC stream_configure ok");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
+          (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT), "2:1 ODM Dual-DSC sets TB DSC_MODE=2");
+    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM Dual-DSC stream_enable ok");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+          (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK),
+          "2:1 ODM Dual-DSC sets FIFO ENC_TYPE=1 and COMP_FMT=1");
 
     CHECK(dcn41_hpo_hdmi_disable_vpg4_slot(&io, 9u) == DCN41_FRL_OK, "disable slot 9 ok");
     CHECK(((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1) >> 4) & 0x0Fu) == 0u,

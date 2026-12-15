@@ -72,22 +72,22 @@ static void test_pipelining_fifo_and_superseded_dispcopy(void) {
     for (int i = 0; i < 17; ++i) gm_cb_state_destroy(&cbs[i]);
     gm_cmd_sched_destroy(&sched);
 
-    /* WindowServer device caps pipelining at 4-deep. */
+    /* WindowServer device caps pipelining at 8-deep (for multi-head 240Hz + 160Hz cadence). */
     dev.is_ws = true;
     assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
-    assert(sched.max_inflight == 4u);
-    gm_cb_state_t wscbs[5];
-    for (int i = 0; i < 5; ++i) {
+    assert(sched.max_inflight == 8u);
+    gm_cb_state_t wscbs[9];
+    for (int i = 0; i < 9; ++i) {
         gm_cb_state_init(&wscbs[i], (uint64_t)(100 + i), (VkCommandBuffer)(uintptr_t)(0x5500 + i));
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         assert(gm_cmd_sched_submit(&sched, &wscbs[i]) == VK_SUCCESS);
     }
-    assert(gm_cmd_sched_submit(&sched, &wscbs[4]) == VK_NOT_READY);
-    for (int i = 0; i < 4; ++i) {
+    assert(gm_cmd_sched_submit(&sched, &wscbs[8]) == VK_NOT_READY);
+    for (int i = 0; i < 8; ++i) {
         assert(gm_cmd_sched_complete_next_fifo(&sched) == &wscbs[i]);
     }
-    for (int i = 0; i < 5; ++i) gm_cb_state_destroy(&wscbs[i]);
+    for (int i = 0; i < 9; ++i) gm_cb_state_destroy(&wscbs[i]);
     gm_cmd_sched_destroy(&sched);
     dev.is_ws = false;
 
@@ -1016,6 +1016,7 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     ws_slice[ws_len] = '\0';
     assert(strstr(ws_slice, "GM_CB_STATUS_SCHEDULED") != NULL);
     assert(strstr(ws_slice, "hasEventSegments") != NULL);
+    assert(strstr(ws_slice, "gm_cb_has_unsubmitted_event_segments") != NULL);
     assert(strstr(ws_slice, "hasSchedHandlers") != NULL);
     assert(strstr(ws_slice, "schedulingHere") != NULL);
     assert(strstr(ws_slice, "dispatch_semaphore_wait(schedSem") != NULL);

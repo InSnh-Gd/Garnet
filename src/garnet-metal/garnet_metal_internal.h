@@ -228,6 +228,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #define RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ           (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN             (1u << 1)
 #define RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON           (1u << 2)
+#define RDNA4N_IOACCEL_SYNC_F_FOR_WRITE             (1u << 3)
 #define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE           (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY             (1u << 1)
 #define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID            (1u << 2)
@@ -1064,6 +1065,13 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
 GARNET_INTERNAL_EXTERN VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,
                                             BOOL inEnc, BOOL writable, void (^endPass)(void));
+GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_res_sync_seed_flags(RDNA4Texture *tex,
+                                                              BOOL skipPageon,
+                                                              BOOL forWrite,
+                                                              VkSemaphore *outWaitSem,
+                                                              uint64_t *outWaitVal,
+                                                              BOOL *outDidPageon,
+                                                              BOOL *outExternalWrite);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
                                                             BOOL skipPageon,
                                                             VkSemaphore *outWaitSem,

@@ -336,6 +336,23 @@ bool apply_pipe_dml_snap_locked(uint32_t hubp, uint32_t idxInHead, const PipeSur
 	       rdna4det::program_hubp_ttu(hw, hubp, snap.ttu[sIdx]);
 }
 
+alignas(8) volatile uint64_t gDispVmSysLow  = 0ull;
+alignas(8) volatile uint64_t gDispVmSysHigh = 0ull;
+
+bool program_pipe_vm_aperture_locked(uint32_t hubp) {
+	const uint64_t sysLow  = __atomic_load_n(&gDispVmSysLow, __ATOMIC_ACQUIRE);
+	const uint64_t sysHigh = __atomic_load_n(&gDispVmSysHigh, __ATOMIC_ACQUIRE);
+	if (sysHigh <= sysLow) return false;
+	rdna4det::Hw hw {};
+	hw.cookie  = nullptr;
+	hw.rdSeg2  = disp_rd_seg2_cb;
+	hw.wrSeg2  = disp_wr_seg2_cb;
+	hw.delayUs = disp_delay_us_cb;
+	gDcn.tag = "dispvm";
+	return rdna4fams2rt::program_hubp_vm_aperture_and_tlb(
+	    hw, hubp, sysLow, sysHigh, /*programVmpg=*/false, 0u, nullptr);
+}
+
 bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
                                      uint32_t pitchPx, uint32_t targetCnvcFmt,
                                      bool swapRb, uint32_t targetSw,
@@ -360,6 +377,9 @@ bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
 	if (applySurfaceMode) {
 		gDcn.tag = "dispsw";
 		swOk = (dcn41_hubp_set_sw_mode(&gDcn.d, hubp, targetSw) == DCN41_OK);
+		if (swOk && targetVmid != 0u) {
+			swOk = program_pipe_vm_aperture_locked(hubp);
+		}
 		if (swOk && applyDcc) {
 			swOk = apply_pipe_dcc_mcache_locked(hubp, 0u, targetDcc, dmlSnap);
 		}
@@ -565,6 +585,25 @@ void dispSetVramFlipOwned(bool owned) {
 	__atomic_store_n(&gDispVramFlipOwned, owned ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
+bool dispSampleOtgFrameCount(uint32_t otg, uint32_t *frameCountOut) {
+	if (!frameCountOut || otg >= DCN41_NUM_PIPES) return false;
+	*frameCountOut = 0u;
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || gDcn.d.magic != DCN41_DEV_MAGIC) {
+		return false;
+	}
+	bool enabled = false;
+	uint32_t actW = 0u, actH = 0u;
+	if (dcn41_otg_get_active_size(&gDcn.d, otg, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
+		return false;
+	}
+	uint32_t rawFc = 0u;
+	if (dcn41_otg_get_frame_count(&gDcn.d, otg, &rawFc) != DCN41_OK) {
+		return false;
+	}
+	*frameCountOut = rawFc;
+	return true;
+}
+
 bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut) {
 	if (!frameCountOut) return false;
 	*frameCountOut = 0u;
@@ -582,17 +621,7 @@ bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut) {
 		}
 		otg = static_cast<uint32_t>(lit);
 	}
-	bool enabled = false;
-	uint32_t actW = 0u, actH = 0u;
-	if (dcn41_otg_get_active_size(&gDcn.d, otg, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
-		return false;
-	}
-	uint32_t rawFc = 0u;
-	if (dcn41_otg_get_frame_count(&gDcn.d, otg, &rawFc) != DCN41_OK) {
-		return false;
-	}
-	*frameCountOut = rawFc;
-	return true;
+	return dispSampleOtgFrameCount(otg, frameCountOut);
 }
 
 bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
@@ -677,25 +706,44 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		}
 	} else {
 		out->otg = sec.otg;
-		out->nHubps = 1u;
+		const bool secHasPartner =
+		    (sec.partnerPipe < DCN41_NUM_PIPES && sec.partnerPipe != sec.pipe);
+		out->nHubps = secHasPartner ? 2u : 1u;
 		out->hubps[0] = sec.pipe;
-		PipeGeom g {};
-		disp_read_geom_pipe(sec.pipe, &g);
-		out->width   = g.w;
-		out->height  = g.h;
-		out->pitchPx = g.pitchPx;
-		out->fmt     = g.fmt;
-		out->fallbackFmt = (sec.planeDepth == 1) ? 10u : 8u;
-		out->sw      = g.sw;
-		out->dcc     = g.dcc;
-		(void)dcn41_hubp_read_primary_addr(&gDcn.d, sec.pipe, &out->currentMc);
-		out->fallbackMc      = sec.mcA;
-		out->fallbackBytes   = sec.frameBytes;
-		out->fallbackPitchPx = (sec.pitchBytes >= 4u && (sec.pitchBytes % 4u) == 0u)
-		                           ? (sec.pitchBytes / 4u)
-		                           : g.pitchPx;
-		out->ready = (g.w != 0u && g.h != 0u && g.fmt != 0u &&
-		              pipe_geom_swizzle_compatible(g.sw, g.sw, g.dcc, g.dcc));
+		if (secHasPartner) {
+			out->hubps[1] = sec.partnerPipe;
+		}
+		uint32_t totalW = 0u;
+		bool okGeom = true;
+		PipeGeom g0 {};
+		for (uint32_t i = 0u; i < out->nHubps; ++i) {
+			PipeGeom gi {};
+			disp_read_geom_pipe(out->hubps[i], &gi);
+			if (i == 0u) g0 = gi;
+			if (gi.w == 0u || gi.h == 0u || gi.fmt == 0u ||
+			    gi.h != g0.h || gi.pitchPx != g0.pitchPx || gi.fmt != g0.fmt ||
+			    !pipe_geom_swizzle_compatible(gi.sw, g0.sw, gi.dcc, g0.dcc)) {
+				okGeom = false;
+				break;
+			}
+			totalW += gi.w;
+		}
+		if (okGeom) {
+			out->width   = totalW;
+			out->height  = g0.h;
+			out->pitchPx = g0.pitchPx;
+			out->fmt     = g0.fmt;
+			out->fallbackFmt = (sec.planeDepth == 1) ? 10u : 8u;
+			out->sw      = g0.sw;
+			out->dcc     = g0.dcc;
+			(void)dcn41_hubp_read_primary_addr(&gDcn.d, out->hubps[0], &out->currentMc);
+			out->fallbackMc      = sec.mcA;
+			out->fallbackBytes   = sec.frameBytes;
+			out->fallbackPitchPx = (sec.pitchBytes >= 4u && (sec.pitchBytes % 4u) == 0u)
+			                           ? (sec.pitchBytes / 4u)
+			                           : g0.pitchPx;
+			out->ready = (out->width != 0u && out->height != 0u && out->fmt != 0u);
+		}
 	}
 
 	IOLockUnlock(mtx);
@@ -881,6 +929,9 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 					if (dcn41_hubp_set_sw_mode(&gDcn.d, hubps[i], effSw) != DCN41_OK) {
 						ok = false;
 					}
+					if (ok && effVmid != 0u && !program_pipe_vm_aperture_locked(hubps[i])) {
+						ok = false;
+					}
 					if (ok && (dccWillChange || isRestore) &&
 					    !apply_pipe_dcc_mcache_locked(hubps[i], i, effDcc, dmlSnap.valid ? &dmlSnap : nullptr)) {
 						ok = false;
@@ -920,10 +971,11 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			fams2Disarm = !disp_fams2_passthrough_flip(otg, targetMc);
 		}
 	}
-	if (ok) {
-		recoverVupdateAckUnderTxn(otg, false);
-	}
+	const bool healedVbl = ok && recoverVupdateAckUnderTxn(otg, false);
 	releaseFastLease();
+	if (healedVbl) {
+		dispatchHealedVblMask(rdna4vbl::otg_bit(otg));
+	}
 	if (!isRestore && ok && effDcc && dccWillChange && dispIdx < 4u) {
 		static volatile uint32_t gDccFlipLogMask = 0u;
 		if ((__atomic_fetch_or(&gDccFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
@@ -983,8 +1035,20 @@ bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
 	}
 	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
 
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (!rdna4displaytxn::held() && !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (!rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) {
+			return false;
+		}
+		acquiredFast = true;
+	}
+
 	IOLock *mtx = disp_pipe_lock();
-	if (!mtx) return false;
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
 
 	const bool lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
 	IOLockLock(mtx);
@@ -998,6 +1062,170 @@ bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
 	IOLockUnlock(mtx);
 	if (lockedOtg) {
 		(void)dcn41_otg_unlock(&gDcn.d, otg);
+	}
+	if (acquiredFast && leaseTok != 0ull) {
+		rdna4displaytxn::end(leaseTok);
+	}
+	return ok;
+}
+
+void dispSetVmSystemAperture(uint64_t sysLowAddr, uint64_t sysHighAddr) {
+	__atomic_store_n(&gDispVmSysLow, sysLowAddr, __ATOMIC_RELEASE);
+	__atomic_store_n(&gDispVmSysHigh, sysHighAddr, __ATOMIC_RELEASE);
+}
+
+bool dispProgramDcnVmContext15(uint64_t rootWalkerPa, uint64_t startPfn, uint64_t endPfn,
+                               uint32_t depth, uint32_t blockSizeMinus9, bool enable) {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (!rdna4displaytxn::held() && !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (!rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) {
+			return false;
+		}
+		acquiredFast = true;
+	}
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
+	IOLockLock(mtx);
+	bool ok = false;
+	if (__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u) {
+		rdna4det::Hw hw {};
+		hw.cookie  = nullptr;
+		hw.rdSeg2  = disp_rd_seg2_cb;
+		hw.wrSeg2  = disp_wr_seg2_cb;
+		hw.delayUs = disp_delay_us_cb;
+		gDcn.tag = "dcnvmctx15";
+		ok = rdna4fams2rt::program_dcn_vm_context15(
+		    hw, rootWalkerPa, startPfn, endPfn, depth, blockSizeMinus9, enable);
+	}
+	IOLockUnlock(mtx);
+	if (acquiredFast && leaseTok != 0ull) {
+		rdna4displaytxn::end(leaseTok);
+	}
+	return ok;
+}
+
+bool dispProgramHubpVmRegs(const uint32_t *hubps, uint32_t nHubps,
+                           uint64_t sysLowAddr, uint64_t sysHighAddr,
+                           bool programVmpg, uint8_t bigkFragSize,
+                           DispHubpVmSaved *savedOut) {
+	if (!hubps || nHubps == 0u || nHubps > DCN41_NUM_PIPES || sysHighAddr <= sysLowAddr) return false;
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) return false;
+	}
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (!rdna4displaytxn::held() && !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (!rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) return false;
+		acquiredFast = true;
+	}
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
+	IOLockLock(mtx);
+	bool ok = __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u;
+	rdna4det::Hw hw {};
+	hw.cookie  = nullptr;
+	hw.rdSeg2  = disp_rd_seg2_cb;
+	hw.wrSeg2  = disp_wr_seg2_cb;
+	hw.delayUs = disp_delay_us_cb;
+	gDcn.tag = "dispvmreg";
+	for (uint32_t i = 0u; ok && i < nHubps; ++i) {
+		rdna4fams2rt::HubpVmRegsSnapshot snap {};
+		ok = rdna4fams2rt::program_hubp_vm_aperture_and_tlb(
+		    hw, hubps[i], sysLowAddr, sysHighAddr, programVmpg, bigkFragSize,
+		    savedOut ? &snap : nullptr);
+		if (savedOut) {
+			savedOut[i].valid      = snap.valid;
+			savedOut[i].sysAperLow = snap.sysAperLow;
+			savedOut[i].sysAperHi  = snap.sysAperHi;
+			savedOut[i].l1TlbCntl  = snap.l1TlbCntl;
+			savedOut[i].vmpgConfig = snap.vmpgConfig;
+		}
+	}
+	IOLockUnlock(mtx);
+	if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+	return ok;
+}
+
+bool dispRestoreHubpVmRegs(const uint32_t *hubps, uint32_t nHubps,
+                           const DispHubpVmSaved *saved) {
+	if (!hubps || !saved || nHubps == 0u || nHubps > DCN41_NUM_PIPES) return false;
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) return false;
+	}
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (!rdna4displaytxn::held() && !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (!rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) return false;
+		acquiredFast = true;
+	}
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
+	IOLockLock(mtx);
+	bool ok = __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u;
+	rdna4det::Hw hw {};
+	hw.cookie  = nullptr;
+	hw.rdSeg2  = disp_rd_seg2_cb;
+	hw.wrSeg2  = disp_wr_seg2_cb;
+	hw.delayUs = disp_delay_us_cb;
+	gDcn.tag = "dispvmrst";
+	for (uint32_t i = 0u; ok && i < nHubps; ++i) {
+		if (!saved[i].valid) continue;
+		rdna4fams2rt::HubpVmRegsSnapshot snap {
+			true, saved[i].sysAperLow, saved[i].sysAperHi, saved[i].l1TlbCntl, saved[i].vmpgConfig
+		};
+		ok &= rdna4fams2rt::restore_hubp_vm_regs(hw, hubps[i], snap);
+	}
+	IOLockUnlock(mtx);
+	if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+	return ok;
+}
+
+bool dispReadDcnVmFault(uint32_t *outStatus, uint64_t *outAddr, bool clearStatus) {
+	if (outStatus) *outStatus = 0u;
+	if (outAddr) *outAddr = 0ull;
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (clearStatus && !rdna4displaytxn::held() &&
+	    !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) {
+			acquiredFast = true;
+		} else {
+			clearStatus = false;
+		}
+	}
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
+	IOLockLock(mtx);
+	rdna4det::Hw hw {};
+	hw.cookie  = nullptr;
+	hw.rdSeg2  = disp_rd_seg2_cb;
+	hw.wrSeg2  = clearStatus ? disp_wr_seg2_cb : nullptr;
+	hw.delayUs = disp_delay_us_cb;
+	gDcn.tag = "dcnvmflt";
+	rdna4fams2rt::DcnVmFaultSnapshot snap {};
+	const bool ok = rdna4fams2rt::read_dcn_vm_fault_status(hw, &snap, clearStatus);
+	IOLockUnlock(mtx);
+	if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+	if (ok) {
+		if (outStatus) *outStatus = snap.status;
+		if (outAddr) *outAddr = snap.addr;
 	}
 	return ok;
 }

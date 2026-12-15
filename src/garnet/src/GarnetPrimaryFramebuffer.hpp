@@ -376,6 +376,7 @@ private:
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
+    uint8_t                     fDscSlices       { 0u };
     bool                        fDscOn           { false };
     bool                        fOdmCombined     { false };
 
@@ -424,9 +425,10 @@ private:
     uint64_t                    fLastHwVblNs    { 0ull };
     uint64_t                    fLastVblDispatchNs { 0ull };
     void     updateVblArmedLocked() {
-        const bool armed = fVblSlot.used && fVblSlot.enabled && (fVblSlot.proc != nullptr) &&
-                           (fHwVblArmed || fVblTimer != nullptr) &&
-                           (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+        const bool armed = rdna4vbl::vbl_armed_for_flip(
+            fVblSlot.used, fVblSlot.proc != nullptr, fVblSlot.enabled,
+            fHwVblArmed, fVblTimer != nullptr, /*online=*/true,
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
         __atomic_store_n(&fVblArmedAtomic, armed ? 1u : 0u, __ATOMIC_RELEASE);
     }
     uint32_t                    fVblInFlight    { 0u };

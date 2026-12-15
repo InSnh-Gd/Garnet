@@ -568,7 +568,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
                                   rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
         rdna4fbprimary::hdmiFrlTimingLimits(
             fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
-            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
             &maxPclk, &maxBwBps, &hdmiDscCap);
     }
     if (isDp && fDpcdCaps.valid) {
@@ -660,8 +660,11 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
                                             : (hdmiDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u);
         const bool dscBp = dpDscCap ? ((fDpcdCaps.dscBlockPred & 1u) != 0u) : hdmiDscCap;
         const bool vrrSupported = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+        const uint8_t dscMaxSl =
+            (hdmiDscCap && allowOdm && fHdmiCaps.dscMaxSlicesCode >= 4u) ? 8u : 4u;
         const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
-            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp, vrrSupported);
+            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp, vrrSupported,
+            dscMaxSl);
 
         tr.version                        = s.version;
         tr.minPixelClock                  = s.minPixelClock;

@@ -950,6 +950,28 @@ void test_abi_2_2_contracts() {
     static_assert(RDNA4N_CAP_IOACCEL_RES == (1u << 23), "cap bit 23");
     static_assert(GARNET_CAP_IOACCEL_RES == (1ull << 6), "ops cap bit 6");
     static_assert(GARNET_MM_FREE == 3u, "GARNET_MM_FREE == 3");
+    static_assert(RDNA4N_IOACCEL_SYNC_F_FOR_WRITE == (1u << 3), "FOR_WRITE flag bit 3");
+    static_assert((RDNA4N_IOACCEL_SYNC_F_FOR_WRITE &
+                   (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
+                    RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON)) == 0u,
+                  "FOR_WRITE bit must be disjoint from prior SYNC_SEED input flags");
+
+    // Multi-secondary display indices preserve exact dispIdx (not collapsed to 1) while
+    // mapping 0 -> PRIMARY_PLANE and 1..N -> SECONDARY_PLANE.
+    PrimarySurfaceSet pss {};
+    pss.mark_display(0x1000ull, 0u);
+    pss.mark_display(0x2000ull, 1u);
+    pss.mark_display(0x3000ull, 2u);
+    assert(pss.display_index(0x1000ull) == 0u && pss.contains(0x1000ull) && !pss.is_secondary(0x1000ull));
+    assert(pss.display_index(0x2000ull) == 1u && !pss.contains(0x2000ull) && pss.is_secondary(0x2000ull));
+    assert(pss.display_index(0x3000ull) == 2u && !pss.contains(0x3000ull) && pss.is_secondary(0x3000ull));
+    assert(display_plane_sync_flags(true, 0u, RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE);
+    assert(display_plane_sync_flags(false, 2u, RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
+    assert(display_plane_sync_flags(false, PrimarySurfaceSet::kUnknownDisp,
+                                    RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == 0u);
 
     // Wire validation for selectors 59 and 60.
     assert(garnet::native_abi::selector_wire_args_ok(
@@ -1440,11 +1462,82 @@ void test_tiled_64k_2d_layout_and_negotiation() {
 static void test_dcc_zero_path_seed_publish_and_pageon_status() {
     using namespace garnet_ioaccel;
 
-    // 1. Coherent VRAM zeroing path selection: DCC BOs MUST use PTE.DCC=1 GFX clear PT.
+    // 1. Coherent VRAM zeroing path selection: DCC BOs MUST use SDMA7 COPY_TILED_SUB_WINDOW
+    //    WRITE_CM=2 over the PTE.DCC=1 VMID 0 GART window (never CP_DMA, which ignores PTE.D).
     assert(choose_ioaccel_bo_zero_path(false, false) == IoAccelBoZeroPath::kSkip);
     assert(choose_ioaccel_bo_zero_path(false, true) == IoAccelBoZeroPath::kSkip);
     assert(choose_ioaccel_bo_zero_path(true, false) == IoAccelBoZeroPath::kSdma);
-    assert(choose_ioaccel_bo_zero_path(true, true) == IoAccelBoZeroPath::kGfxPtDcc);
+    assert(choose_ioaccel_bo_zero_path(true, true) == IoAccelBoZeroPath::kSdmaDcc);
+
+    // 1b. 256 KiB alignment + 128 MiB cap for GFX12 Inline DCC scanout BOs (matches VMID 15 FRAG=6).
+    assert(align_up_256k(0ull) == 0ull);
+    assert(align_up_256k(1ull) == kDcc256kAlign);
+    assert(align_up_256k(kTiled64kAlign) == kDcc256kAlign);
+    assert(align_up_256k(kDcc256kAlign) == kDcc256kAlign);
+    assert(align_up_256k(kDcc256kAlign + 1ull) == 2ull * kDcc256kAlign);
+    assert(align_up_256k(0xFFFFFFFFFFFFFFFFull) == 0ull);
+    {
+        uint64_t outBytes = 0ull;
+        uint64_t outAlign = 0ull;
+        // Non-DCC keeps caller bytes and alignment unchanged.
+        assert(compute_dcc_alloc_geometry(65536ull, kTiled64kAlign, false, &outBytes, &outAlign));
+        assert(outBytes == 65536ull && outAlign == kTiled64kAlign);
+        // DCC bumps 64 KiB -> 256 KiB size & alignment.
+        assert(compute_dcc_alloc_geometry(65536ull, kTiled64kAlign, true, &outBytes, &outAlign));
+        assert(outBytes == kDcc256kAlign && outAlign == kDcc256kAlign);
+        // DCC preserves larger caller alignment while rounding size up to 256 KiB.
+        assert(compute_dcc_alloc_geometry((17ull << 20) + 65536ull, 1ull << 20, true, &outBytes, &outAlign));
+        assert(outBytes == (17ull << 20) + kDcc256kAlign && outAlign == (1ull << 20));
+        // Exact 128 MiB succeeds; >128 MiB fails closed so caller drops DCC.
+        assert(compute_dcc_alloc_geometry(kDccGartWindowBytes, kTiled64kAlign, true, &outBytes, &outAlign));
+        assert(outBytes == kDccGartWindowBytes && outAlign == kDcc256kAlign);
+        assert(!compute_dcc_alloc_geometry(kDccGartWindowBytes + kTiled64kAlign, kTiled64kAlign, true,
+                                           &outBytes, &outAlign));
+        assert(!compute_dcc_alloc_geometry(0ull, kTiled64kAlign, true, &outBytes, &outAlign));
+        assert(!compute_dcc_alloc_geometry(0xFFFFFFFFFFFFFFFFull, kTiled64kAlign, true, &outBytes, &outAlign));
+    }
+
+    // 1c. SDMA7 DCC zero tile-strip planner covers any 64 KiB-aligned size <= 128 MiB exactly.
+    {
+        DccZeroPlan p{};
+        // Reject invalid inputs: 0, non-64K, > window, zero window.
+        assert(!plan_sdma7_dcc_zero(0ull, kDccGartWindowBytes, &p));
+        assert(!plan_sdma7_dcc_zero(4096ull, kDccGartWindowBytes, &p));
+        assert(!plan_sdma7_dcc_zero(kDccGartWindowBytes + kTiled64kAlign, kDccGartWindowBytes, &p));
+        assert(!plan_sdma7_dcc_zero(kDcc256kAlign, 0ull, &p));
+        assert(!plan_sdma7_dcc_zero(2ull << 20, 1ull << 20, &p));
+
+        // 64 KiB: tail-only (128 x 128 x 4B = 64 KiB).
+        assert(plan_sdma7_dcc_zero(65536ull, kDccGartWindowBytes, &p));
+        assert(p.valid && p.bulkHeightPx == 0u && p.tailByteOffset == 0ull &&
+               p.tailWidthPx == 128u && p.tailHeightPx == 128u);
+
+        // 256 KiB: tail-only (128 x 512 x 4B = 256 KiB).
+        assert(plan_sdma7_dcc_zero(kDcc256kAlign, kDccGartWindowBytes, &p));
+        assert(p.valid && p.bulkHeightPx == 0u && p.tailByteOffset == 0ull &&
+               p.tailWidthPx == 128u && p.tailHeightPx == 512u);
+
+        // 1 MiB exact: bulk-only (2048 x 128 x 4B = 1 MiB).
+        assert(plan_sdma7_dcc_zero(1ull << 20, kDccGartWindowBytes, &p));
+        assert(p.valid && p.bulkWidthPx == 2048u && p.bulkHeightPx == 128u &&
+               p.bulkStripHeightPx == 128u && p.tailHeightPx == 0u);
+
+        // 17.25 MiB (17 MiB + 256 KiB): bulk + tail with exact byte coverage.
+        const uint64_t sz17 = (17ull << 20) + kDcc256kAlign;
+        assert(plan_sdma7_dcc_zero(sz17, kDccGartWindowBytes, &p));
+        assert(p.valid && p.bulkWidthPx == 2048u && p.bulkHeightPx == 17u * 128u &&
+               p.bulkStripHeightPx == 128u && p.tailByteOffset == (17ull << 20) &&
+               p.tailWidthPx == 128u && p.tailHeightPx == 512u);
+        const uint64_t covered =
+            static_cast<uint64_t>(p.bulkWidthPx) * p.bulkHeightPx * 4ull +
+            static_cast<uint64_t>(p.tailWidthPx) * p.tailHeightPx * 4ull;
+        assert(covered == sz17);
+
+        // 128 MiB max: bulk-only (2048 x 16384 x 4B = 128 MiB, within kMaxSurfaceDim).
+        assert(plan_sdma7_dcc_zero(kDccGartWindowBytes, kDccGartWindowBytes, &p));
+        assert(p.valid && p.bulkWidthPx == 2048u && p.bulkHeightPx == 16384u &&
+               p.bulkStripHeightPx == 128u && p.tailHeightPx == 0u);
+    }
 
     // 2. Monotonic synced-seed advancement across overlapping PUBLISH_WRITE calls.
     assert(advance_synced_seed(0u, 0u) == 0u);

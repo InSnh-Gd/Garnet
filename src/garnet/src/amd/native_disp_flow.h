@@ -526,6 +526,7 @@ inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak
                 e.defer_flip_batch(rel, slotLeak);
             }
         }
+        e.notify_flip_waiters();
     }
 }
 
@@ -565,10 +566,21 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
             e.set_disp_flip_owned(false);
         }
         bool slotLeak = leak;
+        bool hasVmMapped = false;
+        for (uint32_t k = 0u; k < rel.count; ++k) {
+            if (rel.items[k].vmMapped) {
+                hasVmMapped = true;
+                break;
+            }
+        }
         if (active && restoreHw && fallbackMc != 0ull) {
             if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
                                          fallbackMc, fallbackPitchPx,
                                          fallbackFmt)) {
+                slotLeak = true;
+            } else if ((hasVmMapped || rel.count != 0u) && !slotLeak &&
+                       !e.wait_fallback_latched(hubp, fallbackMc)) {
+                // Fail closed: never unmap VMID 15 PTBs or free BOs until HUBP latches VMID 0 fallback.
                 slotLeak = true;
             }
         }
@@ -579,6 +591,7 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
                 e.defer_flip_batch(rel, slotLeak);
             }
         }
+        e.notify_flip_waiters();
     }
 }
 
@@ -677,6 +690,9 @@ inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     const bool boPrepared = expectDirect && e.prepare_scanout_bo(res, surf, &producerBusy);
     if (!e.rd64(res + kResSysMem, &sm) ||
         !sysmem_md(e, sm, &smLen, &md)) {
+        if (boPrepared) {
+            (void)e.note_display_source(pipe, surf, res, 0ull);
+        }
         return boPrepared ? static_cast<uint32_t>(kMdReady) : static_cast<uint32_t>(kMdNoSource);
     }
     const bool sharedBacking = e.note_display_source(pipe, surf, res, md);
@@ -781,19 +797,24 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         const int slotIdx = e.flip_slot(pipe);
         bool needPoll = false;
         uint32_t pollHubp = 0u;
+        uint32_t pollOtg = 0u;
         uint64_t pollExpMc = 0ull;
         if (slotIdx >= 0) {
             e.flip_lock();
             const PipeFlipSlot &sl = e.flips().s[slotIdx];
             needPoll  = sl.flipPending || sl.retireCount != 0u || sl.quarantineCount != 0u;
             pollHubp  = sl.hubp;
+            pollOtg   = sl.otg;
             pollExpMc = sl.pendingMc;
             e.flip_unlock();
         }
         bool pollOk = false, hwLatched = false;
         uint64_t earliestMc = 0ull;
+        bool hasPollFrame = false;
+        uint32_t pollFrame = 0u;
         if (needPoll) {
             pollOk = e.poll_flip_status(pollHubp, pollExpMc, &hwLatched, &earliestMc);
+            hasPollFrame = e.sample_otg_frame_count(pollOtg, &pollFrame);
         }
 
         ScanoutBoFlow bo {};
@@ -845,22 +866,61 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.dccAllowed    = hw.dccAllowed;
 
         const uint32_t vr = vram_flip_validate(vin);
-        const uint64_t nowNs = e.now_ns();
+        uint64_t nowNs = e.now_ns();
         ReleaseBatch rel {};
         bool canCommit = false;
         bool timedOut = false;
         uint32_t quarantined = 0u;
 
         if (vr == kVfAdmit && slotIdx >= 0) {
+            bool needLatchWait = false;
+            uint32_t waitHubp = 0u;
+            uint32_t waitOtg = 0u;
+            uint64_t waitExpMc = 0ull;
+
             e.flip_lock();
             PipeFlipTable &ft = e.flips();
             pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
-                                  /*forceRelease=*/false, false, rel, &timedOut, &quarantined);
+                                  /*forceRelease=*/false, false, rel, &timedOut, &quarantined,
+                                  hasPollFrame, pollFrame);
             if (timedOut) ++ft.txnTimeouts;
             ft.boQuarantined += quarantined;
             ft.boRetired += rel.count;
+            needLatchWait = pipe_flip_needs_latch_wait(ft.s[slotIdx], bo.boToken);
+            if (needLatchWait) {
+                waitHubp  = ft.s[slotIdx].hubp;
+                waitOtg   = ft.s[slotIdx].otg;
+                waitExpMc = ft.s[slotIdx].pendingMc;
+            }
             canCommit = pipe_flip_can_commit(ft.s[slotIdx], bo.boToken);
             e.flip_unlock();
+
+            if (needLatchWait && e.wait_pending_flip_latched(pipe, waitHubp, waitOtg, waitExpMc)) {
+                pollOk = e.poll_flip_status(waitHubp, waitExpMc, &hwLatched, &earliestMc);
+                hasPollFrame = e.sample_otg_frame_count(waitOtg, &pollFrame);
+                nowNs = e.now_ns();
+                bool timedOut2 = false;
+                uint32_t quarantined2 = 0u;
+                const uint32_t relBefore = rel.count;
+
+                e.flip_lock();
+                pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
+                                      /*forceRelease=*/false, false, rel, &timedOut2, &quarantined2,
+                                      hasPollFrame, pollFrame);
+                if (timedOut2) ++ft.txnTimeouts;
+                ft.boQuarantined += quarantined2;
+                ft.boRetired += (rel.count - relBefore);
+                canCommit = pipe_flip_can_commit(ft.s[slotIdx], bo.boToken);
+                e.flip_unlock();
+
+                DispPipeHwFlow hw2 {};
+                if (!e.pipe_hw_info(pipe, &hw2) || !hw2.ready || hw2.transitionBusy ||
+                    hw2.nHubps == 0u) {
+                    canCommit = false;
+                } else {
+                    hw = hw2;
+                }
+            }
         }
 
         const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(s.fmt, s.bpe);
@@ -880,6 +940,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 flipReady = false;
             }
         }
+        uint32_t startFrame = 0u;
+        const bool hasStartFrame = flipReady ? e.sample_otg_frame_count(hw.otg, &startFrame) : false;
         if (flipReady &&
             e.program_flip(hw.dispIdx, hw.otg, hw.hubps, hw.nHubps, flipAddr,
                            hw.dispIdx == 0u, flipPitchPx, fs.cnvcFmt, fs.swapRb, hdr10Fp16,
@@ -891,7 +953,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             PipeFlipTable &ft = e.flips();
             (void)pipe_flip_commit_vram(ft.s[slotIdx], bo.boToken, flipAddr, hw.fallbackMc,
                                         hw.hubps[0], hw.otg, hw.dispIdx, txn, nowNs, &dupBoToDrop,
-                                        hw.fallbackPitchPx, hw.fallbackFmt, mappedDispVm, &dupVmMapped);
+                                        hw.fallbackPitchPx, hw.fallbackFmt, mappedDispVm, &dupVmMapped,
+                                        hasStartFrame, startFrame);
             ++ft.vramFlips;
             if (dupBoToDrop != 0ull) ++ft.vramSameBo;
             e.flip_unlock();
@@ -899,7 +962,10 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 if (dupVmMapped) e.unmap_display_vm_bo(dupBoToDrop, false);
                 e.release_scanout_bo(dupBoToDrop, false);
             }
-            release_flip_batch(e, rel, false);
+            if (rel.count != 0u) {
+                release_flip_batch(e, rel, false);
+                e.notify_flip_waiters();
+            }
             e.note_source(s);
             return kPfVramFlipped;
         }
@@ -910,6 +976,9 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         if (gotBo && bo.boToken != 0ull) {
             e.release_scanout_bo(bo.boToken, false);
         }
+        uint32_t holdStartFrame = 0u;
+        const bool hasHoldFrame =
+            (vr == kVfProducerBusy && gotHw) ? e.sample_otg_frame_count(hw.otg, &holdStartFrame) : false;
         bool holdBusyFrontbuffer = false;
         if (slotIdx >= 0) {
             e.flip_lock();
@@ -927,14 +996,17 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             if (!canCommit || vr != kVfAdmit) {
                 quarantined = 0u;
                 pipe_flip_poll_retire(sl, pollOk, hwLatched, earliestMc, nowNs,
-                                      /*forceRelease=*/false, false, rel, &timedOut, &quarantined);
+                                      /*forceRelease=*/false, false, rel, &timedOut, &quarantined,
+                                      hasPollFrame, pollFrame);
                 if (timedOut) ++ft.txnTimeouts;
                 ft.boQuarantined += quarantined;
                 ft.boRetired += rel.count;
             }
             if (vr == kVfProducerBusy && sl.vramActive) {
                 // Producer exceeded 1 vblank (~16 ms): hold the live VRAM frontbuffer
-                // instead of restoring the stale console buffer or copying unsynced SysMem.
+                // instead of restoring the stale console buffer or copying unsynced SysMem,
+                // and pace txn completion to the next OTG VBLANK edge.
+                (void)pipe_flip_note_held_busy(sl, txn, nowNs, hasHoldFrame, holdStartFrame);
                 ++ft.vramHeldBusy;
                 holdBusyFrontbuffer = true;
             } else if (sl.vramActive) {
@@ -1196,11 +1268,13 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
 
     bool needPoll = false;
     uint32_t hubp = 0u;
+    uint32_t otg = 0u;
     uint64_t expMc = 0ull;
     e.flip_lock();
     const PipeFlipSlot &sl0 = e.flips().s[slotIdx];
     needPoll = sl0.flipPending || sl0.retireCount != 0u || sl0.quarantineCount != 0u;
     hubp     = sl0.hubp;
+    otg      = sl0.otg;
     expMc    = sl0.pendingMc;
     e.flip_unlock();
 
@@ -1208,11 +1282,13 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
 
     bool hwLatched = false;
     uint64_t earliestMc = 0ull;
-    const bool pollOk    = e.poll_flip_status(hubp, expMc, &hwLatched, &earliestMc);
-    const bool armed     = e.armed();
-    const bool hung      = e.hung();
-    const bool transBusy = e.transition_busy(pipe) || !e.pipe_vbl_armed(pipe);
-    const uint64_t nowNs = e.now_ns();
+    const bool pollOk      = e.poll_flip_status(hubp, expMc, &hwLatched, &earliestMc);
+    uint32_t curFrame      = 0u;
+    const bool hasCurFrame = e.sample_otg_frame_count(otg, &curFrame);
+    const bool armed       = e.armed();
+    const bool hung        = e.hung();
+    const bool transBusy   = e.transition_busy(pipe) || !e.pipe_vbl_armed(pipe);
+    const uint64_t nowNs   = e.now_ns();
 
     ReleaseBatch rel {};
     bool timedOut = false;
@@ -1225,7 +1301,7 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
     const bool wasDisp0Active = sl.vramActive && sl.dispIdx == 0u;
     const uint64_t done = pipe_flip_is_complete(
         sl, txn, armed, hung, transBusy, pollOk, hwLatched, earliestMc, nowNs, rel,
-        &timedOut, &quarantined);
+        &timedOut, &quarantined, hasCurFrame, curFrame);
     if (wasDisp0Active && !sl.vramActive) clearDisp0Owned = true;
     if (done == 0ull) ++ft.txnWaits;
     if (timedOut) ++ft.txnTimeouts;
@@ -1242,6 +1318,7 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
         } else {
             release_flip_batch(e, rel, false);
         }
+        e.notify_flip_waiters();
     }
     return done;
 }

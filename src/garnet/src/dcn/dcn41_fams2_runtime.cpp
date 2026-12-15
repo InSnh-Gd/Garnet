@@ -88,7 +88,10 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 
 	if (!p.output.isDp) {
 		out.lanes = 0u;
-		out.dscEnabled = false;
+		const bool hdmiDscOk = p.dscEnabled && p.dscSlices > 0u && p.dscBppX16 > 0u;
+		out.dscEnabled = hdmiDscOk;
+		out.dscSlices = hdmiDscOk ? p.dscSlices : 0u;
+		out.dscBppX16 = hdmiDscOk ? p.dscBppX16 : 0u;
 		return true;
 	}
 
@@ -96,7 +99,9 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.lanes = p.dpcd.curLaneCountSet ? p.dpcd.curLaneCountSet : 4u;
 	out.dscEnabled = p.dscEnabled;
 	if (p.dscEnabled) {
-		out.dscSlices = static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(p.timing.width, p.dpcd));
+		out.dscSlices = p.dscSlices
+		                    ? p.dscSlices
+		                    : static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(p.timing.width, p.dpcd));
 		out.dscBppX16 = p.dscBppX16 ? p.dscBppX16 : static_cast<uint16_t>(12u * 16u);
 	}
 	return true;

@@ -835,7 +835,8 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
                                                 uint8_t gatedLinkBpcCap,
                                                 uint32_t dscMaxSliceWidthPx,
                                                 bool dscBlockPredEnable,
-                                                bool vrrSupported = false) {
+                                                bool vrrSupported = false,
+                                                uint8_t dscMaxSlicesPerLine = 4u) {
 	TimingRangeV2Spec s {};
 	const uint64_t minPclk = 25000000ULL;
 	const uint64_t maxPclk = (caps.maxPixelClockHz >= minPclk) ? caps.maxPixelClockHz : minPclk;
@@ -918,12 +919,15 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
 
 	if (dscSupported) {
 		const uint8_t effBpc = (sinkMaxBpc < gatedLinkBpcCap) ? sinkMaxBpc : gatedLinkBpcCap;
+		const uint8_t maxSl = (dscMaxSlicesPerLine >= 1u && dscMaxSlicesPerLine <= 8u)
+		                          ? dscMaxSlicesPerLine
+		                          : 4u;
 		s.dscMinSliceHeight   = 8u;
 		s.dscMaxSliceHeight   = 120u;
 		s.dscMinSliceWidth    = 320u;
 		s.dscMaxSliceWidth    = (dscMaxSliceWidthPx >= 320u) ? dscMaxSliceWidthPx : 2560u;
 		s.dscMinSlicePerLine  = 1u;
-		s.dscMaxSlicePerLine  = 4u;
+		s.dscMaxSlicePerLine  = maxSl;
 		s.dscMinBPC           = 8u;
 		s.dscMaxBPC           = (effBpc >= 8u) ? effBpc : 8u;
 		s.dscMinBPP           = 8u;
@@ -1947,6 +1951,16 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 	p.head = 0u;
 	p.otg = 0u;
 	return p;
+}
+
+inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
+                                    bool useOdmCombine, bool wasOdmCombined,
+                                    uint64_t targetPixClkHz, uint64_t curPixClkHz) {
+    (void)isDp;
+    if (geomChanged) return true;
+    if (useOdmCombine || wasOdmCombined) return true;
+    if (curPixClkHz > 0ull && targetPixClkHz != curPixClkHz) return true;
+    return false;
 }
 
 }  // namespace rdna4fbprimary

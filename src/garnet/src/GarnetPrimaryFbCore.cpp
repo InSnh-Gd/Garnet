@@ -116,7 +116,7 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
         const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
         rdna4fbprimary::hdmiFrlTimingLimits(
             hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
-            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
             &maxPclk, nullptr, nullptr);
     }
     return maxPclk;
@@ -1590,8 +1590,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
-                                   fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    bool hdmiDscCap = false;
+    if (fActiveOutput.found && !fActiveOutput.isDp) {
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
+            nullptr, nullptr, &hdmiDscCap);
+    }
+    vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
+                                    fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
+                                   hdmiDscCap;
     vcaps.allowScaledModes       = desktopMetal && fModes.allowScaledModes;
     vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
     vcaps.allowRotate            = vcaps.allowScaledModes && fRotateAllowed;
@@ -1719,8 +1728,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
-                                   fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    bool hdmiDscCap = false;
+    if (fActiveOutput.found && !fActiveOutput.isDp) {
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
+            nullptr, nullptr, &hdmiDscCap);
+    }
+    vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
+                                    fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
+                                   hdmiDscCap;
     vcaps.allowScaledModes       = desktopMetalBackedLocked() && fModes.allowScaledModes;
     vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
     vcaps.allowRotate            = vcaps.allowScaledModes && fRotateAllowed;

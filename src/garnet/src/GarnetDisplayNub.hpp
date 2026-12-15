@@ -111,9 +111,11 @@ private:
 	void updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs);
 	void onHardwareVbl(uint32_t otg);
 	void onVblTimer();
-	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo);
+	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo, bool allowDualDsc = false);
 	const uint8_t *edidBytesLocked(size_t *lenOut) const;
-	uint64_t computeMaxPixelClockHzLocked() const;
+	uint64_t computeMaxPixelClockHzLocked(bool allowDualDsc = false,
+	                                      uint64_t *outBwBps = nullptr,
+	                                      bool *outDscCap = nullptr) const;
 	rdna4aux::ActiveOutput buildActiveOutputLocked() const;
 	IOReturn handleGammaRequest(const GarnetDispGammaReq *req);
 	IOReturn handleIrqRequest(const GarnetDispIrqReg *reg);

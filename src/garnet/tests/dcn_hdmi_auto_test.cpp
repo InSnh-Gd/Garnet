@@ -2636,6 +2636,24 @@ void test_primary_hotplug_secondary_isolation_and_otg_reset() {
 	       std::strcmp(secondary_short_transport_label(false, true), "HDMI-FRL") == 0 &&
 	       std::strcmp(secondary_short_transport_label(false, false), "HDMI") == 0,
 	       "MultiDisplayMode transport labels accurately report HDMI-FRL vs HDMI-TMDS/DVI-TMDS/DP");
+
+	// Secondary HDMI AGDC port state propagates HF-VSDB DSC support and active DSC BPP.
+	{
+		SecondaryRoute r {};
+		r.isDp = false;
+		r.ddcLine = 2u;
+		HdmiNegotiatedMode m {};
+		m.caps.valid = true;
+		m.caps.isHdmi = true;
+		m.caps.dsc12Supported = true;
+		m.bpc = 10u;
+		m.dscEnabled = true;
+		m.dscSlices = 4u;
+		m.dscBppX16 = 192u;
+		const rdna4_agdc_port_state st = build_secondary_agdc_port_state(r, m, nullptr, 0u, nullptr, 0u, 4u);
+		expect(st.dsc_supported == 1u && st.dsc_active == 1u && st.dsc_bpp_x16 == 192u,
+		       "build_secondary_agdc_port_state exposes HDMI DSC support, active flag, and BPP");
+	}
 }
 
 } // namespace

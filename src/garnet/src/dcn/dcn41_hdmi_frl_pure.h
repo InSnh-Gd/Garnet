@@ -28,6 +28,8 @@ constexpr uint32_t kHdmiDscMaxSliceWidth   = 2720u; // HDMI 2.1a Table 10-7 max 
 constexpr uint32_t kDcn41SingleDsccMaxSl   = 4u;   // DCN 4.01 DSCC max slices/engine
 constexpr uint32_t kDcn41DualDsccMaxSl     = 8u;   // 2:1 ODM dual-DSCC max slices
 constexpr uint32_t kHdmiDscDefaultLbBits   = 13u;  // VESA DSC 1.2a / DCN 4.01 line buffer depth
+constexpr uint16_t kHdmiDscForceAutoBpp    = 0xFFFFu; // Diagnostic sentinel: force DSC using quality ladder
+constexpr uint8_t  kCvtemDataSetTagLsb     = 0x02u;   // HDMI 2.1a Table 10-12 CVTEM Data_Set_Tag = 0x0002
 
 // Decoded HDMI 2.1a HF-VSDB / HF-SCDB DSC 1.2a sink capabilities (Table 10-7).
 struct HdmiDscSinkCaps {
@@ -113,7 +115,8 @@ struct HdmiFrlDscPlan {
 // sink slice cap, per-slice pixel clock, slice width <= 2720, and DCN 4.01 DSCC limits.
 inline uint8_t choose_hdmi_dsc_slices_h(uint32_t width, uint32_t pixelClockKhz,
                                         const HdmiDscSinkCaps &dsc,
-                                        bool allowDualDsc = false) {
+                                        bool allowDualDsc = false,
+                                        uint8_t minSlices = 1u) {
 	if (!dsc.supported || width == 0u || pixelClockKhz == 0u) return 0u;
 	if (pixelClockKhz > dsc.maxPixelClkKhz) return 0u;
 
@@ -122,6 +125,7 @@ inline uint8_t choose_hdmi_dsc_slices_h(uint32_t width, uint32_t pixelClockKhz,
 	const uint8_t cap = (dsc.maxSlices < hwMax) ? dsc.maxSlices : hwMax;
 	static constexpr uint8_t kCandidates[] = { 1u, 2u, 4u, 8u };
 	for (uint8_t s : kCandidates) {
+		if (s < minSlices) continue;
 		if (s > cap) break;
 		if ((width % s) != 0u) continue;
 		const uint32_t sliceW = width / s;
@@ -150,7 +154,8 @@ inline HdmiFrlDscPlan plan_hdmi_frl_and_dsc(const rdna4edidmodes::DetailedTiming
                                             bool allowDualDsc = false,
                                             uint16_t forcedBppX16 = 0u,
                                             uint32_t audioSampleHz = 48000u,
-                                            uint8_t audioChannels = 2u) {
+                                            uint8_t audioChannels = 2u,
+                                            uint32_t singlePipeMaxClkKhz = 0u) {
 	HdmiFrlDscPlan out {};
 	if (!caps.valid || !caps.isHdmi || caps.maxFrlRateCode == 0u ||
 	    (bpc != 8u && bpc != 10u && bpc != 12u) ||
@@ -195,8 +200,11 @@ inline HdmiFrlDscPlan plan_hdmi_frl_and_dsc(const rdna4edidmodes::DetailedTiming
 	const HdmiDscSinkCaps dsc = decode_hdmi_dsc_caps(caps);
 	if (!hdmi_dsc_supports_bpc(dsc, bpc)) return out;
 
-	const uint8_t slicesH = choose_hdmi_dsc_slices_h(timing.width, pclkKhz, dsc, allowDualDsc);
+	const bool needOdmForClk = allowDualDsc && singlePipeMaxClkKhz > 0u && pclkKhz > singlePipeMaxClkKhz;
+	const uint8_t slicesH = choose_hdmi_dsc_slices_h(
+	    timing.width, pclkKhz, dsc, allowDualDsc, needOdmForClk ? 2u : 1u);
 	if (slicesH == 0u) return out;
+	if (needOdmForClk && (slicesH < 2u || (slicesH & 1u) != 0u)) return out;
 
 	const uint32_t sliceH = rdna4modeset::chooseDscSliceHeight(timing.height);
 	if (sliceH == 0u || (timing.height % sliceH) != 0u) return out;
@@ -204,7 +212,7 @@ inline HdmiFrlDscPlan plan_hdmi_frl_and_dsc(const rdna4edidmodes::DetailedTiming
 
 	uint16_t bppCandidates[4] { 15u * 16u, 12u * 16u, 10u * 16u, 8u * 16u };
 	size_t bppCount = 4u;
-	if (forcedBppX16 != 0u) {
+	if (forcedBppX16 != 0u && forcedBppX16 != kHdmiDscForceAutoBpp) {
 		bppCandidates[0] = forcedBppX16;
 		bppCount = 1u;
 	}
@@ -255,7 +263,7 @@ inline HdmiFrlDscPlan plan_hdmi_frl_and_dsc(const rdna4edidmodes::DetailedTiming
 				out.frlRateCode = code;
 				out.maxSinkFrlCode = dsc.maxFrlRateCode;
 				out.useDsc = true;
-				out.dualDsc = (slicesH > kDcn41SingleDsccMaxSl);
+				out.dualDsc = (slicesH > kDcn41SingleDsccMaxSl) || needOdmForClk;
 				out.dscSlicesH = slicesH;
 				out.dscSliceHeight = sliceH;
 				out.dscBppX16 = bppX16;
@@ -275,7 +283,8 @@ inline HdmiFrlDscPlan plan_hdmi_frl_and_dsc(const rdna4edidmodes::DetailedTiming
 inline void pack_hdmi_dsc_cvtem_emp(const uint8_t pps[128],
                                     uint16_t hFront, uint16_t hSync,
                                     uint16_t hBack, uint16_t hcActiveBytes,
-                                    uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes]) {
+                                    uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes],
+                                    bool isNew = true) {
 	uint8_t dataset[kCvtemDataSetLength] {};
 	memcpy(dataset, pps, 128u);
 	// HDMI 2.1a Table 10-12: MD128..MD135 are 16-bit little-endian HFront/HSync/HBack/HCActiveBytes.
@@ -301,11 +310,12 @@ inline void pack_hdmi_dsc_cvtem_emp(const uint8_t pps[128],
 		uint8_t *pb = p + 4u;
 		size_t dstOff = 0u;
 		if (i == 0u) {
-			pb[0] = 0x86u; // New=1, End=0, DS_Type=0, AFR=0, VFR=1, Sync=1
-			pb[1] = 0x00u; // Reserved
-			pb[2] = 0x01u; // Organization_ID = 1 (HDMI Forum)
-			pb[3] = 0x00u; // Data_Set_Tag MSB
-			pb[4] = 0x01u; // Data_Set_Tag LSB = 0x0001 (CVTEM)
+			// PB0: New(bit7), End=0, DS_Type=0, AFR=0, VFR=1(bit2), Sync=1(bit1)
+			pb[0] = isNew ? 0x86u : 0x06u;
+			pb[1] = 0x00u;                 // Reserved
+			pb[2] = 0x01u;                 // Organization_ID = 1 (HDMI Forum)
+			pb[3] = 0x00u;                 // Data_Set_Tag MSB
+			pb[4] = kCvtemDataSetTagLsb;   // Data_Set_Tag LSB = 0x0002 (CVTEM)
 			pb[5] = static_cast<uint8_t>((kCvtemDataSetLength >> 8) & 0xFFu);
 			pb[6] = static_cast<uint8_t>(kCvtemDataSetLength & 0xFFu);
 			dstOff = 7u;
@@ -322,7 +332,8 @@ inline void pack_hdmi_dsc_cvtem_emp(const uint8_t pps[128],
 
 // Verify CVTEM EMP framing and extract the 128-byte PPS back out for lossless round-trip validation.
 inline bool unpack_and_verify_cvtem_emp(const uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes],
-                                        uint8_t ppsOut[128]) {
+                                        uint8_t ppsOut[128],
+                                        uint16_t *hcActiveBytesOut = nullptr) {
 	uint8_t dataset[kCvtemDataSetLength] {};
 	size_t dstOff = 0u;
 	for (uint32_t i = 0u; i < kCvtemPacketCount; ++i) {
@@ -334,7 +345,7 @@ inline bool unpack_and_verify_cvtem_emp(const uint8_t pkts[kCvtemPacketCount][kC
 		const uint8_t *pb = p + 4u;
 		size_t srcOff = 0u;
 		if (i == 0u) {
-			if (pb[2] != 0x01u || pb[3] != 0x00u || pb[4] != 0x01u) return false;
+			if (pb[2] != 0x01u || pb[3] != 0x00u || pb[4] != kCvtemDataSetTagLsb) return false;
 			const uint16_t dsLen = static_cast<uint16_t>((static_cast<uint16_t>(pb[5]) << 8) | pb[6]);
 			if (dsLen != kCvtemDataSetLength) return false;
 			srcOff = 7u;
@@ -349,10 +360,23 @@ inline bool unpack_and_verify_cvtem_emp(const uint8_t pkts[kCvtemPacketCount][kC
 	}
 	if (dstOff != kCvtemDataSetLength) return false;
 	if (ppsOut) memcpy(ppsOut, dataset, 128u);
+	if (hcActiveBytesOut) {
+		*hcActiveBytesOut = static_cast<uint16_t>(
+		    static_cast<uint16_t>(dataset[134]) | (static_cast<uint16_t>(dataset[135]) << 8));
+	}
 	return true;
 }
 
-// Upload all 6 CVTEM EMP packets to HPO HDMI VPG4 slots 4..9 with EMP bit set.
+inline uint16_t compute_cvtem_hc_active_bytes(const rdna4modeset::DscParams &dscParams,
+                                              const struct dcn41_frl_tb_params &tb) {
+	const uint32_t exactBytes = dscParams.numSlicesH * dscParams.sliceChunkSize;
+	if (exactBytes > 0u) {
+		return static_cast<uint16_t>(exactBytes & 0xFFFFu);
+	}
+	return static_cast<uint16_t>((tb.hc_active_target * 3u) & 0xFFFFu);
+}
+
+// Upload all 6 CVTEM EMP packets to HPO HDMI VPG4 slots 4..9 with EMP bit set (New=1).
 inline bool upload_hdmi_hpo_dsc_emp(const struct dcn41_hdmi_frl_io *io,
                                     const rdna4modeset::DscParams &dscParams,
                                     const rdna4edidmodes::DetailedTiming &timing,
@@ -365,10 +389,10 @@ inline bool upload_hdmi_hpo_dsc_emp(const struct dcn41_hdmi_frl_io *io,
 	const uint16_t hBack = (timing.hBlank >= timing.hSyncOffset + timing.hSyncWidth)
 	                           ? static_cast<uint16_t>((timing.hBlank - timing.hSyncOffset - timing.hSyncWidth) & 0xFFFFu)
 	                           : 0u;
-	const uint16_t hcActiveBytes = static_cast<uint16_t>((tb.hc_active_target * 3u) & 0xFFFFu);
+	const uint16_t hcActiveBytes = compute_cvtem_hc_active_bytes(dscParams, tb);
 
 	uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes] {};
-	pack_hdmi_dsc_cvtem_emp(pps, hFront, hSync, hBack, hcActiveBytes, pkts);
+	pack_hdmi_dsc_cvtem_emp(pps, hFront, hSync, hBack, hcActiveBytes, pkts, /*isNew=*/true);
 	for (uint32_t i = 0u; i < kCvtemPacketCount; ++i) {
 		if (dcn41_hpo_hdmi_upload_vpg4_packet(io, kCvtemVpg4BaseSlot + i, pkts[i],
 		                                      /*line_num=*/1u, /*is_emp=*/true,
@@ -377,6 +401,29 @@ inline bool upload_hdmi_hpo_dsc_emp(const struct dcn41_hdmi_frl_io *io,
 		}
 	}
 	return true;
+}
+
+// Clear PB0 bit 7 (New=0) on CVTEM Packet 0 (VPG4 slot 4) via frame-synchronized update
+// after initial stream startup so steady-state frames transmit New=0 per HDMI 2.1a Table 10-12.
+inline bool clear_hdmi_hpo_dsc_emp_new_bit(const struct dcn41_hdmi_frl_io *io,
+                                           const rdna4modeset::DscParams &dscParams,
+                                           const rdna4edidmodes::DetailedTiming &timing,
+                                           const struct dcn41_frl_tb_params &tb) {
+	if (!io) return false;
+	uint8_t pps[128] {};
+	rdna4modeset::packDscPps128(dscParams, pps);
+	const uint16_t hFront = static_cast<uint16_t>(timing.hSyncOffset & 0xFFFFu);
+	const uint16_t hSync = static_cast<uint16_t>(timing.hSyncWidth & 0xFFFFu);
+	const uint16_t hBack = (timing.hBlank >= timing.hSyncOffset + timing.hSyncWidth)
+	                           ? static_cast<uint16_t>((timing.hBlank - timing.hSyncOffset - timing.hSyncWidth) & 0xFFFFu)
+	                           : 0u;
+	const uint16_t hcActiveBytes = compute_cvtem_hc_active_bytes(dscParams, tb);
+
+	uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes] {};
+	pack_hdmi_dsc_cvtem_emp(pps, hFront, hSync, hBack, hcActiveBytes, pkts, /*isNew=*/false);
+	return dcn41_hpo_hdmi_upload_vpg4_packet_ex(io, kCvtemVpg4BaseSlot, pkts[0],
+	                                            /*line_num=*/1u, /*is_emp=*/true,
+	                                            /*continuous=*/true, /*frame_update=*/true) == DCN41_FRL_OK;
 }
 
 inline void disable_hdmi_hpo_dsc_emp(const struct dcn41_hdmi_frl_io *io) {
