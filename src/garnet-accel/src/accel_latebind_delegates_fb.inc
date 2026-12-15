@@ -592,6 +592,20 @@ IOReturn late_fb_set_attr(void *self, IOSelect attribute, uintptr_t value) {
         }
         return kIOReturnSuccess;
     }
+    if (attribute == garnetaccel::kFbAttrHdrMeta && value != 0u) {
+        return kIOReturnUnsupported;
+    }
+    if (garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+        if (!fe->fHasModesFn || !fe->fNub || !late_fb_refresh_state(self, fe)) {
+            return kIOReturnUnsupported;
+        }
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_SET;
+        req.attr = static_cast<uint32_t>(attribute);
+        req.value = static_cast<uint64_t>(value);
+        return fe->fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+    }
     using BaseFn = IOReturn (*)(void *, IOSelect, uintptr_t);
     const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbSetAttr);
     return base ? reinterpret_cast<BaseFn>(base)(self, attribute, value) : kIOReturnUnsupported;
@@ -613,9 +627,82 @@ IOReturn late_fb_get_attr(void *self, IOSelect attribute, uintptr_t *value) {
         return kIOReturnSuccess;
     }
     if (act == garnetaccel::kFbAttrUnsupported) return kIOReturnUnsupported;
+    if (garnetaccel::fb_attr_forwards_to_nub(attribute) && attribute != garnetaccel::kFbAttrHdrMeta) {
+        LateFbExtra *fe = fb_extra(self);
+        if (!fe->fHasModesFn || !fe->fNub || !late_fb_refresh_state(self, fe)) {
+            return kIOReturnUnsupported;
+        }
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_GET;
+        req.attr = static_cast<uint32_t>(attribute);
+        const IOReturn rc = fe->fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess && value) *value = static_cast<uintptr_t>(req.value);
+        return rc;
+    }
     using BaseFn = IOReturn (*)(void *, IOSelect, uintptr_t *);
     const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbGetAttr);
     return base ? reinterpret_cast<BaseFn>(base)(self, attribute, value) : kIOReturnUnsupported;
+}
+
+IOReturn late_fb_set_properties(void *self, OSObject *properties) {
+    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+    OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
+    OSObject *vrrObj = dict ? dict->getObject("Garnet,VrrEnabled") : nullptr;
+    if (!hdrObj && !vrrObj) {
+        using BaseFn = IOReturn (*)(void *, OSObject *);
+        const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbSetProperties);
+        return base ? reinterpret_cast<BaseFn>(base)(self, properties) : kIOReturnUnsupported;
+    }
+    const bool isAdmin = (kauth_cred_getuid(kauth_cred_get()) == 0u) &&
+                         (IOUserClient::clientHasPrivilege(current_task(),
+                                                           kIOClientPrivilegeAdministrator) ==
+                          kIOReturnSuccess);
+    if (!isAdmin) return kIOReturnNotPrivileged;
+    LateFbExtra *fe = fb_extra(self);
+    if (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        !fe->fHasModesFn || !fe->fNub || !late_fb_refresh_state(self, fe)) {
+        return kIOReturnNotReady;
+    }
+
+    if (vrrObj) {
+        const OSBoolean *vb = OSDynamicCast(OSBoolean, vrrObj);
+        if (!vb) return kIOReturnBadArgument;
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_SET;
+        req.attr = garnetaccel::kFbAttrVrr;
+        req.value = vb->isTrue() ? 1ull : 0ull;
+        const IOReturn vrc = fe->fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (!hdrObj || vrc != kIOReturnSuccess) return vrc;
+    }
+
+    const OSData *data = OSDynamicCast(OSData, hdrObj);
+    const OSBoolean *b = OSDynamicCast(OSBoolean, hdrObj);
+    const auto act = garnetaccel::classify_hdr_meta_payload(
+        data != nullptr, data ? static_cast<size_t>(data->getLength()) : 0u,
+        b != nullptr && b->isFalse());
+    if (act == garnetaccel::HdrMetaPayloadAction::Invalid) {
+        return kIOReturnBadArgument;
+    }
+
+    GarnetDispModeReq req {};
+    req.abi = GARNET_DISP_MODES_ABI;
+    req.op = GARNET_DISP_MODE_OP_CONN_SET;
+    req.attr = garnetaccel::kFbAttrHdrMeta;
+    req.flags = 1u;
+    if (act == garnetaccel::HdrMetaPayloadAction::Apply && data && data->getLength() == 64u) {
+        const void *raw64 = data->getBytesNoCopy();
+        if (!raw64) return kIOReturnBadArgument;
+        req.value = 1ull;
+        req.buf = const_cast<void *>(raw64);
+        req.bufLen = 64ull;
+    } else {
+        req.value = 0ull;
+    }
+    return fe->fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
 }
 
 IOReturn late_fb_get_timing_info(void *self, IODisplayModeID displayMode,
@@ -690,15 +777,23 @@ IOReturn late_fb_set_attr_conn(void *self, IOIndex connectIndex, IOSelect attrib
         if (online && fe->fOps && fe->fOps->power) (void)fe->fOps->power(fe->fNub, eff);
         return kIOReturnSuccess;
     }
+    if (connectIndex == 0 && attribute == garnetaccel::kFbAttrHdrMeta && value != 0u) {
+        return kIOReturnUnsupported;
+    }
     if (connectIndex == 0 && fe->fHasModesFn && fe->fNub && late_fb_refresh_state(self, fe)) {
         GarnetDispModeReq req {};
         req.abi = GARNET_DISP_MODES_ABI;
         req.op = GARNET_DISP_MODE_OP_CONN_SET;
         req.attr = static_cast<uint32_t>(attribute);
         req.value = static_cast<uint64_t>(value);
-        if (fe->fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
-            return kIOReturnSuccess;
+        const IOReturn rc = fe->fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess || garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+            return rc;
         }
+    }
+    if (connectIndex == 0 && garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+        return kIOReturnUnsupported;
     }
     using BaseFn = IOReturn (*)(void *, IOIndex, IOSelect, uintptr_t);
     const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbSetAttrConn);
@@ -1062,6 +1157,27 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer17setInterruptStateEPvj", static_cast<int32_t>(ov->fbPure[7]) + 30, outSlots.fbSetIrqState)) {
         return false;
     }
+    {
+        const uint32_t fbNSlots = resolvedLayout.classes[kClsFramebuffer].nSlots;
+        const int32_t fbSetPropsCand = static_cast<int32_t>(outSlots.fbStart) - 88;
+        if (!resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer13setPropertiesEP8OSObject",
+                        fbSetPropsCand, outSlots.fbSetProperties)) {
+            // IORegistryEntry::setProperties sits immediately after serializeProperties (slot 95 -> 96)
+            // when inherited without a local IOGraphicsFamily symbol override.
+            const uint32_t serSlot = outSlots.subSerializeProps;
+            if (fbSetPropsCand < 0 ||
+                static_cast<uint32_t>(fbSetPropsCand) != serSlot + 1u ||
+                static_cast<uint32_t>(fbSetPropsCand) >= fbNSlots ||
+                serSlot >= fbNSlots ||
+                bindings[kClsFramebuffer].liveVtWithHdr[kVtableHeaderPtrs + serSlot] !=
+                    bindings[kClsAccelerator].liveVtWithHdr[kVtableHeaderPtrs + serSlot] ||
+                bindings[kClsFramebuffer].liveVtWithHdr[kVtableHeaderPtrs + static_cast<uint32_t>(fbSetPropsCand)] == 0u ||
+                bindings[kClsFramebuffer].liveVtWithHdr[kVtableHeaderPtrs + static_cast<uint32_t>(fbSetPropsCand)] == pureVirtAddr) {
+                return false;
+            }
+            outSlots.fbSetProperties = static_cast<uint16_t>(fbSetPropsCand);
+        }
+    }
 
     auto add = [&](uint32_t c, uint16_t slot, auto fnPtr) -> bool {
         const uint32_t k = ov->ovrCounts[c];
@@ -1237,7 +1353,8 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     }
 
     // [14] GarnetFramebuffer
-    if (!add(kClsFramebuffer, outSlots.fbStart,            &late_fb_start) ||
+    if (!add(kClsFramebuffer, outSlots.fbSetProperties,    &late_fb_set_properties) ||
+        !add(kClsFramebuffer, outSlots.fbStart,            &late_fb_start) ||
         !add(kClsFramebuffer, outSlots.fbStop,             &late_fb_stop) ||
         !add(kClsFramebuffer, outSlots.fbDoI2CRequest,     &late_fb_do_i2c_request) ||
         !add(kClsFramebuffer, outSlots.fbSetGammaTable5,   &late_fb_set_gamma5) ||

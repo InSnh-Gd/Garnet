@@ -14,6 +14,10 @@
 
 class GarnetDriver;
 
+namespace rdna4modeset {
+struct HdrMeta;
+}
+
 namespace rdna4dcn {
 
 struct SecondarySlotLinkInfo {
@@ -59,6 +63,12 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
                              bool *outHdrActive,
                              GarnetDispSnap *outSnap,
                              uint32_t *outHTotal,
-                             uint32_t *outVTotal);
+                             uint32_t *outVTotal,
+                             const rdna4modeset::HdrMeta *hdrMetaOverride = nullptr);
+bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
+                              uint32_t displayIndex,
+                              bool wantHdr10,
+                              const rdna4modeset::HdrMeta &hdrMeta,
+                              bool *outHdrActive);
 
 } // namespace rdna4dcn

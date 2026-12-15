@@ -606,6 +606,18 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
         }
         return kIOReturnSuccess;
     }
+    if (attribute == garnetaccel::kFbAttrHdrMeta && value != 0u) {
+        return kIOReturnUnsupported;
+    }
+    if (garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+        if (!fHasModesFn || !fNub || !refreshState()) return kIOReturnUnsupported;
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_SET;
+        req.attr = static_cast<uint32_t>(attribute);
+        req.value = static_cast<uint64_t>(value);
+        return fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+    }
     return IOFramebuffer::setAttribute(attribute, value);
 }
 
@@ -626,7 +638,74 @@ IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
     if (act == garnetaccel::kFbAttrUnsupported) {
         return kIOReturnUnsupported;
     }
+    if (garnetaccel::fb_attr_forwards_to_nub(attribute) && attribute != garnetaccel::kFbAttrHdrMeta) {
+        if (!fHasModesFn || !fNub || !refreshState()) return kIOReturnUnsupported;
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_GET;
+        req.attr = static_cast<uint32_t>(attribute);
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess && value) *value = static_cast<uintptr_t>(req.value);
+        return rc;
+    }
     return IOFramebuffer::getAttribute(attribute, value);
+}
+
+IOReturn GarnetFramebuffer::setProperties(OSObject *properties) {
+    OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+    OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
+    OSObject *vrrObj = dict ? dict->getObject("Garnet,VrrEnabled") : nullptr;
+    if (!hdrObj && !vrrObj) {
+        return IOFramebuffer::setProperties(properties);
+    }
+    const bool isAdmin = (kauth_cred_getuid(kauth_cred_get()) == 0u) &&
+                         (IOUserClient::clientHasPrivilege(current_task(),
+                                                           kIOClientPrivilegeAdministrator) ==
+                          kIOReturnSuccess);
+    if (!isAdmin) return kIOReturnNotPrivileged;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        !fHasModesFn || !fNub || !refreshState()) {
+        return kIOReturnNotReady;
+    }
+
+    if (vrrObj) {
+        const OSBoolean *vb = OSDynamicCast(OSBoolean, vrrObj);
+        if (!vb) return kIOReturnBadArgument;
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_SET;
+        req.attr = garnetaccel::kFbAttrVrr;
+        req.value = vb->isTrue() ? 1ull : 0ull;
+        const IOReturn vrc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (!hdrObj || vrc != kIOReturnSuccess) return vrc;
+    }
+
+    const OSData *data = OSDynamicCast(OSData, hdrObj);
+    const OSBoolean *b = OSDynamicCast(OSBoolean, hdrObj);
+    const auto act = garnetaccel::classify_hdr_meta_payload(
+        data != nullptr, data ? static_cast<size_t>(data->getLength()) : 0u,
+        b != nullptr && b->isFalse());
+    if (act == garnetaccel::HdrMetaPayloadAction::Invalid) {
+        return kIOReturnBadArgument;
+    }
+
+    GarnetDispModeReq req {};
+    req.abi = GARNET_DISP_MODES_ABI;
+    req.op = GARNET_DISP_MODE_OP_CONN_SET;
+    req.attr = garnetaccel::kFbAttrHdrMeta;
+    req.flags = 1u;
+    if (act == garnetaccel::HdrMetaPayloadAction::Apply && data && data->getLength() == 64u) {
+        const void *raw64 = data->getBytesNoCopy();
+        if (!raw64) return kIOReturnBadArgument;
+        req.value = 1ull;
+        req.buf = const_cast<void *>(raw64);
+        req.bufLen = 64ull;
+    } else {
+        req.value = 0ull;
+    }
+    return fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
 }
 
 IOReturn GarnetFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displayMode,
@@ -693,15 +772,23 @@ IOReturn GarnetFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSe
         }
         return kIOReturnSuccess;
     }
+    if (connectIndex == 0 && attribute == garnetaccel::kFbAttrHdrMeta && value != 0u) {
+        return kIOReturnUnsupported;
+    }
     if (connectIndex == 0 && fHasModesFn && fNub && refreshState()) {
         GarnetDispModeReq req {};
         req.abi = GARNET_DISP_MODES_ABI;
         req.op = GARNET_DISP_MODE_OP_CONN_SET;
         req.attr = static_cast<uint32_t>(attribute);
         req.value = static_cast<uint64_t>(value);
-        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
-            return kIOReturnSuccess;
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess || garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+            return rc;
         }
+    }
+    if (connectIndex == 0 && garnetaccel::fb_attr_forwards_to_nub(attribute)) {
+        return kIOReturnUnsupported;
     }
     return IOFramebuffer::setAttributeForConnection(connectIndex, attribute, value);
 }

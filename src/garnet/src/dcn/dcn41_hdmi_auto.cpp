@@ -2657,7 +2657,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
                              bool *outHdrActive,
                              GarnetDispSnap *outSnap,
                              uint32_t *outHTotal,
-                             uint32_t *outVTotal) {
+                             uint32_t *outVTotal,
+                             const rdna4modeset::HdrMeta *hdrMetaOverride) {
 	if (!owner || displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock ||
 	    (depth != 0 && depth != 1) || target.width < 640u || target.height < 480u ||
 	    target.pixelClockHz < 25000000ULL) {
@@ -2708,7 +2709,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	                               : 8u;
 	const uint8_t cappedBpc = (linkBpcCap >= 10u) ? ((linkBpcCap >= 12u) ? 12u : 10u) : 8u;
 	const uint8_t desiredBpc = ((depth == 1 || wantHdr10) && sinkMaxBpc >= 10u && cappedBpc >= 10u) ? 10u : 8u;
-	const auto hdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+	const auto hdrMeta = hdrMetaOverride ? *hdrMetaOverride : rdna4modeset::defaultBt2020HdrMeta();
 	const uint32_t targetDisplayId = 1u + displayIndex;
 
 	uint8_t nextLinkBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
@@ -3086,6 +3087,70 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	         nextHdrActive ? "HDR10" : "SDR");
 	dispResetPipeBppDml(displayIndex);
 	return true;
+}
+
+__attribute__((noinline))
+bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
+                              uint32_t displayIndex,
+                              bool wantHdr10,
+                              const rdna4modeset::HdrMeta &hdrMeta,
+                              bool *outHdrActive) {
+	if (outHdrActive) *outHdrActive = false;
+	if (!owner || displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) {
+		return false;
+	}
+	if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
+		return false;
+	}
+
+	AutoHwLockGuard hwGuard;
+	ActiveSecondarySlot sl {};
+	IOLockLock(gAutoLock);
+	if (gActiveSlots[displayIndex - 1u].active) {
+		sl = gActiveSlots[displayIndex - 1u];
+	}
+	IOLockUnlock(gAutoLock);
+	if (!sl.active || sl.otg >= DCN41_NUM_PIPES) {
+		return false;
+	}
+
+	const uint8_t curBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
+	const bool effectiveHdr = wantHdr10 && curBpc >= 10u;
+	bool hdrOk = false;
+
+	SecDpLeaseHolder lease;
+	if (!lease.ensure()) return false;
+	const rdna4aux::ActiveOutput out = rdna4hdmiauto::active_output_for_route(
+	    sl.route, !sl.route.isDp && sl.mode.isHdmiMode);
+	SecDpHwCookie ck { owner, out, &lease, 0u, 0u };
+	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
+
+	if (!sl.route.isDp) {
+		hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta);
+	} else if (effectiveHdr) {
+		bool usedVsc = false;
+		hdrOk = rdna4modeset::enterHdr10Signaling(hw, out, sl.dpcd, curBpc, hdrMeta, &usedVsc);
+	} else {
+		hdrOk = rdna4modeset::exitHdr10Signaling(hw, out, 0u);
+	}
+	const bool finalHdr = effectiveHdr && hdrOk;
+	(void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(sl.otg, finalHdr);
+	lease.release();
+
+	IOLockLock(gAutoLock);
+	ActiveSecondarySlot &live = gActiveSlots[displayIndex - 1u];
+	if (live.active) {
+		live.mode.hdrEnabled = finalHdr;
+		live.agdcState.hdr_active = finalHdr ? 1u : 0u;
+	}
+	IOLockUnlock(gAutoLock);
+
+	if (outHdrActive) *outHdrActive = finalHdr;
+	RDNA4LOG("multi-display: index=%u otg=%u HDR10 metadata sync -> %s (want=%u bpc=%u ok=%u)",
+	         displayIndex, sl.otg, finalHdr ? "HDR10" : "SDR",
+	         wantHdr10 ? 1u : 0u, static_cast<unsigned>(curBpc), hdrOk ? 1u : 0u);
+	return !wantHdr10 || finalHdr;
 }
 
 namespace {

@@ -19,8 +19,10 @@
 #include "amd/amdgpu_gmc.h"
 #include "dcn/dcn41_ddc_ci_pure.h"
 #include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/dcn41_modeset.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dcn_audio.h"
+#include "dcn/dcn_vrr.h"
 #include "dcn/edid_modes_pure.h"
 
 namespace rdna4fbprimary {
@@ -123,6 +125,10 @@ private:
 	                        bool *outApplied = nullptr);
 	void teardownSecondaryAudio(const char *reason, bool touchHw = true);
 	void mirrorAudioPropertiesToFb(IOService *fb);
+	void syncSecondaryVrr();
+	void teardownSecondaryVrr(const char *reason, bool touchHw = true);
+	void mirrorVrrPropertiesToFb(IOService *fb);
+	void publishTransformProperties(IOService *fb, uint32_t transform);
 
 	GarnetDriver           *fOwner { nullptr };
 	GarnetDispSnap          fSnap {};
@@ -157,6 +163,18 @@ private:
 	bool                    fHdr10Gate { true };
 	bool                    fSynthOn { true };
 	bool                    fScalerOn { true };
+	bool                    fRotateAllowed { true };
+	uint32_t                fTransform { 0u };
+	bool                    fVrrAttrEnabled { false };
+	bool                    fVrrModeEnabled { false };
+	bool                    fVrrGateSnap { true };
+	bool                    fVrrForceArmSnap { false };
+	bool                    fVrrActiveSnap { false };
+	rdna4vrr::VrrCaps       fVrrCapsSnap {};
+	rdna4modeset::HdrMeta   fHdrMeta { rdna4modeset::defaultBt2020HdrMeta() };
+	bool                    fHdrMetaValid { false };
+	bool                    fHdrRequested { false };
+	uint32_t                fHdrRefWhiteNits { 203u };
 
 	GarnetDispIrqProc       fIrqProc { nullptr };
 	OSObject               *fIrqTarget { nullptr };
@@ -195,4 +213,6 @@ private:
 
 	IOLock                 *fAudioLock { nullptr };
 	rdna4dcn::AudioRuntimeState fAudio {};
+	IOLock                 *fVrrLock { nullptr };
+	rdna4dcn::VrrRuntimeState fVrr {};
 };

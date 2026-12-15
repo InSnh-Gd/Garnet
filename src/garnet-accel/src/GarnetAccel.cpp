@@ -29,6 +29,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 
 #include "GarnetDisplayOps.h"
@@ -346,6 +347,7 @@ private:
 class GarnetFramebuffer : public IOFramebuffer {
     OSDeclareDefaultStructors(GarnetFramebuffer)
 public:
+    virtual IOReturn setProperties(OSObject *properties) override;
     virtual bool start(IOService *provider) override;
     virtual void stop(IOService *provider) override;
     virtual IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,

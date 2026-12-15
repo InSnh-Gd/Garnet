@@ -554,7 +554,33 @@ constexpr uint32_t kFbAttrFlags        = 0x666C6773u; // 'flgs'
 constexpr uint32_t kFbAttrHLDDC        = 0x68646463u; // 'hddc'
 constexpr uint32_t kFbAttrHWCursor     = 0x63727372u; // 'crsr'
 constexpr uint32_t kFbAttrPower        = 0x706F7772u; // 'powr'
+constexpr uint32_t kFbAttrVrr          = 0x7672723Fu; // 'vrr?' (kIOFBVariableRefreshRate)
+constexpr uint32_t kFbAttrTransform    = 0x7472666Du; // 'trfm' (kIOFBTransformAttribute)
+constexpr uint32_t kFbAttrHdrMeta      = 0x6864726Du; // 'hdrm' (kIOFBHDRMetaDataAttribute)
 constexpr uint32_t kFbIrqConnect       = 0x64636920u; // 'dci '
+
+// Exact-size validation for secondary Garnet,HdrMetaV1 (64-byte IOFBHDRMetaDataV1) payloads.
+enum class HdrMetaPayloadAction : uint8_t {
+    Invalid = 0u,
+    Clear   = 1u,
+    Apply   = 2u,
+};
+
+constexpr HdrMetaPayloadAction classify_hdr_meta_payload(bool isData, size_t dataLen, bool isBoolFalse) {
+    if (isBoolFalse) return HdrMetaPayloadAction::Clear;
+    if (!isData) return HdrMetaPayloadAction::Invalid;
+    if (dataLen == 0u) return HdrMetaPayloadAction::Clear;
+    if (dataLen == 64u) return HdrMetaPayloadAction::Apply;
+    return HdrMetaPayloadAction::Invalid;
+}
+
+constexpr bool fb_rotate_flags_valid(uint32_t flags) {
+    return flags == 0x00u || flags == 0x30u || flags == 0x60u || flags == 0x50u;
+}
+
+constexpr bool fb_attr_forwards_to_nub(uint32_t attr) {
+    return attr == kFbAttrVrr || attr == kFbAttrTransform || attr == kFbAttrHdrMeta;
+}
 
 constexpr uint32_t kFbGammaWidthBits   = 16u;
 constexpr uint32_t kFbGammaEntryCount  = 256u;

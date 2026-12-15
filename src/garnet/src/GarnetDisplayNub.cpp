@@ -349,6 +349,60 @@ rdna4audio::AudioHw make_sec_audio_hw(SecAudioHwCookie *cookie) {
 	return hw;
 }
 
+bool vrr_boot_arg_enabled() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg));
+	return rdna4vrr::boot_arg_enabled(present, arg);
+}
+
+bool vrr_boot_arg_force_arm() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg));
+	return rdna4vrr::boot_arg_force_arm(present, arg);
+}
+
+bool rotate_boot_arg_enabled() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-rotate", &arg, sizeof(arg));
+	return rdna4fbprimary::rotate_boot_arg_enabled(present, arg);
+}
+
+uint32_t sec_vrr_rd_seg(void *, uint32_t seg, uint32_t off) {
+	return rdna4dcn::readSeg(seg, off);
+}
+
+bool sec_vrr_wr_seg(void *, uint32_t seg, uint32_t off, uint32_t val) {
+	return rdna4dcn::writeSegAllowlisted(seg, off, val, "dispnub-vrr");
+}
+
+uint32_t sec_vrr_rd_seg2(void *, uint32_t off) {
+	return rdna4dcn::readSeg(2u, off);
+}
+
+bool sec_vrr_wr_seg2(void *, uint32_t off, uint32_t val) {
+	return rdna4dcn::writeSegAllowlisted(2u, off, val, "dispnub-vrr");
+}
+
+uint64_t sec_vrr_now_us(void *) {
+	return nub_now_ns() / 1000ull;
+}
+
+void sec_vrr_delay_us(void *, uint32_t us) {
+	if (us > 0u) IODelay(us);
+}
+
+rdna4modeset::Hw make_sec_vrr_hw(SecAudioHwCookie *cookie) {
+	rdna4modeset::Hw hw {};
+	hw.cookie  = cookie;
+	hw.rdSeg   = sec_vrr_rd_seg;
+	hw.wrSeg   = sec_vrr_wr_seg;
+	hw.nowUs   = sec_vrr_now_us;
+	hw.delayUs = sec_vrr_delay_us;
+	hw.auxIo   = rdna4aux::Io { cookie, sec_vrr_rd_seg2, sec_vrr_wr_seg2,
+	                            sec_vrr_now_us, sec_vrr_delay_us, sec_vrr_rd_seg };
+	return hw;
+}
+
 } // namespace
 
 const GarnetDispOps GarnetDisplayNub::kDispOps = {
@@ -1170,6 +1224,9 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	arg = 1u;
 	fScalerOn = rdna4fbprimary::scaler_enabled(
 	    PE_parse_boot_argn("garnet-scaler", &arg, sizeof(arg)), arg);
+	fRotateAllowed = rotate_boot_arg_enabled();
+	fVrrGateSnap = vrr_boot_arg_enabled();
+	fVrrForceArmSnap = vrr_boot_arg_force_arm();
 	uint32_t bpcArg = 10u;
 	if (PE_parse_boot_argn("garnet-linkbpc", &bpcArg, sizeof(bpcArg))) {
 		fLinkBpcCap = (bpcArg >= 12u) ? 12u : ((bpcArg >= 10u) ? 10u : 8u);
@@ -1204,6 +1261,14 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	if (edidPtr && edidLen >= rdna4edidmodes::BlockSize) {
 		rdna4edidmodes::parseCtaColorCaps(edidPtr, edidLen, &fCtaCaps);
 	}
+	fVrrCapsSnap = rdna4vrr::VrrCaps {};
+	if (edidPtr && edidLen >= rdna4edidmodes::BlockSize) {
+		const bool dpAdaptive = fIsDp && fDpcdCaps.valid && fDpcdCaps.msaTimingParIgnore;
+		const bool dpAsSdp = dpAdaptive && fDpcdCaps.adaptiveSyncSdpSupported;
+		(void)rdna4vrr::parseEdidVrrCaps(edidPtr, edidLen, &fVrrCapsSnap, dpAdaptive, dpAsSdp, fIsDp);
+	}
+	fVrrModeEnabled = false;
+	fTransform = 0u;
 
 	const uint8_t sinkBpc = (edidPtr && edidLen >= rdna4edidmodes::BlockSize)
 	                            ? rdna4edidmodes::edidMaxBpc(edidPtr, edidLen)
@@ -1398,6 +1463,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint8_t bpcCap = 10u;
 		bool wantHdr = false;
 		bool noOp = false;
+		uint32_t targetRot = 0u;
+		bool targetVrr = false;
+		bool rotChanged = false;
+		bool vrrModeChanged = false;
+		bool hdrMetaValid = false;
+		rdna4modeset::HdrMeta hdrMetaCopy = rdna4modeset::defaultBt2020HdrMeta();
+		IOService *fbForProps = nullptr;
 
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, &dispIdx) || !fSnapValid || !fModes || !fOwner ||
@@ -1416,15 +1488,34 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnBadArgument;
 		}
+		rdna4fbprimary::InstalledMode targetInstalled {};
+		if (rdna4fbprimary::installedModeForId(*fModes, req->modeId, &targetInstalled)) {
+			targetRot = fRotateAllowed ? targetInstalled.rotateFlags() : 0u;
+			targetVrr = targetInstalled.isVrr();
+		}
 		wantHdr = fHdrAdvOn && fHdr10Gate && fAllow30Bit &&
-		          rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) &&
+		          (rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) || fHdrRequested) &&
 		          rdna4fbprimary::ctaHdr10Supported(fCtaCaps);
 		if (req->modeId == fCurrentMode && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
 			noOp = true;
+			rotChanged = (targetRot != fTransform);
+			vrrModeChanged = (targetVrr != fVrrModeEnabled);
+			if (rotChanged) {
+				fTransform = targetRot;
+				if (fFb) {
+					fbForProps = fFb;
+					fbForProps->retain();
+				}
+			}
+			if (vrrModeChanged) {
+				fVrrModeEnabled = targetVrr;
+			}
 		} else {
 			owner = fOwner;
 			owner->retain();
 			bpcCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			hdrMetaValid = fHdrMetaValid;
+			hdrMetaCopy = fHdrMeta;
 			size_t curEdidLen = 0u;
 			const uint8_t *curEdid = edidBytesLocked(&curEdidLen);
 			edidLen = (curEdidLen > kEdidBufBytes) ? kEdidBufBytes : curEdidLen;
@@ -1434,6 +1525,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 		if (noOp) {
 			IOFree(edidCopy, kEdidBufBytes);
+			if (rotChanged) {
+				publishTransformProperties(fbForProps, targetRot);
+			}
+			if (fbForProps) fbForProps->release();
+			if (vrrModeChanged) {
+				syncSecondaryVrr();
+			}
 			return kIOReturnSuccess;
 		}
 		if (!owner) {
@@ -1441,6 +1539,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			return kIOReturnNotReady;
 		}
 
+		teardownSecondaryVrr("modeset", /*touchHw=*/true);
 		teardownSecondaryAudio("modeset", /*touchHw=*/true);
 
 		uint8_t newLinkBpc = 8u;
@@ -1449,11 +1548,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint32_t newHTotal = 0u, newVTotal = 0u;
 		const bool ok = rdna4dcn::autoSecondarySwitchMode(
 		    owner, dispIdx, target, req->depth, wantHdr, bpcCap,
-		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal);
+		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal,
+		    hdrMetaValid ? &hdrMetaCopy : nullptr);
 		IOFree(edidCopy, kEdidBufBytes);
 		owner->release();
 		if (!ok) {
 			syncSecondaryAudio();
+			syncSecondaryVrr();
 			return kIOReturnUnsupported;
 		}
 
@@ -1469,6 +1570,12 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			fCurrentDepth = req->depth;
 			fLinkBpc = newLinkBpc;
 			fHdrActive = newHdrActive;
+			fTransform = targetRot;
+			fVrrModeEnabled = targetVrr;
+			if (fFb) {
+				fbForProps = fFb;
+				fbForProps->retain();
+			}
 			if (haveRefreshedLink) {
 				fTrainedLinkRate = refreshedLink.trainedLinkRate;
 				fIsHdmiMode = refreshedLink.isHdmiMode;
@@ -1512,8 +1619,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				garnet_ddc_set_hdr_active(dispIdx, newHdrActive);
 				garnet_ddc_on_modeset_complete(dispIdx);
 			}
+			publishTransformProperties(fbForProps, targetRot);
 			syncSecondaryAudio();
+			syncSecondaryVrr();
 		}
+		if (fbForProps) fbForProps->release();
 		return kIOReturnSuccess;
 	}
 
@@ -1548,7 +1658,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		info->flags = kIODetailedTimingValid;
 		auto &d = info->detailedInfo.v2;
 		if (isInstalled) {
-			if (im.isScaled()) info->flags |= kIOScalingInfoValid;
+			if (im.isScaled() || im.isRotated()) info->flags |= kIOScalingInfoValid;
 			info->appleTimingID         = im.appleTimingId ? im.appleTimingId : kIOTimingIDInvalid;
 			d.__reservedA[0]            = im.modeId;
 			d.__reservedA[1]            = im.appleTimingId;
@@ -1649,6 +1759,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			vcaps.allow30Bit             = allow30;
 			vcaps.dscSupported           = false;
 			vcaps.allowScaledModes       = fModes->allowScaledModes;
+			vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
+			vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 			vcaps.smallBar               = false;
 			ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
 			consW = fModes->consoleWidth;
@@ -1680,7 +1792,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				modeDesc->info.flags |= kDisplayModeNativeFlag;
 			}
 			modeDesc->timingInfo.flags |= kIODetailedTimingValid;
-			if (validated.isScaled()) modeDesc->timingInfo.flags |= kIOScalingInfoValid;
+			if (validated.isScaled() || validated.isRotated()) modeDesc->timingInfo.flags |= kIOScalingInfoValid;
 			else modeDesc->timingInfo.flags &= ~kIOScalingInfoValid;
 		}
 		return kIOReturnSuccess;
@@ -1735,6 +1847,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		vcaps.allow30Bit             = fAllow30Bit;
 		vcaps.dscSupported           = false;
 		vcaps.allowScaledModes       = fModes->allowScaledModes;
+		vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
+		vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 		vcaps.smallBar               = false;
 
 		for (unsigned int i = 0u; i < n && i < 1024u && fModes->installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
@@ -1813,6 +1927,25 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			req->value = rdna4fbprimary::controllerColorDepth(activeBpc);
 			break;
 		}
+		case kIOFBVariableRefreshRate: {
+			uint64_t vrrVal = 0ull;
+			if (rdna4vrr::vrrAttributeGet(fVrrGateSnap, fVrrCapsSnap,
+			                              fVrrAttrEnabled || fVrrModeEnabled,
+			                              fVrrActiveSnap, &vrrVal)) {
+				req->value = vrrVal;
+			} else {
+				rc = kIOReturnUnsupported;
+			}
+			break;
+		}
+		case rdna4fbprimary::kFbAttrTransform: {
+			if (fRotateAllowed && fScalerOn) {
+				req->value = fTransform;
+			} else {
+				rc = kIOReturnUnsupported;
+			}
+			break;
+		}
 		default:
 			rc = kIOReturnUnsupported;
 			break;
@@ -1822,6 +1955,141 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 	}
 
 	case GARNET_DISP_MODE_OP_CONN_SET: {
+		if (req->attr == kIOFBVariableRefreshRate) {
+			bool wantArm = false;
+			IOReturn rc = kIOReturnUnsupported;
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, nullptr) && fSnapValid &&
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+				if (rdna4vrr::vrrAttributeSetAllowed(fVrrGateSnap, fVrrCapsSnap, req->value)) {
+					fVrrAttrEnabled = (req->value != 0ull);
+					wantArm = rdna4vrr::should_arm_hardware(
+					    fVrrGateSnap, fVrrAttrEnabled || fVrrModeEnabled, fVrrForceArmSnap);
+					rc = kIOReturnSuccess;
+				}
+			}
+			IOLockUnlock(gNubLock);
+			if (rc == kIOReturnSuccess) {
+				if (wantArm) {
+					syncSecondaryVrr();
+				} else {
+					teardownSecondaryVrr("os-vrr-off", /*touchHw=*/true);
+				}
+			}
+			return rc;
+		}
+
+		if (req->attr == rdna4fbprimary::kFbAttrTransform) {
+			const uint32_t nextRot = static_cast<uint32_t>(req->value);
+			IOService *fb = nullptr;
+			IOReturn rc = kIOReturnUnsupported;
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, nullptr) && fSnapValid &&
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+			    fRotateAllowed && fScalerOn) {
+				if (!rdna4fbprimary::rotate_flags_valid(nextRot)) {
+					rc = kIOReturnBadArgument;
+				} else {
+					fTransform = nextRot;
+					if (fFb) {
+						fb = fFb;
+						fb->retain();
+					}
+					rc = kIOReturnSuccess;
+				}
+			}
+			IOLockUnlock(gNubLock);
+			if (rc == kIOReturnSuccess) {
+				publishTransformProperties(fb, nextRot);
+			}
+			if (fb) fb->release();
+			return rc;
+		}
+
+		if (req->attr == kIOFBHDRMetaDataAttribute) {
+			if (garnet_primary_fb_transitions_blocked()) return kIOReturnNotReady;
+			GarnetDriver *owner = nullptr;
+			uint32_t dispIdx = 0u;
+			bool wantHdr = false;
+			rdna4modeset::HdrMeta metaCopy = rdna4modeset::defaultBt2020HdrMeta();
+			IOReturn rc = kIOReturnUnsupported;
+
+			IOLockLock(gNubLock);
+			if (!nub_owned_locked(this, &dispIdx) || !fSnapValid || !fOwner ||
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+				IOLockUnlock(gNubLock);
+				return kIOReturnNotReady;
+			}
+			if (req->flags == 0u) {
+				// Scalar IOFramebuffer::setAttribute('hdrm', value): only 0 (clear) is valid.
+				if (req->value != 0ull) {
+					IOLockUnlock(gNubLock);
+					return kIOReturnUnsupported;
+				}
+				fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+				fHdrRefWhiteNits = 203u;
+				fHdrMetaValid = false;
+				fHdrRequested = false;
+				rc = kIOReturnSuccess;
+			} else {
+				if (!fHdrAdvOn || !fHdr10Gate) {
+					IOLockUnlock(gNubLock);
+					return kIOReturnUnsupported;
+				}
+				const auto act = rdna4fbprimary::classifyHdrMetaPayload(
+				    req->buf != nullptr, static_cast<size_t>(req->bufLen), req->value == 0ull);
+				if (act == rdna4fbprimary::HdrMetaPayloadAction::Invalid) {
+					IOLockUnlock(gNubLock);
+					return kIOReturnBadArgument;
+				}
+				if (act == rdna4fbprimary::HdrMetaPayloadAction::Apply &&
+				    req->buf && req->bufLen == 64u) {
+					if (!fAllow30Bit) {
+						IOLockUnlock(gNubLock);
+						return kIOReturnUnsupported;
+					}
+					uint32_t refWhite = 203u;
+					rdna4modeset::hdrMetaFromAppleV1(
+					    static_cast<const uint8_t *>(req->buf), &fHdrMeta, &refWhite);
+					fHdrRefWhiteNits = refWhite;
+					fHdrMetaValid = true;
+					fHdrRequested = true;
+				} else {
+					fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+					fHdrRefWhiteNits = 203u;
+					fHdrMetaValid = false;
+					fHdrRequested = false;
+				}
+				rc = kIOReturnSuccess;
+			}
+			const bool modeWantsHdr = (fModes != nullptr) &&
+			                          rdna4fbprimary::modeIsHdr10(*fModes, fCurrentMode);
+			wantHdr = fAllow30Bit &&
+			          rdna4fbprimary::hdr10_preconditions_met(
+			              fHdrAdvOn && fHdr10Gate, fCtaCaps, fLinkBpc, fCurrentDepth,
+			              modeWantsHdr || fHdrRequested);
+			metaCopy = fHdrMeta;
+			owner = fOwner;
+			owner->retain();
+			IOLockUnlock(gNubLock);
+
+			// Program secondary HDMI/DP HDR10 signaling, gamma HDR lock, and DDC state strictly
+			// outside gNubLock.
+			bool newHdrActive = false;
+			(void)rdna4dcn::autoSecondarySyncHdrMeta(owner, dispIdx, wantHdr, metaCopy, &newHdrActive);
+			if (dispIdx > 0u && dispIdx < rdna4ddc::kMaxHeads) {
+				garnet_ddc_set_hdr_active(dispIdx, newHdrActive);
+			}
+			owner->release();
+
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, nullptr) && fSnapValid) {
+				fHdrActive = newHdrActive;
+			}
+			IOLockUnlock(gNubLock);
+			return rc;
+		}
+
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, nullptr) || !fSnapValid) {
 			IOLockUnlock(gNubLock);
@@ -1891,9 +2159,10 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			}
 			const rdna4fbprimary::TimingRangeCaps caps =
 			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+			const bool vrrSupported = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 			const rdna4fbprimary::TimingRangeV2Spec spec = rdna4fbprimary::buildTimingRangeV2Spec(
 			    caps, fModes->list.limits, secDscCap, sinkBpc, colorCap,
-			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap);
+			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap, vrrSupported);
 			IODisplayTimingRangeV2 tr {};
 			sec_fill_timing_range_v2(spec, &tr);
 			memcpy(out->timingRange, &tr, sizeof(tr));
@@ -1903,7 +2172,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IODisplayScalerInformation si {};
 			bzero(&si, sizeof(si));
 			const rdna4fbprimary::ScalerInfoSpec ss =
-			    rdna4fbprimary::buildScalerInfoSpec(/*fullBar=*/true, fModes->consoleWidth, fModes->consoleHeight);
+			    rdna4fbprimary::buildScalerInfoSpec(/*fullBar=*/true, fModes->consoleWidth,
+			                                        fModes->consoleHeight, fRotateAllowed);
 			si.version             = ss.version;
 			si.scalerFeatures      = ss.scalerFeatures;
 			si.maxHorizontalPixels = ss.maxHorizontalPixels;
@@ -2160,6 +2430,227 @@ void GarnetDisplayNub::teardownSecondaryAudio(const char *reason, bool touchHw) 
 	if (owner) owner->release();
 }
 
+void GarnetDisplayNub::publishTransformProperties(IOService *fb, uint32_t transform) {
+	const uint32_t deg = rdna4fbprimary::rotate_degrees(transform);
+	setProperty("IOFBTransform", static_cast<uint64_t>(transform), 32);
+	setProperty("Garnet,RotationDeg", static_cast<uint64_t>(deg), 32);
+	if (fb) {
+		fb->setProperty("IOFBTransform", static_cast<uint64_t>(transform), 32);
+		fb->setProperty("Garnet,RotationDeg", static_cast<uint64_t>(deg), 32);
+	}
+}
+
+void GarnetDisplayNub::mirrorVrrPropertiesToFb(IOService *fb) {
+	if (!fb || !fVrrLock) return;
+	IOLockLock(fVrrLock);
+	rdna4dcn::vrrPublishProperties(fb, fVrr, /*publishAgdc=*/false);
+	IOLockUnlock(fVrrLock);
+}
+
+void GarnetDisplayNub::syncSecondaryVrr() {
+	if (!gNubLock || !fVrrLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return;
+	}
+
+	GarnetDriver *owner = nullptr;
+	IOService *fb = nullptr;
+	rdna4aux::ActiveOutput out {};
+	rdna4aux::DpcdCaps dpcd {};
+	rdna4edidmodes::DetailedTiming activeTiming {};
+	bool osEnabled = false;
+	bool gateEnabled = false;
+	bool forceArm = false;
+	constexpr size_t kVrrEdidBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
+	auto *edidCopy = static_cast<uint8_t *>(IOMalloc(kVrrEdidBytes));
+	if (!edidCopy) return;
+	bzero(edidCopy, kVrrEdidBytes);
+	size_t edidLen = 0u;
+
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr) && fSnapValid && fOwner &&
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		out = buildActiveOutputLocked();
+		if (out.found) {
+			owner = fOwner;
+			owner->retain();
+			if (fFb) {
+				fb = fFb;
+				fb->retain();
+			}
+			dpcd = fDpcdCaps;
+			gateEnabled = fVrrGateSnap;
+			forceArm = fVrrForceArmSnap;
+			osEnabled = fVrrAttrEnabled || fVrrModeEnabled;
+			size_t curLen = 0u;
+			const uint8_t *curEdid = edidBytesLocked(&curLen);
+			edidLen = (curLen > kVrrEdidBytes) ? kVrrEdidBytes : curLen;
+			if (curEdid && edidLen > 0u) memcpy(edidCopy, curEdid, edidLen);
+			if (!fModes || !rdna4fbprimary::modeForId(*fModes, fCurrentMode, &activeTiming)) {
+				activeTiming.width = fSnap.w;
+				activeTiming.height = fSnap.h;
+				activeTiming.pixelClockHz = fSnap.pixHz;
+				activeTiming.hBlank = (fHTotal > fSnap.w) ? (fHTotal - fSnap.w) : 160u;
+				activeTiming.vBlank = (fVTotal > fSnap.h) ? (fVTotal - fSnap.h) : 45u;
+			}
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (!owner || !out.found) {
+		IOFree(edidCopy, kVrrEdidBytes);
+		if (fb) fb->release();
+		if (owner) owner->release();
+		return;
+	}
+
+	bool notifyVrrInactive = false;
+	bool liveActive = false;
+	rdna4vrr::VrrCaps liveCaps {};
+
+	IOLockLock(fVrrLock);
+	fVrr.gateEnabled = gateEnabled;
+	fVrr.forceArm = forceArm;
+	fVrr.osEnabled = osEnabled;
+	rdna4dcn::vrrRefreshCapabilities(this, fVrr, edidCopy, edidLen, dpcd, &activeTiming,
+	                                 out.isDp, /*publishAgdc=*/false);
+	IOFree(edidCopy, kVrrEdidBytes);
+
+	const bool wantArm =
+	    rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
+	    fVrr.caps.supported;
+	if (wantArm) {
+		// Strict FAMS2 <-> VRR mutual exclusion: disarm FAMS2 (and pin UCLK) strictly
+		// BEFORE acquiring the display lease and arming VRR on any pipe.
+		if (garnet_primary_fb_disarm_fams2_for_vrr(owner) && rdna4dcn::bind(owner) == 0u) {
+			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+			if (txn.ok) {
+				SecAudioHwCookie cookie { owner, out.otg };
+				const rdna4modeset::Hw vrrHw = make_sec_vrr_hw(&cookie);
+				if (out.isDp && out.auxValid) {
+					const uint8_t auxIdx = static_cast<uint8_t>(out.aux);
+					rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+					if (auxTxn.held()) {
+						rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+						(void)rdna4dcn::vrrApply(this, fVrr, vrrHw, out, activeTiming,
+						                         /*publishAgdc=*/false);
+						rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+					}
+				} else {
+					(void)rdna4dcn::vrrApply(this, fVrr, vrrHw, out, activeTiming,
+					                         /*publishAgdc=*/false);
+				}
+			}
+		}
+	} else if (fVrr.active) {
+		const uint32_t nomVTotal = activeTiming.height + activeTiming.vBlank;
+		if (rdna4dcn::bind(owner) == 0u) {
+			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+			if (txn.ok) {
+				SecAudioHwCookie cookie { owner, out.otg };
+				const rdna4modeset::Hw vrrHw = make_sec_vrr_hw(&cookie);
+				rdna4dcn::vrrTeardown(this, fVrr, vrrHw, out, nomVTotal, "vrr-standby",
+				                      /*publishAgdc=*/false);
+			} else {
+				rdna4modeset::Hw noHw {};
+				rdna4aux::ActiveOutput noOut {};
+				rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, "vrr-standby",
+				                      /*publishAgdc=*/false);
+			}
+		} else {
+			rdna4modeset::Hw noHw {};
+			rdna4aux::ActiveOutput noOut {};
+			rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, "vrr-standby",
+			                      /*publishAgdc=*/false);
+		}
+		notifyVrrInactive = !rdna4dcn::vrrAnyPipeActive();
+	}
+	if (fb) {
+		rdna4dcn::vrrPublishProperties(fb, fVrr, /*publishAgdc=*/false);
+	}
+	liveActive = fVrr.active;
+	liveCaps = fVrr.caps;
+	IOLockUnlock(fVrrLock);
+
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr)) {
+		fVrrActiveSnap = liveActive;
+		fVrrCapsSnap = liveCaps;
+	}
+	IOLockUnlock(gNubLock);
+
+	if (notifyVrrInactive) {
+		garnet_primary_fb_notify_vrr_inactive(owner);
+	}
+	if (fb) fb->release();
+	owner->release();
+}
+
+void GarnetDisplayNub::teardownSecondaryVrr(const char *reason, bool touchHw) {
+	if (!gNubLock || !fVrrLock) return;
+
+	GarnetDriver *owner = nullptr;
+	GarnetDriver *notifyOwner = nullptr;
+	IOService *fb = nullptr;
+	rdna4aux::ActiveOutput out {};
+	uint32_t nomVTotal = 0u;
+
+	IOLockLock(gNubLock);
+	out = buildActiveOutputLocked();
+	nomVTotal = fVTotal;
+	if (fOwner) {
+		notifyOwner = fOwner;
+		notifyOwner->retain();
+		if (touchHw && !garnet_primary_fb_transitions_blocked()) {
+			owner = fOwner;
+			owner->retain();
+		}
+	}
+	if (fFb) {
+		fb = fFb;
+		fb->retain();
+	}
+	IOLockUnlock(gNubLock);
+
+	bool wasActive = false;
+	IOLockLock(fVrrLock);
+	wasActive = fVrr.active;
+	if (touchHw && owner && fVrr.active && out.found && rdna4dcn::bind(owner) == 0u) {
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+		if (txn.ok) {
+			SecAudioHwCookie cookie { owner, out.otg };
+			const rdna4modeset::Hw vrrHw = make_sec_vrr_hw(&cookie);
+			rdna4dcn::vrrTeardown(this, fVrr, vrrHw, out, nomVTotal, reason, /*publishAgdc=*/false);
+		} else {
+			rdna4modeset::Hw noHw {};
+			rdna4aux::ActiveOutput noOut {};
+			rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, reason, /*publishAgdc=*/false);
+		}
+	} else {
+		rdna4modeset::Hw noHw {};
+		rdna4aux::ActiveOutput noOut {};
+		rdna4dcn::vrrTeardown(this, fVrr, noHw, noOut, nomVTotal, reason, /*publishAgdc=*/false);
+	}
+	if (fb) {
+		rdna4dcn::vrrPublishProperties(fb, fVrr, /*publishAgdc=*/false);
+	}
+	IOLockUnlock(fVrrLock);
+
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr)) {
+		fVrrActiveSnap = false;
+	}
+	IOLockUnlock(gNubLock);
+
+	if (wasActive && notifyOwner && !rdna4dcn::vrrAnyPipeActive() &&
+	    !garnet_primary_fb_transitions_blocked()) {
+		garnet_primary_fb_notify_vrr_inactive(notifyOwner);
+	}
+	if (fb) fb->release();
+	if (owner) owner->release();
+	if (notifyOwner) notifyOwner->release();
+}
+
 IOReturn GarnetDisplayNub::handleDdcRequest(const GarnetDispDdcReq *req) {
 	if (!req || req->abi != GARNET_DISP_DDC_ABI || !gNubLock) return kIOReturnBadArgument;
 
@@ -2168,6 +2659,7 @@ IOReturn GarnetDisplayNub::handleDdcRequest(const GarnetDispDdcReq *req) {
 		IOService *fb = static_cast<IOService *>(req->obj);
 		if (!fb) return kIOReturnBadArgument;
 		IOService *oldFb = nullptr;
+		uint32_t curTransform = 0u;
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, nullptr) ||
 		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
@@ -2179,10 +2671,13 @@ IOReturn GarnetDisplayNub::handleDdcRequest(const GarnetDispDdcReq *req) {
 			fFb = fb;
 			fFb->retain();
 		}
+		curTransform = fTransform;
 		IOLockUnlock(gNubLock);
 		if (oldFb) oldFb->release();
 		syncDdcAfterOnline(fb, /*forceAttach=*/false);
 		mirrorAudioPropertiesToFb(fb);
+		mirrorVrrPropertiesToFb(fb);
+		publishTransformProperties(fb, curTransform);
 		return kIOReturnSuccess;
 	}
 
@@ -2366,6 +2861,10 @@ void GarnetDisplayNub::free(void) {
 		IOLockFree(fAudioLock);
 		fAudioLock = nullptr;
 	}
+	if (fVrrLock) {
+		IOLockFree(fVrrLock);
+		fVrrLock = nullptr;
+	}
 	if (fModes) {
 		IOFree(fModes, sizeof(rdna4fbprimary::ModeTable));
 		fModes = nullptr;
@@ -2444,6 +2943,7 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 	if (!powerOn) {
 		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, true);
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, true);
+		self->teardownSecondaryVrr("dpms-off", /*touchHw=*/true);
 		self->teardownSecondaryAudio("dpms-off", /*touchHw=*/true);
 	}
 	const bool ok = rdna4dcn::setSecondaryPlanePower(owner, idx, powerOn);
@@ -2451,6 +2951,7 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, false);
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, false);
 		self->syncSecondaryAudio();
+		self->syncSecondaryVrr();
 	}
 	self->release();
 	owner->release();
@@ -2487,8 +2988,14 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 	ensure_vbl_lookup_lock();
 	nub->fVblLock = IOLockAlloc();
 	nub->fAudioLock = IOLockAlloc();
+	nub->fVrrLock = IOLockAlloc();
 	nub->fAudio.gateEnabled = audio_boot_arg_enabled();
-	if (!nub->fVblLock || !nub->fAudioLock) {
+	nub->fVrrGateSnap = vrr_boot_arg_enabled();
+	nub->fVrrForceArmSnap = vrr_boot_arg_force_arm();
+	nub->fVrr.gateEnabled = nub->fVrrGateSnap;
+	nub->fVrr.forceArm = nub->fVrrForceArmSnap;
+	nub->fRotateAllowed = rotate_boot_arg_enabled();
+	if (!nub->fVblLock || !nub->fAudioLock || !nub->fVrrLock) {
 		nub->release();
 		return false;
 	}
@@ -2634,6 +3141,8 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	nub->updateVblOnlineState(true, snap.otg, vbl_period_us_from_timing(snap.pixHz, hTotal, vTotal));
 	nub->syncDdcAfterOnline(nullptr, /*forceAttach=*/false);
 	nub->syncSecondaryAudio();
+	nub->syncSecondaryVrr();
+	nub->publishTransformProperties(nullptr, 0u);
 	nub->dispatchConnectChange();
 	nub->release();
 	return true;
@@ -2647,8 +3156,9 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	if (audioNub) audioNub->retain();
 	IOLockUnlock(gNubLock);
 	if (audioNub) {
-		audioNub->teardownSecondaryAudio(notifyOs ? "hpd-unplug" : "s3-sleep",
-		                                 /*touchHw=*/!garnet_primary_fb_transitions_blocked());
+		const bool touch = !garnet_primary_fb_transitions_blocked();
+		audioNub->teardownSecondaryVrr(notifyOs ? "hpd-unplug" : "s3-sleep", /*touchHw=*/touch);
+		audioNub->teardownSecondaryAudio(notifyOs ? "hpd-unplug" : "s3-sleep", /*touchHw=*/touch);
 		audioNub->release();
 	}
 
@@ -2663,6 +3173,13 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		wasDdc = nub->fDdcAttached;
 		nub->fSnapValid = false;
 		nub->fFullEdidLen = 0u;
+		nub->fTransform = 0u;
+		nub->fVrrModeEnabled = false;
+		nub->fVrrActiveSnap = false;
+		nub->fHdrMetaValid = false;
+		nub->fHdrRequested = false;
+		nub->fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+		nub->fHdrRefWhiteNits = 203u;
 		++nub->fGeneration;
 		nub->setProperty("Garnet,Online", kOSBooleanFalse);
 		nub->removeProperty("Garnet,DisplayOTG");
@@ -2723,6 +3240,7 @@ void GarnetDisplayNub::quiesceAllForShutdown() {
 		}
 		if (nubs[i]) {
 			nubs[i]->teardownVbl(/*destroyWorkLoop=*/true);
+			nubs[i]->teardownSecondaryVrr("s5-shutdown", /*touchHw=*/false);
 			nubs[i]->teardownSecondaryAudio("s5-shutdown", /*touchHw=*/false);
 			nubs[i]->release();
 		}
@@ -2769,6 +3287,7 @@ void GarnetDisplayNub::withdraw(uint32_t index) {
 			garnet_ddc_detach_display(index);
 		}
 	}
+	nub->teardownSecondaryVrr("stop", /*touchHw=*/!blocked);
 	nub->teardownSecondaryAudio("stop", /*touchHw=*/!blocked);
 	rdna4dcn::audioCancelPropertyNotify(nub);
 	// Never call terminate(kIOServiceSynchronous) or PMstop() here: synchronous

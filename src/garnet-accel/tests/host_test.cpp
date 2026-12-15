@@ -856,6 +856,40 @@ void test_ioreport_statistics() {
           sizeof(GarnetDispDdcReq) == 24u);
 }
 
+void test_secondary_vrr_rotation_and_hdrm_parity() {
+    using namespace garnetaccel;
+    // 1. Secondary 'hdrm' / Garnet,HdrMetaV1 payload classification parity with primary FB.
+    check("hdrm 64-byte OSData classifies as Apply",
+          classify_hdr_meta_payload(true, 64u, false) == HdrMetaPayloadAction::Apply);
+    check("hdrm 0-byte OSData classifies as Clear",
+          classify_hdr_meta_payload(true, 0u, false) == HdrMetaPayloadAction::Clear);
+    check("hdrm OSBoolean false classifies as Clear",
+          classify_hdr_meta_payload(false, 0u, true) == HdrMetaPayloadAction::Clear);
+    check("hdrm 63-byte OSData classifies as Invalid",
+          classify_hdr_meta_payload(true, 63u, false) == HdrMetaPayloadAction::Invalid);
+    check("hdrm 65-byte OSData classifies as Invalid",
+          classify_hdr_meta_payload(true, 65u, false) == HdrMetaPayloadAction::Invalid);
+    check("hdrm non-data non-false classifies as Invalid",
+          classify_hdr_meta_payload(false, 0u, false) == HdrMetaPayloadAction::Invalid);
+
+    // 2. 4-way rotation flag validation on secondary FB.
+    check("secondary fb_rotate_flags_valid accepts 0/90/180/270",
+          fb_rotate_flags_valid(0x00u) && fb_rotate_flags_valid(0x30u) &&
+          fb_rotate_flags_valid(0x60u) && fb_rotate_flags_valid(0x50u));
+    check("secondary fb_rotate_flags_valid rejects malformed masks",
+          !fb_rotate_flags_valid(0x10u) && !fb_rotate_flags_valid(0x20u) &&
+          !fb_rotate_flags_valid(0x40u) && !fb_rotate_flags_valid(0x70u) &&
+          !fb_rotate_flags_valid(0x80u));
+
+    // 3. Attribute forwarding filter to GarnetDisplayNub.
+    check("fb_attr_forwards_to_nub matches 'vrr?', 'trfm', 'hdrm' only",
+          fb_attr_forwards_to_nub(kFbAttrVrr) &&
+          fb_attr_forwards_to_nub(kFbAttrTransform) &&
+          fb_attr_forwards_to_nub(kFbAttrHdrMeta) &&
+          !fb_attr_forwards_to_nub(kFbAttrHWCursor) &&
+          !fb_attr_forwards_to_nub(kFbAttrPower));
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +900,7 @@ int main() {
     test_display_ops_and_framebuffer_policy();
     test_metadata_and_header_parity();
     test_ioreport_statistics();
+    test_secondary_vrr_rotation_and_hdrm_parity();
 
     printf("host_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
