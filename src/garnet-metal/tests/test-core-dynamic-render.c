@@ -801,6 +801,88 @@ static void test_mid_pass_dynamic_to_fetch_continuation_and_draw_guard(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_split_safe_memoryless_color_and_stencil_roundtrip(void) {
+    assert(gm_dr_split_safe_store_action(GM_MTL_STORE_DONT_CARE, false) == GM_MTL_STORE_STORE);
+    assert(gm_dr_split_safe_store_action(GM_MTL_STORE_DONT_CARE, true) == GM_MTL_STORE_STORE);
+    assert(gm_dr_split_safe_store_action(GM_MTL_STORE_MS_RESOLVE, true) == GM_MTL_STORE_STORE_AND_MS_RESOLVE);
+    assert(gm_dr_split_safe_store_action(GM_MTL_STORE_MS_RESOLVE, false) == GM_MTL_STORE_MS_RESOLVE);
+    assert(gm_dr_split_safe_store_action(GM_MTL_STORE_STORE, false) == GM_MTL_STORE_STORE);
+
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* Simulate a RenderBox-style MRT pass with memoryless RG16F coverage color[1] +
+     * memoryless S8_UINT stencil (both originally MTLStoreActionDontCare). Upgrading
+     * store actions via gm_dr_split_safe_store_action and keeping .memoryless = false
+     * ensures mid-pass splits round-trip via STORE -> LOAD with zero DONT_CARE pruning. */
+    gm_dr_pass_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.render_area = (VkRect2D){ { 0, 0 }, { 744u, 256u } };
+    desc.layer_count = 1u;
+    desc.color_count = 2u;
+
+    desc.color[0].view = (VkImageView)(uintptr_t)0xB101u;
+    desc.color[0].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    desc.color[0].sample_count = 1u;
+    desc.color[0].load_action = GM_MTL_LOAD_CLEAR;
+    desc.color[0].store_action = gm_dr_split_safe_store_action(GM_MTL_STORE_STORE, false);
+    desc.color[0].memoryless = false;
+
+    desc.color[1].view = (VkImageView)(uintptr_t)0xB102u;
+    desc.color[1].format = VK_FORMAT_R16G16_SFLOAT;
+    desc.color[1].sample_count = 1u;
+    desc.color[1].load_action = GM_MTL_LOAD_CLEAR;
+    desc.color[1].store_action = gm_dr_split_safe_store_action(GM_MTL_STORE_DONT_CARE, false);
+    desc.color[1].memoryless = false;
+
+    desc.depth.view = (VkImageView)(uintptr_t)0xB103u;
+    desc.depth.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    desc.depth.sample_count = 1u;
+    desc.depth.load_action = GM_MTL_LOAD_CLEAR;
+    desc.depth.store_action = gm_dr_split_safe_store_action(GM_MTL_STORE_DONT_CARE, false);
+    desc.depth.memoryless = false;
+
+    desc.stencil.view = (VkImageView)(uintptr_t)0xB103u;
+    desc.stencil.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    desc.stencil.sample_count = 1u;
+    desc.stencil.load_action = GM_MTL_LOAD_CLEAR;
+    desc.stencil.store_action = gm_dr_split_safe_store_action(GM_MTL_STORE_DONT_CARE, false);
+    desc.stencil.memoryless = false;
+
+    gm_dr_built_pass_t built;
+    assert(gm_dr_build_rendering_info(&dev, &desc, &built));
+    assert(built.color_atts[0].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.color_atts[1].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.has_depth && built.depth_att.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.has_stencil && built.stencil_att.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.pruned_load_count == 0u && built.pruned_store_count == 0u);
+
+    /* Mid-pass continuation switches all attachments to LOAD_OP_LOAD; none may revert to DONT_CARE. */
+    desc.color[0].load_action = GM_MTL_LOAD_LOAD;
+    desc.color[1].load_action = GM_MTL_LOAD_LOAD;
+    desc.depth.load_action = GM_MTL_LOAD_LOAD;
+    desc.stencil.load_action = GM_MTL_LOAD_LOAD;
+    assert(gm_dr_build_rendering_info(&dev, &desc, &built));
+    assert(built.color_atts[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(built.color_atts[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(built.depth_att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(built.stencil_att.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(built.color_atts[1].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.depth_att.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.stencil_att.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(built.pruned_load_count == 0u && built.pruned_store_count == 0u);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
     test_default_on_non_ws_and_ws_isolation();
@@ -811,6 +893,7 @@ int main(void) {
     test_late_resolve_planning();
     test_mid_pass_fetch_switch_ends_dynamic_rendering_first();
     test_mid_pass_dynamic_to_fetch_continuation_and_draw_guard();
+    test_split_safe_memoryless_color_and_stencil_roundtrip();
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_STORE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_DONT_CARE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 0u, 128u, 128u, 128u, 128u));
