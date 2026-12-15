@@ -666,6 +666,16 @@ struct MockEnv {
         return true;
     }
 
+    bool sampleFrameOk = false;
+    uint32_t otgFrameCount[4] { 1u, 1u, 1u, 1u };
+    uint32_t flipWaiterNotifies = 0u;
+    bool sample_otg_frame_count(uint32_t otg, uint32_t *outFrameCount) {
+        if (!sampleFrameOk || otg >= 4u || !outFrameCount) return false;
+        *outFrameCount = otgFrameCount[otg];
+        return true;
+    }
+    void notify_flip_waiters() { ++flipWaiterNotifies; }
+
     void set_disp_flip_owned(bool owned) { dispFlipOwned = owned; }
 
     bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
@@ -2987,6 +2997,162 @@ void test_gfx12_inline_dcc_vmid15_flip_and_retirement(Suite &s) {
     }
 }
 
+void test_vram_flip_pending_txn_samebo_and_scanout_retire_query(Suite &s) {
+    // 1. Pipelined transactions never clobber an unlatched pendingTxn, and
+    //    isTransactionComplete(oldTxn) never returns 1 while HUBP EARLIEST_INUSE
+    //    is still scanning oldTxn's displaced frontbuffer (primary + secondary).
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        env.sampleFrameOk = true;
+        env.otgFrameCount[0] = 10u;
+        env.otgFrameCount[1] = 100u;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk && env.pipeMap.count == 2u,
+                "pipelined/scanout-retire test adopts & arms cleanly");
+
+        constexpr uint64_t kBo1Tok = 0xE101ull;
+        constexpr uint64_t kBo2Tok = 0xE102ull;
+        constexpr uint64_t kBo3Tok = 0xE103ull;
+        constexpr uint64_t kBo1Mc  = 0x0000010910000000ull;
+        constexpr uint64_t kBo2Mc  = 0x0000010920000000ull;
+        constexpr uint64_t kBo3Mc  = 0x0000010930000000ull;
+        constexpr uint64_t kTxn3   = 0xffffff8000105600ull;
+        env.mem.alloc(kTxn3, kTxnSize);
+        env.mem.wr<uint64_t>(kTxn3 + kTxnPlanes, env.planesAddr);
+        env.mem.wr<uint64_t>(kTxn3 + kTxnDirty, kDirtyPlane0);
+        env.mem.wr<uint32_t>(kTxn3 + kTxnStatus, 0u);
+        env.classNames[kTxn3] = kTxnClass;
+
+        uint64_t ret = 0ull;
+        uint64_t sub1[1] = { env.txnAddr };
+        uint64_t arg1[1] = { env.txnAddr };
+        uint64_t arg2[1] = { env.txn2Addr };
+        uint64_t arg3[1] = { kTxn3 };
+
+        // Pure-VRAM resource (kResSysMem == 0) still calls note_display_source in submit_prepare!
+        env.mem.wr<uint64_t>(env.resAddr + kResSysMem, 0ull);
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.submittedSurface = 0ull;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, sub1, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.submittedSurface == env.surfAddr,
+                "pure-VRAM submit_prepare records note_display_source even when kResSysMem == 0");
+
+        // Flip secondary Display 1 (pipe2Addr, hubp=1, otg=1) to BO1 and latch it.
+        env.hwFlipLatched[1] = true;
+        env.hwEarliestMc[1]  = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                ret == 1ull,
+                "secondary Display 1 flips and latches BO1");
+
+        // Stationary active BO1 reports kScanoutBoStationaryActive (never deadlock-wait!).
+        ScanoutBoQuery qAct = pipe_flip_bo_scanout_state(env.flipTable, kBo1Tok);
+        s.check(qAct.state == kScanoutBoStationaryActive && qAct.hubp == 1u && qAct.dispIdx == 1u &&
+                qAct.boMc == kBo1Mc,
+                "stationary active secondary BO reports kScanoutBoStationaryActive");
+        s.check(pipe_flip_bo_scanout_state(env.flipTable, 0xDEADull).state == kScanoutBoIdle,
+                "untracked BO reports kScanoutBoIdle");
+
+        // Queue BO2 (txn2) and then BO3 (txn3) BEFORE VUPDATE while EARLIEST_INUSE stays on BO1!
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo2Tok, kBo2Mc, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        env.hwFlipLatched[1] = false;
+        env.hwEarliestMc[1]  = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped,
+                "secondary Display 1 queues BO2 while HUBP1 still scans BO1");
+
+        // Displaced BO1 is now kScanoutBoRetiring on secondary HUBP1!
+        ScanoutBoQuery qRet = pipe_flip_bo_scanout_state(env.flipTable, kBo1Tok);
+        s.check(qRet.state == kScanoutBoRetiring && qRet.hubp == 1u && qRet.otg == 1u &&
+                qRet.dispIdx == 1u && qRet.boMc == kBo1Mc && qRet.expectedMc == kBo2Mc,
+                "displaced secondary BO1 reports kScanoutBoRetiring with exact HUBP/OTG/MC");
+        s.check(!scanout_bo_hw_off_surface(true, kBo1Mc, kBo1Mc) &&
+                !scanout_bo_hw_off_surface(false, kBo1Mc, kBo2Mc) &&
+                !scanout_bo_hw_off_surface(true, kBo1Mc, 0ull) &&
+                scanout_bo_hw_off_surface(true, kBo1Mc, kBo2Mc),
+                "scanout_bo_hw_off_surface requires pollOk && earliestMc != 0 && earliestMc != boMc");
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo3Tok, kBo3Mc, 256ull * 8ull, 256u, 64u, 8u, true, 3ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped,
+                "secondary Display 1 pipelines BO3 before BO2 latches");
+
+        // Neither txn2 nor txn3 may complete while HUBP1 EARLIEST_INUSE is still BO1!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                ret == 0ull,
+                "pipelined txn2 stays incomplete (0) while EARLIEST_INUSE is still displaced BO1");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+                ret == 0ull,
+                "pipelined txn3 stays incomplete (0) while EARLIEST_INUSE is still BO1");
+
+        // Once HUBP1 advances to BO2 (mid-pipeline), txn2 completes (BO1 retires) while txn3 stays pending!
+        env.hwEarliestMc[1] = kBo2Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo1Tok] == 0 && env.boRefs[kBo2Tok] == 1,
+                "txn2 completes and retires BO1 once HUBP1 advances from BO1 to BO2");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+                ret == 0ull && env.boRefs[kBo2Tok] == 1,
+                "txn3 stays incomplete (0) while HUBP1 is still on txn3's displaced BO2");
+
+        // Once HUBP1 latches BO3, txn3 completes and BO2 retires cleanly.
+        env.hwFlipLatched[1] = true;
+        env.hwEarliestMc[1]  = kBo3Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo2Tok] == 0 && env.boRefs[kBo3Tok] == 1,
+                "txn3 completes and retires BO2 once HUBP1 latches BO3");
+
+        // 2. sameBo flip (BO3 -> BO3) must wait for OTG frame count advance even if hwLatched is true!
+        env.hwFlipLatched[1] = true;
+        env.hwEarliestMc[1]  = kBo3Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.flipTable.vramSameBo == 1ull,
+                "sameBo flip on secondary Display 1 committed");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                ret == 0ull,
+                "sameBo isTransactionComplete returns 0 before OTG frame count advances");
+        env.otgFrameCount[1] += 1u;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                ret == 1ull,
+                "sameBo isTransactionComplete returns 1 after OTG frame count advances");
+
+        // 3. kPfVramHeldBusy paces completion across one OTG VBL edge when frame counter is available.
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 4ull, false, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramHeldBusy && env.boRefs[kBo3Tok] == 1,
+                "kPfVramHeldBusy retains active BO3 when BO1 producer is busy");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                ret == 0ull && env.boRefs[kBo3Tok] == 1,
+                "kPfVramHeldBusy txn waits for next OTG VBL frame advance instead of spinning same-frame");
+        env.otgFrameCount[1] += 1u;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo3Tok] == 1,
+                "kPfVramHeldBusy txn completes after OTG frame advance while BO3 remains pinned");
+
+        // 4. Deadlock-freedom: if BO3 is in retiring[] AND re-flipped back to activeBo,
+        //    pipe_flip_bo_scanout_state returns kScanoutBoStationaryActive (not Retiring!).
+        PipeFlipTable ft {};
+        ft.s[0].vramActive = true;
+        ft.s[0].activeBo = kBo3Tok;
+        ft.s[0].activeMc = kBo3Mc;
+        ft.s[0].pendingMc = kBo3Mc;
+        ft.s[0].retiring[0] = RetiringBo{ kBo3Tok, kBo3Mc, 100ull, false };
+        ft.s[0].retireCount = 1u;
+        s.check(pipe_flip_bo_scanout_state(ft, kBo3Tok).state == kScanoutBoStationaryActive,
+                "BO both activeBo and retiring[] reports kScanoutBoStationaryActive (deadlock-free)");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3009,6 +3175,7 @@ int main() {
     test_sw64kb2d_tiled_vram_flip_and_linear_restore(s);
     test_vram_flip_rotation_validation(s);
     test_gfx12_inline_dcc_vmid15_flip_and_retirement(s);
+    test_vram_flip_pending_txn_samebo_and_scanout_retire_query(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

@@ -73,6 +73,7 @@ bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
                          uint64_t targetAddr, uint32_t vmid);
 bool dispReadHubpUnderflow(uint32_t hubp, uint32_t *outSticky, bool clearSticky = false);
 void dispSetVramFlipOwned(bool owned);
+bool dispSampleOtgFrameCount(uint32_t otg, uint32_t *frameCountOut);
 bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut);
 
 // Dynamic 4-BPP <-> 8-BPP, SW_LINEAR <-> SW_64KB_2D, and GFX12 Inline DCC DML 2.1 planner.

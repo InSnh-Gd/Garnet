@@ -43,6 +43,7 @@
 #include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
 #include "garnet_display_vm.h"
+#include "native_disp.h"
 #include "garnet_display_vm_pure.h"
 #include "garnet_ioaccel_offsets_pure.h"
 #include "garnet_ioaccel_res_pure.h"
@@ -3703,15 +3704,16 @@ bool is_prober_valid() {
     return gProber.is_valid();
 }
 
-bool note_display_source(void *res, void *surface, bool primary, void *md) {
-    if (!gResRegLock || !boot_enabled()) return false;
+bool note_display_source(void *res, void *surface, uint32_t dispIdx, void *md) {
+    if (!gResRegLock || !boot_enabled() || dispIdx == PrimarySurfaceSet::kUnknownDisp) return false;
+    const bool primary = (dispIdx == 0u);
     bool sharedBacking = false;
     uint32_t markedBos = 0u;
     {
         ScopedLock lk(gResRegLock);
         if (surface) {
-            gPrimarySurfaces.mark(
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), primary);
+            gPrimarySurfaces.mark_display(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), dispIdx);
         }
         if (gResTable) {
             for (uint32_t i = 0u; i < kResTableCap; ++i) {
@@ -3721,7 +3723,7 @@ bool note_display_source(void *res, void *surface, bool primary, void *md) {
                                        (surface == nullptr || e.surf_ptr == surface || e.surf_ptr == nullptr));
                 const bool matchSurf = (surface != nullptr && e.surf_ptr == surface);
                 if (!matchRes && !matchSurf) continue;
-                e.bo->display_index = primary ? 0u : 1u;
+                e.bo->display_index = dispIdx;
                 e.bo->primary_plane = primary;
                 ++markedBos;
                 if (md != nullptr && e.md_ptr == md) {
@@ -4519,9 +4521,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     const bool hasToken   = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN) != 0u;
     const bool skipPageon = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
                             ((in->flags & RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON) != 0u);
+    const bool forWrite   = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
+                            ((in->flags & RDNA4N_IOACCEL_SYNC_F_FOR_WRITE) != 0u);
     const uint32_t validFlags = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED)
         ? (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
-           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON)
+           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON | RDNA4N_IOACCEL_SYNC_F_FOR_WRITE)
         : (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN);
     if ((hasSyncobj && hasToken) || (in->flags & ~validFlags) != 0u) {
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
@@ -4666,6 +4670,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     PagingSnap sn {};
     bool needPageon = false;
     bool needPublishWait = false;
+    bool isDisplayPlane = false;
     bool permDenied = false;
     {
         ScopedLock lk(gResRegLock);
@@ -4712,6 +4717,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.prod_val      = bo->producer_fence_value;
         sn.prod_gfx      = bo->producer_gfx_seq;
         sn.prod_kcq      = bo->producer_kcq_seq;
+        isDisplayPlane   = bo->primary_plane || (bo->display_index != PrimarySurfaceSet::kUnknownDisp);
 
         const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
         needPublishWait = !skipPageon && bo->vram_valid && (pubInflight > 0u);
@@ -4760,6 +4766,12 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();
+    }
+
+    // Fence GPU writers targeting a display swapchain BO against active HUBP scanout
+    // retirement (primary or secondary head) strictly outside gResRegLock.
+    if (forWrite && isDisplayPlane && sn.bo) {
+        (void)rdna4disp_bo_wait_scanout_retire(sn.bo, 40ull * 1000000ull);
     }
 
     bool deliveredPrimary = false;

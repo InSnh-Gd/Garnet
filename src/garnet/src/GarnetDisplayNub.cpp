@@ -930,6 +930,7 @@ void GarnetDisplayNub::onHardwareVbl(uint32_t otg) {
 		if (target) target->release();
 		__atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
 	}
+	rdna4disp_notify_vbl(otg);
 }
 
 void GarnetDisplayNub::onVblTimer() {
@@ -988,6 +989,7 @@ void GarnetDisplayNub::onVblTimer() {
 		proc(target, ref);
 		if (target) target->release();
 		__atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
+		rdna4disp_notify_vbl(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE));
 	}
 	if (vblTimer) {
 		(void)vblTimer->setTimeoutUS(nextUs);

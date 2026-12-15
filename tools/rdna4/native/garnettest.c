@@ -862,14 +862,22 @@ static int accel_bartest(const char *arg) {
 
 static int accel_pipestat(void) {
     uint64_t out[GARNET_SCALAR_OUT_MAX];
-    uint32_t cnt = 4u;
+    uint32_t cnt = 12u;
     kern_return_t kr = KERN_SUCCESS;
     if (invoke_accel_action(GARNET_ACT_PIPE_STAT, 0ull, out, &cnt, &kr) != 0) {
         fprintf(stderr, "accel pipestat: call failed (0x%x)\n", (unsigned)kr);
         return 1;
     }
-    printf("accel pipestat: display_latched=%s armed=%s\n",
+    printf("accel pipestat: display_latched=%s armed=%s",
            out[0] ? "on" : "off", out[1] ? "yes" : "no");
+    if (cnt >= 12u) {
+        printf(" flips=%" PRIu64 " sameBo=%" PRIu64 " heldBusy=%" PRIu64
+               " txnWaits=%" PRIu64 " txnTo=%" PRIu64 " boRet=%" PRIu64 " boQuar=%" PRIu64
+               " scanWWait=%" PRIu64 " scanWTo=%" PRIu64 " scanWHaz=%" PRIu64,
+               out[2], out[3], out[4], out[5], out[6], out[7], out[8],
+               out[9], out[10], out[11]);
+    }
+    printf("\n");
     return 0;
 }
 

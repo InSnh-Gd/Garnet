@@ -950,6 +950,28 @@ void test_abi_2_2_contracts() {
     static_assert(RDNA4N_CAP_IOACCEL_RES == (1u << 23), "cap bit 23");
     static_assert(GARNET_CAP_IOACCEL_RES == (1ull << 6), "ops cap bit 6");
     static_assert(GARNET_MM_FREE == 3u, "GARNET_MM_FREE == 3");
+    static_assert(RDNA4N_IOACCEL_SYNC_F_FOR_WRITE == (1u << 3), "FOR_WRITE flag bit 3");
+    static_assert((RDNA4N_IOACCEL_SYNC_F_FOR_WRITE &
+                   (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
+                    RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON)) == 0u,
+                  "FOR_WRITE bit must be disjoint from prior SYNC_SEED input flags");
+
+    // Multi-secondary display indices preserve exact dispIdx (not collapsed to 1) while
+    // mapping 0 -> PRIMARY_PLANE and 1..N -> SECONDARY_PLANE.
+    PrimarySurfaceSet pss {};
+    pss.mark_display(0x1000ull, 0u);
+    pss.mark_display(0x2000ull, 1u);
+    pss.mark_display(0x3000ull, 2u);
+    assert(pss.display_index(0x1000ull) == 0u && pss.contains(0x1000ull) && !pss.is_secondary(0x1000ull));
+    assert(pss.display_index(0x2000ull) == 1u && !pss.contains(0x2000ull) && pss.is_secondary(0x2000ull));
+    assert(pss.display_index(0x3000ull) == 2u && !pss.contains(0x3000ull) && pss.is_secondary(0x3000ull));
+    assert(display_plane_sync_flags(true, 0u, RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE);
+    assert(display_plane_sync_flags(false, 2u, RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
+    assert(display_plane_sync_flags(false, PrimarySurfaceSet::kUnknownDisp,
+                                    RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                    RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) == 0u);
 
     // Wire validation for selectors 59 and 60.
     assert(garnet::native_abi::selector_wire_args_ok(

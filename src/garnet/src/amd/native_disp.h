@@ -46,8 +46,24 @@ void     rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk);
 void     rdna4disp_on_unlink(void);
 void     rdna4disp_shutdown(void);
 
-// State queries and pipe refresh helper.
+// State queries, VBL wakeup, scanout-retire wait, and pipe refresh helpers.
 bool     rdna4disp_refresh_pipes(void);
 bool     rdna4disp_pipe_adopted(void);
 bool     rdna4disp_is_armed(void);
 bool     rdna4disp_ws_rearm_pending(void);
+void     rdna4disp_notify_vbl(uint32_t otg);
+bool     rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs);
+
+struct Rdna4DispFlipCounters {
+    uint64_t vramFlips;
+    uint64_t vramSameBo;
+    uint64_t vramHeldBusy;
+    uint64_t txnWaits;
+    uint64_t txnTimeouts;
+    uint64_t boRetired;
+    uint64_t boQuarantined;
+    uint64_t scanoutWriteWaits;
+    uint64_t scanoutWriteTimeouts;
+    uint64_t scanoutWriteHazard;
+};
+void     rdna4disp_flip_counters(Rdna4DispFlipCounters *out);

@@ -341,6 +341,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (id)rdna4TrackFXEncoder:(id)encoder GM_OBJC_DIRECT;
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED;
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED;
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon forWrite:(BOOL)forWrite GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED;
 - (void)rdna4AddInternalCompletedHandler:(void (^)(void))block GM_OBJC_DIRECT;
 - (gm_render_pass_buf_t *)rdna4AcquireRenderPassBuf:(BOOL *)ownedOut GM_OBJC_DIRECT;
 - (void)rdna4ReleaseRenderPassBuf:(gm_render_pass_buf_t *)pb owned:(BOOL)owned GM_OBJC_DIRECT;

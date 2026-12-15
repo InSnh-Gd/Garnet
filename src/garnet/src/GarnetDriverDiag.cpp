@@ -308,6 +308,20 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
         if (outCap < 2u) return kIOReturnBadArgument;
         out[0] = rdna4disp_latched_on() ? 1ull : 0ull;
         out[1] = rdna4disp_is_armed() ? 1ull : 0ull;
+        if (outCap >= 12u) {
+            Rdna4DispFlipCounters fc {};
+            rdna4disp_flip_counters(&fc);
+            out[2]  = fc.vramFlips;
+            out[3]  = fc.vramSameBo;
+            out[4]  = fc.vramHeldBusy;
+            out[5]  = fc.txnWaits;
+            out[6]  = fc.txnTimeouts;
+            out[7]  = fc.boRetired;
+            out[8]  = fc.boQuarantined;
+            out[9]  = fc.scanoutWriteWaits;
+            out[10] = fc.scanoutWriteTimeouts;
+            out[11] = fc.scanoutWriteHazard;
+        }
         return kIOReturnSuccess;
     }
 

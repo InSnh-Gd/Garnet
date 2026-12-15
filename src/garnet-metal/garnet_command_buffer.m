@@ -398,6 +398,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     BOOL _renderScratchInUse;
     BOOL _pendingTailIOSWritebackPublish;
     NSMutableArray<RDNA4Texture *> *_ioAccelSyncedTextures;
+    NSMutableArray<RDNA4Texture *> *_ioAccelWriteSyncedTextures;
     NSMutableArray<RDNA4Texture *> *_ioAccelReadTextures;
     NSMutableArray<RDNA4Texture *> *_ioAccelWrittenTextures;
     BOOL _ioAccelSharedWritesPublished;
@@ -856,11 +857,19 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     gm_cb_track_res_sync(self, obj, YES);
 }
 
-- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root skipPageon:(BOOL)skipPageon GM_OBJC_DIRECT {
+- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root skipPageon:(BOOL)skipPageon forWrite:(BOOL)forWrite GM_OBJC_DIRECT {
     if (!root || !root->_ioAccelSharedVram || !root->_ios) return;
     if (!_ioAccelSyncedTextures) _ioAccelSyncedTextures = [NSMutableArray array];
-    if ([_ioAccelSyncedTextures indexOfObjectIdenticalTo:root] != NSNotFound) return;
-    [_ioAccelSyncedTextures addObject:root];
+    const BOOL alreadySynced = ([_ioAccelSyncedTextures indexOfObjectIdenticalTo:root] != NSNotFound);
+    if (forWrite) {
+        if (!_ioAccelWriteSyncedTextures) _ioAccelWriteSyncedTextures = [NSMutableArray array];
+        if ([_ioAccelWriteSyncedTextures indexOfObjectIdenticalTo:root] != NSNotFound) return;
+        [_ioAccelWriteSyncedTextures addObject:root];
+        if (!alreadySynced) [_ioAccelSyncedTextures addObject:root];
+    } else {
+        if (alreadySynced) return;
+        [_ioAccelSyncedTextures addObject:root];
+    }
     if (gm_ioaccel_should_resync_at_submit(root->_ioAccelSharedVram ? true : false,
                                            root->_ios != NULL,
                                            !skipPageon)) {
@@ -873,7 +882,7 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     uint64_t wval = 0ull;
     BOOL didPageon = NO;
     BOOL externalWrite = NO;
-    (void)rdna4_ioaccel_res_sync_seed_ex(root, skipPageon, &wsem, &wval, &didPageon, &externalWrite);
+    (void)rdna4_ioaccel_res_sync_seed_flags(root, skipPageon, forWrite, &wsem, &wval, &didPageon, &externalWrite);
     if (externalWrite) {
         root->_writtenDirty = YES;
         gm_ioaccel_vram_note_tex_written(root);
@@ -888,8 +897,12 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     }
 }
 
+- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root skipPageon:(BOOL)skipPageon GM_OBJC_DIRECT {
+    [self rdna4SyncIOAccelSharedTexture:root skipPageon:skipPageon forWrite:NO];
+}
+
 - (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root GM_OBJC_DIRECT {
-    [self rdna4SyncIOAccelSharedTexture:root skipPageon:NO];
+    [self rdna4SyncIOAccelSharedTexture:root skipPageon:NO forWrite:NO];
 }
 
 - (BOOL)rdna4PublishIOAccelSharedWritesWithSyncobj:(uint32_t)syncobjHandle
@@ -1077,7 +1090,7 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     return YES;
 }
 
-- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon {
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon forWrite:(BOOL)forWrite {
     if (!tex) return;
     RDNA4Texture *root = tex;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -1089,12 +1102,16 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         [_linearInitTextures addObject:root];
     }
     if (root->_ioAccelSharedVram && root->_ios) {
-        [self rdna4SyncIOAccelSharedTexture:root skipPageon:skipPageon];
+        [self rdna4SyncIOAccelSharedTexture:root skipPageon:skipPageon forWrite:forWrite];
     }
 }
 
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon {
+    [self rdna4TouchLinearTexture:tex skipIoAccelPageon:skipPageon forWrite:NO];
+}
+
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex {
-    [self rdna4TouchLinearTexture:tex skipIoAccelPageon:NO];
+    [self rdna4TouchLinearTexture:tex skipIoAccelPageon:NO forWrite:NO];
 }
 
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage {
@@ -1106,7 +1123,9 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     if ([resource isKindOfClass:RDNA4Buffer.class]) {
         [self rdna4TouchManaged:(RDNA4Buffer *)resource];
     } else if ([resource isKindOfClass:RDNA4Texture.class]) {
-        [self rdna4TouchLinearTexture:(RDNA4Texture *)resource];
+        [self rdna4TouchLinearTexture:(RDNA4Texture *)resource
+                    skipIoAccelPageon:NO
+                             forWrite:((usage & MTLResourceUsageWrite) != 0u) ? YES : NO];
     } else if ([resource isKindOfClass:NSClassFromString(@"RDNA4IntersectionFunctionTable")] ||
                [resource isKindOfClass:NSClassFromString(@"RDNA4VisibleFunctionTable")]) {
         [self rdna4MarkIndirectArgbufOrRT];
@@ -1288,7 +1307,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (!t) return;
     /* Walk _parentTex directly: rootResource returns RDNA4Buffer for buffer-backed views. */
     while (t->_parentTex) t = t->_parentTex;
-    [self rdna4TouchLinearTexture:t skipIoAccelPageon:skipPageon];
+    [self rdna4TouchLinearTexture:t skipIoAccelPageon:skipPageon forWrite:YES];
     const BOOL parentRo = t->_hostReadOnly || (t->_parentBuf && t->_parentBuf->_hostReadOnly);
     if (t->_parentBuf &&
         gm_tex_parent_buf_write_action(true,
@@ -3836,6 +3855,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         gm_cb_complete_fence_updates(_fenceUpdates, NO, (int)VK_ERROR_UNKNOWN);
     }
     [_ioAccelSyncedTextures removeAllObjects];
+    [_ioAccelWriteSyncedTextures removeAllObjects];
     [_ioAccelReadTextures removeAllObjects];
     [_ioAccelWrittenTextures removeAllObjects];
     gm_cb_res_sync_abort(&_resSyncList);

@@ -2931,6 +2931,23 @@ static void test_submit_resync_att_fetch_view_and_memoryless_zero(void) {
     assert(!gm_texture_should_zero_reused(true, false));
     assert(!gm_texture_should_zero_reused(false, true));
     assert(!gm_texture_should_zero_reused(true, true));
+
+    /* 4. Write-intent SYNC_SEED scanout retirement fencing (RDNA4N_IOACCEL_SYNC_F_FOR_WRITE)
+     *    stays wired across garnet_surface.m (with older-kernel retry) and garnet_command_buffer.m. */
+    char *surf_src = read_text_file_alloc("../garnet_surface.m");
+    if (!surf_src) surf_src = read_text_file_alloc("src/garnet-metal/garnet_surface.m");
+    assert(surf_src != NULL);
+    assert(strstr(surf_src, "RDNA4N_IOACCEL_SYNC_F_FOR_WRITE") != NULL);
+    assert(strstr(surf_src, "rdna4_ioaccel_res_sync_seed_flags") != NULL);
+    free(surf_src);
+
+    char *cb_src = read_text_file_alloc("../garnet_command_buffer.m");
+    if (!cb_src) cb_src = read_text_file_alloc("src/garnet-metal/garnet_command_buffer.m");
+    assert(cb_src != NULL);
+    assert(strstr(cb_src, "_ioAccelWriteSyncedTextures") != NULL);
+    assert(strstr(cb_src, "rdna4_ioaccel_res_sync_seed_flags(root, skipPageon, forWrite") != NULL);
+    assert(strstr(cb_src, "skipIoAccelPageon:skipPageon forWrite:YES") != NULL);
+    free(cb_src);
 }
 
 int main(void) {

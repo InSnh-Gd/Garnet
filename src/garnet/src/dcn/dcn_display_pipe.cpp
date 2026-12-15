@@ -565,6 +565,25 @@ void dispSetVramFlipOwned(bool owned) {
 	__atomic_store_n(&gDispVramFlipOwned, owned ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
+bool dispSampleOtgFrameCount(uint32_t otg, uint32_t *frameCountOut) {
+	if (!frameCountOut || otg >= DCN41_NUM_PIPES) return false;
+	*frameCountOut = 0u;
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || gDcn.d.magic != DCN41_DEV_MAGIC) {
+		return false;
+	}
+	bool enabled = false;
+	uint32_t actW = 0u, actH = 0u;
+	if (dcn41_otg_get_active_size(&gDcn.d, otg, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
+		return false;
+	}
+	uint32_t rawFc = 0u;
+	if (dcn41_otg_get_frame_count(&gDcn.d, otg, &rawFc) != DCN41_OK) {
+		return false;
+	}
+	*frameCountOut = rawFc;
+	return true;
+}
+
 bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut) {
 	if (!frameCountOut) return false;
 	*frameCountOut = 0u;
@@ -582,17 +601,7 @@ bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut) {
 		}
 		otg = static_cast<uint32_t>(lit);
 	}
-	bool enabled = false;
-	uint32_t actW = 0u, actH = 0u;
-	if (dcn41_otg_get_active_size(&gDcn.d, otg, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
-		return false;
-	}
-	uint32_t rawFc = 0u;
-	if (dcn41_otg_get_frame_count(&gDcn.d, otg, &rawFc) != DCN41_OK) {
-		return false;
-	}
-	*frameCountOut = rawFc;
-	return true;
+	return dispSampleOtgFrameCount(otg, frameCountOut);
 }
 
 bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
