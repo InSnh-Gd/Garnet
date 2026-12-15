@@ -1022,6 +1022,64 @@ void test_frl_training_state_machine() {
 		       hw.lastPhyAction == 0u,
 		       "persistent all-NACK across entire 200 ms FltUpdatePoll window fails closed with ScdcIoError");
 	}
+
+	// 11. 2 s kMaxFrlTrainBudgetUs expiring inside FltUpdatePoll (before any scdcRead runs
+	//     or mid-window after a single transient NACK) classifies as TrainingFailed, not ScdcIoError.
+	{
+		struct BudgetEdgeCtx {
+			FakeHdmiHw hw {};
+			uint32_t nowCalls { 0u };
+			bool expireBeforeFirstRead { true };
+		};
+		auto runBudgetCase = [](bool expireBeforeFirstRead) {
+			BudgetEdgeCtx ctx {};
+			ctx.expireBeforeFirstRead = expireBeforeFirstRead;
+			ctx.hw.frlScript = { { 0x65u, 0x87u }, { 0x00u, 0x00u } };
+			if (!expireBeforeFirstRead) {
+				ctx.hw.failScdcReadOnStep = 0u;
+				ctx.hw.failScdcReadCount = 1u;
+				ctx.hw.failScdcReadOff = kScdcUpdateFlags0;
+			}
+			HdmiHw iface {};
+			iface.cookie = &ctx;
+			iface.delayUs = [](void *c, uint32_t us) {
+				FakeHdmiHw::delay(&static_cast<BudgetEdgeCtx *>(c)->hw, us);
+			};
+			iface.scdcRead = [](void *c, uint32_t d, uint8_t o, uint8_t *dst, uint32_t l) {
+				return FakeHdmiHw::scdc_rd(&static_cast<BudgetEdgeCtx *>(c)->hw, d, o, dst, l);
+			};
+			iface.scdcWrite = [](void *c, uint32_t d, uint8_t o, const uint8_t *src, uint32_t l) {
+				return FakeHdmiHw::scdc_wr(&static_cast<BudgetEdgeCtx *>(c)->hw, d, o, src, l);
+			};
+			iface.frlPhyOp = [](void *c, uint32_t a, uint8_t r, uint8_t f, const uint8_t ltp[4]) {
+				return FakeHdmiHw::frl_phy(&static_cast<BudgetEdgeCtx *>(c)->hw, a, r, f, ltp);
+			};
+			iface.scdcLastErr = [](void *c, uint32_t *st, uint32_t *arb, uint32_t *sw) {
+				FakeHdmiHw::scdc_last_err(&static_cast<BudgetEdgeCtx *>(c)->hw, st, arb, sw);
+			};
+			iface.nowUs = [](void *c) -> uint64_t {
+				auto *bc = static_cast<BudgetEdgeCtx *>(c);
+				const uint32_t call = bc->nowCalls++;
+				if (call == 0u) return 0ULL; // trainStartUs
+				if (bc->expireBeforeFirstRead) {
+					// Call 1 (outer step check) passes; call 2 (inner FltUpdatePoll check) hits 2 s budget
+					return (call == 1u) ? (kMaxFrlTrainBudgetUs - 1ULL) : kMaxFrlTrainBudgetUs;
+				}
+				// Allow 1 transient NACK (5 ms), then hit 2 s budget on the next inner check
+				return (call <= 2u) ? (kMaxFrlTrainBudgetUs - 5000ULL) : kMaxFrlTrainBudgetUs;
+			};
+			return train_hdmi_frl_link(iface, 2u, FrlRate::R4x6, FrlRate::R4x6);
+		};
+
+		const auto r0 = runBudgetCase(/*expireBeforeFirstRead=*/true);
+		expect(r0.status == FrlTrainStatus::TrainingFailed &&
+		       r0.diag.stage == FrlTrainStage::FltUpdatePoll,
+		       "2 s train budget expiring on first FltUpdatePoll iteration classifies as TrainingFailed");
+		const auto r1 = runBudgetCase(/*expireBeforeFirstRead=*/false);
+		expect(r1.status == FrlTrainStatus::TrainingFailed &&
+		       r1.diag.stage == FrlTrainStage::FltUpdatePoll,
+		       "2 s train budget expiring mid-FltUpdatePoll after single NACK classifies as TrainingFailed");
+	}
 }
 
 void test_runtime_refresh_switching_and_rollback() {
