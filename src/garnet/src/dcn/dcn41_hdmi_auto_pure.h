@@ -741,7 +741,7 @@ inline void insert_descending_fallback_rung(SecondaryFallbackLadder &out,
 
 inline void reset_fallback_ladder(SecondaryFallbackLadder *out) {
 	if (!out) return;
-	memset(out, 0, sizeof(*out));
+	memset(static_cast<void *>(out), 0, sizeof(*out));
 	out->failReason = Reason::NoSafeMode;
 }
 
