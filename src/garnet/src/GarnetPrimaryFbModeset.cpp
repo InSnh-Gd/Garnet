@@ -298,11 +298,190 @@ void query_max_display_clocks(GarnetDriver *drv, uint32_t *maxDispKhz, uint32_t 
 
 using namespace garnet_primary_fb_internal;
 
+bool AMDGarnetPrimaryFramebuffer::disarmFams2BeforeVrrLocked(GarnetDriver *driver) {
+    const uint32_t otg = activeOtg();
+    rdna4vrr::Fams2VrrArbiterState arb {};
+    arb.fams2Armed = fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed;
+    arb.uclkUnpinned = (fUclkFloor == UclkFloor::MayBeLowered);
+    arb.vrrActiveMask = rdna4dcn::vrrActivePipeMask();
+    const rdna4vrr::Fams2VrrDecision dec = rdna4vrr::planVrrArmForPipe(arb, otg);
+    if (!dec.allowVrrArm) return false;
+
+    // Pin UCLK and disarm FAMS2 strictly OUTSIDE any display lease so SmuSeq never nests inside rdna4_display_txn.
+    if (dec.pinUclkFirst) {
+        if (!driver || !pinUclkForModesetLocked(driver)) {
+            RDNA4LOG("primary-fb: VRR arm refused (UCLK pin failed before FAMS2 disarm)");
+            return false;
+        }
+    }
+    if (dec.disarmFams2First) {
+        ++fUclkWatchGeneration;
+        disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::VrrActive, /*pinUclk=*/false);
+        if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.dalsmcArmed) {
+            RDNA4LOG("primary-fb: VRR arm refused (FAMS2 remained armed after disarm)");
+            return false;
+        }
+    }
+    return true;
+}
+
+void AMDGarnetPrimaryFramebuffer::syncVrrOnlyLocked(GarnetDriver *driver,
+                                                    const rdna4edidmodes::DetailedTiming &timing,
+                                                    bool auxAlreadyHeld) {
+    if (!driver || !fActiveOutput.found) return;
+    if (rdna4dcn::bind(driver) != 0u) return;
+
+    const bool wantArm = rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm);
+    if (wantArm && fVrr.caps.supported && !disarmFams2BeforeVrrLocked(driver)) {
+        return;
+    }
+
+    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!txn.ok) return;
+
+    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrr", fMaxDispClkKhz, fMaxDppClkKhz };
+    const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
+
+    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
+    if (rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
+        fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
+        const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+        if (!auxAlreadyHeld) {
+            rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+            if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                garnet_ddc_on_modeset_complete(0u);
+            } else {
+                RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
+            }
+        } else {
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+            (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+        }
+    } else {
+        (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::teardownVrrOnlyLocked(GarnetDriver *driver,
+                                                        const char *reason,
+                                                        bool auxAlreadyHeld) {
+    if (!driver || !fActiveOutput.found || !fVrr.active) return;
+    if (rdna4dcn::bind(driver) != 0u) return;
+
+    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!txn.ok) return;
+
+    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-vrroff", fMaxDispClkKhz, fMaxDppClkKhz };
+    const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
+    rdna4edidmodes::DetailedTiming cur {};
+    const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
+                              ? static_cast<uint32_t>(cur.vTotal())
+                              : 0u;
+    if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+        const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+        if (!auxAlreadyHeld) {
+            rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+            if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+            } else {
+                rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                noAuxOut.auxValid = false;
+                rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, reason);
+            }
+        } else {
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+            rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+        }
+    } else {
+        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+    }
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::applyVrrOsToggleLocked(GarnetDriver *driver,
+                                                             bool enable,
+                                                             bool fromAttr,
+                                                             bool *outNeedUclkWatchdog) {
+    if (outNeedUclkWatchdog) *outNeedUclkWatchdog = false;
+    if (enable && (!fVrr.gateEnabled || !fVrr.caps.valid || !fVrr.caps.supported)) {
+        return kIOReturnUnsupported;
+    }
+
+    if (fromAttr) {
+        fVrrAttrEnabled = enable;
+        if (!enable) fVrrModeEnabled = false;
+    } else {
+        fVrrModeEnabled = enable;
+    }
+    const bool nextOs = fVrrAttrEnabled || fVrrModeEnabled;
+    fVrr.osEnabled = nextOs;
+
+    const bool hwAllowed = driver != nullptr && fActiveOutput.found && !fDpmsBlanked &&
+                           __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+                           __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u &&
+                           !garnet_primary_fb_transitions_blocked();
+    rdna4edidmodes::DetailedTiming curTiming {};
+    const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming);
+
+    if (!hwAllowed) {
+        rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
+                                         haveTiming ? &curTiming : nullptr,
+                                         fActiveOutput.found ? fActiveOutput.isDp : fIsDp);
+        return kIOReturnSuccess;
+    }
+
+    if (rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm)) {
+        if (!disarmFams2BeforeVrrLocked(driver)) {
+            if (fromAttr) fVrrAttrEnabled = false;
+            else fVrrModeEnabled = false;
+            fVrr.osEnabled = fVrrAttrEnabled || fVrrModeEnabled;
+            return kIOReturnNotReady;
+        }
+        if (haveTiming) {
+            syncVrrOnlyLocked(driver, curTiming);
+        }
+        if (outNeedUclkWatchdog) *outNeedUclkWatchdog = true;
+        return kIOReturnSuccess;
+    }
+
+    if (fVrr.active) {
+        teardownVrrOnlyLocked(driver, "os-vrr-off");
+    }
+    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
+                                     haveTiming ? &curTiming : nullptr,
+                                     fActiveOutput.isDp);
+
+    // Re-arm FAMS2 / dynamic UCLK ONLY when VRR is inactive across ALL active pipes.
+    rdna4vrr::Fams2VrrArbiterState arb {};
+    arb.fams2Armed = fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed;
+    arb.uclkUnpinned = (fUclkFloor == UclkFloor::MayBeLowered);
+    arb.vrrActiveMask = rdna4dcn::vrrActivePipeMask();
+    const rdna4vrr::Fams2VrrDecision dec = rdna4vrr::planVrrDisarmForPipe(arb, activeOtg());
+    if (dec.allowFams2Arm && !rdna4dcn::autoSecondaryIsActive()) {
+        optimizeDet0AndUclkLocked(driver);
+    }
+    if (outNeedUclkWatchdog) *outNeedUclkWatchdog = true;
+    return kIOReturnSuccess;
+}
+
 void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
                                                         const rdna4edidmodes::DetailedTiming &timing,
                                                         bool auxAlreadyHeld) {
     if (!driver || !fActiveOutput.found) return;
     if (rdna4dcn::bind(driver) != 0u) return;
+
+    // Enforce strict FAMS2 <-> VRR mutual exclusion strictly BEFORE acquiring any display lease.
+    bool vrrArbOk = true;
+    if (rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
+        fVrr.caps.supported) {
+        vrrArbOk = disarmFams2BeforeVrrLocked(driver);
+    }
 
     bool audioApplied = false;
     {
@@ -314,7 +493,8 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
         const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
         rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
-        if (rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
+        if (vrrArbOk &&
+            rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
             fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
             const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
             if (!auxAlreadyHeld) {
@@ -332,7 +512,7 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
                 (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
                 rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
             }
-        } else {
+        } else if (vrrArbOk) {
             (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
         }
 

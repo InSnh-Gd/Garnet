@@ -1246,11 +1246,16 @@ struct VramFlipIn {
     uint8_t  boSwMode;      // 0 = SW_LINEAR, 3 = SW_64KB_2D
     bool     tiledDmlReady; // DML 2.1 solved & cached SW_64KB_2D RQ/DLG/TTU/DET
     bool     tiledAllowed;  // boot-arg garnet-tiled-scanout enabled (default-ON)
+    uint32_t rotationFlags { 0u }; // kIOScaleRotate0/90/180/270 (0x00/0x30/0x60/0x50)
 };
 
-constexpr uint32_t kVramFlipSwLinear  = 0u;
-constexpr uint32_t kVramFlipSw64k2d   = 3u;
+constexpr uint32_t kVramFlipSwLinear   = 0u;
+constexpr uint32_t kVramFlipSw64k2d    = 3u;
 constexpr uint64_t kVramFlipTiledAlign = 65536ull;
+
+constexpr bool vram_flip_rotation_valid(uint32_t flags) {
+    return flags == 0x00u || flags == 0x30u || flags == 0x60u || flags == 0x50u;
+}
 
 constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     if (!in.enabled) return kVfDisabled;
@@ -1261,6 +1266,7 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     // Async VRAM flips rely on IOFramebuffer kIOFBVBLInterruptType delivery to wake
     // IOAccelDisplayPipe::transaction_wait_gated; fail closed if VBL is not armed.
     if (!in.pipeVblArmed) return kVfNoVbl;
+    if (!vram_flip_rotation_valid(in.rotationFlags)) return kVfGeom;
     if ((in.pipeSwMode != kVramFlipSwLinear && in.pipeSwMode != kVramFlipSw64k2d) || in.pipeDcc) {
         return kVfTiledOrDcc;
     }

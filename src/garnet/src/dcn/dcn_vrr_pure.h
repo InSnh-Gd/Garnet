@@ -30,6 +30,137 @@ inline bool should_arm_hardware(bool gateEnabled, bool osEnabled, bool forceArm)
 	return gateEnabled && (osEnabled || forceArm);
 }
 
+// ---- Strict FAMS2 <-> VRR mutual-exclusion arbitration across all DCN pipes ----
+// Hard invariant: FAMS2 microscheduling and active VRR DRR can NEVER coexist on any pipe.
+//   - Arming VRR on any pipe MUST first pin UCLK (if unpinned) and cleanly disarm FAMS2.
+//   - Re-arming FAMS2 is permitted ONLY when VRR is inactive on ALL pipes (vrrActiveMask == 0).
+struct Fams2VrrArbiterState {
+	bool     fams2Armed    { false };
+	bool     uclkUnpinned  { false };
+	uint32_t vrrActiveMask { 0u }; // bit i = OTG pipe i has active VRR
+};
+
+enum class Fams2VrrAction : uint8_t {
+	NoOp = 0u,
+	AllowDirect,
+	DisarmFams2ThenArmVrr,
+	DenyFams2VrrActive,
+	DisarmVrrKeepFams2Off,
+	DisarmVrrAllowFams2,
+	InvalidPipe,
+};
+
+struct Fams2VrrDecision {
+	Fams2VrrAction action            { Fams2VrrAction::NoOp };
+	bool           pinUclkFirst      { false };
+	bool           disarmFams2First  { false };
+	bool           allowVrrArm       { false };
+	bool           allowFams2Arm     { false };
+	uint32_t       nextVrrMask       { 0u };
+};
+
+constexpr uint32_t kAllOtgPipesMask = (1u << 4u) - 1u;
+
+constexpr bool arbiterInvariantHolds(const Fams2VrrArbiterState &s) {
+	return !(s.fams2Armed && (s.vrrActiveMask != 0u)) &&
+	       ((s.vrrActiveMask & ~kAllOtgPipesMask) == 0u);
+}
+
+constexpr Fams2VrrDecision planVrrArmForPipe(const Fams2VrrArbiterState &s, uint32_t pipe) {
+	if (pipe >= 4u) {
+		return Fams2VrrDecision { Fams2VrrAction::InvalidPipe, false, false, false, false, s.vrrActiveMask };
+	}
+	const uint32_t bit = 1u << pipe;
+	if (s.fams2Armed) {
+		return Fams2VrrDecision {
+			Fams2VrrAction::DisarmFams2ThenArmVrr,
+			s.uclkUnpinned,
+			true,
+			true,
+			false,
+			s.vrrActiveMask | bit,
+		};
+	}
+	if ((s.vrrActiveMask & bit) != 0u) {
+		return Fams2VrrDecision { Fams2VrrAction::NoOp, false, false, true, false, s.vrrActiveMask };
+	}
+	return Fams2VrrDecision {
+		Fams2VrrAction::AllowDirect,
+		s.uclkUnpinned,
+		false,
+		true,
+		false,
+		s.vrrActiveMask | bit,
+	};
+}
+
+constexpr void commitFams2Disarmed(Fams2VrrArbiterState &s) {
+	s.fams2Armed = false;
+	s.uclkUnpinned = false;
+}
+
+constexpr bool commitVrrArmed(Fams2VrrArbiterState &s, uint32_t pipe) {
+	if (pipe >= 4u || s.fams2Armed) return false;
+	s.vrrActiveMask |= (1u << pipe);
+	s.uclkUnpinned = false;
+	return true;
+}
+
+constexpr Fams2VrrDecision planVrrDisarmForPipe(const Fams2VrrArbiterState &s, uint32_t pipe) {
+	if (pipe >= 4u) {
+		return Fams2VrrDecision { Fams2VrrAction::InvalidPipe, false, false, false, false, s.vrrActiveMask };
+	}
+	const uint32_t nextMask = s.vrrActiveMask & ~(1u << pipe);
+	if (nextMask == 0u) {
+		return Fams2VrrDecision {
+			Fams2VrrAction::DisarmVrrAllowFams2,
+			false,
+			false,
+			false,
+			true,
+			0u,
+		};
+	}
+	return Fams2VrrDecision {
+		Fams2VrrAction::DisarmVrrKeepFams2Off,
+		false,
+		false,
+		false,
+		false,
+		nextMask,
+	};
+}
+
+constexpr bool commitVrrDisarmed(Fams2VrrArbiterState &s, uint32_t pipe) {
+	if (pipe >= 4u) return false;
+	s.vrrActiveMask &= ~(1u << pipe);
+	return true;
+}
+
+constexpr Fams2VrrDecision planFams2Arm(const Fams2VrrArbiterState &s) {
+	if (s.vrrActiveMask != 0u) {
+		return Fams2VrrDecision {
+			Fams2VrrAction::DenyFams2VrrActive,
+			false,
+			false,
+			false,
+			false,
+			s.vrrActiveMask,
+		};
+	}
+	return Fams2VrrDecision { Fams2VrrAction::AllowDirect, false, false, false, true, 0u };
+}
+
+constexpr bool commitFams2Armed(Fams2VrrArbiterState &s) {
+	if (s.vrrActiveMask != 0u) return false;
+	s.fams2Armed = true;
+	return true;
+}
+
+constexpr bool fams2PermittedWithVrr(uint32_t vrrActiveMask) {
+	return vrrActiveMask == 0u;
+}
+
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----
 constexpr uint32_t kMaxOtgInstances          = 4u;
 constexpr uint32_t kMaxDigInstances          = 4u;
@@ -326,6 +457,33 @@ inline VrrTimingBounds computeVrrTimingBounds(const rdna4edidmodes::DetailedTimi
 	out.achievedMaxMilliHz = milliHzForVTotal(vTotalMin64);
 	out.lfcEligible = (effMaxHz >= effMinHz * 2u);
 	return out;
+}
+
+// Extra vertical blanking lines available for VRR / Adaptive-Sync extension on a timing.
+inline uint32_t vrrVBlankExtensionLines(const rdna4edidmodes::DetailedTiming &timing,
+                                        const VrrCaps &caps) {
+	const VrrTimingBounds b = computeVrrTimingBounds(timing, caps);
+	if (!b.valid || b.vTotalMax <= b.nominalVTotal) return 0u;
+	return b.vTotalMax - b.nominalVTotal;
+}
+
+// IOGraphics kIOFBVariableRefreshRate ('vrr?') get/set attribute validation.
+// Query succeeds iff gateEnabled && caps.supported; disabling (0) always succeeds for cleanup,
+// while enabling (1) requires gateEnabled && caps.supported.
+inline bool vrrAttributeGet(bool gateEnabled, const VrrCaps &caps,
+                            bool osEnabled, bool active, uint64_t *valOut) {
+	if (!gateEnabled || !caps.valid || !caps.supported) return false;
+	if (valOut) *valOut = (osEnabled || active) ? 1ull : 0ull;
+	return true;
+}
+
+inline bool vrrAttributeSetAllowed(bool gateEnabled, const VrrCaps &caps,
+                                   uint64_t val, bool *nextOsEnabledOut = nullptr) {
+	if (val > 1ull) return false;
+	const bool want = (val != 0ull);
+	if (want && (!gateEnabled || !caps.valid || !caps.supported)) return false;
+	if (nextOsEnabledOut) *nextOsEnabledOut = want;
+	return true;
 }
 
 // Pack 36-byte VESA DP 2.0 Adaptive-Sync SDP rev 2 (VPG slot 5, gated on DPCD 0x2214[0]).

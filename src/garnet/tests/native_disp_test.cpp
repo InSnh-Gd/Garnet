@@ -2782,6 +2782,26 @@ void test_sw64kb2d_tiled_vram_flip_and_linear_restore(Suite &s) {
     }
 }
 
+void test_vram_flip_rotation_validation(Suite &s) {
+    const VramFlipIn base = make_valid_vram_flip_in();
+
+    const uint32_t validRots[] = { 0x00u, 0x30u, 0x60u, 0x50u };
+    for (uint32_t rot : validRots) {
+        VramFlipIn in = base;
+        in.rotationFlags = rot;
+        s.check(vram_flip_rotation_valid(rot) && vram_flip_validate(in) == kVfAdmit,
+                "vram_flip_validate admits valid 0/90/180/270 compositor-rotated physical IOSurface");
+    }
+
+    const uint32_t badRots[] = { 0x10u, 0x20u, 0x40u, 0x70u, 0x80u, 0xf0u };
+    for (uint32_t rot : badRots) {
+        VramFlipIn in = base;
+        in.rotationFlags = rot;
+        s.check(!vram_flip_rotation_valid(rot) && vram_flip_validate(in) == kVfGeom,
+                "vram_flip_validate fails closed with kVfGeom on invalid rotationFlags");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2802,6 +2822,7 @@ int main() {
     test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(s);
     test_dynamic_format_switch_and_fp16_hdr10_vram_flip(s);
     test_sw64kb2d_tiled_vram_flip_and_linear_restore(s);
+    test_vram_flip_rotation_validation(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

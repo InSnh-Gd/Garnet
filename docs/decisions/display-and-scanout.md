@@ -133,7 +133,26 @@ Use the DCN 4.01 split between plane power and DIO clocks. Bring up the DPP root
 
 For scanout, a yielded exclusive lease during a live mode change is not permission to register slots. `scanAcquire` returns busy until the display-transition guard clears; clients retry with fresh plane geometry. This preserves both the lease yield and the HUBP/CNVC agreement check, rather than accepting stale geometry to force a rebind.
 
+---
+
+## OS-Level VRR, FAMS2↔VRR Mutual Exclusion, 4-Way Rotation, and Secondary `'hdrm'` Parity
+
+### Decision & Invariants
+1. **Strict FAMS2↔VRR mutual exclusion across all active DCN pipes**:
+   - DCN 4.01 FAMS2 microscheduling / SubVP and active VRR DRR (`OTG_V_TOTAL_MIN/MAX` frame stretching) MUST NEVER coexist on any pipe (`!(fams2Armed && vrrActiveMask != 0)`).
+   - Before arming VRR on any primary or secondary pipe, the driver MUST first pin UCLK (if unpinned) and cleanly disarm FAMS2 (`DisarmReason::VrrActive`, `"fallback:vrr"`) strictly outside any display lease (`rdna4_display_txn`).
+   - FAMS2 re-arm is permitted ONLY when `vrrAnyPipeActive() == false` (VRR inactive across every OTG pipe).
+   - OS VRR range (`kRangeSupportsVariableRefreshRate = 0x10` in `IODisplayTimingRangeV2.supportedSyncFlags`) and runtime toggle (`kIOFBVariableRefreshRate = 'vrr?'`, `Garnet,VrrEnabled`, and `verticalBlankingExtension`) are advertised on both primary and secondary VRR-capable displays (DP Adaptive-Sync / AMD FreeSync VSDB / HDMI 2.1 HF-VSDB / HF-SCDB) with default-ON capability gate (`garnet-vrr=1`, kill-switch `garnet-vrr=0`, bench force-arm `garnet-vrr=2`).
+2. **4-way display rotation (`0° / 90° / 180° / 270°`) with fail-closed scanout admission**:
+   - Both primary and secondary displays advertise `kIOScaleCanRotate` (`0x20`) in `IODisplayScalerInformation` with symmetric 7680 portrait vertical ceiling on Full-BAR (`garnet-rotate=1` default-ON, `garnet-rotate=0` kill-switch) and handle `kIOFBTransformAttribute` (`'trfm'`) and `IODetailedTimingInformationV2.scalerFlags` (`0x00/0x30/0x60/0x50`) with zero hardcoded resolution assumptions.
+   - Because DCN 4.01 HUBP forbids 90°/270° vertical HW rotation on `SW_LINEAR` surfaces, `WindowServer` composites rotated desktops into physical-orientation `pipeW x pipeH` IOSurfaces (`CompositorTransform`), while any transposed surface without `SW_64KB_2D` + matching rotated DML solve fails closed to `FallbackCompositor`.
+   - Primary HW cursor suspends (`kIOHardwareCursorAttribute = 0`) while `fTransform != 0` so macOS renders a properly rotated software cursor without sideways/inverted cursor sprites; secondary displays already use SW cursor.
+3. **Secondary `'hdrm'` (`kIOFBHDRMetaDataAttribute` / `Garnet,HdrMetaV1`) parity**:
+   - Secondary `GarnetFramebuffer` (both AuxKC and BootKC late-bind, adding `IOFramebuffer::setProperties` slot 96) forwards privileged `Garnet,HdrMetaV1` and scalar `'hdrm'` clear (failing closed on non-zero scalar) over existing `GARNET_DISP_FN_MODES` (`GARNET_DISP_MODE_OP_CONN_SET`, keeping `GarnetDisplayOps.h` / `GarnetMetalOps.h` ABI unchanged and byte-identical) to `GarnetDisplayNub`, which updates secondary DP/HDMI HDR10 signaling, `sharedDisplayGammaController().setHdr10Active(otg, ...)`, and `garnet_ddc_set_hdr_active(dispIdx, ...)` strictly outside `gNubLock`.
+4. **Live Hardware Verification Status**: **`UNTESTED / RELEASE-BLOCKING`** — Linux offline ASan+UBSan unit tests, `tools/emu/rdna4` (16/16), and unsigned MacKernelSDK kext cross-builds (AuxKC + BootKC, 0 compiler warnings, Mach-O Gates A/B/C) pass; live macOS hardware verification (System Settings VRR toggle under FAMS2/SubVP, 0°/90°/180°/270° rotation across multi-display, and secondary HDR10 static metadata signaling) is required before release.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
 - `2026-12-11`: Fixed AGDC `0x711` `RDNA4_AGDC_SCALER_TYPE` pixel format mask (`0x01070007u`, `[minH, minW, maxH, maxW]`) with strict 1:1 `(h, w, h, w)` bounds (after live clean-reboot verified `> (h, w)` triggers `kPfGeom` black screen on HiDPI), added 4x4 ordered Bayer dithering in `garnet_hdr_pq.h` (`mode == 10` for HDR `BGRA8` fallback + float->10-bit quantization), and fixed HDR10 Double-PQ on `'l10r'` by routing `(hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_RAW_COPY`.
+- `2026-12-15`: Added OS-level VRR (`'vrr?'`, `Garnet,VrrEnabled`, TimingRangeV2 VRR bit) with strict multi-pipe FAMS2↔VRR mutual exclusion (`DisarmReason::VrrActive`), 4-way rotation (`0°/90°/180°/270°`, `garnet-rotate=1`) with fail-closed scanout admission and rotated SW cursor fallback, and secondary `'hdrm'` / `Garnet,HdrMetaV1` parity across AuxKC + BootKC (`UNTESTED / RELEASE-BLOCKING` on live macOS hardware).

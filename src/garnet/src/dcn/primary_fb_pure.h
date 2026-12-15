@@ -20,11 +20,92 @@ constexpr uint32_t kBuiltinHdrModeFlag = 0x00010000u;
 // IODisplayScalerInformation limits published when scaled HiDPI is active
 // (default ON when desktop Metal is backed; `garnet-scaler=0` disables):
 // up/down-sampling up to 7680x4320 (covers scale-resolutions-4k through 6720x3780 plus 5K/6K/8K),
-// without StretchOnly (0x1), Inset (0x10), or Rotate (0x20).
+// without StretchOnly (0x1) or Inset (0x10); 4-way Rotate (0x20) is gated by `allowRotate`
+// (default-ON `garnet-rotate=1`; `garnet-rotate=0` disables).
 constexpr uint32_t kScalerMaxHorizontalPixels = 7680u;
 constexpr uint32_t kScalerMaxVerticalPixels   = 4320u;
+constexpr uint32_t kScalerMaxRotatedDimension = 7680u;
 constexpr uint32_t kScalerFeatureUpSample     = 0x00000002u; // kIOScaleCanUpSamplePixels
 constexpr uint32_t kScalerFeatureDownSample   = 0x00000004u; // kIOScaleCanDownSamplePixels
+constexpr uint32_t kScalerFeatureRotate       = 0x00000020u; // kIOScaleCanRotate
+
+// IOGraphics display transform / VRR attribute selectors and 4-way rotation flags.
+constexpr uint32_t kFbAttrTransform = 0x7472666du; // 'trfm' (kIOFBTransformAttribute)
+constexpr uint32_t kFbAttrVrr       = 0x7672723fu; // 'vrr?' (kIOFBVariableRefreshRate)
+constexpr uint32_t kRangeSupportsSeparateSyncs        = 0x00000001u;
+constexpr uint32_t kRangeSupportsVariableRefreshRate  = 0x00000010u;
+
+constexpr uint32_t kRotateFlagsMask = 0x000000f0u; // kIOScaleRotateFlags / kIOFBRotateFlags
+constexpr uint32_t kRotateSwapAxes  = 0x00000010u; // kIOScaleSwapAxes
+constexpr uint32_t kRotateInvertX   = 0x00000020u; // kIOScaleInvertX
+constexpr uint32_t kRotateInvertY   = 0x00000040u; // kIOScaleInvertY
+constexpr uint32_t kRotate0         = 0x00000000u; // 0 deg
+constexpr uint32_t kRotate90        = kRotateSwapAxes | kRotateInvertX; // 0x30 (90 deg)
+constexpr uint32_t kRotate180       = kRotateInvertX  | kRotateInvertY; // 0x60 (180 deg)
+constexpr uint32_t kRotate270       = kRotateSwapAxes | kRotateInvertY; // 0x50 (270 deg)
+
+constexpr bool rotate_boot_arg_enabled(bool present, uint32_t value) {
+	return !present || value != 0u;
+}
+
+constexpr bool rotate_flags_valid(uint32_t flags) {
+	return flags == kRotate0 || flags == kRotate90 ||
+	       flags == kRotate180 || flags == kRotate270;
+}
+
+constexpr bool rotate_swaps_axes(uint32_t flags) {
+	return flags == kRotate90 || flags == kRotate270;
+}
+
+constexpr uint32_t rotate_degrees(uint32_t flags) {
+	switch (flags) {
+	case kRotate90:  return 90u;
+	case kRotate180: return 180u;
+	case kRotate270: return 270u;
+	default:         return 0u;
+	}
+}
+
+// Scanout rotation admission policy for 4-way display rotation (0/90/180/270 deg).
+// DCN 4.01 HUBP forbids 90/270 deg vertical HW rotation on SW_LINEAR surfaces, while macOS
+// WindowServer renders rotated desktops into physical-orientation (pipeW x pipeH) IOSurfaces.
+// Fails closed to software/compositor transform whenever HW rotation is unsupported for the
+// given tiling/format/DML state, with zero hardcoded resolution assumptions.
+enum class RotationScanoutMode : uint8_t {
+	InvalidFlags = 0u,
+	GeometryMismatch,
+	CompositorTransform, // surface already matches physical pipeW x pipeH (0 deg HW scanout)
+	HwRotation,          // 2D tiled + DML rotated solve + supported format
+	FallbackCompositor,  // HW rotation unsupported for tiling/format/DML; fail closed to compositor/SW
+};
+
+constexpr RotationScanoutMode evalRotationScanoutAdmission(uint32_t rotateFlags,
+                                                           uint32_t swizzleMode,
+                                                           bool formatSupported,
+                                                           uint32_t surfW,
+                                                           uint32_t surfH,
+                                                           uint32_t pipeW,
+                                                           uint32_t pipeH,
+                                                           bool dmlRotatedSolved) {
+	if (!rotate_flags_valid(rotateFlags)) return RotationScanoutMode::InvalidFlags;
+	if (surfW == 0u || surfH == 0u || pipeW == 0u || pipeH == 0u) {
+		return RotationScanoutMode::GeometryMismatch;
+	}
+	if (!formatSupported) return RotationScanoutMode::FallbackCompositor;
+	// Standard macOS WindowServer Metal compositor path: compositor already emits a
+	// physical-orientation IOSurface (pipeW x pipeH) for 0/90/180/270 deg rotation.
+	if (surfW == pipeW && surfH == pipeH) {
+		return RotationScanoutMode::CompositorTransform;
+	}
+	// Transposed IOSurface (pipeH x pipeW) requesting vertical HW rotation (90/270 deg):
+	// DCN 4.01 HUBP requires 2D tiled swizzle (SW_64KB_2D = 3) AND a matching rotated DML solve.
+	if (rotate_swaps_axes(rotateFlags) && surfW == pipeH && surfH == pipeW) {
+		if (swizzleMode == 0u) return RotationScanoutMode::FallbackCompositor; // SW_LINEAR forbidden
+		if (swizzleMode == 3u && dmlRotatedSolved) return RotationScanoutMode::HwRotation;
+		return RotationScanoutMode::FallbackCompositor;
+	}
+	return RotationScanoutMode::GeometryMismatch;
+}
 
 // DisplayPipe BAR0 copy row buffer limit (must match rdna4disp::kScratchBytes = 16384).
 constexpr uint32_t kDisplayPipeScratchRowBytes = 16384u;
@@ -39,18 +120,22 @@ struct ScalerInfoSpec {
 
 constexpr ScalerInfoSpec buildScalerInfoSpec(bool fullBar = true,
                                              uint32_t maxSmallBarW = kDisplayPipeMaxScaledWidth,
-                                             uint32_t maxSmallBarH = kScalerMaxVerticalPixels) {
+                                             uint32_t maxSmallBarH = kScalerMaxVerticalPixels,
+                                             bool allowRotate = false) {
 	const uint32_t maxW = fullBar ? kScalerMaxHorizontalPixels
 	                              : ((maxSmallBarW != 0u && maxSmallBarW < kDisplayPipeMaxScaledWidth)
 	                                     ? maxSmallBarW
 	                                     : kDisplayPipeMaxScaledWidth);
-	const uint32_t maxH = fullBar ? kScalerMaxVerticalPixels
+	const uint32_t fullMaxH = allowRotate ? kScalerMaxRotatedDimension : kScalerMaxVerticalPixels;
+	const uint32_t maxH = fullBar ? fullMaxH
 	                              : ((maxSmallBarH != 0u && maxSmallBarH < kScalerMaxVerticalPixels)
 	                                     ? maxSmallBarH
 	                                     : kScalerMaxVerticalPixels);
+	const uint32_t feats = kScalerFeatureUpSample | kScalerFeatureDownSample |
+	                       (allowRotate ? kScalerFeatureRotate : 0u);
 	return ScalerInfoSpec {
 		0u,
-		kScalerFeatureUpSample | kScalerFeatureDownSample,
+		feats,
 		maxW,
 		maxH,
 	};
@@ -125,11 +210,23 @@ struct InstalledMode {
 	uint16_t vBlankMaxShrink;
 
 	bool isHdr10() const { return (color.dynamicRange & 0x0002u) != 0u; }
-	uint32_t nominalWidth() const { return horizontalScaled ? horizontalScaled : timing.width; }
-	uint32_t nominalHeight() const { return verticalScaled ? verticalScaled : timing.height; }
+	uint32_t rotateFlags() const { return scalerFlags & kRotateFlagsMask; }
+	bool isRotated() const { return rotateFlags() != 0u; }
+	bool isSwappedAxes() const { return rotate_swaps_axes(rotateFlags()); }
+	bool isVrr() const { return verticalBlankingExtension != 0u; }
+	uint32_t nominalWidth() const {
+		if (horizontalScaled != 0u) return horizontalScaled;
+		return isSwappedAxes() ? timing.height : timing.width;
+	}
+	uint32_t nominalHeight() const {
+		if (verticalScaled != 0u) return verticalScaled;
+		return isSwappedAxes() ? timing.width : timing.height;
+	}
 	bool isScaled() const {
-		return (horizontalScaled != 0u && horizontalScaled != timing.width) ||
-		       (verticalScaled != 0u && verticalScaled != timing.height);
+		const uint32_t baseW = isSwappedAxes() ? timing.height : timing.width;
+		const uint32_t baseH = isSwappedAxes() ? timing.width : timing.height;
+		return (horizontalScaled != 0u && horizontalScaled != baseW) ||
+		       (verticalScaled != 0u && verticalScaled != baseH);
 	}
 };
 
@@ -737,7 +834,8 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
                                                 uint8_t sinkMaxBpc,
                                                 uint8_t gatedLinkBpcCap,
                                                 uint32_t dscMaxSliceWidthPx,
-                                                bool dscBlockPredEnable) {
+                                                bool dscBlockPredEnable,
+                                                bool vrrSupported = false) {
 	TimingRangeV2Spec s {};
 	const uint64_t minPclk = 25000000ULL;
 	const uint64_t maxPclk = (caps.maxPixelClockHz >= minPclk) ? caps.maxPixelClockHz : minPclk;
@@ -754,7 +852,8 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
 	s.minPixelClock                 = minPclk;
 	s.maxPixelClock                 = maxPclk;
 	s.maxPixelError                 = 0u;
-	s.supportedSyncFlags            = 0x00000001u; // kIORangeSupportsSeparateSyncs (never VRR bit 0x10)
+	s.supportedSyncFlags            = kRangeSupportsSeparateSyncs |
+	                                  (vrrSupported ? kRangeSupportsVariableRefreshRate : 0u);
 	s.supportedSignalLevels         = 0x00000001u; // kIORangeSupportsSignal_0700_0300
 	s.supportedSignalConfigs        = 0u;          // progressive only (no interlaced, no MAT)
 	s.minFrameRate                  = 20u;         // DCN 4.01 GPU floor (allows 24/30Hz CTA & 47.95Hz floor div)
@@ -888,40 +987,58 @@ struct DetailedTimingValidationCaps {
 	bool dscSupported;
 	bool allowScaledModes;
 	bool smallBar;
+	bool allowRotate { false };
+	bool allowVrr { false };
 };
 
 inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
                                             const DetailedTimingValidationCaps &caps,
                                             InstalledMode *out) {
-	// Always reject interlaced, rotated, or inset modes.
+	// Always reject interlaced or inset modes, and unknown scalerFlags bits.
 	if ((in.signalConfig & 0x00000004u) != 0u) return false;
-	if ((in.scalerFlags & 0x000000f0u) != 0u) return false;
 	if (in.horizontalScaledInset != 0u || in.verticalScaledInset != 0u) return false;
+	if ((in.scalerFlags & ~(kRotateFlagsMask | 0x00000001u)) != 0u) return false;
 
-	const bool hasHScale = (in.horizontalScaled != 0u && in.horizontalScaled != in.hActive);
-	const bool hasVScale = (in.verticalScaled != 0u && in.verticalScaled != in.vActive);
+	const uint32_t rotFlags = in.scalerFlags & kRotateFlagsMask;
+	if (rotFlags != 0u) {
+		if (!caps.allowRotate || !rotate_flags_valid(rotFlags)) return false;
+	}
+	const bool swapsAxes = rotate_swaps_axes(rotFlags);
+	const uint32_t baseW = swapsAxes ? in.vActive : in.hActive;
+	const uint32_t baseH = swapsAxes ? in.hActive : in.vActive;
+	const uint32_t maxScaledH = swapsAxes ? kScalerMaxRotatedDimension : kScalerMaxVerticalPixels;
+
+	const bool hasHScale = (in.horizontalScaled != 0u && in.horizontalScaled != baseW);
+	const bool hasVScale = (in.verticalScaled != 0u && in.verticalScaled != baseH);
 	if (hasHScale || hasVScale) {
 		if (!caps.allowScaledModes) return false;
 		if (in.horizontalScaled == 0u || in.verticalScaled == 0u) return false;
-		if (in.horizontalScaled < 320u || in.horizontalScaled > kScalerMaxHorizontalPixels ||
-		    in.verticalScaled < 200u || in.verticalScaled > kScalerMaxVerticalPixels) {
+		if (in.horizontalScaled < 200u || in.horizontalScaled > kScalerMaxHorizontalPixels ||
+		    in.verticalScaled < 200u || in.verticalScaled > maxScaledH) {
 			return false;
 		}
 		if (!scaledBackingAllowedForBar(!caps.smallBar,
 		                                in.horizontalScaled, in.verticalScaled,
-		                                in.hActive, in.vActive,
-		                                caps.consoleWidth, caps.consoleHeight,
+		                                baseW, baseH,
+		                                swapsAxes ? caps.consoleHeight : caps.consoleWidth,
+		                                swapsAxes ? caps.consoleWidth : caps.consoleHeight,
 		                                caps.maxApertureBytes)) {
 			return false;
 		}
-		if ((in.scalerFlags & ~0x00000001u) != 0u) return false;
 	} else {
 		if ((in.horizontalScaled != 0u) != (in.verticalScaled != 0u)) return false;
-		if (in.horizontalScaled != 0u && caps.allowScaledModes) {
-			if ((in.scalerFlags & ~0x00000001u) != 0u) return false;
-		} else if (in.scalerFlags != 0u) {
+		if ((in.scalerFlags & 0x00000001u) != 0u &&
+		    !(in.horizontalScaled != 0u && caps.allowScaledModes)) {
 			return false;
 		}
+	}
+
+	if (in.verticalBlankingExtension != 0u) {
+		if (!caps.allowVrr) return false;
+		const uint64_t extVTotal = static_cast<uint64_t>(in.vActive) +
+		                           static_cast<uint64_t>(in.vBlank) +
+		                           static_cast<uint64_t>(in.verticalBlankingExtension);
+		if (extVTotal > 32768ull) return false; // DCN 4.01 15-bit OTG_V_TOTAL_MAX ceiling
 	}
 
 	if (in.hActive < 320u || in.hActive > rdna4edidmodes::MaxModeWidth ||

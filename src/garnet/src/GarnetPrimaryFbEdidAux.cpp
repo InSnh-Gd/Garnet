@@ -501,6 +501,10 @@ void AMDGarnetPrimaryFramebuffer::decodeEdidCapsLocked() {
         rdna4edidmodes::parseCtaColorCaps(fEdid, fEdidLen, &fCtaCaps);
     }
     (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    const bool dpAdaptive = fDpcdCaps.valid && fDpcdCaps.msaTimingParIgnore;
+    const bool dpAsSdp = dpAdaptive && fDpcdCaps.adaptiveSyncSdpSupported;
+    (void)rdna4vrr::parseEdidVrrCaps(fEdid, fEdidLen, &fVrr.caps, dpAdaptive, dpAsSdp, isDp);
 }
 
 void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
@@ -529,6 +533,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     rdna4_agdc_port_state agdcSnap {};
     bool publishRange = false;
     bool publishScaler = false;
+    bool allowRotate = false;
     bool fullBar = true;
     uint32_t consoleW = 0u;
     uint32_t consoleH = 0u;
@@ -546,6 +551,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
     publishRange = fHdrAdvOn;
     publishScaler = desktopMetalBackedLocked() && fModes.allowScaledModes;
+    allowRotate = publishScaler && fRotateAllowed;
     fullBar = rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
     consoleW = fModes.consoleWidth;
     consoleH = fModes.consoleHeight;
@@ -653,8 +659,9 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         const uint32_t dscSliceW = dpDscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth)
                                             : (hdmiDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u);
         const bool dscBp = dpDscCap ? ((fDpcdCaps.dscBlockPred & 1u) != 0u) : hdmiDscCap;
+        const bool vrrSupported = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
         const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
-            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp);
+            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp, vrrSupported);
 
         tr.version                        = s.version;
         tr.minPixelClock                  = s.minPixelClock;
@@ -753,7 +760,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         IODisplayScalerInformation si {};
         bzero(&si, sizeof(si));
         const rdna4fbprimary::ScalerInfoSpec ss =
-            rdna4fbprimary::buildScalerInfoSpec(fullBar, consoleW, consoleH);
+            rdna4fbprimary::buildScalerInfoSpec(fullBar, consoleW, consoleH, allowRotate);
         si.version             = ss.version;
         si.scalerFeatures      = ss.scalerFeatures;
         si.maxHorizontalPixels = ss.maxHorizontalPixels;

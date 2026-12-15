@@ -2213,6 +2213,160 @@ int main() {
 		}
 	}
 
+	// 17. OS-level VRR range advertisement, 4-way rotation (0/90/180/270), and scanout admission.
+	{
+		// Boot-arg policy: default-ON with explicit =0 kill-switch.
+		expect(rotate_boot_arg_enabled(false, 0u), "garnet-rotate absent defaults ON");
+		expect(rotate_boot_arg_enabled(true, 1u), "garnet-rotate=1 enabled");
+		expect(!rotate_boot_arg_enabled(true, 0u), "garnet-rotate=0 disables rotation");
+
+		// Valid vs invalid 4-way rotation flag masks.
+		expect(rotate_flags_valid(kRotate0) && !rotate_swaps_axes(kRotate0) && rotate_degrees(kRotate0) == 0u,
+		       "0-degree rotation flags valid and unswapped");
+		expect(rotate_flags_valid(kRotate90) && rotate_swaps_axes(kRotate90) && rotate_degrees(kRotate90) == 90u,
+		       "90-degree rotation flags valid and swap axes");
+		expect(rotate_flags_valid(kRotate180) && !rotate_swaps_axes(kRotate180) && rotate_degrees(kRotate180) == 180u,
+		       "180-degree rotation flags valid and unswapped");
+		expect(rotate_flags_valid(kRotate270) && rotate_swaps_axes(kRotate270) && rotate_degrees(kRotate270) == 270u,
+		       "270-degree rotation flags valid and swap axes");
+		const uint32_t badRots[] = { 0x10u, 0x20u, 0x40u, 0x70u, 0x80u, 0xf0u, 0x01u, 0x100u };
+		for (uint32_t bad : badRots) {
+			expect(!rotate_flags_valid(bad), "malformed rotation flag mask rejected");
+		}
+
+		// TimingRangeV2 VRR bit (0x10) gated strictly on vrrSupported.
+		rdna4edidmodes::CtaColorCaps cta {};
+		const TimingRangeCaps trCaps = buildTimingRangeCaps(10u, 10u, cta, 1188000000ull, 0ull, false);
+		rdna4edidmodes::Limits lim {};
+		lim.valid = true; lim.minRefreshMilliHz = 48000u; lim.maxRefreshMilliHz = 144000u;
+		lim.maxPixelClockHz = 1188000000ull;
+		const TimingRangeV2Spec trNoVrr = buildTimingRangeV2Spec(trCaps, lim, false, 10u, 10u, 0u, false, false);
+		const TimingRangeV2Spec trVrr   = buildTimingRangeV2Spec(trCaps, lim, false, 10u, 10u, 0u, false, true);
+		expect((trNoVrr.supportedSyncFlags & kRangeSupportsVariableRefreshRate) == 0u &&
+		       (trNoVrr.supportedSyncFlags & kRangeSupportsSeparateSyncs) != 0u,
+		       "TimingRangeV2 omits VRR sync flag when display lacks VRR");
+		expect((trVrr.supportedSyncFlags & kRangeSupportsVariableRefreshRate) != 0u &&
+		       (trVrr.supportedSyncFlags & kRangeSupportsSeparateSyncs) != 0u,
+		       "TimingRangeV2 advertises kRangeSupportsVariableRefreshRate when VRR is supported");
+
+		// ScalerInfoSpec: allowRotate advertises kScalerFeatureRotate and symmetric 7680 portrait ceiling.
+		const ScalerInfoSpec scNoRot = buildScalerInfoSpec(true, 3840u, 2160u, false);
+		const ScalerInfoSpec scRot   = buildScalerInfoSpec(true, 3840u, 2160u, true);
+		expect((scNoRot.scalerFeatures & kScalerFeatureRotate) == 0u && scNoRot.maxVerticalPixels == 4320u,
+		       "ScalerInfoSpec keeps rotation off when allowRotate=false");
+		expect((scRot.scalerFeatures & kScalerFeatureRotate) != 0u &&
+		       scRot.maxHorizontalPixels == kScalerMaxRotatedDimension &&
+		       scRot.maxVerticalPixels == kScalerMaxRotatedDimension,
+		       "ScalerInfoSpec advertises kScalerFeatureRotate with symmetric 7680 portrait bounds");
+
+		// DetailedTimingCandidate 4-way rotation across diverse arbitrary resolutions (zero hardcoding).
+		struct ResCase { uint32_t w; uint32_t h; uint32_t hz; };
+		const ResCase cases[] = {
+			{ 1920u, 1080u, 60u },
+			{ 3440u, 1440u, 100u },
+			{ 3840u, 2160u, 120u },
+			{ 5120u, 2880u, 60u },
+			{ 7680u, 4320u, 60u },
+		};
+		const uint32_t validRots[] = { kRotate0, kRotate90, kRotate180, kRotate270 };
+		for (const auto &rc : cases) {
+			const auto dt = rdna4edidmodes::makeCvtRb2Timing(rc.w, rc.h, rc.hz);
+			DetailedTimingValidationCaps vcaps {};
+			vcaps.maxPixelClockHz = dt.pixelClockHz + 50000000ull;
+			vcaps.maxApertureBytes = 256ull * 1024ull * 1024ull;
+			vcaps.consoleWidth = rc.w;
+			vcaps.consoleHeight = rc.h;
+			vcaps.consoleRowBytes = rc.w * 4u;
+			vcaps.limits.valid = true;
+			vcaps.limits.minRefreshMilliHz = 48000u;
+			vcaps.limits.maxRefreshMilliHz = 240000u;
+			vcaps.limits.maxPixelClockHz = dt.pixelClockHz + 50000000ull;
+			vcaps.supportedPixelEncoding = trCaps.supportedPixelEncoding;
+			vcaps.supportedBpc = trCaps.supportedBitsPerColorComponent;
+			vcaps.supportedColorimetry = trCaps.supportedColorimetryModes;
+			vcaps.supportedDynamicRange = trCaps.supportedDynamicRangeModes;
+			vcaps.allow30Bit = true;
+			vcaps.allowScaledModes = true;
+			vcaps.allowRotate = true;
+			vcaps.allowVrr = true;
+
+			for (uint32_t rot : validRots) {
+				DetailedTimingCandidate cand {};
+				cand.modeId = 0x80000100u + rot;
+				cand.scalerFlags = rot;
+				cand.horizontalScaled = rotate_swaps_axes(rot) ? rc.h : rc.w;
+				cand.verticalScaled = rotate_swaps_axes(rot) ? rc.w : rc.h;
+				cand.pixelClockHz = dt.pixelClockHz;
+				cand.hActive = dt.width;
+				cand.hBlank = dt.hBlank;
+				cand.hSyncOffset = dt.hSyncOffset;
+				cand.hSyncWidth = dt.hSyncWidth;
+				cand.vActive = dt.height;
+				cand.vBlank = dt.vBlank;
+				cand.vSyncOffset = dt.vSyncOffset;
+				cand.vSyncWidth = dt.vSyncWidth;
+				cand.numLinks = 1u;
+				cand.verticalBlankingExtension = 1200u;
+
+				InstalledMode im {};
+				expect(validateDetailedTimingCandidate(cand, vcaps, &im),
+				       "4-way rotated + VRR timing validates across arbitrary resolutions");
+				expect(im.rotateFlags() == rot && im.isRotated() == (rot != kRotate0) &&
+				       im.isSwappedAxes() == rotate_swaps_axes(rot) && im.isVrr(),
+				       "InstalledMode preserves rotation flags and VRR flag");
+				expect(im.nominalWidth() == (rotate_swaps_axes(rot) ? rc.h : rc.w) &&
+				       im.nominalHeight() == (rotate_swaps_axes(rot) ? rc.w : rc.h),
+				       "InstalledMode reports swapped nominal dimensions for 90/270 portrait modes");
+
+				// Reject rotated mode when allowRotate=false.
+				if (rot != kRotate0) {
+					DetailedTimingValidationCaps noRotCaps = vcaps;
+					noRotCaps.allowRotate = false;
+					expect(!validateDetailedTimingCandidate(cand, noRotCaps, &im),
+					       "rotated candidate rejected when allowRotate=false");
+				}
+				// Reject VRR verticalBlankingExtension when allowVrr=false or exceeding 15-bit OTG ceiling.
+				DetailedTimingValidationCaps noVrrCaps = vcaps;
+				noVrrCaps.allowVrr = false;
+				expect(!validateDetailedTimingCandidate(cand, noVrrCaps, &im),
+				       "verticalBlankingExtension rejected when allowVrr=false");
+				DetailedTimingCandidate badExt = cand;
+				badExt.verticalBlankingExtension = 40000u;
+				expect(!validateDetailedTimingCandidate(badExt, vcaps, &im),
+				       "verticalBlankingExtension exceeding 32768 OTG_V_TOTAL_MAX rejected");
+			}
+		}
+
+		// Scanout admission under rotation: linear vs tiled, compositor-rotated vs transposed.
+		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "0-degree matching geometry uses CompositorTransform (0 deg HW scanout)");
+		expect(evalRotationScanoutAdmission(kRotate90, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "90-degree WindowServer-rotated physical 3840x2160 linear IOSurface admitted cleanly");
+		expect(evalRotationScanoutAdmission(kRotate270, 3u, true, 3840u, 2160u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "270-degree WindowServer-rotated physical 3840x2160 tiled IOSurface admitted cleanly");
+		expect(evalRotationScanoutAdmission(kRotate90, 0u, true, 2160u, 3840u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "linear 90-degree transposed surface fails closed to FallbackCompositor (DCN HUBP forbids linear vertical rotation)");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, true, 2160u, 3840u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "unsolved DML tiled 90-degree transposed surface fails closed to FallbackCompositor");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, true, 2160u, 3840u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::HwRotation,
+		       "DML-solved tiled 90-degree transposed surface admits HwRotation");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, false, 2160u, 3840u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "unsupported pixel format fails closed to FallbackCompositor");
+		expect(evalRotationScanoutAdmission(0x70u, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::InvalidFlags,
+		       "invalid rotation flags rejected by scanout admission");
+		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 1920u, 1080u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::GeometryMismatch,
+		       "mismatched surface dimensions return GeometryMismatch");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

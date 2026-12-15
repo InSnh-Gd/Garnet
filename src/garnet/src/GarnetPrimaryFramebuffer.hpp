@@ -26,6 +26,8 @@ void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
 void     garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
 void     garnet_primary_fb_disarm_fams2_for_fault();
+bool     garnet_primary_fb_disarm_fams2_for_vrr(GarnetDriver *driver);
+void     garnet_primary_fb_notify_vrr_inactive(GarnetDriver *driver);
 void     garnet_primary_fb_block_system_transitions(bool block);
 void     garnet_primary_fb_resume_system_transitions();
 bool     garnet_primary_fb_transitions_blocked();
@@ -167,6 +169,8 @@ public:
     void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
     void     disarmFams2ForSleep(GarnetDriver *driver);
     void     disarmFams2ForFault();
+    bool     disarmFams2ForVrr(GarnetDriver *driver);
+    void     onVrrInactive(GarnetDriver *driver);
     void     drainSystemTransitions();
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
@@ -236,6 +240,13 @@ private:
                                    bool auxAlreadyHeld = false);
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
                                        bool auxAlreadyHeld = false);
+    bool     disarmFams2BeforeVrrLocked(GarnetDriver *driver);
+    void     syncVrrOnlyLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
+                               bool auxAlreadyHeld = false);
+    void     teardownVrrOnlyLocked(GarnetDriver *driver, const char *reason,
+                                   bool auxAlreadyHeld = false);
+    IOReturn applyVrrOsToggleLocked(GarnetDriver *driver, bool enable, bool fromAttr,
+                                    bool *outNeedUclkWatchdog);
     bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
                                   const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
     void     replayCachedAudioRateLocked(const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
@@ -357,6 +368,11 @@ private:
     rdna4hdmi::HdmiPriorLink    fHdmiPrior    {};
     rdna4dcn::AudioRuntimeState fAudio        {};
     rdna4dcn::VrrRuntimeState   fVrr          {};
+    bool                        fVrrAttrEnabled { false };
+    bool                        fVrrModeEnabled { false };
+    bool                        fRotateAllowed  { true };
+    uint32_t                    fTransform      { 0u };
+    volatile uint32_t           fTransformAtomic { 0u };
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };

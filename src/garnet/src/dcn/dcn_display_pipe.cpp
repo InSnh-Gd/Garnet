@@ -1018,6 +1018,20 @@ void vrrPacingDisable() {
 	IOLockUnlock(mtx);
 }
 
+void vrrPacingDisableForOtg(uint32_t otg) {
+	IOLock *mtx = gPipe.lock;
+	if (mtx == nullptr) return;
+	IOLockLock(mtx);
+	if (gPipe.vrrPacer.configured && gPipe.vrrPacer.cfg.otg == otg) {
+		disp_restore_vrr_nominal_locked();
+		rdna4vrrpace::reset(gPipe.vrrPacer);
+		gPipe.lastVrrPlan = rdna4vrrpace::PresentPlan {};
+		gPipe.vrrPacerRegDirty = false;
+		gPipe.vrrPacerAppliedReg = 0u;
+	}
+	IOLockUnlock(mtx);
+}
+
 void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs) {
 	IOLock *mtx = gPipe.lock;
 	if (mtx == nullptr) return;

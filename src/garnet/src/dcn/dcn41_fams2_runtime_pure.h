@@ -1180,6 +1180,7 @@ enum class DisarmReason : uint8_t {
 	Underflow,
 	CursorIneligible,
 	LeaseContention,
+	VrrActive,
 };
 
 struct DisarmResult {
@@ -1594,6 +1595,7 @@ inline const char *subvp_disarm_status_string(rdna4pwr::SubvpStage stage,
 	case DisarmReason::DriverStop:       return "off";
 	case DisarmReason::Modeset:          return "fallback:modeset";
 	case DisarmReason::LeaseContention:  return "fallback:lease";
+	case DisarmReason::VrrActive:        return "fallback:vrr";
 	}
 	return "fallback:disarmed";
 }

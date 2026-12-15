@@ -818,6 +818,127 @@ void testLiveOtgMatchAndSafePacingUpdates() {
 	}
 }
 
+void testFams2VrrMutualExclusionAndOsToggle() {
+	// 1. Strict FAMS2 <-> VRR mutual-exclusion state machine across multiple pipes.
+	rdna4vrr::Fams2VrrArbiterState st {};
+	assert(rdna4vrr::arbiterInvariantHolds(st));
+	assert(rdna4vrr::fams2PermittedWithVrr(st.vrrActiveMask));
+
+	// Arm FAMS2 cleanly while VRR is off on all pipes.
+	{
+		const auto d = rdna4vrr::planFams2Arm(st);
+		assert(d.action == rdna4vrr::Fams2VrrAction::AllowDirect && d.allowFams2Arm);
+		assert(rdna4vrr::commitFams2Armed(st));
+		st.uclkUnpinned = true;
+		assert(st.fams2Armed && rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// Arming VRR on pipe 0 while FAMS2 is armed & UCLK unpinned MUST require UCLK pin + FAMS2 disarm first.
+	{
+		const auto d = rdna4vrr::planVrrArmForPipe(st, 0u);
+		assert(d.action == rdna4vrr::Fams2VrrAction::DisarmFams2ThenArmVrr);
+		assert(d.disarmFams2First && d.pinUclkFirst && d.allowVrrArm);
+		// Hard guard: commitVrrArmed MUST fail closed while FAMS2 is still armed!
+		assert(!rdna4vrr::commitVrrArmed(st, 0u));
+		assert(st.vrrActiveMask == 0u && st.fams2Armed);
+		assert(rdna4vrr::arbiterInvariantHolds(st));
+
+		// Disarm FAMS2 -> now commitVrrArmed succeeds on pipe 0.
+		rdna4vrr::commitFams2Disarmed(st);
+		assert(!st.fams2Armed && !st.uclkUnpinned);
+		assert(rdna4vrr::commitVrrArmed(st, 0u));
+		assert(st.vrrActiveMask == (1u << 0u));
+		assert(rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// While pipe 0 has VRR active, FAMS2 re-arm MUST be refused.
+	{
+		assert(!rdna4vrr::fams2PermittedWithVrr(st.vrrActiveMask));
+		const auto d = rdna4vrr::planFams2Arm(st);
+		assert(d.action == rdna4vrr::Fams2VrrAction::DenyFams2VrrActive && !d.allowFams2Arm);
+		assert(!rdna4vrr::commitFams2Armed(st));
+		assert(!st.fams2Armed && rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// Arm VRR on secondary pipe 2 while pipe 0 is active (FAMS2 already disarmed).
+	{
+		const auto d = rdna4vrr::planVrrArmForPipe(st, 2u);
+		assert(d.action == rdna4vrr::Fams2VrrAction::AllowDirect);
+		assert(!d.disarmFams2First && !d.pinUclkFirst && d.allowVrrArm);
+		assert(rdna4vrr::commitVrrArmed(st, 2u));
+		assert(st.vrrActiveMask == ((1u << 0u) | (1u << 2u)));
+		assert(rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// Disarming pipe 0 while pipe 2 is still active MUST keep FAMS2 off.
+	{
+		const auto d = rdna4vrr::planVrrDisarmForPipe(st, 0u);
+		assert(d.action == rdna4vrr::Fams2VrrAction::DisarmVrrKeepFams2Off && !d.allowFams2Arm);
+		assert(rdna4vrr::commitVrrDisarmed(st, 0u));
+		assert(st.vrrActiveMask == (1u << 2u));
+		assert(!rdna4vrr::fams2PermittedWithVrr(st.vrrActiveMask));
+		assert(!rdna4vrr::commitFams2Armed(st));
+		assert(rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// Disarming final VRR pipe 2 permits FAMS2 re-arm.
+	{
+		const auto d = rdna4vrr::planVrrDisarmForPipe(st, 2u);
+		assert(d.action == rdna4vrr::Fams2VrrAction::DisarmVrrAllowFams2 && d.allowFams2Arm);
+		assert(rdna4vrr::commitVrrDisarmed(st, 2u));
+		assert(st.vrrActiveMask == 0u);
+		assert(rdna4vrr::fams2PermittedWithVrr(st.vrrActiveMask));
+		assert(rdna4vrr::planFams2Arm(st).action == rdna4vrr::Fams2VrrAction::AllowDirect);
+		assert(rdna4vrr::commitFams2Armed(st));
+		assert(st.fams2Armed && rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// Invalid pipe index (>= 4) fails closed everywhere.
+	{
+		assert(rdna4vrr::planVrrArmForPipe(st, 4u).action == rdna4vrr::Fams2VrrAction::InvalidPipe);
+		assert(rdna4vrr::planVrrDisarmForPipe(st, 4u).action == rdna4vrr::Fams2VrrAction::InvalidPipe);
+		assert(!rdna4vrr::commitVrrArmed(st, 4u));
+		assert(!rdna4vrr::commitVrrDisarmed(st, 4u));
+		assert(rdna4vrr::arbiterInvariantHolds(st));
+	}
+
+	// 2. OS-level VRR attribute & verticalBlankingExtension helpers.
+	{
+		const auto timing = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 144u);
+		rdna4vrr::VrrCaps caps {};
+		caps.valid = true;
+		caps.supported = true;
+		caps.vMinHz = 48u;
+		caps.vMaxHz = 144u;
+		caps.dpAdaptiveSyncCapable = true;
+		const auto bounds = rdna4vrr::computeVrrTimingBounds(timing, caps);
+		assert(bounds.valid);
+		const uint32_t ext = rdna4vrr::vrrVBlankExtensionLines(timing, caps);
+		assert(ext == bounds.vTotalMax - bounds.nominalVTotal && ext > 0u);
+
+		uint64_t val = 99ull;
+		bool nextOn = false;
+		// Gate off -> unsupported.
+		assert(!rdna4vrr::vrrAttributeGet(false, caps, true, true, &val));
+		assert(!rdna4vrr::vrrAttributeSetAllowed(false, caps, 1ull, &nextOn));
+		// Gate on + supported -> 0 when off, 1 when enabled or active.
+		assert(rdna4vrr::vrrAttributeGet(true, caps, false, false, &val) && val == 0ull);
+		assert(rdna4vrr::vrrAttributeGet(true, caps, true, false, &val) && val == 1ull);
+		assert(rdna4vrr::vrrAttributeGet(true, caps, false, true, &val) && val == 1ull);
+		assert(rdna4vrr::vrrAttributeSetAllowed(true, caps, 0ull, &nextOn) && !nextOn);
+		assert(rdna4vrr::vrrAttributeSetAllowed(true, caps, 1ull, &nextOn) && nextOn);
+		assert(!rdna4vrr::vrrAttributeSetAllowed(true, caps, 2ull, &nextOn));
+
+		// Non-VRR panel: allow clean 0 (disable) while rejecting 1 (enable).
+		rdna4vrr::VrrCaps noVrr {};
+		noVrr.valid = true;
+		noVrr.supported = false;
+		assert(!rdna4vrr::vrrAttributeGet(true, noVrr, false, false, &val));
+		assert(rdna4vrr::vrrAttributeSetAllowed(true, noVrr, 0ull, &nextOn) && !nextOn);
+		assert(!rdna4vrr::vrrAttributeSetAllowed(true, noVrr, 1ull, &nextOn));
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -828,6 +949,7 @@ int main() {
 	testPackets();
 	testHardwareProgramTeardownAndVpgSafety();
 	testLiveOtgMatchAndSafePacingUpdates();
+	testFams2VrrMutualExclusionAndOsToggle();
 	printf("dcn_vrr_test: ALL PASS\n");
 	return 0;
 }

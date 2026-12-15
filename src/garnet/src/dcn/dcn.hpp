@@ -120,6 +120,7 @@ void vrrPacingConfigure(uint32_t otg,
                         uint64_t pixelClockHz,
                         uint64_t hTotal);
 void vrrPacingDisable();
+void vrrPacingDisableForOtg(uint32_t otg);
 void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs);
 uint32_t planeFormatForOtg(uint32_t otg);
 uint32_t primaryPlaneFormat();
