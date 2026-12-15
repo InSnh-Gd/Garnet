@@ -124,7 +124,7 @@ inline uint32_t buffer_build_gl2_inv(uint32_t *out, uint32_t cap) {
     out[0] = 0xc0065800u; out[1] = 0u;
     out[2] = 0xffffffffu; out[3] = 0x00ffffffu;
     out[4] = 0u; out[5] = 0u; out[6] = 10u;
-    out[7] = 0x1c3f1u;
+    out[7] = 0x0001c181u; /* GFX12 SEQ_FORWARD|GL2_WB|GL2_INV|GLV_INV|GLK_INV|GLI_INV */
     return 8u;
 }
 

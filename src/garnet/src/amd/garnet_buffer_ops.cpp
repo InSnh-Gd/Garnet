@@ -538,17 +538,24 @@ IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut) {
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
-    uint32_t dw[16] {};
-    uint32_t k = buffer_build_gl2_inv(dw, 8u);
-    if (k != 8u) return kIOReturnBadArgument;
-
+    uint32_t dw[32] {};
     uint64_t nextSeq = 0ull;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
-        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED);
+        nextSeq = prevEmitted + 1ull;
+        uint32_t k = 0u;
+        if (prevEmitted > retired) {
+            const uint32_t pn = garnet_kgq_emit_pipeline_sync(dw + k, 32u - k, seqAddr, prevEmitted, retired);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
+        }
+        const uint32_t gn = buffer_build_gl2_inv(dw + k, 32u - k);
+        if (gn != 8u) return kIOReturnBadArgument;
+        k += gn;
         k += garnet_pm4_release_mem64(dw + k, seqAddr, nextSeq, false);
 
         const IOReturn prc = ring_put_locked(dw, k);
