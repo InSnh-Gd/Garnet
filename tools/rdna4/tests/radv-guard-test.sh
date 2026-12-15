@@ -25,7 +25,12 @@ void radv_darwin_export_compute_pm4_v1(void) {}
 #endif
 void radv_darwin_export_timeline_syncobj_v1(void) {}
 void radv_darwin_import_timeline_syncobj_v1(void) {}
+#ifndef OMIT_VRAM_V1
 void radv_darwin_import_vram_bo(void) {}
+#endif
+#ifdef INCLUDE_VRAM_V2
+void radv_darwin_import_vram_bo_v2(void) {}
+#endif
 void radv_darwin_internal_get_instance_proc_addr(void) {}
 void radv_darwin_rdna4n_call(void) {}
 void radv_darwin_rdna4n_get_conn(void) {}
@@ -70,6 +75,13 @@ build -DOMIT_WAIT
 GARNET_ALLOW_STALE_RADV=1 reject 'radv_darwin_buffer_wait'
 build -DOMIT_PM4
 GARNET_ALLOW_STALE_RADV=1 reject 'radv_darwin_export_compute_pm4_v1'
+# Optional v2 symbol may be present or absent, while required v1 must stay enforced.
+build -DINCLUDE_VRAM_V2
+verify
+build -DOMIT_VRAM_V1
+GARNET_ALLOW_STALE_RADV=1 reject 'radv_darwin_import_vram_bo'
+build -DOMIT_VRAM_V1 -DINCLUDE_VRAM_V2
+GARNET_ALLOW_STALE_RADV=1 reject 'radv_darwin_import_vram_bo'
 build '-DSERVICE="other"'
 GARNET_ALLOW_STALE_RADV=1 reject 'GarnetDriver'
 build '-DSERVICE="GarnetDriver RDNA4Bringup"'
@@ -102,4 +114,4 @@ void radv_darwin_custom_probe_v1(void) {}
 C
 build
 bash "$guard" verify "$synth" "$lib"
-printf 'radv-guard-test: 14 checks passed\n'
+printf 'radv-guard-test: 17 checks passed\n'

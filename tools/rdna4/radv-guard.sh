@@ -14,6 +14,11 @@ REQUIRED_SYMBOLS=(
     radv_darwin_buffer_fill
     radv_darwin_buffer_wait
 )
+# Optional exports resolved via dlsym with a graceful runtime fallback to a
+# required v1 symbol (allowed absent while deps/deps.lock pins a pre-v2 Mesa).
+OPTIONAL_SYMBOLS=(
+    radv_darwin_import_vram_bo_v2
+)
 consumer_dirs=()
 for dir in \
     "$repo_root/src/garnet-metal" \
@@ -26,6 +31,9 @@ done
 if [ "${#consumer_dirs[@]}" -gt 0 ]; then
     while IFS= read -r sym; do
         [ -n "$sym" ] || continue
+        case " ${OPTIONAL_SYMBOLS[*]} " in
+            *" $sym "*) continue ;;
+        esac
         case " ${REQUIRED_SYMBOLS[*]} " in
             *" $sym "*) ;;
             *) REQUIRED_SYMBOLS+=("$sym") ;;
