@@ -56,8 +56,16 @@ typedef enum {
     GM_WMMA_OP_GEMM_FP32  = 5, /* f32MatrixMultiply* (default exact tiled SGEMM, opt-in bf16split/fp16) */
     GM_WMMA_OP_CONV_NHWC_FP16 = 6, /* AMDConvolution::ndArrayConvolution2DAMD_NHWC (FP16) */
     GM_WMMA_OP_CONV_NHWC_FP32 = 7, /* AMDConvolution::ndArrayConvolution2DAMD_NHWC (FP32) */
-    GM_WMMA_OP_CONV_NCHW_FP16 = 8, /* ndArrayConvolution2DAMD_NCHW / ndArrayWinogradAMD_NCHW */
+    GM_WMMA_OP_CONV_NCHW_FP16 = 8, /* ndArrayConvolution2DAMD_NCHW / ndArrayWinogradAMD_NCHW (FP16) */
+    GM_WMMA_OP_CONV_NCHW_FP32 = 9, /* ndArrayConvolution2DAMD_NCHW (FP32 BF16-split / fast) */
+    GM_WMMA_OP_GEMM_FP8_E4M3  = 10, /* fp8e4m3MatrixMultiply* / MPSGraph FP8 E4M3 GEMM */
+    GM_WMMA_OP_GEMM_FP8_E5M2  = 11, /* fp8e5m2MatrixMultiply* / MPSGraph FP8 E5M2 GEMM */
 } gm_wmma_op_kind_t;
+
+static inline bool gm_wmma_op_is_gemm(gm_wmma_op_kind_t k) {
+    return (k >= GM_WMMA_OP_GEMM_FP16 && k <= GM_WMMA_OP_GEMM_FP32) ||
+           k == GM_WMMA_OP_GEMM_FP8_E4M3 || k == GM_WMMA_OP_GEMM_FP8_E5M2;
+}
 
 typedef enum {
     GM_FP32_MODE_EXACT     = 0, /* Exact FP32 tiled SGEMM (default) */

@@ -241,8 +241,17 @@ static void test_coreml_mps_wmma_hook_and_batch_guard(void) {
     assert(gm_wmma_classify_kernel("i8MatrixMultiplyTT", NULL, NULL, 0u, &km));
     assert(km.op_kind == GM_WMMA_OP_GEMM_INT8 && km.trans_a && km.trans_b);
 
+    assert(gm_wmma_classify_kernel("fp8e4m3MatrixMultiplyNT", NULL, NULL, 0u, &km));
+    assert(km.op_kind == GM_WMMA_OP_GEMM_FP8_E4M3 && !km.trans_a && km.trans_b && gm_wmma_op_is_gemm(km.op_kind));
+
+    assert(gm_wmma_classify_kernel("fp8e5m2MatrixMultiplyTN_aligned", NULL, NULL, 0u, &km));
+    assert(km.op_kind == GM_WMMA_OP_GEMM_FP8_E5M2 && km.trans_a && !km.trans_b && km.aligned && gm_wmma_op_is_gemm(km.op_kind));
+
     assert(gm_wmma_classify_kernel("ndArrayConvolution2DAMD_NCHW_half", NULL, NULL, 0u, &km));
-    assert(km.op_kind == GM_WMMA_OP_CONV_NCHW_FP16);
+    assert(km.op_kind == GM_WMMA_OP_CONV_NCHW_FP16 && !gm_wmma_op_is_gemm(km.op_kind));
+
+    assert(gm_wmma_classify_kernel("AMDConvolution::ndArrayConvolution2DAMD_NCHW", NULL, NULL, 0u, &km));
+    assert(km.op_kind == GM_WMMA_OP_CONV_NCHW_FP32 && !gm_wmma_op_is_gemm(km.op_kind));
 
     /* Dispatch hook fires for FP16 GEMM (default ON -> Tier::BDirect). */
     gm_compute_pso_fast_t pso;

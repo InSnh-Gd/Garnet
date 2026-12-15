@@ -1721,8 +1721,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
             }
             wreq.grid[0] = g[0]; wreq.grid[1] = g[1]; wreq.grid[2] = g[2];
             wreq.batch = g[2];
-            const uint32_t outSlot = (realPso->_fast.wmma.op_kind >= GM_WMMA_OP_GEMM_FP16 &&
-                                      realPso->_fast.wmma.op_kind <= GM_WMMA_OP_GEMM_FP32) ? 3u : 2u;
+            const uint32_t outSlot = gm_wmma_op_is_gemm(realPso->_fast.wmma.op_kind) ? 3u : 2u;
             wreq.d_read_only = ((_slots.buf_mask >> outSlot) & 1u) ? _slots.bufs[outSlot].read_only : false;
             if (gm_wmma_dispatch_hook(&RDNA4R.pipeMgr, &realPso->_fast, &wreq, _vkCmd,
                                       realPso->_fast.base_pipeline, realPso->_fast.layout, NULL)) {
