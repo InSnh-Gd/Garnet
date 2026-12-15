@@ -1068,19 +1068,34 @@ void test_vram_recycle_pool_security_and_bounds() {
     assert(pool->acquire_same_owner(uidA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
     assert(got.gpuVa == e1.gpuVa && got.size == e1.size && pool->count == 0u && pool->totalBytes == 0ull);
 
-    // 2d2. Recycled VRAM skips SDMA zeroing ONLY when size, swizzle, BPE, and DCC match exactly;
-    //      layout switches (linear <-> SW_64KB_2D), BPE/DCC changes, or slack size mismatches must zero.
+    // 2d2. Recycled VRAM skips SDMA zeroing ONLY for exact-geometry linear blocks; any
+    //      size, width/height/pitch, BPE, DCC, or swizzle change — and all recycled
+    //      SW_64KB_2D tiled allocations or unknown-geometry requests — must zero.
     {
-        PurePooledVram tiledHit = got;
-        tiledHit.size        = 16ull << 20;
+        PurePooledVram linHit = got;
+        linHit.size        = 16ull << 20;
+        linHit.swizzleMode = kSwizzleLinear;
+        linHit.bpe         = 4u;
+        linHit.dcc         = false;
+        linHit.width       = 2560u;
+        linHit.height      = 1600u;
+        linHit.vramPitch   = 10240u;
+        assert(!pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 15ull << 20, kSwizzleLinear, 4u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 8u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, true, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, false, 2048u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, false, 2560u, 1440u, 10240u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, false, 2560u, 1600u, 10496u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzleLinear, 4u, false, 0u, 0u, 0u));
+        assert(pooled_vram_needs_zero(linHit, 16ull << 20, kSwizzle64k2d, 4u, false, 2560u, 1600u, 10240u));
+
+        PurePooledVram tiledHit = linHit;
         tiledHit.swizzleMode = kSwizzle64k2d;
-        tiledHit.bpe         = 4u;
-        tiledHit.dcc         = false;
-        assert(!pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, false));
-        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzleLinear, 4u, false));
-        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 8u, false));
-        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, true));
-        assert(pooled_vram_needs_zero(tiledHit, 15ull << 20, kSwizzle64k2d, 4u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzleLinear, 4u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 8u, false, 2560u, 1600u, 10240u));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, true, 2560u, 1600u, 10240u));
     }
 
     // 2e. Registry-level cross-process sharing marks was_shared=true so BO NEVER enters unzeroed pool!
