@@ -214,6 +214,7 @@ typedef struct rdna4x_v4_bind_plan {
     uint32_t uses_shader_log;
     uint32_t uses_partial_threadgroups;
     uint32_t uses_grid_tiles;
+    uint32_t ro_slots;
     rdna4x_v4_set0_binding_t set0[RDNA4X_V4_MAX_SET0];
     uint32_t nset0;
     rdna4x_v4_constexpr_sampler_t constexpr_samplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];

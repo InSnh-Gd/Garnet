@@ -158,6 +158,7 @@ ${SCRIPT_DIR}/core/gm_dynamic_render.c
 ${SCRIPT_DIR}/core/gm_shader_object.c
 ${SCRIPT_DIR}/core/gm_desc_buffer.c
 ${SCRIPT_DIR}/core/gm_hotpath_dispatch.c
+${SCRIPT_DIR}/core/gm_hazard.c
 ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c

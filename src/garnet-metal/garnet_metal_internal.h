@@ -200,6 +200,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_shader_object.h"
 #include "core/gm_desc_buffer.h"
 #include "core/gm_hotpath_dispatch.h"
+#include "core/gm_hazard.h"
 
 /* Pre-merge 'GRNT' ABI 2.2 mirror matching src/garnet/src/GarnetNativeABI.h byte-for-byte.
  * Skipped automatically once GarnetNativeABI.h defines RDNA4N_CAP_IOACCEL_RES. */

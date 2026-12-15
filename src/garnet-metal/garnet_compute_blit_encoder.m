@@ -1127,6 +1127,145 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     return YES;
 }
 
+/* Build the per-dispatch resource access list for gm_hazard_tracker_t.
+ * Falls back conservatively to wild_read/wild_write when the ABI v4 bind plan is
+ * unavailable or argument buffers / indirect BDA / RT / WMMA may alias arbitrary memory. */
+static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
+                                             RDNA4ComputePipelineState *realPso,
+                                             const rdna4x_v4_bind_plan_t *plan,
+                                             const RDNA4StageState *st,
+                                             const gm_stage_slots_t *slots,
+                                             const uint64_t storageMask[2],
+                                             uint32_t readonlySlots,
+                                             BOOL hasArgRes,
+                                             BOOL indirect,
+                                             RDNA4Buffer *indBuf,
+                                             NSUInteger indOff,
+                                             gm_hazard_access_t *outAccesses,
+                                             uint32_t maxAccesses,
+                                             gm_hazard_dispatch_t *outDisp) {
+    memset(outDisp, 0, sizeof(*outDisp));
+    outDisp->accesses = outAccesses;
+
+    const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
+    const BOOL planReady = (plan != NULL && realPso != nil && [realPso rdna4IsV4] && sp != NULL);
+    const BOOL mpsWmmaEligible = (realPso != nil && [realPso rdna4MpsWmmaInfo]->eligible);
+    const BOOL mayAliasWild =
+        !planReady ||
+        realPso->_icb ||
+        realPso->_tracePipeline ||
+        realPso->_tensorMatrix ||
+        realPso->_indirectStorageImages ||
+        realPso->_hasAddressRegistry ||
+        realPso->_fast.wmma.eligible ||
+        mpsWmmaEligible ||
+        (cb != nil && cb->_core.uses_indirect_argbuf_or_rt) ||
+        hasArgRes ||
+        (sp != NULL && sp->argument_table_size > 0u);
+    if (mayAliasWild) {
+        outDisp->wild_read = true;
+        outDisp->wild_write = true;
+    }
+
+    uint32_t n = 0u;
+    for (uint32_t bm = slots->buf_mask; bm && n < maxAccesses; bm &= bm - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(bm);
+        RDNA4Buffer *b = st->buf[i].b;
+        if (!b) continue;
+        RDNA4Heap *hp = [b->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)b->_hpHeap : nil;
+        const uint64_t memId = b->_mem.mem
+            ? (uint64_t)(uintptr_t)b->_mem.mem
+            : (b->_hasManaged && b->_managed.vram_mem ? (uint64_t)(uintptr_t)b->_managed.vram_mem : 0ull);
+        const uint64_t bindOff = st->buf[i].off;
+        const uint64_t remLen = (st->buf[i].len > bindOff) ? (st->buf[i].len - bindOff) : 0ull;
+        const uint64_t memOff = memId ? ((uint64_t)b->_mem.off + (uint64_t)b->_vkoff + bindOff) : 0ull;
+        const uint64_t memSz  = memId ? (remLen ? remLen : (uint64_t)b->_mem.size) : 0ull;
+        const bool isWrite = (((readonlySlots >> i) & 1u) == 0u) && !b->_hostReadOnly;
+        outAccesses[n++] = (gm_hazard_access_t){
+            .res_id = b->_resUid ? b->_resUid : (uint64_t)(uintptr_t)b,
+            .mem_id = memId,
+            .mem_offset = memOff,
+            .mem_size = memSz,
+            .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+            .heap_offset = hp ? (uint64_t)b->_hpOff : 0ull,
+            .heap_size = hp ? (uint64_t)(b->_hpSize ? b->_hpSize : b->_len) : 0ull,
+            .hazard_mode = (uint8_t)b->_hz,
+            .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+            .is_write = isWrite,
+            .aliasable = (b->_aliasable || b->_hpAl) ? true : false,
+        };
+    }
+
+    if (indirect && indBuf && n < maxAccesses) {
+        RDNA4Heap *hp = [indBuf->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)indBuf->_hpHeap : nil;
+        const uint64_t memId = indBuf->_mem.mem
+            ? (uint64_t)(uintptr_t)indBuf->_mem.mem
+            : (indBuf->_hasManaged && indBuf->_managed.vram_mem ? (uint64_t)(uintptr_t)indBuf->_managed.vram_mem : 0ull);
+        const uint64_t memOff = memId ? ((uint64_t)indBuf->_mem.off + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
+        outAccesses[n++] = (gm_hazard_access_t){
+            .res_id = indBuf->_resUid ? indBuf->_resUid : (uint64_t)(uintptr_t)indBuf,
+            .mem_id = memId,
+            .mem_offset = memOff,
+            .mem_size = memId ? 12ull : 0ull,
+            .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+            .heap_offset = hp ? (uint64_t)indBuf->_hpOff : 0ull,
+            .heap_size = hp ? (uint64_t)(indBuf->_hpSize ? indBuf->_hpSize : indBuf->_len) : 0ull,
+            .hazard_mode = (uint8_t)indBuf->_hz,
+            .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+            .is_write = false,
+            .aliasable = (indBuf->_aliasable || indBuf->_hpAl) ? true : false,
+        };
+    }
+
+    const uint64_t texMasks[2] = { st->texMaskLo, st->texMaskHi };
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        for (uint64_t tm = texMasks[w]; tm && n < maxAccesses; tm &= tm - 1ull) {
+            const uint32_t idx = w * 64u + (uint32_t)__builtin_ctzll(tm);
+            RDNA4Texture *t = st->tex[idx];
+            if (!t) continue;
+            RDNA4Texture *root = t;
+            while (root->_parentTex) root = root->_parentTex;
+            const bool isWrite = (((storageMask[w] >> (idx % 64u)) & 1ull) != 0ull) &&
+                                 rdna4_texture_shader_writable(t);
+            if (root->_parentBuf) {
+                RDNA4Buffer *pb = root->_parentBuf;
+                RDNA4Heap *hp = [pb->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)pb->_hpHeap : nil;
+                const uint64_t memId = pb->_mem.mem ? (uint64_t)(uintptr_t)pb->_mem.mem : 0ull;
+                outAccesses[n++] = (gm_hazard_access_t){
+                    .res_id = pb->_resUid ? pb->_resUid : (uint64_t)(uintptr_t)pb,
+                    .mem_id = memId,
+                    .mem_offset = memId ? ((uint64_t)pb->_mem.off + (uint64_t)pb->_vkoff + (uint64_t)root->_bufOff) : 0ull,
+                    .mem_size = memId ? (uint64_t)(pb->_len > root->_bufOff ? (pb->_len - root->_bufOff) : pb->_mem.size) : 0ull,
+                    .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+                    .heap_offset = hp ? (uint64_t)pb->_hpOff : 0ull,
+                    .heap_size = hp ? (uint64_t)(pb->_hpSize ? pb->_hpSize : pb->_len) : 0ull,
+                    .hazard_mode = (uint8_t)pb->_hz,
+                    .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+                    .is_write = isWrite,
+                    .aliasable = (pb->_aliasable || pb->_hpAl) ? true : false,
+                };
+            } else {
+                RDNA4Heap *hp = [root->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)root->_hpHeap : nil;
+                const uint64_t memId = root->_mem.mem ? (uint64_t)(uintptr_t)root->_mem.mem : 0ull;
+                outAccesses[n++] = (gm_hazard_access_t){
+                    .res_id = root->_resUid ? root->_resUid : (uint64_t)(uintptr_t)root,
+                    .mem_id = memId,
+                    .mem_offset = memId ? (uint64_t)root->_mem.off : 0ull,
+                    .mem_size = memId ? (uint64_t)root->_mem.size : 0ull,
+                    .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+                    .heap_offset = hp ? (uint64_t)root->_hpOff : 0ull,
+                    .heap_size = hp ? (uint64_t)(root->_hpSize ? root->_hpSize : root->_mem.size) : 0ull,
+                    .hazard_mode = (uint8_t)((root->_opts >> 8) & 0x3u),
+                    .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+                    .is_write = isWrite,
+                    .aliasable = (root->_aliasable || root->_hpAl) ? true : false,
+                };
+            }
+        }
+    }
+    outDisp->count = n;
+}
+
 /* Core ABI v4 compute dispatch engine (handles native GFX12 compute PM4 on dedicated
  * compute queue with per-pass RADV fallback, uniform/non-uniform dispatchThreads:,
  * indirect dispatch, RT triangle trace, TensorMatrix WMMA, and MPS Conv2D WMMA). */
@@ -1218,9 +1357,10 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         return;
     }
 
+    const uint32_t planRoSlots = plan ? (plan->ro_slots | realPso->_readonlyBufferSlots) : 0u;
     const uint32_t readonlySlots = (realPso->_icb || realPso->_tracePipeline || realPso->_tensorMatrix ||
                                     [realPso rdna4MpsWmmaInfo]->eligible || realPso->_fast.wmma.eligible ||
-                                    _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : realPso->_readonlyBufferSlots;
+                                    _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : planRoSlots;
     for (uint32_t slots = _slots.buf_mask & ~readonlySlots; slots; slots &= slots - 1u) {
         RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
         if (b && b->_hasManaged)
@@ -1257,8 +1397,10 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
 
     /* Mark only textures bound to actual storage-image/texel slots (or all writable slots when
      * the kernel uses indirect storage images) so sampled-only ShaderWrite IOSurfaces never trigger writeback. */
+    uint64_t storageMask[2] = { 0ull, 0ull };
     if (_st.texMaskLo || _st.texMaskHi) {
-        uint64_t storageMask[2] = { realPso->_storageSlots[0], realPso->_storageSlots[1] };
+        storageMask[0] = realPso->_storageSlots[0];
+        storageMask[1] = realPso->_storageSlots[1];
         if (realPso->_indirectStorageImages) {
             storageMask[0] = _st.texMaskLo;
             storageMask[1] = _st.texMaskHi;
@@ -1302,6 +1444,20 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             }
         }
     }
+
+    /* Evaluate per-CB resource hazards for serial compute encoders (default-ON;
+     * GARNET_HAZARD_TRACK=0 falls back to conservative _pendingSerialBarrier). */
+    gm_hazard_access_t hzAccesses[GM_HAZARD_MAX_INLINE_ACCESS];
+    gm_hazard_dispatch_t hzDisp;
+    gm_compute_build_hazard_dispatch(_cb, realPso, plan, &_st, &_slots, storageMask,
+                                     readonlySlots,
+                                     (_argumentResources.count > 0u || _argumentWritable.count > 0u),
+                                     indirect, indBuf, indOff,
+                                     hzAccesses, GM_HAZARD_MAX_INLINE_ACCESS, &hzDisp);
+    const BOOL needSerialHazard = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled
+            ? (gm_hazard_needs_barrier(&_cb->_hazard, &hzDisp) ? YES : NO)
+            : _pendingSerialBarrier);
 
     /* 0. Try native GFX12 compute PM4 fast path using Mesa 27 ACO ISA export on dedicated
      * async compute KCQ (GARNET_NATIVE_PM4=0 kill-switch, ICB/RT, or any unsupported SGPR/VA
@@ -1472,8 +1628,9 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                     }
                 }
                 if (_pm4Active) {
-                    if (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier) {
+                    if (needSerialHazard) {
                         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                        gm_hazard_on_barrier(&_cb->_hazard);
                         _pendingSerialBarrier = NO;
                     }
                     gm_pm4_status_t pst = gm_pm4_compute_set_aco_shader(&_pm4Enc, &pm4Info);
@@ -1494,6 +1651,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                     if (pst == GM_PM4_OK) {
                         [_cb rdna4Retain:realPso];
                         _set0Dirty = NO;
+                        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                         return;
                     }
@@ -1515,9 +1673,8 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     /* Flush pending barriers from prior encoders (always strictly ordered in Metal, even for
      * MTLDispatchTypeConcurrent) plus intra-encoder serial dispatch hazards in a single barrier. */
     {
-        const BOOL needSerial = (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier);
         [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                                   forceCompute:needSerial
+                                   forceCompute:needSerialHazard
                                      concurrent:NO
                                        indirect:indirect
                                     indirectBuf:indBuf
@@ -1536,6 +1693,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             [self rdna4ResetComputeCache];
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
             _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
@@ -1571,6 +1729,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                 [self rdna4ResetComputeCache];
                 _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
                 _dispatchedAny = YES;
+                gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                 _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                 return;
             }
@@ -1644,6 +1803,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             _cb->_core.segment_work_mask |= GM_SEG_WORK_COMPUTE;
         }
         _dispatchedAny = YES;
+        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
         return;
     }
@@ -1663,6 +1823,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             [self rdna4ResetComputeCache];
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
             _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
@@ -1737,6 +1898,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                 }
                 _dispatchedAny = YES;
                 _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+                gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                 _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                 return;
             }
@@ -1770,6 +1932,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     }
     _dispatchedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+    gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
     _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
 }
 
@@ -1802,10 +1965,12 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     (void)scope;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
+    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
     _pendingSerialBarrier = NO;
 }
 
@@ -1813,10 +1978,12 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     (void)resources; (void)count;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
+    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
     _pendingSerialBarrier = NO;
 }
 
@@ -1917,8 +2084,11 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                               forceCompute:(_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier)
+                               forceCompute:needIcbSerial
                                  concurrent:NO
                                    indirect:YES];
     if ([icb rdna4UseGPUExecution]) {
@@ -1930,6 +2100,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                               indirectOffset:0
                                  useIndirect:NO];
         _dispatchedAny = YES;
+        gm_hazard_record_dispatch(&_cb->_hazard, &icbHz);
         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
         return;
     }
@@ -2000,8 +2171,11 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                               forceCompute:(_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier)
+                               forceCompute:needIcbSerial
                                  concurrent:NO
                                    indirect:YES];
     [self rdna4ResetComputeCache];
@@ -2012,6 +2186,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                           indirectOffset:indirectBufferOffset
                              useIndirect:YES];
     _dispatchedAny = YES;
+    gm_hazard_record_dispatch(&_cb->_hazard, &icbHz);
     _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
 }
 

@@ -679,6 +679,7 @@ static void gm_v4_extract_storage_slots(NSDictionary *meta, uint64_t storageSlot
     _readonlyBufferSlots = (parsedCacheHit && cachedHasRoSlots)
         ? cachedRoSlots
         : gm_spv_readonly_compute_slots(spv.bytes, spv.length, &_v4Plan);
+    _v4Plan.ro_slots = _readonlyBufferSlots;
     if (fnShaStr && (!parsedCacheHit || !cachedHasRoSlots)) {
         gm_xlate_memcache_put_v4_parsed(&RDNA4R.xlateCtx.memcache, fnShaStr, &_v4Plan,
                                          needsDict ? true : false, true, _readonlyBufferSlots);

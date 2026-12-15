@@ -298,6 +298,15 @@ static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {
     return NO;
 }
 
+static bool gm_cb_hazard_track_enabled(void) {
+    static bool s_enabled = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_enabled = gm_hazard_env_enabled(garnet_getenv("GARNET_HAZARD_TRACK"));
+    });
+    return s_enabled;
+}
+
 static BOOL gm_cb_uc_inflight_enabled(void) {
     static BOOL s_enabled = NO;
     static dispatch_once_t once;
@@ -439,6 +448,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
     gm_cb_res_sync_init(&_resSyncList);
+    gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     if (q) {
@@ -513,6 +523,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     [self rdna4ReleaseCommittedSharedSignals];
     [self rdna4PoolDone];
     gm_cb_res_sync_destroy(&_resSyncList);
+    gm_hazard_destroy(&_hazard);
     if (_renderPassBuf && !_renderPassBufInUse) {
         gm_rpbuf_give(_renderPassBuf);
         _renderPassBuf = NULL;
@@ -1450,6 +1461,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     [self rdna4Retain:event];
     RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
     [seg->signals addObject:@[ event, @(value) ]];
+    gm_hazard_on_barrier(&_hazard);
     if (![self rdna4SealCurrentEventSegment]) return;
     _curSegment = [RDNA4CommandSegment new];
     [_eventSegments addObject:_curSegment];
@@ -1481,6 +1493,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
     uint64_t timeoutNs = (timeoutMs > 0u) ? ((uint64_t)timeoutMs * UINT64_C(1000000)) : UINT64_C(5000000000);
     [seg->waits addObject:@[ event, @(value), @(timeoutNs) ]];
+    gm_hazard_on_barrier(&_hazard);
     if (rdna4_event_is_shared(event)) _followsSharedWait = YES;
 }
 
@@ -4074,6 +4087,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
     gm_cb_res_sync_init(&_resSyncList);
+    gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
@@ -4122,6 +4136,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
     }
+    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     [self rdna4UpdateFence:fence emitBarrier:YES];
@@ -4147,6 +4162,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
     }
+    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4WaitForFence:(id<MTLFence>)fence {
     [self rdna4WaitForFence:fence emitBarrier:YES];
@@ -4644,6 +4660,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                                indirect ? true : false,
                                vkIndBuf, vkIndOff, vkIndSz);
     _pendingBarrierMask &= ~dirty;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
@@ -4670,6 +4687,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForGraphics {
@@ -4682,6 +4700,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForAll {
@@ -4697,6 +4716,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (id)rdna4TrackFXEncoder:(id)encoder {

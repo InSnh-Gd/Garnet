@@ -184,6 +184,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     gm_cb_state_t _core;
     gm_bytes_ring_t _bytesRing;
     gm_cb_res_sync_list_t _resSyncList;
+    gm_hazard_tracker_t _hazard;
     NSError *_encErr;
     NSMutableArray *_iow;
     NSMutableArray *_retained;
