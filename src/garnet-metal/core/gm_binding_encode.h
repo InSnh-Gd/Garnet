@@ -182,6 +182,7 @@ uint32_t gm_bindless_heap_alloc_with_retry(gm_bindless_heap_t *h,
                                            uint64_t wait_timeout_ns);
 void     gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial);
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial);
+void     gm_bindless_heap_clamp_cap(gm_bindless_heap_t *h, uint32_t max_capacity);
 
 #ifdef __cplusplus
 }

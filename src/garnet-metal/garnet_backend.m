@@ -2534,6 +2534,8 @@ static void gm_open_radv_attempt(void) {
         uint32_t maxSamps   = dl->maxDescriptorSetUpdateAfterBindSamplers      ?: 3072u;
         rdna4x_v4_heap_caps_t blCaps = rdna4x_v4_clamp_heap_caps(
             maxSampled, maxStorage, maxSamps, maxSampled, maxStorage);
+        blCaps = rdna4x_v4_scale_heap_caps_for_budget(
+            blCaps, gm_vk_host_visible_vram_bytes(&RDNA4R.coreDev), rdna4_is_ws() ? 1 : 0);
         uint32_t texCap = blCaps.tex_slots ? blCaps.tex_slots : 65536u;
         if (texCap > 65536u) texCap = 65536u;
         uint32_t smpCap = blCaps.samplers_per_array ? blCaps.samplers_per_array : 1024u;

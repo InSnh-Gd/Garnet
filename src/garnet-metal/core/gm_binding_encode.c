@@ -310,6 +310,13 @@ uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial)
     return r;
 }
 
+void gm_bindless_heap_clamp_cap(gm_bindless_heap_t *h, uint32_t max_capacity) {
+    if (!h) return;
+    gm_fast_mutex_lock(&h->mu);
+    rdna4x_v4_slot_alloc_clamp_limit(&h->alloc, max_capacity);
+    gm_fast_mutex_unlock(&h->mu);
+}
+
 uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial) {
     if (!h) return 0u;
     gm_fast_mutex_lock(&h->mu);

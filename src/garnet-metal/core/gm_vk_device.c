@@ -192,6 +192,28 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
     return pol;
 }
 
+uint64_t gm_vk_host_visible_vram_bytes(const gm_vk_device_t *d) {
+    if (!d) return 0ull;
+    uint64_t vk_bytes = 0ull;
+    uint32_t seen_heaps = 0u;
+    const uint32_t type_count = d->mem_props.memoryTypeCount < VK_MAX_MEMORY_TYPES
+        ? d->mem_props.memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const uint32_t heap_count = d->mem_props.memoryHeapCount < VK_MAX_MEMORY_HEAPS
+        ? d->mem_props.memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    for (uint32_t i = 0u; i < type_count; ++i) {
+        if ((d->mem_props.memoryTypes[i].propertyFlags & want) != want) continue;
+        const uint32_t hi = d->mem_props.memoryTypes[i].heapIndex;
+        if (hi >= heap_count) continue;
+        if (seen_heaps & (1u << hi)) continue;
+        seen_heaps |= (1u << hi);
+        vk_bytes += d->mem_props.memoryHeaps[hi].size;
+    }
+    if (vk_bytes > 0ull) return vk_bytes;
+    return d->bar.bar0_bytes;
+}
+
 uint32_t gm_t1_bucket_for_ns(uint64_t duration_ns) {
     /* Logarithmic buckets: <100us, <500us, <2ms, <10ms, <50ms, <200ms, <1s, >=1s. */
     static const uint64_t edges[GM_T1_BUCKETS - 1u] = {

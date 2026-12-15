@@ -504,6 +504,10 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
                                         uint64_t vram_bytes,
                                         bool shared_vram_env);
 
+/* Compute CPU-visible device-local VRAM aperture bytes from Vulkan memory properties,
+ * falling back to IORegistry BAR0 discovery when Vulkan exposes no split heap. */
+uint64_t gm_vk_host_visible_vram_bytes(const gm_vk_device_t *d);
+
 /* Scoped save/restore guard for MESA_SHADER_CACHE_* env vars set during VkDevice open
  * so loginwindow/WindowServer never leak Garnet-injected cache vars into child processes
  * while preserving any pre-existing user-supplied values. */

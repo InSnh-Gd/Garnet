@@ -84,4 +84,12 @@ constexpr uint64_t refresh_mhz(uint64_t pixelClkHz, uint32_t hTotalPx, uint32_t 
     return (pixelClkHz * 1000ULL) / pixelsPerFrame;
 }
 
+// Validate that a HUBP pipe's live swizzle mode and DCC state are admitted for zero-copy
+// VRAM scanout flips (SW_LINEAR=0 or SW_64KB_2D=3, matching ODM partner `refSw`, DCC off).
+constexpr bool pipe_geom_swizzle_compatible(uint32_t sw, uint32_t refSw, bool dcc) {
+    if (dcc) return false;
+    if (sw != 0u && sw != 3u) return false;
+    return sw == refSw;
+}
+
 } // namespace rdna4dcn

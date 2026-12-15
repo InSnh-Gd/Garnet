@@ -614,7 +614,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 					if (i == 0u) g0 = gi;
 					if (gi.w == 0u || gi.h == 0u || gi.fmt == 0u ||
 					    gi.h != g0.h || gi.pitchPx != g0.pitchPx || gi.fmt != g0.fmt ||
-					    gi.sw != 0u || gi.dcc) {
+					    !pipe_geom_swizzle_compatible(gi.sw, g0.sw, gi.dcc)) {
 						okGeom = false;
 						break;
 					}
@@ -656,7 +656,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		                           ? (sec.pitchBytes / 4u)
 		                           : g.pitchPx;
 		out->ready = (g.w != 0u && g.h != 0u && g.fmt != 0u &&
-		              (g.sw == 0u || g.sw == 3u) && !g.dcc);
+		              pipe_geom_swizzle_compatible(g.sw, g.sw, g.dcc));
 	}
 
 	IOLockUnlock(mtx);

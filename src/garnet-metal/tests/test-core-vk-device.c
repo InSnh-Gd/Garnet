@@ -766,6 +766,39 @@ static void test_video_queue_gating_and_wine_optout(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_host_visible_vram_bytes_helper(void) {
+    gm_vk_device_t d;
+    memset(&d, 0, sizeof(d));
+    assert(gm_vk_host_visible_vram_bytes(NULL) == 0ull);
+
+    /* Falls back to BAR0 bytes when Vulkan reports no DEVICE_LOCAL|HOST_VISIBLE heap. */
+    d.bar.bar0_bytes = 256ull << 20;
+    assert(gm_vk_host_visible_vram_bytes(&d) == (256ull << 20));
+
+    /* Deduplicates multiple memory types referencing the same DEVICE_LOCAL|HOST_VISIBLE heap. */
+    d.mem_props.memoryHeapCount = 3u;
+    d.mem_props.memoryHeaps[0] = (VkMemoryHeap){ .size = 15ull << 30, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    d.mem_props.memoryHeaps[1] = (VkMemoryHeap){ .size = 256ull << 20, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    d.mem_props.memoryHeaps[2] = (VkMemoryHeap){ .size = 32ull << 30, .flags = 0u };
+    d.mem_props.memoryTypeCount = 4u;
+    d.mem_props.memoryTypes[0] = (VkMemoryType){ .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0u };
+    d.mem_props.memoryTypes[1] = (VkMemoryType){
+        .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        .heapIndex = 1u,
+    };
+    d.mem_props.memoryTypes[2] = (VkMemoryType){
+        .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        .heapIndex = 1u,
+    };
+    d.mem_props.memoryTypes[3] = (VkMemoryType){ .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .heapIndex = 2u };
+    assert(gm_vk_host_visible_vram_bytes(&d) == (256ull << 20));
+
+    /* Full-BAR single unified DEVICE_LOCAL|HOST_VISIBLE heap reports full size. */
+    d.mem_props.memoryHeaps[1].size = 16ull << 30;
+    assert(gm_vk_host_visible_vram_bytes(&d) == (16ull << 30));
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -777,6 +810,7 @@ int main(void) {
     test_sandboxed_pipecache_seed_skip();
     test_mesa_shader_cache_env_restore();
     test_video_queue_gating_and_wine_optout();
+    test_host_visible_vram_bytes_helper();
     puts("PASS test-core-vk-device");
     return 0;
 }
