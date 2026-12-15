@@ -128,6 +128,7 @@ typedef struct {
     bool               admitted;
     bool               dirty_for_ios;
     bool               needs_read_barrier;
+    bool               last_writer_was_gfx_att;
     uint64_t           write_gen;
     bool               has_storage;
     VkImageUsageFlags  vk_usage;
@@ -322,6 +323,14 @@ bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
 void gm_vs_cache_clear_read_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t seen_write_gen);
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
 VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id);
+uint64_t gm_vs_cache_note_write(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att);
+void gm_vs_cache_set_last_writer_gfx_att(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att);
+bool gm_vs_cache_sync_state(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                            VkImageLayout *out_layout,
+                            uint64_t *out_write_gen,
+                            bool *out_last_writer_gfx_att);
+uint64_t gm_vs_cache_note_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                                  VkImageLayout layout, bool clear_gfx_att);
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);
 void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed, bool mark_dirty, uint64_t now_ns);
 bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,

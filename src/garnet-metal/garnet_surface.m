@@ -526,6 +526,7 @@ static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_
 
     tex->_img = optImg;
     tex->_vsOwned = YES;
+    tex->_vsSyncedWriteGen = 0ull;
     tex->_vkUsage = vkUsage;
     tex->_imageFlags = imageFlags;
     tex->_hasStorageUsage = hasStorage;
@@ -651,9 +652,11 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             }
             gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
                                       cachedUsage, cachedFlags, cachedHasStorage ? YES : NO);
-            if (needsReadBarrier) {
+            if (needsReadBarrier || cachedWriteGen != 0ull) {
                 tex->_writtenDirty = YES;
-                gm_vs_cache_clear_read_barrier(&g_vsCache, vsId, cachedWriteGen);
+                if (needsReadBarrier) {
+                    gm_vs_cache_clear_read_barrier(&g_vsCache, vsId, cachedWriteGen);
+                }
             }
             return YES;
         }
@@ -768,6 +771,45 @@ GARNET_INTERNAL void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout layout) {
 GARNET_INTERNAL VkImageLayout rdna4_vs_get_layout(uint64_t vsId) {
     if (!vsId || !gm_surface_ensure_init()) return VK_IMAGE_LAYOUT_UNDEFINED;
     return gm_vs_cache_get_layout(&g_vsCache, vsId);
+}
+
+GARNET_INTERNAL void rdna4_vs_note_write(uint64_t vsId, BOOL isGfxAtt) {
+    if (!vsId || !gm_surface_ensure_init()) return;
+    (void)gm_vs_cache_note_write(&g_vsCache, vsId, isGfxAtt ? true : false);
+}
+
+GARNET_INTERNAL void rdna4_vs_set_last_writer_gfx_att(uint64_t vsId, BOOL isGfxAtt) {
+    if (!vsId || !gm_surface_ensure_init()) return;
+    gm_vs_cache_set_last_writer_gfx_att(&g_vsCache, vsId, isGfxAtt ? true : false);
+}
+
+GARNET_INTERNAL void rdna4_vs_sync_tex_state(RDNA4Texture *tex) {
+    RDNA4Texture *root = rdna4_tex_root(tex);
+    if (!root || !root->_vsOwned || !root->_vsId || !gm_surface_ensure_init()) return;
+    VkImageLayout liveLay = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t liveWriteGen = 0ull;
+    bool liveGfxAtt = false;
+    if (!gm_vs_cache_sync_state(&g_vsCache, root->_vsId, &liveLay, &liveWriteGen, &liveGfxAtt)) {
+        return;
+    }
+    if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
+        root->_layout = liveLay;
+        root->_layoutTracker.current_layout = liveLay;
+    }
+    if (liveWriteGen != root->_vsSyncedWriteGen) {
+        root->_writtenDirty = YES;
+    }
+    root->_lastWriterWasGfxAttachment = liveGfxAtt ? YES : NO;
+}
+
+GARNET_INTERNAL void rdna4_vs_note_barrier(RDNA4Texture *tex, VkImageLayout layout, BOOL clearGfxAtt) {
+    RDNA4Texture *root = rdna4_tex_root(tex);
+    if (!root || !root->_vsOwned || !root->_vsId || !gm_surface_ensure_init()) return;
+    const uint64_t gen = gm_vs_cache_note_barrier(&g_vsCache, root->_vsId, layout,
+                                                  clearGfxAtt ? true : false);
+    if (gen != 0ull) {
+        root->_vsSyncedWriteGen = gen;
+    }
 }
 
 GARNET_INTERNAL void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed) {
