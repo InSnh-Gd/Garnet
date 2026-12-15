@@ -289,6 +289,17 @@ void gm_eds3_set_rasterization_samples(gm_eds3_state_t *st, VkSampleCountFlagBit
 void gm_eds3_set_sample_mask(gm_eds3_state_t *st, uint32_t mask0, uint32_t mask1);
 void gm_eds3_set_alpha_to_coverage(gm_eds3_state_t *st, bool enable);
 
+/* Synchronize all pipeline-owned EDS3 color blend, write-mask, and multisample fields.
+ * Uses max(pass_color_count, pso_color_count) so switching from a 2-attachment MRT PSO
+ * to a 1-attachment PSO explicitly clears attachment 1's blend/write-mask state. */
+void gm_eds3_sync_from_pipeline(gm_eds3_state_t *st,
+                                uint32_t pass_color_count,
+                                uint32_t pso_color_count,
+                                const VkPipelineColorBlendAttachmentState *pso_blends,
+                                VkSampleCountFlagBits samples,
+                                uint32_t sample_mask,
+                                bool alpha_to_coverage);
+
 /* Emit only dirty EDS3 commands; returns number of commands emitted. */
 uint32_t gm_eds3_flush(const gm_vk_device_t *vkd, VkCommandBuffer cmd, gm_eds3_state_t *st);
 

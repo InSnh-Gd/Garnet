@@ -332,6 +332,20 @@ static inline gm_legacy_pass_action_t gm_dr_plan_legacy_pass_begin(bool pass_sta
     return GM_LEGACY_PASS_ACTION_BEGIN_INITIAL;
 }
 
+/* Upgrade attachment store actions so mid-pass splits (which end and resume with
+ * LOAD_OP_LOAD on real DEVICE_LOCAL VRAM) never discard color, MRT, depth, or stencil
+ * contents, even when Metal declared MTLStorageModeMemoryless / MTLStoreActionDontCare. */
+static inline gm_mtl_store_action_t gm_dr_split_safe_store_action(gm_mtl_store_action_t store_action,
+                                                                  bool has_resolve) {
+    if (store_action == GM_MTL_STORE_MS_RESOLVE && has_resolve) {
+        return GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+    }
+    if (store_action == GM_MTL_STORE_DONT_CARE) {
+        return GM_MTL_STORE_STORE;
+    }
+    return store_action;
+}
+
 /* Refuse draw submission whenever no Vulkan render pass or dynamic rendering pass is active. */
 static inline bool gm_dr_can_emit_draw(bool in_pass) {
     return in_pass;
