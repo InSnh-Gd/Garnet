@@ -242,6 +242,14 @@ void bo_detach_sysmem(Bo &b, DetachedSysMem *out) {
 }
 
 void detached_sys_release(DetachedSysMem &d, uint32_t mode) {
+    if (d.sharedVramBo != nullptr) {
+        void *svbo = d.sharedVramBo;
+        const bool svboLeak = d.sharedVramBoLeak || (mode == kRelLeak);
+        d.sharedVramBo = nullptr;
+        d.sharedVramBoLeak = false;
+        ioaccel_res::release_shared_bo(svbo, svboLeak);
+    }
+
     const bool leak = d.isHost ? !host_may_release(mode) : (mode == kRelLeak);
     if (leak) {
         // Under kRelLeak (GPU HUNG / failed TLB flush): quarantine persistent
@@ -316,7 +324,17 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
     if (b.sharedVramBo != nullptr) {
         void *svbo = b.sharedVramBo;
         b.sharedVramBo = nullptr;
-        ioaccel_res::release_shared_bo(svbo, leak);
+        if (detachedOut) {
+            // Defer shared BO teardown (and any cached IOVA IODMACommand::complete())
+            // strictly outside s->lock (Rank 1).
+            detachedOut->sharedVramBo     = svbo;
+            detachedOut->sharedVramBoLeak = leak;
+            detachedOut->mode             = leak ? kRelLeak : mode;
+        } else {
+            // Extreme OOM fallback when caller could not allocate a deferred list:
+            // quarantine cached IOVAs so IODMACommand::complete() never runs under Rank 1.
+            ioaccel_res::release_shared_bo(svbo, /*leak=*/true);
+        }
     } else if (b.kind == kBoVis || b.kind == kBoHi) {
         const bool isHi = (b.kind == kBoHi);
         if (isHi) {
@@ -382,7 +400,9 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
         if (detachedOut) {
             detachedOut->mode = leak ? kRelLeak : mode;
         } else {
-            detached_sys_release(tmp, leak ? kRelLeak : mode);
+            // Extreme OOM fallback when caller could not allocate a deferred list:
+            // quarantine so IODMACommand::complete() / md->complete() never run under Rank 1.
+            detached_sys_release(tmp, kRelLeak);
         }
     }
 
@@ -398,29 +418,33 @@ void session_release_all_bos(Session *s, uint32_t mode,
     if (outDetachedCap) *outDetachedCap = 0u;
     if (!s || !s->boUsed || !s->bo) return;
 
+    auto needsDeferredRelease = [](const Bo &bo) -> bool {
+        return bo.kind == kBoGtt || bo.kind == kBoHost || bo.sharedVramBo != nullptr;
+    };
+
     DetachedSysMem *list = nullptr;
     uint32_t count = 0u;
     uint32_t cap = 0u;
     if (outDetachedList && outDetachedCount && outDetachedCap) {
-        uint32_t sysBos = 0u;
+        uint32_t deferredBos = 0u;
         for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
-            if (s->boUsed[h] && (s->bo[h].kind == kBoGtt || s->bo[h].kind == kBoHost)) {
-                ++sysBos;
+            if (s->boUsed[h] && needsDeferredRelease(s->bo[h])) {
+                ++deferredBos;
             }
         }
-        if (sysBos > 0u) {
+        if (deferredBos > 0u) {
             list = static_cast<DetachedSysMem *>(
-                IOMalloc(static_cast<size_t>(sysBos) * sizeof(DetachedSysMem)));
+                IOMalloc(static_cast<size_t>(deferredBos) * sizeof(DetachedSysMem)));
             if (list) {
-                bzero(list, static_cast<size_t>(sysBos) * sizeof(DetachedSysMem));
-                cap = sysBos;
+                bzero(list, static_cast<size_t>(deferredBos) * sizeof(DetachedSysMem));
+                cap = deferredBos;
             }
         }
     }
 
     for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
         if (!s->boUsed[h]) continue;
-        if (list && count < cap && (s->bo[h].kind == kBoGtt || s->bo[h].kind == kBoHost)) {
+        if (list && count < cap && needsDeferredRelease(s->bo[h])) {
             DetachedSysMem d {};
             bo_release_locked(s, h, mode, &d);
             list[count++] = d;

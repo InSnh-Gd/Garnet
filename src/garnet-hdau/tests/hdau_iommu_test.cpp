@@ -53,6 +53,17 @@ int main() {
     check(!validate_dma_segment(0x0000000180000000ull, kPcmBytes - 4096ull, kPcmBytes, 128ull, 64u),
           "short PCM segment rejected");
 
+    // 4. IOMapper::gSystem sentinel guards used when Function 1 binds after GarnetDriver.
+    check(!system_mapper_is_pending_sentinel(0u) && !system_mapper_ptr_valid(0u),
+          "GarnetHDAU treats null gSystem as settled no-IOMMU");
+    check(system_mapper_is_pending_sentinel(1u) && !system_mapper_ptr_valid(1u),
+          "GarnetHDAU refuses to dereference kUnknown(1) sentinel");
+    check(system_mapper_is_pending_sentinel(2u) && !system_mapper_ptr_valid(2u),
+          "GarnetHDAU refuses to dereference kHasMapper(2) sentinel");
+    check(!system_mapper_is_pending_sentinel(static_cast<uintptr_t>(0xffffff8020001000ull)) &&
+          system_mapper_ptr_valid(static_cast<uintptr_t>(0xffffff8020001000ull)),
+          "GarnetHDAU accepts aligned live IOMapper pointer");
+
     std::printf("hdau_iommu_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed == 0 ? 0 : 1;
 }

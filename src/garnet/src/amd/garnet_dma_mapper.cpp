@@ -32,7 +32,6 @@ constexpr uint32_t kSegBatchCap = 64u;
 
 #ifdef KERNEL
 IOMapper                 *gActiveMapper     { nullptr };
-IOPCIDevice              *gBoundPci         { nullptr };
 IOLock                   *gTelemLock        { nullptr };
 #endif
 
@@ -75,25 +74,17 @@ void ensure_telem_lock() {
     }
 }
 
-IOMapper *copy_effective_mapper(bool *outMustRelease) {
-    if (outMustRelease) *outMustRelease = false;
+IOMapper *effective_mapper() {
     if (!gPolicy.iommuActive) return nullptr;
 
-    // Prefer fresh per-device copyMapperForDevice() when bound PCI device is live,
-    // falling back to cached gActiveMapper / IOMapper::gSystem. Caller MUST
-    // immediately release() when *outMustRelease == true.
-    if (gBoundPci != nullptr) {
-        IOMapper *devM = IOMapper::copyMapperForDevice(gBoundPci);
-        if (devM != nullptr) {
-            if (outMustRelease) *outMustRelease = true;
-            return devM;
-        }
-    }
+    // Use the retained device/system mapper bound in dma_mapper_init() for the
+    // full driver lifetime (released only in dma_mapper_teardown()), avoiding
+    // repeated copyMapperForDevice() + immediate release() per DMA allocation.
     if (gActiveMapper != nullptr) {
         return gActiveMapper;
     }
-    IOMapper::checkForSystemMapper();
-    return IOMapper::gSystem;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+    return garnet_dma::system_mapper_ptr_valid(raw) ? IOMapper::gSystem : nullptr;
 }
 #endif
 
@@ -107,12 +98,18 @@ kern_return_t dma_mapper_init(IOPCIDevice *pciDev) {
     dma_mapper_teardown();
 
     // Step 1: Resolve XNU early-boot IOMapper sentinel BEFORE checking gSystem / device mapper.
+    const uintptr_t rawPre = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+    if (garnet_dma::system_mapper_is_pending_sentinel(rawPre)) {
+        DMAMAP_LOG("init: waiting for system IOMapper (sentinel=%#lx)",
+                   static_cast<unsigned long>(rawPre));
+    }
     IOMapper::checkForSystemMapper();
+    const uintptr_t rawPost = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
 
     uint32_t iommuArg = 1u;
     const bool argPresent = PE_parse_boot_argn("garnet-iommu", &iommuArg, sizeof(iommuArg));
 
-    IOMapper *sysMapper = IOMapper::gSystem;
+    IOMapper *sysMapper = garnet_dma::system_mapper_ptr_valid(rawPost) ? IOMapper::gSystem : nullptr;
     IOMapper *devMapper = pciDev ? IOMapper::copyMapperForDevice(pciDev) : nullptr;
 
     const garnet_dma::MapperPolicyDecision decision = garnet_dma::resolve_mapper_policy(
@@ -141,10 +138,6 @@ kern_return_t dma_mapper_init(IOPCIDevice *pciDev) {
     }
 
     gActiveMapper = chosen;
-    if (pciDev != nullptr) {
-        pciDev->retain();
-        gBoundPci = pciDev;
-    }
 
     if (chosen != nullptr) {
         const OSMetaClass *mc = chosen->getMetaClass();
@@ -173,10 +166,6 @@ void dma_mapper_teardown() {
     if (gActiveMapper != nullptr) {
         gActiveMapper->release();
         gActiveMapper = nullptr;
-    }
-    if (gBoundPci != nullptr) {
-        gBoundPci->release();
-        gBoundPci = nullptr;
     }
 #endif
     gPolicy = garnet_dma::MapperPolicyDecision {};
@@ -230,8 +219,7 @@ kern_return_t GarnetDmaMapping::mapContiguous(IOMemoryDescriptor *md,
 
 #ifdef KERNEL
     const bool iommuActive = dma_mapper_is_active();
-    bool releaseMapper = false;
-    IOMapper *mapper = copy_effective_mapper(&releaseMapper);
+    IOMapper *mapper = effective_mapper();
 
     // Strictly fail closed when AppleVTD is active but mapper could not be resolved.
     if (iommuActive && mapper == nullptr) {
@@ -247,12 +235,6 @@ kern_return_t GarnetDmaMapping::mapContiguous(IOMemoryDescriptor *md,
         static_cast<UInt32>(alignment),
         mapper,
         nullptr);
-    // Immediately release the retained reference returned by copyMapperForDevice()
-    // (withSpecification retains its own reference to mapper).
-    if (releaseMapper && mapper != nullptr) {
-        mapper->release();
-        mapper = nullptr;
-    }
     if (!dma) {
         return kIOReturnNoMemory;
     }
@@ -337,8 +319,7 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
 
 #ifdef KERNEL
     const bool iommuActive = dma_mapper_is_active();
-    bool releaseMapper = false;
-    IOMapper *mapper = copy_effective_mapper(&releaseMapper);
+    IOMapper *mapper = effective_mapper();
     if (iommuActive && mapper == nullptr) {
         return kIOReturnNotReady;
     }
@@ -346,7 +327,6 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
     uint64_t *pageArr = static_cast<uint64_t *>(
         IOMalloc(static_cast<size_t>(maxPages) * sizeof(uint64_t)));
     if (!pageArr) {
-        if (releaseMapper && mapper != nullptr) mapper->release();
         return kIOReturnNoMemory;
     }
 
@@ -359,10 +339,6 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
         1,
         mapper,
         nullptr);
-    if (releaseMapper && mapper != nullptr) {
-        mapper->release();
-        mapper = nullptr;
-    }
     if (!dma) {
         IOFree(pageArr, static_cast<size_t>(maxPages) * sizeof(uint64_t));
         return kIOReturnNoMemory;

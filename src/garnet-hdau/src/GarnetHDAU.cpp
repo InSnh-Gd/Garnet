@@ -180,29 +180,21 @@ bool allocDmaBuffer(IOBufferMemoryDescriptor **outMd, void **outCpu,
 }
 
 // Translate a prepared DMA buffer into its controller-visible address bound to
-// PCI Function 1's own IOMapper (multi-DRHD safe). The command is retained and
-// kept prepared for the entire lifetime of the buffer so the AppleVTD IOVA
-// mapping stays live across stream operations; copyMapperForDevice() is
-// immediately released after withSpecification() retains its own reference.
+// PCI Function 1's retained IOMapper (multi-DRHD safe). The command is retained
+// and kept prepared for the entire lifetime of the buffer so the AppleVTD IOVA
+// mapping stays live across stream operations; the caller retains `mapper` for
+// the full lifetime of the DMA command until after teardown releases all commands.
 bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
-                   IOPCIDevice *pci, bool iommuActive,
+                   IOMapper *mapper, bool iommuActive,
                    uint32_t addressBits, uint64_t *outAddress) {
 	if (!outCmd || !md || !outAddress) return false;
-	IOMapper::checkForSystemMapper();
-	IOMapper *devMapper = pci ? IOMapper::copyMapperForDevice(pci) : nullptr;
-	IOMapper *effectiveMapper = devMapper ? devMapper : (iommuActive ? IOMapper::gSystem : nullptr);
-	if (iommuActive && !effectiveMapper) {
-		if (devMapper) devMapper->release();
+	if (iommuActive && !mapper) {
 		HDA_LOG("DMA map refused: AppleVTD active but no IOMapper bound for Function 1\n");
 		return false;
 	}
 	IODMACommand *cmd = IODMACommand::withSpecification(
 	    kIODMACommandOutputHost64, static_cast<UInt8>(addressBits), 0,
-	    IODMACommand::kMapped, 0, 128, effectiveMapper, nullptr);
-	if (devMapper) {
-		devMapper->release();
-		devMapper = nullptr;
-	}
+	    IODMACommand::kMapped, 0, 128, mapper, nullptr);
 	if (!cmd) return false;
 	if (cmd->setMemoryDescriptor(md, false) != kIOReturnSuccess) {
 		cmd->release();
@@ -358,9 +350,9 @@ bool GarnetHDAU::initBuffers() {
 	fCtrl->version = GARNET_HDA_UC_VERSION;
 
 	const uint32_t bits = fCaps.ok64 ? 64u : 32u;
-	if (!mapDmaAddress(&fCmdDma, fCmdBuf, fPci, fIommuActive, bits, &fCmdPhys) ||
-	    !mapDmaAddress(&fPcmDma, fPcmBuf, fPci, fIommuActive, bits, &fPcmPhys) ||
-	    !mapDmaAddress(&fBdlDma, fBdlBuf, fPci, fIommuActive, bits, &fBdlPhys)) {
+	if (!mapDmaAddress(&fCmdDma, fCmdBuf, fDevMapper, fIommuActive, bits, &fCmdPhys) ||
+	    !mapDmaAddress(&fPcmDma, fPcmBuf, fDevMapper, fIommuActive, bits, &fPcmPhys) ||
+	    !mapDmaAddress(&fBdlDma, fBdlBuf, fDevMapper, fIommuActive, bits, &fBdlPhys)) {
 		return false;
 	}
 	HDA_LOG("DMA cmd=%#llx pcm=%#llx bdl=%#llx (%u-bit, iommu=%u domainBound=%u mapper=%s)\n",
@@ -740,9 +732,78 @@ void GarnetHDAU::bindTimerFired() {
 	}
 }
 
+bool GarnetHDAU::probeAndBindIommu() {
+	if (fDevMapper) {
+		fDevMapper->release();
+		fDevMapper = nullptr;
+	}
+
+	const uintptr_t rawPre = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+	if (garnet_dma::system_mapper_is_pending_sentinel(rawPre)) {
+		HDA_LOG("waiting for system IOMapper (sentinel=%#lx)\n",
+		        static_cast<unsigned long>(rawPre));
+	}
+	IOMapper::checkForSystemMapper();
+	const uintptr_t rawPost = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+	IOMapper *sysMapper = garnet_dma::system_mapper_ptr_valid(rawPost) ? IOMapper::gSystem : nullptr;
+
+	uint32_t iommuArg = 1u;
+	const bool iommuArgPresent = PE_parse_boot_argn("garnet-iommu", &iommuArg, sizeof(iommuArg));
+	IOMapper *devMapper = fPci ? IOMapper::copyMapperForDevice(fPci) : nullptr;
+	const garnet_dma::MapperPolicyDecision iommuDec = garnet_dma::resolve_mapper_policy(
+	    iommuArgPresent, iommuArg, sysMapper != nullptr, devMapper != nullptr);
+
+	fIommuActive = iommuDec.iommuActive;
+	fIommuDomainBound = iommuDec.domainBound;
+	if (!iommuDec.admitLoad) {
+		if (devMapper) {
+			devMapper->release();
+			devMapper = nullptr;
+		}
+		strlcpy(fIommuMapperName, "refused", sizeof(fIommuMapperName));
+		setProperty("Garnet,IommuActive", fIommuActive);
+		setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
+		setProperty("Garnet,IommuMapperName", fIommuMapperName);
+		setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
+		HDA_LOG("FAIL-CLOSED: garnet-iommu=0 specified while AppleVTD IOMapper is active on Function 1\n");
+		return false;
+	}
+
+	IOMapper *chosenMapper = nullptr;
+	if (devMapper) {
+		chosenMapper = devMapper; // Keeps +1 retain from copyMapperForDevice().
+	} else if (sysMapper) {
+		sysMapper->retain();
+		chosenMapper = sysMapper;
+	}
+	fDevMapper = chosenMapper;
+
+	if (chosenMapper) {
+		const OSMetaClass *mc = chosenMapper->getMetaClass();
+		const char *cls = (mc && mc->getClassName()) ? mc->getClassName() : "IOMapper";
+		strlcpy(fIommuMapperName, cls, sizeof(fIommuMapperName));
+	} else {
+		strlcpy(fIommuMapperName, "none", sizeof(fIommuMapperName));
+	}
+	setProperty("Garnet,IommuActive", fIommuActive);
+	setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
+	setProperty("Garnet,IommuMapperName", fIommuMapperName);
+	setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
+	return true;
+}
+
 void GarnetHDAU::completeGpuBind(IOService *garnetDriver) {
 	if (!garnetDriver) return;
 	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fPci) {
+		garnetDriver->release();
+		return;
+	}
+
+	// Probe and retain Function 1's independent AppleVTD IOMapper strictly
+	// outside fLock and after GarnetDriver has published (never in early BootKC start()).
+	if (!probeAndBindIommu()) {
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "iommu-refused");
 		garnetDriver->release();
 		return;
 	}
@@ -1302,38 +1363,15 @@ bool GarnetHDAU::start(IOService *provider) {
 		return false;
 	}
 
-	// Probe PCI Function 1's independent AppleVTD IOMapper before any DMA buffer mapping.
-	// Fails closed if garnet-iommu=0 is set while macOS AppleVTD is active.
-	IOMapper::checkForSystemMapper();
-	uint32_t iommuArg = 1u;
-	const bool iommuArgPresent = PE_parse_boot_argn("garnet-iommu", &iommuArg, sizeof(iommuArg));
-	IOMapper *sysMapper = IOMapper::gSystem;
-	IOMapper *devMapper = IOMapper::copyMapperForDevice(fPci);
-	const garnet_dma::MapperPolicyDecision iommuDec = garnet_dma::resolve_mapper_policy(
-	    iommuArgPresent, iommuArg, sysMapper != nullptr, devMapper != nullptr);
-	IOMapper *chosenMapper = devMapper ? devMapper : sysMapper;
-	if (chosenMapper) {
-		const OSMetaClass *mc = chosenMapper->getMetaClass();
-		const char *cls = (mc && mc->getClassName()) ? mc->getClassName() : "IOMapper";
-		strlcpy(fIommuMapperName, cls, sizeof(fIommuMapperName));
-	} else {
-		strlcpy(fIommuMapperName, "none", sizeof(fIommuMapperName));
-	}
-	if (devMapper) {
-		devMapper->release();
-		devMapper = nullptr;
-	}
-	fIommuActive = iommuDec.iommuActive;
-	fIommuDomainBound = iommuDec.domainBound;
-	setProperty("Garnet,IommuActive", fIommuActive);
-	setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
-	setProperty("Garnet,IommuMapperName", fIommuMapperName);
-	setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
-	if (!iommuDec.admitLoad) {
-		HDA_LOG("FAIL-CLOSED: garnet-iommu=0 specified while AppleVTD IOMapper is active on Function 1\n");
-		teardown();
-		return false;
-	}
+	// Defer AppleVTD IOMapper probing until GarnetDriver binds in completeGpuBind()
+	// so early Root-stage PCI start() never blocks in IOMapper::waitForSystemMapper().
+	fIommuActive = false;
+	fIommuDomainBound = false;
+	strlcpy(fIommuMapperName, "deferred", sizeof(fIommuMapperName));
+	setProperty("Garnet,IommuActive", false);
+	setProperty("Garnet,IommuDomainBound", false);
+	setProperty("Garnet,IommuMapperName", "deferred");
+	setProperty("Garnet,IommuStatus", "deferred");
 
 	__atomic_store_n(&fStopping, 0u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
@@ -1641,6 +1679,10 @@ void GarnetHDAU::teardown() {
 	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
 	releaseHardwareResources();
+	if (fDevMapper) {
+		fDevMapper->release();
+		fDevMapper = nullptr;
+	}
 	if (fGpuPci) {
 		fGpuPci->release();
 		fGpuPci = nullptr;

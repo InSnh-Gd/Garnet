@@ -78,6 +78,7 @@ public:
 	IOMemoryDescriptor *copyControlMemory();
 
 private:
+	bool probeAndBindIommu();
 	bool initBar(IOService *provider);
 	bool initBuffers();
 	bool initController();
@@ -145,6 +146,7 @@ private:
 	class IODMACommand *fCmdDma { nullptr };
 	class IODMACommand *fPcmDma { nullptr };
 	class IODMACommand *fBdlDma { nullptr };
+	class IOMapper *fDevMapper { nullptr };
 	uint64_t fCmdPhys { 0u };
 	uint64_t fPcmPhys { 0u };
 	uint64_t fBdlPhys { 0u };

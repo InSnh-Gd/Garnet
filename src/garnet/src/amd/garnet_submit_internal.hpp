@@ -145,14 +145,16 @@ struct Bo {
 };
 
 struct DetachedSysMem {
-    IOBufferMemoryDescriptor *gmd    { nullptr };
-    IOMemoryDescriptor       *hmd    { nullptr };
-    GarnetDmaMapping          dma    {};
-    uint64_t                 *hpages { nullptr };
-    uint32_t                  pageCount { 0u };
-    uint64_t                  bytes  { 0ull };
-    bool                      isHost { false };
-    uint32_t                  mode   { kRelNormal };
+    IOBufferMemoryDescriptor *gmd              { nullptr };
+    IOMemoryDescriptor       *hmd              { nullptr };
+    GarnetDmaMapping          dma              {};
+    uint64_t                 *hpages           { nullptr };
+    uint32_t                  pageCount        { 0u };
+    uint64_t                  bytes            { 0ull };
+    bool                      isHost           { false };
+    uint32_t                  mode             { kRelNormal };
+    void                     *sharedVramBo     { nullptr };
+    bool                      sharedVramBoLeak { false };
 };
 
 struct DeferredVramFree {

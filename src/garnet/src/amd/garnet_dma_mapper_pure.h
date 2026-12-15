@@ -21,6 +21,17 @@ constexpr uint32_t kGpuPageShift          = 12u;
 constexpr uint8_t  kGpuDmaAddressBits     = 44u;
 constexpr uint64_t kGpuDmaCeiling         = (1ull << kGpuDmaAddressBits);
 
+// XNU IOMapper::gSystem low-bit pending sentinels (kUnknown = 1, kHasMapper = 2).
+constexpr uintptr_t kSystemMapperWaitMask = 3u;
+
+constexpr bool system_mapper_is_pending_sentinel(uintptr_t raw) {
+    return (raw & kSystemMapperWaitMask) != 0u;
+}
+
+constexpr bool system_mapper_ptr_valid(uintptr_t raw) {
+    return raw != 0u && !system_mapper_is_pending_sentinel(raw);
+}
+
 // Multi-slot VMID 0 GART paging arena defaults (512 MiB = 32 x 16 MiB slots
 // inside a 1 GiB VMID 0 GART, leaving 512 MiB for static rings/fences/UMQ/S3).
 constexpr uint32_t kGartPagingMaxSlots    = 32u;
@@ -321,7 +332,8 @@ struct GartSlotAllocator {
         for (uint32_t i = 0u; i < kGartPagingMaxSlots; ++i) {
             slots[i] = GartPagingSlot {};
             if (i < numSlots) {
-                slots[i].slotMc = baseMc + static_cast<uint64_t>(i) * bytesPerSlot;
+                slots[i].slotMc      = baseMc + static_cast<uint64_t>(i) * bytesPerSlot;
+                slots[i].dirtyTlbGen = tlbGen; // First use of every slot must flush VMID 0 TLB
             }
         }
         return true;
@@ -507,7 +519,7 @@ struct GartSlotAllocator {
         for (uint32_t i = 0u; i < slotCount; ++i) {
             slots[i].inUse          = false;
             slots[i].dirty          = false;
-            slots[i].dirtyTlbGen    = 0ull;
+            slots[i].dirtyTlbGen    = tlbGen; // First post-S3 overwrite of dummy PTEs must flush TLB
             slots[i].cachedKey      = 0ull;
             slots[i].cachedMdKey    = 0ull;
             slots[i].cachedSliceOff = 0ull;

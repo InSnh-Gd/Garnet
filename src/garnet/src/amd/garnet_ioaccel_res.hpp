@@ -50,7 +50,8 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                            const rdna4n_ioaccel_res_sync_in *in,
                            rdna4n_ioaccel_res_sync_out *out);
 
-// Called by bo_release_locked() when a Session BO aliasing a GarnetSharedVramBo is freed.
+// Called outside s->lock (Rank 1) via detached_sys_release() when a Session BO
+// aliasing a GarnetSharedVramBo is freed (only pass leak=true in OOM fallback).
 void release_shared_bo(void *sharedBoPtr, bool leak);
 
 // Lock-safe snapshot of a GarnetSharedVramBo backing an IOAccelResource2* / IOSurface*

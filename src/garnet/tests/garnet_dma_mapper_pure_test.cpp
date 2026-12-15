@@ -169,14 +169,18 @@ void test_multislot_gart_allocator_and_lazy_tlb() {
     const uint64_t arenaBase = 0x8400000000ull + (64ull << 20);
     check(alloc.init(arenaBase, 4u, kGartPagingSlotBytes), "4-slot GART allocator init succeeds");
 
-    // 1. Concurrent acquisition of all 4 virgin slots -> 0 TLB flushes needed!
+    // 1. Concurrent acquisition of virgin slots before any TLB flush MUST flush
+    //    so speculative/dummy PTEs cannot survive first use.
     GartSlotAcquire a[4] {};
     for (uint32_t i = 0u; i < 4u; ++i) {
         a[i] = alloc.acquire(0x1000ull + i, 0x2000ull + i, 0ull, 16u, true);
-        check(a[i].ok && !a[i].warmHit && !a[i].needTlbFlush,
-              "virgin GART slot acquired concurrently with zero TLB flush");
+        check(a[i].ok && !a[i].warmHit && a[i].needTlbFlush,
+              "first acquisition of virgin GART slot requests VMID 0 TLB flush");
     }
     check(alloc.in_use_count() == 4u, "4 slots concurrently in use");
+
+    // Complete TLB flush on slot 0 so it transitions clean & warm.
+    alloc.note_tlb_flushed(a[0].slotIndex);
 
     // 5th concurrent acquisition returns ok=false (all slots busy).
     const auto busy = alloc.acquire(0x9999ull, 0x8888ull, 0ull, 1u, true);
@@ -212,11 +216,33 @@ void test_multislot_gart_allocator_and_lazy_tlb() {
     check(afterInv.ok && !afterInv.warmHit, "invalidate_key prevents stale warm slot reuse");
     alloc.release(afterInv.slotIndex, true);
 
-    // 6. S3 reset bumps s3Epoch and clears all warm slots.
+    // 6. S3 reset bumps s3Epoch, clears all warm slots, and forces TLB flush on first post-S3 use.
     const uint64_t prevEpoch = alloc.s3Epoch;
     alloc.reset_for_s3();
     check(alloc.s3Epoch == prevEpoch + 1ull && alloc.in_use_count() == 0u,
           "reset_for_s3 advances epoch and clears active/warm slots");
+    const auto postS3First = alloc.acquire(0x7001ull, 0x8001ull, 0ull, 8u, true);
+    check(postS3First.ok && !postS3First.warmHit && postS3First.needTlbFlush,
+          "first post-S3 GART slot fill forces VMID 0 TLB flush over dummy PTEs");
+    alloc.note_tlb_flushed(postS3First.slotIndex);
+    const auto postS3Second = alloc.acquire(0x7002ull, 0x8002ull, 0ull, 8u, true);
+    check(postS3Second.ok && !postS3Second.warmHit && !postS3Second.needTlbFlush,
+          "subsequent untouched post-S3 slot reuses generational TLB flush");
+    alloc.release(postS3First.slotIndex, false);
+    alloc.release(postS3Second.slotIndex, false);
+
+    // 7. IOMapper::gSystem pending-sentinel guard (kNoMapper=0, kUnknown=1, kHasMapper=2).
+    check(!system_mapper_is_pending_sentinel(0u) && !system_mapper_ptr_valid(0u),
+          "null gSystem is settled and not a live mapper");
+    check(system_mapper_is_pending_sentinel(1u) && !system_mapper_ptr_valid(1u),
+          "kUnknown(1) sentinel detected and never dereferenced");
+    check(system_mapper_is_pending_sentinel(2u) && !system_mapper_ptr_valid(2u),
+          "kHasMapper(2) sentinel detected and never dereferenced");
+    check(system_mapper_is_pending_sentinel(3u) && !system_mapper_ptr_valid(3u),
+          "kWaitMask(3) sentinel detected and never dereferenced");
+    check(!system_mapper_is_pending_sentinel(static_cast<uintptr_t>(0xffffff8012345600ull)) &&
+          system_mapper_ptr_valid(static_cast<uintptr_t>(0xffffff8012345600ull)),
+          "aligned kernel IOMapper pointer recognized as valid");
 }
 
 void test_bounded_lru_iova_cache_and_s3_eviction() {
