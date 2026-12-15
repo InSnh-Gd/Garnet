@@ -2876,6 +2876,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					         static_cast<unsigned>(fbPlan.bpc),
 					         fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate) : "TMDS",
 					         fbPlan.useDsc ? "+DSC" : "");
+					// Allow the sink MCU to finish settling after rolled-back FRL before writing SCDC.
+					IOSleep(rdna4hdmi::kFrlFallbackSettleMs);
 					const rdna4hdmi::HdmiSwitchResult fbSw = switchHdmiRefreshRate(
 					    owner, hRoute, target, fbPlan, sl.hdmiPrior, fbAvi,
 					    fbHdr ? &hdrMeta : nullptr, /*coldStart=*/false);

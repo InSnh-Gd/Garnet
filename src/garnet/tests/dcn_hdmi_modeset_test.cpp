@@ -131,12 +131,15 @@ struct FakeHdmiHw {
 	size_t frlStepCursor { 0u };
 	uint32_t fltUpdateDelayPolls { 0u };
 	uint32_t fltUpdatePollsSeen { 0u };
+	uint8_t fltUpdateIdleVal { 0u };
 	bool fltReady { true };
 	bool frlStartAck { true };
 	uint8_t staleUpdateFlags0 { 0u };
 	uint32_t staleUpdateClears { 0u };
 	uint32_t failScdcReadCount { 0u };
 	uint8_t failScdcReadOff { 0xFFu }; // 0xFF = any offset
+	size_t failScdcReadOnStep { SIZE_MAX }; // SIZE_MAX = any frlStepCursor
+	uint32_t failScdcReadAfterPolls { 0u }; // good reads allowed on target step before NACKs
 	uint32_t failScdcWriteCount { 0u };
 	uint8_t failScdcWriteOff { 0xFFu }; // 0xFF = any offset
 	uint32_t scdcLastErrStatus { 0u };
@@ -543,9 +546,14 @@ struct FakeHdmiHw {
 	static bool scdc_rd(void *c, uint32_t, uint8_t regOff, uint8_t *dst, uint32_t len) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
 		if (s->failScdcReadCount > 0u &&
-		    (s->failScdcReadOff == 0xFFu || s->failScdcReadOff == regOff)) {
-			--s->failScdcReadCount;
-			return false;
+		    (s->failScdcReadOff == 0xFFu || s->failScdcReadOff == regOff) &&
+		    (s->failScdcReadOnStep == SIZE_MAX || s->failScdcReadOnStep == s->frlStepCursor)) {
+			if (s->failScdcReadAfterPolls > 0u) {
+				--s->failScdcReadAfterPolls;
+			} else {
+				--s->failScdcReadCount;
+				return false;
+			}
 		}
 		for (uint32_t i = 0u; i < len; ++i) {
 			const uint8_t addr = static_cast<uint8_t>(regOff + i);
@@ -557,7 +565,7 @@ struct FakeHdmiHw {
 				} else if (s->frlStepCursor < s->frlScript.size()) {
 					if (s->fltUpdatePollsSeen < s->fltUpdateDelayPolls) {
 						++s->fltUpdatePollsSeen;
-						dst[i] = 0u;
+						dst[i] = s->fltUpdateIdleVal;
 					} else {
 						dst[i] = rdna4hdmi::kScdcUpdFltUpdate;
 					}
@@ -891,7 +899,7 @@ void test_frl_training_state_machine() {
 	// 6. Exhausted SCDC I2C error populates complete FrlTrainDiag (stage/off/i2cStatus/arb/sw)
 	{
 		FakeHdmiHw hw {};
-		hw.failScdcReadCount = 10u;
+		hw.failScdcReadCount = 100u; // persistent NACK across entire 200 ms FltReadyPoll window
 		hw.failScdcReadOff = kScdcStatusFlags0;
 		hw.scdcLastErrStatus = 7u; // RDNA4DR_NACK
 		hw.scdcLastErrArb = 0x00100004u;
@@ -968,6 +976,51 @@ void test_frl_training_state_machine() {
 		const auto fbHdrNoDsc = plan_hdmi_frl_fallback_mode(t4k60, capsNoDsc, scdcOk, base10Hdr, true, true, true);
 		expect(fbHdrNoDsc.status != HdmiPlanStatus::Ok,
 		       "4K60 10bpc HDR10 without DSC fails closed instead of downgrading HDR10 to 8bpc TMDS");
+	}
+
+	// 10. Multi-ten-ms transient SCDC NACK burst during LTS:3 FltUpdatePoll recovers within 200 ms T_FLT;
+	//     persistent all-NACK across the entire 200 ms poll window still fails closed with ScdcIoError.
+	{
+		FakeHdmiHw hw {};
+		hw.frlScript = {
+			{ 0x65u, 0x87u }, // Step 0: lane0=5, lane1=6, lane2=7, lane3=8
+			{ 0x00u, 0x00u }, // Step 1: pass after transient SCDC NACK burst
+		};
+		hw.fltUpdateDelayPolls = 1u;
+		hw.fltUpdateIdleVal = 0x03u; // Status_Update | CED_Update without FLT_UPDATE
+		hw.failScdcReadOnStep = 1u;
+		hw.failScdcReadAfterPolls = 1u; // 1 good poll (0x03), then 8 consecutive NACKs (40 ms @ 5 ms)
+		hw.failScdcReadCount = 8u;
+		hw.failScdcReadOff = kScdcUpdateFlags0;
+		hw.scdcLastErrStatus = 7u;
+		hw.scdcLastErrSw = 0x00001101u;
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::Ok &&
+		       r.trainedRate == FrlRate::R4x6 &&
+		       r.iterations == 2u &&
+		       hw.failScdcReadCount == 0u &&
+		       hw.nowUsVal >= 40000ULL,
+		       "LTS:3 FltUpdatePoll survives 40 ms transient SCDC NACK burst after upd0=0x03 and completes training");
+	}
+	{
+		FakeHdmiHw hw {};
+		hw.frlScript = {
+			{ 0x65u, 0x87u },
+			{ 0x00u, 0x00u },
+		};
+		hw.failScdcReadOnStep = 1u;
+		hw.failScdcReadAfterPolls = 0u; // zero good reads on step 1 across full 200 ms T_FLT
+		hw.failScdcReadCount = 100u;
+		hw.failScdcReadOff = kScdcUpdateFlags0;
+		hw.scdcLastErrStatus = 7u;
+		hw.scdcLastErrSw = 0x00001101u;
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::ScdcIoError &&
+		       r.diag.stage == FrlTrainStage::FltUpdatePoll &&
+		       r.diag.scdcOff == kScdcUpdateFlags0 &&
+		       hw.scdc[kScdcConfig1] == 0u &&
+		       hw.lastPhyAction == 0u,
+		       "persistent all-NACK across entire 200 ms FltUpdatePoll window fails closed with ScdcIoError");
 	}
 }
 
@@ -1179,6 +1232,28 @@ void test_runtime_refresh_switching_and_rollback() {
 		       (hw.gen0Writes[1].val & (kHdmiGen3SendBit | kHdmiGen3ContBit)) == 0u &&
 		       (hw.gen0Writes[1].frame - hw.gen0Writes[0].frame) >= 2u,
 		       "live HDR10 exit transmits EOTF=0 for >= 2 frames before clearing GENERIC3");
+	}
+
+	// 8. TMDS SCDC 0x20 write survives transient post-FRL sink MCU NACK burst within bounded retry window.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t1080p120);
+		hw.activeFramePeriodUs = 16667ULL; // 60 Hz
+		hw.failScdcWriteOff = kScdcTmdsConfig;
+		hw.failScdcWriteCount = 6u; // 6 consecutive NACKs (30 ms @ 5 ms backoff < 12-attempt window)
+		const auto plan = plan_hdmi_mode(t4k60, caps21, scdcOk, 8u, false, true);
+		AviInfoParams avi {};
+		avi.vic = 97u; // 4K60
+		HdmiPriorLink prior1080p {};
+		prior1080p.transport = HdmiTransport::HdmiTmds;
+		prior1080p.pixelClockKhz = 297000u;
+		prior1080p.bpc = 8u;
+		prior1080p.scdcPresent = true;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k60, plan, prior1080p, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       hw.failScdcWriteCount == 0u &&
+		       hw.scdc[kScdcTmdsConfig] == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		       "TMDS SCDC 0x20 write recovers across transient NACK burst");
 	}
 }
 

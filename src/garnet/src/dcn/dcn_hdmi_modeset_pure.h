@@ -31,8 +31,10 @@ constexpr uint32_t kMaxFrlUpdatePolls         = 200u;    // 200 ms per LTS:3 FLT
 constexpr uint32_t kMaxFrlStartPolls          = 200u;    // 200 ms LTS:P FRL_START poll
 constexpr uint64_t kMaxFrlTrainBudgetUs       = 2000000ULL; // 2 s hard cap across all LTS:3 retries
 constexpr uint32_t kFrlPostXmitDisableSettleUs = 15000u; // 15 ms sink RX settle after TMDS xmit disable
-constexpr uint32_t kFrlScdcMaxRetries         = 5u;      // Bounded transient SCDC I2C retries
-constexpr uint32_t kFrlScdcRetryBackoffUs     = 2000u;   // 2 ms backoff between transient SCDC retries
+constexpr uint32_t kFrlScdcMaxRetries         = 12u;     // Bounded transient SCDC I2C retries (~55 ms window)
+constexpr uint32_t kFrlScdcRetryBackoffUs     = 5000u;   // 5 ms backoff between transient SCDC retries
+constexpr uint32_t kFrlPollNackBackoffUs      = 5000u;   // 5 ms backoff on transient NACK inside 200 ms poll loops
+constexpr uint32_t kFrlFallbackSettleMs       = 40u;     // 40 ms sink MCU settle before post-FRL fallback modeset
 constexpr uint32_t kSeg2OdmMemPwrCtrl2Hazard  = rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2;
 
 // Default-ON boot-arg latch helpers for garnet-hdmi-frl (garnet-hdmi-frl=0 disables FRL).
@@ -776,21 +778,28 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 	}
 
 	bool fltReady = false;
-	for (uint32_t poll = 0u; poll < kMaxFrlReadyPolls; ++poll) {
+	bool fltReadyAnyReadOk = false;
+	const uint32_t readyBudgetUs = kMaxFrlReadyPolls * 1000u;
+	for (uint32_t elapsedUs = 0u; elapsedUs < readyBudgetUs; ) {
 		uint8_t st0 = 0u;
-		if (!scdcReadRetry(FrlTrainStage::FltReadyPoll, kScdcStatusFlags0, &st0, 1u)) {
-			return res;
+		if (!hw.scdcRead(hw.cookie, ddcLine, kScdcStatusFlags0, &st0, 1u)) {
+			recordDiag(FrlTrainStage::FltReadyPoll, kScdcStatusFlags0);
+			hw.delayUs(hw.cookie, kFrlPollNackBackoffUs);
+			elapsedUs += kFrlPollNackBackoffUs;
+			continue;
 		}
+		fltReadyAnyReadOk = true;
 		res.diag.st0 = st0;
 		if ((st0 & kScdcStatFltReady) != 0u) {
 			fltReady = true;
 			break;
 		}
 		hw.delayUs(hw.cookie, 1000u);
+		elapsedUs += 1000u;
 	}
 	if (!fltReady) {
 		recordDiag(FrlTrainStage::FltReadyPoll, kScdcStatusFlags0);
-		res.status = FrlTrainStatus::FltReadyTimeout;
+		res.status = fltReadyAnyReadOk ? FrlTrainStatus::FltReadyTimeout : FrlTrainStatus::ScdcIoError;
 		return res;
 	}
 
@@ -839,16 +848,26 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 	// each waiting up to kMaxFrlUpdatePolls (200 ms T_FLT) for SCDC FLT_UPDATE.
 	const uint64_t trainStartUs = hw.nowUs ? hw.nowUs(hw.cookie) : 0ULL;
 	bool patternsPassed = false;
+	bool updatePollAllNack = false;
+	const uint32_t updateBudgetUs = kMaxFrlUpdatePolls * 1000u;
 	for (uint32_t step = 0u; step < kMaxFrlTrainSteps; ++step) {
 		if (hw.nowUs && (hw.nowUs(hw.cookie) - trainStartUs) >= kMaxFrlTrainBudgetUs) {
 			break;
 		}
 		bool gotUpdate = false;
-		for (uint32_t poll = 0u; poll < kMaxFrlUpdatePolls; ++poll) {
-			uint8_t upd0 = 0u;
-			if (!scdcReadRetry(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0, &upd0, 1u)) {
-				return res;
+		bool anyUpdateReadOk = false;
+		for (uint32_t elapsedUs = 0u; elapsedUs < updateBudgetUs; ) {
+			if (hw.nowUs && (hw.nowUs(hw.cookie) - trainStartUs) >= kMaxFrlTrainBudgetUs) {
+				break;
 			}
+			uint8_t upd0 = 0u;
+			if (!hw.scdcRead(hw.cookie, ddcLine, kScdcUpdateFlags0, &upd0, 1u)) {
+				recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
+				hw.delayUs(hw.cookie, kFrlPollNackBackoffUs);
+				elapsedUs += kFrlPollNackBackoffUs;
+				continue;
+			}
+			anyUpdateReadOk = true;
 			res.diag.upd0 = upd0;
 			if ((upd0 & kScdcUpdFltUpdate) != 0u) {
 				gotUpdate = true;
@@ -858,9 +877,11 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 				break;
 			}
 			hw.delayUs(hw.cookie, 1000u);
+			elapsedUs += 1000u;
 		}
 		if (!gotUpdate) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
+			if (!anyUpdateReadOk) updatePollAllNack = true;
 			break;
 		}
 		res.iterations = step + 1u;
@@ -981,7 +1002,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		if (res.diag.stage == FrlTrainStage::None) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
 		}
-		res.status = FrlTrainStatus::TrainingFailed;
+		res.status = updatePollAllNack ? FrlTrainStatus::ScdcIoError : FrlTrainStatus::TrainingFailed;
 		return res;
 	}
 
@@ -993,11 +1014,17 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		return res;
 	}
 	bool frlStarted = false;
-	for (uint32_t poll = 0u; poll < kMaxFrlStartPolls; ++poll) {
+	bool frlStartAnyReadOk = false;
+	const uint32_t startBudgetUs = kMaxFrlStartPolls * 1000u;
+	for (uint32_t elapsedUs = 0u; elapsedUs < startBudgetUs; ) {
 		uint8_t upd0 = 0u;
-		if (!scdcReadRetry(FrlTrainStage::FrlStartPoll, kScdcUpdateFlags0, &upd0, 1u)) {
-			return res;
+		if (!hw.scdcRead(hw.cookie, ddcLine, kScdcUpdateFlags0, &upd0, 1u)) {
+			recordDiag(FrlTrainStage::FrlStartPoll, kScdcUpdateFlags0);
+			hw.delayUs(hw.cookie, kFrlPollNackBackoffUs);
+			elapsedUs += kFrlPollNackBackoffUs;
+			continue;
 		}
+		frlStartAnyReadOk = true;
 		res.diag.upd0 = upd0;
 		if ((upd0 & kScdcUpdFrlStart) != 0u) {
 			const uint8_t clr = kScdcUpdFrlStart;
@@ -1006,13 +1033,14 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			break;
 		}
 		hw.delayUs(hw.cookie, 1000u);
+		elapsedUs += 1000u;
 	}
 	if (!frlStarted) {
 		const uint8_t zero = 0u;
 		(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
 		(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
 		recordDiag(FrlTrainStage::FrlStartPoll, kScdcUpdateFlags0);
-		res.status = FrlTrainStatus::FrlStartTimeout;
+		res.status = frlStartAnyReadOk ? FrlTrainStatus::FrlStartTimeout : FrlTrainStatus::ScdcIoError;
 		return res;
 	}
 
@@ -1798,12 +1826,25 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		return res;
 	}
 
+	auto scdcWriteBounded = [&](uint8_t off, const uint8_t *src, uint32_t len) -> bool {
+		if (!hw.scdcWrite) return false;
+		for (uint32_t attempt = 0u; attempt < kFrlScdcMaxRetries; ++attempt) {
+			if (hw.scdcWrite(hw.cookie, route.ddcLine, off, src, len)) {
+				return true;
+			}
+			if (attempt + 1u < kFrlScdcMaxRetries) {
+				hw.delayUs(hw.cookie, kFrlScdcRetryBackoffUs);
+			}
+		}
+		return false;
+	};
+
 	// 3. Reprogram PHY / FRL or TMDS clock (+ SCDC scrambling & 1/40 clock ratio).
 	if (plan.transport == HdmiTransport::HdmiFrl) {
 		// Clear TMDS scrambling/clock-ratio bits before entering FRL.
 		if (hw.scdcWrite) {
 			const uint8_t tmdsZero = 0u;
-			if (!hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &tmdsZero, 1u)) {
+			if (!scdcWriteBounded(kScdcTmdsConfig, &tmdsZero, 1u)) {
 				res.status = HdmiSwitchStatus::ScdcFailed;
 				rollback();
 				return res;
@@ -1925,8 +1966,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		if (plan.scrambling || prior.scdcPresent) {
 			if (hw.scdcWrite) {
 				const uint8_t srcVer = 1u;
-				(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcSourceVersion, &srcVer, 1u);
-				if (!hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u)) {
+				(void)scdcWriteBounded(kScdcSourceVersion, &srcVer, 1u);
+				if (!scdcWriteBounded(kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u)) {
 					if (plan.scrambling) {
 						res.status = HdmiSwitchStatus::ScdcFailed;
 						rollback();
@@ -2436,8 +2477,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		    ((curTmdsCfg & wantMask) != (plan.scdcTmdsConfig & wantMask));
 		if (needReassert) {
 			const uint8_t srcVer = 1u;
-			(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcSourceVersion, &srcVer, 1u);
-			(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u);
+			(void)scdcWriteBounded(kScdcSourceVersion, &srcVer, 1u);
+			(void)scdcWriteBounded(kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u);
 		}
 	}
 
