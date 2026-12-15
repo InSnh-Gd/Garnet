@@ -84,6 +84,8 @@ struct GarnetTelemetryV2 {
 #define GARNET_TELEM3_VCLK              (1u << 9)
 #define GARNET_TELEM3_PCIE_LINK         (1u << 10)
 #define GARNET_TELEM3_VRAM_LARGEST_FREE (1u << 11)
+#define GARNET_TELEM3_GFX_VOLTAGE       (1u << 12)
+#define GARNET_TELEM3_GFX_CURRENT       (1u << 13)
 
 struct GarnetTelemetryV3 {
     uint32_t valid_mask;
@@ -99,10 +101,11 @@ struct GarnetTelemetryV3 {
     uint32_t vclk_mhz;
     uint32_t pcie_gen;
     uint32_t pcie_width;
-    uint32_t reserved0;
+    uint32_t gfx_voltage_mv;
     uint64_t vram_largest_free_bytes;
     uint64_t slab_free_bytes;
-    uint64_t reserved1;
+    uint32_t gfx_current_ma;
+    uint32_t reserved1;
 };
 
 /* ---- Accelerator factory mask, hook classes, MM ops, and trace IDs ---- */

@@ -86,6 +86,11 @@ bool allowlist_strict_on() {
     return rdna4native::g4::latch_is_on(v);
 }
 
+bool n1c_app_denied_lockfree(const char *comm) {
+    if (!comm || comm[0] == '\0') return false;
+    return rdna4native::g4::dl_contains(gDenyList, rdna4a_comm_key(comm));
+}
+
 bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut) {
     n1c_ensure_locks();
     const bool strict = allowlist_strict_on();
@@ -128,20 +133,9 @@ void n1c_video_strike(uint64_t appKey) {
 }
 
 // ---- Shared non-WindowServer VRAM / visible-VRAM budget --------------------
-uint64_t app_vram_cap_bytes() {
-    if (!gCtx) return 0ull;
-    const uint64_t total = gCtx->gmc.real_vram_size;
-    return (total * 3ull) / 4ull; // Leave 25% VRAM headroom for WindowServer & PTs
-}
+namespace {
 
-uint64_t app_vis_cap_bytes() {
-    if (!gCtx) return 0ull;
-    const uint64_t vis = gCtx->gmc.visible_vram_size;
-    if (rdna4native::g4::is_full_bar_visible(vis)) {
-        return (vis * 3ull) / 4ull; // Full-BAR: leave 25% VRAM headroom for WindowServer & PTs
-    }
-    // Small-BAR (e.g. 256 MiB BAR0): cap non-WS visible VRAM via g4::appvis_cap_bytes()
-    // (default 64 MiB) and <= vram_alloc.size() / 2 so apps cannot starve WindowServer or PTs.
+uint64_t app_vis_boot_cap_bytes() {
     uint64_t bootCap = __atomic_load_n(&gAppVisCapBootBytes, __ATOMIC_ACQUIRE);
     if (bootCap == 0ull) {
         uint32_t argMiB = 0u;
@@ -152,10 +146,31 @@ uint64_t app_vis_cap_bytes() {
         bootCap = rdna4native::g4::appvis_cap_bytes(present, argMiB);
         __atomic_store_n(&gAppVisCapBootBytes, bootCap, __ATOMIC_RELEASE);
     }
-    const uint64_t halfPool = gCtx->gmc.vram_alloc.is_inited()
-                                  ? (gCtx->gmc.vram_alloc.size() / 2ull)
-                                  : (vis / 2ull);
-    return (bootCap < halfPool) ? bootCap : halfPool;
+    return bootCap;
+}
+
+} // namespace
+
+uint64_t app_vram_cap_bytes_for(uint64_t visPool, uint64_t hiPool,
+                                uint64_t visibleVram, uint64_t realVram) {
+    const uint64_t bootCap = rdna4native::g4::is_full_bar_visible(visibleVram)
+        ? 0ull : app_vis_boot_cap_bytes();
+    return rdna4native::g4::app_vram_cap(visPool, hiPool, visibleVram, realVram, bootCap);
+}
+
+uint64_t app_vram_cap_bytes() {
+    if (!gCtx) return 0ull;
+    const uint64_t visPool = gCtx->gmc.vram_alloc.is_inited() ? gCtx->gmc.vram_alloc.size() : 0ull;
+    const uint64_t hiPool  = gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.size() : 0ull;
+    return app_vram_cap_bytes_for(visPool, hiPool, gCtx->gmc.visible_vram_size, gCtx->gmc.real_vram_size);
+}
+
+uint64_t app_vis_cap_bytes() {
+    if (!gCtx) return 0ull;
+    const uint64_t visPool = gCtx->gmc.vram_alloc.is_inited() ? gCtx->gmc.vram_alloc.size() : 0ull;
+    const uint64_t vis     = gCtx->gmc.visible_vram_size;
+    const uint64_t bootCap = rdna4native::g4::is_full_bar_visible(vis) ? 0ull : app_vis_boot_cap_bytes();
+    return rdna4native::g4::app_vis_cap(visPool, vis, bootCap);
 }
 
 bool app_budget_take(Session *s, uint64_t bytes, bool vis) {

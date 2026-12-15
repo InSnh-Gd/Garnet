@@ -8,11 +8,12 @@
 //       on any RIP-relative, branch, call, or unrecognized opcode) and encodes
 //       a 14-byte absolute detour + executable trampoline.
 //    4. Enforces strict fail-closed Seatbelt exemption policy: only when
-//       Seatbelt already denied a VM_PROT_EXECUTE mmap from com.apple.WebKit*
-//       (or VTDecoderXPCServ*/VTEncoderXPCServ*/replayd when enabled via
-//       garnet-gva / vcnctl) targeting an exact root-owned, non-group/world-
-//       writable installed binary under /Library/GPUBundles/{GarnetMetal,
-//       GarnetVADriver}.bundle/ on an exec mount.
+//       Seatbelt already denied a VM_PROT_EXECUTE mmap from a non-denylisted
+//       process (blocking null/empty names, kernel_task/launchd/amfid/
+//       securityd/trustd, and dynamic app-denylist entries) targeting an exact
+//       root-owned, non-group/world-writable installed binary under
+//       /Library/GPUBundles/{GarnetMetal,GarnetVADriver}.bundle/ on an exec
+//       mount (with GarnetVADriver.bundle gated by garnet-gva / vcnctl).
 //
 #pragma once
 
@@ -505,29 +506,50 @@ inline bool is_vt_xpc_proc_name(const char *procName) {
     return false;
 }
 
-inline bool is_allowed_mmap_proc(const char *procName, bool vtXpcEnabled) {
-    if (is_webkit_proc_name(procName)) return true;
-    return vtXpcEnabled && is_vt_xpc_proc_name(procName);
+inline bool is_denied_mmap_proc(const char *procName) {
+    if (!procName || procName[0] == '\0') return true;
+    static constexpr const char *kDeniedProcs[] = {
+        "kernel_task",
+        "launchd",
+        "amfid",
+        "securityd",
+        "trustd",
+    };
+    for (const char *denied : kDeniedProcs) {
+        if (cstr_equals(procName, denied)) return true;
+    }
+    return false;
+}
+
+inline bool is_allowed_mmap_proc(const char *procName, bool dynamicDenied = false) {
+    return !dynamicDenied && !is_denied_mmap_proc(procName);
 }
 
 inline bool is_safe_root_file_attrs(bool attrsValid, uint32_t fileUid, uint32_t fileMode) {
     return attrsValid && fileUid == 0u && (fileMode & 0022u) == 0u;
 }
 
-inline bool is_garnet_bundle_path(const char *path) {
+inline bool is_garnet_metal_bundle_path(const char *path) {
     if (!path) return false;
-    static constexpr const char *kAllowedPaths[] = {
+    static constexpr const char *kAllowedMetalPaths[] = {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",
-        "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
     };
-    for (const char *allowed : kAllowedPaths) {
+    for (const char *allowed : kAllowedMetalPaths) {
         if (cstr_equals(path, allowed)) return true;
     }
     return false;
+}
+
+inline bool is_garnet_gva_bundle_path(const char *path) {
+    return cstr_equals(path, "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver");
+}
+
+inline bool is_garnet_bundle_path(const char *path) {
+    return is_garnet_metal_bundle_path(path) || is_garnet_gva_bundle_path(path);
 }
 
 // Fail-closed runtime policy for _mac_file_check_mmap.
@@ -535,13 +557,17 @@ inline bool should_allow_webkit_mmap(int origRet, bool hasMaxProt, int prot,
                                      const char *procName, bool isRegularFile,
                                      bool mountNoExec, const char *path,
                                      bool attrsValid, uint32_t fileUid, uint32_t fileMode,
-                                     bool vtXpcEnabled = false) {
+                                     bool vtXpcEnabled = false, bool dynamicDenied = false) {
     if (origRet == 0) return false;                       // fast path: already allowed
     if (!hasMaxProt) return false;
     if ((prot & kVmProtExecute) == 0) return false;       // only executable mapping denials
-    if (!is_allowed_mmap_proc(procName, vtXpcEnabled)) return false;
+    if (!is_allowed_mmap_proc(procName, dynamicDenied)) return false;
     if (!isRegularFile || mountNoExec) return false;      // regular file on exec-capable mount
-    if (!is_garnet_bundle_path(path)) return false;       // exact installed Garnet bundle binaries only
+    if (is_garnet_gva_bundle_path(path)) {
+        if (!vtXpcEnabled) return false;                  // garnet-gva=0 / vcnctl disables GarnetVADriver
+    } else if (!is_garnet_metal_bundle_path(path)) {
+        return false;                                     // exact installed Garnet bundle binaries only
+    }
     if (!is_safe_root_file_attrs(attrsValid, fileUid, fileMode)) return false; // root-owned, non-g/w writable
     return true;
 }

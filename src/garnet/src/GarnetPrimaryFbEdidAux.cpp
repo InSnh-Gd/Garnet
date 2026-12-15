@@ -171,9 +171,10 @@ struct RawI2cDdcEnv {
 
 bool read_i2c_edid_blocks(const EdidMmioGuard &m, const rdna4ddcpad::DdcPadHw &padHw,
                           GarnetDriver *driver, uint64_t ownerId,
-                          uint32_t line, uint8_t outBuf[256], size_t *outLen) {
-    if (!outBuf || !outLen || line >= rdna4ddcpad::kMaxDdcLines) return false;
+                          uint32_t line, uint8_t *outBuf, size_t maxBlocks, size_t *outLen) {
+    if (!outBuf || !outLen || maxBlocks == 0u || line >= rdna4ddcpad::kMaxDdcLines) return false;
     *outLen = 0u;
+    if (maxBlocks > rdna4edidmodes::MaxBlocks) maxBlocks = rdna4edidmodes::MaxBlocks;
 
     bool isAux = false;
     const bool havePad = rdna4ddcpad::is_ddc_pad_aux(padHw, static_cast<uint8_t>(line), &isAux);
@@ -188,28 +189,31 @@ bool read_i2c_edid_blocks(const EdidMmioGuard &m, const rdna4ddcpad::DdcPadHw &p
         }
     }
 
-    bzero(outBuf, 256u);
+    bzero(outBuf, maxBlocks * rdna4edidmodes::BlockSize);
+    bool segNack = false;
     if (driver && rdna4dcn::bind(driver) == 0u) {
-        if (rdna4dcn::ddcEdidRead(driver, line, outBuf) && rdna4edidmodes::baseBlockValid(outBuf)) {
-            const bool extValid = (outBuf[126] >= 1u) && rdna4edidmodes::blockChecksumOk(outBuf + 128u);
-            *outLen = extValid ? 256u : 128u;
+        size_t got = 0u;
+        if (rdna4dcn::ddcEdidReadBlocks(driver, line, outBuf, maxBlocks, &got, &segNack) &&
+            got >= rdna4edidmodes::BlockSize && rdna4edidmodes::baseBlockValid(outBuf)) {
+            *outLen = got;
+            if (segNack) {
+                RDNA4LOG("primary-fb: DDC%u segment pointer 0x30 NACK; fell back to %zu B", line, got);
+            }
             return true;
         }
         return false;
     }
 
-    // Early start() fallback before GarnetDriver binds: direct allowlisted DC_I2C read.
+    // Early start() fallback before GarnetDriver binds: direct allowlisted DC_I2C E-DDC read (up to 8 blocks).
     RawI2cDdcEnv env { &m, false };
-    const rdna4dr::DdcResult b0 = rdna4dr::ddc_read(env, line, 0u);
-    if (b0.status == RDNA4DR_OK && rdna4edidmodes::baseBlockValid(b0.data)) {
-        memcpy(outBuf, b0.data, 128u);
-        *outLen = 128u;
-        if (b0.data[126] >= 1u) {
-            const rdna4dr::DdcResult b1 = rdna4dr::ddc_read(env, line, 1u);
-            if (b1.status == RDNA4DR_OK && rdna4edidmodes::blockChecksumOk(b1.data)) {
-                memcpy(outBuf + 128u, b1.data, 128u);
-                *outLen = 256u;
-            }
+    size_t got = 0u;
+    bool wrapped = false;
+    if (rdna4dr::ddc_read_edid_multiblock(env, line, outBuf, maxBlocks, &got, &wrapped, &segNack) == RDNA4DR_OK &&
+        got >= rdna4edidmodes::BlockSize && rdna4edidmodes::baseBlockValid(outBuf)) {
+        *outLen = got;
+        if (segNack || wrapped) {
+            RDNA4LOG("primary-fb: early DDC%u E-DDC fallback (%zu B, segNack=%u wrapped=%u)",
+                     line, got, segNack ? 1u : 0u, wrapped ? 1u : 0u);
         }
         return true;
     }
@@ -387,12 +391,13 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 __atomic_store_n(&fDisplayConnectedAtomic, 1u, __ATOMIC_RELEASE);
                 gotEdid = true;
             } else if (live.aux < rdna4ddcpad::kMaxDdcLines) {
-                // Passive DP++ I2C EDID fallback on the same connector line.
+                // Passive DP++ I2C EDID fallback on the same connector line (up to 8 blocks / 1024 B).
                 size_t i2cGot = 0u;
-                if (read_i2c_edid_blocks(mmio, padHw, driver, ownerId, live.aux, buf, &i2cGot) &&
+                if (read_i2c_edid_blocks(mmio, padHw, driver, ownerId, live.aux, buf, maxStoredBlocks, &i2cGot) &&
                     i2cGot >= rdna4edidmodes::BlockSize) {
-                    memcpy(fEdid, buf, i2cGot);
-                    fEdidLen = i2cGot;
+                    const size_t copyLen = (i2cGot > sizeof(fEdid)) ? sizeof(fEdid) : i2cGot;
+                    memcpy(fEdid, buf, copyLen);
+                    fEdidLen = copyLen;
                     fDdcLine = live.aux;
                     fDisplayConnected = true;
                     __atomic_store_n(&fDisplayConnectedAtomic, 1u, __ATOMIC_RELEASE);
@@ -451,10 +456,11 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
         for (uint32_t idx = 0u; idx < nProbe; ++idx) {
             const uint32_t line = probeOrder[idx];
             size_t got = 0u;
-            if (read_i2c_edid_blocks(mmio, padHw, driver, ownerId, line, buf, &got) &&
+            if (read_i2c_edid_blocks(mmio, padHw, driver, ownerId, line, buf, maxStoredBlocks, &got) &&
                 got >= rdna4edidmodes::BlockSize) {
-                memcpy(fEdid, buf, got);
-                fEdidLen = got;
+                const size_t copyLen = (got > sizeof(fEdid)) ? sizeof(fEdid) : got;
+                memcpy(fEdid, buf, copyLen);
+                fEdidLen = copyLen;
                 fIsDp    = false;
                 fDdcLine = line;
                 const uint32_t pin = (haveLive && live.hpd < 4u) ? live.hpd : line;
@@ -495,6 +501,10 @@ void AMDGarnetPrimaryFramebuffer::decodeEdidCapsLocked() {
         rdna4edidmodes::parseCtaColorCaps(fEdid, fEdidLen, &fCtaCaps);
     }
     (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    const bool dpAdaptive = fDpcdCaps.valid && fDpcdCaps.msaTimingParIgnore;
+    const bool dpAsSdp = dpAdaptive && fDpcdCaps.adaptiveSyncSdpSupported;
+    (void)rdna4vrr::parseEdidVrrCaps(fEdid, fEdidLen, &fVrr.caps, dpAdaptive, dpAsSdp, isDp);
 }
 
 void AMDGarnetPrimaryFramebuffer::publishEdidProperty() {
@@ -523,6 +533,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     rdna4_agdc_port_state agdcSnap {};
     bool publishRange = false;
     bool publishScaler = false;
+    bool allowRotate = false;
     bool fullBar = true;
     uint32_t consoleW = 0u;
     uint32_t consoleH = 0u;
@@ -540,38 +551,25 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
     publishRange = fHdrAdvOn;
     publishScaler = desktopMetalBackedLocked() && fModes.allowScaledModes;
+    allowRotate = publishScaler && fRotateAllowed;
     fullBar = rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
     consoleW = fModes.consoleWidth;
     consoleH = fModes.consoleHeight;
 
     uint64_t maxPclk = 600000000ULL;
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default
-    if (!isDp) {
-        rdna4fbprimary::hdmiNonFrlTimingLimits(
-            fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &maxPclk, &maxBwBps);
-    }
+    bool hdmiDscCap = false;
     const bool allowUhbr = uhbr_boot_arg_allowed();
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm, allowUhbr);
-    } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-               rdna4dcn::hdmiFrlPhyReady() &&
-               fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
-               fHdmiCaps.maxFrlRateCode > 0u) {
-        const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
-        const rdna4hdmi::FrlRateSpec spec =
-            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-        if (spec.effectivePayloadKbps > 0ULL) maxBwBps = spec.effectivePayloadKbps * 1000ULL;
-        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-        if (fMaxDispClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (fMaxDppClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (frlMaxHz > maxPclk) maxPclk = frlMaxHz;
+    } else if (!isDp) {
+        const bool allowHdmiFrl = fActiveOutput.found && !fActiveOutput.isDp &&
+                                  rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            &maxPclk, &maxBwBps, &hdmiDscCap);
     }
     if (isDp && fDpcdCaps.valid) {
         const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)
@@ -593,7 +591,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool dpDscUsable =
         isDp && canDpSwitch && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk &&
         rdna4modeset::validateDscSinkStatic(fDpcdCaps, 8u, 8u * 16u, nullptr, allowOdm);
-    if (dpDscUsable) {
+    if (dpDscUsable || hdmiDscCap) {
         maxBwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
             maxBwBps, maxPclk, /*dscEffective=*/true, sinkBpc, gatedColorCap);
     }
@@ -614,7 +612,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     agdcSnap.has_aux           = (isDp && (!fActiveOutput.found || fActiveOutput.auxValid)) ? 1u : 0u;
     agdcSnap.has_ddc           = (!isDp || fEdidLen >= rdna4edidmodes::BlockSize) ? 1u : 0u;
     agdcSnap.mst_supported     = 0u;
-    agdcSnap.dsc_supported     = (isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported) ? 1u : 0u;
+    agdcSnap.dsc_supported     = ((isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported) || hdmiDscCap) ? 1u : 0u;
     agdcSnap.dsc_active        = fDscOn ? 1u : 0u;
     agdcSnap.hdr_capable       = ((caps.supportedDynamicRangeModes & 0x0002u) != 0u) ? 1u : 0u;
     agdcSnap.hdr_active        = fHdrActive ? 1u : 0u;
@@ -633,6 +631,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     agdcSnap.colorimetry        = activeColor.colorimetry;
     agdcSnap.dynamic_range      = activeColor.dynamicRange;
     agdcSnap.dsc_bpp_x16        = fDscOn ? fDscBppX16 : 0u;
+    agdcSnap.desktop_metal_backed = desktopMetalBackedLocked() ? 1u : 0u;
     agdcSnap.max_pipes          = rdna4det::kNumPipes;
 
     if (publishRange) {
@@ -655,11 +654,14 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, dscMaxSlicePerLine) == 0x10cu,
                       "IODisplayTimingRangeV2 dscMaxSlicePerLine offset drift");
 
-        const bool dscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk;
+        const bool dpDscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk;
+        const bool dscCap = dpDscCap || hdmiDscCap;
+        const uint32_t dscSliceW = dpDscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth)
+                                            : (hdmiDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u);
+        const bool dscBp = dpDscCap ? ((fDpcdCaps.dscBlockPred & 1u) != 0u) : hdmiDscCap;
+        const bool vrrSupported = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
         const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
-            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap,
-            dscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth) : 0u,
-            dscCap && ((fDpcdCaps.dscBlockPred & 1u) != 0u));
+            caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap, dscSliceW, dscBp, vrrSupported);
 
         tr.version                        = s.version;
         tr.minPixelClock                  = s.minPixelClock;
@@ -758,7 +760,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         IODisplayScalerInformation si {};
         bzero(&si, sizeof(si));
         const rdna4fbprimary::ScalerInfoSpec ss =
-            rdna4fbprimary::buildScalerInfoSpec(fullBar, consoleW, consoleH);
+            rdna4fbprimary::buildScalerInfoSpec(fullBar, consoleW, consoleH, allowRotate);
         si.version             = ss.version;
         si.scalerFeatures      = ss.scalerFeatures;
         si.maxHorizontalPixels = ss.maxHorizontalPixels;

@@ -50,6 +50,8 @@ struct MockIo {
 	uint32_t wakeEnWrites { 0u };
 	uint32_t stateStsClears { 0u };
 	uint32_t intStsClears { 0u };
+	bool customPinSense { false };
+	uint32_t pinSenseByNid[16] {};
 	std::vector<Verb> verbs;
 
 	MockIo() {
@@ -261,6 +263,9 @@ struct MockIo {
 			return (connListEnabled && nid == 5u) ? connListWord : 0u;
 		}
 		if (verb == rdna4hda::kVerbGetPinSense) {
+			if (customPinSense) {
+				return (nid < 16u) ? pinSenseByNid[nid] : 0u;
+			}
 			return nid == 5u ? 0xC0000000u : 0u;
 		}
 		if (verb == rdna4hda::kVerbGetPowerState) {
@@ -828,6 +833,112 @@ void testSlowBootRecoveryAndSecondaryAudioFb() {
 	       == rdna4hda::AudioFbChoice::None);
 }
 
+void testMultiheadPinEldPreferenceAndTargetSelection() {
+	// 1. Pin selection when pin 0 (NID 3) is absent (PD=0) and secondary pin 2 (NID 7) is present (PD=1, ELDV=1).
+	{
+		MockIo io;
+		io.customPinSense = true;
+		io.pinSenseByNid[3] = 0u;          // EP 0: primary DP with no audio (presence=0)
+		io.pinSenseByNid[5] = 0u;          // EP 1: absent
+		io.pinSenseByNid[7] = 0xC0000000u; // EP 2: secondary HDMI active (PD=1, ELDV=1)
+		io.pinSenseByNid[9] = 0u;
+
+		rdna4hda::Controller<MockIo> ctl(io);
+		uint32_t corb[256] {};
+		uint32_t rirb[512] {};
+		io.corb = corb;
+		io.rirb = rirb;
+		assert(ctl.probe(nullptr).ok());
+		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+		rdna4hda::Topology topo {};
+		assert(ctl.discoverTopology(&topo).ok());
+
+		uint32_t pinIdx = 99u, presence = 0u;
+		// Auto-select (0xFFFFFFFF) picks pin 2 (NID 7, EP 2).
+		assert(ctl.selectPin(topo, 0xFFFFFFFFu, &pinIdx, &presence).ok());
+		assert(pinIdx == 2u && topo.pins[pinIdx].nid == 7u);
+		assert((presence & (rdna4hda::kPinSensePresence | rdna4hda::kPinSenseEldValid)) ==
+		       (rdna4hda::kPinSensePresence | rdna4hda::kPinSenseEldValid));
+
+		// Even with stale hint=0, absent pin 0 yields to present pin 2.
+		assert(ctl.selectPin(topo, 0u, &pinIdx, &presence).ok());
+		assert(pinIdx == 2u && topo.pins[pinIdx].nid == 7u);
+
+		// Explicit endpoint 2 selects pin 2 directly.
+		assert(ctl.selectPinForEndpoint(topo, 2u, &pinIdx, &presence).ok());
+		assert(pinIdx == 2u && topo.pins[pinIdx].nid == 7u);
+	}
+
+	// 2. Auto-select prefers PD=1 + ELDV=1 (secondary pin 3 / NID 9) over PD=1 + ELDV=0 (pin 0 / NID 3).
+	{
+		MockIo io;
+		io.customPinSense = true;
+		io.pinSenseByNid[3] = rdna4hda::kPinSensePresence; // PD=1, ELDV=0
+		io.pinSenseByNid[9] = rdna4hda::kPinSensePresence | rdna4hda::kPinSenseEldValid; // PD=1, ELDV=1
+
+		rdna4hda::Controller<MockIo> ctl(io);
+		uint32_t corb[256] {};
+		uint32_t rirb[512] {};
+		io.corb = corb;
+		io.rirb = rirb;
+		assert(ctl.probe(nullptr).ok());
+		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+		rdna4hda::Topology topo {};
+		assert(ctl.discoverTopology(&topo).ok());
+
+		uint32_t pinIdx = 99u, presence = 0u;
+		assert(ctl.selectPin(topo, 0xFFFFFFFFu, &pinIdx, &presence).ok());
+		assert(pinIdx == 3u && topo.pins[pinIdx].nid == 9u);
+
+		// Dual simultaneous monitors with PD=1 + ELDV=1: explicit endpoint hint routes to each!
+		io.pinSenseByNid[3] = rdna4hda::kPinSensePresence | rdna4hda::kPinSenseEldValid;
+		assert(ctl.selectPinForEndpoint(topo, 0u, &pinIdx, &presence).ok());
+		assert(pinIdx == 0u && topo.pins[pinIdx].nid == 3u);
+		assert(ctl.selectPinForEndpoint(topo, 3u, &pinIdx, &presence).ok());
+		assert(pinIdx == 3u && topo.pins[pinIdx].nid == 9u);
+	}
+
+	// 3. Multi-display target selection & endpointHint discovery rules.
+	assert(rdna4hda::hdau_audio_state_ready("active (HDMI dig2 ep2 48000Hz 2ch)"));
+	assert(rdna4hda::hdau_audio_state_ready("ready (DP dig0 ep0 48000Hz 2ch)"));
+	assert(!rdna4hda::hdau_audio_state_ready("unsupported"));
+	assert(!rdna4hda::hdau_audio_state_ready("disabled"));
+	assert(!rdna4hda::hdau_audio_state_ready(nullptr));
+
+	// Primary DP has AudioState="unsupported" (0ch), secondary HDMI nub on EP 2 is ready.
+	const rdna4hda::AudioTargetCandidate silentPriPlusSecHdmi[] = {
+		{ /*isPrimary=*/true,  /*isNub=*/false, /*hasAudioSink=*/false, /*stateReady=*/false, /*endpoint=*/0u },
+		{ /*isPrimary=*/false, /*isNub=*/false, /*hasAudioSink=*/true,  /*stateReady=*/true,  /*endpoint=*/2u },
+		{ /*isPrimary=*/false, /*isNub=*/true,  /*hasAudioSink=*/true,  /*stateReady=*/true,  /*endpoint=*/2u },
+	};
+	// Default endpoint discovery skips silent primary EP 0 and returns secondary EP 2!
+	assert(rdna4hda::hdau_pick_default_endpoint(silentPriPlusSecHdmi, 3u) == 2u);
+	// Auto target selection picks SecondaryNub (index 2) over thin SecondaryFb (index 1) and silent PrimaryFb (index 0).
+	assert(rdna4hda::hdau_select_audio_target(silentPriPlusSecHdmi, 3u, 0xFFFFFFFFu) == 2);
+	// Explicit endpoint 2 routes to SecondaryNub (index 2) so kGarnetAudioSetRateMessage hits the nub directly.
+	assert(rdna4hda::hdau_select_audio_target(silentPriPlusSecHdmi, 3u, 2u) == 2);
+
+	// Dual simultaneous audio monitors: Primary DP on EP 0 + Secondary HDMI on EP 2 + Tertiary HDMI on EP 3.
+	const rdna4hda::AudioTargetCandidate multiAudio[] = {
+		{ true,  false, true, true, 0u },
+		{ false, true,  true, true, 2u },
+		{ false, true,  true, true, 3u },
+	};
+	assert(rdna4hda::hdau_pick_default_endpoint(multiAudio, 3u) == 0u);
+	assert(rdna4hda::hdau_select_audio_target(multiAudio, 3u, 0u) == 0);
+	assert(rdna4hda::hdau_select_audio_target(multiAudio, 3u, 2u) == 1);
+	assert(rdna4hda::hdau_select_audio_target(multiAudio, 3u, 3u) == 2);
+
+	// When no monitor is audio-ready, default endpoint returns 0xFFFFFFFF (auto-detect via pin sense)
+	// and target falls back to PrimaryFb if present.
+	const rdna4hda::AudioTargetCandidate noneReady[] = {
+		{ true,  false, false, false, 0u },
+		{ false, true,  false, false, 0xFFFFFFFFu },
+	};
+	assert(rdna4hda::hdau_pick_default_endpoint(noneReady, 2u) == 0xFFFFFFFFu);
+	assert(rdna4hda::hdau_select_audio_target(noneReady, 2u, 0xFFFFFFFFu) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -844,6 +955,7 @@ int main() {
 	testAmdPinInitAndRouteVerbOrdering();
 	testShutdownLink();
 	testSlowBootRecoveryAndSecondaryAudioFb();
+	testMultiheadPinEldPreferenceAndTargetSelection();
 	printf("hda_controller_test: PASS\n");
 	return 0;
 }

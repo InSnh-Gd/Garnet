@@ -19,7 +19,7 @@
 
 | Files | Responsibilities |
 | --- | --- |
-| `main.swift` | Entrypoint dispatching `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `dual-display`, `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog`, `vt-run`, `app-profile`, `launch`, `denylist`, and `export-*` |
+| `main.swift` | Entrypoint dispatching `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `multi-display`, `display-options`, `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog`, `vt-run`, `app-profile`, `launch`, `denylist`, and `export-*` |
 | `CacheCLI.swift`, `FXCLI.swift`, `OpenGLCLI.swift`, `VulkanCLI.swift` | Subcommand handlers for `cache`, `fx` / `plugin`, `opengl`, and `vulkan` management |
 | `TraceCLI.swift` | `garnetctl trace` reader for `'GRNT'` ABI 2.1 dual-clock GPU timeline trace ring (selectors `57` and `58`) |
 

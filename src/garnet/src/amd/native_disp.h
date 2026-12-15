@@ -23,6 +23,7 @@ void exclusive_wait(bool enter);
 
 // Display latch (default ON unless garnet-metal-disp=0).
 bool     rdna4disp_latched_on(void);
+bool     rdna4disp_vram_flip_enabled(void);
 void     rdna4disp_latch_boot_args(void);
 uint32_t rdna4disp_fact_bits(void);
 uint32_t garnetmetal_factory_mask_now(void);
@@ -40,6 +41,8 @@ uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],
 void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);
 void     rdna4disp_on_hung_latched(void);
 void     rdna4disp_on_mode_change(void);
+void     rdna4disp_on_primary_modeset(bool restoreHw = true);
+void     rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk);
 void     rdna4disp_on_unlink(void);
 void     rdna4disp_shutdown(void);
 
@@ -47,3 +50,4 @@ void     rdna4disp_shutdown(void);
 bool     rdna4disp_refresh_pipes(void);
 bool     rdna4disp_pipe_adopted(void);
 bool     rdna4disp_is_armed(void);
+bool     rdna4disp_ws_rearm_pending(void);

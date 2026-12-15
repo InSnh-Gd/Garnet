@@ -515,7 +515,10 @@ static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
     sc.border = 1;
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
-    sc.as = 4; /* ClampToZero overrides opaque white/black -> INT_TRANSPARENT_BLACK */
+    sc.as = 4; /* ClampToZero preserves opaque black rather than overriding it */
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    sc.border = 0; /* Explicit transparent black -> INT_TRANSPARENT_BLACK */
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
 }
@@ -651,6 +654,78 @@ static void test_128_texture_mps_push_fields_and_limit(void) {
     free(plan);
 }
 
+static void test_small_bar_bindless_budget_scaling_and_oom_halving(void) {
+    const rdna4x_v4_heap_caps_t full = rdna4x_v4_clamp_heap_caps(
+        1048576u, 1048576u, 1048576u, 1048576u, 1048576u);
+    assert(full.sampled_images == 65536u && full.storage_images == 131072u &&
+           full.samplers_per_array == 4000u && full.tex_slots == 65536u);
+    const uint64_t fullBytes = rdna4x_v4_estimate_bindless_pool_bytes(&full);
+    assert(fullBytes > (14ull << 20) && fullBytes < (16ull << 20));
+
+    /* 1. Full-BAR (>= 1 GiB) and WindowServer keep full caps unchanged. */
+    const rdna4x_v4_heap_caps_t fullBarApp =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 16ull << 30, 0);
+    assert(fullBarApp.sampled_images == full.sampled_images &&
+           fullBarApp.storage_images == full.storage_images &&
+           fullBarApp.samplers_per_array == full.samplers_per_array);
+
+    const rdna4x_v4_heap_caps_t smallBarWs =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 256ull << 20, 1);
+    assert(smallBarWs.sampled_images == full.sampled_images &&
+           smallBarWs.storage_images == full.storage_images &&
+           smallBarWs.samplers_per_array == full.samplers_per_array);
+
+    const rdna4x_v4_heap_caps_t unknownBar =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 0ull, 0);
+    assert(unknownBar.sampled_images == full.sampled_images);
+
+    /* 2. Small-BAR (256 MiB) non-WS scales down to <= 1 MiB (host_vis / 256) cleanly. */
+    const uint64_t smallBarBytes = 256ull << 20;
+    const rdna4x_v4_heap_caps_t sb =
+        rdna4x_v4_scale_heap_caps_for_budget(full, smallBarBytes, 0);
+    assert(rdna4x_v4_estimate_bindless_pool_bytes(&sb) <= (smallBarBytes / 256ull));
+    assert(sb.sampled_images == 4096u && sb.tex_slots == 4096u &&
+           sb.storage_images == 8192u && sb.level_run_base == 4096u &&
+           sb.level_run_count == 256u && sb.samplers_per_array == 250u);
+
+    /* 3. OOM halving converges monotonically to safe floor (256 images/texels, 64 samplers). */
+    rdna4x_v4_heap_caps_t cur = sb;
+    uint32_t steps = 0u;
+    for (;;) {
+        rdna4x_v4_heap_caps_t next;
+        int shrunk = rdna4x_v4_halve_heap_caps(cur, &next);
+        if (!shrunk) break;
+        assert(rdna4x_v4_estimate_bindless_pool_bytes(&next) <
+               rdna4x_v4_estimate_bindless_pool_bytes(&cur));
+        assert(next.storage_images == next.tex_slots + next.level_run_count * RDNA4X_V4_LEVEL_RUN);
+        assert(next.level_run_base == next.tex_slots);
+        cur = next;
+        steps++;
+        assert(steps < 16u);
+    }
+    assert(cur.sampled_images == 256u && cur.storage_images == 256u &&
+           cur.samplers_per_array == 64u && cur.uniform_texel_bufs == 256u &&
+           cur.storage_texel_bufs == 256u);
+    assert(rdna4x_v4_estimate_bindless_pool_bytes(&cur) < (64ull << 10));
+
+    /* 4. Slot allocator limit clamping drops out-of-range free slots and preserves live next. */
+    rdna4x_v4_slot_alloc_t sa;
+    assert(rdna4x_v4_slot_alloc_init(&sa, 1024u) == 0);
+    uint32_t s1 = rdna4x_v4_slot_alloc_take(&sa);
+    uint32_t s2 = rdna4x_v4_slot_alloc_take(&sa);
+    assert(s1 == 1u && s2 == 2u);
+    rdna4x_v4_slot_alloc_clamp_limit(&sa, 256u);
+    assert(sa.limit == 256u);
+    /* Attempting to clamp below already-allocated next preserves next (no invalidation). */
+    sa.next = 300u;
+    sa.limit = 512u;
+    rdna4x_v4_slot_alloc_give(&sa, 400u);
+    rdna4x_v4_slot_alloc_give(&sa, 100u);
+    rdna4x_v4_slot_alloc_clamp_limit(&sa, 256u);
+    assert(sa.limit == 300u && sa.free_count == 1u && sa.free_list[0] == 100u);
+    rdna4x_v4_slot_alloc_destroy(&sa);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
@@ -659,6 +734,7 @@ int main(void) {
     test_arg_table_inline_bump_allocator();
     test_bicubic_int_channels_set0_push_retire_and_int_sampler();
     test_128_texture_mps_push_fields_and_limit();
+    test_small_bar_bindless_budget_scaling_and_oom_halving();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

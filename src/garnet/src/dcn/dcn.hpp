@@ -9,8 +9,6 @@
 
 class GarnetDriver;
 struct dcn41_dmub_cmd;
-struct rdna4n_scan_query;
-struct rdna4n_scan_status;
 
 namespace amdgpu {
 struct BringupContext;
@@ -83,6 +81,7 @@ struct HealedHpdBatch {
 };
 
 bool primaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
+bool secondaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
 void primaryVblRecoverAckIfNeeded(uint32_t pipeIdx);
 void primaryVblShutdown();
 bool vupdateHealNeeded();
@@ -111,26 +110,7 @@ int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmdList,
                               uint32_t waitUs,
                               struct dcn41_dmub_cmd *replyOut = nullptr);
 
-// Native scanout session lifecycle and surface presentation.
-uint32_t scanQuery(struct rdna4n_scan_query *queryOut);
-uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId);
-uint32_t scanRegister(bool hostVisible,
-                      uint64_t boMcAddr,
-                      uint64_t boByteSize,
-                      uint64_t byteOffset,
-                      uint32_t pitchBytes,
-                      uint32_t widthPx,
-                      uint32_t heightPx,
-                      uint32_t pixelFormat,
-                      uint64_t replyOut[2],
-                      bool hasDcc,
-                      uint32_t sessionId = 0u);
-uint32_t scanPresent(uint64_t slotIdx, uint64_t presentFlags, uint64_t replyOut[3], uint32_t sessionId = 0u);
-uint32_t scanPresentAt(uint64_t slotIdx,
-                       uint64_t presentFlags,
-                       uint64_t targetPresentNs,
-                       uint64_t replyOut[3],
-                       uint32_t sessionId = 0u);
+// VRR pacing, plane format inspection, display transition fences, and VBL sampling.
 void vrrPacingConfigure(uint32_t otg,
                         uint32_t minHz,
                         uint32_t maxHz,
@@ -140,14 +120,8 @@ void vrrPacingConfigure(uint32_t otg,
                         uint64_t pixelClockHz,
                         uint64_t hTotal);
 void vrrPacingDisable();
+void vrrPacingDisableForOtg(uint32_t otg);
 void vrrPacingObserveVbl(uint32_t otg, uint64_t nowNs);
-uint32_t scanStatus(struct rdna4n_scan_status *statusOut);
-uint32_t scanRelease(const char *reason, uint64_t replyOut[2], uint32_t sessionId = 0u);
-uint32_t scanBoGone(uint32_t pinBitmask, uint32_t pinGen, bool forceFullRestore, uint64_t *replyOut);
-void scanShutdown();
-bool modeTrialBusy();
-uint32_t scanGeneration();
-bool scanActive();
 uint32_t planeFormatForOtg(uint32_t otg);
 uint32_t primaryPlaneFormat();
 void displayTransitionBegin();
@@ -172,9 +146,6 @@ struct ScopedDisplayTransition {
 };
 
 bool vblSample(uint64_t *periodNsOut, uint64_t *delayNsOut, uint64_t *nowAbsOut);
-void scanEscape(const char *reason);
-void scanEscapeModeChange(const char *reason);
-void scanLogState();
 
 // Read-only telemetry and DMUB command verbs.
 uint32_t ddcRead(uint64_t arg, uint64_t *out, unsigned outCount);
@@ -193,13 +164,18 @@ uint32_t readSeg(uint32_t segIdx, uint32_t dwordOff);
 bool writeSegAllowlisted(uint32_t segIdx, uint32_t dwordOff, uint32_t value, const char *auditTag);
 bool writeAzaliaSeg2(uint32_t seg2Off, uint32_t value);
 bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]);
+bool ddcEdidReadBlocks(GarnetDriver *drv, uint32_t lineIdx, uint8_t *edidBuf,
+                       size_t maxBlocks, size_t *outLen, bool *outSegNack = nullptr);
 bool ddcEdidRead(GarnetDriver *drv, uint32_t lineIdx, uint8_t edidBuf[256]);
 bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut);
 
+bool multiDisplayLatchedOn();
 bool dualDisplayLatchedOn();
+void autoPreparePersistentSlots(GarnetDriver *drv);
 void autoBringupSecondary(GarnetDriver *drv);
 void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive, bool isShortPulse);
 void autoSecondarySuspendForS3(GarnetDriver *drv);
+void autoSecondaryPrepareShutdown(GarnetDriver *drv, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *drv);
 bool autoSecondaryIsActive();
 void autoSecondaryShutdown();

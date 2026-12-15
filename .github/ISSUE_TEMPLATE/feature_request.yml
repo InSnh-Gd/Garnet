@@ -1,47 +1,35 @@
-name: Feature request
-description: Propose a new driver capability, macOS API integration, or application compatibility improvement.
+name: Feature Request
+description: Propose a new capability, compatibility improvement, or tooling enhancement
 title: "[Feature]: "
-labels: ["enhancement", "triage"]
+labels: ["enhancement"]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        Note: Apple Silicon-only Metal families (`MTLGPUFamilyApple1` through `MTLGPUFamilyApple10`), anti-cheat bypasses, and copying code from non-permissive or closed-source projects are out of scope.
-
-  - type: dropdown
-    id: area
-    attributes:
-      label: Component area
-      options:
-        - Kernel / Display / Power (`Garnet.kext`)
-        - Accelerator / BootKC (`GarnetAccel.kext` / `GarnetPCIBarCompat.kext`)
-        - Metal / Ray Tracing / Shaders (`GarnetMetal.bundle`)
-        - MetalFX / Upscaling / Frame Generation (`garnet-fx` / `garnet-afmf`)
-        - Video / Audio (`garnet-vt` / `garnet-media-ext` / `garnet-display-audio`)
-        - OpenGL / OpenCL / Vulkan
-        - Installer / CLI (`Garnet.app` / `garnetctl` / `GarnetRecover.efi`)
-        - CI / Build / Tooling
-    validations:
-      required: true
-
   - type: textarea
     id: problem
     attributes:
-      label: Problem or use case
-      description: Describe the workload, macOS feature, or application need this would address.
+      label: Problem or limitation
+      description: Describe the workflow, API, GPU SKU, display setup, or UX gap you are hitting today.
+      placeholder: "What cannot be done today, or what fails/degrades?"
     validations:
       required: true
-
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior or technical approach
-      description: Outline expected API/CLI behavior, compatibility constraints, or relevant upstream specifications.
+      label: Proposed behavior & use case
+      description: Describe what Garnet should do and how users or apps would interact with it.
     validations:
       required: true
-
   - type: textarea
-    id: alternatives
+    id: scope
     attributes:
-      label: Alternatives or workarounds considered
-      description: Optional notes on existing boot-args, env toggles, or trade-offs.
+      label: Affected components & alternatives considered
+      description: Optional — note affected subsystems (`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle`, `Garnet.app` / `garnetctl`, media/audio, Mesa/RADV, `metal2vulkan`) and any alternatives or trade-offs.
+    validations:
+      required: false
+  - type: input
+    id: hardware_context
+    attributes:
+      label: Hardware / macOS context
+      description: Optional — GPU SKU, macOS version, and target application or workload.
+      placeholder: "e.g., RX 9070 XT, macOS 26.x, BootKC Full SIP"
+    validations:
+      required: false

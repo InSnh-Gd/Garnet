@@ -669,6 +669,13 @@ void boot_thread_main(void *arg, wait_result_t) {
             break;
         }
 
+        // Pre-create persistent secondary GarnetDisplayNub slots BEFORE GarnetAccel
+        // loads and before WindowServer queries AGDC 0x980, so CoreDisplay sees
+        // the complete framebuffer table at boot and runtime hotplug works in place.
+        if (d && dispOn && primaryFbReady && !stopped_or_capped(gen)) {
+            rdna4dcn::autoPreparePersistentSlots(d);
+        }
+
         // Open offer BEFORE demand-loading org.garnet.accel so the very first
         // GarnetAccelerator::probe() sees GARNET_METAL_LINK_PROPERTY + Linking.
         __atomic_store_n(&gSeq.offerActive, 1u, __ATOMIC_RELEASE);
@@ -880,7 +887,7 @@ void garnet_boot_run(GarnetDriver *d) {
     thread_deallocate(th);
 }
 
-void garnet_boot_cancel(GarnetDriver *d) {
+void garnet_boot_cancel(GarnetDriver *d, bool forSystemShutdown) {
     __atomic_store_n(&gSeq.cancelReq, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.lateLinkOpen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
@@ -888,8 +895,10 @@ void garnet_boot_cancel(GarnetDriver *d) {
 
     if (!gSeq.lock) {
         __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
-        garnet_primary_fb_notify_accel_unavailable(d);
-        rdna4dcn::autoSecondaryShutdown();
+        if (!forSystemShutdown) {
+            garnet_primary_fb_notify_accel_unavailable(d);
+            rdna4dcn::autoSecondaryShutdown();
+        }
         return;
     }
 
@@ -918,14 +927,17 @@ void garnet_boot_cancel(GarnetDriver *d) {
 
     if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
         finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped);
-    } else if (static_cast<garnetboot::State>(__atomic_load_n(&gSeq.stateAtomic, __ATOMIC_ACQUIRE)) !=
+    } else if (!forSystemShutdown &&
+               static_cast<garnetboot::State>(__atomic_load_n(&gSeq.stateAtomic, __ATOMIC_ACQUIRE)) !=
                    garnetboot::State::Armed &&
                __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_store_n(&gSeq.accelUnavailable, 1u, __ATOMIC_RELEASE);
         garnet_primary_fb_notify_accel_unavailable(d);
     }
     disarm_cap();
-    rdna4dcn::autoSecondaryShutdown();
+    if (!forSystemShutdown) {
+        rdna4dcn::autoSecondaryShutdown();
+    }
 }
 
 bool garnet_boot_linking(void) {

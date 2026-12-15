@@ -1,5 +1,5 @@
 /*
- * gm_command_sched.h - Pure C11 command buffer scheduler: bounded multi-CB
+ * gm_command_sched.h - command buffer scheduler: bounded multi-CB
  * pipelining (16-deep compute/app, 4-deep WindowServer, 1-deep serial kill-switch),
  * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
  * CB-scoped Managed dirty upload filtering (+ fail-closed indirect fallback), narrowed
@@ -32,6 +32,15 @@ enum {
     GM_SEG_WORK_RENDER_INDIRECT = (1u << 3),
     GM_SEG_WORK_RENDER_INDEX    = (1u << 4),
     GM_SEG_WORK_RT              = (1u << 5),
+};
+
+/* Pending inter-encoder hazard dirty bits (matching GARNET_SEG_DIRTY_*). */
+enum {
+    GM_SEG_DIRTY_COMPUTE  = (1u << 0),
+    GM_SEG_DIRTY_GRAPHICS = (1u << 1),
+    GM_SEG_DIRTY_TRANSFER = (1u << 2),
+    GM_SEG_DIRTY_RT       = (1u << 3),
+    GM_SEG_DIRTY_FULL     = (1u << 4),
 };
 
 /* Command buffer execution status (matching MTLCommandBufferStatus). */
@@ -195,6 +204,75 @@ static inline gm_event_seg_submit_mode_t gm_event_seg_plan_submit(
     return GM_EVSEG_SUBMIT_SYNC_WAIT;
 }
 
+/* Shared events must NOT be GPU-signaled when the CB/segment still requires a
+ * post-EOP CPU IOSurface writeback publish (standin host_import or non-ioaccel_vram
+ * surface), otherwise consumers wake and read stale IOSurface pixels/seeds before
+ * rdna4RetireCompleted completes gm_cb_publish_iosurface_staging. */
+static inline bool gm_event_seg_can_gpu_signal_shared(
+    gm_event_seg_submit_mode_t mode,
+    bool has_ios_writeback,
+    bool has_non_ioaccel_ios_publish) {
+    if (mode != GM_EVSEG_SUBMIT_ASYNC_TAIL && mode != GM_EVSEG_SUBMIT_GPU_CHAIN) {
+        return false;
+    }
+    return !has_ios_writeback && !has_non_ioaccel_ios_publish;
+}
+
+/* Select ONLY the cross-ring queue timeline wait for an event-segment or single-CB
+ * submit. Same-ring KCQ submits are already FIFO-ordered by the hardware ring;
+ * adding a redundant same-ring self-wait inflates kernel timeline dag_depth >= 8
+ * and forces synchronous deferral under queue locks. */
+static inline bool gm_cmd_sched_select_cross_ring_wait(
+    bool use_compute,
+    uint64_t gfx_seq,
+    VkSemaphore gfx_sem,
+    uint64_t comp_seq,
+    VkSemaphore comp_sem,
+    VkSemaphore *out_sem,
+    uint64_t *out_val) {
+    if (out_sem) *out_sem = VK_NULL_HANDLE;
+    if (out_val) *out_val = 0ull;
+    if (use_compute) {
+        if (gfx_seq > 0ull && gfx_sem != VK_NULL_HANDLE) {
+            if (out_sem) *out_sem = gfx_sem;
+            if (out_val) *out_val = gfx_seq;
+            return true;
+        }
+        return false;
+    }
+    if (comp_seq > 0ull && comp_sem != VK_NULL_HANDLE) {
+        if (out_sem) *out_sem = comp_sem;
+        if (out_val) *out_val = comp_seq;
+        return true;
+    }
+    return false;
+}
+
+/* Event CBs writing ioaccel_vram textures defer SCHEDULED + scheduledHandlers until
+ * the async event executor actually submits and calls PUBLISH_WRITE so CALayer
+ * commits cannot race WindowServer SYNC_SEED ahead of publish. */
+static inline bool gm_cb_event_defer_scheduled_for_ioaccel(
+    bool schedule_after_publish,
+    bool has_ioaccel_writes) {
+    return !schedule_after_publish && has_ioaccel_writes;
+}
+
+/* Only attach a GPU timeline signal when target is strictly above every already
+ * observed CPU, kernel-timeline, and submitted in-flight GPU value. Prevents
+ * kernel submitTimeline kIOReturnBadArgument (-22 / -EINVAL) on regressive
+ * signals and prevents out-of-order RELEASE_MEM64 from moving WB slots backward. */
+static inline bool gm_timeline_signal_is_fresh(
+    uint64_t target_val,
+    uint64_t cpu_val,
+    uint64_t kernel_tl_val,
+    uint64_t submitted_gpu_val) {
+    if (target_val == 0ull) return false;
+    if (target_val <= cpu_val) return false;
+    if (target_val <= kernel_tl_val) return false;
+    if (target_val <= submitted_gpu_val) return false;
+    return true;
+}
+
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);
 
@@ -203,6 +281,18 @@ bool gm_cb_check_writeback_writable(gm_cb_state_t *cb, bool is_host_readonly);
 
 /* GFX12 barrier dstStageMask narrowing (never ALL_COMMANDS_BIT for compute/blit or non-indirect render). */
 VkPipelineStageFlags gm_sched_narrow_dst_stage(uint32_t segment_work_mask);
+
+/* Targeted compute barrier emitter: keeps global VkMemoryBarrier2 strictly
+ * COMPUTE_SHADER -> COMPUTE_SHADER when indirect buffer is known, and isolates
+ * SHADER_WRITE -> INDIRECT_COMMAND_READ to VkBufferMemoryBarrier2 on (ind_buf, ind_offset, ind_size). */
+void gm_cb_emit_compute_barrier(const gm_vk_device_t *vkd,
+                                VkCommandBuffer cmd,
+                                uint32_t dirty,
+                                bool is_compute_queue,
+                                bool indirect,
+                                VkBuffer ind_buf,
+                                uint64_t ind_offset,
+                                uint64_t ind_size);
 
 /* Queue scheduler lifecycle & submission. */
 VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,
@@ -226,6 +316,71 @@ bool gm_cmd_sched_peek_oldest(gm_cmd_sched_t *s, uint64_t *out_signal_val,
 gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_val,
                                              bool uses_compute_queue);
 uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target);
+
+#define GM_HELD_CB_FLUSH_NS UINT64_C(1000000) /* 1 ms bounded commitAndHold flush timer */
+
+/* Pure policy deciding whether -[RDNA4CommandBuffer commitAndHold] may hold/batch
+ * submission until a subsequent non-held commit, wait, present, queue sync, status
+ * query, or bounded 1 ms timer. Fails closed to immediate commit whenever handlers,
+ * events, drawables, IOSurface writes, Metal 4, encoding errors, or
+ * GARNET_NO_COMMIT_AND_HOLD=1 are present. */
+static inline bool gm_cb_commit_and_hold_can_defer(bool env_hold_allowed,
+                                                   bool has_queue,
+                                                   bool is_metal4,
+                                                   bool has_error,
+                                                   bool already_committed,
+                                                   bool already_held,
+                                                   bool has_present_drawables,
+                                                   bool has_event_segments,
+                                                   bool has_pending_signals,
+                                                   bool has_pending_waits,
+                                                   bool has_scheduled_handlers,
+                                                   bool has_completed_handlers,
+                                                   bool has_ios_writes) {
+    if (!env_hold_allowed || !has_queue || is_metal4 || has_error) return false;
+    if (already_committed || already_held) return false;
+    if (has_present_drawables || has_event_segments ||
+        has_pending_signals || has_pending_waits) {
+        return false;
+    }
+    if (has_scheduled_handlers || has_completed_handlers || has_ios_writes) return false;
+    return true;
+}
+
+/* Returns true when querying status/timestamps/error on a commitAndHold CB must
+ * flush the queue's held batch so polling callers always observe forward progress. */
+static inline bool gm_cb_commit_and_hold_should_flush_on_query(bool held_on_queue) {
+    return held_on_queue;
+}
+
+typedef struct {
+    bool wait_prior_handoff;
+    bool publish_new_handoff;
+    bool require_async_retire;
+} gm_cb_iosurface_handoff_plan_t;
+
+/* Plan IOSurface handoff chaining under _commitMu. Writeback CBs publish a new
+ * handoff group; non-writeback CBs presenting drawables still wait on any pending
+ * prior handoff so an empty presentDrawable CB cannot present before publish. */
+static inline gm_cb_iosurface_handoff_plan_t gm_cb_plan_iosurface_handoff(
+    bool has_ios_writebacks,
+    size_t present_drawable_count,
+    bool has_prior_handoff) {
+    gm_cb_iosurface_handoff_plan_t plan = { false, false, false };
+    if (has_ios_writebacks) {
+        plan.wait_prior_handoff = has_prior_handoff;
+        plan.publish_new_handoff = true;
+        plan.require_async_retire = true;
+        return plan;
+    }
+    if (present_drawable_count > 0u && has_prior_handoff) {
+        plan.wait_prior_handoff = true;
+        plan.publish_new_handoff = false;
+        plan.require_async_retire = true;
+        return plan;
+    }
+    return plan;
+}
 
 /* Telemetry ring helpers. */
 void gm_cblog_init(gm_cblog_t *log);

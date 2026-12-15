@@ -1,12 +1,15 @@
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_fsr3_metal.h"
+#ifdef GARNET_BUILTIN_FSR3
 #import <CommonCrypto/CommonDigest.h>
+#endif
 #include "../garnet-fx/garnet_fx_denoised.h"
 #include "../garnet-fx/garnet_fx_loader.h"
 #include "../garnet-fx/garnet_mlfg.h"
 #include "../garnet-fx/garnet_plugin_host.h"
 
+#ifdef GARNET_BUILTIN_FSR3
 typedef struct { const char *path; const char *sha; } GarnetFSR3Module;
 #if __has_include("garnet_fsr3_manifest.inc")
 #include "garnet_fsr3_manifest.inc"
@@ -71,6 +74,7 @@ static void garnet_fsr3_recorded(void *context, const char *path) {
     const GarnetFSR3Module *module = garnet_fsr3_module(path);
     RDNA4LOG("FSR 3.1 recorded %s SHA-256 %s", module->path, module->sha);
 }
+#endif
 
 static void garnet_fsr4_provider_log(void *context, uint32_t level, const char *message) {
     (void)context;
@@ -80,6 +84,7 @@ static void garnet_fsr4_provider_log(void *context, uint32_t level, const char *
     else RDNA4LOG("FSR4 provider: %s", message);
 }
 
+#ifdef GARNET_BUILTIN_FSR3
 static BOOL garnet_fsr3_formats_available(const VkFormat *formats, NSUInteger count) {
     for (NSUInteger index = 0; index < count; ++index) {
         VkFormatProperties features;
@@ -120,6 +125,12 @@ static BOOL garnet_fsr3_descriptor_supported(const garnet_fx_effect_desc_t *desc
         desc->color_format == VK_FORMAT_R8G8B8A8_UNORM ||
         desc->color_format == VK_FORMAT_B8G8R8A8_UNORM;
 }
+#else
+static BOOL garnet_fsr3_available(BOOL interpolation) {
+    (void)interpolation;
+    return NO;
+}
+#endif
 
 static uint64_t garnet_fsr4_host_features(const rdna4dc_matrix_caps *matrix) {
     uint64_t feats = 0ull;
@@ -320,15 +331,25 @@ static const garnet_fx_provider_t *garnet_fx_select_provider(BOOL interpolation)
         cfg.legacy_fsr4_requested ? RDNA4G_METALFX_FSR4 : RDNA4G_METALFX_AUTO,
         hasExt ? 1 : 0, mlfg ? 1 : 0,
         mlfg ? (garnet_mlfg_has_trained_weights() ? 1 : 0) : 0,
-        getenv("GARNET_MLFG_ENABLE"), 1);
+        getenv("GARNET_MLFG_ENABLE"),
+#ifdef GARNET_BUILTIN_FSR3
+        1
+#else
+        0
+#endif
+    );
     if (choice == RDNA4G_FG_BACKEND_EXTERNAL) return ext;
     if (choice == RDNA4G_FG_BACKEND_MLFG) return mlfg;
     return NULL;
 }
 
 static BOOL garnet_fsr3_denoised_available(void) {
+#ifdef GARNET_BUILTIN_FSR3
     const VkFormat extra[] = {VK_FORMAT_R32G32B32A32_SFLOAT};
     return garnet_fsr3_available(NO) && garnet_fsr3_formats_available(extra, sizeof extra / sizeof *extra);
+#else
+    return NO;
+#endif
 }
 
 GARNET_INTERNAL BOOL garnet_fx_available(BOOL interpolation) {
@@ -378,12 +399,14 @@ GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
 
 @interface GarnetFSR3State : NSObject {
 @public
+#ifdef GARNET_BUILTIN_FSR3
     garnet_fsr3_upscaler *scaler;
     garnet_fsr3_denoised_upscaler *denoised;
     garnet_fsr3_framegen *interpolator;
+    int assetRoot;
+#endif
     BOOL reversedDepth;
     BOOL ownsFGMutex;
-    int assetRoot;
     RDNA4Fence *history;
     const garnet_fx_provider_t *provider;
     void *providedEffect;
@@ -395,20 +418,29 @@ GARNET_INTERNAL BOOL garnet_fx_denoised_available(void) {
 
 @implementation GarnetFSR3State
 - (instancetype)init {
-    if ((self = [super init])) assetRoot = -1;
+    if ((self = [super init])) {
+#ifdef GARNET_BUILTIN_FSR3
+        assetRoot = -1;
+#endif
+    }
     return self;
 }
 - (void)dealloc {
     if (providedEffect && destroyProvided) destroyProvided(providedEffect);
     pairedOwner = nil;
+#ifdef GARNET_BUILTIN_FSR3
     garnet_fsr3_upscaler_destroy(scaler);
     garnet_fsr3_denoised_destroy(denoised);
     garnet_fsr3_framegen_destroy(interpolator);
+#endif
     if (ownsFGMutex) garnet_fg_owner_release(GARNET_FG_OWNER_METALFX);
+#ifdef GARNET_BUILTIN_FSR3
     if (assetRoot >= 0) close(assetRoot);
+#endif
 }
 @end
 
+#ifdef GARNET_BUILTIN_FSR3
 static VkDescriptorSet garnet_fsr3_alloc_set(void *context, VkDescriptorSetLayout layout) {
     return [(__bridge RDNA4CommandBuffer *)context rdna4AllocSet:layout];
 }
@@ -422,10 +454,13 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     *out = (VkDescriptorBufferInfo){[buffer vkBuffer], [buffer rdna4VkOffset] + offset, bytes};
     return VK_SUCCESS;
 }
+#endif
 
 @implementation GarnetFSR3Context {
     id<MTLDevice> _device;
+#ifdef GARNET_BUILTIN_FSR3
     garnet_fsr3_effect_config _config;
+#endif
     garnet_fx_effect_desc_t _descriptor;
     GarnetFXEffectKind _kind;
     GarnetFSR3Context *_pairedScalerContext;
@@ -437,7 +472,9 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
             pairedScalerContext:(GarnetFSR3Context *)pairedScalerContext {
     if (!(self = [super init])) return nil;
     _device = device;
+#ifdef GARNET_BUILTIN_FSR3
     _config = config;
+#endif
     _descriptor = descriptor;
     _kind = kind;
     _pairedScalerContext = pairedScalerContext;
@@ -511,6 +548,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
             return state;
         }
     }
+#ifdef GARNET_BUILTIN_FSR3
     if (_kind == GarnetFXEffectTemporalDenoisedScaler) {
         if (!garnet_fx_denoised_validate_desc(&_descriptor, RDNA4R.lim.maxImageDimension2D, true) ||
             !garnet_fsr3_denoised_available())
@@ -538,6 +576,9 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
     }
     RDNA4LOG("FSR 3.1 SDK %s DXC %s", GARNET_FSR3_SDK, GARNET_FSR3_DXC);
     return state;
+#else
+    return nil;
+#endif
 }
 
 - (VkResult)encode:(RDNA4CommandBuffer *)commandBuffer bindings:(const GarnetFXImageBinding *)bindings
@@ -610,6 +651,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
                     }
                     return state->encodeProvided(state->providedEffect, command, &provided, submission);
                 }
+#ifdef GARNET_BUILTIN_FSR3
                 garnet_fsr3_frame parameters = frame;
                 parameters.reset = effectiveReset;
                 parameters.color = images[0];
@@ -638,6 +680,9 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
                                                        &denoise, preExposure);
                 }
                 return garnet_fsr3_upscaler_encode(state->scaler, &info, &parameters, &images[4], &images[5], preExposure);
+#else
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+#endif
             }];
         if (result != VK_SUCCESS) _state = nil;
         return result;

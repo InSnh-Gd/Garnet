@@ -86,4 +86,12 @@ static inline uint32_t rdna4_sdma_linear_copy_dwords(int withGcr) {
            (withGcr ? RDNA4_SDMA_GCR_REQ_DWORDS : 0u);
 }
 
+static inline uint32_t rdna4_sdma_linear_batch_max_ops(uint32_t ringSizeDwords) {
+    return (ringSizeDwords >= 128u)
+               ? ((ringSizeDwords / 2u -
+                   (RDNA4_SDMA_GCR_REQ_DWORDS + RDNA4_SDMA_FENCE_DWORDS)) /
+                  RDNA4_SDMA_LINEAR_COPY_DWORDS)
+               : 1u;
+}
+
 #endif /* RDNA4_SDMA_GCR_H */

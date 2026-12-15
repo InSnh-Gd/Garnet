@@ -1,5 +1,5 @@
 /*
- * gm_shader_xlate.c - Pure C11 implementation of SPIR-V reflection, Tier-2 memcache,
+ * gm_shader_xlate.c - Implementation of SPIR-V reflection, Tier-2 memcache,
  * Seatbelt-safe atomic disk cache, WindowServer hot-swap state machine, and
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
@@ -606,6 +606,13 @@ uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
 
+struct gm_mc_parsed_v4 {
+    rdna4x_v4_bind_plan_t bind_plan;
+    bool                  needs_json_dict;
+    bool                  has_ro_slots;
+    uint32_t              ro_slots;
+};
+
 void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes) {
     if (!mc) return;
     memset(mc, 0, sizeof(*mc));
@@ -621,6 +628,7 @@ void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
         gm_mc_node_t *nxt = cur->next;
         free(cur->spv);
         free(cur->meta);
+        free(cur->parsed_v4);
         free(cur);
         cur = nxt;
     }
@@ -646,6 +654,7 @@ static void gm_mc_evict_lru_locked(gm_xlate_memcache_t *mc, size_t need) {
         mc->used_bytes = (mc->used_bytes >= sz) ? (mc->used_bytes - sz) : 0u;
         free(v->spv);
         free(v->meta);
+        free(v->parsed_v4);
         free(v);
     }
 }
@@ -676,6 +685,8 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
             mc->used_bytes = (mc->used_bytes >= old_sz) ? (mc->used_bytes - old_sz) : 0u;
             free(n->spv);
             free(n->meta);
+            free(n->parsed_v4);
+            n->parsed_v4 = NULL;
             n->spv = spv_copy;
             n->spv_len = spv_len;
             n->meta = meta_copy;
@@ -722,28 +733,149 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
     for (gm_mc_node_t *n = mc->head; n; n = n->next) {
         if (strcmp(n->sha, sha) == 0) {
             n->lru = ++mc->seq;
-            uint8_t *sc = (uint8_t *)malloc(n->spv_len);
-            uint8_t *mc_b = n->meta_len ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
-            if (!sc || (n->meta_len && !mc_b)) {
+            uint8_t *sc = out_spv ? (uint8_t *)malloc(n->spv_len) : NULL;
+            uint8_t *mc_b = (out_meta && n->meta_len) ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
+            if ((out_spv && !sc) || (out_meta && n->meta_len && !mc_b)) {
                 free(sc);
                 free(mc_b);
                 gm_fast_mutex_unlock(&mc->mu);
                 return -ENOMEM;
             }
-            memcpy(sc, n->spv, n->spv_len);
-            if (n->meta_len) {
+            if (sc) memcpy(sc, n->spv, n->spv_len);
+            if (mc_b && n->meta_len) {
                 memcpy(mc_b, n->meta, n->meta_len);
                 mc_b[n->meta_len] = '\0';
             }
-            if (out_spv) *out_spv = sc; else free(sc);
+            if (out_spv) *out_spv = sc;
             if (out_spv_len) *out_spv_len = n->spv_len;
-            if (out_meta) *out_meta = mc_b; else free(mc_b);
+            if (out_meta) *out_meta = mc_b;
             if (out_meta_len) *out_meta_len = n->meta_len;
             gm_fast_mutex_unlock(&mc->mu);
             return 1;
         }
     }
     gm_fast_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+bool gm_xlate_memcache_contains(gm_xlate_memcache_t *mc, const char *sha) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool found = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            found = true;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return found;
+}
+
+bool gm_xlate_memcache_get_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     rdna4x_v4_bind_plan_t *out_plan,
+                                     bool *out_needs_json_dict,
+                                     bool *out_has_ro_slots,
+                                     uint32_t *out_ro_slots) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool hit = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            if (n->parsed_v4) {
+                if (out_plan) *out_plan = n->parsed_v4->bind_plan;
+                if (out_needs_json_dict) *out_needs_json_dict = n->parsed_v4->needs_json_dict;
+                if (out_has_ro_slots) *out_has_ro_slots = n->parsed_v4->has_ro_slots;
+                if (out_ro_slots) *out_ro_slots = n->parsed_v4->ro_slots;
+                hit = true;
+            }
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return hit;
+}
+
+void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     const rdna4x_v4_bind_plan_t *plan,
+                                     bool needs_json_dict,
+                                     bool has_ro_slots,
+                                     uint32_t ro_slots) {
+    if (!mc || !plan || !gm_xlate_sha_valid(sha)) return;
+    gm_mc_parsed_v4_t *pv = (gm_mc_parsed_v4_t *)calloc(1u, sizeof(*pv));
+    if (!pv) return;
+    pv->bind_plan = *plan;
+    pv->needs_json_dict = needs_json_dict;
+    pv->has_ro_slots = has_ro_slots;
+    pv->ro_slots = ro_slots;
+
+    gm_fast_mutex_lock(&mc->mu);
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            free(n->parsed_v4);
+            n->parsed_v4 = pv;
+            n->lru = ++mc->seq;
+            pv = NULL;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    free(pv);
+}
+
+int gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
+                                      rdna4x_v4_bind_plan_t *out_plan,
+                                      bool *out_needs_json_dict,
+                                      uint32_t *out_ro_slots,
+                                      bool *out_cache_hit,
+                                      char *err, size_t err_cap) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (err && err_cap) err[0] = '\0';
+    if (!mc || !out_plan || !gm_xlate_sha_valid(sha)) return -EINVAL;
+
+    bool has_ro = false;
+    bool needs_json = false;
+    uint32_t ro_slots = 0u;
+    if (gm_xlate_memcache_get_v4_parsed(mc, sha, out_plan, &needs_json, &has_ro, &ro_slots)) {
+        if (has_ro) {
+            if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+            if (out_ro_slots) *out_ro_slots = ro_slots;
+            if (out_cache_hit) *out_cache_hit = true;
+            return 0;
+        }
+    }
+
+    uint8_t *spv = NULL, *meta = NULL;
+    size_t spv_len = 0u, meta_len = 0u;
+    int gr = gm_xlate_memcache_get(mc, sha, &spv, &spv_len, &meta, &meta_len, err, err_cap);
+    if (gr != 1) {
+        free(spv);
+        free(meta);
+        return (gr < 0) ? gr : -ENOENT;
+    }
+    if (!meta || meta_len == 0u) {
+        free(spv);
+        free(meta);
+        if (err && err_cap) snprintf(err, err_cap, "missing metadata JSON");
+        return -EINVAL;
+    }
+    if (rdna4x_v4_bind_plan_parse((const char *)meta, meta_len, out_plan, err, err_cap) != 0) {
+        free(spv);
+        free(meta);
+        return -EINVAL;
+    }
+    needs_json = (out_plan->uses_bindless_heap != 0u) ||
+                 (rdna4x_v4_meta_needs_json_dict((const char *)meta, meta_len) != 0);
+    ro_slots = (spv && spv_len >= 20u && (spv_len & 3u) == 0u)
+        ? gm_spv_readonly_compute_slots((const uint32_t *)spv, spv_len, out_plan) : 0u;
+    free(spv);
+    free(meta);
+
+    gm_xlate_memcache_put_v4_parsed(mc, sha, out_plan, needs_json, true, ro_slots);
+    if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+    if (out_ro_slots) *out_ro_slots = ro_slots;
     return 0;
 }
 
@@ -1396,7 +1528,7 @@ uint64_t gm_cache_effective_budget(bool is_ws, uint64_t free_bytes,
     return budget;
 }
 
-int gm_cache_mark_dir_hygiene(const char *dir) {
+int gm_cache_mark_dir_hygiene_ex(const char *dir, bool allow_xattr) {
     if (!dir || dir[0] != '/') return -EINVAL;
     struct stat st;
     if (lstat(dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -ENOTDIR;
@@ -1406,14 +1538,22 @@ int gm_cache_mark_dir_hygiene(const char *dir) {
     int fd = open(marker, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
     if (fd >= 0) close(fd);
 #ifdef __APPLE__
-    static const uint8_t kTmExcludePlist[] =
-        "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
-        "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00\x00\x1c";
-    (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
-                   kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    if (allow_xattr) {
+        static const uint8_t kTmExcludePlist[] =
+            "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
+            "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x1c";
+        (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
+                       kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    }
+#else
+    (void)allow_xattr;
 #endif
     return 0;
+}
+
+int gm_cache_mark_dir_hygiene(const char *dir) {
+    return gm_cache_mark_dir_hygiene_ex(dir, true);
 }
 
 int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
@@ -1430,8 +1570,10 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
 
     const char *prog = (prog_name && prog_name[0]) ? prog_name : "app";
     const char *ruuid = (radv_uuid8 && radv_uuid8[0]) ? radv_uuid8 : "default0";
-    snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
-             "/private/var/tmp/garnet-pipecache.bin");
+    if (!sandboxed) {
+        snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
+                 "/private/var/tmp/garnet-pipecache.bin");
+    }
 
     /* WindowServer MUST keep MESA_SHADER_CACHE_DISABLE=true (SIGBUS/ENOSPC safety). */
     if (is_ws) {
@@ -1499,7 +1641,7 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
     }
 
     snprintf(out->cache_root, sizeof(out->cache_root), "%s", root);
-    (void)gm_cache_mark_dir_hygiene(out->cache_root);
+    (void)gm_cache_mark_dir_hygiene_ex(out->cache_root, !sandboxed);
 
     snprintf(out->xlate_parent, sizeof(out->xlate_parent), "%s/xlate-v4", root);
     if (gm_xlate_key_valid(xlate_key)) {
@@ -1936,4 +2078,81 @@ int gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t rev
     int n = snprintf(out, cap, "v%04x-d%04x-r%02x-%s",
                      vendor_id & 0xffffu, device_id & 0xffffu, revision_id & 0xffu, ov);
     return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+}
+
+bool gm_spv_fallback_module(uint32_t exec_model, uint32_t **out_words, size_t *out_word_count) {
+    if (!out_words || !out_word_count) return false;
+    *out_words = NULL;
+    *out_word_count = 0u;
+
+    /* Minimal valid SPIR-V 1.0 ("main" = 0x6e69616du, 0x00000000u), zero inputs/descriptors. */
+    static const uint32_t kFallbackVs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 14u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (6u << 16) | 15u, 0u, 4u, 0x6e69616du, 0u, 9u,          /* OpEntryPoint Vertex %4 "main" %9 */
+        (4u << 16) | 71u, 9u, 11u, 0u,                          /* OpDecorate %9 BuiltIn Position */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (3u << 16) | 22u, 6u, 32u,                              /* %6 = OpTypeFloat 32 */
+        (4u << 16) | 23u, 7u, 6u, 4u,                           /* %7 = OpTypeVector %6 4 */
+        (4u << 16) | 32u, 8u, 3u, 7u,                           /* %8 = OpTypePointer Output %7 */
+        (4u << 16) | 59u, 8u, 9u, 3u,                           /* %9 = OpVariable %8 Output */
+        (4u << 16) | 43u, 6u, 10u, 0x00000000u,                 /* %10 = OpConstant %6 0.0 */
+        (4u << 16) | 43u, 6u, 11u, 0x3f800000u,                 /* %11 = OpConstant %6 1.0 */
+        (7u << 16) | 44u, 7u, 12u, 10u, 10u, 10u, 11u,          /* %12 = OpConstantComposite %7 (0,0,0,1) */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (3u << 16) | 62u, 9u, 12u,                              /* OpStore %9 %12 */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackFs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 4u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint Fragment %4 "main" */
+        (3u << 16) | 16u, 4u, 7u,                               /* OpExecutionMode %4 OriginUpperLeft */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackCs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 5u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint GLCompute %4 "main" */
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,                  /* OpExecutionMode %4 LocalSize 1 1 1 */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+
+    const uint32_t *src = NULL;
+    size_t count = 0u;
+    if (exec_model == GM_SPV_MODEL_VERTEX) {
+        src = kFallbackVs;
+        count = sizeof(kFallbackVs) / sizeof(kFallbackVs[0]);
+    } else if (exec_model == GM_SPV_MODEL_FRAGMENT) {
+        src = kFallbackFs;
+        count = sizeof(kFallbackFs) / sizeof(kFallbackFs[0]);
+    } else if (exec_model == GM_SPV_MODEL_GLCOMPUTE) {
+        src = kFallbackCs;
+        count = sizeof(kFallbackCs) / sizeof(kFallbackCs[0]);
+    } else {
+        return false;
+    }
+
+    uint32_t *copy = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (!copy) return false;
+    memcpy(copy, src, count * sizeof(uint32_t));
+    *out_words = copy;
+    *out_word_count = count;
+    return true;
 }

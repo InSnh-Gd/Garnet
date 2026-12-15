@@ -1,5 +1,5 @@
 /*
- * gm_vk_device.c - Pure C11 Vulkan 1.3/1.4 device setup, FSR 4.1 feature negotiation,
+ * gm_vk_device.c - Vulkan 1.3/1.4 device setup, FSR 4.1 feature negotiation,
  * Dual-BAR VRAM policy, Seatbelt-safe VkPipelineCache persistence, and quarantine.
  */
 #include "gm_vk_device.h"
@@ -9,20 +9,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#ifndef VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME
-#define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT ((VkStructureType)1000659000)
-typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
-    VkStructureType sType;
-    void *pNext;
-    VkBool32 cooperativeMatrixProperties2;
-    VkBool32 cooperativeMatrixReductions;
-    VkBool32 cooperativeMatrixConversions;
-    VkBool32 cooperativeMatrixPerElementOperations;
-    VkBool32 cooperativeMatrixGetCoordinate;
-} VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
-#endif
 
 gm_lock_tls_t *gm_lock_tls(void) {
     static _Thread_local gm_lock_tls_t tls;
@@ -36,6 +22,101 @@ static bool gm_vk_env_eq(const gm_platform_ops_t *p, const char *key, const char
 
 static const char *gm_vk_env_str(const gm_platform_ops_t *p, const char *key) {
     return (p && p->getenv_fn) ? p->getenv_fn(p->ctx, key) : getenv(key);
+}
+
+static const char *gm_vk_proc_name(const gm_platform_ops_t *p) {
+    if (p && p->proc_name_fn) return p->proc_name_fn(p->ctx);
+#ifdef __APPLE__
+    return getprogname();
+#else
+    return NULL;
+#endif
+}
+
+static const char *const k_mesa_cache_env_keys[3] = {
+    "MESA_SHADER_CACHE_DISABLE",
+    "MESA_SHADER_CACHE_DIR",
+    "MESA_SHADER_CACHE_MAX_SIZE",
+};
+
+static int gm_mesa_cache_env_slot(const char *key) {
+    if (!key) return -1;
+    for (int i = 0; i < 3; ++i) {
+        if (strcmp(key, k_mesa_cache_env_keys[i]) == 0) return i;
+    }
+    return -1;
+}
+
+void gm_mesa_cache_env_init(gm_mesa_cache_env_guard_t *g) {
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+}
+
+int gm_mesa_cache_env_set(gm_mesa_cache_env_guard_t *g,
+                          const gm_platform_ops_t *plat,
+                          const char *key,
+                          const char *val,
+                          int overwrite) {
+    if (!g || !key || !val) return -1;
+    const int idx = gm_mesa_cache_env_slot(key);
+    if (idx < 0) return -1;
+    if (plat && !plat->setenv_fn) return 0;
+
+    const char *cur = gm_vk_env_str(plat, key);
+    if (!overwrite && cur != NULL) return 0;
+
+    bool first_mod = false;
+    if (!g->modified[idx]) {
+        if (cur != NULL) {
+            size_t len = strlen(cur) + 1u;
+            char *copy = (char *)malloc(len);
+            if (!copy) return -1;
+            memcpy(copy, cur, len);
+            g->prior_val[idx] = copy;
+            g->had_prior[idx] = true;
+        } else {
+            g->prior_val[idx] = NULL;
+            g->had_prior[idx] = false;
+        }
+        g->modified[idx] = true;
+        first_mod = true;
+    }
+
+    int rc = plat ? plat->setenv_fn(plat->ctx, key, val, overwrite)
+                  : gm_posix_setenv(NULL, key, val, overwrite);
+    if (rc != 0 && first_mod) {
+        free(g->prior_val[idx]);
+        g->prior_val[idx] = NULL;
+        g->had_prior[idx] = false;
+        g->modified[idx] = false;
+    }
+    return rc;
+}
+
+void gm_mesa_cache_env_restore(gm_mesa_cache_env_guard_t *g,
+                               const gm_platform_ops_t *plat) {
+    if (!g) return;
+    for (int i = 0; i < 3; ++i) {
+        if (!g->modified[i]) continue;
+        const char *key = k_mesa_cache_env_keys[i];
+        if (g->had_prior[i] && g->prior_val[i]) {
+            if (plat) {
+                if (plat->setenv_fn) (void)plat->setenv_fn(plat->ctx, key, g->prior_val[i], 1);
+            } else {
+                (void)gm_posix_setenv(NULL, key, g->prior_val[i], 1);
+            }
+        } else {
+            if (plat) {
+                if (plat->unsetenv_fn) (void)plat->unsetenv_fn(plat->ctx, key);
+            } else {
+                (void)gm_posix_unsetenv(NULL, key);
+            }
+        }
+        free(g->prior_val[i]);
+        g->prior_val[i] = NULL;
+        g->had_prior[i] = false;
+        g->modified[i] = false;
+    }
 }
 
 static bool gm_vk_has_ext(const VkExtensionProperties *exts, uint32_t count, const char *name) {
@@ -109,6 +190,28 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
     pol.shared_vram_opt_in = shared_vram_env;
     pol.shared_vram_mode = shared_vram_env ? GM_SHARED_VRAM_FORCE_ON : GM_SHARED_VRAM_AUTO;
     return pol;
+}
+
+uint64_t gm_vk_host_visible_vram_bytes(const gm_vk_device_t *d) {
+    if (!d) return 0ull;
+    uint64_t vk_bytes = 0ull;
+    uint32_t seen_heaps = 0u;
+    const uint32_t type_count = d->mem_props.memoryTypeCount < VK_MAX_MEMORY_TYPES
+        ? d->mem_props.memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const uint32_t heap_count = d->mem_props.memoryHeapCount < VK_MAX_MEMORY_HEAPS
+        ? d->mem_props.memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+    const VkMemoryPropertyFlags want =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    for (uint32_t i = 0u; i < type_count; ++i) {
+        if ((d->mem_props.memoryTypes[i].propertyFlags & want) != want) continue;
+        const uint32_t hi = d->mem_props.memoryTypes[i].heapIndex;
+        if (hi >= heap_count) continue;
+        if (seen_heaps & (1u << hi)) continue;
+        seen_heaps |= (1u << hi);
+        vk_bytes += d->mem_props.memoryHeaps[hi].size;
+    }
+    if (vk_bytes > 0ull) return vk_bytes;
+    return d->bar.bar0_bytes;
 }
 
 uint32_t gm_t1_bucket_for_ns(uint64_t duration_ns) {
@@ -626,6 +729,11 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
                "vkCmdSetAlphaToOneEnableEXT");
     GM_RES_DEV(cmd_set_logic_op_enable, PFN_vkCmdSetLogicOpEnableEXT,
                "vkCmdSetLogicOpEnableEXT");
+    GM_RES_DEV(cmd_set_provoking_vertex_mode, PFN_vkCmdSetProvokingVertexModeEXT,
+               "vkCmdSetProvokingVertexModeEXT");
+    /* VK_EXT_extended_dynamic_state2 */
+    GM_RES_DEV_ALT(cmd_set_logic_op, PFN_vkCmdSetLogicOpEXT,
+                   "vkCmdSetLogicOpEXT", "vkCmdSetLogicOp");
     /* VK_EXT_descriptor_buffer */
     GM_RES_DEV(get_descriptor_set_layout_size, PFN_vkGetDescriptorSetLayoutSizeEXT,
                "vkGetDescriptorSetLayoutSizeEXT");
@@ -675,23 +783,33 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     gm_mutex_init(&d->compute_q_mu, GM_LOCK_RANK_QUEUE, "compute_q_mu");
     gm_mutex_init(&d->transfer_q_mu, GM_LOCK_RANK_QUEUE, "transfer_q_mu");
 
-    /* Configure Darwin RADV disk cache before opening instance. */
+    /* Configure Darwin RADV disk cache before opening instance, restoring any
+     * Garnet-written MESA_SHADER_CACHE_* vars on every exit path. */
+    gm_mesa_cache_env_guard_t env_guard;
+    gm_mesa_cache_env_init(&env_guard);
     const bool no_disk = gm_vk_env_eq(&d->plat, "GARNET_NO_DISK_CACHE", "1") ||
                          gm_vk_env_eq(&d->plat, "GARNET_NOPCACHE", "1");
     d->disk_cache_enabled = !no_disk;
     if (no_disk) {
-        if (d->plat.setenv_fn) d->plat.setenv_fn(d->plat.ctx, "MESA_SHADER_CACHE_DISABLE", "true", 1);
+        (void)gm_mesa_cache_env_set(&env_guard, &d->plat, "MESA_SHADER_CACHE_DISABLE", "true", 1);
     } else if (d->plat.user_cache_dir_fn) {
         char udir[384];
         if (d->plat.user_cache_dir_fn(d->plat.ctx, udir, sizeof(udir)) == 0 && udir[0]) {
             char radv_dir[512];
             snprintf(radv_dir, sizeof(radv_dir), "%s/org.garnet.radv-cache", udir);
-            if (d->plat.setenv_fn) d->plat.setenv_fn(d->plat.ctx, "MESA_SHADER_CACHE_DIR", radv_dir, 0);
+            (void)gm_mesa_cache_env_set(&env_guard, &d->plat, "MESA_SHADER_CACHE_DIR", radv_dir, 0);
             snprintf(d->cache_path, sizeof(d->cache_path), "%s/garnet-pipecache.%s.bin",
                      udir, is_ws ? "WindowServer" : "app");
         }
     }
-    snprintf(d->seed_path, sizeof(d->seed_path), "/private/var/tmp/garnet-pipecache.bin");
+    const bool seed_denied = (d->plat.sandbox_check_fn != NULL) &&
+        (d->plat.sandbox_check_fn(d->plat.ctx, "file-read-data",
+                                  "/private/var/tmp/garnet-pipecache.bin") != 0);
+    if (!seed_denied) {
+        snprintf(d->seed_path, sizeof(d->seed_path), "/private/var/tmp/garnet-pipecache.bin");
+    } else {
+        d->seed_path[0] = '\0';
+    }
 
     if (!is_ws && d->vk.radv_set_service_class)
         d->vk.radv_set_service_class("GarnetAccelerator");
@@ -717,17 +835,23 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         d->vk.create_instance = (PFN_vkCreateInstance)d->vk.get_instance_proc_addr(
             VK_NULL_HANDLE, "vkCreateInstance");
     }
-    if (!d->vk.create_instance)
+    if (!d->vk.create_instance) {
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     VkResult r = d->vk.create_instance(&ici, NULL, &d->inst);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) {
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
+        return r;
+    }
 
     /* Stage 2 (post-vkCreateInstance): resolve instance/physical-device procs via GIPA(inst). */
     gm_vk_resolve_instance_procs(&d->vk, d->inst);
     if (!d->vk.enumerate_physical_devices || !d->vk.create_device) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -736,6 +860,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || pd_cnt == 0u || d->pd == VK_NULL_HANDLE) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -847,10 +972,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                            !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_COMPUTE", "1") &&
                            access(GARNET_NO_ASYNC_COMPUTE_FILE, F_OK) != 0);
     d->compute_qfi = d->async_compute_on ? comp_qfi : gfx_qfi;
-    /* Dedicated SDMA transfer queue is opt-in: RADV creates an extra queue family and
-     * nothing submits async transfer work unless explicitly enabled via GARNET_ASYNC_SDMA=1. */
+    /* Dedicated SDMA transfer queue is default-ON for non-WindowServer clients when RADV
+     * exposes a transfer-only family (kernel RDNA4N_CAP_ASYNC_SDMA); kill-switches:
+     * GARNET_ASYNC_SDMA=0 or GARNET_NO_ASYNC_SDMA=1. */
     d->async_transfer_on = (!is_ws && xfer_qfi != UINT32_MAX &&
-                            gm_vk_env_eq(&d->plat, "GARNET_ASYNC_SDMA", "1") &&
+                            !gm_vk_env_eq(&d->plat, "GARNET_ASYNC_SDMA", "0") &&
                             !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_SDMA", "1"));
     d->transfer_qfi = d->async_transfer_on ? xfer_qfi : gfx_qfi;
 
@@ -1028,12 +1154,57 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceMaintenance5FeaturesKHR maint5_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
     };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+    };
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+    };
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+    };
     struct {
         VkStructureType sType;
         void *pNext;
         VkBool32 multiLevelAccelerationStructure;
     } mlas_avail = {
         .sType = (VkStructureType)1000648000u,
+    };
+    VkPhysicalDeviceMaintenance8FeaturesKHR maint8_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconv_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR sg_ucf_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR sg_rot_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR,
+    };
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_layout_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR quad_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+    };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT att_fb_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+    };
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT bc_swizzle_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+    };
+    VkPhysicalDeviceDepthClampControlFeaturesEXT depth_clamp_ctrl_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT,
+    };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_en_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+    };
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img_i64_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
     };
 
     void **avail_tail = &vk13_avail.pNext;
@@ -1081,7 +1252,22 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, vdiv_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, split_bar_avail);
     GM_CHAIN_AVAIL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maint5_avail);
+    GM_CHAIN_AVAIL(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, eds2_avail);
+    GM_CHAIN_AVAIL(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, pv_avail);
+    GM_CHAIN_AVAIL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, cbc_avail);
     GM_CHAIN_AVAIL("VK_AMDX_multi_level_acceleration_structure", mlas_avail);
+    GM_CHAIN_AVAIL(VK_KHR_MAINTENANCE_8_EXTENSION_NAME, maint8_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, max_reconv_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, sg_ucf_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_FMA_EXTENSION_NAME, fma_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME, sg_rot_avail);
+    GM_CHAIN_AVAIL(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, wg_layout_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME, quad_avail);
+    GM_CHAIN_AVAIL(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, att_fb_avail);
+    GM_CHAIN_AVAIL(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME, bc_swizzle_avail);
+    GM_CHAIN_AVAIL(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME, depth_clamp_ctrl_avail);
+    GM_CHAIN_AVAIL(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, depth_clip_en_avail);
+    GM_CHAIN_AVAIL(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME, img_i64_avail);
     #undef GM_CHAIN_AVAIL
 
     if (d->vk.get_pd_features2) d->vk.get_pd_features2(d->pd, &f2_avail);
@@ -1091,9 +1277,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
     const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
     const bool dr_want    = !is_ws && !dr_killed;
-    const bool uil_optin  = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "1") &&
-                            !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
-    /* Non-WindowServer clients enable dynamic rendering, HIC (on Full-BAR),
+    const bool uil_killed = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "0") ||
+                            gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
+    const bool uil_want   = !is_ws && !uil_killed;
+    /* Non-WindowServer clients enable dynamic rendering, unified image layouts, HIC (on Full-BAR),
      * descriptor buffers, shader objects, and full EDS3 by default; WindowServer
      * stays isolated on legacy paths, and explicit =0 / GARNET_NO_* kill-switches
      * remain available. */
@@ -1114,7 +1301,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                                  (eds3_avail.extendedDynamicState3AlphaToCoverageEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3AlphaToOneEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE);
-    const char *en_exts[96];
+    const char *en_exts[128];
     uint32_t n_exts = 0u;
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
     bool ext_so = false, ext_desc_buf = false, ext_pbin = false, ext_mesh = false;
@@ -1125,10 +1312,15 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     bool ext_sample_loc = false, ext_pipe_rob = false, ext_vdiv = false, ext_drm_mod = false;
     bool ext_split_bar = false, ext_mem_budget = false, ext_maint5 = false, ext_mlas = false;
     bool ext_def_host = false, ext_pipe_lib = false;
+    bool ext_eds2 = false, ext_pv = false, ext_cbc = false;
+    bool ext_maint8 = false, ext_max_reconv = false, ext_sg_ucf = false, ext_fma = false;
+    bool ext_sg_rot = false, ext_wg_layout = false, ext_quad = false, ext_att_fb = false;
+    bool ext_stencil_exp = false, ext_bc_swizzle = false, ext_depth_clamp_ctrl = false;
+    bool ext_depth_clip_en = false, ext_img_i64 = false;
 
     #define GM_TRY_EXT(NAME, FLAG, COND) do { \
         if ((COND) && avail && gm_vk_has_ext(avail, ext_cnt, (NAME)) && \
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, (NAME))) { \
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, (NAME))) { \
             (FLAG) = true; \
         } \
     } while (0)
@@ -1141,8 +1333,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, ext_mem_budget, true);
     if (!gpl_killed && has_pipeline_library && gpl_avail.graphicsPipelineLibrary != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
             ext_pipe_lib = true;
             ext_gpl = true;
         }
@@ -1150,7 +1342,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, ext_hic,
                hic_want && hic_avail.hostImageCopy != VK_FALSE);
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
-               uil_optin &&
+               uil_want &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
     GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, ext_dr_lr,
                dr_want && vk13_avail.dynamicRendering != VK_FALSE &&
@@ -1171,16 +1363,16 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (!is_ws && has_deferred_host_ops && vk12_avail.bufferDeviceAddress != VK_FALSE &&
         as_avail.accelerationStructure != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
             ext_def_host = true;
             ext_as = true;
         }
     }
     if (!is_ws && ext_as && has_pipeline_library && rtp_avail.rayTracingPipeline != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
             ext_pipe_lib = true;
             ext_rtp = true;
         }
@@ -1221,6 +1413,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
                eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
+               eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE ||
+               eds3_avail.extendedDynamicState3SampleMask != VK_FALSE ||
+               eds3_avail.extendedDynamicState3ProvokingVertexMode != VK_FALSE ||
                (so_want && eds3_full_hw_ok));
     GM_TRY_EXT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, ext_bary,
                bary_avail.fragmentShaderBarycentric != VK_FALSE);
@@ -1238,11 +1433,17 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME, ext_af2,
                ext_af && (af2_avail.shaderBufferFloat32AtomicMinMax != VK_FALSE ||
                           af2_avail.shaderSharedFloat32AtomicMinMax != VK_FALSE ||
-                          af2_avail.shaderImageFloat32AtomicMinMax != VK_FALSE));
+                          af2_avail.shaderImageFloat32AtomicMinMax != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16Atomics != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16AtomicAdd != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16AtomicMinMax != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16Atomics != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16AtomicAdd != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16AtomicMinMax != VK_FALSE));
     GM_TRY_EXT(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, ext_interlock,
                interlock_avail.fragmentShaderPixelInterlock != VK_FALSE);
     if (roaa_ext_name && roaa_avail.rasterizationOrderColorAttachmentAccess != VK_FALSE &&
-        gm_vk_add_ext_unique(en_exts, &n_exts, 96u, roaa_ext_name)) {
+        gm_vk_add_ext_unique(en_exts, &n_exts, 128u, roaa_ext_name)) {
         ext_roaa = true;
     }
     GM_TRY_EXT(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME, ext_pipe_rob,
@@ -1251,6 +1452,39 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                vdiv_avail.vertexAttributeInstanceRateDivisor != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, ext_split_bar,
                split_bar_avail.shaderSplitBarrier != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, ext_eds2,
+               eds2_avail.extendedDynamicState2 != VK_FALSE ||
+               eds2_avail.extendedDynamicState2LogicOp != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, ext_pv,
+               pv_avail.provokingVertexLast != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, ext_cbc,
+               cbc_avail.customBorderColors != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_MAINTENANCE_8_EXTENSION_NAME, ext_maint8,
+               maint8_avail.maintenance8 != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, ext_max_reconv,
+               max_reconv_avail.shaderMaximalReconvergence != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, ext_sg_ucf,
+               sg_ucf_avail.shaderSubgroupUniformControlFlow != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_FMA_EXTENSION_NAME, ext_fma,
+               fma_avail.shaderFmaFloat32 != VK_FALSE || fma_avail.shaderFmaFloat16 != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME, ext_sg_rot,
+               sg_rot_avail.shaderSubgroupRotate != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, ext_wg_layout,
+               wg_layout_avail.workgroupMemoryExplicitLayout != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME, ext_quad,
+               ext_max_reconv && quad_avail.shaderQuadControl != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, ext_att_fb,
+               att_fb_avail.attachmentFeedbackLoopLayout != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, ext_stencil_exp, true);
+    GM_TRY_EXT(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME, ext_bc_swizzle,
+               ext_cbc && bc_swizzle_avail.borderColorSwizzle != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME, ext_depth_clamp_ctrl,
+               depth_clamp_ctrl_avail.depthClampControl != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, ext_depth_clip_en,
+               depth_clip_en_avail.depthClipEnable != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME, ext_img_i64,
+               f2_avail.features.shaderInt64 != VK_FALSE &&
+               img_i64_avail.shaderImageInt64Atomics != VK_FALSE);
     #undef GM_TRY_EXT
 
     /* Enable mandatory Vulkan 1.0/1.1/1.2/1.3 & extension features whenever hardware supports them. */
@@ -1277,6 +1511,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .drawIndirectCount                                     = vk12_avail.drawIndirectCount,
         .storageBuffer8BitAccess                               = vk12_avail.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess                     = vk12_avail.uniformAndStorageBuffer8BitAccess,
+        .storagePushConstant8                                  = vk12_avail.storagePushConstant8,
         .shaderBufferInt64Atomics                              = vk12_avail.shaderBufferInt64Atomics,
         .shaderSharedInt64Atomics                              = vk12_avail.shaderSharedInt64Atomics,
         .shaderFloat16                                         = vk12_avail.shaderFloat16,
@@ -1312,9 +1547,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceVulkan11Features vk11_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
         .pNext = &vk12_en,
-        .storageBuffer16BitAccess          = vk11_avail.storageBuffer16BitAccess,
+        .storageBuffer16BitAccess           = vk11_avail.storageBuffer16BitAccess,
         .uniformAndStorageBuffer16BitAccess = vk11_avail.uniformAndStorageBuffer16BitAccess,
-        .variablePointersStorageBuffer     = vk11_avail.variablePointersStorageBuffer,
+        .storagePushConstant16              = vk11_avail.storagePushConstant16,
+        .storageInputOutput16               = vk11_avail.storageInputOutput16,
+        .variablePointersStorageBuffer      = vk11_avail.variablePointersStorageBuffer,
         .variablePointers                  = vk11_avail.variablePointers,
         .shaderDrawParameters              = vk11_avail.shaderDrawParameters,
     };
@@ -1332,10 +1569,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
         .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
         .extendedDynamicState3RasterizationSamples   = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
-        .extendedDynamicState3SampleMask             = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
+        .extendedDynamicState3SampleMask             = ext_eds3 ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
         .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
         .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
-        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3LogicOpEnable          = ext_eds3 ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3ProvokingVertexMode    = ext_eds3 ? eds3_avail.extendedDynamicState3ProvokingVertexMode : VK_FALSE,
         .extendedDynamicState3SampleLocationsEnable  = (ext_eds3 && so_want && ext_sample_loc) ? eds3_avail.extendedDynamicState3SampleLocationsEnable : VK_FALSE,
     };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
@@ -1447,6 +1685,12 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     };
     VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT af2_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT,
+        .shaderBufferFloat16Atomics      = ext_af2 ? af2_avail.shaderBufferFloat16Atomics : VK_FALSE,
+        .shaderBufferFloat16AtomicAdd    = ext_af2 ? af2_avail.shaderBufferFloat16AtomicAdd : VK_FALSE,
+        .shaderBufferFloat16AtomicMinMax = ext_af2 ? af2_avail.shaderBufferFloat16AtomicMinMax : VK_FALSE,
+        .shaderSharedFloat16Atomics      = ext_af2 ? af2_avail.shaderSharedFloat16Atomics : VK_FALSE,
+        .shaderSharedFloat16AtomicAdd    = ext_af2 ? af2_avail.shaderSharedFloat16AtomicAdd : VK_FALSE,
+        .shaderSharedFloat16AtomicMinMax = ext_af2 ? af2_avail.shaderSharedFloat16AtomicMinMax : VK_FALSE,
         .shaderBufferFloat32AtomicMinMax = ext_af2 ? af2_avail.shaderBufferFloat32AtomicMinMax : VK_FALSE,
         .shaderSharedFloat32AtomicMinMax = ext_af2 ? af2_avail.shaderSharedFloat32AtomicMinMax : VK_FALSE,
         .shaderImageFloat32AtomicMinMax  = ext_af2 ? af2_avail.shaderImageFloat32AtomicMinMax : VK_FALSE,
@@ -1486,6 +1730,91 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     } mlas_en = {
         .sType = (VkStructureType)1000648000u,
         .multiLevelAccelerationStructure = ext_mlas ? mlas_avail.multiLevelAccelerationStructure : VK_FALSE,
+    };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+        .extendedDynamicState2 = ext_eds2 ? eds2_avail.extendedDynamicState2 : VK_FALSE,
+        .extendedDynamicState2LogicOp = ext_eds2 ? eds2_avail.extendedDynamicState2LogicOp : VK_FALSE,
+        .extendedDynamicState2PatchControlPoints =
+            ext_eds2 ? eds2_avail.extendedDynamicState2PatchControlPoints : VK_FALSE,
+    };
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+        .provokingVertexLast = ext_pv ? pv_avail.provokingVertexLast : VK_FALSE,
+        .transformFeedbackPreservesProvokingVertex =
+            ext_pv ? pv_avail.transformFeedbackPreservesProvokingVertex : VK_FALSE,
+    };
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+        .customBorderColors = ext_cbc ? cbc_avail.customBorderColors : VK_FALSE,
+        .customBorderColorWithoutFormat =
+            ext_cbc ? cbc_avail.customBorderColorWithoutFormat : VK_FALSE,
+    };
+    VkPhysicalDeviceMaintenance8FeaturesKHR maint8_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR,
+        .maintenance8 = ext_maint8 ? maint8_avail.maintenance8 : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconv_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+        .shaderMaximalReconvergence =
+            ext_max_reconv ? max_reconv_avail.shaderMaximalReconvergence : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR sg_ucf_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+        .shaderSubgroupUniformControlFlow =
+            ext_sg_ucf ? sg_ucf_avail.shaderSubgroupUniformControlFlow : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+        .shaderFmaFloat16 = ext_fma ? fma_avail.shaderFmaFloat16 : VK_FALSE,
+        .shaderFmaFloat32 = ext_fma ? fma_avail.shaderFmaFloat32 : VK_FALSE,
+        .shaderFmaFloat64 = (ext_fma && core10_en.shaderFloat64) ? fma_avail.shaderFmaFloat64 : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR sg_rot_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR,
+        .shaderSubgroupRotate = ext_sg_rot ? sg_rot_avail.shaderSubgroupRotate : VK_FALSE,
+        .shaderSubgroupRotateClustered =
+            ext_sg_rot ? sg_rot_avail.shaderSubgroupRotateClustered : VK_FALSE,
+    };
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_layout_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+        .workgroupMemoryExplicitLayout =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout : VK_FALSE,
+        .workgroupMemoryExplicitLayoutScalarBlockLayout =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayoutScalarBlockLayout : VK_FALSE,
+        .workgroupMemoryExplicitLayout8BitAccess =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout8BitAccess : VK_FALSE,
+        .workgroupMemoryExplicitLayout16BitAccess =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout16BitAccess : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR quad_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+        .shaderQuadControl = ext_quad ? quad_avail.shaderQuadControl : VK_FALSE,
+    };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT att_fb_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+        .attachmentFeedbackLoopLayout =
+            ext_att_fb ? att_fb_avail.attachmentFeedbackLoopLayout : VK_FALSE,
+    };
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT bc_swizzle_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+        .borderColorSwizzle = ext_bc_swizzle ? bc_swizzle_avail.borderColorSwizzle : VK_FALSE,
+        .borderColorSwizzleFromImage =
+            ext_bc_swizzle ? bc_swizzle_avail.borderColorSwizzleFromImage : VK_FALSE,
+    };
+    VkPhysicalDeviceDepthClampControlFeaturesEXT depth_clamp_ctrl_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT,
+        .depthClampControl =
+            ext_depth_clamp_ctrl ? depth_clamp_ctrl_avail.depthClampControl : VK_FALSE,
+    };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+        .depthClipEnable = ext_depth_clip_en ? depth_clip_en_avail.depthClipEnable : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img_i64_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
+        .shaderImageInt64Atomics = ext_img_i64 ? img_i64_avail.shaderImageInt64Atomics : VK_FALSE,
+        .sparseImageInt64Atomics = ext_img_i64 ? img_i64_avail.sparseImageInt64Atomics : VK_FALSE,
     };
 
     void **en_tail = &vk13_en.pNext;
@@ -1527,12 +1856,30 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_pipe_rob, pipe_rob_en);
     GM_CHAIN_EN(ext_vdiv, vdiv_en);
     GM_CHAIN_EN(ext_split_bar, split_bar_en);
+    GM_CHAIN_EN(ext_eds2, eds2_en);
+    GM_CHAIN_EN(ext_pv, pv_en);
+    GM_CHAIN_EN(ext_cbc, cbc_en);
+    GM_CHAIN_EN(ext_maint8, maint8_en);
+    GM_CHAIN_EN(ext_max_reconv, max_reconv_en);
+    GM_CHAIN_EN(ext_sg_ucf, sg_ucf_en);
+    GM_CHAIN_EN(ext_fma, fma_en);
+    GM_CHAIN_EN(ext_sg_rot, sg_rot_en);
+    GM_CHAIN_EN(ext_wg_layout, wg_layout_en);
+    GM_CHAIN_EN(ext_quad, quad_en);
+    GM_CHAIN_EN(ext_att_fb, att_fb_en);
+    GM_CHAIN_EN(ext_bc_swizzle, bc_swizzle_en);
+    GM_CHAIN_EN(ext_depth_clamp_ctrl, depth_clamp_ctrl_en);
+    GM_CHAIN_EN(ext_depth_clip_en, depth_clip_en);
+    GM_CHAIN_EN(ext_img_i64, img_i64_en);
     #undef GM_CHAIN_EN
 
     /* Optional Vulkan Video decode/encode queue sharing for libgarnetvt (non-WS, non-killed). */
     struct garnet_video_plan video_plan = { .family = { UINT32_MAX, UINT32_MAX } };
-    if (!is_ws && d->feats.external_memory_host &&
-        !gm_vk_env_eq(&d->plat, "GARNET_NO_VT", "1") &&
+    const bool vt_allowed = !is_ws &&
+        !gm_gate_vt_env_disabled(gm_vk_env_str(&d->plat, "GARNET_VT"),
+                                 gm_vk_env_str(&d->plat, "GARNET_NO_VT")) &&
+        !gm_gate_vt_proc_denied(gm_vk_proc_name(&d->plat));
+    if (vt_allowed && d->feats.external_memory_host &&
         vk13_avail.synchronization2 != VK_FALSE &&
         vk12_avail.timelineSemaphore != VK_FALSE &&
         avail && qf_cnt > 0u) {
@@ -1541,7 +1888,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         if (vk12_avail.hostQueryReset == VK_FALSE) video_plan.family[1] = UINT32_MAX;
         for (uint32_t i = 0u; i < video_plan.extensionCount; ++i) {
             if (!gm_vk_has_ext(avail, ext_cnt, video_plan.extensions[i])) continue;
-            (void)gm_vk_add_ext_unique(en_exts, &n_exts, 96u, video_plan.extensions[i]);
+            (void)gm_vk_add_ext_unique(en_exts, &n_exts, 128u, video_plan.extensions[i]);
         }
         if (video_plan.family[1] != UINT32_MAX) {
             vk12_en.hostQueryReset = VK_TRUE;
@@ -1614,6 +1961,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (r != VK_SUCCESS) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return r;
     }
 
@@ -1636,6 +1984,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         if (!d->cmd_set_sample_locations_enable) {
             d->cmd_set_sample_locations_enable =
                 (PFN_vkCmdSetSampleLocationsEnableEXT)gdpa(d->dev, "vkCmdSetSampleLocationsEnableEXT");
+        }
+        if (!d->cmd_resolve_image) {
+            d->cmd_resolve_image =
+                (PFN_vkCmdResolveImage)gdpa(d->dev, "vkCmdResolveImage");
         }
     }
 
@@ -1703,6 +2055,17 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
     d->feats.eds3_sample_locations_enable     = ext_eds3 && eds3_en.extendedDynamicState3SampleLocationsEnable != VK_FALSE;
+    d->feats.eds3_logic_op_enable             = ext_eds3 && eds3_en.extendedDynamicState3LogicOpEnable != VK_FALSE;
+    d->feats.eds3_sample_mask                 = ext_eds3 && eds3_en.extendedDynamicState3SampleMask != VK_FALSE;
+    d->feats.eds3_provoking_vertex_mode       = ext_eds3 && eds3_en.extendedDynamicState3ProvokingVertexMode != VK_FALSE;
+    d->feats.extended_dynamic_state2          = ext_eds2 && eds2_en.extendedDynamicState2 != VK_FALSE;
+    d->feats.eds2_logic_op                    = ext_eds2 && eds2_en.extendedDynamicState2LogicOp != VK_FALSE;
+    d->feats.logic_op                         = core10_en.logicOp != VK_FALSE;
+    d->feats.provoking_vertex                 = ext_pv;
+    d->feats.provoking_vertex_last            = ext_pv && pv_en.provokingVertexLast != VK_FALSE;
+    d->feats.custom_border_colors             = ext_cbc && cbc_en.customBorderColors != VK_FALSE;
+    d->feats.custom_border_color_without_format =
+        ext_cbc && cbc_en.customBorderColorWithoutFormat != VK_FALSE;
     d->feats.depth_bounds                     = core10_en.depthBounds != VK_FALSE;
     d->feats.fragment_shader_barycentric      = ext_bary && bary_en.fragmentShaderBarycentric != VK_FALSE;
     d->feats.null_descriptor                  = ext_rob2 && rob2_en.nullDescriptor != VK_FALSE;
@@ -1733,6 +2096,46 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_split_barrier             = ext_split_bar && split_bar_en.shaderSplitBarrier != VK_FALSE;
     d->feats.memory_budget                    = ext_mem_budget;
     d->feats.maintenance5                     = ext_maint5 && maint5_en.maintenance5 != VK_FALSE;
+    d->feats.maintenance8                     = ext_maint8 && maint8_en.maintenance8 != VK_FALSE;
+    d->feats.shader_maximal_reconvergence     = ext_max_reconv && max_reconv_en.shaderMaximalReconvergence != VK_FALSE;
+    d->feats.shader_subgroup_uniform_control_flow =
+        ext_sg_ucf && sg_ucf_en.shaderSubgroupUniformControlFlow != VK_FALSE;
+    d->feats.shader_fma_float32               = ext_fma && fma_en.shaderFmaFloat32 != VK_FALSE;
+    d->feats.shader_fma_float16               = ext_fma && fma_en.shaderFmaFloat16 != VK_FALSE;
+    d->feats.shader_subgroup_rotate           = ext_sg_rot && sg_rot_en.shaderSubgroupRotate != VK_FALSE;
+    d->feats.shader_subgroup_rotate_clustered = ext_sg_rot && sg_rot_en.shaderSubgroupRotateClustered != VK_FALSE;
+    d->feats.workgroup_memory_explicit_layout =
+        ext_wg_layout &&
+        wg_layout_en.workgroupMemoryExplicitLayout != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayoutScalarBlockLayout != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayout8BitAccess != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayout16BitAccess != VK_FALSE;
+    d->feats.shader_quad_control              =
+        ext_quad && d->feats.shader_maximal_reconvergence && quad_en.shaderQuadControl != VK_FALSE;
+    d->feats.attachment_feedback_loop_layout  =
+        ext_att_fb && att_fb_en.attachmentFeedbackLoopLayout != VK_FALSE;
+    d->feats.shader_stencil_export            = ext_stencil_exp;
+    d->feats.border_color_swizzle             = ext_bc_swizzle && bc_swizzle_en.borderColorSwizzle != VK_FALSE;
+    d->feats.border_color_swizzle_from_image  =
+        ext_bc_swizzle && bc_swizzle_en.borderColorSwizzleFromImage != VK_FALSE;
+    d->feats.depth_clamp_control              =
+        ext_depth_clamp_ctrl && depth_clamp_ctrl_en.depthClampControl != VK_FALSE;
+    d->feats.depth_clip_enable                =
+        ext_depth_clip_en && depth_clip_en.depthClipEnable != VK_FALSE;
+    d->feats.shader_float64                   = core10_en.shaderFloat64 != VK_FALSE;
+    d->feats.storage_io16                     = vk11_en.storageInputOutput16 != VK_FALSE;
+    d->feats.storage_push_constant16          = vk11_en.storagePushConstant16 != VK_FALSE;
+    d->feats.storage_push_constant8           = vk12_en.storagePushConstant8 != VK_FALSE;
+    d->feats.atomic_float16                   =
+        ext_af2 &&
+        d->feats.shader_float16 &&
+        af2_en.shaderBufferFloat16Atomics != VK_FALSE &&
+        af2_en.shaderBufferFloat16AtomicAdd != VK_FALSE &&
+        af2_en.shaderSharedFloat16Atomics != VK_FALSE &&
+        af2_en.shaderSharedFloat16AtomicAdd != VK_FALSE &&
+        af2_en.shaderSharedFloat16AtomicMinMax != VK_FALSE;
+    d->feats.image_int64_atomics              =
+        ext_img_i64 && d->feats.shader_int64 && img_i64_en.shaderImageInt64Atomics != VK_FALSE;
     d->feats.a8_unorm_native                  = false;
     if (d->vk.get_pd_format_properties &&
         (d->feats.maintenance5 || d->vk_api_version >= VK_API_VERSION_1_4)) {
@@ -1853,6 +2256,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     }
 
     d->ok = true;
+    gm_mesa_cache_env_restore(&env_guard, &d->plat);
     return VK_SUCCESS;
 }
 

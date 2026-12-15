@@ -51,6 +51,10 @@ constexpr char kSymIOAccelTaskInit[] =
     "__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator";
 constexpr char kSymIOFramebufferHandleEvent[] =
     "__ZN13IOFramebuffer11handleEventEiPv";
+constexpr char kSymIOAccelStatsAddChannel[] =
+    "__ZN18IOAccelStatistics210addChannelEPKcy";
+constexpr char kSymIOAccelStatsSetChannelValue[] =
+    "__ZN18IOAccelStatistics215setChannelValueEyy";
 
 enum AccelOwnerFamily : uint8_t {
     kOwnerIOAccel2    = 0,
@@ -370,6 +374,14 @@ inline bool bootkc_accel_enabled(bool compiledLateBind, bool auxOn,
     if (!auxOn) return false;
     if (bootkcArgPresent && bootkcArgValue == 0u) return false;
     return compiledLateBind || (bootkcArgPresent && bootkcArgValue != 0u);
+}
+
+// Optional BootKC IOReport tier: disabled by garnet-aux=0 or garnet-ioreport=0, or
+// gracefully skipped when optional IOReport symbols/prologues/slots are absent.
+inline bool bootkc_ioreport_active(bool auxOn, bool ioreportArgPresent, uint32_t ioreportArgVal,
+                                   bool symsOk, bool prologuesOk, bool slotsOk) {
+    return auxOn && garnetaccel::ioreport_enabled(ioreportArgPresent, ioreportArgVal) &&
+           symsOk && prologuesOk && slotsOk;
 }
 
 inline bool is_valid_syskc_disk_addr(uint64_t addr) {

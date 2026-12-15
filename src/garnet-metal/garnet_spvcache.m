@@ -7,12 +7,69 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
 #include "garnet_hotswap.h"
+#import <os/lock.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 static pthread_mutex_t g_spvInitMu = PTHREAD_MUTEX_INITIALIZER;
+
+#define GM_META_DICT_CACHE_CAP 256u
+typedef struct {
+    char      sha[65];
+    CFTypeRef dict;
+    uint64_t  lru;
+} gm_meta_dict_slot_t;
+static os_unfair_lock     g_metaDictMu = OS_UNFAIR_LOCK_INIT;
+static gm_meta_dict_slot_t g_metaDictCache[GM_META_DICT_CACHE_CAP];
+static uint64_t           g_metaDictSeq;
+
+GARNET_INTERNAL NSDictionary *rdna4_meta_dict_for_sha(NSString *sha, NSData *metaJson) {
+    if (!metaJson.length) return nil;
+    const char *shaStr = (sha.length == 64u) ? sha.UTF8String : NULL;
+    if (shaStr && gm_xlate_sha_valid(shaStr)) {
+        NSDictionary *hit = nil;
+        os_unfair_lock_lock(&g_metaDictMu);
+        for (uint32_t i = 0u; i < GM_META_DICT_CACHE_CAP; ++i) {
+            gm_meta_dict_slot_t *s = &g_metaDictCache[i];
+            if (s->dict && memcmp(s->sha, shaStr, 64u) == 0) {
+                s->lru = ++g_metaDictSeq;
+                hit = (__bridge NSDictionary *)s->dict;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&g_metaDictMu);
+        if (hit) return hit;
+    }
+
+    id parsed = [NSJSONSerialization JSONObjectWithData:metaJson options:0 error:NULL];
+    if (![parsed isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *dict = (NSDictionary *)parsed;
+
+    if (shaStr && gm_xlate_sha_valid(shaStr)) {
+        CFTypeRef retained = CFBridgingRetain(dict);
+        CFTypeRef evicted = NULL;
+        os_unfair_lock_lock(&g_metaDictMu);
+        uint32_t victim = 0u;
+        uint64_t bestLru = UINT64_MAX;
+        for (uint32_t i = 0u; i < GM_META_DICT_CACHE_CAP; ++i) {
+            gm_meta_dict_slot_t *s = &g_metaDictCache[i];
+            if (!s->dict) { victim = i; break; }
+            if (memcmp(s->sha, shaStr, 64u) == 0) { victim = i; break; }
+            if (s->lru < bestLru) { bestLru = s->lru; victim = i; }
+        }
+        gm_meta_dict_slot_t *slot = &g_metaDictCache[victim];
+        evicted = slot->dict;
+        memcpy(slot->sha, shaStr, 64u);
+        slot->sha[64] = '\0';
+        slot->dict = retained;
+        slot->lru = ++g_metaDictSeq;
+        os_unfair_lock_unlock(&g_metaDictMu);
+        if (evicted) (void)CFBridgingRelease(evicted);
+    }
+    return dict;
+}
 
 static gm_xlate_memcache_t *gm_spvcache_memcache(void) {
     gm_xlate_memcache_t *mc = &RDNA4R.xlateCtx.memcache;
@@ -135,15 +192,14 @@ GARNET_INTERNAL NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t f
         }
     }
     NSData *mb = nil;
-    NSData *spv = gm_spv_lookup_by_sha(sha, &mb);
+    NSData *spv = gm_spv_lookup_by_sha(sha, (metaDataOut || metaOut) ? &mb : NULL);
     if (!spv) {
         if (err) *err = rdna4_err(41, @"SPIR-V cache miss");
         return nil;
     }
     if (metaDataOut) *metaDataOut = mb;
     if (mb.length && metaOut) {
-        id parsed = [NSJSONSerialization JSONObjectWithData:mb options:0 error:NULL];
-        if ([parsed isKindOfClass:NSDictionary.class]) *metaOut = (NSDictionary *)parsed;
+        *metaOut = rdna4_meta_dict_for_sha(sha, mb);
     }
     return spv;
 }

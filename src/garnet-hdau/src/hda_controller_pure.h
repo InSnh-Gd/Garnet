@@ -596,6 +596,7 @@ public:
 		if (topo.pinCount == 0u) return OpResult::failure(Err::NoPin);
 		uint32_t present[kMaxPins] {};
 		uint32_t firstPresent = 0xFFFFFFFFu;
+		uint32_t firstPresentEld = 0xFFFFFFFFu;
 		uint32_t hintPresent = 0xFFFFFFFFu;
 		for (uint32_t i = 0u; i < topo.pinCount; ++i) {
 			uint32_t sense = 0u;
@@ -604,10 +605,15 @@ public:
 			                           kVerbGetPinSense, 0u, &sense);
 			if (r.ok()) {
 				present[i] = sense & (kPinSensePresence | kPinSenseEldValid);
-				if ((present[i] & kPinSensePresence) != 0u && firstPresent == 0xFFFFFFFFu) {
+				const bool pd = (present[i] & kPinSensePresence) != 0u;
+				const bool eldv = (present[i] & kPinSenseEldValid) != 0u;
+				if (pd && firstPresent == 0xFFFFFFFFu) {
 					firstPresent = i;
 				}
-				if (i == endpointHint && (present[i] & kPinSensePresence) != 0u) {
+				if (pd && eldv && firstPresentEld == 0xFFFFFFFFu) {
+					firstPresentEld = i;
+				}
+				if (i == endpointHint && pd) {
 					hintPresent = i;
 				}
 			}
@@ -615,6 +621,8 @@ public:
 		uint32_t chosen = 0u;
 		if (hintPresent != 0xFFFFFFFFu) {
 			chosen = hintPresent;
+		} else if (firstPresentEld != 0xFFFFFFFFu) {
+			chosen = firstPresentEld;
 		} else if (firstPresent != 0xFFFFFFFFu) {
 			chosen = firstPresent;
 		} else if (endpointHint < topo.pinCount) {
@@ -1068,6 +1076,98 @@ constexpr AudioFbChoice hdau_select_audio_fb(bool primaryPresent,
 	if (secondaryNubPresent) return AudioFbChoice::SecondaryNub;
 	if (primaryPresent) return AudioFbChoice::Primary;
 	return AudioFbChoice::None;
+}
+
+inline bool hdau_audio_state_ready(const char *stateStr) {
+	if (!stateStr || stateStr[0] == '\0') return false;
+	return strncmp(stateStr, "active (", 8u) == 0 ||
+	       strncmp(stateStr, "ready (", 7u) == 0;
+}
+
+struct AudioTargetCandidate {
+	bool isPrimary { false };
+	bool isNub { false };
+	bool hasAudioSink { false };
+	bool stateReady { false };
+	uint32_t endpoint { 0xFFFFFFFFu };
+};
+
+// Score candidate target priority for kGarnetAudioSetRateMessage routing:
+// AMDGarnetPrimaryFramebuffer and GarnetDisplayNub handle the rate message directly;
+// thin GarnetFramebuffer is kept only as a last-resort fallback.
+constexpr uint32_t hdau_target_class_rank(const AudioTargetCandidate &c) {
+	if (c.isPrimary) return 3u;
+	if (c.isNub) return 2u;
+	return 1u;
+}
+
+// Pick the best display service to receive kGarnetAudioSetRateMessage for endpointHint.
+// Returns candidate index [0..count-1] or -1 when count == 0.
+inline int32_t hdau_select_audio_target(const AudioTargetCandidate *cands,
+                                        uint32_t count,
+                                        uint32_t endpointHint) {
+	if (!cands || count == 0u) return -1;
+	auto pickBest = [&](auto pred) -> int32_t {
+		int32_t best = -1;
+		uint32_t bestRank = 0u;
+		for (uint32_t i = 0u; i < count; ++i) {
+			if (!pred(cands[i])) continue;
+			const uint32_t r = hdau_target_class_rank(cands[i]);
+			if (best < 0 || r > bestRank) {
+				best = static_cast<int32_t>(i);
+				bestRank = r;
+			}
+		}
+		return best;
+	};
+
+	if (endpointHint != 0xFFFFFFFFu) {
+		const int32_t exactReady = pickBest([&](const AudioTargetCandidate &c) {
+			return c.endpoint == endpointHint && c.hasAudioSink && c.stateReady;
+		});
+		if (exactReady >= 0) return exactReady;
+		const int32_t exactSink = pickBest([&](const AudioTargetCandidate &c) {
+			return c.endpoint == endpointHint && c.hasAudioSink;
+		});
+		if (exactSink >= 0) return exactSink;
+	}
+
+	const int32_t anyReady = pickBest([](const AudioTargetCandidate &c) {
+		return c.hasAudioSink && c.stateReady;
+	});
+	if (anyReady >= 0) return anyReady;
+
+	const int32_t anySink = pickBest([](const AudioTargetCandidate &c) {
+		return c.hasAudioSink;
+	});
+	if (anySink >= 0) return anySink;
+
+	return pickBest([](const AudioTargetCandidate &) { return true; });
+}
+
+// Pick the default Azalia endpoint when a client passes endpoint_hint == UINT32_MAX.
+// Never returns the endpoint of a silent/unsupported primary display when another head has audio.
+inline uint32_t hdau_pick_default_endpoint(const AudioTargetCandidate *cands,
+                                           uint32_t count) {
+	if (!cands || count == 0u) return 0xFFFFFFFFu;
+	auto pickEp = [&](bool requireReady) -> uint32_t {
+		uint32_t bestEp = 0xFFFFFFFFu;
+		uint32_t bestRank = 0u;
+		for (uint32_t i = 0u; i < count; ++i) {
+			const auto &c = cands[i];
+			if (!c.hasAudioSink || c.endpoint == 0xFFFFFFFFu) continue;
+			if (requireReady && !c.stateReady) continue;
+			const uint32_t r = hdau_target_class_rank(c);
+			if (bestEp == 0xFFFFFFFFu || r > bestRank) {
+				bestEp = c.endpoint;
+				bestRank = r;
+			}
+		}
+		return bestEp;
+	};
+	const uint32_t readyEp = pickEp(true);
+	if (readyEp != 0xFFFFFFFFu) return readyEp;
+	return pickEp(false);
 }
 
 } // namespace rdna4hda

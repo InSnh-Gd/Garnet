@@ -1,5 +1,5 @@
 /*
- * gm_desc_buffer.h - Pure C11 VK_EXT_descriptor_buffer GPU-VA ring allocator,
+ * gm_desc_buffer.h - VK_EXT_descriptor_buffer GPU-VA ring allocator,
  * direct vkGetDescriptorEXT writer, alignment/wraparound protection, and automatic
  * fail-closed fallback to legacy Set-0/Set-1 descriptor pools.
  *

@@ -1,4 +1,4 @@
-// garnet_res_complete.h - Pure C11 per-resource GPU completion tracking for
+// garnet_res_complete.h - per-resource GPU completion tracking for
 // MTLResource -isComplete / -isWriteComplete / -waitUntilComplete (OpenGL-on-Metal).
 //
 // Each resource tracks an atomic in-flight count of committed command buffers

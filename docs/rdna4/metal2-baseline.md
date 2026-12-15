@@ -65,7 +65,7 @@ graphics, mesh, and compute pipelines.
 
 ## Regression suites
 
-- Offline C11 core, PM4, and host suites (ASan/UBSan), assembled-device
+- Offline core, PM4, and host suites (ASan/UBSan), assembled-device
   source-pin checks, and Python suites: `make -C src/garnet-metal/tests all`
 - Tier 2 macOS compatibility and execution harness:
   `python3 src/garnet-metal/tests/run-compatibility.py` (supports `vm` and

@@ -157,6 +157,11 @@ void test_boot_arg_gates() {
     check("gl_enabled =1", gl_enabled(true, 1u));
     check("gl_enabled =0 disables", !gl_enabled(true, 0u));
 
+    check("ioreport_enabled absent defaults ON", ioreport_enabled(false, 0u));
+    check("ioreport_enabled =1 stays ON", ioreport_enabled(true, 1u));
+    check("ioreport_enabled =2 stays ON", ioreport_enabled(true, 2u));
+    check("ioreport_enabled =0 kills", !ioreport_enabled(true, 0u));
+
     check("metal_ws_on absent", metal_ws_on(false, 0u));
     check("metal_ws_on =1", metal_ws_on(true, 1u));
     check("metal_ws_on =0", !metal_ws_on(true, 0u));
@@ -169,6 +174,23 @@ void test_boot_arg_gates() {
     check("fb_metal_ws_blocks when m6 off", fb_metal_ws_blocks(true, false));
     check("fb_metal_ws_blocks cleared when m6 on", !fb_metal_ws_blocks(true, true));
     check("fb_metal_ws_blocks false when metal-ws absent", !fb_metal_ws_blocks(false, false));
+
+    check("multi_display_enabled absent defaults ON", multi_display_enabled(false, 0u, false, 0u));
+    check("multi_display_enabled garnet-multi-display=0 disables", !multi_display_enabled(true, 0u, false, 0u));
+    check("multi_display_enabled garnet-multi-display=1 overrides legacy =0", multi_display_enabled(true, 1u, true, 0u));
+    check("multi_display_enabled garnet-multi-display=0 overrides legacy =1", !multi_display_enabled(true, 0u, true, 1u));
+    check("multi_display_enabled legacy garnet-dual-display=0 disables when canonical absent", !multi_display_enabled(false, 0u, true, 0u));
+
+    check("fb_secondary_blocked_multi default boot allows secondary FB",
+          !fb_secondary_blocked_multi(false, 1u, false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi garnet-multi-display=0 blocks secondary FB",
+          fb_secondary_blocked_multi(true, 0u, false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi garnet-multi-display=1 overrides legacy =0 and metal-ws=1",
+          !fb_secondary_blocked_multi(true, 1u, true, 0u, true, 1u, false, 0u));
+    check("fb_secondary_blocked_multi legacy garnet-dual-display=0 blocks when canonical absent",
+          fb_secondary_blocked_multi(false, 1u, true, 0u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi explicit garnet-m6=1 overrides garnet-multi-display=0",
+          !fb_secondary_blocked_multi(true, 0u, false, 0u, false, 0u, true, 1u));
 
     check("dual_display_enabled absent defaults ON", dual_display_enabled(false, 0u));
     check("dual_display_enabled =0 disables", !dual_display_enabled(true, 0u));
@@ -617,6 +639,56 @@ void test_display_ops_and_framebuffer_policy() {
     check("fb_ddc_block 3 out of range", !fb_ddc_block(&s1, 0, 3u, 0u, blk, &blen));
     blen = 64u;
     check("fb_ddc_block short buf rejected", !fb_ddc_block(&s1, 0, 1u, 0u, blk, &blen));
+
+    // Persistent-slot state start verdict, offline/online aperture, mode count, and connection attrs.
+    {
+        GarnetDispState stOff {};
+        stOff.abi = GARNET_DISP_STATE_ABI;
+        stOff.online = 0u;
+        stOff.offlineAperPhys = 0x60000000ull;
+        stOff.offlineAperLen = 65536ull;
+        check("fb_start_state offline valid",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOff, -1, GARNET_DSV_NULL) == kFbStartOk);
+
+        GarnetDispState stOffBad = stOff;
+        stOffBad.offlineAperPhys = 0ull;
+        check("fb_start_state offline missing aperture rejected",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOffBad, -1, GARNET_DSV_NULL) == kFbStartSnapshot);
+
+        GarnetDispState stOn = stOff;
+        stOn.online = 1u;
+        stOn.snap = s1;
+        check("fb_start_state online valid",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOn, -1, GARNET_DSV_NULL) == kFbStartOk);
+        check("fb_start_state online index mismatch rejected",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 2u, true, &stOn, -1, GARNET_DSV_NULL) == kFbStartSnapshot);
+        check("fb_start_state legacy fallback ok",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, false, nullptr, 0, GARNET_DSV_OK) == kFbStartOk);
+
+        FbAperture sap {};
+        check("fb_state_aperture offline returns offline backing",
+              fb_state_aperture(&stOff, 0, &sap) && sap.phys == stOff.offlineAperPhys && sap.len == stOff.offlineAperLen);
+        check("fb_state_aperture online returns live snap aperture",
+              fb_state_aperture(&stOn, 0, &sap) && sap.phys == s1.aperPhys && sap.len == s1.aperLen);
+        check("fb_state_mode_count offline=0 online=1",
+              fb_state_mode_count(false) == 0u && fb_state_mode_count(true) == 1u);
+
+        uint64_t sval = 99u;
+        check("fb_connection_attr_state offline enab=0",
+              fb_connection_attr_state(0, kFbAttrEnable, false, 256u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state offline cena=0",
+              fb_connection_attr_state(0, kFbAttrCheckEnable, false, 256u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state chng handled",
+              fb_connection_attr_state(0, kFbAttrChanged, false, 0u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state offline hddc unsupported",
+              fb_connection_attr_state(0, kFbAttrHLDDC, false, 256u, nullptr) == kFbAttrUnsupported);
+        check("fb_connection_attr_state online enab=1",
+              fb_connection_attr_state(0, kFbAttrEnable, true, 256u, &sval) == kFbAttrHandled && sval == 1u);
+        check("fb_connection_attr_state online hddc handled",
+              fb_connection_attr_state(0, kFbAttrHLDDC, true, 256u, nullptr) == kFbAttrHandled);
+        check("fb_has_ddc_state offline=false online=true",
+              !fb_has_ddc_state(0, false, 256u) && fb_has_ddc_state(0, true, 256u) && !fb_has_ddc_state(0, true, 0u));
+    }
 }
 
 void test_metadata_and_header_parity() {
@@ -637,7 +709,7 @@ void test_metadata_and_header_parity() {
     std::string plist, kmod, installMd;
     check("read Info.plist", read_file_bytes(accelRoot + "/Info.plist", plist));
     check("Info.plist bundle id", plist.find("<string>org.garnet.accel</string>") != std::string::npos);
-    check("Info.plist version 0.2.5", plist.find("<string>0.2.5</string>") != std::string::npos);
+    check("Info.plist version 0.2.6", plist.find("<string>0.2.6</string>") != std::string::npos);
     check("Info.plist has no OSBundleRequired (AuxKC only)", plist.find("OSBundleRequired") == std::string::npos);
     check("Info.plist has Garnet,AccelLink", plist.find("<key>Garnet,AccelLink</key>") != std::string::npos);
     check("Info.plist has MetalPluginName GarnetMetal", plist.find("<string>GarnetMetal</string>") != std::string::npos);
@@ -655,13 +727,167 @@ void test_metadata_and_header_parity() {
           plist.find("<string>20.0.0</string>") != std::string::npos);
 
     check("read kmod_info.c", read_file_bytes(accelRoot + "/src/kmod_info.c", kmod));
-    check("kmod_info.c declares org.garnet.accel 0.2.5",
+    check("kmod_info.c declares org.garnet.accel 0.2.6",
           kmod.find("org.garnet.accel") != std::string::npos &&
-          kmod.find("\"0.2.5\"") != std::string::npos);
+          kmod.find("\"0.2.6\"") != std::string::npos);
 
     check("read INSTALL.md", read_file_bytes(accelRoot + "/INSTALL.md", installMd));
     check("INSTALL.md preserves kmutil safety anchor",
           installMd.find("NEVER `kmutil install --update-all`") != std::string::npos);
+}
+
+struct RecordedChannelCall {
+    uint64_t id;
+    uint64_t val;
+    const char *name;
+};
+
+void test_ioreport_statistics() {
+    using namespace garnetaccel;
+
+    StatsReportState st {};
+    stats_report_state_init(&st);
+    check("ioreport init clears ready and enabledMask",
+          st.channelsReady == 0u && st.enabledMask == 0u && st.lastUptimeNs == 0ull);
+
+    static std::vector<RecordedChannelCall> gAddCalls;
+    static std::vector<RecordedChannelCall> gSetCalls;
+    gAddCalls.clear();
+    gSetCalls.clear();
+
+    stats_register_all_channels(&st, reinterpret_cast<void *>(0x1234u),
+        [](void *, const char *name, uint64_t chId) {
+            gAddCalls.push_back({ chId, 0ull, name });
+        });
+    check("ioreport registers all 10 AMD busy/total channels and marks ready",
+          st.channelsReady == 1u && gAddCalls.size() == 10u &&
+          gAddCalls[0].id == kIoRepChGpuBusy && strcmp(gAddCalls[0].name, "Overall GPU Busy") == 0 &&
+          gAddCalls[1].id == kIoRepChGpuTotal && strcmp(gAddCalls[1].name, "Overall GPU total time") == 0 &&
+          gAddCalls[6].id == kIoRepChVideoBusy && gAddCalls[9].id == kIoRepChDmaTotal);
+
+    // configureReport enable/disable including modifier bits (kIOReportNotifyHubOnChange = 0x10).
+    const uint64_t chList[] = { kIoRepChGpuBusy, kIoRepChGpuTotal, kIoRepChVideoBusy, 0x9999ull };
+    stats_configure_channel_list(&st, kIoRepOpEnable | 0x10u, chList, 4u);
+    check("ioreport configure enable sets bits for matching channels only",
+          (st.enabledMask & (1u << 0u)) != 0u &&
+          (st.enabledMask & (1u << 1u)) != 0u &&
+          (st.enabledMask & (1u << 6u)) != 0u &&
+          (st.enabledMask & (1u << 2u)) == 0u);
+
+    // GetDimensions (0x2) must not mutate enabledMask.
+    const uint32_t savedMask = st.enabledMask;
+    stats_configure_channel_list(&st, 0x2u, chList, 4u);
+    check("ioreport configure get-dimensions leaves enabledMask intact", st.enabledMask == savedMask);
+
+    // Sample 1 at 1000s sets baseline without giant jump from 0.
+    GarnetTelemetryV2 v2 {};
+    v2.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_GPU_ACTIVITY |
+                    GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED;
+    v2.device_util_pct = 50u;
+    v2.gpu_activity_pct = 150u; // intentionally >100 to verify clamping
+    v2.vram_used_bytes = 256ull * 1024ull * 1024ull;
+    v2.sys_used_bytes = 64ull * 1024ull * 1024ull;
+
+    GarnetTelemetryV3 v3 {};
+    v3.valid_mask = GARNET_TELEM3_VCN_ACTIVITY;
+    v3.vcn_activity_pct = 25u;
+
+    StatsChannelSample s1 {};
+    stats_sample_step(&st, 1000000000000ull, &v2, &v3, &s1);
+    check("ioreport first sample establishes baseline with zero busy jump",
+          s1.totalTimeNs == 1000000000000ull &&
+          s1.busyNs[kStatsEngOverall] == 0ull &&
+          s1.hasVramUsed && s1.vramUsedBytes == 256ull * 1024ull * 1024ull &&
+          s1.hasSysUsed && s1.sysUsedBytes == 64ull * 1024ull * 1024ull);
+
+    // Sample 2 at +1s accumulates 50% overall (0.5s), 100% clamped 3D/Compute (1.0s), 25% VCN (0.25s).
+    StatsChannelSample s2 {};
+    stats_sample_step(&st, 1001000000000ull, &v2, &v3, &s2);
+    check("ioreport second sample accumulates bounded monotonic engine busy ns",
+          s2.busyNs[kStatsEngOverall] == 500000000ull &&
+          s2.busyNs[kStatsEng3d] == 1000000000ull &&
+          s2.busyNs[kStatsEngCompute] == 1000000000ull &&
+          s2.busyNs[kStatsEngVideo] == 250000000ull &&
+          s2.busyNs[kStatsEngDma] == 0ull);
+
+    // Non-monotonic / backwards timestamp must not decrease accumulators or regress lastUptimeNs.
+    StatsChannelSample sBack {};
+    stats_sample_step(&st, 1000500000000ull, &v2, &v3, &sBack);
+    check("ioreport backwards timestamp preserves monotonic accumulators",
+          sBack.busyNs[kStatsEngOverall] == 500000000ull &&
+          st.lastUptimeNs == 1001000000000ull);
+
+    // Large dt mul_div100 avoids overflow even on huge uptime deltas.
+    check("stats_mul_div100_u64 avoids u64 overflow",
+          stats_mul_div100_u64(1000000000000000000ull, 50u) == 500000000000000000ull &&
+          stats_mul_div100_u64(1000000000000000000ull, 200u) == 1000000000000000000ull);
+
+    stats_emit_sample(&s2, reinterpret_cast<void *>(0x1234u),
+        [](void *, uint64_t chId, uint64_t val) {
+            gSetCalls.push_back({ chId, val, nullptr });
+        });
+    check("ioreport emit writes memory channels plus enabled custom channels only",
+          gSetCalls.size() == 5u &&
+          gSetCalls[0].id == kIoRepChVramUsed && gSetCalls[0].val == 256ull * 1024ull * 1024ull &&
+          gSetCalls[1].id == kIoRepChSysUsed && gSetCalls[1].val == 64ull * 1024ull * 1024ull &&
+          gSetCalls[2].id == kIoRepChGpuBusy && gSetCalls[2].val == 500000000ull &&
+          gSetCalls[3].id == kIoRepChGpuTotal && gSetCalls[3].val == 1001000000000ull &&
+          gSetCalls[4].id == kIoRepChVideoBusy && gSetCalls[4].val == 250000000ull);
+
+    // Disable Overall GPU Busy and verify it is no longer emitted.
+    const uint64_t disList[] = { kIoRepChGpuBusy };
+    stats_configure_channel_list(&st, kIoRepOpDisable, disList, 1u);
+    check("ioreport configure disable clears target bit only",
+          (st.enabledMask & (1u << 0u)) == 0u &&
+          (st.enabledMask & (1u << 1u)) != 0u);
+
+    // Secondary multi-mode / HDR10 and multi-head DDC platform function ABI invariants.
+    check("GARNET_DISP_FN_MODES ABI struct sizes and op constants",
+          strcmp(GARNET_DISP_FN_MODES, "garnet.disp.modes-v1") == 0 &&
+          sizeof(GarnetDispModeInfo) == 24u &&
+          sizeof(GarnetDispCapsProps) == 632u &&
+          GARNET_DISP_MODE_OP_PROPS == 12u);
+    check("GARNET_DISP_FN_DDC ABI struct size and op constants",
+          strcmp(GARNET_DISP_FN_DDC, "garnet.disp.ddc-v1") == 0 &&
+          GARNET_DISP_DDC_ABI == 1u &&
+          GARNET_DISP_DDC_OP_ATTACH_FB == 1u &&
+          GARNET_DISP_DDC_OP_DETACH_FB == 2u &&
+          GARNET_DISP_DDC_OP_I2C_REQ == 3u &&
+          sizeof(GarnetDispDdcReq) == 24u);
+}
+
+void test_secondary_vrr_rotation_and_hdrm_parity() {
+    using namespace garnetaccel;
+    // 1. Secondary 'hdrm' / Garnet,HdrMetaV1 payload classification parity with primary FB.
+    check("hdrm 64-byte OSData classifies as Apply",
+          classify_hdr_meta_payload(true, 64u, false) == HdrMetaPayloadAction::Apply);
+    check("hdrm 0-byte OSData classifies as Clear",
+          classify_hdr_meta_payload(true, 0u, false) == HdrMetaPayloadAction::Clear);
+    check("hdrm OSBoolean false classifies as Clear",
+          classify_hdr_meta_payload(false, 0u, true) == HdrMetaPayloadAction::Clear);
+    check("hdrm 63-byte OSData classifies as Invalid",
+          classify_hdr_meta_payload(true, 63u, false) == HdrMetaPayloadAction::Invalid);
+    check("hdrm 65-byte OSData classifies as Invalid",
+          classify_hdr_meta_payload(true, 65u, false) == HdrMetaPayloadAction::Invalid);
+    check("hdrm non-data non-false classifies as Invalid",
+          classify_hdr_meta_payload(false, 0u, false) == HdrMetaPayloadAction::Invalid);
+
+    // 2. 4-way rotation flag validation on secondary FB.
+    check("secondary fb_rotate_flags_valid accepts 0/90/180/270",
+          fb_rotate_flags_valid(0x00u) && fb_rotate_flags_valid(0x30u) &&
+          fb_rotate_flags_valid(0x60u) && fb_rotate_flags_valid(0x50u));
+    check("secondary fb_rotate_flags_valid rejects malformed masks",
+          !fb_rotate_flags_valid(0x10u) && !fb_rotate_flags_valid(0x20u) &&
+          !fb_rotate_flags_valid(0x40u) && !fb_rotate_flags_valid(0x70u) &&
+          !fb_rotate_flags_valid(0x80u));
+
+    // 3. Attribute forwarding filter to GarnetDisplayNub.
+    check("fb_attr_forwards_to_nub matches 'vrr?', 'trfm', 'hdrm' only",
+          fb_attr_forwards_to_nub(kFbAttrVrr) &&
+          fb_attr_forwards_to_nub(kFbAttrTransform) &&
+          fb_attr_forwards_to_nub(kFbAttrHdrMeta) &&
+          !fb_attr_forwards_to_nub(kFbAttrHWCursor) &&
+          !fb_attr_forwards_to_nub(kFbAttrPower));
 }
 
 } // namespace
@@ -673,6 +899,8 @@ int main() {
     test_em_and_task_window();
     test_display_ops_and_framebuffer_policy();
     test_metadata_and_header_parity();
+    test_ioreport_statistics();
+    test_secondary_vrr_rotation_and_hdrm_parity();
 
     printf("host_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;

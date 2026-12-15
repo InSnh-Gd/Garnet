@@ -131,7 +131,10 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(noteIsWarning ? .orange : (model.selectedAMFIMode == .anchor ? .green : .secondary))
                     }
 
-                    Picker("Install Mode", selection: $model.selectedInstallMode) {
+                    Picker("Install Mode", selection: Binding(
+                        get: { model.selectedInstallMode },
+                        set: { model.setInstallModeByUser($0) }
+                    )) {
                         Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
                         Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
                     }
@@ -313,16 +316,16 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
-                Section("Automatic Dual Display (DP / HDMI)") {
+                Section("Automatic Multi-Display (DP / HDMI, up to 4 Displays)") {
                     Toggle(isOn: Binding(
-                        get: { model.experimentalDualDisplayEnabled },
+                        get: { model.multiDisplayEnabled },
                         set: { newValue in
-                            toggleDualDisplayOneClick(enabled: newValue)
+                            toggleMultiDisplayOneClick(enabled: newValue)
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("Automatic Dual Display (DP / HDMI)")
+                                Text("Automatic Multi-Display (DP / HDMI)")
                                 Text("Default ON")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
@@ -331,7 +334,7 @@ struct OpenCoreAssistantView: View {
                                     .foregroundColor(.green)
                                     .cornerRadius(4)
                             }
-                            Text("Enabled by default without boot-args: automatically discovers and brings up a secondary HDMI/DP monitor alongside primary DisplayPort while keeping full single-monitor DET0/UCLK power savings when no second monitor is connected. Disabling writes garnet-dual-display=0.")
+                            Text("Enabled by default without boot-args: automatically discovers and brings up up to 4 simultaneous DP and HDMI displays across DCN 4.01 pipes with independent refresh rate, HiDPI, and HDR while keeping full single-monitor DET0/UCLK power savings when no secondary display is connected. Disabling writes garnet-multi-display=0.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -341,16 +344,16 @@ struct OpenCoreAssistantView: View {
                         HStack(spacing: 8) {
                             Text("Live Status:")
                                 .font(.caption).bold()
-                            Text(st.dualDisplay.summary)
+                            Text(st.multiDisplay.summary)
                                 .font(.system(.caption, design: .monospaced))
-                                .foregroundColor(dualDisplayBadgeColor(st.dualDisplay.badge))
+                                .foregroundColor(multiDisplayBadgeColor(st.multiDisplay.badge))
                         }
                     }
 
-                    if let res = model.dualDisplayToggleResult {
+                    if let res = model.multiDisplayToggleResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
-                                "Reboot required — Dual Display \(res.enabled ? "enabled (default ON)" : "disabled (garnet-dual-display=0)") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                "Reboot required — Multi-Display \(res.enabled ? "enabled (default ON)" : "disabled (garnet-multi-display=0)") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
                                 systemImage: "arrow.triangle.2.circlepath.circle.fill"
                             )
                             .font(.caption)
@@ -369,7 +372,7 @@ struct OpenCoreAssistantView: View {
                         .cornerRadius(6)
                     }
 
-                    if let err = model.dualDisplayToggleError {
+                    if let err = model.multiDisplayToggleError {
                         Text(err)
                             .font(.caption)
                             .foregroundColor(.red)
@@ -378,6 +381,152 @@ struct OpenCoreAssistantView: View {
                     Text(model.activeOpenCoreConfigURL != nil
                          ? "One click updates your mounted config.plist immediately (with a timestamped backup). Reboot to apply; toggle off anytime to revert cleanly."
                          : "Mount your EFI partition above first, or flip the switch to pick your config.plist directly. Reboot required after toggling.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Section("Display, High-Refresh & HDR") {
+                    Toggle(isOn: Binding(
+                        get: { model.displayOptions.hdrEnabled },
+                        set: { newValue in
+                            model.displayOptions.hdrEnabled = newValue
+                            if newValue && model.displayOptions.linkBpcCap < 10 {
+                                model.displayOptions.linkBpcCap = 10
+                            }
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("HDR10 & 10-bit Deep Color (Default ON)")
+                            Text("Enables 30-bit ARGB2101010 framebuffer, BT.2020 PQ HDR10 signaling (DP & HDMI), and the macOS High Dynamic Range toggle. Disabling writes garnet-hdradv=0.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Picker("Link Color Depth Cap", selection: Binding(
+                        get: { model.displayOptions.linkBpcCap },
+                        set: { newValue in
+                            model.displayOptions.linkBpcCap = newValue
+                            if newValue < 10 {
+                                model.displayOptions.hdrEnabled = false
+                            }
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        Text("8 bpc (SDR only, garnet-linkbpc=8)").tag(8)
+                        Text("10 bpc (Default — HDR10)").tag(10)
+                        Text("12 bpc (garnet-linkbpc=12)").tag(12)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle(isOn: Binding(
+                        get: { model.displayOptions.highRefreshSynth },
+                        set: { newValue in
+                            model.displayOptions.highRefreshSynth = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("High-Refresh Mode Synthesis (DP & HDMI — Default ON)")
+                            Text("Synthesizes safe CVT-RB2 refresh steps (e.g. 120/144/165/240 Hz within link ceiling: HDMI 2.0 TMDS up to 600 MHz and DP HBR3/UHBR). Disabling writes garnet-synth-modes=0.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.displayOptions.hidpiScaler },
+                        set: { newValue in
+                            model.displayOptions.hidpiScaler = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("HiDPI Scaled Resolutions (Default ON)")
+                            Text("Publishes IODisplayScalerInformation and virtual Retina HiDPI modes for primary and secondary displays. Disabling writes garnet-scaler=0.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { model.displayOptions.dpUhbr },
+                        set: { newValue in
+                            model.displayOptions.dpUhbr = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("DisplayPort 2.1 UHBR 128b/132b (Default ON)")
+                            Text("Allows UHBR10/13.5/20 link rates on DP 2.1 monitors for 4K 240 Hz+ without DSC. Disabling writes garnet-uhbr=0.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    Picker("Adaptive Sync / VRR", selection: Binding(
+                        get: { model.displayOptions.vrrMode },
+                        set: { newValue in
+                            model.displayOptions.vrrMode = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        Text("Off (garnet-vrr=0)").tag(0)
+                        Text("Standby (Default)").tag(1)
+                        Text("Force Active (garnet-vrr=2)").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle(isOn: Binding(
+                        get: { model.displayOptions.hdmiFrlOptIn },
+                        set: { newValue in
+                            model.displayOptions.hdmiFrlOptIn = newValue
+                            model.markDisplayOptionsEdited()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("HDMI 2.1 FRL Opt-In (garnet-hdmi-frl=1)")
+                                Text("Pending HPO PHY")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.orange.opacity(0.18))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
+                            Text("Opt-in flag for HDMI 2.1 FRL (> 600 MHz, e.g. 4K 120 Hz+). HDMI 2.0 TMDS high-refresh and HDR10 (<= 600 MHz, such as 1080p 240 Hz, 1440p 144 Hz, and 4K 60 Hz) work automatically without this flag; > 600 MHz FRL currently stays fail-closed until HPO FRL PHY programming is implemented.")
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            applyDisplayOptionsToActiveOrPick()
+                        } label: {
+                            Label(
+                                model.activeOpenCoreConfigURL != nil ? "Save Display Settings" : "Save Display Settings…",
+                                systemImage: "display.2"
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if model.displayOptionsEditedByUser {
+                            Text("Unsaved changes — click Save Display Settings, then reboot.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        } else if let res = model.displayOptionsUpdateResult {
+                            Text("Saved display boot-args to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+                        Spacer()
+                    }
+
+                    if let dispErr = model.displayOptionsUpdateError {
+                        Text(dispErr)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+
+                    Text("Save Display Settings updates only display, high-refresh, and HDR boot-args in config.plist (with a timestamped backup) without changing kexts, power settings, quirks, or SIP policy. Resolution, refresh rate, and HDR toggles are selected in macOS System Settings -> Displays.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -604,7 +753,7 @@ struct OpenCoreAssistantView: View {
         }
     }
 
-    private func dualDisplayBadgeColor(_ badge: String) -> Color {
+    private func multiDisplayBadgeColor(_ badge: String) -> Color {
         switch badge {
         case "Active": return .green
         case "Probing", "Sleep", "Unplugged": return .blue
@@ -613,19 +762,19 @@ struct OpenCoreAssistantView: View {
         }
     }
 
-    private func toggleDualDisplayOneClick(enabled: Bool) {
+    private func toggleMultiDisplayOneClick(enabled: Bool) {
         if let active = model.activeOpenCoreConfigURL,
            FileManager.default.fileExists(atPath: active.path) {
-            model.setExperimentalDualDisplay(enabled, at: active)
+            model.setMultiDisplay(enabled, at: active)
         } else {
             let panel = NSOpenPanel()
             panel.canChooseFiles = true
             panel.canChooseDirectories = true
             panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
-            panel.prompt = enabled ? "Enable Dual Display" : "Disable Dual Display"
+            panel.prompt = enabled ? "Enable Multi-Display" : "Disable Multi-Display"
             panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
             if panel.runModal() == .OK, let u = panel.url {
-                model.setExperimentalDualDisplay(enabled, at: u)
+                model.setMultiDisplay(enabled, at: u)
             }
         }
     }
@@ -652,6 +801,22 @@ struct OpenCoreAssistantView: View {
             panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
             if panel.runModal() == .OK, let u = panel.url {
                 model.applyPowerOptionsOnly(at: u)
+            }
+        }
+    }
+
+    private func applyDisplayOptionsToActiveOrPick() {
+        if let active = model.activeOpenCoreConfigURL {
+            model.applyDisplayOptionsOnly(at: active)
+        } else {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = true
+            panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
+            panel.prompt = "Save Display Settings"
+            panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
+            if panel.runModal() == .OK, let u = panel.url {
+                model.applyDisplayOptionsOnly(at: u)
             }
         }
     }

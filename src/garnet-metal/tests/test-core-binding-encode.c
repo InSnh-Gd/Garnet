@@ -154,7 +154,7 @@ static void test_readonly_nocopy_rejection_and_m4_features(void) {
     assert(gm_compute_record_indirect_dispatch(&vkd, &cb, (VkCommandBuffer)1,
                                                (VkBuffer)0x300, 0u, 64u, true));
     assert(mock.dispatch_indirect_calls == 1u);
-    assert(cb.status == GM_CB_STATUS_ENQUEUED);
+    assert(cb.status == GM_CB_STATUS_NOT_ENQUEUED);
 
     /* Metal 4 copyFromTensor: emits batched vkCmdCopyBuffer regions (4 spans -> 1 call). */
     uint64_t ext[2] = { 8u, 4u };
@@ -387,14 +387,45 @@ static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
     assert(mock.last_sampler_ci.maxLod == 1000.0f);
     gm_sampler_release(&smgr, sb);
 
-    /* ClampToZero (4) overrides opaque border_color to transparent black. */
+    /* ClampToZero (4) preserves explicit opaque/custom borderColor rather than forcing transparent black. */
     gm_sampler_key_t k_zero = k_border;
     k_zero.s_addr = 4u;
     VkSampler sz = VK_NULL_HANDLE;
     assert(gm_sampler_acquire(&smgr, &k_zero, &sz) == VK_SUCCESS && sz != VK_NULL_HANDLE);
     assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
-    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
     gm_sampler_release(&smgr, sz);
+
+    /* Default TransparentBlack (0) still maps ClampToZero to FLOAT_TRANSPARENT_BLACK. */
+    gm_sampler_key_t k_zero_def = k_zero;
+    k_zero_def.border_color = 0u;
+    VkSampler sz_def = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_zero_def, &sz_def) == VK_SUCCESS && sz_def != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    gm_sampler_release(&smgr, sz_def);
+
+    /* Custom border color (borderColorSPI = 3) chains VkSamplerCustomBorderColorCreateInfoEXT. */
+    gm_sampler_key_t k_custom = k_border;
+    k_custom.border_color = 3u;
+    k_custom.custom_border = 1u;
+    k_custom.custom_border_color[0] = 0x3f800000u; /* 1.0f */
+    k_custom.custom_border_color[1] = 0x3e800000u; /* 0.25f */
+    k_custom.custom_border_color[2] = 0x3f000000u; /* 0.5f */
+    k_custom.custom_border_color[3] = 0x3f800000u; /* 1.0f */
+    VkSampler scust = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_custom, &scust) == VK_SUCCESS && scust != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+    assert(mock.last_sampler_has_custom_border);
+    assert(mock.last_sampler_custom_border.format == VK_FORMAT_UNDEFINED);
+    assert(mock.last_sampler_custom_border.customBorderColor.uint32[1] == 0x3e800000u);
+    gm_sampler_release(&smgr, scust);
+
+    /* Distinct custom colors do not alias in the sampler cache. */
+    gm_sampler_key_t k_custom2 = k_custom;
+    k_custom2.custom_border_color[1] = 0x3f400000u;
+    VkSampler scust2 = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_custom2, &scust2) == VK_SUCCESS && scust2 != scust);
+    gm_sampler_release(&smgr, scust2);
 
     /* Integer variant forces NEAREST filter/mip, INT border color, normalized coords, no aniso/compare. */
     gm_sampler_key_t k_int = k_border;
@@ -627,6 +658,130 @@ static void test_bindless_retry_lod_noop_and_slot0_fallback(void) {
     assert(fb.minLod == 0.0f && fb.maxLod == 0.0f);
 }
 
+static void test_storage_buf_rebase_and_null_pointer_guard(void) {
+    /* 1. Unaligned storage-buffer offset rebasing (e.g. Photoshop compute byte/4B offsets). */
+    gm_storage_buf_rebase_t r;
+    /* Aligned offset -> zero bias. */
+    assert(gm_storage_buf_rebase(256ull, 64ull, 1024ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 320ull && r.bias_bytes == 0u && r.desc_range == 960ull);
+
+    /* Unaligned 4-byte offset under 16-byte minStorageBufferOffsetAlignment -> rebase down + 4B bias. */
+    assert(gm_storage_buf_rebase(256ull, 20ull, 1024ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 272ull && r.bias_bytes == 4u && r.desc_range == 1008ull);
+
+    /* Unaligned odd byte offset under 64-byte alignment -> rebase down + 37B bias, clamped by maxRange. */
+    assert(gm_storage_buf_rebase(1024ull, 37ull, 4096ull, 64ull, 2048ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 1024ull && r.bias_bytes == 37u && r.desc_range == 2048ull);
+
+    /* Sub-page host-imported vk_base unaligned to min_align backs up to page-aligned 0 with exact bias
+     * (never dropped to null page; needs_staging is informational only for sub-page imports). */
+    assert(gm_storage_buf_rebase(16ull, 4ull, 1024ull, 64ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u &&
+           r.desc_range == 1040ull);
+    assert(gm_storage_buf_rebase(12ull, 0ull, 256ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 12u &&
+           r.desc_range == 268ull);
+
+    /* Device limits below 16 bytes (e.g. RADV minStorageBufferOffsetAlignment=4) clamp up to 16 bytes
+     * to preserve ABI v4 Set-0 residual parity with rdna4x_v4_compute_set0_buf_window. */
+    assert(gm_storage_buf_rebase(0ull, 8ull, 256ull, 4ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 8u &&
+           r.desc_range == 256ull);
+    assert(gm_storage_buf_rebase(12ull, 0ull, 256ull, 4ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 12u &&
+           r.desc_range == 268ull);
+    assert(gm_storage_buf_rebase(0ull, 20ull, 256ull, 24ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u &&
+           r.desc_range == 256ull);
+
+    /* Empty buffer or bind_offset >= buf_len routes cleanly to null-page dummy buffer. */
+    assert(gm_storage_buf_rebase(0ull, 0ull, 0ull, 16ull, 0ull, &r) && r.use_null_page && r.bias_bytes == 0u);
+    assert(gm_storage_buf_rebase(256ull, 1024ull, 1024ull, 16ull, 0ull, &r) && r.use_null_page);
+    assert(gm_storage_buf_rebase(256ull, 2048ull, 1024ull, 16ull, 0ull, &r) && r.use_null_page);
+
+    /* Overflow rejected fail-closed. */
+    assert(!gm_storage_buf_rebase(UINT64_MAX - 8ull, 16ull, 64ull, 16ull, 0ull, &r));
+
+    /* 2. Shader null-pointer read guard in gm_pack_v4_stage_inputs & gm_resolve_safe_buf_binding. */
+    const uint64_t kZeroPage = 0x700000000ull;
+    gm_stage_slots_t st;
+    memset(&st, 0, sizeof(st));
+    st.buf_mask = (1u << 0) | (1u << 1) | (1u << 2);
+    /* Slot 0: valid buffer */
+    st.bufs[0] = (gm_buf_slot_t){ .gpu_va = 0x800000000ull, .offset = 24ull, .length = 256ull };
+    /* Slot 1: null/zero GPU VA -> must redirect to zero_addr with zero offset/residual */
+    st.bufs[1] = (gm_buf_slot_t){ .gpu_va = 0ull, .offset = 128ull, .length = 512ull };
+    /* Slot 2: out-of-range offset >= length -> must redirect to zero_addr to prevent UTCL2 fault */
+    st.bufs[2] = (gm_buf_slot_t){ .gpu_va = 0x900000000ull, .offset = 256ull, .length = 256ull };
+
+    rdna4x_v4_stage_inputs_t v4in;
+    gm_pack_v4_stage_inputs(&st, kZeroPage, 0x2000ull, 0x3000ull, &v4in);
+    assert(v4in.buf_gpu_addr[0] == 0x800000000ull && v4in.buf_bind_offset[0] == 24ull &&
+           v4in.buf_length[0] == 256ull && v4in.buf_desc_residual[0] == 24u);
+    assert(v4in.buf_gpu_addr[1] == kZeroPage && v4in.buf_bind_offset[1] == 0ull &&
+           v4in.buf_length[1] == 0ull && v4in.buf_desc_residual[1] == 0u);
+    assert(v4in.buf_gpu_addr[2] == kZeroPage && v4in.buf_bind_offset[2] == 0ull &&
+           v4in.buf_length[2] == 0ull && v4in.buf_desc_residual[2] == 0u);
+}
+
+static void test_render_pass_fail_disarm_and_image_view_guard(void) {
+    /* 1. Texture image-view creation must fail closed unless rc==VK_SUCCESS and view!=NULL. */
+    assert(!gm_render_image_view_ready(VK_ERROR_OUT_OF_DEVICE_MEMORY, (VkImageView)0x10));
+    assert(!gm_render_image_view_ready(VK_ERROR_DEVICE_LOST, (VkImageView)0x10));
+    assert(!gm_render_image_view_ready(VK_SUCCESS, VK_NULL_HANDLE));
+    assert(gm_render_image_view_ready(VK_SUCCESS, (VkImageView)0x10));
+
+    /* 2. Programmable sample-position validation. */
+    assert(gm_render_validate_sample_positions(false, 0u, 1u, 0u));
+    assert(!gm_render_validate_sample_positions(false, 0x0Fu, 4u, 4u));
+    assert(!gm_render_validate_sample_positions(true, 0x0Fu, 4u, 2u));
+    assert(!gm_render_validate_sample_positions(true, 0x1Fu, 16u, 16u));
+    assert(!gm_render_validate_sample_positions(true, 0x03u, 4u, 4u));
+    assert(gm_render_validate_sample_positions(true, 0x0Fu, 4u, 4u));
+
+    /* 3. Render-pass validation failure marks CB error and disarms Vulkan recording
+     *    so the encoder stays non-nil without emitting commands to a null/invalid pass. */
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 99u, (VkCommandBuffer)0x55);
+    bool drop_writes = false;
+    VkCommandBuffer cmd = (VkCommandBuffer)0x55;
+    assert(gm_render_should_emit_commands(false, drop_writes, cmd));
+
+    assert(gm_render_pass_begin_fail(&cb, 43, &drop_writes, &cmd));
+    assert(cb.status == GM_CB_STATUS_ERROR);
+    assert(cb.error_code == 43);
+    assert(drop_writes);
+    assert(cmd == VK_NULL_HANDLE);
+    assert(!gm_render_should_emit_commands(false, drop_writes, cmd));
+    assert(!gm_render_should_emit_commands(true, false, (VkCommandBuffer)0x55));
+
+    gm_draw_cache_t dc;
+    gm_draw_cache_reset(&dc);
+    gm_stage_slots_t slots;
+    memset(&slots, 0, sizeof(slots));
+    const uint32_t draws_before = mock.draw_calls;
+    const uint32_t binds_before = mock.bind_pipe_calls;
+    assert(!gm_render_record_draw(&vkd, &cb, &dc, &slots, &slots,
+                                  0u, 0u, (VkPipeline)0x90, cmd, 3u, 1u, 0u, 0u));
+    assert(mock.draw_calls == draws_before);
+    assert(mock.bind_pipe_calls == binds_before);
+
+    gm_vk_device_close(&vkd);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -635,6 +790,8 @@ int main(void) {
     test_v021_unaligned_fill_and_constexpr_sampler_mgr();
     test_depth_stencil_access_queries();
     test_bindless_retry_lod_noop_and_slot0_fallback();
+    test_storage_buf_rebase_and_null_pointer_guard();
+    test_render_pass_fail_disarm_and_image_view_guard();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

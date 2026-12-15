@@ -73,6 +73,7 @@ namespace {
 struct Dev {
     uint32_t                    magic;
     IOBufferMemoryDescriptor   *md;
+    amdgpu::GarnetDmaMapping    stampDma;
     volatile uint32_t          *va;
     void                       *accel; // identity only (not retained)
 };
@@ -84,6 +85,18 @@ GarnetDriver          *gOwner      { nullptr }; // borrowed until shutdown; reta
 IOService             *gAccel      { nullptr }; // retained from pre_register until unlink/shutdown
 volatile uint32_t      gLinked     { 0u };
 volatile uint32_t      gReadyNo    { 0u };
+volatile uint32_t      gAuxTraceLogLatch { 0u }; // 0=unset, 1=off, 2=on (opt-in garnet-aux-trace=1)
+
+bool aux_trace_log_enabled() {
+    uint32_t v = __atomic_load_n(&gAuxTraceLogLatch, __ATOMIC_ACQUIRE);
+    if (v == 0u) {
+        uint32_t arg = 0u;
+        const bool on = PE_parse_boot_argn("garnet-aux-trace", &arg, sizeof(arg)) && arg != 0u;
+        v = on ? 2u : 1u;
+        __atomic_store_n(&gAuxTraceLogLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == 2u;
+}
 
 // Static singleton storage so concurrent lock-free readers never observe freed memory.
 Dev                    gStaticDev {};
@@ -238,7 +251,10 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
     const uint64_t hiPool  = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
     const rdna4native::s1c::MemoryCapsSnap mc = rdna4native::s1c::derive_memory_caps(
         bctx.gmc.real_vram_size, visPool, hiPool,
-        bctx.gmc.visible_vram_size, amdgpu::app_vram_cap_bytes());
+        bctx.gmc.visible_vram_size,
+        amdgpu::app_vram_cap_bytes_for(visPool, hiPool,
+                                       bctx.gmc.visible_vram_size,
+                                       bctx.gmc.real_vram_size));
     const uint64_t maxBufLen = mc.valid ? mc.compositeMaxBuffer : garnetmetal::kMaxSingleBuffer;
 
     bool ok = modelData != nullptr &&
@@ -306,15 +322,18 @@ void *op_device_open(void *accel, void *provider) {
         md->release();
         return nullptr;
     }
-    IOByteCount segLen = 0;
-    const addr64_t stampPhys = md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    amdgpu::GarnetDmaMapping stampDma {};
+    const kern_return_t dmaKr = stampDma.mapContiguous(
+        md, garnetmetal::kStampBytes, 4096ull, garnet_dma::kGpuDmaAddressBits);
+    const uint64_t stampIova = stampDma.contiguousIova;
     void *cpu = md->getBytesNoCopy();
-    if (!cpu || !garnetmetal::stamp_page_ok(static_cast<uint64_t>(stampPhys),
-                                            static_cast<uint64_t>(segLen),
-                                            static_cast<uint64_t>(md->getLength()))) {
-        MNLOG("device_open: stamp page unusable (phys %#llx seg %llu len %llu)",
-              (unsigned long long)stampPhys, (unsigned long long)segLen,
+    if (dmaKr != kIOReturnSuccess || !stampDma.valid() || !cpu ||
+        !garnetmetal::stamp_page_ok(stampIova, stampDma.mappedBytes,
+                                    static_cast<uint64_t>(md->getLength()))) {
+        MNLOG("device_open: stamp page unusable (kr=%#x iova %#llx len %llu)",
+              (unsigned)dmaKr, (unsigned long long)stampIova,
               (unsigned long long)md->getLength());
+        stampDma.release();
         md->complete();
         md->release();
         return nullptr;
@@ -324,18 +343,21 @@ void *op_device_open(void *accel, void *provider) {
     IOLockLock(gLinkLock);
     if (__atomic_load_n(&gDev, __ATOMIC_ACQUIRE) != nullptr || !garnet_boot_linking()) {
         IOLockUnlock(gLinkLock);
+        stampDma.release();
         md->complete();
         md->release();
         return nullptr;
     }
     Dev *d = &gStaticDev;
     d->md = md;
+    d->stampDma = stampDma;
     d->va = static_cast<volatile uint32_t *>(cpu);
     d->accel = accel;
     __atomic_store_n(&d->magic, kDevMagic, __ATOMIC_RELEASE);
     __atomic_store_n(&gDev, d, __ATOMIC_RELEASE);
     IOLockUnlock(gLinkLock);
-    MNLOG("device_open: stamp page phys %#llx kva %p", (unsigned long long)stampPhys, cpu);
+    MNLOG("device_open: stamp page iova %#llx kva %p (iommu=%u)",
+          (unsigned long long)stampIova, cpu, stampDma.iommuMapped ? 1u : 0u);
     return d;
 }
 
@@ -345,6 +367,7 @@ void op_device_close(void *ctx) {
     ensure_link_lock();
     IOService *acc = nullptr;
     IOBufferMemoryDescriptor *md = nullptr;
+    amdgpu::GarnetDmaMapping stampDma {};
     if (gLinkLock) {
         IOLockLock(gLinkLock);
         if (d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) {
@@ -358,6 +381,8 @@ void op_device_close(void *ctx) {
         __atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
         md = d->md;
         d->md = nullptr;
+        stampDma = d->stampDma;
+        d->stampDma = amdgpu::GarnetDmaMapping {};
         acc = gAccel;
         gAccel = nullptr;
         IOLockUnlock(gLinkLock);
@@ -369,12 +394,17 @@ void op_device_close(void *ctx) {
         __atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
         md = d->md;
         d->md = nullptr;
+        stampDma = d->stampDma;
+        d->stampDma = amdgpu::GarnetDmaMapping {};
     }
     rdna4disp_on_unlink();
     if (acc) acc->release();
+    stampDma.release(amdgpu::n1c_hung());
     if (md) {
-        md->complete();
-        md->release();
+        if (!amdgpu::n1c_hung()) {
+            md->complete();
+            md->release();
+        }
     }
     MNLOG("device_close");
 }
@@ -382,12 +412,9 @@ void op_device_close(void *ctx) {
 int op_populate_config(uint8_t *cfg, uint32_t bytes) {
     const amdgpu::BringupContext &bctx = garnet_bringup_ctx();
     const uint64_t realVram = bctx.gmc.real_vram_size;
-    const uint64_t visPool  = bctx.gmc.vram_alloc.is_inited() ? bctx.gmc.vram_alloc.size() : 0ull;
-    const uint64_t hiPool   = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
-    const uint64_t texRam   = (visPool + hiPool != 0ull) ? (visPool + hiPool) : realVram;
     const int rc = garnetmetal::config_populate(
         cfg, bytes, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kAccelName)),
-        realVram, texRam);
+        realVram);
     if (rc != 0) {
         MNLOG("populate_config: refused rc %d", rc);
     }
@@ -430,8 +457,10 @@ int op_mm_hook(void *, uint32_t op, void *obj) {
 }
 
 void op_trace(uint32_t event, uint64_t a, uint64_t b) {
-    MNLOG("aux trace: event %u a %#llx b %#llx",
-          (unsigned)event, (unsigned long long)a, (unsigned long long)b);
+    if (aux_trace_log_enabled()) {
+        MNLOG("aux trace: event %u a %#llx b %#llx",
+              (unsigned)event, (unsigned long long)a, (unsigned long long)b);
+    }
     rdna4disp_on_trace(event, a, b);
     if (event == GARNET_TR_STARTED) {
         garnet_boot_on_accel_started(a != 0ull);

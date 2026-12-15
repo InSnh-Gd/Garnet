@@ -28,7 +28,7 @@ extern "C" {
 #define RDNA4_AGDC_PIPELINE_CAPS_LEN  0x196cu
 #define RDNA4_AGDC_MAX_FB             7u
 
-// AGDCLinkConfig_t.flags bits (verified against AGDCDiagnose / AMDRadeonX6000).
+// AGDCLinkConfig_t.flags bits (verified against AGDCDiagnose).
 #define RDNA4_AGDC_LINK_FLAG_ONLINE    0x01ull
 #define RDNA4_AGDC_LINK_FLAG_MAY_GROUP 0x02ull
 #define RDNA4_AGDC_LINK_FLAG_FIXED     0x04ull
@@ -40,7 +40,7 @@ extern "C" {
 #define RDNA4_AGDC_STREAM_ENABLED      1u
 #define RDNA4_AGDC_STREAM_DISABLED     0x80000000u
 
-// AGDCPortCapability_t feature & pixel-encoding flags (verified against AMDRadeonX6000).
+// AGDCPortCapability_t feature & pixel-encoding flags (verified against AGDCDiagnose).
 #define RDNA4_AGDC_PORT_FEAT_DP_BASE   0x00000003u
 #define RDNA4_AGDC_PORT_FEAT_MST       0x00000008u
 #define RDNA4_AGDC_PORT_FEAT_HBR3      0x00000010u
@@ -74,7 +74,8 @@ typedef struct {
     uint16_t dsc_bpp_x16;
     uint16_t dsc_slice_h;
     uint16_t dsc_slice_w;
-    uint16_t reserved0;
+    uint8_t  desktop_metal_backed; // 1 when full Metal scanout is active (0 in Safe-Metal/unbound)
+    uint8_t  reserved0;
     uint32_t max_pipes;          // Controller pipe count (0 -> default to nfb)
 } rdna4_agdc_port_state;
 
@@ -124,6 +125,13 @@ static inline int rdna4_agdc_fill_vendor_info(uint8_t *out, size_t len)
     rdna4_le32(out, 0x24u, 0x1002u);
     rdna4_le32(out, 0x28u, 2u);
     return 0;
+}
+
+/* Only root (uid 0) and WindowServer (uid 88) may receive raw kernel object
+ * pointers in AGDC 0x980 replies; unprivileged callers receive zeroed pointers. */
+static inline int rdna4_agdc_caller_sees_kptrs(uint32_t uid)
+{
+    return (uid == 0u || uid == 88u) ? 1 : 0;
 }
 
 static inline int rdna4_agdc_fill_gpu_capability_ex(uint8_t *out, size_t len, uint64_t pci,
@@ -294,6 +302,79 @@ static inline void rdna4_agdc_link_timing(uint32_t lw, uint32_t lh,
     rdna4_agdc_timing_for(lw, lh, ok ? &lr : 0, lt);
 }
 
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    uint64_t pixel_clock;
+    uint32_t h_total;
+    uint32_t v_total;
+    uint8_t  has_geom;
+} rdna4_agdc_sec_geom;
+
+/* Resolve secondary endpoint geometry strictly from that slot's active plane or
+ * online nub snapshot; never fall back to the primary display's raster. */
+static inline rdna4_agdc_sec_geom rdna4_agdc_resolve_secondary_geom(
+    int active_plane_ok, uint32_t plane_w, uint32_t plane_h,
+    int online_snap_ok, uint32_t snap_w, uint32_t snap_h,
+    uint64_t pix_hz, uint32_t h_total, uint32_t v_total)
+{
+    rdna4_agdc_sec_geom out = { 0u, 0u, 0ull, 0u, 0u, 0u };
+    if (active_plane_ok && plane_w > 0u && plane_h > 0u) {
+        out.w = plane_w;
+        out.h = plane_h;
+        out.pixel_clock = pix_hz;
+        out.h_total = h_total;
+        out.v_total = v_total;
+        out.has_geom = 1u;
+        return out;
+    }
+    if (online_snap_ok && snap_w > 0u && snap_h > 0u) {
+        out.w = snap_w;
+        out.h = snap_h;
+        out.pixel_clock = pix_hz;
+        out.h_total = h_total;
+        out.v_total = v_total;
+        out.has_geom = 1u;
+        return out;
+    }
+    return out;
+}
+
+static inline void rdna4_agdc_secondary_link_timing(const rdna4_agdc_sec_geom *sg,
+                                                    rdna4_agdc_timing *t)
+{
+    if (!t) return;
+    t->w = 0u;
+    t->h = 0u;
+    t->h_blank = 0u;
+    t->h_sync_off = 0u;
+    t->h_sync_w = 0u;
+    t->v_blank = 0u;
+    t->v_sync_off = 0u;
+    t->v_sync_w = 0u;
+    t->pixel_clock = 0ull;
+    t->live = 0u;
+    if (!sg || !sg->has_geom || sg->w == 0u || sg->h == 0u) return;
+    rdna4_agdc_timing_for(sg->w, sg->h, 0, t);
+    if (sg->pixel_clock > 0ull) t->pixel_clock = sg->pixel_clock;
+    if (sg->h_total > sg->w) {
+        t->h_blank = sg->h_total - sg->w;
+        if (t->h_sync_off + t->h_sync_w > t->h_blank) {
+            t->h_sync_w = t->h_blank / 3u;
+            if (t->h_sync_w == 0u) t->h_sync_w = 1u;
+            t->h_sync_off = (t->h_blank > t->h_sync_w) ? ((t->h_blank - t->h_sync_w) / 2u) : 0u;
+        }
+    }
+    if (sg->v_total > sg->h) {
+        t->v_blank = sg->v_total - sg->h;
+        if (t->v_sync_off + t->v_sync_w > t->v_blank) {
+            t->v_sync_w = t->v_blank / 3u;
+            if (t->v_sync_w == 0u) t->v_sync_w = 1u;
+            t->v_sync_off = (t->v_blank > t->v_sync_w) ? ((t->v_blank - t->v_sync_w) / 2u) : 0u;
+        }
+    }
+}
+
 static inline int rdna4_agdc_fill_link_config_ex(uint8_t *out, size_t len, uint32_t fb_index,
                                                  const rdna4_agdc_timing *t,
                                                  const rdna4_agdc_port_state *ps)
@@ -360,16 +441,71 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
     return rdna4_agdc_fill_link_config_t(out, len, &t);
 }
 
-#define RDNA4_AGDC_SCALER_TYPE 0x10u
-#define RDNA4_AGDC_IB_TYPE     0x40u
-#define RDNA4_AGDC_IB_LATENCY  0x3f800000u
+#define RDNA4_AGDC_GAMMA_TYPE        0x2u
+#define RDNA4_AGDC_SCALER_TYPE       0x10u
+#define RDNA4_AGDC_IB_TYPE           0x40u
+#define RDNA4_AGDC_CURSOR_TYPE       0x8000u
+#define RDNA4_AGDC_IB_LATENCY        0x3f800000u
+#define RDNA4_AGDC_GAMMA_PLANE_MASK    0xffull
+#define RDNA4_AGDC_GAMMA_LUT_16BIT     0x2000u
+#define RDNA4_AGDC_GAMMA_ENTRY_COUNT   256ull
+/* Plane/scaler fourcc bitmasks mapped by IOPresentment:
+ * - 0x00010001u: 'ARGB', 0x00020002u: 'l10r', 0x00040004u: 'BGRA', 0x01000000u: 'RGhA'.
+ * Gate 'RGhA' (8 Bpp FP16) strictly to primary 10-bpc/HDR-capable Metal-backed endpoints so
+ * secondary displays, 8-bpc SDR displays, and Safe-Metal paths never solicit FP16 surfaces. */
+#define RDNA4_AGDC_FMT_ARGB8                  0x00010001u
+#define RDNA4_AGDC_FMT_L10R                   0x00020002u
+#define RDNA4_AGDC_FMT_BGRA8                  0x00040004u
+#define RDNA4_AGDC_FMT_RGHA                   0x01000000u
+#define RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8  (RDNA4_AGDC_FMT_ARGB8 | RDNA4_AGDC_FMT_BGRA8)
+#define RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC (RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 | RDNA4_AGDC_FMT_L10R)
+#define RDNA4_AGDC_PLANE0_PIXEL_FORMATS       (RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC | RDNA4_AGDC_FMT_RGHA)
 
-static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32_t w, uint32_t h)
+static inline uint32_t rdna4_agdc_plane0_pixel_formats(int is_primary,
+                                                       const rdna4_agdc_port_state *ps)
+{
+    if (!is_primary) {
+        if (ps && ps->valid && (ps->active_bpc >= 10u || ps->bits_per_component >= 0x0004u)) {
+            return RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC;
+        }
+        return RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8;
+    }
+    if (!ps || !ps->valid) {
+        return RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8;
+    }
+    const int ten_bpc_capable =
+        (ps->active_bpc >= 10u) || (ps->bits_per_component >= 0x0004u) ||
+        (ps->hdr_capable != 0u) || (ps->hdr_active != 0u);
+    if (!ten_bpc_capable) {
+        return RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8;
+    }
+    if (!ps->desktop_metal_backed) {
+        return RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC;
+    }
+    return RDNA4_AGDC_PLANE0_PIXEL_FORMATS;
+}
+
+static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uint32_t w, uint32_t h,
+                                                   uint32_t pixel_formats)
 {
     if (!out || len != RDNA4_AGDC_PIPELINE_CAPS_LEN) return 1;
     const uint32_t type = rdna4_agdc_rd32(out, 0x04u);
     for (size_t i = 0; i < len; i++) out[i] = 0;
+    if (type == RDNA4_AGDC_GAMMA_TYPE) {
+        rdna4_le32(out, 0x08u, 1u);
+        rdna4_le32(out, 0x0cu, 0u);
+        rdna4_le64(out, 0x10u, RDNA4_AGDC_GAMMA_PLANE_MASK);
+        rdna4_le32(out, 0x18u, RDNA4_AGDC_IB_LATENCY);
+        rdna4_le32(out, 0x1cu, RDNA4_AGDC_GAMMA_LUT_16BIT);
+        rdna4_le32(out, 0x20u, 1u);
+        rdna4_le64(out, 0x24u, 0ull);                         /* ConfigurationID */
+        rdna4_le32(out, 0x2cu, 0u);                           /* MinimumValue = 0.0f */
+        rdna4_le32(out, 0x30u, RDNA4_AGDC_IB_LATENCY);        /* MaximumValue = 1.0f */
+        rdna4_le64(out, 0x34u, RDNA4_AGDC_GAMMA_ENTRY_COUNT); /* MaximumSize = 256 */
+        return 0;
+    }
     if (type == RDNA4_AGDC_IB_TYPE) {
+        if (w == 0u || h == 0u) return 0;
         rdna4_le32(out, 0x08u, 1u);
         rdna4_le32(out, 0x0cu, 1u);
         rdna4_le32(out, 0x10u, RDNA4_AGDC_IB_LATENCY);
@@ -380,24 +516,41 @@ static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32
         return 0;
     }
     if (type == RDNA4_AGDC_SCALER_TYPE) {
+        if (w == 0u || h == 0u) return 0;
+        const uint32_t fmts = pixel_formats ? pixel_formats : RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8;
         rdna4_le32(out, 0x08u, 1u);
-        rdna4_le32(out, 0x0cu, 0x00080004u);
+        rdna4_le32(out, 0x0cu, fmts);
         rdna4_le32(out, 0x28u, 1u);
-        rdna4_le32(out, 0x30u, w);
-        rdna4_le32(out, 0x34u, h);
-        rdna4_le32(out, 0x38u, w);
-        rdna4_le32(out, 0x3cu, h);
-        rdna4_le32(out, 0x40u, 0x00050005u);
+        /* IOPresentment swaps [0]<->[1], [2]<->[3] before [minW,minH,maxW,maxH].
+         * Keep both Up/Downscaler strictly 1:1 (h, w, h, w) while IOAccelDisplayPipe
+         * (disp: perform) and rdna4_scanout enforce exact active-timing geometry;
+         * advertising downscale > (h, w) makes WindowServer skip Metal HiDPI
+         * downscaling and submit oversized IOSurfaces rejected with kPfGeom.
+         */
+        rdna4_le32(out, 0x30u, h);
+        rdna4_le32(out, 0x34u, w);
+        rdna4_le32(out, 0x38u, h);
+        rdna4_le32(out, 0x3cu, w);
+        rdna4_le32(out, 0x40u, fmts);
         rdna4_le32(out, 0x44u, 4u);
         rdna4_le32(out, 0x1b0u, 1u);
-        rdna4_le32(out, 0x1b8u, w);
-        rdna4_le32(out, 0x1bcu, h);
-        rdna4_le32(out, 0x1c0u, w);
-        rdna4_le32(out, 0x1c4u, h);
-        rdna4_le32(out, 0x1c8u, 0x00050005u);
+        rdna4_le32(out, 0x1b8u, h);
+        rdna4_le32(out, 0x1bcu, w);
+        rdna4_le32(out, 0x1c0u, h);
+        rdna4_le32(out, 0x1c4u, w);
+        rdna4_le32(out, 0x1c8u, fmts);
         rdna4_le32(out, 0x1ccu, 4u);
+        return 0;
     }
+    /* CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain zeroed until their
+     * macOS 26 IOPresentment struct layouts and DisplayPipe handlers are verified.
+     */
     return 0;
+}
+
+static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32_t w, uint32_t h)
+{
+    return rdna4_agdc_fill_pipeline_caps_ex(out, len, w, h, RDNA4_AGDC_PLANE0_PIXEL_FORMATS);
 }
 
 #ifdef __cplusplus

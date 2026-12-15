@@ -1117,6 +1117,7 @@ cat > "$WORK/ioreg37-accel.out" <<'EOF'
   }
   +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000202>
 EOF
+awk 'BEGIN { for (row = 0; row < 20000; row++) print "  |   additional registry properties" }' >> "$WORK/ioreg37-accel.out"
 MOCK_NVRAM_STATE="$STATE37" MOCK_NVRAM_LOG="$WORK/nvram37.log" MOCK_REBOOT_LOG="$WORK/reboot37.log" \
 MOCK_KMUTIL_OUT="$WORK/km37.out" MOCK_IOREG_OUT="$WORK/ioreg37.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg37-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg37-accel.out" MOCK_CTL_LOG="$WORK/ctl37.log" \
 MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Is' \
@@ -1475,4 +1476,38 @@ GARNET_LOGS_DIR="$LOGS46" GARNET_SYSROOT="$SYS46" \
 printf '%s\n' "$out46" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS46/Library/GPUBundles/GarnetMetal.bundle" \
     || fail "Case 46 missing RESIDUAL_RESTRICTED_PATH output"
 
-printf 'PASS recover-uninstall-test (46/46 cases)\n'
+# Case 47: Watchdog timeout logs Garnet,BootState/BootReason/AgdcStatus/StageReachedName snapshot before reboot.
+STATE47="$WORK/state47"
+LOGS47="$WORK/logs47"
+seed "$STATE47" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram47.log"
+: > "$WORK/ctl47.log"
+: > "$WORK/reboot47.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km47.out"
+cat > "$WORK/ioreg47.out" <<'EOF'
++-o GarnetDriver  <class GarnetDriver, id 0x100000401>
+  {
+    "Garnet,Watchdog" = "armed"
+    "Garnet,BootState" = "HOLDING_FOR_AGDC"
+    "Garnet,BootReason" = "agdc-timeout"
+    "Garnet,AgdcStatus" = "waiting"
+    "Garnet,StageReachedName" = "ComputeDispatch"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF
+MOCK_NVRAM_STATE="$STATE47" MOCK_NVRAM_LOG="$WORK/nvram47.log" MOCK_REBOOT_LOG="$WORK/reboot47.log" \
+MOCK_KMUTIL_OUT="$WORK/km47.out" MOCK_IOREG_OUT="$WORK/ioreg47.out" MOCK_CTL_LOG="$WORK/ctl47.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS47" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE47/$WATCHDOG_KEY")" = '2' ] || fail "Case 47 did not park watchdog=2"
+[ -s "$WORK/reboot47.log" ] || fail "Case 47 did not trigger recovery reboot"
+grep -Fq 'Watchdog snapshot: BootState=HOLDING_FOR_AGDC BootReason=agdc-timeout AgdcStatus=waiting StageReachedName=ComputeDispatch AutoDisarmCause=none' "$LOGS47/recovery.log" \
+    || fail "Case 47 missing GarnetDriver watchdog snapshot in recovery.log"
+
+printf 'PASS recover-uninstall-test (47/47 cases)\n'

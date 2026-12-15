@@ -19,12 +19,16 @@ static int hubp_read_guarded(struct dcn41_dev *dev, uint32_t reg, uint32_t *out)
     return DCN41_OK;
 }
 
-static bool hubp_addr_allowed(const struct dcn41_dev *dev, uint64_t addr)
+static bool hubp_addr_allowed(const struct dcn41_dev *dev, uint64_t addr, uint32_t vmid)
 {
     if (addr == 0u || addr >= HUBP_MC_ADDR_BOUND) {
         return false;
     }
-    if (dev->scanout_hi != 0u) {
+    if (vmid != 0u) {
+        if ((addr & 0xFFull) != 0u) {
+            return false;
+        }
+    } else if (dev->scanout_hi != 0u) {
         if (addr < dev->scanout_lo || addr >= dev->scanout_hi) {
             return false;
         }
@@ -76,6 +80,132 @@ int dcn41_hubp_require_linear(struct dcn41_dev *dev, uint32_t pipe)
     return DCN41_OK;
 }
 
+int dcn41_hubp_require_supported_tiling(struct dcn41_dev *dev, uint32_t pipe)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+
+    uint32_t tiling_word = 0u;
+    int rc = hubp_read_guarded(dev, DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_TILING_CONFIG, pipe), &tiling_word);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+
+    uint32_t surf_ctrl = 0u;
+    rc = hubp_read_guarded(dev, DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, pipe), &surf_ctrl);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+
+    uint32_t sw_mode = DCN41_FG(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, tiling_word);
+    uint32_t pri_dcc = surf_ctrl & DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN);
+    uint32_t sec_dcc = surf_ctrl & DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN);
+
+    if (sec_dcc != 0u) {
+        return DCN41_E_STATE;
+    }
+    if (sw_mode == 0u) {
+        return (pri_dcc == 0u) ? DCN41_OK : DCN41_E_STATE;
+    }
+    if (sw_mode == 3u) {
+        return DCN41_OK;
+    }
+    return DCN41_E_STATE;
+}
+
+int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mode)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+    if (sw_mode != 0u && sw_mode != 3u) {
+        return DCN41_E_ARG;
+    }
+
+    uint32_t r_tile = DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_TILING_CONFIG, pipe);
+    if (r_tile == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+
+    uint32_t cur = 0u;
+    int rc = hubp_read_guarded(dev, r_tile, &cur);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    if (DCN41_FG(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, cur) == sw_mode) {
+        return DCN41_OK;
+    }
+    return dcn41_update(dev, r_tile,
+                        DCN41_M(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE),
+                        DCN41_FV(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, sw_mode));
+}
+
+int dcn41_hubp_set_dcc_mcache(struct dcn41_dev *dev, uint32_t pipe, bool dcc_en,
+                              uint32_t mcache_id_first, uint32_t mcache_id_second,
+                              uint32_t split_location)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+    if (dcc_en) {
+        if (mcache_id_first >= 8u ||
+            (mcache_id_second >= 8u && mcache_id_second != 0xFu) ||
+            split_location > 0xFFFFu) {
+            return DCN41_E_ARG;
+        }
+    }
+
+    uint32_t r_mcache = DCN41_ADDR_I(dev, DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, pipe);
+    uint32_t r_split  = DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE, pipe);
+    uint32_t r_sctl   = DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, pipe);
+    if (r_mcache == DCN41_BAD_OFFSET || r_split == DCN41_BAD_OFFSET || r_sctl == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+
+    uint32_t mcache_val = 0xFFFFFFFFu;
+    uint32_t split_val  = 0xFFFFFFFFu;
+    if (dcc_en) {
+        mcache_val =
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_1H_P0, mcache_id_first) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_2H_P0, mcache_id_second) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_1H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_2H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_1H_P0, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_2H_P0, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_1H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_2H_P1, 0xFu);
+        split_val =
+            DCN41_FV(DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE,
+                     VIEWPORT_MCACHE_SPLIT_COORDINATE, split_location) |
+            DCN41_FV(DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE,
+                     VIEWPORT_MCACHE_SPLIT_COORDINATE_C, 0xFFFFu);
+    }
+
+    int rc = dcn41_write(dev, r_mcache, mcache_val);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    rc = dcn41_write(dev, r_split, split_val);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    return dcn41_update(dev, r_sctl,
+                        DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN) |
+                        DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN),
+                        DCN41_FV(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN,
+                                 dcc_en ? 1u : 0u));
+}
+
 int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
                             uint64_t addr, uint32_t vmid,
                             bool is_tmz, bool is_immediate)
@@ -86,14 +216,13 @@ int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
     if (pipe >= DCN41_NUM_PIPES) {
         return DCN41_E_INST;
     }
-    if (!hubp_addr_allowed(dev, addr)) {
-        return DCN41_E_ADDR;
-    }
-
     uint32_t max_vmid = DCN41_HUBPREQ_VMID_SETTINGS_0__VMID_MASK >>
                         DCN41_HUBPREQ_VMID_SETTINGS_0__VMID__SHIFT;
     if (vmid > max_vmid) {
         return DCN41_E_ARG;
+    }
+    if (!hubp_addr_allowed(dev, addr, vmid)) {
+        return DCN41_E_ADDR;
     }
 
     uint32_t r_flip = DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL, pipe);

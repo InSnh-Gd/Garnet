@@ -310,8 +310,8 @@ int main() {
 		expect(build_phy_control_cmd(&xmitEn, hdmiC, 1u, 0u, 4u, 0u, 0u, 148500u),
 		       "HDMI TMDS PHY enable command builds cleanly");
 		expect(xmitEn.dw[0] == 0x3C000180u && xmitEn.dw[1] == 0x04020102u &&
-		       xmitEn.dw[2] == 0x00003A02u && xmitEn.dw[3] == 0x000C0003u,
-		       "HDMI TMDS PHY enable matches connObjId=0x0C, mode=2, lanes=4, HPD3");
+		       xmitEn.dw[2] == 0x00003A02u && xmitEn.dw[3] == 0x000C0403u,
+		       "HDMI TMDS PHY enable matches connObjId=0x0C, mode=2, lanes=4, HPD3, digFeSel=1<<dig");
 
 		expect(build_phy_control_cmd(&xmitDis, hdmiC, 2u, 0u, 4u, 0u, 0u, 0u),
 		       "HDMI TMDS PHY disable command builds cleanly");
@@ -457,7 +457,7 @@ int main() {
 		       mock.dmubLog[2].dw[0] == kDmubHdrXmit &&
 		       mock.dmubLog[2].dw[1] == 0x04030102u &&
 		       mock.dmubLog[2].dw[2] == 29700u &&
-		       mock.dmubLog[2].dw[3] == 0x000C0003u,
+		       mock.dmubLog[2].dw[3] == 0x000C0403u,
 		       "hdmiTmdsWake preserves HDMI mode=3 across SET_PIXEL_CLOCK -> DIGX_ENCODER_CONTROL -> DIG1_TRANSMITTER_CONTROL");
 		expect((mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 0x37fu) == ((7u << 2) | 1u) &&
 		       (mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FeEnCntl + db] & 1u) == 1u &&
@@ -510,27 +510,25 @@ int main() {
 
 	// ---- Secondary multi-OTG (OTG1..3) policy + primary OTG0 isolation ----
 	{
-		expect(plan_secondary_dpms(false, 2u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(false, 2u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses under garnet-dpms=0");
-		expect(plan_secondary_dpms(true, 0u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 0u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses primary OTG0");
-		expect(plan_secondary_dpms(true, 4u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 4u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses out-of-range OTG4");
-		expect(plan_secondary_dpms(true, 2u, false, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, false, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses missing snapshot");
-		expect(plan_secondary_dpms(true, 2u, true, true, false, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, false, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses unheld plane");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, false, false).action ==
-		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses OFF while scanX holds GPU flips");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, true, true).action ==
-		       SecondaryDpmsAction::Wake, "secondary DPMS still allows Wake recovery");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, true, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, true).action ==
+		       SecondaryDpmsAction::Wake, "secondary DPMS allows Wake recovery");
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, false).action ==
 		       SecondaryDpmsAction::NoOp, "secondary DPMS deduplicates already-ON");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false, true).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, true).action ==
 		       SecondaryDpmsAction::NoOp, "secondary DPMS deduplicates already-OFF");
-		expect(plan_secondary_dpms(true, 1u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 1u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Off, "secondary DPMS admits OTG1 OFF");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Off, "secondary DPMS admits OTG2 OFF");
 
 		// Live dual-head simulation: Primary DP on OTG0/DIG1 + Secondary HDMI TMDS on OTG2/DIG3/PHYD
@@ -557,8 +555,8 @@ int main() {
 		       mock.dmubLog[2].dw[0] == kDmubHdrDigEnc && mock.dmubLog[2].dw[1] == 0x04020F03u &&
 		       mock.dmubLog[2].dw[2] == 0x00005E56u &&
 		       mock.dmubLog[3].dw[0] == kDmubHdrXmit && mock.dmubLog[3].dw[1] == 0x04020103u &&
-		       mock.dmubLog[3].dw[2] == 0x00005E56u && mock.dmubLog[3].dw[3] == 0x000C0004u,
-		       "secondary DVI/TMDS (digMode=2) emits exact mode=2 DMUB packets matching disp2 templates");
+		       mock.dmubLog[3].dw[2] == 0x00005E56u && mock.dmubLog[3].dw[3] == 0x000C0804u,
+		       "secondary DVI/TMDS (digMode=2) emits exact mode=2 DMUB packets with digFeSel=1<<dig");
 		// Verify ZERO writes hit primary OTG0/ODM0 (0x4f8a..0x5060) or primary DIG1/DP1 (0x564c..0x5770).
 		expect(!mock.wroteRange(kSeg2 + rdna4modeset::kSeg2OptcInGlobal,
 		                        kSeg2 + rdna4modeset::kSeg2OptcInGlobal + 0x0fu),
@@ -605,13 +603,13 @@ int main() {
 	{
 		const SecondaryDpmsPlan allowOtg0 = plan_secondary_dpms(
 		    /*dpmsAllowed=*/true, /*otg=*/0u, /*snapValid=*/true, /*devOk=*/true,
-		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*held=*/true, /*pinned=*/true,
 		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
 		expect(allowOtg0.action == SecondaryDpmsAction::Off,
 		       "secondary DPMS admits OTG0 when primary display is on OTG1");
 		const SecondaryDpmsPlan refuseOtg1 = plan_secondary_dpms(
 		    /*dpmsAllowed=*/true, /*otg=*/1u, /*snapValid=*/true, /*devOk=*/true,
-		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*held=*/true, /*pinned=*/true,
 		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
 		expect(refuseOtg1.action == SecondaryDpmsAction::Refuse,
 		       "secondary DPMS refuses active primary OTG1");
@@ -702,6 +700,45 @@ int main() {
 		       "HPO DP_SYM32_ENC_VID_STREAM_CONTROL enable cleared on dpStreamOff");
 		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
 		       "HPO DP dpStreamOff stays strictly within DCN41 allowlist");
+	}
+
+	// ---- DP wake DSC full-retrain policy & DIO FIFO/steer-FIFO unblank sequence ----
+	{
+		expect(dp_wake_requires_full_retrain(true),
+		       "DSC-active DP stream wake routes to full retrain after DPCD D3 -> D0");
+		expect(!dp_wake_requires_full_retrain(false),
+		       "uncompressed DP stream wake uses fast dpStreamWake path");
+
+		MockDpms mock;
+		mock.initLiveDp(/*otg=*/0u, /*dig=*/1u, /*aux=*/1u);
+		const uint32_t db = 1u * rdna4modeset::kSeg2DigStride;
+		// Simulate high-pixel-clock 2 px/cycle DIG FIFO setting + sticky OPTC underflow prior to wake.
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] = (1u << 8) | (7u << 2) | 1u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal] = 0x00000400u;
+		const auto hw = mock.makeHw();
+		const auto padHw = mock.makePadHw();
+		const rdna4aux::ActiveOutput out = rdna4aux::detectOutputForOtg(hw.auxIo, 0u);
+		DpSavedState saved {};
+		const OffResult off = dpStreamOff(hw, out, &saved);
+		expect(off.streamBlanked && off.phyDisabled && off.sinkD3Written && saved.valid,
+		       "DP primary stream off saves link state cleanly");
+		const DpWakeResult wake = dpStreamWake(hw, out, &padHw, saved);
+		expect(wake.ok && wake.streamUnblanked && wake.underflowFree,
+		       "DP primary dpStreamWake resets steer/DIG FIFOs, unblanks stream, and clears sticky underflow");
+		const uint32_t steer = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SteerFifo + db];
+		const uint32_t fifo = mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db];
+		const uint32_t vid = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db];
+		const uint32_t optc = mock.regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal];
+		expect((steer & 3u) == 1u,
+		       "dpStreamWake leaves DP_STEER_FIFO enabled with reset deasserted");
+		expect((fifo & ((3u << 8) | 3u)) == ((1u << 8) | 1u),
+		       "dpStreamWake resets and enables DIG_FIFO_CTRL0 while preserving PIXEL_PER_CYCLE [9:8]");
+		expect((vid & 0x10301u) == 0x10201u,
+		       "dpStreamWake enables DP_VID_STREAM_CNTL with DIS_DEFER=2 and active status");
+		expect((optc & (0x2400u | (1u << 12) | 1u)) == 0u,
+		       "verify_optc_no_underflow pulses and releases bit 12 clear without touching bit 0 soft reset");
+		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
+		       "DP primary dpStreamWake stays strictly within DCN41 allowlist");
 	}
 
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);

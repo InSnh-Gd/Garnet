@@ -26,12 +26,16 @@ void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
 void     garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
 void     garnet_primary_fb_disarm_fams2_for_fault();
+bool     garnet_primary_fb_disarm_fams2_for_vrr(GarnetDriver *driver);
+void     garnet_primary_fb_notify_vrr_inactive(GarnetDriver *driver);
 void     garnet_primary_fb_block_system_transitions(bool block);
 void     garnet_primary_fb_resume_system_transitions();
 bool     garnet_primary_fb_transitions_blocked();
 void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
+bool     garnet_primary_fb_dpms_blanked();
+bool     garnet_primary_fb_vbl_armed();
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
@@ -165,9 +169,18 @@ public:
     void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
     void     disarmFams2ForSleep(GarnetDriver *driver);
     void     disarmFams2ForFault();
+    bool     disarmFams2ForVrr(GarnetDriver *driver);
+    void     onVrrInactive(GarnetDriver *driver);
     void     drainSystemTransitions();
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
+    bool     dpmsBlanked() const { return __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u; }
+    bool     vblArmed() const {
+        return (__atomic_load_n(&fVblArmedAtomic, __ATOMIC_ACQUIRE) != 0u) &&
+               (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
+    }
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
     bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
@@ -227,6 +240,13 @@ private:
                                    bool auxAlreadyHeld = false);
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
                                        bool auxAlreadyHeld = false);
+    bool     disarmFams2BeforeVrrLocked(GarnetDriver *driver);
+    void     syncVrrOnlyLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
+                               bool auxAlreadyHeld = false);
+    void     teardownVrrOnlyLocked(GarnetDriver *driver, const char *reason,
+                                   bool auxAlreadyHeld = false);
+    IOReturn applyVrrOsToggleLocked(GarnetDriver *driver, bool enable, bool fromAttr,
+                                    bool *outNeedUclkWatchdog);
     bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
                                   const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
     void     replayCachedAudioRateLocked(const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
@@ -265,8 +285,10 @@ private:
     void     vblDispatchDrain();
     void     connectDispatchDrain();
     void     fireConnectInterrupt();
+    void     scheduleConnectReplayIfOwed();
     void     onVblTimer();
     void     onHpdTimer();
+    void     onConnectReplayTimer();
     void     syncHardwareVbl(bool want, GarnetDriver *knownDriver = nullptr);
     void     syncHardwareHpd(bool want, GarnetDriver *knownDriver = nullptr);
     void     scheduleVblTimerIfEnabled();
@@ -274,6 +296,7 @@ private:
     void     armHardwareHpdIfReady(GarnetDriver *driver);
     static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
     static void hpdTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
+    static void connectReplayTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
 
     // Hardware cursor (GarnetPrimaryFbCursor.cpp)
     bool     initCursorSlot(GarnetDriver *driver);
@@ -345,6 +368,11 @@ private:
     rdna4hdmi::HdmiPriorLink    fHdmiPrior    {};
     rdna4dcn::AudioRuntimeState fAudio        {};
     rdna4dcn::VrrRuntimeState   fVrr          {};
+    bool                        fVrrAttrEnabled { false };
+    bool                        fVrrModeEnabled { false };
+    bool                        fRotateAllowed  { true };
+    uint32_t                    fTransform      { 0u };
+    volatile uint32_t           fTransformAtomic { 0u };
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
@@ -379,10 +407,12 @@ private:
     IOWorkLoop                 *fWorkLoop       { nullptr };
     IOTimerEventSource         *fVblTimer       { nullptr };
     IOTimerEventSource         *fHpdTimer       { nullptr };
+    IOTimerEventSource         *fConnectReplayTimer { nullptr };
     IOTimerEventSource         *fUclkTimer      { nullptr };
     IOTimerEventSource         *fHdrExitTimer   { nullptr };
     IrqSlot                     fVblSlot        {};
     IrqSlot                     fConnectSlot    {};
+    rdna4hpd::ConnectOwedLatch  fConnectOwed    {};
     bool                        fHwVblArmed     { false };
     bool                        fHwHpdArmed     { false };
     bool                        fHpdRecoverAllowed { true };
@@ -392,7 +422,15 @@ private:
     // [15:0]=timingW, [31:16]=timingH, [47:32]=scaledW, [63:48]=scaledH (updated under fFbLock).
     alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
+    uint64_t                    fLastVblDispatchNs { 0ull };
+    void     updateVblArmedLocked() {
+        const bool armed = fVblSlot.used && fVblSlot.enabled && (fVblSlot.proc != nullptr) &&
+                           (fHwVblArmed || fVblTimer != nullptr) &&
+                           (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+        __atomic_store_n(&fVblArmedAtomic, armed ? 1u : 0u, __ATOMIC_RELEASE);
+    }
     uint32_t                    fVblInFlight    { 0u };
+    volatile uint32_t           fVblArmedAtomic { 0u };
     uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };

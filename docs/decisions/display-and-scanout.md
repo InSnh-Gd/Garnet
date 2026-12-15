@@ -1,0 +1,158 @@
+# Display, Framebuffer, Scanout, AGDC, VRR, and Brightness
+
+## 1. Inherit `IOFramebuffer` Directly (Do Not Use `IONDRVFramebuffer`)
+
+- **Status**: Accepted (since initial public release `c7ea4958`)
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/GarnetPrimaryFb*.cpp`, `src/garnet/src/GarnetDisplayNub.*`, `src/garnet/src/GarnetDisplayGate.cpp`, `src/garnet/src/syskc_latebind.cpp`)
+
+### Context
+macOS provides both the legacy PowerPC/EFI-GOP `IONDRVFramebuffer` (`DoDriverIO`) shell and full native `IOFramebuffer` + `AppleGraphicsDeviceControl` (AGDC) subclassing.
+
+### Decision
+Implement primary (`AMDGarnetPrimaryFramebuffer`) and secondary (`GarnetDisplayNub`) displays as direct `IOFramebuffer` subclasses paired with AGDC. Explicitly reject `IONDRVFramebuffer` in `GarnetDisplayGate.cpp` while leaving Apple's system `IONDRVFramebuffer` intact (never calling `terminate()` on it under BootKC late-bind) so Safe Mode and recovery watchdog boots fall back cleanly to EFI GOP.
+
+### Alternatives Considered
+- **Hook/wrap `IONDRVFramebuffer` (`IOBootNDRV`)**:
+  - Rejected: `CoreDisplay` treats `IONDRVFramebuffer` as a legacy static 8-bit framebuffer, constraining native DCN 4.01 dynamic DP 2.1 UHBR / HDMI DML 2.1 modesetting, 10-bit HDR10/PQ metadata, independent dual-display hotplug, VRR range reporting, and DDC/CI brightness.
+
+### Consequences
+- Full parity with modern macOS display features, at the cost of answering modern `CoreDisplay`/`IOPresentment` AGDC capability queries accurately.
+
+---
+
+## 2. Graduate `GarnetDisplayPipe` Zero-Copy VRAM Flips Over Sideband `rdna4scan` and SysMem Copy
+
+- **Status**: Held out of `0.2.6` — Deferred to `0.2.7` (`feat/disp-vram-flip`, `1866655b`; kill-switch `garnet-disp-vram-flip=0`)
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/amd/native_disp*.{cpp,h}`, `src/garnet/src/dcn/dcn_scanout_mt.{h,cpp}`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet-metal/garnet_textures.m`, `src/garnet-metal/garnet_command_buffer.m`)
+
+### Context
+Native macOS `IOAccelDisplayPipe2::performTransaction` implementations scan out `IOAccelResource2` VRAM buffers directly across all heads. Previously, Garnet's `native_disp_flow.h::perform_inner` copied `IOAccelSysMemory` scanlines synchronously into BAR0 console memory on the CPU whenever sideband `rdna4scan` was inactive (Display 1, non-native scaled modes, resize/format transitions).
+
+The prototype on `feat/disp-vram-flip` (`1866655b`) confirmed sound low-level invariants: DCN 4.01 HUBP addressing (`dcn41_hubp_program_flip`, `hubp_addr_allowed`, FAMS2 `build_graphics_flip`) is fully 48-bit across the aperture window, `vram_flip_validate` checks pitch, linear/no-DCC, HUBP/CNVC format parity, bounds, and console overlap, and `scanAcquire` keeps its `hwPend || earliest != primary` refusal. However, static audit before `0.2.6` identified three critical blockers and four supporting hardening items that require fixes before merge.
+
+### Decision
+Hold `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` and target **`0.2.7`**, keeping `WindowServer` `_disp` sync (`isWs && rdna4IsDisp` in `gm_cb_has_non_ioaccel_ios_write`) intact until all blockers below are resolved and live-verified:
+
+1. **P0-1 — BO retire timeout UAF while HUBP scans out** (`native_disp_pure.h:1013,1235-1239`, `native_disp_flow.h:765-771,780-783`, `GarnetPrimaryFbFams2Pm.cpp:834`):
+   - *Root cause*: `kFlipRetireTimeoutNs` (`250 ms`) releases the old BO into `PureVramRecyclePool` (un-zeroed) even when `earliestMc == r.mc`, and failed `pipe_flip_begin_restore` or DPMS blank (`rdna4disp_on_primary_modeset(false)`) triggers `forceRelease=true` / `restoreHw=false` while HUBP still holds the BO address.
+   - *Fix criteria*: Release only when HUBP has provably moved away (`!hwPend && earliestMc != r.mc`) or OTG/HUBP is disabled and drained; move timed-out BOs to a quarantine list and retry later instead of calling `release_bo_internal`; on DPMS blank, restore the console address first or retain the BO until unblank; add an offline unit test proving a timeout while `earliestMc == bo` keeps the BO retained.
+2. **P0-2 — Stale / frozen VRAM frame on Display 1 and Display 0 fallback** (`garnet_textures.m:2663`, `garnet_command_buffer.m:47-48`, `garnet_ioaccel_res.cpp:2499,2939,3067,3162,3251+`):
+   - *Root cause*: `WindowServer` `_disp` swapchains are SysMem (`!disp &&` excludes them from `ioaccel_vram`) and receive pixels via GPU `host_import` writebacks under read-only locks (unlock seed stays unchanged). Because `vram_valid` is never cleared, `prepare_scanout_bo_for_res` skips paging on after the first frame (`!vram_valid || liveSeed != synced_seed`), freezing Display 1 and Display 0 fallback.
+   - *Fix criteria*: Admit a zero-copy VRAM flip only when the BO is **VRAM-authoritative** (`PUBLISH_WRITE` advanced `write_gen` after the last pageon and the producer fence has signalled); for sysmem-authoritative surfaces, page on every transaction or fall back to the copy path; add telemetry counters (`vramFlipAdmit`, `vramFlipStaleReject`, `pageonPerTxn`) and live verification with animated content on Display 1.
+3. **P0-3 — `rdna4scan` lockout disables VRR, keepalive, and storm guard** (`dcn_scanout_mt.cpp`, `native_disp_flow.h:722-724`):
+   - *Root cause*: `scanAcquire` returns `kBusy` while `gDispVramFlipOwned` is set and DisplayPipe clears ownership only on fallback or teardown. After `rdna4scan`'s normal 3-reject release + `250 ms` cooldown, DisplayPipe holds HUBP0 permanently, silently disabling `rdna4vrrpace` (`garnet-vrr`), keepalive/health logic, and the storm guard while userland health spins on `kBusy`.
+   - *Fix criteria*: Reverse precedence so `rdna4scan` acquire asks DisplayPipe to restore the console and drop ownership under `gScan.lock` (or restrict Display 0 VRAM flips to periods when `rdna4scan` is unbound/disabled), and record ownership *before* `program_flip`.
+4. **Additional hardening required for `0.2.7`**:
+   - Bound submit-time producer wait in `submitTransaction` to one vblank (not `2 s`) before falling back.
+   - Copy SysMem before restoring HUBP to console on fallback so old console frames do not flash.
+   - Verify `IOSurface::getUnlockSeed` takes no IOSurface lock to avoid `lockSurface -> deviceCacheControl -> accel` lock inversion.
+   - Defer BO releases triggered under `fFbLock` (`applyHardwareModeLocked` / `applyDpmsLocked`) to a `thread_call` so `vram_reclaim_or_defer -> wait_gfx_seq` never runs under `fFbLock`.
+
+### Consequences
+- `0.2.6` ships without stale Display 1 frames, DPMS UAF risk, or silent `rdna4scan` VRR/health lockout.
+- `0.2.7` can safely promote unified `GarnetDisplayPipe` VRAM flips once the three P0 blockers and four hardening items pass live multi-display verification (`IRQFaults=0`, `0xe00002be=0`, idle `26–28W / 0 RPM`, HDR10/SDR zero-glitch, smooth XMCL resize); sideband `rdna4scan` remains permanent until `GarnetDisplayPipe` reaches VRR pacing and health parity (tracked in [legacy-retirement.md](legacy-retirement.md)).
+
+---
+
+## 3. AGDC `0x711` Hardware Pipeline Capabilities: Separate Safe Capabilities from Uncalibrated Color Matrices
+
+- **Status**: `GammaArray 0x2` active; `CursorArray 0x8000` removed from `0.2.6` (zeroed pending `IOPresentment` `0x8000` disassembly); `CSCArray 0x1` & `DegammaArray 0x4` isolated on `feat/agdc-dpp-color` for `0.2.7`
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/dcn/agdc_types.h`, `src/garnet/src/dcn/dcn41_gamma_hw.{hpp,cpp}`)
+
+### Context
+`IOPresentment` queries AGDC selector `0x711` (`kAGDCPipelineCapabilities`) for bitmask types `0x1` (CSC), `0x2` (Gamma), `0x4` (Degamma), `0x10` (Scaler), `0x40` (InlineBuffer), and `0x8000` (Cursor). Returning a zeroed struct for `type = 0x2` (`count == 0`) caused `CoreDisplay` to spam `"Attempting to get capabilities from plane with no gamma"` thousands of times in SDR.
+
+### Decision
+- **Keep `type = 0x2` (`GammaArray`, 256-entry 16-bit LUT matching `dcn41_gamma_hw`) active** (`b10f3daf` + `MaximumSize` field fix): its layout matches the disassembled `IOPresentment` gamma parser at `0x7ff815998a30` (count `@+0x08`, entry stride `0x32c`, plane mask `@+0x10`, `NonAtomicApplicationPeriod = 1.0f` `@+0x18`, `Type = 0x2000` `@+0x1c`, `FixedFormat = 1` `@+0x20`, `ConfigurationID = 0` `@+0x24`, `MinimumValue`/`MaximumValue` `@+0x2c/+0x30`, `MaximumSize = 256` `@+0x34`). Verify live that `fbTelemetryRecordGamma` (`GarnetPrimaryFbCore.cpp:2002`) still increments on Night Shift and ColorSync changes, and plan 2-segment gamma in `0.2.7` to eliminate 10-bit panel banding.
+- **Remove `type = 0x8000` (`CursorArray`) from `0.2.6`** (originally prototyped in `3ced94ac` with `flags=0xe5`, `max=128`; removed in the Opus kernel hardening pass): DCN 4.01 supports a 256x256 hardware cursor, `perform_inner` currently honors only `kDirtyPlane0`, and no `IOPresentment` `0x8000` parser disassembly artifact exists yet. Leave `0x8000` zeroed until `IOPresentment` `0x8000` struct offsets are disassembled and live-verified (cursor visibility/movement, large accessibility cursor, `setCursorImage`/`setCursorState` counters).
+- **Do not advertise `type = 0x1` (`CSCArray`) or `type = 0x4` (`DegammaArray`) in `0.2.6`**: keep the prototype isolated on `feat/agdc-dpp-color` until all `0.2.7` prerequisites are satisfied:
+  1. Disassemble `IOPresentment` parser layouts for `0x1` CSC (`+0x440`), `0x4` Degamma (`+0x3718`), and 2-segment gamma (segment-2 count `0x200`), documenting stride, types, and range fields.
+  2. Confirm `IOAccelDisplayPipeTransaction2` dirty bits and payload offsets for CSC/Degamma/Gamma (`perform_inner` currently honors `kDirtyPlane0` only).
+  3. Advertise and honor atomically with identity fallback so `WindowServer` does not drop shader-side color transforms silently.
+  4. Establish a single owner for `MPCC_OGAM` between `IOFramebuffer::setGammaTable` and DisplayPipe gamma, including HDR10 (PQ) behavior.
+  5. Enforce DCN 4.01 fixed-point-only kernel programming, double-buffered latch under `OTG_MASTER_UPDATE_LOCK`, dual-DPP updates under ODM, FAMS2/DMCUB window safety, and S3/DPMS LUT restore.
+  6. Complete live colorimeter / pattern calibration across Night Shift, True Tone, ICC profiles, and EDR headroom (with explicit user sign-off before choosing default state).
+
+### Alternatives Considered
+- **Advertise `0x1`, `0x4`, or unverified `0x8000` before `IOPresentment` disassembly and calibration**:
+  - Rejected: advertising `0x1`/`0x4` stops `WindowServer` GPU-shader Night Shift / True Tone / EDR transforms prematurely, and an unverified `CursorArray` contract risks routing the cursor onto an unhandled `IOPresentment` cursor-plane transaction path (`kWsRearmBudget` crash loop).
+
+---
+
+## 4. Keep VRR Default-ON in Standby (`garnet-vrr=1`) and External Monitor DDC Brightness (`(model(EDM))`)
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/GarnetPrimaryFbModeset.cpp`, `src/garnet/src/GarnetDisplayDdc.cpp`)
+
+### Context
+Activating DCN VRR timing immediately on boot blocked FAMS2 MCLK downclocking (`~31W` idle) even when macOS VRR was not enabled by the user. Separately, external DP/HDMI monitors lack Apple XDR TCON HIDs for brightness control.
+
+### Decision
+- Keep `garnet-vrr` default-ON in **standby** (`Garnet,VrrState = "standby (48-160Hz ready; OS VRR inactive)"`, `fVrr.active = false` until OS enables VRR or `garnet-vrr=2` is forced, `garnet-vrr=0` kill-switch), preserving `26W / 0 RPM` idle power with FAMS2 v2.1 active (`1a6784fb`). Defer macOS System Settings `"Variable (48-160 Hz)"` advertisement (`primary_fb_pure.h` VRR sync bit `0x10`) and dynamic `fVrr.osEnabled` toggle callbacks pending `CoreDisplay` / `IOFramebuffer` VRR handshake verification and live FAMS2/VRR toggle testing.
+- Retain `GarnetDisplayDdc.cpp` `(model(EDM))` + `IODisplayParameters` readback sync (`27250660`) for external monitor SDR brightness/volume; keep HDR10 EDR brightness bridging as a separate follow-up so SDR/HDR scanout remains decoupled.
+
+---
+
+## 6. AGDC `0x711` Scaler Capabilities & HDR10 Bayer Dithering (10-bit/FP16 WindowServer Composition)
+
+- **Status**: Landed (`0x01070007u` masks + strict 1:1 `[h, w, h, w]` bounds + 4x4 ordered Bayer dithering)
+- **Repos**: `Garnet` (`src/garnet/src/dcn/agdc_types.h`, `src/garnet-metal/garnet_hdr_pq.h`, `src/garnet-metal/garnet_surface.m`)
+
+### Context
+Under `2560x1440` HiDPI (`5120x2880 -> 3840x2160`) with HDR10 active, `IOFramebuffer` already exposed `maxDepthIndex = 1` (`ARGB2101010`), yet `NSScreen.main.depth` fell back to `520` (8 bpc) and live HUBP0 10-bit VRAM capture showed `2544 / 2544` sampled channels matching exact 8-bit bit-replication `(v8 << 2) | (v8 >> 6)` (step-4 contours across SDR `0..203 nits`).
+
+### Measured Evidence & Root Cause
+1. **`RDNA4_AGDC_SCALER_TYPE` (`0x10`) pixel format bitmask mismatch**: `IOPresentment`'s AGDC-to-IOP mask translator discards bit 19 of `0x00080004u` (`out+0x0c`) and maps only bit 2 -> `0x00000010_00000000` (zero overlap with `CoreDisplay`'s `'ARGB'`, `'l10r'`, or `'RGhA'`), while `SourceUpScalingArray[0]`/`SourceDownScalingArray[0]` (`0x00050005u`) omitted `'l10r'` and `'RGhA'`. `IOPresentment` also swaps `[0]<->[1]` and `[2]<->[3]` via `pshufd $0xb1` before `[minW, minH, maxW, maxH]`.
+2. **Hardware downscale advertisement contract (live clean-reboot regression)**: Advertising `SourceDownScalingArray > (h, w)` (e.g. `16384x16384`) before implementing display-pipe scaling caused `WindowServer` to bypass Metal HiDPI downscaling and hand raw `5120x2880` IOSurfaces directly to `IOAccelDisplayPipe` (`disp: perform` rejected with `kPfGeom` geometry out of bounds) and `rdna4_scanout_record_in_cb` (`surfW != pw || surfH != ph`), resulting in a black screen on `2560x1440` HiDPI (`3840x2160@160Hz`) while native `1:1` `3840x2160@60Hz` login worked cleanly with `'l10r'`.
+3. **Un-dithered PQ quantization in `garnet_hdr_pq_{comp,img_comp}_spv`**: Both `BGRA8_TO_L10R` (`mode == 2`) and PQ float->10-bit quantization used un-dithered `(c << 2) | (c >> 6)` / fixed `+ 0.5` rounding.
+4. **HDR10 Double-PQ + Double-Gamut-Matrix on `'l10r'` (`GARNET_CS_SDR`)**: Once `RDNA4_AGDC_FMT_L10R` was advertised, `CoreDisplay` upgraded `'CoreDisplay Scanout'` from 8-bit `'BGRA'` to true 10-bit `'l10r'` (`3840x2160`) and rendered wire-format BT.2020 ST.2084 PQ directly into `'l10r'` while attaching the monitor's custom EDID ICC v2.1 `'RGB '` profile (no `'cicp'` tag -> `GARNET_CS_SDR`). `garnet_scan_classify()` routed `(live_fmt=10, hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` (`mode 5`, originally added in `a437b93a` before `'l10r'` was advertised), applying `sRGB_EOTF + Rec.709->BT.2020 + PQ_encode(203 nits)` a second time on already-PQ pixels: SDR white (`594/1023 = 203 nits`) was crushed to `468/1023` (`~60 nits`, decoded `sRGB8 = 148`), dark shadows were lifted ~3-5x (`SDR=13 -> 33`, `p05 (5,15,108) -> (36,33,88)`), and wide-gamut colors were desaturated into washed-out gray.
+
+### Decision
+- Set `RDNA4_AGDC_PLANE0_PIXEL_FORMATS = 0x01070007u` (`'ARGB' | 'BGRA' | 'l10r' | 'RGhA'`) on Plane 0 (`out+0x0c`), `SourceUpScalingArray[0]` (`out+0x40`), and `SourceDownScalingArray[0]` (`out+0x1c8`), preserving `[minH, minW, maxH, maxW]` wire order.
+- Keep BOTH `SourceUpScalingArray[0]` and `SourceDownScalingArray[0]` strictly 1:1 `(h, w, h, w)` matching the active panel timing (no hardcoded resolution caps, and no advertised hardware downscaling until BOTH `disp: perform` and `rdna4_scanout` implement DCN4 DPP DSCL or GPU downscale).
+- Route `fourcc == RDNA4S_FOURCC_L10R` under `hdr_active != 0` with `cs == GARNET_CS_ITUR_2100_PQ || cs == GARNET_CS_SDR` directly to `GARNET_SCAN_RAW_COPY` (bit-exact 10-bit PQ pass-through matching `CoreDisplay` / `IOAccelDisplayPipe` semantics and `GARNET_SCAN_BGRA_TO_L10R`), reserving `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` strictly for `GARNET_CS_EXT_SRGB` and keeping `GARNET_CS_UNKNOWN` (HLG/YCbCr/limited-range) fail-closed (`GARNET_SCAN_REJECT`), while preserving `'RGhA'`/`'w30r'` Compute-PQ paths untouched.
+- Keep centered 4x4 ordered Bayer dithering (`((b + 0.5) / 16.0)`) in `garnet_hdr_pq_comp_spv` and `garnet_hdr_pq_img_comp_spv` for float->10-bit quantization and HDR-active `BGRA8` fallback (`GARNET_HDR_PQ_MODE_BGRA8_TO_L10R_HDR = 10u`, preserving `0->0`, `255->1023`, neutral gray, and bit-exact SDR `mode == 2`).
+
+### Rejected Alternatives
+- **Advertise `SourceDownScalingArray > (h, w)` without implementing display-pipe / GPU downscale**:
+  - Rejected on live RX 9060 XT hardware: causes `WindowServer` to skip Metal HiDPI downscaling and emit `5120x2880` surfaces into `1:1` `disp: perform` (`kPfGeom`) and `rdna4_scanout`, producing a black screen.
+- **Run `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` on `GARNET_CS_SDR` `'l10r'` surfaces under HDR10**:
+  - Rejected on live RX 9060 XT hardware: `CoreDisplay` already writes BT.2020 ST.2084 PQ into `'l10r'` under HDR10 while tagging it with the display's EDID ICC profile; re-running sRGB->PQ crushes 203-nit white (`594 -> 468`), lifts dark shadows, and washes out HDR output to gray.
+
+---
+
+## Cold link sequencing and scanout acquisition
+
+The reported dual-display hangs show all-ones reads in the SMU, DMUB and display blocks before the desktop stops progressing. DP and HDMI fail before normal timing verification. Clock-gated access is a sequencing defect common to both paths; the HDMI mode-field error is independent and does not explain DP. The capture does not identify the first transaction that caused the broader loss of MMIO.
+
+Use the DCN 4.01 split between plane power and DIO clocks. Bring up the DPP root before the plane PGFSM request; force the link and stream SYMCLK roots and program their routing before accessing DIG. Keep `DIG_BE_CLK_CNTL.DIG_BE_MODE` separate from HPD and FE selection. Record the first unreadable register and stop the attempt before any fallback or rollback can re-enter the inaccessible blocks. Keep rollback for ordinary failures. Do not treat an unavailable register as conclusive proof of physical BAR loss: the adapter also reports that sentinel on lease failures.
+
+For scanout, a yielded exclusive lease during a live mode change is not permission to register slots. `scanAcquire` returns busy until the display-transition guard clears; clients retry with fresh plane geometry. This preserves both the lease yield and the HUBP/CNVC agreement check, rather than accepting stale geometry to force a rebind.
+
+---
+
+## OS-Level VRR, FAMS2↔VRR Mutual Exclusion, 4-Way Rotation, and Secondary `'hdrm'` Parity
+
+### Decision & Invariants
+1. **Strict FAMS2↔VRR mutual exclusion across all active DCN pipes**:
+   - DCN 4.01 FAMS2 microscheduling / SubVP and active VRR DRR (`OTG_V_TOTAL_MIN/MAX` frame stretching) MUST NEVER coexist on any pipe (`!(fams2Armed && vrrActiveMask != 0)`).
+   - Before arming VRR on any primary or secondary pipe, the driver MUST first pin UCLK (if unpinned) and cleanly disarm FAMS2 (`DisarmReason::VrrActive`, `"fallback:vrr"`) strictly outside any display lease (`rdna4_display_txn`).
+   - FAMS2 re-arm is permitted ONLY when `vrrAnyPipeActive() == false` (VRR inactive across every OTG pipe).
+   - OS VRR range (`kRangeSupportsVariableRefreshRate = 0x10` in `IODisplayTimingRangeV2.supportedSyncFlags`) and runtime toggle (`kIOFBVariableRefreshRate = 'vrr?'`, `Garnet,VrrEnabled`, and `verticalBlankingExtension`) are advertised on both primary and secondary VRR-capable displays (DP Adaptive-Sync / AMD FreeSync VSDB / HDMI 2.1 HF-VSDB / HF-SCDB) with default-ON capability gate (`garnet-vrr=1`, kill-switch `garnet-vrr=0`, bench force-arm `garnet-vrr=2`).
+2. **4-way display rotation (`0° / 90° / 180° / 270°`) with fail-closed scanout admission**:
+   - Both primary and secondary displays advertise `kIOScaleCanRotate` (`0x20`) in `IODisplayScalerInformation` with symmetric 7680 portrait vertical ceiling on Full-BAR (`garnet-rotate=1` default-ON, `garnet-rotate=0` kill-switch) and handle `kIOFBTransformAttribute` (`'trfm'`) and `IODetailedTimingInformationV2.scalerFlags` (`0x00/0x30/0x60/0x50`) with zero hardcoded resolution assumptions.
+   - Because DCN 4.01 HUBP forbids 90°/270° vertical HW rotation on `SW_LINEAR` surfaces, `WindowServer` composites rotated desktops into physical-orientation `pipeW x pipeH` IOSurfaces (`CompositorTransform`), while any transposed surface without `SW_64KB_2D` + matching rotated DML solve fails closed to `FallbackCompositor`.
+   - Primary HW cursor suspends (`kIOHardwareCursorAttribute = 0`) while `fTransform != 0` so macOS renders a properly rotated software cursor without sideways/inverted cursor sprites; secondary displays already use SW cursor.
+3. **Secondary `'hdrm'` (`kIOFBHDRMetaDataAttribute` / `Garnet,HdrMetaV1`) parity**:
+   - Secondary `GarnetFramebuffer` (both AuxKC and BootKC late-bind, adding `IOFramebuffer::setProperties` slot 96) forwards privileged `Garnet,HdrMetaV1` and scalar `'hdrm'` clear (failing closed on non-zero scalar) over existing `GARNET_DISP_FN_MODES` (`GARNET_DISP_MODE_OP_CONN_SET`, keeping `GarnetDisplayOps.h` / `GarnetMetalOps.h` ABI unchanged and byte-identical) to `GarnetDisplayNub`, which updates secondary DP/HDMI HDR10 signaling, `sharedDisplayGammaController().setHdr10Active(otg, ...)`, and `garnet_ddc_set_hdr_active(dispIdx, ...)` strictly outside `gNubLock`.
+4. **Live Hardware Verification Status**: **`UNTESTED / RELEASE-BLOCKING`** — Linux offline ASan+UBSan unit tests, `tools/emu/rdna4` (16/16), and unsigned MacKernelSDK kext cross-builds (AuxKC + BootKC, 0 compiler warnings, Mach-O Gates A/B/C) pass; live macOS hardware verification (System Settings VRR toggle under FAMS2/SubVP, 0°/90°/180°/270° rotation across multi-display, and secondary HDR10 static metadata signaling) is required before release.
+
+## Change Log
+- `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
+- `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
+- `2026-12-11`: Fixed AGDC `0x711` `RDNA4_AGDC_SCALER_TYPE` pixel format mask (`0x01070007u`, `[minH, minW, maxH, maxW]`) with strict 1:1 `(h, w, h, w)` bounds (after live clean-reboot verified `> (h, w)` triggers `kPfGeom` black screen on HiDPI), added 4x4 ordered Bayer dithering in `garnet_hdr_pq.h` (`mode == 10` for HDR `BGRA8` fallback + float->10-bit quantization), and fixed HDR10 Double-PQ on `'l10r'` by routing `(hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_RAW_COPY`.
+- `2026-12-15`: Added OS-level VRR (`'vrr?'`, `Garnet,VrrEnabled`, TimingRangeV2 VRR bit) with strict multi-pipe FAMS2↔VRR mutual exclusion (`DisarmReason::VrrActive`), 4-way rotation (`0°/90°/180°/270°`, `garnet-rotate=1`) with fail-closed scanout admission and rotated SW cursor fallback, and secondary `'hdrm'` / `Garnet,HdrMetaV1` parity across AuxKC + BootKC (`UNTESTED / RELEASE-BLOCKING` on live macOS hardware).

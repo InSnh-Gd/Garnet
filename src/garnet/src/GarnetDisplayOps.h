@@ -405,4 +405,147 @@ static inline uint32_t garnetdisp_snap_valid_for_ops(const struct GarnetDispOps 
     return garnetdisp_snap_valid(snap);
 }
 
+/* ---- Optional persistent-slot platform functions (preserves GarnetDispOps ABI 3) ---- */
+#define GARNET_DISP_FN_STATE     "garnet.disp.state-v1"
+#define GARNET_DISP_FN_GAMMA     "garnet.disp.gamma-v1"
+#define GARNET_DISP_FN_IRQ       "garnet.disp.irq-v1"
+#define GARNET_DISP_FN_VBL_IRQ   "garnet.disp.vbl-irq-v1"
+#define GARNET_DISP_STARTED_KEY  "Garnet,FramebufferStarted"
+#define GARNET_DISP_STATE_ABI    1u
+
+#define GARNET_DISP_GAMMA_TABLE  0u
+#define GARNET_DISP_GAMMA_CLUT   1u
+
+struct GarnetDispState {
+    uint32_t abi;
+    uint32_t online;
+    uint64_t generation;
+    uint64_t offlineAperPhys;
+    uint64_t offlineAperLen;
+    struct GarnetDispSnap snap;
+};
+
+struct GarnetDispGammaReq {
+    uint32_t kind;         /* GARNET_DISP_GAMMA_TABLE or GARNET_DISP_GAMMA_CLUT */
+    uint32_t channelCount;
+    uint32_t dataCount;
+    uint32_t dataWidth;
+    uint32_t clutIndex;
+    uint32_t clutOptions;
+    const void *data;
+};
+
+typedef void (*GarnetDispIrqProc)(void *target, void *ref);
+
+struct GarnetDispIrqReg {
+    uint32_t action;       /* 0 = unregister, 1 = register, 2 = set state */
+    uint32_t enabled;
+    GarnetDispIrqProc proc;
+    void *target;
+    void *ref;
+};
+
+/* ---- Optional multi-mode, high-refresh, HiDPI & HDR10 platform function ---- */
+#define GARNET_DISP_FN_MODES          "garnet.disp.modes-v1"
+#define GARNET_DISP_MODES_ABI         1u
+
+#define GARNET_DISP_MODE_OP_COUNT     1u
+#define GARNET_DISP_MODE_OP_LIST      2u
+#define GARNET_DISP_MODE_OP_INFO      3u
+#define GARNET_DISP_MODE_OP_PIXEL     4u
+#define GARNET_DISP_MODE_OP_CURRENT   5u
+#define GARNET_DISP_MODE_OP_SET       6u
+#define GARNET_DISP_MODE_OP_TIMING    7u
+#define GARNET_DISP_MODE_OP_VALIDATE  8u
+#define GARNET_DISP_MODE_OP_INSTALL   9u
+#define GARNET_DISP_MODE_OP_CONN_GET  10u
+#define GARNET_DISP_MODE_OP_CONN_SET  11u
+#define GARNET_DISP_MODE_OP_PROPS     12u
+
+#define GARNET_DISP_CAP_ALLOW_30BIT   (1u << 0)
+#define GARNET_DISP_CAP_TIMING_RANGE  (1u << 1)
+#define GARNET_DISP_CAP_SCALER        (1u << 2)
+#define GARNET_DISP_CAP_HDR10         (1u << 3)
+
+struct GarnetDispModeInfo {
+    uint32_t nominalWidth;
+    uint32_t nominalHeight;
+    uint32_t refresh1616;
+    int32_t  maxDepthIndex;
+    uint32_t flags;
+    uint16_t imageWidth;
+    uint16_t imageHeight;
+};
+
+struct GarnetDispPixelInfo {
+    uint32_t bytesPerRow;
+    uint32_t bytesPerPlane;
+    uint32_t bitsPerPixel;
+    uint32_t pixelType;
+    uint32_t componentCount;
+    uint32_t bitsPerComponent;
+    uint32_t componentMasks[3];
+    uint32_t flags;
+    uint32_t activeWidth;
+    uint32_t activeHeight;
+    char     pixelFormat[64];
+};
+
+struct GarnetDispCapsProps {
+    uint32_t hasTimingRange;
+    uint32_t hasScaler;
+    uint32_t allow30Bit;
+    uint32_t edidLen;
+    uint8_t  timingRange[312];
+    uint8_t  scalerInfo[48];
+    uint8_t  edid[256];
+};
+
+struct GarnetDispModeReq {
+    uint32_t abi;
+    uint32_t op;
+    int32_t  modeId;
+    int32_t  depth;
+    int32_t  aperture;
+    uint32_t attr;
+    uint32_t flags;
+    uint32_t count;
+    uint32_t outCount;
+    uint32_t rsv;
+    uint64_t value;
+    void    *buf;
+    uint64_t bufLen;
+    void    *outObj;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct GarnetDispModeInfo) == 24, "GarnetDispModeInfo size");
+static_assert(sizeof(struct GarnetDispCapsProps) == 632, "GarnetDispCapsProps size");
+#else
+_Static_assert(sizeof(struct GarnetDispModeInfo) == 24, "GarnetDispModeInfo size");
+_Static_assert(sizeof(struct GarnetDispCapsProps) == 632, "GarnetDispCapsProps size");
+#endif
+
+/* ---- Optional secondary DDC/CI + I2C framebuffer lifecycle platform function ---- */
+#define GARNET_DISP_FN_DDC            "garnet.disp.ddc-v1"
+#define GARNET_DISP_DDC_ABI           1u
+
+#define GARNET_DISP_DDC_OP_ATTACH_FB  1u /* obj = GarnetFramebuffer* (IOService*) */
+#define GARNET_DISP_DDC_OP_DETACH_FB  2u /* obj = GarnetFramebuffer* (IOService*) */
+#define GARNET_DISP_DDC_OP_I2C_REQ    3u /* bus = I2C bus index, obj = IOI2CRequest* */
+
+struct GarnetDispDdcReq {
+    uint32_t abi;
+    uint32_t op;
+    uint32_t bus;
+    uint32_t flags;
+    void    *obj;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
+#else
+_Static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
+#endif
+
 #endif /* GARNET_DISPLAY_OPS_H */

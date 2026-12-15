@@ -18,18 +18,19 @@
 #include "amdgpu_field_defs.h"
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
+#include "garnet_dma_mapper.h"
 #include "rebar_pure.h"
 
 namespace amdgpu {
 
 constexpr uint64_t kGMCGartPTVRAMOffset    = 0x00700000ULL;
-constexpr uint32_t kGMCGartPTBytes         = 512u * 1024u; // 65536 PTEs = 256 MiB GART
-constexpr uint64_t kGMCScratchVRAMOffset   = 0x00780000ULL;
+constexpr uint32_t kGMCGartPTBytes         = 2u * 1024u * 1024u; // 262144 PTEs = 1 GiB GART
+constexpr uint64_t kGMCScratchVRAMOffset   = 0x00900000ULL;
 constexpr uint64_t kGMCScratchBytes        = 4096ULL;
-constexpr uint64_t kGMCPDB0VRAMOffset      = 0x00781000ULL;
+constexpr uint64_t kGMCPDB0VRAMOffset      = 0x00901000ULL;
 constexpr uint64_t kGMCPDB0Bytes           = 4096ULL;
 constexpr uint64_t kGMCVRAMAllocOffset     = 0x01800000ULL; // 24 MiB above vramBase
-constexpr uint64_t kGARTInitialSize        = 256ULL << 20;
+constexpr uint64_t kGARTInitialSize        = 1024ULL << 20; // 1 GiB VMID 0 GART
 
 static_assert(kGMCVRAMAllocOffset == rdna4rebar::kVisAllocOffset,
               "VRAM allocator offset must match rebar_pure::kVisAllocOffset");
@@ -623,7 +624,10 @@ hub_setup_vmid_config(const DeviceContext &dev, const GMCContext &gmc, const Hub
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, gmc.block_size - 9u);
-        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 1);
+        // MMHUB VMID 15 is dedicated to DCN HUBP: fail closed (non-retry) so a display
+        // translation fault never stalls HUBP indefinitely.
+        const uint32_t retryFault = (h.ip == IPBlock::MMHUB && i == 14u) ? 0u : 1u;
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, retryFault);
         WREG32(dev, cntlReg, tmp);
 
         WREG32(dev, stLoBase + i * h.ctx_addr_distance, 0u);
@@ -857,6 +861,7 @@ gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
         GMC_LOG("flush_gpu_tlb(ip=%u vmid=%u type=%u): req=%#x acked call_start_us=%llu elapsed_us=%llu (includes leaf-lock wait)",
                 (unsigned)hub.ip, (unsigned)vmid, (unsigned)flush_type,
                 (unsigned)req, (unsigned long long)call_start_us, (unsigned long long)elapsed_us);
+    dma_telemetry_note_tlb_flush();
     return kIOReturnSuccess;
 }
 

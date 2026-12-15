@@ -20,20 +20,20 @@ public enum VulkanWSIPresentMode: String, Codable, CaseIterable, Equatable, Send
         case .auto: return "Auto (Recommended)"
         case .iosurface: return "Direct IOSurface (Zero-Copy Fallback)"
         case .metal: return "Metal Blit (Safe Fallback)"
-        case .vramShadow: return "VRAM Shadow (Zero-PCIe)"
+        case .vramShadow: return "VRAM Shadow (Retired Alias)"
         }
     }
 
     public var shortDescription: String {
         switch self {
         case .auto:
-            return "Uses zero-PCIe kernel VRAM shadow by default on Full-BAR when kernel shadow/timeline capabilities are ready, with automatic fallback to iosurface or metal."
+            return "Uses Direct IOSurface zero-copy presentation on Full-BAR with automatic fallback to Metal blit."
         case .iosurface:
-            return "Direct GPU DMA into CAMetalDrawable IOSurface with async present thread (fallback when VRAM shadow is unavailable or disabled)."
+            return "Direct GPU DMA into CAMetalDrawable IOSurface with async present thread (default on Full-BAR)."
         case .metal:
             return "Legacy Metal blit baseline fallback (also forced by GARNET_WSI_ZERO_COPY=0)."
         case .vramShadow:
-            return "Zero-PCIe kernel VRAM shadow path; enabled automatically by default on Full-BAR when kernel shadow/timeline capabilities are ready (keeps iosurface and metal fallbacks)."
+            return "Retired alias for Direct IOSurface zero-copy presentation on Full-BAR (keeps iosurface and metal fallbacks)."
         }
     }
 }

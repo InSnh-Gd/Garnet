@@ -125,7 +125,7 @@ constexpr bool display_boot_enabled(bool dispLatchedOn,
     return dispLatchedOn && (hasConsoleFb || hasDisplayCandidate);
 }
 
-// Explicit pre-boot M6 override (`garnet-m6=1`); decoupled from default-ON
+// Explicit pre-boot multi-display override (`garnet-m6=1`); decoupled from default-ON
 // `garnet-dual-display` so stale pre-boot DisplayNub checks stay intact.
 constexpr bool m6_preboot_override(bool m6Present, uint32_t m6Val) {
     return m6Present && m6Val == 1u;

@@ -377,18 +377,22 @@ int main() {
         resources.vmid_mask_gfxhub != 0xfe || resources.vmid_mask_mmhub != 0xfe)
         ++failures;
 
-    // Symmetric disjoint VMID split: GFXHUB app pool (9..15), WS (8), MES (1..7), Kernel (0).
+    // Symmetric disjoint VMID split: GFXHUB app pool (9..15), WS (8), MES (1..7), Kernel (0),
+    // and MMHUB VCN pool (8..14) disjoint from MES (1..7) and dedicated DCN HUBP VMID (15).
     const uint32_t gfxPoolMask = rdna4vmid::usable_mask(rdna4vmid::kGfxhubReserved);
     const uint32_t mmPoolMask  = rdna4vmid::usable_mask(rdna4vmid::kMmhubReserved);
     const uint32_t wsBit       = 1u << rdna4native::kNativeVmid;
     if (gfxPoolMask != 0xFE00u ||
+        mmPoolMask != 0x7F00u ||
         (gfxPoolMask & resources.vmid_mask_gfxhub) != 0u ||
         (gfxPoolMask & wsBit) != 0u ||
         (resources.vmid_mask_gfxhub & wsBit) != 0u ||
-        (mmPoolMask & resources.vmid_mask_mmhub) != 0u) {
+        (mmPoolMask & resources.vmid_mask_mmhub) != 0u ||
+        (mmPoolMask & rdna4vmid::kDcnMmhubVmidMask) != 0u) {
         ++failures;
-        std::printf("FAIL: VMID split overlap (gfxPool=%#x mesGfx=%#x ws=%#x mmPool=%#x mesMm=%#x)\n",
-                    gfxPoolMask, resources.vmid_mask_gfxhub, wsBit, mmPoolMask, resources.vmid_mask_mmhub);
+        std::printf("FAIL: VMID split overlap (gfxPool=%#x mesGfx=%#x ws=%#x mmPool=%#x mesMm=%#x dcnMm=%#x)\n",
+                    gfxPoolMask, resources.vmid_mask_gfxhub, wsBit, mmPoolMask,
+                    resources.vmid_mask_mmhub, rdna4vmid::kDcnMmhubVmidMask);
     }
 
     std::printf("MES resources & wire layouts: %u failed; production mask, no hardware access\n", failures);

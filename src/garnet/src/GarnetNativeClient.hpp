@@ -26,7 +26,7 @@ struct SelectorWireSpec {
     bool     active;           // true for live handlers; false for retired/reserved
     uint32_t scalarIn;
     uint32_t scalarOut;
-    uint32_t scalarOutAlt;     // optional second valid scalarOut (e.g. QUERYINFO=8, SCANX_ACQUIRE=5)
+    uint32_t scalarOutAlt;     // optional second valid scalarOut (e.g. QUERYINFO=8)
     uint32_t structInMin;
     uint32_t structInMax;
     uint32_t structOutMin;
@@ -94,12 +94,12 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
     /*  6 */ make_fixed(RDNA4N_SEL_CTX, RDNA4N_SEL_CTX, true, 0u, 0u, sizeof(rdna4n_ctx), sizeof(rdna4n_ctx)),
     /*  7 */ make_var_stin(RDNA4N_SEL_SUBMIT, RDNA4N_SEL_SUBMIT, true, 0u, 1u, kSubmitStructInMin, kSubmitStructInMax, 0u),
     /*  8 */ make_fixed(RDNA4N_SEL_WAITSEQ, RDNA4N_SEL_WAITSEQ, true, 3u, 3u, 0u, 0u),
-    /*  9 */ make_fixed(RDNA4N_SEL_SCAN_QUERY, RDNA4N_SEL_SCAN_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_scan_query)),
-    /* 10 */ make_fixed(RDNA4N_SEL_SCAN_ACQUIRE, RDNA4N_SEL_SCAN_ACQUIRE, true, 1u, 2u, 0u, 0u),
-    /* 11 */ make_fixed(RDNA4N_SEL_SCAN_REGISTER, RDNA4N_SEL_SCAN_REGISTER, true, 0u, 2u, sizeof(rdna4n_scan_reg), 0u),
-    /* 12 */ make_fixed(RDNA4N_SEL_SCAN_PRESENT, RDNA4N_SEL_SCAN_PRESENT, true, 2u, 3u, 0u, 0u),
-    /* 13 */ make_fixed(RDNA4N_SEL_SCAN_STATUS, RDNA4N_SEL_SCAN_STATUS, true, 0u, 0u, 0u, sizeof(rdna4n_scan_status)),
-    /* 14 */ make_fixed(RDNA4N_SEL_SCAN_RELEASE, RDNA4N_SEL_SCAN_RELEASE, true, 0u, 2u, 0u, 0u),
+    /*  9 */ make_unassigned(9u),
+    /* 10 */ make_unassigned(10u),
+    /* 11 */ make_unassigned(11u),
+    /* 12 */ make_unassigned(12u),
+    /* 13 */ make_unassigned(13u),
+    /* 14 */ make_unassigned(14u),
     /* 15 */ make_fixed(RDNA4N_SEL_DAL_STEP, RDNA4N_SEL_DAL_STEP, false, 2u, 0u, 0u, sizeof(rdna4n_dal_result)),
     /* 16 */ make_fixed(RDNA4N_SEL_MODE_TRIAL, RDNA4N_SEL_MODE_TRIAL, false, 3u, 0u, 0u, sizeof(rdna4n_mode_result)),
     /* 17 */ make_fixed(RDNA4N_SEL_MODE_HOLD, RDNA4N_SEL_MODE_HOLD, false, 2u, 0u, 0u, sizeof(rdna4n_mode_result)),
@@ -107,11 +107,11 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
     /* 19 */ make_fixed(RDNA4N_SEL_METAL_NUB_PUBLISH, RDNA4N_SEL_METAL_NUB_PUBLISH, false, 0u, 0u, 0u, 0u),
     /* 20 */ make_fixed(RDNA4N_SEL_METAL_NUB_WITHDRAW, RDNA4N_SEL_METAL_NUB_WITHDRAW, false, 0u, 0u, 0u, 0u),
     /* 21 */ make_fixed(RDNA4N_SEL_BO_IMPORT_HOST, RDNA4N_SEL_BO_IMPORT_HOST, true, 4u, 4u, 0u, 0u),
-    /* 22 */ make_opt_sout(RDNA4N_SEL_SCANX_ACQUIRE, RDNA4N_SEL_SCANX_ACQUIRE, false, 2u, 4u, 5u, 0u, 0u),
-    /* 23 */ make_fixed(RDNA4N_SEL_SCANX_REGISTER, RDNA4N_SEL_SCANX_REGISTER, false, 1u, 2u, sizeof(rdna4n_scan_reg), 0u),
-    /* 24 */ make_fixed(RDNA4N_SEL_SCANX_PRESENT, RDNA4N_SEL_SCANX_PRESENT, false, 3u, 3u, 0u, 0u),
-    /* 25 */ make_fixed(RDNA4N_SEL_SCANX_STATUS, RDNA4N_SEL_SCANX_STATUS, false, 1u, 4u, 0u, sizeof(rdna4n_scan_status)),
-    /* 26 */ make_fixed(RDNA4N_SEL_SCANX_RELEASE, RDNA4N_SEL_SCANX_RELEASE, false, 1u, 2u, 0u, 0u),
+    /* 22 */ make_unassigned(22u),
+    /* 23 */ make_unassigned(23u),
+    /* 24 */ make_unassigned(24u),
+    /* 25 */ make_unassigned(25u),
+    /* 26 */ make_unassigned(26u),
     /* 27 */ make_fixed(RDNA4N_SEL_BUFFER_COPY, RDNA4N_SEL_BUFFER_COPY, true, 0u, 1u, sizeof(rdna4n_buffer_op), 0u),
     /* 28 */ make_fixed(RDNA4N_SEL_BUFFER_FILL, RDNA4N_SEL_BUFFER_FILL, true, 0u, 1u, sizeof(rdna4n_buffer_op), 0u),
     /* 29 */ make_fixed(RDNA4N_SEL_QUERY_VIDEO, RDNA4N_SEL_QUERY_VIDEO, true, 0u, 0u, 0u, sizeof(rdna4n_video_info)),

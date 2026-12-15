@@ -427,9 +427,22 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
 
     // 5b. T4b when wineloader enforces Hardened Runtime without allow-dyld-environment-variables (CrossOver 26)
     runner.allowDyldEntitlement = false
+    let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)
+    var missingBridgeThrew = false
+    do {
+        _ = try VulkanRoutingManager.buildCXRootMirror(crossOverAppURL: cxAppURL, env: env)
+    } catch VulkanRoutingError.notFound(let msg) {
+        missingBridgeThrew = msg.contains(GarnetPaths.vulkanMvkBridgeDylibPath)
+    }
+    check("buildCXRootMirror fails closed with actionable error when MoltenVK bridge is absent (no dangling symlink)",
+          missingBridgeThrew && !fm.fileExists(atPath: mirrorURL.path))
+
+    let sandboxBridgeURL = env.url(forSystemPath: GarnetPaths.vulkanMvkBridgeDylibPath)
+    try fm.createDirectory(at: sandboxBridgeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("garnet-mvk-bridge\n".utf8).write(to: sandboxBridgeURL)
+
     let t4bRes = try VulkanRoutingManager.enableBottle(nameOrPath: "Win11DX11", env: env)
     let t4bConf = try String(contentsOf: cxConfURL, encoding: .utf8)
-    let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)
     let swappedMvkTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libMoltenVK.dylib"))
     let siblingLibTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libwine.1.dylib"))
     let stockMvkBytes = try Data(contentsOf: cxShared.appendingPathComponent("lib64/libMoltenVK.dylib"))

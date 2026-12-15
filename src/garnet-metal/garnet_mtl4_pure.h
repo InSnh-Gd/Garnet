@@ -957,7 +957,7 @@ static inline bool rdna4mtl4_ext_wait_add(rdna4mtl4_ext_wait_list *list,
     return true;
 }
 
-// Metal 4 Path A IOAccel shared-VRAM write publish gating:
+// Metal 4 ioaccel_vram shared-VRAM write publish gating:
 // - At submission time, publish non-blockingly when a kernel timeline syncobj handle and
 //   non-zero signal value are available.
 // - At retirement time (after GPU completion fence), publish with (0, 0) if submission-time

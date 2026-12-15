@@ -30,6 +30,7 @@ struct AudioRuntimeState {
 	uint32_t dpAudN { 0u };
 	rdna4audio::EdidAudioCaps caps {};
 	rdna4audio::EldPacket eld {};
+	rdna4audio::LiveAudioKey liveKey {};
 	char stateText[96] { "off" };
 };
 

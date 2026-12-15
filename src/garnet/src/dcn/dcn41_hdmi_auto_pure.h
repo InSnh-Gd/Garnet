@@ -12,7 +12,10 @@
 #include "amd/smu_dal_pure.h"
 #include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
+#include "dcn41_dml21_bridge.h"
 #include "dcn41_dpms_pure.h"
+#include "dcn41_hpd_pure.h"
+#include "dcn_cold_link_pure.h"
 #include "edid_modes_pure.h"
 
 namespace rdna4hdmiauto {
@@ -27,6 +30,26 @@ constexpr uint32_t kMaxSecondaryFallbackModes = 6u;
 constexpr uint32_t kSecondaryFallbackBudgetMs = 3000u;
 constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
 constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
+
+// Compute a fair total CRB DET segment reserve for `secondaryHeadCount` secondary
+// pipes so high-bandwidth secondary displays (e.g. 4K60 HDMI) are not starved at 3
+// segments while primary hogs 17 segments.
+inline uint32_t secondary_det_reserve_segs(uint32_t secondaryHeadCount,
+                                           bool primaryOdm,
+                                           uint32_t compbufSegs) {
+	if (secondaryHeadCount == 0u) return 0u;
+	const uint32_t priPipes = primaryOdm ? 2u : 1u;
+	const uint32_t totalPipes = priPipes + secondaryHeadCount;
+	const uint32_t minSecTotal = secondaryHeadCount * kMinSecondaryDetSegs;
+	const uint32_t minPriTotal = priPipes * kMinPrimaryDetSegs;
+	if (compbufSegs >= rdna4det::kHardwareCrbBudgetSegs) return minSecTotal;
+	const uint32_t avail = rdna4det::kHardwareCrbBudgetSegs - compbufSegs;
+	if (avail <= minPriTotal + minSecTotal) return minSecTotal;
+	const uint32_t perPipe = avail / totalPipes;
+	const uint32_t fairSecTotal = secondaryHeadCount * ((perPipe > kMinSecondaryDetSegs) ? perPipe : kMinSecondaryDetSegs);
+	const uint32_t maxSecTotal = avail - minPriTotal;
+	return (fairSecTotal <= maxSecTotal) ? fairSecTotal : maxSecTotal;
+}
 
 // DCN 4.01 DPREFCLK nominal reference (720 MHz) and plausible range (rejects 100 MHz crystal).
 constexpr uint32_t kDefaultDprefClkHz      = 720000000u;
@@ -77,21 +100,39 @@ constexpr uint32_t kVupdateOffset = 680u;
 constexpr uint32_t kVupdateWidth  = 320u;
 constexpr uint32_t kVreadyOffset  = 300u;
 
-// ---- Unified boot-arg policy (garnet-dual-display default ON; =0 disables) ----
+// ---- Unified boot-arg policy (garnet-multi-display default ON; =0 disables;
+//      legacy garnet-dual-display=0 honored when garnet-multi-display is absent) ----
 
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
 
+inline bool multi_display_boot_enabled(bool multiPresent, uint32_t multiVal,
+                                       bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+	if (multiPresent) return garnetboot::on_unless_zero(true, multiVal);
+	if (legacyDualPresent) return garnetboot::on_unless_zero(true, legacyDualVal);
+	return true;
+}
+
+inline uint32_t multi_display_latch_value(bool multiPresent, uint32_t multiVal,
+                                          bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+	return multi_display_boot_enabled(multiPresent, multiVal, legacyDualPresent, legacyDualVal)
+	           ? kLatchOn : kLatchOff;
+}
+
 inline bool dual_display_boot_enabled(bool present, uint32_t value) {
-	return garnetboot::on_unless_zero(present, value);
+	return multi_display_boot_enabled(present, value);
 }
 
 inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
-	return dual_display_boot_enabled(present, value) ? kLatchOn : kLatchOff;
+	return multi_display_latch_value(present, value);
 }
 
 inline bool dual_display_latch_is_on(uint32_t latch) {
+	return latch == kLatchOn;
+}
+
+inline bool multi_display_latch_is_on(uint32_t latch) {
 	return latch == kLatchOn;
 }
 
@@ -151,6 +192,7 @@ enum class DualDisplayState : uint8_t {
 	DpmsOff   = 4u,
 	Faulted   = 5u,
 };
+using MultiDisplayState = DualDisplayState;
 
 enum class Reason : uint8_t {
 	Ok = 0u,
@@ -168,6 +210,7 @@ enum class Reason : uint8_t {
 	DpmsOff,
 	S3Suspended,
 	Busy,
+	MmioUnavailable,
 };
 
 inline const char *state_name(DualDisplayState st) {
@@ -199,6 +242,7 @@ inline const char *reason_name(Reason r) {
 		case Reason::DpmsOff:               return "dpms-off";
 		case Reason::S3Suspended:           return "s3-suspended";
 		case Reason::Busy:                  return "busy";
+		case Reason::MmioUnavailable:       return "mmio-unavailable";
 	}
 	return "unknown";
 }
@@ -214,6 +258,23 @@ struct HdmiSinkCaps {
 	bool supportsScrambleBelow340 { false };
 	uint8_t maxFrlRateCode { 0u }; // HF-VSDB byte 7 [7:4] (0=none, 1..6=FRL 3x3..4x12G)
 	uint32_t maxTmdsClockKhz { 0u };
+	// Extended HDMI 2.1a HF-VSDB (OUI 0xC45DD8 bytes 8..13) / CTA-861-H HF-SCDB (ext 0x79) capabilities.
+	bool hasHfScdb { false };
+	bool fvaSupported { false };
+	bool allmSupported { false };
+	bool qmsSupported { false };
+	uint16_t vrrMinHz { 0u };
+	uint16_t vrrMaxHz { 0u };
+	bool dsc12Supported { false };          // byte 11 bit 7 (DSC_1p2)
+	bool dscNative420 { false };            // byte 11 bit 6
+	bool dscAllBpp { false };               // byte 11 bit 3
+	bool dsc10bpc { false };                // byte 11 bit 0
+	bool dsc12bpc { false };                // byte 11 bit 1
+	bool dsc16bpc { false };                // byte 11 bit 2
+	uint8_t dscMaxFrlRateCode { 0u };       // byte 12 [7:4] (0..6)
+	uint8_t dscMaxSlicesCode { 0u };        // byte 12 [3:0] (HDMI 2.1a Table 10-7)
+	uint8_t dscTotalChunkKBytes { 0u };     // byte 13 [5:0] (total chunk bytes = (val + 1) * 1024)
+	bool dscTotalChunkKBytesValid { false };
 };
 
 struct ScdcProbe {
@@ -223,6 +284,65 @@ struct ScdcProbe {
 	uint8_t tmdsConfig { 0u };    // SCDC 0x20: bit0=scrambling, bit1=1/40 bit clock ratio
 	uint8_t statusFlags0 { 0u };  // SCDC 0x40: clock/ch0..2 lock
 };
+
+// Parse common HDMI Forum capability payload shared by HF-VSDB (starting at byte 4 = Version)
+// and CTA-861-H HF-SCDB (ext tag 0x79, starting at byte 2 = Version).
+inline void parse_hf_caps_body(const uint8_t *body, size_t bodyLen,
+                               HdmiSinkCaps *out, uint32_t *hfMaxKhz) {
+	if (!body || bodyLen < 1u || !out) return;
+	out->isHdmi = true;
+	if (bodyLen >= 2u && body[1] != 0u) {
+		const uint32_t khz = static_cast<uint32_t>(body[1]) * 5000u;
+		if (hfMaxKhz && khz > *hfMaxKhz) *hfMaxKhz = khz;
+	}
+	if (bodyLen >= 3u) {
+		const uint8_t b6 = body[2];
+		if ((b6 & 0x80u) != 0u) out->scdcPresent = true;
+		if ((b6 & 0x40u) != 0u) out->scdcReadRequest = true;
+		if ((b6 & 0x08u) != 0u) out->supportsScrambleBelow340 = true;
+	}
+	if (bodyLen >= 4u) {
+		const uint8_t frl = static_cast<uint8_t>((body[3] >> 4) & 0x0Fu);
+		if (frl <= 6u && frl > out->maxFrlRateCode) out->maxFrlRateCode = frl;
+	}
+	if (bodyLen >= 5u) {
+		const uint8_t b8 = body[4];
+		if ((b8 & 0x80u) != 0u) out->fvaSupported = true;
+		if ((b8 & 0x02u) != 0u) out->allmSupported = true;
+	}
+	if (bodyLen >= 7u) {
+		const uint16_t vmin = static_cast<uint16_t>(body[5] & 0x3Fu);
+		const uint16_t vmax = static_cast<uint16_t>((static_cast<uint16_t>(body[5] & 0xC0u) << 2) | body[6]);
+		if (vmin > 0u && vmax >= vmin) {
+			if (out->vrrMinHz == 0u || vmin < out->vrrMinHz) out->vrrMinHz = vmin;
+			if (vmax > out->vrrMaxHz) out->vrrMaxHz = vmax;
+		}
+	}
+	if (bodyLen >= 8u) {
+		const uint8_t b11 = body[7];
+		if ((b11 & 0x80u) != 0u) out->dsc12Supported = true;
+		if ((b11 & 0x40u) != 0u) out->dscNative420 = true;
+		if ((b11 & 0x08u) != 0u) out->dscAllBpp = true;
+		if ((b11 & 0x04u) != 0u) out->dsc16bpc = true;
+		if ((b11 & 0x02u) != 0u) out->dsc12bpc = true;
+		if ((b11 & 0x01u) != 0u) out->dsc10bpc = true;
+	}
+	if (bodyLen >= 9u) {
+		const uint8_t b12 = body[8];
+		const uint8_t dscFrl = static_cast<uint8_t>((b12 >> 4) & 0x0Fu);
+		const uint8_t dscSlices = static_cast<uint8_t>(b12 & 0x0Fu);
+		if (dscFrl <= 6u && dscFrl > out->dscMaxFrlRateCode) out->dscMaxFrlRateCode = dscFrl;
+		if (dscSlices > out->dscMaxSlicesCode) out->dscMaxSlicesCode = dscSlices;
+	}
+	if (bodyLen >= 10u) {
+		if ((body[9] & 0x40u) != 0u) out->qmsSupported = true;
+		const uint8_t chunkKb = static_cast<uint8_t>(body[9] & 0x3Fu);
+		if (!out->dscTotalChunkKBytesValid || chunkKb > out->dscTotalChunkKBytes) {
+			out->dscTotalChunkKBytes = chunkKb;
+			out->dscTotalChunkKBytesValid = true;
+		}
+	}
+}
 
 inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *out) {
 	if (!out) return false;
@@ -259,23 +379,12 @@ inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *o
 						if (khz > hdmi14MaxKhz) hdmi14MaxKhz = khz;
 					}
 				} else if (oui == kIeeeOuiHdmiForum && dbLen >= 4u) {
-					out->isHdmi = true;
 					out->hasHfVsdb = true;
-					if (dbLen >= 5u && ext[pos + 5u] != 0u) {
-						const uint32_t khz = static_cast<uint32_t>(ext[pos + 5u]) * 5000u;
-						if (khz > hfMaxKhz) hfMaxKhz = khz;
-					}
-					if (dbLen >= 6u) {
-						const uint8_t b6 = ext[pos + 6u];
-						out->scdcPresent = (b6 & 0x80u) != 0u;
-						out->scdcReadRequest = (b6 & 0x40u) != 0u;
-						out->supportsScrambleBelow340 = (b6 & 0x08u) != 0u;
-					}
-					if (dbLen >= 7u) {
-						const uint8_t frl = static_cast<uint8_t>((ext[pos + 7u] >> 4) & 0x0Fu);
-						if (frl > out->maxFrlRateCode) out->maxFrlRateCode = frl;
-					}
+					parse_hf_caps_body(ext + pos + 4u, dbLen - 3u, out, &hfMaxKhz);
 				}
+			} else if (tag == 7u && dbLen >= 2u && ext[pos + 1u] == 0x79u) { // CTA-861-H HF-SCDB
+				out->hasHfScdb = true;
+				parse_hf_caps_body(ext + pos + 2u, dbLen - 1u, out, &hfMaxKhz);
 			}
 			pos += 1u + dbLen;
 		}
@@ -302,7 +411,7 @@ inline uint32_t effective_tmds_ceiling_khz(const HdmiSinkCaps &caps, const ScdcP
 	if (ceiling > kHdmiTmdsSafeCeilingKhz) {
 		ceiling = kHdmiTmdsSafeCeilingKhz;
 	}
-	const bool scdcReady = caps.hasHfVsdb && caps.scdcPresent &&
+	const bool scdcReady = (caps.hasHfVsdb || caps.hasHfScdb) && caps.scdcPresent &&
 	                       scdc.attempted && scdc.readable && scdc.sinkVersion >= 1u;
 	if (ceiling > kHdmi14TmdsCeilingKhz && !scdcReady) {
 		ceiling = kHdmi14TmdsCeilingKhz;
@@ -383,7 +492,7 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 	uint64_t bestScore = 0ULL;
 
 	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
-		if (candCount >= 48u) return;
+		if (candCount >= 64u) return;
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		candCount++;
@@ -415,8 +524,10 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
-			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerCand(vt);
+				return candCount < 64u;
+			});
 		} else if (ext[0] == 0x70u) {
 			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
 			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
@@ -497,7 +608,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 	};
 
 	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
-		if (candCount >= 48u) return;
+		if (candCount >= 64u) return;
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		candCount++;
@@ -526,8 +637,10 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
-			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerCand(vt);
+				return candCount < 64u;
+			});
 		} else if (ext[0] == 0x70u) {
 			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
 			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
@@ -1109,6 +1222,7 @@ inline const char *sec_dp_fail_stage_name(SecondaryDpFailStage st) {
 }
 
 struct SecondaryDpBringupDiag {
+	rdna4cold::Fault fault {};
 	SecondaryDpFailStage stage { SecondaryDpFailStage::None };
 	uint32_t dprefClkHz { 0u };
 	uint32_t domainPgStatus { 0u };
@@ -1125,16 +1239,53 @@ struct SecondaryDpBringupDiag {
 	bool     dpcdStatusValid { false };
 };
 
-// Cold-start a secondary DisplayPort link + OTG + DCCG/DTBCLK_P + DP_DTO + OPP/OPTC + MSA + DIG stream
-// on an unused pipe without touching any primary pipe/DIG/link registers.
-inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
+inline rdna4modeset::Hw guarded_dp_hw(rdna4cold::Guard<rdna4modeset::Hw> &guard) {
+	using Guard = rdna4cold::Guard<rdna4modeset::Hw>;
+	auto hw = guard.link_ops();
+	if (hw.phyControl) hw.phyControl = [](void *ctx, uint32_t action, uint8_t rate, uint8_t lanes, uint8_t swing, uint8_t pre) {
+		auto &state = *static_cast<Guard *>(ctx);
+		return !state.fault.lost && state.source.phyControl(state.source.cookie, action, rate, lanes, swing, pre);
+	};
+	hw.auxIo.cookie = &guard;
+	if (hw.auxIo.read) hw.auxIo.read = [](void *ctx, uint32_t offset) -> uint32_t {
+		auto &state = *static_cast<Guard *>(ctx);
+		if (state.fault.lost) return UINT32_MAX;
+		const auto &aux = state.source.auxIo;
+		const uint32_t value = aux.read(aux.cookie, offset);
+		if (value == UINT32_MAX) state.fault = { 2u, offset, true };
+		return value;
+	};
+	if (hw.auxIo.write) hw.auxIo.write = [](void *ctx, uint32_t offset, uint32_t value) {
+		auto &state = *static_cast<Guard *>(ctx);
+		const auto &aux = state.source.auxIo;
+		return !state.fault.lost && aux.write(aux.cookie, offset, value);
+	};
+	if (hw.auxIo.nowUs) hw.auxIo.nowUs = [](void *ctx) {
+		const auto &aux = static_cast<Guard *>(ctx)->source.auxIo;
+		return aux.nowUs(aux.cookie);
+	};
+	if (hw.auxIo.delayUs) hw.auxIo.delayUs = [](void *ctx, uint32_t us) {
+		auto &state = *static_cast<Guard *>(ctx);
+		const auto &aux = state.source.auxIo;
+		if (!state.fault.lost) aux.delayUs(aux.cookie, us);
+	};
+	hw.auxIo.readSeg = hw.rdSeg;
+	hw.hpoPhyControl = nullptr;
+	return hw;
+}
+
+inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       const rdna4aux::DpcdCaps &dpcd,
                                       const HdmiNegotiatedMode &mode,
                                       uint32_t dprefClkHz = kDefaultDprefClkHz,
                                       uint8_t *trainedRateOut = nullptr,
-                                      SecondaryDpBringupDiag *diagOut = nullptr) {
+                                      SecondaryDpBringupDiag *diagOut = nullptr,
+                                      const rdna4dml::GlobalSync *dmlGlobalSync = nullptr) {
 	using namespace rdna4modeset;
+	rdna4cold::Fault localFault {};
+	rdna4cold::Guard<Hw> guard { source, diagOut ? diagOut->fault : localFault };
+	const auto hw = guarded_dp_hw(guard);
 	if (diagOut) {
 		*diagOut = SecondaryDpBringupDiag {};
 		diagOut->dprefClkHz = dprefClkHz;
@@ -1152,6 +1303,20 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		if (diagOut) diagOut->stage = SecondaryDpFailStage::TimingRegs;
 		return false;
 	}
+	if (dmlGlobalSync && dmlGlobalSync->vstartupLines > 0u) {
+		tr.vStartup = dmlGlobalSync->vstartupLines & 0x3FFu;
+		tr.vUpdate = (dmlGlobalSync->vupdateOffsetPixels & 0xFFFFu) |
+		             ((dmlGlobalSync->vupdateWidthPixels & 0x3FFu) << 16);
+		tr.vReady = dmlGlobalSync->vreadyOffsetPixels & 0x3FFFu;
+		const uint32_t vBlankStart = tr.vBlankSE & 0x7FFFu;
+		const uint32_t fp2 = (dmlGlobalSync->vstartupLines > tr.vBlankEnd + 1u)
+		                         ? (dmlGlobalSync->vstartupLines - (tr.vBlankEnd + 1u))
+		                         : 1u;
+		tr.vtgCtrl = (vBlankStart << 16) | (fp2 & 0x7FFFu);
+		if (dmlGlobalSync->pstateKeepoutStartLines > 0u) {
+			tr.pstateReg = (tr.pstateReg & ~0x7FFFu) | (dmlGlobalSync->pstateKeepoutStartLines & 0x7FFFu);
+		}
+	}
 
 	const uint32_t otg = sec.otg;
 	const uint32_t dig = sec.dig;
@@ -1162,7 +1327,6 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	const uint32_t be = link * kSeg2DigStride;
 	const uint32_t fb = otg * kSeg2FmtStride;
 	const uint32_t oppReg = kSeg2OppPipe0Control + otg * kSeg2OppPipeStride;
-	const uint32_t pgCfgReg = kSeg2Domain0PgConfig + otg * 2u;
 	const uint32_t pgStatReg = kSeg2Domain0PgStatus + otg * 2u;
 	const uint32_t divShift = 1u + otg * 5u;
 	const uint32_t divMask = 0x0fu << divShift;
@@ -1176,10 +1340,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	};
 
 	uint8_t trainedRate = mode.dpLinkRate;
-	bool touchedDigBe = false;
-	bool touchedSymClkLink = false;
-	bool addedSymClkLinkBit = false;
-	bool touchedSymClkFe = false;
+	rdna4cold::DioClocks dio {};
 	bool touchedPhy = false;
 	bool touchedDigFe = false;
 	bool touchedDccg = false;
@@ -1200,18 +1361,21 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		if (!diagOut) return;
 		diagOut->stage = st;
 		diagOut->dprefClkHz = dprefClkHz;
-		diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-		diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
-		diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
-		diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
-		diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
-		diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
-		diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-		diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if (guard.fault.lost) return;
+		if (touchedOtg && touchedDigFe) {
+			diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+			diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+			diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+			diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+			diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+			diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
+			diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+			diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		}
 		if ((st == SecondaryDpFailStage::LinkTrain ||
 		     st == SecondaryDpFailStage::DigFifoResetTimeout ||
 		     st == SecondaryDpFailStage::VidStreamUnblankTimeout) &&
-		    hw.auxIo.read && out.auxValid) {
+		    !guard.fault.lost && hw.auxIo.read && out.auxValid) {
 			uint8_t laneSt[3] {};
 			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u)) {
 				diagOut->dpcdLane01Status = laneSt[0];
@@ -1224,6 +1388,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 
 	auto failCleanup = [&](SecondaryDpFailStage st) -> bool {
 		captureDiag(st);
+		if (guard.fault.lost) return false;
 
 		if (touchedVidStream) {
 			(void)rmw(2u, kSeg2Dp0VidStreamCntl + db, 1u, 0u);
@@ -1279,17 +1444,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 			(void)rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
 			(void)rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
 		}
-		if (touchedDigBe) {
-			(void)rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
-			(void)rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
-			(void)rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
-		}
-		if (touchedSymClkFe) {
-			(void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
-		}
-		if (touchedSymClkLink && addedSymClkLinkBit) {
-			(void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
-		}
+		dio.restore(hw, link, dig);
 		if (touchedPhy) {
 			(void)hw.phyControl(hw.cookie, 2u, trainedRate, mode.dpLanes, 0u, 0u);
 		}
@@ -1307,67 +1462,13 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		}
 	}
 
-	// 1. Verify or ungate pipe power domain DOMAIN<otg>_PG before touching OTG/OPP registers.
-	{
-		const uint32_t pgStat0 = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-		if (pgStat0 == 0xffffffffu) {
-			return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
-		}
-		if (((pgStat0 >> 30) & 3u) != 0u) {
-			const uint32_t ipReq = hw.rdSeg(hw.cookie, 2u, kSeg2DcIpReqCntl);
-			const bool toggledIpReq = (ipReq != 0xffffffffu && (ipReq & 1u) == 0u);
-			if (toggledIpReq) {
-				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
-			}
-			const uint32_t pgCfg = hw.rdSeg(hw.cookie, 2u, pgCfgReg);
-			bool domainOn = false;
-			if (pgCfg != 0xffffffffu && hw.wrSeg(hw.cookie, 2u, pgCfgReg, (pgCfg & ~(1u << 8)) | 1u)) {
-				uint32_t elapsed = 0u;
-				for (;;) {
-					const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-					if (st != 0xffffffffu && ((st >> 30) & 3u) == 0u) {
-						domainOn = true;
-						break;
-					}
-					if (elapsed >= 10000u) break;
-					const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
-					hw.delayUs(hw.cookie, step);
-					elapsed += step;
-				}
-			}
-			if (toggledIpReq) {
-				(void)rmw(2u, kSeg2DcIpReqCntl, 1u, 0u);
-			}
-			if (!domainOn) {
-				return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
-			}
-		}
+	uint32_t pgStatus = 0u;
+	if (!rdna4cold::power_plane(hw, otg, pgStatus)) {
+		if (diagOut) diagOut->domainPgStatus = pgStatus;
+		return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
 	}
-
-	// 2. Cold-start DIG BE clock/enable, SYMCLK, DIG_BE_CNTL (HPD + DP mode + FE route),
-	//    and DMUB DIG1_ENCODER_CONTROL BEFORE DP link training.
-	{
-		bool ok = true;
-		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
-		touchedDigBe = true;
-
-		const uint32_t symLinkBefore = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
-		if (symLinkBefore == 0xffffffffu) {
-			return failCleanup(SecondaryDpFailStage::DigBeInit);
-		}
-		addedSymClkLinkBit = (symLinkBefore & 1u) == 0u;
-		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, symLinkBefore | 1u);
-		touchedSymClkLink = true;
-
-		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
-		touchedSymClkFe = true;
-
-		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
-		if (!ok) {
-			return failCleanup(SecondaryDpFailStage::DigBeInit);
-		}
-	}
+	if (!dio.enable(hw, link, dig, sec.hpd, rdna4dpms::kDigModeDp))
+		return failCleanup(SecondaryDpFailStage::DigBeInit);
 
 	if (hw.dmubSubmit) {
 		rdna4dpms::DmubCmd encCmd {};
@@ -1385,7 +1486,8 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	}
 
 	// 3. Train secondary DP 1.4 8b/10b link with automatic rate downgrade fallback.
-	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, 8u);
+	const uint8_t wireBpc = (mode.bpc == 10u || mode.bpc == 12u) ? mode.bpc : 8u;
+	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, wireBpc);
 	touchedPhy = true;
 	if (!trainDpLinkWithFallback(hw, out, dpcd, mode.dpLinkRate, mode.dpLanes,
 	                             /*enableFec=*/false, reqKbps, 1003ULL, 1000ULL, &trainedRate)) {
@@ -1403,18 +1505,16 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		                                      mode.pixelClockKhz,
 		                                      /*bitPerColor=*/0u,
 		                                      /*dpLinkRate270Mhz=*/trainedRate);
-		(void)hw.dmubSubmit(hw.cookie, encCmd.dw);
+		if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) return failCleanup(SecondaryDpFailStage::DmubEncoderSetup);
 	}
 
 	// 4. Re-assert DIG BE/SYMCLK routing (in case PHY disable/enable inside link training
 	//    reset BE/SYMCLK fields), then bind DIG FE clocks, enable, stream mapper, and FE->OTG.
 	{
 		bool ok = true;
-		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
-		ok &= rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u);
-		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		if (!dio.enable_symclk(hw, link, dig) ||
+		    !dio.bind(hw, link, dig, sec.hpd, rdna4dpms::kDigModeDp))
+			return failCleanup(SecondaryDpFailStage::DigFeBind);
 		ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);
 		ok &= rmw(2u, kSeg2Dig0FeEnCntl + db, 0u, 1u);
 		ok &= rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, link & 0x7u);
@@ -1528,7 +1628,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		touchedOpp = true;
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
 		touchedVtg = true;
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(8u));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(wireBpc));
 		ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
 		touchedOtg = true;
 		if (!ok) {
@@ -1553,7 +1653,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		}
 	}
 
-	// 7. Program DP MSA timing, 8 bpc RGB pixel format, and DP_VID_M/N.
+	// 7. Program DP MSA timing, wireBpc RGB pixel format, and DP_VID_M/N.
 	const uint32_t pixPerCycle = (mode.timing.pixelClockHz > 4ULL * dprefClkHz) ? 3u
 	                           : (mode.timing.pixelClockHz > 2ULL * dprefClkHz) ? 2u
 	                           : (mode.timing.pixelClockHz > dprefClkHz)        ? 1u
@@ -1577,8 +1677,8 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, 8u, false));
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, 8u));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, wireBpc, false));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, wireBpc));
 		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 1u << 8, 0u);
 		ok &= rmw(2u, kSeg2Dp0VidN + db, 0xffffffu, 0x8000u);
 		ok &= rmw(2u, kSeg2Dp0VidM + db, 0xffffffu, mVid & 0xffffffu);
@@ -1650,9 +1750,9 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
 		if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) {
 			captureDiag(SecondaryDpFailStage::None);
-			return true;
+			return !guard.fault.lost;
 		}
-		if (unblankElapsed >= 50000u) break;
+		if (guard.fault.lost || unblankElapsed >= 50000u) break;
 		const uint32_t step = (unblankElapsed < 1000u) ? 100u : 1000u;
 		hw.delayUs(hw.cookie, step);
 		unblankElapsed += step;
@@ -1662,12 +1762,15 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 
 // Cleanly roll back secondary link PHY/DIG/SYMCLK/DCCG/DTO/OPTC/OPP/VTG/OTG state
 // after Step 2 (CRB) or Step 3 (plane/nub) failure or unplug, never touching primaryOtg.
-inline bool disable_secondary_link_hw(const rdna4modeset::Hw &hw,
+inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       uint32_t primaryOtg,
                                       uint8_t dpRateCode = 0x06u,
                                       uint8_t dpLanes = 4u) {
 	using namespace rdna4modeset;
+	rdna4cold::Fault fault {};
+	rdna4cold::Guard<Hw> guard { source, fault };
+	const auto hw = guarded_dp_hw(guard);
 	if (!hw.rdSeg || !hw.wrSeg || !route_valid(sec) || sec.otg == primaryOtg) {
 		return false;
 	}
@@ -1729,14 +1832,13 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &hw,
 	rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
 	rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
 	rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
-	if (sec.isDp) {
-		rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
-	}
 	if (hw.phyControl) {
 		const uint8_t lanes = (dpLanes >= 1u && dpLanes <= 4u) ? dpLanes : 4u;
 		(void)hw.phyControl(hw.cookie, 2u, sec.isDp ? dpRateCode : 0u, lanes, 0u, 0u);
 	}
-	return true;
+	rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+	rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
+	return !fault.lost;
 }
 
 enum class SecondaryDpLinkCheck : uint8_t {
@@ -2054,13 +2156,85 @@ inline bool disable_secondary_otg(const rdna4det::Hw &hw,
 	}
 }
 
-// ---- Live primary display timing normalization for multi-head planning ----
+// ---- Live primary display timing decoding & normalization for multi-head planning ----
+struct DecodedPrimaryOtgTiming {
+	uint32_t hActive { 0u };
+	uint32_t vActive { 0u };
+	uint32_t hTotal  { 0u };
+	uint32_t vTotal  { 0u };
+	uint32_t hFront  { 0u };
+	uint32_t hSync   { 0u };
+	uint32_t vFront  { 0u };
+	uint32_t vSync   { 0u };
+};
+
+// Decode raw DCN 4.01 OTG timing registers (H/V total, blank start/end, sync A),
+// supporting both standard (blank_start > blank_end) and wrapped blanking intervals
+// as well as non-zero H_SYNC_A_START / V_SYNC_A_START offsets.
+inline DecodedPrimaryOtgTiming decode_primary_otg_timing(uint32_t hTotalReg,
+                                                         uint32_t hBlankSeReg,
+                                                         uint32_t hSyncAReg,
+                                                         uint32_t vTotalReg,
+                                                         uint32_t vBlankSeReg,
+                                                         uint32_t vSyncAReg) {
+	DecodedPrimaryOtgTiming out {};
+	constexpr uint32_t kMask15 = 0x7FFFu;
+
+	out.hTotal = (hTotalReg & kMask15) + 1u;
+	out.vTotal = (vTotalReg & kMask15) + 1u;
+
+	const uint32_t hbStart = hBlankSeReg & kMask15;
+	const uint32_t hbEnd   = (hBlankSeReg >> 16) & kMask15;
+	const uint32_t hsStart = hSyncAReg & kMask15;
+	const uint32_t hsEnd   = (hSyncAReg >> 16) & kMask15;
+	out.hSync = (hsEnd > hsStart) ? (hsEnd - hsStart) : hsEnd;
+	if (hbStart > hbEnd && hbStart <= out.hTotal) {
+		out.hActive = hbStart - hbEnd;
+		out.hFront  = (out.hTotal > hbStart) ? (out.hTotal - hbStart) : 0u;
+	} else if (hbEnd > hbStart && hbEnd < out.hTotal) {
+		const uint32_t hBlank = hbEnd - hbStart;
+		out.hActive = (out.hTotal > hBlank) ? (out.hTotal - hBlank) : 0u;
+		out.hFront  = (hsStart > hbStart && hsStart < hbEnd) ? (hsStart - hbStart) : 0u;
+	}
+
+	const uint32_t vbStart = vBlankSeReg & kMask15;
+	const uint32_t vbEnd   = (vBlankSeReg >> 16) & kMask15;
+	const uint32_t vsStart = vSyncAReg & kMask15;
+	const uint32_t vsEnd   = (vSyncAReg >> 16) & kMask15;
+	out.vSync = (vsEnd > vsStart) ? (vsEnd - vsStart) : vsEnd;
+	if (vbStart > vbEnd && vbStart <= out.vTotal) {
+		out.vActive = vbStart - vbEnd;
+		out.vFront  = (out.vTotal > vbStart) ? (out.vTotal - vbStart) : 0u;
+	} else if (vbEnd > vbStart && vbEnd < out.vTotal) {
+		const uint32_t vBlank = vbEnd - vbStart;
+		out.vActive = (out.vTotal > vBlank) ? (out.vTotal - vBlank) : 0u;
+		out.vFront  = (vsStart > vbStart && vsStart < vbEnd) ? (vsStart - vbStart) : 0u;
+	}
+	return out;
+}
+
+inline bool primary_pixel_clock_plausible_hz(uint64_t pixelClockHz,
+                                             uint32_t hTotal,
+                                             uint32_t vTotal) {
+	if (pixelClockHz < 25000000ULL || pixelClockHz > 2500000000ULL ||
+	    hTotal == 0u || vTotal == 0u) {
+		return false;
+	}
+	const uint64_t framePixels = static_cast<uint64_t>(hTotal) * static_cast<uint64_t>(vTotal);
+	return pixelClockHz >= framePixels * 20ULL && pixelClockHz <= framePixels * 540ULL;
+}
+
 struct PrimaryLiveTiming {
 	bool     isDp          { true };
 	uint32_t width         { 1920u };
 	uint32_t height        { 1080u };
 	uint32_t hTotal        { 2200u };
 	uint32_t vTotal        { 1125u };
+	uint32_t hFront        { 88u };
+	uint32_t hSync         { 44u };
+	uint32_t vFront        { 4u };
+	uint32_t vSync         { 5u };
+	uint32_t pitchPixels   { 1920u };
 	uint32_t pixelClockKhz { 148500u };
 	uint8_t  bpc           { 8u };
 	bool     fromHardware  { false };
@@ -2069,22 +2243,36 @@ struct PrimaryLiveTiming {
 inline PrimaryLiveTiming normalize_primary_live_timing(bool isDp,
                                                        uint32_t hActive, uint32_t vActive,
                                                        uint32_t hTotal, uint32_t vTotal,
-                                                       uint64_t pixelClockHz, uint8_t bpc) {
+                                                       uint64_t pixelClockHz, uint8_t bpc,
+                                                       uint32_t hFront = 0u, uint32_t hSync = 0u,
+                                                       uint32_t vFront = 0u, uint32_t vSync = 0u,
+                                                       uint32_t pitchPixels = 0u) {
 	PrimaryLiveTiming out {};
 	out.isDp = isDp;
 	out.bpc  = (bpc == 10u || bpc == 12u) ? bpc : 8u;
 
-	if (hActive >= 640u && vActive >= 480u && hTotal > hActive && vTotal > vActive) {
+	if (hActive >= 640u && vActive >= 480u && hTotal > hActive && vTotal > vActive &&
+	    hTotal <= 32767u && vTotal <= 32767u) {
 		out.width  = hActive;
 		out.height = vActive;
 		out.hTotal = hTotal;
 		out.vTotal = vTotal;
-		if (pixelClockHz >= 25000000ULL) {
+		out.hFront = hFront;
+		out.hSync  = hSync;
+		out.vFront = vFront;
+		out.vSync  = vSync;
+		out.pitchPixels = (pitchPixels >= hActive && pitchPixels <= 32768u)
+		                      ? pitchPixels
+		                      : ((hActive + 63u) & ~63u);
+		if (primary_pixel_clock_plausible_hz(pixelClockHz, hTotal, vTotal)) {
 			out.pixelClockKhz = static_cast<uint32_t>((pixelClockHz + 500ULL) / 1000ULL);
 		} else {
-			// Estimate 60 Hz pixel clock if DTO/raster clock readback was unavailable.
+			// Estimate 60 Hz pixel clock if DTO/raster clock readback was absent or scaled.
 			const uint64_t estHz = static_cast<uint64_t>(hTotal) * static_cast<uint64_t>(vTotal) * 60ULL;
-			out.pixelClockKhz = static_cast<uint32_t>((estHz + 500ULL) / 1000ULL);
+			uint64_t estKhz = (estHz + 500ULL) / 1000ULL;
+			if (estKhz < 25000ULL) estKhz = 25000ULL;
+			if (estKhz > 2500000ULL) estKhz = 2500000ULL;
+			out.pixelClockKhz = static_cast<uint32_t>(estKhz);
 		}
 		out.fromHardware = true;
 		return out;
@@ -2401,5 +2589,45 @@ struct DualDisplayStateMachine {
 		return HpdAction::None;
 	}
 };
+
+	// Pure VRR-vs-secondary coordination policy:
+	// Disarm active primary VRR before shrinking DET or bringing up a secondary display head
+	// so CRB/DET updates never race extended VRR vtotal; re-evaluate VRR policy only after
+	// all secondary displays have disconnected.
+	inline bool should_disarm_primary_vrr_for_secondary(bool vrrActive) {
+		return vrrActive;
+	}
+
+	inline bool should_rearm_primary_vrr_after_secondary(bool secondaryActive,
+	                                                     bool vrrActive,
+	                                                     bool vrrCapsSupported,
+	                                                     bool vrrShouldArm) {
+		return !secondaryActive && !vrrActive && vrrCapsSupported && vrrShouldArm;
+	}
+
+	// Tri-state HPD sense classification so unreadable / quiesced DCN reads
+	// (UINT32_MAX) are never mistaken for an unplugged cable (0x0).
+	enum class HpdSenseSample : uint8_t {
+		Disconnected = 0u,
+		Connected    = 1u,
+		Unavailable  = 2u,
+	};
+
+	inline HpdSenseSample classify_hpd_sense(uint32_t raw) {
+		if (raw == 0xFFFFFFFFu) return HpdSenseSample::Unavailable;
+		return rdna4hpd::hpd_sense_connected(raw) ? HpdSenseSample::Connected
+		                                          : HpdSenseSample::Disconnected;
+	}
+
+	// Unplug confirmation debounce window (1.5 s HPD low settle before teardown).
+	static constexpr uint32_t kUnplugSettleMs     = 1500u;
+	static constexpr uint32_t kUnplugSettlePollMs = 100u;
+
+	// Compute persistent secondary slot count from non-primary AtomBIOS routes.
+	inline uint32_t persistent_secondary_slot_count(uint32_t nonPrimaryRouteCount,
+	                                                uint32_t maxSlots = 4u) {
+		if (nonPrimaryRouteCount == 0u || maxSlots == 0u) return 0u;
+		return (nonPrimaryRouteCount > maxSlots) ? maxSlots : nonPrimaryRouteCount;
+	}
 
 } // namespace rdna4hdmiauto

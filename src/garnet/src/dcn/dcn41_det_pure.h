@@ -6,6 +6,11 @@
 
 namespace rdna4det {
 
+// DMU Segment 1 (BASE_IDX 1, default 0x00c0) relative dword offsets for DPPCLK root control.
+constexpr uint32_t kSeg1DppClk0DtoParam = 0x0099u; // DPPCLK0..3_DTO_PARAM (stride 1)
+constexpr uint32_t kSeg1DppClkCtrl      = 0x00a8u; // DPPCLK_CTRL (bit 3*pipe = DPPCLK<pipe>_EN)
+constexpr uint32_t kDppClkDtoUnit       = 0x00ff00ffu;
+
 // DMU Segment 2 (BASE_IDX 2, default 0x34c0) relative dword offsets.
 // All DCHUBBUB/HUBP/HUBPREQ offsets (abs 0x397a..0x39e5, 0x3ae1..0x3ae4) fall inside dcn41_allow_ranges.h [0x392f..0x3de1].
 constexpr uint32_t kSeg2CompbufCtrl     = 0x04bau; // DCHUBBUB_COMPBUF_CTRL (abs 0x397a)
@@ -31,10 +36,22 @@ constexpr uint32_t kSeg2ArbMallCntl     = 0x0525u; // DCHUBBUB_ARB_MALL_CNTL (ab
 constexpr uint32_t kSeg2CtrlStatus      = 0x053au; // DCHUBBUB_CTRL_STATUS (abs 0x39fa)
 constexpr uint32_t kSeg2TimeoutDetect2  = 0x0541u; // DCHUBBUB_TIMEOUT_DETECTION_CTRL2 (abs 0x3a01)
 
+constexpr uint32_t kSeg2Domain0PgStatus  = 0x0081u; // DOMAIN0_PG_STATUS (abs 0x3541, stride 2)
+constexpr uint32_t kSeg2DomainPgStride   = 0x0002u;
+constexpr uint32_t kDomainPgPwrStatusMask = 0xC0000000u; // DOMAIN_PGFSM_PWR_STATUS[31:30]: 0=on
+
+constexpr uint32_t kSeg2Hubp0Cntl        = 0x05f4u; // HUBP0_DCHUBP_CNTL
+constexpr uint32_t kSeg2Hubp0ClkCntl     = 0x05f5u; // HUBP0_HUBP_CLK_CNTL
 constexpr uint32_t kSeg2HubpReq0TtuQosWm = 0x0621u; // HUBPREQ0_DCN_TTU_QOS_WM
 constexpr uint32_t kSeg2HubpReq0Ttu0     = 0x0623u; // HUBPREQ0_DCN_SURF0_TTU_CNTL0
 constexpr uint32_t kSeg2HubpReq0Ttu1     = 0x0624u; // HUBPREQ0_DCN_SURF0_TTU_CNTL1
 constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBPREQ instance stride
+constexpr uint32_t kHubpBlankEnBit       = 0x00000001u;
+constexpr uint32_t kHubpNoOutstandingBit = 0x00000002u; // HUBP_NO_OUTSTANDING_REQ (bit 1)
+constexpr uint32_t kHubpUnderflowShift   = 28u;
+constexpr uint32_t kHubpUnderflowMask    = 0x70000000u; // HUBP_UNDERFLOW_STATUS/STICKY [30:28]
+constexpr uint32_t kHubpUnderflowClear   = 0x80000000u; // bit 31 HUBP_UNDERFLOW_CLEAR (pulse 1->0)
+constexpr uint32_t kHubpClkEnableMask    = 0x00011111u; // All HUBP/HUBPREQ/HUBPRET clock gates
 
 constexpr uint32_t kSeg2Optc0Global     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a)
 constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu; // ODM0_OPTC_DATA_SOURCE_SELECT (abs 0x4f8b)
@@ -242,6 +259,93 @@ inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = 
 	return expand_single_pipe_det(hw, 0u, targetSegs);
 }
 
+// Zero a blanked & drained pipe's DET segments while its OTG is still ticking so DCHUBBUB
+// latches DET<pipe>_SIZE_CURRENT -> 0 on VUPDATE before the secondary OTG is shut down.
+// On DCN 4.01, DPPCLK<pipe> is the root clock feeding HUBP<pipe>; when rdSeg1/wrSeg1 are
+// supplied, temporarily restore DPPCLK<pipe>_DTO_PARAM + DPPCLK_CTRL bit 3*pipe ahead of
+// HUBP_CLK_CNTL and restore both symmetrically on exit.
+// Fails closed if HUBP is not both blanked and drained (NO_OUTSTANDING_REQ == 1).
+inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
+                                    uint32_t pollUs = kDetPollBudgetUs * 2u) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pipe >= kNumPipes) return kIoError;
+	const uint32_t reg = kSeg2Det0Ctrl + pipe;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == 0xffffffffu) return kIoError;
+	if ((cur & kDetSizeMask) == 0u && ((cur & kDetCurMask) >> kDetCurShift) == 0u) {
+		return kOk;
+	}
+
+	const uint32_t hb = pipe * kSeg2HubpStride;
+	const uint32_t hubpCntl = hw.rdSeg2(hw.cookie, kSeg2Hubp0Cntl + hb);
+	if (hubpCntl == 0xffffffffu) return kIoError;
+	if ((hubpCntl & kHubpBlankEnBit) == 0u || (hubpCntl & kHubpNoOutstandingBit) == 0u) {
+		return kSkippedMultiPipe;
+	}
+
+	bool tempDppClocked = false;
+	uint32_t dppCtrlBefore = 0u;
+	uint32_t dppDtoBefore = 0u;
+	if (hw.rdSeg1 && hw.wrSeg1) {
+		dppCtrlBefore = hw.rdSeg1(hw.cookie, kSeg1DppClkCtrl);
+		dppDtoBefore = hw.rdSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe);
+		if (dppCtrlBefore == 0xffffffffu || dppDtoBefore == 0xffffffffu) return kIoError;
+		const uint32_t dppEnBit = 1u << (3u * pipe);
+		const bool needDto = (dppDtoBefore & 0xFFFFu) == 0u;
+		const bool needEn = (dppCtrlBefore & dppEnBit) == 0u;
+		if (needDto || needEn) {
+			if (needDto && !hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, kDppClkDtoUnit)) {
+				return kIoError;
+			}
+			if (needEn && !hw.wrSeg1(hw.cookie, kSeg1DppClkCtrl, dppCtrlBefore | dppEnBit)) {
+				if (needDto) (void)hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, dppDtoBefore);
+				return kIoError;
+			}
+			tempDppClocked = true;
+			if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+		}
+	}
+
+	auto restoreDppClk = [&]() {
+		if (tempDppClocked) {
+			(void)hw.wrSeg1(hw.cookie, kSeg1DppClkCtrl, dppCtrlBefore);
+			(void)hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, dppDtoBefore);
+		}
+	};
+
+	const uint32_t clkReg = kSeg2Hubp0ClkCntl + hb;
+	const uint32_t clkBefore = hw.rdSeg2(hw.cookie, clkReg);
+	if (clkBefore == 0xffffffffu) {
+		restoreDppClk();
+		return kIoError;
+	}
+	const bool tempClocked = (clkBefore & kHubpClkEnableMask) != kHubpClkEnableMask;
+	if (tempClocked) {
+		if (!hw.wrSeg2(hw.cookie, clkReg, clkBefore | kHubpClkEnableMask)) {
+			restoreDppClk();
+			return kIoError;
+		}
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+
+	Status status = kOk;
+	if (!hw.wrSeg2(hw.cookie, reg, cur & ~kDetSizeMask)) {
+		status = kIoError;
+	} else if (!wait_crb_current(hw, reg, 0u, pollUs)) {
+		status = kPollTimeout;
+	} else {
+		const uint32_t compAfter = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
+		if (compAfter == 0xffffffffu || (compAfter & kCompbufCfgErrMask) != 0u) {
+			status = kIoError;
+		}
+	}
+
+	if (tempClocked) {
+		(void)hw.wrSeg2(hw.cookie, clkReg, clkBefore);
+	}
+	restoreDppClk();
+	return status;
+}
+
 // Safely zero a single inactive pipe's DET segments (for example, rolling back after a failed
 // secondary bringup) after confirming no active OTG or 2:1 ODM combine partner maps that pipe.
 inline Status zero_inactive_pipe_det(const Hw &hw, uint32_t pipe,
@@ -380,7 +484,8 @@ inline bool can_coexist_with_secondary(const Hw &hw,
 // COMPBUF_RESERVED_SPACE is set at CRB initialization from the pixel chunk size, not here.
 inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
                                      uint32_t pollUs = kDetPollBudgetUs,
-                                     DetDiag *diag = nullptr) {
+                                     DetDiag *diag = nullptr,
+                                     uint32_t deferredCurMask = 0u) {
 	if (diag) *diag = DetDiag {};
 	if (!hw.rdSeg2 || !hw.wrSeg2 || plan.status != kOk) return kIoError;
 	if (plan.compbufSegs > kHardwareCrbBudgetSegs) return kSkippedBudget;
@@ -464,7 +569,8 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 
 	auto det_value_ok = [&](uint32_t block, uint32_t value, uint32_t target) -> bool {
 		const bool comp = (block == kNumPipes);
-		if (comp || pipeActive[block]) {
+		const bool deferCur = !comp && ((deferredCurMask & (1u << block)) != 0u);
+		if (comp || (pipeActive[block] && !deferCur)) {
 			return (value & (kDetSizeMask | kDetCurMask)) == (target | (target << kDetCurShift));
 		}
 		const uint32_t cur = (value & kDetCurMask) >> kDetCurShift;
@@ -719,6 +825,61 @@ inline bool clear_optc0_underflow_before_unpin(const Hw &hw) {
 
 inline bool probe_optc0_underflow(const Hw &hw, uint32_t dwellUs, uint32_t *outReg = nullptr) {
 	return probe_optc_underflow(hw, 0u, dwellUs, outReg);
+}
+
+struct HubpUnderflowSnapshot {
+	uint8_t activeMask    { 0u }; // bit i = 1 iff DOMAIN{i} powered on AND OTG{i} active
+	uint8_t underflowMask { 0u }; // bit i = 1 iff active pipe i has HUBP_CNTL[30:28] != 0
+	uint8_t clearedMask   { 0u }; // bit i = 1 iff bit-31 clear pulse succeeded on pipe i
+	uint8_t flags[kNumPipes] { 0u, 0u, 0u, 0u }; // raw 3-bit [30:28] underflow flags per pipe
+};
+
+inline uint64_t pack_hubp_underflow_word(const HubpUnderflowSnapshot &s) {
+	return static_cast<uint64_t>(s.activeMask & 0xFu) |
+	       (static_cast<uint64_t>(s.underflowMask & 0xFu) << 4) |
+	       (static_cast<uint64_t>(s.clearedMask & 0xFu) << 8) |
+	       (static_cast<uint64_t>(s.flags[0] & 0x7u) << 16) |
+	       (static_cast<uint64_t>(s.flags[1] & 0x7u) << 20) |
+	       (static_cast<uint64_t>(s.flags[2] & 0x7u) << 24) |
+	       (static_cast<uint64_t>(s.flags[3] & 0x7u) << 28);
+}
+
+// Read sticky HUBP0..3 underflow status bits [30:28] only for pipes whose power domain
+// (DOMAIN{i}_PG_STATUS[31:30] == 0) AND OTG master enable are both live. Never touches
+// MMIO of a power-gated or inactive pipe. When clear==true, pulses bit 31 (1 -> 0).
+inline HubpUnderflowSnapshot read_active_hubp_underflows(const Hw &hw, bool clear = false) {
+	HubpUnderflowSnapshot out {};
+	if (!hw.rdSeg2) return out;
+	for (uint32_t pipe = 0u; pipe < kNumPipes; ++pipe) {
+		const uint32_t pgStat = hw.rdSeg2(hw.cookie, kSeg2Domain0PgStatus + pipe * kSeg2DomainPgStride);
+		if (pgStat == UINT32_MAX || (pgStat & kDomainPgPwrStatusMask) != 0u) {
+			continue;
+		}
+		const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + pipe * kSeg2OtgStride);
+		if (otgCtrl == UINT32_MAX || (otgCtrl & kOtgActiveMask) == 0u) {
+			continue;
+		}
+		out.activeMask |= static_cast<uint8_t>(1u << pipe);
+
+		const uint32_t hubpReg = kSeg2Hubp0Cntl + pipe * kSeg2HubpStride;
+		const uint32_t cntl = hw.rdSeg2(hw.cookie, hubpReg);
+		if (cntl == UINT32_MAX) {
+			continue;
+		}
+		const uint8_t uflags = static_cast<uint8_t>((cntl & kHubpUnderflowMask) >> kHubpUnderflowShift);
+		out.flags[pipe] = uflags;
+		if (uflags != 0u) {
+			out.underflowMask |= static_cast<uint8_t>(1u << pipe);
+		}
+		if (clear && hw.wrSeg2 && (uflags != 0u || (cntl & kHubpUnderflowClear) != 0u)) {
+			const uint32_t base = cntl & ~(kHubpUnderflowMask | kHubpUnderflowClear);
+			if (hw.wrSeg2(hw.cookie, hubpReg, base | kHubpUnderflowClear) &&
+			    hw.wrSeg2(hw.cookie, hubpReg, base)) {
+				out.clearedMask |= static_cast<uint8_t>(1u << pipe);
+			}
+		}
+	}
+	return out;
 }
 
 }  // namespace rdna4det

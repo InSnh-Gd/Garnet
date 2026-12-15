@@ -9,7 +9,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "garnet_crc.h"
+static size_t crc_bytes;
+static uint32_t counted_crc32(uint32_t previous, const void *data, size_t length) {
+    crc_bytes += length;
+    return rdna4crc32(previous, data, length);
+}
+#define rdna4crc32 counted_crc32
 #include "garnet_binary_archive.h"
+#undef rdna4crc32
 
 static int fails, checks;
 #define CHECK(name, cond, ...) do { \
@@ -293,6 +301,14 @@ static void test_corruption_and_rejection(const char *tmp_dir) {
     uint8_t *orig = NULL; size_t olen = 0;
     CHECK("setup serialize", rdna4ba_serialize(&a, &orig, &olen) == RDNA4BA_OK, "len=%zu", olen);
 
+    rdna4ba_archive_t loaded = {0};
+    crc_bytes = 0;
+    rdna4ba_status_t status = rdna4ba_deserialize(orig, olen, &fp, &loaded);
+    size_t expected_bytes = olen - sizeof(uint32_t) + sizeof arch_vk + 2 * sizeof spv;
+    CHECK("one whole-archive plus one component checksum pass", status == RDNA4BA_OK && crc_bytes == expected_bytes,
+          "hashed=%zu expected=%zu", crc_bytes, expected_bytes);
+    rdna4ba_destroy(&loaded);
+
     rdna4ba_archive_t out;
     memset(&out, 0, sizeof out);
 
@@ -402,6 +418,9 @@ static void test_corruption_and_rejection(const char *tmp_dir) {
     memcpy(e1 + 16, k1, 32);
     recompute_archive_crc(mut, olen);
     CHECK("reject duplicate wire key", rdna4ba_deserialize(mut, olen, &fp, &out) == RDNA4BA_ERR_DUPLICATE, "dup key");
+    mut[olen - 1] ^= 1u;
+    recompute_archive_crc(mut, olen);
+    CHECK("corrupt duplicate reports entry CRC first", rdna4ba_deserialize(mut, olen, &fp, &out) == RDNA4BA_ERR_ENTRY_CRC, "entry CRC");
 
     // 10. File I/O negative cases (missing file, directory, invalid args)
     int io_err = 0;

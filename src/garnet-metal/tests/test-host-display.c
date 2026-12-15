@@ -1,13 +1,12 @@
 /*
  * test-host-display.c - C11 behavioral tests for pitch alignment,
- * texture transfer bounds, display commit tracking, CRC32 row-sampled diff,
+ * texture transfer bounds, CRC32 row-sampled diff,
  * and plane geometry overflow/bounds checks.
  */
 #include "core/gm_surface_display.h"
 #include "core/gm_texture_format.h"
 #include "garnet_pitch.h"
 #include "garnet_texture_transfer.h"
-#include "garnet_display_commits.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -27,18 +26,7 @@ int main(void) {
     assert(rdna4_texture_transfer_layout(16u, 8u, 1u, 4u, 32u, 0u, &tt) == 0); /* row_stride < row */
     assert(rdna4_texture_transfer_layout(SIZE_MAX, 2u, 1u, 4u, 128u, 0u, &tt) == 0);
 
-    /* 3. Display commit list ordering (garnet_display_commits.h). */
-    rdna4_display_commit *head = NULL;
-    rdna4_display_commit c1 = { 0 }, c2 = { 0 };
-    rdna4dc_commit_add(&head, &c1, 42u, 10u);
-    rdna4dc_commit_add(&head, &c2, 42u, 20u);
-    assert(rdna4dc_commit_newer(head, 42u, 10u) == 1);
-    assert(rdna4dc_commit_newer(head, 42u, 20u) == 0);
-    rdna4dc_commit_remove(&head, &c2);
-    assert(rdna4dc_commit_newer(head, 42u, 10u) == 0);
-    rdna4dc_commit_remove(&head, &c1);
-
-    /* 4. IEEE 802.3 CRC32 standard test vector ("123456789" -> 0xCBF43926) & row diff. */
+    /* 3. IEEE 802.3 CRC32 standard test vector ("123456789" -> 0xCBF43926) & row diff. */
     assert(gm_crc32("123456789", 9u) == 0xCBF43926u);
     uint8_t fb[16 * 16 * 4];
     memset(fb, 0x33, sizeof(fb));

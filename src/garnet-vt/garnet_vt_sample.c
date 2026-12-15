@@ -1,4 +1,5 @@
 #include "garnet_vt_sample.h"
+#include "garnet_vt_gate.h"
 #include "garnet_vt_nal.h"
 
 #include <stdlib.h>
@@ -97,10 +98,9 @@ VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *
     return garnet_vt_h264_decode_session(device, parameters, session);
 }
 
-VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
-                                              struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session) {
-    *session = (struct garnet_vt_session){0};
-    if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
+VkResult garnet_vt_parse_h265_format_parameters(CMVideoFormatDescriptionRef format,
+                                                struct garnet_vt_h265_parameters *parameters) {
+    if (!format || !parameters || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
         CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_HEVC)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ProtectedContentOriginalFormat))
@@ -139,9 +139,15 @@ VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *
         }
     }
     if (!vpsCount || !spsCount || !ppsCount) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const VkResult result = garnet_vt_h265_parameters_init_many(parameters, vpsNals, vpsSizes, vpsCount,
-                                                                spsNals, spsSizes, spsCount,
-                                                                ppsNals, ppsSizes, ppsCount);
+    return garnet_vt_h265_parameters_init_many(parameters, vpsNals, vpsSizes, vpsCount,
+                                               spsNals, spsSizes, spsCount,
+                                               ppsNals, ppsSizes, ppsCount);
+}
+
+VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
+                                              struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session) {
+    *session = (struct garnet_vt_session){0};
+    const VkResult result = garnet_vt_parse_h265_format_parameters(format, parameters);
     return result == VK_SUCCESS ? garnet_vt_h265_decode_session(device, parameters, session) : result;
 }
 
@@ -180,6 +186,44 @@ size_t garnet_vt_sample_length(CMSampleBufferRef sample) {
     size_t bytes = CMSampleBufferGetSampleSize(sample, 0);
     if (!bytes || bytes > available) bytes = available;
     return bytes;
+}
+
+size_t garnet_vt_sample_bitstream_bytes(CMSampleBufferRef sample, VkDeviceSize alignment) {
+    const size_t bytes = garnet_vt_sample_length(sample);
+    if (!bytes) return 0;
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+    int lengthBytes = 4;
+    if (format) {
+        const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+        if (codec == kCMVideoCodecType_H264) {
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes))
+                lengthBytes = 0;
+        } else if (codec == kCMVideoCodecType_HEVC) {
+            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes))
+                lengthBytes = 0;
+        }
+    }
+    return garnet_vt_h26x_max_packed_bytes(bytes, lengthBytes > 0 ? (uint32_t)lengthBytes : 0u, alignment);
+}
+
+bool garnet_vt_h26x_sample_mutates_dpb(CMSampleBufferRef sample) {
+    CMFormatDescriptionRef format = NULL;
+    CMBlockBufferRef data = NULL;
+    size_t sampleBytes = 0;
+    if (clear_video_sample(sample, &format, &data, &sampleBytes) != VK_SUCCESS)
+        return true;
+    const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+    int lengthBytes = 0;
+    OSStatus status;
+    if (codec == kCMVideoCodecType_H264) {
+        status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes);
+    } else if (codec == kCMVideoCodecType_HEVC) {
+        status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes);
+    } else {
+        return true;
+    }
+    if (status || lengthBytes <= 0) return true;
+    return garnet_vt_nal_sample_mutates_dpb(codec, (uint32_t)lengthBytes, read_sample_block, data, sampleBytes);
 }
 
 VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream, size_t capacity,
@@ -351,7 +395,8 @@ VkResult garnet_vt_create_av1_encode_format(const struct garnet_video_device *de
 }
 
 VkResult garnet_vt_create_encoded_sample(CMVideoFormatDescriptionRef format, const uint8_t *bitstream, size_t bytes,
-                                         const CMSampleTimingInfo *timing, bool sync, CMSampleBufferRef *sample) {
+                                         const CMSampleTimingInfo *timing, bool sync, bool isReference,
+                                         bool earlierDisplayAllowed, CMSampleBufferRef *sample) {
     *sample = NULL;
     if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video || !bitstream || !bytes ||
         bytes > UINT32_MAX || !timing) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -386,15 +431,25 @@ VkResult garnet_vt_create_encoded_sample(CMVideoFormatDescriptionRef format, con
             result = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
     CFRelease(data);
-    if (result == VK_SUCCESS && !sync) {
+    if (result == VK_SUCCESS) {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(*sample, true);
-        if (!attachments) {
+        if (!attachments || CFArrayGetCount(attachments) < 1) {
             CFRelease(*sample);
             *sample = NULL;
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
+        const struct garnet_vt_sample_attachments att =
+            garnet_vt_encoded_sample_attachments(sync, isReference, earlierDisplayAllowed);
         CFMutableDictionaryRef entry = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        CFDictionarySetValue(entry, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        if (att.setNotSync)
+            CFDictionarySetValue(entry, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        CFDictionarySetValue(entry, kCMSampleAttachmentKey_DependsOnOthers,
+                             att.dependsOnOthers ? kCFBooleanTrue : kCFBooleanFalse);
+        if (att.setIsDependedOnByOthers)
+            CFDictionarySetValue(entry, kCMSampleAttachmentKey_IsDependedOnByOthers,
+                                 att.isDependedOnByOthers ? kCFBooleanTrue : kCFBooleanFalse);
+        CFDictionarySetValue(entry, kCMSampleAttachmentKey_EarlierDisplayTimesAllowed,
+                             att.earlierDisplayTimesAllowed ? kCFBooleanTrue : kCFBooleanFalse);
     }
     return result;
 }

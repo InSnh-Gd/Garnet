@@ -5,6 +5,66 @@
 
 #define VulkanProc(context, name) ((PFN_##name)(context)->proc((context)->device, #name))
 
+/* Lock order: g_import_reg_lock -> device->lock. cleanup.lock is always a leaf lock. */
+static pthread_mutex_t g_import_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_import_reg_cond = PTHREAD_COND_INITIALIZER;
+static struct garnet_vt_import_device *g_import_reg_head = NULL;
+static uint64_t g_import_held_bytes = 0;
+static uint64_t g_import_global_age = 0;
+
+static uint64_t next_global_age(void) {
+    return __atomic_add_fetch(&g_import_global_age, 1ull, __ATOMIC_RELAXED);
+}
+
+static bool reserve_import_bytes(uint64_t bytes) {
+    if (bytes > GARNET_VT_PROCESS_IMPORT_BUDGET) return false;
+    uint64_t held = __atomic_load_n(&g_import_held_bytes, __ATOMIC_RELAXED);
+    while (held <= GARNET_VT_PROCESS_IMPORT_BUDGET - bytes) {
+        if (__atomic_compare_exchange_n(&g_import_held_bytes, &held, held + bytes, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return true;
+    }
+    return false;
+}
+
+static void account_held_sub(uint64_t bytes) {
+    if (!bytes) return;
+    uint64_t cur = __atomic_load_n(&g_import_held_bytes, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint64_t next = cur >= bytes ? (cur - bytes) : 0ull;
+        if (__atomic_compare_exchange_n(&g_import_held_bytes, &cur, next, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+uint64_t garnet_vt_import_process_held_bytes(void) {
+    return __atomic_load_n(&g_import_held_bytes, __ATOMIC_RELAXED);
+}
+
+static void reg_insert_locked(struct garnet_vt_import_device *device) {
+    if (device->registered) return;
+    device->regNext = g_import_reg_head;
+    g_import_reg_head = device;
+    device->registered = true;
+}
+
+static void reg_remove_if_empty_locked(struct garnet_vt_import_device *device) {
+    if (!device->registered || device->liveEntryCount != 0u || device->externalDestroysInFlight != 0u)
+        return;
+    struct garnet_vt_import_device **link = &g_import_reg_head;
+    while (*link) {
+        if (*link == device) {
+            *link = device->regNext;
+            device->regNext = NULL;
+            device->registered = false;
+            return;
+        }
+        link = &(*link)->regNext;
+    }
+    device->registered = false;
+}
+
 static struct garnet_vt_import_entry *cache_find(struct garnet_vt_import_device *device,
                                                  struct garnet_vt_import_key key,
                                                  VkBufferUsageFlags usage, uint32_t types) {
@@ -15,6 +75,7 @@ static struct garnet_vt_import_entry *cache_find(struct garnet_vt_import_device 
             (types & (1u << entry->type))) {
             ++entry->refs;
             entry->age = ++device->age;
+            entry->globalAge = next_global_age();
             return entry;
         }
     }
@@ -56,6 +117,7 @@ void garnet_vt_cache_unref(struct garnet_vt_import_device *device, VkDeviceMemor
         if (entry->memory == memory && entry->refs) {
             --entry->refs;
             entry->age = ++device->age;
+            entry->globalAge = next_global_age();
             return;
         }
     }
@@ -75,6 +137,7 @@ static void destroy_entry(struct garnet_vt_import_device *device, const struct g
         PFN_vkFreeMemory freeMemory = VulkanProc(device, vkFreeMemory);
         if (freeMemory) freeMemory(device->device, entry->memory, NULL);
     }
+    if (entry->accounted) account_held_sub(entry->key.bytes);
     if (entry->owner && device->release) device->release(entry->owner);
 }
 
@@ -272,26 +335,108 @@ static void destroy_staging(struct garnet_vt_import_device *device, struct garne
     *staging = (struct garnet_vt_staging){0};
 }
 
+static bool async_cleanup_has_pending(struct garnet_vt_import_device *device) {
+    if (!device || !device->cleanup.initialized) return false;
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    pthread_mutex_lock(&c->lock);
+    const bool pending = c->head != NULL || c->inFlight > 0u;
+    pthread_mutex_unlock(&c->lock);
+    return pending;
+}
+
+/* Evicts globally oldest idle entries across registered sessions until targetBytes
+ * are reclaimed (or no idle entries remain). Prefers other sessions first so an
+ * active decoder keeps its own hot reorder pool whenever possible. */
+static uint64_t evict_process_import_bytes(struct garnet_vt_import_device *self,
+                                           uint64_t targetBytes, bool includeSelf) {
+    uint64_t reclaimed = 0;
+    while (reclaimed < targetBytes) {
+        struct garnet_vt_import_device *bestDev = NULL;
+        size_t bestIdx = GARNET_VT_IMPORT_SLOTS;
+        uint64_t bestAge = UINT64_MAX;
+        bool bestIsOther = false;
+        struct garnet_vt_import_entry victim = {0};
+
+        pthread_mutex_lock(&g_import_reg_lock);
+        for (struct garnet_vt_import_device *cand = g_import_reg_head; cand; cand = cand->regNext) {
+            const bool isOther = (cand != self);
+            if (!isOther && !includeSelf) continue;
+            if (bestIsOther && !isOther) continue;
+            pthread_mutex_lock(&cand->lock);
+            for (size_t i = 0; i < GARNET_VT_IMPORT_SLOTS; ++i) {
+                const struct garnet_vt_import_entry *e = &cand->entries[i];
+                if (!e->memory || e->refs) continue;
+                if ((!bestDev) || (isOther && !bestIsOther) || e->globalAge < bestAge) {
+                    bestDev = cand;
+                    bestIdx = i;
+                    bestAge = e->globalAge;
+                    bestIsOther = isOther;
+                }
+            }
+            pthread_mutex_unlock(&cand->lock);
+        }
+        if (!bestDev) {
+            pthread_mutex_unlock(&g_import_reg_lock);
+            break;
+        }
+        pthread_mutex_lock(&bestDev->lock);
+        if (bestIdx < GARNET_VT_IMPORT_SLOTS && bestDev->entries[bestIdx].memory &&
+            !bestDev->entries[bestIdx].refs) {
+            victim = bestDev->entries[bestIdx];
+            bestDev->entries[bestIdx] = (struct garnet_vt_import_entry){0};
+            if (bestDev->liveEntryCount > 0u) --bestDev->liveEntryCount;
+            ++bestDev->evictions;
+            if (bestDev != self) ++bestDev->externalDestroysInFlight;
+        }
+        pthread_mutex_unlock(&bestDev->lock);
+        if (!victim.memory && !victim.buffer) {
+            pthread_mutex_unlock(&g_import_reg_lock);
+            continue;
+        }
+        pthread_mutex_unlock(&g_import_reg_lock);
+
+        reclaimed += victim.key.bytes;
+        destroy_entry(bestDev, &victim);
+
+        pthread_mutex_lock(&g_import_reg_lock);
+        if (bestDev != self && bestDev->externalDestroysInFlight > 0u) {
+            --bestDev->externalDestroysInFlight;
+            pthread_cond_broadcast(&g_import_reg_cond);
+        }
+        reg_remove_if_empty_locked(bestDev);
+        pthread_mutex_unlock(&g_import_reg_lock);
+    }
+    return reclaimed;
+}
+
 bool garnet_vt_import_purge(struct garnet_vt_import_device *device) {
     struct garnet_vt_import_entry doomed[GARNET_VT_IMPORT_SLOTS];
     uint32_t doomedCount = 0;
     struct garnet_vt_staging staging = {0};
+    pthread_mutex_lock(&g_import_reg_lock);
     pthread_mutex_lock(&device->lock);
     bool allIdle = true;
+    uint32_t remainingLive = 0;
     for (size_t index = 0; index < GARNET_VT_IMPORT_SLOTS; ++index) {
         struct garnet_vt_import_entry *entry = &device->entries[index];
         if (entry->refs) {
             allIdle = false;
+            if (entry->memory) ++remainingLive;
             continue;
         }
         if (entry->memory || entry->buffer) doomed[doomedCount++] = *entry;
         *entry = (struct garnet_vt_import_entry){0};
     }
+    device->liveEntryCount = remainingLive;
     if (allIdle && (device->staging.buffer || device->staging.memory)) {
         staging = device->staging;
         device->staging = (struct garnet_vt_staging){0};
     }
     pthread_mutex_unlock(&device->lock);
+    while (device->externalDestroysInFlight > 0u)
+        pthread_cond_wait(&g_import_reg_cond, &g_import_reg_lock);
+    reg_remove_if_empty_locked(device);
+    pthread_mutex_unlock(&g_import_reg_lock);
     destroy_evicted_list_sync(device, doomed, &doomedCount);
     if (staging.buffer || staging.memory) destroy_staging(device, &staging);
     garnet_vt_import_async_drain(device);
@@ -361,6 +506,7 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
     VkMemoryRequirements2 req = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated };
     getRequirements(device->device, &query, &req);
 
+    bool reserved = false;
     uint32_t memoryType = 0;
     if (dedicated.requiresDedicatedAllocation || req.memoryRequirements.size > alignedBytes) {
         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -370,6 +516,17 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
         result = getProperties(device->device, handle, (const void *)key.base, &properties);
         const uint32_t types = req.memoryRequirements.memoryTypeBits & properties.memoryTypeBits;
         if (result == VK_SUCCESS && !types) result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (result == VK_SUCCESS) {
+            reserved = reserve_import_bytes(alignedBytes);
+            if (!reserved && alignedBytes <= GARNET_VT_PROCESS_IMPORT_BUDGET) {
+                if (async_cleanup_has_pending(device)) garnet_vt_import_async_drain(device);
+                const uint64_t afterDrain = garnet_vt_import_process_held_bytes();
+                const uint64_t limit = GARNET_VT_PROCESS_IMPORT_BUDGET - alignedBytes;
+                if (afterDrain > limit) (void)evict_process_import_bytes(device, afterDrain - limit, true);
+                reserved = reserve_import_bytes(alignedBytes);
+            }
+            if (!reserved) result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         if (result == VK_SUCCESS) {
             memoryType = (uint32_t)__builtin_ctz(types);
             const VkImportMemoryHostPointerInfoEXT importInfo = {
@@ -384,12 +541,22 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
                 .memoryTypeIndex = memoryType,
             };
             result = allocate(device->device, &allocInfo, NULL, &memory);
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                result == VK_ERROR_INVALID_EXTERNAL_HANDLE) {
+                const bool hadAsync = async_cleanup_has_pending(device);
+                if (hadAsync) garnet_vt_import_async_drain(device);
+                const uint64_t reclaimed = evict_process_import_bytes(device, alignedBytes, true);
+                if (hadAsync || reclaimed > 0u) {
+                    result = allocate(device->device, &allocInfo, NULL, &memory);
+                }
+            }
             if (result == VK_SUCCESS) result = bindBuffer(device->device, buffer, memory, 0);
         }
     }
     if (result != VK_SUCCESS) {
         destroyBuffer(device->device, buffer, NULL);
         if (memory) freeMemory(device->device, memory, NULL);
+        if (reserved) account_held_sub(alignedBytes);
         return result;
     }
 
@@ -399,13 +566,21 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
     struct garnet_vt_import_entry overflow[GARNET_VT_IMPORT_SLOTS];
     uint32_t overflowCount = 0;
 
+    pthread_mutex_lock(&g_import_reg_lock);
     pthread_mutex_lock(&device->lock);
     cached = cache_find(device, key, usage, UINT32_MAX);
     if (cached) {
         batch->buffer = cached->buffer;
         batch->memory = cached->memory;
-        duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
+        duplicate = (struct garnet_vt_import_entry){
+            .key = key,
+            .buffer = buffer,
+            .memory = memory,
+            .owner = surface->owner,
+            .accounted = true,
+        };
         pthread_mutex_unlock(&device->lock);
+        pthread_mutex_unlock(&g_import_reg_lock);
         uint32_t dupCount = 1u;
         destroy_evicted_list(device, &duplicate, &dupCount);
         return VK_SUCCESS;
@@ -415,6 +590,7 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
     do {
         slot = garnet_vt_cache_reserve(device, alignedBytes, &victim);
         if (victim.memory || victim.buffer) {
+            if (device->liveEntryCount > 0u) --device->liveEntryCount;
             ++device->evictions;
             if (batch->evictedCount < GARNET_VT_IMPORT_SLOTS)
                 batch->evicted[batch->evictedCount++] = victim;
@@ -425,7 +601,15 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
 
     if (!slot) {
         pthread_mutex_unlock(&device->lock);
-        duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
+        reg_remove_if_empty_locked(device);
+        pthread_mutex_unlock(&g_import_reg_lock);
+        duplicate = (struct garnet_vt_import_entry){
+            .key = key,
+            .buffer = buffer,
+            .memory = memory,
+            .owner = surface->owner,
+            .accounted = true,
+        };
         uint32_t dupCount = 1u;
         destroy_evicted_list(device, &duplicate, &dupCount);
         destroy_evicted_list(device, batch->evicted, &batch->evictedCount);
@@ -442,31 +626,43 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
         .type = memoryType,
         .refs = 1,
         .age = ++device->age,
+        .globalAge = next_global_age(),
+        .accounted = true,
     };
+    ++device->liveEntryCount;
+    reg_insert_locked(device);
     batch->buffer = buffer;
     batch->memory = memory;
     pthread_mutex_unlock(&device->lock);
+    pthread_mutex_unlock(&g_import_reg_lock);
     destroy_evicted_list(device, overflow, &overflowCount);
     return VK_SUCCESS;
 }
 
-static int find_staging_memory_type(const VkPhysicalDeviceMemoryProperties *types, uint32_t mask, bool *coherentOut) {
-    static const VkMemoryPropertyFlags preferences[] = {
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-    };
-    for (size_t pass = 0; pass < sizeof(preferences) / sizeof(preferences[0]); ++pass) {
-        const VkMemoryPropertyFlags want = preferences[pass];
-        for (uint32_t index = 0; index < types->memoryTypeCount; ++index) {
-            if ((mask & (1u << index)) && (types->memoryTypes[index].propertyFlags & want) == want) {
-                *coherentOut = (types->memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-                return (int)index;
-            }
+static uint32_t rank_staging_memory_types(const VkPhysicalDeviceMemoryProperties *types, uint32_t mask,
+                                          uint32_t outTypes[VK_MAX_MEMORY_TYPES]) {
+    const uint32_t typeCount = types->memoryTypeCount < VK_MAX_MEMORY_TYPES ? types->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    uint32_t out = 0;
+    /* Prefer cached coherent GTT for fast CPU readback, then other GTT, then visible VRAM
+     * spillover so staging succeeds even when the kernel system-memory cap is saturated. */
+    for (uint32_t tier = 0; tier < 5u; ++tier) {
+        for (uint32_t i = 0; i < typeCount; ++i) {
+            if (!(mask & (1u << i))) continue;
+            const VkMemoryPropertyFlags f = types->memoryTypes[i].propertyFlags;
+            if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            const bool isDevLocal = (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool isCached = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            const bool isCoherent = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            uint32_t matchTier;
+            if (!isDevLocal && isCached && isCoherent) matchTier = 0u;
+            else if (!isDevLocal && isCached) matchTier = 1u;
+            else if (!isDevLocal && isCoherent) matchTier = 2u;
+            else if (isDevLocal && isCoherent) matchTier = 3u;
+            else matchTier = 4u;
+            if (matchTier == tier) outTypes[out++] = i;
         }
     }
-    return -1;
+    return out;
 }
 
 static VkResult ensure_staging(struct garnet_vt_import_device *device, VkDeviceSize needBytes) {
@@ -505,21 +701,37 @@ static VkResult ensure_staging(struct garnet_vt_import_device *device, VkDeviceS
 
     VkPhysicalDeviceMemoryProperties types = {0};
     getTypes(device->physicalDevice, &types);
-    const int memType = find_staging_memory_type(&types, req.memoryRequirements.memoryTypeBits, &next.coherent);
-    if (memType < 0 || req.memoryRequirements.size < needBytes) {
+    uint32_t ranked[VK_MAX_MEMORY_TYPES];
+    const uint32_t rankedCount = rank_staging_memory_types(&types, req.memoryRequirements.memoryTypeBits, ranked);
+    if (!rankedCount || req.memoryRequirements.size < needBytes) {
         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     } else {
         const VkMemoryDedicatedAllocateInfo dedicatedAlloc = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
             .buffer = next.buffer,
         };
-        const VkMemoryAllocateInfo allocInfo = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = dedicated.requiresDedicatedAllocation ? &dedicatedAlloc : NULL,
-            .allocationSize = req.memoryRequirements.size,
-            .memoryTypeIndex = (uint32_t)memType,
-        };
-        result = allocate(device->device, &allocInfo, NULL, &next.memory);
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            for (uint32_t attempt = 0; attempt < rankedCount; ++attempt) {
+                const uint32_t memType = ranked[attempt];
+                const VkMemoryAllocateInfo allocInfo = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    .pNext = dedicated.requiresDedicatedAllocation ? &dedicatedAlloc : NULL,
+                    .allocationSize = req.memoryRequirements.size,
+                    .memoryTypeIndex = memType,
+                };
+                result = allocate(device->device, &allocInfo, NULL, &next.memory);
+                if (result == VK_SUCCESS) {
+                    next.coherent = (types.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+                    break;
+                }
+            }
+            if (result == VK_SUCCESS || pass == 1u) break;
+            const bool hadAsync = async_cleanup_has_pending(device);
+            if (hadAsync) garnet_vt_import_async_drain(device);
+            const uint64_t reclaimed = evict_process_import_bytes(device, req.memoryRequirements.size, true);
+            if (!hadAsync && reclaimed == 0u) break;
+        }
         if (result == VK_SUCCESS) result = bindBuffer(device->device, next.buffer, next.memory, 0);
         if (result == VK_SUCCESS) result = mapMemory(device->device, next.memory, 0, VK_WHOLE_SIZE, 0, &next.mapping);
     }
@@ -738,6 +950,8 @@ VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const
 
     const VkResult staged = record_staging_transfer(device, surface, commands, image, layout, toSurface, batch);
     if (staged == VK_SUCCESS) return VK_SUCCESS;
+    if (staged == VK_ERROR_OUT_OF_DEVICE_MEMORY || staged == VK_ERROR_OUT_OF_HOST_MEMORY)
+        return staged;
     return importResult != VK_SUCCESS ? importResult : staged;
 }
 

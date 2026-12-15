@@ -79,9 +79,11 @@ struct MockEnv {
     uint32_t factBits = 0u;
     bool isArmed = false;
     bool isHung = false;
-    bool scanOwned = false;
     bool transitionBusy = false;
     uint32_t primaryPlaneFmt = kPlaneFmtARGB8888;
+    bool vramFlipEnabled = true;
+    bool syncFlipRelease = true;
+    bool dispFlipOwned = false;
     bool hasAccel = true;
     bool adoptBusy = false;
     bool requestProbeOk = true;
@@ -153,7 +155,6 @@ struct MockEnv {
     uint32_t disarms = 0u;
     uint32_t softDisarms = 0u;
     uint32_t clearPipesActiveCalls = 0u;
-    uint32_t releaseScanoutCalls = 0u;
     uint32_t accelUnavailCalls = 0u;
     uint32_t wsRearmNotes = 0u;
     uint32_t autoDisarms = 0u;
@@ -161,7 +162,6 @@ struct MockEnv {
     const char *publishedAutoCause = nullptr;
     uint32_t vblWroteCount = 0u;
     uint32_t lastPerfReason = 0u;
-    uint32_t scanSkippedSubmits = 0u;
     uint32_t nullPipeNotes = 0u;
     uint32_t forgotPipes = 0u;
     uint32_t modeChangeExempts = 0u;
@@ -169,6 +169,52 @@ struct MockEnv {
     Res62Plan lastRes62Plan {};
     bool capsPublished = false;
     bool adopted = false;
+
+    // Mock zero-copy VRAM flip state
+    PipeFlipTable flipTable {};
+    std::unordered_map<uint64_t, ScanoutBoFlow> boByRes;
+    std::unordered_map<uint64_t, int32_t> boRefs;
+    std::unordered_map<uint64_t, uint32_t> boLeakCount;
+    uint32_t boPrepareCalls = 0u;
+    uint32_t boPageoffCalls = 0u;
+    uint32_t boReleaseCalls = 0u;
+    bool prepareProducerBusy = false;
+    bool boGpuDirty = false;
+    DispPipeHwFlow hwByDisp[4] {};
+    bool pollFlipOk = true;
+    bool hwFlipLatched[4] = { true, true, true, true };
+    uint64_t hwEarliestMc[4] {};
+    uint64_t hwLastMc[4] {};
+    uint32_t hwLastPitchPx[4] {};
+    uint32_t hwLastCnvcFmt[4] {};
+    bool     hwLastSwapRb[4] {};
+    bool     hwLastHdr10Fp16[4] {};
+    uint32_t hwLastSwizzle[4] {};
+    bool     hwLastDcc[4] {};
+    uint32_t hwLastVmid[4] {};
+    uint32_t dmlBppCalls = 0u;
+    uint8_t  dmlBppByDisp[4] = { 4u, 4u, 4u, 4u };
+    uint8_t  dmlSwByDisp[4]  = { 0u, 0u, 0u, 0u };
+    bool     dmlDccByDisp[4] = { false, false, false, false };
+    bool     dmlShouldFail8Bpp = false;
+    bool     dmlShouldFailTiled = false;
+    bool     dmlShouldFailDcc = false;
+    bool     dmlAsyncDeferTiled = false;
+    bool     tiledAllowed = true;
+    bool     dccAllowed = true;
+    bool     vmMapShouldFail = false;
+    uint32_t vmMapCalls = 0u;
+    uint32_t vmUnmapCalls = 0u;
+    std::unordered_map<uint64_t, int32_t> vmRefs;
+    std::unordered_map<uint64_t, uint32_t> vmLeakCount;
+    uint64_t nextVmVa = 0x0000001000000000ull;
+    std::unordered_map<uint64_t, uint64_t> vmVaByBo;
+    uint32_t programFlipCalls = 0u;
+    bool programFlipShouldFail = false;
+    uint32_t restoreFallbackCalls = 0u;
+    uint32_t deferredRestoreCalls = 0u;
+    uint32_t deferredFlipBatchCalls = 0u;
+    std::vector<ReleaseItem> deferredRels;
 
     void setupDefaultObjects() {
         mem.alloc(accelAddr,  kAccelSize);
@@ -239,6 +285,60 @@ struct MockEnv {
         for (size_t i = 0u; i < sizeof(consoleBuf); ++i) {
             src[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xFFu);
         }
+
+        hwByDisp[0] = DispPipeHwFlow{};
+        hwByDisp[0].ready           = true;
+        hwByDisp[0].vblArmed        = true;
+        hwByDisp[0].dispIdx         = 0u;
+        hwByDisp[0].otg             = 0u;
+        hwByDisp[0].nHubps          = 1u;
+        hwByDisp[0].hubps[0]        = 0u;
+        hwByDisp[0].width           = consoleW;
+        hwByDisp[0].height          = consoleH;
+        hwByDisp[0].pitchPx         = consoleW;
+        hwByDisp[0].fallbackPitchPx = consoleW;
+        hwByDisp[0].fmt             = kPlaneFmtARGB8888;
+        hwByDisp[0].fallbackFmt     = kPlaneFmtARGB8888;
+        hwByDisp[0].scanoutLo       = 0x0000010000000000ull;
+        hwByDisp[0].scanoutHi       = 0x0000050000000000ull;
+        hwByDisp[0].fallbackMc      = 0x0000010000200000ull;
+        hwByDisp[0].fallbackBytes   = sizeof(consoleBuf);
+
+        hwByDisp[1] = DispPipeHwFlow{};
+        hwByDisp[1].ready           = true;
+        hwByDisp[1].vblArmed        = true;
+        hwByDisp[1].dispIdx         = 1u;
+        hwByDisp[1].otg             = 1u;
+        hwByDisp[1].nHubps          = 1u;
+        hwByDisp[1].hubps[0]        = 1u;
+        hwByDisp[1].width           = consoleW;
+        hwByDisp[1].height          = consoleH;
+        hwByDisp[1].pitchPx         = consoleW;
+        hwByDisp[1].fallbackPitchPx = consoleW;
+        hwByDisp[1].fmt             = kPlaneFmtARGB8888;
+        hwByDisp[1].fallbackFmt     = kPlaneFmtARGB8888;
+        hwByDisp[1].scanoutLo       = 0x0000010000000000ull;
+        hwByDisp[1].scanoutHi       = 0x0000050000000000ull;
+        hwByDisp[1].fallbackMc      = 0x0000010000400000ull;
+        hwByDisp[1].fallbackBytes   = sizeof(secBuf);
+
+        hwByDisp[2] = DispPipeHwFlow{};
+        hwByDisp[2].ready           = true;
+        hwByDisp[2].vblArmed        = true;
+        hwByDisp[2].dispIdx         = 2u;
+        hwByDisp[2].otg             = 2u;
+        hwByDisp[2].nHubps          = 1u;
+        hwByDisp[2].hubps[0]        = 2u;
+        hwByDisp[2].width           = consoleW;
+        hwByDisp[2].height          = consoleH;
+        hwByDisp[2].pitchPx         = consoleW;
+        hwByDisp[2].fallbackPitchPx = 128u;
+        hwByDisp[2].fmt             = kPlaneFmtARGB8888;
+        hwByDisp[2].fallbackFmt     = kPlaneFmtARGB8888;
+        hwByDisp[2].scanoutLo       = 0x0000010000000000ull;
+        hwByDisp[2].scanoutHi       = 0x0000050000000000ull;
+        hwByDisp[2].fallbackMc      = 0x0000010000600000ull;
+        hwByDisp[2].fallbackBytes   = sizeof(secBuf);
     }
 
     uint64_t now_ns() { return nowNs; }
@@ -284,12 +384,6 @@ struct MockEnv {
             if (kptr_ok(pipes[i])) (void)wr8(pipes[i] + kPipeActive, 0u);
         }
     }
-    void release_scanout() {
-        if (scanOwned) {
-            scanOwned = false;
-            releaseScanoutCalls++;
-        }
-    }
     void notify_accel_unavailable() { accelUnavailCalls++; }
     void note_reload(uint32_t) { reloadEvents++; }
     void note_mode_change_exempt() { modeChangeExempts++; }
@@ -319,16 +413,21 @@ struct MockEnv {
         if (reason == kVblWrote) vblWroteCount++;
     }
 
-    bool scan_active(uint64_t pipe) {
-        return pipe_map_disp_index(pipeMap, pipe) == 0u ? scanOwned : false;
-    }
     bool transition_busy(uint64_t pipe) {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? transitionBusy : false;
     }
     uint32_t plane_format(uint64_t pipe) {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? primaryPlaneFmt : kPlaneFmtARGB8888;
     }
-    void note_scan_owned_submit() { scanSkippedSubmits++; }
+    uint64_t submittedSurface = 0u, submittedResource = 0u;
+    bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
+        if (pipe == pipeAddr) {
+            submittedSurface = surf;
+            submittedResource = res;
+        }
+        return sharedBacking && md == mdAddr;
+    }
+    bool sharedBacking = false, mdPreparedWritable = false, mdCompletedWritable = false;
     void note_null_pipe() { nullPipeNotes++; }
     void note_withdraw(bool) {}
 
@@ -385,13 +484,253 @@ struct MockEnv {
         lastPerfReason = reason;
     }
 
-    bool md_prepare(uint64_t a) {
-        if (a != mdAddr) return false;
-        mdPrepareCount++;
+    bool vram_flip_on() { return vramFlipEnabled; }
+    bool sync_flip_release() { return syncFlipRelease; }
+    int flip_slot(uint64_t pipe) { return pipe_table_find(pipes, nPipes, pipe); }
+    PipeFlipTable &flips() { return flipTable; }
+    void flip_lock() {}
+    void flip_unlock() {}
+    bool restoreFallbackShouldFail = false;
+    uint64_t consoleWritesAtRestore = 0ull;
+
+    bool vram_flip_active(uint64_t pipe) {
+        const int idx = flip_slot(pipe);
+        return idx >= 0 && flipTable.s[idx].vramActive;
+    }
+
+    bool prepare_scanout_bo(uint64_t res, uint64_t surf, bool *outProducerBusy) {
+        (void)surf;
+        if (outProducerBusy) *outProducerBusy = false;
+        auto it = boByRes.find(res);
+        if (it == boByRes.end()) return false;
+        boPrepareCalls++;
+        if (prepareProducerBusy) {
+            if (outProducerBusy) *outProducerBusy = true;
+            it->second.producerReady = false;
+            return false;
+        }
+        it->second.vramValid = true;
+        it->second.producerReady = true;
+        it->second.syncedSeed = it->second.liveSeed;
         return true;
     }
 
-    void md_unprepare(uint64_t) { mdUnprepareCount++; }
+    bool pageoff_scanout_bo(uint64_t res, uint64_t surf, uint64_t md) {
+        (void)surf;
+        if (md == 0ull) return false;
+        auto it = boByRes.find(res);
+        if (it == boByRes.end() || !it->second.vramValid || !boGpuDirty) return false;
+        boPageoffCalls++;
+        boGpuDirty = false;
+        return true;
+    }
+
+    bool lookup_scanout_bo(uint64_t res, uint64_t surf, ScanoutBoFlow *out) {
+        (void)surf;
+        if (!out) return false;
+        auto it = boByRes.find(res);
+        if (it == boByRes.end()) return false;
+        *out = it->second;
+        boRefs[out->boToken]++;
+        return true;
+    }
+
+    bool map_display_vm_bo(uint64_t boToken, uint64_t gpuMc, uint64_t sizeBytes,
+                           bool enableDcc, uint64_t *outGpuVa) {
+        (void)gpuMc;
+        (void)sizeBytes;
+        (void)enableDcc;
+        if (!outGpuVa) return false;
+        *outGpuVa = 0ull;
+        if (vmMapShouldFail || boToken == 0ull) return false;
+        vmMapCalls++;
+        vmRefs[boToken]++;
+        auto it = vmVaByBo.find(boToken);
+        if (it == vmVaByBo.end()) {
+            const uint64_t va = nextVmVa;
+            nextVmVa += (128ull << 20);
+            vmVaByBo[boToken] = va;
+            *outGpuVa = va;
+        } else {
+            *outGpuVa = it->second;
+        }
+        return true;
+    }
+
+    void unmap_display_vm_bo(uint64_t boToken, bool leak) {
+        vmUnmapCalls++;
+        vmRefs[boToken]--;
+        if (leak) vmLeakCount[boToken]++;
+    }
+
+    void release_scanout_bo(uint64_t boToken, bool leak) {
+        boReleaseCalls++;
+        boRefs[boToken]--;
+        if (leak) boLeakCount[boToken]++;
+    }
+
+    bool pipe_hw_info(uint64_t pipe, DispPipeHwFlow *out) {
+        if (!out) return false;
+        const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
+        if (dispIdx >= 4u) return false;
+        *out = hwByDisp[dispIdx];
+        out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
+        out->tiledDmlReady = (dmlSwByDisp[dispIdx] == 3u);
+        out->tiledAllowed = tiledAllowed;
+        out->dccDmlReady = dmlDccByDisp[dispIdx];
+        out->dccAllowed = dccAllowed;
+        if (dispIdx == 0u) {
+            out->transitionBusy = transitionBusy;
+            out->fmt            = primaryPlaneFmt;
+        }
+        return out->ready;
+    }
+
+    bool pipe_vbl_armed(uint64_t pipe) {
+        const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
+        if (dispIdx >= 4u) return false;
+        return hwByDisp[dispIdx].vblArmed;
+    }
+
+    bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
+                                 uint8_t targetSwizzle = 0u, bool targetDcc = false) {
+        (void)pitchPx;
+        const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
+        if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u) ||
+            (targetSwizzle != 0u && targetSwizzle != 3u) ||
+            (targetDcc && targetSwizzle != 3u)) {
+            return false;
+        }
+        dmlBppCalls++;
+        if (targetBpp == 8u && dmlShouldFail8Bpp) return false;
+        if (targetSwizzle == 3u && !targetDcc && dmlShouldFailTiled) return false;
+        if (targetDcc && dmlShouldFailDcc) return false;
+        if (targetSwizzle == 3u && dmlAsyncDeferTiled) {
+            // Simulate async worker: frame 1 returns false, worker finishes for frame 2.
+            dmlAsyncDeferTiled = false;
+            dmlBppByDisp[dispIdx] = targetBpp;
+            dmlSwByDisp[dispIdx] = targetSwizzle;
+            dmlDccByDisp[dispIdx] = targetDcc;
+            return false;
+        }
+        dmlBppByDisp[dispIdx] = targetBpp;
+        dmlSwByDisp[dispIdx] = targetSwizzle;
+        dmlDccByDisp[dispIdx] = targetDcc;
+        return true;
+    }
+
+    bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
+                      uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
+                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
+                      uint32_t targetSwizzle = 0u, bool targetDcc = false,
+                      uint32_t targetVmid = 0u) {
+        (void)otg;
+        if (programFlipShouldFail || !hubps || nHubps == 0u) return false;
+        if (isPrimary && transitionBusy) return false;
+        if (isPrimary && dispIdx == 0u) dispFlipOwned = true;
+        programFlipCalls++;
+        for (uint32_t i = 0u; i < nHubps; ++i) {
+            if (hubps[i] < 4u) {
+                hwLastMc[hubps[i]] = mc;
+                if (pitchPx != 0u) hwLastPitchPx[hubps[i]] = pitchPx;
+                if (targetCnvcFmt != 0u) {
+                    hwLastCnvcFmt[hubps[i]] = targetCnvcFmt;
+                    if (dispIdx == 0u) primaryPlaneFmt = targetCnvcFmt;
+                    else if (dispIdx < 4u) hwByDisp[dispIdx].fmt = targetCnvcFmt;
+                }
+                hwLastSwapRb[hubps[i]] = swapRb;
+                hwLastHdr10Fp16[hubps[i]] = hdr10Fp16;
+                hwLastSwizzle[hubps[i]] = targetSwizzle;
+                hwLastDcc[hubps[i]] = targetDcc;
+                hwLastVmid[hubps[i]] = targetVmid;
+                if (dispIdx < 4u) {
+                    hwByDisp[dispIdx].sw = targetSwizzle;
+                    hwByDisp[dispIdx].dcc = targetDcc;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
+                          bool *outLatched, uint64_t *outEarliestMc) {
+        if (!pollFlipOk || hubp >= 4u) {
+            if (outLatched) *outLatched = false;
+            if (outEarliestMc) *outEarliestMc = 0ull;
+            return false;
+        }
+        if (outLatched) *outLatched = hwFlipLatched[hubp];
+        if (outEarliestMc) {
+            *outEarliestMc = hwEarliestMc[hubp] != 0ull ? hwEarliestMc[hubp] : expectedMc;
+        }
+        return true;
+    }
+
+    void set_disp_flip_owned(bool owned) { dispFlipOwned = owned; }
+
+    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+                               uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                               uint32_t fallbackFmt) {
+        (void)otg;
+        restoreFallbackCalls++;
+        consoleWritesAtRestore = consoleWrites;
+        // Mirrors dispProgramFlip(..., isRestore=true): clears dispFlipOwned under lock
+        // and succeeds even while transitionBusy == true (modeset/DPMS caller IS the transition).
+        if (dispIdx == 0u) dispFlipOwned = false;
+        if (restoreFallbackShouldFail) return false;
+        if (hubp < 4u) {
+            hwLastMc[hubp] = fallbackMc;
+            if (fallbackPitchPx != 0u) hwLastPitchPx[hubp] = fallbackPitchPx;
+            const uint32_t effFmt = fallbackFmt ? fallbackFmt
+                                                : (dispIdx < 4u ? hwByDisp[dispIdx].fallbackFmt : 0u);
+            if (effFmt != 0u) {
+                hwLastCnvcFmt[hubp] = effFmt;
+                if (dispIdx == 0u) primaryPlaneFmt = effFmt;
+                else if (dispIdx < 4u) hwByDisp[dispIdx].fmt = effFmt;
+            }
+            hwLastSwapRb[hubp] = false;
+            hwLastHdr10Fp16[hubp] = false;
+            hwLastSwizzle[hubp] = 0u;
+            hwLastDcc[hubp] = false;
+            hwLastVmid[hubp] = 0u;
+            if (dispIdx < 4u) {
+                hwByDisp[dispIdx].sw = 0u;
+                hwByDisp[dispIdx].dcc = false;
+            }
+        }
+        return true;
+    }
+
+    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+                                uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                                uint32_t fallbackFmt) {
+        (void)dispIdx;
+        (void)otg;
+        (void)hubp;
+        (void)fallbackMc;
+        (void)fallbackPitchPx;
+        (void)fallbackFmt;
+        deferredRestoreCalls++;
+    }
+
+    void defer_flip_batch(const ReleaseBatch &rel, bool leakAll) {
+        deferredFlipBatchCalls++;
+        for (uint32_t i = 0u; i < rel.count; ++i) {
+            const bool lk = leakAll || rel.items[i].leak;
+            deferredRels.push_back(ReleaseItem{ rel.items[i].boToken, lk, rel.items[i].vmMapped });
+            if (rel.items[i].vmMapped) unmap_display_vm_bo(rel.items[i].boToken, lk);
+            release_scanout_bo(rel.items[i].boToken, lk);
+        }
+    }
+
+    bool md_prepare(uint64_t a, bool writable) {
+        if (a != mdAddr) return false;
+        mdPrepareCount++;
+        mdPreparedWritable = writable;
+        return true;
+    }
+
+    void md_unprepare(uint64_t, bool writable) { mdUnprepareCount++; mdCompletedWritable = writable; }
     void note_md(uint32_t, uint64_t, uint64_t) {}
 
     uint8_t *standin(uint64_t pipe) {
@@ -702,15 +1041,15 @@ void test_adopt_arm_and_hooks(Suite &s) {
     const int h278 = hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, args278, 1u, &ret);
     s.check(h278 == 1 && ret == 1ull, "slot 278 returns complete=1");
 
-    // 8. Scanout-owned bypass on slots 279 and 277.
-    env.scanOwned = true;
-    const uint64_t writesBefore = env.consoleWrites;
-    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1 &&
-            env.scanSkippedSubmits == 1u, "slot 279 skips submit prepare when scanout active");
-    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args277, 1u, &ret) == 1 &&
-            env.lastPerfReason == kPfScanOwned && env.consoleWrites == writesBefore,
-            "slot 277 skips BAR0 blit when scanout active");
-    env.scanOwned = false;
+    // 8. MdCache read-only vs shared-backing bidirectional wire discipline.
+    mdc_teardown(env);
+    s.check(!env.mdCompletedWritable, "ordinary DisplayPipe cache completes its read-only wire");
+    env.sharedBacking = true;
+    s.check(submit_prepare(env, env.pipeAddr, env.txnAddr) == kMdFilled && env.mdPreparedWritable,
+            "tracked shared backing is wired bidirectionally before DisplayPipe reads it");
+    mdc_teardown(env);
+    s.check(env.mdCompletedWritable, "tracked shared backing completes its original writable wire");
+    (void)submit_prepare(env, env.pipeAddr, env.txnAddr);
 
     // 9. Resource slot 62 (0xC0 display IOSurface): writes allocSize & bpr, honors bit-4 guard.
     const uint64_t out0Addr = 0xFFFFFF8000250000ull;
@@ -838,16 +1177,12 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
                 ret == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.standinBuf[1])),
                 "slot 267 on secondary pipe returns dedicated stand-in slot");
 
-        // Primary native scanout blocks pipe0 presents, but secondary pipe1 still presents cleanly!
-        env.scanOwned = true;
+        // Secondary pipe1 presents cleanly into secondary buffer without touching primary console.
         const uint64_t args279Pri[1] = { env.txnAddr };
         const uint64_t args279Sec[1] = { env.txn2Addr };
-        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
-                env.scanSkippedSubmits == 1u,
-                "primary scanout skips pipe0 submit");
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
                 ret == kWillPerform && env.mdPrepareCount == 1u,
-                "secondary pipe1 submits and prepares MD even while primary scanout is owned");
+                "secondary pipe1 submits and prepares MD");
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
                 env.lastPerfReason == kPfCopied && env.secWrites == 8u && env.consoleWrites == 0u,
                 "secondary pipe1 copies 8 rows into secondary buffer without touching primary console");
@@ -860,7 +1195,6 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
                 next2 == env.nowAbs + env.vblDelayNs2 && next2 == t2 + env.vblPeriodNs2,
                 "secondary pipe1 stamps its own completed 120 Hz VBL timing");
 
-        env.scanOwned = false;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
                 hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
                 env.consoleWrites == 8u,
@@ -939,21 +1273,23 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
                 hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
                 "initial WS #0 registers pipe and prepares MD");
-        env.scanOwned = true;
 
-        // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, releases scanout, clears pipe+kPipeActive/guard/MdCache.
+        // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, clears pipe+kPipeActive/guard/MdCache.
         const uint32_t unprepBefore = env.mdUnprepareCount;
         s.check(!ws_client_closed_flow(env, true), "WS crash #1 consumes bounded re-arm instead of auto-disarm");
+        auto permDisarm = [&]() {
+            return !env.isHung && env.adopted && !env.isArmed && !ws_rearm_pending(env.wsRearmSt);
+        };
         uint8_t gateByte = 0u, activeByte = 1u;
         s.check(!env.isArmed && ws_rearm_pending(env.wsRearmSt) && env.wsRearmSt.count == 1u &&
+                !permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 1u &&
                 env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 0u &&
-                !env.scanOwned && env.releaseScanoutCalls == 1u &&
                 env.mdUnprepareCount == unprepBefore + 1u &&
                 env.guardSt.n == 0u && env.guardSt.lastPid == 0 &&
                 env.accelUnavailCalls == 0u &&
                 std::strcmp(env.publishedAutoCause, "none") == 0,
-                "WS crash #1 cleanly resets pipe/scanout/guard/MD while keeping +0xccf open");
+                "WS crash #1 cleanly resets pipe/guard/MD without triggering permanent disarm");
 
         // Stray performTransaction during pending window is cleanly skipped.
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -974,10 +1310,9 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 "respawn #1 presents frames normally after re-arm");
 
         // Crash #2 (budget 1 -> 2) + Respawn #2 re-arms cleanly.
-        env.scanOwned = true;
         s.check(!ws_client_closed_flow(env, true) && env.wsRearmSt.count == 2u &&
-                !env.scanOwned && env.releaseScanoutCalls == 2u && env.accelUnavailCalls == 0u,
-                "WS crash #2 consumes 2nd re-arm slot and releases scanout");
+                env.accelUnavailCalls == 0u,
+                "WS crash #2 consumes 2nd re-arm slot");
         env.callerPid = 401;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
                 env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
@@ -985,13 +1320,12 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 "respawn #2 slot 267 re-arms DisplayPipe");
 
         // Crash #3 (count == 2 >= budget): permanent auto-disarm + +0xccf=0 + onAccelUnavailable().
-        env.scanOwned = true;
         s.check(ws_client_closed_flow(env, true) && !env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
-                !env.scanOwned && env.releaseScanoutCalls == 3u &&
                 env.lastAutoCause == kAdWsClose && env.accelUnavailCalls == 1u &&
                 std::strcmp(env.publishedAutoCause, auto_cause_name(kAdWsClose)) == 0,
-                "WS crash #3 exhausts budget, disarms +0xccf, publishes cause, and invokes onAccelUnavailable");
+                "WS crash #3 exhausts budget, latches permanent disarm, disarms +0xccf, and invokes onAccelUnavailable");
 
         // Monotonicity: ws_rearm_count never resets on explicit arm_flow(1).
         s.check(arm_flow(env, 1ull) == kOk && env.wsRearmSt.count == 2u &&
@@ -1054,17 +1388,36 @@ void test_format_conversion_and_transition_guard(Suite &s) {
     s.check(l10r_to_bgra8(0xC00003FFu) == 0xFF0000FFu, "l10r_to_bgra8 pure blue");
     s.check(l10r_to_bgra8(0xFFFFFFFFu) == 0xFFFFFFFFu, "l10r_to_bgra8 pure white");
 
-    // 2. Format admission matrix.
+    // 2. Format admission matrix (including pure-integer 'RGhA' fallback).
     s.check(copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB8888) == kCopyRaw &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB2101010) == kCopyRaw &&
             copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB2101010) == kCopyBgraToL10r &&
-            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra,
-            "copy_op_for_formats routes matching and cross-depth BGRA/l10r pairs");
+            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra &&
+            copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB8888) == kCopyRghaToBgra &&
+            copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB2101010) == kCopyRghaToL10r,
+            "copy_op_for_formats routes BGRA, l10r, and RGhA onto 8-bit and 10-bit planes");
     s.check(copy_op_for_formats(kFmtBGRA, 0u) == kCopyReject &&
             copy_op_for_formats(kFmtBGRA, 14u) == kCopyReject &&
-            copy_op_for_formats(0x52476841u, kPlaneFmtARGB2101010) == kCopyReject &&
             copy_op_for_formats(0x77333072u, kPlaneFmtARGB2101010) == kCopyReject,
             "copy_op_for_formats fails closed on unknown plane or surface formats");
+    s.check(source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB8888) &&
+            source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtRGhA, 4u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtBGRA, 8u, kPlaneFmtARGB8888),
+            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r");
+    // Pure integer FP16 decoder edge cases (0.0, 0.5, 1.0, >1.0, negative, NaN, +Inf).
+    s.check(fp16_to_unorm16(0x0000u) == 0u &&
+            fp16_to_unorm16(0x8000u) == 0u &&
+            fp16_to_unorm16(0xBC00u) == 0u &&
+            fp16_to_unorm16(0x7E00u) == 0u &&
+            fp16_to_unorm16(0x3800u) == 32768u &&
+            fp16_to_unorm16(0x3C00u) == 65535u &&
+            fp16_to_unorm16(0x4000u) == 65535u &&
+            fp16_to_unorm16(0x7C00u) == 65535u,
+            "fp16_to_unorm16 handles 0, -0, neg, NaN, 0.5, 1.0, 2.0, +Inf in pure integer");
+    s.check(rgha_to_bgra8(0x3C00u, 0x0000u, 0x3800u, 0x3C00u) == 0xFFFF0080u &&
+            rgha_to_l10r(0x3C00u, 0x0000u, 0x3C00u, 0x3C00u) == 0xFFF003FFu,
+            "rgha_to_bgra8 and rgha_to_l10r pack exact channels");
 
     MockEnv env;
     env.setupDefaultObjects();
@@ -1144,10 +1497,45 @@ void test_format_conversion_and_transition_guard(Suite &s) {
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
             "unknown live plane format fails closed with kPfFormat");
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
-    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x52476841u); // 'RGhA'
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x77333072u); // 'w30r'
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
-            "unsupported source format ('RGhA') fails closed with kPfFormat");
+            "unsupported source format ('w30r') fails closed with kPfFormat");
+    // 'RGhA' with wrong bpe=4 fails closed with kPfFormat.
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
+            "RGhA with mismatched bpe=4 fails closed with kPfFormat");
+
+    // 8. Pure-integer 'RGhA' (bpe=8) fallback converts cleanly onto both 10-bit and 8-bit planes.
+    const uint64_t rghaSrcAddr = 0xFFFFFF8000300000ull;
+    const uint64_t rghaBpr = static_cast<uint64_t>(env.consoleW) * 8ull;
+    const uint64_t rghaBytes = rghaBpr * static_cast<uint64_t>(env.consoleH);
+    env.mem.alloc(rghaSrcAddr, rghaBytes);
+    uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+    const uint16_t rghaPx[4] = { 0x3C00u, 0x0000u, 0x3C00u, 0x3C00u }; // R=1, G=0, B=1, A=1
+    const size_t totalRghaPx = static_cast<size_t>(env.consoleW) * static_cast<size_t>(env.consoleH);
+    for (size_t i = 0u; i < totalRghaPx; ++i) {
+        std::memcpy(rghaSrc + i * 8u, rghaPx, 8u);
+    }
+    env.srcAddr = rghaSrcAddr;
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied && readConsolePx(0u) == 0xFFF003FFu &&
+            readConsolePx(totalRghaPx - 1u) == 0xFFF003FFu,
+            "RGhA (bpe=8) onto fmt=10 plane converts cleanly in pure integer");
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied && readConsolePx(0u) == 0xFFFF00FFu &&
+            readConsolePx(totalRghaPx - 1u) == 0xFFFF00FFu,
+            "RGhA (bpe=8) onto fmt=8 plane converts cleanly in pure integer");
 }
 
 void test_adopt_mismatch_retry(Suite &s) {
@@ -1227,6 +1615,1378 @@ void test_adopt_mismatch_retry(Suite &s) {
     }
 }
 
+void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
+    // 1. Direct pure-integer FP16 edge clamping: highlights >1.0, +Inf, negatives, -Inf, NaN, subnormals, mid-gray.
+    s.check(fp16_to_unorm16(0x0000u) == 0u &&       // +0.0
+            fp16_to_unorm16(0x8000u) == 0u &&       // -0.0
+            fp16_to_unorm16(0xB800u) == 0u &&       // -0.5 -> clamp 0
+            fp16_to_unorm16(0xC000u) == 0u &&       // -2.0 -> clamp 0
+            fp16_to_unorm16(0xFC00u) == 0u &&       // -Inf -> clamp 0
+            fp16_to_unorm16(0x7E00u) == 0u &&       // qNaN -> clamp 0
+            fp16_to_unorm16(0x0001u) == 0u &&       // min subnormal -> 0
+            fp16_to_unorm16(0x03FFu) == 0u &&       // max subnormal -> 0
+            fp16_to_unorm16(0x3400u) == 16384u &&   // 0.25
+            fp16_to_unorm16(0x3800u) == 32768u &&   // 0.50
+            fp16_to_unorm16(0x3C00u) == 65535u &&   // 1.0
+            fp16_to_unorm16(0x4000u) == 65535u &&   // 2.0 (EDR highlight) -> clamp max
+            fp16_to_unorm16(0x4400u) == 65535u &&   // 4.0 (EDR highlight) -> clamp max
+            fp16_to_unorm16(0x7C00u) == 65535u,     // +Inf -> clamp max
+            "fp16_to_unorm16 handles EDR >1.0, +Inf, negatives, NaN, subnormals, and mid-gray");
+
+    // Verify exact pixel conversions for mixed edge values on both 8-bpc BGRA8 and 10-bpc ARGB2101010.
+    // Pixel A: R=2.0 (clamp max), G=0.5 (128/512), B=-0.5 (clamp 0), A=1.0 (255/3)
+    s.check(rgha_to_bgra8(0x4000u, 0x3800u, 0xB800u, 0x3C00u) == 0xFFFF8000u &&
+            rgha_to_l10r(0x4000u, 0x3800u, 0xB800u, 0x3C00u) == ((3u << 30) | (1023u << 20) | (512u << 10) | 0u),
+            "rgha_to_{bgra8,l10r} clamps >1.0 highlights and negatives cleanly");
+    // Pixel B: R=NaN (0), G=subnormal (0), B=0.25 (64/256), A=+Inf (255/3)
+    s.check(rgha_to_bgra8(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == 0xFF000040u &&
+            rgha_to_l10r(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == ((3u << 30) | (0u << 20) | (0u << 10) | 256u),
+            "rgha_to_{bgra8,l10r} clamps NaN and subnormals to 0 and preserves 0.25");
+
+    // 2. End-to-end disp:perform 'RGhA' simulation with non-trivial padded row pitch across:
+    //    primary 8-bpc SDR -> primary 10-bpc -> secondary 8-bpc display -> primary 8-bpc fallback.
+    MockEnv env;
+    env.secondaryPublished = true;
+    env.probeInstallsSecondPipe = true;
+    env.setupDefaultObjects();
+    s.check(adopt_flow(env) == kOk && env.pipeMap.count == 2u && arm_flow(env, 1ull) == kOk,
+            "dual-display RGhA fallback simulation adopts and arms primary and secondary pipes");
+
+    const uint64_t rghaSrcAddr = 0xFFFFFF8000380000ull;
+    const uint64_t padBytes = 64ull; // non-trivial padded row pitch
+    const uint64_t rghaBpr = static_cast<uint64_t>(env.consoleW) * 8ull + padBytes;
+    const uint64_t rghaBytes = rghaBpr * static_cast<uint64_t>(env.consoleH);
+    env.mem.alloc(rghaSrcAddr, rghaBytes);
+    uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+    std::memset(rghaSrc, 0xAA, static_cast<size_t>(rghaBytes)); // poison padding bytes
+
+    const uint16_t pxHighlight[4] = { 0x4000u, 0x3800u, 0xB800u, 0x3C00u }; // R=2.0, G=0.5, B=-0.5, A=1.0
+    const uint16_t pxNanSub[4]    = { 0x7E00u, 0x03FFu, 0x3400u, 0x7C00u }; // R=NaN, G=sub, B=0.25, A=+Inf
+    for (uint32_t y = 0u; y < env.consoleH; ++y) {
+        uint8_t *row = rghaSrc + static_cast<uint64_t>(y) * rghaBpr;
+        for (uint32_t x = 0u; x < env.consoleW; ++x) {
+            const uint16_t *px = ((x + y) & 1u) == 0u ? pxHighlight : pxNanSub;
+            std::memcpy(row + static_cast<size_t>(x) * 8u, px, 8u);
+        }
+    }
+
+    env.srcAddr = rghaSrcAddr;
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+
+    auto readBufPx = [](const uint8_t *buf, uint32_t stride, uint32_t x, uint32_t y) -> uint32_t {
+        uint32_t px = 0u;
+        std::memcpy(&px, buf + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4u, 4u);
+        return px;
+    };
+
+    const uint64_t args279[1] = { env.txnAddr };
+    uint64_t ret = 0ull;
+
+    // Submit once (slot 279) so the MD is prepared in MdCache before perform (slot 277).
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
+            "submit prepares RGhA MD in MdCache for perform fallback");
+
+    // 2a. Primary 8-bpc SDR (ARGB8888) with padded RGhA pitch
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == 0xFF000040u &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, env.consoleH - 1u) == 0xFF000040u &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == 0xFFFF8000u,
+            "padded RGhA onto primary 8-bpc SDR converts edge pixels cleanly across rows");
+
+    // 2b. Primary 10-bpc (ARGB2101010) with padded RGhA pitch
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    const uint32_t want10A = (3u << 30) | (1023u << 20) | (512u << 10) | 0u;
+    const uint32_t want10B = (3u << 30) | (0u << 20) | (0u << 10) | 256u;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == want10A &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == want10B &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == want10A,
+            "padded RGhA onto primary 10-bpc converts edge pixels cleanly across rows");
+
+    // 2c. Secondary display (pipe2Addr, 8-bpc) presents RGhA independently
+    std::memset(env.secBuf, 0, sizeof(env.secBuf));
+    const uint64_t secWritesBefore = env.secWrites;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            env.secWrites > secWritesBefore &&
+            readBufPx(env.secBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u &&
+            readBufPx(env.secBuf, env.consoleStride, 1u, 0u) == 0xFF000040u,
+            "secondary 8-bpc display converts padded RGhA fallback cleanly");
+
+    // 2d. Primary 8-bpc RGhA fallback resumes cleanly after secondary present
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u,
+            "primary 8-bpc RGhA fallback resumes cleanly");
+}
+
+void test_atomic_pipe_fb_map_fail_closed(Suite &s) {
+    // Unmapped / empty PipeFbMap must fail closed to kInvalidDispIndex (never alias Display 0).
+    PipeFbMap empty {};
+    s.check(pipe_map_disp_index(empty, 0ull) == kInvalidDispIndex &&
+            pipe_map_disp_index(empty, 0xFFFFFF8000130000ull) == kInvalidDispIndex,
+            "pipe_map_disp_index fails closed to kInvalidDispIndex on empty map");
+
+    AtomicPipeFbMap amap {};
+    const uint64_t p0 = 0xFFFFFF8000130000ull;
+    const uint64_t p1 = 0xFFFFFF8000131000ull;
+    const uint64_t p2 = 0xFFFFFF8000132000ull;
+    const uint64_t pUnknown = 0xFFFFFF8000139000ull;
+
+    s.check(amap.lookup(0ull) == kInvalidDispIndex &&
+            amap.lookup(p0) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap empty lookup fails closed to kInvalidDispIndex");
+
+    PipeFbMap m1 {};
+    s.check(pipe_map_insert(m1, p0, 0xFFFFFF8000140000ull, 0u, 0u), "insert primary pipe");
+    amap.commit(m1);
+    s.check(amap.lookup(p0) == 0u &&
+            amap.lookup(p1) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap maps primary and rejects unmapped secondary pipes");
+
+    // Atomic refresh from 1 -> 3 pipes (including offline slot 1 and active slot 2).
+    PipeFbMap m3 {};
+    s.check(pipe_map_insert(m3, p0, 0xFFFFFF8000140000ull, 0u, 0u) &&
+            pipe_map_insert(m3, p1, 0xFFFFFF8000141000ull, 1u, 1u) &&
+            pipe_map_insert(m3, p2, 0xFFFFFF8000142000ull, 2u, 2u),
+            "insert 3-pipe map");
+    amap.commit(m3);
+    s.check(amap.lookup(p0) == 0u &&
+            amap.lookup(p1) == 1u &&
+            amap.lookup(p2) == 2u &&
+            amap.lookup(pUnknown) == kInvalidDispIndex,
+            "AtomicPipeFbMap preserves exact multi-head dispIndex and fails closed on unknown pipe");
+
+    // Re-commit with updated OTG/FB still preserves exact mapping across double-buffer flips.
+    amap.commit(m3);
+    s.check(amap.lookup(p0) == 0u && amap.lookup(p1) == 1u && amap.lookup(p2) == 2u,
+            "AtomicPipeFbMap repeated commits stay stable across buffer toggles");
+
+    // Clear atomically reverts all lookups to kInvalidDispIndex (never 0u).
+    amap.clear();
+    s.check(amap.lookup(p0) == kInvalidDispIndex &&
+            amap.lookup(p1) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap clear fails closed to kInvalidDispIndex");
+}
+
+VramFlipIn make_valid_vram_flip_in() {
+    VramFlipIn in {};
+    in.enabled       = true;
+    in.hasBo         = true;
+    in.vramValid     = true;
+    in.writeGen      = 1ull;
+    in.producerReady = true;
+    in.seedKnown     = true;
+    in.liveSeed      = 7u;
+    in.syncedSeed    = 7u;
+    in.gpuMc         = 0x0000010120000000ull; // >4 GiB 48-bit VRAM MC
+    in.boSize        = 256u * 8u;
+    in.vramPitch     = 256u;
+    in.boWidth       = 64u;
+    in.boHeight      = 8u;
+    in.surfW         = 64u;
+    in.surfH         = 8u;
+    in.surfBpr       = 256u;
+    in.surfBpe       = 4u;
+    in.surfFmt       = kFmtBGRA;
+    in.surfPlanes    = 0u;
+    in.surfBase      = 0ull;
+    in.pipeReady     = true;
+    in.pipeW         = 64u;
+    in.pipeH         = 8u;
+    in.pipePitchPx   = 64u;
+    in.pipeFmt       = kPlaneFmtARGB8888;
+    in.pipeSwMode    = 0u;
+    in.pipeDcc       = false;
+    in.scanoutLo     = 0x0000010000000000ull;
+    in.scanoutHi     = 0x0000050000000000ull;
+    in.fallbackMc    = 0x0000010000200000ull;
+    in.fallbackBytes = 256u * 8u;
+    in.pipeVblArmed  = true;
+    return in;
+}
+
+void test_vram_flip_pure_validation(Suite &s) {
+    // 1. Boot-arg latch & disp_flags bit.
+    s.check(vram_flip_boot_enabled(false, 0u), "garnet-disp-vram-flip defaults ON when absent");
+    s.check(vram_flip_boot_enabled(true, 1u),  "garnet-disp-vram-flip=1 enables VRAM flip");
+    s.check(!vram_flip_boot_enabled(true, 0u), "garnet-disp-vram-flip=0 kill-switch disables VRAM flip");
+    const uint32_t fl = disp_flags(true, true, true, true, false, true, 0u, true);
+    s.check((fl & kFlagVramFlip) != 0u, "disp_flags exposes kFlagVramFlip when enabled");
+
+    // 2. Dynamic linear format resolution for SDR BGRA, 10-bpc l10r/w30r/AB30, and linear FP16 RGhA.
+    {
+        const VramFlipFmtSpec fBgra = vram_flip_resolve_surface_format(kFmtBGRA, 4u);
+        const VramFlipFmtSpec fL10r = vram_flip_resolve_surface_format(kFmtL10R, 4u);
+        const VramFlipFmtSpec fW30r = vram_flip_resolve_surface_format(kFmtW30R, 4u);
+        const VramFlipFmtSpec fAb30 = vram_flip_resolve_surface_format(kFmtAB30, 4u);
+        const VramFlipFmtSpec fRgha = vram_flip_resolve_surface_format(kFmtRGhA, 8u);
+        const VramFlipFmtSpec fBad  = vram_flip_resolve_surface_format(kFmtRGhA, 4u);
+        s.check(fBgra.cnvcFmt == kPlaneFmtARGB8888 && fBgra.hubpFmt == kPlaneFmtARGB8888 && !fBgra.swapRb && !fBgra.isFp16,
+                "BGRA resolves to CNVC=8 HUBP=8 without R/B swap");
+        s.check(fL10r.cnvcFmt == kPlaneFmtARGB2101010 && !fL10r.swapRb && !fL10r.isPqEncoded,
+                "l10r resolves to CNVC=10 without R/B swap or PQ flag");
+        s.check(fW30r.cnvcFmt == kPlaneFmtARGB2101010 && !fW30r.swapRb && fW30r.isPqEncoded,
+                "w30r resolves to CNVC=10 with PQ flag and without R/B swap");
+        s.check(fAb30.cnvcFmt == kPlaneFmtARGB2101010 && fAb30.swapRb && !fAb30.isFp16,
+                "AB30 resolves to CNVC=10 with HUBPRET R/B swap");
+        s.check(fRgha.cnvcFmt == kPlaneFmtABGR16161616F && fRgha.hubpFmt == kPlaneFmtARGB16161616F &&
+                fRgha.bpe == 8u && fRgha.swapRb && fRgha.isFp16,
+                "RGhA resolves to CNVC=25 (never 24) + HUBP=24 + HUBPRET R/B swap + 8 BPE");
+        s.check(fBad.cnvcFmt == 0u && fBad.bpe == 0u, "RGhA with wrong bpe=4 fails closed");
+    }
+    s.check(vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB8888) == 4u &&
+            vram_flip_format_bpe(kFmtBGRA, 4u, kPlaneFmtARGB2101010) == 4u &&
+            vram_flip_format_bpe(kFmtL10R, 4u, kPlaneFmtARGB8888) == 4u &&
+            vram_flip_format_bpe(kFmtW30R, 4u, kPlaneFmtARGB2101010) == 4u &&
+            vram_flip_format_bpe(kFmtAB30, 4u, kPlaneFmtARGB8888) == 4u &&
+            vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtARGB8888) == 8u &&
+            vram_flip_format_bpe(kFmtRGhA, 8u, kPlaneFmtABGR16161616F) == 8u &&
+            vram_flip_format_bpe(kFmtBGRA, 4u, 0u) == 0u &&
+            vram_flip_format_bpe(kFmtRGhA, 4u, kPlaneFmtABGR16161616F) == 0u,
+            "vram_flip_format_bpe admits dynamic 4/8-BPE formats on any live pipe and rejects invalid BPE or pipeFmt=0");
+
+    // 3. vram_flip_validate admits valid 48-bit >4 GiB surface, dynamic 4-BPP switches, & HDR10 RGBA16F.
+    const VramFlipIn base = make_valid_vram_flip_in();
+    s.check(vram_flip_validate(base) == kVfAdmit, "valid 48-bit >4GiB BGRA8 BO admitted");
+    {
+        VramFlipIn dyn10 = base;
+        dyn10.surfFmt = kFmtL10R;
+        s.check(vram_flip_validate(dyn10) == kVfAdmit,
+                "dynamic l10r flip on ARGB8888 pipe admitted for atomic HUBP/CNVC format switch");
+    }
+    {
+        VramFlipIn hdr = base;
+        hdr.surfFmt      = kFmtRGhA;
+        hdr.surfBpe      = 8u;
+        hdr.pipeFmt      = kPlaneFmtARGB8888;
+        hdr.fp16DmlReady = false;
+        hdr.surfBpr      = 64u * 8u;
+        hdr.vramPitch    = 64u * 8u;
+        hdr.boSize       = 512u * 8u;
+        s.check(vram_flip_validate(hdr) == kVfFormat,
+                "RGhA on 4-BPP pipe without 8-BPP DML readiness rejects with kVfFormat");
+        hdr.fp16DmlReady = true;
+        s.check(vram_flip_validate(hdr) == kVfAdmit,
+                "RGhA on 4-BPP pipe with fp16DmlReady=true admitted for atomic 8-BPP HUBP/CNVC switch");
+        hdr.fp16DmlReady = false;
+        hdr.pipeFmt      = kPlaneFmtABGR16161616F;
+        s.check(vram_flip_validate(hdr) == kVfAdmit,
+                "HDR10 RGBA16F ('RGhA') 8-BPE BO admitted when pipe is already in FP16");
+    }
+
+    // 4. Fail-closed rejection cases.
+    {
+        VramFlipIn d = base; d.enabled = false;
+        s.check(vram_flip_validate(d) == kVfDisabled, "disabled kill-switch rejects with kVfDisabled");
+    }
+    {
+        VramFlipIn d = base; d.hasBo = false;
+        s.check(vram_flip_validate(d) == kVfNoBo, "missing BO rejects with kVfNoBo");
+    }
+    {
+        VramFlipIn d = base; d.vramValid = false;
+        s.check(vram_flip_validate(d) == kVfNotValid, "unvalidated VRAM rejects with kVfNotValid");
+    }
+    {
+        VramFlipIn d = base; d.liveSeed = 8u;
+        s.check(vram_flip_validate(d) == kVfSeedStale, "CPU seed mismatch rejects with kVfSeedStale");
+    }
+    {
+        VramFlipIn d = base; d.pipeReady = false;
+        s.check(vram_flip_validate(d) == kVfPipeNotReady, "unready pipe rejects with kVfPipeNotReady");
+    }
+    {
+        VramFlipIn d = base; d.pipeDcc = true;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "DCC pipe rejects with kVfTiledOrDcc");
+    }
+    {
+        VramFlipIn d = base; d.surfFmt = 0x58585858u;
+        s.check(vram_flip_validate(d) == kVfFormat, "unknown surface FourCC rejects with kVfFormat");
+    }
+    {
+        VramFlipIn d = base; d.surfW = 32u;
+        s.check(vram_flip_validate(d) == kVfGeom, "geometry mismatch rejects with kVfGeom");
+    }
+    {
+        VramFlipIn d = base; d.vramPitch = 280u;
+        s.check(vram_flip_validate(d) == kVfPitch, "non-256B pitch rejects with kVfPitch");
+    }
+    {
+        VramFlipIn d = base; d.vramPitch = 512u; d.boSize = 512ull * 8ull;
+        s.check(vram_flip_validate(d) == kVfAdmit,
+                "wider 256B-aligned vramPitch != pipePitchPx*bpe is admitted for atomic HUBP pitch update");
+    }
+    {
+        VramFlipIn d = base; d.vramPitch = (kVramFlipMaxPitchPx + 64u) * 4u;
+        d.boSize = static_cast<uint64_t>(d.vramPitch) * d.surfH;
+        s.check(vram_flip_validate(d) == kVfPitch,
+                "vramPitch exceeding 14-bit HUBP pitch ceiling rejects with kVfPitch");
+    }
+    {
+        VramFlipIn d = base; d.vramPitch = 512u; d.boSize = 256ull * 8ull;
+        s.check(vram_flip_validate(d) == kVfBounds,
+                "wider vramPitch exceeding boSize rejects with kVfBounds");
+    }
+    {
+        VramFlipIn d = base; d.gpuMc += 128ull;
+        s.check(vram_flip_validate(d) == kVfAlign, "non-256B MC alignment rejects with kVfAlign");
+    }
+    {
+        VramFlipIn d = base; d.boSize = 1024u;
+        s.check(vram_flip_validate(d) == kVfBounds, "undersized BO rejects with kVfBounds");
+    }
+    {
+        VramFlipIn d = base; d.gpuMc = 0x0001010000000000ull; // 49-bit
+        s.check(vram_flip_validate(d) == kVfAperture, ">48-bit MC rejects with kVfAperture");
+    }
+    {
+        VramFlipIn d = base; d.gpuMc = 0x0000060000000000ull; // outside scanoutHi
+        s.check(vram_flip_validate(d) == kVfAperture, "MC outside scanout window rejects with kVfAperture");
+    }
+    {
+        VramFlipIn d = base; d.gpuMc = d.fallbackMc;
+        s.check(vram_flip_validate(d) == kVfConsoleHit, "console-overlapping MC rejects with kVfConsoleHit");
+    }
+}
+
+void test_vram_flip_primary_and_secondary_flow(Suite &s) {
+    // 1. Primary (HDR10 RGhA, pure VRAM BO with sm == 0) + Secondary concurrent VRAM flip.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk && env.pipeMap.count == 2u,
+                "dual-pipe adopt & arm succeeds for VRAM flip test");
+
+        // Configure primary HUBP0 for HDR10 RGBA16F and txn1 IOSurface for RGhA without SysMem (sm == 0).
+        env.primaryPlaneFmt = kPlaneFmtABGR16161616F;
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 64ull * 8ull);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, 64ull * 8ull);
+        env.mem.wr<uint64_t>(env.resAddr + kResSysMem, 0ull); // Pure VRAM BO!
+
+        constexpr uint64_t kBo1Tok = 0xB001ull;
+        constexpr uint64_t kBo2Tok = 0xB002ull;
+        constexpr uint64_t kBoSecTok = 0xB011ull;
+        constexpr uint64_t kBo1Mc = 0x0000020010000000ull; // >4 GiB
+        constexpr uint64_t kBo2Mc = 0x0000020020000000ull;
+        constexpr uint64_t kBoSecMc = 0x0000030030000000ull;
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo1Tok, kBo1Mc, 512ull * 8ull, 512u, 64u, 8u, false, 1ull, true, true, 10u, 9u
+        };
+
+        // Submit prepares BO1 (syncs seed & sets vramValid).
+        uint64_t ret = 0ull;
+        uint64_t subArg[1] = { env.txnAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.boPrepareCalls == 1u &&
+                env.boByRes[env.resAddr].vramValid && env.boByRes[env.resAddr].syncedSeed == 10u,
+                "submit_prepare syncs pure-VRAM BO even when kResSysMem == 0");
+
+        // First perform flips BO1 on Display 0 without any BAR0 console write.
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0] = env.hwByDisp[0].fallbackMc;
+        uint64_t perfArg[1] = { env.txnAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.consoleWrites == 0ull &&
+                env.dispFlipOwned && env.hwLastMc[0] == kBo1Mc && env.boRefs[kBo1Tok] == 1 &&
+                env.vblWroteCount == 1u,
+                "primary performTransaction performs zero-copy HDR10 48-bit VRAM flip & retains BO1");
+
+        // isTransactionComplete returns 0 while flip is pending on Display 0, then 1 once latched.
+        uint64_t compArg[1] = { env.txnAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg, 1u, &ret) == 1 &&
+                ret == 0ull && env.boRefs[kBo1Tok] == 1,
+                "isTransactionComplete returns 0 while flip has not yet latched");
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo1Tok] == 1,
+                "isTransactionComplete returns 1 once HUBP latches BO1 and keeps BO1 retained");
+
+        // Same-BO re-flip keeps single refcount.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.boRefs[kBo1Tok] == 1 &&
+                env.flipTable.vramSameBo == 1ull,
+                "re-flipping same BO maintains single active refcount");
+
+        // Flip to BO2: BO1 moves to retiring ring until BO2 latches!
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo2Tok, kBo2Mc, 512ull * 8ull, 512u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0] = kBo1Mc;
+        uint64_t perfArg2[1] = { env.txn2Addr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg2, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kBo2Mc &&
+                env.boRefs[kBo1Tok] == 1 && env.boRefs[kBo2Tok] == 1,
+                "flipping BO2 keeps BO1 retained while HUBP earliest surface is still BO1");
+
+        // Still pending while earliest == kBo1Mc; once earliest == kBo2Mc, BO1 is retired!
+        uint64_t compArg2[1] = { env.txn2Addr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg2, 1u, &ret) == 1 &&
+                ret == 0ull && env.boRefs[kBo1Tok] == 1,
+                "BO1 stays retained while hardware scanout is still on BO1");
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = kBo2Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg2, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo1Tok] == 0 && env.boRefs[kBo2Tok] == 1 &&
+                env.boLeakCount[kBo1Tok] == 0u,
+                "BO1 refcount retires cleanly (leak=false) once BO2 latches on VBLANK");
+
+        // Secondary Display 1 flips concurrently alongside Primary Display 0!
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 64ull * 4ull);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, 64ull * 4ull);
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoSecTok, kBoSecMc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.hwFlipLatched[1] = true;
+        env.hwEarliestMc[1] = kBoSecMc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.secWrites == 0ull &&
+                env.hwLastMc[1] == kBoSecMc && env.boRefs[kBoSecTok] == 1,
+                "secondary Display 1 performs zero-copy VRAM flip on HUBP1 concurrently with Primary");
+
+        // Primary modeset restores/drops only Display 0 without disturbing Display 1!
+        flip_teardown_disp_flow(env, 0u, true, false);
+        s.check(env.boRefs[kBo2Tok] == 0 && env.boRefs[kBoSecTok] == 1 && !env.dispFlipOwned &&
+                env.restoreFallbackCalls == 1u && env.hwLastMc[0] == env.hwByDisp[0].fallbackMc,
+                "flip_teardown_disp_flow(0) tears down Display 0 and restores consoleMc without disturbing Display 1");
+
+        // Secondary incomplete-drain teardown leaks BO safely so freed pages aren't reused under live DCN!
+        flip_teardown_disp_flow(env, 1u, false, /*leak=*/true);
+        s.check(env.boRefs[kBoSecTok] == 0 && env.boLeakCount[kBoSecTok] == 1u,
+                "secondary teardown with drained=false leaks BO safely");
+    }
+
+    // 2. Bounded timeout, fallback restoration to SysMem BAR0 copy, kill-switch, and hang leak.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "fallback & timeout test adopts & arms cleanly");
+        constexpr uint64_t kBoTok = 0xB020ull;
+        constexpr uint64_t kBoMc  = 0x0000010500000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoTok, kBoMc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        uint64_t ret = 0ull;
+        uint64_t subArg[1] = { env.txnAddr };
+        uint64_t perfArg[1] = { env.txnAddr };
+        uint64_t compArg[1] = { env.txnAddr };
+        (void)hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret);
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0] = env.hwByDisp[0].fallbackMc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped,
+                "initial VRAM flip queued with stalled VBLANK");
+        // Advance 105 ms past kFlipCompleteTimeoutNs: bounded completion prevents display hang!
+        env.nowNs += 105ull * 1000000ull;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg, 1u, &ret) == 1 &&
+                ret == 1ull && env.flipTable.txnTimeouts == 1ull && env.boRefs[kBoTok] == 1,
+                "isTransactionComplete completes within 100 ms timeout bound when VBLANK pauses");
+
+        // Next frame loses BO -> restores fallbackMc, clears dispFlipOwned, and copies via SysMem BAR0!
+        env.boByRes.erase(env.resAddr);
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.consoleWrites == 8ull &&
+                !env.dispFlipOwned && env.restoreFallbackCalls == 1u &&
+                env.hwLastMc[0] == env.hwByDisp[0].fallbackMc && env.boRefs[kBoTok] == 1,
+                "losing BO restores HUBP fallbackMc and falls back cleanly to SysMem BAR0 copy");
+
+        // Advance 260 ms past kFlipRetireTimeoutNs: retired kBoTok releases safely.
+        env.nowNs += 260ull * 1000000ull;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBoTok] == 0,
+                "retired BO releases after 250 ms bounded retire timeout even without VBLANK poll");
+
+        // Kill-switch garnet-disp-vram-flip=0 forces SysMem BAR0 path even when valid BO exists.
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoTok, kBoMc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.vramFlipEnabled = false;
+        const uint64_t flipsBefore = env.programFlipCalls;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.programFlipCalls == flipsBefore &&
+                env.consoleWrites == 16ull,
+                "garnet-disp-vram-flip=0 kill-switch cleanly disables VRAM flip and uses SysMem BAR0 path");
+
+        // Hang disarm with active VRAM BO queues deferred leak=true release asynchronously.
+        env.vramFlipEnabled = true;
+        env.syncFlipRelease = false;
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = kBoMc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.boRefs[kBoTok] == 1,
+                "re-armed VRAM flip holds kBoTok prior to hang");
+        env.isHung = true;
+        s.check(hung_latched_flow(env) && env.boRefs[kBoTok] == 0 &&
+                env.boLeakCount[kBoTok] == 1u && env.deferredFlipBatchCalls == 1u,
+                "hung_latched_flow defers leak=true BO release asynchronously without holding locks");
+    }
+}
+
+void test_vram_flip_hardening_quarantine_and_authoritative(Suite &s) {
+    // 1. Non-authoritative (writeGen==0) and busy producer reject cleanly.
+    const VramFlipIn base = make_valid_vram_flip_in();
+    {
+        VramFlipIn d = base; d.writeGen = 0ull;
+        s.check(vram_flip_validate(d) == kVfNotAuthoritative,
+                "SysMem-authoritative BO (writeGen==0) rejects with kVfNotAuthoritative");
+    }
+    {
+        VramFlipIn d = base; d.producerReady = false;
+        s.check(vram_flip_validate(d) == kVfProducerBusy,
+                "in-flight GPU producer rejects with kVfProducerBusy");
+    }
+
+    // 2. Retire timeout while HUBP still scans BO quarantines it (zero UAF) and releases once off-screen.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "quarantine test adopts & arms cleanly");
+        constexpr uint64_t kBo1Tok = 0xB101ull;
+        constexpr uint64_t kBo2Tok = 0xB102ull;
+        constexpr uint64_t kBo1Mc  = 0x0000010600000000ull;
+        constexpr uint64_t kBo2Mc  = 0x0000010700000000ull;
+        uint64_t ret = 0ull;
+        uint64_t subArg[1]  = { env.txnAddr };
+        uint64_t perfArg[1] = { env.txnAddr };
+        uint64_t perfArg2[1] = { env.txn2Addr };
+        uint64_t compArg2[1] = { env.txn2Addr };
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        (void)hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret);
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0]  = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.boRefs[kBo1Tok] == 1,
+                "BO1 flipped and retained");
+
+        // Flip to BO2 while HUBP earliestMc stays stuck on BO1.
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo2Tok, kBo2Mc, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0]  = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg2, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.boRefs[kBo1Tok] == 1 && env.boRefs[kBo2Tok] == 1,
+                "BO2 flipped while BO1 stays retiring");
+
+        // Advance 260 ms past kFlipRetireTimeoutNs while HUBP still reports earliestMc == kBo1Mc:
+        // BO1 MUST be quarantined (boRefs == 1, NOT recycled into pool)!
+        env.nowNs += 260ull * 1000000ull;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg2, 1u, &ret) == 1 &&
+                env.boRefs[kBo1Tok] == 1 && env.flipTable.boQuarantined == 1ull &&
+                env.flipTable.s[0].quarantineCount == 1u,
+                "retire timeout while HUBP still scans BO1 quarantines BO1 instead of recycling");
+
+        // Once HUBP moves off BO1 to BO2, the next poll releases BO1 cleanly (leak=false).
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0]  = kBo2Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg2, 1u, &ret) == 1 &&
+                env.boRefs[kBo1Tok] == 0 && env.boLeakCount[kBo1Tok] == 0u &&
+                env.flipTable.s[0].quarantineCount == 0u,
+                "quarantined BO1 releases cleanly once HUBP moves to BO2");
+
+        // 3. Fallback copies SysMem to console BEFORE restoring HUBP to fallbackMc.
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo2Tok, kBo2Mc, 256ull * 8ull, 256u, 64u, 8u, true, 0ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.flipTable.staleRejects == 1ull &&
+                env.restoreFallbackCalls == 1u && env.consoleWritesAtRestore == 8ull,
+                "non-authoritative BO falls back, copies SysMem to console BEFORE restoring HUBP");
+
+        // 4. Deferred primary modeset teardown under fFbLock defers BO release and leaks on restore failure.
+        constexpr uint64_t kBo3Tok = 0xB103ull;
+        constexpr uint64_t kBo3Mc  = 0x0000010800000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo3Tok, kBo3Mc, 256ull * 8ull, 256u, 64u, 8u, true, 3ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped,
+                "re-flipped BO3 before deferred teardown test");
+        env.restoreFallbackShouldFail = true;
+        const uint32_t defBefore = env.deferredFlipBatchCalls;
+        flip_teardown_disp_flow(env, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
+        s.check(env.deferredFlipBatchCalls > defBefore && env.boRefs[kBo3Tok] == 0 &&
+                env.boLeakCount[kBo3Tok] == 1u,
+                "syncRelease=false defers BO release and forces leak=true when HW restore fails");
+    }
+}
+
+void test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(Suite &s) {
+    // 1. Dynamic 256B-aligned pitch programming, kVfProducerBusy frontbuffer hold,
+    //    and on-demand fallback pageoff (kill-switch / RGhA format / tiled pipe).
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "dynamic-pitch & busy-hold test adopts & arms cleanly");
+
+        constexpr uint64_t kBo1Tok = 0xB201ull;
+        constexpr uint64_t kBo1Mc  = 0x0000020110000000ull;
+        constexpr uint64_t kBo2Tok = 0xB202ull;
+        constexpr uint64_t kBo2Mc  = 0x0000020120000000ull;
+        uint64_t ret = 0ull;
+        uint64_t subArg[1]   = { env.txnAddr };
+        uint64_t perfArg[1]  = { env.txnAddr };
+        uint64_t subArg2[1]  = { env.txn2Addr };
+        uint64_t perfArg2[1] = { env.txn2Addr };
+        uint64_t compArg2[1] = { env.txn2Addr };
+
+        // First frame: BO1 has vramPitch=512 (pitchPx=128 != console fallbackPitchPx=64).
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo1Tok, kBo1Mc, 512ull * 8ull, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.boGpuDirty = true;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.boPrepareCalls == 1u && env.boPageoffCalls == 0u,
+                "hot direct VRAM flip submit skips fallback pageoff");
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0]  = kBo1Mc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kBo1Mc &&
+                env.hwLastPitchPx[0] == 128u && env.boRefs[kBo1Tok] == 1 && env.consoleWrites == 0ull,
+                "wider 256B-aligned BO programs HUBP surface pitchPx=128 atomically");
+
+        // Second frame: GPU producer exceeds 1 vblank (~16 ms) while BO1 is active -> hold BO1!
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBo2Tok, kBo2Mc, 512ull * 8ull, 512u, 64u, 8u, true, 2ull, false, true, 1u, 1u
+        };
+        env.prepareProducerBusy = true;
+        env.boGpuDirty = true;
+        const uint32_t vblBefore = env.vblWroteCount;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg2, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.boPageoffCalls == 0u,
+                "producer-busy submit with active VRAM frontbuffer skips fallback pageoff");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg2, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramHeldBusy && env.consoleWrites == 0ull &&
+                env.restoreFallbackCalls == 0u && env.dispFlipOwned &&
+                env.boRefs[kBo1Tok] == 1 && env.boRefs[kBo2Tok] == 0 &&
+                env.hwLastMc[0] == kBo1Mc && env.hwLastPitchPx[0] == 128u &&
+                env.flipTable.vramHeldBusy == 1ull && env.vblWroteCount == vblBefore + 1u,
+                "kVfProducerBusy with active VRAM flip holds live frontbuffer without console restore or SysMem copy");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, compArg2, 1u, &ret) == 1 &&
+                ret == 1ull && env.boRefs[kBo1Tok] == 1,
+                "isTransactionComplete returns 1 immediately for busy-held frame while BO1 stays pinned");
+
+        // True non-busy fallback: RGhA surface when 8-BPP DML budget is unavailable triggers
+        // on-demand pageoff in submit_prepare and restores fallbackMc + fallbackPitchPx=64 after console copy.
+        env.prepareProducerBusy = false;
+        env.dmlShouldFail8Bpp = true;
+        env.boGpuDirty = true;
+        const uint64_t origSrcAddr = env.srcAddr;
+        constexpr uint64_t kRghaSrcAddr = 0xffffff8000310000ull;
+        env.mem.alloc(kRghaSrcAddr, 64u * 8u * 8u);
+        env.srcAddr = kRghaSrcAddr;
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 64ull * 8ull);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, 64ull * 8ull);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, 64ull * 8ull * 8ull);
+        const uint32_t prepBefore = env.boPrepareCalls;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                ret == kWillPerform && env.boPrepareCalls == prepBefore &&
+                env.boPageoffCalls == 1u && env.flipTable.fallbackPageoff == 1ull,
+                "RGhA on 8-bit pipe skips prepare_scanout_bo and triggers on-demand fallback pageoff");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.consoleWrites > 0ull &&
+                !env.dispFlipOwned && env.restoreFallbackCalls == 1u &&
+                env.hwLastMc[0] == env.hwByDisp[0].fallbackMc && env.hwLastPitchPx[0] == 64u,
+                "fallback copy restores both fallbackMc and console fallbackPitchPx=64");
+
+        // Restore BGRA surface for kill-switch and tiled/first-frame busy pageoff checks.
+        env.srcAddr = origSrcAddr;
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, env.consoleStride);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, env.consoleStride);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, sizeof(env.consoleBuf));
+
+        // Kill-switch garnet-disp-vram-flip=0 triggers on-demand pageoff for GPU-dirty BO.
+        env.vramFlipEnabled = false;
+        env.boGpuDirty = true;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                env.boPageoffCalls == 2u && env.flipTable.fallbackPageoff == 2ull,
+                "garnet-disp-vram-flip=0 triggers on-demand fallback pageoff before SysMem copy");
+
+        // First-frame producerBusy when !sl.vramActive cannot hold -> triggers pageoff + SysMem copy.
+        env.vramFlipEnabled = true;
+        env.prepareProducerBusy = true;
+        env.boGpuDirty = true;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                env.boPageoffCalls == 3u && env.flipTable.fallbackPageoff == 3ull,
+                "producerBusy with no active VRAM frontbuffer triggers fallback pageoff");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied,
+                "producerBusy with no active VRAM frontbuffer falls back cleanly to SysMem copy");
+
+        // Tiled/DCC pipe triggers on-demand pageoff.
+        env.prepareProducerBusy = false;
+        env.boGpuDirty = true;
+        env.hwByDisp[0].dcc = true;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
+                env.boPageoffCalls == 4u && env.flipTable.fallbackPageoff == 4ull,
+                "DCC-enabled pipe triggers on-demand fallback pageoff");
+    }
+
+    // 2. Multi-head (displays 0..2) independent VRAM flips with distinct pitches & restores.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "multi-head pitch test adopts & arms cleanly");
+        // Register a third display pipe (dispIdx=2, HUBP2, fallbackPitchPx=128).
+        constexpr uint64_t kPipe3Addr = 0xffffff8000043000ull;
+        constexpr uint64_t kFb3Addr   = 0xffffff8000053000ull;
+        env.pipes[2] = kPipe3Addr;
+        env.nPipes   = 3u;
+        s.check(pipe_map_insert(env.pipeMap, kPipe3Addr, kFb3Addr, 2u, 2u),
+                "third display pipe registered in PipeFbMap");
+
+        uint64_t ret = 0ull;
+        uint64_t perfArg[1] = { env.txnAddr };
+        constexpr uint64_t kBoD0 = 0xB300ull, kMcD0 = 0x0000020210000000ull;
+        constexpr uint64_t kBoD1 = 0xB301ull, kMcD1 = 0x0000020220000000ull;
+        constexpr uint64_t kBoD2 = 0xB302ull, kMcD2 = 0x0000020230000000ull;
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoD0, kMcD0, 512ull * 8ull, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcD0 &&
+                env.hwLastPitchPx[0] == 128u,
+                "display 0 flips with pitchPx=128");
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoD1, kMcD1, 768ull * 8ull, 768u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[1] == kMcD1 &&
+                env.hwLastPitchPx[1] == 192u,
+                "display 1 flips independently with pitchPx=192");
+
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoD2, kMcD2, 1024ull * 8ull, 1024u, 64u, 8u, true, 3ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, kPipe3Addr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[2] == kMcD2 &&
+                env.hwLastPitchPx[2] == 256u,
+                "display 2 flips independently with pitchPx=256");
+
+        flip_teardown_disp_flow(env, 2u, /*restoreHw=*/true, /*leak=*/false);
+        s.check(env.hwLastMc[2] == env.hwByDisp[2].fallbackMc && env.hwLastPitchPx[2] == 128u &&
+                env.hwLastMc[0] == kMcD0 && env.hwLastMc[1] == kMcD1 &&
+                env.boRefs[kBoD2] == 0 && env.boRefs[kBoD1] == 1 && env.boRefs[kBoD0] == 1,
+                "display 2 teardown restores its own fallbackMc + fallbackPitchPx=128 without disturbing displays 0..1");
+
+        flip_teardown_flow(env, /*restoreHw=*/true, /*syncRelease=*/true, /*leak=*/false);
+        s.check(env.hwLastMc[0] == env.hwByDisp[0].fallbackMc && env.hwLastPitchPx[0] == 64u &&
+                env.hwLastMc[1] == env.hwByDisp[1].fallbackMc && env.hwLastPitchPx[1] == 64u &&
+                env.boRefs[kBoD0] == 0 && env.boRefs[kBoD1] == 0,
+                "full flip_teardown_flow restores fallbackMc + fallbackPitchPx on all remaining heads");
+    }
+
+    // 3. Display 0 teardown leaves dispFlipOwned == false; modeset/DPMS restore under
+    //    transitionBusy == true succeeds cleanly with zero BO leak while blocking new flips.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "preemption & modeset-transition restore test adopts & arms cleanly");
+        uint64_t ret = 0ull;
+        uint64_t perfArg[1] = { env.txnAddr };
+        constexpr uint64_t kBoA = 0xB401ull, kMcA = 0x0000020310000000ull;
+        constexpr uint64_t kBoB = 0xB402ull, kMcB = 0x0000020320000000ull;
+
+        // Flip BO A on Display 0, then tear down Display 0 cleanly.
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoA, kMcA, 512ull * 8ull, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.dispFlipOwned && env.boRefs[kBoA] == 1,
+                "Display 0 claims dispFlipOwned on active VRAM flip");
+        flip_teardown_disp_flow(env, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
+        s.check(!env.dispFlipOwned && env.hwLastMc[0] == env.hwByDisp[0].fallbackMc &&
+                env.hwLastPitchPx[0] == 64u && env.boRefs[kBoA] == 0 && env.boLeakCount[kBoA] == 0u,
+                "Display 0 restore clears dispFlipOwned and retires BO without leak");
+
+        // Flip BO B on Display 0, then enter modeset/DPMS transitionBusy=true and restore!
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoB, kMcB, 512ull * 8ull, 512u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.dispFlipOwned && env.boRefs[kBoB] == 1,
+                "Display 0 flips BO B prior to modeset/DPMS transition");
+        env.transitionBusy = true;
+        // Concurrent performTransaction is still blocked by transitionBusy.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfTransition && env.boRefs[kBoB] == 1,
+                "transitionBusy still blocks concurrent performTransaction from re-flipping");
+        // Modeset/DPMS caller invokes flip_teardown_disp_flow(0, restoreHw=true) while holding transitionBusy.
+        flip_teardown_disp_flow(env, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
+        s.check(!env.dispFlipOwned && env.hwLastMc[0] == env.hwByDisp[0].fallbackMc &&
+                env.hwLastPitchPx[0] == 64u && env.boRefs[kBoB] == 0 && env.boLeakCount[kBoB] == 0u,
+                "modeset/DPMS restore under transitionBusy restores console + pitch and releases BO with leak=false");
+    }
+}
+
+void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
+    // 1. Display 1 HDMI (10-bpc console fallbackFmt=10) flips BGRA8 zero-copy via dynamic format switch
+    //    (CNVC=8, swapRb=false), and restores fallbackFmt=10 cleanly on teardown.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        env.hwByDisp[1].fmt = kPlaneFmtARGB2101010;
+        env.hwByDisp[1].fallbackFmt = kPlaneFmtARGB2101010;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk && env.pipeMap.count == 2u,
+                "HDMI secondary dynamic format switch test adopts & arms cleanly");
+
+        constexpr uint64_t kBoSec = 0xB501ull;
+        constexpr uint64_t kMcSec = 0x0000020410000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoSec, kMcSec, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        uint64_t ret = 0ull;
+        uint64_t arg[1] = { env.txn2Addr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.boPrepareCalls == 1u && env.dmlBppCalls == 0u,
+                "BGRA8 on 10-bpc HDMI secondary prepares direct VRAM BO without 8-BPP DML churn");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.secWrites == 0ull &&
+                env.hwLastMc[1] == kMcSec && env.hwLastCnvcFmt[1] == kPlaneFmtARGB8888 &&
+                !env.hwLastSwapRb[1] && !env.hwLastHdr10Fp16[1] &&
+                env.flipTable.s[1].fallbackFmt == kPlaneFmtARGB2101010,
+                "BGRA8 on 10-bpc HDMI secondary switches HUBP/CNVC dynamically to 8 and records fallbackFmt=10");
+
+        flip_teardown_disp_flow(env, 1u, /*restoreHw=*/true, /*leak=*/false);
+        s.check(env.hwLastMc[1] == env.hwByDisp[1].fallbackMc &&
+                env.hwLastCnvcFmt[1] == kPlaneFmtARGB2101010 && !env.hwLastSwapRb[1] &&
+                env.boRefs[kBoSec] == 0,
+                "HDMI secondary teardown restores original 10-bpc fallbackFmt=10 cleanly");
+    }
+
+    // 2. Display 0 HDR10 linear FP16 ('RGhA') -> 8-BPP DML upgrade -> CNVC=25 + swapRb + hdr10Fp16
+    //    -> switch to 'w30r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
+    //    -> fallback to SysMem copy uses console fallbackFmt=8 (never stale 25) and restores fallbackFmt=8.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.primaryPlaneFmt = kPlaneFmtARGB8888;
+        env.hwByDisp[0].fallbackFmt = kPlaneFmtARGB8888;
+        env.hwByDisp[0].hdr10Active = true;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "HDR10 FP16 dynamic switch test adopts & arms cleanly");
+
+        const uint64_t rghaSrcAddr = 0xFFFFFF8000390000ull;
+        const uint64_t rghaBpr = 64ull * 8ull;
+        const uint64_t rghaBytes = rghaBpr * 8ull;
+        env.mem.alloc(rghaSrcAddr, rghaBytes);
+        uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+        const uint16_t pxWhite[4] = { 0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u };
+        for (size_t i = 0u; i < 64u * 8u; ++i) {
+            std::memcpy(rghaSrc + i * 8u, pxWhite, 8u);
+        }
+        env.srcAddr = rghaSrcAddr;
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+
+        constexpr uint64_t kBoFp16 = 0xB601ull;
+        constexpr uint64_t kMcFp16 = 0x0000020510000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoFp16, kMcFp16, rghaBytes, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+
+        uint64_t ret = 0ull;
+        uint64_t arg[1] = { env.txnAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppCalls == 1u && env.dmlBppByDisp[0] == 8u && env.boPrepareCalls == 1u,
+                "RGhA submit upgrades DML 2.1 to 8-BPP BEFORE HUBP format switch");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.consoleWrites == 0ull &&
+                env.hwLastMc[0] == kMcFp16 && env.hwLastPitchPx[0] == 64u &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtABGR16161616F &&
+                env.hwLastSwapRb[0] && env.hwLastHdr10Fp16[0] &&
+                env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
+                "RGhA on HDR10 pipe programs CNVC=25 + HUBPRET swapRb + hardware PQ/gamut (hdr10Fp16=true) and retains fallbackFmt=8");
+
+        // Switch to pre-encoded PQ 'w30r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtW30R);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 256ull);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, 256ull);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, sizeof(env.consoleBuf));
+        constexpr uint64_t kBoW30r = 0xB602ull;
+        constexpr uint64_t kMcW30r = 0x0000020520000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoW30r, kMcW30r, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppByDisp[0] == 8u,
+                "first 4-BPP submit keeps 8-BPP DML budget until HUBP finishes flipping off FP16");
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = kMcFp16;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.hwLastMc[0] == kMcW30r &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtARGB2101010 &&
+                !env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0] &&
+                env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
+                "w30r switches HUBP/CNVC to 10, clears swapRb/hdr10Fp16, and preserves original fallbackFmt=8");
+
+        // Second 4-BPP submit now sees primaryPlaneFmt == 10 != 25 -> reclaims 4-BPP DML safely!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppByDisp[0] == 4u && env.dmlBppCalls == 2u,
+                "subsequent 4-BPP submit reclaims 4-BPP DML budget safely after HUBP left FP16");
+
+        // Switch back to FP16, then drop BO -> fallback SysMem RGhA copy MUST convert for fallbackFmt=8
+        // (NOT stale live fmt=25!) and restore HUBP to fallbackMc + fallbackFmt=8!
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoFp16, kMcFp16, rghaBytes, 512u, 64u, 8u, true, 3ull, true, true, 1u, 1u
+        };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.primaryPlaneFmt == kPlaneFmtABGR16161616F,
+                "pipe re-enters live FP16 (fmt=25) prior to fallback check");
+        env.boByRes.erase(env.resAddr);
+        std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.consoleWrites > 0ull &&
+                env.hwLastMc[0] == env.hwByDisp[0].fallbackMc &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtARGB8888 &&
+                !env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0] &&
+                env.primaryPlaneFmt == kPlaneFmtARGB8888,
+                "fallback from active FP16 VRAM flip converts SysMem for console fallbackFmt=8 and restores HW cleanly");
+    }
+
+    // 3. Honest VBL-armed fail-closed guard (kVfNoVbl) & secondary VBL lifecycle:
+    //    - Unarmed secondary VBL fails closed to synchronous SysMem copy (no flipPending stall).
+    //    - Armed secondary VBL admits zero-copy flip, waits honestly until hwFlipLatched, and
+    //      drains cleanly if VBL is disarmed mid-flight during teardown/defer.
+    {
+        VramFlipIn noVbl = make_valid_vram_flip_in();
+        noVbl.pipeVblArmed = false;
+        s.check(vram_flip_validate(noVbl) == kVfNoVbl,
+                "vram_flip_validate rejects pipe without armed VBL interrupt with kVfNoVbl");
+
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        env.hwByDisp[1].vblArmed = false;
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk && env.pipeMap.count == 2u,
+                "VBL fail-closed test adopts & arms cleanly");
+
+        constexpr uint64_t kBoNoVbl = 0xB701ull;
+        constexpr uint64_t kMcNoVbl = 0x0000020610000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoNoVbl, kMcNoVbl, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.boGpuDirty = true;
+        uint64_t ret = 0ull;
+        uint64_t arg[1] = { env.txn2Addr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.boPrepareCalls == 0u && env.boPageoffCalls == 1u,
+                "unarmed secondary VBL skips direct VRAM prepare and runs on-demand pageoff");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied && env.flipTable.rejects[kVfNoVbl] == 1ull &&
+                !env.flipTable.s[1].flipPending && env.boRefs[kBoNoVbl] == 0,
+                "unarmed secondary VBL fails closed with kVfNoVbl to SysMem copy with flipPending=false");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                ret == 1ull,
+                "unarmed secondary VBL completes immediately without parking transaction_wait_gated");
+
+        // Now arm secondary VBL: flip is admitted, waits honestly while unlatched, and completes on latch.
+        env.hwByDisp[1].vblArmed = true;
+        env.hwFlipLatched[1] = false;
+        env.hwEarliestMc[1] = env.hwByDisp[1].fallbackMc;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.boPrepareCalls == 1u &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.flipTable.s[1].flipPending,
+                "armed secondary VBL admits zero-copy VRAM flip");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                ret == 0ull,
+                "armed secondary VBL honestly returns 0 while HUBP flip is still unlatched");
+        env.hwFlipLatched[1] = true;
+        env.hwEarliestMc[1] = kMcNoVbl;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                ret == 1ull && !env.flipTable.s[1].flipPending,
+                "armed secondary VBL returns 1 once HUBP latches new frontbuffer");
+
+        // If VBL is disarmed mid-flight (e.g. hot-unplug / defer teardown), in-flight wait drains cleanly.
+        constexpr uint64_t kBoNoVbl2 = 0xB702ull;
+        constexpr uint64_t kMcNoVbl2 = 0x0000020620000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoNoVbl2, kMcNoVbl2, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+        };
+        env.hwFlipLatched[1] = false;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped && env.flipTable.s[1].flipPending,
+                "second armed secondary flip enters flipPending");
+        env.hwByDisp[1].vblArmed = false;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg, 1u, &ret) == 1 &&
+                ret == 1ull && !env.flipTable.s[1].flipPending && env.boRefs[kBoNoVbl] == 1,
+                "mid-flight VBL disarm unblocks transaction wait while keeping old BO pinned until HUBP moves");
+    }
+
+    // 4. Async non-blocking 8-BPP DML transition: first RGhA frame queues async upgrade & falls back
+    //    cleanly to SysMem copy + pageoff; once async worker sets dmlBppByDisp[0]=8, next frame flips zero-copy.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.hwByDisp[0].hdr10Active = true;
+        env.dmlShouldFail8Bpp = true; // simulates async worker not yet complete on Frame 1
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "async 8-BPP transition test adopts & arms cleanly");
+
+        const uint64_t rghaSrcAddr = 0xFFFFFF80003A0000ull;
+        constexpr uint64_t rghaBpr = 64ull * 8ull;
+        constexpr uint64_t rghaBytes = rghaBpr * 8ull;
+        env.mem.alloc(rghaSrcAddr, rghaBytes);
+        uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+        const uint16_t pxWhite[4] = { 0x3C00u, 0x3C00u, 0x3C00u, 0x3C00u };
+        for (size_t i = 0u; i < 64u * 8u; ++i) {
+            std::memcpy(rghaSrc + i * 8u, pxWhite, 8u);
+        }
+        env.srcAddr = rghaSrcAddr;
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+        constexpr uint64_t kBoAsync = 0xB801ull;
+        constexpr uint64_t kMcAsync = 0x0000020710000000ull;
+        env.boByRes[env.resAddr] = ScanoutBoFlow{
+            kBoAsync, kMcAsync, rghaBytes, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+        };
+        env.boGpuDirty = true;
+
+        uint64_t ret = 0ull;
+        uint64_t arg[1] = { env.txnAddr };
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppCalls == 1u && env.boPrepareCalls == 0u && env.boPageoffCalls == 1u &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied,
+                "Frame 1 queues async 8-BPP DML transition and falls back to SysMem copy + pageoff cleanly");
+
+        // Async worker completes and marks 8-BPP ready; Frame 2 flips native 8-BPP FP16 zero-copy.
+        env.dmlBppByDisp[0] = 8u;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.boPrepareCalls == 1u &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtABGR16161616F &&
+                env.hwLastSwapRb[0] && env.hwLastHdr10Fp16[0],
+                "Frame 2 flips native 8-BPP HDR10 FP16 zero-copy once async DML worker finishes");
+    }
+}
+
+void test_sw64kb2d_tiled_vram_flip_and_linear_restore(Suite &s) {
+    // 1. Pure vram_flip_validate checks for GFX12 SW_64KB_2D (boSwMode=3).
+    VramFlipIn vin {};
+    vin.enabled       = true;
+    vin.hasBo         = true;
+    vin.vramValid     = true;
+    vin.writeGen      = 1ull;
+    vin.producerReady = true;
+    vin.gpuMc         = 0x0000010001000000ull; // 64 KiB aligned
+    vin.surfW         = 1920u;
+    vin.surfH         = 1080u;
+    vin.surfBpr       = 1920u * 4u;
+    vin.surfBpe       = 4u;
+    vin.surfFmt       = kFmtBGRA;
+    vin.surfPlanes    = 1u;
+    vin.vramPitch     = 1920u * 4u; // 1920 px is multiple of 128
+    vin.boSize        = static_cast<uint64_t>(vin.vramPitch) * 1152ull; // 1080 aligned up to 128 = 1152
+    vin.boWidth       = 1920u;
+    vin.boHeight      = 1080u;
+    vin.pipeReady     = true;
+    vin.pipeVblArmed  = true;
+    vin.pipeW         = 1920u;
+    vin.pipeH         = 1080u;
+    vin.pipePitchPx   = 1920u;
+    vin.pipeFmt       = kPlaneFmtARGB8888;
+    vin.pipeSwMode    = 0u;
+    vin.pipeDcc       = false;
+    vin.scanoutLo     = 0x0000010000000000ull;
+    vin.scanoutHi     = 0x0000050000000000ull;
+    vin.boSwMode      = kVramFlipSw64k2d;
+    vin.tiledDmlReady = true;
+    vin.tiledAllowed  = true;
+
+    s.check(vram_flip_validate(vin) == kVfAdmit,
+            "vram_flip_validate admits valid 64KiB-aligned 128px-pitched SW_64KB_2D BO");
+
+    // Kill-switch (tiledAllowed=false) must fail closed.
+    auto badKill = vin;
+    badKill.tiledAllowed = false;
+    s.check(vram_flip_validate(badKill) == kVfTiledOrDcc,
+            "garnet-tiled-scanout=0 (tiledAllowed=false) rejects SW_64KB_2D BO");
+
+    // Missing DML 2.1 tiled readiness must fail closed.
+    auto badDml = vin;
+    badDml.tiledDmlReady = false;
+    s.check(vram_flip_validate(badDml) == kVfTiledOrDcc,
+            "missing tiledDmlReady rejects SW_64KB_2D BO until async worker finishes");
+
+    // Unaligned MC (< 64 KiB) must fail closed with kVfAlign.
+    auto badAlign = vin;
+    badAlign.gpuMc += 4096ull;
+    s.check(vram_flip_validate(badAlign) == kVfAlign,
+            "SW_64KB_2D requires 64 KiB MC alignment");
+
+    // Non-128px pitch must fail closed with kVfPitch.
+    auto badPitch = vin;
+    badPitch.vramPitch = 1984u * 4u; // 1984 % 128 == 64 (valid linear 256B, invalid tiled 128px!)
+    badPitch.boSize = static_cast<uint64_t>(badPitch.vramPitch) * 1152ull;
+    s.check(vram_flip_validate(badPitch) == kVfPitch,
+            "SW_64KB_2D requires 128-pixel pitch alignment");
+
+    // Undersized BO (linear height instead of 128-aligned tiled height) must fail closed with kVfBounds.
+    auto badSize = vin;
+    badSize.boSize = static_cast<uint64_t>(vin.vramPitch) * 1080ull;
+    s.check(vram_flip_validate(badSize) == kVfBounds,
+            "SW_64KB_2D rejects linear-height BO smaller than 128-row-aligned tiled size");
+
+    // 2. Live submit_prepare -> perform_inner flow: async DML defer on frame 1 (pageoff detile),
+    //    then zero-copy SW_64KB_2D flip on frame 2, then clean fallback restore.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.hwByDisp[0].width           = 128u;
+        env.hwByDisp[0].height          = 128u;
+        env.hwByDisp[0].pitchPx         = 128u;
+        env.hwByDisp[0].fallbackPitchPx = 128u;
+        const uint64_t tiledSrcAddr = 0xFFFFFF80003C0000ull;
+        constexpr uint64_t tiledBpr = 128ull * 4ull;
+        constexpr uint64_t tiledBytes = tiledBpr * 128ull;
+        env.mem.alloc(tiledSrcAddr, tiledBytes);
+        env.srcAddr = tiledSrcAddr;
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfH, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, tiledBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, tiledBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, tiledBytes);
+        env.mem.wr<uint16_t>(env.resAddr + kResW, 128u);
+        env.mem.wr<uint16_t>(env.resAddr + kResH, 128u);
+        env.dmlAsyncDeferTiled = true;
+        env.boGpuDirty = true;
+
+        ScanoutBoFlow tiledBo {};
+        tiledBo.boToken       = 0x711Eu;
+        tiledBo.gpuMc         = 0x0000010002000000ull; // 64 KiB aligned
+        tiledBo.vramPitch     = 128u * 4u;
+        tiledBo.size          = tiledBytes; // 64 KiB exact 1 tile
+        tiledBo.width         = 128u;
+        tiledBo.height        = 128u;
+        tiledBo.vramValid     = true;
+        tiledBo.writeGen      = 1ull;
+        tiledBo.producerReady = true;
+        tiledBo.swizzleMode   = kVramFlipSw64k2d;
+        env.boByRes[env.resAddr] = tiledBo;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "SW_64KB_2D tiled flow adopts & arms cleanly");
+
+        // Frame 1: async worker defers -> submit_prepare triggers SDMA7 detile pageoff!
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0u;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.boPageoffCalls == 1u && env.dmlSwByDisp[0] == 3u,
+                "Frame 1 queues async tiled DML promotion and runs SDMA7 detile pageoff for fallback");
+
+        // Frame 2: tiled DML ready -> perform_inner flips zero-copy directly with targetSwizzle=3!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.hwByDisp[0].sw == kVramFlipSw64k2d,
+                "Frame 2 flips native GFX12 SW_64KB_2D zero-copy once tiled DML is ready");
+    }
+}
+
+void test_vram_flip_rotation_validation(Suite &s) {
+    const VramFlipIn base = make_valid_vram_flip_in();
+
+    const uint32_t validRots[] = { 0x00u, 0x30u, 0x60u, 0x50u };
+    for (uint32_t rot : validRots) {
+        VramFlipIn in = base;
+        in.rotationFlags = rot;
+        s.check(vram_flip_rotation_valid(rot) && vram_flip_validate(in) == kVfAdmit,
+                "vram_flip_validate admits valid 0/90/180/270 compositor-rotated physical IOSurface");
+    }
+
+    const uint32_t badRots[] = { 0x10u, 0x20u, 0x40u, 0x70u, 0x80u, 0xf0u };
+    for (uint32_t rot : badRots) {
+        VramFlipIn in = base;
+        in.rotationFlags = rot;
+        s.check(!vram_flip_rotation_valid(rot) && vram_flip_validate(in) == kVfGeom,
+                "vram_flip_validate fails closed with kVfGeom on invalid rotationFlags");
+    }
+}
+
+void test_gfx12_inline_dcc_vmid15_flip_and_retirement(Suite &s) {
+    // 1. Pure validation rules for GFX12 Inline DCC BOs.
+    {
+        VramFlipIn in = make_valid_vram_flip_in();
+        in.pipeW = 128u; in.pipeH = 128u; in.pipePitchPx = 128u;
+        in.surfW = 128u; in.surfH = 128u; in.boWidth = 128u; in.boHeight = 128u;
+        in.surfBpr = 128u * 4u; in.vramPitch = 128u * 4u; in.boSize = 128ull * 128ull * 4ull;
+        in.gpuMc = 0x0000020010000000ull; // 64 KiB aligned
+        in.boSwMode = kVramFlipSw64k2d;
+        in.boDcc = true;
+        in.tiledAllowed = true;
+        in.dccAllowed = true;
+        in.dccDmlReady = true;
+        s.check(vram_flip_validate(in) == kVfAdmit, "DCC SW_64KB_2D BO admitted when DCC DML ready");
+
+        VramFlipIn d = in; d.dccAllowed = false;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "DCC BO rejected when garnet-dcc-scanout=0");
+
+        d = in; d.dccDmlReady = false;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "DCC BO rejected when DCC DML not ready");
+
+        d = in; d.boSwMode = kVramFlipSwLinear;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "linear+DCC BO rejected fail-closed");
+
+        // Pipe already in SW_64KB_2D + DCC stays admitted for consecutive DCC or linear/tiled flips
+        d = in; d.pipeSwMode = kVramFlipSw64k2d; d.pipeDcc = true;
+        s.check(vram_flip_validate(d) == kVfAdmit, "live SW_64KB_2D+DCC pipe stays admitted");
+    }
+
+    // 2. Live end-to-end DCC VMID 15 flip, EARLIEST_INUSE retirement, exact 1:1 VM refcount,
+    //    and rejected-flip non-unmap safety.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.hwByDisp[0].width           = 128u;
+        env.hwByDisp[0].height          = 128u;
+        env.hwByDisp[0].pitchPx         = 128u;
+        env.hwByDisp[0].fallbackPitchPx = 128u;
+        const uint64_t dccSrcAddr = 0xFFFFFF80003C0000ull;
+        constexpr uint64_t dccBpr = 128ull * 4ull;
+        constexpr uint64_t dccBytes = dccBpr * 128ull;
+        env.mem.alloc(dccSrcAddr, dccBytes);
+        env.srcAddr = dccSrcAddr;
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfH, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, dccBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, dccBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, dccBytes);
+        env.mem.wr<uint16_t>(env.resAddr + kResW, 128u);
+        env.mem.wr<uint16_t>(env.resAddr + kResH, 128u);
+        env.dmlAsyncDeferTiled = true;
+        env.boGpuDirty = true;
+
+        ScanoutBoFlow dccBo1 {};
+        dccBo1.boToken       = 0xDCC1u;
+        dccBo1.gpuMc         = 0x0000010002000000ull;
+        dccBo1.vramPitch     = 128u * 4u;
+        dccBo1.size          = dccBytes;
+        dccBo1.width         = 128u;
+        dccBo1.height        = 128u;
+        dccBo1.vramValid     = true;
+        dccBo1.writeGen      = 1ull;
+        dccBo1.producerReady = true;
+        dccBo1.swizzleMode   = kVramFlipSw64k2d;
+        dccBo1.dcc           = true;
+        env.boByRes[env.resAddr] = dccBo1;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "Inline DCC flow adopts & arms cleanly");
+
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0u;
+        // Frame 1: async DML queues DCC mcache solve and falls back cleanly without mapping VMID 15.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlDccByDisp[0] && env.vmMapCalls == 0u,
+                "Frame 1 queues async DCC DML mcache solve before touching VMID 15");
+
+        // Frame 2: DCC DML ready -> maps BO1 in VMID 15 and flips HUBP to VMID=15, DCC=1, SW_MODE=3!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastVmid[0] == 15u && env.hwLastDcc[0] &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.vmMapCalls == 1u && env.vmRefs[0xDCC1u] == 1 && env.boRefs[0xDCC1u] == 1,
+                "Frame 2 maps BO1 in MMHUB VMID 15 and flips HUBP with DCC=1");
+        const uint64_t bo1Va = env.hwLastMc[0];
+        s.check(bo1Va >= 0x0000001000000000ull, "HUBP programmed with VMID 15 GPU VA (not raw MC)");
+
+        // Frame 3: Re-flipping same BO1 deduplicates VMID 15 refcount (exact 1:1 -> still ref=1).
+        env.hwEarliestMc[0] = bo1Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.vmRefs[0xDCC1u] == 1 && env.boRefs[0xDCC1u] == 1,
+                "same-BO DCC flip keeps exact 1:1 VMID 15 and BO refcount");
+
+        // Frame 4: Flip to BO2 -> BO1 moves to retiring (VM ref STILL 1 while EARLIEST_INUSE == bo1Va).
+        ScanoutBoFlow dccBo2 = dccBo1;
+        dccBo2.boToken = 0xDCC2u;
+        dccBo2.gpuMc   = 0x0000010003000000ull;
+        env.boByRes[env.resAddr] = dccBo2;
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0] = bo1Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.vmRefs[0xDCC1u] == 1 && env.vmRefs[0xDCC2u] == 1,
+                "BO1 stays mapped in VMID 15 while EARLIEST_INUSE still points to BO1");
+        const uint64_t bo2Va = env.hwLastMc[0];
+
+        // Frame 5: Once EARLIEST_INUSE advances to bo2Va, BO1 is unmapped from VMID 15 and released!
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = bo2Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.vmRefs[0xDCC1u] == 0 && env.boRefs[0xDCC1u] == 0 &&
+                env.vmRefs[0xDCC2u] == 1 && env.boRefs[0xDCC2u] == 1,
+                "EARLIEST_INUSE retirement unmaps BO1 from VMID 15 and releases BO1 cleanly");
+
+        // Frame 6: Withdraw / teardown reverts HUBP to VMID=0, DCC=0, SW_MODE=0 and unmaps BO2.
+        withdraw_flow(env);
+        s.check(env.hwLastVmid[0] == 0u && !env.hwLastDcc[0] && env.hwLastSwizzle[0] == 0u &&
+                env.vmRefs[0xDCC2u] == 0 && env.boRefs[0xDCC2u] == 0,
+                "withdraw reverts HUBP to VMID=0/DCC=0/SW_MODE=0 and unmaps remaining VMID 15 BO");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1239,6 +2999,16 @@ int main() {
     test_bounded_ws_rearm_and_fallback(s);
     test_format_conversion_and_transition_guard(s);
     test_adopt_mismatch_retry(s);
+    test_rgha_fallback_multidisplay_and_edge_values(s);
+    test_atomic_pipe_fb_map_fail_closed(s);
+    test_vram_flip_pure_validation(s);
+    test_vram_flip_primary_and_secondary_flow(s);
+    test_vram_flip_hardening_quarantine_and_authoritative(s);
+    test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(s);
+    test_dynamic_format_switch_and_fp16_hdr10_vram_flip(s);
+    test_sw64kb2d_tiled_vram_flip_and_linear_restore(s);
+    test_vram_flip_rotation_validation(s);
+    test_gfx12_inline_dcc_vmid15_flip_and_retirement(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

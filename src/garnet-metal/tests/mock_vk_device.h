@@ -1,6 +1,6 @@
 /*
  * mock_vk_device.h - Deterministic in-process Mock VkDevice harness for Linux
- * ASan+UBSan testing of GarnetMetal pure-C11 core modules.
+ * ASan+UBSan testing of GarnetMetal C core modules.
  *
  * Tracks every allocated and destroyed Vulkan handle to assert zero handle leaks
  * and zero double-frees/UAF on teardown, simulates DEVICE_LOCAL VRAM vs cached GTT
@@ -46,6 +46,8 @@ typedef struct {
     bool            omit_bf16_dot_product;
     bool            omit_eds3_sample_locations;
     bool            expose_lazy_mem_type;
+    bool            expose_video_queues;
+    const char     *proc_name;
     bool            inject_device_lost;
     bool            inject_compile_required;
     bool            inject_incompatible_shader_binary;
@@ -64,6 +66,14 @@ typedef struct {
     VkPipelineStageFlags2 last_barrier2_dst_stage;
     VkAccessFlags2  last_barrier2_dst_access;
     uint32_t        last_barrier2_mem_count;
+    uint32_t        last_barrier2_buf_count;
+    VkBuffer        last_barrier2_buf;
+    VkDeviceSize    last_barrier2_buf_offset;
+    VkDeviceSize    last_barrier2_buf_size;
+    VkPipelineStageFlags2 last_barrier2_buf_src_stage;
+    VkAccessFlags2  last_barrier2_buf_src_access;
+    VkPipelineStageFlags2 last_barrier2_buf_dst_stage;
+    VkAccessFlags2  last_barrier2_buf_dst_access;
     uint32_t        draw_calls;
     uint32_t        dispatch_calls;
     uint32_t        dispatch_indirect_calls;
@@ -81,6 +91,8 @@ typedef struct {
     uint32_t        unaligned_fill_errors;
     VkPipelineStageFlags last_barrier_dst_stage;
     VkSamplerCreateInfo  last_sampler_ci;
+    bool                 last_sampler_has_custom_border;
+    VkSamplerCustomBorderColorCreateInfoEXT last_sampler_custom_border;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;
     uint32_t        bind_pipe_calls;
@@ -125,6 +137,10 @@ typedef struct {
     uint32_t        so_front_face_calls;
     uint32_t        so_alpha_to_one_calls;
     uint32_t        so_logic_op_enable_calls;
+    uint32_t        eds2_logic_op_calls;
+    VkLogicOp       last_eds2_logic_op;
+    uint32_t        eds3_provoking_vertex_calls;
+    VkProvokingVertexModeEXT last_eds3_provoking_vertex_mode;
     uint32_t        unbind_shaders_calls;
     uint32_t        get_desc_calls;
     uint32_t        bind_desc_buf_calls;
@@ -141,6 +157,8 @@ typedef struct {
     uint32_t        pipeline_binary_calls;
 
     /* Simulated environment overrides (key=value pairs). */
+    char            env_keys_buf[16][64];
+    char            env_vals_buf[16][512];
     const char     *env_keys[16];
     const char     *env_vals[16];
     uint32_t        env_count;
@@ -149,6 +167,8 @@ typedef struct {
 void mock_vk_init(mock_vk_state_t *st);
 void mock_vk_destroy(mock_vk_state_t *st);
 void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val);
+void mock_vk_unset_env(mock_vk_state_t *st, const char *key);
+const char *mock_vk_get_env(const mock_vk_state_t *st, const char *key);
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk);
 void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat);
 void mock_vk_bind_current(mock_vk_state_t *st);

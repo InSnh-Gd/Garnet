@@ -1,5 +1,5 @@
 /*
- * gm_binding_encode.h - Pure C11 ABI v4 Set-0 packing, Set-1 fence-gated bindless
+ * gm_binding_encode.h - ABI v4 Set-0 packing, Set-1 fence-gated bindless
  * heap slot recycling, draw-state dirty-mask & backing_gen deduplication cache,
  * push-constant dedupe, continuation LOAD_OP_LOAD suppression, and read-only NoCopy checks.
  */
@@ -136,6 +136,30 @@ GM_HOT void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
                                     uint64_t private_arena_addr,
                                     rdna4x_v4_stage_inputs_t *out);
 
+/* Rebased Vulkan buffer descriptor window for storage/uniform bindings with
+ * unaligned Metal byte offsets and null/empty guards.
+ * Clamps alignment to at least 16 bytes for ABI v4 Set-0 residual parity;
+ * needs_staging notes when desc_vk_offset backs up below vk_base (still valid
+ * inside 4 KiB-aligned host-imported VkBuffers covering [0..hostSpan)). */
+typedef struct {
+    uint64_t desc_vk_offset;
+    uint64_t desc_range;
+    uint32_t bias_bytes;
+    bool     needs_staging;
+    bool     use_null_page;
+} gm_storage_buf_rebase_t;
+
+bool gm_storage_buf_rebase(uint64_t vk_base, uint64_t bind_offset, uint64_t buf_len,
+                           uint64_t min_align, uint64_t max_range,
+                           gm_storage_buf_rebase_t *out);
+
+/* Guard a bound buffer slot against null BDA (gpu_va == 0) or out-of-range offset
+ * (length > 0 && offset >= length) by routing it onto the zero-filled dummy page. */
+bool gm_resolve_safe_buf_binding(uint64_t gpu_va, uint64_t offset, uint64_t length,
+                                 uint64_t zero_addr,
+                                 uint64_t *out_va, uint64_t *out_off,
+                                 uint64_t *out_len, uint32_t *out_residual);
+
 /* Inline resource tracking list. */
 void gm_res_track_init(gm_res_track_list_t *l);
 void gm_res_track_destroy(gm_res_track_list_t *l);
@@ -158,6 +182,7 @@ uint32_t gm_bindless_heap_alloc_with_retry(gm_bindless_heap_t *h,
                                            uint64_t wait_timeout_ns);
 void     gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial);
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial);
+void     gm_bindless_heap_clamp_cap(gm_bindless_heap_t *h, uint32_t max_capacity);
 
 #ifdef __cplusplus
 }

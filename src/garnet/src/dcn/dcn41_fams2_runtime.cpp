@@ -189,9 +189,10 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	if (!scratch->req.clocksValid && dalActive) {
 		scratch->req.clocksValid = rdna4dcn::dcn_dal_refresh_clock_snapshot(params.driver, &scratch->req.clocks);
 	}
+	const bool vrrActive = rdna4dcn::vrrAnyPipeActive();
 	scratch->req.powerSource = rdna4dml::PowerSource::AC;
-	scratch->req.fams2Allowed = params.fams2Allowed;
-	scratch->req.mallAllowed = params.mallAllowed;
+	scratch->req.fams2Allowed = params.fams2Allowed && !vrrActive;
+	scratch->req.mallAllowed = params.mallAllowed && !vrrActive;
 	scratch->req.dalActive = dalActive;
 	scratch->req.dalFaulted = dalFaulted;
 	scratch->req.dalFams2Ver = rdna4dcn::dcn_dal_dmub_fams2_ver();
@@ -261,11 +262,11 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		ctx.modeGeneration = params.modeGeneration;
 		ctx.mainPipe = params.output.otg;
 		ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
+		const bool vrrLive = rdna4dcn::vrrAnyPipeActive();
 		ctx.det0Allowed = params.det0Allowed;
 		ctx.disp2Active = disp2Active;
-		ctx.scanoutActive = rdna4dcn::scanActive();
-		ctx.fams2Allowed = params.fams2Allowed;
-		ctx.mallAllowed = params.mallAllowed;
+		ctx.fams2Allowed = params.fams2Allowed && !vrrLive;
+		ctx.mallAllowed = params.mallAllowed && !vrrLive;
 		ctx.subvpStage = params.subvpStage;
 		ctx.mode = scratch->req.mode;
 

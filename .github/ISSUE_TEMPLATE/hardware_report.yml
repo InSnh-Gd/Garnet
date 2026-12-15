@@ -1,5 +1,5 @@
-name: Hardware compatibility report
-description: Submit bare-metal bring-up results for Navi 44, Navi 48, R9700, multi-GPU, VRR/HDR, or macOS 15/26 testing.
+name: Hardware Compatibility Report
+description: Submit bare-metal bring-up results for Navi 44, Navi 48, R9700, multi-GPU, VRR/HDR, or macOS 15/26 testing
 title: "[Hardware]: "
 labels: ["hardware-report", "triage"]
 body:
@@ -13,12 +13,13 @@ body:
     attributes:
       label: Primary GPU SKU
       options:
-        - Radeon RX 9060 XT 16 GB (Navi 44, 1002:7590)
-        - Radeon RX 9060 XT 8 GB (Navi 44, 1002:7590)
-        - Radeon RX 9070 XT 16 GB (Navi 48, 1002:7550)
-        - Radeon RX 9070 16 GB (Navi 48, 1002:7550)
-        - Radeon RX 9070 GRE 12 GB (Navi 48, 1002:7550)
-        - Radeon AI PRO R9700 32 GB (Navi 48, 1002:7551)
+        - Radeon RX 9060 XT (16 GB, Navi 44, 1002:7590)
+        - Radeon RX 9060 XT (8 GB, Navi 44, 1002:7590)
+        - Radeon RX 9060 (8 GB, Navi 44, 1002:7590)
+        - Radeon RX 9070 XT (16 GB, Navi 48, 1002:7550)
+        - Radeon RX 9070 (16 GB, Navi 48, 1002:7550)
+        - Radeon RX 9070 GRE (12 GB, Navi 48, 1002:7550)
+        - Radeon AI PRO R9700 / R9700S (32 GB, Navi 48, 1002:7551)
         - Multi-GPU setup (list all PCI IDs below)
     validations:
       required: true
@@ -28,7 +29,7 @@ body:
     attributes:
       label: Motherboard, CPU, BIOS ReBAR state, and macOS version
       description: Include `sw_vers` output (macOS 15 or macOS 26 build number) and OpenCore version.
-      placeholder: "e.g. Z790 / i9-14900K / ReBAR ON / OpenCore 1.0.x / macOS 26.x"
+      placeholder: "e.g., Z790 / i9-14900K / ReBAR ON / OpenCore 1.0.x / macOS 26.x"
     validations:
       required: true
 
@@ -36,7 +37,7 @@ body:
     id: garnet_build
     attributes:
       label: Garnet version and channel
-      placeholder: "e.g. v0.3.0-ce.20261210.9d7b23a (cutting-edge) or v0.2.5 (stable)"
+      placeholder: "e.g., v0.2.6 (stable) or v0.3.0-ce.20261210.9d7b23a (cutting-edge)"
     validations:
       required: true
 
@@ -61,8 +62,8 @@ body:
         - label: OpenGL 4.1 / Vulkan 1.4 apps
         - label: Hardware video decode/encode (H.264 / HEVC / AV1 / VP9)
         - label: Multi-display output
-        - label: VRR / FreeSync (`garnet-vrr=1`)
-        - label: HDR10 (`garnet-hdradv=1 garnet-hdr10=1`)
+        - label: VRR / FreeSync (standby / `garnet-vrr=2`)
+        - label: HDR10 (CTA-861 HDR10 display)
         - label: Display sleep / wake or ACPI S3 (`garnet-s3=1`)
         - label: Multi-GPU coexistence
 

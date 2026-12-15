@@ -102,6 +102,14 @@ static void test_render_pso_lru_and_kill_switch(void) {
     assert(gm_render_pso_cache_lookup(&mgr, &k_miss) == NULL);
     assert(mgr.render_pso_misses == 1u);
 
+    /* Render PSO LRU admission excludes render fallback, tessellation, ICB, VFT, and RT. */
+    assert(gm_render_pso_cache_admit(&mgr, false, false, false, false, false));
+    assert(!gm_render_pso_cache_admit(&mgr, true, false, false, false, false));
+    assert(!gm_render_pso_cache_admit(&mgr, false, true, false, false, false));
+    assert(!gm_render_pso_cache_admit(&mgr, false, false, true, false, false));
+    assert(!gm_render_pso_cache_admit(&mgr, false, false, false, true, false));
+    assert(!gm_render_pso_cache_admit(&mgr, false, false, false, false, true));
+
     /* Labeled compute PSO admission excludes reflection/ICB/VFT/RT. */
     assert(gm_comp_pso_cache_admit(&mgr, false, false, false, false));
     assert(!gm_comp_pso_cache_admit(&mgr, true, false, false, false));

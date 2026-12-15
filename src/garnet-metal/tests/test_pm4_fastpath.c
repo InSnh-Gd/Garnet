@@ -743,10 +743,7 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(built.emitted_hiz_l2_tlb_flush == true);
     CHECK(built.needs_radv_full_state_reemit == true);
     CHECK((built.len_dw & 7u) == 0u);
-    CHECK(built.present.scanout_eligible == true);
     CHECK(built.present.use_sdma_direct_copy == false);
-    CHECK(built.present.scan_reg.format == RDNA4N_SCAN_FMT_ARGB8888);
-    CHECK(built.present.scan_reg.handle == 11u && built.present.scan_reg.pitch_bytes == 3840u * 4u);
 
     /* Verify key GFX1200/GFX1201 NGG-VS+PS / SC / CB / DB packets + Context Desync Guard in KGQ IB */
     uint32_t idx = 0u;
@@ -803,7 +800,7 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(sframe.ib.ip_type == RDNA4N_HW_IP_GFX && sframe.ib.ib_bytes == built.len_dw * 4u);
     CHECK((sframe.ib.flags & RDNA4N_IB_FLAG_EMIT_MEM_SYNC) != 0u);
 
-    /* Compute-2D mode + SDMA direct copy + 10-bit RGB10A2 vs BGR10A2 scanout R/B guard */
+    /* Compute-2D mode + SDMA direct copy check */
     gm_pm4_ws2d_layer_t full_blit = layers[1];
     full_blit.blend = GM_PM4_WS2D_BLEND_OPAQUE;
     full_blit.src_mtl_format = GM_MTL_FMT_RGB10A2_UNORM;
@@ -812,7 +809,7 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     full_blit.clip_rect = (gm_pm4_ws2d_rect_t){ 0u, 0u, 3840u, 2160u };
 
     pass.mode = GM_PM4_WS2D_MODE_COMPUTE_2D;
-    pass.dst_mtl_format = GM_MTL_FMT_RGB10A2_UNORM; /* RGBA bit order: MUST NOT map to DCN ARGB2101010 */
+    pass.dst_mtl_format = GM_MTL_FMT_RGB10A2_UNORM;
     pass.layers = &full_blit;
     pass.layer_count = 1u;
 
@@ -823,16 +820,14 @@ static void test_ws2d_eligibility_fallback_and_golden_ib(void) {
     CHECK(built.present.use_sdma_direct_copy == true);
     CHECK(built.present.need_sdma_gcr_rinse == true);
     CHECK(built.present.sdma_gcr_cntl == 0xC3A1u);
-    CHECK(built.present.scanout_eligible == false); /* RGB10A2 must not swap R/B on DCN */
     CHECK(built.needs_radv_full_state_reemit == false);
 
-    /* BGR10A2Unorm (94) matches DCN RDNA4N_SCAN_FMT_ARGB2101010 exactly */
+    /* BGR10A2Unorm (94) full-blit compute-2D pass */
     full_blit.src_mtl_format = GM_MTL_FMT_BGR10A2_UNORM;
     pass.dst_mtl_format = GM_MTL_FMT_BGR10A2_UNORM;
     CHECK(gm_pm4_ws2d_build_pass(&pass, ib, 512u, true, 0x0000500000002000ull, 89ull, false,
                                  &fb, &built) == GM_PM4_OK);
-    CHECK(built.present.scanout_eligible == true);
-    CHECK(built.present.scan_reg.format == RDNA4N_SCAN_FMT_ARGB2101010);
+    CHECK(built.present.use_sdma_direct_copy == true);
 
     /* KGQ IB overflow check */
     pass.mode = GM_PM4_WS2D_MODE_GFX_KGQ;
@@ -886,7 +881,7 @@ static radv_darwin_compute_pm4_v1 make_test_aco_pm4(uint32_t gc_ver, uint32_t nu
 }
 
 static void test_aco_compute_pm4_abi_and_user_sgpr_encoding(void) {
-    /* 1. Exact Mesa 27 ABI layout assertions (standalone mirror of radv_darwin_scanout.h). */
+    /* 1. Exact Mesa 27 ABI layout assertions (standalone mirror of radv_darwin_pm4.h). */
     CHECK(sizeof(radv_darwin_user_sgpr_loc_v1) == 2u);
     CHECK(sizeof(radv_darwin_compute_user_sgpr_locs_v1) == 88u);
     CHECK(sizeof(radv_darwin_compute_pm4_v1) == 240u);

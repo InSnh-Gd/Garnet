@@ -18,6 +18,20 @@ V4_TYPES = {
     "GarnetxV4VertexDescriptor": "rdna4x_v4_vertex_descriptor_t",
     "GarnetxV4CompileOptions": "rdna4x_v4_compile_options_t",
 }
+V5_TYPES = {
+    **V4_TYPES,
+    "GarnetxV4Module": "rdna4x_v4_module_t",
+    "GarnetxV4LinkedHandle": "rdna4x_v4_linked_handle_t",
+    "GarnetxV5DeviceProfile": "rdna4x_v5_device_profile_t",
+    "GarnetxV5ColorAttachment": "rdna4x_v5_color_attachment_t",
+    "GarnetxV5TessellationDesc": "rdna4x_v5_tessellation_desc_t",
+    "GarnetxV5PrivateRenderState": "rdna4x_v5_private_render_state_t",
+    "GarnetxV5StageSpec": "rdna4x_v5_stage_spec_t",
+    "GarnetxV5ComputePipelineDesc": "rdna4x_v5_compute_desc_t",
+    "GarnetxV5TilePipelineDesc": "rdna4x_v5_tile_desc_t",
+    "GarnetxV5RenderPipelineDesc": "rdna4x_v5_render_desc_t",
+    "GarnetxV5MeshPipelineDesc": "rdna4x_v5_mesh_desc_t",
+}
 V4_RUST_TYPES = {
     "u32": ("uint32_t", ""),
     "u64": ("uint64_t", ""),
@@ -81,6 +95,103 @@ def check_mesa(header):
         return abi
 
     compare("native ABI", abi(ROOT / "src/garnet/src/GarnetNativeABI.h"), abi(header))
+
+
+def check_mesa_pm4(mesa_dir):
+    local_path = METAL / "core/gm_radv_darwin_abi.h"
+    candidates = [
+        mesa_dir / "src/amd/vulkan/winsys/amdgpu/radv_darwin_pm4.h",
+        mesa_dir / "src/amd/vulkan/winsys/amdgpu/radv_darwin_pm4.c",
+        mesa_dir / "src/amd/vulkan/winsys/amdgpu/radv_darwin_scanout.h",
+    ]
+    existing = [path for path in candidates if path.is_file()]
+    if not existing:
+        tried = ", ".join(str(p.relative_to(mesa_dir)) for p in candidates)
+        raise ValueError(f"missing radv_darwin_compute_pm4_v1 in Mesa ({tried})")
+
+    def extract_defs_and_structs(text):
+        defs = {
+            name: tokens(value)
+            for name, value in re.findall(r"^#define[ \t]+(\w+)[ \t]+([^\n]+)", text, re.M)
+        }
+        structs = {}
+        pattern = re.compile(r"\b(typedef\s+)?struct(?:\s+(\w+))?\s*\{([^{}]+)\}\s*(\w*)\s*;")
+        for is_typedef, tag, body, alias in pattern.findall(text):
+            if is_typedef and alias:
+                structs[alias] = body
+                if tag:
+                    structs[tag] = body
+            elif not is_typedef and tag and not alias:
+                structs[tag] = body
+        return defs, structs
+
+    def normalize_struct_fields(body, defs):
+        out = []
+        for decl in body.split(";"):
+            decl = decl.strip()
+            if not decl:
+                continue
+            decl = re.sub(r"^struct\s+", "", decl)
+            match = re.fullmatch(r"((?:const\s+)?\w+)\s+(.+)", decl)
+            if not match:
+                raise ValueError(f"unsupported PM4 ABI struct field: {decl}")
+            field_type, names = match[1], match[2]
+            for field in names.split(","):
+                expanded = []
+                for tok in tokens(field):
+                    if tok in defs:
+                        expanded.extend(defs[tok])
+                    else:
+                        expanded.append(tok)
+                norm = tuple(re.sub(r"^(\d+)[uUlL]+$", r"\1", tok) for tok in expanded)
+                out.append((field_type, norm))
+        return tuple(out)
+
+    local_defs, local_structs = extract_defs_and_structs(code(local_path))
+    mesa_texts = [code(path) for path in existing]
+    mesa_defs = {}
+    mesa_structs = {}
+    pm4_source = None
+    for path, text in zip(existing, mesa_texts):
+        defs, structs = extract_defs_and_structs(text)
+        mesa_defs.update(defs)
+        mesa_structs.update(structs)
+        if pm4_source is None and "radv_darwin_compute_pm4_v1" in structs:
+            pm4_source = path
+
+    if pm4_source is None:
+        tried = ", ".join(str(p.relative_to(mesa_dir)) for p in candidates)
+        raise ValueError(f"missing struct radv_darwin_compute_pm4_v1 in Mesa ({tried})")
+
+    required_structs = (
+        "radv_darwin_user_sgpr_loc_v1",
+        "radv_darwin_compute_user_sgpr_locs_v1",
+        "radv_darwin_compute_pm4_v1",
+    )
+    local_layouts = {}
+    mesa_layouts = {}
+    for sname in required_structs:
+        if sname not in local_structs:
+            raise ValueError(f"{local_path}: missing struct {sname}")
+        if sname not in mesa_structs:
+            raise ValueError(f"{pm4_source}: missing struct {sname}")
+        local_layouts[sname] = normalize_struct_fields(local_structs[sname], local_defs)
+        mesa_layouts[sname] = normalize_struct_fields(mesa_structs[sname], mesa_defs)
+    compare("radv_darwin_compute_pm4_v1 layout", local_layouts, mesa_layouts)
+
+    combined_mesa = "\n".join(mesa_texts)
+    size_match = re.search(
+        r"(?:_Static_assert|static_assert|RADV_DARWIN_STATIC_ASSERT)\s*\(\s*sizeof\s*\(\s*(?:struct\s+)?radv_darwin_compute_pm4_v1\s*\)\s*==\s*(\d+)u?\s*,",
+        combined_mesa,
+    )
+    if size_match and int(size_match[1]) != 240:
+        raise ValueError(f"{pm4_source}: sizeof(radv_darwin_compute_pm4_v1) assert must be 240 (found {size_match[1]})")
+    off_match = re.search(
+        r"(?:_Static_assert|static_assert|RADV_DARWIN_STATIC_ASSERT)\s*\(\s*offsetof\s*\(\s*(?:struct\s+)?radv_darwin_compute_pm4_v1\s*,\s*user_sgpr_locs\s*\)\s*==\s*(\d+)u?\s*,",
+        combined_mesa,
+    )
+    if off_match and int(off_match[1]) != 120:
+        raise ValueError(f"{pm4_source}: offsetof(radv_darwin_compute_pm4_v1, user_sgpr_locs) assert must be 120 (found {off_match[1]})")
 
 
 def signature(result, params, type_map=V4_TYPES):
@@ -156,6 +267,20 @@ def check_xlate_v4(root):
     if remote_feats:
         compare("translator v4 feature bit", {k: local_feats.get(k) for k in remote_feats}, remote_feats)
 
+    remote_opts = {name: int(bit) for name, bit in
+                   re.findall(r"^#define\s+GARNETX_V4_OPT_(\w+)\s+\([^<]*<<\s*(\d+)\)", header, re.M)}
+    local_opts = {name: int(bit) for name, bit in
+                  re.findall(r"^#define\s+RDNA4X_V4_OPT_(\w+)\s+\([^<]*<<\s*(\d+)\)", xlate_v4, re.M)}
+    if not remote_opts:
+        raise ValueError("missing GARNETX_V4_OPT_* definitions in translator header")
+    if not local_opts:
+        raise ValueError("missing RDNA4X_V4_OPT_* definitions in host header")
+    missing_remote_opts = sorted(local_opts.keys() - remote_opts.keys())
+    if missing_remote_opts:
+        missing_names = ", ".join(f"GARNETX_V4_OPT_{name}" for name in missing_remote_opts)
+        raise ValueError(f"translator v4 opt bit missing host OPT definitions: {missing_names}")
+    compare("translator v4 opt bit", local_opts, {k: remote_opts[k] for k in local_opts})
+
     layouts = re.compile(r"\btypedef\s+struct(?:\s+\w+)?\s*\{([^{}]+)\}\s*(\w+)\s*;")
     remote = {name: fields(body.strip(), V4_TYPES) for body, name in layouts.findall(header) if name in V4_TYPES}
     local = {name: fields(body.strip()) for body, name in layouts.findall(xlate_v4) if name in V4_TYPES.values()}
@@ -184,6 +309,24 @@ def check_xlate_v4(root):
     compare("translator v4 ABI", {"GARNETX_ABI_VERSION": version_macro(xlate_v4, "RDNA4X_V4_ABI_VERSION")},
             {"GARNETX_ABI_VERSION": version_macro(header, "GARNETX_ABI_VERSION")})
 
+    if "garnetx_v5_abi_version" in exports:
+        check_xlate_v5(header, layouts)
+
+
+def check_xlate_v5(header, layouts):
+    xlate_v5 = code(METAL / "garnet_xlate_v5.h")
+    v5_exports = {name: signature(result, params, V5_TYPES) for result, name, params in
+                  re.findall(r"^([\w ]+)\s+(garnetx_v5_\w+)\s*\(([^()]+)\);", header, re.M)}
+    v5_ctypes = {name: (result, params) for result, name, params in
+                 re.findall(r"^\s*(?:typedef\s+)?(\w+)\s*\(\*(\w+)\)\(([^()]+)\);", xlate_v5, re.M)}
+    v5_consumers = {name: signature(*v5_ctypes[member], V5_TYPES) for member, name in
+                    re.findall(r'&x5->(\w+)\s*=\s*dlsym\([^,]+,\s*"(garnetx_v5_\w+)"\)', xlate_v5)}
+    compare("translator v5 signature", v5_consumers, v5_exports)
+    v5_only = {k: v for k, v in V5_TYPES.items() if k.startswith("GarnetxV5")}
+    remote_v5 = {name: fields(body.strip(), V5_TYPES) for body, name in layouts.findall(header) if name in v5_only}
+    local_v5 = {name: fields(body.strip(), V5_TYPES) for body, name in layouts.findall(xlate_v5) if name in v5_only.values()}
+    compare("translator v5 layout", local_v5, {local_name: remote_v5.get(name) for name, local_name in v5_only.items()})
+
 
 def check_xlate(root):
     if (root / "crates/garnetxlate/garnetxlate.h").is_file():
@@ -207,6 +350,7 @@ def main():
         parser.error("set GARNET_MESA_SRC and GARNET_M2V_SRC or pass both checkout paths")
     try:
         check_mesa(args.mesa_dir / "include/darwin/rdna4_native_abi.h")
+        check_mesa_pm4(args.mesa_dir)
         check_xlate(args.m2v_dir)
     except (OSError, ValueError, KeyError) as error:
         print(f"check-dep-abi.py: {error}", file=sys.stderr)

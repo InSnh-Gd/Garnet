@@ -10,6 +10,7 @@
 
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
+#include "garnet_dma_mapper.h"
 
 namespace amdgpu {
 
@@ -90,6 +91,7 @@ static void log_hub_faults(const DeviceContext &dev, const HubContext &h, const 
     const uint32_t aLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_addr_lo));
     const uint32_t aHi = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_addr_hi));
     if (st != 0u && st != 0xFFFFFFFFu) {
+        dma_telemetry_note_vm_fault();
         GMC_LOG("vm-fault(%s): status=%#010x addr=%#010x_%08x", name, st, aHi, aLo);
     }
 }

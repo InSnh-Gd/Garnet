@@ -71,6 +71,8 @@ typedef struct {
     BOOL (^hostAction)(NSError **);
     NSMutableArray *waits;
     NSMutableArray *signals;
+    NSMutableArray<RDNA4FenceCheckpoint *> *fenceUpdates;
+    NSMutableArray<RDNA4FenceCheckpoint *> *fenceWaits;
     NSMapTable<RDNA4Texture *, RDNA4Buffer *> *iosWritebacks;
     NSMapTable *iosUploads;
     NSMutableSet<RDNA4Texture *> *iosWritten;
@@ -120,6 +122,11 @@ typedef struct {
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _schedReady;
+    BOOL _isOpenGLQueue;
+    NSMutableArray<RDNA4CommandBuffer *> *_heldCBs;
+    BOOL _heldFlushTimerPending;
+    pthread_mutex_t _heldMu;
+    pthread_mutex_t _heldFlushMu;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
 - (BOOL)rdna4EnsureQueueReady GM_OBJC_DIRECT;
@@ -133,6 +140,9 @@ typedef struct {
 - (BOOL)rdna4OrderLastWasCompute GM_OBJC_DIRECT;
 - (void)rdna4NoteQueueSubmittedCompute:(BOOL)isCompute GM_OBJC_DIRECT;
 - (void)rdna4EnqueueTimelineRetire:(RDNA4CommandBuffer *)cb signalVal:(uint64_t)sigVal isCompute:(BOOL)isCompute GM_OBJC_DIRECT;
+- (void)rdna4HoldCommandBuffer:(RDNA4CommandBuffer *)cb GM_OBJC_DIRECT;
+- (void)rdna4FlushHeldCommandBuffers GM_OBJC_DIRECT;
+- (void)rdna4FlushHeldAndCommit:(RDNA4CommandBuffer *)cb GM_OBJC_DIRECT;
 @end
 
 GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
@@ -152,6 +162,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     BOOL _recording;
     BOOL _ended;
     _Atomic bool _committed;
+    _Atomic bool _heldOnQueue;
     BOOL _retiring;
     BOOL _completed;
     BOOL _iowPublished;
@@ -162,6 +173,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     dispatch_group_t _iosHandoff;
     dispatch_group_t _priorIOSurfaceHandoff;
     pthread_t _retireThread;
+    pthread_t _schedThread;
     pthread_cond_t _retireCond;
     dispatch_semaphore_t _schedDoneSem;
     uint64_t _pser;
@@ -171,6 +183,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     double _gpuEnd;
     gm_cb_state_t _core;
     gm_bytes_ring_t _bytesRing;
+    gm_cb_res_sync_list_t _resSyncList;
     NSError *_encErr;
     NSMutableArray *_iow;
     NSMutableArray *_retained;
@@ -225,6 +238,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     NSMapTable<RDNA4Texture *, RDNA4Buffer *> *_iosWritebacks;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceUpdates;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceWaits;
+    NSUInteger _fenceUpdatesSealedCount;
+    NSUInteger _fenceWaitsSealedCount;
     NSMutableArray *_argumentIntents;
     NSMutableArray *_argumentSummaryAttempts;
     BOOL _isMetal4;
@@ -233,22 +248,14 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     uint64_t _logBufferAddr;
     uint32_t _pendingBarrierMask;
     BOOL _hasWork;
-    RDNA4Texture * __unsafe_unretained _dispTex[8];
-    uint32_t _dispSid[8];
-    uint32_t _dispMask[8];
-    int _dispSlot[8];
-    int _dispScanSlot[8];
-    uint32_t _dispScanKsl[8];
-    uint32_t _dispScanGen[8];
-    uint64_t _dispCommitSeq[8];
-    uint64_t _dispCommitNs[8];
-    uint32_t _nDispWrites;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd;
 - (void)commit;
+- (void)commitAndHold;
 - (void)waitUntilCompleted;
+- (void)rdna4FlushFromHold GM_OBJC_DIRECT;
 - (id)device;
 - (VkCommandBuffer)vk;
 - (VkCommandBuffer)rdna4TrackedVK GM_OBJC_DIRECT;
@@ -262,7 +269,9 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4RetainArgument:(id)obj;
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage GM_OBJC_DIRECT;
 - (void)rdna4UseHeap:(id)heap GM_OBJC_DIRECT;
+- (void)rdna4UpdateFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier GM_OBJC_DIRECT;
 - (void)rdna4UpdateFence:(id<MTLFence>)fence GM_OBJC_DIRECT;
+- (void)rdna4WaitForFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier GM_OBJC_DIRECT;
 - (void)rdna4WaitForFence:(id<MTLFence>)fence GM_OBJC_DIRECT;
 - (BOOL)rdna4HasArgumentWrites GM_OBJC_DIRECT;
 - (void)rdna4ArgumentCheckpoint GM_OBJC_DIRECT;
@@ -270,7 +279,6 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (VkDescriptorSet)rdna4AllocSet:(VkDescriptorSetLayout)l GM_OBJC_DIRECT;
 - (void)rdna4CBRead:(id)res;
 - (BOOL)rdna4IOFirstTouch:(RDNA4Texture *)tex GM_OBJC_DIRECT;
-- (void)rdna4DispNote:(RDNA4Texture *)tex bits:(uint32_t)bits pso:(id)pso GM_OBJC_DIRECT;
 - (void)rdna4PrepareDispScanoutForCmd:(VkCommandBuffer)cmd GM_OBJC_DIRECT;
 - (void)rdna4NoteDispCommit GM_OBJC_DIRECT;
 - (void)rdna4CancelDispSlots GM_OBJC_DIRECT;
@@ -284,6 +292,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
                                vals:(uint64_t *)vals
                              stages:(VkPipelineStageFlags *)stages
                            maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
+- (void)rdna4BeginAsyncResSyncCommit;
+- (void)rdna4AbortAsyncResSyncCommit;
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch
                        syncobjHandle:(uint32_t)syncobjHandle
                           fenceValue:(uint64_t)fenceValue GM_OBJC_DIRECT;
@@ -300,6 +310,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (BOOL)rdna4FillSet:(VkDescriptorSet)set bindings:(const RDNA4PB *)pb count:(uint32_t)n state:(const RDNA4StageState *)st stage:(const char *)nm;
 - (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
+- (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon;
+- (void)rdna4TrackResourceWrite:(id)obj;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd GM_OBJC_DIRECT;
 - (BOOL)rdna4Finish:(NSError **)err;
 - (void)rdna4RetireCompleted GM_OBJC_DIRECT;
@@ -319,6 +331,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (BOOL)rdna4TrySwitchToComputeQueue GM_OBJC_DIRECT;
 - (void)rdna4PrepareBlitSegment GM_OBJC_DIRECT;
 - (void)rdna4EnsureGfxSegment GM_OBJC_DIRECT;
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect indirectBuf:(RDNA4Buffer *)indBuf indirectOff:(NSUInteger)indOff GM_OBJC_DIRECT;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect GM_OBJC_DIRECT;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent GM_OBJC_DIRECT;
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute GM_OBJC_DIRECT;
@@ -326,6 +339,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4FlushPendingBarrierForAll GM_OBJC_DIRECT;
 - (id)rdna4TrackFXEncoder:(id)encoder GM_OBJC_DIRECT;
 - (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED;
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED;
 - (void)rdna4AddInternalCompletedHandler:(void (^)(void))block GM_OBJC_DIRECT;
 - (gm_render_pass_buf_t *)rdna4AcquireRenderPassBuf:(BOOL *)ownedOut GM_OBJC_DIRECT;
 - (void)rdna4ReleaseRenderPassBuf:(gm_render_pass_buf_t *)pb owned:(BOOL)owned GM_OBJC_DIRECT;
@@ -505,6 +519,7 @@ typedef struct RDNA4RenderScratch RDNA4RenderScratch;
     NSMutableArray *_bufTexDirty;
     BOOL _hasDirtyManagedSync;
     BOOL _blittedAny;
+    BOOL _transferWriteDirty;
     BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;
@@ -647,6 +662,32 @@ static inline void gm_render_stage_set_buf(RDNA4StageState *st, uint32_t idx, RD
         st->roBufMask &= ~(1u << idx);
     }
 }
+
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_compute_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                    const gm_stage_slots_t *slots,
+                                                                    const RDNA4StageState *st,
+                                                                    id dev,
+                                                                    BOOL wantPartialTg,
+                                                                    BOOL wantEmulatedSimd);
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_render_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                   uint32_t psoColorMask,
+                                                                   const MTLPixelFormat psoColorFmts[8],
+                                                                   uint32_t passColorMask,
+                                                                   const MTLPixelFormat passColorFmts[8],
+                                                                   const gm_stage_slots_t *vslots,
+                                                                   const gm_stage_slots_t *fslots,
+                                                                   const RDNA4StageState *vst,
+                                                                   const RDNA4StageState *fst,
+                                                                   id dev,
+                                                                   BOOL depthClampActive,
+                                                                   uint32_t provokingFlags,
+                                                                   uint32_t ampFlags,
+                                                                   BOOL regionViewports);
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_tile_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                 const gm_stage_slots_t *slots,
+                                                                 const RDNA4StageState *st,
+                                                                 id dev,
+                                                                 uint32_t passImageblockBytes);
 
 #endif /* __OBJC__ */
 

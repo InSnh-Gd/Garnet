@@ -16,10 +16,12 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_vcn_pstate_guard_pure.h"
+#include "amd/native_disp.h"
 #include "amd/smu_dal.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -133,8 +135,9 @@ void AMDGarnetPrimaryFramebuffer::publishSubvpStatusLocked(GarnetDriver *driver,
 }
 
 rdna4pwr::Fams2ModeProof AMDGarnetPrimaryFramebuffer::currentFams2ProofLocked() const {
-    return rdna4fams2rt::kernel_build_proof(fFams2, fFams2Allowed && !fVrr.active,
-                                            fModeGeneration, fUclkUnpinTripped);
+    return rdna4fams2rt::kernel_build_proof(
+        fFams2, fFams2Allowed && !fVrr.active && !rdna4dcn::vrrAnyPipeActive(),
+        fModeGeneration, fUclkUnpinTripped);
 }
 
 uint32_t AMDGarnetPrimaryFramebuffer::currentDetBytesLocked() const {
@@ -301,8 +304,8 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     params.dscBppX16      = dscEnabled ? fDscBppX16 : 0u;
     params.dscEnabled     = dscEnabled;
     params.det0Allowed    = fDet0Allowed;
-    params.fams2Allowed   = fFams2Allowed && !fVrr.active;
-    params.mallAllowed    = fMallAllowed;
+    params.fams2Allowed   = fFams2Allowed && !fVrr.active && !rdna4dcn::vrrAnyPipeActive();
+    params.mallAllowed    = fMallAllowed && !fVrr.active && !rdna4dcn::vrrAnyPipeActive();
     params.subvpStage     = fSubvpStage;
     params.cursor         = cursorSnap;
 
@@ -398,9 +401,46 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
     }
     ++fUclkWatchGeneration;
 
+    // 2b. Disarm active primary VRR before shrinking DET or activating a secondary display head
+    //     so multi-head CRB/DET updates never race extended VRR vtotal or corrupt secondary bringup.
+    if (rdna4hdmiauto::should_disarm_primary_vrr_for_secondary(fVrr.active) && fActiveOutput.found) {
+        if (rdna4dcn::bind(driver) != 0u) {
+            ok = false;
+        } else {
+            rdna4_display_txn vrrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (!vrrTxn.ok) {
+                ok = false;
+            } else {
+                PrimaryHwCookie vrrCookie {
+                    driver, &fActiveOutput, "primaryfb-sec-vrr-off", fMaxDispClkKhz, fMaxDppClkKhz
+                };
+                const rdna4modeset::Hw msHw = make_modeset_hw(&vrrCookie);
+                rdna4edidmodes::DetailedTiming cur {};
+                const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
+                                          ? static_cast<uint32_t>(cur.vTotal())
+                                          : 0u;
+                if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+                    const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+                    rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                    if (auxTxn.held()) {
+                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                    } else {
+                        rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                        noAuxOut.auxValid = false;
+                        rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, "secondary-display");
+                    }
+                } else {
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                }
+            }
+        }
+    }
+
     // 3. Shrink expanded single-monitor DET if needed so primary + secondary fit within 21 CRB segs.
     const uint32_t otg = activeOtg();
-    if (otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
+    if (ok && otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (!txn.ok) {
             ok = false;
@@ -471,12 +511,69 @@ void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *drive
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
         !garnet_primary_fb_transitions_blocked() &&
         !rdna4dcn::autoSecondaryIsActive()) {
+        if (rdna4hdmiauto::should_rearm_primary_vrr_after_secondary(
+                /*secondaryActive=*/false, fVrr.active, fVrr.caps.supported,
+                rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm))) {
+            rdna4edidmodes::DetailedTiming curTiming {};
+            if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+                syncAudioAndVrrLocked(driver, curTiming);
+            }
+        }
         fDet0Expanded = false;
         optimizeDet0AndUclkLocked(driver);
         reoptimized = true;
     }
     IOLockUnlock(fFbLock);
 
+    if (reoptimized) {
+        syncUclkWatchdog();
+    }
+}
+
+bool AMDGarnetPrimaryFramebuffer::disarmFams2ForVrr(GarnetDriver *driver) {
+    if (!fFbLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return false;
+    bool ok = true;
+    IOLockLock(fFbLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || garnet_primary_fb_transitions_blocked()) {
+        ok = false;
+    } else {
+        const bool fams2Busy = fFams2.fams2Armed || fFams2.subvpArmed ||
+                               fFams2.mallTouched || fFams2.dalsmcArmed;
+        if (fUclkFloor == UclkFloor::MayBeLowered) {
+            if (!driver || !pinUclkForModesetLocked(driver)) {
+                ok = false;
+            }
+        }
+        if (ok && fams2Busy) {
+            ++fUclkWatchGeneration;
+            disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::VrrActive, /*pinUclk=*/false);
+            if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.dalsmcArmed) {
+                ok = false;
+            }
+        }
+    }
+    IOLockUnlock(fFbLock);
+    syncUclkWatchdog();
+    return ok;
+}
+
+void AMDGarnetPrimaryFramebuffer::onVrrInactive(GarnetDriver *driver) {
+    if (!driver || !fFbLock || !fPci ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+        garnet_primary_fb_transitions_blocked()) {
+        return;
+    }
+    bool reoptimized = false;
+    IOLockLock(fFbLock);
+    if (fPci && fDriverReady && !fDpmsBlanked &&
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+        !garnet_primary_fb_transitions_blocked() &&
+        !fVrr.active && !rdna4dcn::vrrAnyPipeActive() &&
+        !rdna4dcn::autoSecondaryIsActive()) {
+        optimizeDet0AndUclkLocked(driver);
+        reoptimized = true;
+    }
+    IOLockUnlock(fFbLock);
     if (reoptimized) {
         syncUclkWatchdog();
     }
@@ -556,7 +653,8 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     const rdna4pwr::Fams2ModeProof fams2Proof = currentFams2ProofLocked();
     const uint32_t otg = activeOtg();
 
-    const bool safe = !secondaryActive && !fUclkUnpinTripped && !fVrr.active &&
+    const bool safe = !secondaryActive && !fUclkUnpinTripped &&
+                      !fVrr.active && !rdna4dcn::vrrAnyPipeActive() &&
                       otg < rdna4det::kNumPipes &&
                       rdna4pwr::uclk_unpin_safe_for_mode(
                           fUclkForcePin, fDet0Expanded, dscEnabled, detBufUs, vbUs, fams2Proof);
@@ -791,7 +889,12 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog() {
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
     if (blank == fDpmsBlanked) return kIOReturnSuccess;
-    if (!fDpmsAllowed) {
+    if (!fDpmsAllowed ||
+        !rdna4fbprimary::dpms_hw_allowed(
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
+            garnet_primary_fb_transitions_blocked(),
+            true)) {
         fDpmsBlanked = blank;
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
@@ -803,12 +906,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
+    if (!drv->mmioAccessibleForShutdown()) {
+        drv->release();
+        fDpmsBlanked = blank;
+        __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
 
     const bool bound = (rdna4dcn::bind(drv) == 0u);
     if (blank && !bound) {
         drv->release();
         return kIOReturnNotReady;
     }
+
+    // Hold display transition guard across DPMS OFF / WAKE so DisplayPipe flips cannot
+    // race against stream blanking, link training, or fDpmsBlankedAtomic updates.
+    rdna4dcn::ScopedDisplayTransition transGuard;
 
     if (bound) {
         if (!fActiveOutput.found) {
@@ -830,6 +943,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             syncHardwareVbl(false, drv);
             vblDispatchDrain();
             suspendCursorForDpms(drv);
+            rdna4disp_on_primary_modeset(true);
 
             if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
                 ++fUclkWatchGeneration;
@@ -857,10 +971,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                         if (fHdrActive) {
                             __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
                             // syncHdr10SignalingLocked() early-returns when both sides are
-                            // already false, so release the gamma controller lock here or
-                            // every post-DPMS SDR gamma update stays HDR10_LOCKED.
+                            // already false, so release the gamma controller and DDC locks here
+                            // or post-DPMS SDR gamma and brightness stay HDR10-locked.
                             (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
                                 activeOtg(), false);
+                            garnet_ddc_set_hdr_active(0u, false);
                         }
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
@@ -920,19 +1035,29 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                         rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
 
                     if (kind == rdna4dpms::OutputKind::Dp) {
+                        const bool dscActive = fDscOn || ((fDpcdCaps.curDscEnable & 1u) != 0u);
                         rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
                         if (auxTxn.held()) {
                             rdna4dcn::ddc_aux_set_modeset_active(
                                 static_cast<uint8_t>(fAuxInst), true);
-                            const rdna4dpms::DpWakeResult wr =
-                                rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                            if (rdna4dpms::dp_wake_requires_full_retrain(dscActive)) {
+                                const rdna4dpms::WakePrepResult prep =
+                                    rdna4dpms::dpmsWakePrepare(hw, fActiveOutput, &padHw);
+                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u dsc=1 d0=%u pad=%u -> full retrain",
+                                         fActiveOutput.otg, prep.sinkD0Written ? 1u : 0u,
+                                         prep.auxPadRestored ? 1u : 0u);
+                                needFullRetrain = true;
+                            } else {
+                                const rdna4dpms::DpWakeResult wr =
+                                    rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
+                                         fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
+                                         wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
+                                         wr.underflowFree ? 1u : 0u);
+                                if (!wr.ok) needFullRetrain = true;
+                            }
                             rdna4dcn::ddc_aux_set_modeset_active(
                                 static_cast<uint8_t>(fAuxInst), false);
-                            RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
-                                     fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
-                                     wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
-                                     wr.underflowFree ? 1u : 0u);
-                            if (!wr.ok) needFullRetrain = true;
                         } else {
                             needFullRetrain = true;
                         }
@@ -962,6 +1087,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             }
             bool hdrChg = false, hdrAct = false;
             syncHdr10SignalingLocked(&hdrChg, &hdrAct);
+            garnet_ddc_set_hdr_active(0u, hdrAct);
         }
     }
 
@@ -978,12 +1104,26 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
 
     if (!blank) {
         // Recover any level-triggered HPD IRQ (pins 0..3) latched during DPMS blank,
-        // then restore cursor/DET/UCLK/VBL.
+        // then restore cursor/DET/UCLK, clear sticky wake underflow, and refresh VBL.
         rdna4dcn::primaryHpdRecoverAckAll();
         restoreCursorAfterDpms(drv);
         optimizeDet0AndUclkLocked(drv);
+        if (bound && fActiveOutput.found) {
+            rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (txn.ok) {
+                PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-uflow", fMaxDispClkKhz, fMaxDppClkKhz };
+                const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                if (!rdna4dpms::detail::verify_optc_no_underflow(hw, fActiveOutput.otg)) {
+                    RDNA4LOG("primary-fb: DPMS wake post-clear OPTC%u underflow still active", fActiveOutput.otg);
+                }
+            }
+        }
+        rdna4dcn::vblInvalidateOtg(activeOtg());
         syncHardwareVbl(true, drv);
+        transGuard.release();
+        rdna4disp_on_mode_change();
     } else {
+        transGuard.release();
         updateUclkPolicyLocked(drv);
     }
 
@@ -1049,6 +1189,7 @@ void AMDGarnetPrimaryFramebuffer::releaseIdleSleepAssertion() {
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
+    rdna4disp_on_primary_modeset(true);
     if (__atomic_load_n(&fFams2Live, __ATOMIC_SEQ_CST) == 0u) return;
     if (!fFbLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
     IOLockLock(fFbLock);
@@ -1312,6 +1453,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
         rdna4dcn::primaryHpdShutdown();
         rdna4dcn::primaryVblShutdown();
     }
+
+    // Release the IOPMrootDomain idle-sleep assertion explicitly on S5/restart so
+    // power-management shutdown never waits on a lingering framebuffer assertion.
+    releaseIdleSleepAssertion();
 
     __atomic_store_n(&fS5Quiesced, 2u, __ATOMIC_RELEASE);
     if (ownDrv) drv->release();

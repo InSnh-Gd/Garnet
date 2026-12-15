@@ -720,8 +720,43 @@ void test_gating_layout_and_placement() {
     assert(!visible_console_hi_ok(vramBase + 0x03000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
     // Misaligned (<256B) fails.
     assert(!visible_console_hi_ok(vramBase + 0x04000080ull, bo16m, vramBase, 0x04000000ull, 0x80u));
-    // Wrong upper 32 bits fails.
+    // Wrong upper 32 bits fails for scanout console-hi check.
     assert(!visible_console_hi_ok(vramBase + 0x100000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+
+    // Non-scanout Full-BAR visible VRAM range checks (16 GiB & 32 GiB): must accept >4 GiB
+    // and 4 GiB-straddling BOs (prevents 0xe00002be freeToPrepareMapping OOM once VRAM >4 GiB).
+    const uint64_t bo5k = align_up_page(5120ull * 2634ull * 4ull); // 53,944,320 B
+    const uint64_t bo4k = align_up_page(3840ull * 2160ull * 4ull); // 33,177,600 B
+    const uint64_t consoleReserve = 88ull << 20;                   // 64 MiB vramBase + 24 MiB kVisAllocOffset
+    const uint64_t fullBar16g = 15472ull << 20;                    // ~15.11 GiB vramLimit
+    const uint64_t fullBar32g = 31856ull << 20;                    // ~31.11 GiB vramLimit
+    // Above 4 GiB boundary (e.g. 7 GiB and 14 GiB offset on 16 GiB, 28 GiB on 32 GiB).
+    assert(visible_vram_range_ok(vramBase + (7ull << 30), bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(visible_vram_range_ok(vramBase + (14ull << 30), bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(visible_vram_range_ok(vramBase + (28ull << 30), bo5k, vramBase, fullBar32g, vramBase, consoleReserve));
+    // Straddling the 4 GiB boundary (0x80_FF00_0000 .. 0x81_0237_2000).
+    assert(visible_vram_range_ok(vramBase + (4ull << 30) - bo16m, bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    // Fail-closed boundaries: console overlap, misalignment, OOB past visibleVramSize, below vramStart, overflow.
+    assert(!visible_vram_range_ok(vramBase + (64ull << 20), bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + (7ull << 30) + 128ull, bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + fullBar16g - bo4k + 4096ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase - 4096ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(0xFFFFFFFFFFFF0000ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + (7ull << 30), 0ull, vramBase, fullBar16g, vramBase, consoleReserve));
+
+    // Fragmentation fallback across pools (non-scanout only; Small-BAR never steals visible pool).
+    assert(fallback_vram_pool(VramPoolChoice::kVisible, true, false, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kHigh);
+    assert(fallback_vram_pool(VramPoolChoice::kHigh, true, false, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kVisible);
+    assert(fallback_vram_pool(VramPoolChoice::kHigh, false, false, 200ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kNone);
+    assert(fallback_vram_pool(VramPoolChoice::kVisible, true, true, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kNone);
+
+    // Physical segment computation also handles >4 GiB Full-BAR offsets cleanly.
+    {
+        uint64_t hiPhys = 0ull, hiLen = 0ull;
+        assert(compute_physical_segment(true, 0ull, bo5k, vramBase, 0x800000000ull,
+                                        16ull << 30, vramBase + (7ull << 30), &hiPhys, &hiLen));
+        assert(hiPhys == 0x800000000ull + (7ull << 30) && hiLen == bo5k);
+    }
 
     // getPhysicalSegment (slot 43) rejects !boVis cleanly with phys=0, len=0.
     uint64_t phys = 0xDEADull, len = 0xBEEFull;
@@ -731,6 +766,58 @@ void test_gating_layout_and_placement() {
     assert(compute_physical_segment(true, 0x1000ull, bo16m, vramBase, 0xC00000000ull,
                                     256ull << 20, vramBase + 0x04000000ull, &phys, &len));
     assert(phys == 0xC04001000ull && len == bo16m - 0x1000ull);
+
+    // bar0_fallback_span derives CPU pointer from DeviceContext::bar0 (never vramBase offset)
+    // and fails closed on null VA, zero vramStart/bound/size, underflow, OOB, or pointer wrap.
+    const uintptr_t bar0Va = static_cast<uintptr_t>(0xFFFFFF9000000000ull);
+    const uint64_t bar0Bounds[2] = { 256ull << 20, 16ull << 30 };
+    for (uint64_t bound : bar0Bounds) {
+        const uint64_t off = 0x02800000ull;
+        uintptr_t cpuOut = 0u;
+        assert(bar0_fallback_span(bar0Va, bound, vramBase, vramBase + off, bo16m, &cpuOut));
+        assert(cpuOut == bar0Va + static_cast<uintptr_t>(off));
+
+        // Exact end of BAR0 succeeds.
+        const uint64_t endOff = bound - bo16m;
+        cpuOut = 0u;
+        assert(bar0_fallback_span(bar0Va, bound, vramBase, vramBase + endOff, bo16m, &cpuOut));
+        assert(cpuOut == bar0Va + static_cast<uintptr_t>(endOff));
+
+        // 1 byte past bound fails closed and zeroes output.
+        cpuOut = static_cast<uintptr_t>(0xDEADBEEFull);
+        assert(!bar0_fallback_span(bar0Va, bound, vramBase, vramBase + endOff + 1ull, bo16m, &cpuOut));
+        assert(cpuOut == 0u);
+    }
+
+    uintptr_t badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(0u, 256ull << 20, vramBase, vramBase + 0x02800000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, 0ull, 0x02800000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 0ull, vramBase, vramBase, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase, 0ull, &badCpu));
+    assert(badCpu == 0u);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase, bo16m, nullptr));
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase - 4096ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, 0x01000000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase + (256ull << 20), 4096ull, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    const uintptr_t nearTop = ~static_cast<uintptr_t>(0) - 0xFFFu;
+    assert(!bar0_fallback_span(nearTop, 256ull << 20, vramBase, vramBase + 0x1000ull, 4096ull, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(nearTop, 256ull << 20, vramBase, vramBase, 0x2000ull, &badCpu));
+    assert(badCpu == 0u);
 }
 
 void test_paging_and_lock_order() {
@@ -747,12 +834,23 @@ void test_paging_and_lock_order() {
     assert(decide_pageon(8u, 7u, true, false, false, true) == PagingAction::kBar0Fallback);
     assert(decide_pageon(8u, 7u, true, false, false, false) == PagingAction::kFailClosed);
 
-    // Bulk linear vs row-by-row stride mismatch transfer plan.
+    // Bulk linear vs row-by-row stride mismatch transfer plan (including non-256B surf_bpr).
     const TransferPlan bulk = plan_paging_transfer(7680u, 7680u, 1080u, 8388608ull, 8294400ull);
     assert(bulk.ok && bulk.bulkLinear && bulk.totalBytes == 8294400ull);
     const TransferPlan rows = plan_paging_transfer(512u, 400u, 100u, 53248ull, 40000ull);
     assert(rows.ok && !rows.bulkLinear && rows.rowBytes == 400u && rows.rows == 100u && rows.totalBytes == 40000ull);
+    // Live-resize non-256B 3100x1800 BGRA8 (surf_bpr=12400 -> vram_pitch=12544):
+    // must plan 2D row-by-row copy of 12400 B/row (NOT flat vram_pitch*height into smaller SysMem).
+    const LinearLayout non256 = compute_linear_layout(3100u, 1800u, 12400u, 4u, 12400ull * 1800ull);
+    assert(non256.ok && non256.vramPitch == 12544u && non256.allocSize == align_up_page(12544ull * 1800ull));
+    const TransferPlan rows2 = plan_paging_transfer(non256.vramPitch, 12400u, 1800u, non256.allocSize, 12400ull * 1800ull);
+    assert(rows2.ok && !rows2.bulkLinear && rows2.rowBytes == 12400u && rows2.vramPitch == 12544u &&
+           rows2.surfBpr == 12400u && rows2.rows == 1800u && rows2.totalBytes == 12400ull * 1800ull);
+    // Reject undersized BO, undersized mdLen, or zero height when pitch != surfBpr (never flat bulk!).
     assert(!plan_paging_transfer(512u, 400u, 100u, 1024ull, 40000ull).ok);
+    assert(!plan_paging_transfer(12544u, 12400u, 1800u, non256.allocSize, 12400ull * 1800ull - 1ull).ok);
+    assert(!plan_paging_transfer(12544u, 12400u, 0u, non256.allocSize, 12400ull * 1800ull).ok);
+    assert(!plan_paging_transfer(12544u, 0u, 1800u, non256.allocSize, 12400ull * 1800ull).ok);
 
     // Lock-order verifier: valid pageoff sequence.
     LockOrderChecker lc{};
@@ -877,15 +975,490 @@ void test_abi_2_2_contracts() {
     assert(selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, false));
 }
 
+void test_mem_get_length_target_selection() {
+    constexpr uint64_t kSysFn  = 0xffffff8001001000ull;
+    constexpr uint64_t kVidFn  = 0xffffff8001002000ull;
+    constexpr uint64_t kFwdFn  = 0xffffff8009003000ull; // AuxKC GarnetSysMemory / GarnetVidMemory forwarder
+
+    // Direct family vtable pointers (BootKC late-bind or unsubclassed objects) hit fast path.
+    assert(select_mem_get_length_target(kSysFn, kSysFn, kVidFn, false, false) == MemLenTarget::kCallSlotFn);
+    assert(select_mem_get_length_target(kVidFn, kSysFn, kVidFn, false, false) == MemLenTarget::kCallSlotFn);
+
+    // AuxKC forwarder thunks resolve to the verified IOAcceleratorFamily2 base getter when
+    // OSMetaClass ancestry proves IOAccelSysMemory or IOAccelVidMemory.
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, true, false) == MemLenTarget::kCallSysMemBase);
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, false, true) == MemLenTarget::kCallVidMemBase);
+
+    // Non-memory / null pointers fail closed.
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, false, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(0ull, kSysFn, kVidFn, true, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(kFwdFn, 0ull, kVidFn, true, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, 0ull, false, true) == MemLenTarget::kReject);
+}
+
+void test_vram_recycle_pool_security_and_bounds() {
+    // Slab rounding for cold >=1 MiB allocations keeps upward drag frames hitting the pool.
+    assert(ioaccel_slab_alloc_bytes(4096ull) == 4096ull);
+    assert(ioaccel_slab_alloc_bytes(524288ull) == 524288ull);
+    assert(ioaccel_slab_alloc_bytes(14ull << 20) == (14ull << 20));
+    assert(ioaccel_slab_alloc_bytes((14ull << 20) + 4096ull) == (15ull << 20));
+    assert(ioaccel_slab_alloc_bytes(kMaxIoAccelBoBytes) == kMaxIoAccelBoBytes);
+    assert(ioaccel_slab_alloc_bytes(kMaxIoAccelBoBytes + 4096ull) == 0ull);
+
+    auto pool = std::make_unique<PureVramRecyclePool>();
+    const uint64_t uidA  = 100001ull;
+    const uint64_t uidB  = 200002ull;
+    const uint64_t uidAWrap = 300003ull; // Same recycled PID after process exit!
+    const int32_t  pidA  = 101;
+    const int32_t  pidB  = 202;
+
+    PurePooledVram ev[kVramRecyclePoolCap] {};
+    uint32_t nEv = 0u;
+
+    // 1. Security invariant: zero ownerUid / non-positive pid / wasShared / oversized (>64 MiB) NEVER pool.
+    PurePooledVram badEntry {};
+    badEntry.gpuVa = 0x8000000000ull;
+    badEntry.size = 16ull << 20;
+    badEntry.ownerUid = 0ull;
+    badEntry.ownerPid = pidA;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.ownerUid = uidA;
+    badEntry.ownerPid = 0;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.ownerPid = pidA;
+    badEntry.wasShared = true;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.wasShared = false;
+    badEntry.size = kVramRecycleMaxEntryBytes + 4096ull;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 2. Retire 15 MiB visible BO owned by (uidA, pidA), retiring at gfx=10, kcq=5.
+    PurePooledVram e1 {};
+    e1.gpuVa = 0x8010000000ull;
+    e1.size = 15ull << 20;
+    e1.alignment = 4096ull;
+    e1.ownerUid = uidA;
+    e1.ownerPid = pidA;
+    e1.vis = true;
+    e1.wasShared = false;
+    e1.retireGfxSeq = 10ull;
+    e1.retireKcqSeq = 5ull;
+    assert(pool->retire_push(e1, ev, &nEv, kVramRecyclePoolCap) && nEv == 0u);
+    assert(pool->count == 1u && pool->totalBytes == (15ull << 20));
+
+    PurePooledVram got {};
+    // 2a. GPU not yet idle -> MUST NOT reuse!
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 9ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 4ull, &got));
+
+    // 2b. Cross-uid or PID-wrap reuse (same pidA, new monotonic uidAWrap) MUST NOT reuse!
+    assert(!pool->acquire_same_owner(uidB, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidB, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidAWrap, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(0ull, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+
+    // 2c. Visibility mismatch or slack out-of-range (> +2 MiB / < allocBytes) MUST NOT reuse!
+    assert(!pool->acquire_same_owner(uidA, pidA, false, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, (15ull << 20) + 4096ull, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 8ull << 20, 10ull, 5ull, &got));
+
+    // 2d. Same (uidA, pidA), !wasShared, vis=true, GPU-idle, within slack -> HIT!
+    assert(pool->acquire_same_owner(uidA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
+    assert(got.gpuVa == e1.gpuVa && got.size == e1.size && pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 2d2. Recycled VRAM skips SDMA zeroing ONLY when size, swizzle, BPE, and DCC match exactly;
+    //      layout switches (linear <-> SW_64KB_2D), BPE/DCC changes, or slack size mismatches must zero.
+    {
+        PurePooledVram tiledHit = got;
+        tiledHit.size        = 16ull << 20;
+        tiledHit.swizzleMode = kSwizzle64k2d;
+        tiledHit.bpe         = 4u;
+        tiledHit.dcc         = false;
+        assert(!pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzleLinear, 4u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 8u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, true));
+        assert(pooled_vram_needs_zero(tiledHit, 15ull << 20, kSwizzle64k2d, 4u, false));
+    }
+
+    // 2e. Registry-level cross-process sharing marks was_shared=true so BO NEVER enters unzeroed pool!
+    {
+        auto reg = std::make_unique<PureResRegistry>();
+        // Single-process unshared BO pools cleanly on release.
+        const uint32_t bSolo = reg->alloc_vidmem(0x1000ull, 0x8050000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bSolo != 0xFFFFFFFFu);
+        assert(reg->res_initialize(0x2000ull, 0x1000ull, 0x3000ull, 0xAAAAull, 1u, 11u, uidA));
+        reg->vidmem_dealloc_or_free(0x1000ull);
+        reg->res_free(0x2000ull);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 0u);
+
+        // Cross-process consumer (e.g. WindowServer uidB) imports or initializes -> was_shared=true -> NEVER pools!
+        const uint32_t bShared = reg->alloc_vidmem(0x1100ull, 0x8060000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bShared != 0xFFFFFFFFu);
+        assert(reg->res_initialize(0x2100ull, 0x1100ull, 0x3100ull, 0xAAAAull, 2u, 22u, uidA));
+        // Even a read-only cross-process res_initialize (WindowServer) sets was_shared=true!
+        assert(reg->res_initialize(0x2200ull, 0x1100ull, 0x3100ull, 0xBBBBull, 0u, 22u, uidB));
+        assert(reg->bos[bShared].was_shared);
+        reg->vidmem_dealloc_or_free(0x1100ull);
+        reg->res_free(0x2100ull);
+        reg->res_free(0x2200ull);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 1u && reg->lastFreedMc == 0x8060000000ull);
+
+        // Cross-task publish_write also marks was_shared=true and clears owner_uid!
+        const uint32_t bPub = reg->alloc_vidmem(0x1200ull, 0x8070000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(reg->res_initialize(0x2300ull, 0x1200ull, 0x3200ull, 0xAAAAull, 3u, 33u, uidA));
+        assert(reg->import_for_task(0xAAAAull, 33u, 3u, uidA, true) == bPub);
+        assert(!reg->bos[bPub].was_shared);
+        assert(reg->publish_write(0xAAAAull, 33u, 3u, uidB));
+        assert(reg->bos[bPub].was_shared && reg->bos[bPub].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x1200ull);
+        reg->res_free(0x2300ull);
+        reg->release_bo(bPub);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 2u && reg->lastFreedMc == 0x8070000000ull);
+    }
+
+    // 3. Best-fit selection & byte/entry cap eviction (128 MiB cap, 16-entry cap).
+    PurePooledVram eBig = e1;
+    eBig.gpuVa = 0x8020000000ull;
+    eBig.size = 16ull << 20;
+    PurePooledVram eSmall = e1;
+    eSmall.gpuVa = 0x8030000000ull;
+    eSmall.size = 14ull << 20;
+    assert(pool->retire_push(eBig, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->retire_push(eSmall, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(got.gpuVa == eSmall.gpuVa); // Best-fit picks 14 MiB over 16 MiB.
+    assert(pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(got.gpuVa == eBig.gpuVa);
+
+    // Byte cap eviction: push three 48 MiB entries -> third evicts oldest so total <= 128 MiB.
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        PurePooledVram b = e1;
+        b.gpuVa = 0x8100000000ull + (static_cast<uint64_t>(i) << 26);
+        b.size = 48ull << 20;
+        assert(pool->retire_push(b, ev, &nEv, kVramRecyclePoolCap));
+        if (i < 2u) assert(nEv == 0u);
+        else        assert(nEv == 1u && ev[0].gpuVa == 0x8100000000ull);
+    }
+    assert(pool->totalBytes == (96ull << 20) && pool->count == 2u);
+
+    // 4. PID flush (task exit), pressure flush_all, and GPU hang discard_on_hang.
+    PurePooledVram pB = e1;
+    pB.gpuVa = 0x8200000000ull;
+    pB.size = 16ull << 20;
+    pB.ownerUid = uidB;
+    pB.ownerPid = pidB;
+    assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->count == 3u);
+    assert(pool->flush_pid(pidA, ev, kVramRecyclePoolCap) == 2u);
+    assert(pool->count == 1u && pool->totalBytes == (16ull << 20));
+    assert(pool->flush_all(ev, kVramRecyclePoolCap) == 1u);
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
+    pool->discard_on_hang();
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 5. Unresolved _proc_uniqueid (ownerUid == 0) fail-closed invariant:
+    //    0 NEVER aliases 0, disables unzeroed recycle pooling, and preserves task_t isolation.
+    assert(!same_proc_uid(0ull, 0ull));
+    assert(!same_proc_uid(0ull, uidA));
+    assert(!same_proc_uid(uidA, 0ull));
+    assert(!same_proc_uid(uidA, uidB));
+    assert(same_proc_uid(uidA, uidA));
+    {
+        auto reg = std::make_unique<PureResRegistry>();
+        const uint32_t bZero = reg->alloc_vidmem(0x4000ull, 0x8090000000ull, 16ull << 20, 7680u, true, 0ull, pidA);
+        assert(bZero != 0xFFFFFFFFu && reg->bos[bZero].was_shared);
+        assert(reg->res_initialize(0x5000ull, 0x4000ull, 0x6000ull, 0xAAAAull, 4u, 44u, 0ull));
+        assert(reg->bos[bZero].was_shared);
+        // Zero-trust ownerTask check still rejects foreign task even when both callerUid == 0.
+        assert(reg->import_for_task(0xBBBBull, 44u, 4u, 0ull, true) == 0xFFFFFFFFu);
+        assert(reg->import_for_task(0xAAAAull, 44u, 4u, 0ull, true) == bZero);
+        assert(reg->publish_write(0xAAAAull, 44u, 4u, 0ull));
+        assert(reg->bos[bZero].was_shared && reg->bos[bZero].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x4000ull);
+        reg->res_free(0x5000ull);
+        reg->release_bo(bZero);
+        // Never enters recyclePool -> must go through deferred free + SDMA zeroing.
+        assert(reg->recyclePool.count == 0u && reg->deferredFrees == 1u && reg->lastFreedMc == 0x8090000000ull);
+
+        // Existing valid-owner BO touched by an unresolved (0) caller immediately marks was_shared.
+        const uint32_t bMixed = reg->alloc_vidmem(0x4100ull, 0x80A0000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bMixed != 0xFFFFFFFFu && !reg->bos[bMixed].was_shared);
+        assert(reg->res_initialize(0x5100ull, 0x4100ull, 0x6100ull, 0xAAAAull, 5u, 55u, uidA));
+        assert(reg->import_for_task(0xAAAAull, 55u, 5u, 0ull, true) == bMixed);
+        assert(reg->bos[bMixed].was_shared && reg->bos[bMixed].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x4100ull);
+        reg->res_free(0x5100ull);
+        reg->release_bo(bMixed);
+        assert(reg->recyclePool.count == 0u && reg->deferredFrees == 2u && reg->lastFreedMc == 0x80A0000000ull);
+    }
+}
+
+void test_zero_quarantine_producer_wait_and_multiplane() {
+    // P1-5: SDMA zero timeout / unresolved fence quarantines VRAM range until SDMA reset/confirmed clear
+    // (applies uniformly to both ioaccel_res and n1c_bo_create, including Full-BAR visible BOs).
+    assert(should_quarantine_zero_failure(kIoTimeout, false));
+    assert(should_quarantine_zero_failure(kIoTimeout, true));
+    assert(should_quarantine_zero_failure(static_cast<int32_t>(0xE00002BCu), true));
+    assert(!should_quarantine_zero_failure(static_cast<int32_t>(0xE00002CDu), false));
+    assert(!should_quarantine_zero_failure(kIoSuccess, false));
+
+    auto q = std::make_unique<PureVramQuarantine>();
+    assert(q->push(0x8300000000ull, 0ull, 16ull << 20, 4096ull, false));
+    assert(q->count == 1u && q->totalQuarantinedEver == 1u);
+    PurePooledVram reclaimed[kVramQuarantineCap] {};
+    // While SDMA is unresolved/unconfirmed, quarantined ranges MUST NOT be drained/freed!
+    assert(q->drain_if_safe(false, reclaimed, kVramQuarantineCap) == 0u && q->count == 1u);
+    PurePooledVram single {};
+    assert(!q->pop_one_safe(false, &single) && q->count == 1u);
+    // Once SDMA is reset and confirmed clear, ranges reclaim cleanly.
+    assert(q->pop_one_safe(true, &single) && q->count == 0u);
+    assert(single.gpuVa == 0x8300000000ull && single.size == (16ull << 20));
+    assert(q->push(0x8300000000ull, 0ull, 16ull << 20, 4096ull, false));
+    assert(q->drain_if_safe(true, reclaimed, kVramQuarantineCap) == 1u && q->count == 0u);
+    assert(reclaimed[0].gpuVa == 0x8300000000ull && reclaimed[0].size == (16ull << 20));
+    // Hang discards quarantine without returning ranges to vram_alloc.
+    assert(q->push(0x8310000000ull, 0ull, 4ull << 20, 4096ull, true));
+    q->discard_on_hang();
+    assert(q->count == 0u);
+
+    // P1-6: wait_producer_bounded fails closed on timeout instead of copying stale/in-flight VRAM.
+    constexpr int32_t kErrNotFound = static_cast<int32_t>(0xE00002F0u);
+    assert(producer_wait_result(false, true, kIoSuccess, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
+    assert(producer_wait_result(false, true, kIoTimeout, true, kIoSuccess, true, kIoSuccess) == kIoTimeout);
+    assert(producer_wait_result(false, true, kErrNotFound, true, kIoTimeout, false, kIoSuccess) == kIoTimeout);
+    assert(producer_wait_result(false, false, kIoSuccess, true, kIoSuccess, true, kIoTimeout) == kIoTimeout);
+    assert(producer_wait_result(false, false, kIoSuccess, true, kIoSuccess, true, kIoSuccess) == kIoSuccess);
+    assert(producer_wait_result(true, true, kIoTimeout, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
+
+    // Multi-plane IOSurface guard prevents dropping chroma planes while allowing single-plane
+    // 64B/16B-aligned surfaces whose GarnetVidMemory length is padded to align_up_256(surfBpr).
+    const uint64_t nv12SmLen = 1920ull * 1080ull + 1920ull * 540ull; // 3,110,400 bytes
+    assert(is_multiplane_iosurface(2u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_iosurface(0u, 1920u, 1080u, nv12SmLen)); // Caught even when planeCount getter absent!
+    assert(is_multiplane_vidmem(2u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_vidmem(0u, 1920u, 1080u, nv12SmLen));
+    assert(!is_multiplane_iosurface(1u, 7680u, 1080u, align_up_page(7680ull * 1080ull)));
+    assert(!is_multiplane_iosurface(1u, 12400u, 1800u, align_up_page(12400ull * 1800ull)));
+    // Non-256B resize widths (64B-aligned IOSurfaces) have vmLen = align_up_page(align_up_256(bpr) * h).
+    assert(!is_multiplane_vidmem(1u, 4416u, 700u, align_up_page(4608ull * 700ull)));
+    assert(!is_multiplane_vidmem(0u, 8832u, 1400u, align_up_page(8960ull * 1400ull)));
+    assert(!is_multiplane_vidmem(1u, 5952u, 691u, align_up_page(6144ull * 691ull)));
+    assert(!is_multiplane_vidmem(1u, 4160u, 1025u, align_up_page(4352ull * 1025ull)));
+
+    // compute_linear_layout fails closed on multi-plane so slot 62 falls back to legacy SysMem.
+    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 2u).ok);
+    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 1u).ok);
+    // plan_paging_transfer rejects mismatched vramPitch on multi-plane surfaces, while pitch==bpr copies full mdLen.
+    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u).ok);
+    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 1u).ok);
+    const TransferPlan nv12Full = plan_paging_transfer(1920u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u);
+    assert(nv12Full.ok && nv12Full.bulkLinear && nv12Full.totalBytes == nv12SmLen);
+}
+
+void test_primary_surface_set() {
+    PrimarySurfaceSet s {};
+    assert(!s.contains(0ull) && !s.contains(0x1000ull));
+    assert(!s.is_secondary(0ull) && !s.is_secondary(0x1000ull));
+    assert(s.display_index(0x1000ull) == PrimarySurfaceSet::kUnknownDisp);
+    s.mark(0ull, true);
+    assert(!s.contains(0ull) && !s.is_secondary(0ull));
+    s.mark(0x1000ull, true);
+    assert(s.contains(0x1000ull) && !s.is_secondary(0x1000ull) && s.display_index(0x1000ull) == 0u);
+    s.mark(0x1000ull, false);
+    assert(!s.contains(0x1000ull) && s.is_secondary(0x1000ull) && s.display_index(0x1000ull) == 1u);
+    s.mark_display(0x1800ull, 2u);
+    assert(!s.contains(0x1800ull) && s.is_secondary(0x1800ull) && s.display_index(0x1800ull) == 2u);
+    // Promoting a secondary surface to primary updates role cleanly.
+    s.mark_display(0x1800ull, 0u);
+    assert(s.contains(0x1800ull) && !s.is_secondary(0x1800ull) && s.display_index(0x1800ull) == 0u);
+    // Erasing freed surfaces removes them to kUnknownDisp and never inserts or evicts live entries.
+    s.erase(0x1000ull);
+    assert(!s.contains(0x1000ull) && !s.is_secondary(0x1000ull) &&
+           s.display_index(0x1000ull) == PrimarySurfaceSet::kUnknownDisp);
+    for (uint32_t i = 0u; i < PrimarySurfaceSet::kCap * 2u; ++i) {
+        const uint64_t unrelated = 0x50000ull + i * 0x100ull;
+        s.erase(unrelated);
+        assert(!s.contains(unrelated) && !s.is_secondary(unrelated) &&
+               s.display_index(unrelated) == PrimarySurfaceSet::kUnknownDisp);
+    }
+    assert(s.contains(0x1800ull) && s.display_index(0x1800ull) == 0u);
+    s.erase(0x1800ull);
+    assert(!s.contains(0x1800ull) && s.display_index(0x1800ull) == PrimarySurfaceSet::kUnknownDisp);
+    s.clear();
+
+    // Fill capacity and verify LRU eviction preserves hot primary surfaces.
+    for (uint32_t i = 1u; i <= PrimarySurfaceSet::kCap; ++i) {
+        s.mark(0x2000ull + i * 0x100ull, true);
+    }
+    // Touch the first entry so the second becomes oldest.
+    s.mark(0x2100ull, true);
+    s.mark(0x9900ull, true);
+    assert(s.contains(0x2100ull) && s.contains(0x9900ull) && !s.contains(0x2200ull));
+    s.clear();
+    assert(!s.contains(0x2100ull) && !s.contains(0x9900ull) &&
+           s.display_index(0x2100ull) == PrimarySurfaceSet::kUnknownDisp);
+
+    // Sync flag derivation distinguishes primary, confirmed secondary, and unknown surfaces.
+    assert(display_plane_sync_flags(true, 0u, 8u, 16u) == 8u);
+    assert(display_plane_sync_flags(false, 0u, 8u, 16u) == 8u);
+    assert(display_plane_sync_flags(false, 1u, 8u, 16u) == 16u);
+    assert(display_plane_sync_flags(false, 2u, 8u, 16u) == 16u);
+    assert(display_plane_sync_flags(false, PrimarySurfaceSet::kUnknownDisp, 8u, 16u) == 0u);
+}
+
 } // namespace
 
+void test_tiled_64k_2d_layout_and_negotiation() {
+    using namespace garnet_ioaccel;
+
+    // Boot-arg kill-switch default-ON unless garnet-tiled-scanout=0.
+    assert(tiled_scanout_boot_enabled(false, 0u));
+    assert(tiled_scanout_boot_enabled(true, 1u));
+    assert(!tiled_scanout_boot_enabled(true, 0u));
+
+    // Exact GFX12 SW_64KB_2D alignments per BPE.
+    uint32_t wa = 0u, ha = 0u;
+    assert(tiled_64k_2d_align(1u, &wa, &ha) && wa == 256u && ha == 256u);
+    assert(tiled_64k_2d_align(2u, &wa, &ha) && wa == 256u && ha == 128u);
+    assert(tiled_64k_2d_align(4u, &wa, &ha) && wa == 128u && ha == 128u);
+    assert(tiled_64k_2d_align(8u, &wa, &ha) && wa == 128u && ha == 64u);
+    assert(tiled_64k_2d_align(16u, &wa, &ha) && wa == 64u && ha == 64u);
+    assert(!tiled_64k_2d_align(3u, &wa, &ha));
+
+    // Unambiguous BPE inference for >= 64x64 surfaces; tiny or weird strides fall back to 0 (linear).
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 7680u) == 4u);
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 15360u) == 8u);
+    assert(infer_tiled_scanout_bpe(2560u, 1600u, 10240u) == 4u);
+    assert(infer_tiled_scanout_bpe(2560u, 1600u, 20480u) == 8u);
+    assert(infer_tiled_scanout_bpe(3840u, 2160u, 15360u) == 4u);
+    assert(infer_tiled_scanout_bpe(64u, 64u, 256u) == 4u);
+    assert(infer_tiled_scanout_bpe(64u, 64u, 512u) == 8u);
+    assert(infer_tiled_scanout_bpe(32u, 32u, 128u) == 0u);     // < 64x64 stays linear
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 7682u) == 0u); // non-4B multiple stays linear
+
+    // 1920x1080 4-BPP: pitch=1920 (128-aligned) * 4 = 7680, alignedH=1152 (128-aligned), size=8,847,360
+    const Tiled64k2dLayout l1080 = compute_tiled_64k_2d_layout(1920u, 1080u, 7680u, 4u);
+    assert(l1080.ok && l1080.pitchPx == 1920u && l1080.vramPitch == 7680u &&
+           l1080.alignedHeight == 1152u && l1080.baseAlign == 65536ull &&
+           l1080.allocSize == 7680ull * 1152ull && (l1080.allocSize % 65536ull) == 0ull);
+
+    // 2560x1600 8-BPP FP16: pitch=2560 * 8 = 20480, alignedH=1600 (64-aligned)
+    const Tiled64k2dLayout l2560 = compute_tiled_64k_2d_layout(2560u, 1600u, 20480u, 8u);
+    assert(l2560.ok && l2560.pitchPx == 2560u && l2560.vramPitch == 20480u &&
+           l2560.alignedHeight == 1600u && l2560.allocSize == 20480ull * 1600ull);
+
+    // Non-128-aligned width (3008x1692 4-BPP): pitchPx=3072, alignedH=1792
+    const Tiled64k2dLayout l3008 = compute_tiled_64k_2d_layout(3008u, 1692u, 12032u, 4u);
+    assert(l3008.ok && l3008.pitchPx == 3072u && l3008.vramPitch == 12288u &&
+           l3008.alignedHeight == 1792u && l3008.allocSize == 12288ull * 1792ull);
+
+    // Status encoding preserves linear=0 and packs SW_64KB_2D in bits [18:16].
+    assert(encode_import_status(0u, kSwizzleLinear) == 0u);
+    assert(encode_import_status(0u, kSwizzle64k2d) == (3u << 16));
+    assert((encode_import_status(0u, kSwizzle64k2d) & 0xFFFFu) == 0u);
+    assert(((encode_import_status(0u, kSwizzle64k2d) >> 16) & 0x7u) == 3u);
+
+    // Cross-process swizzle negotiation rules.
+    uint32_t bpe = 0u;
+    uint8_t sw = 0u;
+    // New BO: kernel ON + client allows -> SW_64KB_2D
+    assert(resolve_import_swizzle(true, true, false, 0u, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzle64k2d && bpe == 4u);
+    // New BO: kernel OFF (garnet-tiled-scanout=0) -> linear
+    assert(resolve_import_swizzle(false, true, false, 0u, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzleLinear);
+    // Existing tiled BO + linear-only importer -> MUST REJECT (cross-process safety!)
+    assert(!resolve_import_swizzle(true, false, true, kSwizzle64k2d, 1920u, 1080u, 7680u, &bpe, &sw));
+    // Existing tiled BO + tiled-aware importer -> succeeds with SW_64KB_2D
+    assert(resolve_import_swizzle(true, true, true, kSwizzle64k2d, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzle64k2d && bpe == 4u);
+    // Existing linear BO + tiled-aware importer -> stays linear (never reinterprets!)
+    assert(resolve_import_swizzle(true, true, true, kSwizzleLinear, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzleLinear);
+
+    // GFX12 Inline DCC boot-arg default-ON + kill-switch, status encoding, and cross-process safety.
+    assert(dcc_scanout_boot_enabled(false, 0u));
+    assert(dcc_scanout_boot_enabled(true, 1u));
+    assert(!dcc_scanout_boot_enabled(true, 0u));
+
+    const uint32_t stDcc256 = encode_import_status(0u, kSwizzle64k2d, true, kDccMaxBlock256B);
+    assert((stDcc256 & 0xFFFFu) == 0u);
+    assert(((stDcc256 >> 16) & 0x7u) == kSwizzle64k2d);
+    assert((stDcc256 & (1u << 19)) != 0u);
+    assert(((stDcc256 >> 20) & 0x3u) == kDccMaxBlock256B);
+    const uint32_t stDcc128 = encode_import_status(0u, kSwizzle64k2d, true, kDccMaxBlock128B);
+    assert(((stDcc128 >> 20) & 0x3u) == kDccMaxBlock128B);
+    // Linear status never sets DCC bit even if caller passes dcc=true.
+    assert((encode_import_status(0u, kSwizzleLinear, true, kDccMaxBlock256B) & (1u << 19)) == 0u);
+
+    bool dcc = false;
+    uint8_t blk = 0u;
+    // New BO: kernel tiled+DCC ON + client allows both -> SW_64KB_2D + DCC 256B (or 128B if requested)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock256B && bpe == 4u);
+    assert(resolve_import_swizzle_dcc(true, true, true, true, true, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock128B);
+    // New BO: kernel DCC OFF (garnet-dcc-scanout=0) -> SW_64KB_2D non-DCC
+    assert(resolve_import_swizzle_dcc(true, false, true, true, false, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && !dcc);
+    // Existing DCC BO + non-DCC tiled importer -> MUST REJECT (cross-process PTE.DCC safety!)
+    assert(!resolve_import_swizzle_dcc(true, true, true, false, false, true, kSwizzle64k2d, true,
+                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk));
+    // Existing DCC BO + DCC-aware importer -> succeeds preserving existing block size (128B)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzle64k2d, true,
+                                      kDccMaxBlock128B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock128B);
+    // Existing non-DCC tiled BO + DCC-aware importer -> stays non-DCC (never reinterprets!)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzle64k2d, false,
+                                      kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && !dcc);
+}
+
 int main() {
+    struct Descriptor {
+        unsigned depth = 1u;
+        unsigned allowed = 1u;
+        unsigned last = 0u;
+        int prepare(unsigned direction) {
+            if (direction & ~allowed) return -1;
+            last = direction;
+            ++depth;
+            return 0;
+        }
+        int complete(unsigned direction) {
+            assert(last == direction && depth == 2u);
+            --depth;
+            return 0;
+        }
+    } descriptor;
+    unsigned transfers = 0u;
+    auto copy = [&]() { ++transfers; return 0; };
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, false, 1u, 2u, copy) == 0);
+    assert(descriptor.depth == 1u && descriptor.last == 1u && transfers == 1u);
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, true, 1u, 2u, copy) == -1);
+    assert(descriptor.depth == 1u && transfers == 1u);
+    descriptor.allowed = 3u;
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, true, 1u, 2u, [] { return -2; }) == -2);
+    assert(descriptor.depth == 1u && descriptor.last == 2u);
     test_offset_prober_happy_and_shifted();
     test_offset_prober_fail_closed();
     test_gating_layout_and_placement();
     test_paging_and_lock_order();
     test_refcounted_registry_and_zero_trust();
     test_abi_2_2_contracts();
+    test_mem_get_length_target_selection();
+    test_vram_recycle_pool_security_and_bounds();
+    test_zero_quarantine_producer_wait_and_multiplane();
+    test_primary_surface_set();
+    test_tiled_64k_2d_layout_and_negotiation();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

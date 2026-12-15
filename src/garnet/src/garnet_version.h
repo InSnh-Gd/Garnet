@@ -4,7 +4,7 @@
 #ifndef GARNET_VERSION_H
 #define GARNET_VERSION_H
 
-#define GARNET_KEXT_VERSION_STR "0.2.5"
-#define GARNET_KEXT_BUILD       205u
+#define GARNET_KEXT_VERSION_STR "0.2.6"
+#define GARNET_KEXT_BUILD       206u
 
 #endif /* GARNET_VERSION_H */

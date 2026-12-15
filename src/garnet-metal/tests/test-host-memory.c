@@ -6,10 +6,14 @@
  */
 #include "mock_vk_device.h"
 #include "core/gm_memory_pool.h"
+#include "core/gm_nocopy_bounds.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static void test_logical_heap_allocator(void) {
     gm_heap_alloc_t ha;
@@ -90,9 +94,105 @@ static void test_slab_suballoc_recycle_and_nocopy(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    const gm_vm_region_span_t *spans;
+    size_t count;
+} fake_vm_map_t;
+
+static bool fake_vm_query(void *ctx, uint64_t query_addr, gm_vm_region_span_t *out_span) {
+    const fake_vm_map_t *m = (const fake_vm_map_t *)ctx;
+    for (size_t i = 0u; i < m->count; ++i) {
+        const uint64_t s = m->spans[i].addr;
+        const uint64_t e = s + m->spans[i].size;
+        if (e > query_addr) {
+            *out_span = m->spans[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_nocopy_readable_extent_bounds(void) {
+    /* 1. Plan decisions across full, partial, and unmapped extents. */
+    gm_nocopy_bounds_t p_full_w = gm_nocopy_bounds_plan(8192u, 8192u, true);
+    assert(p_full_w.fully_mapped && p_full_w.allow_host_import && !p_full_w.fail_closed);
+    assert(p_full_w.copy_bytes == 8192u && p_full_w.zero_tail_bytes == 0u);
+
+    gm_nocopy_bounds_t p_over_w = gm_nocopy_bounds_plan(8192u, 4096u, true);
+    assert(!p_over_w.fully_mapped && !p_over_w.allow_host_import && p_over_w.fail_closed);
+    assert(p_over_w.copy_bytes == 4096u && p_over_w.zero_tail_bytes == 4096u);
+
+    gm_nocopy_bounds_t p_over_ro = gm_nocopy_bounds_plan(8192u, 4096u, false);
+    assert(!p_over_ro.fully_mapped && !p_over_ro.allow_host_import && !p_over_ro.fail_closed);
+    assert(p_over_ro.copy_bytes == 4096u && p_over_ro.zero_tail_bytes == 4096u);
+
+    gm_nocopy_bounds_t p_unmapped_w = gm_nocopy_bounds_plan(4096u, 0u, true);
+    assert(!p_unmapped_w.fully_mapped && !p_unmapped_w.allow_host_import && p_unmapped_w.fail_closed);
+    gm_nocopy_bounds_t p_unmapped_ro = gm_nocopy_bounds_plan(4096u, 0u, false);
+    assert(!p_unmapped_ro.fully_mapped && !p_unmapped_ro.allow_host_import && !p_unmapped_ro.fail_closed);
+    assert(p_unmapped_ro.copy_bytes == 0u && p_unmapped_ro.zero_tail_bytes == 4096u);
+
+    /* 2. Region walk across adjacent readable spans, PROT_NONE guard pages, and unmapped holes. */
+    const gm_vm_region_span_t spans[] = {
+        { 0x10000ull, 0x1000ull, true },
+        { 0x11000ull, 0x1000ull, true },
+        { 0x12000ull, 0x1000ull, false }, /* PROT_NONE guard page */
+        { 0x14000ull, 0x1000ull, true },  /* separated by hole at 0x13000 */
+    };
+    fake_vm_map_t vm = { spans, sizeof(spans) / sizeof(spans[0]) };
+
+    /* Full contiguous walk across two adjacent readable regions from mid-page offset. */
+    assert(gm_vm_readable_extent_walk(0x10400ull, 0x1800ull, fake_vm_query, &vm) == 0x1800u);
+    /* Over-length request hitting PROT_NONE guard stops at 0x12000 (0x1c00 bytes). */
+    assert(gm_vm_readable_extent_walk(0x10400ull, 0x3000ull, fake_vm_query, &vm) == 0x1c00u);
+    /* Starting at unmapped hole returns 0. */
+    assert(gm_vm_readable_extent_walk(0x13000ull, 0x2000ull, fake_vm_query, &vm) == 0u);
+    /* Starting at tail readable region stops at unmapped end. */
+    assert(gm_vm_readable_extent_walk(0x14800ull, 0x2000ull, fake_vm_query, &vm) == 0x0800u);
+    /* Overflow, zero length, and null query fail safely with 0. */
+    assert(gm_vm_readable_extent_walk(UINT64_MAX - 16ull, 64u, fake_vm_query, &vm) == 0u);
+    assert(gm_vm_readable_extent_walk(0x10000ull, 0u, fake_vm_query, &vm) == 0u);
+    assert(gm_vm_readable_extent_walk(0x10000ull, 4096u, NULL, &vm) == 0u);
+
+    /* 3. Live guard-page copy + zero-tail test: copying clamped extent never touches PROT_NONE tail. */
+    const long pg_raw = sysconf(_SC_PAGESIZE);
+    assert(pg_raw > 0);
+    const size_t pg = (size_t)pg_raw;
+    uint8_t *guarded = (uint8_t *)mmap(NULL, 2u * pg, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(guarded != MAP_FAILED);
+    memset(guarded, 0x5Au, pg);
+    assert(mprotect(guarded + pg, pg, PROT_NONE) == 0);
+
+    const gm_vm_region_span_t live_spans[] = {
+        { (uint64_t)(uintptr_t)guarded, (uint64_t)pg, true },
+        { (uint64_t)(uintptr_t)(guarded + pg), (uint64_t)pg, false },
+    };
+    fake_vm_map_t live_vm = { live_spans, 2u };
+    const size_t req_len = 2u * pg;
+    const size_t readable = gm_vm_readable_extent_walk((uint64_t)(uintptr_t)guarded, req_len,
+                                                       fake_vm_query, &live_vm);
+    assert(readable == pg);
+    gm_nocopy_bounds_t ro_plan = gm_nocopy_bounds_plan(req_len, readable, false);
+    assert(!ro_plan.allow_host_import && !ro_plan.fail_closed);
+    assert(ro_plan.copy_bytes == pg && ro_plan.zero_tail_bytes == pg);
+
+    uint8_t *dst = (uint8_t *)malloc(req_len);
+    assert(dst != NULL);
+    memset(dst, 0xCCu, req_len);
+    memcpy(dst, guarded, ro_plan.copy_bytes);
+    memset(dst + ro_plan.copy_bytes, 0, ro_plan.zero_tail_bytes);
+    for (size_t i = 0u; i < pg; ++i) assert(dst[i] == 0x5Au);
+    for (size_t i = pg; i < req_len; ++i) assert(dst[i] == 0x00u);
+
+    free(dst);
+    assert(munmap(guarded, 2u * pg) == 0);
+}
+
 int main(void) {
     test_logical_heap_allocator();
     test_slab_suballoc_recycle_and_nocopy();
+    test_nocopy_readable_extent_bounds();
     printf("PASS test-host-memory\n");
     return 0;
 }

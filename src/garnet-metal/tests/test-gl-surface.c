@@ -64,7 +64,7 @@ static void test_pure_surface_table(void) {
     uint64_t conns[RDNA4GL_MAX_SURFACES];
     for (unsigned i = 0; i < RDNA4GL_MAX_SURFACES; i++) {
         conns[i] = 0ULL;
-        CHECK(rdna4gl_create(&t, 100u + i, &conns[i]), "create: slot within 64 succeeds");
+        CHECK(rdna4gl_create(&t, 100u + i, &conns[i]), "create: slot within 256 succeeds");
         CHECK(rdna4gl_is_connect(conns[i]), "create: output token has GRNT tag");
         for (unsigned j = 0; j < i; j++) {
             if (conns[i] == conns[j]) {
@@ -73,7 +73,8 @@ static void test_pure_surface_table(void) {
             }
         }
     }
-    CHECK(!rdna4gl_create(&t, 999u, &dummy), "create: 65th surface rejected when full");
+    CHECK(RDNA4GL_MAX_SURFACES == 256u, "capacity: expanded to 256 multi-window slots");
+    CHECK(!rdna4gl_create(&t, 999u, &dummy), "create: 257th surface rejected when full");
     CHECK(rdna4gl_find_by_sid(&t, 0u) == NULL, "find_by_sid: 0 returns NULL");
     CHECK(rdna4gl_find_by_sid(&t, 132u) != NULL, "find_by_sid: active sid found");
     CHECK(rdna4gl_find_by_connect(&t, conns[32]) != NULL, "find_by_connect: active token found");
@@ -179,6 +180,51 @@ static void test_pure_surface_table(void) {
           "destroy: retires installed buffers on teardown");
     CHECK(rdna4gl_control_buffer(&t, sc, RDNA4GL_CTRL_GET_BUFFER, 0u) == NULL,
           "destroy: buffer unreachable after destroy");
+
+    // 256-byte linear alignment for IOSurface ioaccel_vram compatibility.
+    CHECK(rdna4gl_aligned_row_bytes(0u) == 0u, "row_bytes: zero width rejected");
+    CHECK(rdna4gl_aligned_row_bytes(RDNA4GL_MAX_DIM + 1u) == 0u, "row_bytes: oversized width rejected");
+    CHECK(rdna4gl_aligned_row_bytes(1u) == 256u, "row_bytes: 1px aligns up to 256B");
+    CHECK(rdna4gl_aligned_row_bytes(640u) == 2560u && (rdna4gl_aligned_row_bytes(640u) & 255u) == 0u,
+          "row_bytes: 640px aligns to 2560B");
+    CHECK(rdna4gl_aligned_row_bytes(854u) == 3584u && (rdna4gl_aligned_row_bytes(854u) & 255u) == 0u,
+          "row_bytes: 854px aligns up to 3584B (256B multiple)");
+    CHECK(rdna4gl_aligned_row_bytes(RDNA4GL_MAX_DIM) == (size_t)RDNA4GL_MAX_DIM * 4u,
+          "row_bytes: max dim accepted");
+    CHECK(rdna4gl_aligned_row_bytes_bpp(1u, 8u) == 256u, "row_bytes_bpp: 1px 16F aligns to 256B");
+    CHECK(rdna4gl_aligned_row_bytes_bpp(33u, 8u) == 512u, "row_bytes_bpp: 33px 16F aligns to 512B");
+
+    uint32_t fcc = 0u, fbpp = 0u;
+    rdna4gl_color_depth_to_fmt(0x4u, &fcc, &fbpp);
+    CHECK(fcc == 0x42475241u && fbpp == 4u, "colorDepthMode 0x4 -> BGRA8 4bpp");
+    rdna4gl_color_depth_to_fmt(0xfu, &fcc, &fbpp);
+    CHECK(fcc == 0x6C313072u && fbpp == 4u, "colorDepthMode 0xf -> l10r 10-bit 4bpp");
+    rdna4gl_color_depth_to_fmt(0xcu, &fcc, &fbpp);
+    CHECK(fcc == 0x52476841u && fbpp == 8u, "colorDepthMode 0xc -> RGhA 16F 8bpp");
+
+    rdna4gl_init(&t);
+    uint64_t cd_tok = 0ULL;
+    CHECK(rdna4gl_create(&t, 42u, &cd_tok), "colorDepth: surface created");
+    rdna4gl_slot *cds = rdna4gl_find_by_connect(&t, cd_tok);
+    fill_region(reg, 1u, 0, 0, 128, 128);
+    CHECK(rdna4gl_set_shape(&t, cd_tok, reg, sizeof reg, retired, &nret), "colorDepth: shaped");
+    rdna4gl_set_color_depth(cds, 0x4u, retired, &nret);
+    rdna4gl_install_buffers(cds, b0, b1, retired, &nret);
+    CHECK(!rdna4gl_needs_buffer(cds, 0u), "colorDepth: 8-bit buffers live");
+    rdna4gl_set_color_depth(cds, 0xcu, retired, &nret);
+    CHECK(nret == 2u && retired[0] == b0 && rdna4gl_needs_buffer(cds, 0u) &&
+          cds->fourcc == 0x52476841u && cds->bpp == 8u,
+          "colorDepth: switching 8-bit -> 16F retires old buffers and requests RGhA");
+
+    // Line width clamping for Vulkan wideLines and VUID-vkCmdSetLineWidth-lineWidth-00788.
+    CHECK(rdna4gl_clamp_line_width(3.5f, 1.0f, 8.0f) == 3.5f, "line_width: in-range preserved");
+    CHECK(rdna4gl_clamp_line_width(16.0f, 1.0f, 8.0f) == 8.0f, "line_width: clamped to max");
+    CHECK(rdna4gl_clamp_line_width(0.25f, 1.0f, 8.0f) == 1.0f, "line_width: clamped to min");
+    CHECK(rdna4gl_clamp_line_width(4.0f, 1.0f, 1.0f) == 1.0f, "line_width: forced to 1.0 when wideLines off");
+    CHECK(rdna4gl_clamp_line_width(0.0f, 1.0f, 8.0f) == 1.0f, "line_width: zero falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(-2.0f, 1.0f, 8.0f) == 1.0f, "line_width: negative falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(0.0f / 0.0f, 1.0f, 8.0f) == 1.0f, "line_width: NaN falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(2.0f, 0.0f, 0.0f) == 1.0f, "line_width: invalid range falls back to 1.0");
 }
 
 static void test_source_pins(const char *assembled_path, const char *dir) {
@@ -191,9 +237,17 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
               "pin: newGLDrawable implemented");
         CHECK(strstr(asm_src, "- (int)getSurfaceMode:(unsigned long long *)mode width:(unsigned *)width") != NULL,
               "pin: getSurfaceMode:width:height:forId: implemented");
-        CHECK(strstr(asm_src, "- (void)commitAndHold { [self commit]; }") != NULL,
+        CHECK(strstr(asm_src, "- (void)commitAndHold") != NULL,
               "pin: commitAndHold implemented");
-        CHECK(strstr(asm_src, "- (void)setLineWidth:(float)w { (void)w; }") != NULL,
+        CHECK(strstr(asm_src, "- (BOOL)supportsSharedStorageHeapResources") != NULL,
+              "pin: supportsSharedStorageHeapResources implemented");
+        CHECK(strstr(asm_src, "- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:") != NULL,
+              "pin: minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly: implemented");
+        CHECK(strstr(asm_src, "- (id<MTLTexture>)newTextureWithSurface:(id)surface buffer:(NSUInteger)buffer") != NULL,
+              "pin: newTextureWithSurface:buffer: implemented");
+        CHECK(strstr(asm_src, "- (instancetype)initIOAccelSurfaceBufferWithDevice:") != NULL,
+              "pin: initIOAccelSurfaceBufferWithDevice:surface:buffer: implemented");
+        CHECK(strstr(asm_src, "- (void)setLineWidth:(float)w") != NULL,
               "pin: setLineWidth: implemented");
         CHECK(strstr(asm_src, "if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();") != NULL,
               "pin: rdna4_gl_surfaces_install wired outside WindowServer");

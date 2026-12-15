@@ -1,5 +1,5 @@
 /*
- * gm_memory_pool.h - Pure C11 sub-allocation slab pool, dedicated DEVICE_LOCAL VRAM
+ * gm_memory_pool.h - sub-allocation slab pool, dedicated DEVICE_LOCAL VRAM
  * accounting, fence-ordered deferred retirement, logical heap allocator, MTLHeapTypeAutomatic
  * VRAM vs cached-GTT separation, MTLHeapTypePlacement, and NoCopy host import.
  */
@@ -24,6 +24,17 @@ extern "C" {
 #define GM_POOL_MAX_KEYS             64u
 #define GM_POOL_RETIRE_BACKLOG_CAP   (512ull << 20)
 #define GM_HEAP_SIZE_QUANTUM         (16ull << 10)
+#define GM_AZERO_DRAIN_BUDGET_WS_NS  UINT64_C(5000000000)
+#define GM_AZERO_DRAIN_BUDGET_APP_NS UINT64_C(10000000000)
+
+/* Single cumulative wait budget for async-zero draining and one-shot GPU waits. */
+static inline uint64_t gm_azero_drain_budget_ns(bool is_ws) {
+    return is_ws ? GM_AZERO_DRAIN_BUDGET_WS_NS : GM_AZERO_DRAIN_BUDGET_APP_NS;
+}
+
+static inline uint64_t gm_deadline_remaining_ns(uint64_t now_ns, uint64_t deadline_ns) {
+    return (now_ns < deadline_ns) ? (deadline_ns - now_ns) : 0ull;
+}
 
 /* Metal storage modes (matching MTLStorageMode). */
 enum {
@@ -272,6 +283,8 @@ void     gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageVie
 void     gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
                                        uint64_t retire_serial);
 void     gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns);
+bool     gm_memory_pool_oom_reclaim_ready(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local);
+bool     gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local);
 
 /* Logical Metal resource size tracking (independent of vram_alloc_total). */
 void     gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes);

@@ -1,5 +1,5 @@
 /*
- * gm_gate_policy.h - Pure C11 process admission, Seatbelt latch, denylist/kill-file
+ * gm_gate_policy.h - process admission, Seatbelt latch, denylist/kill-file
  * evaluation, WindowServer M4EX06 isolation, 'GRNT' handshake probe, CoreImage env,
  * and shader dump ACL policy.
  */
@@ -87,6 +87,12 @@ enum {
 #define GM_GRNT_VRAM_PRESSURE_WARN     1u
 #define GM_GRNT_VRAM_PRESSURE_CRITICAL 2u
 
+#define GM_GRNT_INFO_OFF_BUDGET_FLAGS  172u
+#define GM_GRNT_INFO_OFF_BUDGET_CAP_LO 176u
+#define GM_GRNT_INFO_OFF_BUDGET_CAP_HI 180u
+#define GM_GRNT_BUDGET_VALID           (1u << 0)
+#define GM_GRNT_BUDGET_APP             (1u << 1)
+
 /* Compare (major, minor) cleanly so ABI 2.0 (major == 2, minor == 0) satisfies minor >= N checks. */
 static inline bool gm_gate_abi_at_least(uint32_t major, uint32_t minor,
                                         uint32_t req_major, uint32_t req_minor) {
@@ -113,17 +119,36 @@ typedef struct {
     bool     has_iosurf_multi_cons;
     bool     has_vram_pressure;
     bool     has_mes_umq;
+    bool     has_app_budget_cap;
     uint32_t abi_major;
     uint32_t abi_minor;
     uint32_t kext_build;
     uint32_t max_ibs;
     uint32_t vmid;
     uint32_t info_flags;
+    uint32_t budget_flags;
     uint32_t vram_pressure_level;
     uint32_t vram_pressure_util_permille;
+    uint64_t app_budget_cap_bytes;
     uint64_t vram_free_bytes;
     uint64_t vram_budget_bytes;
 } gm_grnt_probe_t;
+
+/* Align non-WindowServer VRAM working-set/allocation budget with kernel QueryInfo BUDGET_CAP
+ * across Full-BAR and Small-BAR GPUs, while preserving full VRAM for WindowServer. */
+static inline uint64_t gm_gate_effective_vram_budget(bool is_ws,
+                                                     uint64_t vram_bytes,
+                                                     const gm_grnt_probe_t *probe) {
+    if (is_ws) return vram_bytes;
+    const uint64_t fallback = (vram_bytes * 3ull) / 4ull;
+    if (probe && probe->ok && probe->has_app_budget_cap &&
+        probe->app_budget_cap_bytes > 0ull) {
+        if (fallback == 0ull || probe->app_budget_cap_bytes < fallback) {
+            return probe->app_budget_cap_bytes;
+        }
+    }
+    return fallback;
+}
 
 /* Full evaluated admission decision for the current process. */
 typedef struct {
@@ -195,6 +220,45 @@ unsigned gm_gate_vulkan14_requests(bool is_ws,
 
 /* Probe 'GRNT' kernel handshake (2-scalar HELLO + QUERYINFO 224-byte ABI 2.0 info struct). */
 bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out);
+
+/* VideoToolbox bridge / VCN queue opt-out policy shared by GarnetMetal and libgarnetvt. */
+static inline bool gm_gate_vt_env_disabled(const char *garnet_vt_env,
+                                           const char *garnet_no_vt_env) {
+    if (garnet_no_vt_env && strcmp(garnet_no_vt_env, "1") == 0) return true;
+    if (garnet_vt_env && strcmp(garnet_vt_env, "0") == 0) return true;
+    return false;
+}
+
+static inline bool gm_gate_vt_proc_denied(const char *proc_name) {
+    if (!proc_name || !proc_name[0]) return false;
+    const char *slash = strrchr(proc_name, '/');
+    const char *base = (slash && slash[1]) ? (slash + 1) : proc_name;
+    static const char *const k_vt_denied_procs[] = {
+        "wineloader",
+        "wineloader64",
+        "wine64-preloader",
+        "wine-preloader",
+        "wine64",
+        "wine",
+        "wineserver",
+    };
+    for (size_t i = 0u; i < sizeof(k_vt_denied_procs) / sizeof(k_vt_denied_procs[0]); ++i) {
+        if (strcmp(base, k_vt_denied_procs[i]) == 0) return true;
+    }
+    return false;
+}
+
+static inline bool gm_gate_video_bridge_allowed(bool is_ws,
+                                                uint32_t euid,
+                                                const char *proc_name,
+                                                const char *garnet_vt_env,
+                                                const char *garnet_no_vt_env) {
+    if (is_ws) return false;
+    if (euid == 0u) return false;
+    if (gm_gate_vt_env_disabled(garnet_vt_env, garnet_no_vt_env)) return false;
+    if (gm_gate_vt_proc_denied(proc_name)) return false;
+    return true;
+}
 
 /* CoreImage GPU environment policy helper. */
 int gm_cienv_apply(const gm_platform_ops_t *plat, bool gpu_active);

@@ -59,6 +59,34 @@ int main(int argc, char **argv) {
     const char *v3_meta = "{\"abi_version\":3}";
     assert(!gm_xlate_meta_is_v4_compatible(v3_meta, strlen(v3_meta), true));
 
+    /* Built-in minimal SPIR-V 1.0 fallback modules: parse + reflect clean, zero bindings. */
+    const uint32_t models[3] = { GM_SPV_MODEL_VERTEX, GM_SPV_MODEL_FRAGMENT, GM_SPV_MODEL_GLCOMPUTE };
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint32_t *words = NULL;
+        size_t word_count = 0u;
+        assert(gm_spv_fallback_module(models[i], &words, &word_count));
+        assert(words != NULL && word_count >= 16u && words[0] == GM_SPV_MAGIC);
+
+        gm_spv_mod_t mod;
+        char why[128] = { 0 };
+        assert(gm_spv_parse(words, word_count, &mod, why, sizeof(why)) == 0);
+        assert(mod.has_ep && mod.ep_model == models[i] && strcmp(mod.ep_name, "main") == 0);
+        assert(mod.logical_addressing);
+
+        gm_spv_refl_t refl;
+        assert(gm_spv_reflect(&mod, (uint32_t)i, &refl) == 0);
+        assert(refl.maxset == 0u && refl.pc_size == 0u);
+        gm_spv_free(&mod);
+        free(words);
+    }
+    /* Unsupported execution models (e.g. Tessellation/Geometry/Mesh) fail closed. */
+    {
+        uint32_t *bad = (uint32_t *)0x1;
+        size_t n = 99u;
+        assert(!gm_spv_fallback_module(1u, &bad, &n) && bad == NULL && n == 0u);
+        assert(!gm_spv_fallback_module(5365u, &bad, &n) && bad == NULL && n == 0u);
+    }
+
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     int rc = system(cmd);

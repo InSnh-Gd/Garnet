@@ -982,9 +982,27 @@ is_garnet_vulkan_symlink() {  # path
     esac
 }
 
+esp_space_pairs=("$next" "$config")
+if [ "$install_mode" = bootkc ]; then
+    esp_space_pairs+=("$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE")
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        esp_space_pairs+=("$bootkc_hdau_src" "$oc/Kexts/$HDAU_BUNDLE")
+    fi
+    esp_space_pairs+=("$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE")
+fi
+if [ "$has_smc" -eq 1 ]; then
+    esp_space_pairs+=("$smc_src" "$oc/Kexts/$SMC_BUNDLE")
+fi
+if [ "$bootkc_use_anchor" -eq 1 ]; then
+    [ -z "$bootkc_stage_amfi_src" ] || esp_space_pairs+=("$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext")
+    [ -z "$bootkc_stage_inj_src" ] || esp_space_pairs+=("$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext")
+fi
+check_esp_free_space "$esp" "$GARNET_ESP_SPACE_MARGIN_KIB" -- "${esp_space_pairs[@]}"
+
 if [ "$check" -eq 1 ]; then
     check_gpubundles_sip_for_plan
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
+    printf 'ESP_FREE_KIB=%s ESP_NEEDED_KIB=%s\n' "$ESP_FREE_PREFLIGHT_AVAIL_KIB" "$ESP_FREE_PREFLIGHT_NEEDED_KIB"
     printf 'INSTALL_MODE=%s\n' "$install_mode"
     [ "$efi_only" -eq 0 ] || printf 'EFI_ONLY=1\n'
     printf 'MANIFEST=%s\n' "$manifest"

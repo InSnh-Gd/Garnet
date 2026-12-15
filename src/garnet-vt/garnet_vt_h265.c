@@ -584,6 +584,140 @@ VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
     return result;
 }
 
+void garnet_vt_h265_copy_parameters(struct garnet_vt_h265_parameters *dst,
+                                    const struct garnet_vt_h265_parameters *src) {
+    if (!dst || !src) return;
+    if (dst != src) *dst = *src;
+    for (uint32_t i = 0; i < dst->vpsCount && i < GARNET_VT_H265_MAX_VPS; ++i) {
+        dst->vpsList[i].pDecPicBufMgr = &dst->vpsBufferings[i];
+        dst->vpsList[i].pProfileTierLevel = &dst->vpsProfiles[i];
+    }
+    for (uint32_t i = 0; i < dst->spsCount && i < GARNET_VT_H265_MAX_SPS; ++i) {
+        dst->spsList[i].pProfileTierLevel = &dst->spsProfiles[i];
+        dst->spsList[i].pDecPicBufMgr = &dst->spsBufferings[i];
+        if (src->spsList[i].pShortTermRefPicSet) {
+            const ptrdiff_t off = src->spsList[i].pShortTermRefPicSet - src->shortTermPool;
+            dst->spsList[i].pShortTermRefPicSet =
+                (off >= 0 && (size_t)off < GARNET_VT_H265_MAX_SHORT_TERM_POOL)
+                    ? &dst->shortTermPool[off]
+                    : NULL;
+        }
+        if (src->spsList[i].pLongTermRefPicsSps) {
+            dst->spsList[i].pLongTermRefPicsSps = &dst->longTerm[i];
+        }
+        if (src->spsList[i].pScalingLists) {
+            const ptrdiff_t off = src->spsList[i].pScalingLists - src->scalingLists;
+            dst->spsList[i].pScalingLists =
+                (off >= 0 && (size_t)off < GARNET_VT_H265_MAX_SCALING)
+                    ? &dst->scalingLists[off]
+                    : NULL;
+        }
+    }
+    for (uint32_t i = 0; i < dst->ppsCount && i < GARNET_VT_H265_MAX_PPS; ++i) {
+        if (src->ppsList[i].pScalingLists) {
+            const ptrdiff_t off = src->ppsList[i].pScalingLists - src->scalingLists;
+            dst->ppsList[i].pScalingLists =
+                (off >= 0 && (size_t)off < GARNET_VT_H265_MAX_SCALING)
+                    ? &dst->scalingLists[off]
+                    : NULL;
+        }
+    }
+    dst->add.pStdVPSs = dst->vpsList;
+    dst->add.pStdSPSs = dst->spsList;
+    dst->add.pStdPPSs = dst->ppsList;
+    dst->info.pParametersAddInfo = &dst->add;
+}
+
+VkExtent2D garnet_vt_h265_sps_coded_extent(const StdVideoH265SequenceParameterSet *sps) {
+    if (!sps) return (VkExtent2D){0, 0};
+    return (VkExtent2D){ sps->pic_width_in_luma_samples, sps->pic_height_in_luma_samples };
+}
+
+VkExtent2D garnet_vt_h265_sps_visible_extent(const StdVideoH265SequenceParameterSet *sps) {
+    if (!sps) return (VkExtent2D){0, 0};
+    const uint32_t cw = sps->pic_width_in_luma_samples;
+    const uint32_t ch = sps->pic_height_in_luma_samples;
+    const uint32_t cropX = 2u * (sps->conf_win_left_offset + sps->conf_win_right_offset);
+    const uint32_t cropY = 2u * (sps->conf_win_top_offset + sps->conf_win_bottom_offset);
+    if (cropX >= cw || cropY >= ch) return (VkExtent2D){0, 0};
+    return (VkExtent2D){ cw - cropX, ch - cropY };
+}
+
+bool garnet_vt_h265_needs_session_resize(VkExtent2D currentCoded, uint32_t currentBitDepth,
+                                         const struct garnet_vt_h265_parameters *nextParams,
+                                         VkExtent2D *outCoded, VkExtent2D *outVisible,
+                                         uint32_t *outLayers) {
+    if (!nextParams || nextParams->spsCount == 0u || nextParams->spsCount > GARNET_VT_H265_MAX_SPS)
+        return false;
+    const StdVideoH265SequenceParameterSet *first = &nextParams->spsList[0];
+    const uint32_t nextDepth = 8u + first->bit_depth_luma_minus8;
+    if (currentBitDepth && nextDepth != currentBitDepth) return false;
+    VkExtent2D maxCoded = {0, 0};
+    uint32_t layers = 2u;
+    for (uint32_t i = 0; i < nextParams->spsCount; ++i) {
+        const StdVideoH265SequenceParameterSet *sps = &nextParams->spsList[i];
+        if (!sps->pic_width_in_luma_samples || !sps->pic_height_in_luma_samples) return false;
+        if (sps->pic_width_in_luma_samples > maxCoded.width) maxCoded.width = sps->pic_width_in_luma_samples;
+        if (sps->pic_height_in_luma_samples > maxCoded.height) maxCoded.height = sps->pic_height_in_luma_samples;
+        const StdVideoH265DecPicBufMgr *mgr = sps->pDecPicBufMgr ? sps->pDecPicBufMgr : &nextParams->spsBufferings[i];
+        const uint32_t dpbSlots = 1u + mgr->max_dec_pic_buffering_minus1[sps->sps_max_sub_layers_minus1];
+        if (dpbSlots > layers) layers = dpbSlots;
+    }
+    if (layers > 17u) layers = 17u;
+    const uint32_t longEdge = maxCoded.width >= maxCoded.height ? maxCoded.width : maxCoded.height;
+    const uint32_t shortEdge = maxCoded.width >= maxCoded.height ? maxCoded.height : maxCoded.width;
+    if (longEdge > 8192u || shortEdge > 4352u) return false;
+    if (outCoded) *outCoded = maxCoded;
+    if (outVisible) *outVisible = garnet_vt_h265_sps_visible_extent(first);
+    if (outLayers) *outLayers = layers;
+    return maxCoded.width != currentCoded.width || maxCoded.height != currentCoded.height;
+}
+
+VkResult garnet_vt_h265_resize_session(const struct garnet_video_device *device,
+                                       const struct garnet_vt_profile *profile,
+                                       const struct garnet_vt_h265_parameters *nextParams,
+                                       VkFormat pixelFormat,
+                                       struct garnet_vt_h265_parameters *parameters,
+                                       struct garnet_vt_session *session,
+                                       struct garnet_vt_dpb_image *dpb,
+                                       struct garnet_vt_h265_dpb *hevcDpb,
+                                       VkExtent2D *codedOut,
+                                       bool *initializedDpb) {
+    if (!device || !profile || !nextParams || !parameters || !session || !dpb || !hevcDpb || !codedOut)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    VkExtent2D nextCoded = {0, 0};
+    VkExtent2D nextVisible = {0, 0};
+    uint32_t layers = 2u;
+    (void)garnet_vt_h265_needs_session_resize(*codedOut, session->bitDepth, nextParams,
+                                              &nextCoded, &nextVisible, &layers);
+    if (!nextCoded.width || !nextCoded.height || !nextVisible.width || !nextVisible.height)
+        return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+
+    struct garnet_vt_h265_parameters rebound;
+    garnet_vt_h265_copy_parameters(&rebound, nextParams);
+
+    struct garnet_vt_session nextSession = {0};
+    VkResult result = garnet_vt_h265_decode_session(device, &rebound, &nextSession);
+    if (result != VK_SUCCESS) return result;
+
+    struct garnet_vt_dpb_image nextDpb = {0};
+    result = garnet_vt_create_dpb(device, &profile->info, nextCoded, pixelFormat, layers, false, &nextDpb);
+    if (result != VK_SUCCESS) {
+        garnet_vt_destroy_session(device, &nextSession);
+        return result;
+    }
+
+    garnet_vt_destroy_dpb(device, dpb);
+    garnet_vt_destroy_session(device, session);
+    *session = nextSession;
+    *dpb = nextDpb;
+    garnet_vt_h265_copy_parameters(parameters, &rebound);
+    *hevcDpb = (struct garnet_vt_h265_dpb){0};
+    *codedOut = nextCoded;
+    if (initializedDpb) *initializedDpb = false;
+    return VK_SUCCESS;
+}
+
 struct hevc_lt_ref {
     uint32_t pocLsb;
     uint32_t deltaPocMsbCycle;
@@ -597,7 +731,7 @@ struct hevc_slice {
     const StdVideoH265ShortTermRefPicSet *refs;
     struct hevc_lt_ref ltRefs[STD_VIDEO_H265_MAX_LONG_TERM_PICS];
     uint8_t ltCount;
-    bool updatePoc, dependent;
+    bool updatePoc, dependent, isBla;
     unsigned address;
 };
 
@@ -605,9 +739,10 @@ static bool hevc_slice(struct hevc_slice *slice, const struct garnet_vt_h265_par
                        const struct garnet_vt_h265_dpb *state, const uint8_t *data, size_t bytes) {
     if (bytes < 7 || data[0] || data[1] || data[2] || data[3] != 1 || (data[4] & 0x81u) || (data[5] & 0xf8u)) return false;
     const uint8_t type = data[4] >> 1, temporal = data[5] & 7u;
-    if (!temporal || (type > 9 && (type < 19 || type > 21))) return false;
+    if (!temporal || (type > 9 && (type < 16 || type > 21))) return false;
     struct rbsp reader = { .next = data + 6, .remaining = bytes - 6 };
-    const bool first = read_bits(&reader, 1), irap = type >= 19;
+    const bool first = read_bits(&reader, 1), irap = type >= 16 && type <= 21;
+    const bool isBla = type >= 16 && type <= 18;
     if (irap) read_bits(&reader, 1);
     const uint32_t ppsId = read_ue(&reader, 63);
     if (reader.invalid) return false;
@@ -632,6 +767,7 @@ static bool hevc_slice(struct hevc_slice *slice, const struct garnet_vt_h265_par
     picture->flags.IrapPicFlag = irap;
     picture->flags.IdrPicFlag = type == 19 || type == 20;
     picture->flags.IsReference = irap || (type & 1u);
+    slice->isBla = isBla;
     picture->sps_video_parameter_set_id = sps->sps_video_parameter_set_id;
     picture->pps_seq_parameter_set_id = sps->sps_seq_parameter_set_id;
     picture->pps_pic_parameter_set_id = pps->pps_pic_parameter_set_id;
@@ -737,7 +873,7 @@ VkResult garnet_vt_record_h265(const struct garnet_video_device *device, const s
         garnet_vt_h265_find_sps(parameters, first.picture.pps_seq_parameter_set_id);
     if (!activeSps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     if (!state->initialized && !first.picture.flags.IrapPicFlag) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const bool reset = !state->initialized || first.picture.flags.IdrPicFlag;
+    const bool reset = !state->initialized || first.picture.flags.IdrPicFlag || first.isBla;
     const StdVideoH265DecPicBufMgr *activeBuffering =
         activeSps->pDecPicBufMgr ? activeSps->pDecPicBufMgr : &parameters->spsBuffering;
     uint32_t maxRefs = activeBuffering->max_dec_pic_buffering_minus1[activeSps->sps_max_sub_layers_minus1];
@@ -925,7 +1061,7 @@ VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *param
     if (!activeSps || !activePps) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     if (!state->initialized && !first.picture.flags.IrapPicFlag)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const bool reset = !state->initialized || first.picture.flags.IdrPicFlag;
+    const bool reset = !state->initialized || first.picture.flags.IdrPicFlag || first.isBla;
     const StdVideoH265DecPicBufMgr *activeBuffering =
         activeSps->pDecPicBufMgr ? activeSps->pDecPicBufMgr : &parameters->spsBuffering;
     const uint32_t spsMaxDecPicBufMinus1 = activeBuffering->max_dec_pic_buffering_minus1[activeSps->sps_max_sub_layers_minus1];

@@ -31,16 +31,29 @@ typedef garnet_gl_proc_fn (*garnet_gl_proc_resolver_fn)(const char *funcName);
 #endif
 
 garnet_gl_proc_fn
+garnet_glzink_resolve_with_ctx(const char *funcName,
+                               bool use_fallback,
+                               bool egl_ctx_active,
+                               bool native_ctx_active,
+                               garnet_gl_proc_resolver_fn egl_resolver,
+                               garnet_gl_proc_resolver_fn fallback_resolver)
+{
+    if (!funcName || funcName[0] == '\0')
+        return NULL;
+    if (use_fallback || (!egl_ctx_active && native_ctx_active))
+        return fallback_resolver ? fallback_resolver(funcName) : NULL;
+    return egl_resolver ? egl_resolver(funcName) : NULL;
+}
+
+garnet_gl_proc_fn
 garnet_glzink_resolve_with(const char *funcName,
                            bool use_fallback,
                            garnet_gl_proc_resolver_fn egl_resolver,
                            garnet_gl_proc_resolver_fn fallback_resolver)
 {
-    if (!funcName || funcName[0] == '\0')
-        return NULL;
-    if (use_fallback)
-        return fallback_resolver ? fallback_resolver(funcName) : NULL;
-    return egl_resolver ? egl_resolver(funcName) : NULL;
+    return garnet_glzink_resolve_with_ctx(funcName, use_fallback,
+                                          true, false,
+                                          egl_resolver, fallback_resolver);
 }
 
 #if defined(GARNET_GLZINK_TEST_EXPORTS)
@@ -64,10 +77,14 @@ OSMesaGetProcAddress(const char *funcName)
                                       g_test_fallback_resolver);
 }
 #elif defined(__APPLE__)
+typedef void *EGLContext;
+extern EGLContext eglGetCurrentContext(void);
 extern garnet_gl_proc_fn eglGetProcAddress(const char *procname);
 
 static pthread_once_t g_apple_gl_once = PTHREAD_ONCE_INIT;
 static void *g_apple_gl_handle = NULL;
+typedef void *(*garnet_cgl_get_current_fn)(void);
+static garnet_cgl_get_current_fn g_cgl_get_current = NULL;
 
 static void
 load_apple_gl_once(void)
@@ -75,6 +92,21 @@ load_apple_gl_once(void)
     g_apple_gl_handle = dlopen(
         "/System/Library/Frameworks/OpenGL.framework/OpenGL",
         RTLD_LAZY | RTLD_LOCAL);
+}
+
+static void
+load_cgl_probe_once(void)
+{
+    g_cgl_get_current = (garnet_cgl_get_current_fn)(uintptr_t)
+        dlsym(RTLD_DEFAULT, "CGLGetCurrentContext");
+}
+
+static bool
+is_cgl_context_active(void)
+{
+    static pthread_once_t cgl_probe_once = PTHREAD_ONCE_INIT;
+    pthread_once(&cgl_probe_once, load_cgl_probe_once);
+    return g_cgl_get_current && g_cgl_get_current() != NULL;
 }
 
 static garnet_gl_proc_fn
@@ -105,7 +137,15 @@ GARNET_GL_EXPORT garnet_gl_proc_fn
 OSMesaGetProcAddress(const char *funcName)
 {
     pthread_once(&g_fallback_once, init_fallback_once);
-    return garnet_glzink_resolve_with(funcName, g_fallback_active,
-                                      resolve_zink_egl, resolve_apple_gl);
+    bool egl_active = false;
+    bool native_active = false;
+    if (!g_fallback_active) {
+        egl_active = eglGetCurrentContext() != NULL;
+        if (!egl_active)
+            native_active = is_cgl_context_active();
+    }
+    return garnet_glzink_resolve_with_ctx(funcName, g_fallback_active,
+                                          egl_active, native_active,
+                                          resolve_zink_egl, resolve_apple_gl);
 }
 #endif

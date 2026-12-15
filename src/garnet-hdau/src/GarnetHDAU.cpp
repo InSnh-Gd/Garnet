@@ -9,6 +9,7 @@
 
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOUserClient.h>
@@ -17,12 +18,15 @@
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kauth.h>
 
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_dma_mapper_pure.h"
 #include "amd/garnet_pci_util.hpp"
 #include "dcn/GarnetAudioRate.h"
 #include "GarnetHDAUUserClient.h"
@@ -175,15 +179,22 @@ bool allocDmaBuffer(IOBufferMemoryDescriptor **outMd, void **outCpu,
 	return true;
 }
 
-// Translate a prepared DMA buffer into its controller-visible address. The
-// command is retained for the lifetime of the buffer so an IOMMU mapping, if
-// one exists, stays live for the whole stream.
+// Translate a prepared DMA buffer into its controller-visible address bound to
+// PCI Function 1's retained IOMapper (multi-DRHD safe). The command is retained
+// and kept prepared for the entire lifetime of the buffer so the AppleVTD IOVA
+// mapping stays live across stream operations; the caller retains `mapper` for
+// the full lifetime of the DMA command until after teardown releases all commands.
 bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
+                   IOMapper *mapper, bool iommuActive,
                    uint32_t addressBits, uint64_t *outAddress) {
 	if (!outCmd || !md || !outAddress) return false;
+	if (iommuActive && !mapper) {
+		HDA_LOG("DMA map refused: AppleVTD active but no IOMapper bound for Function 1\n");
+		return false;
+	}
 	IODMACommand *cmd = IODMACommand::withSpecification(
 	    kIODMACommandOutputHost64, static_cast<UInt8>(addressBits), 0,
-	    IODMACommand::kMapped, 0, 128);
+	    IODMACommand::kMapped, 0, 128, mapper, nullptr);
 	if (!cmd) return false;
 	if (cmd->setMemoryDescriptor(md, false) != kIOReturnSuccess) {
 		cmd->release();
@@ -200,11 +211,12 @@ bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
 	UInt32 segments = 1;
 	const kern_return_t kr = cmd->gen64IOVMSegments(&offset, &seg, &segments);
 	if (kr != kIOReturnSuccess || segments != 1 || offset < length ||
-	    seg.fLength < length || seg.fIOVMAddr == 0ull ||
-	    (seg.fIOVMAddr & 127ull) != 0ull) {
-		HDA_LOG("DMA map failed kr=%#x segs=%u off=%llu len=%llu/%llu\n",
+	    !garnet_dma::validate_dma_segment(seg.fIOVMAddr, seg.fLength, length, 128ull,
+	                                      static_cast<uint8_t>(addressBits))) {
+		HDA_LOG("DMA map failed kr=%#x segs=%u off=%llu len=%llu/%llu addr=%#llx\n",
 		        kr, segments, (unsigned long long)offset,
-		        (unsigned long long)seg.fLength, (unsigned long long)length);
+		        (unsigned long long)seg.fLength, (unsigned long long)length,
+		        (unsigned long long)seg.fIOVMAddr);
 		(void)cmd->complete();
 		(void)cmd->clearMemoryDescriptor(false);
 		cmd->release();
@@ -338,14 +350,15 @@ bool GarnetHDAU::initBuffers() {
 	fCtrl->version = GARNET_HDA_UC_VERSION;
 
 	const uint32_t bits = fCaps.ok64 ? 64u : 32u;
-	if (!mapDmaAddress(&fCmdDma, fCmdBuf, bits, &fCmdPhys) ||
-	    !mapDmaAddress(&fPcmDma, fPcmBuf, bits, &fPcmPhys) ||
-	    !mapDmaAddress(&fBdlDma, fBdlBuf, bits, &fBdlPhys)) {
+	if (!mapDmaAddress(&fCmdDma, fCmdBuf, fDevMapper, fIommuActive, bits, &fCmdPhys) ||
+	    !mapDmaAddress(&fPcmDma, fPcmBuf, fDevMapper, fIommuActive, bits, &fPcmPhys) ||
+	    !mapDmaAddress(&fBdlDma, fBdlBuf, fDevMapper, fIommuActive, bits, &fBdlPhys)) {
 		return false;
 	}
-	HDA_LOG("DMA cmd=%#llx pcm=%#llx bdl=%#llx (%u-bit)\n",
+	HDA_LOG("DMA cmd=%#llx pcm=%#llx bdl=%#llx (%u-bit, iommu=%u domainBound=%u mapper=%s)\n",
 	        (unsigned long long)fCmdPhys, (unsigned long long)fPcmPhys,
-	        (unsigned long long)fBdlPhys, bits);
+	        (unsigned long long)fBdlPhys, bits,
+	        fIommuActive ? 1u : 0u, fIommuDomainBound ? 1u : 0u, fIommuMapperName);
 	return true;
 }
 
@@ -719,9 +732,78 @@ void GarnetHDAU::bindTimerFired() {
 	}
 }
 
+bool GarnetHDAU::probeAndBindIommu() {
+	if (fDevMapper) {
+		fDevMapper->release();
+		fDevMapper = nullptr;
+	}
+
+	const uintptr_t rawPre = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+	if (garnet_dma::system_mapper_is_pending_sentinel(rawPre)) {
+		HDA_LOG("waiting for system IOMapper (sentinel=%#lx)\n",
+		        static_cast<unsigned long>(rawPre));
+	}
+	IOMapper::checkForSystemMapper();
+	const uintptr_t rawPost = reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+	IOMapper *sysMapper = garnet_dma::system_mapper_ptr_valid(rawPost) ? IOMapper::gSystem : nullptr;
+
+	uint32_t iommuArg = 1u;
+	const bool iommuArgPresent = PE_parse_boot_argn("garnet-iommu", &iommuArg, sizeof(iommuArg));
+	IOMapper *devMapper = fPci ? IOMapper::copyMapperForDevice(fPci) : nullptr;
+	const garnet_dma::MapperPolicyDecision iommuDec = garnet_dma::resolve_mapper_policy(
+	    iommuArgPresent, iommuArg, sysMapper != nullptr, devMapper != nullptr);
+
+	fIommuActive = iommuDec.iommuActive;
+	fIommuDomainBound = iommuDec.domainBound;
+	if (!iommuDec.admitLoad) {
+		if (devMapper) {
+			devMapper->release();
+			devMapper = nullptr;
+		}
+		strlcpy(fIommuMapperName, "refused", sizeof(fIommuMapperName));
+		setProperty("Garnet,IommuActive", fIommuActive);
+		setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
+		setProperty("Garnet,IommuMapperName", fIommuMapperName);
+		setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
+		HDA_LOG("FAIL-CLOSED: garnet-iommu=0 specified while AppleVTD IOMapper is active on Function 1\n");
+		return false;
+	}
+
+	IOMapper *chosenMapper = nullptr;
+	if (devMapper) {
+		chosenMapper = devMapper; // Keeps +1 retain from copyMapperForDevice().
+	} else if (sysMapper) {
+		sysMapper->retain();
+		chosenMapper = sysMapper;
+	}
+	fDevMapper = chosenMapper;
+
+	if (chosenMapper) {
+		const OSMetaClass *mc = chosenMapper->getMetaClass();
+		const char *cls = (mc && mc->getClassName()) ? mc->getClassName() : "IOMapper";
+		strlcpy(fIommuMapperName, cls, sizeof(fIommuMapperName));
+	} else {
+		strlcpy(fIommuMapperName, "none", sizeof(fIommuMapperName));
+	}
+	setProperty("Garnet,IommuActive", fIommuActive);
+	setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
+	setProperty("Garnet,IommuMapperName", fIommuMapperName);
+	setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
+	return true;
+}
+
 void GarnetHDAU::completeGpuBind(IOService *garnetDriver) {
 	if (!garnetDriver) return;
 	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fPci) {
+		garnetDriver->release();
+		return;
+	}
+
+	// Probe and retain Function 1's independent AppleVTD IOMapper strictly
+	// outside fLock and after GarnetDriver has published (never in early BootKC start()).
+	if (!probeAndBindIommu()) {
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "iommu-refused");
 		garnetDriver->release();
 		return;
 	}
@@ -1126,88 +1208,101 @@ IOMemoryDescriptor *GarnetHDAU::copyControlMemory() {
 	return md;
 }
 
-uint32_t GarnetHDAU::endpointHint() const {
-	if (!fGpuPci) return 0xFFFFFFFFu;
-	OSObject *prop = fGpuPci->copyProperty("Garnet,AudioEndpoint");
-	if (OSNumber *value = OSDynamicCast(OSNumber, prop)) {
-		const uint32_t hint = value->unsigned32BitValue();
-		prop->release();
-		return hint;
-	}
-	if (prop) prop->release();
-	OSIterator *iter = fGpuPci->getChildIterator(gIOServicePlane);
-	if (!iter) return 0xFFFFFFFFu;
-	uint32_t hint = 0xFFFFFFFFu;
-	IOService *child = nullptr;
-	while ((child = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-		OSObject *cprop = child->copyProperty("Garnet,AudioEndpoint");
-		if (OSNumber *value = OSDynamicCast(OSNumber, cprop)) {
-			hint = value->unsigned32BitValue();
-			cprop->release();
-			break;
+namespace {
+
+constexpr uint32_t kMaxAudioTargets = 12u;
+
+rdna4hda::AudioTargetCandidate describeAudioCandidate(IOService *svc, bool isPrimary, bool isNub) {
+	rdna4hda::AudioTargetCandidate cand {};
+	cand.isPrimary = isPrimary;
+	cand.isNub = isNub;
+	if (!svc) return cand;
+
+	if (OSObject *epObj = svc->copyProperty("Garnet,AudioEndpoint")) {
+		if (const OSNumber *num = OSDynamicCast(OSNumber, epObj)) {
+			cand.endpoint = num->unsigned32BitValue();
 		}
-		if (cprop) cprop->release();
+		epObj->release();
 	}
-	iter->release();
-	return hint;
+	if (OSObject *chObj = svc->copyProperty("Garnet,AudioChannelsMax")) {
+		if (const OSNumber *num = OSDynamicCast(OSNumber, chObj)) {
+			if (num->unsigned32BitValue() > 0u) cand.hasAudioSink = true;
+		}
+		chObj->release();
+	}
+	if (!cand.hasAudioSink) {
+		if (OSObject *eldObj = svc->copyProperty("Garnet,AudioEld")) {
+			cand.hasAudioSink = true;
+			eldObj->release();
+		}
+	}
+	if (OSObject *stObj = svc->copyProperty("Garnet,AudioState")) {
+		if (const OSString *str = OSDynamicCast(OSString, stObj)) {
+			cand.stateReady = rdna4hda::hdau_audio_state_ready(str->getCStringNoCopy());
+		}
+		stObj->release();
+	}
+	return cand;
 }
 
-IOService *GarnetHDAU::copyAudioFramebuffer() const {
-	if (!fGpuPci) return nullptr;
-	auto findUnderGpu = [this](const char *className) -> IOService * {
+uint32_t collectAudioCandidatesUnderGpu(IOPCIDevice *gpuPci,
+                                        IOService *outSvcs[kMaxAudioTargets],
+                                        rdna4hda::AudioTargetCandidate outCands[kMaxAudioTargets]) {
+	if (!gpuPci) return 0u;
+	uint32_t count = 0u;
+	auto collectClass = [&](const char *className, bool isPrimary, bool isNub) {
 		OSDictionary *match = IOService::serviceMatching(className);
-		if (!match) return nullptr;
+		if (!match) return;
 		OSIterator *iter = IOService::getMatchingServices(match);
 		match->release();
-		if (!iter) return nullptr;
-		IOService *found = nullptr;
-		while (OSObject *object = iter->getNextObject()) {
+		if (!iter) return;
+		while (count < kMaxAudioTargets) {
+			OSObject *object = iter->getNextObject();
+			if (!object) break;
 			IOService *service = OSDynamicCast(IOService, object);
 			if (!service || service->isInactive()) continue;
-			if (serviceHasAncestor(service, fGpuPci)) {
-				service->retain();
-				found = service;
-				break;
-			}
+			if (!serviceHasAncestor(service, gpuPci)) continue;
+			service->retain();
+			outSvcs[count] = service;
+			outCands[count] = describeAudioCandidate(service, isPrimary, isNub);
+			++count;
 		}
 		iter->release();
-		return found;
 	};
-	auto hasAudioSink = [](IOService *svc) -> bool {
-		if (!svc) return false;
-		if (OSObject *ch = svc->copyProperty("Garnet,AudioChannelsMax")) {
-			const OSNumber *num = OSDynamicCast(OSNumber, ch);
-			const bool ok = (num && num->unsigned32BitValue() > 0u);
-			ch->release();
-			return ok;
-		}
-		if (OSObject *eld = svc->copyProperty("Garnet,AudioEld")) {
-			eld->release();
-			return true;
-		}
-		return false;
-	};
+	collectClass("AMDGarnetPrimaryFramebuffer", /*isPrimary=*/true, /*isNub=*/false);
+	collectClass("GarnetDisplayNub", /*isPrimary=*/false, /*isNub=*/true);
+	collectClass("GarnetFramebuffer", /*isPrimary=*/false, /*isNub=*/false);
+	return count;
+}
 
-	IOService *primary = findUnderGpu("AMDGarnetPrimaryFramebuffer");
-	const bool primaryHasAudio = hasAudioSink(primary);
-	if (primary && primaryHasAudio) {
-		return primary;
+} // namespace
+
+uint32_t GarnetHDAU::endpointHint() const {
+	if (!fGpuPci) return 0xFFFFFFFFu;
+	IOService *svcs[kMaxAudioTargets] {};
+	rdna4hda::AudioTargetCandidate cands[kMaxAudioTargets] {};
+	const uint32_t count = collectAudioCandidatesUnderGpu(fGpuPci, svcs, cands);
+	const uint32_t ep = rdna4hda::hdau_pick_default_endpoint(cands, count);
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (svcs[i]) svcs[i]->release();
 	}
-	IOService *secFb = findUnderGpu("GarnetFramebuffer");
-	IOService *secNub = secFb ? nullptr : findUnderGpu("GarnetDisplayNub");
-	const rdna4hda::AudioFbChoice choice = rdna4hda::hdau_select_audio_fb(
-	    primary != nullptr, primaryHasAudio, secFb != nullptr, secNub != nullptr);
+	return ep;
+}
 
+IOService *GarnetHDAU::copyAudioFramebuffer(uint32_t endpointHint) const {
+	if (!fGpuPci) return nullptr;
+	IOService *svcs[kMaxAudioTargets] {};
+	rdna4hda::AudioTargetCandidate cands[kMaxAudioTargets] {};
+	const uint32_t count = collectAudioCandidatesUnderGpu(fGpuPci, svcs, cands);
+	const int32_t chosen = rdna4hda::hdau_select_audio_target(cands, count, endpointHint);
 	IOService *selected = nullptr;
-	switch (choice) {
-	case rdna4hda::AudioFbChoice::Primary:      selected = primary; primary = nullptr; break;
-	case rdna4hda::AudioFbChoice::SecondaryFb:  selected = secFb;   secFb   = nullptr; break;
-	case rdna4hda::AudioFbChoice::SecondaryNub: selected = secNub;  secNub  = nullptr; break;
-	case rdna4hda::AudioFbChoice::None:         break;
+	if (chosen >= 0 && static_cast<uint32_t>(chosen) < count) {
+		selected = svcs[chosen];
+		svcs[chosen] = nullptr;
 	}
-	if (primary) primary->release();
-	if (secFb) secFb->release();
-	if (secNub) secNub->release();
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (svcs[i]) svcs[i]->release();
+	}
 	return selected;
 }
 
@@ -1218,7 +1313,7 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 		(void)rdna4hda::hdau_rate_replay_record(fRateCache, rateHz, channels, endpoint);
 		IOLockUnlock(fLock);
 	}
-	IOService *fb = copyAudioFramebuffer();
+	IOService *fb = copyAudioFramebuffer(endpoint);
 	if (!fb) {
 		HDA_LOG("no display framebuffer; cached DCN rate %uHz/%uch for replay\n",
 		        rateHz, channels);
@@ -1268,6 +1363,16 @@ bool GarnetHDAU::start(IOService *provider) {
 		return false;
 	}
 
+	// Defer AppleVTD IOMapper probing until GarnetDriver binds in completeGpuBind()
+	// so early Root-stage PCI start() never blocks in IOMapper::waitForSystemMapper().
+	fIommuActive = false;
+	fIommuDomainBound = false;
+	strlcpy(fIommuMapperName, "deferred", sizeof(fIommuMapperName));
+	setProperty("Garnet,IommuActive", false);
+	setProperty("Garnet,IommuDomainBound", false);
+	setProperty("Garnet,IommuMapperName", "deferred");
+	setProperty("Garnet,IommuStatus", "deferred");
+
 	__atomic_store_n(&fStopping, 0u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
 	setProperty("Garnet,HDAUState", "waiting-gpu");
@@ -1310,6 +1415,11 @@ bool GarnetHDAU::start(IOService *provider) {
 		fFbNotifier = IOService::addMatchingNotification(
 		    gIOPublishNotification, fbMatch, &GarnetHDAU::fbPublishedTrampoline, this);
 		fbMatch->release();
+	}
+	if (OSDictionary *nubMatch = IOService::serviceMatching("GarnetDisplayNub")) {
+		fNubNotifier = IOService::addMatchingNotification(
+		    gIOPublishNotification, nubMatch, &GarnetHDAU::fbPublishedTrampoline, this);
+		nubMatch->release();
 	}
 	if (OSDictionary *drvMatch = IOService::serviceMatching("GarnetDriver")) {
 		fDriverNotifier = IOService::addMatchingNotification(
@@ -1452,6 +1562,10 @@ void GarnetHDAU::stop(IOService *provider) {
 		fFbNotifier->remove();
 		fFbNotifier = nullptr;
 	}
+	if (fNubNotifier) {
+		fNubNotifier->remove();
+		fNubNotifier = nullptr;
+	}
 	if (fFbReplayCall) {
 		(void)thread_call_cancel(fFbReplayCall);
 		while (__atomic_load_n(&fReplayInFlight, __ATOMIC_ACQUIRE) != 0u) {
@@ -1565,6 +1679,10 @@ void GarnetHDAU::teardown() {
 	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
 	releaseHardwareResources();
+	if (fDevMapper) {
+		fDevMapper->release();
+		fDevMapper = nullptr;
+	}
 	if (fGpuPci) {
 		fGpuPci->release();
 		fGpuPci = nullptr;

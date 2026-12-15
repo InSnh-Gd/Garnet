@@ -1,5 +1,5 @@
 /*
- * gm_managed_lifecycle.c - Pure C11 implementation of BDA-safe adaptive dual-copy
+ * gm_managed_lifecycle.c - Implementation of BDA-safe adaptive dual-copy
  * Managed buffers and 85%/70% hysteresis idle VRAM shadow-demotion.
  */
 #include "gm_managed_lifecycle.h"
@@ -97,9 +97,15 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     }
 
     mgr->dualcopy_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_DUALCOPY");
-    /* Eager dual-copy VRAM allocation is default ON for >= 64 KiB Managed buffers;
-     * adaptive lazy promotion is opt-in via GARNET_MANAGED_ADAPTIVE=1. */
-    mgr->adaptive_enabled = gm_mgr_env_one(vkd, "GARNET_MANAGED_ADAPTIVE");
+    const bool env_zero = gm_mgr_env_zero(vkd, "GARNET_MANAGED_ADAPTIVE");
+    const bool env_one  = gm_mgr_env_one(vkd, "GARNET_MANAGED_ADAPTIVE");
+    const bool full_bar_eager_ok = vkd && vkd->bar.full_bar &&
+                                   gm_managed_usable_vram(working_set_bytes) >= GM_MANAGED_MIN_BYTES;
+    /* Eager creation-time VRAM promotion is default on Full-BAR non-WindowServer GPUs
+     * with usable VRAM headroom; Small-BAR / low-headroom defaults to lazy adaptive
+     * unless GARNET_MANAGED_ADAPTIVE=0 is explicitly set, and GARNET_MANAGED_ADAPTIVE=1
+     * opts into lazy adaptive mode. WindowServer stays off. */
+    mgr->adaptive_enabled = vkd && !vkd->is_ws && !env_zero && (env_one || !full_bar_eager_ok);
 
     int vram_only = -1, vram_vis = -1, gtt = -1;
     if (vkd) {
@@ -527,11 +533,12 @@ VkResult gm_managed_promote_vram(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, u
     return gm_managed_promote_vram_ex(mgr, buf, now_ns, false);
 }
 
-gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
-                                                   gm_managed_buf_t *buf,
-                                                   bool is_gpu_write,
-                                                   bool is_optimal_tex_wrap,
-                                                   uint64_t now_ns) {
+gm_promote_reason_t gm_managed_on_pre_encode_touch_ex(gm_managed_mgr_t *mgr,
+                                                      gm_managed_buf_t *buf,
+                                                      bool is_gpu_write,
+                                                      bool is_optimal_tex_wrap,
+                                                      bool is_compute_use,
+                                                      uint64_t now_ns) {
     if (!mgr || !buf) return GM_PROMOTE_NONE;
     uint32_t touches = atomic_fetch_add_explicit(&buf->gpu_touches, 1u, memory_order_acq_rel) + 1u;
     uint32_t since_mod = atomic_fetch_add_explicit(&buf->touches_since_modify, 1u, memory_order_acq_rel) + 1u;
@@ -570,6 +577,12 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         reason = GM_PROMOTE_CLEAN_ZERO_DMA;
     } else if (since_mod >= 2u || is_gpu_write) {
         reason = GM_PROMOTE_MULTI_OR_WRITE;
+    } else if (is_compute_use && mgr->vkd && mgr->vkd->bar.full_bar && mgr->pool) {
+        uint64_t low_wm = gm_managed_low_watermark(mgr->working_set_bytes);
+        uint64_t vram = atomic_load_explicit(&mgr->pool->vram_alloc_total, memory_order_acquire);
+        if (vram < low_wm && buf->length <= (low_wm - vram)) {
+            reason = GM_PROMOTE_COMPUTE_READ;
+        }
     }
 
     if (reason == GM_PROMOTE_NONE) {
@@ -582,6 +595,14 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
     }
     if (is_gpu_write) buf->shadow_gpu_written = true;
     return GM_PROMOTE_NONE;
+}
+
+gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
+                                                   gm_managed_buf_t *buf,
+                                                   bool is_gpu_write,
+                                                   bool is_optimal_tex_wrap,
+                                                   uint64_t now_ns) {
+    return gm_managed_on_pre_encode_touch_ex(mgr, buf, is_gpu_write, is_optimal_tex_wrap, false, now_ns);
 }
 
 bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,

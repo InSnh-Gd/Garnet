@@ -2,6 +2,7 @@
  * mock_vk_device.c - Deterministic in-process Mock VkDevice implementation.
  */
 #include "mock_vk_device.h"
+#include "core/gm_vk_device.h"
 
 static mock_vk_state_t *g_mock = NULL;
 
@@ -43,18 +44,51 @@ void mock_vk_destroy(mock_vk_state_t *st) {
     if (g_mock == st) g_mock = NULL;
 }
 
-void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val) {
+void mock_vk_unset_env(mock_vk_state_t *st, const char *key) {
     if (!st || !key) return;
     for (uint32_t i = 0u; i < st->env_count; ++i) {
         if (strcmp(st->env_keys[i], key) == 0) {
-            st->env_vals[i] = val;
+            for (uint32_t j = i + 1u; j < st->env_count; ++j) {
+                memcpy(st->env_keys_buf[j - 1u], st->env_keys_buf[j], sizeof(st->env_keys_buf[0]));
+                memcpy(st->env_vals_buf[j - 1u], st->env_vals_buf[j], sizeof(st->env_vals_buf[0]));
+                st->env_keys[j - 1u] = st->env_keys_buf[j - 1u];
+                st->env_vals[j - 1u] = st->env_vals_buf[j - 1u];
+            }
+            st->env_count--;
+            st->env_keys[st->env_count] = NULL;
+            st->env_vals[st->env_count] = NULL;
+            return;
+        }
+    }
+}
+
+const char *mock_vk_get_env(const mock_vk_state_t *st, const char *key) {
+    if (!st || !key) return NULL;
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) return st->env_vals[i];
+    }
+    return NULL;
+}
+
+void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val) {
+    if (!st || !key) return;
+    if (!val) {
+        mock_vk_unset_env(st, key);
+        return;
+    }
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) {
+            snprintf(st->env_vals_buf[i], sizeof(st->env_vals_buf[i]), "%s", val);
+            st->env_vals[i] = st->env_vals_buf[i];
             return;
         }
     }
     if (st->env_count < 16u) {
-        st->env_keys[st->env_count] = key;
-        st->env_vals[st->env_count] = val;
-        st->env_count++;
+        uint32_t idx = st->env_count++;
+        snprintf(st->env_keys_buf[idx], sizeof(st->env_keys_buf[idx]), "%s", key);
+        snprintf(st->env_vals_buf[idx], sizeof(st->env_vals_buf[idx]), "%s", val);
+        st->env_keys[idx] = st->env_keys_buf[idx];
+        st->env_vals[idx] = st->env_vals_buf[idx];
     }
 }
 
@@ -264,11 +298,16 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_mem_props(VkPhysicalDevice pd, VkPhysica
 
 static VKAPI_ATTR void VKAPI_CALL mv_pd_qfs(VkPhysicalDevice pd, uint32_t *cnt, VkQueueFamilyProperties *out) {
     (void)pd;
-    if (!out) { *cnt = 3u; return; }
+    const uint32_t total = (g_mock && g_mock->expose_video_queues) ? 5u : 3u;
+    if (!out) { *cnt = total; return; }
     if (*cnt >= 1u) out[0] = (VkQueueFamilyProperties){ VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
     if (*cnt >= 2u) out[1] = (VkQueueFamilyProperties){ VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
     if (*cnt >= 3u) out[2] = (VkQueueFamilyProperties){ VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
-    if (*cnt > 3u) *cnt = 3u;
+    if (total >= 5u) {
+        if (*cnt >= 4u) out[3] = (VkQueueFamilyProperties){ VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1u, 64u, {1,1,1} };
+        if (*cnt >= 5u) out[4] = (VkQueueFamilyProperties){ VK_QUEUE_VIDEO_ENCODE_BIT_KHR, 1u, 64u, {1,1,1} };
+    }
+    if (*cnt > total) *cnt = total;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const char *layer, uint32_t *cnt, VkExtensionProperties *out) {
@@ -314,8 +353,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
         VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+        VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
     };
-    const char *filtered[64];
+    const char *filtered[96];
     uint32_t total = 0u;
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])); ++i) {
         if (g_mock && g_mock->omit_deferred_host_ops &&
@@ -328,6 +370,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
             strcmp(k_exts[i], VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME) == 0)
             continue;
         filtered[total++] = k_exts[i];
+    }
+    if (g_mock && g_mock->expose_video_queues) {
+        static const char *const k_video_exts[] = {
+            VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
+            VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        };
+        for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_video_exts) / sizeof(k_video_exts[0])); ++i) {
+            filtered[total++] = k_video_exts[i];
+        }
     }
     if (!out) { *cnt = total; return VK_SUCCESS; }
     uint32_t n = *cnt < total ? *cnt : total;
@@ -402,6 +456,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->samplerFilterMinmax = v;
             f->uniformBufferStandardLayout = v;
             f->timelineSemaphore = v;
+            f->hostQueryReset = (g_mock && g_mock->expose_video_queues) ? v : f->hostQueryReset;
             f->scalarBlockLayout = v;
             f->shaderBufferInt64Atomics = v;
             f->shaderSharedInt64Atomics = v;
@@ -451,6 +506,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3AlphaToCoverageEnable = v;
             f->extendedDynamicState3AlphaToOneEnable = v;
             f->extendedDynamicState3LogicOpEnable = v;
+            f->extendedDynamicState3ProvokingVertexMode = v;
             f->extendedDynamicState3SampleLocationsEnable =
                 g_mock->omit_eds3_sample_locations ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
@@ -574,6 +630,22 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceMaintenance5FeaturesKHR *f =
                 (VkPhysicalDeviceMaintenance5FeaturesKHR *)n;
             f->maintenance5 = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) {
+            VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *f =
+                (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *)n;
+            f->extendedDynamicState2 = v;
+            f->extendedDynamicState2LogicOp = v;
+            f->extendedDynamicState2PatchControlPoints = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT) {
+            VkPhysicalDeviceProvokingVertexFeaturesEXT *f =
+                (VkPhysicalDeviceProvokingVertexFeaturesEXT *)n;
+            f->provokingVertexLast = v;
+            f->transformFeedbackPreservesProvokingVertex = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT) {
+            VkPhysicalDeviceCustomBorderColorFeaturesEXT *f =
+                (VkPhysicalDeviceCustomBorderColorFeaturesEXT *)n;
+            f->customBorderColors = v;
+            f->customBorderColorWithoutFormat = v;
         } else if (n->sType == (VkStructureType)1000648000u) {
             struct {
                 VkStructureType sType;
@@ -810,6 +882,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_smp(VkDevice d, const VkSamplerC
     if (ci && g_mock) {
         g_mock->last_sampler_ci = *ci;
         g_mock->last_sampler_ci.pNext = NULL;
+        g_mock->last_sampler_has_custom_border = false;
+        memset(&g_mock->last_sampler_custom_border, 0, sizeof(g_mock->last_sampler_custom_border));
+        for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+                g_mock->last_sampler_has_custom_border = true;
+                g_mock->last_sampler_custom_border =
+                    *(const VkSamplerCustomBorderColorCreateInfoEXT *)n;
+                g_mock->last_sampler_custom_border.pNext = NULL;
+                break;
+            }
+        }
     }
     *out = (VkSampler)mock_alloc_obj(MOCK_OBJ_SMP, 1u, NULL);
     return VK_SUCCESS;
@@ -865,6 +948,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDep
     (void)c;
     g_mock->barrier2_calls++;
     g_mock->last_barrier2_mem_count = dep ? dep->memoryBarrierCount : 0u;
+    g_mock->last_barrier2_buf_count = dep ? dep->bufferMemoryBarrierCount : 0u;
     if (dep && dep->memoryBarrierCount > 0u && dep->pMemoryBarriers) {
         g_mock->last_barrier2_src_stage = dep->pMemoryBarriers[0].srcStageMask;
         g_mock->last_barrier2_src_access = dep->pMemoryBarriers[0].srcAccessMask;
@@ -875,6 +959,23 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDep
         g_mock->last_barrier2_src_access = 0u;
         g_mock->last_barrier2_dst_stage = 0u;
         g_mock->last_barrier2_dst_access = 0u;
+    }
+    if (dep && dep->bufferMemoryBarrierCount > 0u && dep->pBufferMemoryBarriers) {
+        g_mock->last_barrier2_buf = dep->pBufferMemoryBarriers[0].buffer;
+        g_mock->last_barrier2_buf_offset = dep->pBufferMemoryBarriers[0].offset;
+        g_mock->last_barrier2_buf_size = dep->pBufferMemoryBarriers[0].size;
+        g_mock->last_barrier2_buf_src_stage = dep->pBufferMemoryBarriers[0].srcStageMask;
+        g_mock->last_barrier2_buf_src_access = dep->pBufferMemoryBarriers[0].srcAccessMask;
+        g_mock->last_barrier2_buf_dst_stage = dep->pBufferMemoryBarriers[0].dstStageMask;
+        g_mock->last_barrier2_buf_dst_access = dep->pBufferMemoryBarriers[0].dstAccessMask;
+    } else {
+        g_mock->last_barrier2_buf = VK_NULL_HANDLE;
+        g_mock->last_barrier2_buf_offset = 0u;
+        g_mock->last_barrier2_buf_size = 0u;
+        g_mock->last_barrier2_buf_src_stage = 0u;
+        g_mock->last_barrier2_buf_src_access = 0u;
+        g_mock->last_barrier2_buf_dst_stage = 0u;
+        g_mock->last_barrier2_buf_dst_access = 0u;
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy *r) {
@@ -1066,6 +1167,17 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBo
     (void)c; (void)e;
     g_mock->so_logic_op_enable_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op(VkCommandBuffer c, VkLogicOp op) {
+    (void)c;
+    g_mock->eds2_logic_op_calls++;
+    g_mock->last_eds2_logic_op = op;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_provoking_vertex_mode(
+    VkCommandBuffer c, VkProvokingVertexModeEXT m) {
+    (void)c;
+    g_mock->eds3_provoking_vertex_calls++;
+    g_mock->last_eds3_provoking_vertex_mode = m;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bounds_test_en(VkCommandBuffer c, VkBool32 e) {
     (void)c;
     g_mock->so_depth_bounds_test_enable_calls++;
@@ -1080,6 +1192,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_sample_locations_en(VkCommandBuffer
     (void)c;
     g_mock->so_sample_locations_enable_calls++;
     g_mock->last_so_sample_locations_enable = e;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_resolve_image(
+    VkCommandBuffer c, VkImage src, VkImageLayout srcLay, VkImage dst, VkImageLayout dstLay,
+    uint32_t regionCount, const VkImageResolve *regions) {
+    (void)c; (void)src; (void)srcLay; (void)dst; (void)dstLay; (void)regionCount; (void)regions;
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_cull_mode(VkCommandBuffer c, VkCullModeFlags m) {
     (void)c; (void)m;
@@ -1097,6 +1214,8 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_line_width;
     if (strcmp(name, "vkCmdSetSampleLocationsEnableEXT") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_sample_locations_en;
+    if (strcmp(name, "vkCmdResolveImage") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_resolve_image;
     if (strcmp(name, "vkCmdSetDepthBias") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_depth_bias;
     if (strcmp(name, "vkCmdSetBlendConstants") == 0)
@@ -1111,6 +1230,10 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_cull_mode;
     if (strcmp(name, "vkCmdSetFrontFace") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_front_face;
+    if (strcmp(name, "vkCmdSetLogicOpEXT") == 0 || strcmp(name, "vkCmdSetLogicOp") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_logic_op;
+    if (strcmp(name, "vkCmdSetProvokingVertexModeEXT") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_provoking_vertex_mode;
     if (strcmp(name, "vkCmdPipelineBarrier2") == 0)
         return (PFN_vkVoidFunction)mv_cmd_barrier2;
     return NULL;
@@ -1397,6 +1520,8 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_set_alpha_to_coverage_enable = mv_cmd_set_alpha_to_cov;
     vk->cmd_set_alpha_to_one_enable    = mv_cmd_set_alpha_to_one;
     vk->cmd_set_logic_op_enable        = mv_cmd_set_logic_op_en;
+    vk->cmd_set_logic_op               = mv_cmd_set_logic_op;
+    vk->cmd_set_provoking_vertex_mode  = mv_cmd_set_provoking_vertex_mode;
     vk->get_descriptor_set_layout_size = mv_get_desc_layout_size;
     vk->get_descriptor_set_layout_binding_offset = mv_get_desc_layout_offset;
     vk->get_descriptor                 = mv_get_descriptor;
@@ -1411,11 +1536,22 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
 }
 
 static const char *mv_plat_getenv(void *ctx, const char *key) {
+    return mock_vk_get_env((const mock_vk_state_t *)ctx, key);
+}
+
+static int mv_plat_setenv(void *ctx, const char *key, const char *val, int overwrite) {
     mock_vk_state_t *st = (mock_vk_state_t *)ctx;
-    for (uint32_t i = 0u; i < st->env_count; ++i) {
-        if (strcmp(st->env_keys[i], key) == 0) return st->env_vals[i];
-    }
-    return NULL;
+    if (!st || !key || !val) return -1;
+    if (!overwrite && mock_vk_get_env(st, key) != NULL) return 0;
+    mock_vk_set_env(st, key, val);
+    return 0;
+}
+
+static int mv_plat_unsetenv(void *ctx, const char *key) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    if (!st || !key) return -1;
+    mock_vk_unset_env(st, key);
+    return 0;
 }
 
 static uint64_t mv_plat_now(void *ctx) {
@@ -1439,11 +1575,19 @@ static int mv_plat_fsync(void *ctx, int fd) {
     return fsync(fd);
 }
 
+static const char *mv_plat_proc_name(void *ctx) {
+    const mock_vk_state_t *st = (const mock_vk_state_t *)ctx;
+    return st ? st->proc_name : NULL;
+}
+
 void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat) {
     *plat = gm_platform_posix_default();
     plat->ctx = st;
     plat->getenv_fn = mv_plat_getenv;
+    plat->setenv_fn = mv_plat_setenv;
+    plat->unsetenv_fn = mv_plat_unsetenv;
     plat->now_ns_fn = mv_plat_now;
     plat->query_bar0_bytes_fn = mv_plat_bar0;
     plat->fsync_fn = mv_plat_fsync;
+    plat->proc_name_fn = mv_plat_proc_name;
 }

@@ -1,5 +1,5 @@
 /*
- * gm_texture_format.c - Pure C11 implementation of format tables, integer clear
+ * gm_texture_format.c - Implementation of format tables, integer clear
  * saturation, depth/stencil/MSAA validation, plane bounds, layout transitions, and HIC.
  */
 #include "gm_texture_format.h"
@@ -78,6 +78,8 @@ static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_BC6H_RGBUfloat,        VK_FORMAT_BC6H_UFLOAT_BLOCK,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 3,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_BC7_RGBAUnorm,         VK_FORMAT_BC7_UNORM_BLOCK,          VK_FORMAT_BC7_SRGB_BLOCK,    VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_BC7_RGBAUnorm_sRGB,    VK_FORMAT_BC7_SRGB_BLOCK,           VK_FORMAT_BC7_UNORM_BLOCK,   VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_GBGR422,               VK_FORMAT_G8B8G8R8_422_UNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 3,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BGRG422,               VK_FORMAT_B8G8R8G8_422_UNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 3,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_Depth16Unorm,          VK_FORMAT_D16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 1, 16, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Depth32Float,          VK_FORMAT_D32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 1, 32, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Stencil8,              VK_FORMAT_S8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           1, 1, 1,  8, GM_FMT_KIND_STENCIL, false, GM_ASP_S,  GM_ASP_S,  GM_ASP_S  },
@@ -120,8 +122,15 @@ bool gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format) {
     return gm_fmt_is_depth(mtl_pixel_format) || gm_fmt_is_stencil(mtl_pixel_format);
 }
 
+bool gm_fmt_is_422(uint32_t mtl_pixel_format) {
+    return mtl_pixel_format == GM_PF_GBGR422 || mtl_pixel_format == GM_PF_BGRG422;
+}
+
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
     if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
+    if (gm_fmt_is_422(base_fmt) || gm_fmt_is_422(view_fmt)) {
+        return gm_fmt_is_422(base_fmt) && gm_fmt_is_422(view_fmt);
+    }
     if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;
     const gm_fmt_info_t *a = gm_fmt_lookup(base_fmt);
     const gm_fmt_info_t *b = gm_fmt_lookup(view_fmt);
@@ -250,6 +259,13 @@ bool gm_tex_validate_desc(const gm_tex_desc_t *desc, uint32_t max_dim_2d,
     if (!gm_fmt_lookup(desc->pixel_format)) return false;
     if (desc->width == 0u || desc->height == 0u || desc->depth == 0u) return false;
     if (desc->mipmap_level_count == 0u || desc->array_length == 0u) return false;
+    if (gm_fmt_is_422(desc->pixel_format)) {
+        /* Packed 4:2:2 requires 2D/2DArray, non-MSAA, and even horizontal texel count. */
+        if ((desc->texture_type != GM_TEX_2D && desc->texture_type != GM_TEX_2D_ARRAY) ||
+            desc->sample_count > 1u || (desc->width & 1u) != 0u) {
+            return false;
+        }
+    }
 
     if (!gm_msaa_sample_count_valid(desc->sample_count, device_sample_mask, desc->texture_type))
         return false;
@@ -333,7 +349,7 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     if (is_imported && !imported_env) return false;
     if (tex_type != GM_TEX_2D || mip_levels != 1u || array_len != 1u) return false;
     const gm_fmt_info_t *f = gm_fmt_lookup(mtl_fmt);
-    if (!f || f->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) return false;
+    if (!f || f->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt) || gm_fmt_is_422(mtl_fmt)) return false;
     if (bytes_per_row == 0u) return false;
     if (pitch_align > 1ull && (bytes_per_row % pitch_align) != 0ull) return false;
     return true;
@@ -348,7 +364,7 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
 
 bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     if (!p) return false;
-    /* MTLIOAccelTexture IOSurface Path A supports only single-level, non-MSAA, 2D textures. */
+    /* MTLIOAccelTexture IOSurface ioaccel_vram supports only single-level, non-MSAA, 2D textures. */
     if (p->texture_type != GM_TEX_2D) return false;
     if (p->mipmap_level_count != 1u || p->array_length != 1u ||
         p->sample_count != 1u || p->depth != 1u) {
@@ -364,30 +380,31 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
      * textures; only Memoryless (3) and unknown storage modes are invalid. */
     if (p->storage_mode > 2u) return false;
 
-    /* Validate plane index against planeCount and restrict Path A to single-plane surfaces
-     * (multi-plane YUV falls back cleanly to Path 3 standin). */
+    /* Validate plane index against planeCount and restrict ioaccel_vram to single-plane surfaces
+     * (multi-plane YUV falls back cleanly to host_import standin). */
     if (p->plane_count == 0u) {
         if (p->plane != 0u) return false;
     } else {
         if (p->plane >= p->plane_count) return false;
     }
     if (p->plane != 0u || p->plane_count > 1u) return false;
-    /* Path A imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
+    /* ioaccel_vram imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
      * operates on the full plane dimensions); sub-rect descriptor wraps (width < plane_width
-     * or height < plane_height) must fall back cleanly to Path 3 standin. */
+     * or height < plane_height) must fall back cleanly to host_import standin. */
     if (p->plane_width == 0u || p->plane_height == 0u ||
         p->width != p->plane_width || p->height != p->plane_height) {
         return false;
     }
 
-    /* Path A linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
+    /* ioaccel_vram linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
     if (p->is_compressed || p->is_depth_stencil) return false;
     if (p->block_dim != 1u || p->bytes_per_block == 0u) return false;
     const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);
     if (min_row_bytes == 0ull) return false;
 
-    /* Enforce _mtlValidateStrideTextureParameters alignment and stride bounds. */
-    if (p->linear_align == 0ull) return false;
+    /* Match Apple's _mtlValidateStrideTextureParameters (power-of-two IOSurface alignment):
+     * fail closed to standin if bytes_per_row or plane_offset would trigger MTLReportFailure. */
+    if (p->linear_align == 0ull || (p->linear_align & (p->linear_align - 1ull)) != 0ull) return false;
     if (p->bytes_per_row == 0ull || p->bytes_per_row < min_row_bytes) return false;
     if ((p->bytes_per_row % p->linear_align) != 0ull) return false;
     if ((p->bytes_per_row % (uint64_t)p->bytes_per_block) != 0ull) return false;
@@ -405,6 +422,22 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     return true;
 }
 
+bool gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
+                                        const gm_ioaccel_tex_preflight_t *p) {
+    if (iosurface_id == 0u || !gm_ioaccel_tex_preflight_ok(p)) return false;
+    if (p->bytes_per_row > GM_IOACCEL_MAX_ROW_BYTES) return false;
+    if (p->alloc_size == 0ull || p->alloc_size > GM_IOACCEL_MAX_BO_BYTES) return false;
+    const uint64_t vram_pitch = (p->bytes_per_row + 255ull) & ~255ull;
+    if (vram_pitch == 0ull || vram_pitch > GM_IOACCEL_MAX_ROW_BYTES) return false;
+    if (vram_pitch > UINT64_MAX / (uint64_t)p->height) return false;
+    const uint64_t plane_bytes = vram_pitch * (uint64_t)p->height;
+    const uint64_t raw_bytes = (p->alloc_size > plane_bytes) ? p->alloc_size : plane_bytes;
+    if (raw_bytes > UINT64_MAX - 4095ull) return false;
+    const uint64_t aligned_bytes = (raw_bytes + 4095ull) & ~4095ull;
+    if (aligned_bytes == 0ull || aligned_bytes > GM_IOACCEL_MAX_BO_BYTES) return false;
+    return true;
+}
+
 static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
     switch (mtl_pixel_format) {
     case GM_PF_BGRA8Unorm:
@@ -416,6 +449,8 @@ static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
     case GM_PF_RGB10A2Unorm:    return 0x5231306Bu; /* 'R10k' */
     case GM_PF_R8Unorm:         return 0x4C303038u; /* 'L008' */
     case GM_PF_RG8Unorm:        return 0x32433038u; /* '2C08' */
+    case GM_PF_GBGR422:         return 0x79757673u; /* 'yuvs' */
+    case GM_PF_BGRG422:         return 0x32767579u; /* '2vuy' */
     default:                    return 0u;
     }
 }
@@ -458,6 +493,45 @@ bool gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixel_fo
     out->alloc_size = alloc_size;
     out->iosurface_pixel_format = gm_iosurface_fourcc_for_mtl_fmt(mtl_pixel_format);
     return true;
+}
+
+uint32_t gm_min_linear_texture_pitch_alignment(uint32_t mtl_pixel_format,
+                                               uint64_t linear_align,
+                                               bool must_match_exactly) {
+    (void)must_match_exactly;
+    const uint64_t base = (linear_align >= 256ull) ? linear_align : 256ull;
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    if (!f || f->bytes_per_block == 0u) return (uint32_t)base;
+    const uint64_t blk = (uint64_t)f->bytes_per_block;
+    const uint64_t rem = base % blk;
+    const uint64_t aligned = (rem == 0ull) ? base : (base + (blk - rem));
+    return (aligned > (uint64_t)UINT32_MAX) ? 256u : (uint32_t)aligned;
+}
+
+uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_element) {
+    switch (fourcc) {
+    case 0x42475241u: /* 'BGRA' */ return GM_PF_BGRA8Unorm;
+    case 0x52474241u: /* 'RGBA' */ return GM_PF_RGBA8Unorm;
+    case 0x52476841u: /* 'RGhA' */ return GM_PF_RGBA16Float;
+    case 0x6C313072u: /* 'l10r' */ return GM_PF_BGR10A2Unorm;
+    case 0x77333072u: /* 'w30r' */ return GM_PF_BGR10A2Unorm;
+    case 0x41423330u: /* 'AB30' */ return GM_PF_RGB10A2Unorm;
+    case 0x5231306Bu: /* 'R10k' */ return GM_PF_RGB10A2Unorm;
+    case 0x4C303038u: /* 'L008' */ return GM_PF_R8Unorm;
+    case 0x32433038u: /* '2C08' */ return GM_PF_RG8Unorm;
+    case 0x79757673u: /* 'yuvs' */
+    case 0x59555932u: /* 'YUY2' */ return GM_PF_GBGR422;
+    case 0x32767579u: /* '2vuy' */
+    case 0x55595659u: /* 'UYVY' */ return GM_PF_BGRG422;
+    case 0u:
+        if (bytes_per_element == 8u) return GM_PF_RGBA16Float;
+        if (bytes_per_element == 4u) return GM_PF_BGRA8Unorm;
+        if (bytes_per_element == 2u) return GM_PF_RG8Unorm;
+        if (bytes_per_element == 1u) return GM_PF_R8Unorm;
+        return GM_PF_INVALID;
+    default:
+        return GM_PF_INVALID;
+    }
 }
 
 bool gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
@@ -582,4 +656,263 @@ bool gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optimal,
     if (is_read && read_max_kb > 0ull && transfer_bytes > read_max_kb * 1024ull)
         return false;
     return true;
+}
+
+gm_buf_tex_write_action_t gm_tex_parent_buf_write_action(bool has_parent_buf,
+                                                         bool is_buf_linear,
+                                                         bool is_texel,
+                                                         bool host_read_only) {
+    if (!has_parent_buf || host_read_only) return GM_BUF_TEX_WRITE_NONE;
+    if (is_buf_linear || is_texel) return GM_BUF_TEX_WRITE_DIRECT_BUF;
+    return GM_BUF_TEX_WRITE_STAGE_IMG;
+}
+
+bool gm_tex_parent_buf_should_touch_managed(bool has_parent_buf) {
+    return has_parent_buf;
+}
+
+static inline uint32_t gm_blit_mip_dim(uint32_t base, uint32_t level) {
+    if (base == 0u) return 0u;
+    if (level >= 32u) return 1u;
+    const uint32_t d = base >> level;
+    return d ? d : 1u;
+}
+
+static inline bool gm_blit_dims_copy_match(uint32_t sw, uint32_t sh, uint32_t sd, uint8_t sbd,
+                                           uint32_t dw, uint32_t dh, uint32_t dd, uint8_t dbd) {
+    if (sw == 0u || sh == 0u || sd == 0u || dw == 0u || dh == 0u || dd == 0u ||
+        sbd == 0u || dbd == 0u) {
+        return false;
+    }
+    if (sbd == dbd) {
+        return sw == dw && sh == dh && sd == dd;
+    }
+    if (sbd > 1u && dbd == 1u) {
+        const uint64_t bx = ((uint64_t)sw + (uint64_t)sbd - 1ull) / (uint64_t)sbd;
+        const uint64_t by = ((uint64_t)sh + (uint64_t)sbd - 1ull) / (uint64_t)sbd;
+        return bx == (uint64_t)dw && by == (uint64_t)dh && sd == dd;
+    }
+    if (sbd == 1u && dbd > 1u) {
+        const uint64_t bx = ((uint64_t)dw + (uint64_t)dbd - 1ull) / (uint64_t)dbd;
+        const uint64_t by = ((uint64_t)dh + (uint64_t)dbd - 1ull) / (uint64_t)dbd;
+        return (uint64_t)sw == bx && (uint64_t)sh == by && sd == dd;
+    }
+    return false;
+}
+
+bool gm_blit_copy_image_compatible(const gm_blit_copy_image_params_t *p) {
+    if (!p || !p->src_has_image || !p->dst_has_image || p->src_is_texel || p->dst_is_texel) {
+        return false;
+    }
+    if (p->src_vk_fmt == VK_FORMAT_UNDEFINED || p->dst_vk_fmt == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    if (p->src_bytes_per_block == 0u || p->dst_bytes_per_block == 0u ||
+        p->src_block_dim == 0u || p->dst_block_dim == 0u) {
+        return false;
+    }
+    const uint32_t src_samples = p->src_samples ? p->src_samples : 1u;
+    const uint32_t dst_samples = p->dst_samples ? p->dst_samples : 1u;
+    if (src_samples != dst_samples) return false;
+
+    /* Vulkan requires identical copy aspect masks valid for both images. */
+    if (p->src_copy_aspect == 0u || p->dst_copy_aspect == 0u ||
+        p->src_copy_aspect != p->dst_copy_aspect) {
+        return false;
+    }
+    if ((p->src_copy_aspect & p->src_valid_aspects) != p->src_copy_aspect ||
+        (p->dst_copy_aspect & p->dst_valid_aspects) != p->dst_copy_aspect) {
+        return false;
+    }
+
+    const VkImageAspectFlags ds_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const bool src_is_ds = (p->src_valid_aspects & ds_mask) != 0u;
+    const bool dst_is_ds = (p->dst_valid_aspects & ds_mask) != 0u;
+    if (src_is_ds != dst_is_ds) return false;
+    if (src_is_ds) {
+        /* Vulkan requires matching VkFormat for depth/stencil vkCmdCopyImage. */
+        if (p->src_vk_fmt != p->dst_vk_fmt) return false;
+    } else if (p->src_bytes_per_block != p->dst_bytes_per_block) {
+        return false;
+    }
+
+    if (p->src_width == 0u || p->src_height == 0u || p->src_depth == 0u ||
+        p->dst_width == 0u || p->dst_height == 0u || p->dst_depth == 0u ||
+        p->src_mips == 0u || p->src_layers == 0u ||
+        p->dst_mips == 0u || p->dst_layers == 0u) {
+        return false;
+    }
+
+    const uint32_t s_root_mips   = p->src_root_mips   ? p->src_root_mips   : p->src_mips;
+    const uint32_t s_root_layers = p->src_root_layers ? p->src_root_layers : p->src_layers;
+    const uint32_t d_root_mips   = p->dst_root_mips   ? p->dst_root_mips   : p->dst_mips;
+    const uint32_t d_root_layers = p->dst_root_layers ? p->dst_root_layers : p->dst_layers;
+
+    if (p->src_level >= (uint64_t)p->src_mips || p->dst_level >= (uint64_t)p->dst_mips) return false;
+    if (p->src_slice >= (uint64_t)p->src_layers || p->dst_slice >= (uint64_t)p->dst_layers) return false;
+
+    if (p->src_level > (uint64_t)UINT32_MAX - (uint64_t)p->src_parent_level ||
+        p->dst_level > (uint64_t)UINT32_MAX - (uint64_t)p->dst_parent_level ||
+        p->src_slice > (uint64_t)UINT32_MAX - (uint64_t)p->src_parent_slice ||
+        p->dst_slice > (uint64_t)UINT32_MAX - (uint64_t)p->dst_parent_slice) {
+        return false;
+    }
+    if (p->src_level + (uint64_t)p->src_parent_level >= (uint64_t)s_root_mips ||
+        p->dst_level + (uint64_t)p->dst_parent_level >= (uint64_t)d_root_mips ||
+        p->src_slice + (uint64_t)p->src_parent_slice >= (uint64_t)s_root_layers ||
+        p->dst_slice + (uint64_t)p->dst_parent_slice >= (uint64_t)d_root_layers) {
+        return false;
+    }
+
+    if (p->ext_w == 0ull || p->ext_h == 0ull || p->ext_d == 0ull ||
+        p->ext_w > (uint64_t)UINT32_MAX || p->ext_h > (uint64_t)UINT32_MAX ||
+        p->ext_d > (uint64_t)UINT32_MAX) {
+        return false;
+    }
+    if (p->src_ox > (uint64_t)INT32_MAX || p->src_oy > (uint64_t)INT32_MAX ||
+        p->src_oz > (uint64_t)INT32_MAX || p->dst_ox > (uint64_t)INT32_MAX ||
+        p->dst_oy > (uint64_t)INT32_MAX || p->dst_oz > (uint64_t)INT32_MAX) {
+        return false;
+    }
+
+    const uint32_t s_mip_w = gm_blit_mip_dim(p->src_width,  (uint32_t)p->src_level);
+    const uint32_t s_mip_h = gm_blit_mip_dim(p->src_height, (uint32_t)p->src_level);
+    const uint32_t s_mip_d = gm_blit_mip_dim(p->src_depth,  (uint32_t)p->src_level);
+    const uint32_t d_mip_w = gm_blit_mip_dim(p->dst_width,  (uint32_t)p->dst_level);
+    const uint32_t d_mip_h = gm_blit_mip_dim(p->dst_height, (uint32_t)p->dst_level);
+    const uint32_t d_mip_d = gm_blit_mip_dim(p->dst_depth,  (uint32_t)p->dst_level);
+
+    if (p->src_ox > (uint64_t)s_mip_w || p->ext_w > (uint64_t)s_mip_w - p->src_ox ||
+        p->src_oy > (uint64_t)s_mip_h || p->ext_h > (uint64_t)s_mip_h - p->src_oy ||
+        p->src_oz > (uint64_t)s_mip_d || p->ext_d > (uint64_t)s_mip_d - p->src_oz) {
+        return false;
+    }
+
+    if (p->src_block_dim > 1u &&
+        ((p->src_ox % (uint64_t)p->src_block_dim) != 0ull ||
+         (p->src_oy % (uint64_t)p->src_block_dim) != 0ull)) {
+        return false;
+    }
+    if (p->dst_block_dim > 1u &&
+        ((p->dst_ox % (uint64_t)p->dst_block_dim) != 0ull ||
+         (p->dst_oy % (uint64_t)p->dst_block_dim) != 0ull)) {
+        return false;
+    }
+
+    uint64_t dst_ext_w = p->ext_w;
+    uint64_t dst_ext_h = p->ext_h;
+    if (p->src_block_dim != p->dst_block_dim) {
+        if (p->src_block_dim > 1u && p->dst_block_dim == 1u) {
+            dst_ext_w = (p->ext_w + (uint64_t)p->src_block_dim - 1ull) / (uint64_t)p->src_block_dim;
+            dst_ext_h = (p->ext_h + (uint64_t)p->src_block_dim - 1ull) / (uint64_t)p->src_block_dim;
+        } else if (p->src_block_dim == 1u && p->dst_block_dim > 1u) {
+            if (p->ext_w > UINT64_MAX / (uint64_t)p->dst_block_dim ||
+                p->ext_h > UINT64_MAX / (uint64_t)p->dst_block_dim) {
+                return false;
+            }
+            dst_ext_w = p->ext_w * (uint64_t)p->dst_block_dim;
+            dst_ext_h = p->ext_h * (uint64_t)p->dst_block_dim;
+            const uint64_t d_round_w =
+                ((uint64_t)d_mip_w + (uint64_t)p->dst_block_dim - 1ull) /
+                (uint64_t)p->dst_block_dim * (uint64_t)p->dst_block_dim;
+            const uint64_t d_round_h =
+                ((uint64_t)d_mip_h + (uint64_t)p->dst_block_dim - 1ull) /
+                (uint64_t)p->dst_block_dim * (uint64_t)p->dst_block_dim;
+            if (p->dst_ox > d_round_w || dst_ext_w > d_round_w - p->dst_ox ||
+                p->dst_oy > d_round_h || dst_ext_h > d_round_h - p->dst_oy ||
+                p->dst_oz > (uint64_t)d_mip_d || p->ext_d > (uint64_t)d_mip_d - p->dst_oz) {
+                return false;
+            }
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    if (p->dst_ox > (uint64_t)d_mip_w || dst_ext_w > (uint64_t)d_mip_w - p->dst_ox ||
+        p->dst_oy > (uint64_t)d_mip_h || dst_ext_h > (uint64_t)d_mip_h - p->dst_oy ||
+        p->dst_oz > (uint64_t)d_mip_d || p->ext_d > (uint64_t)d_mip_d - p->dst_oz) {
+        return false;
+    }
+    return true;
+}
+
+bool gm_blit_subresource_range_ok(uint64_t src_slice, uint64_t src_level,
+                                  uint64_t dst_slice, uint64_t dst_level,
+                                  uint64_t slice_count, uint64_t level_count,
+                                  uint32_t src_layers, uint32_t src_mips,
+                                  uint32_t dst_layers, uint32_t dst_mips) {
+    if (slice_count == 0ull || level_count == 0ull) return false;
+    if (src_layers == 0u || src_mips == 0u || dst_layers == 0u || dst_mips == 0u) return false;
+    if (src_slice >= (uint64_t)src_layers || slice_count > (uint64_t)src_layers - src_slice) return false;
+    if (dst_slice >= (uint64_t)dst_layers || slice_count > (uint64_t)dst_layers - dst_slice) return false;
+    if (src_level >= (uint64_t)src_mips || level_count > (uint64_t)src_mips - src_level) return false;
+    if (dst_level >= (uint64_t)dst_mips || level_count > (uint64_t)dst_mips - dst_level) return false;
+    return true;
+}
+
+bool gm_blit_whole_copy_plan(uint32_t src_w, uint32_t src_h, uint32_t src_d,
+                             uint32_t src_mips, uint32_t src_layers, uint8_t src_block_dim,
+                             uint32_t dst_w, uint32_t dst_h, uint32_t dst_d,
+                             uint32_t dst_mips, uint32_t dst_layers, uint8_t dst_block_dim,
+                             gm_blit_whole_copy_plan_t *out) {
+    if (!out || src_w == 0u || src_h == 0u || src_d == 0u ||
+        dst_w == 0u || dst_h == 0u || dst_d == 0u ||
+        src_mips == 0u || src_layers == 0u || dst_mips == 0u || dst_layers == 0u ||
+        src_block_dim == 0u || dst_block_dim == 0u) {
+        return false;
+    }
+
+    uint32_t s_base = 0u;
+    uint32_t d_base = 0u;
+    bool aligned = gm_blit_dims_copy_match(src_w, src_h, src_d, src_block_dim,
+                                           dst_w, dst_h, dst_d, dst_block_dim);
+    if (!aligned) {
+        for (uint32_t d = 1u; d < dst_mips; ++d) {
+            if (gm_blit_dims_copy_match(src_w, src_h, src_d, src_block_dim,
+                                        gm_blit_mip_dim(dst_w, d),
+                                        gm_blit_mip_dim(dst_h, d),
+                                        gm_blit_mip_dim(dst_d, d), dst_block_dim)) {
+                d_base = d;
+                aligned = true;
+                break;
+            }
+        }
+    }
+    if (!aligned) {
+        for (uint32_t s = 1u; s < src_mips; ++s) {
+            if (gm_blit_dims_copy_match(gm_blit_mip_dim(src_w, s),
+                                        gm_blit_mip_dim(src_h, s),
+                                        gm_blit_mip_dim(src_d, s), src_block_dim,
+                                        dst_w, dst_h, dst_d, dst_block_dim)) {
+                s_base = s;
+                aligned = true;
+                break;
+            }
+        }
+    }
+    if (!aligned) return false;
+
+    const uint32_t s_rem = src_mips - s_base;
+    const uint32_t d_rem = dst_mips - d_base;
+    const uint32_t max_levels = s_rem < d_rem ? s_rem : d_rem;
+    uint32_t matched_levels = 0u;
+    for (uint32_t lv = 0u; lv < max_levels; ++lv) {
+        if (!gm_blit_dims_copy_match(gm_blit_mip_dim(src_w, s_base + lv),
+                                     gm_blit_mip_dim(src_h, s_base + lv),
+                                     gm_blit_mip_dim(src_d, s_base + lv), src_block_dim,
+                                     gm_blit_mip_dim(dst_w, d_base + lv),
+                                     gm_blit_mip_dim(dst_h, d_base + lv),
+                                     gm_blit_mip_dim(dst_d, d_base + lv), dst_block_dim)) {
+            break;
+        }
+        matched_levels++;
+    }
+    if (matched_levels == 0u) return false;
+
+    out->src_base_level = s_base;
+    out->dst_base_level = d_base;
+    out->level_count    = matched_levels;
+    out->slice_count    = src_layers < dst_layers ? src_layers : dst_layers;
+    return out->slice_count > 0u;
 }

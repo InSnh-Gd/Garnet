@@ -1,5 +1,5 @@
 /*
- * gm_dynamic_render.h - Pure C11 VK_KHR_dynamic_rendering, VK_KHR_unified_image_layouts,
+ * gm_dynamic_render.h - VK_KHR_dynamic_rendering, VK_KHR_unified_image_layouts,
  * VK_KHR_dynamic_rendering_local_read, and MTLStorageModeMemoryless planning helpers.
  *
  * SPDX-License-Identifier: MIT
@@ -215,6 +215,127 @@ bool gm_dr_cmd_apply_local_read(const gm_vk_device_t *vkd,
 bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
                         const gm_memoryless_req_t *req,
                         gm_memoryless_plan_t *out);
+
+/* Full-surface MSAA resolve overwrite predicate: only MS_RESOLVE / STORE_AND_MS_RESOLVE
+ * at mip 0 slice 0 covering the full resolve texture may skip SDMA pageon. */
+static inline bool gm_dr_is_full_resolve_overwrite(gm_mtl_store_action_t store_action,
+                                                   uint32_t resolve_level,
+                                                   uint32_t resolve_slice,
+                                                   uint32_t rt_w,
+                                                   uint32_t rt_h,
+                                                   uint32_t resolve_w,
+                                                   uint32_t resolve_h) {
+    if (store_action != GM_MTL_STORE_MS_RESOLVE &&
+        store_action != GM_MTL_STORE_STORE_AND_MS_RESOLVE) {
+        return false;
+    }
+    return resolve_level == 0u && resolve_slice == 0u &&
+           rt_w >= (resolve_w ? resolve_w : 1u) &&
+           rt_h >= (resolve_h ? resolve_h : 1u);
+}
+
+/* Late-resolve execution mode selected when set{Color,Depth,Stencil}ResolveTexture:
+ * is invoked after vkCmdBeginRendering / vkCmdBeginRenderPass has already started
+ * (_passStartedOnce == true), e.g. AppleMetalOpenGLRenderer merged MSAA resolve. */
+typedef enum {
+    GM_LATE_RESOLVE_NONE = 0,
+    GM_LATE_RESOLVE_COLOR_DIRECT,       /* MSAA -> 1x color resolve without Y-flip */
+    GM_LATE_RESOLVE_COLOR_YINV,         /* MSAA -> tmp1x resolve -> Y-flip/swizzle blit to dst */
+    GM_LATE_RESOLVE_BLIT_DIRECT,        /* 1x -> 1x blit without Y-flip */
+    GM_LATE_RESOLVE_BLIT_YINV,          /* 1x -> 1x Y-flip blit to dst */
+    GM_LATE_RESOLVE_DS_DIRECT,          /* MSAA -> 1x depth/stencil resolve without Y-flip */
+    GM_LATE_RESOLVE_DS_YINV,            /* MSAA -> tmp1x depth/stencil resolve -> Y-flip/swizzle blit */
+} gm_late_resolve_kind_t;
+
+/* Explicit non-resolve store actions cancel a previously armed late resolve;
+ * UNKNOWN keeps it armed until endEncoding, and MS_RESOLVE / STORE_AND_MS_RESOLVE confirm it. */
+static inline bool gm_dr_store_action_cancels_late_resolve(gm_mtl_store_action_t store_action) {
+    return store_action == GM_MTL_STORE_STORE ||
+           store_action == GM_MTL_STORE_DONT_CARE ||
+           store_action == GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH;
+}
+
+static inline gm_late_resolve_kind_t gm_dr_plan_late_resolve(bool has_src,
+                                                             bool has_dst,
+                                                             bool src_memoryless,
+                                                             bool is_depth_stencil,
+                                                             uint32_t src_samples,
+                                                             bool y_invert,
+                                                             bool formats_match,
+                                                             gm_mtl_store_action_t store_action) {
+    if (!has_src || !has_dst || src_memoryless) return GM_LATE_RESOLVE_NONE;
+    if (gm_dr_store_action_cancels_late_resolve(store_action)) return GM_LATE_RESOLVE_NONE;
+    if (src_samples > 1u) {
+        const bool need_tmp_blit = y_invert || !formats_match;
+        if (is_depth_stencil) {
+            return need_tmp_blit ? GM_LATE_RESOLVE_DS_YINV : GM_LATE_RESOLVE_DS_DIRECT;
+        }
+        return need_tmp_blit ? GM_LATE_RESOLVE_COLOR_YINV : GM_LATE_RESOLVE_COLOR_DIRECT;
+    }
+    return y_invert ? GM_LATE_RESOLVE_BLIT_YINV : GM_LATE_RESOLVE_BLIT_DIRECT;
+}
+
+static inline VkResolveModeFlagBits gm_dr_late_color_resolve_mode(bool is_integer_fmt) {
+    return is_integer_fmt ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_AVERAGE_BIT;
+}
+
+/* Mid-encoder programmable-blending ([[color(0)]] fetch) transition plan.
+ * Any active dynamic rendering pass MUST end via vkCmdEndRendering (+ attachment
+ * flush) BEFORE clearing use_dynamic_rendering to switch into legacy VkRenderPass. */
+typedef struct {
+    bool changed;
+    bool end_active_pass;
+    bool end_via_dynamic_rendering;
+    bool next_fetch;
+    bool next_use_dynamic_rendering;
+} gm_dr_fetch_switch_t;
+
+static inline gm_dr_fetch_switch_t gm_dr_plan_fetch_switch(bool in_pass,
+                                                           bool use_dynamic_rendering,
+                                                           bool cur_fetch,
+                                                           bool next_fetch) {
+    gm_dr_fetch_switch_t plan;
+    plan.changed = (cur_fetch != next_fetch);
+    plan.end_active_pass = plan.changed && in_pass;
+    plan.end_via_dynamic_rendering = plan.end_active_pass && use_dynamic_rendering;
+    plan.next_fetch = next_fetch;
+    plan.next_use_dynamic_rendering = (plan.changed && next_fetch) ? false : use_dynamic_rendering;
+    return plan;
+}
+
+static inline VkImageLayout gm_dr_fetch_color_layout(bool fetch,
+                                                     bool unified_layouts,
+                                                     bool force_general_att) {
+    return (fetch || unified_layouts || force_general_att)
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+typedef enum {
+    GM_LEGACY_PASS_ACTION_ABORT = 0,
+    GM_LEGACY_PASS_ACTION_BEGIN_INITIAL,
+    GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION,
+} gm_legacy_pass_action_t;
+
+/* Choose how rdna4EnsurePass enters a legacy VkRenderPass when dynamic rendering is off.
+ * After a mid-encoder dynamic-rendering -> programmable-blending transition, pass_started_once
+ * is true while the initial _rp/_fb were never built, so callers MUST build and begin the
+ * LOAD_OP_LOAD continuation pass instead of aborting on null _rp/_fb. */
+static inline gm_legacy_pass_action_t gm_dr_plan_legacy_pass_begin(bool pass_started_once,
+                                                                   uint32_t att_count,
+                                                                   bool has_pass_buf,
+                                                                   bool has_initial_rp,
+                                                                   bool has_initial_fb) {
+    if (att_count == 0u || !has_pass_buf) return GM_LEGACY_PASS_ACTION_ABORT;
+    if (pass_started_once) return GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION;
+    if (!has_initial_rp || !has_initial_fb) return GM_LEGACY_PASS_ACTION_ABORT;
+    return GM_LEGACY_PASS_ACTION_BEGIN_INITIAL;
+}
+
+/* Refuse draw submission whenever no Vulkan render pass or dynamic rendering pass is active. */
+static inline bool gm_dr_can_emit_draw(bool in_pass) {
+    return in_pass;
+}
 
 #ifdef __cplusplus
 }

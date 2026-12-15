@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet contributors
 //
-// dcn41_gamma_pure.h: Pure C11 fixed-point DCN 4.1 hardware gamma (MPCC_OGAM)
+// dcn41_gamma_pure.h: fixed-point DCN 4.1 hardware gamma (MPCC_OGAM)
 // and post-CSC color matrix (CM_POST_CSC) encoder and per-pipe state machine.
 //
 // Strictly for macOS ColorSync ICC / Night Shift / IOFramebuffer::setGammaTable
@@ -139,6 +139,26 @@ extern "C" {
 #define DCN41_E6M10_ZERO                        0x0000u
 #define DCN41_E6M10_ONE                         0x7c00u   /* 2^0  = 31<<10     */
 
+/* ---- CM{0..3}_CM_CONTROL & CM_HDR_MULT_COEF (BASE_IDX = 2, stride 0x016b) ---- */
+#define DCN41_CM0_CONTROL_OFF                   0x0d67u
+#define DCN41_CM0_HDR_MULT_COEF_OFF             0x0dc1u
+#define DCN41_CM_CONTROL_BYPASS_BIT             0x00000001u
+#define DCN41_CM_HDR_MULT_MASK                  0x0007ffffu
+#define DCN41_CM_HDR_MULT_ONE                   0x0001f000u  /* 1.0 in S1.6.12 FP19 */
+#define DCN41_CM_HDR_MULT_203NITS               0x000194cau  /* 203/10000 in S1.6.12 FP19 */
+
+/* ---- ST.2084 PQ OETF non-uniform log2 PWL constants ([2^-24, 2^0]) ---- */
+#define DCN41_GAMMA_PQ_ACTIVE_REGIONS           24u
+#define DCN41_GAMMA_PQ_KNOT_COUNT               225u
+#define DCN41_E6M12_EXP_M24                     0x07000u     /* 2^-24 = (31-24)<<12 */
+#define DCN41_PQ_START_SLOPE_E6M12              0x2f345u     /* PQ(2^-24) * 2^24 */
+
+typedef enum dcn41_hdr_gamut {
+    DCN41_HDR_GAMUT_P3_TO_BT2020 = 0,
+    DCN41_HDR_GAMUT_BT709_TO_BT2020 = 1,
+    DCN41_HDR_GAMUT_IDENTITY_BT2020 = 2
+} dcn41_hdr_gamut_t;
+
 /* ---- CM{0..3}_CM_POST_CSC (BASE_IDX = 2, base 0x0d68, stride 0x016b) ---- */
 #define DCN41_CM0_POST_CSC_BASE_OFF             0x0d68u
 #define DCN41_CM_POST_CSC_STRIDE                0x016bu
@@ -260,6 +280,8 @@ static inline bool dcn41_csc_is_black(const dcn41_csc_encoded_t *csc) {
 /* Per-pipe gamma & post-CSC state including S3 snapshot and HDR10 lock guard. */
 typedef struct dcn41_gamma_pipe_state {
     bool hdr10_active;
+    bool hdr10_fp16_active;
+    dcn41_hdr_gamut_t hdr10_gamut;
     bool quiesced;
     bool ogam_valid;            /* last_pwl holds a non-black SDR LUT */
     bool csc_valid;             /* last_csc holds a non-black SDR matrix */
@@ -279,6 +301,14 @@ typedef struct dcn41_gamma_pipe_state {
 } dcn41_gamma_pipe_state_t;
 
 /* ---- Offset Helpers ---- */
+
+static inline uint32_t dcn41_cm_control_off(uint32_t pipe) {
+    return DCN41_CM0_CONTROL_OFF + pipe * DCN41_CM_POST_CSC_STRIDE;
+}
+
+static inline uint32_t dcn41_cm_hdr_mult_off(uint32_t pipe) {
+    return DCN41_CM0_HDR_MULT_COEF_OFF + pipe * DCN41_CM_POST_CSC_STRIDE;
+}
 
 static inline uint32_t dcn41_mpcc_mem_pwr_ctrl_off(uint32_t pipe) {
     return DCN41_MPCC0_MEM_PWR_CTRL_OFF + pipe * DCN41_MPCC_MEM_PWR_CTRL_STRIDE;
@@ -720,6 +750,143 @@ static inline dcn41_gamma_status_t dcn41_csc_encode_s3_13(const dcn41_csc_matrix
 
     out->is_identity = is_id;
     out->clamped = clamped;
+    return DCN41_GAMMA_OK;
+}
+
+/* ---- Pure-Integer Fixed HDR10 Gamut CSC & ST.2084 PQ OETF LUT ---- */
+
+/* Build fixed S3.13 3x4 color-space matrix mapping linear Display-P3 or Rec.709
+ * into linear Rec.2020 (all row sums == 8192 == 1.0 exact for neutral D65 white). */
+static inline dcn41_gamma_status_t dcn41_csc_build_hdr_gamut(dcn41_hdr_gamut_t gamut,
+                                                             dcn41_csc_encoded_t *out) {
+    if (out == NULL) {
+        return DCN41_GAMMA_ERR_NULL;
+    }
+    /* Exact ITU-R BT.2020 / SMPTE EG 432-1 (Display-P3 D65 -> Rec.2020 D65) S3.13 */
+    static const int16_t kP3ToBt2020[DCN41_GAMMA_CSC_COEFF_COUNT] = {
+        6175, 1627,  390, 0,
+         375, 7715,  102, 0,
+         -10,  144, 8058, 0
+    };
+    /* Exact ITU-R BT.2087 (Rec.709/sRGB D65 -> Rec.2020 D65) S3.13 */
+    static const int16_t kBt709ToBt2020[DCN41_GAMMA_CSC_COEFF_COUNT] = {
+        5140, 2697,  355, 0,
+         566, 7533,   93, 0,
+         134,  721, 7337, 0
+    };
+    static const int16_t kIdentity[DCN41_GAMMA_CSC_COEFF_COUNT] = {
+        8192,    0,    0, 0,
+           0, 8192,    0, 0,
+           0,    0, 8192, 0
+    };
+
+    const int16_t *src = kP3ToBt2020;
+    bool is_id = false;
+    if (gamut == DCN41_HDR_GAMUT_BT709_TO_BT2020) {
+        src = kBt709ToBt2020;
+    } else if (gamut == DCN41_HDR_GAMUT_IDENTITY_BT2020) {
+        src = kIdentity;
+        is_id = true;
+    }
+
+    for (uint32_t i = 0u; i < DCN41_GAMMA_CSC_COEFF_COUNT; ++i) {
+        out->coeff_s3_13[i] = src[i];
+    }
+    for (uint32_t k = 0u; k < DCN41_GAMMA_CSC_REG_COUNT; ++k) {
+        const uint32_t lo = (uint32_t)(uint16_t)out->coeff_s3_13[k * 2u];
+        const uint32_t hi = (uint32_t)(uint16_t)out->coeff_s3_13[k * 2u + 1u];
+        out->regs[k] = lo | (hi << 16);
+    }
+    out->is_identity = is_id;
+    out->clamped = false;
+    return DCN41_GAMMA_OK;
+}
+
+/* Build non-uniform 24-stop log2 ST.2084 PQ OETF PWL LUT ([2^-24 .. 2^0]) in E6M12.
+ * Pure precomputed integer table: zero runtime FP, < 0.06 10-bit LSB error from
+ * 0.005 nits to 10,000 nits. */
+static inline dcn41_gamma_status_t dcn41_gamma_build_pq_oetf_pwl(dcn41_gamma_pwl_t *out) {
+    if (out == NULL) {
+        return DCN41_GAMMA_ERR_NULL;
+    }
+    static const uint32_t kPqOetfE6m12[DCN41_GAMMA_PQ_KNOT_COUNT] = {
+        0x17345u, 0x175dfu, 0x1783eu, 0x17a6eu, 0x17c7au, 0x1801du, 0x181d0u, 0x18360u,
+        0x184d5u, 0x1877eu, 0x189e3u, 0x18c16u, 0x18e1fu, 0x190e9u, 0x19292u, 0x19416u,
+        0x1957cu, 0x19803u, 0x19a45u, 0x19c51u, 0x19e33u, 0x1a0cbu, 0x1a24bu, 0x1a3a6u,
+        0x1a4e4u, 0x1a71du, 0x1a912u, 0x1aad4u, 0x1ac6eu, 0x1af48u, 0x1b0e4u, 0x1b201u,
+        0x1b304u, 0x1b3f3u, 0x1b4cfu, 0x1b59du, 0x1b65eu, 0x1b714u, 0x1b7c1u, 0x1b865u,
+        0x1b901u, 0x1ba27u, 0x1bb35u, 0x1bc31u, 0x1bd1du, 0x1bdfbu, 0x1beccu, 0x1bf93u,
+        0x1c028u, 0x1c0d9u, 0x1c17cu, 0x1c213u, 0x1c2a0u, 0x1c324u, 0x1c3a0u, 0x1c416u,
+        0x1c486u, 0x1c557u, 0x1c617u, 0x1c6c8u, 0x1c76du, 0x1c807u, 0x1c898u, 0x1c922u,
+        0x1c9a4u, 0x1ca95u, 0x1cb72u, 0x1cc3eu, 0x1ccfbu, 0x1cdacu, 0x1ce52u, 0x1ceefu,
+        0x1cf83u, 0x1d04bu, 0x1d0c8u, 0x1d13bu, 0x1d1a5u, 0x1d208u, 0x1d265u, 0x1d2bdu,
+        0x1d310u, 0x1d3a9u, 0x1d434u, 0x1d4b3u, 0x1d529u, 0x1d596u, 0x1d5fdu, 0x1d65du,
+        0x1d6b8u, 0x1d75fu, 0x1d7f7u, 0x1d882u, 0x1d902u, 0x1d979u, 0x1d9e7u, 0x1da4fu,
+        0x1dab1u, 0x1db0eu, 0x1db66u, 0x1dbb9u, 0x1dc09u, 0x1dc55u, 0x1dc9du, 0x1dce3u,
+        0x1dd26u, 0x1dd67u, 0x1dda5u, 0x1dde1u, 0x1de1bu, 0x1de53u, 0x1de8au, 0x1debfu,
+        0x1def2u, 0x1df54u, 0x1dfb1u, 0x1e005u, 0x1e02fu, 0x1e057u, 0x1e07du, 0x1e0a2u,
+        0x1e0c5u, 0x1e0e7u, 0x1e108u, 0x1e127u, 0x1e146u, 0x1e163u, 0x1e180u, 0x1e19cu,
+        0x1e1b6u, 0x1e1eau, 0x1e21au, 0x1e248u, 0x1e274u, 0x1e29eu, 0x1e2c6u, 0x1e2ecu,
+        0x1e310u, 0x1e334u, 0x1e356u, 0x1e376u, 0x1e396u, 0x1e3b4u, 0x1e3d2u, 0x1e3eeu,
+        0x1e40au, 0x1e43fu, 0x1e471u, 0x1e4a0u, 0x1e4cdu, 0x1e4f8u, 0x1e521u, 0x1e548u,
+        0x1e56eu, 0x1e592u, 0x1e5b4u, 0x1e5d6u, 0x1e5f6u, 0x1e615u, 0x1e633u, 0x1e650u,
+        0x1e66cu, 0x1e6a2u, 0x1e6d5u, 0x1e705u, 0x1e733u, 0x1e75eu, 0x1e788u, 0x1e7afu,
+        0x1e7d5u, 0x1e7fau, 0x1e81du, 0x1e83fu, 0x1e85fu, 0x1e87eu, 0x1e89du, 0x1e8bau,
+        0x1e8d6u, 0x1e90du, 0x1e940u, 0x1e970u, 0x1e99eu, 0x1e9c9u, 0x1e9f3u, 0x1ea1bu,
+        0x1ea41u, 0x1ea65u, 0x1ea88u, 0x1eaaau, 0x1eacau, 0x1eae9u, 0x1eb08u, 0x1eb25u,
+        0x1eb41u, 0x1eb77u, 0x1ebaau, 0x1ebdau, 0x1ec07u, 0x1ec33u, 0x1ec5cu, 0x1ec83u,
+        0x1eca9u, 0x1eccdu, 0x1ecf0u, 0x1ed11u, 0x1ed31u, 0x1ed50u, 0x1ed6eu, 0x1ed8au,
+        0x1eda6u, 0x1eddbu, 0x1ee0du, 0x1ee3du, 0x1ee69u, 0x1ee94u, 0x1eebcu, 0x1eee3u,
+        0x1ef08u, 0x1ef2bu, 0x1ef4du, 0x1ef6eu, 0x1ef8du, 0x1efabu, 0x1efc9u, 0x1efe5u,
+        0x1f000u
+    };
+    static const uint16_t kPqOffsets[DCN41_GAMMA_PQ_ACTIVE_REGIONS] = {
+          0u,   4u,   8u,  12u,  16u,  20u,  24u,  28u,
+         32u,  40u,  48u,  56u,  64u,  72u,  80u,  88u,
+         96u, 112u, 128u, 144u, 160u, 176u, 192u, 208u
+    };
+    static const uint8_t kPqLog2Segs[DCN41_GAMMA_PQ_ACTIVE_REGIONS] = {
+        2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+        3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u,
+        4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u
+    };
+
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        out->start_sample16[c] = 0u;
+        out->start_cntl[c]     = DCN41_E6M12_EXP_M24;
+        out->start_base[c]     = DCN41_E6M12_ZERO;
+        out->start_slope[c]    = DCN41_PQ_START_SLOPE_E6M12;
+        out->end_cntl1[c]      = DCN41_E6M12_ONE;
+        out->end_cntl2[c]      = (uint32_t)DCN41_E6M10_ONE |
+                                 ((uint32_t)DCN41_E6M10_ZERO << DCN41_MPCC_OGAM_END_SLOPE_SHIFT);
+        for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+            const uint32_t code = (k < DCN41_GAMMA_PQ_KNOT_COUNT)
+                                      ? kPqOetfE6m12[k]
+                                      : DCN41_E6M12_ONE;
+            out->lut_data[c][k] = code;
+            out->base16[c][k]   = (k == DCN41_GAMMA_PWL_ENTRIES - 1u) ? 65535u : 0u;
+            out->base12[c][k]   = (k == DCN41_GAMMA_PWL_ENTRIES - 1u) ? 4095u : 0u;
+            out->delta16[c][k]  = 0;
+        }
+    }
+    for (uint32_t pair = 0u; pair < DCN41_GAMMA_REGION_REG_COUNT; ++pair) {
+        const uint32_t r0 = pair * 2u;
+        const uint32_t r1 = r0 + 1u;
+        const uint32_t off0 = (r0 < DCN41_GAMMA_PQ_ACTIVE_REGIONS) ? (uint32_t)kPqOffsets[r0] : 224u;
+        const uint32_t seg0 = (r0 < DCN41_GAMMA_PQ_ACTIVE_REGIONS) ? (uint32_t)kPqLog2Segs[r0] : 0u;
+        const uint32_t off1 = (r1 < DCN41_GAMMA_PQ_ACTIVE_REGIONS) ? (uint32_t)kPqOffsets[r1] : 224u;
+        const uint32_t seg1 = (r1 < DCN41_GAMMA_PQ_ACTIVE_REGIONS) ? (uint32_t)kPqLog2Segs[r1] : 0u;
+        out->region_regs[pair] =
+            ((off0 & 0x1ffu) << DCN41_MPCC_OGAM_REG_EVEN_OFF_SHIFT) |
+            ((seg0 & 0x7u)   << DCN41_MPCC_OGAM_REG_EVEN_SEG_SHIFT) |
+            ((off1 & 0x1ffu) << DCN41_MPCC_OGAM_REG_ODD_OFF_SHIFT)  |
+            ((seg1 & 0x7u)   << DCN41_MPCC_OGAM_REG_ODD_SEG_SHIFT);
+    }
+    out->is_identity        = false;
+    out->channels_identical = true;
+    out->src_channels       = 1u;
+    out->src_count          = DCN41_GAMMA_PQ_KNOT_COUNT;
+    out->src_width          = 16u;
     return DCN41_GAMMA_OK;
 }
 

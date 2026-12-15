@@ -10,7 +10,7 @@ constexpr uint32_t kMaxStreams = 4;
 constexpr uint32_t kMaxClocks = 20;
 constexpr uint32_t kMaxWatermarks = 4;
 
-enum class Link : uint8_t { HdmiTmds, DpHbr, DpHbr2, DpHbr3, DpUhbr10, DpUhbr13_5, DpUhbr20, DpRbr };
+enum class Link : uint8_t { HdmiTmds, DpHbr, DpHbr2, DpHbr3, DpUhbr10, DpUhbr13_5, DpUhbr20, DpRbr, HdmiFrl };
 
 struct ClockTable {
 	uint32_t count;
@@ -39,6 +39,9 @@ struct Stream {
 	Link link;
 	uint8_t bpc, lanes, dscSlices;
 	uint16_t dscBppX16, cursorWidth;
+	uint8_t srcBytesPerPixel = 0u; // 0 or 4 = 32-bit (ARGB8888/ARGB2101010); 8 = 64-bit FP16 (ABGR16161616F)
+	uint8_t swizzleMode      = 0u; // 0 = SW_LINEAR (dml2_sw_linear); 3 = SW_64KB_2D (dml2_sw_64kb_2d)
+	bool    dccEnable        = false; // true = GFX12 Inline DCC (requires swizzleMode == 3)
 };
 
 struct Input {
@@ -83,6 +86,20 @@ struct PipeHubpRegs {
 	uint32_t minTtuVblank, qosLevelFlip;
 };
 
+constexpr uint32_t kMcacheIdUnassigned     = 0xFu;
+constexpr uint32_t kMcacheSplitUndefined   = 0xFFFFu;
+
+struct PipeMcacheRegs {
+	bool     valid;
+	bool     dccEnabled;
+	uint8_t  mcacheIdFirst;
+	uint8_t  mcacheIdSecond;
+	uint16_t splitLocation;
+	uint8_t  mallMcacheIdFirst;
+	uint8_t  mallMcacheIdSecond;
+	uint16_t mallSplitLocation;
+};
+
 struct StreamResult {
 	uint32_t dppCount, odmCount, pstateMethod;
 	uint32_t detSegments[kMaxStreams], phantomDetSegments[kMaxStreams];
@@ -96,6 +113,7 @@ struct StreamResult {
 	rdna4det::HubpTtuTiming lumaTtu[kMaxStreams];
 	PipeHubpRegs mainHubpRegs[kMaxStreams];
 	PipeHubpRegs phantomHubpRegs[kMaxStreams];
+	PipeMcacheRegs mcache[kMaxStreams];
 	GlobalSync globalSync, phantomGlobalSync;
 };
 

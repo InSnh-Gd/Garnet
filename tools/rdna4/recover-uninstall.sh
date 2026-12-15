@@ -91,7 +91,7 @@ driver_attached() {
     # only an attached GarnetDriver or GarnetAccelerator IORegistry instance means live GPU state.
     local loaded ioreg_out
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
-    printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.(driver|accel)([[:space:]]|$)' || return 1
+    grep -Eq '(^|[[:space:]])org\.garnet\.(driver|accel)([[:space:]]|$)' <<< "$loaded" || return 1
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 1 2>/dev/null || true)
     if [ -n "$ioreg_out" ]; then
         return 0
@@ -137,15 +137,15 @@ windowserver_responsive() {
 healthy_accelerated_desktop() {
     local loaded ioreg_out pci_out accel_out auto_disarm_cause boot_armed=0
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
-    printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' || return 1
-    printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' || return 1
+    grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' <<< "$loaded" || return 1
+    grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' <<< "$loaded" || return 1
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
     [ -n "$ioreg_out" ] || return 1
-    if printf '%s\n' "$ioreg_out" | grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")'; then
+    if grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")' <<< "$ioreg_out"; then
         return 1
     fi
-    if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,AutoDisarmCause"[[:space:]]*='; then
-        auto_disarm_cause=$(printf '%s\n' "$ioreg_out" | awk '
+    if grep -Eq '"Garnet,AutoDisarmCause"[[:space:]]*=' <<< "$ioreg_out"; then
+        auto_disarm_cause=$(awk '
             /"Garnet,AutoDisarmCause"[[:space:]]*=/ {
                 line = $0
                 sub(/^.*"Garnet,AutoDisarmCause"[[:space:]]*=[[:space:]]*/, "", line)
@@ -157,30 +157,30 @@ healthy_accelerated_desktop() {
                 print line
                 exit
             }
-        ')
+        ' <<< "$ioreg_out")
         [ "$auto_disarm_cause" = "none" ] || return 1
     fi
-    if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"ARMED"'; then
+    if grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"ARMED"' <<< "$ioreg_out"; then
         boot_armed=1
         windowserver_responsive || return 1
-    elif ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"READY_HEADLESS"'; then
+    elif ! grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"READY_HEADLESS"' <<< "$ioreg_out"; then
         return 1
     fi
     pci_out=$("$IOREG_BIN" -rc IOPCIDevice -d 2 2>/dev/null || true)
-    printf '%s\n' "$pci_out" | awk '
+    awk '
         /^\+-o .*<class IOPCIDevice[,>]/ { in_pci = 1; next }
         /^\+-o / { in_pci = 0; next }
         in_pci && /^  (\| )?\+-o .*<class GarnetAccelerator[,>]/ { ok = 1 }
         END { exit !ok }
-    ' || return 1
+    ' <<< "$pci_out" || return 1
     accel_out=$("$IOREG_BIN" -rc GarnetAccelerator -d 3 2>/dev/null || true)
     [ -n "$accel_out" ] || return 1
-    printf '%s\n' "$accel_out" | grep -Eq '"Garnet,Ready"[[:space:]]*=[[:space:]]*1([^0-9]|$)' || return 1
+    grep -Eq '"Garnet,Ready"[[:space:]]*=[[:space:]]*1([^0-9]|$)' <<< "$accel_out" || return 1
     if [ "$boot_armed" -eq 1 ]; then
-        printf '%s\n' "$accel_out" | grep -Eq '"Garnet,DisplayActive"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
-        printf '%s\n' "$accel_out" | grep -Eq '"IOAccelDisplayPipeCapabilities"' || return 1
-        printf '%s\n' "$accel_out" | grep -Eq '"DisplayPipeSupported"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
-        printf '%s\n' "$accel_out" | grep -Eq '<class (IOAccelGarnetSubmitter|IOAccelGarnetNativeClient)[,>]' || return 1
+        grep -Eq '"Garnet,DisplayActive"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' <<< "$accel_out" || return 1
+        grep -Eq '"IOAccelDisplayPipeCapabilities"' <<< "$accel_out" || return 1
+        grep -Eq '"DisplayPipeSupported"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' <<< "$accel_out" || return 1
+        grep -Eq '<class (IOAccelGarnetSubmitter|IOAccelGarnetNativeClient)[,>]' <<< "$accel_out" || return 1
     fi
     return 0
 }
@@ -476,19 +476,19 @@ run_uninstall_phase() {
 driver_watchdog_bypassed() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
-    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"bypassed"'
+    grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"bypassed"' <<< "$ioreg_out"
 }
 
 driver_watchdog_standby() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
-    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"standby"'
+    grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"standby"' <<< "$ioreg_out"
 }
 
 driver_watchdog_armed() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
-    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"armed"'
+    grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"armed"' <<< "$ioreg_out"
 }
 
 active_boot_args() {
@@ -518,7 +518,7 @@ display_only_requested() {
         *" garnet-metal=0 "*|*" garnet-aux=0 "*) return 0 ;;
     esac
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
-    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootReason"[[:space:]]*=[[:space:]]*"boot-arg"'
+    grep -Eq '"Garnet,BootReason"[[:space:]]*=[[:space:]]*"boot-arg"' <<< "$ioreg_out"
 }
 
 trigger_recovery_reboot() {
@@ -530,9 +530,45 @@ trigger_recovery_reboot() {
     esac
 }
 
+log_watchdog_diagnostics() {
+    local ioreg_out snap
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    if [ -z "$ioreg_out" ]; then
+        log_line "Watchdog snapshot: GarnetDriver=<absent>"
+        return 0
+    fi
+    snap=$(awk '
+        function extract(line, key,    v) {
+            v = line
+            sub("^.*\"" key "\"[[:space:]]*=[[:space:]]*", "", v)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if (v ~ /^".*"$/) {
+                sub(/^"/, "", v)
+                sub(/"$/, "", v)
+            }
+            return v
+        }
+        /"Garnet,BootState"[[:space:]]*=/        { if (bs == "") bs = extract($0, "Garnet,BootState") }
+        /"Garnet,BootReason"[[:space:]]*=/       { if (br == "") br = extract($0, "Garnet,BootReason") }
+        /"Garnet,AgdcStatus"[[:space:]]*=/       { if (ag == "") ag = extract($0, "Garnet,AgdcStatus") }
+        /"Garnet,StageReachedName"[[:space:]]*=/ { if (st == "") st = extract($0, "Garnet,StageReachedName") }
+        /"Garnet,AutoDisarmCause"[[:space:]]*=/  { if (ad == "") ad = extract($0, "Garnet,AutoDisarmCause") }
+        END {
+            printf "BootState=%s BootReason=%s AgdcStatus=%s StageReachedName=%s AutoDisarmCause=%s",
+                (bs != "" ? bs : "<unset>"),
+                (br != "" ? br : "<unset>"),
+                (ag != "" ? ag : "<unset>"),
+                (st != "" ? st : "<unset>"),
+                (ad != "" ? ad : "<unset>")
+        }
+    ' <<< "$ioreg_out")
+    log_line "Watchdog snapshot: $snap"
+}
+
 park_and_recover_reboot() {
     local cur_wd=$1
     local reason=$2
+    log_watchdog_diagnostics
     if [ "$WATCHDOG_AUTO_REBOOT" != "1" ]; then
         log_line "Watchdog preserved (auto-reboot disabled): $reason"
         return 0

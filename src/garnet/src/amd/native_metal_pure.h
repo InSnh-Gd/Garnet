@@ -61,9 +61,11 @@ constexpr uint32_t kOffLim30    = 0x30u;
 constexpr uint32_t kOffLim32    = 0x32u;
 constexpr uint32_t kOffPipeUC   = 0x47u;
 constexpr uint32_t kOffLim4c    = 0x4cu;
-constexpr uint32_t kOffLim50    = 0x50u;
-constexpr uint32_t kOffLim54    = 0x54u;
-constexpr uint32_t kOffTexRam   = 0x88u;
+constexpr uint32_t kOffLim50      = 0x50u;
+constexpr uint32_t kOffLim54      = 0x54u;
+// IOAccelConfig +0x88 is peer_group_id (copied into MTLIOAccelDevice._peerGroupID);
+// +0x20 (kOffVramRam) already populates both _videoRam and _textureRam.
+constexpr uint32_t kOffPeerGroupId = 0x88u;
 
 enum CfgCheck : uint32_t {
     kCfgOk      = 0u,
@@ -131,14 +133,13 @@ inline uint32_t config_check(const uint8_t *buf) {
 }
 
 inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr,
-                           uint64_t vramBytes = 0ull, uint64_t textureRamBytes = 0ull) {
+                           uint64_t vramBytes = 0ull) {
     if (cfg == nullptr || bytes != kCfgBytes || namePtr == 0ull) return 1;
     uint8_t work[kCfgBytes];
     for (uint32_t i = 0u; i < kCfgBytes; ++i) work[i] = cfg[i];
     config_fill(work, namePtr);
     if (vramBytes != 0ull) {
         st_le(work, kOffVramRam, 8u, vramBytes);
-        st_le(work, kOffTexRam, 8u, textureRamBytes != 0ull ? textureRamBytes : vramBytes);
     }
     const uint32_t chk = config_check(work);
     if (chk != kCfgOk) return (int)(10u + chk);

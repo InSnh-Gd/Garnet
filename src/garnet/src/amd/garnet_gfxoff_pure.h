@@ -89,7 +89,7 @@ inline bool gfxoff_hw_opt_in(bool present, uint32_t value) {
 
 // Pure SDMA7 doorbell policy: when BAR2 covers [offs, offs + 8), sysmem wptr +
 // NBIO HDP flush + BAR2 WDOORBELL64 wake GFXOFF in hardware with zero GC MMIO
-// and zero SMU lock dependency under gScanoutLock.
+// and zero SMU lock dependency.
 inline bool sdma_use_bar2_doorbell_only(bool bar2Mapped, uint64_t offs, uint64_t bar2Size) {
     return bar2Mapped && offs <= bar2Size && (bar2Size - offs) >= 8ull;
 }

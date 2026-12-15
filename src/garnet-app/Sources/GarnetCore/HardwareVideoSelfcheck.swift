@@ -500,22 +500,22 @@ public enum HardwareVideoSelfcheck {
             let reason = vcnDisabled ? "garnet-vcn=0" : "garnet-gva=0"
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .skipped,
                 detail: "Disabled by boot-arg (\(reason))"
             )
         } else if webkitMmapDisabled {
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .warn,
-                detail: "MACF allowlist disabled by garnet-webkitgpu=0 (VTDecoderXPCService/VTEncoderXPCService/replayd mmap blocked)",
-                remedy: "Remove garnet-webkitgpu=0 from OpenCore boot-args to re-enable the MACF allowlist."
+                detail: "MACF mmap hook disabled by garnet-webkitgpu=0 (sandboxed client Garnet bundle mmap blocked)",
+                remedy: "Remove garnet-webkitgpu=0 from OpenCore boot-args to re-enable the MACF mmap hook."
             )
         } else if let status = macfStatus, status != "installed" {
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .fail,
                 detail: "Garnet,WebKitMmapStatus=\(status) (expected installed)",
                 remedy: "Inspect kernel logs via garnetctl export-diag to verify _mac_file_check_mmap hook installation."
@@ -523,14 +523,14 @@ public enum HardwareVideoSelfcheck {
         } else if gvaActive && macfActive {
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .pass,
                 detail: "IODVDBundleName=GarnetVADriver, IOGVAHEVCDecode=\(hevcDecodeRaw ?? "1"), IOGVAHEVCEncode=\(hevcEncodeRaw ?? "1"), Garnet,WebKitMmapStatus=installed"
             )
         } else if gvaDecodeActive && macfActive && !hevcEncode {
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .warn,
                 detail: "Decode active (IODVDBundleName=GarnetVADriver, IOGVAHEVCDecode=\(hevcDecodeRaw ?? "1"), MACF=installed), IOGVAHEVCEncode absent",
                 remedy: "Verify Garnet.kext publishes IOGVAHEVCEncode or use libgarnetvt for hardware HEVC encode."
@@ -541,7 +541,7 @@ public enum HardwareVideoSelfcheck {
                 : "AppleGVA IORegistry keys and MACF status not published"
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .warn,
                 detail: detail
             )
@@ -553,7 +553,7 @@ public enum HardwareVideoSelfcheck {
             if !macfActive { missing.append("Garnet,WebKitMmapStatus=installed (got \(macfStatus ?? "absent"))") }
             gvaMacfCheck = VideoSelfcheckItem(
                 id: "kernel-gva-macf",
-                name: "AppleGVA & MACF Allowlist",
+                name: "AppleGVA & MACF Policy",
                 status: .fail,
                 detail: "Missing/inactive: \(missing.joined(separator: ", "))",
                 remedy: "Confirm garnet-gva is enabled (no garnet-gva=0) and Garnet.kext MACF hook installed cleanly."
@@ -584,9 +584,9 @@ public enum HardwareVideoSelfcheck {
         prefetchedAccelIoreg: String? = nil,
         prefetchedMediaExtension: MediaExtensionStatus? = nil
     ) -> HardwareVideoSelfcheckReport {
-        let bootArgs = prefetchedBootArgs ?? env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"]).stdout
-        let driverIoreg = prefetchedDriverIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
-        let accelIoreg = prefetchedAccelIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"]).stdout
+        let bootArgs = prefetchedBootArgs ?? env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"], timeoutSeconds: 10).stdout
+        let driverIoreg = prefetchedDriverIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
+        let accelIoreg = prefetchedAccelIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"], timeoutSeconds: 10).stdout
 
         var parsedVcnCtl: VcnCtlParsedStatus?
         let garnettestURL = env.url(forSystemPath: GarnetPaths.garnetTestPath)
@@ -595,7 +595,7 @@ public enum HardwareVideoSelfcheck {
            lstat(garnettestURL.path, &gtStat) == 0,
            (gtStat.st_mode & S_IFMT) == S_IFREG,
            FileManager.default.isExecutableFile(atPath: garnettestURL.path) {
-            let res = env.runner.run(garnettestURL.path, ["accel", "vcnctl", "status"])
+            let res = env.runner.run(garnettestURL.path, ["accel", "vcnctl", "status"], timeoutSeconds: 15)
             if res.exitCode == 0 && !res.stdout.isEmpty {
                 parsedVcnCtl = parseVcnCtlStatus(res.stdout)
             }

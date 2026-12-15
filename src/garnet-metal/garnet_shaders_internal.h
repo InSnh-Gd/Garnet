@@ -252,5 +252,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_stage2_link_collect(id linkedFns, id preloade
                                                        NSArray<NSDictionary *> **visOut,
                                                        NSArray<NSDictionary *> **libsOut,
                                                        NSString **whyOut);
+GARNET_INTERNAL_EXTERN void rdna4_rt_fill_ift_from_link_ctx(id<MTLFunction> fn, rdna4rtr_reflection_t *out);
 
 #endif /* GARNET_SHADERS_INTERNAL_H */

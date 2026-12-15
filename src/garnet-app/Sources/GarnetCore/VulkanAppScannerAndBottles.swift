@@ -1234,6 +1234,15 @@ extension VulkanRoutingManager {
             throw VulkanRoutingError.notFound("CrossOver SharedSupport root missing at \(sourceRoot.path)")
         }
 
+        let bridgeTarget = GarnetPaths.vulkanMvkBridgeDylibPath
+        let bridgeCheckURL = env.url(forSystemPath: bridgeTarget)
+        var bridgeIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: bridgeCheckURL.path, isDirectory: &bridgeIsDir), !bridgeIsDir.boolValue else {
+            throw VulkanRoutingError.notFound(
+                "Garnet MoltenVK bridge missing at \(bridgeTarget); reinstall Garnet to install the Vulkan bridge before enabling CrossOver mirror routing"
+            )
+        }
+
         let mirrorURL = cxRootMirrorURL(env: env)
         try assertNotSymlink(url: mirrorURL)
         if fm.fileExists(atPath: mirrorURL.path) {
@@ -1241,7 +1250,6 @@ extension VulkanRoutingManager {
         }
         try fm.createDirectory(at: mirrorURL, withIntermediateDirectories: true)
 
-        let bridgeTarget = GarnetPaths.vulkanMvkBridgeDylibPath
         let topEntries = try fm.contentsOfDirectory(atPath: sourceRoot.path).sorted()
         for entry in topEntries {
             let srcEntry = sourceRoot.appendingPathComponent(entry)

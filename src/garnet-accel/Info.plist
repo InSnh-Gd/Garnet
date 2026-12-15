@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.5</string>
+	<string>0.2.6</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.5</string>
+	<string>0.2.6</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>GarnetAccelerator</key>
@@ -72,6 +72,38 @@
 			<dict>
 				<key>GarnetDisplayIndex</key>
 				<integer>2</integer>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>GarnetDisplayNub</string>
+		</dict>
+		<key>GarnetFramebuffer3</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.accel</string>
+			<key>IOClass</key>
+			<string>GarnetFramebuffer</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>GarnetDisplayIndex</key>
+				<integer>3</integer>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>GarnetDisplayNub</string>
+		</dict>
+		<key>GarnetFramebuffer4</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.garnet.accel</string>
+			<key>IOClass</key>
+			<string>GarnetFramebuffer</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>GarnetDisplayIndex</key>
+				<integer>4</integer>
 			</dict>
 			<key>IOProviderClass</key>
 			<string>GarnetDisplayNub</string>

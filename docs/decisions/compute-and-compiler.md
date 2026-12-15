@@ -1,0 +1,190 @@
+# Compute Shaders, Compiler Heuristics, Submission, and Ray Tracing
+
+## 1. Keep GFX12 VGPR-Resident VMEM Loops on Wave64
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `mesa` (`src/amd/common/ac_nir.c`, `src/amd/vulkan/radv_shader.c`)
+
+### Context
+Software BVH2 compute shaders (such as divergent path-tracing traversal kernels `trace_bvh` and `trace_bvh_shadow`) execute variable-depth loops with a dynamically indexed `stack[1][32]` private array and 72 VGPRs at `LDS = 0`.
+
+### Decision
+Keep GFX12 compute shaders whose dynamically indexed private stack remains in VGPRs (`LDS = 0`, no scratch) on **Wave64**. Restrict `GARNET_GFX12_CS_DIVERGENT_WAVE32` strictly to shaders whose stack is promoted to LDS or lowered to scratch (`ac_nir_cs_should_use_divergent_wave32()`, Mesa `c1591f39be7`).
+
+### Alternatives Considered
+- **Force Wave32 on all divergent stack loops (Mesa `d38f592a5a5`)**:
+  - Rejected on hardware/ISA evidence: at 72 VGPRs and `LDS = 0`, GFX12 Wave64 sustains `10` waves/SIMD (`640` threads/SIMD), whereas Wave32 hits the 16-wave/SIMD hardware slot cap (`512` threads/SIMD, `-20%` thread occupancy) and doubles scalar, EXEC, and branch issue across the VGPR `v_cndmask_b32` mux tree.
+
+### Consequences
+- Preserves peak SIMD occupancy on VGPR-resident VMEM loops while keeping `GARNET_GFX12_CS_DIVERGENT_WAVE32=0/1` available for targeted testing.
+
+---
+
+## 2. Reject Speculative BVH Stack Spill / Split Passes Without Measured End-to-End Gain
+
+- **Status**: Accepted (Full-stack VMEM scratch spill kept opt-in only; 60-VGPR hot-VGPR + SoA-LDS split rejected from default)
+- **Date**: 2026-12-10
+- **Repos**: `mesa` (`src/amd/common/ac_nir.c`, `src/amd/vulkan/radv_shader_compute.c`)
+
+### Context
+`trace_bvh` (`67` pre-sched / `72` final VGPRs) sits above the GFX12 Wave64 60-VGPR occupancy cliff (`640 -> 768` threads/SIMD, `+20%`).
+
+### Decision
+Do not ship stack-spill or stack-split lowering as a default optimization unless unconfounded multi-run live RX 9060 XT measurements demonstrate clear positive gain on both the target path-tracing workload and overall compute throughput.
+
+### Alternatives Considered
+- **Full private stack spill to VMEM scratch (`GARNET_GFX12_CS_VMEM_STACK_SCRATCH=1/2`)**:
+  - Rejected as default: live RX 9060 XT software path-tracing throughput dropped ~27% (`~69k -> ~50k`) due to `s_waitcnt vmcnt(0)` stalls and L1/GL2 thrashing.
+- **Full transposed SoA LDS stack (`GARNET_GFX12_CS_SOA_LDS_STACK=1`)**:
+  - Rejected as default: live composite compute throughput regressed ~19% (`-23k`).
+- **Hot-VGPR (24 slots) + cold SoA LDS overflow (8 slots) split (`GARNET_GFX12_CS_VMEM_STACK_SPLIT`)**:
+  - Offline `gfx1200` ISA achieved `60` VGPRs (`768` rays/SIMD) and `-80` instructions with zero scratch on the two traversal kernels. However, clean multi-run live A/B on RX 9060 XT showed path-tracing wall time flat (`8.706s` vs `8.695s`) and path-tracing score unchanged (`~70k+`). Dropped under stop-loss discipline.
+
+### Consequences
+- Prevents adding compiler complexity with zero end-to-end throughput benefit. Future compute optimization efforts focus on untested levers (`GARNET_NATIVE_PM4` compute fast path, `metal2vulkan` 64-bit BDA/`s_load` scalarization, and finer compute buffer hazard tracking).
+
+---
+
+## 3. Default Full-BAR Eager Creation-Time Managed VRAM Promotion
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_managed_lifecycle.{h,c}`)
+
+### Context
+`MTLResourceStorageModeManaged` buffers larger than 64 KiB (`GM_MANAGED_MIN_BYTES`) can either be eagerly dual-allocated in `DEVICE_LOCAL` VRAM at `newBufferWithLength:` time or lazily promoted on first command encoding (`GARNET_MANAGED_ADAPTIVE=1`).
+
+### Decision
+Default `adaptive_enabled = false` (eager creation-time VRAM promotion within headroom) on Full-BAR non-WindowServer GPUs with sufficient VRAM headroom. Retain 85%/70% hysteresis idle shadow-demotion, retain lazy adaptive default on Small-BAR or low-headroom GPUs, and preserve `GARNET_MANAGED_ADAPTIVE=1/0` overrides.
+
+### Alternatives Considered
+- **Lazy adaptive promotion by default (`GARNET_MANAGED_ADAPTIVE=1`)**:
+  - Rejected as Full-BAR default: live RX 9060 XT multi-workload compute A/B proved eager creation outperformed lazy adaptive by `+1,000–2,000` points across every subtest because lazy promotion moved `vkCreateBuffer`/`vkAllocateMemory`/`gem_va`/copy into timed loops and left render/blit read-only Managed buffers in GTT. `garnet_perf_bench` showed zero regression (`509.48 GB/s` compute, `339.01 GB/s` blit).
+
+### Consequences
+- Slightly higher initial VRAM footprint for unused large Managed allocations on Full-BAR GPUs, bounded by VRAM headroom checks and 85%/70% hysteresis idle demotion.
+
+---
+
+## 4. Keep Direct `'GRNT'` MES 12.1 UMQ Submission Over Kernel `IOAccelCommandQueue`
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/amd/mes_umq.cpp`, `src/garnet-metal/core/gm_timeline_sync.{h,c}`), `mesa` (`src/amd/darwin/`)
+
+### Context
+The stock macOS `IOAcceleratorFamily2` path routes all Metal submissions through `IOAccelCommandQueue::submit_command_buffers`, taking `IOGraphicsAccelerator2::lock_busy()`, iterating `IOAccelShared2::lookupResource`, and dispatching through `IOAccelEventMachineFast2`.
+
+### Decision
+Retain Garnet's direct `'GRNT'` MES 12.1 UMQ (`RDNA4N_SEL_UMQ_CREATE` + BAR2 Page >= 1 doorbell), per-session read-only seqno page (`0x80000001`), timeline syncobjs (`RDNA4N_SEL_SUBMIT_TIMELINE`), and RADV GFX12 L2 writeback/idle optimizations.
+
+### Consequences
+- Sustains `~3.9 µs` submit P50 and outperforms KCQ in live GPU compute suites (`-21` EOPs per run), while reserving `IOAcceleratorFamily2` integration strictly for subsystems where native macOS integration wins (surfaces, display pipes, `IOReport` statistics, OpenGL).
+
+---
+
+## 5. Hardware Ray Tracing (GFX12 BVH8 + RT-MLAS + `GARNET_RT_PIPELINE`) Scope
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.c`, `garnet_compute_pipelines.m`, `garnet_rt_*.m`)
+
+### Context
+GFX12 provides hardware `image_bvh8_intersect_ray` / `image_bvh_dual_intersect_ray` and `VK_AMDX_multi_level_acceleration_structure` (RT-MLAS), alongside optional `GARNET_RT_PIPELINE` (`VK_KHR_ray_tracing_pipeline`).
+
+### Decision
+- Keep GFX12 hardware BVH8 and `VK_AMDX_multi_level_acceleration_structure` enabled by default for non-WindowServer Metal ray tracing (`MTLAccelerationStructure` / `raytracing::intersector`).
+- Keep `GARNET_RT_PIPELINE` opt-in until benchmarked on heavy multi-IFT workloads (e.g., Blender Cycles MetalRT); simple triangle-only `ray_query` shaders stay faster without SBT indirection.
+- Document explicitly that software compute BVH2 workloads do not invoke Metal acceleration structures and therefore gain zero direct benefit from RT-MLAS or `GARNET_RT_PIPELINE`.
+
+---
+
+## 6. Use `metal2vulkan` `partial_threadgroups` for Ragged `dispatchThreads:` Instead of Hardware `PARTIAL_TG_EN`
+
+- **Status**: Accepted (`GARNET_PARTIAL_TG=0` triage kill-switch, default-ON)
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/garnet_{xlate_v4.h,xlate_v4_bind.h,shaders.m,pipelines_internal.h,compute_pipelines.m,compute_blit_encoder.m}`), `metal2vulkan` (`crates/garnetxlate/`, `crates/metal2vulkan/src/lower/dispatch.rs`)
+
+### Context
+Calling `MTLComputeCommandEncoder::dispatchThreads:threadsPerThreadgroup:` with a dynamic non-multiple thread count (such as Cycles path-tracing wavefront compaction counts) previously split grids into up to 8 regions via `gm_decompose_compute_grid()` and specialized a separate `VkPipeline` per distinct remainder `local_xyz` via `rdna4V4PipelineForLocal:`. Each distinct remainder triggered a 17–26 s RADV `nir_opt_loop_unroll` recompile of large compute uber-shaders.
+
+### Decision
+- Route ragged `dispatchThreads:` through a lazily translated single `RDNA4X_V4_OPT_PARTIAL_THREADGROUPS` (`1u << 9`) compute pipeline variant backed by `metal2vulkan`'s `LoweringInputs::partial_threadgroups` and emit one `vkCmdDispatch` with `DispatchRegion` flagged `NONUNIFORM=1`:
+  - Partition-oblivious kernels (`BindPlanV4::uses_grid_tiles == 1`) run at fixed Vulkan workgroup `[256, 1, 1]` and pass `gm_grid_tile(threads)` in `DispatchRegion`.
+  - Partition-observing kernels (`uses_grid_tiles == 0`) run at the caller's nominal threadgroup size with predicated workgroup-barrier execution and active-lane ballot masking.
+- Keep `dispatchThreadgroups:`, indirect dispatch, `GARNET_NATIVE_PM4`, and uniform `dispatchThreads:` (`threads % nom == 0`) on the zero-overhead plain SPIR-V pipeline.
+- Fall back fail-closed to `gm_decompose_compute_grid()` if `GARNET_PARTIAL_TG=0` or if partial-threadgroup translation returns `GARNETX_RC_REFUSED`.
+
+### Alternatives Considered
+- **GFX12 Hardware `PARTIAL_TG_EN` / `USE_THREAD_DIMENSIONS` in RADV**:
+  - Rejected on compiler/ISA/CP inspection of `mesa`: RADV ACO requires `uses_full_subgroups` when threadgroup dimensions are uniform/static (`radv_shader_info.c:1222`, `aco_insert_exec_mask.cpp:152`) and breaks `gl_LocalInvocationID` / `gl_NumWorkGroups` / `gl_WorkGroupSize` invariants on partial tails (`COMPUTE_NUM_THREAD_*` registers are also shadowed/clobbered across dispatches in `radv_cmd_buffer.c:15654` and `radv_cmd_buffer.h:798`, and GFX12 `PING_PONG_EN` / `INTERLEAVE_2D_EN` assumptions change).
+- **Fixed Full-Workgroup Bounds Guard Without Barrier Predication**:
+  - Unsafe for kernels using `threadgroup_barrier()` or subgroup reductions (`metal2vulkan`'s `partial_groups` handles both partition-oblivious and barrier-using partition-observing shaders cleanly).
+
+### Consequences
+- Eliminates remainder-tail `VkPipeline` explosion to at most one cached partial variant per PSO while preserving `gm_decompose_compute_grid()` as a fail-closed fallback rail.
+
+---
+
+## 7. Forward All Supported RADV GFX12 Hardware Extensions to `garnetxlate`
+
+- **Status**: Accepted (`GARNET_M2V_HW_EXTS=0` triage kill-switch, default-ON)
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.{h,c}`, `src/garnet-metal/garnet_xlate_v4.h`, `src/garnet-metal/garnet_shaders.m`), `metal2vulkan` (`crates/garnetxlate/src/device_profile.rs`)
+
+### Context
+RADV on GFX12 advertises hardware shader/graphics capabilities (`VK_KHR_shader_fma`, `VK_KHR_shader_maximal_reconvergence`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_subgroup_rotate`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_shader_quad_control`, `VK_KHR_maintenance8`, `VK_EXT_shader_atomic_float`/`2` FP32 & FP16 atomics, `VK_KHR_compute_shader_derivatives`, `VK_EXT_shader_image_atomic_int64`, `VK_EXT_border_color_swizzle`, `VK_EXT_depth_clamp_control`, `VK_EXT_depth_clip_enable`, `VK_EXT_attachment_feedback_loop_layout`, `VK_EXT_shader_stencil_export`, `VK_EXT_provoking_vertex`, `shaderFloat64`, `storageInputOutput16`, `storagePushConstant8`/`16`) that were either unqueried in `gm_vk_device.c` or not forwarded into `GarnetxV4DeviceProfile::feature_flags`, forcing `metal2vulkan` onto slower software fallbacks or narrower reconvergence/precision assumptions.
+
+### Decision
+- Query and enable all remaining RADV GFX12 extensions/features in `gm_vk_device.c` with strict availability & dependency gating (e.g., `VK_KHR_shader_quad_control` gated on `shaderMaximalReconvergence`, `VK_EXT_border_color_swizzle` gated on `VK_EXT_custom_border_color`, `VK_EXT_shader_image_atomic_int64` gated on `shaderInt64`, FP16 atomics gated on `shaderFloat16`) and Khronos struct/sType `#ifndef` guards for SDK header portability.
+- Forward bits `42..61` in `rdna4_v4_device_profile()` strictly from negotiated `RDNA4R.coreDev.feats.*` flags when `GARNET_M2V_HW_EXTS != 0`.
+- `GarnetxV4DeviceProfile::profile_fingerprint` includes all 64 feature bits, isolating disk `spvcache` entries whenever `GARNET_M2V_HW_EXTS=0` is toggled.
+
+### Consequences
+- Enables native hardware lowering (FMA, FP16/FP32/I64 image atomics, explicit workgroup layout, quad control, maximal reconvergence, border color swizzle) with zero silent enabling on unsupported GPUs.
+
+---
+
+## 8. Roadmap: Complete ABI v5 `garnetxlate` Bridge, Then Cut Over to `metal2vulkan-runtime` in `0.3.0`
+
+- **Status**: Accepted
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/`), `metal2vulkan` (`crates/garnetxlate/`, `crates/metal2vulkan-runtime/`)
+
+### Context
+ABI v4 exposed single-stage and simplified render-pair entry points, leaving gaps in full `RenderPipelineDescriptor` (per-attachment blend/write masks, OpenGL-on-Metal private SPI), `TileRenderPipelineDescriptor`, cross-stage linked `MeshPipelineDescriptor`, and runtime `VariantKey` specializations while `GarnetMetal` still owns bespoke descriptor binding and pipeline state orchestration.
+
+### Decision
+1. **Short-term bridge (`0.2.7` / ABI v5)**: Extend `garnetxlate` with coexistence-safe `garnetx_v5_*` APIs (`GarnetxV5DeviceProfile` with `feature_flags_hi`, full render/tile/mesh descriptors, and a JSON `VariantKey` specialization channel) so `GarnetMetal` reaches full `metal2vulkan` parity without C ABI churn.
+2. **`0.3.0` end-state**: Migrate `GarnetMetal` from bespoke ABI v4/v5 FFI shims and hand-written descriptor/pipeline binding code onto upstream `metal2vulkan-runtime`, retiring the transitional bridge layers tracked in `docs/decisions/legacy-retirement.md`.
+
+### Consequences
+- Delivers immediate correctness/performance parity (Blender Cycles, Metal 3 mesh/tile, OpenGL-on-Metal, runtime variants) on top of `GarnetMetal` today while keeping the `0.3.0` `metal2vulkan-runtime` cutover boundary crisp.
+
+---
+
+## 9. Do Not Rely on Bare-Metal GFX12 Mid-IB Graphics Queue Preemption (`PRE_ENA` / MES GFX Priority Bands)
+
+- **Status**: Accepted
+- **Date**: 2026-12-14
+- **Repos**: `Garnet` (`src/garnet/src/amd/mes_umq.cpp`, `src/garnet/src/amd/cp_v12_0.cpp`, `src/garnet/src/amd/amdgpu_init.cpp`)
+
+### Context
+Long-running graphics IBs on the single GFX12 graphics pipe can delay interactive compositor submissions when both share the GFX engine. One recurring question is whether bare-metal GFX12 hardware can preempt an in-flight graphics IB mid-draw via MES graphics priority bands or `PRE_ENA` / MCBP (mid-command-buffer preemption) context-save/restore.
+
+### Decision
+- Do **not** build scheduling or WindowServer QoS guarantees around bare-metal GFX12 mid-IB graphics preemption or MES GFX priority-band preemption.
+- On bare-metal GFX12 (non-SR-IOV), graphics queues share a single GFX pipe and MES only switches between graphics HQDs at safe IB/fence boundaries; MCBP (`PRE_ENA` / CSA-based mid-draw preemption) is not supported for arbitrary bare-metal graphics workloads.
+- Maintain compositor responsiveness through Garnet's existing queue separation (direct MES 12.1 per-client UMQs for graphics plus dedicated asynchronous MEC compute queues so heavy compute never serializes behind graphics) and bounded per-submission work rather than chasing GFX hardware preemption bits.
+- Keep `CP_STAT` teardown and idle checks MES-aware: halt MES before halting CP/MEC during S3/S5 teardown and mask `CP_STAT` bit 31 (`0x80000000`) when polling CP idle while MES is active (`rdna4pwr::cp_stat_is_idle()`).
+
+### Consequences
+- Eliminates speculative work on unsupported bare-metal GFX12 preemption bits and eliminates the 1.0 s `CP_STAT` teardown timeout caused by polling `CP_STAT == 0` while MES is still running.
+
+---
+
+## Change Log
+- `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
+- `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
+- `2026-12-14`: Added Decision 9 documenting GFX12 bare-metal graphics queue non-preemption and MES-before-CP teardown / `CP_STAT` bit-31 idle masking.

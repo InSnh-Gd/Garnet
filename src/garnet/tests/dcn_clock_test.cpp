@@ -4,7 +4,7 @@
 #include <cerrno>
 #include "liveraster.h"
 #include "dcn41_otg_timing.h"
-#include "scanout_pure.h"
+#include "dcn_display_pipe_pure.h"
 #include "GarnetNativeABI.h"
 #include "amd/native_disp_pure.h"
 
@@ -25,42 +25,6 @@ static void expect(bool ok, const char *label) {
 }
 static rdna4lr_ro gLr;
 static struct { dcn41_dev d; bool armed; uint32_t seg[5]; } gDcn;
-using IOLock = int;
-static IOLock lock;
-static struct {
-    bool acquired, haveConsole;
-    uint32_t otg, hubp;
-    uint64_t consoleMc;
-    rdna4scan::FcExt fc;
-} gScan;
-struct ScanGeom { uint32_t w, h, pitchPx, fmt, sw; bool dcc; } geometry;
-static IOLock *scan_lock() { return &lock; }
-static void IOLockLock(IOLock *) {}
-static void IOLockUnlock(IOLock *) {}
-static int lit_otg() {
-    for (unsigned i = 0; i < 4; ++i) if (regs[0x34c0 + 0x1b43 + i * 0x80] & 1u) return i;
-    return -1;
-}
-static uint32_t resolve_hubp_for_otg(uint32_t otg) {
-    const uint32_t srcSel = readReg(nullptr, gDcn.seg[2] + 0x1acbu + otg * 0x10u);
-    return rdna4scan::resolve_hubp_from_optc_src_sel(otg, srcSel, DCN41_NUM_PIPES);
-}
-static void scan_read_geom_pipe(uint32_t, ScanGeom *g) { *g = geometry; }
-[[maybe_unused]] static void scan_read_geom(ScanGeom *g) { *g = geometry; }
-[[maybe_unused]] static bool rdna4m6_latched_on() { return false; }
-[[maybe_unused]] static bool rdna4m6flip_latched_on() { return false; }
-[[maybe_unused]] static bool rdna4m6flip1_latched_on() { return false; }
-static bool mockHdrActive = false;
-static uint32_t mockHdrRefWhite = 0u;
-static bool garnet_primary_fb_hdr_state(uint32_t *refWhite) {
-    if (refWhite) *refWhite = mockHdrActive ? mockHdrRefWhite : 0u;
-    return mockHdrActive;
-}
-namespace rdna4native { constexpr uint32_t kGateOn = 1; }
-namespace amdgpu {
-struct NativeState { uint32_t gate; };
-static NativeState native_s1b_state() { return {rdna4native::kGateOn}; }
-}
 [[maybe_unused]] static uint32_t dcn_rreg(void *, uint32_t address) { return readReg(nullptr, address); }
 static uint32_t liveRaster(uint32_t *ha, uint32_t *va, uint32_t *ht, uint32_t *vt,
                           uint32_t *hf, uint32_t *hs, uint32_t *vf, uint32_t *vs, uint64_t *clock) {
@@ -68,7 +32,6 @@ static uint32_t liveRaster(uint32_t *ha, uint32_t *va, uint32_t *ht, uint32_t *v
 }
 static uint64_t now_ns() { return nowNs; }
 static uint64_t mach_absolute_time() { return nowNs; }
-[[maybe_unused]] static bool modeTrialBusy() { return false; }
 #include "dcn_clock_actual.inc"
 
 static void setup(unsigned otg, unsigned w, unsigned h, unsigned ht, unsigned vt,
@@ -77,7 +40,6 @@ static void setup(unsigned otg, unsigned w, unsigned h, unsigned ht, unsigned vt
     std::memset(regs, 0, sizeof(regs));
     std::memset(&gLr, 0, sizeof(gLr));
     std::memset(&gDcn, 0, sizeof(gDcn));
-    std::memset(&gScan, 0, sizeof(gScan));
     gVbl = {};
     const uint32_t bases[5] = {0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00};
     expect(rdna4lr_ro_build(&gLr, nullptr, readReg, bases, 0x10000) == 1, "build read-only device");
@@ -96,7 +58,6 @@ static void setup(unsigned otg, unsigned w, unsigned h, unsigned ht, unsigned vt
     regs[0xc0 + 0x81 + otg * 4] = phase;
     regs[0xc0 + 0x82 + otg * 4] = modulo;
     regs[0xc0 + 0x6f] = integer << (1 + otg * 5);
-    geometry = {w, h, w, 8, 0, false};
     reads = writes = 0;
     changedAddress = UINT32_MAX;
 }
@@ -115,14 +76,11 @@ static void valid(unsigned otg, unsigned w, unsigned h, unsigned ht, unsigned vt
     expect(liveRaster(&ha, &va, &htotal, &vtotal, &hfront, &hsync, &vfront, &vsync, &pixel) == 1, "link reply supports a live raster absent from the compiled table");
     expect(ha == w && va == h && htotal == ht && vtotal == vt, "link raster matches hardware dimensions");
     expect(hfront == hf && hsync == hs && vfront == vf && vsync == vs && pixel == clock, "link reply uses live porches and full clock");
-    rdna4n_scan_query query{};
-    expect(scanQuery(&query) == 0, "query succeeds");
-    expect(query.pix_clk_khz == clock / 1000 && query.refresh_mhz == rdna4scan::refresh_mhz(clock, ht, vt), "query uses the same complete clock as VBL");
-    expect(query.flags & RDNA4N_SCANQ_DTO_VALID, "query DTO flag means all clock terms were read");
+    expect(rdna4dcn::refresh_mhz(clock, ht, vt) > 0u, "refresh_mhz computes positive rate");
     expect(writes == 0, "clock and raster paths do not write or wait");
-    std::printf("OTG%u %ux%u totals=%ux%u programmed_clock=%llu period_ns=%llu query_mHz=%u\n",
+    std::printf("OTG%u %ux%u totals=%ux%u programmed_clock=%llu period_ns=%llu refresh_mHz=%u\n",
                 otg, w, h, ht, vt, static_cast<unsigned long long>(clock),
-                static_cast<unsigned long long>(period), query.refresh_mhz);
+                static_cast<unsigned long long>(period), rdna4dcn::refresh_mhz(clock, ht, vt));
 }
 static bool rasterChanged;
 static uint32_t transitionReg(void *cookie, uint32_t address) {
@@ -134,7 +92,6 @@ static uint32_t transitionReg(void *cookie, uint32_t address) {
         regs[0x34c0 + 0x1b38] = (82u << 16) | 1522u;
         regs[0xc0 + 0x6f] = 4u << 1;
         regs[0xc0 + 0x81] = 97750000;
-        geometry = {2560, 1440, 2560, 8, 0, false};
     }
     return readReg(cookie, address);
 }
@@ -145,7 +102,7 @@ static void transitionSetup() {
     gDcn.d.rreg = transitionReg;
 }
 int main() {
-    // Mi Monitor preferred and 120 Hz DTDs, plus an integer-only rate.
+    // Preferred and 120 Hz DTDs, plus an integer-only rate.
     valid(0, 3840, 2160, 4000, 2222, 48, 32, 3, 5, 5, 33250000, 100000000);
     valid(0, 2560, 1440, 2720, 1525, 48, 32, 3, 5, 4, 97750000, 100000000);
     valid(0, 3840, 2160, 4400, 2250, 176, 88, 8, 10, 6, 0, 99000000);
@@ -166,8 +123,6 @@ int main() {
         uint64_t period = 123, wait = 456, stamp = 789;
         expect(!vblSample(&period, &wait, &stamp), "invalid or unavailable DTO refuses VBL");
         expect(period == 123 && wait == 456 && stamp == 789, "failed VBL preserves outputs");
-        rdna4n_scan_query query{};
-        expect(scanQuery(&query) == 0 && !(query.flags & RDNA4N_SCANQ_DTO_VALID), "invalid DTO is never marked valid in query");
         expect(writes == 0, "invalid DTO remains read-only");
     }
     setup(0, 3840, 2160, 4000, 2222, 48, 32, 3, 5, 5, 33250000, 100000000);
@@ -197,19 +152,6 @@ int main() {
     expect(!vblSample(&period, &wait, &stamp) && rasterChanged, "VBL refuses a mode change between totals and DTO");
     expect(period == 123 && wait == 456 && stamp == 789, "mixed-mode VBL preserves outputs");
     expect(vblSample(&period, &wait, &stamp) && period == 8333500, "VBL recovers on the next stable 120 Hz raster");
-    transitionSetup();
-    rdna4n_scan_query query{};
-    expect(scanQuery(&query) == rdna4scan::kNotReady && rasterChanged, "query refuses mixed old totals and new DTO");
-    expect(!(query.flags & RDNA4N_SCANQ_DTO_VALID) && !query.refresh_mhz, "mixed-mode query exposes no valid clock or refresh");
-    expect(scanQuery(&query) == 0 && query.h_total == 2720 && query.v_total == 1525 &&
-           query.pix_clk_khz == 497750 && query.refresh_mhz == 119997, "query recovers with coherent 120 Hz values");
-    expect(!(query.flags & RDNA4N_SCANQ_HDR10) && query.hdr_ref_white_nits == 0u, "SDR query clears HDR10 flag and ref white");
-    mockHdrActive = true;
-    mockHdrRefWhite = 203u;
-    expect(scanQuery(&query) == 0 && (query.flags & RDNA4N_SCANQ_HDR10) != 0u &&
-           query.hdr_ref_white_nits == 203u, "HDR10 query reports RDNA4N_SCANQ_HDR10 and ref white nits");
-    mockHdrActive = false;
-    mockHdrRefWhite = 0u;
     std::printf("dcn_clock: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -413,12 +413,26 @@ static void test_hubp_paths(struct mock_hw *hw)
     EXPECT_EQ_U64(count_ops(hw, 'W'), 0u);
     EXPECT_EQ_U64(count_ops(hw, 'D'), 0u);
 
-    hw->regs[0x3aa7u] = 0x00000003u; /* non-zero SW_MODE */
+    hw->regs[0x3aa7u] = 0x00000003u; /* non-zero SW_MODE (SW_64KB_2D) */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+
+    hw->regs[0x3aa7u] = 0x00000002u; /* unsupported SW_4KB_2D */
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+    hw->regs[0x3aa7u] = 0x00000080u; /* SW_LINEAR with upper bit preserved */
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 3u), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x3aa7u], 0x00000083u);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 0u), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x3aa7u], 0x00000080u);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 2u), DCN41_E_ARG);
+    mock_clear_log(hw);
 
     hw->regs[0x3aa7u] = 0u;
     hw->regs[0x3ad2u] = 0x00000002u; /* PRIMARY_SURFACE_DCC_EN */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
 
     hw->regs[0x3ad2u] = 0x00000200u; /* SECONDARY_SURFACE_DCC_EN */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);
@@ -496,7 +510,12 @@ static void test_hubp_paths(struct mock_hw *hw)
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x8020000000ULL, 16u, false, false), DCN41_E_ARG);
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x7000000000ULL, 0u, false, false), DCN41_E_ADDR);
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x8400000000ULL, 0u, false, false), DCN41_E_ADDR);
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x001000000040ULL, 15u, false, false), DCN41_E_ADDR);
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, (1ULL << 48), 15u, false, false), DCN41_E_ADDR);
     EXPECT_EQ_U64(hw->nops, 0u);
+
+    /* Non-zero VMID (GPUVM) accepts canonical 256B-aligned GPU VAs outside physical scanout bounds. */
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x001000000000ULL, 15u, false, false), DCN41_OK);
 
     /* Exact flip set validation and clearing */
     {
@@ -583,6 +602,54 @@ static void test_hubp_paths(struct mock_hw *hw)
     hw->regs[0x3ab4u] = 0x00000008u;
     EXPECT_EQ_INT(dcn41_hubp_in_blank(&dev, 0u, &in_blank), DCN41_OK);
     EXPECT_TRUE(in_blank);
+
+    /* GFX12 Inline DCC + mcache programming and supported tiling checks */
+    {
+        uint32_t tile_reg = 0x34c0u + DCN41_HUBP_DCSURF_TILING_CONFIG(0u);
+        uint32_t sctl_reg = 0x34c0u + DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL(0u);
+        uint32_t mcfg_reg = 0x34c0u + DCN41_HUBP_DCHUBP_MCACHEID_CONFIG(0u);
+        uint32_t mspl_reg = 0x34c0u + DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE(0u);
+
+        /* Linear + DCC=0 -> OK; Linear + DCC=1 -> DCN41_E_STATE */
+        hw->regs[tile_reg] = 0u;
+        hw->regs[sctl_reg] = 0u;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+        hw->regs[sctl_reg] = DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+        /* SW_64KB_2D (3) + PRIMARY_SURFACE_DCC_EN=1 -> OK; SECONDARY_SURFACE_DCC_EN=1 -> DCN41_E_STATE */
+        hw->regs[tile_reg] = 3u;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+        hw->regs[sctl_reg] = DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK |
+                             DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__SECONDARY_SURFACE_DCC_EN_MASK;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+        /* Program DCC=1 + mcache IDs (first=0, second=1, split=1920) */
+        hw->regs[sctl_reg] = 0u;
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, true, 0u, 1u, 1920u), DCN41_OK);
+        EXPECT_EQ_U64(hw->regs[sctl_reg] & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK,
+                      DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_1H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_1H_P0__SHIFT, 0u);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_2H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_2H_P0__SHIFT, 1u);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_1H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_1H_P0__SHIFT, 0xFu);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_2H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_2H_P0__SHIFT, 0xFu);
+        EXPECT_EQ_U64(hw->regs[mspl_reg] & DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE__VIEWPORT_MCACHE_SPLIT_COORDINATE_MASK,
+                      1920u);
+
+        /* Reject invalid mcache ID > 15 or bad pipe */
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, true, 16u, 1u, 1920u), DCN41_E_ARG);
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, DCN41_NUM_PIPES, true, 0u, 1u, 1920u), DCN41_E_INST);
+
+        /* Disable DCC -> clears PRIMARY_SURFACE_DCC_EN and resets mcache regs to 0xFFFFFFFF */
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, false, 0xFu, 0xFu, 0xFFFFu), DCN41_OK);
+        EXPECT_EQ_U64(hw->regs[sctl_reg] & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK, 0u);
+        EXPECT_EQ_U64(hw->regs[mcfg_reg], 0xFFFFFFFFu);
+        EXPECT_EQ_U64(hw->regs[mspl_reg], 0xFFFFFFFFu);
+    }
 }
 
 static void test_otg_operations(struct mock_hw *hw)
@@ -599,7 +666,7 @@ static void test_otg_operations(struct mock_hw *hw)
     mock_reset(hw);
     EXPECT_EQ_INT(init_std_dev(&dev, hw), DCN41_OK);
 
-    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, 11 status reads + 10 udelay(1) */
+    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, polls 10x10us, and MUST release lock bit */
     mock_clear_log(hw);
     EXPECT_EQ_INT(dcn41_otg_lock(&dev, 2u), DCN41_E_TIMEOUT);
     {
@@ -612,15 +679,17 @@ static void test_otg_operations(struct mock_hw *hw)
                        DCN41_OTG_OTG_GLOBAL_CONTROL2__OTG_MASTER_UPDATE_LOCK_SEL__SHIFT;
 
         EXPECT_EQ_U64(sel, 2u);
+        EXPECT_EQ_U64(hw->regs[lock_addr] &
+                      DCN41_OTG_OTG_MASTER_UPDATE_LOCK__OTG_MASTER_UPDATE_LOCK_MASK, 0u);
         for (uint32_t i = 0u; i < hw->nops; i++) {
             if (hw->log[i].kind == 'D') {
-                EXPECT_EQ_U64(hw->log[i].val, 1u);
+                EXPECT_EQ_U64(hw->log[i].val, 10u);
                 delays++;
             } else if (hw->log[i].kind == 'R' && hw->log[i].addr == lock_addr) {
                 lock_reads++;
             }
         }
-        /* 1 initial RMW read + 10 or 11 status poll reads depending on loop structure */
+        /* 11 status poll reads + 10 udelay(10) before rollback unlock write */
         EXPECT_EQ_U64(delays, 10u);
         EXPECT_TRUE(lock_reads == 11u || lock_reads == 12u);
     }

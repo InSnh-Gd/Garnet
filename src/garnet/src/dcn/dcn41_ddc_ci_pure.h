@@ -516,11 +516,23 @@ struct DisplayDdcState {
         return false;
     }
 
+    bool in_write_cooldown(ParamId p, uint64_t nowMs) const {
+        if (p >= kParamCount || ch[p].lastWriteMs == 0u) return false;
+        return (nowMs < ch[p].lastWriteMs) || (nowMs - ch[p].lastWriteMs < kReadCacheThrottleMs);
+    }
+
     bool should_probe_on_update(uint64_t nowMs) const {
         if (!breaker.allows_io(nowMs)) return false;
         if (!has_any_verified_param()) {
             return (lastProbeAttemptMs == 0u) ||
                    (nowMs >= lastProbeAttemptMs + kReadCacheThrottleMs);
+        }
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            const auto p = static_cast<ParamId>(i);
+            if (!ch[i].supported) continue;
+            if (ch[i].pendingDirty || ch[i].writeInFlight || in_write_cooldown(p, nowMs)) {
+                return false;
+            }
         }
         for (uint32_t i = 0u; i < kParamCount; ++i) {
             if (should_refresh_read_cache(static_cast<ParamId>(i), nowMs)) {
@@ -530,11 +542,17 @@ struct DisplayDdcState {
         return false;
     }
 
-    void set_hdr10_active(bool active) {
+    bool set_hdr10_active(bool active) {
+        const bool exitedHdr = hdr10Active && !active;
         hdr10Active = active;
         if (!active) {
             hdrBrightnessLocked = false;
+            if (exitedHdr) {
+                breaker.reset();
+                reset_probe_retries();
+            }
         }
+        return exitedHdr;
     }
 
     bool has_any_verified_param() const {
@@ -552,22 +570,32 @@ struct DisplayDdcState {
 
     // Apply hardware Get-VCP probe result for a continuous VCP (0x10, 0x12, 0x62).
     // Fails closed if checksum/framing/range is invalid so non-DDC displays expose nothing.
+    // Never clobbers cachedValue/targetValue while a write is pending, in flight, or settling.
     bool apply_continuous_probe(ParamId p, const VcpReply &reply, uint64_t nowMs) {
         if (p != kParamBrightness && p != kParamContrast && p != kParamSpeakerVolume) return false;
+        const bool busy = ch[p].pendingDirty || ch[p].writeInFlight;
         if (!vcp_reply_sane(reply)) {
+            if (busy) {
+                return ch[p].supported;
+            }
             ch[p].supported = false;
             ch[p].maxValue = 0u;
             return false;
         }
         ch[p].supported = true;
         ch[p].maxValue = reply.maxValue;
-        ch[p].cachedValue = reply.curValue;
-        if (!ch[p].pendingDirty) {
+        if (!busy && !in_write_cooldown(p, nowMs)) {
+            ch[p].cachedValue = reply.curValue;
             ch[p].targetValue = reply.curValue;
+            ch[p].lastProbeMs = nowMs;
+        } else if (ch[p].cachedValue > ch[p].maxValue) {
+            ch[p].cachedValue = ch[p].maxValue;
+            if (!ch[p].pendingDirty) {
+                ch[p].targetValue = ch[p].maxValue;
+            }
         }
-        ch[p].lastProbeMs = nowMs;
-        if (p == kParamSpeakerVolume && reply.curValue > 0u) {
-            savedVolumeBeforeMute = reply.curValue;
+        if (p == kParamSpeakerVolume && ch[p].cachedValue > 0u) {
+            savedVolumeBeforeMute = ch[p].cachedValue;
         }
         breaker.record_success();
         return true;
@@ -577,40 +605,44 @@ struct DisplayDdcState {
     // If 0x8D is unsupported, automatically falls back to saving/restoring VCP 0x62 = 0
     // ONLY when VCP 0x62 was itself hardware-verified.
     bool apply_mute_probe(const VcpReply &reply8D, uint64_t nowMs) {
+        const bool muteBusy = ch[kParamAudioMute].pendingDirty || ch[kParamAudioMute].writeInFlight;
+        const bool muteProtected = muteBusy || in_write_cooldown(kParamAudioMute, nowMs);
         if (vcp_mute_reply_sane(reply8D)) {
             muteViaVcp8D = true;
             muteFallbackToVol62 = false;
             const uint16_t cur = static_cast<uint16_t>(reply8D.curValue & 0xFFu);
-            muted = (cur == kAudioMuteOn);
             ch[kParamAudioMute].supported = true;
             ch[kParamAudioMute].maxValue = kAudioMuteOff;
-            ch[kParamAudioMute].cachedValue = cur;
-            if (!ch[kParamAudioMute].pendingDirty) {
+            if (!muteProtected) {
+                muted = (cur == kAudioMuteOn);
+                ch[kParamAudioMute].cachedValue = cur;
                 ch[kParamAudioMute].targetValue = cur;
+                ch[kParamAudioMute].lastProbeMs = nowMs;
             }
-            ch[kParamAudioMute].lastProbeMs = nowMs;
             breaker.record_success();
             return true;
         }
         muteViaVcp8D = false;
         if (ch[kParamSpeakerVolume].supported) {
             muteFallbackToVol62 = true;
-            muted = (ch[kParamSpeakerVolume].cachedValue == 0u);
-            if (!muted) {
-                savedVolumeBeforeMute = ch[kParamSpeakerVolume].cachedValue;
-            }
             ch[kParamAudioMute].supported = true;
             ch[kParamAudioMute].maxValue = kAudioMuteOff;
-            ch[kParamAudioMute].cachedValue = muted ? kAudioMuteOn : kAudioMuteOff;
-            if (!ch[kParamAudioMute].pendingDirty) {
+            if (!muteProtected) {
+                muted = (ch[kParamSpeakerVolume].cachedValue == 0u);
+                if (!muted) {
+                    savedVolumeBeforeMute = ch[kParamSpeakerVolume].cachedValue;
+                }
+                ch[kParamAudioMute].cachedValue = muted ? kAudioMuteOn : kAudioMuteOff;
                 ch[kParamAudioMute].targetValue = ch[kParamAudioMute].cachedValue;
+                ch[kParamAudioMute].lastProbeMs = nowMs;
             }
-            ch[kParamAudioMute].lastProbeMs = nowMs;
             return true;
         }
         muteFallbackToVol62 = false;
-        ch[kParamAudioMute].supported = false;
-        ch[kParamAudioMute].maxValue = 0u;
+        if (!muteBusy) {
+            ch[kParamAudioMute].supported = false;
+            ch[kParamAudioMute].maxValue = 0u;
+        }
         return false;
     }
 
@@ -636,6 +668,8 @@ struct DisplayDdcState {
                     muted = false;
                     ch[kParamAudioMute].cachedValue = kAudioMuteOff;
                     ch[kParamAudioMute].targetValue = kAudioMuteOff;
+                    ch[kParamAudioMute].lastWriteMs = nowMs;
+                    ch[kParamAudioMute].lastProbeMs = nowMs;
                 }
             }
         }
@@ -643,6 +677,8 @@ struct DisplayDdcState {
         ch[p].targetValue = val;
         ch[p].cachedValue = val;
         ch[p].pendingDirty = true;
+        ch[p].lastWriteMs = nowMs;
+        ch[p].lastProbeMs = nowMs;
         if (outClamped) *outClamped = val;
         return true;
     }
@@ -733,18 +769,28 @@ struct DisplayDdcState {
             ch[w.param].writeInFlight = false;
         }
         if (st == XferStatus::kOk) {
-            ch[w.param].lastWriteMs = nowMs;
+            if (w.param < kParamCount) {
+                ch[w.param].lastWriteMs = nowMs;
+                ch[w.param].lastProbeMs = nowMs;
+            }
             if (w.param == kParamAudioMute && muteFallbackToVol62 &&
-                ch[kParamSpeakerVolume].supported) {
+                ch[kParamSpeakerVolume].supported &&
+                !ch[kParamSpeakerVolume].pendingDirty &&
+                !ch[kParamSpeakerVolume].writeInFlight) {
                 ch[kParamSpeakerVolume].cachedValue = w.wireValue;
+                ch[kParamSpeakerVolume].targetValue = w.wireValue;
+                ch[kParamSpeakerVolume].lastWriteMs = nowMs;
+                ch[kParamSpeakerVolume].lastProbeMs = nowMs;
             }
             breaker.record_success();
             return;
         }
         if (w.isHdrBrightness && (st == XferStatus::kNack || st == XferStatus::kVcpUnsupported)) {
             // Many HDR10 monitors lock OSD luminance; gate HDR brightness without tripping global breaker.
-            hdrBrightnessLocked = true;
-            ch[kParamBrightness].pendingDirty = false;
+            if (hdr10Active) {
+                hdrBrightnessLocked = true;
+                ch[kParamBrightness].pendingDirty = false;
+            }
             return;
         }
         if (st == XferStatus::kNack || st == XferStatus::kTimeout || st == XferStatus::kAborted) {
@@ -752,9 +798,11 @@ struct DisplayDdcState {
         }
     }
 
-    // 0 Hz idle polling: UI read refresh is strictly throttled to >= 2000 ms.
+    // 0 Hz idle polling: UI read refresh is strictly throttled to >= 2000 ms
+    // and suppressed while a write is pending, in flight, or settling.
     bool should_refresh_read_cache(ParamId p, uint64_t nowMs) const {
         if (p >= kParamCount || !ch[p].supported || !breaker.allows_io(nowMs)) return false;
+        if (ch[p].pendingDirty || ch[p].writeInFlight || in_write_cooldown(p, nowMs)) return false;
         if (ch[p].lastProbeMs == 0u) return true;
         return nowMs >= ch[p].lastProbeMs + kReadCacheThrottleMs;
     }
@@ -785,6 +833,7 @@ struct DisplayDdcState {
         ch[p].cachedValue = clamped;
         ch[p].targetValue = clamped;
         ch[p].lastWriteMs = nowMs;
+        ch[p].lastProbeMs = nowMs;
         if (outUpdated) *outUpdated = p;
         return clamped != previous;
     }
@@ -859,6 +908,26 @@ inline VerifiedParamsSnapshot snapshot_verified_params(const DisplayDdcState &dd
     }
     snap.signature = sig;
     return snap;
+}
+
+// Decide whether an accepted doIntegerSet can rely on in-place mutation of IODisplay's
+// IODisplayParameters dictionary, or must republish a fresh merged dictionary to IORegistry.
+constexpr bool do_integer_set_needs_republish(bool updatedInPlace,
+                                              bool liveParamsMatched,
+                                              bool paramsPublished,
+                                              bool secondaryParamChanged) {
+    return !updatedInPlace || !liveParamsMatched || !paramsPublished || secondaryParamChanged;
+}
+
+// Decide whether a completed async write requires republishing IODisplayParameters to IORegistry.
+constexpr bool post_write_needs_display_sync(bool hasDisplay,
+                                             bool paramHandlerEnabled,
+                                             bool snapHasAny,
+                                             bool paramsPublished,
+                                             uint32_t publishedSignature,
+                                             uint32_t currentSignature) {
+    return hasDisplay && paramHandlerEnabled && snapHasAny &&
+           (!paramsPublished || publishedSignature != currentSignature);
 }
 
 // Populate a fresh private IODisplayParameters dictionary by preserving non-DDC entries
@@ -1757,6 +1826,61 @@ inline TransportResult dp_aux_execute(const DpAuxHw &hw, uint32_t auxInst, uint3
 
     res.status = XferStatus::kOk;
     return res;
+}
+
+// ---- Multi-Head Secondary DDC Routing & Topology Rebind Helpers --------------------------------
+
+inline uint32_t edid_fingerprint(const uint8_t *edid, size_t len) {
+    if (!edid || len == 0u) return 0u;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < len; ++i) {
+        h = (h ^ static_cast<uint32_t>(edid[i])) * 16777619u;
+    }
+    return (h == 0u) ? 1u : h;
+}
+
+struct SecondaryDdcBusKey {
+    bool isDp = false;
+    uint8_t ddcLine = 0u;
+    uint8_t auxInst = 0u;
+    uint8_t hpdInst = 0u;
+    uint32_t edidFingerprint = 0u;
+};
+
+enum class SecondaryDdcOnlineAction : uint8_t {
+    kNone = 0u,
+    kAttach,            // First attach on this framebuffer
+    kReattach,          // Transport changed (HDMI <-> DP): recreate GarnetI2CInterface bus type
+    kResetAndReconnect, // Same transport, but bus line/HPD or physical monitor EDID changed
+    kHpdReconnect,      // Same monitor/bus coming back online after disconnect/wake
+};
+
+// Decide how a secondary display slot updates GarnetDisplayDdc when coming online.
+constexpr SecondaryDdcOnlineAction decide_secondary_ddc_online_action(
+    uint32_t headIndex,
+    bool hasFb,
+    bool ddcAttached,
+    const SecondaryDdcBusKey &prev,
+    const SecondaryDdcBusKey &next) {
+    if (headIndex == 0u || headIndex >= kMaxHeads || !hasFb) {
+        return SecondaryDdcOnlineAction::kNone;
+    }
+    if (!ddcAttached) {
+        return SecondaryDdcOnlineAction::kAttach;
+    }
+    if (prev.isDp != next.isDp) {
+        return SecondaryDdcOnlineAction::kReattach;
+    }
+    const bool busChanged = prev.ddcLine != next.ddcLine ||
+                            prev.auxInst != next.auxInst ||
+                            prev.hpdInst != next.hpdInst;
+    const bool edidChanged = prev.edidFingerprint != 0u &&
+                             next.edidFingerprint != 0u &&
+                             prev.edidFingerprint != next.edidFingerprint;
+    if (busChanged || edidChanged) {
+        return SecondaryDdcOnlineAction::kResetAndReconnect;
+    }
+    return SecondaryDdcOnlineAction::kHpdReconnect;
 }
 
 }  // namespace rdna4ddc

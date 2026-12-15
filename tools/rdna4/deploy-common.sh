@@ -48,6 +48,92 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 
+# FAT32 cluster rounding + backup headroom floor (4096 KiB = 4 MiB).
+GARNET_ESP_SPACE_MARGIN_KIB=4096
+
+# Disk usage of a file or directory in KiB (0 if absent). Bash 3.2 + GNU/BSD portable.
+path_kib() {  # $1 path -> stdout integer KiB
+    local p=$1 out
+    if [ -z "$p" ] || { [ ! -e "$p" ] && [ ! -L "$p" ]; }; then
+        printf '0\n'
+        return 0
+    fi
+    out=$(du -sk "$p" 2>/dev/null | awk '{print $1; exit}') || out=
+    case "$out" in
+        ''|*[!0-9]*) fail "Unable to measure disk usage for $p" ;;
+    esac
+    printf '%s\n' "$out"
+}
+
+# Available free space on an ESP mount/directory in KiB via POSIX df -kP.
+# Test hook: GARNET_ESP_FREE_KIB_OVERRIDE overrides the df query with a non-negative integer KiB.
+esp_available_kib() {  # $1 esp_path -> stdout integer KiB
+    local esp=$1 avail
+    if [ -n "${GARNET_ESP_FREE_KIB_OVERRIDE:-}" ]; then
+        avail=$GARNET_ESP_FREE_KIB_OVERRIDE
+        case "$avail" in
+            ''|*[!0-9]*) fail "Invalid GARNET_ESP_FREE_KIB_OVERRIDE: $avail" ;;
+        esac
+        printf '%s\n' "$avail"
+        return 0
+    fi
+    avail=$(df -kP "$esp" 2>/dev/null | awk 'NR==2 {print $4; exit}') || avail=
+    case "$avail" in
+        ''|*[!0-9]*) fail "Unable to determine free space on ESP ($esp)" ;;
+    esac
+    printf '%s\n' "$avail"
+}
+
+# Preflight ESP free space before mutating EFI/OC/{Kexts,Tools,config.plist}.
+# Usage: check_esp_free_space ESP_PATH [MARGIN_KIB] -- SRC1 DEST1 [SRC2 DEST2 ...]
+# Net required KiB = max(MARGIN_KIB, sum(du -sk SRC) - sum(du -sk existing DEST) + MARGIN_KIB).
+# Fails closed with zero ESP mutations when available KiB < needed KiB.
+check_esp_free_space() {
+    local esp=$1 margin=$GARNET_ESP_SPACE_MARGIN_KIB
+    shift
+    if [ $# -gt 0 ] && [ "$1" != "--" ]; then
+        margin=$1
+        shift
+    fi
+    case "$margin" in
+        ''|*[!0-9]*) fail "Invalid ESP space margin: $margin" ;;
+    esac
+    [ $# -gt 0 ] && [ "$1" = "--" ] && shift
+    [ $(( $# % 2 )) -eq 0 ] || fail "check_esp_free_space requires SRC DEST pairs"
+
+    local staged_kib=0 replaced_kib=0 src dst k
+    while [ $# -ge 2 ]; do
+        src=$1
+        dst=$2
+        shift 2
+        if [ -n "$src" ]; then
+            k=$(path_kib "$src")
+            staged_kib=$((staged_kib + k))
+        fi
+        if [ -n "$dst" ] && [ -e "$dst" ] && [ ! -L "$dst" ]; then
+            k=$(path_kib "$dst")
+            replaced_kib=$((replaced_kib + k))
+        fi
+    done
+
+    local net_delta=$((staged_kib - replaced_kib))
+    local needed_kib=$((net_delta + margin))
+    if [ "$needed_kib" -lt "$margin" ]; then
+        needed_kib=$margin
+    fi
+
+    local avail_kib
+    avail_kib=$(esp_available_kib "$esp")
+    if [ "$avail_kib" -lt "$needed_kib" ]; then
+        fail "Insufficient free space on ESP ($esp): ${avail_kib} KiB available, need at least ${needed_kib} KiB (staged ${staged_kib} KiB - replaced ${replaced_kib} KiB + ${margin} KiB margin). Free space on the EFI partition before retrying."
+    fi
+    ESP_FREE_PREFLIGHT_AVAIL_KIB=$avail_kib
+    ESP_FREE_PREFLIGHT_NEEDED_KIB=$needed_kib
+    ESP_FREE_PREFLIGHT_STAGED_KIB=$staged_kib
+    ESP_FREE_PREFLIGHT_REPLACED_KIB=$replaced_kib
+    return 0
+}
+
 # True when SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are disabled,
 # allowing writes/removals under /Library/GPUBundles (SF_RESTRICTED).
 sip_fs_protections_disabled() {
@@ -130,7 +216,7 @@ strip_args() {  # $1 boot-args -> stdout
     printf '%s\n' "${kept# }"
 }
 # Drop retired spellings and profile/installer-managed tokens while preserving user opt-in garnet-* flags
-# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-dual-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
+# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-multi-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
 strip_install_args() {  # $1 boot-args -> stdout
     local kept= flag
     for flag in $1; do

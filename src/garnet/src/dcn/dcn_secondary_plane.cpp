@@ -5,10 +5,39 @@
 // allowlist-enforced bringup/rollback driver, and BAR0 write helper.
 #include "dcn_secondary_plane.h"
 #include "dcn_internal.hpp"
+#include "dcn41_dml21_soc.h"
 #include "dcn41_hdmi_auto_pure.h"
+#include "../amd/native_disp.h"
 
 namespace rdna4dcn {
 namespace {
+
+struct SecPlaneDmlScratch {
+	rdna4atom::Board        board;
+	rdna4dal::ClockSnapshot clocks;
+	rdna4dml::Input         input;
+	rdna4dml::Result        result;
+};
+
+struct ScopedSecDmlScratch {
+	SecPlaneDmlScratch *ptr { nullptr };
+	~ScopedSecDmlScratch() {
+		if (ptr) IOFree(ptr, sizeof(*ptr));
+	}
+};
+
+rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
+	switch (rateCode) {
+		case 0x06u: return rdna4dml::Link::DpRbr;
+		case 0x0au: return rdna4dml::Link::DpHbr;
+		case 0x14u: return rdna4dml::Link::DpHbr2;
+		case 0x1eu: return rdna4dml::Link::DpHbr3;
+		case 0x01u: return rdna4dml::Link::DpUhbr10;
+		case 0x04u: return rdna4dml::Link::DpUhbr13_5;
+		case 0x02u: return rdna4dml::Link::DpUhbr20;
+		default:    return rdna4dml::Link::DpHbr2;
+	}
+}
 
 struct PlaneSlot {
 	SecondaryPlaneInfo     info {};
@@ -112,10 +141,13 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
                                             uint32_t primaryPipe,
                                             const rdna4edidmodes::DetailedTiming &timing,
                                             uint32_t plannedDetSegs,
-                                            SecondaryPlaneInfo *outInfo) {
+                                            SecondaryPlaneInfo *outInfo,
+                                            const SecondaryPlaneDmlInput *dmlOpt) {
 	if (outInfo) *outInfo = SecondaryPlaneInfo {};
+	const int32_t planeDepth = dmlOpt ? dmlOpt->planeDepth : 0;
 	if (!owner || displayIndex < 1u || displayIndex > GARNET_DISP_INDEX_MAX ||
-	    !owner->hasVerifiedBar0() || owner->bar0Phys == 0ULL) {
+	    !owner->hasVerifiedBar0() || owner->bar0Phys == 0ULL ||
+	    (planeDepth != 0 && planeDepth != 1)) {
 		return rdna4secplane::Status::InvalidArgs;
 	}
 	amdgpu::BringupContext *ctx = owner->bringupContext();
@@ -154,21 +186,27 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 		return rdna4secplane::Status::BufferOutsideBar0;
 	}
 
-	const uint64_t vramBase = owner->vramBase;
+	const uint64_t vramMc = ctx->gmc.vram_start;
+	if (vramMc == 0ULL) {
+		amdgpu::n1c_vram_free_excl(*ctx, allocB);
+		amdgpu::n1c_vram_free_excl(*ctx, allocA);
+		return rdna4secplane::Status::InvalidArgs;
+	}
 	uint64_t priMc = 0ULL;
 	uint64_t priBytes = 0ULL;
 	read_primary_surface_span(primaryPipe, &priMc, &priBytes);
 
 	// Also guard against boot console region if primary HUBP readback was unavailable.
 	uint64_t conOff = 0ULL, conLen = 0ULL;
-	if (priMc == 0ULL && owner->consoleGeometry(&conOff, &conLen, nullptr, nullptr, nullptr)) {
-		priMc = vramBase + conOff;
+	if (priMc == 0ULL && owner->consoleGeometry(&conOff, &conLen, nullptr, nullptr, nullptr) &&
+	    rdna4secplane::bar0_off_to_mc(vramMc, conOff, owner->bar0Limit, &priMc)) {
 		priBytes = conLen;
 	}
 
 	rdna4atom::Board atomBoard {};
+	const bool haveBoard = owner->validatedAtomBoard(&atomBoard);
 	const uint32_t refClkKhz =
-		(owner->validatedAtomBoard(&atomBoard) && atomBoard.crystalKhz != 0u)
+		(haveBoard && atomBoard.crystalKhz != 0u)
 		    ? atomBoard.crystalKhz
 		    : rdna4secplane::kDefaultRefClkKhz;
 
@@ -187,16 +225,84 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	cfg.vBlankEnd = (otgWords.vBlankStartEnd >> 16) & 0xFFFFu;
 	cfg.pixelClockKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ULL) / 1000ULL);
 	cfg.refClkKhz = refClkKhz;
-	cfg.plannedDetSegs = (plannedDetSegs >= rdna4det::kDisp2DetSegs)
-	                         ? plannedDetSegs
-	                         : rdna4det::kDisp2DetSegs;
+	cfg.plannedDetSegs = (plannedDetSegs > 0u) ? plannedDetSegs : rdna4det::kDisp2DetSegs;
+	cfg.planeDepth = planeDepth;
 	cfg.buffers.mcA = allocA.gpu_va;
 	cfg.buffers.mcB = allocB.gpu_va;
 	cfg.buffers.frameBytes = allocBytes;
-	cfg.buffers.vramMcBase = vramBase;
+	cfg.buffers.vramMcBase = vramMc;
 	cfg.buffers.bar0LimitBytes = owner->bar0Limit;
 	cfg.buffers.primaryMc = priMc;
 	cfg.buffers.primaryBytes = priBytes;
+
+	// Use caller-supplied DML 2.1 registers when available; otherwise heap-allocate
+	// scratch (keeping XNU kernel stack well under 16 KiB) and solve dynamically.
+	ScopedSecDmlScratch dmlScratch {};
+	if (dmlOpt && dmlOpt->dmlHubp && dmlOpt->dmlHubp->valid) {
+		cfg.dmlHubp = dmlOpt->dmlHubp;
+		cfg.dmlTtu = dmlOpt->dmlTtu;
+		cfg.dchubRefClkKhz = dmlOpt->dchubRefClkKhz;
+	} else {
+		if (dmlOpt && dmlOpt->dchubRefClkKhz != 0u) {
+			cfg.dchubRefClkKhz = dmlOpt->dchubRefClkKhz;
+		}
+		dmlScratch.ptr = static_cast<SecPlaneDmlScratch *>(IOMalloc(sizeof(SecPlaneDmlScratch)));
+		if (dmlScratch.ptr) {
+			bzero(dmlScratch.ptr, sizeof(*dmlScratch.ptr));
+			const amdgpu::AsicInfo *asic = amdgpu::asic_current();
+			if (asic && asic->id != amdgpu::AsicId::Unknown &&
+			    haveBoard &&
+			    dcn_dal_refresh_clock_snapshot(owner, &dmlScratch.ptr->clocks)) {
+				dmlScratch.ptr->board = atomBoard;
+				if (rdna4dml::prepareSoc(asic->id, dmlScratch.ptr->board, dmlScratch.ptr->clocks,
+				                         rdna4dml::PowerSource::AC, dmlScratch.ptr->input.soc)) {
+					if (cfg.dchubRefClkKhz == 0u) {
+						cfg.dchubRefClkKhz = dmlScratch.ptr->input.soc.references.dchubRefKHz;
+					}
+					dmlScratch.ptr->input.count = 1u;
+					dmlScratch.ptr->input.enableFams2 = false;
+					dmlScratch.ptr->input.enableSubVp = false;
+					auto &st = dmlScratch.ptr->input.streams[0];
+					st.hActive = timing.width;
+					st.hTotal = timing.hTotal();
+					st.hFront = timing.hSyncOffset;
+					st.hSync = timing.hSyncWidth;
+					st.vActive = timing.height;
+					st.vTotal = timing.vTotal();
+					st.vFront = timing.vSyncOffset;
+					st.vSync = timing.vSyncWidth;
+					st.pixelKHz = cfg.pixelClockKhz;
+					st.pitchPixels = pitchPx;
+					if (dmlOpt && dmlOpt->isDp) {
+						st.link = dp_rate_to_dml_link(dmlOpt->dpLinkRate);
+						st.bpc = dmlOpt->linkBpc ? dmlOpt->linkBpc : 8u;
+						st.lanes = (dmlOpt->dpLanes == 1u || dmlOpt->dpLanes == 2u || dmlOpt->dpLanes == 4u)
+						               ? dmlOpt->dpLanes
+						               : 4u;
+						st.dscSlices = dmlOpt->dscSlices;
+						st.dscBppX16 = dmlOpt->dscBppX16;
+					} else {
+						st.link = (dmlOpt && dmlOpt->isHdmiFrl)
+						              ? rdna4dml::Link::HdmiFrl
+						              : rdna4dml::Link::HdmiTmds;
+						st.bpc = (dmlOpt && dmlOpt->linkBpc) ? dmlOpt->linkBpc : 8u;
+						st.lanes = 0u;
+						st.dscSlices = 0u;
+						st.dscBppX16 = 0u;
+					}
+					st.cursorWidth = 64u;
+					if (rdna4dml::solve(dmlScratch.ptr->input, dmlScratch.ptr->result) &&
+					    dmlScratch.ptr->result.streams[0].mainHubpRegs[0].valid) {
+						cfg.dmlHubp = &dmlScratch.ptr->result.streams[0].mainHubpRegs[0];
+						cfg.dmlTtu = &dmlScratch.ptr->result.streams[0].lumaTtu[0];
+					} else {
+						RDNA4LOG("secplane: index=%u dynamic DML2.1 solve failed for %ux%u@%ukHz, using fallback",
+						         displayIndex, timing.width, timing.height, cfg.pixelClockKhz);
+					}
+				}
+			}
+		}
+	}
 
 	const rdna4secplane::Status bufCheck = rdna4secplane::validate_secondary_buffers(cfg.buffers);
 	if (bufCheck != rdna4secplane::Status::Ok) {
@@ -210,8 +316,14 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 		return bufCheck;
 	}
 
-	const uint64_t vramOffA = allocA.gpu_va - vramBase;
-	const uint64_t vramOffB = allocB.gpu_va - vramBase;
+	uint64_t vramOffA = 0ULL;
+	uint64_t vramOffB = 0ULL;
+	if (!rdna4secplane::mc_to_bar0_off(vramMc, allocA.gpu_va, allocBytes, owner->bar0Limit, &vramOffA) ||
+	    !rdna4secplane::mc_to_bar0_off(vramMc, allocB.gpu_va, allocBytes, owner->bar0Limit, &vramOffB)) {
+		amdgpu::n1c_vram_free_excl(*ctx, allocB);
+		amdgpu::n1c_vram_free_excl(*ctx, allocA);
+		return rdna4secplane::Status::BufferOutsideBar0;
+	}
 	zero_vram_bar0(owner, vramOffA, rawFrameBytes);
 	zero_vram_bar0(owner, vramOffB, rawFrameBytes);
 
@@ -261,6 +373,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	info.mcB = allocB.gpu_va;
 	info.aperPhysA = owner->bar0Phys + vramOffA;
 	info.plannedDetSegs = cfg.plannedDetSegs;
+	info.planeDepth = planeDepth;
 
 	ensure_sec_lock();
 	if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
@@ -274,11 +387,13 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
 
 	if (outInfo) *outInfo = info;
-	RDNA4LOG("secplane: index=%u pipe=%u otg=%u %ux%u pitch=%u mcA=%#llx mcB=%#llx det=%u READY",
+	RDNA4LOG("secplane: index=%u pipe=%u otg=%u %ux%u pitch=%u mcA=%#llx mcB=%#llx det=%u dml=%u depth=%d READY",
 	         displayIndex, pipe, otg, info.width, info.height, info.pitchBytes,
 	         static_cast<unsigned long long>(info.mcA),
 	         static_cast<unsigned long long>(info.mcB),
-	         hwRes.observedDetCur);
+	         hwRes.observedDetCur,
+	         (cfg.dmlHubp && cfg.dmlHubp->valid) ? 1u : 0u,
+	         planeDepth);
 	return rdna4secplane::Status::Ok;
 }
 
@@ -308,6 +423,7 @@ bool teardownSecondaryPlane(GarnetDriver *owner, uint32_t displayIndex) {
 			drained = false;
 		}
 	}
+	rdna4disp_on_secondary_teardown(displayIndex, drained);
 
 	amdgpu::BringupContext *ctx = drv ? drv->bringupContext() : nullptr;
 	if (ctx && drained) {

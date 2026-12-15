@@ -7,8 +7,8 @@
  * Strict per-pass eligibility classifier (auto-falling back to RADV for
  * Gaussian blur, CoreImage/QuartzCore custom filters, 3D perspective,
  * unsupported blends/formats, MSAA/MRT, or depth/stencil), lightweight
- * GFX1200/GFX1201 KGQ 2D & compute-composite PM4 builder, and SDMA / DCN
- * direct scanout (RDNA4N_SEL_SCAN_PRESENT) metadata planner.
+ * GFX1200/GFX1201 KGQ 2D & compute-composite PM4 builder, and SDMA
+ * direct-copy metadata planner.
  */
 #ifndef GARNET_METAL_PM4_GM_PM4_WS2D_H
 #define GARNET_METAL_PM4_GM_PM4_WS2D_H
@@ -112,13 +112,11 @@ typedef struct {
     const char                  *ws_env_override;/* NULL => getenv("GARNET_NATIVE_PM4_WS") (default OFF) */
 } gm_pm4_ws2d_pass_desc_t;
 
-/* Integrated SDMA copy & DCN direct scanout (RDNA4N_SEL_SCAN_PRESENT) metadata. */
+/* Integrated SDMA copy metadata for single-layer full-frame opaque identity blits. */
 typedef struct {
     bool                 use_sdma_direct_copy; /* Single full-frame opaque identity blit */
     bool                 need_sdma_gcr_rinse;
     uint32_t             sdma_gcr_cntl;        /* 0xC3A1 when rinse required */
-    bool                 scanout_eligible;     /* Eligible for RDNA4N_SEL_SCAN_PRESENT */
-    struct rdna4n_scan_reg scan_reg;           /* Populated when scanout_eligible */
 } gm_pm4_ws2d_present_meta_t;
 
 typedef struct {
@@ -165,7 +163,7 @@ bool gm_pm4_ws2d_encode_cb_info(uint32_t mtl_format, bool linear, uint32_t *out_
 gm_pm4_status_t gm_pm4_ws2d_can_handle(const gm_pm4_ws2d_pass_desc_t *pass,
                                        gm_pm4_fallback_reason_t *out_reason);
 
-/* Evaluates SDMA direct copy & DCN direct scanout (SCAN_PRESENT) metadata for a pass. */
+/* Evaluates SDMA direct copy metadata for a pass. */
 gm_pm4_status_t gm_pm4_ws2d_plan_present(const gm_pm4_ws2d_pass_desc_t *pass,
                                          gm_pm4_ws2d_present_meta_t *out_meta);
 

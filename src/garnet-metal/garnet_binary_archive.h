@@ -736,8 +736,6 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
         if (h.vk_cache_size > RDNA4BA_MAX_ENTRY_PAYLOAD) return RDNA4BA_ERR_BOUNDS;
         if (h.vk_cache_offset != cursor || h.vk_cache_size > h.total_size - cursor)
             return RDNA4BA_ERR_BOUNDS;
-        if (rdna4crc32(0, buf + h.vk_cache_offset, (size_t)h.vk_cache_size) != h.vk_cache_crc32)
-            return RDNA4BA_ERR_ARCHIVE_CRC;
         cursor += h.vk_cache_size;
     }
 
@@ -746,6 +744,9 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
     if (h.vk_cache_size > 0) {
         rdna4ba_status_t st = rdna4ba_set_vk_cache(&tmp, buf + h.vk_cache_offset, (size_t)h.vk_cache_size);
         if (st != RDNA4BA_OK) { rdna4ba_destroy(&tmp); return st; }
+        if (tmp.vk_cache_crc32 != h.vk_cache_crc32) {
+            rdna4ba_destroy(&tmp); return RDNA4BA_ERR_ARCHIVE_CRC;
+        }
     }
 
     const uint32_t allowed_flags = (h.format_version == RDNA4BA_FORMAT_VERSION_V1)
@@ -772,12 +773,10 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
         if (d.payload_offset != cursor || d.payload_size > h.total_size - cursor) {
             rdna4ba_destroy(&tmp); return RDNA4BA_ERR_BOUNDS;
         }
-        uint32_t got_crc = d.payload_size ? rdna4crc32(0, buf + d.payload_offset, (size_t)d.payload_size) : 0u;
-        if (got_crc != d.payload_crc32) {
-            rdna4ba_destroy(&tmp); return RDNA4BA_ERR_ENTRY_CRC;
-        }
         if (rdna4ba_find_index(&tmp, d.kind, d.key_u64, d.key_sha) >= 0) {
-            rdna4ba_destroy(&tmp); return RDNA4BA_ERR_DUPLICATE;
+            const uint32_t crc = rdna4crc32(0, buf + d.payload_offset, (size_t)d.payload_size);
+            rdna4ba_destroy(&tmp);
+            return crc != d.payload_crc32 ? RDNA4BA_ERR_ENTRY_CRC : RDNA4BA_ERR_DUPLICATE;
         }
 
         const uint8_t *p = buf + d.payload_offset;
@@ -796,6 +795,9 @@ static inline rdna4ba_status_t rdna4ba_deserialize(const void *raw, size_t len,
 
         rdna4ba_status_t st = rdna4ba_put(&tmp, &v);
         if (st != RDNA4BA_OK) { rdna4ba_destroy(&tmp); return st; }
+        if (tmp.entries[i].payload_crc32 != d.payload_crc32) {
+            rdna4ba_destroy(&tmp); return RDNA4BA_ERR_ENTRY_CRC;
+        }
         cursor += d.payload_size;
     }
 

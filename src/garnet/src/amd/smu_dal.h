@@ -34,6 +34,15 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
                                          uint32_t dispClkKhz, uint32_t dppClkKhz,
                                          uint32_t maxDispKhz = 0u, uint32_t maxDppKhz = 0u,
                                          rdna4dal::Decoded *afterOut = nullptr);
+kern_return_t smu_dal_set_pipe_display_clocks(const DeviceContext &dev,
+                                              uint32_t otgIdx,
+                                              uint32_t dispClkKhz, uint32_t dppClkKhz,
+                                              uint32_t maxDispKhz = 0u, uint32_t maxDppKhz = 0u,
+                                              rdna4dal::Decoded *afterOut = nullptr);
+void          smu_dal_record_pipe_display_clocks(uint32_t otgIdx,
+                                                 uint32_t dispClkKhz, uint32_t dppClkKhz);
+void          smu_dal_clear_pipe_display_clocks(uint32_t otgIdx);
+void          smu_dal_reset_pipe_display_clocks();
 kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out);
 kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_result *out);
 

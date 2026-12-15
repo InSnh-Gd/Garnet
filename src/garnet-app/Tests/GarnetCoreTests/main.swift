@@ -750,6 +750,7 @@ struct GarnetCoreTestsRunner {
         var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
+        var failChmodPathSuffix: String? = nil
         var failGarnetTest = false
         var nvramWatchdogValue: String?
         var nvramRecoverActionValue: String?
@@ -760,6 +761,9 @@ struct GarnetCoreTestsRunner {
         var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n  {\n    \"Garnet,HDAUState\" = \"ready\"\n  }\n"
         var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
         var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
+        var unameAllStdout: String?
+        var scutilValues: [String: String] = [:]
+        var logUnified30mStdout: String?
         var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
@@ -774,6 +778,29 @@ struct GarnetCoreTestsRunner {
         var sqliteLegacyElectionByPath: [String: String] = [:]
         var sqliteExitCode: Int32 = 0
         var calls: [(exe: String, args: [String])] = []
+        var recordedTimeouts: [(exe: String, args: [String], timeout: TimeInterval?)] = []
+        var timeoutPredicate: ((String, [String]) -> Bool)? = nil
+
+        func run(
+            _ executable: String,
+            arguments: [String],
+            environment: [String: String]?,
+            timeoutSeconds: TimeInterval?,
+            maxOutputBytes: Int?
+        ) -> CommandResult {
+            recordedTimeouts.append((executable, arguments, timeoutSeconds))
+            if let pred = timeoutPredicate, pred(executable, arguments) {
+                calls.append((executable, arguments))
+                let desc = timeoutSeconds.map { "\(Int($0.rounded(.up)))s" } ?? "0s"
+                return CommandResult(
+                    exitCode: 124,
+                    stdout: "",
+                    stderr: "command timed out after \(desc)",
+                    timedOut: true
+                )
+            }
+            return run(executable, arguments: arguments, environment: environment)
+        }
 
         func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
             calls.append((executable, arguments))
@@ -782,6 +809,12 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/sbin/chown" {
                 return ProcessCommandRunner().run(executable, arguments: arguments, environment: environment)
+            }
+            if executable == "/bin/chmod" {
+                if let suffix = failChmodPathSuffix, arguments.contains(where: { $0.hasSuffix(suffix) }) {
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "injected chmod failure for \(suffix)")
+                }
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if executable == "/usr/bin/sw_vers" {
                 if arguments == ["-productVersion"] { return CommandResult(exitCode: 0, stdout: productVersion, stderr: "") }
@@ -840,7 +873,16 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: Error getting variable")
             }
             if executable == "/usr/bin/uname" {
+                if arguments == ["-a"], let out = unameAllStdout {
+                    return CommandResult(exitCode: 0, stdout: out, stderr: "")
+                }
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
+            }
+            if executable == "/usr/sbin/scutil" {
+                if arguments.count == 2 && arguments[0] == "--get", let val = scutilValues[arguments[1]] {
+                    return CommandResult(exitCode: 0, stdout: val + "\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "scutil: not set")
             }
             if executable == "/usr/sbin/sysctl" {
                 if arguments.contains("kern.bootargs") {
@@ -983,6 +1025,9 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/bin/log" {
                 if arguments.contains("24h"), let hist = logBootHistory24hStdout {
                     return CommandResult(exitCode: 0, stdout: hist, stderr: "")
+                }
+                if arguments.contains("30m"), let unified = logUnified30mStdout {
+                    return CommandResult(exitCode: 0, stdout: unified, stderr: "")
                 }
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
@@ -2077,7 +2122,7 @@ struct GarnetCoreTestsRunner {
             "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
             "garnet-idle-dpm=0", "garnet-uclk-pin=1",
             "garnet-vrr=0", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
-            "garnet-dmcub-fw=0", "garnet-dual-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
+            "garnet-dmcub-fw=0", "garnet-multi-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
         ]
         var seededRoot = reconfRoot
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -2102,7 +2147,7 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-jpeg]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mst]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dmcub-fw]" })
-              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mes-umq]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
@@ -2303,13 +2348,26 @@ struct GarnetCoreTestsRunner {
         check("GarnetPCIBarCompat.kext NEVER placed in /Library/Extensions", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetPCIBarCompat.kext").path))
         check("Vulkan ICD omitted when installVulkanICD=false", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
         check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
-        check("Installer enforces go-w,a+rX (o+r) permissions on GarnetMetal.bundle and kexts",
-              mock.calls.contains(where: {
-                  $0.exe == "/bin/chmod"
-                  && $0.args.count == 5
-                  && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
-                  && $0.args[4].hasSuffix("/Library/GPUBundles/GarnetMetal.bundle")
-              }))
+        let kextChmodIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/bin/chmod"
+            && $0.args.count == 4
+            && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
+            && $0.args[2].hasSuffix("/Library/Extensions/Garnet.kext")
+            && $0.args[3].hasSuffix("/Library/Extensions/GarnetAccel.kext")
+        })
+        let kmCreateIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/usr/bin/kmutil" && $0.args.first == "create"
+        })
+        let metalChmodIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/bin/chmod"
+            && $0.args.count == 3
+            && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
+            && $0.args[2].hasSuffix("/Library/GPUBundles/GarnetMetal.bundle")
+        })
+        check("Installer enforces go-w,a+rX (o+r) permissions on kexts before kmutil create and on GarnetMetal.bundle after kmutil create",
+              kextChmodIdx != nil && kmCreateIdx != nil && metalChmodIdx != nil
+              && (kextChmodIdx ?? Int.max) < (kmCreateIdx ?? -1)
+              && (kmCreateIdx ?? Int.max) < (metalChmodIdx ?? -1))
 
         // Denylist persistence + upgrade test
         let mockApp = tempRoot.appendingPathComponent("MockHeavyApp.app")
@@ -2912,7 +2970,7 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-vrr=0")
               && killText.contains("garnet-mst=0")
               && killText.contains("garnet-hdmi-frl=1")
-              && killText.contains("garnet-dual-display=0")
+              && killText.contains("garnet-multi-display=0")
               && killText.contains("garnet-dmubcmd=0")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
@@ -3135,6 +3193,22 @@ struct GarnetCoreTestsRunner {
         check("Installer refuses symlinked /usr/local/share/vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFDirSymlink)
         try fm.removeItem(at: afmfImplicitLink)
 
+        // 1b. With optional/afmf present, symlinked /usr/local/share/vulkan also fails closed
+        try fm.removeItem(at: afmfVulkanShare)
+        try fm.createSymbolicLink(at: afmfVulkanShare, withDestinationURL: afmfOutside)
+        var refusedAFMFShareSymlink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.symlinkRefused {
+            refusedAFMFShareSymlink = true
+        }
+        check("Installer refuses symlinked /usr/local/share/vulkan when optional/afmf is present", refusedAFMFShareSymlink)
+        try fm.removeItem(at: afmfVulkanShare)
+
         // 2. With installVulkanICD=false, optional/afmf is STILL planned and installed atomically (0755/0644) and codesign-verified
         let afmfDry = try SystemDiskInstaller.install(
             payloadURL: afmfFix.payloadDir,
@@ -3224,6 +3298,50 @@ struct GarnetCoreTestsRunner {
             rejectedBadAFMF = true
         }
         check("Installer rejects optional/afmf manifest with wrong library_path", rejectedBadAFMF)
+
+        // 6. Without optional/afmf, foreign symlinked /usr/local/share/vulkan is tolerated cleanly
+        let noAfmfRoot = tempRoot.appendingPathComponent("sysroot-vulkan-share-symlink")
+        try fm.createDirectory(at: noAfmfRoot, withIntermediateDirectories: true)
+        let noAfmfFix = try buildSyntheticKCsAndPayload(root: noAfmfRoot, iopciData: iopci)
+        let noAfmfMock = MockCommandRunner()
+        let noAfmfEnv = HostEnvironment(
+            sysRoot: noAfmfRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: noAfmfMock,
+            effectiveUID: 501
+        )
+        let foreignVulkanOutside = tempRoot.appendingPathComponent("foreign-vulkan-share-outside")
+        try fm.createDirectory(at: foreignVulkanOutside, withIntermediateDirectories: true)
+        let noAfmfUsrLocalShare = noAfmfRoot.appendingPathComponent("usr/local/share")
+        try fm.createDirectory(at: noAfmfUsrLocalShare, withIntermediateDirectories: true)
+        let noAfmfVulkanShareLink = noAfmfUsrLocalShare.appendingPathComponent("vulkan")
+        try fm.createSymbolicLink(at: noAfmfVulkanShareLink, withDestinationURL: foreignVulkanOutside)
+
+        let noVkSymRes = try SystemDiskInstaller.install(
+            payloadURL: noAfmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: noAfmfEnv
+        )
+        let outsideAfterNoVk = (try? fm.contentsOfDirectory(atPath: foreignVulkanOutside.path)) ?? ["<err>"]
+        check("Installer without AFMF succeeds with installVulkanICD=false when /usr/local/share/vulkan is a symlink",
+              noVkSymRes.executed
+              && !noVkSymRes.vulkanICDInstalled
+              && outsideAfterNoVk.isEmpty)
+
+        let withVkSymRes = try SystemDiskInstaller.install(
+            payloadURL: noAfmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: true, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: noAfmfEnv
+        )
+        let outsideAfterWithVk = (try? fm.contentsOfDirectory(atPath: foreignVulkanOutside.path)) ?? ["<err>"]
+        check("Installer without AFMF succeeds with installVulkanICD=true when /usr/local/share/vulkan is a symlink without writing through it",
+              withVkSymRes.executed
+              && withVkSymRes.vulkanICDInstalled
+              && fm.fileExists(atPath: noAfmfEnv.url(forSystemPath: GarnetPaths.vulkanICDPath).path)
+              && fm.fileExists(atPath: noAfmfEnv.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
+              && outsideAfterWithVk.isEmpty
+              && withVkSymRes.message.contains("skipped optional /usr/local/share/vulkan/icd.d"))
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {
@@ -4048,28 +4166,36 @@ struct GarnetCoreTestsRunner {
               && parsedEFIs[1].openCoreConfigPath == nil)
     }
 
-    static func runDualDisplayTests(tempRoot: URL) throws {
-        // 1. Default-ON dual display: absent token reads true; enable strips redundant =1 and legacy manual tokens while preserving user args.
-        let ddDir = tempRoot.appendingPathComponent("oc-dual-display/EFI/OC")
-        try FileManager.default.createDirectory(at: ddDir, withIntermediateDirectories: true)
-        let cfgURL = ddDir.appendingPathComponent("config.plist")
+    static func runMultiDisplayTests(tempRoot: URL) throws {
+        // 1. Default-ON multi-display: absent token reads true; enable strips redundant =1, legacy garnet-dual-display=*, and legacy manual tokens while preserving user args.
+        let mdDir = tempRoot.appendingPathComponent("oc-multi-display/EFI/OC")
+        try FileManager.default.createDirectory(at: mdDir, withIntermediateDirectories: true)
+        let cfgURL = mdDir.appendingPathComponent("config.plist")
         let initialPlist = makeOCPlist(
-            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-dual-display=1 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
+            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-multi-display=1 garnet-dual-display=0 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
         )
         try writePlist(initialPlist, to: cfgURL)
 
-        let absentURL = ddDir.appendingPathComponent("config-dd-absent.plist")
+        let absentURL = mdDir.appendingPathComponent("config-md-absent.plist")
         try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 amfi=0x80"), to: absentURL)
-        let beforeAbsent = try OpenCoreValidator.readExperimentalDualDisplay(configURL: absentURL)
-        check("Dual display defaults ON when garnet-dual-display is absent", beforeAbsent)
+        let beforeAbsent = try OpenCoreValidator.readMultiDisplay(configURL: absentURL)
+        check("Multi-display defaults ON when garnet-multi-display is absent", beforeAbsent)
 
-        let enableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: true)
-        let afterEnable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        // Legacy alias compat: garnet-dual-display=0 disables when garnet-multi-display= is absent,
+        // while garnet-multi-display=1 takes precedence over legacy garnet-dual-display=0.
+        check("Legacy garnet-dual-display=0 disables multi-display when canonical arg is absent",
+              !OpenCoreValidator.multiDisplayEnabled(in: "-v garnet-dual-display=0"))
+        check("Canonical garnet-multi-display=1 overrides legacy garnet-dual-display=0",
+              OpenCoreValidator.multiDisplayEnabled(in: "-v garnet-dual-display=0 garnet-multi-display=1"))
+
+        let enableRes = try OpenCoreValidator.setMultiDisplay(targetURL: cfgURL, enabled: true)
+        let afterEnable = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
         let enableTokens = Set(enableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click enable strips redundant garnet-dual-display=1 and all 6 legacy tokens while preserving user args",
+        check("One-click enable strips redundant garnet-multi-display=1, legacy garnet-dual-display=*, and all 6 legacy tokens while preserving user args",
               enableRes.enabled
               && afterEnable
               && FileManager.default.fileExists(atPath: enableRes.backupPath)
+              && !enableTokens.contains(where: { $0.hasPrefix("garnet-multi-display") })
               && !enableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && enableTokens.contains("keepsyms=1")
               && enableTokens.contains("alcid=11")
@@ -4080,73 +4206,100 @@ struct GarnetCoreTestsRunner {
               })
               && enableRes.report.valid)
 
-        // 2. One-click disable writes garnet-dual-display=0 while preserving user args and explicit garnet-dmubcmd=0.
-        let dmubOffKeep = OpenCoreValidator.applyDualDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
-        check("applyDualDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
+        // 2. One-click disable writes garnet-multi-display=0 while preserving user args and explicit garnet-dmubcmd=0.
+        let dmubOffKeep = OpenCoreValidator.applyMultiDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
+        check("applyMultiDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
               dmubOffKeep.bootArgs.contains("garnet-dmubcmd=0") && dmubOffKeep.removedLegacy == ["garnet-disp2=1"])
 
-        let disableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: false)
-        let afterDisable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        let disableRes = try OpenCoreValidator.setMultiDisplay(targetURL: cfgURL, enabled: false)
+        let afterDisable = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
         let disableTokens = Set(disableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click disable writes garnet-dual-display=0 and preserves user args",
+        check("One-click disable writes garnet-multi-display=0 and preserves user args",
               !disableRes.enabled
               && !afterDisable
-              && disableTokens.contains("garnet-dual-display=0")
-              && !disableTokens.contains("garnet-dual-display=1")
+              && disableTokens.contains("garnet-multi-display=0")
+              && !disableTokens.contains("garnet-multi-display=1")
+              && !disableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && disableTokens.contains("keepsyms=1")
               && disableTokens.contains("alcid=11")
-              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" }))
 
-        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, and redundant legacy tokens.
-        let warnURL = ddDir.appendingPathComponent("config-dd-warn.plist")
-        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
+        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, legacy alias, and redundant legacy tokens.
+        let warnURL = mdDir.appendingPathComponent("config-md-warn.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-multi-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
         let warnRep = try OpenCoreValidator.validate(configURL: warnURL, mode: .full)
-        check("OC validate warns when legacy manual dual-display args coexist and marks garnet-dual-display=1 redundant info",
+        check("OC validate warns when legacy manual multi-display args coexist and marks garnet-multi-display=1 redundant info",
               warnRep.valid
-              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
-              && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" }))
+              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
+              && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display-legacy]" }))
 
-        let dmubOverrideURL = ddDir.appendingPathComponent("config-dd-dmuboff.plist")
+        let legacyAliasURL = mdDir.appendingPathComponent("config-md-legacy-alias.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=0"), to: legacyAliasURL)
+        let legacyAliasRep = try OpenCoreValidator.validate(configURL: legacyAliasURL, mode: .full)
+        check("OC validate warns on legacy garnet-dual-display=0 alias",
+              legacyAliasRep.valid
+              && legacyAliasRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+
+        let dmubOverrideURL = mdDir.appendingPathComponent("config-md-dmuboff.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dmubcmd=0"), to: dmubOverrideURL)
         let dmubOverrideRep = try OpenCoreValidator.validate(configURL: dmubOverrideURL, mode: .full)
         check("OC validate does not warn on independent garnet-dmubcmd=0 as redundant legacy arg",
               dmubOverrideRep.valid
-              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" })
+              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-multi-display-legacy]" })
               && dmubOverrideRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" }))
 
-        let badValURL = ddDir.appendingPathComponent("config-dd-badval.plist")
-        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=2"), to: badValURL)
+        let badValURL = mdDir.appendingPathComponent("config-md-badval.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-multi-display=2"), to: badValURL)
         let badValRep = try OpenCoreValidator.validate(configURL: badValURL, mode: .full)
-        check("OC validate warns on unexpected garnet-dual-display=2 value",
+        check("OC validate warns on unexpected garnet-multi-display=2 value",
               badValRep.valid
-              && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" }))
 
-        // 4. restore-oc --strip-only removes garnet-dual-display=* and legacy manual dual-display tokens.
+        // 4. restore-oc --strip-only removes garnet-multi-display=*, legacy garnet-dual-display=*, and legacy manual tokens.
         _ = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
         let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
-        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
-        check("restore --strip-only strips garnet-dual-display=0 and restores default-ON reading",
-              !strippedArgs.contains("garnet-dual-display") && dualAfterStrip)
+        let multiAfterStrip = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
+        check("restore --strip-only strips garnet-multi-display=0 and restores default-ON reading",
+              !strippedArgs.contains("garnet-multi-display") && !strippedArgs.contains("garnet-dual-display") && multiAfterStrip)
 
-        // 5. DiagnosticsManager.collectStatus parses Garnet,DualDisplay* IORegistry telemetry cleanly.
+        // 5. DiagnosticsManager.collectStatus parses Garnet,MultiDisplay* telemetry cleanly (and falls back to legacy Garnet,DualDisplay*).
         let mock = MockCommandRunner()
         mock.garnetDriverIoreg = """
             "ReBAR,BAR0,CurrentMB" = 16384
-            "Garnet,DualDisplayEnabled" = Yes
-            "Garnet,DualDisplayState" = "active"
-            "Garnet,DualDisplayMode" = "2560x1440@60Hz (8bpc SDR HDMI-TMDS)"
-            "Garnet,DualDisplayReason" = "ok"
+            "Garnet,MultiDisplayEnabled" = Yes
+            "Garnet,MultiDisplayState" = "active"
+            "Garnet,MultiDisplayMode" = "3 displays (2560x1440@120Hz DP, 1920x1080@120Hz HDMI)"
+            "Garnet,MultiDisplayReason" = "ok"
+            "Garnet,MultiDisplayActiveCount" = 2
+            "Garnet,MultiDisplaySlotCount" = 3
             """
         let env = HostEnvironment(sysRoot: tempRoot, runner: mock, effectiveUID: 501)
         let activeRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus parses active Garnet,DualDisplay* IORegistry telemetry",
-              activeRep.dualDisplay.enabled == true
-              && activeRep.dualDisplay.state == "active"
-              && activeRep.dualDisplay.mode == "2560x1440@60Hz (8bpc SDR HDMI-TMDS)"
-              && activeRep.dualDisplay.reason == "ok"
-              && activeRep.dualDisplay.badge == "Active"
-              && activeRep.dualDisplay.summary.contains("2560x1440@60Hz"))
+        check("collectStatus parses active Garnet,MultiDisplay* IORegistry telemetry with counts",
+              activeRep.multiDisplay.enabled == true
+              && activeRep.multiDisplay.state == "active"
+              && activeRep.multiDisplay.mode == "3 displays (2560x1440@120Hz DP, 1920x1080@120Hz HDMI)"
+              && activeRep.multiDisplay.reason == "ok"
+              && activeRep.multiDisplay.activeCount == 2
+              && activeRep.multiDisplay.slotCount == 3
+              && activeRep.multiDisplay.badge == "Active"
+              && activeRep.multiDisplay.summary.contains("3 displays"))
+
+        mock.garnetDriverIoreg = """
+            "ReBAR,BAR0,CurrentMB" = 16384
+            "Garnet,MultiDisplayEnabled" = Yes
+            "Garnet,MultiDisplayState" = "unplugged"
+            "Garnet,MultiDisplayMode" = "none"
+            "Garnet,MultiDisplayReason" = "ok"
+            "Garnet,MultiDisplayActiveCount" = 0
+            "Garnet,MultiDisplaySlotCount" = 2
+            """
+        let unpluggedRep = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus summarizes ready secondary slots when unplugged",
+              unpluggedRep.multiDisplay.badge == "Unplugged"
+              && unpluggedRep.multiDisplay.slotCount == 2
+              && unpluggedRep.multiDisplay.summary.contains("2 secondary slots ready"))
 
         mock.garnetDriverIoreg = """
             "ReBAR,BAR0,CurrentMB" = 16384
@@ -4156,28 +4309,28 @@ struct GarnetCoreTestsRunner {
             "Garnet,DualDisplayReason" = "crb-budget"
             """
         let faultRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus parses faulted DualDisplay telemetry with reason",
-              faultRep.dualDisplay.enabled == true
-              && faultRep.dualDisplay.badge == "Faulted"
-              && faultRep.dualDisplay.summary.contains("reason=crb-budget"))
+        check("collectStatus falls back to legacy Garnet,DualDisplay* telemetry on older kexts",
+              faultRep.multiDisplay.enabled == true
+              && faultRep.multiDisplay.badge == "Faulted"
+              && faultRep.multiDisplay.summary.contains("reason=crb-budget"))
 
         mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384"
         let absentRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus handles absent Garnet,DualDisplay* keys gracefully on older kexts",
-              absentRep.dualDisplay.enabled == nil
-              && absentRep.dualDisplay.state == nil
-              && absentRep.dualDisplay.badge == "Off")
+        check("collectStatus handles absent Garnet,MultiDisplay* keys gracefully on older kexts",
+              absentRep.multiDisplay.enabled == nil
+              && absentRep.multiDisplay.state == nil
+              && absentRep.multiDisplay.badge == "Off")
 
-        // 6. OpenCoreValidator dual-display copy uses DP / HDMI (not DP + HDMI)
-        let ddWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
-        let ddKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
-        let ddSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
-        check("OpenCoreValidator dual-display findings and kill-switch copy advertise DP / HDMI",
-              (ddWarnFinding?.message.contains("DP / HDMI") ?? false)
-              && !(ddWarnFinding?.message.contains("DP + HDMI") ?? true)
-              && ddKillSwitches.contains("DP / HDMI")
-              && !ddKillSwitches.contains("DP + HDMI")
-              && !ddSampleSnippet.contains("DP + HDMI"))
+        // 6. OpenCoreValidator multi-display copy uses DP / HDMI (not DP + HDMI)
+        let mdWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
+        let mdKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
+        let mdSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
+        check("OpenCoreValidator multi-display findings and kill-switch copy advertise DP / HDMI",
+              (mdWarnFinding?.message.contains("DP / HDMI") ?? false)
+              && !(mdWarnFinding?.message.contains("DP + HDMI") ?? true)
+              && mdKillSwitches.contains("DP / HDMI")
+              && !mdKillSwitches.contains("DP + HDMI")
+              && !mdSampleSnippet.contains("DP + HDMI"))
     }
 
     static func runDiagnosticsProcessAndTraceTests(tempRoot: URL) throws {
@@ -4606,7 +4759,7 @@ struct GarnetCoreTestsRunner {
               && (kernel15mCall?.args.last?.contains("process == \"kernel\"") ?? false)
               && (boot24hCall?.args.contains("--style") ?? false)
               && (boot24hCall?.args.contains("compact") ?? false)
-              && (boot24hCall?.args.contains("--info") ?? false)
+              && !(boot24hCall?.args.contains("--info") ?? true)
               && boot24hPred.contains("process == \"kernel\"")
               && boot24hPred.contains("displaypipe")
               && boot24hPred.contains("process == \"amfid\"")
@@ -4654,6 +4807,104 @@ struct GarnetCoreTestsRunner {
               && !diagReportsText.contains("/Users/bob")
               && !diagReportsText.contains("DEADBEEF-1111-2222-3333-444444444444")
               && !diagReportsText.contains("99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD"))
+
+        // 3. Per-user ~/Library/Logs/DiagnosticReports (*.ips, *.crash) collection:
+        //    bounded recency/count, symlink-safe (both file and directory), deduplicated, privacy-sanitized.
+        let userReportsDir = root.appendingPathComponent("Users/alice/Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: userReportsDir, withIntermediateDirectories: true)
+
+        let fixedNow = Date(timeIntervalSince1970: 1_796_800_000)
+        let userIps1 = userReportsDir.appendingPathComponent("LauncherApp-2026-12-09-120000.ips")
+        let userCrash2 = userReportsDir.appendingPathComponent("java-2026-12-08-180000.crash")
+        let userIps3 = userReportsDir.appendingPathComponent("RendererHelper-2026-12-07-090000.ips")
+        let staleUserIps = userReportsDir.appendingPathComponent("StaleApp-2026-11-20-090000.ips")
+        let nonCrashFile = userReportsDir.appendingPathComponent("SystemStats-2026-12-09.diag")
+        let hiddenIps = userReportsDir.appendingPathComponent(".hidden-2026-12-09.ips")
+        let symUserIps = userReportsDir.appendingPathComponent("SymlinkedApp-2026-12-09.ips")
+
+        try #"{"app_name":"LauncherApp","bug_type":"309","crashReporterKey":"AAAABBBB-1111-2222-3333-444444444444","deviceId":"DEV-SECRET-01","procPath":"\/Users\/alice\/Apps\/LauncherApp"}"#
+            .appending("\nException Type: EXC_BAD_ACCESS (SIGSEGV)\nPath: /Users/alice/Apps/LauncherApp\n")
+            .write(to: userIps1, atomically: true, encoding: .utf8)
+        try """
+        Process: java [4210]
+        Path: /Users/alice/Library/Application Support/runtime/bin/java
+        Anonymous UUID: 11112222-3333-4444-5555-666666666666
+        Exception Type: EXC_CRASH (SIGABRT)
+        """.write(to: userCrash2, atomically: true, encoding: .utf8)
+        try "Process: RendererHelper [4220]\nException Type: EXC_BAD_INSTRUCTION\n"
+            .write(to: userIps3, atomically: true, encoding: .utf8)
+        try "Process: StaleApp [100]\n"
+            .write(to: staleUserIps, atomically: true, encoding: .utf8)
+        try "non-crash diagnostic payload\n"
+            .write(to: nonCrashFile, atomically: true, encoding: .utf8)
+        try "hidden crash payload\n"
+            .write(to: hiddenIps, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: symUserIps, withDestinationURL: symRecoveryTarget)
+
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-3600)], ofItemAtPath: userIps1.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-86_400)], ofItemAtPath: userCrash2.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-2 * 86_400)], ofItemAtPath: userIps3.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-10 * 86_400)], ofItemAtPath: staleUserIps.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-1800)], ofItemAtPath: nonCrashFile.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-1800)], ofItemAtPath: hiddenIps.path)
+
+        let userDiagEnv = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/alice", "/Users/alice/"]
+        )
+        let userSummary = DiagnosticsManager.collectDiagnosticReportsSummary(
+            env: userDiagEnv,
+            userMaxListed: 2,
+            userMaxHeaders: 1,
+            userMaxAgeDays: 7,
+            now: fixedNow
+        )
+
+        let u1Idx = userSummary.range(of: "LauncherApp-2026-12-09-120000.ips")?.lowerBound
+        let u2Idx = userSummary.range(of: "java-2026-12-08-180000.crash")?.lowerBound
+        let userOrderedNewestFirst = (u1Idx != nil && u2Idx != nil && u1Idx! < u2Idx!)
+        check("collectDiagnosticReportsSummary captures bounded recent user ~/Library/Logs/DiagnosticReports (*.ips, *.crash) with sanitization and symlink safety",
+              userSummary.contains("=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===")
+              && userSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===")
+              && userSummary.contains("matched=3 listed=2")
+              && userOrderedNewestFirst
+              && !userSummary.contains("RendererHelper-2026-12-07-090000.ips")
+              && !userSummary.contains("StaleApp-2026-11-20-090000.ips")
+              && !userSummary.contains("SystemStats-2026-12-09.diag")
+              && !userSummary.contains(".hidden-2026-12-09.ips")
+              && !userSummary.contains("SymlinkedApp-2026-12-09.ips")
+              && !userSummary.contains("must-not-follow-symlink")
+              && userSummary.contains("EXC_BAD_ACCESS (SIGSEGV)")
+              && !userSummary.contains("EXC_CRASH (SIGABRT)") // userMaxHeaders == 1 skips 2nd report body
+              && userSummary.contains(#"\/Users\/<USER>\/Apps\/LauncherApp"#)
+              && userSummary.contains("/Users/<USER>/Apps/LauncherApp")
+              && !userSummary.contains("alice")
+              && !userSummary.contains("AAAABBBB-1111-2222-3333-444444444444")
+              && !userSummary.contains("DEV-SECRET-01"))
+
+        // Symlinked ~/Library/Logs/DiagnosticReports directory must be refused fail-closed.
+        let symUserLogsDir = root.appendingPathComponent("Users/mallory/Library/Logs")
+        try fm.createDirectory(at: symUserLogsDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: symUserLogsDir.appendingPathComponent("DiagnosticReports"),
+            withDestinationURL: userReportsDir
+        )
+        let symDirEnv = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/mallory"]
+        )
+        let symDirSummary = DiagnosticsManager.collectDiagnosticReportsSummary(
+            env: symDirEnv,
+            userMaxAgeDays: 7,
+            now: fixedNow
+        )
+        check("collectDiagnosticReportsSummary refuses symlinked user DiagnosticReports directory fail-closed",
+              symDirSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===\n(directory absent or unreadable)")
+              && !symDirSummary.contains("LauncherApp-2026-12-09-120000.ips"))
     }
 
     static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
@@ -4773,8 +5024,9 @@ struct GarnetCoreTestsRunner {
               && fm.fileExists(atPath: metalMarkerURL.path)
               && realRebuild.preservedForeignAuxKexts.count == 1)
 
-        // 3c. Rollback on kmutil create failure restores previous AuxKC byte-for-byte
+        // 3c. Rollback on kmutil create failure leaves previous AuxKC completely untouched (same inode & bytes)
         let preFailAux = try Data(contentsOf: auxFileURL)
+        let preFailAuxInode = (try? fm.attributesOfItem(atPath: auxFileURL.path)[.systemFileNumber] as? NSNumber)?.uint64Value
         mock.failKmutilCreate = true
         var rebuildFailed = false
         do {
@@ -4784,8 +5036,9 @@ struct GarnetCoreTestsRunner {
         }
         mock.failKmutilCreate = false
         let postFailAux = try Data(contentsOf: auxFileURL)
-        check("rebuild-aux rolls back AuxKC on kmutil create failure",
-              rebuildFailed && preFailAux == postFailAux)
+        let postFailAuxInode = (try? fm.attributesOfItem(atPath: auxFileURL.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        check("rebuild-aux leaves existing AuxKC untouched (same inode & bytes) on kmutil create failure",
+              rebuildFailed && preFailAux == postFailAux && preFailAuxInode != nil && preFailAuxInode == postFailAuxInode)
 
         // 3d. SIP-blocked refusal under 0x00000000
         mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
@@ -5862,6 +6115,265 @@ struct GarnetCoreTestsRunner {
               && userSummary.contains("artifact.dmesg.txt=skipped(uid=501)"))
     }
 
+    static func runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("installer-atomicity-and-mode")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func inodeOf(_ url: URL) -> UInt64? {
+            (try? fm.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        }
+
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let sysRoot = root.appendingPathComponent("sysroot")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let kcFix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let fpData = try Data(contentsOf: kcFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
+
+        // Build v1 and v2 payloads with GarnetMetal.bundle, GarnetVADriver.bundle, and externalized firmware/.
+        let payloadV1 = root.appendingPathComponent("payload-v1")
+        try makeCompleteReleasePayload(at: payloadV1, fingerprint: fp, includeVADriver: true, version: "0.2.6-b1")
+        let fwV1Dir = payloadV1.appendingPathComponent("firmware")
+        try fm.createDirectory(at: fwV1Dir, withIntermediateDirectories: true)
+        let fwV1Blob = Data("v1-psp-firmware-blob".utf8)
+        let fwV1Manifest = Data("11111111  psp_14_0_2_sos.bin\n".utf8)
+        try fwV1Blob.write(to: fwV1Dir.appendingPathComponent("psp_14_0_2_sos.bin"))
+        try fwV1Manifest.write(to: fwV1Dir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(at: payloadV1)
+
+        let payloadV2 = root.appendingPathComponent("payload-v2")
+        try makeCompleteReleasePayload(at: payloadV2, fingerprint: fp, includeVADriver: true, version: "0.2.6-b2")
+        let fwV2Dir = payloadV2.appendingPathComponent("firmware")
+        try fm.createDirectory(at: fwV2Dir, withIntermediateDirectories: true)
+        let fwV2Blob = Data("v2-psp-firmware-blob".utf8)
+        let fwV2Manifest = Data("22222222  psp_14_0_2_sos.bin\n".utf8)
+        try fwV2Blob.write(to: fwV2Dir.appendingPathComponent("psp_14_0_2_sos.bin"))
+        try fwV2Manifest.write(to: fwV2Dir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(at: payloadV2)
+
+        let mock = MockCommandRunner()
+        mock.optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled"
+        mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
+        let env = HostEnvironment(
+            sysRoot: sysRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        // Seed a working v1 BootKC Data-volume installation + an unrelated preexisting AuxKC (no /L/E/Garnet*.kext).
+        _ = try SystemDiskInstaller.install(
+            payloadURL: payloadV1,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: env
+        )
+        let metalBundleURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle")
+        let metalSentinelURL = metalBundleURL.appendingPathComponent("v1-sentinel.txt")
+        let metalSentinelBytes = Data("garnet-metal-v1-intact\n".utf8)
+        try metalSentinelBytes.write(to: metalSentinelURL)
+
+        let vaBundleURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetVADriver.bundle")
+        let vaSentinelURL = vaBundleURL.appendingPathComponent("v1-va-sentinel.txt")
+        let vaSentinelBytes = Data("garnet-va-v1-intact\n".utf8)
+        try vaSentinelBytes.write(to: vaSentinelURL)
+
+        let fwManifestURL = sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/manifest.sha256")
+        let auxKCURL = sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try fm.createDirectory(at: auxKCURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let auxKCBytes = Data("preexisting-foreign-only-auxkc\n".utf8)
+        try auxKCBytes.write(to: auxKCURL)
+
+        let garnetKextURL = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+        let accelKextURL = sysRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext")
+
+        // 1a. AuxKC kmutil create failure when /L/E/Garnet*.kext were ABSENT prior:
+        //     shared Data-volume assets & AuxKC must NEVER be unlinked or replaced (identical inodes + bytes),
+        //     and newly staged /L/E/Garnet*.kext must be removed on rollback.
+        let metalInodeBefore = inodeOf(metalBundleURL)
+        let metalSentinelInodeBefore = inodeOf(metalSentinelURL)
+        let vaInodeBefore = inodeOf(vaBundleURL)
+        let fwManifestInodeBefore = inodeOf(fwManifestURL)
+        let auxKCInodeBefore = inodeOf(auxKCURL)
+
+        mock.failKmutilCreate = true
+        var threwKmutilAbsent = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.kmutilFailed {
+            threwKmutilAbsent = true
+        }
+        mock.failKmutilCreate = false
+
+        check("AuxKC kmutil create failure never touches GarnetMetal.bundle, GarnetVADriver.bundle, firmware, or AuxKC and removes newly staged kexts",
+              threwKmutilAbsent
+              && metalInodeBefore != nil && inodeOf(metalBundleURL) == metalInodeBefore
+              && metalSentinelInodeBefore != nil && inodeOf(metalSentinelURL) == metalSentinelInodeBefore
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && vaInodeBefore != nil && inodeOf(vaBundleURL) == vaInodeBefore
+              && (try? Data(contentsOf: vaSentinelURL)) == vaSentinelBytes
+              && fwManifestInodeBefore != nil && inodeOf(fwManifestURL) == fwManifestInodeBefore
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest
+              && auxKCInodeBefore != nil && inodeOf(auxKCURL) == auxKCInodeBefore
+              && (try? Data(contentsOf: auxKCURL)) == auxKCBytes
+              && !fm.fileExists(atPath: garnetKextURL.path)
+              && !fm.fileExists(atPath: accelKextURL.path))
+
+        // 1b. AuxKC kmutil create failure when /L/E/Garnet*.kext WERE present prior:
+        //     pre-existing kexts must be restored intact while Data-volume assets & AuxKC stay untouched.
+        try fm.createDirectory(at: garnetKextURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: accelKextURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let oldGarnetMarker = Data("old-garnet-kext-v1".utf8)
+        let oldAccelMarker = Data("old-accel-kext-v1".utf8)
+        try oldGarnetMarker.write(to: garnetKextURL.appendingPathComponent("Contents/v1.marker"))
+        try oldAccelMarker.write(to: accelKextURL.appendingPathComponent("Contents/v1.marker"))
+
+        mock.failKmutilCreate = true
+        var threwKmutilPresent = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.kmutilFailed {
+            threwKmutilPresent = true
+        }
+        mock.failKmutilCreate = false
+
+        check("AuxKC kmutil create failure restores pre-existing /L/E/Garnet*.kext while leaving Data-volume assets & AuxKC untouched",
+              threwKmutilPresent
+              && (try? Data(contentsOf: garnetKextURL.appendingPathComponent("Contents/v1.marker"))) == oldGarnetMarker
+              && (try? Data(contentsOf: accelKextURL.appendingPathComponent("Contents/v1.marker"))) == oldAccelMarker
+              && inodeOf(metalBundleURL) == metalInodeBefore
+              && inodeOf(vaBundleURL) == vaInodeBefore
+              && inodeOf(fwManifestURL) == fwManifestInodeBefore
+              && inodeOf(auxKCURL) == auxKCInodeBefore)
+
+        // 2a. Failure AFTER Data-volume mutation begins (injected chmod failure on GarnetMetal.bundle):
+        //     pre-existing GarnetMetal.bundle, GarnetVADriver.bundle, firmware/manifest.sha256, and kexts are
+        //     atomically restored intact (never left missing!), while untouched AuxKC retains its exact inode.
+        mock.failChmodPathSuffix = "/Library/GPUBundles/GarnetMetal.bundle"
+        var threwPostDataMutationAux = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.transactionFailed {
+            threwPostDataMutationAux = true
+        }
+        mock.failChmodPathSuffix = nil
+
+        check("Post-Data-volume mutation failure atomically restores GarnetMetal.bundle, GarnetVADriver.bundle, firmware, and kexts without unlinking AuxKC",
+              threwPostDataMutationAux
+              && fm.fileExists(atPath: metalSentinelURL.path)
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && fm.fileExists(atPath: vaSentinelURL.path)
+              && (try? Data(contentsOf: vaSentinelURL)) == vaSentinelBytes
+              && fm.fileExists(atPath: fwManifestURL.path)
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest
+              && (try? Data(contentsOf: garnetKextURL.appendingPathComponent("Contents/v1.marker"))) == oldGarnetMarker
+              && (try? Data(contentsOf: accelKextURL.appendingPathComponent("Contents/v1.marker"))) == oldAccelMarker
+              && inodeOf(auxKCURL) == auxKCInodeBefore
+              && (try? Data(contentsOf: auxKCURL)) == auxKCBytes)
+
+        // 2b. BootKC mode failure AFTER Data-volume mutation begins also restores GarnetMetal.bundle & firmware intact.
+        mock.failChmodPathSuffix = "/Library/GPUBundles/GarnetMetal.bundle"
+        var threwPostDataMutationBootKC = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+                env: env
+            )
+        } catch SystemInstallError.transactionFailed {
+            threwPostDataMutationBootKC = true
+        }
+        mock.failChmodPathSuffix = nil
+
+        check("BootKC post-Data-volume failure atomically restores GarnetMetal.bundle and firmware/manifest.sha256",
+              threwPostDataMutationBootKC
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest)
+
+        // 3. Pure & sandbox BootKC mode detection, CLI override semantics, and preflight cross-mode warning.
+        check("HostEnvironment.parseBootKCLateBindArmed handles armed/Yes/true vs disabled/diagnostic-ok/absent",
+              HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"armed\"\n")
+              && HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = Yes\n")
+              && HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = true\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"disabled\"\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"diagnostic-ok\"\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootState\" = \"ARMED\"\n"))
+
+        check("Pure SystemDiskInstaller.detectInstalledMode covers armed IORegistry, firmware marker, /L/E kexts, and AuxKC",
+              SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: true, hasLEGarnetKext: true, hasLEAccelKext: true, hasExternalFirmwareManifest: false, hasGarnetInAuxKC: true) == .bootkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .bootkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: true, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: true, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: true) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: false, hasGarnetInAuxKC: false) == .auxkc)
+
+        // Sandbox detection: armed BootKCLateBind wins even while /L/E/Garnet.kext exists
+        let savedDriverIoreg = mock.garnetDriverIoreg
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,BootKCLateBind\" = \"armed\""
+        let cliAutoBootKC = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: nil, env: env)
+        let cliExplicitAux = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "auxkc", env: env)
+        let cliExplicitBoot = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "bootkc", env: env)
+        let cliInvalidMode = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "bogus", env: env)
+        check("Sandbox detectInstalledMode & resolveCLIInstallMode detect armed BootKC while honoring explicit --mode overrides",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc
+              && cliAutoBootKC?.mode == .bootkc && cliAutoBootKC?.autoDetected == true
+              && cliExplicitAux?.mode == .auxkc && cliExplicitAux?.autoDetected == false
+              && cliExplicitBoot?.mode == .bootkc && cliExplicitBoot?.autoDetected == false
+              && cliInvalidMode == nil)
+
+        // Preflight cross-mode guard warns when installMode=.auxkc while live BootKCLateBind="armed"
+        let crossModeAuxPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .auxkc)
+        let crossModeItem = crossModeAuxPF.checks.first(where: { $0.name == "Install Mode" })
+        let matchedBootKCPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .bootkc)
+        check("PreflightChecker emits cross-mode WARN when targeting AuxKC on a live BootKC host and stays quiet in BootKC mode",
+              crossModeAuxPF.overallStatus == .ready
+              && crossModeItem?.level == "WARN"
+              && crossModeItem?.passed == false
+              && (crossModeItem?.detail.contains("BootKC") ?? false)
+              && (crossModeItem?.detail.contains("--mode bootkc") ?? false)
+              && !(crossModeItem?.detail.contains("`") ?? true)
+              && !matchedBootKCPF.checks.contains(where: { $0.name == "Install Mode" }))
+
+        // Sandbox filesystem fallback detection (without live BootKCLateBind)
+        mock.garnetDriverIoreg = savedDriverIoreg
+        check("Sandbox detectInstalledMode returns .auxkc when /L/E/Garnet*.kext exist and BootKCLateBind is not armed",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc)
+
+        try fm.removeItem(at: garnetKextURL)
+        try fm.removeItem(at: accelKextURL)
+        check("Sandbox detectInstalledMode returns .bootkc when /L/E/Garnet*.kext are absent, firmware/manifest.sha256 exists, and AuxKC has no Garnet kexts",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc)
+
+        // If AuxKC DOES contain org.garnet.driver, filesystem fallback returns .auxkc
+        let garnetInAuxXML = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>_PrelinkInfoDictionary</key><array><dict><key>CFBundleIdentifier</key><string>org.garnet.driver</string><key>_PrelinkBundlePath</key><string>/Library/Extensions/Garnet.kext</string></dict></array></dict></plist>\n"
+        try Data(garnetInAuxXML.utf8).write(to: auxKCURL)
+        check("Sandbox detectInstalledMode returns .auxkc when AuxKC contains org.garnet.driver",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc)
+
+        try fm.removeItem(at: auxKCURL)
+        try fm.removeItem(at: fwManifestURL)
+        let cliDefaultFresh = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: nil, env: env)
+        check("Sandbox detectInstalledMode defaults to .auxkc on a clean host without BootKC markers",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc
+              && cliDefaultFresh?.mode == .auxkc && cliDefaultFresh?.autoDetected == false)
+    }
+
     static func runProcessCommandRunnerTests() {
         // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
         let res = ProcessCommandRunner().run(
@@ -5869,8 +6381,546 @@ struct GarnetCoreTestsRunner {
             ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | LC_ALL=C tr '\\000' 'E' >&2; printf 'STDOUT_OK\\n'"]
         )
         check("ProcessCommandRunner drains >64 KiB stderr concurrently with stdout without deadlock",
-              res.exitCode == 0 && res.stdout == "STDOUT_OK\n" && res.stderr.utf8.count == 131_072,
+              res.exitCode == 0 && !res.timedOut && res.stdout == "STDOUT_OK\n" && res.stderr.utf8.count == 131_072,
               detail: "exit=\(res.exitCode) stdoutBytes=\(res.stdout.utf8.count) stderrBytes=\(res.stderr.utf8.count)")
+
+        // Bounded timeout terminates a stalled child instead of blocking indefinitely.
+        let hangStart = Date()
+        let hangRes = ProcessCommandRunner().run("/bin/sleep", ["30"], timeoutSeconds: 0.3)
+        let hangElapsed = Date().timeIntervalSince(hangStart)
+        check("ProcessCommandRunner kills stalled child on timeout and returns timedOut=true",
+              hangRes.timedOut && hangRes.exitCode == 124 && hangElapsed < 4.0,
+              detail: "timedOut=\(hangRes.timedOut) exit=\(hangRes.exitCode) elapsed=\(hangElapsed)")
+
+        // Inherited stdout/stderr in a sleeping grandchild must not block bounded return.
+        let gcStart = Date()
+        let gcRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "(sleep 10) & printf 'CHILD_OK\\n'"],
+            timeoutSeconds: 3.0
+        )
+        let gcElapsed = Date().timeIntervalSince(gcStart)
+        check("ProcessCommandRunner returns promptly when a grandchild holds stdout/stderr open",
+              !gcRes.timedOut && gcRes.exitCode == 0 && gcRes.stdout.contains("CHILD_OK") && gcElapsed < 4.0,
+              detail: "timedOut=\(gcRes.timedOut) exit=\(gcRes.exitCode) elapsed=\(gcElapsed)")
+
+        // Bounded output cap limits buffered stdout cleanly without deadlocking the child.
+        let capRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "dd if=/dev/zero bs=1024 count=64 2>/dev/null | LC_ALL=C tr '\\000' 'X'"],
+            timeoutSeconds: 5.0,
+            maxOutputBytes: 4096
+        )
+        check("ProcessCommandRunner enforces maxOutputBytes cap without stalling child",
+              !capRes.timedOut && capRes.exitCode == 0 && capRes.stdout.utf8.count == 4096,
+              detail: "exit=\(capRes.exitCode) stdoutBytes=\(capRes.stdout.utf8.count)")
+    }
+
+    static func runDiagnosticsTimeoutTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("diag-timeout-root")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let mock = MockCommandRunner()
+        mock.timeoutPredicate = { exe, args in
+            (exe == "/usr/bin/log" && args.contains("24h")) || exe == "/usr/sbin/system_profiler"
+        }
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+
+        let archiveURL = root.appendingPathComponent("diag-timeout.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+
+        let extractDir = root.appendingPathComponent("diag-timeout-extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let summaryText = (try? String(contentsOf: extractDir.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        let boot24Text = (try? String(contentsOf: extractDir.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
+        let displaysText = (try? String(contentsOf: extractDir.appendingPathComponent("displays.txt"), encoding: .utf8)) ?? ""
+        let allTimed = !mock.calls.isEmpty
+            && mock.recordedTimeouts.count == mock.calls.count
+            && mock.recordedTimeouts.allSatisfy {
+                if let t = $0.timeout { return t > 0 }
+                return false
+            }
+
+        check("exportSanitizedDiagnostics bounds all child commands and records timeouts without aborting export",
+              untarRes.exitCode == 0
+              && allTimed
+              && summaryText.contains("timeout.log-show-24h=timed_out(25s)")
+              && summaryText.contains("timeout.system_profiler-displays=timed_out(20s)")
+              && summaryText.contains("timeouts.count=2")
+              && boot24Text.contains("timed_out=true")
+              && displaysText.contains("timed_out=true"))
+    }
+
+    static func makeMinimalMachOWithUUID(_ uuidBytes: [UInt8]) -> Data {
+        precondition(uuidBytes.count == 16)
+        var data = Data()
+        func appendLE32(_ v: UInt32) {
+            data.append(UInt8(v & 0xFF))
+            data.append(UInt8((v >> 8) & 0xFF))
+            data.append(UInt8((v >> 16) & 0xFF))
+            data.append(UInt8((v >> 24) & 0xFF))
+        }
+        appendLE32(0xFEEDFACF) // MH_MAGIC_64
+        appendLE32(0x01000007) // CPU_TYPE_X86_64
+        appendLE32(3)          // CPU_SUBTYPE_X86_64_ALL
+        appendLE32(11)         // MH_KEXT_BUNDLE
+        appendLE32(1)          // ncmds
+        appendLE32(24)         // sizeofcmds
+        appendLE32(0)          // flags
+        appendLE32(0)          // reserved
+        appendLE32(0x1B)       // LC_UUID
+        appendLE32(24)         // cmdsize
+        data.append(contentsOf: uuidBytes)
+        return data
+    }
+
+    static func runBootKCUpgradeGuardTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("bootkc-upgrade-guards")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let staleUUIDBytes: [UInt8] = [0x59, 0x6D, 0x56, 0xA4, 0x5D, 0xE5, 0x32, 0xAF, 0x8A, 0x6B, 0x8D, 0xB2, 0x1E, 0xCE, 0xD2, 0xD4]
+        let staleUUID = "596D56A4-5DE5-32AF-8A6B-8DB21ECED2D4"
+        let currentUUIDBytes: [UInt8] = [0x6B, 0x7E, 0x34, 0x06, 0x0A, 0x7C, 0x35, 0x2D, 0xAE, 0x57, 0xC2, 0x0E, 0xD2, 0x1C, 0x1E, 0x0B]
+        let currentUUID = "6B7E3406-0A7C-352D-AE57-C20ED21C1E0B"
+        let hdauUUIDBytes: [UInt8] = [0x98, 0x62, 0xFF, 0x22, 0xE6, 0x56, 0x38, 0x8F, 0x8F, 0x2D, 0x2E, 0xF4, 0x20, 0x6A, 0x20, 0x14]
+        let accelUUIDBytes: [UInt8] = [0xF5, 0x78, 0xD4, 0xE0, 0x37, 0x2A, 0x39, 0x39, 0xA6, 0x0E, 0xCE, 0x2C, 0xB5, 0x28, 0x9C, 0xA3]
+
+        // 1. kmutil showloaded UUID parsing
+        let kmSample = """
+          122    1 0xffffff7f95a00000 0x12000    0x12000    org.garnet.pcibarcompat (1.0.0) 631A7DA5-4CB3-3831-B82C-D87A42EA4E6B <10 9>
+          123    1 0xffffff7f95c00000 0x311000   0x311000   org.garnet.driver (0.2.6) 596d56a4-5de5-32af-8a6b-8db21eced2d4 <44 21>
+        """
+        check("parseLoadedKextUUID extracts uppercased UUID for matching bundle ID",
+              DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: kmSample, bundleID: "org.garnet.driver") == staleUUID
+              && DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: kmSample, bundleID: "org.garnet.accel") == nil)
+
+        // 2. Mach-O LC_UUID reader
+        let goodBin = root.appendingPathComponent("good-macho")
+        let badBin = root.appendingPathComponent("not-macho")
+        try makeMinimalMachOWithUUID(currentUUIDBytes).write(to: goodBin)
+        try Data("not a macho".utf8).write(to: badBin)
+        check("readMachOUUID parses 64-bit LC_UUID and rejects non-Mach-O files",
+              DiagnosticsManager.readMachOUUID(at: goodBin) == currentUUID
+              && DiagnosticsManager.readMachOUUID(at: badBin) == nil)
+
+        // 3. efiBootKCKextsMatchPayload matches and detects stale EFI kexts
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: root, iopciData: iopci)
+
+        func writeKextExec(baseDir: URL, bundle: String, exec: String, uuidBytes: [UInt8]) throws {
+            let macOSDir = baseDir.appendingPathComponent("\(bundle)/Contents/MacOS")
+            try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+            try makeMinimalMachOWithUUID(uuidBytes).write(to: macOSDir.appendingPathComponent(exec))
+        }
+
+        let bootKCPayloadDir = fix.payloadDir.appendingPathComponent("optional/bootkc")
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: currentUUIDBytes)
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "GarnetHDAU.kext", exec: "GarnetHDAU", uuidBytes: hdauUUIDBytes)
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "GarnetAccel.kext", exec: "GarnetAccel", uuidBytes: accelUUIDBytes)
+
+        let ocDir = root.appendingPathComponent("EFI/OC")
+        let efiKextsDir = ocDir.appendingPathComponent("Kexts")
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        try fm.createDirectory(at: efiKextsDir, withIntermediateDirectories: true)
+        try "<plist/>".write(to: cfgURL, atomically: true, encoding: .utf8)
+
+        check("efiBootKCKextsMatchPayload returns false when EFI kexts are missing",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: staleUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "GarnetHDAU.kext", exec: "GarnetHDAU", uuidBytes: hdauUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "GarnetAccel.kext", exec: "GarnetAccel", uuidBytes: accelUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns false when EFI Garnet.kext has stale UUID",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: currentUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns true when all 3 BootKC EFI kexts match payload UUIDs",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+
+        // 4. PreflightChecker BootKC warnings: legacy /L/E residue + stale loaded Garnet.kext UUID
+        let mock = MockCommandRunner()
+        mock.csrutilStatus = "System Integrity Protection status: enabled (Custom Configuration)."
+        mock.optionsIoreg = "\"csr-active-config\" = <e7030000>\n\"boot-args\" = \"-v\""
+        mock.pciGPUsIoreg = """
+        +-o GFX0@0  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "revision-id" = <c0000000>
+            "class-code" = <00000300>
+            "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
+        """
+        mock.kmutilLoaded = kmSample
+        let kcEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        let leGarnetDir = kcEnv.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext")
+        try fm.createDirectory(at: leGarnetDir, withIntermediateDirectories: true)
+
+        let stalePF = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let legacyItem = stalePF.checks.first(where: { $0.name == "Legacy AuxKC Kexts" })
+        let loadedDrvItem = stalePF.checks.first(where: { $0.name == "Loaded Kernel Driver" })
+        check("BootKC Preflight warns on legacy /L/E residue and stale loaded Garnet.kext UUID without blocking install",
+              stalePF.canInstall
+              && legacyItem?.level == "WARN" && legacyItem?.passed == false
+              && loadedDrvItem?.level == "WARN" && loadedDrvItem?.passed == false
+              && (loadedDrvItem?.detail.contains(staleUUID) ?? false)
+              && (loadedDrvItem?.detail.contains(currentUUID) ?? false))
+
+        let staleBundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+            env: kcEnv,
+            payloadURL: fix.payloadDir,
+            installMode: .bootkc
+        )
+        check("inspectInstalledGPUBundleState flags mismatched loaded Garnet.kext UUID",
+              staleBundleState.loadedDriverUUID == staleUUID
+              && staleBundleState.expectedDriverUUID == currentUUID
+              && staleBundleState.driverKextMatchesPayload == false)
+
+        // Remove /L/E residue and match loaded UUID -> both warnings clear
+        try fm.removeItem(at: leGarnetDir)
+        mock.kmutilLoaded = "  123    1 0xffffff7f95c00000 0x322000   0x322000   org.garnet.driver (0.2.6) \(currentUUID) <44 21>\n"
+        let cleanPF = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let cleanBundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+            env: kcEnv,
+            payloadURL: fix.payloadDir,
+            installMode: .bootkc
+        )
+        check("BootKC Preflight clears legacy AuxKC and loaded kext warnings once residue is removed and UUID matches",
+              cleanPF.checks.first(where: { $0.name == "Legacy AuxKC Kexts" }) == nil
+              && cleanPF.checks.first(where: { $0.name == "Loaded Kernel Driver" }) == nil
+              && cleanBundleState.driverKextMatchesPayload == true)
+    }
+
+    static func runDisplayOptionsTests(tempRoot: URL) throws {
+        let dir = tempRoot.appendingPathComponent("oc-display-opts/EFI/OC")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cfgURL = dir.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 alcid=11 garnet-gfxoff=1"), to: cfgURL)
+
+        let initial = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
+        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, FRL off)",
+              initial.hdrEnabled && initial.linkBpcCap == 10 && initial.highRefreshSynth
+              && initial.hidpiScaler && initial.dpUhbr && initial.vrrMode == 1 && !initial.hdmiFrlOptIn
+              && initial.bootArgTokens.isEmpty)
+
+        // Disable HDR + cap 8 bpc + disable synth + force VRR + opt-in FRL; verify non-display args preserved.
+        let custom = OpenCoreValidator.DisplayFeatureOptions(
+            hdrEnabled: true, // resolved() must drop hdrEnabled when linkBpcCap == 8
+            linkBpcCap: 8,
+            highRefreshSynth: false,
+            hidpiScaler: false,
+            dpUhbr: false,
+            vrrMode: 2,
+            hdmiFrlOptIn: true
+        )
+        let res = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: custom)
+        let readBack = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
+        let toks = Set(res.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides, and preserves unrelated boot-args",
+              !res.displayOptions.hdrEnabled
+              && readBack == res.displayOptions
+              && FileManager.default.fileExists(atPath: res.backupPath)
+              && toks.contains("alcid=11")
+              && toks.contains("garnet-gfxoff=1")
+              && toks.contains("garnet-linkbpc=8")
+              && toks.contains("garnet-synth-modes=0")
+              && toks.contains("garnet-scaler=0")
+              && toks.contains("garnet-uhbr=0")
+              && toks.contains("garnet-vrr=2")
+              && toks.contains("garnet-hdmi-frl=1"))
+
+        // Reset back to defaults: strips all display tokens cleanly.
+        let resetRes = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: .init())
+        let resetToks = Set(resetRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("setDisplayOptions defaults strip display tokens while keeping power and user args",
+              resetRes.displayOptions == OpenCoreValidator.DisplayFeatureOptions()
+              && resetToks.contains("alcid=11")
+              && resetToks.contains("garnet-gfxoff=1")
+              && !resetToks.contains(where: {
+                  $0.hasPrefix("garnet-hdr") || $0.hasPrefix("garnet-linkbpc=")
+                  || $0.hasPrefix("garnet-synth-modes=") || $0.hasPrefix("garnet-scaler=")
+                  || $0.hasPrefix("garnet-uhbr=") || $0.hasPrefix("garnet-vrr=")
+                  || $0.hasPrefix("garnet-hdmi-frl=")
+              }))
+    }
+
+    static func runESPFreeSpacePreflightTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("esp-free-space-tests")
+        let payloadDir = root.appendingPathComponent("payload")
+        let compatMacOS = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/MacOS")
+        let compatRes = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Resources")
+        try fm.createDirectory(at: compatMacOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: compatRes, withIntermediateDirectories: true)
+        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.garnet.pcibarcompat</string></dict></plist>".utf8)
+            .write(to: payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
+        try Data("dummy-pcibar".utf8).write(to: compatMacOS.appendingPathComponent("GarnetPCIBarCompat"))
+        let twoMiB = 2 * 1024 * 1024
+        try Data(repeating: 0x5A, count: twoMiB).write(to: compatRes.appendingPathComponent("pad.bin"))
+        try makeSyntheticPE32PlusEFI().write(to: payloadDir.appendingPathComponent("optional/GarnetRecover.efi"))
+
+        let efiRoot = root.appendingPathComponent("ESP")
+        let ocDir = efiRoot.appendingPathComponent("EFI/OC")
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        let initialPlist = makeOCPlist(
+            exts: [("Lilu.kext", true)],
+            resizeApple: 0,
+            resizeUefi: 0,
+            increasePciBar: true,
+            secureBoot: "Default",
+            csrHex: "00000000",
+            bootArgs: "-v",
+            deleteKeys: []
+        )
+        try writePlist(initialPlist, to: cfgURL)
+        let origSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+
+        // 1. Direct checkESPFreeSpace: fresh 2 MiB artifact + 4 MiB margin fails at 5 MiB, passes at 7 MiB.
+        let compatSrc = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
+        let compatDst = kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext")
+        var tightDirectFailed = false
+        do {
+            _ = try OpenCoreValidator.checkESPFreeSpace(
+                volumeURL: ocDir,
+                artifactPairs: [(compatSrc, compatDst)],
+                availableCapacityOverrideBytes: 5 * 1024 * 1024
+            )
+        } catch {
+            tightDirectFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        check("checkESPFreeSpace rejects fresh 2 MiB kext when only 5 MiB available (< 2 MiB + 4 MiB margin)",
+              tightDirectFailed)
+
+        let directOk = try OpenCoreValidator.checkESPFreeSpace(
+            volumeURL: ocDir,
+            artifactPairs: [(compatSrc, compatDst)],
+            availableCapacityOverrideBytes: 7 * 1024 * 1024
+        )
+        check("checkESPFreeSpace computes exact staged/replaced/required bytes for fresh install",
+              directOk.stagedBytes >= Int64(twoMiB) && directOk.replacedBytes == 0
+              && directOk.requiredBytes == directOk.stagedBytes + OpenCoreValidator.espSpaceMarginBytes)
+
+        // 2. End-to-end configure: tight ESP (5 MiB) fails closed with zero ESP mutations.
+        var tightConfigureFailed = false
+        do {
+            _ = try OpenCoreValidator.configure(
+                targetURL: efiRoot,
+                mode: .full,
+                payloadURL: payloadDir,
+                espAvailableCapacityOverrideBytes: 5 * 1024 * 1024
+            )
+        } catch {
+            tightConfigureFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        let ocEntriesAfterFail = try fm.contentsOfDirectory(atPath: ocDir.path).sorted()
+        let shaAfterFail = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OpenCoreValidator.configure fails closed on tight ESP with zero mutations (no backups or kexts written)",
+              tightConfigureFailed && shaAfterFail == origSHA
+              && !fm.fileExists(atPath: compatDst.path)
+              && ocEntriesAfterFail == ["Kexts", "config.plist"])
+
+        // 3. Sufficient capacity (8 MiB) succeeds and stages the 2 MiB kext.
+        let freshRes = try OpenCoreValidator.configure(
+            targetURL: efiRoot,
+            mode: .full,
+            payloadURL: payloadDir,
+            espAvailableCapacityOverrideBytes: 8 * 1024 * 1024
+        )
+        check("OpenCoreValidator.configure succeeds when ESP free space covers staged + 4 MiB margin",
+              freshRes.report.valid && fm.fileExists(atPath: compatDst.path))
+
+        // 4. In-place upgrade replacement credit: 5 MiB (which failed fresh!) now succeeds, while
+        //    below-margin capacity (4095 KiB) still fails closed.
+        let upgradeRes = try OpenCoreValidator.configure(
+            targetURL: efiRoot,
+            mode: .full,
+            payloadURL: payloadDir,
+            espAvailableCapacityOverrideBytes: 5 * 1024 * 1024
+        )
+        check("OpenCoreValidator.configure credits replaced ESP kexts on in-place upgrade",
+              upgradeRes.report.valid)
+
+        var belowMarginFailed = false
+        do {
+            _ = try OpenCoreValidator.configure(
+                targetURL: efiRoot,
+                mode: .full,
+                payloadURL: payloadDir,
+                espAvailableCapacityOverrideBytes: 4095 * 1024
+            )
+        } catch {
+            belowMarginFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        check("OpenCoreValidator.configure still enforces >= 4096 KiB margin clamp on in-place upgrade",
+              belowMarginFailed)
+    }
+
+    static func runCrashReportRedactionTests(tempRoot: URL) throws {
+        let ctx = DiagnosticRedactionContext(
+            homeDirectories: ["/Users/alice"],
+            usernames: ["alice", "builder"],
+            hostnames: ["studio-workstation.local"]
+        )
+
+        // 1. Usernames, /Users/<name> (raw + JSON-escaped), hostnames, serials/UUIDs, and private LAN IPs.
+        let samplePayload = """
+        Darwin studio-workstation.local 24.6.0 Darwin Kernel Version 24.6.0: root:xnu-11417/RELEASE_X86_64 x86_64
+        Host: studio-workstation.local
+        Computer Name: Alice's Workstation
+        Local Host Name: workstation-lab.lan
+        user=alice email=alice@studio-workstation.local peer=builder host=studio-workstation
+        path=/Users/alice/Projects/demo other=/Users/bob/Desktop shared=/Users/Shared/Garnet/cache
+        {"procPath":"\\/Users\\/alice\\/App","hostName":"studio-workstation.local","crashReporterKey":"AAAA-1111","deviceId":"DEV-999","serialNumber":"C02TESTSERIAL","hardwareUUID":"11111111-2222-3333-4444-555555555555"}
+        IOPlatformSerialNumber = "C02FAKE0001"
+        IOPlatformUUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        System UUID: 22222222-3333-4444-5555-666666666666
+        Anonymous UUID: 33333333-4444-5555-6666-777777777777
+        lan1=192.168.42.15 lan2=10.12.34.56 lan3=172.20.1.9 linklocal=169.254.12.34 cgnat=100.64.10.20
+        v6ll=fe80::1a2b:3c4d%en0 v6ula=fd12:3456:789a::1
+        keep_loopback=127.0.0.1 keep_pub=8.8.8.8 keep_ver3=10.15.7 keep_ver4=14.5.1.0 keep_localhost=localhost.local
+        """
+
+        let redacted = DiagnosticsManager.sanitizeText(samplePayload, context: ctx)
+        check("DiagnosticRedaction strips local usernames, /Users paths, and JSON-escaped user paths while preserving /Users/Shared",
+              !redacted.contains("alice")
+              && !redacted.contains("builder")
+              && !redacted.contains("/Users/bob")
+              && redacted.contains("/Users/<USER>/Projects/demo")
+              && redacted.contains("/Users/<USER>/Desktop")
+              && redacted.contains(#"\/Users\/<USER>\/App"#)
+              && redacted.contains("user=<USER>")
+              && redacted.contains("peer=<USER>")
+              && redacted.contains("/Users/Shared/Garnet/cache"))
+
+        check("DiagnosticRedaction strips uname/header/JSON/mDNS hostnames while preserving localhost.local",
+              !redacted.contains("studio-workstation")
+              && !redacted.contains("workstation-lab.lan")
+              && !redacted.contains("Alice's Workstation")
+              && redacted.contains("Darwin <HOST> 24.6.0")
+              && redacted.contains("Host: <HOST>")
+              && redacted.contains("Computer Name: <HOST>")
+              && redacted.contains("Local Host Name: <HOST>")
+              && redacted.contains("\"hostName\":\"<HOST>\"")
+              && redacted.contains("keep_localhost=localhost.local"))
+
+        check("DiagnosticRedaction strips hardware serials, UUIDs, and crash keys in both text and JSON",
+              !redacted.contains("C02TESTSERIAL")
+              && !redacted.contains("C02FAKE0001")
+              && !redacted.contains("11111111-2222-3333-4444-555555555555")
+              && !redacted.contains("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+              && !redacted.contains("22222222-3333-4444-5555-666666666666")
+              && !redacted.contains("33333333-4444-5555-6666-777777777777")
+              && !redacted.contains("AAAA-1111")
+              && !redacted.contains("DEV-999")
+              && redacted.contains("\"serialNumber\":\"[REDACTED]\"")
+              && redacted.contains("\"hardwareUUID\":\"[REDACTED]\"")
+              && redacted.contains("Anonymous UUID: [REDACTED]"))
+
+        check("DiagnosticRedaction strips private LAN IPv4/IPv6 while preserving loopback, public IPs, and version strings",
+              !redacted.contains("192.168.42.15")
+              && !redacted.contains("10.12.34.56")
+              && !redacted.contains("172.20.1.9")
+              && !redacted.contains("169.254.12.34")
+              && !redacted.contains("100.64.10.20")
+              && !redacted.contains("fe80::1a2b:3c4d")
+              && !redacted.contains("fd12:3456:789a::1")
+              && redacted.contains("lan1=<PRIVATE_IP>")
+              && redacted.contains("lan2=<PRIVATE_IP>")
+              && redacted.contains("lan3=<PRIVATE_IP>")
+              && redacted.contains("linklocal=<PRIVATE_IP>")
+              && redacted.contains("cgnat=<PRIVATE_IP>")
+              && redacted.contains("v6ll=<PRIVATE_IP>")
+              && redacted.contains("v6ula=<PRIVATE_IP>")
+              && redacted.contains("keep_loopback=127.0.0.1")
+              && redacted.contains("keep_pub=8.8.8.8")
+              && redacted.contains("keep_ver3=10.15.7")
+              && redacted.contains("keep_ver4=14.5.1.0"))
+
+        // 2. Verify JSON payload remains valid JSON after redaction.
+        let jsonLine = redacted.components(separatedBy: .newlines).first { $0.hasPrefix("{\"procPath\"") } ?? ""
+        let parsedJson = (try? JSONSerialization.jsonObject(with: Data(jsonLine.utf8))) as? [String: Any]
+        check("DiagnosticRedaction preserves valid JSON structure for crash-report JSON headers",
+              parsedJson?["hostName"] as? String == "<HOST>"
+              && parsedJson?["serialNumber"] as? String == "[REDACTED]"
+              && parsedJson?["hardwareUUID"] as? String == "[REDACTED]"
+              && parsedJson?["crashReporterKey"] as? String == "[REDACTED]")
+
+        // 2b. Verify mixed-case LocalHostName, Bonjour apostrophe ComputerName variants, and crash/spin filenames.
+        let spinCtx = DiagnosticRedactionContext(
+            homeDirectories: [],
+            usernames: [],
+            hostnames: ["MyDev-Box\u{2019}s Mac Pro", "myDev-Boxs-Mac-Pro.local"]
+        )
+        let spinSample = """
+        2026-12-13T08:27:01Z  size=1024  WindowServer_2026-12-13-082701_myDev-Boxs-Mac-Pro.userspace_watchdog_timeout.spin
+        --- WindowServer_2026-12-13-082701_MYDEV-BOXS-MAC-PRO.userspace_watchdog_timeout.spin (2026-12-13T08:27:01Z, size=1024) ---
+        2026-12-13T09:15:00Z  size=512   Garnet_2026-12-13-091500_Old-Lab-Pro.ips
+        2026-12-13T09:16:00Z  size=512   WindowServer-2026-12-13-091600.ips
+        note: mydev-boxs-mac-pro / MyDev-Box\u{2019}s Mac Pro
+        """
+        let spinRedacted = DiagnosticsManager.sanitizeText(spinSample, context: spinCtx)
+        check("DiagnosticRedaction redacts mixed-case LocalHostName, Bonjour ComputerName variants, and .spin/.ips filename host segments",
+              !spinRedacted.lowercased().contains("mydev-boxs-mac-pro")
+              && !spinRedacted.contains("MyDev-Box")
+              && !spinRedacted.contains("Old-Lab-Pro")
+              && spinRedacted.contains("WindowServer_2026-12-13-082701_<HOST>.userspace_watchdog_timeout.spin")
+              && spinRedacted.contains("Garnet_2026-12-13-091500_<HOST>.ips")
+              && spinRedacted.contains("WindowServer-2026-12-13-091600.ips"))
+
+        // 3. End-to-end exportSanitizedDiagnostics redacts hostnames, scutil names, .spin filenames, & private LAN IPs.
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("redaction-bundle-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let reportsDir = root.appendingPathComponent("Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        let spinFile = reportsDir.appendingPathComponent(
+            "WindowServer_2026-12-13-082701_myDev-Boxs-Mac-Pro.userspace_watchdog_timeout.spin"
+        )
+        try "Date/Time: 2026-12-13\nHost: myDev-Boxs-Mac-Pro\nNote: from MyDev-Boxs-Mac-Pro\n"
+            .write(to: spinFile, atomically: true, encoding: .utf8)
+        let mock = MockCommandRunner()
+        mock.unameAllStdout = "Darwin studio-box.local 24.6.0 Darwin Kernel Version 24.6.0 x86_64\n"
+        mock.scutilValues["LocalHostName"] = "myDev-Boxs-Mac-Pro"
+        mock.scutilValues["ComputerName"] = "MyDev-Box\u{2019}s Mac Pro"
+        mock.logUnified30mStdout = "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop host=MYDEV-BOXS-MAC-PRO\n"
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+        let archiveURL = root.appendingPathComponent("redacted-bundle.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = root.appendingPathComponent("extracted")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        _ = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let sysInfo = (try? String(contentsOf: extractDir.appendingPathComponent("system-info.txt"), encoding: .utf8)) ?? ""
+        let unified = (try? String(contentsOf: extractDir.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""
+        let diagReports = (try? String(contentsOf: extractDir.appendingPathComponent("diagnostic-reports.txt"), encoding: .utf8)) ?? ""
+        let statusJsonData = (try? Data(contentsOf: extractDir.appendingPathComponent("status.json"))) ?? Data()
+        let statusValidJson = (try? JSONSerialization.jsonObject(with: statusJsonData)) != nil
+
+        check("exportSanitizedDiagnostics automatically redacts hostnames, scutil names, .spin filenames, user paths, and LAN IPs across bundle artifacts while keeping valid status.json",
+              sysInfo.contains("Darwin <HOST> 24.6.0")
+              && !sysInfo.contains("studio-box.local")
+              && unified.contains("<PRIVATE_IP>")
+              && unified.contains("/Users/<USER>/Desktop")
+              && !unified.contains("192.168.10.25")
+              && !unified.contains("charlie")
+              && !unified.contains("studio-box.local")
+              && !unified.lowercased().contains("mydev-boxs-mac-pro")
+              && diagReports.contains("WindowServer_2026-12-13-082701_<HOST>.userspace_watchdog_timeout.spin")
+              && !diagReports.lowercased().contains("mydev-boxs-mac-pro")
+              && statusValidJson)
     }
 
     static func main() {
@@ -5891,10 +6941,16 @@ struct GarnetCoreTestsRunner {
             try runBootKCFullSIPTests(tempRoot: tempRoot)
             try runAMFIGuardAndWatchdogArmingTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
-            try runDualDisplayTests(tempRoot: tempRoot)
+            try runMultiDisplayTests(tempRoot: tempRoot)
+            try runDisplayOptionsTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
+            try runDiagnosticsTimeoutTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
+            try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
+            try runBootKCUpgradeGuardTests(tempRoot: tempRoot)
+            try runESPFreeSpacePreflightTests(tempRoot: tempRoot)
+            try runCrashReportRedactionTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

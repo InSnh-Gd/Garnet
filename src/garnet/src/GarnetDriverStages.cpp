@@ -21,6 +21,8 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_display_vm.h"
+#include "amd/garnet_display_vm_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -437,6 +439,21 @@ void GarnetDriver::runStages() {
                      dpgEnabled ? 1u : 0u, vkr, amdgpu::vcn5::submit_mask(bringup));
         } else {
             RDNA4LOG("stages: garnet-vcn=0 — VCN 5.0 boot probe skipped");
+        }
+    }
+
+    // Opt-in MMHUB VMID 15 HUBP diagnostic probe (garnet-vmid15-probe=1).
+    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
+        uint32_t vmidProbeArg = 0u;
+        const bool vmidProbePresent = PE_parse_boot_argn("garnet-vmid15-probe", &vmidProbeArg, sizeof(vmidProbeArg));
+        if (garnetdispvm::probe_boot_arg_enabled(vmidProbePresent, vmidProbeArg)) {
+            const auto probeRes = amdgpu::run_mmhub_vmid15_probe(bringup);
+            char probeBuf[128];
+            snprintf(probeBuf, sizeof(probeBuf), "%s:%s:pf=0x%x:uf=0x%x",
+                     probeRes.passed ? "PASS" : "FAIL",
+                     probeRes.reason ? probeRes.reason : "unknown",
+                     probeRes.mmhubFaultStatus, probeRes.hubpUnderflow);
+            setProperty("Garnet,Vmid15Probe", probeBuf);
         }
     }
 }

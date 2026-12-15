@@ -16,6 +16,10 @@ void gm_draw_dirty_init(gm_draw_dirty_t *dd) {
     dd->scissor_count = 1u;
     dd->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     dd->prim_restart = VK_FALSE;
+    dd->logic_op = VK_LOGIC_OP_COPY;
+    dd->provoking_vertex_mode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+    dd->sample_mask_samples = VK_SAMPLE_COUNT_1_BIT;
+    dd->sample_mask_val = 0xFFFFFFFFu;
 }
 
 void gm_draw_dirty_on_pass_begin(gm_draw_dirty_t *dd) {
@@ -26,6 +30,9 @@ void gm_draw_dirty_on_pass_begin(gm_draw_dirty_t *dd) {
     dd->bound_set1_layout = VK_NULL_HANDLE;
     dd->ds_emitted = false;
     dd->topo_emitted = false;
+    dd->logic_op_emitted = false;
+    dd->provoking_vertex_emitted = false;
+    dd->sample_mask_emitted = false;
 }
 
 void gm_draw_dirty_on_subcb_rollover(gm_draw_dirty_t *dd) {
@@ -42,6 +49,9 @@ void gm_draw_dirty_on_pipeline_switch(gm_draw_dirty_t *dd, VkPipeline pipe, VkPi
         dd->dirty |= GM_DD_ALL_DYN;
         dd->ds_emitted = false;
         dd->topo_emitted = false;
+        dd->logic_op_emitted = false;
+        dd->provoking_vertex_emitted = false;
+        dd->sample_mask_emitted = false;
     }
     if (layout != dd->cur_layout) {
         dd->cur_layout = layout;
@@ -156,8 +166,10 @@ void gm_draw_dirty_set_depth_stencil(gm_draw_dirty_t *dd, const gm_depth_stencil
 
 void gm_draw_dirty_set_topology(gm_draw_dirty_t *dd, VkPrimitiveTopology topo) {
     if (!dd) return;
-    VkBool32 restart = (topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-                        topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ? VK_TRUE : VK_FALSE;
+    VkBool32 restart = dd->prim_restart_override
+        ? (dd->prim_restart_user ? VK_TRUE : VK_FALSE)
+        : ((topo == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ? VK_TRUE : VK_FALSE);
     if (dd->topo_emitted && !(dd->dirty & GM_DD_TOPOLOGY) &&
         dd->topology == topo && dd->prim_restart == restart) {
         return;
@@ -165,6 +177,67 @@ void gm_draw_dirty_set_topology(gm_draw_dirty_t *dd, VkPrimitiveTopology topo) {
     dd->topology = topo;
     dd->prim_restart = restart;
     dd->dirty |= GM_DD_TOPOLOGY;
+}
+
+void gm_draw_dirty_set_primitive_restart(gm_draw_dirty_t *dd, bool enabled, bool override_on) {
+    if (!dd) return;
+    VkBool32 restart = override_on
+        ? (enabled ? VK_TRUE : VK_FALSE)
+        : ((dd->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            dd->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) ? VK_TRUE : VK_FALSE);
+    if (dd->topo_emitted && !(dd->dirty & GM_DD_TOPOLOGY) &&
+        dd->prim_restart_override == override_on &&
+        dd->prim_restart_user == enabled &&
+        dd->prim_restart == restart) {
+        return;
+    }
+    dd->prim_restart_override = override_on;
+    dd->prim_restart_user = enabled;
+    dd->prim_restart = restart;
+    dd->dirty |= GM_DD_TOPOLOGY;
+}
+
+void gm_draw_dirty_set_logic_op(gm_draw_dirty_t *dd, bool enable, VkLogicOp op, bool active) {
+    if (!dd) return;
+    VkBool32 en = enable ? VK_TRUE : VK_FALSE;
+    if (dd->logic_op_emitted && !(dd->dirty & GM_DD_LOGIC_OP) &&
+        dd->logic_op_active == active &&
+        dd->logic_op_enable == en &&
+        dd->logic_op == op) {
+        return;
+    }
+    dd->logic_op_active = active;
+    dd->logic_op_enable = en;
+    dd->logic_op = op;
+    dd->dirty |= GM_DD_LOGIC_OP;
+}
+
+void gm_draw_dirty_set_provoking_vertex(gm_draw_dirty_t *dd, VkProvokingVertexModeEXT mode, bool active) {
+    if (!dd) return;
+    if (dd->provoking_vertex_emitted && !(dd->dirty & GM_DD_PROVOKING_VTX) &&
+        dd->provoking_vertex_active == active &&
+        dd->provoking_vertex_mode == mode) {
+        return;
+    }
+    dd->provoking_vertex_active = active;
+    dd->provoking_vertex_mode = mode;
+    dd->dirty |= GM_DD_PROVOKING_VTX;
+}
+
+void gm_draw_dirty_set_sample_mask(gm_draw_dirty_t *dd, VkSampleCountFlagBits samples,
+                                     uint32_t mask, bool active) {
+    if (!dd) return;
+    VkSampleCountFlagBits s = samples ? samples : VK_SAMPLE_COUNT_1_BIT;
+    if (dd->sample_mask_emitted && !(dd->dirty & GM_DD_SAMPLE_MASK) &&
+        dd->sample_mask_active == active &&
+        dd->sample_mask_samples == s &&
+        dd->sample_mask_val == mask) {
+        return;
+    }
+    dd->sample_mask_active = active;
+    dd->sample_mask_samples = s;
+    dd->sample_mask_val = mask;
+    dd->dirty |= GM_DD_SAMPLE_MASK;
 }
 
 uint32_t gm_draw_dirty_flush(gm_draw_dirty_t *dd,
@@ -309,6 +382,32 @@ uint32_t gm_draw_dirty_flush(gm_draw_dirty_t *dd,
             emitted++;
         }
         dd->topo_emitted = true;
+    }
+    if ((d & GM_DD_LOGIC_OP) && dd->logic_op_active) {
+        if (ext && ext->cmd_set_logic_op_enable) {
+            ext->cmd_set_logic_op_enable(cmd, dd->logic_op_enable);
+            emitted++;
+        }
+        if (dd->logic_op_enable && ext && ext->cmd_set_logic_op) {
+            ext->cmd_set_logic_op(cmd, dd->logic_op);
+            emitted++;
+        }
+        dd->logic_op_emitted = true;
+    }
+    if ((d & GM_DD_PROVOKING_VTX) && dd->provoking_vertex_active) {
+        if (ext && ext->cmd_set_provoking_vertex_mode) {
+            ext->cmd_set_provoking_vertex_mode(cmd, dd->provoking_vertex_mode);
+            emitted++;
+        }
+        dd->provoking_vertex_emitted = true;
+    }
+    if ((d & GM_DD_SAMPLE_MASK) && dd->sample_mask_active) {
+        if (ext && ext->cmd_set_sample_mask) {
+            VkSampleMask sm = (VkSampleMask)dd->sample_mask_val;
+            ext->cmd_set_sample_mask(cmd, dd->sample_mask_samples ?: VK_SAMPLE_COUNT_1_BIT, &sm);
+            emitted++;
+        }
+        dd->sample_mask_emitted = true;
     }
 
     dd->dirty &= ~GM_DD_ALL_DYN;

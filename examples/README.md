@@ -33,7 +33,7 @@ The shootout reports `ms/frame`, cache VRAM footprint, pre-jump and post-jump PS
 
 ### 4. `fx-plugin-template/`: reference MetalFX frame-generation plugin
 
-A minimal C11 plugin bundle implementing the public Garnet plugin ABI v1 (`sdk/include/garnet_plugin_v1.h`, `sdk/include/garnet_framegen_v1.h`). It demonstrates symbol export, bundle layout (`*.garnetfx`), zero-allocation frame-generation hooks, and installation through `garnetctl plugin` or the `Garnet.app` MetalFX & Plugins tab. See [fx-plugin-template/README.md](fx-plugin-template/README.md) for build and packaging instructions.
+A minimal C plugin bundle implementing the public Garnet plugin ABI v1 (`sdk/include/garnet_plugin_v1.h`, `sdk/include/garnet_framegen_v1.h`). It demonstrates symbol export, bundle layout (`*.garnetfx`), zero-allocation frame-generation hooks, and installation through `garnetctl plugin` or the `Garnet.app` MetalFX & Plugins tab. See [fx-plugin-template/README.md](fx-plugin-template/README.md) for build and packaging instructions.
 
 ## Building and running
 

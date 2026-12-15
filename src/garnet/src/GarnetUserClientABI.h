@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Garnet Contributors.
 //
 // GarnetUserClientABI.h: Root-only diagnostic IOUserClient ABI definitions
-// for GarnetDriver (selectors 0..23, transfer limits, telemetry, and fan structs).
+// for GarnetDriver (selectors 0..25, transfer limits, telemetry, fan, and OD structs).
 
 #pragma once
 
 #include <stdint.h>
 
-#define RDNA4_UC_ABI_VERSION         7u
+#define RDNA4_UC_ABI_VERSION         8u
 #define RDNA4_UC_MAX_XFER            4096u
 #define RDNA4_LOG_BYTES              (2u << 20)
 #define RDNA4_LOG_CHUNK_MAX          4096u
@@ -21,6 +21,27 @@
 #define RDNA4_FAN_MODE_OVERRIDE      2u
 #define RDNA4_FAN_FLAG_LEASE         (1u << 0)
 #define RDNA4_FAN_FLAG_SOURCE_APP    (1u << 1)
+
+#define RDNA4_OD_ABI_VERSION         1u
+#define RDNA4_OD_FAN_POINTS          5u
+#define RDNA4_OD_CAP_FAN_CURVE       (1u << 0)
+#define RDNA4_OD_CAP_ZERO_RPM        (1u << 1)
+#define RDNA4_OD_CAP_PPT             (1u << 2)
+
+#define RDNA4_OD_OP_RESET_STOCK      0u
+#define RDNA4_OD_OP_SET_FAN_CURVE    1u
+#define RDNA4_OD_OP_SET_ZERO_RPM     2u
+#define RDNA4_OD_OP_SET_PPT          3u
+#define RDNA4_OD_OP_SET_ALL          4u
+
+#define RDNA4_OD_FLAG_LEASE           (1u << 0)
+#define RDNA4_OD_FLAG_SOURCE_APP      (1u << 1)
+#define RDNA4_OD_FLAG_HAS_FAN_CURVE   (1u << 2)
+#define RDNA4_OD_FLAG_FAN_AUTO        (1u << 3)
+#define RDNA4_OD_FLAG_HAS_ZERO_RPM    (1u << 4)
+#define RDNA4_OD_FLAG_HAS_PPT         (1u << 5)
+#define RDNA4_OD_FLAG_PPT_RESET_STOCK (1u << 6)
+#define RDNA4_OD_FLAG_VALID_MASK      0x7Fu
 
 enum GarnetUserClientSelector : uint32_t {
     kGarnetUcGetInfo             = 0u,
@@ -47,7 +68,9 @@ enum GarnetUserClientSelector : uint32_t {
     kGarnetUcComputeProfile      = 21u,
     kGarnetUcFanGet              = 22u,
     kGarnetUcFanSet              = 23u,
-    kGarnetUcSelectorCount       = 24u,
+    kGarnetUcOdGet               = 24u,
+    kGarnetUcOdSet               = 25u,
+    kGarnetUcSelectorCount       = 26u,
 };
 
 // Back-compatible selector aliases used by diagnostic clients.
@@ -77,6 +100,8 @@ enum RDNA4Selector : uint32_t {
     kRDNA4SelComputeProfile      = kGarnetUcComputeProfile,
     kRDNA4SelFanGet              = kGarnetUcFanGet,
     kRDNA4SelFanSet              = kGarnetUcFanSet,
+    kRDNA4SelOdGet               = kGarnetUcOdGet,
+    kRDNA4SelOdSet               = kGarnetUcOdSet,
     kRDNA4SelCount               = kGarnetUcSelectorCount,
 };
 
@@ -134,9 +159,63 @@ struct RDNA4FanRequest {
     uint32_t flags; // bit0 = lease, bit1 = app source
 };
 
+struct RDNA4OdRequest {
+    uint32_t version;               // RDNA4_OD_ABI_VERSION (1) or RDNA4_UC_ABI_VERSION (8)
+    uint32_t op;                    // RDNA4_OD_OP_*
+    uint32_t flags;                 // RDNA4_OD_FLAG_*
+    uint32_t point_count;           // must be 5 when fan curve is provided, 0 otherwise
+    uint8_t  curve_temp_c[8];       // [0..4] strictly monotonic C, [5..7] must be 0
+    uint8_t  curve_pwm_pct[8];      // [0..4] non-decreasing %, [5..7] must be 0
+    uint8_t  zero_rpm_enable;       // 0 or 1
+    uint8_t  zero_rpm_stop_temp_c;  // stop temp C (0 = baseline or start - hysteresis)
+    uint8_t  zero_rpm_hysteresis_c; // bounded hysteresis deadband C (0..25)
+    uint8_t  reserved0;             // must be 0
+    int16_t  ppt_offset_pct;        // signed PPT % offset within live SKU bounds
+    uint16_t reserved1;             // must be 0
+    uint32_t reserved2[2];          // must be 0
+};
+
+struct RDNA4OdState {
+    uint32_t version;
+    uint32_t caps_mask;
+    uint32_t fan_mode;
+    uint32_t fan_custom_curve;
+    uint32_t source;
+    uint32_t allowed;
+    uint32_t override_active;
+    uint32_t reason;
+    uint32_t validation_error;
+    uint32_t fan_rpm;
+    uint32_t fan_pwm_pct;
+    uint32_t socket_power_w;
+    uint32_t board_power_w;
+    uint32_t s3_reapply_count;
+    uint8_t  curve_temp_c[8];
+    uint8_t  curve_pwm_pct[8];
+    uint8_t  limit_pwm_min;
+    uint8_t  limit_pwm_max;
+    uint8_t  limit_temp_min_c;
+    uint8_t  limit_temp_max_c;
+    uint8_t  zero_rpm_enable;
+    uint8_t  zero_rpm_stop_temp_c;
+    uint8_t  zero_rpm_hysteresis_c;
+    uint8_t  baseline_zero_rpm_stop_temp_c;
+    int16_t  ppt_offset_pct;
+    int16_t  ppt_min_pct;
+    int16_t  ppt_max_pct;
+    int16_t  ppt_baseline_pct;
+    uint32_t ppt_active;
+    uint32_t ppt_allowed;
+    uint32_t smu_driver_if_version;
+    uint32_t smu_version_id;
+    uint32_t reserved[6];
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(RDNA4Metrics) == 80u, "RDNA4Metrics ABI size mismatch");
 static_assert(sizeof(RDNA4ComputeTelemetry) == 128u, "RDNA4ComputeTelemetry ABI size mismatch");
 static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState ABI size mismatch");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest ABI size mismatch");
+static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest ABI size mismatch");
+static_assert(sizeof(RDNA4OdState) == 128u, "RDNA4OdState ABI size mismatch");
 #endif

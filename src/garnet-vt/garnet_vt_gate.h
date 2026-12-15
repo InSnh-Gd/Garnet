@@ -27,6 +27,17 @@ _Static_assert(sizeof(struct rdna4n_info) == 224u, "ABI v2.0 rdna4n_info must be
 _Static_assert(GM_GRNT_INFO_FLAG_HUNG == RDNA4N_INFO_HUNG, "GM_GRNT_INFO_FLAG_HUNG mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_VIDEO == RDNA4N_CAP_VCN_UNIFIED, "GM_GRNT_INFO_FLAG_VIDEO mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_READY == RDNA4N_INFO_READY, "GM_GRNT_INFO_FLAG_READY mismatch");
+_Static_assert(GM_GRNT_BUDGET_VALID == RDNA4N_BUDGET_VALID, "GM_GRNT_BUDGET_VALID mismatch");
+_Static_assert(GM_GRNT_BUDGET_APP == RDNA4N_BUDGET_APP, "GM_GRNT_BUDGET_APP mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_FLAGS ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_FLAGS * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_FLAGS mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_CAP_LO ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_CAP_LO * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_CAP_LO mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_CAP_HI ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_CAP_HI * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_CAP_HI mismatch");
 
 #define GARNET_VT_APP_MIN_EUID        501u
 #define GARNET_VT_SVC_ACCEL           "GarnetAccelerator"
@@ -83,6 +94,7 @@ static inline gm_kill_state_t garnet_vt_kill_state_pair(int primaryRc, int prima
 }
 
 static inline bool garnet_vt_denylist_builtin_match(const char *bundleId, const char *procName) {
+    if (gm_gate_vt_proc_denied(procName)) return true;
     static const char *const kBuiltinProcs[] = {
         "MTLCompilerService",
         "XPCCompilerService",
@@ -160,6 +172,16 @@ static inline gm_deny_kind_t garnet_vt_denylist_check_stream(FILE *fp,
     return GM_DENY_NONE;
 }
 
+typedef int (*garnet_vt_sandbox_check_fn)(void *ctx, const char *op, const char *path);
+
+static inline bool garnet_vt_sandbox_allows_path(garnet_vt_sandbox_check_fn checkFn,
+                                                 void *checkCtx,
+                                                 const char *op,
+                                                 const char *path) {
+    if (!checkFn || !op || !op[0] || !path || !path[0]) return true;
+    return checkFn(checkCtx, op, path) == 0;
+}
+
 static inline gm_deny_kind_t garnet_vt_denylist_eval(gm_proc_class_t cls,
                                                      const char *path,
                                                      const char *bundleId,
@@ -179,13 +201,51 @@ static inline gm_deny_kind_t garnet_vt_denylist_eval(gm_proc_class_t cls,
     return hit;
 }
 
+static inline gm_deny_kind_t garnet_vt_denylist_eval_checked(gm_proc_class_t cls,
+                                                             const char *path,
+                                                             const char *bundleId,
+                                                             const char *procName,
+                                                             garnet_vt_sandbox_check_fn checkFn,
+                                                             void *checkCtx,
+                                                             int *openErrOut) {
+    if (openErrOut) *openErrOut = 0;
+    if (cls != GM_PROC_OTHER) return GM_DENY_NONE;
+    if (garnet_vt_denylist_builtin_match(bundleId, procName)) return GM_DENY_BUILTIN;
+    if (!path || !path[0]) return GM_DENY_NONE;
+    if (!garnet_vt_sandbox_allows_path(checkFn, checkCtx, "file-read-data", path)) {
+        if (openErrOut) *openErrOut = EPERM;
+        return GM_DENY_NONE;
+    }
+    return garnet_vt_denylist_eval(cls, path, bundleId, procName, openErrOut);
+}
+
+static inline int garnet_vt_probe_path_checked(const char *path,
+                                               garnet_vt_sandbox_check_fn checkFn,
+                                               void *checkCtx,
+                                               int (*statFn)(const char *, void *),
+                                               void *statCtx,
+                                               int *errOut) {
+    if (errOut) *errOut = 0;
+    if (!path || !path[0] || !statFn) {
+        if (errOut) *errOut = EINVAL;
+        return -1;
+    }
+    if (!garnet_vt_sandbox_allows_path(checkFn, checkCtx, "file-read-metadata", path)) {
+        if (errOut) *errOut = EPERM;
+        return -1;
+    }
+    const int rc = statFn(path, statCtx);
+    if (errOut) *errOut = (rc == 0) ? 0 : errno;
+    return rc;
+}
+
 static inline bool garnet_vt_video_sharing(gm_proc_class_t cls,
                                            const char *optIn,
                                            const char *disabled,
                                            uint32_t abiMinor,
                                            uint32_t infoFlags) {
     return cls == GM_PROC_OTHER &&
-           (!disabled || strcmp(disabled, "1") != 0) &&
+           !gm_gate_vt_env_disabled(optIn, disabled) &&
            abiMinor >= 15u &&
            (infoFlags & GM_GRNT_INFO_FLAG_VIDEO) != 0u &&
            (infoFlags & GARNET_VT_INFO_FLAG_KILL_SWITCH) == 0u &&
@@ -207,7 +267,7 @@ static inline bool garnet_vt_gate_allows(gm_proc_class_t cls,
                                          uint32_t abiMinor,
                                          uint32_t infoFlags) {
     if (cls != GM_PROC_OTHER) return false;
-    if (disabled && strcmp(disabled, "1") == 0) return false;
+    if (gm_gate_vt_env_disabled(optIn, disabled)) return false;
     if (killState == GM_KILL_PRESENT) return false;
     if (killState == GM_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
     if (denyHit != GM_DENY_NONE) return false;
@@ -308,6 +368,12 @@ static inline bool garnet_vt_color_code_policy(int32_t codePoint,
     return true;
 }
 
+enum {
+    GARNET_VT_PROP_OK            = 0,
+    GARNET_VT_PROP_NOT_SUPPORTED = -12900, /* kVTPropertyNotSupportedErr */
+    GARNET_VT_PROP_PARAMETER_ERR = -12902, /* kVTParameterErr */
+};
+
 static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
     if (!key) return false;
     return strcmp(key, "CleanAperture") == 0 ||
@@ -319,4 +385,70 @@ static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
            strcmp(key, "MoreFramesBeforeStart") == 0 ||
            strcmp(key, "MoreFramesAfterEnd") == 0 ||
            strcmp(key, "BaseLayerFrameRate") == 0;
+}
+
+static inline bool garnet_vt_is_preserve_alpha_property_key(const char *key) {
+    if (!key) return false;
+    return strcmp(key, "kVTCodecPropertyKey_PreserveAlphaChannel") == 0 ||
+           strcmp(key, "PreserveAlphaChannel") == 0;
+}
+
+static inline bool garnet_vt_encoder_prop_mutable_post_init(const char *key) {
+    if (!key) return false;
+    return garnet_vt_is_benign_encoder_property_key(key) ||
+           garnet_vt_is_preserve_alpha_property_key(key);
+}
+
+static inline int32_t garnet_vt_preserve_alpha_policy(uint32_t codecFourCC,
+                                                      bool isBoolean,
+                                                      bool preserveAlpha) {
+    if (codecFourCC != GARNET_VT_CODEC_FOURCC_H264 &&
+        codecFourCC != GARNET_VT_CODEC_FOURCC_HEVC &&
+        codecFourCC != GARNET_VT_CODEC_FOURCC_AV1) {
+        return GARNET_VT_PROP_NOT_SUPPORTED;
+    }
+    if (!isBoolean) return GARNET_VT_PROP_PARAMETER_ERR;
+    /* VCN 5.0 H.264/HEVC/AV1 encoders do not encode alpha channels; fail closed on true. */
+    return preserveAlpha ? GARNET_VT_PROP_NOT_SUPPORTED : GARNET_VT_PROP_OK;
+}
+
+static inline bool garnet_vt_preserve_alpha_default(bool hasStoredValue, bool storedValue) {
+    return hasStoredValue ? storedValue : false;
+}
+
+static inline int32_t garnet_vt_field_count_policy(bool isExactInt, int64_t fieldCount) {
+    if (!isExactInt || fieldCount <= 0) return GARNET_VT_PROP_PARAMETER_ERR;
+    /* VCN 5.0 Vulkan Video encode is progressive-only; fail closed on interlaced FieldCount > 1. */
+    return (fieldCount == 1) ? GARNET_VT_PROP_OK : GARNET_VT_PROP_NOT_SUPPORTED;
+}
+
+struct garnet_vt_sample_attachments {
+    bool setNotSync;
+    bool dependsOnOthers;
+    bool setIsDependedOnByOthers;
+    bool isDependedOnByOthers;
+    bool earlierDisplayTimesAllowed;
+};
+
+/* Mirror Apple VideoToolbox's per-sample attachment dictionary on every emitted frame,
+ * including IDR keyframes, so callers querying CMSampleBufferGetSampleAttachmentsArray(..., false)
+ * always observe a 1-entry array instead of NULL on keyframes. */
+static inline struct garnet_vt_sample_attachments
+garnet_vt_encoded_sample_attachments(bool sync, bool isReference, bool earlierDisplayAllowed) {
+    if (sync) {
+        return (struct garnet_vt_sample_attachments){
+            .setNotSync = false,
+            .dependsOnOthers = false,
+            .setIsDependedOnByOthers = false,
+            .isDependedOnByOthers = false,
+            .earlierDisplayTimesAllowed = false,
+        };
+    }
+    return (struct garnet_vt_sample_attachments){
+        .setNotSync = true,
+        .dependsOnOthers = true,
+        .setIsDependedOnByOthers = !isReference,
+        .isDependedOnByOthers = false,
+        .earlierDisplayTimesAllowed = isReference && earlierDisplayAllowed,
+    };
 }

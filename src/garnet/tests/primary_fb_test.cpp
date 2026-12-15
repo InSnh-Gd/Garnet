@@ -562,6 +562,67 @@ int main() {
 			hdmiNonFrlTimingLimits(false, 0u, &pclkOut, &bwOut);
 			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "Unparsed HDMI fallback defaults to 600MHz / 14.4Gbps");
 
+			// 4c. HDMI 2.1 FRL + DSC 1.2a TimingRange limits (both HF-VSDB and HF-SCDB) + garnet-hdmi-frl=0 kill-switch.
+			{
+				struct MockHdmiCaps {
+					bool valid { true };
+					bool isHdmi { true };
+					bool hasHfVsdb { false };
+					bool hasHfScdb { false };
+					uint32_t maxTmdsClockKhz { 600000u };
+					uint8_t maxFrlRateCode { 6u };
+					bool dsc12Supported { false };
+					bool dscTotalChunkKBytesValid { false };
+					uint8_t dscMaxFrlRateCode { 0u };
+					uint8_t dscMaxSlicesCode { 0u };
+				};
+				MockHdmiCaps frl6 {};
+				frl6.hasHfVsdb = true;
+				uint64_t fPclk = 0ULL, fBw = 0ULL;
+				bool fDsc = false;
+				// Kill-switch (allowFrl=false) stays capped to TMDS 600 MHz
+				hdmiFrlTimingLimits(frl6, 1500000u, 1500000u, false, true, false, &fPclk, &fBw, &fDsc);
+				expect(fPclk == 600000000ULL && !fDsc, "FRL kill-switch caps HDMI 2.1 sink to 600 MHz TMDS");
+				// Uncompressed FRL6 (48 Gbps -> ~1724 MHz, clamped by 1500 MHz DISPCLK / 1.05 = ~1428 MHz)
+				hdmiFrlTimingLimits(frl6, 1500000u, 1500000u, true, true, false, &fPclk, &fBw, &fDsc);
+				expect(fPclk > 1400000000ULL && fPclk <= 1430000000ULL && fBw > 40000000000ULL && !fDsc,
+				       "Uncompressed FRL6 advertises DISPCLK-clamped ~1.43 GHz / 41.3 Gbps");
+				// FRL6 + HF-SCDB DSC 1.2a (8 slices @ 400 MHz = 3.2 GHz, 4-slice single-DSCC = 1.6 GHz; dual-DSCC raises with 2x DISPCLK)
+				MockHdmiCaps frl6Dsc {};
+				frl6Dsc.hasHfScdb = true;
+				frl6Dsc.dsc12Supported = true;
+				frl6Dsc.dscTotalChunkKBytesValid = true;
+				frl6Dsc.dscMaxFrlRateCode = 6u;
+				frl6Dsc.dscMaxSlicesCode = 5u; // 8 slices @ 400 MHz
+				hdmiFrlTimingLimits(frl6Dsc, 1600000u, 1600000u, true, true, false, &fPclk, &fBw, &fDsc);
+				expect(fDsc && fPclk >= 1520000000ULL, "HF-SCDB FRL6+DSC enables dscCap and raises pixel clock ceiling");
+				hdmiFrlTimingLimits(frl6Dsc, 1600000u, 1600000u, true, true, true, &fPclk, &fBw, &fDsc);
+				expect(fDsc && fPclk >= 3000000000ULL, "FRL6+DSC with 2:1 ODM dual-DSCC reaches 3.0+ GHz (4K240/8K60)");
+			}
+
+			// 4d. Multi-block DDC block slicing up to 8 blocks (1024 B) + bounds rejection
+			{
+				uint8_t edid8[1024] {};
+				edid8[0] = 0x00u; edid8[1] = 0xFFu; edid8[2] = 0xFFu; edid8[3] = 0xFFu;
+				edid8[4] = 0xFFu; edid8[5] = 0xFFu; edid8[6] = 0xFFu; edid8[7] = 0x00u;
+				edid8[126] = 7u;
+				for (size_t blk = 0u; blk < 8u; ++blk) {
+					uint8_t *p = edid8 + blk * 128u;
+					if (blk > 0u) p[0] = static_cast<uint8_t>(0xB0u + blk);
+					uint8_t sum = 0u;
+					for (size_t i = 0u; i < 127u; ++i) sum = static_cast<uint8_t>(sum + p[i]);
+					p[127] = static_cast<uint8_t>(0u - sum);
+				}
+				uint8_t slice[128] {};
+				expect(!sliceDdcBlock(edid8, sizeof(edid8), 0u, slice), "sliceDdcBlock rejects block 0");
+				expect(!sliceDdcBlock(edid8, sizeof(edid8), 9u, slice), "sliceDdcBlock rejects block 9 (>MaxBlocks)");
+				for (uint32_t b = 1u; b <= 8u; ++b) {
+					const uint8_t wantByte0 = (b == 1u) ? 0x00u : static_cast<uint8_t>(0xB0u + (b - 1u));
+					expect(sliceDdcBlock(edid8, sizeof(edid8), b, slice) && slice[0] == wantByte0,
+					       "sliceDdcBlock extracts blocks 1..8 cleanly");
+				}
+			}
+
 			// 5. Simulate CoreDisplay fbRange_b + InstallTimingImpl (numLinks) + CheckTimingWithRange (fbRange_a)
 			//    + validateDetailedTimingCandidate across the live 148.5 vs 297 MHz boundary up to 4K@240 & 5120x2160!
 			auto mkCand = [](uint32_t w, uint32_t hb, uint32_t hso, uint32_t hsp,
@@ -2045,14 +2106,23 @@ int main() {
 		       "5K physical plane fits 64 MiB console aperture even when scaled to 7680x4320");
 	}
 
-	// 13. HDMI 2.1 FRL sameSizeOnly policy (all 8 boolean combinations).
+	// 13. HDMI 2.1 FRL sameSizeOnly & CVT-RB2 refresh synthesis policy (all 8 boolean combinations).
 	{
 		for (int f = 0; f <= 1; ++f) {
 			for (int dp = 0; dp <= 1; ++dp) {
-				for (int frl = 0; frl <= 1; ++frl) {
-					const bool got = mode_table_same_size_only(f != 0, dp != 0, frl != 0);
-					const bool want = (f != 0) || (dp == 0 && frl == 0);
-					expect(got == want, "mode_table_same_size_only unlocks DP and active HDMI 2.1 FRL unless forced");
+				for (int hdmi = 0; hdmi <= 1; ++hdmi) {
+					const bool got = mode_table_same_size_only(f != 0, dp != 0, hdmi != 0);
+					const bool want = (f != 0) || (dp == 0 && hdmi == 0);
+					expect(got == want, "mode_table_same_size_only unlocks DP and HDMI unless forced");
+				}
+			}
+		}
+		for (int s = 0; s <= 1; ++s) {
+			for (int dp = 0; dp <= 1; ++dp) {
+				for (int hdmi = 0; hdmi <= 1; ++hdmi) {
+					const bool got = mode_table_synth_enabled(s != 0, dp != 0, hdmi != 0);
+					const bool want = (s != 0) && (dp != 0 || hdmi != 0);
+					expect(got == want, "mode_table_synth_enabled unlocks CVT-RB2 refresh synthesis on both DP and HDMI");
 				}
 			}
 		}
@@ -2079,6 +2149,22 @@ int main() {
 		       "runtime GPU hang sets runtimeDegraded even when already unavailable from boot timeout");
 		expect(!sync_accel_latch(&hung, false, false, false) && hung.unavailable && hung.runtimeDegraded,
 		       "runtime GPU hang never clears on late accel bind");
+
+		// Bounded WindowServer respawn soft-disarm (wsRearmPending=true, armed=false) must NOT
+		// latch runtimeDegraded or drop scaled/30-bit modes before the respawned WindowServer re-arms.
+		AccelLatchState softDisarm {};
+		auto computeRuntimeDispDisarm = [](bool runtimeHung, bool adopted, bool armed, bool wsRearmPending) {
+			return !runtimeHung && adopted && !armed && !wsRearmPending;
+		};
+		expect(!sync_accel_latch(&softDisarm, false, false,
+		                         computeRuntimeDispDisarm(false, true, false, true)) &&
+		           !softDisarm.unavailable && !softDisarm.runtimeDegraded,
+		       "ws_rearm_pending soft-disarm does not latch fAccelRuntimeDegraded");
+		// Once re-arm budget exhausts (wsRearmPending=false, armed=false), permanent disarm latches.
+		expect(sync_accel_latch(&softDisarm, false, false,
+		                        computeRuntimeDispDisarm(false, true, false, false)) &&
+		           softDisarm.unavailable && softDisarm.runtimeDegraded,
+		       "exhausted ws_rearm_pending latches permanent DisplayPipe disarm");
 
 		// Runtime DisplayPipe auto-disarm stays permanently latched too.
 		AccelLatchState disarm {};
@@ -2110,6 +2196,175 @@ int main() {
 		expect(primary_connected_after_bringup(true, false), "live output keeps fDisplayConnected=true");
 		expect(primary_connected_after_bringup(false, true), "successful cold-bringup sets fDisplayConnected=true");
 		expect(!primary_connected_after_bringup(false, false), "failed cold-bringup fails closed to fDisplayConnected=false");
+	}
+
+	// 16. Shutdown/sleep DPMS hardware fencing (exhaustive 16-state truth table).
+	{
+		for (int stopping = 0; stopping <= 1; ++stopping) {
+			for (int sleeping = 0; sleeping <= 1; ++sleeping) {
+				for (int blocked = 0; blocked <= 1; ++blocked) {
+					for (int mmio = 0; mmio <= 1; ++mmio) {
+						const bool got = dpms_hw_allowed(stopping != 0, sleeping != 0, blocked != 0, mmio != 0);
+						const bool want = (stopping == 0) && (sleeping == 0) && (blocked == 0) && (mmio != 0);
+						expect(got == want, "dpms_hw_allowed permits HW DPMS only when running, awake, unblocked, and MMIO-accessible");
+					}
+				}
+			}
+		}
+	}
+
+	// 17. OS-level VRR range advertisement, 4-way rotation (0/90/180/270), and scanout admission.
+	{
+		// Boot-arg policy: default-ON with explicit =0 kill-switch.
+		expect(rotate_boot_arg_enabled(false, 0u), "garnet-rotate absent defaults ON");
+		expect(rotate_boot_arg_enabled(true, 1u), "garnet-rotate=1 enabled");
+		expect(!rotate_boot_arg_enabled(true, 0u), "garnet-rotate=0 disables rotation");
+
+		// Valid vs invalid 4-way rotation flag masks.
+		expect(rotate_flags_valid(kRotate0) && !rotate_swaps_axes(kRotate0) && rotate_degrees(kRotate0) == 0u,
+		       "0-degree rotation flags valid and unswapped");
+		expect(rotate_flags_valid(kRotate90) && rotate_swaps_axes(kRotate90) && rotate_degrees(kRotate90) == 90u,
+		       "90-degree rotation flags valid and swap axes");
+		expect(rotate_flags_valid(kRotate180) && !rotate_swaps_axes(kRotate180) && rotate_degrees(kRotate180) == 180u,
+		       "180-degree rotation flags valid and unswapped");
+		expect(rotate_flags_valid(kRotate270) && rotate_swaps_axes(kRotate270) && rotate_degrees(kRotate270) == 270u,
+		       "270-degree rotation flags valid and swap axes");
+		const uint32_t badRots[] = { 0x10u, 0x20u, 0x40u, 0x70u, 0x80u, 0xf0u, 0x01u, 0x100u };
+		for (uint32_t bad : badRots) {
+			expect(!rotate_flags_valid(bad), "malformed rotation flag mask rejected");
+		}
+
+		// TimingRangeV2 VRR bit (0x10) gated strictly on vrrSupported.
+		rdna4edidmodes::CtaColorCaps cta {};
+		const TimingRangeCaps trCaps = buildTimingRangeCaps(10u, 10u, cta, 1188000000ull, 0ull, false);
+		rdna4edidmodes::Limits lim {};
+		lim.valid = true; lim.minRefreshMilliHz = 48000u; lim.maxRefreshMilliHz = 144000u;
+		lim.maxPixelClockHz = 1188000000ull;
+		const TimingRangeV2Spec trNoVrr = buildTimingRangeV2Spec(trCaps, lim, false, 10u, 10u, 0u, false, false);
+		const TimingRangeV2Spec trVrr   = buildTimingRangeV2Spec(trCaps, lim, false, 10u, 10u, 0u, false, true);
+		expect((trNoVrr.supportedSyncFlags & kRangeSupportsVariableRefreshRate) == 0u &&
+		       (trNoVrr.supportedSyncFlags & kRangeSupportsSeparateSyncs) != 0u,
+		       "TimingRangeV2 omits VRR sync flag when display lacks VRR");
+		expect((trVrr.supportedSyncFlags & kRangeSupportsVariableRefreshRate) != 0u &&
+		       (trVrr.supportedSyncFlags & kRangeSupportsSeparateSyncs) != 0u,
+		       "TimingRangeV2 advertises kRangeSupportsVariableRefreshRate when VRR is supported");
+
+		// ScalerInfoSpec: allowRotate advertises kScalerFeatureRotate and symmetric 7680 portrait ceiling.
+		const ScalerInfoSpec scNoRot = buildScalerInfoSpec(true, 3840u, 2160u, false);
+		const ScalerInfoSpec scRot   = buildScalerInfoSpec(true, 3840u, 2160u, true);
+		expect((scNoRot.scalerFeatures & kScalerFeatureRotate) == 0u && scNoRot.maxVerticalPixels == 4320u,
+		       "ScalerInfoSpec keeps rotation off when allowRotate=false");
+		expect((scRot.scalerFeatures & kScalerFeatureRotate) != 0u &&
+		       scRot.maxHorizontalPixels == kScalerMaxRotatedDimension &&
+		       scRot.maxVerticalPixels == kScalerMaxRotatedDimension,
+		       "ScalerInfoSpec advertises kScalerFeatureRotate with symmetric 7680 portrait bounds");
+
+		// DetailedTimingCandidate 4-way rotation across diverse arbitrary resolutions (zero hardcoding).
+		struct ResCase { uint32_t w; uint32_t h; uint32_t hz; };
+		const ResCase cases[] = {
+			{ 1920u, 1080u, 60u },
+			{ 3440u, 1440u, 100u },
+			{ 3840u, 2160u, 120u },
+			{ 5120u, 2880u, 60u },
+			{ 7680u, 4320u, 60u },
+		};
+		const uint32_t validRots[] = { kRotate0, kRotate90, kRotate180, kRotate270 };
+		for (const auto &rc : cases) {
+			const auto dt = rdna4edidmodes::makeCvtRb2Timing(rc.w, rc.h, rc.hz);
+			DetailedTimingValidationCaps vcaps {};
+			vcaps.maxPixelClockHz = dt.pixelClockHz + 50000000ull;
+			vcaps.maxApertureBytes = 256ull * 1024ull * 1024ull;
+			vcaps.consoleWidth = rc.w;
+			vcaps.consoleHeight = rc.h;
+			vcaps.consoleRowBytes = rc.w * 4u;
+			vcaps.limits.valid = true;
+			vcaps.limits.minRefreshMilliHz = 48000u;
+			vcaps.limits.maxRefreshMilliHz = 240000u;
+			vcaps.limits.maxPixelClockHz = dt.pixelClockHz + 50000000ull;
+			vcaps.supportedPixelEncoding = trCaps.supportedPixelEncoding;
+			vcaps.supportedBpc = trCaps.supportedBitsPerColorComponent;
+			vcaps.supportedColorimetry = trCaps.supportedColorimetryModes;
+			vcaps.supportedDynamicRange = trCaps.supportedDynamicRangeModes;
+			vcaps.allow30Bit = true;
+			vcaps.allowScaledModes = true;
+			vcaps.allowRotate = true;
+			vcaps.allowVrr = true;
+
+			for (uint32_t rot : validRots) {
+				DetailedTimingCandidate cand {};
+				cand.modeId = 0x80000100u + rot;
+				cand.scalerFlags = rot;
+				cand.horizontalScaled = rotate_swaps_axes(rot) ? rc.h : rc.w;
+				cand.verticalScaled = rotate_swaps_axes(rot) ? rc.w : rc.h;
+				cand.pixelClockHz = dt.pixelClockHz;
+				cand.hActive = dt.width;
+				cand.hBlank = dt.hBlank;
+				cand.hSyncOffset = dt.hSyncOffset;
+				cand.hSyncWidth = dt.hSyncWidth;
+				cand.vActive = dt.height;
+				cand.vBlank = dt.vBlank;
+				cand.vSyncOffset = dt.vSyncOffset;
+				cand.vSyncWidth = dt.vSyncWidth;
+				cand.numLinks = 1u;
+				cand.verticalBlankingExtension = 1200u;
+
+				InstalledMode im {};
+				expect(validateDetailedTimingCandidate(cand, vcaps, &im),
+				       "4-way rotated + VRR timing validates across arbitrary resolutions");
+				expect(im.rotateFlags() == rot && im.isRotated() == (rot != kRotate0) &&
+				       im.isSwappedAxes() == rotate_swaps_axes(rot) && im.isVrr(),
+				       "InstalledMode preserves rotation flags and VRR flag");
+				expect(im.nominalWidth() == (rotate_swaps_axes(rot) ? rc.h : rc.w) &&
+				       im.nominalHeight() == (rotate_swaps_axes(rot) ? rc.w : rc.h),
+				       "InstalledMode reports swapped nominal dimensions for 90/270 portrait modes");
+
+				// Reject rotated mode when allowRotate=false.
+				if (rot != kRotate0) {
+					DetailedTimingValidationCaps noRotCaps = vcaps;
+					noRotCaps.allowRotate = false;
+					expect(!validateDetailedTimingCandidate(cand, noRotCaps, &im),
+					       "rotated candidate rejected when allowRotate=false");
+				}
+				// Reject VRR verticalBlankingExtension when allowVrr=false or exceeding 15-bit OTG ceiling.
+				DetailedTimingValidationCaps noVrrCaps = vcaps;
+				noVrrCaps.allowVrr = false;
+				expect(!validateDetailedTimingCandidate(cand, noVrrCaps, &im),
+				       "verticalBlankingExtension rejected when allowVrr=false");
+				DetailedTimingCandidate badExt = cand;
+				badExt.verticalBlankingExtension = 40000u;
+				expect(!validateDetailedTimingCandidate(badExt, vcaps, &im),
+				       "verticalBlankingExtension exceeding 32768 OTG_V_TOTAL_MAX rejected");
+			}
+		}
+
+		// Scanout admission under rotation: linear vs tiled, compositor-rotated vs transposed.
+		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "0-degree matching geometry uses CompositorTransform (0 deg HW scanout)");
+		expect(evalRotationScanoutAdmission(kRotate90, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "90-degree WindowServer-rotated physical 3840x2160 linear IOSurface admitted cleanly");
+		expect(evalRotationScanoutAdmission(kRotate270, 3u, true, 3840u, 2160u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::CompositorTransform,
+		       "270-degree WindowServer-rotated physical 3840x2160 tiled IOSurface admitted cleanly");
+		expect(evalRotationScanoutAdmission(kRotate90, 0u, true, 2160u, 3840u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "linear 90-degree transposed surface fails closed to FallbackCompositor (DCN HUBP forbids linear vertical rotation)");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, true, 2160u, 3840u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "unsolved DML tiled 90-degree transposed surface fails closed to FallbackCompositor");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, true, 2160u, 3840u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::HwRotation,
+		       "DML-solved tiled 90-degree transposed surface admits HwRotation");
+		expect(evalRotationScanoutAdmission(kRotate90, 3u, false, 2160u, 3840u, 3840u, 2160u, true) ==
+		       RotationScanoutMode::FallbackCompositor,
+		       "unsupported pixel format fails closed to FallbackCompositor");
+		expect(evalRotationScanoutAdmission(0x70u, 0u, true, 3840u, 2160u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::InvalidFlags,
+		       "invalid rotation flags rejected by scanout admission");
+		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 1920u, 1080u, 3840u, 2160u, false) ==
+		       RotationScanoutMode::GeometryMismatch,
+		       "mismatched surface dimensions return GeometryMismatch");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

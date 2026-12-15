@@ -383,6 +383,93 @@ public enum PreflightChecker {
             detail: wdDetail
         ))
 
+        // Cross-mode guard: warn clearly if user targets AuxKC while live kernel is booted in BootKC mode.
+        if !isBootKC && env.readBootKCLateBindArmed() {
+            checks.append(PreflightCheckItem(
+                name: "Install Mode",
+                passed: false,
+                level: "WARN",
+                detail: "Host is currently booted in Full SIP BootKC mode (Garnet,BootKCLateBind=armed). Switch Install Mode to Full SIP BootKC (0x00000000) or pass --mode bootkc to avoid a cross-mode AuxKC mismatch."
+            ))
+        }
+
+        // Legacy AuxKC residue guard: warn in BootKC mode if old /Library/Extensions/Garnet*.kext remain.
+        if isBootKC {
+            let fm = FileManager.default
+            let leGarnet = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path)
+            let leAccel = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/GarnetAccel.kext").path)
+            if leGarnet || leAccel {
+                checks.append(PreflightCheckItem(
+                    name: "Legacy AuxKC Kexts",
+                    passed: false,
+                    level: "WARN",
+                    detail: "Legacy /Library/Extensions/Garnet*.kext detected while in Full SIP BootKC mode. Run Uninstall Garnet (or garnetctl uninstall) while SIP is unlocked to clear AuxKC residue before re-locking SIP to 0x00000000."
+                ))
+            }
+        }
+
+        // Loaded kext UUID check: surface stale EFI/AuxKC kexts that share the same marketing version.
+        if let expectedExec = DiagnosticsManager.resolvePayloadKextExecutableURL(
+               payloadURL: payloadURL,
+               installMode: installMode,
+               bundleFilename: "Garnet.kext",
+               executableName: "Garnet"
+           ),
+           let expectedUUID = DiagnosticsManager.readMachOUUID(at: expectedExec) {
+            let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+            if let loadedUUID = DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver"),
+               loadedUUID != expectedUUID {
+                let guidance = isBootKC
+                    ? "Update EFI/OC/Kexts/ with OpenCore Assistant (Full SIP BootKC mode) and reboot."
+                    : "Run Install / Upgrade Driver and reboot to load the updated kext."
+                checks.append(PreflightCheckItem(
+                    name: "Loaded Kernel Driver",
+                    passed: false,
+                    level: "WARN",
+                    detail: "Loaded Garnet.kext UUID (\(loadedUUID)) does not match this release payload (\(expectedUUID)). \(guidance)"
+                ))
+            }
+        }
+
+        // AppleVTD / IOMMU status check (informational; native IOMapper support is default-ON).
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
+        if !drvIoreg.isEmpty {
+            var iommuActive: Bool?
+            var iommuMapperName: String?
+            var iommuStatus: String?
+            for rawLine in drvIoreg.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.contains("\"Garnet,IommuActive\"") {
+                    if line.hasSuffix("= Yes") { iommuActive = true }
+                    else if line.hasSuffix("= No") { iommuActive = false }
+                } else if line.contains("\"Garnet,IommuMapperName\""),
+                          let eq = line.range(of: "=") {
+                    iommuMapperName = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+                } else if line.contains("\"Garnet,IommuStatus\""),
+                          let eq = line.range(of: "=") {
+                    iommuStatus = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+                }
+            }
+            if iommuActive != nil || iommuMapperName != nil || iommuStatus != nil {
+                let refused = (iommuStatus == "refused-killswitch")
+                let mapperLabel = (iommuMapperName?.isEmpty == false) ? iommuMapperName! : "none"
+                let detail: String
+                if refused {
+                    detail = "garnet-iommu=0 refused while AppleVTD is active (remove garnet-iommu=0 to allow native IOMapper DMA)"
+                } else if iommuActive == true {
+                    detail = "AppleVTD active (mapper=\(mapperLabel), status=\(iommuStatus ?? "active"))"
+                } else {
+                    detail = "AppleVTD inactive (mapper=\(mapperLabel); EFI DRAM ramtop physical guard active)"
+                }
+                checks.append(PreflightCheckItem(
+                    name: "AppleVTD / IOMMU",
+                    passed: !refused,
+                    level: refused ? "WARN" : "PASS",
+                    detail: detail
+                ))
+            }
+        }
+
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked

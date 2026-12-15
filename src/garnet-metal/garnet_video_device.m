@@ -21,11 +21,11 @@ static pthread_mutex_t g_videoQueueMu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t  g_videoBridgeOnce = PTHREAD_ONCE_INIT;
 
 static BOOL gm_video_bridge_allowed(void) {
-    if (rdna4_is_ws()) return NO;
-    if (geteuid() == 0) return NO;
-    const char *noVt = getenv("GARNET_NO_VT");
-    if (noVt && strcmp(noVt, "1") == 0) return NO;
-    return YES;
+    return gm_gate_video_bridge_allowed(rdna4_is_ws() ? true : false,
+                                        (uint32_t)geteuid(),
+                                        getprogname(),
+                                        getenv("GARNET_VT"),
+                                        getenv("GARNET_NO_VT")) ? YES : NO;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL gm_video_queue_submit(VkQueue queue, uint32_t count,

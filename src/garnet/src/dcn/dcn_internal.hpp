@@ -24,7 +24,7 @@
 #include "dcn.hpp"
 #include "dcn41_hpd_pure.h"
 #include "dcn41_vbl_irq_pure.h"
-#include "scanout_pure.h"
+#include "dcn_display_pipe_pure.h"
 #include "vrr_pacing_pure.h"
 
 extern "C" {
@@ -58,21 +58,10 @@ inline constexpr uint64_t kDceStormCap = 200000ULL;
 enum : uint32_t {
     kOffSurfConfig   = 0x05e5,
     kOffTilingConfig = 0x05e7,
-    kOffViewportStart = 0x05e9u,
     kOffViewportDim  = 0x05eb,
     kOffSurfPitch    = 0x0607,
-    kOffVmidSettings = 0x0609u,
     kOffSurfControl  = 0x0612u,
     kOffFlipControl  = 0x0613u,
-};
-
-struct ScanGeom {
-    uint32_t w;
-    uint32_t h;
-    uint32_t pitchPx;
-    uint32_t fmt;
-    uint32_t sw;
-    bool dcc;
 };
 
 struct DcnState {
@@ -99,6 +88,10 @@ struct DcnState {
     bool irqAckRecoveryNeeded { false };
     rdna4vbl::RateStormGuard primaryVblStorm {};
 
+    // Secondary display nub hardware VUPDATE_NO_LOCK IRQ state (bitmask by OTG 0..3).
+    volatile uint32_t secondaryVblMask { 0u };
+    rdna4vbl::RateStormGuard secondaryVblStorm[DCN41_NUM_PIPES] {};
+
     // Primary framebuffer HPD / HPD_RX IRQ state.
     bool primaryHpdEnabled { false };
     uint8_t primaryHpdPin { 0u };
@@ -124,58 +117,9 @@ struct DcnState {
     struct dcn41_otg_timing golden {};
 };
 
-// Lock hierarchy: native client lock -> gScan.lock (never reversed).
-// Interrupt handlers acquire only gScan.lock and never sleep while holding it.
-struct ScanState {
-    IOLock *lock { nullptr };
-    volatile uint32_t active { 0u };
-    bool acquired { false };
-    bool restoring { false };
-    bool modeChangeRestoring { false };
-    bool modeChangeRelease { false };
-    bool haveConsole { false };
-    bool geomWarned { false };
-    bool wantRestore { false };
-    const char *wantWhy { nullptr };
-    uint64_t consoleMc { 0ULL };
-    uint64_t consoleBytes { 0ULL };
-    uint32_t width { 0u };
-    uint32_t height { 0u };
-    uint32_t pitchPx { 0u };
-    uint32_t fmt { 0u };
-    uint32_t otg { 0u };
-    uint32_t hubp { 0u };
-    uint32_t ownerSessionId { 0u };
-    uint32_t gen { 0u };
-    rdna4scan::Table tbl {};
-    rdna4scan::FcExt fc {};
-    rdna4scan::Storm storm {};
-    uint64_t presentSeq { 0ULL };
-    uint64_t vupdates { 0ULL };
-    uint64_t latchIrq { 0ULL };
-    uint64_t latchPoll { 0ULL };
-    uint64_t refused { 0ULL };
-    uint64_t geomRefused { 0ULL };
-    uint64_t wdRestores { 0ULL };
-    uint64_t stormTrips { 0ULL };
-    uint64_t acquires { 0ULL };
-    uint64_t restores { 0ULL };
-    uint64_t restoreFailures { 0ULL };
-    bool restoreFailed { false };
-    volatile uint32_t watchdogAlive { 0u };
-    uint64_t firstLatchNs { 0ULL };
-    uint64_t lastLatchNs { 0ULL };
-    uint64_t lastActivityNs { 0ULL };
-    rdna4vrrpace::PacerState vrrPacer {};
-    rdna4vrrpace::PresentPlan lastVrrPlan {};
-    bool vrrPacerRegDirty { false };
-    uint32_t vrrPacerAppliedReg { 0u };
-};
-
 extern DcnState gDcnInstances[garnet_inst::kMaxGarnetGpus];
 extern rdna4lr_ro gLrInstances[garnet_inst::kMaxGarnetGpus];
 extern DcnState &gDcn;
-extern ScanState gScan;
 extern rdna4lr_ro &gLr;
 
 uint64_t now_ns();
@@ -190,13 +134,12 @@ int lit_otg();
 uint32_t otg_reg(uint32_t baseOff, uint32_t pipeIdx);
 uint32_t hubp_reg(uint32_t baseOff, uint32_t planeIdx);
 
-IOLock *scan_lock();
-void scan_read_geom(ScanGeom *geomOut);
-bool scanIrq(const struct dcn41_irq &evt, uint64_t timestampNs, int *ackRcOut);
 void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending);
 
 void publishDalClockSnapshot(GarnetDriver *drv);
 void dcn_dal_clear_clock_snapshot();
+uint32_t dcn_ddc_edid_read_blocks(uint32_t lineIdx, uint8_t *edidOut, size_t maxBlocks,
+                                  size_t *outLen, bool *outSegNack = nullptr);
 uint32_t dcn_ddc_edid_read(uint32_t lineIdx, uint8_t edidOut[256]);
 
 } // namespace rdna4dcn

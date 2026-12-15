@@ -12,6 +12,7 @@
 #include <mach/mach_types.h>
 
 #include "../GarnetNativeABI.h"
+#include "amdgpu_sdma.h"
 #include "native_s1c.h"
 
 namespace amdgpu {
@@ -28,6 +29,7 @@ bool is_cap_advertised();
 
 // True once GarnetOffsetProber has latched kValid across all core pointer checks.
 bool is_prober_valid();
+bool note_display_source(void *res, void *surface, bool primary, void *md);
 
 void shutdown();
 
@@ -48,11 +50,62 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                            const rdna4n_ioaccel_res_sync_in *in,
                            rdna4n_ioaccel_res_sync_out *out);
 
-// Called by bo_release_locked() when a Session BO aliasing a GarnetSharedVramBo is freed.
+// Called outside s->lock (Rank 1) via detached_sys_release() when a Session BO
+// aliasing a GarnetSharedVramBo is freed (only pass leak=true in OOM fallback).
 void release_shared_bo(void *sharedBoPtr, bool leak);
+
+// Lock-safe snapshot of a GarnetSharedVramBo backing an IOAccelResource2* / IOSurface*
+// for DisplayPipe zero-copy scanout. When lookup_scanout_bo_for_res() returns true,
+// out->bo_token carries a +1 refcount that the caller must release via release_scanout_bo().
+struct ScanoutBoSnap {
+    void    *bo_token     { nullptr };
+    uint64_t gpu_mc       { 0ull };
+    uint64_t size         { 0ull };
+    uint32_t vram_pitch   { 0u };
+    uint32_t width        { 0u };
+    uint32_t height       { 0u };
+    uint32_t surf_bpr     { 0u };
+    uint32_t iosurface_id { 0u };
+    bool     vis          { false };
+    bool     vram_valid     { false };
+    bool     gpu_dirty      { false };
+    bool     seed_known     { false };
+    uint32_t live_seed      { 0u };
+    uint32_t synced_seed    { 0u };
+    uint64_t write_gen      { 0ull };
+    bool     producer_ready { false };
+    uint8_t  swizzle_mode   { 0u }; // 0 = SW_LINEAR, 3 = SW_64KB_2D
+    bool     dcc            { false };
+    uint8_t  dcc_max_block  { 2u }; // 0 = 64B, 1 = 128B, 2 = 256B
+};
+
+bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out);
+bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
+                                bool *outDidPageon = nullptr,
+                                bool *outProducerBusy = nullptr);
+bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr);
+void retain_scanout_bo(void *boToken);
+void release_scanout_bo(void *boToken, bool leak);
 
 // Called by n1c_s3_evict_vram() to register each unique live GarnetSharedVramBo once.
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx);
+
+// Called on S3 suspend (before VRAM eviction) and driver teardown to evict all
+// cached persistent IOVA mappings and reset multi-slot VMID 0 GART state so zero
+// stale IOVAs survive S3.
+void s3_evict_iova_cache();
+
+// Diagnostic A/B readback microbenchmark (GarnetDriverDiag action 118: dmabench).
+// Executes `iters` real VRAM->sysmem readbacks of `sizeBytes` through the
+// production multi-slot VMID 0 GART + bounded LRU persistent IOVA + SDMA0 path.
+IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
+                       uint64_t out[8]);
+
+// Same-task retired VRAM recycle pool lifecycle hooks (VRAM pressure, session close, shutdown).
+// flush_recycle_pool_pressure_locked() MUST be called with gVramPoolLock held.
+void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitKcq);
+void flush_recycle_pool_pid(int32_t pid);
+void flush_recycle_pool_all();
 
 } // namespace ioaccel_res
 } // namespace amdgpu

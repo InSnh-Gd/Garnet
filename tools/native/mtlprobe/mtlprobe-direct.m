@@ -285,7 +285,7 @@ static BOOL check_windowserver_lut(id<MTLDevice> device, id<MTLCommandQueue> que
     id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!pso) return NO;
 
-    const NSUInteger dim = 32;
+    enum { dim = 32 };
     MTLTextureDescriptor *srcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                      width:dim
                                                                                     height:dim

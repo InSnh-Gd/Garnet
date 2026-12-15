@@ -1,4 +1,4 @@
-// garnet_xlate_v4_bind.h - Pure-C11 ABI v4 Vulkan PSO, Set-1 Bindless Heap,
+// garnet_xlate_v4_bind.h - ABI v4 Vulkan PSO, Set-1 Bindless Heap,
 // PushConstant/ArgumentTable spill packer, and dynamic SpecKey binder.
 // Zero macOS/ObjC headers so Linux host tests and live Lavapipe Vulkan execution
 // tests exercise the exact production binder logic used by GarnetMetal on macOS.
@@ -212,6 +212,8 @@ typedef struct rdna4x_v4_bind_plan {
     uint32_t uses_multi_level_rt;
     uint32_t max_rt_levels;
     uint32_t uses_shader_log;
+    uint32_t uses_partial_threadgroups;
+    uint32_t uses_grid_tiles;
     rdna4x_v4_set0_binding_t set0[RDNA4X_V4_MAX_SET0];
     uint32_t nset0;
     rdna4x_v4_constexpr_sampler_t constexpr_samplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -560,6 +562,8 @@ static inline int rdna4x_v4_parse_bind_plan_obj(rdna4x_v4_jcur_t *c, rdna4x_v4_b
         else if (strcmp(k, "needs_zero_address") == 0) { if (!rdna4x_v4_ju32(c, &out->needs_zero_address)) return 0; }
         else if (strcmp(k, "uses_multi_level_rt") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_multi_level_rt)) return 0; }
         else if (strcmp(k, "max_rt_levels") == 0) { if (!rdna4x_v4_ju32(c, &out->max_rt_levels)) return 0; }
+        else if (strcmp(k, "uses_partial_threadgroups") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_partial_threadgroups)) return 0; }
+        else if (strcmp(k, "uses_grid_tiles") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_grid_tiles)) return 0; }
         else if (strcmp(k, "set0") == 0) {
             if (!rdna4x_v4_jch(c, '[')) return 0;
             if (!rdna4x_v4_jch(c, ']')) {
@@ -762,6 +766,82 @@ static inline int rdna4x_v4_pack_dispatch_region(
     w[7] = flags;
     memcpy(out, w, sizeof w);
     return 0;
+}
+
+static inline uint64_t gm_div_ceil_u64(uint64_t n, uint64_t d) {
+    return n == 0ull ? 0ull : 1ull + (n - 1ull) / d;
+}
+
+/* Pick a 256-thread tile shape covering `threads` with minimal over-launch (matches lower/dispatch.rs::grid_tile). */
+static inline void gm_grid_tile(const uint32_t threads[3], uint32_t out[3]) {
+    if (!threads || !out) return;
+    enum { BITS = 8u };
+    const int rows = threads[1] >= 2u;
+    uint32_t tz[3];
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t t = threads[d] ? (uint32_t)__builtin_ctz(threads[d]) : BITS;
+        tz[d] = t < BITS ? t : BITS;
+    }
+    if (tz[0] + tz[1] + tz[2] >= BITS) {
+        uint32_t xy_tz = tz[0] + tz[1];
+        uint32_t c = (BITS > xy_tz) ? (BITS - xy_tz) : 0u;
+        uint32_t r = BITS - c;
+        uint32_t lo = r - (tz[0] < r ? tz[0] : r);
+        uint32_t hi = (tz[1] < r ? tz[1] : r);
+        uint32_t b = rows ? (1u < lo ? lo : (1u > hi ? hi : 1u)) : lo;
+        out[0] = 1u << (r - b);
+        out[1] = 1u << b;
+        out[2] = 1u << c;
+        return;
+    }
+    uint32_t bl[3];
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t n = threads[d];
+        bl[d] = (n <= 1u) ? 0u : (32u - (uint32_t)__builtin_clz(n - 1u));
+    }
+    if (bl[0] + bl[1] + bl[2] <= BITS) {
+        uint32_t lo = bl[1];
+        uint32_t hi = BITS - bl[2] - bl[0];
+        uint32_t b = rows ? (1u < lo ? lo : (1u > hi ? hi : 1u)) : lo;
+        out[0] = 1u << (BITS - bl[2] - b);
+        out[1] = 1u << b;
+        out[2] = 1u << bl[2];
+        return;
+    }
+    __extension__ typedef unsigned __int128 gm_u128_t;
+    const uint64_t xy = (uint64_t)threads[0] * (uint64_t)threads[1];
+    uint32_t best[3] = { 0u, 0u, 0u };
+    gm_u128_t fewest_tiles = ~(gm_u128_t)0;
+    gm_u128_t fewest_partly = ~(gm_u128_t)0;
+    for (uint32_t c = 0u; c <= BITS; ++c) {
+        uint64_t tz_cnt = gm_div_ceil_u64((uint64_t)threads[2], 1ull << c);
+        uint64_t wz_cnt = (uint64_t)threads[2] >> c;
+        uint32_t rest = BITS - c;
+        if ((gm_u128_t)tz_cnt * (gm_u128_t)gm_div_ceil_u64(xy, 1ull << rest) > fewest_tiles) {
+            continue;
+        }
+        for (uint32_t step = 0u; step <= rest; ++step) {
+            uint32_t b = (rows && rest > 0u && step <= 1u) ? (1u - step) : step;
+            uint32_t a = rest - b;
+            uint64_t tx = gm_div_ceil_u64((uint64_t)threads[0], 1ull << a);
+            uint64_t wx = (uint64_t)threads[0] >> a;
+            uint64_t ty = gm_div_ceil_u64((uint64_t)threads[1], 1ull << b);
+            uint64_t wy = (uint64_t)threads[1] >> b;
+            gm_u128_t tiles = ((gm_u128_t)tx * (gm_u128_t)ty) * (gm_u128_t)tz_cnt;
+            if (tiles > fewest_tiles) continue;
+            gm_u128_t partly = tiles - ((gm_u128_t)wx * (gm_u128_t)wy) * (gm_u128_t)wz_cnt;
+            if (tiles < fewest_tiles || (tiles == fewest_tiles && partly < fewest_partly)) {
+                best[0] = a;
+                best[1] = b;
+                best[2] = c;
+                fewest_tiles = tiles;
+                fewest_partly = partly;
+            }
+        }
+    }
+    out[0] = 1u << best[0];
+    out[1] = 1u << best[1];
+    out[2] = 1u << best[2];
 }
 
 static inline void rdna4x_v4_pack_stage_in_region(
@@ -1351,6 +1431,68 @@ static inline rdna4x_v4_heap_caps_t rdna4x_v4_clamp_heap_caps(
     return c;
 }
 
+/* Conservative RADV GFX12 descriptor-pool BO byte estimate for Set-1 bindless heap. */
+static inline uint64_t rdna4x_v4_estimate_bindless_pool_bytes(const rdna4x_v4_heap_caps_t *c) {
+    if (!c) return 0ull;
+    return (uint64_t)c->sampled_images * 64ull +
+           (uint64_t)c->storage_images * 64ull +
+           (uint64_t)c->samplers_per_array * 3ull * 16ull +
+           (uint64_t)c->uniform_texel_bufs * 16ull +
+           (uint64_t)c->storage_texel_bufs * 16ull +
+           64ull;
+}
+
+/* Halve Set-1 bindless descriptor counts cleanly down to a safe floor (256 images/texels,
+ * 64 samplers per array) while preserving the tex_slots + 16-slot level_run partition.
+ * Returns 1 if any dimension shrank, 0 if already at floor. */
+static inline int rdna4x_v4_halve_heap_caps(rdna4x_v4_heap_caps_t c,
+                                            rdna4x_v4_heap_caps_t *out) {
+    if (!out) return 0;
+    const uint32_t kMinImg = 256u;
+    const uint32_t kMinSmp = 64u;
+    uint32_t nSampled = (c.sampled_images > kMinImg) ? (c.sampled_images / 2u) : c.sampled_images;
+    if (c.sampled_images > kMinImg && nSampled < kMinImg) nSampled = kMinImg;
+    uint32_t nStorage = (c.storage_images > kMinImg) ? (c.storage_images / 2u) : c.storage_images;
+    if (c.storage_images > kMinImg && nStorage < kMinImg) nStorage = kMinImg;
+    uint32_t nUTexel = (c.uniform_texel_bufs > kMinImg) ? (c.uniform_texel_bufs / 2u) : c.uniform_texel_bufs;
+    if (c.uniform_texel_bufs > kMinImg && nUTexel < kMinImg) nUTexel = kMinImg;
+    uint32_t nSTexel = (c.storage_texel_bufs > kMinImg) ? (c.storage_texel_bufs / 2u) : c.storage_texel_bufs;
+    if (c.storage_texel_bufs > kMinImg && nSTexel < kMinImg) nSTexel = kMinImg;
+    uint32_t nSmp = (c.samplers_per_array > kMinSmp) ? (c.samplers_per_array / 2u) : c.samplers_per_array;
+    if (c.samplers_per_array > kMinSmp && nSmp < kMinSmp) nSmp = kMinSmp;
+
+    rdna4x_v4_heap_caps_t next = rdna4x_v4_clamp_heap_caps(
+        nSampled, nStorage, nSmp * 3u, nUTexel, nSTexel);
+    *out = next;
+    return (next.sampled_images < c.sampled_images ||
+            next.storage_images < c.storage_images ||
+            next.samplers_per_array < c.samplers_per_array ||
+            next.uniform_texel_bufs < c.uniform_texel_bufs ||
+            next.storage_texel_bufs < c.storage_texel_bufs) ? 1 : 0;
+}
+
+/* Scale Set-1 bindless descriptor heap caps to fit within a Small-BAR host's CPU-visible
+ * VRAM budget so many concurrent non-WindowServer apps coexist without exhausting the
+ * kernel's aggregate visible-VRAM cap. WindowServer and Full-BAR hosts (>= 1 GiB
+ * host-visible VRAM) retain full caps untouched. */
+static inline rdna4x_v4_heap_caps_t rdna4x_v4_scale_heap_caps_for_budget(
+    rdna4x_v4_heap_caps_t base,
+    uint64_t host_vis_vram_bytes,
+    int is_ws)
+{
+    if (is_ws || host_vis_vram_bytes == 0ull || host_vis_vram_bytes >= (1ull << 30)) {
+        return base;
+    }
+    const uint64_t target = host_vis_vram_bytes / 256ull;
+    rdna4x_v4_heap_caps_t cur = base;
+    while (rdna4x_v4_estimate_bindless_pool_bytes(&cur) > target) {
+        rdna4x_v4_heap_caps_t next;
+        if (!rdna4x_v4_halve_heap_caps(cur, &next)) break;
+        cur = next;
+    }
+    return cur;
+}
+
 static inline void rdna4x_v4_heap_layout_bindings(
     const rdna4x_v4_heap_caps_t *caps,
     VkDescriptorSetLayoutBinding outBindings[RDNA4X_V4_HEAP_BINDING_COUNT],
@@ -1430,6 +1572,19 @@ static inline void rdna4x_v4_slot_alloc_give(rdna4x_v4_slot_alloc_t *a, uint32_t
         a->free_cap = ncap;
     }
     a->free_list[a->free_count++] = idx;
+}
+
+static inline void rdna4x_v4_slot_alloc_clamp_limit(rdna4x_v4_slot_alloc_t *a, uint32_t max_limit) {
+    if (!a || max_limit < 2u || max_limit >= a->limit) return;
+    uint32_t eff = max_limit;
+    if (eff < a->next) eff = a->next;
+    if (eff >= a->limit) return;
+    a->limit = eff;
+    uint32_t keep = 0u;
+    for (uint32_t i = 0u; i < a->free_count; ++i) {
+        if (a->free_list[i] < eff) a->free_list[keep++] = a->free_list[i];
+    }
+    a->free_count = keep;
 }
 
 /* Fence-gated FIFO retirement queue for Set-1 Bindless slots, multi-mip level runs, and deferred Vulkan handles. */

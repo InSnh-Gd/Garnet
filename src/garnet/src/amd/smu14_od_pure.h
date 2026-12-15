@@ -33,9 +33,24 @@ constexpr uint32_t kOdFeatureTemperatureBit  = 12u;
 constexpr uint32_t kOdFeatureEdcBit          = 13u;
 constexpr uint32_t kOdFeatureCount           = 14u;
 
+constexpr uint32_t kOdFeaturePptMask         = 1u << kOdFeaturePptBit;
 constexpr uint32_t kOdFeatureFanCurveMask    = 1u << kOdFeatureFanCurveBit;
 constexpr uint32_t kOdFeatureZeroFanMask     = 1u << kOdFeatureZeroFanBit;
 constexpr uint32_t kOdFanAllowedFeatureMask  = kOdFeatureFanCurveMask | kOdFeatureZeroFanMask;
+constexpr uint32_t kOdManagedFeatureMask     = kOdFeatureFanCurveMask | kOdFeatureZeroFanMask | kOdFeaturePptMask;
+
+// Bounded Zero-RPM hysteresis deadband (C) and thermal-override stop ceiling (C).
+constexpr uint8_t  kZeroRpmHysteresisMaxC    = 25u;
+constexpr uint8_t  kZeroRpmSafeStopMaxC      = 85u;
+
+// Physical sanity bounds for PPTable PPT percentage offsets (guard against corrupt tables).
+constexpr int16_t  kPptSanityMinPct          = -90;
+constexpr int16_t  kPptSanityMaxPct          = 100;
+
+// SMU IP identifiers matching amdgpu::SmuVersion (1 = SMU 14.0.2 Navi 44, 2 = SMU 14.0.3 Navi 48).
+constexpr uint32_t kOdSmuVersionUnknown      = 0u;
+constexpr uint32_t kOdSmuVersion14_0_2       = 1u;
+constexpr uint32_t kOdSmuVersion14_0_3       = 2u;
 
 // FanMode_e (smu14_driver_if_v14_0.h)
 constexpr uint8_t kFanModeAuto         = 0u;
@@ -165,6 +180,7 @@ static_assert(offsetof(OverDriveTable_t, MaxOpTemp) == 63u, "OverDriveTable_t.Ma
 static_assert(offsetof(OverDriveTable_t, MmHubPadding) == 124u, "OverDriveTable_t.MmHubPadding offset");
 
 static_assert(offsetof(OverDriveLimits_t, FeatureCtrlMask) == 0u, "OverDriveLimits_t.FeatureCtrlMask offset");
+static_assert(offsetof(OverDriveLimits_t, Ppt) == 32u, "OverDriveLimits_t.Ppt offset");
 static_assert(offsetof(OverDriveLimits_t, FanLinearPwmPoints) == 36u, "OverDriveLimits_t.FanLinearPwmPoints offset");
 static_assert(offsetof(OverDriveLimits_t, FanLinearTempPoints) == 42u, "OverDriveLimits_t.FanLinearTempPoints offset");
 static_assert(offsetof(OverDriveLimits_t, FanMinimumPwm) == 48u, "OverDriveLimits_t.FanMinimumPwm offset");
@@ -212,10 +228,32 @@ constexpr bool od_if_version_verified(uint32_t ifVer) {
     return false;
 }
 
+constexpr bool od_if_version_verified_for_smu(uint32_t ifVer, uint32_t smuVersionId) {
+    if (smuVersionId == kOdSmuVersion14_0_2) {
+        return ifVer >= 0x2Eu && ifVer <= 0x33u; // Navi 44 (SMU 14.0.2)
+    }
+    if (smuVersionId == kOdSmuVersion14_0_3) {
+        return ifVer >= 0x2Eu && ifVer <= 0x36u; // Navi 48 (SMU 14.0.3)
+    }
+    return false;
+}
+
 // Returns byte offset of SkuTable.OverDriveLimitsBasicMin inside COMBO_PPTABLE,
 // or 0 (fail-closed) if ifVer is outside the verified set.
 constexpr uint32_t od_limits_offset_in_pptable(uint32_t ifVer, uint32_t *outMaxOffset = nullptr) {
     if (!od_if_version_verified(ifVer)) {
+        if (outMaxOffset) *outMaxOffset = 0u;
+        return 0u;
+    }
+    if (outMaxOffset) *outMaxOffset = kComboPptableOdLimitsBasicMaxOffset;
+    return kComboPptableOdLimitsBasicMinOffset;
+}
+
+// SKU-aware COMBO_PPTABLE offset lookup enforcing distinct SMU 14.0.2 vs 14.0.3 IF ceilings.
+constexpr uint32_t od_limits_offset_in_pptable_for_smu(uint32_t ifVer,
+                                                       uint32_t smuVersionId,
+                                                       uint32_t *outMaxOffset = nullptr) {
+    if (!od_if_version_verified_for_smu(ifVer, smuVersionId)) {
         if (outMaxOffset) *outMaxOffset = 0u;
         return 0u;
     }
@@ -401,6 +439,432 @@ constexpr const char *od_fail_name(uint32_t code) {
     case 14u: return "OD_FAN_CURVE_TEMP_ERROR";
     default:  return "OD_OTHER_ERROR";
     }
+}
+
+enum class OdValidationError : uint32_t {
+    Ok                         = 0u,
+    Unsupported                = 1u,
+    BadPointCount              = 2u,
+    TempOutOfRange             = 3u,
+    TempNotMonotonic           = 4u,
+    PwmOutOfRange              = 5u,
+    PwmNotMonotonic            = 6u,
+    ZeroRpmUnsupported         = 7u,
+    ZeroRpmStopTempOutOfRange  = 8u,
+    ZeroRpmHysteresisOutOfRange = 9u,
+    ZeroRpmStopAboveStart      = 10u,
+    PptUnsupported             = 11u,
+    PptOutOfRange              = 12u,
+    AdminRequired              = 13u,
+};
+
+constexpr const char *od_validation_error_name(OdValidationError err) {
+    switch (err) {
+    case OdValidationError::Ok:                          return "ok";
+    case OdValidationError::Unsupported:                 return "unsupported";
+    case OdValidationError::BadPointCount:               return "bad-point-count";
+    case OdValidationError::TempOutOfRange:              return "temp-out-of-range";
+    case OdValidationError::TempNotMonotonic:            return "temp-not-monotonic";
+    case OdValidationError::PwmOutOfRange:               return "pwm-out-of-range";
+    case OdValidationError::PwmNotMonotonic:             return "pwm-not-monotonic";
+    case OdValidationError::ZeroRpmUnsupported:          return "zero-rpm-unsupported";
+    case OdValidationError::ZeroRpmStopTempOutOfRange:   return "zero-rpm-stop-temp-out-of-range";
+    case OdValidationError::ZeroRpmHysteresisOutOfRange: return "zero-rpm-hysteresis-out-of-range";
+    case OdValidationError::ZeroRpmStopAboveStart:       return "zero-rpm-stop-above-start";
+    case OdValidationError::PptUnsupported:              return "ppt-unsupported";
+    case OdValidationError::PptOutOfRange:               return "ppt-out-of-range";
+    case OdValidationError::AdminRequired:               return "admin-required";
+    default:                                             return "unknown";
+    }
+}
+
+struct OdPptLimits {
+    uint32_t featureMaskMin = 0u;
+    uint32_t featureMaskMax = 0u;
+    int16_t  pptMinPct      = 0;
+    int16_t  pptMaxPct      = 0;
+    bool     pptSupported   = false;
+};
+
+// Parses dynamic per-SKU PPT signed percentage bounds from COMBO_PPTABLE
+// OverDriveLimitsBasicMin/Max.Ppt. Fails closed if the feature bit is absent,
+// the range is locked (min == max), stock 0% lies outside [min, max], or the
+// values fall outside physically plausible percentage sanity bounds.
+constexpr bool od_parse_ppt_limits(const OverDriveLimits_t &minLim,
+                                   const OverDriveLimits_t &maxLim,
+                                   OdPptLimits *out) {
+    if (!out) return false;
+    *out = OdPptLimits {};
+    out->featureMaskMin = minLim.FeatureCtrlMask;
+    out->featureMaskMax = maxLim.FeatureCtrlMask;
+    out->pptMinPct      = minLim.Ppt;
+    out->pptMaxPct      = maxLim.Ppt;
+
+    if (minLim.FeatureCtrlMask == 0u || maxLim.FeatureCtrlMask == 0u) return false;
+    if ((maxLim.FeatureCtrlMask & kOdFeaturePptMask) == 0u) return false;
+    if (minLim.Ppt < kPptSanityMinPct || maxLim.Ppt > kPptSanityMaxPct) return false;
+    if (minLim.Ppt >= maxLim.Ppt) return false;
+    if (minLim.Ppt > 0 || maxLim.Ppt < 0) return false;
+
+    out->pptSupported = true;
+    return true;
+}
+
+constexpr bool od_ppt_in_range(const OdPptLimits &limits, int16_t offsetPct) {
+    return limits.pptSupported && offsetPct >= limits.pptMinPct && offsetPct <= limits.pptMaxPct;
+}
+
+constexpr int16_t od_clamp_ppt_pct(const OdPptLimits &limits, int16_t offsetPct) {
+    if (!limits.pptSupported) return 0;
+    if (offsetPct < limits.pptMinPct) return limits.pptMinPct;
+    if (offsetPct > limits.pptMaxPct) return limits.pptMaxPct;
+    return offsetPct;
+}
+
+// Converts a requested power limit in Watts into a signed PPT % offset using
+// a hardware-reported stock PPT wattage. Fails closed when stockPptW == 0 or
+// the resulting offset falls outside the SKU's live [pptMinPct, pptMaxPct].
+constexpr bool od_ppt_watts_to_pct(uint32_t targetW,
+                                   uint32_t stockPptW,
+                                   const OdPptLimits &limits,
+                                   int16_t *outPct) {
+    if (!outPct) return false;
+    *outPct = 0;
+    if (!limits.pptSupported || stockPptW == 0u || targetW == 0u) return false;
+
+    const int64_t diff = static_cast<int64_t>(targetW) - static_cast<int64_t>(stockPptW);
+    const int64_t scaled = diff * 100ll;
+    const int64_t half = static_cast<int64_t>(stockPptW) / 2ll;
+    const int64_t rounded = (scaled >= 0ll)
+        ? ((scaled + half) / static_cast<int64_t>(stockPptW))
+        : ((scaled - half) / static_cast<int64_t>(stockPptW));
+
+    if (rounded < static_cast<int64_t>(limits.pptMinPct) ||
+        rounded > static_cast<int64_t>(limits.pptMaxPct)) {
+        return false;
+    }
+    *outPct = static_cast<int16_t>(rounded);
+    return true;
+}
+
+// Converts a signed PPT % offset into Watts when a live stock PPT wattage is known.
+// Returns 0 when stockPptW is unknown (0) or offset would underflow below 1 W.
+constexpr uint32_t od_ppt_pct_to_watts(int16_t offsetPct, uint32_t stockPptW) {
+    if (stockPptW == 0u) return 0u;
+    const int64_t factor = 100ll + static_cast<int64_t>(offsetPct);
+    if (factor <= 0ll) return 0u;
+    const int64_t watts = (static_cast<int64_t>(stockPptW) * factor + 50ll) / 100ll;
+    return (watts > 0ll) ? static_cast<uint32_t>(watts) : 0u;
+}
+
+// Strict validation for a user-supplied 5-point fan curve against live hardware limits.
+// Enforces exact point count (5), strictly increasing temperatures within [tempMin, tempMax],
+// and monotonically non-decreasing PWM within [pwmMin, pwmMax].
+constexpr OdValidationError od_validate_fan_curve(const OdFanLimits &limits,
+                                                  const OdFanCurve &curve,
+                                                  uint32_t pointCount = kNumOdFanCurvePoints) {
+    if (!limits.fanCurveSupported) return OdValidationError::Unsupported;
+    if (pointCount != kNumOdFanCurvePoints) return OdValidationError::BadPointCount;
+
+    for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+        if (curve.tempC[i] < limits.tempMin || curve.tempC[i] > limits.tempMax) {
+            return OdValidationError::TempOutOfRange;
+        }
+        if (curve.pwmPct[i] < limits.pwmMin || curve.pwmPct[i] > limits.pwmMax) {
+            return OdValidationError::PwmOutOfRange;
+        }
+        if (i > 0u) {
+            if (curve.tempC[i] <= curve.tempC[i - 1u]) {
+                return OdValidationError::TempNotMonotonic;
+            }
+            if (curve.pwmPct[i] < curve.pwmPct[i - 1u]) {
+                return OdValidationError::PwmNotMonotonic;
+            }
+        }
+    }
+    return OdValidationError::Ok;
+}
+
+// Clamps a 5-point fan curve into live SKU bounds while preserving strict temperature
+// monotonicity and non-decreasing PWM monotonicity.
+constexpr OdFanCurve od_clamp_fan_curve(const OdFanLimits &limits, const OdFanCurve &in) {
+    OdFanCurve out = in;
+    const uint8_t tMin = limits.tempMin;
+    const uint8_t tMax = (limits.tempMax >= tMin) ? limits.tempMax : tMin;
+    const uint8_t pMin = limits.pwmMin;
+    const uint8_t pMax = (limits.pwmMax >= pMin && limits.pwmMax <= 100u) ? limits.pwmMax : 100u;
+
+    for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+        uint8_t t = out.tempC[i];
+        if (t < tMin) t = tMin;
+        if (t > tMax) t = tMax;
+        out.tempC[i] = t;
+
+        uint8_t p = out.pwmPct[i];
+        if (p < pMin) p = pMin;
+        if (p > pMax) p = pMax;
+        out.pwmPct[i] = p;
+    }
+
+    for (uint32_t i = 1u; i < kNumOdFanCurvePoints; ++i) {
+        if (out.tempC[i] <= out.tempC[i - 1u]) {
+            const uint32_t nextT = static_cast<uint32_t>(out.tempC[i - 1u]) + 1u;
+            out.tempC[i] = (nextT <= tMax) ? static_cast<uint8_t>(nextT) : tMax;
+        }
+    }
+    for (uint32_t i = kNumOdFanCurvePoints - 1u; i > 0u; --i) {
+        if (out.tempC[i - 1u] >= out.tempC[i]) {
+            out.tempC[i - 1u] = (out.tempC[i] > tMin) ? static_cast<uint8_t>(out.tempC[i] - 1u) : tMin;
+        }
+    }
+    for (uint32_t i = 1u; i < kNumOdFanCurvePoints; ++i) {
+        if (out.pwmPct[i] < out.pwmPct[i - 1u]) {
+            out.pwmPct[i] = out.pwmPct[i - 1u];
+        }
+    }
+    return out;
+}
+
+// Piecewise-linear integer interpolation over a validated 5-point fan curve.
+// Clamps to curve.pwmPct[0] below tempC[0] and curve.pwmPct[4] above tempC[4].
+constexpr uint8_t od_curve_interpolate_pwm(const OdFanCurve &curve, int32_t tempC) {
+    if (tempC <= static_cast<int32_t>(curve.tempC[0])) {
+        return curve.pwmPct[0];
+    }
+    if (tempC >= static_cast<int32_t>(curve.tempC[kNumOdFanCurvePoints - 1u])) {
+        return curve.pwmPct[kNumOdFanCurvePoints - 1u];
+    }
+    for (uint32_t i = 1u; i < kNumOdFanCurvePoints; ++i) {
+        const int32_t t0 = static_cast<int32_t>(curve.tempC[i - 1u]);
+        const int32_t t1 = static_cast<int32_t>(curve.tempC[i]);
+        if (tempC <= t1) {
+            if (t1 <= t0) return curve.pwmPct[i];
+            const int32_t p0 = static_cast<int32_t>(curve.pwmPct[i - 1u]);
+            const int32_t p1 = static_cast<int32_t>(curve.pwmPct[i]);
+            const int32_t dt = t1 - t0;
+            const int32_t num = (tempC - t0) * (p1 - p0);
+            const int32_t rounded = (num >= 0) ? ((num + dt / 2) / dt) : ((num - dt / 2) / dt);
+            int32_t pwm = p0 + rounded;
+            if (pwm < 0) pwm = 0;
+            if (pwm > 100) pwm = 100;
+            return static_cast<uint8_t>(pwm);
+        }
+    }
+    return curve.pwmPct[kNumOdFanCurvePoints - 1u];
+}
+
+struct OdZeroRpmConfig {
+    bool    enable      = false;
+    uint8_t stopTempC   = 0u; // 0 = derive from startTemp - hysteresis or keep baseline
+    uint8_t hysteresisC = 0u; // deadband between stop temp and spin-up start temp (0..25 C)
+};
+
+// Validates Zero-RPM enable, stop temperature, and hysteresis deadband against live
+// hardware limits and (when active) the 5-point curve's start temperature.
+constexpr OdValidationError od_validate_zero_rpm(const OdFanLimits &limits,
+                                                 uint8_t baselineStopTempC,
+                                                 const OdZeroRpmConfig &cfg,
+                                                 bool hasCustomCurve,
+                                                 const OdFanCurve &customCurve,
+                                                 uint8_t *outResolvedStopTempC) {
+    if (outResolvedStopTempC) *outResolvedStopTempC = baselineStopTempC;
+    if (cfg.hysteresisC > kZeroRpmHysteresisMaxC) {
+        return OdValidationError::ZeroRpmHysteresisOutOfRange;
+    }
+
+    const uint8_t safeStopCeiling =
+        (limits.tempMax < kZeroRpmSafeStopMaxC) ? limits.tempMax : kZeroRpmSafeStopMaxC;
+
+    if (!cfg.enable) {
+        if (cfg.stopTempC != 0u) {
+            if (!limits.fanCurveSupported ||
+                cfg.stopTempC < limits.tempMin ||
+                cfg.stopTempC > safeStopCeiling) {
+                return OdValidationError::ZeroRpmStopTempOutOfRange;
+            }
+            if (outResolvedStopTempC) *outResolvedStopTempC = cfg.stopTempC;
+        }
+        return OdValidationError::Ok;
+    }
+
+    if (!limits.zeroFanSupported || !limits.fanCurveSupported) {
+        return OdValidationError::ZeroRpmUnsupported;
+    }
+
+    uint8_t resolved = 0u;
+    if (cfg.stopTempC != 0u) {
+        if (cfg.stopTempC < limits.tempMin || cfg.stopTempC > safeStopCeiling) {
+            return OdValidationError::ZeroRpmStopTempOutOfRange;
+        }
+        const uint32_t startNeeded = static_cast<uint32_t>(cfg.stopTempC) + cfg.hysteresisC;
+        if (hasCustomCurve) {
+            if (startNeeded > customCurve.tempC[0]) {
+                return OdValidationError::ZeroRpmStopAboveStart;
+            }
+        } else if (startNeeded > limits.tempMax) {
+            return OdValidationError::ZeroRpmStopTempOutOfRange;
+        }
+        resolved = cfg.stopTempC;
+    } else if (hasCustomCurve) {
+        if (cfg.hysteresisC > 0u) {
+            if (customCurve.tempC[0] < cfg.hysteresisC) {
+                return OdValidationError::ZeroRpmStopTempOutOfRange;
+            }
+            const uint8_t derived = static_cast<uint8_t>(customCurve.tempC[0] - cfg.hysteresisC);
+            if (derived < limits.tempMin || derived > safeStopCeiling) {
+                return OdValidationError::ZeroRpmStopTempOutOfRange;
+            }
+            resolved = derived;
+        } else {
+            if (baselineStopTempC < limits.tempMin || baselineStopTempC > safeStopCeiling) {
+                return OdValidationError::ZeroRpmStopTempOutOfRange;
+            }
+            if (baselineStopTempC > customCurve.tempC[0]) {
+                return OdValidationError::ZeroRpmStopAboveStart;
+            }
+            resolved = baselineStopTempC;
+        }
+    } else {
+        if (baselineStopTempC < limits.tempMin || baselineStopTempC > safeStopCeiling) {
+            return OdValidationError::ZeroRpmStopTempOutOfRange;
+        }
+        if (static_cast<uint32_t>(baselineStopTempC) + cfg.hysteresisC > limits.tempMax) {
+            return OdValidationError::ZeroRpmStopTempOutOfRange;
+        }
+        resolved = baselineStopTempC;
+    }
+
+    if (outResolvedStopTempC) *outResolvedStopTempC = resolved;
+    return OdValidationError::Ok;
+}
+
+// Stateful hysteresis evaluator for Zero-RPM spin-up/spin-down transitions.
+// When fanStopped is true, fan remains at 0% until tempC >= stopTempC + hysteresisC.
+// When spinning, fan continues following the 5-point curve until tempC <= stopTempC.
+struct ZeroRpmHysteresisTracker {
+    bool fanStopped = false;
+
+    constexpr uint8_t evaluate(int32_t tempC,
+                               const OdFanCurve &curve,
+                               bool zeroRpmEnable,
+                               uint8_t stopTempC,
+                               uint8_t hysteresisC) {
+        if (!zeroRpmEnable) {
+            fanStopped = false;
+            return od_curve_interpolate_pwm(curve, tempC);
+        }
+        const int32_t stopT = static_cast<int32_t>(stopTempC);
+        const int32_t startT = stopT + static_cast<int32_t>(hysteresisC > 0u ? hysteresisC : 1u);
+        if (fanStopped) {
+            if (tempC >= startT) {
+                fanStopped = false;
+                return od_curve_interpolate_pwm(curve, tempC);
+            }
+            return 0u;
+        }
+        if (tempC <= stopT) {
+            fanStopped = true;
+            return 0u;
+        }
+        return od_curve_interpolate_pwm(curve, tempC);
+    }
+};
+
+struct OdCompositeDesired {
+    bool       fanManualCurve  = false; // true = manual 5-point curve; false = firmware AUTO
+    OdFanCurve curve           {};
+    bool       zeroRpmOverride = false; // true = apply zeroRpmEnable/zeroRpmStopTemp; false = baseline
+    bool       zeroRpmEnable   = false;
+    uint8_t    zeroRpmStopTemp = 0u;
+    bool       pptActive       = false; // true = apply pptOffsetPct; false = baseline.Ppt
+    bool       includePptMask  = false; // set kOdFeaturePptMask (for active PPT or explicit PPT stock reset)
+    int16_t    pptOffsetPct    = 0;
+};
+
+// Encodes an atomic OverDriveTable_t combining fan curve, Zero-RPM stop temp,
+// and PPT power limit over baseline. FeatureCtrlMask is built strictly from
+// kOdManagedFeatureMask bits so unrelated clock/voltage/TDC/EDC bits never leak.
+constexpr bool od_encode_composite(const OverDriveTable_t &baseline,
+                                   const OdFanLimits &fanLimits,
+                                   const OdPptLimits &pptLimits,
+                                   const OdCompositeDesired &desired,
+                                   OverDriveTable_t *out) {
+    if (!out) return false;
+    *out = baseline;
+    uint32_t mask = 0u;
+
+    if (fanLimits.fanCurveSupported) {
+        mask |= kOdFeatureFanCurveMask;
+        if (desired.fanManualCurve) {
+            for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+                out->FanLinearTempPoints[i] = desired.curve.tempC[i];
+                out->FanLinearPwmPoints[i]  = desired.curve.pwmPct[i];
+            }
+            out->FanMode = kFanModeManualLinear;
+        } else {
+            for (uint32_t i = 0u; i < kNumOdFanMaxPoints; ++i) {
+                out->FanLinearTempPoints[i] = baseline.FanLinearTempPoints[i];
+                out->FanLinearPwmPoints[i]  = baseline.FanLinearPwmPoints[i];
+            }
+            out->FanMode = kFanModeAuto;
+        }
+    } else if (desired.fanManualCurve) {
+        return false;
+    }
+
+    if (fanLimits.zeroFanSupported) {
+        mask |= kOdFeatureZeroFanMask;
+        if (desired.zeroRpmOverride) {
+            out->FanZeroRpmEnable   = desired.zeroRpmEnable ? 1u : 0u;
+            out->FanZeroRpmStopTemp = desired.zeroRpmStopTemp;
+        } else {
+            out->FanZeroRpmEnable   = baseline.FanZeroRpmEnable;
+            out->FanZeroRpmStopTemp = baseline.FanZeroRpmStopTemp;
+        }
+    } else if (desired.zeroRpmOverride && desired.zeroRpmEnable) {
+        return false;
+    }
+
+    if (desired.pptActive || desired.includePptMask) {
+        if (!pptLimits.pptSupported) return false;
+        const int16_t targetPpt = desired.pptActive ? desired.pptOffsetPct : baseline.Ppt;
+        if (desired.pptActive && !od_ppt_in_range(pptLimits, targetPpt)) return false;
+        out->Ppt = targetPpt;
+        mask |= kOdFeaturePptMask;
+    } else {
+        out->Ppt = baseline.Ppt;
+    }
+
+    if (mask == 0u) return false;
+    out->FeatureCtrlMask = mask & kOdManagedFeatureMask;
+    return true;
+}
+
+constexpr bool od_verify_readback_composite(const OverDriveTable_t &expected,
+                                            const OverDriveTable_t &actual,
+                                            bool checkFanCurve,
+                                            bool checkZeroRpm,
+                                            bool checkPpt) {
+    if (checkFanCurve) {
+        if (actual.FanMode != expected.FanMode) return false;
+        if (expected.FanMode == kFanModeManualLinear) {
+            for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+                if (actual.FanLinearTempPoints[i] != expected.FanLinearTempPoints[i]) return false;
+                if (actual.FanLinearPwmPoints[i]  != expected.FanLinearPwmPoints[i])  return false;
+            }
+        }
+    }
+    if (checkZeroRpm) {
+        if (actual.FanZeroRpmEnable != expected.FanZeroRpmEnable) return false;
+        if (expected.FanZeroRpmEnable != 0u &&
+            actual.FanZeroRpmStopTemp != expected.FanZeroRpmStopTemp) {
+            return false;
+        }
+    }
+    if (checkPpt) {
+        if (actual.Ppt != expected.Ppt) return false;
+    }
+    return true;
 }
 
 } // namespace amdgpu::smu14_od

@@ -699,6 +699,260 @@ int main() {
 			expect(zero_inactive_pipe_det(m.makeHw(), kNumPipes) == kIoError,
 			       "zero_inactive_pipe_det rejects out-of-range pipe index");
 		}
+
+		// (g) Cold secondary pipe whose OTG is active before HUBP unblank: deferredCurMask
+		//     allows DET_SIZE programming with DET_CUR == 0 while still enforcing strict shrink
+		//     on active primary pipe 0 and strict failure when deferredCurMask == 0.
+		{
+			struct DeferredMock {
+				std::unordered_map<uint32_t, uint32_t> regs;
+				uint32_t rd(uint32_t off) {
+					auto it = regs.find(off);
+					return (it != regs.end()) ? it->second : 0u;
+				}
+				bool wr(uint32_t off, uint32_t val) {
+					if (off == kSeg2Det0Ctrl + 1u) {
+						regs[off] = val & kDetSizeMask;
+						return true;
+					}
+					if (off == kSeg2CompbufCtrl || (off >= kSeg2Det0Ctrl && off < kSeg2Det0Ctrl + 4u)) {
+						const uint32_t req = val & kDetSizeMask;
+						regs[off] = (val & 0x0001001fu) | (req << kDetCurShift);
+						return true;
+					}
+					regs[off] = val;
+					return true;
+				}
+				Hw hw() {
+					return Hw {
+						this,
+						[](void *c, uint32_t o) -> uint32_t { return static_cast<DeferredMock *>(c)->rd(o); },
+						[](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DeferredMock *>(c)->wr(o, v); },
+						[](void *, uint32_t) {},
+					};
+				}
+			} dm;
+			dm.regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+			dm.regs[kSeg2Otg0Control + 1u * kSeg2OtgStride] = kOtgActiveMask;
+			dm.regs[kSeg2CompbufCtrl] = 0x00000101u;
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00001010u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0u;
+
+			CrbPlan plan {};
+			plan.status = kOk;
+			plan.compbufSegs = 1u;
+			plan.detSegs[0] = 10u;
+			plan.detSegs[1] = 7u;
+
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), plan, kDetPollBudgetUs, &diag, 0u) == kPollTimeout &&
+			       diag.failedBlock == 1u && diag.growPhase,
+			       "without deferredCurMask, active-OTG unblank-pending pipe 1 fails with kPollTimeout");
+
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00001010u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0u;
+			expect(program_multi_pipe_det(dm.hw(), plan, kDetPollBudgetUs, &diag, 1u << 1u) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 0u] == 0x00000a0au &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 7u,
+			       "with deferredCurMask, primary pipe 0 shrinks strictly and cold pipe 1 programs DET_SIZE=7");
+		}
+	}
+
+	// 12. Power-domain and OTG guarded HUBP0..3 sticky underflow telemetry (read + clear pulse).
+	{
+		struct HubpUfMock {
+			std::unordered_map<uint32_t, uint32_t> regs;
+			std::vector<uint32_t> readRegs;
+			std::vector<std::pair<uint32_t, uint32_t>> writes;
+			uint32_t deniedWrites = 0u;
+
+			void init() {
+				regs.clear();
+				readRegs.clear();
+				writes.clear();
+				deniedWrites = 0u;
+			}
+			uint32_t rd(uint32_t off) {
+				readRegs.push_back(off);
+				auto it = regs.find(off);
+				return (it != regs.end()) ? it->second : 0u;
+			}
+			bool wr(uint32_t off, uint32_t val) {
+				if (!absAllowed(kSeg2 + off)) {
+					++deniedWrites;
+					return false;
+				}
+				writes.push_back({ off, val });
+				if ((val & kHubpUnderflowClear) != 0u) {
+					// Simulate hardware clearing sticky [30:28] when bit 31 pulses high.
+					regs[off] = (val & ~kHubpUnderflowMask);
+				} else {
+					regs[off] = val;
+				}
+				return true;
+			}
+			Hw hw() {
+				return Hw {
+					this,
+					[](void *c, uint32_t o) -> uint32_t { return static_cast<HubpUfMock *>(c)->rd(o); },
+					[](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<HubpUfMock *>(c)->wr(o, v); },
+					[](void *, uint32_t) {},
+				};
+			}
+		} hm;
+		hm.init();
+
+		// Pipe 0: powered ON (PG=0), OTG active, sticky underflow bits [30:28] = 0b101 (5) + cfg 0x20.
+		hm.regs[kSeg2Domain0PgStatus + 0u * kSeg2DomainPgStride] = 0x00000000u;
+		hm.regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+		hm.regs[kSeg2Hubp0Cntl + 0u * kSeg2HubpStride] = (5u << kHubpUnderflowShift) | 0x00000020u;
+
+		// Pipe 1: power-gated OFF (PGFSM_PWR_STATUS=2 -> 0x80000000) -> MUST NOT touch HUBP1_CNTL.
+		hm.regs[kSeg2Domain0PgStatus + 1u * kSeg2DomainPgStride] = 0x80000000u;
+		hm.regs[kSeg2Otg0Control + 1u * kSeg2OtgStride] = kOtgActiveMask;
+		hm.regs[kSeg2Hubp0Cntl + 1u * kSeg2HubpStride] = (7u << kHubpUnderflowShift);
+
+		// Pipe 2: powered ON (PG=0), OTG active, clean (underflow = 0) + cfg 0x40.
+		hm.regs[kSeg2Domain0PgStatus + 2u * kSeg2DomainPgStride] = 0x00000000u;
+		hm.regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = kOtgActiveMask;
+		hm.regs[kSeg2Hubp0Cntl + 2u * kSeg2HubpStride] = 0x00000040u;
+
+		// Pipe 3: powered ON (PG=0), OTG disabled -> MUST NOT touch HUBP3_CNTL.
+		hm.regs[kSeg2Domain0PgStatus + 3u * kSeg2DomainPgStride] = 0x00000000u;
+		hm.regs[kSeg2Otg0Control + 3u * kSeg2OtgStride] = 0x00000000u;
+		hm.regs[kSeg2Hubp0Cntl + 3u * kSeg2HubpStride] = (3u << kHubpUnderflowShift);
+
+		// (a) Read-only snapshot: skips power-gated pipe 1 and inactive OTG pipe 3 with zero writes.
+		const auto ro = read_active_hubp_underflows(hm.hw(), /*clear=*/false);
+		bool touchedPgPipe1 = false;
+		bool touchedOffPipe3 = false;
+		for (uint32_t r : hm.readRegs) {
+			if (r == kSeg2Hubp0Cntl + 1u * kSeg2HubpStride) touchedPgPipe1 = true;
+			if (r == kSeg2Hubp0Cntl + 3u * kSeg2HubpStride) touchedOffPipe3 = true;
+		}
+		expect(ro.activeMask == 0x5u && ro.underflowMask == 0x1u && ro.clearedMask == 0u &&
+		       ro.flags[0] == 5u && ro.flags[1] == 0u && ro.flags[2] == 0u && ro.flags[3] == 0u &&
+		       !touchedPgPipe1 && !touchedOffPipe3 && hm.writes.empty(),
+		       "read_active_hubp_underflows skips power-gated/inactive pipes and decodes active [30:28]");
+		const uint64_t packed = pack_hubp_underflow_word(ro);
+		expect((packed & 0xfu) == 0x5u && ((packed >> 4) & 0xfu) == 0x1u &&
+		       ((packed >> 8) & 0xfu) == 0x0u && ((packed >> 16) & 0x7u) == 5u &&
+		       ((packed >> 20) & 0x7u) == 0u && ((packed >> 24) & 0x7u) == 0u &&
+		       ((packed >> 28) & 0x7u) == 0u,
+		       "pack_hubp_underflow_word encodes active/uf/clr masks and per-pipe flags accurately");
+
+		// (b) Clear mode: pulses bit 31 (1 -> 0) ONLY on active pipe 0 with sticky flags, preserves [27:0].
+		hm.readRegs.clear();
+		hm.writes.clear();
+		const auto clr = read_active_hubp_underflows(hm.hw(), /*clear=*/true);
+		expect(clr.activeMask == 0x5u && clr.underflowMask == 0x1u && clr.clearedMask == 0x1u &&
+		       hm.deniedWrites == 0u && hm.writes.size() == 2u &&
+		       hm.writes[0].first == kSeg2Hubp0Cntl &&
+		       hm.writes[0].second == (0x00000020u | kHubpUnderflowClear) &&
+		       hm.writes[1].first == kSeg2Hubp0Cntl &&
+		       hm.writes[1].second == 0x00000020u &&
+		       hm.regs[kSeg2Hubp0Cntl] == 0x00000020u,
+		       "clear mode pulses HUBP0 bit 31 (1->0) through allowlist while preserving config bits");
+
+		// (c) Subsequent read-only snapshot reports zero underflows cleanly.
+		const auto after = read_active_hubp_underflows(hm.hw(), /*clear=*/false);
+		expect(after.activeMask == 0x5u && after.underflowMask == 0u && after.flags[0] == 0u,
+		       "post-clear snapshot reports zero sticky underflows on pipe 0");
+
+		// (d) Unreadable DOMAIN_PG_STATUS (0xFFFFFFFF) fails closed without touching HUBP_CNTL.
+		hm.readRegs.clear();
+		hm.regs[kSeg2Domain0PgStatus + 0u * kSeg2DomainPgStride] = 0xFFFFFFFFu;
+		hm.regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = 0xFFFFFFFFu;
+		const auto bad = read_active_hubp_underflows(hm.hw(), /*clear=*/true);
+		bool touchedAnyHubp = false;
+		for (uint32_t r : hm.readRegs) {
+			if (r == kSeg2Hubp0Cntl + 0u * kSeg2HubpStride ||
+			    r == kSeg2Hubp0Cntl + 1u * kSeg2HubpStride ||
+			    r == kSeg2Hubp0Cntl + 2u * kSeg2HubpStride ||
+			    r == kSeg2Hubp0Cntl + 3u * kSeg2HubpStride) {
+				touchedAnyHubp = true;
+			}
+		}
+		expect(bad.activeMask == 0u && bad.underflowMask == 0u && bad.clearedMask == 0u && !touchedAnyHubp,
+		       "unreadable DOMAIN_PG_STATUS or OTG_CONTROL fails closed without touching HUBP_CNTL");
+	}
+
+	// 13. DCN 4.01 DPPCLK root-clock gating regression for zero_blanked_pipe_det:
+	//     When DPPCLK2 is gated off, DET2_SIZE_CURRENT stalls at 0xd even with HUBP2_CLK_CNTL
+	//     re-enabled; wiring rdSeg1/wrSeg1 temporarily restores DPPCLK2_DTO + DPPCLK_CTRL bit 6,
+	//     drains DET2 to 0, and symmetrically restores both DPPCLK and HUBP_CLK.
+	{
+		struct DppClkDetMock {
+			std::unordered_map<uint32_t, uint32_t> seg1;
+			std::unordered_map<uint32_t, uint32_t> seg2;
+			bool sawDppAndHubpOn = false;
+			uint32_t rd1(uint32_t off) const {
+				auto it = seg1.find(off);
+				return (it != seg1.end()) ? it->second : 0u;
+			}
+			bool wr1(uint32_t off, uint32_t val) {
+				seg1[off] = val;
+				return true;
+			}
+			uint32_t rd2(uint32_t off) const {
+				auto it = seg2.find(off);
+				return (it != seg2.end()) ? it->second : 0u;
+			}
+			bool wr2(uint32_t off, uint32_t val) {
+				if (off == kSeg2Det0Ctrl + 2u) {
+					const uint32_t req = val & kDetSizeMask;
+					const bool dppOn = ((rd1(kSeg1DppClkCtrl) & (1u << (3u * 2u))) != 0u) &&
+					                   ((rd1(kSeg1DppClk0DtoParam + 2u) & 0xFFFFu) != 0u);
+					const bool hubpOn = (rd2(kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride) & kHubpClkEnableMask) == kHubpClkEnableMask;
+					const bool otgOn = (rd2(kSeg2Otg0Control + 2u * kSeg2OtgStride) & kOtgActiveMask) != 0u;
+					if (dppOn && hubpOn && otgOn) {
+						sawDppAndHubpOn = true;
+						seg2[off] = req | (req << kDetCurShift);
+					} else {
+						seg2[off] = (seg2[off] & kDetCurMask) | req;
+					}
+					return true;
+				}
+				seg2[off] = val;
+				return true;
+			}
+			Hw hw(bool withSeg1) {
+				Hw h {};
+				h.cookie = this;
+				h.rdSeg2 = [](void *c, uint32_t o) -> uint32_t { return static_cast<DppClkDetMock *>(c)->rd2(o); };
+				h.wrSeg2 = [](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DppClkDetMock *>(c)->wr2(o, v); };
+				h.delayUs = [](void *, uint32_t) {};
+				if (withSeg1) {
+					h.rdSeg1 = [](void *c, uint32_t o) -> uint32_t { return static_cast<DppClkDetMock *>(c)->rd1(o); };
+					h.wrSeg1 = [](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DppClkDetMock *>(c)->wr1(o, v); };
+				}
+				return h;
+			}
+		} dm;
+		dm.seg1[kSeg1DppClkCtrl] = 0x00000001u; // pipe 0 on, pipe 2 off
+		dm.seg1[kSeg1DppClk0DtoParam + 2u] = 0u;
+		dm.seg2[kSeg2CompbufCtrl] = 0x00040101u;
+		dm.seg2[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+		dm.seg2[kSeg2Otg0Control + 2u * kSeg2OtgStride] = kOtgActiveMask;
+		dm.seg2[kSeg2Det0Ctrl + 0u] = 0x00000707u;
+		dm.seg2[kSeg2Det0Ctrl + 2u] = 0x00000d0du;
+		dm.seg2[kSeg2Hubp0Cntl + 2u * kSeg2HubpStride] = kHubpBlankEnBit | kHubpNoOutstandingBit | 0x20u;
+		dm.seg2[kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride] = 0u;
+
+		// Without seg1 DPPCLK restore, DET2 stalls at 0xd00 -> kPollTimeout (matches live status=4).
+		expect(zero_blanked_pipe_det(dm.hw(/*withSeg1=*/false), 2u, 2000u) == kPollTimeout &&
+		       dm.seg2[kSeg2Det0Ctrl + 2u] == 0x00000d00u,
+		       "without DPPCLK2 enabled, DET2_SIZE_CURRENT stalls at 0xd and returns kPollTimeout");
+
+		// With seg1 wired, zero_blanked_pipe_det restores DPPCLK2+HUBP2_CLK, drains DET2 to 0,
+		// and symmetrically restores DPPCLK_CTRL, DPPCLK2_DTO_PARAM, and HUBP2_CLK_CNTL.
+		expect(zero_blanked_pipe_det(dm.hw(/*withSeg1=*/true), 2u, 2000u) == kOk &&
+		       dm.sawDppAndHubpOn &&
+		       dm.seg2[kSeg2Det0Ctrl + 2u] == 0u &&
+		       dm.seg2[kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride] == 0u &&
+		       dm.seg1[kSeg1DppClkCtrl] == 0x00000001u &&
+		       dm.seg1[kSeg1DppClk0DtoParam + 2u] == 0u,
+		       "zero_blanked_pipe_det restores DPPCLK2+HUBP2_CLK to drain DET2->0 and restores clocks");
 	}
 
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);

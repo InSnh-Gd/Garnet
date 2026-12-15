@@ -236,6 +236,12 @@ struct TimelineTestHarness {
     std::atomic<bool> enteredDeliver{ false };
     std::atomic<bool> allowDeliverExit{ false };
 
+    // Optional concurrency barrier for testing concurrent submitTimeline() while dispatchFn_ is in-flight.
+    std::atomic<bool> blockOnNextDispatch{ false };
+    std::atomic<bool> enteredDispatch{ false };
+    std::atomic<bool> allowDispatchExit{ false };
+    std::atomic<kern_return_t> blockedDispatchResult{ kIOReturnSuccess };
+
     void setup() {
         regs.assign(0x2000u, 0xDEADBEEFu);
         dev.rmmio = regs.data();
@@ -259,6 +265,17 @@ struct TimelineTestHarness {
 
     static kern_return_t dispatchCb(void *ctx, const TimelineHardwareSubmit &job, uint64_t *outSeqno) {
         auto *h = static_cast<TimelineTestHarness *>(ctx);
+        const bool wasBlocked = h->blockOnNextDispatch.exchange(false, std::memory_order_acq_rel);
+        if (wasBlocked) {
+            h->enteredDispatch.store(true, std::memory_order_release);
+            while (!h->allowDispatchExit.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const kern_return_t forcedRc = h->blockedDispatchResult.load(std::memory_order_acquire);
+            if (forcedRc != kIOReturnSuccess) {
+                return forcedRc;
+            }
+        }
         DispatchedJob rec{};
         rec.session_token = job.session_token;
         rec.ctx_id = job.ctx_id;
@@ -590,6 +607,112 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
     check(h.mgr.query(kSessA, coutSigExp.handle, &curVal, &curFlags) == kIOReturnSuccess &&
           (curFlags & RDNA4N_TIMELINE_STATE_POISONED) != 0u,
           "expired SW deferred job poisons output timeline cleanly");
+
+    // 6. Monotonic max() signal semantics on submitTimeline: concurrent/out-of-order signal below
+    //    signaled_value or pending_gpu_value succeeds as a no-op without emitting backward WB writes.
+    rdna4n_timeline_create_out coutMono{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 10ull, 0u, 0u }, &coutMono) == kIOReturnSuccess,
+          "create timeline for monotonic submitTimeline signal check");
+    auto bufStaleSig = h.buildSubmitPayload(
+        5u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 5ull } });
+    rdna4n_cs_timeline_out outStale{};
+    check(h.mgr.submitTimeline(kSessA, bufStaleSig.data(), static_cast<uint32_t>(bufStaleSig.size()), &outStale) == kIOReturnSuccess &&
+          (outStale.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+          h.jobs.back().num_gpu_sigs == 0u,
+          "submitTimeline with signal < signaled_value succeeds without backward GPU WB write");
+    auto bufHiSig = h.buildSubmitPayload(
+        6u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 20ull } });
+    rdna4n_cs_timeline_out outHi{};
+    check(h.mgr.submitTimeline(kSessA, bufHiSig.data(), static_cast<uint32_t>(bufHiSig.size()), &outHi) == kIOReturnSuccess &&
+          (outHi.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+          h.jobs.back().num_gpu_sigs == 1u &&
+          h.jobs.back().sigs[0].value == 20ull,
+          "submitTimeline with signal > signaled_value emits forward GPU WB write");
+    auto bufMidSig = h.buildSubmitPayload(
+        7u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 15ull } });
+    rdna4n_cs_timeline_out outMid{};
+    check(h.mgr.submitTimeline(kSessA, bufMidSig.data(), static_cast<uint32_t>(bufMidSig.size()), &outMid) == kIOReturnSuccess &&
+          (outMid.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+          h.jobs.back().num_gpu_sigs == 0u,
+          "submitTimeline with signal <= pending_gpu_value succeeds without backward GPU WB write");
+
+    // 7. Concurrent submitTimeline(10) + submitTimeline(5) while dispatchFn_ is in-flight:
+    //    (a) When 10 succeeds, concurrent 5 waits for 10's dispatch and skips RELEASE_MEM64(5).
+    //    (b) When 10 fails dispatchFn_, concurrent 5 wakes and emits RELEASE_MEM64(5) cleanly.
+    {
+        rdna4n_timeline_create_out coutConcOk{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutConcOk) == kIOReturnSuccess,
+              "create timeline for concurrent 10+5 dispatch ordering test");
+        const size_t baseJobs = h.jobs.size();
+        auto buf10 = h.buildSubmitPayload(8u, {}, { rdna4n_timeline_dep{ coutConcOk.handle, 0u, 10ull } });
+        auto buf5  = h.buildSubmitPayload(9u, {}, { rdna4n_timeline_dep{ coutConcOk.handle, 0u, 5ull } });
+
+        h.enteredDispatch.store(false, std::memory_order_release);
+        h.allowDispatchExit.store(false, std::memory_order_release);
+        h.blockedDispatchResult.store(kIOReturnSuccess, std::memory_order_release);
+        h.blockOnNextDispatch.store(true, std::memory_order_release);
+
+        kern_return_t rc10 = kIOReturnError, rc5 = kIOReturnError;
+        rdna4n_cs_timeline_out out10{}, out5{};
+        std::thread t10([&]() {
+            rc10 = h.mgr.submitTimeline(kSessA, buf10.data(), static_cast<uint32_t>(buf10.size()), &out10);
+        });
+        while (!h.enteredDispatch.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::atomic<bool> t5Done{ false };
+        std::thread t5([&]() {
+            rc5 = h.mgr.submitTimeline(kSessA, buf5.data(), static_cast<uint32_t>(buf5.size()), &out5);
+            t5Done.store(true, std::memory_order_release);
+        });
+        // Give t5 time to hit lock_ and observe sigDispatchInFlight_; it must NOT dispatch yet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool t5BlockedWhileInFlight = !t5Done.load(std::memory_order_acquire);
+        h.allowDispatchExit.store(true, std::memory_order_release);
+        t10.join();
+        t5.join();
+        check(t5BlockedWhileInFlight && rc10 == kIOReturnSuccess && rc5 == kIOReturnSuccess &&
+                  (out10.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+                  (out5.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+                  h.jobs.size() == baseJobs + 2u &&
+                  h.jobs[baseJobs].num_gpu_sigs == 1u && h.jobs[baseJobs].sigs[0].value == 10ull &&
+                  h.jobs[baseJobs + 1u].num_gpu_sigs == 0u,
+              "concurrent submitTimeline(10) + submitTimeline(5) serializes dispatch and suppresses backward RELEASE_MEM64(5)");
+
+        // (b) Failed dispatch of 10 must roll back reservation so concurrent 5 still emits RELEASE_MEM64(5).
+        rdna4n_timeline_create_out coutConcFail{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutConcFail) == kIOReturnSuccess,
+              "create timeline for concurrent failed-dispatch rollback test");
+        const size_t baseFailJobs = h.jobs.size();
+        auto bufFail10 = h.buildSubmitPayload(10u, {}, { rdna4n_timeline_dep{ coutConcFail.handle, 0u, 10ull } });
+        auto bufOk5    = h.buildSubmitPayload(11u, {}, { rdna4n_timeline_dep{ coutConcFail.handle, 0u, 5ull } });
+
+        h.enteredDispatch.store(false, std::memory_order_release);
+        h.allowDispatchExit.store(false, std::memory_order_release);
+        h.blockedDispatchResult.store(kIOReturnNoSpace, std::memory_order_release);
+        h.blockOnNextDispatch.store(true, std::memory_order_release);
+
+        kern_return_t rcFail10 = kIOReturnSuccess, rcOk5 = kIOReturnError;
+        rdna4n_cs_timeline_out outFail10{}, outOk5{};
+        std::thread tFail10([&]() {
+            rcFail10 = h.mgr.submitTimeline(kSessA, bufFail10.data(), static_cast<uint32_t>(bufFail10.size()), &outFail10);
+        });
+        while (!h.enteredDispatch.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::thread tOk5([&]() {
+            rcOk5 = h.mgr.submitTimeline(kSessA, bufOk5.data(), static_cast<uint32_t>(bufOk5.size()), &outOk5);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        h.allowDispatchExit.store(true, std::memory_order_release);
+        tFail10.join();
+        tOk5.join();
+        check(rcFail10 == kIOReturnNoSpace && rcOk5 == kIOReturnSuccess &&
+                  (outOk5.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+                  h.jobs.size() == baseFailJobs + 1u &&
+                  h.jobs[baseFailJobs].num_gpu_sigs == 1u && h.jobs[baseFailJobs].sigs[0].value == 5ull,
+              "failed concurrent submitTimeline(10) releases reservation so submitTimeline(5) emits RELEASE_MEM64(5)");
+    }
 
     h.teardown();
 }
@@ -1528,9 +1651,30 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         const uint16_t pZeroGen = garnet_umq_session_pasid(0u, 0u);
         const uint16_t pBigIdA  = garnet_umq_session_pasid(5u, 70001u);
         const uint16_t pBigIdB  = garnet_umq_session_pasid(6u, 70001u);
+        const uint16_t pSlot64  = garnet_umq_session_pasid(64u, 70001u);
+        const uint16_t pSlot255 = garnet_umq_session_pasid(255u, 70001u);
         check(pZeroGen != 0u && pBigIdA != 0u && pBigIdB != 0u && pBigIdA != pBigIdB &&
-              (pBigIdA & 0x3Fu) == 5u && (pBigIdB & 0x3Fu) == 6u,
-              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs even for session_id > 65535");
+              pSlot64 != pSlot255 && pSlot255 != pBigIdA &&
+              garnet_umq_pasid_slot(pBigIdA) == 5u && garnet_umq_pasid_slot(pBigIdB) == 6u &&
+              garnet_umq_pasid_slot(pSlot64) == 64u && garnet_umq_pasid_slot(pSlot255) == 255u,
+              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs across all 256 session slots");
+
+        // Slot 255 (highest of 256 sessions) maps BAR2 Page 256 (0x100000) cleanly on 2 MiB BAR2
+        // and resolves via findSessionByPasid both while active and after clean eviction.
+        rdna4n_umq_create_out highOut{};
+        const uint16_t pasid255 = garnet_umq_session_pasid(255u, 2550u);
+        uint32_t hiSlot = 0xFFFFFFFFu;
+        uint64_t hiTok  = 0ull;
+        bool hiEvicted  = false;
+        check(mgr.createQueue(dev, gmc, mes, 255u, 0x9255ull, pasid255, 0x255000000ull, in0a, ctrl0a, &highOut) == kIOReturnSuccess &&
+              highOut.doorbell_page_index == 256u &&
+              highOut.doorbell_bar2_byte_offset == 0x100000ull &&
+              mgr.findSessionByPasid(pasid255, &hiSlot, &hiTok, &hiEvicted) &&
+              hiSlot == 255u && hiTok == 0x9255ull && !hiEvicted &&
+              mgr.releaseSession(dev, gmc, mes, 0x9255ull) == true &&
+              mgr.findSessionByPasid(pasid255, &hiSlot, &hiTok, &hiEvicted) &&
+              hiSlot == 255u && hiEvicted,
+              "UMQ supports slot 255 (256th session) BAR2 Page 256 and PASID resolution");
 
         // Clean async fault eviction on slot 5: evictedPasid_ absorbs stale IH burst packets and clears on slot reuse.
         rdna4n_umq_create_out cleanOut{};

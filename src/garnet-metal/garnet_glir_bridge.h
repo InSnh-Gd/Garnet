@@ -23,9 +23,10 @@
 #define GARNET_BITCODE_TYPE_GLESIR   2u  /* OpenGL ES (iOSSupport / libGLVMPlugin) */
 
 /* Default macOS 26 GPUCompiler / Metal LLVM version (0x7d17 == 32023). */
-#define GARNET_GLIR_DEFAULT_LLVM_VER 32023u
-#define GARNET_GLIR_MIN_LLVM_VER     1000u
-#define GARNET_GLIR_MAX_LLVM_VER     999999u
+#define GARNET_GLIR_DEFAULT_LLVM_VER  32023u
+#define GARNET_GLIR_MIN_LLVM_VER      1000u
+#define GARNET_GLIR_MAX_LLVM_VER      999999u
+#define GARNET_GLIR_MAX_PROBE_VERSIONS 16u
 
 /* Sanity caps matching ABI v4 translator caps. */
 #define GARNET_GLIR_MAX_INPUT_BYTES  (16u * 1024u * 1024u)
@@ -148,6 +149,75 @@ static inline size_t garnet_glir_candidate_versions(int device_llvm_ver, uint32_
     if (n == 0u || out[0] != GARNET_GLIR_DEFAULT_LLVM_VER) {
         out[n++] = GARNET_GLIR_DEFAULT_LLVM_VER;
     }
+    return n;
+}
+
+static inline int garnet_glir_parse_uint_prefix(const char *s, char term, uint32_t *out_ver) {
+    if (!s || !out_ver || s[0] < '0' || s[0] > '9') return 0;
+    uint64_t val = 0ull;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10ull + (uint64_t)(*p - '0');
+        if (val > (uint64_t)GARNET_GLIR_MAX_LLVM_VER) return 0;
+        ++p;
+    }
+    if (term != '\0') {
+        if (*p != term && *p != '\0') return 0;
+    } else if (*p != '\0') {
+        return 0;
+    }
+    if (val < (uint64_t)GARNET_GLIR_MIN_LLVM_VER) return 0;
+    *out_ver = (uint32_t)val;
+    return 1;
+}
+
+static inline int garnet_glir_parse_version_from_path(const char *path, uint32_t *out_ver) {
+    if (!path || !path[0] || !out_ver) return 0;
+    const char *m = strstr(path, "GPUCompiler.framework/Versions/");
+    if (m) {
+        return garnet_glir_parse_uint_prefix(m + strlen("GPUCompiler.framework/Versions/"), '/', out_ver);
+    }
+    m = strstr(path, "libGLDPlugin");
+    if (m) {
+        return garnet_glir_parse_uint_prefix(m + strlen("libGLDPlugin"), '.', out_ver);
+    }
+    m = strstr(path, "libGLVMPlugin");
+    if (m) {
+        return garnet_glir_parse_uint_prefix(m + strlen("libGLVMPlugin"), '.', out_ver);
+    }
+    /* Bare numeric symlink target from GPUCompiler.framework/Versions/Current. */
+    return garnet_glir_parse_uint_prefix(path, '/', out_ver);
+}
+
+static inline void garnet_glir_push_unique_ver(uint32_t ver, uint32_t *out, size_t cap, size_t *n) {
+    if (!out || !n || *n >= cap) return;
+    if (ver < GARNET_GLIR_MIN_LLVM_VER || ver > GARNET_GLIR_MAX_LLVM_VER) return;
+    for (size_t i = 0u; i < *n; ++i) {
+        if (out[i] == ver) return;
+    }
+    out[(*n)++] = ver;
+}
+
+static inline size_t garnet_glir_probe_versions(
+    int device_llvm_ver,
+    const uint32_t *discovered, size_t ndiscovered,
+    uint32_t *out, size_t cap)
+{
+    if (!out || cap == 0u) return 0u;
+    size_t n = 0u;
+    for (size_t i = 0u; i < ndiscovered; ++i) {
+        garnet_glir_push_unique_ver(discovered[i], out, cap, &n);
+    }
+    if (device_llvm_ver >= (int)GARNET_GLIR_MIN_LLVM_VER &&
+        device_llvm_ver <= (int)GARNET_GLIR_MAX_LLVM_VER) {
+        garnet_glir_push_unique_ver((uint32_t)device_llvm_ver, out, cap, &n);
+    }
+    garnet_glir_push_unique_ver(GARNET_GLIR_DEFAULT_LLVM_VER, out, cap, &n);
+    /* Cover minor macOS point-update bumps around the baseline LLVM version. */
+    for (uint32_t delta = 1u; delta <= 7u; ++delta) {
+        garnet_glir_push_unique_ver(GARNET_GLIR_DEFAULT_LLVM_VER + delta, out, cap, &n);
+    }
+    garnet_glir_push_unique_ver(GARNET_GLIR_DEFAULT_LLVM_VER - 1u, out, cap, &n);
     return n;
 }
 

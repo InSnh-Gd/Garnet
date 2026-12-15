@@ -11,6 +11,7 @@ using namespace garnet_smc;
 
 static_assert(sizeof(GarnetFanState) == 48u, "GarnetFanState must be 48 bytes");
 static_assert(sizeof(GarnetSmcOpsV1) == 48u, "GarnetSmcOpsV1 must be 48 bytes");
+static_assert(sizeof(GarnetSmcOpsV2) == 56u, "GarnetSmcOpsV2 must be 56 bytes");
 
 static void test_sp78_encoding() {
     uint8_t buf[2] = {};
@@ -64,6 +65,30 @@ static void test_flt_little_endian() {
     }
 }
 
+static void test_flt_milli_exact() {
+    const uint32_t edgeSamples[] = {
+        0u, 1u, 2u, 5u, 10u, 100u, 250u, 500u, 750u, 850u, 912u, 999u, 1000u,
+        1001u, 1050u, 1125u, 1250u, 1500u, 12345u, 125000u, 1000000u
+    };
+    for (uint32_t mv : edgeSamples) {
+        uint8_t got[4] = {};
+        smc_encode_flt_milli(mv, got);
+        float expected_f = static_cast<float>(static_cast<double>(mv) / 1000.0);
+        uint8_t expected[4] = {};
+        memcpy(expected, &expected_f, 4u);
+        assert(memcmp(got, expected, 4u) == 0);
+    }
+    // Sweep full RDNA 4 core voltage range 0..2000 mV bit-for-bit against IEEE-754 float.
+    for (uint32_t mv = 0u; mv <= 2000u; ++mv) {
+        uint8_t got[4] = {};
+        smc_encode_flt_milli(mv, got);
+        float expected_f = static_cast<float>(static_cast<double>(mv) / 1000.0);
+        uint8_t expected[4] = {};
+        memcpy(expected, &expected_f, 4u);
+        assert(memcmp(got, expected, 4u) == 0);
+    }
+}
+
 static void test_fpe2_encoding() {
     uint8_t buf[2] = {};
 
@@ -87,11 +112,11 @@ static void test_fpe2_encoding() {
 static void test_key_table_order_and_fan_gate() {
     SmcKeyDesc keys[kSmcMaxKeyCount]{};
 
-    // Default (garnet-smc-fans=0): only temp/power keys, zero FNum / F* keys.
+    // Single GPU without fans: TGDD, PGTR + TG0D/P/M/V, PG0R/C, VG0C (9 keys), zero F* keys.
     size_t n_default = smc_collect_keys(false, keys, kSmcMaxKeyCount);
     assert(n_default == kSmcDefaultKeyCount);
-    bool has_tgdd = false, has_tg0d = false, has_pg0r = false;
-    bool has_tg0m = false, has_tg0v = false;
+    bool has_tgdd = false, has_tg0d = false, has_tg0p = false, has_tg0m = false, has_tg0v = false;
+    bool has_pg0r = false, has_pg0c = false, has_pgtr = false, has_vg0c = false;
     for (size_t i = 0; i < n_default; ++i) {
         if (i > 0) {
             assert(smc_key_compare(keys[i - 1].key, keys[i].key) < 0);
@@ -100,15 +125,20 @@ static void test_key_table_order_and_fan_gate() {
         assert(first != 'F');
         if (keys[i].key == kKeyTGDD) has_tgdd = true;
         if (keys[i].key == kKeyTG0D) has_tg0d = true;
-        if (keys[i].key == kKeyPG0R) has_pg0r = true;
+        if (keys[i].key == kKeyTG0P) has_tg0p = true;
         if (keys[i].key == kKeyTG0M) has_tg0m = true;
         if (keys[i].key == kKeyTG0V) has_tg0v = true;
+        if (keys[i].key == kKeyPG0R) has_pg0r = true;
+        if (keys[i].key == kKeyPG0C) has_pg0c = true;
+        if (keys[i].key == kKeyPGTR) has_pgtr = true;
+        if (keys[i].key == kKeyVG0C) has_vg0c = true;
     }
-    assert(has_tgdd && has_tg0d && has_pg0r && has_tg0m && has_tg0v);
+    assert(has_tgdd && has_tg0d && has_tg0p && has_tg0m && has_tg0v);
+    assert(has_pg0r && has_pg0c && has_pgtr && has_vg0c);
 
-    // Opt-in (garnet-smc-fans=1): strictly sorted, unique, contains all fan keys.
+    // Single GPU with fans: strictly sorted, unique, contains all fan keys.
     size_t n_fans = smc_collect_keys(true, keys, kSmcMaxKeyCount);
-    assert(n_fans == kSmcMaxKeyCount);
+    assert(n_fans == kSmcDefaultKeyCount + kSmcFanKeyCount);
     bool has_fnum = false, has_f0ac = false, has_f0id = false, has_f0tg = false;
     bool has_f0md = false, has_fs = false;
     for (size_t i = 0; i < n_fans; ++i) {
@@ -132,6 +162,45 @@ static void test_key_table_order_and_fan_gate() {
         }
     }
     assert(has_fnum && has_f0ac && has_f0id && has_f0tg && has_f0md && has_fs);
+
+    // Multi-GPU (2 GPUs + fans + optional current): strictly sorted, unique, contains GPU 0 & GPU 1 keys.
+    size_t n_dual = smc_collect_keys_multi(2u, true, true, keys, kSmcMaxKeyCount);
+    assert(n_dual == 2u + 2u * 8u + 2u + 2u * 7u);
+    bool has_tg1p = false, has_pg1c = false, has_vg1c = false, has_ig1c = false, has_f1ac = false;
+    for (size_t i = 0; i < n_dual; ++i) {
+        if (i > 0) {
+            assert(smc_key_compare(keys[i - 1].key, keys[i].key) < 0);
+        }
+        if (keys[i].key == smc_gpu_key('T', 'G', 1u, 'P')) { has_tg1p = true; assert(keys[i].gpu_index == 1u); }
+        if (keys[i].key == smc_gpu_key('P', 'G', 1u, 'C')) { has_pg1c = true; assert(keys[i].gpu_index == 1u); }
+        if (keys[i].key == smc_gpu_key('V', 'G', 1u, 'C')) { has_vg1c = true; assert(keys[i].gpu_index == 1u); }
+        if (keys[i].key == smc_gpu_key('I', 'G', 1u, 'C')) { has_ig1c = true; assert(keys[i].gpu_index == 1u); }
+        if (keys[i].key == smc_fan_key(1u, 'A', 'c'))      { has_f1ac = true; assert(keys[i].gpu_index == 1u); }
+    }
+    assert(has_tg1p && has_pg1c && has_vg1c && has_ig1c && has_f1ac);
+
+    // Max 4 GPUs fits cleanly within kSmcMaxKeyCount and remains strictly sorted.
+    size_t n_quad = smc_collect_keys_multi(4u, true, true, keys, kSmcMaxKeyCount);
+    assert(n_quad == kSmcMaxKeyCount);
+    for (size_t i = 1; i < n_quad; ++i) {
+        assert(smc_key_compare(keys[i - 1].key, keys[i].key) < 0);
+    }
+
+    // Fan policy arbitration: Auto enables without conflict, defers when SMCSuperIO is present,
+    // ForceOff always disables, and RequestOn still defers to prevent VirtualSMC double-override panic.
+    assert(smc_decide_fan_policy(FanBootArg::Auto, false) == FanModeResult::Enabled);
+    assert(smc_decide_fan_policy(FanBootArg::Auto, true) == FanModeResult::DeferredConflict);
+    assert(smc_decide_fan_policy(FanBootArg::ForceOff, false) == FanModeResult::DisabledByArg);
+    assert(smc_decide_fan_policy(FanBootArg::ForceOff, true) == FanModeResult::DisabledByArg);
+    assert(smc_decide_fan_policy(FanBootArg::RequestOn, false) == FanModeResult::Enabled);
+    assert(smc_decide_fan_policy(FanBootArg::RequestOn, true) == FanModeResult::DeferredConflict);
+
+    // PCI ID matcher covers Navi 48 & Navi 44 desktop/pro IDs and rejects non-AMD / other IDs.
+    assert(smc_is_supported_gpu_pci(0x1002u, 0x7550u));
+    assert(smc_is_supported_gpu_pci(0x1002u, 0x7551u));
+    assert(smc_is_supported_gpu_pci(0x1002u, 0x7590u));
+    assert(!smc_is_supported_gpu_pci(0x10DEu, 0x7590u));
+    assert(!smc_is_supported_gpu_pci(0x1002u, 0x73BFu));
 }
 
 static void test_power_fallback_and_rpm_conversion() {
@@ -165,6 +234,7 @@ static void test_power_fallback_and_rpm_conversion() {
 int main() {
     test_sp78_encoding();
     test_flt_little_endian();
+    test_flt_milli_exact();
     test_fpe2_encoding();
     test_key_table_order_and_fan_gate();
     test_power_fallback_and_rpm_conversion();

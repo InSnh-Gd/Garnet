@@ -638,14 +638,17 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
             (void)mes_unmap_sched_queue(dev, ctx.mes, /*teardownOwnsGfxOff=*/true);
         }
 
-        // 6. Halt CP / MEC / MES.
-        if (ctx.cp.inited) {
-            cp_set_eop_interrupt(dev, false);
-            (void)cp_enable(dev, false);
-            (void)cp_compute_enable(dev, false);
-        }
+        // 6. Halt MES before halting CP/MEC: an active MES microcontroller holds CP_STAT
+        //    bit 31 (0x80000000) high, which otherwise stalls cp_enable(dev, false) for its
+        //    full 1.0 s timeout on every S3/S5 teardown.
         if (ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled) {
             (void)mes_enable(dev, ctx.mes, false, /*teardownOwnsGfxOff=*/true);
+        }
+        if (ctx.cp.inited) {
+            cp_set_eop_interrupt(dev, false);
+            const bool mesStillActive = ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled;
+            (void)cp_enable(dev, false, mesStillActive);
+            (void)cp_compute_enable(dev, false);
         }
     }
     if (ctx.ih.inited) {

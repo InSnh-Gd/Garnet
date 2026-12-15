@@ -321,6 +321,21 @@ static const NSUInteger RDNA4_PSO_OPT_NO_SHADER_OBJ = (1ul << 29);
 static const NSUInteger RDNA4_PSO_OPT_SAMPLE_LOC    = (1ul << 30);
 static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 
+@protocol GMPrivateRenderPipelineDescriptorSPI <NSObject>
+@optional
+- (BOOL)isLogicOperationEnabled;
+- (NSUInteger)logicOperation;
+- (NSUInteger)sampleMask;
+- (float)sampleCoverage;
+- (BOOL)sampleCoverageInvert;
+- (BOOL)isDepthStencilWriteDisabled;
+- (BOOL)isTwoSideEnabled;
+- (BOOL)isPointCoordLowerLeft;
+- (BOOL)isPointSizeOutputVS;
+- (BOOL)openGLModeEnabled;
+- (BOOL)needsCustomBorderColorSamplers;
+@end
+
 @implementation RDNA4RenderPipelineState {
     BOOL _hasDynStride;
     BOOL _usesViewportWithCount;
@@ -341,8 +356,15 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                        options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err {
+    return [self initWithDevice:dev descriptor:d options:options noFallback:nofb
+                    variantJson:nil error:err];
+}
+
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                       options:(NSUInteger)options noFallback:(BOOL)nofb
+                   variantJson:(NSData *)variantJson error:(NSError **)err {
     const BOOL forceLegacyRp = ((options & RDNA4_PSO_OPT_LEGACY_RP) != 0u) ? YES : NO;
-    const BOOL forceNoShaderObj =
+    BOOL forceNoShaderObj =
         (nofb || (options & (RDNA4_PSO_OPT_NO_SHADER_OBJ | RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_LEGACY_RP)) != 0u)
             ? YES : NO;
     self = [super init];
@@ -354,9 +376,9 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     _icbVariants = [NSMutableDictionary dictionary];
     _owned = [NSMutableArray array];
     _specDesc = [d copy];
+    _v5VariantJson = [variantJson copy];
     _ownerToken = rdna4_vft_next_owner_token();
     _hasFrag = (d.fragmentFunction != nil);
-    _dispDrawBits = rdna4df_draw_bits(d.fragmentFunction.name.UTF8String);
     _dpf = d.depthAttachmentPixelFormat;
     _spf = d.stencilAttachmentPixelFormat;
     _dsAsp = 0u;
@@ -397,7 +419,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     const BOOL hasVftOrIftLinks = ((vlk && (vlk->visibleFns.count || vlk->intersectionFns.count)) ||
                                    (flk && (flk->visibleFns.count || flk->intersectionFns.count))) ? YES : NO;
     BOOL cacheEligible = (((options & ~3u) == 0u) && !forceNoShaderObj && !_icb && !hasBinaryArchives && !isTessDesc &&
-                          !hasVftOrIftLinks && !rdna4_render_pso_cache_disabled()) ? YES : NO;
+                          !hasVftOrIftLinks && !variantJson.length && !rdna4_render_pso_cache_disabled()) ? YES : NO;
 
     /* Build full-state 256-entry Render PSO LRU key (formats, blend, depth/stencil, linkage, vertex desc). */
     garnet_render_pso_key_t key;
@@ -455,6 +477,43 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     key.alpha_to_one = d.isAlphaToOneEnabled ? 1u : 0u;
     key.depth_pf = (uint32_t)_dpf;
     key.stencil_pf = (uint32_t)_spf;
+
+    const BOOL spiLogicOpEn = ([d respondsToSelector:@selector(isLogicOperationEnabled)] &&
+                               ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isLogicOperationEnabled))) ? YES : NO;
+    const uint8_t spiLogicOp = [d respondsToSelector:@selector(logicOperation)]
+        ? (uint8_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(logicOperation)) & 0xFu) : 0u;
+    const BOOL spiDsWriteDis = ([d respondsToSelector:@selector(isDepthStencilWriteDisabled)] &&
+                                ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isDepthStencilWriteDisabled))) ? YES : NO;
+    const uint64_t spiSampMask64 = [d respondsToSelector:@selector(sampleMask)]
+        ? (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleMask)) : UINT64_MAX;
+    float spiSampCov = [d respondsToSelector:@selector(sampleCoverage)]
+        ? ((float (*)(id, SEL))objc_msgSend)(d, @selector(sampleCoverage)) : 1.0f;
+    if (isnan(spiSampCov)) spiSampCov = 0.0f;
+    if (spiSampCov == 0.0f) spiSampCov = 0.0f;
+    const BOOL spiSampCovInv = ([d respondsToSelector:@selector(sampleCoverageInvert)] &&
+                                ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(sampleCoverageInvert))) ? YES : NO;
+    const BOOL spiTwoSide = ([d respondsToSelector:@selector(isTwoSideEnabled)] &&
+                             ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isTwoSideEnabled))) ? YES : NO;
+    const BOOL spiPtCoordLL = ([d respondsToSelector:@selector(isPointCoordLowerLeft)] &&
+                               ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isPointCoordLowerLeft))) ? YES : NO;
+    const BOOL spiPtSizeVS = ([d respondsToSelector:@selector(isPointSizeOutputVS)] &&
+                              ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isPointSizeOutputVS))) ? YES : NO;
+    const BOOL spiGlMode = ([d respondsToSelector:@selector(openGLModeEnabled)] &&
+                            ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(openGLModeEnabled))) ? YES : NO;
+    const BOOL spiNeedsCbc = ([d respondsToSelector:@selector(needsCustomBorderColorSamplers)] &&
+                              ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(needsCustomBorderColorSamplers))) ? YES : NO;
+
+    key.logic_op_enable = spiLogicOpEn ? 1u : 0u;
+    key.logic_op = spiLogicOp;
+    key.depth_stencil_write_disabled = spiDsWriteDis ? 1u : 0u;
+    key.sample_coverage_invert = (spiSampCov < 1.0f && spiSampCovInv) ? 1u : 0u;
+    key.two_side_enabled = spiTwoSide ? 1u : 0u;
+    key.point_coord_lower_left = spiPtCoordLL ? 1u : 0u;
+    key.point_size_output_vs = spiPtSizeVS ? 1u : 0u;
+    key.opengl_mode_enabled = spiGlMode ? 1u : 0u;
+    key.needs_custom_border_color_samplers = spiNeedsCbc ? 1u : 0u;
+    key.sample_mask = (uint32_t)(spiSampMask64 & 0xFFFFFFFFull);
+    key.sample_coverage = spiSampCov;
     for (NSUInteger i = 0; i < GARNET_RPSO_MAX_COLORS; ++i) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -507,7 +566,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     NSData *baVk = nil;
     rdna4ba_fingerprint_t baFp = { 0 };
     NSError *baErr = nil;
-    if (!forceLegacyRp &&
+    if (!forceLegacyRp && !variantJson.length &&
         !rdna4_ba_lookup_render(dev, d, (options & 0x7ul), &vsSpv, &baVsMeta, &fsSpv, &baFsMeta, &baVk, &baFp, &baHit, &baErr)) {
         if (err) *err = baErr;
         return nil;
@@ -530,13 +589,48 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     }
 #endif
     if (!baHit && d.vertexFunction &&
-        !rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)) {
-        return nil;
+        !(variantJson.length
+            ? rdna4x_v5_translate_render_pair_variant(d, variantJson, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)
+            : rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err))) {
+        const BOOL allowFallback =
+            !nofb && !isTessDesc && !_icb && !hasBinaryArchives && !variantJson.length &&
+            !(options & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS);
+        if (!allowFallback) {
+            return nil;
+        }
+        uint32_t *fbVs = NULL, *fbFs = NULL;
+        size_t fbVsWords = 0u, fbFsWords = 0u;
+        if (!gm_spv_fallback_module(GM_SPV_MODEL_VERTEX, &fbVs, &fbVsWords) ||
+            (_hasFrag && !gm_spv_fallback_module(GM_SPV_MODEL_FRAGMENT, &fbFs, &fbFsWords))) {
+            free(fbVs);
+            free(fbFs);
+            return nil;
+        }
+        vsSpv = [NSData dataWithBytesNoCopy:fbVs length:fbVsWords * sizeof(uint32_t) freeWhenDone:YES];
+        fsSpv = _hasFrag
+            ? [NSData dataWithBytesNoCopy:fbFs length:fbFsWords * sizeof(uint32_t) freeWhenDone:YES]
+            : nil;
+        vsMetaData = nil;
+        fsMetaData = nil;
+        _isRenderFallback = YES;
+        _fast.is_render_fallback = true;
+        cacheEligible = NO;
+        forceNoShaderObj = YES;
+        if (err) *err = nil;
     }
 
-    if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
-    if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
-    if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+    if (!_isRenderFallback) {
+        if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
+        if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
+        if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+    }
+
+    if (!variantJson.length) {
+        rdna4x_v5_parse_facts_from_meta(vsMetaData, &_v5Facts);
+        if (_v5Facts.mask == 0ull && fsMetaData.length && fsMetaData != vsMetaData) {
+            rdna4x_v5_parse_facts_from_meta(fsMetaData, &_v5Facts);
+        }
+    }
 
     /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans) on heap
      * to keep this initializer's stack frame light across 256-entry push plans. */
@@ -596,11 +690,13 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     } else {
         memset(&_rtV, 0, sizeof(_rtV));
     }
+    if (d.vertexFunction) rdna4_rt_fill_ift_from_link_ctx(d.vertexFunction, &_rtV);
     if (_hasFrag && fsMetaDict) {
         if (!rdna4_rt_parse_meta(fsMetaDict, &_rtF, err)) return nil;
     } else {
         memset(&_rtF, 0, sizeof(_rtF));
     }
+    if (_hasFrag && d.fragmentFunction) rdna4_rt_fill_ift_from_link_ctx(d.fragmentFunction, &_rtF);
     BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
     BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
     if ((hasVftMeta || hasRenderRT) &&
@@ -873,6 +969,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             _cba[i] = blends[i];
             _pc.caFmt[i] = f->vk;
             _pc.blends[i] = blends[i];
+            _psoColorMask |= (1u << i);
+            _psoColorFmts[i] = ca.pixelFormat;
             nColors = (uint32_t)(i + 1u);
         }
         if (_fetch && _fetchMax > nColors && _fetchMax <= 8u) {
@@ -881,6 +979,33 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         _na = nColors;
         _pc.nca = nColors;
         _argumentTables.fragmentColorAttachments = nColors;
+
+        BOOL hasFloatColor = NO;
+        for (NSUInteger i = 0; i < nColors && i < GARNET_RPSO_MAX_COLORS; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
+            if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+            MTLPixelFormat pf = ca.pixelFormat;
+            if (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatRGBA32Float ||
+                pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatRG16Float ||
+                pf == MTLPixelFormatR32Float || pf == MTLPixelFormatR16Float ||
+                pf == MTLPixelFormatRG11B10Float) {
+                hasFloatColor = YES;
+                break;
+            }
+        }
+        _logicOpEnabled = spiLogicOpEn;
+        _logicOpFloatSkip = hasFloatColor;
+        _logicOp = spiLogicOp;
+        _depthStencilWriteDisabled = spiDsWriteDis;
+        _twoSideEnabled = spiTwoSide;
+        _pointCoordLowerLeft = spiPtCoordLL;
+        _pointSizeOutputVS = spiPtSizeVS;
+        _openGLModeEnabled = spiGlMode;
+        _needsCustomBorderColorSamplers = spiNeedsCbc;
+        _hasSampleMaskOverride = (((uint32_t)(spiSampMask64 & 0xFFFFFFFFull) != 0xFFFFFFFFu) ||
+                                  spiSampCov < 1.0f) ? YES : NO;
+        _sampleMaskVal = gm_metal_compute_sample_mask(_pc.samples ?: 1u, spiSampMask64, spiSampCov,
+                                                      spiSampCovInv ? true : false);
 
         VkFormat dsFmt = VK_FORMAT_UNDEFINED;
         _dsAsp = 0u;
@@ -1396,8 +1521,13 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .viewportCount = useVpWithCount ? 0u : 1u,
             .scissorCount = useVpWithCount ? 0u : 1u,
         };
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+            .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+        };
         VkPipelineRasterizationStateCreateInfo rs = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .pNext = RDNA4R.provokingVertex ? &pvci : NULL,
             .rasterizerDiscardEnable = d.isRasterizationEnabled ? VK_FALSE : VK_TRUE,
             .polygonMode = VK_POLYGON_MODE_FILL,
             .cullMode = VK_CULL_MODE_NONE,
@@ -1425,10 +1555,12 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                 .pSampleLocations = defSL,
             },
         };
+        VkSampleMask sampleMaskStorage = (VkSampleMask)_sampleMaskVal;
         VkPipelineMultisampleStateCreateInfo ms = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             .pNext = sampleLoc ? &psli : NULL,
             .rasterizationSamples = (VkSampleCountFlagBits)_pc.samples,
+            .pSampleMask = _hasSampleMaskOverride ? &sampleMaskStorage : NULL,
             .alphaToCoverageEnable = d.isAlphaToCoverageEnabled ? VK_TRUE : VK_FALSE,
             .alphaToOneEnable = d.isAlphaToOneEnabled ? VK_TRUE : VK_FALSE,
         };
@@ -1436,15 +1568,18 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
             .depthCompareOp = VK_COMPARE_OP_ALWAYS,
         };
+        const BOOL applyLogicOp = (_logicOpEnabled && !_logicOpFloatSkip && RDNA4R.logicOp) ? YES : NO;
         VkPipelineColorBlendStateCreateInfo cb = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
             .flags = (_fetch && RDNA4R.orderedColorAccess)
                 ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0u,
+            .logicOpEnable = applyLogicOp ? VK_TRUE : VK_FALSE,
+            .logicOp = gm_metal_logic_op_to_vk(_logicOp),
             .attachmentCount = nColors,
             .pAttachments = nColors ? blends : NULL,
         };
 
-        VkDynamicState kDynStates[26];
+        VkDynamicState kDynStates[32];
         uint32_t nDyn = 0u;
         kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT : VK_DYNAMIC_STATE_VIEWPORT;
         kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT : VK_DYNAMIC_STATE_SCISSOR;
@@ -1465,6 +1600,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_STENCIL_OP;
         if (RDNA4R.cmdSetPolygonMode)      kDynStates[nDyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
         if (RDNA4R.cmdSetDepthClampEnable) kDynStates[nDyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+        if (RDNA4R.cmdSetProvokingVertexMode && RDNA4R.eds3ProvokingVertexMode)
+            kDynStates[nDyn++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         if (sampleLoc)                     kDynStates[nDyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
 
         VkPipelineDynamicStateCreateInfo dyn = {
@@ -1525,7 +1662,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     }
 
 rpso_insert_cache:
-    if (cacheEligible && !baHit && !_isTess && !_icb && !hasVftMeta && !hasRenderRT) {
+    if (cacheEligible && !baHit &&
+        gm_render_pso_cache_admit(&RDNA4R.pipeMgr, _isRenderFallback, _isTess, _icb, hasVftMeta, hasRenderRT)) {
         void *evicted = gm_render_pso_cache_insert(&RDNA4R.pipeMgr, &key, (__bridge_retained void *)self);
         if (evicted) CFRelease(evicted);
     }
@@ -1635,6 +1773,38 @@ rpso_insert_cache:
             vk->destroy_render_pass(RDNA4R.dev, _rp, NULL);
         }
     }
+    [_v5Variants removeAllObjects];
+    _v5Variants = nil;
+}
+
+- (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts {
+    return &_v5Facts;
+}
+
+- (RDNA4RenderPipelineState *)rdna4V5VariantForJson:(NSData *)variantJson {
+    if (!variantJson.length || !_specDesc || !_dev) return self;
+    NSString *key = [[NSString alloc] initWithData:variantJson encoding:NSUTF8StringEncoding];
+    if (!key.length) return self;
+    [_lock lock];
+    if (!_v5Variants) _v5Variants = [NSMutableDictionary dictionary];
+    RDNA4RenderPipelineState *hit = _v5Variants[key];
+    if (!hit) {
+        NSError *ve = nil;
+        hit = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                    descriptor:_specDesc
+                                                       options:0u
+                                                    noFallback:NO
+                                                   variantJson:variantJson
+                                                         error:&ve];
+        if (hit) {
+            _v5Variants[key] = hit;
+        } else if (ve) {
+            RDNA4LOG_WARN("v5 render variant compilation skipped (%s): %s",
+                          key.UTF8String ?: "", ve.localizedDescription.UTF8String ?: "refused");
+        }
+    }
+    [_lock unlock];
+    return hit ?: self;
 }
 
 - (id)device { return _dev; }
@@ -1665,7 +1835,7 @@ rpso_insert_cache:
                 _dynPipeVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                         descriptor:_specDesc
                                                                            options:RDNA4_PSO_OPT_NO_SHADER_OBJ
-                                                                        noFallback:NO error:NULL];
+                                                                        noFallback:NO variantJson:_v5VariantJson error:NULL];
             }
             VkPipeline dp = _dynPipeVariant ? [_dynPipeVariant vkPipeline] : VK_NULL_HANDLE;
             [_lock unlock];
@@ -1676,7 +1846,7 @@ rpso_insert_cache:
             _slVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                descriptor:_specDesc
                                                                   options:(RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_NO_SHADER_OBJ)
-                                                               noFallback:NO error:NULL];
+                                                               noFallback:NO variantJson:_v5VariantJson error:NULL];
         }
         VkPipeline slPipe = _slVariant ? [_slVariant vkPipeline] : VK_NULL_HANDLE;
         [_lock unlock];
@@ -1693,7 +1863,7 @@ rpso_insert_cache:
             _legacyRpVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                      descriptor:_specDesc
                                                                         options:RDNA4_PSO_OPT_LEGACY_RP
-                                                                     noFallback:NO error:NULL];
+                                                                     noFallback:NO variantJson:_v5VariantJson error:NULL];
         }
         VkPipeline lp = _legacyRpVariant ? [_legacyRpVariant vkPipeline] : VK_NULL_HANDLE;
         [_lock unlock];
@@ -1704,7 +1874,7 @@ rpso_insert_cache:
         _legacyRpSlVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                    descriptor:_specDesc
                                                                       options:(RDNA4_PSO_OPT_LEGACY_RP | RDNA4_PSO_OPT_SAMPLE_LOC)
-                                                                   noFallback:NO error:NULL];
+                                                                   noFallback:NO variantJson:_v5VariantJson error:NULL];
     }
     VkPipeline lslPipe = _legacyRpSlVariant ? [_legacyRpSlVariant vkPipeline] : VK_NULL_HANDLE;
     [_lock unlock];
@@ -1751,7 +1921,7 @@ rpso_insert_cache:
 - (BOOL)rdna4HasFragment { return _hasFrag; }
 - (BOOL)rdna4HasDS { return _dsVk != VK_FORMAT_UNDEFINED; }
 - (BOOL)rdna4HasDepth { return (_dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; }
-- (BOOL)rdna4IsRenderFallback { return NO; }
+- (BOOL)rdna4IsRenderFallback { return _isRenderFallback; }
 - (BOOL)rdna4IsMeshPipeline { return NO; }
 - (BOOL)rdna4IsTessellation { return _isTess; }
 - (const rdna4_tess_cfg_t *)tessCfg { return &_tessCfg; }

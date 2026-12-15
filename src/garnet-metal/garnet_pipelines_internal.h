@@ -167,13 +167,32 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     rdna4rtr_reflection_t _rtV;
     rdna4rtr_reflection_t _rtF;
     uint64_t _iftOwnerToken;
-    uint32_t _dispDrawBits;
+    BOOL _isRenderFallback;
     RDNA4RenderPipelineState *_slVariant;
+    BOOL _logicOpEnabled;
+    BOOL _logicOpFloatSkip;
+    uint8_t _logicOp;
+    BOOL _depthStencilWriteDisabled;
+    BOOL _hasSampleMaskOverride;
+    uint32_t _sampleMaskVal;
+    BOOL _twoSideEnabled;
+    BOOL _pointCoordLowerLeft;
+    BOOL _pointSizeOutputVS;
+    BOOL _openGLModeEnabled;
+    BOOL _needsCustomBorderColorSamplers;
+    rdna4x_v5_runtime_facts_t _v5Facts;
+    uint32_t _psoColorMask;
+    MTLPixelFormat _psoColorFmts[8];
+    NSData *_v5VariantJson;
+    NSMutableDictionary<NSString *, RDNA4RenderPipelineState *> *_v5Variants;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                        options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                       options:(NSUInteger)options noFallback:(BOOL)nofb
+                   variantJson:(NSData *)variantJson error:(NSError **)err;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
@@ -228,6 +247,8 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (BOOL)rdna4HasDynamicVertexStride GM_OBJC_DIRECT;
 - (BOOL)rdna4UsesViewportWithCount GM_OBJC_DIRECT;
 - (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc GM_OBJC_DIRECT;
+- (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts;
+- (RDNA4RenderPipelineState *)rdna4V5VariantForJson:(NSData *)variantJson;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -310,9 +331,40 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     const gm_pm4_shader_entry_t *_pm4Shader;
     uint8_t _pm4Key[GM_PM4_SHA256_BYTES];
     BOOL _pm4KeyValid;
+    id _ptgFn;
+    RDNA4LinkCtx *_ptgLk;
+    _Atomic uint8_t _ptgState; /* 0=untried, 1=ready, 2=refused/failed */
+    BOOL _ptgGridTiles;
+    BOOL _ptgPushDesc;
+    BOOL _ptgUseDescBuf;
+    BOOL _ptgIndirectStorageImages;
+    BOOL _ptgHasSpvSha;
+    uint64_t _ptgStorageSlots[2];
+    uint64_t _ptgLayoutHash;
+    uint8_t _ptgSpvSha[32];
+    uint32_t _ptgConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    VkSampler _ptgConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    rdna4x_v4_bind_plan_t _ptgV4Plan;
+    NSData *_ptgSpv;
+    char _ptgEp[128];
+    VkShaderModule _ptgSm;
+    VkShaderModule _ptgStorageAlphaModule;
+    VkPipelineLayout _ptgPl;
+    VkDescriptorSetLayout _ptgDsl;
+    NSMutableDictionary *_ptgVariants;
+    NSMutableArray<NSValue *> *_ptgOwnedVariants;
+    rdna4x_v5_runtime_facts_t _v5Facts;
+    id _compDesc;
+    BOOL _isTile;
+    uint32_t _tileColorMask;
+    MTLPixelFormat _tileColorFmts[8];
+    uint32_t _tileSampleCount;
+    NSMutableDictionary<NSString *, id> *_v5Variants;
     _Atomic uint64_t _uid;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)d
+                       options:(NSUInteger)options error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev tileDescriptor:(id)d
                        options:(NSUInteger)options error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err;
@@ -370,8 +422,19 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount GM_OBJC_DIRECT;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha GM_OBJC_DIRECT;
+- (BOOL)rdna4V4PreparePartialPlan:(const rdna4x_v4_bind_plan_t **)planOut
+                           layout:(VkPipelineLayout *)layoutOut
+                              dsl:(VkDescriptorSetLayout *)dslOut
+                         pushDesc:(BOOL *)pushDescOut
+                  indirectStorage:(BOOL *)indirectStorageOut
+                     storageSlots:(const uint64_t **)storageSlotsOut
+                 constexprIndices:(const uint32_t **)constexprIdxOut GM_OBJC_DIRECT;
+- (VkPipeline)rdna4V4PartialPipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha GM_OBJC_DIRECT;
 - (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo GM_OBJC_DIRECT;
 - (const RDNA4ArgumentTables *)argumentTables;
+- (BOOL)rdna4IsTilePipeline;
+- (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts;
+- (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson;
 @end
 
 @interface RDNA4ComputePipelineState (RDNA4ComputeICBInternal)
@@ -385,9 +448,13 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t flags,
                                                     NSError **err, NSString **fnameOut,
                                                     NSData **metaDataOut, NSDictionary **metaOut);
+GARNET_INTERNAL_EXTERN NSDictionary *rdna4_meta_dict_for_sha(NSString *sha, NSData *metaJson);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
                                                              NSData **spvOut, NSData **metaDataOut,
                                                              NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_compute_partial(id fn, RDNA4LinkCtx *lctx,
+                                                                NSData **spvOut, NSData **metaDataOut,
+                                                                NSDictionary **metaOut, NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *spvBytes, size_t spvLen,
@@ -594,6 +661,7 @@ static inline uint32_t gm_fill_render_pass_deps(BOOL hasDS, BOOL fetch, VkSubpas
         .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_SHADER_READ_BIT |
                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
     };

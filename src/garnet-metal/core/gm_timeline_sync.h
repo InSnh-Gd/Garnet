@@ -1,5 +1,5 @@
 /*
- * gm_timeline_sync.h - Pure C11 ABI 2.0 kernel tier client helpers for GarnetMetal:
+ * gm_timeline_sync.h - ABI 2.0 kernel tier client helpers for GarnetMetal:
  *   - 64-bit kernel timeline syncobj + IRQ async Mach notify (selectors 46..54)
  *   - Per-session 4 KiB read-only WB seqno page reader (0x80000001)
  *   - VRAM pressure watermark evaluator (RDNA4N_VRAM_PRESSURE_*)

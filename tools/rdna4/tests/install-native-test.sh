@@ -1121,6 +1121,12 @@ elif mode == "check-hdau-smc-uninstalled":
     assert (esp / "Kexts/Lilu.kext").is_dir()
     if (esp / "Kexts/VirtualSMC.kext").exists():
         assert by_name(entries, "VirtualSMC.kext"), entries
+elif mode == "pad-bootkc-garnet":
+    kib = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
+    res_dir = payload / "optional/bootkc/Garnet.kext/Contents/Resources"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    (res_dir / "esp-space-fixture.bin").write_bytes(b"\x5a" * (kib * 1024))
+    write_checksums(payload)
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1136,7 +1142,8 @@ fresh() {
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
     RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD \
     RDNA4_DEPLOY_TEST_CPU_FEATURES RDNA4_DEPLOY_TEST_CPU_LEAF7 \
-    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE
+    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE \
+    GARNET_ESP_FREE_KIB_OVERRIDE
 }
 before() { check snapshot > "$base/before"; }
 before_check() { RDNA4_TEST_SNAPSHOT_METADATA=1 check snapshot > "$base/before"; }
@@ -2559,6 +2566,50 @@ case_hdau_smc_security_and_version_gates() {
     assert_check_unchanged
 }
 
+case_esp_free_space_preflight() {
+    # 1. Tight ESP on fresh BootKC install (~2 MiB staged + 4 MiB margin > 5000 KiB available):
+    #    both --check and real install fail closed with zero ESP or system mutations.
+    fresh esp-space-preflight
+    check add-bootkc-payload valid
+    check pad-bootkc-garnet 2048
+    check seed-bootkc-foreign-only-aux
+    before_check
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 expect_failure 'Insufficient free space on ESP' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+    # Invalid override value also fails closed with zero mutations.
+    GARNET_ESP_FREE_KIB_OVERRIDE=bogus expect_failure 'Invalid GARNET_ESP_FREE_KIB_OVERRIDE' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+    # Real install (non---check) also fails closed before creating backups or touching ESP.
+    before
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 expect_failure 'Insufficient free space on ESP' \
+        deploy install --mode bootkc
+    check rollback
+
+    # 2. Sufficient ESP free space succeeds on fresh BootKC install.
+    GARNET_ESP_FREE_KIB_OVERRIDE=16384 deploy install --check --mode bootkc
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    grep -Fq 'ESP_FREE_KIB=16384 ' "$base/output"
+    GARNET_ESP_FREE_KIB_OVERRIDE=16384 deploy install --mode bootkc
+    [ -f "$base/root/ESP/EFI/OC/Kexts/Garnet.kext/Contents/Resources/esp-space-fixture.bin" ]
+
+    # 3. In-place upgrade credits existing replaced ESP kexts: net delta ~ 0 -> clamped to 4096 KiB
+    #    margin, so 5000 KiB (which failed fresh install) now passes while 4095 KiB still fails closed.
+    before
+    GARNET_ESP_FREE_KIB_OVERRIDE=4095 expect_failure 'Insufficient free space on ESP' \
+        deploy install --mode bootkc
+    check rollback
+    before_check
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --check --mode bootkc
+    grep -Fq 'ESP_FREE_KIB=5000 ' "$base/output"
+    needed_kib=$(awk '/^ESP_FREE_KIB=5000 ESP_NEEDED_KIB=/{sub(/^.*ESP_NEEDED_KIB=/, ""); print $1; exit}' "$base/output")
+    [ -n "$needed_kib" ] && [ "$needed_kib" -ge 4096 ] && [ "$needed_kib" -le 4160 ]
+    assert_check_unchanged
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --mode bootkc
+    ! grep -Fq 'Installation failed' "$base/output"
+}
+
 base=
 failures=0
 run_case() {
@@ -2631,5 +2682,6 @@ run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
 run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_and_uninstall
 run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
 run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
-printf 'DEPLOY_SUITE cases=52 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z18-esp-free-space-preflight case_esp_free_space_preflight
+printf 'DEPLOY_SUITE cases=53 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

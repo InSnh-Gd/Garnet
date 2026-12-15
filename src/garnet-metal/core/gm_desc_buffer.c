@@ -1,5 +1,5 @@
 /*
- * gm_desc_buffer.c - Pure C11 VK_EXT_descriptor_buffer ring allocator and direct
+ * gm_desc_buffer.c - VK_EXT_descriptor_buffer ring allocator and direct
  * vkGetDescriptorEXT writer with wraparound protection and automatic legacy fallback.
  *
  * SPDX-License-Identifier: MIT

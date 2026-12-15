@@ -42,7 +42,7 @@ static Input makeInput(const fixture_soc &soc, const fixture_mode &mode) {
 		                        source.link == FIXTURE_DP_HBR3 ? Link::DpHbr3 : Link::HdmiTmds,
 		                        static_cast<uint8_t>(source.bpc), static_cast<uint8_t>(source.lanes),
 		                        static_cast<uint8_t>(source.dsc_slices), static_cast<uint16_t>(source.dsc_bpp_x16),
-		                        static_cast<uint16_t>(source.cursor_width)};
+		                        static_cast<uint16_t>(source.cursor_width), 4u, 0u};
 	}
 	input.enableFams2 = input.enableSubVp = true;
 	input.soc.mallMiB = soc.mall_mib;
@@ -384,4 +384,73 @@ int main() {
 	s.pixelKHz = 533250u; s.pitchPixels = 3840u;
 	rejects(input);
 	puts("DML2.1 solved 1080p60 over RBR and rejected over-bandwidth 4K60 over RBR");
+
+	// 8-BPP linear FP16 (dml2_444_64) solves cleanly and rejects invalid srcBytesPerPixel.
+	auto fp16In = makeInput(fixture_socs[0], fixture_modes[0]);
+	fp16In.streams[0].srcBytesPerPixel = 8u;
+	Result fp16Res {};
+	assert(solve(fp16In, fp16Res));
+	assert(fp16Res.streams[0].mainHubpRegs[0].valid && fp16Res.streams[0].detSegments[0] > 0u);
+	auto badBppIn = fp16In;
+	badBppIn.streams[0].srcBytesPerPixel = 6u;
+	rejects(badBppIn);
+	badBppIn.streams[0].srcBytesPerPixel = 2u;
+	rejects(badBppIn);
+	puts("DML2.1 solved 8-BPP (dml2_444_64) linear FP16 stream and rejected invalid srcBytesPerPixel");
+
+	// GFX12 SW_64KB_2D (swizzleMode=3) solves cleanly for 4-BPP and 8-BPP and rejects unsupported swizzle modes.
+	auto tiledIn = makeInput(fixture_socs[0], fixture_modes[0]);
+	tiledIn.streams[0].swizzleMode = 3u;
+	tiledIn.streams[0].pitchPixels = (tiledIn.streams[0].hActive + 127u) & ~127u;
+	Result tiledRes {};
+	assert(solve(tiledIn, tiledRes));
+	assert(tiledRes.streams[0].mainHubpRegs[0].valid && tiledRes.streams[0].detSegments[0] > 0u);
+	assert(tiledRes.streams[0].mainHubpRegs[0].swathHeight > 0u);
+
+	auto tiledFp16In = tiledIn;
+	tiledFp16In.streams[0].srcBytesPerPixel = 8u;
+	Result tiledFp16Res {};
+	assert(solve(tiledFp16In, tiledFp16Res));
+	assert(tiledFp16Res.streams[0].mainHubpRegs[0].valid && tiledFp16Res.streams[0].detSegments[0] > 0u);
+
+	auto badSwIn = tiledIn;
+	badSwIn.streams[0].swizzleMode = 2u;
+	rejects(badSwIn);
+	badSwIn.streams[0].swizzleMode = 4u;
+	rejects(badSwIn);
+	puts("DML2.1 solved GFX12 SW_64KB_2D (4-BPP and 8-BPP) and rejected unsupported swizzle modes");
+
+	// GFX12 Inline DCC (dcn_mrq_present=0 + mcache programming) solves cleanly on 1-pipe and 2-pipe ODM,
+	// populates valid mcache IDs & split location, and fails closed when dccEnable is paired with linear.
+	auto dcc1In = tiledIn;
+	dcc1In.streams[0].dccEnable = true;
+	Result dcc1Res {};
+	assert(solve(dcc1In, dcc1Res));
+	assert(dcc1Res.streams[0].mainHubpRegs[0].valid && dcc1Res.streams[0].detSegments[0] > 0u);
+	assert(dcc1Res.streams[0].mcache[0].valid);
+	assert(dcc1Res.streams[0].mcache[0].mcacheIdFirst < 16u);
+	assert(dcc1Res.streams[0].mcache[0].mcacheIdSecond < 16u);
+
+	auto dccFp16In = dcc1In;
+	dccFp16In.streams[0].srcBytesPerPixel = 8u;
+	Result dccFp16Res {};
+	assert(solve(dccFp16In, dccFp16Res));
+	assert(dccFp16Res.streams[0].mcache[0].valid);
+
+	// 2-pipe ODM (4K@144Hz / fixture_modes[1]) with Inline DCC populates mcache for both pipes.
+	auto dccOdmIn = makeInput(fixture_socs[0], fixture_modes[1]);
+	dccOdmIn.streams[0].swizzleMode = 3u;
+	dccOdmIn.streams[0].dccEnable = true;
+	dccOdmIn.streams[0].pitchPixels = (dccOdmIn.streams[0].hActive + 127u) & ~127u;
+	Result dccOdmRes {};
+	assert(solve(dccOdmIn, dccOdmRes));
+	assert(dccOdmRes.streams[0].dppCount >= 2u);
+	assert(dccOdmRes.streams[0].mcache[0].valid && dccOdmRes.streams[0].mcache[1].valid);
+
+	// Linear + DCC MUST fail closed.
+	auto badDccLin = makeInput(fixture_socs[0], fixture_modes[0]);
+	badDccLin.streams[0].swizzleMode = 0u;
+	badDccLin.streams[0].dccEnable = true;
+	rejects(badDccLin);
+	puts("DML2.1 solved GFX12 Inline DCC + mcache (1-pipe 4/8-BPP and 2-pipe ODM) and rejected linear+DCC");
 }

@@ -78,6 +78,7 @@ public:
 	IOMemoryDescriptor *copyControlMemory();
 
 private:
+	bool probeAndBindIommu();
 	bool initBar(IOService *provider);
 	bool initBuffers();
 	bool initController();
@@ -105,7 +106,7 @@ private:
 	                                  IOService *newService, IONotifier *notifier);
 	static void fbReplayTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	uint32_t endpointHint() const;
-	IOService *copyAudioFramebuffer() const;
+	IOService *copyAudioFramebuffer(uint32_t endpointHint) const;
 	bool applyDisplayAudioRate(uint32_t rateHz, uint32_t channels, uint32_t endpoint);
 	void fillInfoLocked(struct garnet_hda_info *info) const;
 	void fillStatusLocked(struct garnet_hda_status *status);
@@ -118,6 +119,7 @@ private:
 	IOService *fPendingDriver { nullptr };
 	IONotifier *fDriverNotifier { nullptr };
 	IONotifier *fFbNotifier { nullptr };
+	IONotifier *fNubNotifier { nullptr };
 	IOMemoryMap *fBarMap { nullptr };
 	volatile uint8_t *fMmio { nullptr };
 	uint32_t fMmioLength { 0u };
@@ -144,6 +146,7 @@ private:
 	class IODMACommand *fCmdDma { nullptr };
 	class IODMACommand *fPcmDma { nullptr };
 	class IODMACommand *fBdlDma { nullptr };
+	class IOMapper *fDevMapper { nullptr };
 	uint64_t fCmdPhys { 0u };
 	uint64_t fPcmPhys { 0u };
 	uint64_t fBdlPhys { 0u };
@@ -182,6 +185,9 @@ private:
 	bool fBindStarted { false };
 	bool fDormant { false };
 	bool fInterestedRegistered { false };
+	bool fIommuActive { false };
+	bool fIommuDomainBound { false };
+	char fIommuMapperName[64] { "none" };
 
 	volatile uint32_t fReady { 0u };
 	volatile uint32_t fStopping { 0u };

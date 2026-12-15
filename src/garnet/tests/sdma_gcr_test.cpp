@@ -65,6 +65,16 @@ void test_gcr_packet_and_guards(Suite &s) {
             "tiled copy adds 5 dwords for GCR");
     s.check(rdna4_sdma_linear_copy_dwords(1) == rdna4_sdma_linear_copy_dwords(0) + RDNA4_SDMA_GCR_REQ_DWORDS,
             "linear copy adds 5 dwords for GCR");
+
+    // Batch headroom accounting for COPY_LINEAR * maxOps + GCR_REQ + FENCE
+    static const uint32_t kRingDws[] = {64u, 128u, 256u, 1024u};
+    for (uint32_t ringDw : kRingDws) {
+        const uint32_t maxOps = rdna4_sdma_linear_batch_max_ops(ringDw);
+        const uint32_t usedDw = maxOps * RDNA4_SDMA_LINEAR_COPY_DWORDS +
+                                RDNA4_SDMA_GCR_REQ_DWORDS + RDNA4_SDMA_FENCE_DWORDS;
+        s.check(maxOps >= 1u && usedDw <= (ringDw >= 128u ? ringDw / 2u : ringDw),
+                "linear batch max ops respects half-ring headroom with GCR_REQ");
+    }
 }
 
 }  // namespace

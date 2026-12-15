@@ -6,11 +6,14 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 
 | Document | Purpose |
 | --- | --- |
-| [README.md](../README.md) | Stack overview, supported hardware, installation, prerequisites, and credits |
+| [README.md](../README.md) | Stack overview, supported GPUs, known limits, quick install, and credits |
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
+| [INSTALL.md](INSTALL.md) | Step-by-step installation, BootKC vs AuxKC comparison, iGPU notes, troubleshooting, recovery, and `garnetctl` reference |
+| [INSTALL.zh-CN.md](INSTALL.zh-CN.md) | Simplified Chinese installation, recovery, and troubleshooting guide |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Stack architecture diagram, 16-module ownership table, ABI contracts, boot-args, env vars, and hot-path routing |
 | [INVARIANTS.md](INVARIANTS.md) | Subsystem engineering invariants, lock rank hierarchy, historical failure modes, and regression tests |
 | [GLOSSARY.md](../GLOSSARY.md) | Canonical names (`Garnet`, `RDNA4`, `Navi 44`, `Navi 48`), deployment modes, and stack terms |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Reading order, design philosophy, comment/commit rules, dependency policy, and verification gates |
 | [BUILDING.md](../BUILDING.md) | Prerequisites, Full SIP BootKC and AuxKC builds, companion targets, firmware, and `build-all.sh` |
 | [CHANGES.md](../CHANGES.md) | Release changelog and project version history |
 | [ACKNOWLEDGMENTS.md](../ACKNOWLEDGMENTS.md) | Third-party licenses and upstream project attributions |
@@ -19,7 +22,8 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 
 | Document | Purpose |
 | --- | --- |
-| [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Architecture decision record deferring direct native VCN 5.0 decode in favor of Vulkan Video |
+| [docs/decisions/README.md](decisions/README.md) | Functional-domain architecture decisions (`compute-and-compiler`, `display-and-scanout`, `metal-and-surfaces`, `video-and-media`) and superseded fallback retirement ledger (`legacy-retirement`) |
+| [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Historical ADR retiring userspace direct native VCN 5.0 decode in favor of Vulkan Video |
 | [full-bar-aperture.md](rdna4/full-bar-aperture.md) | Pre-PCI Full-BAR compatibility (`GarnetPCIBarCompat.kext`), 8/16/32 GiB VRAM apertures, and SKU notes |
 | [memory-reports.md](rdna4/memory-reports.md) | Native VRAM/GART reporting, large-memory budgets, `GARNET_SHARED_VRAM=auto`, and `Garnet,MemoryCaps` |
 | [large-buffer-backing.md](rdna4/large-buffer-backing.md) | Multi-gigabyte buffers, composite backing, and 64-bit BDA addressing |
@@ -50,7 +54,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [src/garnet-afmf/README.md](../src/garnet-afmf/README.md) | Opt-in Vulkan 1.4 optical-flow frame-generation layer (`VK_LAYER_GARNET_afmf`) |
 | [src/garnet-tet-cages/README.md](../src/garnet-tet-cages/README.md) | Tetrahedral cage ray-tracing test fixture and geometry helpers |
 | [src/garnet/tests/dml21-oracle/README.md](../src/garnet/tests/dml21-oracle/README.md) | Offline DML 2.1 display-mode solver oracle tests |
-| [sdk/README.md](../sdk/README.md) | Public C11 ABI (`v1`) and `.garnetfx` bundle contract for external FX plugins |
+| [sdk/README.md](../sdk/README.md) | Public C ABI (`v1`) and `.garnetfx` bundle contract for external FX plugins |
 | [examples/README.md](../examples/README.md) | Sample Metal 4, mesh, neural texture, ray-tracing, and FX plugin template projects |
 | [third-party/fidelityfx-fsr3/README.md](../third-party/fidelityfx-fsr3/README.md) | Pinned FidelityFX FSR 3.1.6 shader and host-library build instructions |
 | [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin, `metal2vulkan`, Khronos `Vulkan-Loader`, and `GLFW` revisions |
