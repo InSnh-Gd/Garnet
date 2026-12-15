@@ -1017,6 +1017,9 @@ GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id 
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_att_view_slot(RDNA4Texture *tex, VkImageView attView);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_att_view_slot_ex(RDNA4Texture *tex, VkImageView attView,
+                                                                  NSUInteger level, NSUInteger slice,
+                                                                  NSUInteger layerCount);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_release(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token);

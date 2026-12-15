@@ -613,6 +613,22 @@ constexpr bool should_pageon_for_seed(bool allowPageon,
     return true;
 }
 
+// Decide whether DisplayPipe prepare_scanout_bo_for_res must run SDMA pageon.
+// When the live IOSurface unlock seed cannot be queried, only page on if VRAM
+// has never been validated; otherwise apply the same monotonic / publish-inflight
+// guard used by IMPORT and SYNC_SEED.
+constexpr bool should_scanout_prepare_pageon(bool vramValid,
+                                             bool gpuDirty,
+                                             uint32_t publishDirtyInflight,
+                                             bool seedKnown,
+                                             uint32_t liveSeed,
+                                             uint32_t lastSyncedSeed) {
+    if (!vramValid) return true;
+    if (!seedKnown) return false;
+    return should_pageon_for_seed(true, vramValid, gpuDirty, publishDirtyInflight,
+                                  liveSeed, lastSyncedSeed);
+}
+
 // ---- Bounded same-task retired VRAM recycle pool (eliminates per-frame zeroing) ----
 constexpr uint32_t kVramRecyclePoolCap       = 16u;
 constexpr uint64_t kVramRecyclePoolMaxBytes  = 128ull << 20;
