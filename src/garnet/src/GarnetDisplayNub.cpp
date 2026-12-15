@@ -724,6 +724,7 @@ void GarnetDisplayNub::syncHardwareVbl(bool want) {
 	if (!want || stopping || !online || otg >= DCN41_NUM_PIPES) {
 		IOLockLock(fVblLock);
 		fHwVblArmed = false;
+		fLastHwVblNs = 0ull;
 		updateVblArmedLocked();
 		IOLockUnlock(fVblLock);
 		if (otg < DCN41_NUM_PIPES) {
@@ -1541,6 +1542,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 		teardownSecondaryVrr("modeset", /*touchHw=*/true);
 		teardownSecondaryAudio("modeset", /*touchHw=*/true);
+		syncHardwareVbl(false);
+		vblDispatchDrain();
 
 		uint8_t newLinkBpc = 8u;
 		bool newHdrActive = false;
@@ -1553,6 +1556,17 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		IOFree(edidCopy, kEdidBufBytes);
 		owner->release();
 		if (!ok) {
+			uint32_t rearmOtg = DCN41_NUM_PIPES;
+			uint32_t rearmPeriodUs = 16667u;
+			const bool onlineNow = (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) != 0u) &&
+			                       (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+			if (rdna4vbl::rearm_otg_after_modeset(
+			        /*modesetOk=*/false, /*didUpdate=*/false, DCN41_NUM_PIPES, 0u,
+			        onlineNow, __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE),
+			        __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE),
+			        &rearmOtg, &rearmPeriodUs)) {
+				updateVblOnlineState(true, rearmOtg, rearmPeriodUs);
+			}
 			syncSecondaryAudio();
 			syncSecondaryVrr();
 			return kIOReturnUnsupported;
@@ -1610,9 +1624,14 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		}
 		IOLockUnlock(gNubLock);
 		if (didUpdate) {
-			if (updatedOtg < DCN41_NUM_PIPES) {
-				rdna4dcn::vblInvalidateOtg(updatedOtg);
-				updateVblOnlineState(true, updatedOtg, updatedPeriodUs);
+			uint32_t rearmOtg = DCN41_NUM_PIPES;
+			uint32_t rearmPeriodUs = 16667u;
+			if (rdna4vbl::rearm_otg_after_modeset(
+			        /*modesetOk=*/true, /*didUpdate=*/true, updatedOtg, updatedPeriodUs,
+			        /*onlineNow=*/true, updatedOtg, updatedPeriodUs,
+			        &rearmOtg, &rearmPeriodUs)) {
+				rdna4dcn::vblInvalidateOtg(rearmOtg);
+				updateVblOnlineState(true, rearmOtg, rearmPeriodUs);
 			}
 			(void)rdna4disp_refresh_pipes();
 			if (dispIdx < rdna4ddc::kMaxHeads) {

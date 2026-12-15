@@ -83,8 +83,8 @@ struct DcnState {
 	uint64_t entriesAtEnable { 0 };
 	bool primaryVblEnabled { false };
 	uint8_t primaryVblOtg { 0 };
-	uint32_t secondaryVblMask { 0 };
-	bool irqAckRecoveryNeeded { false };
+	volatile uint32_t secondaryVblMask { 0 };
+	volatile uint32_t irqAckRecoveryMask { 0 };
 	rdna4vbl::RateStormGuard primaryVblStorm {};
 	rdna4vbl::RateStormGuard secondaryVblStorm[DCN41_NUM_PIPES] {};
 	bool primaryHpdEnabled { false };
@@ -232,24 +232,47 @@ static void contract_checks() {
 	expect(gDcn.dceVupdate[0] == 0u && gDcn.dceVstartup[1] == 0u &&
 	       gDcn.dceUnclassified == 0u,
 	       "a refused lease does not increment per-source or unclassified ACK counters");
-	expect(gDcn.irqAckRecoveryNeeded,
-	       "a refused lease arms the watchdog ACK-recovery flag");
+	expect(gDcn.irqAckRecoveryMask == rdna4vbl::otg_bit(0u),
+	       "a refused VUPDATE_NO_LOCK lease arms only that OTG's ACK-recovery bit");
 
 	// Primary VBL on VUPDATE_NO_LOCK dispatches AFTER releasing rdna4_display_txn.
 	reset_world();
 	gDcn.armed = true;
 	gDcn.primaryVblEnabled = true;
 	gDcn.primaryVblOtg = 0u;
-	gDcn.irqAckRecoveryNeeded = true;
+	gDcn.irqAckRecoveryMask = rdna4vbl::otg_bit(0u);
 	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 0u };
 	gFakeNowNs = 1000000000ULL;
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "VUPDATE_NO_LOCK entry is consumed");
 	expect(gAckCalls == 1u && gPrimaryVblCalls == 1u && gPrimaryVblLastOtg == 0u,
 	       "primary VBL VUPDATE_NO_LOCK ACKs under lease and notifies FB outside lease");
-	expect(!gDcn.irqAckRecoveryNeeded,
-	       "successful VUPDATE_NO_LOCK ACK clears the ACK-recovery flag");
+	expect(gDcn.irqAckRecoveryMask == 0u,
+	       "successful VUPDATE_NO_LOCK ACK clears only its OTG ACK-recovery bit");
 	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive,
 	       "primary VBL path releases the display lease cleanly");
+
+	// Multi-OTG isolation: OTG0 (primary) ACK MUST NOT clear a pending OTG2 (secondary) recovery bit.
+	reset_world();
+	gDcn.armed = true;
+	gDcn.primaryVblEnabled = true;
+	gDcn.primaryVblOtg = 0u;
+	gDcn.secondaryVblMask = rdna4vbl::otg_bit(2u);
+	gTxnAllowed = false;
+	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 2u };
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, 89u, 0u), "refused OTG2 VUPDATE_NO_LOCK consumed");
+	expect(gDcn.irqAckRecoveryMask == rdna4vbl::otg_bit(2u) && !gDcn.hpdAckRecoveryNeeded,
+	       "OTG2 lease refusal marks only OTG2 bit and does not pollute HPD recovery");
+	gTxnAllowed = true;
+	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 0u };
+	gFakeNowNs = 1500000000ULL;
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "subsequent OTG0 VUPDATE_NO_LOCK consumed");
+	expect(gPrimaryVblCalls == 1u && gDcn.irqAckRecoveryMask == rdna4vbl::otg_bit(2u),
+	       "healthy OTG0 ACK preserves OTG2 pending ACK recovery bit");
+	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 2u };
+	gFakeNowNs = 1506250000ULL;
+	expect(ihEntry(DCN41_IH_CLIENT_DCE, 89u, 0u), "subsequent OTG2 VUPDATE_NO_LOCK consumed");
+	expect(gSecondaryVblCalls == 1u && gSecondaryVblLastOtg == 2u && gDcn.irqAckRecoveryMask == 0u,
+	       "OTG2 ACK dispatches secondary VBL and clears OTG2 recovery bit");
 
 	// Primary VBL rate-based storm guard (> 1000/s) disables inside lease and skips notify.
 	reset_world();

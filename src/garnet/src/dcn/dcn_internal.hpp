@@ -85,7 +85,8 @@ struct DcnState {
     // Primary framebuffer hardware VUPDATE_NO_LOCK IRQ state.
     bool primaryVblEnabled { false };
     uint8_t primaryVblOtg { 0u };
-    bool irqAckRecoveryNeeded { false };
+    // Per-OTG bitmask (bits 0..3) of pipes needing deferred VUPDATE_NO_LOCK ACK recovery.
+    volatile uint32_t irqAckRecoveryMask { 0u };
     rdna4vbl::RateStormGuard primaryVblStorm {};
 
     // Secondary display nub hardware VUPDATE_NO_LOCK IRQ state (bitmask by OTG 0..3).
