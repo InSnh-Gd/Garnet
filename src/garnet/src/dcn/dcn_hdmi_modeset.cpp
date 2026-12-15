@@ -778,11 +778,11 @@ bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut) {
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(drv) != 0u) {
         return false;
     }
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-    if (!txn.ok) {
-        return false;
-    }
-    return hdmi_scdc_read_bytes(nullptr, lineIdx, 0x01u, sinkVerOut, 1u);
+    // Enforce strict gDcnI2cLock -> display-lease order: pass a local HdmiLeaseHolder
+    // so hdmi_scdc_read_bytes acquires ScopedI2cBusLock before taking kLeaseLocalDisplay.
+    HdmiLeaseHolder lease;
+    HdmiAuditTag audit { "hdmi-scdc-probe", drv, &lease };
+    return hdmi_scdc_read_bytes(&audit, lineIdx, 0x01u, sinkVerOut, 1u);
 }
 
 } // namespace rdna4dcn
