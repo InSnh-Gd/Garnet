@@ -2823,10 +2823,74 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			                               : rdna4hdmi::HdmiColorimetry::Bt709;
 			avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
 
-			const rdna4hdmi::HdmiSwitchResult sw = switchHdmiRefreshRate(
+			bool effectiveHdrMut = effectiveHdr;
+			bool targetFrlMut = targetFrl;
+			rdna4hdmi::HdmiSwitchResult sw = switchHdmiRefreshRate(
 			    owner, hRoute, target, hdmiPlan, sl.hdmiPrior, avi,
-			    effectiveHdr ? &hdrMeta : nullptr, /*coldStart=*/false);
-			if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
+			    effectiveHdrMut ? &hdrMeta : nullptr, /*coldStart=*/false);
+			if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok &&
+			    hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
+			    !hdmiPlan.useDsc) {
+				// Graceful fallback when uncompressed HDMI 2.1 FRL fails:
+				//   Pass 0: compressed FRL + DSC 1.2a at a lower FRL rate (if sink supports DSC and
+				//           the failure was not a pre-PHY SCDC I2C bus failure).
+				//   Pass 1: 8-bpc HDMI 2.0 TMDS for SDR requests (!wantHdr10).
+				const bool allowFrlNow = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+				const bool tryDscPass = (sw.frlTrainStatus != rdna4hdmi::FrlTrainStatus::ScdcIoError);
+				for (uint32_t fbPass = 0u; fbPass < 2u && sw.status != rdna4hdmi::HdmiSwitchStatus::Ok; ++fbPass) {
+					if (fbPass == 0u && !tryDscPass) continue;
+					const bool wantDsc = (fbPass == 0u);
+					rdna4hdmi::HdmiModePlan fbPlan = rdna4hdmi::plan_hdmi_frl_fallback_mode(
+					    target, sl.mode.caps, sl.scdc, hdmiPlan, wantHdr10, allowFrlNow, wantDsc);
+					if (fbPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
+					    !rdna4fbprimary::depth_supported_on_link(depth, fbPlan.bpc)) {
+						continue;
+					}
+					if (wantDsc && !fbPlan.useDsc) continue;
+					const bool fbFrl = (fbPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+					const bool fbHdr = wantHdr10 && fbPlan.bpc >= 10u;
+					ScopedJointPlan fbJointPlan;
+					if (!fbJointPlan.ptr ||
+					    !solve_runtime_switch_joint_dml(owner, displayIndex, sl, target,
+					                                    fbPlan.bpc, 0u, 0u, fbFrl, depth, fbJointPlan.ptr)) {
+						continue;
+					}
+					const rdna4mhdml::SolvedHead *fbSolved =
+					    rdna4mhdml::find_solved_head(*fbJointPlan.ptr, targetDisplayId);
+					if (!fbSolved || fbSolved->detSegments[0] == 0u) continue;
+					const uint32_t fbNeedDet = rdna4mhdml::secondary_det_total(*fbJointPlan.ptr, 1u);
+					if (fbNeedDet > 0u && !garnet_primary_fb_prepare_for_secondary(owner, fbNeedDet)) {
+						continue;
+					}
+					rdna4modeset::ModeGeometry fbSyncGeom {};
+					fbSyncGeom.enableResize = false;
+					fbSyncGeom.globalSync = &fbSolved->globalSync;
+					fbPlan.geom = &fbSyncGeom;
+					fbPlan.detachedPlane = true;
+					rdna4hdmi::AviInfoParams fbAvi = avi;
+					fbAvi.colorimetry = fbHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
+					                          : rdna4hdmi::HdmiColorimetry::Bt709;
+					RDNA4LOG("multi-display: HDMI index=%u FRL %s failed (status=%u frlTrain=%u); trying fallback %ubpc %s%s",
+					         displayIndex, rdna4hdmi::frl_rate_name(hdmiPlan.frlRate),
+					         static_cast<unsigned>(sw.status), static_cast<unsigned>(sw.frlTrainStatus),
+					         static_cast<unsigned>(fbPlan.bpc),
+					         fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate) : "TMDS",
+					         fbPlan.useDsc ? "+DSC" : "");
+					const rdna4hdmi::HdmiSwitchResult fbSw = switchHdmiRefreshRate(
+					    owner, hRoute, target, fbPlan, sl.hdmiPrior, fbAvi,
+					    fbHdr ? &hdrMeta : nullptr, /*coldStart=*/false);
+					if (fbSw.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
+						sw = fbSw;
+						hdmiPlan = fbPlan;
+						hdmiPlan.geom = nullptr;
+						effectiveHdrMut = fbHdr;
+						targetFrlMut = fbFrl;
+						*targetPlan.ptr = *fbJointPlan.ptr;
+						solvedTarget = rdna4mhdml::find_solved_head(*targetPlan.ptr, targetDisplayId);
+					}
+				}
+			}
+			if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok || !solvedTarget) {
 				RDNA4LOG("multi-display: HDMI index=%u switchHdmiRefreshRate failed (status=%u)",
 				         displayIndex, static_cast<unsigned>(sw.status));
 				restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
@@ -2837,7 +2901,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			const uint32_t targetDet = solvedTarget->detSegments[0];
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
 			    solvedTarget, targetPlan.ptr->dchubRefClkKhz, depth,
-			    /*isDp=*/false, targetFrl, hdmiPlan.bpc, 0u, 0u);
+			    /*isDp=*/false, targetFrlMut, hdmiPlan.bpc, 0u, 0u);
 			const bool planeOk = (crbSt == rdna4det::kOk) &&
 			    (bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 			                           target, targetDet, &planeInfo, &targetDml) == rdna4secplane::Status::Ok);
@@ -2866,9 +2930,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
 				return false;
 			}
-			(void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(sl.otg, effectiveHdr);
+			(void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(sl.otg, effectiveHdrMut);
 			nextLinkBpc = hdmiPlan.bpc;
-			nextHdrActive = effectiveHdr;
+			nextHdrActive = effectiveHdrMut;
 			nextPlannedDetSegs = targetDet;
 			nextHdmiPrior.transport = hdmiPlan.transport;
 			nextHdmiPrior.pixelClockKhz = hdmiPlan.pixelClockKhz;

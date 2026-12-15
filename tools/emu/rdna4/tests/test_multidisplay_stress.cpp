@@ -316,6 +316,67 @@ void test_hdmi_tmds_frl_degraded_cable_and_ced() {
     CHECK((((uint16_t)(ch1_hi & 0x7Fu) << 8) | ch1_lo) == 345u);
     CHECK((ch1_hi & 0x80u) != 0u); /* Valid bit */
 
+    /* Exercise Garnet's hardened train_hdmi_frl_link + FrlTrainDiag + FRL fallback planner */
+    {
+        struct EmuFrlSink {
+            uint32_t transientReadNacks { 2u };
+            uint8_t  cfg1 { 0u };
+            uint8_t  step { 0u };
+            uint8_t  lastLtp[4] {};
+            uint32_t ltpProgCalls { 0u };
+            uint32_t ffeCalls { 0u };
+        } sink {};
+        rdna4hdmi::HdmiHw h {};
+        h.cookie = &sink;
+        h.delayUs = [](void *, uint32_t) {};
+        h.scdcRead = [](void *c, uint32_t, uint8_t off, uint8_t *dst, uint32_t len) -> bool {
+            auto *s = static_cast<EmuFrlSink *>(c);
+            if (off == rdna4hdmi::kScdcStatusFlags0 && s->transientReadNacks > 0u) {
+                --s->transientReadNacks;
+                return false;
+            }
+            for (uint32_t i = 0u; i < len; ++i) {
+                const uint8_t a = static_cast<uint8_t>(off + i);
+                if (a == rdna4hdmi::kScdcStatusFlags0) dst[i] = rdna4hdmi::kScdcStatFltReady;
+                else if (a == rdna4hdmi::kScdcUpdateFlags0) {
+                    if (s->cfg1 == 0u) dst[i] = 0u;
+                    else dst[i] = (s->step < 2u) ? rdna4hdmi::kScdcUpdFltUpdate : rdna4hdmi::kScdcUpdFrlStart;
+                } else if (a == rdna4hdmi::kScdcStatusFlags1) {
+                    dst[i] = (s->step == 0u) ? 0x5Eu : 0x00u; // lane0=0x0E (FFE), lane1=5
+                } else if (a == rdna4hdmi::kScdcStatusFlags2) {
+                    dst[i] = (s->step == 0u) ? 0xE6u : 0x00u; // lane2=6, lane3=0x0E (FFE)
+                } else {
+                    dst[i] = 0u;
+                }
+            }
+            return true;
+        };
+        h.scdcWrite = [](void *c, uint32_t, uint8_t off, const uint8_t *src, uint32_t len) -> bool {
+            auto *s = static_cast<EmuFrlSink *>(c);
+            for (uint32_t i = 0u; i < len; ++i) {
+                const uint8_t a = static_cast<uint8_t>(off + i);
+                if (a == rdna4hdmi::kScdcConfig1) s->cfg1 = src[i];
+                else if (a == rdna4hdmi::kScdcUpdateFlags0 && (src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u && s->cfg1 != 0u) {
+                    ++s->step;
+                }
+            }
+            return true;
+        };
+        h.frlPhyOp = [](void *c, uint32_t action, uint8_t, uint8_t, const uint8_t ltp[4]) -> bool {
+            auto *s = static_cast<EmuFrlSink *>(c);
+            if (action == 4u) ++s->ffeCalls;
+            if (action == 2u && ltp) {
+                ++s->ltpProgCalls;
+                for (int i = 0; i < 4; ++i) s->lastLtp[i] = ltp[i];
+            }
+            return true;
+        };
+        const auto tr = rdna4hdmi::train_hdmi_frl_link(h, 2u, rdna4hdmi::FrlRate::R4x6, rdna4hdmi::FrlRate::R4x6);
+        CHECK(tr.status == rdna4hdmi::FrlTrainStatus::Ok && tr.trainedRate == rdna4hdmi::FrlRate::R4x6);
+        CHECK(sink.transientReadNacks == 0u && sink.ffeCalls == 1u && sink.ltpProgCalls == 1u);
+        CHECK(sink.lastLtp[1] == 5u && sink.lastLtp[2] == 6u);
+    }
+
     rdna4_emu_destroy(&dev);
 }
 

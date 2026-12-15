@@ -3,6 +3,7 @@
 
 #include "dcn_hdmi_modeset.h"
 #include "dcn_internal.hpp"
+#include "dcn41_i2c_aux_xfer.hpp"
 
 namespace rdna4dcn {
 namespace {
@@ -48,6 +49,26 @@ struct HdmiAuditTag {
     uint32_t otg { 0xFFFFFFFFu };
     uint32_t link { 0xFFFFFFFFu };
     uint32_t hpd { 0xFFFFFFFFu };
+    uint32_t lastScdcStatus { 0u };
+    uint32_t lastScdcArb { 0u };
+    uint32_t lastScdcSwStatus { 0u };
+};
+
+struct ScopedHdmiDdcModesetGuard {
+    uint8_t ddcLine { 0xFFu };
+    explicit ScopedHdmiDdcModesetGuard(uint32_t line) {
+        if (line < rdna4ddcpad::kMaxDdcLines) {
+            ddcLine = static_cast<uint8_t>(line);
+            ddc_i2c_set_modeset_active(ddcLine, true);
+        }
+    }
+    ~ScopedHdmiDdcModesetGuard() {
+        if (ddcLine < rdna4ddcpad::kMaxDdcLines) {
+            ddc_i2c_set_modeset_active(ddcLine, false);
+        }
+    }
+    ScopedHdmiDdcModesetGuard(const ScopedHdmiDdcModesetGuard &) = delete;
+    ScopedHdmiDdcModesetGuard &operator=(const ScopedHdmiDdcModesetGuard &) = delete;
 };
 
 static inline bool dcn_hw_ready() {
@@ -204,16 +225,41 @@ struct ScdcI2cBus {
     void delay_us(uint32_t microsecs) { dcn_udelay(nullptr, microsecs); }
 };
 
+void hdmi_scdc_last_err(void *opaque, uint32_t *statusOut, uint32_t *arbOut, uint32_t *swOut) {
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (statusOut) *statusOut = audit ? audit->lastScdcStatus : 0u;
+    if (arbOut) *arbOut = audit ? audit->lastScdcArb : 0u;
+    if (swOut) *swOut = audit ? audit->lastScdcSwStatus : 0u;
+}
+
 bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
+    auto *audit = static_cast<HdmiAuditTag *>(opaque);
     if (!dstBuf || byteLen == 0u || byteLen > RDNA4DR_SCDC_LEN_MAX) {
+        if (audit) {
+            audit->lastScdcStatus = RDNA4DR_BAD_ARG;
+            audit->lastScdcArb = 0u;
+            audit->lastScdcSwStatus = 0u;
+        }
         return false;
     }
-    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    // Enforce strict gDcnI2cLock -> display-lease order (matching ddc_execute_xfer).
+    if (audit && audit->lease) {
+        audit->lease->release();
+    }
+    ScopedI2cBusLock i2cLock;
     if (audit && audit->lease && !audit->lease->ensure()) {
+        audit->lastScdcStatus = RDNA4DR_BUSY;
+        audit->lastScdcArb = 0u;
+        audit->lastScdcSwStatus = 0u;
         return false;
     }
     ScdcI2cBus bus {};
     const rdna4dr::DdcResult res = rdna4dr::scdc_read_any_line(bus, lineIdx, offsetByte, byteLen);
+    if (audit) {
+        audit->lastScdcStatus = res.status;
+        audit->lastScdcArb = res.arb;
+        audit->lastScdcSwStatus = res.swStatus;
+    }
     if (res.status != RDNA4DR_OK) {
         return false;
     }
@@ -223,9 +269,12 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
     return true;
 }
 
-static bool scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg) {
-    if (rdna4dr_arb_entry(bus.rd(2u, RDNA4DR_I2C_ARBITRATION)) != 0u) {
-        return false;
+static uint32_t scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg, uint32_t *arbOut) {
+    uint32_t arb = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
+    if (arbOut) *arbOut = arb;
+    uint32_t entryRc = rdna4dr_arb_entry(arb);
+    if (entryRc != 0u) {
+        return entryRc;
     }
 
     bus.wr2(RDNA4DR_I2C_CONTROL, 0u);
@@ -241,20 +290,25 @@ static bool scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg) {
     }
     bus.wr2(setupReg, bus.rd(2u, setupReg) | RDNA4DR_SETUP_CLK_EN);
     if (bus.refused()) {
-        return false;
+        if (arbOut) *arbOut = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
+        return RDNA4DR_WRITE_REFUSED;
     }
 
     const uint32_t arbBefore = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
-    if (rdna4dr_arb_entry(arbBefore) != 0u) {
-        return false;
+    if (arbOut) *arbOut = arbBefore;
+    entryRc = rdna4dr_arb_entry(arbBefore);
+    if (entryRc != 0u) {
+        return entryRc;
     }
     bus.wr2(RDNA4DR_I2C_ARBITRATION, arbBefore | RDNA4DR_ARB_SW_USE_REQ);
-    if (!rdna4dr_arb_granted(bus.rd(2u, RDNA4DR_I2C_ARBITRATION))) {
+    arb = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
+    if (arbOut) *arbOut = arb;
+    if (!rdna4dr_arb_granted(arb)) {
         const uint32_t curArb = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
         bus.wr2(RDNA4DR_I2C_ARBITRATION, curArb | RDNA4DR_ARB_SW_DONE_USING);
-        return false;
+        return bus.refused() ? RDNA4DR_WRITE_REFUSED : RDNA4DR_NOT_GRANTED;
     }
-    return true;
+    return RDNA4DR_OK;
 }
 
 static void scdc_program_speed(ScdcI2cBus &bus, uint32_t speedReg) {
@@ -272,22 +326,43 @@ static void scdc_program_speed(ScdcI2cBus &bus, uint32_t speedReg) {
 }
 
 bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
+    auto *audit = static_cast<HdmiAuditTag *>(opaque);
     if (!srcBuf || byteLen == 0u || byteLen > 4u || !rdna4dr_eddc_line_ok(lineIdx) || !dcn_hw_ready()) {
+        if (audit) {
+            audit->lastScdcStatus = dcn_hw_ready() ? RDNA4DR_BAD_ARG : RDNA4DR_NO_DEVICE;
+            audit->lastScdcArb = 0u;
+            audit->lastScdcSwStatus = 0u;
+        }
         return false;
     }
-    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    // Enforce strict gDcnI2cLock -> display-lease order (matching ddc_execute_xfer).
+    if (audit && audit->lease) {
+        audit->lease->release();
+    }
+    ScopedI2cBusLock i2cLock;
     if (audit && audit->lease && !audit->lease->ensure()) {
+        audit->lastScdcStatus = RDNA4DR_BUSY;
+        audit->lastScdcArb = 0u;
+        audit->lastScdcSwStatus = 0u;
         return false;
     }
 
     ScdcI2cBus bus {};
     const uint32_t setupReg = RDNA4DR_I2C_DDC1_SETUP + 2u * lineIdx;
     const uint32_t speedReg = RDNA4DR_I2C_DDC1_SPEED + 2u * lineIdx;
-    if (!scdc_wake_and_arbitrate(bus, setupReg)) {
+    uint32_t arbSnap = 0u;
+    uint32_t swSnap = 0u;
+    const uint32_t arbRc = scdc_wake_and_arbitrate(bus, setupReg, &arbSnap);
+    if (arbRc != RDNA4DR_OK) {
+        if (audit) {
+            audit->lastScdcStatus = arbRc;
+            audit->lastScdcArb = arbSnap;
+            audit->lastScdcSwStatus = 0u;
+        }
         return false;
     }
 
-    bool succeeded = false;
+    uint32_t xferRc = RDNA4DR_TIMEOUT;
     do {
         const uint32_t ddcSelBits = lineIdx << RDNA4DR_CTL_DDC_SELECT_SHIFT;
         bus.wr2(setupReg, RDNA4DR_SETUP_VALUE);
@@ -308,32 +383,50 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
             bus.wr2(RDNA4DR_I2C_DATA, static_cast<uint32_t>(srcBuf[idx]) << RDNA4DR_DATA_SHIFT);
         }
         if (bus.refused()) {
+            xferRc = RDNA4DR_WRITE_REFUSED;
             break;
         }
 
         bus.wr2(RDNA4DR_I2C_CONTROL, ddcSelBits);
         bus.wr2(RDNA4DR_I2C_CONTROL, ddcSelBits | RDNA4DR_CTL_GO);
         if (bus.refused()) {
+            xferRc = RDNA4DR_WRITE_REFUSED;
             break;
         }
 
         for (uint32_t step = 0u; step < RDNA4DR_DDC_POLL_PER_TXN; ++step) {
-            const int verdict = rdna4dr_sw_status_verdict(bus.rd(2u, RDNA4DR_I2C_SW_STATUS));
+            swSnap = bus.rd(2u, RDNA4DR_I2C_SW_STATUS);
+            const int verdict = rdna4dr_sw_status_verdict(swSnap);
             if (verdict == 0) {
-                succeeded = true;
+                xferRc = RDNA4DR_OK;
                 break;
             }
             if (verdict > 0) {
+                xferRc = static_cast<uint32_t>(verdict);
                 break;
             }
             bus.delay_us(RDNA4DR_DDC_POLL_STEP_US);
         }
+        arbSnap = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
     } while (false);
 
     bus.wr2(RDNA4DR_I2C_CONTROL, RDNA4DR_CTL_SOFT_RESET | RDNA4DR_CTL_SW_STATUS_RESET);
     bus.wr2(setupReg, 0u);
     bus.wr2(RDNA4DR_I2C_ARBITRATION, bus.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_DONE_USING);
-    return succeeded && !bus.refused();
+    // Confirm DC_I2C_ARBITRATION settles to idle before releasing gDcnI2cLock so back-to-back
+    // SCDC operations never observe a transient SW_BUSY immediately after SW_DONE_USING.
+    for (uint32_t settle = 0u; settle < 50u; ++settle) {
+        const uint32_t arbAfter = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
+        if (rdna4dr_arb_entry(arbAfter) == 0u) break;
+        bus.delay_us(10u);
+    }
+    const uint32_t finalStatus = (xferRc == RDNA4DR_OK && bus.refused()) ? RDNA4DR_WRITE_REFUSED : xferRc;
+    if (audit) {
+        audit->lastScdcStatus = finalStatus;
+        audit->lastScdcArb = arbSnap;
+        audit->lastScdcSwStatus = swSnap;
+    }
+    return finalStatus == RDNA4DR_OK;
 }
 
 bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ffeLevel,
@@ -506,6 +599,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const uint32_t resolvedDpRefClkHz =
         rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, dtoMod);
 
+    ScopedHdmiDdcModesetGuard ddcModesetGuard(route.ddcLine);
     HdmiLeaseHolder lease;
     HdmiAuditTag audit {
         coldStart ? "sec-hdmi" : "hdmi-modeset",
@@ -526,6 +620,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     ops.dmubSubmit = hdmi_send_dmub;
     ops.scdcRead = hdmi_scdc_read_bytes;
     ops.scdcWrite = hdmi_scdc_write_bytes;
+    ops.scdcLastErr = hdmi_scdc_last_err;
     ops.raiseClocks = hdmi_raise_clocks;
     ops.frlPhyOp = hdmi_frl_phy_op;
     ops.dpRefClkHz = resolvedDpRefClkHz;
@@ -545,6 +640,17 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
              rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.frlTrainStatus),
              static_cast<uint32_t>(out.crbStatus),
              out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
+    if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
+        out.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
+        const auto &d = out.frlDiag;
+        RDNA4LOG("hdmi-frl-diag: OTG%u DDC%u stage=%s off=%#04x i2c=%u(%s) arb=%#010x sw=%#010x st0=%#04x upd0=%#04x ln=[%x,%x,%x,%x] iters=%u drops=%u",
+                 route.otg, route.ddcLine, rdna4hdmi::frl_train_stage_name(d.stage),
+                 static_cast<unsigned>(d.scdcOff), d.i2cStatus, rdna4dr_status_name(d.i2cStatus),
+                 d.arb, d.swStatus, static_cast<unsigned>(d.st0), static_cast<unsigned>(d.upd0),
+                 static_cast<unsigned>(d.laneReq[0]), static_cast<unsigned>(d.laneReq[1]),
+                 static_cast<unsigned>(d.laneReq[2]), static_cast<unsigned>(d.laneReq[3]),
+                 d.iterations, d.rateDrops);
+    }
     return out;
 }
 

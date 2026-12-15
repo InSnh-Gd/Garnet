@@ -133,9 +133,20 @@ struct FakeHdmiHw {
 	uint32_t fltUpdatePollsSeen { 0u };
 	bool fltReady { true };
 	bool frlStartAck { true };
+	uint8_t staleUpdateFlags0 { 0u };
+	uint32_t staleUpdateClears { 0u };
+	uint32_t failScdcReadCount { 0u };
+	uint8_t failScdcReadOff { 0xFFu }; // 0xFF = any offset
+	uint32_t failScdcWriteCount { 0u };
+	uint8_t failScdcWriteOff { 0xFFu }; // 0xFF = any offset
+	uint32_t scdcLastErrStatus { 0u };
+	uint32_t scdcLastErrArb { 0u };
+	uint32_t scdcLastErrSw { 0u };
 	uint8_t lastPhyAction { 0u };
 	uint8_t lastPhyRate { 0u };
 	uint8_t lastPhyFfe { 0u };
+	std::array<uint8_t, 4> lastPhyLtp { 0u, 0u, 0u, 0u };
+	std::vector<std::array<uint8_t, 4>> phyLtpHistory;
 	std::vector<uint8_t> phyActions;
 	uint32_t writeCount { 0u };
 	uint32_t vpg4Index { 0u };
@@ -531,19 +542,26 @@ struct FakeHdmiHw {
 
 	static bool scdc_rd(void *c, uint32_t, uint8_t regOff, uint8_t *dst, uint32_t len) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
+		if (s->failScdcReadCount > 0u &&
+		    (s->failScdcReadOff == 0xFFu || s->failScdcReadOff == regOff)) {
+			--s->failScdcReadCount;
+			return false;
+		}
 		for (uint32_t i = 0u; i < len; ++i) {
 			const uint8_t addr = static_cast<uint8_t>(regOff + i);
 			if (addr == rdna4hdmi::kScdcStatusFlags0) {
 				dst[i] = s->fltReady ? rdna4hdmi::kScdcStatFltReady : 0u;
 			} else if (addr == rdna4hdmi::kScdcUpdateFlags0) {
-				if (s->frlStepCursor < s->frlScript.size()) {
+				if (s->scdc[rdna4hdmi::kScdcConfig1] == 0u) {
+					dst[i] = s->staleUpdateFlags0;
+				} else if (s->frlStepCursor < s->frlScript.size()) {
 					if (s->fltUpdatePollsSeen < s->fltUpdateDelayPolls) {
 						++s->fltUpdatePollsSeen;
 						dst[i] = 0u;
 					} else {
 						dst[i] = rdna4hdmi::kScdcUpdFltUpdate;
 					}
-				} else if (s->frlStartAck && s->scdc[rdna4hdmi::kScdcConfig1] != 0u) {
+				} else if (s->frlStartAck) {
 					dst[i] = rdna4hdmi::kScdcUpdFrlStart;
 				} else {
 					dst[i] = 0u;
@@ -562,11 +580,21 @@ struct FakeHdmiHw {
 
 	static bool scdc_wr(void *c, uint32_t, uint8_t regOff, const uint8_t *src, uint32_t len) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
+		if (s->failScdcWriteCount > 0u &&
+		    (s->failScdcWriteOff == 0xFFu || s->failScdcWriteOff == regOff)) {
+			--s->failScdcWriteCount;
+			return false;
+		}
 		for (uint32_t i = 0u; i < len; ++i) {
 			const uint8_t addr = static_cast<uint8_t>(regOff + i);
-			if (addr == rdna4hdmi::kScdcUpdateFlags0 && (src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u) {
-				if (s->frlStepCursor < s->frlScript.size()) ++s->frlStepCursor;
-				s->fltUpdatePollsSeen = 0u;
+			if (addr == rdna4hdmi::kScdcUpdateFlags0) {
+				if (s->scdc[rdna4hdmi::kScdcConfig1] == 0u) {
+					s->staleUpdateFlags0 &= static_cast<uint8_t>(~src[i]);
+					++s->staleUpdateClears;
+				} else if ((src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u) {
+					if (s->frlStepCursor < s->frlScript.size()) ++s->frlStepCursor;
+					s->fltUpdatePollsSeen = 0u;
+				}
 			} else {
 				if (addr == rdna4hdmi::kScdcTmdsConfig) {
 					++s->scdcTmdsConfigWrites;
@@ -581,11 +609,22 @@ struct FakeHdmiHw {
 		return true;
 	}
 
-	static bool frl_phy(void *c, uint32_t action, uint8_t rateCode, uint8_t ffeLevel, const uint8_t[4]) {
+	static void scdc_last_err(void *c, uint32_t *st, uint32_t *arb, uint32_t *sw) {
+		const auto *s = static_cast<const FakeHdmiHw *>(c);
+		if (st) *st = s->scdcLastErrStatus;
+		if (arb) *arb = s->scdcLastErrArb;
+		if (sw) *sw = s->scdcLastErrSw;
+	}
+
+	static bool frl_phy(void *c, uint32_t action, uint8_t rateCode, uint8_t ffeLevel, const uint8_t ltp[4]) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
 		s->lastPhyAction = static_cast<uint8_t>(action);
 		s->lastPhyRate = rateCode;
 		s->lastPhyFfe = ffeLevel;
+		if (ltp) {
+			for (size_t i = 0u; i < 4u; ++i) s->lastPhyLtp[i] = ltp[i];
+			if (action == 2u) s->phyLtpHistory.push_back(s->lastPhyLtp);
+		}
 		s->phyActions.push_back(static_cast<uint8_t>(action));
 		return true;
 	}
@@ -602,7 +641,7 @@ struct FakeHdmiHw {
 	}
 
 	rdna4hdmi::HdmiHw iface() {
-		return { this, rd, wr, now, delay, dmub, scdc_rd, scdc_wr, frl_phy, raise_clks };
+		return { this, rd, wr, now, delay, dmub, scdc_rd, scdc_wr, frl_phy, raise_clks, 0u, scdc_last_err };
 	}
 
 	void extract_vpg_slot(uint32_t slot, uint8_t out[36]) const {
@@ -824,7 +863,111 @@ void test_frl_training_state_machine() {
 		FakeHdmiHw hw {};
 		hw.fltReady = false;
 		const auto r = train_hdmi_frl_link(hw.iface(), 3u, FrlRate::R4x8, FrlRate::R4x8);
-		expect(r.status == FrlTrainStatus::FltReadyTimeout, "FLT_READY timeout fails closed");
+		expect(r.status == FrlTrainStatus::FltReadyTimeout &&
+		       r.diag.stage == FrlTrainStage::FltReadyPoll &&
+		       r.diag.scdcOff == kScdcStatusFlags0,
+		       "FLT_READY timeout fails closed with FltReadyPoll diag");
+	}
+
+	// 5. Transient SCDC NACK retry recovers cleanly + stale Update_Flags_0 cleared before Config_1
+	{
+		FakeHdmiHw hw {};
+		hw.staleUpdateFlags0 = kScdcUpdFltUpdate | kScdcUpdFrlStart;
+		hw.failScdcReadCount = 3u; // 3 transient NACKs on 0x40 FLT_READY poll (< max 5 retries)
+		hw.failScdcReadOff = kScdcStatusFlags0;
+		hw.failScdcWriteCount = 2u; // 2 transient NACKs on 0x31 Config_1 write
+		hw.failScdcWriteOff = kScdcConfig1;
+		hw.frlScript = {
+			{ 0x55u, 0x55u },
+			{ 0x00u, 0x00u },
+		};
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::Ok && r.trainedRate == FrlRate::R4x6 &&
+		       hw.staleUpdateFlags0 == 0u && hw.staleUpdateClears == 1u &&
+		       hw.failScdcReadCount == 0u && hw.failScdcWriteCount == 0u,
+		       "FRL training retries transient SCDC NACKs and clears stale Update_Flags_0 before Config_1");
+	}
+
+	// 6. Exhausted SCDC I2C error populates complete FrlTrainDiag (stage/off/i2cStatus/arb/sw)
+	{
+		FakeHdmiHw hw {};
+		hw.failScdcReadCount = 10u;
+		hw.failScdcReadOff = kScdcStatusFlags0;
+		hw.scdcLastErrStatus = 7u; // RDNA4DR_NACK
+		hw.scdcLastErrArb = 0x00100004u;
+		hw.scdcLastErrSw = 0x00000100u;
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::ScdcIoError &&
+		       r.diag.stage == FrlTrainStage::FltReadyPoll &&
+		       r.diag.scdcOff == kScdcStatusFlags0 &&
+		       r.diag.i2cStatus == 7u &&
+		       r.diag.arb == 0x00100004u &&
+		       r.diag.swStatus == 0x00000100u,
+		       "exhausted SCDC read error returns ScdcIoError with populated FrlTrainDiag");
+	}
+
+	// 7. Mixed LTS:3 0x0E FFE + non-FFE LTP in same step programs BOTH FFE (action=4) and LTP (action=2)
+	{
+		FakeHdmiHw hw {};
+		hw.frlScript = {
+			{ 0x65u, 0x87u }, // Step 1: lane0=5, lane1=6, lane2=7, lane3=8
+			{ 0x5Eu, 0xE6u }, // Step 2: lane0=0x0E (FFE), lane1=5, lane2=6, lane3=0x0E (FFE)
+			{ 0x00u, 0x00u }, // Step 3: pass
+		};
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::Ok && r.ffeLevel == 1u &&
+		       hw.phyLtpHistory.size() == 2u &&
+		       hw.phyLtpHistory[1][0] == 5u && hw.phyLtpHistory[1][1] == 5u &&
+		       hw.phyLtpHistory[1][2] == 6u && hw.phyLtpHistory[1][3] == 8u,
+		       "mixed LTS:3 0x0E FFE + LTP programs both FFE and preserved/updated lane LTPs");
+	}
+
+	// 8. Exhausted FFE (sink still requests 0x0E at maxFfeLevel) triggers clean rate drop
+	{
+		FakeHdmiHw hw {};
+		hw.frlScript = {
+			{ 0xEEu, 0xEEu }, // FFE 0 -> 1
+			{ 0xEEu, 0xEEu }, // FFE already at maxFfeLevel=1 -> rate drop 4x12G -> 4x10G
+			{ 0x00u, 0x00u }, // pass at 4x10G
+		};
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x12, FrlRate::R4x10, /*maxFfeLevel=*/1u);
+		expect(r.status == FrlTrainStatus::Ok && r.trainedRate == FrlRate::R4x10 && r.rateDrops == 1u,
+		       "exhausted FFE request triggers rate drop 4x12G -> 4x10G cleanly");
+	}
+
+	// 9. Graceful FRL fallback planner: 4K60 10bpc -> FRL+DSC (HDR10/DSC sink) or 8bpc TMDS (SDR)
+	{
+		const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+		auto capsDsc = make_hdmi21_caps(6u, 600000u);
+		capsDsc.dsc12Supported = true;
+		capsDsc.dsc10bpc = true;
+		capsDsc.dscMaxFrlRateCode = 6u;
+		capsDsc.dscMaxSlicesCode = 3u; // 4 slices @ 340 MHz
+		capsDsc.dscTotalChunkKBytesValid = true;
+		capsDsc.dscTotalChunkKBytes = 30u;
+		const auto scdcOk = make_scdc_ok();
+
+		const auto base10Hdr = plan_hdmi_mode(t4k60, capsDsc, scdcOk, 10u, true, true);
+		expect(base10Hdr.status == HdmiPlanStatus::Ok && base10Hdr.transport == HdmiTransport::HdmiFrl &&
+		       base10Hdr.frlRate == FrlRate::R4x6 && !base10Hdr.useDsc,
+		       "4K60 10bpc HDR10 baseline selects uncompressed 4x6G FRL");
+
+		const auto fbDsc = plan_hdmi_frl_fallback_mode(t4k60, capsDsc, scdcOk, base10Hdr, true, true, true);
+		expect(fbDsc.status == HdmiPlanStatus::Ok && fbDsc.transport == HdmiTransport::HdmiFrl &&
+		       fbDsc.useDsc && fbDsc.bpc == 10u && fbDsc.hdr10 &&
+		       frl_rate_code(fbDsc.frlRate) < frl_rate_code(FrlRate::R4x6),
+		       "4K60 10bpc HDR10 FRL fallback selects compressed FRL+DSC below 4x6G");
+
+		const auto base10Sdr = plan_hdmi_mode(t4k60, capsDsc, scdcOk, 10u, false, true);
+		const auto fbTmds = plan_hdmi_frl_fallback_mode(t4k60, capsDsc, scdcOk, base10Sdr, false, true, false);
+		expect(fbTmds.status == HdmiPlanStatus::Ok && fbTmds.transport == HdmiTransport::HdmiTmds &&
+		       fbTmds.bpc == 8u && fbTmds.scrambling && fbTmds.clockRatio1to40,
+		       "4K60 10bpc SDR FRL fallback steps down to 8bpc scrambled TMDS 594 MHz");
+
+		auto capsNoDsc = make_hdmi21_caps(6u, 600000u);
+		const auto fbHdrNoDsc = plan_hdmi_frl_fallback_mode(t4k60, capsNoDsc, scdcOk, base10Hdr, true, true, true);
+		expect(fbHdrNoDsc.status != HdmiPlanStatus::Ok,
+		       "4K60 10bpc HDR10 without DSC fails closed instead of downgrading HDR10 to 8bpc TMDS");
 	}
 }
 

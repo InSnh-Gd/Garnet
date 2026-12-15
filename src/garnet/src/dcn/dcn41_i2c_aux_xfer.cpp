@@ -21,6 +21,7 @@ IOLock *gDcnI2cLock = nullptr;
 IOLock *gDcnAuxLock[rdna4ddc::kMaxAuxInsts] = {};
 volatile uint32_t gAuxModesetActive[rdna4ddc::kMaxAuxInsts] = {};
 volatile uint32_t gAuxDpmsBlanked[rdna4ddc::kMaxAuxInsts] = {};
+volatile uint32_t gI2cModesetActive[rdna4ddcpad::kMaxDdcLines] = {};
 volatile uint32_t gTransportShuttingDown = 0u;
 
 IOLock *ensure_lock(IOLock **slot) {
@@ -87,6 +88,7 @@ bool acquire_ddc_fast_lease(uint64_t *tokenOut) {
 
 struct DcI2cKernelCookie {
     IOLock  *lock = nullptr;
+    uint8_t  ddcLine = 0u;
     uint64_t txnToken = 0u;
     bool     locked = false;
     bool     txnHeld = false;
@@ -139,6 +141,10 @@ void common_cb_sleep_ms(void *, uint32_t ms) {
 bool i2c_cb_preempted(void *c) {
     const auto *k = static_cast<const DcI2cKernelCookie *>(c);
     if (!k || (k->locked && !k->txnHeld)) return true;
+    if (k->ddcLine < rdna4ddcpad::kMaxDdcLines &&
+        __atomic_load_n(&gI2cModesetActive[k->ddcLine], __ATOMIC_ACQUIRE) != 0u) {
+        return true;
+    }
     return __atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
            !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE);
 }
@@ -239,6 +245,9 @@ void ddc_transport_init() {
         __atomic_store_n(&gAuxModesetActive[i], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gAuxDpmsBlanked[i], 0u, __ATOMIC_RELEASE);
     }
+    for (uint32_t i = 0u; i < rdna4ddcpad::kMaxDdcLines; ++i) {
+        __atomic_store_n(&gI2cModesetActive[i], 0u, __ATOMIC_RELEASE);
+    }
 }
 
 void ddc_transport_shutdown() {
@@ -246,6 +255,9 @@ void ddc_transport_shutdown() {
     for (uint32_t i = 0u; i < rdna4ddc::kMaxAuxInsts; ++i) {
         __atomic_store_n(&gAuxModesetActive[i], 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gAuxDpmsBlanked[i], 1u, __ATOMIC_RELEASE);
+    }
+    for (uint32_t i = 0u; i < rdna4ddcpad::kMaxDdcLines; ++i) {
+        __atomic_store_n(&gI2cModesetActive[i], 1u, __ATOMIC_RELEASE);
     }
     // Keep allocated IOLocks intact across shutdown so any racing waiter cannot UAF.
 }
@@ -268,6 +280,32 @@ void ddc_aux_set_modeset_active(uint8_t auxInst, bool active) {
 void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked) {
     if (auxInst >= rdna4ddc::kMaxAuxInsts) return;
     __atomic_store_n(&gAuxDpmsBlanked[auxInst], blanked ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+void ddc_i2c_set_modeset_active(uint8_t ddcLine, bool active) {
+    if (ddcLine >= rdna4ddcpad::kMaxDdcLines) return;
+    if (active) {
+        __atomic_fetch_add(&gI2cModesetActive[ddcLine], 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
+    uint32_t cur = __atomic_load_n(&gI2cModesetActive[ddcLine], __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&gI2cModesetActive[ddcLine], &cur, cur - 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+}
+
+ScopedI2cBusLock::ScopedI2cBusLock() {
+    IOLock *lock = ensure_lock(&gDcnI2cLock);
+    if (!lock) return;
+    IOLockLock(lock);
+    lock_ = lock;
+}
+
+ScopedI2cBusLock::~ScopedI2cBusLock() {
+    if (lock_) IOLockUnlock(static_cast<IOLock *>(lock_));
 }
 
 ScopedAuxExclusive::ScopedAuxExclusive(uint8_t auxInst)
@@ -321,6 +359,11 @@ rdna4ddc::TransportResult ddc_execute_xfer(const DdcBusTarget &target,
         res.status = rdna4ddc::XferStatus::kBadArg;
         return res;
     }
+    if (target.ddcLine < rdna4ddcpad::kMaxDdcLines &&
+        __atomic_load_n(&gI2cModesetActive[target.ddcLine], __ATOMIC_ACQUIRE) != 0u) {
+        res.status = rdna4ddc::XferStatus::kPreempted;
+        return res;
+    }
     IOLock *i2cLock = ensure_lock(&gDcnI2cLock);
     if (!i2cLock) {
         res.status = rdna4ddc::XferStatus::kNotReady;
@@ -328,7 +371,7 @@ rdna4ddc::TransportResult ddc_execute_xfer(const DdcBusTarget &target,
     }
     ensure_hdmi_pad_i2c_mode(i2cLock, target.ddcLine);
 
-    DcI2cKernelCookie cookie { i2cLock };
+    DcI2cKernelCookie cookie { i2cLock, target.ddcLine };
     rdna4ddc::DcI2cHw hw {};
     hw.cookie = &cookie;
     hw.lock = &i2c_cb_lock;
