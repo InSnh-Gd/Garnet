@@ -205,6 +205,67 @@ static inline uint32_t garnet_kcq_emit_pipeline_sync(uint32_t *out,
     return garnet_pm4_wait_reg_mem64(out, seq_addr, prev_emitted);
 }
 
+/*
+ * KGQ pipeline sync before ACQUIRE_MEM(GL2_WB|GL2_INV|GLV_INV|GLK_INV|GLI_INV):
+ * prior KGQ submissions end with an asynchronous EOP RELEASE_MEM64, so ME must
+ * wait for prev_emitted to retire whenever prev_emitted > retired before running
+ * ACQUIRE_MEM or launching the next submission's IB (preventing cross-VMID or
+ * back-to-back cache invalidations over in-flight CB/DB/PS/CS waves).
+ */
+static inline uint32_t garnet_kgq_emit_pipeline_sync(uint32_t *out,
+                                                     uint32_t cap,
+                                                     uint64_t seq_addr,
+                                                     uint64_t prev_emitted,
+                                                     uint64_t retired) {
+    if (prev_emitted <= retired) return 0u;
+    if (!out || cap < GARNET_PM4_WAIT_REG_MEM64_DW) return 0u;
+    return garnet_pm4_wait_reg_mem64(out, seq_addr, prev_emitted);
+}
+
+/*
+ * Kernel KGQ 1-IB submission packet (e.g. GFX clear PT zero-fill):
+ * CONTEXT_CONTROL(3) + optional WAIT_REG_MEM64(9) + ACQUIRE_MEM_GFX(10) +
+ * INDIRECT_BUFFER(4) + RELEASE_MEM64(8) = 25..34 dwords.
+ */
+#define GARNET_KGQ_KERNEL_SUBMIT_MAX_DW 34u
+
+static inline uint32_t garnet_kgq_build_kernel_submit(uint32_t *out,
+                                                      uint32_t cap,
+                                                      uint64_t ib_va,
+                                                      uint32_t ib_bytes,
+                                                      uint32_t vmid,
+                                                      uint64_t seq_addr,
+                                                      uint64_t prev_emitted,
+                                                      uint64_t retired,
+                                                      uint64_t next_seq) {
+    if (!out || ib_bytes == 0u || (ib_bytes & 3u) != 0u || (ib_bytes >> 2) > 0xFFFFFu) return 0u;
+    if (vmid == 0u || vmid > 15u || seq_addr == 0ull || (seq_addr & 7ull) != 0ull) return 0u;
+    const uint32_t need = 3u +
+                          ((prev_emitted > retired) ? GARNET_PM4_WAIT_REG_MEM64_DW : 0u) +
+                          GARNET_PM4_ACQUIRE_SYNC_GFX_DW + 4u + GARNET_PM4_RELEASE_MEM64_DW;
+    if (cap < need) return 0u;
+    uint32_t k = 0u;
+    out[k++] = (3u << 30) | (1u << 16) | (0x28u << 8); /* PACKET3(CONTEXT_CONTROL, 1) */
+    out[k++] = 0x80000000u;
+    out[k++] = 0u;
+    if (prev_emitted > retired) {
+        const uint32_t pn = garnet_kgq_emit_pipeline_sync(out + k, cap - k, seq_addr, prev_emitted, retired);
+        if (pn == 0u) return 0u;
+        k += pn;
+    }
+    const uint32_t an = garnet_pm4_acquire_mem_sync(out + k, cap - k, false);
+    if (an == 0u) return 0u;
+    k += an;
+    out[k++] = (3u << 30) | (2u << 16) | (0x3Fu << 8); /* PACKET3(INDIRECT_BUFFER, 2) */
+    out[k++] = (uint32_t)(ib_va & 0xFFFFFFFFull);
+    out[k++] = (uint32_t)(ib_va >> 32);
+    out[k++] = (ib_bytes >> 2) | (vmid << 24);
+    const uint32_t rn = garnet_pm4_release_mem64(out + k, seq_addr, next_seq, false);
+    if (rn == 0u) return 0u;
+    k += rn;
+    return k;
+}
+
 /* ---- Pure timeline syncobj slab ---- */
 
 struct GarnetTimelineObj {

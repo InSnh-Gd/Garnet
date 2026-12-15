@@ -176,11 +176,13 @@ int main() {
     const uint32_t copyHdr = SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
                              SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
                              SDMA_PKT_HEADER_CPV(1);
-    const uint32_t gcrCntl = (ring[10] >> 16) | ((ring[11] & 0x7u) << 16);
-    check(ring[0] == copyHdr && ring[1] == 3u &&
-              ring[8] == RDNA4_SDMA_OP_GCR_REQ && gcrCntl == RDNA4_SDMA_GCR_CNTL &&
-              ring[16] == 0xDEC0FFEEu && timed.wptr == 17u,
-          "Queue0 linear copy stages 17-DW copy+GCR_REQ(GL2 WB/INV)+fence without in-ring HDP stalls");
+    const uint32_t preGcrCntl = (ring[2] >> 16) | ((ring[3] & 0x7u) << 16);
+    const uint32_t postGcrCntl = (ring[15] >> 16) | ((ring[16] & 0x7u) << 16);
+    check(ring[0] == RDNA4_SDMA_OP_GCR_REQ && preGcrCntl == RDNA4_SDMA_GCR_CNTL &&
+              ring[5] == copyHdr && ring[6] == 3u &&
+              ring[13] == RDNA4_SDMA_OP_GCR_REQ && postGcrCntl == RDNA4_SDMA_GCR_CNTL &&
+              ring[21] == 0xDEC0FFEEu && timed.wptr == 22u,
+          "Queue0 linear copy stages 22-DW pre-GCR_REQ+copy+post-GCR_REQ(GFX12 0x0001C181)+fence without in-ring HDP stalls");
     check(!sdma_doorbells_proven(dev, sdma) && sdma_ring_write(dev, timed, packet, 2) == 0,
           "a missing fence revokes admission and prevents reuse of the ring");
 

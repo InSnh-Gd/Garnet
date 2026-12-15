@@ -418,6 +418,45 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           pipeSync[4] == 10u && pipeSync[5] == 0u,
           "KCQ pipeline sync emits on-chip CS_PARTIAL_FLUSH for pipelined bursts and WAIT_REG_MEM64 on signal/session/VMID boundaries");
 
+    uint32_t kgqPipe[GARNET_PM4_WAIT_REG_MEM64_DW]{};
+    check(garnet_kgq_emit_pipeline_sync(kgqPipe, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull,
+                                        9ull, 9ull) == 0u &&
+          garnet_kgq_emit_pipeline_sync(kgqPipe, GARNET_PM4_WAIT_REG_MEM64_DW - 1u, 0x00001234567890C8ull,
+                                        10ull, 9ull) == 0u &&
+          garnet_kgq_emit_pipeline_sync(kgqPipe, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull,
+                                        10ull, 9ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          kgqPipe[0] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
+          kgqPipe[2] == 0x567890C8u && kgqPipe[3] == 0x00001234u &&
+          kgqPipe[4] == 10u && kgqPipe[5] == 0u,
+          "KGQ pipeline sync skips WAIT_REG_MEM64 when idle and emits 9-DW WAIT_REG_MEM64 when prevEmitted > retired");
+
+    uint32_t kernIdle[GARNET_KGQ_KERNEL_SUBMIT_MAX_DW]{};
+    uint32_t kernBusy[GARNET_KGQ_KERNEL_SUBMIT_MAX_DW]{};
+    const uint32_t nIdle = garnet_kgq_build_kernel_submit(
+        kernIdle, GARNET_KGQ_KERNEL_SUBMIT_MAX_DW,
+        0x0000000100020000ull, 64u, 3u, 0x00001234567890C8ull, 9ull, 9ull, 10ull);
+    const uint32_t nBusy = garnet_kgq_build_kernel_submit(
+        kernBusy, GARNET_KGQ_KERNEL_SUBMIT_MAX_DW,
+        0x0000000100020000ull, 64u, 3u, 0x00001234567890C8ull, 10ull, 9ull, 11ull);
+    check(nIdle == 25u &&
+          kernIdle[0] == ((3u << 30) | (1u << 16) | (0x28u << 8)) &&
+          kernIdle[3] == 0xC0065800u && kernIdle[10] == GARNET_PM4_GFX12_GCR_CNTL &&
+          kernIdle[11] == 0xC0004200u &&
+          kernIdle[13] == ((3u << 30) | (2u << 16) | (0x3Fu << 8)) &&
+          kernIdle[16] == ((64u >> 2) | (3u << 24)) &&
+          kernIdle[17] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
+          nBusy == 34u &&
+          kernBusy[3] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
+          kernBusy[7] == 10u &&
+          kernBusy[12] == 0xC0065800u && kernBusy[19] == GARNET_PM4_GFX12_GCR_CNTL &&
+          kernBusy[22] == ((3u << 30) | (2u << 16) | (0x3Fu << 8)) &&
+          kernBusy[26] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
+          garnet_kgq_build_kernel_submit(kernBusy, 33u, 0x0000000100020000ull, 64u, 3u,
+                                         0x00001234567890C8ull, 10ull, 9ull, 11ull) == 0u &&
+          garnet_kgq_build_kernel_submit(kernBusy, 34u, 0x0000000100020000ull, 64u, 0u,
+                                         0x00001234567890C8ull, 10ull, 9ull, 11ull) == 0u,
+          "KGQ kernel submit emits ACQUIRE_MEM+PFP_SYNC_ME (25 DW idle, 34 DW with WAIT_REG_MEM64 when busy) and rejects short buffers/VMID 0");
+
     // Verify lock-free host-CPU HDP 7.0 invalidation deduplication tracker.
     {
         rdna4native::s1c::HdpInvTracker trk{};

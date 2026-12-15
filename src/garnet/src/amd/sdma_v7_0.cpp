@@ -381,7 +381,7 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
         }
     }
 
-    // Leave ample ring headroom: each COPY_LINEAR packet is 8 dwords + 5-dword GCR_REQ + 4-dword trailing FENCE.
+    // Leave ample ring headroom: pre/post 5-dword GCR_REQ + 8-dword COPY_LINEAR * chunk + 4-dword FENCE.
     const uint32_t maxOpsPerKick = rdna4_sdma_linear_batch_max_ops(inst.ring_size_dwords);
     constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
 
@@ -393,6 +393,14 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
         sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
         const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
         const uint64_t savedWptr = inst.wptr;
+
+        uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+        const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+        if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+            sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
+        }
 
         for (uint32_t i = 0u; i < chunk; ++i) {
             const SDMALinearCopyOp &op = ops[idx + i];
@@ -413,10 +421,7 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
                 return kIOReturnNoSpace;
             }
         }
-        uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
-        const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
-        if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
-            sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+        if (sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
             inst.wptr = savedWptr;
             return kIOReturnNoSpace;
         }
@@ -483,15 +488,20 @@ kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance 
     const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
     const uint64_t savedWptr = inst.wptr;
 
+    uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+    const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+    if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+        sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
     if (sdma_ring_write(dev, inst, pkt, pktDwords) != pktDwords) {
         inst.wptr = savedWptr;
         return kIOReturnNoSpace;
     }
 
-    uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
-    const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
-    if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
-        sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+    if (sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
         inst.wptr = savedWptr;
         return kIOReturnNoSpace;
     }

@@ -293,13 +293,23 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
             return kIOReturnAborted;
         }
         const uint64_t retired = gfx_seq_read();
-        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED);
+        nextSeq = prevEmitted + 1ull;
 
         uint32_t k = 0u;
         // 1. CONTEXT_CONTROL
         pkt[k++] = cp_p3(kP3_CONTEXT_CONTROL, 1u);
         pkt[k++] = 0x80000000u;
         pkt[k++] = 0u;
+
+        // 1b. Pipeline sync before ACQUIRE_MEM(GL2_INV|GLV_INV|GLK_INV): drain prior
+        // in-flight KGQ EOP RELEASE_MEM64 so cache invalidations never overlap live CB/DB/PS waves.
+        if (prevEmitted > retired) {
+            const uint32_t pn = garnet_kgq_emit_pipeline_sync(
+                pkt + k, kGfxPktCap - k, seqAddr, prevEmitted, retired);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
+        }
 
         // 2. Bounded-DAG GPU WAIT_REG_MEM64 (only for already-submitted in-flight GPU signals!)
         for (uint32_t i = 0u; i < nWaits; ++i) {
@@ -390,8 +400,9 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq) {
     if (!outSeq || !gCtx || !gCtx->dev || !gCtx->cp.inited) return kIOReturnNotReady;
     if (!vmid_ok(vmid)) return kIOReturnBadArgument;
-    uint32_t pkt[32];
+    uint32_t pkt[64] {};
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
+    if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
     uint64_t nextSeq = 0ull;
     {
@@ -399,10 +410,11 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
-        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED);
+        nextSeq = prevEmitted + 1ull;
 
-        const uint32_t n = build_submit(pkt, 32u, &ibVa, &ibBytes, 1u, vmid,
-                                        false, 0ull, seqAddr, nextSeq);
+        const uint32_t n = garnet_kgq_build_kernel_submit(
+            pkt, 64u, ibVa, ibBytes, vmid, seqAddr, prevEmitted, retired, nextSeq);
         if (n == 0u) return kIOReturnBadArgument;
 
         const IOReturn prc = ring_put_locked(pkt, n);
