@@ -8,11 +8,15 @@
 #include "garnet_display_vm_pure.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOReturn.h>
+#include <libkern/OSAtomic.h>
+#include <pexpert/pexpert.h>
 
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
 #include "amdgpu_regs.h"
+#include "garnet_submit_internal.hpp"
 #include "native_s1c.h"
 #include "../dcn/dcn_display_pipe.h"
 
@@ -59,7 +63,7 @@ void clear_mmhub_fault_status(const DeviceContext &dev, const HubContext &mmhub)
 }
 
 void write_mmhub_vmid15_regs(const DeviceContext &dev, const GMCContext &gmc,
-                             uint64_t rootMc, uint64_t endPfn, bool enable) {
+                             uint64_t rootWalkerPa, uint64_t endPfn, bool enable) {
     const auto &hub = gmc.mmhub;
     constexpr uint32_t kVmid = garnetdispvm::kDisplayVmid;
     constexpr uint32_t kIdx  = kVmid - 1u;
@@ -79,8 +83,10 @@ void write_mmhub_vmid15_regs(const DeviceContext &dev, const GMCContext &gmc,
     const uint32_t endHi    = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx1_pt_end_hi) +
                               kIdx * hub.ctx_addr_distance;
 
-    WREG32(dev, baseLo, static_cast<uint32_t>(rootMc & 0xFFFFFFFFULL));
-    WREG32(dev, baseHi, static_cast<uint32_t>(rootMc >> 32));
+    const uint64_t baseRegVal = enable ? ((rootWalkerPa & garnetdispvm::kPteAddrMask) | garnetdispvm::kPteValid)
+                                       : 0ull;
+    WREG32(dev, baseLo, static_cast<uint32_t>(baseRegVal & 0xFFFFFFFFULL));
+    WREG32(dev, baseHi, static_cast<uint32_t>(baseRegVal >> 32));
     WREG32(dev, startLo, 0u);
     WREG32(dev, startHi, 0u);
     WREG32(dev, endLo, static_cast<uint32_t>(endPfn & 0xFFFFFFFFULL));
@@ -92,6 +98,119 @@ void write_mmhub_vmid15_regs(const DeviceContext &dev, const GMCContext &gmc,
         curCntl, gmc.num_level, blockSz, enable);
     WREG32(dev, cntlReg, nextCntl);
     (void)RREG32(dev, cntlReg);
+}
+
+struct DisplayVmLiveState {
+    IOLock                          *lock       { nullptr };
+    bool                             rootReady  { false };
+    VRAMAllocation                   rootPt     {};
+    VRAMAllocation                   slotPtb[garnetdispvm::kMaxDisplayVmSlots] {};
+    garnetdispvm::DisplayVmSlotTable table      {};
+};
+
+DisplayVmLiveState gDispVm {};
+
+IOLock *display_vm_lock() {
+    IOLock *lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *fresh = IOLockAlloc();
+        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, reinterpret_cast<void *volatile *>(&gDispVm.lock))) {
+            IOLockFree(fresh);
+        }
+        lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
+    }
+    return lk;
+}
+
+bool ensure_live_root_locked(BringupContext &ctx) {
+    if (gDispVm.rootReady) return true;
+    if (!ctx.dev || !ctx.gmc.inited || !ctx.gmc.mmhub.inited || !ctx.gmc.mmhub.gart_enabled) {
+        return false;
+    }
+    constexpr uint64_t kRootBytes = static_cast<uint64_t>(garnetdispvm::kDisplayVmRootPages) *
+                                    garnetdispvm::kPageSize;
+    VRAMAllocation alloc {};
+    if (!n1c_vram_alloc_excl(ctx, kRootBytes, garnetdispvm::kPageSize, &alloc)) {
+        return false;
+    }
+    const uint64_t rootMc = alloc.gpu_va;
+    if (rootMc < ctx.gmc.vram_start ||
+        (rootMc - ctx.gmc.vram_start) + kRootBytes > ctx.gmc.visible_vram_size) {
+        n1c_vram_free_excl(ctx, alloc);
+        return false;
+    }
+    DeviceContext &dev = *ctx.dev;
+    const uint64_t rootVramOff = rootMc - ctx.gmc.vram_start;
+    for (uint64_t off = 0ull; off < kRootBytes; off += 8ull) {
+        WBAR0_64_WC(dev, rootVramOff + off, 0ull);
+    }
+
+    uint32_t baseIdx[4] {};
+    garnetdispvm::va_indices(garnetdispvm::kDisplayVaBase, baseIdx);
+
+    const uint64_t pdb1Mc  = rootMc + 1ull * garnetdispvm::kPageSize;
+    const uint64_t pdb0Mc0 = rootMc + 2ull * garnetdispvm::kPageSize;
+    const uint64_t pdb0Mc1 = rootMc + 3ull * garnetdispvm::kPageSize;
+
+    uint64_t rootPa = 0ull;
+    uint64_t pde2 = 0ull, pde1_0 = 0ull, pde1_1 = 0ull;
+    const bool ok =
+        garnetdispvm::vram_mc_to_walker_pa(rootMc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                           ctx.gmc.vram_base_offset, &rootPa) &&
+        garnetdispvm::build_pde_walker(pdb1Mc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                       ctx.gmc.vram_base_offset, &pde2) &&
+        garnetdispvm::build_pde_walker(pdb0Mc0, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                       ctx.gmc.vram_base_offset, &pde1_0) &&
+        garnetdispvm::build_pde_walker(pdb0Mc1, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                       ctx.gmc.vram_base_offset, &pde1_1);
+    if (!ok) {
+        n1c_vram_free_excl(ctx, alloc);
+        return false;
+    }
+
+    WBAR0_64_WC(dev, rootVramOff + 0ull * garnetdispvm::kPageSize + static_cast<uint64_t>(baseIdx[0]) * 8ull, pde2);
+    WBAR0_64_WC(dev, rootVramOff + 1ull * garnetdispvm::kPageSize + static_cast<uint64_t>(baseIdx[1]) * 8ull, pde1_0);
+    WBAR0_64_WC(dev, rootVramOff + 1ull * garnetdispvm::kPageSize + static_cast<uint64_t>(baseIdx[1] + 1u) * 8ull, pde1_1);
+
+    storeFence();
+    (void)gmc_hdp_flush(dev);
+
+    const uint64_t endPfn = (ctx.gmc.max_pfn > 0ull) ? (ctx.gmc.max_pfn - 1ull) : ((1ULL << 48) >> 12) - 1ull;
+    write_mmhub_vmid15_regs(dev, ctx.gmc, rootPa, endPfn, true);
+    if (gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u) != kIOReturnSuccess) {
+        write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
+        n1c_vram_free_excl(ctx, alloc);
+        return false;
+    }
+
+    gDispVm.rootPt = alloc;
+    gDispVm.rootReady = true;
+    AMDGPU_LOG("dispvm", "MMHUB VMID 15 live display VM ready (rootMc=%#llx rootPa=%#llx slots=%u)",
+               static_cast<unsigned long long>(rootMc),
+               static_cast<unsigned long long>(rootPa),
+               garnetdispvm::kMaxDisplayVmSlots);
+    return true;
+}
+
+void write_slot_pde0_entries_locked(const BringupContext &ctx, uint32_t slotIdx,
+                                    uint64_t ptbMcBase, uint32_t ptbPages, bool clear) {
+    if (!ctx.dev || !gDispVm.rootReady || slotIdx >= garnetdispvm::kMaxDisplayVmSlots) return;
+    const uint32_t pdb0Page  = garnetdispvm::slot_pdb0_page(slotIdx);
+    const uint32_t pde0Start = garnetdispvm::slot_pde0_start(slotIdx);
+    const uint64_t pdb0Off   = (gDispVm.rootPt.gpu_va - ctx.gmc.vram_start) +
+                               static_cast<uint64_t>(2u + pdb0Page) * garnetdispvm::kPageSize;
+    const uint32_t count = (ptbPages <= garnetdispvm::kDisplayVmPde0PerSlot)
+                               ? ptbPages
+                               : garnetdispvm::kDisplayVmPde0PerSlot;
+    for (uint32_t k = 0u; k < count; ++k) {
+        uint64_t pde0 = 0ull;
+        if (!clear) {
+            const uint64_t ptbMc = ptbMcBase + static_cast<uint64_t>(k) * garnetdispvm::kPageSize;
+            (void)garnetdispvm::build_pde_walker(ptbMc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                                 ctx.gmc.vram_base_offset, &pde0);
+        }
+        WBAR0_64_WC(*ctx.dev, pdb0Off + static_cast<uint64_t>(pde0Start + k) * 8ull, pde0);
+    }
 }
 
 } // namespace
@@ -174,10 +293,16 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     const uint64_t pdb1Mc  = ptMcBase  + 1ull * garnetdispvm::kPageSize;
     const uint64_t pdb0Mc  = ptMcBase  + 2ull * garnetdispvm::kPageSize;
 
+    uint64_t rootPa = 0ull;
     uint64_t pde2 = 0ull;
     uint64_t pde1 = 0ull;
-    bool ptOk = garnetdispvm::build_pde(pdb1Mc, ctx.gmc.vram_start, ctx.gmc.real_vram_size, &pde2) &&
-                garnetdispvm::build_pde(pdb0Mc, ctx.gmc.vram_start, ctx.gmc.real_vram_size, &pde1);
+    bool ptOk =
+        garnetdispvm::vram_mc_to_walker_pa(ptMcBase, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                           ctx.gmc.vram_base_offset, &rootPa) &&
+        garnetdispvm::build_pde_walker(pdb1Mc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                       ctx.gmc.vram_base_offset, &pde2) &&
+        garnetdispvm::build_pde_walker(pdb0Mc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                       ctx.gmc.vram_base_offset, &pde1);
     if (ptOk) {
         WBAR0_64_WC(dev, pdb2Off + static_cast<uint64_t>(idx[0]) * 8ull, pde2);
         WBAR0_64_WC(dev, pdb1Off + static_cast<uint64_t>(idx[1]) * 8ull, pde1);
@@ -187,7 +312,8 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
         const uint64_t ptbMc  = ptMcBase  + (3ull + k) * garnetdispvm::kPageSize;
         const uint64_t ptbOff = ptVramOff + (3ull + k) * garnetdispvm::kPageSize;
         uint64_t pde0 = 0ull;
-        if (!garnetdispvm::build_pde(ptbMc, ctx.gmc.vram_start, ctx.gmc.real_vram_size, &pde0)) {
+        if (!garnetdispvm::build_pde_walker(ptbMc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                            ctx.gmc.vram_base_offset, &pde0)) {
             ptOk = false;
             break;
         }
@@ -200,8 +326,10 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
         for (uint64_t j = 0ull; j < pageCount; ++j) {
             const uint64_t pageMc = hw.currentMc + (firstPage + j) * garnetdispvm::kPageSize;
             uint64_t pte = 0ull;
-            if (!garnetdispvm::build_vram_leaf_pte(pageMc, ctx.gmc.vram_start, ctx.gmc.real_vram_size,
-                                                   false /* linear probe */, &pte)) {
+            if (!garnetdispvm::build_vram_leaf_pte_walker(pageMc, ctx.gmc.vram_start,
+                                                          ctx.gmc.real_vram_size,
+                                                          ctx.gmc.vram_base_offset,
+                                                          false /* linear probe */, &pte)) {
                 ptOk = false;
                 break;
             }
@@ -226,7 +354,7 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     }
 
     const uint64_t endPfn = (ctx.gmc.max_pfn > 0ull) ? (ctx.gmc.max_pfn - 1ull) : layout.vaEndPfn;
-    write_mmhub_vmid15_regs(dev, ctx.gmc, ptMcBase, endPfn, true);
+    write_mmhub_vmid15_regs(dev, ctx.gmc, rootPa, endPfn, true);
     const kern_return_t flushKr = gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub,
                                                     garnetdispvm::kDisplayVmid, 0u);
     if (flushKr != kIOReturnSuccess) {
@@ -306,6 +434,181 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
                static_cast<unsigned long long>(res.ptBytes),
                res.mmhubFaultStatus, res.hubpUnderflow, reverted ? 1u : 0u);
     return res;
+}
+
+bool display_vm_dcc_scanout_enabled() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dcc-scanout", &arg, sizeof(arg));
+    if (!garnetdispvm::dcc_scanout_boot_enabled(present, arg)) return false;
+    if (!rdna4dcn::dispTiledScanoutEnabled()) return false;
+    return n1c_dcc_on();
+}
+
+bool display_vm_map_vram_bo(uint64_t boToken, uint64_t vramMc, uint64_t sizeBytes,
+                            bool enableDcc, uint64_t *outGpuVa) {
+    if (outGpuVa) *outGpuVa = 0ull;
+    if (!outGpuVa || boToken == 0ull || sizeBytes == 0ull) return false;
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.inited || !gCtx->gmc.mmhub.inited ||
+        !gCtx->gmc.mmhub.gart_enabled || n1c_hung()) {
+        return false;
+    }
+
+    IOLock *lk = display_vm_lock();
+    if (!lk) return false;
+    IOLockLock(lk);
+
+    BringupContext &ctx = *gCtx;
+    DeviceContext &dev = *ctx.dev;
+    if (!ensure_live_root_locked(ctx)) {
+        IOLockUnlock(lk);
+        return false;
+    }
+
+    uint32_t slotIdx = 0u;
+    uint64_t gpuVa = 0ull;
+    uint32_t ptbPages = 0u;
+    bool isNew = false;
+    if (!gDispVm.table.acquire_or_alloc(boToken, vramMc, sizeBytes, enableDcc,
+                                        ctx.gmc.vram_start, ctx.gmc.real_vram_size,
+                                        &slotIdx, &gpuVa, &ptbPages, &isNew)) {
+        IOLockUnlock(lk);
+        return false;
+    }
+    if (!isNew) {
+        *outGpuVa = gpuVa;
+        IOLockUnlock(lk);
+        return true;
+    }
+
+    const uint64_t ptbBytes = static_cast<uint64_t>(ptbPages) * garnetdispvm::kPageSize;
+    VRAMAllocation ptbAlloc {};
+    if (!n1c_vram_alloc_excl(ctx, ptbBytes, garnetdispvm::kPageSize, &ptbAlloc)) {
+        gDispVm.table.abort_new_slot(slotIdx);
+        IOLockUnlock(lk);
+        return false;
+    }
+    const uint64_t ptbMcBase = ptbAlloc.gpu_va;
+    if (ptbMcBase < ctx.gmc.vram_start ||
+        (ptbMcBase - ctx.gmc.vram_start) + ptbBytes > ctx.gmc.visible_vram_size) {
+        n1c_vram_free_excl(ctx, ptbAlloc);
+        gDispVm.table.abort_new_slot(slotIdx);
+        IOLockUnlock(lk);
+        return false;
+    }
+
+    const uint64_t ptbVramOff = ptbMcBase - ctx.gmc.vram_start;
+    for (uint64_t off = 0ull; off < ptbBytes; off += 8ull) {
+        WBAR0_64_WC(dev, ptbVramOff + off, 0ull);
+    }
+
+    const uint64_t alignedBytes = (sizeBytes + garnetdispvm::kPageMask) & ~garnetdispvm::kPageMask;
+    const uint64_t surfacePages = alignedBytes / garnetdispvm::kPageSize;
+    bool ptOk = true;
+    for (uint32_t k = 0u; ptOk && k < ptbPages; ++k) {
+        const uint64_t pageOff = ptbVramOff + static_cast<uint64_t>(k) * garnetdispvm::kPageSize;
+        const uint64_t firstPage = static_cast<uint64_t>(k) * garnetdispvm::kEntriesPerPage;
+        const uint64_t pageCount = (surfacePages - firstPage < garnetdispvm::kEntriesPerPage)
+                                       ? (surfacePages - firstPage)
+                                       : garnetdispvm::kEntriesPerPage;
+        for (uint64_t j = 0ull; j < pageCount; ++j) {
+            const uint64_t pageMc = vramMc + (firstPage + j) * garnetdispvm::kPageSize;
+            uint64_t pte = 0ull;
+            if (!garnetdispvm::build_vram_leaf_pte_walker(pageMc, ctx.gmc.vram_start,
+                                                          ctx.gmc.real_vram_size,
+                                                          ctx.gmc.vram_base_offset,
+                                                          enableDcc, &pte)) {
+                ptOk = false;
+                break;
+            }
+            WBAR0_64_WC(dev, pageOff + j * 8ull, pte);
+        }
+    }
+
+    if (!ptOk) {
+        n1c_vram_free_excl(ctx, ptbAlloc);
+        gDispVm.table.abort_new_slot(slotIdx);
+        IOLockUnlock(lk);
+        return false;
+    }
+
+    write_slot_pde0_entries_locked(ctx, slotIdx, ptbMcBase, ptbPages, /*clear=*/false);
+    storeFence();
+    (void)gmc_hdp_flush(dev);
+
+    const kern_return_t fl = gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub,
+                                               garnetdispvm::kDisplayVmid, 0u);
+    if (fl != kIOReturnSuccess) {
+        write_slot_pde0_entries_locked(ctx, slotIdx, 0ull, ptbPages, /*clear=*/true);
+        storeFence();
+        (void)gmc_hdp_flush(dev);
+        n1c_vram_free_excl(ctx, ptbAlloc);
+        gDispVm.table.abort_new_slot(slotIdx);
+        IOLockUnlock(lk);
+        return false;
+    }
+
+    gDispVm.slotPtb[slotIdx] = ptbAlloc;
+    *outGpuVa = gpuVa;
+    IOLockUnlock(lk);
+    return true;
+}
+
+void display_vm_unmap_vram_bo(uint64_t boToken, bool leak) {
+    if (boToken == 0ull) return;
+    IOLock *lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+
+    uint32_t slotIdx = 0u;
+    bool needsUnmap = false;
+    uint32_t ptbPages = 0u;
+    if (!gDispVm.table.release(boToken, leak || n1c_hung(), &slotIdx, &needsUnmap, &ptbPages)) {
+        IOLockUnlock(lk);
+        return;
+    }
+    if (needsUnmap && gCtx && gCtx->dev && gDispVm.rootReady) {
+        write_slot_pde0_entries_locked(*gCtx, slotIdx, 0ull, ptbPages, /*clear=*/true);
+        storeFence();
+        (void)gmc_hdp_flush(*gCtx->dev);
+        const kern_return_t fl = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.mmhub,
+                                                   garnetdispvm::kDisplayVmid, 0u);
+        if (fl == kIOReturnSuccess && gDispVm.slotPtb[slotIdx].size != 0ull) {
+            n1c_vram_free_excl(*gCtx, gDispVm.slotPtb[slotIdx]);
+            gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
+        } else if (fl != kIOReturnSuccess) {
+            // Failed TLB flush: quarantine PT VRAM safely (no DMA UAF).
+            gDispVm.slotPtb[slotIdx] = VRAMAllocation {};
+        }
+    }
+    IOLockUnlock(lk);
+}
+
+void display_vm_teardown(bool leak) {
+    IOLock *lk = __atomic_load_n(&gDispVm.lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+
+    const bool effLeak = leak || n1c_hung();
+    if (gDispVm.rootReady && gCtx && gCtx->dev) {
+        if (!effLeak) {
+            write_mmhub_vmid15_regs(*gCtx->dev, gCtx->gmc, 0ull, 0ull, false);
+            (void)gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.mmhub,
+                                    garnetdispvm::kDisplayVmid, 0u);
+        }
+        for (uint32_t i = 0u; i < garnetdispvm::kMaxDisplayVmSlots; ++i) {
+            if (gDispVm.slotPtb[i].size != 0ull) {
+                if (!effLeak) n1c_vram_free_excl(*gCtx, gDispVm.slotPtb[i]);
+                gDispVm.slotPtb[i] = VRAMAllocation {};
+            }
+        }
+        if (gDispVm.rootPt.size != 0ull) {
+            if (!effLeak) n1c_vram_free_excl(*gCtx, gDispVm.rootPt);
+            gDispVm.rootPt = VRAMAllocation {};
+        }
+        gDispVm.rootReady = false;
+    }
+    gDispVm.table.reset_all();
+    IOLockUnlock(lk);
 }
 
 } // namespace amdgpu

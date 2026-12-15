@@ -118,11 +118,84 @@ void test_fail_closed_validation() {
     check(!build_sdma7_tiled_sub_window_pkt(bad, pkt), "reject undersized linear_slice_pitch_px");
 }
 
+void test_gfx12_inline_dcc_15dw_packets() {
+    using namespace amdgpu;
+    SDMATiledSubWindowOp op {};
+    op.tiled_mc                 = 0x0000008420000000ULL; // VMID 0 GART DCC window (64 KiB aligned)
+    op.linear_mc                = 0x0000008400010000ULL;
+    op.tiled_x                  = 0u;
+    op.tiled_y                  = 256u;
+    op.tiled_width              = 3840u;
+    op.tiled_height             = 2160u;
+    op.linear_x                 = 0u;
+    op.linear_y                 = 0u;
+    op.linear_pitch_px          = 3840u;
+    op.linear_slice_pitch_px    = 3840u * 256u;
+    op.copy_width               = 3840u;
+    op.copy_height              = 256u;
+    op.bpe                      = 4u;
+    op.swizzle_mode             = kSDMA7Sw64k2d;
+    op.detile                   = true;
+    op.dcc                      = true;
+    op.dcc_max_compressed_block = kSDMA7DccMaxBlock256B;
+    op.dcc_data_format          = kSDMA7ColorFmtInvalid;
+
+    uint32_t pkt[kSDMA7TiledSwDccDwords] {};
+    uint32_t nDw = 0u;
+
+    // 1. Detile pageoff (VRAM DCC -> linear SysMem): 15 dwords, DW0 bit 19 (DCC)=1 + DETILE=1, DW14 READ_CM(2)
+    check(build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &nDw) && nDw == kSDMA7TiledSwDccDwords,
+          "DCC detile pageoff encodes 15 dwords");
+    check((pkt[0] & (1u << 19)) != 0u && (pkt[0] & (1u << 31)) != 0u,
+          "DW0 sets DCC (bit 19) and DETILE (bit 31)");
+    check(((pkt[14] >> kSDMA7DccWriteCmShift) & 0x3u) == 0u, "DW14 WRITE_CM=0 on detile read");
+    check(((pkt[14] >> kSDMA7DccReadCmShift) & 0x3u) == kSDMA7DccReadCmDecompress,
+          "DW14 READ_CM=2 (decompress if PTE.D) on detile pageoff");
+    check(pkt[14] == (kSDMA7DccReadCmDecompress << kSDMA7DccReadCmShift),
+          "DW14 encodes pure READ_CM(2) on detile read (write-side fields clear)");
+
+    // 2. Tile pageon format-agnostic uncompressed DCC write: DW0 DETILE=0 + DCC=1, DW14 WRITE_CM(2), READ_CM(0)
+    op.detile = false;
+    op.dcc_data_format = kSDMA7ColorFmtInvalid;
+    op.dcc_max_compressed_block = kSDMA7DccMaxBlock128B;
+    check(build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &nDw) && nDw == kSDMA7TiledSwDccDwords,
+          "DCC tile pageon (uncompressed metadata) encodes 15 dwords");
+    check((pkt[0] & (1u << 19)) != 0u && (pkt[0] & (1u << 31)) == 0u,
+          "DW0 sets DCC=1 and DETILE=0 on pageon");
+    check(((pkt[14] >> kSDMA7DccWriteCmShift) & 0x3u) == kSDMA7DccWriteCmUncompressed &&
+          ((pkt[14] >> kSDMA7DccReadCmShift) & 0x3u) == 0u,
+          "DW14 WRITE_CM=2 (write uncompressed if PTE.D) and READ_CM=0 on pageon");
+    check(((pkt[14] >> kSDMA7DccMaxComShift) & 0x3u) == kSDMA7DccMaxBlock128B,
+          "DW14 MAX_COMPRESSED=128B");
+
+    // 3. Compressed pageon mode: DW14 WRITE_CM(1) + DATA_FORMAT + NUMBER_TYPE
+    op.dcc_data_format = kSDMA7ColorFmt8888;
+    op.dcc_number_type = kSDMA7NumTypeUnorm;
+    check(build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &nDw) && nDw == 15u,
+          "DCC compressed pageon encodes 15 dwords");
+    check(((pkt[14] >> kSDMA7DccWriteCmShift) & 0x3u) == kSDMA7DccWriteCmCompress &&
+          (pkt[14] & kSDMA7DccDataFmtMask) == kSDMA7ColorFmt8888,
+          "DW14 WRITE_CM=1 + DATA_FORMAT=10");
+
+    // 4. Non-DCC via _ex returns 14 dwords with DW0 bit 19 clear
+    op.dcc = false;
+    check(build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &nDw) && nDw == kSDMA7TiledSwDwords &&
+          (pkt[0] & (1u << 19)) == 0u,
+          "non-DCC via _ex emits 14 dwords with DCC bit clear");
+
+    // 5. Reject invalid max_compressed_block (> 2) when dcc=true
+    op.dcc = true;
+    op.dcc_max_compressed_block = 3u;
+    check(!build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &nDw),
+          "reject invalid DCC max_compressed_block=3");
+}
+
 } // namespace
 
 int main() {
     test_detile_pageoff_and_tile_pageon_packets();
     test_fail_closed_validation();
+    test_gfx12_inline_dcc_15dw_packets();
     if (gFailures != 0) {
         std::printf("sdma_tiled_test: %d FAILED\n", gFailures);
         return 1;

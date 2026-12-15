@@ -18,6 +18,7 @@
 #include "../GarnetDriverInternal.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "../amd/garnet_boot_default_pure.h"
+#include "../amd/garnet_display_vm.h"
 #include <pexpert/pexpert.h>
 
 namespace rdna4dcn {
@@ -56,6 +57,7 @@ constexpr uint32_t kSeg2Cnvc0FcnvScaleR  = 0x0cd4u;
 constexpr uint32_t kSeg2Cnvc0Alpha2Bit   = 0x0cddu;
 constexpr uint32_t kSeg2CnvcStride       = 0x016bu;
 constexpr uint32_t kOffHubpRetControl    = 0x066du;
+constexpr uint32_t kOffVmidSettings0     = 0x0609u;
 constexpr uint32_t kHubpRetCbCrMask      = 0x00F00000u; // CROSSBAR_SRC_CB_B[21:20] | CROSSBAR_SRC_CR_R[23:22]
 constexpr uint32_t kHubpRetArgbBar       = (2u << 20) | (3u << 22);
 constexpr uint32_t kHubpRetAbgrBar       = (3u << 20) | (2u << 22);
@@ -287,6 +289,38 @@ bool pipe_needs_swizzle_update(uint32_t hubp, uint32_t targetSw) {
 	return (tileCfg & DCN41_HUBP_DCSURF_TILING_CONFIG__SW_MODE_MASK) != targetSw;
 }
 
+bool pipe_needs_dcc_update(uint32_t hubp, bool targetDcc) {
+	const uint32_t surfCtl = dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, hubp));
+	if (surfCtl == UINT32_MAX) return true;
+	const bool curPri = (surfCtl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK) != 0u;
+	const bool curSec = (surfCtl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__SECONDARY_SURFACE_DCC_EN_MASK) != 0u;
+	return curSec || (curPri != targetDcc);
+}
+
+bool pipe_needs_vmid_update(uint32_t hubp, uint32_t targetVmid) {
+	const uint32_t vmidReg = dcn_rreg(&gDcn, hubp_reg(kOffVmidSettings0, hubp));
+	if (vmidReg == UINT32_MAX) return true;
+	return (vmidReg & DCN41_HUBPREQ_VMID_SETTINGS_0__VMID_MASK) != (targetVmid & 0xFu);
+}
+
+bool apply_pipe_dcc_mcache_locked(uint32_t hubp, uint32_t idxInHead,
+                                  bool dccEn, const PipeSurfaceDmlSnap *snap) {
+	gDcn.tag = "dispdcc";
+	if (!dccEn) {
+		return dcn41_hubp_set_dcc_mcache(&gDcn.d, hubp, false,
+		                                 rdna4dml::kMcacheIdUnassigned,
+		                                 rdna4dml::kMcacheIdUnassigned,
+		                                 rdna4dml::kMcacheSplitUndefined) == DCN41_OK;
+	}
+	if (!snap || !snap->valid || !snap->dcc) return false;
+	const uint32_t sIdx = (idxInHead < 2u && snap->mcache[idxInHead].valid) ? idxInHead : 0u;
+	if (!snap->mcache[sIdx].valid) return false;
+	return dcn41_hubp_set_dcc_mcache(&gDcn.d, hubp, true,
+	                                 snap->mcache[sIdx].mcacheIdFirst,
+	                                 snap->mcache[sIdx].mcacheIdSecond,
+	                                 snap->mcache[sIdx].splitLocation) == DCN41_OK;
+}
+
 bool apply_pipe_dml_snap_locked(uint32_t hubp, uint32_t idxInHead, const PipeSurfaceDmlSnap &snap) {
 	if (!snap.valid) return false;
 	const uint32_t sIdx = (idxInHead < 2u && snap.hubpRegs[idxInHead].valid) ? idxInHead : 0u;
@@ -305,7 +339,9 @@ bool apply_pipe_dml_snap_locked(uint32_t hubp, uint32_t idxInHead, const PipeSur
 bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
                                      uint32_t pitchPx, uint32_t targetCnvcFmt,
                                      bool swapRb, uint32_t targetSw,
-                                     bool applySwizzle, const PipeSurfaceDmlSnap *dmlSnap,
+                                     bool applySurfaceMode, bool targetDcc,
+                                     bool applyDcc, uint32_t targetVmid,
+                                     const PipeSurfaceDmlSnap *dmlSnap,
                                      bool *outPitchChanged, bool *outFmtChanged,
                                      bool otgAlreadyLocked) {
 	const uint32_t flipReg = hubp_reg(kOffFlipControl, hubp);
@@ -321,9 +357,12 @@ bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
 		}
 	}
 	bool swOk = true;
-	if (applySwizzle) {
+	if (applySurfaceMode) {
 		gDcn.tag = "dispsw";
 		swOk = (dcn41_hubp_set_sw_mode(&gDcn.d, hubp, targetSw) == DCN41_OK);
+		if (swOk && applyDcc) {
+			swOk = apply_pipe_dcc_mcache_locked(hubp, 0u, targetDcc, dmlSnap);
+		}
 		if (swOk && dmlSnap && dmlSnap->valid) {
 			swOk = apply_pipe_dml_snap_locked(hubp, 0u, *dmlSnap);
 		}
@@ -331,7 +370,7 @@ bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
 	bool fmtOk = swOk && program_pipe_pixel_format_locked(hubp, targetCnvcFmt, swapRb, outFmtChanged);
 	bool pitchOk = fmtOk && program_hubp_pitch_if_needed(hubp, pitchPx, outPitchChanged);
 	gDcn.tag = "dispflip";
-	const int flipRc = pitchOk ? dcn41_hubp_program_flip(&gDcn.d, hubp, targetMc, 0u, false, false)
+	const int flipRc = pitchOk ? dcn41_hubp_program_flip(&gDcn.d, hubp, targetMc, targetVmid, false, false)
 	                           : DCN41_E_HW;
 	if (lockApplied) {
 		const uint32_t flipAfter = dcn_rreg(&gDcn, flipReg);
@@ -614,7 +653,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 					if (i == 0u) g0 = gi;
 					if (gi.w == 0u || gi.h == 0u || gi.fmt == 0u ||
 					    gi.h != g0.h || gi.pitchPx != g0.pitchPx || gi.fmt != g0.fmt ||
-					    !pipe_geom_swizzle_compatible(gi.sw, g0.sw, gi.dcc)) {
+					    !pipe_geom_swizzle_compatible(gi.sw, g0.sw, gi.dcc, g0.dcc)) {
 						okGeom = false;
 						break;
 					}
@@ -656,7 +695,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		                           ? (sec.pitchBytes / 4u)
 		                           : g.pitchPx;
 		out->ready = (g.w != 0u && g.h != 0u && g.fmt != 0u &&
-		              pipe_geom_swizzle_compatible(g.sw, g.sw, g.dcc));
+		              pipe_geom_swizzle_compatible(g.sw, g.sw, g.dcc, g.dcc));
 	}
 
 	IOLockUnlock(mtx);
@@ -668,6 +707,8 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		out->fp16DmlReady = (dispQueryPipeBppDml(dispIdx) == 8u);
 		out->tiledDmlReady = (dispQueryPipeSwizzleDml(dispIdx) == 3u);
 		out->tiledAllowed = dispTiledScanoutEnabled();
+		out->dccDmlReady = dispQueryPipeDccDml(dispIdx);
+		out->dccAllowed = dispDccScanoutEnabled();
 		out->vblArmed = (dispIdx == 0u) ? garnet_primary_fb_vbl_armed()
 		                                : GarnetDisplayNub::vblArmedForIndex(dispIdx);
 	}
@@ -680,19 +721,32 @@ bool dispTiledScanoutEnabled() {
 	return garnetboot::on_unless_zero(present, arg);
 }
 
+bool dispDccScanoutEnabled() {
+	return dispTiledScanoutEnabled() && amdgpu::display_vm_dcc_scanout_enabled();
+}
+
 bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t nHubps, uint64_t targetMc, bool isPrimary,
                      uint32_t pitchPx, bool isRestore,
                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
-                     uint32_t targetSwizzle) {
+                     uint32_t targetSwizzle, bool targetDcc, uint32_t targetVmid) {
 	if (!hubps || nHubps == 0u || nHubps > 4u || otg >= DCN41_NUM_PIPES || targetMc == 0ull) {
 		return false;
 	}
-	const uint32_t effSw = isRestore ? 0u : targetSwizzle;
+	const uint32_t effSw   = isRestore ? 0u : targetSwizzle;
+	const bool     effDcc  = isRestore ? false : targetDcc;
+	const uint32_t effVmid = isRestore ? 0u : targetVmid;
 	if (effSw != 0u && effSw != 3u) {
 		return false;
 	}
 	if (effSw == 3u && !dispTiledScanoutEnabled()) {
+		return false;
+	}
+	if (effDcc) {
+		if (effSw != 3u || effVmid != 15u || !dispDccScanoutEnabled()) {
+			return false;
+		}
+	} else if (effVmid != 0u) {
 		return false;
 	}
 	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || gDcn.d.magic != DCN41_DEV_MAGIC) {
@@ -734,28 +788,36 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		}
 	}
 	bool swWillChange = false;
+	bool dccWillChange = false;
+	bool vmidWillChange = false;
 	for (uint32_t i = 0u; i < nHubps; ++i) {
-		if (pipe_needs_swizzle_update(hubps[i], effSw)) {
-			swWillChange = true;
-			break;
-		}
+		if (pipe_needs_swizzle_update(hubps[i], effSw))   swWillChange = true;
+		if (pipe_needs_dcc_update(hubps[i], effDcc))      dccWillChange = true;
+		if (pipe_needs_vmid_update(hubps[i], effVmid))    vmidWillChange = true;
 	}
+	const bool surfaceModeWillChange = swWillChange || dccWillChange || vmidWillChange;
 	PipeSurfaceDmlSnap dmlSnap {};
-	if (swWillChange) {
-		const bool haveSnap = dispFetchPipeSurfaceDml(dispIdx, static_cast<uint8_t>(effSw), &dmlSnap);
+	if (surfaceModeWillChange || isRestore) {
+		const bool haveSnap = dispFetchPipeSurfaceDml(dispIdx, static_cast<uint8_t>(effSw), &dmlSnap, effDcc);
 		if (effSw == 3u && !haveSnap) {
+			releaseFastLease();
+			return false;
+		}
+		if (effDcc && (!haveSnap || !dmlSnap.dcc || !dmlSnap.mcache[0].valid ||
+		               (nHubps > 1u && !dmlSnap.mcache[1].valid))) {
 			releaseFastLease();
 			return false;
 		}
 	}
 
-	// Lock OTG_MASTER_UPDATE_LOCK outside disp_pipe_lock() whenever switching tiling, HDR10 FP16 PQ,
-	// format, or multi-pipe ODM so HUBP TILING_CONFIG, RQ/DLG/TTU, CNVC, and MPCC_OGAM latch atomically.
-	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition || swWillChange;
+	// Lock OTG_MASTER_UPDATE_LOCK outside disp_pipe_lock() whenever switching tiling, DCC/mcache,
+	// VMID, HDR10 FP16 PQ, format, or multi-pipe ODM so HUBP and MPCC registers latch atomically.
+	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition ||
+	                        surfaceModeWillChange || isRestore;
 	bool lockedOtg = false;
 	if (useOtgLock) {
 		lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
-		if (!lockedOtg && (fmtWillChange || hdr10Fp16Transition || swWillChange)) {
+		if (!lockedOtg && (fmtWillChange || hdr10Fp16Transition || surfaceModeWillChange)) {
 			releaseFastLease();
 			return false;
 		}
@@ -799,7 +861,9 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			if (dcn41_hubp_require_supported_tiling(&gDcn.d, hubps[0]) != DCN41_OK) break;
 			ok = program_single_hubp_flip_atomic(
 			    hubps[0], targetMc, pitchPx, targetCnvcFmt, swapRb,
-			    effSw, swWillChange, dmlSnap.valid ? &dmlSnap : nullptr,
+			    effSw, surfaceModeWillChange || isRestore, effDcc,
+			    dccWillChange || isRestore, effVmid,
+			    dmlSnap.valid ? &dmlSnap : nullptr,
 			    &pitchChanged, &fmtChanged, lockedOtg);
 		} else {
 			bool tileOk = true;
@@ -812,9 +876,13 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			if (!tileOk) break;
 			ok = true;
 			for (uint32_t i = 0u; i < nHubps; ++i) {
-				if (swWillChange) {
+				if (surfaceModeWillChange || isRestore) {
 					gDcn.tag = "dispsw";
 					if (dcn41_hubp_set_sw_mode(&gDcn.d, hubps[i], effSw) != DCN41_OK) {
+						ok = false;
+					}
+					if (ok && (dccWillChange || isRestore) &&
+					    !apply_pipe_dcc_mcache_locked(hubps[i], i, effDcc, dmlSnap.valid ? &dmlSnap : nullptr)) {
 						ok = false;
 					}
 					if (ok && dmlSnap.valid && !apply_pipe_dml_snap_locked(hubps[i], i, dmlSnap)) {
@@ -827,7 +895,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 				if (ok && !program_hubp_pitch_if_needed(hubps[i], pitchPx, &pitchChanged)) {
 					ok = false;
 				}
-				if (ok && dcn41_hubp_program_flip(&gDcn.d, hubps[i], targetMc, 0u, false, false) != DCN41_OK) {
+				if (ok && dcn41_hubp_program_flip(&gDcn.d, hubps[i], targetMc, effVmid, false, false) != DCN41_OK) {
 					ok = false;
 				}
 			}
@@ -844,16 +912,25 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 
 	bool fams2Disarm = false;
 	if (!isRestore && ok && isPrimary && dispIdx == 0u) {
-		if ((pitchChanged || fmtChanged || swWillChange || effSw != 0u) && dcn_fams2_flip_route() != 0u) {
-			// Primary pitch, BPP/format, or tiling diverged from DML-solved linear FAMS2 parameters; disarm outside locks.
+		if ((pitchChanged || fmtChanged || surfaceModeWillChange || effSw != 0u || effDcc) &&
+		    dcn_fams2_flip_route() != 0u) {
+			// Primary pitch, BPP/format, tiling, or Inline DCC diverged from linear FAMS2 parameters; disarm outside locks.
 			fams2Disarm = true;
-		} else if (nHubps == 1u && effSw == 0u) {
+		} else if (nHubps == 1u && effSw == 0u && !effDcc) {
 			fams2Disarm = !disp_fams2_passthrough_flip(otg, targetMc);
 			recoverVupdateAckUnderTxn(otg, false);
 		}
 	}
 	releaseFastLease();
-	if (!isRestore && ok && swWillChange && effSw == 3u && dispIdx < 4u) {
+	if (!isRestore && ok && effDcc && dccWillChange && dispIdx < 4u) {
+		static volatile uint32_t gDccFlipLogMask = 0u;
+		if ((__atomic_fetch_or(&gDccFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
+			RDNA4LOG("disp-pipe: disp=%u OTG%u HUBP%u switched to GFX12 Inline DCC VMID=%u scanout (va=%#llx pitch=%u mcache=%u/%u@%u)",
+			         dispIdx, otg, hubps[0], effVmid, static_cast<unsigned long long>(targetMc), pitchPx,
+			         dmlSnap.mcache[0].mcacheIdFirst, dmlSnap.mcache[0].mcacheIdSecond,
+			         dmlSnap.mcache[0].splitLocation);
+		}
+	} else if (!isRestore && ok && swWillChange && effSw == 3u && !effDcc && dispIdx < 4u) {
 		static volatile uint32_t gTiledFlipLogMask = 0u;
 		if ((__atomic_fetch_or(&gTiledFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
 			RDNA4LOG("disp-pipe: disp=%u OTG%u HUBP%u switched to SW_64KB_2D tiled scanout (mc=%#llx pitch=%u)",

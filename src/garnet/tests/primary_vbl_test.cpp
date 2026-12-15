@@ -193,16 +193,22 @@ void test_display_pipe_plane_format_resolution() {
     expect(rdna4dcn::resolve_otg_plane_format(odmPartnerCnvcSkewHubp, odmPartnerCnvcSkewCnvc, 2u) == 0u,
            "2:1 ODM partner pipe HUBP!=CNVC skew fails closed");
 
-    expect(rdna4dcn::pipe_geom_swizzle_compatible(0u, 0u, false),
+    expect(rdna4dcn::pipe_geom_swizzle_compatible(0u, 0u, false, false),
            "primary/secondary SW_LINEAR without DCC is admitted");
-    expect(rdna4dcn::pipe_geom_swizzle_compatible(3u, 3u, false),
+    expect(!rdna4dcn::pipe_geom_swizzle_compatible(0u, 0u, true, true),
+           "SW_LINEAR with inline DCC fails closed");
+    expect(rdna4dcn::pipe_geom_swizzle_compatible(3u, 3u, false, false),
            "primary/secondary SW_64KB_2D without DCC is admitted");
-    expect(!rdna4dcn::pipe_geom_swizzle_compatible(3u, 0u, false),
+    expect(rdna4dcn::pipe_geom_swizzle_compatible(3u, 3u, true, true),
+           "primary/secondary SW_64KB_2D with GFX12 inline DCC is admitted");
+    expect(!rdna4dcn::pipe_geom_swizzle_compatible(3u, 0u, false, false),
            "2:1 ODM partner swizzle mismatch (SW_64KB_2D vs SW_LINEAR) fails closed");
-    expect(!rdna4dcn::pipe_geom_swizzle_compatible(1u, 1u, false),
+    expect(!rdna4dcn::pipe_geom_swizzle_compatible(3u, 3u, true, false),
+           "2:1 ODM partner inline DCC mismatch fails closed");
+    expect(!rdna4dcn::pipe_geom_swizzle_compatible(1u, 1u, false, false),
            "unsupported swizzle mode fails closed");
-    expect(!rdna4dcn::pipe_geom_swizzle_compatible(3u, 3u, true),
-           "inline DCC active without explicit support fails closed");
+    expect(!rdna4dcn::pipe_geom_swizzle_compatible(1u, 1u, true, true),
+           "unsupported swizzle mode with DCC fails closed");
 }
 
 void test_primary_short_hpd_link_loss_and_port_swap() {

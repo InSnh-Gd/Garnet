@@ -20,8 +20,12 @@ constexpr uint64_t kVramPageSize           = 4096ull;
 constexpr uint64_t kTiled64kAlign          = 65536ull;
 constexpr uint8_t  kSwizzleLinear          = 0u;
 constexpr uint8_t  kSwizzle64k2d           = 3u;
+constexpr uint8_t  kDccMaxBlock64B         = 0u;
+constexpr uint8_t  kDccMaxBlock128B        = 1u;
+constexpr uint8_t  kDccMaxBlock256B        = 2u;
 constexpr uint32_t kTiledMinDimPx          = 64u;
 constexpr uint64_t kMaxIoAccelBoBytes      = 512ull << 20;
+constexpr uint64_t kDccGartWindowBytes     = 128ull << 20; // Dedicated VMID 0 GART PTE.D=1 window for SDMA7 DCC detile/tile.
 constexpr uint64_t kVisHeadroomBytes       = 64ull << 20; // Preserve visible headroom on Full-BAR before spilling to hi.
 constexpr uint64_t kProducerWaitTimeoutNs  = 2000000000ull; // 2000 ms bounded wait on producer timeline.
 constexpr uint32_t kPagingStageChunkBytes  = 16u * 1024u * 1024u;
@@ -36,6 +40,11 @@ constexpr bool ioaccel_res_boot_enabled(bool argPresent, uint32_t argVal) {
 
 // Default-ON unless garnet-tiled-scanout=0 is passed on boot-args.
 constexpr bool tiled_scanout_boot_enabled(bool argPresent, uint32_t argVal) {
+    return garnetboot::on_unless_zero(argPresent, argVal);
+}
+
+// Default-ON unless garnet-dcc-scanout=0 is passed on boot-args.
+constexpr bool dcc_scanout_boot_enabled(bool argPresent, uint32_t argVal) {
     return garnetboot::on_unless_zero(argPresent, argVal);
 }
 
@@ -266,43 +275,78 @@ constexpr Tiled64k2dLayout compute_tiled_64k_2d_layout(uint32_t width, uint32_t 
     };
 }
 
-constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode) {
-    return (code & 0x0000FFFFu) | ((static_cast<uint32_t>(swizzleMode) & 0x7u) << 16);
+constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode,
+                                        bool dcc = false,
+                                        uint8_t dccMaxBlk = kDccMaxBlock256B) {
+    uint32_t st = (code & 0x0000FFFFu) | ((static_cast<uint32_t>(swizzleMode) & 0x7u) << 16);
+    if (dcc && swizzleMode == kSwizzle64k2d) {
+        st |= (1u << 19) | ((static_cast<uint32_t>(dccMaxBlk) & 0x3u) << 20);
+    }
+    return st;
 }
 
-// Negotiate swizzle mode on IOACCEL_RES_IMPORT with cross-process safety:
+// Negotiate swizzle mode and GFX12 Inline DCC on IOACCEL_RES_IMPORT with cross-process safety:
 //   - If an existing BO is SW_64KB_2D and importer omits ALLOW_TILED_64K_2D, reject (return false)
 //     so the linear-only importer falls back to standin + SDMA7 detile pageoff.
-//   - If an existing BO is SW_LINEAR, preserve linear (never reinterpret existing linear as tiled).
-//   - For new BOs, admit SW_64KB_2D iff kernelTiledOn && clientAllowsTiled && infer_tiled_scanout_bpe != 0.
-constexpr bool resolve_import_swizzle(bool kernelTiledOn, bool clientAllowsTiled,
-                                      bool hasExistingBo, uint8_t existingSwMode,
-                                      uint32_t width, uint32_t height, uint32_t surfBpr,
-                                      uint32_t *outBpe, uint8_t *outSwMode) {
+//   - If an existing BO is DCC-compressed and importer omits ALLOW_DCC_64K_2D, reject (return false)
+//     so non-DCC importers never alias a DCC BO without PTE.DCC=1.
+//   - If an existing BO is SW_LINEAR, preserve linear (never reinterpret existing linear as tiled/DCC).
+//   - For new BOs, admit SW_64KB_2D iff kernelTiledOn && clientAllowsTiled && infer_tiled_scanout_bpe != 0,
+//     and admit Inline DCC iff additionally kernelDccOn && clientAllowsDcc.
+constexpr bool resolve_import_swizzle_dcc(bool kernelTiledOn, bool kernelDccOn,
+                                          bool clientAllowsTiled, bool clientAllowsDcc,
+                                          bool clientPrefers128B,
+                                          bool hasExistingBo, uint8_t existingSwMode,
+                                          bool existingDcc, uint8_t existingDccMaxBlk,
+                                          uint32_t width, uint32_t height, uint32_t surfBpr,
+                                          uint32_t *outBpe, uint8_t *outSwMode,
+                                          bool *outDcc, uint8_t *outDccMaxBlk) {
+    if (outBpe) *outBpe = 0u;
+    if (outSwMode) *outSwMode = kSwizzleLinear;
+    if (outDcc) *outDcc = false;
+    if (outDccMaxBlk) *outDccMaxBlk = kDccMaxBlock256B;
+
     if (hasExistingBo) {
         if (existingSwMode == kSwizzle64k2d) {
             if (!clientAllowsTiled) return false;
+            if (existingDcc && !clientAllowsDcc) return false;
             const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
             if (bpe == 0u) return false;
             if (outBpe) *outBpe = bpe;
             if (outSwMode) *outSwMode = kSwizzle64k2d;
+            if (outDcc) *outDcc = existingDcc;
+            if (outDccMaxBlk) {
+                *outDccMaxBlk = existingDcc ? existingDccMaxBlk : kDccMaxBlock256B;
+            }
             return true;
         }
-        if (outBpe) *outBpe = 0u;
-        if (outSwMode) *outSwMode = kSwizzleLinear;
+        if (existingDcc) return false;
         return true;
     }
     if (kernelTiledOn && clientAllowsTiled) {
         const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
         if (bpe != 0u) {
+            const bool useDcc = kernelDccOn && clientAllowsDcc;
             if (outBpe) *outBpe = bpe;
             if (outSwMode) *outSwMode = kSwizzle64k2d;
+            if (outDcc) *outDcc = useDcc;
+            if (outDccMaxBlk) {
+                *outDccMaxBlk = (useDcc && clientPrefers128B) ? kDccMaxBlock128B
+                                                              : kDccMaxBlock256B;
+            }
             return true;
         }
     }
-    if (outBpe) *outBpe = 0u;
-    if (outSwMode) *outSwMode = kSwizzleLinear;
     return true;
+}
+
+constexpr bool resolve_import_swizzle(bool kernelTiledOn, bool clientAllowsTiled,
+                                      bool hasExistingBo, uint8_t existingSwMode,
+                                      uint32_t width, uint32_t height, uint32_t surfBpr,
+                                      uint32_t *outBpe, uint8_t *outSwMode) {
+    return resolve_import_swizzle_dcc(kernelTiledOn, false, clientAllowsTiled, false, false,
+                                      hasExistingBo, existingSwMode, false, kDccMaxBlock256B,
+                                      width, height, surfBpr, outBpe, outSwMode, nullptr, nullptr);
 }
 
 // ---- Full-BAR vs Small-BAR placement policy --------------------------------

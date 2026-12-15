@@ -884,16 +884,26 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
 #define RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS (1u << 0)
 #define RDNA4N_IOACCEL_IMPORT_F_WRITABLE            (1u << 1)
 #define RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D  (1u << 2)
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D    (1u << 3)
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B      (1u << 4)
 
 /* rdna4n_ioaccel_res_import_out.status layout:
  *   bits [15:0]  = RDNA4N_IOACCEL_RES_* status code (0 = OK)
  *   bits [18:16] = swizzle mode (0 = SW_LINEAR, 3 = SW_64KB_2D)
- * Backward-compatible: linear OK remains 0. */
+ *   bit  [19]    = GFX12 Inline DCC enabled (only valid when swizzle == 3)
+ *   bits [21:20] = DCC max compressed block size (1 = 128B, 2 = 256B; 0 when DCC=0)
+ * Backward-compatible: linear OK remains 0; non-DCC tiled OK has bit 19 == 0. */
 #define RDNA4N_IOACCEL_STATUS_CODE_MASK             0x0000FFFFu
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT         16u
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK          0x7u
+#define RDNA4N_IOACCEL_STATUS_DCC_BIT               (1u << 19)
+#define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT     20u
+#define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK      0x3u
 #define RDNA4N_IOACCEL_SW_LINEAR                    0u
 #define RDNA4N_IOACCEL_SW_64KB_2D                   3u
+#define RDNA4N_IOACCEL_DCC_BLK_64B                  0u
+#define RDNA4N_IOACCEL_DCC_BLK_128B                 1u
+#define RDNA4N_IOACCEL_DCC_BLK_256B                 2u
 
 #define RDNA4N_IOACCEL_SYNC_OP_PUBLISH_WRITE 1u
 #define RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED     2u

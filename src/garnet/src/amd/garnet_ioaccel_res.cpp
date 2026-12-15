@@ -42,6 +42,8 @@
 #include "../GarnetMetalOps.h"
 #include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
+#include "garnet_display_vm.h"
+#include "garnet_display_vm_pure.h"
 #include "garnet_ioaccel_offsets_pure.h"
 #include "garnet_ioaccel_res_pure.h"
 #include "garnet_latch_pure.h"
@@ -103,6 +105,8 @@ struct GarnetSharedVramBo {
     uint32_t          iosurface_id           { 0u };
     uint8_t           swizzle_mode           { kSwizzleLinear };
     uint8_t           bpe                    { 4u };
+    bool              dcc                    { false };
+    uint8_t           dcc_max_block          { kDccMaxBlock256B };
     bool              vis                    { false };
     bool              was_shared             { false };
     bool              vram_valid             { false };
@@ -206,6 +210,9 @@ IOLock            *gMetaInitLock      { nullptr };
 IOLock            *gResRegLock        { nullptr };
 IOLock            *gGartSlotLock      { nullptr };
 IOLock            *gIovaCacheLock     { nullptr };
+IOLock            *gDccGartLock       { nullptr };
+uint64_t           gDccGartBaseMc     { 0ull };
+uint64_t           gDccGartBytes      { 0ull };
 PmapFindPhysFn     gPmapFindPhysFn      { nullptr };
 garnet_pmap_t     *gKernelPmapPtr       { nullptr };
 ProcUniqueIdFn     gProcUniqueIdFn      { nullptr };
@@ -336,6 +343,12 @@ void ensure_locks() {
     if (!__atomic_load_n(&gIovaCacheLock, __ATOMIC_ACQUIRE)) {
         IOLock *l = IOLockAlloc();
         if (l && !OSCompareAndSwapPtr(nullptr, l, &gIovaCacheLock)) {
+            IOLockFree(l);
+        }
+    }
+    if (!__atomic_load_n(&gDccGartLock, __ATOMIC_ACQUIRE)) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gDccGartLock)) {
             IOLockFree(l);
         }
     }
@@ -1502,6 +1515,17 @@ IOReturn ensure_gart_paging_arena(BringupContext &ctx) {
     const uint64_t baseMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
     ctx.gmc.gart_bump_offset += arenaBytes;
 
+    // Reserve a dedicated 64 KiB-aligned VMID 0 GART window for GFX12 Inline DCC
+    // SDMA7 detile/tile (requires PTE.DCC=1 on the tiled VRAM address) while preserving
+    // >= 64 MiB headroom for static rings/fences/UMQ/S3.
+    const uint64_t dccOff = align_up_64k(ctx.gmc.gart_bump_offset);
+    if (dccOff != 0ull && ctx.gmc.gart_size > dccOff &&
+        (ctx.gmc.gart_size - dccOff) >= (kDccGartWindowBytes + kHeadroomBytes)) {
+        gDccGartBaseMc = ctx.gmc.gart_start + dccOff;
+        gDccGartBytes  = kDccGartWindowBytes;
+        ctx.gmc.gart_bump_offset = dccOff + kDccGartWindowBytes;
+    }
+
     {
         ScopedLock sl(gGartSlotLock);
         if (!gGartSlots.init(baseMc, numSlots, garnet_dma::kGartPagingSlotBytes)) {
@@ -1509,11 +1533,13 @@ IOReturn ensure_gart_paging_arena(BringupContext &ctx) {
         }
     }
     __atomic_store_n(&gGartArenaReady, 1u, __ATOMIC_RELEASE);
-    IORES_LOG("VMID 0 multi-slot GART paging arena ready: %u x %llu MiB = %llu MiB @ mc %#llx",
+    IORES_LOG("VMID 0 multi-slot GART paging arena ready: %u x %llu MiB = %llu MiB @ mc %#llx (dcc_win=%llu MiB @ %#llx)",
               numSlots,
               static_cast<unsigned long long>(garnet_dma::kGartPagingSlotBytes >> 20),
               static_cast<unsigned long long>(arenaBytes >> 20),
-              static_cast<unsigned long long>(baseMc));
+              static_cast<unsigned long long>(baseMc),
+              static_cast<unsigned long long>(gDccGartBytes >> 20),
+              static_cast<unsigned long long>(gDccGartBaseMc));
     sync_iova_telemetry_locked(false, false);
     return kIOReturnSuccess;
 }
@@ -1916,6 +1942,8 @@ struct PagingSnap {
     uint32_t            plane_count { 1u };
     uint8_t             swizzle_mode{ kSwizzleLinear };
     uint8_t             bpe         { 4u };
+    bool                dcc         { false };
+    uint8_t             dcc_max_block{ kDccMaxBlock256B };
     bool                vis         { false };
     bool                gpu_dirty   { false };
     bool                vram_valid  { false };
@@ -1993,6 +2021,76 @@ bool tiled_scanout_enabled() {
     return tiled_scanout_boot_enabled(present, arg);
 }
 
+bool dcc_scanout_enabled() {
+    return tiled_scanout_enabled() && display_vm_dcc_scanout_enabled();
+}
+
+// Program the dedicated VMID 0 GART DCC window with VRAM-only PTE.DCC=1 entries
+// so kernel SDMA7 COPY_TILED_SUB_WINDOW can decompress (READ_CM=2) or write
+// uncompressed DCC (WRITE_CM=2) without touching SysMem with PTE.DCC=1.
+// Caller MUST hold gDccGartLock (strictly outside gGartSlotLock and Ranks 0..4).
+IOReturn map_vram_dcc_gart_window_locked(BringupContext &ctx, uint64_t vramMc,
+                                         uint64_t sizeBytes, uint32_t *outMappedPages) {
+    if (outMappedPages) *outMappedPages = 0u;
+    if (!ctx.dev || !ctx.gmc.inited || gDccGartBaseMc == 0ull || gDccGartBytes == 0ull) {
+        return kIOReturnNotReady;
+    }
+    const uint64_t alignedSize = align_up_page(sizeBytes);
+    if (alignedSize == 0ull || alignedSize > gDccGartBytes ||
+        (vramMc & (kTiled64kAlign - 1ull)) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    if (!garnetdispvm::vram_range_ok(vramMc, alignedSize, ctx.gmc.vram_start, ctx.gmc.real_vram_size)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t nPages = static_cast<uint32_t>(alignedSize >> kPageShift);
+    const uint64_t firstPte = (gDccGartBaseMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
+        return kIOReturnNoSpace;
+    }
+    constexpr uint64_t kVramDccRwPte =
+        PTEFlags::VALID | PTEFlags::READABLE | PTEFlags::WRITEABLE |
+        PTEFlags::IS_PTE | PTEFlags::DCC_GFX12;
+    for (uint32_t i = 0u; i < nPages; ++i) {
+        uint64_t walkerPa = 0ull;
+        if (!garnetdispvm::vram_mc_to_walker_pa(
+                vramMc + static_cast<uint64_t>(i) * kPage,
+                ctx.gmc.vram_start, ctx.gmc.real_vram_size, ctx.gmc.vram_base_offset, &walkerPa)) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t pte = (walkerPa & garnetdispvm::kPteAddrMask) | kVramDccRwPte;
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
+    }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    if (fl != kIOReturnSuccess) return fl;
+    if (outMappedPages) *outMappedPages = nPages;
+    return kIOReturnSuccess;
+}
+
+void unmap_vram_dcc_gart_window_locked(BringupContext &ctx, uint32_t mappedPages) {
+    if (!ctx.dev || !ctx.gmc.inited || gDccGartBaseMc == 0ull || mappedPages == 0u) return;
+    const uint64_t firstPte = (gDccGartBaseMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(mappedPages) * 8ull)) return;
+    for (uint32_t i = 0u; i < mappedPages; ++i) {
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, 0ull);
+    }
+    if (n1c_hung()) return;
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (gfxGuard.ok()) {
+        ScopedLock tlb(gTlbLock);
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        (void)gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    }
+}
+
 IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &lease,
                                    const PagingSnap &sn, bool vramToSys) {
     if (!lease.rec || !lease.rec->dma.valid() || !sn.md) return kIOReturnNotReady;
@@ -2018,11 +2116,38 @@ IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &l
     IOReturn kr = ensure_gart_paging_arena(ctx);
     if (kr != kIOReturnSuccess) return kr;
 
+    const bool useDcc = sn.dcc;
+    uint64_t tiledAddrMc = sn.gpu_mc;
+    uint32_t dccMappedPages = 0u;
+    bool dccLockHeld = false;
+    if (useDcc) {
+        if (!gDccGartLock || gDccGartBaseMc == 0ull) return kIOReturnNotReady;
+        IOLockLock(gDccGartLock);
+        dccLockHeld = true;
+        kr = map_vram_dcc_gart_window_locked(ctx, sn.gpu_mc, sn.size, &dccMappedPages);
+        if (kr != kIOReturnSuccess) {
+            IOLockUnlock(gDccGartLock);
+            return kr;
+        }
+        tiledAddrMc = gDccGartBaseMc;
+    }
+
+    auto cleanupDcc = [&]() {
+        if (dccLockHeld) {
+            if (dccMappedPages != 0u) {
+                unmap_vram_dcc_gart_window_locked(ctx, dccMappedPages);
+                dccMappedPages = 0u;
+            }
+            IOLockUnlock(gDccGartLock);
+            dccLockHeld = false;
+        }
+    };
+
     const bool allowWarm = !lease.transient && (lease.rec->boKey != 0ull);
     const uint64_t maxChunkBytes = static_cast<uint64_t>(kStageMaxPages - 1u) * kPage;
-    if (maxChunkBytes < sn.surf_bpr) return kIOReturnNoMemory;
+    if (maxChunkBytes < sn.surf_bpr) { cleanupDcc(); return kIOReturnNoMemory; }
     const uint32_t rowsPerBatch = static_cast<uint32_t>(maxChunkBytes / sn.surf_bpr);
-    if (rowsPerBatch == 0u) return kIOReturnNoMemory;
+    if (rowsPerBatch == 0u) { cleanupDcc(); return kIOReturnNoMemory; }
 
     uint32_t row = 0u;
     while (row < sn.height) {
@@ -2037,33 +2162,36 @@ IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &l
         garnet_dma::GartSlotAcquire acq {};
         kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
                                        nPages, allowWarm, &acq);
-        if (kr != kIOReturnSuccess) return kr;
+        if (kr != kIOReturnSuccess) { cleanupDcc(); return kr; }
 
         uint32_t pgOff = 0u;
         kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, sysBase, sysSpan, &pgOff);
         if (kr != kIOReturnSuccess) {
             ScopedLock sl(gGartSlotLock);
             gGartSlots.release(acq.slotIndex, false);
+            cleanupDcc();
             return kr;
         }
 
         SDMATiledSubWindowOp op {};
-        op.tiled_mc              = sn.gpu_mc;
-        op.linear_mc             = acq.slotMc + pgOff;
-        op.tiled_x               = 0u;
-        op.tiled_y               = row;
-        op.tiled_width           = sn.width;
-        op.tiled_height          = sn.height;
-        op.linear_x              = 0u;
-        op.linear_y              = 0u;
-        op.linear_pitch_px       = linearPitchPx;
-        op.linear_slice_pitch_px = linearPitchPx * batch;
-        op.copy_width            = sn.width;
-        op.copy_height           = batch;
-        op.bpe                   = sn.bpe;
-        op.swizzle_mode          = kSDMA7Sw64k2d;
-        op.detile                = vramToSys;
-        op.dcc                   = false;
+        op.tiled_mc                 = tiledAddrMc;
+        op.linear_mc                = acq.slotMc + pgOff;
+        op.tiled_x                  = 0u;
+        op.tiled_y                  = row;
+        op.tiled_width              = sn.width;
+        op.tiled_height             = sn.height;
+        op.linear_x                 = 0u;
+        op.linear_y                 = 0u;
+        op.linear_pitch_px          = linearPitchPx;
+        op.linear_slice_pitch_px    = linearPitchPx * batch;
+        op.copy_width               = sn.width;
+        op.copy_height              = batch;
+        op.bpe                      = sn.bpe;
+        op.swizzle_mode             = kSDMA7Sw64k2d;
+        op.detile                   = vramToSys;
+        op.dcc                      = useDcc;
+        op.dcc_max_compressed_block = sn.dcc_max_block;
+        op.dcc_data_format          = kSDMA7ColorFmtInvalid; // Format-agnostic uncompressed DCC metadata (WRITE_CM=2) on pageon; READ_CM=2 decompress on pageoff.
 
         const uint64_t t0 = n1c_now_ns();
         kr = n1c_sdma_copy_tiled_locked(ctx, op, 2000000ull);
@@ -2075,9 +2203,10 @@ IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &l
             ScopedLock sl(gGartSlotLock);
             gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
         }
-        if (kr != kIOReturnSuccess) return kr;
+        if (kr != kIOReturnSuccess) { cleanupDcc(); return kr; }
         row += batch;
     }
+    cleanupDcc();
     return kIOReturnSuccess;
 }
 
@@ -2236,7 +2365,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                  uint64_t allocBytes, GarnetSharedVramBo **outCallerBo,
                                  uint64_t alignBytes = kVramPageSize,
                                  uint8_t swizzleMode = kSwizzleLinear,
-                                 uint8_t bpe = 4u) {
+                                 uint8_t bpe = 4u,
+                                 bool dcc = false,
+                                 uint8_t dccMaxBlock = kDccMaxBlock256B) {
     if (outCallerBo) *outCallerBo = nullptr;
     if (!vmSelf || !gCtx || !gCtx->dev || !gCtx->gmc.inited || !gResRegLock) {
         return kIOReturnNotReady;
@@ -2478,9 +2609,11 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     bo->was_shared = (callerUid == 0ull);
     bo->gpu_mc       = vramAlloc.gpu_va;
     bo->size         = vramAlloc.size;
-    bo->swizzle_mode = swizzleMode;
-    bo->bpe          = bpe;
-    bo->vis          = allocatedVis;
+    bo->swizzle_mode  = swizzleMode;
+    bo->bpe           = bpe;
+    bo->dcc           = (swizzleMode == kSwizzle64k2d) && dcc;
+    bo->dcc_max_block = bo->dcc ? dccMaxBlock : kDccMaxBlock256B;
+    bo->vis           = allocatedVis;
 
     GarnetSharedVramBo *winner = nullptr;
     GarnetSharedVramBo *dropDup = nullptr;
@@ -3202,6 +3335,8 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.swizzle_mode = e->bo->swizzle_mode;
         sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
+        sn.dcc          = e->bo->dcc;
+        sn.dcc_max_block = e->bo->dcc_max_block;
         sn.vis          = e->bo->vis;
         sn.vram_valid = e->bo->vram_valid;
         sn.last_seed  = e->bo->last_synced_seed;
@@ -3252,6 +3387,8 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
         sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.swizzle_mode = e->bo->swizzle_mode;
         sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
+        sn.dcc          = e->bo->dcc;
+        sn.dcc_max_block = e->bo->dcc_max_block;
         sn.vis          = e->bo->vis;
         sn.gpu_dirty  = e->bo->gpu_dirty;
         sn.write_gen  = e->bo->write_gen;
@@ -3501,6 +3638,16 @@ void s3_evict_iova_cache() {
         }
     }
 
+    // Clear the dedicated VMID 0 DCC GART window PTEs and tear down MMHUB VMID 15
+    // display GPUVM tables before VRAM eviction / driver teardown.
+    if (gDccGartLock && gDccGartBaseMc != 0ull && gDccGartBytes != 0ull &&
+        gCtx && gCtx->dev && gCtx->gmc.inited) {
+        ScopedLock dl(gDccGartLock);
+        const uint32_t dccPages = static_cast<uint32_t>(gDccGartBytes >> kPageShift);
+        unmap_vram_dcc_gart_window_locked(*gCtx, dccPages);
+    }
+    display_vm_teardown(n1c_hung());
+
     const bool quarantine = n1c_hung();
     if (evicted) {
         for (uint32_t i = 0u; i < nEvicted; ++i) {
@@ -3702,7 +3849,10 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         return kIOReturnBadArgument;
     }
     const bool clientAllowsTiled = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D) != 0u;
-    const bool kernelTiledOn = tiled_scanout_enabled();
+    const bool clientAllowsDcc   = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D) != 0u;
+    const bool clientPrefers128B = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B) != 0u;
+    const bool kernelTiledOn     = tiled_scanout_enabled();
+    const bool kernelDccOn       = dcc_scanout_enabled();
 
     // Initialize meta cache strictly OUTSIDE gResRegLock (never nest gMetaInitLock under gResRegLock).
     const bool metaReady = ensure_meta_cache();
@@ -3717,6 +3867,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     uint64_t lazyAllocAlign = kVramPageSize;
     uint8_t  lazySwizzle    = kSwizzleLinear;
     uint8_t  lazyBpe        = 4u;
+    bool     lazyDcc        = false;
+    uint8_t  lazyDccMaxBlk  = kDccMaxBlock256B;
     GarnetSharedVramBo *lazyBo = nullptr;
 
     // Phase 1: locate caller-owned entry; if its GarnetVidMemory has not yet had
@@ -3785,9 +3937,15 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
 
         uint32_t negBpe = 0u;
         uint8_t negSw = kSwizzleLinear;
-        if (!resolve_import_swizzle(kernelTiledOn, clientAllowsTiled,
-                                    e->bo != nullptr, e->bo ? e->bo->swizzle_mode : kSwizzleLinear,
-                                    in->width, in->height, in->bpr, &negBpe, &negSw)) {
+        bool negDcc = false;
+        uint8_t negDccMaxBlk = kDccMaxBlock256B;
+        if (!resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
+                                        clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
+                                        e->bo != nullptr, e->bo ? e->bo->swizzle_mode : kSwizzleLinear,
+                                        e->bo ? e->bo->dcc : false,
+                                        e->bo ? e->bo->dcc_max_block : kDccMaxBlock256B,
+                                        in->width, in->height, in->bpr,
+                                        &negBpe, &negSw, &negDcc, &negDccMaxBlk)) {
             out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
             return kIOReturnBadArgument;
         }
@@ -3806,6 +3964,15 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 }
                 negSw = kSwizzleLinear;
                 negBpe = 0u;
+                negDcc = false;
+            }
+        }
+        // Cap Inline DCC BOs to 128 MiB so every DCC BO fits in both a VMID 15
+        // display slot (kDisplayVaSlotStride) and the VMID 0 SDMA7 DCC GART window.
+        if (negDcc && !e->bo) {
+            const uint64_t effAlloc = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
+            if (effAlloc > kDccGartWindowBytes) {
+                negDcc = false;
             }
         }
 
@@ -3817,6 +3984,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyAllocAlign = wantAlign;
             lazySwizzle    = negSw;
             lazyBpe        = (negBpe != 0u) ? static_cast<uint8_t>(negBpe) : 4u;
+            lazyDcc        = negDcc;
+            lazyDccMaxBlk  = negDccMaxBlk;
             if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr) {
                 prepResObj = static_cast<OSObject *>(e->res_self);
                 prepResObj->retain();
@@ -3829,10 +3998,10 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     if (lazyVmSelf) {
         // Allocate the backing VRAM BO BEFORE IOAccelResource2::prepare() so
         // GarnetVidMemory::allocPhysical() aliases our negotiated swizzle/alignment
-        // (e.g. 64 KiB-aligned SW_64KB_2D) instead of pre-creating a linear BO.
+        // (e.g. 64 KiB-aligned SW_64KB_2D / Inline DCC) instead of pre-creating a linear BO.
         const IOReturn brc = ensure_vram_bo_unlocked(
             lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
-            lazyAllocAlign, lazySwizzle, lazyBpe);
+            lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk);
         if (brc != kIOReturnSuccess || !lazyBo) {
             if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
             if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
@@ -3841,7 +4010,16 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                               : RDNA4N_IOACCEL_RES_ERR_SDMA;
             return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;
         }
-        if (lazyBo->swizzle_mode == kSwizzle64k2d) {
+        if (lazyBo->dcc) {
+            static volatile uint32_t gDccAllocLogged = 0u;
+            if (__atomic_exchange_n(&gDccAllocLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                IORES_LOG("allocated GFX12 Inline DCC SW_64KB_2D VRAM BO: %ux%u bpe=%u maxBlk=%u mc=%#llx size=%llu",
+                          in->width, in->height, static_cast<unsigned>(lazyBo->bpe),
+                          static_cast<unsigned>(lazyBo->dcc_max_block),
+                          static_cast<unsigned long long>(lazyBo->gpu_mc),
+                          static_cast<unsigned long long>(lazyBo->size));
+            }
+        } else if (lazyBo->swizzle_mode == kSwizzle64k2d) {
             static volatile uint32_t gTiledAllocLogged = 0u;
             if (__atomic_exchange_n(&gTiledAllocLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
                 IORES_LOG("allocated SW_64KB_2D tiled VRAM BO: %ux%u bpe=%u mc=%#llx size=%llu",
@@ -3896,16 +4074,21 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             GarnetSharedVramBo *bo = e->bo;
             uint32_t finalBpe = 0u;
             uint8_t finalSw = kSwizzleLinear;
+            bool finalDcc = false;
+            uint8_t finalDccMaxBlk = kDccMaxBlock256B;
             uint32_t finalPitch = wantLinLay.vramPitch;
             uint64_t finalMinSize = wantLinLay.allocSize;
-            bool swOk = resolve_import_swizzle(kernelTiledOn, clientAllowsTiled,
-                                               true, bo->swizzle_mode,
-                                               in->width, in->height, in->bpr,
-                                               &finalBpe, &finalSw);
+            bool swOk = resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
+                                                   clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
+                                                   true, bo->swizzle_mode, bo->dcc, bo->dcc_max_block,
+                                                   in->width, in->height, in->bpr,
+                                                   &finalBpe, &finalSw, &finalDcc, &finalDccMaxBlk);
             if (swOk && finalSw == kSwizzle64k2d) {
                 const Tiled64k2dLayout tlay = compute_tiled_64k_2d_layout(
                     in->width, in->height, in->bpr, finalBpe, e->sysmem_len, e->plane_count);
                 if (!tlay.ok || (bo->gpu_mc & (kTiled64kAlign - 1ull)) != 0ull) {
+                    swOk = false;
+                } else if (finalDcc && bo->size > kDccGartWindowBytes) {
                     swOk = false;
                 } else {
                     finalPitch = tlay.vramPitch;
@@ -3962,9 +4145,11 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             sn.width        = bo->width;
             sn.height       = bo->height;
             sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
-            sn.swizzle_mode = bo->swizzle_mode;
-            sn.bpe          = bo->bpe ? bo->bpe : 4u;
-            sn.vis          = bo->vis;
+            sn.swizzle_mode  = bo->swizzle_mode;
+            sn.bpe           = bo->bpe ? bo->bpe : 4u;
+            sn.dcc           = bo->dcc;
+            sn.dcc_max_block = bo->dcc_max_block;
+            sn.vis           = bo->vis;
             sn.vram_valid   = bo->vram_valid;
             sn.last_seed    = bo->last_synced_seed;
 
@@ -4027,7 +4212,9 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     b.kind         = sn.vis ? kBoVis : kBoHi;
     b.mc           = sn.gpu_mc;
     b.size         = sn.size;
-    b.flags        = RDNA4N_GEM_VRAM_CLEARED | RDNA4N_GEM_VM_ALWAYS_VALID;
+    b.flags        = RDNA4N_GEM_VRAM_CLEARED | RDNA4N_GEM_VM_ALWAYS_VALID |
+                     (sn.dcc ? RDNA4N_GEM_GFX12_DCC : 0ull);
+    b.dcc          = sn.dcc ? 1u : 0u;
     retain_bo(sn.bo);       // Keep +1 ref across post-unlock gResRegLock readback (IOUserClientDefaultLocking=false).
     b.sharedVramBo = sn.bo; // Ownership of original +1 ref transfers to Session BO slot.
     IOLockUnlock(s->lock);
@@ -4040,7 +4227,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         out->fence_export_token = sn.bo->producer_fence_token;
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
-        out->status             = encode_import_status(RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode);
+        out->status             = encode_import_status(
+            RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode, sn.bo->dcc, sn.bo->dcc_max_block);
     }
     release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;
@@ -4235,9 +4423,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.width        = bo->width ? bo->width : e->width;
         sn.height       = bo->height ? bo->height : e->height;
         sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
-        sn.swizzle_mode = bo->swizzle_mode;
-        sn.bpe          = bo->bpe ? bo->bpe : 4u;
-        sn.vis          = bo->vis;
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
         sn.vram_valid = bo->vram_valid;
         sn.last_seed  = bo->last_synced_seed;
 
@@ -4347,6 +4537,8 @@ bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out) 
                               (bo->producer_signaled_gen >= bo->write_gen && bo->write_gen != 0ull) ||
                               seqReady;
         out->swizzle_mode   = bo->swizzle_mode;
+        out->dcc            = bo->dcc;
+        out->dcc_max_block  = bo->dcc_max_block;
         if (e->surf_ptr && gMeta.surfGetSeedFn != 0ull) {
             surfObj = static_cast<OSObject *>(e->surf_ptr);
             surfObj->retain();
@@ -4389,9 +4581,11 @@ bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
         sn.width        = bo->width ? bo->width : e->width;
         sn.height       = bo->height ? bo->height : e->height;
         sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
-        sn.swizzle_mode = bo->swizzle_mode;
-        sn.bpe          = bo->bpe ? bo->bpe : 4u;
-        sn.vis          = bo->vis;
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
         sn.vram_valid = bo->vram_valid;
         sn.gpu_dirty  = bo->gpu_dirty;
         sn.last_seed  = bo->last_synced_seed;
@@ -4481,9 +4675,11 @@ bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr) {
         sn.width        = bo->width ? bo->width : e->width;
         sn.height       = bo->height ? bo->height : e->height;
         sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
-        sn.swizzle_mode = bo->swizzle_mode;
-        sn.bpe          = bo->bpe ? bo->bpe : 4u;
-        sn.vis          = bo->vis;
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
         sn.vram_valid  = bo->vram_valid;
         sn.gpu_dirty   = bo->gpu_dirty;
         sn.write_gen   = bo->write_gen;

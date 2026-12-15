@@ -190,13 +190,25 @@ struct MockEnv {
     bool     hwLastSwapRb[4] {};
     bool     hwLastHdr10Fp16[4] {};
     uint32_t hwLastSwizzle[4] {};
+    bool     hwLastDcc[4] {};
+    uint32_t hwLastVmid[4] {};
     uint32_t dmlBppCalls = 0u;
     uint8_t  dmlBppByDisp[4] = { 4u, 4u, 4u, 4u };
     uint8_t  dmlSwByDisp[4]  = { 0u, 0u, 0u, 0u };
+    bool     dmlDccByDisp[4] = { false, false, false, false };
     bool     dmlShouldFail8Bpp = false;
     bool     dmlShouldFailTiled = false;
+    bool     dmlShouldFailDcc = false;
     bool     dmlAsyncDeferTiled = false;
     bool     tiledAllowed = true;
+    bool     dccAllowed = true;
+    bool     vmMapShouldFail = false;
+    uint32_t vmMapCalls = 0u;
+    uint32_t vmUnmapCalls = 0u;
+    std::unordered_map<uint64_t, int32_t> vmRefs;
+    std::unordered_map<uint64_t, uint32_t> vmLeakCount;
+    uint64_t nextVmVa = 0x0000001000000000ull;
+    std::unordered_map<uint64_t, uint64_t> vmVaByBo;
     uint32_t programFlipCalls = 0u;
     bool programFlipShouldFail = false;
     uint32_t restoreFallbackCalls = 0u;
@@ -523,6 +535,34 @@ struct MockEnv {
         return true;
     }
 
+    bool map_display_vm_bo(uint64_t boToken, uint64_t gpuMc, uint64_t sizeBytes,
+                           bool enableDcc, uint64_t *outGpuVa) {
+        (void)gpuMc;
+        (void)sizeBytes;
+        (void)enableDcc;
+        if (!outGpuVa) return false;
+        *outGpuVa = 0ull;
+        if (vmMapShouldFail || boToken == 0ull) return false;
+        vmMapCalls++;
+        vmRefs[boToken]++;
+        auto it = vmVaByBo.find(boToken);
+        if (it == vmVaByBo.end()) {
+            const uint64_t va = nextVmVa;
+            nextVmVa += (128ull << 20);
+            vmVaByBo[boToken] = va;
+            *outGpuVa = va;
+        } else {
+            *outGpuVa = it->second;
+        }
+        return true;
+    }
+
+    void unmap_display_vm_bo(uint64_t boToken, bool leak) {
+        vmUnmapCalls++;
+        vmRefs[boToken]--;
+        if (leak) vmLeakCount[boToken]++;
+    }
+
     void release_scanout_bo(uint64_t boToken, bool leak) {
         boReleaseCalls++;
         boRefs[boToken]--;
@@ -537,6 +577,8 @@ struct MockEnv {
         out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
         out->tiledDmlReady = (dmlSwByDisp[dispIdx] == 3u);
         out->tiledAllowed = tiledAllowed;
+        out->dccDmlReady = dmlDccByDisp[dispIdx];
+        out->dccAllowed = dccAllowed;
         if (dispIdx == 0u) {
             out->transitionBusy = transitionBusy;
             out->fmt            = primaryPlaneFmt;
@@ -551,32 +593,37 @@ struct MockEnv {
     }
 
     bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
-                                 uint8_t targetSwizzle = 0u) {
+                                 uint8_t targetSwizzle = 0u, bool targetDcc = false) {
         (void)pitchPx;
         const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
         if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u) ||
-            (targetSwizzle != 0u && targetSwizzle != 3u)) {
+            (targetSwizzle != 0u && targetSwizzle != 3u) ||
+            (targetDcc && targetSwizzle != 3u)) {
             return false;
         }
         dmlBppCalls++;
         if (targetBpp == 8u && dmlShouldFail8Bpp) return false;
-        if (targetSwizzle == 3u && dmlShouldFailTiled) return false;
+        if (targetSwizzle == 3u && !targetDcc && dmlShouldFailTiled) return false;
+        if (targetDcc && dmlShouldFailDcc) return false;
         if (targetSwizzle == 3u && dmlAsyncDeferTiled) {
             // Simulate async worker: frame 1 returns false, worker finishes for frame 2.
             dmlAsyncDeferTiled = false;
             dmlBppByDisp[dispIdx] = targetBpp;
             dmlSwByDisp[dispIdx] = targetSwizzle;
+            dmlDccByDisp[dispIdx] = targetDcc;
             return false;
         }
         dmlBppByDisp[dispIdx] = targetBpp;
         dmlSwByDisp[dispIdx] = targetSwizzle;
+        dmlDccByDisp[dispIdx] = targetDcc;
         return true;
     }
 
     bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                       uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
                       uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
-                      uint32_t targetSwizzle = 0u) {
+                      uint32_t targetSwizzle = 0u, bool targetDcc = false,
+                      uint32_t targetVmid = 0u) {
         (void)otg;
         if (programFlipShouldFail || !hubps || nHubps == 0u) return false;
         if (isPrimary && transitionBusy) return false;
@@ -594,7 +641,12 @@ struct MockEnv {
                 hwLastSwapRb[hubps[i]] = swapRb;
                 hwLastHdr10Fp16[hubps[i]] = hdr10Fp16;
                 hwLastSwizzle[hubps[i]] = targetSwizzle;
-                if (dispIdx < 4u) hwByDisp[dispIdx].sw = targetSwizzle;
+                hwLastDcc[hubps[i]] = targetDcc;
+                hwLastVmid[hubps[i]] = targetVmid;
+                if (dispIdx < 4u) {
+                    hwByDisp[dispIdx].sw = targetSwizzle;
+                    hwByDisp[dispIdx].dcc = targetDcc;
+                }
             }
         }
         return true;
@@ -638,6 +690,13 @@ struct MockEnv {
             }
             hwLastSwapRb[hubp] = false;
             hwLastHdr10Fp16[hubp] = false;
+            hwLastSwizzle[hubp] = 0u;
+            hwLastDcc[hubp] = false;
+            hwLastVmid[hubp] = 0u;
+            if (dispIdx < 4u) {
+                hwByDisp[dispIdx].sw = 0u;
+                hwByDisp[dispIdx].dcc = false;
+            }
         }
         return true;
     }
@@ -657,8 +716,10 @@ struct MockEnv {
     void defer_flip_batch(const ReleaseBatch &rel, bool leakAll) {
         deferredFlipBatchCalls++;
         for (uint32_t i = 0u; i < rel.count; ++i) {
-            deferredRels.push_back(ReleaseItem{ rel.items[i].boToken, leakAll || rel.items[i].leak });
-            release_scanout_bo(rel.items[i].boToken, leakAll || rel.items[i].leak);
+            const bool lk = leakAll || rel.items[i].leak;
+            deferredRels.push_back(ReleaseItem{ rel.items[i].boToken, lk, rel.items[i].vmMapped });
+            if (rel.items[i].vmMapped) unmap_display_vm_bo(rel.items[i].boToken, lk);
+            release_scanout_bo(rel.items[i].boToken, lk);
         }
     }
 
@@ -2802,6 +2863,130 @@ void test_vram_flip_rotation_validation(Suite &s) {
     }
 }
 
+void test_gfx12_inline_dcc_vmid15_flip_and_retirement(Suite &s) {
+    // 1. Pure validation rules for GFX12 Inline DCC BOs.
+    {
+        VramFlipIn in = make_valid_vram_flip_in();
+        in.pipeW = 128u; in.pipeH = 128u; in.pipePitchPx = 128u;
+        in.surfW = 128u; in.surfH = 128u; in.boWidth = 128u; in.boHeight = 128u;
+        in.surfBpr = 128u * 4u; in.vramPitch = 128u * 4u; in.boSize = 128ull * 128ull * 4ull;
+        in.gpuMc = 0x0000020010000000ull; // 64 KiB aligned
+        in.boSwMode = kVramFlipSw64k2d;
+        in.boDcc = true;
+        in.tiledAllowed = true;
+        in.dccAllowed = true;
+        in.dccDmlReady = true;
+        s.check(vram_flip_validate(in) == kVfAdmit, "DCC SW_64KB_2D BO admitted when DCC DML ready");
+
+        VramFlipIn d = in; d.dccAllowed = false;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "DCC BO rejected when garnet-dcc-scanout=0");
+
+        d = in; d.dccDmlReady = false;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "DCC BO rejected when DCC DML not ready");
+
+        d = in; d.boSwMode = kVramFlipSwLinear;
+        s.check(vram_flip_validate(d) == kVfTiledOrDcc, "linear+DCC BO rejected fail-closed");
+
+        // Pipe already in SW_64KB_2D + DCC stays admitted for consecutive DCC or linear/tiled flips
+        d = in; d.pipeSwMode = kVramFlipSw64k2d; d.pipeDcc = true;
+        s.check(vram_flip_validate(d) == kVfAdmit, "live SW_64KB_2D+DCC pipe stays admitted");
+    }
+
+    // 2. Live end-to-end DCC VMID 15 flip, EARLIEST_INUSE retirement, exact 1:1 VM refcount,
+    //    and rejected-flip non-unmap safety.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.hwByDisp[0].width           = 128u;
+        env.hwByDisp[0].height          = 128u;
+        env.hwByDisp[0].pitchPx         = 128u;
+        env.hwByDisp[0].fallbackPitchPx = 128u;
+        const uint64_t dccSrcAddr = 0xFFFFFF80003C0000ull;
+        constexpr uint64_t dccBpr = 128ull * 4ull;
+        constexpr uint64_t dccBytes = dccBpr * 128ull;
+        env.mem.alloc(dccSrcAddr, dccBytes);
+        env.srcAddr = dccSrcAddr;
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfH, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, dccBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, dccBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, dccBytes);
+        env.mem.wr<uint16_t>(env.resAddr + kResW, 128u);
+        env.mem.wr<uint16_t>(env.resAddr + kResH, 128u);
+        env.dmlAsyncDeferTiled = true;
+        env.boGpuDirty = true;
+
+        ScanoutBoFlow dccBo1 {};
+        dccBo1.boToken       = 0xDCC1u;
+        dccBo1.gpuMc         = 0x0000010002000000ull;
+        dccBo1.vramPitch     = 128u * 4u;
+        dccBo1.size          = dccBytes;
+        dccBo1.width         = 128u;
+        dccBo1.height        = 128u;
+        dccBo1.vramValid     = true;
+        dccBo1.writeGen      = 1ull;
+        dccBo1.producerReady = true;
+        dccBo1.swizzleMode   = kVramFlipSw64k2d;
+        dccBo1.dcc           = true;
+        env.boByRes[env.resAddr] = dccBo1;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "Inline DCC flow adopts & arms cleanly");
+
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0u;
+        // Frame 1: async DML queues DCC mcache solve and falls back cleanly without mapping VMID 15.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlDccByDisp[0] && env.vmMapCalls == 0u,
+                "Frame 1 queues async DCC DML mcache solve before touching VMID 15");
+
+        // Frame 2: DCC DML ready -> maps BO1 in VMID 15 and flips HUBP to VMID=15, DCC=1, SW_MODE=3!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastVmid[0] == 15u && env.hwLastDcc[0] &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.vmMapCalls == 1u && env.vmRefs[0xDCC1u] == 1 && env.boRefs[0xDCC1u] == 1,
+                "Frame 2 maps BO1 in MMHUB VMID 15 and flips HUBP with DCC=1");
+        const uint64_t bo1Va = env.hwLastMc[0];
+        s.check(bo1Va >= 0x0000001000000000ull, "HUBP programmed with VMID 15 GPU VA (not raw MC)");
+
+        // Frame 3: Re-flipping same BO1 deduplicates VMID 15 refcount (exact 1:1 -> still ref=1).
+        env.hwEarliestMc[0] = bo1Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.vmRefs[0xDCC1u] == 1 && env.boRefs[0xDCC1u] == 1,
+                "same-BO DCC flip keeps exact 1:1 VMID 15 and BO refcount");
+
+        // Frame 4: Flip to BO2 -> BO1 moves to retiring (VM ref STILL 1 while EARLIEST_INUSE == bo1Va).
+        ScanoutBoFlow dccBo2 = dccBo1;
+        dccBo2.boToken = 0xDCC2u;
+        dccBo2.gpuMc   = 0x0000010003000000ull;
+        env.boByRes[env.resAddr] = dccBo2;
+        env.hwFlipLatched[0] = false;
+        env.hwEarliestMc[0] = bo1Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.vmRefs[0xDCC1u] == 1 && env.vmRefs[0xDCC2u] == 1,
+                "BO1 stays mapped in VMID 15 while EARLIEST_INUSE still points to BO1");
+        const uint64_t bo2Va = env.hwLastMc[0];
+
+        // Frame 5: Once EARLIEST_INUSE advances to bo2Va, BO1 is unmapped from VMID 15 and released!
+        env.hwFlipLatched[0] = true;
+        env.hwEarliestMc[0] = bo2Va;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.vmRefs[0xDCC1u] == 0 && env.boRefs[0xDCC1u] == 0 &&
+                env.vmRefs[0xDCC2u] == 1 && env.boRefs[0xDCC2u] == 1,
+                "EARLIEST_INUSE retirement unmaps BO1 from VMID 15 and releases BO1 cleanly");
+
+        // Frame 6: Withdraw / teardown reverts HUBP to VMID=0, DCC=0, SW_MODE=0 and unmaps BO2.
+        withdraw_flow(env);
+        s.check(env.hwLastVmid[0] == 0u && !env.hwLastDcc[0] && env.hwLastSwizzle[0] == 0u &&
+                env.vmRefs[0xDCC2u] == 0 && env.boRefs[0xDCC2u] == 0,
+                "withdraw reverts HUBP to VMID=0/DCC=0/SW_MODE=0 and unmaps remaining VMID 15 BO");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2823,6 +3008,7 @@ int main() {
     test_dynamic_format_switch_and_fp16_hdr10_vram_flip(s);
     test_sw64kb2d_tiled_vram_flip_and_linear_restore(s);
     test_vram_flip_rotation_validation(s);
+    test_gfx12_inline_dcc_vmid15_flip_and_retirement(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

@@ -1247,6 +1247,9 @@ struct VramFlipIn {
     bool     tiledDmlReady; // DML 2.1 solved & cached SW_64KB_2D RQ/DLG/TTU/DET
     bool     tiledAllowed;  // boot-arg garnet-tiled-scanout enabled (default-ON)
     uint32_t rotationFlags { 0u }; // kIOScaleRotate0/90/180/270 (0x00/0x30/0x60/0x50)
+    bool     boDcc         { false }; // GFX12 Inline DCC BO (requires SW_64KB_2D + VMID 15 + mcache)
+    bool     dccDmlReady   { false }; // DML 2.1 solved & cached SW_64KB_2D + DCC mcache/RQ/DLG/TTU
+    bool     dccAllowed    { false }; // boot-arg garnet-dcc-scanout enabled (default-ON)
 };
 
 constexpr uint32_t kVramFlipSwLinear   = 0u;
@@ -1267,14 +1270,22 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     // IOAccelDisplayPipe::transaction_wait_gated; fail closed if VBL is not armed.
     if (!in.pipeVblArmed) return kVfNoVbl;
     if (!vram_flip_rotation_valid(in.rotationFlags)) return kVfGeom;
-    if ((in.pipeSwMode != kVramFlipSwLinear && in.pipeSwMode != kVramFlipSw64k2d) || in.pipeDcc) {
+    const bool pipeModeOk = (in.pipeSwMode == kVramFlipSwLinear && !in.pipeDcc) ||
+                            (in.pipeSwMode == kVramFlipSw64k2d);
+    if (!pipeModeOk) {
         return kVfTiledOrDcc;
     }
     if (in.boSwMode != kVramFlipSwLinear && in.boSwMode != kVramFlipSw64k2d) {
         return kVfTiledOrDcc;
     }
     const bool wantTiled = (in.boSwMode == kVramFlipSw64k2d);
-    if (wantTiled && (!in.tiledAllowed || !in.tiledDmlReady)) {
+    if (in.boDcc && !wantTiled) {
+        return kVfTiledOrDcc;
+    }
+    if (wantTiled && !in.boDcc && (!in.tiledAllowed || !in.tiledDmlReady)) {
+        return kVfTiledOrDcc;
+    }
+    if (in.boDcc && (!in.tiledAllowed || !in.dccAllowed || !in.dccDmlReady)) {
         return kVfTiledOrDcc;
     }
     if (in.surfBase != 0ull || in.surfPlanes > 1u) return kVfFormat;
@@ -1341,11 +1352,13 @@ struct RetiringBo {
     uint64_t boToken  { 0ull };
     uint64_t mc       { 0ull };
     uint64_t queuedNs { 0ull };
+    bool     vmMapped { false };
 };
 
 struct PipeFlipSlot {
     bool       vramActive      { false };
     bool       restoringFb     { false };
+    bool       activeVmMapped  { false };
     uint64_t   activeBo        { 0ull };
     uint64_t   activeMc        { 0ull };
     uint64_t   fallbackMc      { 0ull };
@@ -1382,8 +1395,9 @@ struct PipeFlipTable {
 };
 
 struct ReleaseItem {
-    uint64_t boToken { 0ull };
-    bool     leak    { false };
+    uint64_t boToken  { 0ull };
+    bool     leak     { false };
+    bool     vmMapped { false };
 };
 
 struct ReleaseBatch {
@@ -1391,9 +1405,9 @@ struct ReleaseBatch {
     ReleaseItem items[kCap] {};
     uint32_t    count { 0u };
 
-    void push(uint64_t tok, bool leak) {
+    void push(uint64_t tok, bool leak, bool vmMapped = false) {
         if (tok != 0ull && count < kCap) {
-            items[count++] = ReleaseItem{ tok, leak };
+            items[count++] = ReleaseItem{ tok, leak, vmMapped };
         }
     }
 };
@@ -1432,9 +1446,9 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
             pollOk && ((hwLatched && q.mc != earliestMc) ||
                        (earliestMc != 0ull && q.mc != earliestMc && q.mc != slot.activeMc));
         if (hwAwayFromQ) {
-            rel.push(q.boToken, leak);
+            rel.push(q.boToken, leak, q.vmMapped);
         } else if (forceRelease) {
-            rel.push(q.boToken, true);
+            rel.push(q.boToken, true, q.vmMapped);
         } else {
             slot.quarantine[qKeep++] = q;
         }
@@ -1454,13 +1468,13 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
             pollOk && ((hwLatched && r.mc != earliestMc) ||
                        (earliestMc != 0ull && r.mc != earliestMc && r.mc != slot.activeMc));
         if (forceRelease || hwAwayFromR) {
-            rel.push(r.boToken, leak);
+            rel.push(r.boToken, leak, r.vmMapped);
         } else if (retTimedOut) {
             // Never recycle a BO while HUBP may still be scanning it; quarantine or leak.
             if (slot.quarantineCount < kMaxQuarantinedBos) {
                 slot.quarantine[slot.quarantineCount++] = r;
             } else {
-                rel.push(r.boToken, true);
+                rel.push(r.boToken, true, r.vmMapped);
             }
             if (outQuarantined) ++(*outQuarantined);
         } else {
@@ -1474,10 +1488,11 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
 
     if (forceRelease) {
         if (slot.activeBo != 0ull) {
-            rel.push(slot.activeBo, leak);
+            rel.push(slot.activeBo, leak, slot.activeVmMapped);
         }
         slot.activeBo       = 0ull;
         slot.activeMc       = 0ull;
+        slot.activeVmMapped = false;
         slot.vramActive     = false;
         slot.restoringFb    = false;
         slot.flipPending    = false;
@@ -1504,22 +1519,29 @@ inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
                                   uint64_t nowNs,
                                   uint64_t *dupBoToDrop,
                                   uint32_t fallbackPitchPx = 0u,
-                                  uint32_t fallbackFmt = 0u) {
+                                  uint32_t fallbackFmt = 0u,
+                                  bool newVmMapped = false,
+                                  bool *dupVmMapped = nullptr) {
     if (dupBoToDrop) *dupBoToDrop = 0ull;
+    if (dupVmMapped) *dupVmMapped = false;
     if (!pipe_flip_can_commit(slot, newBo)) return false;
 
     const bool wasActive = slot.vramActive;
     if (slot.vramActive && slot.activeBo == newBo) {
         if (dupBoToDrop) *dupBoToDrop = newBo;
-        slot.activeMc = newMc;
+        if (dupVmMapped) *dupVmMapped = slot.activeVmMapped;
+        slot.activeMc       = newMc;
+        slot.activeVmMapped = newVmMapped;
     } else {
         if (slot.activeBo != 0ull) {
-            slot.retiring[slot.retireCount++] = RetiringBo{ slot.activeBo, slot.activeMc, nowNs };
+            slot.retiring[slot.retireCount++] =
+                RetiringBo{ slot.activeBo, slot.activeMc, nowNs, slot.activeVmMapped };
         }
-        slot.activeBo    = newBo;
-        slot.activeMc    = newMc;
-        slot.vramActive  = true;
-        slot.restoringFb = false;
+        slot.activeBo       = newBo;
+        slot.activeMc       = newMc;
+        slot.activeVmMapped = newVmMapped;
+        slot.vramActive     = true;
+        slot.restoringFb    = false;
     }
     slot.fallbackMc = fallbackMc;
     if (fallbackPitchPx != 0u) slot.fallbackPitchPx = fallbackPitchPx;
@@ -1545,10 +1567,12 @@ inline bool pipe_flip_begin_restore(PipeFlipSlot &slot,
         return false;
     }
     if (slot.activeBo != 0ull) {
-        slot.retiring[slot.retireCount++] = RetiringBo{ slot.activeBo, slot.activeMc, nowNs };
+        slot.retiring[slot.retireCount++] =
+            RetiringBo{ slot.activeBo, slot.activeMc, nowNs, slot.activeVmMapped };
     }
     slot.activeBo       = 0ull;
     slot.activeMc       = 0ull;
+    slot.activeVmMapped = false;
     slot.vramActive     = false;
     slot.restoringFb    = true;
     slot.fallbackMc     = fallbackMc;

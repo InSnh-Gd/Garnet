@@ -32,4 +32,24 @@ struct DisplayVmProbeResult {
 // VMID 0 physical scanout and frees the temporary page tables.
 DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx);
 
+// Default-ON GFX12 Inline DCC scanout gate (disabled if garnet-dcc-scanout=0,
+// garnet-tiled-scanout=0, or garnet-dcc=0 is set on boot-args).
+bool display_vm_dcc_scanout_enabled();
+
+// Live 4-level MMHUB VMID 15 page-table lifecycle for DCN HUBP Inline DCC scanout.
+// Maps ONLY active VRAM pages (hard fail-closed reject on SysMem/OOB), read-only
+// with PTE.DCC (bit 58), RETRY_PERMISSION_OR_INVALID_PAGE_FAULT=0, and invalidates
+// MMHUB VMID 15 TLB under gMmhubInvalidateLock before returning outGpuVa.
+bool display_vm_map_vram_bo(uint64_t boToken, uint64_t vramMc, uint64_t sizeBytes,
+                            bool enableDcc, uint64_t *outGpuVa);
+
+// Decrements the VMID 15 mapping reference for boToken. Only unmaps and recycles
+// the VA slot once PipeFlipTable EARLIEST_INUSE retirement releases the final hold;
+// when leak=true (GPU hung or unconfirmed revert), quarantines the slot without freeing PT VRAM.
+void display_vm_unmap_vram_bo(uint64_t boToken, bool leak);
+
+// Tears down all active VMID 15 display mappings and disables MMVM_CONTEXT15_CNTL.
+// Must be called strictly AFTER all HUBPs have reverted to VMID 0 (S3 suspend / shutdown).
+void display_vm_teardown(bool leak);
+
 } // namespace amdgpu

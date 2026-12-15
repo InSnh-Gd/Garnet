@@ -165,6 +165,100 @@ void test_4level_pt_build_and_walk() {
     check((oobLeaf & garnetdispvm::kPteValid) == 0ull, "page past surface end remains unmapped");
 }
 
+void test_dcc_boot_gate_walker_pa_and_slot_table() {
+    using namespace garnetdispvm;
+    // Default-ON kill-switch for garnet-dcc-scanout
+    check(dcc_scanout_boot_enabled(false, 0u), "DCC scanout default-ON when boot-arg absent");
+    check(dcc_scanout_boot_enabled(true, 1u), "DCC scanout ON when boot-arg=1");
+    check(!dcc_scanout_boot_enabled(true, 0u), "DCC scanout OFF when garnet-dcc-scanout=0");
+
+    // Walker PA translation with non-zero vram_base_offset
+    constexpr uint64_t kVramStart = 0x0000008000000000ULL;
+    constexpr uint64_t kVramSize  = 16ULL << 30;
+    constexpr uint64_t kVramOff   = 0x0000000020000000ULL;
+    uint64_t walkerPa = 0ull, pde = 0ull, pte = 0ull;
+    check(vram_mc_to_walker_pa(kVramStart + 0x01000000ULL, kVramStart, kVramSize, kVramOff, &walkerPa) &&
+          walkerPa == (kVramOff + 0x01000000ULL),
+          "walker PA translates VRAM MC using vram_base_offset");
+    check(build_pde_walker(kVramStart + 0x01000000ULL, kVramStart, kVramSize, kVramOff, &pde) &&
+          (pde & kPteAddrMask) == (kVramOff + 0x01000000ULL) &&
+          (pde & kPteValid) != 0ull && (pde & kPteSystem) == 0ull,
+          "walker PDE encodes walker PA + valid without SYSTEM");
+    check(build_vram_leaf_pte_walker(kVramStart + 0x02000000ULL, kVramStart, kVramSize, kVramOff, true, &pte) &&
+          (pte & kPteAddrMask) == (kVramOff + 0x02000000ULL) &&
+          (pte & kPteDccGfx12) != 0ull && (pte & kPteReadable) != 0ull &&
+          (pte & kPteIsPte) != 0ull && (pte & kPteSystem) == 0ull && (pte & (1ULL << 6)) == 0ull,
+          "walker DCC leaf PTE encodes walker PA + RO + PTE.DCC=1 + SYSTEM=0");
+    // SysMem / below-VRAM rejection so VM_DCC_SYSMEM is structurally impossible
+    check(!build_vram_leaf_pte_walker(0x0000000180000000ULL, kVramStart, kVramSize, kVramOff, true, &pte),
+          "walker DCC leaf PTE rejects SysMem address");
+
+    // Live DisplayVmSlotTable lifecycle: alloc, refcount hit, SysMem/OOB reject, unmap, quarantine, teardown
+    DisplayVmSlotTable tbl {};
+    uint32_t s0 = 0xFFu, s1 = 0xFFu, ptb = 0u;
+    uint64_t va = 0ull;
+    bool isNew = false;
+    // Reject SysMem (below vramStart), OOB, oversized (> 128 MiB), zero token
+    check(!tbl.acquire_or_alloc(0ull, kVramStart + 0x1000000ULL, 4096ULL, true,
+                                kVramStart, kVramSize, &s0, &va, &ptb, &isNew),
+          "slot table rejects zero boToken");
+    check(!tbl.acquire_or_alloc(0xB001ull, 0x0000000180000000ULL, 4096ULL, true,
+                                kVramStart, kVramSize, &s0, &va, &ptb, &isNew) &&
+          tbl.sysmemRejects == 1ull,
+          "slot table rejects SysMem address and increments sysmemRejects");
+    check(!tbl.acquire_or_alloc(0xB001ull, kVramStart + 0x1000000ULL, kDisplayVaSlotStride + 4096ULL, true,
+                                kVramStart, kVramSize, &s0, &va, &ptb, &isNew),
+          "slot table rejects > 128 MiB surface");
+
+    // Acquire BO 1 -> slot 0 (isNew=true), re-acquire -> slot 0 (isNew=false, refCount=2)
+    check(tbl.acquire_or_alloc(0xB001ull, kVramStart + 0x1000000ULL, 16ULL << 20, true,
+                               kVramStart, kVramSize, &s0, &va, &ptb, &isNew) &&
+          isNew && s0 == 0u && va == slot_va_base(0u) && ptb == 8u,
+          "first acquire allocates slot 0 (16 MiB = 8 PTB pages)");
+    check(slot_pdb0_page(0u) == 0u && slot_pde0_start(0u) == 0u,
+          "slot 0 maps to PDB0 page 0, PDE0 start 0");
+    check(tbl.acquire_or_alloc(0xB001ull, kVramStart + 0x1000000ULL, 16ULL << 20, true,
+                               kVramStart, kVramSize, &s1, &va, &ptb, &isNew) &&
+          !isNew && s1 == 0u && tbl.slots[0].refCount == 2u,
+          "second acquire hits slot 0 and bumps refCount=2");
+
+    // First release decrements refCount to 1 (does NOT unmap)
+    uint32_t freeIdx = 0xFFu, freePtb = 0u;
+    bool needUnmap = true;
+    check(tbl.release(0xB001ull, false, &freeIdx, &needUnmap, &freePtb) &&
+          !needUnmap && tbl.slots[0].refCount == 1u,
+          "first release keeps slot 0 mapped at refCount=1");
+    // Second release triggers unmap and recycles slot 0
+    check(tbl.release(0xB001ull, false, &freeIdx, &needUnmap, &freePtb) &&
+          needUnmap && freeIdx == 0u && freePtb == 8u &&
+          tbl.slots[0].state == DisplayVmSlotState::kFree,
+          "final release frees slot 0 cleanly");
+
+    // Leak/quarantine path never recycles slot 0 while quarantined
+    check(tbl.acquire_or_alloc(0xB002ull, kVramStart + 0x2000000ULL, 8ULL << 20, true,
+                               kVramStart, kVramSize, &s0, &va, &ptb, &isNew) &&
+          isNew && s0 == 0u,
+          "recycled slot 0 reused for BO 2");
+    check(tbl.release(0xB002ull, true, &freeIdx, &needUnmap, &freePtb) &&
+          !needUnmap && tbl.slots[0].state == DisplayVmSlotState::kQuarantined &&
+          tbl.quarantinedCount == 1u,
+          "leaked release quarantines slot 0 instead of recycling");
+    check(tbl.acquire_or_alloc(0xB003ull, kVramStart + 0x3000000ULL, 8ULL << 20, true,
+                               kVramStart, kVramSize, &s1, &va, &ptb, &isNew) &&
+          isNew && s1 == 1u,
+          "next acquire skips quarantined slot 0 and uses slot 1");
+
+    // Abort rollback frees uncommitted slot cleanly
+    tbl.abort_new_slot(1u);
+    check(tbl.slots[1].state == DisplayVmSlotState::kFree && tbl.activeCount == 0u,
+          "abort_new_slot cleans up uncommitted slot 1");
+
+    // Verify slot 8 maps to PDB0 page 1, PDE0 index 0 (covering 2nd GiB)
+    check(slot_pdb0_page(8u) == 1u && slot_pde0_start(8u) == 0u &&
+          slot_va_base(8u) == (kDisplayVaBase + (1ULL << 30)),
+          "slot 8 maps cleanly to second PDB0 page (+1 GiB)");
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +266,7 @@ int main() {
     test_context15_cntl_non_retry();
     test_vram_only_pte_and_pde_bounds();
     test_4level_pt_build_and_walk();
+    test_dcc_boot_gate_walker_pa_and_slot_table();
     if (gFailures != 0) {
         std::printf("display_vm_test: %d FAILED\n", gFailures);
         return 1;

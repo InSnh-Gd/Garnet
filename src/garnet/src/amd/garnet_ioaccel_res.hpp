@@ -75,6 +75,8 @@ struct ScanoutBoSnap {
     uint64_t write_gen      { 0ull };
     bool     producer_ready { false };
     uint8_t  swizzle_mode   { 0u }; // 0 = SW_LINEAR, 3 = SW_64KB_2D
+    bool     dcc            { false };
+    uint8_t  dcc_max_block  { 2u }; // 0 = 64B, 1 = 128B, 2 = 256B
 };
 
 bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out);

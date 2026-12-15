@@ -472,8 +472,9 @@ kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance 
                                          uint64_t timeout_us) {
     if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
 
-    uint32_t pkt[kSDMA7TiledSwDwords] {};
-    if (!build_sdma7_tiled_sub_window_pkt(op, pkt)) {
+    uint32_t pkt[kSDMA7TiledSwDccDwords] {};
+    uint32_t pktDwords = 0u;
+    if (!build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &pktDwords) || pktDwords == 0u) {
         return kIOReturnBadArgument;
     }
 
@@ -482,7 +483,7 @@ kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance 
     const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
     const uint64_t savedWptr = inst.wptr;
 
-    if (sdma_ring_write(dev, inst, pkt, kSDMA7TiledSwDwords) != kSDMA7TiledSwDwords) {
+    if (sdma_ring_write(dev, inst, pkt, pktDwords) != pktDwords) {
         inst.wptr = savedWptr;
         return kIOReturnNoSpace;
     }

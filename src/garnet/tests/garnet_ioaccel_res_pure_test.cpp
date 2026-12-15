@@ -1365,6 +1365,46 @@ void test_tiled_64k_2d_layout_and_negotiation() {
     // Existing linear BO + tiled-aware importer -> stays linear (never reinterprets!)
     assert(resolve_import_swizzle(true, true, true, kSwizzleLinear, 1920u, 1080u, 7680u, &bpe, &sw) &&
            sw == kSwizzleLinear);
+
+    // GFX12 Inline DCC boot-arg default-ON + kill-switch, status encoding, and cross-process safety.
+    assert(dcc_scanout_boot_enabled(false, 0u));
+    assert(dcc_scanout_boot_enabled(true, 1u));
+    assert(!dcc_scanout_boot_enabled(true, 0u));
+
+    const uint32_t stDcc256 = encode_import_status(0u, kSwizzle64k2d, true, kDccMaxBlock256B);
+    assert((stDcc256 & 0xFFFFu) == 0u);
+    assert(((stDcc256 >> 16) & 0x7u) == kSwizzle64k2d);
+    assert((stDcc256 & (1u << 19)) != 0u);
+    assert(((stDcc256 >> 20) & 0x3u) == kDccMaxBlock256B);
+    const uint32_t stDcc128 = encode_import_status(0u, kSwizzle64k2d, true, kDccMaxBlock128B);
+    assert(((stDcc128 >> 20) & 0x3u) == kDccMaxBlock128B);
+    // Linear status never sets DCC bit even if caller passes dcc=true.
+    assert((encode_import_status(0u, kSwizzleLinear, true, kDccMaxBlock256B) & (1u << 19)) == 0u);
+
+    bool dcc = false;
+    uint8_t blk = 0u;
+    // New BO: kernel tiled+DCC ON + client allows both -> SW_64KB_2D + DCC 256B (or 128B if requested)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock256B && bpe == 4u);
+    assert(resolve_import_swizzle_dcc(true, true, true, true, true, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock128B);
+    // New BO: kernel DCC OFF (garnet-dcc-scanout=0) -> SW_64KB_2D non-DCC
+    assert(resolve_import_swizzle_dcc(true, false, true, true, false, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && !dcc);
+    // Existing DCC BO + non-DCC tiled importer -> MUST REJECT (cross-process PTE.DCC safety!)
+    assert(!resolve_import_swizzle_dcc(true, true, true, false, false, true, kSwizzle64k2d, true,
+                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk));
+    // Existing DCC BO + DCC-aware importer -> succeeds preserving existing block size (128B)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzle64k2d, true,
+                                      kDccMaxBlock128B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && dcc && blk == kDccMaxBlock128B);
+    // Existing non-DCC tiled BO + DCC-aware importer -> stays non-DCC (never reinterprets!)
+    assert(resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzle64k2d, false,
+                                      kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
+           sw == kSwizzle64k2d && !dcc);
 }
 
 int main() {

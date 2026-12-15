@@ -426,6 +426,7 @@ struct ScanoutBoFlow {
     uint32_t liveSeed      { 0u };
     uint32_t syncedSeed    { 0u };
     uint8_t  swizzleMode   { 0u };
+    bool     dcc           { false };
 };
 
 struct DispPipeHwFlow {
@@ -435,6 +436,8 @@ struct DispPipeHwFlow {
     bool     fp16DmlReady    { false };
     bool     tiledDmlReady   { false };
     bool     tiledAllowed    { false };
+    bool     dccDmlReady     { false };
+    bool     dccAllowed      { false };
     bool     vblArmed        { false };
     uint32_t dispIdx         { 0u };
     uint32_t otg             { 0u };
@@ -458,7 +461,11 @@ template <class E>
 inline void release_flip_batch(E &e, const ReleaseBatch &rel, bool leakAll = false) {
     for (uint32_t i = 0u; i < rel.count; ++i) {
         if (rel.items[i].boToken != 0ull) {
-            e.release_scanout_bo(rel.items[i].boToken, leakAll || rel.items[i].leak);
+            const bool lk = leakAll || rel.items[i].leak;
+            if (rel.items[i].vmMapped) {
+                e.unmap_display_vm_bo(rel.items[i].boToken, lk);
+            }
+            e.release_scanout_bo(rel.items[i].boToken, lk);
         }
     }
 }
@@ -606,7 +613,10 @@ inline bool submit_expects_direct_vram_flip(E &e, uint64_t pipe, uint64_t surf, 
     DispPipeHwFlow hw {};
     if (!e.pipe_hw_info(pipe, &hw)) return false;
     if (!hw.ready || hw.transitionBusy || !hw.vblArmed || hw.nHubps == 0u) return false;
-    if ((hw.sw != kVramFlipSwLinear && hw.sw != kVramFlipSw64k2d) || hw.dcc) return false;
+    if ((hw.sw != kVramFlipSwLinear && hw.sw != kVramFlipSw64k2d) ||
+        (hw.sw == kVramFlipSwLinear && hw.dcc)) {
+        return false;
+    }
     if (static_cast<uint32_t>(sw) != hw.width || static_cast<uint32_t>(sh) != hw.height) {
         return false;
     }
@@ -634,32 +644,44 @@ inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     bool expectDirect = submit_expects_direct_vram_flip(e, pipe, surf, res, &fs, &pitchPx, &hw);
     if (expectDirect) {
         uint8_t boSw = 0u;
+        bool boDcc = false;
         uint32_t boPitchPx = pitchPx;
         ScanoutBoFlow peekBo {};
         if (e.lookup_scanout_bo(res, surf, &peekBo)) {
             boSw = peekBo.swizzleMode;
+            boDcc = peekBo.dcc && (boSw == kVramFlipSw64k2d);
             if (peekBo.vramPitch != 0u && fs.bpe != 0u && (peekBo.vramPitch % fs.bpe) == 0u) {
                 boPitchPx = peekBo.vramPitch / fs.bpe;
             }
             if (peekBo.boToken != 0ull) e.release_scanout_bo(peekBo.boToken, false);
         }
-        if (boSw == kVramFlipSw64k2d) {
+        if (boDcc) {
+            if (!hw.tiledAllowed || !hw.dccAllowed) {
+                expectDirect = false;
+            } else if (!hw.dccDmlReady || (fs.isFp16 && !hw.fp16DmlReady)) {
+                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx,
+                                               kVramFlipSw64k2d, true)) {
+                    expectDirect = false;
+                }
+            }
+        } else if (boSw == kVramFlipSw64k2d) {
             if (!hw.tiledAllowed) {
                 expectDirect = false;
             } else if (!hw.tiledDmlReady || (fs.isFp16 && !hw.fp16DmlReady)) {
-                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx, boSw)) {
+                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx,
+                                               boSw, false)) {
                     expectDirect = false;
                 }
             }
         } else if (fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && !hw.fp16DmlReady) {
             // Upgrade DML 2.1 clocks/DET/RQ/DLG/TTU to 8-BPP BEFORE flipping HUBP to FP16.
             // If 8-BPP cannot fit the active multi-display budget, fail closed cleanly to SysMem fallback.
-            if (!e.ensure_pipe_surface_dml(pipe, 8u, boPitchPx, 0u)) {
+            if (!e.ensure_pipe_surface_dml(pipe, 8u, boPitchPx, 0u, false)) {
                 expectDirect = false;
             }
         } else if (!fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && hw.fp16DmlReady) {
             // Reclaim 4-BPP DML budget only after HUBP is already scanning 4-BPP.
-            (void)e.ensure_pipe_surface_dml(pipe, 4u, boPitchPx, 0u);
+            (void)e.ensure_pipe_surface_dml(pipe, 4u, boPitchPx, 0u, false);
         }
     }
     const bool boPrepared = expectDirect && e.prepare_scanout_bo(res, surf, &producerBusy);
@@ -828,6 +850,9 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.boSwMode      = bo.swizzleMode;
         vin.tiledDmlReady = hw.tiledDmlReady;
         vin.tiledAllowed  = hw.tiledAllowed;
+        vin.boDcc         = bo.dcc;
+        vin.dccDmlReady   = hw.dccDmlReady;
+        vin.dccAllowed    = hw.dccAllowed;
 
         const uint32_t vr = vram_flip_validate(vin);
         const uint64_t nowNs = e.now_ns();
@@ -851,26 +876,47 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(s.fmt, s.bpe);
         const uint32_t flipPitchPx = (fs.bpe != 0u) ? (bo.vramPitch / fs.bpe) : 0u;
         const bool hdr10Fp16 = fs.isFp16 && hw.hdr10Active;
-        if (vr == kVfAdmit && slotIdx >= 0 && canCommit &&
-            e.program_flip(hw.dispIdx, hw.otg, hw.hubps, hw.nHubps, bo.gpuMc,
+        uint64_t flipAddr = bo.gpuMc;
+        uint32_t flipVmid = 0u;
+        bool mappedDispVm = false;
+        bool flipReady = (vr == kVfAdmit && slotIdx >= 0 && canCommit);
+        if (flipReady && bo.dcc) {
+            uint64_t vmVa = 0ull;
+            if (e.map_display_vm_bo(bo.boToken, bo.gpuMc, bo.size, true, &vmVa) && vmVa != 0ull) {
+                flipAddr = vmVa;
+                flipVmid = 15u;
+                mappedDispVm = true;
+            } else {
+                flipReady = false;
+            }
+        }
+        if (flipReady &&
+            e.program_flip(hw.dispIdx, hw.otg, hw.hubps, hw.nHubps, flipAddr,
                            hw.dispIdx == 0u, flipPitchPx, fs.cnvcFmt, fs.swapRb, hdr10Fp16,
-                           bo.swizzleMode)) {
+                           bo.swizzleMode, bo.dcc, flipVmid)) {
             if (hw.dispIdx == 0u) e.set_disp_flip_owned(true);
             uint64_t dupBoToDrop = 0ull;
+            bool dupVmMapped = false;
             e.flip_lock();
             PipeFlipTable &ft = e.flips();
-            (void)pipe_flip_commit_vram(ft.s[slotIdx], bo.boToken, bo.gpuMc, hw.fallbackMc,
+            (void)pipe_flip_commit_vram(ft.s[slotIdx], bo.boToken, flipAddr, hw.fallbackMc,
                                         hw.hubps[0], hw.otg, hw.dispIdx, txn, nowNs, &dupBoToDrop,
-                                        hw.fallbackPitchPx, hw.fallbackFmt);
+                                        hw.fallbackPitchPx, hw.fallbackFmt, mappedDispVm, &dupVmMapped);
             ++ft.vramFlips;
             if (dupBoToDrop != 0ull) ++ft.vramSameBo;
             e.flip_unlock();
-            if (dupBoToDrop != 0ull) e.release_scanout_bo(dupBoToDrop, false);
+            if (dupBoToDrop != 0ull) {
+                if (dupVmMapped) e.unmap_display_vm_bo(dupBoToDrop, false);
+                e.release_scanout_bo(dupBoToDrop, false);
+            }
             release_flip_batch(e, rel, false);
             e.note_source(s);
             return kPfVramFlipped;
         }
 
+        if (mappedDispVm && bo.boToken != 0ull) {
+            e.unmap_display_vm_bo(bo.boToken, false);
+        }
         if (gotBo && bo.boToken != 0ull) {
             e.release_scanout_bo(bo.boToken, false);
         }
@@ -916,7 +962,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                                           /*forceRelease=*/true, /*leak=*/true, extra);
                     ft.boRetired += extra.count;
                     for (uint32_t k = 0u; k < extra.count; ++k) {
-                        rel.push(extra.items[k].boToken, extra.items[k].leak);
+                        rel.push(extra.items[k].boToken, extra.items[k].leak, extra.items[k].vmMapped);
                     }
                 }
                 ++ft.restores;

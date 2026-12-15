@@ -12,6 +12,7 @@
 #include "native_display_identity.h"
 #include "native_s1c.h"
 #include "amdgpu_log.h"
+#include "garnet_display_vm.h"
 #include "garnet_ioaccel_res.hpp"
 #include "garnet_ioaccel_res_pure.h"
 #include "../GarnetAccelLink.hpp"
@@ -162,6 +163,9 @@ void flush_deferred_flips() {
     }
     for (uint32_t i = 0u; i < nRel; ++i) {
         if (rels[i].boToken != 0ull) {
+            if (rels[i].vmMapped) {
+                amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, rels[i].leak);
+            }
             amdgpu::ioaccel_res::release_scanout_bo(
                 reinterpret_cast<void *>(static_cast<uintptr_t>(rels[i].boToken)),
                 rels[i].leak);
@@ -584,7 +588,17 @@ struct KernelEnv {
         out->liveSeed      = snap.live_seed;
         out->syncedSeed    = snap.synced_seed;
         out->swizzleMode   = snap.swizzle_mode;
+        out->dcc           = snap.dcc;
         return true;
+    }
+
+    bool map_display_vm_bo(uint64_t boToken, uint64_t gpuMc, uint64_t sizeBytes,
+                           bool enableDcc, uint64_t *outGpuVa) {
+        return amdgpu::display_vm_map_vram_bo(boToken, gpuMc, sizeBytes, enableDcc, outGpuVa);
+    }
+
+    void unmap_display_vm_bo(uint64_t boToken, bool leak) {
+        amdgpu::display_vm_unmap_vram_bo(boToken, leak);
     }
 
     void release_scanout_bo(uint64_t boToken, bool leak) {
@@ -606,6 +620,8 @@ struct KernelEnv {
         out->fp16DmlReady    = hw.fp16DmlReady;
         out->tiledDmlReady   = hw.tiledDmlReady;
         out->tiledAllowed    = hw.tiledAllowed;
+        out->dccDmlReady     = hw.dccDmlReady;
+        out->dccAllowed      = hw.dccAllowed;
         out->vblArmed        = hw.vblArmed;
         out->dispIdx         = dispIdx;
         out->otg             = hw.otg;
@@ -634,19 +650,20 @@ struct KernelEnv {
     }
 
     bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
-                                 uint8_t targetSwizzle = 0u) {
+                                 uint8_t targetSwizzle = 0u, bool targetDcc = false) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
         if (dispIdx == 0xFFFFFFFFu) return false;
-        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx, targetSwizzle);
+        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx, targetSwizzle, targetDcc);
     }
 
     bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                       uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
                       uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
-                      uint32_t targetSwizzle = 0u) {
+                      uint32_t targetSwizzle = 0u, bool targetDcc = false,
+                      uint32_t targetVmid = 0u) {
         return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx,
                                          /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16,
-                                         targetSwizzle);
+                                         targetSwizzle, targetDcc, targetVmid);
     }
 
     bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
@@ -685,7 +702,11 @@ struct KernelEnv {
             if (rel.items[i].boToken == 0ull) continue;
             if (gD.deferredRelCount < kMaxDeferredFlipRel) {
                 gD.deferredRel[gD.deferredRelCount++] =
-                    rdna4disp::ReleaseItem{ rel.items[i].boToken, leakAll || rel.items[i].leak };
+                    rdna4disp::ReleaseItem{
+                        rel.items[i].boToken,
+                        leakAll || rel.items[i].leak,
+                        rel.items[i].vmMapped
+                    };
             }
         }
         flip_unlock();
@@ -1246,6 +1267,7 @@ void rdna4disp_shutdown(void) {
         }
     }
     flush_deferred_flips();
+    amdgpu::display_vm_teardown(amdgpu::n1c_hung());
     if (IOLock *lk = __atomic_exchange_n(&gD.flipLock, static_cast<IOLock *>(nullptr), __ATOMIC_ACQ_REL)) {
         IOLockFree(lk);
     }
