@@ -742,6 +742,109 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
     rdna4_emu_destroy(&dev);
 }
 
+static void test_applevtd_multislot_gart_s3_and_dual_func_dmar(void) {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+    /* 1. Expanded 1 GiB VMID 0 PDB0 GART with concurrent multi-slot IOVAs (Domain 0). */
+    const uint64_t gart_start = RDNA4_VRAM_MC_BASE + (16ULL << 30);
+    const uint64_t gart_size  = 1024ULL << 20; /* 1 GiB expanded VMID 0 GART */
+    const uint64_t pdb0_off   = 0x00901000ULL;
+    const uint64_t pt0_off    = 0x00700000ULL; /* Slot 0 PTB (2 MiB cover) */
+    const uint64_t pt1_off    = 0x00701000ULL; /* Slot 1 PTB (+16 MiB = PDE index 8) */
+
+    uint8_t gpu_buf0[4096], gpu_buf1[4096];
+    memset(gpu_buf0, 0x33u, sizeof(gpu_buf0));
+    memset(gpu_buf1, 0x77u, sizeof(gpu_buf1));
+    const uint64_t gpu_iova0 = 0x0000000300000000ULL;
+    const uint64_t gpu_iova1 = 0x0000000300010000ULL;
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_GPU, gpu_iova0, gpu_buf0, sizeof(gpu_buf0), true, true));
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_GPU, gpu_iova1, gpu_buf1, sizeof(gpu_buf1), true, true));
+
+    const uint64_t pde0 = (RDNA4_VRAM_MC_BASE + pt0_off) | RDNA4_PTE_VALID;
+    const uint64_t pde8 = (RDNA4_VRAM_MC_BASE + pt1_off) | RDNA4_PTE_VALID;
+    const uint64_t pte0 = gpu_iova0 | RDNA4_PTE_VALID | RDNA4_PTE_SYSTEM | RDNA4_PTE_READABLE | RDNA4_PTE_WRITEABLE;
+    const uint64_t pte1 = gpu_iova1 | RDNA4_PTE_VALID | RDNA4_PTE_SYSTEM | RDNA4_PTE_READABLE | RDNA4_PTE_WRITEABLE;
+    CHECK(rdna4_vram_write(&dev.pci, pdb0_off + 0u * 8u, &pde0, 8u));
+    CHECK(rdna4_vram_write(&dev.pci, pdb0_off + 8u * 8u, &pde8, 8u));
+    CHECK(rdna4_vram_write(&dev.pci, pt0_off, &pte0, 8u));
+    CHECK(rdna4_vram_write(&dev.pci, pt1_off, &pte1, 8u));
+
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_BASE_LO, (uint32_t)(RDNA4_VRAM_MC_BASE + pdb0_off));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_BASE_HI, (uint32_t)((RDNA4_VRAM_MC_BASE + pdb0_off) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_START_LO, (uint32_t)(gart_start >> 12));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_START_HI, (uint32_t)((gart_start >> 12) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_END_LO, (uint32_t)((gart_start + gart_size - 1ULL) >> 12));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_END_HI, (uint32_t)(((gart_start + gart_size - 1ULL) >> 12) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_CNTL, (1u << 1) | 1u);
+
+    uint32_t v0 = 0u, v1 = 0u;
+    CHECK(rdna4_gmc_vm_read(&dev.gmc, 0u, gart_start, &v0, 4u, "test/slot0"));
+    CHECK(rdna4_gmc_vm_read(&dev.gmc, 0u, gart_start + (16ULL << 20), &v1, 4u, "test/slot1"));
+    CHECK(v0 == 0x33333333u && v1 == 0x77777777u);
+    CHECK(dev.traps.total_recorded == 0u);
+
+    /* 2. Zero physical-bypass trap on Func 0 (raw DRAM phys != IOVA MUST trap IOMMU_UNMAPPED). */
+    const uint64_t raw_phys_bypass = 0x000000007F000000ULL;
+    const uint64_t pte_bypass = raw_phys_bypass | RDNA4_PTE_VALID | RDNA4_PTE_SYSTEM | RDNA4_PTE_READABLE;
+    CHECK(rdna4_vram_write(&dev.pci, pt0_off + 8u, &pte_bypass, 8u));
+    CHECK(!rdna4_gmc_vm_read(&dev.gmc, 0u, gart_start + 4096u, &v0, 4u, "test/phys-bypass-f0"));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_IOMMU_UNMAPPED) == 1u);
+
+    /* 3. PCI Func 1 (GarnetHDAU) independent IOMMU domain: valid BDL+PCM succeeds, raw phys traps UNMAPPED. */
+    uint8_t bdl[4096], pcm[24576];
+    memset(bdl, 0, sizeof(bdl));
+    memset(pcm, 0x42u, sizeof(pcm));
+    const uint64_t hdau_bdl_iova = 0x0000000090000000ULL;
+    const uint64_t hdau_pcm_iova = 0x0000000090100000ULL;
+    wr_le64_buf(bdl, 0u, hdau_pcm_iova);
+    wr_le32_buf(bdl, 8u, (uint32_t)sizeof(pcm));
+    wr_le32_buf(bdl, 12u, 1u);
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_HDAU, hdau_bdl_iova, bdl, sizeof(bdl), true, false));
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_HDAU, hdau_pcm_iova, pcm, sizeof(pcm), true, false));
+
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_GCTL, 1u, 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_BDPL, (uint32_t)hdau_bdl_iova, 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_BDPU, (uint32_t)(hdau_bdl_iova >> 32), 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_CBL, (uint32_t)sizeof(pcm), 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_LVI, 0u, 2u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_CTL, 2u, 4u); /* RUN=1 */
+    CHECK(rdna4_hdau_step_dma(&dev.vcn_hdau, (uint32_t)sizeof(pcm)));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_IOMMU_CROSS_DOMAIN) == 0u);
+
+    /* Func 1 attempting raw physical bypass MUST trap IOMMU_UNMAPPED. */
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_BDPL, (uint32_t)raw_phys_bypass, 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_BDPU, (uint32_t)(raw_phys_bypass >> 32), 4u);
+    CHECK(!rdna4_hdau_step_dma(&dev.vcn_hdau, (uint32_t)sizeof(pcm)));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_IOMMU_UNMAPPED) == 2u);
+
+    /* 4. S3 suspend IOVA eviction -> stale IOVA access traps IOMMU_UAF; post-wake fresh IOVA succeeds cleanly. */
+    CHECK(rdna4_iommu_unmap(&dev.gmc, RDNA4_IOMMU_DOMAIN_GPU, gpu_iova0));
+    CHECK(!rdna4_gmc_vm_read(&dev.gmc, 0u, gart_start, &v0, 4u, "test/stale-s3-iova"));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_IOMMU_UAF) == 1u);
+
+    rdna4_emu_s3_enter_d3cold(&dev, true, 0xDEADBEEFu);
+    rdna4_emu_s3_resume_d0(&dev);
+
+    const uint64_t fresh_iova = 0x0000000400000000ULL;
+    memset(gpu_buf0, 0x99u, sizeof(gpu_buf0));
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_GPU, fresh_iova, gpu_buf0, sizeof(gpu_buf0), true, true));
+    const uint64_t pte_fresh = fresh_iova | RDNA4_PTE_VALID | RDNA4_PTE_SYSTEM | RDNA4_PTE_READABLE | RDNA4_PTE_WRITEABLE;
+    CHECK(rdna4_vram_write(&dev.pci, pdb0_off, &pde0, 8u));
+    CHECK(rdna4_vram_write(&dev.pci, pt0_off, &pte_fresh, 8u));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_BASE_LO, (uint32_t)(RDNA4_VRAM_MC_BASE + pdb0_off));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_BASE_HI, (uint32_t)((RDNA4_VRAM_MC_BASE + pdb0_off) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_START_LO, (uint32_t)(gart_start >> 12));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_START_HI, (uint32_t)((gart_start >> 12) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_END_LO, (uint32_t)((gart_start + gart_size - 1ULL) >> 12));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_PT_END_HI, (uint32_t)(((gart_start + gart_size - 1ULL) >> 12) >> 32));
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_CTX0_CNTL, (1u << 1) | 1u);
+    CHECK(rdna4_gmc_vm_read(&dev.gmc, 0u, gart_start, &v0, 4u, "test/post-s3-fresh"));
+    CHECK(v0 == 0x99999999u);
+
+    rdna4_emu_destroy(&dev);
+}
+
 int main(void) {
     printf("Virtual RDNA 4 Core Hardware CI:\n");
     RUN_TEST(test_sku_profiles_rebar_and_rom);
@@ -752,6 +855,7 @@ int main(void) {
     RUN_TEST(test_vcn5_and_hdau_independent_iommu);
     RUN_TEST(test_s3_d3cold_vram_loss_recovery);
     RUN_TEST(test_dp_aux_transport_and_qemu_wrapper);
+    RUN_TEST(test_applevtd_multislot_gart_s3_and_dual_func_dmar);
     printf("Core CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }

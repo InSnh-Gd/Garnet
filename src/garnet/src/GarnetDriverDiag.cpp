@@ -13,7 +13,9 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sdma.h"
 #include "amd/garnet_app_policy_pure.h"
+#include "amd/garnet_dma_mapper.h"
 #include "amd/garnet_hang_recovery_pure.h"
+#include "amd/garnet_ioaccel_res.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -37,6 +39,29 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
         publishGfxOffProperties();
         return kIOReturnSuccess;
     }
+
+    // Native AppleVTD / DMA telemetry & A/B readback benchmark (actions 117 & 118).
+    // Dispatched strictly OUTSIDE ScopedGfxOffGuard (Rank 0) so dmabench's
+    // IODMACommand::prepare()/complete() never runs under Rank 0.
+    if (action == garnet_dma::kActDmaStat) {
+        if (outCap < 8u) return kIOReturnBadArgument;
+        if (arg == 0xFFFFFFFFull) {
+            amdgpu::dma_telemetry_reset();
+            garnet_dma::DmaTelemetrySnapshot st {};
+            amdgpu::dma_telemetry_snapshot(&st);
+            return garnet_dma::pack_dmastat_page(st, 0ull, out) ? kIOReturnSuccess : kIOReturnBadArgument;
+        }
+        garnet_dma::DmaTelemetrySnapshot st {};
+        amdgpu::dma_telemetry_snapshot(&st);
+        return garnet_dma::pack_dmastat_page(st, arg, out) ? kIOReturnSuccess : kIOReturnBadArgument;
+    }
+    if (action == garnet_dma::kActDmaBench) {
+        if (outCap < 8u) return kIOReturnBadArgument;
+        const uint32_t iters = static_cast<uint32_t>(arg & 0xFFFFFFFFull);
+        const uint32_t sizeB = static_cast<uint32_t>(arg >> 32);
+        return amdgpu::ioaccel_res::run_dma_bench(bringup, iters, sizeB, out);
+    }
+
     amdgpu::ScopedGfxOffGuard gfxGuard(devCtx);
     if (!gfxGuard.ok()) return gfxGuard.status();
 

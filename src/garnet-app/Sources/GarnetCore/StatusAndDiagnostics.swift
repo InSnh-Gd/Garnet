@@ -619,6 +619,10 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let thermalStatus: String?
     public let fanStatus: GarnetFanSnapshot?
     public let bootWatchdog: BootWatchdogStatus
+    public let iommuActive: Bool?
+    public let iommuDomainBound: Bool?
+    public let iommuMapperName: String?
+    public let iommuStatus: String?
 
     public var s3Telemetry: S3Telemetry {
         S3Telemetry(optIn: s3OptIn, state: s3State, status: s3Status)
@@ -626,6 +630,21 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
 
     public var runPmTelemetry: RunPmTelemetry {
         RunPmTelemetry.parse(runPmStatus)
+    }
+
+    public var iommuSummary: String {
+        if iommuStatus == "refused-killswitch" {
+            return "Refused (garnet-iommu=0 with active AppleVTD)"
+        }
+        if iommuActive == true {
+            let mapper = (iommuMapperName?.isEmpty == false) ? iommuMapperName! : "AppleVTD"
+            let dom = (iommuDomainBound == true) ? "device domain" : "system mapper"
+            return "Active (\(mapper), \(dom))"
+        }
+        if iommuActive == false {
+            return "Off (no system IOMapper)"
+        }
+        return "Unavailable"
     }
 }
 
@@ -727,6 +746,10 @@ public enum DiagnosticsManager {
         var runPmStatus: String?
         var patStatus: String?
         var thermalStatus: String?
+        var iommuActive: Bool?
+        var iommuDomainBound: Bool?
+        var iommuMapperName: String?
+        var iommuStatus: String?
         var multiDisplayEnabled: Bool?
         var multiDisplayState: String?
         var multiDisplayMode: String?
@@ -784,6 +807,14 @@ public enum DiagnosticsManager {
                 patStatus = s
             } else if line.contains("\"Garnet,Thermal\""), let s = stringValue(from: line) {
                 thermalStatus = s
+            } else if line.contains("\"Garnet,IommuActive\""), let b = boolValue(from: line) {
+                iommuActive = b
+            } else if line.contains("\"Garnet,IommuDomainBound\""), let b = boolValue(from: line) {
+                iommuDomainBound = b
+            } else if line.contains("\"Garnet,IommuMapperName\""), let s = stringValue(from: line) {
+                iommuMapperName = s
+            } else if line.contains("\"Garnet,IommuStatus\""), let s = stringValue(from: line) {
+                iommuStatus = s
             } else if line.contains("\"Garnet,MultiDisplayEnabled\""), let b = boolValue(from: line) {
                 multiDisplayEnabled = b
             } else if line.contains("\"Garnet,MultiDisplayState\""), let s = stringValue(from: line) {
@@ -1006,7 +1037,11 @@ public enum DiagnosticsManager {
             patStatus: patStatus,
             thermalStatus: thermalStatus,
             fanStatus: fanStatus,
-            bootWatchdog: watchdogStatus
+            bootWatchdog: watchdogStatus,
+            iommuActive: iommuActive,
+            iommuDomainBound: iommuDomainBound,
+            iommuMapperName: iommuMapperName,
+            iommuStatus: iommuStatus
         )
     }
 

@@ -431,6 +431,45 @@ public enum PreflightChecker {
             }
         }
 
+        // AppleVTD / IOMMU status check (informational; native IOMapper support is default-ON).
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
+        if !drvIoreg.isEmpty {
+            var iommuActive: Bool?
+            var iommuMapperName: String?
+            var iommuStatus: String?
+            for rawLine in drvIoreg.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.contains("\"Garnet,IommuActive\"") {
+                    if line.hasSuffix("= Yes") { iommuActive = true }
+                    else if line.hasSuffix("= No") { iommuActive = false }
+                } else if line.contains("\"Garnet,IommuMapperName\""),
+                          let eq = line.range(of: "=") {
+                    iommuMapperName = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+                } else if line.contains("\"Garnet,IommuStatus\""),
+                          let eq = line.range(of: "=") {
+                    iommuStatus = line[eq.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+                }
+            }
+            if iommuActive != nil || iommuMapperName != nil || iommuStatus != nil {
+                let refused = (iommuStatus == "refused-killswitch")
+                let mapperLabel = (iommuMapperName?.isEmpty == false) ? iommuMapperName! : "none"
+                let detail: String
+                if refused {
+                    detail = "garnet-iommu=0 refused while AppleVTD is active (remove garnet-iommu=0 to allow native IOMapper DMA)"
+                } else if iommuActive == true {
+                    detail = "AppleVTD active (mapper=\(mapperLabel), status=\(iommuStatus ?? "active"))"
+                } else {
+                    detail = "AppleVTD inactive (mapper=\(mapperLabel); EFI DRAM ramtop physical guard active)"
+                }
+                checks.append(PreflightCheckItem(
+                    name: "AppleVTD / IOMMU",
+                    passed: !refused,
+                    level: refused ? "WARN" : "PASS",
+                    detail: detail
+                ))
+            }
+        }
+
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked

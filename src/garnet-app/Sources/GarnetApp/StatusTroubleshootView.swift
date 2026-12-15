@@ -95,6 +95,13 @@ struct StatusTroubleshootView: View {
                                 Text(st.displayPrimaryStatus ?? "unknown")
                             }
                             GridRow {
+                                Text("AppleVTD / IOMMU:").bold()
+                                Text(st.iommuSummary)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundColor(st.iommuStatus == "refused-killswitch" ? .orange : (st.iommuActive == true ? .green : .secondary))
+                                    .gridCellColumns(3)
+                            }
+                            GridRow {
                                 Text("Multi-Display (DP / HDMI):").bold()
                                 Text(st.multiDisplay.summary)
                                     .font(.system(.caption, design: .monospaced))

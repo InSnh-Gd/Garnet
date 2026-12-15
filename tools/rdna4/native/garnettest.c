@@ -43,6 +43,8 @@
 #define GARNET_ACT_BAR_TEST    109u
 #define GARNET_ACT_APP_DENY    110u
 #define GARNET_ACT_KILLSWITCH  115u
+#define GARNET_ACT_DMA_STAT    117u
+#define GARNET_ACT_DMA_BENCH   118u
 
 /* 80-byte SMU telemetry snapshot layout returned by kGarnetUcGetTelemetry. */
 struct garnet_smu_metrics {
@@ -1734,6 +1736,146 @@ static int accel_vcnctl(const char *sub, const char *arg2, const char *arg3) {
     return 2;
 }
 
+static int parse_size_arg(const char *s, uint32_t *out_bytes) {
+    if (!s || !*s || !out_bytes) return 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 0);
+    if (!end || end == s || val == 0ull) return 0;
+    uint64_t mult = 1ull;
+    if (*end == 'k' || *end == 'K') {
+        mult = 1024ull;
+        ++end;
+    } else if (*end == 'm' || *end == 'M') {
+        mult = 1024ull * 1024ull;
+        ++end;
+    }
+    if (*end != '\0') return 0;
+    if (val > (4ull * 1024ull * 1024ull) / mult) return 0;
+    *out_bytes = (uint32_t)(val * mult);
+    return 1;
+}
+
+static const char *dma_mode_label(uint32_t mode) {
+    switch (mode) {
+        case 0u: return "off-no-iommu";
+        case 1u: return "active-system";
+        case 2u: return "active-device";
+        case 3u: return "refused-killswitch";
+        default: return "unknown";
+    }
+}
+
+static int accel_dmastat(const char *arg) {
+    uint64_t p0[GARNET_SCALAR_OUT_MAX];
+    uint64_t p1[GARNET_SCALAR_OUT_MAX];
+    uint64_t p2[GARNET_SCALAR_OUT_MAX];
+    uint32_t cnt = 8u;
+    kern_return_t kr = KERN_SUCCESS;
+
+    if (arg && strcmp(arg, "reset") == 0) {
+        if (invoke_accel_action(GARNET_ACT_DMA_STAT, 0xFFFFFFFFull, p0, &cnt, &kr) != 0) {
+            fprintf(stderr, "accel dmastat reset: call failed (0x%x)\n", (unsigned)kr);
+            return 1;
+        }
+        printf("accel dmastat: counters reset\n");
+        return 0;
+    }
+    if (arg) {
+        fprintf(stderr, "usage: garnettest accel dmastat [reset]\n");
+        return 2;
+    }
+
+    cnt = 8u;
+    if (invoke_accel_action(GARNET_ACT_DMA_STAT, 0ull, p0, &cnt, &kr) != 0) {
+        fprintf(stderr, "accel dmastat page 0: call failed (0x%x)\n", (unsigned)kr);
+        return 1;
+    }
+    cnt = 8u;
+    if (invoke_accel_action(GARNET_ACT_DMA_STAT, 1ull, p1, &cnt, &kr) != 0) {
+        fprintf(stderr, "accel dmastat page 1: call failed (0x%x)\n", (unsigned)kr);
+        return 1;
+    }
+    cnt = 8u;
+    if (invoke_accel_action(GARNET_ACT_DMA_STAT, 2ull, p2, &cnt, &kr) != 0) {
+        fprintf(stderr, "accel dmastat page 2: call failed (0x%x)\n", (unsigned)kr);
+        return 1;
+    }
+
+    const uint32_t active      = (uint32_t)(p0[0] & 1ull);
+    const uint32_t domainBound = (uint32_t)((p0[0] >> 1) & 1ull);
+    const uint32_t mode        = (uint32_t)((p0[0] >> 8) & 0xFFull);
+    const uint32_t lruEntries  = (uint32_t)(p2[4] & 0xFFFFull);
+    const uint32_t gartTotal   = (uint32_t)((p2[4] >> 16) & 0xFFFFull);
+    const uint32_t gartInUse   = (uint32_t)((p2[4] >> 32) & 0xFFFFull);
+    const uint64_t lruTotal    = p2[0] + p2[1];
+    const double hitPct        = (lruTotal > 0ull) ? (100.0 * (double)p2[0] / (double)lruTotal) : 0.0;
+
+    printf("accel dmastat:\n");
+    printf("  AppleVTD / IOMMU        : active=%u domainBound=%u mode=%s s3Epoch=%" PRIu64 "\n",
+           active, domainBound, dma_mode_label(mode), p1[7]);
+    printf("  Persistent Mappings     : active=%" PRIu64 " (%" PRIu64 " KiB) quarantined=%" PRIu64 " (%" PRIu64 " KiB)\n",
+           p0[1], p2[5] >> 10, p2[6], p2[7] >> 10);
+    printf("  Readbacks               : total=%" PRIu64 " directIOVA=%" PRIu64 " bounceFallback=%" PRIu64 " fail=%" PRIu64 "\n",
+           p0[2], p0[4], p0[5], p0[3]);
+    printf("  SDMA Copy Latency       : total=%.3f ms p50=%.2f us p95=%.2f us\n",
+           (double)p1[0] / 1e6, (double)p1[1] / 1e3, (double)p1[2] / 1e3);
+    printf("  CPU Bounce Latency      : total=%.3f ms p50=%.2f us p95=%.2f us\n",
+           (double)p1[3] / 1e6, (double)p1[4] / 1e3, (double)p1[5] / 1e3);
+    printf("  VMID 0 GART & TLB       : slots=%u/%u tlbFlush=%" PRIu64 " tlbSkipped=%" PRIu64 " vmFault=%" PRIu64 "\n",
+           gartInUse, gartTotal, p0[6], p1[6], p0[7]);
+    printf("  IOVA LRU Cache          : entries=%u bytes=%" PRIu64 " KiB hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%%) evictions=%" PRIu64 "\n",
+           lruEntries, p2[3] >> 10, p2[0], p2[1], hitPct, p2[2]);
+    return 0;
+}
+
+static int accel_dmabench(int argc, char **argv) {
+    uint32_t iters = 12288u;
+    uint32_t size_bytes = 4096u;
+    for (int i = 3; i < argc; ++i) {
+        if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            uint64_t v = 0ull;
+            if (!parse_u64_strict(argv[++i], &v) || v == 0ull || v > 65536ull) {
+                fprintf(stderr, "usage: garnettest accel dmabench [--iters 1..65536] [--size 4k..4m]\n");
+                return 2;
+            }
+            iters = (uint32_t)v;
+        } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
+            if (!parse_size_arg(argv[++i], &size_bytes)) {
+                fprintf(stderr, "usage: garnettest accel dmabench [--iters 1..65536] [--size 4k..4m]\n");
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "usage: garnettest accel dmabench [--iters 1..65536] [--size 4k..4m]\n");
+            return 2;
+        }
+    }
+
+    uint64_t out[GARNET_SCALAR_OUT_MAX];
+    uint32_t cnt = 8u;
+    kern_return_t kr = KERN_SUCCESS;
+    const uint64_t packed = ((uint64_t)size_bytes << 32) | (uint64_t)iters;
+    if (invoke_accel_action(GARNET_ACT_DMA_BENCH, packed, out, &cnt, &kr) != 0) {
+        fprintf(stderr, "accel dmabench: call failed (0x%x)\n", (unsigned)kr);
+        return 1;
+    }
+
+    const double total_ms = (double)out[0] / 1e6;
+    const double avg_us   = (out[3] > 0ull) ? ((double)out[0] / (double)out[3] / 1e3) : 0.0;
+    const double p50_us   = (double)out[1] / 1e3;
+    const double p95_us   = (double)out[2] / 1e3;
+    const double bw_mbs   = (out[0] > 0ull)
+                                ? (((double)out[3] * (double)size_bytes / (1024.0 * 1024.0)) /
+                                   ((double)out[0] / 1e9))
+                                : 0.0;
+    printf("accel dmabench (iters=%u, size=%u B):\n", iters, size_bytes);
+    printf("  completed / failed      : %" PRIu64 " / %" PRIu64 "\n", out[3], out[4]);
+    printf("  total / avg / p50 / p95 : %.3f ms / %.2f us / %.2f us / %.2f us (%.1f MiB/s)\n",
+           total_ms, avg_us, p50_us, p95_us, bw_mbs);
+    printf("  IOVA hits / TLB flushes : %" PRIu64 " / %" PRIu64 " (bounceFallback=%" PRIu64 ")\n",
+           out[5], out[6], out[7]);
+    return (out[4] == 0ull && out[3] == iters) ? 0 : 1;
+}
+
 static int dispatch_accel(int argc, char **argv) {
     const char *sub = arg_at(argc, argv, 2);
     if (!sub) {
@@ -1763,6 +1905,8 @@ static int dispatch_accel(int argc, char **argv) {
     if (strcmp(sub, "appdeny") == 0)     return accel_appdeny(a1, a2, a3);
     if (strcmp(sub, "killswitch") == 0)  return accel_killswitch(a1);
     if (strcmp(sub, "vcnctl") == 0)      return accel_vcnctl(a1, a2, a3);
+    if (strcmp(sub, "dmastat") == 0)     return accel_dmastat(a1);
+    if (strcmp(sub, "dmabench") == 0)    return accel_dmabench(argc, argv);
 
     fprintf(stderr, "garnettest accel: unknown subcommand '%s'\n", sub);
     return 2;
@@ -1786,7 +1930,7 @@ static void print_usage(const char *prog) {
             "                                            pipestat, dcnstate, sdmadcc, ddcread, scdcread,\n"
             "                                            dmubring, dispcensus, region4read, region4dump,\n"
             "                                            hangstat, hangtest, sessstat, appallow, appdeny,\n"
-            "                                            killswitch, vcnctl\n",
+            "                                            killswitch, vcnctl, dmastat, dmabench\n",
             prog);
 }
 
