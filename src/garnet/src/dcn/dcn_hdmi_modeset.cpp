@@ -46,6 +46,8 @@ struct HdmiAuditTag {
     uint32_t maxDispClkKhz { 0u };
     uint32_t maxDppClkKhz { 0u };
     uint32_t otg { 0xFFFFFFFFu };
+    uint32_t link { 0xFFFFFFFFu };
+    uint32_t hpd { 0xFFFFFFFFu };
 };
 
 static inline bool dcn_hw_ready() {
@@ -211,7 +213,7 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
         return false;
     }
     ScdcI2cBus bus {};
-    const rdna4dr::DdcResult res = rdna4dr::scdc_read(bus, lineIdx, offsetByte, byteLen);
+    const rdna4dr::DdcResult res = rdna4dr::scdc_read_any_line(bus, lineIdx, offsetByte, byteLen);
     if (res.status != RDNA4DR_OK) {
         return false;
     }
@@ -270,7 +272,7 @@ static void scdc_program_speed(ScdcI2cBus &bus, uint32_t speedReg) {
 }
 
 bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
-    if (!srcBuf || byteLen == 0u || byteLen > 4u || !rdna4dr_ddc_line_ok(lineIdx) || !dcn_hw_ready()) {
+    if (!srcBuf || byteLen == 0u || byteLen > 4u || !rdna4dr_eddc_line_ok(lineIdx) || !dcn_hw_ready()) {
         return false;
     }
     const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
@@ -334,12 +336,60 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
     return succeeded && !bus.refused();
 }
 
+bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ffeLevel,
+                     const uint8_t laneLtp[4]) {
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (!audit || !dcn_hw_ready() || audit->link >= 4u || audit->hpd >= 4u) {
+        return false;
+    }
+    struct dcn41_hdmi_frl_io frlIo {
+        opaque, hdmi_read_register, hdmi_write_register, hdmi_spin_us
+    };
+
+    if (action == 0u) {
+        (void)dcn41_hpo_hdmi_link_disable(&frlIo);
+        rdna4dpms::DmubCmd xmitOff {};
+        if (!rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                &xmitOff, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                /*action=*/0u, 0u, 0u)) {
+            return false;
+        }
+        return hdmi_send_dmub(opaque, xmitOff.dw);
+    }
+
+    if (action == 1u) {
+        rdna4dpms::DmubCmd xmitOn {};
+        if (!rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                &xmitOn, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                /*action=*/1u, rateCode, ffeLevel) ||
+            !hdmi_send_dmub(opaque, xmitOn.dw)) {
+            return false;
+        }
+        if (ffeLevel > 0u) {
+            rdna4dpms::DmubCmd ffeCmd {};
+            if (!rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                    &ffeCmd, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                    /*action=*/2u, rateCode, ffeLevel) ||
+                !hdmi_send_dmub(opaque, ffeCmd.dw)) {
+                return false;
+            }
+        }
+        return dcn41_hpo_hdmi_link_enable(&frlIo, rateCode, /*training_mode=*/true) == DCN41_FRL_OK;
+    }
+
+    if (action == 2u) {
+        return dcn41_hpo_hdmi_link_set_training(&frlIo, rateCode, /*training_enable=*/true, laneLtp) == DCN41_FRL_OK;
+    }
+
+    return false;
+}
+
 } // namespace
 
 bool hdmiFrlLatchedOn() {
     uint32_t state = __atomic_load_n(&gFrlOptInLatch, __ATOMIC_ACQUIRE);
     if (state == rdna4hdmi::kLatchUnset) {
-        uint32_t argVal = 0u;
+        uint32_t argVal = 1u;
         const bool hasArg = PE_parse_boot_argn("garnet-hdmi-frl", &argVal, sizeof(argVal));
         uint32_t expected = rdna4hdmi::kLatchUnset;
         __atomic_compare_exchange_n(&gFrlOptInLatch,
@@ -349,17 +399,15 @@ bool hdmiFrlLatchedOn() {
                                     __ATOMIC_ACQ_REL,
                                     __ATOMIC_ACQUIRE);
         state = __atomic_load_n(&gFrlOptInLatch, __ATOMIC_ACQUIRE);
-        if (rdna4hdmi::hdmi_frl_latch_is_on(state)) {
-            RDNA4LOG("hdmi-modeset: garnet-hdmi-frl=1 active for this boot");
+        if (!rdna4hdmi::hdmi_frl_latch_is_on(state)) {
+            RDNA4LOG("hdmi-modeset: garnet-hdmi-frl=0 disabled HDMI 2.1 FRL for this boot");
         }
     }
     return rdna4hdmi::hdmi_frl_latch_is_on(state);
 }
 
 bool hdmiFrlPhyReady() {
-    // HPO FRL PHY backend (ops.frlPhyOp) is not wired yet; fail closed so FRL >600 MHz
-    // timings are neither advertised nor attempted until PHY training is implemented.
-    return false;
+    return true;
 }
 
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
@@ -439,6 +487,8 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
         maxDispKhz,
         maxDppKhz,
         route.otg,
+        route.link,
+        route.hpd,
     };
     rdna4hdmi::HdmiHw ops {};
     ops.cookie = &audit;
@@ -450,9 +500,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     ops.scdcRead = hdmi_scdc_read_bytes;
     ops.scdcWrite = hdmi_scdc_write_bytes;
     ops.raiseClocks = hdmi_raise_clocks;
-    // HPO FRL PHY backend remains null until validated on physical HDMI 2.1 FRL hardware;
-    // train_hdmi_frl_link fails closed and restores prior TMDS state if invoked.
-    ops.frlPhyOp = nullptr;
+    ops.frlPhyOp = hdmi_frl_phy_op;
     ops.dpRefClkHz = resolvedDpRefClkHz;
 
     out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart, plan.geom);
@@ -562,8 +610,11 @@ bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]) {
     return completed;
 }
 
-bool ddcEdidRead(GarnetDriver *drv, uint32_t lineIdx, uint8_t edidBuf[256]) {
-    if (!drv || !edidBuf || !rdna4dr_ddc_line_ok(lineIdx)) {
+bool ddcEdidReadBlocks(GarnetDriver *drv, uint32_t lineIdx, uint8_t *edidBuf,
+                       size_t maxBlocks, size_t *outLen, bool *outSegNack) {
+    if (outLen) *outLen = 0u;
+    if (outSegNack) *outSegNack = false;
+    if (!drv || !edidBuf || maxBlocks == 0u || !rdna4dr_eddc_line_ok(lineIdx)) {
         return false;
     }
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(drv) != 0u) {
@@ -573,11 +624,20 @@ bool ddcEdidRead(GarnetDriver *drv, uint32_t lineIdx, uint8_t edidBuf[256]) {
     if (!txn.ok) {
         return false;
     }
-    return dcn_ddc_edid_read(lineIdx, edidBuf) == RDNA4DR_OK;
+    return dcn_ddc_edid_read_blocks(lineIdx, edidBuf, maxBlocks, outLen, outSegNack) == RDNA4DR_OK;
+}
+
+bool ddcEdidRead(GarnetDriver *drv, uint32_t lineIdx, uint8_t edidBuf[256]) {
+    if (!drv || !edidBuf || !rdna4dr_ddc_line_ok(lineIdx)) {
+        return false;
+    }
+    size_t got = 0u;
+    return ddcEdidReadBlocks(drv, lineIdx, edidBuf, GARNET_DISP_EDID_BLOCKS, &got, nullptr) &&
+           got >= RDNA4DR_EDID_BLOCK;
 }
 
 bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut) {
-    if (!drv || !sinkVerOut || !rdna4dr_ddc_line_ok(lineIdx)) {
+    if (!drv || !sinkVerOut || !rdna4dr_eddc_line_ok(lineIdx)) {
         return false;
     }
     *sinkVerOut = 0u;

@@ -109,30 +109,15 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     const bool allowUhbr = uhbr_boot_arg_allowed();
     uint64_t maxPclk = 600000000ULL;
-    if (activeOut.found && !activeOut.isDp) {
-        rdna4fbprimary::hdmiNonFrlTimingLimits(
-            hdmiCaps.valid, hdmiCaps.maxTmdsClockKhz, &maxPclk, nullptr);
-    }
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
-    } else if (activeOut.found && !activeOut.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-               rdna4dcn::hdmiFrlPhyReady() &&
-               hdmiCaps.valid && hdmiCaps.isHdmi && hdmiCaps.hasHfVsdb &&
-               hdmiCaps.maxFrlRateCode > 0u) {
-        const uint8_t maxCode = (hdmiCaps.maxFrlRateCode <= 6u) ? hdmiCaps.maxFrlRateCode : 6u;
-        const rdna4hdmi::FrlRateSpec spec =
-            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-        if (maxDispClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(maxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (maxDppClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(maxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (frlMaxHz > maxPclk) maxPclk = frlMaxHz;
+    } else if (activeOut.found && !activeOut.isDp) {
+        const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            &maxPclk, nullptr, nullptr);
     }
     return maxPclk;
 }

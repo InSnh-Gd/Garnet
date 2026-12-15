@@ -1114,28 +1114,25 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked() const {
 	}
 
 	uint64_t maxPclk = 600000000ULL;
-	rdna4fbprimary::hdmiNonFrlTimingLimits(
-	    fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &maxPclk, nullptr);
-	if (rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady() &&
-	    fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
-	    fHdmiCaps.maxFrlRateCode > 0u) {
-		const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
-		const rdna4hdmi::FrlRateSpec spec =
-		    rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-		if (spec.effectivePayloadKbps > 0ULL) {
-			const uint64_t frlHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-			if (frlHz > maxPclk) maxPclk = frlHz;
-		}
-	}
-	if (fMaxDispClkKhz > 0u) {
-		const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-		if (d < maxPclk) maxPclk = d;
-	}
-	if (fMaxDppClkKhz > 0u) {
-		const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-		if (d < maxPclk) maxPclk = d;
-	}
+	const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+	rdna4fbprimary::hdmiFrlTimingLimits(
+	    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+	    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+	    &maxPclk, nullptr, nullptr);
 	return (maxPclk >= fSnap.pixHz) ? maxPclk : fSnap.pixHz;
+}
+
+const uint8_t *GarnetDisplayNub::edidBytesLocked(size_t *lenOut) const {
+	if (fFullEdidLen >= rdna4edidmodes::BlockSize && fFullEdidLen <= sizeof(fFullEdid)) {
+		if (lenOut) *lenOut = fFullEdidLen;
+		return fFullEdid;
+	}
+	if (fSnap.edidLen >= rdna4edidmodes::BlockSize && fSnap.edidLen <= sizeof(fSnap.edid)) {
+		if (lenOut) *lenOut = fSnap.edidLen;
+		return fSnap.edid;
+	}
+	if (lenOut) *lenOut = 0u;
+	return nullptr;
 }
 
 void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo) {
@@ -1144,6 +1141,22 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 		if (!fModes) return;
 		bzero(fModes, sizeof(rdna4fbprimary::ModeTable));
 	}
+
+	if (linkInfo && linkInfo->fullEdid && linkInfo->fullEdidLen >= rdna4edidmodes::BlockSize) {
+		size_t copyLen = (linkInfo->fullEdidLen > sizeof(fFullEdid)) ? sizeof(fFullEdid) : linkInfo->fullEdidLen;
+		copyLen -= (copyLen % rdna4edidmodes::BlockSize);
+		memcpy(fFullEdid, linkInfo->fullEdid, copyLen);
+		if (copyLen < sizeof(fFullEdid)) bzero(fFullEdid + copyLen, sizeof(fFullEdid) - copyLen);
+		fFullEdidLen = copyLen;
+	} else if (fSnap.edidLen >= rdna4edidmodes::BlockSize && fSnap.edidLen <= sizeof(fSnap.edid) &&
+	           (fFullEdidLen == 0u || memcmp(fFullEdid, fSnap.edid, fSnap.edidLen) != 0)) {
+		memcpy(fFullEdid, fSnap.edid, fSnap.edidLen);
+		bzero(fFullEdid + fSnap.edidLen, sizeof(fFullEdid) - fSnap.edidLen);
+		fFullEdidLen = fSnap.edidLen;
+	}
+
+	size_t edidLen = 0u;
+	const uint8_t *edidPtr = edidBytesLocked(&edidLen);
 
 	uint32_t arg = 1u;
 	const bool fb30Arg = !PE_parse_boot_argn("garnet-fb30", &arg, sizeof(arg)) || arg != 0u;
@@ -1181,19 +1194,19 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	} else {
 		fDpcdCaps = rdna4aux::DpcdCaps {};
 		fHdmiCaps = rdna4hdmiauto::HdmiSinkCaps {};
-		if (!fIsDp && fSnap.edidLen >= rdna4edidmodes::BlockSize) {
-			(void)rdna4hdmiauto::parse_hdmi_cta_caps(fSnap.edid, fSnap.edidLen, &fHdmiCaps);
+		if (!fIsDp && edidPtr && edidLen >= rdna4edidmodes::BlockSize) {
+			(void)rdna4hdmiauto::parse_hdmi_cta_caps(edidPtr, edidLen, &fHdmiCaps);
 		}
 		fIsHdmiMode = !fIsDp && fHdmiCaps.valid && fHdmiCaps.isHdmi;
 	}
 
 	fCtaCaps = rdna4edidmodes::CtaColorCaps {};
-	if (fSnap.edidLen >= rdna4edidmodes::BlockSize) {
-		rdna4edidmodes::parseCtaColorCaps(fSnap.edid, fSnap.edidLen, &fCtaCaps);
+	if (edidPtr && edidLen >= rdna4edidmodes::BlockSize) {
+		rdna4edidmodes::parseCtaColorCaps(edidPtr, edidLen, &fCtaCaps);
 	}
 
-	const uint8_t sinkBpc = (fSnap.edidLen >= rdna4edidmodes::BlockSize)
-	                            ? rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen)
+	const uint8_t sinkBpc = (edidPtr && edidLen >= rdna4edidmodes::BlockSize)
+	                            ? rdna4edidmodes::edidMaxBpc(edidPtr, edidLen)
 	                            : 8u;
 	const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
@@ -1203,8 +1216,8 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	const uint64_t maxAperBytes = rdna4secplane::kMaxFrameBytes;
 
 	rdna4fbprimary::buildModeTable(
-	    fSnap.edidLen >= rdna4edidmodes::BlockSize ? fSnap.edid : nullptr,
-	    fSnap.edidLen,
+	    edidPtr,
+	    edidLen,
 	    fSnap.w, fSnap.h, fSnap.pitchBytes,
 	    fModes,
 	    maxPixClkHz,
@@ -1238,7 +1251,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint32_t caps = 0u;
 		if (fAllow30Bit) caps |= GARNET_DISP_CAP_ALLOW_30BIT;
 		if (fScalerOn) caps |= GARNET_DISP_CAP_SCALER;
-		if (fSnap.edidLen >= rdna4edidmodes::BlockSize) caps |= GARNET_DISP_CAP_TIMING_RANGE;
+		size_t edidLenCount = 0u;
+		if (edidBytesLocked(&edidLenCount) != nullptr) caps |= GARNET_DISP_CAP_TIMING_RANGE;
 		if (fHdrAdvOn && fHdr10Gate && fAllow30Bit && rdna4fbprimary::ctaHdr10Supported(fCtaCaps)) {
 			caps |= GARNET_DISP_CAP_HDR10;
 		}
@@ -1373,9 +1387,12 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 	case GARNET_DISP_MODE_OP_SET: {
 		if (garnet_primary_fb_transitions_blocked()) return kIOReturnNotReady;
+		constexpr size_t kEdidBufBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
 		GarnetDriver *owner = nullptr;
 		rdna4edidmodes::DetailedTiming target {};
-		uint8_t edidCopy[256] {};
+		auto *edidCopy = static_cast<uint8_t *>(IOMalloc(kEdidBufBytes));
+		if (!edidCopy) return kIOReturnNoMemory;
+		bzero(edidCopy, kEdidBufBytes);
 		size_t edidLen = 0u;
 		uint32_t dispIdx = 0u;
 		uint8_t bpcCap = 10u;
@@ -1386,14 +1403,17 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		if (!nub_owned_locked(this, &dispIdx) || !fSnapValid || !fModes || !fOwner ||
 		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
 			IOLockUnlock(gNubLock);
+			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnNotReady;
 		}
 		if (req->depth != 0 && !(req->depth == 1 && fAllow30Bit)) {
 			IOLockUnlock(gNubLock);
+			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnUnsupported;
 		}
 		if (!rdna4fbprimary::modeForId(*fModes, req->modeId, &target)) {
 			IOLockUnlock(gNubLock);
+			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnBadArgument;
 		}
 		wantHdr = fHdrAdvOn && fHdr10Gate && fAllow30Bit &&
@@ -1405,14 +1425,21 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			owner = fOwner;
 			owner->retain();
 			bpcCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
-			edidLen = fSnap.edidLen;
-			if (edidLen > sizeof(edidCopy)) edidLen = sizeof(edidCopy);
-			if (edidLen > 0u) memcpy(edidCopy, fSnap.edid, edidLen);
+			size_t curEdidLen = 0u;
+			const uint8_t *curEdid = edidBytesLocked(&curEdidLen);
+			edidLen = (curEdidLen > kEdidBufBytes) ? kEdidBufBytes : curEdidLen;
+			if (curEdid && edidLen > 0u) memcpy(edidCopy, curEdid, edidLen);
 		}
 		IOLockUnlock(gNubLock);
 
-		if (noOp) return kIOReturnSuccess;
-		if (!owner) return kIOReturnNotReady;
+		if (noOp) {
+			IOFree(edidCopy, kEdidBufBytes);
+			return kIOReturnSuccess;
+		}
+		if (!owner) {
+			IOFree(edidCopy, kEdidBufBytes);
+			return kIOReturnNotReady;
+		}
 
 		teardownSecondaryAudio("modeset", /*touchHw=*/true);
 
@@ -1423,6 +1450,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		const bool ok = rdna4dcn::autoSecondarySwitchMode(
 		    owner, dispIdx, target, req->depth, wantHdr, bpcCap,
 		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal);
+		IOFree(edidCopy, kEdidBufBytes);
 		owner->release();
 		if (!ok) {
 			syncSecondaryAudio();
@@ -1506,7 +1534,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			if (isInstalled) {
 				ok = true;
 			} else if (rdna4fbprimary::timingSpecForMode(*fModes, req->modeId, &ts)) {
-				const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+				size_t eLen = 0u;
+				const uint8_t *ePtr = edidBytesLocked(&eLen);
+				const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 				const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 				ok = rdna4fbprimary::builtinTimingWireInfoForMode(
 				    *fModes, req->modeId, sinkBpc, fLinkBpc, colorCap, true, fIsDp, &wire);
@@ -1596,7 +1626,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 		IOLockLock(gNubLock);
 		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
-			const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+			size_t eLen = 0u;
+			const uint8_t *ePtr = edidBytesLocked(&eLen);
+			const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 			allow30 = fAllow30Bit;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
 			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
@@ -1681,7 +1713,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			return kIOReturnNotReady;
 		}
 		rdna4fbprimary::clearInstalledModes(*fModes);
-		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		size_t eLen = 0u;
+		const uint8_t *ePtr = edidBytesLocked(&eLen);
+		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 		const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
 		const uint64_t maxPclk = computeMaxPixelClockHzLocked();
@@ -1755,7 +1789,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockUnlock(gNubLock);
 			return kIOReturnUnsupported;
 		}
-		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		size_t eLen = 0u;
+		const uint8_t *ePtr = edidBytesLocked(&eLen);
+		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 		IOReturn rc = kIOReturnSuccess;
@@ -1791,7 +1827,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockUnlock(gNubLock);
 			return kIOReturnUnsupported;
 		}
-		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		size_t eLen = 0u;
+		const uint8_t *ePtr = edidBytesLocked(&eLen);
+		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 		IOReturn rc = kIOReturnUnsupported;
@@ -1826,25 +1864,36 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			memcpy(out->edid, fSnap.edid, out->edidLen);
 		}
 		if (fSnap.edidLen >= rdna4edidmodes::BlockSize) {
-			const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+			size_t eLen = 0u;
+			const uint8_t *ePtr = edidBytesLocked(&eLen);
+			const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
 			uint64_t maxPclk = computeMaxPixelClockHzLocked();
-			const bool isHdmiNoFrl = !fIsDp && !(rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady());
 			uint64_t bwBps = 0ULL;
-			if (isHdmiNoFrl) {
+			bool secDscCap = false;
+			if (!fIsDp) {
 				uint64_t hdmiMaxPclk = maxPclk;
-				rdna4fbprimary::hdmiNonFrlTimingLimits(
-				    fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &hdmiMaxPclk, &bwBps);
-				if (hdmiMaxPclk < maxPclk) maxPclk = hdmiMaxPclk;
-			} else if (fIsDp && fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
+				const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+				rdna4fbprimary::hdmiFrlTimingLimits(
+				    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+				    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+				    &hdmiMaxPclk, &bwBps, &secDscCap);
+				if (hdmiMaxPclk < maxPclk && !allowHdmiFrl) maxPclk = hdmiMaxPclk;
+				else if (hdmiMaxPclk > maxPclk) maxPclk = hdmiMaxPclk;
+				if (secDscCap) {
+					bwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
+					    bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap);
+				}
+			} else if (fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
 				bwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(fDpcdCaps.maxLinkRate)) *
 				        800ULL * static_cast<uint64_t>(fDpcdCaps.maxLaneCount);
 			}
 			const rdna4fbprimary::TimingRangeCaps caps =
 			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
 			const rdna4fbprimary::TimingRangeV2Spec spec = rdna4fbprimary::buildTimingRangeV2Spec(
-			    caps, fModes->list.limits, /*dscSupported=*/false, sinkBpc, colorCap, 0u, false);
+			    caps, fModes->list.limits, secDscCap, sinkBpc, colorCap,
+			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap);
 			IODisplayTimingRangeV2 tr {};
 			sec_fill_timing_range_v2(spec, &tr);
 			memcpy(out->timingRange, &tr, sizeof(tr));
@@ -1912,7 +1961,9 @@ void GarnetDisplayNub::syncDdcAfterOnline(IOService *fbArg, bool forceAttach) {
 			nextKey.ddcLine = static_cast<uint8_t>(fSnap.ddcLine);
 			nextKey.auxInst = fAuxInst;
 			nextKey.hpdInst = fHpdInst;
-			nextKey.edidFingerprint = rdna4ddc::edid_fingerprint(fSnap.edid, fSnap.edidLen);
+			size_t fpEdidLen = 0u;
+			const uint8_t *fpEdid = edidBytesLocked(&fpEdidLen);
+			nextKey.edidFingerprint = fpEdid ? rdna4ddc::edid_fingerprint(fpEdid, fpEdidLen) : 0u;
 			act = forceAttach
 			          ? ((fSlotIndex > 0u && fSlotIndex < rdna4ddc::kMaxHeads)
 			                 ? rdna4ddc::SecondaryDdcOnlineAction::kAttach
@@ -1980,7 +2031,10 @@ void GarnetDisplayNub::syncSecondaryAudio(const rdna4audio::AudioConfig *overrid
 	GarnetDriver *owner = nullptr;
 	IOService *fb = nullptr;
 	rdna4aux::ActiveOutput out {};
-	uint8_t edidCopy[256] {};
+	constexpr size_t kAudEdidBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
+	auto *edidCopy = static_cast<uint8_t *>(IOMalloc(kAudEdidBytes));
+	if (!edidCopy) return;
+	bzero(edidCopy, kAudEdidBytes);
 	size_t edidLen = 0u;
 	uint64_t pixHz = 0ull;
 	uint8_t trainedRate = 0x1eu;
@@ -1996,8 +2050,10 @@ void GarnetDisplayNub::syncSecondaryAudio(const rdna4audio::AudioConfig *overrid
 				fb = fFb;
 				fb->retain();
 			}
-			edidLen = (fSnap.edidLen <= sizeof(edidCopy)) ? fSnap.edidLen : 0u;
-			if (edidLen > 0u) memcpy(edidCopy, fSnap.edid, edidLen);
+			size_t curLen = 0u;
+			const uint8_t *curEdid = edidBytesLocked(&curLen);
+			edidLen = (curLen > kAudEdidBytes) ? kAudEdidBytes : curLen;
+			if (curEdid && edidLen > 0u) memcpy(edidCopy, curEdid, edidLen);
 			pixHz = fSnap.pixHz;
 			trainedRate = fTrainedLinkRate ? fTrainedLinkRate : 0x1eu;
 		}
@@ -2005,6 +2061,7 @@ void GarnetDisplayNub::syncSecondaryAudio(const rdna4audio::AudioConfig *overrid
 	IOLockUnlock(gNubLock);
 
 	if (!owner || !out.found) {
+		IOFree(edidCopy, kAudEdidBytes);
 		if (fb) fb->release();
 		if (owner) owner->release();
 		return;
@@ -2014,6 +2071,7 @@ void GarnetDisplayNub::syncSecondaryAudio(const rdna4audio::AudioConfig *overrid
 	IOLockLock(fAudioLock);
 	fAudio.gateEnabled = audio_boot_arg_enabled();
 	rdna4dcn::audioRefreshCapabilities(this, fAudio, edidCopy, edidLen, out);
+	IOFree(edidCopy, kAudEdidBytes);
 	if (rdna4dcn::bind(owner) == 0u) {
 		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
 		if (txn.ok) {
@@ -2604,6 +2662,7 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		wasOnline = nub->fSnapValid;
 		wasDdc = nub->fDdcAttached;
 		nub->fSnapValid = false;
+		nub->fFullEdidLen = 0u;
 		++nub->fGeneration;
 		nub->setProperty("Garnet,Online", kOSBooleanFalse);
 		nub->removeProperty("Garnet,DisplayOTG");

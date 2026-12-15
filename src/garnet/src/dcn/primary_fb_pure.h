@@ -665,6 +665,72 @@ inline void hdmiNonFrlTimingLimits(bool hdmiCapsValid, uint32_t maxTmdsClockKhz,
 	if (outMaxBwBps)  *outMaxBwBps  = pclkHz * 24ULL;
 }
 
+// HDMI 2.1 FRL (+ optional DSC 1.2a) TimingRange & mode ceiling helper.
+// Generalized across FRL1..FRL6 and arbitrary HF-VSDB / HF-SCDB DSC sink caps.
+// Always clamps to DCN DISPCLK / DPPCLK ceilings (accounting for 2:1 ODM when allowDualDsc).
+template <typename HdmiCapsT>
+inline void hdmiFrlTimingLimits(const HdmiCapsT &caps,
+                                uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
+                                bool allowFrl, bool allowDsc, bool allowDualDsc,
+                                uint64_t *outMaxPclkHz, uint64_t *outMaxBwBps,
+                                bool *outDscCap = nullptr) {
+	uint64_t pclkHz = 600000000ULL;
+	uint64_t bwBps = 14400000000ULL;
+	bool dscCap = false;
+	hdmiNonFrlTimingLimits(caps.valid, caps.maxTmdsClockKhz, &pclkHz, &bwBps);
+
+	if (allowFrl && caps.valid && caps.isHdmi && (caps.hasHfVsdb || caps.hasHfScdb) &&
+	    caps.maxFrlRateCode > 0u) {
+		static constexpr uint64_t kFrlEffKbps[6] = {
+			7760000ULL,  // 3x3G  (9 Gbps raw)
+			15520000ULL, // 3x6G  (18 Gbps raw)
+			20693333ULL, // 4x6G  (24 Gbps raw)
+			27591111ULL, // 4x8G  (32 Gbps raw)
+			34488888ULL, // 4x10G (40 Gbps raw)
+			41386666ULL, // 4x12G (48 Gbps raw)
+		};
+		const uint8_t maxCode = (caps.maxFrlRateCode <= 6u) ? caps.maxFrlRateCode : 6u;
+		const uint64_t effKbps = kFrlEffKbps[maxCode - 1u];
+		bwBps = effKbps * 1000ULL;
+		uint64_t frlMaxHz = (effKbps / 24ULL) * 1000ULL;
+
+		if (allowDsc && caps.dsc12Supported && caps.dscTotalChunkKBytesValid &&
+		    caps.dscMaxFrlRateCode >= 1u && caps.dscMaxFrlRateCode <= 6u &&
+		    caps.dscMaxSlicesCode >= 1u && caps.dscMaxSlicesCode <= 7u) {
+			static constexpr uint8_t  kMaxSlices[7]   = { 1u, 2u, 4u, 8u, 8u, 12u, 16u };
+			static constexpr uint32_t kSliceClkKhz[7] = { 340000u, 340000u, 340000u, 340000u,
+			                                              400000u, 400000u, 400000u };
+			const uint8_t effDscCode = (caps.dscMaxFrlRateCode < maxCode)
+			                               ? caps.dscMaxFrlRateCode : maxCode;
+			const uint64_t dscEffKbps = kFrlEffKbps[effDscCode - 1u];
+			const uint8_t hwSliceCap = allowDualDsc ? 8u : 4u;
+			const uint8_t sl = (kMaxSlices[caps.dscMaxSlicesCode - 1u] < hwSliceCap)
+			                       ? kMaxSlices[caps.dscMaxSlicesCode - 1u] : hwSliceCap;
+			const uint64_t sinkSliceHz = static_cast<uint64_t>(sl) *
+			                             static_cast<uint64_t>(kSliceClkKhz[caps.dscMaxSlicesCode - 1u]) * 1000ULL;
+			const uint64_t dscLinkHz = (dscEffKbps / 8ULL) * 1000ULL; // 8 bpp minimum DSC target
+			const uint64_t dscMaxHz = (sinkSliceHz < dscLinkHz) ? sinkSliceHz : dscLinkHz;
+			if (dscMaxHz > frlMaxHz) frlMaxHz = dscMaxHz;
+			dscCap = true;
+		}
+
+		const uint64_t pipeScale = (dscCap && allowDualDsc) ? 2ULL : 1ULL;
+		if (maxDispClkKhz > 0u) {
+			const uint64_t d = (static_cast<uint64_t>(maxDispClkKhz) * 1000ULL * 100ULL * pipeScale) / 105ULL;
+			if (d < frlMaxHz) frlMaxHz = d;
+		}
+		if (maxDppClkKhz > 0u) {
+			const uint64_t d = (static_cast<uint64_t>(maxDppClkKhz) * 1000ULL * 100ULL * pipeScale) / 103ULL;
+			if (d < frlMaxHz) frlMaxHz = d;
+		}
+		if (frlMaxHz > pclkHz) pclkHz = frlMaxHz;
+	}
+
+	if (outMaxPclkHz) *outMaxPclkHz = pclkHz;
+	if (outMaxBwBps)  *outMaxBwBps  = bwBps;
+	if (outDscCap)    *outDscCap    = dscCap;
+}
+
 inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
                                                 const rdna4edidmodes::Limits &limits,
                                                 bool dscSupported,
@@ -1690,7 +1756,7 @@ inline bool builtinTimingWireInfoForMode(const ModeTable &t,
 
 inline bool sliceDdcBlock(const uint8_t *edid, size_t edidLen, uint32_t blockNumber,
                           uint8_t out[rdna4edidmodes::BlockSize]) {
-	if (!edid || !out || blockNumber == 0u) return false;
+	if (!edid || !out || blockNumber == 0u || blockNumber > rdna4edidmodes::MaxBlocks) return false;
 	if (!rdna4edidmodes::baseBlockValid(edid)) return false;
 	const size_t offset = static_cast<size_t>(blockNumber - 1u) * rdna4edidmodes::BlockSize;
 	if (offset > edidLen || (edidLen - offset) < rdna4edidmodes::BlockSize) return false;

@@ -562,7 +562,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
     struct ColdBringupScratch {
         rdna4atom::DisplayTopology            atomTopo {};
         rdna4hdmiauto::SecondaryRoute         routes[rdna4det::kNumPipes] {};
-        uint8_t                               edid[256] {};
+        uint8_t                               edid[rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize] {};
         rdna4aux::DpcdCaps                    dpcd {};
         rdna4hdmiauto::ScdcProbe              scdc {};
         rdna4hdmiauto::SecondaryFallbackLadder ladder {};
@@ -632,24 +632,28 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
                 size_t got = 0u;
                 const uint32_t er = rdna4aux::readEdidOverAux(
-                    probeHw.auxIo, cand.auxLine, cand.hpd, sc->edid, 2u, &got);
+                    probeHw.auxIo, cand.auxLine, cand.hpd, sc->edid, rdna4edidmodes::MaxBlocks, &got);
                 if (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
                     rdna4edidmodes::baseBlockValid(sc->edid) &&
                     rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd) == rdna4aux::kOk &&
                     sc->dpcd.valid && !rdna4aux::dpcdBranchHasNoSink(sc->dpcd)) {
-                    edidLen = (got >= 256u && sc->edid[126] != 0u) ? 256u : 128u;
-                    if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                    edidLen = static_cast<uint32_t>((got > sizeof(sc->edid)) ? sizeof(sc->edid) : got);
+                    if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
                     sc->ladder = rdna4hdmiauto::build_dp_fallback_ladder(
                         sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps);
                     probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
                 } else if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
-                    // Passive DP++ I2C fallback on the same connector pad.
+                    // Passive DP++ I2C fallback on the same connector pad (up to 8 blocks / 1024 B).
                     const bool padSwitched = rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/true);
                     probeLease.release();
-                    if (padSwitched && rdna4dcn::ddcEdidRead(driver, cand.ddcLine, sc->edid) &&
+                    size_t i2cGot = 0u;
+                    if (padSwitched &&
+                        rdna4dcn::ddcEdidReadBlocks(driver, cand.ddcLine, sc->edid,
+                                                    rdna4edidmodes::MaxBlocks, &i2cGot) &&
+                        i2cGot >= rdna4edidmodes::BlockSize &&
                         rdna4edidmodes::baseBlockValid(sc->edid)) {
-                        edidLen = (sc->edid[126] != 0u) ? 256u : 128u;
-                        if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                        edidLen = static_cast<uint32_t>((i2cGot > sizeof(sc->edid)) ? sizeof(sc->edid) : i2cGot);
+                        if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
                         uint8_t scdcVer = 0u;
                         sc->scdc.attempted = true;
                         if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {
@@ -672,10 +676,13 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 rdna4dcn::ddc_aux_set_modeset_active(auxLine, false);
             }
         } else {
-            if (rdna4dcn::ddcEdidRead(driver, cand.ddcLine, sc->edid) &&
+            size_t i2cGot = 0u;
+            if (rdna4dcn::ddcEdidReadBlocks(driver, cand.ddcLine, sc->edid,
+                                            rdna4edidmodes::MaxBlocks, &i2cGot) &&
+                i2cGot >= rdna4edidmodes::BlockSize &&
                 rdna4edidmodes::baseBlockValid(sc->edid)) {
-                edidLen = (sc->edid[126] != 0u) ? 256u : 128u;
-                if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                edidLen = static_cast<uint32_t>((i2cGot > sizeof(sc->edid)) ? sizeof(sc->edid) : i2cGot);
+                if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
                 uint8_t scdcVer = 0u;
                 sc->scdc.attempted = true;
                 if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {

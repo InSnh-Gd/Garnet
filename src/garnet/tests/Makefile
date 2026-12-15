@@ -464,7 +464,7 @@ $(BUILD)/s3_baco_test: s3_baco_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h $(SRC
 $(BUILD)/cold_post_test: cold_post_test.cpp $(SRC)/amd/cold_post.cpp $(SRC)/amd/cold_post.h $(SRC)/amd/cold_post_pure.h $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dispread.h $(SRC)/dcn/dispread_flow.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_auto_test.cpp -o $@
 
 $(BUILD)/dcn_secondary_plane_test: dcn_secondary_plane_test.cpp $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dcn41_modeset.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
@@ -479,7 +479,10 @@ $(BUILD)/dcn_odm_mst_test: dcn_odm_mst_test.cpp $(SRC)/dcn/dcn_odm_mst_pure.h $(
 $(BUILD)/dcn_multi_display_sim_test: dcn_multi_display_sim_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
-$(BUILD)/dcn_hdmi_modeset_test: dcn_hdmi_modeset_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
+$(BUILD)/dcn41_hdmi_frl.o: ../../dcn41/dcn41_hdmi_frl.c ../../dcn41/dcn41_hdmi_frl.h | $(BUILD)
+	$(CC) -std=c11 -I../../dcn41 $(filter-out -std=c++17,$(CXXFLAGS)) -c $< -o $@
+
+$(BUILD)/dcn_hdmi_modeset_test: dcn_hdmi_modeset_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_frl_pure.h ../../dcn41/dcn41_hdmi_frl.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dcn41_hdmi_frl.o $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
 $(BUILD)/dcn_hdmi_auto_test $(BUILD)/dcn_hdmi_modeset_test $(BUILD)/dcn_secondary_plane_test $(BUILD)/dcn_multi_display_sim_test: $(SRC)/dcn/dcn_cold_link_pure.h

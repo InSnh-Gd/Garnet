@@ -138,6 +138,8 @@ void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending);
 
 void publishDalClockSnapshot(GarnetDriver *drv);
 void dcn_dal_clear_clock_snapshot();
+uint32_t dcn_ddc_edid_read_blocks(uint32_t lineIdx, uint8_t *edidOut, size_t maxBlocks,
+                                  size_t *outLen, bool *outSegNack = nullptr);
 uint32_t dcn_ddc_edid_read(uint32_t lineIdx, uint8_t edidOut[256]);
 
 } // namespace rdna4dcn

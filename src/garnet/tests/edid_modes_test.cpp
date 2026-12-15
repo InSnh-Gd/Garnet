@@ -669,6 +669,169 @@ int main() {
 		       "CTA-861 VDB with >16 SVDs preserves trailing 4K@100 (VIC 117) and 4K@120 (VIC 118)");
 	}
 
+	// Multi-block HF-EEODB (3-block, 4-block, 8-block / 1024 B) reader + segment pointer 0x30 NACK/wrap fallback + 8K VICs.
+	{
+		// Build a valid 8-block (1024 B) HF-EEODB EDID:
+		//   Block 0: Base EDID (extCount=1; HF-EEODB overrides to 7 extensions = 8 blocks total)
+		//   Block 1: CTA-861 with HF-EEODB (tag 7, ext 0x78, override=7)
+		//   Block 2: CTA-861 with 3840x2160@160Hz DTD (CVT-RB2, pclk=1456.00 MHz -> DisplayID/DTD test)
+		//            Wait: 18-byte DTD max pixel clock is 655.35 MHz, so place 3840x2160@60 DTD in Block 2,
+		//            8K60 (VIC 199) in Block 3 CTA VDB, and 3840x2160@160Hz in Block 7 DisplayID Type VII!
+		uint8_t edid8[1024] {};
+		edid8[0] = 0x00; edid8[1] = 0xFF; edid8[2] = 0xFF; edid8[3] = 0xFF;
+		edid8[4] = 0xFF; edid8[5] = 0xFF; edid8[6] = 0xFF; edid8[7] = 0x00;
+		edid8[18] = 1; edid8[19] = 4; edid8[20] = 0xA5; // Digital 10bpc
+		edid8[126] = 1; // Legacy extCount=1 (overridden by HF-EEODB=7)
+		write_dtd(edid8 + 54, 148500u, 1920u, 280u, 88u, 44u, 1080u, 45u, 4u, 5u, true, true);
+		fix_checksum(edid8);
+
+		// Block 1: CTA with HF-EEODB declaring 7 extension blocks (8 blocks total = 1024 B).
+		uint8_t *b1 = edid8 + 128u;
+		b1[0] = 0x02u; b1[1] = 0x03u; b1[2] = 7u; b1[3] = 0x00u;
+		b1[4] = 0xE2u; b1[5] = 0x78u; b1[6] = 7u; // HF-EEODB: 7 extension blocks
+		fix_checksum(b1);
+
+		// Block 2: CTA with 2560x1440@120Hz DTD (497.75 MHz)
+		uint8_t *b2 = edid8 + 256u;
+		b2[0] = 0x02u; b2[1] = 0x03u; b2[2] = 4u; b2[3] = 0x00u;
+		write_dtd(b2 + 4, 497750u, 2560u, 160u, 48u, 32u, 1440u, 85u, 3u, 5u, true, false);
+		fix_checksum(b2);
+
+		// Block 3: CTA with HDMI 2.1 8K60 VIC 199 (7680x4320@60Hz) and 4K48 VIC 114
+		uint8_t *b3 = edid8 + 384u;
+		b3[0] = 0x02u; b3[1] = 0x03u; b3[2] = 7u; b3[3] = 0x00u;
+		b3[4] = static_cast<uint8_t>((2u << 5) | 2u); // Video DB, len 2
+		b3[5] = 199u; // 7680x4320@60
+		b3[6] = 114u; // 3840x2160@48
+		fix_checksum(b3);
+
+		// Blocks 4..6: valid empty CTA blocks
+		for (size_t blk = 4u; blk <= 6u; ++blk) {
+			uint8_t *bx = edid8 + blk * 128u;
+			bx[0] = 0x02u; bx[1] = 0x03u; bx[2] = 4u; bx[3] = 0x00u;
+			fix_checksum(bx);
+		}
+
+		// Block 7 (offset 896..1023): DisplayID 2.0 Type VII (0x22) carrying 3840x2160@160Hz (1456.00 MHz)
+		uint8_t *b7 = edid8 + 7u * 128u;
+		b7[0] = 0x70u; // DisplayID extension tag
+		b7[1] = 0x20u; // Version 2.0
+		b7[2] = 23u;   // Section length (3B header + 20B Type VII descriptor)
+		b7[3] = 0x00u; // Product type
+		b7[4] = 0x00u; // Extension count
+		b7[5] = 0x22u; // Type VII Detailed Timing DB
+		b7[6] = 0x00u; // Rev
+		b7[7] = 20u;   // Payload length = 20 bytes
+		// Pixel clock = (val + 1) * 1000 Hz -> 1456000000 Hz -> val = 1455999 = 0x16377F
+		const uint32_t pclkRaw = 1456000u - 1u;
+		b7[8]  = static_cast<uint8_t>(pclkRaw & 0xFFu);
+		b7[9]  = static_cast<uint8_t>((pclkRaw >> 8) & 0xFFu);
+		b7[10] = static_cast<uint8_t>((pclkRaw >> 16) & 0xFFu);
+		b7[11] = 0x00u;
+		// hActive-1=3839, hBlank-1=159, hSyncOff-1=47 (+pol bit15), hSyncW-1=31
+		b7[12] = static_cast<uint8_t>(3839u & 0xFFu); b7[13] = static_cast<uint8_t>(3839u >> 8);
+		b7[14] = static_cast<uint8_t>(159u & 0xFFu);  b7[15] = static_cast<uint8_t>(159u >> 8);
+		b7[16] = static_cast<uint8_t>(47u & 0xFFu);   b7[17] = static_cast<uint8_t>(0x80u | (47u >> 8));
+		b7[18] = static_cast<uint8_t>(31u & 0xFFu);   b7[19] = static_cast<uint8_t>(31u >> 8);
+		// vActive-1=2159, vBlank-1=114, vSyncOff-1=2, vSyncW-1=4
+		b7[20] = static_cast<uint8_t>(2159u & 0xFFu); b7[21] = static_cast<uint8_t>(2159u >> 8);
+		b7[22] = static_cast<uint8_t>(114u & 0xFFu);  b7[23] = static_cast<uint8_t>(114u >> 8);
+		b7[24] = static_cast<uint8_t>(2u & 0xFFu);    b7[25] = 0x00u;
+		b7[26] = static_cast<uint8_t>(4u & 0xFFu);    b7[27] = 0x00u;
+		// DisplayID section checksum covers bytes 1..(4 + secLen) = bytes 1..27
+		uint8_t didSum = 0u;
+		for (size_t i = 1u; i < 28u; ++i) didSum = static_cast<uint8_t>(didSum + b7[i]);
+		b7[28] = static_cast<uint8_t>(0u - didSum);
+		fix_checksum(b7);
+
+		expect_u("HF-EEODB expected block count = 8",
+		         static_cast<uint32_t>(rdna4edidmodes::edidExpectedBlockCount(edid8, sizeof(edid8))), 8u);
+
+		// 1. Full 8-block read via readEdidMultiBlock
+		struct MockSink {
+			const uint8_t *src;
+			size_t totalBlocks;
+			bool nackSegPtr;
+			bool wrapSegPtr;
+			size_t corruptBlock;
+			uint8_t maxSegSeen;
+		};
+		auto makeReader = [](MockSink &ms) {
+			return [&ms](uint32_t blkIdx, uint8_t dst[128]) -> rdna4edidmodes::MultiBlockReadStatus {
+				const uint8_t seg = static_cast<uint8_t>(blkIdx >> 1);
+				if (seg > ms.maxSegSeen) ms.maxSegSeen = seg;
+				if (seg > 0u && ms.nackSegPtr) return rdna4edidmodes::MultiBlockNack;
+				size_t blk = blkIdx;
+				if (seg > 0u && ms.wrapSegPtr) blk %= 2u;
+				if (blk >= ms.totalBlocks) return rdna4edidmodes::MultiBlockNack;
+				memcpy(dst, ms.src + blk * 128u, 128u);
+				if (ms.corruptBlock == blk && blk > 0u) dst[127] ^= 0xFFu;
+				return rdna4edidmodes::MultiBlockOk;
+			};
+		};
+
+		uint8_t outBuf[1024] {};
+		size_t outLen = 0u;
+		bool extWrapped = false;
+		bool segNack = false;
+		MockSink s8 { edid8, 8u, false, false, 99u, 0u };
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(s8), &outLen, &extWrapped, &segNack) &&
+		       outLen == 1024u && !extWrapped && !segNack && s8.maxSegSeen == 3u &&
+		       memcmp(outBuf, edid8, 1024u) == 0,
+		       "readEdidMultiBlock reads all 8 HF-EEODB blocks (1024 B) across segments 0..3");
+
+		// Verify build() surfaces Block 2 DTD (1440p120), Block 3 8K60 VIC 199, and Block 7 4K160 DisplayID!
+		rdna4edidmodes::ModeList ml8 {};
+		(void)rdna4edidmodes::build(outBuf, outLen, 3840u, 2160u, 15360u, ml8,
+		                            3000000000ULL, /*sameSizeOnly=*/false,
+		                            /*synthesizeRefreshSteps=*/false, /*capToFramebuffer=*/false);
+		bool has1440p120 = false, has8k60 = false, has4k160 = false;
+		for (size_t i = 0u; i < ml8.count; ++i) {
+			const auto &tm = ml8.modes[i].timing;
+			const uint32_t hz = (tm.refreshMilliHz() + 500u) / 1000u;
+			if (tm.width == 2560u && tm.height == 1440u && hz == 120u) has1440p120 = true;
+			if (tm.width == 7680u && tm.height == 4320u && hz == 60u) has8k60 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 160u) has4k160 = true;
+		}
+		expect(has1440p120, "8-block HF-EEODB Block 2 DTD (2560x1440@120Hz) surfaced");
+		expect(has8k60, "8-block HF-EEODB Block 3 HDMI 2.1 VIC 199 (7680x4320@60Hz) surfaced");
+		expect(has4k160, "8-block HF-EEODB Block 7 DisplayID 2.0 (3840x2160@160Hz) surfaced");
+
+		// 2. Segment pointer 0x30 NACK -> safe fail-closed fallback to 256 B (Blocks 0..1 preserved)
+		MockSink sNack { edid8, 8u, true, false, 99u, 0u };
+		memset(outBuf, 0, sizeof(outBuf));
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(sNack), &outLen, &extWrapped, &segNack) &&
+		       outLen == 256u && segNack && !extWrapped && memcmp(outBuf, edid8, 256u) == 0,
+		       "segment pointer 0x30 NACK falls back cleanly to 256 B");
+
+		// 3. Wrap-around sink (returns Block 0 bytes when reading segment 1) -> stops at 256 B
+		MockSink sWrap { edid8, 8u, false, true, 99u, 0u };
+		memset(outBuf, 0, sizeof(outBuf));
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(sWrap), &outLen, &extWrapped, &segNack) &&
+		       outLen == 256u && extWrapped && !segNack,
+		       "segment wrap-around detected and stops cleanly at 256 B");
+
+		// 4. Corrupt Block 3 checksum -> preserves valid Blocks 0..2 (384 B) and stops fail-closed
+		MockSink sCorrupt { edid8, 8u, false, false, 3u, 0u };
+		memset(outBuf, 0, sizeof(outBuf));
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(sCorrupt), &outLen, &extWrapped, &segNack) &&
+		       outLen == 384u && !segNack && !extWrapped,
+		       "corrupt Block 3 checksum stops cleanly preserving Blocks 0..2 (384 B)");
+
+		// 5. 3-block (384 B) and 4-block (512 B) HF-EEODB reads
+		b1[6] = 2u; fix_checksum(b1); // 3 blocks total
+		MockSink s3 { edid8, 3u, false, false, 99u, 0u };
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(s3), &outLen, &extWrapped, &segNack) &&
+		       outLen == 384u && !segNack && !extWrapped,
+		       "3-block HF-EEODB reads exact 384 B");
+
+		b1[6] = 3u; fix_checksum(b1); // 4 blocks total
+		MockSink s4 { edid8, 4u, false, false, 99u, 0u };
+		expect(rdna4edidmodes::readEdidMultiBlock(outBuf, 8u, makeReader(s4), &outLen, &extWrapped, &segNack) &&
+		       outLen == 512u && !segNack && !extWrapped,
+		       "4-block HF-EEODB reads exact 512 B");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

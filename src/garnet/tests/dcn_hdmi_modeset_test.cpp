@@ -135,11 +135,23 @@ struct FakeHdmiHw {
 	uint8_t lastPhyRate { 0u };
 	uint8_t lastPhyFfe { 0u };
 	uint32_t writeCount { 0u };
+	uint32_t vpg4Index { 0u };
+	uint32_t vpg4Slots[16][9] {};
 	struct Gen0Write {
 		uint32_t frame;
 		uint32_t val;
 	};
 	std::vector<Gen0Write> gen0Writes;
+
+	void extract_vpg4_slot(uint32_t slot, uint8_t out[36]) const {
+		for (uint32_t dw = 0u; dw < 9u; ++dw) {
+			const uint32_t w = vpg4Slots[slot][dw];
+			out[dw * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
+			out[dw * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+			out[dw * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+			out[dw * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+		}
+	}
 
 	static uint32_t segBase(uint32_t segIdx) {
 		return (segIdx < 5u) ? dcn41_allow_expected_segs[segIdx] : 0xFFFFFFFFu;
@@ -443,7 +455,8 @@ struct FakeHdmiHw {
 			const uint32_t sz = val & rdna4det::kDetSizeMask;
 			val = (val & ~rdna4det::kDetCurMask) | (sz << rdna4det::kDetCurShift);
 		}
-		// Capture VPG SRAM writes
+		// Capture VPG SRAM writes (DIO VPG0..3 and HPO HDMI VPG4)
+		const uint32_t seg3 = segBase(3u);
 		if (absDw == seg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db) {
 			s->vpgIndex = val & 0xFFu;
 		} else if (absDw == seg2 + rdna4modeset::kSeg2Vpg0PacketData + db) {
@@ -451,6 +464,27 @@ struct FakeHdmiHw {
 			const uint32_t dw = s->vpgIndex % 9u;
 			if (slot < 16u && dw < 9u) s->vpgSlots[slot][dw] = val;
 			++s->vpgIndex;
+		} else if (absDw == seg3 + DCN41_SEG3_VPG4_GEN_PKT_ACCESS_CTRL) {
+			s->vpg4Index = val & 0xFFu;
+		} else if (absDw == seg3 + DCN41_SEG3_VPG4_GEN_PKT_DATA) {
+			const uint32_t slot = s->vpg4Index / 9u;
+			const uint32_t dw = s->vpg4Index % 9u;
+			if (slot < 16u && dw < 9u) s->vpg4Slots[slot][dw] = val;
+			++s->vpg4Index;
+		}
+		// Emulate HPO HDMI clock-on and reset-done status bits
+		if (absDw == seg3 + DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) {
+			val = (val & ~DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK) |
+			      ((val & DCN41_HDMI_LE_CLK_EN_MASK) ? DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK : 0u);
+		} else if (absDw == seg3 + DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL) {
+			val = (val & ~(DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK)) |
+			      ((val & DCN41_HDMI_SE_CLK_EN_MASK)
+			           ? (DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK)
+			           : 0u);
+		} else if (absDw == seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL) {
+			if ((val & DCN41_HDMI_TB_CTRL_RESET_MASK) != 0u) val |= DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
+		} else if (absDw == seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) {
+			if ((val & DCN41_HDMI_SE_FIFO_RESET_MASK) != 0u) val |= DCN41_HDMI_SE_FIFO_RESET_DONE_MASK;
 		}
 		s->regs[absDw] = val;
 		++s->writeCount;
@@ -575,8 +609,9 @@ struct FakeHdmiHw {
 void test_hdmi_rate_selector_all_modes() {
 	using namespace rdna4hdmi;
 
-	expect(!hdmi_frl_boot_enabled(false, 0u), "garnet-hdmi-frl default OFF");
-	expect(hdmi_frl_boot_enabled(true, 1u), "garnet-hdmi-frl=1 enables FRL");
+	expect(hdmi_frl_boot_enabled(false, 0u), "garnet-hdmi-frl default ON");
+	expect(!hdmi_frl_boot_enabled(true, 0u), "garnet-hdmi-frl=0 kill-switch disables FRL");
+	expect(hdmi_frl_boot_enabled(true, 1u), "garnet-hdmi-frl=1 keeps FRL enabled");
 
 	// Verify all 6 FRL rate specs strictly monotonic and non-zero
 	uint64_t prevEff = 0ULL;
@@ -838,14 +873,20 @@ void test_runtime_refresh_switching_and_rollback() {
 		       "trained at FRL 4x12G");
 		expect(res.aviUploaded && res.hdrInfoUploaded, "both AVI and HDR10 SMD InfoFrames uploaded");
 		const uint32_t seg2 = dcn41_allow_expected_segs[2];
-		const uint32_t db = route.dig * rdna4modeset::kSeg2DigStride;
-		const uint32_t gen0 = hw.regs[seg2 + kSeg2Dig0HdmiGenPktCtrl0 + db];
-		expect((gen0 & (kHdmiGen0SendBit | kHdmiGen3SendBit)) == (kHdmiGen0SendBit | kHdmiGen3SendBit),
-		       "HDMI_GENERIC_PACKET_CONTROL0 enables both AVI (slot 0) and HDR10 (slot 3)");
+		const uint32_t seg3 = dcn41_allow_expected_segs[3];
+		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+		const uint32_t otgCtrl = hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob];
+		expect(((otgCtrl & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO,
+		       "FRL sets OTG_OUT_MUX = 2 (HPO)");
+		const uint32_t tbGen0 = hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0];
+		expect((tbGen0 & (kHdmiGen0SendBit | kHdmiGen3SendBit)) == (kHdmiGen0SendBit | kHdmiGen3SendBit),
+		       "HPO HDMI_TB_ENC_GEN_PKT_CONTROL0 enables both AVI (slot 0) and HDR10 (slot 3)");
+		expect((hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL] & DCN41_HDMI_TB_CTRL_EN_MASK) != 0u,
+		       "HPO HDMI_TB_ENC enabled");
 		uint8_t hdrBytes[36] {};
-		hw.extract_vpg_slot(kVpgSlotHdrSmd, hdrBytes);
+		hw.extract_vpg4_slot(kVpgSlotHdrSmd, hdrBytes);
 		expect(verify_cta_infoframe_checksum(hdrBytes) && hdrBytes[4u + 1u] == 2u,
-		       "VPG slot 3 carries valid PQ HDR10 Static Metadata InfoFrame");
+		       "HPO VPG4 slot 3 carries valid PQ HDR10 Static Metadata InfoFrame");
 	}
 
 	// 3. Rollback on FRL link training failure (4K60 SDR TMDS -> 4K144 HDR10 FRL fails -> restores 4K60 TMDS)
@@ -2015,6 +2056,216 @@ void test_detached_plane_runtime_switch_and_global_sync() {
 	}
 }
 
+void test_hpo_frl_dsc_cvtem_and_matrix() {
+	using namespace rdna4hdmi;
+	using namespace rdna4hdmifrl;
+
+	// 1. HDMI 2.1a Table 10-7 DSC 1.2a sink decoder (codes 1..7 + fail-closed missing chunk/rate).
+	{
+		rdna4hdmiauto::HdmiSinkCaps c = make_hdmi21_caps(6u, 600000u);
+		c.dsc12Supported = true;
+		c.dsc10bpc = true;
+		c.dsc12bpc = true;
+		c.dscMaxFrlRateCode = 6u;
+		c.dscMaxSlicesCode = 5u; // 8 slices @ 400 MHz
+		c.dscTotalChunkKBytesValid = true;
+		c.dscTotalChunkKBytes = 7u; // (7+1)*1024 = 8192 B
+
+		const auto d5 = decode_hdmi_dsc_caps(c);
+		expect(d5.supported && d5.maxSlices == 8u && d5.maxSliceClkKhz == 400000u &&
+		       d5.maxPixelClkKhz == 3200000u && d5.maxFrlRateCode == 6u &&
+		       d5.maxTotalChunkBytes == 8192u && hdmi_dsc_supports_bpc(d5, 8u) &&
+		       hdmi_dsc_supports_bpc(d5, 10u) && hdmi_dsc_supports_bpc(d5, 12u),
+		       "Table 10-7 code 5 decodes 8 slices @ 400 MHz, 8192 B chunk, 8/10/12 bpc");
+
+		// Missing dscTotalChunkKBytesValid fails closed
+		auto badChunk = c;
+		badChunk.dscTotalChunkKBytesValid = false;
+		expect(!decode_hdmi_dsc_caps(badChunk).supported, "missing DSC_TotalChunkKBytes fails closed");
+
+		// Invalid slice code 0 or >= 8 fails closed
+		auto badSl = c;
+		badSl.dscMaxSlicesCode = 0u;
+		expect(!decode_hdmi_dsc_caps(badSl).supported, "DSC_Max_Slices=0 fails closed");
+		badSl.dscMaxSlicesCode = 8u;
+		expect(!decode_hdmi_dsc_caps(badSl).supported, "DSC_Max_Slices=8 fails closed");
+
+		// Clamps DSC max FRL rate to link maxFrlRateCode
+		auto capF4 = c;
+		capF4.maxFrlRateCode = 4u;
+		expect(decode_hdmi_dsc_caps(capF4).maxFrlRateCode == 4u,
+		       "DSC max FRL rate clamps to link maxFrlRateCode");
+	}
+
+	// 2. Generalized FRL1..FRL6 + DSC 1.2a matrix across diverse resolutions, refresh rates, and bpc.
+	{
+		rdna4hdmiauto::HdmiSinkCaps sinkDsc = make_hdmi21_caps(6u, 600000u);
+		sinkDsc.dsc12Supported = true;
+		sinkDsc.dsc10bpc = true;
+		sinkDsc.dsc12bpc = true;
+		sinkDsc.dscMaxFrlRateCode = 6u;
+		sinkDsc.dscMaxSlicesCode = 5u; // 8 slices @ 400 MHz
+		sinkDsc.dscTotalChunkKBytesValid = true;
+		sinkDsc.dscTotalChunkKBytes = 15u; // 16384 B (supports up to 8K60 @ 12 bpp DSC)
+		const auto scdcOk = make_scdc_ok();
+
+		struct MatrixCase {
+			const char *name;
+			uint32_t w, h, hb, vb;
+			uint64_t pclkHz;
+			uint8_t bpc;
+			bool hdr10;
+			bool allowDualDsc;
+			bool expectDsc;
+			uint8_t minExpectedRate;
+			uint8_t maxExpectedRate;
+		};
+		static constexpr MatrixCase kCases[] = {
+			{ "1080p240 8bpc uncomp",  1920u, 1080u, 160u,  78u,  583000000ULL,  8u, false, false, false, 2u, 4u },
+			{ "1440p240 10bpc uncomp", 2560u, 1440u, 160u, 115u,  985000000ULL, 10u, true,  false, false, 4u, 6u },
+			{ "4K120 10bpc uncomp",    3840u, 2160u, 560u,  90u, 1188000000ULL, 10u, true,  false, false, 5u, 6u },
+			{ "4K160 10bpc DSC",       3840u, 2160u, 160u, 115u, 1456000000ULL, 10u, true,  false, true,  3u, 6u },
+			{ "4K160 12bpc DSC",       3840u, 2160u, 160u, 115u, 1456000000ULL, 12u, true,  false, true,  3u, 6u },
+			{ "5120x2160@120 10bpc",   5120u, 2160u, 160u,  90u, 1425000000ULL, 10u, true,  false, true,  3u, 6u },
+			{ "8K60 10bpc dual-DSC",   7680u, 4320u, 1120u, 180u, 2376000000ULL, 10u, true, true,  true,  4u, 6u },
+		};
+		for (const auto &mc : kCases) {
+			const auto tm = make_timing(mc.w, mc.h, mc.hb, mc.vb, mc.pclkHz);
+			const auto p = plan_hdmi_frl_and_dsc(tm, sinkDsc, mc.bpc, /*allowDsc=*/true, mc.allowDualDsc);
+			expect(p.ok && p.useDsc == mc.expectDsc &&
+			       p.frlRateCode >= mc.minExpectedRate && p.frlRateCode <= mc.maxExpectedRate &&
+			       p.tb.status == DCN41_FRL_OK,
+			       mc.name);
+			if (mc.expectDsc) {
+				expect(p.dscSlicesH > 0u && p.dscSliceHeight > 0u &&
+				       p.tb.hc_active_target > 0u && (p.tb.hc_blank_target % 4u) == 0u,
+				       mc.name);
+			}
+		}
+
+		// Automatic DSC engagement via plan_hdmi_mode on 4K160 10bpc HDR10!
+		const auto t4k160 = make_timing(3840u, 2160u, 160u, 115u, 1456000000ULL);
+		const auto autoPlan = plan_hdmi_mode(t4k160, sinkDsc, scdcOk, 10u, true, true);
+		expect(autoPlan.status == HdmiPlanStatus::Ok && autoPlan.transport == HdmiTransport::HdmiFrl &&
+		       autoPlan.useDsc && autoPlan.dscSlicesH == 4u && autoPlan.dscBppX16 >= 128u &&
+		       autoPlan.tbParams.status == DCN41_FRL_OK,
+		       "plan_hdmi_mode auto-engages HDMI 2.1a DSC 1.2a for 4K160 10bpc HDR10");
+
+		// Tiny chunk buffer (1024 B) rejects 4K160 DSC fail-closed
+		auto tinyChunk = sinkDsc;
+		tinyChunk.dscTotalChunkKBytes = 0u; // 1024 B total (< 4 slices * 960 px * 8 bpp / 8 = 3840 B)
+		expect(!plan_hdmi_frl_and_dsc(t4k160, tinyChunk, 10u, true, false).ok,
+		       "insufficient DSC_TotalChunkKBytes fails closed");
+	}
+
+	// 3. CVTEM EMP 6-packet framing & lossless 128-byte PPS round-trip + DMUB FRL PHY builder.
+	{
+		rdna4modeset::DscParams dp {};
+		expect(rdna4modeset::computeDscParams(3840u, 2160u, 4u, 108u, 13u, &dp, true, 2u, 10u, 192u),
+		       "computeDscParams 4K 4-slice 10bpc 12bpp ok");
+		uint8_t pps[128] {};
+		rdna4modeset::packDscPps128(dp, pps);
+		uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes] {};
+		pack_hdmi_dsc_cvtem_emp(pps, 48u, 32u, 80u, 5760u, pkts);
+		uint8_t ppsBack[128] {};
+		expect(unpack_and_verify_cvtem_emp(pkts, ppsBack) && memcmp(pps, ppsBack, 128u) == 0,
+		       "CVTEM EMP 6-packet round-trip reconstructs 128-byte DSC 1.2a PPS bit-exact");
+
+		// DMUB FRL PHY command builder for enable, FFE drive, and disable
+		rdna4dpms::DmubCmd cmdOn {}, cmdFfe {}, cmdOff {};
+		expect(build_dmub_hdmi_frl_phy_cmd(&cmdOn, 2u, 1u, 1u, 6u, 0u) &&
+		       build_dmub_hdmi_frl_phy_cmd(&cmdFfe, 2u, 1u, 2u, 6u, 3u) &&
+		       build_dmub_hdmi_frl_phy_cmd(&cmdOff, 2u, 1u, 0u, 0u, 0u) &&
+		       !build_dmub_hdmi_frl_phy_cmd(&cmdOn, 2u, 1u, 1u, 7u, 0u),
+		       "build_dmub_hdmi_frl_phy_cmd validates rate & builds enable/FFE/disable");
+	}
+
+	// 4. End-to-end switch_hdmi_mode: TMDS 4K60 -> HPO FRL6 + DSC 1.2a 4K160 HDR10 -> rollback -> clean TMDS switch.
+	{
+		const HdmiRoute route { 0u, 0u, 0u, 0u, 0u, 0u };
+		const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+		const auto t4k160 = make_timing(3840u, 2160u, 160u, 115u, 1456000000ULL);
+		const HdmiPriorLink prior4k60 {
+			HdmiTransport::HdmiTmds, 594000u, 8u,
+			static_cast<uint8_t>(kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+			FrlRate::None, true
+		};
+		rdna4hdmiauto::HdmiSinkCaps sinkDsc = make_hdmi21_caps(6u, 600000u);
+		sinkDsc.dsc12Supported = true;
+		sinkDsc.dsc10bpc = true;
+		sinkDsc.dscMaxFrlRateCode = 6u;
+		sinkDsc.dscMaxSlicesCode = 5u;
+		sinkDsc.dscTotalChunkKBytesValid = true;
+		sinkDsc.dscTotalChunkKBytes = 7u;
+		const auto scdcOk = make_scdc_ok();
+
+		const auto plan160 = plan_hdmi_mode(t4k160, sinkDsc, scdcOk, 10u, true, true);
+		expect(plan160.status == HdmiPlanStatus::Ok && plan160.useDsc, "4K160 DSC plan ready");
+
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 6250ULL; // 160 Hz
+		hw.frlScript = { { 0x00u, 0x00u } };
+		AviInfoParams avi {};
+		avi.colorimetry = HdmiColorimetry::Bt2020Rgb;
+		const auto hdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k160, plan160, prior4k60, avi, &hdrMeta);
+		const uint32_t seg2 = dcn41_allow_expected_segs[2];
+		const uint32_t seg3 = dcn41_allow_expected_segs[3];
+		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       res.activeTransport == HdmiTransport::HdmiFrl &&
+		       res.dscConfigured && res.cvtemUploaded && res.aviUploaded && res.hdrInfoUploaded &&
+		       !hw.sawHazard && !hw.sawDisallowed,
+		       "TMDS 4K60 -> HPO FRL + DSC 1.2a 4K160 HDR10 succeeds cleanly with allowlist");
+		expect(((hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & DCN41_OTG_OUT_MUX_MASK) >>
+		        DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO,
+		       "4K160 DSC routes OTG_OUT_MUX to HPO (2)");
+		expect((hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT] & DCN41_HDMI_TB_PF_DSC_MODE_MASK) != 0u &&
+		       hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_HC_ACTIVE_BLANK] != 0u,
+		       "HPO Tri-Byte encoder programs DSC_MODE and HC_ACTIVE_BLANK");
+
+		// Extract all 6 CVTEM EMP packets from VPG4 slots 4..9 and verify bit-exact PPS reconstruction!
+		uint8_t capturedCvtem[kCvtemPacketCount][kCvtemPacketBytes] {};
+		for (uint32_t i = 0u; i < kCvtemPacketCount; ++i) {
+			hw.extract_vpg4_slot(kCvtemVpg4BaseSlot + i, capturedCvtem[i]);
+		}
+		uint8_t extractedPps[128] {};
+		expect(unpack_and_verify_cvtem_emp(capturedCvtem, extractedPps) && extractedPps[0] == 0x12u,
+		       "VPG4 slots 4..9 carry valid HDMI 2.1a CVTEM EMP with DSC 1.2 PPS header (0x12)");
+
+		// Now switch cleanly back from HPO FRL+DSC 4K160 -> TMDS 4K60 SDR
+		const HdmiPriorLink priorFrl {
+			HdmiTransport::HdmiFrl, 1456000u, 10u, 0u, res.trainedFrlRate, true
+		};
+		hw.activeFramePeriodUs = 16667ULL;
+		const auto plan60 = plan_hdmi_mode(t4k60, sinkDsc, scdcOk, 8u, false, true);
+		AviInfoParams aviSdr {};
+		const auto resBack = switch_hdmi_mode(hw.iface(), route, t4k60, plan60, priorFrl, aviSdr);
+		expect(resBack.status == HdmiSwitchStatus::Ok && resBack.activeTransport == HdmiTransport::HdmiTmds &&
+		       ((hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & DCN41_OTG_OUT_MUX_MASK) == 0u) &&
+		       (hw.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL] & DCN41_HDMI_TB_CTRL_EN_MASK) == 0u &&
+		       !hw.sawHazard && !hw.sawDisallowed,
+		       "HPO FRL+DSC -> TMDS 4K60 tears down HPO cleanly and restores OTG_OUT_MUX=0");
+
+		// Failure rollback: OPTC underflow on FRL+DSC tears down HPO + DSCC and restores TMDS 4K60 atomically!
+		FakeHdmiHw hwFail {};
+		hwFail.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hwFail.activeFramePeriodUs = 6250ULL;
+		hwFail.frlScript = { { 0x00u, 0x00u } };
+		hwFail.forceUnderflow = true;
+		const auto resFail = switch_hdmi_mode(hwFail.iface(), route, t4k160, plan160, prior4k60, avi, &hdrMeta);
+		expect(resFail.status == HdmiSwitchStatus::Underflow && resFail.rolledBack &&
+		       !resFail.dscConfigured && !resFail.cvtemUploaded &&
+		       resFail.activeTransport == HdmiTransport::HdmiTmds &&
+		       ((hwFail.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & DCN41_OTG_OUT_MUX_MASK) == 0u) &&
+		       (hwFail.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_CONTROL] & DCN41_HDMI_TB_CTRL_EN_MASK) == 0u &&
+		       !hwFail.sawHazard && !hwFail.sawDisallowed,
+		       "FRL+DSC underflow rolls back HPO+DSCC atomically and restores TMDS with OTG_OUT_MUX=0");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2028,6 +2279,7 @@ int main() {
 	test_hdmi_dml21_hubp_dpp_resize_and_rollback();
 	test_hdmi_hotplug_tmds_frl_and_failure_matrix();
 	test_detached_plane_runtime_switch_and_global_sync();
+	test_hpo_frl_dsc_cvtem_and_matrix();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

@@ -562,6 +562,67 @@ int main() {
 			hdmiNonFrlTimingLimits(false, 0u, &pclkOut, &bwOut);
 			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "Unparsed HDMI fallback defaults to 600MHz / 14.4Gbps");
 
+			// 4c. HDMI 2.1 FRL + DSC 1.2a TimingRange limits (both HF-VSDB and HF-SCDB) + garnet-hdmi-frl=0 kill-switch.
+			{
+				struct MockHdmiCaps {
+					bool valid { true };
+					bool isHdmi { true };
+					bool hasHfVsdb { false };
+					bool hasHfScdb { false };
+					uint32_t maxTmdsClockKhz { 600000u };
+					uint8_t maxFrlRateCode { 6u };
+					bool dsc12Supported { false };
+					bool dscTotalChunkKBytesValid { false };
+					uint8_t dscMaxFrlRateCode { 0u };
+					uint8_t dscMaxSlicesCode { 0u };
+				};
+				MockHdmiCaps frl6 {};
+				frl6.hasHfVsdb = true;
+				uint64_t fPclk = 0ULL, fBw = 0ULL;
+				bool fDsc = false;
+				// Kill-switch (allowFrl=false) stays capped to TMDS 600 MHz
+				hdmiFrlTimingLimits(frl6, 1500000u, 1500000u, false, true, false, &fPclk, &fBw, &fDsc);
+				expect(fPclk == 600000000ULL && !fDsc, "FRL kill-switch caps HDMI 2.1 sink to 600 MHz TMDS");
+				// Uncompressed FRL6 (48 Gbps -> ~1724 MHz, clamped by 1500 MHz DISPCLK / 1.05 = ~1428 MHz)
+				hdmiFrlTimingLimits(frl6, 1500000u, 1500000u, true, true, false, &fPclk, &fBw, &fDsc);
+				expect(fPclk > 1400000000ULL && fPclk <= 1430000000ULL && fBw > 40000000000ULL && !fDsc,
+				       "Uncompressed FRL6 advertises DISPCLK-clamped ~1.43 GHz / 41.3 Gbps");
+				// FRL6 + HF-SCDB DSC 1.2a (8 slices @ 400 MHz = 3.2 GHz, 4-slice single-DSCC = 1.6 GHz; dual-DSCC raises with 2x DISPCLK)
+				MockHdmiCaps frl6Dsc {};
+				frl6Dsc.hasHfScdb = true;
+				frl6Dsc.dsc12Supported = true;
+				frl6Dsc.dscTotalChunkKBytesValid = true;
+				frl6Dsc.dscMaxFrlRateCode = 6u;
+				frl6Dsc.dscMaxSlicesCode = 5u; // 8 slices @ 400 MHz
+				hdmiFrlTimingLimits(frl6Dsc, 1600000u, 1600000u, true, true, false, &fPclk, &fBw, &fDsc);
+				expect(fDsc && fPclk >= 1520000000ULL, "HF-SCDB FRL6+DSC enables dscCap and raises pixel clock ceiling");
+				hdmiFrlTimingLimits(frl6Dsc, 1600000u, 1600000u, true, true, true, &fPclk, &fBw, &fDsc);
+				expect(fDsc && fPclk >= 3000000000ULL, "FRL6+DSC with 2:1 ODM dual-DSCC reaches 3.0+ GHz (4K240/8K60)");
+			}
+
+			// 4d. Multi-block DDC block slicing up to 8 blocks (1024 B) + bounds rejection
+			{
+				uint8_t edid8[1024] {};
+				edid8[0] = 0x00u; edid8[1] = 0xFFu; edid8[2] = 0xFFu; edid8[3] = 0xFFu;
+				edid8[4] = 0xFFu; edid8[5] = 0xFFu; edid8[6] = 0xFFu; edid8[7] = 0x00u;
+				edid8[126] = 7u;
+				for (size_t blk = 0u; blk < 8u; ++blk) {
+					uint8_t *p = edid8 + blk * 128u;
+					if (blk > 0u) p[0] = static_cast<uint8_t>(0xB0u + blk);
+					uint8_t sum = 0u;
+					for (size_t i = 0u; i < 127u; ++i) sum = static_cast<uint8_t>(sum + p[i]);
+					p[127] = static_cast<uint8_t>(0u - sum);
+				}
+				uint8_t slice[128] {};
+				expect(!sliceDdcBlock(edid8, sizeof(edid8), 0u, slice), "sliceDdcBlock rejects block 0");
+				expect(!sliceDdcBlock(edid8, sizeof(edid8), 9u, slice), "sliceDdcBlock rejects block 9 (>MaxBlocks)");
+				for (uint32_t b = 1u; b <= 8u; ++b) {
+					const uint8_t wantByte0 = (b == 1u) ? 0x00u : static_cast<uint8_t>(0xB0u + (b - 1u));
+					expect(sliceDdcBlock(edid8, sizeof(edid8), b, slice) && slice[0] == wantByte0,
+					       "sliceDdcBlock extracts blocks 1..8 cleanly");
+				}
+			}
+
 			// 5. Simulate CoreDisplay fbRange_b + InstallTimingImpl (numLinks) + CheckTimingWithRange (fbRange_a)
 			//    + validateDetailedTimingCandidate across the live 148.5 vs 297 MHz boundary up to 4K@240 & 5120x2160!
 			auto mkCand = [](uint32_t w, uint32_t hb, uint32_t hso, uint32_t hsp,

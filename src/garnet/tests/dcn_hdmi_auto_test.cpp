@@ -2,6 +2,7 @@
 // mode negotiation, dynamic CRB/DET dual-pipe arbitration, parameterized HDMI
 // DPMS/HPD/S3 state machine, and primary-DP isolation on every failure path.
 #include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/dispread_flow.h"
 #include "dcn41_allow_ranges.h"
 
 #include <cstdio>
@@ -2297,6 +2298,222 @@ void test_primary_cold_routes_pcon_and_dp_plus_fallback() {
 	}
 }
 
+void test_multiblock_hfeeodb_hfscdb_and_eddc_i2c() {
+	using namespace rdna4hdmiauto;
+
+	auto fixCsum = [](uint8_t blk[128]) {
+		uint8_t s = 0u;
+		for (size_t i = 0u; i < 127u; ++i) s = static_cast<uint8_t>(s + blk[i]);
+		blk[127] = static_cast<uint8_t>(0u - s);
+	};
+
+	// 1. 4-block (512 B) HF-EEODB EDID with HF-VSDB (FRL6 + VRR + ALLM/FVA/QMS + DSC 1.2a) in Block 2
+	//    and HDR10 + BT.2020 + >16 VICs spread across Blocks 1 and 3.
+	uint8_t edid4[512] {};
+	edid4[0] = 0x00u; edid4[1] = 0xFFu; edid4[2] = 0xFFu; edid4[3] = 0xFFu;
+	edid4[4] = 0xFFu; edid4[5] = 0xFFu; edid4[6] = 0xFFu; edid4[7] = 0x00u;
+	edid4[18] = 1u; edid4[19] = 4u; edid4[20] = 0xA5u;
+	edid4[126] = 1u; // Overridden by HF-EEODB=3 -> 4 blocks total
+	fixCsum(edid4);
+
+	// Block 1: CTA with HF-EEODB=3 + HDMI 1.4 VSDB (300 MHz) + 18 SVDs (filling >16)
+	uint8_t *b1 = edid4 + 128u;
+	b1[0] = 0x02u; b1[1] = 0x03u;
+	size_t p1 = 4u;
+	b1[p1++] = 0xE2u; b1[p1++] = 0x78u; b1[p1++] = 3u; // HF-EEODB: 3 ext blocks (4 total)
+	b1[p1++] = 0x67u; b1[p1++] = 0x03u; b1[p1++] = 0x0Cu; b1[p1++] = 0x00u;
+	b1[p1++] = 0x10u; b1[p1++] = 0x00u; b1[p1++] = 0x38u; b1[p1++] = 60u; // 300 MHz TMDS
+	b1[p1++] = static_cast<uint8_t>((2u << 5) | 18u);
+	static constexpr uint8_t kVics1[18] = {
+		1u, 2u, 3u, 4u, 16u, 17u, 18u, 19u, 31u, 32u, 33u, 34u, 60u, 61u, 62u, 63u, 64u, 93u
+	};
+	for (uint8_t v : kVics1) b1[p1++] = v;
+	b1[2] = static_cast<uint8_t>(p1);
+	fixCsum(b1);
+
+	// Block 2: CTA with full 13-byte HF-VSDB (0xC45DD8) carrying FRL6, VRR 48..160Hz, ALLM/FVA/QMS, DSC 1.2a (4 slices@400MHz or 8@340MHz, 10/12bpc, FRL6, 8KB chunk)
+	uint8_t *b2 = edid4 + 256u;
+	b2[0] = 0x02u; b2[1] = 0x03u;
+	size_t p2 = 4u;
+	b2[p2++] = static_cast<uint8_t>((3u << 5) | 13u); // VSDB len=13
+	b2[p2++] = 0xD8u; b2[p2++] = 0x5Du; b2[p2++] = 0xC4u; // HDMI Forum OUI
+	b2[p2++] = 0x01u; // Version 1
+	b2[p2++] = 120u;  // Max_TMDS_Character_Rate = 600 MHz
+	b2[p2++] = 0x80u; // SCDC_Present
+	b2[p2++] = 0x60u; // Max_FRL_Rate = 6 (48 Gbps)
+	b2[p2++] = 0x82u; // FVA(bit7) | ALLM(bit1)
+	b2[p2++] = 48u;   // VRRmin = 48 Hz (bits [5:0])
+	b2[p2++] = 160u;  // VRRmax[7:0] = 160 Hz
+	b2[p2++] = 0x83u; // DSC_1p2(bit7) | DSC_10bpc(bit0) | DSC_12bpc(bit1)
+	b2[p2++] = 0x65u; // DSC_Max_FRL_Rate=6 (bits[7:4]) | DSC_Max_Slices=5 (8@400MHz, bits[3:0])
+	b2[p2++] = 0x47u; // QMS(bit6) | DSC_TotalChunkKBytes=7 -> (7+1)*1024 = 8192 B
+	b2[2] = static_cast<uint8_t>(p2);
+	fixCsum(b2);
+
+	// Block 3: CTA with 4K60 VIC 97 (TMDS 594 MHz) & 4K120 VIC 118 (>600 MHz FRL)
+	uint8_t *b3 = edid4 + 384u;
+	b3[0] = 0x02u; b3[1] = 0x03u;
+	b3[4] = static_cast<uint8_t>((2u << 5) | 2u);
+	b3[5] = 97u;  // 3840x2160@60Hz (594 MHz)
+	b3[6] = 118u; // 3840x2160@120Hz (1188 MHz)
+	b3[2] = 7u;
+	fixCsum(b3);
+
+	HdmiSinkCaps caps {};
+	expect(parse_hdmi_cta_caps(edid4, sizeof(edid4), &caps), "4-block HF-EEODB caps parsed");
+	expect(caps.isHdmi && caps.hasHfVsdb && caps.scdcPresent && caps.maxFrlRateCode == 6u,
+	       "Block 2 HF-VSDB FRL6 & SCDC parsed");
+	expect(caps.fvaSupported && caps.allmSupported && caps.qmsSupported &&
+	       caps.vrrMinHz == 48u && caps.vrrMaxHz == 160u,
+	       "Block 2 HF-VSDB VRR/ALLM/FVA/QMS parsed");
+	expect(caps.dsc12Supported && caps.dsc10bpc && caps.dsc12bpc &&
+	       caps.dscMaxFrlRateCode == 6u && caps.dscMaxSlicesCode == 5u &&
+	       caps.dscTotalChunkKBytesValid && caps.dscTotalChunkKBytes == 7u,
+	       "Block 2 HF-VSDB DSC 1.2a capabilities parsed");
+
+	// Streaming >16 VICs across Blocks 1 & 3 selects 4K60 VIC 97 from Block 3!
+	ScdcProbe scdcOk {};
+	scdcOk.attempted = true; scdcOk.readable = true; scdcOk.sinkVersion = 1u;
+	const HdmiNegotiatedMode neg = probe_and_select_hdmi_mode(edid4, sizeof(edid4), scdcOk);
+	expect(neg.ok && neg.timing.width == 3840u && neg.timing.height == 2160u &&
+	       ((neg.timing.refreshMilliHz() + 500u) / 1000u) == 60u,
+	       "probe_and_select_hdmi_mode discovers Block 3 VIC 97 (>16 SVDs) on 4-block HF-EEODB");
+
+	// 2. CTA-861-H HF-SCDB (extended tag 0x79) without HF-VSDB in Block 2 parses identically.
+	memset(b2, 0, 128u);
+	b2[0] = 0x02u; b2[1] = 0x03u;
+	p2 = 4u;
+	b2[p2++] = static_cast<uint8_t>((7u << 5) | 11u); // Ext tag 7, len=11 (ext byte + 10 body bytes)
+	b2[p2++] = 0x79u; // HF-SCDB
+	b2[p2++] = 0x01u; // Version 1
+	b2[p2++] = 120u;  // 600 MHz TMDS
+	b2[p2++] = 0x80u; // SCDC_Present
+	b2[p2++] = 0x50u; // Max_FRL_Rate = 5 (40 Gbps)
+	b2[p2++] = 0x82u; // FVA | ALLM
+	b2[p2++] = 40u;   // VRRmin = 40
+	b2[p2++] = 144u;  // VRRmax = 144
+	b2[p2++] = 0x81u; // DSC_1p2 | DSC_10bpc
+	b2[p2++] = 0x53u; // DSC_Max_FRL_Rate=5 | DSC_Max_Slices=3 (4@340MHz)
+	b2[p2++] = 0x03u; // DSC_TotalChunkKBytes=3 -> 4096 B
+	b2[2] = static_cast<uint8_t>(p2);
+	fixCsum(b2);
+
+	HdmiSinkCaps scdbCaps {};
+	expect(parse_hdmi_cta_caps(edid4, sizeof(edid4), &scdbCaps) &&
+	       scdbCaps.hasHfScdb && !scdbCaps.hasHfVsdb &&
+	       scdbCaps.scdcPresent && scdbCaps.maxFrlRateCode == 5u &&
+	       scdbCaps.vrrMinHz == 40u && scdbCaps.vrrMaxHz == 144u &&
+	       scdbCaps.dsc12Supported && scdbCaps.dsc10bpc && !scdbCaps.dsc12bpc &&
+	       scdbCaps.dscMaxFrlRateCode == 5u && scdbCaps.dscMaxSlicesCode == 3u &&
+	       scdbCaps.dscTotalChunkKBytesValid && scdbCaps.dscTotalChunkKBytes == 3u,
+	       "CTA-861-H HF-SCDB (ext 0x79) in Block 2 parses FRL5 + VRR + DSC 1.2a");
+
+	// 3. Mock DC_I2C hardware test for rdna4dr::ddc_read_edid_multiblock (4-block E-DDC + segment 0x60 NACK fallback).
+	struct MockEddcBus {
+		const uint8_t *edid { nullptr };
+		size_t totalBlocks { 0u };
+		bool nackSegPtr { false };
+		uint8_t curSeg { 0u };
+		uint8_t curOff { 0u };
+		uint32_t dataIdx { 0u };
+		bool reading { false };
+		bool gotNack { false };
+		uint32_t segWrites { 0u };
+		uint32_t lastTxCount { 0u };
+		uint8_t txBuf[16] {};
+		uint32_t txLen { 0u };
+
+		uint32_t arbState { 0u };
+
+		uint32_t rd(uint32_t seg, uint32_t off) {
+			if (seg == 1u && off == RDNA4DR_MICROSECOND_TIME_BASE_DIV) return 24u;
+			if (seg != 2u) return 0u;
+			if (off == RDNA4DR_I2C_ARBITRATION) return arbState;
+			if (off == RDNA4DR_I2C_SW_STATUS) {
+				uint32_t st = RDNA4DR_ST_DONE;
+				if (gotNack) st |= RDNA4DR_ST_NACK;
+				return st;
+			}
+			if (off == RDNA4DR_I2C_DATA) {
+				const size_t blk = static_cast<size_t>(curSeg) * 2u + ((curOff >= 128u) ? 1u : 0u);
+				const size_t byteIdx = (curOff & 0x7Fu) + dataIdx;
+				++dataIdx;
+				if (blk < totalBlocks && byteIdx < 128u) {
+					return static_cast<uint32_t>(edid[blk * 128u + byteIdx]) << RDNA4DR_DATA_SHIFT;
+				}
+				return 0u;
+			}
+			return 0u;
+		}
+		void wr2(uint32_t off, uint32_t val) {
+			if (off == RDNA4DR_I2C_ARBITRATION) {
+				if ((val & RDNA4DR_ARB_SW_DONE_USING) != 0u) {
+					arbState = 0u;
+				} else if ((val & RDNA4DR_ARB_SW_USE_REQ) != 0u) {
+					arbState = (1u << RDNA4DR_ARB_RW_STATUS_SHIFT);
+				}
+			} else if (off == RDNA4DR_I2C_CONTROL) {
+				if ((val & RDNA4DR_CTL_GO) != 0u) {
+					gotNack = false;
+					if (txLen >= 2u && txBuf[0] == 0x60u) {
+						++segWrites;
+						if (nackSegPtr) {
+							gotNack = true;
+						} else {
+							curSeg = txBuf[1];
+						}
+					} else if (txLen >= 2u && txBuf[0] == 0xA0u) {
+						curSeg = 0u;
+						curOff = txBuf[1];
+					}
+					if (txLen >= 4u && txBuf[0] == 0x60u && txBuf[2] == 0xA0u) {
+						curOff = txBuf[3];
+					}
+					dataIdx = 0u;
+				} else if ((val & RDNA4DR_CTL_SOFT_RESET) != 0u) {
+					txLen = 0u;
+				}
+			} else if (off == RDNA4DR_I2C_DATA) {
+				if ((val & RDNA4DR_DATA_INDEX_WRITE) != 0u) {
+					if ((val & RDNA4DR_DATA_READ) != 0u) {
+						dataIdx = 0u;
+					} else {
+						txLen = 0u;
+						txBuf[txLen++] = static_cast<uint8_t>((val >> RDNA4DR_DATA_SHIFT) & 0xFFu);
+					}
+				} else if ((val & RDNA4DR_DATA_READ) == 0u) {
+					if (txLen < sizeof(txBuf)) {
+						txBuf[txLen++] = static_cast<uint8_t>((val >> RDNA4DR_DATA_SHIFT) & 0xFFu);
+					}
+				}
+			}
+		}
+		bool refused() const { return false; }
+		void delay_us(uint32_t) {}
+	};
+
+	uint8_t i2cOut[1024] {};
+	size_t i2cLen = 0u;
+	bool i2cWrapped = false;
+	bool i2cSegNack = false;
+	MockEddcBus busOk {};
+	busOk.edid = edid4;
+	busOk.totalBlocks = 4u;
+	expect(rdna4dr::ddc_read_edid_multiblock(busOk, /*line=*/0u, i2cOut, 8u, &i2cLen, &i2cWrapped, &i2cSegNack) == RDNA4DR_OK &&
+	       i2cLen == 512u && !i2cWrapped && !i2cSegNack && busOk.segWrites >= 2u &&
+	       memcmp(i2cOut, edid4, 512u) == 0,
+	       "ddc_read_edid_multiblock reads 4-block HF-EEODB over line 0 with segment 0x60 writes");
+
+	MockEddcBus busNack {};
+	busNack.edid = edid4;
+	busNack.totalBlocks = 4u;
+	busNack.nackSegPtr = true;
+	memset(i2cOut, 0, sizeof(i2cOut));
+	expect(rdna4dr::ddc_read_edid_multiblock(busNack, /*line=*/2u, i2cOut, 8u, &i2cLen, &i2cWrapped, &i2cSegNack) == RDNA4DR_OK &&
+	       i2cLen == 256u && !i2cWrapped && i2cSegNack && memcmp(i2cOut, edid4, 256u) == 0,
+	       "ddc_read_edid_multiblock falls back cleanly to 256 B on segment 0x60 NACK");
+}
+
 } // namespace
 
 int main() {
@@ -2310,6 +2527,7 @@ int main() {
 	test_secondary_dp_cold_start_and_rollback();
 	test_multidisplay_fallback_and_agdc_metadata();
 	test_primary_cold_routes_pcon_and_dp_plus_fallback();
+	test_multiblock_hfeeodb_hfscdb_and_eddc_i2c();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

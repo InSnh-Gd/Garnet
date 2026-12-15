@@ -258,6 +258,23 @@ struct HdmiSinkCaps {
 	bool supportsScrambleBelow340 { false };
 	uint8_t maxFrlRateCode { 0u }; // HF-VSDB byte 7 [7:4] (0=none, 1..6=FRL 3x3..4x12G)
 	uint32_t maxTmdsClockKhz { 0u };
+	// Extended HDMI 2.1a HF-VSDB (OUI 0xC45DD8 bytes 8..13) / CTA-861-H HF-SCDB (ext 0x79) capabilities.
+	bool hasHfScdb { false };
+	bool fvaSupported { false };
+	bool allmSupported { false };
+	bool qmsSupported { false };
+	uint16_t vrrMinHz { 0u };
+	uint16_t vrrMaxHz { 0u };
+	bool dsc12Supported { false };          // byte 11 bit 7 (DSC_1p2)
+	bool dscNative420 { false };            // byte 11 bit 6
+	bool dscAllBpp { false };               // byte 11 bit 3
+	bool dsc10bpc { false };                // byte 11 bit 0
+	bool dsc12bpc { false };                // byte 11 bit 1
+	bool dsc16bpc { false };                // byte 11 bit 2
+	uint8_t dscMaxFrlRateCode { 0u };       // byte 12 [7:4] (0..6)
+	uint8_t dscMaxSlicesCode { 0u };        // byte 12 [3:0] (HDMI 2.1a Table 10-7)
+	uint8_t dscTotalChunkKBytes { 0u };     // byte 13 [5:0] (total chunk bytes = (val + 1) * 1024)
+	bool dscTotalChunkKBytesValid { false };
 };
 
 struct ScdcProbe {
@@ -267,6 +284,65 @@ struct ScdcProbe {
 	uint8_t tmdsConfig { 0u };    // SCDC 0x20: bit0=scrambling, bit1=1/40 bit clock ratio
 	uint8_t statusFlags0 { 0u };  // SCDC 0x40: clock/ch0..2 lock
 };
+
+// Parse common HDMI Forum capability payload shared by HF-VSDB (starting at byte 4 = Version)
+// and CTA-861-H HF-SCDB (ext tag 0x79, starting at byte 2 = Version).
+inline void parse_hf_caps_body(const uint8_t *body, size_t bodyLen,
+                               HdmiSinkCaps *out, uint32_t *hfMaxKhz) {
+	if (!body || bodyLen < 1u || !out) return;
+	out->isHdmi = true;
+	if (bodyLen >= 2u && body[1] != 0u) {
+		const uint32_t khz = static_cast<uint32_t>(body[1]) * 5000u;
+		if (hfMaxKhz && khz > *hfMaxKhz) *hfMaxKhz = khz;
+	}
+	if (bodyLen >= 3u) {
+		const uint8_t b6 = body[2];
+		if ((b6 & 0x80u) != 0u) out->scdcPresent = true;
+		if ((b6 & 0x40u) != 0u) out->scdcReadRequest = true;
+		if ((b6 & 0x08u) != 0u) out->supportsScrambleBelow340 = true;
+	}
+	if (bodyLen >= 4u) {
+		const uint8_t frl = static_cast<uint8_t>((body[3] >> 4) & 0x0Fu);
+		if (frl <= 6u && frl > out->maxFrlRateCode) out->maxFrlRateCode = frl;
+	}
+	if (bodyLen >= 5u) {
+		const uint8_t b8 = body[4];
+		if ((b8 & 0x80u) != 0u) out->fvaSupported = true;
+		if ((b8 & 0x02u) != 0u) out->allmSupported = true;
+	}
+	if (bodyLen >= 7u) {
+		const uint16_t vmin = static_cast<uint16_t>(body[5] & 0x3Fu);
+		const uint16_t vmax = static_cast<uint16_t>((static_cast<uint16_t>(body[5] & 0xC0u) << 2) | body[6]);
+		if (vmin > 0u && vmax >= vmin) {
+			if (out->vrrMinHz == 0u || vmin < out->vrrMinHz) out->vrrMinHz = vmin;
+			if (vmax > out->vrrMaxHz) out->vrrMaxHz = vmax;
+		}
+	}
+	if (bodyLen >= 8u) {
+		const uint8_t b11 = body[7];
+		if ((b11 & 0x80u) != 0u) out->dsc12Supported = true;
+		if ((b11 & 0x40u) != 0u) out->dscNative420 = true;
+		if ((b11 & 0x08u) != 0u) out->dscAllBpp = true;
+		if ((b11 & 0x04u) != 0u) out->dsc16bpc = true;
+		if ((b11 & 0x02u) != 0u) out->dsc12bpc = true;
+		if ((b11 & 0x01u) != 0u) out->dsc10bpc = true;
+	}
+	if (bodyLen >= 9u) {
+		const uint8_t b12 = body[8];
+		const uint8_t dscFrl = static_cast<uint8_t>((b12 >> 4) & 0x0Fu);
+		const uint8_t dscSlices = static_cast<uint8_t>(b12 & 0x0Fu);
+		if (dscFrl <= 6u && dscFrl > out->dscMaxFrlRateCode) out->dscMaxFrlRateCode = dscFrl;
+		if (dscSlices > out->dscMaxSlicesCode) out->dscMaxSlicesCode = dscSlices;
+	}
+	if (bodyLen >= 10u) {
+		if ((body[9] & 0x40u) != 0u) out->qmsSupported = true;
+		const uint8_t chunkKb = static_cast<uint8_t>(body[9] & 0x3Fu);
+		if (!out->dscTotalChunkKBytesValid || chunkKb > out->dscTotalChunkKBytes) {
+			out->dscTotalChunkKBytes = chunkKb;
+			out->dscTotalChunkKBytesValid = true;
+		}
+	}
+}
 
 inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *out) {
 	if (!out) return false;
@@ -303,23 +379,12 @@ inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *o
 						if (khz > hdmi14MaxKhz) hdmi14MaxKhz = khz;
 					}
 				} else if (oui == kIeeeOuiHdmiForum && dbLen >= 4u) {
-					out->isHdmi = true;
 					out->hasHfVsdb = true;
-					if (dbLen >= 5u && ext[pos + 5u] != 0u) {
-						const uint32_t khz = static_cast<uint32_t>(ext[pos + 5u]) * 5000u;
-						if (khz > hfMaxKhz) hfMaxKhz = khz;
-					}
-					if (dbLen >= 6u) {
-						const uint8_t b6 = ext[pos + 6u];
-						out->scdcPresent = (b6 & 0x80u) != 0u;
-						out->scdcReadRequest = (b6 & 0x40u) != 0u;
-						out->supportsScrambleBelow340 = (b6 & 0x08u) != 0u;
-					}
-					if (dbLen >= 7u) {
-						const uint8_t frl = static_cast<uint8_t>((ext[pos + 7u] >> 4) & 0x0Fu);
-						if (frl > out->maxFrlRateCode) out->maxFrlRateCode = frl;
-					}
+					parse_hf_caps_body(ext + pos + 4u, dbLen - 3u, out, &hfMaxKhz);
 				}
+			} else if (tag == 7u && dbLen >= 2u && ext[pos + 1u] == 0x79u) { // CTA-861-H HF-SCDB
+				out->hasHfScdb = true;
+				parse_hf_caps_body(ext + pos + 2u, dbLen - 1u, out, &hfMaxKhz);
 			}
 			pos += 1u + dbLen;
 		}
@@ -346,7 +411,7 @@ inline uint32_t effective_tmds_ceiling_khz(const HdmiSinkCaps &caps, const ScdcP
 	if (ceiling > kHdmiTmdsSafeCeilingKhz) {
 		ceiling = kHdmiTmdsSafeCeilingKhz;
 	}
-	const bool scdcReady = caps.hasHfVsdb && caps.scdcPresent &&
+	const bool scdcReady = (caps.hasHfVsdb || caps.hasHfScdb) && caps.scdcPresent &&
 	                       scdc.attempted && scdc.readable && scdc.sinkVersion >= 1u;
 	if (ceiling > kHdmi14TmdsCeilingKhz && !scdcReady) {
 		ceiling = kHdmi14TmdsCeilingKhz;
@@ -427,7 +492,7 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 	uint64_t bestScore = 0ULL;
 
 	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
-		if (candCount >= 48u) return;
+		if (candCount >= 64u) return;
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		candCount++;
@@ -459,8 +524,10 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
-			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerCand(vt);
+				return candCount < 64u;
+			});
 		} else if (ext[0] == 0x70u) {
 			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
 			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
@@ -541,7 +608,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 	};
 
 	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
-		if (candCount >= 48u) return;
+		if (candCount >= 64u) return;
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		candCount++;
@@ -570,8 +637,10 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
-			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerCand(vt);
+				return candCount < 64u;
+			});
 		} else if (ext[0] == 0x70u) {
 			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
 			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);

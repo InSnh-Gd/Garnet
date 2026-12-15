@@ -148,6 +148,93 @@ inline size_t hfEeodbExtCount(const uint8_t *block1) {
     return 0u;
 }
 
+inline size_t edidExpectedBlockCount(const uint8_t *edid, size_t availableBytes) {
+    if (!edid || availableBytes < BlockSize || !baseBlockValid(edid)) return 0u;
+    size_t declaredExt = edid[126];
+    if (availableBytes >= BlockSize * 2u) {
+        const size_t eeodb = hfEeodbExtCount(edid + BlockSize);
+        if (eeodb > declaredExt) declaredExt = eeodb;
+    }
+    if (declaredExt > MaxBlocks - 1u) declaredExt = MaxBlocks - 1u;
+    return 1u + declaredExt;
+}
+
+enum MultiBlockReadStatus : uint32_t {
+    MultiBlockOk = 0u,
+    MultiBlockNack = 1u,
+    MultiBlockError = 2u,
+};
+
+// Generic VESA E-DDC 1.3 + CTA-861-H HF-EEODB multi-block EDID reader (1..8 blocks / up to 1024 B).
+// `readBlock(uint32_t blockIdx, uint8_t out128[128])` returns MultiBlockReadStatus:
+//   - Block 0 & 1 read at segment 0 (offset 0x00 / 0x80).
+//   - Block 1 is inspected for CTA-861-H HF-EEODB (ext tag 0x78) override block count.
+//   - Blocks 2..7 read with segment pointer 0x30 (seg = blockIdx >> 1) and offset (blockIdx & 1) * 128.
+//   - On segment-pointer NACK, transport error, bad checksum, or segment-wrap (Block 2+ repeating Block 0),
+//     fails closed gracefully by retaining all validated preceding blocks (e.g. Blocks 0..1 = 256 B).
+template <typename ReadBlockFn>
+inline bool readEdidMultiBlock(uint8_t *outBuf, size_t maxBlocks, ReadBlockFn &&readBlock,
+                               size_t *outLen, bool *outExtWrapped = nullptr,
+                               bool *outSegNack = nullptr) {
+    if (outLen) *outLen = 0u;
+    if (outExtWrapped) *outExtWrapped = false;
+    if (outSegNack) *outSegNack = false;
+    if (!outBuf || maxBlocks == 0u) return false;
+    if (maxBlocks > MaxBlocks) maxBlocks = MaxBlocks;
+
+    uint8_t blk[BlockSize] {};
+    if (readBlock(0u, blk) != MultiBlockOk || !baseBlockValid(blk)) {
+        return false;
+    }
+    for (size_t i = 0u; i < BlockSize; ++i) outBuf[i] = blk[i];
+
+    size_t totalBlocks = 1u;
+    size_t declaredExt = outBuf[126];
+    if (declaredExt > maxBlocks - 1u) declaredExt = maxBlocks - 1u;
+
+    for (size_t b = 1u; b <= declaredExt; ++b) {
+        const MultiBlockReadStatus st = readBlock(static_cast<uint32_t>(b), blk);
+        if (st != MultiBlockOk) {
+            if (b >= 2u && st == MultiBlockNack && outSegNack) {
+                *outSegNack = true;
+            }
+            break;
+        }
+        if (!blockChecksumOk(blk)) {
+            break;
+        }
+        // Detect sinks/cables that ignore segment pointer 0x30 and wrap around to Block 0.
+        if (b >= 2u && baseBlockValid(blk)) {
+            bool sameAsBase = true;
+            for (size_t i = 0u; i < BlockSize; ++i) {
+                if (blk[i] != outBuf[i]) {
+                    sameAsBase = false;
+                    break;
+                }
+            }
+            if (sameAsBase) {
+                if (outExtWrapped) *outExtWrapped = true;
+                break;
+            }
+        }
+        uint8_t *dst = outBuf + b * BlockSize;
+        for (size_t i = 0u; i < BlockSize; ++i) dst[i] = blk[i];
+        totalBlocks = b + 1u;
+        if (b == 1u) {
+            const size_t eeodb = hfEeodbExtCount(dst);
+            if (eeodb > declaredExt) {
+                declaredExt = (eeodb > maxBlocks - 1u) ? (maxBlocks - 1u) : eeodb;
+            }
+        }
+    }
+
+    const size_t usedBytes = totalBlocks * BlockSize;
+    const size_t capBytes = maxBlocks * BlockSize;
+    for (size_t i = usedBytes; i < capBytes; ++i) outBuf[i] = 0u;
+    if (outLen) *outLen = usedBytes;
+    return true;
+}
+
 inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlockIndices = nullptr) {
     if (!edid || bytes < BlockSize || !baseBlockValid(edid)) return 0u;
     if (outBlockIndices) outBlockIndices[0] = 0u;
@@ -326,12 +413,18 @@ inline bool ctaVicTiming(uint8_t vic, DetailedTiming &out) {
         { 100u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp30
         { 101u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp50
         { 102u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp60
+        { 114u, 3840u, 2160u, 1660u, 1276u, 88u,  90u, 8u, 10u, 594000u }, // 2160p48
         { 117u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u,1188000u }, // 2160p100
         { 118u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u,1188000u }, // 2160p120
         { 125u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p50
         { 126u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p60
         { 127u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p100
         { 193u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p120
+        { 194u, 7680u, 4320u, 3320u, 2552u,176u, 180u,16u, 20u,1188000u }, // 4320p24
+        { 195u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,1188000u }, // 4320p25
+        { 196u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,1188000u }, // 4320p30
+        { 198u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,2376000u }, // 4320p50
+        { 199u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,2376000u }, // 4320p60
         { 218u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp100
         { 219u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp120
     };

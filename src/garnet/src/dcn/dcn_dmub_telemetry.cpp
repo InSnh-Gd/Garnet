@@ -127,24 +127,38 @@ void log_edid_dump(const uint8_t data[RDNA4DR_EDID_BLOCK]) {
 
 } // namespace
 
-uint32_t dcn_ddc_edid_read(uint32_t lineIdx, uint8_t edidOut[256]) {
+uint32_t dcn_ddc_edid_read_blocks(uint32_t lineIdx, uint8_t *edidOut, size_t maxBlocks,
+                                  size_t *outLen, bool *outSegNack) {
+	if (outLen) *outLen = 0u;
+	if (outSegNack) *outSegNack = false;
+	if (!edidOut || maxBlocks == 0u || !rdna4dr_eddc_line_ok(lineIdx)) {
+		return RDNA4DR_BAD_ARG;
+	}
 	if (__atomic_exchange_n(&gDdcBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
 		return RDNA4DR_BUSY;
 	}
-	uint32_t status = RDNA4DR_OK;
 	DdcKextEnv env {};
-	for (uint32_t blk = 0u; blk < GARNET_DISP_EDID_BLOCKS && status == RDNA4DR_OK; ++blk) {
-		const rdna4dr::DdcResult res = rdna4dr::ddc_read(env, lineIdx, blk);
-		status = res.status;
-		RDNA4LOG("fbpublish: ddc line=%u block=%u status=%u (%s) released=%u",
-		         lineIdx, blk, res.status, rdna4dr_status_name(res.status), res.released ? 1u : 0u);
-		if (res.status == RDNA4DR_OK) {
-			memcpy(edidOut + blk * RDNA4DR_EDID_BLOCK, res.data, RDNA4DR_EDID_BLOCK);
-		}
-	}
+	size_t gotBytes = 0u;
+	bool wrapped = false;
+	bool segNack = false;
+	const uint32_t status = rdna4dr::ddc_read_edid_multiblock(
+	    env, lineIdx, edidOut, maxBlocks, &gotBytes, &wrapped, &segNack);
+	RDNA4LOG("fbpublish: ddc line=%u maxBlocks=%zu status=%u (%s) bytes=%zu wrapped=%u segNack=%u",
+	         lineIdx, maxBlocks, status, rdna4dr_status_name(status),
+	         gotBytes, wrapped ? 1u : 0u, segNack ? 1u : 0u);
+	if (outLen) *outLen = gotBytes;
+	if (outSegNack) *outSegNack = segNack;
 	gDdcSeqCounter += 1u;
 	__atomic_store_n(&gDdcBusy, 0u, __ATOMIC_RELEASE);
 	return status;
+}
+
+uint32_t dcn_ddc_edid_read(uint32_t lineIdx, uint8_t edidOut[256]) {
+	if (!edidOut || !rdna4dr_ddc_line_ok(lineIdx)) {
+		return RDNA4DR_BAD_ARG;
+	}
+	size_t got = 0u;
+	return dcn_ddc_edid_read_blocks(lineIdx, edidOut, GARNET_DISP_EDID_BLOCKS, &got, nullptr);
 }
 
 uint32_t ddcRead(uint64_t arg, uint64_t *out, unsigned outCount) {

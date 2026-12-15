@@ -689,13 +689,19 @@ void teardown_active_secondary(GarnetDriver *owner, bool refreshPipes, bool forP
 __attribute__((noinline))
 bool probe_secondary_dp_sink(GarnetDriver *owner,
                              const rdna4hdmiauto::SecondaryRoute &cand,
-                             uint8_t edid[256],
+                             uint8_t *edid,
+                             size_t maxBlocks,
                              uint32_t *edidLenOut,
                              rdna4aux::DpcdCaps *dpcdOut,
                              rdna4hdmiauto::SecondaryFallbackLadder *ladderOut) {
 	*edidLenOut = 0u;
 	*dpcdOut = rdna4aux::DpcdCaps {};
 	*ladderOut = rdna4hdmiauto::SecondaryFallbackLadder {};
+	if (!edid || maxBlocks == 0u) {
+		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
+		return false;
+	}
+	if (maxBlocks > rdna4edidmodes::MaxBlocks) maxBlocks = rdna4edidmodes::MaxBlocks;
 
 	SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(cand, false), nullptr, 0u, 0u };
 	const rdna4aux::Io auxIo = make_sec_aux_io(&ck);
@@ -720,13 +726,15 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
 			return false;
 		}
 		size_t edidBytesRead = 0u;
-		const uint32_t er = rdna4aux::readEdidOverAux(auxIo, cand.auxLine, cand.hpd, edid, 2u, &edidBytesRead);
-		if (er != rdna4aux::kOk || edidBytesRead < 128u || !rdna4edidmodes::baseBlockValid(edid)) {
+		const uint32_t er = rdna4aux::readEdidOverAux(auxIo, cand.auxLine, cand.hpd, edid, maxBlocks, &edidBytesRead);
+		if (er != rdna4aux::kOk || edidBytesRead < rdna4edidmodes::BlockSize || !rdna4edidmodes::baseBlockValid(edid)) {
 			ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 			return false;
 		}
-		*edidLenOut = (edidBytesRead >= GARNET_DISP_EDID_BYTES && edid[126] != 0u) ? GARNET_DISP_EDID_BYTES : 128u;
-		if (*edidLenOut == 128u) bzero(edid + 128u, 128u);
+		const size_t capBytes = maxBlocks * rdna4edidmodes::BlockSize;
+		const size_t clamped = (edidBytesRead > capBytes) ? capBytes : edidBytesRead;
+		*edidLenOut = static_cast<uint32_t>(clamped - (clamped % rdna4edidmodes::BlockSize));
+		if (*edidLenOut < capBytes) bzero(edid + *edidLenOut, capBytes - *edidLenOut);
 
 		if (rdna4aux::readDpcdCaps(auxIo, cand.auxLine, cand.hpd, dpcdOut) != rdna4aux::kOk || !dpcdOut->valid) {
 			ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
@@ -740,34 +748,44 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
 
 __attribute__((noinline))
 bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
-                               uint8_t edid[256],
+                               uint8_t *edid,
+                               size_t maxBlocks,
                                uint32_t *edidLenOut,
                                rdna4hdmiauto::ScdcProbe *scdcOut,
                                rdna4hdmiauto::SecondaryFallbackLadder *ladderOut) {
 	*edidLenOut = 0u;
 	*scdcOut = rdna4hdmiauto::ScdcProbe {};
 	*ladderOut = rdna4hdmiauto::SecondaryFallbackLadder {};
+	if (!edid || maxBlocks == 0u) {
+		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
+		return false;
+	}
+	if (maxBlocks > rdna4edidmodes::MaxBlocks) maxBlocks = rdna4edidmodes::MaxBlocks;
 
 	uint32_t es = RDNA4DR_BUSY;
+	size_t edidBytes = 0u;
+	bool segNack = false;
 	{
 		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 		if (!txn.ok) {
 			ladderOut->failReason = rdna4hdmiauto::Reason::Busy;
 			return false;
 		}
-		es = dcn_ddc_edid_read(cand.ddcLine, edid);
+		es = dcn_ddc_edid_read_blocks(cand.ddcLine, edid, maxBlocks, &edidBytes, &segNack);
 	}
-	if (es != RDNA4DR_OK || !rdna4edidmodes::baseBlockValid(edid)) {
-		RDNA4LOG("multi-display: DDC%u EDID read failed (status %u)", cand.ddcLine, es);
+	if (es != RDNA4DR_OK || edidBytes < rdna4edidmodes::BlockSize || !rdna4edidmodes::baseBlockValid(edid)) {
+		RDNA4LOG("multi-display: DDC%u EDID read failed (status %u bytes=%zu)", cand.ddcLine, es, edidBytes);
 		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 		return false;
 	}
-	uint32_t edidLen = GARNET_DISP_EDID_BYTES;
-	if (edid[126] == 0u) {
-		bzero(edid + 128u, 128u);
-		edidLen = 128u;
-	}
+	const size_t capBytes = maxBlocks * rdna4edidmodes::BlockSize;
+	const size_t clamped = (edidBytes > capBytes) ? capBytes : edidBytes;
+	const uint32_t edidLen = static_cast<uint32_t>(clamped - (clamped % rdna4edidmodes::BlockSize));
+	if (edidLen < capBytes) bzero(edid + edidLen, capBytes - edidLen);
 	*edidLenOut = edidLen;
+	if (segNack) {
+		RDNA4LOG("multi-display: DDC%u segment pointer 0x30 NACK; fell back to %u B", cand.ddcLine, edidLen);
+	}
 
 	scdcOut->attempted = true;
 	uint64_t scdcWords[13] {};
@@ -796,7 +814,7 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
                                      uint32_t dchubRefClkKhz,
                                      const rdna4aux::DpcdCaps &dpcd,
                                      const rdna4hdmiauto::ScdcProbe &scdc,
-                                     const uint8_t edid[256],
+                                     const uint8_t *edid,
                                      uint32_t edidLen,
                                      uint32_t displayIndex,
                                      rdna4hdmiauto::Reason *failReasonOut) {
@@ -834,7 +852,9 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 
 	// 2. Build dynamic ABI 3 GarnetDispSnap and publish GarnetDisplayNub under IOPCIDevice.
 	const uint64_t totalPx = static_cast<uint64_t>(plane.hTotal) * static_cast<uint64_t>(plane.vTotal);
-	if (totalPx == 0ULL || (edidLen != 128u && edidLen != GARNET_DISP_EDID_BYTES)) {
+	const size_t maxEdidBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
+	if (totalPx == 0ULL || !edid || edidLen < rdna4edidmodes::BlockSize ||
+	    (edidLen % rdna4edidmodes::BlockSize) != 0u || edidLen > maxEdidBytes) {
 		(void)teardownSecondaryPlane(owner, displayIndex);
 		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::NubPublishFailed;
 		return false;
@@ -854,8 +874,9 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 	snap.aperLen = plane.frameBytes;
 	snap.mcA = plane.mcA;
 	snap.mcB = plane.mcB;
-	snap.edidLen = edidLen;
-	memcpy(snap.edid, edid, edidLen);
+	const uint32_t snapEdidLen = (edidLen > GARNET_DISP_EDID_BYTES) ? GARNET_DISP_EDID_BYTES : edidLen;
+	snap.edidLen = snapEdidLen;
+	memcpy(snap.edid, edid, snapEdidLen);
 
 	SecondarySlotLinkInfo linkInfo {};
 	linkInfo.isDp = route.isDp;
@@ -871,6 +892,8 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 	linkInfo.dpcd = dpcd;
 	linkInfo.hdmiCaps = mode.caps;
 	linkInfo.scdc = scdc;
+	linkInfo.fullEdid = edid;
+	linkInfo.fullEdidLen = edidLen;
 	rdna4dal::ClockSnapshot clkSnap {};
 	if (dcn_dal_clock_snapshot(&clkSnap)) {
 		if (clkSnap.dispclk.count > 0u && clkSnap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
@@ -917,7 +940,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
                                     const rdna4aux::DpcdCaps &dpcd,
                                     bool allowFrl,
                                     const rdna4mhdml::JointPlan &jointPlan,
-                                    const uint8_t edid[256],
+                                    const uint8_t *edid,
                                     uint32_t edidLen,
                                     bool *hubpAndNubReadyOut,
                                     uint8_t *trainedRateOut,
@@ -1355,7 +1378,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
                        uint32_t probeGen,
                        uint32_t rung,
                        uint32_t ladderCount,
-                       const uint8_t edid[256],
+                       const uint8_t *edid,
                        uint32_t edidLen,
                        rdna4atom::FrlEncoderBudget &frlBudget,
                        ActiveSecondarySlot *slotOut,
@@ -1507,14 +1530,29 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
                                  bool *abortLoopOut) {
 	if (abortLoopOut) *abortLoopOut = false;
 	rdna4hdmiauto::SecondaryRoute activeCand = cand;
-	uint8_t edid[256] {};
+	constexpr size_t kMaxEdidBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
+	struct ScopedEdidBuf {
+		uint8_t *ptr { nullptr };
+		ScopedEdidBuf() {
+			ptr = static_cast<uint8_t *>(IOMalloc(kMaxEdidBytes));
+			if (ptr) bzero(ptr, kMaxEdidBytes);
+		}
+		~ScopedEdidBuf() {
+			if (ptr) IOFree(ptr, kMaxEdidBytes);
+		}
+	} edidBuf;
+	if (!edidBuf.ptr) {
+		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::BadEdid;
+		return false;
+	}
+	uint8_t *edid = edidBuf.ptr;
 	uint32_t edidLen = 0u;
 	rdna4hdmiauto::ScdcProbe scdc {};
 	rdna4aux::DpcdCaps dpcd {};
 	rdna4hdmiauto::SecondaryFallbackLadder ladder {};
 	bool probed = activeCand.isDp
-	    ? probe_secondary_dp_sink(owner, activeCand, edid, &edidLen, &dpcd, &ladder)
-	    : probe_secondary_hdmi_sink(activeCand, edid, &edidLen, &scdc, &ladder);
+	    ? probe_secondary_dp_sink(owner, activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &dpcd, &ladder)
+	    : probe_secondary_hdmi_sink(activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder);
 	if (!probed && activeCand.isDp &&
 	    ladder.failReason == rdna4hdmiauto::Reason::BadEdid &&
 	    activeCand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
@@ -1531,7 +1569,7 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 			}
 		}
 		if (padSwitched) {
-			if (probe_secondary_hdmi_sink(hdmiCand, edid, &edidLen, &scdc, &ladder) && ladder.count > 0u) {
+			if (probe_secondary_hdmi_sink(hdmiCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder) && ladder.count > 0u) {
 				activeCand = hdmiCand;
 				probed = true;
 				RDNA4LOG("multi-display: passive DP++ I2C EDID fallback succeeded on DDC%u (%u B)",

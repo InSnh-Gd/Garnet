@@ -32,6 +32,8 @@ struct SecondarySlotLinkInfo {
 	rdna4aux::DpcdCaps       dpcd {};
 	rdna4hdmiauto::HdmiSinkCaps hdmiCaps {};
 	rdna4hdmiauto::ScdcProbe scdc {};
+	const uint8_t           *fullEdid { nullptr };
+	size_t                   fullEdidLen { 0u };
 };
 
 void autoPreparePersistentSlots(GarnetDriver *owner);

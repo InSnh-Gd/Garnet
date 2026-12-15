@@ -27,6 +27,7 @@ CORE_SRCS := \
 
 CORE_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 QEMU_MOCK_OBJ := $(BUILD_DIR)/garnet_rdna4_qemu_mock.o
+DCN41_FRL_OBJ := $(BUILD_DIR)/dcn41_hdmi_frl.o
 LIB_EMU := $(BUILD_DIR)/librdna4_emu.a
 
 TEST_CORE := $(BUILD_DIR)/test_emu_core
@@ -51,8 +52,11 @@ $(LIB_EMU): $(CORE_OBJS)
 $(TEST_CORE): tests/test_emu_core.c $(LIB_EMU) $(QEMU_MOCK_OBJ) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I../../../src/garnet/src/dcn $< $(QEMU_MOCK_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
 
-$(TEST_DISP): tests/test_multidisplay_stress.cpp $(LIB_EMU) | $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $< $(LIB_EMU) $(LDFLAGS) -o $@
+$(DCN41_FRL_OBJ): ../../../src/dcn41/dcn41_hdmi_frl.c ../../../src/dcn41/dcn41_hdmi_frl.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I../../../src/dcn41 -c $< -o $@
+
+$(TEST_DISP): tests/test_multidisplay_stress.cpp $(LIB_EMU) $(DCN41_FRL_OBJ) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(DCN41_FRL_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
 
 qemu-check: $(QEMU_MOCK_OBJ)
 	@echo "PASS: QEMU wrapper syntax & type check clean (garnet_rdna4_qemu.c)"

@@ -163,6 +163,8 @@ uint32_t readSeg(uint32_t segIdx, uint32_t dwordOff);
 bool writeSegAllowlisted(uint32_t segIdx, uint32_t dwordOff, uint32_t value, const char *auditTag);
 bool writeAzaliaSeg2(uint32_t seg2Off, uint32_t value);
 bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]);
+bool ddcEdidReadBlocks(GarnetDriver *drv, uint32_t lineIdx, uint8_t *edidBuf,
+                       size_t maxBlocks, size_t *outLen, bool *outSegNack = nullptr);
 bool ddcEdidRead(GarnetDriver *drv, uint32_t lineIdx, uint8_t edidBuf[256]);
 bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut);
 

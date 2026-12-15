@@ -110,6 +110,7 @@ private:
 	void onHardwareVbl(uint32_t otg);
 	void onVblTimer();
 	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo);
+	const uint8_t *edidBytesLocked(size_t *lenOut) const;
 	uint64_t computeMaxPixelClockHzLocked() const;
 	rdna4aux::ActiveOutput buildActiveOutputLocked() const;
 	IOReturn handleGammaRequest(const GarnetDispGammaReq *req);
@@ -139,6 +140,8 @@ private:
 	volatile uint32_t       fStopping { 0u };
 
 	rdna4fbprimary::ModeTable *fModes { nullptr };
+	uint8_t                 fFullEdid[rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize] {};
+	size_t                  fFullEdidLen { 0u };
 	rdna4edidmodes::CtaColorCaps fCtaCaps {};
 	rdna4aux::DpcdCaps      fDpcdCaps {};
 	rdna4hdmiauto::HdmiSinkCaps fHdmiCaps {};
