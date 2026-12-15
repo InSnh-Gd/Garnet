@@ -52,6 +52,7 @@
 #include "garnet_app_credit_pure.h"
 #include "garnet_app_policy_pure.h"
 #include "garnet_compute_power_pure.h"
+#include "garnet_dma_mapper.h"
 #include "garnet_hang_recovery_pure.h"
 #include "garnet_irq_wait_pure.h"
 #include "garnet_multisession_pure.h"
@@ -131,7 +132,8 @@ struct Bo {
     IOMemoryDescriptor     *vmd  { nullptr };   // BAR0 sub-descriptor (visible VRAM)
     IOBufferMemoryDescriptor *gmd { nullptr };  // GTT backing descriptor
     IOMemoryDescriptor     *hmd  { nullptr };   // Wired host-import descriptor
-    uint64_t               *hpages { nullptr }; // Physical page array (GTT or host)
+    GarnetDmaMapping        dma  {};            // Persistent IODMACommand::kMapped IOVA owner
+    uint64_t               *hpages { nullptr }; // Persistent IOVA (or phys) page array owned by dma
     uint32_t                pageCount  { 0u };
     uint8_t                 pinLeak     { 0u };
     uint8_t                 sysCounted  { 0u };
@@ -145,10 +147,12 @@ struct Bo {
 struct DetachedSysMem {
     IOBufferMemoryDescriptor *gmd    { nullptr };
     IOMemoryDescriptor       *hmd    { nullptr };
+    GarnetDmaMapping          dma    {};
     uint64_t                 *hpages { nullptr };
     uint32_t                  pageCount { 0u };
     uint64_t                  bytes  { 0ull };
     bool                      isHost { false };
+    uint32_t                  mode   { kRelNormal };
 };
 
 struct DeferredVramFree {
@@ -674,9 +678,13 @@ void     deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired);
 void     vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
                                bool needWaitForInv);
 void     bo_detach_sysmem(Bo &b, DetachedSysMem *out);
-void     detached_sys_release(const DetachedSysMem &d, uint32_t mode);
+void     detached_sys_release(DetachedSysMem &d, uint32_t mode);
 void     bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut);
-void     session_release_all_bos(Session *s, uint32_t mode);
+void     session_release_all_bos(Session *s, uint32_t mode,
+                                 DetachedSysMem **outDetachedList = nullptr,
+                                 uint32_t *outDetachedCount = nullptr,
+                                 uint32_t *outDetachedCap = nullptr);
+void     detached_sys_release_list(DetachedSysMem *list, uint32_t count, uint32_t cap);
 void     s3_evict_discard_locked();
 
 // GFX ring & waits (garnet_ring_gfx.cpp)

@@ -1320,7 +1320,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
         gart_reset_all_fence_slots(s);
     }
     const uint32_t relMode = mustLeak ? kRelLeak : kRelClosing;
-    session_release_all_bos(s, relMode);
+    DetachedSysMem *detachedList = nullptr;
+    uint32_t detachedCount = 0u;
+    uint32_t detachedCap = 0u;
+    session_release_all_bos(s, relMode, &detachedList, &detachedCount, &detachedCap);
 
     // 8. Release (or quarantine/leak) page-table blocks, heap tables, and per-session RO seqno page.
     pt_release_session_blocks(s, mustLeak);
@@ -1346,6 +1349,9 @@ void n1c_close(const N1cRef &ref, const char *how) {
     __atomic_store_n(&s->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&s->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
     IOLockUnlock(s->lock);
+
+    // Complete persistent IODMACommand mappings & descriptors strictly OUTSIDE s->lock (Rank 1).
+    detached_sys_release_list(detachedList, detachedCount, detachedCap);
 
     {
         ScopedLock tbl(gSessionTableLock);

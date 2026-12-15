@@ -53,10 +53,10 @@ int main() {
         gmc->inited = true;
         gmc->vram_start = dev.vramMcBase;
         gmc->real_vram_size = 16ull << 30;
-        gmc->gart_size = 256ull << 20;
+        gmc->gart_size = 1024ull << 20;
         gmc->vram_base_offset = 0x200000000ull;
         fail_dma = scenario == 1;
-        dev.vramLimit = scenario == 2 ? dev.vramBase + 0x780000 : 256ull << 20;
+        dev.vramLimit = scenario == 2 ? dev.vramBase + 0x900000 : 256ull << 20;
         zeroed.clear();
         dma_allocations = dma_frees = 0;
         const auto result = gmc_alloc_resources(dev, *gmc);

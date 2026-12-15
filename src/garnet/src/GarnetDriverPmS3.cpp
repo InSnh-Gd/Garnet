@@ -542,6 +542,10 @@ IOReturn GarnetDriver::performS3Suspend() {
         return sqrc;
     }
 
+    // Evict all cached persistent IOVA mappings and reset multi-slot VMID 0 GART
+    // slots BEFORE VRAM eviction so zero stale IOVAs survive S3 suspend/resume.
+    amdgpu::ioaccel_res::s3_evict_iova_cache();
+
     uint64_t evBytes = 0ull;
     uint32_t evChunks = 0u;
     const IOReturn erc = amdgpu::n1c_s3_evict_vram(bringup, &evBytes, &evChunks);

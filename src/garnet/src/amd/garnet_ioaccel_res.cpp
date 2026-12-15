@@ -199,10 +199,13 @@ struct MetaCache {
 
 // Global state: gMetaInitLock serializes one-shot KC/OSMetaClass initialization
 // strictly OUTSIDE gResRegLock; gResRegLock is strictly a leaf metadata lock;
-// gIoAccelStageLock serializes the 16 MiB GART paging window outside Ranks 0..4.
+// gGartSlotLock and gIovaCacheLock are leaf metadata locks NEVER held across
+// IOMemoryDescriptor::prepare/complete, IODMACommand::prepare/complete, PTE
+// writes, TLB flushes, or SDMA copies.
 IOLock            *gMetaInitLock      { nullptr };
 IOLock            *gResRegLock        { nullptr };
-IOLock            *gIoAccelStageLock  { nullptr };
+IOLock            *gGartSlotLock      { nullptr };
+IOLock            *gIovaCacheLock     { nullptr };
 PmapFindPhysFn     gPmapFindPhysFn      { nullptr };
 garnet_pmap_t     *gKernelPmapPtr       { nullptr };
 ProcUniqueIdFn     gProcUniqueIdFn      { nullptr };
@@ -219,11 +222,22 @@ GarnetResEntry    *gResTable          { nullptr };
 GarnetVmEntry     *gVmTable           { nullptr };
 PrimarySurfaceSet  gPrimarySurfaces   {};
 uint64_t           gResSeq            { 0ull };
-uint64_t           gIoAccelStageGartMc { 0ull };
-uint64_t          *gIoAccelStagePages { nullptr };
-SDMALinearCopyOp  *gIoAccelStageOps   { nullptr };
-PureVramRecyclePool gRecyclePool      {};
-PureVramQuarantine  gZeroQuarantine   {};
+
+struct CachedIovaRecord {
+    IOMemoryDescriptor *md    { nullptr };
+    GarnetDmaMapping    dma   {};
+    uint64_t            boKey { 0ull };
+    uint64_t            mdKey { 0ull };
+    uint64_t            mdLen { 0ull };
+    bool                mdPrepared { false };
+};
+
+garnet_dma::GartSlotAllocator gGartSlots {};
+SDMALinearCopyOp             *gSlotBatchOps[garnet_dma::kGartPagingMaxSlots] {};
+garnet_dma::LruIovaCache      gIovaCache {};
+bool                          gIovaCacheInited { false };
+PureVramRecyclePool           gRecyclePool     {};
+PureVramQuarantine            gZeroQuarantine  {};
 
 // Returns monotonic per-process unique ID via dynamically resolved _proc_uniqueid,
 // or 0 if unresolved/kernel-task (callers fail closed via !same_proc_uid(), disabling
@@ -313,9 +327,15 @@ void ensure_locks() {
             IOLockFree(l);
         }
     }
-    if (!__atomic_load_n(&gIoAccelStageLock, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&gGartSlotLock, __ATOMIC_ACQUIRE)) {
         IOLock *l = IOLockAlloc();
-        if (l && !OSCompareAndSwapPtr(nullptr, l, &gIoAccelStageLock)) {
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gGartSlotLock)) {
+            IOLockFree(l);
+        }
+    }
+    if (!__atomic_load_n(&gIovaCacheLock, __ATOMIC_ACQUIRE)) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gIovaCacheLock)) {
             IOLockFree(l);
         }
     }
@@ -1281,9 +1301,16 @@ void drain_zero_quarantine_locked() {
     if (n > 0u) telemetry_v2_sync_vram(gCtx);
 }
 
+void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine);
+
 void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+
+    // Evict any cached persistent IOVA mapping & warm GART slot for this BO
+    // strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
+    iova_cache_invalidate_bo(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo)),
+                             leak || n1c_hung());
 
     if (!leak && !n1c_hung() && gCtx && bo->vram.size != 0ull) {
         const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
@@ -1378,139 +1405,321 @@ GarnetResEntry *alloc_or_find_res_locked(void *resSelf) {
     return freeSlot;
 }
 
-// ---- GART-staged SDMA & BAR0 visible paging helpers ------------------------
+// ---- Concurrent Multi-Slot VMID 0 GART + Bounded LRU Persistent IOVA Cache --
 
-IOReturn ensure_paging_stage_locked(BringupContext &ctx, uint64_t *outStageMc) {
-    if (!outStageMc || !ctx.dev || !ctx.gmc.inited) return kIOReturnNotReady;
-    if (!gIoAccelStagePages) {
-        gIoAccelStagePages = static_cast<uint64_t *>(
-            IOMalloc(static_cast<size_t>(kStageMaxPages) * sizeof(uint64_t)));
-        if (!gIoAccelStagePages) return kIOReturnNoMemory;
+volatile uint32_t gGartArenaReady { 0u };
+
+void sync_iova_telemetry_locked(bool holdCacheLock, bool holdSlotLock) {
+    uint64_t hits = 0ull, misses = 0ull, evictions = 0ull, cachedBytes = 0ull;
+    uint32_t cachedEntries = 0u, slotsTotal = 0u, slotsInUse = 0u;
+    if (holdCacheLock) {
+        hits          = gIovaCache.hits;
+        misses        = gIovaCache.misses;
+        evictions     = gIovaCache.evictions;
+        cachedBytes   = gIovaCache.usedBytes;
+        cachedEntries = gIovaCache.entryCount;
+    } else if (gIovaCacheLock) {
+        ScopedLock cl(gIovaCacheLock);
+        hits          = gIovaCache.hits;
+        misses        = gIovaCache.misses;
+        evictions     = gIovaCache.evictions;
+        cachedBytes   = gIovaCache.usedBytes;
+        cachedEntries = gIovaCache.entryCount;
     }
-    if (!gIoAccelStageOps) {
-        gIoAccelStageOps = static_cast<SDMALinearCopyOp *>(
-            IOMalloc(static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp)));
-        if (!gIoAccelStageOps) return kIOReturnNoMemory;
+    if (holdSlotLock) {
+        slotsTotal = gGartSlots.slotCount;
+        slotsInUse = gGartSlots.in_use_count();
+    } else if (gGartSlotLock) {
+        ScopedLock sl(gGartSlotLock);
+        slotsTotal = gGartSlots.slotCount;
+        slotsInUse = gGartSlots.in_use_count();
     }
-    if (gIoAccelStageGartMc == 0ull) {
-        ScopedLock vl(gVmidLock);
-        if (gIoAccelStageGartMc == 0ull) {
-            const uint64_t stageBytes = static_cast<uint64_t>(kStageMaxPages) * kPage;
-            if (ctx.gmc.gart_bump_offset < kPage) ctx.gmc.gart_bump_offset = kPage;
-            if (ctx.gmc.gart_bump_offset + stageBytes > ctx.gmc.gart_size) {
-                return kIOReturnNoSpace;
+    dma_telemetry_update_cache_stats(hits, misses, evictions, cachedBytes,
+                                     cachedEntries, slotsTotal, slotsInUse);
+}
+
+void release_cached_iova_record(CachedIovaRecord *rec, bool quarantine) {
+    if (!rec) return;
+    rec->dma.release(quarantine);
+    if (rec->md) {
+        if (!quarantine) {
+            if (rec->mdPrepared) {
+                rec->md->complete(kIODirectionInOut);
             }
-            gIoAccelStageGartMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
-            ctx.gmc.gart_bump_offset += stageBytes;
+            rec->md->release();
+        }
+        rec->md = nullptr;
+    }
+    IOFree(rec, sizeof(CachedIovaRecord));
+}
+
+void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine) {
+    if (boKey == 0ull) return;
+    if (gGartSlotLock) {
+        ScopedLock sl(gGartSlotLock);
+        gGartSlots.invalidate_key(boKey);
+    }
+    if (!gIovaCacheLock) return;
+    void *evicted[16] {};
+    uint32_t nEv = 0u;
+    {
+        ScopedLock cl(gIovaCacheLock);
+        if (gIovaCacheInited) {
+            nEv = gIovaCache.invalidate_bo(boKey, evicted, 16u);
         }
     }
-    *outStageMc = gIoAccelStageGartMc;
+    for (uint32_t i = 0u; i < nEv; ++i) {
+        release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+    }
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn ensure_gart_paging_arena(BringupContext &ctx) {
+    if (__atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnSuccess;
+    }
+    if (!ctx.dev || !ctx.gmc.inited || !gGartSlotLock || !gVmidLock) {
+        return kIOReturnNotReady;
+    }
+    ScopedLock vl(gVmidLock);
+    if (__atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnSuccess;
+    }
+    if (ctx.gmc.gart_bump_offset < kPage) {
+        ctx.gmc.gart_bump_offset = kPage;
+    }
+    constexpr uint64_t kHeadroomBytes = 64ull << 20; // preserve >= 64 MiB for static rings/fences/UMQ/S3
+    const uint64_t remain = (ctx.gmc.gart_size > ctx.gmc.gart_bump_offset)
+                                ? (ctx.gmc.gart_size - ctx.gmc.gart_bump_offset)
+                                : 0ull;
+    const uint64_t usable = (remain > kHeadroomBytes) ? (remain - kHeadroomBytes) : remain;
+    uint32_t numSlots = static_cast<uint32_t>(usable / garnet_dma::kGartPagingSlotBytes);
+    if (numSlots == 0u) return kIOReturnNoSpace;
+    if (numSlots > garnet_dma::kGartPagingMaxSlots) {
+        numSlots = garnet_dma::kGartPagingMaxSlots;
+    }
+    const uint64_t arenaBytes = static_cast<uint64_t>(numSlots) * garnet_dma::kGartPagingSlotBytes;
+    const uint64_t baseMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
+    ctx.gmc.gart_bump_offset += arenaBytes;
+
+    {
+        ScopedLock sl(gGartSlotLock);
+        if (!gGartSlots.init(baseMc, numSlots, garnet_dma::kGartPagingSlotBytes)) {
+            return kIOReturnInternalError;
+        }
+    }
+    __atomic_store_n(&gGartArenaReady, 1u, __ATOMIC_RELEASE);
+    IORES_LOG("VMID 0 multi-slot GART paging arena ready: %u x %llu MiB = %llu MiB @ mc %#llx",
+              numSlots,
+              static_cast<unsigned long long>(garnet_dma::kGartPagingSlotBytes >> 20),
+              static_cast<unsigned long long>(arenaBytes >> 20),
+              static_cast<unsigned long long>(baseMc));
+    sync_iova_telemetry_locked(false, false);
     return kIOReturnSuccess;
 }
 
-void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages);
+SDMALinearCopyOp *ensure_slot_batch_ops(uint32_t slotIdx) {
+    if (slotIdx >= garnet_dma::kGartPagingMaxSlots) return nullptr;
+    SDMALinearCopyOp *ops = __atomic_load_n(&gSlotBatchOps[slotIdx], __ATOMIC_ACQUIRE);
+    if (ops != nullptr) return ops;
+    auto *fresh = static_cast<SDMALinearCopyOp *>(
+        IOMalloc(static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp)));
+    if (!fresh) return nullptr;
+    SDMALinearCopyOp *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gSlotBatchOps[slotIdx], &expected, fresh, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOFree(fresh, static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp));
+        return expected;
+    }
+    return fresh;
+}
 
-IOReturn map_md_slice_to_gart(BringupContext &ctx, IOMemoryDescriptor *md,
-                              uint64_t mdByteOff, uint64_t byteLen,
-                              uint64_t stageMc, uint64_t *pageScratch,
-                              uint32_t *outMappedPages, uint32_t *outFirstPageOff) {
-    if (!md || !pageScratch || !outMappedPages || !outFirstPageOff || byteLen == 0ull) {
+struct PagingIovaLease {
+    CachedIovaRecord *rec       { nullptr };
+    uint32_t          cacheIdx  { garnet_dma::kLruIovaMaxEntries };
+    bool              transient { false };
+};
+
+IOReturn acquire_paging_iova(uint64_t boKey, IOMemoryDescriptor *md, uint64_t mdLen,
+                             PagingIovaLease *outLease) {
+    if (!outLease || !md || mdLen == 0ull || !gIovaCacheLock) return kIOReturnBadArgument;
+    *outLease = PagingIovaLease {};
+    const uint64_t mdKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(md));
+
+    // 1. Fast-path bounded LRU cache lookup (zero IOMMU map/unmap on hot surfaces).
+    if (boKey != 0ull) {
+        ScopedLock cl(gIovaCacheLock);
+        if (!gIovaCacheInited) {
+            gIovaCache.init(garnet_dma::kLruIovaDefaultMaxBytes);
+            gIovaCacheInited = true;
+        }
+        void *payload = nullptr;
+        const uint32_t hitIdx = gIovaCache.lookup_and_pin(boKey, mdKey, mdLen, &payload);
+        if (hitIdx < garnet_dma::kLruIovaMaxEntries && payload != nullptr) {
+            outLease->rec       = static_cast<CachedIovaRecord *>(payload);
+            outLease->cacheIdx  = hitIdx;
+            outLease->transient = false;
+            return kIOReturnSuccess;
+        }
+    }
+
+    // 2. Cache miss: prepare persistent IODMACommand::kMapped strictly OUTSIDE all locks.
+    auto *rec = static_cast<CachedIovaRecord *>(IOMalloc(sizeof(CachedIovaRecord)));
+    if (!rec) return kIOReturnNoMemory;
+    bzero(rec, sizeof(CachedIovaRecord));
+    md->retain();
+    rec->md    = md;
+    rec->boKey = boKey;
+    rec->mdKey = mdKey;
+    rec->mdLen = mdLen;
+
+    const IOReturn prepRc = md->prepare(kIODirectionInOut);
+    if (prepRc != kIOReturnSuccess) {
+        release_cached_iova_record(rec, false);
+        return prepRc;
+    }
+    rec->mdPrepared = true;
+
+    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
+    const kern_return_t mkr = rec->dma.mapScatterGather(
+        md, 0ull, mdLen, garnet_dma::kGpuDmaAddressBits,
+        /*checkPciBars=*/false, nullptr, 0u, dramTop);
+    if (mkr != kIOReturnSuccess || !rec->dma.valid()) {
+        release_cached_iova_record(rec, false);
+        return (mkr != kIOReturnSuccess) ? mkr : kIOReturnNotReadable;
+    }
+
+    // 3. Insert into bounded LRU cache if boKey is cacheable and within global byte cap.
+    void *evicted[32] {};
+    uint32_t nEvicted = 0u;
+    uint32_t insertedIdx = garnet_dma::kLruIovaMaxEntries;
+    if (boKey != 0ull && mdLen <= garnet_dma::kLruIovaDefaultMaxBytes) {
+        ScopedLock cl(gIovaCacheLock);
+        if (!gIovaCacheInited) {
+            gIovaCache.init(garnet_dma::kLruIovaDefaultMaxBytes);
+            gIovaCacheInited = true;
+        }
+        insertedIdx = gIovaCache.insert_and_pin(boKey, mdKey, mdLen, rec,
+                                                evicted, 32u, &nEvicted);
+    }
+
+    // Evict LRU victims strictly OUTSIDE locks (invalidate warm GART slot first!).
+    for (uint32_t i = 0u; i < nEvicted; ++i) {
+        auto *victim = static_cast<CachedIovaRecord *>(evicted[i]);
+        if (victim && gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.invalidate_key(victim->boKey);
+        }
+        release_cached_iova_record(victim, n1c_hung());
+    }
+
+    outLease->rec       = rec;
+    outLease->cacheIdx  = insertedIdx;
+    outLease->transient = (insertedIdx >= garnet_dma::kLruIovaMaxEntries);
+    sync_iova_telemetry_locked(false, false);
+    return kIOReturnSuccess;
+}
+
+void release_paging_iova(PagingIovaLease &lease, bool quarantine) {
+    if (!lease.rec) return;
+    if (lease.transient) {
+        release_cached_iova_record(lease.rec, quarantine);
+        lease = PagingIovaLease {};
+        return;
+    }
+    void *evictedPayload = nullptr;
+    if (gIovaCacheLock && lease.cacheIdx < garnet_dma::kLruIovaMaxEntries) {
+        ScopedLock cl(gIovaCacheLock);
+        (void)gIovaCache.unpin(lease.cacheIdx, &evictedPayload);
+    }
+    if (evictedPayload != nullptr) {
+        auto *victim = static_cast<CachedIovaRecord *>(evictedPayload);
+        if (gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.invalidate_key(victim->boKey);
+        }
+        release_cached_iova_record(victim, quarantine || n1c_hung());
+    }
+    lease = PagingIovaLease {};
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn acquire_gart_slot_bounded(uint64_t boKey, uint64_t mdKey, uint64_t sliceOff,
+                                   uint32_t nPages, bool allowWarmReuse,
+                                   garnet_dma::GartSlotAcquire *outAcq) {
+    if (!outAcq || !gGartSlotLock) return kIOReturnNotReady;
+    for (uint32_t attempt = 0u; attempt < 200u; ++attempt) {
+        {
+            ScopedLock sl(gGartSlotLock);
+            *outAcq = gGartSlots.acquire(boKey, mdKey, sliceOff, nPages, allowWarmReuse);
+            if (outAcq->ok) return kIOReturnSuccess;
+        }
+        IOSleep(1);
+        if (n1c_hung()) return kIOReturnAborted;
+    }
+    return kIOReturnBusy;
+}
+
+IOReturn program_gart_slot_from_iova(BringupContext &ctx,
+                                     const garnet_dma::GartSlotAcquire &acq,
+                                     const GarnetDmaMapping &dma,
+                                     uint64_t mdByteOff, uint64_t byteLen,
+                                     uint32_t *outFirstPageOff) {
+    if (!outFirstPageOff || !dma.valid() || !dma.pages || byteLen == 0ull) {
         return kIOReturnBadArgument;
     }
     const uint64_t alignedOff = mdByteOff & ~static_cast<uint64_t>(kPage - 1ull);
     const uint32_t pageOff    = static_cast<uint32_t>(mdByteOff - alignedOff);
     const uint64_t spanBytes  = align_up_page(static_cast<uint64_t>(pageOff) + byteLen);
+    const uint32_t firstPage  = static_cast<uint32_t>(alignedOff >> kPageShift);
     const uint32_t nPages     = static_cast<uint32_t>(spanBytes >> kPageShift);
-    if (nPages == 0u || nPages > kStageMaxPages) return kIOReturnBadArgument;
-
-    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
-    uint32_t pIdx = 0u;
-    uint64_t curOff = alignedOff;
-    while (pIdx < nPages) {
-        IOByteCount segLen = 0;
-        const addr64_t pa = md->getPhysicalSegment(
-            static_cast<IOByteCount>(curOff), &segLen, kIOMemoryMapperNone);
-        if (pa == 0 || segLen == 0) return kIOReturnNotReadable;
-        const uint64_t basePa = static_cast<uint64_t>(pa) & ~static_cast<uint64_t>(kPage - 1ull);
-        const uint64_t subOff = static_cast<uint64_t>(pa) - basePa;
-        uint64_t avail = static_cast<uint64_t>(segLen) + subOff;
-        uint64_t stepPa = basePa;
-        while (avail >= kPage && pIdx < nPages) {
-            if ((dramTop != 0ull && rdna4_rt_refuse(stepPa, dramTop) != RDNA4_RT_ACCEPT) ||
-                !sysmem_ramtop_range_allowed(stepPa, kPage)) {
-                return kIOReturnNotPermitted;
-            }
-            pageScratch[pIdx++] = stepPa;
-            stepPa += kPage;
-            curOff += kPage;
-            avail -= kPage;
-        }
-        if (avail > 0ull && avail < kPage && pIdx < nPages) {
-            // Tail sub-page fragment at the end of descriptor.
-            if ((dramTop != 0ull && rdna4_rt_refuse(stepPa, dramTop) != RDNA4_RT_ACCEPT) ||
-                !sysmem_ramtop_range_allowed(stepPa, kPage)) {
-                return kIOReturnNotPermitted;
-            }
-            pageScratch[pIdx++] = stepPa;
-            curOff += kPage;
-        }
+    if (nPages == 0u || nPages > kStageMaxPages ||
+        firstPage > dma.pageCount || nPages > dma.pageCount - firstPage) {
+        return kIOReturnBadArgument;
     }
 
-    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
+    if (acq.warmHit) {
+        dma_telemetry_note_tlb_flush_skipped();
+        *outFirstPageOff = pageOff;
+        return kIOReturnSuccess;
+    }
+
+    const uint64_t firstPte = (acq.slotMc - ctx.gmc.gart_start) >> kPageShift;
     const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
     if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
         return kIOReturnNoSpace;
     }
     for (uint32_t i = 0u; i < nPages; ++i) {
-        const uint64_t pte = (pageScratch[i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+        const uint64_t pte = (dma.pages[firstPage + i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
     }
 
-    IOReturn fl = kIOReturnSuccess;
-    {
+    if (acq.needTlbFlush) {
         ScopedGfxOffGuard gfxGuard(*ctx.dev);
-        if (!gfxGuard.ok()) {
-            fl = gfxGuard.status();
-        } else {
-            ScopedLock tlb(gTlbLock);
-            storeFence();
-            (void)gmc_hdp_flush(*ctx.dev);
-            fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+        if (!gfxGuard.ok()) return gfxGuard.status();
+        ScopedLock tlb(gTlbLock);
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+        if (fl != kIOReturnSuccess) return fl;
+        if (gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.note_tlb_flushed(acq.slotIndex);
         }
-    }
-    if (fl != kIOReturnSuccess) {
-        unmap_gart_slice(ctx, stageMc, nPages);
-        return fl;
+    } else {
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        dma_telemetry_note_tlb_flush_skipped();
     }
 
-    *outMappedPages = nPages;
     *outFirstPageOff = pageOff;
     return kIOReturnSuccess;
-}
-
-void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages) {
-    if (!ctx.dev || stageMc == 0ull || ctx.gmc.dummy_page_bus == 0ull ||
-        nPages == 0u || nPages > kStageMaxPages) {
-        return;
-    }
-    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
-    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
-    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) return;
-    const uint64_t dummyPte = (ctx.gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
-    for (uint32_t i = 0u; i < nPages; ++i) {
-        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
-    }
-    ScopedGfxOffGuard gfxGuard(*ctx.dev);
-    if (!gfxGuard.ok()) return;
-    ScopedLock tlb(gTlbLock);
-    storeFence();
-    (void)gmc_hdp_flush(*ctx.dev);
-    (void)gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
 }
 
 IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
                                 uint64_t vramMc, uint64_t boSize,
                                 const TransferPlan &plan, bool vramToSys) {
+    const uint64_t t0 = n1c_now_ns();
     if (!ctx.dev || !md || !ctx.dev->bar0 || ctx.gmc.vram_start == 0ull ||
         vramMc < ctx.gmc.vram_start) {
         return kIOReturnNotReady;
@@ -1570,20 +1779,22 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         (void)gmc_hdp_flush(*ctx.dev);
     }
     IOFree(bounce, kBar0BounceBytes);
+    const uint64_t t1 = n1c_now_ns();
+    if (t1 >= t0) dma_telemetry_note_cpu_copy_ns(t1 - t0);
     return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
-                              uint64_t vramMc, uint64_t boSize,
-                              const TransferPlan &plan, bool vramToSys) {
-    if (!gIoAccelStageLock) return kIOReturnNotReady;
-    ScopedLock stageLk(gIoAccelStageLock);
-
-    uint64_t stageMc = 0ull;
-    IOReturn kr = ensure_paging_stage_locked(ctx, &stageMc);
+IOReturn sdma_paged_transfer(BringupContext &ctx, const PagingIovaLease &lease,
+                             uint64_t vramMc, uint64_t boSize,
+                             const TransferPlan &plan, bool vramToSys) {
+    (void)boSize;
+    if (!lease.rec || !lease.rec->dma.valid()) return kIOReturnBadArgument;
+    IOReturn kr = ensure_gart_paging_arena(ctx);
     if (kr != kIOReturnSuccess) return kr;
 
+    const bool allowWarm = !lease.transient && (lease.rec->boKey != 0ull);
     const uint64_t maxChunkBytes = static_cast<uint64_t>(kStageMaxPages - 1u) * kPage;
+
     if (plan.bulkLinear) {
         uint64_t off = 0ull;
         while (off < plan.totalBytes) {
@@ -1591,24 +1802,42 @@ IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
             if (chunk > maxChunkBytes) chunk = maxChunkBytes;
             if (chunk > kSDMACopyLinearMaxBytes) chunk = kSDMACopyLinearMaxBytes;
 
-            uint32_t nPages = 0u, pgOff = 0u;
-            kr = map_md_slice_to_gart(ctx, md, off, chunk, stageMc,
-                                      gIoAccelStagePages, &nPages, &pgOff);
+            const uint64_t alignedOff = off & ~static_cast<uint64_t>(kPage - 1ull);
+            const uint32_t pageOff    = static_cast<uint32_t>(off - alignedOff);
+            const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + chunk) >> kPageShift);
+
+            garnet_dma::GartSlotAcquire acq {};
+            kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                           nPages, allowWarm, &acq);
             if (kr != kIOReturnSuccess) return kr;
 
-            const uint64_t sysMc = stageMc + pgOff;
+            uint32_t pgOff = 0u;
+            kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, off, chunk, &pgOff);
+            if (kr != kIOReturnSuccess) {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.release(acq.slotIndex, false);
+                return kr;
+            }
+
+            const uint64_t sysMc = acq.slotMc + pgOff;
             const uint64_t src = vramToSys ? (vramMc + off) : sysMc;
             const uint64_t dst = vramToSys ? sysMc : (vramMc + off);
+            const uint64_t t0 = n1c_now_ns();
             kr = n1c_sdma_copy_locked(ctx, src, dst, static_cast<uint32_t>(chunk), 2000000ull);
-            unmap_gart_slice(ctx, stageMc, nPages);
+            const uint64_t t1 = n1c_now_ns();
+            if (kr == kIOReturnSuccess && t1 >= t0) {
+                dma_telemetry_note_sdma_copy_ns(t1 - t0);
+            }
+            {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+            }
             if (kr != kIOReturnSuccess) return kr;
             off += chunk;
         }
         return kIOReturnSuccess;
     }
 
-    // Stride-mismatch row-batched copy: map up to maxChunkBytes of consecutive sysmem rows
-    // per GART window setup and issue batched SDMA linear copies per chunk.
     const uint32_t rowsPerBatch = (plan.surfBpr > 0u && maxChunkBytes >= plan.surfBpr)
                                       ? static_cast<uint32_t>(maxChunkBytes / plan.surfBpr)
                                       : 1u;
@@ -1618,12 +1847,31 @@ IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         if (batch > rowsPerBatch) batch = rowsPerBatch;
         const uint64_t sysBase = static_cast<uint64_t>(row) * plan.surfBpr;
         const uint64_t sysSpan = static_cast<uint64_t>(batch) * plan.surfBpr;
+        const uint64_t alignedOff = sysBase & ~static_cast<uint64_t>(kPage - 1ull);
+        const uint32_t pageOff    = static_cast<uint32_t>(sysBase - alignedOff);
+        const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + sysSpan) >> kPageShift);
 
-        uint32_t nPages = 0u, pgOff = 0u;
-        kr = map_md_slice_to_gart(ctx, md, sysBase, sysSpan, stageMc,
-                                  gIoAccelStagePages, &nPages, &pgOff);
+        garnet_dma::GartSlotAcquire acq {};
+        kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                       nPages, allowWarm, &acq);
         if (kr != kIOReturnSuccess) return kr;
 
+        SDMALinearCopyOp *slotOps = ensure_slot_batch_ops(acq.slotIndex);
+        if (!slotOps) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            return kIOReturnNoMemory;
+        }
+
+        uint32_t pgOff = 0u;
+        kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, sysBase, sysSpan, &pgOff);
+        if (kr != kIOReturnSuccess) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            return kr;
+        }
+
+        const uint64_t t0 = n1c_now_ns();
         uint32_t r = 0u;
         while (r < batch) {
             uint32_t chunk = batch - r;
@@ -1631,21 +1879,26 @@ IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
             for (uint32_t i = 0u; i < chunk; ++i) {
                 const uint32_t rowOff = r + i;
                 const uint64_t vRow = vramMc + static_cast<uint64_t>(row + rowOff) * plan.vramPitch;
-                const uint64_t sRow = stageMc + pgOff + static_cast<uint64_t>(rowOff) * plan.surfBpr;
-                gIoAccelStageOps[i] = SDMALinearCopyOp{
+                const uint64_t sRow = acq.slotMc + pgOff + static_cast<uint64_t>(rowOff) * plan.surfBpr;
+                slotOps[i] = SDMALinearCopyOp{
                     vramToSys ? vRow : sRow,
                     vramToSys ? sRow : vRow,
                     plan.rowBytes,
                 };
             }
-            kr = n1c_sdma_copy_batch_locked(ctx, gIoAccelStageOps, chunk, 2000000ull);
-            if (kr != kIOReturnSuccess) {
-                unmap_gart_slice(ctx, stageMc, nPages);
-                return kr;
-            }
+            kr = n1c_sdma_copy_batch_locked(ctx, slotOps, chunk, 2000000ull);
+            if (kr != kIOReturnSuccess) break;
             r += chunk;
         }
-        unmap_gart_slice(ctx, stageMc, nPages);
+        const uint64_t t1 = n1c_now_ns();
+        if (kr == kIOReturnSuccess && t1 >= t0) {
+            dma_telemetry_note_sdma_copy_ns(t1 - t0);
+        }
+        {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+        }
+        if (kr != kIOReturnSuccess) return kr;
         row += batch;
     }
     return kIOReturnSuccess;
@@ -1740,9 +1993,9 @@ bool tiled_scanout_enabled() {
     return tiled_scanout_boot_enabled(present, arg);
 }
 
-IOReturn sdma_staged_tiled_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
-                                    const PagingSnap &sn, bool vramToSys) {
-    if (!gIoAccelStageLock || !md) return kIOReturnNotReady;
+IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &lease,
+                                   const PagingSnap &sn, bool vramToSys) {
+    if (!lease.rec || !lease.rec->dma.valid() || !sn.md) return kIOReturnNotReady;
     if (sn.swizzle_mode != kSwizzle64k2d || (sn.bpe != 4u && sn.bpe != 8u)) {
         return kIOReturnBadArgument;
     }
@@ -1756,17 +2009,16 @@ IOReturn sdma_staged_tiled_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
     if (linearPitchPx < sn.width || linearPitchPx > 65536u) {
         return kIOReturnBadArgument;
     }
-    const uint64_t mdLen = static_cast<uint64_t>(md->getLength());
+    const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
     const uint64_t totalSysBytes = static_cast<uint64_t>(sn.surf_bpr) * static_cast<uint64_t>(sn.height);
     if (mdLen < totalSysBytes) {
         return kIOReturnBadArgument;
     }
 
-    ScopedLock stageLk(gIoAccelStageLock);
-    uint64_t stageMc = 0ull;
-    IOReturn kr = ensure_paging_stage_locked(ctx, &stageMc);
+    IOReturn kr = ensure_gart_paging_arena(ctx);
     if (kr != kIOReturnSuccess) return kr;
 
+    const bool allowWarm = !lease.transient && (lease.rec->boKey != 0ull);
     const uint64_t maxChunkBytes = static_cast<uint64_t>(kStageMaxPages - 1u) * kPage;
     if (maxChunkBytes < sn.surf_bpr) return kIOReturnNoMemory;
     const uint32_t rowsPerBatch = static_cast<uint32_t>(maxChunkBytes / sn.surf_bpr);
@@ -1778,15 +2030,26 @@ IOReturn sdma_staged_tiled_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         if (batch > rowsPerBatch) batch = rowsPerBatch;
         const uint64_t sysBase = static_cast<uint64_t>(row) * sn.surf_bpr;
         const uint64_t sysSpan = static_cast<uint64_t>(batch) * sn.surf_bpr;
+        const uint64_t alignedOff = sysBase & ~static_cast<uint64_t>(kPage - 1ull);
+        const uint32_t pageOff    = static_cast<uint32_t>(sysBase - alignedOff);
+        const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + sysSpan) >> kPageShift);
 
-        uint32_t nPages = 0u, pgOff = 0u;
-        kr = map_md_slice_to_gart(ctx, md, sysBase, sysSpan, stageMc,
-                                  gIoAccelStagePages, &nPages, &pgOff);
+        garnet_dma::GartSlotAcquire acq {};
+        kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                       nPages, allowWarm, &acq);
         if (kr != kIOReturnSuccess) return kr;
+
+        uint32_t pgOff = 0u;
+        kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, sysBase, sysSpan, &pgOff);
+        if (kr != kIOReturnSuccess) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            return kr;
+        }
 
         SDMATiledSubWindowOp op {};
         op.tiled_mc              = sn.gpu_mc;
-        op.linear_mc             = stageMc + pgOff;
+        op.linear_mc             = acq.slotMc + pgOff;
         op.tiled_x               = 0u;
         op.tiled_y               = row;
         op.tiled_width           = sn.width;
@@ -1802,8 +2065,16 @@ IOReturn sdma_staged_tiled_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         op.detile                = vramToSys;
         op.dcc                   = false;
 
+        const uint64_t t0 = n1c_now_ns();
         kr = n1c_sdma_copy_tiled_locked(ctx, op, 2000000ull);
-        unmap_gart_slice(ctx, stageMc, nPages);
+        const uint64_t t1 = n1c_now_ns();
+        if (kr == kIOReturnSuccess && t1 >= t0) {
+            dma_telemetry_note_sdma_copy_ns(t1 - t0);
+        }
+        {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+        }
         if (kr != kIOReturnSuccess) return kr;
         row += batch;
     }
@@ -1815,6 +2086,8 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (!gCtx || !gCtx->dev || !sn.bo || !sn.md || sn.size == 0ull) {
         return kIOReturnNotReady;
     }
+    ensure_locks();
+
     const bool sdmaReady = gCtx->sdma.instance[0].inited &&
                            gCtx->sdma.instance[0].enabled &&
                            !gCtx->sdma.instance[0].dma_unconfirmed;
@@ -1826,34 +2099,58 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (act == PagingAction::kSkipNoOp) return kIOReturnSuccess;
     if (act == PagingAction::kFailClosed) return kIOReturnAborted;
 
+    const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sn.bo));
+    const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
+
     if (sn.swizzle_mode == kSwizzle64k2d) {
         // 2D-tiled surfaces require SDMA7 COPY_TILED_SUB_WINDOW hardware detile/tile;
         // never fall back to raw linear BAR0 memcpy.
         if (act != PagingAction::kSdmaTransfer) {
+            if (vramToSys) dma_telemetry_note_readback(false, false);
             return kIOReturnNotReady;
         }
-        const IOReturn xferRc = with_paging_descriptor(*sn.md, vramToSys, kIODirectionOut, kIODirectionIn, [&]() -> IOReturn {
-            return sdma_staged_tiled_transfer(*gCtx, sn.md, sn, vramToSys);
-        });
+        PagingIovaLease lease {};
+        IOReturn xferRc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
+        if (xferRc == kIOReturnSuccess) {
+            xferRc = sdma_paged_tiled_transfer(*gCtx, lease, sn, vramToSys);
+            release_paging_iova(lease, n1c_hung());
+        }
+        if (vramToSys) dma_telemetry_note_readback(xferRc == kIOReturnSuccess, false);
         if (xferRc == kIOReturnSuccess && outDidTransfer) {
             *outDidTransfer = true;
         }
         return xferRc;
     }
 
-    const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
     const TransferPlan plan = plan_paging_transfer(
         sn.vram_pitch, sn.surf_bpr, sn.height, sn.size, mdLen, sn.plane_count);
     if (!plan.ok) return kIOReturnBadArgument;
 
-    // Wire IOMemoryDescriptor strictly OUTSIDE gResRegLock and Ranks 0..4.
-    const IOReturn xferRc = with_paging_descriptor(*sn.md, vramToSys, kIODirectionOut, kIODirectionIn, [&]() -> IOReturn {
-        if (act == PagingAction::kSdmaTransfer) {
-            const IOReturn rc = sdma_staged_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
-            if (rc == kIOReturnSuccess || !sn.vis) return rc;
+    // Fast path: persistent bounded-LRU IOVA + concurrent multi-slot VMID 0 GART + SDMA0
+    // (zero staging bounce buffer, zero CPU copy, strictly outside Ranks 0..4).
+    if (act == PagingAction::kSdmaTransfer) {
+        PagingIovaLease lease {};
+        IOReturn rc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
+        if (rc == kIOReturnSuccess) {
+            rc = sdma_paged_transfer(*gCtx, lease, sn.gpu_mc, sn.size, plan, vramToSys);
+            release_paging_iova(lease, n1c_hung());
         }
+        if (rc == kIOReturnSuccess) {
+            if (vramToSys) dma_telemetry_note_readback(true, false);
+            if (outDidTransfer) *outDidTransfer = true;
+            return kIOReturnSuccess;
+        }
+        if (!sn.vis) {
+            if (vramToSys) dma_telemetry_note_readback(false, false);
+            return rc;
+        }
+    }
+
+    // Emergency BAR0 fallback guardrail (CPU bounce, preserved permanently).
+    const IOReturn xferRc = with_paging_descriptor(*sn.md, vramToSys, kIODirectionOut, kIODirectionIn, [&]() -> IOReturn {
         return bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
     });
+    if (vramToSys) dma_telemetry_note_readback(xferRc == kIOReturnSuccess, true);
     if (xferRc == kIOReturnSuccess && outDidTransfer) {
         *outDidTransfer = true;
     }
@@ -3144,11 +3441,197 @@ void shutdown() {
         flushDrops();
     }
     flush_recycle_pool_all();
+    s3_evict_iova_cache();
+    for (uint32_t i = 0u; i < garnet_dma::kGartPagingMaxSlots; ++i) {
+        SDMALinearCopyOp *ops = __atomic_exchange_n(&gSlotBatchOps[i], static_cast<SDMALinearCopyOp *>(nullptr), __ATOMIC_ACQ_REL);
+        if (ops) {
+            IOFree(ops, static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp));
+        }
+    }
     if (gVramPoolLock) {
         ScopedLock vp(gVramPoolLock);
         drain_zero_quarantine_locked();
         gZeroQuarantine.discard_on_hang();
     }
+}
+
+void s3_evict_iova_cache() {
+    (void)dma_mapper_bump_s3_epoch();
+
+    void **evicted = static_cast<void **>(
+        IOMalloc(static_cast<size_t>(garnet_dma::kLruIovaMaxEntries) * sizeof(void *)));
+    uint32_t nEvicted = 0u;
+    if (gIovaCacheLock) {
+        ScopedLock cl(gIovaCacheLock);
+        if (gIovaCacheInited) {
+            nEvicted = gIovaCache.evict_all_for_s3(
+                evicted, evicted ? garnet_dma::kLruIovaMaxEntries : 0u);
+        }
+    }
+
+    uint64_t arenaBaseMc = 0ull;
+    uint32_t arenaSlots = 0u;
+    if (gGartSlotLock) {
+        ScopedLock sl(gGartSlotLock);
+        arenaBaseMc = gGartSlots.arenaBaseMc;
+        arenaSlots  = gGartSlots.slotCount;
+        gGartSlots.reset_for_s3();
+    }
+
+    // Rewrite dummy PTEs across the multi-slot GART paging arena and flush VMID 0
+    // BEFORE releasing the evicted AppleVTD IOVA mappings so zero stale PTEs survive.
+    if (arenaBaseMc != 0ull && arenaSlots > 0u && gCtx && gCtx->dev &&
+        gCtx->gmc.inited && gCtx->gmc.dummy_page_bus != 0ull && !n1c_hung()) {
+        const uint64_t totalPages =
+            static_cast<uint64_t>(arenaSlots) * static_cast<uint64_t>(garnet_dma::kGartPagingSlotPages);
+        const uint64_t firstPte = (arenaBaseMc - gCtx->gmc.gart_start) >> kPageShift;
+        const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
+        if (bar0_range_ok(*gCtx->dev, pteByteOff, totalPages * 8ull)) {
+            const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+            for (uint64_t i = 0ull; i < totalPages; ++i) {
+                WBAR0_64_WC(*gCtx->dev, pteByteOff + i * 8ull, dummyPte);
+            }
+            ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+            if (gfxGuard.ok()) {
+                ScopedLock tlb(gTlbLock);
+                storeFence();
+                (void)gmc_hdp_flush(*gCtx->dev);
+                (void)gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, 0u, 0u);
+            }
+        }
+    }
+
+    const bool quarantine = n1c_hung();
+    if (evicted) {
+        for (uint32_t i = 0u; i < nEvicted; ++i) {
+            release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+        }
+        IOFree(evicted, static_cast<size_t>(garnet_dma::kLruIovaMaxEntries) * sizeof(void *));
+    }
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
+                       uint64_t out[8]) {
+    if (!out) return kIOReturnBadArgument;
+    for (uint32_t i = 0u; i < 8u; ++i) out[i] = 0ull;
+    if (!ctx.dev || !ctx.gmc.inited || !ctx.sdma.instance[0].enabled || n1c_hung()) {
+        return kIOReturnNotReady;
+    }
+    if (iters == 0u) iters = 12288u;
+    if (iters > 65536u) iters = 65536u;
+    if (sizeBytes == 0u) sizeBytes = 4096u;
+    sizeBytes = static_cast<uint32_t>(align_up_page(sizeBytes));
+    if (sizeBytes > (4u << 20)) sizeBytes = (4u << 20);
+
+    ensure_locks();
+    IOReturn kr = ensure_gart_paging_arena(ctx);
+    if (kr != kIOReturnSuccess) return kr;
+
+    VRAMAllocation vram {};
+    if (!n1c_vram_alloc_excl(ctx, sizeBytes, kPage, &vram)) {
+        return kIOReturnNoMemory;
+    }
+
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
+        static_cast<vm_size_t>(sizeBytes), PAGE_SIZE);
+    if (!md) {
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+    if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+
+    // Seed VRAM pattern via BAR0 so we verify real DMA readback integrity.
+    constexpr uint32_t kBenchMagic = 0x5A17D04Eu;
+    const uint64_t vramOff = vram.gpu_va - ctx.gmc.vram_start;
+    if (bar0_range_ok(*ctx.dev, vramOff, sizeBytes)) {
+        uint32_t words = sizeBytes / 4u;
+        for (uint32_t w = 0u; w < words; ++w) {
+            *reinterpret_cast<volatile uint32_t *>(ctx.dev->bar0 + vramOff + static_cast<uint64_t>(w) * 4ull) =
+                kBenchMagic ^ w;
+        }
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+    }
+
+    void *cpu = md->getBytesNoCopy();
+    if (cpu) bzero(cpu, sizeBytes);
+
+    // Unique synthetic cache key distinct from any GarnetSharedVramBo pointer.
+    const uint64_t benchBoKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(md)) | 1ull;
+    TransferPlan plan {};
+    plan.ok         = true;
+    plan.bulkLinear = true;
+    plan.totalBytes = sizeBytes;
+    plan.rows       = 1u;
+    plan.rowBytes   = sizeBytes;
+    plan.vramPitch  = sizeBytes;
+    plan.surfBpr    = sizeBytes;
+
+    garnet_dma::DmaTelemetrySnapshot beforeSnap {};
+    dma_telemetry_snapshot(&beforeSnap);
+
+    garnet_dma::LatencyWindow benchWin {};
+    uint64_t okCount = 0ull;
+    uint64_t failCount = 0ull;
+    const uint64_t tStartAll = n1c_now_ns();
+
+    for (uint32_t i = 0u; i < iters; ++i) {
+        const uint64_t t0 = n1c_now_ns();
+        PagingIovaLease lease {};
+        IOReturn irc = acquire_paging_iova(benchBoKey, md, sizeBytes, &lease);
+        if (irc == kIOReturnSuccess) {
+            irc = sdma_paged_transfer(ctx, lease, vram.gpu_va, sizeBytes, plan, /*vramToSys=*/true);
+            release_paging_iova(lease, n1c_hung());
+        }
+        const uint64_t t1 = n1c_now_ns();
+        if (irc == kIOReturnSuccess && cpu != nullptr &&
+            (i == 0u || i + 1u == iters)) {
+            const auto *rb = static_cast<const uint32_t *>(cpu);
+            if (rb[0] != (kBenchMagic ^ 0u) || rb[(sizeBytes / 4u) - 1u] != (kBenchMagic ^ ((sizeBytes / 4u) - 1u))) {
+                irc = kIOReturnIOError;
+            }
+        }
+        dma_telemetry_note_readback(irc == kIOReturnSuccess, false);
+        if (irc == kIOReturnSuccess) {
+            ++okCount;
+            if (t1 >= t0) benchWin.record(t1 - t0);
+        } else {
+            ++failCount;
+            if (n1c_hung()) break;
+        }
+    }
+    const uint64_t tEndAll = n1c_now_ns();
+
+    // Evict synthetic benchmark entry from LRU cache and GART slot before freeing md/vram.
+    iova_cache_invalidate_bo(benchBoKey, n1c_hung());
+
+    garnet_dma::DmaTelemetrySnapshot afterSnap {};
+    dma_telemetry_snapshot(&afterSnap);
+
+    uint64_t p50Ns = 0ull, p95Ns = 0ull;
+    benchWin.quantiles(&p50Ns, &p95Ns);
+
+    out[0] = (tEndAll >= tStartAll) ? (tEndAll - tStartAll) : 0ull;
+    out[1] = p50Ns;
+    out[2] = p95Ns;
+    out[3] = okCount;
+    out[4] = failCount;
+    out[5] = (afterSnap.lruHits >= beforeSnap.lruHits) ? (afterSnap.lruHits - beforeSnap.lruHits) : 0ull;
+    out[6] = (afterSnap.tlbFlushCount >= beforeSnap.tlbFlushCount) ? (afterSnap.tlbFlushCount - beforeSnap.tlbFlushCount) : 0ull;
+    out[7] = (afterSnap.bounceFallbackCount >= beforeSnap.bounceFallbackCount) ? (afterSnap.bounceFallbackCount - beforeSnap.bounceFallbackCount) : 0ull;
+
+    if (!n1c_hung()) {
+        md->complete(kIODirectionInOut);
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+    }
+    return kIOReturnSuccess;
 }
 
 int handle_mm_hook(uint32_t op, void *obj) {

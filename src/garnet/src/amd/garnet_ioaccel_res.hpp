@@ -87,6 +87,17 @@ void release_scanout_bo(void *boToken, bool leak);
 // Called by n1c_s3_evict_vram() to register each unique live GarnetSharedVramBo once.
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx);
 
+// Called on S3 suspend (before VRAM eviction) and driver teardown to evict all
+// cached persistent IOVA mappings and reset multi-slot VMID 0 GART state so zero
+// stale IOVAs survive S3.
+void s3_evict_iova_cache();
+
+// Diagnostic A/B readback microbenchmark (GarnetDriverDiag action 118: dmabench).
+// Executes `iters` real VRAM->sysmem readbacks of `sizeBytes` through the
+// production multi-slot VMID 0 GART + bounded LRU persistent IOVA + SDMA0 path.
+IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
+                       uint64_t out[8]);
+
 // Same-task retired VRAM recycle pool lifecycle hooks (VRAM pressure, session close, shutdown).
 // flush_recycle_pool_pressure_locked() MUST be called with gVramPoolLock held.
 void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitKcq);
