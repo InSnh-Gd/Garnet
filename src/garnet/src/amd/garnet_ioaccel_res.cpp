@@ -1322,10 +1322,12 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 
-    // Evict any cached persistent IOVA mapping & warm GART slot for this BO
-    // strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
-    iova_cache_invalidate_bo(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo)),
-                             leak || n1c_hung());
+    // Evict any cached persistent IOVA mapping, warm GART slot, and cached VMID 15
+    // display mapping strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
+    const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo));
+    const bool effLeak = leak || n1c_hung();
+    iova_cache_invalidate_bo(boKey, effLeak);
+    display_vm_evict_vram_bo(boKey, effLeak);
 
     if (!leak && !n1c_hung() && gCtx && bo->vram.size != 0ull) {
         const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);

@@ -16,6 +16,8 @@ namespace garnetdispvm {
 constexpr uint32_t kDisplayVmid           = rdna4vmid::kDcnMmhubVmid; // 15
 constexpr uint64_t kPageSize              = 4096ULL;
 constexpr uint64_t kPageMask              = kPageSize - 1ULL;
+constexpr uint64_t kBigkPageSize          = 256ULL << 10;             // 256 KiB (L2_CACHE_BIGK_FRAGMENT_SIZE=6)
+constexpr uint64_t kBigkPageMask          = kBigkPageSize - 1ULL;
 constexpr uint64_t kEntriesPerPage        = 512ULL;
 constexpr uint64_t kPdb0SpanBytes         = kEntriesPerPage * kEntriesPerPage * kPageSize; // 1 GiB
 constexpr uint64_t kDisplayVaBase         = 0x0000001000000000ULL; // 64 GiB canonical 48-bit VA
@@ -30,9 +32,21 @@ constexpr uint32_t kDisplayVmPde0PerSlot  = 64u;                   // 64 x 2 MiB
 constexpr uint64_t kPteValid              = (1ULL << 0);
 constexpr uint64_t kPteSystem             = (1ULL << 1);
 constexpr uint64_t kPteReadable           = (1ULL << 5);
+constexpr uint64_t kPteFragShift          = 7ULL;
+constexpr uint64_t kPteFrag256K           = (6ULL << kPteFragShift); // 256 KiB fragment (4 KiB << 6)
 constexpr uint64_t kPteDccGfx12           = (1ULL << 58);
 constexpr uint64_t kPteIsPte              = (1ULL << 63);
 constexpr uint64_t kPteAddrMask           = 0x0000FFFFFFFFF000ULL;
+
+constexpr bool surface_uses_256k_frag(uint64_t vramMc, uint64_t alignedBytes) {
+    return (vramMc & kBigkPageMask) == 0ull && alignedBytes >= kBigkPageSize;
+}
+
+constexpr bool page_uses_256k_frag(uint64_t vramMc, uint64_t alignedBytes, uint64_t pageOffBytes) {
+    if (!surface_uses_256k_frag(vramMc, alignedBytes)) return false;
+    const uint64_t blockStart = pageOffBytes & ~kBigkPageMask;
+    return blockStart <= alignedBytes && (alignedBytes - blockStart) >= kBigkPageSize;
+}
 
 // MMVM_CONTEXT15_CNTL bitfields (matching amdgpu_field_defs.h).
 constexpr uint32_t kCtxEnableBit          = (1u << 0);
@@ -152,10 +166,13 @@ inline bool build_pde_walker(uint64_t nextLevelMc, uint64_t vramStart,
 // Rejects any non-VRAM address so PTE.DCC on system memory is impossible.
 inline bool build_vram_leaf_pte(uint64_t vramMcAddr, uint64_t vramStart,
                                 uint64_t vramSize, bool enableDcc,
-                                uint64_t *outPte) {
+                                uint64_t *outPte, bool frag256k = false) {
     if (!outPte) return false;
     if (!vram_range_ok(vramMcAddr, kPageSize, vramStart, vramSize)) return false;
     uint64_t pte = (vramMcAddr & kPteAddrMask) | kPteValid | kPteReadable | kPteIsPte;
+    if (frag256k) {
+        pte |= kPteFrag256K;
+    }
     if (enableDcc) {
         pte |= kPteDccGfx12;
     }
@@ -167,11 +184,15 @@ inline bool build_vram_leaf_pte(uint64_t vramMcAddr, uint64_t vramStart,
 // Strictly rejects any non-VRAM address so PTE.DCC on system memory is impossible.
 inline bool build_vram_leaf_pte_walker(uint64_t vramMcAddr, uint64_t vramStart,
                                        uint64_t vramSize, uint64_t vramBaseOffset,
-                                       bool enableDcc, uint64_t *outPte) {
+                                       bool enableDcc, uint64_t *outPte,
+                                       bool frag256k = false) {
     if (!outPte) return false;
     uint64_t pa = 0ull;
     if (!vram_mc_to_walker_pa(vramMcAddr, vramStart, vramSize, vramBaseOffset, &pa)) return false;
     uint64_t pte = (pa & kPteAddrMask) | kPteValid | kPteReadable | kPteIsPte;
+    if (frag256k) {
+        pte |= kPteFrag256K;
+    }
     if (enableDcc) {
         pte |= kPteDccGfx12;
     }
@@ -205,18 +226,23 @@ struct DisplayVmSlot {
     uint64_t           gpuVa        { 0ull };
     uint32_t           ptbPages     { 0u };
     uint32_t           refCount     { 0u };
+    uint64_t           lastUseSeq   { 0ull };
     bool               dcc          { false };
+    bool               evictPending { false };
 };
 
-// Pure MMHUB VMID 15 VA slot table tracking live/retiring GarnetSharedVramBo mappings.
-// Enforces VRAM-only bounds and defers VA slot recycling until PipeFlipTable EARLIEST_INUSE retirement.
+// Pure MMHUB VMID 15 VA slot table tracking live/cached GarnetSharedVramBo mappings.
+// Keeps retired swapchain BOs warm (refCount=0) until explicit BO eviction or LRU reuse,
+// eliminating per-flip PTB rebuilds and MMHUB TLB flushes while preventing DMA UAF.
 struct DisplayVmSlotTable {
     DisplayVmSlot slots[kMaxDisplayVmSlots] {};
     uint32_t      activeCount      { 0u };
     uint32_t      quarantinedCount { 0u };
+    uint64_t      lruClock         { 0ull };
     uint64_t      mapHits          { 0ull };
     uint64_t      mapMisses        { 0ull };
     uint64_t      unmaps           { 0ull };
+    uint64_t      evictions        { 0ull };
     uint64_t      sysmemRejects    { 0ull };
 
     void reset_all() {
@@ -235,6 +261,64 @@ struct DisplayVmSlotTable {
             }
         }
         return -1;
+    }
+
+    // Finds a victim slot to evict (matching stale unpinned boToken or LRU unpinned slot)
+    // when preparing to map boToken. Caller must unmap the victim before acquire_or_alloc.
+    bool find_evict_victim(uint64_t boToken, uint64_t vramMc, uint64_t sizeBytes, bool dcc,
+                           uint32_t *outVictimIdx, uint32_t *outVictimPtbPages) const {
+        if (outVictimIdx) *outVictimIdx = 0u;
+        if (outVictimPtbPages) *outVictimPtbPages = 0u;
+        const uint64_t alignedBytes = (sizeBytes + kPageMask) & ~kPageMask;
+        const int existing = find_active(boToken);
+        if (existing >= 0) {
+            const DisplayVmSlot &s = slots[existing];
+            if ((s.vramMc != vramMc || s.alignedBytes != alignedBytes || s.dcc != dcc || s.evictPending) &&
+                s.refCount == 0u) {
+                if (outVictimIdx) *outVictimIdx = static_cast<uint32_t>(existing);
+                if (outVictimPtbPages) *outVictimPtbPages = s.ptbPages;
+                return true;
+            }
+            return false;
+        }
+        for (uint32_t i = 0u; i < kMaxDisplayVmSlots; ++i) {
+            if (slots[i].state == DisplayVmSlotState::kFree) return false;
+        }
+        int best = -1;
+        for (uint32_t i = 0u; i < kMaxDisplayVmSlots; ++i) {
+            if (slots[i].state == DisplayVmSlotState::kActive && slots[i].refCount == 0u) {
+                if (best < 0 || slots[i].lastUseSeq < slots[best].lastUseSeq) {
+                    best = static_cast<int>(i);
+                }
+            }
+        }
+        if (best < 0) return false;
+        if (outVictimIdx) *outVictimIdx = static_cast<uint32_t>(best);
+        if (outVictimPtbPages) *outVictimPtbPages = slots[best].ptbPages;
+        return true;
+    }
+
+    bool consume_evict_victim(uint32_t slotIdx, bool leak,
+                              bool *outNeedsUnmap, uint32_t *outPtbPages) {
+        if (outNeedsUnmap) *outNeedsUnmap = false;
+        if (outPtbPages) *outPtbPages = 0u;
+        if (slotIdx >= kMaxDisplayVmSlots) return false;
+        DisplayVmSlot &s = slots[slotIdx];
+        if (s.state != DisplayVmSlotState::kActive || s.refCount != 0u) return false;
+        const uint32_t ptbPages = s.ptbPages;
+        if (outPtbPages) *outPtbPages = ptbPages;
+        if (activeCount > 0u) --activeCount;
+        if (leak) {
+            s.state = DisplayVmSlotState::kQuarantined;
+            ++quarantinedCount;
+            if (outNeedsUnmap) *outNeedsUnmap = false;
+        } else {
+            s = DisplayVmSlot {};
+            ++unmaps;
+            ++evictions;
+            if (outNeedsUnmap) *outNeedsUnmap = true;
+        }
+        return true;
     }
 
     bool acquire_or_alloc(uint64_t boToken, uint64_t vramMc, uint64_t sizeBytes, bool dcc,
@@ -260,10 +344,11 @@ struct DisplayVmSlotTable {
         const int existing = find_active(boToken);
         if (existing >= 0) {
             DisplayVmSlot &s = slots[existing];
-            if (s.vramMc != vramMc || s.alignedBytes != alignedBytes || s.dcc != dcc) {
+            if (s.vramMc != vramMc || s.alignedBytes != alignedBytes || s.dcc != dcc || s.evictPending) {
                 return false;
             }
             ++s.refCount;
+            s.lastUseSeq = ++lruClock;
             ++mapHits;
             if (outSlotIdx) *outSlotIdx = static_cast<uint32_t>(existing);
             if (outGpuVa) *outGpuVa = s.gpuVa;
@@ -282,7 +367,9 @@ struct DisplayVmSlotTable {
                 s.gpuVa        = slot_va_base(i);
                 s.ptbPages     = ptbPages;
                 s.refCount     = 1u;
+                s.lastUseSeq   = ++lruClock;
                 s.dcc          = dcc;
+                s.evictPending = false;
                 ++activeCount;
                 ++mapMisses;
                 if (outSlotIdx) *outSlotIdx = i;
@@ -304,8 +391,11 @@ struct DisplayVmSlotTable {
         }
     }
 
+    // Releases one scanout pin. When evictOnZero=false (cached per-BO mode), dropping
+    // refCount to 0 keeps the slot warm unless leak=true or evictPending=true.
     bool release(uint64_t boToken, bool leak,
-                 uint32_t *outSlotIdx, bool *outNeedsUnmap, uint32_t *outPtbPages) {
+                 uint32_t *outSlotIdx, bool *outNeedsUnmap, uint32_t *outPtbPages,
+                 bool evictOnZero = true) {
         if (outSlotIdx) *outSlotIdx = 0u;
         if (outNeedsUnmap) *outNeedsUnmap = false;
         if (outPtbPages) *outPtbPages = 0u;
@@ -315,11 +405,17 @@ struct DisplayVmSlotTable {
         DisplayVmSlot &s = slots[idx];
         if (s.refCount > 1u) {
             --s.refCount;
+            if (leak) s.evictPending = true;
             if (outSlotIdx) *outSlotIdx = static_cast<uint32_t>(idx);
             return true;
         }
-        const uint32_t ptbPages = s.ptbPages;
+        s.refCount = 0u;
+        s.lastUseSeq = ++lruClock;
         if (outSlotIdx) *outSlotIdx = static_cast<uint32_t>(idx);
+        if (!leak && !evictOnZero && !s.evictPending) {
+            return true;
+        }
+        const uint32_t ptbPages = s.ptbPages;
         if (outPtbPages) *outPtbPages = ptbPages;
         if (activeCount > 0u) --activeCount;
         if (leak) {
@@ -330,6 +426,38 @@ struct DisplayVmSlotTable {
         } else {
             s = DisplayVmSlot {};
             ++unmaps;
+            if (outNeedsUnmap) *outNeedsUnmap = true;
+        }
+        return true;
+    }
+
+    // Evicts a cached BO slot on BO release. If HUBP still pins the slot (refCount > 0),
+    // defers unmap via evictPending until the final unpin completes (zero DMA UAF).
+    bool evict_cached(uint64_t boToken, bool leak,
+                      uint32_t *outSlotIdx, bool *outNeedsUnmap, uint32_t *outPtbPages) {
+        if (outSlotIdx) *outSlotIdx = 0u;
+        if (outNeedsUnmap) *outNeedsUnmap = false;
+        if (outPtbPages) *outPtbPages = 0u;
+
+        const int idx = find_active(boToken);
+        if (idx < 0) return false;
+        DisplayVmSlot &s = slots[idx];
+        if (outSlotIdx) *outSlotIdx = static_cast<uint32_t>(idx);
+        if (s.refCount > 0u) {
+            s.evictPending = true;
+            return true;
+        }
+        const uint32_t ptbPages = s.ptbPages;
+        if (outPtbPages) *outPtbPages = ptbPages;
+        if (activeCount > 0u) --activeCount;
+        if (leak) {
+            s.state = DisplayVmSlotState::kQuarantined;
+            ++quarantinedCount;
+            if (outNeedsUnmap) *outNeedsUnmap = false;
+        } else {
+            s = DisplayVmSlot {};
+            ++unmaps;
+            ++evictions;
             if (outNeedsUnmap) *outNeedsUnmap = true;
         }
         return true;

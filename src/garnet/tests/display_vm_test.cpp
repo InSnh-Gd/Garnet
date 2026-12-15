@@ -257,6 +257,58 @@ void test_dcc_boot_gate_walker_pa_and_slot_table() {
     check(slot_pdb0_page(8u) == 1u && slot_pde0_start(8u) == 0u &&
           slot_va_base(8u) == (kDisplayVaBase + (1ULL << 30)),
           "slot 8 maps cleanly to second PDB0 page (+1 GiB)");
+
+    // 256 KiB FRAG=6 leaf PTE alignment & tail fallback
+    check(surface_uses_256k_frag(kVramStart + 0x1000000ULL, 16ULL << 20),
+          "256 KiB aligned VRAM BO qualifies for FRAG=6");
+    check(!surface_uses_256k_frag(kVramStart + 0x10000ULL, 16ULL << 20),
+          "64 KiB aligned VRAM BO falls back to 4 KiB FRAG=0");
+    check(page_uses_256k_frag(kVramStart + 0x1000000ULL, (256ULL << 10) + 4096ULL, 0ULL) &&
+          !page_uses_256k_frag(kVramStart + 0x1000000ULL, (256ULL << 10) + 4096ULL, 256ULL << 10),
+          "256 KiB aligned run uses FRAG=6 while trailing 4 KiB tail uses FRAG=0");
+    uint64_t pte256k = 0ull;
+    check(build_vram_leaf_pte_walker(kVramStart + 0x1000000ULL, kVramStart, kVramSize, kVramOff,
+                                     true, &pte256k, true) &&
+          ((pte256k & kPteFrag256K) == kPteFrag256K) && ((pte256k & kPteDccGfx12) != 0ull),
+          "build_vram_leaf_pte_walker sets FRAG=6 (256 KiB) + PTE.DCC");
+
+    // Cached per-BO slot lifetime: unpin keeps warm slot, re-acquire hits cache, evict_cached
+    // defers while pinned and frees on final unpin, and LRU evicts oldest unpinned slot when full.
+    DisplayVmSlotTable cacheTbl {};
+    check(cacheTbl.acquire_or_alloc(0xC001ull, kVramStart + 0x1000000ULL, 8ULL << 20, true,
+                                    kVramStart, kVramSize, &s0, &va, &ptb, &isNew) && isNew && s0 == 0u,
+          "cached table allocates slot 0 for BO C001");
+    check(cacheTbl.release(0xC001ull, false, &freeIdx, &needUnmap, &freePtb, /*evictOnZero=*/false) &&
+          !needUnmap && cacheTbl.slots[0].state == DisplayVmSlotState::kActive && cacheTbl.slots[0].refCount == 0u,
+          "cached unpin keeps slot 0 warm at refCount=0 with zero unmap");
+    check(cacheTbl.acquire_or_alloc(0xC001ull, kVramStart + 0x1000000ULL, 8ULL << 20, true,
+                                    kVramStart, kVramSize, &s1, &va, &ptb, &isNew) &&
+          !isNew && s1 == 0u && cacheTbl.slots[0].refCount == 1u && cacheTbl.mapHits == 1ull,
+          "re-acquiring cached BO hits slot 0 with zero PT rebuild");
+    // Evicting while pinned defers until final unpin (zero DMA UAF).
+    check(cacheTbl.evict_cached(0xC001ull, false, &freeIdx, &needUnmap, &freePtb) &&
+          !needUnmap && cacheTbl.slots[0].evictPending,
+          "evict_cached on pinned BO defers unmap via evictPending");
+    check(cacheTbl.release(0xC001ull, false, &freeIdx, &needUnmap, &freePtb, /*evictOnZero=*/false) &&
+          needUnmap && freeIdx == 0u && cacheTbl.slots[0].state == DisplayVmSlotState::kFree,
+          "final unpin of evictPending BO unmaps and frees slot 0");
+    // Fill all 16 slots, unpin slot 0 then slot 1, and verify LRU victim selects slot 0.
+    for (uint32_t i = 0u; i < kMaxDisplayVmSlots; ++i) {
+        check(cacheTbl.acquire_or_alloc(0xD000ull + i, kVramStart + (static_cast<uint64_t>(i + 1u) << 24),
+                                        4ULL << 20, true, kVramStart, kVramSize, &s0, &va, &ptb, &isNew) && isNew,
+              "fill cached slot table");
+    }
+    check(cacheTbl.release(0xD000ull, false, &freeIdx, &needUnmap, &freePtb, false) && !needUnmap,
+          "unpin slot 0 first (oldest LRU)");
+    check(cacheTbl.release(0xD001ull, false, &freeIdx, &needUnmap, &freePtb, false) && !needUnmap,
+          "unpin slot 1 second");
+    uint32_t vic = 99u, vicPtb = 0u;
+    check(cacheTbl.find_evict_victim(0xE000ull, kVramStart + 0x20000000ULL, 4ULL << 20, true, &vic, &vicPtb) &&
+          vic == 0u,
+          "LRU eviction selects oldest unpinned slot 0");
+    check(cacheTbl.consume_evict_victim(vic, false, &needUnmap, &freePtb) && needUnmap &&
+          cacheTbl.slots[0].state == DisplayVmSlotState::kFree,
+          "consume_evict_victim unmaps and frees victim slot 0");
 }
 
 } // namespace

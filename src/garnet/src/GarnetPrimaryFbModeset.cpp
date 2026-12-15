@@ -1193,10 +1193,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
     }
 
+    rdna4edidmodes::DetailedTiming curTiming {};
+    const uint64_t curPixClkHz =
+        rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming) ? curTiming.pixelClockHz : 0ull;
     const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
                               targetPx.activeHeight != fConsoleH ||
                               targetPx.bytesPerRow != fConsoleRow);
-    const bool needResizePath = geomChanged || (fActiveOutput.isDp && (prePlan.useOdmCombine || fOdmCombined));
+    const bool needResizePath = rdna4fbprimary::need_modeset_dml_resize(
+        geomChanged, fActiveOutput.isDp, prePlan.useOdmCombine, fOdmCombined,
+        timing.pixelClockHz, curPixClkHz);
 
     // Pre-solve DML2.1 resize/ODM geometry before acquiring the modeset display lease.
     struct ModesetDmlScratch {

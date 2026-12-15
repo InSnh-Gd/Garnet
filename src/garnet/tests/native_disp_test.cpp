@@ -491,6 +491,9 @@ struct MockEnv {
     void flip_lock() {}
     void flip_unlock() {}
     bool restoreFallbackShouldFail = false;
+    bool waitFallbackShouldFail = false;
+    uint32_t waitFallbackCalls = 0u;
+    uint32_t waitFallbackCallsAtDefer = 0u;
     uint64_t consoleWritesAtRestore = 0ull;
 
     bool vram_flip_active(uint64_t pipe) {
@@ -711,6 +714,13 @@ struct MockEnv {
         return true;
     }
 
+    bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
+        (void)hubp;
+        (void)fallbackMc;
+        waitFallbackCalls++;
+        return !waitFallbackShouldFail;
+    }
+
     void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
                                 uint64_t fallbackMc, uint32_t fallbackPitchPx,
                                 uint32_t fallbackFmt) {
@@ -725,6 +735,7 @@ struct MockEnv {
 
     void defer_flip_batch(const ReleaseBatch &rel, bool leakAll) {
         deferredFlipBatchCalls++;
+        waitFallbackCallsAtDefer = waitFallbackCalls;
         for (uint32_t i = 0u; i < rel.count; ++i) {
             const bool lk = leakAll || rel.items[i].leak;
             deferredRels.push_back(ReleaseItem{ rel.items[i].boToken, lk, rel.items[i].vmMapped });
@@ -3150,6 +3161,53 @@ void test_vram_flip_pending_txn_samebo_and_scanout_retire_query(Suite &s) {
         ft.s[0].retireCount = 1u;
         s.check(pipe_flip_bo_scanout_state(ft, kBo3Tok).state == kScanoutBoStationaryActive,
                 "BO both activeBo and retiring[] reports kScanoutBoStationaryActive (deadlock-free)");
+
+        // 5. Modeset teardown waits for VMID 0 fallback latch BEFORE unmapping VMID 15 PTBs,
+        //    and quarantines (leaks) the VMID 15 slot fail-closed if fallback latch times out.
+        {
+            MockEnv tdEnv;
+            tdEnv.pipes[0] = tdEnv.pipeAddr;
+            tdEnv.nPipes = 1u;
+            PipeFlipSlot &sl = tdEnv.flipTable.s[0];
+            sl.vramActive = true;
+            sl.dispIdx = 0u;
+            sl.otg = 0u;
+            sl.hubp = 0u;
+            sl.activeBo = 0xAA01ull;
+            sl.activeMc = 0x0000001000000000ull;
+            sl.activeVmMapped = true;
+            sl.fallbackMc = 0x0000008005E00000ull;
+            sl.fallbackPitchPx = 2560u;
+            sl.fallbackFmt = 8u;
+            tdEnv.boRefs[0xAA01ull] = 1;
+            flip_teardown_disp_flow(tdEnv, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
+            s.check(tdEnv.waitFallbackCalls == 1u && tdEnv.waitFallbackCallsAtDefer == 1u &&
+                    tdEnv.deferredRels.size() == 1u && !tdEnv.deferredRels[0].leak &&
+                    tdEnv.deferredRels[0].vmMapped,
+                    "flip_teardown_disp_flow waits for VMID 0 fallback latch before unmapping VMID 15 slot");
+        }
+        {
+            MockEnv tdEnv;
+            tdEnv.pipes[0] = tdEnv.pipeAddr;
+            tdEnv.nPipes = 1u;
+            tdEnv.waitFallbackShouldFail = true;
+            PipeFlipSlot &sl = tdEnv.flipTable.s[0];
+            sl.vramActive = true;
+            sl.dispIdx = 0u;
+            sl.otg = 0u;
+            sl.hubp = 0u;
+            sl.activeBo = 0xAA02ull;
+            sl.activeMc = 0x0000001000000000ull;
+            sl.activeVmMapped = true;
+            sl.fallbackMc = 0x0000008005E00000ull;
+            sl.fallbackPitchPx = 2560u;
+            sl.fallbackFmt = 8u;
+            tdEnv.boRefs[0xAA02ull] = 1;
+            flip_teardown_disp_flow(tdEnv, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
+            s.check(tdEnv.waitFallbackCalls == 1u && tdEnv.deferredRels.size() == 1u &&
+                    tdEnv.deferredRels[0].leak && tdEnv.deferredRels[0].vmMapped,
+                    "flip_teardown_disp_flow quarantines VMID 15 slot fail-closed on fallback latch timeout");
+        }
     }
 }
 

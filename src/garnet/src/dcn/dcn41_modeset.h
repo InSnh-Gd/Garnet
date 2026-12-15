@@ -2998,13 +2998,34 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		    : rdna4det::plan_single_pipe_crb(primaryPipe, geom->compbufSegs, geom->detSegsPrimary);
 		if (resizeSnap.crbCaptured && crb.status == rdna4det::kOk) {
 			uint32_t mask = 0u;
+			uint32_t peerSegs = 0u;
 			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
 				if (pipe != primaryPipe && pipe != targetPartner && pipe != priorPartner) {
 					const uint32_t control = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + pipe * kSeg2OtgStride);
 					if (control == UINT32_MAX || (control & rdna4det::kOtgActiveMask) != 0u) {
 						crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
+						peerSegs += crb.detSegs[pipe];
 					}
 				}
+			}
+			// Clamp primary (and optional ODM partner) DET to remaining CRB budget when peer pipes are live.
+			if (peerSegs > 0u) {
+				const uint32_t usedFixed = crb.compbufSegs + peerSegs;
+				const uint32_t avail = (usedFixed < rdna4det::kHardwareCrbBudgetSegs)
+				                           ? (rdna4det::kHardwareCrbBudgetSegs - usedFixed)
+				                           : 0u;
+				if (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes) {
+					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
+					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+						const uint32_t half = avail / 2u;
+						crb.detSegs[primaryPipe] = half;
+						crb.detSegs[targetPartner] = half;
+					}
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+					crb.detSegs[primaryPipe] = avail;
+				}
+			}
+			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
 				if (crb.detSegs[pipe] != 0u) mask |= 1u << pipe;
 			}
 			crb = rdna4det::plan_crb_distribution(mask, crb.compbufSegs, crb.detSegs);

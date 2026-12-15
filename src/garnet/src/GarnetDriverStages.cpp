@@ -456,20 +456,8 @@ void GarnetDriver::runStages() {
         }
     }
 
-    // Opt-in MMHUB VMID 15 HUBP diagnostic probe (garnet-vmid15-probe=1).
-    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
-        uint32_t vmidProbeArg = 0u;
-        const bool vmidProbePresent = PE_parse_boot_argn("garnet-vmid15-probe", &vmidProbeArg, sizeof(vmidProbeArg));
-        if (garnetdispvm::probe_boot_arg_enabled(vmidProbePresent, vmidProbeArg)) {
-            const auto probeRes = amdgpu::run_mmhub_vmid15_probe(bringup);
-            char probeBuf[128];
-            snprintf(probeBuf, sizeof(probeBuf), "%s:%s:pf=0x%x:uf=0x%x",
-                     probeRes.passed ? "PASS" : "FAIL",
-                     probeRes.reason ? probeRes.reason : "unknown",
-                     probeRes.mmhubFaultStatus, probeRes.hubpUnderflow);
-            setProperty("Garnet,Vmid15Probe", probeBuf);
-        }
-    }
+    // garnet-vmid15-probe=1 executes in GarnetDriver::start() immediately after
+    // rdna4dcn::attach(this) so both GMC/MMHUB and DCN display pipes are armed.
 }
 
 bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {

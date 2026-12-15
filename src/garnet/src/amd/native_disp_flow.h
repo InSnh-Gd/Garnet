@@ -566,10 +566,21 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
             e.set_disp_flip_owned(false);
         }
         bool slotLeak = leak;
+        bool hasVmMapped = false;
+        for (uint32_t k = 0u; k < rel.count; ++k) {
+            if (rel.items[k].vmMapped) {
+                hasVmMapped = true;
+                break;
+            }
+        }
         if (active && restoreHw && fallbackMc != 0ull) {
             if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
                                          fallbackMc, fallbackPitchPx,
                                          fallbackFmt)) {
+                slotLeak = true;
+            } else if ((hasVmMapped || rel.count != 0u) && !slotLeak &&
+                       !e.wait_fallback_latched(hubp, fallbackMc)) {
+                // Fail closed: never unmap VMID 15 PTBs or free BOs until HUBP latches VMID 0 fallback.
                 slotLeak = true;
             }
         }

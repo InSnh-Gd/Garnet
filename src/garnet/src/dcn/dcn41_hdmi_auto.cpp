@@ -3552,6 +3552,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 
 		rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = bppScratchGuard.ptr->specs;
 		uint32_t specOtgs[rdna4dml::kMaxStreams] {};
+		uint32_t specDispIdx[rdna4dml::kMaxStreams] {};
 		uint32_t nSpecs = 0u;
 		uint32_t targetSpecIdx = 0xFFFFFFFFu;
 
@@ -3563,6 +3564,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			specs[nSpecs].pitchPixels = pitchPixels;
 		}
 		specOtgs[nSpecs] = pctx.primaryOtg;
+		specDispIdx[nSpecs] = 0u;
 		if (dispIdx == 0u) targetSpecIdx = nSpecs;
 		++nSpecs;
 
@@ -3591,6 +3593,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				specs[nSpecs].pitchPixels = pitchPixels;
 			}
 			specOtgs[nSpecs] = sl.otg;
+			specDispIdx[nSpecs] = sl.displayIndex;
 			if (isTarget) targetSpecIdx = nSpecs;
 			++nSpecs;
 		}
@@ -3757,9 +3760,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				continue;
 			}
 			if (dcn41_otg_lock(&gDcn.d, specOtgs[h]) != DCN41_OK) {
-				if (h == targetSpecIdx) progOk = false;
+				if (h == targetSpecIdx || specs[h].dccEnable) progOk = false;
 				continue;
 			}
+			bool headProgOk = true;
 			for (uint32_t p = 0u; p < hCount; ++p) {
 				const uint32_t hb = hHubps[p] * rdna4det::kSeg2HubpStride;
 				const uint32_t curHubpRet = sec_dp_rd_seg2(&ck, rdna4fams2rt::kSeg2HubpRet0Control + hb);
@@ -3767,11 +3771,43 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				const bool rqOk = rdna4fams2rt::program_hubp_rq_dlg(detHw, hHubps[p], curHubpRet,
 				                                                    sh->hubpRegs[sIdx]);
 				const bool ttuOk = rdna4det::program_hubp_ttu(detHw, hHubps[p], sh->ttu[sIdx]);
-				if (h == targetSpecIdx) {
-					progOk &= (rqOk && ttuOk);
+				bool mcacheOk = true;
+				if (h != targetSpecIdx && specs[h].dccEnable) {
+					const uint32_t mIdx = (p < 2u && sh->mcache[p].valid) ? p : 0u;
+					if (!sh->mcache[mIdx].valid) {
+						mcacheOk = false;
+					} else {
+						gDcn.tag = "dispdccpeer";
+						mcacheOk = (dcn41_hubp_set_dcc_mcache(
+						                &gDcn.d, hHubps[p], true,
+						                sh->mcache[mIdx].mcacheIdFirst,
+						                sh->mcache[mIdx].mcacheIdSecond,
+						                sh->mcache[mIdx].splitLocation) == DCN41_OK);
+					}
 				}
+				headProgOk &= (rqOk && ttuOk && mcacheOk);
 			}
 			(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
+			if (h == targetSpecIdx || specs[h].dccEnable) {
+				progOk &= headProgOk;
+			}
+			if (headProgOk && h != targetSpecIdx && specDispIdx[h] < 4u) {
+				PipeSurfaceDmlSnap peerSnap {};
+				peerSnap.valid       = true;
+				peerSnap.bpp         = specs[h].srcBytesPerPixel ? specs[h].srcBytesPerPixel : 4u;
+				peerSnap.swizzle     = specs[h].swizzleMode;
+				peerSnap.dcc         = specs[h].dccEnable;
+				peerSnap.hubpCount   = (hCount > 0u && hCount <= 2u) ? hCount : 1u;
+				peerSnap.hubpRegs[0] = sh->hubpRegs[0];
+				peerSnap.ttu[0]      = sh->ttu[0];
+				peerSnap.mcache[0]   = sh->mcache[0];
+				if (sh->dppCount >= 2u && sh->hubpRegs[1].valid) {
+					peerSnap.hubpRegs[1] = sh->hubpRegs[1];
+					peerSnap.ttu[1]      = sh->ttu[1];
+					peerSnap.mcache[1]   = sh->mcache[1];
+				}
+				store_pipe_dml_cache(specDispIdx[h], specs[h].swizzleMode, specs[h].dccEnable, peerSnap);
+			}
 		}
 		lease.release();
 

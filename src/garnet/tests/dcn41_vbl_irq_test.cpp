@@ -137,6 +137,23 @@ int main() {
 	expect(!rearm_otg_after_modeset(true, true, kMaxOtgPipes, 6250u, true, 2u, 16667u, &outOtg, &outPeriodUs),
 	       "invalid updated OTG refuses re-arm");
 
+	// VBL IRQ lease retry window spans >100 ms (fast spin then sleep) and explicit enable clears tripped storm.
+	uint64_t totalWaitUs = 0ull;
+	for (uint32_t i = 0u; i < kVblLeaseMaxRetries; ++i) {
+		const uint32_t w = vbl_irq_lease_retry_wait_us(i);
+		expect(w == (i < kVblLeaseSpinRetries ? 100u : 1000u), "lease retry schedule matches spin/sleep tiers");
+		totalWaitUs += w;
+	}
+	expect(totalWaitUs >= 100000ull, "VBL lease retry window survives >100 ms modeset/DML exclusive leases");
+	expect(vbl_irq_lease_retry_wait_us(kVblLeaseMaxRetries) == 0u, "exhausted retry returns 0");
+	RateStormGuard secStorm {};
+	secStorm.tripped = true;
+	secStorm.windowCount = kStormWindowMaxIrqs + 1u;
+	expect(!prepare_storm_for_enable(secStorm, false) && secStorm.tripped,
+	       "non-enable call preserves tripped storm state");
+	expect(prepare_storm_for_enable(secStorm, true) && !secStorm.tripped && secStorm.windowCount == 0u,
+	       "explicit VBL re-arm resets stale tripped storm guard instead of latching secVbl=0 forever");
+
 	std::printf("dcn41_vbl_irq_test: %d checks, %d failed\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }

@@ -72,6 +72,25 @@ bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
 bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
                          uint64_t targetAddr, uint32_t vmid);
 bool dispReadHubpUnderflow(uint32_t hubp, uint32_t *outSticky, bool clearSticky = false);
+
+struct DispHubpVmSaved {
+    bool     valid      { false };
+    uint32_t sysAperLow { 0u };
+    uint32_t sysAperHi  { 0u };
+    uint32_t l1TlbCntl  { 0u };
+    uint32_t vmpgConfig { 0u };
+};
+
+void dispSetVmSystemAperture(uint64_t sysLowAddr, uint64_t sysHighAddr);
+bool dispProgramDcnVmContext15(uint64_t rootWalkerPa, uint64_t startPfn, uint64_t endPfn,
+                               uint32_t depth, uint32_t blockSizeMinus9, bool enable);
+bool dispProgramHubpVmRegs(const uint32_t *hubps, uint32_t nHubps,
+                           uint64_t sysLowAddr, uint64_t sysHighAddr,
+                           bool programVmpg, uint8_t bigkFragSize,
+                           DispHubpVmSaved *savedOut = nullptr);
+bool dispRestoreHubpVmRegs(const uint32_t *hubps, uint32_t nHubps,
+                           const DispHubpVmSaved *saved);
+bool dispReadDcnVmFault(uint32_t *outStatus, uint64_t *outAddr, bool clearStatus = false);
 void dispSetVramFlipOwned(bool owned);
 bool dispSampleOtgFrameCount(uint32_t otg, uint32_t *frameCountOut);
 bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut);

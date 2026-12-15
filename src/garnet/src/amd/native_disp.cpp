@@ -138,6 +138,18 @@ bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
                                      fallbackFmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
 }
 
+bool wait_fallback_latched_hw(uint32_t hubp, uint64_t fallbackMc) {
+    if (fallbackMc == 0ull) return false;
+    for (uint32_t i = 0u; i < 50u; ++i) {
+        bool latched = false;
+        if (rdna4dcn::dispPollFlipStatus(hubp, fallbackMc, &latched, nullptr) && latched) {
+            return true;
+        }
+        IODelay(1000u);
+    }
+    return false;
+}
+
 void flush_deferred_flips() {
     constexpr uint32_t kRelChunkCap = 16u;
     for (;;) {
@@ -167,19 +179,24 @@ void flush_deferred_flips() {
             IOLockUnlock(lk);
         }
 
+        bool anyRestoreUnconfirmed = false;
         for (uint32_t i = 0u; i < nRest; ++i) {
-            (void)restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
-                                           rests[i].hubp, rests[i].fallbackMc,
-                                           rests[i].fallbackPitchPx, rests[i].fallbackFmt);
+            const bool progOk = restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
+                                                         rests[i].hubp, rests[i].fallbackMc,
+                                                         rests[i].fallbackPitchPx, rests[i].fallbackFmt);
+            if (!progOk || !wait_fallback_latched_hw(rests[i].hubp, rests[i].fallbackMc)) {
+                anyRestoreUnconfirmed = true;
+            }
         }
         for (uint32_t i = 0u; i < nRel; ++i) {
             if (rels[i].boToken != 0ull) {
+                const bool lk = rels[i].leak || anyRestoreUnconfirmed;
                 if (rels[i].vmMapped) {
-                    amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, rels[i].leak);
+                    amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, lk);
                 }
                 amdgpu::ioaccel_res::release_scanout_bo(
                     reinterpret_cast<void *>(static_cast<uintptr_t>(rels[i].boToken)),
-                    rels[i].leak);
+                    lk);
             }
         }
         if (!moreRels) break;
@@ -701,6 +718,10 @@ struct KernelEnv {
                                uint32_t fallbackFmt) {
         return restore_pipe_fallback_hw(dispIdx, otg, hubp, fallbackMc, fallbackPitchPx,
                                         fallbackFmt);
+    }
+
+    bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
+        return wait_fallback_latched_hw(hubp, fallbackMc);
     }
 
     void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,

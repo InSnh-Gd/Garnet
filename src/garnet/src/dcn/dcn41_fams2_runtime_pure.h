@@ -90,6 +90,19 @@ constexpr uint32_t dccg_gate_disable3_mask(uint32_t pipe) {
 	return (0x3u << (8u + 2u * pipe)) | (0x3u << (20u + 2u * pipe));
 }
 
+// DCHUBBUB VMID 15 context and DCN VM fault registers (DMU seg2; inside allowlist [0x392f..0x3de1]).
+constexpr uint32_t kSeg2DcnVmCtx15Cntl       = 0x05c2u; // DCN_VM_CONTEXT15_CNTL
+constexpr uint32_t kSeg2DcnVmCtx15BaseHi     = 0x05c3u; // DCN_VM_CONTEXT15_PAGE_TABLE_BASE_ADDR_HI32
+constexpr uint32_t kSeg2DcnVmCtx15BaseLo     = 0x05c4u; // DCN_VM_CONTEXT15_PAGE_TABLE_BASE_ADDR_LO32
+constexpr uint32_t kSeg2DcnVmCtx15StartHi    = 0x05c5u; // DCN_VM_CONTEXT15_PAGE_TABLE_START_ADDR_HI32
+constexpr uint32_t kSeg2DcnVmCtx15StartLo    = 0x05c6u; // DCN_VM_CONTEXT15_PAGE_TABLE_START_ADDR_LO32
+constexpr uint32_t kSeg2DcnVmCtx15EndHi      = 0x05c7u; // DCN_VM_CONTEXT15_PAGE_TABLE_END_ADDR_HI32
+constexpr uint32_t kSeg2DcnVmCtx15EndLo      = 0x05c8u; // DCN_VM_CONTEXT15_PAGE_TABLE_END_ADDR_LO32
+constexpr uint32_t kSeg2DcnVmFaultCntl       = 0x05cbu; // DCN_VM_FAULT_CNTL
+constexpr uint32_t kSeg2DcnVmFaultStatus     = 0x05ccu; // DCN_VM_FAULT_STATUS
+constexpr uint32_t kSeg2DcnVmFaultAddrMsb    = 0x05cdu; // DCN_VM_FAULT_ADDR_MSB
+constexpr uint32_t kSeg2DcnVmFaultAddrLsb    = 0x05ceu; // DCN_VM_FAULT_ADDR_LSB
+
 // HUBP/HUBPREQ/HUBPRET instance-0 DMU seg2 offsets (stride 0x00dc; all pipes 0..3 fall
 // inside dcn41_allow_ranges.h [0x392f..0x3de1]).
 constexpr uint32_t kSeg2Hubp0SurfConfig      = 0x05e5u; // HUBP0_DCSURF_SURFACE_CONFIG
@@ -126,6 +139,10 @@ constexpr uint32_t kSeg2HubpReq0Nom0         = 0x0649u; // HUBPREQ0_NOM_PARAMETE
 constexpr uint32_t kSeg2HubpReq0Nom4         = 0x064du; // HUBPREQ0_NOM_PARAMETERS_4
 constexpr uint32_t kSeg2HubpReq0Nom5         = 0x064eu; // HUBPREQ0_NOM_PARAMETERS_5
 constexpr uint32_t kSeg2HubpReq0DrqLimit     = 0x0655u; // HUBPREQ0_DST_Y_DELTA_DRQ_LIMIT
+constexpr uint32_t kSeg2HubpReq0Vblank5      = 0x065au; // HUBPREQ0_VBLANK_PARAMETERS_5 (REFCYC_PER_VM_GROUP_VBLANK)
+constexpr uint32_t kSeg2HubpReq0Vblank6      = 0x065bu; // HUBPREQ0_VBLANK_PARAMETERS_6 (REFCYC_PER_VM_REQ_VBLANK)
+constexpr uint32_t kSeg2HubpReq0Flip3        = 0x065cu; // HUBPREQ0_FLIP_PARAMETERS_3 (REFCYC_PER_VM_GROUP_FLIP)
+constexpr uint32_t kSeg2HubpReq0Flip4        = 0x065du; // HUBPREQ0_FLIP_PARAMETERS_4 (REFCYC_PER_VM_REQ_FLIP)
 constexpr uint32_t kSeg2HubpRet0Control      = 0x066du; // HUBPRET0_HUBPRET_CONTROL
 
 constexpr uint32_t kHubpClkEnableBit         = 0x00000001u;
@@ -139,7 +156,16 @@ constexpr uint32_t kHubpUnboundedReqMask     = (1u << 10);
 constexpr uint32_t kHubpTtuDisableMask       = (1u << 12);
 constexpr uint32_t kHubpDebugDbMissionMode   = (1u << 8); // HUBPREQ_DEBUG_DB mission mode
 constexpr uint32_t kHubpRetPlane1BaseMask    = 0x00007ff0u; // DET_BUF_PLANE1_BASE_ADDRESS[14:4]
-constexpr uint32_t kHubpForceOneRowBit       = (1u << 7); // FORCE_ONE_ROW_FOR_FRAME
+constexpr uint32_t kHubpVmpgSizeBit          = (1u << 0);   // DCHUBP_VMPG_CONFIG.VMPG_SIZE
+constexpr uint32_t kHubpVmpgPteBufModeBit    = (1u << 1);   // DCHUBP_VMPG_CONFIG.PTE_BUFFER_MODE
+constexpr uint32_t kHubpVmpgBigkFragShift    = 2u;          // DCHUBP_VMPG_CONFIG.BIGK_FRAGMENT_SIZE[6:2]
+constexpr uint32_t kHubpVmpgBigkFragMask     = 0x0000007cu;
+constexpr uint32_t kHubpForceOneRowBit       = (1u << 7);   // DCHUBP_VMPG_CONFIG.FORCE_ONE_ROW_FOR_FRAME
+constexpr uint32_t kHubpVmSysAperMask        = 0x3fffffffu; // MC_VM_SYSTEM_APERTURE_{LOW,HIGH}_ADDR[29:0] (addr >> 18)
+constexpr uint32_t kHubpVmL1TlbEnableVal     = (1u << 0) | (3u << 3); // ENABLE_L1_TLB=1, SYSTEM_ACCESS_MODE=3
+constexpr uint32_t kDcnVmCtxDepthShift       = 1u;          // DCN_VM_CONTEXT*_CNTL.PAGE_TABLE_DEPTH[2:1]
+constexpr uint32_t kDcnVmCtxBlockSizeShift   = 3u;          // DCN_VM_CONTEXT*_CNTL.PAGE_TABLE_BLOCK_SIZE[6:3]
+constexpr uint32_t kDcnVmFaultClearBit       = (1u << 0);   // DCN_VM_FAULT_CNTL.DCN_VM_ERROR_STATUS_CLEAR
 constexpr uint32_t kHubpFlipCtrl2GslBit      = (1u << 8); // SURFACE_GSL_ENABLE
 constexpr uint32_t kCursorReqModeBit         = (1u << 2); // CURSOR_REQ_MODE
 constexpr uint32_t kSurfCtrlDisallowedMask =
@@ -655,10 +681,20 @@ inline bool program_hubp_rq_dlg(const rdna4det::Hw &hw, uint32_t pipe, uint32_t 
 	const uint32_t perLine =
 		(r.refcycPerLineDeliveryL & 0x1fffu) | ((r.refcycPerLineDeliveryC & 0x1fffu) << 16);
 
+	uint32_t vmpgVal = ((r.pteBufferMode & 1u) << 1) |
+	                   ((static_cast<uint32_t>(r.vmpgBigkFragSize) & 0x1fu) << kHubpVmpgBigkFragShift);
+	if (hw.rdSeg2) {
+		const uint32_t curVmpg = hw.rdSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb);
+		if (curVmpg != UINT32_MAX) {
+			vmpgVal |= (curVmpg & kHubpForceOneRowBit);
+		}
+	}
+
 	return hw.wrSeg2(hw.cookie, kSeg2HubpRet0Control + hb, hubpRet) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0ExpMode + hb, expMode) &&
 	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfg + hb, reqSizeCfg) &&
 	       hw.wrSeg2(hw.cookie, kSeg2Hubp0ReqSizeCfgC + hb, 0u) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb, vmpgVal) &&
 	       hw.wrSeg2(hw.cookie, kSeg2Hubp0DebugDb + hb, kHubpDebugDbMissionMode) &&
 	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank0 + hb, blank0) &&
 	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Blank1 + hb, r.minDstYNextStart & 0x3ffffu) &&
@@ -670,9 +706,13 @@ inline bool program_hubp_rq_dlg(const rdna4det::Hw &hw, uint32_t pipe, uint32_t 
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank0 + hb, vblank0) &&
 	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Vblank1 + hb, r.refcycPerPteGroupVblankL & 0x7fffffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank3 + hb, r.refcycPerMetaChunkVblankL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank5 + hb, r.refcycPerVmGroupVblank & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Vblank6 + hb, r.refcycPerVmReqVblank & 0x7fffffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip0 + hb, flip0) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip1 + hb, r.refcycPerPteGroupFlipL & 0x7fffffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip2 + hb, r.refcycPerMetaChunkFlipL & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip3 + hb, r.refcycPerVmGroupFlip & 0x7fffffu) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Flip4 + hb, r.refcycPerVmReqFlip & 0x7fffffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom0 + hb, r.dstYPerPteRowNomL & 0x1ffffu) &&
 	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0Nom1 + hb, r.refcycPerPteGroupNomL & 0x7fffffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0Nom4 + hb, r.dstYPerMetaRowNomL & 0x1ffffu) &&
@@ -681,6 +721,122 @@ inline bool program_hubp_rq_dlg(const rdna4det::Hw &hw, uint32_t pipe, uint32_t 
 	       hw.wrSeg2(hw.cookie, rdna4modeset::kSeg2HubpReq0PerLine + hb, perLine) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0DrqLimit + hb, r.dstYDeltaDrqLimit & 0x7fffu) &&
 	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
+}
+
+struct HubpVmRegsSnapshot {
+	bool     valid      { false };
+	uint32_t sysAperLow { 0u };
+	uint32_t sysAperHi  { 0u };
+	uint32_t l1TlbCntl  { 0u };
+	uint32_t vmpgConfig { 0u };
+};
+
+// Programs per-pipe HUBPREQ VM system aperture and L1 TLB control (ENABLE_L1_TLB=1,
+// SYSTEM_ACCESS_MODE=3) before scanning from a non-zero VMID.
+inline bool program_hubp_vm_aperture_and_tlb(const rdna4det::Hw &hw, uint32_t pipe,
+                                             uint64_t sysLowAddr, uint64_t sysHighAddr,
+                                             bool programVmpg, uint8_t bigkFragSize,
+                                             HubpVmRegsSnapshot *savedOut = nullptr) {
+	if (savedOut) *savedOut = HubpVmRegsSnapshot {};
+	if (!hw.wrSeg2 || pipe >= rdna4det::kNumPipes || sysHighAddr <= sysLowAddr) return false;
+	const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
+	if (savedOut && hw.rdSeg2) {
+		savedOut->sysAperLow = hw.rdSeg2(hw.cookie, kSeg2HubpReq0VmSysAperLow + hb);
+		savedOut->sysAperHi  = hw.rdSeg2(hw.cookie, kSeg2HubpReq0VmSysAperHigh + hb);
+		savedOut->l1TlbCntl  = hw.rdSeg2(hw.cookie, kSeg2HubpReq0VmL1TlbCntl + hb);
+		savedOut->vmpgConfig = hw.rdSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb);
+		savedOut->valid = (savedOut->sysAperLow != UINT32_MAX && savedOut->sysAperHi != UINT32_MAX &&
+		                   savedOut->l1TlbCntl != UINT32_MAX && savedOut->vmpgConfig != UINT32_MAX);
+	}
+	const uint32_t loReg = static_cast<uint32_t>((sysLowAddr >> 18) & kHubpVmSysAperMask);
+	const uint32_t hiReg = static_cast<uint32_t>((sysHighAddr >> 18) & kHubpVmSysAperMask);
+	bool ok = hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmSysAperLow + hb, loReg) &&
+	          hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmSysAperHigh + hb, hiReg) &&
+	          hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmL1TlbCntl + hb, kHubpVmL1TlbEnableVal);
+	if (ok && programVmpg) {
+		uint32_t vmpg = (static_cast<uint32_t>(bigkFragSize) & 0x1fu) << kHubpVmpgBigkFragShift;
+		if (hw.rdSeg2) {
+			const uint32_t cur = hw.rdSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb);
+			if (cur != UINT32_MAX) vmpg |= (cur & kHubpForceOneRowBit);
+		}
+		ok = hw.wrSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb, vmpg);
+	}
+	return ok;
+}
+
+inline bool restore_hubp_vm_regs(const rdna4det::Hw &hw, uint32_t pipe,
+                                 const HubpVmRegsSnapshot &saved) {
+	if (!hw.wrSeg2 || pipe >= rdna4det::kNumPipes || !saved.valid) return false;
+	const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
+	return hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmSysAperLow + hb, saved.sysAperLow) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmSysAperHigh + hb, saved.sysAperHi) &&
+	       hw.wrSeg2(hw.cookie, kSeg2HubpReq0VmL1TlbCntl + hb, saved.l1TlbCntl) &&
+	       hw.wrSeg2(hw.cookie, kSeg2Hubp0VmpgConfig + hb, saved.vmpgConfig);
+}
+
+// Programs DCHUBBUB DCN_VM_CONTEXT15_* in hardware order (START -> END -> CNTL ->
+// BASE_HI -> BASE_LO last, polling BASE_LO bit 0 when enabling).
+inline bool program_dcn_vm_context15(const rdna4det::Hw &hw, uint64_t rootWalkerPa,
+                                     uint64_t startPfn, uint64_t endPfn,
+                                     uint32_t depth, uint32_t blockSizeMinus9, bool enable) {
+	if (!hw.wrSeg2) return false;
+	const uint32_t startHi = enable ? static_cast<uint32_t>((startPfn >> 32) & 0xfu) : 0u;
+	const uint32_t startLo = enable ? static_cast<uint32_t>(startPfn & 0xffffffffu) : 0u;
+	const uint32_t endHi   = enable ? static_cast<uint32_t>((endPfn >> 32) & 0xfu) : 0u;
+	const uint32_t endLo   = enable ? static_cast<uint32_t>(endPfn & 0xffffffffu) : 0u;
+	const uint32_t cntl    = enable
+	                             ? (((depth & 0x3u) << kDcnVmCtxDepthShift) |
+	                                ((blockSizeMinus9 & 0xfu) << kDcnVmCtxBlockSizeShift))
+	                             : 0u;
+	const uint64_t baseVal = enable ? ((rootWalkerPa & 0x0000fffffffff000ull) | 1ull) : 0ull;
+	const uint32_t baseHi  = static_cast<uint32_t>(baseVal >> 32);
+	const uint32_t baseLo  = static_cast<uint32_t>(baseVal & 0xffffffffu);
+
+	if (!hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15StartHi, startHi) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15StartLo, startLo) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15EndHi, endHi) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15EndLo, endLo) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15Cntl, cntl) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15BaseHi, baseHi) ||
+	    !hw.wrSeg2(hw.cookie, kSeg2DcnVmCtx15BaseLo, baseLo)) {
+		return false;
+	}
+	if (!enable || !hw.rdSeg2) return true;
+	for (uint32_t i = 0u; i < 2000u; ++i) {
+		const uint32_t lo = hw.rdSeg2(hw.cookie, kSeg2DcnVmCtx15BaseLo);
+		if (lo != UINT32_MAX && (lo & 1u) != 0u) return true;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 5u);
+	}
+	return false;
+}
+
+struct DcnVmFaultSnapshot {
+	uint32_t status { 0u };
+	uint64_t addr   { 0ull };
+};
+
+inline bool read_dcn_vm_fault_status(const rdna4det::Hw &hw, DcnVmFaultSnapshot *out,
+                                     bool clearStatus = false) {
+	if (out) *out = DcnVmFaultSnapshot {};
+	if (!hw.rdSeg2) return false;
+	const uint32_t st  = hw.rdSeg2(hw.cookie, kSeg2DcnVmFaultStatus);
+	const uint32_t msb = hw.rdSeg2(hw.cookie, kSeg2DcnVmFaultAddrMsb);
+	const uint32_t lsb = hw.rdSeg2(hw.cookie, kSeg2DcnVmFaultAddrLsb);
+	if (st == UINT32_MAX) return false;
+	if (out) {
+		out->status = st;
+		if (msb != UINT32_MAX && lsb != UINT32_MAX) {
+			out->addr = (static_cast<uint64_t>(msb) << 32) | static_cast<uint64_t>(lsb);
+		}
+	}
+	if (clearStatus && hw.wrSeg2) {
+		const uint32_t cntl = hw.rdSeg2(hw.cookie, kSeg2DcnVmFaultCntl);
+		if (cntl != UINT32_MAX) {
+			(void)hw.wrSeg2(hw.cookie, kSeg2DcnVmFaultCntl, cntl | kDcnVmFaultClearBit);
+			(void)hw.wrSeg2(hw.cookie, kSeg2DcnVmFaultCntl, cntl & ~kDcnVmFaultClearBit);
+		}
+	}
+	return true;
 }
 
 inline bool compute_vready_at_or_after_vsync(uint32_t vStartup, uint32_t vUpdOff,

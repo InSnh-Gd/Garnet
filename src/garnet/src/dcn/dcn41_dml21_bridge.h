@@ -49,6 +49,8 @@ struct Input {
 	uint32_t count;
 	Stream streams[kMaxStreams];
 	bool enableFams2, enableSubVp;
+	bool gpuvmEnable = false;           // true when any active pipe scans via GPUVM (VMID 15)
+	uint32_t gpuvmPageSizeKbytes = 0u;  // 0 = SoC default (256 KiB), or explicit 4 / 256
 };
 
 // DCHUB register encodings, not time in nanoseconds.
@@ -84,6 +86,10 @@ struct PipeHubpRegs {
 	uint32_t refcycPerLineDeliveryL, refcycPerLineDeliveryC;
 	uint32_t dstYDeltaDrqLimit;
 	uint32_t minTtuVblank, qosLevelFlip;
+	uint32_t refcycPerVmGroupVblank, refcycPerVmReqVblank;
+	uint32_t refcycPerVmGroupFlip, refcycPerVmReqFlip;
+	uint8_t  pteBufferMode;
+	uint8_t  vmpgBigkFragSize;
 };
 
 constexpr uint32_t kMcacheIdUnassigned     = 0xFu;

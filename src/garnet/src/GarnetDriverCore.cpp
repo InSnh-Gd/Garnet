@@ -42,6 +42,8 @@
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "GarnetSmcOps.h"
 #include "GarnetUserClient.hpp"
+#include "amd/garnet_display_vm.h"
+#include "amd/garnet_display_vm_pure.h"
 #include "garnet_version.h"
 #include "syskc_latebind.hpp"
 #include "webkit_mmap_hook.hpp"
@@ -1396,6 +1398,23 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
+
+    // Opt-in MMHUB/DCN VMID 15 HUBP silicon probe (garnet-vmid15-probe=1).
+    // Runs strictly after both GMCInit (runStages) and rdna4dcn::attach(this)
+    // so MMHUB and DCN HUBP/OTG handles are both armed before probing.
+    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
+        uint32_t vmidProbeArg = 0u;
+        const bool vmidProbePresent = PE_parse_boot_argn("garnet-vmid15-probe", &vmidProbeArg, sizeof(vmidProbeArg));
+        if (garnetdispvm::probe_boot_arg_enabled(vmidProbePresent, vmidProbeArg)) {
+            const auto probeRes = amdgpu::run_mmhub_vmid15_probe(bringup);
+            char probeBuf[160];
+            snprintf(probeBuf, sizeof(probeBuf), "%s:%s:pf=0x%x:dcnvf=0x%x:uf=0x%x",
+                     probeRes.passed ? "PASS" : "FAIL",
+                     probeRes.reason ? probeRes.reason : "unknown",
+                     probeRes.mmhubFaultStatus, probeRes.dcnVmFaultStatus, probeRes.hubpUnderflow);
+            setProperty("Garnet,Vmid15Probe", probeBuf);
+        }
+    }
 
     // Mark display peer READY BEFORE exposing gReadyDriver so primary-fb / DDC-AUX
     // callers observing gReadyDriver immediately see an active display-peer gate.

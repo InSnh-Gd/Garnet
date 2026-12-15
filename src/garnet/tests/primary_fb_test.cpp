@@ -2365,6 +2365,20 @@ int main() {
 		expect(evalRotationScanoutAdmission(kRotate0, 0u, true, 1920u, 1080u, 3840u, 2160u, false) ==
 		       RotationScanoutMode::GeometryMismatch,
 		       "mismatched surface dimensions return GeometryMismatch");
+
+		// Modeset DML resize trigger must cover refresh-rate/pixel-clock changes at identical geometry.
+		expect(need_modeset_dml_resize(false, true, false, false, 1140000000ull, 268500000ull),
+		       "same-geometry 60Hz->240Hz DP pixel clock increase triggers DML resize");
+		expect(need_modeset_dml_resize(false, true, false, false, 268500000ull, 1140000000ull),
+		       "same-geometry 240Hz->60Hz DP pixel clock decrease triggers DML resize");
+		expect(need_modeset_dml_resize(true, false, false, false, 148500000ull, 148500000ull),
+		       "geometry change triggers DML resize");
+		expect(need_modeset_dml_resize(false, true, true, false, 148500000ull, 148500000ull),
+		       "DP ODM entry triggers DML resize");
+		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 268500000ull),
+		       "identical geometry/clock non-ODM skips resize path");
+		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),
+		       "unknown prior pixel clock does not spuriously trigger resize");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

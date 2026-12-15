@@ -4,6 +4,8 @@
 #include "dcn_internal.hpp"
 #include "GarnetDisplayNub.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "amd/garnet_display_vm.h"
+#include "dcn41_fams2_runtime_pure.h"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn_hdmi_modeset.h"
 #include "dcn_multihead.h"
@@ -1047,6 +1049,7 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
             }
             return dcn_rreg(st, absDw);
         };
+        rdna4fams2rt::DcnVmFaultSnapshot dcnVmFlt {};
         if (selectorArg == 2ull) {
             rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
             if (lease.ok) {
@@ -1062,11 +1065,14 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
                     return st->allow.refused == refBefore;
                 };
                 hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/true);
+                (void)rdna4fams2rt::read_dcn_vm_fault_status(detHw, &dcnVmFlt, /*clear=*/true);
             } else {
                 hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/false);
+                (void)rdna4fams2rt::read_dcn_vm_fault_status(detHw, &dcnVmFlt, /*clear=*/false);
             }
         } else {
             hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/false);
+            (void)rdna4fams2rt::read_dcn_vm_fault_status(detHw, &dcnVmFlt, /*clear=*/false);
         }
         RDNA4LOG("dcn-state: hubp-underflow active=%#x uf=%#x clr=%#x flags=[%u,%u,%u,%u]",
                  static_cast<unsigned>(hubpUf.activeMask),
@@ -1076,6 +1082,16 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
                  static_cast<unsigned>(hubpUf.flags[1]),
                  static_cast<unsigned>(hubpUf.flags[2]),
                  static_cast<unsigned>(hubpUf.flags[3]));
+
+        const uint32_t mmhubPf = amdgpu::display_vm_read_mmhub_fault_status();
+        RDNA4LOG("dcn-state: vm-fault mmhub=%#x dcn=%#x(st=%#x vmid=%u tr=%u lvl=%u pipe=%u) addr=%#llx",
+                 mmhubPf, dcnVmFlt.status,
+                 dcnVmFlt.status & 0xFFFFu,
+                 (dcnVmFlt.status >> 16) & 0xFu,
+                 (dcnVmFlt.status >> 20) & 0xFu,
+                 (dcnVmFlt.status >> 24) & 0x3u,
+                 (dcnVmFlt.status >> 26) & 0xFu,
+                 static_cast<unsigned long long>(dcnVmFlt.addr));
     }
 
     if (selectorArg == 1ull) {
@@ -1136,7 +1152,7 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     if (enable) {
         if (!owner || !owner->interruptsArmed()) return false;
         if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
-        if (__atomic_load_n(&gDcn.primaryVblStorm.tripped, __ATOMIC_ACQUIRE)) return false;
+        (void)rdna4vbl::prepare_storm_for_enable(gDcn.primaryVblStorm, true);
         if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) && gDcn.primaryVblOtg == otg) {
             return true;
         }
@@ -1153,10 +1169,12 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
         return false;
     };
 
-    for (uint32_t retry = 0u; retry < 25u; ++retry) {
+    for (uint32_t retry = 0u; retry < rdna4vbl::kVblLeaseMaxRetries; ++retry) {
         rdna4_display_fast_txn lease(false);
         if (!lease.ok) {
-            IODelay(100u);
+            const uint32_t waitUs = rdna4vbl::vbl_irq_lease_retry_wait_us(retry);
+            if (waitUs >= 1000u) IOSleep(waitUs / 1000u);
+            else if (waitUs > 0u) IODelay(waitUs);
             continue;
         }
 
@@ -1206,7 +1224,7 @@ bool secondaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     if (enable) {
         if (!owner || !owner->interruptsArmed()) return false;
         if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(owner) != 0u) return false;
-        if (__atomic_load_n(&gDcn.secondaryVblStorm[otg].tripped, __ATOMIC_ACQUIRE)) return false;
+        (void)rdna4vbl::prepare_storm_for_enable(gDcn.secondaryVblStorm[otg], true);
         if ((__atomic_load_n(&gDcn.secondaryVblMask, __ATOMIC_ACQUIRE) & bit) != 0u) {
             return true;
         }
@@ -1225,10 +1243,12 @@ bool secondaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
         return false;
     };
 
-    for (uint32_t retry = 0u; retry < 25u; ++retry) {
+    for (uint32_t retry = 0u; retry < rdna4vbl::kVblLeaseMaxRetries; ++retry) {
         rdna4_display_fast_txn lease(false);
         if (!lease.ok) {
-            IODelay(100u);
+            const uint32_t waitUs = rdna4vbl::vbl_irq_lease_retry_wait_us(retry);
+            if (waitUs >= 1000u) IOSleep(waitUs / 1000u);
+            else if (waitUs > 0u) IODelay(waitUs);
             continue;
         }
 

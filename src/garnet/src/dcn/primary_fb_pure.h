@@ -1949,4 +1949,13 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 	return p;
 }
 
+inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
+                                    bool useOdmCombine, bool wasOdmCombined,
+                                    uint64_t targetPixClkHz, uint64_t curPixClkHz) {
+    if (geomChanged) return true;
+    if (isDp && (useOdmCombine || wasOdmCombined)) return true;
+    if (curPixClkHz > 0ull && targetPixClkHz != curPixClkHz) return true;
+    return false;
+}
+
 }  // namespace rdna4fbprimary
