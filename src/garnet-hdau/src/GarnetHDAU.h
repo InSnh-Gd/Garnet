@@ -183,6 +183,9 @@ private:
 	bool fBindStarted { false };
 	bool fDormant { false };
 	bool fInterestedRegistered { false };
+	bool fIommuActive { false };
+	bool fIommuDomainBound { false };
+	char fIommuMapperName[64] { "none" };
 
 	volatile uint32_t fReady { 0u };
 	volatile uint32_t fStopping { 0u };

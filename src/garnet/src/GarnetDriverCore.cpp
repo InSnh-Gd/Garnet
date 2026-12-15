@@ -36,6 +36,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sysmem.h"
 #include "amd/garnet_boot_seq_pure.h"
+#include "amd/garnet_dma_mapper.h"
 #include "amd/garnet_fan_control.hpp"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_trace_ring.hpp"
@@ -1072,9 +1073,25 @@ bool GarnetDriver::start(IOService *provider) {
     }
     amdgpu::sysmem_ramtop_init();
 
+    // Bind device-level AppleVTD IOMapper (PCI Function 0) before any DMA allocation.
+    // Fails closed if garnet-iommu=0 is set while macOS AppleVTD is active.
+    const kern_return_t iommuKr = amdgpu::dma_mapper_init(pciDevice);
+    setProperty("Garnet,IommuActive", amdgpu::dma_mapper_is_active());
+    setProperty("Garnet,IommuDomainBound", amdgpu::dma_mapper_is_domain_bound());
+    setProperty("Garnet,IommuMapperName", amdgpu::dma_mapper_name());
+    setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(amdgpu::dma_mapper_mode()));
+    if (iommuKr != kIOReturnSuccess) {
+        RDNA4LOG("start: AppleVTD IOMapper init refused (kr=0x%x) — failing closed", (unsigned)iommuKr);
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
+        releaseBootHoldOnFail();
+        return false;
+    }
+
     // Arm the NVRAM boot-failure watchdog and hard boot-hang deadline before touching GPU MMIO/BARs.
     if (!garnet_arm_boot_watchdog_once(this)) {
         RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         releaseBootHoldOnFail();
@@ -1086,6 +1103,7 @@ bool GarnetDriver::start(IOService *provider) {
     pmLock          = IOLockAlloc();
     if (!displayPeerLock || !pmLock) {
         garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         releaseBootHoldOnFail();
@@ -1135,6 +1153,7 @@ bool GarnetDriver::start(IOService *provider) {
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
         garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
@@ -1153,6 +1172,7 @@ bool GarnetDriver::start(IOService *provider) {
         RDNA4LOG("start: IP discovery failed");
         unmapBars();
         garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
@@ -1173,6 +1193,7 @@ bool GarnetDriver::start(IOService *provider) {
         vramBase = 0ull;
         unmapBars();
         garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
@@ -1195,6 +1216,7 @@ bool GarnetDriver::start(IOService *provider) {
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
@@ -1383,6 +1405,7 @@ void GarnetDriver::stop(IOService *provider) {
         ? (leasesDrained ? amdgpu::bringup_teardown(bringup) : kIOReturnBusy)
         : kIOReturnSuccess;
     if (leasesDrained && tdKr == kIOReturnSuccess) {
+        amdgpu::dma_mapper_teardown();
         if (linkAlive) {
             restorePcieAtomicReq();
         }

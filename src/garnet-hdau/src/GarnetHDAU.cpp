@@ -9,6 +9,7 @@
 
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOUserClient.h>
@@ -17,6 +18,7 @@
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
@@ -24,6 +26,7 @@
 #include <sys/kauth.h>
 
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_dma_mapper_pure.h"
 #include "amd/garnet_pci_util.hpp"
 #include "dcn/GarnetAudioRate.h"
 #include "GarnetHDAUUserClient.h"
@@ -176,15 +179,30 @@ bool allocDmaBuffer(IOBufferMemoryDescriptor **outMd, void **outCpu,
 	return true;
 }
 
-// Translate a prepared DMA buffer into its controller-visible address. The
-// command is retained for the lifetime of the buffer so an IOMMU mapping, if
-// one exists, stays live for the whole stream.
+// Translate a prepared DMA buffer into its controller-visible address bound to
+// PCI Function 1's own IOMapper (multi-DRHD safe). The command is retained and
+// kept prepared for the entire lifetime of the buffer so the AppleVTD IOVA
+// mapping stays live across stream operations; copyMapperForDevice() is
+// immediately released after withSpecification() retains its own reference.
 bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
+                   IOPCIDevice *pci, bool iommuActive,
                    uint32_t addressBits, uint64_t *outAddress) {
 	if (!outCmd || !md || !outAddress) return false;
+	IOMapper::checkForSystemMapper();
+	IOMapper *devMapper = pci ? IOMapper::copyMapperForDevice(pci) : nullptr;
+	IOMapper *effectiveMapper = devMapper ? devMapper : (iommuActive ? IOMapper::gSystem : nullptr);
+	if (iommuActive && !effectiveMapper) {
+		if (devMapper) devMapper->release();
+		HDA_LOG("DMA map refused: AppleVTD active but no IOMapper bound for Function 1\n");
+		return false;
+	}
 	IODMACommand *cmd = IODMACommand::withSpecification(
 	    kIODMACommandOutputHost64, static_cast<UInt8>(addressBits), 0,
-	    IODMACommand::kMapped, 0, 128);
+	    IODMACommand::kMapped, 0, 128, effectiveMapper, nullptr);
+	if (devMapper) {
+		devMapper->release();
+		devMapper = nullptr;
+	}
 	if (!cmd) return false;
 	if (cmd->setMemoryDescriptor(md, false) != kIOReturnSuccess) {
 		cmd->release();
@@ -201,11 +219,12 @@ bool mapDmaAddress(IODMACommand **outCmd, IOBufferMemoryDescriptor *md,
 	UInt32 segments = 1;
 	const kern_return_t kr = cmd->gen64IOVMSegments(&offset, &seg, &segments);
 	if (kr != kIOReturnSuccess || segments != 1 || offset < length ||
-	    seg.fLength < length || seg.fIOVMAddr == 0ull ||
-	    (seg.fIOVMAddr & 127ull) != 0ull) {
-		HDA_LOG("DMA map failed kr=%#x segs=%u off=%llu len=%llu/%llu\n",
+	    !garnet_dma::validate_dma_segment(seg.fIOVMAddr, seg.fLength, length, 128ull,
+	                                      static_cast<uint8_t>(addressBits))) {
+		HDA_LOG("DMA map failed kr=%#x segs=%u off=%llu len=%llu/%llu addr=%#llx\n",
 		        kr, segments, (unsigned long long)offset,
-		        (unsigned long long)seg.fLength, (unsigned long long)length);
+		        (unsigned long long)seg.fLength, (unsigned long long)length,
+		        (unsigned long long)seg.fIOVMAddr);
 		(void)cmd->complete();
 		(void)cmd->clearMemoryDescriptor(false);
 		cmd->release();
@@ -339,14 +358,15 @@ bool GarnetHDAU::initBuffers() {
 	fCtrl->version = GARNET_HDA_UC_VERSION;
 
 	const uint32_t bits = fCaps.ok64 ? 64u : 32u;
-	if (!mapDmaAddress(&fCmdDma, fCmdBuf, bits, &fCmdPhys) ||
-	    !mapDmaAddress(&fPcmDma, fPcmBuf, bits, &fPcmPhys) ||
-	    !mapDmaAddress(&fBdlDma, fBdlBuf, bits, &fBdlPhys)) {
+	if (!mapDmaAddress(&fCmdDma, fCmdBuf, fPci, fIommuActive, bits, &fCmdPhys) ||
+	    !mapDmaAddress(&fPcmDma, fPcmBuf, fPci, fIommuActive, bits, &fPcmPhys) ||
+	    !mapDmaAddress(&fBdlDma, fBdlBuf, fPci, fIommuActive, bits, &fBdlPhys)) {
 		return false;
 	}
-	HDA_LOG("DMA cmd=%#llx pcm=%#llx bdl=%#llx (%u-bit)\n",
+	HDA_LOG("DMA cmd=%#llx pcm=%#llx bdl=%#llx (%u-bit, iommu=%u domainBound=%u mapper=%s)\n",
 	        (unsigned long long)fCmdPhys, (unsigned long long)fPcmPhys,
-	        (unsigned long long)fBdlPhys, bits);
+	        (unsigned long long)fBdlPhys, bits,
+	        fIommuActive ? 1u : 0u, fIommuDomainBound ? 1u : 0u, fIommuMapperName);
 	return true;
 }
 
@@ -1278,6 +1298,39 @@ bool GarnetHDAU::start(IOService *provider) {
 	fGpuPci = gpuSib;
 	if (!fPci->open(this)) {
 		HDA_LOG("IOPCIDevice open failed\n");
+		teardown();
+		return false;
+	}
+
+	// Probe PCI Function 1's independent AppleVTD IOMapper before any DMA buffer mapping.
+	// Fails closed if garnet-iommu=0 is set while macOS AppleVTD is active.
+	IOMapper::checkForSystemMapper();
+	uint32_t iommuArg = 1u;
+	const bool iommuArgPresent = PE_parse_boot_argn("garnet-iommu", &iommuArg, sizeof(iommuArg));
+	IOMapper *sysMapper = IOMapper::gSystem;
+	IOMapper *devMapper = IOMapper::copyMapperForDevice(fPci);
+	const garnet_dma::MapperPolicyDecision iommuDec = garnet_dma::resolve_mapper_policy(
+	    iommuArgPresent, iommuArg, sysMapper != nullptr, devMapper != nullptr);
+	IOMapper *chosenMapper = devMapper ? devMapper : sysMapper;
+	if (chosenMapper) {
+		const OSMetaClass *mc = chosenMapper->getMetaClass();
+		const char *cls = (mc && mc->getClassName()) ? mc->getClassName() : "IOMapper";
+		strlcpy(fIommuMapperName, cls, sizeof(fIommuMapperName));
+	} else {
+		strlcpy(fIommuMapperName, "none", sizeof(fIommuMapperName));
+	}
+	if (devMapper) {
+		devMapper->release();
+		devMapper = nullptr;
+	}
+	fIommuActive = iommuDec.iommuActive;
+	fIommuDomainBound = iommuDec.domainBound;
+	setProperty("Garnet,IommuActive", fIommuActive);
+	setProperty("Garnet,IommuDomainBound", fIommuDomainBound);
+	setProperty("Garnet,IommuMapperName", fIommuMapperName);
+	setProperty("Garnet,IommuStatus", garnet_dma::mapper_mode_name(iommuDec.mode));
+	if (!iommuDec.admitLoad) {
+		HDA_LOG("FAIL-CLOSED: garnet-iommu=0 specified while AppleVTD IOMapper is active on Function 1\n");
 		teardown();
 		return false;
 	}

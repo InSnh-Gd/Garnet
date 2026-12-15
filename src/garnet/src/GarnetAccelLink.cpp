@@ -61,6 +61,7 @@ namespace {
 struct Dev {
     uint32_t                    magic;
     IOBufferMemoryDescriptor   *md;
+    amdgpu::GarnetDmaMapping    stampDma;
     volatile uint32_t          *va;
     void                       *accel; // identity only (not retained)
 };
@@ -309,15 +310,18 @@ void *op_device_open(void *accel, void *provider) {
         md->release();
         return nullptr;
     }
-    IOByteCount segLen = 0;
-    const addr64_t stampPhys = md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    amdgpu::GarnetDmaMapping stampDma {};
+    const kern_return_t dmaKr = stampDma.mapContiguous(
+        md, garnetmetal::kStampBytes, 4096ull, garnet_dma::kGpuDmaAddressBits);
+    const uint64_t stampIova = stampDma.contiguousIova;
     void *cpu = md->getBytesNoCopy();
-    if (!cpu || !garnetmetal::stamp_page_ok(static_cast<uint64_t>(stampPhys),
-                                            static_cast<uint64_t>(segLen),
-                                            static_cast<uint64_t>(md->getLength()))) {
-        MNLOG("device_open: stamp page unusable (phys %#llx seg %llu len %llu)",
-              (unsigned long long)stampPhys, (unsigned long long)segLen,
+    if (dmaKr != kIOReturnSuccess || !stampDma.valid() || !cpu ||
+        !garnetmetal::stamp_page_ok(stampIova, stampDma.mappedBytes,
+                                    static_cast<uint64_t>(md->getLength()))) {
+        MNLOG("device_open: stamp page unusable (kr=%#x iova %#llx len %llu)",
+              (unsigned)dmaKr, (unsigned long long)stampIova,
               (unsigned long long)md->getLength());
+        stampDma.release();
         md->complete();
         md->release();
         return nullptr;
@@ -327,18 +331,21 @@ void *op_device_open(void *accel, void *provider) {
     IOLockLock(gLinkLock);
     if (__atomic_load_n(&gDev, __ATOMIC_ACQUIRE) != nullptr || !garnet_boot_linking()) {
         IOLockUnlock(gLinkLock);
+        stampDma.release();
         md->complete();
         md->release();
         return nullptr;
     }
     Dev *d = &gStaticDev;
     d->md = md;
+    d->stampDma = stampDma;
     d->va = static_cast<volatile uint32_t *>(cpu);
     d->accel = accel;
     __atomic_store_n(&d->magic, kDevMagic, __ATOMIC_RELEASE);
     __atomic_store_n(&gDev, d, __ATOMIC_RELEASE);
     IOLockUnlock(gLinkLock);
-    MNLOG("device_open: stamp page phys %#llx kva %p", (unsigned long long)stampPhys, cpu);
+    MNLOG("device_open: stamp page iova %#llx kva %p (iommu=%u)",
+          (unsigned long long)stampIova, cpu, stampDma.iommuMapped ? 1u : 0u);
     return d;
 }
 
@@ -348,6 +355,7 @@ void op_device_close(void *ctx) {
     ensure_link_lock();
     IOService *acc = nullptr;
     IOBufferMemoryDescriptor *md = nullptr;
+    amdgpu::GarnetDmaMapping stampDma {};
     if (gLinkLock) {
         IOLockLock(gLinkLock);
         if (d != __atomic_load_n(&gDev, __ATOMIC_ACQUIRE) || d->magic != kDevMagic) {
@@ -361,6 +369,8 @@ void op_device_close(void *ctx) {
         __atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
         md = d->md;
         d->md = nullptr;
+        stampDma = d->stampDma;
+        d->stampDma = amdgpu::GarnetDmaMapping {};
         acc = gAccel;
         gAccel = nullptr;
         IOLockUnlock(gLinkLock);
@@ -372,12 +382,17 @@ void op_device_close(void *ctx) {
         __atomic_store_n(&d->va, static_cast<volatile uint32_t *>(nullptr), __ATOMIC_RELEASE);
         md = d->md;
         d->md = nullptr;
+        stampDma = d->stampDma;
+        d->stampDma = amdgpu::GarnetDmaMapping {};
     }
     rdna4disp_on_unlink();
     if (acc) acc->release();
+    stampDma.release(amdgpu::n1c_hung());
     if (md) {
-        md->complete();
-        md->release();
+        if (!amdgpu::n1c_hung()) {
+            md->complete();
+            md->release();
+        }
     }
     MNLOG("device_close");
 }

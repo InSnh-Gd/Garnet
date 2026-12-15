@@ -10,12 +10,15 @@
 #include <stdint.h>
 #include <IOKit/IOReturn.h>
 
+#include "garnet_dma_mapper.h"
+
 class IOBufferMemoryDescriptor;
 
 namespace amdgpu {
 
 struct SysMem {
     IOBufferMemoryDescriptor *md   { nullptr };
+    GarnetDmaMapping          dma  {};
     void                     *cpu  { nullptr };
     uint64_t                  bus  { 0 };
     uint64_t                  size { 0 };
