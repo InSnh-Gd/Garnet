@@ -106,6 +106,21 @@ class SyncVersionTests(unittest.TestCase):
 
         rc1 = {**BASE_VER, "channel": "rc", "prerelease": "rc.2"}
         self.assertEqual(sv.format_apple_kext_version(rc1), "0.3.0b2")
+        self.assertEqual(sv.format_display_version(rc1), "0.3.0-rc.2")
+
+        beta1 = {
+            **BASE_VER,
+            "semver": {"major": 0, "minor": 2, "patch": 7},
+            "channel": "beta",
+            "prerelease": "b1",
+            "bundle_build": 207,
+        }
+        self.assertEqual(sv.format_apple_kext_version(beta1), "0.2.7b1")
+        self.assertEqual(sv.format_display_version(beta1), "0.2.7b1")
+
+        beta_dot = {**beta1, "prerelease": "beta.3"}
+        self.assertEqual(sv.format_apple_kext_version(beta_dot), "0.2.7b3")
+        self.assertEqual(sv.format_display_version(beta_dot), "0.2.7-beta.3")
 
         alpha1 = {**BASE_VER, "channel": "cutting-edge", "prerelease": "alpha.1"}
         self.assertEqual(sv.format_apple_kext_version(alpha1), "0.3.0a1")
@@ -207,6 +222,38 @@ class SyncVersionTests(unittest.TestCase):
             self.assertEqual(
                 sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--expect-tag", "v0.3.1"]),
                 1,
+            )
+
+    def test_beta_channel_sync_and_kext_parity(self) -> None:
+        beta_ver = {
+            **BASE_VER,
+            "semver": {"major": 0, "minor": 2, "patch": 7},
+            "channel": "beta",
+            "prerelease": "b1",
+            "bundle_build": 207,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fixture_repo(root, beta_ver)
+            (root / "src/garnet/VERSION").write_text("0.2.6\n", encoding="utf-8")
+            (root / "src/garnet/src/garnet_version.h").write_text(
+                '#define GARNET_KEXT_VERSION_STR "0.2.7b1"\n#define GARNET_KEXT_BUILD 207u\n',
+                encoding="utf-8",
+            )
+            sha = "7" * 40
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--generate", "--sync-plists"]),
+                0,
+            )
+            self.assertEqual((root / "src/garnet/VERSION").read_text(encoding="utf-8").strip(), "0.2.7b1")
+            garnet_plist = plistlib.loads((root / "src/garnet/Info.plist").read_bytes())
+            self.assertEqual(garnet_plist["CFBundleShortVersionString"], "0.2.7")
+            self.assertEqual(garnet_plist["CFBundleVersion"], "0.2.7b1")
+            self.assertEqual(garnet_plist["GarnetDisplayVersion"], "0.2.7b1")
+            self.assertEqual(garnet_plist["GarnetChannel"], "beta")
+            self.assertEqual(
+                sv.main(["--repo-root", str(root), "--git-sha", sha, "--check", "--strict-bundles"]),
+                0,
             )
 
     def test_invalid_schemas_rejected(self) -> None:

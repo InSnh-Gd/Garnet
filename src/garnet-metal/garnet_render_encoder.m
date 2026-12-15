@@ -390,6 +390,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     uint64_t _vAttAliasMask[2];
     uint64_t _fAttAliasMask[2];
     BOOL _passAttAliased;
+    BOOL _pendingFenceBarrier;
 }
 
 + (void)load {
@@ -3654,8 +3655,12 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
-    [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE && !_inPass)];
-    if (_vkCmd != VK_NULL_HANDLE) _hasStorageWrite = YES;
+    if (_vkCmd != VK_NULL_HANDLE && _inPass) {
+        _pendingFenceBarrier = YES;
+        [_cb rdna4UpdateFence:fence emitBarrier:NO];
+    } else {
+        [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
+    }
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
@@ -3923,7 +3928,8 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     }
     [_passBoundTexs removeAllObjects];
     [_passWrittenTexs removeAllObjects];
-    if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
+    if ((_hasStorageWrite || _pendingFenceBarrier) && _vkCmd != VK_NULL_HANDLE) {
+        _pendingFenceBarrier = NO;
         rdna4_full_barrier(_vkCmd);
     }
 }
@@ -4452,7 +4458,8 @@ static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuff
     }
     [_passBoundTexs removeAllObjects];
     [_passWrittenTexs removeAllObjects];
-    if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
+    if ((_hasStorageWrite || _pendingFenceBarrier) && _vkCmd != VK_NULL_HANDLE) {
+        _pendingFenceBarrier = NO;
         rdna4_full_barrier(_vkCmd);
     }
     [_cb rdna4NotePendingBarrier:(GARNET_SEG_DIRTY_GRAPHICS |

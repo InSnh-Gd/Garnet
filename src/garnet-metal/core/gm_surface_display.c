@@ -381,7 +381,7 @@ static void gm_vs_release_evicted_outside_lock(gm_vram_surf_cache_t *vc,
         evict_release(evict_owner);
     }
     if (evict_img != VK_NULL_HANDLE || (evict_mem && evict_mem->mem != VK_NULL_HANDLE)) {
-        uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+        uint64_t sub = gm_memory_pool_retire_serial(vc->pool);
         if (evict_mem && evict_mem->mem != VK_NULL_HANDLE)
             gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem->size);
         gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE,
@@ -1624,8 +1624,10 @@ static void gm_shadow_fence_defer_reap(gm_shadow_fence_cache_t *c,
                                        gm_shadow_fence_reap_t *evict_node) {
     if (!c || !evict_node) return;
     if (c->pool) {
-        /* Retire after submitted_serial + 1 so any concurrently encoding CB finishes first. */
-        uint64_t ser = atomic_load_explicit(&c->pool->submitted_serial, memory_order_acquire) + 1ull;
+        /* Retire after at least submitted_serial + 1 (and past all active encoding CBs). */
+        uint64_t ret_ser = gm_memory_pool_retire_serial(c->pool);
+        uint64_t min_ser = atomic_load_explicit(&c->pool->submitted_serial, memory_order_seq_cst) + 1ull;
+        uint64_t ser = (ret_ser > min_ser) ? ret_ser : min_ser;
         gm_memory_pool_defer_callback(c->pool, gm_shadow_fence_reap_cb, evict_node, ser);
     } else {
         gm_shadow_fence_reap_cb(evict_node);

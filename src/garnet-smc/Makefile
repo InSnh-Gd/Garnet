@@ -60,7 +60,7 @@ DARWIN_TRIPLE := -target x86_64-apple-macos11.0
 KERNEL_DEFS := \
 	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
 	-DAPPLE -DNeXT -D_FORTIFY_SOURCE=0 \
-	-DPRODUCT_NAME=SMCGarnetGPU -DMODULE_VERSION=0.2.6 \
+	-DPRODUCT_NAME=SMCGarnetGPU -DMODULE_VERSION=0.2.7 \
 	-DLILU_CUSTOM_KMOD_INIT=1 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_USE_KEXT_VERSION=1
 
 KERNEL_COMMON_FLAGS := \
@@ -134,9 +134,13 @@ $(KEXT_EXEC): $(OBJS)
 
 $(KEXT_PLST): Info.plist
 	@mkdir -p $(dir $@)
-	@python3 -c 'import plistlib, sys; \
+	@python3 -c 'import plistlib, re, sys; \
 		p = plistlib.load(open(sys.argv[1], "rb")); \
-		v = lambda s: tuple(int(x) for x in str(s).split(".")); \
+		st = {"d": 0, "a": 1, "b": 2, None: 3}; \
+		def v(s): \
+			m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:([dab])(\d+))?", str(s)); \
+			assert m, f"invalid kext version: {s}"; \
+			return (int(m[1]), int(m[2]), int(m[3]), st[m[4]], int(m[5] or 0)); \
 		cv, bv = p.get("OSBundleCompatibleVersion"), p.get("CFBundleVersion"); \
 		(sys.stderr.write(f"error: OSBundleCompatibleVersion ({cv}) > CFBundleVersion ({bv})\n"), sys.exit(1)) if (cv and bv and v(cv) > v(bv)) else None' $<
 	cp $< $@

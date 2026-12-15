@@ -21,7 +21,7 @@ from typing import Any
 
 
 SCHEMA_VERSION = "garnet-version-v1"
-VALID_CHANNELS = ("stable", "rc", "cutting-edge")
+VALID_CHANNELS = ("stable", "rc", "beta", "cutting-edge")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 PRERELEASE_RE = re.compile(r"^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$")
 APPLE_KEXT_VERS_RE = re.compile(
@@ -37,6 +37,8 @@ DARWIN_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 BUNDLE_PLISTS: tuple[tuple[str, str], ...] = (
     ("src/garnet/Info.plist", "kext"),
     ("src/garnet-accel/Info.plist", "kext"),
+    ("src/garnet-hdau/Info.plist", "kext"),
+    ("src/garnet-smc/Info.plist", "kext"),
     ("src/garnet-pci-compat/Info.plist", "kext"),
     ("src/garnet-metal/Info.plist", "bundle"),
     ("src/garnet-display-audio/Info.plist", "bundle"),
@@ -165,6 +167,14 @@ def format_apple_kext_version(ver: dict[str, Any]) -> str:
         if not (1 <= stage <= 255):
             raise VersionError(f"rc stage number must be 1..255, got {stage}")
         out = f"{short}b{stage}"
+    elif channel == "beta":
+        m = re.fullmatch(r"(?:beta\.|b)(\d+)", pre)
+        if not m:
+            raise VersionError(f"beta channel prerelease must match 'bN' or 'beta.N', got {pre!r}")
+        stage = int(m.group(1))
+        if not (1 <= stage <= 255):
+            raise VersionError(f"beta stage number must be 1..255, got {stage}")
+        out = f"{short}b{stage}"
     else:
         m_alpha = re.fullmatch(r"alpha\.(\d+)", pre)
         m_beta = re.fullmatch(r"beta\.(\d+)", pre)
@@ -193,6 +203,8 @@ def format_display_version(
         if not git_sha_short or not re.fullmatch(r"[0-9a-f]{7,40}", git_sha_short):
             raise VersionError(f"invalid git short sha for CE stamp: {git_sha_short!r}")
         return f"{short}-ce.{ce_stamp}.{git_sha_short[:7]}"
+    if ver["channel"] == "beta" and re.fullmatch(r"b\d+", ver["prerelease"]):
+        return f"{short}{ver['prerelease']}"
     if ver["prerelease"]:
         return f"{short}-{ver['prerelease']}"
     return short
@@ -311,6 +323,13 @@ def check_garnet_kext_internal_parity(repo_root: Path) -> list[str]:
         return errors
 
     ver_str = ver_file.read_text(encoding="utf-8").strip()
+    if not APPLE_KEXT_VERS_RE.fullmatch(ver_str):
+        errors.append(f"src/garnet/VERSION violates Apple kext version format: {ver_str!r}")
+        return errors
+    short_m = re.match(r"^(\d+\.\d+\.\d+)", ver_str)
+    assert short_m is not None
+    short_str = short_m.group(1)
+
     hdr_text = hdr_file.read_text(encoding="utf-8")
     m = re.search(r'GARNET_KEXT_VERSION_STR\s+"([^"]+)"', hdr_text)
     if not m or m.group(1) != ver_str:
@@ -318,9 +337,10 @@ def check_garnet_kext_internal_parity(repo_root: Path) -> list[str]:
             f"src/garnet/src/garnet_version.h ({m.group(1) if m else None}) != src/garnet/VERSION ({ver_str})"
         )
     plist = plistlib.loads(plist_file.read_bytes())
-    if plist.get("CFBundleShortVersionString") != ver_str or plist.get("CFBundleVersion") != ver_str:
+    if plist.get("CFBundleShortVersionString") != short_str or plist.get("CFBundleVersion") != ver_str:
         errors.append(
-            f"src/garnet/Info.plist ({plist.get('CFBundleShortVersionString')}/{plist.get('CFBundleVersion')}) != src/garnet/VERSION ({ver_str})"
+            f"src/garnet/Info.plist ({plist.get('CFBundleShortVersionString')}/{plist.get('CFBundleVersion')}) "
+            f"!= src/garnet/VERSION ({short_str}/{ver_str})"
         )
     return errors
 
@@ -446,7 +466,7 @@ def sync_plists(repo_root: Path, meta: dict[str, Any]) -> list[str]:
 
     ver_file = repo_root / "src/garnet/VERSION"
     if ver_file.is_file():
-        ver_file.write_text(short + "\n", encoding="utf-8")
+        ver_file.write_text(kext_ver + "\n", encoding="utf-8")
         updated.append("src/garnet/VERSION")
     return updated
 

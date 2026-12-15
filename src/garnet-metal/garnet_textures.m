@@ -734,7 +734,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     if (winner) {
         gm_fast_mutex_unlock(&g_texRegMu);
         gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot,
-                                atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
+                                gm_memory_pool_retire_serial(&RDNA4P.core));
         return winner;
     }
     if (!g_v4Textures) g_v4Textures = [NSMapTable strongToWeakObjectsMapTable];
@@ -774,7 +774,7 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex) {
     if (winBase) {
         gm_fast_mutex_unlock(&g_texRegMu);
         rdna4_v4_bindless_retire_level_run(
-            runId, atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
+            runId, gm_memory_pool_retire_serial(&RDNA4P.core));
         return winBase;
     }
     tex->_v4LevelRunCount = runId;
@@ -831,7 +831,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
         }
     }
     if (!slot && !runId && !extraSlots.count) return 0ull;
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (slot) gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);
     if (runId) rdna4_v4_bindless_retire_level_run(runId, ser);
     for (NSNumber *sNum in extraSlots) {
@@ -2464,8 +2464,11 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     slice.core.offset = slice.off;
                     slice.core.size = slice.size;
                     slice.core.reused = true;
-                    if (!rdna4_mem_zero_reused(&slice)) {
+                    BOOL usedGpu = NO;
+                    if (!rdna4_mem_zero_reused_ex(&slice, NO, &usedGpu)) {
                         allocOk = false;
+                    } else if (!usedGpu && slice.devLocal && slice.map) {
+                        atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
                     }
                 } else if (allocOk) {
                     slice.off += (VkDeviceSize)off;
@@ -2511,11 +2514,15 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 if (!acquired && dedicated && !requiresDedicated) {
                     acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
                 }
-                if (!acquired || (!_memoryless && !skipZero && !rdna4_mem_zero_reused(&_mem)) ||
+                BOOL zeroUsedGpu = NO;
+                if (!acquired || (!_memoryless && !skipZero && !rdna4_mem_zero_reused_ex(&_mem, NO, &zeroUsedGpu)) ||
                     vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
                     rdna4_mem_free(&_mem);
                     vk->destroy_image(RDNA4R.dev, image, NULL);
                     return nil;
+                }
+                if (!_memoryless && !skipZero && _mem.core.reused && !zeroUsedGpu && _mem.devLocal && _mem.map) {
+                    atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
                 }
             }
         }
@@ -2783,11 +2790,15 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
             if (!acquired && dedicated && !requiresDedicated) {
                 acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
             }
-            if (!acquired || (!_memoryless && !rdna4_mem_zero_reused(&_mem)) ||
+            BOOL zeroUsedGpu = NO;
+            if (!acquired || (!_memoryless && !rdna4_mem_zero_reused_ex(&_mem, NO, &zeroUsedGpu)) ||
                 vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
                 rdna4_mem_free(&_mem);
                 vk->destroy_image(RDNA4R.dev, image, NULL);
                 return nil;
+            }
+            if (!_memoryless && _mem.core.reused && !zeroUsedGpu && _mem.devLocal && _mem.map) {
+                atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
             }
             VkImageViewCreateInfo vci = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -4219,7 +4230,7 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
         rdna4_shadow_fence_release(_shadowFenceToken);
         _shadowFenceHeld = NO;
     }
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (_ioAccelSharedVram) {
         /* Defer RADV VkImageView(s), VkImage, and VkDeviceMemory (unmap VA + RDNA4N_SEL_BOFREE)
          * at submitted_serial so in-flight GPU work (including commandBufferWithUnretainedReferences

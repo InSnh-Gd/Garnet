@@ -398,7 +398,7 @@ GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
         a.pooled = m->pooled ? true : false;
         a.mapped = m->map;
     }
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     gm_memory_pool_free(&RDNA4P.core, &a, ser);
     memset(m, 0, sizeof(*m));
     atomic_store_explicit(&rdna4_alloc_total,
@@ -587,7 +587,9 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused_ex(RDNA4Mem *m, BOOL preferGpu, BOOL 
     }
     if (m->map) {
         memset(m->map, 0, (size_t)m->size);
-        if (m->devLocal) gm_wc_sfence();
+        if (m->devLocal) {
+            gm_bar0_wc_flush_after_memset(&RDNA4R.coreDev, m->map, (size_t)m->size);
+        }
         return YES;
     }
     if (rdna4_mem_zero_reused_gpu(m)) {
@@ -1114,7 +1116,7 @@ static void gm_ios_cf_release_cb(void *arg) {
         return;
     }
     gm_buf_reg_remove(self);
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     BOOL deferredImportMem = NO;
     if (_hasManaged) {
         gm_managed_buf_destroy(&RDNA4R.managedMgr, &_managed, ser);

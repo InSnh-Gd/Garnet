@@ -2816,4 +2816,16 @@ struct DualDisplayStateMachine {
 		return (nonPrimaryRouteCount > maxSlots) ? maxSlots : nonPrimaryRouteCount;
 	}
 
+	// Transport label reported in Garnet,MultiDisplayMode for active secondary outputs.
+	constexpr const char *secondary_transport_label(bool isDp, bool isHdmiMode, bool isFrl) {
+		if (isDp) return "DP";
+		if (isFrl) return "HDMI-FRL";
+		return isHdmiMode ? "HDMI-TMDS" : "DVI-TMDS";
+	}
+
+	constexpr const char *secondary_short_transport_label(bool isDp, bool isFrl) {
+		if (isDp) return "DP";
+		return isFrl ? "HDMI-FRL" : "HDMI";
+	}
+
 } // namespace rdna4hdmiauto

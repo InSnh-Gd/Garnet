@@ -2626,6 +2626,16 @@ void test_primary_hotplug_secondary_isolation_and_otg_reset() {
 		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeCntl + 1u * rdna4modeset::kSeg2DigStride) & 7u) == 0u,
 		       "bringup_secondary_dp_link cleanly resets already-active OTG0 and activates DP_DTO (0x1090)");
 	}
+
+	// Transport label reported in Garnet,MultiDisplayMode distinguishes HDMI-FRL from HDMI-TMDS.
+	expect(std::strcmp(secondary_transport_label(true, false, false), "DP") == 0 &&
+	       std::strcmp(secondary_transport_label(false, true, true), "HDMI-FRL") == 0 &&
+	       std::strcmp(secondary_transport_label(false, true, false), "HDMI-TMDS") == 0 &&
+	       std::strcmp(secondary_transport_label(false, false, false), "DVI-TMDS") == 0 &&
+	       std::strcmp(secondary_short_transport_label(true, false), "DP") == 0 &&
+	       std::strcmp(secondary_short_transport_label(false, true), "HDMI-FRL") == 0 &&
+	       std::strcmp(secondary_short_transport_label(false, false), "HDMI") == 0,
+	       "MultiDisplayMode transport labels accurately report HDMI-FRL vs HDMI-TMDS/DVI-TMDS/DP");
 }
 
 } // namespace

@@ -239,11 +239,15 @@ check-mksdk:
 check-version:
 	@python3 -c 'import plistlib, re, sys; from pathlib import Path; \
 		v = Path("VERSION").read_text().strip(); \
+		sv = re.match(r"^(\d+\.\d+\.\d+)", v); \
+		assert sv, f"invalid kext version in VERSION: {v}"; \
+		short_v = sv.group(1); \
 		h = Path("src/garnet_version.h").read_text(); \
 		m = re.search(r"GARNET_KEXT_VERSION_STR\s+\"([^\"]+)\"", h); \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
+		cs, cv = p.get("CFBundleShortVersionString"), p.get("CFBundleVersion"); \
 		assert m and m.group(1) == v, f"version header mismatch: {m.group(1) if m else None} != {v}"; \
-		assert p["CFBundleShortVersionString"] == v and p["CFBundleVersion"] == v, "Info.plist version mismatch"; \
+		assert cs == short_v and cv == v, f"Info.plist version mismatch: {cs}/{cv} != {short_v}/{v}"; \
 		u, rel = sys.argv[1], int(sys.argv[2]); \
 		assert re.fullmatch(r"[0-9a-f]{32}", u), f"GARNET_BUILD_UUID must be 32 lowercase hex chars: {u!r}"; \
 		assert not (rel == 1 and u == "0" * 32), "RDNA4_RELEASE=1 forbids all-zero GARNET_BUILD_UUID"; \

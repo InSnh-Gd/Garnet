@@ -30,11 +30,12 @@ constexpr uint32_t kMaxFrlTrainSteps          = 64u;     // Bounded LTS:3 traini
 constexpr uint32_t kMaxFrlUpdatePolls         = 200u;    // 200 ms per LTS:3 FLT_UPDATE step (T_FLT)
 constexpr uint32_t kMaxFrlStartPolls          = 200u;    // 200 ms LTS:P FRL_START poll
 constexpr uint64_t kMaxFrlTrainBudgetUs       = 2000000ULL; // 2 s hard cap across all LTS:3 retries
-constexpr uint32_t kFrlPostXmitDisableSettleUs = 50000u; // 50 ms sink RX settle after TMDS xmit disable
-constexpr uint32_t kFrlScdcMaxRetries         = 12u;     // Bounded transient SCDC I2C retries (~55 ms window)
+constexpr uint32_t kFrlPostXmitDisableSettleUs = 50000u; // 50 ms sink RX settle after TMDS/FRL xmit disable
+constexpr uint32_t kFrlScdcMaxRetries         = 24u;     // Bounded transient SCDC I2C retries (~115 ms window)
 constexpr uint32_t kFrlScdcRetryBackoffUs     = 5000u;   // 5 ms backoff between transient SCDC retries
 constexpr uint32_t kFrlPollStepUs             = 5000u;   // 5 ms gentle SCDC poll interval (avoids 1 kHz MCU NACKs)
 constexpr uint32_t kFrlPollNackBackoffUs      = 5000u;   // 5 ms backoff on transient NACK inside poll loops
+constexpr uint32_t kFrlPollNackMaxBudgetUs    = 400000u; // 400 ms bounded NACK recovery budget in poll loops
 constexpr uint32_t kFrlPostClearSettleUs      = 10000u;  // 10 ms sink settle after clearing FLT_UPDATE
 constexpr uint32_t kFrlFallbackSettleMs       = 40u;     // Minimum sink settle before post-FRL fallback modeset
 constexpr uint32_t kFrlFallbackReadyBudgetMs  = 400u;    // Bounded SCDC 0x01 readiness wait before fallback
@@ -773,20 +774,31 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		return false;
 	};
 
-	// HDMI 2.1a LTS:1/LTS:2 — assert SCDC Source_Version=1 and Config_0=0, then poll FLT_READY.
+	// HDMI 2.1a LTS:1/LTS:2 — assert SCDC Source_Version=1, clear Config_1=0 & Config_0=0,
+	// and poll FLT_READY (re-arming once at the 500 ms midpoint if the sink stayed silent).
 	const uint8_t srcVer = 1u;
 	if (!scdcWriteRetry(FrlTrainStage::SourceVersion, kScdcSourceVersion, &srcVer, 1u)) {
 		return res;
 	}
-	const uint8_t cfg0 = 0u;
-	if (!scdcWriteRetry(FrlTrainStage::Config0, kScdcConfig0, &cfg0, 1u)) {
+	const uint8_t cfgZero = 0u;
+	if (!scdcWriteRetry(FrlTrainStage::Config0, kScdcConfig1, &cfgZero, 1u)) {
+		return res;
+	}
+	if (!scdcWriteRetry(FrlTrainStage::Config0, kScdcConfig0, &cfgZero, 1u)) {
 		return res;
 	}
 
 	bool fltReady = false;
 	bool fltReadyAnyReadOk = false;
+	bool fltReadyRearmed = false;
 	const uint32_t readyBudgetUs = kMaxFrlReadyPolls * kFrlPollStepUs;
 	for (uint32_t elapsedUs = 0u; elapsedUs < readyBudgetUs; ) {
+		if (!fltReadyRearmed && elapsedUs >= readyBudgetUs / 2u) {
+			fltReadyRearmed = true;
+			(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcSourceVersion, &srcVer, 1u);
+			(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &cfgZero, 1u);
+			(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig0, &cfgZero, 1u);
+		}
 		uint8_t st0 = 0u;
 		if (!hw.scdcRead(hw.cookie, ddcLine, kScdcStatusFlags0, &st0, 1u)) {
 			recordDiag(FrlTrainStage::FltReadyPoll, kScdcStatusFlags0);
@@ -867,7 +879,8 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		bool anyUpdateReadAttempted = false;
 		bool anyUpdateReadOk = false;
 		bool budgetExpired = false;
-		for (uint32_t elapsedUs = 0u; elapsedUs < updateBudgetUs; ) {
+		for (uint32_t okElapsedUs = 0u, nackElapsedUs = 0u;
+		     okElapsedUs < updateBudgetUs && nackElapsedUs < kFrlPollNackMaxBudgetUs; ) {
 			if (hw.nowUs && (hw.nowUs(hw.cookie) - trainStartUs) >= kMaxFrlTrainBudgetUs) {
 				budgetExpired = true;
 				break;
@@ -877,7 +890,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			if (!hw.scdcRead(hw.cookie, ddcLine, kScdcUpdateFlags0, &upd0, 1u)) {
 				recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
 				hw.delayUs(hw.cookie, kFrlPollNackBackoffUs);
-				elapsedUs += kFrlPollNackBackoffUs;
+				nackElapsedUs += kFrlPollNackBackoffUs;
 				continue;
 			}
 			anyUpdateReadOk = true;
@@ -891,7 +904,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 				break;
 			}
 			hw.delayUs(hw.cookie, kFrlPollStepUs);
-			elapsedUs += kFrlPollStepUs;
+			okElapsedUs += kFrlPollStepUs;
 		}
 		if (!gotUpdate) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
@@ -1036,12 +1049,13 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 	bool frlStarted = false;
 	bool frlStartAnyReadOk = false;
 	const uint32_t startBudgetUs = kMaxFrlStartPolls * 1000u;
-	for (uint32_t elapsedUs = 0u; elapsedUs < startBudgetUs; ) {
+	for (uint32_t okElapsedUs = 0u, nackElapsedUs = 0u;
+	     okElapsedUs < startBudgetUs && nackElapsedUs < kFrlPollNackMaxBudgetUs; ) {
 		uint8_t upd0 = 0u;
 		if (!hw.scdcRead(hw.cookie, ddcLine, kScdcUpdateFlags0, &upd0, 1u)) {
 			recordDiag(FrlTrainStage::FrlStartPoll, kScdcUpdateFlags0);
 			hw.delayUs(hw.cookie, kFrlPollNackBackoffUs);
-			elapsedUs += kFrlPollNackBackoffUs;
+			nackElapsedUs += kFrlPollNackBackoffUs;
 			continue;
 		}
 		frlStartAnyReadOk = true;
@@ -1053,7 +1067,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			break;
 		}
 		hw.delayUs(hw.cookie, kFrlPollStepUs);
-		elapsedUs += kFrlPollStepUs;
+		okElapsedUs += kFrlPollStepUs;
 	}
 	if (!frlStarted) {
 		const uint8_t zero = 0u;
@@ -1820,6 +1834,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				}
 				uint8_t zeros[4] {};
 				phyRestored = hw.frlPhyOp(hw.cookie, 1u, frl_rate_code(prior.frlRate), 0u, zeros);
+				if (phyRestored) {
+					(void)hw.frlPhyOp(hw.cookie, 3u, frl_rate_code(prior.frlRate), 0u, zeros);
+				}
 			} else if (prior.pixelClockKhz > 0u) {
 				phyRestored = detail::program_tmds_dmub_clocks(
 				    hw, route, prior.pixelClockKhz, prior.bpc,
@@ -1972,9 +1989,23 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			}
 			touchedScdc = true;
 		}
-		// When leaving an active DIO TMDS link, cleanly disable the TMDS transmitter
-		// before switching the PHY into HPO HDMI 2.1 FRL mode.
-		if (!coldStart && prior.transport != HdmiTransport::HdmiFrl) {
+		// When leaving an active link (DIO TMDS or prior HPO FRL), cleanly disable the prior
+		// transmitter and let the sink RX settle into LTS:2 before starting fresh FRL training.
+		if (!coldStart && prior.transport == HdmiTransport::HdmiFrl) {
+			if (hw.scdcWrite) {
+				const uint8_t frlZero = 0u;
+				(void)scdcWriteBounded(kScdcConfig1, &frlZero, 1u);
+				touchedScdc = true;
+			}
+			if (hw.frlPhyOp) {
+				uint8_t zeros[4] {};
+				(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+			} else {
+				(void)dcn41_hpo_hdmi_link_disable(&frlIo);
+			}
+			touchedDmubPhy = true;
+			hw.delayUs(hw.cookie, kFrlPostXmitDisableSettleUs);
+		} else if (!coldStart && prior.transport != HdmiTransport::HdmiFrl) {
 			const uint8_t phyId = static_cast<uint8_t>(route.link);
 			const uint8_t priorEncMode = (prior.transport == HdmiTransport::HdmiTmds)
 			                                 ? static_cast<uint8_t>(rdna4dpms::kDigModeHdmiTmds)

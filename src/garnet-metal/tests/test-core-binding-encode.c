@@ -799,6 +799,37 @@ static void test_sampler_border_clamp_and_unspecialized_write_mask(void) {
     assert(gm_intfmt_write_mask(0u, 4u) == 0u);
 }
 
+static void test_bindless_encode_gate_prevents_premature_reuse_and_reaps_abandoned(void) {
+    _Atomic uint64_t submitted = 5ull;
+    _Atomic uint32_t active_enc = 0u;
+    _Atomic uint64_t abandoned_wm = 0ull;
+
+    gm_bindless_heap_t h;
+    assert(gm_bindless_heap_init(&h, 2u) == 0); /* 1 usable slot: slot 1 */
+    gm_bindless_heap_set_encode_gate(&h, &submitted, &active_enc, &abandoned_wm);
+
+    uint32_t s = gm_bindless_heap_alloc(&h, 5ull);
+    assert(s == 1u);
+
+    /* Uncommitted CB starts encoding while submitted == completed == 5. */
+    atomic_fetch_add(&active_enc, 1u);
+    uint64_t rser = atomic_load(&submitted) + (uint64_t)atomic_load(&active_enc);
+    assert(rser == 6ull);
+    gm_bindless_heap_retire(&h, s, rser);
+
+    /* Slot 1 MUST NOT be reallocated while the uncommitted CB is still encoding. */
+    assert(gm_bindless_heap_alloc(&h, 5ull) == 0u);
+    assert(gm_bindless_heap_reap(&h, 5ull) == 0u);
+
+    /* Abandoning the uncommitted CB raises watermark and drops active_enc -> reaps cleanly. */
+    atomic_store(&abandoned_wm, 6ull);
+    atomic_store(&active_enc, 0u);
+    assert(gm_bindless_heap_reap(&h, 5ull) == 1u);
+    assert(gm_bindless_heap_alloc(&h, 5ull) == 1u);
+
+    gm_bindless_heap_destroy(&h);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -810,6 +841,7 @@ int main(void) {
     test_storage_buf_rebase_and_null_pointer_guard();
     test_render_pass_fail_disarm_and_image_view_guard();
     test_sampler_border_clamp_and_unspecialized_write_mask();
+    test_bindless_encode_gate_prevents_premature_reuse_and_reaps_abandoned();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }
