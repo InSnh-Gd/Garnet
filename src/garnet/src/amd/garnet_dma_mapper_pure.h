@@ -291,6 +291,11 @@ struct GartPagingSlot {
     uint64_t cachedSliceOff { 0ull };  // Byte offset inside MD mapped into this slot
     uint32_t cachedPages    { 0u };    // Number of pages currently mapped in this slot
     uint64_t cachedEpoch    { 0ull };  // s3Epoch when slot was populated
+    uint64_t hwKey          { 0ull };  // BO key whose PTEs currently live in hardware GART
+    uint64_t hwMdKey        { 0ull };  // MD key whose PTEs currently live in hardware GART
+    uint32_t hwPages        { 0u };    // High-water hardware PTE count programmed in this slot
+    uint64_t retiringKey    { 0ull };  // Previous BO key being overwritten until flush/overwrite completes
+    uint64_t retiringMdKey  { 0ull };  // Previous MD key being overwritten until flush/overwrite completes
     uint64_t lastUseTick    { 0ull };
 };
 
@@ -300,6 +305,13 @@ struct GartSlotAcquire {
     uint64_t slotMc       { 0ull };
     bool     warmHit      { false }; // Slot already holds exact PTEs -> 0 PTE writes, 0 TLB flush
     bool     needTlbFlush { false }; // True if overwriting dirty PTEs from current TLB gen
+    uint32_t prevHwPages  { 0u };    // Prior live hardware PTE count for tail dummy-clearing on shrink
+};
+
+struct GartClearSlot {
+    uint32_t slotIndex { 0u };
+    uint64_t slotMc    { 0ull };
+    uint32_t pages     { 0u };
 };
 
 struct GartSlotAllocator {
@@ -379,6 +391,7 @@ struct GartSlotAllocator {
                     out.slotMc       = s.slotMc;
                     out.warmHit      = true;
                     out.needTlbFlush = false;
+                    out.prevHwPages  = s.hwPages;
                     return out;
                 }
             }
@@ -399,12 +412,20 @@ struct GartSlotAllocator {
         }
         if (chosen < slotCount) {
             GartPagingSlot &s = slots[chosen];
+            const uint32_t prevHw = s.hwPages;
+            if (prevHw > 0u) {
+                s.retiringKey   = s.hwKey;
+                s.retiringMdKey = s.hwMdKey;
+            }
             s.inUse          = true;
             s.cachedKey      = boKey;
             s.cachedMdKey    = mdKey;
             s.cachedSliceOff = sliceOff;
             s.cachedPages    = nPages;
             s.cachedEpoch    = s3Epoch;
+            s.hwKey          = boKey;
+            s.hwMdKey        = mdKey;
+            s.hwPages        = (nPages > prevHw) ? nPages : prevHw;
             s.lastUseTick    = ++tick;
             // First fill of a virgin/flushed-dummy slot: still flush once unless we know
             // hardware never cached negative/dummy PTEs. On RDNA4, dummy PTEs ARE valid
@@ -423,6 +444,7 @@ struct GartSlotAllocator {
             out.slotMc       = s.slotMc;
             out.warmHit      = false;
             out.needTlbFlush = needFlush;
+            out.prevHwPages  = prevHw;
             return out;
         }
 
@@ -441,6 +463,11 @@ struct GartSlotAllocator {
 
         GartPagingSlot &s = slots[chosen];
         const bool alreadyFlushedSinceLastUse = (!s.dirty && s.dirtyTlbGen < tlbGen && s.cachedPages == 0u);
+        const uint32_t prevHw = s.hwPages;
+        if (prevHw > 0u) {
+            s.retiringKey   = s.hwKey;
+            s.retiringMdKey = s.hwMdKey;
+        }
         s.inUse          = true;
         s.dirty          = true;
         s.dirtyTlbGen    = tlbGen;
@@ -449,6 +476,9 @@ struct GartSlotAllocator {
         s.cachedSliceOff = sliceOff;
         s.cachedPages    = nPages;
         s.cachedEpoch    = s3Epoch;
+        s.hwKey          = boKey;
+        s.hwMdKey        = mdKey;
+        s.hwPages        = (nPages > prevHw) ? nPages : prevHw;
         s.lastUseTick    = ++tick;
 
         out.ok           = true;
@@ -456,10 +486,20 @@ struct GartSlotAllocator {
         out.slotMc       = s.slotMc;
         out.warmHit      = false;
         out.needTlbFlush = !alreadyFlushedSinceLastUse;
+        out.prevHwPages  = prevHw;
         if (!out.needTlbFlush) {
             ++flushesSaved;
         }
         return out;
+    }
+
+    // Called after a non-flushing overwrite completes PTE + tail dummy writes.
+    void note_slot_overwritten(uint32_t slotIndex, uint32_t nPages) {
+        if (slotIndex >= slotCount) return;
+        GartPagingSlot &s = slots[slotIndex];
+        s.retiringKey   = 0ull;
+        s.retiringMdKey = 0ull;
+        s.hwPages       = nPages;
     }
 
     // Called after a VMID 0 GFXHUB TLB flush completes for slotIndex: advances
@@ -469,8 +509,13 @@ struct GartSlotAllocator {
         ++tlbGen;
         ++flushesDone;
         if (slotIndex < slotCount) {
-            slots[slotIndex].dirty       = false;
-            slots[slotIndex].dirtyTlbGen = tlbGen;
+            slots[slotIndex].dirty         = false;
+            slots[slotIndex].dirtyTlbGen   = tlbGen;
+            slots[slotIndex].retiringKey   = 0ull;
+            slots[slotIndex].retiringMdKey = 0ull;
+            if (slots[slotIndex].cachedPages > 0u) {
+                slots[slotIndex].hwPages = slots[slotIndex].cachedPages;
+            }
         }
         for (uint32_t i = 0u; i < slotCount; ++i) {
             if (i != slotIndex && !slots[i].inUse && slots[i].dirty) {
@@ -496,6 +541,121 @@ struct GartSlotAllocator {
             s.cachedKey   = 0ull;
             s.cachedMdKey = 0ull;
             s.cachedPages = 0u;
+        }
+    }
+
+    static bool key_matches_pair(uint64_t slotBo, uint64_t slotMd, uint64_t boKey, uint64_t mdKey) {
+        if (boKey != 0ull) {
+            return slotBo == boKey && (mdKey == 0ull || slotMd == mdKey);
+        }
+        return mdKey != 0ull && slotMd == mdKey;
+    }
+
+    // Claim all idle (!inUse) slots whose warm tag, live hardware PTEs, or
+    // retiring PTEs reference (boKey, mdKey) so the caller can overwrite their
+    // hardware PTEs with dummyPte and flush VMID 0 TLB strictly BEFORE unmapping
+    // the underlying AppleVTD IOVA. Claimed slots are marked inUse=true so no
+    // concurrent acquire() can race with dummy PTE writes. If any matching slot
+    // is currently inUse (or out[] lacks capacity), *outHadBusyMatch is set true
+    // and its warm tag is cleared so the caller waits or quarantines fail-closed.
+    uint32_t claim_slots_for_key(uint64_t boKey, uint64_t mdKey,
+                                 GartClearSlot *out, uint32_t cap,
+                                 bool *outHadBusyMatch) {
+        if (boKey == 0ull && mdKey == 0ull) return 0u;
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < slotCount; ++i) {
+            GartPagingSlot &s = slots[i];
+            const bool matchCached = key_matches_pair(s.cachedKey, s.cachedMdKey, boKey, mdKey);
+            const bool matchHwCurr = (s.hwPages > 0u) &&
+                                     key_matches_pair(s.hwKey, s.hwMdKey, boKey, mdKey);
+            const bool matchRetiring = (s.hwPages > 0u) &&
+                                       key_matches_pair(s.retiringKey, s.retiringMdKey, boKey, mdKey);
+            if (!matchCached && !matchHwCurr && !matchRetiring) continue;
+
+            if (s.inUse) {
+                if (matchCached || matchHwCurr) {
+                    s.cachedKey   = 0ull;
+                    s.cachedMdKey = 0ull;
+                    s.cachedPages = 0u;
+                    s.dirty       = true;
+                    s.dirtyTlbGen = tlbGen;
+                }
+                if (outHadBusyMatch) *outHadBusyMatch = true;
+                continue;
+            }
+
+            const uint32_t clearPages = (s.hwPages > s.cachedPages) ? s.hwPages : s.cachedPages;
+            if (clearPages == 0u) {
+                s.cachedKey     = 0ull;
+                s.cachedMdKey   = 0ull;
+                s.cachedPages   = 0u;
+                s.hwKey         = 0ull;
+                s.hwMdKey       = 0ull;
+                s.retiringKey   = 0ull;
+                s.retiringMdKey = 0ull;
+                s.dirty         = true;
+                s.dirtyTlbGen   = tlbGen;
+                continue;
+            }
+
+            if (!out || count >= cap) {
+                s.cachedKey   = 0ull;
+                s.cachedMdKey = 0ull;
+                s.cachedPages = 0u;
+                s.dirty       = true;
+                s.dirtyTlbGen = tlbGen;
+                if (outHadBusyMatch) *outHadBusyMatch = true;
+                continue;
+            }
+
+            out[count++] = GartClearSlot { i, s.slotMc, clearPages };
+            s.inUse         = true;
+            s.dirty         = true;
+            s.dirtyTlbGen   = tlbGen;
+            s.cachedKey     = 0ull;
+            s.cachedMdKey   = 0ull;
+            s.cachedPages   = 0u;
+            s.hwKey         = 0ull;
+            s.hwMdKey       = 0ull;
+            s.retiringKey   = 0ull;
+            s.retiringMdKey = 0ull;
+        }
+        return count;
+    }
+
+    // Complete hardware dummy-PTE clearing for slots previously returned by
+    // claim_slots_for_key(). When flushSucceeded is true, advances tlbGen and
+    // releases claimed slots clean (with dirtyTlbGen = tlbGen so first reuse over
+    // valid dummy PTEs flushes TLB once, matching reset_for_s3()). On failure,
+    // releases slots dirty with hwPages preserved so caller quarantines IOVAs.
+    void finish_cleared_slots(const GartClearSlot *cleared, uint32_t count, bool flushSucceeded) {
+        if (flushSucceeded) {
+            note_tlb_flushed(kGartPagingMaxSlots);
+        }
+        if (!cleared) return;
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint32_t idx = cleared[k].slotIndex;
+            if (idx >= slotCount) continue;
+            GartPagingSlot &s = slots[idx];
+            s.inUse          = false;
+            s.cachedKey      = 0ull;
+            s.cachedMdKey    = 0ull;
+            s.cachedSliceOff = 0ull;
+            s.cachedPages    = 0u;
+            s.cachedEpoch    = 0ull;
+            s.hwKey          = 0ull;
+            s.hwMdKey        = 0ull;
+            s.retiringKey    = 0ull;
+            s.retiringMdKey  = 0ull;
+            if (flushSucceeded) {
+                s.dirty       = false;
+                s.dirtyTlbGen = tlbGen;
+                s.hwPages     = 0u;
+            } else {
+                s.dirty       = true;
+                s.dirtyTlbGen = tlbGen;
+                s.hwPages     = cleared[k].pages;
+            }
         }
     }
 
@@ -528,6 +688,11 @@ struct GartSlotAllocator {
             slots[i].cachedSliceOff = 0ull;
             slots[i].cachedPages    = 0u;
             slots[i].cachedEpoch    = 0ull;
+            slots[i].hwKey          = 0ull;
+            slots[i].hwMdKey        = 0ull;
+            slots[i].hwPages        = 0u;
+            slots[i].retiringKey    = 0ull;
+            slots[i].retiringMdKey  = 0ull;
         }
     }
 };
@@ -632,9 +797,14 @@ struct LruIovaCache {
             LruIovaEntry &e = entries[i];
             if (e.inUse && e.boKey == boKey) {
                 if (e.pinnedCount == 0u) {
-                    if (evictedOut && evCount < evictedCap) {
-                        evictedOut[evCount++] = e.payload;
+                    if (!evictedOut || evCount >= evictedCap) {
+                        // Never drop e.payload when evictedOut cannot accept it; keep entry
+                        // accounted and make it the oldest pendingEvict victim for future drains.
+                        e.pendingEvict = true;
+                        e.lastUseTick  = 0ull;
+                        continue;
                     }
+                    evictedOut[evCount++] = e.payload;
                     usedBytes = (usedBytes >= e.sizeBytes) ? (usedBytes - e.sizeBytes) : 0ull;
                     if (entryCount > 0u) --entryCount;
                     e = LruIovaEntry {};
@@ -647,7 +817,7 @@ struct LruIovaCache {
 
         // Evict unpinned LRU victims while over byte cap or full.
         while (usedBytes + sizeBytes > maxBytes || entryCount >= kLruIovaMaxEntries) {
-            if (evictedOut && evCount >= evictedCap) break;
+            if (!evictedOut || evCount >= evictedCap) break;
             uint32_t victim = kLruIovaMaxEntries;
             uint64_t oldest = UINT64_MAX;
             for (uint32_t i = 0u; i < kLruIovaMaxEntries; ++i) {
@@ -661,7 +831,7 @@ struct LruIovaCache {
                 break; // All remaining entries are actively pinned in flight
             }
             LruIovaEntry &v = entries[victim];
-            if (evictedOut) evictedOut[evCount++] = v.payload;
+            evictedOut[evCount++] = v.payload;
             usedBytes = (usedBytes >= v.sizeBytes) ? (usedBytes - v.sizeBytes) : 0ull;
             if (entryCount > 0u) --entryCount;
             v = LruIovaEntry {};
@@ -695,6 +865,8 @@ struct LruIovaCache {
     }
 
     // Invalidate all entries matching boKey (on BO destroy / resource free).
+    // If evictedOut is full (or null), unextracted entries stay intact with
+    // pendingEvict=true so a subsequent batch call drains them with zero leaks.
     uint32_t invalidate_bo(uint64_t boKey, void **evictedOut, uint32_t evictedCap) {
         if (boKey == 0ull) return 0u;
         uint32_t evCount = 0u;
@@ -702,9 +874,12 @@ struct LruIovaCache {
             LruIovaEntry &e = entries[i];
             if (!e.inUse || e.boKey != boKey) continue;
             if (e.pinnedCount == 0u) {
-                if (evictedOut && evCount < evictedCap) {
-                    evictedOut[evCount++] = e.payload;
+                if (!evictedOut || evCount >= evictedCap) {
+                    e.pendingEvict = true;
+                    e.lastUseTick  = 0ull;
+                    continue;
                 }
+                evictedOut[evCount++] = e.payload;
                 usedBytes = (usedBytes >= e.sizeBytes) ? (usedBytes - e.sizeBytes) : 0ull;
                 if (entryCount > 0u) --entryCount;
                 e = LruIovaEntry {};
@@ -716,18 +891,22 @@ struct LruIovaCache {
         return evCount;
     }
 
-    // S3 suspend / shutdown eviction: bump s3Epoch and extract all unpinned entries
-    // (marking any still-pinned entry pendingEvict so it drains immediately on unpin).
-    uint32_t evict_all_for_s3(void **evictedOut, uint32_t evictedCap) {
-        ++s3Epoch;
+    // S3 suspend / shutdown eviction: optionally bump s3Epoch and extract up to
+    // evictedCap unpinned entries (marking any still-pinned or overflow entries
+    // pendingEvict so they drain cleanly without leaking payloads).
+    uint32_t evict_all_for_s3(void **evictedOut, uint32_t evictedCap, bool bumpEpoch = true) {
+        if (bumpEpoch) ++s3Epoch;
         uint32_t evCount = 0u;
         for (uint32_t i = 0u; i < kLruIovaMaxEntries; ++i) {
             LruIovaEntry &e = entries[i];
             if (!e.inUse) continue;
             if (e.pinnedCount == 0u) {
-                if (evictedOut && evCount < evictedCap) {
-                    evictedOut[evCount++] = e.payload;
+                if (!evictedOut || evCount >= evictedCap) {
+                    e.pendingEvict = true;
+                    e.lastUseTick  = 0ull;
+                    continue;
                 }
+                evictedOut[evCount++] = e.payload;
                 usedBytes = (usedBytes >= e.sizeBytes) ? (usedBytes - e.sizeBytes) : 0ull;
                 if (entryCount > 0u) --entryCount;
                 e = LruIovaEntry {};

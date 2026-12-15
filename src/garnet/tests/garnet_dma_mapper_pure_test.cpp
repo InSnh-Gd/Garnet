@@ -266,7 +266,72 @@ void test_multislot_gart_allocator_and_lazy_tlb() {
         failAlloc.release(f1.slotIndex, true);
     }
 
-    // 6. S3 reset bumps s3Epoch, clears all warm slots, and forces TLB flush on first post-S3 use.
+    // 6. Hardware dummy-PTE claim/clear protocol, busy-slot exclusion, shrink prevHwPages, and failure fallback.
+    {
+        GartSlotAllocator clr {};
+        check(clr.init(arenaBase, 2u, kGartPagingSlotBytes), "2-slot clear-protocol allocator init");
+
+        // Populate slot 0 (bo=0x1111, md=0x2222, 64 pages) warm, and slot 1 (bo=0, md=0x3333, 32 pages) transient.
+        const auto s0 = clr.acquire(0x1111ull, 0x2222ull, 0ull, 64u, true);
+        check(s0.ok && s0.prevHwPages == 0u, "initial slot 0 has prevHwPages==0");
+        clr.note_tlb_flushed(s0.slotIndex);
+        clr.release(s0.slotIndex, /*keepWarm=*/true);
+
+        const auto s1 = clr.acquire(0ull, 0x3333ull, 0ull, 32u, false);
+        check(s1.ok && s1.slotIndex != s0.slotIndex && !s1.needTlbFlush, "slot 1 acquires clean");
+        clr.release(s1.slotIndex, /*keepWarm=*/false); // non-warm, but hwMdKey/hwPages still tracked
+
+        // Claim slot 0 for eviction: must pin inUse=true so concurrent acquire() cannot race on slot 0.
+        GartClearSlot claimed[4] {};
+        bool hadBusy = false;
+        const uint32_t n0 = clr.claim_slots_for_key(0x1111ull, 0x2222ull, claimed, 4u, &hadBusy);
+        check(n0 == 1u && !hadBusy && claimed[0].slotIndex == s0.slotIndex && claimed[0].pages == 64u,
+              "claim_slots_for_key claims warm slot with exact hwPages");
+        check(clr.in_use_count() == 1u, "claimed slot is pinned inUse during hardware dummy-PTE write");
+
+        // Concurrent acquire() must skip claimed slot 0 and pick slot 1 instead!
+        const auto race = clr.acquire(0x4444ull, 0x5555ull, 0ull, 16u, true);
+        check(race.ok && race.slotIndex == s1.slotIndex && race.prevHwPages == 32u,
+              "concurrent acquire skips claimed slot and reports prevHwPages=32 on shrink");
+
+        // While race (on slot 1) is overwriting md=0x3333 -> 0x5555 before flush, claiming 0x3333 sees hadBusy!
+        bool busyTransient = false;
+        const uint32_t nBusy = clr.claim_slots_for_key(0ull, 0x3333ull, claimed + 1u, 3u, &busyTransient);
+        check(nBusy == 0u && busyTransient,
+              "claiming retiring key while overwrite/flush is in flight reports hadBusy");
+
+        // Once race finishes TLB flush, retiringKey is cleared and hwPages shrinks to 16.
+        clr.note_tlb_flushed(race.slotIndex);
+        busyTransient = false;
+        const uint32_t nAfterFlush = clr.claim_slots_for_key(0ull, 0x3333ull, claimed + 1u, 3u, &busyTransient);
+        check(nAfterFlush == 0u && !busyTransient && clr.slots[race.slotIndex].hwPages == 16u,
+              "note_tlb_flushed clears retiringKey and shrinks hwPages to nPages");
+        clr.release(race.slotIndex, true);
+
+        // Complete dummy-PTE clear on slot 0 with flushSucceeded=true -> releases clean, next fill flushes once.
+        const uint64_t genBefore = clr.tlbGen;
+        clr.finish_cleared_slots(claimed, n0, /*flushSucceeded=*/true);
+        check(clr.tlbGen == genBefore + 1ull && clr.in_use_count() == 0u &&
+              clr.slots[s0.slotIndex].hwPages == 0u && !clr.slots[s0.slotIndex].dirty,
+              "finish_cleared_slots(true) advances tlbGen and clears hwPages");
+        const auto reuse0 = clr.acquire(0x6666ull, 0x7777ull, 0ull, 12u, true);
+        check(reuse0.ok && reuse0.slotIndex == s0.slotIndex && !reuse0.warmHit &&
+              reuse0.needTlbFlush && reuse0.prevHwPages == 0u,
+              "first fill of dummy-cleared slot requests single VMID 0 TLB flush");
+        clr.note_tlb_flushed(reuse0.slotIndex);
+        clr.release(reuse0.slotIndex, true);
+
+        // Failed TLB flush path: finish_cleared_slots(false) keeps slot dirty with hwPages preserved.
+        hadBusy = false;
+        const uint32_t nFail = clr.claim_slots_for_key(0x6666ull, 0x7777ull, claimed, 4u, &hadBusy);
+        check(nFail == 1u && !hadBusy && claimed[0].pages == 12u, "re-claim slot 0 for fail-flush test");
+        clr.finish_cleared_slots(claimed, nFail, /*flushSucceeded=*/false);
+        check(clr.in_use_count() == 0u && clr.slots[s0.slotIndex].dirty &&
+              clr.slots[s0.slotIndex].hwPages == 12u,
+              "finish_cleared_slots(false) keeps slot dirty and preserves hwPages for future overwrite");
+    }
+
+    // 7. S3 reset bumps s3Epoch, clears all warm slots, and forces TLB flush on first post-S3 use.
     const uint64_t prevEpoch = alloc.s3Epoch;
     alloc.reset_for_s3();
     check(alloc.s3Epoch == prevEpoch + 1ull && alloc.in_use_count() == 0u,
@@ -281,7 +346,7 @@ void test_multislot_gart_allocator_and_lazy_tlb() {
     alloc.release(postS3First.slotIndex, false);
     alloc.release(postS3Second.slotIndex, false);
 
-    // 7. IOMapper::gSystem pending-sentinel guard (kNoMapper=0, kUnknown=1, kHasMapper=2).
+    // 8. IOMapper::gSystem pending-sentinel guard (kNoMapper=0, kUnknown=1, kHasMapper=2).
     check(!system_mapper_is_pending_sentinel(0u) && !system_mapper_ptr_valid(0u),
           "null gSystem is settled and not a live mapper");
     check(system_mapper_is_pending_sentinel(1u) && !system_mapper_ptr_valid(1u),
@@ -346,6 +411,73 @@ void test_bounded_lru_iova_cache_and_s3_eviction() {
     // Unpinning rec3 now drains its pendingEvict payload cleanly so zero leaks remain.
     check(cache.unpin(idx3, &lateEv) && lateEv == &rec3 && cache.entryCount == 0u && cache.usedBytes == 0ull,
           "unpinning S3-evicted in-flight entry extracts payload and reaches 0 bytes");
+
+    // Overflow / small-evictedCap leak regression across insert_and_pin, invalidate_bo, and evict_all_for_s3.
+    {
+        LruIovaCache capCache {};
+        capCache.init(65536ull);
+        int payloads[5] = { 10, 20, 30, 40, 50 };
+        void *smallEv[1] {};
+        uint32_t cnt = 0u;
+
+        // Seed 2 unpinned entries with the same boKey=900 (simulating resized/replaced MDs
+        // after an earlier pinned duplicate was unpinned, or direct entries).
+        const uint32_t a0 = capCache.insert_and_pin(900ull, 1001ull, 4096ull, &payloads[0], smallEv, 1u, &cnt);
+        check(a0 < kLruIovaMaxEntries && cnt == 0u, "seed bo=900 #0");
+        // Insert a second entry for bo=900 while #0 is pinned -> #0 becomes pendingEvict, #1 inserted.
+        const uint32_t a1 = capCache.insert_and_pin(900ull, 1002ull, 4096ull, &payloads[1], smallEv, 1u, &cnt);
+        check(a1 < kLruIovaMaxEntries && cnt == 0u, "seed bo=900 #1 while #0 pinned");
+        // Insert a third entry for bo=900 while #0 and #1 are pinned -> both pendingEvict.
+        const uint32_t a2 = capCache.insert_and_pin(900ull, 1003ull, 4096ull, &payloads[2], smallEv, 1u, &cnt);
+        check(a2 < kLruIovaMaxEntries && cnt == 0u, "seed bo=900 #2 while #0/#1 pinned");
+        // Unpin #0 and #1 -> both extract via unpin; re-seed 3 distinct BOs and test cap=1 drain.
+        void *u0 = nullptr, *u1 = nullptr, *u2 = nullptr;
+        check(capCache.unpin(a0, &u0) && u0 == &payloads[0], "unpin pending #0");
+        check(capCache.unpin(a1, &u1) && u1 == &payloads[1], "unpin pending #1");
+        check(!capCache.unpin(a2, &u2) && u2 == nullptr, "unpin live #2");
+
+        // Now insert bo=900 with evictedCap=0 (or nullptr) -> MUST NOT drop payloads[2]!
+        const uint32_t a3 = capCache.insert_and_pin(900ull, 1004ull, 4096ull, &payloads[3], smallEv, 0u, &cnt);
+        check(a3 < kLruIovaMaxEntries && cnt == 0u && capCache.entryCount == 2u && capCache.usedBytes == 8192ull,
+              "insert_and_pin with evictedCap=0 preserves stale duplicate payload instead of leaking");
+        // Stale duplicate must not be hit by lookup_and_pin.
+        void *missP = nullptr;
+        check(capCache.lookup_and_pin(900ull, 1003ull, 4096ull, &missP) == kLruIovaMaxEntries,
+              "overflow stale duplicate marked pendingEvict cannot be hit");
+        check(!capCache.unpin(a3, &u2), "unpin #3");
+
+        // invalidate_bo with cap=1 drains 2 matching entries across 2 calls with ZERO payload loss!
+        void *inv1[1] {};
+        void *inv2[1] {};
+        void *inv3[1] {};
+        const uint32_t nInv1 = capCache.invalidate_bo(900ull, inv1, 1u);
+        const uint32_t nInv2 = capCache.invalidate_bo(900ull, inv2, 1u);
+        const uint32_t nInv3 = capCache.invalidate_bo(900ull, inv3, 1u);
+        check(nInv1 == 1u && nInv2 == 1u && nInv3 == 0u &&
+              ((inv1[0] == &payloads[2] && inv2[0] == &payloads[3]) ||
+               (inv1[0] == &payloads[3] && inv2[0] == &payloads[2])) &&
+              capCache.entryCount == 0u && capCache.usedBytes == 0ull,
+              "invalidate_bo with small cap drains all matching payloads across calls without leaks");
+
+        // evict_all_for_s3(nullptr, 0, true) bumps epoch without dropping payloads;
+        // subsequent cap=1 batches recover every payload cleanly.
+        const uint32_t b0 = capCache.insert_and_pin(901ull, 2001ull, 4096ull, &payloads[0], smallEv, 1u, &cnt);
+        const uint32_t b1 = capCache.insert_and_pin(902ull, 2002ull, 4096ull, &payloads[1], smallEv, 1u, &cnt);
+        check(!capCache.unpin(b0, &u0) && !capCache.unpin(b1, &u1), "unpin b0/b1");
+        const uint64_t ep0 = capCache.s3Epoch;
+        check(capCache.evict_all_for_s3(nullptr, 0u, true) == 0u &&
+              capCache.s3Epoch == ep0 + 1ull && capCache.entryCount == 2u,
+              "evict_all_for_s3(nullptr, 0) bumps epoch and preserves entries");
+        const uint32_t s3a = capCache.evict_all_for_s3(inv1, 1u, false);
+        const uint32_t s3b = capCache.evict_all_for_s3(inv2, 1u, false);
+        const uint32_t s3c = capCache.evict_all_for_s3(inv3, 1u, false);
+        check(s3a == 1u && s3b == 1u && s3c == 0u &&
+              capCache.s3Epoch == ep0 + 1ull &&
+              ((inv1[0] == &payloads[0] && inv2[0] == &payloads[1]) ||
+               (inv1[0] == &payloads[1] && inv2[0] == &payloads[0])) &&
+              capCache.entryCount == 0u && capCache.usedBytes == 0ull,
+              "batched evict_all_for_s3 drains all payloads with zero leaks");
+    }
 }
 
 void test_telemetry_quantiles_and_dmastat_packing() {

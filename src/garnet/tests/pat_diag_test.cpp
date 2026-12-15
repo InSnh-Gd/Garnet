@@ -124,6 +124,22 @@ int main(int argc, char **argv) {
     expect(!all_cores_match(wcPat | wbPat, wcPat & wbPat, 12u), "1 mismatched core breaks match");
     expect(!all_cores_match(wcPat | 1ull, wcPat & ~1ull, 2u), "1-bit divergence breaks match");
 
+    // CR0/CR4/CR3 helpers for SDM 11.12.4 cache-disable and TLB-flush protocol
+    expect_u("cr0_enter_no_fill_cache sets CD and clears NW",
+             cr0_enter_no_fill_cache(0x00000000A0050033ull),
+             0x00000000C0050033ull);
+    expect_u("cr0_enter_no_fill_cache preserves unrelated bits",
+             cr0_enter_no_fill_cache(0x0000000080050033ull),
+             0x00000000C0050033ull);
+    expect(cr4_has_pge(0x00000000000206F8ull), "cr4_has_pge detects PGE bit 7");
+    expect(!cr4_has_pge(0x0000000000020678ull), "cr4_has_pge false when bit 7 clear");
+    expect_u("cr4_clear_pge clears only bit 7 and preserves PCIDE bit 17",
+             cr4_clear_pge(0x00000000000206F8ull),
+             0x0000000000020678ull);
+    expect_u("cr3_flush_value clears PCID no-flush bit 63",
+             cr3_flush_value(0x8000000123456001ull),
+             0x0000000123456001ull);
+
     if (argc > 1) {
         const std::string srcDir = std::string(argv[1]) + "/src/garnet/src";
         const std::string drv = slurp(srcDir + "/GarnetDriverCore.cpp") + "\n" +
@@ -141,9 +157,11 @@ int main(int argc, char **argv) {
                "GarnetDriver NEVER references private mp_cpus_call KPI");
         expect(drv.find("\"wbinvd\"") != std::string::npos &&
                drv.find("\"wrmsr\"") != std::string::npos &&
+               drv.find("garnetpat::cr0_enter_no_fill_cache") != std::string::npos &&
+               drv.find("flush_tlb_all_local();") != std::string::npos &&
                drv.find("garnetpat::patch_pa6_wc") != std::string::npos &&
                drv.find("garnetpat::pa6_restore_verified") != std::string::npos,
-               "GarnetDriver follows Intel SDM Vol. 3A 11.12.4 wbinvd/rdmsr/patch/wrmsr/wbinvd/verify");
+               "GarnetDriver follows Intel SDM Vol. 3A 11.12.4 CR0.CD/wbinvd/TLB-flush/wrmsr/wbinvd/TLB-flush/CR0-restore");
         expect(drv.find("\"Garnet,PatPA6\"") != std::string::npos &&
                drv.find("\"Garnet,PatStatus\"") != std::string::npos,
                "GarnetDriver publishes Garnet,PatPA6 and Garnet,PatStatus IORegistry properties");
