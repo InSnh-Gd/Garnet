@@ -638,6 +638,19 @@ bool rdna4_dcn4_set_phy_frl_enabled(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool e
             ctx->ports[port].phy_frl_enabled = false;
             return false;
         }
+        const uint32_t phy_mux_off = DCN41_SEG2_PHY_MUX0_CONTROL + port * DCN41_SEG2_PHY_MUX_STRIDE;
+        const uint32_t phy_mux_val = ctx->seg2[phy_mux_off];
+        if ((phy_mux_val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "Fatal clock-order: PHY%u FRL disabled while PHY_MUX%u routed to HDMI_FRL",
+                     port, port);
+            rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                   port, RDNA4_DMU_SEG2_BASE + phy_mux_off,
+                                   phy_mux_val, "dcn4/hpo-clk", msg);
+            ctx->ports[port].phy_frl_enabled = false;
+            return false;
+        }
     }
     ctx->ports[port].phy_frl_enabled = enabled;
     return true;
@@ -1249,6 +1262,23 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             ctx->seg2[off] = val;
             return true;
         }
+        if (off >= DCN41_SEG2_PHY_MUX0_CONTROL &&
+            off < DCN41_SEG2_PHY_MUX0_CONTROL + RDNA4_DCN_MAX_PORTS * DCN41_SEG2_PHY_MUX_STRIDE &&
+            ((off - DCN41_SEG2_PHY_MUX0_CONTROL) % DCN41_SEG2_PHY_MUX_STRIDE) == 0u) {
+            const uint32_t phy = (off - DCN41_SEG2_PHY_MUX0_CONTROL) / DCN41_SEG2_PHY_MUX_STRIDE;
+            if ((val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL &&
+                !ctx->ports[phy].phy_frl_enabled) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Fatal clock-order: PHY_MUX%u routed to HDMI_FRL before PHY FRL enable",
+                         phy);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                       phy, abs_dw, val, "dcn4/hpo-clk", msg);
+                return false;
+            }
+            ctx->seg2[off] = val;
+            return true;
+        }
 
         /* 2. DOMAIN0..3_PG_CONFIG power gating control */
         uint32_t pipe = 0u, rel = 0u;
@@ -1672,6 +1702,25 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
                                        0u, abs_dw, hpo_top, "dcn4/hpo-clk", msg);
                 return false;
+            }
+            if (off == DCN41_SEG3_HDMI_FRL_ENC_CONFIG) {
+                if ((val & DCN41_HDMI_FRL_CFG_TRAINING_EN_MASK) != 0u) {
+                    const uint32_t lanes = ((val & DCN41_HDMI_FRL_CFG_LANE_COUNT_4_MASK) != 0u) ? 4u : 3u;
+                    for (uint32_t l = 0u; l < lanes; ++l) {
+                        const uint32_t ltp = (val >> (16u + l * 4u)) & 0xFu;
+                        if (ltp >= 8u) {
+                            char msg[128];
+                            snprintf(msg, sizeof(msg),
+                                     "Invalid HDMI FRL LTP nibble %u on lane %u (HW uses 0..7 for LTP1..8)",
+                                     ltp, l);
+                            rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                                   l, abs_dw, val, "dcn4/hpo-frl", msg);
+                            return false;
+                        }
+                    }
+                }
+                ctx->seg3[off] = val;
+                return true;
             }
             if (off == DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) {
                 uint32_t out = val & ~DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;

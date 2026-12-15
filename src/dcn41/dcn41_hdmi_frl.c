@@ -348,6 +348,10 @@ size_t dcn41_hdmi_frl_register_table(const struct dcn41_hpo_hdmi_reg_ref **out_t
         { 2u, DCN41_SEG2_HDMISTREAMCLK_CNTL,              "HDMISTREAMCLK_CNTL" },
         { 2u, DCN41_SEG2_DCCG_GATE_DISABLE_CNTL3,         "DCCG_GATE_DISABLE_CNTL3" },
         { 2u, DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM,        "HDMISTREAMCLK0_DTO_PARAM" },
+        { 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 0u * DCN41_SEG2_PHY_MUX_STRIDE, "PHY_MUX0_PHY_MUX_CONTROL" },
+        { 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 1u * DCN41_SEG2_PHY_MUX_STRIDE, "PHY_MUX1_PHY_MUX_CONTROL" },
+        { 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE, "PHY_MUX2_PHY_MUX_CONTROL" },
+        { 2u, DCN41_SEG2_PHY_MUX0_CONTROL + 3u * DCN41_SEG2_PHY_MUX_STRIDE, "PHY_MUX3_PHY_MUX_CONTROL" },
         { 2u, DCN41_SEG2_OTG0_CONTROL + 0u * DCN41_SEG2_OTG_STRIDE, "OTG0_CONTROL" },
         { 2u, DCN41_SEG2_OTG0_CONTROL + 1u * DCN41_SEG2_OTG_STRIDE, "OTG1_CONTROL" },
         { 2u, DCN41_SEG2_OTG0_CONTROL + 2u * DCN41_SEG2_OTG_STRIDE, "OTG2_CONTROL" },
@@ -385,6 +389,7 @@ size_t dcn41_hdmi_frl_register_table(const struct dcn41_hpo_hdmi_reg_ref **out_t
         { 3u, DCN41_SEG3_HDMI_LINK_ENC_CONTROL,           "HDMI_LINK_ENC_CONTROL" },
         { 3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL,          "HDMI_LINK_ENC_CLK_CTRL" },
         { 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG,             "HDMI_FRL_ENC_CONFIG" },
+        { 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG2,            "HDMI_FRL_ENC_CONFIG2" },
         { 3u, DCN41_SEG3_HDMI_FRL_ENC_MEM_CTRL,           "HDMI_FRL_ENC_MEM_CTRL" },
         { 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL,           "HPO_TOP_CLOCK_CONTROL" },
         { 3u, DCN41_SEG3_HPO_TOP_HW_CONTROL,              "HPO_TOP_HW_CONTROL" }
@@ -476,6 +481,12 @@ int dcn41_hpo_hdmi_enable_char_clocks(const struct dcn41_hdmi_frl_io *io,
                 DCN41_PHYSYMCLK_SRC_SEL_MASK | DCN41_PHYSYMCLK_EN_MASK,
                 (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT) |
                 DCN41_PHYSYMCLK_EN_MASK);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    /* Route PHY{phy} output mux to HPO HDMI FRL link encoder 0 (ENC_TYPE_SEL=1, HPO_HDMI_ENC_SEL=0). */
+    rc = io_rmw(io, 2u, DCN41_SEG2_PHY_MUX0_CONTROL + phy * DCN41_SEG2_PHY_MUX_STRIDE,
+                DCN41_PHY_MUX_ENC_TYPE_MASK | DCN41_PHY_MUX_HPO_HDMI_SEL_MASK,
+                DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL);
     return rc;
 }
 
@@ -487,6 +498,12 @@ int dcn41_hpo_hdmi_disable_char_clocks(const struct dcn41_hdmi_frl_io *io,
     if (!io_valid(io) || phy >= DCN41_HPO_HDMI_MAX_PHYS) {
         return DCN41_FRL_E_ARG;
     }
+
+    /* Restore PHY{phy} output mux back to DIO DIG (ENC_TYPE_SEL=0) before unmuxing char clocks. */
+    rc = io_rmw(io, 2u, DCN41_SEG2_PHY_MUX0_CONTROL + phy * DCN41_SEG2_PHY_MUX_STRIDE,
+                DCN41_PHY_MUX_ENC_TYPE_MASK | DCN41_PHY_MUX_HPO_HDMI_SEL_MASK,
+                DCN41_PHY_MUX_ENC_TYPE_DIG);
+    if (rc != DCN41_FRL_OK) return rc;
 
     rc = io_rmw(io, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
                 DCN41_HDMICHARCLK0_EN_MASK, 0u);
@@ -569,9 +586,10 @@ int dcn41_hpo_hdmi_link_enable(const struct dcn41_hdmi_frl_io *io,
                       DCN41_FRL_POLL_US, DCN41_FRL_POLL_ITERS);
     if (rc != DCN41_FRL_OK) return rc;
 
-    /* Pulse link encoder soft reset, then enable. */
+    /* Pulse link encoder soft reset while disabled, configure FRL encoder, then enable. */
     rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_LINK_ENC_CONTROL,
-                DCN41_HDMI_LE_CTRL_SOFT_RESET_MASK, DCN41_HDMI_LE_CTRL_SOFT_RESET_MASK);
+                DCN41_HDMI_LE_CTRL_ENABLE_MASK | DCN41_HDMI_LE_CTRL_SOFT_RESET_MASK,
+                DCN41_HDMI_LE_CTRL_SOFT_RESET_MASK);
     if (rc != DCN41_FRL_OK) return rc;
     io->delay_us(io->cookie, 10u);
     rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_LINK_ENC_CONTROL,
@@ -596,11 +614,18 @@ int dcn41_hpo_hdmi_link_set_training(const struct dcn41_hdmi_frl_io *io,
 {
     struct dcn41_frl_rate_info rate;
     uint32_t clk_ctrl = 0u;
-    uint32_t cfg;
+    uint32_t cfg = 0u;
     int rc;
 
     if (!io_valid(io) || !dcn41_hdmi_frl_rate_info(rate_code, &rate)) {
         return DCN41_FRL_E_ARG;
+    }
+    if (training_enable && lane_ltp != NULL) {
+        for (uint32_t l = 0u; l < (uint32_t)rate.lanes; ++l) {
+            if (lane_ltp[l] > 8u) {
+                return DCN41_FRL_E_ARG;
+            }
+        }
     }
 
     rc = io_rd(io, 3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL, &clk_ctrl);
@@ -609,12 +634,23 @@ int dcn41_hpo_hdmi_link_set_training(const struct dcn41_hdmi_frl_io *io,
         return DCN41_FRL_E_IO;
     }
 
-    cfg = (rate.lanes == 4u) ? DCN41_HDMI_FRL_CFG_LANE_COUNT_4_MASK : 0u;
+    rc = io_rd(io, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG, &cfg);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    cfg &= ~(DCN41_HDMI_FRL_CFG_LANE_COUNT_4_MASK | DCN41_HDMI_FRL_CFG_TRAINING_EN_MASK);
+    if (rate.lanes == 4u) {
+        cfg |= DCN41_HDMI_FRL_CFG_LANE_COUNT_4_MASK;
+    }
     if (training_enable) {
         cfg |= DCN41_HDMI_FRL_CFG_TRAINING_EN_MASK;
         if (lane_ltp != NULL) {
+            /* Hardware LANE{0..3}_TRAINING_PATTERN encodes LTP1..LTP8 as 0-based 0..7,
+             * whereas SCDC Ln_LTP_req is 1-based 1..8 (0 = lane passed, preserve current LTP). */
             for (uint32_t l = 0u; l < (uint32_t)rate.lanes; ++l) {
-                cfg |= ((uint32_t)(lane_ltp[l] & 0x0Fu)) << DCN41_HDMI_FRL_CFG_LANE_LTP_SHIFT(l);
+                if (lane_ltp[l] >= 1u) {
+                    cfg &= ~DCN41_HDMI_FRL_CFG_LANE_LTP_MASK(l);
+                    cfg |= ((uint32_t)(lane_ltp[l] - 1u)) << DCN41_HDMI_FRL_CFG_LANE_LTP_SHIFT(l);
+                }
             }
         }
     }
@@ -638,11 +674,15 @@ int dcn41_hpo_hdmi_link_disable(const struct dcn41_hdmi_frl_io *io)
     }
 
     if ((clk_ctrl & DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK) != 0u) {
-        rc = io_wr(io, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG, 0u);
+        rc = io_wr(io, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG, DCN41_HDMI_FRL_CFG_TRAINING_EN_MASK);
         if (rc != DCN41_FRL_OK) return rc;
 
         rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_LINK_ENC_CONTROL,
                     DCN41_HDMI_LE_CTRL_ENABLE_MASK, 0u);
+        if (rc != DCN41_FRL_OK) return rc;
+
+        rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_FRL_ENC_CONFIG2,
+                    DCN41_HDMI_FRL_CFG2_RC_COMPRESS_DIS_MASK, 0u);
         if (rc != DCN41_FRL_OK) return rc;
     }
 
@@ -705,6 +745,11 @@ int dcn41_hpo_hdmi_stream_configure(const struct dcn41_hdmi_frl_io *io,
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_CONTROL, 0u);
     if (rc != DCN41_FRL_OK) return rc;
 
+    /* Disable TB double-buffering during initial setup so attributes latch immediately. */
+    rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_DB_CONTROL,
+                DCN41_HDMI_TB_DB_DISABLE_MASK, DCN41_HDMI_TB_DB_DISABLE_MASK);
+    if (rc != DCN41_FRL_OK) return rc;
+
     /* Assert AVMUTE during setup; caller clears after link/stream stabilizes. */
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_GC_CONTROL,
                DCN41_HDMI_TB_GC_AVMUTE_MASK | DCN41_HDMI_TB_GC_AVMUTE_CONT_MASK);
@@ -728,26 +773,41 @@ int dcn41_hpo_hdmi_stream_configure(const struct dcn41_hdmi_frl_io *io,
                ((uint32_t)cfg->tb.borrow_mode) & DCN41_HDMI_TB_MODE_BORROW_MASK);
     if (rc != DCN41_FRL_OK) return rc;
 
+    rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_PACKET_CONTROL,
+                DCN41_HDMI_TB_PKT_MAX_PER_LINE_MASK,
+                cfg->tb.audio_packets_line & DCN41_HDMI_TB_PKT_MAX_PER_LINE_MASK);
+    if (rc != DCN41_FRL_OK) return rc;
+
     if (cfg->bpc == 10u) {
         depth_code = 1u;
     } else if (cfg->bpc == 12u) {
         depth_code = 2u;
     }
-    if (cfg->compressed == 0u && cfg->bpc > 8u) {
+    if (cfg->compressed == 0u && cfg->bpc > 8u && cfg->pixel_encoding != DCN41_FRL_ENC_YCBCR422) {
         pf |= DCN41_HDMI_TB_PF_DEEP_COLOR_EN_MASK;
         pf |= (depth_code << DCN41_HDMI_TB_PF_DEEP_COLOR_DEPTH_SHIFT) &
               DCN41_HDMI_TB_PF_DEEP_COLOR_DEPTH_MASK;
     }
-    pf |= (((uint32_t)cfg->pixel_encoding) << DCN41_HDMI_TB_PF_PIXEL_ENC_SHIFT) &
-          DCN41_HDMI_TB_PF_PIXEL_ENC_MASK;
+    {
+        uint32_t hw_enc = 0u;
+        if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) {
+            hw_enc = 1u;
+        } else if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420) {
+            hw_enc = 2u;
+        }
+        pf |= (hw_enc << DCN41_HDMI_TB_PF_PIXEL_ENC_SHIFT) & DCN41_HDMI_TB_PF_PIXEL_ENC_MASK;
+    }
     if (cfg->compressed != 0u) {
         pf |= (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK;
     }
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT, pf);
     if (rc != DCN41_FRL_OK) return rc;
 
-    /* Double-buffer packet and TB updates cleanly on VUPDATE. */
-    rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_DB_CONTROL, 0u);
+    /* Enable continuous General Control Packets (color depth + AVMUTE) and disable ACP. */
+    rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_VBI_PACKET_CONTROL1,
+                DCN41_HDMI_TB_VBI1_GC_SEND_MASK | DCN41_HDMI_TB_VBI1_GC_CONT_MASK |
+                DCN41_HDMI_TB_VBI1_ACP_SEND_MASK,
+                DCN41_HDMI_TB_VBI1_GC_SEND_MASK | DCN41_HDMI_TB_VBI1_GC_CONT_MASK);
     return rc;
 }
 
@@ -774,11 +834,15 @@ int dcn41_hpo_hdmi_stream_enable(const struct dcn41_hdmi_frl_io *io,
 
     if (cfg->compressed != 0u) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK;
-    } else if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420) {
+    } else if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
+               cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK;
     }
 
-    /* Reset CRA FIFO with pixel encoding format latched, wait for RESET_DONE, then enable. */
+    /* Disable FIFO, pulse CRA FIFO reset (wait RESET_DONE 1 -> 0), then enable TB and FIFO. */
+    rc = io_wr(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0, fifo_fmt);
+    if (rc != DCN41_FRL_OK) return rc;
+
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
                fifo_fmt | DCN41_HDMI_SE_FIFO_RESET_MASK);
     if (rc != DCN41_FRL_OK) return rc;
@@ -788,12 +852,20 @@ int dcn41_hpo_hdmi_stream_enable(const struct dcn41_hdmi_frl_io *io,
                       DCN41_FRL_POLL_US, DCN41_FRL_POLL_ITERS);
     if (rc != DCN41_FRL_OK) return rc;
 
-    rc = io_wr(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
-               fifo_fmt | DCN41_HDMI_SE_FIFO_ENABLE_MASK);
+    rc = io_wr(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0, fifo_fmt);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    rc = io_wait_mask(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
+                      DCN41_HDMI_SE_FIFO_RESET_DONE_MASK, 0u,
+                      DCN41_FRL_POLL_US, DCN41_FRL_POLL_ITERS);
     if (rc != DCN41_FRL_OK) return rc;
 
     rc = io_rmw(io, 3u, DCN41_SEG3_HDMI_TB_ENC_CONTROL,
                 DCN41_HDMI_TB_CTRL_EN_MASK, DCN41_HDMI_TB_CTRL_EN_MASK);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    rc = io_wr(io, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
+               fifo_fmt | DCN41_HDMI_SE_FIFO_ENABLE_MASK);
     return rc;
 }
 

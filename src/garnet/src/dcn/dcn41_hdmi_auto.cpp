@@ -3011,14 +3011,45 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					rdna4hdmi::AviInfoParams fbAvi = avi;
 					fbAvi.colorimetry = fbHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
 					                          : rdna4hdmi::HdmiColorimetry::Bt709;
+					if (rdna4hdmi::should_skip_redundant_tmds_fallback(
+					        sw.rolledBack, sameTiming, sl.mode.hdrEnabled, sl.hdmiPrior, fbPlan)) {
+						RDNA4LOG("multi-display: HDMI index=%u FRL %s failed (status=%u frlTrain=%u); "
+						         "reusing rolled-back %ubpc TMDS link",
+						         displayIndex, rdna4hdmi::frl_rate_name(hdmiPlan.frlRate),
+						         static_cast<unsigned>(sw.status), static_cast<unsigned>(sw.frlTrainStatus),
+						         static_cast<unsigned>(fbPlan.bpc));
+						sw.status = rdna4hdmi::HdmiSwitchStatus::Ok;
+						sw.activeTransport = fbPlan.transport;
+						sw.trainedFrlRate = rdna4hdmi::FrlRate::None;
+						hdmiPlan = fbPlan;
+						hdmiPlan.geom = nullptr;
+						effectiveHdrMut = fbHdr;
+						targetFrlMut = fbFrl;
+						*targetPlan.ptr = *fbJointPlan.ptr;
+						solvedTarget = rdna4mhdml::find_solved_head(*targetPlan.ptr, targetDisplayId);
+						break;
+					}
 					RDNA4LOG("multi-display: HDMI index=%u FRL %s failed (status=%u frlTrain=%u); trying fallback %ubpc %s%s",
 					         displayIndex, rdna4hdmi::frl_rate_name(hdmiPlan.frlRate),
 					         static_cast<unsigned>(sw.status), static_cast<unsigned>(sw.frlTrainStatus),
 					         static_cast<unsigned>(fbPlan.bpc),
 					         fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate) : "TMDS",
 					         fbPlan.useDsc ? "+DSC" : "");
-					// Allow the sink MCU to finish settling after rolled-back FRL before writing SCDC.
+					// Allow the sink MCU to finish settling after rolled-back FRL and wait (bounded)
+					// until SCDC 0x01 responds cleanly before issuing the fallback modeset.
 					IOSleep(rdna4hdmi::kFrlFallbackSettleMs);
+					if (sl.mode.caps.scdcPresent) {
+						uint8_t sinkVer = 0u;
+						for (uint32_t waited = rdna4hdmi::kFrlFallbackSettleMs;
+						     waited < rdna4hdmi::kFrlFallbackReadyBudgetMs;
+						     waited += rdna4hdmi::kFrlFallbackReadyStepMs) {
+							if (rdna4dcn::scdcProbeLine(owner, hRoute.ddcLine, &sinkVer) &&
+							    sinkVer >= 1u) {
+								break;
+							}
+							IOSleep(rdna4hdmi::kFrlFallbackReadyStepMs);
+						}
+					}
 					const rdna4hdmi::HdmiSwitchResult fbSw = switchHdmiRefreshRate(
 					    owner, hRoute, target, fbPlan, sl.hdmiPrior, fbAvi,
 					    fbHdr ? &hdrMeta : nullptr, /*coldStart=*/false);
