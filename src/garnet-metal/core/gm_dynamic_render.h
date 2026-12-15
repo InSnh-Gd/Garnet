@@ -155,6 +155,7 @@ typedef struct {
     uint32_t              sample_count;
     bool                  is_depth_stencil;
     bool                  allow_input_attachment;
+    bool                  allow_feedback_loop;
 } gm_memoryless_req_t;
 
 typedef struct {

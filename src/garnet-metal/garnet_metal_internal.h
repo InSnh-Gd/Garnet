@@ -1043,6 +1043,7 @@ GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload_for_queue(VkCommandBuffer
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload(VkCommandBuffer cmd, RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN MTLAccelerationStructureSizes rdna4_rt_device_sizes(id dev, MTLAccelerationStructureDescriptor *descriptor);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted);
+GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_tex_root(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
 GARNET_INTERNAL_EXTERN VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,

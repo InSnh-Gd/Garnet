@@ -344,6 +344,32 @@ static void test_memoryless_planning(void) {
     req.is_depth_stencil = true;
     assert(!gm_memoryless_plan(&dev.mem_props, &req, &plan));
 
+    /* 4b. Color memoryless with allow_feedback_loop=true permits SAMPLED_BIT |
+     * ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (for PF_FETCHED_COLOR MRTs), strips
+     * TRANSIENT_ATTACHMENT_BIT (forbidden with sampled/feedback usage), and selects
+     * real DEVICE_LOCAL (non-lazy) memory; depth/stencil still rejects SAMPLED_BIT. */
+    req.is_depth_stencil = false;
+    req.allow_feedback_loop = true;
+    req.memory_type_bits = 0xFu;
+    req.requested_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    assert(gm_memoryless_plan(&dev.mem_props, &req, &plan));
+    assert(plan.valid && plan.is_memoryless && !plan.uses_lazy_memory);
+    assert(plan.memory_type_index == 0);
+    assert((plan.effective_usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0u);
+    assert((plan.effective_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) ==
+           (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
+
+    req.is_depth_stencil = true;
+    req.requested_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    assert(!gm_memoryless_plan(&dev.mem_props, &req, &plan));
+    req.allow_feedback_loop = false;
+
     /* 5. Non-memoryless passes through cleanly. */
     req.storage_mode = GM_MTL_STORAGE_PRIVATE;
     req.is_depth_stencil = false;

@@ -2872,6 +2872,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
             uint32_t ci = _colorRefs[i].attachment;
             RDNA4Texture *ct = _colorAttTex[i];
+            RDNA4Texture *ctRoot = rdna4_tex_root(ct);
             const VkImageLayout attLay = rdna4_use_layout(ct, baseLay);
             if (ci < _attCount) {
                 _colorRefs[i].layout = attLay;
@@ -2882,7 +2883,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             if (ct && ![ct rdna4IsDS] &&
                 (!RDNA4R.unifiedLayouts ||
                  attLay == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
-                 ct->_layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)) {
+                 (ctRoot && ctRoot->_layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT))) {
                 rdna4_tex_to(_vkCmd, ct, attLay);
             }
         }
@@ -3651,9 +3652,13 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
         };
+        VkDependencyFlags depFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        if (_fetch && RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
+            depFlags |= VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
+        }
         RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                               VK_DEPENDENCY_BY_REGION_BIT, 1u, &mb, 0u, NULL, 0u, NULL);
+                                               depFlags, 1u, &mb, 0u, NULL, 0u, NULL);
     }
 }
 
