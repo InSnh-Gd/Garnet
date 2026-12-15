@@ -183,7 +183,7 @@ void publish_registry_locked(bool force = false) {
         }
     };
     auto setS32 = [](OSDictionary *d, const char *k, int32_t v) {
-        if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(static_cast<int64_t>(v)), 32u)) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<uint32_t>(v), 32u)) {
             d->setObject(k, n);
             n->release();
         }
