@@ -1004,6 +1004,7 @@ GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_mtl4_tensor_matrix_range(RDNA4Buffer *
 GARNET_INTERNAL_EXTERN RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN RDNA4SamplerState *rdna4_v4_lookup_sampler(uint64_t resId, id dev);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_att_view_slot(RDNA4Texture *tex, VkImageView attView);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_texture_release(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp, uint64_t token);
@@ -1169,6 +1170,10 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_vs_get_layout(uint64_t vsId);
+GARNET_INTERNAL_EXTERN void rdna4_vs_note_write(uint64_t vsId, BOOL isGfxAtt);
+GARNET_INTERNAL_EXTERN void rdna4_vs_set_last_writer_gfx_att(uint64_t vsId, BOOL isGfxAtt);
+GARNET_INTERNAL_EXTERN void rdna4_vs_sync_tex_state(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN void rdna4_vs_note_barrier(RDNA4Texture *tex, VkImageLayout layout, BOOL clearGfxAtt);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_submit(void);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed);
 GARNET_INTERNAL_EXTERN void rdna4_vs_flush_one(uint64_t vsId);
@@ -1346,6 +1351,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     gm_image_layout_tracker_t _layoutTracker;
     uint32_t _swizzlePacked;
     uint64_t _vsId;
+    uint64_t _vsSyncedWriteGen;
     _Atomic uint64_t _v4ResId;
     uint64_t _heapAllocId;
     BOOL _trackedHeapTex;

@@ -660,7 +660,7 @@ static inline uint32_t gm_fill_render_pass_deps(BOOL hasDS, BOOL fetch, VkSubpas
                          VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
                          VK_ACCESS_INDEX_READ_BIT,
     };
-    if (!fetch) return 2u;
+    if (!fetch && !RDNA4R.coreDev.feats.attachment_feedback_loop_layout) return 2u;
     deps[2] = (VkSubpassDependency){
         .srcSubpass = 0u,
         .dstSubpass = 0u,

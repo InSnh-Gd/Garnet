@@ -387,6 +387,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     GMRenderYInvMeta _lateStencilMeta;
     gm_mtl_store_action_t _lateStencilStore;
     RDNA4RenderPipelineState *_basePso;
+    uint64_t _vAttAliasMask[2];
+    uint64_t _fAttAliasMask[2];
+    BOOL _passAttAliased;
 }
 
 + (void)load {
@@ -1534,11 +1537,27 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
     if (_eds3) _eds3->dirty_mask = GM_EDS3_DIRTY_ALL;
 }
 
+static BOOL gm_tex_aliases_pass_att(RDNA4RenderEncoder *enc, RDNA4Texture *t) {
+    if (!enc || !t || !enc->_passAtts.count) return NO;
+    RDNA4Texture *root = rdna4_tex_root(t);
+    const VkImage img = root ? root->_img : t->_img;
+    for (RDNA4Texture *att in enc->_passAtts) {
+        if (!att) continue;
+        RDNA4Texture *attRoot = rdna4_tex_root(att);
+        if (att == t || (root && (att == root || attRoot == root))) return YES;
+        if (img != VK_NULL_HANDLE && (att->_img == img || (attRoot && attRoot->_img == img))) return YES;
+    }
+    return NO;
+}
+
 - (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED {
     if (!t || t->_img == VK_NULL_HANDLE || _vkCmd == VK_NULL_HANDLE) return;
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
-    if ([_passAtts containsObject:t] || (root && [_passAtts containsObject:root])) return;
+    if (gm_tex_aliases_pass_att(self, t)) {
+        _passAttAliased = YES;
+        return;
+    }
     RDNA4Texture *trk = root ? root : t;
     if (trk->_shadowWaitSem != VK_NULL_HANDLE && trk->_shadowWaitVal != 0ull) {
         [_cb rdna4Retain:trk];
@@ -1564,11 +1583,7 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
         needUpload = NO;
     }
     if (trk->_vsOwned && trk->_vsId) {
-        const VkImageLayout liveLay = rdna4_vs_get_layout(trk->_vsId);
-        if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
-            trk->_layout = liveLay;
-            trk->_layoutTracker.current_layout = liveLay;
-        }
+        rdna4_vs_sync_tex_state(trk);
     }
     rdna4_ioaccel_vram_sync_tex_state(trk);
     const VkImageLayout curLay = trk->_layout;
@@ -1578,7 +1593,7 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
     /* Avoid splitting an active render pass repeatedly for a texture already
      * transitioned in this pass segment (e.g. ShaderRead|ShaderWrite storage images).
      * Explicit intra-pass ordering comes from memoryBarrierWithScope: / textureBarrier. */
-    if ([_passBoundTexs containsObject:trk] && !needUpload && !hicDirty &&
+    if ([_passBoundTexs containsObject:trk] && !needUpload && !hicDirty && !trk->_writtenDirty &&
         (curLay == want || (unified && curLay == VK_IMAGE_LAYOUT_GENERAL))) {
         return;
     }
@@ -2413,6 +2428,10 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
 - (void)setVertexTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
     if (!_pb || idx >= GM_STAGE_MAX_TEXS) return;
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    const uint64_t aliasBit = UINT64_C(1) << (idx % 64u);
+    if (t && gm_tex_aliases_pass_att(self, t)) _vAttAliasMask[idx / 64u] |= aliasBit;
+    else _vAttAliasMask[idx / 64u] &= ~aliasBit;
+    _passAttAliased = ((_vAttAliasMask[0] | _vAttAliasMask[1] | _fAttAliasMask[0] | _fAttAliasMask[1]) != 0ull) ? YES : NO;
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
@@ -2593,6 +2612,10 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
 - (void)setFragmentTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
     if (!_pb || idx >= GM_STAGE_MAX_TEXS) return;
     RDNA4Texture *t = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    const uint64_t aliasBit = UINT64_C(1) << (idx % 64u);
+    if (t && gm_tex_aliases_pass_att(self, t)) _fAttAliasMask[idx / 64u] |= aliasBit;
+    else _fAttAliasMask[idx / 64u] &= ~aliasBit;
+    _passAttAliased = ((_vAttAliasMask[0] | _vAttAliasMask[1] | _fAttAliasMask[0] | _fAttAliasMask[1]) != 0ull) ? YES : NO;
     if (t) {
         [_cb rdna4Retain:t];
         [_cb rdna4TouchLinearTexture:t];
@@ -2894,6 +2917,14 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             _fb = VK_NULL_HANDLE;
         }
     }
+    const BOOL hasVAlias = ((_vAttAliasMask[0] | _vAttAliasMask[1]) != 0ull) ? YES : NO;
+    const BOOL hasFAlias = ((_fAttAliasMask[0] | _fAttAliasMask[1]) != 0ull) ? YES : NO;
+    if (_inPass && (hasVAlias || (_useDynamicRendering && hasFAlias))) {
+        /* Vertex-stage sampling cannot use a by-region fragment self-dependency, and
+         * dynamic rendering cannot emit an intra-pass sampled feedback-loop barrier
+         * without local-read dynamic state; split the pass to flush CB writes cleanly. */
+        [self rdna4EndPass];
+    }
     [self rdna4EnsurePass];
     if (!gm_dr_can_emit_draw(_inPass ? true : false)) {
         return NO;
@@ -3139,8 +3170,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 for (uint32_t ci = 0u; ci < _colorCount && ci < 8u; ++ci) {
                     RDNA4Texture *ct = _colorAttTex[ci];
                     if (ct) {
-                        uint64_t rid = rdna4_v4_texture_resource_id(ct);
-                        fin.fetched_color[ci] = (uint32_t)(rid & 0xFFFFFFFFull);
+                        fin.fetched_color[ci] = rdna4_v4_texture_att_view_slot(ct, _colorAttViews[ci]);
                     }
                 }
             }
@@ -3152,7 +3182,9 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                                                  _colorAttViews, &_dd, &_dc)) {
                 return NO;
             }
-            if (_fetch && (!RDNA4R.orderedColorAccess || [_pso fetchUsesFeedbackLoop])) {
+            if (!_useDynamicRendering &&
+                (hasFAlias ||
+                 (_fetch && (!RDNA4R.orderedColorAccess || [_pso fetchUsesFeedbackLoop])))) {
                 [self textureBarrier];
             }
         }
@@ -3646,20 +3678,38 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)textureBarrier {
-    if (_vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
-        VkMemoryBarrier mb = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
-        };
-        VkDependencyFlags depFlags = VK_DEPENDENCY_BY_REGION_BIT;
-        if (_fetch && RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
+    if (_ended || _hostWriteDropped || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok ||
+        !RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+        return;
+    }
+    if (_inPass && _useDynamicRendering) {
+        /* Dynamic rendering does not permit a sampled-image feedback-loop barrier
+         * inside vkCmdBeginRendering without local-read feedback state; ending the
+         * pass emits the full CB/DB->shader barrier and resumes with LOAD_OP_LOAD. */
+        [self rdna4EndPass];
+        _dynDirty = GARNET_DYN_ALL;
+        return;
+    }
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    };
+    VkDependencyFlags depFlags = 0u;
+    if (_inPass) {
+        depFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        if ((_fetch || _passAttAliased) && RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
             depFlags |= VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
         }
-        RDNA4R.coreDev.vk.cmd_pipeline_barrier(_vkCmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                               depFlags, 1u, &mb, 0u, NULL, 0u, NULL);
     }
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+        _vkCmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        depFlags, 1u, &mb, 0u, NULL, 0u, NULL);
 }
 
 static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, BOOL isBefore, MTLBarrierScope scope) {
@@ -3755,7 +3805,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
                 scope |= MTLBarrierScopeBuffers;
             } else if ([res isKindOfClass:RDNA4Texture.class]) {
                 scope |= MTLBarrierScopeTextures;
-                if ([_passAtts containsObject:res]) scope |= MTLBarrierScopeRenderTargets;
+                if (gm_tex_aliases_pass_att(self, (RDNA4Texture *)res)) scope |= MTLBarrierScopeRenderTargets;
             } else {
                 scope |= MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
             }

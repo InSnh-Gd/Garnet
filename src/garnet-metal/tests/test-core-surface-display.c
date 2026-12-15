@@ -2748,6 +2748,116 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     free(tex_src);
 }
 
+static void test_vs_cache_cross_wrapper_write_gen_and_gfx_att(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t dev;
+    gm_memory_pool_t pool;
+    gm_vram_surf_cache_t vc;
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_vs_cache_init(&vc, &dev, &pool, true, false);
+
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull;
+    bool is_new = false;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageUsageFlags usage = 0u;
+    VkImageCreateFlags flags = 0u;
+    bool has_storage = false;
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 4100u, 512u, 512u, GM_PF_BGRA8Unorm, 1000ull, false,
+               NULL, NULL, &img, &vs_id, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(is_new && vs_id != 0ull && img != VK_NULL_HANDLE);
+
+    /* Initial state: write_gen == 0, last_writer_was_gfx_att == false. */
+    uint64_t live_gen = 99ull;
+    bool live_gfx_att = true;
+    assert(gm_vs_cache_sync_state(&vc, vs_id, &lay, &live_gen, &live_gfx_att));
+    assert(live_gen == 0ull && !live_gfx_att);
+
+    /* Wrapper A renders to vs_id as a color attachment (layout + note_write + gfx_att). */
+    gm_vs_cache_set_layout(&vc, vs_id, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const uint64_t g1 = gm_vs_cache_note_write(&vc, vs_id, false);
+    assert(g1 == 1ull);
+    gm_vs_cache_set_last_writer_gfx_att(&vc, vs_id, true);
+
+    /* Wrapper B (pre-existing with synced_gen=0) observes live_gen=1, COLOR_ATTACHMENT_OPTIMAL,
+     * and last_writer_was_gfx_att=true even when layout stays unchanged on subsequent ops. */
+    uint64_t wrapper_b_synced = 0ull;
+    assert(gm_vs_cache_sync_state(&vc, vs_id, &lay, &live_gen, &live_gfx_att));
+    assert(lay == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && live_gen == 1ull && live_gfx_att);
+    assert(live_gen != wrapper_b_synced);
+
+    /* Transition into feedback-loop preserves last_writer_was_gfx_att when clear_gfx_att=false. */
+    wrapper_b_synced = gm_vs_cache_note_barrier(&vc, vs_id,
+                                                VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+                                                false);
+    assert(wrapper_b_synced == 1ull);
+    assert(gm_vs_cache_sync_state(&vc, vs_id, &lay, &live_gen, &live_gfx_att));
+    assert(lay == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT && live_gen == 1ull && live_gfx_att);
+
+    /* Transition out to SHADER_READ_ONLY_OPTIMAL with clear_gfx_att=true clears gfx_att and
+     * disarms needs_read_barrier while matching wrapper_b_synced. */
+    wrapper_b_synced = gm_vs_cache_note_barrier(&vc, vs_id, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+    assert(wrapper_b_synced == 1ull);
+    assert(gm_vs_cache_sync_state(&vc, vs_id, &lay, &live_gen, &live_gfx_att));
+    assert(lay == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && live_gen == 1ull && !live_gfx_att);
+
+    bool needs_barrier = true;
+    uint64_t lookup_gen = 0ull;
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 4100u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, NULL, NULL,
+                                          NULL, NULL, NULL, &needs_barrier, &lookup_gen));
+    assert(!needs_barrier && lookup_gen == 1ull);
+    gm_vs_cache_put(&vc, vs_id);
+
+    /* Second write via Wrapper A advances write_gen to 2 and re-arms barrier for Wrapper B. */
+    const uint64_t g2 = gm_vs_cache_note_write(&vc, vs_id, true);
+    assert(g2 == 2ull);
+    assert(gm_vs_cache_sync_state(&vc, vs_id, &lay, &live_gen, &live_gfx_att));
+    assert(live_gen == 2ull && live_gen != wrapper_b_synced && live_gfx_att);
+
+    gm_vs_cache_put(&vc, vs_id);
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+
+    /* Also verify ioaccel_vram cache layout sync preserves ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT. */
+    gm_ioaccel_vram_cache_t ivc;
+    gm_ioaccel_vram_cache_init(&ivc, 8ull << 30, true, NULL, NULL);
+    gm_ioaccel_vram_key_t k = {
+        .iosurface_id = 777u, .pixel_format = GM_PF_BGRA8Unorm,
+        .width = 1920u, .height = 1080u, .bytes_per_row = 7680u,
+        .usage = 5u, .plane = 0u, .alloc_size = 1920ull * 1080ull * 4ull,
+    };
+    gm_ioaccel_vram_val_t v;
+    memset(&v, 0, sizeof(v));
+    v.vram_mem = (VkDeviceMemory)(uintptr_t)0x5555u;
+    v.img = (VkImage)(uintptr_t)0x6666u;
+    v.view = (VkImageView)(uintptr_t)0x7777u;
+    v.bo_size = k.alloc_size;
+    v.layout = VK_IMAGE_LAYOUT_GENERAL;
+    assert(gm_ioaccel_vram_cache_insert(&ivc, &k, &v, 1000ull, 0u, NULL));
+    gm_ioaccel_vram_cache_set_layout(&ivc, v.vram_mem, VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+    const uint64_t iv_wgen = gm_ioaccel_vram_cache_note_write(&ivc, v.vram_mem);
+    assert(iv_wgen == 1ull);
+    VkImageLayout iv_lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t iv_gen = 0ull;
+    assert(gm_ioaccel_vram_cache_sync_state(&ivc, v.vram_mem, &iv_lay, &iv_gen));
+    assert(iv_lay == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+    assert(iv_gen == 1ull);
+    gm_ioaccel_vram_cache_unref(&ivc, v.vram_mem, 1100ull, 0u);
+    gm_ioaccel_vram_cache_destroy(&ivc);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -2771,6 +2881,7 @@ int main(void) {
     test_managed_parent_buf_view_and_texel_write_policy();
     test_blit_copy_image_compatible_and_whole_plan();
     test_422_formats_and_simmetalhost_wait_sched();
+    test_vs_cache_cross_wrapper_write_gen_and_gfx_att();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

@@ -737,6 +737,7 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         slot->is_class2 = !immediate_admit;
         slot->vram_bytes = vmem.size;
         slot->needs_read_barrier = false;
+        slot->last_writer_was_gfx_att = false;
         slot->write_gen = 0ull;
         slot->admitted = true;
         if (slot->is_class2) vc->class2_vram_bytes += slot->vram_bytes;
@@ -985,6 +986,79 @@ VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id) {
     }
     gm_mutex_unlock(&vc->surface_mu);
     return lay;
+}
+
+uint64_t gm_vs_cache_note_write(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att) {
+    if (!vc || vs_id == 0ull) return 0ull;
+    uint64_t gen = 0ull;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->needs_read_barrier = true;
+            if (is_gfx_att) e->last_writer_was_gfx_att = true;
+            gen = ++e->write_gen;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return gen;
+}
+
+void gm_vs_cache_set_last_writer_gfx_att(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->last_writer_was_gfx_att = is_gfx_att;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+}
+
+bool gm_vs_cache_sync_state(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                            VkImageLayout *out_layout,
+                            uint64_t *out_write_gen,
+                            bool *out_last_writer_gfx_att) {
+    if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (out_write_gen) *out_write_gen = 0ull;
+    if (out_last_writer_gfx_att) *out_last_writer_gfx_att = false;
+    if (!vc || vs_id == 0ull) return false;
+    bool found = false;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        const gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            if (out_layout) *out_layout = e->last_layout;
+            if (out_write_gen) *out_write_gen = e->write_gen;
+            if (out_last_writer_gfx_att) *out_last_writer_gfx_att = e->last_writer_was_gfx_att;
+            found = true;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return found;
+}
+
+uint64_t gm_vs_cache_note_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                                  VkImageLayout layout, bool clear_gfx_att) {
+    if (!vc || vs_id == 0ull) return 0ull;
+    uint64_t gen = 0ull;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->last_layout = layout;
+            e->needs_read_barrier = false;
+            if (clear_gfx_att) e->last_writer_was_gfx_att = false;
+            gen = e->write_gen;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return gen;
 }
 
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed) {

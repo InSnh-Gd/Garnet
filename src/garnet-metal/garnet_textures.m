@@ -42,6 +42,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFm
     id _ioAccelAnchor;
     BOOL _ioAccelVramCached;
     uint64_t _ioAccelSyncedWriteGen;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_lvV4Slots;
 }
 - (instancetype)initGarnetStandinWithDevice:(id)dev;
 - (instancetype)initGarnetStandinWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
@@ -233,6 +234,9 @@ GARNET_INTERNAL void rdna4_tex_mark_written(RDNA4Texture *tex) {
     if (root->_ioAccelVramCached) {
         gm_ioaccel_vram_note_tex_written(root);
     }
+    if (root->_vsOwned && root->_vsId) {
+        rdna4_vs_note_write(root->_vsId, root->_lastWriterWasGfxAttachment);
+    }
 }
 
 static gm_layout_use_t gm_layout_to_use(VkImageLayout layout) {
@@ -375,11 +379,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     }
 
     if (root->_vsOwned && root->_vsId) {
-        const VkImageLayout liveLay = rdna4_vs_get_layout(root->_vsId);
-        if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
-            root->_layout = liveLay;
-            root->_layoutTracker.current_layout = liveLay;
-        }
+        rdna4_vs_sync_tex_state(root);
     }
 
     const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
@@ -449,10 +449,15 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
             (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, false);
         }
         root->_layout = root->_layoutTracker.current_layout;
-        if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, root->_layout);
+        const BOOL clearGfxAtt = (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                                  layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                                  layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) ? YES : NO;
+        if (root->_vsOwned && root->_vsId) {
+            if (needBarrier) rdna4_vs_note_barrier(root, root->_layout, clearGfxAtt);
+            else rdna4_vs_set_layout(root->_vsId, root->_layout);
+        }
         root->_writtenDirty = NO;
-        if (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-            layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        if (clearGfxAtt) {
             root->_lastWriterWasGfxAttachment = NO;
         }
         tex->_layout = root->_layout;
@@ -495,10 +500,14 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     }
     root->_layout = layout;
     root->_layoutTracker.current_layout = layout;
-    if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, layout);
+    const BOOL clearGfxAtt = (semLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                              semLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                              semLayout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) ? YES : NO;
+    if (root->_vsOwned && root->_vsId) {
+        rdna4_vs_note_barrier(root, layout, clearGfxAtt);
+    }
     root->_writtenDirty = NO;
-    if (semLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-        semLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+    if (clearGfxAtt) {
         root->_lastWriterWasGfxAttachment = NO;
     }
     tex->_layout = layout;
@@ -565,11 +574,7 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     RDNA4Texture *root = gm_tex_root(tex);
     if (!root || root->_img == VK_NULL_HANDLE || [root rdna4IOSLinear]) return;
     if (root->_vsOwned && root->_vsId) {
-        const VkImageLayout liveLay = rdna4_vs_get_layout(root->_vsId);
-        if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED) {
-            root->_layout = liveLay;
-            root->_layoutTracker.current_layout = liveLay;
-        }
+        rdna4_vs_sync_tex_state(root);
     }
     if (root->_ioAccelVramCached) {
         rdna4_ioaccel_vram_sync_tex_state(root);
@@ -641,7 +646,8 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
         (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, true);
     }
     root->_layout = targetLay;
-    if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, targetLay);
+    if (root->_vsOwned && root->_vsId) rdna4_vs_note_barrier(root, targetLay, YES);
+    root->_lastWriterWasGfxAttachment = NO;
     if ((root->_bufLinear || root->_ioAccelSharedVram) && targetLay == VK_IMAGE_LAYOUT_GENERAL) root->_linearSubmitted = YES;
     if (root->_ioAccelVramCached) {
         gm_ioaccel_vram_note_tex_layout(root, targetLay);
@@ -707,14 +713,16 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
             rdna4_v4_bindless_write_texel(slot, tex->_texelView, [tex rdna4TexelWritable]);
         }
     } else if (tex->_view != VK_NULL_HANDLE) {
+        RDNA4Texture *root = gm_tex_root(tex);
+        const VkImageUsageFlags effUsage = root ? root->_vkUsage : tex->_vkUsage;
         BOOL hasStorage = (((tex->_gmUsage & MTLTextureUsageShaderWrite) != 0 || tex->_hasStorageUsage) &&
                            !rdna4_fmt_ds(tex->_pf)) ? YES : NO;
-        VkImageLayout wantedLay = rdna4_texture_shader_writable(tex)
-            ? VK_IMAGE_LAYOUT_GENERAL
-            : ((!RDNA4R.unifiedLayouts &&
-                RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
-                (tex->_vkUsage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
-                ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+        VkImageLayout wantedLay = (!RDNA4R.unifiedLayouts &&
+                                   RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
+                                   (effUsage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+            ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            : (rdna4_texture_shader_writable(tex)
+                ? VK_IMAGE_LAYOUT_GENERAL
                 : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         VkImageLayout lay = rdna4_use_layout(tex, wantedLay);
         VkImageView stv = hasStorage ? [tex rdna4StorageViewForMip:0u] : VK_NULL_HANDLE;
@@ -775,6 +783,35 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex) {
     return base;
 }
 
+GARNET_INTERNAL uint32_t rdna4_v4_texture_att_view_slot(RDNA4Texture *tex, VkImageView attView) {
+    if (!tex) return 0u;
+    if (attView == VK_NULL_HANDLE || attView == tex->_view) {
+        return (uint32_t)(rdna4_v4_texture_resource_id(tex) & 0xFFFFFFFFull);
+    }
+    NSNumber *key = @((uint64_t)(uintptr_t)attView);
+    @synchronized (tex) {
+        NSNumber *cached = tex->_lvV4Slots ? tex->_lvV4Slots[key] : nil;
+        if (cached) return [cached unsignedIntValue];
+        uint32_t slot = rdna4_v4_bindless_alloc_slot(&RDNA4R.bindlessHeap, "att-fetch");
+        if (slot == 0u || slot == UINT32_MAX) {
+            return (uint32_t)(rdna4_v4_texture_resource_id(tex) & 0xFFFFFFFFull);
+        }
+        RDNA4Texture *root = gm_tex_root(tex);
+        const VkImageUsageFlags effUsage = root ? root->_vkUsage : tex->_vkUsage;
+        VkImageLayout wantedLay = (!RDNA4R.unifiedLayouts &&
+                                   RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
+                                   (effUsage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+            ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            : VK_IMAGE_LAYOUT_GENERAL;
+        VkImageLayout lay = rdna4_use_layout(tex, wantedLay);
+        rdna4_v4_bindless_write_texture_ex(slot, attView, lay, VK_NULL_HANDLE,
+                                           tex->_fmt && (tex->_fmt->flags & RDNA4F_A8));
+        if (!tex->_lvV4Slots) tex->_lvV4Slots = [NSMutableDictionary dictionary];
+        tex->_lvV4Slots[key] = @(slot);
+        return slot;
+    }
+}
+
 GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
     if (!tex) return 0ull;
     uint64_t prev = atomic_exchange_explicit(&tex->_v4ResId, 0ull, memory_order_acq_rel);
@@ -786,10 +823,21 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
     atomic_store_explicit(&tex->_v4LevelBase, 0u, memory_order_release);
     if (slot) [g_v4Textures removeObjectForKey:@((uint64_t)slot)];
     gm_fast_mutex_unlock(&g_texRegMu);
-    if (!slot && !runId) return 0ull;
+    NSArray<NSNumber *> *extraSlots = nil;
+    @synchronized (tex) {
+        if (tex->_lvV4Slots.count) {
+            extraSlots = [tex->_lvV4Slots allValues];
+            [tex->_lvV4Slots removeAllObjects];
+        }
+    }
+    if (!slot && !runId && !extraSlots.count) return 0ull;
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (slot) gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);
     if (runId) rdna4_v4_bindless_retire_level_run(runId, ser);
+    for (NSNumber *sNum in extraSlots) {
+        uint32_t es = [sNum unsignedIntValue];
+        if (es) gm_bindless_heap_retire(&RDNA4R.bindlessHeap, es, ser);
+    }
     return ser;
 }
 
@@ -1746,9 +1794,11 @@ GARNET_INTERNAL void rdna4_ioaccel_vram_sync_tex_state(RDNA4Texture *tex) {
                                           &liveLay, &liveWriteGen)) {
         return;
     }
-    if (liveLay == VK_IMAGE_LAYOUT_GENERAL && root->_layout != VK_IMAGE_LAYOUT_GENERAL) {
-        root->_layout = VK_IMAGE_LAYOUT_GENERAL;
-        root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (liveLay != VK_IMAGE_LAYOUT_UNDEFINED &&
+        liveLay != VK_IMAGE_LAYOUT_PREINITIALIZED &&
+        root->_layout != liveLay) {
+        root->_layout = liveLay;
+        root->_layoutTracker.current_layout = liveLay;
         root->_linearSubmitted = YES;
     }
     if (liveWriteGen != root->_ioAccelSyncedWriteGen) {
@@ -4501,7 +4551,13 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
     _layout = layout;
 }
 - (BOOL)rdna4LastWriterWasGfxAttachment { return _lastWriterWasGfxAttachment; }
-- (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v { _lastWriterWasGfxAttachment = v; }
+- (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v {
+    _lastWriterWasGfxAttachment = v;
+    RDNA4Texture *root = gm_tex_root(self);
+    if (root && root->_vsOwned && root->_vsId) {
+        rdna4_vs_set_last_writer_gfx_att(root->_vsId, v);
+    }
+}
 - (BOOL)rdna4IsDisp {
     RDNA4Texture *root = gm_tex_root(self);
     return root && (root->_disp || root->_dispImgOnly);
