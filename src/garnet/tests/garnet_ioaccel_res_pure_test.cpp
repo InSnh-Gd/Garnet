@@ -1064,9 +1064,24 @@ void test_vram_recycle_pool_security_and_bounds() {
     assert(!pool->acquire_same_owner(uidA, pidA, true, (15ull << 20) + 4096ull, 10ull, 5ull, &got));
     assert(!pool->acquire_same_owner(uidA, pidA, true, 8ull << 20, 10ull, 5ull, &got));
 
-    // 2d. Same (uidA, pidA), !wasShared, vis=true, GPU-idle, within slack -> HIT without re-zeroing!
+    // 2d. Same (uidA, pidA), !wasShared, vis=true, GPU-idle, within slack -> HIT!
     assert(pool->acquire_same_owner(uidA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
     assert(got.gpuVa == e1.gpuVa && got.size == e1.size && pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 2d2. Recycled VRAM skips SDMA zeroing ONLY when size, swizzle, BPE, and DCC match exactly;
+    //      layout switches (linear <-> SW_64KB_2D), BPE/DCC changes, or slack size mismatches must zero.
+    {
+        PurePooledVram tiledHit = got;
+        tiledHit.size        = 16ull << 20;
+        tiledHit.swizzleMode = kSwizzle64k2d;
+        tiledHit.bpe         = 4u;
+        tiledHit.dcc         = false;
+        assert(!pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzleLinear, 4u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 8u, false));
+        assert(pooled_vram_needs_zero(tiledHit, 16ull << 20, kSwizzle64k2d, 4u, true));
+        assert(pooled_vram_needs_zero(tiledHit, 15ull << 20, kSwizzle64k2d, 4u, false));
+    }
 
     // 2e. Registry-level cross-process sharing marks was_shared=true so BO NEVER enters unzeroed pool!
     {

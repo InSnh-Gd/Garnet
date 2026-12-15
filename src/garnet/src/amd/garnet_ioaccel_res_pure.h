@@ -612,10 +612,27 @@ struct PurePooledVram {
     int32_t  ownerPid     { 0 };
     bool     vis          { false };
     bool     wasShared    { false };
+    uint8_t  swizzleMode  { kSwizzleLinear };
+    uint8_t  bpe          { 4u };
+    bool     dcc          { false };
     uint64_t retireGfxSeq { 0ull };
     uint64_t retireKcqSeq { 0ull };
     uint64_t ageSeq       { 0ull };
 };
+
+// Same-task recycled VRAM skips SDMA zeroing only when the block keeps the exact same
+// size and layout metadata; swizzle, BPE, DCC, or size changes must zero so stale tiled
+// padding bytes never leak into the new surface.
+constexpr bool pooled_vram_needs_zero(const PurePooledVram &hit,
+                                      uint64_t allocBytes,
+                                      uint8_t swizzleMode,
+                                      uint8_t bpe,
+                                      bool dcc) {
+    return hit.size != allocBytes ||
+           hit.swizzleMode != swizzleMode ||
+           hit.bpe != bpe ||
+           hit.dcc != dcc;
+}
 
 struct PureVramRecyclePool {
     PurePooledVram entries[kVramRecyclePoolCap] {};

@@ -413,6 +413,8 @@ struct GartSlotAllocator {
             // to speculative prefetch of previously valid PTEs, require a flush whenever
             // the slot was ever populated before, and skip only if fresh since reset/flush.
             const bool needFlush = (s.dirtyTlbGen == tlbGen);
+            s.dirty       = needFlush;
+            s.dirtyTlbGen = tlbGen;
             if (!needFlush) {
                 ++flushesSaved;
             }
@@ -482,12 +484,13 @@ struct GartSlotAllocator {
 
     // Release a slot after SDMA completes. If keepWarm is true (persistent IOVA
     // remains cached), preserve its warm tag so hot surfaces reuse it with 0 PTE
-    // writes and 0 TLB flushes! Otherwise mark dirty for lazy generational flush.
+    // writes and 0 TLB flushes! Otherwise (or if invalidated/unflushed while in
+    // flight) mark dirty at the current tlbGen so the next non-warm reuse flushes.
     void release(uint32_t slotIndex, bool keepWarm) {
         if (slotIndex >= slotCount) return;
         GartPagingSlot &s = slots[slotIndex];
         s.inUse = false;
-        if (!keepWarm) {
+        if (!keepWarm || s.cachedPages == 0u || s.dirty) {
             s.dirty       = true;
             s.dirtyTlbGen = tlbGen;
             s.cachedKey   = 0ull;
@@ -497,6 +500,8 @@ struct GartSlotAllocator {
     }
 
     // Invalidate any warm slots cached for a freed BO or evicted IOVA cache entry.
+    // Mark dirty unconditionally (even while inUse) so an in-flight slot cannot
+    // appear clean after release().
     void invalidate_key(uint64_t boKey) {
         if (boKey == 0ull) return;
         for (uint32_t i = 0u; i < slotCount; ++i) {
@@ -504,10 +509,8 @@ struct GartSlotAllocator {
                 slots[i].cachedKey   = 0ull;
                 slots[i].cachedMdKey = 0ull;
                 slots[i].cachedPages = 0u;
-                if (!slots[i].inUse) {
-                    slots[i].dirty       = true;
-                    slots[i].dirtyTlbGen = tlbGen;
-                }
+                slots[i].dirty       = true;
+                slots[i].dirtyTlbGen = tlbGen;
             }
         }
     }

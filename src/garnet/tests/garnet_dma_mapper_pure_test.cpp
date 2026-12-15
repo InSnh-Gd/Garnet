@@ -216,6 +216,56 @@ void test_multislot_gart_allocator_and_lazy_tlb() {
     check(afterInv.ok && !afterInv.warmHit, "invalidate_key prevents stale warm slot reuse");
     alloc.release(afterInv.slotIndex, true);
 
+    // 5b. In-flight invalidate_key while inUse == true + peer TLB flush + release(keepWarm=true):
+    //     released slot MUST remain dirty at current tlbGen so next acquire forces VMID 0 TLB flush.
+    {
+        GartSlotAllocator raceAlloc {};
+        check(raceAlloc.init(arenaBase, 2u, kGartPagingSlotBytes), "2-slot race allocator init");
+        // Acquire slot 0 (virgin -> flush) and slot 1 (post-flush virgin -> Step 2, needTlbFlush=false).
+        const auto s0 = raceAlloc.acquire(0xA001ull, 0xB001ull, 0ull, 8u, true);
+        check(s0.ok && s0.needTlbFlush, "race slot 0 initial acquire flushes");
+        raceAlloc.note_tlb_flushed(s0.slotIndex);
+        raceAlloc.release(s0.slotIndex, false); // slot 0 dirty
+
+        const auto s1 = raceAlloc.acquire(0xA002ull, 0xB002ull, 0ull, 8u, true);
+        check(s1.ok && !s1.warmHit && !s1.needTlbFlush && s1.slotIndex != s0.slotIndex,
+              "race slot 1 acquires via Step 2 after peer flush");
+
+        // Evict/invalidate slot 1's key while SDMA is still in flight (inUse == true).
+        raceAlloc.invalidate_key(0xA002ull);
+
+        // Concurrently, slot 0 is reclaimed and flushed, advancing tlbGen while slot 1 is still inUse.
+        const auto s0b = raceAlloc.acquire(0xA003ull, 0xB003ull, 0ull, 8u, true);
+        check(s0b.ok && s0b.needTlbFlush && s0b.slotIndex == s0.slotIndex,
+              "reclaiming dirty slot 0 flushes and advances tlbGen");
+        raceAlloc.note_tlb_flushed(s0b.slotIndex);
+
+        // Slot 1 finishes SDMA and releases with caller's stale keepWarm=true.
+        raceAlloc.release(s1.slotIndex, /*keepWarm=*/true);
+
+        // Next acquire on slot 1 (slot 0 is still busy) MUST force a VMID 0 TLB flush!
+        const auto s1Next = raceAlloc.acquire(0xA004ull, 0xB004ull, 0ull, 8u, true);
+        check(s1Next.ok && !s1Next.warmHit && s1Next.slotIndex == s1.slotIndex && s1Next.needTlbFlush,
+              "in-flight invalidate_key + release(keepWarm=true) forces VMID 0 TLB flush on reuse");
+        raceAlloc.note_tlb_flushed(s1Next.slotIndex);
+        raceAlloc.release(s1Next.slotIndex, false);
+        raceAlloc.release(s0b.slotIndex, false);
+
+        // 5c. Failed TLB flush on Step 2 (needTlbFlush=true released without note_tlb_flushed):
+        //     slot MUST NOT become a warm hit or skip flush on the next acquire.
+        GartSlotAllocator failAlloc {};
+        check(failAlloc.init(arenaBase, 1u, kGartPagingSlotBytes), "1-slot fail-flush allocator init");
+        const auto f0 = failAlloc.acquire(0xC001ull, 0xD001ull, 0ull, 8u, true);
+        check(f0.ok && f0.needTlbFlush, "virgin 1-slot acquire requests flush");
+        // Simulate gmc_flush_gpu_tlb_awake error: release without note_tlb_flushed.
+        failAlloc.release(f0.slotIndex, /*keepWarm=*/true);
+        const auto f1 = failAlloc.acquire(0xC001ull, 0xD001ull, 0ull, 8u, true);
+        check(f1.ok && !f1.warmHit && f1.needTlbFlush,
+              "unflushed Step-2 slot never becomes warm-clean and retries TLB flush");
+        failAlloc.note_tlb_flushed(f1.slotIndex);
+        failAlloc.release(f1.slotIndex, true);
+    }
+
     // 6. S3 reset bumps s3Epoch, clears all warm slots, and forces TLB flush on first post-S3 use.
     const uint64_t prevEpoch = alloc.s3Epoch;
     alloc.reset_for_s3();

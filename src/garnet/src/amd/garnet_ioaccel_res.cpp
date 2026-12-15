@@ -1339,6 +1339,9 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
             entry.ownerPid     = bo->owner_pid;
             entry.vis          = bo->vis;
             entry.wasShared    = bo->was_shared;
+            entry.swizzleMode  = bo->swizzle_mode;
+            entry.bpe          = bo->bpe;
+            entry.dcc          = bo->dcc;
             entry.retireGfxSeq = gfxE;
             entry.retireKcqSeq = kcqE;
 
@@ -2440,11 +2443,12 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     const bool fullBar = rdna4rebar::is_full_bar_aperture(
         gCtx->dev->bar0Size, gCtx->dev->vramLimit);
     const bool isScanout = false; // DisplayPipe zero-copy scanout BOs use the dedicated scanout allocator.
+    const bool effDcc = (swizzleMode == kSwizzle64k2d) && dcc;
     const uint64_t slabBytes = ioaccel_slab_alloc_bytes(allocBytes);
 
     VRAMAllocation vramAlloc {};
     bool allocatedVis = false;
-    bool reusedFromPool = false;
+    bool needsZero = true;
     for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
         uint64_t waitGfx = 0ull, waitKcq = 0ull;
         {
@@ -2491,7 +2495,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 }
                 vramAlloc = to_vram_alloc(hit);
                 allocatedVis = wantVis;
-                reusedFromPool = true;
+                needsZero = pooled_vram_needs_zero(hit, allocBytes, swizzleMode, bpe, effDcc);
                 return true;
             };
 
@@ -2567,9 +2571,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     if (vramAlloc.size == 0ull) return kIOReturnNoMemory;
 
-    // Zero newly allocated VRAM once outside gVramPoolLock (prevents stale-VRAM disclosure).
-    // Same-task GPU-idle recycled allocations keep their prior owner's cleared/owned range safely.
-    if (!reusedFromPool) {
+    // Zero newly allocated VRAM (and recycled blocks whose size/swizzle/BPE/DCC changed)
+    // outside gVramPoolLock to prevent stale-VRAM disclosure or tiled padding leaks.
+    if (needsZero) {
         const IOReturn zrc = bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
         if (zrc != kIOReturnSuccess) {
             const bool sdmaUnconf = gCtx->sdma.instance[0].unresolved_fence ||
@@ -2611,7 +2615,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     bo->size         = vramAlloc.size;
     bo->swizzle_mode  = swizzleMode;
     bo->bpe           = bpe;
-    bo->dcc           = (swizzleMode == kSwizzle64k2d) && dcc;
+    bo->dcc           = effDcc;
     bo->dcc_max_block = bo->dcc ? dccMaxBlock : kDccMaxBlock256B;
     bo->vis           = allocatedVis;
 
