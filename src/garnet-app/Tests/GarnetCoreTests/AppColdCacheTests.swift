@@ -450,7 +450,7 @@ func runAppColdCacheTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
           && afmfOnShowRejected)
 
     // 10. Per-app FPS cap & Game Mode persistence, legacy compatibility, env overrides, and CLI parsing.
-    let pacingStoreURL = root.appendingPathComponent("pacing-profiles.json")
+    let pacingStoreURL = workDir.appendingPathComponent("pacing-profiles.json")
     let legacyNoPacingJSON = """
     {"schemaVersion":1,"profiles":[{"id":"com.example.LegacyPacing","displayName":"LegacyPacing","asyncPSO":true}]}
     """

@@ -5474,7 +5474,7 @@ struct GarnetCoreTestsRunner {
         check("Live-root /Library/GPUBundles SIP check allows 0x0002 FS-only unlock", live0002GPUBundlesOK)
 
         // 4f. OpenCoreValidator rejects mismatched GarnetBuildUUID between EFI/OC/Kexts/{Garnet,GarnetAccel}.kext
-        let ocUuidRoot = tmpDir.appendingPathComponent("oc-uuid-check/EFI/OC")
+        let ocUuidRoot = root.appendingPathComponent("oc-uuid-check/EFI/OC")
         let ocUuidKexts = ocUuidRoot.appendingPathComponent("Kexts")
         try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("Garnet.kext/Contents"), withIntermediateDirectories: true)
         try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("GarnetAccel.kext/Contents"), withIntermediateDirectories: true)
