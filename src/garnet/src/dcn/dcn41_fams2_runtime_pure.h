@@ -1094,11 +1094,11 @@ inline bool prepare_and_solve(const SolveRequest &req,
                               bool (*solveFn)(const rdna4dml::Input &, rdna4dml::Result &),
                               SolvePlan &out, Phase1Fail *outFail = nullptr) {
 	const auto fail = [&](Phase1Fail why) {
-		out = {};
+		__builtin_memset(&out, 0, sizeof(out));
 		if (outFail) *outFail = why;
 		return false;
 	};
-	out = {};
+	__builtin_memset(&out, 0, sizeof(out));
 	if (outFail) *outFail = Phase1Fail::kNone;
 	if (!req.boardValid) return fail(Phase1Fail::kNoBoard);
 	if (!req.clocksValid) return fail(Phase1Fail::kNoClocks);

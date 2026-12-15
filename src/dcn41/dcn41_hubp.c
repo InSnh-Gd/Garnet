@@ -102,14 +102,19 @@ int dcn41_hubp_require_supported_tiling(struct dcn41_dev *dev, uint32_t pipe)
     }
 
     uint32_t sw_mode = DCN41_FG(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, tiling_word);
-    uint32_t dcc_bits = surf_ctrl &
-        (DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN) |
-         DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN));
+    uint32_t pri_dcc = surf_ctrl & DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN);
+    uint32_t sec_dcc = surf_ctrl & DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN);
 
-    if ((sw_mode != 0u && sw_mode != 3u) || dcc_bits != 0u) {
+    if (sec_dcc != 0u) {
         return DCN41_E_STATE;
     }
-    return DCN41_OK;
+    if (sw_mode == 0u) {
+        return (pri_dcc == 0u) ? DCN41_OK : DCN41_E_STATE;
+    }
+    if (sw_mode == 3u) {
+        return DCN41_OK;
+    }
+    return DCN41_E_STATE;
 }
 
 int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mode)
@@ -140,6 +145,65 @@ int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mod
     return dcn41_update(dev, r_tile,
                         DCN41_M(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE),
                         DCN41_FV(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, sw_mode));
+}
+
+int dcn41_hubp_set_dcc_mcache(struct dcn41_dev *dev, uint32_t pipe, bool dcc_en,
+                              uint32_t mcache_id_first, uint32_t mcache_id_second,
+                              uint32_t split_location)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+    if (dcc_en) {
+        if (mcache_id_first >= 8u ||
+            (mcache_id_second >= 8u && mcache_id_second != 0xFu) ||
+            split_location > 0xFFFFu) {
+            return DCN41_E_ARG;
+        }
+    }
+
+    uint32_t r_mcache = DCN41_ADDR_I(dev, DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, pipe);
+    uint32_t r_split  = DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE, pipe);
+    uint32_t r_sctl   = DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, pipe);
+    if (r_mcache == DCN41_BAD_OFFSET || r_split == DCN41_BAD_OFFSET || r_sctl == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+
+    uint32_t mcache_val = 0xFFFFFFFFu;
+    uint32_t split_val  = 0xFFFFFFFFu;
+    if (dcc_en) {
+        mcache_val =
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_1H_P0, mcache_id_first) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_2H_P0, mcache_id_second) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_1H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_REG_READ_2H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_1H_P0, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_2H_P0, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_1H_P1, 0xFu) |
+            DCN41_FV(DCN41_HUBP_DCHUBP_MCACHEID_CONFIG, MCACHEID_MALL_PREF_2H_P1, 0xFu);
+        split_val =
+            DCN41_FV(DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE,
+                     VIEWPORT_MCACHE_SPLIT_COORDINATE, split_location) |
+            DCN41_FV(DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE,
+                     VIEWPORT_MCACHE_SPLIT_COORDINATE_C, 0xFFFFu);
+    }
+
+    int rc = dcn41_write(dev, r_mcache, mcache_val);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    rc = dcn41_write(dev, r_split, split_val);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    return dcn41_update(dev, r_sctl,
+                        DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN) |
+                        DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN),
+                        DCN41_FV(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN,
+                                 dcc_en ? 1u : 0u));
 }
 
 int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,

@@ -143,6 +143,9 @@ uint64_t dcn41_nominal_refresh_mhz(uint32_t pclk_100hz, uint32_t htot, uint32_t 
 int dcn41_hubp_require_linear(struct dcn41_dev *dev, uint32_t pipe);
 int dcn41_hubp_require_supported_tiling(struct dcn41_dev *dev, uint32_t pipe);
 int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mode);
+int dcn41_hubp_set_dcc_mcache(struct dcn41_dev *dev, uint32_t pipe, bool dcc_en,
+                              uint32_t mcache_id_first, uint32_t mcache_id_second,
+                              uint32_t split_location);
 int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
                             uint64_t addr, uint32_t vmid,
                             bool is_tmz, bool is_immediate);

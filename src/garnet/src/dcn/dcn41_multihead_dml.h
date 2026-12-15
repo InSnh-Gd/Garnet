@@ -49,6 +49,7 @@ struct HeadStreamSpec {
 	int32_t  planeDepth { 0 }; // 0 = ARGB8888, 1 = ARGB2101010
 	uint8_t  srcBytesPerPixel { 4u }; // 4 (32-bit RGB) or 8 (64-bit FP16)
 	uint8_t  swizzleMode { 0u };      // 0 = SW_LINEAR, 3 = SW_64KB_2D
+	bool     dccEnable { false };     // true = GFX12 Inline DCC (requires swizzleMode == 3)
 };
 
 struct SolvedHead {
@@ -60,6 +61,7 @@ struct SolvedHead {
 	uint32_t                 surfaceMallBytes { 0u };
 	rdna4dml::PipeHubpRegs   hubpRegs[2] {};
 	rdna4det::HubpTtuTiming  ttu[2] {};
+	rdna4dml::PipeMcacheRegs mcache[2] {};
 	rdna4dml::GlobalSync     globalSync {};
 };
 
@@ -246,6 +248,9 @@ inline bool build_dml_stream(const HeadStreamSpec &spec, rdna4dml::Stream *out, 
 	if (spec.swizzleMode != 0u && spec.swizzleMode != 3u) {
 		return fail(10u);
 	}
+	if (spec.dccEnable && spec.swizzleMode != 3u) {
+		return fail(11u);
+	}
 	const uint8_t effBpp = (spec.srcBytesPerPixel == 8u) ? 8u : 4u;
 
 	const uint32_t pitch = aligned_pitch_pixels(spec.pitchPixels, spec.width, effBpp, spec.swizzleMode);
@@ -282,6 +287,7 @@ inline bool build_dml_stream(const HeadStreamSpec &spec, rdna4dml::Stream *out, 
 	st.cursorWidth = (spec.cursorWidth <= 256u) ? spec.cursorWidth : 64u;
 	st.srcBytesPerPixel = effBpp;
 	st.swizzleMode = spec.swizzleMode;
+	st.dccEnable = spec.dccEnable;
 	*out = st;
 	if (failDetailOut) *failDetailOut = 0u;
 	return true;
@@ -546,9 +552,11 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 		sh.surfaceMallBytes = sr.surfaceMallBytes;
 		sh.hubpRegs[0] = sr.mainHubpRegs[0];
 		sh.ttu[0] = sr.lumaTtu[0];
+		sh.mcache[0] = sr.mcache[0];
 		if (sr.dppCount >= 2u) {
 			sh.hubpRegs[1] = sr.mainHubpRegs[1];
 			sh.ttu[1] = sr.lumaTtu[1];
+			sh.mcache[1] = sr.mcache[1];
 		}
 		sh.globalSync = sr.globalSync;
 		if (!dmlOut->uclkPstateSupported) {

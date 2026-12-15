@@ -24,8 +24,10 @@
 #define SEG2_HUBP0_BASE           0x05E0u
 #define SEG2_HUBP_STRIDE          0x00DCu
 #define SEG2_HUBP0_TILING_CFG     0x05E7u
+#define SEG2_HUBP0_MCACHE_SPLIT   0x05EAu
 #define SEG2_HUBP0_CNTL           0x05F4u
 #define SEG2_HUBP0_CLK_CNTL       0x05F5u
+#define SEG2_HUBP0_MCACHEID_CFG   0x05FBu
 #define SEG2_HUBP0_SURF_PITCH     0x0607u
 #define SEG2_HUBP0_VMID_SET0      0x0609u
 #define SEG2_HUBP0_PRI_ADDR_LO    0x060Au
@@ -423,6 +425,10 @@ void rdna4_dcn4_reset(rdna4_dcn4_ctx_t *ctx, bool preserve_sinks) {
         pipe->pixel_format = RDNA4_PIXFMT_ARGB8888;
         pipe->det_programmed_segs = (p == 0u) ? 3u : 0u;
         pipe->det_current_segs = (p == 0u) ? 3u : 0u;
+        pipe->mcache_id_config = 0xFFFFFFFFu;
+        pipe->mcache_split_coord = 0xFFFFFFFFu;
+        ctx->seg2[SEG2_HUBP0_MCACHEID_CFG + p * SEG2_HUBP_STRIDE] = 0xFFFFFFFFu;
+        ctx->seg2[SEG2_HUBP0_MCACHE_SPLIT + p * SEG2_HUBP_STRIDE] = 0xFFFFFFFFu;
 
         ctx->seg2[SEG2_DOMAIN0_PG_STAT + p * SEG2_DOMAIN_STRIDE] =
             pipe->domain_powered ? 0x00000000u : 0x80000000u; /* PGFSM_PWR_STATUS[31:30]: 0=ON, 2=OFF */
@@ -888,6 +894,14 @@ static bool dcn4_commit_hubp_surface(rdna4_dcn4_ctx_t *ctx, uint32_t pipe, bool 
         p->last_vm_phys_addr = wr.phys_addr;
         p->active_vmid = p->surface_vmid;
     } else {
+        if (p->dcc_enabled) {
+            /* GFX12 Inline DCC requires GPUVM PTE.DCC=1; VMID 0 physical scanout cannot carry DCC. */
+            p->last_vm_walk_ok = false;
+            p->last_vm_dcc = false;
+            p->hubp_underflow_sticky |= 0x10000000u;
+            ctx->seg2[SEG2_HUBP0_CNTL + pipe * SEG2_HUBP_STRIDE] |= 0x10000000u;
+            return false;
+        }
         p->active_vmid = 0u;
         p->last_vm_walk_ok = true;
         p->last_vm_dcc = false;
@@ -1182,6 +1196,10 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
 
             if (off == SEG2_HUBP0_TILING_CFG + pipe * SEG2_HUBP_STRIDE) {
                 p->tiling_sw_mode = val & 0x7u;
+            } else if (off == SEG2_HUBP0_MCACHE_SPLIT + pipe * SEG2_HUBP_STRIDE) {
+                p->mcache_split_coord = val;
+            } else if (off == SEG2_HUBP0_MCACHEID_CFG + pipe * SEG2_HUBP_STRIDE) {
+                p->mcache_id_config = val;
             } else if (off == SEG2_HUBP0_CNTL + pipe * SEG2_HUBP_STRIDE) {
                 p->hubp_blanked = (val & 0x00000001u) != 0u;
                 if ((val & 0x80000000u) != 0u) { /* HUBP_UNDERFLOW_CLEAR */

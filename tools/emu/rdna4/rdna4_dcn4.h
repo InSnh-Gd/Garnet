@@ -175,6 +175,8 @@ typedef struct rdna4_dcn_pipe {
     uint32_t active_vmid;             /* Latched VMID after surface commit */
     uint32_t tiling_sw_mode;          /* Programmed HUBP_DCSURF_TILING_CONFIG[2:0] */
     bool     dcc_enabled;             /* Programmed DCSURF_SURFACE_CONTROL.PRIMARY_SURFACE_DCC_EN */
+    uint32_t mcache_id_config;        /* Programmed HUBP_DCHUBP_MCACHEID_CONFIG (0x05FB) */
+    uint32_t mcache_split_coord;      /* Programmed HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE (0x05EA) */
     bool     last_vm_walk_ok;
     bool     last_vm_dcc;
     uint64_t last_vm_phys_addr;

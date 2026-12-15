@@ -419,4 +419,38 @@ int main() {
 	badSwIn.streams[0].swizzleMode = 4u;
 	rejects(badSwIn);
 	puts("DML2.1 solved GFX12 SW_64KB_2D (4-BPP and 8-BPP) and rejected unsupported swizzle modes");
+
+	// GFX12 Inline DCC (dcn_mrq_present=0 + mcache programming) solves cleanly on 1-pipe and 2-pipe ODM,
+	// populates valid mcache IDs & split location, and fails closed when dccEnable is paired with linear.
+	auto dcc1In = tiledIn;
+	dcc1In.streams[0].dccEnable = true;
+	Result dcc1Res {};
+	assert(solve(dcc1In, dcc1Res));
+	assert(dcc1Res.streams[0].mainHubpRegs[0].valid && dcc1Res.streams[0].detSegments[0] > 0u);
+	assert(dcc1Res.streams[0].mcache[0].valid);
+	assert(dcc1Res.streams[0].mcache[0].mcacheIdFirst < 16u);
+	assert(dcc1Res.streams[0].mcache[0].mcacheIdSecond < 16u);
+
+	auto dccFp16In = dcc1In;
+	dccFp16In.streams[0].srcBytesPerPixel = 8u;
+	Result dccFp16Res {};
+	assert(solve(dccFp16In, dccFp16Res));
+	assert(dccFp16Res.streams[0].mcache[0].valid);
+
+	// 2-pipe ODM (4K@144Hz / fixture_modes[1]) with Inline DCC populates mcache for both pipes.
+	auto dccOdmIn = makeInput(fixture_socs[0], fixture_modes[1]);
+	dccOdmIn.streams[0].swizzleMode = 3u;
+	dccOdmIn.streams[0].dccEnable = true;
+	dccOdmIn.streams[0].pitchPixels = (dccOdmIn.streams[0].hActive + 127u) & ~127u;
+	Result dccOdmRes {};
+	assert(solve(dccOdmIn, dccOdmRes));
+	assert(dccOdmRes.streams[0].dppCount >= 2u);
+	assert(dccOdmRes.streams[0].mcache[0].valid && dccOdmRes.streams[0].mcache[1].valid);
+
+	// Linear + DCC MUST fail closed.
+	auto badDccLin = makeInput(fixture_socs[0], fixture_modes[0]);
+	badDccLin.streams[0].swizzleMode = 0u;
+	badDccLin.streams[0].dccEnable = true;
+	rejects(badDccLin);
+	puts("DML2.1 solved GFX12 Inline DCC + mcache (1-pipe 4/8-BPP and 2-pipe ODM) and rejected linear+DCC");
 }

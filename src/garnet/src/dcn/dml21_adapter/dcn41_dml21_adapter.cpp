@@ -15,6 +15,7 @@ struct Workspace {
 	dml2_initialize_instance_in_out init;
 	dml2_display_cfg display;
 	dml2_display_cfg_programming programming;
+	dml2_build_mcache_programming_in_out mcache;
 };
 
 void setClockTable(dml2_clk_table &output, const ClockTable &input) {
@@ -104,6 +105,11 @@ void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &
 	destination.pixel_format = (source.srcBytesPerPixel == 8u) ? dml2_444_64 : dml2_444_32;
 	destination.surface.tiling = (source.swizzleMode == 3u) ? dml2_sw_64kb_2d : dml2_sw_linear;
 	destination.surface.plane0 = {source.pitchPixels, source.hActive, source.vActive};
+	destination.surface.dcc.enable = source.dccEnable;
+	if (source.dccEnable) {
+		destination.surface.dcc.informative.dcc_rate_plane0 = 1.0;
+		destination.surface.dcc.informative.fraction_of_zero_size_request_plane0 = 0.0;
+	}
 	auto &composition = destination.composition;
 	composition.rect_out_height_spans_vactive = true;
 	composition.viewport.plane0.width = source.hActive;
@@ -150,7 +156,11 @@ PipeHubpRegs fillPipeHubpRegs(const dml2_dchub_per_pipe_register_set &pipeRegs) 
 	};
 }
 
-bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, Result &result) {
+bool mapResult(const dml2_display_cfg_programming &programming,
+               const dml2_build_mcache_programming_in_out &mcache,
+               const Input &input,
+               Result &result) {
+	const uint32_t count = input.count;
 	const auto &global = programming.global_regs;
 	if (!global.num_watermark_sets || global.num_watermark_sets > kMaxWatermarks) return false;
 	result.watermarkCount = global.num_watermark_sets;
@@ -217,6 +227,30 @@ bool mapResult(const dml2_display_cfg_programming &programming, uint32_t count, 
 			                        mainTtu.refcyc_per_req_delivery_l, mainTtu.qos_level_fixed_l,
 			                        mainTtu.qos_ramp_disable_l != 0u, mainTtu.refcyc_per_req_delivery_pre_l};
 			output.mainHubpRegs[pipe] = fillPipeHubpRegs(*plane.pipe_regs[pipe]);
+			const auto *mcRegs = mcache.per_plane_pipe_mcache_regs[index][pipe];
+			if (mcRegs) {
+				output.mcache[pipe] = {
+					true,
+					input.streams[index].dccEnable,
+					static_cast<uint8_t>(mcRegs->main.p0.mcache_id_first & 0xFu),
+					static_cast<uint8_t>(mcRegs->main.p0.mcache_id_second & 0xFu),
+					static_cast<uint16_t>(mcRegs->main.p0.split_location & 0xFFFFu),
+					static_cast<uint8_t>(mcRegs->mall.p0.mcache_id_first & 0xFu),
+					static_cast<uint8_t>(mcRegs->mall.p0.mcache_id_second & 0xFu),
+					static_cast<uint16_t>(mcRegs->mall.p0.split_location & 0xFFFFu),
+				};
+			} else {
+				output.mcache[pipe] = {
+					false,
+					false,
+					static_cast<uint8_t>(kMcacheIdUnassigned),
+					static_cast<uint8_t>(kMcacheIdUnassigned),
+					static_cast<uint16_t>(kMcacheSplitUndefined),
+					static_cast<uint8_t>(kMcacheIdUnassigned),
+					static_cast<uint8_t>(kMcacheIdUnassigned),
+					static_cast<uint16_t>(kMcacheSplitUndefined),
+				};
+			}
 			if (output.phantom) {
 				const auto *phantom = plane.phantom_plane.pipe_regs[pipe];
 				if (!phantom) return false;
@@ -265,13 +299,42 @@ bool solveWithDml21(const Input &input, Result &result, void *workspaceMemory, v
 	for (uint32_t index = 0; index < input.count; ++index) {
 		const uint8_t sw = input.streams[index].swizzleMode;
 		if (sw != 0u && sw != 3u) return false;
+		if (input.streams[index].dccEnable && sw != 3u) return false;
 		setStream(display.stream_descriptors[index], input.streams[index]);
 		setPlane(display.plane_descriptors[index], index, input.streams[index], workspace->init.soc_bb);
 	}
 	dml2_build_mode_programming_in_out request{workspace->init.dml2_instance, &display, &workspace->programming};
 	dml2_check_mode_supported_in_out support{workspace->init.dml2_instance, &display, false};
-	return dml2_check_mode_supported(&support) && support.is_supported &&
-	       dml2_build_mode_programming(&request) && mapResult(workspace->programming, input.count, result);
+	if (!dml2_check_mode_supported(&support) || !support.is_supported ||
+	    !dml2_build_mode_programming(&request)) {
+		return false;
+	}
+	auto &mcache = workspace->mcache;
+	memset(&mcache, 0, sizeof(mcache));
+	mcache.dml2_instance = workspace->init.dml2_instance;
+	mcache.num_configurations = static_cast<char>(input.count);
+	for (uint32_t index = 0; index < input.count; ++index) {
+		const auto &planeProg = workspace->programming.plane_programming[index];
+		const uint32_t nPipes = planeProg.num_dpps_required;
+		if (!nPipes || nPipes > kMaxStreams) return false;
+		auto &cfg = mcache.mcache_configurations[index];
+		cfg.plane_descriptor = &display.plane_descriptors[index];
+		cfg.mcache_allocation = &planeProg.mcache_allocation;
+		cfg.num_pipes = static_cast<char>(nPipes);
+		const uint32_t totalW = input.streams[index].hActive;
+		const uint32_t sliceW = totalW / nPipes;
+		for (uint32_t pipe = 0; pipe < nPipes; ++pipe) {
+			const uint32_t xStart = pipe * sliceW;
+			const uint32_t width = (pipe + 1u == nPipes) ? (totalW - xStart) : sliceW;
+			cfg.pipe_configurations[pipe].plane0.viewport_x_start = static_cast<int>(xStart);
+			cfg.pipe_configurations[pipe].plane0.viewport_width = static_cast<int>(width);
+			cfg.pipe_configurations[pipe].plane1_enabled = false;
+		}
+	}
+	if (!dml2_build_mcache_programming(&mcache)) {
+		return false;
+	}
+	return mapResult(workspace->programming, mcache, input, result);
 }
 
 } // namespace rdna4dml

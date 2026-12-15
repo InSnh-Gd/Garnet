@@ -602,6 +602,54 @@ static void test_hubp_paths(struct mock_hw *hw)
     hw->regs[0x3ab4u] = 0x00000008u;
     EXPECT_EQ_INT(dcn41_hubp_in_blank(&dev, 0u, &in_blank), DCN41_OK);
     EXPECT_TRUE(in_blank);
+
+    /* GFX12 Inline DCC + mcache programming and supported tiling checks */
+    {
+        uint32_t tile_reg = 0x34c0u + DCN41_HUBP_DCSURF_TILING_CONFIG(0u);
+        uint32_t sctl_reg = 0x34c0u + DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL(0u);
+        uint32_t mcfg_reg = 0x34c0u + DCN41_HUBP_DCHUBP_MCACHEID_CONFIG(0u);
+        uint32_t mspl_reg = 0x34c0u + DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE(0u);
+
+        /* Linear + DCC=0 -> OK; Linear + DCC=1 -> DCN41_E_STATE */
+        hw->regs[tile_reg] = 0u;
+        hw->regs[sctl_reg] = 0u;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+        hw->regs[sctl_reg] = DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+        /* SW_64KB_2D (3) + PRIMARY_SURFACE_DCC_EN=1 -> OK; SECONDARY_SURFACE_DCC_EN=1 -> DCN41_E_STATE */
+        hw->regs[tile_reg] = 3u;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+        hw->regs[sctl_reg] = DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK |
+                             DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__SECONDARY_SURFACE_DCC_EN_MASK;
+        EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+        /* Program DCC=1 + mcache IDs (first=0, second=1, split=1920) */
+        hw->regs[sctl_reg] = 0u;
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, true, 0u, 1u, 1920u), DCN41_OK);
+        EXPECT_EQ_U64(hw->regs[sctl_reg] & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK,
+                      DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_1H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_1H_P0__SHIFT, 0u);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_2H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_REG_READ_2H_P0__SHIFT, 1u);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_1H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_1H_P0__SHIFT, 0xFu);
+        EXPECT_EQ_U64((hw->regs[mcfg_reg] & DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_2H_P0_MASK) >>
+                      DCN41_HUBP_DCHUBP_MCACHEID_CONFIG__MCACHEID_MALL_PREF_2H_P0__SHIFT, 0xFu);
+        EXPECT_EQ_U64(hw->regs[mspl_reg] & DCN41_HUBP_DCSURF_VIEWPORT_MCACHE_SPLIT_COORDINATE__VIEWPORT_MCACHE_SPLIT_COORDINATE_MASK,
+                      1920u);
+
+        /* Reject invalid mcache ID > 15 or bad pipe */
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, true, 16u, 1u, 1920u), DCN41_E_ARG);
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, DCN41_NUM_PIPES, true, 0u, 1u, 1920u), DCN41_E_INST);
+
+        /* Disable DCC -> clears PRIMARY_SURFACE_DCC_EN and resets mcache regs to 0xFFFFFFFF */
+        EXPECT_EQ_INT(dcn41_hubp_set_dcc_mcache(&dev, 0u, false, 0xFu, 0xFu, 0xFFFFu), DCN41_OK);
+        EXPECT_EQ_U64(hw->regs[sctl_reg] & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK, 0u);
+        EXPECT_EQ_U64(hw->regs[mcfg_reg], 0xFFFFFFFFu);
+        EXPECT_EQ_U64(hw->regs[mspl_reg], 0xFFFFFFFFu);
+    }
 }
 
 static void test_otg_operations(struct mock_hw *hw)

@@ -668,7 +668,10 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
         ((uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_ehi) << 32);
     CHECK(earliest0 == va_linear);
 
-    /* 2. 4-level VMID 15 VRAM translation with PTE.DCC=1 + PRIMARY_SURFACE_DCC_EN=1 */
+    /* 2. 4-level VMID 15 VRAM translation with PTE.DCC=1 + SW_64KB_2D + MCACHEID_CONFIG + PRIMARY_SURFACE_DCC_EN=1 */
+    const uint32_t hubp0_tile   = RDNA4_DMU_SEG2_BASE + 0x05E7u;
+    const uint32_t hubp0_msplit = RDNA4_DMU_SEG2_BASE + 0x05EAu;
+    const uint32_t hubp0_mcache = RDNA4_DMU_SEG2_BASE + 0x05FBu;
     const uint64_t va_dcc = 0x0000001000001000ULL;
     const uint64_t vram_off1 = 0x01800000ULL;
     const uint64_t pte_dcc = (RDNA4_VRAM_MC_BASE + vram_off1) | RDNA4_PTE_VALID |
@@ -676,6 +679,9 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
     setup_vmid15_4level_pt(&dev, va_dcc, pte_dcc);
 
     rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_tile, 3u); /* SW_64KB_2D */
+    rdna4_emu_mmio_write32(&dev, hubp0_mcache, 0xFFFF0100u); /* first=0, second=1 */
+    rdna4_emu_mmio_write32(&dev, hubp0_msplit, 0xFFFF0780u); /* split=1920 */
     rdna4_emu_mmio_write32(&dev, hubp0_vmid, 15u);
     rdna4_emu_mmio_write32(&dev, hubp0_sctl, 2u); /* PRIMARY_SURFACE_DCC_EN */
     rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(va_dcc >> 32));
@@ -684,11 +690,25 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
     rdna4_emu_tick_frame(&dev);
 
     CHECK(dev.dcn.pipes[0].active_vmid == 15u);
+    CHECK(dev.dcn.pipes[0].tiling_sw_mode == 3u);
     CHECK(dev.dcn.pipes[0].dcc_enabled);
+    CHECK(dev.dcn.pipes[0].mcache_id_config == 0xFFFF0100u);
+    CHECK(dev.dcn.pipes[0].mcache_split_coord == 0xFFFF0780u);
     CHECK(dev.dcn.pipes[0].last_vm_walk_ok);
     CHECK(dev.dcn.pipes[0].last_vm_dcc);
     CHECK(dev.dcn.pipes[0].last_vm_phys_addr == vram_off1);
     CHECK(dev.traps.total_recorded == 0u);
+
+    /* 2b. Negative: DCC_EN=1 with VMID=0 fails closed (underflow sticky set, EARLIEST_INUSE preserved). */
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_vmid, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_sctl, 2u);
+    rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)((RDNA4_VRAM_MC_BASE + vram_off1) >> 32));
+    rdna4_emu_mmio_write32(&dev, hubp0_lo, (uint32_t)(RDNA4_VRAM_MC_BASE + vram_off1));
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 0u);
+    CHECK(!dev.dcn.pipes[0].last_vm_walk_ok);
+    CHECK((rdna4_emu_mmio_read32(&dev, hubp0_cntl) & 0x10000000u) != 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_cntl, 0x80000000u); /* clear underflow before next check */
 
     /* 3. Negative: PTE.DCC on SYSTEM memory traps VM_DCC_SYSMEM and flags HUBP fault */
     uint8_t sys_page[4096];
@@ -722,6 +742,9 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
     rdna4_emu_mmio_write32(&dev, hubp0_cntl, 0x80000000u); /* HUBP_UNDERFLOW_CLEAR */
     const uint64_t phys_mc = RDNA4_VRAM_MC_BASE + 0x02000000ULL;
     rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_tile, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_mcache, 0xFFFFFFFFu);
+    rdna4_emu_mmio_write32(&dev, hubp0_msplit, 0xFFFFFFFFu);
     rdna4_emu_mmio_write32(&dev, hubp0_vmid, 0u);
     rdna4_emu_mmio_write32(&dev, hubp0_sctl, 0u);
     rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(phys_mc >> 32));
@@ -730,7 +753,10 @@ static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
     rdna4_emu_tick_frame(&dev);
 
     CHECK(dev.dcn.pipes[0].active_vmid == 0u);
+    CHECK(dev.dcn.pipes[0].tiling_sw_mode == 0u);
     CHECK(!dev.dcn.pipes[0].dcc_enabled);
+    CHECK(dev.dcn.pipes[0].mcache_id_config == 0xFFFFFFFFu);
+    CHECK(dev.dcn.pipes[0].mcache_split_coord == 0xFFFFFFFFu);
     CHECK(dev.dcn.pipes[0].last_vm_walk_ok);
     CHECK(dev.dcn.pipes[0].last_vm_phys_addr == phys_mc);
     CHECK((rdna4_emu_mmio_read32(&dev, hubp0_cntl) & 0x70000000u) == 0u);

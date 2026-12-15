@@ -148,7 +148,7 @@ struct dml2_core_ip_params core_dcn42_ip_caps_base = {
 	.subvp_pstate_allow_width_us = 20,
 	.subvp_swath_height_margin_lines = 16,
 
-	.dcn_mrq_present = 1,
+	.dcn_mrq_present = 0,
 	.zero_size_buffer_entries = 512,
 	.compbuf_reserved_space_zs = 64,
 	.dcc_meta_buffer_size_bytes = 6272,
