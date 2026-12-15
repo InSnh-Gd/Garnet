@@ -5191,10 +5191,12 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let bootKCBuildUUID = "0123456789abcdef0123456789abcdef"
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
             "CFBundleExecutable": "Garnet",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
@@ -5202,6 +5204,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleIdentifier": "org.garnet.hdau",
             "CFBundleExecutable": "GarnetHDAU",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: hKext.appendingPathComponent("Contents/Info.plist"))
         try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
@@ -5209,6 +5212,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleIdentifier": "org.garnet.accel",
             "CFBundleExecutable": "GarnetAccel",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
         ], to: aKext.appendingPathComponent("Contents/Info.plist"))
         try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
@@ -5723,11 +5727,13 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let bootKCBuildUUID = "0123456789abcdef0123456789abcdef"
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
             "CFBundleExecutable": "Garnet",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
@@ -5736,6 +5742,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleExecutable": "GarnetHDAU",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: hKext.appendingPathComponent("Contents/Info.plist"))
         try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
@@ -5744,6 +5751,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleExecutable": "GarnetAccel",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
         ], to: aKext.appendingPathComponent("Contents/Info.plist"))
         try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
