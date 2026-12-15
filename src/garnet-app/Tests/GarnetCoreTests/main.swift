@@ -6923,6 +6923,200 @@ struct GarnetCoreTestsRunner {
               && statusValidJson)
     }
 
+    private static func writeSyntheticZinkGLBundle(
+        at bundleURL: URL,
+        bundleId: String = GarnetPaths.zinkGLBundleID,
+        execName: String = GarnetPaths.zinkGLExecutableName,
+        galliumName: String = "libgallium-27.0.0-devel.dylib"
+    ) throws {
+        let fm = FileManager.default
+        let macOSDir = bundleURL.appendingPathComponent("Contents/MacOS")
+        let resDir = bundleURL.appendingPathComponent("Contents/Resources")
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>\(bundleId)</string>
+        <key>CFBundleExecutable</key><string>\(execName)</string>
+        <key>CFBundleName</key><string>\(execName)</string>
+        <key>CFBundlePackageType</key><string>BNDL</string>
+        <key>CFBundleShortVersionString</key><string>0.3.0</string>
+        </dict></plist>
+        """
+        try plist.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        try Data("zink-gl-driver-exec\n".utf8).write(to: macOSDir.appendingPathComponent(execName))
+        for resLib in ["libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib", galliumName] {
+            try Data("\(resLib)-fixture\n".utf8).write(to: resDir.appendingPathComponent(resLib))
+        }
+    }
+
+    private static func runZinkGLBundleAndWhitelistTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("zink-gl-v2-bundle-tests")
+        let fakeHome = root.appendingPathComponent("Users/tester")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        // 1. Canonical GarnetPaths constants
+        check("GarnetPaths defines canonical zinkGLBundlePath and openGLRoutingConfigPath",
+              GarnetPaths.zinkGLBundlePath == "/Library/GPUBundles/GarnetZinkGLDriver.bundle"
+              && GarnetPaths.openGLRoutingConfigPath == "/Library/Application Support/Garnet/opengl-routing.json")
+
+        let mock = MockCommandRunner()
+        mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\""
+        let env = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/tester"]
+        )
+
+        // 2. Default whitelist mode without any config files on disk
+        check("OpenGLRoutingManager defaults to whitelist mode when no config exists",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .whitelist)
+        check("Built-in whitelist allows PrismLauncher, Minecraft, Blender, and explicit LWJGL Java while falling back others",
+              OpenGLRoutingManager.shouldUseZink(bundleId: "org.prismlauncher.PrismLauncher", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "net.minecraft.client", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.mojang.minecraftlauncher", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "org.blenderfoundation.blender", env: env)
+              && OpenGLRoutingManager.shouldUseZink(basename: "java", explicitLWJGLZink: true, env: env)
+              && !OpenGLRoutingManager.shouldUseZink(basename: "java", explicitLWJGLZink: false, env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        // 3. Legacy v1 opengl-routing.json decoding & legacy opengl-denylist.json fallback
+        let legacyV1Data = Data("{\"version\":1,\"enabled\":true,\"globalLWJGLEnabled\":false}".utf8)
+        let decodedV1 = try JSONDecoder().decode(OpenGLRoutingConfig.self, from: legacyV1Data)
+        check("OpenGLRoutingConfig decodes legacy v1 JSON with whitelist default and empty allowed/denied",
+              decodedV1.version == 1 && decodedV1.enabled && !decodedV1.globalLWJGLEnabled
+              && decodedV1.mode == .whitelist && decodedV1.allowed.isEmpty && decodedV1.denied.isEmpty)
+
+        _ = try OpenGLRoutingManager.addDenylistTarget(
+            "com.example.LegacyBrokenGL",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:00:00Z"
+        )
+        check("Without v2 opengl-routing.json, legacy opengl-denylist.json engages backwards-compatible denylist mode",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .denylist
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.LegacyBrokenGL", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        // 4. Adding a custom whitelist entry upgrades opengl-routing.json to v2 whitelist mode
+        let addWL = try OpenGLRoutingManager.addWhitelistTarget(
+            "com.example.CustomOpenGLCAD",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:01:00Z"
+        )
+        let cfgRaw = try Data(contentsOf: env.url(forSystemPath: GarnetPaths.openGLRoutingConfigPath))
+        let cfgJSON = try JSONSerialization.jsonObject(with: cfgRaw) as? [String: Any]
+        check("addWhitelistTarget persists v2 whitelist config and enables custom app while non-whitelisted apps fall back",
+              (cfgJSON?["version"] as? Int) == 2
+              && (cfgJSON?["mode"] as? String) == "whitelist"
+              && addWL.entry.bundleId == "com.example.CustomOpenGLCAD"
+              && OpenGLRoutingManager.effectiveRoutingMode(env: env) == .whitelist
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.CustomOpenGLCAD", env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        let remWL = try OpenGLRoutingManager.removeWhitelistTarget("com.example.CustomOpenGLCAD", scope: .system, env: env)
+        check("removeWhitelistTarget removes custom whitelist entry cleanly",
+              remWL.removed == 1
+              && remWL.entries.isEmpty
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.CustomOpenGLCAD", env: env))
+
+        _ = try OpenGLRoutingManager.setRoutingMode(.denylist, scope: .system, env: env)
+        check("setRoutingMode(.denylist) switches v2 routing config to denylist mode",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .denylist
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+        _ = try OpenGLRoutingManager.setRoutingMode(.whitelist, scope: .system, env: env)
+
+        // 5. SystemDiskInstaller installs, hardens, verifies, and uninstalls GarnetZinkGLDriver.bundle
+        let instRoot = root.appendingPathComponent("installer-sandbox")
+        try fm.createDirectory(at: instRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let kcFix = try buildSyntheticKCsAndPayload(root: instRoot, iopciData: iopci)
+        let fpData = try Data(contentsOf: kcFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
+        let payloadDir = root.appendingPathComponent("payload-zink-bundle")
+        try makeCompleteReleasePayload(at: payloadDir, fingerprint: fp, version: "0.3.0")
+        let zinkPayloadURL = payloadDir.appendingPathComponent(GarnetPaths.zinkGLPayloadRelPath)
+        try writeSyntheticZinkGLBundle(at: zinkPayloadURL)
+        try regenerateSHA256SUMS(at: payloadDir)
+
+        let instEnv = HostEnvironment(
+            sysRoot: instRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+        let instRes = try SystemDiskInstaller.install(
+            payloadURL: payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: instEnv
+        )
+        let installedBundle = instEnv.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
+        let installedExec = installedBundle.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)")
+        let installedPlist = installedBundle.appendingPathComponent("Contents/Info.plist")
+        let execMode = (try? fm.attributesOfItem(atPath: installedExec.path)[.posixPermissions] as? NSNumber)?.intValue
+        let plistMode = (try? fm.attributesOfItem(atPath: installedPlist.path)[.posixPermissions] as? NSNumber)?.intValue
+        let compatLink = instEnv.url(forSystemPath: GarnetPaths.openglZinkShimDylibPath)
+        let compatTarget = try? fm.destinationOfSymbolicLink(atPath: compatLink.path)
+        let instStatus = OpenGLRoutingManager.collectStatus(env: instEnv)
+        check("SystemDiskInstaller installs GarnetZinkGLDriver.bundle with 0755/0644 modes, /Library/Vulkan/gl compat symlinks, and v2 whitelist config",
+              instRes.zinkGLBundleInstalled
+              && fm.fileExists(atPath: installedExec.path)
+              && execMode == 0o755 && plistMode == 0o644
+              && compatTarget == GarnetPaths.zinkGLExecutablePath
+              && instStatus.zinkBundleInstalled
+              && instStatus.routingMode == .whitelist
+              && instStatus.nativeRuntimeComplete)
+
+        // 5b. Symlink inside payload GarnetZinkGLDriver.bundle is refused
+        let badLinkPayload = root.appendingPathComponent("payload-zink-symlink")
+        try fm.copyItem(at: payloadDir, to: badLinkPayload)
+        try fm.createSymbolicLink(
+            atPath: badLinkPayload.appendingPathComponent("\(GarnetPaths.zinkGLPayloadRelPath)/Contents/Resources/libEGL.dylib").path,
+            withDestinationPath: "libEGL.1.dylib"
+        )
+        var threwBundleLink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: badLinkPayload,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: instEnv
+            )
+        } catch {
+            threwBundleLink = true
+        }
+        check("SystemDiskInstaller refuses symlinks inside GarnetZinkGLDriver.bundle payload", threwBundleLink)
+
+        // 5c. Clean uninstall removes GarnetZinkGLDriver.bundle
+        let unRes = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true),
+            env: instEnv
+        )
+        check("SystemDiskInstaller uninstall removes GarnetZinkGLDriver.bundle cleanly",
+              unRes.executed && !fm.fileExists(atPath: installedBundle.path))
+
+        // 5d. Symlinked destination /Library/GPUBundles/GarnetZinkGLDriver.bundle is refused on uninstall/install
+        try fm.createDirectory(at: installedBundle.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: installedBundle.path, withDestinationPath: "/tmp")
+        var threwDstSymlink = false
+        do {
+            _ = try SystemDiskInstaller.uninstall(
+                options: UninstallOptions(removeDenylist: false, dryRun: true, allowNonRootSandbox: true),
+                env: instEnv
+            )
+        } catch {
+            threwDstSymlink = true
+        }
+        check("SystemDiskInstaller refuses symlinked destination GarnetZinkGLDriver.bundle", threwDstSymlink)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6957,6 +7151,7 @@ struct GarnetCoreTestsRunner {
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runVulkanRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runZinkGLBundleAndWhitelistTests(tempRoot: tempRoot)
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }

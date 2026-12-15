@@ -42,19 +42,52 @@ public struct OpenGLDenylistDocument: Codable, Equatable, Sendable {
     }
 }
 
+public enum OpenGLRoutingMode: String, Codable, Equatable, Sendable {
+    case whitelist = "whitelist"
+    case denylist = "denylist"
+}
+
 public struct OpenGLRoutingConfig: Codable, Equatable, Sendable {
     public var version: Int
     public var enabled: Bool
     public var globalLWJGLEnabled: Bool
+    public var mode: OpenGLRoutingMode
+    public var allowed: [OpenGLDenylistEntry]
+    public var denied: [OpenGLDenylistEntry]
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case enabled
+        case globalLWJGLEnabled
+        case mode
+        case allowed
+        case denied
+    }
 
     public init(
-        version: Int = 1,
+        version: Int = 2,
         enabled: Bool = true,
-        globalLWJGLEnabled: Bool = false
+        globalLWJGLEnabled: Bool = false,
+        mode: OpenGLRoutingMode = .whitelist,
+        allowed: [OpenGLDenylistEntry] = [],
+        denied: [OpenGLDenylistEntry] = []
     ) {
         self.version = version
         self.enabled = enabled
         self.globalLWJGLEnabled = globalLWJGLEnabled
+        self.mode = mode
+        self.allowed = allowed
+        self.denied = denied
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.globalLWJGLEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalLWJGLEnabled) ?? false
+        self.mode = try c.decodeIfPresent(OpenGLRoutingMode.self, forKey: .mode) ?? .whitelist
+        self.allowed = try c.decodeIfPresent([OpenGLDenylistEntry].self, forKey: .allowed) ?? []
+        self.denied = try c.decodeIfPresent([OpenGLDenylistEntry].self, forKey: .denied) ?? []
     }
 }
 
@@ -114,6 +147,9 @@ public struct OpenGLRoutingStatus: Codable, Equatable, Sendable {
     public let win64ManifestValid: Bool
     public let sessionEnv: OpenGLSessionEnvironment
     public let denylistEntries: [OpenGLDenylistEntry]
+    public let zinkBundleInstalled: Bool
+    public let routingMode: OpenGLRoutingMode
+    public let whitelistEntries: [OpenGLDenylistEntry]
 
     public var nativeRuntimeComplete: Bool {
         eglInstalled && galliumInstalled && glesv2Installed && glZinkShimInstalled && glfwInstalled
@@ -132,7 +168,10 @@ public struct OpenGLRoutingStatus: Codable, Equatable, Sendable {
         win64WGLInstalled: Bool,
         win64ManifestValid: Bool,
         sessionEnv: OpenGLSessionEnvironment,
-        denylistEntries: [OpenGLDenylistEntry]
+        denylistEntries: [OpenGLDenylistEntry],
+        zinkBundleInstalled: Bool = false,
+        routingMode: OpenGLRoutingMode = .whitelist,
+        whitelistEntries: [OpenGLDenylistEntry] = OpenGLRoutingManager.builtInWhitelistEntries
     ) {
         self.enabled = enabled
         self.globalLWJGLEnabled = globalLWJGLEnabled
@@ -147,6 +186,9 @@ public struct OpenGLRoutingStatus: Codable, Equatable, Sendable {
         self.win64ManifestValid = win64ManifestValid
         self.sessionEnv = sessionEnv
         self.denylistEntries = denylistEntries
+        self.zinkBundleInstalled = zinkBundleInstalled
+        self.routingMode = routingMode
+        self.whitelistEntries = whitelistEntries
     }
 }
 
@@ -250,7 +292,22 @@ public enum OpenGLRoutingManager {
         lwjglGLFWLibToken
     ]
 
-    private static let garnetLWJGLTokenSet: Set<String> = Set(garnetLWJGLTokens)
+    public static let bundleLWJGLTokens: [String] = [
+        lwjglContextAPIToken,
+        "-Dorg.lwjgl.egl.libname=\(GarnetPaths.zinkGLResourcesDir)/libEGL.1.dylib",
+        "-Dorg.lwjgl.opengl.libname=\(GarnetPaths.zinkGLExecutablePath)",
+        "-Dorg.lwjgl.glfw.libname=\(GarnetPaths.zinkGLResourcesDir)/libglfw.3.dylib"
+    ]
+
+    private static let garnetLWJGLTokenSet: Set<String> = Set(garnetLWJGLTokens + bundleLWJGLTokens)
+
+    /// Built-in default OpenGL 4.6 Zink whitelist entries (matching garnet_gl_denylist.c).
+    public static let builtInWhitelistEntries: [OpenGLDenylistEntry] = [
+        OpenGLDenylistEntry(bundleId: "org.prismlauncher.*", executablePath: "", basename: "", addedAt: "built-in"),
+        OpenGLDenylistEntry(bundleId: "net.minecraft.*", executablePath: "", basename: "", addedAt: "built-in"),
+        OpenGLDenylistEntry(bundleId: "com.mojang.*", executablePath: "", basename: "", addedAt: "built-in"),
+        OpenGLDenylistEntry(bundleId: "org.blenderfoundation.blender", executablePath: "", basename: "Blender", addedAt: "built-in")
+    ]
 
     public static let fixedNativeDylibNames: [String] = [
         "libEGL.1.dylib",
@@ -399,30 +456,277 @@ public enum OpenGLRoutingManager {
     public static func configURL(scope: OpenGLDenylistScope, env: HostEnvironment) -> URL {
         switch scope {
         case .system, .merged:
-            return env.url(forSystemPath: GarnetPaths.openglRoutingConfigPath)
+            return env.url(forSystemPath: GarnetPaths.openGLRoutingConfigPath)
         case .user:
             let home = env.candidateUserHomeURLs().first ?? URL(fileURLWithPath: NSHomeDirectory())
             return home.appendingPathComponent(GarnetPaths.userOpenGLRoutingConfigRelPath)
         }
     }
 
+    public static func isZinkBundleInstalled(env: HostEnvironment) -> Bool {
+        let bundleURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
+        var st = stat()
+        guard lstat(bundleURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let exeURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)")
+        var plistSt = stat()
+        var exeSt = stat()
+        return lstat(plistURL.path, &plistSt) == 0 && (plistSt.st_mode & S_IFMT) == S_IFREG
+            && lstat(exeURL.path, &exeSt) == 0 && (exeSt.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private static func readConfigRecord(at url: URL) throws -> (config: OpenGLRoutingConfig, isV2: Bool)? {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        try assertNotSymlink(url: url)
+        let data = try Data(contentsOf: url)
+        let cfg = try JSONDecoder().decode(OpenGLRoutingConfig.self, from: data)
+        let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let hasModeKey = rawObj?["mode"] is String
+        let isV2 = cfg.version >= 2 || hasModeKey
+        return (cfg, isV2)
+    }
+
     public static func loadConfig(env: HostEnvironment) -> OpenGLRoutingConfig {
         let sysURL = configURL(scope: .system, env: env)
         let userURL = configURL(scope: .user, env: env)
-        let decoder = JSONDecoder()
 
-        if let data = try? Data(contentsOf: sysURL),
-           let cfg = try? decoder.decode(OpenGLRoutingConfig.self, from: data) {
-            return cfg
+        if let rec = try? readConfigRecord(at: sysURL) {
+            return rec.config
         }
-        if let data = try? Data(contentsOf: userURL),
-           let cfg = try? decoder.decode(OpenGLRoutingConfig.self, from: data) {
-            return cfg
+        if let rec = try? readConfigRecord(at: userURL) {
+            return rec.config
         }
         let fm = FileManager.default
         let agentInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
         let eglInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEGLDylibPath).path)
-        return OpenGLRoutingConfig(enabled: agentInstalled || eglInstalled, globalLWJGLEnabled: false)
+        let bundleInstalled = isZinkBundleInstalled(env: env)
+        return OpenGLRoutingConfig(
+            version: 2,
+            enabled: agentInstalled || eglInstalled || bundleInstalled,
+            globalLWJGLEnabled: false,
+            mode: .whitelist
+        )
+    }
+
+    public static func effectiveRoutingMode(env: HostEnvironment) -> OpenGLRoutingMode {
+        let userURL = configURL(scope: .user, env: env)
+        if let userRec = try? readConfigRecord(at: userURL), userRec.isV2 {
+            return userRec.config.mode
+        }
+        let sysURL = configURL(scope: .system, env: env)
+        if let sysRec = try? readConfigRecord(at: sysURL), sysRec.isV2 {
+            return sysRec.config.mode
+        }
+        // Legacy compatibility: when no v2 opengl-routing.json exists, fall back to
+        // denylist mode if a legacy opengl-denylist.json is present.
+        for scope in [OpenGLDenylistScope.system, OpenGLDenylistScope.user] {
+            let legacyURL = denylistURL(scope: scope, env: env)
+            var st = stat()
+            if lstat(legacyURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                return .denylist
+            }
+        }
+        return .whitelist
+    }
+
+    @discardableResult
+    public static func setRoutingMode(
+        _ mode: OpenGLRoutingMode,
+        scope: OpenGLDenylistScope? = nil,
+        env: HostEnvironment
+    ) throws -> OpenGLRoutingConfig {
+        let targetScope = (scope == nil || scope == .merged) ? defaultWriteScope(env: env) : scope!
+        let url = configURL(scope: targetScope, env: env)
+        var cfg = (try readConfigRecord(at: url))?.config ?? loadConfig(env: env)
+        cfg.version = max(cfg.version, 2)
+        cfg.mode = mode
+        try saveConfig(cfg, env: env, scope: targetScope)
+        return cfg
+    }
+
+    public static func loadWhitelist(
+        scope: OpenGLDenylistScope = .merged,
+        includeBuiltIn: Bool = true,
+        env: HostEnvironment
+    ) throws -> [OpenGLDenylistEntry] {
+        var result: [OpenGLDenylistEntry] = []
+        var seen: Set<String> = []
+
+        if includeBuiltIn {
+            for item in builtInWhitelistEntries {
+                if seen.insert(item.id).inserted {
+                    result.append(item)
+                }
+            }
+        }
+
+        let scopes: [OpenGLDenylistScope]
+        switch scope {
+        case .system: scopes = [.system]
+        case .user: scopes = [.user]
+        case .merged: scopes = [.system, .user]
+        }
+
+        for s in scopes {
+            let url = configURL(scope: s, env: env)
+            let rec: (config: OpenGLRoutingConfig, isV2: Bool)?
+            if scope == .merged {
+                rec = try? readConfigRecord(at: url)
+            } else {
+                rec = try readConfigRecord(at: url)
+            }
+            if let items = rec?.config.allowed {
+                for item in items {
+                    if seen.insert(item.id).inserted {
+                        result.append(item)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    public static func addWhitelistTarget(
+        _ target: String,
+        scope: OpenGLDenylistScope? = nil,
+        env: HostEnvironment,
+        timestamp: String? = nil
+    ) throws -> (entry: OpenGLDenylistEntry, entries: [OpenGLDenylistEntry]) {
+        let targetScope = (scope == nil || scope == .merged) ? defaultWriteScope(env: env) : scope!
+        let entry = try resolveDenylistEntry(forTarget: target, timestamp: timestamp)
+        let url = configURL(scope: targetScope, env: env)
+        var cfg = (try readConfigRecord(at: url))?.config ?? loadConfig(env: env)
+        cfg.version = max(cfg.version, 2)
+        if !cfg.allowed.contains(where: { $0.id == entry.id }) {
+            cfg.allowed.append(entry)
+            try saveConfig(cfg, env: env, scope: targetScope)
+        }
+        return (entry, cfg.allowed)
+    }
+
+    @discardableResult
+    public static func removeWhitelistTarget(
+        _ target: String,
+        scope: OpenGLDenylistScope? = nil,
+        env: HostEnvironment
+    ) throws -> (removed: Int, entries: [OpenGLDenylistEntry]) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else {
+            throw OpenGLRoutingError.invalidInput("Target to remove cannot be empty")
+        }
+        let targetScope = (scope == nil || scope == .merged) ? defaultWriteScope(env: env) : scope!
+        let resolvedApp = try? resolveDenylistEntry(forTarget: clean)
+        let url = configURL(scope: targetScope, env: env)
+        guard var cfg = try readConfigRecord(at: url)?.config else {
+            return (0, [])
+        }
+        let before = cfg.allowed.count
+        cfg.allowed.removeAll { item in
+            if item.bundleId == clean || item.executablePath == clean || item.basename == clean || item.id == clean {
+                return true
+            }
+            if let r = resolvedApp {
+                if !r.bundleId.isEmpty && item.bundleId == r.bundleId { return true }
+                if !r.executablePath.isEmpty && item.executablePath == r.executablePath { return true }
+                if !r.basename.isEmpty && item.basename == r.basename && item.bundleId.isEmpty && item.executablePath.isEmpty {
+                    return true
+                }
+            }
+            return false
+        }
+        let removed = before - cfg.allowed.count
+        if removed > 0 {
+            cfg.version = max(cfg.version, 2)
+            try saveConfig(cfg, env: env, scope: targetScope)
+        }
+        return (removed, cfg.allowed)
+    }
+
+    public static func matchesPattern(
+        _ pattern: String,
+        candidate: String?,
+        caseInsensitive: Bool
+    ) -> Bool {
+        guard !pattern.isEmpty, let candidate, !candidate.isEmpty else { return false }
+        if pattern.hasSuffix("*") {
+            guard pattern.count >= 2 else { return false }
+            let prefix = String(pattern.dropLast())
+            guard candidate.count > prefix.count else { return false }
+            if caseInsensitive {
+                return candidate.lowercased().hasPrefix(prefix.lowercased())
+            }
+            return candidate.hasPrefix(prefix)
+        }
+        if caseInsensitive {
+            return pattern.lowercased() == candidate.lowercased()
+        }
+        return pattern == candidate
+    }
+
+    public static func matchesRoutingEntry(
+        _ entry: OpenGLDenylistEntry,
+        bundleId: String?,
+        executablePath: String?,
+        basename: String?
+    ) -> Bool {
+        if !entry.bundleId.isEmpty &&
+           matchesPattern(entry.bundleId, candidate: bundleId, caseInsensitive: true) {
+            return true
+        }
+        if !entry.executablePath.isEmpty &&
+           matchesPattern(entry.executablePath, candidate: executablePath, caseInsensitive: false) {
+            return true
+        }
+        if !entry.basename.isEmpty &&
+           matchesPattern(entry.basename, candidate: basename, caseInsensitive: false) {
+            return true
+        }
+        return false
+    }
+
+    public static func shouldUseZink(
+        bundleId: String? = nil,
+        executablePath: String? = nil,
+        basename: String? = nil,
+        explicitLWJGLZink: Bool = false,
+        env: HostEnvironment
+    ) -> Bool {
+        let sysRec = try? readConfigRecord(at: configURL(scope: .system, env: env))
+        let userRec = try? readConfigRecord(at: configURL(scope: .user, env: env))
+        if (sysRec?.config.enabled == false) || (userRec?.config.enabled == false) {
+            return false
+        }
+
+        let legacyDenied = (try? loadDenylist(scope: .merged, env: env)) ?? []
+        let v2Denied = (sysRec?.config.denied ?? []) + (userRec?.config.denied ?? [])
+        let allDenied = legacyDenied + v2Denied
+        let isDenied = allDenied.contains {
+            matchesRoutingEntry($0, bundleId: bundleId, executablePath: executablePath, basename: basename)
+        }
+
+        let mode = effectiveRoutingMode(env: env)
+        if mode == .denylist {
+            return !isDenied
+        }
+
+        if isDenied {
+            return false
+        }
+
+        let isJava = basename == "java" || basename == "javaw"
+        if isJava && explicitLWJGLZink {
+            return true
+        }
+
+        let allowed = (try? loadWhitelist(scope: .merged, includeBuiltIn: true, env: env)) ?? builtInWhitelistEntries
+        return allowed.contains {
+            matchesRoutingEntry($0, bundleId: bundleId, executablePath: executablePath, basename: basename)
+        }
     }
 
     public static func saveConfig(
@@ -1017,12 +1321,19 @@ public enum OpenGLRoutingManager {
     public static func collectStatus(env: HostEnvironment) -> OpenGLRoutingStatus {
         let fm = FileManager.default
         let cfg = loadConfig(env: env)
+        let bundleInstalled = isZinkBundleInstalled(env: env)
+        let bundleResDir = env.url(forSystemPath: GarnetPaths.zinkGLResourcesDir)
         let agentInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
         let eglInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglEGLDylibPath).path)
+            || fm.fileExists(atPath: bundleResDir.appendingPathComponent("libEGL.1.dylib").path)
         let galliumInstalled = discoverGalliumDylib(inDirectory: env.url(forSystemPath: GarnetPaths.openglRootDir)) != nil
+            || discoverGalliumDylib(inDirectory: bundleResDir) != nil
         let glesv2Installed = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglGLESv2DylibPath).path)
+            || fm.fileExists(atPath: bundleResDir.appendingPathComponent("libGLESv2.2.dylib").path)
         let glZinkShimInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglZinkShimDylibPath).path)
+            || bundleInstalled
         let glfwInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglGLFWDylibPath).path)
+            || fm.fileExists(atPath: bundleResDir.appendingPathComponent("libglfw.3.dylib").path)
         let selfTestInstalled = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglTestBinPath).path)
         let win64Opengl = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglWin64Opengl32Path).path)
         let win64Gallium = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.openglWin64GalliumWglPath).path)
@@ -1030,6 +1341,8 @@ public enum OpenGLRoutingManager {
         let win64Valid = (try? verifyWin64Manifest(env: env)) != nil
         let sessionEnv = readSessionEnv(env: env)
         let denylist = (try? loadDenylist(scope: .merged, env: env)) ?? []
+        let routingMode = effectiveRoutingMode(env: env)
+        let whitelist = (try? loadWhitelist(scope: .merged, includeBuiltIn: true, env: env)) ?? builtInWhitelistEntries
 
         return OpenGLRoutingStatus(
             enabled: cfg.enabled,
@@ -1044,7 +1357,10 @@ public enum OpenGLRoutingManager {
             win64WGLInstalled: win64Installed,
             win64ManifestValid: win64Valid,
             sessionEnv: sessionEnv,
-            denylistEntries: denylist
+            denylistEntries: denylist,
+            zinkBundleInstalled: bundleInstalled,
+            routingMode: routingMode,
+            whitelistEntries: whitelist
         )
     }
 
