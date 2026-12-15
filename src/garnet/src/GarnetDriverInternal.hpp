@@ -33,6 +33,8 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
                             uint16_t *outDevice = nullptr,
                             uint8_t *outRev = nullptr);
 bool garnet_arm_boot_watchdog_once(IOService *owner);
+bool garnet_recheck_boot_watchdog_after_mount(IOService *owner);
+bool garnet_boot_watchdog_is_parked(uint32_t *outCount = nullptr);
 bool garnet_park_boot_watchdog_nvram(void);
 void garnet_boot_deadline_arm(uint32_t phase);
 void garnet_boot_deadline_disarm(void);
