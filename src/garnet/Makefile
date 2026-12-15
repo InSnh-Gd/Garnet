@@ -133,6 +133,7 @@ DCN41_C_SRCS := \
 	$(DCN41_DIR)/dcn41_allow.c \
 	$(DCN41_DIR)/dcn41_core.c \
 	$(DCN41_DIR)/dcn41_dmub.c \
+	$(DCN41_DIR)/dcn41_hdmi_frl.c \
 	$(DCN41_DIR)/dcn41_hubp.c \
 	$(DCN41_DIR)/dcn41_irq.c \
 	$(DCN41_DIR)/dcn41_otg.c \
