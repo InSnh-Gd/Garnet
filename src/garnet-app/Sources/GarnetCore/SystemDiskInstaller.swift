@@ -819,19 +819,28 @@ public enum SystemDiskInstaller {
             GarnetPaths.xlateDumpDir, GarnetPaths.spvCacheDir,
             "/Library/KernelCollections",
             "/usr/local", GarnetPaths.usrLocalLibDir,
-            "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir
+            "/usr/local/share"
         ] {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
+        }
+        if hasAFMF {
+            for abs in ["/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir] {
+                try assertNotSymlink(url: env.url(forSystemPath: abs))
+            }
         }
         if options.installVulkanICD {
             for abs in [
                 GarnetPaths.vulkanRootDir, vulkanICDDir, GarnetPaths.vulkanLibDir,
                 GarnetPaths.vulkanMvkBridgeDir, GarnetPaths.launchAgentsDir,
-                "/usr/local/bin", GarnetPaths.usrLocalVulkanICDDir
+                "/usr/local/bin"
             ] {
                 try assertNotSymlink(url: env.url(forSystemPath: abs))
             }
         }
+        let skipUsrLocalVulkanICDSymlink = options.installVulkanICD && (
+            isSymlink(url: env.url(forSystemPath: "/usr/local/share/vulkan")) ||
+            isSymlink(url: env.url(forSystemPath: GarnetPaths.usrLocalVulkanICDDir))
+        )
         if hasPayloadOpenGL {
             for abs in [
                 GarnetPaths.vulkanRootDir, GarnetPaths.openglRootDir,
@@ -1187,12 +1196,14 @@ public enum SystemDiskInstaller {
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bridgeDst.path)
                 }
 
-                let icdSym = env.url(forSystemPath: GarnetPaths.usrLocalVulkanICDPath)
-                if try VulkanRoutingManager.installManagedSymlinkIfSafe(
-                    linkURL: icdSym,
-                    targetPath: GarnetPaths.vulkanICDPath
-                ) == .created {
-                    createdVulkanSymlinks.append(icdSym)
+                if !skipUsrLocalVulkanICDSymlink {
+                    let icdSym = env.url(forSystemPath: GarnetPaths.usrLocalVulkanICDPath)
+                    if try VulkanRoutingManager.installManagedSymlinkIfSafe(
+                        linkURL: icdSym,
+                        targetPath: GarnetPaths.vulkanICDPath
+                    ) == .created {
+                        createdVulkanSymlinks.append(icdSym)
+                    }
                 }
 
                 let agentData = try VulkanRoutingManager.generateLaunchAgentPlist()
@@ -1400,6 +1411,10 @@ public enum SystemDiskInstaller {
             watchdogNote = ""
         }
 
+        let usrLocalVulkanNote = skipUsrLocalVulkanICDSymlink
+            ? "; skipped optional /usr/local/share/vulkan/icd.d convenience link because a parent Vulkan directory is a symlink (primary ICD installed under /Library/Vulkan/icd.d)"
+            : ""
+
         return InstallPlanResult(
             executed: true,
             dryRun: false,
@@ -1418,8 +1433,8 @@ public enum SystemDiskInstaller {
             mediaExtension: mediaExtReg.status,
             backupDirectory: backupDir.path,
             message: isBootKC
-                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote)\(watchdogNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
-                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote); reboot required to activate. ESP was not modified."
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote)\(watchdogNote)\(usrLocalVulkanNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
+                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote)\(usrLocalVulkanNote); reboot required to activate. ESP was not modified."
         )
     }
 
@@ -2216,9 +2231,13 @@ public enum SystemDiskInstaller {
         }
     }
 
-    private static func assertNotSymlink(url: URL) throws {
+    private static func isSymlink(url: URL) -> Bool {
         var st = stat()
-        if lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func assertNotSymlink(url: URL) throws {
+        if isSymlink(url: url) {
             throw SystemInstallError.symlinkRefused(url.path)
         }
     }

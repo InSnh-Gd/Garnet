@@ -3193,6 +3193,22 @@ struct GarnetCoreTestsRunner {
         check("Installer refuses symlinked /usr/local/share/vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFDirSymlink)
         try fm.removeItem(at: afmfImplicitLink)
 
+        // 1b. With optional/afmf present, symlinked /usr/local/share/vulkan also fails closed
+        try fm.removeItem(at: afmfVulkanShare)
+        try fm.createSymbolicLink(at: afmfVulkanShare, withDestinationURL: afmfOutside)
+        var refusedAFMFShareSymlink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.symlinkRefused {
+            refusedAFMFShareSymlink = true
+        }
+        check("Installer refuses symlinked /usr/local/share/vulkan when optional/afmf is present", refusedAFMFShareSymlink)
+        try fm.removeItem(at: afmfVulkanShare)
+
         // 2. With installVulkanICD=false, optional/afmf is STILL planned and installed atomically (0755/0644) and codesign-verified
         let afmfDry = try SystemDiskInstaller.install(
             payloadURL: afmfFix.payloadDir,
@@ -3282,6 +3298,50 @@ struct GarnetCoreTestsRunner {
             rejectedBadAFMF = true
         }
         check("Installer rejects optional/afmf manifest with wrong library_path", rejectedBadAFMF)
+
+        // 6. Without optional/afmf, foreign symlinked /usr/local/share/vulkan is tolerated cleanly
+        let noAfmfRoot = tempRoot.appendingPathComponent("sysroot-vulkan-share-symlink")
+        try fm.createDirectory(at: noAfmfRoot, withIntermediateDirectories: true)
+        let noAfmfFix = try buildSyntheticKCsAndPayload(root: noAfmfRoot, iopciData: iopci)
+        let noAfmfMock = MockCommandRunner()
+        let noAfmfEnv = HostEnvironment(
+            sysRoot: noAfmfRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: noAfmfMock,
+            effectiveUID: 501
+        )
+        let foreignVulkanOutside = tempRoot.appendingPathComponent("foreign-vulkan-share-outside")
+        try fm.createDirectory(at: foreignVulkanOutside, withIntermediateDirectories: true)
+        let noAfmfUsrLocalShare = noAfmfRoot.appendingPathComponent("usr/local/share")
+        try fm.createDirectory(at: noAfmfUsrLocalShare, withIntermediateDirectories: true)
+        let noAfmfVulkanShareLink = noAfmfUsrLocalShare.appendingPathComponent("vulkan")
+        try fm.createSymbolicLink(at: noAfmfVulkanShareLink, withDestinationURL: foreignVulkanOutside)
+
+        let noVkSymRes = try SystemDiskInstaller.install(
+            payloadURL: noAfmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: noAfmfEnv
+        )
+        let outsideAfterNoVk = (try? fm.contentsOfDirectory(atPath: foreignVulkanOutside.path)) ?? ["<err>"]
+        check("Installer without AFMF succeeds with installVulkanICD=false when /usr/local/share/vulkan is a symlink",
+              noVkSymRes.executed
+              && !noVkSymRes.vulkanICDInstalled
+              && outsideAfterNoVk.isEmpty)
+
+        let withVkSymRes = try SystemDiskInstaller.install(
+            payloadURL: noAfmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: true, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: noAfmfEnv
+        )
+        let outsideAfterWithVk = (try? fm.contentsOfDirectory(atPath: foreignVulkanOutside.path)) ?? ["<err>"]
+        check("Installer without AFMF succeeds with installVulkanICD=true when /usr/local/share/vulkan is a symlink without writing through it",
+              withVkSymRes.executed
+              && withVkSymRes.vulkanICDInstalled
+              && fm.fileExists(atPath: noAfmfEnv.url(forSystemPath: GarnetPaths.vulkanICDPath).path)
+              && fm.fileExists(atPath: noAfmfEnv.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
+              && outsideAfterWithVk.isEmpty
+              && withVkSymRes.message.contains("skipped optional /usr/local/share/vulkan/icd.d"))
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {
