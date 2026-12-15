@@ -2542,7 +2542,15 @@ static void gm_open_radv_attempt(void) {
         uint32_t smpCap = blCaps.samplers_per_array ? blCaps.samplers_per_array : 1024u;
         if (smpCap > 4000u) smpCap = 4000u;
         gm_bindless_heap_init(&RDNA4R.bindlessHeap, texCap);
+        gm_bindless_heap_set_encode_gate(&RDNA4R.bindlessHeap,
+                                         &RDNA4P.core.submitted_serial,
+                                         &RDNA4P.core.active_encode_cbs,
+                                         &RDNA4P.core.abandoned_encode_watermark);
         gm_bindless_heap_init(&RDNA4R.samplerBindlessHeap, smpCap);
+        gm_bindless_heap_set_encode_gate(&RDNA4R.samplerBindlessHeap,
+                                         &RDNA4P.core.submitted_serial,
+                                         &RDNA4P.core.active_encode_cbs,
+                                         &RDNA4P.core.abandoned_encode_watermark);
     }
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
                                    GARNET_XLATE_POOL_STACK_BYTES,

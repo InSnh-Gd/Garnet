@@ -247,6 +247,8 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     atomic_init(&p->heap_reserved, 0ull);
     atomic_init(&p->submitted_serial, 0ull);
     atomic_init(&p->completed_serial, 0ull);
+    atomic_init(&p->active_encode_cbs, 0u);
+    atomic_init(&p->abandoned_encode_watermark, 0ull);
 }
 
 void gm_memory_pool_set_poll_extra(gm_memory_pool_t *p, gm_pool_poll_fn fn, void *ctx) {
@@ -496,7 +498,7 @@ static void gm_pool_advance_completed_locked(gm_memory_pool_t *p) {
 uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
     if (!p) return 0ull;
     pthread_mutex_lock(&p->serial_mu);
-    uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
+    uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_seq_cst) + 1ull;
     if (p->active_heap) {
         if (p->nactive == p->active_cap) {
             size_t nc = p->active_cap * 2u;
@@ -574,6 +576,67 @@ static void gm_memory_pool_complete_all_up_to(gm_memory_pool_t *p, uint64_t up_t
     pthread_mutex_unlock(&p->serial_mu);
 }
 
+void gm_memory_pool_encode_cb_begin(gm_memory_pool_t *p) {
+    if (!p) return;
+    atomic_fetch_add_explicit(&p->active_encode_cbs, 1u, memory_order_seq_cst);
+}
+
+void gm_memory_pool_encode_cb_end(gm_memory_pool_t *p, bool abandoned) {
+    if (!p) return;
+    if (abandoned) {
+        const uint32_t enc = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+        const uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+        const uint64_t cand = sub + (uint64_t)enc;
+        uint64_t cur_wm = atomic_load_explicit(&p->abandoned_encode_watermark, memory_order_seq_cst);
+        while (cand > cur_wm) {
+            if (atomic_compare_exchange_weak_explicit(&p->abandoned_encode_watermark, &cur_wm, cand,
+                                                      memory_order_seq_cst, memory_order_seq_cst)) {
+                break;
+            }
+        }
+    }
+    uint32_t cur = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(&p->active_encode_cbs, &cur, cur - 1u,
+                                                  memory_order_seq_cst, memory_order_seq_cst)) {
+            break;
+        }
+    }
+}
+
+uint64_t gm_memory_pool_retire_serial(const gm_memory_pool_t *p) {
+    if (!p) return 0ull;
+    /* Load active_encode_cbs BEFORE submitted_serial with seq_cst so a committing CB
+     * (which increments submitted_serial BEFORE decrementing active_encode_cbs) is
+     * always covered by sub + enc. */
+    const uint32_t enc = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    const uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    return sub + (uint64_t)enc;
+}
+
+uint64_t gm_memory_pool_idle_reap_limit(const gm_memory_pool_t *p, uint64_t completed) {
+    if (!p) return completed;
+    const uint64_t sub1 = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    const uint32_t enc  = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    const uint64_t sub2 = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    if (enc == 0u && sub1 == sub2 && completed >= sub2) {
+        const uint64_t wm = atomic_load_explicit(&p->abandoned_encode_watermark, memory_order_seq_cst);
+        if (wm > completed) return wm;
+    }
+    return completed;
+}
+
+void gm_bar0_wc_flush_after_memset(gm_vk_device_t *vkd, void *bar0_ptr, size_t size) {
+    gm_wc_sfence();
+    if (bar0_ptr && size >= sizeof(uint32_t)) {
+        volatile uint32_t *p32 = (volatile uint32_t *)bar0_ptr;
+        uint32_t drain = *p32;
+        (void)drain;
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    if (vkd) (void)gm_vk_note_hic_host_write(vkd);
+}
+
 void gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes) {
     if (!p || delta_bytes == 0) return;
     if (delta_bytes > 0) {
@@ -606,6 +669,7 @@ static bool gm_mem_type_is_device_local(const gm_vk_device_t *vkd, uint32_t mem_
 
 static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_t now_ns,
                                 gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
+    completed = gm_memory_pool_idle_reap_limit(p, completed);
     /* 0. Reclaim completed per-span deferred slab frees (without stalling whole slabs). */
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -673,6 +737,7 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
 
 static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
                                        gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
+    completed = gm_memory_pool_idle_reap_limit(p, completed);
     bool freed_any = false;
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -913,6 +978,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
+    const uint64_t ready_limit = gm_memory_pool_idle_reap_limit(p, completed);
     gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
 
     /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
@@ -921,7 +987,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
             gm_slab_t *s = &p->slabs[i];
             if (!s->active || s->mem_type != mem_type) continue;
             if (map_host && !s->mapped) continue;
-            if (s->ready_serial > completed) continue;
+            if (s->ready_serial > ready_limit) continue;
             uint64_t off = 0ull, span_id = 0ull;
             if (gm_heap_alloc_ext(&s->suballoc, size, size, align, &off, &span_id)) {
                 s->live_subs++;
@@ -938,7 +1004,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                 if (zero_fill && out->mapped) {
                     memset(out->mapped, 0, (size_t)size);
-                    if (s->is_device_local) gm_wc_sfence();
+                    if (s->is_device_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
                 }
                 gm_memory_pool_account_logical(p, (int64_t)size);
                 gm_mutex_unlock(&p->pool_mu);
@@ -1030,7 +1096,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                     if (zero_fill && out->mapped) {
                         memset(out->mapped, 0, (size_t)size);
-                        if (is_dev_local) gm_wc_sfence();
+                        if (is_dev_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
                     }
                     gm_memory_pool_account_logical(p, (int64_t)size);
                     gm_mutex_unlock(&p->pool_mu);
@@ -1045,10 +1111,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         }
     }
 
-    /* 2. Try recycling a matching standalone block (ready_serial <= completed). */
+    /* 2. Try recycling a matching standalone block (ready_serial <= ready_limit). */
     for (size_t i = 0u; i < p->nrecycled; ++i) {
         gm_recycle_block_t *rb = &p->recycled[i];
-        if (rb->mem_type != mem_type || rb->ready_serial > completed) continue;
+        if (rb->mem_type != mem_type || rb->ready_serial > ready_limit) continue;
         if (rb->size < size || rb->size > size * 2ull) continue;
         if (map_host && !rb->mapped) continue;
 
@@ -1066,7 +1132,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         p->nrecycled--;
         if (zero_fill && out->mapped) {
             memset(out->mapped, 0, (size_t)size);
-            if (out->is_device_local) gm_wc_sfence();
+            if (out->is_device_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
         }
         gm_memory_pool_account_logical(p, (int64_t)out->size);
         gm_mutex_unlock(&p->pool_mu);
@@ -1115,7 +1181,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         }
         if (zero_fill) {
             memset(mapped, 0, (size_t)size);
-            if (is_dev_local) gm_wc_sfence();
+            if (is_dev_local) gm_bar0_wc_flush_after_memset(p->vkd, mapped, (size_t)size);
         }
     }
     if (is_dev_local)
@@ -1322,7 +1388,8 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
      * overtakes queued Vulkan handle destruction at the same or earlier serial. */
     gm_pool_push_retire_locked(p, &it, &dlist);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    if (retire_serial <= completed || p->nretired >= 64u ||
+    const uint64_t ready_limit = gm_memory_pool_idle_reap_limit(p, completed);
+    if (retire_serial <= ready_limit || p->nretired >= 64u ||
         p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
         const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
             ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);

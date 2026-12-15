@@ -102,11 +102,14 @@ typedef struct {
 } gm_bindless_retire_t;
 
 typedef struct {
-    gm_fast_mutex_t       mu; /* Rank 5 (pure-memory bindless slot allocator) */
+    gm_fast_mutex_t        mu; /* Rank 5 (pure-memory bindless slot allocator) */
     rdna4x_v4_slot_alloc_t alloc;
-    gm_bindless_retire_t *retired;
-    size_t                nretired;
-    size_t                retire_cap;
+    gm_bindless_retire_t  *retired;
+    size_t                 nretired;
+    size_t                 retire_cap;
+    const _Atomic uint64_t *gate_submitted;
+    const _Atomic uint32_t *gate_active_encode;
+    const _Atomic uint64_t *gate_abandoned_wm;
 } gm_bindless_heap_t;
 
 /* Draw-state cache operations. */
@@ -183,6 +186,10 @@ uint32_t gm_bindless_heap_alloc_with_retry(gm_bindless_heap_t *h,
 void     gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial);
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial);
 void     gm_bindless_heap_clamp_cap(gm_bindless_heap_t *h, uint32_t max_capacity);
+void     gm_bindless_heap_set_encode_gate(gm_bindless_heap_t *h,
+                                          const _Atomic uint64_t *submitted_serial,
+                                          const _Atomic uint32_t *active_encode_cbs,
+                                          const _Atomic uint64_t *abandoned_watermark);
 
 #ifdef __cplusplus
 }

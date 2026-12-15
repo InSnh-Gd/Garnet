@@ -121,7 +121,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     if (winner) {
         pthread_mutex_unlock(&g_smpRegMu);
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot,
-                                atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
+                                gm_memory_pool_retire_serial(&RDNA4P.core));
         return winner;
     }
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
@@ -180,7 +180,7 @@ static void gm_sampler_defer_release(const VkSampler *samps, uint32_t count, uin
 }
 
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (idx != 0u) {
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, idx, ser);
     }
@@ -273,7 +273,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     _smpAlt = VK_NULL_HANDLE;
     _smpAltCmp = VK_NULL_HANDLE;
     pthread_mutex_unlock(&g_smpRegMu);
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (slot) gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot, ser);
     const VkSampler toRelease[5] = { _smp, _smpCmp, _smpInt, alt, altCmp };
     _smp = VK_NULL_HANDLE;

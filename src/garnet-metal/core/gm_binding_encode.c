@@ -287,11 +287,27 @@ void gm_bindless_heap_destroy(gm_bindless_heap_t *h) {
     gm_fast_mutex_destroy(&h->mu);
 }
 
+static uint64_t gm_bindless_effective_completed_locked(const gm_bindless_heap_t *h,
+                                                       uint64_t completed_serial) {
+    if (!h || !h->gate_submitted || !h->gate_active_encode || !h->gate_abandoned_wm) {
+        return completed_serial;
+    }
+    const uint64_t sub1 = atomic_load_explicit(h->gate_submitted, memory_order_seq_cst);
+    const uint32_t enc  = atomic_load_explicit(h->gate_active_encode, memory_order_seq_cst);
+    const uint64_t sub2 = atomic_load_explicit(h->gate_submitted, memory_order_seq_cst);
+    if (enc == 0u && sub1 == sub2 && completed_serial >= sub2) {
+        const uint64_t wm = atomic_load_explicit(h->gate_abandoned_wm, memory_order_seq_cst);
+        if (wm > completed_serial) return wm;
+    }
+    return completed_serial;
+}
+
 static uint32_t gm_bindless_reap_locked(gm_bindless_heap_t *h, uint64_t completed_serial) {
+    const uint64_t limit = gm_bindless_effective_completed_locked(h, completed_serial);
     uint32_t reaped = 0u;
     size_t keep = 0u;
     for (size_t i = 0u; i < h->nretired; ++i) {
-        if (h->retired[i].retire_serial <= completed_serial) {
+        if (h->retired[i].retire_serial <= limit) {
             rdna4x_v4_slot_alloc_give(&h->alloc, h->retired[i].slot);
             reaped++;
         } else {
@@ -300,6 +316,18 @@ static uint32_t gm_bindless_reap_locked(gm_bindless_heap_t *h, uint64_t complete
     }
     h->nretired = keep;
     return reaped;
+}
+
+void gm_bindless_heap_set_encode_gate(gm_bindless_heap_t *h,
+                                      const _Atomic uint64_t *submitted_serial,
+                                      const _Atomic uint32_t *active_encode_cbs,
+                                      const _Atomic uint64_t *abandoned_watermark) {
+    if (!h) return;
+    gm_fast_mutex_lock(&h->mu);
+    h->gate_submitted = submitted_serial;
+    h->gate_active_encode = active_encode_cbs;
+    h->gate_abandoned_wm = abandoned_watermark;
+    gm_fast_mutex_unlock(&h->mu);
 }
 
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial) {

@@ -1734,7 +1734,7 @@ rpso_insert_cache:
             }
         }
         if (_shaderObjLinked) {
-            uint64_t retireSer = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+            uint64_t retireSer = gm_memory_pool_retire_serial(&RDNA4P.core);
             if (_vsShaderObj != VK_NULL_HANDLE) {
                 (void)gm_so_mgr_retire(&RDNA4R.shaderObjMgr, _vsShaderObj, retireSer);
                 _vsShaderObj = VK_NULL_HANDLE;

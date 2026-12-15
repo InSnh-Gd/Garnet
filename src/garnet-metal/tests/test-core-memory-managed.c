@@ -1918,6 +1918,96 @@ static void test_oom_wait_idle_bounded_fence_drain(void) {
     g_bd = NULL;
 }
 
+static void test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    gm_memory_pool_t pool;
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* Advance to steady-state idle: submitted_serial == completed_serial == 1. */
+    uint64_t s1 = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_complete_serial(&pool, s1);
+    assert(atomic_load(&pool.submitted_serial) == 1ull);
+    assert(atomic_load(&pool.completed_serial) == 1ull);
+    assert(gm_memory_pool_retire_serial(&pool) == 1ull);
+
+    /* 1. Active uncommitted CB prevents premature slab-span & image retirement when sub == comp. */
+    gm_memory_pool_encode_cb_begin(&pool);
+    assert(gm_memory_pool_retire_serial(&pool) == 2ull);
+
+    gm_mem_alloc_t a1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a1) == VK_SUCCESS);
+    assert(a1.pooled);
+    const uint64_t a1_off = a1.offset;
+    const uint64_t rser1 = gm_memory_pool_retire_serial(&pool);
+    assert(rser1 == 2ull);
+    gm_memory_pool_free(&pool, &a1, rser1);
+    assert(pool.nslab_deferred == 1u);
+
+    /* Allocating while uncommitted CB is still encoding MUST NOT reuse a1's offset. */
+    gm_mem_alloc_t a2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a2) == VK_SUCCESS);
+    assert(a2.pooled && a2.offset != a1_off);
+
+    /* Deferring an image at rser1 MUST NOT destroy it immediately while CB is encoding. */
+    VkImage dummy_img = (VkImage)(uintptr_t)0xA100u;
+    gm_memory_pool_defer_image(&pool, dummy_img, VK_NULL_HANDLE, VK_NULL_HANDLE, 0ull, 0u, false, rser1);
+    assert(pool.nretired == 1u);
+    gm_memory_pool_reap(&pool, 1ull, 1000ull);
+    assert(pool.nretired == 1u && pool.nslab_deferred == 1u);
+
+    /* Commit CB (next_serial -> 2, then encode_cb_end(false)): stays protected until GPU completes 2. */
+    uint64_t s2 = gm_memory_pool_next_serial(&pool);
+    assert(s2 == 2ull);
+    gm_memory_pool_encode_cb_end(&pool, false);
+    gm_memory_pool_reap(&pool, 1ull, 2000ull);
+    assert(pool.nretired == 1u && pool.nslab_deferred == 1u);
+
+    /* Once GPU completes serial 2, both image and slab span reap promptly and a1_off is reusable. */
+    gm_memory_pool_reap(&pool, s2, 3000ull);
+    assert(pool.nretired == 0u && pool.nslab_deferred == 0u);
+    gm_mem_alloc_t a3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a3) == VK_SUCCESS);
+    assert(a3.offset == a1_off);
+    gm_memory_pool_free(&pool, &a2, s2);
+    gm_memory_pool_free(&pool, &a3, s2);
+
+    /* 2. Abandoned uncommitted CB: retirement is held while encoding, then reaps cleanly
+     * with zero leak once the abandoned CB ends and GPU is idle (sub == comp == 2). */
+    gm_memory_pool_encode_cb_begin(&pool);
+    const uint64_t rser_ab = gm_memory_pool_retire_serial(&pool);
+    assert(rser_ab == 3ull);
+    VkImage ab_img = (VkImage)(uintptr_t)0xA200u;
+    gm_memory_pool_defer_image(&pool, ab_img, VK_NULL_HANDLE, VK_NULL_HANDLE, 0ull, 0u, false, rser_ab);
+    assert(pool.nretired == 1u);
+    gm_memory_pool_reap(&pool, 2ull, 4000ull);
+    assert(pool.nretired == 1u);
+
+    gm_memory_pool_encode_cb_end(&pool, true);
+    assert(atomic_load(&pool.active_encode_cbs) == 0u);
+    assert(gm_memory_pool_idle_reap_limit(&pool, 2ull) == 3ull);
+    gm_memory_pool_reap(&pool, 2ull, 5000ull);
+    assert(pool.nretired == 0u);
+
+    /* 3. BAR0 WC flush helper drains via readback and bumps hic_host_write_gen for GL2 invalidation. */
+    uint32_t bar0_buf[4] = { 0x11223344u, 0u, 0u, 0u };
+    const uint64_t gen_before = atomic_load(&dev.hic_host_write_gen);
+    gm_bar0_wc_flush_after_memset(&dev, bar0_buf, sizeof(bar0_buf));
+    assert(atomic_load(&dev.hic_host_write_gen) == gen_before + 1ull);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -1937,6 +2027,7 @@ int main(void) {
     test_managed_adaptive_readonly_compute_skip();
     test_azero_drain_deadline_helpers();
     test_oom_wait_idle_bounded_fence_drain();
+    test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush();
     puts("PASS test-core-memory-managed");
     return 0;
 }

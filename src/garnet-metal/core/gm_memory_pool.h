@@ -168,6 +168,8 @@ typedef struct {
 
     _Atomic uint64_t     submitted_serial;
     _Atomic uint64_t     completed_serial;
+    _Atomic uint32_t     active_encode_cbs;
+    _Atomic uint64_t     abandoned_encode_watermark;
     pthread_mutex_t      serial_mu;        /* Leaf lock: active serial tracking (off pool_mu) */
     uint64_t             active_inline[64];
     uint64_t            *active_heap;
@@ -262,6 +264,11 @@ void     gm_memory_pool_set_oom_flush(gm_memory_pool_t *p, gm_pool_oom_flush_fn 
 
 uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p);
 void     gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed);
+void     gm_memory_pool_encode_cb_begin(gm_memory_pool_t *p);
+void     gm_memory_pool_encode_cb_end(gm_memory_pool_t *p, bool abandoned);
+uint64_t gm_memory_pool_retire_serial(const gm_memory_pool_t *p);
+uint64_t gm_memory_pool_idle_reap_limit(const gm_memory_pool_t *p, uint64_t completed);
+void     gm_bar0_wc_flush_after_memset(gm_vk_device_t *vkd, void *bar0_ptr, size_t size);
 
 /* Allocate / free / defer-retire Vulkan device memory with strict VRAM counter isolation. */
 VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,

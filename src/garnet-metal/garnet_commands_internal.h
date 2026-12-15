@@ -163,6 +163,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     BOOL _ended;
     _Atomic bool _committed;
     _Atomic bool _heldOnQueue;
+    _Atomic bool _activeEncodeTracked;
     BOOL _retiring;
     BOOL _completed;
     BOOL _iowPublished;

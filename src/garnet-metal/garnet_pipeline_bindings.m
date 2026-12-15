@@ -526,6 +526,10 @@ static void gm_ensure_bindless_locked(VkImage *outTransitionImg) {
     }
     if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
         if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
+            gm_bindless_heap_set_encode_gate(&g_levelRunHeap,
+                                             &RDNA4P.core.submitted_serial,
+                                             &RDNA4P.core.active_encode_cbs,
+                                             &RDNA4P.core.abandoned_encode_watermark);
             g_levelRunReady = YES;
         }
     }

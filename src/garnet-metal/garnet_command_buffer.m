@@ -408,9 +408,25 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     rdna4_add_protocols(self, n, 2u, "RDNA4CommandBuffer");
 }
 
+static inline void gm_cb_begin_encode_tracking(RDNA4CommandBuffer *cb) {
+    if (!cb) return;
+    if (!atomic_exchange_explicit(&cb->_activeEncodeTracked, true, memory_order_acq_rel)) {
+        gm_memory_pool_encode_cb_begin(&RDNA4P.core);
+    }
+}
+
+static inline void gm_cb_end_encode_tracking(RDNA4CommandBuffer *cb, BOOL abandoned) {
+    if (!cb) return;
+    if (atomic_exchange_explicit(&cb->_activeEncodeTracked, false, memory_order_acq_rel)) {
+        gm_memory_pool_encode_cb_end(&RDNA4P.core, abandoned ? true : false);
+    }
+}
+
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained {
     self = [super initWithQueue:q retainedReferences:retained];
     if (!self) return nil;
+    atomic_init(&_activeEncodeTracked, false);
+    gm_cb_begin_encode_tracking(self);
     _q = q;
     _dev = q ? [q device] : nil;
     _retainedRefs = retained;
@@ -2312,6 +2328,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
                 }
             }
             if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+            gm_cb_end_encode_tracking(self, NO);
             if (_dbRecToken != 0ull) {
                 (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
                 _dbRecToken = 0ull;
@@ -2511,6 +2528,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
         [seg->signals removeAllObjects];
     }
     if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+    gm_cb_end_encode_tracking(self, NO);
     if (_dbRecToken != 0ull) {
         (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
         _dbRecToken = 0ull;
@@ -3193,6 +3211,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 }
             }
             _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+            gm_cb_end_encode_tracking(self, NO);
             [self rdna4NoteDispCommit];
             if (_dbRecToken != 0ull) {
                 (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
@@ -3308,6 +3327,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             for (RDNA4Texture *t in _linearInitTextures) [t rdna4LinearDidSubmit];
             [_q rdna4NoteQueueSubmittedCompute:_core.uses_compute_queue ? YES : NO];
             _pser = _core.submit_serial;
+            gm_cb_end_encode_tracking(self, NO);
             [self rdna4NoteDispCommit];
             for (id intent in _argumentIntents) rdna4_argument_sampler_submit(intent, _pser);
             if (_dbRecToken != 0ull) {
@@ -3650,6 +3670,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (_pser) {
         rdna4_fence_close(_pser); _pser = 0;
     }
+    gm_cb_end_encode_tracking(self, YES);
     rdna4_mem_zero_poll();
     if (_dbRecToken != 0ull && RDNA4R.ok) {
         gm_db_abort_recording(&RDNA4R.descBufMgr, _dbRecToken);
@@ -4046,6 +4067,8 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     if (!superQueue) return nil;
     self = [super initWithQueue:superQueue retainedReferences:YES];
     if (!self) return nil;
+    atomic_init(&_activeEncodeTracked, false);
+    gm_cb_begin_encode_tracking(self);
     _dev = dev;
     _vk = cmd;
     _isMetal4 = YES;
@@ -4488,6 +4511,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     }
     if (RDNA4R.ok) {
         if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+        gm_cb_end_encode_tracking(self, NO);
         if (_dbRecToken != 0ull) {
             (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
             _dbRecToken = 0ull;
