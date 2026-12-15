@@ -363,6 +363,8 @@ bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ff
                 &xmitOn, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
                 /*action=*/1u, rateCode, ffeLevel) ||
             !hdmi_send_dmub(opaque, xmitOn.dw)) {
+            RDNA4LOG("hdmi-frl: PHY%u DMUB xmit enable failed (rate=%u ffe=%u)",
+                     audit->link, static_cast<unsigned>(rateCode), static_cast<unsigned>(ffeLevel));
             return false;
         }
         if (ffeLevel > 0u) {
@@ -371,14 +373,39 @@ bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ff
                     &ffeCmd, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
                     /*action=*/2u, rateCode, ffeLevel) ||
                 !hdmi_send_dmub(opaque, ffeCmd.dw)) {
+                RDNA4LOG("hdmi-frl: PHY%u DMUB FFE drive set failed (rate=%u ffe=%u)",
+                         audit->link, static_cast<unsigned>(rateCode), static_cast<unsigned>(ffeLevel));
                 return false;
             }
         }
-        return dcn41_hpo_hdmi_link_enable(&frlIo, rateCode, /*training_mode=*/true) == DCN41_FRL_OK;
+        const int rc = dcn41_hpo_hdmi_link_enable(&frlIo, rateCode, /*training_mode=*/true);
+        if (rc != DCN41_FRL_OK) {
+            RDNA4LOG("hdmi-frl: PHY%u HPO link enable failed (rate=%u rc=%d)",
+                     audit->link, static_cast<unsigned>(rateCode), rc);
+            return false;
+        }
+        return true;
     }
 
     if (action == 2u) {
         return dcn41_hpo_hdmi_link_set_training(&frlIo, rateCode, /*training_enable=*/true, laneLtp) == DCN41_FRL_OK;
+    }
+
+    if (action == 3u) {
+        return dcn41_hpo_hdmi_link_set_training(&frlIo, rateCode, /*training_enable=*/false, nullptr) == DCN41_FRL_OK;
+    }
+
+    if (action == 4u) {
+        rdna4dpms::DmubCmd ffeCmd {};
+        if (!rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                &ffeCmd, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                /*action=*/2u, rateCode, ffeLevel) ||
+            !hdmi_send_dmub(opaque, ffeCmd.dw)) {
+            RDNA4LOG("hdmi-frl: PHY%u DMUB FFE update failed (rate=%u ffe=%u)",
+                     audit->link, static_cast<unsigned>(rateCode), static_cast<unsigned>(ffeLevel));
+            return false;
+        }
+        return true;
     }
 
     return false;
@@ -512,10 +539,11 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u detached=%u resized=%u status=%u substage=%s crb=%u diag=%#x rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u detached=%u resized=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
              linkKind, coldStart ? 1u : 0u, plan.detachedPlane ? 1u : 0u, out.resized ? 1u : 0u, static_cast<uint32_t>(out.status),
-             rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.crbStatus),
+             rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.frlTrainStatus),
+             static_cast<uint32_t>(out.crbStatus),
              out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
     return out;
 }

@@ -129,11 +129,14 @@ struct FakeHdmiHw {
 	};
 	std::vector<FrlStep> frlScript;
 	size_t frlStepCursor { 0u };
+	uint32_t fltUpdateDelayPolls { 0u };
+	uint32_t fltUpdatePollsSeen { 0u };
 	bool fltReady { true };
 	bool frlStartAck { true };
 	uint8_t lastPhyAction { 0u };
 	uint8_t lastPhyRate { 0u };
 	uint8_t lastPhyFfe { 0u };
+	std::vector<uint8_t> phyActions;
 	uint32_t writeCount { 0u };
 	uint32_t vpg4Index { 0u };
 	uint32_t vpg4Slots[16][9] {};
@@ -534,7 +537,12 @@ struct FakeHdmiHw {
 				dst[i] = s->fltReady ? rdna4hdmi::kScdcStatFltReady : 0u;
 			} else if (addr == rdna4hdmi::kScdcUpdateFlags0) {
 				if (s->frlStepCursor < s->frlScript.size()) {
-					dst[i] = rdna4hdmi::kScdcUpdFltUpdate;
+					if (s->fltUpdatePollsSeen < s->fltUpdateDelayPolls) {
+						++s->fltUpdatePollsSeen;
+						dst[i] = 0u;
+					} else {
+						dst[i] = rdna4hdmi::kScdcUpdFltUpdate;
+					}
 				} else if (s->frlStartAck && s->scdc[rdna4hdmi::kScdcConfig1] != 0u) {
 					dst[i] = rdna4hdmi::kScdcUpdFrlStart;
 				} else {
@@ -558,6 +566,7 @@ struct FakeHdmiHw {
 			const uint8_t addr = static_cast<uint8_t>(regOff + i);
 			if (addr == rdna4hdmi::kScdcUpdateFlags0 && (src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u) {
 				if (s->frlStepCursor < s->frlScript.size()) ++s->frlStepCursor;
+				s->fltUpdatePollsSeen = 0u;
 			} else {
 				if (addr == rdna4hdmi::kScdcTmdsConfig) {
 					++s->scdcTmdsConfigWrites;
@@ -577,6 +586,7 @@ struct FakeHdmiHw {
 		s->lastPhyAction = static_cast<uint8_t>(action);
 		s->lastPhyRate = rateCode;
 		s->lastPhyFfe = ffeLevel;
+		s->phyActions.push_back(static_cast<uint8_t>(action));
 		return true;
 	}
 
@@ -2266,6 +2276,106 @@ void test_hpo_frl_dsc_cvtem_and_matrix() {
 	}
 }
 
+static void test_hpo_frl_dp_dto_training_and_rollback() {
+	using namespace rdna4hdmi;
+	const HdmiRoute route { 2u, 2u, 2u, 2u, 2u, 2u }; // secondary OTG2/DIG2/PHY2
+	const auto t4k60  = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t4k120 = make_timing(3840u, 2160u, 560u, 90u, 1188000000ULL);
+	const HdmiPriorLink prior4k60 {
+		HdmiTransport::HdmiTmds, 594000u, 8u,
+		static_cast<uint8_t>(kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		FrlRate::None, true
+	};
+	const auto caps21 = make_hdmi21_caps(6u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const auto plan120 = plan_hdmi_mode(t4k120, caps21, scdcOk, 8u, false, true);
+	expect(plan120.status == HdmiPlanStatus::Ok && plan120.transport == HdmiTransport::HdmiFrl,
+	       "4K120 8bpc selects HPO HDMI 2.1 FRL");
+
+	// 1. 4K120 FRL uses DCCG DP_DTO + DTBCLK_P (ZERO DMUB SetPixelClock calls), disables prior TMDS
+	//    transmitter first, survives >64ms LTS:3 sink poll, uses action=4 for FFE & action=3 for LTS:P.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		const uint32_t seg1 = FakeHdmiHw::segBase(1u);
+		const uint32_t priDivBits = 2u << (1u + 0u * 5u); // sibling OTG0 DP_DTO int=2
+		hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] = priDivBits;
+		hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl]  = 0x6u; // sibling OTG0 DTBCLK_P on
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.fltUpdateDelayPolls = 100u; // 100 ms per step (> old 64 ms cap)
+		hw.frlScript = {
+			{ 0x55u, 0x55u }, // LTP5
+			{ 0xEEu, 0xEEu }, // FFE change -> must invoke action=4 (not action=1)
+			{ 0x00u, 0x00u }, // PASS -> must invoke action=3 (LTS:P stop training)
+		};
+		AviInfoParams avi {};
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k120, plan120, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       res.activeTransport == HdmiTransport::HdmiFrl,
+		       "4K120 FRL succeeds with 100ms LTS:3 poll, FFE change, and LTS:P gap exit");
+
+		bool sawPclkDmub = false;
+		bool sawTmdsDisable = false;
+		for (const auto &cmd : hw.dmubCmds) {
+			if (cmd[0] == rdna4dpms::kDmubHdrPclk) sawPclkDmub = true;
+			if (cmd[0] == rdna4dpms::kDmubHdrXmit &&
+			    ((cmd[1] >> 8) & 0xFFu) == rdna4dpms::kAtomXmitDisable &&
+			    ((cmd[1] >> 16) & 0xFFu) == rdna4dpms::kDigModeHdmiTmds) {
+				sawTmdsDisable = true;
+			}
+		}
+		expect(!sawPclkDmub, "HPO FRL 4K120 never submits DMUB SetPixelClock (avoids COMBOPHY >600 MHz fault)");
+		expect(sawTmdsDisable, "TMDS -> FRL transition disables prior DIO TMDS transmitter before FRL PHY");
+
+		const uint32_t otg2DivShift = 1u + route.otg * 5u;
+		const uint32_t pixRateDiv = hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv];
+		expect(((pixRateDiv >> otg2DivShift) & 0x0Fu) == 1u &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo + route.otg * 4u] == 720000000u &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase + route.otg * 4u] == 468000000u &&
+		       (hw.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u] & 0x1090u) == 0x1090u,
+		       "4K120 FRL programs DCCG DP_DTO (1*720M + 468M = 1188 MHz) and OTG_PIXEL_RATE_CNTL");
+		expect((pixRateDiv & (0x0Fu << 1u)) == priDivBits &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] & 0x7u) == 0x6u,
+		       "OTG2 FRL DP_DTO/DTBCLK_P preserves sibling OTG0 clock bits");
+
+		bool sawAct2 = false, sawAct3 = false, sawAct4 = false;
+		uint32_t act1Count = 0u;
+		for (uint8_t a : hw.phyActions) {
+			if (a == 1u) ++act1Count;
+			if (a == 2u) sawAct2 = true;
+			if (a == 3u) sawAct3 = true;
+			if (a == 4u) sawAct4 = true;
+		}
+		expect(act1Count == 1u && sawAct2 && sawAct4 && sawAct3 && hw.lastPhyAction == 3u,
+		       "FRL training invokes action=1 once, action=2 (LTP), action=4 (FFE-only), and action=3 (LTS:P stop)");
+	}
+
+	// 2. Rollback on FRL training failure restores OTG2 DP_DTO / DTBCLK_P / TMDS PHY without touching OTG0.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		const uint32_t seg1 = FakeHdmiHw::segBase(1u);
+		const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+		const uint32_t priDivBits = 2u << (1u + 0u * 5u);
+		hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] = priDivBits;
+		hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl]  = 0x6u;
+		hw.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u] = 0u;
+		hw.regs[seg1 + rdna4modeset::kSeg1DpDto0Phase + route.otg * 4u]     = 0u;
+		hw.regs[seg1 + rdna4modeset::kSeg1DpDto0Modulo + route.otg * 4u]    = 0u;
+		hw.frlScript = { { 0xFFu, 0xFFu } }; // Force RateDropBelowMin
+		AviInfoParams avi {};
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k120, plan120, prior4k60, avi);
+		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && res.rolledBack &&
+		       res.activeTransport == HdmiTransport::HdmiTmds &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] == priDivBits &&
+		       hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] == 0x6u &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u] == 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & (1u | (1u << 16))) == (1u | (1u << 16)),
+		       "FRL training failure cleanly restores OTG2 DP_DTO/DTBCLK_P/TMDS PHY and active OTG2 while preserving OTG0");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2280,6 +2390,7 @@ int main() {
 	test_hdmi_hotplug_tmds_frl_and_failure_matrix();
 	test_detached_plane_runtime_switch_and_global_sync();
 	test_hpo_frl_dsc_cvtem_and_matrix();
+	test_hpo_frl_dp_dto_training_and_rollback();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }
