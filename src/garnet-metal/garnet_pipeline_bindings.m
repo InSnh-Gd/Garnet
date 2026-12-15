@@ -32,6 +32,32 @@ static VkSampler             g_fallbackSampler = VK_NULL_HANDLE;
 static VkImage               g_fallbackImg = VK_NULL_HANDLE;
 static VkDeviceMemory        g_fallbackImgMem = VK_NULL_HANDLE;
 static VkImageView           g_fallbackImgView = VK_NULL_HANDLE;
+static BOOL                  g_fallbackImgTransitioned = NO;
+static BOOL                  g_fallbackCleanupRegistered = NO;
+
+static void gm_bindless_fallback_cleanup_atexit(void) {
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return;
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    pthread_mutex_lock(&g_bindMu);
+    if (g_fallbackImgView != VK_NULL_HANDLE && vk->destroy_image_view) {
+        vk->destroy_image_view(RDNA4R.dev, g_fallbackImgView, NULL);
+        g_fallbackImgView = VK_NULL_HANDLE;
+    }
+    if (g_fallbackImg != VK_NULL_HANDLE && vk->destroy_image) {
+        vk->destroy_image(RDNA4R.dev, g_fallbackImg, NULL);
+        g_fallbackImg = VK_NULL_HANDLE;
+    }
+    if (g_fallbackImgMem != VK_NULL_HANDLE && vk->free_memory) {
+        vk->free_memory(RDNA4R.dev, g_fallbackImgMem, NULL);
+        g_fallbackImgMem = VK_NULL_HANDLE;
+    }
+    if (g_fallbackSampler != VK_NULL_HANDLE && vk->destroy_sampler) {
+        vk->destroy_sampler(RDNA4R.dev, g_fallbackSampler, NULL);
+        g_fallbackSampler = VK_NULL_HANDLE;
+    }
+    g_fallbackImgTransitioned = NO;
+    pthread_mutex_unlock(&g_bindMu);
+}
 static BOOL                  g_levelRunReady = NO;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -255,7 +281,8 @@ static void gm_bindless_diag_log(const char *kind, VkResult vr,
 #endif
 }
 
-static void gm_ensure_bindless_locked(void) {
+static void gm_ensure_bindless_locked(VkImage *outTransitionImg) {
+    if (outTransitionImg) *outTransitionImg = VK_NULL_HANDLE;
     if (g_bindlessLayout != VK_NULL_HANDLE || !RDNA4R.ok) return;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->create_descriptor_set_layout || !vk->create_descriptor_pool || !vk->allocate_descriptor_sets)
@@ -485,7 +512,63 @@ static void gm_ensure_bindless_locked(void) {
                 }
             }
         }
-        if (g_fallbackImgView != VK_NULL_HANDLE) {
+        if (g_fallbackImgView != VK_NULL_HANDLE && !g_fallbackImgTransitioned) {
+            if (outTransitionImg) *outTransitionImg = g_fallbackImg;
+        }
+    }
+    if (!g_fallbackCleanupRegistered &&
+        (g_fallbackSampler != VK_NULL_HANDLE || g_fallbackImgView != VK_NULL_HANDLE)) {
+        g_fallbackCleanupRegistered = YES;
+        atexit(gm_bindless_fallback_cleanup_atexit);
+    }
+    if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
+        if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
+            g_levelRunReady = YES;
+        }
+    }
+    if (!outTransitionImg || *outTransitionImg == VK_NULL_HANDLE) {
+        atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)set, memory_order_release);
+    }
+}
+
+static void gm_transition_fallback_img(VkImage img) {
+    if (img == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    (void)rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+        if (!RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+        VkImageMemoryBarrier b = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+        };
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+            cmd, VK_PIPELINE_STAGE_HOST_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0u, 0u, NULL, 0u, NULL, 1u, &b);
+    }, NULL);
+}
+
+static void gm_ensure_bindless_ready(void) {
+    if (atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire) != 0u) return;
+    VkImage transitionImg = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_bindMu);
+    gm_ensure_bindless_locked(&transitionImg);
+    if (transitionImg == VK_NULL_HANDLE && g_bindlessSet != VK_NULL_HANDLE &&
+        g_fallbackImgView != VK_NULL_HANDLE && !g_fallbackImgTransitioned) {
+        transitionImg = g_fallbackImg;
+    }
+    pthread_mutex_unlock(&g_bindMu);
+    if (transitionImg != VK_NULL_HANDLE) {
+        gm_transition_fallback_img(transitionImg);
+        pthread_mutex_lock(&g_bindMu);
+        if (g_bindlessSet != VK_NULL_HANDLE && g_fallbackImgView != VK_NULL_HANDLE &&
+            !g_fallbackImgTransitioned && RDNA4R.coreDev.vk.update_descriptor_sets) {
             VkDescriptorImageInfo fbImgInfo = {
                 .imageView = g_fallbackImgView,
                 .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -499,20 +582,19 @@ static void gm_ensure_bindless_locked(void) {
                 .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                 .pImageInfo = &fbImgInfo,
             };
-            vk->update_descriptor_sets(RDNA4R.dev, 1u, &fbImgWrite, 0u, NULL);
+            RDNA4R.coreDev.vk.update_descriptor_sets(RDNA4R.dev, 1u, &fbImgWrite, 0u, NULL);
+            g_fallbackImgTransitioned = YES;
         }
-    }
-    if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
-        if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
-            g_levelRunReady = YES;
+        if (g_bindlessSet != VK_NULL_HANDLE) {
+            atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)g_bindlessSet, memory_order_release);
         }
+        pthread_mutex_unlock(&g_bindMu);
     }
-    atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)set, memory_order_release);
 }
 
 GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     VkDescriptorSetLayout l = g_bindlessLayout;
     pthread_mutex_unlock(&g_bindMu);
     return l;
@@ -521,8 +603,8 @@ GARNET_INTERNAL VkDescriptorSetLayout rdna4_v4_bindless_layout(void) {
 GARNET_INTERNAL VkDescriptorSet rdna4_v4_bindless_set(void) {
     uintptr_t fast = atomic_load_explicit(&g_bindlessSetFast, memory_order_acquire);
     if (fast) return (VkDescriptorSet)fast;
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     VkDescriptorSet s = g_bindlessSet;
     pthread_mutex_unlock(&g_bindMu);
     return s;
@@ -534,8 +616,8 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageVi
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
 
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     if (g_bindlessSet != VK_NULL_HANDLE) {
         VkDescriptorImageInfo imgSampled = {
             .imageView = sampledView,
@@ -595,8 +677,8 @@ GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageView *vi
     if (count > RDNA4X_V4_LEVEL_RUN) count = RDNA4X_V4_LEVEL_RUN;
 
     uint32_t base = 0u;
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     if (g_bindlessSet != VK_NULL_HANDLE && g_levelRunReady) {
         uint32_t runId = gm_bindless_heap_alloc(&g_levelRunHeap, completedSerial);
         if (runId > 0u && runId <= g_bindlessCaps.level_run_count) {
@@ -642,8 +724,8 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView t
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
 
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     if (g_bindlessSet != VK_NULL_HANDLE) {
         VkBufferView bvs[2] = { tv, tv };
         VkWriteDescriptorSet writes[2];
@@ -682,8 +764,8 @@ static void gm_bindless_write_sampler_target(uint32_t slot, VkSampler sampler, u
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
 
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     if (g_bindlessSet != VK_NULL_HANDLE && slot < g_bindlessCaps.samplers_per_array) {
         VkDescriptorImageInfo si = { .sampler = sampler };
         if (targetBinding >= RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN &&
@@ -728,8 +810,8 @@ GARNET_INTERNAL void rdna4_v4_bindless_write_sampler_triad(uint32_t slot, VkSamp
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->update_descriptor_sets) return;
 
+    gm_ensure_bindless_ready();
     pthread_mutex_lock(&g_bindMu);
-    gm_ensure_bindless_locked();
     if (g_bindlessSet != VK_NULL_HANDLE && slot < g_bindlessCaps.samplers_per_array) {
         VkDescriptorImageInfo si[3] = {
             { .sampler = plain },

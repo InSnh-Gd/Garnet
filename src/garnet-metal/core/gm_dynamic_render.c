@@ -611,12 +611,18 @@ bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
     VkImageUsageFlags stripped =
         req->requested_usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 
-    /* Ensure the right attachment bit is present (or requested). */
+    /* Ensure the right attachment bit is present (or requested).
+     * Color memoryless MRTs (e.g. RenderBox coverage targets) may be read via
+     * PushField::FetchedColor feedback loops when backed by real DEVICE_LOCAL VRAM;
+     * Vulkan forbids combining TRANSIENT_ATTACHMENT_BIT with SAMPLED/FEEDBACK_LOOP. */
+    const bool allow_fb_sample = req->allow_feedback_loop && !req->is_depth_stencil;
     const VkImageUsageFlags allowed_mask =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
-        (req->allow_input_attachment ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u);
+        (req->allow_input_attachment ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u) |
+        (allow_fb_sample ? (VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) : 0u);
 
     if ((stripped & ~allowed_mask) != 0u) {
         out->valid = false;
@@ -640,11 +646,16 @@ bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
         return false;
     }
 
+    const bool uses_fb_sample =
+        (stripped & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) != 0u;
     out->is_memoryless = true;
-    out->effective_usage = stripped | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    out->effective_usage = uses_fb_sample
+        ? (stripped & ~(VkImageUsageFlags)VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
+        : (stripped | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
     out->required_mem_props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-    out->preferred_mem_props =
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    out->preferred_mem_props = uses_fb_sample
+        ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+        : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
 
     if (mem_props) {
         if (req->memory_type_bits == 0u) {
@@ -652,7 +663,7 @@ bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
             out->reject_reason = "memory_type_bits is zero";
             return false;
         }
-        int lazy_idx = gm_vk_find_mem_type(
+        int lazy_idx = uses_fb_sample ? -1 : gm_vk_find_mem_type(
             mem_props, req->memory_type_bits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
             VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
