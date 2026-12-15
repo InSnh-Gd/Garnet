@@ -15,8 +15,13 @@
 namespace garnet_fan {
 
 using amdgpu::smu14_od::kNumOdFanCurvePoints;
+using amdgpu::smu14_od::OdCompositeDesired;
 using amdgpu::smu14_od::OdFanCurve;
 using amdgpu::smu14_od::OdFanLimits;
+using amdgpu::smu14_od::OdPptLimits;
+using amdgpu::smu14_od::OdValidationError;
+using amdgpu::smu14_od::OdZeroRpmConfig;
+using amdgpu::smu14_od::OverDriveTable_t;
 
 // Default monotonic temperature breakpoints (C) and firmware-resident floor PWM (%).
 constexpr uint8_t kDefaultTempPoints[kNumOdFanCurvePoints] = { 40u, 60u, 75u, 85u, 95u };
@@ -274,40 +279,112 @@ inline bool fan_seqlock_read(const FanStateSeqlock &c, GarnetFanState *out) {
     return false;
 }
 
+// Fail-closed administrator privilege check at the IOUserClient trust boundary.
+constexpr bool od_check_admin_privilege(bool hasAdminPrivilege) {
+    return hasAdminPrivilege;
+}
+
+// Persistent non-lease OD profile snapshotted across S3 suspend for safe
+// post-resume re-validation and re-application.
+struct S3RestoreProfile {
+    bool       valid            = false;
+    uint32_t   source           = GARNET_FAN_SRC_NONE;
+    bool       fanManual        = false;
+    bool       customCurve      = false;
+    uint32_t   userPct          = 0u;
+    OdFanCurve curve            {};
+    bool       zeroRpmOverride  = false;
+    bool       zeroRpmEnable    = false;
+    uint8_t    zeroRpmStopTempC = 0u;
+    uint8_t    zeroRpmHystC     = 0u;
+    bool       pptActive        = false;
+    int16_t    pptOffsetPct     = 0;
+};
+
 // Single in-kernel arbiter: last writer wins across CLI/App/SMC, persistent by default
-// with optional per-client lease that restores AUTO on clientClose.
+// with optional per-client lease that restores AUTO/stock on clientClose.
 struct FanArbiter {
-    bool        bootEnabled      = true;
-    bool        allowed          = false;
-    bool        baselineValid    = false;
-    bool        suspended        = false;
-    bool        hung             = false;
-    FanReason   reason           = FanReason::SmuOffline;
-    OdFanLimits limits           {};
-    FanMode     mode             = FanMode::Auto;
-    uint32_t    source           = GARNET_FAN_SRC_NONE;
-    uint32_t    userPct          = 0u;
-    uint32_t    appliedMinPct    = 0u;
-    bool        hasLease         = false;
-    uint64_t    leaseOwnerId     = 0ull;
-    bool        overrideThermal  = false;
-    bool        overrideStale    = false;
-    uint64_t    lastMetricsOkNs  = 0ull;
-    uint32_t    rpmEstMax        = kDefaultRpmEstMax;
+    bool              bootEnabled             = true;
+    bool              allowed                 = false;
+    bool              baselineValid           = false;
+    bool              suspended               = false;
+    bool              hung                    = false;
+    FanReason         reason                  = FanReason::SmuOffline;
+    OdFanLimits       limits                  {};
+    OdPptLimits       pptLimits               {};
+    uint32_t          smuDriverIfVersion      = 0u;
+    uint32_t          smuVersionId            = 0u;
+    OdFanCurve        baselineCurve           {};
+    uint8_t           baselineZeroRpmEnable   = 0u;
+    uint8_t           baselineZeroRpmStopTempC = 0u;
+    int16_t           baselinePptPct          = 0;
+    FanMode           mode                    = FanMode::Auto;
+    uint32_t          source                  = GARNET_FAN_SRC_NONE;
+    uint32_t          userPct                 = 0u;
+    uint32_t          appliedMinPct           = 0u;
+    bool              customCurveActive       = false;
+    OdFanCurve        activeCurve             {};
+    bool              zeroRpmOverride         = false;
+    bool              zeroRpmEnable           = false;
+    uint8_t           zeroRpmStopTempC        = 0u;
+    uint8_t           zeroRpmHysteresisC      = 0u;
+    bool              pptActive               = false;
+    int16_t           pptOffsetPct            = 0;
+    bool              hasLease                = false;
+    bool              leaseIncludesPpt        = false;
+    uint64_t          leaseOwnerId            = 0ull;
+    bool              overrideThermal         = false;
+    bool              overrideStale           = false;
+    uint64_t          lastMetricsOkNs         = 0ull;
+    uint32_t          rpmEstMax               = kDefaultRpmEstMax;
+    OdValidationError lastValidationError     = OdValidationError::Ok;
+    uint32_t          s3ReapplyCount          = 0u;
+    S3RestoreProfile  savedS3Profile          {};
 
     void reset_init(bool bootEn, bool hwOk, FanReason failReason, const OdFanLimits &lim) {
-        bootEnabled     = bootEn;
-        limits          = lim;
-        suspended       = false;
-        mode            = FanMode::Auto;
-        source          = GARNET_FAN_SRC_NONE;
-        userPct         = 0u;
-        appliedMinPct   = 0u;
-        hasLease        = false;
-        leaseOwnerId    = 0ull;
-        overrideThermal = false;
-        overrideStale   = false;
-        lastMetricsOkNs = 0ull;
+        OverDriveTable_t emptyBase {};
+        OdPptLimits emptyPpt {};
+        reset_init_od(bootEn, hwOk, failReason, lim, emptyPpt, emptyBase, 0u, 0u);
+    }
+
+    void reset_init_od(bool bootEn, bool hwOk, FanReason failReason,
+                       const OdFanLimits &lim,
+                       const OdPptLimits &pptLim,
+                       const OverDriveTable_t &baseline,
+                       uint32_t driverIfVer,
+                       uint32_t smuVerId) {
+        bootEnabled              = bootEn;
+        limits                   = lim;
+        pptLimits                = pptLim;
+        smuDriverIfVersion       = driverIfVer;
+        smuVersionId             = smuVerId;
+        for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+            baselineCurve.tempC[i]  = baseline.FanLinearTempPoints[i];
+            baselineCurve.pwmPct[i] = baseline.FanLinearPwmPoints[i];
+        }
+        baselineZeroRpmEnable    = baseline.FanZeroRpmEnable;
+        baselineZeroRpmStopTempC = baseline.FanZeroRpmStopTemp;
+        baselinePptPct           = baseline.Ppt;
+        suspended                = false;
+        mode                     = FanMode::Auto;
+        source                   = GARNET_FAN_SRC_NONE;
+        userPct                  = 0u;
+        appliedMinPct            = 0u;
+        customCurveActive        = false;
+        activeCurve              = baselineCurve;
+        zeroRpmOverride          = false;
+        zeroRpmEnable            = (baseline.FanZeroRpmEnable != 0u);
+        zeroRpmStopTempC         = baseline.FanZeroRpmStopTemp;
+        zeroRpmHysteresisC       = 0u;
+        pptActive                = false;
+        pptOffsetPct             = baseline.Ppt;
+        hasLease                 = false;
+        leaseIncludesPpt         = false;
+        leaseOwnerId             = 0ull;
+        overrideThermal          = false;
+        overrideStale            = false;
+        lastMetricsOkNs          = 0ull;
+        lastValidationError      = OdValidationError::Ok;
 
         if (!bootEn) {
             allowed       = false;
@@ -328,6 +405,16 @@ struct FanArbiter {
         }
     }
 
+    bool fan_writes_allowed() const {
+        return bootEnabled && allowed && baselineValid && !suspended && !hung &&
+               limits.fanCurveSupported;
+    }
+
+    bool ppt_writes_allowed() const {
+        return bootEnabled && allowed && baselineValid && !suspended && !hung &&
+               pptLimits.pptSupported;
+    }
+
     void note_observed_rpm(uint32_t rpm, uint32_t pwmPct) {
         if (rpm > rpmEstMax && rpm <= 10000u) {
             rpmEstMax = rpm;
@@ -345,51 +432,114 @@ struct FanArbiter {
                allowed && baselineValid && !suspended && !hung;
     }
 
+    OdCompositeDesired build_composite_desired(bool includePptReset = false) const {
+        OdCompositeDesired d {};
+        const bool inOverride = (mode == FanMode::Override);
+        d.fanManualCurve = (mode == FanMode::Manual) && limits.fanCurveSupported;
+        d.curve          = activeCurve;
+        if (inOverride) {
+            d.zeroRpmOverride = false;
+            d.zeroRpmEnable   = (baselineZeroRpmEnable != 0u);
+            d.zeroRpmStopTemp = baselineZeroRpmStopTempC;
+        } else if (zeroRpmOverride) {
+            d.zeroRpmOverride = true;
+            d.zeroRpmEnable   = zeroRpmEnable;
+            d.zeroRpmStopTemp = zeroRpmStopTempC;
+        } else {
+            d.zeroRpmOverride = false;
+            d.zeroRpmEnable   = (baselineZeroRpmEnable != 0u);
+            d.zeroRpmStopTemp = baselineZeroRpmStopTempC;
+        }
+
+        // During thermal override, temporarily clamp positive PPT boosts back to stock 0%
+        // while preserving under-power caps (pptOffsetPct <= 0).
+        if (pptActive && pptLimits.pptSupported) {
+            if (inOverride && overrideThermal && pptOffsetPct > 0) {
+                d.pptActive      = true;
+                d.includePptMask = true;
+                d.pptOffsetPct   = 0;
+            } else {
+                d.pptActive      = true;
+                d.includePptMask = true;
+                d.pptOffsetPct   = pptOffsetPct;
+            }
+        } else if (includePptReset && pptLimits.pptSupported) {
+            d.pptActive      = false;
+            d.includePptMask = true;
+            d.pptOffsetPct   = baselinePptPct;
+        }
+        return d;
+    }
+
     bool request_set(uint32_t reqMode, uint32_t reqPct, uint32_t reqSource,
                      bool lease, uint64_t ownerId, uint64_t nowNs, bool canWriteSmu,
                      FanAction *outAction, OdFanCurve *outCurve) {
         if (outAction) *outAction = FanAction::None;
         if (reqMode != GARNET_FAN_MODE_AUTO && reqMode != GARNET_FAN_MODE_MANUAL) return false;
         if (reqPct > 100u) return false;
-        if (!bootEnabled || !allowed || !baselineValid || suspended || hung || !canWriteSmu) {
+        if (!fan_writes_allowed() || !canWriteSmu) {
             return false;
         }
 
         if (reqMode == GARNET_FAN_MODE_AUTO) {
-            mode            = FanMode::Auto;
-            source          = reqSource;
-            userPct         = 0u;
-            appliedMinPct   = 0u;
-            hasLease        = false;
-            leaseOwnerId    = 0ull;
-            overrideThermal = false;
-            overrideStale   = false;
-            reason          = FanReason::Ok;
+            mode               = FanMode::Auto;
+            source             = reqSource;
+            userPct            = 0u;
+            appliedMinPct      = 0u;
+            customCurveActive  = false;
+            activeCurve        = baselineCurve;
+            zeroRpmOverride    = false;
+            zeroRpmEnable      = (baselineZeroRpmEnable != 0u);
+            zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+            zeroRpmHysteresisC = 0u;
+            hasLease           = false;
+            leaseIncludesPpt   = false;
+            leaseOwnerId       = 0ull;
+            overrideThermal    = false;
+            overrideStale      = false;
+            reason             = FanReason::Ok;
+            lastValidationError = OdValidationError::Ok;
             if (outAction) *outAction = FanAction::WriteRestoreAuto;
             return true;
         }
 
         // 0% maps to firmware AUTO + FanZeroRpmEnable=1 without software temp gating.
         if (reqPct == 0u) {
-            mode            = FanMode::Auto;
-            source          = reqSource;
-            userPct         = 0u;
-            appliedMinPct   = 0u;
-            hasLease        = false;
-            leaseOwnerId    = 0ull;
-            overrideThermal = false;
-            overrideStale   = false;
-            reason          = FanReason::Ok;
+            mode               = FanMode::Auto;
+            source             = reqSource;
+            userPct            = 0u;
+            appliedMinPct      = 0u;
+            customCurveActive  = false;
+            activeCurve        = baselineCurve;
+            zeroRpmOverride    = limits.zeroFanSupported;
+            zeroRpmEnable      = limits.zeroFanSupported;
+            zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+            zeroRpmHysteresisC = 0u;
+            hasLease           = false;
+            leaseIncludesPpt   = false;
+            leaseOwnerId       = 0ull;
+            overrideThermal    = false;
+            overrideStale      = false;
+            reason             = FanReason::Ok;
+            lastValidationError = OdValidationError::Ok;
             if (outAction) *outAction = FanAction::WriteZeroRpmAuto;
             return true;
         }
 
         const uint32_t clamped = fan_clamp_pct(limits, reqPct);
         const OdFanCurve curve = fan_synth_curve(limits, clamped);
-        source       = reqSource;
-        userPct      = clamped;
-        hasLease     = lease;
-        leaseOwnerId = lease ? ownerId : 0ull;
+        source             = reqSource;
+        userPct            = clamped;
+        customCurveActive  = false;
+        activeCurve        = curve;
+        zeroRpmOverride    = limits.zeroFanSupported;
+        zeroRpmEnable      = false;
+        zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+        zeroRpmHysteresisC = 0u;
+        hasLease           = lease;
+        leaseIncludesPpt   = false;
+        leaseOwnerId       = lease ? ownerId : 0ull;
+        lastValidationError = OdValidationError::Ok;
 
         // If already in thermal override, store the new target for hysteresis release
         // without issuing a manual curve write while temperatures are still critical.
@@ -410,20 +560,421 @@ struct FanArbiter {
         return true;
     }
 
-    void on_client_close(uint64_t ownerId, bool canWriteSmu, FanAction *outAction) {
+    // Transactional OverDrive mutation (5-point fan curve, Zero-RPM hysteresis, PPT limit,
+    // or full reset-to-stock). Validates privilege, wire framing, and live SKU bounds before
+    // mutating any state.
+    bool request_od_set(const RDNA4OdRequest &req, uint32_t reqSource,
+                        bool hasAdminPrivilege, uint64_t ownerId,
+                        uint64_t nowNs, bool canWriteSmu,
+                        bool *outNeedsWrite,
+                        OdCompositeDesired *outDesired,
+                        OdValidationError *outErr) {
+        if (outNeedsWrite) *outNeedsWrite = false;
+        if (outErr) *outErr = OdValidationError::Ok;
+
+        if (!od_check_admin_privilege(hasAdminPrivilege)) {
+            lastValidationError = OdValidationError::AdminRequired;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+        if (req.version != RDNA4_OD_ABI_VERSION && req.version != RDNA4_UC_ABI_VERSION) {
+            lastValidationError = OdValidationError::Unsupported;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+        if ((req.flags & ~RDNA4_OD_FLAG_VALID_MASK) != 0u) {
+            lastValidationError = OdValidationError::Unsupported;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+        if (req.reserved0 != 0u || req.reserved1 != 0u ||
+            req.reserved2[0] != 0u || req.reserved2[1] != 0u ||
+            req.zero_rpm_enable > 1u) {
+            lastValidationError = OdValidationError::Unsupported;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+        for (uint32_t i = kNumOdFanCurvePoints; i < 8u; ++i) {
+            if (req.curve_temp_c[i] != 0u || req.curve_pwm_pct[i] != 0u) {
+                lastValidationError = OdValidationError::BadPointCount;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+        }
+        if (!bootEnabled || !allowed || !baselineValid || suspended || hung || !canWriteSmu) {
+            lastValidationError = OdValidationError::Unsupported;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+
+        const bool lease = (req.flags & RDNA4_OD_FLAG_LEASE) != 0u;
+
+        if (req.op == RDNA4_OD_OP_RESET_STOCK) {
+            if (req.point_count != 0u) {
+                lastValidationError = OdValidationError::BadPointCount;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            const bool resetPpt = pptLimits.pptSupported;
+            mode                = FanMode::Auto;
+            source              = reqSource;
+            userPct             = 0u;
+            appliedMinPct       = 0u;
+            customCurveActive   = false;
+            activeCurve         = baselineCurve;
+            zeroRpmOverride     = false;
+            zeroRpmEnable       = (baselineZeroRpmEnable != 0u);
+            zeroRpmStopTempC    = baselineZeroRpmStopTempC;
+            zeroRpmHysteresisC  = 0u;
+            pptActive           = false;
+            pptOffsetPct        = baselinePptPct;
+            hasLease            = false;
+            leaseIncludesPpt    = false;
+            leaseOwnerId        = 0ull;
+            overrideThermal     = false;
+            overrideStale       = false;
+            savedS3Profile      = S3RestoreProfile {};
+            reason              = FanReason::Ok;
+            lastValidationError = OdValidationError::Ok;
+            if (outDesired) *outDesired = build_composite_desired(/*includePptReset=*/resetPpt);
+            if (outNeedsWrite) *outNeedsWrite = true;
+            return true;
+        }
+
+        bool applyCurve    = false;
+        bool applyFanAuto  = false;
+        bool applyZeroRpm  = false;
+        bool applyPpt      = false;
+        bool applyPptReset = false;
+
+        switch (req.op) {
+        case RDNA4_OD_OP_SET_FAN_CURVE:
+            applyCurve   = true;
+            applyZeroRpm = (req.flags & RDNA4_OD_FLAG_HAS_ZERO_RPM) != 0u;
+            break;
+        case RDNA4_OD_OP_SET_ZERO_RPM:
+            if (req.point_count != 0u) {
+                lastValidationError = OdValidationError::BadPointCount;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            applyZeroRpm = true;
+            break;
+        case RDNA4_OD_OP_SET_PPT:
+            if (req.point_count != 0u) {
+                lastValidationError = OdValidationError::BadPointCount;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            applyPptReset = (req.flags & RDNA4_OD_FLAG_PPT_RESET_STOCK) != 0u;
+            applyPpt      = !applyPptReset;
+            break;
+        case RDNA4_OD_OP_SET_ALL:
+            applyCurve    = (req.flags & RDNA4_OD_FLAG_HAS_FAN_CURVE) != 0u;
+            applyFanAuto  = (req.flags & RDNA4_OD_FLAG_FAN_AUTO) != 0u;
+            applyZeroRpm  = (req.flags & RDNA4_OD_FLAG_HAS_ZERO_RPM) != 0u;
+            applyPpt      = (req.flags & RDNA4_OD_FLAG_HAS_PPT) != 0u;
+            applyPptReset = (req.flags & RDNA4_OD_FLAG_PPT_RESET_STOCK) != 0u;
+            if ((applyCurve && applyFanAuto) || (applyPpt && applyPptReset) ||
+                (!applyCurve && !applyFanAuto && !applyZeroRpm && !applyPpt && !applyPptReset)) {
+                lastValidationError = OdValidationError::Unsupported;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            if (!applyCurve && req.point_count != 0u) {
+                lastValidationError = OdValidationError::BadPointCount;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            break;
+        default:
+            lastValidationError = OdValidationError::Unsupported;
+            if (outErr) *outErr = lastValidationError;
+            return false;
+        }
+
+        // ---- Validate all sub-parts before mutating state ----
+        OdFanCurve nextCurve = activeCurve;
+        bool nextHasCustomCurve = (mode == FanMode::Manual || mode == FanMode::Override);
+        if (applyCurve) {
+            if (!limits.fanCurveSupported) {
+                lastValidationError = OdValidationError::Unsupported;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            OdFanCurve candidate {};
+            for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+                candidate.tempC[i]  = req.curve_temp_c[i];
+                candidate.pwmPct[i] = req.curve_pwm_pct[i];
+            }
+            const OdValidationError ce =
+                amdgpu::smu14_od::od_validate_fan_curve(limits, candidate, req.point_count);
+            if (ce != OdValidationError::Ok) {
+                lastValidationError = ce;
+                if (outErr) *outErr = ce;
+                return false;
+            }
+            nextCurve = candidate;
+            nextHasCustomCurve = true;
+        } else if (applyFanAuto) {
+            if (!limits.fanCurveSupported) {
+                lastValidationError = OdValidationError::Unsupported;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            nextCurve = baselineCurve;
+            nextHasCustomCurve = false;
+        }
+
+        bool nextZeroOverride = zeroRpmOverride;
+        bool nextZeroEnable   = zeroRpmEnable;
+        uint8_t nextZeroStop  = zeroRpmStopTempC;
+        uint8_t nextZeroHyst  = zeroRpmHysteresisC;
+        if (applyZeroRpm) {
+            OdZeroRpmConfig zcfg {};
+            zcfg.enable      = (req.zero_rpm_enable != 0u);
+            zcfg.stopTempC   = req.zero_rpm_stop_temp_c;
+            zcfg.hysteresisC = req.zero_rpm_hysteresis_c;
+            uint8_t resolvedStop = baselineZeroRpmStopTempC;
+            const OdValidationError ze = amdgpu::smu14_od::od_validate_zero_rpm(
+                limits, baselineZeroRpmStopTempC, zcfg, nextHasCustomCurve, nextCurve, &resolvedStop);
+            if (ze != OdValidationError::Ok) {
+                lastValidationError = ze;
+                if (outErr) *outErr = ze;
+                return false;
+            }
+            nextZeroOverride = true;
+            nextZeroEnable   = zcfg.enable;
+            nextZeroStop     = resolvedStop;
+            nextZeroHyst     = zcfg.hysteresisC;
+        } else if (applyCurve && zeroRpmOverride && zeroRpmEnable) {
+            // Re-validate active Zero-RPM stop temp + hysteresis against the new 5-point curve.
+            OdZeroRpmConfig zcfg {};
+            zcfg.enable      = true;
+            zcfg.stopTempC   = zeroRpmStopTempC;
+            zcfg.hysteresisC = zeroRpmHysteresisC;
+            uint8_t resolvedStop = zeroRpmStopTempC;
+            const OdValidationError ze = amdgpu::smu14_od::od_validate_zero_rpm(
+                limits, baselineZeroRpmStopTempC, zcfg, true, nextCurve, &resolvedStop);
+            if (ze != OdValidationError::Ok) {
+                lastValidationError = ze;
+                if (outErr) *outErr = ze;
+                return false;
+            }
+            nextZeroStop = resolvedStop;
+        } else if (applyFanAuto) {
+            nextZeroOverride = false;
+            nextZeroEnable   = (baselineZeroRpmEnable != 0u);
+            nextZeroStop     = baselineZeroRpmStopTempC;
+            nextZeroHyst     = 0u;
+        }
+
+        if (applyPpt || applyPptReset) {
+            if (!pptLimits.pptSupported) {
+                lastValidationError = OdValidationError::PptUnsupported;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+            if (applyPpt && !amdgpu::smu14_od::od_ppt_in_range(pptLimits, req.ppt_offset_pct)) {
+                lastValidationError = OdValidationError::PptOutOfRange;
+                if (outErr) *outErr = lastValidationError;
+                return false;
+            }
+        }
+
+        // ---- Commit validated state transactionally ----
+        source              = reqSource;
+        lastValidationError = OdValidationError::Ok;
+
+        if (applyCurve) {
+            customCurveActive = true;
+            activeCurve       = nextCurve;
+            userPct           = nextCurve.pwmPct[0];
+            if (lease) {
+                hasLease     = true;
+                leaseOwnerId = ownerId;
+            } else {
+                hasLease         = false;
+                leaseIncludesPpt = false;
+                leaseOwnerId     = 0ull;
+            }
+            if (!(mode == FanMode::Override && overrideThermal)) {
+                mode            = FanMode::Manual;
+                appliedMinPct   = nextCurve.pwmPct[0];
+                overrideThermal = false;
+                overrideStale   = false;
+                lastMetricsOkNs = nowNs;
+                reason          = FanReason::Ok;
+            } else {
+                appliedMinPct = 0u;
+            }
+        } else if (applyFanAuto) {
+            mode              = FanMode::Auto;
+            userPct           = 0u;
+            appliedMinPct     = 0u;
+            customCurveActive = false;
+            activeCurve       = baselineCurve;
+            overrideThermal   = false;
+            overrideStale     = false;
+            if (!applyPpt || !lease) {
+                hasLease         = false;
+                leaseIncludesPpt = false;
+                leaseOwnerId     = 0ull;
+            }
+            reason = FanReason::Ok;
+        }
+
+        zeroRpmOverride    = nextZeroOverride;
+        zeroRpmEnable      = nextZeroEnable;
+        zeroRpmStopTempC   = nextZeroStop;
+        zeroRpmHysteresisC = nextZeroHyst;
+
+        if (applyPpt) {
+            pptActive    = true;
+            pptOffsetPct = req.ppt_offset_pct;
+            if (lease) {
+                hasLease         = true;
+                leaseIncludesPpt = true;
+                leaseOwnerId     = ownerId;
+            }
+        } else if (applyPptReset) {
+            pptActive        = false;
+            pptOffsetPct     = baselinePptPct;
+            leaseIncludesPpt = false;
+        }
+
+        // If already in thermal override and only fan curve/zero-RPM changed without PPT change,
+        // wait for hysteresis release before writing manual curve to SMU.
+        const bool deferForOverride = (mode == FanMode::Override && overrideThermal) &&
+                                      !applyPpt && !applyPptReset && !applyFanAuto;
+        if (deferForOverride) {
+            if (outNeedsWrite) *outNeedsWrite = false;
+            return true;
+        }
+
+        if (outDesired) *outDesired = build_composite_desired(/*includePptReset=*/applyPptReset);
+        if (outNeedsWrite) *outNeedsWrite = true;
+        return true;
+    }
+
+    // Re-validates and restores a persistent (non-lease) S3 profile after post-wake fan_init().
+    // Returns true and outputs an atomic composite write payload if re-apply should run.
+    bool plan_s3_reapply(uint64_t nowNs, bool canWriteSmu, OdCompositeDesired *outDesired) {
+        if (!savedS3Profile.valid) return false;
+        const S3RestoreProfile prof = savedS3Profile;
+        savedS3Profile = S3RestoreProfile {};
+
+        if (!bootEnabled || !allowed || !baselineValid || suspended || hung || !canWriteSmu) {
+            return false;
+        }
+
+        bool anyApplied = false;
+        bool nextManual = false;
+        bool nextCustom = false;
+        uint32_t nextUserPct = 0u;
+        OdFanCurve nextCurve = baselineCurve;
+
+        if (prof.fanManual && limits.fanCurveSupported) {
+            if (prof.customCurve) {
+                if (amdgpu::smu14_od::od_validate_fan_curve(limits, prof.curve, kNumOdFanCurvePoints) ==
+                    OdValidationError::Ok) {
+                    nextManual  = true;
+                    nextCustom  = true;
+                    nextCurve   = prof.curve;
+                    nextUserPct = prof.curve.pwmPct[0];
+                    anyApplied  = true;
+                }
+            } else if (prof.userPct > 0u && prof.userPct <= 100u) {
+                const uint32_t clamped = fan_clamp_pct(limits, prof.userPct);
+                nextManual  = true;
+                nextCustom  = false;
+                nextCurve   = fan_synth_curve(limits, clamped);
+                nextUserPct = clamped;
+                anyApplied  = true;
+            }
+        }
+
+        bool nextZeroOverride = false;
+        bool nextZeroEnable   = (baselineZeroRpmEnable != 0u);
+        uint8_t nextZeroStop  = baselineZeroRpmStopTempC;
+        uint8_t nextZeroHyst  = 0u;
+        if (prof.zeroRpmOverride && limits.zeroFanSupported) {
+            OdZeroRpmConfig zcfg {};
+            zcfg.enable      = prof.zeroRpmEnable;
+            zcfg.stopTempC   = prof.zeroRpmStopTempC;
+            zcfg.hysteresisC = prof.zeroRpmHystC;
+            uint8_t resolvedStop = baselineZeroRpmStopTempC;
+            if (amdgpu::smu14_od::od_validate_zero_rpm(
+                    limits, baselineZeroRpmStopTempC, zcfg, nextManual, nextCurve, &resolvedStop) ==
+                OdValidationError::Ok) {
+                nextZeroOverride = true;
+                nextZeroEnable   = zcfg.enable;
+                nextZeroStop     = resolvedStop;
+                nextZeroHyst     = zcfg.hysteresisC;
+                anyApplied       = true;
+            }
+        }
+
+        bool nextPptActive = false;
+        int16_t nextPptPct = baselinePptPct;
+        if (prof.pptActive && amdgpu::smu14_od::od_ppt_in_range(pptLimits, prof.pptOffsetPct)) {
+            nextPptActive = true;
+            nextPptPct    = prof.pptOffsetPct;
+            anyApplied    = true;
+        }
+
+        if (!anyApplied) return false;
+
+        source             = prof.source;
+        mode               = nextManual ? FanMode::Manual : FanMode::Auto;
+        customCurveActive  = nextCustom;
+        activeCurve        = nextCurve;
+        userPct            = nextUserPct;
+        appliedMinPct      = nextManual ? nextCurve.pwmPct[0] : 0u;
+        zeroRpmOverride    = nextZeroOverride;
+        zeroRpmEnable      = nextZeroEnable;
+        zeroRpmStopTempC   = nextZeroStop;
+        zeroRpmHysteresisC = nextZeroHyst;
+        pptActive          = nextPptActive;
+        pptOffsetPct       = nextPptPct;
+        overrideThermal    = false;
+        overrideStale      = false;
+        lastMetricsOkNs    = nowNs;
+        reason             = FanReason::Ok;
+        ++s3ReapplyCount;
+        if (outDesired) *outDesired = build_composite_desired(/*includePptReset=*/false);
+        return true;
+    }
+
+    void on_client_close(uint64_t ownerId, bool canWriteSmu, FanAction *outAction,
+                         bool *outResetPpt = nullptr) {
         if (outAction) *outAction = FanAction::None;
+        if (outResetPpt) *outResetPpt = false;
         if (!hasLease || ownerId == 0ull || leaseOwnerId != ownerId) {
             return;
         }
-        hasLease        = false;
-        leaseOwnerId    = 0ull;
-        mode            = FanMode::Auto;
-        userPct         = 0u;
-        appliedMinPct   = 0u;
+        const bool hadPptLease = leaseIncludesPpt;
+        hasLease           = false;
+        leaseIncludesPpt   = false;
+        leaseOwnerId       = 0ull;
+        mode               = FanMode::Auto;
+        userPct            = 0u;
+        appliedMinPct      = 0u;
+        customCurveActive  = false;
+        activeCurve        = baselineCurve;
+        zeroRpmOverride    = false;
+        zeroRpmEnable      = (baselineZeroRpmEnable != 0u);
+        zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+        zeroRpmHysteresisC = 0u;
+        if (hadPptLease) {
+            pptActive    = false;
+            pptOffsetPct = baselinePptPct;
+        }
         overrideThermal = false;
         overrideStale   = false;
         if (allowed && baselineValid && !suspended && !hung && canWriteSmu) {
             reason = FanReason::Ok;
+            if (outResetPpt) *outResetPpt = hadPptLease && pptLimits.pptSupported;
             if (outAction) *outAction = FanAction::WriteRestoreAuto;
         }
     }
@@ -463,8 +1014,14 @@ struct FanArbiter {
         overrideThermal = thermalNow;
         overrideStale   = staleNow;
         if (!overrideThermal && !overrideStale) {
-            const uint32_t clamped = fan_clamp_pct(limits, userPct);
-            const OdFanCurve curve = fan_synth_curve(limits, clamped);
+            OdFanCurve curve {};
+            if (customCurveActive) {
+                curve = activeCurve;
+            } else {
+                const uint32_t clamped = fan_clamp_pct(limits, userPct);
+                curve = fan_synth_curve(limits, clamped);
+                activeCurve = curve;
+            }
             mode          = FanMode::Manual;
             appliedMinPct = curve.pwmPct[0];
             reason        = FanReason::Ok;
@@ -477,47 +1034,100 @@ struct FanArbiter {
 
     void on_write_result(bool ok, bool readbackOk) {
         if (ok && readbackOk) return;
-        allowed         = false;
-        mode            = FanMode::Auto;
-        userPct         = 0u;
-        appliedMinPct   = 0u;
-        hasLease        = false;
-        leaseOwnerId    = 0ull;
-        overrideThermal = false;
-        overrideStale   = false;
-        reason          = FanReason::PmfwReject;
+        allowed            = false;
+        mode               = FanMode::Auto;
+        userPct            = 0u;
+        appliedMinPct      = 0u;
+        customCurveActive  = false;
+        activeCurve        = baselineCurve;
+        zeroRpmOverride    = false;
+        zeroRpmEnable      = (baselineZeroRpmEnable != 0u);
+        zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+        zeroRpmHysteresisC = 0u;
+        pptActive          = false;
+        pptOffsetPct       = baselinePptPct;
+        hasLease           = false;
+        leaseIncludesPpt   = false;
+        leaseOwnerId       = 0ull;
+        overrideThermal    = false;
+        overrideStale      = false;
+        savedS3Profile     = S3RestoreProfile {};
+        reason             = FanReason::PmfwReject;
     }
 
     // Power transitions and hangs perform software reset only (zero SMU writes).
+    // On S3Suspend, persistent non-lease custom OD settings are snapshotted for
+    // safe re-validation and re-application after S3 resume.
     void on_power_event(PowerEvent ev) {
         switch (ev) {
         case PowerEvent::S3Suspend:
+            if (!hasLease && !hung &&
+                (mode == FanMode::Manual || mode == FanMode::Override ||
+                 customCurveActive || zeroRpmOverride || pptActive)) {
+                savedS3Profile.valid            = true;
+                savedS3Profile.source           = source;
+                savedS3Profile.fanManual        = (mode == FanMode::Manual || mode == FanMode::Override);
+                savedS3Profile.customCurve      = customCurveActive;
+                savedS3Profile.userPct          = userPct;
+                savedS3Profile.curve            = activeCurve;
+                savedS3Profile.zeroRpmOverride  = zeroRpmOverride;
+                savedS3Profile.zeroRpmEnable    = zeroRpmEnable;
+                savedS3Profile.zeroRpmStopTempC = zeroRpmStopTempC;
+                savedS3Profile.zeroRpmHystC     = zeroRpmHysteresisC;
+                savedS3Profile.pptActive        = pptActive;
+                savedS3Profile.pptOffsetPct     = pptOffsetPct;
+            } else {
+                savedS3Profile = S3RestoreProfile {};
+            }
+            [[fallthrough]];
         case PowerEvent::S5Shutdown:
         case PowerEvent::Mode1Reset:
         case PowerEvent::BacoEnter:
-            suspended       = true;
-            baselineValid   = false;
-            mode            = FanMode::Auto;
-            userPct         = 0u;
-            appliedMinPct   = 0u;
-            hasLease        = false;
-            leaseOwnerId    = 0ull;
-            overrideThermal = false;
-            overrideStale   = false;
+            if (ev != PowerEvent::S3Suspend) {
+                savedS3Profile = S3RestoreProfile {};
+            }
+            suspended          = true;
+            baselineValid      = false;
+            mode               = FanMode::Auto;
+            userPct            = 0u;
+            appliedMinPct      = 0u;
+            customCurveActive  = false;
+            activeCurve        = baselineCurve;
+            zeroRpmOverride    = false;
+            zeroRpmEnable      = (baselineZeroRpmEnable != 0u);
+            zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+            zeroRpmHysteresisC = 0u;
+            pptActive          = false;
+            pptOffsetPct       = baselinePptPct;
+            hasLease           = false;
+            leaseIncludesPpt   = false;
+            leaseOwnerId       = 0ull;
+            overrideThermal    = false;
+            overrideStale      = false;
             if (bootEnabled && !hung) reason = FanReason::Suspended;
             break;
         case PowerEvent::Hung:
-            hung            = true;
-            allowed         = false;
-            baselineValid   = false;
-            mode            = FanMode::Auto;
-            userPct         = 0u;
-            appliedMinPct   = 0u;
-            hasLease        = false;
-            leaseOwnerId    = 0ull;
-            overrideThermal = false;
-            overrideStale   = false;
-            reason          = FanReason::Hung;
+            hung               = true;
+            allowed            = false;
+            baselineValid      = false;
+            mode               = FanMode::Auto;
+            userPct            = 0u;
+            appliedMinPct      = 0u;
+            customCurveActive  = false;
+            activeCurve        = baselineCurve;
+            zeroRpmOverride    = false;
+            zeroRpmEnable      = (baselineZeroRpmEnable != 0u);
+            zeroRpmStopTempC   = baselineZeroRpmStopTempC;
+            zeroRpmHysteresisC = 0u;
+            pptActive          = false;
+            pptOffsetPct       = baselinePptPct;
+            hasLease           = false;
+            leaseIncludesPpt   = false;
+            leaseOwnerId       = 0ull;
+            overrideThermal    = false;
+            overrideStale      = false;
+            savedS3Profile     = S3RestoreProfile {};
+            reason             = FanReason::Hung;
             break;
         case PowerEvent::ResumeReady:
             suspended = false;
@@ -535,7 +1145,7 @@ struct FanArbiter {
         s.limit_max_pct = limits.pwmMax;
         s.rpm_est_max   = rpmEstMax;
         s.override      = (mode == FanMode::Override) ? 1u : 0u;
-        s.allowed       = (allowed && baselineValid && !suspended && !hung) ? 1u : 0u;
+        s.allowed       = fan_writes_allowed() ? 1u : 0u;
         s.suspended     = suspended ? 1u : 0u;
         s.reason        = static_cast<uint32_t>(reason);
         s.reserved0     = 0u;
@@ -552,10 +1162,55 @@ struct FanArbiter {
         s.limit_min_pct   = limits.pwmMin;
         s.limit_max_pct   = limits.pwmMax;
         s.override        = (mode == FanMode::Override) ? 1u : 0u;
-        s.allowed         = (allowed && baselineValid && !suspended && !hung) ? 1u : 0u;
+        s.allowed         = fan_writes_allowed() ? 1u : 0u;
         s.fan_rpm         = liveRpm;
         s.fan_pwm_pct     = livePwmPct;
         s.reason          = static_cast<uint32_t>(reason);
+        return s;
+    }
+
+    RDNA4OdState to_od_state(uint32_t liveRpm, uint32_t livePwmPct,
+                             uint32_t socketPowerW, uint32_t boardPowerW) const {
+        RDNA4OdState s {};
+        s.version          = RDNA4_OD_ABI_VERSION;
+        if (limits.fanCurveSupported) s.caps_mask |= RDNA4_OD_CAP_FAN_CURVE;
+        if (limits.zeroFanSupported)  s.caps_mask |= RDNA4_OD_CAP_ZERO_RPM;
+        if (pptLimits.pptSupported)   s.caps_mask |= RDNA4_OD_CAP_PPT;
+        s.fan_mode         = static_cast<uint32_t>(mode);
+        s.fan_custom_curve = customCurveActive ? 1u : 0u;
+        s.source           = source;
+        s.allowed          = fan_writes_allowed() ? 1u : 0u;
+        s.override_active  = (mode == FanMode::Override) ? 1u : 0u;
+        s.reason           = static_cast<uint32_t>(reason);
+        s.validation_error = static_cast<uint32_t>(lastValidationError);
+        s.fan_rpm          = liveRpm;
+        s.fan_pwm_pct      = livePwmPct;
+        s.socket_power_w   = socketPowerW;
+        s.board_power_w    = boardPowerW;
+        s.s3_reapply_count = s3ReapplyCount;
+        const OdFanCurve &shown = (mode == FanMode::Manual || mode == FanMode::Override)
+            ? activeCurve
+            : baselineCurve;
+        for (uint32_t i = 0u; i < kNumOdFanCurvePoints; ++i) {
+            s.curve_temp_c[i]  = shown.tempC[i];
+            s.curve_pwm_pct[i] = shown.pwmPct[i];
+        }
+        s.limit_pwm_min                 = limits.pwmMin;
+        s.limit_pwm_max                 = limits.pwmMax;
+        s.limit_temp_min_c              = limits.tempMin;
+        s.limit_temp_max_c              = limits.tempMax;
+        s.zero_rpm_enable               = zeroRpmEnable ? 1u : 0u;
+        s.zero_rpm_stop_temp_c          = zeroRpmStopTempC;
+        s.zero_rpm_hysteresis_c         = zeroRpmHysteresisC;
+        s.baseline_zero_rpm_stop_temp_c = baselineZeroRpmStopTempC;
+        s.ppt_offset_pct                = pptOffsetPct;
+        s.ppt_min_pct                   = pptLimits.pptMinPct;
+        s.ppt_max_pct                   = pptLimits.pptMaxPct;
+        s.ppt_baseline_pct              = baselinePptPct;
+        s.ppt_active                    = pptActive ? 1u : 0u;
+        s.ppt_allowed                   = ppt_writes_allowed() ? 1u : 0u;
+        s.smu_driver_if_version         = smuDriverIfVersion;
+        s.smu_version_id                = smuVersionId;
         return s;
     }
 };

@@ -33,9 +33,12 @@ void fan_restore_auto();
 // Drains and frees watchdog/async thread calls and clears controller state.
 void fan_teardown();
 
-// UserClient selectors 22/23 and lease teardown on clientClose.
+// UserClient selectors 22..25 and lease teardown on clientClose.
 IOReturn fan_get_state(RDNA4FanState *out);
 IOReturn fan_set_request(const RDNA4FanRequest &req, uint32_t source, uint64_t ownerId);
+IOReturn od_get_state(RDNA4OdState *out);
+IOReturn od_set_request(const RDNA4OdRequest &req, uint32_t source,
+                        bool hasAdminPrivilege, uint64_t ownerId);
 void     fan_on_client_close(uint64_t ownerId);
 
 // Strictly non-blocking SMC vtable entry points (seqlock read + async enqueue).

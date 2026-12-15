@@ -20,12 +20,28 @@ static_assert(sizeof(GarnetFanState) == 48u, "GarnetFanState must be 48 B");
 static_assert(sizeof(GarnetSmcOpsV1) == 48u, "GarnetSmcOpsV1 must be 48 B on LP64");
 static_assert(sizeof(GarnetSmcOpsV2) == 56u, "GarnetSmcOpsV2 must be 56 B on LP64");
 static_assert(sizeof(GarnetTelemetryV3) == 80u, "GarnetTelemetryV3 must stay 80 B");
-static_assert(RDNA4_UC_ABI_VERSION == 7u, "UserClient ABI version must be 7");
+static_assert(RDNA4_UC_ABI_VERSION == 8u, "UserClient ABI version must be 8");
 static_assert(kGarnetUcFanGet == 22u && kRDNA4SelFanGet == 22u, "FanGet selector must be 22");
 static_assert(kGarnetUcFanSet == 23u && kRDNA4SelFanSet == 23u, "FanSet selector must be 23");
-static_assert(kGarnetUcSelectorCount == 24u && kRDNA4SelCount == 24u, "Selector count must be 24");
+static_assert(kGarnetUcOdGet == 24u && kRDNA4SelOdGet == 24u, "OdGet selector must be 24");
+static_assert(kGarnetUcOdSet == 25u && kRDNA4SelOdSet == 25u, "OdSet selector must be 25");
+static_assert(kGarnetUcSelectorCount == 26u && kRDNA4SelCount == 26u, "Selector count must be 26");
 static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState must be 64 B");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest must be 16 B");
+static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest must be 48 B");
+static_assert(sizeof(RDNA4OdState) == 128u, "RDNA4OdState must be 128 B");
+static_assert(offsetof(RDNA4OdRequest, curve_temp_c) == 16u, "RDNA4OdRequest.curve_temp_c offset");
+static_assert(offsetof(RDNA4OdRequest, curve_pwm_pct) == 24u, "RDNA4OdRequest.curve_pwm_pct offset");
+static_assert(offsetof(RDNA4OdRequest, zero_rpm_enable) == 32u, "RDNA4OdRequest.zero_rpm_enable offset");
+static_assert(offsetof(RDNA4OdRequest, ppt_offset_pct) == 36u, "RDNA4OdRequest.ppt_offset_pct offset");
+static_assert(offsetof(RDNA4OdState, curve_temp_c) == 56u, "RDNA4OdState.curve_temp_c offset");
+static_assert(offsetof(RDNA4OdState, curve_pwm_pct) == 64u, "RDNA4OdState.curve_pwm_pct offset");
+static_assert(offsetof(RDNA4OdState, limit_pwm_min) == 72u, "RDNA4OdState.limit_pwm_min offset");
+static_assert(offsetof(RDNA4OdState, zero_rpm_enable) == 76u, "RDNA4OdState.zero_rpm_enable offset");
+static_assert(offsetof(RDNA4OdState, ppt_offset_pct) == 80u, "RDNA4OdState.ppt_offset_pct offset");
+static_assert(offsetof(RDNA4OdState, ppt_active) == 88u, "RDNA4OdState.ppt_active offset");
+static_assert(offsetof(RDNA4OdState, smu_driver_if_version) == 96u, "RDNA4OdState.smu_driver_if_version offset");
+static_assert(offsetof(RDNA4OdState, smu_version_id) == 100u, "RDNA4OdState.smu_version_id offset");
 
 namespace {
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetUserClient.cpp: Root-only diagnostic user client (selectors 0..21,
+// GarnetUserClient.cpp: Root-only diagnostic user client (selectors 0..25,
 // per-client VRAM allocation table, legacy refusal when native VM is armed,
 // and strictly read-only 'FBSC'/'FBVR' diagnostic memory mappings).
 
@@ -533,6 +533,9 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     }
 
     case kRDNA4SelFanSet: {
+        if (!fTask || IOUserClient::clientHasPrivilege(fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+            return kIOReturnNotPrivileged;
+        }
         if (!args->structureInput || args->structureInputSize < sizeof(RDNA4FanRequest)) {
             return kIOReturnBadArgument;
         }
@@ -547,6 +550,45 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
             args->structureOutputSize >= sizeof(RDNA4FanState)) {
             RDNA4FanState st {};
             if (amdgpu::fan_get_state(&st) == kIOReturnSuccess) {
+                memcpy(args->structureOutput, &st, sizeof(st));
+                args->structureOutputSize = sizeof(st);
+            }
+        }
+        return kr;
+    }
+
+    case kRDNA4SelOdGet: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4OdState)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdState st {};
+        const IOReturn kr = amdgpu::od_get_state(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelOdSet: {
+        const bool isAdmin = (fTask != nullptr &&
+                              IOUserClient::clientHasPrivilege(fTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+        if (!isAdmin) {
+            return kIOReturnNotPrivileged;
+        }
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4OdRequest)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4OdRequest req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        const uint32_t src = ((req.flags & RDNA4_OD_FLAG_SOURCE_APP) != 0u)
+            ? GARNET_FAN_SRC_APP
+            : GARNET_FAN_SRC_CLI;
+        const IOReturn kr = amdgpu::od_set_request(
+            req, src, isAdmin, reinterpret_cast<uint64_t>(this));
+        if (kr == kIOReturnSuccess && args->structureOutput &&
+            args->structureOutputSize >= sizeof(RDNA4OdState)) {
+            RDNA4OdState st {};
+            if (amdgpu::od_get_state(&st) == kIOReturnSuccess) {
                 memcpy(args->structureOutput, &st, sizeof(st));
                 args->structureOutputSize = sizeof(st);
             }

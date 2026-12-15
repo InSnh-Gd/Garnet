@@ -57,18 +57,50 @@ volatile uint32_t gFanAsyncInFlight    { 0u };
 volatile uint64_t gFanPendingSmcReq    { 0ull };
 
 struct PublishedFanSnapshot {
-    bool     valid       = false;
-    uint32_t mode        = 0u;
-    uint32_t source      = 0u;
-    uint32_t pct         = 0u;
-    bool     overrideOn  = false;
-    bool     allowed     = false;
-    uint32_t limitMinPct = 0u;
-    uint32_t limitMaxPct = 0u;
-    uint32_t reason      = 0u;
+    bool       valid                  = false;
+    uint32_t   mode                   = 0u;
+    uint32_t   source                 = 0u;
+    uint32_t   pct                    = 0u;
+    uint32_t   appliedMinPct          = 0u;
+    bool       overrideOn             = false;
+    bool       allowed                = false;
+    bool       pptAllowed             = false;
+    bool       customCurve            = false;
+    uint32_t   limitMinPct            = 0u;
+    uint32_t   limitMaxPct            = 0u;
+    uint32_t   tempMinC               = 0u;
+    uint32_t   tempMaxC               = 0u;
+    uint32_t   rpmEstMax              = 0u;
+    bool       zeroRpmSupported       = false;
+    bool       zeroRpmEnable          = false;
+    uint8_t    zeroRpmStopTempC       = 0u;
+    uint8_t    zeroRpmHysteresisC     = 0u;
+    uint8_t    baselineZeroStopTempC  = 0u;
+    bool       pptSupported           = false;
+    bool       pptActive              = false;
+    int16_t    pptOffsetPct           = 0;
+    int16_t    pptMinPct              = 0;
+    int16_t    pptMaxPct              = 0;
+    int16_t    pptBaselinePct         = 0;
+    uint32_t   s3ReapplyCount         = 0u;
+    uint32_t   reason                 = 0u;
+    OdFanCurve shownCurve             {};
 };
 
 PublishedFanSnapshot gLastPublished {};
+
+uint32_t smu_ver_to_od_id(SmuVersion v) {
+    switch (v) {
+    case SmuVersion::V14_0_2: return kOdSmuVersion14_0_2;
+    case SmuVersion::V14_0_3: return kOdSmuVersion14_0_3;
+    default:                  return kOdSmuVersionUnknown;
+    }
+}
+
+void format_u8_csv5(const uint8_t vals[kNumOdFanCurvePoints], char *buf, size_t cap) {
+    (void)snprintf(buf, cap, "%u,%u,%u,%u,%u",
+                   vals[0], vals[1], vals[2], vals[3], vals[4]);
+}
 
 uint64_t fan_now_ns() {
     uint64_t t = 0ull, ns = 0ull;
@@ -106,61 +138,120 @@ void publish_registry_locked(bool force = false) {
     IOService *owner = __atomic_load_n(&gFanOwner, __ATOMIC_ACQUIRE);
     if (!owner) return;
 
-    PublishedFanSnapshot cur {};
-    cur.valid       = true;
-    cur.mode        = static_cast<uint32_t>(gArbiter.mode);
-    cur.source      = gArbiter.source;
-    cur.pct         = gArbiter.userPct;
-    cur.overrideOn  = (gArbiter.mode == FanMode::Override);
-    cur.allowed     = (gArbiter.allowed && gArbiter.baselineValid && !gArbiter.suspended && !gArbiter.hung);
-    cur.limitMinPct = gArbiter.limits.pwmMin;
-    cur.limitMaxPct = gArbiter.limits.pwmMax;
-    cur.reason      = static_cast<uint32_t>(gArbiter.reason);
+    PublishedFanSnapshot cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.valid                 = true;
+    cur.mode                  = static_cast<uint32_t>(gArbiter.mode);
+    cur.source                = gArbiter.source;
+    cur.pct                   = gArbiter.userPct;
+    cur.appliedMinPct         = gArbiter.appliedMinPct;
+    cur.overrideOn            = (gArbiter.mode == FanMode::Override);
+    cur.allowed               = gArbiter.fan_writes_allowed();
+    cur.pptAllowed            = gArbiter.ppt_writes_allowed();
+    cur.customCurve           = gArbiter.customCurveActive;
+    cur.limitMinPct           = gArbiter.limits.pwmMin;
+    cur.limitMaxPct           = gArbiter.limits.pwmMax;
+    cur.tempMinC              = gArbiter.limits.tempMin;
+    cur.tempMaxC              = gArbiter.limits.tempMax;
+    cur.rpmEstMax             = gArbiter.rpmEstMax;
+    cur.zeroRpmSupported      = gArbiter.limits.zeroFanSupported;
+    cur.zeroRpmEnable         = gArbiter.zeroRpmEnable;
+    cur.zeroRpmStopTempC      = gArbiter.zeroRpmStopTempC;
+    cur.zeroRpmHysteresisC    = gArbiter.zeroRpmHysteresisC;
+    cur.baselineZeroStopTempC = gArbiter.baselineZeroRpmStopTempC;
+    cur.pptSupported          = gArbiter.pptLimits.pptSupported;
+    cur.pptActive             = gArbiter.pptActive;
+    cur.pptOffsetPct          = gArbiter.pptOffsetPct;
+    cur.pptMinPct             = gArbiter.pptLimits.pptMinPct;
+    cur.pptMaxPct             = gArbiter.pptLimits.pptMaxPct;
+    cur.pptBaselinePct        = gArbiter.baselinePptPct;
+    cur.s3ReapplyCount        = gArbiter.s3ReapplyCount;
+    cur.reason                = static_cast<uint32_t>(gArbiter.reason);
+    cur.shownCurve            = (gArbiter.mode == FanMode::Manual || gArbiter.mode == FanMode::Override)
+        ? gArbiter.activeCurve
+        : gArbiter.baselineCurve;
 
     if (!force && gLastPublished.valid &&
-        gLastPublished.mode        == cur.mode &&
-        gLastPublished.source      == cur.source &&
-        gLastPublished.pct         == cur.pct &&
-        gLastPublished.overrideOn  == cur.overrideOn &&
-        gLastPublished.allowed     == cur.allowed &&
-        gLastPublished.limitMinPct == cur.limitMinPct &&
-        gLastPublished.limitMaxPct == cur.limitMaxPct &&
-        gLastPublished.reason      == cur.reason) {
+        memcmp(&gLastPublished, &cur, sizeof(cur)) == 0) {
         return;
     }
 
-    OSDictionary *dict = OSDictionary::withCapacity(8u);
-    if (!dict) return;
+    auto setU32 = [](OSDictionary *d, const char *k, uint32_t v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 32u)) {
+            d->setObject(k, n);
+            n->release();
+        }
+    };
+    auto setS32 = [](OSDictionary *d, const char *k, int32_t v) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(static_cast<int64_t>(v)), 32u)) {
+            d->setObject(k, n);
+            n->release();
+        }
+    };
+    auto setStr = [](OSDictionary *d, const char *k, const char *v) {
+        if (OSString *s = OSString::withCString(v)) {
+            d->setObject(k, s);
+            s->release();
+        }
+    };
 
-    if (OSString *s = OSString::withCString(fan_mode_name(gArbiter.mode))) {
-        dict->setObject("mode", s);
-        s->release();
-    }
-    if (OSString *s = OSString::withCString(fan_source_name(cur.source))) {
-        dict->setObject("source", s);
-        s->release();
-    }
-    if (OSNumber *n = OSNumber::withNumber(cur.pct, 32u)) {
-        dict->setObject("pct", n);
-        n->release();
-    }
-    dict->setObject("override", cur.overrideOn ? kOSBooleanTrue : kOSBooleanFalse);
-    dict->setObject("allowed", cur.allowed ? kOSBooleanTrue : kOSBooleanFalse);
-    if (OSNumber *n = OSNumber::withNumber(cur.limitMinPct, 32u)) {
-        dict->setObject("limitMinPct", n);
-        n->release();
-    }
-    if (OSNumber *n = OSNumber::withNumber(cur.limitMaxPct, 32u)) {
-        dict->setObject("limitMaxPct", n);
-        n->release();
-    }
-    if (OSString *s = OSString::withCString(fan_reason_name(gArbiter.reason))) {
-        dict->setObject("reason", s);
-        s->release();
+    if (OSDictionary *dict = OSDictionary::withCapacity(16u)) {
+        setStr(dict, "mode", fan_mode_name(gArbiter.mode));
+        setStr(dict, "source", fan_source_name(cur.source));
+        setU32(dict, "pct", cur.pct);
+        setU32(dict, "appliedMinPct", cur.appliedMinPct);
+        dict->setObject("override", cur.overrideOn ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("allowed", cur.allowed ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("customCurve", cur.customCurve ? kOSBooleanTrue : kOSBooleanFalse);
+        setU32(dict, "limitMinPct", cur.limitMinPct);
+        setU32(dict, "limitMaxPct", cur.limitMaxPct);
+        setU32(dict, "tempMinC", cur.tempMinC);
+        setU32(dict, "tempMaxC", cur.tempMaxC);
+        setU32(dict, "rpmEstMax", cur.rpmEstMax);
+        dict->setObject("zeroRpmEnable", cur.zeroRpmEnable ? kOSBooleanTrue : kOSBooleanFalse);
+        setU32(dict, "zeroRpmStopTempC", cur.zeroRpmStopTempC);
+        setU32(dict, "zeroRpmHysteresisC", cur.zeroRpmHysteresisC);
+        setStr(dict, "reason", fan_reason_name(gArbiter.reason));
+
+        owner->setProperty("Garnet,Fan", dict);
+        dict->release();
     }
 
-    owner->setProperty("Garnet,Fan", dict);
-    dict->release();
+    if (OSDictionary *odDict = OSDictionary::withCapacity(24u)) {
+        char tempCsv[32] = {};
+        char pwmCsv[32]  = {};
+        format_u8_csv5(cur.shownCurve.tempC, tempCsv, sizeof(tempCsv));
+        format_u8_csv5(cur.shownCurve.pwmPct, pwmCsv, sizeof(pwmCsv));
+
+        odDict->setObject("allowed", cur.allowed ? kOSBooleanTrue : kOSBooleanFalse);
+        odDict->setObject("pptAllowed", cur.pptAllowed ? kOSBooleanTrue : kOSBooleanFalse);
+        odDict->setObject("fanCurveSupported", gArbiter.limits.fanCurveSupported ? kOSBooleanTrue : kOSBooleanFalse);
+        odDict->setObject("zeroRpmSupported", cur.zeroRpmSupported ? kOSBooleanTrue : kOSBooleanFalse);
+        odDict->setObject("pptSupported", cur.pptSupported ? kOSBooleanTrue : kOSBooleanFalse);
+        setStr(odDict, "fanMode", fan_mode_name(gArbiter.mode));
+        odDict->setObject("customCurve", cur.customCurve ? kOSBooleanTrue : kOSBooleanFalse);
+        setStr(odDict, "curveTempC", tempCsv);
+        setStr(odDict, "curvePwmPct", pwmCsv);
+        setU32(odDict, "pwmMinPct", cur.limitMinPct);
+        setU32(odDict, "pwmMaxPct", cur.limitMaxPct);
+        setU32(odDict, "tempMinC", cur.tempMinC);
+        setU32(odDict, "tempMaxC", cur.tempMaxC);
+        odDict->setObject("zeroRpmEnable", cur.zeroRpmEnable ? kOSBooleanTrue : kOSBooleanFalse);
+        setU32(odDict, "zeroRpmStopTempC", cur.zeroRpmStopTempC);
+        setU32(odDict, "zeroRpmHysteresisC", cur.zeroRpmHysteresisC);
+        setU32(odDict, "baselineZeroRpmStopTempC", cur.baselineZeroStopTempC);
+        odDict->setObject("pptActive", cur.pptActive ? kOSBooleanTrue : kOSBooleanFalse);
+        setS32(odDict, "pptOffsetPct", cur.pptOffsetPct);
+        setS32(odDict, "pptMinPct", cur.pptMinPct);
+        setS32(odDict, "pptMaxPct", cur.pptMaxPct);
+        setS32(odDict, "pptBaselinePct", cur.pptBaselinePct);
+        setU32(odDict, "s3ReapplyCount", cur.s3ReapplyCount);
+        setStr(odDict, "reason", fan_reason_name(gArbiter.reason));
+
+        owner->setProperty("Garnet,OverDrive", odDict);
+        odDict->release();
+    }
+
     gLastPublished = cur;
 }
 
@@ -292,11 +383,13 @@ bool write_driver_table_bytes_locked(const DeviceContext &dev, uint64_t mc,
 }
 
 // Single-attempt OVERDRIVE upload + readback verification inside caller's SmuSeq.
-bool upload_and_verify_od_smu_locked(const DeviceContext &dev,
-                                     uint64_t mc,
-                                     const OverDriveTable_t &target,
-                                     bool expectManual,
-                                     uint32_t *outReadArg) {
+bool upload_and_verify_od_composite_smu_locked(const DeviceContext &dev,
+                                               uint64_t mc,
+                                               const OverDriveTable_t &target,
+                                               bool checkFanCurve,
+                                               bool checkZeroRpm,
+                                               bool checkPpt,
+                                               uint32_t *outReadArg) {
     if (outReadArg) *outReadArg = 0u;
     if (!write_driver_table_bytes_locked(dev, mc, 0u, &target, sizeof(target))) {
         return false;
@@ -324,23 +417,23 @@ bool upload_and_verify_od_smu_locked(const DeviceContext &dev,
         return false;
     }
 
-    const bool match = expectManual
-        ? od_verify_readback_manual(target, actual)
-        : od_verify_readback_auto(actual);
+    const bool match = od_verify_readback_composite(
+        target, actual, checkFanCurve, checkZeroRpm, checkPpt);
     if (!match) {
-        FAN_LOG("od readback mismatch (expectManual=%u actualMode=%u mask=0x%x pwm=%u,%u,%u,%u,%u)",
-                expectManual ? 1u : 0u, actual.FanMode, actual.FeatureCtrlMask,
+        FAN_LOG("od readback mismatch (wantMode=%u actualMode=%u mask=0x%x pwm=%u,%u,%u,%u,%u zero=%u/%u ppt=%d/%d)",
+                target.FanMode, actual.FanMode, actual.FeatureCtrlMask,
                 actual.FanLinearPwmPoints[0], actual.FanLinearPwmPoints[1],
                 actual.FanLinearPwmPoints[2], actual.FanLinearPwmPoints[3],
-                actual.FanLinearPwmPoints[4]);
+                actual.FanLinearPwmPoints[4],
+                actual.FanZeroRpmEnable, actual.FanZeroRpmStopTemp,
+                (int)target.Ppt, (int)actual.Ppt);
     }
     return match;
 }
 
-// Executes OVERDRIVE RMW + readback atomically under one SmuSeq hold (no ScopedGfxOffGuard).
-IOReturn execute_fan_action_locked(FanAction action, const OdFanCurve &curve, bool *outReadbackOk) {
+// Executes composite OVERDRIVE RMW + readback atomically under one SmuSeq hold.
+IOReturn execute_od_composite_locked(const OdCompositeDesired &desired, bool *outReadbackOk) {
     if (outReadbackOk) *outReadbackOk = true;
-    if (action == FanAction::None) return kIOReturnSuccess;
 
     DeviceContext *dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
     SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
@@ -366,35 +459,63 @@ IOReturn execute_fan_action_locked(FanAction action, const OdFanCurve &curve, bo
         return kIOReturnIOError;
     }
 
-    // 3. Encode target strictly from baseline with explicit FAN_CURVE/ZERO_FAN mask.
+    // 3. Encode target strictly from baseline with explicit managed feature mask.
     OverDriveTable_t target {};
-    const bool zeroSup = gArbiter.limits.zeroFanSupported;
-    bool expectManual = false;
-    if (action == FanAction::WriteManualCurve) {
-        od_encode_fan_manual(gBaselineOd, curve, zeroSup, &target);
-        expectManual = true;
-    } else if (action == FanAction::WriteZeroRpmAuto) {
-        od_encode_fan_zero_rpm_auto(gBaselineOd, zeroSup, &target);
-        expectManual = false;
-    } else {
-        od_encode_fan_restore_auto(gBaselineOd, zeroSup, &target);
-        expectManual = false;
+    if (!od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, desired, &target)) {
+        if (outReadbackOk) *outReadbackOk = false;
+        return kIOReturnUnsupported;
     }
 
-    // 4-6. Upload + readback verify; restore AUTO on manual mismatch.
+    const bool checkFanCurve = (target.FeatureCtrlMask & kOdFeatureFanCurveMask) != 0u;
+    const bool checkZeroRpm  = (target.FeatureCtrlMask & kOdFeatureZeroFanMask) != 0u;
+    const bool checkPpt      = (target.FeatureCtrlMask & kOdFeaturePptMask) != 0u;
+
+    // 4-6. Upload + readback verify; restore stock baseline on failure.
     uint32_t readArg = 0u;
-    const bool ok = upload_and_verify_od_smu_locked(*dev, mc, target, expectManual, &readArg);
+    const bool ok = upload_and_verify_od_composite_smu_locked(
+        *dev, mc, target, checkFanCurve, checkZeroRpm, checkPpt, &readArg);
     if (!ok) {
-        if (expectManual) {
+        if (desired.fanManualCurve || desired.zeroRpmOverride || desired.pptActive) {
+            OdCompositeDesired stock {};
+            stock.includePptMask = gArbiter.pptLimits.pptSupported && checkPpt;
             OverDriveTable_t fallback {};
-            od_encode_fan_restore_auto(gBaselineOd, zeroSup, &fallback);
-            (void)upload_and_verify_od_smu_locked(*dev, mc, fallback, false, nullptr);
+            if (od_encode_composite(gBaselineOd, gArbiter.limits, gArbiter.pptLimits, stock, &fallback)) {
+                (void)upload_and_verify_od_composite_smu_locked(
+                    *dev, mc, fallback,
+                    (fallback.FeatureCtrlMask & kOdFeatureFanCurveMask) != 0u,
+                    (fallback.FeatureCtrlMask & kOdFeatureZeroFanMask) != 0u,
+                    (fallback.FeatureCtrlMask & kOdFeaturePptMask) != 0u,
+                    nullptr);
+            }
         }
         if (outReadbackOk) *outReadbackOk = false;
         return kIOReturnIOError;
     }
 
     return kIOReturnSuccess;
+}
+
+IOReturn execute_fan_action_locked(FanAction action, const OdFanCurve &,
+                                   bool *outReadbackOk, bool includePptReset = false) {
+    if (outReadbackOk) *outReadbackOk = true;
+    if (action == FanAction::None) return kIOReturnSuccess;
+    const OdCompositeDesired desired = gArbiter.build_composite_desired(includePptReset);
+    return execute_od_composite_locked(desired, outReadbackOk);
+}
+
+IOReturn validation_error_to_ioreturn(OdValidationError err) {
+    switch (err) {
+    case OdValidationError::Ok:
+        return kIOReturnSuccess;
+    case OdValidationError::AdminRequired:
+        return kIOReturnNotPrivileged;
+    case OdValidationError::Unsupported:
+    case OdValidationError::ZeroRpmUnsupported:
+    case OdValidationError::PptUnsupported:
+        return kIOReturnUnsupported;
+    default:
+        return kIOReturnBadArgument;
+    }
 }
 
 void fan_watchdog_cb(thread_call_param_t, thread_call_param_t) {
@@ -505,6 +626,10 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
     }
 
     OdFanLimits limits {};
+    OdPptLimits pptLimits {};
+    OverDriveTable_t base {};
+    uint32_t ifVer = 0u;
+    const uint32_t smuVerId = smu_ver_to_od_id(smu_version_from_device(dev));
     bool hwOk = false;
     FanReason failReason = FanReason::SmuOffline;
 
@@ -519,15 +644,15 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
         if (!seq.held) {
             failReason = FanReason::SmuOffline;
         } else {
-            uint32_t ifVer = dev.smuDriverIfVersion;
+            ifVer = dev.smuDriverIfVersion;
             if (ifVer == 0u) {
                 (void)smu_get_driver_if_version(dev, &ifVer);
             }
             uint32_t maxOff = 0u;
-            const uint32_t minOff = od_limits_offset_in_pptable(ifVer, &maxOff);
+            const uint32_t minOff = od_limits_offset_in_pptable_for_smu(ifVer, smuVerId, &maxOff);
             if (minOff == 0u) {
                 failReason = FanReason::UnverifiedIfVersion;
-                FAN_LOG("init: fail-closed unverified driver_if_version=0x%x", ifVer);
+                FAN_LOG("init: fail-closed unverified driver_if_version=0x%x smuVer=%u", ifVer, smuVerId);
             } else {
                 uint64_t mc = 0ull;
                 const kern_return_t ppKr = transfer_table_smu2dram_locked(dev, SMUTable::COMBO_PPTABLE, &mc);
@@ -548,29 +673,35 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
                                !read_driver_table_bytes_locked(dev, mc, maxOff, &maxLim, sizeof(maxLim))) {
                         failReason = FanReason::PptableReadFailed;
                         FAN_LOG("init: failed reading OverDriveLimitsBasicMin/Max");
-                    } else if (!od_parse_fan_limits(minLim, maxLim, &limits)) {
-                        failReason = FanReason::OdUnsupported;
-                        FAN_LOG("init: OD fan curve unsupported maskMin=0x%x maskMax=0x%x pwm=%u..%u temp=%u..%u",
-                                minLim.FeatureCtrlMask, maxLim.FeatureCtrlMask,
-                                limits.pwmMin, limits.pwmMax, limits.tempMin, limits.tempMax);
                     } else {
-                        uint64_t odMc = 0ull;
-                        const kern_return_t odKr = transfer_table_smu2dram_locked(dev, SMUTable::OVERDRIVE, &odMc);
-                        OverDriveTable_t base {};
-                        if (odKr != kIOReturnSuccess ||
-                            !read_driver_table_bytes_locked(dev, odMc, 0u, &base, sizeof(base))) {
-                            failReason = FanReason::OdReadFailed;
-                            FAN_LOG("init: OVERDRIVE baseline read failed kr=0x%x", (unsigned)odKr);
-                        } else {
-                            gBaselineOd = base;
-                            hwOk = true;
-                            FAN_LOG("init: OK if=0x%x skuOff=%u skuSz=%u mask=0x%x pwm=%u..%u%% temp=%u..%uC "
-                                    "zeroFan=%u baseMode=%u baseMask=0x%x zeroEn=%u stopT=%u",
-                                    ifVer, skuOff, skuSize, limits.featureMaskMax,
+                        const bool fanOk = od_parse_fan_limits(minLim, maxLim, &limits);
+                        const bool pptOk = od_parse_ppt_limits(minLim, maxLim, &pptLimits);
+                        if (!fanOk && !pptOk) {
+                            failReason = FanReason::OdUnsupported;
+                            FAN_LOG("init: OD fan+ppt unsupported maskMin=0x%x maskMax=0x%x pwm=%u..%u temp=%u..%u ppt=%d..%d",
+                                    minLim.FeatureCtrlMask, maxLim.FeatureCtrlMask,
                                     limits.pwmMin, limits.pwmMax, limits.tempMin, limits.tempMax,
-                                    limits.zeroFanSupported ? 1u : 0u,
-                                    base.FanMode, base.FeatureCtrlMask,
-                                    base.FanZeroRpmEnable, base.FanZeroRpmStopTemp);
+                                    (int)pptLimits.pptMinPct, (int)pptLimits.pptMaxPct);
+                        } else {
+                            uint64_t odMc = 0ull;
+                            const kern_return_t odKr = transfer_table_smu2dram_locked(dev, SMUTable::OVERDRIVE, &odMc);
+                            if (odKr != kIOReturnSuccess ||
+                                !read_driver_table_bytes_locked(dev, odMc, 0u, &base, sizeof(base))) {
+                                failReason = FanReason::OdReadFailed;
+                                FAN_LOG("init: OVERDRIVE baseline read failed kr=0x%x", (unsigned)odKr);
+                            } else {
+                                gBaselineOd = base;
+                                hwOk = true;
+                                FAN_LOG("init: OK smu=%u if=0x%x skuOff=%u skuSz=%u mask=0x%x pwm=%u..%u%% temp=%u..%uC "
+                                        "zeroFan=%u ppt=%u(%d..%d%%) baseMode=%u baseMask=0x%x zeroEn=%u stopT=%u basePpt=%d",
+                                        smuVerId, ifVer, skuOff, skuSize, maxLim.FeatureCtrlMask,
+                                        limits.pwmMin, limits.pwmMax, limits.tempMin, limits.tempMax,
+                                        limits.zeroFanSupported ? 1u : 0u,
+                                        pptLimits.pptSupported ? 1u : 0u,
+                                        (int)pptLimits.pptMinPct, (int)pptLimits.pptMaxPct,
+                                        base.FanMode, base.FeatureCtrlMask,
+                                        base.FanZeroRpmEnable, base.FanZeroRpmStopTemp, (int)base.Ppt);
+                            }
                         }
                     }
                 }
@@ -578,7 +709,26 @@ void fan_init(IOService *owner, DeviceContext &dev, SMUContext &smu) {
         }
     }
 
-    gArbiter.reset_init(bootEnabled, hwOk, failReason, limits);
+    gArbiter.reset_init_od(bootEnabled, hwOk, failReason, limits, pptLimits, base, ifVer, smuVerId);
+
+    // Safe S3-resume re-apply for persistent non-lease custom OD profiles.
+    if (hwOk && bootEnabled) {
+        OdCompositeDesired reapply {};
+        const bool canWrite = can_write_smu_now(&dev, &smu);
+        if (gArbiter.plan_s3_reapply(fan_now_ns(), canWrite, &reapply)) {
+            bool rbOk = true;
+            const IOReturn kr = execute_od_composite_locked(reapply, &rbOk);
+            gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
+            FAN_LOG("s3-resume: reapply kr=0x%x readback=%u customCurve=%u zeroEn=%u stopT=%u pptActive=%u ppt=%d%%",
+                    (unsigned)kr, rbOk ? 1u : 0u,
+                    gArbiter.customCurveActive ? 1u : 0u,
+                    gArbiter.zeroRpmEnable ? 1u : 0u,
+                    gArbiter.zeroRpmStopTempC,
+                    gArbiter.pptActive ? 1u : 0u,
+                    (int)gArbiter.pptOffsetPct);
+        }
+    }
+
     arm_or_cancel_watchdog_locked();
     sync_seqlock_locked();
     publish_registry_locked(/*force=*/true);
@@ -604,19 +754,32 @@ void fan_restore_auto() {
     if (!lk) return;
 
     IOLockLock(lk);
-    if (gArbiter.mode != FanMode::Auto && gArbiter.baselineValid) {
-        OdFanCurve unused {};
+    const bool needRestore = (gArbiter.mode != FanMode::Auto || gArbiter.zeroRpmOverride || gArbiter.pptActive);
+    const bool hadPpt = gArbiter.pptActive && gArbiter.pptLimits.pptSupported;
+    if (needRestore && gArbiter.baselineValid) {
+        OdCompositeDesired stock {};
+        stock.includePptMask = hadPpt;
         bool rbOk = true;
-        const IOReturn kr = execute_fan_action_locked(FanAction::WriteRestoreAuto, unused, &rbOk);
-        FAN_LOG("stop: restore AUTO kr=0x%x readback=%u", (unsigned)kr, rbOk ? 1u : 0u);
+        const IOReturn kr = execute_od_composite_locked(stock, &rbOk);
+        FAN_LOG("stop: restore stock AUTO/PPT kr=0x%x readback=%u", (unsigned)kr, rbOk ? 1u : 0u);
     }
-    gArbiter.mode            = FanMode::Auto;
-    gArbiter.userPct         = 0u;
-    gArbiter.appliedMinPct   = 0u;
-    gArbiter.hasLease        = false;
-    gArbiter.leaseOwnerId    = 0ull;
-    gArbiter.overrideThermal = false;
-    gArbiter.overrideStale   = false;
+    gArbiter.mode               = FanMode::Auto;
+    gArbiter.userPct            = 0u;
+    gArbiter.appliedMinPct      = 0u;
+    gArbiter.customCurveActive  = false;
+    gArbiter.activeCurve        = gArbiter.baselineCurve;
+    gArbiter.zeroRpmOverride    = false;
+    gArbiter.zeroRpmEnable      = (gArbiter.baselineZeroRpmEnable != 0u);
+    gArbiter.zeroRpmStopTempC   = gArbiter.baselineZeroRpmStopTempC;
+    gArbiter.zeroRpmHysteresisC = 0u;
+    gArbiter.pptActive          = false;
+    gArbiter.pptOffsetPct       = gArbiter.baselinePptPct;
+    gArbiter.hasLease           = false;
+    gArbiter.leaseIncludesPpt   = false;
+    gArbiter.leaseOwnerId       = 0ull;
+    gArbiter.overrideThermal    = false;
+    gArbiter.overrideStale      = false;
+    gArbiter.savedS3Profile     = S3RestoreProfile {};
     arm_or_cancel_watchdog_locked();
     sync_seqlock_locked();
     publish_registry_locked();
@@ -653,7 +816,7 @@ void fan_teardown() {
         __atomic_store_n(&gFanOwner, static_cast<IOService *>(nullptr), __ATOMIC_RELEASE);
         __atomic_store_n(&gFanDev, static_cast<DeviceContext *>(nullptr), __ATOMIC_RELEASE);
         __atomic_store_n(&gFanSmu, static_cast<SMUContext *>(nullptr), __ATOMIC_RELEASE);
-        gLastPublished = PublishedFanSnapshot {};
+        memset(&gLastPublished, 0, sizeof(gLastPublished));
         GarnetFanState empty {};
         fan_seqlock_write(gFanSeqlock, empty);
         IOLockUnlock(lk);
@@ -687,7 +850,9 @@ IOReturn fan_get_state(RDNA4FanState *out) {
 }
 
 IOReturn fan_set_request(const RDNA4FanRequest &req, uint32_t source, uint64_t ownerId) {
-    if (req.version != RDNA4_FAN_ABI_VERSION && req.version != RDNA4_UC_ABI_VERSION) {
+    if (req.version != RDNA4_FAN_ABI_VERSION &&
+        req.version != 7u &&
+        req.version != RDNA4_UC_ABI_VERSION) {
         return kIOReturnBadArgument;
     }
     if (req.mode != RDNA4_FAN_MODE_AUTO && req.mode != RDNA4_FAN_MODE_MANUAL) {
@@ -737,6 +902,87 @@ IOReturn fan_set_request(const RDNA4FanRequest &req, uint32_t source, uint64_t o
     return kr;
 }
 
+IOReturn od_get_state(RDNA4OdState *out) {
+    if (!out) return kIOReturnBadArgument;
+    *out = RDNA4OdState {};
+
+    GarnetTelemetryV2 v2 {};
+    GarnetTelemetryV3 v3 {};
+    (void)telemetry_v2_read(&v2);
+    (void)telemetry_v3_read(&v3);
+    const uint32_t liveRpm = (v2.valid_mask & GARNET_TELEM2_FAN_RPM) ? v2.fan_rpm : 0u;
+    const uint32_t livePwm = (v2.valid_mask & GARNET_TELEM2_FAN_PCT) ? v2.fan_pct : 0u;
+    const uint32_t boardW  = (v2.valid_mask & GARNET_TELEM2_TOTAL_POWER) ? v2.total_power_w : 0u;
+    const uint32_t socketW = (v3.valid_mask & GARNET_TELEM3_SOCKET_POWER) ? v3.socket_power_w : 0u;
+
+    IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        out->version = RDNA4_OD_ABI_VERSION;
+        out->reason  = static_cast<uint32_t>(FanReason::SmuOffline);
+        return kIOReturnSuccess;
+    }
+
+    IOLockLock(lk);
+    if ((v2.valid_mask & GARNET_TELEM2_FAN_RPM) != 0u) {
+        gArbiter.note_observed_rpm(liveRpm, livePwm);
+        sync_seqlock_locked();
+    }
+    *out = gArbiter.to_od_state(liveRpm, livePwm, socketW, boardW);
+    IOLockUnlock(lk);
+    return kIOReturnSuccess;
+}
+
+IOReturn od_set_request(const RDNA4OdRequest &req, uint32_t source,
+                        bool hasAdminPrivilege, uint64_t ownerId) {
+    if (!od_check_admin_privilege(hasAdminPrivilege)) {
+        return kIOReturnNotPrivileged;
+    }
+
+    IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
+    if (!lk || __atomic_load_n(&gFanStopping, __ATOMIC_SEQ_CST) != 0u) {
+        return kIOReturnNotReady;
+    }
+
+    const uint64_t nowNs = fan_now_ns();
+
+    IOLockLock(lk);
+    DeviceContext *dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
+    SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
+    const bool canWrite = can_write_smu_now(dev, smu);
+
+    bool needsWrite = false;
+    OdCompositeDesired desired {};
+    OdValidationError valErr = OdValidationError::Ok;
+    const bool accepted = gArbiter.request_od_set(
+        req, source, hasAdminPrivilege, ownerId, nowNs, canWrite,
+        &needsWrite, &desired, &valErr);
+    if (!accepted) {
+        IOReturn rc = validation_error_to_ioreturn(valErr);
+        if (valErr == OdValidationError::Unsupported) {
+            if (!gArbiter.bootEnabled || !gArbiter.allowed) {
+                rc = kIOReturnNotPermitted;
+            } else if (!canWrite || gArbiter.suspended || !gArbiter.baselineValid) {
+                rc = kIOReturnNotReady;
+            }
+        }
+        IOLockUnlock(lk);
+        return rc;
+    }
+
+    IOReturn kr = kIOReturnSuccess;
+    if (needsWrite) {
+        bool rbOk = true;
+        kr = execute_od_composite_locked(desired, &rbOk);
+        gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
+    }
+
+    arm_or_cancel_watchdog_locked();
+    sync_seqlock_locked();
+    publish_registry_locked();
+    IOLockUnlock(lk);
+    return kr;
+}
+
 void fan_on_client_close(uint64_t ownerId) {
     if (ownerId == 0ull) return;
     IOLock *lk = __atomic_load_n(&gFanLock, __ATOMIC_ACQUIRE);
@@ -746,11 +992,12 @@ void fan_on_client_close(uint64_t ownerId) {
     DeviceContext *dev = __atomic_load_n(&gFanDev, __ATOMIC_ACQUIRE);
     SMUContext    *smu = __atomic_load_n(&gFanSmu, __ATOMIC_ACQUIRE);
     FanAction action = FanAction::None;
-    gArbiter.on_client_close(ownerId, can_write_smu_now(dev, smu), &action);
+    bool resetPpt = false;
+    gArbiter.on_client_close(ownerId, can_write_smu_now(dev, smu), &action, &resetPpt);
     if (action != FanAction::None) {
         OdFanCurve unused {};
         bool rbOk = true;
-        const IOReturn kr = execute_fan_action_locked(action, unused, &rbOk);
+        const IOReturn kr = execute_fan_action_locked(action, unused, &rbOk, resetPpt);
         gArbiter.on_write_result(kr == kIOReturnSuccess, rbOk);
     }
     arm_or_cancel_watchdog_locked();
