@@ -344,7 +344,7 @@ inline uint32_t secondary_det_total(const JointPlan &plan, uint32_t primaryDispl
 
 inline void reset_joint_plan(JointPlan *out) {
 	if (!out) return;
-	memset(out, 0, sizeof(*out));
+	memset(static_cast<void *>(out), 0, sizeof(*out));
 	out->topoStatus = rdna4multi::AllocStatus::InvalidArgs;
 	out->topoPlan.status = rdna4multi::AllocStatus::InvalidArgs;
 	out->topoPlan.totalMallCabWays = rdna4mall::kDoesNotFit;
@@ -417,12 +417,12 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 		dmlIn->count = 0u;
 		dmlIn->enableFams2 = false;
 		dmlIn->enableSubVp = false;
-		memset(dmlIn->streams, 0, sizeof(dmlIn->streams));
+		memset(static_cast<void *>(dmlIn->streams), 0, sizeof(dmlIn->streams));
 	} else {
-		memset(dmlIn, 0, sizeof(*dmlIn));
+		memset(static_cast<void *>(dmlIn), 0, sizeof(*dmlIn));
 		dmlIn->soc = soc;
 	}
-	memset(dmlOut, 0, sizeof(*dmlOut));
+	memset(static_cast<void *>(dmlOut), 0, sizeof(*dmlOut));
 	dmlIn->count = count;
 	// Multi-head always disarms FAMS2/SubVP so CRB/MALL and clocks stay deterministic.
 	dmlIn->enableFams2 = false;
