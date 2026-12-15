@@ -1348,6 +1348,7 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
 constexpr uint32_t kMaxRetiringBos    = 4u;
 constexpr uint32_t kMaxQuarantinedBos = 8u;
 constexpr uint32_t kMaxPendingTxns    = kMaxRetiringBos;
+constexpr uint64_t kFlipPendingWaitCapNs   = 16ull * 1000000ull; // Bounded <= 16 ms pending-flip latch wait
 constexpr uint64_t kScanoutRetireWaitCapNs = 40ull * 1000000ull; // Bounded <= 40 ms scanout retire wait
 
 struct RetiringBo {
@@ -1622,6 +1623,21 @@ constexpr bool pipe_flip_can_commit(const PipeFlipSlot &slot, uint64_t newBo) {
            (slot.pendingTxnCount < kMaxPendingTxns) &&
            ((slot.vramActive && slot.activeBo == newBo) ||
             slot.retireCount < kMaxRetiringBos);
+}
+
+// Returns true when an earlier hardware flip to a different BO is still pending latch
+// so the caller can wait boundedly for VUPDATE instead of overwriting it in HUBP.
+constexpr bool pipe_flip_needs_latch_wait(const PipeFlipSlot &slot, uint64_t newBo) {
+    if (!slot.flipPending || !slot.vramActive || slot.restoringFb ||
+        newBo == 0ull || newBo == slot.activeBo || slot.pendingMc == 0ull) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < slot.pendingTxnCount && i < kMaxPendingTxns; ++i) {
+        if (!slot.pendingTxns[i].heldBusy && !slot.pendingTxns[i].sameBo) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,

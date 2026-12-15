@@ -156,7 +156,7 @@ struct MockPlaneHw {
 				if (seg == 2u && off == kSeg2HubpReq0FlipCtrl + hb &&
 				    !m->flipStuck && m->flipLatchDelayUs > 0u &&
 				    m->elapsedUs >= m->flipWriteStartUs + m->flipLatchDelayUs) {
-					m->regs[key(seg, off)] = 0u;
+					m->regs[key(seg, off)] &= ~kFlipPendingMask;
 				}
 				if (seg == 2u && (off == kSeg2HubpReq0EarliestLo + hb || off == kSeg2HubpReq0EarliestHi + hb) &&
 				    !m->earliestMismatch && m->earliestLatchDelayUs > 0u &&
@@ -229,9 +229,9 @@ struct MockPlaneHw {
 					m->pendingFlipTargetMc = (static_cast<uint64_t>(hi & 0xFFFFu) << 32) | val;
 					m->flipWriteStartUs = m->elapsedUs;
 					if (m->flipStuck || m->flipLatchDelayUs > 0u) {
-						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = kFlipPendingMask;
+						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] |= kFlipPendingMask;
 					} else {
-						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] = 0u;
+						m->regs[key(2u, kSeg2HubpReq0FlipCtrl + hb)] &= ~kFlipPendingMask;
 					}
 					if (!m->flipStuck && m->earliestLatchDelayUs == 0u) {
 						if (m->earliestMismatch) {
@@ -1070,6 +1070,29 @@ void test_dml21_and_fallback_across_profiles() {
 			       ((r.observedHubpCntl & kHubpVtgSelMask) >> kHubpVtgSelShift) == prof.otg,
 			       "vreadyAfterVsync=false clears DCHUBP_CNTL bit 8 while keeping VTG_SEL");
 		}
+	}
+
+	// DCSURF_FLIP_CONTROL bringup RMW must preserve SURFACE_FLIP_PENDING_DELAY[29:20]
+	// (hardware reset 0x04100000) while clearing SURFACE_FLIP_TYPE and SURFACE_UPDATE_LOCK.
+	{
+		const TimingProfile &prof = kProfiles[0];
+		const uint32_t hb = prof.pipe * kSeg2HubpStride;
+		MockPlaneHw mock;
+		mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+		mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0FlipCtrl + hb)] = 0x04100011u;
+		const BringupResult r = bringup_secondary_plane(mock.hw(), makeProfileConfig(prof));
+		bool sawFlipCtrlWrite = false;
+		uint32_t flipCtrlWritten = 0u;
+		for (const auto &w : mock.writes) {
+			if (w.seg == 2u && w.off == kSeg2HubpReq0FlipCtrl + hb) {
+				sawFlipCtrlWrite = true;
+				flipCtrlWritten = w.val;
+			}
+		}
+		expect(r.status == Status::Ok && sawFlipCtrlWrite &&
+		       flipCtrlWritten == 0x04100000u &&
+		       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0FlipCtrl + hb)] == 0x04100000u,
+		       "DCSURF_FLIP_CONTROL preserves SURFACE_FLIP_PENDING_DELAY while clearing flip/lock bits");
 	}
 }
 

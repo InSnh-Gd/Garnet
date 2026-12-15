@@ -78,6 +78,7 @@ struct HealedHpdEvent {
 struct HealedHpdBatch {
     HealedHpdEvent events[4] {};
     uint32_t       count { 0u };
+    uint32_t       vblOtgMask { 0u };
 };
 
 bool primaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);

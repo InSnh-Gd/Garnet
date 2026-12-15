@@ -952,10 +952,11 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			fams2Disarm = !disp_fams2_passthrough_flip(otg, targetMc);
 		}
 	}
-	if (ok) {
-		recoverVupdateAckUnderTxn(otg, false);
-	}
+	const bool healedVbl = ok && recoverVupdateAckUnderTxn(otg, false);
 	releaseFastLease();
+	if (healedVbl) {
+		dispatchHealedVblMask(rdna4vbl::otg_bit(otg));
+	}
 	if (!isRestore && ok && effDcc && dccWillChange && dispIdx < 4u) {
 		static volatile uint32_t gDccFlipLogMask = 0u;
 		if ((__atomic_fetch_or(&gDccFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {

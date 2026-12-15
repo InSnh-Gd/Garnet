@@ -3299,7 +3299,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	if (outVTotal) *outVTotal = newVTotal;
 	if (outLinkBpc) *outLinkBpc = nextLinkBpc;
 	if (outHdrActive) *outHdrActive = nextHdrActive;
-	if (outSnap && planeInfo.active && totalPx > 0ULL && edid && (edidLen == 128u || edidLen == GARNET_DISP_EDID_BYTES)) {
+	if (outSnap && planeInfo.active && totalPx > 0ULL && edid &&
+	    edidLen >= 128u && (edidLen % 128u) == 0u) {
+		const uint32_t snapEdidLen =
+		    (edidLen > GARNET_DISP_EDID_BYTES) ? GARNET_DISP_EDID_BYTES : static_cast<uint32_t>(edidLen);
 		GarnetDispSnap snap {};
 		snap.index = displayIndex;
 		snap.otg = planeInfo.otg;
@@ -3314,8 +3317,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		snap.aperLen = planeInfo.frameBytes;
 		snap.mcA = planeInfo.mcA;
 		snap.mcB = planeInfo.mcB;
-		snap.edidLen = static_cast<uint32_t>(edidLen);
-		memcpy(snap.edid, edid, edidLen);
+		snap.edidLen = snapEdidLen;
+		memcpy(snap.edid, edid, snapEdidLen);
 		*outSnap = snap;
 	}
 

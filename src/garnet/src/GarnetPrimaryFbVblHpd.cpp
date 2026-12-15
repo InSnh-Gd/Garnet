@@ -449,12 +449,14 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         return;
     }
 
+    // Wake DisplayPipe flip/retire waiters BEFORE invoking IOFramebuffer VBL callback so
+    // any callback lock contention can never delay pending-flip or scanout-retire wakeups.
+    rdna4disp_notify_vbl(otg);
     if (proc) {
         proc(target, ref);
         if (target) target->release();
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
     }
-    rdna4disp_notify_vbl(otg);
     // Observe VBL timestamp outside locks.
     rdna4dcn::vrrPacingObserveVbl(otg, nowNs);
 }

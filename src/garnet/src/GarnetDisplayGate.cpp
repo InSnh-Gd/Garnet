@@ -449,7 +449,7 @@ void GarnetDriver::displayGateEnd(uint64_t token) {
 	const uint32_t why = rdna4peer::gate_release(displayPeerGate, token, 0, 0, owner);
 	const bool log = why != rdna4peer::kOk && displayPeerRefusals++ < 16u;
 	IOLockUnlock(displayPeerLock);
-	if (healedHpd.count > 0u) {
+	if (healedHpd.count > 0u || healedHpd.vblOtgMask != 0u) {
 		rdna4dcn::dispatchHealedHpdEvents(healedHpd);
 	}
 	if (why == rdna4peer::kOk) return;

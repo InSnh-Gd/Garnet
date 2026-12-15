@@ -88,6 +88,7 @@ struct State {
     rdna4disp::MdCache       mdc;
     IOLock                  *flipLock;
     volatile uint32_t        flipWaiters;
+    volatile uint32_t        vblSeq;
     uint32_t                 flipWakeToken;
     rdna4disp::PipeFlipTable flips;
     rdna4disp::ReleaseItem   deferredRel[kMaxDeferredFlipRel];
@@ -722,6 +723,60 @@ struct KernelEnv {
 
     bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
         return wait_fallback_latched_hw(hubp, fallbackMc);
+    }
+
+    bool wait_pending_flip_latched(uint64_t pipe, uint32_t hubp, uint32_t otg,
+                                   uint64_t expectedMc) {
+        (void)otg;
+        if (expectedMc == 0ull || hubp >= DCN41_NUM_PIPES ||
+            __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+            hung() || transition_busy(pipe)) {
+            return false;
+        }
+        IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+        if (!lk) return false;
+
+        const uint64_t startNs = disp_now_ns();
+        for (;;) {
+            const uint32_t seqBefore = __atomic_load_n(&gD.vblSeq, __ATOMIC_ACQUIRE);
+            bool latched = false;
+            if (!rdna4dcn::dispPollFlipStatus(hubp, expectedMc, &latched, nullptr)) {
+                return false;
+            }
+            if (latched) return true;
+
+            if (__atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+                hung() || transition_busy(pipe)) {
+                return false;
+            }
+
+            const uint64_t nowNs = disp_now_ns();
+            const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
+            if (elapsed >= rdna4disp::kFlipPendingWaitCapNs) {
+                return false;
+            }
+
+            const uint64_t rem = rdna4disp::kFlipPendingWaitCapNs - elapsed;
+            const uint64_t sliceNs = (rem < 1000000ull) ? rem : 1000000ull;
+            AbsoluteTime deadline {};
+            clock_interval_to_deadline(static_cast<uint32_t>(sliceNs), kNanosecondScale, &deadline);
+
+            IOLockLock(lk);
+            if (__atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+                hung()) {
+                IOLockUnlock(lk);
+                return false;
+            }
+            __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&gD.vblSeq, __ATOMIC_SEQ_CST) == seqBefore) {
+                (void)IOLockSleepDeadline(lk, &gD.flipWakeToken, deadline, THREAD_ABORTSAFE);
+            }
+            __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+            IOLockUnlock(lk);
+        }
     }
 
     void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
@@ -1397,7 +1452,8 @@ bool rdna4disp_ws_rearm_pending(void) {
 
 void rdna4disp_notify_vbl(uint32_t otg) {
     (void)otg;
-    if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_fetch_add(&gD.vblSeq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_SEQ_CST) == 0u) return;
     IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
     if (!lk) return;
     IOLockLock(lk);

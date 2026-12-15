@@ -494,6 +494,9 @@ struct MockEnv {
     bool waitFallbackShouldFail = false;
     uint32_t waitFallbackCalls = 0u;
     uint32_t waitFallbackCallsAtDefer = 0u;
+    bool waitPendingFlipShouldLatch = false;
+    uint32_t waitPendingFlipCalls = 0u;
+    uint64_t waitPendingFlipLastMc = 0ull;
     uint64_t consoleWritesAtRestore = 0ull;
 
     bool vram_flip_active(uint64_t pipe) {
@@ -719,6 +722,22 @@ struct MockEnv {
         (void)fallbackMc;
         waitFallbackCalls++;
         return !waitFallbackShouldFail;
+    }
+
+    bool wait_pending_flip_latched(uint64_t pipe, uint32_t hubp, uint32_t otg,
+                                   uint64_t expectedMc) {
+        (void)pipe;
+        waitPendingFlipCalls++;
+        waitPendingFlipLastMc = expectedMc;
+        if (!waitPendingFlipShouldLatch) return false;
+        if (hubp < 4u) {
+            hwFlipLatched[hubp] = true;
+            hwEarliestMc[hubp] = expectedMc;
+        }
+        if (otg < 4u) {
+            otgFrameCount[otg] += 1u;
+        }
+        return true;
     }
 
     void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
@@ -3207,6 +3226,70 @@ void test_vram_flip_pending_txn_samebo_and_scanout_retire_query(Suite &s) {
             s.check(tdEnv.waitFallbackCalls == 1u && tdEnv.deferredRels.size() == 1u &&
                     tdEnv.deferredRels[0].leak && tdEnv.deferredRels[0].vmMapped,
                     "flip_teardown_disp_flow quarantines VMID 15 slot fail-closed on fallback latch timeout");
+        }
+
+        // 6. Bounded pending-flip latch wait: when BO2 is still unlatched in HUBP and BO3
+        //    arrives, perform_inner waits for BO2 to latch and retires BO1 BEFORE programming BO3
+        //    so BO2 is never silently overwritten in HUBP before VUPDATE.
+        {
+            PipeFlipSlot sl {};
+            sl.vramActive = true;
+            sl.activeBo = kBo2Tok;
+            sl.activeMc = kBo2Mc;
+            sl.flipPending = true;
+            sl.pendingMc = kBo2Mc;
+            sl.pendingTxnCount = 1u;
+            sl.pendingTxns[0] = PendingFlipTxn{ 2ull, kBo2Mc, kBo1Mc, 100ull, 1u, false, true, false };
+            s.check(pipe_flip_needs_latch_wait(sl, kBo3Tok),
+                    "pipe_flip_needs_latch_wait returns true for unlatched HW flip to different BO");
+            s.check(!pipe_flip_needs_latch_wait(sl, kBo2Tok),
+                    "pipe_flip_needs_latch_wait returns false for sameBo flip");
+            sl.pendingTxns[0].heldBusy = true;
+            s.check(!pipe_flip_needs_latch_wait(sl, kBo3Tok),
+                    "pipe_flip_needs_latch_wait returns false when only heldBusy txns are pending");
+            sl.pendingTxns[0].heldBusy = false;
+            sl.pendingTxns[0].sameBo = true;
+            s.check(!pipe_flip_needs_latch_wait(sl, kBo3Tok),
+                    "pipe_flip_needs_latch_wait returns false when only sameBo txns are pending");
+            sl.pendingTxns[0].sameBo = false;
+            sl.restoringFb = true;
+            s.check(!pipe_flip_needs_latch_wait(sl, kBo3Tok),
+                    "pipe_flip_needs_latch_wait returns false during fallback restore");
+
+            // End-to-end perform_inner: queue BO1 (latched), queue BO2 (unlatched), then submit BO3
+            // with waitPendingFlipShouldLatch=true -> waits on BO2, retires BO1, then flips to BO3.
+            env.waitPendingFlipCalls = 0u;
+            env.waitPendingFlipLastMc = 0ull;
+            env.waitPendingFlipShouldLatch = true;
+            env.hwFlipLatched[1] = true;
+            env.hwEarliestMc[1] = kBo3Mc;
+            env.boByRes[env.resAddr] = ScanoutBoFlow{
+                kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 5ull, true, true, 1u, 1u
+            };
+            s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+                    env.lastPerfReason == kPfVramFlipped && env.waitPendingFlipCalls == 0u,
+                    "first flip (BO1) after idle needs no latch wait");
+            env.hwFlipLatched[1] = true;
+            env.hwEarliestMc[1] = kBo1Mc;
+            env.boByRes[env.resAddr] = ScanoutBoFlow{
+                kBo2Tok, kBo2Mc, 256ull * 8ull, 256u, 64u, 8u, true, 6ull, true, true, 1u, 1u
+            };
+            s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+                    env.lastPerfReason == kPfVramFlipped && env.waitPendingFlipCalls == 0u,
+                    "second flip (BO2) after BO1 latched needs no latch wait");
+            // Keep BO2 unlatched in HUBP while BO3 arrives!
+            env.hwFlipLatched[1] = false;
+            env.hwEarliestMc[1] = kBo1Mc;
+            env.boByRes[env.resAddr] = ScanoutBoFlow{
+                kBo3Tok, kBo3Mc, 256ull * 8ull, 256u, 64u, 8u, true, 7ull, true, true, 1u, 1u
+            };
+            s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+                    env.lastPerfReason == kPfVramFlipped &&
+                    env.waitPendingFlipCalls == 1u &&
+                    env.waitPendingFlipLastMc == kBo2Mc &&
+                    env.boRefs[kBo1Tok] == 0 && env.boRefs[kBo2Tok] == 1 && env.boRefs[kBo3Tok] == 1,
+                    "BO3 arrival waits for unlatched BO2, retires BO1, and preserves BO2 until BO3 latches");
+            env.waitPendingFlipShouldLatch = false;
         }
     }
 }

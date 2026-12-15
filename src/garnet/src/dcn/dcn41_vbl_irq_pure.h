@@ -102,6 +102,23 @@ inline bool prepare_storm_for_enable(RateStormGuard &g, bool explicitEnable) {
 	return false;
 }
 
+// Whether a display pipe has a live VBL source capable of retiring async VRAM flips.
+// When hardware VUPDATE_NO_LOCK IRQ remains armed across idle OS setInterruptState(0)
+// toggles, the pipe stays VBL-armed for flip retirement even while OS callback delivery
+// is temporarily muted; modeset, offline, DPMS, unregister, and stop disarm HW VBL.
+constexpr bool vbl_armed_for_flip(bool vblUsed, bool hasProc, bool vblEnabled,
+                                  bool hwVblArmed, bool hasTimer,
+                                  bool online, bool stopping) {
+	return vblUsed && hasProc && online && !stopping &&
+	       (hwVblArmed || (vblEnabled && hasTimer));
+}
+
+// Hardware VBL IRQ stays armed across idle setInterruptState(0) while online; only
+// offline/modeset/DPMS/unregister/stop transitions tear down hardware VBL IRQ.
+constexpr bool should_disarm_hw_vbl_on_state_toggle(bool online, bool stopping) {
+	return !online || stopping;
+}
+
 constexpr uint32_t kMaxOtgPipes = 4u;
 constexpr uint32_t kAllOtgMask  = (1u << kMaxOtgPipes) - 1u;
 

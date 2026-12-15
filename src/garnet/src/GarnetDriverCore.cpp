@@ -1399,23 +1399,6 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
 
-    // Opt-in MMHUB/DCN VMID 15 HUBP silicon probe (garnet-vmid15-probe=1).
-    // Runs strictly after both GMCInit (runStages) and rdna4dcn::attach(this)
-    // so MMHUB and DCN HUBP/OTG handles are both armed before probing.
-    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
-        uint32_t vmidProbeArg = 0u;
-        const bool vmidProbePresent = PE_parse_boot_argn("garnet-vmid15-probe", &vmidProbeArg, sizeof(vmidProbeArg));
-        if (garnetdispvm::probe_boot_arg_enabled(vmidProbePresent, vmidProbeArg)) {
-            const auto probeRes = amdgpu::run_mmhub_vmid15_probe(bringup);
-            char probeBuf[160];
-            snprintf(probeBuf, sizeof(probeBuf), "%s:%s:pf=0x%x:dcnvf=0x%x:uf=0x%x",
-                     probeRes.passed ? "PASS" : "FAIL",
-                     probeRes.reason ? probeRes.reason : "unknown",
-                     probeRes.mmhubFaultStatus, probeRes.dcnVmFaultStatus, probeRes.hubpUnderflow);
-            setProperty("Garnet,Vmid15Probe", probeBuf);
-        }
-    }
-
     // Mark display peer READY BEFORE exposing gReadyDriver so primary-fb / DDC-AUX
     // callers observing gReadyDriver immediately see an active display-peer gate.
     publishDisplayPeer(rdna4peer::kStateReady);
@@ -1424,6 +1407,28 @@ bool GarnetDriver::start(IOService *provider) {
     IOLockLock(gInstanceRegistryLock);
     gReadyDriver = this;
     IOLockUnlock(gInstanceRegistryLock);
+
+    // Opt-in MMHUB/DCN VMID 15 HUBP silicon probe (garnet-vmid15-probe=1).
+    // Runs strictly after publishDisplayPeer(READY), gReadyDriver publication,
+    // and rdna4dcn::bind(this) so MMHUB, display peer leases, and DCN HUBP/OTG
+    // handles are all armed before probing.
+    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
+        uint32_t vmidProbeArg = 0u;
+        const bool vmidProbePresent = PE_parse_boot_argn("garnet-vmid15-probe", &vmidProbeArg, sizeof(vmidProbeArg));
+        if (garnetdispvm::probe_boot_arg_enabled(vmidProbePresent, vmidProbeArg)) {
+            if (rdna4dcn::bind(this) == 0u) {
+                const auto probeRes = amdgpu::run_mmhub_vmid15_probe(bringup);
+                char probeBuf[160];
+                snprintf(probeBuf, sizeof(probeBuf), "%s:%s:pf=0x%x:dcnvf=0x%x:uf=0x%x",
+                         probeRes.passed ? "PASS" : "FAIL",
+                         probeRes.reason ? probeRes.reason : "unknown",
+                         probeRes.mmhubFaultStatus, probeRes.dcnVmFaultStatus, probeRes.hubpUnderflow);
+                setProperty("Garnet,Vmid15Probe", probeBuf);
+            } else {
+                setProperty("Garnet,Vmid15Probe", "FAIL:dcn-bind-failed:pf=0x0:dcnvf=0x0:uf=0x0");
+            }
+        }
+    }
 
     // Run optional DAL DMUB handoff (garnet-dmcub-fw=1) and populate the read-only
     // PMFW clock snapshot on default boots whenever SMU is online.

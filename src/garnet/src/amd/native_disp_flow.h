@@ -866,13 +866,18 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.dccAllowed    = hw.dccAllowed;
 
         const uint32_t vr = vram_flip_validate(vin);
-        const uint64_t nowNs = e.now_ns();
+        uint64_t nowNs = e.now_ns();
         ReleaseBatch rel {};
         bool canCommit = false;
         bool timedOut = false;
         uint32_t quarantined = 0u;
 
         if (vr == kVfAdmit && slotIdx >= 0) {
+            bool needLatchWait = false;
+            uint32_t waitHubp = 0u;
+            uint32_t waitOtg = 0u;
+            uint64_t waitExpMc = 0ull;
+
             e.flip_lock();
             PipeFlipTable &ft = e.flips();
             pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
@@ -881,8 +886,41 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             if (timedOut) ++ft.txnTimeouts;
             ft.boQuarantined += quarantined;
             ft.boRetired += rel.count;
+            needLatchWait = pipe_flip_needs_latch_wait(ft.s[slotIdx], bo.boToken);
+            if (needLatchWait) {
+                waitHubp  = ft.s[slotIdx].hubp;
+                waitOtg   = ft.s[slotIdx].otg;
+                waitExpMc = ft.s[slotIdx].pendingMc;
+            }
             canCommit = pipe_flip_can_commit(ft.s[slotIdx], bo.boToken);
             e.flip_unlock();
+
+            if (needLatchWait && e.wait_pending_flip_latched(pipe, waitHubp, waitOtg, waitExpMc)) {
+                pollOk = e.poll_flip_status(waitHubp, waitExpMc, &hwLatched, &earliestMc);
+                hasPollFrame = e.sample_otg_frame_count(waitOtg, &pollFrame);
+                nowNs = e.now_ns();
+                bool timedOut2 = false;
+                uint32_t quarantined2 = 0u;
+                const uint32_t relBefore = rel.count;
+
+                e.flip_lock();
+                pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
+                                      /*forceRelease=*/false, false, rel, &timedOut2, &quarantined2,
+                                      hasPollFrame, pollFrame);
+                if (timedOut2) ++ft.txnTimeouts;
+                ft.boQuarantined += quarantined2;
+                ft.boRetired += (rel.count - relBefore);
+                canCommit = pipe_flip_can_commit(ft.s[slotIdx], bo.boToken);
+                e.flip_unlock();
+
+                DispPipeHwFlow hw2 {};
+                if (!e.pipe_hw_info(pipe, &hw2) || !hw2.ready || hw2.transitionBusy ||
+                    hw2.nHubps == 0u) {
+                    canCommit = false;
+                } else {
+                    hw = hw2;
+                }
+            }
         }
 
         const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(s.fmt, s.bpe);

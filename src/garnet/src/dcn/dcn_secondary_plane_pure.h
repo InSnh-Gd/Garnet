@@ -97,6 +97,7 @@ constexpr uint32_t kHubpUnderflowClear      = (1u << 31);
 constexpr uint32_t kHubpClkEnableMask       = 0x00011111u;
 constexpr uint32_t kHubpClkStatusMask       = 0x00a00000u;
 constexpr uint32_t kFlipPendingMask         = (1u << 8);
+constexpr uint32_t kFlipPendingDelayMask    = 0x3FF00000u; // SURFACE_FLIP_PENDING_DELAY[29:20]
 
 // DPP / CNVC / DSCL / CM (stride 0x016b)
 constexpr uint32_t kSeg2DppStride           = 0x016bu;
@@ -663,7 +664,11 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	progOk &= safe_wr(hw, 2u, kSeg2Hubp0TilingConfig + hb, 0x80u); // linear SW_MODE=0
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Vmid + hb, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfCtrl + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0FlipCtrl + hb, 0u);
+	const uint32_t flipCtrlCur = safe_rd(hw, 2u, kSeg2HubpReq0FlipCtrl + hb);
+	const uint32_t flipCtrlVal = (flipCtrlCur != 0xFFFFFFFFu)
+	                                 ? (flipCtrlCur & kFlipPendingDelayMask)
+	                                 : 0u;
+	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0FlipCtrl + hb, flipCtrlVal);
 	// Initialize standard non-swapped ARGB crossbar before DML RMW of plane1BaseAddress.
 	progOk &= safe_wr(hw, 2u, kSeg2HubpRet0Control + hb, 0x00e40000u);
 	progOk &= rdna4modeset::programHubpGeometryAndDlgLocked(
