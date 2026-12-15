@@ -1200,9 +1200,14 @@ void test_sim_joint_multihead_dml_and_blanked_det_rollback() {
 		expect(!rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
 		       "dcc_mcaches_disjoint rejects colliding MCACHE ID 0 across two live DCC heads");
 
-		// 2:1 ODM secondary (2 pipes) + 1-pipe primary: distinct (0) vs (1, 2) passes; overlap fails.
+		// 2:1 ODM secondary (2 pipes) + 1-pipe primary:
+		// sibling ODM pipes of one plane legitimately share that plane's MCACHE ID (1, 1);
+		// distinct IDs (1, 2) also pass, while any overlap with primary MCACHE 0 fails.
 		jp.heads[1].dppCount = 2u;
 		jp.heads[1].mcache[0] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		jp.heads[1].mcache[1] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary sharing plane MCACHE (1, 1)");
 		jp.heads[1].mcache[1] = { true, true, 2u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
 		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
 		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary (1, 2)");
