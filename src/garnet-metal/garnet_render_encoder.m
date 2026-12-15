@@ -2849,19 +2849,19 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _boundShaderObj = NO;
         _boundVsSo = VK_NULL_HANDLE;
         _boundFsSo = VK_NULL_HANDLE;
-        const VkImageLayout targetLay = (_fetch || RDNA4R.unifiedLayouts)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const VkImageLayout baseLay = gm_dr_fetch_color_layout(
+            _fetch ? true : false, RDNA4R.unifiedLayouts ? true : false, false);
         for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
             uint32_t ci = _colorRefs[i].attachment;
+            RDNA4Texture *ct = _colorAttTex[i];
+            const VkImageLayout attLay = rdna4_use_layout(ct, baseLay);
             if (ci < _attCount) {
-                _colorRefs[i].layout = targetLay;
-                _pb->att_descs[ci].initialLayout = targetLay;
-                _pb->att_descs[ci].finalLayout = targetLay;
+                _colorRefs[i].layout = attLay;
+                _pb->att_descs[ci].initialLayout = attLay;
+                _pb->att_descs[ci].finalLayout = attLay;
             }
-        }
-        if (!RDNA4R.unifiedLayouts) {
-            for (RDNA4Texture *t in _passAtts) {
-                if (![t rdna4IsDS]) rdna4_tex_to(_vkCmd, t, targetLay);
+            if (!RDNA4R.unifiedLayouts && ct && ![ct rdna4IsDS]) {
+                rdna4_tex_to(_vkCmd, ct, attLay);
             }
         }
         if (!_passStartedOnce) {

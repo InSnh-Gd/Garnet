@@ -8,6 +8,7 @@
  */
 #include "mock_vk_device.h"
 #include "core/gm_surface_display.h"
+#include "GarnetNativeABI.h"
 #include "core/gm_ioaccel_vram_cache.h"
 #include "core/gm_managed_lifecycle.h"
 #include "core/gm_command_sched.h"
@@ -2606,6 +2607,10 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert(!gm_gfx12_64k_2d_layout(16u, UINT32_MAX, 4u, &pitch, &align_h, &min_bytes));
 
     /* 4. Status/swizzle decoding & modifier selection (linear, 64KB_2D, and fail-closed edges). */
+    assert(RDNA4N_IOACCEL_STATUS_CODE_MASK == 0x0000FFFFu);
+    assert(RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT == 16u);
+    assert(RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK == 0x7u);
+    assert(RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D == (1u << 2));
     const uint32_t st_linear = 0u;
     const uint32_t st_tiled = (GM_IOACCEL_SWIZZLE_64KB_2D << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT);
     uint32_t sw = 99u;

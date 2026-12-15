@@ -564,6 +564,14 @@ static void test_mid_pass_fetch_switch_ends_dynamic_rendering_first(void) {
     sw = gm_dr_plan_fetch_switch(true, false, true, false);
     assert(sw.changed && sw.end_active_pass && !sw.end_via_dynamic_rendering);
     assert(!sw.next_fetch && !sw.next_use_dynamic_rendering);
+
+    /* 5. Per-attachment color layout after a fetch toggle: forced-GENERAL attachments
+     * (ioaccel_vram / linear) stay in VK_IMAGE_LAYOUT_GENERAL even when unified layouts
+     * are disabled (WindowServer) and fetch transitions back to false. */
+    assert(gm_dr_fetch_color_layout(true, false, false) == VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_dr_fetch_color_layout(false, true, false) == VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_dr_fetch_color_layout(false, false, true) == VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_dr_fetch_color_layout(false, false, false) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 int main(void) {

@@ -855,7 +855,8 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         }
         if ((mu & MTLTextureUsageRenderTarget) || mu == MTLTextureUsageUnknown) {
             memlessReq |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                               : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                               : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                  (allowInput ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u));
         }
         if (mu & MTLTextureUsageShaderRead) {
             /* With dynamic_rendering_local_read, ShaderRead maps to INPUT_ATTACHMENT_BIT;

@@ -570,7 +570,7 @@ static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
 #define RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D (1u << 2)
 #endif
 #ifndef RDNA4N_IOACCEL_STATUS_CODE_MASK
-#define RDNA4N_IOACCEL_STATUS_CODE_MASK    0xFFFFu
+#define RDNA4N_IOACCEL_STATUS_CODE_MASK    0x0000FFFFu
 #endif
 #ifndef RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT 16u

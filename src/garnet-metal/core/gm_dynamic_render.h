@@ -303,6 +303,14 @@ static inline gm_dr_fetch_switch_t gm_dr_plan_fetch_switch(bool in_pass,
     return plan;
 }
 
+static inline VkImageLayout gm_dr_fetch_color_layout(bool fetch,
+                                                     bool unified_layouts,
+                                                     bool force_general_att) {
+    return (fetch || unified_layouts || force_general_att)
+        ? VK_IMAGE_LAYOUT_GENERAL
+        : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
 #ifdef __cplusplus
 }
 #endif
