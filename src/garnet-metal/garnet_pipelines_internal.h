@@ -107,6 +107,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _rastOff;
     BOOL _alphaToOne;
     BOOL _fetch;
+    BOOL _fetchUsesFeedbackLoop;
     uint32_t _fetchMax;
     BOOL _icb;
     uint64_t _icbToken;
@@ -227,6 +228,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const RDNA4ArgumentTables *)argumentTables;
 - (id)reflection;
 - (BOOL)fetch;
+- (BOOL)fetchUsesFeedbackLoop;
 - (uint32_t)fetchMax;
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
 - (VkPipeline)icbPipelineForTopology:(VkPrimitiveTopology)topo cull:(VkCullModeFlags)cull front:(VkFrontFace)front ds:(uint32_t)ds;
@@ -611,6 +613,11 @@ GARNET_INTERNAL_EXTERN void rdna4_gpl_prewarm_start(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_gpl_prewarm_v4_one(NSString *sha);
 
 static inline VkColorComponentFlags gm_mtl_write_mask_to_vk(MTLColorWriteMask mask) {
+    /* Metal 4 MTLColorWriteMaskUnspecialized (0x10) writes all RGBA channels. */
+    if ((NSUInteger)mask == 0x10u) {
+        return VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    }
     VkColorComponentFlags flags = 0u;
     if (mask & MTLColorWriteMaskRed)   flags |= VK_COLOR_COMPONENT_R_BIT;
     if (mask & MTLColorWriteMaskGreen) flags |= VK_COLOR_COMPONENT_G_BIT;
@@ -663,7 +670,9 @@ static inline uint32_t gm_fill_render_pass_deps(BOOL hasDS, BOOL fetch, VkSubpas
         .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
                          VK_ACCESS_SHADER_READ_BIT |
                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT |
+                           (RDNA4R.coreDev.feats.attachment_feedback_loop_layout
+                               ? VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0u),
     };
     return 3u;
 }

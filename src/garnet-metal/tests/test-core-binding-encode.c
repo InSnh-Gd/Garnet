@@ -782,6 +782,23 @@ static void test_render_pass_fail_disarm_and_image_view_guard(void) {
     gm_vk_device_close(&vkd);
 }
 
+static void test_sampler_border_clamp_and_unspecialized_write_mask(void) {
+    /* Standard Metal border colors 0..2 pass through; SPI customBorderColor (3) clamps to 0. */
+    assert(gm_sampler_v4_border_color(0u) == 0u);
+    assert(gm_sampler_v4_border_color(1u) == 1u);
+    assert(gm_sampler_v4_border_color(2u) == 2u);
+    assert(gm_sampler_v4_border_color(3u) == 0u);
+    assert(gm_sampler_v4_border_color(99u) == 0u);
+
+    /* Metal 4 MTLColorWriteMaskUnspecialized (0x10) maps to all active attachment channels. */
+    assert(gm_intfmt_write_mask(0x10u, 4u) ==
+           (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT));
+    assert(gm_intfmt_write_mask(0x10u, 2u) ==
+           (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT));
+    assert(gm_intfmt_write_mask(0u, 4u) == 0u);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -792,6 +809,7 @@ int main(void) {
     test_bindless_retry_lod_noop_and_slot0_fallback();
     test_storage_buf_rebase_and_null_pointer_guard();
     test_render_pass_fail_disarm_and_image_view_guard();
+    test_sampler_border_clamp_and_unspecialized_write_mask();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

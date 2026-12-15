@@ -100,7 +100,8 @@ static inline int rdna4swz_check(rdna4swz_t swz, unsigned long usage, uint32_t f
         if (why) *why = "non-identity descriptor swizzle is incompatible with MTLTextureUsageRenderTarget";
         return 0;
     }
-    if (!(usage & RDNA4SWZ_USE_READ)) {
+    /* MTLTextureUsageUnknown (0) permits all usages (including ShaderRead) on IOSurface and CA textures. */
+    if (usage != 0ul && !(usage & RDNA4SWZ_USE_READ)) {
         if (why) *why = "non-identity swizzle requires MTLTextureUsageShaderRead";
         return 0;
     }

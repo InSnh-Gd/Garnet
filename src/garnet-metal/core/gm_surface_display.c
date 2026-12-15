@@ -611,7 +611,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         const VkImageUsageFlags base_usage =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+            ((vc->vkd && vc->vkd->feats.attachment_feedback_loop_layout)
+                ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0u);
         const VkImageCreateFlags base_flags = (fmt_cnt > 1u) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u;
         const VkImageCreateFlags st_flags =
             base_flags | ((fmt->srgb_partner != VK_FORMAT_UNDEFINED) ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u);

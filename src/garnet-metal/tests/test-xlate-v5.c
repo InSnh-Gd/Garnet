@@ -116,6 +116,17 @@ static void test_variant_json_and_cache_sha(void) {
     assert(strlen(shaA) == 64u);
     assert(strcmp(shaA, shaB) == 0);
     assert(strcmp(shaA, shaC) != 0);
+
+    /* RDNA4X_V5_FACT_SRGB_STORAGE bit & "srgb_storage" variant JSON key. */
+    assert(RDNA4X_V5_FACT_SRGB_STORAGE == (UINT64_C(1) << 1));
+    rdna4x_v5_variant_json_t js;
+    rdna4x_v5_vj_begin(&js);
+    const rdna4x_v5_fact_slot_t srgbStSlots[1] = {
+        { 1u, RDNA4X_V4_STAGE_KERNEL, RDNA4X_V4_SLOT_TEXTURE, 4u, 0u },
+    };
+    rdna4x_v5_vj_slot_set(&js, "srgb_storage", srgbStSlots, 1u);
+    assert(rdna4x_v5_vj_end(&js) == 0);
+    assert(strcmp(js.buf, "{\"srgb_storage\":[{\"stage\":\"Kernel\",\"class\":\"Texture\",\"index\":4}]}") == 0);
 }
 
 static void test_kill_switch_and_v4_fallback(void) {

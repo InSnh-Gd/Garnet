@@ -572,6 +572,14 @@ static void test_mid_pass_fetch_switch_ends_dynamic_rendering_first(void) {
     assert(gm_dr_fetch_color_layout(false, true, false) == VK_IMAGE_LAYOUT_GENERAL);
     assert(gm_dr_fetch_color_layout(false, false, true) == VK_IMAGE_LAYOUT_GENERAL);
     assert(gm_dr_fetch_color_layout(false, false, false) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+    /* Feedback-loop layout selection when VK_EXT_attachment_feedback_loop_layout is available. */
+    assert(gm_dr_fetch_color_layout_ex(true, false, false, true) ==
+           VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+    assert(gm_dr_fetch_color_layout_ex(true, true, false, true) ==
+           VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+    assert(gm_dr_fetch_color_layout_ex(true, false, false, false) == VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_dr_fetch_color_layout_ex(false, false, false, true) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 static uint32_t s_test_rp_created = 0u;

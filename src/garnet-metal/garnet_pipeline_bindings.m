@@ -29,6 +29,9 @@ static rdna4x_v4_heap_caps_t g_bindlessCaps;
 static gm_bindless_heap_t    g_levelRunHeap;
 static RDNA4Buffer          *g_storageFormats;
 static VkSampler             g_fallbackSampler = VK_NULL_HANDLE;
+static VkImage               g_fallbackImg = VK_NULL_HANDLE;
+static VkDeviceMemory        g_fallbackImgMem = VK_NULL_HANDLE;
+static VkImageView           g_fallbackImgView = VK_NULL_HANDLE;
 static BOOL                  g_levelRunReady = NO;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -414,6 +417,89 @@ static void gm_ensure_bindless_locked(void) {
                 };
             }
             vk->update_descriptor_sets(RDNA4R.dev, 3u, fbWrites, 0u, NULL);
+        }
+    }
+    /* Populate Set-1 SAMPLED_IMAGES[0] with a valid 1x1 transparent-black image so any fallback
+     * or unbound sampled/fetched-color read at slot 0 never touches an uninitialized descriptor. */
+    if (g_bindlessCaps.sampled_images > 0u && vk->create_image && vk->get_image_memory_requirements &&
+        vk->allocate_memory && vk->bind_image_memory && vk->create_image_view) {
+        if (g_fallbackImgView == VK_NULL_HANDLE) {
+            VkImageCreateInfo ici = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                .extent = { 1u, 1u, 1u },
+                .mipLevels = 1u,
+                .arrayLayers = 1u,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_LINEAR,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
+            };
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+            if (vk->create_image(RDNA4R.dev, &ici, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE) {
+                VkMemoryRequirements mr;
+                memset(&mr, 0, sizeof(mr));
+                vk->get_image_memory_requirements(RDNA4R.dev, img, &mr);
+                int mt = gm_vk_find_mem_type(&RDNA4R.mp, mr.memoryTypeBits,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u, 0u);
+                if (mt >= 0 && mr.size > 0u) {
+                    VkMemoryAllocateInfo mai = {
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                        .allocationSize = mr.size,
+                        .memoryTypeIndex = (uint32_t)mt,
+                    };
+                    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) == VK_SUCCESS && mem != VK_NULL_HANDLE) {
+                        if (vk->map_memory && vk->unmap_memory) {
+                            void *p = NULL;
+                            if (vk->map_memory(RDNA4R.dev, mem, 0u, mr.size, 0u, &p) == VK_SUCCESS && p) {
+                                memset(p, 0, (size_t)mr.size);
+                                vk->unmap_memory(RDNA4R.dev, mem);
+                            }
+                        }
+                        if (vk->bind_image_memory(RDNA4R.dev, img, mem, 0u) == VK_SUCCESS) {
+                            VkImageViewCreateInfo vci = {
+                                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = img,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u },
+                            };
+                            if (vk->create_image_view(RDNA4R.dev, &vci, NULL, &view) == VK_SUCCESS &&
+                                view != VK_NULL_HANDLE) {
+                                g_fallbackImg = img;
+                                g_fallbackImgMem = mem;
+                                g_fallbackImgView = view;
+                            }
+                        }
+                    }
+                }
+                if (g_fallbackImgView == VK_NULL_HANDLE) {
+                    if (view != VK_NULL_HANDLE && vk->destroy_image_view) vk->destroy_image_view(RDNA4R.dev, view, NULL);
+                    if (img != VK_NULL_HANDLE && vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+                    if (mem != VK_NULL_HANDLE && vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
+                }
+            }
+        }
+        if (g_fallbackImgView != VK_NULL_HANDLE) {
+            VkDescriptorImageInfo fbImgInfo = {
+                .imageView = g_fallbackImgView,
+                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            };
+            VkWriteDescriptorSet fbImgWrite = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = g_bindlessSet,
+                .dstBinding = RDNA4X_V4_HEAP_BINDING_SAMPLED_IMAGES,
+                .dstArrayElement = 0u,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                .pImageInfo = &fbImgInfo,
+            };
+            vk->update_descriptor_sets(RDNA4R.dev, 1u, &fbImgWrite, 0u, NULL);
         }
     }
     if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {

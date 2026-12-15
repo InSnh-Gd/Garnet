@@ -301,9 +301,15 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
         if (root->_ioAccelVramCached) {
             rdna4_ioaccel_vram_sync_tex_state(root);
         }
+        const VkImageLayout targetLay =
+            (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+             RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
+             (root->_vkUsage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+            ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            : VK_IMAGE_LAYOUT_GENERAL;
         const bool hicDirty = atomic_exchange_explicit(&root->_hicHostDirty, false, memory_order_acq_rel);
-        if (root->_layout == VK_IMAGE_LAYOUT_GENERAL && !root->_writtenDirty && !hicDirty) {
-            tex->_layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (root->_layout == targetLay && !root->_writtenDirty && !hicDirty) {
+            tex->_layout = targetLay;
             return;
         }
         if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
@@ -325,8 +331,9 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                 .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                .oldLayout = fromPreinit ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_GENERAL,
-                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .oldLayout = (root->_layout != VK_IMAGE_LAYOUT_UNDEFINED)
+                    ? root->_layout : VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = targetLay,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = root->_img,
@@ -347,18 +354,19 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                 (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, false);
             }
         }
-        root->_layout = VK_IMAGE_LAYOUT_GENERAL;
-        root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        root->_layout = targetLay;
+        root->_layoutTracker.current_layout = targetLay;
         if (root->_ioAccelVramCached) {
-            gm_ioaccel_vram_note_tex_layout(root, VK_IMAGE_LAYOUT_GENERAL);
+            gm_ioaccel_vram_note_tex_layout(root, targetLay);
         }
         root->_linearSubmitted = YES;
         root->_writtenDirty = NO;
         if (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-            layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+            layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+            layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
             root->_lastWriterWasGfxAttachment = NO;
         }
-        tex->_layout = VK_IMAGE_LAYOUT_GENERAL;
+        tex->_layout = targetLay;
         return;
     }
 
@@ -373,7 +381,9 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
     const bool hicDirty = atomic_exchange_explicit(&root->_hicHostDirty, false, memory_order_acq_rel);
 
-    if (unified && layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+    if (unified && layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
+        layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+        root->_layout != VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
         if (root->_layoutTracker.image != root->_img) {
             gm_dr_tracker_init(&root->_layoutTracker, root->_img, aspect, true);
             root->_layoutTracker.current_layout = root->_layout;
@@ -530,6 +540,11 @@ GARNET_INTERNAL VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureS
 
 GARNET_INTERNAL VkImageLayout rdna4_use_layout(RDNA4Texture *tex, VkImageLayout wanted) {
     RDNA4Texture *root = gm_tex_root(tex);
+    if (wanted == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT &&
+        RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
+        (!root || (root->_vkUsage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))) {
+        return VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    }
     if (RDNA4R.unifiedLayouts ||
         (root && (root->_bufLinear || root->_iosLinear || root->_ioAccelSharedVram)))
         return VK_IMAGE_LAYOUT_GENERAL;
@@ -826,10 +841,11 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, stVk, &sfp);
         twinHasSt = ((sfp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u);
     }
+    const BOOL descNonIdentitySwizzle = !rdna4swz_is_identity(gm_texture_swizzle(gm_descriptor_swizzle(d)));
     if (!isDS && !isBC && samples <= 1u) {
         if ((mu & MTLTextureUsageShaderWrite) && (baseHasSt || twinHasSt)) {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        } else if (mu == MTLTextureUsageUnknown && baseHasSt) {
+        } else if (mu == MTLTextureUsageUnknown && !descNonIdentitySwizzle && baseHasSt) {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
     }
@@ -837,13 +853,19 @@ GARNET_INTERNAL BOOL rdna4_heap_image_plan_make(MTLTextureDescriptor *d, BOOL fo
         if (mu & MTLTextureUsageRenderTarget) {
             usage |= isDS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                           : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
-        } else if (mu == MTLTextureUsageUnknown) {
+        } else if (mu == MTLTextureUsageUnknown && !descNonIdentitySwizzle) {
             const VkFormatFeatureFlags ff = rdna4_fmt_feats(f);
             if (isDS && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
                 usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
             } else if (!isDS && !is3D && !is1D && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
                 usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
             }
+        }
+        if (!isDS && d.storageMode != MTLStorageModeMemoryless &&
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+            RDNA4R.coreDev.feats.attachment_feedback_loop_layout &&
+            (rdna4_fmt_feats(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+            usage |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
         }
     }
 
@@ -1750,6 +1772,9 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
 
     VkImageUsageFlags linUsage = gm_ioaccel_vram_image_usage(
         writable ? true : false, wantStorageLin ? true : false);
+    if (writable && RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
+        linUsage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    }
 
     VkImageCreateFlags linFlags = 0u;
     if (d.usage & MTLTextureUsagePixelFormatView) {

@@ -141,7 +141,9 @@ GARNET_INTERNAL VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t 
     uint32_t effSamples = samples ? samples : 1u;
     uint32_t effColors = colorCount < 8u ? colorCount : 8u;
     VkImageLayout cLay = fetch
-        ? VK_IMAGE_LAYOUT_GENERAL
+        ? (RDNA4R.coreDev.feats.attachment_feedback_loop_layout
+            ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            : VK_IMAGE_LAYOUT_GENERAL)
         : rdna4_use_layout(nil, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     for (uint32_t i = 0u; i < effColors; ++i) {
         if (!colorFmts || colorFmts[i] == VK_FORMAT_UNDEFINED) {
@@ -153,7 +155,7 @@ GARNET_INTERNAL VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t 
         atts[n].initialLayout = cLay;
         atts[n].finalLayout = cLay;
         colorRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = cLay };
-        inputRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = VK_IMAGE_LAYOUT_GENERAL };
+        inputRefs[i] = (VkAttachmentReference){ .attachment = n, .layout = cLay };
         n++;
     }
     VkAttachmentReference dsRef = { .attachment = VK_ATTACHMENT_UNUSED, .layout = VK_IMAGE_LAYOUT_UNDEFINED };
@@ -889,15 +891,19 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             }
         }
 
-        for (uint32_t i = 0u; i < merged->nset0; ++i) {
-            if (merged->set0[i].source_kind == RDNA4X_V4_SET0_SRC_INPUT ||
-                merged->set0[i].vk_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
-                _fetch = YES;
-                if (merged->set0[i].slot_index + 1u > _fetchMax) {
-                    _fetchMax = merged->set0[i].slot_index + 1u;
-                }
-            }
+        int pushedFetch = 0;
+        if (rdna4x_v4_plan_detect_fetch(merged, &_fetchMax, &pushedFetch)) {
+            _fetch = YES;
         }
+        if (pushedFetch && !RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
+            if (vk->destroy_shader_module) {
+                if (vsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, vsMod, NULL);
+                if (fsMod != VK_NULL_HANDLE) vk->destroy_shader_module(RDNA4R.dev, fsMod, NULL);
+            }
+            if (err) *err = rdna4_err(59, @"framebuffer fetch requires VK_EXT_attachment_feedback_loop_layout");
+            return nil;
+        }
+        _fetchUsesFeedbackLoop = (pushedFetch != 0) ? YES : NO;
 
         VkFormat colorFmts[8];
         VkPipelineColorBlendAttachmentState blends[8];
@@ -1616,10 +1622,14 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .depthAttachmentFormat = (_dpf != MTLPixelFormatInvalid) ? dsFmt : VK_FORMAT_UNDEFINED,
             .stencilAttachmentFormat = (_spf != MTLPixelFormatInvalid) ? dsFmt : VK_FORMAT_UNDEFINED,
         };
+        VkPipelineCreateFlags psoFlags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
+        if (_fetch && RDNA4R.coreDev.feats.attachment_feedback_loop_layout) {
+            psoFlags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+        }
         VkGraphicsPipelineCreateInfo gci = {
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
             .pNext = useDynRender ? &prci : NULL,
-            .flags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u,
+            .flags = psoFlags,
             .stageCount = nStages,
             .pStages = stages,
             .pVertexInputState = _isTess ? &(VkPipelineVertexInputStateCreateInfo){
@@ -1950,6 +1960,7 @@ rpso_insert_cache:
 }
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
 - (BOOL)fetch { return _fetch; }
+- (BOOL)fetchUsesFeedbackLoop { return _fetchUsesFeedbackLoop; }
 - (uint32_t)fetchMax { return _fetchMax; }
 - (VkFormat)rdna4DSVk { return _dsVk; }
 - (uint32_t)rdna4SampleCount { return _pc.samples ? _pc.samples : 1u; }
