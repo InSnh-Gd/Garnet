@@ -1345,6 +1345,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     uint32_t _ioAccelResId;
     uint32_t _ioAccelBoHandle;
     uint32_t _ioAccelPitch;
+    uint32_t _ioAccelSwizzleMode;
     uint64_t _ioAccelBoSize;
     uint64_t _ioAccelSyncFenceToken;
     uint64_t _ioAccelSyncFenceVal;

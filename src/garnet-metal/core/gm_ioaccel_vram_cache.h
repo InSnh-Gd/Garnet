@@ -84,6 +84,8 @@ typedef struct {
     uint32_t           bo_handle;
     uint64_t           bo_size;
     uint32_t           vram_pitch;
+    uint32_t           swizzle_mode;
+    uint64_t           drm_modifier;
     VkImageUsageFlags  vk_usage;
     VkImageCreateFlags image_flags;
     bool               view_swz;

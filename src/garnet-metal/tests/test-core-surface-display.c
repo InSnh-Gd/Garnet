@@ -2560,6 +2560,106 @@ static void test_422_formats_and_simmetalhost_wait_sched(void) {
     assert(!gm_cb_sync_wait_sched_policy("Safari", NULL));
 }
 
+static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
+    /* 1. GARNET_TILED_SCANOUT default-ON policy with explicit =0 kill-switch. */
+    assert(gm_ioaccel_tiled_scanout_env_enabled(NULL));
+    assert(gm_ioaccel_tiled_scanout_env_enabled(""));
+    assert(gm_ioaccel_tiled_scanout_env_enabled("1"));
+    assert(gm_ioaccel_tiled_scanout_env_enabled("auto"));
+    assert(!gm_ioaccel_tiled_scanout_env_enabled("0"));
+
+    /* 2. Canonical AMD GFX12 64KB_2D DRM format modifier bit pattern (drm_fourcc.h). */
+    assert(GM_DRM_MOD_LINEAR == 0ull);
+    assert(GM_DRM_MOD_AMD_GFX12_64K_2D == UINT64_C(0x0200000000000305));
+
+    /* 3. Tile alignments and exact layout math across all supported BPP values. */
+    uint32_t wa = 0u, ha = 0u;
+    assert(gm_gfx12_64k_2d_tile_align(1u, &wa, &ha) && wa == 256u && ha == 256u);
+    assert(gm_gfx12_64k_2d_tile_align(2u, &wa, &ha) && wa == 256u && ha == 128u);
+    assert(gm_gfx12_64k_2d_tile_align(4u, &wa, &ha) && wa == 128u && ha == 128u);
+    assert(gm_gfx12_64k_2d_tile_align(8u, &wa, &ha) && wa == 128u && ha == 64u);
+    assert(gm_gfx12_64k_2d_tile_align(16u, &wa, &ha) && wa == 64u && ha == 64u);
+    assert(!gm_gfx12_64k_2d_tile_align(0u, &wa, &ha));
+    assert(!gm_gfx12_64k_2d_tile_align(3u, &wa, &ha));
+    assert(!gm_gfx12_64k_2d_tile_align(6u, &wa, &ha));
+    assert(!gm_gfx12_64k_2d_tile_align(32u, &wa, &ha));
+
+    uint32_t pitch = 0u, align_h = 0u;
+    uint64_t min_bytes = 0ull;
+    /* 2560x1600 4-BPP: 2560 aligned to 128 -> 10240 B; 1600 aligned to 128 -> 1664 px. */
+    assert(gm_gfx12_64k_2d_layout(2560u, 1600u, 4u, &pitch, &align_h, &min_bytes));
+    assert(pitch == 10240u && align_h == 1664u && min_bytes == 10240ull * 1664ull);
+    assert((min_bytes & 65535ull) == 0ull);
+    /* 2560x1600 8-BPP (FP16): 2560 aligned to 128 -> 20480 B; 1600 aligned to 64 -> 1600 px. */
+    assert(gm_gfx12_64k_2d_layout(2560u, 1600u, 8u, &pitch, &align_h, &min_bytes));
+    assert(pitch == 20480u && align_h == 1600u && min_bytes == 20480ull * 1600ull);
+    /* 3840x2160 4-BPP: 3840 aligned to 128 -> 15360 B; 2160 aligned to 128 -> 2176 px. */
+    assert(gm_gfx12_64k_2d_layout(3840u, 2160u, 4u, &pitch, &align_h, &min_bytes));
+    assert(pitch == 15360u && align_h == 2176u && min_bytes == 15360ull * 2176ull);
+    /* Non-tile-multiple window geometry (1446x1250 4-BPP): 1536x1280 tiles. */
+    assert(gm_gfx12_64k_2d_layout(1446u, 1250u, 4u, &pitch, &align_h, &min_bytes));
+    assert(pitch == 1536u * 4u && align_h == 1280u && min_bytes == (uint64_t)(1536u * 4u) * 1280ull);
+    /* Zero / overflow rejected cleanly. */
+    assert(!gm_gfx12_64k_2d_layout(0u, 1080u, 4u, &pitch, &align_h, &min_bytes));
+    assert(!gm_gfx12_64k_2d_layout(1920u, 0u, 4u, &pitch, &align_h, &min_bytes));
+    assert(!gm_gfx12_64k_2d_layout(UINT32_MAX, 16u, 4u, &pitch, &align_h, &min_bytes));
+    assert(!gm_gfx12_64k_2d_layout(16u, UINT32_MAX, 4u, &pitch, &align_h, &min_bytes));
+
+    /* 4. Status/swizzle decoding & modifier selection (linear, 64KB_2D, and fail-closed edges). */
+    const uint32_t st_linear = 0u;
+    const uint32_t st_tiled = (GM_IOACCEL_SWIZZLE_64KB_2D << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT);
+    uint32_t sw = 99u;
+    uint64_t mod = UINT64_MAX;
+
+    /* Linear works regardless of caller_allowed_tiled. */
+    assert(gm_ioaccel_import_select_modifier(st_linear, false, 2560u, 1600u, 4u,
+                                             10240u, 16384000ull, &sw, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_LINEAR && mod == GM_DRM_MOD_LINEAR);
+    assert(gm_ioaccel_import_select_modifier(st_linear, true, 2560u, 1600u, 4u,
+                                             10240u, 16384000ull, &sw, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_LINEAR && mod == GM_DRM_MOD_LINEAR);
+
+    /* Tiled SW_64KB_2D accepted when caller allowed it and pitch/BO size match. */
+    assert(gm_ioaccel_import_select_modifier(st_tiled, true, 2560u, 1600u, 4u,
+                                             10240u, 10240ull * 1664ull, &sw, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_64KB_2D && mod == GM_DRM_MOD_AMD_GFX12_64K_2D);
+    assert(gm_ioaccel_import_select_modifier(st_tiled, true, 2560u, 1600u, 8u,
+                                             20480u, 20480ull * 1600ull, &sw, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_64KB_2D && mod == GM_DRM_MOD_AMD_GFX12_64K_2D);
+
+    /* Fail closed: tiled returned when caller did NOT allow tiled (GARNET_TILED_SCANOUT=0). */
+    assert(!gm_ioaccel_import_select_modifier(st_tiled, false, 2560u, 1600u, 4u,
+                                              10240u, 10240ull * 1664ull, &sw, &mod));
+    /* Fail closed: undersized BO (linear size instead of 64KB_2D aligned height). */
+    assert(!gm_ioaccel_import_select_modifier(st_tiled, true, 2560u, 1600u, 4u,
+                                              10240u, 16384000ull, &sw, &mod));
+    /* Fail closed: mismatched pitch, non-page-aligned BO, error status bits, unknown swizzle. */
+    assert(!gm_ioaccel_import_select_modifier(st_tiled, true, 2560u, 1600u, 4u,
+                                              10496u, 10496ull * 1664ull, &sw, &mod));
+    assert(!gm_ioaccel_import_select_modifier(st_tiled, true, 2560u, 1600u, 4u,
+                                              10240u, 10240ull * 1664ull + 1024ull, &sw, &mod));
+    assert(!gm_ioaccel_import_select_modifier(st_tiled | 4u, true, 2560u, 1600u, 4u,
+                                              10240u, 10240ull * 1664ull, &sw, &mod));
+    assert(!gm_ioaccel_import_select_modifier((2u << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT), true,
+                                              2560u, 1600u, 4u, 10240u, 10240ull * 1664ull, &sw, &mod));
+    assert(!gm_ioaccel_import_select_modifier((4u << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT), true,
+                                              2560u, 1600u, 4u, 10240u, 10240ull * 1664ull, &sw, &mod));
+
+    /* 5. Production wiring check in garnet_textures.m: tiled modifier probe, import flag,
+     * and fail-closed linear-fallback guard (never bind VK_IMAGE_TILING_LINEAR to a tiled BO). */
+    char *tex_src = read_text_file_alloc("../garnet_textures.m");
+    if (!tex_src) tex_src = read_text_file_alloc("src/garnet-metal/garnet_textures.m");
+    assert(tex_src != NULL);
+    const char *imp_fn = strstr(tex_src, "static BOOL gm_ioaccel_vram_import_vk_resources(");
+    assert(imp_fn != NULL);
+    assert(strstr(tex_src, "GARNET_TILED_SCANOUT") != NULL);
+    assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D") != NULL);
+    assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D") != NULL);
+    assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier(") != NULL);
+    assert(strstr(imp_fn, "swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR") != NULL);
+    free(tex_src);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -2578,6 +2678,7 @@ int main(void) {
     test_ioaccel_tex_preflight_and_deferred_retire();
     test_ioaccel_vram_cache_staging_cache_and_import_preflight();
     test_ioaccel_vram_cache_hotfix_invariants();
+    test_ioaccel_tiled_64k_2d_policy_and_modifier();
     test_wait_scheduled_decoupling_ex();
     test_managed_parent_buf_view_and_texel_write_policy();
     test_blit_copy_image_compatible_and_whole_plan();

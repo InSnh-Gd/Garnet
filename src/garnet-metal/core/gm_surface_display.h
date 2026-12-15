@@ -555,6 +555,135 @@ static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
     return true;
 }
 
+/* GFX12 / DCN 4.01 ioaccel_vram swizzle modes (matches DML 2.1 and drm_fourcc.h). */
+#define GM_IOACCEL_SWIZZLE_LINEAR    0u
+#define GM_IOACCEL_SWIZZLE_64KB_2D   3u
+
+/* Canonical AMD GFX12 DRM format modifiers (drm_fourcc.h):
+ *   DRM_FORMAT_MOD_VENDOR_AMD (0x02) << 56 | TILE << 8 | TILE_VERSION (5 = GFX12). */
+#define GM_DRM_MOD_LINEAR            UINT64_C(0)
+#define GM_DRM_MOD_AMD_GFX12_64K_2D  ((UINT64_C(0x02) << 56) | (UINT64_C(3) << 8) | UINT64_C(5))
+
+/* Compatible ABI 2.2 import flag and packed status/swizzle decoding masks
+ * (kept in sync with src/garnet/src/GarnetNativeABI.h). */
+#ifndef RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D (1u << 2)
+#endif
+#ifndef RDNA4N_IOACCEL_STATUS_CODE_MASK
+#define RDNA4N_IOACCEL_STATUS_CODE_MASK    0xFFFFu
+#endif
+#ifndef RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT
+#define RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT 16u
+#endif
+#ifndef RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK
+#define RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK  0x7u
+#endif
+
+/* Default-ON 2D tiled ioaccel_vram scanout unless GARNET_TILED_SCANOUT=0 is set. */
+static inline bool gm_ioaccel_tiled_scanout_env_enabled(const char *env_val) {
+    return !(env_val && env_val[0] == '0' && env_val[1] == '\0');
+}
+
+/* GFX12 SW_64KB_2D tile pitch/height alignment in pixels (matches Mesa ac_surface.c). */
+static inline bool gm_gfx12_64k_2d_tile_align(uint32_t bpe,
+                                              uint32_t *out_w_align,
+                                              uint32_t *out_h_align) {
+    uint32_t wa = 0u, ha = 0u;
+    switch (bpe) {
+        case 1u:  wa = 256u; ha = 256u; break;
+        case 2u:  wa = 256u; ha = 128u; break;
+        case 4u:  wa = 128u; ha = 128u; break;
+        case 8u:  wa = 128u; ha =  64u; break;
+        case 16u: wa =  64u; ha =  64u; break;
+        default: return false;
+    }
+    if (out_w_align) *out_w_align = wa;
+    if (out_h_align) *out_h_align = ha;
+    return true;
+}
+
+/* Compute exact GFX12 SW_64KB_2D pitch (bytes), aligned height (px), and minimum BO size. */
+static inline bool gm_gfx12_64k_2d_layout(uint32_t width,
+                                          uint32_t height,
+                                          uint32_t bpe,
+                                          uint32_t *out_pitch_bytes,
+                                          uint32_t *out_aligned_height,
+                                          uint64_t *out_min_bytes) {
+    uint32_t wa = 0u, ha = 0u;
+    if (width == 0u || height == 0u || !gm_gfx12_64k_2d_tile_align(bpe, &wa, &ha)) {
+        return false;
+    }
+    if (width > UINT32_MAX - (wa - 1u) || height > UINT32_MAX - (ha - 1u)) {
+        return false;
+    }
+    const uint32_t pitch_px = (width + (wa - 1u)) & ~(wa - 1u);
+    const uint32_t aligned_h = (height + (ha - 1u)) & ~(ha - 1u);
+    const uint64_t pitch_bytes = (uint64_t)pitch_px * (uint64_t)bpe;
+    if (pitch_bytes == 0ull || pitch_bytes > UINT32_MAX) return false;
+    const uint64_t total_bytes = pitch_bytes * (uint64_t)aligned_h;
+    if (total_bytes / (uint64_t)aligned_h != pitch_bytes) return false;
+    if (out_pitch_bytes) *out_pitch_bytes = (uint32_t)pitch_bytes;
+    if (out_aligned_height) *out_aligned_height = aligned_h;
+    if (out_min_bytes) *out_min_bytes = total_bytes;
+    return true;
+}
+
+static inline uint32_t gm_ioaccel_import_status_code(uint32_t raw_status) {
+    return raw_status & RDNA4N_IOACCEL_STATUS_CODE_MASK;
+}
+
+static inline uint32_t gm_ioaccel_import_status_swizzle(uint32_t raw_status) {
+    return (raw_status >> RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT) & RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK;
+}
+
+/* Validate kernel-returned RDNA4N_SEL_IOACCEL_RES_IMPORT status/geometry and select the
+ * matching DRM format modifier (linear or GFX12 64KB_2D). Fails closed on any mismatch. */
+static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
+                                                     bool caller_allowed_tiled,
+                                                     uint32_t width,
+                                                     uint32_t height,
+                                                     uint32_t bpe,
+                                                     uint32_t vram_pitch,
+                                                     uint64_t bo_size,
+                                                     uint32_t *out_swizzle,
+                                                     uint64_t *out_drm_modifier) {
+    if (gm_ioaccel_import_status_code(raw_status) != 0u) {
+        return false;
+    }
+    if (width == 0u || height == 0u || bpe == 0u || bo_size == 0ull || (bo_size & 4095ull) != 0ull) {
+        return false;
+    }
+    const uint32_t sw = gm_ioaccel_import_status_swizzle(raw_status);
+    if (sw == GM_IOACCEL_SWIZZLE_LINEAR) {
+        const uint64_t min_pitch = (uint64_t)width * (uint64_t)bpe;
+        if (min_pitch == 0ull || (uint64_t)vram_pitch < min_pitch || (vram_pitch & 255u) != 0u) {
+            return false;
+        }
+        const uint64_t min_bytes = (uint64_t)vram_pitch * (uint64_t)height;
+        if (min_bytes / (uint64_t)height != (uint64_t)vram_pitch || bo_size < min_bytes) {
+            return false;
+        }
+        if (out_swizzle) *out_swizzle = GM_IOACCEL_SWIZZLE_LINEAR;
+        if (out_drm_modifier) *out_drm_modifier = GM_DRM_MOD_LINEAR;
+        return true;
+    }
+    if (sw == GM_IOACCEL_SWIZZLE_64KB_2D) {
+        if (!caller_allowed_tiled) return false;
+        uint32_t exp_pitch = 0u, aligned_h = 0u;
+        uint64_t min_bytes = 0ull;
+        if (!gm_gfx12_64k_2d_layout(width, height, bpe, &exp_pitch, &aligned_h, &min_bytes)) {
+            return false;
+        }
+        if (vram_pitch != exp_pitch || (vram_pitch & 255u) != 0u || bo_size < min_bytes) {
+            return false;
+        }
+        if (out_swizzle) *out_swizzle = GM_IOACCEL_SWIZZLE_64KB_2D;
+        if (out_drm_modifier) *out_drm_modifier = GM_DRM_MOD_AMD_GFX12_64K_2D;
+        return true;
+    }
+    return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

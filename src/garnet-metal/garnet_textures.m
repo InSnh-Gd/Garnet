@@ -1483,6 +1483,7 @@ static pthread_once_t              g_ioAccelVramCachesOnce = PTHREAD_ONCE_INIT;
 static _Atomic bool                g_ioAccelVramCachesInited = false;
 static BOOL                        g_ioAccelVramCacheEnabled = YES;
 static BOOL                        g_iosStagingCacheEnabled = YES;
+static BOOL                        g_ioAccelTiledScanoutEnabled = YES;
 static gm_ioaccel_vram_cache_t     g_ioAccelVramCache;
 static gm_ioaccel_vram_neg_cache_t g_ioAccelVramNegCache;
 static gm_ios_staging_cache_t      g_iosStagingCache;
@@ -1649,6 +1650,7 @@ static void gm_ioaccel_vram_caches_atexit(void) {
 static void gm_ioaccel_vram_caches_init_once(void) {
     g_ioAccelVramCacheEnabled = gm_ioaccel_vram_cache_env_enabled(garnet_getenv("GARNET_NO_IOACCEL_VRAM_CACHE")) ? YES : NO;
     g_iosStagingCacheEnabled = gm_ioaccel_vram_cache_env_enabled(garnet_getenv("GARNET_NO_IOS_STAGING_CACHE")) ? YES : NO;
+    g_ioAccelTiledScanoutEnabled = gm_ioaccel_tiled_scanout_env_enabled(garnet_getenv("GARNET_TILED_SCANOUT")) ? YES : NO;
     dispatch_queue_attr_t rattr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     g_ioAccelReclaimQ = dispatch_queue_create("org.garnet.metal.ioaccel-reclaim", rattr);
@@ -1740,41 +1742,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
     const BOOL writable = gm_ioaccel_vram_import_kernel_writable((uint32_t)d.usage) ? YES : NO;
     const BOOL gpuWritable = gm_ioaccel_vram_import_gpu_writable((uint32_t)d.usage) ? YES : NO;
     const BOOL expectCpu = (curSeed != 0u) || ((d.usage & MTLTextureUsageRenderTarget) == 0u);
-
-    struct rdna4n_ioaccel_res_import_in impIn;
-    memset(&impIn, 0, sizeof(impIn));
-    impIn.iosurface_id = iosId;
-    impIn.ioaccel_resource_id = resId;
-    impIn.cur_seed = curSeed;
-    impIn.flags = (writable ? RDNA4N_IOACCEL_IMPORT_F_WRITABLE : 0u) |
-                  (expectCpu ? RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS : 0u);
-    impIn.width = (uint32_t)texW;
-    impIn.height = (uint32_t)texH;
-    impIn.bpr = (uint32_t)pbpr;
-
-    struct rdna4n_ioaccel_res_import_out impOut;
-    memset(&impOut, 0, sizeof(impOut));
-    size_t impOutSz = sizeof(impOut);
-    const uint32_t minPitch = (uint32_t)(texW * (fmt->bpp ?: 4u));
-    int rc = RDNA4R.radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_IMPORT,
-                                   NULL, 0u, &impIn, sizeof(impIn),
-                                   NULL, NULL, &impOut, &impOutSz);
-    if (rc != 0 || impOutSz != sizeof(impOut) ||
-        impOut.status != RDNA4N_IOACCEL_RES_OK ||
-        impOut.bo_handle == 0u || impOut.bo_size == 0ull ||
-        impOut.vram_pitch < minPitch || (impOut.vram_pitch & 255u) != 0u) {
-        if (outImportIoctlFailed) *outImportIoctlFailed = YES;
-        return NO;
-    }
-
-    /* Transfer bo_handle ownership immediately into RADV VkDeviceMemory so any
-     * subsequent error cleans up via vkFreeMemory (zero session BO leaks). */
-    VkDeviceMemory vramMem = VK_NULL_HANDLE;
-    VkResult ir = RDNA4R.radvImportVramBo(RDNA4R.dev, impOut.bo_handle, impOut.bo_size,
-                                          gpuWritable ? true : false, &vramMem);
-    if (ir != VK_SUCCESS || vramMem == VK_NULL_HANDLE) return NO;
-
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+
     VkImageUsageFlags linUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1813,42 +1782,124 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
         .initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
     };
 
+    /* Probe GFX12 SW_64KB_2D modifier support before advertising ALLOW_TILED_64K_2D to the
+     * kernel so RADV never rejects a format/usage combination on a kernel-tiled BO. */
+    const uint32_t bpe = fmt->bpp ? (uint32_t)fmt->bpp : 4u;
+    BOOL allowTiled = NO;
+    VkImageCreateFlags tiledFlags = lic.flags;
+    if (g_ioAccelTiledScanoutEnabled && RDNA4R.drmModExt && vk->get_pd_image_format_properties2 &&
+        gm_gfx12_64k_2d_layout((uint32_t)texW, (uint32_t)texH, bpe, NULL, NULL, NULL)) {
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT tModQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+            .drmFormatModifier = GM_DRM_MOD_AMD_GFX12_64K_2D,
+            .sharingMode = lic.sharingMode,
+            .queueFamilyIndexCount = lic.queueFamilyIndexCount,
+            .pQueueFamilyIndices = lic.pQueueFamilyIndices,
+        };
+        VkPhysicalDeviceImageFormatInfo2 tFmtQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &tModQuery,
+            .format = lic.format,
+            .type = lic.imageType,
+            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            .usage = lic.usage,
+            .flags = tiledFlags,
+        };
+        VkImageFormatProperties2 tFmtProps = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        };
+        VkResult tqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &tFmtQuery, &tFmtProps);
+        if (tqr != VK_SUCCESS && !(d.usage & MTLTextureUsagePixelFormatView) &&
+            (tiledFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+            tiledFlags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            tFmtQuery.flags = tiledFlags;
+            tqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &tFmtQuery, &tFmtProps);
+        }
+        if (tqr == VK_SUCCESS) {
+            allowTiled = YES;
+        }
+    }
+
+    struct rdna4n_ioaccel_res_import_in impIn;
+    memset(&impIn, 0, sizeof(impIn));
+    impIn.iosurface_id = iosId;
+    impIn.ioaccel_resource_id = resId;
+    impIn.cur_seed = curSeed;
+    impIn.flags = (writable ? RDNA4N_IOACCEL_IMPORT_F_WRITABLE : 0u) |
+                  (expectCpu ? RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS : 0u) |
+                  (allowTiled ? RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D : 0u);
+    impIn.width = (uint32_t)texW;
+    impIn.height = (uint32_t)texH;
+    impIn.bpr = (uint32_t)pbpr;
+
+    struct rdna4n_ioaccel_res_import_out impOut;
+    memset(&impOut, 0, sizeof(impOut));
+    size_t impOutSz = sizeof(impOut);
+    int rc = RDNA4R.radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_IMPORT,
+                                   NULL, 0u, &impIn, sizeof(impIn),
+                                   NULL, NULL, &impOut, &impOutSz);
+    uint32_t swizzleMode = GM_IOACCEL_SWIZZLE_LINEAR;
+    uint64_t drmModifier = GM_DRM_MOD_LINEAR;
+    if (rc != 0 || impOutSz != sizeof(impOut) ||
+        impOut.bo_handle == 0u ||
+        !gm_ioaccel_import_select_modifier(impOut.status, allowTiled ? true : false,
+                                           (uint32_t)texW, (uint32_t)texH, bpe,
+                                           impOut.vram_pitch, impOut.bo_size,
+                                           &swizzleMode, &drmModifier)) {
+        if (outImportIoctlFailed) *outImportIoctlFailed = YES;
+        return NO;
+    }
+
+    /* Transfer bo_handle ownership immediately into RADV VkDeviceMemory so any
+     * subsequent error cleans up via vkFreeMemory (zero session BO leaks). */
+    VkDeviceMemory vramMem = VK_NULL_HANDLE;
+    VkResult ir = RDNA4R.radvImportVramBo(RDNA4R.dev, impOut.bo_handle, impOut.bo_size,
+                                          gpuWritable ? true : false, &vramMem);
+    if (ir != VK_SUCCESS || vramMem == VK_NULL_HANDLE) return NO;
+
     VkImage img = VK_NULL_HANDLE;
     VkSubresourceLayout sl;
     memset(&sl, 0, sizeof(sl));
     VkMemoryRequirements mr;
     memset(&mr, 0, sizeof(mr));
 
-    /* Create VkImage directly with DRM_FORMAT_MOD_LINEAR + kernel vram_pitch when supported
-     * to avoid a wasted probe vkCreateImage + vkDestroyImage on every resize frame. */
+    /* Create VkImage directly with the kernel-selected DRM format modifier (SW_64KB_2D or
+     * DRM_FORMAT_MOD_LINEAR) + kernel vram_pitch when supported. */
     if (RDNA4R.drmModExt && vk->get_pd_image_format_properties2) {
-        VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-            .drmFormatModifier = 0ull,
-            .sharingMode = lic.sharingMode,
-            .queueFamilyIndexCount = lic.queueFamilyIndexCount,
-            .pQueueFamilyIndices = lic.pQueueFamilyIndices,
-        };
-        VkPhysicalDeviceImageFormatInfo2 fmtQuery = {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-            .pNext = &modQuery,
-            .format = lic.format,
-            .type = lic.imageType,
-            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-            .usage = lic.usage,
-            .flags = lic.flags,
-        };
-        VkImageFormatProperties2 fmtProps = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-        };
-        VkResult mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
-        if (mqr != VK_SUCCESS && !(d.usage & MTLTextureUsagePixelFormatView) &&
-            (lic.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
-            lic.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-            fmtQuery.flags = lic.flags;
-            mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+        BOOL modSupported = NO;
+        if (swizzleMode == GM_IOACCEL_SWIZZLE_64KB_2D) {
+            lic.flags = tiledFlags;
+            modSupported = allowTiled;
+        } else {
+            VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+                .drmFormatModifier = drmModifier,
+                .sharingMode = lic.sharingMode,
+                .queueFamilyIndexCount = lic.queueFamilyIndexCount,
+                .pQueueFamilyIndices = lic.pQueueFamilyIndices,
+            };
+            VkPhysicalDeviceImageFormatInfo2 fmtQuery = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+                .pNext = &modQuery,
+                .format = lic.format,
+                .type = lic.imageType,
+                .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+                .usage = lic.usage,
+                .flags = lic.flags,
+            };
+            VkImageFormatProperties2 fmtProps = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            };
+            VkResult mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+            if (mqr != VK_SUCCESS && !(d.usage & MTLTextureUsagePixelFormatView) &&
+                (lic.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+                lic.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+                fmtQuery.flags = lic.flags;
+                mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+            }
+            modSupported = (mqr == VK_SUCCESS) ? YES : NO;
         }
-        if (mqr == VK_SUCCESS) {
+        if (modSupported) {
             VkSubresourceLayout planeLayout = {
                 .offset = 0u,
                 .size = 0u,
@@ -1856,7 +1907,7 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
             };
             VkImageDrmFormatModifierExplicitCreateInfoEXT modInfo = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-                .drmFormatModifier = 0ull,
+                .drmFormatModifier = drmModifier,
                 .drmFormatModifierPlaneCount = 1u,
                 .pPlaneLayouts = &planeLayout,
             };
@@ -1872,7 +1923,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
         }
     }
 
-    if (img == VK_NULL_HANDLE &&
+    /* Fail closed on tiled BOs: never fall back to VK_IMAGE_TILING_LINEAR when swizzle != LINEAR. */
+    if (img == VK_NULL_HANDLE && swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR &&
         vk->create_image(RDNA4R.dev, &lic, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE) {
         VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
         vk->get_image_subresource_layout(RDNA4R.dev, img, &sr, &sl);
@@ -1909,6 +1961,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
             outVal->bo_handle = impOut.bo_handle;
             outVal->bo_size = impOut.bo_size;
             outVal->vram_pitch = impOut.vram_pitch;
+            outVal->swizzle_mode = swizzleMode;
+            outVal->drm_modifier = drmModifier;
             outVal->vk_usage = linUsage;
             outVal->image_flags = lic.flags;
             outVal->view_swz = !rdna4_is_identity_map(&cm);
@@ -2676,6 +2730,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_ioAccelResId = val->ioaccel_resource_id;
     tex->_ioAccelBoHandle = val->bo_handle;
     tex->_ioAccelPitch = val->vram_pitch;
+    tex->_ioAccelSwizzleMode = val->swizzle_mode;
     tex->_ioAccelBoSize = val->bo_size;
     tex->_ioAccelSyncFenceToken = val->sync_fence_token;
     tex->_ioAccelSyncFenceVal = val->sync_fence_val;
