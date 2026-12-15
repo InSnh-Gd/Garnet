@@ -1173,13 +1173,16 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         RDNA4Buffer *b = st->buf[i].b;
         if (!b) continue;
         RDNA4Heap *hp = [b->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)b->_hpHeap : nil;
-        const uint64_t memId = b->_mem.mem
-            ? (uint64_t)(uintptr_t)b->_mem.mem
-            : (b->_hasManaged && b->_managed.vram_mem ? (uint64_t)(uintptr_t)b->_managed.vram_mem : 0ull);
+        const BOOL useManagedVram = (b->_mem.mem == VK_NULL_HANDLE && b->_hasManaged &&
+                                     b->_managed.vram_mem.mem != VK_NULL_HANDLE);
+        const VkDeviceMemory rawMem = useManagedVram ? b->_managed.vram_mem.mem : b->_mem.mem;
+        const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+        const uint64_t allocOff = useManagedVram ? (uint64_t)b->_managed.vram_mem.offset : (uint64_t)b->_mem.off;
+        const uint64_t allocSz  = useManagedVram ? (uint64_t)b->_managed.vram_mem.size : (uint64_t)b->_mem.size;
         const uint64_t bindOff = st->buf[i].off;
         const uint64_t remLen = (st->buf[i].len > bindOff) ? (st->buf[i].len - bindOff) : 0ull;
-        const uint64_t memOff = memId ? ((uint64_t)b->_mem.off + (uint64_t)b->_vkoff + bindOff) : 0ull;
-        const uint64_t memSz  = memId ? (remLen ? remLen : (uint64_t)b->_mem.size) : 0ull;
+        const uint64_t memOff = memId ? (allocOff + (uint64_t)b->_vkoff + bindOff) : 0ull;
+        const uint64_t memSz  = memId ? (remLen ? remLen : allocSz) : 0ull;
         const bool isWrite = (((readonlySlots >> i) & 1u) == 0u) && !b->_hostReadOnly;
         outAccesses[n++] = (gm_hazard_access_t){
             .res_id = b->_resUid ? b->_resUid : (uint64_t)(uintptr_t)b,
@@ -1198,10 +1201,12 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
 
     if (indirect && indBuf && n < maxAccesses) {
         RDNA4Heap *hp = [indBuf->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)indBuf->_hpHeap : nil;
-        const uint64_t memId = indBuf->_mem.mem
-            ? (uint64_t)(uintptr_t)indBuf->_mem.mem
-            : (indBuf->_hasManaged && indBuf->_managed.vram_mem ? (uint64_t)(uintptr_t)indBuf->_managed.vram_mem : 0ull);
-        const uint64_t memOff = memId ? ((uint64_t)indBuf->_mem.off + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
+        const BOOL useManagedVram = (indBuf->_mem.mem == VK_NULL_HANDLE && indBuf->_hasManaged &&
+                                     indBuf->_managed.vram_mem.mem != VK_NULL_HANDLE);
+        const VkDeviceMemory rawMem = useManagedVram ? indBuf->_managed.vram_mem.mem : indBuf->_mem.mem;
+        const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+        const uint64_t allocOff = useManagedVram ? (uint64_t)indBuf->_managed.vram_mem.offset : (uint64_t)indBuf->_mem.off;
+        const uint64_t memOff = memId ? (allocOff + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
         outAccesses[n++] = (gm_hazard_access_t){
             .res_id = indBuf->_resUid ? indBuf->_resUid : (uint64_t)(uintptr_t)indBuf,
             .mem_id = memId,
@@ -1230,12 +1235,17 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
             if (root->_parentBuf) {
                 RDNA4Buffer *pb = root->_parentBuf;
                 RDNA4Heap *hp = [pb->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)pb->_hpHeap : nil;
-                const uint64_t memId = pb->_mem.mem ? (uint64_t)(uintptr_t)pb->_mem.mem : 0ull;
+                const BOOL useManagedVram = (pb->_mem.mem == VK_NULL_HANDLE && pb->_hasManaged &&
+                                             pb->_managed.vram_mem.mem != VK_NULL_HANDLE);
+                const VkDeviceMemory rawMem = useManagedVram ? pb->_managed.vram_mem.mem : pb->_mem.mem;
+                const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+                const uint64_t allocOff = useManagedVram ? (uint64_t)pb->_managed.vram_mem.offset : (uint64_t)pb->_mem.off;
+                const uint64_t allocSz  = useManagedVram ? (uint64_t)pb->_managed.vram_mem.size : (uint64_t)pb->_mem.size;
                 outAccesses[n++] = (gm_hazard_access_t){
                     .res_id = pb->_resUid ? pb->_resUid : (uint64_t)(uintptr_t)pb,
                     .mem_id = memId,
-                    .mem_offset = memId ? ((uint64_t)pb->_mem.off + (uint64_t)pb->_vkoff + (uint64_t)root->_bufOff) : 0ull,
-                    .mem_size = memId ? (uint64_t)(pb->_len > root->_bufOff ? (pb->_len - root->_bufOff) : pb->_mem.size) : 0ull,
+                    .mem_offset = memId ? (allocOff + (uint64_t)pb->_vkoff + (uint64_t)root->_bufOff) : 0ull,
+                    .mem_size = memId ? (uint64_t)(pb->_len > root->_bufOff ? (pb->_len - root->_bufOff) : allocSz) : 0ull,
                     .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
                     .heap_offset = hp ? (uint64_t)pb->_hpOff : 0ull,
                     .heap_size = hp ? (uint64_t)(pb->_hpSize ? pb->_hpSize : pb->_len) : 0ull,

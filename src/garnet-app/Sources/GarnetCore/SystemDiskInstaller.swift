@@ -462,19 +462,19 @@ public enum SystemDiskInstaller {
         for p in [pathA, pathB] {
             var st = stat()
             guard lstat(p, &st) == 0 else {
-                throw SystemInstallError.ioFailed("swap-dir target does not exist: \(p)")
+                throw SystemInstallError.transactionFailed("swap-dir target does not exist: \(p)")
             }
             guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw SystemInstallError.ioFailed("swap-dir target must be a regular directory (not symlink/file): \(p)")
+                throw SystemInstallError.transactionFailed("swap-dir target must be a regular directory (not symlink/file): \(p)")
             }
         }
         #if canImport(Darwin)
         if renamex_np(pathA, pathB, UInt32(RENAME_SWAP)) != 0 {
             let err = errno
-            throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) failed for \(pathA) <-> \(pathB): \(String(cString: strerror(err))) (errno=\(err))")
+            throw SystemInstallError.transactionFailed("renamex_np(RENAME_SWAP) failed for \(pathA) <-> \(pathB): \(String(cString: strerror(err))) (errno=\(err))")
         }
         #else
-        throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) is only supported on macOS")
+        throw SystemInstallError.transactionFailed("renamex_np(RENAME_SWAP) is only supported on macOS")
         #endif
     }
 
