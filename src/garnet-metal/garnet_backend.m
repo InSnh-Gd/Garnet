@@ -1193,6 +1193,7 @@ GARNET_INTERNAL void rdna4_pc_maybe_save_after_compile(uint64_t elapsedNs, const
 }
 
 static void gm_atexit_flush_pipecache(void) {
+    rdna4_pretranslate_shutdown_all();
     if (RDNA4R.ok && RDNA4R.cachePlan.disk_writes_allowed) {
         (void)gm_pipecache_flush_sync(&RDNA4R.coreDev);
     }

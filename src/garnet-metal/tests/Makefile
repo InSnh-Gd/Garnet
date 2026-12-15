@@ -30,6 +30,7 @@ CORE_TESTS := \
   test-core-memory-managed \
   test-core-pipeline-core \
   test-core-pipeline-wmma \
+  test-core-pretranslate \
   test-core-res-sync \
   test-core-sdma-blit \
   test-core-shader-object \

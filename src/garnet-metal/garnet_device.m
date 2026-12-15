@@ -967,6 +967,10 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     } else {
         rdna4_attach_video_bridge();
     }
+    if (!_pretranslateRetained) {
+        rdna4_pretranslate_retain_device();
+        _pretranslateRetained = YES;
+    }
 }
 
 - (instancetype)initWithAcceleratorPort:(uint32_t)port {
@@ -990,6 +994,10 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (void)dealloc {
+    if (_pretranslateRetained) {
+        rdna4_pretranslate_release_device();
+        _pretranslateRetained = NO;
+    }
     if (_mslCacheInited) {
         garnet_msl_cache_destroy(&_mslCache);
         _mslCacheInited = NO;
@@ -1930,6 +1938,30 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     });
 }
 
+- (id<MTLLibrary>)newDefaultLibrary {
+    id<MTLLibrary> lib = [super newDefaultLibrary];
+    if (lib) rdna4_pretranslate_enqueue_library(lib);
+    return lib;
+}
+
+- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+    id<MTLLibrary> lib = [super newDefaultLibraryWithBundle:bundle error:error];
+    if (lib) rdna4_pretranslate_enqueue_library(lib);
+    return lib;
+}
+
+- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+    id<MTLLibrary> lib = [super newLibraryWithData:data error:error];
+    if (lib) rdna4_pretranslate_enqueue_library(lib);
+    return lib;
+}
+
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+    id<MTLLibrary> lib = [super newLibraryWithFile:filepath error:error];
+    if (lib) rdna4_pretranslate_enqueue_library(lib);
+    return lib;
+}
+
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
     if (error) *error = nil;
 #if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && \
@@ -1944,10 +1976,15 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
                 return [super newLibraryWithURL:url error:superErr];
             },
             &handled, error);
-        if (handled) return mlLib;
+        if (handled) {
+            if (mlLib) rdna4_pretranslate_enqueue_library(mlLib);
+            return mlLib;
+        }
     }
 #endif
-    return [super newLibraryWithURL:url error:error];
+    id<MTLLibrary> lib = [super newLibraryWithURL:url error:error];
+    if (lib) rdna4_pretranslate_enqueue_library(lib);
+    return lib;
 }
 
 /* ---- Render, Mesh, & Compute Pipelines ---- */

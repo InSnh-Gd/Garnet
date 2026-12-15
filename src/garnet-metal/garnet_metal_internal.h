@@ -201,6 +201,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_desc_buffer.h"
 #include "core/gm_hotpath_dispatch.h"
 #include "core/gm_hazard.h"
+#include "core/gm_pretranslate.h"
 
 /* Pre-merge 'GRNT' ABI 2.2 mirror matching src/garnet/src/GarnetNativeABI.h byte-for-byte.
  * Skipped automatically once GarnetNativeABI.h defines RDNA4N_CAP_IOACCEL_RES. */
@@ -691,6 +692,7 @@ typedef struct {
     gm_pipeline_mgr_t     pipeMgr;
     gm_sampler_mgr_t      samplerMgr;
     gm_shader_xlate_ctx_t xlateCtx;
+    gm_pretranslate_pool_t pretranslate;
     gm_bindless_heap_t    bindlessHeap;
     gm_bindless_heap_t    samplerBindlessHeap;
     gm_cache_tier_plan_t  cachePlan;
@@ -951,6 +953,9 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
 
 @interface _MTLDevice : NSObject
 - (id)compiler;
+- (id<MTLLibrary>)newDefaultLibrary;
+- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle
+                                        error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
                                options:(MTLCompileOptions *)options
                                  error:(NSError **)error;
@@ -958,6 +963,8 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
                                error:(NSError **)error;
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url
                               error:(NSError **)error;
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath
+                               error:(NSError **)error;
 @end
 
 @interface MTLIOAccelDevice : _MTLDevice
@@ -995,6 +1002,10 @@ GARNET_INTERNAL_EXTERN void rdna4_add_protocols(Class cls, const char * const *n
 GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha(id<MTLFunction> fn);
 GARNET_INTERNAL_EXTERN NSString *rdna4_fn_sha_with_opts(id<MTLFunction> fn, uint32_t extraOptFlags);
 GARNET_INTERNAL_EXTERN NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn);
+GARNET_INTERNAL_EXTERN void rdna4_pretranslate_retain_device(void);
+GARNET_INTERNAL_EXTERN void rdna4_pretranslate_release_device(void);
+GARNET_INTERNAL_EXTERN void rdna4_pretranslate_shutdown_all(void);
+GARNET_INTERNAL_EXTERN void rdna4_pretranslate_enqueue_library(id<MTLLibrary> lib);
 GARNET_INTERNAL_EXTERN BOOL rdna4_number_u64(CFTypeRef value, uint64_t *out);
 
 /* Resource & sync cross-TU helpers. */
@@ -1638,6 +1649,7 @@ enum {
     BOOL _gpuReady;
     garnet_msl_cache_t _mslCache;
     BOOL _mslCacheInited;
+    BOOL _pretranslateRetained;
     pthread_mutex_t _mslMu;
     BOOL _mslMuInited;
     char _mslDeviceTag[96];
