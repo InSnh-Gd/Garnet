@@ -6142,8 +6142,19 @@ struct GarnetCoreTestsRunner {
         let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
 
         // Build v1 and v2 payloads with GarnetMetal.bundle, GarnetVADriver.bundle, and externalized firmware/.
+        func markExternalFirmware(at payloadRoot: URL) throws {
+            for rel in ["Garnet.kext/Contents/Info.plist", "optional/bootkc/Garnet.kext/Contents/Info.plist"] {
+                let plistURL = payloadRoot.appendingPathComponent(rel)
+                guard fm.fileExists(atPath: plistURL.path) else { continue }
+                var plistObj = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil) as! [String: Any]
+                plistObj["GarnetExternalFirmware"] = true
+                try PropertyListSerialization.data(fromPropertyList: plistObj, format: .xml, options: 0).write(to: plistURL)
+            }
+        }
+
         let payloadV1 = root.appendingPathComponent("payload-v1")
         try makeCompleteReleasePayload(at: payloadV1, fingerprint: fp, includeVADriver: true, version: "0.2.6-b1")
+        try markExternalFirmware(at: payloadV1)
         let fwV1Dir = payloadV1.appendingPathComponent("firmware")
         try fm.createDirectory(at: fwV1Dir, withIntermediateDirectories: true)
         let fwV1Blob = Data("v1-psp-firmware-blob".utf8)
@@ -6154,6 +6165,7 @@ struct GarnetCoreTestsRunner {
 
         let payloadV2 = root.appendingPathComponent("payload-v2")
         try makeCompleteReleasePayload(at: payloadV2, fingerprint: fp, includeVADriver: true, version: "0.2.6-b2")
+        try markExternalFirmware(at: payloadV2)
         let fwV2Dir = payloadV2.appendingPathComponent("firmware")
         try fm.createDirectory(at: fwV2Dir, withIntermediateDirectories: true)
         let fwV2Blob = Data("v2-psp-firmware-blob".utf8)
