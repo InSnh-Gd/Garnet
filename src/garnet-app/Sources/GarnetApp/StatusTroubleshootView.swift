@@ -11,6 +11,15 @@ struct StatusTroubleshootView: View {
     @State private var showClearDenylistConfirm: Bool = false
     @State private var fanTargetPct: Double = 50.0
     @State private var fanSliderInitialized: Bool = false
+    @State private var odCurveSpecText: String = ""
+    @State private var odCurveInitialized: Bool = false
+    @State private var odCurveValidationError: String? = nil
+    @State private var odZeroRpmEnable: Bool = false
+    @State private var odZeroRpmStopTempC: Int = 0
+    @State private var odZeroRpmHysteresisC: Int = 0
+    @State private var odZeroRpmInitialized: Bool = false
+    @State private var odPptOffsetPct: Double = 0.0
+    @State private var odPptInitialized: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -559,7 +568,190 @@ struct StatusTroubleshootView: View {
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
+
+            if let od = fan.od, od.available {
+                overDriveControlsSection(od)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func overDriveControlsSection(_ od: GarnetOdSnapshot) -> some View {
+        let defaultCurveSpec = od.curvePoints.isEmpty
+            ? ""
+            : GarnetFanCurve(points: od.curvePoints).formatSpec()
+        let activeCurveSpec = odCurveInitialized ? odCurveSpecText : defaultCurveSpec
+        let safeStopMax = min(od.tempMaxC, GarnetFanControl.safeZeroRpmStopMaxC)
+        let stopLo = min(od.tempMinC, safeStopMax)
+        let stopHi = max(stopLo, safeStopMax)
+        let activeZeroEnable = odZeroRpmInitialized ? odZeroRpmEnable : od.zeroRpmEnable
+        let activeStopTemp = min(stopHi, max(stopLo, odZeroRpmInitialized ? odZeroRpmStopTempC : (od.zeroRpmStopTempC > 0 ? od.zeroRpmStopTempC : od.baselineZeroRpmStopTempC)))
+        let activeHyst = min(GarnetFanControl.maxZeroRpmHysteresisC, max(0, odZeroRpmInitialized ? odZeroRpmHysteresisC : od.zeroRpmHysteresisC))
+        let pptLo = Double(od.pptMinPct)
+        let pptHi = Double(max(od.pptMinPct + 1, od.pptMaxPct))
+        let activePpt = min(pptHi, max(pptLo, odPptInitialized ? odPptOffsetPct : Double(od.pptOffsetPct)))
+
+        DisclosureGroup("Advanced: 5-Point Fan Curve, Zero-RPM Hysteresis & PPT Limit") {
+            VStack(alignment: .leading, spacing: 10) {
+                if od.allowed && od.fanCurveSupported {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("5-Point Fan Curve (tempC:pwmPct, live limits \(od.tempMinC)..\(od.tempMaxC)C, \(od.pwmMinPct)..\(od.pwmMaxPct)%)")
+                            .font(.caption).bold()
+                        HStack(spacing: 8) {
+                            TextField(
+                                "40:25,55:35,70:55,80:75,90:100",
+                                text: Binding(
+                                    get: { activeCurveSpec },
+                                    set: {
+                                        odCurveInitialized = true
+                                        odCurveSpecText = $0
+                                        odCurveValidationError = nil
+                                    }
+                                )
+                            )
+                            .font(.system(.caption, design: .monospaced))
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(model.isBusy)
+
+                            Button("Apply Curve") {
+                                do {
+                                    let parsed = try GarnetFanControl.parseFanCurveSpec(activeCurveSpec)
+                                    try GarnetFanControl.validateFanCurve(
+                                        parsed,
+                                        tempMin: od.tempMinC,
+                                        tempMax: od.tempMaxC,
+                                        pwmMin: od.pwmMinPct,
+                                        pwmMax: od.pwmMaxPct
+                                    )
+                                    odCurveValidationError = nil
+                                    model.setFanCurve(parsed)
+                                } catch {
+                                    odCurveValidationError = error.localizedDescription
+                                }
+                            }
+                            .disabled(model.isBusy)
+                        }
+                        if let err = odCurveValidationError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundColor(.red)
+                        }
+                    }
+                }
+
+                if od.allowed && od.zeroRpmSupported {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Zero-RPM Hysteresis (live stop bounds \(stopLo)..\(stopHi)C, stock \(od.baselineZeroRpmStopTempC)C)")
+                            .font(.caption).bold()
+                        HStack(spacing: 12) {
+                            Toggle("Enable Zero-RPM", isOn: Binding(
+                                get: { activeZeroEnable },
+                                set: {
+                                    odZeroRpmInitialized = true
+                                    odZeroRpmEnable = $0
+                                }
+                            ))
+                            .font(.caption)
+                            .disabled(model.isBusy)
+
+                            Stepper("Stop: \(activeStopTemp)C", value: Binding(
+                                get: { activeStopTemp },
+                                set: {
+                                    odZeroRpmInitialized = true
+                                    odZeroRpmStopTempC = $0
+                                }
+                            ), in: stopLo...stopHi)
+                            .font(.caption)
+                            .disabled(model.isBusy)
+
+                            Stepper("Hyst: \(activeHyst)C", value: Binding(
+                                get: { activeHyst },
+                                set: {
+                                    odZeroRpmInitialized = true
+                                    odZeroRpmHysteresisC = $0
+                                }
+                            ), in: 0...GarnetFanControl.maxZeroRpmHysteresisC)
+                            .font(.caption)
+                            .disabled(model.isBusy)
+
+                            Button("Apply Zero-RPM") {
+                                model.setFanZeroRpm(
+                                    enable: activeZeroEnable,
+                                    stopTempC: activeStopTemp,
+                                    hysteresisC: activeHyst
+                                )
+                            }
+                            .disabled(model.isBusy)
+                        }
+                    }
+                } else {
+                    Text("Zero-RPM control is not advertised by this GPU's hardware OverDrive limits.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                if od.pptAllowed && od.pptSupported && od.pptMinPct < od.pptMaxPct {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("PPT Power Limit Offset (live hardware bounds \(od.pptMinPct)%..+\(od.pptMaxPct)%)")
+                            .font(.caption).bold()
+                        HStack(spacing: 12) {
+                            Slider(
+                                value: Binding(
+                                    get: { activePpt },
+                                    set: {
+                                        odPptInitialized = true
+                                        odPptOffsetPct = $0.rounded()
+                                    }
+                                ),
+                                in: pptLo...pptHi,
+                                step: 1
+                            )
+                            .disabled(model.isBusy)
+
+                            let roundedPpt = Int(activePpt.rounded())
+                            Text("\(roundedPpt > 0 ? "+" : "")\(roundedPpt)%")
+                                .font(.system(.caption, design: .monospaced))
+                                .frame(width: 48, alignment: .trailing)
+
+                            Button("Apply PPT") {
+                                model.setPptLimit(offsetPct: Int(activePpt.rounded()))
+                            }
+                            .disabled(model.isBusy)
+
+                            Button("Reset PPT") {
+                                odPptInitialized = false
+                                model.resetPptLimit()
+                            }
+                            .disabled(model.isBusy)
+                        }
+                    }
+                } else {
+                    Text("PPT power limit tuning is unavailable or locked by this GPU's OverDrive table.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+
+                if od.allowed || od.pptAllowed {
+                    HStack {
+                        Text("Persistent curve/PPT settings are re-validated and re-applied on S3 resume (\(od.s3ReapplyCount) restored).")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button("Reset Fan & PPT to Stock") {
+                            fanSliderInitialized = false
+                            odCurveInitialized = false
+                            odZeroRpmInitialized = false
+                            odPptInitialized = false
+                            odCurveValidationError = nil
+                            model.resetOdStock()
+                        }
+                        .disabled(model.isBusy)
+                    }
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.caption)
     }
 
     private func mediaExtBadge(_ status: MediaExtensionStatus) -> String {

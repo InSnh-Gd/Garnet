@@ -76,6 +76,8 @@ struct GarnetCLI {
                 return TraceCLI.run(args: rest)
             case "fan":
                 return FanCLI.run(args: rest)
+            case "ppt":
+                return FanCLI.runPptCommand(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -1261,7 +1263,12 @@ struct GarnetCLI {
           trace [--duration <seconds>] [--out <file.pftrace>]
           fan status [--json]
           fan set <0-100>% [--lease]
+          fan curve <t1:p1,t2:p2,t3:p3,t4:p4,t5:p5> [--zero-rpm on|off] [--stop-temp <C>] [--hysteresis <C>] [--lease]
+          fan zero-rpm <on|off> [--stop-temp <C>] [--hysteresis <C>]
+          fan ppt <signed-pct>% | reset
           fan auto
+          fan reset
+          ppt status [--json] | <signed-pct>% | reset
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

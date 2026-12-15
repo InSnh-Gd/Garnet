@@ -1608,6 +1608,46 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func setFanCurve(_ curve: GarnetFanCurve) {
+        let args = GarnetFanControl.buildCLIArgsForCurve(curve)
+        runCLI(args: args, requiresAdmin: true, title: "Apply 5-Point Fan Curve") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func setFanZeroRpm(enable: Bool, stopTempC: Int?, hysteresisC: Int?) {
+        let args = GarnetFanControl.buildCLIArgsForZeroRpm(
+            enable: enable,
+            stopTempC: stopTempC,
+            hysteresisC: hysteresisC
+        )
+        runCLI(args: args, requiresAdmin: true, title: "Zero-RPM (\(enable ? "On" : "Off"))") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func setPptLimit(offsetPct: Int) {
+        let args = GarnetFanControl.buildCLIArgsForPpt(offsetPct: offsetPct)
+        let prefix = offsetPct > 0 ? "+" : ""
+        runCLI(args: args, requiresAdmin: true, title: "PPT Power Limit (\(prefix)\(offsetPct)%)") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetPptLimit() {
+        let args = GarnetFanControl.buildCLIArgsForPptReset()
+        runCLI(args: args, requiresAdmin: true, title: "Reset PPT Power Limit") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetOdStock() {
+        let args = GarnetFanControl.buildCLIArgsForResetStock()
+        runCLI(args: args, requiresAdmin: true, title: "Reset Fan & PPT to Stock") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
     private func runCLI(
         args: [String],
         requiresAdmin: Bool,
