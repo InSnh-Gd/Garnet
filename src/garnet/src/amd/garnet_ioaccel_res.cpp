@@ -3344,6 +3344,29 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     }
 
     if (lazyVmSelf) {
+        // Allocate the backing VRAM BO BEFORE IOAccelResource2::prepare() so
+        // GarnetVidMemory::allocPhysical() aliases our negotiated swizzle/alignment
+        // (e.g. 64 KiB-aligned SW_64KB_2D) instead of pre-creating a linear BO.
+        const IOReturn brc = ensure_vram_bo_unlocked(
+            lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
+            lazyAllocAlign, lazySwizzle, lazyBpe);
+        if (brc != kIOReturnSuccess || !lazyBo) {
+            if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
+            if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
+            out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
+                              ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
+                              : RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;
+        }
+        if (lazyBo->swizzle_mode == kSwizzle64k2d) {
+            static volatile uint32_t gTiledAllocLogged = 0u;
+            if (__atomic_exchange_n(&gTiledAllocLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                IORES_LOG("allocated SW_64KB_2D tiled VRAM BO: %ux%u bpe=%u mc=%#llx size=%llu",
+                          in->width, in->height, static_cast<unsigned>(lazyBo->bpe),
+                          static_cast<unsigned long long>(lazyBo->gpu_mc),
+                          static_cast<unsigned long long>(lazyBo->size));
+            }
+        }
         // Wire IOAccelVidMemory cleanly through Apple's IOAccelResource2::prepare/complete
         // (under IOGraphicsAccelerator2::lock_busy, strictly outside gResRegLock & Session::lock)
         // so IOAccelVidMemory's resident/wired flag bit (0x2) and vidmemList state are valid
@@ -3362,16 +3385,6 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         }
         if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
         if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
-
-        const IOReturn brc = ensure_vram_bo_unlocked(
-            lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
-            lazyAllocAlign, lazySwizzle, lazyBpe);
-        if (brc != kIOReturnSuccess || !lazyBo) {
-            out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
-                              ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
-                              : RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;
-        }
     }
 
     PagingSnap sn {};

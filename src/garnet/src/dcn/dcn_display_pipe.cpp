@@ -853,6 +853,13 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		}
 	}
 	releaseFastLease();
+	if (!isRestore && ok && swWillChange && effSw == 3u && dispIdx < 4u) {
+		static volatile uint32_t gTiledFlipLogMask = 0u;
+		if ((__atomic_fetch_or(&gTiledFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
+			RDNA4LOG("disp-pipe: disp=%u OTG%u HUBP%u switched to SW_64KB_2D tiled scanout (mc=%#llx pitch=%u)",
+			         dispIdx, otg, hubps[0], static_cast<unsigned long long>(targetMc), pitchPx);
+		}
+	}
 	if (fams2Disarm) {
 		__atomic_store_n(&gDispFams2FaultPending, 1u, __ATOMIC_RELEASE);
 		if (!rdna4displaytxn::held()) {
