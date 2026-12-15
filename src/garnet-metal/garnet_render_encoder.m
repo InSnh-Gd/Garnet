@@ -1312,8 +1312,12 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
     if (rp) gm_sync_eds3_from_pso(eds3, rp, passColorCount);
 }
 
-- (void)rdna4EnsurePass GM_OBJC_DIRECT {
-    if (_inPass || !gm_render_should_emit_commands(_ended ? true : false, _hostWriteDropped ? true : false, _vkCmd) || !RDNA4R.ok)
+- (void)rdna4EnsurePassForEnding:(BOOL)forEnding GM_OBJC_DIRECT {
+    const BOOL blockedByEnd = (!forEnding && _ended) ? YES : NO;
+    if (_inPass ||
+        !gm_render_should_emit_commands(blockedByEnd ? true : false,
+                                        _hostWriteDropped ? true : false, _vkCmd) ||
+        !RDNA4R.ok)
         return;
     [_cb rdna4FlushPendingBarrierForGraphics];
 
@@ -1536,6 +1540,10 @@ static inline void gm_resync_eds3_after_reset(gm_eds3_state_t *eds3,
     _boundVsSo = VK_NULL_HANDLE;
     _boundFsSo = VK_NULL_HANDLE;
     if (_eds3) _eds3->dirty_mask = GM_EDS3_DIRTY_ALL;
+}
+
+- (void)rdna4EnsurePass GM_OBJC_DIRECT {
+    [self rdna4EnsurePassForEnding:NO];
 }
 
 static BOOL gm_tex_aliases_pass_att(RDNA4RenderEncoder *enc, RDNA4Texture *t) {
@@ -4336,8 +4344,12 @@ static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuff
     BOOL hasTarget = _useDynamicRendering
         ? (_pb && (_pb->dr_built.color_count > 0u || _pb->dr_built.has_depth || _pb->dr_built.has_stencil))
         : (_rp != VK_NULL_HANDLE && _fb != VK_NULL_HANDLE);
-    if (!_passStartedOnce && !_inPass && hasTarget) {
-        [self rdna4EnsurePass];
+    if (gm_render_should_emit_clear_only_pass(_passStartedOnce ? true : false,
+                                              _inPass ? true : false,
+                                              hasTarget ? true : false,
+                                              _hostWriteDropped ? true : false,
+                                              _vkCmd)) {
+        [self rdna4EnsurePassForEnding:YES];
     }
     if (_occPool != VK_NULL_HANDLE && _occ) {
         uint32_t endIdx = UINT32_MAX;

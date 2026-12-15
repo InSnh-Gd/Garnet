@@ -97,6 +97,10 @@ bool gm_render_pass_begin_fail(gm_cb_state_t *cb, int err_code,
 bool gm_render_should_emit_commands(bool ended, bool drop_writes,
                                     VkCommandBuffer vk_cmd);
 
+bool gm_render_should_emit_clear_only_pass(bool pass_started, bool in_pass,
+                                           bool has_target, bool drop_writes,
+                                           VkCommandBuffer vk_cmd);
+
 bool gm_render_validate_attachments(gm_cb_state_t *cb,
                                     const bool *color_ro, uint32_t color_count,
                                     bool depth_ro, bool stencil_ro);

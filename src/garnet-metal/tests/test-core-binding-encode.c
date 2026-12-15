@@ -759,6 +759,11 @@ static void test_render_pass_fail_disarm_and_image_view_guard(void) {
     bool drop_writes = false;
     VkCommandBuffer cmd = (VkCommandBuffer)0x55;
     assert(gm_render_should_emit_commands(false, drop_writes, cmd));
+    assert(gm_render_should_emit_clear_only_pass(false, false, true, false, cmd));
+    assert(!gm_render_should_emit_clear_only_pass(true, false, true, false, cmd));
+    assert(!gm_render_should_emit_clear_only_pass(false, true, true, false, cmd));
+    assert(!gm_render_should_emit_clear_only_pass(false, false, false, false, cmd));
+    assert(!gm_render_should_emit_clear_only_pass(false, false, true, false, VK_NULL_HANDLE));
 
     assert(gm_render_pass_begin_fail(&cb, 43, &drop_writes, &cmd));
     assert(cb.status == GM_CB_STATUS_ERROR);
@@ -767,6 +772,8 @@ static void test_render_pass_fail_disarm_and_image_view_guard(void) {
     assert(cmd == VK_NULL_HANDLE);
     assert(!gm_render_should_emit_commands(false, drop_writes, cmd));
     assert(!gm_render_should_emit_commands(true, false, (VkCommandBuffer)0x55));
+    assert(!gm_render_should_emit_clear_only_pass(false, false, true, drop_writes, (VkCommandBuffer)0x55));
+    assert(!gm_render_should_emit_clear_only_pass(false, false, true, drop_writes, cmd));
 
     gm_draw_cache_t dc;
     gm_draw_cache_reset(&dc);
