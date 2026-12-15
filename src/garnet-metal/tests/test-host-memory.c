@@ -189,10 +189,113 @@ static void test_nocopy_readable_extent_bounds(void) {
     assert(munmap(guarded, 2u * pg) == 0);
 }
 
+typedef struct {
+    uint32_t              level;
+    gm_vm_recurse_entry_t entry;
+} fake_submap_row_t;
+
+typedef struct {
+    const fake_submap_row_t *rows;
+    size_t                   count;
+    bool                     reset_depth_to_zero;
+} fake_submap_vm_t;
+
+/* Simulates XNU mach_vm_region_recurse: finds the first entry at *in_out_depth with
+ * addr + size > *in_out_addr and overwrites *in_out_addr with entry.addr (submap_start
+ * when is_submap is true). */
+static bool fake_submap_step(void *ctx, uint64_t *in_out_addr,
+                             uint32_t *in_out_depth,
+                             gm_vm_recurse_entry_t *out_entry) {
+    const fake_submap_vm_t *vm = (const fake_submap_vm_t *)ctx;
+    const uint64_t q = *in_out_addr;
+    const uint32_t d = *in_out_depth;
+    for (size_t i = 0u; i < vm->count; ++i) {
+        if (vm->rows[i].level != d) continue;
+        const gm_vm_recurse_entry_t e = vm->rows[i].entry;
+        if (e.size > 0u && e.addr + e.size > q) {
+            *in_out_addr = e.addr;
+            if (vm->reset_depth_to_zero) *in_out_depth = 0u;
+            *out_entry = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fake_submap_query_adapter(void *ctx, uint64_t query_addr,
+                                      gm_vm_region_span_t *out_span) {
+    gm_vm_recurse_entry_t leaf;
+    if (!gm_vm_resolve_leaf_region(query_addr, 16u, fake_submap_step, ctx, &leaf)) {
+        return false;
+    }
+    out_span->addr = leaf.addr;
+    out_span->size = leaf.size;
+    out_span->readable = leaf.readable;
+    return true;
+}
+
+static void test_nocopy_submap_recursion_reset(void) {
+    /* 1. 1-level dyld_shared_cache-style submap where depth=0 returns submap_start
+     *    (0x7ff800000000) and depth=1 begins with a PROT_NONE guard region before
+     *    the real R|X and R|W leaves covering query_addr. */
+    const fake_submap_row_t rows[] = {
+        /* depth 0: outer shared-cache submap + a 2-level nested submap */
+        { 0u, { 0x7ff800000000ull, 0x40000000ull, false, false, true } },
+        { 0u, { 0x7ff900000000ull, 0x10000000ull, false, false, true } },
+        /* depth 1 inside 0x7ff800000000: PROT_NONE lead-in, R|X text/const, R|W data */
+        { 1u, { 0x7ff800000000ull, 0x12f07000ull, false, false, false } },
+        { 1u, { 0x7ff812f07000ull, 0x26bf4000ull, true,  false, false } },
+        { 1u, { 0x7ff839afb000ull, 0x01000000ull, true,  true,  false } },
+        /* depth 1 inside 0x7ff900000000: nested submap starting below target */
+        { 1u, { 0x7ff900000000ull, 0x08000000ull, false, false, true } },
+        /* depth 2 inside 0x7ff900000000: PROT_NONE lead-in + R|W leaf */
+        { 2u, { 0x7ff900000000ull, 0x01000000ull, false, false, false } },
+        { 2u, { 0x7ff901000000ull, 0x00200000ull, true,  true,  false } },
+    };
+    fake_submap_vm_t vm = { rows, sizeof(rows) / sizeof(rows[0]), false };
+
+    /* 1a. Pointer mid-submap (exact dyld_shared_cache scenario): must reset cur=query_addr
+     *     on depth++ so depth=1 finds 0x7ff812f07000..0x7ff839afb000 instead of 0x7ff800000000. */
+    const uint64_t q_ro = 0x7ff81ffaf19full;
+    gm_vm_recurse_entry_t leaf;
+    assert(gm_vm_resolve_leaf_region(q_ro, 16u, fake_submap_step, &vm, &leaf));
+    assert(leaf.addr == 0x7ff812f07000ull && leaf.size == 0x26bf4000ull);
+    assert(leaf.readable && !leaf.writable && !leaf.is_submap);
+
+    assert(gm_vm_readable_extent_walk(q_ro, 65536u, fake_submap_query_adapter, &vm) == 65536u);
+    assert(gm_vm_range_is_readonly(q_ro, 65536u, 16u, fake_submap_step, &vm));
+
+    /* 1b. Span crossing from R|X leaf into adjacent R|W leaf stays fully readable and RO. */
+    const uint64_t q_cross = 0x7ff839afa000ull;
+    assert(gm_vm_readable_extent_walk(q_cross, 0x2000u, fake_submap_query_adapter, &vm) == 0x2000u);
+    assert(gm_vm_range_is_readonly(q_cross, 0x2000u, 16u, fake_submap_step, &vm));
+
+    /* 1c. Writable leaf inside submap reports readable and NOT readonly. */
+    const uint64_t q_rw = 0x7ff839afb100ull;
+    assert(gm_vm_readable_extent_walk(q_rw, 4096u, fake_submap_query_adapter, &vm) == 4096u);
+    assert(!gm_vm_range_is_readonly(q_rw, 4096u, 16u, fake_submap_step, &vm));
+
+    /* 2. 2-level nested submap (depth 0 -> 1 -> 2) resolves leaf and extent cleanly. */
+    const uint64_t q_nested = 0x7ff901050000ull;
+    assert(gm_vm_resolve_leaf_region(q_nested, 16u, fake_submap_step, &vm, &leaf));
+    assert(leaf.addr == 0x7ff901000000ull && leaf.size == 0x00200000ull && leaf.readable && leaf.writable);
+    assert(gm_vm_readable_extent_walk(q_nested, 16384u, fake_submap_query_adapter, &vm) == 16384u);
+    assert(!gm_vm_range_is_readonly(q_nested, 16384u, 16u, fake_submap_step, &vm));
+
+    /* 3. Fail-closed cases: max_depth too shallow, unmapped gap, and hostile depth-resetting submap. */
+    assert(!gm_vm_resolve_leaf_region(q_nested, 1u, fake_submap_step, &vm, &leaf));
+    assert(!gm_vm_resolve_leaf_region(0x7ff850000000ull, 16u, fake_submap_step, &vm, &leaf));
+    assert(gm_vm_readable_extent_walk(0x7ff800001000ull, 4096u, fake_submap_query_adapter, &vm) == 0u);
+
+    fake_submap_vm_t loop_vm = { rows, 1u, true };
+    assert(!gm_vm_resolve_leaf_region(q_ro, 4u, fake_submap_step, &loop_vm, &leaf));
+}
+
 int main(void) {
     test_logical_heap_allocator();
     test_slab_suballoc_recycle_and_nocopy();
     test_nocopy_readable_extent_bounds();
+    test_nocopy_submap_recursion_reset();
     printf("PASS test-host-memory\n");
     return 0;
 }
