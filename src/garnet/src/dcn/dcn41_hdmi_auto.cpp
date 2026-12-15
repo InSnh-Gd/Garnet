@@ -143,7 +143,10 @@ void format_active_summary_locked() {
 	}
 	const ActiveSecondarySlot *first = activeList[0];
 	const uint32_t hz = (first->mode.timing.refreshMilliHz() + 500u) / 1000u;
-	const char *transport = first->mode.isDp ? "DP" : (first->mode.isHdmiMode ? "HDMI-TMDS" : "DVI-TMDS");
+	const bool firstFrl = !first->mode.isDp &&
+	                      (first->hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+	const char *transport = rdna4hdmiauto::secondary_transport_label(
+	    first->mode.isDp, first->mode.isHdmiMode, firstFrl);
 	const char *rangeStr = first->mode.hdrEnabled ? "HDR10" : "SDR";
 	if (n == 1u) {
 		snprintf(gAutoModeStr, sizeof(gAutoModeStr), "2 displays (%ux%u@%uHz %ubpc %s %s)",
@@ -156,7 +159,9 @@ void format_active_summary_locked() {
 	for (uint32_t i = 0u; i < n && pos + 4u < sizeof(gAutoModeStr); ++i) {
 		const ActiveSecondarySlot *sl = activeList[i];
 		const uint32_t shz = (sl->mode.timing.refreshMilliHz() + 500u) / 1000u;
-		const char *st = sl->mode.isDp ? "DP" : "HDMI";
+		const bool slFrl = !sl->mode.isDp &&
+		                   (sl->hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+		const char *st = rdna4hdmiauto::secondary_short_transport_label(sl->mode.isDp, slFrl);
 		const int w = snprintf(gAutoModeStr + pos, sizeof(gAutoModeStr) - pos, "%s%ux%u@%uHz %s",
 		                       i > 0u ? ", " : "", sl->mode.timing.width, sl->mode.timing.height, shz, st);
 		if (w <= 0) break;

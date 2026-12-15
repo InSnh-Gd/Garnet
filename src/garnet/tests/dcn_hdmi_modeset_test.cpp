@@ -1078,7 +1078,64 @@ void test_frl_training_state_machine() {
 		       r.diag.scdcOff == kScdcUpdateFlags0 &&
 		       hw.scdc[kScdcConfig1] == 0u &&
 		       hw.lastPhyAction == 0u,
-		       "persistent all-NACK across entire 200 ms FltUpdatePoll window fails closed with ScdcIoError");
+		       "persistent all-NACK across entire FltUpdatePoll NACK budget fails closed with ScdcIoError");
+	}
+	// 10b. Transient 250 ms SCDC NACK burst (50 NACKs @ 5 ms) in FltUpdatePoll does not burn
+	//      the 200 ms T_FLT valid-read budget and recovers cleanly once the sink responds.
+	{
+		FakeHdmiHw hw {};
+		hw.frlScript = {
+			{ 0x65u, 0x87u },
+			{ 0x00u, 0x00u },
+		};
+		hw.failScdcReadOnStep = 1u;
+		hw.failScdcReadAfterPolls = 0u;
+		hw.failScdcReadCount = 50u; // 250 ms transient NACK burst (> 200 ms T_FLT, < 400 ms NACK cap)
+		hw.failScdcReadOff = kScdcUpdateFlags0;
+		hw.scdcLastErrStatus = 7u;
+		const auto r = train_hdmi_frl_link(hw.iface(), 2u, FrlRate::R4x12, FrlRate::R4x12);
+		expect(r.status == FrlTrainStatus::Ok &&
+		       r.trainedRate == FrlRate::R4x12 &&
+		       r.iterations == 2u &&
+		       hw.failScdcReadCount == 0u &&
+		       hw.nowUsVal >= 250000ULL,
+		       "LTS:3 FltUpdatePoll survives 250 ms transient SCDC NACK burst and completes training");
+	}
+	// 10c. Slow-waking sink that ignores initial LTS:2 Config_0=0 asserts FLT_READY after
+	//      the 500 ms midpoint re-arm and completes FRL training cleanly.
+	{
+		struct RearmCtx {
+			FakeHdmiHw hw {};
+			uint32_t cfg0Writes { 0u };
+		};
+		RearmCtx ctx {};
+		ctx.hw.fltReady = false;
+		ctx.hw.frlScript = { { 0x00u, 0x00u } };
+		HdmiHw iface {};
+		iface.cookie = &ctx;
+		iface.nowUs = [](void *c) -> uint64_t { return static_cast<RearmCtx *>(c)->hw.nowUsVal; };
+		iface.delayUs = [](void *c, uint32_t us) { FakeHdmiHw::delay(&static_cast<RearmCtx *>(c)->hw, us); };
+		iface.scdcRead = [](void *c, uint32_t d, uint8_t o, uint8_t *dst, uint32_t l) {
+			return FakeHdmiHw::scdc_rd(&static_cast<RearmCtx *>(c)->hw, d, o, dst, l);
+		};
+		iface.scdcWrite = [](void *c, uint32_t d, uint8_t o, const uint8_t *src, uint32_t l) {
+			auto *rc = static_cast<RearmCtx *>(c);
+			const bool ok = FakeHdmiHw::scdc_wr(&rc->hw, d, o, src, l);
+			if (ok && o == kScdcConfig0 && l >= 1u && src[0] == 0u) {
+				++rc->cfg0Writes;
+				if (rc->cfg0Writes >= 2u) rc->hw.fltReady = true;
+			}
+			return ok;
+		};
+		iface.frlPhyOp = [](void *c, uint32_t a, uint8_t r, uint8_t f, const uint8_t ltp[4]) {
+			return FakeHdmiHw::frl_phy(&static_cast<RearmCtx *>(c)->hw, a, r, f, ltp);
+		};
+		const auto r = train_hdmi_frl_link(iface, 2u, FrlRate::R4x6, FrlRate::R4x6);
+		expect(r.status == FrlTrainStatus::Ok &&
+		       r.trainedRate == FrlRate::R4x6 &&
+		       ctx.cfg0Writes == 2u &&
+		       ctx.hw.nowUsVal >= 500000ULL,
+		       "LTS:2 FltReadyPoll re-arms Config_1=0/Config_0=0 at 500 ms midpoint and locks slow sink");
 	}
 
 	// 11. 2 s kMaxFrlTrainBudgetUs expiring inside FltUpdatePoll (before any scdcRead runs
@@ -2765,6 +2822,42 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] & (1u << 8)) != 0u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & (1u | (1u << 16))) == (1u | (1u << 16)),
 		       "Pre-PHY FLT_READY timeout skips frlPhyOp(0) and cleanly restores TMDS + OTG/OPTC clocks");
+	}
+
+	// 5. Back-to-back FRL -> FRL switch (4K144 4x12G -> 4K160 4x12G) cleanly disables prior FRL
+	//    (action=0 + settle) before retraining, and FRL rollback exits training (action=3).
+	{
+		const auto t4k144 = make_timing(3840u, 2160u, 160u, 108u, 1306207000ULL);
+		const auto t4k160 = make_timing(3840u, 2160u, 160u, 115u, 1462630000ULL);
+		const HdmiPriorLink prior144Frl {
+			HdmiTransport::HdmiFrl, 1306207u, 10u, 0u, FrlRate::R4x12, true
+		};
+		const auto plan160 = plan_hdmi_mode(t4k160, caps21, scdcOk, 8u, false, true);
+		expect(plan160.status == HdmiPlanStatus::Ok && plan160.transport == HdmiTransport::HdmiFrl,
+		       "4K160 8bpc plans uncompressed 4x12G FRL");
+
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k144);
+		hw.activeFramePeriodUs = 6250ULL;
+		hw.frlScript = {
+			{ 0x65u, 0x87u },
+			{ 0x00u, 0x00u },
+		};
+		AviInfoParams avi {};
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k160, plan160, prior144Frl, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       res.activeTransport == HdmiTransport::HdmiFrl &&
+		       !hw.phyActions.empty() && hw.phyActions.front() == 0u &&
+		       hw.lastPhyAction == 3u,
+		       "FRL -> FRL cleanly disables prior FRL PHY (action=0) before retraining to LTS:P (action=3)");
+
+		FakeHdmiHw hwRb {};
+		hwRb.init_active_route(route.otg, route.dig, route.link, t4k144);
+		hwRb.fltReady = false;
+		const auto resRb = switch_hdmi_mode(hwRb.iface(), route, t4k160, plan160, prior144Frl, avi);
+		expect(resRb.status == HdmiSwitchStatus::FrlTrainFailed && resRb.rolledBack &&
+		       hwRb.lastPhyAction == 3u,
+		       "FRL -> FRL rollback restores prior FRL PHY and exits training mode (action=3)");
 	}
 }
 
