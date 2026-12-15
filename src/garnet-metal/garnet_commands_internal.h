@@ -206,6 +206,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     _Atomic bool _needsDisplayPipeSync;
     RDNA4CommandSegment *_curSegment;
     NSMutableArray<RDNA4CommandSegment *> *_eventSegments;
+    _Atomic bool _eventSegmentsSubmitted;
     BOOL _asyncCommitted;
     _Atomic bool _submissionPending;
     dispatch_group_t _deferredSubmission;

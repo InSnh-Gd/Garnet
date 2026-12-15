@@ -470,11 +470,11 @@ static inline bool gm_cb_wait_scheduled_needs_completion(bool has_ios_handoff,
 
 /* Extended waitUntilScheduled completion-sync policy:
  * - GARNET_SYNC_WAIT_SCHEDULED=1 (force_sync_env) forces completion wait for triage.
- * - Real non-ioaccel_vram (host_import CPU staging) handoffs, event-segmented CBs,
+ * - Real non-ioaccel_vram (host_import CPU staging) handoffs, unsubmitted event segments,
  *   un-run scheduledHandlers, or unsubmitted ioaccel_vram publishes require completion
  *   + CPU publish before returning.
  * - Pure ioaccel_vram CBs published with a GPU timeline syncobj (!has_non_ioaccel_ios_write
- *   && ioaccel_shared_writes_published && !has_event_segments && !has_sched_handlers)
+ *   && ioaccel_shared_writes_published && !has_unsubmitted_event_segments && !has_sched_handlers)
  *   return once submitted, scheduledHandlers finish, and status reaches Scheduled. */
 static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
                                                             bool has_ios_handoff,
@@ -483,11 +483,11 @@ static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
                                                             bool has_non_ioaccel_ios_write,
                                                             bool has_ioaccel_writes,
                                                             bool ioaccel_shared_writes_published,
-                                                            bool has_event_segments,
+                                                            bool has_unsubmitted_event_segments,
                                                             bool has_sched_handlers) {
     if (force_sync_env) return true;
     if (has_ios_handoff) return true;
-    if (has_event_segments || has_sched_handlers) return true;
+    if (has_unsubmitted_event_segments || has_sched_handlers) return true;
     if (has_ioaccel_writes && !ioaccel_shared_writes_published) return true;
     const bool only_ioaccel_published =
         ioaccel_shared_writes_published && !has_non_ioaccel_ios_write;
@@ -806,6 +806,24 @@ static inline bool gm_ioaccel_should_resync_at_submit(bool is_shared_vram,
                                                       bool has_iosurface,
                                                       bool read_synced) {
     return is_shared_vram && has_iosurface && read_synced;
+}
+
+/* On non-segmented immediate submissions (no event/fence wait and no deferred
+ * queue wait between encode and submit), skip a duplicate kernel SYNC_SEED ioctl
+ * per read texture when IOSurfaceGetSeed still matches the encode-time synced seed. */
+static inline bool gm_ioaccel_should_resync_nonsegmented_submit(bool had_wait_or_defer,
+                                                                uint32_t cur_seed,
+                                                                uint32_t synced_seed) {
+    if (had_wait_or_defer) return true;
+    return cur_seed != synced_seed;
+}
+
+/* Returns true while an event-segmented CB still has unsubmitted segments pending.
+ * Once GM_EVSEG_SUBMIT_ASYNC_TAIL (or trailing chained submit) completes submission
+ * and PUBLISH_WRITE, waitUntilScheduled no longer falls through to waitUntilCompleted. */
+static inline bool gm_cb_has_unsubmitted_event_segments(bool has_event_segments,
+                                                        bool event_segments_submitted) {
+    return has_event_segments && !event_segments_submitted;
 }
 
 /* View selection policy for bindless programmable-blend color attachment fetch

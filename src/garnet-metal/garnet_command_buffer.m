@@ -424,10 +424,16 @@ static inline void gm_cb_end_encode_tracking(RDNA4CommandBuffer *cb, BOOL abando
     }
 }
 
+static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
+    return dispatch_get_global_queue(
+        rdna4_is_ws() ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+}
+
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained {
     self = [super initWithQueue:q retainedReferences:retained];
     if (!self) return nil;
     atomic_init(&_activeEncodeTracked, false);
+    atomic_init(&_eventSegmentsSubmitted, false);
     gm_cb_begin_encode_tracking(self);
     _q = q;
     _dev = q ? [q device] : nil;
@@ -926,7 +932,7 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     }
 }
 
-- (void)rdna4ResyncIOAccelSharedTexturesAfterWait GM_OBJC_DIRECT {
+- (void)rdna4ResyncIOAccelSharedTexturesBeforeSubmit:(BOOL)forceAll GM_OBJC_DIRECT {
     if (!_ioAccelReadTextures.count) return;
     BOOL anyDidPageon = NO;
     for (RDNA4Texture *root in _ioAccelReadTextures) {
@@ -934,6 +940,13 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
                                                 root && root->_ios != NULL,
                                                 true)) {
             continue;
+        }
+        if (!forceAll) {
+            const uint32_t curSeed = (uint32_t)IOSurfaceGetSeed(root->_ios);
+            const uint32_t prevSeed = atomic_load_explicit(&root->_iosLastSeed, memory_order_acquire);
+            if (!gm_ioaccel_should_resync_nonsegmented_submit(false, curSeed, prevSeed)) {
+                continue;
+            }
         }
         VkSemaphore wsem = VK_NULL_HANDLE;
         uint64_t wval = 0ull;
@@ -961,6 +974,33 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         (void)rdna4_oneshot(NULL, ^(VkCommandBuffer gcmd) {
             (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, gcmd, false);
         }, NULL);
+    }
+}
+
+- (void)rdna4ResyncIOAccelSharedTexturesAfterWait GM_OBJC_DIRECT {
+    [self rdna4ResyncIOAccelSharedTexturesBeforeSubmit:YES];
+}
+
+/* Fence shared-VRAM write targets (including full-clear MTLLoadActionClear targets
+ * skipped from _ioAccelReadTextures) against HUBP scanout retirement immediately before
+ * vkQueueSubmit, strictly outside _q->_commitMu and queue_mu. */
+- (void)rdna4FenceIOAccelWriteTargetsBeforeSubmit GM_OBJC_DIRECT {
+    if (!_ioAccelWrittenTextures.count) return;
+    for (RDNA4Texture *root in _ioAccelWrittenTextures) {
+        if (!root || !root->_ioAccelSharedVram || !root->_ios) continue;
+        VkSemaphore wsem = VK_NULL_HANDLE;
+        uint64_t wval = 0ull;
+        BOOL externalWrite = NO;
+        (void)rdna4_ioaccel_res_sync_seed_flags(root, YES, YES, &wsem, &wval, NULL, &externalWrite);
+        if (externalWrite) {
+            root->_writtenDirty = YES;
+            gm_ioaccel_vram_note_tex_written(root);
+        }
+        if (wsem != VK_NULL_HANDLE && wval != 0ull) {
+            [self rdna4AddExternalTimelineWait:wsem
+                                         value:wval
+                                         stage:VK_PIPELINE_STAGE_ALL_COMMANDS_BIT];
+        }
     }
 }
 
@@ -2106,7 +2146,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
     pthread_mutex_unlock(&_retireMu);
     gm_cb_submitted(self);
     if (handlers.count) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_async(gm_cb_submit_qos_queue(), ^{
             pthread_mutex_lock(&self->_retireMu);
             self->_schedThread = pthread_self();
             pthread_mutex_unlock(&self->_retireMu);
@@ -2263,6 +2303,9 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
          * exceed the timeline wait budget. */
         if (usedGpuWaits) {
             [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+            if (seg->_vk != VK_NULL_HANDLE) {
+                [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
+            }
             if (nGpuWaits + _core.ext_wait_count + 2u > maxWaitBudget) {
                 usedGpuWaits = NO;
                 nGpuWaits = 0u;
@@ -2275,6 +2318,11 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
                 return;
             }
             [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+            if (seg->_vk != VK_NULL_HANDLE) {
+                [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
+            }
+        } else if (!usedGpuWaits && seg->_vk != VK_NULL_HANDLE) {
+            [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
         }
         if (seg->iosUploads && !rdna4_ios_capture_uploads(seg)) {
             [self rdna4Fail:rdna4_err(51, @"IOSurface upload after event wait failed")];
@@ -2377,6 +2425,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
             for (uint32_t si = 0u; si < nTailShared; ++si) {
                 [self rdna4MarkSharedSignalSubmitted:tailSharedEv[si] value:tailSharedVal[si]];
             }
+            atomic_store_explicit(&_eventSegmentsSubmitted, true, memory_order_release);
             [self rdna4FireDeferredEventScheduledHandlers];
             /* All Vulkan work for this CB is now queued in FIFO order on _q: release
              * _submissionOrder immediately so subsequent waitUntilScheduled callers never
@@ -2575,6 +2624,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
                 _hasNonVsIOSWrite = YES;
             }
         }
+        atomic_store_explicit(&_eventSegmentsSubmitted, true, memory_order_release);
         [self rdna4FireDeferredEventScheduledHandlers];
         [_q rdna4EnqueueTimelineRetire:self signalVal:lastChainedSigVal isCompute:lastChainedIsCompute];
         [self rdna4ReleaseSubmissionOrder];
@@ -2803,7 +2853,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 [self rdna4RetireCompleted];
             }
         };
-        dispatch_queue_t executor = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t executor = gm_cb_submit_qos_queue();
         if (prior) dispatch_group_notify(prior, executor, submit);
         else dispatch_async(executor, submit);
         return YES;
@@ -3014,7 +3064,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             if (!deferSchedForIoAccel) gm_cb_submitted_locked(self);
             pthread_mutex_unlock(&_q->_commitMu);
             if (schedH.count) {
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                dispatch_async(gm_cb_submit_qos_queue(), ^{
                     pthread_mutex_lock(&self->_retireMu);
                     self->_schedThread = pthread_self();
                     pthread_mutex_unlock(&self->_retireMu);
@@ -3137,8 +3187,13 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 _recording = NO;
                 _ended = YES;
             }
+            const BOOL hadWaitOrDefer =
+                (_asyncCommitted || _pendingEventWaits.count > 0u || _fenceWaits.count > 0u) ? YES : NO;
             if (_ioAccelReadTextures.count > 0u) {
-                [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+                [self rdna4ResyncIOAccelSharedTexturesBeforeSubmit:hadWaitOrDefer];
+            }
+            if (_ioAccelWrittenTextures.count > 0u) {
+                [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
             }
             if (_core.ext_wait_count > 0u && RDNA4R.coreDev.vk.wait_semaphores) {
                 VkSemaphoreWaitInfo ewi = {
@@ -3308,10 +3363,18 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             }
 
             /* Refresh producer fence & CPU-seed state right before submit for any
-             * read-synced ioaccel_vram IOSurfaces so writes published between
-             * encode and commit always attach the latest GPU timeline wait. */
-            if (!isEmptyCmd && _ioAccelReadTextures.count > 0u) {
-                [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+             * read-synced ioaccel_vram IOSurfaces (skipping redundant kernel SYNC_SEED
+             * on zero-wait immediate submits when IOSurfaceGetSeed is unchanged), and
+             * fence write targets (including full-clear targets) against HUBP scanout. */
+            if (!isEmptyCmd) {
+                const BOOL hadWaitOrDefer =
+                    (_asyncCommitted || _pendingEventWaits.count > 0u || _fenceWaits.count > 0u) ? YES : NO;
+                if (_ioAccelReadTextures.count > 0u) {
+                    [self rdna4ResyncIOAccelSharedTexturesBeforeSubmit:hadWaitOrDefer];
+                }
+                if (_ioAccelWrittenTextures.count > 0u) {
+                    [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
+                }
             }
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
@@ -3388,12 +3451,17 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 const uint32_t pubKh = _core.uses_compute_queue
                     ? _q->_sched.compute_tl_khandle : _q->_sched.gfx_tl_khandle;
                 const uint64_t pubVal = _core.signal_val;
+                /* Release _commitMu across the kernel PUBLISH_WRITE ioctl (gResRegLock +
+                 * IOAccelResource2::dirtyLevel). _submissionPending stays true so subsequent
+                 * CBs on _q remain ordered behind this CB before timeline retire enqueue. */
+                pthread_mutex_unlock(&_q->_commitMu);
                 if (pubKh == 0u || pubVal == 0ull ||
                     ![self rdna4PublishIOAccelSharedWritesWithSyncobj:pubKh fenceValue:pubVal]) {
                     /* Fail closed: fall back to completion-gated publish if timeline publish fails. */
                     _scheduleAfterPublish = YES;
                     _hasNonVsIOSWrite = YES;
                 }
+                pthread_mutex_lock(&_q->_commitMu);
             }
 
             NSArray *schedH = nil;
@@ -3992,7 +4060,9 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     }
     const bool hasNonIoAccelIosWrite = gm_cb_has_non_ioaccel_ios_write(self) ? true : false;
     const bool hasIoAccelWrites = (_ioAccelWrittenTextures.count > 0u);
-    const bool hasEventSegments = (_eventSegments.count > 0u);
+    const bool hasEventSegments = gm_cb_has_unsubmitted_event_segments(
+        _eventSegments.count > 0u,
+        atomic_load_explicit(&_eventSegmentsSubmitted, memory_order_acquire));
     if (!gm_cb_wait_scheduled_needs_completion_ex(
             false,
             false,

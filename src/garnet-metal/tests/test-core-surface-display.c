@@ -2159,10 +2159,20 @@ static void test_wait_scheduled_decoupling_ex(void) {
     assert(gm_cb_wait_scheduled_needs_completion_ex(
         false, false, false, true, false, true, false, false, false));
 
-    /* 4. Event-segmented CBs and un-run scheduledHandlers ALWAYS stay on the wait path,
-     * even when ioaccel_vram writes were published with a GPU timeline syncobj. */
+    /* 4. Unsubmitted event-segmented CBs and un-run scheduledHandlers ALWAYS stay on the wait path,
+     * even when ioaccel_vram writes were published with a GPU timeline syncobj; once all event
+     * segments have finished submission + PUBLISH_WRITE, gm_cb_has_unsubmitted_event_segments is false
+     * and waitUntilScheduled decouples cleanly without falling through to waitUntilCompleted. */
+    assert(gm_cb_has_unsubmitted_event_segments(true, false));
+    assert(!gm_cb_has_unsubmitted_event_segments(true, true));
+    assert(!gm_cb_has_unsubmitted_event_segments(false, false));
+    assert(!gm_cb_has_unsubmitted_event_segments(false, true));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, false, false, false, true, true, true, false));
+        false, false, false, false, false, true, true,
+        gm_cb_has_unsubmitted_event_segments(true, false), false));
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, true,
+        gm_cb_has_unsubmitted_event_segments(true, true), false));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
         false, false, false, false, false, true, true, false, true));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
@@ -2910,12 +2920,16 @@ static void test_vs_cache_cross_wrapper_write_gen_and_gfx_att(void) {
 }
 
 static void test_submit_resync_att_fetch_view_and_memoryless_zero(void) {
-    /* 1. Submit-time ioaccel_vram resync runs only for read-synced shared-VRAM IOSurfaces. */
+    /* 1. Submit-time ioaccel_vram resync runs only for read-synced shared-VRAM IOSurfaces,
+     *    and skips redundant kernel SYNC_SEED on immediate zero-wait submits with unchanged seed. */
     assert(gm_ioaccel_should_resync_at_submit(true, true, true));
     assert(!gm_ioaccel_should_resync_at_submit(true, true, false));  /* write-only full-clear target */
     assert(!gm_ioaccel_should_resync_at_submit(false, true, true));  /* non-shared-VRAM IOSurface */
     assert(!gm_ioaccel_should_resync_at_submit(true, false, true));  /* no IOSurface backing */
     assert(!gm_ioaccel_should_resync_at_submit(false, false, false));
+    assert(!gm_ioaccel_should_resync_nonsegmented_submit(false, 42u, 42u));
+    assert(gm_ioaccel_should_resync_nonsegmented_submit(false, 43u, 42u));
+    assert(gm_ioaccel_should_resync_nonsegmented_submit(true, 42u, 42u));
 
     /* 2. Programmable-blend attachment fetch view mode never binds an IDENTITY attachment
      *    view into a sampled bindless slot for A8Unorm or non-identity swizzled textures. */
@@ -2949,6 +2963,10 @@ static void test_submit_resync_att_fetch_view_and_memoryless_zero(void) {
     assert(strstr(cb_src, "_ioAccelWriteSyncedTextures") != NULL);
     assert(strstr(cb_src, "rdna4_ioaccel_res_sync_seed_flags(root, skipPageon, forWrite") != NULL);
     assert(strstr(cb_src, "skipIoAccelPageon:skipPageon forWrite:YES") != NULL);
+    assert(strstr(cb_src, "rdna4FenceIOAccelWriteTargetsBeforeSubmit") != NULL);
+    assert(strstr(cb_src, "gm_cb_has_unsubmitted_event_segments(") != NULL);
+    assert(strstr(cb_src, "gm_ioaccel_should_resync_nonsegmented_submit(") != NULL);
+    assert(strstr(cb_src, "QOS_CLASS_USER_INTERACTIVE") != NULL);
     free(cb_src);
 }
 
