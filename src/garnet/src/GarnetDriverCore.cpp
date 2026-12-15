@@ -21,6 +21,19 @@
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/fcntl.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+
+#ifndef FREAD
+#define FREAD 0x0001
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0x0100
+#endif
+#ifndef VNODE_LOOKUP_NOFOLLOW
+#define VNODE_LOOKUP_NOFOLLOW 0x01
+#endif
 
 #include "GarnetAccelLink.hpp"
 #include "GarnetBootSequencer.hpp"
@@ -330,6 +343,69 @@ bool write_watchdog_nvram_sig(const char *sig) {
     return stored;
 }
 
+// Non-blocking symlink-safe kernel VFS read of the emulated-NVRAM disk strike
+// file. Degrades cleanly to 0 if rootfs is not yet mounted or the file is absent.
+uint32_t read_watchdog_disk_strikes() {
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return 0u;
+
+    vnode_t dirVp = nullptr;
+    if (vnode_open(GARNET_WATCHDOG_DISK_DIR, FREAD | O_NOFOLLOW, 0,
+                   VNODE_LOOKUP_NOFOLLOW, &dirVp, ctx) != 0 || !dirVp) {
+        return 0u;
+    }
+    struct vnode_attr dirVa {};
+    VATTR_INIT(&dirVa);
+    VATTR_WANTED(&dirVa, va_uid);
+    VATTR_WANTED(&dirVa, va_mode);
+    const bool dirOk = (vnode_getattr(dirVp, &dirVa, ctx) == 0) &&
+                       VATTR_IS_SUPPORTED(&dirVa, va_uid) &&
+                       VATTR_IS_SUPPORTED(&dirVa, va_mode) &&
+                       garnet_watchdog_disk_dir_vnode_ok(
+                           vnode_isdir(dirVp) != 0,
+                           vnode_islnk(dirVp) != 0,
+                           static_cast<uint32_t>(dirVa.va_uid),
+                           static_cast<uint32_t>(dirVa.va_mode));
+    vnode_close(dirVp, FREAD, ctx);
+    if (!dirOk) return 0u;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(GARNET_WATCHDOG_DISK_STRIKE_PATH, FREAD | O_NOFOLLOW, 0,
+                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        return 0u;
+    }
+
+    uint32_t strikes = 0u;
+    struct vnode_attr va {};
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_data_size);
+    if (vnode_getattr(vp, &va, ctx) == 0 &&
+        VATTR_IS_SUPPORTED(&va, va_uid) &&
+        VATTR_IS_SUPPORTED(&va, va_mode) &&
+        VATTR_IS_SUPPORTED(&va, va_data_size) &&
+        garnet_watchdog_disk_strike_vnode_ok(
+            vnode_isreg(vp) != 0,
+            vnode_islnk(vp) != 0,
+            static_cast<uint32_t>(va.va_uid),
+            static_cast<uint32_t>(va.va_mode),
+            static_cast<uint64_t>(va.va_data_size))) {
+        const size_t want = static_cast<size_t>(va.va_data_size);
+        uint8_t buf[kWatchdogDiskStrikeMaxBytes] {};
+        int resid = 0;
+        if (vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf),
+                    static_cast<int>(want), 0, UIO_SYSSPACE, 0,
+                    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) == 0 &&
+            resid >= 0 && static_cast<size_t>(resid) <= want) {
+            const size_t got = want - static_cast<size_t>(resid);
+            strikes = garnet_watchdog_parse_count(buf, got);
+        }
+    }
+    vnode_close(vp, FREAD, ctx);
+    return strikes;
+}
+
 bool pci_owns_boot_console(IOPCIDevice *pci) {
     if (!pci) return false;
     IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -568,20 +644,27 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
         __atomic_store_n(&gWatchdogPersistenceProven, persistenceProven ? 1u : 0u, __ATOMIC_RELEASE);
         const bool sigChanged = garnet_watchdog_build_sig_changed(storedSig, currentSig);
         const char *persistStr = persistenceProven ? "proven" : "unproven";
+        const uint32_t diskStrikes = (!persistenceProven && !wdBypass) ? read_watchdog_disk_strikes() : 0u;
+        const uint32_t effectiveStored =
+            garnet_watchdog_effective_count(stored, persistenceProven, diskStrikes);
 
-        const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, stored);
+        const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, effectiveStored);
         if (wd.decision == kWatchdogPark) {
             __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
             if (owner) {
+                owner->setProperty("Garnet,Watchdog", "parked");
                 owner->setProperty("Garnet,WatchdogPersistence", persistStr);
+                owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(effectiveStored), 32);
+                owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(effectiveStored), 32);
                 if (currentSig[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", currentSig);
             }
             if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
-            RDNA4LOG("watchdog: parked before hardware bring-up (persistence=%s)", persistStr);
+            RDNA4LOG("watchdog: parked before hardware bring-up (persistence=%s nvram=%u diskStrikes=%u)",
+                     persistStr, stored, diskStrikes);
             return false;
         }
         if (wd.decision == kWatchdogArm) {
-            if (!garnet_watchdog_should_write_on_start(stored, eagerArg, wdBypass, sigChanged)) {
+            if (!garnet_watchdog_should_write_on_start(effectiveStored, eagerArg, wdBypass, sigChanged)) {
                 __atomic_store_n(&gWatchdogStandby, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWatchdogArmedCount, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWatchdogNvramOk, 1u, __ATOMIC_RELEASE);

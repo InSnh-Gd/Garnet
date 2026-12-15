@@ -298,6 +298,7 @@ run_uninstall_phase() {
     # Clear the loop trigger first, then the watchdog and the ESP result token.
     clear_key "$ACTION_KEY" || true
     clear_key "$WATCHDOG_KEY" || true
+    clear_unproven_disk_strikes || true
     esp_status=$(nvram_value "$STATUS_KEY")
     clear_key "$STATUS_KEY" || true
     log_line "Recovery ESP status: ${esp_status:-<none>}"
@@ -378,6 +379,106 @@ driver_watchdog_armed() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
     grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"armed"' <<< "$ioreg_out"
+}
+
+driver_watchdog_unproven() {
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    grep -Eq '"Garnet,WatchdogPersistence"[[:space:]]*=[[:space:]]*"unproven"' <<< "$ioreg_out"
+}
+
+watchdog_strike_dir() {
+    local sys_prefix=""
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    printf '%s' "${GARNET_WATCHDOG_STRIKE_DIR:-${sys_prefix}/Library/Application Support/Garnet}"
+}
+
+watchdog_strike_file() {
+    printf '%s' "${GARNET_WATCHDOG_STRIKE_FILE:-$(watchdog_strike_dir)/.watchdog-unproven-strikes}"
+}
+
+watchdog_strike_paths_safe() {
+    local dir file
+    dir=$(watchdog_strike_dir)
+    file=$(watchdog_strike_file)
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        log_line "WARN: refusing symbolic-link or non-directory strike dir: $dir"
+        return 1
+    fi
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+        log_line "WARN: refusing symbolic-link or non-regular strike file: $file"
+        return 1
+    fi
+    return 0
+}
+
+write_unproven_disk_strikes_value() {
+    local next_val=$1 dir file tmp
+    watchdog_strike_paths_safe || return 1
+    dir=$(watchdog_strike_dir)
+    file=$(watchdog_strike_file)
+    mkdir -p "$dir" || return 1
+    chmod 755 "$dir" 2>/dev/null || true
+    [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+    tmp=$(mktemp "$dir/.watchdog-unproven-strikes.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$next_val" > "$tmp"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    chmod 644 "$tmp" 2>/dev/null || true
+    if [ -L "$file" ]; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    sync 2>/dev/null || true
+    log_line "Persisted emulated-NVRAM watchdog strike count=$next_val at $file"
+    return 0
+}
+
+increment_unproven_disk_strikes() {
+    local file cur=0 next=1 raw=""
+    watchdog_strike_paths_safe || return 1
+    file=$(watchdog_strike_file)
+    if [ -f "$file" ]; then
+        raw=$(head -c 64 "$file" 2>/dev/null | tr -d '[:space:]' || true)
+        case "$raw" in
+            ''|*[!0-9]*) cur=0 ;;
+            *) cur=$raw ;;
+        esac
+    fi
+    if [ "$cur" -ge 99 ]; then
+        next=99
+    else
+        next=$((cur + 1))
+    fi
+    write_unproven_disk_strikes_value "$next"
+}
+
+clear_unproven_disk_strikes() {
+    local dir file
+    dir=$(watchdog_strike_dir)
+    file=$(watchdog_strike_file)
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+        return 0
+    fi
+    if [ -L "$dir" ] || [ -L "$file" ] || [ ! -f "$file" ]; then
+        if [ -n "$LOG_FILE" ]; then
+            log_line "WARN: refusing to clear symbolic-link or non-regular strike path: $file"
+        fi
+        return 1
+    fi
+    rm -f "$file" || return 1
+    sync 2>/dev/null || true
+    if [ -n "$LOG_FILE" ]; then
+        log_line "Cleared emulated-NVRAM watchdog strike file $file"
+    fi
+    return 0
 }
 
 active_boot_args() {
@@ -476,6 +577,9 @@ park_and_recover_reboot() {
     fi
 
     log_line "Watchdog failure ($reason); parking $WATCHDOG_KEY=2 before one-shot recovery reboot"
+    if driver_watchdog_unproven; then
+        write_unproven_disk_strikes_value 2 || true
+    fi
     if ! "$NVRAM_BIN" "${WATCHDOG_KEY}=2" >> "$LOG_FILE" 2>&1; then
         log_line "WARN: failed to write $WATCHDOG_KEY=2; refusing auto-reboot to prevent boot loop"
         return 0
@@ -518,6 +622,9 @@ run_watchdog_phase() {
     else
         prepare_logs || exit 1
         log_line "Boot watchdog armed at $watchdog; waiting for a stable accelerated desktop"
+        if driver_watchdog_unproven && ! driver_watchdog_bypassed && ! boot_args_disable_reboot; then
+            increment_unproven_disk_strikes || log_line "WARN: failed to persist emulated-NVRAM strike count"
+        fi
     fi
 
     local started=$SECONDS
@@ -556,6 +663,7 @@ run_watchdog_phase() {
 
     # Zero-wear steady state: standby boots never wrote NVRAM, so exit without nvram -d.
     if [ "$standby" -eq 1 ]; then
+        clear_unproven_disk_strikes || true
         exit 0
     fi
 
@@ -564,6 +672,7 @@ run_watchdog_phase() {
     else
         log_line "WARN: stable desktop reached, but failed to disarm $WATCHDOG_KEY"
     fi
+    clear_unproven_disk_strikes || true
     exit 0
 }
 

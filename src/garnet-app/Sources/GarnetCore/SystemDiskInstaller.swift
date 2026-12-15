@@ -2051,6 +2051,7 @@ public enum SystemDiskInstaller {
                 cleared.append(key)
             }
         }
+        _ = DiagnosticsManager.clearUnprovenWatchdogStrikeFile(env: env)
         return cleared
     }
 
