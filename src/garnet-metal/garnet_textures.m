@@ -2150,6 +2150,7 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
             outVal->vk_usage = linUsage;
             outVal->image_flags = lic.flags;
             outVal->view_swz = !rdna4_is_identity_map(&cm);
+            outVal->pageon_done = gm_ioaccel_import_status_pageon_done(impOut.status);
             outVal->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
             outVal->synced_seed = impOut.synced_seed;
             outVal->sync_fence_token = impOut.fence_export_token;
@@ -2606,7 +2607,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         vk->destroy_image(RDNA4R.dev, image, NULL);
         return nil;
     }
-    if (vk->bind_image_memory(RDNA4R.dev, image, heap->_backing.mem, (VkDeviceSize)offset) != VK_SUCCESS) {
+    if (vk->bind_image_memory(RDNA4R.dev, image, heap->_backing.mem,
+                              heap->_backing.off + (VkDeviceSize)offset) != VK_SUCCESS) {
         vk->destroy_image(RDNA4R.dev, image, NULL);
         return nil;
     }
@@ -2934,9 +2936,13 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     atomic_store_explicit(&tex->_iosLastSeed, val->synced_seed, memory_order_release);
     tex->_layout = val->layout;
     tex->_linearSubmitted = (val->layout == VK_IMAGE_LAYOUT_GENERAL) ? YES : NO;
-    /* Cache hits share an existing VkImage with prior wrappers: force a full GFX12
-     * memory barrier on first access so prior CB/DB/L1/GL2 writes are always flushed. */
-    tex->_writtenDirty = cacheHit ? YES : NO;
+    /* Cache hits share an existing VkImage with prior wrappers and import-time SDMA
+     * pageon writes VRAM outside GFX GL2: force a full GFX12 memory/GL2 barrier on
+     * first access so prior CB/DB/L1/GL2/SDMA writes are always coherent. */
+    tex->_writtenDirty = (cacheHit || val->pageon_done) ? YES : NO;
+    if (val->pageon_done) {
+        atomic_store_explicit(&tex->_hicHostDirty, true, memory_order_release);
+    }
     tex->_ioAccelSyncedWriteGen = cacheHit ? 0ull : val->write_gen;
     gm_dr_tracker_init(&tex->_layoutTracker, tex->_img, tex->_aspects, true);
     tex->_layoutTracker.current_layout = val->layout;
@@ -3127,6 +3133,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                         }
                         /* Concurrent miss race: reuse sibling thread's newly cached entry if present. */
                         if (gm_ioaccel_vram_cache_lookup(&g_ioAccelVramCache, &vramKey, nowNs, pressure, &hitVal)) {
+                            if (missVal.pageon_done) hitVal.pageon_done = true;
                             gm_ioaccel_vram_destroy_batch_async_cb(NULL, &missVal, 1u);
                             self = [self initGarnetStandinWithDevice:dev];
                             if (!self) {

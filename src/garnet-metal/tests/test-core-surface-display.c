@@ -2727,6 +2727,55 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
                                                 10240u, 10240ull * 1664ull,
                                                 &sw, &dcc_out, &blk_out, &mod));
 
+    /* 5b. PAGEON_DONE status bit (bit 22) decoding, modifier compatibility, and one-shot cache clear. */
+    assert(!gm_ioaccel_import_status_pageon_done(0u));
+    assert(!gm_ioaccel_import_status_pageon_done(st_dcc_256));
+    assert(gm_ioaccel_import_status_pageon_done(RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT));
+    assert(gm_ioaccel_import_status_pageon_done(st_dcc_256 | RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT));
+    assert(gm_ioaccel_import_status_pageon_done(st_dcc_128 | RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT));
+
+    assert(gm_ioaccel_import_select_modifier_ex(RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT,
+                                                false, false, 1920u, 1080u, 4u,
+                                                7680u, 7680ull * 1080ull,
+                                                &sw, &dcc_out, &blk_out, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_LINEAR && !dcc_out && mod == GM_DRM_MOD_LINEAR);
+
+    assert(gm_ioaccel_import_select_modifier_ex(st_dcc_256 | RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT,
+                                                true, true, 2560u, 1600u, 4u,
+                                                10240u, 10240ull * 1664ull,
+                                                &sw, &dcc_out, &blk_out, &mod));
+    assert(sw == GM_IOACCEL_SWIZZLE_64KB_2D && dcc_out &&
+           blk_out == GM_IOACCEL_DCC_BLK_256B && mod == GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B);
+
+    {
+        gm_ioaccel_vram_cache_t pcache;
+        gm_ioaccel_vram_cache_init(&pcache, 8ull << 30, true, NULL, NULL);
+        gm_ioaccel_vram_key_t pk = {
+            .iosurface_id = 9001u, .pixel_format = GM_PF_BGRA8Unorm,
+            .width = 1280u, .height = 720u, .bytes_per_row = 5120u,
+            .usage = 1u, .plane = 0u, .alloc_size = 5120ull * 720ull,
+        };
+        gm_ioaccel_vram_val_t pv;
+        memset(&pv, 0, sizeof(pv));
+        pv.vram_mem = (VkDeviceMemory)(uintptr_t)0x9101u;
+        pv.img = (VkImage)(uintptr_t)0x9201u;
+        pv.view = (VkImageView)(uintptr_t)0x9301u;
+        pv.bo_size = pk.alloc_size;
+        pv.pageon_done = true;
+        pv.layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+        assert(gm_ioaccel_vram_cache_insert(&pcache, &pk, &pv, 1000ull, 0u, NULL));
+        /* Caller's local pv retains pageon_done=true; cached lookup clears it (one-shot). */
+        assert(pv.pageon_done);
+        gm_ioaccel_vram_val_t pout;
+        memset(&pout, 0, sizeof(pout));
+        pout.pageon_done = true;
+        assert(gm_ioaccel_vram_cache_lookup(&pcache, &pk, 2000ull, 0u, &pout));
+        assert(!pout.pageon_done);
+        gm_ioaccel_vram_cache_unref(&pcache, pv.vram_mem, 2500ull, 0u);
+        gm_ioaccel_vram_cache_unref(&pcache, pv.vram_mem, 2600ull, 0u);
+        gm_ioaccel_vram_cache_destroy(&pcache);
+    }
+
     /* 6. Production wiring check in garnet_textures.m: tiled/DCC modifier probe, import flags,
      * v2-dlsym graceful fallback, shared-VRAM usage helper, and fail-closed linear-fallback guard. */
     char *tex_src = read_text_file_alloc("../garnet_textures.m");
