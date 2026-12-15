@@ -28,7 +28,7 @@ extern "C" {
 /* DMU Segment sizes (in dwords) */
 #define RDNA4_DMU_SEG1_DWORDS         0x0200u
 #define RDNA4_DMU_SEG2_DWORDS         0x3400u
-#define RDNA4_DMU_SEG3_DWORDS         0x0500u
+#define RDNA4_DMU_SEG3_DWORDS         0x1000u
 
 /* Hazard register: ODM_MEM_PWR_CTRL2 (seg2 + 0x1e2f, abs 0x52ef) */
 #define RDNA4_DCN_SEG2_HAZARD_OFF     0x1E2Fu
@@ -140,6 +140,7 @@ typedef struct rdna4_dcn_port {
 
     /* HDMI SCDC + FRL state */
     rdna4_hdmi_scdc_state_t scdc;
+    bool                   phy_frl_enabled; /* DMUB HDMI FRL PHY active on this port */
 
     /* AUX FIFO engine state (aligned with dp_aux_transport.h) */
     uint32_t               aux_ctl;
@@ -253,6 +254,7 @@ void rdna4_dcn4_set_link_trained(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool trai
                                  uint8_t dp_rate_code, uint8_t dp_lanes);
 
 /* HDMI 2.1 SCDC I2C (0x54) & FRL Training / Degraded Cable Simulation */
+bool rdna4_dcn4_set_phy_frl_enabled(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool enabled);
 bool rdna4_dcn4_scdc_read(rdna4_dcn4_ctx_t *ctx, uint32_t port, uint8_t offset, uint8_t *out_val);
 bool rdna4_dcn4_scdc_write(rdna4_dcn4_ctx_t *ctx, uint32_t port, uint8_t offset, uint8_t val);
 bool rdna4_dcn4_hdmi_train_frl(rdna4_dcn4_ctx_t *ctx, uint32_t port,

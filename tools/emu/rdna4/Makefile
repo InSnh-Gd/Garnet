@@ -11,7 +11,7 @@ AR      ?= ar
 BUILD_DIR ?= build
 
 SANITIZERS ?= -fsanitize=address,undefined -fno-omit-frame-pointer
-CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow $(SANITIZERS) -I. -I../qemu
+CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow $(SANITIZERS) -I. -I../qemu -I../../../src/dcn41
 CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -Werror $(SANITIZERS) \
             -I. -I../../../src/garnet/src -I../../../src/garnet/src/dcn -I../../../src/dcn41
 LDFLAGS  := $(SANITIZERS)
@@ -49,11 +49,11 @@ $(QEMU_MOCK_OBJ): ../qemu/garnet_rdna4_qemu.c ../qemu/qemu_ci_mock.h rdna4_emu_d
 $(LIB_EMU): $(CORE_OBJS)
 	$(AR) rcs $@ $^
 
-$(TEST_CORE): tests/test_emu_core.c $(LIB_EMU) $(QEMU_MOCK_OBJ) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I../../../src/garnet/src/dcn $< $(QEMU_MOCK_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
+$(TEST_CORE): tests/test_emu_core.c $(LIB_EMU) $(QEMU_MOCK_OBJ) $(DCN41_FRL_OBJ) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I../../../src/garnet/src/dcn $< $(QEMU_MOCK_OBJ) $(DCN41_FRL_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
 
 $(DCN41_FRL_OBJ): ../../../src/dcn41/dcn41_hdmi_frl.c ../../../src/dcn41/dcn41_hdmi_frl.h | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -I../../../src/dcn41 -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(TEST_DISP): tests/test_multidisplay_stress.cpp $(LIB_EMU) $(DCN41_FRL_OBJ) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(DCN41_FRL_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@

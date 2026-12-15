@@ -130,6 +130,8 @@ typedef enum rdna4_trap_code {
     RDNA4_TRAP_VM_DCC_SYSMEM,          /* PTE.DCC (bit 58) set on non-VRAM/SYSTEM memory */
     RDNA4_TRAP_VM_DCC_OOB,             /* PTE.DCC (bit 58) target outside VRAM boundary */
     RDNA4_TRAP_GFXOFF_MMIO,            /* GC register access while GFXOFF is entered */
+    RDNA4_TRAP_DTBCLK_UNCLOCKED,       /* DTBCLK_P enabled on unclocked DTBCLK0 (src=2) */
+    RDNA4_TRAP_HPO_CLOCK_ORDER,        /* HPO HDMI FRL clock/PHY/SOCCLK sequencing violation */
     RDNA4_TRAP_COUNT
 } rdna4_trap_code_t;
 
