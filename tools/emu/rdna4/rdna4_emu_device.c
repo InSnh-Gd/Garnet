@@ -27,6 +27,7 @@ bool rdna4_emu_init(rdna4_emu_device_t *dev, rdna4_sku_id_t sku_id,
     rdna4_gmc_iommu_init(&dev->gmc, sku, &dev->pci, &dev->traps, host_ops);
     rdna4_mes_ring_init(&dev->mes, &dev->gmc, &dev->psp_smu, &dev->traps);
     rdna4_dcn4_init(&dev->dcn, sku, &dev->psp_smu, &dev->traps, host_ops);
+    rdna4_dcn4_bind_gmc(&dev->dcn, &dev->gmc);
     rdna4_vcn5_hdau_init(&dev->vcn_hdau, &dev->gmc, &dev->psp_smu, &dev->traps);
     return true;
 }

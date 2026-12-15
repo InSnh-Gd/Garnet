@@ -275,13 +275,16 @@ void test_mmhub_pool_is_independent() {
 	check(gfx.grab(42, 0x1000, 1, grant) == Result::Ok && grant.vmid == 9,
 	      "GFX starts its own pool at VMID 9");
 
+	check(video.usableMask() == 0x7f00u && (video.usableMask() & kDcnMmhubVmidMask) == 0u,
+	      "MMHUB VCN pool excludes reserved DCN HUBP VMID 15");
 	bool allContexts = true;
-	for (uint32_t slot = 0; slot < 8; ++slot) {
+	for (uint32_t slot = 0; slot < 7; ++slot) {
 		const uintptr_t owner = 42 + slot;
-		allContexts &= video.grab(owner, 0x1000 + slot * 0x1000, 1, grant) == Result::Ok && grant.vmid == 8 + slot;
+		allContexts &= video.grab(owner, 0x1000 + slot * 0x1000, 1, grant) == Result::Ok &&
+		               grant.vmid == 8 + slot && grant.vmid != kDcnMmhubVmid;
 		video.noteSubmit(grant.vmid, kDomainVcn0 + (slot & 1), 10 + slot);
 	}
-	check(allContexts, "MMHUB uses exactly CONTEXT8..15, including for a GFX session with its own VMID");
+	check(allContexts, "MMHUB VCN uses exactly CONTEXT8..14, leaving VMID 15 reserved for DCN HUBP");
 	fence.completed[kDomainGfx] = 30;
 	fence.completed[kDomainCompute] = 30;
 	fence.completed[kDomainVcn1] = 10;

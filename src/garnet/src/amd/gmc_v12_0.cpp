@@ -623,7 +623,10 @@ hub_setup_vmid_config(const DeviceContext &dev, const GMCContext &gmc, const Hub
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, WRITE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, EXECUTE_PROTECTION_FAULT_ENABLE_DEFAULT, 1);
         tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, PAGE_TABLE_BLOCK_SIZE, gmc.block_size - 9u);
-        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, 1);
+        // MMHUB VMID 15 is dedicated to DCN HUBP: fail closed (non-retry) so a display
+        // translation fault never stalls HUBP indefinitely.
+        const uint32_t retryFault = (h.ip == IPBlock::MMHUB && i == 14u) ? 0u : 1u;
+        tmp = REG_SET_FIELD(tmp, MMVM_CONTEXT1_CNTL, RETRY_PERMISSION_OR_INVALID_PAGE_FAULT, retryFault);
         WREG32(dev, cntlReg, tmp);
 
         WREG32(dev, stLoBase + i * h.ctx_addr_distance, 0u);

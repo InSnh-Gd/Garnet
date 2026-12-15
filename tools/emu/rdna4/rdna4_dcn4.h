@@ -11,6 +11,7 @@
 #define GARNET_RDNA4_DCN4_H
 
 #include "rdna4_emu_types.h"
+#include "rdna4_gmc_iommu.h"
 #include "rdna4_psp_smu.h"
 
 #ifdef __cplusplus
@@ -170,6 +171,14 @@ typedef struct rdna4_dcn_pipe {
     uint64_t earliest_inuse_addr;
     uint32_t surface_pitch_px;
     uint32_t pixel_format;            /* 8 / 10 / 25 */
+    uint32_t surface_vmid;            /* Programmed HUBPREQ_VMID_SETTINGS_0[3:0] */
+    uint32_t active_vmid;             /* Latched VMID after surface commit */
+    uint32_t tiling_sw_mode;          /* Programmed HUBP_DCSURF_TILING_CONFIG[2:0] */
+    bool     dcc_enabled;             /* Programmed DCSURF_SURFACE_CONTROL.PRIMARY_SURFACE_DCC_EN */
+    bool     last_vm_walk_ok;
+    bool     last_vm_dcc;
+    uint64_t last_vm_phys_addr;
+    uint32_t vm_fault_count;
     bool     surface_update_locked;
     uint32_t surface_lock_held_frames;
     bool     hubp_blanked;
@@ -201,6 +210,7 @@ typedef struct rdna4_dcn_pipe {
 typedef struct rdna4_dcn4_ctx {
     const rdna4_sku_profile_t *sku;
     rdna4_psp_smu_ctx_t       *psp_smu;
+    rdna4_gmc_iommu_ctx_t     *gmc;
     rdna4_trap_log_t          *traps;
     rdna4_host_dma_ops_t       host_ops;
 
@@ -223,6 +233,7 @@ void rdna4_dcn4_init(rdna4_dcn4_ctx_t *ctx,
                      rdna4_psp_smu_ctx_t *psp_smu,
                      rdna4_trap_log_t *traps,
                      const rdna4_host_dma_ops_t *host_ops);
+void rdna4_dcn4_bind_gmc(rdna4_dcn4_ctx_t *ctx, rdna4_gmc_iommu_ctx_t *gmc);
 void rdna4_dcn4_reset(rdna4_dcn4_ctx_t *ctx, bool preserve_sinks);
 
 /* ---- Sink Attachment, Hotplug, MST & HDMI FRL/SCDC Control ---- */

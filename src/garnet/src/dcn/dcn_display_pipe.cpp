@@ -795,6 +795,57 @@ bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
 	return true;
 }
 
+bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
+                         uint64_t targetAddr, uint32_t vmid) {
+	if (!hubps || nHubps == 0u || nHubps > DCN41_NUM_PIPES ||
+	    otg >= DCN41_NUM_PIPES || vmid > 15u || targetAddr == 0ull) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) return false;
+	}
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return false;
+
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) return false;
+
+	const bool lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
+	IOLockLock(mtx);
+	bool ok = __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u;
+	gDcn.tag = "dispvmid";
+	for (uint32_t i = 0u; ok && i < nHubps; ++i) {
+		if (dcn41_hubp_program_flip(&gDcn.d, hubps[i], targetAddr, vmid, false, false) != DCN41_OK) {
+			ok = false;
+		}
+	}
+	IOLockUnlock(mtx);
+	if (lockedOtg) {
+		(void)dcn41_otg_unlock(&gDcn.d, otg);
+	}
+	return ok;
+}
+
+bool dispReadHubpUnderflow(uint32_t hubp, uint32_t *outSticky, bool clearSticky) {
+	if (outSticky) *outSticky = 0u;
+	if (hubp >= DCN41_NUM_PIPES || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	constexpr uint32_t kOffHubpCntl = 0x05f4u;
+	const uint32_t reg = hubp_reg(kOffHubpCntl, hubp);
+	IOLock *mtx = disp_pipe_lock();
+	if (!mtx) return false;
+	IOLockLock(mtx);
+	const uint32_t val = dcn_rreg(&gDcn, reg);
+	if (val != UINT32_MAX && clearSticky && (val & 0x70000000u) != 0u) {
+		gDcn.tag = "dispufclr";
+		dcn_wreg(&gDcn, reg, val | 0x80000000u);
+	}
+	IOLockUnlock(mtx);
+	if (val == UINT32_MAX) return false;
+	if (outSticky) *outSticky = val & 0x70000000u;
+	return true;
+}
+
 bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
 	if (!periodNs || !delayNs || !nowAbs || gLr.state != RDNA4LR_READY) {
 		return false;

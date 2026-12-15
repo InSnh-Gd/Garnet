@@ -17,7 +17,9 @@ constexpr uint32_t kDomainSdma = 4u;
 constexpr uint32_t kAllVmidsMask      = 0xffffu;
 constexpr uint32_t kMesGfxhubVmidMask = 0x00feu; // VMIDs 1..7 owned by MES GFXHUB
 constexpr uint32_t kMesMmhubVmidMask  = 0x00feu; // VMIDs 1..7 owned by MES MMHUB
-constexpr uint32_t kMmhubReserved     = 0x00ffu; // VMID 0 (kernel) + 1..7 (MES) -> VCN uses 8..15
+constexpr uint32_t kDcnMmhubVmid      = 15u;     // Dedicated MMHUB VMID for DCN HUBP
+constexpr uint32_t kDcnMmhubVmidMask  = 1u << kDcnMmhubVmid;
+constexpr uint32_t kMmhubReserved     = 0x80ffu; // VMID 0 (kernel) + 1..7 (MES) + 15 (DCN HUBP) -> VCN uses 8..14
 constexpr uint32_t kGfxhubReserved    = 0x01ffu; // VMID 0 (kernel) + 1..7 (MES) + 8 (WS) -> apps use 9..15
 
 constexpr uint32_t usable_mask(uint32_t reservedMask) {
@@ -28,6 +30,10 @@ static_assert((usable_mask(kGfxhubReserved) & kMesGfxhubVmidMask) == 0u,
               "GFXHUB app VMID pool must be disjoint from MES GFXHUB VMIDs");
 static_assert((usable_mask(kMmhubReserved) & kMesMmhubVmidMask) == 0u,
               "MMHUB VCN VMID pool must be disjoint from MES MMHUB VMIDs");
+static_assert((usable_mask(kMmhubReserved) & kDcnMmhubVmidMask) == 0u,
+              "MMHUB VCN VMID pool must be disjoint from dedicated DCN HUBP VMID 15");
+static_assert(usable_mask(kMmhubReserved) == 0x7f00u,
+              "MMHUB VCN VMID pool must cover exactly VMIDs 8..14");
 
 using FenceReached = bool (*)(void *, uint32_t, uint64_t);
 using DetachRoot = bool (*)(void *, uint32_t);

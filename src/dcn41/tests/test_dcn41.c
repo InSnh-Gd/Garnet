@@ -496,7 +496,12 @@ static void test_hubp_paths(struct mock_hw *hw)
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x8020000000ULL, 16u, false, false), DCN41_E_ARG);
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x7000000000ULL, 0u, false, false), DCN41_E_ADDR);
     EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x8400000000ULL, 0u, false, false), DCN41_E_ADDR);
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x001000000040ULL, 15u, false, false), DCN41_E_ADDR);
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, (1ULL << 48), 15u, false, false), DCN41_E_ADDR);
     EXPECT_EQ_U64(hw->nops, 0u);
+
+    /* Non-zero VMID (GPUVM) accepts canonical 256B-aligned GPU VAs outside physical scanout bounds. */
+    EXPECT_EQ_INT(dcn41_hubp_program_flip(&dev, 0u, 0x001000000000ULL, 15u, false, false), DCN41_OK);
 
     /* Exact flip set validation and clearing */
     {

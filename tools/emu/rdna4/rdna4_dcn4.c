@@ -23,9 +23,11 @@
 #define SEG2_DET0_CTRL            0x04BBu
 #define SEG2_HUBP0_BASE           0x05E0u
 #define SEG2_HUBP_STRIDE          0x00DCu
+#define SEG2_HUBP0_TILING_CFG     0x05E7u
 #define SEG2_HUBP0_CNTL           0x05F4u
 #define SEG2_HUBP0_CLK_CNTL       0x05F5u
 #define SEG2_HUBP0_SURF_PITCH     0x0607u
+#define SEG2_HUBP0_VMID_SET0      0x0609u
 #define SEG2_HUBP0_PRI_ADDR_LO    0x060Au
 #define SEG2_HUBP0_PRI_ADDR_HI    0x060Bu
 #define SEG2_HUBP0_SURF_CTRL      0x0612u
@@ -391,6 +393,11 @@ void rdna4_dcn4_init(rdna4_dcn4_ctx_t *ctx,
     }
     ctx->strict_det_check = true;
     rdna4_dcn4_reset(ctx, false);
+}
+
+void rdna4_dcn4_bind_gmc(rdna4_dcn4_ctx_t *ctx, rdna4_gmc_iommu_ctx_t *gmc) {
+    if (!ctx) return;
+    ctx->gmc = gmc;
 }
 
 void rdna4_dcn4_reset(rdna4_dcn4_ctx_t *ctx, bool preserve_sinks) {
@@ -859,6 +866,44 @@ static void check_cross_head_hubp_aliasing(rdna4_dcn4_ctx_t *ctx) {
     }
 }
 
+static bool dcn4_commit_hubp_surface(rdna4_dcn4_ctx_t *ctx, uint32_t pipe, bool count_flip) {
+    rdna4_dcn_pipe_t *p = &ctx->pipes[pipe];
+    if (p->surface_addr == 0u) return false;
+
+    if (p->surface_vmid != 0u && ctx->gmc != NULL) {
+        rdna4_vm_walk_result_t wr;
+        memset(&wr, 0, sizeof(wr));
+        if (!rdna4_gmc_vm_walk(ctx->gmc, p->surface_vmid, p->surface_addr,
+                               false /* display read-only */, "dcn4/hubp", &wr) || !wr.ok) {
+            p->last_vm_walk_ok = false;
+            p->last_vm_dcc = false;
+            p->last_vm_phys_addr = 0u;
+            p->vm_fault_count++;
+            p->hubp_underflow_sticky |= 0x10000000u;
+            ctx->seg2[SEG2_HUBP0_CNTL + pipe * SEG2_HUBP_STRIDE] |= 0x10000000u;
+            return false;
+        }
+        p->last_vm_walk_ok = true;
+        p->last_vm_dcc = wr.dcc_enabled;
+        p->last_vm_phys_addr = wr.phys_addr;
+        p->active_vmid = p->surface_vmid;
+    } else {
+        p->active_vmid = 0u;
+        p->last_vm_walk_ok = true;
+        p->last_vm_dcc = false;
+        p->last_vm_phys_addr = p->surface_addr;
+    }
+
+    p->earliest_inuse_addr = p->surface_addr;
+    ctx->seg2[SEG2_HUBP0_EARLIEST_LO + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr & 0xFFFFFFFFu);
+    ctx->seg2[SEG2_HUBP0_EARLIEST_HI + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr >> 32);
+    ctx->seg2[SEG2_HUBP0_FLIP_CTRL + pipe * SEG2_HUBP_STRIDE] &= ~(1u << 8); /* Clear FLIP_PENDING */
+    if (count_flip) {
+        p->flip_count++;
+    }
+    return true;
+}
+
 void rdna4_dcn4_tick_frame(rdna4_dcn4_ctx_t *ctx) {
     if (!ctx) return;
     for (uint32_t p = 0u; p < RDNA4_DCN_MAX_PIPES; ++p) {
@@ -894,12 +939,11 @@ void rdna4_dcn4_tick_frame(rdna4_dcn4_ctx_t *ctx) {
 
         /* Commit double-buffered surface address & OGAM bank on unlocked VUPDATE */
         if (!pipe->otg_master_locked && !pipe->surface_update_locked && pipe->domain_powered) {
-            if (pipe->earliest_inuse_addr != pipe->surface_addr && pipe->surface_addr != 0u) {
-                pipe->earliest_inuse_addr = pipe->surface_addr;
-                ctx->seg2[SEG2_HUBP0_EARLIEST_LO + p * SEG2_HUBP_STRIDE] = (uint32_t)(pipe->surface_addr & 0xFFFFFFFFu);
-                ctx->seg2[SEG2_HUBP0_EARLIEST_HI + p * SEG2_HUBP_STRIDE] = (uint32_t)(pipe->surface_addr >> 32);
-                ctx->seg2[SEG2_HUBP0_FLIP_CTRL + p * SEG2_HUBP_STRIDE] &= ~(1u << 8); /* Clear FLIP_PENDING */
-                pipe->flip_count++;
+            if (pipe->surface_addr != 0u &&
+                (pipe->earliest_inuse_addr != pipe->surface_addr ||
+                 pipe->active_vmid != pipe->surface_vmid ||
+                 (pipe->surface_vmid != 0u && !pipe->last_vm_walk_ok))) {
+                (void)dcn4_commit_hubp_surface(ctx, p, true);
             }
             pipe->ogam_mode_cur = pipe->ogam_mode_prog;
             pipe->ogam_bank_cur = pipe->ogam_bank_prog;
@@ -1136,7 +1180,9 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             rdna4_dcn_pipe_t *p = &ctx->pipes[pipe];
             ctx->seg2[off] = val;
 
-            if (off == SEG2_HUBP0_CNTL + pipe * SEG2_HUBP_STRIDE) {
+            if (off == SEG2_HUBP0_TILING_CFG + pipe * SEG2_HUBP_STRIDE) {
+                p->tiling_sw_mode = val & 0x7u;
+            } else if (off == SEG2_HUBP0_CNTL + pipe * SEG2_HUBP_STRIDE) {
                 p->hubp_blanked = (val & 0x00000001u) != 0u;
                 if ((val & 0x80000000u) != 0u) { /* HUBP_UNDERFLOW_CLEAR */
                     p->hubp_underflow_sticky = 0u;
@@ -1148,18 +1194,38 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 ctx->seg2[off] = out;
             } else if (off == SEG2_HUBP0_SURF_PITCH + pipe * SEG2_HUBP_STRIDE) {
                 p->surface_pitch_px = (val & 0x3FFFu) + 1u;
+            } else if (off == SEG2_HUBP0_VMID_SET0 + pipe * SEG2_HUBP_STRIDE) {
+                p->surface_vmid = val & 0xFu;
+            } else if (off == SEG2_HUBP0_SURF_CTRL + pipe * SEG2_HUBP_STRIDE) {
+                p->dcc_enabled = (val & 0x2u) != 0u;
             } else if (off == SEG2_HUBP0_PRI_ADDR_LO + pipe * SEG2_HUBP_STRIDE) {
                 p->surface_addr = (p->surface_addr & 0xFFFFFFFF00000000ULL) | val;
                 if (!p->otg_master_locked && !p->surface_update_locked) {
-                    p->earliest_inuse_addr = p->surface_addr;
-                    ctx->seg2[SEG2_HUBP0_EARLIEST_LO + pipe * SEG2_HUBP_STRIDE] = val;
+                    if (p->surface_vmid == 0u) {
+                        p->active_vmid = 0u;
+                        p->last_vm_walk_ok = true;
+                        p->last_vm_dcc = false;
+                        p->last_vm_phys_addr = p->surface_addr;
+                        p->earliest_inuse_addr = p->surface_addr;
+                        ctx->seg2[SEG2_HUBP0_EARLIEST_LO + pipe * SEG2_HUBP_STRIDE] = val;
+                    } else {
+                        ctx->seg2[SEG2_HUBP0_FLIP_CTRL + pipe * SEG2_HUBP_STRIDE] |= (1u << 8);
+                    }
                 }
             } else if (off == SEG2_HUBP0_PRI_ADDR_HI + pipe * SEG2_HUBP_STRIDE) {
                 p->surface_addr = (p->surface_addr & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
                 if (!p->otg_master_locked && !p->surface_update_locked) {
-                    p->earliest_inuse_addr = p->surface_addr;
-                    ctx->seg2[SEG2_HUBP0_EARLIEST_HI + pipe * SEG2_HUBP_STRIDE] = val;
-                    p->flip_count++;
+                    if (p->surface_vmid == 0u) {
+                        p->active_vmid = 0u;
+                        p->last_vm_walk_ok = true;
+                        p->last_vm_dcc = false;
+                        p->last_vm_phys_addr = p->surface_addr;
+                        p->earliest_inuse_addr = p->surface_addr;
+                        ctx->seg2[SEG2_HUBP0_EARLIEST_HI + pipe * SEG2_HUBP_STRIDE] = val;
+                        p->flip_count++;
+                    } else {
+                        ctx->seg2[SEG2_HUBP0_FLIP_CTRL + pipe * SEG2_HUBP_STRIDE] |= (1u << 8);
+                    }
                 }
             } else if (off == SEG2_HUBP0_FLIP_CTRL + pipe * SEG2_HUBP_STRIDE) {
                 /* Bit 0: SURFACE_UPDATE_LOCK (in flip control context) */
@@ -1167,10 +1233,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 if (!p->surface_update_locked) {
                     p->surface_lock_held_frames = 0u;
                     if (!p->otg_master_locked && p->surface_addr != 0u) {
-                        p->earliest_inuse_addr = p->surface_addr;
-                        ctx->seg2[SEG2_HUBP0_EARLIEST_LO + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr & 0xFFFFFFFFu);
-                        ctx->seg2[SEG2_HUBP0_EARLIEST_HI + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr >> 32);
-                        ctx->seg2[off] &= ~(1u << 8);
+                        (void)dcn4_commit_hubp_surface(ctx, pipe, false);
                     }
                 }
             }
@@ -1319,10 +1382,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 if (!locked) {
                     p->otg_lock_held_frames = 0u;
                     if (!p->surface_update_locked && p->domain_powered && p->surface_addr != 0u) {
-                        p->earliest_inuse_addr = p->surface_addr;
-                        ctx->seg2[SEG2_HUBP0_EARLIEST_LO + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr & 0xFFFFFFFFu);
-                        ctx->seg2[SEG2_HUBP0_EARLIEST_HI + pipe * SEG2_HUBP_STRIDE] = (uint32_t)(p->surface_addr >> 32);
-                        ctx->seg2[SEG2_HUBP0_FLIP_CTRL + pipe * SEG2_HUBP_STRIDE] &= ~(1u << 8);
+                        (void)dcn4_commit_hubp_surface(ctx, pipe, false);
                     }
                     /* Commit OGAM bank on master unlock */
                     p->ogam_mode_cur = p->ogam_mode_prog;

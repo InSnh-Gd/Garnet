@@ -19,12 +19,16 @@ static int hubp_read_guarded(struct dcn41_dev *dev, uint32_t reg, uint32_t *out)
     return DCN41_OK;
 }
 
-static bool hubp_addr_allowed(const struct dcn41_dev *dev, uint64_t addr)
+static bool hubp_addr_allowed(const struct dcn41_dev *dev, uint64_t addr, uint32_t vmid)
 {
     if (addr == 0u || addr >= HUBP_MC_ADDR_BOUND) {
         return false;
     }
-    if (dev->scanout_hi != 0u) {
+    if (vmid != 0u) {
+        if ((addr & 0xFFull) != 0u) {
+            return false;
+        }
+    } else if (dev->scanout_hi != 0u) {
         if (addr < dev->scanout_lo || addr >= dev->scanout_hi) {
             return false;
         }
@@ -86,14 +90,13 @@ int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
     if (pipe >= DCN41_NUM_PIPES) {
         return DCN41_E_INST;
     }
-    if (!hubp_addr_allowed(dev, addr)) {
-        return DCN41_E_ADDR;
-    }
-
     uint32_t max_vmid = DCN41_HUBPREQ_VMID_SETTINGS_0__VMID_MASK >>
                         DCN41_HUBPREQ_VMID_SETTINGS_0__VMID__SHIFT;
     if (vmid > max_vmid) {
         return DCN41_E_ARG;
+    }
+    if (!hubp_addr_allowed(dev, addr, vmid)) {
+        return DCN41_E_ADDR;
     }
 
     uint32_t r_flip = DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL, pipe);

@@ -626,11 +626,128 @@ static void test_dp_aux_transport_and_qemu_wrapper(void) {
     CHECK(garnet_qemu_mock_selftest() == 0);
 }
 
+static void test_dcn4_hubp_vmid15_fetch_and_revert(void) {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+    /* Enable OTG0 so HUBP0 commits on frame ticks. */
+    const uint32_t otg0_cntl = RDNA4_DMU_SEG2_BASE + 0x1B43u;
+    const uint32_t otg0_lock = RDNA4_DMU_SEG2_BASE + 0x1B89u;
+    const uint32_t hubp0_cntl = RDNA4_DMU_SEG2_BASE + 0x05F4u;
+    const uint32_t hubp0_vmid = RDNA4_DMU_SEG2_BASE + 0x0609u;
+    const uint32_t hubp0_lo   = RDNA4_DMU_SEG2_BASE + 0x060Au;
+    const uint32_t hubp0_hi   = RDNA4_DMU_SEG2_BASE + 0x060Bu;
+    const uint32_t hubp0_sctl = RDNA4_DMU_SEG2_BASE + 0x0612u;
+    const uint32_t hubp0_elo  = RDNA4_DMU_SEG2_BASE + 0x061Cu;
+    const uint32_t hubp0_ehi  = RDNA4_DMU_SEG2_BASE + 0x061Du;
+
+    rdna4_emu_mmio_write32(&dev, otg0_cntl, 1u);
+
+    /* 1. 4-level VMID 15 VRAM translation with PTE.DCC=0 */
+    const uint64_t va_linear = 0x0000001000000000ULL;
+    const uint64_t vram_off0 = 0x01000000ULL;
+    const uint64_t pte_nodcc = (RDNA4_VRAM_MC_BASE + vram_off0) | RDNA4_PTE_VALID |
+                               RDNA4_PTE_READABLE | RDNA4_PTE_IS_PTE;
+    setup_vmid15_4level_pt(&dev, va_linear, pte_nodcc);
+
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_vmid, 15u);
+    rdna4_emu_mmio_write32(&dev, hubp0_sctl, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(va_linear >> 32));
+    rdna4_emu_mmio_write32(&dev, hubp0_lo, (uint32_t)va_linear);
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 0u);
+
+    CHECK(dev.dcn.pipes[0].active_vmid == 15u);
+    CHECK(dev.dcn.pipes[0].last_vm_walk_ok);
+    CHECK(!dev.dcn.pipes[0].last_vm_dcc);
+    CHECK(dev.dcn.pipes[0].last_vm_phys_addr == vram_off0);
+    CHECK(dev.dcn.pipes[0].vm_fault_count == 0u);
+    CHECK(dev.traps.total_recorded == 0u);
+    const uint64_t earliest0 =
+        (uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_elo) |
+        ((uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_ehi) << 32);
+    CHECK(earliest0 == va_linear);
+
+    /* 2. 4-level VMID 15 VRAM translation with PTE.DCC=1 + PRIMARY_SURFACE_DCC_EN=1 */
+    const uint64_t va_dcc = 0x0000001000001000ULL;
+    const uint64_t vram_off1 = 0x01800000ULL;
+    const uint64_t pte_dcc = (RDNA4_VRAM_MC_BASE + vram_off1) | RDNA4_PTE_VALID |
+                             RDNA4_PTE_READABLE | RDNA4_PTE_DCC_GFX12 | RDNA4_PTE_IS_PTE;
+    setup_vmid15_4level_pt(&dev, va_dcc, pte_dcc);
+
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_vmid, 15u);
+    rdna4_emu_mmio_write32(&dev, hubp0_sctl, 2u); /* PRIMARY_SURFACE_DCC_EN */
+    rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(va_dcc >> 32));
+    rdna4_emu_mmio_write32(&dev, hubp0_lo, (uint32_t)va_dcc);
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 0u);
+    rdna4_emu_tick_frame(&dev);
+
+    CHECK(dev.dcn.pipes[0].active_vmid == 15u);
+    CHECK(dev.dcn.pipes[0].dcc_enabled);
+    CHECK(dev.dcn.pipes[0].last_vm_walk_ok);
+    CHECK(dev.dcn.pipes[0].last_vm_dcc);
+    CHECK(dev.dcn.pipes[0].last_vm_phys_addr == vram_off1);
+    CHECK(dev.traps.total_recorded == 0u);
+
+    /* 3. Negative: PTE.DCC on SYSTEM memory traps VM_DCC_SYSMEM and flags HUBP fault */
+    uint8_t sys_page[4096];
+    memset(sys_page, 0xA5u, sizeof(sys_page));
+    const uint64_t host_iova = 0x0000000180000000ULL;
+    CHECK(rdna4_iommu_map(&dev.gmc, RDNA4_IOMMU_DOMAIN_GPU, host_iova, sys_page, sizeof(sys_page), true, false));
+    const uint64_t va_bad_sys = 0x0000001000002000ULL;
+    const uint64_t pte_bad_sys = host_iova | RDNA4_PTE_VALID | RDNA4_PTE_SYSTEM |
+                                 RDNA4_PTE_READABLE | RDNA4_PTE_DCC_GFX12;
+    setup_vmid15_4level_pt(&dev, va_bad_sys, pte_bad_sys);
+
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_vmid, 15u);
+    rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(va_bad_sys >> 32));
+    rdna4_emu_mmio_write32(&dev, hubp0_lo, (uint32_t)va_bad_sys);
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 0u);
+
+    CHECK(!dev.dcn.pipes[0].last_vm_walk_ok);
+    CHECK(dev.dcn.pipes[0].vm_fault_count == 1u);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_VM_DCC_SYSMEM) == 1u);
+    CHECK((rdna4_emu_mmio_read32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_L2_PF_STATUS) & 1u) != 0u);
+    CHECK((rdna4_emu_mmio_read32(&dev, hubp0_cntl) & 0x10000000u) != 0u);
+    /* EARLIEST_INUSE must remain on the last valid surface (va_dcc). */
+    const uint64_t earliest_after_fault =
+        (uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_elo) |
+        ((uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_ehi) << 32);
+    CHECK(earliest_after_fault == va_dcc);
+
+    /* 4. Clean recovery: clear fault + underflow and atomically revert to VMID=0 physical MC */
+    rdna4_emu_mmio_write32(&dev, RDNA4_MMHUB_BASE + RDNA4_MMHUB_L2_PF_STATUS, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_cntl, 0x80000000u); /* HUBP_UNDERFLOW_CLEAR */
+    const uint64_t phys_mc = RDNA4_VRAM_MC_BASE + 0x02000000ULL;
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 1u);
+    rdna4_emu_mmio_write32(&dev, hubp0_vmid, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_sctl, 0u);
+    rdna4_emu_mmio_write32(&dev, hubp0_hi, (uint32_t)(phys_mc >> 32));
+    rdna4_emu_mmio_write32(&dev, hubp0_lo, (uint32_t)phys_mc);
+    rdna4_emu_mmio_write32(&dev, otg0_lock, 0u);
+    rdna4_emu_tick_frame(&dev);
+
+    CHECK(dev.dcn.pipes[0].active_vmid == 0u);
+    CHECK(!dev.dcn.pipes[0].dcc_enabled);
+    CHECK(dev.dcn.pipes[0].last_vm_walk_ok);
+    CHECK(dev.dcn.pipes[0].last_vm_phys_addr == phys_mc);
+    CHECK((rdna4_emu_mmio_read32(&dev, hubp0_cntl) & 0x70000000u) == 0u);
+    const uint64_t earliest_reverted =
+        (uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_elo) |
+        ((uint64_t)rdna4_emu_mmio_read32(&dev, hubp0_ehi) << 32);
+    CHECK(earliest_reverted == phys_mc);
+
+    rdna4_emu_destroy(&dev);
+}
+
 int main(void) {
     printf("Virtual RDNA 4 Core Hardware CI:\n");
     RUN_TEST(test_sku_profiles_rebar_and_rom);
     RUN_TEST(test_psp_smu_fams2_gfxoff_overdrive);
     RUN_TEST(test_gmc_vmid15_dcc_and_strict_iommu);
+    RUN_TEST(test_dcn4_hubp_vmid15_fetch_and_revert);
     RUN_TEST(test_mes_rings_hang_and_isolated_reset);
     RUN_TEST(test_vcn5_and_hdau_independent_iommu);
     RUN_TEST(test_s3_d3cold_vram_loss_recovery);

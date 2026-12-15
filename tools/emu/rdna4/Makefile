@@ -39,10 +39,10 @@ all: $(LIB_EMU) $(QEMU_MOCK_OBJ) $(TEST_CORE) $(TEST_DISP)
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: %.c rdna4_emu_types.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: %.c rdna4_emu_types.h rdna4_dcn4.h rdna4_gmc_iommu.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(QEMU_MOCK_OBJ): ../qemu/garnet_rdna4_qemu.c ../qemu/qemu_ci_mock.h rdna4_emu_device.h | $(BUILD_DIR)
+$(QEMU_MOCK_OBJ): ../qemu/garnet_rdna4_qemu.c ../qemu/qemu_ci_mock.h rdna4_emu_device.h rdna4_dcn4.h rdna4_gmc_iommu.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -DGARNET_QEMU_CI_MOCK -c $< -o $@
 
 $(LIB_EMU): $(CORE_OBJS)
