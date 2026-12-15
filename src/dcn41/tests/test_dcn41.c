@@ -413,12 +413,26 @@ static void test_hubp_paths(struct mock_hw *hw)
     EXPECT_EQ_U64(count_ops(hw, 'W'), 0u);
     EXPECT_EQ_U64(count_ops(hw, 'D'), 0u);
 
-    hw->regs[0x3aa7u] = 0x00000003u; /* non-zero SW_MODE */
+    hw->regs[0x3aa7u] = 0x00000003u; /* non-zero SW_MODE (SW_64KB_2D) */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+
+    hw->regs[0x3aa7u] = 0x00000002u; /* unsupported SW_4KB_2D */
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
+
+    hw->regs[0x3aa7u] = 0x00000080u; /* SW_LINEAR with upper bit preserved */
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_OK);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 3u), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x3aa7u], 0x00000083u);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 0u), DCN41_OK);
+    EXPECT_EQ_U64(hw->regs[0x3aa7u], 0x00000080u);
+    EXPECT_EQ_INT(dcn41_hubp_set_sw_mode(&dev, 0u, 2u), DCN41_E_ARG);
+    mock_clear_log(hw);
 
     hw->regs[0x3aa7u] = 0u;
     hw->regs[0x3ad2u] = 0x00000002u; /* PRIMARY_SURFACE_DCC_EN */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);
+    EXPECT_EQ_INT(dcn41_hubp_require_supported_tiling(&dev, 0u), DCN41_E_STATE);
 
     hw->regs[0x3ad2u] = 0x00000200u; /* SECONDARY_SURFACE_DCC_EN */
     EXPECT_EQ_INT(dcn41_hubp_require_linear(&dev, 0u), DCN41_E_STATE);

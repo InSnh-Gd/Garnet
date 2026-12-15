@@ -48,6 +48,7 @@ struct HeadStreamSpec {
 	bool     forceOdm2to1 { false };
 	int32_t  planeDepth { 0 }; // 0 = ARGB8888, 1 = ARGB2101010
 	uint8_t  srcBytesPerPixel { 4u }; // 4 (32-bit RGB) or 8 (64-bit FP16)
+	uint8_t  swizzleMode { 0u };      // 0 = SW_LINEAR, 3 = SW_64KB_2D
 };
 
 struct SolvedHead {
@@ -120,9 +121,10 @@ struct JointPlan {
 	rdna4multi::MultiHeadPlan  topoPlan {};
 };
 
-inline uint32_t aligned_pitch_pixels(uint32_t pitchPixels, uint32_t width, uint8_t bytesPerPixel = 4u) {
+inline uint32_t aligned_pitch_pixels(uint32_t pitchPixels, uint32_t width,
+                                     uint8_t bytesPerPixel = 4u, uint8_t swizzleMode = 0u) {
 	const uint32_t base = (pitchPixels >= width) ? pitchPixels : width;
-	const uint32_t alignPx = (bytesPerPixel == 8u) ? 32u : 64u;
+	const uint32_t alignPx = (swizzleMode == 3u) ? 128u : ((bytesPerPixel == 8u) ? 32u : 64u);
 	return (base + (alignPx - 1u)) & ~(alignPx - 1u);
 }
 
@@ -241,9 +243,12 @@ inline bool build_dml_stream(const HeadStreamSpec &spec, rdna4dml::Stream *out, 
 	if (spec.srcBytesPerPixel != 0u && spec.srcBytesPerPixel != 4u && spec.srcBytesPerPixel != 8u) {
 		return fail(9u);
 	}
+	if (spec.swizzleMode != 0u && spec.swizzleMode != 3u) {
+		return fail(10u);
+	}
 	const uint8_t effBpp = (spec.srcBytesPerPixel == 8u) ? 8u : 4u;
 
-	const uint32_t pitch = aligned_pitch_pixels(spec.pitchPixels, spec.width, effBpp);
+	const uint32_t pitch = aligned_pitch_pixels(spec.pitchPixels, spec.width, effBpp, spec.swizzleMode);
 	if (pitch < spec.width || pitch > 32768u || (pitch % 32u) != 0u) {
 		return fail(7u);
 	}
@@ -276,6 +281,7 @@ inline bool build_dml_stream(const HeadStreamSpec &spec, rdna4dml::Stream *out, 
 	st.dscBppX16 = dscValid ? spec.dscBppX16 : 0u;
 	st.cursorWidth = (spec.cursorWidth <= 256u) ? spec.cursorWidth : 64u;
 	st.srcBytesPerPixel = effBpp;
+	st.swizzleMode = spec.swizzleMode;
 	*out = st;
 	if (failDetailOut) *failDetailOut = 0u;
 	return true;

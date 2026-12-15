@@ -80,6 +80,68 @@ int dcn41_hubp_require_linear(struct dcn41_dev *dev, uint32_t pipe)
     return DCN41_OK;
 }
 
+int dcn41_hubp_require_supported_tiling(struct dcn41_dev *dev, uint32_t pipe)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+
+    uint32_t tiling_word = 0u;
+    int rc = hubp_read_guarded(dev, DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_TILING_CONFIG, pipe), &tiling_word);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+
+    uint32_t surf_ctrl = 0u;
+    rc = hubp_read_guarded(dev, DCN41_ADDR_I(dev, DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, pipe), &surf_ctrl);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+
+    uint32_t sw_mode = DCN41_FG(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, tiling_word);
+    uint32_t dcc_bits = surf_ctrl &
+        (DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, PRIMARY_SURFACE_DCC_EN) |
+         DCN41_M(DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL, SECONDARY_SURFACE_DCC_EN));
+
+    if ((sw_mode != 0u && sw_mode != 3u) || dcc_bits != 0u) {
+        return DCN41_E_STATE;
+    }
+    return DCN41_OK;
+}
+
+int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mode)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+    if (pipe >= DCN41_NUM_PIPES) {
+        return DCN41_E_INST;
+    }
+    if (sw_mode != 0u && sw_mode != 3u) {
+        return DCN41_E_ARG;
+    }
+
+    uint32_t r_tile = DCN41_ADDR_I(dev, DCN41_HUBP_DCSURF_TILING_CONFIG, pipe);
+    if (r_tile == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+
+    uint32_t cur = 0u;
+    int rc = hubp_read_guarded(dev, r_tile, &cur);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    if (DCN41_FG(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, cur) == sw_mode) {
+        return DCN41_OK;
+    }
+    return dcn41_update(dev, r_tile,
+                        DCN41_M(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE),
+                        DCN41_FV(DCN41_HUBP_DCSURF_TILING_CONFIG, SW_MODE, sw_mode));
+}
+
 int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
                             uint64_t addr, uint32_t vmid,
                             bool is_tmz, bool is_immediate)

@@ -583,6 +583,7 @@ struct KernelEnv {
         out->seedKnown     = snap.seed_known;
         out->liveSeed      = snap.live_seed;
         out->syncedSeed    = snap.synced_seed;
+        out->swizzleMode   = snap.swizzle_mode;
         return true;
     }
 
@@ -603,6 +604,8 @@ struct KernelEnv {
         out->transitionBusy  = hw.transitionBusy;
         out->hdr10Active     = hw.hdr10Active;
         out->fp16DmlReady    = hw.fp16DmlReady;
+        out->tiledDmlReady   = hw.tiledDmlReady;
+        out->tiledAllowed    = hw.tiledAllowed;
         out->vblArmed        = hw.vblArmed;
         out->dispIdx         = dispIdx;
         out->otg             = hw.otg;
@@ -630,17 +633,20 @@ struct KernelEnv {
                                : GarnetDisplayNub::vblArmedForIndex(dispIdx);
     }
 
-    bool ensure_pipe_bpp_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx) {
+    bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
+                                 uint8_t targetSwizzle = 0u) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
         if (dispIdx == 0xFFFFFFFFu) return false;
-        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx);
+        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx, targetSwizzle);
     }
 
     bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                       uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
-                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16) {
+                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
+                      uint32_t targetSwizzle = 0u) {
         return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx,
-                                         /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16);
+                                         /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16,
+                                         targetSwizzle);
     }
 
     bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,

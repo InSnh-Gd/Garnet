@@ -467,6 +467,72 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
     return sdma_copy_linear_batch(dev, inst, &op, 1u, timeout_us);
 }
 
+kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance &inst,
+                                         const SDMATiledSubWindowOp &op,
+                                         uint64_t timeout_us) {
+    if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
+
+    uint32_t pkt[kSDMA7TiledSwDwords] {};
+    if (!build_sdma7_tiled_sub_window_pkt(op, pkt)) {
+        return kIOReturnBadArgument;
+    }
+
+    constexpr uint32_t kFenceValue = 0xDEC0711Eu;
+    sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
+    const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
+    const uint64_t savedWptr = inst.wptr;
+
+    if (sdma_ring_write(dev, inst, pkt, kSDMA7TiledSwDwords) != kSDMA7TiledSwDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
+    uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+    const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+    if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+        sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
+    const uint32_t fencePkt[4] = {
+        sdma_fence_header(),
+        static_cast<uint32_t>(fenceGpu),
+        static_cast<uint32_t>(fenceGpu >> 32),
+        kFenceValue,
+    };
+    if (sdma_ring_write(dev, inst, fencePkt, 4u) != 4u) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
+    const kern_return_t kr = sdma_kick_doorbell(dev, inst);
+    if (kr != kIOReturnSuccess) {
+        inst.wptr = savedWptr;
+        return kr;
+    }
+
+    uint64_t elapsed = 0ull;
+    bool retired = false;
+    while (true) {
+        if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
+            retired = true;
+            break;
+        }
+        if (elapsed >= timeout_us) break;
+        if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
+        else                 { IOSleep(1);  elapsed += 1000u; }
+    }
+    if (!retired) {
+        inst.doorbell_test_passed = false;
+        inst.unresolved_fence     = true;
+        inst.dma_unconfirmed      = true;
+        return kIOReturnTimeout;
+    }
+    amdgpu_hdp_invalidate(dev);
+    return kIOReturnSuccess;
+}
+
 kern_return_t sdma_vram_copy_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                   SDMACopyResult *out) {
     if (out) *out = SDMACopyResult{};

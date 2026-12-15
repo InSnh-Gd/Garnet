@@ -42,7 +42,7 @@ static Input makeInput(const fixture_soc &soc, const fixture_mode &mode) {
 		                        source.link == FIXTURE_DP_HBR3 ? Link::DpHbr3 : Link::HdmiTmds,
 		                        static_cast<uint8_t>(source.bpc), static_cast<uint8_t>(source.lanes),
 		                        static_cast<uint8_t>(source.dsc_slices), static_cast<uint16_t>(source.dsc_bpp_x16),
-		                        static_cast<uint16_t>(source.cursor_width), 4u};
+		                        static_cast<uint16_t>(source.cursor_width), 4u, 0u};
 	}
 	input.enableFams2 = input.enableSubVp = true;
 	input.soc.mallMiB = soc.mall_mib;
@@ -397,4 +397,26 @@ int main() {
 	badBppIn.streams[0].srcBytesPerPixel = 2u;
 	rejects(badBppIn);
 	puts("DML2.1 solved 8-BPP (dml2_444_64) linear FP16 stream and rejected invalid srcBytesPerPixel");
+
+	// GFX12 SW_64KB_2D (swizzleMode=3) solves cleanly for 4-BPP and 8-BPP and rejects unsupported swizzle modes.
+	auto tiledIn = makeInput(fixture_socs[0], fixture_modes[0]);
+	tiledIn.streams[0].swizzleMode = 3u;
+	tiledIn.streams[0].pitchPixels = (tiledIn.streams[0].hActive + 127u) & ~127u;
+	Result tiledRes {};
+	assert(solve(tiledIn, tiledRes));
+	assert(tiledRes.streams[0].mainHubpRegs[0].valid && tiledRes.streams[0].detSegments[0] > 0u);
+	assert(tiledRes.streams[0].mainHubpRegs[0].swathHeight > 0u);
+
+	auto tiledFp16In = tiledIn;
+	tiledFp16In.streams[0].srcBytesPerPixel = 8u;
+	Result tiledFp16Res {};
+	assert(solve(tiledFp16In, tiledFp16Res));
+	assert(tiledFp16Res.streams[0].mainHubpRegs[0].valid && tiledFp16Res.streams[0].detSegments[0] > 0u);
+
+	auto badSwIn = tiledIn;
+	badSwIn.streams[0].swizzleMode = 2u;
+	rejects(badSwIn);
+	badSwIn.streams[0].swizzleMode = 4u;
+	rejects(badSwIn);
+	puts("DML2.1 solved GFX12 SW_64KB_2D (4-BPP and 8-BPP) and rejected unsupported swizzle modes");
 }

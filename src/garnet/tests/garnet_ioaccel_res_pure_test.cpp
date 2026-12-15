@@ -1298,6 +1298,75 @@ void test_primary_surface_set() {
 
 } // namespace
 
+void test_tiled_64k_2d_layout_and_negotiation() {
+    using namespace garnet_ioaccel;
+
+    // Boot-arg kill-switch default-ON unless garnet-tiled-scanout=0.
+    assert(tiled_scanout_boot_enabled(false, 0u));
+    assert(tiled_scanout_boot_enabled(true, 1u));
+    assert(!tiled_scanout_boot_enabled(true, 0u));
+
+    // Exact GFX12 SW_64KB_2D alignments per BPE.
+    uint32_t wa = 0u, ha = 0u;
+    assert(tiled_64k_2d_align(1u, &wa, &ha) && wa == 256u && ha == 256u);
+    assert(tiled_64k_2d_align(2u, &wa, &ha) && wa == 256u && ha == 128u);
+    assert(tiled_64k_2d_align(4u, &wa, &ha) && wa == 128u && ha == 128u);
+    assert(tiled_64k_2d_align(8u, &wa, &ha) && wa == 128u && ha == 64u);
+    assert(tiled_64k_2d_align(16u, &wa, &ha) && wa == 64u && ha == 64u);
+    assert(!tiled_64k_2d_align(3u, &wa, &ha));
+
+    // Unambiguous BPE inference for >= 64x64 surfaces; tiny or weird strides fall back to 0 (linear).
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 7680u) == 4u);
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 15360u) == 8u);
+    assert(infer_tiled_scanout_bpe(2560u, 1600u, 10240u) == 4u);
+    assert(infer_tiled_scanout_bpe(2560u, 1600u, 20480u) == 8u);
+    assert(infer_tiled_scanout_bpe(3840u, 2160u, 15360u) == 4u);
+    assert(infer_tiled_scanout_bpe(64u, 64u, 256u) == 4u);
+    assert(infer_tiled_scanout_bpe(64u, 64u, 512u) == 8u);
+    assert(infer_tiled_scanout_bpe(32u, 32u, 128u) == 0u);     // < 64x64 stays linear
+    assert(infer_tiled_scanout_bpe(1920u, 1080u, 7682u) == 0u); // non-4B multiple stays linear
+
+    // 1920x1080 4-BPP: pitch=1920 (128-aligned) * 4 = 7680, alignedH=1152 (128-aligned), size=8,847,360
+    const Tiled64k2dLayout l1080 = compute_tiled_64k_2d_layout(1920u, 1080u, 7680u, 4u);
+    assert(l1080.ok && l1080.pitchPx == 1920u && l1080.vramPitch == 7680u &&
+           l1080.alignedHeight == 1152u && l1080.baseAlign == 65536ull &&
+           l1080.allocSize == 7680ull * 1152ull && (l1080.allocSize % 65536ull) == 0ull);
+
+    // 2560x1600 8-BPP FP16: pitch=2560 * 8 = 20480, alignedH=1600 (64-aligned)
+    const Tiled64k2dLayout l2560 = compute_tiled_64k_2d_layout(2560u, 1600u, 20480u, 8u);
+    assert(l2560.ok && l2560.pitchPx == 2560u && l2560.vramPitch == 20480u &&
+           l2560.alignedHeight == 1600u && l2560.allocSize == 20480ull * 1600ull);
+
+    // Non-128-aligned width (3008x1692 4-BPP): pitchPx=3072, alignedH=1792
+    const Tiled64k2dLayout l3008 = compute_tiled_64k_2d_layout(3008u, 1692u, 12032u, 4u);
+    assert(l3008.ok && l3008.pitchPx == 3072u && l3008.vramPitch == 12288u &&
+           l3008.alignedHeight == 1792u && l3008.allocSize == 12288ull * 1792ull);
+
+    // Status encoding preserves linear=0 and packs SW_64KB_2D in bits [18:16].
+    assert(encode_import_status(0u, kSwizzleLinear) == 0u);
+    assert(encode_import_status(0u, kSwizzle64k2d) == (3u << 16));
+    assert((encode_import_status(0u, kSwizzle64k2d) & 0xFFFFu) == 0u);
+    assert(((encode_import_status(0u, kSwizzle64k2d) >> 16) & 0x7u) == 3u);
+
+    // Cross-process swizzle negotiation rules.
+    uint32_t bpe = 0u;
+    uint8_t sw = 0u;
+    // New BO: kernel ON + client allows -> SW_64KB_2D
+    assert(resolve_import_swizzle(true, true, false, 0u, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzle64k2d && bpe == 4u);
+    // New BO: kernel OFF (garnet-tiled-scanout=0) -> linear
+    assert(resolve_import_swizzle(false, true, false, 0u, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzleLinear);
+    // Existing tiled BO + linear-only importer -> MUST REJECT (cross-process safety!)
+    assert(!resolve_import_swizzle(true, false, true, kSwizzle64k2d, 1920u, 1080u, 7680u, &bpe, &sw));
+    // Existing tiled BO + tiled-aware importer -> succeeds with SW_64KB_2D
+    assert(resolve_import_swizzle(true, true, true, kSwizzle64k2d, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzle64k2d && bpe == 4u);
+    // Existing linear BO + tiled-aware importer -> stays linear (never reinterprets!)
+    assert(resolve_import_swizzle(true, true, true, kSwizzleLinear, 1920u, 1080u, 7680u, &bpe, &sw) &&
+           sw == kSwizzleLinear);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1334,6 +1403,7 @@ int main() {
     test_vram_recycle_pool_security_and_bounds();
     test_zero_quarantine_producer_wait_and_multiplane();
     test_primary_surface_set();
+    test_tiled_64k_2d_layout_and_negotiation();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

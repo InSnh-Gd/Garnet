@@ -14,6 +14,7 @@
 #include "amdgpu_regs.h"
 #include "amdgpu_sysmem.h"
 #include "amdgpu_vram.h"
+#include "sdma_tiled_pure.h"
 
 namespace amdgpu {
 
@@ -366,6 +367,9 @@ kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst
 kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &inst,
                                      const SDMALinearCopyOp *ops, uint32_t count,
                                      uint64_t timeout_us);
+kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance &inst,
+                                         const SDMATiledSubWindowOp &op,
+                                         uint64_t timeout_us);
 kern_return_t sdma_vram_copy_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                   SDMACopyResult *out);
 kern_return_t sdma_vram_copy_sweep(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst);

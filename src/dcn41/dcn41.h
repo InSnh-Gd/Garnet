@@ -141,6 +141,8 @@ uint64_t dcn41_nominal_refresh_mhz(uint32_t pclk_100hz, uint32_t htot, uint32_t 
 
 /* HUBP surface programming and status queries */
 int dcn41_hubp_require_linear(struct dcn41_dev *dev, uint32_t pipe);
+int dcn41_hubp_require_supported_tiling(struct dcn41_dev *dev, uint32_t pipe);
+int dcn41_hubp_set_sw_mode(struct dcn41_dev *dev, uint32_t pipe, uint32_t sw_mode);
 int dcn41_hubp_program_flip(struct dcn41_dev *dev, uint32_t pipe,
                             uint64_t addr, uint32_t vmid,
                             bool is_tmz, bool is_immediate);

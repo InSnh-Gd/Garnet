@@ -1243,7 +1243,14 @@ struct VramFlipIn {
     uint64_t fallbackBytes;
     bool     fp16DmlReady;
     bool     pipeVblArmed;
+    uint8_t  boSwMode;      // 0 = SW_LINEAR, 3 = SW_64KB_2D
+    bool     tiledDmlReady; // DML 2.1 solved & cached SW_64KB_2D RQ/DLG/TTU/DET
+    bool     tiledAllowed;  // boot-arg garnet-tiled-scanout enabled (default-ON)
 };
+
+constexpr uint32_t kVramFlipSwLinear  = 0u;
+constexpr uint32_t kVramFlipSw64k2d   = 3u;
+constexpr uint64_t kVramFlipTiledAlign = 65536ull;
 
 constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     if (!in.enabled) return kVfDisabled;
@@ -1254,12 +1261,21 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     // Async VRAM flips rely on IOFramebuffer kIOFBVBLInterruptType delivery to wake
     // IOAccelDisplayPipe::transaction_wait_gated; fail closed if VBL is not armed.
     if (!in.pipeVblArmed) return kVfNoVbl;
-    if (in.pipeSwMode != 0u || in.pipeDcc) return kVfTiledOrDcc;
+    if ((in.pipeSwMode != kVramFlipSwLinear && in.pipeSwMode != kVramFlipSw64k2d) || in.pipeDcc) {
+        return kVfTiledOrDcc;
+    }
+    if (in.boSwMode != kVramFlipSwLinear && in.boSwMode != kVramFlipSw64k2d) {
+        return kVfTiledOrDcc;
+    }
+    const bool wantTiled = (in.boSwMode == kVramFlipSw64k2d);
+    if (wantTiled && (!in.tiledAllowed || !in.tiledDmlReady)) {
+        return kVfTiledOrDcc;
+    }
     if (in.surfBase != 0ull || in.surfPlanes > 1u) return kVfFormat;
 
     const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(in.surfFmt, in.surfBpe);
     if (fs.cnvcFmt == 0u || fs.bpe == 0u || in.pipeFmt == 0u) return kVfFormat;
-    // 8-BPP linear FP16 requires DML 2.1 (dml2_444_64) readiness unless pipe is already in FP16.
+    // 8-BPP FP16 requires DML 2.1 (dml2_444_64) readiness unless pipe is already in FP16.
     if (fs.isFp16 && in.pipeFmt != kPlaneFmtABGR16161616F && !in.fp16DmlReady) {
         return kVfFormat;
     }
@@ -1273,18 +1289,21 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     if (in.boWidth != 0u && in.boWidth != in.surfW) return kVfGeom;
     if (in.boHeight != 0u && in.boHeight != in.surfH) return kVfGeom;
 
-    if ((in.gpuMc & (kVramFlipAlign - 1ull)) != 0ull) return kVfAlign;
+    const uint64_t reqAlign = wantTiled ? kVramFlipTiledAlign : static_cast<uint64_t>(kVramFlipAlign);
+    if ((in.gpuMc & (reqAlign - 1ull)) != 0ull) return kVfAlign;
     if (in.vramPitch == 0u || (in.vramPitch & (kVramFlipAlign - 1u)) != 0u) return kVfPitch;
     if ((in.vramPitch % bpe) != 0u) return kVfPitch;
     const uint32_t pitchPx = in.vramPitch / bpe;
     if (pitchPx < in.surfW || pitchPx > kVramFlipMaxPitchPx) return kVfPitch;
+    if (wantTiled && (pitchPx % 128u) != 0u) return kVfPitch;
     const uint64_t minRowBytes = static_cast<uint64_t>(in.surfW) * static_cast<uint64_t>(bpe);
     if (in.surfBpr < minRowBytes || static_cast<uint64_t>(in.vramPitch) < in.surfBpr) {
         return kVfPitch;
     }
 
-    const uint64_t frameBytes =
-        static_cast<uint64_t>(in.vramPitch) * static_cast<uint64_t>(in.surfH);
+    const uint32_t hAlign = wantTiled ? ((bpe == 8u) ? 64u : 128u) : 1u;
+    const uint64_t effH = (static_cast<uint64_t>(in.surfH) + (hAlign - 1u)) & ~static_cast<uint64_t>(hAlign - 1u);
+    const uint64_t frameBytes = static_cast<uint64_t>(in.vramPitch) * effH;
     if (frameBytes == 0ull || frameBytes > in.boSize) return kVfBounds;
     if (in.gpuMc > (0xFFFFFFFFFFFFFFFFull - frameBytes)) return kVfBounds;
     const uint64_t endMc = in.gpuMc + frameBytes;

@@ -425,6 +425,7 @@ struct ScanoutBoFlow {
     bool     seedKnown     { false };
     uint32_t liveSeed      { 0u };
     uint32_t syncedSeed    { 0u };
+    uint8_t  swizzleMode   { 0u };
 };
 
 struct DispPipeHwFlow {
@@ -432,6 +433,8 @@ struct DispPipeHwFlow {
     bool     transitionBusy  { false };
     bool     hdr10Active     { false };
     bool     fp16DmlReady    { false };
+    bool     tiledDmlReady   { false };
+    bool     tiledAllowed    { false };
     bool     vblArmed        { false };
     uint32_t dispIdx         { 0u };
     uint32_t otg             { 0u };
@@ -603,7 +606,7 @@ inline bool submit_expects_direct_vram_flip(E &e, uint64_t pipe, uint64_t surf, 
     DispPipeHwFlow hw {};
     if (!e.pipe_hw_info(pipe, &hw)) return false;
     if (!hw.ready || hw.transitionBusy || !hw.vblArmed || hw.nHubps == 0u) return false;
-    if (hw.sw != 0u || hw.dcc) return false;
+    if ((hw.sw != kVramFlipSwLinear && hw.sw != kVramFlipSw64k2d) || hw.dcc) return false;
     if (static_cast<uint32_t>(sw) != hw.width || static_cast<uint32_t>(sh) != hw.height) {
         return false;
     }
@@ -630,15 +633,33 @@ inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     DispPipeHwFlow hw {};
     bool expectDirect = submit_expects_direct_vram_flip(e, pipe, surf, res, &fs, &pitchPx, &hw);
     if (expectDirect) {
-        if (fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && !hw.fp16DmlReady) {
+        uint8_t boSw = 0u;
+        uint32_t boPitchPx = pitchPx;
+        ScanoutBoFlow peekBo {};
+        if (e.lookup_scanout_bo(res, surf, &peekBo)) {
+            boSw = peekBo.swizzleMode;
+            if (peekBo.vramPitch != 0u && fs.bpe != 0u && (peekBo.vramPitch % fs.bpe) == 0u) {
+                boPitchPx = peekBo.vramPitch / fs.bpe;
+            }
+            if (peekBo.boToken != 0ull) e.release_scanout_bo(peekBo.boToken, false);
+        }
+        if (boSw == kVramFlipSw64k2d) {
+            if (!hw.tiledAllowed) {
+                expectDirect = false;
+            } else if (!hw.tiledDmlReady || (fs.isFp16 && !hw.fp16DmlReady)) {
+                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx, boSw)) {
+                    expectDirect = false;
+                }
+            }
+        } else if (fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && !hw.fp16DmlReady) {
             // Upgrade DML 2.1 clocks/DET/RQ/DLG/TTU to 8-BPP BEFORE flipping HUBP to FP16.
             // If 8-BPP cannot fit the active multi-display budget, fail closed cleanly to SysMem fallback.
-            if (!e.ensure_pipe_bpp_dml(pipe, 8u, pitchPx)) {
+            if (!e.ensure_pipe_surface_dml(pipe, 8u, boPitchPx, 0u)) {
                 expectDirect = false;
             }
         } else if (!fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && hw.fp16DmlReady) {
             // Reclaim 4-BPP DML budget only after HUBP is already scanning 4-BPP.
-            (void)e.ensure_pipe_bpp_dml(pipe, 4u, pitchPx);
+            (void)e.ensure_pipe_surface_dml(pipe, 4u, boPitchPx, 0u);
         }
     }
     const bool boPrepared = expectDirect && e.prepare_scanout_bo(res, surf, &producerBusy);
@@ -804,6 +825,9 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.fallbackBytes = hw.fallbackBytes;
         vin.fp16DmlReady  = hw.fp16DmlReady;
         vin.pipeVblArmed  = hw.vblArmed;
+        vin.boSwMode      = bo.swizzleMode;
+        vin.tiledDmlReady = hw.tiledDmlReady;
+        vin.tiledAllowed  = hw.tiledAllowed;
 
         const uint32_t vr = vram_flip_validate(vin);
         const uint64_t nowNs = e.now_ns();
@@ -829,7 +853,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         const bool hdr10Fp16 = fs.isFp16 && hw.hdr10Active;
         if (vr == kVfAdmit && slotIdx >= 0 && canCommit &&
             e.program_flip(hw.dispIdx, hw.otg, hw.hubps, hw.nHubps, bo.gpuMc,
-                           hw.dispIdx == 0u, flipPitchPx, fs.cnvcFmt, fs.swapRb, hdr10Fp16)) {
+                           hw.dispIdx == 0u, flipPitchPx, fs.cnvcFmt, fs.swapRb, hdr10Fp16,
+                           bo.swizzleMode)) {
             if (hw.dispIdx == 0u) e.set_disp_flip_owned(true);
             uint64_t dupBoToDrop = 0ull;
             e.flip_lock();

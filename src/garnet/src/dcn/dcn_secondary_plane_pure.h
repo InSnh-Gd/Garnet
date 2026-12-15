@@ -616,12 +616,14 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	rio.wrSeg = hw.wrSeg;
 	rio.delayUs = hw.delayUs;
 
+	const uint32_t addrCfg = (cfg.pipe != 0u) ? safe_rd(hw, 2u, kSeg2Hubp0AddrConfig) : 0u;
+	const uint32_t effAddrCfg = (addrCfg != 0xFFFFFFFFu) ? addrCfg : 0u;
 	bool progOk = true;
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperLo + hb, vmLo);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperHi + hb, vmHi);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmL1Tlb + hb, vmTlb);
 	progOk &= safe_wr(hw, 2u, kSeg2Hubp0SurfConfig + hb, pixFmt);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0AddrConfig + hb, 0u);
+	progOk &= safe_wr(hw, 2u, kSeg2Hubp0AddrConfig + hb, effAddrCfg);
 	progOk &= safe_wr(hw, 2u, kSeg2Hubp0TilingConfig + hb, 0x80u); // linear SW_MODE=0
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Vmid + hb, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfCtrl + hb, 0u);

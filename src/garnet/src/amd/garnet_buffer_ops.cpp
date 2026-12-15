@@ -167,6 +167,16 @@ IOReturn n1c_sdma_copy_batch_locked(BringupContext &ctx, const SDMALinearCopyOp 
     return sdma_copy_linear_batch(*ctx.dev, ctx.sdma.instance[0], ops, count, timeoutUs);
 }
 
+IOReturn n1c_sdma_copy_tiled_locked(BringupContext &ctx, const SDMATiledSubWindowOp &op,
+                                    uint64_t timeoutUs) {
+    if (!ctx.dev || !ctx.sdma.instance[0].enabled) return kIOReturnNotReady;
+    n1c_ensure_locks();
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock sl(gSdmaLock);
+    return sdma_copy_tiled_sub_window(*ctx.dev, ctx.sdma.instance[0], op, timeoutUs);
+}
+
 namespace {
 
 // Kernel-owned pre-zeroed 1 MiB visible VRAM source for SDMA0 COPY_LINEAR zeroing

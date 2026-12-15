@@ -883,6 +883,17 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
 
 #define RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS (1u << 0)
 #define RDNA4N_IOACCEL_IMPORT_F_WRITABLE            (1u << 1)
+#define RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D  (1u << 2)
+
+/* rdna4n_ioaccel_res_import_out.status layout:
+ *   bits [15:0]  = RDNA4N_IOACCEL_RES_* status code (0 = OK)
+ *   bits [18:16] = swizzle mode (0 = SW_LINEAR, 3 = SW_64KB_2D)
+ * Backward-compatible: linear OK remains 0. */
+#define RDNA4N_IOACCEL_STATUS_CODE_MASK             0x0000FFFFu
+#define RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT         16u
+#define RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK          0x7u
+#define RDNA4N_IOACCEL_SW_LINEAR                    0u
+#define RDNA4N_IOACCEL_SW_64KB_2D                   3u
 
 #define RDNA4N_IOACCEL_SYNC_OP_PUBLISH_WRITE 1u
 #define RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED     2u

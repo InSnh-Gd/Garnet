@@ -40,6 +40,7 @@ struct Stream {
 	uint8_t bpc, lanes, dscSlices;
 	uint16_t dscBppX16, cursorWidth;
 	uint8_t srcBytesPerPixel; // 0 or 4 = 32-bit (ARGB8888/ARGB2101010); 8 = 64-bit FP16 (ABGR16161616F)
+	uint8_t swizzleMode;      // 0 = SW_LINEAR (dml2_sw_linear); 3 = SW_64KB_2D (dml2_sw_64kb_2d)
 };
 
 struct Input {

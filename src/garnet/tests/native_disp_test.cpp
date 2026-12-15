@@ -189,9 +189,14 @@ struct MockEnv {
     uint32_t hwLastCnvcFmt[4] {};
     bool     hwLastSwapRb[4] {};
     bool     hwLastHdr10Fp16[4] {};
+    uint32_t hwLastSwizzle[4] {};
     uint32_t dmlBppCalls = 0u;
     uint8_t  dmlBppByDisp[4] = { 4u, 4u, 4u, 4u };
+    uint8_t  dmlSwByDisp[4]  = { 0u, 0u, 0u, 0u };
     bool     dmlShouldFail8Bpp = false;
+    bool     dmlShouldFailTiled = false;
+    bool     dmlAsyncDeferTiled = false;
+    bool     tiledAllowed = true;
     uint32_t programFlipCalls = 0u;
     bool programFlipShouldFail = false;
     uint32_t restoreFallbackCalls = 0u;
@@ -530,6 +535,8 @@ struct MockEnv {
         if (dispIdx >= 4u) return false;
         *out = hwByDisp[dispIdx];
         out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
+        out->tiledDmlReady = (dmlSwByDisp[dispIdx] == 3u);
+        out->tiledAllowed = tiledAllowed;
         if (dispIdx == 0u) {
             out->transitionBusy = transitionBusy;
             out->fmt            = primaryPlaneFmt;
@@ -543,19 +550,33 @@ struct MockEnv {
         return hwByDisp[dispIdx].vblArmed;
     }
 
-    bool ensure_pipe_bpp_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx) {
+    bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
+                                 uint8_t targetSwizzle = 0u) {
         (void)pitchPx;
         const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
-        if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u)) return false;
+        if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u) ||
+            (targetSwizzle != 0u && targetSwizzle != 3u)) {
+            return false;
+        }
         dmlBppCalls++;
         if (targetBpp == 8u && dmlShouldFail8Bpp) return false;
+        if (targetSwizzle == 3u && dmlShouldFailTiled) return false;
+        if (targetSwizzle == 3u && dmlAsyncDeferTiled) {
+            // Simulate async worker: frame 1 returns false, worker finishes for frame 2.
+            dmlAsyncDeferTiled = false;
+            dmlBppByDisp[dispIdx] = targetBpp;
+            dmlSwByDisp[dispIdx] = targetSwizzle;
+            return false;
+        }
         dmlBppByDisp[dispIdx] = targetBpp;
+        dmlSwByDisp[dispIdx] = targetSwizzle;
         return true;
     }
 
     bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                       uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
-                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16) {
+                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
+                      uint32_t targetSwizzle = 0u) {
         (void)otg;
         if (programFlipShouldFail || !hubps || nHubps == 0u) return false;
         if (isPrimary && transitionBusy) return false;
@@ -572,6 +593,8 @@ struct MockEnv {
                 }
                 hwLastSwapRb[hubps[i]] = swapRb;
                 hwLastHdr10Fp16[hubps[i]] = hdr10Fp16;
+                hwLastSwizzle[hubps[i]] = targetSwizzle;
+                if (dispIdx < 4u) hwByDisp[dispIdx].sw = targetSwizzle;
             }
         }
         return true;
@@ -2635,6 +2658,130 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
     }
 }
 
+void test_sw64kb2d_tiled_vram_flip_and_linear_restore(Suite &s) {
+    // 1. Pure vram_flip_validate checks for GFX12 SW_64KB_2D (boSwMode=3).
+    VramFlipIn vin {};
+    vin.enabled       = true;
+    vin.hasBo         = true;
+    vin.vramValid     = true;
+    vin.writeGen      = 1ull;
+    vin.producerReady = true;
+    vin.gpuMc         = 0x0000010001000000ull; // 64 KiB aligned
+    vin.surfW         = 1920u;
+    vin.surfH         = 1080u;
+    vin.surfBpr       = 1920u * 4u;
+    vin.surfBpe       = 4u;
+    vin.surfFmt       = kFmtBGRA;
+    vin.surfPlanes    = 1u;
+    vin.vramPitch     = 1920u * 4u; // 1920 px is multiple of 128
+    vin.boSize        = static_cast<uint64_t>(vin.vramPitch) * 1152ull; // 1080 aligned up to 128 = 1152
+    vin.boWidth       = 1920u;
+    vin.boHeight      = 1080u;
+    vin.pipeReady     = true;
+    vin.pipeVblArmed  = true;
+    vin.pipeW         = 1920u;
+    vin.pipeH         = 1080u;
+    vin.pipePitchPx   = 1920u;
+    vin.pipeFmt       = kPlaneFmtARGB8888;
+    vin.pipeSwMode    = 0u;
+    vin.pipeDcc       = false;
+    vin.scanoutLo     = 0x0000010000000000ull;
+    vin.scanoutHi     = 0x0000050000000000ull;
+    vin.boSwMode      = kVramFlipSw64k2d;
+    vin.tiledDmlReady = true;
+    vin.tiledAllowed  = true;
+
+    s.check(vram_flip_validate(vin) == kVfAdmit,
+            "vram_flip_validate admits valid 64KiB-aligned 128px-pitched SW_64KB_2D BO");
+
+    // Kill-switch (tiledAllowed=false) must fail closed.
+    auto badKill = vin;
+    badKill.tiledAllowed = false;
+    s.check(vram_flip_validate(badKill) == kVfTiledOrDcc,
+            "garnet-tiled-scanout=0 (tiledAllowed=false) rejects SW_64KB_2D BO");
+
+    // Missing DML 2.1 tiled readiness must fail closed.
+    auto badDml = vin;
+    badDml.tiledDmlReady = false;
+    s.check(vram_flip_validate(badDml) == kVfTiledOrDcc,
+            "missing tiledDmlReady rejects SW_64KB_2D BO until async worker finishes");
+
+    // Unaligned MC (< 64 KiB) must fail closed with kVfAlign.
+    auto badAlign = vin;
+    badAlign.gpuMc += 4096ull;
+    s.check(vram_flip_validate(badAlign) == kVfAlign,
+            "SW_64KB_2D requires 64 KiB MC alignment");
+
+    // Non-128px pitch must fail closed with kVfPitch.
+    auto badPitch = vin;
+    badPitch.vramPitch = 1984u * 4u; // 1984 % 128 == 64 (valid linear 256B, invalid tiled 128px!)
+    badPitch.boSize = static_cast<uint64_t>(badPitch.vramPitch) * 1152ull;
+    s.check(vram_flip_validate(badPitch) == kVfPitch,
+            "SW_64KB_2D requires 128-pixel pitch alignment");
+
+    // Undersized BO (linear height instead of 128-aligned tiled height) must fail closed with kVfBounds.
+    auto badSize = vin;
+    badSize.boSize = static_cast<uint64_t>(vin.vramPitch) * 1080ull;
+    s.check(vram_flip_validate(badSize) == kVfBounds,
+            "SW_64KB_2D rejects linear-height BO smaller than 128-row-aligned tiled size");
+
+    // 2. Live submit_prepare -> perform_inner flow: async DML defer on frame 1 (pageoff detile),
+    //    then zero-copy SW_64KB_2D flip on frame 2, then clean fallback restore.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.hwByDisp[0].width           = 128u;
+        env.hwByDisp[0].height          = 128u;
+        env.hwByDisp[0].pitchPx         = 128u;
+        env.hwByDisp[0].fallbackPitchPx = 128u;
+        const uint64_t tiledSrcAddr = 0xFFFFFF80003C0000ull;
+        constexpr uint64_t tiledBpr = 128ull * 4ull;
+        constexpr uint64_t tiledBytes = tiledBpr * 128ull;
+        env.mem.alloc(tiledSrcAddr, tiledBytes);
+        env.srcAddr = tiledSrcAddr;
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfH, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, tiledBpr);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, tiledBpr);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, tiledBytes);
+        env.mem.wr<uint16_t>(env.resAddr + kResW, 128u);
+        env.mem.wr<uint16_t>(env.resAddr + kResH, 128u);
+        env.dmlAsyncDeferTiled = true;
+        env.boGpuDirty = true;
+
+        ScanoutBoFlow tiledBo {};
+        tiledBo.boToken       = 0x711Eu;
+        tiledBo.gpuMc         = 0x0000010002000000ull; // 64 KiB aligned
+        tiledBo.vramPitch     = 128u * 4u;
+        tiledBo.size          = tiledBytes; // 64 KiB exact 1 tile
+        tiledBo.width         = 128u;
+        tiledBo.height        = 128u;
+        tiledBo.vramValid     = true;
+        tiledBo.writeGen      = 1ull;
+        tiledBo.producerReady = true;
+        tiledBo.swizzleMode   = kVramFlipSw64k2d;
+        env.boByRes[env.resAddr] = tiledBo;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "SW_64KB_2D tiled flow adopts & arms cleanly");
+
+        // Frame 1: async worker defers -> submit_prepare triggers SDMA7 detile pageoff!
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0u;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.boPageoffCalls == 1u && env.dmlSwByDisp[0] == 3u,
+                "Frame 1 queues async tiled DML promotion and runs SDMA7 detile pageoff for fallback");
+
+        // Frame 2: tiled DML ready -> perform_inner flips zero-copy directly with targetSwizzle=3!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.hwByDisp[0].sw == kVramFlipSw64k2d,
+                "Frame 2 flips native GFX12 SW_64KB_2D zero-copy once tiled DML is ready");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2654,6 +2801,7 @@ int main() {
     test_vram_flip_hardening_quarantine_and_authoritative(s);
     test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(s);
     test_dynamic_format_switch_and_fp16_hdr10_vram_flip(s);
+    test_sw64kb2d_tiled_vram_flip_and_linear_restore(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

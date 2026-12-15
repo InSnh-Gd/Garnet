@@ -7,6 +7,9 @@
 
 #include <stdint.h>
 
+#include "dcn41_det_pure.h"
+#include "dcn41_dml21_bridge.h"
+
 namespace rdna4dcn {
 
 bool vblSampleForOtg(uint32_t otg,
@@ -21,6 +24,8 @@ struct DispPipeHwInfo {
     bool     transitionBusy  { false };
     bool     hdr10Active     { false };
     bool     fp16DmlReady    { false };
+    bool     tiledDmlReady   { false };
+    bool     tiledAllowed    { false };
     bool     vblArmed        { false };
     uint32_t otg             { 0u };
     uint32_t nHubps          { 0u };
@@ -40,12 +45,22 @@ struct DispPipeHwInfo {
     uint64_t currentMc       { 0ull };
 };
 
+struct PipeSurfaceDmlSnap {
+    bool                   valid      { false };
+    uint8_t                bpp        { 4u };
+    uint8_t                swizzle    { 0u };
+    uint32_t               hubpCount  { 0u };
+    rdna4dml::PipeHubpRegs hubpRegs[2] {};
+    rdna4det::HubpTtuTiming ttu[2]    {};
+};
+
+bool dispTiledScanoutEnabled();
 bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out);
 bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t nHubps, uint64_t targetMc, bool isPrimary,
                      uint32_t pitchPx = 0u, bool isRestore = false,
                      uint32_t targetCnvcFmt = 0u, bool swapRb = false,
-                     bool hdr10Fp16 = false);
+                     bool hdr10Fp16 = false, uint32_t targetSwizzle = 0u);
 bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
                         bool *outLatched, uint64_t *outEarliestMc);
 bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
@@ -54,10 +69,13 @@ bool dispReadHubpUnderflow(uint32_t hubp, uint32_t *outSticky, bool clearSticky 
 void dispSetVramFlipOwned(bool owned);
 bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut);
 
-// Dynamic 4-BPP <-> 8-BPP (dml2_444_64) DML 2.1 planner & RQ/DLG/TTU/DET transition.
+// Dynamic 4-BPP <-> 8-BPP and SW_LINEAR <-> SW_64KB_2D DML 2.1 planner & RQ/DLG/TTU/DET transition.
 // Must be called strictly outside flipLock, DisplayPipe pipe lock, fFbLock, and display leases.
-bool     dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPixels);
+bool     dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPixels,
+                              uint8_t targetSwizzle = 0u);
 uint8_t  dispQueryPipeBppDml(uint32_t dispIdx);
+uint8_t  dispQueryPipeSwizzleDml(uint32_t dispIdx);
+bool     dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t swizzle, PipeSurfaceDmlSnap *out);
 void     dispResetPipeBppDml(uint32_t dispIdx);
 
 } // namespace rdna4dcn

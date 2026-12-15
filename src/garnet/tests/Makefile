@@ -78,6 +78,7 @@ TESTS += $(BUILD)/garnet_fan_control_test
 TESTS += $(BUILD)/dcn41_uhbr_test
 TESTS += $(BUILD)/garnet_ioaccel_res_pure_test
 TESTS += $(BUILD)/display_vm_test
+TESTS += $(BUILD)/sdma_tiled_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -542,6 +543,9 @@ $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41
 .PHONY: all test gfx-golden smu-setup init-gart mes-resources gmc-resources large-pt system-memory prt-sparse
 
 $(BUILD)/display_vm_test: display_vm_test.cpp $(SRC)/amd/garnet_display_vm_pure.h $(SRC)/amd/rdna4_vmid_pool.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
+
+$(BUILD)/sdma_tiled_test: sdma_tiled_test.cpp $(SRC)/amd/sdma_tiled_pure.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
 
 test: all

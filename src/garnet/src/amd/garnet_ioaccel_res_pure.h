@@ -17,6 +17,10 @@ namespace garnet_ioaccel {
 
 constexpr uint32_t kLinearPitchAlign       = 256u;
 constexpr uint64_t kVramPageSize           = 4096ull;
+constexpr uint64_t kTiled64kAlign          = 65536ull;
+constexpr uint8_t  kSwizzleLinear          = 0u;
+constexpr uint8_t  kSwizzle64k2d           = 3u;
+constexpr uint32_t kTiledMinDimPx          = 64u;
 constexpr uint64_t kMaxIoAccelBoBytes      = 512ull << 20;
 constexpr uint64_t kVisHeadroomBytes       = 64ull << 20; // Preserve visible headroom on Full-BAR before spilling to hi.
 constexpr uint64_t kProducerWaitTimeoutNs  = 2000000000ull; // 2000 ms bounded wait on producer timeline.
@@ -27,6 +31,11 @@ constexpr int32_t  kIoTimeout              = static_cast<int32_t>(0xE00002D6u);
 
 // Default-ON unless garnet-ioaccel-res=0 is passed on boot-args.
 constexpr bool ioaccel_res_boot_enabled(bool argPresent, uint32_t argVal) {
+    return garnetboot::on_unless_zero(argPresent, argVal);
+}
+
+// Default-ON unless garnet-tiled-scanout=0 is passed on boot-args.
+constexpr bool tiled_scanout_boot_enabled(bool argPresent, uint32_t argVal) {
     return garnetboot::on_unless_zero(argPresent, argVal);
 }
 
@@ -158,6 +167,142 @@ constexpr LinearLayout compute_linear_layout(uint32_t width, uint32_t height,
         return LinearLayout {};
     }
     return LinearLayout{ true, pitch, allocBytes };
+}
+
+// ---- GFX12 SW_64KB_2D layout & import swizzle negotiation ------------------
+
+constexpr uint64_t align_up_64k(uint64_t v) {
+    return (v == 0ull || v > (0xFFFFFFFFFFFFFFFFull - (kTiled64kAlign - 1ull)))
+               ? 0ull
+               : ((v + (kTiled64kAlign - 1ull)) & ~(kTiled64kAlign - 1ull));
+}
+
+constexpr bool tiled_64k_2d_align(uint32_t bpe, uint32_t *outWAlign, uint32_t *outHAlign) {
+    uint32_t wa = 0u, ha = 0u;
+    switch (bpe) {
+    case 1u:  wa = 256u; ha = 256u; break;
+    case 2u:  wa = 256u; ha = 128u; break;
+    case 4u:  wa = 128u; ha = 128u; break;
+    case 8u:  wa = 128u; ha = 64u;  break;
+    case 16u: wa = 64u;  ha = 64u;  break;
+    default:  return false;
+    }
+    if (outWAlign) *outWAlign = wa;
+    if (outHAlign) *outHAlign = ha;
+    return true;
+}
+
+// Unambiguously infer scanout BPE (4 or 8) for tiled-eligible surfaces (>= 64x64).
+// Returns 0 if stride is ambiguous or non-standard, failing closed to linear.
+constexpr uint32_t infer_tiled_scanout_bpe(uint32_t width, uint32_t height, uint32_t surfBpr) {
+    if (width < kTiledMinDimPx || height < kTiledMinDimPx ||
+        width > kMaxSurfaceDim || height > kMaxSurfaceDim || surfBpr == 0u) {
+        return 0u;
+    }
+    const uint64_t b4 = static_cast<uint64_t>(width) * 4ull;
+    const uint32_t b4Max = align_up_256(static_cast<uint32_t>(b4));
+    if (b4Max != 0u && surfBpr >= b4 && surfBpr <= b4Max && (surfBpr % 4u) == 0u) {
+        return 4u;
+    }
+    const uint64_t b8 = static_cast<uint64_t>(width) * 8ull;
+    if (b8 <= 0x10000000ull) {
+        const uint32_t b8Max = align_up_256(static_cast<uint32_t>(b8));
+        if (b8Max != 0u && surfBpr >= b8 && surfBpr <= b8Max && (surfBpr % 8u) == 0u) {
+            return 8u;
+        }
+    }
+    return 0u;
+}
+
+struct Tiled64k2dLayout {
+    bool     ok            { false };
+    uint32_t bpe           { 0u };
+    uint32_t pitchPx       { 0u };
+    uint32_t vramPitch     { 0u };
+    uint32_t alignedHeight { 0u };
+    uint64_t allocSize     { 0ull };
+    uint64_t baseAlign     { kTiled64kAlign };
+};
+
+constexpr Tiled64k2dLayout compute_tiled_64k_2d_layout(uint32_t width, uint32_t height,
+                                                       uint32_t surfBpr, uint32_t bpe,
+                                                       uint64_t sysMemLen = 0ull,
+                                                       uint32_t planeCount = 1u) {
+    if (width < kTiledMinDimPx || height < kTiledMinDimPx ||
+        width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+        return Tiled64k2dLayout {};
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, sysMemLen)) {
+        return Tiled64k2dLayout {};
+    }
+    uint32_t wa = 0u, ha = 0u;
+    if (!tiled_64k_2d_align(bpe, &wa, &ha)) {
+        return Tiled64k2dLayout {};
+    }
+    if (surfBpr == 0u || (surfBpr % bpe) != 0u) {
+        return Tiled64k2dLayout {};
+    }
+    const uint64_t minRowBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(bpe);
+    if (static_cast<uint64_t>(surfBpr) < minRowBytes) {
+        return Tiled64k2dLayout {};
+    }
+
+    const uint32_t pitchPx = (width + (wa - 1u)) & ~(wa - 1u);
+    const uint32_t alignedH = (height + (ha - 1u)) & ~(ha - 1u);
+    if (pitchPx == 0u || alignedH == 0u) return Tiled64k2dLayout {};
+    const uint64_t pitchBytes64 = static_cast<uint64_t>(pitchPx) * static_cast<uint64_t>(bpe);
+    if (pitchBytes64 == 0ull || pitchBytes64 > 0x10000000ull ||
+        pitchBytes64 < static_cast<uint64_t>(surfBpr)) {
+        return Tiled64k2dLayout {};
+    }
+    const uint64_t rawBytes = pitchBytes64 * static_cast<uint64_t>(alignedH);
+    const uint64_t allocBytes = align_up_64k(rawBytes);
+    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+        return Tiled64k2dLayout {};
+    }
+    return Tiled64k2dLayout{
+        true, bpe, pitchPx, static_cast<uint32_t>(pitchBytes64),
+        alignedH, allocBytes, kTiled64kAlign,
+    };
+}
+
+constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode) {
+    return (code & 0x0000FFFFu) | ((static_cast<uint32_t>(swizzleMode) & 0x7u) << 16);
+}
+
+// Negotiate swizzle mode on IOACCEL_RES_IMPORT with cross-process safety:
+//   - If an existing BO is SW_64KB_2D and importer omits ALLOW_TILED_64K_2D, reject (return false)
+//     so the linear-only importer falls back to standin + SDMA7 detile pageoff.
+//   - If an existing BO is SW_LINEAR, preserve linear (never reinterpret existing linear as tiled).
+//   - For new BOs, admit SW_64KB_2D iff kernelTiledOn && clientAllowsTiled && infer_tiled_scanout_bpe != 0.
+constexpr bool resolve_import_swizzle(bool kernelTiledOn, bool clientAllowsTiled,
+                                      bool hasExistingBo, uint8_t existingSwMode,
+                                      uint32_t width, uint32_t height, uint32_t surfBpr,
+                                      uint32_t *outBpe, uint8_t *outSwMode) {
+    if (hasExistingBo) {
+        if (existingSwMode == kSwizzle64k2d) {
+            if (!clientAllowsTiled) return false;
+            const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
+            if (bpe == 0u) return false;
+            if (outBpe) *outBpe = bpe;
+            if (outSwMode) *outSwMode = kSwizzle64k2d;
+            return true;
+        }
+        if (outBpe) *outBpe = 0u;
+        if (outSwMode) *outSwMode = kSwizzleLinear;
+        return true;
+    }
+    if (kernelTiledOn && clientAllowsTiled) {
+        const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
+        if (bpe != 0u) {
+            if (outBpe) *outBpe = bpe;
+            if (outSwMode) *outSwMode = kSwizzle64k2d;
+            return true;
+        }
+    }
+    if (outBpe) *outBpe = 0u;
+    if (outSwMode) *outSwMode = kSwizzleLinear;
+    return true;
 }
 
 // ---- Full-BAR vs Small-BAR placement policy --------------------------------

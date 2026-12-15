@@ -24,6 +24,7 @@ namespace amdgpu {
 struct BringupContext;
 struct IHEntry;
 struct SDMALinearCopyOp;
+struct SDMATiledSubWindowOp;
 
 constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;
 
@@ -118,6 +119,8 @@ IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstM
                               uint32_t bytes, uint64_t timeoutUs);
 IOReturn n1c_sdma_copy_batch_locked(BringupContext &ctx, const SDMALinearCopyOp *ops,
                                     uint32_t count, uint64_t timeoutUs);
+IOReturn n1c_sdma_copy_tiled_locked(BringupContext &ctx, const SDMATiledSubWindowOp &op,
+                                    uint64_t timeoutUs);
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);

@@ -102,7 +102,7 @@ void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &
               const dml2_soc_bb &soc) {
 	destination.stream_index = index;
 	destination.pixel_format = (source.srcBytesPerPixel == 8u) ? dml2_444_64 : dml2_444_32;
-	destination.surface.tiling = dml2_sw_linear;
+	destination.surface.tiling = (source.swizzleMode == 3u) ? dml2_sw_64kb_2d : dml2_sw_linear;
 	destination.surface.plane0 = {source.pitchPixels, source.hActive, source.vActive};
 	auto &composition = destination.composition;
 	composition.rect_out_height_spans_vactive = true;
@@ -263,6 +263,8 @@ bool solveWithDml21(const Input &input, Result &result, void *workspaceMemory, v
 	display.minimize_det_reallocation = true;
 	display.overrides.enable_subvp_implicit_pmo = input.enableSubVp;
 	for (uint32_t index = 0; index < input.count; ++index) {
+		const uint8_t sw = input.streams[index].swizzleMode;
+		if (sw != 0u && sw != 3u) return false;
 		setStream(display.stream_descriptors[index], input.streams[index]);
 		setPlane(display.plane_descriptors[index], index, input.streams[index], workspace->init.soc_bb);
 	}
