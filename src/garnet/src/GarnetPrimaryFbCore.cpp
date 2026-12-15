@@ -1640,9 +1640,23 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
 
 IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     if (!fFbLock) return kIOReturnNotReady;
+    struct SetTimingsScratch {
+        rdna4_agdc_port_state agdcSnap;
+        uint16_t acceptedSrcIdx[rdna4fbprimary::kMaxInstalledModes];
+        IODetailedTimingInformationV2 tLocal;
+    };
+    struct ScopedSetTimingsScratch {
+        SetTimingsScratch *ptr { nullptr };
+        ~ScopedSetTimingsScratch() {
+            if (ptr) IOFree(ptr, sizeof(SetTimingsScratch));
+        }
+    } scGuard { static_cast<SetTimingsScratch *>(IOMalloc(sizeof(SetTimingsScratch))) };
+    if (!scGuard.ptr) return kIOReturnNoMemory;
+    bzero(scGuard.ptr, sizeof(SetTimingsScratch));
+    rdna4_agdc_port_state &agdcSnap = scGuard.ptr->agdcSnap;
+
     if (!array) {
         bool resetCurrent = false;
-        rdna4_agdc_port_state agdcSnap {};
         IOLockLock(fFbLock);
         rdna4fbprimary::clearInstalledModes(fModes);
         rdna4edidmodes::DetailedTiming curTmp {};
@@ -1675,8 +1689,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
 
     bool sawAny = false;
     bool resetCurrent = false;
-    rdna4_agdc_port_state agdcSnap {};
-    uint16_t acceptedSrcIdx[rdna4fbprimary::kMaxInstalledModes];
+    uint16_t (&acceptedSrcIdx)[rdna4fbprimary::kMaxInstalledModes] = scGuard.ptr->acceptedSrcIdx;
     for (size_t k = 0u; k < rdna4fbprimary::kMaxInstalledModes; ++k) acceptedSrcIdx[k] = 0xFFFFu;
     size_t acceptedCount = 0u;
     const unsigned int n = array->getCount();
@@ -1725,7 +1738,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
         } else {
             continue;
         }
-        IODetailedTimingInformationV2 tLocal {};
+        IODetailedTimingInformationV2 &tLocal = scGuard.ptr->tLocal;
+        bzero(&tLocal, sizeof(tLocal));
         memcpy(&tLocal, static_cast<const uint8_t *>(d->getBytesNoCopy()) + v2Off, sizeof(tLocal));
         sawAny = true;
         if (i < 32u) {

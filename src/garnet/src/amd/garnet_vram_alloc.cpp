@@ -908,7 +908,15 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     }
 
     // Snapshot latched PCI BARs outside IODMACommand::prepare() for non-IOMMU ramtop guard.
-    PciBar pciBarsSnap[kMaxPciBars] {};
+    constexpr size_t kPciBarsSnapBytes = sizeof(PciBar) * kMaxPciBars;
+    auto *pciBarsSnap = static_cast<PciBar *>(IOMalloc(kPciBarsSnapBytes));
+    if (!pciBarsSnap) {
+        hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
+        hmd->release();
+        rollbackPending();
+        return kIOReturnNoMemory;
+    }
+    bzero(pciBarsSnap, kPciBarsSnapBytes);
     uint32_t pciBarCountSnap = 0u;
     {
         ScopedLock tbl(gSessionTableLock);
@@ -923,6 +931,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     const kern_return_t mkr = dma.mapScatterGather(
         hmd, 0ull, size, garnet_dma::kGpuDmaAddressBits,
         /*checkPciBars=*/true, pciBarsSnap, pciBarCountSnap, dramTop);
+    IOFree(pciBarsSnap, kPciBarsSnapBytes);
     if (mkr != kIOReturnSuccess || !dma.valid() || dma.pageCount != static_cast<uint32_t>(chk.pages)) {
         dma.release();
         hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);

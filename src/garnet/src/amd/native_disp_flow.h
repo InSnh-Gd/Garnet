@@ -472,63 +472,58 @@ inline void release_flip_batch(E &e, const ReleaseBatch &rel, bool leakAll = fal
 
 template <class E>
 inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak) {
-    struct SlotRestore {
-        bool     active          { false };
-        uint32_t dispIdx         { 0u };
-        uint32_t otg             { 0u };
-        uint32_t hubp            { 0u };
-        uint64_t fallbackMc      { 0ull };
-        uint32_t fallbackPitchPx { 0u };
-        uint32_t fallbackFmt     { 0u };
+    for (uint32_t i = 0u; i < kMaxPipes; ++i) {
+        bool     active          = false;
+        uint32_t dispIdx         = 0u;
+        uint32_t otg             = 0u;
+        uint32_t hubp            = 0u;
+        uint64_t fallbackMc      = 0ull;
+        uint32_t fallbackPitchPx = 0u;
+        uint32_t fallbackFmt     = 0u;
         ReleaseBatch rel         {};
-    } todo[kMaxPipes] {};
-    bool clearDisp0Owned = false;
+        bool clearDisp0Owned     = false;
 
-    e.flip_lock();
-    PipeFlipTable &ft = e.flips();
-    for (uint32_t i = 0u; i < kMaxPipes; ++i) {
+        e.flip_lock();
+        PipeFlipTable &ft = e.flips();
         PipeFlipSlot &sl = ft.s[i];
-        if (!sl.vramActive && sl.activeBo == 0ull && sl.retireCount == 0u &&
-            sl.quarantineCount == 0u && !sl.flipPending) {
-            continue;
+        if (sl.vramActive || sl.activeBo != 0ull || sl.retireCount != 0u ||
+            sl.quarantineCount != 0u || sl.flipPending) {
+            active          = sl.vramActive;
+            dispIdx         = sl.dispIdx;
+            otg             = sl.otg;
+            hubp            = sl.hubp;
+            fallbackMc      = sl.fallbackMc;
+            fallbackPitchPx = sl.fallbackPitchPx;
+            fallbackFmt     = sl.fallbackFmt;
+            if (sl.vramActive && sl.dispIdx == 0u) clearDisp0Owned = true;
+            pipe_flip_poll_retire(sl, false, false, 0ull, 0ull, /*forceRelease=*/true, leak, rel);
+            ft.boRetired += rel.count;
+            if (active && restoreHw) ++ft.restores;
         }
-        todo[i].active          = sl.vramActive;
-        todo[i].dispIdx         = sl.dispIdx;
-        todo[i].otg             = sl.otg;
-        todo[i].hubp            = sl.hubp;
-        todo[i].fallbackMc      = sl.fallbackMc;
-        todo[i].fallbackPitchPx = sl.fallbackPitchPx;
-        todo[i].fallbackFmt     = sl.fallbackFmt;
-        if (sl.vramActive && sl.dispIdx == 0u) clearDisp0Owned = true;
-        pipe_flip_poll_retire(sl, false, false, 0ull, 0ull, /*forceRelease=*/true, leak, todo[i].rel);
-        ft.boRetired += todo[i].rel.count;
-        if (todo[i].active && restoreHw) ++ft.restores;
-    }
-    e.flip_unlock();
+        e.flip_unlock();
 
-    if (clearDisp0Owned) {
-        e.set_disp_flip_owned(false);
-    }
-    for (uint32_t i = 0u; i < kMaxPipes; ++i) {
+        if (clearDisp0Owned) {
+            e.set_disp_flip_owned(false);
+        }
         bool slotLeak = leak;
-        if (todo[i].active && restoreHw && todo[i].fallbackMc != 0ull) {
+        if (active && restoreHw && fallbackMc != 0ull) {
             if (syncRelease) {
-                if (!e.restore_pipe_fallback(todo[i].dispIdx, todo[i].otg, todo[i].hubp,
-                                             todo[i].fallbackMc, todo[i].fallbackPitchPx,
-                                             todo[i].fallbackFmt)) {
+                if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
+                                             fallbackMc, fallbackPitchPx,
+                                             fallbackFmt)) {
                     slotLeak = true;
                 }
             } else {
-                e.defer_restore_fallback(todo[i].dispIdx, todo[i].otg, todo[i].hubp,
-                                         todo[i].fallbackMc, todo[i].fallbackPitchPx,
-                                         todo[i].fallbackFmt);
+                e.defer_restore_fallback(dispIdx, otg, hubp,
+                                         fallbackMc, fallbackPitchPx,
+                                         fallbackFmt);
             }
         }
-        if (todo[i].rel.count != 0u) {
+        if (rel.count != 0u) {
             if (syncRelease) {
-                release_flip_batch(e, todo[i].rel, slotLeak);
+                release_flip_batch(e, rel, slotLeak);
             } else {
-                e.defer_flip_batch(todo[i].rel, slotLeak);
+                e.defer_flip_batch(rel, slotLeak);
             }
         }
     }
@@ -537,56 +532,51 @@ inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak
 template <class E>
 inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool leak,
                                     bool syncRelease = true) {
-    ReleaseBatch rel[kMaxPipes] {};
-    struct SlotRestore {
-        bool     active          { false };
-        uint32_t otg             { 0u };
-        uint32_t hubp            { 0u };
-        uint64_t fallbackMc      { 0ull };
-        uint32_t fallbackPitchPx { 0u };
-        uint32_t fallbackFmt     { 0u };
-    } rest[kMaxPipes] {};
-    bool clearDisp0Owned = false;
-
-    e.flip_lock();
-    PipeFlipTable &ft = e.flips();
     for (uint32_t i = 0u; i < kMaxPipes; ++i) {
+        ReleaseBatch rel         {};
+        bool     active          = false;
+        uint32_t otg             = 0u;
+        uint32_t hubp            = 0u;
+        uint64_t fallbackMc      = 0ull;
+        uint32_t fallbackPitchPx = 0u;
+        uint32_t fallbackFmt     = 0u;
+        bool clearDisp0Owned     = false;
+
+        e.flip_lock();
+        PipeFlipTable &ft = e.flips();
         PipeFlipSlot &sl = ft.s[i];
-        if (!sl.vramActive && sl.activeBo == 0ull && sl.retireCount == 0u &&
-            sl.quarantineCount == 0u && !sl.flipPending) {
-            continue;
+        if ((sl.vramActive || sl.activeBo != 0ull || sl.retireCount != 0u ||
+             sl.quarantineCount != 0u || sl.flipPending) &&
+            sl.dispIdx == dispIdx) {
+            active          = sl.vramActive;
+            otg             = sl.otg;
+            hubp            = sl.hubp;
+            fallbackMc      = sl.fallbackMc;
+            fallbackPitchPx = sl.fallbackPitchPx;
+            fallbackFmt     = sl.fallbackFmt;
+            if (sl.vramActive && dispIdx == 0u) clearDisp0Owned = true;
+            pipe_flip_poll_retire(sl, false, false, 0ull, 0ull, /*forceRelease=*/true, leak, rel);
+            ft.boRetired += rel.count;
+            if (active && restoreHw) ++ft.restores;
         }
-        if (sl.dispIdx != dispIdx) continue;
-        rest[i].active          = sl.vramActive;
-        rest[i].otg             = sl.otg;
-        rest[i].hubp            = sl.hubp;
-        rest[i].fallbackMc      = sl.fallbackMc;
-        rest[i].fallbackPitchPx = sl.fallbackPitchPx;
-        rest[i].fallbackFmt     = sl.fallbackFmt;
-        if (sl.vramActive && dispIdx == 0u) clearDisp0Owned = true;
-        pipe_flip_poll_retire(sl, false, false, 0ull, 0ull, /*forceRelease=*/true, leak, rel[i]);
-        ft.boRetired += rel[i].count;
-        if (rest[i].active && restoreHw) ++ft.restores;
-    }
-    e.flip_unlock();
+        e.flip_unlock();
 
-    if (clearDisp0Owned) {
-        e.set_disp_flip_owned(false);
-    }
-    for (uint32_t i = 0u; i < kMaxPipes; ++i) {
+        if (clearDisp0Owned) {
+            e.set_disp_flip_owned(false);
+        }
         bool slotLeak = leak;
-        if (rest[i].active && restoreHw && rest[i].fallbackMc != 0ull) {
-            if (!e.restore_pipe_fallback(dispIdx, rest[i].otg, rest[i].hubp,
-                                         rest[i].fallbackMc, rest[i].fallbackPitchPx,
-                                         rest[i].fallbackFmt)) {
+        if (active && restoreHw && fallbackMc != 0ull) {
+            if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
+                                         fallbackMc, fallbackPitchPx,
+                                         fallbackFmt)) {
                 slotLeak = true;
             }
         }
-        if (rel[i].count != 0u) {
+        if (rel.count != 0u) {
             if (syncRelease) {
-                release_flip_batch(e, rel[i], slotLeak);
+                release_flip_batch(e, rel, slotLeak);
             } else {
-                e.defer_flip_batch(rel[i], slotLeak);
+                e.defer_flip_batch(rel, slotLeak);
             }
         }
     }

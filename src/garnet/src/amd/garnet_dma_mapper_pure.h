@@ -769,22 +769,21 @@ struct LatencyWindow {
         if (outP50) *outP50 = 0ull;
         if (outP95) *outP95 = 0ull;
         if (count == 0u) return;
-        uint64_t sorted[kLatencySampleCap] {};
-        for (uint32_t i = 0u; i < count; ++i) {
-            sorted[i] = samples[i];
-        }
-        // Insertion sort over <= 256 samples (zero recursion, tiny stack frame).
-        for (uint32_t i = 1u; i < count; ++i) {
-            const uint64_t key = sorted[i];
-            uint32_t j = i;
-            while (j > 0u && sorted[j - 1u] > key) {
-                sorted[j] = sorted[j - 1u];
-                --j;
+        // Exact order-statistic selection over <= 256 samples with zero stack array
+        // (breaks ties by sample index, producing identical results to sorting).
+        auto nth = [&](uint32_t targetRank) -> uint64_t {
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint64_t v = samples[i];
+                uint32_t rank = 0u;
+                for (uint32_t j = 0u; j < count; ++j) {
+                    if (samples[j] < v || (samples[j] == v && j < i)) ++rank;
+                }
+                if (rank == targetRank) return v;
             }
-            sorted[j] = key;
-        }
-        if (outP50) *outP50 = sorted[(count - 1u) / 2u];
-        if (outP95) *outP95 = sorted[((count - 1u) * 95u) / 100u];
+            return 0ull;
+        };
+        if (outP50) *outP50 = nth((count - 1u) / 2u);
+        if (outP95) *outP95 = nth(((count - 1u) * 95u) / 100u);
     }
 };
 

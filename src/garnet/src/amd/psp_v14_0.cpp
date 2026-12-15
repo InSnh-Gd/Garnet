@@ -195,7 +195,7 @@ void psp_release(PSPContext &psp) {
     if (psp.fwBufSysmem.valid()) {
         sysmem_free(psp.fwBufSysmem);
     }
-    psp = PSPContext {};
+    bzero(&psp, sizeof(psp));
 }
 
 bool psp_is_sos_alive(const DeviceContext &dev) {

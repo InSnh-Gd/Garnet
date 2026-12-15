@@ -6,6 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(KERNEL)
+#include <IOKit/IOLib.h>
+#endif
 
 #include "dcn41_hazard_pure.h"
 #include "dcn41_modeset_resize_pure.h"
@@ -2927,7 +2930,34 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	const ResizeIo rio { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
 
-	Snapshot snap {};
+	struct ApplyScratch {
+		Snapshot snap;
+		ResizeSnapshot resizeSnap;
+		ResizeSnapshot priorPartnerSnap;
+		DscParams dscParams;
+		DscEngineSnapshot priorDsc;
+		DscEngineSnapshot priorPartnerDsc;
+		uint32_t priorPps[kPpsSlotCount][9];
+	};
+#if defined(KERNEL)
+	struct ScopedApplyScratch {
+		ApplyScratch *ptr { nullptr };
+		~ScopedApplyScratch() {
+			if (ptr) IOFree(ptr, sizeof(ApplyScratch));
+		}
+	} scratchGuard { static_cast<ApplyScratch *>(IOMalloc(sizeof(ApplyScratch))) };
+	if (!scratchGuard.ptr) {
+		res.status = kInvalid;
+		return res;
+	}
+	memset(scratchGuard.ptr, 0, sizeof(ApplyScratch));
+	scratchGuard.ptr->resizeSnap.prevPartnerPipe = kNoPartnerPipe;
+	scratchGuard.ptr->priorPartnerSnap.prevPartnerPipe = kNoPartnerPipe;
+	ApplyScratch &sc = *scratchGuard.ptr;
+#else
+	ApplyScratch sc {};
+#endif
+	Snapshot &snap = sc.snap;
 	if (!captureSnapshot(hw, out, dpcd, &snap)) {
 		res.status = kInvalid;
 		return res;
@@ -2935,8 +2965,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	const uint32_t primaryPipe = (snap.planePipeCount > 0u) ? snap.planeSnaps[0].pipe : out.otg;
 
-	ResizeSnapshot resizeSnap {};
-	ResizeSnapshot priorPartnerSnap {};
+	ResizeSnapshot &resizeSnap = sc.resizeSnap;
+	ResizeSnapshot &priorPartnerSnap = sc.priorPartnerSnap;
 	if (resizeActive) {
 		captureResizeSnapshot(rio, out.otg, snap.optcDataSrc, &resizeSnap, primaryPipe);
 		if (resizeSnap.wasOdmCombine) {
@@ -3020,7 +3050,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	DscParams dscParams {};
+	DscParams &dscParams = sc.dscParams;
 	if (plan.useDsc) {
 		if (!computeDscParams(target.width, target.height, plan.dscSlicesH, plan.dscSliceHeight,
 		                      plan.dscLineBufDepth, &dscParams,
@@ -3063,8 +3093,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			partnerPlaneSaved = true;
 		}
 	}
-	DscEngineSnapshot priorDsc {}, priorPartnerDsc {};
-	uint32_t priorPps[kPpsSlotCount][9] {};
+	DscEngineSnapshot &priorDsc = sc.priorDsc;
+	DscEngineSnapshot &priorPartnerDsc = sc.priorPartnerDsc;
+	uint32_t (&priorPps)[kPpsSlotCount][9] = sc.priorPps;
 	uint32_t priorGsp = 0u, priorSec2 = 0u;
 	bool savedDsc = false;
 	bool savedPps = false;

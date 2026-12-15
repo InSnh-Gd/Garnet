@@ -59,7 +59,7 @@ bool solveMultiHeadDml(GarnetDriver *owner,
 	if (!outPlan) {
 		return false;
 	}
-	*outPlan = rdna4mhdml::JointPlan {};
+	rdna4mhdml::reset_joint_plan(outPlan);
 	if (!owner || !specs || count == 0u || count > rdna4dml::kMaxStreams) {
 		outPlan->failStage = rdna4mhdml::FailStage::BadArgs;
 		outPlan->failDetail = count;

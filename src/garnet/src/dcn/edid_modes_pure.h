@@ -321,7 +321,7 @@ inline bool parseDtd(const uint8_t *d, bool preferred, DetailedTiming &out) {
         return false;
     }
 
-    out = {};
+    memset(&out, 0, sizeof(out));
     out.pixelClockHz = static_cast<uint64_t>(pclk10k) * 10000ULL;
     out.width = width;
     out.height = height;
@@ -430,7 +430,7 @@ inline bool ctaVicTiming(uint8_t vic, DetailedTiming &out) {
     };
     for (size_t i = 0u; i < sizeof(kVics) / sizeof(kVics[0]); ++i) {
         if (kVics[i].vic != vic) continue;
-        out = {};
+        memset(&out, 0, sizeof(out));
         out.pixelClockHz = static_cast<uint64_t>(kVics[i].clkKhz) * 1000ULL;
         out.width = kVics[i].w;
         out.height = kVics[i].h;
@@ -619,7 +619,7 @@ inline bool dmtTiming(uint16_t dmtId, DetailedTiming &out) {
     };
     for (size_t i = 0u; i < sizeof(kDmts) / sizeof(kDmts[0]); ++i) {
         if (kDmts[i].id != dmtId) continue;
-        out = {};
+        memset(&out, 0, sizeof(out));
         out.pixelClockHz = static_cast<uint64_t>(kDmts[i].clkKhz) * 1000ULL;
         out.width = kDmts[i].w;
         out.height = kDmts[i].h;
@@ -654,8 +654,10 @@ inline size_t parseCtaBlock(const uint8_t *ext, DetailedTiming *out, size_t maxO
     return count;
 }
 
-inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
-    if (!ext || !out || maxOut == 0u || ext[0] != 0x70u || !blockChecksumOk(ext)) return 0u;
+template <typename Fn>
+inline size_t forEachDisplayIdTiming(const uint8_t *ext, Fn &&fn,
+                                     size_t maxOut = MaxDisplayIdTimings) {
+    if (!ext || maxOut == 0u || ext[0] != 0x70u || !blockChecksumOk(ext)) return 0u;
     const uint8_t version = ext[1];
     const bool isV2 = (version >= 0x20u);
     if (!isV2 && version != 0x12u && version != 0x13u) return 0u;
@@ -669,17 +671,19 @@ inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_
 
     const size_t cap = (maxOut < MaxDisplayIdTimings) ? maxOut : MaxDisplayIdTimings;
     size_t count = 0u;
+    bool keepGoing = true;
     size_t pos = 5u;
 
     auto emitTiming = [&](const DetailedTiming &t) {
-        if (count < cap && t.pixelClockHz > 0ULL && t.width > 0u && t.height > 0u &&
+        if (keepGoing && count < cap && t.pixelClockHz > 0ULL && t.width > 0u && t.height > 0u &&
             t.hBlank > 0u && t.vBlank > 0u && t.hSyncWidth > 0u && t.vSyncWidth > 0u &&
             t.hSyncOffset + t.hSyncWidth <= t.hBlank && t.vSyncOffset + t.vSyncWidth <= t.vBlank) {
-            out[count++] = t;
+            ++count;
+            if (!fn(t)) keepGoing = false;
         }
     };
 
-    while (pos < end && count < cap) {
+    while (pos < end && count < cap && keepGoing) {
         if (end - pos < 3u) break;
         const uint8_t tag = ext[pos];
         const uint8_t rev = ext[pos + 1u];
@@ -895,6 +899,19 @@ inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_
     return count;
 }
 
+inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
+    if (!out || maxOut == 0u) return 0u;
+    size_t count = 0u;
+    (void)forEachDisplayIdTiming(
+        ext,
+        [&](const DetailedTiming &t) -> bool {
+            out[count++] = t;
+            return count < maxOut;
+        },
+        maxOut);
+    return count;
+}
+
 inline bool surfaceFitsFramebuffer(uint32_t width, uint32_t height, uint32_t fbWidth,
                                    uint32_t fbHeight, uint32_t rowBytes) {
     if (!width || !height || !fbWidth || !fbHeight || !rowBytes) return false;
@@ -1001,31 +1018,29 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                     uint32_t rowBytes, ModeList &out, uint64_t maxClockHz = MaxPixelClockHz,
                     bool sameSizeOnly = false, bool synthesizeRefreshSteps = false,
                     bool capToFramebuffer = true, uint64_t maxApertureBytes = 0ULL) {
-    out = {};
+    memset(&out, 0, sizeof(out));
     size_t blockIndices[MaxBlocks]{};
     const size_t validBlocks = readExtensions(edid, edidBytes, blockIndices);
 
     if (validBlocks > 0u) {
-        DetailedTiming baseTimings[4]{};
-        const size_t baseCount = parseBaseBlock(edid, baseTimings, 4u, &out.limits);
+        DetailedTiming scratchTimings[6]{};
+        const size_t baseCount = parseBaseBlock(edid, scratchTimings, 4u, &out.limits);
         for (size_t i = 0u; i < baseCount; ++i) {
-            appendTimingIfBounded(out, baseTimings[i], fbWidth, fbHeight, rowBytes,
+            appendTimingIfBounded(out, scratchTimings[i], fbWidth, fbHeight, rowBytes,
                                   maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
         }
         for (size_t b = 1u; b < validBlocks; ++b) {
             const uint8_t *ext = edid + blockIndices[b] * BlockSize;
             if (ext[0] == 0x70u) {
-                DetailedTiming didTimings[MaxDisplayIdTimings]{};
-                const size_t n = parseDisplayIdBlock(ext, didTimings, MaxDisplayIdTimings);
-                for (size_t i = 0u; i < n; ++i) {
-                    appendTimingIfBounded(out, didTimings[i], fbWidth, fbHeight, rowBytes,
+                (void)forEachDisplayIdTiming(ext, [&](const DetailedTiming &dt) -> bool {
+                    appendTimingIfBounded(out, dt, fbWidth, fbHeight, rowBytes,
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
-                }
+                    return out.count < MaxModes;
+                });
             } else if (ext[0] == 0x02u) {
-                DetailedTiming ctaTimings[6]{};
-                const size_t n = parseCtaBlock(ext, ctaTimings, 6u);
+                const size_t n = parseCtaBlock(ext, scratchTimings, 6u);
                 for (size_t i = 0u; i < n; ++i) {
-                    appendTimingIfBounded(out, ctaTimings[i], fbWidth, fbHeight, rowBytes,
+                    appendTimingIfBounded(out, scratchTimings[i], fbWidth, fbHeight, rowBytes,
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
                 forEachCtaVic(ext, [&](const DetailedTiming &vt) -> bool {

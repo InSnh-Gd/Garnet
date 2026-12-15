@@ -9,6 +9,7 @@
 #include "amdgpu_ucode_extract.h"
 #include "amdgpu_ucode_psp.h"
 
+#include <IOKit/IOLib.h>
 #include <string.h>
 
 namespace amdgpu {
@@ -87,8 +88,14 @@ kern_return_t loader_callback(void *ctx, uint32_t fwType, uint64_t &outBus, uint
 } // namespace
 
 kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &state) {
-    state = FwLoaderState {};
-    FwLoaderState next {};
+    bzero(&state, sizeof(state));
+    struct ScopedFwState {
+        FwLoaderState *ptr { static_cast<FwLoaderState *>(IOMalloc(sizeof(FwLoaderState))) };
+        ~ScopedFwState() { if (ptr) IOFree(ptr, sizeof(FwLoaderState)); }
+    } nextBuf;
+    if (!nextBuf.ptr) return kIOReturnNoMemory;
+    bzero(nextBuf.ptr, sizeof(FwLoaderState));
+    FwLoaderState &next = *nextBuf.ptr;
 
     const FwBlob *bSmu = nullptr;
     const FwBlob *bImu = nullptr;

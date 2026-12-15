@@ -466,6 +466,7 @@ inline uint64_t mode_rank_score(const rdna4edidmodes::DetailedTiming &t, bool pr
 	return score;
 }
 
+__attribute__((noinline))
 inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
                                                      size_t edidBytes,
                                                      const ScdcProbe &scdc,
@@ -481,10 +482,8 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 		return res;
 	}
 
-	// Score all progressive EDID/CTA/DisplayID candidates incrementally to stay well below 4 KiB kernel stacks.
-	constexpr size_t kScratchCap =
-		(rdna4edidmodes::MaxDisplayIdTimings > 16u) ? rdna4edidmodes::MaxDisplayIdTimings : 16u;
-	rdna4edidmodes::DetailedTiming scratch[kScratchCap] {};
+	// Score all progressive EDID/CTA/DisplayID candidates incrementally to stay well below kernel stack limits.
+	rdna4edidmodes::DetailedTiming scratch[6] {};
 	size_t candCount = 0u;
 	bool sawOverTmdsMode = false;
 	bool haveBest = false;
@@ -529,8 +528,10 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 				return candCount < 64u;
 			});
 		} else if (ext[0] == 0x70u) {
-			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
-			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
+			(void)rdna4edidmodes::forEachDisplayIdTiming(ext, [&](const rdna4edidmodes::DetailedTiming &dt) -> bool {
+				considerCand(dt);
+				return candCount < 64u;
+			});
 		}
 	}
 
@@ -562,6 +563,7 @@ inline uint8_t dp_rate_code_for_max_mbps(uint32_t maxLinkRateMbps) {
 	return 0x06u; // RBR
 }
 
+__attribute__((noinline))
 inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
                                                    size_t edidBytes,
                                                    const rdna4aux::DpcdCaps &dpcd,
@@ -585,9 +587,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
-	constexpr size_t kScratchCap =
-		(rdna4edidmodes::MaxDisplayIdTimings > 16u) ? rdna4edidmodes::MaxDisplayIdTimings : 16u;
-	rdna4edidmodes::DetailedTiming scratch[kScratchCap] {};
+	rdna4edidmodes::DetailedTiming scratch[6] {};
 	size_t candCount = 0u;
 	bool haveBest = false;
 	rdna4edidmodes::DetailedTiming best {};
@@ -642,8 +642,10 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 				return candCount < 64u;
 			});
 		} else if (ext[0] == 0x70u) {
-			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
-			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
+			(void)rdna4edidmodes::forEachDisplayIdTiming(ext, [&](const rdna4edidmodes::DetailedTiming &dt) -> bool {
+				considerCand(dt);
+				return candCount < 64u;
+			});
 		}
 	}
 
@@ -737,24 +739,33 @@ inline void insert_descending_fallback_rung(SecondaryFallbackLadder &out,
 	out.count = newCount;
 }
 
+inline void reset_fallback_ladder(SecondaryFallbackLadder *out) {
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	out->failReason = Reason::NoSafeMode;
+}
+
 // Build an ordered secondary HDMI fallback ladder derived strictly from parsed
-// EDID/CTA/DisplayID timings + SCDC caps: rung 0 is the preferred mode, followed
-// by strictly lower-bandwidth valid EDID timings down to the safest sink timing.
-inline SecondaryFallbackLadder build_hdmi_fallback_ladder(const uint8_t *edid,
-                                                          size_t edidBytes,
-                                                          const ScdcProbe &scdc,
-                                                          bool preferAbi2Profile = false) {
-	SecondaryFallbackLadder out {};
+// EDID/CTA/DisplayID timings + SCDC caps directly into *out (avoids copying
+// SecondaryFallbackLadder on the kernel stack).
+inline void build_hdmi_fallback_ladder_into(const uint8_t *edid,
+                                            size_t edidBytes,
+                                            const ScdcProbe &scdc,
+                                            bool preferAbi2Profile,
+                                            SecondaryFallbackLadder *outPtr) {
+	if (!outPtr) return;
+	reset_fallback_ladder(outPtr);
+	SecondaryFallbackLadder &out = *outPtr;
 	const HdmiNegotiatedMode primary =
 	    probe_and_select_hdmi_mode(edid, edidBytes, scdc, preferAbi2Profile);
 	if (!primary.ok) {
 		out.failReason = primary.reason;
-		return out;
+		return;
 	}
 	out.modes[out.count++] = primary;
 	out.failReason = Reason::Ok;
 
-	rdna4edidmodes::DetailedTiming scratch[12] {};
+	rdna4edidmodes::DetailedTiming scratch[6] {};
 	auto considerLower = [&](const rdna4edidmodes::DetailedTiming &t) {
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
@@ -786,29 +797,49 @@ inline SecondaryFallbackLadder build_hdmi_fallback_ladder(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerLower(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 12u);
-			for (size_t i = 0u; i < nVic; ++i) considerLower(scratch[i]);
+			size_t vicSeen = 0u;
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerLower(vt);
+				return ++vicSeen < 12u;
+			});
 		} else if (ext[0] == 0x70u) {
-			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, 12u);
-			for (size_t i = 0u; i < nDid; ++i) considerLower(scratch[i]);
+			(void)rdna4edidmodes::forEachDisplayIdTiming(
+			    ext,
+			    [&](const rdna4edidmodes::DetailedTiming &dt) -> bool {
+				    considerLower(dt);
+				    return true;
+			    },
+			    12u);
 		}
 	}
-	return out;
 }
 
-// Build an ordered secondary DP fallback ladder derived strictly from parsed
-// EDID/CTA/DisplayID timings + DPCD caps: rung 0 is the preferred mode, followed
-// by strictly lower-bandwidth valid EDID timings with matching minimum DP link rate.
-inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
-                                                        size_t edidBytes,
-                                                        const rdna4aux::DpcdCaps &dpcd,
-                                                        uint32_t maxLinkRateMbps = 0u) {
+#if !defined(KERNEL)
+inline SecondaryFallbackLadder build_hdmi_fallback_ladder(const uint8_t *edid,
+                                                          size_t edidBytes,
+                                                          const ScdcProbe &scdc,
+                                                          bool preferAbi2Profile = false) {
 	SecondaryFallbackLadder out {};
+	build_hdmi_fallback_ladder_into(edid, edidBytes, scdc, preferAbi2Profile, &out);
+	return out;
+}
+#endif
+
+// Build an ordered secondary DP fallback ladder derived strictly from parsed
+// EDID/CTA/DisplayID timings + DPCD caps directly into *outPtr.
+inline void build_dp_fallback_ladder_into(const uint8_t *edid,
+                                          size_t edidBytes,
+                                          const rdna4aux::DpcdCaps &dpcd,
+                                          uint32_t maxLinkRateMbps,
+                                          SecondaryFallbackLadder *outPtr) {
+	if (!outPtr) return;
+	reset_fallback_ladder(outPtr);
+	SecondaryFallbackLadder &out = *outPtr;
 	const HdmiNegotiatedMode primary =
 	    probe_and_select_dp_mode(edid, edidBytes, dpcd, maxLinkRateMbps);
 	if (!primary.ok) {
 		out.failReason = primary.reason;
-		return out;
+		return;
 	}
 	out.modes[out.count++] = primary;
 	out.failReason = Reason::Ok;
@@ -832,7 +863,7 @@ inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
 		return 0u;
 	};
 
-	rdna4edidmodes::DetailedTiming scratch[12] {};
+	rdna4edidmodes::DetailedTiming scratch[6] {};
 	auto considerLower = [&](const rdna4edidmodes::DetailedTiming &t) {
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
@@ -864,15 +895,33 @@ inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
 		if (ext[0] == 0x02u) {
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerLower(scratch[i]);
-			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 12u);
-			for (size_t i = 0u; i < nVic; ++i) considerLower(scratch[i]);
+			size_t vicSeen = 0u;
+			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerLower(vt);
+				return ++vicSeen < 12u;
+			});
 		} else if (ext[0] == 0x70u) {
-			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, 12u);
-			for (size_t i = 0u; i < nDid; ++i) considerLower(scratch[i]);
+			(void)rdna4edidmodes::forEachDisplayIdTiming(
+			    ext,
+			    [&](const rdna4edidmodes::DetailedTiming &dt) -> bool {
+				    considerLower(dt);
+				    return true;
+			    },
+			    12u);
 		}
 	}
+}
+
+#if !defined(KERNEL)
+inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
+                                                        size_t edidBytes,
+                                                        const rdna4aux::DpcdCaps &dpcd,
+                                                        uint32_t maxLinkRateMbps = 0u) {
+	SecondaryFallbackLadder out {};
+	build_dp_fallback_ladder_into(edid, edidBytes, dpcd, maxLinkRateMbps, &out);
 	return out;
 }
+#endif
 
 // ---- Generic DCN 4.1 OTG timing computation & DMUB packet generation ----
 

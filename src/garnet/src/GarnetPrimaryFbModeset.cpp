@@ -741,6 +741,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
     struct ColdBringupScratch {
         rdna4atom::DisplayTopology            atomTopo {};
+        rdna4atom::Board                      atomBoard {};
         rdna4hdmiauto::SecondaryRoute         routes[rdna4det::kNumPipes] {};
         uint8_t                               edid[rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize] {};
         rdna4aux::DpcdCaps                    dpcd {};
@@ -767,9 +768,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                                  : rdna4aux::kDefaultDmuSeg2Base;
     PrimaryHwCookie dprefCk { driver, nullptr, "primaryfb-cold-dpref", fMaxDispClkKhz, fMaxDppClkKhz, nullptr };
     const uint32_t dprefClkHz = resolve_dp_dto_source_clock_hz(&dprefCk);
-    rdna4atom::Board atomBoard {};
-    const uint32_t refClkKhz = (driver->validatedAtomBoard(&atomBoard) && atomBoard.crystalKhz != 0u)
-                                   ? atomBoard.crystalKhz
+    const uint32_t refClkKhz = (driver->validatedAtomBoard(&sc->atomBoard) && sc->atomBoard.crystalKhz != 0u)
+                                   ? sc->atomBoard.crystalKhz
                                    : rdna4secplane::kDefaultRefClkKhz;
     const uint64_t consoleVramOff = fConsolePhys - fBar0Phys;
     if (dev->vramMcBase == 0ull) {
@@ -797,7 +797,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
         uint32_t edidLen = 0u;
         sc->dpcd = rdna4aux::DpcdCaps {};
         sc->scdc = rdna4hdmiauto::ScdcProbe {};
-        sc->ladder = rdna4hdmiauto::SecondaryFallbackLadder {};
+        rdna4hdmiauto::reset_fallback_ladder(&sc->ladder);
 
         bool probed = false;
         if (cand.isDp) {
@@ -822,8 +822,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     sc->dpcd.valid && !rdna4aux::dpcdBranchHasNoSink(sc->dpcd)) {
                     edidLen = static_cast<uint32_t>((got > sizeof(sc->edid)) ? sizeof(sc->edid) : got);
                     if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
-                    sc->ladder = rdna4hdmiauto::build_dp_fallback_ladder(
-                        sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps);
+                    rdna4hdmiauto::build_dp_fallback_ladder_into(
+                        sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps, &sc->ladder);
                     probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
                 } else if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
                     // Passive DP++ I2C fallback on the same connector pad (up to 8 blocks / 1024 B).
@@ -843,7 +843,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                             sc->scdc.readable = true;
                             sc->scdc.sinkVersion = scdcVer;
                         }
-                        sc->ladder = rdna4hdmiauto::build_hdmi_fallback_ladder(sc->edid, edidLen, sc->scdc, false);
+                        rdna4hdmiauto::build_hdmi_fallback_ladder_into(sc->edid, edidLen, sc->scdc, false, &sc->ladder);
                         if (sc->ladder.count > 0u && sc->ladder.modes[0].ok) {
                             cand = rdna4hdmiauto::route_as_passive_dp_plus_hdmi(cand);
                             probed = true;
@@ -872,7 +872,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     sc->scdc.readable = true;
                     sc->scdc.sinkVersion = scdcVer;
                 }
-                sc->ladder = rdna4hdmiauto::build_hdmi_fallback_ladder(sc->edid, edidLen, sc->scdc, false);
+                rdna4hdmiauto::build_hdmi_fallback_ladder_into(sc->edid, edidLen, sc->scdc, false, &sc->ladder);
                 probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
             }
         }

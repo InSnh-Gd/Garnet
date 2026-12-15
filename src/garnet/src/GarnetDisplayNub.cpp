@@ -1724,11 +1724,23 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			return kIOReturnBadArgument;
 		}
 		uint8_t *v2Bytes = static_cast<uint8_t *>(req->buf) + (isModeDesc ? kSecModeDescV2Off : 0u);
-		IODetailedTimingInformationV2 v2Local {};
+		struct ValidateScratch {
+			IODetailedTimingInformationV2 v2Local;
+			rdna4fbprimary::InstalledMode validated;
+		};
+		struct ScopedValidateScratch {
+			ValidateScratch *ptr { nullptr };
+			~ScopedValidateScratch() {
+				if (ptr) IOFree(ptr, sizeof(ValidateScratch));
+			}
+		} valGuard { static_cast<ValidateScratch *>(IOMalloc(sizeof(ValidateScratch))) };
+		if (!valGuard.ptr) return kIOReturnNoMemory;
+		bzero(valGuard.ptr, sizeof(ValidateScratch));
+		IODetailedTimingInformationV2 &v2Local = valGuard.ptr->v2Local;
 		memcpy(&v2Local, v2Bytes, sizeof(v2Local));
 		const rdna4fbprimary::DetailedTimingCandidate cand = sec_candidate_from_v2(v2Local);
 
-		rdna4fbprimary::InstalledMode validated {};
+		rdna4fbprimary::InstalledMode &validated = valGuard.ptr->validated;
 		bool ok = false;
 		bool allow30 = false;
 		uint32_t consW = 0u, consH = 0u;
@@ -1813,7 +1825,19 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockUnlock(gNubLock);
 			return kIOReturnSuccess;
 		}
-		uint16_t acceptedIdx[rdna4fbprimary::kMaxInstalledModes];
+		struct InstallScratch {
+			uint16_t acceptedIdx[rdna4fbprimary::kMaxInstalledModes];
+			IODetailedTimingInformationV2 tLocal;
+			rdna4fbprimary::InstalledMode im;
+		};
+		struct ScopedInstallScratch {
+			InstallScratch *ptr { nullptr };
+			~ScopedInstallScratch() {
+				if (ptr) IOFree(ptr, sizeof(InstallScratch));
+			}
+		} instGuard { static_cast<InstallScratch *>(IOMalloc(sizeof(InstallScratch))) };
+		if (!instGuard.ptr) return kIOReturnNoMemory;
+		uint16_t (&acceptedIdx)[rdna4fbprimary::kMaxInstalledModes] = instGuard.ptr->acceptedIdx;
 		for (size_t k = 0u; k < rdna4fbprimary::kMaxInstalledModes; ++k) acceptedIdx[k] = 0xFFFFu;
 		size_t acceptedCount = 0u;
 		bool sawAny = false;
@@ -1859,10 +1883,12 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			if (dlen == sizeof(IOFBDisplayModeDescription)) v2Off = kSecModeDescV2Off;
 			else if (dlen >= sizeof(IODetailedTimingInformationV2)) v2Off = 0u;
 			else continue;
-			IODetailedTimingInformationV2 tLocal {};
+			IODetailedTimingInformationV2 &tLocal = instGuard.ptr->tLocal;
+			bzero(&tLocal, sizeof(tLocal));
 			memcpy(&tLocal, static_cast<const uint8_t *>(d->getBytesNoCopy()) + v2Off, sizeof(tLocal));
 			sawAny = true;
-			rdna4fbprimary::InstalledMode im {};
+			rdna4fbprimary::InstalledMode &im = instGuard.ptr->im;
+			bzero(&im, sizeof(im));
 			size_t slot = 0u;
 			if (rdna4fbprimary::validateDetailedTimingCandidate(sec_candidate_from_v2(tLocal), vcaps, &im) &&
 			    im.modeId != 0u &&

@@ -182,7 +182,14 @@ bool GarnetDriver::loadIpDiscovery() {
 bool GarnetDriver::assembleDeviceContext() {
     if (!mmioBase || !disc.isValid()) return false;
 
-    devCtx = amdgpu::DeviceContext{};
+    bzero(&devCtx, sizeof(devCtx));
+    for (int i = 0; i < static_cast<int>(amdgpu::IPBlock::Count); ++i) {
+        for (int j = 0; j < amdgpu::IPBaseTable::kMaxBaseSegments; ++j) {
+            devCtx.ip.base[i][j] = 0xFFFFFFFFu;
+        }
+    }
+    devCtx.gfxoffGuardNeeded = true;
+    devCtx.doorbell = amdgpu::DoorbellState{};
     devCtx.rmmio         = mmioBase;
     devCtx.rmmioSize     = bar5Size;
     devCtx.bar2          = reinterpret_cast<volatile uint8_t *>(doorbellBase);

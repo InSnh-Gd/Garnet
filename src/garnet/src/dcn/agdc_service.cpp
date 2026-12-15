@@ -423,12 +423,20 @@ void agdc_d0(void *self) {
 }
 
 uint32_t agdc_class_checks(const OSMetaClass *mc, rdna4agdc::AgdcResolved *out) {
+    auto *scanBuf = static_cast<uint8_t *>(IOMalloc(rdna4agdc::kAgdcScanWindowMax));
+    if (!scanBuf) {
+        AGDCLOG("REFUSED - AGDC scan window OOM");
+        return rdna4agdc::kCodeBytes;
+    }
     const rdna4agdc::AgdcResolved r = rdna4agdc::resolve_agdc_runtime(
         KernelAgdcMem{},
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mc)),
         mc->getClassSize(),
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&garnet_ioservice_c2)),
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&garnet_ioservice_d2)));
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&garnet_ioservice_d2)),
+        scanBuf,
+        rdna4agdc::kAgdcScanWindowMax);
+    IOFree(scanBuf, rdna4agdc::kAgdcScanWindowMax);
     if (r.status != rdna4agdc::kPublished) {
         AGDCLOG("REFUSED - AGDC dynamic verification status %u (%s)",
                 r.status, rdna4agdc::status_name(r.status));
