@@ -34,7 +34,8 @@ static int gm_spv_ensure_struct_arrays(gm_spv_id_t *slot, uint32_t n) {
     return 0;
 }
 
-/* Preserve the logical alpha for blending and alpha-to-coverage. R8 stores lane zero. */
+/* Preserve the logical alpha for blending, alpha-to-coverage, and subpassLoad
+ * input-attachment reads on R8-backed A8Unorm color attachments. */
 bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachment_mask, uint32_t **patched) {
     gm_spv_mod_t mod;
     *patched = NULL;
@@ -53,44 +54,174 @@ bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachme
             outputs[n++].type = type;
         }
     }
+
+    const uint32_t orig_bound = mod.bound;
+    uint8_t *alpha_ids = NULL;
+    bool has_input_var = false;
+    if (ok && attachment_mask != 0u && orig_bound > 1u) {
+        alpha_ids = (uint8_t *)calloc(orig_bound, 1u);
+        if (!alpha_ids) {
+            gm_spv_free(&mod);
+            return false;
+        }
+        for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+            if (op != 71u || width < 4u || words[pos + 2] != 43u) continue; /* OpDecorate InputAttachmentIndex */
+            const uint32_t var_id = words[pos + 1];
+            const uint32_t att_idx = words[pos + 3];
+            if (var_id >= orig_bound || att_idx >= 8u || !(attachment_mask & (1u << att_idx))) continue;
+            const gm_spv_id_t *var = &mod.id[var_id];
+            if (var->op != 59u || var->sc != 0u || var->elem >= orig_bound) continue;
+            const gm_spv_id_t *ptr = &mod.id[var->elem];
+            if (ptr->op != 32u || ptr->elem >= orig_bound) continue;
+            const gm_spv_id_t *img = &mod.id[ptr->elem];
+            if (img->op == 25u && img->dim == 6u) { /* OpTypeImage Dim=SubpassData */
+                alpha_ids[var_id] |= 1u;
+                has_input_var = true;
+            }
+        }
+    }
+
+    uint32_t zero_types[16];
+    uint32_t zero_ids[16];
+    size_t n_zero_types = 0;
+    size_t n_reads = 0;
+    bool has_func = false;
+    if (ok && has_input_var) {
+        for (size_t pos = 5; ok && pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+            if (op == 54u) has_func = true;
+            if (op == 61u && width >= 4u) { /* OpLoad */
+                const uint32_t rid = words[pos + 2], ptr = words[pos + 3];
+                if (rid < orig_bound && ptr < orig_bound && (alpha_ids[ptr] & 1u)) {
+                    alpha_ids[rid] |= 2u;
+                }
+            } else if (op == 83u && width >= 4u) { /* OpCopyObject */
+                const uint32_t rid = words[pos + 2], src = words[pos + 3];
+                if (rid < orig_bound && src < orig_bound && (alpha_ids[src] & 2u)) {
+                    alpha_ids[rid] |= 2u;
+                }
+            } else if (op == 98u && width >= 5u) { /* OpImageRead */
+                const uint32_t rtype = words[pos + 1], img_id = words[pos + 3];
+                if (img_id < orig_bound && (alpha_ids[img_id] & 2u)) {
+                    if (rtype >= orig_bound || mod.id[rtype].op != 23u || mod.id[rtype].n != 4u) {
+                        ok = false;
+                        break;
+                    }
+                    bool found = false;
+                    for (size_t k = 0; k < n_zero_types; k++) {
+                        if (zero_types[k] == rtype) { found = true; break; }
+                    }
+                    if (!found) {
+                        if (n_zero_types >= 16u) { ok = false; break; }
+                        zero_types[n_zero_types++] = rtype;
+                    }
+                    n_reads++;
+                }
+            }
+        }
+        if (n_reads > 0u && !has_func) ok = false;
+    }
+
     const uint32_t entry = mod.ep_id;
     uint32_t next = mod.bound;
     gm_spv_free(&mod);
-    if (!ok || !n) return ok;
+    if (!ok || (!n && !n_reads)) {
+        free(alpha_ids);
+        return ok;
+    }
 
     bool in_entry = false;
     size_t returns = 0;
-    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
-        const unsigned op = words[pos] & 0xffffu;
-        if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
-        if (op == 253 && in_entry) returns++;
+    if (n > 0u) {
+        for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu;
+            if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
+            if (op == 253 && in_entry) returns++;
+        }
     }
-    if (!returns) return true;
-    if (returns > (GM_SPV_MAX_ID_BOUND - next) / (2 * n) ||
-        returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16 * n)) return false;
-    uint32_t *out = malloc((*count + returns * 16 * n) * sizeof(*out));
-    if (!out) return false;
+    if (!returns && !n_reads) {
+        free(alpha_ids);
+        return true;
+    }
+    if (n > 0u &&
+        (returns > (GM_SPV_MAX_ID_BOUND - next) / (2u * n) ||
+         returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16u * n))) {
+        free(alpha_ids);
+        return false;
+    }
+    const size_t export_ids = (n > 0u && returns > 0u) ? (returns * 2u * n) : 0u;
+    const size_t export_words = (n > 0u && returns > 0u) ? (returns * 16u * n) : 0u;
+    if (n_reads > GM_SPV_MAX_ID_BOUND - next - export_ids ||
+        n_zero_types > GM_SPV_MAX_ID_BOUND - next - export_ids - n_reads ||
+        n_reads > (SIZE_MAX / sizeof(uint32_t) - *count - export_words) / 9u ||
+        n_zero_types > (SIZE_MAX / sizeof(uint32_t) - *count - export_words - n_reads * 9u) / 3u) {
+        free(alpha_ids);
+        return false;
+    }
+    const size_t extra_words = export_words + n_reads * 9u + n_zero_types * 3u;
+    uint32_t *out = malloc((*count + extra_words) * sizeof(*out));
+    if (!out) {
+        free(alpha_ids);
+        return false;
+    }
+    for (size_t k = 0; k < n_zero_types; k++) {
+        zero_ids[k] = next++;
+    }
     memcpy(out, words, 5 * sizeof(*out));
     size_t used = 5;
+    bool emitted_zeros = false;
+    in_entry = false;
     for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
         const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
-        if (op == 54) in_entry = width >= 5 && words[pos + 2] == entry;
-        if (op == 253 && in_entry) {
+        if (op == 54) {
+            if (!emitted_zeros && n_zero_types > 0u) {
+                for (size_t k = 0; k < n_zero_types; k++) {
+                    const uint32_t z_words[] = { (3u << 16) | 46u, zero_types[k], zero_ids[k] };
+                    memcpy(out + used, z_words, sizeof(z_words));
+                    used += 3u;
+                }
+                emitted_zeros = true;
+            }
+            in_entry = width >= 5 && words[pos + 2] == entry;
+        }
+        if (op == 98u && width >= 5u && alpha_ids &&
+            words[pos + 3] < orig_bound && (alpha_ids[words[pos + 3]] & 2u)) {
+            const uint32_t rtype = words[pos + 1];
+            const uint32_t orig_rid = words[pos + 2];
+            uint32_t z_id = 0u;
+            for (size_t k = 0; k < n_zero_types; k++) {
+                if (zero_types[k] == rtype) { z_id = zero_ids[k]; break; }
+            }
+            const uint32_t raw_id = next++;
+            memcpy(out + used, words + pos, width * sizeof(*out));
+            out[used + 2] = raw_id;
+            used += width;
+            /* R8 input attachment reads (r, 0, 0, 1); swizzle to A8Unorm (0, 0, 0, r). */
+            const uint32_t shuf_words[] = {
+                (9u << 16) | 79u, rtype, orig_rid, z_id, raw_id, 0u, 1u, 2u, 4u,
+            };
+            memcpy(out + used, shuf_words, sizeof(shuf_words));
+            used += 9u;
+            continue;
+        }
+        if (op == 253 && in_entry && n > 0u) {
             for (size_t i = 0; i < n; i++) {
                 const uint32_t var = outputs[i].var, type = outputs[i].type;
                 const uint32_t value = next++, swizzled = next++;
-                const uint32_t export_words[] = {
+                const uint32_t export_words_i[] = {
                     (4u << 16) | 61, type, value, var,                     /* OpLoad */
                     (9u << 16) | 79, type, swizzled, value, value, 3, 1, 2, 3, /* OpVectorShuffle */
                     (3u << 16) | 62, var, swizzled,                        /* OpStore */
                 };
-                memcpy(out + used, export_words, sizeof(export_words));
-                used += sizeof(export_words) / sizeof(*out);
+                memcpy(out + used, export_words_i, sizeof(export_words_i));
+                used += sizeof(export_words_i) / sizeof(*out);
             }
         }
         memcpy(out + used, words + pos, width * sizeof(*out));
         used += width;
     }
+    free(alpha_ids);
     out[3] = next;
     *patched = out;
     *count = used;

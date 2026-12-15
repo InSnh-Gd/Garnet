@@ -398,6 +398,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     BOOL _renderScratchInUse;
     BOOL _pendingTailIOSWritebackPublish;
     NSMutableArray<RDNA4Texture *> *_ioAccelSyncedTextures;
+    NSMutableArray<RDNA4Texture *> *_ioAccelReadTextures;
     NSMutableArray<RDNA4Texture *> *_ioAccelWrittenTextures;
     BOOL _ioAccelSharedWritesPublished;
     NSMutableArray *_committedSharedSignals;
@@ -860,6 +861,14 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
     if (!_ioAccelSyncedTextures) _ioAccelSyncedTextures = [NSMutableArray array];
     if ([_ioAccelSyncedTextures indexOfObjectIdenticalTo:root] != NSNotFound) return;
     [_ioAccelSyncedTextures addObject:root];
+    if (gm_ioaccel_should_resync_at_submit(root->_ioAccelSharedVram ? true : false,
+                                           root->_ios != NULL,
+                                           !skipPageon)) {
+        if (!_ioAccelReadTextures) _ioAccelReadTextures = [NSMutableArray array];
+        if ([_ioAccelReadTextures indexOfObjectIdenticalTo:root] == NSNotFound) {
+            [_ioAccelReadTextures addObject:root];
+        }
+    }
     VkSemaphore wsem = VK_NULL_HANDLE;
     uint64_t wval = 0ull;
     BOOL didPageon = NO;
@@ -905,12 +914,14 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
 }
 
 - (void)rdna4ResyncIOAccelSharedTexturesAfterWait GM_OBJC_DIRECT {
-    if (!_ioAccelSyncedTextures.count) return;
+    if (!_ioAccelReadTextures.count) return;
     BOOL anyDidPageon = NO;
-    for (RDNA4Texture *root in _ioAccelSyncedTextures) {
-        if (!root || !root->_ioAccelSharedVram || !root->_ios) continue;
-        const uint32_t curSeed = IOSurfaceGetSeed(root->_ios);
-        if (curSeed == atomic_load_explicit(&root->_iosLastSeed, memory_order_acquire)) continue;
+    for (RDNA4Texture *root in _ioAccelReadTextures) {
+        if (!gm_ioaccel_should_resync_at_submit(root && root->_ioAccelSharedVram ? true : false,
+                                                root && root->_ios != NULL,
+                                                true)) {
+            continue;
+        }
         VkSemaphore wsem = VK_NULL_HANDLE;
         uint64_t wval = 0ull;
         BOOL didPageon = NO;
@@ -919,8 +930,6 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         if (externalWrite) {
             root->_writtenDirty = YES;
             gm_ioaccel_vram_note_tex_written(root);
-        } else {
-            root->_writtenDirty = YES;
         }
         if (didPageon) {
             atomic_store_explicit(&root->_hicHostDirty, true, memory_order_release);
@@ -3109,6 +3118,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 _recording = NO;
                 _ended = YES;
             }
+            if (_ioAccelReadTextures.count > 0u) {
+                [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+            }
             if (_core.ext_wait_count > 0u && RDNA4R.coreDev.vk.wait_semaphores) {
                 VkSemaphoreWaitInfo ewi = {
                     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -3274,6 +3286,13 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 } else if (needCpuDrain) {
                     rdna4_mem_zero_drain();
                 }
+            }
+
+            /* Refresh producer fence & CPU-seed state right before submit for any
+             * read-synced ioaccel_vram IOSurfaces so writes published between
+             * encode and commit always attach the latest GPU timeline wait. */
+            if (!isEmptyCmd && _ioAccelReadTextures.count > 0u) {
+                [self rdna4ResyncIOAccelSharedTexturesAfterWait];
             }
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
@@ -3817,6 +3836,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         gm_cb_complete_fence_updates(_fenceUpdates, NO, (int)VK_ERROR_UNKNOWN);
     }
     [_ioAccelSyncedTextures removeAllObjects];
+    [_ioAccelReadTextures removeAllObjects];
     [_ioAccelWrittenTextures removeAllObjects];
     gm_cb_res_sync_abort(&_resSyncList);
     [_retained removeAllObjects];

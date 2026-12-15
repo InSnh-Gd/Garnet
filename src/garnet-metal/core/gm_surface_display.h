@@ -799,6 +799,49 @@ static inline VkImageUsageFlags gm_ioaccel_vram_image_usage(bool writable,
     return gm_ioaccel_vram_image_usage_ex(writable, want_storage, false);
 }
 
+/* Decide whether a shared-VRAM IOSurface texture synced during CB encoding must
+ * refresh its kernel producer fence / CPU-seed state again at submit time.
+ * Write-only full-clear targets (read_synced == false) skip submit-time resync. */
+static inline bool gm_ioaccel_should_resync_at_submit(bool is_shared_vram,
+                                                      bool has_iosurface,
+                                                      bool read_synced) {
+    return is_shared_vram && has_iosurface && read_synced;
+}
+
+/* View selection policy for bindless programmable-blend color attachment fetch
+ * (PF_FETCHED_COLOR). Framebuffer attachment VkImageViews require IDENTITY
+ * swizzle in Vulkan, so sampled fetch on A8Unorm or swizzled textures must
+ * never bind the IDENTITY attachment view directly into a sampled descriptor. */
+typedef enum {
+    GM_ATT_FETCH_VIEW_ROOT_SAMPLED    = 0,
+    GM_ATT_FETCH_VIEW_REUSE_ATT       = 1,
+    GM_ATT_FETCH_VIEW_CREATE_SWIZZLED = 2,
+} gm_att_fetch_view_mode_t;
+
+static inline gm_att_fetch_view_mode_t gm_select_att_fetch_view_mode(
+    bool att_matches_root_view,
+    bool root_view_is_identity,
+    bool is_single_2d_root_subres) {
+    if (att_matches_root_view) {
+        return GM_ATT_FETCH_VIEW_ROOT_SAMPLED;
+    }
+    if (root_view_is_identity) {
+        return GM_ATT_FETCH_VIEW_REUSE_ATT;
+    }
+    return is_single_2d_root_subres
+        ? GM_ATT_FETCH_VIEW_ROOT_SAMPLED
+        : GM_ATT_FETCH_VIEW_CREATE_SWIZZLED;
+}
+
+/* Recycled DEVICE_LOCAL texture blocks must be zeroed unless zeroing is
+ * explicitly skipped or the allocation uses genuinely lazy/transient memory
+ * (MTLStorageModeMemoryless backed by a regular VRAM pool still carries stale
+ * contents from previous textures and must be zeroed). */
+static inline bool gm_texture_should_zero_reused(bool skip_zero,
+                                                 bool uses_lazy_memory) {
+    return !skip_zero && !uses_lazy_memory;
+}
+
 #ifdef __cplusplus
 }
 #endif

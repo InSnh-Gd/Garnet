@@ -3171,7 +3171,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 for (uint32_t ci = 0u; ci < _colorCount && ci < 8u; ++ci) {
                     RDNA4Texture *ct = _colorAttTex[ci];
                     if (ct) {
-                        fin.fetched_color[ci] = rdna4_v4_texture_att_view_slot(ct, _colorAttViews[ci]);
+                        fin.fetched_color[ci] = rdna4_v4_texture_att_view_slot_ex(
+                            ct, _colorAttViews[ci], _colorAttLevel[ci], _colorAttSlice[ci], _rtLayers);
                     }
                 }
             }

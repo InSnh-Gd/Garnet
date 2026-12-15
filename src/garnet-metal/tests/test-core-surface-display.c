@@ -2907,6 +2907,32 @@ static void test_vs_cache_cross_wrapper_write_gen_and_gfx_att(void) {
     gm_ioaccel_vram_cache_destroy(&ivc);
 }
 
+static void test_submit_resync_att_fetch_view_and_memoryless_zero(void) {
+    /* 1. Submit-time ioaccel_vram resync runs only for read-synced shared-VRAM IOSurfaces. */
+    assert(gm_ioaccel_should_resync_at_submit(true, true, true));
+    assert(!gm_ioaccel_should_resync_at_submit(true, true, false));  /* write-only full-clear target */
+    assert(!gm_ioaccel_should_resync_at_submit(false, true, true));  /* non-shared-VRAM IOSurface */
+    assert(!gm_ioaccel_should_resync_at_submit(true, false, true));  /* no IOSurface backing */
+    assert(!gm_ioaccel_should_resync_at_submit(false, false, false));
+
+    /* 2. Programmable-blend attachment fetch view mode never binds an IDENTITY attachment
+     *    view into a sampled bindless slot for A8Unorm or non-identity swizzled textures. */
+    assert(gm_select_att_fetch_view_mode(true, true, true) == GM_ATT_FETCH_VIEW_ROOT_SAMPLED);
+    assert(gm_select_att_fetch_view_mode(true, false, false) == GM_ATT_FETCH_VIEW_ROOT_SAMPLED);
+    assert(gm_select_att_fetch_view_mode(false, true, true) == GM_ATT_FETCH_VIEW_REUSE_ATT);
+    assert(gm_select_att_fetch_view_mode(false, true, false) == GM_ATT_FETCH_VIEW_REUSE_ATT);
+    /* Single-mip 2D A8Unorm / swizzled attachment reuses swizzled root view directly. */
+    assert(gm_select_att_fetch_view_mode(false, false, true) == GM_ATT_FETCH_VIEW_ROOT_SAMPLED);
+    /* Sub-mip / array-slice / multi-layer A8Unorm / swizzled attachment allocates a dedicated sampled view. */
+    assert(gm_select_att_fetch_view_mode(false, false, false) == GM_ATT_FETCH_VIEW_CREATE_SWIZZLED);
+
+    /* 3. Recycled DEVICE_LOCAL memoryless blocks backed by regular VRAM pools must be zeroed. */
+    assert(gm_texture_should_zero_reused(false, false));
+    assert(!gm_texture_should_zero_reused(true, false));
+    assert(!gm_texture_should_zero_reused(false, true));
+    assert(!gm_texture_should_zero_reused(true, true));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -2931,6 +2957,7 @@ int main(void) {
     test_blit_copy_image_compatible_and_whole_plan();
     test_422_formats_and_simmetalhost_wait_sched();
     test_vs_cache_cross_wrapper_write_gen_and_gfx_att();
+    test_submit_resync_att_fetch_view_and_memoryless_zero();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

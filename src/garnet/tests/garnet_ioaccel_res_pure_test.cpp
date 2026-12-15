@@ -1491,6 +1491,24 @@ static void test_dcc_zero_path_seed_publish_and_pageon_status() {
     // Non-zero error code NEVER sets PAGEON_DONE bit.
     const uint32_t stErr = encode_import_status(5u, kSwizzle64k2d, true, kDccMaxBlock256B, true);
     assert((stErr & 0xFFFFu) == 5u && (stErr & kImportStatusPageonDoneBit) == 0u);
+
+    // 5. Scanout prepare/lookup pageon decision (publish_dirty_inflight + live_seed).
+    assert(should_scanout_prepare_pageon(false, false, 0u, false, 0u, 0u));
+    assert(should_scanout_prepare_pageon(false, true, 1u, true, 5u, 5u));
+    // Never clobber an in-flight GPU publish when VRAM is already valid.
+    assert(!should_scanout_prepare_pageon(true, true, 1u, true, 9u, 8u));
+    assert(!should_scanout_prepare_pageon(true, false, 2u, true, 9u, 8u));
+    // Valid VRAM with GPU dirty only pages on when liveSeed is strictly newer.
+    assert(!should_scanout_prepare_pageon(true, true, 0u, false, 0u, 8u));
+    assert(!should_scanout_prepare_pageon(true, true, 0u, true, 8u, 8u));
+    assert(!should_scanout_prepare_pageon(true, true, 0u, true, 7u, 8u));
+    assert(should_scanout_prepare_pageon(true, true, 0u, true, 9u, 8u));
+    assert(should_scanout_prepare_pageon(true, true, 0u, true, 1u, 0xFFFFFFFFu));
+    // Valid VRAM without GPU dirty skips pageon when liveSeed matches, lags, or is unavailable.
+    assert(!should_scanout_prepare_pageon(true, false, 0u, true, 8u, 8u));
+    assert(!should_scanout_prepare_pageon(true, false, 0u, true, 7u, 8u));
+    assert(should_scanout_prepare_pageon(true, false, 0u, true, 9u, 8u));
+    assert(!should_scanout_prepare_pageon(true, false, 0u, false, 0u, 0u));
 }
 
 int main() {
