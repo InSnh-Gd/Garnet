@@ -400,6 +400,14 @@ bool sec_dp_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
 	return writeSegAllowlisted(segIdx, off, val, "sec-dp");
 }
 
+uint32_t sec_dp_rd_seg1(void *cookie, uint32_t seg1Off) {
+	return sec_dp_rd_seg(cookie, 1u, seg1Off);
+}
+
+bool sec_dp_wr_seg1(void *cookie, uint32_t seg1Off, uint32_t val) {
+	return sec_dp_wr_seg(cookie, 1u, seg1Off, val);
+}
+
 uint32_t sec_dp_rd_seg2(void *cookie, uint32_t seg2Off) {
 	return sec_dp_rd_seg(cookie, 2u, seg2Off);
 }
@@ -557,6 +565,8 @@ void rollback_blanked_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	SecDpHwCookie ck { owner, {}, &lease, 0u, 0u };
 	rdna4det::Hw hw {};
 	hw.cookie = &ck;
+	hw.rdSeg1 = sec_dp_rd_seg1;
+	hw.wrSeg1 = sec_dp_wr_seg1;
 	hw.rdSeg2 = sec_dp_rd_seg2;
 	hw.wrSeg2 = sec_dp_wr_seg2;
 	hw.delayUs = sec_dp_delay_us;
@@ -580,6 +590,8 @@ void rollback_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	SecDpHwCookie ck { owner, {}, &lease, 0u, 0u };
 	rdna4det::Hw hw {};
 	hw.cookie = &ck;
+	hw.rdSeg1 = sec_dp_rd_seg1;
+	hw.wrSeg1 = sec_dp_wr_seg1;
 	hw.rdSeg2 = sec_dp_rd_seg2;
 	hw.wrSeg2 = sec_dp_wr_seg2;
 	hw.delayUs = sec_dp_delay_us;

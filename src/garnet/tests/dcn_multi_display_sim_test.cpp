@@ -1036,6 +1036,143 @@ void test_sim_joint_multihead_dml_and_blanked_det_rollback() {
 		       bm.detWrites == writesBefore,
 		       "zero_inactive_pipe_det is a clean zero-write no-op after blanked DET drain");
 	}
+
+	// F. Runtime secondary rollback with live OTG2 & DPPCLK-gated DET latching:
+	//    rollback_secondary_plane must zero DET2 (0xd -> 0) BEFORE gating HUBP2/DPPCLK2,
+	//    so subsequent CRB rebalance (e.g. rollback target=6 with deferredCurMask) enters
+	//    phase=grow (0 -> 6) and succeeds on the first try without status=4 shrink stall.
+	{
+		struct DppGatedRollbackMock {
+			std::unordered_map<uint64_t, uint32_t> regs;
+			bool sawClockedDetZero = false;
+			bool sawUnclockedDetWrite = false;
+			static uint64_t key(uint32_t seg, uint32_t off) {
+				return (static_cast<uint64_t>(seg) << 32) | off;
+			}
+			uint32_t rd(uint32_t seg, uint32_t off) const {
+				auto it = regs.find(key(seg, off));
+				return (it != regs.end()) ? it->second : 0u;
+			}
+			bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+				const uint32_t hb = 2u * rdna4secplane::kSeg2HubpStride;
+				const uint32_t mb = 2u * rdna4secplane::kSeg3MpccStride;
+				if (seg == 2u && off == rdna4secplane::kSeg2Hubp0Cntl + hb) {
+					uint32_t next = val;
+					if ((val & rdna4secplane::kHubpBlankEnMask) != 0u) {
+						next |= rdna4secplane::kHubpNoOutstandingReq | rdna4secplane::kHubpInBlankMask;
+					}
+					regs[key(seg, off)] = next;
+					return true;
+				}
+				if (seg == 2u && off == rdna4secplane::kSeg2Hubp0ClkCntl + hb) {
+					uint32_t next = val & ~rdna4secplane::kHubpClkStatusMask;
+					if ((val & rdna4secplane::kHubpClkEnableMask) != 0u) next |= rdna4secplane::kHubpClkStatusMask;
+					regs[key(seg, off)] = next;
+					return true;
+				}
+				if (seg == 3u && off == rdna4secplane::kSeg3Mpcc0Control + mb) {
+					regs[key(seg, off)] = val;
+					regs[key(3u, rdna4secplane::kSeg3Mpcc0Status + mb)] =
+					    ((val & 3u) == 0u) ? rdna4secplane::kMpccStatusIdleDisVal : 0u;
+					return true;
+				}
+				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + 0u) {
+					const uint32_t req = val & rdna4det::kDetSizeMask;
+					regs[key(seg, off)] = req | (req << rdna4det::kDetCurShift);
+					return true;
+				}
+				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + 2u) {
+					const uint32_t req = val & rdna4det::kDetSizeMask;
+					const bool dppOn = ((rd(1u, rdna4det::kSeg1DppClkCtrl) & (1u << (3u * 2u))) != 0u) &&
+					                   ((rd(1u, rdna4det::kSeg1DppClk0DtoParam + 2u) & 0xFFFFu) != 0u);
+					const bool hubpOn = (rd(2u, rdna4secplane::kSeg2Hubp0ClkCntl + hb) &
+					                     rdna4secplane::kHubpClkEnableMask) == rdna4secplane::kHubpClkEnableMask;
+					const bool otgOn = (rd(2u, rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride) &
+					                    rdna4det::kOtgActiveMask) != 0u;
+					if (dppOn && hubpOn && otgOn) {
+						if (req == 0u) sawClockedDetZero = true;
+						regs[key(seg, off)] = req | (req << rdna4det::kDetCurShift);
+					} else {
+						sawUnclockedDetWrite = true;
+						// Simulate real DCN 4.01 silicon: DET_CUR stalls when DPPCLK2/HUBP2_CLK are off.
+						regs[key(seg, off)] = (rd(seg, off) & rdna4det::kDetCurMask) | req;
+					}
+					return true;
+				}
+				regs[key(seg, off)] = val;
+				return true;
+			}
+			rdna4secplane::PlaneHw planeHw() {
+				return rdna4secplane::PlaneHw {
+					this,
+					[](void *c, uint32_t s, uint32_t o) -> uint32_t {
+						return static_cast<DppGatedRollbackMock *>(c)->rd(s, o);
+					},
+					[](void *c, uint32_t s, uint32_t o, uint32_t v) -> bool {
+						return static_cast<DppGatedRollbackMock *>(c)->wr(s, o, v);
+					},
+					[](void *, uint32_t) {},
+				};
+			}
+			rdna4det::Hw detHw() {
+				rdna4det::Hw h {};
+				h.cookie = this;
+				h.rdSeg1 = [](void *c, uint32_t o) -> uint32_t {
+					return static_cast<DppGatedRollbackMock *>(c)->rd(1u, o);
+				};
+				h.wrSeg1 = [](void *c, uint32_t o, uint32_t v) -> bool {
+					return static_cast<DppGatedRollbackMock *>(c)->wr(1u, o, v);
+				};
+				h.rdSeg2 = [](void *c, uint32_t o) -> uint32_t {
+					return static_cast<DppGatedRollbackMock *>(c)->rd(2u, o);
+				};
+				h.wrSeg2 = [](void *c, uint32_t o, uint32_t v) -> bool {
+					return static_cast<DppGatedRollbackMock *>(c)->wr(2u, o, v);
+				};
+				h.delayUs = [](void *, uint32_t) {};
+				return h;
+			}
+		} rm;
+		const uint32_t hb2 = 2u * rdna4secplane::kSeg2HubpStride;
+		rm.regs[DppGatedRollbackMock::key(1u, rdna4det::kSeg1DppClkCtrl)] = (1u << 0) | (1u << 6);
+		rm.regs[DppGatedRollbackMock::key(1u, rdna4det::kSeg1DppClk0DtoParam + 2u)] = rdna4det::kDppClkDtoUnit;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2CompbufCtrl)] = 0x00040101u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Otg0Control + 0u * rdna4det::kSeg2OtgStride)] =
+		    rdna4det::kOtgActiveMask;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride)] =
+		    0x00010201u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Det0Ctrl + 0u)] = 0x00000707u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Det0Ctrl + 2u)] = 0x00000d0du;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4secplane::kSeg2Hubp0Cntl + hb2)] = 0x00000020u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4secplane::kSeg2Hubp0ClkCntl + hb2)] =
+		    rdna4secplane::kHubpClkEnableMask | rdna4secplane::kHubpClkStatusMask;
+
+		const auto rb = rdna4secplane::rollback_secondary_plane(rm.planeHw(), 2u, 2u, 3840u, 2160u);
+		expect(rb.drainedOk && rb.detZeroed && rb.mpccIdle && rb.hubpClkOff &&
+		       rm.sawClockedDetZero && !rm.sawUnclockedDetWrite &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 2u) == 0u &&
+		       (rm.rd(1u, rdna4det::kSeg1DppClkCtrl) & (1u << 6)) == 0u &&
+		       rm.rd(1u, rdna4det::kSeg1DppClk0DtoParam + 2u) == 0u,
+		       "rollback_secondary_plane zeroes DET2 while DPPCLK2+HUBP2_CLK are active before gating clocks");
+
+		// Subsequent standalone zero_blanked_pipe_det is a clean no-op.
+		expect(rdna4det::zero_blanked_pipe_det(rm.detHw(), 2u) == rdna4det::kOk,
+		       "zero_blanked_pipe_det is kOk no-op after rollback_secondary_plane drained DET2");
+
+		// Post-rollback CRB rebalance to target=6 (with primary growing 7->14) enters phase=grow
+		// on pipe 2 (0->6) and succeeds on the first try with deferredCurMask = 1<<2.
+		rdna4det::CrbPlan rbPlan {};
+		rbPlan.status = rdna4det::kOk;
+		rbPlan.compbufSegs = 1u;
+		rbPlan.detSegs[0] = 14u;
+		rbPlan.detSegs[2] = 6u;
+		rdna4det::DetDiag diag {};
+		expect(rdna4det::program_multi_pipe_det(rm.detHw(), rbPlan, rdna4det::kDetPollBudgetUs, &diag, 1u << 2u) ==
+		       rdna4det::kOk &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 0u) == 0x00000e0eu &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 2u) == 0x00000006u,
+		       "post-rollback program_multi_pipe_det grows DET2 0->6 with deferredCurMask on first try");
+	}
 }
 
 } // namespace

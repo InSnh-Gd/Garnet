@@ -6,6 +6,11 @@
 
 namespace rdna4det {
 
+// DMU Segment 1 (BASE_IDX 1, default 0x00c0) relative dword offsets for DPPCLK root control.
+constexpr uint32_t kSeg1DppClk0DtoParam = 0x0099u; // DPPCLK0..3_DTO_PARAM (stride 1)
+constexpr uint32_t kSeg1DppClkCtrl      = 0x00a8u; // DPPCLK_CTRL (bit 3*pipe = DPPCLK<pipe>_EN)
+constexpr uint32_t kDppClkDtoUnit       = 0x00ff00ffu;
+
 // DMU Segment 2 (BASE_IDX 2, default 0x34c0) relative dword offsets.
 // All DCHUBBUB/HUBP/HUBPREQ offsets (abs 0x397a..0x39e5, 0x3ae1..0x3ae4) fall inside dcn41_allow_ranges.h [0x392f..0x3de1].
 constexpr uint32_t kSeg2CompbufCtrl     = 0x04bau; // DCHUBBUB_COMPBUF_CTRL (abs 0x397a)
@@ -256,6 +261,9 @@ inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = 
 
 // Zero a blanked & drained pipe's DET segments while its OTG is still ticking so DCHUBBUB
 // latches DET<pipe>_SIZE_CURRENT -> 0 on VUPDATE before the secondary OTG is shut down.
+// On DCN 4.01, DPPCLK<pipe> is the root clock feeding HUBP<pipe>; when rdSeg1/wrSeg1 are
+// supplied, temporarily restore DPPCLK<pipe>_DTO_PARAM + DPPCLK_CTRL bit 3*pipe ahead of
+// HUBP_CLK_CNTL and restore both symmetrically on exit.
 // Fails closed if HUBP is not both blanked and drained (NO_OUTSTANDING_REQ == 1).
 inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
                                     uint32_t pollUs = kDetPollBudgetUs * 2u) {
@@ -274,12 +282,48 @@ inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
 		return kSkippedMultiPipe;
 	}
 
+	bool tempDppClocked = false;
+	uint32_t dppCtrlBefore = 0u;
+	uint32_t dppDtoBefore = 0u;
+	if (hw.rdSeg1 && hw.wrSeg1) {
+		dppCtrlBefore = hw.rdSeg1(hw.cookie, kSeg1DppClkCtrl);
+		dppDtoBefore = hw.rdSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe);
+		if (dppCtrlBefore == 0xffffffffu || dppDtoBefore == 0xffffffffu) return kIoError;
+		const uint32_t dppEnBit = 1u << (3u * pipe);
+		const bool needDto = (dppDtoBefore & 0xFFFFu) == 0u;
+		const bool needEn = (dppCtrlBefore & dppEnBit) == 0u;
+		if (needDto || needEn) {
+			if (needDto && !hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, kDppClkDtoUnit)) {
+				return kIoError;
+			}
+			if (needEn && !hw.wrSeg1(hw.cookie, kSeg1DppClkCtrl, dppCtrlBefore | dppEnBit)) {
+				if (needDto) (void)hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, dppDtoBefore);
+				return kIoError;
+			}
+			tempDppClocked = true;
+			if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+		}
+	}
+
+	auto restoreDppClk = [&]() {
+		if (tempDppClocked) {
+			(void)hw.wrSeg1(hw.cookie, kSeg1DppClkCtrl, dppCtrlBefore);
+			(void)hw.wrSeg1(hw.cookie, kSeg1DppClk0DtoParam + pipe, dppDtoBefore);
+		}
+	};
+
 	const uint32_t clkReg = kSeg2Hubp0ClkCntl + hb;
 	const uint32_t clkBefore = hw.rdSeg2(hw.cookie, clkReg);
-	if (clkBefore == 0xffffffffu) return kIoError;
+	if (clkBefore == 0xffffffffu) {
+		restoreDppClk();
+		return kIoError;
+	}
 	const bool tempClocked = (clkBefore & kHubpClkEnableMask) != kHubpClkEnableMask;
 	if (tempClocked) {
-		if (!hw.wrSeg2(hw.cookie, clkReg, clkBefore | kHubpClkEnableMask)) return kIoError;
+		if (!hw.wrSeg2(hw.cookie, clkReg, clkBefore | kHubpClkEnableMask)) {
+			restoreDppClk();
+			return kIoError;
+		}
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 
@@ -298,6 +342,7 @@ inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
 	if (tempClocked) {
 		(void)hw.wrSeg2(hw.cookie, clkReg, clkBefore);
 	}
+	restoreDppClk();
 	return status;
 }
 

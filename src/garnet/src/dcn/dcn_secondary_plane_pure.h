@@ -346,6 +346,7 @@ struct BringupResult {
 
 struct RollbackResult {
 	bool drainedOk { false };
+	bool detZeroed { false };
 	bool mpccIdle { false };
 	bool hubpClkOff { false };
 };
@@ -395,6 +396,41 @@ inline RollbackResult rollback_secondary_plane(const PlaneHw &hw, uint32_t pipe,
 	if (res.drainedOk) {
 		(void)safe_wr(hw, 2u, kSeg2HubpReq0PriAddrHi + hb, 0u);
 		(void)safe_wr(hw, 2u, kSeg2HubpReq0PriAddrLo + hb, 0u);
+
+		// 3b. Zero DET<pipe> while DPPCLK<pipe> and HUBP<pipe>_CLK_CNTL are still active
+		//     (before Step 5/6 gates clocks) so DCHUBBUB latches DET<pipe>_SIZE_CURRENT -> 0
+		//     on VUPDATE while OTG<otg> is still ticking.
+		const uint32_t detReg = rdna4det::kSeg2Det0Ctrl + pipe;
+		const uint32_t detRaw = safe_rd(hw, 2u, detReg);
+		if (detRaw != 0xFFFFFFFFu) {
+			const uint32_t detReq = detRaw & rdna4det::kDetSizeMask;
+			const uint32_t detCur = (detRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+			if (detReq == 0u && detCur == 0u) {
+				res.detZeroed = true;
+			} else {
+				const uint32_t dppEnBit = 1u << (3u * pipe);
+				const uint32_t dppDto = safe_rd(hw, 1u, kSeg1DppClk0DtoParam + pipe);
+				const uint32_t dppCtrl = safe_rd(hw, 1u, kSeg1DppClkCtrl);
+				if (dppDto != 0xFFFFFFFFu && (dppDto & 0xFFFFu) == 0u) {
+					(void)safe_wr(hw, 1u, kSeg1DppClk0DtoParam + pipe, kDppClkDtoUnit);
+				}
+				if (dppCtrl != 0xFFFFFFFFu && (dppCtrl & dppEnBit) == 0u) {
+					(void)safe_wr(hw, 1u, kSeg1DppClkCtrl, dppCtrl | dppEnBit);
+				}
+				const uint32_t hclkPre = safe_rd(hw, 2u, kSeg2Hubp0ClkCntl + hb);
+				if (hclkPre != 0xFFFFFFFFu && (hclkPre & kHubpClkEnableMask) != kHubpClkEnableMask) {
+					(void)safe_wr(hw, 2u, kSeg2Hubp0ClkCntl + hb, hclkPre | kHubpClkEnableMask);
+					if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+				}
+				if (safe_wr(hw, 2u, detReg, detRaw & ~rdna4det::kDetSizeMask)) {
+					res.detZeroed = poll_vupdate_adaptive(hw, [&]() {
+						const uint32_t cur = safe_rd(hw, 2u, detReg);
+						return cur != 0xFFFFFFFFu &&
+						       ((cur & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u;
+					});
+				}
+			}
+		}
 	}
 
 	// 4. Detach MPC_OUT_MUX and MPCC, then wait for MPCC_STATUS idle+disabled (&7 == 5).

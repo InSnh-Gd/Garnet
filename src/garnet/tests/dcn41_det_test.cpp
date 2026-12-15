@@ -877,6 +877,84 @@ int main() {
 		       "unreadable DOMAIN_PG_STATUS or OTG_CONTROL fails closed without touching HUBP_CNTL");
 	}
 
+	// 13. DCN 4.01 DPPCLK root-clock gating regression for zero_blanked_pipe_det:
+	//     When DPPCLK2 is gated off, DET2_SIZE_CURRENT stalls at 0xd even with HUBP2_CLK_CNTL
+	//     re-enabled; wiring rdSeg1/wrSeg1 temporarily restores DPPCLK2_DTO + DPPCLK_CTRL bit 6,
+	//     drains DET2 to 0, and symmetrically restores both DPPCLK and HUBP_CLK.
+	{
+		struct DppClkDetMock {
+			std::unordered_map<uint32_t, uint32_t> seg1;
+			std::unordered_map<uint32_t, uint32_t> seg2;
+			bool sawDppAndHubpOn = false;
+			uint32_t rd1(uint32_t off) const {
+				auto it = seg1.find(off);
+				return (it != seg1.end()) ? it->second : 0u;
+			}
+			bool wr1(uint32_t off, uint32_t val) {
+				seg1[off] = val;
+				return true;
+			}
+			uint32_t rd2(uint32_t off) const {
+				auto it = seg2.find(off);
+				return (it != seg2.end()) ? it->second : 0u;
+			}
+			bool wr2(uint32_t off, uint32_t val) {
+				if (off == kSeg2Det0Ctrl + 2u) {
+					const uint32_t req = val & kDetSizeMask;
+					const bool dppOn = ((rd1(kSeg1DppClkCtrl) & (1u << (3u * 2u))) != 0u) &&
+					                   ((rd1(kSeg1DppClk0DtoParam + 2u) & 0xFFFFu) != 0u);
+					const bool hubpOn = (rd2(kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride) & kHubpClkEnableMask) == kHubpClkEnableMask;
+					const bool otgOn = (rd2(kSeg2Otg0Control + 2u * kSeg2OtgStride) & kOtgActiveMask) != 0u;
+					if (dppOn && hubpOn && otgOn) {
+						sawDppAndHubpOn = true;
+						seg2[off] = req | (req << kDetCurShift);
+					} else {
+						seg2[off] = (seg2[off] & kDetCurMask) | req;
+					}
+					return true;
+				}
+				seg2[off] = val;
+				return true;
+			}
+			Hw hw(bool withSeg1) {
+				Hw h {};
+				h.cookie = this;
+				h.rdSeg2 = [](void *c, uint32_t o) -> uint32_t { return static_cast<DppClkDetMock *>(c)->rd2(o); };
+				h.wrSeg2 = [](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DppClkDetMock *>(c)->wr2(o, v); };
+				h.delayUs = [](void *, uint32_t) {};
+				if (withSeg1) {
+					h.rdSeg1 = [](void *c, uint32_t o) -> uint32_t { return static_cast<DppClkDetMock *>(c)->rd1(o); };
+					h.wrSeg1 = [](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DppClkDetMock *>(c)->wr1(o, v); };
+				}
+				return h;
+			}
+		} dm;
+		dm.seg1[kSeg1DppClkCtrl] = 0x00000001u; // pipe 0 on, pipe 2 off
+		dm.seg1[kSeg1DppClk0DtoParam + 2u] = 0u;
+		dm.seg2[kSeg2CompbufCtrl] = 0x00040101u;
+		dm.seg2[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+		dm.seg2[kSeg2Otg0Control + 2u * kSeg2OtgStride] = kOtgActiveMask;
+		dm.seg2[kSeg2Det0Ctrl + 0u] = 0x00000707u;
+		dm.seg2[kSeg2Det0Ctrl + 2u] = 0x00000d0du;
+		dm.seg2[kSeg2Hubp0Cntl + 2u * kSeg2HubpStride] = kHubpBlankEnBit | kHubpNoOutstandingBit | 0x20u;
+		dm.seg2[kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride] = 0u;
+
+		// Without seg1 DPPCLK restore, DET2 stalls at 0xd00 -> kPollTimeout (matches live status=4).
+		expect(zero_blanked_pipe_det(dm.hw(/*withSeg1=*/false), 2u, 2000u) == kPollTimeout &&
+		       dm.seg2[kSeg2Det0Ctrl + 2u] == 0x00000d00u,
+		       "without DPPCLK2 enabled, DET2_SIZE_CURRENT stalls at 0xd and returns kPollTimeout");
+
+		// With seg1 wired, zero_blanked_pipe_det restores DPPCLK2+HUBP2_CLK, drains DET2 to 0,
+		// and symmetrically restores DPPCLK_CTRL, DPPCLK2_DTO_PARAM, and HUBP2_CLK_CNTL.
+		expect(zero_blanked_pipe_det(dm.hw(/*withSeg1=*/true), 2u, 2000u) == kOk &&
+		       dm.sawDppAndHubpOn &&
+		       dm.seg2[kSeg2Det0Ctrl + 2u] == 0u &&
+		       dm.seg2[kSeg2Hubp0ClkCntl + 2u * kSeg2HubpStride] == 0u &&
+		       dm.seg1[kSeg1DppClkCtrl] == 0x00000001u &&
+		       dm.seg1[kSeg1DppClk0DtoParam + 2u] == 0u,
+		       "zero_blanked_pipe_det restores DPPCLK2+HUBP2_CLK to drain DET2->0 and restores clocks");
+	}
+
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }
