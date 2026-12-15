@@ -48,6 +48,7 @@ extern "C" {
 #define DCN41_DTBCLK_P_SRC_SHIFT(otg)               ((otg) * 3u)
 #define DCN41_DTBCLK_P_SRC_MASK(otg)                (0x3u << ((otg) * 3u))
 #define DCN41_DTBCLK_P_EN_MASK(otg)                 (0x4u << ((otg) * 3u))
+#define DCN41_DTBCLK_P_SRC_DPREFCLK                 0u
 #define DCN41_DTBCLK_P_SRC_DTBCLK0                  2u
 
 /* ---- DCN 4.01 DMU Segment 2 offsets (BASE_IDX 2) ---- */
@@ -126,7 +127,8 @@ extern "C" {
 #define DCN41_SEG3_HPO_TOP_HW_CONTROL               0x0e44u
 
 /* ---- HPO HDMI bitfield masks ---- */
-#define DCN41_HPO_TOP_CLK_HDMI_UNMASK               0x00003303u
+/* DISPCLK[1:0] | SOCCLK[5:4] | HDMISTREAMCLK[9:8] | HDMICHARCLK[13:12] root+gate disables. */
+#define DCN41_HPO_TOP_CLK_HDMI_UNMASK               0x00003333u
 #define DCN41_HPO_TOP_HW_IO_EN_MASK                 0x00000001u
 
 #define DCN41_HDMI_SE_CLK_EN_MASK                   0x00000001u
@@ -290,6 +292,15 @@ enum dcn41_frl_status dcn41_hdmi_frl_calc_tb_params(const struct dcn41_frl_tb_in
 size_t dcn41_hdmi_frl_register_table(const struct dcn41_hpo_hdmi_reg_ref **out_table);
 
 /* ---- HPO HDMI Clock, Link, Stream, and VPG4 Register Programming ---- */
+int dcn41_hpo_hdmi_enable_stream_clocks(const struct dcn41_hdmi_frl_io *io,
+                                        uint32_t otg);
+
+int dcn41_hpo_hdmi_enable_char_clocks(const struct dcn41_hdmi_frl_io *io,
+                                      uint32_t phy);
+
+int dcn41_hpo_hdmi_disable_char_clocks(const struct dcn41_hdmi_frl_io *io,
+                                       uint32_t phy);
+
 int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
                                  uint32_t otg, uint32_t phy);
 

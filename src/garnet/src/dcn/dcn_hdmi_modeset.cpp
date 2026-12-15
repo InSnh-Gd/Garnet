@@ -470,6 +470,7 @@ bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ff
 
     if (action == 0u) {
         (void)dcn41_hpo_hdmi_link_disable(&frlIo);
+        (void)dcn41_hpo_hdmi_disable_char_clocks(&frlIo, audit->link);
         rdna4dpms::DmubCmd xmitOff {};
         if (!rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
                 &xmitOff, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
@@ -497,13 +498,41 @@ bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ff
                 !hdmi_send_dmub(opaque, ffeCmd.dw)) {
                 RDNA4LOG("hdmi-frl: PHY%u DMUB FFE drive set failed (rate=%u ffe=%u)",
                          audit->link, static_cast<unsigned>(rateCode), static_cast<unsigned>(ffeLevel));
+                rdna4dpms::DmubCmd xmitOff {};
+                if (rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                        &xmitOff, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                        /*action=*/0u, 0u, 0u)) {
+                    (void)hdmi_send_dmub(opaque, xmitOff.dw);
+                }
                 return false;
             }
+        }
+        // Mux HDMICHARCLK0 / PHY{phy}SYMCLK to PHYD18CLK ONLY after DMUB enabled the FRL PHY.
+        const int clkRc = dcn41_hpo_hdmi_enable_char_clocks(&frlIo, audit->link);
+        if (clkRc != DCN41_FRL_OK) {
+            RDNA4LOG("hdmi-frl: PHY%u char clock mux failed (rate=%u rc=%d)",
+                     audit->link, static_cast<unsigned>(rateCode), clkRc);
+            (void)dcn41_hpo_hdmi_disable_char_clocks(&frlIo, audit->link);
+            rdna4dpms::DmubCmd xmitOff {};
+            if (rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                    &xmitOff, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                    /*action=*/0u, 0u, 0u)) {
+                (void)hdmi_send_dmub(opaque, xmitOff.dw);
+            }
+            return false;
         }
         const int rc = dcn41_hpo_hdmi_link_enable(&frlIo, rateCode, /*training_mode=*/true);
         if (rc != DCN41_FRL_OK) {
             RDNA4LOG("hdmi-frl: PHY%u HPO link enable failed (rate=%u rc=%d)",
                      audit->link, static_cast<unsigned>(rateCode), rc);
+            (void)dcn41_hpo_hdmi_link_disable(&frlIo);
+            (void)dcn41_hpo_hdmi_disable_char_clocks(&frlIo, audit->link);
+            rdna4dpms::DmubCmd xmitOff {};
+            if (rdna4hdmifrl::build_dmub_hdmi_frl_phy_cmd(
+                    &xmitOff, static_cast<uint8_t>(audit->link), static_cast<uint8_t>(audit->hpd),
+                    /*action=*/0u, 0u, 0u)) {
+                (void)hdmi_send_dmub(opaque, xmitOff.dw);
+            }
             return false;
         }
         return true;
