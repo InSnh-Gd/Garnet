@@ -918,8 +918,10 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			fams2Disarm = true;
 		} else if (nHubps == 1u && effSw == 0u && !effDcc) {
 			fams2Disarm = !disp_fams2_passthrough_flip(otg, targetMc);
-			recoverVupdateAckUnderTxn(otg, false);
 		}
+	}
+	if (ok) {
+		recoverVupdateAckUnderTxn(otg, false);
 	}
 	releaseFastLease();
 	if (!isRestore && ok && effDcc && dccWillChange && dispIdx < 4u) {

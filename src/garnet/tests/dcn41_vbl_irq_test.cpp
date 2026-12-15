@@ -90,6 +90,53 @@ int main() {
 	expect(!should_dispatch_vbl_edge(12000000ULL, 10000000ULL, 4167u), "240Hz 2.0ms collision suppressed");
 	expect(should_dispatch_vbl_edge(14167000ULL, 10000000ULL, 4167u), "240Hz nominal frame allowed");
 
+	// Per-OTG VUPDATE_NO_LOCK ACK-recovery bitmask isolation (e.g. 60 Hz OTG0 + 160 Hz OTG2).
+	const uint32_t armedDual = otg_bit(0u) | otg_bit(2u);
+	uint32_t recMask = 0u;
+	// Skipped ACK on OTG2 marks ONLY OTG2.
+	recMask |= ack_recovery_bits_for_refusal(true, 2u, armedDual);
+	expect(recMask == otg_bit(2u), "OTG2 lease refusal marks only OTG2 recovery bit");
+	expect(ack_recovery_pending(recMask, 2u) && !ack_recovery_pending(recMask, 0u),
+	       "OTG2 pending without polluting OTG0");
+	// Subsequent healthy ACK on OTG0 MUST NOT clear OTG2's pending recovery bit.
+	recMask = ack_recovery_clear_bit(recMask, 0u);
+	expect(ack_recovery_pending(recMask, 2u),
+	       "OTG0 ACK preserves OTG2 pending ACK recovery bit");
+	// Concurrent refusal on OTG0 marks both bits independently.
+	recMask |= ack_recovery_bits_for_refusal(true, 0u, armedDual);
+	expect(recMask == (otg_bit(0u) | otg_bit(2u)), "both OTG0 and OTG2 recovery bits tracked concurrently");
+	recMask = ack_recovery_clear_bit(recMask, 0u);
+	expect(recMask == otg_bit(2u), "clearing OTG0 leaves OTG2 pending");
+	recMask = ack_recovery_clear_bit(recMask, 2u);
+	expect(recMask == 0u, "clearing OTG2 empties recovery mask");
+	// Unknown/non-VUPDATE refusal flags all armed OTGs; out-of-range OTG fails closed.
+	expect(ack_recovery_bits_for_refusal(false, 0u, armedDual) == armedDual,
+	       "unknown DCE refusal flags all armed OTGs");
+	expect(ack_recovery_bits_for_refusal(true, kMaxOtgPipes, armedDual) == armedDual,
+	       "out-of-range VUPDATE OTG conservatively flags armed OTGs");
+	expect(otg_bit(kMaxOtgPipes) == 0u && !ack_recovery_pending(kAllOtgMask, kMaxOtgPipes),
+	       "out-of-range OTG bit fails closed");
+	// Armed/orphan split separates active OTGs to ACK from disarmed stale bits.
+	uint32_t workMask = 0u, orphanMask = 0u;
+	ack_recovery_split_armed(otg_bit(0u) | otg_bit(2u) | otg_bit(3u), armedDual, &workMask, &orphanMask);
+	expect(workMask == armedDual && orphanMask == otg_bit(3u),
+	       "split_armed isolates armed work OTGs from disarmed orphan bits");
+
+	// Secondary modeset VBL disarm/re-arm planning (60 Hz -> 160 Hz, rollback, offline race).
+	uint32_t outOtg = 99u, outPeriodUs = 0u;
+	expect(rearm_otg_after_modeset(true, true, 2u, 6250u, true, 2u, 16667u, &outOtg, &outPeriodUs) &&
+	           outOtg == 2u && outPeriodUs == 6250u,
+	       "successful 60Hz->160Hz modeset re-arms OTG2 at 6250us");
+	expect(rearm_otg_after_modeset(false, false, kMaxOtgPipes, 0u, true, 2u, 16667u, &outOtg, &outPeriodUs) &&
+	           outOtg == 2u && outPeriodUs == 16667u,
+	       "failed/rolled-back modeset while online re-arms prior OTG2 at 16667us");
+	expect(!rearm_otg_after_modeset(false, false, kMaxOtgPipes, 0u, false, 2u, 16667u, &outOtg, &outPeriodUs),
+	       "failed modeset after offline/unplug keeps HW VBL disarmed");
+	expect(!rearm_otg_after_modeset(true, false, 2u, 6250u, true, 2u, 16667u, &outOtg, &outPeriodUs),
+	       "modeset teardown race (didUpdate=false) keeps HW VBL disarmed");
+	expect(!rearm_otg_after_modeset(true, true, kMaxOtgPipes, 6250u, true, 2u, 16667u, &outOtg, &outPeriodUs),
+	       "invalid updated OTG refuses re-arm");
+
 	std::printf("dcn41_vbl_irq_test: %d checks, %d failed\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }

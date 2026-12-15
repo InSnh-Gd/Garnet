@@ -80,4 +80,60 @@ inline bool should_dispatch_vbl_edge(uint64_t nowNs, uint64_t lastDispatchedNs,
 	return (nowNs - lastDispatchedNs) >= minGapNs;
 }
 
+constexpr uint32_t kMaxOtgPipes = 4u;
+constexpr uint32_t kAllOtgMask  = (1u << kMaxOtgPipes) - 1u;
+
+constexpr uint32_t otg_bit(uint32_t otg) {
+	return (otg < kMaxOtgPipes) ? (1u << otg) : 0u;
+}
+
+// Per-OTG VUPDATE_NO_LOCK ACK-recovery bitmask helpers: an ACK on one OTG (e.g.
+// 60 Hz primary OTG0) must never clear a pending recovery bit on a sibling OTG
+// (e.g. 160 Hz secondary OTG2) whose level-triggered IRQ collided with a lease.
+constexpr uint32_t ack_recovery_bits_for_refusal(bool isVupdate, uint32_t otg,
+                                                 uint32_t armedOtgMask) {
+	if (isVupdate && otg < kMaxOtgPipes) {
+		return otg_bit(otg);
+	}
+	return armedOtgMask & kAllOtgMask;
+}
+
+constexpr uint32_t ack_recovery_clear_bit(uint32_t curMask, uint32_t otg) {
+	return (otg < kMaxOtgPipes) ? (curMask & ~otg_bit(otg)) : (curMask & kAllOtgMask);
+}
+
+constexpr bool ack_recovery_pending(uint32_t curMask, uint32_t otg) {
+	return (otg < kMaxOtgPipes) && ((curMask & otg_bit(otg)) != 0u);
+}
+
+inline void ack_recovery_split_armed(uint32_t pendMask, uint32_t armedOtgMask,
+                                     uint32_t *workMaskOut, uint32_t *orphanMaskOut) {
+	const uint32_t validPend = pendMask & kAllOtgMask;
+	const uint32_t validArmed = armedOtgMask & kAllOtgMask;
+	if (workMaskOut) *workMaskOut = validPend & validArmed;
+	if (orphanMaskOut) *orphanMaskOut = validPend & ~validArmed;
+}
+
+// Determines which (otg, periodUs) to re-arm after a secondary modeset whose
+// hardware VBL IRQ was disarmed + drained beforehand. Returns false when the
+// display went offline/stopping during modeset so HW VBL stays disarmed.
+inline bool rearm_otg_after_modeset(bool modesetOk, bool didUpdate,
+                                    uint32_t updatedOtg, uint32_t updatedPeriodUs,
+                                    bool onlineNow, uint32_t priorOtg,
+                                    uint32_t priorPeriodUs,
+                                    uint32_t *outOtg, uint32_t *outPeriodUs) {
+	if (outOtg) *outOtg = kMaxOtgPipes;
+	if (outPeriodUs) *outPeriodUs = 16667u;
+	if (modesetOk) {
+		if (!didUpdate || updatedOtg >= kMaxOtgPipes) return false;
+		if (outOtg) *outOtg = updatedOtg;
+		if (outPeriodUs) *outPeriodUs = updatedPeriodUs ? updatedPeriodUs : 16667u;
+		return true;
+	}
+	if (!onlineNow || priorOtg >= kMaxOtgPipes) return false;
+	if (outOtg) *outOtg = priorOtg;
+	if (outPeriodUs) *outPeriodUs = priorPeriodUs ? priorPeriodUs : 16667u;
+	return true;
+}
+
 }  // namespace rdna4vbl

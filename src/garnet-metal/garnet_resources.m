@@ -14,56 +14,44 @@
 #include <mach/mach_vm.h>
 #include <string.h>
 
-static BOOL gm_host_ptr_is_readonly(const void *ptr, size_t len) {
-    if (!ptr || !len) return NO;
-    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)ptr;
-    const mach_vm_address_t end = addr + (mach_vm_address_t)len;
-    if (end < addr) return NO;
-    const mach_port_t selfTask = mach_task_self();
-    while (addr < end) {
-        mach_vm_address_t cur = addr;
-        mach_vm_size_t sz = 0u;
-        natural_t depth = 0u;
-        vm_region_submap_short_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-        kern_return_t kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
-                                                  (vm_region_recurse_info_t)&info, &cnt);
-        while (kr == KERN_SUCCESS && cur <= addr && sz > 0u && info.is_submap && depth < 16u) {
-            depth++;
-            cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-            kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
-                                        (vm_region_recurse_info_t)&info, &cnt);
-        }
-        if (kr != KERN_SUCCESS || cur > addr || sz == 0u) return NO;
-        if ((info.protection & VM_PROT_WRITE) == 0) return YES;
-        const mach_vm_address_t next = cur + sz;
-        if (next <= addr) break;
-        addr = next;
-    }
-    return NO;
-}
-
-static bool gm_mach_vm_region_query(void *ctx, uint64_t query_addr,
-                                    gm_vm_region_span_t *out_span) {
+static bool gm_mach_vm_recurse_step(void *ctx, uint64_t *in_out_addr,
+                                    uint32_t *in_out_depth,
+                                    gm_vm_recurse_entry_t *out_entry) {
     const mach_port_t selfTask = *(const mach_port_t *)ctx;
-    mach_vm_address_t cur = (mach_vm_address_t)query_addr;
+    mach_vm_address_t cur = (mach_vm_address_t)*in_out_addr;
     mach_vm_size_t sz = 0u;
-    natural_t depth = 0u;
+    natural_t depth = (natural_t)*in_out_depth;
     vm_region_submap_short_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
     kern_return_t kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
                                               (vm_region_recurse_info_t)&info, &cnt);
-    while (kr == KERN_SUCCESS && cur <= (mach_vm_address_t)query_addr &&
-           sz > 0u && info.is_submap && depth < 16u) {
-        depth++;
-        cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-        kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
-                                    (vm_region_recurse_info_t)&info, &cnt);
-    }
+    *in_out_addr = (uint64_t)cur;
+    *in_out_depth = (uint32_t)depth;
     if (kr != KERN_SUCCESS || sz == 0u) return false;
-    out_span->addr = (uint64_t)cur;
-    out_span->size = (uint64_t)sz;
-    out_span->readable = ((info.protection & VM_PROT_READ) != 0);
+    out_entry->addr = (uint64_t)cur;
+    out_entry->size = (uint64_t)sz;
+    out_entry->readable = ((info.protection & VM_PROT_READ) != 0);
+    out_entry->writable = ((info.protection & VM_PROT_WRITE) != 0);
+    out_entry->is_submap = (info.is_submap != 0);
+    return true;
+}
+
+static BOOL gm_host_ptr_is_readonly(const void *ptr, size_t len) {
+    if (!ptr || !len) return NO;
+    mach_port_t selfTask = mach_task_self();
+    return gm_vm_range_is_readonly((uint64_t)(uintptr_t)ptr, len, 16u,
+                                   gm_mach_vm_recurse_step, &selfTask) ? YES : NO;
+}
+
+static bool gm_mach_vm_region_query(void *ctx, uint64_t query_addr,
+                                    gm_vm_region_span_t *out_span) {
+    gm_vm_recurse_entry_t leaf;
+    if (!gm_vm_resolve_leaf_region(query_addr, 16u, gm_mach_vm_recurse_step, ctx, &leaf)) {
+        return false;
+    }
+    out_span->addr = leaf.addr;
+    out_span->size = leaf.size;
+    out_span->readable = leaf.readable;
     return true;
 }
 
