@@ -835,7 +835,8 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
                                                 uint8_t gatedLinkBpcCap,
                                                 uint32_t dscMaxSliceWidthPx,
                                                 bool dscBlockPredEnable,
-                                                bool vrrSupported = false) {
+                                                bool vrrSupported = false,
+                                                uint8_t dscMaxSlicesPerLine = 4u) {
 	TimingRangeV2Spec s {};
 	const uint64_t minPclk = 25000000ULL;
 	const uint64_t maxPclk = (caps.maxPixelClockHz >= minPclk) ? caps.maxPixelClockHz : minPclk;
@@ -918,12 +919,15 @@ inline TimingRangeV2Spec buildTimingRangeV2Spec(const TimingRangeCaps &caps,
 
 	if (dscSupported) {
 		const uint8_t effBpc = (sinkMaxBpc < gatedLinkBpcCap) ? sinkMaxBpc : gatedLinkBpcCap;
+		const uint8_t maxSl = (dscMaxSlicesPerLine >= 1u && dscMaxSlicesPerLine <= 8u)
+		                          ? dscMaxSlicesPerLine
+		                          : 4u;
 		s.dscMinSliceHeight   = 8u;
 		s.dscMaxSliceHeight   = 120u;
 		s.dscMinSliceWidth    = 320u;
 		s.dscMaxSliceWidth    = (dscMaxSliceWidthPx >= 320u) ? dscMaxSliceWidthPx : 2560u;
 		s.dscMinSlicePerLine  = 1u;
-		s.dscMaxSlicePerLine  = 4u;
+		s.dscMaxSlicePerLine  = maxSl;
 		s.dscMinBPC           = 8u;
 		s.dscMaxBPC           = (effBpc >= 8u) ? effBpc : 8u;
 		s.dscMinBPP           = 8u;

@@ -464,8 +464,8 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 		uint32_t det0 = sr.detSegments[0];
 		uint32_t det1 = (sr.dppCount > 1u) ? sr.detSegments[1] : 0u;
 		bool useOdm = (sr.odmCount == 2u);
-		// Preserve live primary 2:1 ODM combine pipe ownership if already active.
-		if (sp.isPrimary && sp.forceOdm2to1 && !useOdm) {
+		// Preserve live 2:1 ODM combine pipe ownership or explicit Dual-DSC ODM requirement.
+		if (sp.forceOdm2to1 && !useOdm) {
 			if (det0 < 2u) return failAt(FailStage::CrbSumExceeded, i, det0);
 			useOdm = true;
 			det1 = det0 / 2u;

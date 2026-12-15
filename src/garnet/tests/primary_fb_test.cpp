@@ -2383,6 +2383,15 @@ int main() {
 		       "identical geometry/clock non-ODM skips resize path");
 		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),
 		       "unknown prior pixel clock does not spuriously trigger resize");
+
+		// Dual-DSC timing range advertises up to 8 slices/line when explicitly requested, keeping 4 default.
+		{
+			const TimingRangeCaps dscCaps = buildTimingRangeCaps(10u, 10u, cta, 2400000000ull, 41386666000ull, true);
+			const TimingRangeV2Spec spec4 = buildTimingRangeV2Spec(dscCaps, lim, true, 10u, 10u, 2720u, true, false);
+			const TimingRangeV2Spec spec8 = buildTimingRangeV2Spec(dscCaps, lim, true, 10u, 10u, 2720u, true, false, 8u);
+			expect(spec4.dscMaxSlicePerLine == 4u && spec8.dscMaxSlicePerLine == 8u,
+			       "buildTimingRangeV2Spec defaults dscMaxSlicePerLine to 4 and supports 8 for 2:1 ODM Dual-DSC");
+		}
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

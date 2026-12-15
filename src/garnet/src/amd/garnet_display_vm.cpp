@@ -425,10 +425,14 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     const bool revertOk = rdna4dcn::dispProgramVmidFlip(hw.otg, hw.hubps, hw.nHubps, hw.currentMc, 0u);
     const bool reverted = revertOk && wait_all_hubps_latched(hw.hubps, hw.nHubps, hw.currentMc);
 
-    (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
-    write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
-    (void)gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u);
-    (void)rdna4dcn::dispRestoreHubpVmRegs(hw.hubps, hw.nHubps, savedVmRegs);
+    // Only tear down VMID 15 contexts, flush TLB, and restore HUBP VM regs if HUBP confirmed
+    // revert to VMID 0; tearing down while HUBP still scans VMID 15 causes continuous faults.
+    if (reverted) {
+        (void)rdna4dcn::dispProgramDcnVmContext15(0ull, 0ull, 0ull, 0u, 0u, false);
+        write_mmhub_vmid15_regs(dev, ctx.gmc, 0ull, 0ull, false);
+        (void)gmc_flush_gpu_tlb(dev, ctx.gmc, ctx.gmc.mmhub, garnetdispvm::kDisplayVmid, 0u);
+        (void)rdna4dcn::dispRestoreHubpVmRegs(hw.hubps, hw.nHubps, savedVmRegs);
+    }
     if (res.mmhubFaultStatus != 0u && res.mmhubFaultStatus != 0xFFFFFFFFu) {
         gmc_log_vm_faults(dev, ctx.gmc);
         clear_mmhub_fault_status(dev, ctx.gmc.mmhub);
@@ -441,7 +445,7 @@ DisplayVmProbeResult run_mmhub_vmid15_probe(BringupContext &ctx) {
     if (reverted) {
         n1c_vram_free_excl(ctx, ptAlloc);
     } else {
-        AMDGPU_LOG("dispvm", "vmid15-probe: revert to VMID 0 not confirmed — keeping PT VRAM allocated");
+        AMDGPU_LOG("dispvm", "vmid15-probe: revert to VMID 0 not confirmed — keeping VMID 15 context and PT VRAM live");
     }
 
     const bool faultFree = (res.mmhubFaultStatus == 0u && res.dcnVmFaultStatus == 0u);

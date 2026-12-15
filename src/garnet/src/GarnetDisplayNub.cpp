@@ -1169,9 +1169,17 @@ bool GarnetDisplayNub::vblArmedForIndex(uint32_t index) {
 	return (__atomic_load_n(&gNubVblArmedMask, __ATOMIC_ACQUIRE) & (1u << (index - 1u))) != 0u;
 }
 
-uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked() const {
+uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked(bool allowDualDsc,
+                                                        uint64_t *outBwBps,
+                                                        bool *outDscCap) const {
+	if (outBwBps) *outBwBps = 0ULL;
+	if (outDscCap) *outDscCap = false;
 	if (fIsDp) {
 		if (fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
+			if (outBwBps) {
+				*outBwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(fDpcdCaps.maxLinkRate)) *
+				            800ULL * static_cast<uint64_t>(fDpcdCaps.maxLaneCount);
+			}
 			uint64_t maxPclk = rdna4modeset::maxSupportedPixelClockHz(
 			    fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
 			    /*allowRetrain=*/true, /*allowDsc=*/false, /*allowOdm=*/false, /*allowUhbr=*/false);
@@ -1181,11 +1189,15 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked() const {
 	}
 
 	uint64_t maxPclk = 600000000ULL;
+	uint64_t bwBps = 0ULL;
+	bool dscCap = false;
 	const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
 	rdna4fbprimary::hdmiFrlTimingLimits(
 	    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
-	    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
-	    &maxPclk, nullptr, nullptr);
+	    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowHdmiFrl && allowDualDsc,
+	    &maxPclk, &bwBps, &dscCap);
+	if (outBwBps) *outBwBps = bwBps;
+	if (outDscCap) *outDscCap = dscCap;
 	return (maxPclk >= fSnap.pixHz) ? maxPclk : fSnap.pixHz;
 }
 
@@ -1202,7 +1214,8 @@ const uint8_t *GarnetDisplayNub::edidBytesLocked(size_t *lenOut) const {
 	return nullptr;
 }
 
-void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo) {
+void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo,
+                                          bool allowDualDsc) {
 	if (!fModes) {
 		fModes = static_cast<rdna4fbprimary::ModeTable *>(IOMalloc(sizeof(rdna4fbprimary::ModeTable)));
 		if (!fModes) return;
@@ -1290,7 +1303,7 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
 	const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
 	    fHdrAdvOn, fHdr10Gate, fAllow30Bit, fCtaCaps, sinkBpc, effLinkBpc);
-	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked();
+	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked(allowDualDsc);
 	const uint64_t maxAperBytes = rdna4secplane::kMaxFrameBytes;
 
 	rdna4fbprimary::buildModeTable(
@@ -1506,9 +1519,10 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			targetRot = fRotateAllowed ? targetInstalled.rotateFlags() : 0u;
 			targetVrr = targetInstalled.isVrr();
 		}
-		wantHdr = fHdrAdvOn && fHdr10Gate && fAllow30Bit &&
-		          (rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) || fHdrRequested) &&
-		          rdna4fbprimary::ctaHdr10Supported(fCtaCaps);
+		wantHdr = fAllow30Bit &&
+		          rdna4fbprimary::hdr10_preconditions_met(
+		              fHdrAdvOn && fHdr10Gate, fCtaCaps, 10u, req->depth,
+		              rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) || fHdrRequested);
 		if (req->modeId == fCurrentMode && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
 			noOp = true;
 			rotChanged = (targetRot != fTransform);
@@ -1777,6 +1791,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint32_t consW = 0u, consH = 0u;
 		uint16_t imgW = 0u, imgH = 0u;
 
+		const bool allowDualDsc = rdna4dcn::secondaryCanUseDualDsc(fSlotIndex);
 		IOLockLock(gNubLock);
 		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
 			size_t eLen = 0u;
@@ -1785,7 +1800,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			allow30 = fAllow30Bit;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
 			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
-			const uint64_t maxPclk = computeMaxPixelClockHzLocked();
+			bool secDscCap = false;
+			const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
 			const rdna4fbprimary::TimingRangeCaps trCaps =
 			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
 			rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
@@ -1800,7 +1816,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
 			vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
 			vcaps.allow30Bit             = allow30;
-			vcaps.dscSupported           = false;
+			vcaps.dscSupported           = secDscCap;
 			vcaps.allowScaledModes       = fModes->allowScaledModes;
 			vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
 			vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
@@ -1874,6 +1890,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		bool sawAny = false;
 		const unsigned int n = array->getCount();
 
+		const bool allowDualDsc = rdna4dcn::secondaryCanUseDualDsc(fSlotIndex);
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes) {
 			IOLockUnlock(gNubLock);
@@ -1885,7 +1902,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 		const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
-		const uint64_t maxPclk = computeMaxPixelClockHzLocked();
+		bool secDscCap = false;
+		const uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, nullptr, &secDscCap);
 		const rdna4fbprimary::TimingRangeCaps trCaps =
 		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
 		rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
@@ -1900,7 +1918,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
 		vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
 		vcaps.allow30Bit             = fAllow30Bit;
-		vcaps.dscSupported           = false;
+		vcaps.dscSupported           = secDscCap;
 		vcaps.allowScaledModes       = fModes->allowScaledModes;
 		vcaps.allowRotate            = fModes->allowScaledModes && fRotateAllowed;
 		vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
@@ -2177,6 +2195,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		if (!req->buf || req->bufLen < sizeof(GarnetDispCapsProps)) return kIOReturnBadArgument;
 		auto *out = static_cast<GarnetDispCapsProps *>(req->buf);
 		bzero(out, sizeof(*out));
+		const bool allowDualDsc = rdna4dcn::secondaryCanUseDualDsc(fSlotIndex);
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes ||
 		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
@@ -2194,32 +2213,22 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			const uint8_t sinkBpc = ePtr ? rdna4edidmodes::edidMaxBpc(ePtr, eLen) : 8u;
 			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
 			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
-			uint64_t maxPclk = computeMaxPixelClockHzLocked();
 			uint64_t bwBps = 0ULL;
 			bool secDscCap = false;
-			if (!fIsDp) {
-				uint64_t hdmiMaxPclk = maxPclk;
-				const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
-				rdna4fbprimary::hdmiFrlTimingLimits(
-				    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
-				    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
-				    &hdmiMaxPclk, &bwBps, &secDscCap);
-				if (hdmiMaxPclk < maxPclk && !allowHdmiFrl) maxPclk = hdmiMaxPclk;
-				else if (hdmiMaxPclk > maxPclk) maxPclk = hdmiMaxPclk;
-				if (secDscCap) {
-					bwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
-					    bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap);
-				}
-			} else if (fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
-				bwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(fDpcdCaps.maxLinkRate)) *
-				        800ULL * static_cast<uint64_t>(fDpcdCaps.maxLaneCount);
+			uint64_t maxPclk = computeMaxPixelClockHzLocked(allowDualDsc, &bwBps, &secDscCap);
+			if (!fIsDp && secDscCap) {
+				bwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
+				    bwBps, maxPclk, /*dscEffective=*/true, sinkBpc, colorCap);
 			}
+			const uint8_t dscMaxSl =
+			    (!fIsDp && secDscCap && allowDualDsc && fHdmiCaps.dscMaxSlicesCode >= 4u) ? 8u : 4u;
 			const rdna4fbprimary::TimingRangeCaps caps =
 			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
 			const bool vrrSupported = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 			const rdna4fbprimary::TimingRangeV2Spec spec = rdna4fbprimary::buildTimingRangeV2Spec(
 			    caps, fModes->list.limits, secDscCap, sinkBpc, colorCap,
-			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap, vrrSupported);
+			    secDscCap ? rdna4hdmifrl::kHdmiDscMaxSliceWidth : 0u, secDscCap, vrrSupported,
+			    dscMaxSl);
 			IODisplayTimingRangeV2 tr {};
 			sec_fill_timing_range_v2(spec, &tr);
 			memcpy(out->timingRange, &tr, sizeof(tr));
@@ -3171,6 +3180,7 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 		effectiveLinkInfo = &queriedLinkInfo;
 	}
 
+	const bool allowDualDsc = !isDp && rdna4dcn::secondaryCanUseDualDsc(snap.index);
 	GarnetDisplayNub *nub = nullptr;
 	IOLockLock(gNubLock);
 	nub = gNubs[snap.index - 1u];
@@ -3184,7 +3194,7 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	nub->fVTotal = vTotal;
 	nub->fIsDp = isDp;
 	nub->fSnapValid = true;
-	nub->rebuildModesLocked(effectiveLinkInfo);
+	nub->rebuildModesLocked(effectiveLinkInfo, allowDualDsc);
 	++nub->fGeneration;
 	nub->setProperty("Garnet,DisplayTransport", isDp ? "DP" : "HDMI");
 	nub->setProperty("Garnet,DisplayOTG", snap.otg, 32);

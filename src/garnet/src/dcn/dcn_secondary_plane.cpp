@@ -214,6 +214,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	cfg.pipe = pipe;
 	cfg.otg = otg;
 	cfg.primaryPipe = primaryPipe;
+	cfg.partnerPipe = dmlOpt ? dmlOpt->partnerPipe : rdna4secplane::kNoPrimaryPipe;
 	cfg.width = timing.width;
 	cfg.height = timing.height;
 	cfg.pitchPx = pitchPx;
@@ -226,6 +227,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	cfg.pixelClockKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ULL) / 1000ULL);
 	cfg.refClkKhz = refClkKhz;
 	cfg.plannedDetSegs = (plannedDetSegs > 0u) ? plannedDetSegs : rdna4det::kDisp2DetSegs;
+	cfg.plannedDetSegsPartner = dmlOpt ? dmlOpt->plannedDetSegsPartner : 0u;
 	cfg.planeDepth = planeDepth;
 	cfg.buffers.mcA = allocA.gpu_va;
 	cfg.buffers.mcB = allocB.gpu_va;
@@ -241,6 +243,8 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	if (dmlOpt && dmlOpt->dmlHubp && dmlOpt->dmlHubp->valid) {
 		cfg.dmlHubp = dmlOpt->dmlHubp;
 		cfg.dmlTtu = dmlOpt->dmlTtu;
+		cfg.dmlHubpPartner = dmlOpt->dmlHubpPartner;
+		cfg.dmlTtuPartner = dmlOpt->dmlTtuPartner;
 		cfg.dchubRefClkKhz = dmlOpt->dchubRefClkKhz;
 	} else {
 		if (dmlOpt && dmlOpt->dchubRefClkKhz != 0u) {
@@ -287,14 +291,19 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 						              : rdna4dml::Link::HdmiTmds;
 						st.bpc = (dmlOpt && dmlOpt->linkBpc) ? dmlOpt->linkBpc : 8u;
 						st.lanes = 0u;
-						st.dscSlices = 0u;
-						st.dscBppX16 = 0u;
+						st.dscSlices = dmlOpt ? dmlOpt->dscSlices : 0u;
+						st.dscBppX16 = dmlOpt ? dmlOpt->dscBppX16 : 0u;
 					}
 					st.cursorWidth = 64u;
 					if (rdna4dml::solve(dmlScratch.ptr->input, dmlScratch.ptr->result) &&
 					    dmlScratch.ptr->result.streams[0].mainHubpRegs[0].valid) {
 						cfg.dmlHubp = &dmlScratch.ptr->result.streams[0].mainHubpRegs[0];
 						cfg.dmlTtu = &dmlScratch.ptr->result.streams[0].lumaTtu[0];
+						if (dmlScratch.ptr->result.streams[0].dppCount >= 2u &&
+						    dmlScratch.ptr->result.streams[0].mainHubpRegs[1].valid) {
+							cfg.dmlHubpPartner = &dmlScratch.ptr->result.streams[0].mainHubpRegs[1];
+							cfg.dmlTtuPartner = &dmlScratch.ptr->result.streams[0].lumaTtu[1];
+						}
 					} else {
 						RDNA4LOG("secplane: index=%u dynamic DML2.1 solve failed for %ux%u@%ukHz, using fallback",
 						         displayIndex, timing.width, timing.height, cfg.pixelClockKhz);
@@ -359,6 +368,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	info.blanked = false;
 	info.displayIndex = displayIndex;
 	info.pipe = pipe;
+	info.partnerPipe = cfg.partnerPipe;
 	info.otg = otg;
 	info.width = timing.width;
 	info.height = timing.height;
@@ -373,6 +383,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	info.mcB = allocB.gpu_va;
 	info.aperPhysA = owner->bar0Phys + vramOffA;
 	info.plannedDetSegs = cfg.plannedDetSegs;
+	info.plannedDetSegsPartner = cfg.plannedDetSegsPartner;
 	info.planeDepth = planeDepth;
 
 	ensure_sec_lock();
@@ -387,11 +398,13 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
 
 	if (outInfo) *outInfo = info;
-	RDNA4LOG("secplane: index=%u pipe=%u otg=%u %ux%u pitch=%u mcA=%#llx mcB=%#llx det=%u dml=%u depth=%d READY",
-	         displayIndex, pipe, otg, info.width, info.height, info.pitchBytes,
+	RDNA4LOG("secplane: index=%u pipe=%u partner=%d otg=%u %ux%u pitch=%u mcA=%#llx mcB=%#llx det=%u/%u dml=%u depth=%d READY",
+	         displayIndex, pipe,
+	         (cfg.partnerPipe < rdna4secplane::kNumPipes) ? static_cast<int>(cfg.partnerPipe) : -1,
+	         otg, info.width, info.height, info.pitchBytes,
 	         static_cast<unsigned long long>(info.mcA),
 	         static_cast<unsigned long long>(info.mcB),
-	         hwRes.observedDetCur,
+	         hwRes.observedDetCur, cfg.plannedDetSegsPartner,
 	         (cfg.dmlHubp && cfg.dmlHubp->valid) ? 1u : 0u,
 	         planeDepth);
 	return rdna4secplane::Status::Ok;
@@ -417,7 +430,8 @@ bool teardownSecondaryPlane(GarnetDriver *owner, uint32_t displayIndex) {
 		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 		if (txn.ok) {
 			const rdna4secplane::RollbackResult rb = rdna4secplane::rollback_secondary_plane(
-				make_hw(), snap.info.pipe, snap.info.otg, snap.info.width, snap.info.height);
+				make_hw(), snap.info.pipe, snap.info.otg, snap.info.width, snap.info.height,
+				snap.info.partnerPipe);
 			drained = rb.drainedOk;
 		} else {
 			drained = false;
@@ -453,7 +467,7 @@ bool setSecondaryPlanePower(GarnetDriver *owner, uint32_t displayIndex, bool on)
 
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return false;
-	const bool ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on);
+	const bool ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on, info.partnerPipe);
 	if (ok) {
 		if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
 		if (gSecSlots[displayIndex - 1u].info.active &&

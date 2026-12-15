@@ -706,25 +706,44 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		}
 	} else {
 		out->otg = sec.otg;
-		out->nHubps = 1u;
+		const bool secHasPartner =
+		    (sec.partnerPipe < DCN41_NUM_PIPES && sec.partnerPipe != sec.pipe);
+		out->nHubps = secHasPartner ? 2u : 1u;
 		out->hubps[0] = sec.pipe;
-		PipeGeom g {};
-		disp_read_geom_pipe(sec.pipe, &g);
-		out->width   = g.w;
-		out->height  = g.h;
-		out->pitchPx = g.pitchPx;
-		out->fmt     = g.fmt;
-		out->fallbackFmt = (sec.planeDepth == 1) ? 10u : 8u;
-		out->sw      = g.sw;
-		out->dcc     = g.dcc;
-		(void)dcn41_hubp_read_primary_addr(&gDcn.d, sec.pipe, &out->currentMc);
-		out->fallbackMc      = sec.mcA;
-		out->fallbackBytes   = sec.frameBytes;
-		out->fallbackPitchPx = (sec.pitchBytes >= 4u && (sec.pitchBytes % 4u) == 0u)
-		                           ? (sec.pitchBytes / 4u)
-		                           : g.pitchPx;
-		out->ready = (g.w != 0u && g.h != 0u && g.fmt != 0u &&
-		              pipe_geom_swizzle_compatible(g.sw, g.sw, g.dcc, g.dcc));
+		if (secHasPartner) {
+			out->hubps[1] = sec.partnerPipe;
+		}
+		uint32_t totalW = 0u;
+		bool okGeom = true;
+		PipeGeom g0 {};
+		for (uint32_t i = 0u; i < out->nHubps; ++i) {
+			PipeGeom gi {};
+			disp_read_geom_pipe(out->hubps[i], &gi);
+			if (i == 0u) g0 = gi;
+			if (gi.w == 0u || gi.h == 0u || gi.fmt == 0u ||
+			    gi.h != g0.h || gi.pitchPx != g0.pitchPx || gi.fmt != g0.fmt ||
+			    !pipe_geom_swizzle_compatible(gi.sw, g0.sw, gi.dcc, g0.dcc)) {
+				okGeom = false;
+				break;
+			}
+			totalW += gi.w;
+		}
+		if (okGeom) {
+			out->width   = totalW;
+			out->height  = g0.h;
+			out->pitchPx = g0.pitchPx;
+			out->fmt     = g0.fmt;
+			out->fallbackFmt = (sec.planeDepth == 1) ? 10u : 8u;
+			out->sw      = g0.sw;
+			out->dcc     = g0.dcc;
+			(void)dcn41_hubp_read_primary_addr(&gDcn.d, out->hubps[0], &out->currentMc);
+			out->fallbackMc      = sec.mcA;
+			out->fallbackBytes   = sec.frameBytes;
+			out->fallbackPitchPx = (sec.pitchBytes >= 4u && (sec.pitchBytes % 4u) == 0u)
+			                           ? (sec.pitchBytes / 4u)
+			                           : g0.pitchPx;
+			out->ready = (out->width != 0u && out->height != 0u && out->fmt != 0u);
+		}
 	}
 
 	IOLockUnlock(mtx);
