@@ -1058,17 +1058,39 @@ inline uint32_t build_secondary_routes_from_topology(const rdna4atom::DisplayTop
 }
 
 // Build candidate primary cold-start routes from AtomBIOS DisplayObjectInfo when no OTG
-// was lit by EFI GOP (or after headless boot). If `preferredHpd < 4`, rotates the matching
-// connector to slot 0 so HPD-triggered cold bringup probes the newly connected port first.
+// was lit by EFI GOP (or after headless boot / primary unplug). Excludes any HPD/DIG/link/OTG
+// currently owned by active secondary displays so primary hotplug never hijacks a live
+// secondary connector. If `preferredHpd < 4`, rotates the matching non-excluded connector
+// to slot 0 so HPD-triggered cold bringup probes the newly connected port first.
 inline uint32_t build_primary_cold_routes_from_topology(const rdna4atom::DisplayTopology *topo,
                                                         SecondaryRoute out[rdna4det::kNumPipes],
-                                                        uint32_t preferredHpd = 0xFFFFFFFFu) {
-	const uint32_t count = build_secondary_routes_from_topology(
+                                                        uint32_t preferredHpd = 0xFFFFFFFFu,
+                                                        uint32_t excludedHpdMask = 0u,
+                                                        uint32_t excludedDigMask = 0u,
+                                                        uint32_t excludedLinkMask = 0u,
+                                                        uint32_t excludedOtgMask = 0u) {
+	if (!out) return 0u;
+	uint8_t primaryOtg = 0xFFu;
+	for (uint8_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		if ((excludedOtgMask & (1u << p)) == 0u) {
+			primaryOtg = p;
+			break;
+		}
+	}
+	if (primaryOtg >= rdna4det::kNumPipes) return 0u;
+
+	SecondaryRoute raw[rdna4det::kNumPipes] {};
+	const uint32_t rawCount = build_secondary_routes_from_topology(
 	    topo, /*primaryOtg=*/0xFFu, /*primaryDig=*/0xFFu,
-	    /*primaryLink=*/0xFFu, /*primaryHpd=*/0xFFu, out);
-	for (uint32_t i = 0u; i < count; ++i) {
-		out[i].displayIndex = 0u;
-		out[i].otg = 0u;
+	    /*primaryLink=*/0xFFu, /*primaryHpd=*/0xFFu, raw);
+	uint32_t count = 0u;
+	for (uint32_t i = 0u; i < rawCount; ++i) {
+		if (raw[i].hpd < 4u && (excludedHpdMask & (1u << raw[i].hpd)) != 0u) continue;
+		if (raw[i].dig < 4u && (excludedDigMask & (1u << raw[i].dig)) != 0u) continue;
+		if (raw[i].link < 4u && (excludedLinkMask & (1u << raw[i].link)) != 0u) continue;
+		raw[i].displayIndex = 0u;
+		raw[i].otg = primaryOtg;
+		out[count++] = raw[i];
 	}
 	if (preferredHpd < 4u && count > 1u) {
 		for (uint32_t i = 1u; i < count; ++i) {
@@ -1083,6 +1105,82 @@ inline uint32_t build_primary_cold_routes_from_topology(const rdna4atom::Display
 		}
 	}
 	return count;
+}
+
+// Plan CRB/DET for primary cold-bringup on `primaryPipe` without disturbing active sibling
+// secondary pipes. When no sibling OTG/pipe is active, uses the full single-pipe budget
+// (defaultCompSegs + remaining DET). When sibling pipes are active, preserves every live
+// sibling pipe's DET segments verbatim and allocates remaining CRB headroom to `primaryPipe`.
+inline rdna4det::CrbPlan plan_primary_cold_crb_preserving_siblings(const rdna4det::Hw &hw,
+                                                                   uint32_t primaryPipe,
+                                                                   uint32_t defaultCompSegs = 4u) {
+	if (!hw.rdSeg2 || primaryPipe >= rdna4det::kNumPipes ||
+	    defaultCompSegs == 0u || defaultCompSegs >= rdna4det::kHardwareCrbBudgetSegs) {
+		return rdna4det::CrbPlan {};
+	}
+	uint32_t siblingPipeMask = 0u;
+	for (uint32_t otg = 0u; otg < rdna4det::kNumPipes; ++otg) {
+		const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Otg0Control + otg * rdna4det::kSeg2OtgStride);
+		if (otgCtrl == 0xffffffffu) return rdna4det::CrbPlan {};
+		if ((otgCtrl & rdna4det::kOtgActiveMask) == 0u) continue;
+		const uint32_t srcSel = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Optc0DataSrcSel + otg * rdna4det::kSeg2OdmStride);
+		if (srcSel == 0xffffffffu) return rdna4det::CrbPlan {};
+		if (srcSel == 0u) {
+			if (otg != primaryPipe) siblingPipeMask |= (1u << otg);
+		} else {
+			const uint32_t segCountMinus1 = srcSel & 3u;
+			bool anyMapped = false;
+			for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+				const uint32_t segPipe = (srcSel >> (16u + s * 4u)) & 0xFu;
+				if (segPipe < rdna4det::kNumPipes) {
+					anyMapped = true;
+					if (segPipe != primaryPipe) siblingPipeMask |= (1u << segPipe);
+				}
+			}
+			if (!anyMapped && otg != primaryPipe) siblingPipeMask |= (1u << otg);
+		}
+	}
+	if (siblingPipeMask == 0u) {
+		return rdna4det::plan_single_pipe_crb(
+		    primaryPipe, defaultCompSegs, rdna4det::kHardwareCrbBudgetSegs - defaultCompSegs);
+	}
+
+	const uint32_t compRaw = hw.rdSeg2(hw.cookie, rdna4det::kSeg2CompbufCtrl);
+	if (compRaw == 0xffffffffu || (compRaw & rdna4det::kCompbufCfgErrMask) != 0u) {
+		return rdna4det::CrbPlan {};
+	}
+	const uint32_t compProg = compRaw & rdna4det::kDetSizeMask;
+	const uint32_t compCur = (compRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	uint32_t compSegs = (compCur > 0u) ? compCur : ((compProg > 0u) ? compProg : 1u);
+
+	uint32_t dets[rdna4det::kNumPipes] {};
+	uint32_t activeMask = 1u << primaryPipe;
+	uint32_t siblingDetSum = 0u;
+	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		if ((siblingPipeMask & (1u << p)) == 0u) continue;
+		const uint32_t raw = hw.rdSeg2(hw.cookie, rdna4det::kSeg2Det0Ctrl + p);
+		if (raw == 0xffffffffu) return rdna4det::CrbPlan {};
+		const uint32_t prog = raw & rdna4det::kDetSizeMask;
+		const uint32_t cur = (raw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		const uint32_t segs = (cur > prog) ? cur : prog;
+		if (segs > 0u) {
+			dets[p] = segs;
+			siblingDetSum += segs;
+			activeMask |= (1u << p);
+		}
+	}
+	if (siblingDetSum + rdna4det::kDisp2DetSegs + 1u > rdna4det::kHardwareCrbBudgetSegs) {
+		return rdna4det::CrbPlan {};
+	}
+	if (siblingDetSum + compSegs + rdna4det::kDisp2DetSegs > rdna4det::kHardwareCrbBudgetSegs) {
+		compSegs = 1u;
+	}
+	const uint32_t availPrimary = rdna4det::kHardwareCrbBudgetSegs - compSegs - siblingDetSum;
+	if (availPrimary < rdna4det::kDisp2DetSegs) {
+		return rdna4det::CrbPlan {};
+	}
+	dets[primaryPipe] = availPrimary;
+	return rdna4det::plan_crb_distribution(activeMask, compSegs, dets, false);
 }
 
 // Enforce DCN 4.01's single HDMI 2.1 FRL encoder limit (max_num_hdmi_frl_outputs = 1)
@@ -1549,6 +1647,33 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		}
 	}
 
+	// If this OTG is already running (e.g. primary OTG reused across a port/transport switch),
+	// cleanly stop OTG/VTG and gate OTG/OPTC clocks BEFORE switching OTG_PIXEL_RATE_CNTL to DP_DTO.
+	// Only read OTG_CONTROL when OTG_CLK_ON (bit 8) is already set so cold power-gated paths never
+	// access unclocked OTG registers.
+	{
+		const uint32_t preOtgClk = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+		if (preOtgClk != 0xffffffffu && (preOtgClk & (1u << 8)) != 0u) {
+			const uint32_t preOtgCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+			if (preOtgCtrl != 0xffffffffu && (preOtgCtrl & rdna4det::kOtgActiveMask) != 0u) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+				(void)rmw(2u, kSeg2Otg0Control + ob, 0x301u, 2u << 8); // DISABLE_POINT=2, MASTER_EN=0
+				(void)rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+				uint32_t stopElapsed = 0u;
+				for (;;) {
+					const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+					if (oc == 0xffffffffu || (oc & (1u << 16)) == 0u) break;
+					if (stopElapsed >= 50000u) break;
+					const uint32_t step = (stopElapsed < 1000u) ? 10u : 1000u;
+					hw.delayUs(hw.cookie, step);
+					stopElapsed += step;
+				}
+				(void)rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+				(void)rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+			}
+		}
+	}
+
 	{
 		origPixRateDiv = hw.rdSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv);
 		if (origPixRateDiv == 0xffffffffu) {
@@ -1561,6 +1686,18 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		ok &= rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1093u, 0x1090u);
 		touchedDto = true;
 		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
+		}
+		bool dpDtoOn = false;
+		for (uint32_t i = 0u; i < 50u; ++i) {
+			const uint32_t pr = hw.rdSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + otg * 4u);
+			if (pr != 0xffffffffu && (pr & 0x90u) == 0x90u) {
+				dpDtoOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 100u);
+		}
+		if (!dpDtoOn) {
 			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
 		}
 	}

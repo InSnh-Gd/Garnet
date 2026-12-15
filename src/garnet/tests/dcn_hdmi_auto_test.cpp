@@ -2514,6 +2514,120 @@ void test_multiblock_hfeeodb_hfscdb_and_eddc_i2c() {
 	       "ddc_read_edid_multiblock falls back cleanly to 256 B on segment 0x60 NACK");
 }
 
+void test_primary_hotplug_secondary_isolation_and_otg_reset() {
+	using namespace rdna4hdmiauto;
+
+	// 1. build_primary_cold_routes_from_topology must strictly exclude active secondary HPD/DIG/link/OTG.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.count = 3u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 1u; topo.connectors[0].phy = 1u;
+		topo.connectors[0].hpdIndex = 1u; topo.connectors[0].ddcLine = 1u;
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[1].dig = 2u; topo.connectors[1].phy = 2u;
+		topo.connectors[1].hpdIndex = 2u; topo.connectors[1].ddcLine = 2u;
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[2].dig = 0u; topo.connectors[2].phy = 0u;
+		topo.connectors[2].hpdIndex = 0u; topo.connectors[2].ddcLine = 0u;
+
+		SecondaryRoute out[rdna4det::kNumPipes] {};
+		// Secondary owns HPD2/DIG2/LINK2/OTG2; even if preferredHpd=2, primary must NEVER select DIG2/HPD2!
+		const uint32_t n = build_primary_cold_routes_from_topology(
+		    &topo, out, /*preferredHpd=*/2u,
+		    /*excludedHpdMask=*/(1u << 2u),
+		    /*excludedDigMask=*/(1u << 2u),
+		    /*excludedLinkMask=*/(1u << 2u),
+		    /*excludedOtgMask=*/(1u << 2u));
+		bool sawExcluded = false;
+		for (uint32_t i = 0u; i < n; ++i) {
+			if (out[i].hpd == 2u || out[i].dig == 2u || out[i].link == 2u || out[i].otg == 2u) {
+				sawExcluded = true;
+			}
+		}
+		expect(n == 2u && !sawExcluded && out[0].otg == 0u && out[0].hpd == 1u && out[1].hpd == 0u,
+		       "primary cold routes strictly exclude active secondary HPD2/DIG2/LINK2/OTG2");
+
+		// If secondary owns OTG0 as well, primary selects free OTG1 instead of colliding on OTG0.
+		SecondaryRoute out2[rdna4det::kNumPipes] {};
+		const uint32_t n2 = build_primary_cold_routes_from_topology(
+		    &topo, out2, /*preferredHpd=*/1u,
+		    /*excludedHpdMask=*/(1u << 2u),
+		    /*excludedDigMask=*/(1u << 2u),
+		    /*excludedLinkMask=*/(1u << 2u),
+		    /*excludedOtgMask=*/(1u << 0u) | (1u << 2u));
+		expect(n2 == 2u && out2[0].otg == 1u && out2[0].hpd == 1u,
+		       "primary cold routes pick free OTG1 when OTG0 and OTG2 are occupied");
+	}
+
+	// 2. plan_primary_cold_crb_preserving_siblings preserves live sibling DET2 instead of clobbering it to 0.
+	{
+		struct MockDet {
+			uint32_t otg2Ctrl { 0x00010201u };
+			uint32_t optc2Src { 0xFFF20000u };
+			uint32_t compbuf { 0x00040101u }; // COMPBUF=1
+			uint32_t det2 { 0x00000D0Du };    // DET2=13 active
+		} md {};
+		rdna4det::Hw dhw {};
+		dhw.cookie = &md;
+		dhw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t {
+			const auto *m = static_cast<const MockDet *>(c);
+			if (off == rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride) return m->otg2Ctrl;
+			if (off == rdna4det::kSeg2Optc0DataSrcSel + 2u * rdna4det::kSeg2OdmStride) return m->optc2Src;
+			if (off == rdna4det::kSeg2CompbufCtrl) return m->compbuf;
+			if (off == rdna4det::kSeg2Det0Ctrl + 2u) return m->det2;
+			return 0u;
+		};
+		const rdna4det::CrbPlan crb = plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+		expect(crb.status == rdna4det::kOk && crb.compbufSegs == 1u &&
+		       crb.detSegs[2] == 13u && crb.detSegs[0] == 7u &&
+		       (crb.compbufSegs + crb.detSegs[0] + crb.detSegs[2]) == rdna4det::kHardwareCrbBudgetSegs,
+		       "primary cold CRB preserves active sibling DET2=13 and allocates remaining DET0=7");
+
+		// Without any active sibling, uses full single-pipe budget (COMPBUF=4, DET0=17).
+		md.otg2Ctrl = 0x00000200u;
+		const rdna4det::CrbPlan single = plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+		expect(single.status == rdna4det::kOk && single.compbufSegs == 4u &&
+		       single.detSegs[0] == 17u && single.detSegs[2] == 0u,
+		       "primary cold CRB keeps full 4+17 single-pipe budget when no sibling is active");
+	}
+
+	// 3. bringup_secondary_dp_link cleanly stops an already-running reused OTG0 (from prior HDMI PHYPLL)
+	//    before switching OTG0_PIXEL_RATE_CNTL to DP_DTO (0x1090).
+	{
+		MockSecDpHw mock;
+		mock.init(/*aux=*/1u, /*hpd=*/1u, /*dig=*/1u);
+		mock.otgInst = 0u;
+		mock.regs[MockSecDpHw::key(2u, rdna4hdmiauto::kSeg2Domain0PgStatus + 0u)] = 0u; // DOMAIN0 already ON
+		mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0ClkCtrl)] = 0x00000103u; // OTG0_CLK_ON already set
+		mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control)] = 0x00010201u; // OTG0 already running (HDMI)
+		mock.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1Otg0PixRateCntl)] = 0x0fe20000u; // PHYPLL mode (DP_DTO off)
+
+		SecondaryRoute route {};
+		route.otg = 0u; route.dig = 1u; route.link = 1u; route.pll = 1u;
+		route.hpd = 1u; route.ddcLine = 1u; route.auxLine = 1u; route.isDp = true;
+
+		rdna4aux::DpcdCaps caps {};
+		caps.valid = true; caps.maxLinkRate = 0x1eu; caps.maxLaneCount = 4u; caps.enhancedFraming = true;
+
+		HdmiNegotiatedMode mode {};
+		mode.ok = true; mode.isDp = true; mode.dpLinkRate = 0x1eu; mode.dpLanes = 4u; mode.bpc = 8u;
+		mode.timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1600u, 60u);
+		mode.pixelClockKhz = static_cast<uint32_t>((mode.timing.pixelClockHz + 500ULL) / 1000ULL);
+
+		uint8_t trainedRate = 0u;
+		SecondaryDpBringupDiag diag {};
+		const bool ok = bringup_secondary_dp_link(
+		    mock.makeHw(), route, caps, mode, 720000000u, &trainedRate, &diag);
+		expect(ok &&
+		       (mock.rd(1u, rdna4modeset::kSeg1Otg0PixRateCntl) & 0x1090u) == 0x1090u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Otg0Control) & 0x00010001u) == 0x00010001u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeCntl + 1u * rdna4modeset::kSeg2DigStride) & 7u) == 0u,
+		       "bringup_secondary_dp_link cleanly resets already-active OTG0 and activates DP_DTO (0x1090)");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2528,6 +2642,7 @@ int main() {
 	test_multidisplay_fallback_and_agdc_metadata();
 	test_primary_cold_routes_pcon_and_dp_plus_fallback();
 	test_multiblock_hfeeodb_hfscdb_and_eddc_i2c();
+	test_primary_hotplug_secondary_isolation_and_otg_reset();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

@@ -47,6 +47,11 @@ void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
 bool autoSecondaryIsActive();
+uint32_t autoSecondaryOwnedHpdMask();
+void autoSecondaryOwnedResourceMasks(uint32_t *hpdMask,
+                                     uint32_t *digMask,
+                                     uint32_t *linkMask,
+                                     uint32_t *otgMask);
 void autoSecondaryResetStop();
 void autoSecondaryShutdown();
 bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *out);

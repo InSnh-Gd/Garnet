@@ -2592,6 +2592,25 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & (1u | (1u << 16))) == (1u | (1u << 16)),
 		       "FRL training failure cleanly restores OTG2 DP_DTO/DTBCLK_P/TMDS PHY and active OTG2 while preserving OTG0");
 	}
+
+	// 3. Rollback enforces DIG_FE_CNTL.SOURCE_SELECT == route.otg and DIG_STREAM_MAP == route.link
+	//    even if pre-snapshot registers were corrupted to OTG0 (0x100) before the failed switch.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+		const uint32_t db = route.dig * rdna4modeset::kSeg2DigStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2Dig0FeCntl + db] = 0x00000100u; // Corrupted to OTG0
+		hw.regs[seg2 + rdna4modeset::kSeg2Dig0StreamMap + route.dig] = 0u; // Corrupted to link 0
+		hw.frlScript = { { 0xFFu, 0xFFu } }; // Force FRL rollback
+		AviInfoParams avi {};
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k120, plan120, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && res.rolledBack &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0FeCntl + db] & 7u) == route.otg &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0FeCntl + db] & ~7u) == 0x00000100u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0StreamMap + route.dig] & 7u) == route.link,
+		       "HDMI rollback heals drifted DIG_FE_CNTL.SOURCE_SELECT back to route.otg and DIG_STREAM_MAP to route.link");
+	}
 }
 
 } // namespace
