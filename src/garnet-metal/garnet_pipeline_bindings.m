@@ -33,7 +33,11 @@ static VkImage               g_fallbackImg = VK_NULL_HANDLE;
 static VkDeviceMemory        g_fallbackImgMem = VK_NULL_HANDLE;
 static VkImageView           g_fallbackImgView = VK_NULL_HANDLE;
 static BOOL                  g_fallbackImgTransitioned = NO;
+static BOOL                  g_fallbackImgTransitioning = NO;
 static BOOL                  g_fallbackCleanupRegistered = NO;
+static BOOL                  g_levelRunReady = NO;
+static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t        g_bindCond = PTHREAD_COND_INITIALIZER;
 
 static void gm_bindless_fallback_cleanup_atexit(void) {
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return;
@@ -56,10 +60,9 @@ static void gm_bindless_fallback_cleanup_atexit(void) {
         g_fallbackSampler = VK_NULL_HANDLE;
     }
     g_fallbackImgTransitioned = NO;
+    g_fallbackImgTransitioning = NO;
     pthread_mutex_unlock(&g_bindMu);
 }
-static BOOL                  g_levelRunReady = NO;
-static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
 
 static void gm_bindless_poll_azero_cb(void *ctx) {
     (void)ctx;
@@ -559,9 +562,15 @@ static void gm_ensure_bindless_ready(void) {
     VkImage transitionImg = VK_NULL_HANDLE;
     pthread_mutex_lock(&g_bindMu);
     gm_ensure_bindless_locked(&transitionImg);
-    if (transitionImg == VK_NULL_HANDLE && g_bindlessSet != VK_NULL_HANDLE &&
-        g_fallbackImgView != VK_NULL_HANDLE && !g_fallbackImgTransitioned) {
+    while (g_fallbackImgTransitioning) {
+        pthread_cond_wait(&g_bindCond, &g_bindMu);
+    }
+    if (g_bindlessSet != VK_NULL_HANDLE && g_fallbackImgView != VK_NULL_HANDLE &&
+        !g_fallbackImgTransitioned) {
+        g_fallbackImgTransitioning = YES;
         transitionImg = g_fallbackImg;
+    } else {
+        transitionImg = VK_NULL_HANDLE;
     }
     pthread_mutex_unlock(&g_bindMu);
     if (transitionImg != VK_NULL_HANDLE) {
@@ -585,9 +594,11 @@ static void gm_ensure_bindless_ready(void) {
             RDNA4R.coreDev.vk.update_descriptor_sets(RDNA4R.dev, 1u, &fbImgWrite, 0u, NULL);
             g_fallbackImgTransitioned = YES;
         }
+        g_fallbackImgTransitioning = NO;
         if (g_bindlessSet != VK_NULL_HANDLE) {
             atomic_store_explicit(&g_bindlessSetFast, (uintptr_t)g_bindlessSet, memory_order_release);
         }
+        pthread_cond_broadcast(&g_bindCond);
         pthread_mutex_unlock(&g_bindMu);
     }
 }
