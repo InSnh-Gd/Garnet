@@ -109,11 +109,14 @@ check-mksdk:
 	@test -f "$(LIBKMOD)" || { echo "FAIL: libkmod.a not found at $(LIBKMOD)" >&2; exit 1; }
 
 check-version:
-	@python3 -c 'import plistlib; from pathlib import Path; \
+	@python3 -c 'import plistlib, re; from pathlib import Path; \
 		v = Path("../garnet/VERSION").read_text().strip(); \
+		sv = re.match(r"^(\d+\.\d+\.\d+)", v); \
+		assert sv, f"invalid kext version in ../garnet/VERSION: {v}"; \
+		short_v = sv.group(1); \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
-		cv = p.get("CFBundleVersion"); \
-		assert p.get("CFBundleShortVersionString") == v and cv == v, f"GarnetHDAU Info.plist version mismatch: {cv} != {v}"; \
+		cs, cv = p.get("CFBundleShortVersionString"), p.get("CFBundleVersion"); \
+		assert cs == short_v and cv == v, f"GarnetHDAU Info.plist version mismatch: {cs}/{cv} != {short_v}/{v}"; \
 		pers = p.get("IOKitPersonalities", {}).get("GarnetHDAU", {}); \
 		assert "IOMatchCategory" not in pers, "GarnetHDAU personality must not declare IOMatchCategory"; \
 		libs = set(p.get("OSBundleLibraries", {}).keys()); \

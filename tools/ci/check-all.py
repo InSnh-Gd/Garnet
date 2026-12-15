@@ -23,7 +23,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 SCHEMA_VERSION = "garnet-version-v1"
-VALID_CHANNELS = ("stable", "rc", "cutting-edge")
+VALID_CHANNELS = ("stable", "rc", "beta", "cutting-edge")
 PRERELEASE_RE = re.compile(r"^[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$")
 DARWIN_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
