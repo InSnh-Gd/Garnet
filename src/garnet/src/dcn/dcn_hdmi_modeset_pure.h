@@ -1380,7 +1380,31 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	// 1. Capture live register snapshot for atomic rollback (live modesets only).
 	//    On coldStart == true, secondary OTG/VTG/OPTC/FMT/DIG/HDMI blocks are still clock-gated
 	//    until Steps 2b/3b un-gate them; reading clock-gated DCN 4.01 registers can stall the bus.
-	HdmiModesetSnapshot snap {};
+	struct SwitchScratch {
+		HdmiModesetSnapshot snap;
+		rdna4modeset::ResizeSnapshot resizeSnap;
+		struct dcn41_hpo_hdmi_stream_cfg hpoStreamCfg;
+		rdna4modeset::DscParams activeDscParams;
+	};
+#if defined(KERNEL)
+	struct ScopedSwitchScratch {
+		SwitchScratch *ptr { nullptr };
+		~ScopedSwitchScratch() {
+			if (ptr) IOFree(ptr, sizeof(SwitchScratch));
+		}
+	} scratchGuard { static_cast<SwitchScratch *>(IOMalloc(sizeof(SwitchScratch))) };
+	if (!scratchGuard.ptr) {
+		res.status = HdmiSwitchStatus::SnapshotFailed;
+		res.failSubstage = HdmiFailSubstage::Snapshot;
+		return res;
+	}
+	memset(scratchGuard.ptr, 0, sizeof(SwitchScratch));
+	scratchGuard.ptr->resizeSnap.prevPartnerPipe = rdna4modeset::kNoPartnerPipe;
+	SwitchScratch &sc = *scratchGuard.ptr;
+#else
+	SwitchScratch sc {};
+#endif
+	HdmiModesetSnapshot &snap = sc.snap;
 	auto rd2 = [&](uint32_t off) -> uint32_t { return hw.rdSeg(hw.cookie, 2u, off); };
 	if (!coldStart) {
 		snap.hTotal      = rd2(rdna4modeset::kSeg2Otg0HTotal + otgOff);
@@ -1432,7 +1456,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		snap.valid = true;
 	}
 
-	rdna4modeset::ResizeSnapshot resizeSnap {};
+	rdna4modeset::ResizeSnapshot &resizeSnap = sc.resizeSnap;
 	rdna4det::CrbPlan crb {};
 	const bool programCrb = resizeActive && effGeom->detSegsPrimary > 0u;
 	if (resizeActive) {
@@ -1545,8 +1569,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	msHw.rdSeg = hw.rdSeg;
 	msHw.wrSeg = hw.wrSeg;
 	msHw.delayUs = hw.delayUs;
-	struct dcn41_hpo_hdmi_stream_cfg hpoStreamCfg {};
-	rdna4modeset::DscParams activeDscParams {};
+	struct dcn41_hpo_hdmi_stream_cfg &hpoStreamCfg = sc.hpoStreamCfg;
+	rdna4modeset::DscParams &activeDscParams = sc.activeDscParams;
 	bool touchedDigFe = false;
 	bool touchedOtg = false;
 	bool touchedScdc = false;

@@ -578,7 +578,9 @@ void detach(GarnetDriver *owner) {
             IOSleep(1);
         }
         if (__atomic_load_n(&gDcnIrqActive[gpuIdx], __ATOMIC_SEQ_CST) == 0u) {
-            st = DcnState{};
+            bzero(&st, sizeof(st));
+            st.initStatus = 0xFFFFFFFFu;
+            st.tag = "?";
         }
     }
     gLrInstances[gpuIdx] = rdna4lr_ro{};

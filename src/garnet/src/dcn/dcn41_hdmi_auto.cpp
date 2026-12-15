@@ -661,6 +661,7 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 	return ok;
 }
 
+__attribute__((noinline))
 void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refreshPipes,
                               bool forPowerEvent = false) {
 	ActiveSecondarySlot toTear[kMaxSecondarySlots] {};
@@ -739,7 +740,7 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
                              rdna4hdmiauto::SecondaryFallbackLadder *ladderOut) {
 	*edidLenOut = 0u;
 	*dpcdOut = rdna4aux::DpcdCaps {};
-	*ladderOut = rdna4hdmiauto::SecondaryFallbackLadder {};
+	rdna4hdmiauto::reset_fallback_ladder(ladderOut);
 	if (!edid || maxBlocks == 0u) {
 		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 		return false;
@@ -785,7 +786,7 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
 		}
 	}
 
-	*ladderOut = rdna4hdmiauto::build_dp_fallback_ladder(edid, *edidLenOut, *dpcdOut, cand.maxLinkRateMbps);
+	rdna4hdmiauto::build_dp_fallback_ladder_into(edid, *edidLenOut, *dpcdOut, cand.maxLinkRateMbps, ladderOut);
 	return ladderOut->count > 0u && ladderOut->modes[0].ok;
 }
 
@@ -798,7 +799,7 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
                                rdna4hdmiauto::SecondaryFallbackLadder *ladderOut) {
 	*edidLenOut = 0u;
 	*scdcOut = rdna4hdmiauto::ScdcProbe {};
-	*ladderOut = rdna4hdmiauto::SecondaryFallbackLadder {};
+	rdna4hdmiauto::reset_fallback_ladder(ladderOut);
 	if (!edid || maxBlocks == 0u) {
 		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 		return false;
@@ -841,7 +842,7 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 		scdcOut->sinkVersion = scdcBytes[0];
 	}
 
-	*ladderOut = rdna4hdmiauto::build_hdmi_fallback_ladder(edid, edidLen, *scdcOut, /*preferAbi2Profile=*/false);
+	rdna4hdmiauto::build_hdmi_fallback_ladder_into(edid, edidLen, *scdcOut, /*preferAbi2Profile=*/false, ladderOut);
 	return ladderOut->count > 0u && ladderOut->modes[0].ok;
 }
 
@@ -1697,6 +1698,7 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 	return false;
 }
 
+__attribute__((noinline))
 void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	if (!owner) return;
 	ensure_auto_lock();
@@ -1734,7 +1736,22 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			break;
 		}
 
-		PrimaryPlanContext pctx {};
+		struct ProbeScratch {
+			PrimaryPlanContext pctx;
+			rdna4hdmiauto::SecondaryRoute routes[rdna4det::kNumPipes];
+			ActiveSecondarySlot activeSnap[kMaxSecondarySlots];
+		};
+		struct ScopedProbeScratch {
+			ProbeScratch *ptr { nullptr };
+			~ScopedProbeScratch() {
+				if (ptr) IOFree(ptr, sizeof(ProbeScratch));
+			}
+		} probeScratchGuard { static_cast<ProbeScratch *>(IOMalloc(sizeof(ProbeScratch))) };
+		if (!probeScratchGuard.ptr) {
+			break;
+		}
+		bzero(probeScratchGuard.ptr, sizeof(ProbeScratch));
+		PrimaryPlanContext &pctx = probeScratchGuard.ptr->pctx;
 		capture_primary_plan_context(owner, &pctx);
 		const uint32_t primaryOtg = pctx.primaryOtg;
 		const uint32_t priDig = pctx.priDig;
@@ -1743,7 +1760,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		const uint32_t priDetPipe = pctx.priDetPipe;
 		const rdna4hdmiauto::PrimaryPipeTopology priTopo = pctx.priTopo;
 
-		rdna4hdmiauto::SecondaryRoute routes[rdna4det::kNumPipes] {};
+		rdna4hdmiauto::SecondaryRoute (&routes)[rdna4det::kNumPipes] = probeScratchGuard.ptr->routes;
 		const uint32_t routeCount = build_routes_from_vfct(
 		    owner, primaryOtg, priDig, priLink, priHpd, routes);
 
@@ -1751,7 +1768,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 		// Snapshot already-active secondary displays so multi-display bringup/hotplug
 		// preserves existing heads and allocates distinct pipes/displayIndex slots.
-		ActiveSecondarySlot activeSnap[kMaxSecondarySlots] {};
+		ActiveSecondarySlot (&activeSnap)[kMaxSecondarySlots] = probeScratchGuard.ptr->activeSnap;
 		uint32_t activeSnapCount = 0u;
 		uint32_t usedOtgsMask = 0u;
 		uint32_t usedDigsMask = 0u;
@@ -2007,13 +2024,23 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	publish_sm_properties(owner);
 }
 
+__attribute__((noinline))
 void check_active_secondary_dp_link(GarnetDriver *owner) {
 	if (!owner || !gAutoLock || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
 	    garnet_primary_fb_transitions_blocked()) {
 		return;
 	}
 	const uint64_t checkNowMs = now_ns() / 1000000ULL;
-	ActiveSecondarySlot dpSlots[kMaxSecondarySlots] {};
+	struct ScopedDpSlots {
+		ActiveSecondarySlot *ptr { nullptr };
+		~ScopedDpSlots() {
+			if (ptr) IOFree(ptr, sizeof(ActiveSecondarySlot) * kMaxSecondarySlots);
+		}
+	} dpSlotsGuard { static_cast<ActiveSecondarySlot *>(
+	      IOMalloc(sizeof(ActiveSecondarySlot) * kMaxSecondarySlots)) };
+	if (!dpSlotsGuard.ptr) return;
+	bzero(dpSlotsGuard.ptr, sizeof(ActiveSecondarySlot) * kMaxSecondarySlots);
+	ActiveSecondarySlot *const dpSlots = dpSlotsGuard.ptr;
 	uint32_t dpCount = 0u;
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
@@ -2625,14 +2652,31 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
                                     int32_t planeDepth,
                                     rdna4mhdml::JointPlan *outPlan) {
 	if (!owner || !outPlan) return false;
-	PrimaryPlanContext pctx {};
+	struct SwitchDmlScratch {
+		PrimaryPlanContext pctx;
+		rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams];
+		ActiveSecondarySlot others[kMaxSecondarySlots];
+	};
+	struct ScopedSwitchDmlScratch {
+		SwitchDmlScratch *ptr { nullptr };
+		~ScopedSwitchDmlScratch() {
+			if (ptr) IOFree(ptr, sizeof(SwitchDmlScratch));
+		}
+	} scratchGuard { static_cast<SwitchDmlScratch *>(IOMalloc(sizeof(SwitchDmlScratch))) };
+	if (!scratchGuard.ptr) {
+		rdna4mhdml::reset_joint_plan(outPlan);
+		outPlan->failStage = rdna4mhdml::FailStage::Oom;
+		return false;
+	}
+	bzero(scratchGuard.ptr, sizeof(SwitchDmlScratch));
+	PrimaryPlanContext &pctx = scratchGuard.ptr->pctx;
 	capture_primary_plan_context(owner, &pctx);
 
-	rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams] {};
+	rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = scratchGuard.ptr->specs;
 	uint32_t nSpecs = 0u;
 	specs[nSpecs++] = build_primary_stream_spec(pctx);
 
-	ActiveSecondarySlot others[kMaxSecondarySlots] {};
+	ActiveSecondarySlot (&others)[kMaxSecondarySlots] = scratchGuard.ptr->others;
 	uint32_t otherCount = 0u;
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
@@ -2765,7 +2809,21 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	}
 
 	AutoHwLockGuard hwGuard;
-	ActiveSecondarySlot sl {};
+	struct SwitchModeScratch {
+		ActiveSecondarySlot sl;
+		SecondaryPlaneInfo planeInfo;
+	};
+	struct ScopedSwitchModeScratch {
+		SwitchModeScratch *ptr { nullptr };
+		~ScopedSwitchModeScratch() {
+			if (ptr) IOFree(ptr, sizeof(SwitchModeScratch));
+		}
+	} modeScratchGuard { static_cast<SwitchModeScratch *>(IOMalloc(sizeof(SwitchModeScratch))) };
+	if (!modeScratchGuard.ptr) return false;
+	bzero(modeScratchGuard.ptr, sizeof(SwitchModeScratch));
+	ActiveSecondarySlot &sl = modeScratchGuard.ptr->sl;
+	sl.otg = 0xFFFFFFFFu;
+	sl.hubp = 0xFFFFFFFFu;
 	IOLockLock(gAutoLock);
 	if (gActiveSlots[displayIndex - 1u].active) {
 		sl = gActiveSlots[displayIndex - 1u];
@@ -2812,7 +2870,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	uint8_t nextTrainedRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
 	uint32_t nextPlannedDetSegs = sl.plannedDetSegs;
 	rdna4hdmi::HdmiPriorLink nextHdmiPrior = sl.hdmiPrior;
-	SecondaryPlaneInfo planeInfo {};
+	SecondaryPlaneInfo &planeInfo = modeScratchGuard.ptr->planeInfo;
 	bool planeReplaced = false;
 
 	if (!sl.route.isDp) {
@@ -3270,7 +3328,21 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 	}
 
 	AutoHwLockGuard hwGuard;
-	ActiveSecondarySlot sl {};
+	struct SwitchModeScratch {
+		ActiveSecondarySlot sl;
+		SecondaryPlaneInfo planeInfo;
+	};
+	struct ScopedSwitchModeScratch {
+		SwitchModeScratch *ptr { nullptr };
+		~ScopedSwitchModeScratch() {
+			if (ptr) IOFree(ptr, sizeof(SwitchModeScratch));
+		}
+	} modeScratchGuard { static_cast<SwitchModeScratch *>(IOMalloc(sizeof(SwitchModeScratch))) };
+	if (!modeScratchGuard.ptr) return false;
+	bzero(modeScratchGuard.ptr, sizeof(SwitchModeScratch));
+	ActiveSecondarySlot &sl = modeScratchGuard.ptr->sl;
+	sl.otg = 0xFFFFFFFFu;
+	sl.hubp = 0xFFFFFFFFu;
 	IOLockLock(gAutoLock);
 	if (gActiveSlots[displayIndex - 1u].active) {
 		sl = gActiveSlots[displayIndex - 1u];
@@ -3424,10 +3496,25 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch) {
 			break;
 		}
-		PrimaryPlanContext pctx {};
+		struct PipeBppScratch {
+			PrimaryPlanContext pctx;
+			rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams];
+			ActiveSecondarySlot activeSnap[kMaxSecondarySlots];
+		};
+		struct ScopedPipeBppScratch {
+			PipeBppScratch *ptr { nullptr };
+			~ScopedPipeBppScratch() {
+				if (ptr) IOFree(ptr, sizeof(PipeBppScratch));
+			}
+		} bppScratchGuard { static_cast<PipeBppScratch *>(IOMalloc(sizeof(PipeBppScratch))) };
+		if (!bppScratchGuard.ptr) {
+			break;
+		}
+		bzero(bppScratchGuard.ptr, sizeof(PipeBppScratch));
+		PrimaryPlanContext &pctx = bppScratchGuard.ptr->pctx;
 		capture_primary_plan_context(owner, &pctx);
 
-		rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams] {};
+		rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = bppScratchGuard.ptr->specs;
 		uint32_t specOtgs[rdna4dml::kMaxStreams] {};
 		uint32_t nSpecs = 0u;
 		uint32_t targetSpecIdx = 0xFFFFFFFFu;
@@ -3443,7 +3530,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		if (dispIdx == 0u) targetSpecIdx = nSpecs;
 		++nSpecs;
 
-		ActiveSecondarySlot activeSnap[kMaxSecondarySlots] {};
+		ActiveSecondarySlot (&activeSnap)[kMaxSecondarySlots] = bppScratchGuard.ptr->activeSnap;
 		uint32_t snapCount = 0u;
 		if (gAutoLock) {
 			IOLockLock(gAutoLock);

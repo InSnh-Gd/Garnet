@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "dcn41_det_pure.h"
 #include "dcn41_dml21_bridge.h"
@@ -341,11 +342,30 @@ inline uint32_t secondary_det_total(const JointPlan &plan, uint32_t primaryDispl
 	return total;
 }
 
+inline void reset_joint_plan(JointPlan *out) {
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	out->topoStatus = rdna4multi::AllocStatus::InvalidArgs;
+	out->topoPlan.status = rdna4multi::AllocStatus::InvalidArgs;
+	out->topoPlan.totalMallCabWays = rdna4mall::kDoesNotFit;
+	for (uint32_t i = 0u; i < rdna4multi::kMaxDisplays; ++i) {
+		auto &h = out->topoPlan.heads[i];
+		h.otg = rdna4multi::kPipeNone;
+		h.hubp = rdna4multi::kPipeNone;
+		h.dpp = rdna4multi::kPipeNone;
+		h.mpcc = rdna4multi::kPipeNone;
+		h.opp = rdna4multi::kPipeNone;
+		h.dig = rdna4multi::kPipeNone;
+		h.partnerPipe = rdna4multi::kPipeNone;
+		h.mallCabWays = rdna4mall::kDoesNotFit;
+	}
+}
+
 // Run a single joint rdna4dml::solve(count = 1..4) across all active displays plus the
 // candidate head, enforcing primary-first non-disruptive arbitration and global CRB/clock
 // ceilings before any display hardware register is touched.
 // Callers in kernel context must supply heap-allocated scratchInput and scratchResult
-// to stay well below the 3 KiB per-frame stack limit.
+// to stay well below the per-frame stack limit.
 inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
                                  const HeadStreamSpec *specs,
                                  uint32_t count,
@@ -354,7 +374,7 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
                                  rdna4dml::Input *scratchInput = nullptr,
                                  rdna4dml::Result *scratchResult = nullptr) {
 	if (!out) return false;
-	*out = JointPlan {};
+	reset_joint_plan(out);
 	auto failAt = [&](FailStage stage, uint32_t headIdx = 0u, uint32_t detail = 0u) -> bool {
 		out->failStage = stage;
 		out->failHeadIndex = headIdx;
@@ -397,14 +417,12 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 		dmlIn->count = 0u;
 		dmlIn->enableFams2 = false;
 		dmlIn->enableSubVp = false;
-		for (uint32_t i = 0u; i < rdna4dml::kMaxStreams; ++i) {
-			dmlIn->streams[i] = rdna4dml::Stream {};
-		}
+		memset(dmlIn->streams, 0, sizeof(dmlIn->streams));
 	} else {
-		*dmlIn = rdna4dml::Input {};
+		memset(dmlIn, 0, sizeof(*dmlIn));
 		dmlIn->soc = soc;
 	}
-	*dmlOut = rdna4dml::Result {};
+	memset(dmlOut, 0, sizeof(*dmlOut));
 	dmlIn->count = count;
 	// Multi-head always disarms FAMS2/SubVP so CRB/MALL and clocks stay deterministic.
 	dmlIn->enableFams2 = false;

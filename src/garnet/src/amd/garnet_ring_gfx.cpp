@@ -278,7 +278,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
     constexpr uint32_t kGfxPktCap = 448u;
-    uint32_t pkt[kGfxPktCap];
+    static uint32_t gGfxPktScratch[kGfxPktCap];
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
@@ -288,6 +288,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
+        uint32_t *const pkt = gGfxPktScratch;
         if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
             return kIOReturnAborted;
         }

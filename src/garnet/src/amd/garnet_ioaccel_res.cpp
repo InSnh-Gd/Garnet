@@ -1348,39 +1348,45 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
             entry.retireGfxSeq = gfxE;
             entry.retireKcqSeq = kcqE;
 
-            PurePooledVram evicted[kVramRecyclePoolCap] {};
-            uint32_t nEvicted = 0u;
-            uint32_t nDefer = 0u;
-            bool pooled = false;
-            bool freedAny = false;
-            {
-                ScopedLock vp(gVramPoolLock);
-                deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-                drain_zero_quarantine_locked();
-                if (n1c_hung()) {
-                    gRecyclePool.discard_on_hang();
-                    gZeroQuarantine.discard_on_hang();
+            constexpr size_t kEvictedBytes = sizeof(PurePooledVram) * kVramRecyclePoolCap;
+            auto *evicted = static_cast<PurePooledVram *>(IOMalloc(kEvictedBytes));
+            if (evicted) {
+                bzero(evicted, kEvictedBytes);
+                uint32_t nEvicted = 0u;
+                uint32_t nDefer = 0u;
+                bool pooled = false;
+                bool freedAny = false;
+                {
+                    ScopedLock vp(gVramPoolLock);
+                    deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+                    drain_zero_quarantine_locked();
+                    if (n1c_hung()) {
+                        gRecyclePool.discard_on_hang();
+                        gZeroQuarantine.discard_on_hang();
+                        IOFree(evicted, kEvictedBytes);
+                        IOFree(bo, sizeof(GarnetSharedVramBo));
+                        return;
+                    }
+                    pooled = gRecyclePool.retire_push(entry, evicted, &nEvicted, kVramRecyclePoolCap);
+                    const uint64_t gfxR = gfx_seq_read();
+                    const uint64_t kcqR = kcq_seq_read();
+                    for (uint32_t i = 0u; i < nEvicted; ++i) {
+                        if (gfxR >= evicted[i].retireGfxSeq && kcqR >= evicted[i].retireKcqSeq) {
+                            free_retired_pooled_locked(evicted[i]);
+                            freedAny = true;
+                        } else {
+                            if (nDefer != i) evicted[nDefer] = evicted[i];
+                            ++nDefer;
+                        }
+                    }
+                    if (freedAny) telemetry_v2_sync_vram(gCtx);
+                }
+                defer_pooled_list_unlocked(evicted, nDefer);
+                IOFree(evicted, kEvictedBytes);
+                if (pooled) {
                     IOFree(bo, sizeof(GarnetSharedVramBo));
                     return;
                 }
-                pooled = gRecyclePool.retire_push(entry, evicted, &nEvicted, kVramRecyclePoolCap);
-                const uint64_t gfxR = gfx_seq_read();
-                const uint64_t kcqR = kcq_seq_read();
-                for (uint32_t i = 0u; i < nEvicted; ++i) {
-                    if (gfxR >= evicted[i].retireGfxSeq && kcqR >= evicted[i].retireKcqSeq) {
-                        free_retired_pooled_locked(evicted[i]);
-                        freedAny = true;
-                    } else {
-                        if (nDefer != i) evicted[nDefer] = evicted[i];
-                        ++nDefer;
-                    }
-                }
-                if (freedAny) telemetry_v2_sync_vram(gCtx);
-            }
-            defer_pooled_list_unlocked(evicted, nDefer);
-            if (pooled) {
-                IOFree(bo, sizeof(GarnetSharedVramBo));
-                return;
             }
         }
         vram_reclaim_or_defer(bo->vram, !bo->vis, gfxE, kcqE, false);
@@ -3737,7 +3743,15 @@ IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
     garnet_dma::DmaTelemetrySnapshot beforeSnap {};
     dma_telemetry_snapshot(&beforeSnap);
 
-    garnet_dma::LatencyWindow benchWin {};
+    auto *benchWin = static_cast<garnet_dma::LatencyWindow *>(
+        IOMalloc(sizeof(garnet_dma::LatencyWindow)));
+    if (!benchWin) {
+        md->complete(kIODirectionInOut);
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+    bzero(benchWin, sizeof(*benchWin));
     uint64_t okCount = 0ull;
     uint64_t failCount = 0ull;
     const uint64_t tStartAll = n1c_now_ns();
@@ -3761,7 +3775,7 @@ IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
         dma_telemetry_note_readback(irc == kIOReturnSuccess, false);
         if (irc == kIOReturnSuccess) {
             ++okCount;
-            if (t1 >= t0) benchWin.record(t1 - t0);
+            if (t1 >= t0) benchWin->record(t1 - t0);
         } else {
             ++failCount;
             if (n1c_hung()) break;
@@ -3776,7 +3790,8 @@ IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
     dma_telemetry_snapshot(&afterSnap);
 
     uint64_t p50Ns = 0ull, p95Ns = 0ull;
-    benchWin.quantiles(&p50Ns, &p95Ns);
+    benchWin->quantiles(&p50Ns, &p95Ns);
+    IOFree(benchWin, sizeof(*benchWin));
 
     out[0] = (tEndAll >= tStartAll) ? (tEndAll - tStartAll) : 0ull;
     out[1] = p50Ns;

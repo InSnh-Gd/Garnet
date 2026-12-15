@@ -137,39 +137,50 @@ bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
 }
 
 void flush_deferred_flips() {
-    PendingFlipRestore rests[rdna4disp::kMaxPipes] {};
-    uint32_t nRest = 0u;
-    rdna4disp::ReleaseItem rels[kMaxDeferredFlipRel] {};
-    uint32_t nRel = 0u;
+    constexpr uint32_t kRelChunkCap = 16u;
+    for (;;) {
+        PendingFlipRestore rests[rdna4disp::kMaxPipes] {};
+        uint32_t nRest = 0u;
+        rdna4disp::ReleaseItem rels[kRelChunkCap] {};
+        uint32_t nRel = 0u;
+        bool moreRels = false;
 
-    if (IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE)) {
-        IOLockLock(lk);
-        nRest = gD.deferredRestoreCount;
-        if (nRest > rdna4disp::kMaxPipes) nRest = rdna4disp::kMaxPipes;
-        for (uint32_t i = 0u; i < nRest; ++i) rests[i] = gD.deferredRestore[i];
-        gD.deferredRestoreCount = 0u;
+        if (IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE)) {
+            IOLockLock(lk);
+            nRest = gD.deferredRestoreCount;
+            if (nRest > rdna4disp::kMaxPipes) nRest = rdna4disp::kMaxPipes;
+            for (uint32_t i = 0u; i < nRest; ++i) rests[i] = gD.deferredRestore[i];
+            gD.deferredRestoreCount = 0u;
 
-        nRel = gD.deferredRelCount;
-        if (nRel > kMaxDeferredFlipRel) nRel = kMaxDeferredFlipRel;
-        for (uint32_t i = 0u; i < nRel; ++i) rels[i] = gD.deferredRel[i];
-        gD.deferredRelCount = 0u;
-        IOLockUnlock(lk);
-    }
-
-    for (uint32_t i = 0u; i < nRest; ++i) {
-        (void)restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
-                                       rests[i].hubp, rests[i].fallbackMc,
-                                       rests[i].fallbackPitchPx, rests[i].fallbackFmt);
-    }
-    for (uint32_t i = 0u; i < nRel; ++i) {
-        if (rels[i].boToken != 0ull) {
-            if (rels[i].vmMapped) {
-                amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, rels[i].leak);
+            uint32_t avail = gD.deferredRelCount;
+            if (avail > kMaxDeferredFlipRel) avail = kMaxDeferredFlipRel;
+            nRel = (avail > kRelChunkCap) ? kRelChunkCap : avail;
+            for (uint32_t i = 0u; i < nRel; ++i) rels[i] = gD.deferredRel[i];
+            const uint32_t rem = avail - nRel;
+            for (uint32_t i = 0u; i < rem; ++i) {
+                gD.deferredRel[i] = gD.deferredRel[nRel + i];
             }
-            amdgpu::ioaccel_res::release_scanout_bo(
-                reinterpret_cast<void *>(static_cast<uintptr_t>(rels[i].boToken)),
-                rels[i].leak);
+            gD.deferredRelCount = rem;
+            moreRels = (rem != 0u);
+            IOLockUnlock(lk);
         }
+
+        for (uint32_t i = 0u; i < nRest; ++i) {
+            (void)restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
+                                           rests[i].hubp, rests[i].fallbackMc,
+                                           rests[i].fallbackPitchPx, rests[i].fallbackFmt);
+        }
+        for (uint32_t i = 0u; i < nRel; ++i) {
+            if (rels[i].boToken != 0ull) {
+                if (rels[i].vmMapped) {
+                    amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, rels[i].leak);
+                }
+                amdgpu::ioaccel_res::release_scanout_bo(
+                    reinterpret_cast<void *>(static_cast<uintptr_t>(rels[i].boToken)),
+                    rels[i].leak);
+            }
+        }
+        if (!moreRels) break;
     }
 }
 

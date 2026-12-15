@@ -179,7 +179,7 @@ BASE_FLAGS := \
 	-Wall -Os -g -MMD -MP \
 	-nostdinc -fno-builtin -fno-common -fno-stack-protector -fno-jump-tables \
 	-mkernel -mno-sse -mno-mmx -mno-80387 -mno-red-zone \
-	-Wframe-larger-than=3072 -Werror=frame-larger-than \
+	-Wframe-larger-than=1536 -Werror=frame-larger-than \
 	$(COMMON_DEFS) $(SDK_INCLUDES)
 
 CFLAGS   := -std=c11 $(BASE_FLAGS)
@@ -190,7 +190,7 @@ CXXFLAGS := -std=c++17 $(BASE_FLAGS) \
 DML_ISO_FLAGS := \
 	-msoft-float -mno-sse -mno-mmx -mno-80387 -mno-avx -mno-red-zone \
 	-fno-jump-tables -ffp-contract=off -fvisibility=hidden \
-	-Wframe-larger-than=3072 -Werror=frame-larger-than
+	-Wframe-larger-than=1536 -Werror=frame-larger-than
 
 DML_C_FLAGS := \
 	-target x86_64-apple-macos11.0 -std=c11 -Os -g -MMD -MP \

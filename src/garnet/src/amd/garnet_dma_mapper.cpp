@@ -28,7 +28,7 @@ namespace amdgpu {
 
 namespace {
 
-constexpr uint32_t kSegBatchCap = 64u;
+constexpr uint32_t kSegBatchCap = 16u;
 
 #ifdef KERNEL
 IOMapper                 *gActiveMapper     { nullptr };

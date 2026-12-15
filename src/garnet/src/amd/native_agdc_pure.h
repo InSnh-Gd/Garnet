@@ -103,7 +103,9 @@ inline uint64_t resolve_stub(const Mem &mem, uint64_t addr) {
 
 template <class Mem>
 inline AgdcResolved resolve_agdc_runtime(const Mem &mem, uint64_t mcAddr, uint32_t classSize,
-                                         uint64_t ioServiceC2, uint64_t ioServiceD2) {
+                                         uint64_t ioServiceC2, uint64_t ioServiceD2,
+                                         uint8_t *scanBuf = nullptr,
+                                         size_t scanBufCap = 0u) {
     AgdcResolved out {};
     out.status = kCodeBytes;
     if (classSize != kAgdcClassSize) {
@@ -149,7 +151,15 @@ inline AgdcResolved resolve_agdc_runtime(const Mem &mem, uint64_t mcAddr, uint32
     }
 
     const size_t winLen = static_cast<size_t>(winHi - winLo);
-    uint8_t win[kAgdcScanWindowMax] {};
+#if defined(KERNEL)
+    if (!scanBuf || scanBufCap < winLen) {
+        return out;
+    }
+    uint8_t *const win = scanBuf;
+#else
+    uint8_t stackWin[kAgdcScanWindowMax] {};
+    uint8_t *const win = (scanBuf && scanBufCap >= winLen) ? scanBuf : stackWin;
+#endif
     if (!mem.read_bytes(winLo, win, winLen)) {
         return out;
     }
