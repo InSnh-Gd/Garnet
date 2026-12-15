@@ -1478,23 +1478,138 @@ void release_cached_iova_record(CachedIovaRecord *rec, bool quarantine) {
     IOFree(rec, sizeof(CachedIovaRecord));
 }
 
+struct GartEvictKey {
+    uint64_t boKey { 0ull };
+    uint64_t mdKey { 0ull };
+};
+
+// Overwrite hardware VMID 0 GART PTEs for any paging slots referencing
+// keys[0..keyCount-1] with dummyPte (or 0ull if dummy_page_bus == 0) and flush
+// GFXHUB VMID 0 TLB strictly BEFORE unmapping the underlying AppleVTD IOVAs.
+// Must be called strictly OUTSIDE gResRegLock, gIovaCacheLock, gGartSlotLock,
+// and Ranks 0..4. Returns false if GPU is hung, busy-wait times out, or TLB
+// flush fails (caller MUST quarantine evicted records rather than unmapping).
+bool clear_gart_slots_for_keys(const GartEvictKey *keys, uint32_t keyCount) {
+    if (!keys || keyCount == 0u) return true;
+    if (!gGartSlotLock || __atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) == 0u) {
+        return true;
+    }
+    if (n1c_hung()) {
+        ScopedLock sl(gGartSlotLock);
+        for (uint32_t k = 0u; k < keyCount; ++k) {
+            if (keys[k].boKey != 0ull) {
+                gGartSlots.invalidate_key(keys[k].boKey);
+            }
+        }
+        return false;
+    }
+
+    for (uint32_t attempt = 0u; attempt < 200u; ++attempt) {
+        garnet_dma::GartClearSlot claimed[garnet_dma::kGartPagingMaxSlots] {};
+        uint32_t nClaimed = 0u;
+        bool hadBusy = false;
+        {
+            ScopedLock sl(gGartSlotLock);
+            for (uint32_t k = 0u; k < keyCount; ++k) {
+                nClaimed += gGartSlots.claim_slots_for_key(
+                    keys[k].boKey, keys[k].mdKey,
+                    claimed + nClaimed,
+                    garnet_dma::kGartPagingMaxSlots - nClaimed,
+                    &hadBusy);
+            }
+        }
+
+        if (nClaimed > 0u) {
+            bool flushOk = false;
+            if (gCtx && gCtx->dev && gCtx->gmc.inited && !n1c_hung()) {
+                const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus != 0ull)
+                                              ? ((gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                              : 0ull;
+                bool writesOk = true;
+                for (uint32_t i = 0u; i < nClaimed; ++i) {
+                    const uint64_t firstPte = (claimed[i].slotMc - gCtx->gmc.gart_start) >> kPageShift;
+                    const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
+                    const uint64_t spanBytes = static_cast<uint64_t>(claimed[i].pages) * 8ull;
+                    if (!bar0_range_ok(*gCtx->dev, pteByteOff, spanBytes)) {
+                        writesOk = false;
+                        break;
+                    }
+                    for (uint32_t p = 0u; p < claimed[i].pages; ++p) {
+                        WBAR0_64_WC(*gCtx->dev, pteByteOff + static_cast<uint64_t>(p) * 8ull, dummyPte);
+                    }
+                }
+                if (writesOk) {
+                    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+                    if (gfxGuard.ok()) {
+                        ScopedLock tlb(gTlbLock);
+                        storeFence();
+                        (void)gmc_hdp_flush(*gCtx->dev);
+                        flushOk = (gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc,
+                                                           gCtx->gmc.gfxhub, 0u, 0u) == kIOReturnSuccess);
+                    }
+                }
+            }
+            {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.finish_cleared_slots(claimed, nClaimed, flushOk);
+            }
+            if (!flushOk) {
+                return false;
+            }
+        }
+
+        if (!hadBusy) {
+            return true;
+        }
+        IOSleep(1);
+        if (n1c_hung()) return false;
+    }
+    return false;
+}
+
 void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine) {
     if (boKey == 0ull) return;
-    if (gGartSlotLock) {
-        ScopedLock sl(gGartSlotLock);
-        gGartSlots.invalidate_key(boKey);
-    }
-    if (!gIovaCacheLock) return;
-    void *evicted[16] {};
-    uint32_t nEv = 0u;
-    {
+
+    void *firstBatch[16] {};
+    uint32_t nFirst = 0u;
+    if (gIovaCacheLock) {
         ScopedLock cl(gIovaCacheLock);
         if (gIovaCacheInited) {
-            nEv = gIovaCache.invalidate_bo(boKey, evicted, 16u);
+            nFirst = gIovaCache.invalidate_bo(boKey, firstBatch, 16u);
         }
     }
-    for (uint32_t i = 0u; i < nEv; ++i) {
-        release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+
+    bool tlbOk = false;
+    if (quarantine || n1c_hung()) {
+        if (gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.invalidate_key(boKey);
+        }
+    } else {
+        const GartEvictKey key { boKey, 0ull };
+        tlbOk = clear_gart_slots_for_keys(&key, 1u);
+    }
+
+    const bool finalQuarantine = quarantine || !tlbOk || n1c_hung();
+    for (uint32_t i = 0u; i < nFirst; ++i) {
+        release_cached_iova_record(static_cast<CachedIovaRecord *>(firstBatch[i]), finalQuarantine);
+    }
+
+    if (gIovaCacheLock && nFirst == 16u) {
+        for (;;) {
+            void *more[16] {};
+            uint32_t nMore = 0u;
+            {
+                ScopedLock cl(gIovaCacheLock);
+                if (gIovaCacheInited) {
+                    nMore = gIovaCache.invalidate_bo(boKey, more, 16u);
+                }
+            }
+            if (nMore == 0u) break;
+            for (uint32_t i = 0u; i < nMore; ++i) {
+                release_cached_iova_record(static_cast<CachedIovaRecord *>(more[i]), finalQuarantine);
+            }
+        }
     }
     sync_iova_telemetry_locked(false, false);
 }
@@ -1641,14 +1756,22 @@ IOReturn acquire_paging_iova(uint64_t boKey, IOMemoryDescriptor *md, uint64_t md
                                                 evicted, 32u, &nEvicted);
     }
 
-    // Evict LRU victims strictly OUTSIDE locks (invalidate warm GART slot first!).
-    for (uint32_t i = 0u; i < nEvicted; ++i) {
-        auto *victim = static_cast<CachedIovaRecord *>(evicted[i]);
-        if (victim && gGartSlotLock) {
-            ScopedLock sl(gGartSlotLock);
-            gGartSlots.invalidate_key(victim->boKey);
+    // Evict LRU victims strictly OUTSIDE locks: clear hardware GART PTEs and flush
+    // VMID 0 TLB in one batch BEFORE unmapping any victim's AppleVTD IOVA.
+    if (nEvicted > 0u) {
+        GartEvictKey victimKeys[32] {};
+        uint32_t nKeys = 0u;
+        for (uint32_t i = 0u; i < nEvicted && nKeys < 32u; ++i) {
+            auto *victim = static_cast<CachedIovaRecord *>(evicted[i]);
+            if (victim && (victim->boKey != 0ull || victim->mdKey != 0ull)) {
+                victimKeys[nKeys++] = GartEvictKey { victim->boKey, victim->mdKey };
+            }
         }
-        release_cached_iova_record(victim, n1c_hung());
+        const bool tlbOk = clear_gart_slots_for_keys(victimKeys, nKeys);
+        const bool quarantine = !tlbOk || n1c_hung();
+        for (uint32_t i = 0u; i < nEvicted; ++i) {
+            release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+        }
     }
 
     outLease->rec       = rec;
@@ -1661,7 +1784,12 @@ IOReturn acquire_paging_iova(uint64_t boKey, IOMemoryDescriptor *md, uint64_t md
 void release_paging_iova(PagingIovaLease &lease, bool quarantine) {
     if (!lease.rec) return;
     if (lease.transient) {
-        release_cached_iova_record(lease.rec, quarantine);
+        bool tlbOk = false;
+        if (!quarantine && !n1c_hung()) {
+            const GartEvictKey key { lease.rec->boKey, lease.rec->mdKey };
+            tlbOk = clear_gart_slots_for_keys(&key, 1u);
+        }
+        release_cached_iova_record(lease.rec, quarantine || !tlbOk || n1c_hung());
         lease = PagingIovaLease {};
         return;
     }
@@ -1672,11 +1800,12 @@ void release_paging_iova(PagingIovaLease &lease, bool quarantine) {
     }
     if (evictedPayload != nullptr) {
         auto *victim = static_cast<CachedIovaRecord *>(evictedPayload);
-        if (gGartSlotLock) {
-            ScopedLock sl(gGartSlotLock);
-            gGartSlots.invalidate_key(victim->boKey);
+        bool tlbOk = false;
+        if (!quarantine && !n1c_hung()) {
+            const GartEvictKey key { victim->boKey, victim->mdKey };
+            tlbOk = clear_gart_slots_for_keys(&key, 1u);
         }
-        release_cached_iova_record(victim, quarantine || n1c_hung());
+        release_cached_iova_record(victim, quarantine || !tlbOk || n1c_hung());
     }
     lease = PagingIovaLease {};
     sync_iova_telemetry_locked(false, false);
@@ -1722,14 +1851,23 @@ IOReturn program_gart_slot_from_iova(BringupContext &ctx,
         return kIOReturnSuccess;
     }
 
+    const uint32_t clearEnd = (acq.prevHwPages > nPages) ? acq.prevHwPages : nPages;
     const uint64_t firstPte = (acq.slotMc - ctx.gmc.gart_start) >> kPageShift;
     const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
-    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(clearEnd) * 8ull)) {
         return kIOReturnNoSpace;
     }
     for (uint32_t i = 0u; i < nPages; ++i) {
         const uint64_t pte = (dma.pages[firstPage + i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
+    }
+    if (clearEnd > nPages) {
+        const uint64_t dummyPte = (ctx.gmc.dummy_page_bus != 0ull)
+                                      ? ((ctx.gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                      : 0ull;
+        for (uint32_t i = nPages; i < clearEnd; ++i) {
+            WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
+        }
     }
 
     if (acq.needTlbFlush) {
@@ -1747,6 +1885,10 @@ IOReturn program_gart_slot_from_iova(BringupContext &ctx,
     } else {
         storeFence();
         (void)gmc_hdp_flush(*ctx.dev);
+        if (acq.prevHwPages > 0u && gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.note_slot_overwritten(acq.slotIndex, nPages);
+        }
         dma_telemetry_note_tlb_flush_skipped();
     }
 
@@ -3615,14 +3757,11 @@ void shutdown() {
 void s3_evict_iova_cache() {
     (void)dma_mapper_bump_s3_epoch();
 
-    void **evicted = static_cast<void **>(
-        IOMalloc(static_cast<size_t>(garnet_dma::kLruIovaMaxEntries) * sizeof(void *)));
-    uint32_t nEvicted = 0u;
+    // Bump cache S3 epoch first so no concurrent lookup can hit pre-S3 entries.
     if (gIovaCacheLock) {
         ScopedLock cl(gIovaCacheLock);
         if (gIovaCacheInited) {
-            nEvicted = gIovaCache.evict_all_for_s3(
-                evicted, evicted ? garnet_dma::kLruIovaMaxEntries : 0u);
+            (void)gIovaCache.evict_all_for_s3(nullptr, 0u, /*bumpEpoch=*/true);
         }
     }
 
@@ -3636,15 +3775,18 @@ void s3_evict_iova_cache() {
     }
 
     // Rewrite dummy PTEs across the multi-slot GART paging arena and flush VMID 0
-    // BEFORE releasing the evicted AppleVTD IOVA mappings so zero stale PTEs survive.
+    // BEFORE releasing any evicted AppleVTD IOVA mappings so zero stale PTEs survive.
+    bool s3TlbOk = (arenaBaseMc == 0ull || arenaSlots == 0u);
     if (arenaBaseMc != 0ull && arenaSlots > 0u && gCtx && gCtx->dev &&
-        gCtx->gmc.inited && gCtx->gmc.dummy_page_bus != 0ull && !n1c_hung()) {
+        gCtx->gmc.inited && !n1c_hung()) {
         const uint64_t totalPages =
             static_cast<uint64_t>(arenaSlots) * static_cast<uint64_t>(garnet_dma::kGartPagingSlotPages);
         const uint64_t firstPte = (arenaBaseMc - gCtx->gmc.gart_start) >> kPageShift;
         const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
         if (bar0_range_ok(*gCtx->dev, pteByteOff, totalPages * 8ull)) {
-            const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+            const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus != 0ull)
+                                          ? ((gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                          : 0ull;
             for (uint64_t i = 0ull; i < totalPages; ++i) {
                 WBAR0_64_WC(*gCtx->dev, pteByteOff + i * 8ull, dummyPte);
             }
@@ -3653,7 +3795,8 @@ void s3_evict_iova_cache() {
                 ScopedLock tlb(gTlbLock);
                 storeFence();
                 (void)gmc_hdp_flush(*gCtx->dev);
-                (void)gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, 0u, 0u);
+                s3TlbOk = (gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc,
+                                                   gCtx->gmc.gfxhub, 0u, 0u) == kIOReturnSuccess);
             }
         }
     }
@@ -3668,12 +3811,23 @@ void s3_evict_iova_cache() {
     }
     display_vm_teardown(n1c_hung());
 
-    const bool quarantine = n1c_hung();
-    if (evicted) {
-        for (uint32_t i = 0u; i < nEvicted; ++i) {
-            release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+    // Drain all unpinned IOVA records in stack-bounded batches (no IOMalloc needed).
+    const bool quarantine = n1c_hung() || !s3TlbOk;
+    if (gIovaCacheLock) {
+        for (;;) {
+            void *evicted[32] {};
+            uint32_t nEvicted = 0u;
+            {
+                ScopedLock cl(gIovaCacheLock);
+                if (gIovaCacheInited) {
+                    nEvicted = gIovaCache.evict_all_for_s3(evicted, 32u, /*bumpEpoch=*/false);
+                }
+            }
+            if (nEvicted == 0u) break;
+            for (uint32_t i = 0u; i < nEvicted; ++i) {
+                release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+            }
         }
-        IOFree(evicted, static_cast<size_t>(garnet_dma::kLruIovaMaxEntries) * sizeof(void *));
     }
     sync_iova_telemetry_locked(false, false);
 }
