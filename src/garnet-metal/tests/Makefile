@@ -25,6 +25,7 @@ CORE_TESTS := \
   test-core-desc-buffer \
   test-core-draw-dirty \
   test-core-dynamic-render \
+  test-core-frame-pacing \
   test-core-hazard \
   test-core-hotpath-wiring \
   test-core-memory-managed \

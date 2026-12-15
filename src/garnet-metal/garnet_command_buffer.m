@@ -15,9 +15,57 @@
 #include "garnet_sparse_internal.h"
 #include "garnet_buffer_ranges.h"
 #include "garnet_fsr3_metal.h"
+#include "core/gm_frame_pacing.h"
 #include "../garnet-fx/garnet_fx_image_plan.h"
 #include <IOSurface/IOSurface.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
+
+static gm_frame_pacing_state_t g_cbFramePacing;
+static pthread_mutex_t g_cbFramePacingMu = PTHREAD_MUTEX_INITIALIZER;
+static BOOL g_cbFramePacingEnabled = NO;
+static BOOL g_cbGameModeEnabled = NO;
+
+static inline void gm_cb_frame_pacing_ensure_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const bool isWs = rdna4_is_ws() ? true : false;
+        const char *bid = nil;
+        const char *prog = getprogname();
+        const uint32_t euid = (uint32_t)geteuid();
+        char profilePath[PATH_MAX];
+        const char *pathPtr = NULL;
+        if (!isWs && euid != 0u) {
+            NSString *nsBid = [[NSBundle mainBundle] bundleIdentifier];
+            if (nsBid) bid = [nsBid UTF8String];
+            if (gm_frame_pacing_default_profile_path(getenv("HOME"), profilePath, sizeof(profilePath))) {
+                pathPtr = profilePath;
+            }
+        }
+        gm_frame_pacing_policy_t pol;
+        gm_frame_pacing_resolve_policy(isWs, bid, prog, euid,
+                                       getenv("GARNET_FPS_CAP"),
+                                       getenv("GARNET_GAME_MODE"),
+                                       pathPtr, &pol);
+        gm_frame_pacing_init(&g_cbFramePacing, &pol);
+        g_cbFramePacingEnabled = (!pol.exempt && pol.max_fps > 0u) ? YES : NO;
+        g_cbGameModeEnabled = (!pol.exempt && pol.game_mode != 0u) ? YES : NO;
+    });
+}
+
+static inline void gm_cb_apply_game_mode_if_active(void) {
+    if (__builtin_expect(!g_cbGameModeEnabled, 1)) return;
+    gm_frame_pacing_apply_thread_qos(&g_cbFramePacing.policy);
+}
+
+static inline void gm_cb_pace_present_if_active(void) {
+    if (__builtin_expect(!g_cbFramePacingEnabled, 1)) return;
+    pthread_mutex_lock(&g_cbFramePacingMu);
+    (void)gm_frame_pacing_pace_now(&g_cbFramePacing);
+    pthread_mutex_unlock(&g_cbFramePacingMu);
+}
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
 
@@ -1373,6 +1421,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(0), @(0.0) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -1380,6 +1429,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(1), @(presentationTime) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -1387,6 +1437,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(2), @(duration) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -2770,7 +2821,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 [self rdna4RetireCompleted];
             }
         };
-        dispatch_queue_t executor = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
+        dispatch_qos_class_t submitQos = g_cbGameModeEnabled ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+        dispatch_queue_t executor = dispatch_get_global_queue(submitQos, 0);
         if (prior) dispatch_group_notify(prior, executor, submit);
         else dispatch_async(executor, submit);
         return YES;
@@ -2781,7 +2834,13 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
 }
 
 - (BOOL)rdna4SubmitCommitted:(NSError **)err GM_OBJC_DIRECT {
-    if (rdna4_is_ws()) rdna4_vs_note_submit();
+    if (rdna4_is_ws()) {
+        rdna4_vs_note_submit();
+    } else {
+        gm_cb_frame_pacing_ensure_init();
+        gm_cb_apply_game_mode_if_active();
+        if (_presentDrawables.count > 0u) gm_cb_pace_present_if_active();
+    }
 
     if (_scheduleAfterPublish && _eventDirty.count && _vk == VK_NULL_HANDLE)
         (void)[self rdna4EnsureRecording];
