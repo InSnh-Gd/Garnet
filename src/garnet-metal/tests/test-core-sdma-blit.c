@@ -343,10 +343,157 @@ static void test_transfer_queue_caps_and_timeline_sync(void) {
     mock_vk_destroy(&mv);
 }
 
+static uint64_t g_vk_b2i_regions = 0ull;
+static uint64_t g_vk_i2b_regions = 0ull;
+
+static VKAPI_ATTR void VKAPI_CALL rec_vk_b2i(VkCommandBuffer cmd,
+                                             VkBuffer src, VkImage dst, VkImageLayout lay,
+                                             uint32_t count, const VkBufferImageCopy *regions) {
+    (void)cmd; (void)src; (void)dst; (void)lay; (void)regions;
+    g_vk_b2i_regions += count;
+}
+
+static VKAPI_ATTR void VKAPI_CALL rec_vk_i2b(VkCommandBuffer cmd,
+                                             VkImage src, VkImageLayout lay, VkBuffer dst,
+                                             uint32_t count, const VkBufferImageCopy *regions) {
+    (void)cmd; (void)src; (void)lay; (void)dst; (void)regions;
+    g_vk_i2b_regions += count;
+}
+
+typedef struct {
+    uint64_t calls;
+    uint32_t total_rows;
+    int      fail_at;
+} bt_async_rec_t;
+
+static int test_bt_async_cb(void *ctx,
+                            const gm_sdma_buf_tex_req_t *req,
+                            const VkBufferImageCopy *region,
+                            uint64_t seg_index,
+                            uint64_t seg_total) {
+    (void)req;
+    bt_async_rec_t *r = (bt_async_rec_t *)ctx;
+    assert(seg_index == r->calls && seg_index < seg_total);
+    if (r->fail_at >= 0 && (uint64_t)r->fail_at == seg_index) return -EAGAIN;
+    r->calls++;
+    r->total_rows += region->imageExtent.height;
+    return 0;
+}
+
+static void test_buf_tex_async_routing_and_timeline_handoff(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.cmd_copy_buffer_to_image = rec_vk_b2i;
+    vk.cmd_copy_image_to_buffer = rec_vk_i2b;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    memset(&cb, 0, sizeof(cb));
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x7001u;
+    const VkBuffer buf = (VkBuffer)(uintptr_t)0x7101u;
+    const VkImage img = (VkImage)(uintptr_t)0x7201u;
+
+    gm_sdma_blit_caps_t caps = gm_sdma_blit_caps_from_device(&dev, GARNET_SDMA_RING_F_KERNEL_ASYNC, false);
+    gm_sdma_blit_caps_t caps_off = gm_sdma_blit_caps_from_device(&dev, GARNET_SDMA_RING_F_KERNEL_ASYNC, true);
+
+    /* 1. < 1 MiB (256x256 RGBA8 = 256 KiB) stays on inline fallback. */
+    gm_sdma_buf_tex_req_t small_req = {
+        .dir = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf = buf, .buf_off = 0ull, .buf_len = 1ull << 20,
+        .bytes_per_row = 256u * 4u, .bytes_per_image = 256u * 256u * 4u,
+        .img = img, .img_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .width = 256u, .height = 256u, .depth = 1u, .bpp = 4u, .block_dim = 1u, .sample_count = 1u,
+    };
+    gm_sdma_buf_tex_plan_t plan = gm_sdma_blit_plan_buf_tex(&caps, &small_req);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.reason == GM_SDMA_REASON_BELOW_THRESHOLD);
+    assert(!plan.needs_timeline_handoff);
+
+    /* 2. >= 1 MiB (1024x1024 RGBA8 = 4 MiB) routes to ASYNC_SDMA with timeline handoff. */
+    gm_sdma_buf_tex_req_t med_req = small_req;
+    med_req.buf_len = 64ull << 20;
+    med_req.width = 1024u; med_req.height = 1024u;
+    med_req.bytes_per_row = 1024u * 4u; med_req.bytes_per_image = 4ull << 20;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &med_req);
+    assert(plan.route == GM_SDMA_ROUTE_ASYNC_SDMA && plan.reason == GM_SDMA_REASON_OK);
+    assert(plan.needs_timeline_handoff && plan.total_bytes == (4ull << 20) && plan.segment_count == 1ull);
+
+    /* GARNET_NO_ASYNC_SDMA=1 kill-switch forces inline fallback. */
+    plan = gm_sdma_blit_plan_buf_tex(&caps_off, &med_req);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.reason == GM_SDMA_REASON_NO_ASYNC_ENGINE);
+
+    /* 3. > 16 MiB (4096x2048 RGBA8 = 32 MiB) splits into 2x 16 MiB row-band segments for both directions. */
+    gm_sdma_buf_tex_req_t big_b2t = med_req;
+    big_b2t.width = 4096u; big_b2t.height = 2048u;
+    big_b2t.bytes_per_row = 4096u * 4u; big_b2t.bytes_per_image = 32ull << 20;
+    gm_sdma_blit_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    g_vk_b2i_regions = 0ull;
+    g_vk_i2b_regions = 0ull;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &big_b2t, NULL, NULL, &stats, &plan));
+    assert(plan.route == GM_SDMA_ROUTE_ASYNC_SDMA && plan.segment_count == 2ull && plan.rows_per_chunk == 1024u);
+    assert(g_vk_b2i_regions == 2ull && stats.async_copies == 1ull && stats.async_segments == 2ull);
+
+    /* TEX_TO_BUF direction with async callback + partial failure fallback. */
+    gm_sdma_buf_tex_req_t big_t2b = big_b2t;
+    big_t2b.dir = GM_SDMA_DIR_TEX_TO_BUF;
+    big_t2b.img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    bt_async_rec_t rec = { .calls = 0u, .total_rows = 0u, .fail_at = 1 };
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &big_t2b, test_bt_async_cb, &rec, &stats, &plan));
+    assert(rec.calls == 1u && rec.total_rows == 1024u && g_vk_i2b_regions == 1ull);
+
+    /* 4. 3D texture (512x512x4 RGBA8 = 4 MiB) segments cleanly per depth slice. */
+    gm_sdma_buf_tex_req_t req3d = med_req;
+    req3d.is_3d = true; req3d.width = 512u; req3d.height = 512u; req3d.depth = 4u;
+    req3d.bytes_per_row = 512u * 4u; req3d.bytes_per_image = 1ull << 20;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &req3d);
+    assert(plan.route == GM_SDMA_ROUTE_ASYNC_SDMA && plan.segment_count == 4ull && plan.total_bytes == (4ull << 20));
+
+    /* 5. Fallback edges: depth-stencil, multisample, unaligned offset, host-only. */
+    gm_sdma_buf_tex_req_t edge = med_req;
+    edge.is_depth_stencil = true;
+    assert(gm_sdma_blit_plan_buf_tex(&caps, &edge).reason == GM_SDMA_REASON_UNSUPPORTED_IMG);
+    edge = med_req; edge.sample_count = 4u;
+    assert(gm_sdma_blit_plan_buf_tex(&caps, &edge).reason == GM_SDMA_REASON_UNSUPPORTED_IMG);
+    edge = med_req; edge.buf_off = 2u;
+    assert(gm_sdma_blit_plan_buf_tex(&caps, &edge).reason == GM_SDMA_REASON_UNALIGNED);
+    edge = med_req; edge.host_only = true;
+    assert(gm_sdma_blit_plan_buf_tex(&caps, &edge).reason == GM_SDMA_REASON_HOST_ONLY);
+
+    /* 6. Fail-closed rejections: dst_read_only (-EACCES) and OOB (-ERANGE). */
+    gm_sdma_buf_tex_req_t ro = med_req; ro.dst_read_only = true;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &ro);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -EACCES);
+
+    gm_sdma_buf_tex_req_t oob = med_req; oob.buf_len = 2ull << 20;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &oob);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* 7. Timeline-semaphore handoff helper validates monotonic signal > wait and submits on transfer queue. */
+    const VkSemaphore tsem = (VkSemaphore)(uintptr_t)0x7301u;
+    assert(gm_sdma_blit_submit_buf_tex_handoff(&dev, cmd, tsem, 5ull, 5ull, VK_NULL_HANDLE) ==
+           VK_ERROR_INITIALIZATION_FAILED);
+    assert(gm_sdma_blit_submit_buf_tex_handoff(&dev, cmd, VK_NULL_HANDLE, 0ull, 6ull, VK_NULL_HANDLE) ==
+           VK_ERROR_INITIALIZATION_FAILED);
+    assert(gm_sdma_blit_submit_buf_tex_handoff(&dev, cmd, tsem, 5ull, 6ull, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(mv.submit_calls == 1u);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_transfer_queue_discovery_and_killswitch();
     test_routing_segmentation_and_edges();
     test_transfer_queue_caps_and_timeline_sync();
+    test_buf_tex_async_routing_and_timeline_handoff();
     printf("PASS test-core-sdma-blit\n");
     return 0;
 }

@@ -290,8 +290,23 @@ bool     gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bo
 void     gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes);
 void     gm_memory_pool_account_vram(gm_memory_pool_t *p, int64_t delta_bytes);
 
+/* Full-BAR MLX compute weight VRAM residency policy (zero SKU hardcoding):
+ * active on non-WS devices whose real queried host-visible VRAM >= 1 GiB,
+ * default-ON with kill-switch GARNET_MLX_VRAM_RESIDENCY=0 restoring GTT. */
+#define GM_MLX_FULL_BAR_MIN_BYTES       (1ull << 30)
+#define GM_MLX_VRAM_RESIDENCY_MIN_BYTES (64ull << 10)
+
+bool gm_mlx_vram_residency_env_enabled(const char *env_val);
+bool gm_mlx_vram_residency_active(const gm_vk_device_t *vkd, bool env_enabled);
+
 /* Heap placement policy: Private -> DEVICE_LOCAL VRAM; Shared/Managed -> cached GTT,
- * or Full-BAR BAR0 VRAM for large non-WS Shared heaps within budget (with GTT fallback). */
+ * or Full-BAR BAR0 VRAM for eligible non-WS Shared/Managed heaps within budget (with GTT fallback). */
+gm_heap_placement_t gm_heap_plan_placement_mlx(const gm_vk_device_t *vkd,
+                                               uint64_t vram_used_bytes,
+                                               uint32_t storage_mode,
+                                               uint32_t heap_type,
+                                               uint64_t requested_size,
+                                               bool mlx_vram_residency);
 gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
                                                     uint64_t vram_used_bytes,
                                                     uint32_t storage_mode,
@@ -358,6 +373,15 @@ typedef struct {
     bool                     allow_oom_fallback;
 } gm_shared_buf_plan_t;
 
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mlx(const gm_vk_device_t *vkd,
+                                                         uint64_t vram_used_bytes,
+                                                         uint32_t mem_type_bits,
+                                                         bool in_heap,
+                                                         uint32_t storage_mode,
+                                                         uint64_t length,
+                                                         gm_shared_vram_mode_t mode,
+                                                         bool mlx_vram_residency);
+
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *vkd,
                                                           uint64_t vram_used_bytes,
                                                           uint32_t mem_type_bits,
@@ -380,6 +404,18 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
                                                      uint32_t storage_mode,
                                                      uint64_t length,
                                                      bool force_shared_vram);
+
+VkResult gm_memory_pool_alloc_shared_buffer_mlx(gm_memory_pool_t *p,
+                                                uint32_t mem_type_bits,
+                                                bool in_heap,
+                                                uint32_t storage_mode,
+                                                uint64_t length,
+                                                uint64_t align,
+                                                gm_shared_vram_mode_t mode,
+                                                bool mlx_vram_residency,
+                                                bool zero_fill,
+                                                gm_mem_alloc_t *out,
+                                                bool *fell_back_out);
 
 VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
                                                  uint32_t mem_type_bits,

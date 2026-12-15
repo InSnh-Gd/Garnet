@@ -287,3 +287,322 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
     }
     return r;
 }
+
+/* ---- Async Buffer <-> Texture Transfer Routing & Timeline Handoff ---- */
+
+static void gm_sdma_fill_buf_img_region(const gm_sdma_buf_tex_req_t *req,
+                                        uint64_t buf_off,
+                                        int32_t oy,
+                                        int32_t oz,
+                                        uint32_t h,
+                                        uint32_t d,
+                                        VkBufferImageCopy *out) {
+    const uint32_t bd = req->block_dim ? req->block_dim : 1u;
+    const uint32_t bpp = req->bpp ? req->bpp : 4u;
+    const bool multi_depth = req->is_3d && d > 1u;
+    *out = (VkBufferImageCopy){
+        .bufferOffset = (VkDeviceSize)buf_off,
+        .bufferRowLength = req->bytes_per_row ? (uint32_t)((req->bytes_per_row / bpp) * bd) : 0u,
+        .bufferImageHeight = (multi_depth && req->bytes_per_row && req->bytes_per_image)
+                                 ? (uint32_t)((req->bytes_per_image / req->bytes_per_row) * bd)
+                                 : 0u,
+        .imageSubresource = {
+            .aspectMask = req->aspect_mask ? req->aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = req->mip_level,
+            .baseArrayLayer = req->array_slice,
+            .layerCount = 1u,
+        },
+        .imageOffset = { req->origin_x, oy, oz },
+        .imageExtent = { req->width ? req->width : 1u, h ? h : 1u, d ? d : 1u },
+    };
+}
+
+gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps,
+                                                 const gm_sdma_buf_tex_req_t *req) {
+    gm_sdma_buf_tex_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+
+    if (!req) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_INVALID_ARGS;
+        plan.err_code = -EINVAL;
+        return plan;
+    }
+    if (req->dst_read_only) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_DST_READ_ONLY;
+        plan.err_code = -EACCES;
+        return plan;
+    }
+    if (req->buf == VK_NULL_HANDLE || req->img == VK_NULL_HANDLE ||
+        req->width == 0u || req->height == 0u || req->depth == 0u || req->bpp == 0u) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_INVALID_ARGS;
+        plan.err_code = -EINVAL;
+        return plan;
+    }
+
+    const uint32_t bd = req->block_dim ? req->block_dim : 1u;
+    const uint64_t row_blocks = ((uint64_t)req->width + (uint64_t)(bd - 1u)) / (uint64_t)bd;
+    const uint64_t col_blocks = ((uint64_t)req->height + (uint64_t)(bd - 1u)) / (uint64_t)bd;
+    if (row_blocks == 0ull || col_blocks == 0ull ||
+        row_blocks > UINT64_MAX / (uint64_t)req->bpp) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t min_row_bytes = row_blocks * (uint64_t)req->bpp;
+    const uint64_t row_bytes = req->bytes_per_row ? req->bytes_per_row : min_row_bytes;
+    if (row_bytes < min_row_bytes || col_blocks > UINT64_MAX / row_bytes) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t single_slice_bytes = col_blocks * row_bytes;
+    const uint64_t slice_bytes = (req->depth > 1u && req->bytes_per_image > 0ull)
+        ? req->bytes_per_image
+        : single_slice_bytes;
+    if (req->depth > 1u && slice_bytes < single_slice_bytes) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    uint64_t total_bytes = single_slice_bytes;
+    if (req->depth > 1u) {
+        const uint64_t prior_slices = (uint64_t)(req->depth - 1u);
+        if (prior_slices > (UINT64_MAX - single_slice_bytes) / slice_bytes) {
+            plan.route = GM_SDMA_ROUTE_REJECT;
+            plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        total_bytes = prior_slices * slice_bytes + single_slice_bytes;
+    }
+    if (req->buf_off > req->buf_len || total_bytes > req->buf_len - req->buf_off) {
+        plan.route = GM_SDMA_ROUTE_REJECT;
+        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+
+    plan.total_bytes = total_bytes;
+    plan.row_stride_bytes = row_bytes;
+    plan.slice_stride_bytes = slice_bytes;
+    plan.rows_per_chunk = req->height;
+    plan.segment_count = 1ull;
+
+    if (req->host_only) {
+        plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
+        plan.reason = GM_SDMA_REASON_HOST_ONLY;
+        return plan;
+    }
+    if (req->is_depth_stencil || req->sample_count > 1u) {
+        plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
+        plan.reason = GM_SDMA_REASON_UNSUPPORTED_IMG;
+        return plan;
+    }
+    if ((req->buf_off & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull ||
+        (row_bytes & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull ||
+        (req->depth > 1u && (slice_bytes & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull)) {
+        plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
+        plan.reason = GM_SDMA_REASON_UNALIGNED;
+        return plan;
+    }
+
+    const bool async_enabled = caps && !caps->disabled_by_env &&
+        (((caps->sdma_ring_flags & GARNET_SDMA_RING_F_KERNEL_ASYNC) != 0u) ||
+         caps->has_vk_transfer_queue);
+    if (!async_enabled) {
+        plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
+        plan.reason = GM_SDMA_REASON_NO_ASYNC_ENGINE;
+        return plan;
+    }
+
+    const uint64_t min_bytes = (caps && caps->async_min_bytes > 0ull)
+        ? caps->async_min_bytes
+        : GM_SDMA_BLIT_ASYNC_MIN_BYTES;
+    if (total_bytes < min_bytes) {
+        plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
+        plan.reason = GM_SDMA_REASON_BELOW_THRESHOLD;
+        return plan;
+    }
+
+    const uint64_t chunk_bytes = gm_sdma_effective_chunk_bytes(caps);
+    plan.route = GM_SDMA_ROUTE_ASYNC_SDMA;
+    plan.reason = GM_SDMA_REASON_OK;
+    plan.needs_timeline_handoff = true;
+    if (req->depth > 1u) {
+        /* 3D textures segment cleanly along whole depth slices. */
+        plan.rows_per_chunk = req->height;
+        plan.segment_count = (uint64_t)req->depth;
+    } else {
+        uint64_t blk_rows = chunk_bytes / row_bytes;
+        if (blk_rows == 0ull) blk_rows = 1ull;
+        uint64_t px_rows = blk_rows * (uint64_t)bd;
+        if (px_rows > (uint64_t)req->height) px_rows = (uint64_t)req->height;
+        plan.rows_per_chunk = (uint32_t)px_rows;
+        plan.segment_count = ((uint64_t)req->height + px_rows - 1ull) / px_rows;
+    }
+    return plan;
+}
+
+static void gm_sdma_emit_vk_buf_tex(gm_vk_device_t *vkd,
+                                    VkCommandBuffer cmd,
+                                    const gm_sdma_buf_tex_req_t *req,
+                                    uint32_t count,
+                                    const VkBufferImageCopy *regions) {
+    if (!vkd || count == 0u || !regions) return;
+    if (req->dir == GM_SDMA_DIR_BUF_TO_TEX) {
+        if (vkd->vk.cmd_copy_buffer_to_image) {
+            vkd->vk.cmd_copy_buffer_to_image(cmd, req->buf, req->img, req->img_layout, count, regions);
+        }
+    } else {
+        if (vkd->vk.cmd_copy_image_to_buffer) {
+            vkd->vk.cmd_copy_image_to_buffer(cmd, req->img, req->img_layout, req->buf, count, regions);
+        }
+    }
+}
+
+bool gm_sdma_blit_record_buf_tex(gm_vk_device_t *vkd,
+                                 gm_cb_state_t *cb,
+                                 VkCommandBuffer cmd,
+                                 const gm_sdma_blit_caps_t *caps,
+                                 const gm_sdma_buf_tex_req_t *req,
+                                 gm_sdma_async_buf_tex_fn async_fn,
+                                 void *async_ctx,
+                                 gm_sdma_blit_stats_t *stats_out,
+                                 gm_sdma_buf_tex_plan_t *plan_out) {
+    gm_sdma_buf_tex_plan_t plan = gm_sdma_blit_plan_buf_tex(caps, req);
+    if (plan_out) *plan_out = plan;
+
+    if (!vkd || !cb || cb->status == GM_CB_STATUS_ERROR || cmd == VK_NULL_HANDLE) {
+        if (stats_out) stats_out->rejected_copies++;
+        return false;
+    }
+    if (plan.route == GM_SDMA_ROUTE_REJECT) {
+        if (plan.err_code == -EACCES || plan.err_code == -ERANGE) {
+            gm_cb_fail(cb, plan.err_code);
+        }
+        if (stats_out) stats_out->rejected_copies++;
+        return false;
+    }
+
+    if (plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK) {
+        VkBufferImageCopy bic;
+        gm_sdma_fill_buf_img_region(req, req->buf_off, req->origin_y, req->origin_z,
+                                    req->height, req->depth, &bic);
+        gm_sdma_emit_vk_buf_tex(vkd, cmd, req, 1u, &bic);
+        cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+        if (stats_out) {
+            stats_out->fallback_copies++;
+            stats_out->fallback_bytes += plan.total_bytes;
+        }
+        return true;
+    }
+
+    /* GM_SDMA_ROUTE_ASYNC_SDMA: emit segmented 2D row-bands or 3D slices. */
+    const uint32_t bd = req->block_dim ? req->block_dim : 1u;
+    VkBufferImageCopy batch[GM_SDMA_BLIT_REGION_BATCH];
+    uint32_t batch_n = 0u;
+    uint64_t seg_idx = 0u;
+
+    if (req->depth > 1u) {
+        for (uint32_t z = 0u; z < req->depth; ++z) {
+            VkBufferImageCopy bic;
+            const uint64_t off = req->buf_off + (uint64_t)z * plan.slice_stride_bytes;
+            gm_sdma_fill_buf_img_region(req, off, req->origin_y, req->origin_z + (int32_t)z,
+                                        req->height, 1u, &bic);
+            if (async_fn) {
+                if (async_fn(async_ctx, req, &bic, seg_idx, plan.segment_count) != 0) {
+                    /* Safe inline fallback for remaining slices. */
+                    VkBufferImageCopy rem;
+                    gm_sdma_fill_buf_img_region(req, off, req->origin_y, req->origin_z + (int32_t)z,
+                                                req->height, req->depth - z, &rem);
+                    gm_sdma_emit_vk_buf_tex(vkd, cmd, req, 1u, &rem);
+                    cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+                    if (stats_out) {
+                        const uint64_t done_bytes = (uint64_t)z * plan.slice_stride_bytes;
+                        stats_out->async_bytes += done_bytes;
+                        stats_out->async_segments += seg_idx;
+                        stats_out->fallback_copies++;
+                        stats_out->fallback_bytes += (plan.total_bytes - done_bytes);
+                    }
+                    return true;
+                }
+            } else {
+                batch[batch_n++] = bic;
+                if (batch_n == GM_SDMA_BLIT_REGION_BATCH) {
+                    gm_sdma_emit_vk_buf_tex(vkd, cmd, req, batch_n, batch);
+                    batch_n = 0u;
+                }
+            }
+            seg_idx++;
+        }
+    } else {
+        uint32_t y = 0u;
+        while (y < req->height) {
+            const uint32_t rem_h = req->height - y;
+            const uint32_t chunk_h = (rem_h > plan.rows_per_chunk) ? plan.rows_per_chunk : rem_h;
+            const uint64_t off = req->buf_off + ((uint64_t)y / (uint64_t)bd) * plan.row_stride_bytes;
+            VkBufferImageCopy bic;
+            gm_sdma_fill_buf_img_region(req, off, req->origin_y + (int32_t)y, req->origin_z,
+                                        chunk_h, 1u, &bic);
+            if (async_fn) {
+                if (async_fn(async_ctx, req, &bic, seg_idx, plan.segment_count) != 0) {
+                    VkBufferImageCopy rem;
+                    gm_sdma_fill_buf_img_region(req, off, req->origin_y + (int32_t)y, req->origin_z,
+                                                rem_h, 1u, &rem);
+                    gm_sdma_emit_vk_buf_tex(vkd, cmd, req, 1u, &rem);
+                    cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+                    if (stats_out) {
+                        const uint64_t done_bytes = ((uint64_t)y / (uint64_t)bd) * plan.row_stride_bytes;
+                        stats_out->async_bytes += done_bytes;
+                        stats_out->async_segments += seg_idx;
+                        stats_out->fallback_copies++;
+                        stats_out->fallback_bytes += (plan.total_bytes - done_bytes);
+                    }
+                    return true;
+                }
+            } else {
+                batch[batch_n++] = bic;
+                if (batch_n == GM_SDMA_BLIT_REGION_BATCH) {
+                    gm_sdma_emit_vk_buf_tex(vkd, cmd, req, batch_n, batch);
+                    batch_n = 0u;
+                }
+            }
+            y += chunk_h;
+            seg_idx++;
+        }
+    }
+    if (batch_n > 0u) {
+        gm_sdma_emit_vk_buf_tex(vkd, cmd, req, batch_n, batch);
+    }
+
+    cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+    if (stats_out) {
+        stats_out->async_copies++;
+        stats_out->async_bytes += plan.total_bytes;
+        stats_out->async_segments += seg_idx;
+    }
+    return true;
+}
+
+VkResult gm_sdma_blit_submit_buf_tex_handoff(gm_vk_device_t *vkd,
+                                             VkCommandBuffer transfer_cmd,
+                                             VkSemaphore timeline_sem,
+                                             uint64_t wait_val,
+                                             uint64_t signal_val,
+                                             VkFence fence) {
+    if (!vkd || !vkd->ok || transfer_cmd == VK_NULL_HANDLE)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (timeline_sem == VK_NULL_HANDLE || signal_val == 0ull || signal_val <= wait_val)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return gm_sdma_blit_submit_transfer(vkd, transfer_cmd,
+                                        wait_val > 0ull ? timeline_sem : VK_NULL_HANDLE,
+                                        wait_val,
+                                        timeline_sem, signal_val,
+                                        fence);
+}

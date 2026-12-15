@@ -886,6 +886,25 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 /* ---- GarnetDevice Production ObjC ABI Shell ---- */
+/* Non-nil MTLArchitecture fallback so clients such as MLX reading
+ * device.architecture.name.UTF8String never dereference nil. */
+@interface RDNA4Architecture : NSObject <NSCopying> {
+    NSString *_archName;
+}
+- (instancetype)initWithArchName:(NSString *)archName;
+- (NSString *)name;
+@end
+
+@implementation RDNA4Architecture
+- (instancetype)initWithArchName:(NSString *)archName {
+    self = [super init];
+    if (self) _archName = (archName.length ? [archName copy] : @"amdgpu_gfx12");
+    return self;
+}
+- (NSString *)name { return _archName ?: @"amdgpu_gfx12"; }
+- (id)copyWithZone:(NSZone *)zone { (void)zone; return self; }
+@end
+
 @implementation GarnetDevice
 
 + (void)load {
@@ -1105,6 +1124,40 @@ static BOOL gm_device_mock_or_test_mode(void) {
         archObj = a;
     });
     return archObj;
+}
+
+- (id)architecture {
+    Class sc = [MTLIOAccelDevice class];
+    if ([sc instancesRespondToSelector:@selector(architecture)]) {
+        struct objc_super sup = { self, sc };
+        id native = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, @selector(architecture));
+        if (native && [native respondsToSelector:@selector(name)]) {
+            id nm = ((id (*)(id, SEL))objc_msgSend)(native, @selector(name));
+            if ([nm isKindOfClass:NSString.class] && [(NSString *)nm length] > 0u) {
+                return native;
+            }
+        }
+    }
+    static id fallbackArch = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *archName = @"amdgpu_gfx12";
+        Class cls = objc_getClass("MTLArchitecture");
+        SEL initName = sel_registerName("initWithName:");
+        if (cls && [cls instancesRespondToSelector:initName]) {
+            id built = ((id (*)(id, SEL, id))objc_msgSend)([cls alloc], initName, archName);
+            if (built && [built respondsToSelector:@selector(name)]) {
+                id nm = ((id (*)(id, SEL))objc_msgSend)(built, @selector(name));
+                if ([nm isKindOfClass:NSString.class] && [(NSString *)nm length] > 0u) {
+                    fallbackArch = built;
+                }
+            }
+        }
+        if (!fallbackArch) {
+            fallbackArch = [[RDNA4Architecture alloc] initWithArchName:archName];
+        }
+    });
+    return fallbackArch;
 }
 
 /* ---- Device Identity & Capabilities ---- */

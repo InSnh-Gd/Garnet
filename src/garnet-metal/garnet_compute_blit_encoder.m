@@ -2344,6 +2344,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     static BOOL s_disabled = YES;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *noAsync = garnet_getenv("GARNET_NO_ASYNC_SDMA");
+        if (noAsync && strcmp(noAsync, "1") == 0) {
+            s_disabled = YES;
+            return;
+        }
         const char *v = garnet_getenv("GARNET_SDMA_BLIT");
         const int enabled = garnet_radv_v021_sdma_blit_enabled(
             (rdna4_is_ws() || RDNA4R.coreDev.is_ws) ? 1 : 0,
@@ -2495,24 +2500,39 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     else rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const BOOL multiDepth = (dt->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [sb rdna4VkOffset] + (VkDeviceSize)soff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + dt->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + dt->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const BOOL envDisabled = gm_sdma_blit_env_disabled();
+    const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
+        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
+    const uint64_t srcVkBase = (uint64_t)[sb rdna4VkOffset];
+    const gm_sdma_buf_tex_req_t btReq = {
+        .dir              = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf              = [sb vkBuffer],
+        .buf_off          = srcVkBase + (uint64_t)soff,
+        .buf_len          = srcVkBase + (uint64_t)sb->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = dt->_img,
+        .img_layout       = dstLay,
+        .aspect_mask      = gm_blit_aspect(f, options),
+        .mip_level        = (uint32_t)(level + dt->_parentLevel),
+        .array_slice      = (uint32_t)(slice + dt->_parentSlice),
+        .origin_x         = (int32_t)origin.x,
+        .origin_y         = (int32_t)origin.y,
+        .origin_z         = (int32_t)origin.z,
+        .width            = (uint32_t)(size.width ?: 1),
+        .height           = (uint32_t)(size.height ?: 1),
+        .depth            = (uint32_t)(size.depth ?: 1),
+        .bpp              = bpp,
+        .block_dim        = bd,
+        .sample_count     = (uint32_t)(dt->_samples ?: 1u),
+        .is_3d            = (dt->_tt == MTLTextureType3D) ? true : false,
+        .is_depth_stencil = [dt rdna4IsDS] ? true : false,
+        .dst_read_only    = dt->_hostReadOnly ? true : false,
+        .host_only        = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_vkCmd, [sb vkBuffer], dt->_img, dstLay, 1u, &bic);
-    }
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
     _transferWriteDirty = YES;
@@ -2567,24 +2587,39 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const BOOL multiDepth = (st->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [db rdna4VkOffset] + (VkDeviceSize)doff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + st->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + st->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const BOOL envDisabled = gm_sdma_blit_env_disabled();
+    const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
+        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
+    const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
+    const gm_sdma_buf_tex_req_t btReq = {
+        .dir              = GM_SDMA_DIR_TEX_TO_BUF,
+        .buf              = [db vkBuffer],
+        .buf_off          = dstVkBase + (uint64_t)doff,
+        .buf_len          = dstVkBase + (uint64_t)db->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = st->_img,
+        .img_layout       = srcLay,
+        .aspect_mask      = gm_blit_aspect(f, options),
+        .mip_level        = (uint32_t)(level + st->_parentLevel),
+        .array_slice      = (uint32_t)(slice + st->_parentSlice),
+        .origin_x         = (int32_t)origin.x,
+        .origin_y         = (int32_t)origin.y,
+        .origin_z         = (int32_t)origin.z,
+        .width            = (uint32_t)(size.width ?: 1),
+        .height           = (uint32_t)(size.height ?: 1),
+        .depth            = (uint32_t)(size.depth ?: 1),
+        .bpp              = bpp,
+        .block_dim        = bd,
+        .sample_count     = (uint32_t)(st->_samples ?: 1u),
+        .is_3d            = (st->_tt == MTLTextureType3D) ? true : false,
+        .is_depth_stencil = [st rdna4IsDS] ? true : false,
+        .dst_read_only    = db->_hostReadOnly ? true : false,
+        .host_only        = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(_vkCmd, st->_img, srcLay, [db vkBuffer], 1u, &bic);
-    }
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
     _blittedAny = YES;
     _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
