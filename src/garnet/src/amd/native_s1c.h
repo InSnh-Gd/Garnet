@@ -3,7 +3,7 @@
 //
 // native_s1c.h: Public kernel interface of the Garnet native GPU submission,
 // session/VM, VRAM/GTT/host-import allocator, hang-recovery, and app-policy
-// engine (M3).
+// engine.
 
 #pragma once
 

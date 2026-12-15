@@ -3,7 +3,7 @@
 //
 // garnet_submit_internal.hpp: Shared internal state, ranked lock hierarchy,
 // hot/cold BO & Session structures, transactional PtMem page-table allocator,
-// and cross-TU declarations for the decomposed M3 native GPU engine.
+// and cross-TU declarations for the native GPU submission engine.
 //
 // Strict Lock Order (never invert; never wait on GPU under Ranks 1..3):
 //   Rank 0: ScopedGfxOffGuard    (SmuSeq / DisallowGfxOff RPC — ALWAYS acquired

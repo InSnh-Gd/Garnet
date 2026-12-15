@@ -7,7 +7,7 @@
 - **Repos**: `Garnet` (`src/garnet/src/GarnetPrimaryFb*.cpp`, `src/garnet/src/GarnetDisplayNub.*`, `src/garnet/src/GarnetDisplayGate.cpp`, `src/garnet/src/syskc_latebind.cpp`)
 
 ### Context
-macOS provides both the legacy PowerPC/EFI-GOP `IONDRVFramebuffer` (`DoDriverIO`) shell and full `IOFramebuffer` + `AppleGraphicsDeviceControl` (AGDC) subclassing used by Apple's `AMDRadeonX6000Framebuffer` and `AppleIntelFramebuffer`.
+macOS provides both the legacy PowerPC/EFI-GOP `IONDRVFramebuffer` (`DoDriverIO`) shell and full native `IOFramebuffer` + `AppleGraphicsDeviceControl` (AGDC) subclassing.
 
 ### Decision
 Implement primary (`AMDGarnetPrimaryFramebuffer`) and secondary (`GarnetDisplayNub`) displays as direct `IOFramebuffer` subclasses paired with AGDC. Explicitly reject `IONDRVFramebuffer` in `GarnetDisplayGate.cpp` while leaving Apple's system `IONDRVFramebuffer` intact (never calling `terminate()` on it under BootKC late-bind) so Safe Mode and recovery watchdog boots fall back cleanly to EFI GOP.
@@ -28,7 +28,7 @@ Implement primary (`AMDGarnetPrimaryFramebuffer`) and secondary (`GarnetDisplayN
 - **Repos**: `Garnet` (`src/garnet/src/amd/native_disp*.{cpp,h}`, `src/garnet/src/dcn/dcn_scanout_mt.{h,cpp}`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet-metal/garnet_textures.m`, `src/garnet-metal/garnet_command_buffer.m`)
 
 ### Context
-Apple's `AMDRadeonX6000_AMDAccelDisplayPipe::performTransaction` scans out `IOAccelResource2` VRAM buffers directly across all heads. Previously, Garnet's `native_disp_flow.h::perform_inner` copied `IOAccelSysMemory` scanlines synchronously into BAR0 console memory on the CPU whenever sideband `rdna4scan` was inactive (Display 1, non-native scaled modes, resize/format transitions).
+Native macOS `IOAccelDisplayPipe2::performTransaction` implementations scan out `IOAccelResource2` VRAM buffers directly across all heads. Previously, Garnet's `native_disp_flow.h::perform_inner` copied `IOAccelSysMemory` scanlines synchronously into BAR0 console memory on the CPU whenever sideband `rdna4scan` was inactive (Display 1, non-native scaled modes, resize/format transitions).
 
 The prototype on `feat/disp-vram-flip` (`1866655b`) confirmed sound low-level invariants: DCN 4.01 HUBP addressing (`dcn41_hubp_program_flip`, `hubp_addr_allowed`, FAMS2 `build_graphics_flip`) is fully 48-bit across the aperture window, `vram_flip_validate` checks pitch, linear/no-DCC, HUBP/CNVC format parity, bounds, and console overlap, and `scanAcquire` keeps its `hwPend || earliest != primary` refusal. However, static audit before `0.2.6` identified three critical blockers and four supporting hardening items that require fixes before merge.
 
@@ -92,7 +92,7 @@ Hold `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` and target **`0.2.7`**, k
 Activating DCN VRR timing immediately on boot blocked FAMS2 MCLK downclocking (`~31W` idle) even when macOS VRR was not enabled by the user. Separately, external DP/HDMI monitors lack Apple XDR TCON HIDs for brightness control.
 
 ### Decision
-- Keep `garnet-vrr` default-ON in **standby** (`Garnet,VrrState = "standby (48-160Hz ready; OS VRR inactive)"`, `fVrr.active = false` until OS enables VRR or `garnet-vrr=2` is forced, `garnet-vrr=0` kill-switch), preserving `26W / 0 RPM` idle power with FAMS2 v2.1 active (`1a6784fb`). Defer macOS System Settings `"Variable (48-160 Hz)"` advertisement (`primary_fb_pure.h` VRR sync bit `0x10`) and dynamic `fVrr.osEnabled` toggle callbacks to `0.2.7` pending `CoreDisplay` / `AMDRadeonX6000Framebuffer` VRR handshake disassembly and live FAMS2/VRR toggle verification.
+- Keep `garnet-vrr` default-ON in **standby** (`Garnet,VrrState = "standby (48-160Hz ready; OS VRR inactive)"`, `fVrr.active = false` until OS enables VRR or `garnet-vrr=2` is forced, `garnet-vrr=0` kill-switch), preserving `26W / 0 RPM` idle power with FAMS2 v2.1 active (`1a6784fb`). Defer macOS System Settings `"Variable (48-160 Hz)"` advertisement (`primary_fb_pure.h` VRR sync bit `0x10`) and dynamic `fVrr.osEnabled` toggle callbacks pending `CoreDisplay` / `IOFramebuffer` VRR handshake verification and live FAMS2/VRR toggle testing.
 - Retain `GarnetDisplayDdc.cpp` `(model(EDM))` + `IODisplayParameters` readback sync (`27250660`) for external monitor SDR brightness/volume; keep HDR10 EDR brightness bridging as a separate follow-up so SDR/HDR scanout remains decoupled.
 
 ---

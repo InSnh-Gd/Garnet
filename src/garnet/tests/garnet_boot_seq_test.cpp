@@ -82,7 +82,7 @@ static void test_precheck() {
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = false; expect(precheck(p) == Reason::DispNub, "dispNub without m6"); }
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = true; expect(precheck(p) == Reason::None, "dispNub with m6 passes"); }
 
-	// Pre-boot M6 override stays decoupled from default-ON garnet-dual-display.
+	// Pre-boot multi-display override stays decoupled from default-ON garnet-dual-display.
 	expect(!m6_preboot_override(false, 0u), "absent garnet-m6 does not bypass DispNub precheck");
 	expect(!m6_preboot_override(false, 1u), "absent garnet-m6 with stale value stays OFF");
 	expect(!m6_preboot_override(true, 0u), "garnet-m6=0 stays OFF");
