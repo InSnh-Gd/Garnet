@@ -584,6 +584,20 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 	return true;
 }
 
+// Resolve effective peer DCC/swizzle state for a joint multi-head DML solve.
+// Even after a sibling modeset invalidates cached DML state, keep dccEnable=true and swizzleMode=3
+// whenever a peer DCC request is queued or live HUBP hardware still scans Inline DCC so DML
+// reserves distinct MCACHE IDs across all heads.
+inline void resolve_peer_dcc_state(bool solvedDcc, bool reqDcc, bool hwHubpDcc,
+                                   uint8_t &swizzleMode, bool &dccEnable) {
+	if (solvedDcc || reqDcc || hwHubpDcc) {
+		dccEnable = true;
+		swizzleMode = 3u;
+	} else {
+		dccEnable = false;
+	}
+}
+
 // Fail-closed MCACHE ID disjointness check across all DCC-enabled heads/pipes in a solved JointPlan.
 // DCN 4.01 reserves 0xFu as "unused / no split"; any valid ID (0..14) must be unique across every
 // active DCC head/pipe so two live HUBPs can never share an MCACHE ID (which causes HUBP underflow).

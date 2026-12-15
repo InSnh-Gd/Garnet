@@ -574,7 +574,7 @@ inline void disableOdmPartnerPipe(const ResizeIo &io, uint32_t partnerPipe) {
 	(void)resizeWr(io, 1u, kSeg1DppClk0DtoParam + partnerPipe, 0u);
 }
 
-// DCN 4.01 OPTC_MEMORY_CONFIG.OPTC_MEM_SEL allocation (matches dcn401_optc.c decide_odm_mem_bit_map):
+// DCN 4.01 OPTC_MEMORY_CONFIG.OPTC_MEM_SEL bank allocation:
 // Each OPP pipe i owns 2 ODM_MEM banks (2048 px each): bit (i*2) = first preferred, bit (i*2+1) = second.
 // 1:1 bypass uses 0 (no ODM_MEM); 2:1 combine uses 2 banks for hActive<=4096 and 4 banks for >4096.
 inline uint32_t odmMemoryConfigMask(uint32_t primaryPipe, uint32_t partnerPipe,

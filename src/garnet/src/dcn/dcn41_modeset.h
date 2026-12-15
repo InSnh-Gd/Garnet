@@ -21,8 +21,19 @@ namespace rdna4modeset {
 
 // ---- DCN 4.1 register offsets (dcn_4_1_0_offset.h) ----
 // Segment 1 (BASE_IDX 1, default 0xc0)
-constexpr uint32_t kSeg1DscClk0DtoParam  = 0x006cu; // DSCCLK0_DTO_PARAM (stride 1)
+constexpr uint32_t kSeg1DscClk3DtoParam  = 0x0045u; // DSCCLK3_DTO_PARAM (non-contiguous; 0x006f is OTG_PIXEL_RATE_DIV)
+constexpr uint32_t kSeg1DscClk0DtoParam  = 0x006cu; // DSCCLK0..2_DTO_PARAM (0x006c..0x006e); use seg1DscClkDtoParam()
 constexpr uint32_t kSeg1OtgPixRateDiv    = 0x006fu; // OTG_PIXEL_RATE_DIV (DPDTO0_INT bits [4:1])
+
+inline constexpr uint32_t seg1DscClkDtoParam(uint32_t dscInst) {
+	switch (dscInst) {
+		case 0u: return kSeg1DscClk0DtoParam;
+		case 1u: return kSeg1DscClk0DtoParam + 1u;
+		case 2u: return kSeg1DscClk0DtoParam + 2u;
+		case 3u: return kSeg1DscClk3DtoParam;
+		default: return 0xFFFFFFFFu;
+	}
+}
 constexpr uint32_t kSeg1Otg0PixRateCntl  = 0x0080u; // OTG0_PIXEL_RATE_CNTL (stride 4)
 constexpr uint32_t kSeg1DpDto0Phase      = 0x0081u; // DP_DTO0_PHASE (stride 4)
 constexpr uint32_t kSeg1DpDto0Modulo         = 0x0082u; // DP_DTO0_MODULO (stride 4)
@@ -1887,9 +1898,11 @@ struct DscEngineSnapshot {
 };
 
 inline bool captureDscEngine(const Hw &hw, uint32_t pipe, DscEngineSnapshot &s) {
+	const uint32_t dtoReg = seg1DscClkDtoParam(pipe);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t base = pipe * kSeg2DscStride;
 	s.forward = hw.rdSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + pipe);
-	s.dto = hw.rdSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + pipe);
+	s.dto = hw.rdSeg(hw.cookie, 1u, dtoReg);
 	s.top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + base);
 	s.interfaceConfig = hw.rdSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + base);
 	s.config0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dscc0Cfg0 + base);
@@ -1903,10 +1916,12 @@ inline bool captureDscEngine(const Hw &hw, uint32_t pipe, DscEngineSnapshot &s) 
 }
 
 inline bool restoreDscEngine(const Hw &hw, uint32_t pipe, const DscEngineSnapshot &s) {
+	const uint32_t dtoReg = seg1DscClkDtoParam(pipe);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t base = pipe * kSeg2DscStride;
 	const uint32_t dtoCtrl = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 	if (dtoCtrl == UINT32_MAX) return false;
-	bool ok = hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + pipe, s.dto);
+	bool ok = hw.wrSeg(hw.cookie, 1u, dtoReg, s.dto);
 	ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dtoCtrl | (1u << pipe));
 	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + base, s.top);
 	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + base, s.interfaceConfig);
@@ -1943,6 +1958,8 @@ inline bool captureDscPackets(const Hw &hw, uint32_t digBase, uint32_t (&slots)[
 inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t oppPipe,
                                      bool enable, const DscParams *d, uint32_t slicesForEngine) {
 	if (!hw.rdSeg || !hw.wrSeg || dscInst >= 4u || oppPipe >= 4u) return false;
+	const uint32_t dtoReg = seg1DscClkDtoParam(dscInst);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t dscBase = dscInst * kSeg2DscStride;
 	if (!enable) {
 		bool ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + dscInst, 0u);
@@ -1950,7 +1967,7 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 		if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
 		uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 		ok &= dscClk != 0xffffffffu && hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk & ~(1u << dscInst));
-		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + dscInst, 0u);
+		ok &= hw.wrSeg(hw.cookie, 1u, dtoReg, 0u);
 		return ok;
 	}
 	if (!d || slicesForEngine == 0u || slicesForEngine > 4u) return false;
@@ -1958,8 +1975,8 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 	// 0. Power-ungate DSC domain BEFORE writing any DSC registers (UEFI GOP leaves DOMAIN16..19 gated off).
 	setDscPowerGate(hw, dscInst, true);
 
-	// 1. Enable DSCCLK DTO (dccg401_set_dto_dscclk: PHASE=1, MODULO=1, EN=1).
-	if (!hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + dscInst, (1u << 16) | 1u)) return false;
+	// 1. Enable DSCCLK DTO (PHASE=1, MODULO=1, DSCCLK<n>_EN=1).
+	if (!hw.wrSeg(hw.cookie, 1u, dtoReg, (1u << 16) | 1u)) return false;
 	uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 	if (dscClk == 0xffffffffu) return false;
 	if (!hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk | (1u << dscInst))) return false;

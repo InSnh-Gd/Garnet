@@ -3775,6 +3775,22 @@ uint32_t resolve_live_hubps_for_otg(uint32_t otg, uint32_t outHubps[4]) {
 	return n;
 }
 
+bool peer_hubp_dcc_active(uint32_t otg) {
+	if (otg >= DCN41_NUM_PIPES) return false;
+	uint32_t hubps[4] {};
+	const uint32_t count = resolve_live_hubps_for_otg(otg, hubps);
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) continue;
+		const uint32_t sctl =
+		    readSeg(2u, rdna4modeset::kSeg2HubpReq0SurfCtrl + hubps[i] * rdna4det::kSeg2HubpStride);
+		if (sctl != UINT32_MAX &&
+		    (sctl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK) != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
 __attribute__((noinline))
 void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t targetSw,
                              bool targetDcc, uint32_t pitchPixels, uint32_t reqEpoch) {
@@ -3849,13 +3865,22 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = bppScratchGuard.ptr->specs;
 		uint32_t specOtgs[rdna4dml::kMaxStreams] {};
 		uint32_t specDispIdx[rdna4dml::kMaxStreams] {};
+		bool specPeerHwDcc[rdna4dml::kMaxStreams] {};
 		uint32_t nSpecs = 0u;
 		uint32_t targetSpecIdx = 0xFFFFFFFFu;
 
 		specs[nSpecs] = build_primary_stream_spec(pctx);
 		specs[nSpecs].srcBytesPerPixel = (dispIdx == 0u) ? targetBpp : dispQueryPipeBppDml(0u);
 		specs[nSpecs].swizzleMode      = (dispIdx == 0u) ? targetSw  : dispQueryPipeSwizzleDml(0u);
-		specs[nSpecs].dccEnable        = (dispIdx == 0u) ? targetDcc : dispQueryPipeDccDml(0u);
+		if (dispIdx == 0u) {
+			specs[nSpecs].dccEnable = targetDcc;
+		} else {
+			const bool peerHwDcc = peer_hubp_dcc_active(pctx.primaryOtg);
+			const bool peerReqDcc = (__atomic_load_n(&gPipeDmlReqDcc[0], __ATOMIC_ACQUIRE) != 0u);
+			specPeerHwDcc[nSpecs] = peerHwDcc;
+			rdna4mhdml::resolve_peer_dcc_state(dispQueryPipeDccDml(0u), peerReqDcc, peerHwDcc,
+			                                   specs[nSpecs].swizzleMode, specs[nSpecs].dccEnable);
+		}
 		if (dispIdx == 0u && pitchPixels >= specs[nSpecs].width) {
 			specs[nSpecs].pitchPixels = pitchPixels;
 		}
@@ -3887,7 +3912,17 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			const bool isTarget = (sl.displayIndex == dispIdx);
 			specs[nSpecs].srcBytesPerPixel = isTarget ? targetBpp : dispQueryPipeBppDml(sl.displayIndex);
 			specs[nSpecs].swizzleMode      = isTarget ? targetSw  : dispQueryPipeSwizzleDml(sl.displayIndex);
-			specs[nSpecs].dccEnable        = isTarget ? targetDcc : dispQueryPipeDccDml(sl.displayIndex);
+			if (isTarget) {
+				specs[nSpecs].dccEnable = targetDcc;
+			} else {
+				const bool peerHwDcc = peer_hubp_dcc_active(sl.otg);
+				const bool peerReqDcc =
+				    (sl.displayIndex < 4u) &&
+				    (__atomic_load_n(&gPipeDmlReqDcc[sl.displayIndex], __ATOMIC_ACQUIRE) != 0u);
+				specPeerHwDcc[nSpecs] = peerHwDcc;
+				rdna4mhdml::resolve_peer_dcc_state(dispQueryPipeDccDml(sl.displayIndex), peerReqDcc, peerHwDcc,
+				                                   specs[nSpecs].swizzleMode, specs[nSpecs].dccEnable);
+			}
 			if (isTarget && pitchPixels >= specs[nSpecs].width) {
 				specs[nSpecs].pitchPixels = pitchPixels;
 			}
@@ -4059,37 +4094,43 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			if (h == targetSpecIdx && targetSw == 3u) {
 				continue;
 			}
-			if (dcn41_otg_lock(&gDcn.d, specOtgs[h]) != DCN41_OK) {
-				if (h == targetSpecIdx || specs[h].dccEnable) progOk = false;
-				continue;
-			}
+			// Likewise, if a peer was solved as DCC solely from a queued request while its live HUBP
+			// still scans linear (PRIMARY_SURFACE_DCC_EN == 0), never enable DCC on the live linear
+			// scanout; only cache the disjoint peer snapshot for its upcoming atomic flip.
+			const bool peerDeferLiveDcc = (h != targetSpecIdx && specs[h].dccEnable && !specPeerHwDcc[h]);
 			bool headProgOk = true;
-			for (uint32_t p = 0u; p < hCount; ++p) {
-				const uint32_t hb = hHubps[p] * rdna4det::kSeg2HubpStride;
-				const uint32_t curHubpRet = sec_dp_rd_seg2(&ck, rdna4fams2rt::kSeg2HubpRet0Control + hb);
-				const uint32_t sIdx = (p < 2u && sh->hubpRegs[p].valid) ? p : 0u;
-				const bool rqOk = rdna4fams2rt::program_hubp_rq_dlg(detHw, hHubps[p], curHubpRet,
-				                                                    sh->hubpRegs[sIdx]);
-				const bool ttuOk = rdna4det::program_hubp_ttu(detHw, hHubps[p], sh->ttu[sIdx]);
-				bool mcacheOk = true;
-				if (h != targetSpecIdx && specs[h].dccEnable) {
-					const uint32_t mIdx = (p < 2u && sh->mcache[p].valid) ? p : 0u;
-					if (!sh->mcache[mIdx].valid) {
-						mcacheOk = false;
-					} else {
-						gDcn.tag = "dispdccpeer";
-						mcacheOk = (dcn41_hubp_set_dcc_mcache(
-						                &gDcn.d, hHubps[p], true,
-						                sh->mcache[mIdx].mcacheIdFirst,
-						                sh->mcache[mIdx].mcacheIdSecond,
-						                sh->mcache[mIdx].splitLocation) == DCN41_OK);
-					}
+			if (!peerDeferLiveDcc) {
+				if (dcn41_otg_lock(&gDcn.d, specOtgs[h]) != DCN41_OK) {
+					if (h == targetSpecIdx || specs[h].dccEnable) progOk = false;
+					continue;
 				}
-				headProgOk &= (rqOk && ttuOk && mcacheOk);
-			}
-			(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
-			if (h == targetSpecIdx || specs[h].dccEnable) {
-				progOk &= headProgOk;
+				for (uint32_t p = 0u; p < hCount; ++p) {
+					const uint32_t hb = hHubps[p] * rdna4det::kSeg2HubpStride;
+					const uint32_t curHubpRet = sec_dp_rd_seg2(&ck, rdna4fams2rt::kSeg2HubpRet0Control + hb);
+					const uint32_t sIdx = (p < 2u && sh->hubpRegs[p].valid) ? p : 0u;
+					const bool rqOk = rdna4fams2rt::program_hubp_rq_dlg(detHw, hHubps[p], curHubpRet,
+					                                                    sh->hubpRegs[sIdx]);
+					const bool ttuOk = rdna4det::program_hubp_ttu(detHw, hHubps[p], sh->ttu[sIdx]);
+					bool mcacheOk = true;
+					if (h != targetSpecIdx && specs[h].dccEnable) {
+						const uint32_t mIdx = (p < 2u && sh->mcache[p].valid) ? p : 0u;
+						if (!sh->mcache[mIdx].valid) {
+							mcacheOk = false;
+						} else {
+							gDcn.tag = "dispdccpeer";
+							mcacheOk = (dcn41_hubp_set_dcc_mcache(
+							                &gDcn.d, hHubps[p], true,
+							                sh->mcache[mIdx].mcacheIdFirst,
+							                sh->mcache[mIdx].mcacheIdSecond,
+							                sh->mcache[mIdx].splitLocation) == DCN41_OK);
+						}
+					}
+					headProgOk &= (rqOk && ttuOk && mcacheOk);
+				}
+				(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
+				if (h == targetSpecIdx || specs[h].dccEnable) {
+					progOk &= headProgOk;
+				}
 			}
 			if (headProgOk && h != targetSpecIdx && specDispIdx[h] < 4u) {
 				PipeSurfaceDmlSnap peerSnap {};
@@ -4107,6 +4148,14 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 					peerSnap.mcache[1]   = sh->mcache[1];
 				}
 				store_pipe_dml_cache(specDispIdx[h], specs[h].swizzleMode, specs[h].dccEnable, peerSnap);
+				if (specs[h].dccEnable) {
+					RDNA4LOG("disp: DML2.1 peer DCC mcache %s disp=%u otg=%u pipes=%u mcache=(%u,%u@%u)",
+					         peerDeferLiveDcc ? "cached" : "updated",
+					         specDispIdx[h], specOtgs[h], hCount,
+					         static_cast<unsigned>(peerSnap.mcache[0].mcacheIdFirst),
+					         static_cast<unsigned>(peerSnap.mcache[0].mcacheIdSecond),
+					         static_cast<unsigned>(peerSnap.mcache[0].splitLocation));
+				}
 			}
 		}
 		lease.release();

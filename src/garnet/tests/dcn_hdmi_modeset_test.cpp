@@ -3034,7 +3034,8 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 
 		FakeHdmiHw hwSec {};
 		hwSec.init_active_route(secRoute.otg, secRoute.dig, secRoute.link, t4k160);
-		// Ensure OTG0 is active (primary) and OTG3 is free (partner).
+		// Ensure OTG0 is active (primary, DPDTO0_INT=1) and OTG3 is free (partner).
+		hwSec.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] = (1u << 1u);
 		hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 0u * rdna4modeset::kSeg2OtgStride] = 0x10001u;
 		hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 3u * rdna4modeset::kSeg2OtgStride] = 0u;
 		const uint32_t hubp3CntlReg = seg2 + 0x05f4u + 3u * rdna4det::kSeg2HubpStride;
@@ -3049,6 +3050,7 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		const uint32_t src2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odm2];
 		const uint32_t mem2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcMemCfg + odm2];
 		const uint32_t wid2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odm2];
+		const uint32_t dtoDivSec = hwSec.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv];
 		bool sawOtg2ClkGateOff = false;
 		bool sawDto2Disable = false;
 		for (const auto &w : hwSec.mmioTrace) {
@@ -3067,10 +3069,14 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		       ((src2 >> 16u) & 0xFu) == 2u && ((src2 >> 20u) & 0xFu) == 3u &&
 		       mem2 == 0x50u && wid2 == ((1920u) | (480u << 16u)) &&
 		       hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otg2] == 1u &&
+		       hwSec.regs[seg1 + rdna4modeset::seg1DscClkDtoParam(2u)] == ((1u << 16u) | 1u) &&
+		       hwSec.regs[seg1 + rdna4modeset::kSeg1DscClk3DtoParam] == ((1u << 16u) | 1u) &&
+		       (hwSec.regs[seg1 + rdna4modeset::kSeg1DscClkDtoCtrl] & 0xCu) == 0xCu &&
+		       ((dtoDivSec >> 1u) & 0xFu) == 1u && ((dtoDivSec >> 11u) & 0xFu) == 2u &&
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 2u] & 1u) == 1u &&
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 3u] & 1u) == 1u &&
 		       (hwSec.regs[hubp3CntlReg] & 1u) == 1u,
-		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC gates OTG2/DP_DTO2, sets MEM=0x50, WID=1920|(480<<16), DSC2+3 without unblanking HUBP3");
+		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC gates OTG2/DP_DTO2, sets MEM=0x50, WID=1920|(480<<16), DSCCLK3=0x0045 without clobbering OTG_PIXEL_RATE_DIV, and keeps HUBP3 blanked");
 
 		// Live HPO FRL HDR10 toggle via sync_hdmi_hdr10_signaling must target HPO VPG4 (not DIO).
 		rdna4modeset::Hw msHw {};
@@ -3083,9 +3089,11 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		       sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, false, hdrMeta),
 		       "sync_hdmi_hdr10_signaling enters and exits HDR10 cleanly on live HPO FRL VPG4");
 
-		// Frozen OTG frame counter (RateMismatch df==0) captures pre-rollback diagnostics cleanly.
+		// Frozen OTG frame counter (RateMismatch df==0) captures pre-rollback diagnostics cleanly
+		// and DSC3 rollback clears DSCCLK3 (0x0045) without wiping sibling OTG0 DPDTO0_INT in 0x006f.
 		FakeHdmiHw hwFrozen {};
 		hwFrozen.init_active_route(secRoute.otg, secRoute.dig, secRoute.link, t4k160);
+		hwFrozen.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] = (1u << 1u);
 		hwFrozen.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 0u * rdna4modeset::kSeg2OtgStride] = 0x10001u;
 		hwFrozen.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 3u * rdna4modeset::kSeg2OtgStride] = 0u;
 		hwFrozen.activeFramePeriodUs = 0ULL; // freeze OTG_STATUS_FRAME
@@ -3094,8 +3102,12 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		                                        priorFrl60, aviHdr, &hdrMeta);
 		expect(resFrozen.status == HdmiSwitchStatus::RateMismatch && resFrozen.rolledBack &&
 		       resFrozen.rateDiagF0 == resFrozen.rateDiagF1 && resFrozen.rateDiagDtUs > 0u &&
-		       (resFrozen.rateDiagOtgCtrl & 1u) != 0u && resFrozen.rateDiagOtgClk != 0u,
-		       "RateMismatch with frozen OTG_STATUS_FRAME captures pre-rollback OTG/DTO diagnostics");
+		       (resFrozen.rateDiagOtgCtrl & 1u) != 0u && resFrozen.rateDiagOtgClk != 0u &&
+		       ((resFrozen.rateDiagDtoDiv >> 1u) & 0xFu) == 1u &&
+		       ((resFrozen.rateDiagDtoDiv >> 11u) & 0xFu) == 2u &&
+		       hwFrozen.regs[seg1 + rdna4modeset::kSeg1DscClk3DtoParam] == 0u &&
+		       ((hwFrozen.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] >> 1u) & 0xFu) == 1u,
+		       "RateMismatch captures pre-rollback OTG/DTO diagnostics and DSC3 rollback preserves OTG0 DPDTO0_INT in OTG_PIXEL_RATE_DIV");
 	}
 }
 
