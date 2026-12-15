@@ -184,7 +184,39 @@ Long-running graphics IBs on the single GFX12 graphics pipe can delay interactiv
 
 ---
 
+## 10. Commit to Native Apple MLX + CoreML/MPS GFX12 WMMA (No Vulkan `llama.cpp` Detour) with `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` Co-Design
+
+- **Status**: Accepted (`0.3.0` implementation complete offline; live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-15
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_hazard.{h,c}`, `src/garnet-metal/core/gm_pretranslate.{h,c}`, `src/garnet-metal/garnet_mps_wmma.{h,m}`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `metal2vulkan` (`crates/metal2vulkan/src/lower/simd/wmma_coalesce.rs`, `crates/metal2vulkan/src/spirv/`, `crates/garnetxlate/src/device_profile.rs`)
+
+### Context
+Local LLM inference and machine-learning workloads on macOS primarily target Apple's native Metal frameworks (`MLX`, `CoreML`, `MPS`, and PyTorch MPS), which rely on Metal 3 `simdgroup_matrix` kernels, large multi-kernel `.metallib` archives, tight compute-to-compute dispatch chains, and non-multiple ragged `dispatchThreads:` tails (including FP16, BF16, and FP8 quantized matmuls). A recurring strategic question is whether to optimize MLX/MPS directly on Metal or divert engineering effort into a standalone Vulkan `llama.cpp` bypass.
+
+### Decision
+1. **Stay on the Native Apple MLX + CoreML/MPS Metal -> GFX12 Wave32 WMMA Path**:
+   - Do **not** build or prioritize a separate Vulkan `llama.cpp` detour as a substitute for Metal compute. Accelerating native Metal benefits MLX, CoreML, MPS, and PyTorch MPS transparently through `GarnetMetal.bundle` without maintaining application-specific forks.
+2. **Co-Design Four Coordinated Runtime & Compiler Layers (All Default-ON with Triage Kill-Switches)**:
+   - **Per-CB Resource Hazard Tracking (`gm_hazard`)**: track per-buffer compute/transfer read/write hazards inside each command buffer so independent MLX/MPS dispatches avoid redundant full-pipeline barriers and unnecessary GFX12 L2 cache flushes (`GARNET_HAZARD_TRACKER=0` kill-switch).
+   - **Background Metallib Pre-Translation with Foreground Preemption (`gm_pretranslate`)**: translate functions from loaded `.metallib` archives asynchronously into disk `spvcache` on background workers while immediately preempting in favor of foreground PSO compilation (`GARNET_PRETRANSLATE=0` kill-switch), eliminating cold-start stalls across large MLX/MPS shader libraries.
+   - **Full-BAR MLX VRAM Residency, Async SDMA Buffer-Texture Routing, and Extended MPS WMMA**: keep MLX buffers resident in Full-BAR `DEVICE_LOCAL` VRAM (preserving Small-BAR adaptive fallback), route eligible buffer-texture copies over async SDMA with strict last-row bounds validation, and extend native MPS WMMA coverage to NCHW Conv2D and FP16/BF16/FP8 GEMM.
+   - **`metal2vulkan` `wmma_coalesce` Tail `partial_threadgroups` & Native GFX12 FP8 WMMA**:
+     - Unblock barrier-free `partial_threadgroups && !predication.partial_groups` tail WMMA by running workgroup uniformity analysis inside `wmma_coalesce::plan()` (keeping `flat_grid`, divergent branches, and workgroup-barrier `predication.partial_groups` on the safe scalar `super::matrix` fallback), forcing non-Workgroup loads through bounds-checked `StagedLds`, forcing all stores through `UnpackToFragments`, and disabling workgroup-barrier capped-slot batching under `partial_threadgroups`.
+     - Plumb `VkFeature::ShaderFloat8CooperativeMatrix` and `Type::Float8E4M3` / `Type::Float8E5M2` (`SPV_EXT_float8`, `Float8EXT`, `Float8CooperativeMatrixEXT`) and coalesce both native `Cell::Fp8` (`E4M3FN` / `E5M2`, strictly excluding IEEE-with-Inf `f8e4m3`) and `ConvertKind::FromFp8`-widened `f32` `2×2` K-paired MACs via XOR-paired 64-word per-simdgroup LDS staging (`OpGroupNonUniformShuffleXor` across all 32 lanes, even-lane guarded `u32` LDS stores, zero 8-bit SSBO requirements). Fall back cleanly to bit-exact `F16ToF32` WMMA (`FromFp8`) or scalar `super::matrix` (native `Cell::Fp8`) when `ShaderFloat8CooperativeMatrix` is absent (`GARNET_NO_SIMD_WMMA=1` kill-switch).
+
+### Alternatives Considered
+- **Separate Vulkan `llama.cpp` Bypass**:
+  - Rejected: bypasses `GarnetMetal.bundle`, leaves native macOS MLX, CoreML, MPS, and PyTorch MPS unaccelerated, and fragments maintenance across a single inference binary instead of improving the platform driver.
+- **Unconditionally Enable Direct 16×16 Loads/Stores Under `partial_threadgroups` or Capped-Slot Workgroup Barriers**:
+  - Rejected: global edge tiles under `partial_threadgroups` are not guaranteed 16×16-aligned (risking OOB faults/corrupt writes), and capped-slot batching emits a `Workgroup` barrier that deadlocks when out-of-grid simdgroups return early at entry.
+
+### Consequences
+- Establishes a unified, zero-fork acceleration stack for native macOS ML frameworks on GFX12 Wave32 WMMA, with every optimization guarded by deterministic offline ASan+UBSan / `spirv-val` tests and explicit kill-switches; live macOS RX 9060 XT benchmark and correctness validation remains **`UNTESTED / RELEASE-BLOCKING`**.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
 - `2026-12-14`: Added Decision 9 documenting GFX12 bare-metal graphics queue non-preemption and MES-before-CP teardown / `CP_STAT` bit-31 idle masking.
+- `2026-12-15`: Added Decision 10 documenting the native Apple MLX + CoreML/MPS GFX12 WMMA strategy (rejecting a Vulkan `llama.cpp` detour) and the `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` tail `partial_threadgroups` + native FP8 co-design.

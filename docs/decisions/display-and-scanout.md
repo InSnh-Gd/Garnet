@@ -23,9 +23,9 @@ Implement primary (`AMDGarnetPrimaryFramebuffer`) and secondary (`GarnetDisplayN
 
 ## 2. Graduate `GarnetDisplayPipe` Zero-Copy VRAM Flips Over Sideband `rdna4scan` and SysMem Copy
 
-- **Status**: Held out of `0.2.6` — Deferred to `0.2.7` (`feat/disp-vram-flip`, `1866655b`; kill-switch `garnet-disp-vram-flip=0`)
-- **Date**: 2026-12-10
-- **Repos**: `Garnet` (`src/garnet/src/amd/native_disp*.{cpp,h}`, `src/garnet/src/dcn/dcn_scanout_mt.{h,cpp}`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet-metal/garnet_textures.m`, `src/garnet-metal/garnet_command_buffer.m`)
+- **Status**: **Graduated and single-track** (`rdna4scan` deleted in `85ba5ae7` / `a9825b5f` / `dbefa598`; `SW_64KB_2D` zero-copy live-verified on `2a061a5d` / `5e468522`; kill-switch `garnet-disp-vram-flip=0`)
+- **Date**: 2026-12-10 (updated 2026-12-15)
+- **Repos**: `Garnet` (`src/garnet/src/amd/native_disp*.{cpp,h}`, `src/garnet/src/dcn/dcn_display_pipe.{h,cpp}`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet-metal/garnet_textures.m`, `src/garnet-metal/garnet_command_buffer.m`)
 
 ### Context
 Native macOS `IOAccelDisplayPipe2::performTransaction` implementations scan out `IOAccelResource2` VRAM buffers directly across all heads. Previously, Garnet's `native_disp_flow.h::perform_inner` copied `IOAccelSysMemory` scanlines synchronously into BAR0 console memory on the CPU whenever sideband `rdna4scan` was inactive (Display 1, non-native scaled modes, resize/format transitions).
@@ -151,8 +151,33 @@ For scanout, a yielded exclusive lease during a live mode change is not permissi
    - Secondary `GarnetFramebuffer` (both AuxKC and BootKC late-bind, adding `IOFramebuffer::setProperties` slot 96) forwards privileged `Garnet,HdrMetaV1` and scalar `'hdrm'` clear (failing closed on non-zero scalar) over existing `GARNET_DISP_FN_MODES` (`GARNET_DISP_MODE_OP_CONN_SET`, keeping `GarnetDisplayOps.h` / `GarnetMetalOps.h` ABI unchanged and byte-identical) to `GarnetDisplayNub`, which updates secondary DP/HDMI HDR10 signaling, `sharedDisplayGammaController().setHdr10Active(otg, ...)`, and `garnet_ddc_set_hdr_active(dispIdx, ...)` strictly outside `gNubLock`.
 4. **Live Hardware Verification Status**: **`UNTESTED / RELEASE-BLOCKING`** — Linux offline ASan+UBSan unit tests, `tools/emu/rdna4` (16/16), and unsigned MacKernelSDK kext cross-builds (AuxKC + BootKC, 0 compiler warnings, Mach-O Gates A/B/C) pass; live macOS hardware verification (System Settings VRR toggle under FAMS2/SubVP, 0°/90°/180°/270° rotation across multi-display, and secondary HDR10 static metadata signaling) is required before release.
 
+---
+
+## 7. Single-Track `GarnetDisplayPipe` Zero-Copy Scanout, GFX12 `SW_64KB_2D` + Inline DCC, HPO HDMI 2.1 FRL Hardening, and DCN 4.01 `DPPCLK`/`DET` Rollback Order
+
+- **Status**: Accepted (`rdna4scan` deleted in `85ba5ae7`..`dbefa598`; `SW_64KB_2D` dual-display zero-copy live-verified on `5e468522`; Inline DCC, HPO FRL hardening, and `DPPCLK`/`DET` rollback fixes **`UNTESTED / RELEASE-BLOCKING`** on live macOS hardware)
+- **Date**: 2026-12-15
+- **Repos**: `Garnet` (`src/garnet/src/dcn/dcn_display_pipe.{h,cpp}`, `src/garnet/src/dcn/dcn41_det_pure.h`, `src/garnet/src/dcn/dcn_secondary_plane_pure.h`, `src/garnet/src/dcn/dcn_hdmi_modeset*.{h,cpp}`, `src/garnet/src/dcn/dcn41_i2c_aux_xfer.{hpp,cpp}`, `src/garnet/src/amd/native_disp*.{cpp,h}`, `src/garnet/src/amd/garnet_ioaccel_res.cpp`, `src/garnet-metal/garnet_textures.m`, `src/garnet-metal/garnet_surface.m`)
+
+### Decisions & Hardware Invariants
+
+1. **Single-Track `GarnetDisplayPipe` Zero-Copy Scanout (`rdna4scan` Retired)**:
+   - Sideband `rdna4scan`, Compute-PQ, `GARNET_LEGACY_SIDEBAND_SCANOUT`, and `gm_cb_allow_ws_async_sched` / `GARNET_NO_VS_ASYNC_SCHED` have been completely removed from `Garnet.kext`, `GarnetMetal`, ABI headers, and enforced via `tools/rdna4/radv-guard.sh` (`85ba5ae7`, `a9825b5f`, `dbefa598`).
+   - All primary and secondary display scanouts run through unified `GarnetDisplayPipe` (`dcn_display_pipe.{h,cpp}`) with `disp_fams2_passthrough_flip` migrated inside it and `perform_inner` + `MdCache` preserved permanently as the fail-closed recovery rail.
+2. **GFX12 `SW_64KB_2D` Tiled Scanout & Inline DCC (`dcn_mrq_present=0`, MMHUB VMID 15 VRAM-Only `PTE.DCC`)**:
+   - `ioaccel_vram` scanout surfaces use native GFX12 `SW_64KB_2D` (`SW_MODE=3`) tiled VRAM (`6edd0e6a`, `9bec8c8b`, `0d3595c1`, `2a061a5d`), live-verified on dual displays (`HUBP0` + `HUBP2`, 235,520+ zero-copy flips, 0 ping-pong, `hubp_uf=0`). Recycled tiled BOs must clear their full aligned tile-padding region (`5e468522`) so stale pixels never leak across reuse.
+   - For GFX12 Inline DCC scanout (`39620bf4`, `bbc36f14`, `f38de368`, `2472e3ae`, `0eda8192`): DCN 4.01 / Navi 44 has no MRQ (`dcn_mrq_present=0`), so DML 2.1 programs HUBP mcache parameters directly and MMHUB VMID 15 serves as the dedicated DCN display VM. **`PTE.DCC` MUST be set strictly on VRAM-backed display mappings only** (never on GTT/system pages, which risks memory-controller faults). Keep explicit kill-switches (`garnet-dcc-scanout=0`, `GARNET_GFX12_INLINE_DCC=0`) and optional `dlsym` v2 VRAM-import fallback for Mesa compatibility.
+   - Live multi-display HDR10/SDR Inline DCC soak verification remains **`UNTESTED / RELEASE-BLOCKING`**; `g_vsCache` linear copyback stays until Inline DCC graduates.
+3. **HPO HDMI 2.1 FRL Clocking (`DTBCLK_P` / `DP_DTO`) & SCDC Serialization (`gDcnI2cLock -> display-lease`)**:
+   - DCN 4.01 HPO HDMI 2.1 FRL drives `HDMISTREAMCLK` via DCCG `DTBCLK_P` / `DP_DTO` (`6bea0f20`, `93f3df08`, `a399f53d`), paired with multi-block HF-EEODB EDID parsing and graceful FRL fallback in `autoSecondarySwitchMode` (compressed FRL + DSC 1.2a at lower FRL rate for 10-bpc/HDR10 when supported, or 8-bpc TMDS for SDR; never silently downgrading HDR10 to 8-bpc TMDS).
+   - All HDMI SCDC I2C accesses (`hdmi_scdc_read_bytes`, `hdmi_scdc_write_bytes`, and `scdcProbeLine`) MUST follow strict **`gDcnI2cLock -> display-lease`** lock ordering matching `ddc_execute_xfer` (`edd62abf`, `45dcdd5f`), pause background DDC/CI polling on the active DDC line during modesets (`ScopedHdmiDdcModesetGuard`), confirm `DC_I2C_ARBITRATION` idle after `SW_DONE_USING`, allow a 15 ms sink RX settle after TMDS xmit disable, bound transient SCDC retries (`5 × 2 ms`), clear stale `Update_Flags_0` before `Config_1`, and preserve/update per-lane LTPs alongside `0x0E` FFE increments during LTS:3.
+4. **DCN 4.01 `rollback_secondary_plane` `DPPCLK` / `DET` Ordering (`a9b8f91b`)**:
+   - On DCN 4.01 silicon, `DCHUBBUB_DET<pipe>_CTRL` (`DET_SIZE_CURRENT`) stalls and refuses to latch to `0` across `VUPDATE` if `DPPCLK<pipe>` (`DPPCLK_CTRL` bit `3*pipe` or `DPPCLK<pipe>_DTO_PARAM`) or `HUBP<pipe>_HUBP_CLK_CNTL` is gated off first.
+   - `rollback_secondary_plane()` MUST zero `DET<pipe>` immediately after `HUBP_BLANK_EN` + `NO_OUTSTANDING_REQ` drain while `DPPCLK<pipe>` and `HUBP<pipe>` clocks are still active (before Step 5/6 gates clocks). Standalone `zero_blanked_pipe_det()` / `rollback_blanked_secondary_det_hw()` MUST temporarily restore `DPPCLK<pipe>_DTO_PARAM` + `DPPCLK_CTRL` bit `3*pipe` ahead of `HUBP_CLK_CNTL` and restore both symmetrically on exit.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
 - `2026-12-11`: Fixed AGDC `0x711` `RDNA4_AGDC_SCALER_TYPE` pixel format mask (`0x01070007u`, `[minH, minW, maxH, maxW]`) with strict 1:1 `(h, w, h, w)` bounds (after live clean-reboot verified `> (h, w)` triggers `kPfGeom` black screen on HiDPI), added 4x4 ordered Bayer dithering in `garnet_hdr_pq.h` (`mode == 10` for HDR `BGRA8` fallback + float->10-bit quantization), and fixed HDR10 Double-PQ on `'l10r'` by routing `(hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_RAW_COPY`.
 - `2026-12-15`: Added OS-level VRR (`'vrr?'`, `Garnet,VrrEnabled`, TimingRangeV2 VRR bit) with strict multi-pipe FAMS2↔VRR mutual exclusion (`DisarmReason::VrrActive`), 4-way rotation (`0°/90°/180°/270°`, `garnet-rotate=1`) with fail-closed scanout admission and rotated SW cursor fallback, and secondary `'hdrm'` / `Garnet,HdrMetaV1` parity across AuxKC + BootKC (`UNTESTED / RELEASE-BLOCKING` on live macOS hardware).
+- `2026-12-15`: Added Decision 7 documenting single-track `GarnetDisplayPipe` (`rdna4scan` removal `85ba5ae7`..`dbefa598`), GFX12 `SW_64KB_2D` + Inline DCC (`dcn_mrq_present=0`, MMHUB VMID 15 VRAM-only `PTE.DCC`), HPO HDMI 2.1 FRL DCCG `DTBCLK_P`/`DP_DTO` clocking & SCDC `gDcnI2cLock -> display-lease` serialization (`edd62abf`, `45dcdd5f`), and the DCN 4.01 `rollback_secondary_plane` `DPPCLK`-before-`DET` hardware invariant (`a9b8f91b`).
