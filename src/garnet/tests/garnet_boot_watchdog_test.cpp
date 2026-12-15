@@ -215,6 +215,51 @@ int main() {
 	check(!garnet_watchdog_should_write_on_start(2u, false, false, true),
 	      "parked state never writes even on build change");
 
+	// Emulated-NVRAM disk strike fallback (unproven persistence only).
+	check(std::strcmp(GARNET_WATCHDOG_DISK_STRIKE_PATH,
+	                  "/Library/Application Support/Garnet/.watchdog-unproven-strikes") == 0,
+	      "disk strike fallback path");
+	check(garnet_watchdog_effective_count(0u, false, 0u) == 0u,
+	      "unproven NVRAM with 0 disk strikes stays 0");
+	check(garnet_watchdog_effective_count(0u, false, 1u) == 1u,
+	      "unproven NVRAM with 1 disk strike resolves to 1");
+	check(garnet_watchdog_effective_count(0u, false, 2u) == 2u,
+	      "unproven NVRAM with 2 disk strikes reaches park threshold");
+	check(garnet_watchdog_effective_count(1u, false, 0u) == 1u,
+	      "unproven NVRAM preserves higher NVRAM count");
+	check(garnet_watchdog_effective_count(0u, true, 5u) == 0u,
+	      "proven NVRAM remains authoritative over stale disk strike count");
+	d = garnet_watchdog_decide(true, false, garnet_watchdog_effective_count(0u, false, 2u));
+	check(d.decision == kWatchdogPark,
+	      "2 disk strikes on unproven NVRAM parks cleanly");
+	d = garnet_watchdog_decide(true, true, garnet_watchdog_effective_count(0u, false, 2u));
+	check(d.decision == kWatchdogBypassed,
+	      "garnet-watchdog=0 bypasses disk strike park");
+
+	// Disk strike vnode validation rejects symlinks, non-root owners, group/world-writable modes, and oversized files.
+	check(garnet_watchdog_disk_dir_vnode_ok(true, false, 0u, 0755u),
+	      "root 0755 strike dir accepted");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, true, 0u, 0755u),
+	      "symlink strike dir rejected");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, false, 501u, 0755u),
+	      "non-root strike dir rejected");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, false, 0u, 0775u),
+	      "group-writable strike dir rejected");
+	check(garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 2u),
+	      "root 0644 regular 2-byte strike file accepted");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, true, 0u, 0644u, 2u),
+	      "symlink strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(false, false, 0u, 0644u, 2u),
+	      "non-regular strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 501u, 0644u, 2u),
+	      "non-root strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0664u, 2u),
+	      "group-writable strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 0u),
+	      "empty strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 65u),
+	      "oversized strike file rejected");
+
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
 	return gFail ? 1 : 0;

@@ -12,6 +12,7 @@ volatile uint32_t gFrlOptInLatch = rdna4hdmi::kLatchUnset;
 
 struct HdmiLeaseHolder {
     uint64_t token { 0ull };
+    uint64_t acquiredNs { 0ull };
 
     bool ensure() {
         if (token != 0ull) return true;
@@ -20,6 +21,7 @@ struct HdmiLeaseHolder {
             uint64_t tok = 0ull;
             if (rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0ull, &tok)) {
                 token = tok;
+                acquiredNs = now_ns();
                 return true;
             }
             IOSleep(1);
@@ -31,6 +33,15 @@ struct HdmiLeaseHolder {
         if (token != 0ull) {
             rdna4displaytxn::end(token);
             token = 0ull;
+            acquiredNs = 0ull;
+        }
+    }
+
+    void releaseIfHeldLongerThan(uint64_t maxHoldNs) {
+        if (token == 0ull || acquiredNs == 0ull) return;
+        const uint64_t curNs = now_ns();
+        if (curNs >= acquiredNs && (curNs - acquiredNs) >= maxHoldNs) {
+            release();
         }
     }
 
@@ -38,6 +49,16 @@ struct HdmiLeaseHolder {
     HdmiLeaseHolder() = default;
     HdmiLeaseHolder(const HdmiLeaseHolder &) = delete;
     HdmiLeaseHolder &operator=(const HdmiLeaseHolder &) = delete;
+};
+
+struct ScopedHdmiLeaseRelease {
+    HdmiLeaseHolder *lease { nullptr };
+    explicit ScopedHdmiLeaseRelease(HdmiLeaseHolder *l) : lease(l) {}
+    ~ScopedHdmiLeaseRelease() {
+        if (lease) lease->release();
+    }
+    ScopedHdmiLeaseRelease(const ScopedHdmiLeaseRelease &) = delete;
+    ScopedHdmiLeaseRelease &operator=(const ScopedHdmiLeaseRelease &) = delete;
 };
 
 struct HdmiAuditTag {
@@ -141,6 +162,10 @@ void hdmi_spin_us(void *opaque, uint32_t microsecs) {
             audit->lease->release();
         }
         IOSleep(microsecs / 1000u);
+    } else if (audit && audit->lease) {
+        // Also yield the exclusive lease if repeated sub-ms register polls have held
+        // it for >= 1 ms so VBL/VUPDATE ACKs do not latch and starve.
+        audit->lease->releaseIfHeldLongerThan(1000000ULL);
     }
     const uint32_t rem = microsecs % 1000u;
     if (rem > 0u) {
@@ -153,6 +178,7 @@ bool hdmi_send_dmub(void *opaque, const uint32_t cmdWords[16]) {
     if (audit && audit->lease && !audit->lease->ensure()) {
         return false;
     }
+    ScopedHdmiLeaseRelease releaseOnExit(audit ? audit->lease : nullptr);
     return dmubSubmitRaw(audit ? audit->drv : nullptr, cmdWords);
 }
 
@@ -253,6 +279,7 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
         audit->lastScdcSwStatus = 0u;
         return false;
     }
+    ScopedHdmiLeaseRelease releaseOnExit(audit ? audit->lease : nullptr);
     ScdcI2cBus bus {};
     const rdna4dr::DdcResult res = rdna4dr::scdc_read_any_line(bus, lineIdx, offsetByte, byteLen);
     if (audit) {
@@ -346,6 +373,7 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
         audit->lastScdcSwStatus = 0u;
         return false;
     }
+    ScopedHdmiLeaseRelease releaseOnExit(audit ? audit->lease : nullptr);
 
     ScdcI2cBus bus {};
     const uint32_t setupReg = RDNA4DR_I2C_DDC1_SETUP + 2u * lineIdx;
@@ -435,6 +463,7 @@ bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ff
     if (!audit || !dcn_hw_ready() || audit->link >= 4u || audit->hpd >= 4u) {
         return false;
     }
+    ScopedHdmiLeaseRelease releaseOnExit(audit->lease);
     struct dcn41_hdmi_frl_io frlIo {
         opaque, hdmi_read_register, hdmi_write_register, hdmi_spin_us
     };

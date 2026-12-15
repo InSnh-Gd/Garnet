@@ -692,6 +692,8 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
 public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+    public static let bootWatchdogDiskStrikeRelPath =
+        "Library/Application Support/Garnet/.watchdog-unproven-strikes"
     public static let recoverActionNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction"
     public static let recoverEspStatusNVRAMKey =
@@ -1316,9 +1318,44 @@ public enum DiagnosticsManager {
         return line.isEmpty ? nil : line
     }
 
+    @discardableResult
+    public static func clearUnprovenWatchdogStrikeFile(env: HostEnvironment) -> Bool {
+        let dirURL = env.sysRoot.appendingPathComponent("Library/Application Support/Garnet")
+        let fileURL = env.sysRoot.appendingPathComponent(bootWatchdogDiskStrikeRelPath)
+        var dirSt = stat()
+        if lstat(dirURL.path, &dirSt) != 0 {
+            return false
+        }
+        guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        var fileSt = stat()
+        if lstat(fileURL.path, &fileSt) != 0 {
+            return false
+        }
+        guard (fileSt.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public static func resetBootWatchdog(env: HostEnvironment) -> (ok: Bool, message: String) {
+        let removedStrike = clearUnprovenWatchdogStrikeFile(env: env)
         let deletion = env.runner.run("/usr/sbin/nvram", ["-d", bootWatchdogNVRAMKey])
-        if deletion.exitCode != 0 {
+        let verification = env.runner.run("/usr/sbin/nvram", [bootWatchdogNVRAMKey])
+        let remaining: String? = (verification.exitCode == 0)
+            ? nvramValue(from: verification.stdout, key: bootWatchdogNVRAMKey)
+            : nil
+
+        if let rem = remaining, !rem.isEmpty {
+            return (false, "Boot watchdog is still present after reset (raw value: \(rem))")
+        }
+        if deletion.exitCode != 0 && !removedStrike {
             let detail = deletion.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = detail.isEmpty
                 ? deletion.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1327,13 +1364,6 @@ public enum DiagnosticsManager {
                 false,
                 "Failed to clear the boot watchdog\(reason.isEmpty ? "" : ": \(reason)")"
             )
-        }
-
-        let verification = env.runner.run("/usr/sbin/nvram", [bootWatchdogNVRAMKey])
-        if verification.exitCode == 0,
-           let remaining = nvramValue(from: verification.stdout, key: bootWatchdogNVRAMKey),
-           !remaining.isEmpty {
-            return (false, "Boot watchdog is still present after reset (raw value: \(remaining))")
         }
         return (true, "Boot watchdog cleared. Reboot once to re-enable GPU acceleration.")
     }

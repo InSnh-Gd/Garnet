@@ -8,11 +8,16 @@
 	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdog"
 #define GARNET_WATCHDOG_SIG_NVRAM_KEY \
 	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdogSig"
+#define GARNET_WATCHDOG_DISK_DIR \
+	"/Library/Application Support/Garnet"
+#define GARNET_WATCHDOG_DISK_STRIKE_PATH \
+	GARNET_WATCHDOG_DISK_DIR "/.watchdog-unproven-strikes"
 
 constexpr uint32_t kWatchdogParkThreshold = 2u;
 constexpr uint32_t kWatchdogMaxCount = 99u;
 constexpr size_t   kWatchdogSigMaxLen = 32u;
 constexpr size_t   kWatchdogOsTagMaxLen = 16u;
+constexpr uint64_t kWatchdogDiskStrikeMaxBytes = 64u;
 
 enum WatchdogDecision : uint8_t {
 	kWatchdogDisabled = 0u,
@@ -301,4 +306,39 @@ constexpr bool garnet_watchdog_should_write_on_start(
 	if (watchdogBypass) return false;
 	if (storedCount >= kWatchdogParkThreshold) return false;
 	return eagerArg || storedCount > 0u || buildSigChanged;
+}
+
+// Emulated-NVRAM persistent disk strike fallback: when NVRAM persistence across
+// reboot is unproven (e.g. RAM-only emulated UEFI NVRAM), combine the disk
+// strike counter with the NVRAM counter so repeated hard-reset boot loops park
+// cleanly at kWatchdogParkThreshold. Proven NVRAM remains authoritative.
+constexpr uint32_t garnet_watchdog_effective_count(
+	uint32_t nvramCount,
+	bool persistenceProven,
+	uint32_t diskStrikeCount
+) {
+	if (persistenceProven) return nvramCount;
+	return (diskStrikeCount > nvramCount) ? diskStrikeCount : nvramCount;
+}
+
+// Validate vnode ownership, type, permissions, and bounded size for the disk
+// strike directory or regular file before reading it in kernel context.
+constexpr bool garnet_watchdog_disk_dir_vnode_ok(
+	bool isDir,
+	bool isSymlink,
+	uint32_t uid,
+	uint32_t mode
+) {
+	return isDir && !isSymlink && uid == 0u && (mode & 0022u) == 0u;
+}
+
+constexpr bool garnet_watchdog_disk_strike_vnode_ok(
+	bool isReg,
+	bool isSymlink,
+	uint32_t uid,
+	uint32_t mode,
+	uint64_t size
+) {
+	return isReg && !isSymlink && uid == 0u && (mode & 0022u) == 0u &&
+	       size > 0u && size <= kWatchdogDiskStrikeMaxBytes;
 }

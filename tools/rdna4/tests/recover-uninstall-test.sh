@@ -1531,4 +1531,110 @@ GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
 grep -Fq 'Watchdog snapshot: BootState=HOLDING_FOR_AGDC BootReason=agdc-timeout AgdcStatus=waiting StageReachedName=ComputeDispatch AutoDisarmCause=none' "$LOGS47/recovery.log" \
     || fail "Case 47 missing GarnetDriver watchdog snapshot in recovery.log"
 
-printf 'PASS recover-uninstall-test (47/47 cases)\n'
+# Case 48: Emulated-NVRAM (persistence=unproven) armed boot persists disk strike 0->1->2,
+#          and healthy desktop disarm removes the strike file cleanly.
+SYS48="$WORK/sys48"
+LOGS48="$WORK/logs48"
+STATE48="$WORK/state48"
+STRIKE48="$SYS48/Library/Application Support/Garnet/.watchdog-unproven-strikes"
+mkdir -p "$SYS48/Library/Application Support/Garnet"
+seed "$STATE48" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram48.log"
+: > "$WORK/ctl48.log"
+: > "$WORK/reboot48.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km48.out"
+cat > "$WORK/ioreg48.out" <<'EOF'
++-o GarnetDriver  <class GarnetDriver, id 0x100000408>
+  {
+    "Garnet,Watchdog" = "armed"
+    "Garnet,WatchdogPersistence" = "unproven"
+    "Garnet,BootState" = "HOLDING_FOR_AGDC"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF
+MOCK_NVRAM_STATE="$STATE48" MOCK_NVRAM_LOG="$WORK/nvram48.log" MOCK_REBOOT_LOG="$WORK/reboot48.log" \
+MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg48.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SYSROOT="$SYS48" GARNET_LOGS_DIR="$LOGS48" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+GARNET_WATCHDOG_AUTO_REBOOT=0 \
+    bash "$SCRIPT"
+[ -f "$STRIKE48" ] && [ "$(tr -d '[:space:]' < "$STRIKE48")" = '1' ] \
+    || fail "Case 48a expected disk strike=1 after first unproven armed boot"
+
+# Second unproven armed boot increments disk strike 1 -> 2.
+seed "$STATE48" "$WATCHDOG_KEY" '1'
+MOCK_NVRAM_STATE="$STATE48" MOCK_NVRAM_LOG="$WORK/nvram48.log" MOCK_REBOOT_LOG="$WORK/reboot48.log" \
+MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg48.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SYSROOT="$SYS48" GARNET_LOGS_DIR="$LOGS48" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+GARNET_WATCHDOG_AUTO_REBOOT=0 \
+    bash "$SCRIPT"
+[ -f "$STRIKE48" ] && [ "$(tr -d '[:space:]' < "$STRIKE48")" = '2' ] \
+    || fail "Case 48b expected disk strike=2 after second unproven armed boot"
+
+# Healthy accelerated desktop clears the disk strike file on disarm.
+cat > "$WORK/ioreg48_healthy.out" <<'EOF'
++-o PCI0@0  <class IOPCIDevice, id 0x100000100>
+  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000200>
+    {
+      "Garnet,Ready" = 1
+      "Garnet,DisplayActive" = Yes
+      "IOAccelDisplayPipeCapabilities" = {"DisplayPipeSupported"=Yes}
+    }
+    +-o IOAccelGarnetSubmitter  <class IOAccelGarnetSubmitter, id 0x100000201>
++-o GarnetDriver  <class GarnetDriver, id 0x100000408>
+  {
+    "Garnet,Watchdog" = "armed"
+    "Garnet,WatchdogPersistence" = "unproven"
+    "Garnet,BootState" = "ARMED"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF
+seed "$STATE48" "$WATCHDOG_KEY" '1'
+MOCK_NVRAM_STATE="$STATE48" MOCK_NVRAM_LOG="$WORK/nvram48.log" MOCK_REBOOT_LOG="$WORK/reboot48.log" \
+MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg48_healthy.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE="S" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_PS_BIN="$WORK/mock-ps" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SYSROOT="$SYS48" GARNET_LOGS_DIR="$LOGS48" \
+GARNET_WATCHDOG_WAIT_SEC=5 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ ! -e "$STRIKE48" ] || fail "Case 48c expected healthy desktop disarm to remove disk strike file"
+
+# Case 49: Symlink strike path is refused without clobbering symlink target.
+SYS49="$WORK/sys49"
+LOGS49="$WORK/logs49"
+STATE49="$WORK/state49"
+TARGET49="$WORK/symlink-target-49"
+mkdir -p "$SYS49/Library/Application Support/Garnet"
+printf 'keep-me\n' > "$TARGET49"
+ln -s "$TARGET49" "$SYS49/Library/Application Support/Garnet/.watchdog-unproven-strikes"
+seed "$STATE49" "$WATCHDOG_KEY" '1'
+MOCK_NVRAM_STATE="$STATE49" MOCK_NVRAM_LOG="$WORK/nvram48.log" MOCK_REBOOT_LOG="$WORK/reboot48.log" \
+MOCK_KMUTIL_OUT="$WORK/km48.out" MOCK_IOREG_OUT="$WORK/ioreg48.out" MOCK_CTL_LOG="$WORK/ctl48.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_SYSROOT="$SYS49" GARNET_LOGS_DIR="$LOGS49" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+GARNET_WATCHDOG_AUTO_REBOOT=0 \
+    bash "$SCRIPT"
+[ "$(cat "$TARGET49")" = 'keep-me' ] || fail "Case 49 symlink strike target was modified"
+grep -Fq 'refusing symbolic-link or non-regular strike file' "$LOGS49/recovery.log" \
+    || fail "Case 49 missing symlink refusal log"
+
+printf 'PASS recover-uninstall-test (49/49 cases)\n'

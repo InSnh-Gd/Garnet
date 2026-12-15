@@ -151,6 +151,7 @@ struct FakeHdmiHw {
 	std::array<uint8_t, 4> lastPhyLtp { 0u, 0u, 0u, 0u };
 	std::vector<std::array<uint8_t, 4>> phyLtpHistory;
 	std::vector<uint8_t> phyActions;
+	bool phyDisableAfterClocksOff { false };
 	uint32_t writeCount { 0u };
 	uint32_t vpg4Index { 0u };
 	uint32_t vpg4Slots[16][9] {};
@@ -634,6 +635,18 @@ struct FakeHdmiHw {
 			if (action == 2u) s->phyLtpHistory.push_back(s->lastPhyLtp);
 		}
 		s->phyActions.push_back(static_cast<uint8_t>(action));
+		const uint32_t seg2 = segBase(2u);
+		const uint32_t seg3 = segBase(3u);
+		if (action == 1u) {
+			s->regs[seg3 + DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL] =
+			    DCN41_HDMI_LE_CLK_EN_MASK | DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;
+		} else if (action == 0u) {
+			const auto it = s->regs.find(seg2 + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL);
+			if (it != s->regs.end() && (it->second & DCN41_HDMICHARCLK0_EN_MASK) == 0u) {
+				s->phyDisableAfterClocksOff = true;
+			}
+			s->regs[seg3 + DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL] = 0u;
+		}
 		return true;
 	}
 
@@ -2643,6 +2656,7 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		const auto res = switch_hdmi_mode(hw.iface(), route, t4k120, plan120, prior4k60, avi);
 		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
 		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && res.rolledBack &&
+		       !hw.phyDisableAfterClocksOff &&
 		       res.activeTransport == HdmiTransport::HdmiTmds &&
 		       hw.regs[seg1 + rdna4modeset::kSeg1OtgPixRateDiv] == priDivBits &&
 		       hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] == 0x6u &&

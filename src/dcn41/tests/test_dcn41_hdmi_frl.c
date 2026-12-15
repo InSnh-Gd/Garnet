@@ -414,10 +414,26 @@ static void test_hpo_register_lifecycle(void)
            DCN41_OTG_OUT_MUX_MASK) == 0u, "OTG1 OUT_MUX restored to DIO (0)");
     CHECK(m.allow.refused == 0u, "zero allowlist refusals across full lifecycle");
 
+    /* 5b. Unclocked Seg3 MMIO guard: repeated link/stream disable and set_training
+     *     after clocks are off must not touch clock-gated Seg3 FRL/TB registers. */
+    uint32_t writes_before_unclocked = m.write_count;
+    CHECK(dcn41_hpo_hdmi_link_disable(&io) == DCN41_FRL_OK,
+          "repeated link_disable after clock gate-off succeeds as no-op");
+    CHECK(dcn41_hpo_hdmi_stream_disable(&io, 1u) == DCN41_FRL_OK,
+          "repeated stream_disable after clock gate-off succeeds as no-op");
+    CHECK(m.write_count == writes_before_unclocked,
+          "zero Seg3 MMIO writes when HPO HDMI link/stream clocks are already off");
+    CHECK(dcn41_hpo_hdmi_link_set_training(&io, 6u, false, NULL) == DCN41_FRL_E_IO,
+          "link_set_training fails closed when charclk is off");
+    CHECK(m.write_count == writes_before_unclocked,
+          "failed unclocked link_set_training performs zero writes");
+
     /* 6. Timeout and IO failure must fail closed. */
     m.force_clk_timeout = true;
     CHECK(dcn41_hpo_hdmi_link_enable(&io, 6u, false) == DCN41_FRL_E_TIMEOUT,
           "link_enable fails closed on charclk timeout");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) & DCN41_HDMI_LE_CLK_EN_MASK) == 0u,
+          "link_enable clears CLK_EN on charclk timeout");
     m.force_clk_timeout = false;
     m.fail_write = true;
     CHECK(dcn41_hpo_hdmi_enable_clocks(&io, 0u, 0u) == DCN41_FRL_E_IO,
