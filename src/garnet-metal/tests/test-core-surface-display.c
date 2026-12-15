@@ -2787,10 +2787,12 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert(strstr(tex_src, "GARNET_DCC_SCANOUT") != NULL);
     assert(strstr(imp_fn, "gm_ioaccel_vram_image_usage(") != NULL);
     assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D") != NULL);
-    assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B") != NULL);
-    assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B") != NULL);
+    const char *dcc128_pos = strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_128B");
+    const char *dcc256_pos = strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D_DCC_256B");
+    assert(dcc128_pos != NULL && dcc256_pos != NULL && dcc128_pos < dcc256_pos);
     assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D") != NULL);
     assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D") != NULL);
+    assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B") != NULL);
     assert(strstr(imp_fn, "radvImportVramBoV2") != NULL);
     assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier_ex(") != NULL);
     assert(strstr(imp_fn, "swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR") != NULL);
