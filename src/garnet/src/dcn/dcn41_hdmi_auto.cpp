@@ -877,10 +877,13 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 	}
 	dmlIn.planeDepth = 0;
 	dmlIn.isDp = route.isDp;
-	dmlIn.isHdmiFrl = !route.isDp && allowFrl && mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz;
+	dmlIn.isHdmiFrl = !route.isDp && allowFrl &&
+	                  (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz || mode.dscEnabled);
 	dmlIn.linkBpc = mode.bpc ? mode.bpc : 8u;
 	dmlIn.dpLanes = route.isDp ? mode.dpLanes : 0u;
 	dmlIn.dpLinkRate = route.isDp ? (trainedRate ? trainedRate : mode.dpLinkRate) : 0u;
+	dmlIn.dscSlices = mode.dscEnabled ? mode.dscSlices : 0u;
+	dmlIn.dscBppX16 = mode.dscEnabled ? mode.dscBppX16 : 0u;
 
 	const uint32_t solvedDet = (solvedSec && solvedSec->valid && solvedSec->detSegments[0] > 0u)
 	                               ? solvedSec->detSegments[0]
@@ -1063,7 +1066,8 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	} else {
 		// 1b. Secondary HDMI bringup enforcing single-FRL-encoder silicon limit.
 		rdna4hdmi::HdmiModePlan hdmiPlan = rdna4hdmi::plan_hdmi_mode(
-		    mode.timing, mode.caps, scdc, mode.bpc, /*hdr10=*/false, allowFrl, /*dscBppX16=*/0u);
+		    mode.timing, mode.caps, scdc, mode.bpc, /*hdr10=*/false, allowFrl,
+		    mode.dscEnabled ? mode.dscBppX16 : hdmiDscForcedBppX16());
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
 			RDNA4LOG("multi-display: plan_hdmi_mode rejected %ux%u@%ukHz (status=%u allowFrl=%u)",
 			         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
@@ -1261,6 +1265,7 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	bool priDscActive = false;
 	uint8_t priDscSlicesH = 0u;
 	uint16_t priDscBppX16 = 0u;
+	bool primaryIsHdmiFrl = false;
 	if (priFound && priOut.isDp && priDig < 4u) {
 		const uint32_t pf = dcn_rreg(
 		    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat + priDig * rdna4modeset::kSeg2DigStride);
@@ -1285,10 +1290,41 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 			}
 		}
 	} else if (priFound && !priOut.isDp && priDig < 4u) {
-		const uint32_t hdmiCtrl = dcn_rreg(
-		    &gDcn, gDcn.seg[2] + rdna4hdmi::kSeg2Dig0HdmiControl + priDig * rdna4modeset::kSeg2DigStride);
-		if (hdmiCtrl != 0xFFFFFFFFu) {
-			priBpc = rdna4hdmi::decode_hdmi_control_bpc(hdmiCtrl);
+		const uint32_t otgCtrl = (primaryOtg < DCN41_NUM_PIPES)
+		    ? dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Otg0Control + primaryOtg * rdna4modeset::kSeg2OtgStride)
+		    : 0xFFFFFFFFu;
+		const bool otgOnHpo = (otgCtrl != 0xFFFFFFFFu) &&
+		                      (((otgCtrl & DCN41_OTG_OUT_MUX_MASK) >> DCN41_OTG_OUT_MUX_SHIFT) == DCN41_OTG_OUT_MUX_HPO);
+		if (otgOnHpo) {
+			primaryIsHdmiFrl = true;
+			const uint32_t dfmt = dcn_rreg(
+			    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2OptcDataFmt + primaryOtg * rdna4modeset::kSeg2OdmStride);
+			if (dfmt != 0xFFFFFFFFu && ((dfmt >> 4u) & 3u) != 0u && priTopo.primaryPipe < DCN41_NUM_PIPES) {
+				const uint32_t dscBase = priTopo.primaryPipe * rdna4modeset::kSeg2DscStride;
+				const uint32_t dscCfg0 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Cfg0 + dscBase);
+				const uint32_t dscPps0 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Pps0 + dscBase);
+				const uint32_t dscPps1 = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dscc0Pps0 + dscBase + 1u);
+				if (dscCfg0 != 0xFFFFFFFFu && dscPps0 != 0xFFFFFFFFu && dscPps1 != 0xFFFFFFFFu) {
+					const uint8_t ppsBpc = static_cast<uint8_t>((dscPps0 >> 28u) & 0x0Fu);
+					if (ppsBpc == 8u || ppsBpc == 10u || ppsBpc == 12u) priBpc = ppsBpc;
+					const uint32_t perOpp = ((dscCfg0 >> 4u) & 3u) + 1u;
+					const uint32_t slices = priTopo.odmActive ? (perOpp * 2u) : perOpp;
+					const uint16_t bppX16 = static_cast<uint16_t>(dscPps1 & 0x3FFu);
+					const bool validSlices = (slices == 1u || slices == 2u || slices == 4u || slices == 8u);
+					if (validSlices && bppX16 >= 128u && bppX16 <= 256u &&
+					    priW >= slices * 2u && (priW % slices) == 0u) {
+						priDscActive = true;
+						priDscSlicesH = static_cast<uint8_t>(slices);
+						priDscBppX16 = bppX16;
+					}
+				}
+			}
+		} else {
+			const uint32_t hdmiCtrl = dcn_rreg(
+			    &gDcn, gDcn.seg[2] + rdna4hdmi::kSeg2Dig0HdmiControl + priDig * rdna4modeset::kSeg2DigStride);
+			if (hdmiCtrl != 0xFFFFFFFFu) {
+				priBpc = rdna4hdmi::decode_hdmi_control_bpc(hdmiCtrl);
+			}
 		}
 	}
 	const rdna4hdmiauto::PrimaryLiveTiming priLive = rdna4hdmiauto::normalize_primary_live_timing(
@@ -1306,7 +1342,8 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	out->priDscSlicesH = priDscSlicesH;
 	out->priDscBppX16 = priDscBppX16;
 	out->primaryIsHdmiFrl =
-	    priFound && !priOut.isDp && priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz;
+	    primaryIsHdmiFrl ||
+	    (priFound && !priOut.isDp && priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
 }
 
 rdna4mhdml::HeadStreamSpec build_primary_stream_spec(const PrimaryPlanContext &pctx) {
@@ -1349,7 +1386,9 @@ rdna4mhdml::HeadStreamSpec build_secondary_stream_spec(uint32_t displayIndex,
                                                        uint8_t dpLanes,
                                                        uint8_t dpRateCode,
                                                        bool isHdmiFrl,
-                                                       int32_t planeDepth) {
+                                                       int32_t planeDepth,
+                                                       uint8_t dscSlices = 0u,
+                                                       uint16_t dscBppX16 = 0u) {
 	rdna4mhdml::HeadStreamSpec sp {};
 	sp.displayId = 1u + displayIndex;
 	sp.isPrimary = false;
@@ -1368,6 +1407,10 @@ rdna4mhdml::HeadStreamSpec build_secondary_stream_spec(uint32_t displayIndex,
 	sp.bpc = (bpc == 10u || bpc == 12u) ? bpc : 8u;
 	sp.dpLanes = route.isDp ? dpLanes : 0u;
 	sp.dpLinkRate = route.isDp ? dpRateCode : 0u;
+	if (dscSlices > 0u && dscBppX16 > 0u) {
+		sp.dscSlices = dscSlices;
+		sp.dscBppX16 = dscBppX16;
+	}
 	sp.cursorWidth = 64u;
 	sp.preferredOtg = prefOtg;
 	sp.dig = route.dig;
@@ -1439,8 +1482,20 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	const bool allowFrl = !cand.isDp && rdna4hdmiauto::allow_secondary_hdmi_frl(
 	    frlBudget, pctx.primaryIsHdmiFrl, static_cast<uint8_t>(pctx.priDig), cand.dig,
 	    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
-	const bool candIsFrl = !cand.isDp && allowFrl &&
-	                       (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
+	rdna4hdmiauto::HdmiNegotiatedMode effMode = mode;
+	bool candIsFrl = !cand.isDp && allowFrl &&
+	                 (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
+	if (!cand.isDp) {
+		const rdna4hdmi::HdmiModePlan coldPlan = rdna4hdmi::plan_hdmi_mode(
+		    mode.timing, mode.caps, scdc, mode.bpc ? mode.bpc : 8u, /*hdr10=*/false,
+		    allowFrl, hdmiDscForcedBppX16());
+		if (coldPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
+			candIsFrl = (coldPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+			effMode.dscEnabled = coldPlan.useDsc;
+			effMode.dscSlices = coldPlan.useDsc ? coldPlan.dscSlicesH : 0u;
+			effMode.dscBppX16 = coldPlan.useDsc ? coldPlan.dscBppX16 : 0u;
+		}
+	}
 
 	// 1. Pre-flight joint multi-stream DML 2.1 across primary + active secondaries + candidate
 	//    BEFORE touching any link, OTG, FAMS2, or CRB/DET register.
@@ -1454,12 +1509,16 @@ bool plan_and_try_rung(GarnetDriver *owner,
 		specs[nSpecs++] = build_secondary_stream_spec(
 		    sl.displayIndex, sl.route, sl.otg, sl.mode.timing,
 		    sl.mode.bpc ? sl.mode.bpc : 8u, sl.mode.dpLanes,
-		    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth);
+		    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth,
+		    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
+		    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u);
 	}
 	const uint32_t targetDisplayId = 1u + dispIdx;
 	specs[nSpecs++] = build_secondary_stream_spec(
-	    dispIdx, cand, secPrefOtg, mode.timing,
-	    mode.bpc ? mode.bpc : 8u, mode.dpLanes, mode.dpLinkRate, candIsFrl, /*planeDepth=*/0);
+	    dispIdx, cand, secPrefOtg, effMode.timing,
+	    effMode.bpc ? effMode.bpc : 8u, effMode.dpLanes, effMode.dpLinkRate, candIsFrl, /*planeDepth=*/0,
+	    effMode.dscEnabled ? effMode.dscSlices : 0u,
+	    effMode.dscEnabled ? effMode.dscBppX16 : 0u);
 
 	ScopedJointPlan jointPlan;
 	if (!jointPlan.ptr || !solveMultiHeadDml(owner, specs, nSpecs, jointPlan.ptr)) {
@@ -1519,7 +1578,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	uint8_t trainedRate = 0u;
 	rdna4multi::PipeTuple secPipe {};
 	const rdna4hdmiauto::Reason br = bringup_route(
-	    owner, cand, dispIdx, targetDisplayId, pctx.primaryOtg, mode, scdc, dpcd,
+	    owner, cand, dispIdx, targetDisplayId, pctx.primaryOtg, effMode, scdc, dpcd,
 	    allowFrl, *jointPlan.ptr, edid, edidLen, &routeNubOk, &trainedRate, &secPipe);
 	if (br == rdna4hdmiauto::Reason::Ok && routeNubOk) {
 		if (slotOut) {
@@ -1532,24 +1591,24 @@ bool plan_and_try_rung(GarnetDriver *owner,
 			slot.route.displayIndex = static_cast<uint8_t>(dispIdx);
 			slot.route.otg = static_cast<uint8_t>(secPipe.otg);
 			slot.route.dig = static_cast<uint8_t>(secPipe.dig);
-			slot.mode = mode;
+			slot.mode = effMode;
 			slot.trainedRate = trainedRate;
 			slot.dpcd = dpcd;
 			slot.scdc = scdc;
 			slot.plannedDetSegs = secPipe.detSegsPrimary;
 			slot.planeDepth = 0;
 			if (!cand.isDp) {
-				slot.hdmiPrior.transport = (mode.pixelClockKhz > 600000u && allowFrl)
+				slot.hdmiPrior.transport = candIsFrl
 				                               ? rdna4hdmi::HdmiTransport::HdmiFrl
-				                               : (mode.isHdmiMode ? rdna4hdmi::HdmiTransport::HdmiTmds
-				                                                  : rdna4hdmi::HdmiTransport::DviTmds);
-				slot.hdmiPrior.pixelClockKhz = mode.pixelClockKhz;
-				slot.hdmiPrior.bpc = mode.bpc ? mode.bpc : 8u;
-				slot.hdmiPrior.scdcTmdsConfig = (mode.pixelClockKhz > 340000u) ? 0x03u : 0x00u;
-				slot.hdmiPrior.scdcPresent = mode.caps.scdcPresent && scdc.readable;
+				                               : (effMode.isHdmiMode ? rdna4hdmi::HdmiTransport::HdmiTmds
+				                                                     : rdna4hdmi::HdmiTransport::DviTmds);
+				slot.hdmiPrior.pixelClockKhz = effMode.pixelClockKhz;
+				slot.hdmiPrior.bpc = effMode.bpc ? effMode.bpc : 8u;
+				slot.hdmiPrior.scdcTmdsConfig = (!candIsFrl && effMode.pixelClockKhz > 340000u) ? 0x03u : 0x00u;
+				slot.hdmiPrior.scdcPresent = effMode.caps.scdcPresent && scdc.readable;
 			}
 			slot.agdcState = rdna4hdmiauto::build_secondary_agdc_port_state(
-			    slot.route, mode, edid, edidLen,
+			    slot.route, effMode, edid, edidLen,
 			    cand.isDp ? &dpcd : nullptr, trainedRate, DCN41_NUM_PIPES);
 			*slotOut = slot;
 		}
@@ -2655,7 +2714,9 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
                                     uint8_t dpRateCode,
                                     bool isHdmiFrl,
                                     int32_t planeDepth,
-                                    rdna4mhdml::JointPlan *outPlan) {
+                                    rdna4mhdml::JointPlan *outPlan,
+                                    uint8_t dscSlices = 0u,
+                                    uint16_t dscBppX16 = 0u) {
 	if (!owner || !outPlan) return false;
 	struct SwitchDmlScratch {
 		PrimaryPlanContext pctx;
@@ -2698,12 +2759,14 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
 		specs[nSpecs++] = build_secondary_stream_spec(
 		    o.displayIndex, o.route, o.otg, o.mode.timing,
 		    o.mode.bpc ? o.mode.bpc : 8u, o.mode.dpLanes,
-		    o.trainedRate ? o.trainedRate : o.mode.dpLinkRate, oFrl, o.planeDepth);
+		    o.trainedRate ? o.trainedRate : o.mode.dpLinkRate, oFrl, o.planeDepth,
+		    o.mode.dscEnabled ? o.mode.dscSlices : 0u,
+		    o.mode.dscEnabled ? o.mode.dscBppX16 : 0u);
 	}
 
 	specs[nSpecs++] = build_secondary_stream_spec(
 	    displayIndex, sl.route, sl.otg, timing,
-	    bpc, dpLanes, dpRateCode, isHdmiFrl, planeDepth);
+	    bpc, dpLanes, dpRateCode, isHdmiFrl, planeDepth, dscSlices, dscBppX16);
 
 	return solveMultiHeadDml(owner, specs, nSpecs, outPlan);
 }
@@ -2715,7 +2778,9 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
                                                 bool isHdmiFrl,
                                                 uint8_t linkBpc,
                                                 uint8_t dpLanes,
-                                                uint8_t dpLinkRate) {
+                                                uint8_t dpLinkRate,
+                                                uint8_t dscSlices = 0u,
+                                                uint16_t dscBppX16 = 0u) {
 	SecondaryPlaneDmlInput dmlIn {};
 	if (solved && solved->valid && solved->hubpRegs[0].valid) {
 		dmlIn.dmlHubp = &solved->hubpRegs[0];
@@ -2728,6 +2793,8 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
 	dmlIn.linkBpc = linkBpc ? linkBpc : 8u;
 	dmlIn.dpLanes = isDp ? dpLanes : 0u;
 	dmlIn.dpLinkRate = isDp ? dpLinkRate : 0u;
+	dmlIn.dscSlices = dscSlices;
+	dmlIn.dscBppX16 = dscBppX16;
 	return dmlIn;
 }
 
@@ -2781,7 +2848,9 @@ void restore_previous_secondary_plane(GarnetDriver *owner,
 	    rbSolved, rollbackPlan ? rollbackPlan->dchubRefClkKhz : 0u,
 	    sl.planeDepth, sl.route.isDp, rbFrl,
 	    sl.mode.bpc ? sl.mode.bpc : 8u, sl.mode.dpLanes,
-	    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate);
+	    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
+	    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
+	    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u);
 	(void)bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 	                            sl.mode.timing, rbDet, planeInfoOut, &rbDml);
 }
@@ -2872,6 +2941,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 
 	uint8_t nextLinkBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
 	bool nextHdrActive = sl.mode.hdrEnabled;
+	bool nextDscEnabled = sl.mode.dscEnabled;
+	uint8_t nextDscSlices = sl.mode.dscEnabled ? sl.mode.dscSlices : 0u;
+	uint16_t nextDscBppX16 = sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u;
 	uint8_t nextTrainedRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
 	uint32_t nextPlannedDetSegs = sl.plannedDetSegs;
 	rdna4hdmi::HdmiPriorLink nextHdmiPrior = sl.hdmiPrior;
@@ -2892,7 +2964,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			return false;
 		}
 		const bool effectiveHdr = wantHdr10 && hdmiPlan.bpc >= 10u;
-		const bool needLinkRetrain = !sameTiming || (hdmiPlan.bpc != nextLinkBpc);
+		const bool needLinkRetrain = !sameTiming ||
+		                             (hdmiPlan.bpc != nextLinkBpc) ||
+		                             (hdmiPlan.useDsc != sl.mode.dscEnabled) ||
+		                             (hdmiPlan.useDsc && hdmiPlan.dscBppX16 != sl.mode.dscBppX16);
 
 		if (!needLinkRetrain) {
 			SecDpLeaseHolder lease;
@@ -2913,7 +2988,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			ScopedJointPlan targetPlan;
 			if (!targetPlan.ptr ||
 			    !solve_runtime_switch_joint_dml(owner, displayIndex, sl, target,
-			                                    hdmiPlan.bpc, 0u, 0u, targetFrl, depth, targetPlan.ptr)) {
+			                                    hdmiPlan.bpc, 0u, 0u, targetFrl, depth, targetPlan.ptr,
+			                                    hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u,
+			                                    hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u)) {
 				RDNA4LOG("multi-display: HDMI index=%u mode switch %ux%u@%ukHz rejected by joint DML2.1 "
 				         "(stage=%s idx=%u detail=%u topo=%s)",
 				         displayIndex, target.width, target.height, hdmiPlan.pixelClockKhz,
@@ -2935,7 +3012,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				const bool priorFrl = (sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
 				(void)solve_runtime_switch_joint_dml(owner, displayIndex, sl, sl.mode.timing,
 				                                     sl.mode.bpc ? sl.mode.bpc : 8u, 0u, 0u, priorFrl,
-				                                     sl.planeDepth, rollbackPlan.ptr);
+				                                     sl.planeDepth, rollbackPlan.ptr,
+				                                     sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
+				                                     sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u);
 			}
 
 			const uint32_t needSecDet = rdna4mhdml::secondary_det_total(*targetPlan.ptr, 1u);
@@ -2998,7 +3077,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					ScopedJointPlan fbJointPlan;
 					if (!fbJointPlan.ptr ||
 					    !solve_runtime_switch_joint_dml(owner, displayIndex, sl, target,
-					                                    fbPlan.bpc, 0u, 0u, fbFrl, depth, fbJointPlan.ptr)) {
+					                                    fbPlan.bpc, 0u, 0u, fbFrl, depth, fbJointPlan.ptr,
+					                                    fbPlan.useDsc ? fbPlan.dscSlicesH : 0u,
+					                                    fbPlan.useDsc ? fbPlan.dscBppX16 : 0u)) {
 						continue;
 					}
 					const rdna4mhdml::SolvedHead *fbSolved =
@@ -3083,7 +3164,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			const uint32_t targetDet = solvedTarget->detSegments[0];
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
 			    solvedTarget, targetPlan.ptr->dchubRefClkKhz, depth,
-			    /*isDp=*/false, targetFrlMut, hdmiPlan.bpc, 0u, 0u);
+			    /*isDp=*/false, targetFrlMut, hdmiPlan.bpc, 0u, 0u,
+			    hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u,
+			    hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u);
 			const bool planeOk = (crbSt == rdna4det::kOk) &&
 			    (bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 			                           target, targetDet, &planeInfo, &targetDml) == rdna4secplane::Status::Ok);
@@ -3115,6 +3198,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			(void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(sl.otg, effectiveHdrMut);
 			nextLinkBpc = hdmiPlan.bpc;
 			nextHdrActive = effectiveHdrMut;
+			nextDscEnabled = hdmiPlan.useDsc;
+			nextDscSlices = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
+			nextDscBppX16 = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
 			nextPlannedDetSegs = targetDet;
 			nextHdmiPrior.transport = hdmiPlan.transport;
 			nextHdmiPrior.pixelClockKhz = hdmiPlan.pixelClockKhz;
@@ -3329,6 +3415,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.mode.pixelClockKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
 		live.mode.bpc = nextLinkBpc;
 		live.mode.hdrEnabled = nextHdrActive;
+		live.mode.dscEnabled = nextDscEnabled;
+		live.mode.dscSlices = nextDscSlices;
+		live.mode.dscBppX16 = nextDscBppX16;
 		live.trainedRate = nextTrainedRate;
 		live.hdmiPrior = nextHdmiPrior;
 		live.plannedDetSegs = nextPlannedDetSegs;

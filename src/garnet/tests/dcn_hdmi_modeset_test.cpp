@@ -2567,10 +2567,26 @@ void test_hpo_frl_dsc_cvtem_and_matrix() {
 		uint8_t pps[128] {};
 		rdna4modeset::packDscPps128(dp, pps);
 		uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes] {};
-		pack_hdmi_dsc_cvtem_emp(pps, 48u, 32u, 80u, 5760u, pkts);
+		pack_hdmi_dsc_cvtem_emp(pps, 48u, 32u, 80u, 5761u, pkts, /*isNew=*/true);
 		uint8_t ppsBack[128] {};
-		expect(unpack_and_verify_cvtem_emp(pkts, ppsBack) && memcmp(pps, ppsBack, 128u) == 0,
-		       "CVTEM EMP 6-packet round-trip reconstructs 128-byte DSC 1.2a PPS bit-exact");
+		uint16_t hcOut = 0u;
+		expect(pkts[0][4] == 0x86u && pkts[0][6] == 0x01u && pkts[0][7] == 0x00u && pkts[0][8] == 0x02u,
+		       "CVTEM Packet 0 sets PB0=0x86 (New=1), OrgID=0x01, Data_Set_Tag=0x0002 (HDMI 2.1a CVTEM)");
+		expect(unpack_and_verify_cvtem_emp(pkts, ppsBack, &hcOut) &&
+		       memcmp(pps, ppsBack, 128u) == 0 && hcOut == 5761u,
+		       "CVTEM EMP 6-packet round-trip reconstructs 128-byte DSC 1.2a PPS and exact non-mod3 HCActiveBytes");
+		uint8_t pktsSteady[kCvtemPacketCount][kCvtemPacketBytes] {};
+		pack_hdmi_dsc_cvtem_emp(pps, 48u, 32u, 80u, 5761u, pktsSteady, /*isNew=*/false);
+		expect(pktsSteady[0][4] == 0x06u && unpack_and_verify_cvtem_emp(pktsSteady, ppsBack),
+		       "CVTEM Packet 0 with isNew=false clears PB0 bit 7 (0x06) while keeping valid EMP framing");
+		// Verify exact compute_cvtem_hc_active_bytes avoids tri-byte padding overshoot on non-mod3 byte counts.
+		rdna4modeset::DscParams oddDsc {};
+		oddDsc.numSlicesH = 4u;
+		oddDsc.sliceChunkSize = 961u; // 4 * 961 = 3844 bytes (mod 3 == 1 -> tb.hc_active_target = 1282, 1282*3 = 3846)
+		struct dcn41_frl_tb_params oddTb {};
+		oddTb.hc_active_target = 1282u;
+		expect(compute_cvtem_hc_active_bytes(oddDsc, oddTb) == 3844u,
+		       "compute_cvtem_hc_active_bytes uses exact numSlicesH * sliceChunkSize (not padded hc_active_target * 3)");
 
 		// DMUB FRL PHY command builder for enable, FFE drive, and disable
 		static_assert(rdna4dpms::kDigModeHdmiFrl == 4u,
@@ -2641,8 +2657,12 @@ void test_hpo_frl_dsc_cvtem_and_matrix() {
 			hw.extract_vpg4_slot(kCvtemVpg4BaseSlot + i, capturedCvtem[i]);
 		}
 		uint8_t extractedPps[128] {};
-		expect(unpack_and_verify_cvtem_emp(capturedCvtem, extractedPps) && extractedPps[0] == 0x12u,
-		       "VPG4 slots 4..9 carry valid HDMI 2.1a CVTEM EMP with DSC 1.2 PPS header (0x12)");
+		uint16_t extractedHcBytes = 0u;
+		expect(res.cvtemNewCleared &&
+		       capturedCvtem[0][4] == 0x06u && capturedCvtem[0][8] == 0x02u &&
+		       unpack_and_verify_cvtem_emp(capturedCvtem, extractedPps, &extractedHcBytes) &&
+		       extractedPps[0] == 0x12u && extractedHcBytes > 0u,
+		       "VPG4 slots 4..9 carry CVTEM Data_Set_Tag=0x0002, DSC 1.2 PPS (0x12), exact HCActiveBytes, and cleared New=0");
 
 		// Now switch cleanly back from HPO FRL+DSC 4K160 -> TMDS 4K60 SDR
 		const HdmiPriorLink priorFrl {
@@ -2861,6 +2881,121 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 	}
 }
 
+static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
+	using namespace rdna4hdmi;
+	using namespace rdna4hdmifrl;
+
+	// 1. Diagnostic boot-arg helpers: default=0, force-dsc=1 -> kHdmiDscForceAutoBpp, valid dsc-bpp -> exact, invalid -> fail closed.
+	expect(hdmi_dsc_forced_bpp_override(false, 0u, false, 0u) == 0u,
+	       "absent HDMI DSC diagnostic boot-args keep automatic mode (0)");
+	expect(hdmi_dsc_forced_bpp_override(true, 1u, false, 0u) == kHdmiDscForceAutoBpp,
+	       "garnet-hdmi-force-dsc=1 returns kHdmiDscForceAutoBpp sentinel");
+	expect(hdmi_dsc_forced_bpp_override(true, 0u, false, 0u) == 0u,
+	       "garnet-hdmi-force-dsc=0 keeps automatic mode");
+	expect(hdmi_dsc_forced_bpp_override(false, 0u, true, 192u) == 192u,
+	       "garnet-hdmi-dsc-bpp=192 (12.0 bpp) accepted");
+	expect(hdmi_dsc_forced_bpp_override(true, 1u, true, 128u) == 128u,
+	       "explicit valid garnet-hdmi-dsc-bpp takes precedence over force-dsc=1");
+	expect(hdmi_dsc_forced_bpp_override(false, 0u, true, 999u) == 0u,
+	       "invalid out-of-table garnet-hdmi-dsc-bpp fails closed to 0");
+
+	// 2. Force-DSC on an uncompressed-capable 4K160 8bpc FRL6 sink forces DSC via quality ladder,
+	//    and subsequent switch to uncompressed FRL clears BOTH OPTC_DSC_MODE and DSCC/DSCRM/DSCCLK!
+	const HdmiRoute route { 0u, 0u, 0u, 0u, 0u, 0u };
+	const auto t4k160 = make_timing(3840u, 2160u, 160u, 115u, 1456000000ULL);
+	rdna4hdmiauto::HdmiSinkCaps sinkDsc = make_hdmi21_caps(6u, 600000u);
+	sinkDsc.dsc12Supported = true;
+	sinkDsc.dsc10bpc = true;
+	sinkDsc.dsc12bpc = true;
+	sinkDsc.dscMaxFrlRateCode = 6u;
+	sinkDsc.dscMaxSlicesCode = 5u; // up to 8 slices @ 400 MHz/slice
+	sinkDsc.dscTotalChunkKBytesValid = true;
+	sinkDsc.dscTotalChunkKBytes = 30u; // 31 KiB
+	const auto scdcOk = make_scdc_ok();
+
+	const auto forcedPlan = plan_hdmi_mode(t4k160, sinkDsc, scdcOk, 8u, false, true, kHdmiDscForceAutoBpp);
+	expect(forcedPlan.status == HdmiPlanStatus::Ok && forcedPlan.transport == HdmiTransport::HdmiFrl &&
+	       forcedPlan.useDsc && forcedPlan.dscBppX16 >= 128u && forcedPlan.dscSlicesH == 4u,
+	       "kHdmiDscForceAutoBpp forces FRL+DSC via quality ladder even when uncompressed fits");
+
+	FakeHdmiHw hw {};
+	hw.init_active_route(route.otg, route.dig, route.link, t4k160);
+	hw.activeFramePeriodUs = 6250ULL;
+	hw.frlScript = { { 0x00u, 0x00u } };
+	const HdmiPriorLink priorTmds { HdmiTransport::HdmiTmds, 594000u, 8u, 0x03u, FrlRate::None, true };
+	AviInfoParams avi {};
+	const auto resDsc = switch_hdmi_mode(hw.iface(), route, t4k160, forcedPlan, priorTmds, avi);
+	const uint32_t seg1 = dcn41_allow_expected_segs[1];
+	const uint32_t seg2 = dcn41_allow_expected_segs[2];
+	const uint32_t seg3 = dcn41_allow_expected_segs[3];
+	expect(resDsc.status == HdmiSwitchStatus::Ok && resDsc.dscConfigured &&
+	       (hw.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward] & 1u) == 1u &&
+	       (hw.regs[seg1 + rdna4modeset::kSeg1DscClkDtoCtrl] & 1u) == 1u,
+	       "forced FRL+DSC programs DSCRM0 forward and DSCCLK0 DTO");
+
+	// Switch FRL+DSC -> uncompressed FRL (same timing): MUST tear down DSCRM0, DSC_TOP0, DSCCLK0 DTO, and OPTC_DSC_MODE.
+	const auto uncompPlan = plan_hdmi_mode(t4k160, sinkDsc, scdcOk, 8u, false, true, 0u);
+	expect(uncompPlan.status == HdmiPlanStatus::Ok && uncompPlan.transport == HdmiTransport::HdmiFrl &&
+	       !uncompPlan.useDsc,
+	       "4K160 8bpc without force-DSC plans uncompressed FRL");
+	const HdmiPriorLink priorFrlDsc { HdmiTransport::HdmiFrl, 1456000u, 8u, 0u, resDsc.trainedFrlRate, true };
+	hw.frlStepCursor = 0u;
+	hw.frlScript = { { 0x00u, 0x00u } };
+	const auto resUncomp = switch_hdmi_mode(hw.iface(), route, t4k160, uncompPlan, priorFrlDsc, avi);
+	expect(resUncomp.status == HdmiSwitchStatus::Ok && !resUncomp.dscConfigured &&
+	       (hw.regs[seg2 + rdna4modeset::kSeg2OptcDataFmt] & (3u << 4)) == 0u &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward] == 0u &&
+	       (hw.regs[seg2 + rdna4modeset::kSeg2DscTop0Ctrl] & 1u) == 0u &&
+	       (hw.regs[seg1 + rdna4modeset::kSeg1DscClkDtoCtrl] & 1u) == 0u,
+	       "FRL+DSC -> FRL uncompressed tears down DSCRM, DSC_TOP, DSCCLK DTO, and OPTC_DSC_MODE");
+
+	// 3. Dynamic Dual-DSC / 2:1 ODM (>4 slices, e.g. 4K240 10bpc HDR10 on 8-slice FRL6 sink):
+	//    Zero monitor hardcoding; programs DSC0 + partner DSC1, HDMI_TB_ENC_PIXEL_FORMAT.DSC_MODE=2,
+	//    HDMI_STREAM_ENC_FIFO_CTRL0.COMP_FMT=1, and 2-segment OPTC_DATA_SOURCE_SELECT, then tears down cleanly.
+	const auto t4k240 = make_timing(3840u, 2160u, 160u, 160u, 2227200000ULL);
+	rdna4hdmiauto::HdmiSinkCaps sink8sl = sinkDsc;
+	sink8sl.dscMaxSlicesCode = 4u; // up to 8 slices @ 340 MHz/slice -> 4K240 (2227 MHz) requires 8 slices!
+	const auto planSingleDeny = plan_hdmi_mode(t4k240, sink8sl, scdcOk, 10u, true, true, 0u, /*allowDualDsc=*/false);
+	expect(planSingleDeny.status != HdmiPlanStatus::Ok,
+	       "8-slice 4K240 fails closed when allowDualDsc=false");
+	const auto planDual = plan_hdmi_mode(t4k240, sink8sl, scdcOk, 10u, true, true, 0u, /*allowDualDsc=*/true);
+	expect(planDual.status == HdmiPlanStatus::Ok && planDual.useDsc && planDual.dscDualEngine &&
+	       planDual.dscSlicesH == 8u,
+	       "8-slice 4K240 10bpc HDR10 plans Dual-DSC (8 slices, 2:1 ODM) when allowDualDsc=true");
+
+	FakeHdmiHw hwDual {};
+	hwDual.init_active_route(route.otg, route.dig, route.link, t4k160);
+	hwDual.activeFramePeriodUs = 4167ULL; // 240 Hz
+	hwDual.frlScript = { { 0x00u, 0x00u } };
+	AviInfoParams aviHdr {};
+	aviHdr.colorimetry = HdmiColorimetry::Bt2020Rgb;
+	const auto hdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+	const auto resDual = switch_hdmi_mode(hwDual.iface(), route, t4k240, planDual, priorTmds, aviHdr, &hdrMeta);
+	expect(resDual.status == HdmiSwitchStatus::Ok && !resDual.rolledBack &&
+	       resDual.dscConfigured && resDual.odmCombined && resDual.cvtemUploaded && resDual.cvtemNewCleared &&
+	       !hwDual.sawHazard && !hwDual.sawDisallowed,
+	       "Dual-DSC 2:1 ODM 8-slice FRL6+DSC modeset succeeds cleanly within allowlist");
+	expect((hwDual.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT] & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
+	       (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
+	       (hwDual.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0] & DCN41_HDMI_SE_FIFO_COMP_FMT_MASK) != 0u &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel] & 3u) == rdna4modeset::kOptcNumSeg2 &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 0u] & 1u) == 1u &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 1u] & 1u) == 1u,
+	       "Dual-DSC 2:1 ODM sets TB DSC_MODE=2, FIFO COMP_FMT=1, 2-seg OPTC, and both DSC0+DSC1 engines");
+
+	// Switch Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL: tears down BOTH DSC0 & DSC1 and restores 1-segment OPTC.
+	const HdmiPriorLink priorDual { HdmiTransport::HdmiFrl, 2227200u, 10u, 0u, resDual.trainedFrlRate, true };
+	hwDual.activeFramePeriodUs = 6250ULL;
+	hwDual.frlStepCursor = 0u;
+	hwDual.frlScript = { { 0x00u, 0x00u } };
+	const auto resExitDual = switch_hdmi_mode(hwDual.iface(), route, t4k160, uncompPlan, priorDual, avi);
+	expect(resExitDual.status == HdmiSwitchStatus::Ok && !resExitDual.odmCombined && !resExitDual.dscConfigured &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel] & 3u) == rdna4modeset::kOptcNumSeg1 &&
+	       hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 0u] == 0u &&
+	       hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 1u] == 0u,
+	       "Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL disables both DSC0 & DSC1 and restores 1-segment OPTC");
+}
+
 } // namespace
 
 int main() {
@@ -2876,6 +3011,7 @@ int main() {
 	test_detached_plane_runtime_switch_and_global_sync();
 	test_hpo_frl_dsc_cvtem_and_matrix();
 	test_hpo_frl_dp_dto_training_and_rollback();
+	test_hpo_frl_dsc_teardown_dual_odm_and_boot_args();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

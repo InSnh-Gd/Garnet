@@ -1952,8 +1952,9 @@ inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
 inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
                                     bool useOdmCombine, bool wasOdmCombined,
                                     uint64_t targetPixClkHz, uint64_t curPixClkHz) {
+    (void)isDp;
     if (geomChanged) return true;
-    if (isDp && (useOdmCombine || wasOdmCombined)) return true;
+    if (useOdmCombine || wasOdmCombined) return true;
     if (curPixClkHz > 0ull && targetPixClkHz != curPixClkHz) return true;
     return false;
 }

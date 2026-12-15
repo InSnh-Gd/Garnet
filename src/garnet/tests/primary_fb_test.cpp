@@ -2375,6 +2375,10 @@ int main() {
 		       "geometry change triggers DML resize");
 		expect(need_modeset_dml_resize(false, true, true, false, 148500000ull, 148500000ull),
 		       "DP ODM entry triggers DML resize");
+		expect(need_modeset_dml_resize(false, false, true, false, 2227200000ull, 2227200000ull),
+		       "HDMI 2:1 ODM Dual-DSC entry triggers DML resize at unchanged geometry/clock");
+		expect(need_modeset_dml_resize(false, false, false, true, 2227200000ull, 2227200000ull),
+		       "HDMI 2:1 ODM Dual-DSC exit triggers DML resize at unchanged geometry/clock");
 		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 268500000ull),
 		       "identical geometry/clock non-ODM skips resize path");
 		expect(!need_modeset_dml_resize(false, true, false, false, 268500000ull, 0ull),

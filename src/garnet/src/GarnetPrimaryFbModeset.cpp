@@ -1038,6 +1038,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             }
             fLinkBpc = 8u;
             fDscOn = false;
+            fDscSlices = 0u;
             fDscBppX16 = 0u;
             fOdmCombined = false;
             fConsoleW = mode.timing.width;
@@ -1173,9 +1174,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
         hdmiWantHdr = rdna4fbprimary::hdr10_preconditions_met(
             fHdr10Gate, fCtaCaps, hdmiWantBpc, static_cast<int32_t>(depth), fHdrRequested);
+        const bool allowHdmiDualDsc = allowOdm && !rdna4dcn::autoSecondaryIsActive();
+        uint32_t singlePipeMaxClkKhz = 0u;
+        if (fMaxDispClkKhz > 0u) {
+            singlePipeMaxClkKhz = static_cast<uint32_t>(
+                (static_cast<uint64_t>(fMaxDispClkKhz) * 100ULL) / 105ULL);
+        }
+        if (fMaxDppClkKhz > 0u) {
+            const uint32_t dppCap = static_cast<uint32_t>(
+                (static_cast<uint64_t>(fMaxDppClkKhz) * 100ULL) / 103ULL);
+            if (singlePipeMaxClkKhz == 0u || dppCap < singlePipeMaxClkKhz) {
+                singlePipeMaxClkKhz = dppCap;
+            }
+        }
         hdmiPlan = rdna4dcn::planHdmiRuntimeMode(
             timing, fHdmiCaps, fScdcProbe, hdmiWantBpc, hdmiWantHdr, /*dscBppX16=*/0u,
-            /*allowSdrBpcFallback=*/!hdmiWantHdr);
+            /*allowSdrBpcFallback=*/!hdmiWantHdr, allowHdmiDualDsc, singlePipeMaxClkKhz);
         if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
             !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), hdmiPlan.bpc)) {
             RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz depth=%d wantBpc=%u planBpc=%u hdr=%u (planStatus=%u)",
@@ -1199,8 +1213,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
                               targetPx.activeHeight != fConsoleH ||
                               targetPx.bytesPerRow != fConsoleRow);
+    const bool wantOdmCombine = fActiveOutput.isDp ? prePlan.useOdmCombine : hdmiPlan.dscDualEngine;
     const bool needResizePath = rdna4fbprimary::need_modeset_dml_resize(
-        geomChanged, fActiveOutput.isDp, prePlan.useOdmCombine, fOdmCombined,
+        geomChanged, fActiveOutput.isDp, wantOdmCombine, fOdmCombined,
         timing.pixelClockHz, curPixClkHz);
 
     // Pre-solve DML2.1 resize/ODM geometry before acquiring the modeset display lease.
@@ -1249,8 +1264,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                   : rdna4dml::Link::HdmiTmds;
                     st.bpc = hdmiPlan.bpc ? hdmiPlan.bpc : 8u;
                     st.lanes = rdna4fbprimary::dmlStreamLanes(false, 0u);
-                    st.dscSlices = 0u;
-                    st.dscBppX16 = 0u;
+                    st.dscSlices = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
+                    st.dscBppX16 = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
                 }
                 st.cursorWidth = 64u;
                 dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
@@ -1265,14 +1280,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             drv->release();
             return kIOReturnUnsupported;
         }
+        const bool allowResizeOdm = fActiveOutput.isDp
+                                        ? allowOdm
+                                        : (allowOdm && (hdmiPlan.dscDualEngine || !rdna4dcn::autoSecondaryIsActive()));
         geom.pitchPixels = targetPitchPixels;
         geom.enableResize = true;
-        geom.allowOdmCombine = fActiveOutput.isDp ? allowOdm : false;
+        geom.allowOdmCombine = allowResizeOdm;
         geom.dchubRefClkKhz = (dmlSolved && dml->input.soc.references.dchubRefKHz > 0u)
                                   ? dml->input.soc.references.dchubRefKHz
                                   : 50000u;
-        geom.applyOdmHook = fActiveOutput.isDp ? odm_apply_modeset_hook : nullptr;
-        geom.applyOdmCookie = fActiveOutput.isDp ? drv : nullptr;
+        geom.applyOdmHook = allowResizeOdm ? odm_apply_modeset_hook : nullptr;
+        geom.applyOdmCookie = allowResizeOdm ? drv : nullptr;
         if (dmlSolved) {
             auto &sr = dml->result.streams[0];
             if (!dml->result.uclkPstateSupported) {
@@ -1280,13 +1298,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
             geom.compbufSegs = dml->result.compbufSegments;
             geom.detSegsPrimary = sr.detSegments[0];
-            geom.detSegsPartner = (fActiveOutput.isDp && sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
+            geom.detSegsPartner = (allowResizeOdm && sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
             geom.hubpRegsPrimary = &sr.mainHubpRegs[0];
-            geom.hubpRegsPartner = (fActiveOutput.isDp && sr.odmCount >= 2u && sr.mainHubpRegs[1].valid)
+            geom.hubpRegsPartner = (allowResizeOdm && sr.odmCount >= 2u && sr.mainHubpRegs[1].valid)
                                        ? &sr.mainHubpRegs[1]
                                        : nullptr;
             geom.ttuPrimary = &sr.lumaTtu[0];
-            geom.ttuPartner = (fActiveOutput.isDp && sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
+            geom.ttuPartner = (allowResizeOdm && sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
             geom.globalSync = &sr.globalSync;
         }
     }
@@ -1379,6 +1397,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                (ar.tierUsed == rdna4modeset::LinkTier::Uhbr_Dsc12) ||
                                (ar.dscBppX16 != 0u);
             fDscBppX16       = fDscOn ? ar.dscBppX16 : 0u;
+            fDscSlices       = fDscOn ? static_cast<uint8_t>(
+                                            rdna4modeset::chooseDscSlicesH(timing.width, fDpcdCaps))
+                                      : 0u;
             fOdmCombined     = ar.odmCombined;
             fActiveOutput.isHpo  = ar.uhbrActive;
             fActiveOutput.outMux = ar.uhbrActive ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
@@ -1430,10 +1451,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (hr.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
-            fLinkBpc = hdmiPlan.bpc;
-            fDscOn   = false;
-            fDscBppX16 = 0u;
-            fOdmCombined = false;
+            fLinkBpc     = hdmiPlan.bpc;
+            fDscOn       = hdmiPlan.useDsc;
+            fDscSlices   = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
+            fDscBppX16   = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
+            fOdmCombined = hr.odmCombined;
             fHdmiPrior.transport      = hdmiPlan.transport;
             fHdmiPrior.pixelClockKhz  = hdmiPlan.pixelClockKhz;
             fHdmiPrior.bpc            = hdmiPlan.bpc;

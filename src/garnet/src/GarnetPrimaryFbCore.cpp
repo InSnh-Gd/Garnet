@@ -116,7 +116,7 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
         const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
         rdna4fbprimary::hdmiFrlTimingLimits(
             hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
-            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
             &maxPclk, nullptr, nullptr);
     }
     return maxPclk;

@@ -798,7 +798,8 @@ int dcn41_hpo_hdmi_stream_configure(const struct dcn41_hdmi_frl_io *io,
         pf |= (hw_enc << DCN41_HDMI_TB_PF_PIXEL_ENC_SHIFT) & DCN41_HDMI_TB_PF_PIXEL_ENC_MASK;
     }
     if (cfg->compressed != 0u) {
-        pf |= (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK;
+        const uint32_t dsc_mode = (cfg->odm_combine != 0u) ? 2u : 1u;
+        pf |= (dsc_mode << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK;
     }
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT, pf);
     if (rc != DCN41_FRL_OK) return rc;
@@ -834,7 +835,11 @@ int dcn41_hpo_hdmi_stream_enable(const struct dcn41_hdmi_frl_io *io,
 
     if (cfg->compressed != 0u) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK;
-    } else if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
+        if (cfg->odm_combine != 0u) {
+            fifo_fmt |= DCN41_HDMI_SE_FIFO_COMP_FMT_MASK;
+        }
+    } else if (cfg->odm_combine != 0u ||
+               cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
                cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK;
     }
@@ -904,12 +909,13 @@ int dcn41_hpo_hdmi_stream_disable(const struct dcn41_hdmi_frl_io *io, uint32_t o
     return rc;
 }
 
-int dcn41_hpo_hdmi_upload_vpg4_packet(const struct dcn41_hdmi_frl_io *io,
-                                      uint32_t slot,
-                                      const uint8_t pkt[DCN41_HPO_HDMI_PACKET_BYTES],
-                                      uint32_t line_num,
-                                      bool is_emp,
-                                      bool continuous)
+int dcn41_hpo_hdmi_upload_vpg4_packet_ex(const struct dcn41_hdmi_frl_io *io,
+                                         uint32_t slot,
+                                         const uint8_t pkt[DCN41_HPO_HDMI_PACKET_BYTES],
+                                         uint32_t line_num,
+                                         bool is_emp,
+                                         bool continuous,
+                                         bool frame_update)
 {
     uint32_t words[DCN41_HPO_HDMI_PACKET_DWORDS];
     uint32_t line_reg;
@@ -968,7 +974,10 @@ int dcn41_hpo_hdmi_upload_vpg4_packet(const struct dcn41_hdmi_frl_io *io,
         }
     }
 
-    rc = io_wr(io, 3u, DCN41_SEG3_VPG4_GSP_IMMED_UPDATE_CTRL, 1u << slot);
+    rc = io_wr(io, 3u,
+               frame_update ? DCN41_SEG3_VPG4_GSP_FRAME_UPDATE_CTRL
+                            : DCN41_SEG3_VPG4_GSP_IMMED_UPDATE_CTRL,
+               1u << slot);
     if (rc != DCN41_FRL_OK) return rc;
 
     /* Program transmission line number and EMP flag in HDMI_TB_ENC_GEN_PKT*_LINE. */
@@ -986,6 +995,16 @@ int dcn41_hpo_hdmi_upload_vpg4_packet(const struct dcn41_hdmi_frl_io *io,
     nibble_val = (1u | (continuous ? 2u : 0u)) << nibble_shift;
     rc = io_rmw(io, 3u, ctrl_reg, 0x0Fu << nibble_shift, nibble_val);
     return rc;
+}
+
+int dcn41_hpo_hdmi_upload_vpg4_packet(const struct dcn41_hdmi_frl_io *io,
+                                      uint32_t slot,
+                                      const uint8_t pkt[DCN41_HPO_HDMI_PACKET_BYTES],
+                                      uint32_t line_num,
+                                      bool is_emp,
+                                      bool continuous)
+{
+    return dcn41_hpo_hdmi_upload_vpg4_packet_ex(io, slot, pkt, line_num, is_emp, continuous, false);
 }
 
 int dcn41_hpo_hdmi_disable_vpg4_slot(const struct dcn41_hdmi_frl_io *io, uint32_t slot)

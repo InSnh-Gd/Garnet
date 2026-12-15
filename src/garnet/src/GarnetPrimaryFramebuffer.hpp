@@ -376,6 +376,7 @@ private:
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
+    uint8_t                     fDscSlices       { 0u };
     bool                        fDscOn           { false };
     bool                        fOdmCombined     { false };
 

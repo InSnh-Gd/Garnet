@@ -568,7 +568,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
                                   rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
         rdna4fbprimary::hdmiFrlTimingLimits(
             fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
-            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/false,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
             &maxPclk, &maxBwBps, &hdmiDscCap);
     }
     if (isDp && fDpcdCaps.valid) {

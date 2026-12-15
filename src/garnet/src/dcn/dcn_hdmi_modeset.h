@@ -11,11 +11,15 @@ class GarnetDriver;
 
 namespace rdna4dcn {
 
-// Opt-in boot-arg latch for HDMI 2.1 FRL modeset (garnet-hdmi-frl=1, default OFF).
+// Default-ON boot-arg latch for HDMI 2.1 FRL modeset (garnet-hdmi-frl=0 disables FRL).
 bool hdmiFrlLatchedOn();
 
 // True only when the runtime HPO HDMI 2.1 FRL PHY backend is wired and ready to train links.
 bool hdmiFrlPhyReady();
+
+// Opt-in diagnostic HDMI DSC BPP override from garnet-hdmi-force-dsc=1 / garnet-hdmi-dsc-bpp=<bpp_x16>.
+// Returns 0 for normal automatic selection, kHdmiDscForceAutoBpp for auto ladder, or validated bpp*16.
+uint16_t hdmiDscForcedBppX16();
 
 // Plan an HDMI 2.0 TMDS or HDMI 2.1 FRL mode using pure-integer bandwidth checks.
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
@@ -24,7 +28,9 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             uint8_t bpc,
                                             bool hdr10,
                                             uint16_t dscBppX16 = 0u,
-                                            bool allowSdrBpcFallback = false);
+                                            bool allowSdrBpcFallback = false,
+                                            bool allowDualDsc = false,
+                                            uint32_t singlePipeMaxClkKhz = 0u);
 
 // Execute a runtime HDMI refresh-rate / transport switch (or cold-start secondary bringup
 // when coldStart=true) on bound DCN 4.01 hardware, with automatic rollback on failure.
