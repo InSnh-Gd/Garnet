@@ -2645,14 +2645,36 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert(!gm_ioaccel_import_select_modifier((4u << RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT), true,
                                               2560u, 1600u, 4u, 10240u, 10240ull * 1664ull, &sw, &mod));
 
+    /* 4b. Shared-VRAM VkImage usage mask: writable color attachments MUST carry
+     * VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT (for programmable blending / framebuffer fetch)
+     * across both linear and SW_64KB_2D imports; read-only omits RT/input bits. */
+    const VkImageUsageFlags ro_usage = gm_ioaccel_vram_image_usage(false, false);
+    assert((ro_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u);
+    assert((ro_usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) ==
+           (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+    assert((ro_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_STORAGE_BIT)) == 0u);
+
+    const VkImageUsageFlags rw_usage = gm_ioaccel_vram_image_usage(true, false);
+    assert((rw_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u);
+    assert((rw_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0u);
+    assert((rw_usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0u);
+
+    const VkImageUsageFlags rws_usage = gm_ioaccel_vram_image_usage(true, true);
+    assert((rws_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u);
+    assert((rws_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0u);
+    assert((rws_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u);
+
     /* 5. Production wiring check in garnet_textures.m: tiled modifier probe, import flag,
-     * and fail-closed linear-fallback guard (never bind VK_IMAGE_TILING_LINEAR to a tiled BO). */
+     * shared-VRAM usage helper (with INPUT_ATTACHMENT_BIT), and fail-closed linear-fallback guard. */
     char *tex_src = read_text_file_alloc("../garnet_textures.m");
     if (!tex_src) tex_src = read_text_file_alloc("src/garnet-metal/garnet_textures.m");
     assert(tex_src != NULL);
     const char *imp_fn = strstr(tex_src, "static BOOL gm_ioaccel_vram_import_vk_resources(");
     assert(imp_fn != NULL);
     assert(strstr(tex_src, "GARNET_TILED_SCANOUT") != NULL);
+    assert(strstr(imp_fn, "gm_ioaccel_vram_image_usage(") != NULL);
     assert(strstr(imp_fn, "GM_DRM_MOD_AMD_GFX12_64K_2D") != NULL);
     assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D") != NULL);
     assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier(") != NULL);

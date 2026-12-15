@@ -684,6 +684,24 @@ static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
     return false;
 }
 
+/* Shared-VRAM IOSurface VkImage usage mask (linear and GFX12 SW_64KB_2D).
+ * Writable color attachments carry INPUT_ATTACHMENT_BIT so programmable
+ * blending ([[color(0)]] framebuffer fetch) matches g_vsCache optimal images. */
+static inline VkImageUsageFlags gm_ioaccel_vram_image_usage(bool writable,
+                                                            bool want_storage) {
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (writable) {
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    }
+    if (want_storage) {
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
+    return usage;
+}
+
 #ifdef __cplusplus
 }
 #endif

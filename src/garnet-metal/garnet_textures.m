@@ -1744,11 +1744,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
     const BOOL expectCpu = (curSeed != 0u) || ((d.usage & MTLTextureUsageRenderTarget) == 0u);
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
-    VkImageUsageFlags linUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (writable) linUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (wantStorageLin) linUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageUsageFlags linUsage = gm_ioaccel_vram_image_usage(
+        writable ? true : false, wantStorageLin ? true : false);
 
     VkImageCreateFlags linFlags = 0u;
     if (d.usage & MTLTextureUsagePixelFormatView) {

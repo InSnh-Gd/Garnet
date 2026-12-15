@@ -502,6 +502,70 @@ static void test_late_resolve_planning(void) {
     assert(gm_dr_late_color_resolve_mode(true) == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
 }
 
+static void test_mid_pass_fetch_switch_ends_dynamic_rendering_first(void) {
+    /* 1. No-op when fetch mode is unchanged. */
+    gm_dr_fetch_switch_t sw = gm_dr_plan_fetch_switch(true, true, false, false);
+    assert(!sw.changed && !sw.end_active_pass && !sw.end_via_dynamic_rendering);
+    assert(!sw.next_fetch && sw.next_use_dynamic_rendering);
+
+    /* 2. Mid-pass switch from dynamic rendering (non-fetch) -> programmable blending (fetch):
+     * MUST end the active dynamic rendering pass via vkCmdEndRendering BEFORE clearing
+     * use_dynamic_rendering to switch to a legacy VkRenderPass. */
+    sw = gm_dr_plan_fetch_switch(true, true, false, true);
+    assert(sw.changed);
+    assert(sw.end_active_pass);
+    assert(sw.end_via_dynamic_rendering);
+    assert(sw.next_fetch);
+    assert(!sw.next_use_dynamic_rendering);
+
+    /* Drive through mock Vulkan device to verify gm_dr_end() executes cleanly before handoff. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_dr_pass_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.render_area = (VkRect2D){ { 0, 0 }, { 256u, 256u } };
+    desc.layer_count = 1u;
+    desc.color_count = 1u;
+    desc.color[0].view = (VkImageView)(uintptr_t)0xA001u;
+    desc.color[0].format = VK_FORMAT_B8G8R8A8_UNORM;
+    desc.color[0].sample_count = 1u;
+    desc.color[0].load_action = GM_MTL_LOAD_LOAD;
+    desc.color[0].store_action = GM_MTL_STORE_STORE;
+
+    gm_dr_built_pass_t built;
+    assert(gm_dr_build_rendering_info(&dev, &desc, &built));
+    VkCommandBuffer fake_cmd = (VkCommandBuffer)(uintptr_t)0xC001u;
+    assert(gm_dr_begin(&dev, fake_cmd, &built));
+    assert(mv.begin_rendering_calls == 1u && mv.end_rendering_calls == 0u);
+    if (sw.end_active_pass) {
+        assert(sw.end_via_dynamic_rendering);
+        assert(gm_dr_end(&dev, fake_cmd));
+    }
+    assert(mv.end_rendering_calls == 1u);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    /* 3. Pre-pass fetch switch (in_pass == false) does not emit end_active_pass,
+     * and disables dynamic rendering before the initial render pass starts. */
+    sw = gm_dr_plan_fetch_switch(false, true, false, true);
+    assert(sw.changed && !sw.end_active_pass && !sw.end_via_dynamic_rendering);
+    assert(sw.next_fetch && !sw.next_use_dynamic_rendering);
+
+    /* 4. Legacy fetch -> non-fetch mid-pass switch ends via legacy VkRenderPass (not DR)
+     * and keeps dynamic rendering off for the remainder of the encoder. */
+    sw = gm_dr_plan_fetch_switch(true, false, true, false);
+    assert(sw.changed && sw.end_active_pass && !sw.end_via_dynamic_rendering);
+    assert(!sw.next_fetch && !sw.next_use_dynamic_rendering);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
     test_default_on_non_ws_and_ws_isolation();
@@ -510,6 +574,7 @@ int main(void) {
     test_memoryless_planning();
     test_unified_layout_host_write_and_vertex_stage_sync();
     test_late_resolve_planning();
+    test_mid_pass_fetch_switch_ends_dynamic_rendering_first();
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_STORE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_DONT_CARE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 0u, 128u, 128u, 128u, 128u));

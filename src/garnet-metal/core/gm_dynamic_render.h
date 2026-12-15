@@ -279,6 +279,30 @@ static inline VkResolveModeFlagBits gm_dr_late_color_resolve_mode(bool is_intege
     return is_integer_fmt ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_AVERAGE_BIT;
 }
 
+/* Mid-encoder programmable-blending ([[color(0)]] fetch) transition plan.
+ * Any active dynamic rendering pass MUST end via vkCmdEndRendering (+ attachment
+ * flush) BEFORE clearing use_dynamic_rendering to switch into legacy VkRenderPass. */
+typedef struct {
+    bool changed;
+    bool end_active_pass;
+    bool end_via_dynamic_rendering;
+    bool next_fetch;
+    bool next_use_dynamic_rendering;
+} gm_dr_fetch_switch_t;
+
+static inline gm_dr_fetch_switch_t gm_dr_plan_fetch_switch(bool in_pass,
+                                                           bool use_dynamic_rendering,
+                                                           bool cur_fetch,
+                                                           bool next_fetch) {
+    gm_dr_fetch_switch_t plan;
+    plan.changed = (cur_fetch != next_fetch);
+    plan.end_active_pass = plan.changed && in_pass;
+    plan.end_via_dynamic_rendering = plan.end_active_pass && use_dynamic_rendering;
+    plan.next_fetch = next_fetch;
+    plan.next_use_dynamic_rendering = (plan.changed && next_fetch) ? false : use_dynamic_rendering;
+    return plan;
+}
+
 #ifdef __cplusplus
 }
 #endif

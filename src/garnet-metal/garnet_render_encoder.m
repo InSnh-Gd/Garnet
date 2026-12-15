@@ -2835,10 +2835,15 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         }
     }
     const BOOL psoFetch = (_pso && [_pso fetch]) ? YES : NO;
-    if (psoFetch != _fetch) {
-        _fetch = psoFetch;
-        if (_fetch) _useDynamicRendering = NO;
-        if (_inPass) [self rdna4EndPass];
+    const gm_dr_fetch_switch_t fetchPlan = gm_dr_plan_fetch_switch(
+        _inPass ? true : false,
+        _useDynamicRendering ? true : false,
+        _fetch ? true : false,
+        psoFetch ? true : false);
+    if (fetchPlan.changed) {
+        if (fetchPlan.end_active_pass) [self rdna4EndPass];
+        _fetch = fetchPlan.next_fetch ? YES : NO;
+        _useDynamicRendering = fetchPlan.next_use_dynamic_rendering ? YES : NO;
         gm_draw_cache_reset(&_dc);
         rdna4dc_enc_reset_bound(&_encCache.dc);
         _boundShaderObj = NO;
