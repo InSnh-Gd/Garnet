@@ -395,23 +395,14 @@ size_t dcn41_hdmi_frl_register_table(const struct dcn41_hpo_hdmi_reg_ref **out_t
     return sizeof(kRegs) / sizeof(kRegs[0]);
 }
 
-int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
-                                 uint32_t otg, uint32_t phy)
+int dcn41_hpo_hdmi_enable_stream_clocks(const struct dcn41_hdmi_frl_io *io,
+                                        uint32_t otg)
 {
     int rc;
 
-    if (!io_valid(io) || otg >= DCN41_HPO_HDMI_MAX_OTGS || phy >= DCN41_HPO_HDMI_MAX_PHYS) {
+    if (!io_valid(io) || otg >= DCN41_HPO_HDMI_MAX_OTGS) {
         return DCN41_FRL_E_ARG;
     }
-
-    rc = io_rmw(io, 1u, DCN41_SEG1_DCCG_GATE_DISABLE_CNTL4,
-                DCN41_GATE4_HDMICHARCLK0_ROOT_DIS, DCN41_GATE4_HDMICHARCLK0_ROOT_DIS);
-    if (rc != DCN41_FRL_OK) return rc;
-
-    rc = io_rmw(io, 1u, DCN41_SEG1_DCCG_GATE_DISABLE_CNTL2,
-                DCN41_GATE2_HDMICHARCLK0_DIS | DCN41_GATE2_PHYSYMCLK_ROOT_DIS(phy),
-                DCN41_GATE2_HDMICHARCLK0_DIS | DCN41_GATE2_PHYSYMCLK_ROOT_DIS(phy));
-    if (rc != DCN41_FRL_OK) return rc;
 
     rc = io_rmw(io, 1u, DCN41_SEG1_DCCG_GATE_DISABLE_CNTL5,
                 DCN41_GATE5_DTBCLK_P_DIS(otg), DCN41_GATE5_DTBCLK_P_DIS(otg));
@@ -425,29 +416,15 @@ int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
                 DCN41_GATE3_HDMISTREAMCLK0_DIS, DCN41_GATE3_HDMISTREAMCLK0_DIS);
     if (rc != DCN41_FRL_OK) return rc;
 
-    /* Route DTBCLK_P[otg] from DTBCLK0 and enable. */
+    /* Route DTBCLK_P[otg] from live DPREFCLK (src=0, matching DP_DTO modulo) and enable. */
     rc = io_rmw(io, 1u, DCN41_SEG1_DTBCLK_P_CNTL,
                 DCN41_DTBCLK_P_SRC_MASK(otg) | DCN41_DTBCLK_P_EN_MASK(otg),
-                (DCN41_DTBCLK_P_SRC_DTBCLK0 << DCN41_DTBCLK_P_SRC_SHIFT(otg)) |
+                (DCN41_DTBCLK_P_SRC_DPREFCLK << DCN41_DTBCLK_P_SRC_SHIFT(otg)) |
                 DCN41_DTBCLK_P_EN_MASK(otg));
     if (rc != DCN41_FRL_OK) return rc;
 
-    /* Enable HDMICHARCLK0 from PHY and switch PHY{A..D}SYMCLK to PHYD18CLK (FRL). */
-    rc = io_rmw(io, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
-                DCN41_HDMICHARCLK0_SRC_SEL_MASK | DCN41_HDMICHARCLK0_EN_MASK,
-                ((phy & 7u) << DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) | DCN41_HDMICHARCLK0_EN_MASK);
-    if (rc != DCN41_FRL_OK) return rc;
-
-    rc = io_rmw(io, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + phy,
-                DCN41_PHYSYMCLK_SRC_SEL_MASK | DCN41_PHYSYMCLK_EN_MASK,
-                (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT) |
-                DCN41_PHYSYMCLK_EN_MASK);
-    if (rc != DCN41_FRL_OK) return rc;
-
-    /* Enable HDMISTREAMCLK0 sourced from OTG pipe with 1:1 DTO. */
-    rc = io_wr(io, 2u, DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM,
-               1u | (1u << DCN41_HDMISTREAMCLK0_DTO_MODULO_SHIFT) |
-               DCN41_HDMISTREAMCLK0_DTO_EN_MASK);
+    /* Bypass HDMISTREAMCLK0 DTO (1:1 pass-through from DTBCLK_P[otg]) and enable. */
+    rc = io_wr(io, 2u, DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM, 0u);
     if (rc != DCN41_FRL_OK) return rc;
 
     rc = io_rmw(io, 2u, DCN41_SEG2_HDMISTREAMCLK_CNTL,
@@ -455,7 +432,7 @@ int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
                 (otg & 7u) | DCN41_HDMISTREAMCLK0_EN_MASK);
     if (rc != DCN41_FRL_OK) return rc;
 
-    /* Ungate HPO TOP HDMI clocks and enable HPO IO. */
+    /* Ungate HPO TOP HDMI clocks (DISPCLK/SOCCLK/HDMISTREAMCLK/HDMICHARCLK) and enable HPO IO. */
     rc = io_rmw(io, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL,
                 DCN41_HPO_TOP_CLK_HDMI_UNMASK, DCN41_HPO_TOP_CLK_HDMI_UNMASK);
     if (rc != DCN41_FRL_OK) return rc;
@@ -469,6 +446,65 @@ int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
                 DCN41_OTG_OUT_MUX_MASK,
                 DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT);
     return rc;
+}
+
+int dcn41_hpo_hdmi_enable_char_clocks(const struct dcn41_hdmi_frl_io *io,
+                                      uint32_t phy)
+{
+    int rc;
+
+    if (!io_valid(io) || phy >= DCN41_HPO_HDMI_MAX_PHYS) {
+        return DCN41_FRL_E_ARG;
+    }
+
+    rc = io_rmw(io, 1u, DCN41_SEG1_DCCG_GATE_DISABLE_CNTL4,
+                DCN41_GATE4_HDMICHARCLK0_ROOT_DIS, DCN41_GATE4_HDMICHARCLK0_ROOT_DIS);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    rc = io_rmw(io, 1u, DCN41_SEG1_DCCG_GATE_DISABLE_CNTL2,
+                DCN41_GATE2_HDMICHARCLK0_DIS | DCN41_GATE2_PHYSYMCLK_ROOT_DIS(phy),
+                DCN41_GATE2_HDMICHARCLK0_DIS | DCN41_GATE2_PHYSYMCLK_ROOT_DIS(phy));
+    if (rc != DCN41_FRL_OK) return rc;
+
+    /* Enable HDMICHARCLK0 from live PHY and switch PHY{A..D}SYMCLK to PHYD18CLK (FRL). */
+    rc = io_rmw(io, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
+                DCN41_HDMICHARCLK0_SRC_SEL_MASK | DCN41_HDMICHARCLK0_EN_MASK,
+                ((phy & 7u) << DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) | DCN41_HDMICHARCLK0_EN_MASK);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    rc = io_rmw(io, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + phy,
+                DCN41_PHYSYMCLK_SRC_SEL_MASK | DCN41_PHYSYMCLK_EN_MASK,
+                (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT) |
+                DCN41_PHYSYMCLK_EN_MASK);
+    return rc;
+}
+
+int dcn41_hpo_hdmi_disable_char_clocks(const struct dcn41_hdmi_frl_io *io,
+                                       uint32_t phy)
+{
+    int rc;
+
+    if (!io_valid(io) || phy >= DCN41_HPO_HDMI_MAX_PHYS) {
+        return DCN41_FRL_E_ARG;
+    }
+
+    rc = io_rmw(io, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
+                DCN41_HDMICHARCLK0_EN_MASK, 0u);
+    if (rc != DCN41_FRL_OK) return rc;
+
+    /* Return PHY{A..D}SYMCLK source to DIO SYMCLK (0) before disabling PHY. */
+    rc = io_rmw(io, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + phy,
+                DCN41_PHYSYMCLK_SRC_SEL_MASK,
+                DCN41_PHYSYMCLK_SRC_SYMCLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT);
+    return rc;
+}
+
+int dcn41_hpo_hdmi_enable_clocks(const struct dcn41_hdmi_frl_io *io,
+                                 uint32_t otg, uint32_t phy)
+{
+    int rc = dcn41_hpo_hdmi_enable_stream_clocks(io, otg);
+    if (rc != DCN41_FRL_OK) return rc;
+    return dcn41_hpo_hdmi_enable_char_clocks(io, phy);
 }
 
 int dcn41_hpo_hdmi_disable_clocks(const struct dcn41_hdmi_frl_io *io,
@@ -494,15 +530,7 @@ int dcn41_hpo_hdmi_disable_clocks(const struct dcn41_hdmi_frl_io *io,
                 DCN41_HDMISTREAMCLK0_DTO_EN_MASK, 0u);
     if (rc != DCN41_FRL_OK) return rc;
 
-    rc = io_rmw(io, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
-                DCN41_HDMICHARCLK0_EN_MASK, 0u);
-    if (rc != DCN41_FRL_OK) return rc;
-
-    /* Return PHY{A..D}SYMCLK source to DIO SYMCLK (0). */
-    rc = io_rmw(io, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + phy,
-                DCN41_PHYSYMCLK_SRC_SEL_MASK,
-                DCN41_PHYSYMCLK_SRC_SYMCLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT);
-    return rc;
+    return dcn41_hpo_hdmi_disable_char_clocks(io, phy);
 }
 
 int dcn41_hpo_hdmi_link_enable(const struct dcn41_hdmi_frl_io *io,

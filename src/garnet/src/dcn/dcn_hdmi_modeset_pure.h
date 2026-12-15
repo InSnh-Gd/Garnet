@@ -714,6 +714,8 @@ struct FrlTrainResult {
 	uint8_t ffeLevel { 0u };
 	uint32_t iterations { 0u };
 	uint32_t rateDrops { 0u };
+	bool phyTouched { false };
+	bool phyActive { false };
 	FrlTrainDiag diag {};
 };
 
@@ -834,11 +836,14 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		if (!scdcWriteRetry(FrlTrainStage::Config1Write, kScdcConfig1, &cfg1, 1u)) {
 			return false;
 		}
+		res.phyTouched = true;
 		if (!hw.frlPhyOp(hw.cookie, 1u, frl_rate_code(r), ffe, zeros)) {
+			res.phyActive = false;
 			recordDiag(FrlTrainStage::PhyEnable, kScdcConfig1);
 			res.status = FrlTrainStatus::PhyError;
 			return false;
 		}
+		res.phyActive = true;
 		return true;
 	};
 
@@ -949,6 +954,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 				const uint8_t zero = 0u;
 				(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
 				(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+				res.phyActive = false;
 				recordDiag(FrlTrainStage::LtpRead, kScdcStatusFlags1);
 				res.status = FrlTrainStatus::RateDropBelowMin;
 				return res;
@@ -1006,6 +1012,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		const uint8_t zero = 0u;
 		(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
 		(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+		res.phyActive = false;
 		if (res.diag.stage == FrlTrainStage::None) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
 		}
@@ -1046,6 +1053,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		const uint8_t zero = 0u;
 		(void)hw.scdcWrite(hw.cookie, ddcLine, kScdcConfig1, &zero, 1u);
 		(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+		res.phyActive = false;
 		recordDiag(FrlTrainStage::FrlStartPoll, kScdcUpdateFlags0);
 		res.status = frlStartAnyReadOk ? FrlTrainStatus::FrlStartTimeout : FrlTrainStatus::ScdcIoError;
 		return res;
@@ -1588,12 +1596,41 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	bool touchedHpoStream = false;
 	bool touchedHpoDsc = false;
 	bool touchedDto = false;
+	bool touchedFrlPhy = false;
+	bool gatedLiveOtgClocks = false;
 	const uint32_t dtoDivShift = 1u + route.otg * 5u;
 	const uint32_t dtoDivMask = 0x0Fu << dtoDivShift;
 	const uint32_t dtbShift = route.otg * 3u;
 	const uint32_t dtbMask = 0x7u << dtbShift;
 	uint32_t origPixRateDiv = coldStart ? 0xFFFFFFFFu : snap.pixRateDiv;
 	uint32_t origDtbclkPCntl = coldStart ? 0xFFFFFFFFu : snap.dtbclkPCntl;
+
+	auto enableLiveOtgOptcClocks = [&]() -> bool {
+		if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 3u)) return false;
+		bool optcOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = rd2(rdna4modeset::kSeg2OptcInClkCtrl + odmOff);
+			if (r != 0xFFFFFFFFu && (r & 4u) != 0u) {
+				optcOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!optcOn) return false;
+		if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0ClkCtrl + otgOff, 3u, 3u)) return false;
+		bool otgOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = rd2(rdna4modeset::kSeg2Otg0ClkCtrl + otgOff);
+			if (r != 0xFFFFFFFFu && (r & (1u << 8)) != 0u) {
+				otgOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!otgOn) return false;
+		gatedLiveOtgClocks = false;
+		return true;
+	};
 
 	auto rollback = [&]() {
 		if (res.fault.lost) return;
@@ -1614,14 +1651,16 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		bool frlPhyDisabledInRollback = false;
 		if (touchedHpoClocks) {
-			// Always disable FRL link encoder / PHY BEFORE gating off HPO HDMI clocks so
-			// no Seg3 register access ever hits a clock-gated HPO block.
-			if (touchedDmubPhy && plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
+			// Always disable FRL link encoder / char clocks / PHY BEFORE gating off HPO stream clocks
+			// so no Seg3 register access or HDMICHARCLK mux ever observes a disabled PHY.
+			if (touchedFrlPhy && plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
 				uint8_t zeros[4] {};
 				(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
 				frlPhyDisabledInRollback = true;
 			}
-			(void)dcn41_hpo_hdmi_link_disable(&frlIo);
+			if (!frlPhyDisabledInRollback) {
+				(void)dcn41_hpo_hdmi_link_disable(&frlIo);
+			}
 			(void)dcn41_hpo_hdmi_disable_clocks(&frlIo, route.otg, route.link);
 		}
 		// Ensure OTG is stopped while restoring prior clocks/timing; on cold-start never read
@@ -1734,7 +1773,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 
 		// Disable failed FRL PHY cleanly before restoring prior SCDC & TMDS/FRL PHY.
-		if (touchedDmubPhy && !frlPhyDisabledInRollback &&
+		if (touchedFrlPhy && !frlPhyDisabledInRollback &&
 		    plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
 			uint8_t zeros[4] {};
 			(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
@@ -1749,10 +1788,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &prior.scdcTmdsConfig, 1u);
 		}
 		bool phyRestored = true;
-		if (touchedDmubPhy) {
+		if (touchedDmubPhy || touchedFrlPhy) {
 			if (prior.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp && prior.frlRate != FrlRate::None) {
 				if (touchedHpoClocks) {
-					(void)dcn41_hpo_hdmi_enable_clocks(&frlIo, route.otg, route.link);
+					(void)dcn41_hpo_hdmi_enable_stream_clocks(&frlIo, route.otg);
 				}
 				uint8_t zeros[4] {};
 				phyRestored = hw.frlPhyOp(hw.cookie, 1u, frl_rate_code(prior.frlRate), 0u, zeros);
@@ -1761,6 +1800,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				    hw, route, prior.pixelClockKhz, prior.bpc,
 				    prior.transport == HdmiTransport::HdmiTmds);
 			}
+		}
+		if (gatedLiveOtgClocks) {
+			(void)enableLiveOtgOptcClocks();
 		}
 
 		// Restore OTG timing, FMT, DIG, and HDMI registers.
@@ -1863,6 +1905,13 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			rollback();
 			return res;
 		}
+		// When switching a live pipe from DIO TMDS to HPO FRL, gate off OTG and OPTC input
+		// clocks BEFORE disabling PHYPLL or switching OTG_PIXEL_RATE_CNTL to DP_DTO.
+		if (plan.transport == HdmiTransport::HdmiFrl && prior.transport != HdmiTransport::HdmiFrl) {
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0ClkCtrl + otgOff, 3u, 0u);
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 0u);
+			gatedLiveOtgClocks = true;
+		}
 	}
 
 	if (coldStart && plan.transport != HdmiTransport::HdmiFrl &&
@@ -1924,9 +1973,11 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			origDtbclkPCntl = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl);
 			origPixRateDiv  = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1OtgPixRateDiv);
 		}
-		// HPO HDMI 2.1 FRL clocks OTG from DTBCLK_P + DP_DTO in DCCG (never COMBOPHY
+		// HPO HDMI 2.1 FRL clocks OTG from DTBCLK_P (DPREFCLK) + DP_DTO in DCCG (never COMBOPHY
 		// SetPixelClock, which is limited to <=600 MHz TMDS and faults DMCUB at >=1188 MHz).
-		if (dcn41_hpo_hdmi_enable_clocks(&frlIo, route.otg, route.link) != DCN41_FRL_OK) {
+		// Enable only stream/DTBCLK_P/HPO_TOP clocks here; HDMICHARCLK0 and PHY{phy}SYMCLK are
+		// muxed to PHYD18CLK inside frlPhyOp(1) strictly AFTER DMUB enables the FRL PHY.
+		if (dcn41_hpo_hdmi_enable_stream_clocks(&frlIo, route.otg) != DCN41_FRL_OK) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::DccgWrite;
 			rollback();
@@ -1947,8 +1998,15 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			rollback();
 			return res;
 		}
-		touchedDmubPhy = true;
+		if (gatedLiveOtgClocks && !enableLiveOtgOptcClocks()) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			res.failSubstage = HdmiFailSubstage::OtgClkWait;
+			rollback();
+			return res;
+		}
 		const FrlTrainResult frl = train_hdmi_frl_link(hw, route.ddcLine, plan.frlRate, plan.minFrlRate);
+		touchedFrlPhy = frl.phyActive;
+		if (frl.phyTouched) touchedDmubPhy = true;
 		res.frlTrainStatus = frl.status;
 		res.trainedFrlRate = frl.trainedRate;
 		res.frlDiag = frl.diag;
@@ -2000,8 +2058,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			if (hw.frlPhyOp) {
 				uint8_t zeros[4] {};
 				(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+			} else {
+				(void)dcn41_hpo_hdmi_link_disable(&frlIo);
 			}
-			(void)dcn41_hpo_hdmi_link_disable(&frlIo);
 			(void)dcn41_hpo_hdmi_disable_clocks(&frlIo, route.otg, route.link);
 			(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u, 0x1090u, 0u);
 			(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl, dtbMask, 0u);

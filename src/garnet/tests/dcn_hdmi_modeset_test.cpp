@@ -152,6 +152,9 @@ struct FakeHdmiHw {
 	std::vector<std::array<uint8_t, 4>> phyLtpHistory;
 	std::vector<uint8_t> phyActions;
 	bool phyDisableAfterClocksOff { false };
+	bool charClkMuxedBeforePhyEnable { false };
+	bool otgClkOnDuringDpDtoWrite { false };
+	bool sawFirstPhyEnable { false };
 	uint32_t writeCount { 0u };
 	uint32_t vpg4Index { 0u };
 	uint32_t vpg4Slots[16][9] {};
@@ -410,6 +413,15 @@ struct FakeHdmiHw {
 				}
 			}
 		}
+		const uint32_t seg1 = segBase(1u);
+		if (absDw == seg1 + rdna4modeset::kSeg1Otg0PixRateCntl + s->otgIdx * 4u &&
+		    (val & 0x1090u) == 0x1090u) {
+			const uint32_t optcClk = s->regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB];
+			const uint32_t otgClk = s->regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob];
+			if ((optcClk & 4u) != 0u || (otgClk & (1u << 8)) != 0u) {
+				s->otgClkOnDuringDpDtoWrite = true;
+			}
+		}
 		// Emulate OPTC_INPUT_CLOCK_CONTROL CLK_ON[2] and OTG_CLOCK_CONTROL CLK_ON[8].
 		if (absDw == seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB) {
 			const bool clkOn = ((val & 3u) == 3u) && !s->failOptcClk;
@@ -638,6 +650,18 @@ struct FakeHdmiHw {
 		const uint32_t seg2 = segBase(2u);
 		const uint32_t seg3 = segBase(3u);
 		if (action == 1u) {
+			if (!s->sawFirstPhyEnable) {
+				s->sawFirstPhyEnable = true;
+				const auto it = s->regs.find(seg2 + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL);
+				if (it != s->regs.end() && (it->second & DCN41_HDMICHARCLK0_EN_MASK) != 0u) {
+					s->charClkMuxedBeforePhyEnable = true;
+				}
+			}
+			// Emulate hdmi_frl_phy_op(1): char clocks enabled AFTER DMUB PHY enable, then link clk on.
+			s->regs[seg2 + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL] =
+			    ((s->linkIdx & 7u) << DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) | DCN41_HDMICHARCLK0_EN_MASK;
+			s->regs[seg2 + DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + s->linkIdx] =
+			    (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT) | DCN41_PHYSYMCLK_EN_MASK;
 			s->regs[seg3 + DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL] =
 			    DCN41_HDMI_LE_CLK_EN_MASK | DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;
 		} else if (action == 0u) {
@@ -646,6 +670,8 @@ struct FakeHdmiHw {
 				s->phyDisableAfterClocksOff = true;
 			}
 			s->regs[seg3 + DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL] = 0u;
+			s->regs[seg2 + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL] &= ~DCN41_HDMICHARCLK0_EN_MASK;
+			s->regs[seg2 + DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + s->linkIdx] &= ~DCN41_PHYSYMCLK_SRC_SEL_MASK;
 		}
 		return true;
 	}
@@ -2624,8 +2650,16 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		       (hw.regs[seg1 + rdna4modeset::kSeg1Otg0PixRateCntl + route.otg * 4u] & 0x1090u) == 0x1090u,
 		       "4K120 FRL programs DCCG DP_DTO (1*720M + 468M = 1188 MHz) and OTG_PIXEL_RATE_CNTL");
 		expect((pixRateDiv & (0x0Fu << 1u)) == priDivBits &&
-		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] & 0x7u) == 0x6u,
-		       "OTG2 FRL DP_DTO/DTBCLK_P preserves sibling OTG0 clock bits");
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] & 0x7u) == 0x6u &&
+		       ((hw.regs[seg1 + rdna4hdmiauto::kSeg1DtbclkPCntl] >> (route.otg * 3u)) & 0x7u) == 0x4u,
+		       "OTG2 FRL DP_DTO/DTBCLK_P routes OTG2 from DPREFCLK (src=0, en=1) while preserving OTG0");
+		const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+		const uint32_t seg3 = FakeHdmiHw::segBase(3u);
+		expect(!hw.charClkMuxedBeforePhyEnable &&
+		       !hw.otgClkOnDuringDpDtoWrite &&
+		       hw.regs[seg2 + DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM] == 0u &&
+		       (hw.regs[seg3 + DCN41_SEG3_HPO_TOP_CLOCK_CONTROL] & 0x3333u) == 0x3333u,
+		       "FRL entry defers HDMICHARCLK0/PHYD18CLK until after PHY enable, gates OTG/OPTC clocks across DP_DTO switch, bypasses HDMISTREAMCLK0 DTO, and ungates HPO_SOCCLK");
 
 		bool sawAct2 = false, sawAct3 = false, sawAct4 = false;
 		uint32_t act1Count = 0u;
@@ -2682,6 +2716,28 @@ static void test_hpo_frl_dp_dto_training_and_rollback() {
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0FeCntl + db] & ~7u) == 0x00000100u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0StreamMap + route.dig] & 7u) == route.link,
 		       "HDMI rollback heals drifted DIG_FE_CNTL.SOURCE_SELECT back to route.otg and DIG_STREAM_MAP to route.link");
+	}
+
+	// 4. Pre-PHY SCDC FLT_READY failure never invokes frlPhyOp(0) on an already-off PHY
+	//    and cleanly restores OTG/OPTC clocks and prior TMDS output.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.fltReady = false;
+		AviInfoParams avi {};
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k120, plan120, prior4k60, avi);
+		const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+		const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odmB = route.otg * rdna4modeset::kSeg2OdmStride;
+		expect(res.status == HdmiSwitchStatus::FrlTrainFailed && res.rolledBack &&
+		       res.frlTrainStatus == FrlTrainStatus::FltReadyTimeout &&
+		       hw.phyActions.empty() &&
+		       !hw.charClkMuxedBeforePhyEnable &&
+		       !hw.otgClkOnDuringDpDtoWrite &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] & 4u) != 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] & (1u << 8)) != 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & (1u | (1u << 16))) == (1u | (1u << 16)),
+		       "Pre-PHY FLT_READY timeout skips frlPhyOp(0) and cleanly restores TMDS + OTG/OPTC clocks");
 	}
 }
 

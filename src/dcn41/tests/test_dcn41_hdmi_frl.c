@@ -318,16 +318,33 @@ static void test_hpo_register_lifecycle(void)
     struct dcn41_hdmi_frl_io io;
     mock_init(&m, &io);
 
-    /* 1. Enable HPO HDMI clocks on OTG 1, PHY 2. */
-    CHECK(dcn41_hpo_hdmi_enable_clocks(&io, 1u, 2u) == DCN41_FRL_OK, "enable_clocks ok");
+    /* 1. Enable HPO HDMI stream clocks on OTG 1 BEFORE PHY enable (must NOT mux PHYD18CLK yet). */
+    CHECK(dcn41_hpo_hdmi_enable_stream_clocks(&io, 1u) == DCN41_FRL_OK, "enable_stream_clocks ok");
+    CHECK((mock_get(&m, 1u, DCN41_SEG1_DTBCLK_P_CNTL) &
+           (DCN41_DTBCLK_P_SRC_MASK(1u) | DCN41_DTBCLK_P_EN_MASK(1u))) ==
+          ((DCN41_DTBCLK_P_SRC_DPREFCLK << DCN41_DTBCLK_P_SRC_SHIFT(1u)) | DCN41_DTBCLK_P_EN_MASK(1u)),
+          "DTBCLK_P1 routed from live DPREFCLK (src=0) and enabled");
+    CHECK(mock_get(&m, 2u, DCN41_SEG2_HDMISTREAMCLK0_DTO_PARAM) == 0u,
+          "HDMISTREAMCLK0 DTO bypassed (0) for direct 1:1 DTBCLK_P pass-through");
     CHECK((mock_get(&m, 2u, DCN41_SEG2_OTG0_CONTROL + 1u * DCN41_SEG2_OTG_STRIDE) &
            DCN41_OTG_OUT_MUX_MASK) == (DCN41_OTG_OUT_MUX_HPO << DCN41_OTG_OUT_MUX_SHIFT),
           "OTG1 OUT_MUX set to 2 (HPO)");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL) & DCN41_HPO_TOP_CLK_HDMI_UNMASK) ==
+          DCN41_HPO_TOP_CLK_HDMI_UNMASK && (DCN41_HPO_TOP_CLK_HDMI_UNMASK & 0x30u) == 0x30u,
+          "HPO_TOP HDMI clocks unmasked including HPO_SOCCLK");
+    CHECK((mock_get(&m, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL) & DCN41_HDMICHARCLK0_EN_MASK) == 0u &&
+          (mock_get(&m, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 2u) & DCN41_PHYSYMCLK_SRC_SEL_MASK) == 0u,
+          "enable_stream_clocks does not mux HDMICHARCLK0 or PHYCSYMCLK before PHY enable");
+
+    /* 1b. Enable char clocks on PHY 2 after PHY enable. */
+    CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, 2u) == DCN41_FRL_OK, "enable_char_clocks ok");
+    CHECK((mock_get(&m, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL) &
+           (DCN41_HDMICHARCLK0_SRC_SEL_MASK | DCN41_HDMICHARCLK0_EN_MASK)) ==
+          ((2u << DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) | DCN41_HDMICHARCLK0_EN_MASK),
+          "HDMICHARCLK0 enabled from PHY 2");
     CHECK((mock_get(&m, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 2u) & DCN41_PHYSYMCLK_SRC_SEL_MASK) ==
           (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT),
           "PHYCSYMCLK sourced from PHYD18CLK");
-    CHECK((mock_get(&m, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL) & DCN41_HPO_TOP_CLK_HDMI_UNMASK) ==
-          DCN41_HPO_TOP_CLK_HDMI_UNMASK, "HPO_TOP HDMI clocks unmasked");
 
     /* 2. Enable FRL link encoder (FRL6 = 4 lanes) in training mode, set per-lane LTP, then exit training. */
     CHECK(dcn41_hpo_hdmi_link_enable(&io, 6u, true) == DCN41_FRL_OK, "link_enable FRL6 ok");
