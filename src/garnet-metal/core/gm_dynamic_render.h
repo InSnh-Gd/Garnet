@@ -311,6 +311,16 @@ static inline VkImageLayout gm_dr_fetch_color_layout(bool fetch,
         : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
+static inline VkImageLayout gm_dr_fetch_color_layout_ex(bool fetch,
+                                                        bool unified_layouts,
+                                                        bool force_general_att,
+                                                        bool feedback_loop_layout) {
+    if (fetch && feedback_loop_layout) {
+        return VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    }
+    return gm_dr_fetch_color_layout(fetch, unified_layouts, force_general_att);
+}
+
 typedef enum {
     GM_LEGACY_PASS_ACTION_ABORT = 0,
     GM_LEGACY_PASS_ACTION_BEGIN_INITIAL,

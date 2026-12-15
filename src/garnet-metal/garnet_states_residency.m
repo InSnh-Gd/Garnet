@@ -22,7 +22,8 @@ static uint32_t gm_sampler_v4_word(const gm_sampler_key_t *k) {
     if (xl && xl->sampler_word) {
         (void)xl->sampler_word((uint32_t)k->min_filter, (uint32_t)k->mag_filter, (uint32_t)k->mip_filter,
                                (uint32_t)k->s_addr, (uint32_t)k->t_addr, (uint32_t)k->r_addr,
-                               (uint32_t)k->border_color, k->normalized_coords ? 1u : 0u,
+                               gm_sampler_v4_border_color((uint32_t)k->border_color),
+                               k->normalized_coords ? 1u : 0u,
                                k->lod_min_clamp, k->lod_max_clamp, k->max_anisotropy ? k->max_anisotropy : 1u,
                                (uint32_t)k->compare_func, 0u, &word);
     }

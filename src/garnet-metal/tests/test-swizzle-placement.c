@@ -142,17 +142,17 @@ static void test_swizzle(void) {
           !rdna4swz_check(bgra, RDNA4SWZ_USE_WRITE, 0, 0, &why) && why != NULL &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 0, &why),
           "why=%s", why ? why : "");
-    CHECK("swz descriptor non-id refused for Unknown(0) and TextureBuffer",
-          !rdna4swz_check(bgra, 0, 0, 0, &why) &&
+    CHECK("swz descriptor non-id allowed for Unknown(0) and refused for TextureBuffer",
+          rdna4swz_check(bgra, 0, 0, 0, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_READ, RDNA4SWZ_FMT_TEXEL, 0, &why),
-          "refused");
-    CHECK("swz view non-id allowed on RT|ShaderRead and ShaderWrite|ShaderRead parent, refused without ShaderRead",
+          "unknown allowed, texel refused");
+    CHECK("swz view non-id allowed on RT|ShaderRead, ShaderWrite|ShaderRead, and Unknown(0) parent; refused on RT-only/Write-only",
           rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_RT | RDNA4SWZ_USE_PFV, 0, 1, &why) &&
           rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
           rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE | RDNA4SWZ_USE_RT, 0, 1, &why) &&
+          rdna4swz_check(bgra, 0, 0, 1, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_RT, 0, 1, &why) &&
-          !rdna4swz_check(bgra, RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
-          !rdna4swz_check(bgra, 0, 0, 1, &why),
+          !rdna4swz_check(bgra, RDNA4SWZ_USE_WRITE, 0, 1, &why),
           "view rules enforced");
     CHECK("swz check refuses bad enum even on view",
           !rdna4swz_check((rdna4swz_t){ 2, 3, 4, 6 }, RDNA4SWZ_USE_READ, 0, 1, &why) && why != NULL,

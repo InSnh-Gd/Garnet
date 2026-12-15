@@ -2866,18 +2866,23 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _boundShaderObj = NO;
         _boundVsSo = VK_NULL_HANDLE;
         _boundFsSo = VK_NULL_HANDLE;
-        const VkImageLayout baseLay = gm_dr_fetch_color_layout(
-            _fetch ? true : false, RDNA4R.unifiedLayouts ? true : false, false);
+        const VkImageLayout baseLay = gm_dr_fetch_color_layout_ex(
+            _fetch ? true : false, RDNA4R.unifiedLayouts ? true : false, false,
+            RDNA4R.coreDev.feats.attachment_feedback_loop_layout);
         for (uint32_t i = 0u; i < _colorCount && i < 8u; ++i) {
             uint32_t ci = _colorRefs[i].attachment;
             RDNA4Texture *ct = _colorAttTex[i];
             const VkImageLayout attLay = rdna4_use_layout(ct, baseLay);
             if (ci < _attCount) {
                 _colorRefs[i].layout = attLay;
+                _inputRefs[i].layout = attLay;
                 _pb->att_descs[ci].initialLayout = attLay;
                 _pb->att_descs[ci].finalLayout = attLay;
             }
-            if (!RDNA4R.unifiedLayouts && ct && ![ct rdna4IsDS]) {
+            if (ct && ![ct rdna4IsDS] &&
+                (!RDNA4R.unifiedLayouts ||
+                 attLay == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+                 ct->_layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)) {
                 rdna4_tex_to(_vkCmd, ct, attLay);
             }
         }
@@ -3129,6 +3134,15 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             fin.depth_clamp[0] = (float)_vp.znear;
             fin.depth_clamp[1] = (float)_vp.zfar;
             memcpy(fin.blend_color, _blend, sizeof(fin.blend_color));
+            if (_fetch) {
+                for (uint32_t ci = 0u; ci < _colorCount && ci < 8u; ++ci) {
+                    RDNA4Texture *ct = _colorAttTex[ci];
+                    if (ct) {
+                        uint64_t rid = rdna4_v4_texture_resource_id(ct);
+                        fin.fetched_color[ci] = (uint32_t)(rid & 0xFFFFFFFFull);
+                    }
+                }
+            }
 
             if (![_pso rdna4IsRenderFallback] &&
                 !gm_v4_bind_render_set0_dirty_ex(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
@@ -3137,7 +3151,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                                                  _colorAttViews, &_dd, &_dc)) {
                 return NO;
             }
-            if (_fetch && !RDNA4R.orderedColorAccess) {
+            if (_fetch && (!RDNA4R.orderedColorAccess || [_pso fetchUsesFeedbackLoop])) {
                 [self textureBarrier];
             }
         }

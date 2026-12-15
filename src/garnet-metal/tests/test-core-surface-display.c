@@ -2670,6 +2670,13 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert((rws_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u);
     assert((rws_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0u);
     assert((rws_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u);
+    assert((rws_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) == 0u);
+
+    const VkImageUsageFlags rw_fb_usage = gm_ioaccel_vram_image_usage_ex(true, false, true);
+    assert((rw_fb_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u);
+    assert((rw_fb_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0u);
+    const VkImageUsageFlags ro_fb_usage = gm_ioaccel_vram_image_usage_ex(false, false, true);
+    assert((ro_fb_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) == 0u);
 
     /* 5. GFX12 Inline DCC kill-switch, modifier encoding, and v2-dlsym fail-closed fallback. */
     assert(gm_ioaccel_dcc_scanout_env_enabled(NULL));

@@ -187,7 +187,8 @@ bool gm_intfmt_clear_value(uint32_t mtl_pixel_format, const double rgba[4], VkCl
 }
 
 uint32_t gm_intfmt_write_mask(uint32_t mtl_write_mask, uint8_t channels) {
-    /* Metal MTLColorWriteMask: Red=8, Green=4, Blue=2, Alpha=1 -> Vulkan RGBA bits 0..3. */
+    /* Metal MTLColorWriteMask: Red=8, Green=4, Blue=2, Alpha=1, Unspecialized=0x10 -> Vulkan RGBA bits 0..3. */
+    if (mtl_write_mask == 0x10u) mtl_write_mask = 0x0Fu;
     uint32_t vk = 0u;
     if ((mtl_write_mask & 8u) && channels >= 1u) vk |= VK_COLOR_COMPONENT_R_BIT;
     if ((mtl_write_mask & 4u) && channels >= 2u) vk |= VK_COLOR_COMPONENT_G_BIT;
@@ -610,6 +611,7 @@ static void gm_layout_stage_access(VkImageLayout layout, bool is_src,
                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         *access = VK_ACCESS_SHADER_READ_BIT;
         break;
+    case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
     case VK_IMAGE_LAYOUT_GENERAL:
     default:
         *stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |

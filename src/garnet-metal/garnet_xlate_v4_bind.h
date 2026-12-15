@@ -1307,6 +1307,49 @@ static inline int rdna4x_v4_pack_stage_push(
 
 /* ---- Dynamic VkSpecializationInfo builder (supports DeepThreadgroup > 64 + all SpecKeys) ---- */
 
+/* Detect framebuffer fetch ([[color(n)]]) across both legacy Set-0 input attachments and
+ * IdentityDomains PushField::FetchedColor (19u). Returns 1 if any color attachment is fetched. */
+static inline int rdna4x_v4_plan_detect_fetch(const rdna4x_v4_bind_plan_t *plan,
+                                              uint32_t *outMaxColors,
+                                              int *outUsesPushedFetch) {
+    int hasFetch = 0;
+    int usesPushed = 0;
+    uint32_t maxColors = outMaxColors ? *outMaxColors : 0u;
+    if (plan) {
+        for (uint32_t i = 0u; i < plan->nset0; ++i) {
+            if (plan->set0[i].source_kind == RDNA4X_V4_SET0_SRC_INPUT ||
+                plan->set0[i].vk_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                hasFetch = 1;
+                if (plan->set0[i].slot_index < 8u && plan->set0[i].slot_index + 1u > maxColors) {
+                    maxColors = plan->set0[i].slot_index + 1u;
+                }
+            }
+        }
+        const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_FRAGMENT);
+        if (spF) {
+            for (uint32_t i = 0u; i < spF->npush; ++i) {
+                if (spF->push[i].kind == RDNA4X_V4_PF_FETCHED_COLOR) {
+                    hasFetch = 1;
+                    usesPushed = 1;
+                    if (spF->push[i].slot_index < 8u && spF->push[i].slot_index + 1u > maxColors) {
+                        maxColors = spF->push[i].slot_index + 1u;
+                    }
+                }
+            }
+        }
+    }
+    if (outMaxColors) *outMaxColors = maxColors;
+    if (outUsesPushedFetch) *outUsesPushedFetch = usesPushed;
+    return hasFetch;
+}
+
+/* Pack Metal MTLTextureSwizzleChannels (0..5 per lane) into SpecKey::TextureSwizzle word
+ * matching metal2vulkan's TextureSwizzleChannels::word(): r | (g<<3) | (b<<6) | (a<<9). */
+static inline uint32_t rdna4x_v4_pack_texture_swizzle_word(uint32_t r, uint32_t g,
+                                                           uint32_t b, uint32_t a) {
+    return (r & 7u) | ((g & 7u) << 3) | ((b & 7u) << 6) | ((a & 7u) << 9);
+}
+
 typedef struct {
     uint32_t local_xyz[3];
     uint32_t deep_threshold; /* 0 -> RDNA4X_V4_DEEP_TG_THRESHOLD (64) */
@@ -1317,6 +1360,10 @@ typedef struct {
     uint32_t amp_count;
     uint64_t sparse_tex_mask_lo; /* bits 0..63 for texture slots 0..63 */
     uint64_t sparse_tex_mask_hi; /* bits 0..63 for texture slots 64..127 */
+    const uint32_t *tex_swizzles;
+    size_t tex_swizzle_count;
+    uint64_t tex_swizzle_mask_lo; /* bits 0..63 for explicit swizzles on slots 0..63 */
+    uint64_t tex_swizzle_mask_hi; /* bits 0..63 for explicit swizzles on slots 64..127 */
 } rdna4x_v4_spec_ctx_t;
 
 static inline int rdna4x_v4_build_vk_spec(
@@ -1367,6 +1414,14 @@ static inline int rdna4x_v4_build_vk_spec(
             else if (s->index < 128u) val = ((ctx->sparse_tex_mask_hi >> (s->index - 64u)) & 1ull) ? 1u : 0u;
             else val = s->default_val;
             break;
+        case RDNA4X_V4_SPEC_TEXTURE_SWIZZLE: {
+            int hasExplicit = 0;
+            if (s->index < 64u) hasExplicit = ((ctx->tex_swizzle_mask_lo >> s->index) & 1ull) != 0ull;
+            else if (s->index < 128u) hasExplicit = ((ctx->tex_swizzle_mask_hi >> (s->index - 64u)) & 1ull) != 0ull;
+            val = (hasExplicit && ctx->tex_swizzles && (size_t)s->index < ctx->tex_swizzle_count)
+                ? ctx->tex_swizzles[s->index] : s->default_val;
+            break;
+        }
         default:
             val = s->default_val;
             break;

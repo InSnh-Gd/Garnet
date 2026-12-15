@@ -112,6 +112,11 @@ bool     gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, 
 bool     gm_sampler_lod_clamp_bias_is_noop(const gm_sampler_key_t *k,
                                            float lod_min, float lod_max, float mip_lod_bias);
 VkSamplerCreateInfo gm_sampler_fallback_ci(void);
+/* Clamp Metal SPI custom border color (3) to TransparentBlack (0) for garnetx_v4_sampler_word,
+ * which accepts only standard Metal border color enum values 0..2. */
+static inline uint32_t gm_sampler_v4_border_color(uint32_t mtl_border_color) {
+    return (mtl_border_color <= 2u) ? mtl_border_color : 0u;
+}
 VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out);
 VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out);
 void     gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler);

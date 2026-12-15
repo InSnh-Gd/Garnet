@@ -756,21 +756,31 @@ static inline bool gm_ioaccel_import_select_modifier(uint32_t raw_status,
 }
 
 /* Shared-VRAM IOSurface VkImage usage mask (linear and GFX12 SW_64KB_2D).
- * Writable color attachments carry INPUT_ATTACHMENT_BIT so programmable
- * blending ([[color(0)]] framebuffer fetch) matches g_vsCache optimal images. */
-static inline VkImageUsageFlags gm_ioaccel_vram_image_usage(bool writable,
-                                                            bool want_storage) {
+ * Writable color attachments carry INPUT_ATTACHMENT_BIT (and ATTACHMENT_FEEDBACK_LOOP_BIT_EXT
+ * when VK_EXT_attachment_feedback_loop_layout is enabled) so programmable blending
+ * ([[color(n)]] framebuffer fetch) matches g_vsCache optimal images. */
+static inline VkImageUsageFlags gm_ioaccel_vram_image_usage_ex(bool writable,
+                                                               bool want_storage,
+                                                               bool feedback_loop) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (writable) {
         usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if (feedback_loop) {
+            usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+        }
     }
     if (want_storage) {
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
     return usage;
+}
+
+static inline VkImageUsageFlags gm_ioaccel_vram_image_usage(bool writable,
+                                                            bool want_storage) {
+    return gm_ioaccel_vram_image_usage_ex(writable, want_storage, false);
 }
 
 #ifdef __cplusplus

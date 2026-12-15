@@ -3268,6 +3268,7 @@ static inline RDNA4SamplerState *gm_v5_bound_sampler(const gm_stage_slots_t *slo
 
 typedef struct {
     rdna4x_v5_fact_slot_t srgbTex[RDNA4X_V5_MAX_FACT_SLOTS];       size_t nSrgbTex;
+    rdna4x_v5_fact_slot_t srgbStorage[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nSrgbStorage;
     rdna4x_v5_fact_slot_t texParts[RDNA4X_V5_MAX_FACT_SLOTS];      uint32_t texPartsVal[RDNA4X_V5_MAX_FACT_SLOTS]; size_t nTexParts;
     rdna4x_v5_fact_slot_t exRange[RDNA4X_V5_MAX_FACT_SLOTS];       uint32_t exRangePf[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nExRange;
     rdna4x_v5_fact_slot_t swizStorage[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nSwizStorage;
@@ -3329,6 +3330,8 @@ static void gm_v5_collect_slot_facts(const rdna4x_v5_runtime_facts_t *facts,
             const VkFormat actualVkFmt = tex->_fmt ? tex->_fmt->vk : VK_FORMAT_UNDEFINED;
             if (bit == RDNA4X_V5_FACT_SRGB_TEXTURE && fi && fi->is_srgb && actualVkFmt != fi->vk_fmt) {
                 gm_v5_slot_append_unique(c->srgbTex, NULL, &c->nSrgbTex, fs, 0u);
+            } else if (bit == RDNA4X_V5_FACT_SRGB_STORAGE && fi && fi->is_srgb) {
+                gm_v5_slot_append_unique(c->srgbStorage, NULL, &c->nSrgbStorage, fs, 0u);
             } else if (bit == RDNA4X_V5_FACT_TEXEL_BUFFER_PARTS && [tex rdna4IsTexel] &&
                        tex->_w > maxTexelElms) {
                 uint32_t parts = (uint32_t)((tex->_w + maxTexelElms - 1u) / maxTexelElms);
@@ -3372,6 +3375,10 @@ static void gm_v5_emit_collected_slots(rdna4x_v5_variant_json_t *j, const GMV5Sl
                                        BOOL *anyOut) {
     if (c->nSrgbTex > 0u) {
         rdna4x_v5_vj_slot_set(j, "srgb_textures", c->srgbTex, c->nSrgbTex);
+        *anyOut = YES;
+    }
+    if (c->nSrgbStorage > 0u) {
+        rdna4x_v5_vj_slot_set(j, "srgb_storage", c->srgbStorage, c->nSrgbStorage);
         *anyOut = YES;
     }
     if (c->nTexParts > 0u) {
