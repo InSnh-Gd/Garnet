@@ -7,8 +7,30 @@
  */
 #include "rdna4_dcn4.h"
 
+#include "dcn41_hdmi_frl.h"
+
 #include <stdio.h>
 #include <string.h>
+
+/* HPO_TOP_CLOCK_CONTROL bitfield masks for individual HPO HDMI clock roots+gates */
+#define HPO_TOP_DISPCLK_UNMASK        0x00000003u
+#define HPO_TOP_SOCCLK_UNMASK         0x00000030u
+#define HPO_TOP_HDMISTREAMCLK_UNMASK  0x00000300u
+#define HPO_TOP_HDMICHARCLK_UNMASK    0x00003000u
+
+static bool is_seg3_hpo_hdmi_block(uint32_t off) {
+    return off >= DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL &&
+           off <= DCN41_SEG3_HDMI_FRL_ENC_MEM_CTRL;
+}
+
+static bool any_port_phy_frl_enabled(const rdna4_dcn4_ctx_t *ctx) {
+    for (uint32_t i = 0u; i < RDNA4_DCN_MAX_PORTS; ++i) {
+        if (ctx->ports[i].phy_frl_enabled) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* ---- Segment 2 Register Constants (verified against Garnet DCN pure headers) ---- */
 #define SEG2_DOMAIN0_PG_CFG       0x0080u
@@ -446,6 +468,7 @@ void rdna4_dcn4_reset(rdna4_dcn4_ctx_t *ctx, bool preserve_sinks) {
         } else {
             /* S3 reset drops trained links and resets controller registers, keeping physical cables */
             pt->link_trained = false;
+            pt->phy_frl_enabled = false;
             pt->dpms_d3 = false;
             pt->scdc.frl_trained = false;
             pt->scdc.active_frl_rate = RDNA4_FRL_NONE;
@@ -549,6 +572,7 @@ void rdna4_dcn4_hotplug(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool connected, bo
     pt->connected = connected;
     if (!connected) {
         pt->link_trained = false;
+        pt->phy_frl_enabled = false;
         pt->scdc.frl_trained = false;
         pt->hpd_int_status = 0x00000001u; /* DC_HPD_INT_STATUS latched, SENSE=0 */
     } else if (short_irq) {
@@ -583,6 +607,42 @@ void rdna4_dcn4_set_link_trained(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool trai
 }
 
 /* ---- HDMI 2.1 SCDC & Degraded-Cable FRL Link Training ---- */
+bool rdna4_dcn4_set_phy_frl_enabled(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool enabled) {
+    if (!ctx || port >= RDNA4_DCN_MAX_PORTS) return false;
+    if (!enabled) {
+        const uint32_t char_cntl = ctx->seg2[DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL];
+        const uint32_t char_phy =
+            (char_cntl & DCN41_HDMICHARCLK0_SRC_SEL_MASK) >> DCN41_HDMICHARCLK0_SRC_SEL_SHIFT;
+        if ((char_cntl & DCN41_HDMICHARCLK0_EN_MASK) != 0u && char_phy == port) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "Fatal clock-order: PHY%u FRL disabled while HDMICHARCLK0_EN=1", port);
+            rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                   port, RDNA4_DMU_SEG2_BASE + DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL,
+                                   char_cntl, "dcn4/hpo-clk", msg);
+            ctx->ports[port].phy_frl_enabled = false;
+            return false;
+        }
+        const uint32_t physym_cntl = ctx->seg2[DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + port];
+        const uint32_t physym_src =
+            (physym_cntl & DCN41_PHYSYMCLK_SRC_SEL_MASK) >> DCN41_PHYSYMCLK_SRC_SEL_SHIFT;
+        if (physym_src == DCN41_PHYSYMCLK_SRC_PHYD18CLK) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "Fatal clock-order: PHY%u FRL disabled while PHY%uSYMCLK muxed to PHYD18CLK",
+                     port, port);
+            rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                   port,
+                                   RDNA4_DMU_SEG2_BASE + DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + port,
+                                   physym_cntl, "dcn4/hpo-clk", msg);
+            ctx->ports[port].phy_frl_enabled = false;
+            return false;
+        }
+    }
+    ctx->ports[port].phy_frl_enabled = enabled;
+    return true;
+}
+
 bool rdna4_dcn4_scdc_read(rdna4_dcn4_ctx_t *ctx, uint32_t port, uint8_t offset, uint8_t *out_val) {
     if (!ctx || !out_val || port >= RDNA4_DCN_MAX_PORTS) return false;
     const rdna4_dcn_port_t *pt = &ctx->ports[port];
@@ -1094,6 +1154,20 @@ uint32_t rdna4_dcn4_read_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t o
             }
             return ctx->seg3[off];
         }
+        if (is_seg3_hpo_hdmi_block(off)) {
+            if ((ctx->seg3[DCN41_SEG3_HPO_TOP_CLOCK_CONTROL] & HPO_TOP_SOCCLK_UNMASK) !=
+                HPO_TOP_SOCCLK_UNMASK) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Fatal bus-hang: HPO HDMI Seg3 read (0x%x) while HPO_SOCCLK is gated",
+                         off);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                       0u, abs_dw, ctx->seg3[DCN41_SEG3_HPO_TOP_CLOCK_CONTROL],
+                                       "dcn4/hpo-clk", msg);
+                return 0xFFFFFFFFu;
+            }
+            return ctx->seg3[off];
+        }
         return ctx->seg3[off];
     }
 
@@ -1105,6 +1179,23 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
 
     if (seg_idx == 1u) {
         if (off >= RDNA4_DMU_SEG1_DWORDS) return false;
+        if (off == DCN41_SEG1_DTBCLK_P_CNTL) {
+            for (uint32_t otg = 0u; otg < DCN41_HPO_HDMI_MAX_OTGS; ++otg) {
+                const bool en = (val & DCN41_DTBCLK_P_EN_MASK(otg)) != 0u;
+                const uint32_t src =
+                    (val & DCN41_DTBCLK_P_SRC_MASK(otg)) >> DCN41_DTBCLK_P_SRC_SHIFT(otg);
+                if (en && src == DCN41_DTBCLK_P_SRC_DTBCLK0) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "Fatal DTBCLK_P%u enabled on unclocked DTBCLK0 (src=2); use DPREFCLK",
+                             otg);
+                    rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_DTBCLK_UNCLOCKED, true,
+                                           otg, RDNA4_DMU_SEG1_BASE + off, val,
+                                           "dcn4/hpo-clk", msg);
+                    return false;
+                }
+            }
+        }
         ctx->seg1[off] = val;
         return true;
     }
@@ -1119,6 +1210,44 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                                    0u, abs_dw, val, "dcn4/hazard",
                                    "Forbidden write to ODM_MEM_PWR_CTRL2 (0x52ef)");
             return false;
+        }
+
+        /* 1b. HPO HDMI FRL char/PHY symbol clock mux ordering traps */
+        if (off == DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL) {
+            if ((val & DCN41_HDMICHARCLK0_EN_MASK) != 0u) {
+                const uint32_t phy =
+                    (val & DCN41_HDMICHARCLK0_SRC_SEL_MASK) >> DCN41_HDMICHARCLK0_SRC_SEL_SHIFT;
+                if (phy >= RDNA4_DCN_MAX_PORTS || !ctx->ports[phy].phy_frl_enabled) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "Fatal clock-order: HDMICHARCLK0_EN=1 before PHY%u FRL enable",
+                             phy);
+                    rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                           phy, abs_dw, val, "dcn4/hpo-clk", msg);
+                    return false;
+                }
+            } else {
+                ctx->seg3[DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL] &= ~DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;
+            }
+            ctx->seg2[off] = val;
+            return true;
+        }
+        if (off >= DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL &&
+            off < DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + RDNA4_DCN_MAX_PORTS) {
+            const uint32_t phy = off - DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL;
+            const uint32_t src =
+                (val & DCN41_PHYSYMCLK_SRC_SEL_MASK) >> DCN41_PHYSYMCLK_SRC_SEL_SHIFT;
+            if (src == DCN41_PHYSYMCLK_SRC_PHYD18CLK && !ctx->ports[phy].phy_frl_enabled) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Fatal clock-order: PHY%uSYMCLK muxed to PHYD18CLK before PHY FRL enable",
+                         phy);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                       phy, abs_dw, val, "dcn4/hpo-clk", msg);
+                return false;
+            }
+            ctx->seg2[off] = val;
+            return true;
         }
 
         /* 2. DOMAIN0..3_PG_CONFIG power gating control */
@@ -1510,6 +1639,88 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             } else {
                 ctx->seg3[off] = val;
             }
+            return true;
+        }
+
+        /* HPO_TOP_CLOCK_CONTROL: disallow gating HPO clocks while FRL charclk/PHY is active */
+        if (off == DCN41_SEG3_HPO_TOP_CLOCK_CONTROL) {
+            const bool char_en =
+                (ctx->seg2[DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL] & DCN41_HDMICHARCLK0_EN_MASK) != 0u;
+            const bool phy_en = any_port_phy_frl_enabled(ctx);
+            if ((char_en || phy_en) &&
+                (val & DCN41_HPO_TOP_CLK_HDMI_UNMASK) != DCN41_HPO_TOP_CLK_HDMI_UNMASK) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Fatal clock-order: HPO_TOP_CLOCK_CONTROL (0x%x) gated while FRL active",
+                         val);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                       0u, abs_dw, val, "dcn4/hpo-clk", msg);
+                return false;
+            }
+            ctx->seg3[off] = val;
+            return true;
+        }
+
+        /* HPO HDMI stream/VPG4/link/FRL encoder MMIO: requires ungated HPO_SOCCLK */
+        if (is_seg3_hpo_hdmi_block(off)) {
+            const uint32_t hpo_top = ctx->seg3[DCN41_SEG3_HPO_TOP_CLOCK_CONTROL];
+            if ((hpo_top & HPO_TOP_SOCCLK_UNMASK) != HPO_TOP_SOCCLK_UNMASK) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Fatal bus-hang: HPO HDMI Seg3 write (0x%x) while HPO_SOCCLK is gated",
+                         off);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                       0u, abs_dw, hpo_top, "dcn4/hpo-clk", msg);
+                return false;
+            }
+            if (off == DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) {
+                uint32_t out = val & ~DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;
+                const bool char_en =
+                    (ctx->seg2[DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL] & DCN41_HDMICHARCLK0_EN_MASK) != 0u;
+                if ((val & DCN41_HDMI_LE_CLK_EN_MASK) != 0u && char_en &&
+                    (hpo_top & HPO_TOP_HDMICHARCLK_UNMASK) == HPO_TOP_HDMICHARCLK_UNMASK) {
+                    out |= DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK;
+                }
+                ctx->seg3[off] = out;
+                return true;
+            }
+            if (off == DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL) {
+                uint32_t out = val & ~(DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK |
+                                       DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK);
+                const bool stream_en =
+                    (ctx->seg2[DCN41_SEG2_HDMISTREAMCLK_CNTL] & DCN41_HDMISTREAMCLK0_EN_MASK) != 0u;
+                if ((val & DCN41_HDMI_SE_CLK_EN_MASK) != 0u) {
+                    if ((hpo_top & HPO_TOP_DISPCLK_UNMASK) == HPO_TOP_DISPCLK_UNMASK) {
+                        out |= DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK;
+                    }
+                    if (stream_en &&
+                        (hpo_top & HPO_TOP_HDMISTREAMCLK_UNMASK) == HPO_TOP_HDMISTREAMCLK_UNMASK) {
+                        out |= DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK;
+                    }
+                }
+                ctx->seg3[off] = out;
+                return true;
+            }
+            if (off == DCN41_SEG3_HDMI_TB_ENC_CONTROL) {
+                uint32_t out = val & ~DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
+                if ((val & DCN41_HDMI_TB_CTRL_RESET_MASK) != 0u) {
+                    out |= DCN41_HDMI_TB_CTRL_RESET_DONE_MASK;
+                }
+                ctx->seg3[off] = out;
+                return true;
+            }
+            if (off == DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) {
+                uint32_t out = val & ~(DCN41_HDMI_SE_FIFO_RESET_DONE_MASK |
+                                       DCN41_HDMI_SE_FIFO_STREAM_ACTIVE_MASK);
+                if ((val & DCN41_HDMI_SE_FIFO_RESET_MASK) != 0u) {
+                    out |= DCN41_HDMI_SE_FIFO_RESET_DONE_MASK;
+                } else if ((val & DCN41_HDMI_SE_FIFO_ENABLE_MASK) != 0u) {
+                    out |= DCN41_HDMI_SE_FIFO_STREAM_ACTIVE_MASK;
+                }
+                ctx->seg3[off] = out;
+                return true;
+            }
+            ctx->seg3[off] = val;
             return true;
         }
 

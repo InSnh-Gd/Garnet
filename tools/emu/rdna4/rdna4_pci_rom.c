@@ -263,6 +263,8 @@ const char *rdna4_trap_code_name(rdna4_trap_code_t code) {
         case RDNA4_TRAP_VM_DCC_SYSMEM:          return "vm-dcc-sysmem";
         case RDNA4_TRAP_VM_DCC_OOB:             return "vm-dcc-oob";
         case RDNA4_TRAP_GFXOFF_MMIO:            return "gfxoff-mmio";
+        case RDNA4_TRAP_DTBCLK_UNCLOCKED:       return "dtbclk-unclocked";
+        case RDNA4_TRAP_HPO_CLOCK_ORDER:        return "hpo-clock-order";
         default:                                return "unknown";
     }
 }

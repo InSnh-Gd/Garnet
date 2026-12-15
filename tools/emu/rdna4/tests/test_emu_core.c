@@ -10,6 +10,7 @@
  */
 #include "rdna4_emu_device.h"
 
+#include "dcn41_hdmi_frl.h"
 #include "dp_aux_transport.h"
 
 #include <assert.h>
@@ -871,6 +872,186 @@ static void test_applevtd_multislot_gart_s3_and_dual_func_dmar(void) {
     rdna4_emu_destroy(&dev);
 }
 
+/* ---- Test 10: DCN 4.01 HPO HDMI 2.1 FRL Clock/PHY/SOCCLK Ordering Invariant Traps ---- */
+static uint32_t frl_emu_rd_seg(void *cookie, uint32_t seg, uint32_t off) {
+    rdna4_emu_device_t *dev = (rdna4_emu_device_t *)cookie;
+    return rdna4_dcn4_read_seg(&dev->dcn, seg, off);
+}
+
+static bool frl_emu_wr_seg(void *cookie, uint32_t seg, uint32_t off, uint32_t val) {
+    rdna4_emu_device_t *dev = (rdna4_emu_device_t *)cookie;
+    return rdna4_dcn4_write_seg(&dev->dcn, seg, off, val);
+}
+
+static void frl_emu_delay_us(void *cookie, uint32_t us) {
+    (void)cookie;
+    (void)us;
+}
+
+static void test_dcn4_hpo_frl_clock_order_traps(void) {
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_DTBCLK_UNCLOCKED), "dtbclk-unclocked") == 0);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_HPO_CLOCK_ORDER), "hpo-clock-order") == 0);
+
+    /* 1. Negative: DTBCLK_P_CNTL with SRC_SEL=2 (unclocked DTBCLK0) + EN=1 MUST trap */
+    {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+        const uint32_t bad_otg0 =
+            (DCN41_DTBCLK_P_SRC_DTBCLK0 << DCN41_DTBCLK_P_SRC_SHIFT(0u)) |
+            DCN41_DTBCLK_P_EN_MASK(0u);
+        CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 1u, DCN41_SEG1_DTBCLK_P_CNTL, bad_otg0));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_DTBCLK_UNCLOCKED) == 1u);
+        CHECK(dev.traps.strict_fatal_latched);
+
+        /* Also catches non-zero OTG instances (e.g. OTG2) via BAR5 MMIO dispatch */
+        const uint32_t bad_otg2 =
+            (DCN41_DTBCLK_P_SRC_DTBCLK0 << DCN41_DTBCLK_P_SRC_SHIFT(2u)) |
+            DCN41_DTBCLK_P_EN_MASK(2u);
+        rdna4_emu_mmio_write32(&dev, RDNA4_DMU_SEG1_BASE + DCN41_SEG1_DTBCLK_P_CNTL, bad_otg2);
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_DTBCLK_UNCLOCKED) == 2u);
+
+        /* Valid DPREFCLK (src=0) + EN=1 succeeds without trapping */
+        rdna4_trap_log_reset(&dev.traps);
+        const uint32_t good_otg1 =
+            (DCN41_DTBCLK_P_SRC_DPREFCLK << DCN41_DTBCLK_P_SRC_SHIFT(1u)) |
+            DCN41_DTBCLK_P_EN_MASK(1u);
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 1u, DCN41_SEG1_DTBCLK_P_CNTL, good_otg1));
+        CHECK(dev.traps.total_recorded == 0u);
+        rdna4_emu_destroy(&dev);
+    }
+
+    /* 2. Negative: HDMICHARCLK0_EN=1 or PHYxSYMCLK->PHYD18CLK before PHY FRL enable MUST trap */
+    {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+        const uint32_t char_on_phy1 =
+            (1u << DCN41_HDMICHARCLK0_SRC_SEL_SHIFT) | DCN41_HDMICHARCLK0_EN_MASK;
+        CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL, char_on_phy1));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 1u);
+
+        const uint32_t physym_d18 =
+            (DCN41_PHYSYMCLK_SRC_PHYD18CLK << DCN41_PHYSYMCLK_SRC_SEL_SHIFT) |
+            DCN41_PHYSYMCLK_EN_MASK;
+        CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 2u, DCN41_SEG2_PHYASYMCLK_CLOCK_CNTL + 1u, physym_d18));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 2u);
+
+        /* Calling dcn41_hpo_hdmi_enable_char_clocks() before PHY enable fails closed */
+        struct dcn41_hdmi_frl_io io = { &dev, frl_emu_rd_seg, frl_emu_wr_seg, frl_emu_delay_us };
+        CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, 1u) == DCN41_FRL_E_IO);
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 3u);
+
+        rdna4_emu_destroy(&dev);
+    }
+
+    /* 3. Negative: HPO HDMI Seg3 MMIO while HPO_SOCCLK [5:4] is gated MUST trap */
+    {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+        /* Ungate DISPCLK/STREAMCLK/CHARCLK (0x3303) but leave HPO_SOCCLK [5:4] gated */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL, 0x00003303u));
+        CHECK(dev.traps.total_recorded == 0u);
+
+        CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL,
+                                    DCN41_HDMI_LE_CLK_EN_MASK));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 1u);
+
+        CHECK(rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL) ==
+              0xFFFFFFFFu);
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 2u);
+
+        rdna4_emu_destroy(&dev);
+    }
+
+    /* 4. Negative: Premature teardown (gating HPO_TOP or killing PHY before unmuxing char/physym) */
+    {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+        struct dcn41_hdmi_frl_io io = { &dev, frl_emu_rd_seg, frl_emu_wr_seg, frl_emu_delay_us };
+
+        CHECK(dcn41_hpo_hdmi_enable_stream_clocks(&io, 1u) == DCN41_FRL_OK);
+        CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, true));
+        CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, 1u) == DCN41_FRL_OK);
+        CHECK(dev.traps.total_recorded == 0u);
+
+        /* (a) Gating HPO_TOP_CLOCK_CONTROL while HDMICHARCLK0 & PHY are active MUST trap */
+        CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL, 0x00003303u));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 1u);
+
+        /* (b) Disabling PHY while HDMICHARCLK0_EN=1 MUST trap */
+        CHECK(!rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, false));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 2u);
+
+        /* (c) Disabling PHY after clearing HDMICHARCLK0_EN but leaving PHYxSYMCLK=PHYD18CLK traps */
+        CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, true));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL, 0u));
+        CHECK(!rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, false));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_CLOCK_ORDER) == 3u);
+
+        rdna4_emu_destroy(&dev);
+    }
+
+    /* 5. Positive: Full real dcn41_hdmi_frl.c bring-up & teardown sequence -> zero traps */
+    {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+        struct dcn41_hdmi_frl_io io = { &dev, frl_emu_rd_seg, frl_emu_wr_seg, frl_emu_delay_us };
+
+        struct dcn41_frl_tb_input tb_in;
+        memset(&tb_in, 0, sizeof(tb_in));
+        tb_in.frl_rate_code = 5u; /* FRL5 4x10 Gbps = 40 Gbps */
+        tb_in.pixel_clock_khz = 1188000u; /* 3840x2160@120Hz CTA-861 */
+        tb_in.h_active = 3840u;
+        tb_in.h_blank = 560u;
+        tb_in.bpc = 10u;
+        tb_in.pixel_encoding = DCN41_FRL_ENC_RGB444;
+        tb_in.compressed = 0u;
+
+        struct dcn41_hpo_hdmi_stream_cfg cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.otg = 1u;
+        cfg.phy = 1u;
+        cfg.bpc = 10u;
+        cfg.pixel_encoding = DCN41_FRL_ENC_RGB444;
+        cfg.compressed = 0u;
+        CHECK(dcn41_hdmi_frl_calc_tb_params(&tb_in, &cfg.tb) == DCN41_FRL_OK);
+
+        /* Bring-up: stream clocks -> PHY FRL enable -> char clocks -> link -> stream */
+        CHECK(dcn41_hpo_hdmi_enable_stream_clocks(&io, cfg.otg) == DCN41_FRL_OK);
+        CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, cfg.phy, true));
+        CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, cfg.phy) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_link_enable(&io, tb_in.frl_rate_code, true) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_link_set_training(&io, tb_in.frl_rate_code, false, NULL) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_stream_configure(&io, &cfg) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_stream_enable(&io, &cfg) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_stream_set_avmute(&io, false) == DCN41_FRL_OK);
+        CHECK(dev.traps.total_recorded == 0u);
+
+        /* Verify active hardware status bits */
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_LINK_ENC_CLK_CTRL) &
+               DCN41_HDMI_LE_CLK_ON_CHARCLK_MASK) != 0u);
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_CLOCK_CONTROL) &
+               (DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK)) ==
+              (DCN41_HDMI_SE_CLK_ON_DISPCLK_MASK | DCN41_HDMI_SE_CLK_ON_HDMISTREAMCLK_MASK));
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+               DCN41_HDMI_SE_FIFO_STREAM_ACTIVE_MASK) != 0u);
+
+        /* Reverse teardown: stream -> link -> char clocks -> PHY FRL disable -> stream clocks */
+        CHECK(dcn41_hpo_hdmi_stream_disable(&io, cfg.otg) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_link_disable(&io) == DCN41_FRL_OK);
+        CHECK(dcn41_hpo_hdmi_disable_char_clocks(&io, cfg.phy) == DCN41_FRL_OK);
+        CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, cfg.phy, false));
+        CHECK(dcn41_hpo_hdmi_disable_clocks(&io, cfg.otg, cfg.phy) == DCN41_FRL_OK);
+        /* Re-gating HPO_TOP_CLOCK_CONTROL is now safe after full FRL teardown */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HPO_TOP_CLOCK_CONTROL, 0u));
+        CHECK(dev.traps.total_recorded == 0u);
+
+        rdna4_emu_destroy(&dev);
+    }
+}
+
 int main(void) {
     printf("Virtual RDNA 4 Core Hardware CI:\n");
     RUN_TEST(test_sku_profiles_rebar_and_rom);
@@ -882,6 +1063,7 @@ int main(void) {
     RUN_TEST(test_s3_d3cold_vram_loss_recovery);
     RUN_TEST(test_dp_aux_transport_and_qemu_wrapper);
     RUN_TEST(test_applevtd_multislot_gart_s3_and_dual_func_dmar);
+    RUN_TEST(test_dcn4_hpo_frl_clock_order_traps);
     printf("Core CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }
