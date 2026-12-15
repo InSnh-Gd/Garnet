@@ -466,7 +466,44 @@ static void test_buf_tex_async_routing_and_timeline_handoff(void) {
     edge = med_req; edge.host_only = true;
     assert(gm_sdma_blit_plan_buf_tex(&caps, &edge).reason == GM_SDMA_REASON_HOST_ONLY);
 
-    /* 6. Fail-closed rejections: dst_read_only (-EACCES) and OOB (-ERANGE). */
+    /* 6. Tight-padded 2D / H=1 / 3D bounds checks: last row requires only min_row_bytes. */
+    gm_sdma_buf_tex_req_t tight2d = small_req;
+    tight2d.width = 100u; tight2d.height = 10u; tight2d.depth = 1u;
+    tight2d.bpp = 4u; tight2d.bytes_per_row = 512u; tight2d.bytes_per_image = 0u;
+    tight2d.buf_len = 9ull * 512ull + 400ull; /* 5008 B (exact tight span, < 10 * 512 = 5120 B) */
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &tight2d);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.total_bytes == 5008ull);
+    /* 1 byte short of tight span must still fail closed with -ERANGE. */
+    tight2d.buf_len = 5007ull;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &tight2d);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* H=1 texture with bpr > buf_len >= min_row_bytes is valid per Metal/Vulkan specs. */
+    gm_sdma_buf_tex_req_t single_row = small_req;
+    single_row.width = 100u; single_row.height = 1u; single_row.depth = 1u;
+    single_row.bpp = 4u; single_row.bytes_per_row = 512u; single_row.bytes_per_image = 0u;
+    single_row.buf_len = 400ull; /* bpr (512) > buf_len (400) == min_row_bytes (400) */
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &single_row);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.total_bytes == 400ull);
+    single_row.buf_len = 399ull;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &single_row);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* 3D tight-padded last slice: (depth - 1) * slice_bytes + tight_slice_bytes. */
+    gm_sdma_buf_tex_req_t tight3d = tight2d;
+    tight3d.is_3d = true; tight3d.depth = 2u; tight3d.bytes_per_image = 5120ull;
+    tight3d.buf_len = 5120ull + 5008ull; /* 10128 B */
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &tight3d);
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && plan.total_bytes == 10128ull);
+    tight3d.buf_len = 10127ull;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &tight3d);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+    /* slice_bytes < tight_slice_bytes must fail closed with -ERANGE. */
+    tight3d.buf_len = 65536ull; tight3d.bytes_per_image = 5007ull;
+    plan = gm_sdma_blit_plan_buf_tex(&caps, &tight3d);
+    assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
+
+    /* 7. Fail-closed rejections: dst_read_only (-EACCES) and OOB (-ERANGE). */
     gm_sdma_buf_tex_req_t ro = med_req; ro.dst_read_only = true;
     plan = gm_sdma_blit_plan_buf_tex(&caps, &ro);
     assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -EACCES);
@@ -475,7 +512,7 @@ static void test_buf_tex_async_routing_and_timeline_handoff(void) {
     plan = gm_sdma_blit_plan_buf_tex(&caps, &oob);
     assert(plan.route == GM_SDMA_ROUTE_REJECT && plan.err_code == -ERANGE);
 
-    /* 7. Timeline-semaphore handoff helper validates monotonic signal > wait and submits on transfer queue. */
+    /* 8. Timeline-semaphore handoff helper validates monotonic signal > wait and submits on transfer queue. */
     const VkSemaphore tsem = (VkSemaphore)(uintptr_t)0x7301u;
     assert(gm_sdma_blit_submit_buf_tex_handoff(&dev, cmd, tsem, 5ull, 5ull, VK_NULL_HANDLE) ==
            VK_ERROR_INITIALIZATION_FAILED);

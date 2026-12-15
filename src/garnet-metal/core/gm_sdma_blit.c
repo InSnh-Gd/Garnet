@@ -354,39 +354,55 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     }
     const uint64_t min_row_bytes = row_blocks * (uint64_t)req->bpp;
     const uint64_t row_bytes = req->bytes_per_row ? req->bytes_per_row : min_row_bytes;
-    if (row_bytes < min_row_bytes || col_blocks > UINT64_MAX / row_bytes) {
+    const uint64_t prior_rows = col_blocks - 1ull;
+    if (row_bytes < min_row_bytes ||
+        (prior_rows > 0ull && prior_rows > (UINT64_MAX - min_row_bytes) / row_bytes)) {
         plan.route = GM_SDMA_ROUTE_REJECT;
         plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
         plan.err_code = -ERANGE;
         return plan;
     }
-    const uint64_t single_slice_bytes = col_blocks * row_bytes;
-    const uint64_t slice_bytes = (req->depth > 1u && req->bytes_per_image > 0ull)
-        ? req->bytes_per_image
-        : single_slice_bytes;
-    if (req->depth > 1u && slice_bytes < single_slice_bytes) {
-        plan.route = GM_SDMA_ROUTE_REJECT;
-        plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
-        plan.err_code = -ERANGE;
-        return plan;
-    }
-    uint64_t total_bytes = single_slice_bytes;
+    /* Per Metal/Vulkan specs, the last row accesses only min_row_bytes (no trailing row padding). */
+    const uint64_t tight_slice_bytes = prior_rows * row_bytes + min_row_bytes;
+    uint64_t slice_bytes = tight_slice_bytes;
     if (req->depth > 1u) {
-        const uint64_t prior_slices = (uint64_t)(req->depth - 1u);
-        if (prior_slices > (UINT64_MAX - single_slice_bytes) / slice_bytes) {
+        if (req->bytes_per_image > 0ull) {
+            slice_bytes = req->bytes_per_image;
+        } else {
+            if (col_blocks > UINT64_MAX / row_bytes) {
+                plan.route = GM_SDMA_ROUTE_REJECT;
+                plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+                plan.err_code = -ERANGE;
+                return plan;
+            }
+            slice_bytes = col_blocks * row_bytes;
+        }
+        if (slice_bytes < tight_slice_bytes) {
             plan.route = GM_SDMA_ROUTE_REJECT;
             plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
             plan.err_code = -ERANGE;
             return plan;
         }
-        total_bytes = prior_slices * slice_bytes + single_slice_bytes;
     }
-    if (req->buf_off > req->buf_len || total_bytes > req->buf_len - req->buf_off) {
+    uint64_t min_required_bytes = tight_slice_bytes;
+    if (req->depth > 1u) {
+        const uint64_t prior_slices = (uint64_t)(req->depth - 1u);
+        if (prior_slices > (UINT64_MAX - tight_slice_bytes) / slice_bytes) {
+            plan.route = GM_SDMA_ROUTE_REJECT;
+            plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        min_required_bytes = prior_slices * slice_bytes + tight_slice_bytes;
+    }
+    if (req->buf_off > req->buf_len || min_required_bytes > req->buf_len - req->buf_off) {
         plan.route = GM_SDMA_ROUTE_REJECT;
         plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
         plan.err_code = -ERANGE;
         return plan;
     }
+
+    const uint64_t total_bytes = min_required_bytes;
 
     plan.total_bytes = total_bytes;
     plan.row_stride_bytes = row_bytes;
