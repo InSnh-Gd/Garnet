@@ -1751,10 +1751,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiDbCtrl + digBase, snap.hdmiDbCtrl);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0ClockPattern + digBase, snap.digClkPat);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase, snap.digBeCntl);
-		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0FeCntl + digBase, snap.digFeCntl);
+		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0FeCntl + digBase,
+		              (snap.digFeCntl & ~7u) | (route.otg & 7u));
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, snap.digFeClk);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, snap.digFeEn);
-		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, snap.digStreamMap);
+		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig,
+		              (snap.digStreamMap & ~7u) | (route.link & 7u));
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, snap.otgCtrl);
 		bool otgRestored = true;
 		if ((snap.otgCtrl & 1u) != 0u) {

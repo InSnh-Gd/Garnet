@@ -3150,6 +3150,19 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
 			hw.delayUs(hw.cookie, 10u);
 		}
+		if (!idle) {
+			// Fallback to immediate disable (DIS_DEFER=0) if frame-end defer timed out
+			// on a mismatched/wedged OTG pixel clock.
+			if (v == 0xffffffffu ||
+			    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
+				return false;
+			}
+			for (uint32_t i = 0u; i < 2000u; ++i) {
+				v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+				if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+				hw.delayUs(hw.cookie, 10u);
+			}
+		}
 		if (!idle) return false;
 		uint32_t sf = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SteerFifo + db);
 		if (sf != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SteerFifo + db, sf | 2u);
@@ -3503,11 +3516,17 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	// 5. Program DP_DTO while OTG clocks are off (dccg401_set_dp_dto).
+	// 5. Program DP_DTO while OTG clocks are off (dccg401_set_dp_dto) and ensure
+	//    OTG_PIXEL_RATE_CNTL selects DP_DTO (clearing any stale PHYPLL source bits).
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + out.otg * 4u, tr.dtoPhase);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + out.otg * 4u, tr.dtoModulo);
 	const uint32_t nextDiv = (snap.pixRateDiv & ~divMask) | ((tr.dtoInt << divShift) & divMask);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv, nextDiv);
+	const uint32_t pixRateCntl = hw.rdSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u);
+	if (pixRateCntl != 0xffffffffu) {
+		(void)hw.wrSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u,
+		               (pixRateCntl & ~0x1093u) | 0x1090u);
+	}
 
 	// 6. Start timing while DP video and the DPG are still blanked.
 	startOtgClocks();

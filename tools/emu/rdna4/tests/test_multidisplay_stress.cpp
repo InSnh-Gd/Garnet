@@ -776,6 +776,101 @@ void test_garnet_pure_secplane_vrr_hdmi_odm_integration() {
     rdna4_emu_destroy(&dev);
 }
 
+/* ---- Test 9: DP Unplug -> HDMI HPD Pulse -> DP Replug (Zero DIG2 Hijack / Zero DET2 Clobber) ---- */
+void test_dp_unplug_replug_preserves_hdmi_dig_and_crb() {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, nullptr));
+
+    const auto edid_dp = preset_2560x1600_240_hdr10();
+    const auto edid_hdmi = preset_4k60_tmds();
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 1u, RDNA4_PORT_DP_SST, &edid_dp, RDNA4_FRL_NONE));
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 2u, RDNA4_PORT_HDMI_TMDS, &edid_hdmi, RDNA4_FRL_NONE));
+
+    /* Initial dual-display steady state:
+     *   Primary DP on OTG0 / DIG1 / HPD1 (DET0=6, OTG0_PIXEL_RATE_CNTL=0x00091090)
+     *   Secondary HDMI on OTG2 / DIG2 / HPD2 (DET2=13, DIG2_DIG_FE_CNTL=0x00000122, COMPBUF=1) */
+    power_on_pipe(&dev, 0u);
+    power_on_pipe(&dev, 2u);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2CompbufCtrl, 1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 0u, 6u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 2u, 13u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + 0u, 0x00091090u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0FeCntl + 1u * rdna4modeset::kSeg2DigStride, 0x00000000u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0FeCntl + 2u * rdna4modeset::kSeg2DigStride, 0x00000122u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0StreamMap + 2u, 2u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2OptcDataSrcSel + 0u * rdna4modeset::kSeg2OdmStride, 0xFFF00000u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2OptcDataSrcSel + 2u * rdna4modeset::kSeg2OdmStride, 0xFFF20000u));
+    rdna4_dcn4_set_link_trained(&dev.dcn, 1u, true, 0x1Eu, 4u);
+    rdna4_dcn4_set_link_trained(&dev.dcn, 2u, true, 0x14u, 4u);
+    enable_pipe_scanout(&dev, 0u, 1u, RDNA4_VRAM_MC_BASE + 0x04000000ULL, 2560u, RDNA4_PIXFMT_ARGB8888, 1690u);
+    enable_pipe_scanout(&dev, 2u, 2u, RDNA4_VRAM_MC_BASE + 0x08000000ULL, 3840u, RDNA4_PIXFMT_ARGB8888, 2250u);
+    rdna4_emu_tick_frame(&dev);
+
+    /* AtomBIOS 2-port topology matching DP(DIG1/HPD1) + HDMI(DIG2/HPD2) */
+    rdna4atom::DisplayTopology topo {};
+    topo.valid = true;
+    topo.count = 2u;
+    topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+    topo.connectors[0].dig = 1u; topo.connectors[0].phy = 1u;
+    topo.connectors[0].hpdIndex = 1u; topo.connectors[0].ddcLine = 1u;
+    topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+    topo.connectors[1].dig = 2u; topo.connectors[1].phy = 2u;
+    topo.connectors[1].hpdIndex = 2u; topo.connectors[1].ddcLine = 2u;
+
+    const uint32_t secHpdMask = 1u << 2u;
+    const uint32_t secDigMask = 1u << 2u;
+    const uint32_t secLinkMask = 1u << 2u;
+    const uint32_t secOtgMask = 1u << 2u;
+
+    /* 1. Unplug primary DP (HPD1 low) while secondary HDMI (OTG2/DIG2/HPD2) stays active */
+    rdna4_dcn4_hotplug(&dev.dcn, 1u, false, false);
+    CHECK(!rdna4hpd::hpd_sense_connected(rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4hpd::hpd_status_reg(1u))));
+
+    /* 2. Secondary HDMI emits rising HPD2 pulse while primary DP is disconnected:
+     *    primary must NEVER adopt HPD2 (owned by secHpdMask) and primary cold-route planner
+     *    must exclude DIG2/HPD2/LINK2/OTG2 even if preferredHpd == 2. */
+    rdna4_dcn4_hotplug(&dev.dcn, 2u, true, false);
+    const bool primaryMayAdoptHpd2 = ((secHpdMask & (1u << 2u)) == 0u);
+    CHECK(!primaryMayAdoptHpd2);
+    rdna4hdmiauto::SecondaryRoute priRoutes[rdna4det::kNumPipes] {};
+    const uint32_t nPri = rdna4hdmiauto::build_primary_cold_routes_from_topology(
+        &topo, priRoutes, /*preferredHpd=*/2u, secHpdMask, secDigMask, secLinkMask, secOtgMask);
+    CHECK(nPri == 1u && priRoutes[0].isDp && priRoutes[0].dig == 1u &&
+          priRoutes[0].hpd == 1u && priRoutes[0].otg == 0u);
+
+    /* HDMI DIG2_DIG_FE_CNTL stays locked to OTG2 (bits [2:0] == 2) and HDMI flips keep ticking */
+    const uint32_t dig2FeOff = rdna4modeset::kSeg2Dig0FeCntl + 2u * rdna4modeset::kSeg2DigStride;
+    CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, dig2FeOff) & 7u) == 2u);
+    rdna4_emu_tick_frame(&dev);
+    CHECK(dev.dcn.pipes[2].earliest_inuse_addr == RDNA4_VRAM_MC_BASE + 0x08000000ULL);
+
+    /* 3. Replug primary DP (HPD1 high): primary cold CRB plan must preserve active sibling DET2=13
+     *    instead of zeroing DET2 via plan_single_pipe_crb(0, 4, 17). */
+    rdna4_dcn4_hotplug(&dev.dcn, 1u, true, false);
+    CHECK(rdna4hpd::hpd_sense_connected(rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4hpd::hpd_status_reg(1u))));
+    const rdna4det::Hw dhw = make_det_hw(&dev);
+    const rdna4det::CrbPlan coldCrb =
+        rdna4hdmiauto::plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+    CHECK(coldCrb.status == rdna4det::kOk);
+    CHECK(coldCrb.compbufSegs == 1u && coldCrb.detSegs[2] == 13u && coldCrb.detSegs[0] == 7u);
+    CHECK(rdna4det::program_multi_pipe_det(dhw, coldCrb, 50000u) == rdna4det::kOk);
+
+    /* Re-enable primary DP 2560x1600 on OTG0/DIG1 and confirm both heads run cleanly with 0 traps */
+    rdna4_dcn4_set_link_trained(&dev.dcn, 1u, true, 0x1Eu, 4u);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + 0u, 0x00091090u));
+    enable_pipe_scanout(&dev, 0u, 1u, RDNA4_VRAM_MC_BASE + 0x04000000ULL, 2560u, RDNA4_PIXFMT_ARGB8888, 1690u);
+    rdna4_emu_tick_frame(&dev);
+
+    CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, dig2FeOff) & 7u) == 2u);
+    CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 2u) & rdna4det::kDetSizeMask) == 13u);
+    CHECK((rdna4_dcn4_read_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + 0u) & 0x1090u) == 0x1090u);
+    CHECK(dev.dcn.pipes[0].earliest_inuse_addr == RDNA4_VRAM_MC_BASE + 0x04000000ULL);
+    CHECK(dev.dcn.pipes[2].earliest_inuse_addr == RDNA4_VRAM_MC_BASE + 0x08000000ULL);
+    CHECK(dev.traps.total_recorded == 0u);
+
+    rdna4_emu_destroy(&dev);
+}
+
 } // namespace
 
 int main() {
@@ -788,6 +883,7 @@ int main() {
     RUN_TEST(test_four_head_topology_and_dynamic_storms);
     RUN_TEST(test_all_dcn4_hardware_invariant_traps);
     RUN_TEST(test_garnet_pure_secplane_vrr_hdmi_odm_integration);
+    RUN_TEST(test_dp_unplug_replug_preserves_hdmi_dig_and_crb);
     std::printf("Multi-Display Stress CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }

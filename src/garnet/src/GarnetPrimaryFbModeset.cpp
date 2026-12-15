@@ -756,8 +756,11 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
     if (driver->validatedVfctRom(&romBytes, &romSize) && romBytes && romSize > 0u) {
         (void)rdna4atom::parse_display_topology(romBytes, romSize, sc->atomTopo);
     }
+    uint32_t secHpdMask = 0u, secDigMask = 0u, secLinkMask = 0u, secOtgMask = 0u;
+    rdna4dcn::autoSecondaryOwnedResourceMasks(&secHpdMask, &secDigMask, &secLinkMask, &secOtgMask);
     const uint32_t nRoutes = rdna4hdmiauto::build_primary_cold_routes_from_topology(
-        sc->atomTopo.valid ? &sc->atomTopo : nullptr, sc->routes, preferredHpd);
+        sc->atomTopo.valid ? &sc->atomTopo : nullptr, sc->routes, preferredHpd,
+        secHpdMask, secDigMask, secLinkMask, secOtgMask);
 
     const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
                                  ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
@@ -943,18 +946,19 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             if (mmioUnavailable) break;
             if (!linkOk) continue;
 
-            // Program single-pipe CRB/DET budget and primary HUBP/DPP/MPC scanout plane.
-            const uint32_t compSegs = 4u;
-            const uint32_t detSegs = rdna4det::kHardwareCrbBudgetSegs - compSegs;
-            const rdna4det::CrbPlan crb = rdna4det::plan_single_pipe_crb(cand.otg, compSegs, detSegs);
+            // Program CRB/DET budget preserving any active sibling secondary pipes,
+            // then bring up the primary HUBP/DPP/MPC scanout plane.
             bool planeOk = false;
             {
                 PrimaryLeaseHolder planeLease(getRegistryEntryID());
                 PrimaryHwCookie planeCk { driver, &candOut, "primaryfb-cold-plane",
                                           fMaxDispClkKhz, fMaxDppClkKhz, &planeLease };
-                if (crb.status == rdna4det::kOk && planeLease.ensure()) {
+                if (planeLease.ensure()) {
                     const rdna4det::Hw detHw = make_det_hw(&planeCk);
-                    if (rdna4det::program_multi_pipe_det(detHw, crb, 50000u) == rdna4det::kOk) {
+                    const rdna4det::CrbPlan crb =
+                        rdna4hdmiauto::plan_primary_cold_crb_preserving_siblings(detHw, cand.otg, 4u);
+                    if (crb.status == rdna4det::kOk &&
+                        rdna4det::program_multi_pipe_det(detHw, crb, 50000u) == rdna4det::kOk) {
                         clearConsoleVram(static_cast<uint32_t>(rawFrameBytes));
                         rdna4secplane::PlaneHw phw {};
                         phw.cookie = &planeCk;
@@ -978,7 +982,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                         cfg.vBlankEnd = (otgWords.vBlankStartEnd >> 16) & 0xFFFFu;
                         cfg.pixelClockKhz = mode.pixelClockKhz;
                         cfg.refClkKhz = refClkKhz;
-                        cfg.plannedDetSegs = detSegs;
+                        cfg.plannedDetSegs = crb.detSegs[cand.otg];
                         cfg.buffers.mcA = mcA;
                         cfg.buffers.mcB = 0ULL;
                         cfg.buffers.frameBytes = rawFrameBytes;

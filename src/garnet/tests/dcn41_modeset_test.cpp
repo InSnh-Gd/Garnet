@@ -70,6 +70,9 @@ struct MockDcn {
 	bool holdDetCurrent = false;
 	uint32_t rejectNextWrite = 0u;
 	bool clobberDigOnPhyDisable = true;
+	bool wedgeDeferredBlank = false;
+	uint32_t blankDeferredAttempts = 0u;
+	uint32_t blankImmediateAttempts = 0u;
 	uint32_t otgLockDelayPolls = 0u;
 	bool otgLockStuck = false;
 	uint32_t otgLockPollsRemaining = 0u;
@@ -453,6 +456,14 @@ struct MockDcn {
 			return true;
 		}
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db) {
+			if ((val & 1u) == 0u && wedgeDeferredBlank) {
+				if (((val >> 8) & 3u) != 0u) {
+					++blankDeferredAttempts;
+					regs[absDw] = val | 0x00010000u; // keep STATUS stuck under DIS_DEFER=2
+					return true;
+				}
+				++blankImmediateAttempts;
+			}
 			regs[absDw] = (val & 1u) ? (val | 0x00010000u) : (val & ~0x00010000u); // mirror STATUS
 			return true;
 		}
@@ -2599,6 +2610,24 @@ void testPconLinkPlanningAndClockCeiling() {
 	assert(pFrl120.tier != rdna4modeset::LinkTier::Unsupported && pFrl120.useDsc && pFrl120.bpc == 10u);
 }
 
+void testBlankDeferredFallbackAndDpDtoRestore() {
+	MockDcn mock;
+	mock.initLiveMiMonitor4k60();
+	mock.wedgeDeferredBlank = true;
+	// Simulate corrupted PHYPLL OTG0_PIXEL_RATE_CNTL (DP_DTO0_ENABLE=0, DIO_ERROR_COUNT=0x0fe2).
+	mock.regs[kSeg1 + rdna4modeset::kSeg1Otg0PixRateCntl + mock.otg * 4u] = 0x0fe20000u;
+
+	const auto dpcd = makeMiMonitorDpcd(0x1eu);
+	const auto out = makeOut();
+	const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u, 352000u, 1420000000ULL);
+	const auto ar = rdna4modeset::applyMode(
+	    mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+	    /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false, 10u, 10u);
+	assert(ar.status == rdna4modeset::kOk);
+	assert(mock.blankDeferredAttempts >= 1u && mock.blankImmediateAttempts >= 1u);
+	assert((mock.regs[kSeg1 + rdna4modeset::kSeg1Otg0PixRateCntl + mock.otg * 4u] & 0x1090u) == 0x1090u);
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2626,6 +2655,7 @@ int main() {
 	testCrossMappedResizeAndOdmRollback();
 	testBoundedTrainingAndRollbackBudget();
 	testPconLinkPlanningAndClockCeiling();
+	testBlankDeferredFallbackAndDpDtoRestore();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

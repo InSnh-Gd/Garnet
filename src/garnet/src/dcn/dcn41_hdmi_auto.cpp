@@ -68,6 +68,10 @@ rdna4hdmiauto::DualDisplayStateMachine gAutoSm {};
 bool gAutoSmInited = false;
 char gAutoModeStr[160] = "none";
 ActiveSecondarySlot gActiveSlots[kMaxSecondarySlots] {};
+volatile uint32_t gOwnedHpdMask = 0u;
+volatile uint32_t gOwnedDigMask = 0u;
+volatile uint32_t gOwnedLinkMask = 0u;
+volatile uint32_t gOwnedOtgMask = 0u;
 bool gAutoWorkerRunning = false;
 bool gAutoTeardownPending = false;
 uint32_t gPendingTeardownHpdMask = 0u;
@@ -80,6 +84,32 @@ uint32_t gPendingCheckLinkHpdMask = 0u;
 uint32_t gModesetHpdMask = 0u;
 uint64_t gModesetGraceUntilMs[rdna4hpd::kMaxHpdPins] {};
 constexpr uint64_t kPostModesetIrqHpdGraceMs = 600ULL;
+
+void sync_owned_resource_masks_locked() {
+	uint32_t hpdMask = 0u;
+	uint32_t digMask = 0u;
+	uint32_t linkMask = 0u;
+	uint32_t otgMask = 0u;
+	if (!gAutoSmInited || !gAutoSm.s3Suspended) {
+		for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
+			if (!gActiveSlots[i].active) continue;
+			const ActiveSecondarySlot &sl = gActiveSlots[i];
+			if (sl.route.hpd < rdna4hpd::kMaxHpdPins) hpdMask |= (1u << sl.route.hpd);
+			if (sl.route.dig < 4u) digMask |= (1u << sl.route.dig);
+			if (sl.route.link < 4u) linkMask |= (1u << sl.route.link);
+			if (sl.otg < DCN41_NUM_PIPES) otgMask |= (1u << sl.otg);
+			if (sl.hubp < DCN41_NUM_PIPES) otgMask |= (1u << sl.hubp);
+		}
+		if (gAutoSmInited && gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing &&
+		    gAutoSm.probingHpd < rdna4hpd::kMaxHpdPins) {
+			hpdMask |= (1u << gAutoSm.probingHpd);
+		}
+	}
+	__atomic_store_n(&gOwnedHpdMask, hpdMask, __ATOMIC_RELEASE);
+	__atomic_store_n(&gOwnedDigMask, digMask, __ATOMIC_RELEASE);
+	__atomic_store_n(&gOwnedLinkMask, linkMask, __ATOMIC_RELEASE);
+	__atomic_store_n(&gOwnedOtgMask, otgMask, __ATOMIC_RELEASE);
+}
 
 uint32_t count_active_slots_locked() {
 	uint32_t n = 0u;
@@ -658,6 +688,7 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 			}
 		}
 		format_active_summary_locked();
+		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 	}
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
@@ -1823,6 +1854,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				entered = gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/true);
 				if (entered) {
 					gAutoSm.set_probing_hpd(cand.hpd);
+					sync_owned_resource_masks_locked();
 					probeGen = gAutoSm.probeGen;
 					probeStarted = true;
 				}
@@ -1836,6 +1868,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				IOLockLock(gAutoLock);
 				if (gAutoSm.can_commit_probe(probeGen)) {
 					gAutoSm.set_probing_hpd(cand.hpd);
+					sync_owned_resource_masks_locked();
 				}
 				IOLockUnlock(gAutoLock);
 			}
@@ -1847,6 +1880,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			                                &preparedSecDetSegs, frlBudget, &slot, &lastFail, &abortLoop)) {
 				IOLockLock(gAutoLock);
 				gActiveSlots[dispIdx - 1u] = slot;
+				sync_owned_resource_masks_locked();
 				IOLockUnlock(gAutoLock);
 
 				if (activeSnapCount < kMaxSecondarySlots) {
@@ -1950,6 +1984,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			}
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 		}
+		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 
 		if (needAbortTeardown) {
@@ -2401,6 +2436,7 @@ void autoSecondarySuspendForS3(GarnetDriver *owner) {
 		gAutoCheckLinkPending = false;
 		gPendingCheckLinkHpdMask = 0u;
 		(void)gAutoSm.on_s3_suspend();
+		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 
 		// Drain any in-flight auto_worker_main iteration before tearing down secondary
@@ -2433,6 +2469,7 @@ void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 		gAutoCheckLinkPending = false;
 		gPendingCheckLinkHpdMask = 0u;
 		(void)gAutoSm.on_s3_suspend();
+		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 	} else {
 		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
@@ -2506,6 +2543,22 @@ bool autoSecondaryIsActive() {
 	}
 	IOLockUnlock(gAutoLock);
 	return active;
+}
+
+uint32_t autoSecondaryOwnedHpdMask() {
+	if (!multiDisplayLatchedOn()) return 0u;
+	return __atomic_load_n(&gOwnedHpdMask, __ATOMIC_ACQUIRE);
+}
+
+void autoSecondaryOwnedResourceMasks(uint32_t *hpdMask,
+                                     uint32_t *digMask,
+                                     uint32_t *linkMask,
+                                     uint32_t *otgMask) {
+	const bool enabled = multiDisplayLatchedOn();
+	if (hpdMask)  *hpdMask  = enabled ? __atomic_load_n(&gOwnedHpdMask, __ATOMIC_ACQUIRE) : 0u;
+	if (digMask)  *digMask  = enabled ? __atomic_load_n(&gOwnedDigMask, __ATOMIC_ACQUIRE) : 0u;
+	if (linkMask) *linkMask = enabled ? __atomic_load_n(&gOwnedLinkMask, __ATOMIC_ACQUIRE) : 0u;
+	if (otgMask)  *otgMask  = enabled ? __atomic_load_n(&gOwnedOtgMask, __ATOMIC_ACQUIRE) : 0u;
 }
 
 bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *out) {
@@ -2629,12 +2682,42 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
 	return dmlIn;
 }
 
+void ensure_secondary_dig_routing_hw(GarnetDriver *owner, const ActiveSecondarySlot &sl) {
+	if (!owner || sl.otg >= DCN41_NUM_PIPES || sl.route.dig >= 4u || sl.route.link >= 4u) return;
+	if (!sl.route.isDp && sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl) return;
+	if (bind(owner) != 0u) return;
+
+	SecDpLeaseHolder lease;
+	if (!lease.ensure()) return;
+
+	const uint32_t digBase = sl.route.dig * rdna4modeset::kSeg2DigStride;
+	const uint32_t feReg = rdna4modeset::kSeg2Dig0FeCntl + digBase;
+	const uint32_t mapReg = rdna4modeset::kSeg2Dig0StreamMap + sl.route.dig;
+	const uint32_t feCur = readSeg(2u, feReg);
+	const uint32_t mapCur = readSeg(2u, mapReg);
+	const uint32_t wantOtg = sl.otg & 7u;
+	const uint32_t wantLink = sl.route.link & 7u;
+
+	const bool feDrift = (feCur != 0xFFFFFFFFu) && ((feCur & 7u) != wantOtg);
+	const bool mapDrift = (mapCur != 0xFFFFFFFFu) && ((mapCur & 7u) != wantLink);
+	if (feDrift || mapDrift) {
+		const uint32_t feNext = feDrift ? ((feCur & ~7u) | wantOtg) : feCur;
+		const uint32_t mapNext = mapDrift ? ((mapCur & ~7u) | wantLink) : mapCur;
+		if (feDrift) (void)writeSegAllowlisted(2u, feReg, feNext, "sec-dig-heal");
+		if (mapDrift) (void)writeSegAllowlisted(2u, mapReg, mapNext, "sec-dig-heal");
+		RDNA4LOG("multi-display: repaired DIG%u routing (fe=%#x->%#x map=%#x->%#x) for OTG%u",
+		         static_cast<unsigned>(sl.route.dig), feCur, feNext, mapCur, mapNext, sl.otg);
+	}
+	lease.release();
+}
+
 void restore_previous_secondary_plane(GarnetDriver *owner,
                                       uint32_t displayIndex,
                                       uint32_t primaryOtg,
                                       const ActiveSecondarySlot &sl,
                                       const rdna4mhdml::JointPlan *rollbackPlan,
                                       SecondaryPlaneInfo *planeInfoOut) {
+	ensure_secondary_dig_routing_hw(owner, sl);
 	const uint32_t targetDisplayId = 1u + displayIndex;
 	const rdna4mhdml::SolvedHead *rbSolved =
 	    (rollbackPlan && rollbackPlan->ok) ? rdna4mhdml::find_solved_head(*rollbackPlan, targetDisplayId) : nullptr;
@@ -2899,6 +2982,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				return false;
 			}
 
+			if (!targetFrlMut) {
+				ensure_secondary_dig_routing_hw(owner, sl);
+			}
 			const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, targetPlan.ptr->topoPlan, 1u << sl.hubp);
 			const uint32_t targetDet = solvedTarget->detSegments[0];
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
@@ -3063,6 +3149,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			}
 			lease.release();
 
+			ensure_secondary_dig_routing_hw(owner, sl);
 			const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, targetPlan.ptr->topoPlan, 1u << sl.hubp);
 			const uint32_t targetDet = solvedTarget->detSegments[0];
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
@@ -3818,6 +3905,7 @@ void autoSecondaryShutdown() {
 			gActiveSlots[i] = ActiveSecondarySlot {};
 		}
 		strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+		sync_owned_resource_masks_locked();
 		IOLockUnlock(gAutoLock);
 	}
 	GarnetDisplayNub::shutdownAll();

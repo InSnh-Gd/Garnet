@@ -571,9 +571,11 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
         stormTripped = true;
     } else {
         // On headless boot or after primary unplug (port swap), adopt a rising HPD
-        // on any connector as primary and clear stale active-output state so it is probed.
+        // only if that connector is NOT currently owned by an active/probing secondary display.
         if (__atomic_load_n(&fDisplayConnectedAtomic, __ATOMIC_ACQUIRE) == 0u && senseHigh) {
-            if (hpd != __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE)) {
+            const uint32_t secOwnedHpds = rdna4dcn::autoSecondaryOwnedHpdMask();
+            if (hpd != __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE) &&
+                (secOwnedHpds & (1u << hpd)) == 0u) {
                 __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&fHpdPin, hpd, __ATOMIC_RELEASE);
             }
