@@ -7051,6 +7051,21 @@ struct GarnetCoreTestsRunner {
               && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
         _ = try OpenGLRoutingManager.setRoutingMode(.whitelist, scope: .system, env: env)
 
+        // 4b. Explicit disabled opengl-routing.json stays disabled across setRoutingMode/addWhitelistTarget
+        let disabledCfg = OpenGLRoutingConfig(version: 2, enabled: false, globalLWJGLEnabled: false, mode: .whitelist)
+        try OpenGLRoutingManager.saveConfig(disabledCfg, env: env, scope: .system)
+        _ = try OpenGLRoutingManager.addWhitelistTarget(
+            "com.example.DisabledHostApp",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:02:00Z"
+        )
+        let afterDisabledMode = try OpenGLRoutingManager.setRoutingMode(.denylist, scope: .system, env: env)
+        check("addWhitelistTarget and setRoutingMode preserve explicit enabled=false on an existing config",
+              !afterDisabledMode.enabled
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.DisabledHostApp", env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
         // 5. SystemDiskInstaller installs, hardens, verifies, and uninstalls GarnetZinkGLDriver.bundle
         let instRoot = root.appendingPathComponent("installer-sandbox")
         try fm.createDirectory(at: instRoot, withIntermediateDirectories: true)

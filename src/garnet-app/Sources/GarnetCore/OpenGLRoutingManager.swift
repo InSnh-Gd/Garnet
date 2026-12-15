@@ -533,6 +533,18 @@ public enum OpenGLRoutingManager {
         return .whitelist
     }
 
+    private static func loadOrInitWritableConfig(at url: URL) throws -> OpenGLRoutingConfig {
+        if let rec = try readConfigRecord(at: url) {
+            return rec.config
+        }
+        return OpenGLRoutingConfig(
+            version: 2,
+            enabled: true,
+            globalLWJGLEnabled: false,
+            mode: .whitelist
+        )
+    }
+
     @discardableResult
     public static func setRoutingMode(
         _ mode: OpenGLRoutingMode,
@@ -541,7 +553,7 @@ public enum OpenGLRoutingManager {
     ) throws -> OpenGLRoutingConfig {
         let targetScope = (scope == nil || scope == .merged) ? defaultWriteScope(env: env) : scope!
         let url = configURL(scope: targetScope, env: env)
-        var cfg = (try readConfigRecord(at: url))?.config ?? loadConfig(env: env)
+        var cfg = try loadOrInitWritableConfig(at: url)
         cfg.version = max(cfg.version, 2)
         cfg.mode = mode
         try saveConfig(cfg, env: env, scope: targetScope)
@@ -600,7 +612,7 @@ public enum OpenGLRoutingManager {
         let targetScope = (scope == nil || scope == .merged) ? defaultWriteScope(env: env) : scope!
         let entry = try resolveDenylistEntry(forTarget: target, timestamp: timestamp)
         let url = configURL(scope: targetScope, env: env)
-        var cfg = (try readConfigRecord(at: url))?.config ?? loadConfig(env: env)
+        var cfg = try loadOrInitWritableConfig(at: url)
         cfg.version = max(cfg.version, 2)
         if !cfg.allowed.contains(where: { $0.id == entry.id }) {
             cfg.allowed.append(entry)
