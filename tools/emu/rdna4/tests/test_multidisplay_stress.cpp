@@ -871,6 +871,304 @@ void test_dp_unplug_replug_preserves_hdmi_dig_and_crb() {
     rdna4_emu_destroy(&dev);
 }
 
+/* ---- Test 10: HDMI 2.1 FRL Transient SCDC NACK Recovery (FltReady/FltUpdate/FrlStart) + TMDS Fallback Retry ---- */
+void test_hdmi_frl_transient_scdc_nack_and_tmds_fallback() {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, nullptr));
+
+    const auto edid_frl = preset_4k160_frl_dsc();
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 2u, RDNA4_PORT_HDMI_FRL, &edid_frl, RDNA4_FRL_4X10));
+
+    struct EmuScdcFrlCtx {
+        rdna4_emu_device_t *dev { nullptr };
+        uint64_t nowUs { 0ULL };
+        uint32_t fltReadyNacks { 0u };
+        uint32_t fltUpdateStep1GoodPollsBeforeNack { 0u };
+        uint32_t fltUpdateStep1Nacks { 0u };
+        uint32_t frlStartNacks { 0u };
+        uint32_t tmdsCfgWriteNacks { 0u };
+        uint8_t  cfg1 { 0u };
+        uint8_t  step { 0u };
+        uint8_t  lastPhyAction { 0xFFu };
+        uint32_t ltpProgCalls { 0u };
+    };
+
+    auto makeFrlHw = [](EmuScdcFrlCtx *ctx) -> rdna4hdmi::HdmiHw {
+        rdna4hdmi::HdmiHw h {};
+        h.cookie = ctx;
+        h.nowUs = [](void *c) -> uint64_t {
+            return static_cast<EmuScdcFrlCtx *>(c)->nowUs;
+        };
+        h.delayUs = [](void *c, uint32_t us) {
+            static_cast<EmuScdcFrlCtx *>(c)->nowUs += us;
+        };
+        h.scdcRead = [](void *c, uint32_t ddcLine, uint8_t off, uint8_t *dst, uint32_t len) -> bool {
+            auto *s = static_cast<EmuScdcFrlCtx *>(c);
+            if (off == rdna4hdmi::kScdcStatusFlags0 && s->fltReadyNacks > 0u) {
+                --s->fltReadyNacks;
+                return false;
+            }
+            if (off == rdna4hdmi::kScdcUpdateFlags0 && s->cfg1 != 0u) {
+                if (s->step == 1u) {
+                    if (s->fltUpdateStep1GoodPollsBeforeNack > 0u) {
+                        --s->fltUpdateStep1GoodPollsBeforeNack;
+                        dst[0] = 0x03u; // Status_Update | CED_Update without FLT_UPDATE
+                        return true;
+                    }
+                    if (s->fltUpdateStep1Nacks > 0u) {
+                        --s->fltUpdateStep1Nacks;
+                        return false;
+                    }
+                } else if (s->step >= 2u && s->frlStartNacks > 0u) {
+                    --s->frlStartNacks;
+                    return false;
+                }
+            }
+            for (uint32_t i = 0u; i < len; ++i) {
+                const uint8_t a = static_cast<uint8_t>(off + i);
+                if (a == rdna4hdmi::kScdcStatusFlags0) {
+                    dst[i] = rdna4hdmi::kScdcStatFltReady;
+                } else if (a == rdna4hdmi::kScdcUpdateFlags0) {
+                    if (s->cfg1 == 0u) dst[i] = 0u;
+                    else dst[i] = (s->step < 2u) ? rdna4hdmi::kScdcUpdFltUpdate : rdna4hdmi::kScdcUpdFrlStart;
+                } else if (a == rdna4hdmi::kScdcStatusFlags1) {
+                    dst[i] = (s->step == 0u) ? 0x65u : 0x00u; // step 0: LTP5/6, step 1: pass
+                } else if (a == rdna4hdmi::kScdcStatusFlags2) {
+                    dst[i] = (s->step == 0u) ? 0x87u : 0x00u; // step 0: LTP7/8, step 1: pass
+                } else {
+                    uint8_t v = 0u;
+                    (void)rdna4_dcn4_scdc_read(&s->dev->dcn, ddcLine, a, &v);
+                    dst[i] = v;
+                }
+            }
+            return true;
+        };
+        h.scdcWrite = [](void *c, uint32_t ddcLine, uint8_t off, const uint8_t *src, uint32_t len) -> bool {
+            auto *s = static_cast<EmuScdcFrlCtx *>(c);
+            if (off == rdna4hdmi::kScdcTmdsConfig && s->tmdsCfgWriteNacks > 0u) {
+                --s->tmdsCfgWriteNacks;
+                return false;
+            }
+            for (uint32_t i = 0u; i < len; ++i) {
+                const uint8_t a = static_cast<uint8_t>(off + i);
+                if (a == rdna4hdmi::kScdcConfig1) {
+                    s->cfg1 = src[i];
+                } else if (a == rdna4hdmi::kScdcUpdateFlags0 &&
+                           (src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u && s->cfg1 != 0u) {
+                    ++s->step;
+                }
+                CHECK(rdna4_dcn4_scdc_write(&s->dev->dcn, ddcLine, a, src[i]));
+            }
+            return true;
+        };
+        h.frlPhyOp = [](void *c, uint32_t action, uint8_t, uint8_t, const uint8_t *) -> bool {
+            auto *s = static_cast<EmuScdcFrlCtx *>(c);
+            s->lastPhyAction = static_cast<uint8_t>(action);
+            if (action == 2u) ++s->ltpProgCalls;
+            return true;
+        };
+        return h;
+    };
+
+    /* (a) Recover cleanly from transient SCDC NACK bursts across ALL 3 FRL poll stages */
+    {
+        EmuScdcFrlCtx ctx {};
+        ctx.dev = &dev;
+        ctx.fltReadyNacks = 4u;                   // 20 ms NACK burst in FltReadyPoll
+        ctx.fltUpdateStep1GoodPollsBeforeNack = 1u;
+        ctx.fltUpdateStep1Nacks = 8u;             // 40 ms NACK burst in FltUpdatePoll after upd0=0x03
+        ctx.frlStartNacks = 6u;                   // 30 ms NACK burst in FrlStartPoll
+        const auto tr = rdna4hdmi::train_hdmi_frl_link(
+            makeFrlHw(&ctx), 2u, rdna4hdmi::FrlRate::R4x10, rdna4hdmi::FrlRate::R4x6);
+        CHECK(tr.status == rdna4hdmi::FrlTrainStatus::Ok);
+        CHECK(tr.trainedRate == rdna4hdmi::FrlRate::R4x10 && tr.iterations == 2u);
+        CHECK(ctx.fltReadyNacks == 0u && ctx.fltUpdateStep1Nacks == 0u && ctx.frlStartNacks == 0u);
+        CHECK(ctx.ltpProgCalls == 1u && ctx.nowUs >= 90000ULL);
+    }
+
+    /* (b) Persistent all-NACK across entire 200 ms FltUpdatePoll fails closed with ScdcIoError,
+     *     then clean fallback to 4K60 TMDS succeeds across a transient SCDC 0x20 write NACK burst */
+    {
+        EmuScdcFrlCtx ctx {};
+        ctx.dev = &dev;
+        ctx.fltUpdateStep1Nacks = 100u; // exceeds 200 ms T_FLT window
+        ctx.tmdsCfgWriteNacks = 6u;     // post-FRL sink MCU NACK burst on TMDS SCDC 0x20
+        const rdna4hdmi::HdmiHw h = makeFrlHw(&ctx);
+        const auto tr = rdna4hdmi::train_hdmi_frl_link(
+            h, 2u, rdna4hdmi::FrlRate::R4x10, rdna4hdmi::FrlRate::R4x6);
+        CHECK(tr.status == rdna4hdmi::FrlTrainStatus::ScdcIoError);
+        CHECK(tr.diag.stage == rdna4hdmi::FrlTrainStage::FltUpdatePoll);
+        CHECK(ctx.cfg1 == 0u && ctx.lastPhyAction == 0u);
+
+        rdna4hdmiauto::HdmiSinkCaps hcaps {};
+        hcaps.valid = true;
+        hcaps.isHdmi = true;
+        hcaps.hasHfVsdb = true;
+        hcaps.scdcPresent = true;
+        hcaps.maxTmdsClockKhz = 600000u;
+        hcaps.maxFrlRateCode = 5u;
+        rdna4hdmiauto::ScdcProbe scdcOk {};
+        scdcOk.attempted = true;
+        scdcOk.readable = true;
+        scdcOk.sinkVersion = 1u;
+
+        const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+        const auto basePlan = rdna4hdmi::plan_hdmi_mode(t4k60, hcaps, scdcOk, 10u, false, true, 0u);
+        CHECK(basePlan.status == rdna4hdmi::HdmiPlanStatus::Ok &&
+              basePlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+        const auto fbPlan = rdna4hdmi::plan_hdmi_frl_fallback_mode(t4k60, hcaps, scdcOk, basePlan, false, false, true);
+        CHECK(fbPlan.status == rdna4hdmi::HdmiPlanStatus::Ok &&
+              fbPlan.transport == rdna4hdmi::HdmiTransport::HdmiTmds &&
+              fbPlan.scdcTmdsConfig == (rdna4hdmi::kScdcTmdsScrambleEn | rdna4hdmi::kScdcTmdsBitClkRatio40));
+
+        /* Bounded SCDC 0x20 TMDS retry across 6 transient sink NACKs */
+        bool tmdsCfgWritten = false;
+        const uint8_t cfg20 = fbPlan.scdcTmdsConfig;
+        for (uint32_t attempt = 0u; attempt < 12u; ++attempt) {
+            if (h.scdcWrite(h.cookie, 2u, rdna4hdmi::kScdcTmdsConfig, &cfg20, 1u)) {
+                tmdsCfgWritten = true;
+                break;
+            }
+            h.delayUs(h.cookie, rdna4hdmi::kFrlPollNackBackoffUs);
+        }
+        CHECK(tmdsCfgWritten && ctx.tmdsCfgWriteNacks == 0u);
+        uint8_t readback20 = 0u;
+        CHECK(rdna4_dcn4_scdc_read(&dev.dcn, 2u, rdna4hdmi::kScdcTmdsConfig, &readback20));
+        CHECK(readback20 == 0x03u &&
+              dev.dcn.ports[2].scdc.tmds_scrambling_en &&
+              dev.dcn.ports[2].scdc.tmds_clk_ratio_40);
+    }
+
+    CHECK(dev.traps.total_recorded == 0u);
+    rdna4_emu_destroy(&dev);
+}
+
+/* ---- Test 11: 3-Display Mixed-Spec Stress (DP 240Hz HDR10 + HDMI 2.1 4K160 FRL/DSC + 3rd SDR) ---- */
+void test_three_display_mixed_spec_crb_storm_and_non_hijack() {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI48_16G_FULL_BAR, nullptr));
+
+    const auto edid_dp240 = preset_2560x1600_240_hdr10();
+    const auto edid_hdmi_frl = preset_4k160_frl_dsc();
+    const auto edid_sdr = preset_1080p_portrait();
+
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 0u, RDNA4_PORT_DP_SST, &edid_dp240, RDNA4_FRL_NONE));
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 1u, RDNA4_PORT_HDMI_FRL, &edid_hdmi_frl, RDNA4_FRL_4X10));
+    CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 2u, RDNA4_PORT_DP_SST, &edid_sdr, RDNA4_FRL_NONE));
+
+    /* Enforce DCN 4.01 single HDMI FRL encoder budget across simultaneous heads */
+    rdna4atom::FrlEncoderBudget frlBudget {};
+    CHECK(rdna4hdmiauto::allow_secondary_hdmi_frl(frlBudget, false, 0u, 1u, true));
+    CHECK(!rdna4hdmiauto::allow_secondary_hdmi_frl(frlBudget, false, 0u, 2u, true));
+
+    /* Train all 3 heterogeneous links */
+    rdna4_dcn4_set_link_trained(&dev.dcn, 0u, true, 0x1Eu, 4u);
+    rdna4_frl_rate_t frlGot = RDNA4_FRL_NONE;
+    CHECK(rdna4_dcn4_hdmi_train_frl(&dev.dcn, 1u, RDNA4_FRL_4X12, &frlGot) && frlGot == RDNA4_FRL_4X10);
+    rdna4_dcn4_set_link_trained(&dev.dcn, 1u, true, 0x1Eu, 4u);
+    rdna4_dcn4_set_link_trained(&dev.dcn, 2u, true, 0x0Au, 2u);
+
+    /* Power on pipes 0, 1, 2 and program exact 21-segment CRB: COMPBUF=2 + DET0=6 + DET1=7 + DET2=6 */
+    for (uint32_t p = 0u; p < 3u; ++p) power_on_pipe(&dev, p);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2CompbufCtrl, 2u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 0u, 6u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 1u, 7u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 2u, 6u));
+
+    /* Program DIG/OPTC/OTG routing for all 3 heads */
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + p * 4u, 0x00091090u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0FeCntl + p * rdna4modeset::kSeg2DigStride, 0x00000120u | p));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0StreamMap + p, p));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4modeset::kSeg2OptcDataSrcSel + p * rdna4modeset::kSeg2OdmStride, 0xFFF00000u | (p << 16)));
+    }
+
+    const uint64_t fb0 = RDNA4_VRAM_MC_BASE + 0x04000000ULL;
+    const uint64_t fb1a = RDNA4_VRAM_MC_BASE + 0x08000000ULL;
+    const uint64_t fb1b = RDNA4_VRAM_MC_BASE + 0x0A000000ULL;
+    const uint64_t fb2a = RDNA4_VRAM_MC_BASE + 0x0C000000ULL;
+    const uint64_t fb2b = RDNA4_VRAM_MC_BASE + 0x0D000000ULL;
+    enable_pipe_scanout(&dev, 0u, 0u, fb0, 2560u, RDNA4_PIXFMT_ARGB2101010, 1690u);
+    enable_pipe_scanout(&dev, 1u, 1u, fb1a, 3840u, RDNA4_PIXFMT_RGBA16F, 2312u);
+    enable_pipe_scanout(&dev, 2u, 2u, fb2a, 1088u, RDNA4_PIXFMT_ARGB8888, 1965u);
+    rdna4_emu_tick_frame(&dev);
+    CHECK(dev.traps.total_recorded == 0u);
+
+    /* 3-port AtomBIOS topology: Port 0 DP, Port 1 HDMI 2.1 FRL, Port 2 DP SDR */
+    rdna4atom::DisplayTopology topo {};
+    topo.valid = true;
+    topo.count = 3u;
+    topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+    topo.connectors[0].dig = 0u; topo.connectors[0].phy = 0u; topo.connectors[0].hpdIndex = 0u; topo.connectors[0].ddcLine = 0u;
+    topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+    topo.connectors[1].dig = 1u; topo.connectors[1].phy = 1u; topo.connectors[1].hpdIndex = 1u; topo.connectors[1].ddcLine = 1u;
+    topo.connectors[2].kind = rdna4atom::ConnectorKind::DisplayPort;
+    topo.connectors[2].dig = 2u; topo.connectors[2].phy = 2u; topo.connectors[2].hpdIndex = 2u; topo.connectors[2].ddcLine = 2u;
+
+    const uint32_t secHpdMask  = (1u << 1u) | (1u << 2u);
+    const uint32_t secDigMask  = (1u << 1u) | (1u << 2u);
+    const uint32_t secLinkMask = (1u << 1u) | (1u << 2u);
+    const uint32_t secOtgMask  = (1u << 1u) | (1u << 2u);
+    const rdna4det::Hw dhw = make_det_hw(&dev);
+
+    /* 10-cycle primary DP hotplug storm while both secondary heads stay live and flipping */
+    for (uint32_t cyc = 0u; cyc < 10u; ++cyc) {
+        /* Unplug primary DP */
+        rdna4_dcn4_hotplug(&dev.dcn, 0u, false, false);
+        CHECK(!rdna4hpd::hpd_sense_connected(rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4hpd::hpd_status_reg(0u))));
+
+        /* Spurious HPD pulses on secondary HDMI FRL (HPD1) and 3rd SDR display (HPD2) */
+        const uint32_t spuriousHpd = (cyc & 1u) ? 2u : 1u;
+        rdna4_dcn4_hotplug(&dev.dcn, spuriousHpd, true, false);
+        CHECK((secHpdMask & (1u << spuriousHpd)) != 0u);
+
+        rdna4hdmiauto::SecondaryRoute priRoutes[rdna4det::kNumPipes] {};
+        const uint32_t nPri = rdna4hdmiauto::build_primary_cold_routes_from_topology(
+            &topo, priRoutes, spuriousHpd, secHpdMask, secDigMask, secLinkMask, secOtgMask);
+        CHECK(nPri == 1u && priRoutes[0].isDp && priRoutes[0].dig == 0u &&
+              priRoutes[0].hpd == 0u && priRoutes[0].otg == 0u);
+
+        /* Both secondary heads keep flipping frames undisturbed during primary disconnect */
+        const uint64_t next1 = (cyc & 1u) ? fb1b : fb1a;
+        const uint64_t next2 = (cyc & 1u) ? fb2b : fb2a;
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x060Au + 1u * 0x00DCu, static_cast<uint32_t>(next1)));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x060Bu + 1u * 0x00DCu, static_cast<uint32_t>(next1 >> 32)));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x060Au + 2u * 0x00DCu, static_cast<uint32_t>(next2)));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x060Bu + 2u * 0x00DCu, static_cast<uint32_t>(next2 >> 32)));
+        rdna4_emu_tick_frame(&dev);
+        CHECK(dev.dcn.pipes[1].earliest_inuse_addr == next1);
+        CHECK(dev.dcn.pipes[2].earliest_inuse_addr == next2);
+
+        /* Replug primary DP: cold CRB planner must preserve BOTH sibling DET1=7 and DET2=6 verbatim */
+        rdna4_dcn4_hotplug(&dev.dcn, 0u, true, false);
+        const rdna4det::CrbPlan coldCrb =
+            rdna4hdmiauto::plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+        CHECK(coldCrb.status == rdna4det::kOk);
+        CHECK(coldCrb.compbufSegs == 2u && coldCrb.detSegs[0] == 6u &&
+              coldCrb.detSegs[1] == 7u && coldCrb.detSegs[2] == 6u);
+        CHECK(rdna4det::program_multi_pipe_det(dhw, coldCrb, 50000u) == rdna4det::kOk);
+
+        rdna4_dcn4_set_link_trained(&dev.dcn, 0u, true, 0x1Eu, 4u);
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + 0u, 0x00091090u));
+        enable_pipe_scanout(&dev, 0u, 0u, fb0, 2560u, RDNA4_PIXFMT_ARGB2101010, 1690u);
+        rdna4_emu_tick_frame(&dev);
+
+        /* Verify DIG routing, DET allocations, OTG DTO, and disjoint scanout across all 3 heads */
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0FeCntl + 1u * rdna4modeset::kSeg2DigStride) & 7u) == 1u);
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4modeset::kSeg2Dig0FeCntl + 2u * rdna4modeset::kSeg2DigStride) & 7u) == 2u);
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 1u) & rdna4det::kDetSizeMask) == 7u);
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4det::kSeg2Det0Ctrl + 2u) & rdna4det::kDetSizeMask) == 6u);
+        CHECK((rdna4_dcn4_read_seg(&dev.dcn, 1u, rdna4modeset::kSeg1Otg0PixRateCntl + 0u) & 0x1090u) == 0x1090u);
+        CHECK(dev.dcn.pipes[0].earliest_inuse_addr == fb0);
+        CHECK(dev.dcn.pipes[1].earliest_inuse_addr == next1);
+        CHECK(dev.dcn.pipes[2].earliest_inuse_addr == next2);
+    }
+    CHECK(dev.dcn.pipes[1].flip_count >= 10u && dev.dcn.pipes[2].flip_count >= 10u);
+    CHECK(dev.traps.total_recorded == 0u);
+
+    rdna4_emu_destroy(&dev);
+}
+
 } // namespace
 
 int main() {
@@ -884,6 +1182,8 @@ int main() {
     RUN_TEST(test_all_dcn4_hardware_invariant_traps);
     RUN_TEST(test_garnet_pure_secplane_vrr_hdmi_odm_integration);
     RUN_TEST(test_dp_unplug_replug_preserves_hdmi_dig_and_crb);
+    RUN_TEST(test_hdmi_frl_transient_scdc_nack_and_tmds_fallback);
+    RUN_TEST(test_three_display_mixed_spec_crb_storm_and_non_hijack);
     std::printf("Multi-Display Stress CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }

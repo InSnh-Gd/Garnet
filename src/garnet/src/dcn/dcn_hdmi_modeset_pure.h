@@ -855,11 +855,15 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 			break;
 		}
 		bool gotUpdate = false;
+		bool anyUpdateReadAttempted = false;
 		bool anyUpdateReadOk = false;
+		bool budgetExpired = false;
 		for (uint32_t elapsedUs = 0u; elapsedUs < updateBudgetUs; ) {
 			if (hw.nowUs && (hw.nowUs(hw.cookie) - trainStartUs) >= kMaxFrlTrainBudgetUs) {
+				budgetExpired = true;
 				break;
 			}
+			anyUpdateReadAttempted = true;
 			uint8_t upd0 = 0u;
 			if (!hw.scdcRead(hw.cookie, ddcLine, kScdcUpdateFlags0, &upd0, 1u)) {
 				recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
@@ -874,6 +878,7 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 				break;
 			}
 			if (hw.nowUs && (hw.nowUs(hw.cookie) - trainStartUs) >= kMaxFrlTrainBudgetUs) {
+				budgetExpired = true;
 				break;
 			}
 			hw.delayUs(hw.cookie, 1000u);
@@ -881,7 +886,9 @@ inline FrlTrainResult train_hdmi_frl_link(const HdmiHw &hw,
 		}
 		if (!gotUpdate) {
 			recordDiag(FrlTrainStage::FltUpdatePoll, kScdcUpdateFlags0);
-			if (!anyUpdateReadOk) updatePollAllNack = true;
+			if (!budgetExpired && anyUpdateReadAttempted && !anyUpdateReadOk) {
+				updatePollAllNack = true;
+			}
 			break;
 		}
 		res.iterations = step + 1u;
