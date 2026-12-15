@@ -89,6 +89,7 @@ typedef struct {
     VkImageUsageFlags  vk_usage;
     VkImageCreateFlags image_flags;
     bool               view_swz;
+    bool               pageon_done;
     VkImageLayout      layout;
     uint32_t           synced_seed;
     uint64_t           sync_fence_token;
@@ -503,6 +504,7 @@ static inline bool gm_ioaccel_vram_cache_insert(gm_ioaccel_vram_cache_t *c,
             }
             if (slot >= 0 && (c->cached_bytes + val_in->bo_size) <= eff_cap) {
                 gm_ioaccel_vram_val_t v = *val_in;
+                v.pageon_done = false;
                 v.generation = ++c->next_gen;
                 c->entries[slot] = (gm_ioaccel_vram_entry_t){
                     .key = *key,

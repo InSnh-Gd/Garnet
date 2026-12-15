@@ -608,6 +608,9 @@ static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
 #ifndef RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK
 #define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK  0x3u
 #endif
+#ifndef RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT
+#define RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT   (1u << 22)
+#endif
 
 /* Default-ON 2D tiled ioaccel_vram scanout unless GARNET_TILED_SCANOUT=0 is set. */
 static inline bool gm_ioaccel_tiled_scanout_env_enabled(const char *env_val) {
@@ -677,6 +680,10 @@ static inline bool gm_ioaccel_import_status_dcc(uint32_t raw_status) {
 
 static inline uint32_t gm_ioaccel_import_status_dcc_max_blk(uint32_t raw_status) {
     return (raw_status >> RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT) & RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK;
+}
+
+static inline bool gm_ioaccel_import_status_pageon_done(uint32_t raw_status) {
+    return (raw_status & RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT) != 0u;
 }
 
 /* Validate kernel-returned RDNA4N_SEL_IOACCEL_RES_IMPORT status/geometry and select the

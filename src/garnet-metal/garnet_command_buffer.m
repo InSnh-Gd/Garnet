@@ -3780,14 +3780,24 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 if (b->_hpHeap && __atomic_fetch_sub(&b->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
                     __atomic_load_n(&b->_hpAl, __ATOMIC_ACQUIRE)) {
                     uint64_t aid = __atomic_exchange_n(&b->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-                    if (aid) [(RDNA4Heap *)b->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:YES];
+                    if (aid) {
+                        const BOOL immediate = ([(RDNA4Heap *)b->_hpHeap type] == MTLHeapTypePlacement) ||
+                            (gm_memory_pool_retire_serial(&RDNA4P.core) <=
+                             atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+                        [(RDNA4Heap *)b->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:immediate];
+                    }
                 }
             } else if ([obj isKindOfClass:RDNA4Texture.class]) {
                 RDNA4Texture *t = (RDNA4Texture *)obj;
                 if (t->_hpHeap && __atomic_fetch_sub(&t->_hpEncodeRefs, 1u, __ATOMIC_SEQ_CST) == 1u &&
                     __atomic_load_n(&t->_hpAl, __ATOMIC_ACQUIRE)) {
                     uint64_t aid = __atomic_exchange_n(&t->_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
-                    if (aid) [(RDNA4Heap *)t->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:YES];
+                    if (aid) {
+                        const BOOL immediate = ([(RDNA4Heap *)t->_hpHeap type] == MTLHeapTypePlacement) ||
+                            (gm_memory_pool_retire_serial(&RDNA4P.core) <=
+                             atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+                        [(RDNA4Heap *)t->_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:immediate];
+                    }
                 }
             }
         }

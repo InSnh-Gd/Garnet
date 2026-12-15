@@ -1437,6 +1437,62 @@ void test_tiled_64k_2d_layout_and_negotiation() {
            sw == kSwizzle64k2d && !dcc);
 }
 
+static void test_dcc_zero_path_seed_publish_and_pageon_status() {
+    using namespace garnet_ioaccel;
+
+    // 1. Coherent VRAM zeroing path selection: DCC BOs MUST use PTE.DCC=1 GFX clear PT.
+    assert(choose_ioaccel_bo_zero_path(false, false) == IoAccelBoZeroPath::kSkip);
+    assert(choose_ioaccel_bo_zero_path(false, true) == IoAccelBoZeroPath::kSkip);
+    assert(choose_ioaccel_bo_zero_path(true, false) == IoAccelBoZeroPath::kSdma);
+    assert(choose_ioaccel_bo_zero_path(true, true) == IoAccelBoZeroPath::kGfxPtDcc);
+
+    // 2. Monotonic synced-seed advancement across overlapping PUBLISH_WRITE calls.
+    assert(advance_synced_seed(0u, 0u) == 0u);
+    assert(advance_synced_seed(0u, 7u) == 7u);
+    assert(advance_synced_seed(7u, 0u) == 7u);
+    assert(advance_synced_seed(7u, 7u) == 7u);
+    assert(advance_synced_seed(7u, 8u) == 8u);
+    assert(advance_synced_seed(8u, 7u) == 8u);
+    assert(advance_synced_seed(0xFFFFFFFFu, 1u) == 1u);
+    assert(advance_synced_seed(1u, 0xFFFFFFFFu) == 1u);
+
+    // 3. Pageon decision: suppresses spurious pageon during PUBLISH_WRITE dirtyLevel() or stale seed.
+    assert(!should_pageon_for_seed(false, false, false, 0u, 1u, 0u));
+    assert(should_pageon_for_seed(true, false, false, 0u, 0u, 0u));
+    assert(should_pageon_for_seed(true, false, true, 1u, 5u, 5u));
+    // Active PUBLISH_WRITE dirtyLevel() suppresses spurious pageon on already-valid VRAM.
+    assert(!should_pageon_for_seed(true, true, true, 1u, 9u, 8u));
+    // Matching or lagging seeds never trigger SDMA pageon.
+    assert(!should_pageon_for_seed(true, true, true, 0u, 8u, 8u));
+    assert(!should_pageon_for_seed(true, true, true, 0u, 7u, 8u));
+    assert(!should_pageon_for_seed(true, true, false, 0u, 7u, 8u));
+    // Strictly newer CPU seed triggers pageon (including 32-bit wraparound).
+    assert(should_pageon_for_seed(true, true, true, 0u, 9u, 8u));
+    assert(should_pageon_for_seed(true, true, false, 0u, 9u, 8u));
+    assert(should_pageon_for_seed(true, true, true, 0u, 1u, 0xFFFFFFFFu));
+    // Seed 0 on valid VRAM only pages on when GPU is not dirty; non-zero curSeed with 0 lastSeed pages on.
+    assert(!should_pageon_for_seed(true, true, true, 0u, 0u, 5u));
+    assert(should_pageon_for_seed(true, true, false, 0u, 0u, 5u));
+    assert(should_pageon_for_seed(true, true, true, 0u, 1u, 0u));
+
+    // 4. Import status bit 22 (PAGEON_DONE) encoding across linear, tiled, DCC, and error codes.
+    const uint32_t stLinNo = encode_import_status(0u, kSwizzleLinear, false, kDccMaxBlock256B, false);
+    const uint32_t stLinPg = encode_import_status(0u, kSwizzleLinear, false, kDccMaxBlock256B, true);
+    assert(stLinNo == 0u);
+    assert((stLinPg & 0xFFFFu) == 0u && (stLinPg & kImportStatusPageonDoneBit) != 0u);
+
+    const uint32_t stDccPg = encode_import_status(0u, kSwizzle64k2d, true, kDccMaxBlock128B, true);
+    assert((stDccPg & 0xFFFFu) == 0u);
+    assert(((stDccPg >> 16) & 0x7u) == kSwizzle64k2d);
+    assert((stDccPg & (1u << 19)) != 0u);
+    assert(((stDccPg >> 20) & 0x3u) == kDccMaxBlock128B);
+    assert((stDccPg & kImportStatusPageonDoneBit) != 0u);
+
+    // Non-zero error code NEVER sets PAGEON_DONE bit.
+    const uint32_t stErr = encode_import_status(5u, kSwizzle64k2d, true, kDccMaxBlock256B, true);
+    assert((stErr & 0xFFFFu) == 5u && (stErr & kImportStatusPageonDoneBit) == 0u);
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1474,6 +1530,7 @@ int main() {
     test_zero_quarantine_producer_wait_and_multiplane();
     test_primary_surface_set();
     test_tiled_64k_2d_layout_and_negotiation();
+    test_dcc_zero_path_seed_publish_and_pageon_status();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

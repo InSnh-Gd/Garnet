@@ -115,6 +115,7 @@ struct GarnetSharedVramBo {
     uint32_t          display_index          { PrimarySurfaceSet::kUnknownDisp };
     uint32_t          last_synced_seed       { 0u };
     uint64_t          write_gen              { 0ull };
+    volatile uint32_t publish_dirty_inflight { 0u };
     uint64_t          producer_signaled_gen  { 0ull };
     uint64_t          producer_fence_token   { 0ull };
     uint64_t          producer_fence_value   { 0ull };
@@ -2169,6 +2170,23 @@ IOReturn wait_producer_bounded(const PagingSnap &sn, uint64_t timeoutNs = kProdu
         producer_wait_result(false, hasTimeline, tlRc, needGfx, gfxRc, needKcq, kcqRc));
 }
 
+void wait_publish_dirty_quiesce_unlocked(GarnetSharedVramBo *bo) {
+    if (!bo) return;
+    // Bounded wait for an in-flight PUBLISH_WRITE dirtyLevel() seed bump to finish.
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (__atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE) == 0u || n1c_hung()) {
+            return;
+        }
+        IODelay(50u);
+    }
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (__atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE) == 0u || n1c_hung()) {
+            return;
+        }
+        IOSleep(1);
+    }
+}
+
 bool tiled_scanout_enabled() {
     uint32_t arg = 1u;
     const bool present = PE_parse_boot_argn("garnet-tiled-scanout", &arg, sizeof(arg));
@@ -2728,19 +2746,26 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     // Zero newly allocated VRAM (and recycled blocks whose size/swizzle/BPE/DCC changed)
     // outside gVramPoolLock to prevent stale-VRAM disclosure or tiled padding leaks.
-    if (needsZero) {
-        const IOReturn zrc = bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
+    // GFX12 Inline DCC BOs MUST zero through a PTE.DCC=1 GFX clear PT so hardware DCC
+    // metadata is initialized coherently (never fall back to PTE.DCC=0 SDMA zeroing).
+    const IoAccelBoZeroPath zeroPath = choose_ioaccel_bo_zero_path(needsZero, effDcc);
+    if (zeroPath != IoAccelBoZeroPath::kSkip) {
+        const IOReturn zrc = (zeroPath == IoAccelBoZeroPath::kGfxPtDcc)
+            ? bo_zero_gfx_pt_unlocked(vramAlloc.gpu_va, vramAlloc.size, /*dcc=*/true)
+            : bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
         if (zrc != kIOReturnSuccess) {
-            const bool sdmaUnconf = gCtx->sdma.instance[0].unresolved_fence ||
-                                    gCtx->sdma.instance[0].dma_unconfirmed;
+            const bool sdmaUnconf = (zeroPath == IoAccelBoZeroPath::kSdma) &&
+                                    (gCtx->sdma.instance[0].unresolved_fence ||
+                                     gCtx->sdma.instance[0].dma_unconfirmed);
             if (should_quarantine_zero_failure(static_cast<int32_t>(zrc), sdmaUnconf)) {
                 ScopedLock vp(gVramPoolLock);
                 (void)gZeroQuarantine.push(
                     vramAlloc.gpu_va,
                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vramAlloc.cpu_ptr)),
                     vramAlloc.size, vramAlloc.alignment, allocatedVis);
-                IORES_LOG("quarantined VRAM [%#llx..%#llx) after SDMA zero failure (%#x)",
+                IORES_LOG("quarantined VRAM [%#llx..%#llx) after %s zero failure (%#x)",
                           vramAlloc.gpu_va, vramAlloc.gpu_va + vramAlloc.size,
+                          (zeroPath == IoAccelBoZeroPath::kGfxPtDcc) ? "DCC GFX" : "SDMA",
                           static_cast<unsigned>(zrc));
             } else {
                 ScopedLock vp(gVramPoolLock);
@@ -3500,20 +3525,30 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         sn.dcc          = e->bo->dcc;
         sn.dcc_max_block = e->bo->dcc_max_block;
         sn.vis          = e->bo->vis;
-        sn.vram_valid = e->bo->vram_valid;
-        sn.last_seed  = e->bo->last_synced_seed;
+        sn.gpu_dirty    = e->bo->gpu_dirty;
+        sn.vram_valid   = e->bo->vram_valid;
+        sn.last_seed    = e->bo->last_synced_seed;
+        sn.write_gen    = e->bo->write_gen;
+        sn.prod_sess    = e->bo->producer_session_token;
+        sn.prod_synch   = e->bo->producer_syncobj_h;
+        sn.prod_val     = e->bo->producer_fence_value;
+        sn.prod_gfx     = e->bo->producer_gfx_seq;
+        sn.prod_kcq     = e->bo->producer_kcq_seq;
     }
 
     IOReturn kr = kIOReturnSuccess;
     if (!sn.vram_valid) {
-        bool didTransfer = false;
-        kr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+        kr = wait_producer_bounded(sn);
         if (kr == kIOReturnSuccess) {
-            if (!didTransfer) {
-                kr = kIOReturnNotReady;
-            } else {
-                ScopedLock lk(gResRegLock);
-                sn.bo->vram_valid = true;
+            bool didTransfer = false;
+            kr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+            if (kr == kIOReturnSuccess) {
+                if (!didTransfer) {
+                    kr = kIOReturnNotReady;
+                } else {
+                    ScopedLock lk(gResRegLock);
+                    sn.bo->vram_valid = true;
+                }
             }
         }
     }
@@ -4242,6 +4277,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
 
     PagingSnap sn {};
     bool needPageon = false;
+    bool needPublishWait = false;
     IOReturn errKr = kIOReturnSuccess;
     uint32_t errStatus = RDNA4N_IOACCEL_RES_OK;
     {
@@ -4342,11 +4378,21 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             sn.dcc           = bo->dcc;
             sn.dcc_max_block = bo->dcc_max_block;
             sn.vis           = bo->vis;
-            sn.vram_valid   = bo->vram_valid;
-            sn.last_seed    = bo->last_synced_seed;
+            sn.gpu_dirty     = bo->gpu_dirty;
+            sn.vram_valid    = bo->vram_valid;
+            sn.last_seed     = bo->last_synced_seed;
+            sn.write_gen     = bo->write_gen;
+            sn.prod_sess     = bo->producer_session_token;
+            sn.prod_synch    = bo->producer_syncobj_h;
+            sn.prod_val      = bo->producer_fence_value;
+            sn.prod_gfx      = bo->producer_gfx_seq;
+            sn.prod_kcq      = bo->producer_kcq_seq;
 
             const bool expectCpu = (in->flags & RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS) != 0u;
-            needPageon = expectCpu && (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
+            const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+            needPublishWait = expectCpu && bo->vram_valid && (pubInflight > 0u);
+            needPageon = should_pageon_for_seed(expectCpu, bo->vram_valid, bo->gpu_dirty,
+                                                pubInflight, in->cur_seed, bo->last_synced_seed);
             }
         }
     }
@@ -4359,18 +4405,47 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         return errKr;
     }
 
-    // Run on-demand SDMA pageon strictly OUTSIDE gResRegLock and Session::lock.
+    if (needPublishWait && sn.bo) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        const bool expectCpu = (in->flags & RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS) != 0u;
+        ScopedLock lk(gResRegLock);
+        sn.gpu_dirty  = sn.bo->gpu_dirty;
+        sn.vram_valid = sn.bo->vram_valid;
+        sn.last_seed  = sn.bo->last_synced_seed;
+        sn.write_gen  = sn.bo->write_gen;
+        sn.prod_sess  = sn.bo->producer_session_token;
+        sn.prod_synch = sn.bo->producer_syncobj_h;
+        sn.prod_val   = sn.bo->producer_fence_value;
+        sn.prod_gfx   = sn.bo->producer_gfx_seq;
+        sn.prod_kcq   = sn.bo->producer_kcq_seq;
+        const uint32_t pubInflight = __atomic_load_n(&sn.bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPageon = should_pageon_for_seed(expectCpu, sn.bo->vram_valid, sn.bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, sn.bo->last_synced_seed);
+    }
+
+    // Run on-demand SDMA pageon strictly OUTSIDE gResRegLock and Session::lock,
+    // waiting for any in-flight GPU producer fence before touching VRAM.
+    bool didPageon = false;
     if (needPageon) {
-        bool didTransfer = false;
-        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+        const IOReturn wkr = wait_producer_bounded(sn);
+        if (wkr != kIOReturnSuccess) {
+            sn.release_md();
+            release_bo_internal(sn.bo, n1c_hung());
+            out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return wkr;
+        }
+        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
         sn.release_md();
-        if (pkr != kIOReturnSuccess || !didTransfer) {
+        if (pkr != kIOReturnSuccess || !didPageon) {
             release_bo_internal(sn.bo, n1c_hung());
             out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
             return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
-        sn.bo->last_synced_seed = in->cur_seed;
+        if (sn.bo->write_gen == sn.write_gen) {
+            sn.bo->last_synced_seed = advance_synced_seed(sn.bo->last_synced_seed, in->cur_seed);
+            sn.bo->gpu_dirty = false;
+        }
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();
@@ -4420,7 +4495,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->status             = encode_import_status(
-            RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode, sn.bo->dcc, sn.bo->dcc_max_block);
+            RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode, sn.bo->dcc, sn.bo->dcc_max_block, didPageon);
     }
     release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;
@@ -4521,7 +4596,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             }
             bo->gpu_dirty              = true;
             bo->vram_valid             = true;
-            bo->last_synced_seed       = in->cur_seed;
+            bo->last_synced_seed       = advance_synced_seed(bo->last_synced_seed, in->cur_seed);
             bo->write_gen             += 1ull;
             myWriteGen                 = bo->write_gen;
             bo->producer_fence_token   = resolvedToken;
@@ -4546,6 +4621,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 dirtyResObj->retain();
                 retain_bo(bo);
                 dirtyBo = bo;
+                __atomic_add_fetch(&bo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
                 if (e->surf_ptr) {
                     surfObj = static_cast<OSObject *>(e->surf_ptr);
                     surfObj->retain();
@@ -4555,22 +4631,28 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
 
         // Notify IOSurfaceDeviceCache::setCurrent() + mark A's dirty-level bits via
         // IOAccelResource2::dirtyLevel(0, 0) strictly OUTSIDE all Garnet locks (preserving
-        // IOSurface::fLock -> Garnet lock hierarchy). Because setCurrent() bumps IOSurface's
-        // unlock seed, refresh bo->last_synced_seed immediately so cross-process GPU consumers
-        // do not mistake the GPU's own seed bump for a CPU write.
+        // IOSurface::fLock -> Garnet lock hierarchy). Because publish_dirty_inflight > 0
+        // across this window, concurrent IMPORT/SYNC_SEED serialize and never fire a spurious
+        // SDMA pageon from stale CPU SysMem before postSeed is recorded.
         if (dirtyResObj && dirtyBo) {
             const auto resDirty = reinterpret_cast<ResDirtyLevelFn>(
                 static_cast<uintptr_t>(gMeta.resDirtyLevelFn));
             resDirty(dirtyResObj, 0u, 0u);
+            uint32_t postSeed = 0u;
             if (surfObj && gMeta.surfGetSeedFn != 0ull) {
                 const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
                     static_cast<uintptr_t>(gMeta.surfGetSeedFn));
-                const uint32_t postSeed = getSeed(surfObj);
+                postSeed = getSeed(surfObj);
+            }
+            {
                 ScopedLock lk(gResRegLock);
-                if (dirtyBo->write_gen == myWriteGen) {
-                    dirtyBo->last_synced_seed = postSeed;
-                    out->synced_seed = postSeed;
+                if (postSeed != 0u) {
+                    dirtyBo->last_synced_seed = advance_synced_seed(dirtyBo->last_synced_seed, postSeed);
+                    if (dirtyBo->write_gen == myWriteGen) {
+                        out->synced_seed = dirtyBo->last_synced_seed;
+                    }
                 }
+                __atomic_sub_fetch(&dirtyBo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
             }
             if (surfObj) surfObj->release();
             dirtyResObj->release();
@@ -4583,6 +4665,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     const uint64_t callerUid = current_proc_uid();
     PagingSnap sn {};
     bool needPageon = false;
+    bool needPublishWait = false;
     bool permDenied = false;
     {
         ScopedLock lk(gResRegLock);
@@ -4606,28 +4689,62 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             bo->was_shared = true;
         }
         retain_bo(bo);
-        sn.bo         = bo;
+        sn.bo            = bo;
         sn.retain_md_locked(e->md_ptr);
-        sn.gpu_mc       = bo->gpu_mc;
-        sn.size         = bo->size;
-        sn.vram_pitch   = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
-        sn.surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
-        sn.width        = bo->width ? bo->width : e->width;
-        sn.height       = bo->height ? bo->height : e->height;
-        sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.gpu_mc        = bo->gpu_mc;
+        sn.size          = bo->size;
+        sn.vram_pitch    = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr      = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.width         = bo->width ? bo->width : e->width;
+        sn.height        = bo->height ? bo->height : e->height;
+        sn.plane_count   = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.swizzle_mode  = bo->swizzle_mode;
         sn.bpe           = bo->bpe ? bo->bpe : 4u;
         sn.dcc           = bo->dcc;
         sn.dcc_max_block = bo->dcc_max_block;
         sn.vis           = bo->vis;
-        sn.vram_valid = bo->vram_valid;
-        sn.last_seed  = bo->last_synced_seed;
+        sn.gpu_dirty     = bo->gpu_dirty;
+        sn.vram_valid    = bo->vram_valid;
+        sn.last_seed     = bo->last_synced_seed;
+        sn.write_gen     = bo->write_gen;
+        sn.prod_sess     = bo->producer_session_token;
+        sn.prod_synch    = bo->producer_syncobj_h;
+        sn.prod_val      = bo->producer_fence_value;
+        sn.prod_gfx      = bo->producer_gfx_seq;
+        sn.prod_kcq      = bo->producer_kcq_seq;
 
-        needPageon = !skipPageon && (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
+        const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPublishWait = !skipPageon && bo->vram_valid && (pubInflight > 0u);
+        needPageon = should_pageon_for_seed(!skipPageon, bo->vram_valid, bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, bo->last_synced_seed);
+    }
+
+    if (needPublishWait && sn.bo) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        ScopedLock lk(gResRegLock);
+        sn.gpu_dirty  = sn.bo->gpu_dirty;
+        sn.vram_valid = sn.bo->vram_valid;
+        sn.last_seed  = sn.bo->last_synced_seed;
+        sn.write_gen  = sn.bo->write_gen;
+        sn.prod_sess  = sn.bo->producer_session_token;
+        sn.prod_synch = sn.bo->producer_syncobj_h;
+        sn.prod_val   = sn.bo->producer_fence_value;
+        sn.prod_gfx   = sn.bo->producer_gfx_seq;
+        sn.prod_kcq   = sn.bo->producer_kcq_seq;
+        const uint32_t pubInflight = __atomic_load_n(&sn.bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPageon = should_pageon_for_seed(!skipPageon, sn.bo->vram_valid, sn.bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, sn.bo->last_synced_seed);
     }
 
     bool didPageon = false;
     if (needPageon) {
+        const IOReturn wkr = wait_producer_bounded(sn);
+        if (wkr != kIOReturnSuccess) {
+            sn.release_md();
+            release_bo_internal(sn.bo, n1c_hung());
+            out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return wkr;
+        }
         const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
         sn.release_md();
         if (pkr != kIOReturnSuccess || !didPageon) {
@@ -4636,7 +4753,10 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
-        sn.bo->last_synced_seed = in->cur_seed;
+        if (sn.bo->write_gen == sn.write_gen) {
+            sn.bo->last_synced_seed = advance_synced_seed(sn.bo->last_synced_seed, in->cur_seed);
+            sn.bo->gpu_dirty = false;
+        }
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();

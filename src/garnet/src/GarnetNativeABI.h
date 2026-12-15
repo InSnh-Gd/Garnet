@@ -892,13 +892,15 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
  *   bits [18:16] = swizzle mode (0 = SW_LINEAR, 3 = SW_64KB_2D)
  *   bit  [19]    = GFX12 Inline DCC enabled (only valid when swizzle == 3)
  *   bits [21:20] = DCC max compressed block size (1 = 128B, 2 = 256B; 0 when DCC=0)
- * Backward-compatible: linear OK remains 0; non-DCC tiled OK has bit 19 == 0. */
+ *   bit  [22]    = SDMA pageon performed during import (consumer must invalidate GFX GL2)
+ * Backward-compatible: linear OK without pageon remains 0; non-DCC tiled OK has bit 19 == 0. */
 #define RDNA4N_IOACCEL_STATUS_CODE_MASK             0x0000FFFFu
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_SHIFT         16u
 #define RDNA4N_IOACCEL_STATUS_SWIZZLE_MASK          0x7u
 #define RDNA4N_IOACCEL_STATUS_DCC_BIT               (1u << 19)
 #define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_SHIFT     20u
 #define RDNA4N_IOACCEL_STATUS_DCC_MAX_BLK_MASK      0x3u
+#define RDNA4N_IOACCEL_STATUS_PAGEON_DONE_BIT       (1u << 22)
 #define RDNA4N_IOACCEL_SW_LINEAR                    0u
 #define RDNA4N_IOACCEL_SW_64KB_2D                   3u
 #define RDNA4N_IOACCEL_DCC_BLK_64B                  0u

@@ -275,12 +275,18 @@ constexpr Tiled64k2dLayout compute_tiled_64k_2d_layout(uint32_t width, uint32_t 
     };
 }
 
+constexpr uint32_t kImportStatusPageonDoneBit = (1u << 22);
+
 constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode,
                                         bool dcc = false,
-                                        uint8_t dccMaxBlk = kDccMaxBlock256B) {
+                                        uint8_t dccMaxBlk = kDccMaxBlock256B,
+                                        bool pageonDone = false) {
     uint32_t st = (code & 0x0000FFFFu) | ((static_cast<uint32_t>(swizzleMode) & 0x7u) << 16);
     if (dcc && swizzleMode == kSwizzle64k2d) {
         st |= (1u << 19) | ((static_cast<uint32_t>(dccMaxBlk) & 0x3u) << 20);
+    }
+    if (pageonDone && (code & 0x0000FFFFu) == 0u) {
+        st |= kImportStatusPageonDoneBit;
     }
     return st;
 }
@@ -560,9 +566,51 @@ constexpr int32_t producer_wait_result(bool gpuHung, bool hasTimeline, int32_t t
     return kIoSuccess;
 }
 
-// Quarantine VRAM allocation if SDMA zeroing timed out or left an unresolved fence.
+// Quarantine VRAM allocation if zeroing timed out or left an unresolved SDMA fence.
 constexpr bool should_quarantine_zero_failure(int32_t zrc, bool sdmaUnconfirmed) {
     return zrc == kIoTimeout || sdmaUnconfirmed;
+}
+
+// Select the coherent VRAM zeroing path for an ioaccel_vram BO:
+// GFX12 Inline DCC BOs MUST zero through a PTE.DCC=1 GFX clear PT so hardware DCC
+// compression metadata is initialized; linear and non-DCC tiled BOs use SDMA zeroing.
+enum class IoAccelBoZeroPath : uint8_t {
+    kSkip     = 0u,
+    kSdma     = 1u,
+    kGfxPtDcc = 2u,
+};
+
+constexpr IoAccelBoZeroPath choose_ioaccel_bo_zero_path(bool needsZero, bool effDcc) {
+    if (!needsZero) return IoAccelBoZeroPath::kSkip;
+    return effDcc ? IoAccelBoZeroPath::kGfxPtDcc : IoAccelBoZeroPath::kSdma;
+}
+
+// Monotonically advance a per-BO IOSurface unlock seed without regressing backwards
+// across overlapping PUBLISH_WRITE calls or clobbering a known non-zero seed with 0.
+constexpr uint32_t advance_synced_seed(uint32_t prevSeed, uint32_t nextSeed) {
+    if (nextSeed == 0u) return prevSeed;
+    if (prevSeed == 0u) return nextSeed;
+    return (static_cast<int32_t>(nextSeed - prevSeed) > 0) ? nextSeed : prevSeed;
+}
+
+// Decide whether IMPORT or SYNC_SEED must run SDMA pageon from CPU SysMem to VRAM.
+// Suppresses spurious pageon while PUBLISH_WRITE is mid-dirtyLevel() or when the
+// caller's observed IOSurface seed lags behind the already-synced VRAM seed.
+constexpr bool should_pageon_for_seed(bool allowPageon,
+                                      bool vramValid,
+                                      bool gpuDirty,
+                                      uint32_t publishDirtyInflight,
+                                      uint32_t curSeed,
+                                      uint32_t lastSyncedSeed) {
+    if (!allowPageon) return false;
+    if (!vramValid) return true;
+    if (publishDirtyInflight > 0u) return false;
+    if (curSeed == lastSyncedSeed) return false;
+    if (curSeed == 0u) return !gpuDirty;
+    if (lastSyncedSeed != 0u) {
+        return static_cast<int32_t>(curSeed - lastSyncedSeed) > 0;
+    }
+    return true;
 }
 
 // ---- Bounded same-task retired VRAM recycle pool (eliminates per-frame zeroing) ----
