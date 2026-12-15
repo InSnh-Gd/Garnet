@@ -603,35 +603,47 @@ constexpr bool same_proc_uid(uint64_t ownerUid, uint64_t callerUid) {
 }
 
 struct PurePooledVram {
-    bool     inUse        { false };
     uint64_t gpuVa        { 0ull };
     uint64_t cpuPtr       { 0ull };
     uint64_t size         { 0ull };
     uint64_t alignment    { 0ull };
     uint64_t ownerUid     { 0ull };
-    int32_t  ownerPid     { 0 };
-    bool     vis          { false };
-    bool     wasShared    { false };
-    uint8_t  swizzleMode  { kSwizzleLinear };
-    uint8_t  bpe          { 4u };
-    bool     dcc          { false };
     uint64_t retireGfxSeq { 0ull };
     uint64_t retireKcqSeq { 0ull };
     uint64_t ageSeq       { 0ull };
+    int32_t  ownerPid     { 0 };
+    uint32_t width        { 0u };
+    uint32_t height       { 0u };
+    uint32_t vramPitch    { 0u };
+    uint8_t  swizzleMode  { kSwizzleLinear };
+    uint8_t  bpe          { 4u };
+    bool     inUse        { false };
+    bool     vis          { false };
+    bool     wasShared    { false };
+    bool     dcc          { false };
 };
 
-// Same-task recycled VRAM skips SDMA zeroing only when the block keeps the exact same
-// size and layout metadata; swizzle, BPE, DCC, or size changes must zero so stale tiled
-// padding bytes never leak into the new surface.
+// Same-task recycled VRAM skips SDMA zeroing only for exact-geometry linear blocks;
+// any size, swizzle, BPE, DCC, or geometry (width/height/pitch) mismatch — and all
+// recycled SW_64KB_2D tiled allocations — must zero so stale tiled pixels/padding never leak.
 constexpr bool pooled_vram_needs_zero(const PurePooledVram &hit,
                                       uint64_t allocBytes,
                                       uint8_t swizzleMode,
                                       uint8_t bpe,
-                                      bool dcc) {
-    return hit.size != allocBytes ||
-           hit.swizzleMode != swizzleMode ||
+                                      bool dcc,
+                                      uint32_t width = 0u,
+                                      uint32_t height = 0u,
+                                      uint32_t vramPitch = 0u) {
+    return swizzleMode != kSwizzleLinear ||
+           hit.swizzleMode != kSwizzleLinear ||
+           hit.size != allocBytes ||
            hit.bpe != bpe ||
-           hit.dcc != dcc;
+           hit.dcc != dcc ||
+           hit.width == 0u || hit.height == 0u || hit.vramPitch == 0u ||
+           width == 0u || height == 0u || vramPitch == 0u ||
+           hit.width != width ||
+           hit.height != height ||
+           hit.vramPitch != vramPitch;
 }
 
 struct PureVramRecyclePool {

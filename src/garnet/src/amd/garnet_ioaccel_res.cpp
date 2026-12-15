@@ -1342,12 +1342,14 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
             entry.swizzleMode  = bo->swizzle_mode;
             entry.bpe          = bo->bpe;
             entry.dcc          = bo->dcc;
+            entry.width        = bo->width;
+            entry.height       = bo->height;
+            entry.vramPitch    = bo->vram_pitch;
             entry.retireGfxSeq = gfxE;
             entry.retireKcqSeq = kcqE;
 
             PurePooledVram evicted[kVramRecyclePoolCap] {};
             uint32_t nEvicted = 0u;
-            PurePooledVram deferList[kVramRecyclePoolCap] {};
             uint32_t nDefer = 0u;
             bool pooled = false;
             bool freedAny = false;
@@ -1369,12 +1371,13 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
                         free_retired_pooled_locked(evicted[i]);
                         freedAny = true;
                     } else {
-                        deferList[nDefer++] = evicted[i];
+                        if (nDefer != i) evicted[nDefer] = evicted[i];
+                        ++nDefer;
                     }
                 }
                 if (freedAny) telemetry_v2_sync_vram(gCtx);
             }
-            defer_pooled_list_unlocked(deferList, nDefer);
+            defer_pooled_list_unlocked(evicted, nDefer);
             if (pooled) {
                 IOFree(bo, sizeof(GarnetSharedVramBo));
                 return;
@@ -2370,7 +2373,10 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                  uint8_t swizzleMode = kSwizzleLinear,
                                  uint8_t bpe = 4u,
                                  bool dcc = false,
-                                 uint8_t dccMaxBlock = kDccMaxBlock256B) {
+                                 uint8_t dccMaxBlock = kDccMaxBlock256B,
+                                 uint32_t width = 0u,
+                                 uint32_t height = 0u,
+                                 uint32_t vramPitch = 0u) {
     if (outCallerBo) *outCallerBo = nullptr;
     if (!vmSelf || !gCtx || !gCtx->dev || !gCtx->gmc.inited || !gResRegLock) {
         return kIOReturnNotReady;
@@ -2495,7 +2501,8 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 }
                 vramAlloc = to_vram_alloc(hit);
                 allocatedVis = wantVis;
-                needsZero = pooled_vram_needs_zero(hit, allocBytes, swizzleMode, bpe, effDcc);
+                needsZero = pooled_vram_needs_zero(hit, allocBytes, swizzleMode, bpe, effDcc,
+                                                   width, height, vramPitch);
                 return true;
             };
 
@@ -2617,6 +2624,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     bo->bpe           = bpe;
     bo->dcc           = effDcc;
     bo->dcc_max_block = bo->dcc ? dccMaxBlock : kDccMaxBlock256B;
+    bo->width         = width;
+    bo->height        = height;
+    bo->vram_pitch    = vramPitch;
     bo->vis           = allocatedVis;
 
     GarnetSharedVramBo *winner = nullptr;
@@ -3873,6 +3883,9 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     uint8_t  lazyBpe        = 4u;
     bool     lazyDcc        = false;
     uint8_t  lazyDccMaxBlk  = kDccMaxBlock256B;
+    uint32_t lazyWidth      = 0u;
+    uint32_t lazyHeight     = 0u;
+    uint32_t lazyVramPitch  = 0u;
     GarnetSharedVramBo *lazyBo = nullptr;
 
     // Phase 1: locate caller-owned entry; if its GarnetVidMemory has not yet had
@@ -3955,12 +3968,14 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         }
         uint64_t wantAllocBytes = wantLinLay.allocSize;
         uint64_t wantAlign = kVramPageSize;
+        uint32_t wantPitch = wantLinLay.vramPitch;
         if (negSw == kSwizzle64k2d) {
             const Tiled64k2dLayout tlay = compute_tiled_64k_2d_layout(
                 in->width, in->height, in->bpr, negBpe, e->sysmem_len, e->plane_count);
             if (tlay.ok) {
                 wantAllocBytes = tlay.allocSize;
                 wantAlign = tlay.baseAlign;
+                wantPitch = tlay.vramPitch;
             } else {
                 if (e->bo != nullptr) {
                     out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
@@ -3990,6 +4005,9 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyBpe        = (negBpe != 0u) ? static_cast<uint8_t>(negBpe) : 4u;
             lazyDcc        = negDcc;
             lazyDccMaxBlk  = negDccMaxBlk;
+            lazyWidth      = in->width;
+            lazyHeight     = in->height;
+            lazyVramPitch  = wantPitch;
             if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr) {
                 prepResObj = static_cast<OSObject *>(e->res_self);
                 prepResObj->retain();
@@ -4005,7 +4023,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         // (e.g. 64 KiB-aligned SW_64KB_2D / Inline DCC) instead of pre-creating a linear BO.
         const IOReturn brc = ensure_vram_bo_unlocked(
             lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
-            lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk);
+            lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk,
+            lazyWidth, lazyHeight, lazyVramPitch);
         if (brc != kIOReturnSuccess || !lazyBo) {
             if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
             if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
@@ -4796,7 +4815,7 @@ void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitK
 
 void flush_recycle_pool_pid(int32_t pid) {
     if (pid <= 0 || !gVramPoolLock) return;
-    PurePooledVram deferList[kVramRecyclePoolCap] {};
+    PurePooledVram flushed[kVramRecyclePoolCap] {};
     uint32_t nDefer = 0u;
     {
         ScopedLock vp(gVramPoolLock);
@@ -4804,7 +4823,6 @@ void flush_recycle_pool_pid(int32_t pid) {
             gRecyclePool.discard_on_hang();
             return;
         }
-        PurePooledVram flushed[kVramRecyclePoolCap] {};
         const uint32_t n = gRecyclePool.flush_pid(pid, flushed, kVramRecyclePoolCap);
         const uint64_t gfxR = gfx_seq_read();
         const uint64_t kcqR = kcq_seq_read();
@@ -4814,17 +4832,18 @@ void flush_recycle_pool_pid(int32_t pid) {
                 free_retired_pooled_locked(flushed[i]);
                 freedAny = true;
             } else {
-                deferList[nDefer++] = flushed[i];
+                if (nDefer != i) flushed[nDefer] = flushed[i];
+                ++nDefer;
             }
         }
         if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
     }
-    defer_pooled_list_unlocked(deferList, nDefer);
+    defer_pooled_list_unlocked(flushed, nDefer);
 }
 
 void flush_recycle_pool_all() {
     if (!gVramPoolLock) return;
-    PurePooledVram deferList[kVramRecyclePoolCap] {};
+    PurePooledVram flushed[kVramRecyclePoolCap] {};
     uint32_t nDefer = 0u;
     {
         ScopedLock vp(gVramPoolLock);
@@ -4832,7 +4851,6 @@ void flush_recycle_pool_all() {
             gRecyclePool.discard_on_hang();
             return;
         }
-        PurePooledVram flushed[kVramRecyclePoolCap] {};
         const uint32_t n = gRecyclePool.flush_all(flushed, kVramRecyclePoolCap);
         const uint64_t gfxR = gfx_seq_read();
         const uint64_t kcqR = kcq_seq_read();
@@ -4842,12 +4860,13 @@ void flush_recycle_pool_all() {
                 free_retired_pooled_locked(flushed[i]);
                 freedAny = true;
             } else {
-                deferList[nDefer++] = flushed[i];
+                if (nDefer != i) flushed[nDefer] = flushed[i];
+                ++nDefer;
             }
         }
         if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
     }
-    defer_pooled_list_unlocked(deferList, nDefer);
+    defer_pooled_list_unlocked(flushed, nDefer);
 }
 
 } // namespace ioaccel_res
