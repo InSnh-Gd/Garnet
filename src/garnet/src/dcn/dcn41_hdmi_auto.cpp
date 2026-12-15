@@ -3287,6 +3287,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					// Allow the sink MCU to finish settling after rolled-back FRL and wait (bounded)
 					// until SCDC 0x01 responds cleanly before issuing the fallback modeset.
 					IOSleep(rdna4hdmi::kFrlFallbackSettleMs);
+					bool scdcReady = !sl.mode.caps.scdcPresent;
 					if (sl.mode.caps.scdcPresent) {
 						uint8_t sinkVer = 0u;
 						for (uint32_t waited = rdna4hdmi::kFrlFallbackSettleMs;
@@ -3294,10 +3295,16 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 						     waited += rdna4hdmi::kFrlFallbackReadyStepMs) {
 							if (rdna4dcn::scdcProbeLine(owner, hRoute.ddcLine, &sinkVer) &&
 							    sinkVer >= 1u) {
+								scdcReady = true;
 								break;
 							}
 							IOSleep(rdna4hdmi::kFrlFallbackReadyStepMs);
 						}
+					}
+					if (fbFrl && !scdcReady) {
+						RDNA4LOG("multi-display: HDMI index=%u skipping FRL fallback (SCDC still unresponsive after %ums)",
+						         displayIndex, rdna4hdmi::kFrlFallbackReadyBudgetMs);
+						continue;
 					}
 					const rdna4hdmi::HdmiSwitchResult fbSw = switchHdmiRefreshRate(
 					    owner, hRoute, target, fbPlan, sl.hdmiPrior, fbAvi,
@@ -3730,6 +3737,7 @@ volatile uint32_t gPipeDmlEpoch[4]      = { 0u, 0u, 0u, 0u };
 thread_call_t     gPipeDmlCall          = nullptr;
 volatile uint32_t gPipeDmlStopping      = 0u;
 volatile uint32_t gPipeDmlInFlight      = 0u;
+volatile uint32_t gPipeDmlWorkerActive  = 0u; // Strictly serializes concurrent XNU thread_call_enter invocations
 
 struct PipeDmlCacheSlot {
 	volatile uint32_t  seq { 0u }; // even = quiescent, odd = writer active (seqlock)
@@ -3952,9 +3960,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		}
 		if (targetDcc &&
 		    (!solvedTarget->mcache[0].valid ||
-		     (solvedTarget->dppCount >= 2u && !solvedTarget->mcache[1].valid))) {
+		     (solvedTarget->dppCount >= 2u && !solvedTarget->mcache[1].valid) ||
+		     !rdna4mhdml::dcc_mcaches_disjoint(*jointPlan.ptr, specs, nSpecs))) {
 			memoizeFail();
-			RDNA4LOG("disp: DML2.1 DCC mcache missing disp=%u dpp=%u",
+			RDNA4LOG("disp: DML2.1 DCC mcache missing or colliding disp=%u dpp=%u",
 			         dispIdx, solvedTarget->dppCount);
 			break;
 		}
@@ -4145,12 +4154,23 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 
 void pipe_bpp_dml_worker_cb(thread_call_param_t, thread_call_param_t) {
 	__atomic_fetch_add(&gPipeDmlInFlight, 1u, __ATOMIC_SEQ_CST);
-	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) == 0u) {
+	// XNU thread_call_enter can dispatch overlapping callbacks when re-entered while running.
+	// Strictly serialize DML2.1 surface transitions so two heads never concurrently solve
+	// against stale peer gPipeDmlDcc[] state and collide on MCACHE ID 0.
+	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) == 0u &&
+	    __atomic_exchange_n(&gPipeDmlWorkerActive, 1u, __ATOMIC_ACQ_REL) == 0u) {
 		for (;;) {
 			const uint32_t mask = __atomic_exchange_n(&gPipeDmlPendingMask, 0u, __ATOMIC_ACQ_REL);
 			if (mask == 0u ||
 			    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
 			    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+				__atomic_store_n(&gPipeDmlWorkerActive, 0u, __ATOMIC_SEQ_CST);
+				if (__atomic_load_n(&gPipeDmlPendingMask, __ATOMIC_SEQ_CST) != 0u &&
+				    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) == 0u &&
+				    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) == 0u &&
+				    __atomic_exchange_n(&gPipeDmlWorkerActive, 1u, __ATOMIC_ACQ_REL) == 0u) {
+					continue;
+				}
 				break;
 			}
 			for (uint32_t d = 0u; d < 4u; ++d) {

@@ -574,6 +574,34 @@ inline void disableOdmPartnerPipe(const ResizeIo &io, uint32_t partnerPipe) {
 	(void)resizeWr(io, 1u, kSeg1DppClk0DtoParam + partnerPipe, 0u);
 }
 
+// DCN 4.01 OPTC_MEMORY_CONFIG.OPTC_MEM_SEL allocation (matches dcn401_optc.c decide_odm_mem_bit_map):
+// Each OPP pipe i owns 2 ODM_MEM banks (2048 px each): bit (i*2) = first preferred, bit (i*2+1) = second.
+// 1:1 bypass uses 0 (no ODM_MEM); 2:1 combine uses 2 banks for hActive<=4096 and 4 banks for >4096.
+inline uint32_t odmMemoryConfigMask(uint32_t primaryPipe, uint32_t partnerPipe,
+                                    bool enableCombine, uint32_t hActive) {
+	if (!enableCombine || primaryPipe >= rdna4det::kNumPipes || partnerPipe >= rdna4det::kNumPipes ||
+	    partnerPipe == primaryPipe || hActive == 0u) {
+		return 0u;
+	}
+	const uint32_t totalRequired = ((hActive + 4095u) / 4096u) * 2u;
+	uint32_t mask = (1u << (primaryPipe * 2u)) | (1u << (partnerPipe * 2u));
+	if (totalRequired > 2u) {
+		mask |= (2u << (primaryPipe * 2u)) | (2u << (partnerPipe * 2u));
+	}
+	return mask;
+}
+
+// DCN 4.01 OPTC_WIDTH_CONTROL: bits [12:0] = OPTC_SEGMENT_WIDTH (pixels per OPP segment),
+// bits [28:16] = OPTC_DSC_SLICE_WIDTH (pixels per horizontal DSC slice when DSC is active).
+inline uint32_t optcWidthControlValue(uint32_t segmentWidthPx, bool dscEnabled,
+                                      uint32_t dscSliceWidthPx) {
+	uint32_t v = segmentWidthPx & 0x1fffu;
+	if (dscEnabled && dscSliceWidthPx > 0u) {
+		v |= (dscSliceWidthPx & 0x1fffu) << 16u;
+	}
+	return v;
+}
+
 // Program MPCC/MPC_OUT/OPTC/OTG_H_TIMING_CNTL for 2:1 ODM combine or 1:1 bypass.
 // Caller must already hold OTG_MASTER_UPDATE_LOCK (or OTG stopped).
 inline bool programOdmTopologyLocked(const ResizeIo &io,
@@ -586,10 +614,15 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
                                      bool dscEnabled,
                                      uint32_t dscSlicesTotal,
                                      uint32_t dscSliceChunkBytes) {
+	(void)dscSliceChunkBytes;
 	if (otg >= rdna4det::kNumPipes || primaryPipe >= rdna4det::kNumPipes ||
 	    hActive == 0u || vActive == 0u || hActive > 0x3fffu || vActive > 0x3fffu) {
 		return false;
 	}
+	if (dscEnabled && (dscSlicesTotal == 0u || (hActive % dscSlicesTotal) != 0u)) {
+		return false;
+	}
+	const uint32_t sliceWidthPx = dscEnabled ? (hActive / dscSlicesTotal) : 0u;
 	const uint32_t odmOff = otg * 0x0010u;
 	const uint32_t otgOff = otg * 0x0080u;
 	const uint32_t m0 = primaryPipe * kSeg3MpccStride;
@@ -612,9 +645,7 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 			return false;
 		}
 		const uint32_t segWidth = hActive / 2u;
-		const uint32_t slicesPerOpp = dscEnabled ? (dscSlicesTotal / 2u) : 0u;
-		const uint32_t optcSeg = dscEnabled ? (slicesPerOpp * dscSliceChunkBytes) : segWidth;
-		if (optcSeg == 0u || optcSeg > 0x1fffu) return false;
+		if (segWidth == 0u || segWidth > 0x1fffu) return false;
 
 		const uint32_t m1 = partnerPipe * kSeg3MpccStride;
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + m1, partnerPipe);
@@ -626,12 +657,11 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 
 		optcSrc = kOptcNumSeg2 | ((primaryPipe & 0xfu) << 16) | ((partnerPipe & 0xfu) << 20) |
 		          (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		optcWid = (optcSeg & 0x1fffu) | ((optcSeg & 0x1fffu) << 16);
-		optcMem = (1u << primaryPipe) | (1u << partnerPipe);
+		optcWid = optcWidthControlValue(segWidth, dscEnabled, sliceWidthPx);
+		optcMem = odmMemoryConfigMask(primaryPipe, partnerPipe, true, hActive);
 		hDiv = 1u; // 2 pixels/clock
 	} else {
-		const uint32_t optcSeg = dscEnabled ? (dscSlicesTotal * dscSliceChunkBytes) : hActive;
-		if (optcSeg == 0u || optcSeg > 0x1fffu) return false;
+		if (hActive > 0x1fffu) return false;
 		if (partnerPipe < rdna4det::kNumPipes && partnerPipe != primaryPipe) {
 			const uint32_t m1 = partnerPipe * kSeg3MpccStride;
 			ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + m1, kMpccSrcNone);
@@ -642,8 +672,8 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 		}
 		optcSrc = kOptcNumSeg1 | ((primaryPipe & 0xfu) << 16) | (kOptcSegSrcNone << 20) |
 		          (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		optcWid = optcSeg & 0x1fffu;
-		optcMem = (1u << primaryPipe);
+		optcWid = optcWidthControlValue(hActive, dscEnabled, sliceWidthPx);
+		optcMem = 0u;
 		hDiv = 0u; // 1 pixel/clock
 	}
 

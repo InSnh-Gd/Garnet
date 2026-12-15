@@ -97,6 +97,7 @@ struct FakeHdmiHw {
 		bool isWrite;
 		uint32_t segIdx;
 		uint32_t off;
+		uint32_t val { 0u };
 	};
 	std::vector<MmioAccess> mmioTrace;
 	bool forceUnderflow { false };
@@ -388,7 +389,7 @@ struct FakeHdmiHw {
 
 	static bool wr(void *c, uint32_t segIdx, uint32_t off, uint32_t val) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
-		s->mmioTrace.push_back({ true, segIdx, off });
+		s->mmioTrace.push_back({ true, segIdx, off, val });
 		s->check_cold_clock_gate(segIdx, off);
 		const uint32_t absDw = segBase(segIdx) + off;
 		if (absDw == 0x000052efu) {
@@ -1031,9 +1032,10 @@ void test_frl_training_state_machine() {
 		       !should_skip_redundant_tmds_fallback(true, true, false, prior4k60Tmds8, fbDsc),
 		       "redundant TMDS fallback skip requires rollback, sameTiming, SDR, and non-FRL match");
 		expect(kMaxFrlReadyPolls == 300u && kFrlPollStepUs == 5000u &&
-		       kFrlReadyNackStepUs == 10000u && kFrlReadyNackMaxBudgetUs == 500000u &&
+		       kFrlReadyNackStepUs == 10000u && kFrlReadyNackMaxBudgetUs == 1500000u &&
+		       kFrlReadyTotalMaxBudgetUs == 2000000u &&
 		       kFrlPostXmitDisableSettleUs == 50000u && kFrlPostClearSettleUs == 10000u &&
-		       kFrlFallbackReadyBudgetMs == 400u,
+		       kFrlFallbackReadyBudgetMs == 1000u,
 		       "FRL SCDC poll and settle timing budgets match HDMI 2.1a LTS:2/LTS:3 cadence");
 	}
 
@@ -2996,7 +2998,7 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 	       hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 1u] == 0u,
 	       "Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL disables both DSC0 & DSC1 and restores 1-segment OPTC");
 
-	// 4. Early-boot transient SCDC NACK burst (e.g. 5 x 10ms) on stage=flt-ready off=0x40
+	// 4. Early-boot transient SCDC NACK burst (up to 800 ms, e.g. 80 x 10ms) on stage=flt-ready off=0x40
 	//    must recover cleanly on Attempt 1 without rolling back the FRL modeset.
 	{
 		FakeHdmiHw hwNack {};
@@ -3004,18 +3006,20 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		hwNack.activeFramePeriodUs = 6250ULL;
 		hwNack.frlScript = { { 0x00u, 0x00u } };
 		hwNack.failScdcReadOff = kScdcStatusFlags0;
-		hwNack.failScdcReadCount = 5u;
+		hwNack.failScdcReadCount = 80u;
 		const auto resNack = switch_hdmi_mode(hwNack.iface(), route, t4k160, uncompPlan, priorTmds, avi);
 		expect(resNack.status == HdmiSwitchStatus::Ok && !resNack.rolledBack &&
 		       resNack.frlTrainStatus == FrlTrainStatus::Ok && hwNack.failScdcReadCount == 0u,
-		       "5x transient SCDC NACKs on stage=flt-ready off=0x40 recover cleanly on Attempt 1");
+		       "80x (800ms) transient SCDC NACKs on stage=flt-ready off=0x40 recover cleanly on Attempt 1");
 	}
 
-	// 5. Detached secondary HDMI 2:1 ODM Dual-DSC (e.g. 4K160 10bpc HDR10 on 8-slice 340 MHz/slice sink,
-	//    OTG2 + partner PIPE3): programs DSC2+DSC3, 2-seg OPTC (2,3), OTG_H_TIMING_CNTL=1,
-	//    and keeps detached partner HUBP3 untouched (never unblanked at MC=0).
+	// 5. Detached secondary HDMI 2:1 ODM Dual-DSC over FRL -> FRL (4x6G 60Hz -> 4x8G 160Hz,
+	//    OTG2 + partner PIPE3): gates OTG2/OPTC2 clocks across DP_DTO2 reprogram, programs DSC2+DSC3,
+	//    2-seg OPTC (2,3), OPTC2_MEMORY_CONFIG=0x50 (2 bits/OPP), OPTC2_WIDTH_CONTROL=1920|(480<<16),
+	//    OTG_H_TIMING_CNTL=1, and keeps detached partner HUBP3 untouched (never unblanked at MC=0).
 	{
 		const HdmiRoute secRoute { 2u, 2u, 2u, 2u, 2u, 2u };
+		const HdmiPriorLink priorFrl60 { HdmiTransport::HdmiFrl, 594000u, 10u, 0u, FrlRate::R4x6, true };
 		auto planSecDual = plan_hdmi_mode(t4k160, sink8sl, scdcOk, 10u, true, true, 0u, /*allowDualDsc=*/true);
 		expect(planSecDual.status == HdmiPlanStatus::Ok && planSecDual.useDsc &&
 		       planSecDual.dscDualEngine && planSecDual.dscSlicesH == 8u,
@@ -3039,19 +3043,34 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		hwSec.frlScript = { { 0x00u, 0x00u } };
 
 		const auto resSecDual = switch_hdmi_mode(hwSec.iface(), secRoute, t4k160, planSecDual,
-		                                         priorTmds, aviHdr, &hdrMeta);
+		                                         priorFrl60, aviHdr, &hdrMeta);
 		const uint32_t odm2 = 2u * rdna4modeset::kSeg2OdmStride;
 		const uint32_t otg2 = 2u * rdna4modeset::kSeg2OtgStride;
 		const uint32_t src2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odm2];
+		const uint32_t mem2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcMemCfg + odm2];
+		const uint32_t wid2 = hwSec.regs[seg2 + rdna4modeset::kSeg2OptcWidthCtrl + odm2];
+		bool sawOtg2ClkGateOff = false;
+		bool sawDto2Disable = false;
+		for (const auto &w : hwSec.mmioTrace) {
+			if (!w.isWrite) continue;
+			if (w.segIdx == 2u && w.off == rdna4modeset::kSeg2Otg0ClkCtrl + otg2 && (w.val & 3u) == 0u) {
+				sawOtg2ClkGateOff = true;
+			}
+			if (w.segIdx == 1u && w.off == rdna4modeset::kSeg1Otg0PixRateCntl + 2u * 4u && (w.val & 0x10u) == 0u) {
+				sawDto2Disable = true;
+			}
+		}
 		expect(resSecDual.status == HdmiSwitchStatus::Ok && !resSecDual.rolledBack &&
 		       resSecDual.dscConfigured && resSecDual.odmCombined && resSecDual.partnerPipe == 3u &&
+		       !hwSec.otgClkOnDuringDpDtoWrite && sawOtg2ClkGateOff && sawDto2Disable &&
 		       (src2 & 3u) == rdna4modeset::kOptcNumSeg2 &&
 		       ((src2 >> 16u) & 0xFu) == 2u && ((src2 >> 20u) & 0xFu) == 3u &&
+		       mem2 == 0x50u && wid2 == ((1920u) | (480u << 16u)) &&
 		       hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otg2] == 1u &&
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 2u] & 1u) == 1u &&
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 3u] & 1u) == 1u &&
 		       (hwSec.regs[hubp3CntlReg] & 1u) == 1u,
-		       "detached secondary 2:1 ODM Dual-DSC programs DSC2+DSC3, 2-seg OPTC2(2,3), H_TIMING=1 without unblanking HUBP3");
+		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC gates OTG2/DP_DTO2, sets MEM=0x50, WID=1920|(480<<16), DSC2+3 without unblanking HUBP3");
 
 		// Live HPO FRL HDR10 toggle via sync_hdmi_hdr10_signaling must target HPO VPG4 (not DIO).
 		rdna4modeset::Hw msHw {};
@@ -3063,6 +3082,20 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		expect(sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, true, hdrMeta) &&
 		       sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, false, hdrMeta),
 		       "sync_hdmi_hdr10_signaling enters and exits HDR10 cleanly on live HPO FRL VPG4");
+
+		// Frozen OTG frame counter (RateMismatch df==0) captures pre-rollback diagnostics cleanly.
+		FakeHdmiHw hwFrozen {};
+		hwFrozen.init_active_route(secRoute.otg, secRoute.dig, secRoute.link, t4k160);
+		hwFrozen.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 0u * rdna4modeset::kSeg2OtgStride] = 0x10001u;
+		hwFrozen.regs[seg2 + rdna4modeset::kSeg2Otg0Control + 3u * rdna4modeset::kSeg2OtgStride] = 0u;
+		hwFrozen.activeFramePeriodUs = 0ULL; // freeze OTG_STATUS_FRAME
+		hwFrozen.frlScript = { { 0x00u, 0x00u } };
+		const auto resFrozen = switch_hdmi_mode(hwFrozen.iface(), secRoute, t4k160, planSecDual,
+		                                        priorFrl60, aviHdr, &hdrMeta);
+		expect(resFrozen.status == HdmiSwitchStatus::RateMismatch && resFrozen.rolledBack &&
+		       resFrozen.rateDiagF0 == resFrozen.rateDiagF1 && resFrozen.rateDiagDtUs > 0u &&
+		       (resFrozen.rateDiagOtgCtrl & 1u) != 0u && resFrozen.rateDiagOtgClk != 0u,
+		       "RateMismatch with frozen OTG_STATUS_FRAME captures pre-rollback OTG/DTO diagnostics");
 	}
 }
 

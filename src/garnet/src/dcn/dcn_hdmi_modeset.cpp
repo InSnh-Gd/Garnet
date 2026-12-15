@@ -736,6 +736,11 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
              rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.frlTrainStatus),
              static_cast<uint32_t>(out.crbStatus),
              out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
+    if (out.status == rdna4hdmi::HdmiSwitchStatus::RateMismatch) {
+        RDNA4LOG("hdmi-rate-diag: OTG%u f0=%u f1=%u dtUs=%u otgCtrl=%#010x otgClk=%#010x dtoDiv=%#010x refClk=%uHz",
+                 route.otg, out.rateDiagF0, out.rateDiagF1, out.rateDiagDtUs,
+                 out.rateDiagOtgCtrl, out.rateDiagOtgClk, out.rateDiagDtoDiv, resolvedDpRefClkHz);
+    }
     if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
         out.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
         const auto &d = out.frlDiag;

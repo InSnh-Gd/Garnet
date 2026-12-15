@@ -3613,12 +3613,12 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		const uint32_t src2 = kOptcNumSeg2 | ((primaryPipe & 0xfu) << 16) |
 		                      ((targetPartner & 0xfu) << 20) |
 		                      (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		const uint32_t mem2 = (1u << primaryPipe) | (1u << targetPartner);
+		const uint32_t mem2 = odmMemoryConfigMask(primaryPipe, targetPartner, true, target.width);
 		startOtgWithSrc(src2, mem2, targetOutMux);
 	} else if (resizeActive && resizeSnap.wasOdmCombine) {
 		const uint32_t src1 = kOptcNumSeg1 | ((primaryPipe & 0xfu) << 16) |
 		                      (kOptcSegSrcNone << 20) | (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		startOtgWithSrc(src1, (1u << primaryPipe), targetOutMux);
+		startOtgWithSrc(src1, 0u, targetOutMux);
 	} else {
 		startOtg(targetOutMux);
 	}

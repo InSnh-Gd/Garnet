@@ -584,6 +584,38 @@ inline bool plan_joint_multihead(const rdna4dml::Soc &soc,
 	return true;
 }
 
+// Fail-closed MCACHE ID disjointness check across all DCC-enabled heads/pipes in a solved JointPlan.
+// DCN 4.01 reserves 0xFu as "unused / no split"; any valid ID (0..14) must be unique across every
+// active DCC head/pipe so two live HUBPs can never share an MCACHE ID (which causes HUBP underflow).
+inline bool dcc_mcaches_disjoint(const JointPlan &plan,
+                                 const HeadStreamSpec *specs,
+                                 uint32_t specCount) {
+	if (!plan.ok || !specs) return false;
+	uint32_t usedMask = 0u;
+	auto claimId = [&](uint8_t id) -> bool {
+		if (id >= 15u) return true; // 0xF = unused sentinel
+		const uint32_t bit = 1u << id;
+		if ((usedMask & bit) != 0u) return false;
+		usedMask |= bit;
+		return true;
+	};
+	for (uint32_t i = 0u; i < specCount; ++i) {
+		if (!specs[i].dccEnable) continue;
+		const SolvedHead *sh = find_solved_head(plan, specs[i].displayId);
+		if (!sh || !sh->valid) return false;
+		const uint32_t pipes = (sh->dppCount >= 2u) ? 2u : 1u;
+		for (uint32_t p = 0u; p < pipes; ++p) {
+			if (!sh->mcache[p].valid || sh->mcache[p].mcacheIdFirst >= 15u) return false;
+			if (!claimId(sh->mcache[p].mcacheIdFirst)) return false;
+			if (sh->mcache[p].mcacheIdSecond != sh->mcache[p].mcacheIdFirst &&
+			    !claimId(sh->mcache[p].mcacheIdSecond)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 } // namespace rdna4mhdml
 
 #if defined(KERNEL)

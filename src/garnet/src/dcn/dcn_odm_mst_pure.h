@@ -696,8 +696,8 @@ inline OdmCombineRegs compute_odm_combine_regs(uint32_t otg,
 		}
 		const uint32_t segWidth = hActive / 2u;
 		const uint32_t slicesPerOpp = dscEnabled ? (dscSlicesTotal / 2u) : 0u;
-		const uint32_t optcSegWidth = dscEnabled ? (slicesPerOpp * dscSliceChunkBytes) : segWidth;
-		if (optcSegWidth == 0u || optcSegWidth > 0x1FFFu) return r;
+		const uint32_t sliceWidthPx = dscEnabled ? (hActive / dscSlicesTotal) : 0u;
+		if (segWidth == 0u || segWidth > 0x1FFFu) return r;
 
 		r.enableCombine = true;
 		r.otg = otg;
@@ -708,8 +708,8 @@ inline OdmCombineRegs compute_odm_combine_regs(uint32_t otg,
 		                         ((partnerPipe & 0xFu) << 20) |
 		                         (kOptcSegSrcNone << 24) |
 		                         (kOptcSegSrcNone << 28);
-		r.optcWidthControl = (optcSegWidth & 0x1FFFu) | ((optcSegWidth & 0x1FFFu) << 16);
-		r.optcMemoryConfig = (1u << primaryPipe) | (1u << partnerPipe);
+		r.optcWidthControl = rdna4modeset::optcWidthControlValue(segWidth, dscEnabled, sliceWidthPx);
+		r.optcMemoryConfig = rdna4modeset::odmMemoryConfigMask(primaryPipe, partnerPipe, true, hActive);
 		r.otgHTimingCntl = kOtgHDivMode2Px;
 		r.dsclSplitSize = ((vActive & 0xFFFFu) << 16) | (segWidth & 0xFFFFu);
 
@@ -730,12 +730,12 @@ inline OdmCombineRegs compute_odm_combine_regs(uint32_t otg,
 	}
 
 	// 1:1 ODM bypass configuration.
-	const uint32_t optcSegWidth = dscEnabled ? (dscSlicesTotal * dscSliceChunkBytes) : hActive;
 	if (dscEnabled && (dscSlicesTotal == 0u || dscSlicesTotal > kSingleDscMaxSlicesH ||
 	                   (hActive % dscSlicesTotal) != 0u || dscSliceChunkBytes == 0u)) {
 		return r;
 	}
-	if (optcSegWidth == 0u || optcSegWidth > 0x1FFFu) return r;
+	const uint32_t sliceWidthPx = dscEnabled ? (hActive / dscSlicesTotal) : 0u;
+	if (hActive > 0x1FFFu) return r;
 
 	r.enableCombine = false;
 	r.otg = otg;
@@ -746,8 +746,8 @@ inline OdmCombineRegs compute_odm_combine_regs(uint32_t otg,
 	                         (kOptcSegSrcNone << 20) |
 	                         (kOptcSegSrcNone << 24) |
 	                         (kOptcSegSrcNone << 28);
-	r.optcWidthControl = (optcSegWidth & 0x1FFFu);
-	r.optcMemoryConfig = (1u << primaryPipe);
+	r.optcWidthControl = rdna4modeset::optcWidthControlValue(hActive, dscEnabled, sliceWidthPx);
+	r.optcMemoryConfig = 0u;
 	r.otgHTimingCntl = kOtgHDivMode1Px;
 	r.dsclSplitSize = ((vActive & 0xFFFFu) << 16) | (hActive & 0xFFFFu);
 	r.mpcc0TopSel = primaryPipe;

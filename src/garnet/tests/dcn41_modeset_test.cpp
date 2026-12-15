@@ -1973,7 +1973,7 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 3u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg2);
-		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == ((1u << 2u) | (1u << 3u)));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == 0x50u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl + ob] & 3u) == 1u);
 		assert(mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 3u * rdna4modeset::kSeg3MpccStride] == 3u);
 		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & 0x1fu) == 8u);
