@@ -311,6 +311,32 @@ static inline VkImageLayout gm_dr_fetch_color_layout(bool fetch,
         : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
+typedef enum {
+    GM_LEGACY_PASS_ACTION_ABORT = 0,
+    GM_LEGACY_PASS_ACTION_BEGIN_INITIAL,
+    GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION,
+} gm_legacy_pass_action_t;
+
+/* Choose how rdna4EnsurePass enters a legacy VkRenderPass when dynamic rendering is off.
+ * After a mid-encoder dynamic-rendering -> programmable-blending transition, pass_started_once
+ * is true while the initial _rp/_fb were never built, so callers MUST build and begin the
+ * LOAD_OP_LOAD continuation pass instead of aborting on null _rp/_fb. */
+static inline gm_legacy_pass_action_t gm_dr_plan_legacy_pass_begin(bool pass_started_once,
+                                                                   uint32_t att_count,
+                                                                   bool has_pass_buf,
+                                                                   bool has_initial_rp,
+                                                                   bool has_initial_fb) {
+    if (att_count == 0u || !has_pass_buf) return GM_LEGACY_PASS_ACTION_ABORT;
+    if (pass_started_once) return GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION;
+    if (!has_initial_rp || !has_initial_fb) return GM_LEGACY_PASS_ACTION_ABORT;
+    return GM_LEGACY_PASS_ACTION_BEGIN_INITIAL;
+}
+
+/* Refuse draw submission whenever no Vulkan render pass or dynamic rendering pass is active. */
+static inline bool gm_dr_can_emit_draw(bool in_pass) {
+    return in_pass;
+}
+
 #ifdef __cplusplus
 }
 #endif

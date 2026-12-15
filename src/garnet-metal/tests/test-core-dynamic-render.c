@@ -574,6 +574,233 @@ static void test_mid_pass_fetch_switch_ends_dynamic_rendering_first(void) {
     assert(gm_dr_fetch_color_layout(false, false, false) == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
+static uint32_t s_test_rp_created = 0u;
+static uint32_t s_test_fb_created = 0u;
+static uint32_t s_test_begin_rp_calls = 0u;
+static bool s_test_fail_fb = false;
+static VkRenderPass s_test_last_begin_rp = VK_NULL_HANDLE;
+static VkFramebuffer s_test_last_begin_fb = VK_NULL_HANDLE;
+
+static VkResult VKAPI_CALL test_mock_create_render_pass(VkDevice dev,
+                                                        const VkRenderPassCreateInfo *ci,
+                                                        const VkAllocationCallbacks *alloc,
+                                                        VkRenderPass *out) {
+    (void)dev;
+    (void)alloc;
+    assert(ci != NULL && ci->attachmentCount == 1u && ci->pAttachments != NULL);
+    assert(ci->pAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+    assert(ci->subpassCount == 1u && ci->pSubpasses != NULL);
+    assert(ci->pSubpasses[0].inputAttachmentCount == 1u);
+    s_test_rp_created++;
+    *out = (VkRenderPass)(uintptr_t)(0xE100u + s_test_rp_created);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL test_mock_destroy_render_pass(VkDevice dev, VkRenderPass rp,
+                                                     const VkAllocationCallbacks *alloc) {
+    (void)dev; (void)rp; (void)alloc;
+}
+
+static VkResult VKAPI_CALL test_mock_create_framebuffer(VkDevice dev,
+                                                        const VkFramebufferCreateInfo *ci,
+                                                        const VkAllocationCallbacks *alloc,
+                                                        VkFramebuffer *out) {
+    (void)dev; (void)alloc;
+    assert(ci != NULL && ci->renderPass != VK_NULL_HANDLE && ci->attachmentCount == 1u);
+    if (s_test_fail_fb) {
+        *out = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    s_test_fb_created++;
+    *out = (VkFramebuffer)(uintptr_t)(0xF100u + s_test_fb_created);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL test_mock_destroy_framebuffer(VkDevice dev, VkFramebuffer fb,
+                                                     const VkAllocationCallbacks *alloc) {
+    (void)dev; (void)fb; (void)alloc;
+}
+
+static void VKAPI_CALL test_mock_cmd_begin_render_pass(VkCommandBuffer cmd,
+                                                       const VkRenderPassBeginInfo *bi,
+                                                       VkSubpassContents contents) {
+    (void)cmd; (void)contents;
+    assert(bi != NULL && bi->renderPass != VK_NULL_HANDLE && bi->framebuffer != VK_NULL_HANDLE);
+    s_test_begin_rp_calls++;
+    s_test_last_begin_rp = bi->renderPass;
+    s_test_last_begin_fb = bi->framebuffer;
+}
+
+static void test_mid_pass_dynamic_to_fetch_continuation_and_draw_guard(void) {
+    s_test_rp_created = 0u;
+    s_test_fb_created = 0u;
+    s_test_begin_rp_calls = 0u;
+    s_test_fail_fb = false;
+    s_test_last_begin_rp = VK_NULL_HANDLE;
+    s_test_last_begin_fb = VK_NULL_HANDLE;
+
+    /* Fail-closed draw guard: never emit vkCmdDraw* outside an active pass. */
+    assert(!gm_dr_can_emit_draw(false));
+    assert(gm_dr_can_emit_draw(true));
+
+    /* Dynamic rendering starts with _rp == VK_NULL_HANDLE and _fb == VK_NULL_HANDLE.
+     * After at least one draw (pass_started_once == true), switching mid-encoder to
+     * programmable blending (_fetch = true, _useDynamicRendering = false) MUST take
+     * the continuation VkRenderPass path rather than aborting on null initial _rp/_fb. */
+    assert(gm_dr_plan_legacy_pass_begin(true, 1u, true, false, false) ==
+           GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION);
+    assert(gm_dr_plan_legacy_pass_begin(true, 2u, true, true, false) ==
+           GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION);
+
+    /* Initial legacy pass (pass_started_once == false) requires valid initial _rp and _fb. */
+    assert(gm_dr_plan_legacy_pass_begin(false, 1u, true, false, false) ==
+           GM_LEGACY_PASS_ACTION_ABORT);
+    assert(gm_dr_plan_legacy_pass_begin(false, 1u, true, true, false) ==
+           GM_LEGACY_PASS_ACTION_ABORT);
+    assert(gm_dr_plan_legacy_pass_begin(false, 1u, true, true, true) ==
+           GM_LEGACY_PASS_ACTION_BEGIN_INITIAL);
+
+    /* Missing attachments or pass buffer always abort fail-closed. */
+    assert(gm_dr_plan_legacy_pass_begin(true, 0u, true, true, true) ==
+           GM_LEGACY_PASS_ACTION_ABORT);
+    assert(gm_dr_plan_legacy_pass_begin(true, 1u, false, true, true) ==
+           GM_LEGACY_PASS_ACTION_ABORT);
+
+    /* End-to-end mock sequence: DR first draw -> mid-pass fetch switch -> vkCmdEndRendering
+     * -> continuation VkRenderPass + VkFramebuffer creation -> vkCmdBeginRenderPass. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    dev.vk.create_render_pass = test_mock_create_render_pass;
+    dev.vk.destroy_render_pass = test_mock_destroy_render_pass;
+    dev.vk.create_framebuffer = test_mock_create_framebuffer;
+    dev.vk.destroy_framebuffer = test_mock_destroy_framebuffer;
+    dev.vk.cmd_begin_render_pass = test_mock_cmd_begin_render_pass;
+
+    bool in_pass = false;
+    bool pass_started_once = false;
+    bool use_dr = gm_dr_is_enabled(&dev);
+    bool cur_fetch = false;
+    VkRenderPass initial_rp = VK_NULL_HANDLE;
+    VkFramebuffer initial_fb = VK_NULL_HANDLE;
+    VkRenderPass cont_rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    assert(use_dr);
+
+    gm_dr_pass_desc_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.render_area = (VkRect2D){ { 0, 0 }, { 512u, 256u } };
+    desc.layer_count = 1u;
+    desc.color_count = 1u;
+    desc.color[0].view = (VkImageView)(uintptr_t)0xA101u;
+    desc.color[0].format = VK_FORMAT_B8G8R8A8_UNORM;
+    desc.color[0].sample_count = 1u;
+    desc.color[0].load_action = GM_MTL_LOAD_CLEAR;
+    desc.color[0].store_action = GM_MTL_STORE_STORE;
+
+    gm_dr_built_pass_t built;
+    assert(gm_dr_build_rendering_info(&dev, &desc, &built));
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC101u;
+    assert(gm_dr_begin(&dev, cmd, &built));
+    in_pass = true;
+    pass_started_once = true;
+    assert(gm_dr_can_emit_draw(in_pass));
+
+    /* Mid-pass switch to [[color(0)]] fetch PSO. */
+    gm_dr_fetch_switch_t sw = gm_dr_plan_fetch_switch(in_pass, use_dr, cur_fetch, true);
+    assert(sw.changed && sw.end_active_pass && sw.end_via_dynamic_rendering);
+    assert(sw.next_fetch && !sw.next_use_dynamic_rendering);
+    assert(gm_dr_end(&dev, cmd));
+    in_pass = false;
+    cur_fetch = sw.next_fetch;
+    use_dr = sw.next_use_dynamic_rendering;
+    assert(!gm_dr_can_emit_draw(in_pass));
+
+    /* Continuation path begins legacy VkRenderPass despite null initial_rp/initial_fb. */
+    assert(gm_dr_plan_legacy_pass_begin(pass_started_once, 1u, true,
+                                        initial_rp != VK_NULL_HANDLE,
+                                        initial_fb != VK_NULL_HANDLE) ==
+           GM_LEGACY_PASS_ACTION_BEGIN_CONTINUATION);
+
+    VkAttachmentDescription att = {
+        .format = VK_FORMAT_B8G8R8A8_UNORM,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+    };
+    VkAttachmentReference cref = { 0u, VK_IMAGE_LAYOUT_GENERAL };
+    VkAttachmentReference iref = { 0u, VK_IMAGE_LAYOUT_GENERAL };
+    VkSubpassDescription sub = {
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .inputAttachmentCount = 1u,
+        .pInputAttachments = &iref,
+        .colorAttachmentCount = 1u,
+        .pColorAttachments = &cref,
+    };
+    VkRenderPassCreateInfo rpci = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = 1u,
+        .pAttachments = &att,
+        .subpassCount = 1u,
+        .pSubpasses = &sub,
+    };
+
+    /* 1. Framebuffer allocation failure stays fail-closed (in_pass remains false). */
+    s_test_fail_fb = true;
+    VkRenderPass built_rp = VK_NULL_HANDLE;
+    assert(dev.vk.create_render_pass(dev.dev, &rpci, NULL, &built_rp) == VK_SUCCESS);
+    VkImageView views[1] = { desc.color[0].view };
+    VkFramebufferCreateInfo fbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = built_rp,
+        .attachmentCount = 1u,
+        .pAttachments = views,
+        .width = 512u,
+        .height = 256u,
+        .layers = 1u,
+    };
+    VkFramebuffer cont_fb = VK_NULL_HANDLE;
+    assert(dev.vk.create_framebuffer(dev.dev, &fbci, NULL, &cont_fb) != VK_SUCCESS);
+    assert(cont_fb == VK_NULL_HANDLE && cont_rp == VK_NULL_HANDLE && fb == VK_NULL_HANDLE);
+    assert(s_test_begin_rp_calls == 0u && !gm_dr_can_emit_draw(in_pass));
+    dev.vk.destroy_render_pass(dev.dev, built_rp, NULL);
+
+    /* 2. Normal continuation build creates cont_rp + cont_fb and enters legacy render pass. */
+    s_test_fail_fb = false;
+    assert(dev.vk.create_render_pass(dev.dev, &rpci, NULL, &built_rp) == VK_SUCCESS);
+    fbci.renderPass = built_rp;
+    assert(dev.vk.create_framebuffer(dev.dev, &fbci, NULL, &cont_fb) == VK_SUCCESS);
+    cont_rp = built_rp;
+    fb = cont_fb;
+
+    VkRenderPassBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = cont_rp,
+        .framebuffer = fb,
+        .renderArea = desc.render_area,
+    };
+    dev.vk.cmd_begin_render_pass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    in_pass = true;
+    assert(s_test_begin_rp_calls == 1u);
+    assert(s_test_last_begin_rp == cont_rp && s_test_last_begin_fb == fb);
+    assert(gm_dr_can_emit_draw(in_pass));
+
+    dev.vk.destroy_framebuffer(dev.dev, fb, NULL);
+    dev.vk.destroy_render_pass(dev.dev, cont_rp, NULL);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
     test_default_on_non_ws_and_ws_isolation();
@@ -583,6 +810,7 @@ int main(void) {
     test_unified_layout_host_write_and_vertex_stage_sync();
     test_late_resolve_planning();
     test_mid_pass_fetch_switch_ends_dynamic_rendering_first();
+    test_mid_pass_dynamic_to_fetch_continuation_and_draw_guard();
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_STORE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_DONT_CARE, 0u, 0u, 128u, 128u, 128u, 128u));
     assert(gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 0u, 128u, 128u, 128u, 128u));

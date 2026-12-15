@@ -1380,11 +1380,18 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
 
-    if (_rp == VK_NULL_HANDLE && _attCount > 0u) {
+    if (!RDNA4R.coreDev.vk.cmd_begin_render_pass) return;
+
+    if (!_passStartedOnce && (_rp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) && _attCount > 0u) {
         [self rdna4RebuildInitialRenderPass];
     }
-    if (_rp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) return;
-    if (!RDNA4R.coreDev.vk.cmd_begin_render_pass) return;
+    const gm_legacy_pass_action_t legacyAct = gm_dr_plan_legacy_pass_begin(
+        _passStartedOnce ? true : false,
+        _attCount,
+        _pb != NULL,
+        _rp != VK_NULL_HANDLE,
+        _fb != VK_NULL_HANDLE);
+    if (legacyAct == GM_LEGACY_PASS_ACTION_ABORT) return;
 
     VkSampleLocationEXT vkSL[8];
     if (_hasSamplePos) {
@@ -1416,8 +1423,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         .pPostSubpassSampleLocations = &postLoc,
     };
 
-    if (!_passStartedOnce) {
-        if (!_pb) return;
+    if (legacyAct == GM_LEGACY_PASS_ACTION_BEGIN_INITIAL) {
         VkRenderPassBeginInfo rpbi = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = _hasSamplePos ? &rpSL : NULL,
@@ -1437,9 +1443,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         return;
     }
 
-    /* Resuming after a mid-pass split: build a continuation render pass with LOAD_OP_LOAD
-     * so prior draws in this encoder are preserved (never re-cleared). */
-    if (_contRp == VK_NULL_HANDLE && RDNA4R.coreDev.vk.create_render_pass && _attCount > 0u && _pb) {
+    /* Resuming after a mid-pass split (including dynamic rendering -> programmable blending):
+     * build a continuation render pass with LOAD_OP_LOAD so prior draws are preserved. */
+    if (_contRp == VK_NULL_HANDLE && RDNA4R.coreDev.vk.create_render_pass) {
         VkAttachmentDescription contAtts[18];
         for (uint32_t i = 0u; i < _attCount; ++i) {
             contAtts[i] = _pb->att_descs[i];
@@ -1473,12 +1479,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             .pDependencies = deps,
         };
         bool contRpCached = false;
-        if (gm_rp_cache_get_or_create(&rpci, &_contRp, &contRpCached) == VK_SUCCESS) {
+        VkRenderPass builtContRp = VK_NULL_HANDLE;
+        if (gm_rp_cache_get_or_create(&rpci, &builtContRp, &contRpCached) == VK_SUCCESS &&
+            builtContRp != VK_NULL_HANDLE) {
             VkFramebuffer contFb = VK_NULL_HANDLE;
             if (RDNA4R.coreDev.vk.create_framebuffer) {
                 VkFramebufferCreateInfo fbci = {
                     .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-                    .renderPass = _contRp,
+                    .renderPass = builtContRp,
                     .attachmentCount = _attCount,
                     .pAttachments = _attViews,
                     .width = _rtW ?: 1u,
@@ -1487,13 +1495,15 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 };
                 if (RDNA4R.coreDev.vk.create_framebuffer(RDNA4R.dev, &fbci, NULL, &contFb) == VK_SUCCESS &&
                     contFb != VK_NULL_HANDLE) {
+                    _contRp = builtContRp;
                     _fb = contFb;
                 }
             }
-            [_cb rdna4DeferFramebuffer:contFb renderPass:contRpCached ? VK_NULL_HANDLE : _contRp];
+            [_cb rdna4DeferFramebuffer:contFb renderPass:contRpCached ? VK_NULL_HANDLE : builtContRp];
         }
     }
     VkRenderPass useRp = (_contRp != VK_NULL_HANDLE) ? _contRp : _rp;
+    if (useRp == VK_NULL_HANDLE || _fb == VK_NULL_HANDLE) return;
     VkRenderPassBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .pNext = _hasSamplePos ? &rpSL : NULL,
@@ -1659,7 +1669,17 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
             gm_eds3_set_alpha_to_coverage(eds3, rp->_pc.alphaToCoverage ? true : false);
         }
     }
-    const BOOL wantDyn = (_useDynamicRendering && ![rp fetch]) ? YES : NO;
+    const BOOL psoFetch = [rp fetch] ? YES : NO;
+    if (psoFetch != _fetch) {
+        /* Defer pipeline binding until rdna4PrepareDrawTopology switches pass mode so a
+         * legacy-render-pass fetch pipeline is never bound inside an open dynamic pass. */
+        gm_draw_cache_reset(&_dc);
+        rdna4dc_enc_reset_bound(&_encCache.dc);
+        gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, [rp vkLayout]);
+        _dynDirty = GARNET_DYN_ALL;
+        return;
+    }
+    const BOOL wantDyn = (_useDynamicRendering && !psoFetch) ? YES : NO;
     if (wantDyn && gm_pso_can_use_shader_object(rp, _provokingVertexActive) &&
         gm_so_is_enabled(&RDNA4R.coreDev)) {
         gm_draw_dirty_on_pipeline_switch(&_dd, VK_NULL_HANDLE, [rp vkLayout]);
@@ -2868,9 +2888,13 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             [self rdna4RebuildInitialRenderPass];
         } else {
             _contRp = VK_NULL_HANDLE;
+            _fb = VK_NULL_HANDLE;
         }
     }
     [self rdna4EnsurePass];
+    if (!gm_dr_can_emit_draw(_inPass ? true : false)) {
+        return NO;
+    }
     VkCommandBuffer cmd = _vkCmd;
 
     /* Bind VK_EXT_shader_object + mandatory VUID-vkCmdDraw-None-086xx state + EDS3 ONLY inside
@@ -3791,6 +3815,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                      VK_ACCESS_SHADER_READ_BIT |
                                      VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
                                      VK_ACCESS_TRANSFER_READ_BIT |
                                      VK_ACCESS_TRANSFER_WRITE_BIT,
                 };
@@ -4264,6 +4289,7 @@ static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuff
                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
                                      VK_ACCESS_SHADER_READ_BIT |
                                      VK_ACCESS_SHADER_WRITE_BIT |
+                                     VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
                                      VK_ACCESS_TRANSFER_READ_BIT |
                                      VK_ACCESS_TRANSFER_WRITE_BIT,
                 };
