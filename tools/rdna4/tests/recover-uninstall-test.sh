@@ -1334,6 +1334,7 @@ LOGS45="$WORK/logs45"
 SYS45="$WORK/sysroot45"
 mkdir -p "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS" \
          "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS" \
+         "$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS" \
          "$WORK/esp45/EFI/OC"
 cat > "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1353,6 +1354,15 @@ cat > "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/Info.plist" <<'P
 </dict></plist>
 PLIST
 printf 'va-bin' > "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
+cat > "$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.garnet.GarnetZinkGLDriver</string>
+  <key>CFBundleExecutable</key><string>GarnetZinkGLDriver</string>
+</dict></plist>
+PLIST
+printf 'zink-bin' > "$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver"
 cat > "$WORK/esp45/EFI/OC/config.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1434,10 +1444,14 @@ printf '%s\n' "$out45" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS45/Library/GPUBu
     || fail "Case 45 missing RESIDUAL_RESTRICTED_PATH for GarnetMetal.bundle"
 printf '%s\n' "$out45" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS45/Library/GPUBundles/GarnetVADriver.bundle" \
     || fail "Case 45 missing RESIDUAL_RESTRICTED_PATH for GarnetVADriver.bundle"
+printf '%s\n' "$out45" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle" \
+    || fail "Case 45 missing RESIDUAL_RESTRICTED_PATH for GarnetZinkGLDriver.bundle"
 [ -f "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ] \
     || fail "Case 45 must not touch restricted bundle subtree"
 [ -f "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver" ] \
     || fail "Case 45 must not touch restricted VA bundle subtree"
+[ -f "$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver" ] \
+    || fail "Case 45 must not touch restricted Zink GL bundle subtree"
 python3 -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); m = {e["BundlePath"]: e["Enabled"] for e in d["Kernel"]["Add"]}; assert m == {"Lilu.kext": True, "Garnet.kext": False, "GarnetAccel.kext": False}, m' \
     "$WORK/esp45/EFI/OC/config.plist" || fail "Case 45 did not disable Garnet Kernel.Add entries on ESP"
 grep -Fqx 'status=UNINSTALLED_WITH_RESIDUAL' "$LOGS45/recovery-complete.txt" \
@@ -1447,9 +1461,12 @@ grep -Fqx 'status=UNINSTALLED_WITH_RESIDUAL' "$LOGS45/recovery-complete.txt" \
 STATE46="$WORK/state46"
 LOGS46="$WORK/logs46"
 SYS46="$WORK/sysroot46"
-mkdir -p "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS"
+mkdir -p "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS" \
+         "$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS"
 cp "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"
 printf 'metal-bin' > "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"
+cp "$SYS45/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/Info.plist" "$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/Info.plist"
+printf 'zink-bin' > "$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver"
 cat > "$WORK/mock-ls-unrestricted" <<'SH'
 #!/usr/bin/env bash
 printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2"
@@ -1473,8 +1490,12 @@ GARNET_LOGS_DIR="$LOGS46" GARNET_SYSROOT="$SYS46" \
 [ "$rc46" -eq 3 ] || fail "Case 46 expected exit 3 for unrestricted-subtree Full SIP cleanup, got $rc46"
 [ -d "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents" ] || fail "Case 46 removed Contents dir itself"
 [ ! -e "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ] || fail "Case 46 did not clear unrestricted Contents/ payload"
+[ -d "$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents" ] || fail "Case 46 removed Zink GL Contents dir itself"
+[ ! -e "$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver" ] || fail "Case 46 did not clear unrestricted Zink GL Contents/ payload"
 printf '%s\n' "$out46" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS46/Library/GPUBundles/GarnetMetal.bundle" \
     || fail "Case 46 missing RESIDUAL_RESTRICTED_PATH output"
+printf '%s\n' "$out46" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS46/Library/GPUBundles/GarnetZinkGLDriver.bundle" \
+    || fail "Case 46 missing RESIDUAL_RESTRICTED_PATH output for GarnetZinkGLDriver.bundle"
 
 # Case 47: Watchdog timeout logs Garnet,BootState/BootReason/AgdcStatus/StageReachedName snapshot before reboot.
 STATE47="$WORK/state47"

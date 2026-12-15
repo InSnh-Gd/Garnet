@@ -917,6 +917,17 @@ elif mode == "check-opengl-uninstalled":
         assert not p.exists() and not p.is_symlink(), ("still present after uninstall", rel)
     trace = (base_arg / "trace").read_text()
     assert "launchctl unsetenv GARNET_GL_ZINK" in trace, trace
+elif mode == "add-zink-gl-bundle-payload":
+    zb = payload / "optional/GarnetZinkGLDriver.bundle"
+    shutil.rmtree(zb, ignore_errors=True)
+    kext(zb, "org.garnet.GarnetZinkGLDriver", "GarnetZinkGLDriver", version="0.3.0")
+    res = zb / "Contents/Resources"
+    res.mkdir(parents=True, exist_ok=True)
+    for lib in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib", "libgallium-27.0.0.dylib"):
+        p = res / lib
+        p.write_text(f"stub-{lib}\n")
+        p.chmod(0o755)
+    write_checksums(payload)
 elif mode == "add-afmf-payload":
     import json
     variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
@@ -2410,6 +2421,55 @@ SH
     [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new/.old-marker" ]
     [ ! -e "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/.old-marker" ]
     rm -rf "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new"
+
+    # 3d. Payload adding GarnetZinkGLDriver.bundle is blocked under Full SIP when bundle does not exist yet.
+    check add-zink-gl-bundle-payload
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-unrestricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --mode bootkc
+
+    # Install GarnetZinkGLDriver.bundle with FS unlock (0x0002), then verify restricted blocks and unrestricted swaps in-place under Full SIP.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
+        deploy install --mode bootkc
+    [ -f "$base/root/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver" ]
+
+    cat > "$sip_bin/ls-zink-restricted" <<'SH'
+#!/usr/bin/env bash
+case "$2" in
+    *GarnetZinkGLDriver.bundle*) printf 'drwxr-xr-x  3 root  wheel  restricted 96 Jan  1 00:00 %s\n' "$2" ;;
+    *) printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2" ;;
+esac
+SH
+    chmod 700 "$sip_bin/ls-zink-restricted"
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-zink-restricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --mode bootkc
+
+    printf 'old-zink\n' > "$base/root/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/.old-zink"
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-unrestricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy install --mode bootkc
+    [ -f "$base/root/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents.new/.old-zink" ]
+    [ ! -e "$base/root/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents/.old-zink" ]
+    rm -rf "$base/root/Library/GPUBundles/GarnetZinkGLDriver.bundle/Contents.new" \
+           "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new"
 
     # 4. Full SIP blocks uninstall when /Library/GPUBundles/GarnetMetal.bundle is present.
     before_check

@@ -128,9 +128,14 @@ check_gpubundles_sip_for_plan() {
     [ "$efi_only" -eq 0 ] || return 0
     local metal_dst="$R/Library/GPUBundles/$METAL_BUNDLE"
     local va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    local zink_dst="$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
     local payload_has_va=0
+    local payload_has_zink=0
     if [ -d "$work/optional/$VADRIVER_BUNDLE" ] || [ -L "$work/optional/$VADRIVER_BUNDLE" ]; then
         payload_has_va=1
+    fi
+    if [ -d "$work/optional/$ZINK_GL_BUNDLE" ] || [ -L "$work/optional/$ZINK_GL_BUNDLE" ]; then
+        payload_has_zink=1
     fi
     local swap_ctl=""
     swap_ctl=$(find_swap_garnetctl 2>/dev/null || :)
@@ -150,6 +155,14 @@ check_gpubundles_sip_for_plan() {
         fi
     elif [ -e "$va_dst" ] || [ -L "$va_dst" ]; then
         need_fs_unlock=1
+    fi
+
+    if [ "$payload_has_zink" -eq 1 ]; then
+        if [ ! -d "$zink_dst" ] || [ -L "$zink_dst" ]; then
+            need_fs_unlock=1
+        elif ! gpubundle_subtree_unrestricted "$zink_dst" || [ -z "$swap_ctl" ]; then
+            need_fs_unlock=1
+        fi
     fi
 
     if [ "$need_fs_unlock" -eq 1 ]; then
@@ -1408,9 +1421,14 @@ elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
 fi
 if [ "$has_zink_gl_bundle" -eq 1 ]; then
     zink_dst="$R/Library/GPUBundles/$ZINK_GL_BUNDLE"
-    install_item "$zink_bundle_src" "$zink_dst"
-    chmod -R u=rwX,go=rX "$zink_dst"
-    chmod 755 "$zink_dst" "$zink_dst/Contents" "$zink_dst/Contents/MacOS" \
+    install_gpubundle_inplace_or_replace "$zink_bundle_src" "$zink_dst" "MacOS/$ZINK_GL_EXECUTABLE"
+    if { [ -n "$R" ] && [ -z "${GARNET_CSRUTIL_BIN:-}" ] && [ -z "${GARNET_IOREG_BIN:-}" ]; } || sip_fs_protections_disabled; then
+        chmod -R u=rwX,go=rX "$zink_dst"
+        chmod 755 "$zink_dst"
+    else
+        chmod -R u=rwX,go=rX "$zink_dst/Contents"
+    fi
+    chmod 755 "$zink_dst/Contents" "$zink_dst/Contents/MacOS" \
         "$zink_dst/Contents/MacOS/$ZINK_GL_EXECUTABLE" "$zink_dst/Contents/Resources"
     chmod 644 "$zink_dst/Contents/Info.plist"
     for zres in libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib "$zink_bundle_gallium_lib"; do
