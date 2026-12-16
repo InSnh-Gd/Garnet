@@ -27,6 +27,7 @@ CORE_TESTS := \
   test-core-dynamic-render \
   test-core-hotpath-wiring \
   test-core-memory-managed \
+  test-core-mlx-wmma \
   test-core-pipeline-core \
   test-core-pipeline-wmma \
   test-core-res-sync \

@@ -730,14 +730,16 @@ static void gm_v4_extract_storage_slots(NSDictionary *meta, uint64_t storageSlot
             _fast.wmma.op_kind == GM_WMMA_OP_CONV_NHWC_FP32 && _fast.wmma.conv_info.eligible) {
             _mpsWmma = _fast.wmma.conv_info;
         }
+        (void)gm_mlx_wmma_classify_kernel(fname.UTF8String, &_v4Plan, NULL, &_mlxWmma);
     }
-    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s",
+    RDNA4LOG("RDNA4ComputePipelineState(v4) %p '%s': set0=%u bindless=%u push=%u..+%uB argTbl=%uB spec=%u sg=%u mlas=%u%s%s%s%s",
              (__bridge void *)self, fname.UTF8String, _v4Plan.nset0, _v4Plan.uses_bindless_heap,
              _v4Plan.push_range_offset, _v4Plan.push_range_size, sp->argument_table_size, sp->nspec,
              sp->required_subgroup_size, _v4Plan.uses_multi_level_rt,
              _wmmaFastPath ? " [wmma]" : "",
              _tracePipeline ? " [rt-pipeline:v4-triangle]" : "",
-             _mpsWmma.eligible ? " [mps-wmma]" : (_fast.wmma.eligible ? " [wmma-classified]" : ""));
+             _mpsWmma.eligible ? " [mps-wmma]" : (_fast.wmma.eligible ? " [wmma-classified]" : ""),
+             _mlxWmma.eligible ? " [mlx-wmma]" : "");
     return self;
 }
 - (void)rdna4BuildV4TriangleTrace:(NSData *)trace profile:(uint32_t)profile {
@@ -1709,6 +1711,7 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (const uint32_t *)rdna4V4ConstexprIndices { return _v4ConstexprIdx; }
 - (RDNA4LogDictionary *)rdna4V4LogDict { return _v4LogDict; }
 - (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo { return &_mpsWmma; }
+- (const gm_mlx_wmma_kernel_info_t *)rdna4MlxWmmaInfo { return &_mlxWmma; }
 - (uint32_t)pcSize { return _pcSize; }
 - (uint32_t)pcOffset { return _pcOff; }
 - (int)mode { return _mode; }
