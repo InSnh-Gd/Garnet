@@ -1695,7 +1695,20 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         _pendingSerialBarrier = NO;
     }
 
-    /* 1. Try native GFX12 WMMA fast path (MPS Conv2D or dedicated WMMA kernel) when eligible. */
+    /* 1a. Try MLX Metal 3 dense FP16/BF16 GEMM (`steel_gemm_fused_*`) native GFX12 WMMA fast path. */
+    if (!indirect && !exact && RDNA4R.coreDev.feats.cooperative_matrix && !RDNA4R.coreDev.is_ws) {
+        const gm_mlx_wmma_kernel_info_t *mlxInfo = [realPso rdna4MlxWmmaInfo];
+        if (gm_try_mlx_gemm_wmma(mlxInfo, &_st, _vkCmd, g, exact)) {
+            [self rdna4ResetComputeCache];
+            _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+            _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
+            _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
+            return;
+        }
+    }
+
+    /* 1b. Try native GFX12 WMMA fast path (MPS Conv2D or dedicated WMMA kernel) when eligible. */
     if (!indirect && !exact && RDNA4R.coreDev.feats.cooperative_matrix &&
         RDNA4R.pipeMgr.wmma_policy.enabled && !RDNA4R.pipeMgr.wmma_policy.is_ws) {
         const garnet_mps_wmma_kernel_info_t *convInfo =

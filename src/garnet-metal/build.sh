@@ -147,6 +147,7 @@ ${SCRIPT_DIR}/core/gm_texture_format.c
 ${SCRIPT_DIR}/core/gm_surface_display.c
 ${SCRIPT_DIR}/core/gm_shader_xlate.c
 ${SCRIPT_DIR}/core/gm_pipeline_core.c
+${SCRIPT_DIR}/core/gm_mlx_wmma.c
 ${SCRIPT_DIR}/core/gm_binding_encode.c
 ${SCRIPT_DIR}/core/gm_draw_dirty.c
 ${SCRIPT_DIR}/core/gm_command_sched.c
@@ -188,6 +189,7 @@ ${SCRIPT_DIR}/garnet_command_buffer.m
 ${SCRIPT_DIR}/garnet_counters.m
 ${SCRIPT_DIR}/garnet_logstate.m
 ${SCRIPT_DIR}/garnet_render_encoder.m
+${SCRIPT_DIR}/garnet_mlx_wmma.m
 ${SCRIPT_DIR}/garnet_compute_blit_encoder.m
 ${SCRIPT_DIR}/garnet_arguments.m
 ${SCRIPT_DIR}/garnet_argument_encoder.m

@@ -311,6 +311,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     RDNA4LogDictionary *_v4LogDict;
     garnet_mps_wmma_kernel_info_t _mpsWmma;
+    gm_mlx_wmma_kernel_info_t _mlxWmma;
     RDNA4ArgumentTables _argumentTables;
     rdna4_argument_scan_reflection_plan _scan;
     rdna4vft_reflection_t _vft;
@@ -403,6 +404,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const uint32_t *)rdna4V4ConstexprIndices;
 - (RDNA4LogDictionary *)rdna4V4LogDict GM_OBJC_DIRECT;
 - (const garnet_mps_wmma_kernel_info_t *)rdna4MpsWmmaInfo GM_OBJC_DIRECT;
+- (const gm_mlx_wmma_kernel_info_t *)rdna4MlxWmmaInfo GM_OBJC_DIRECT;
 - (uint32_t)pcSize;
 - (uint32_t)pcOffset;
 - (int)mode;

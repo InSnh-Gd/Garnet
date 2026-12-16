@@ -21,6 +21,7 @@
 #include "garnet_counters.m"
 #include "garnet_logstate.m"
 #include "garnet_render_encoder.m"
+#include "garnet_mlx_wmma.m"
 #include "garnet_compute_blit_encoder.m"
 #include "garnet_arguments.m"
 #include "garnet_argument_encoder.m"

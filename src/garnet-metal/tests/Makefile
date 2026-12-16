@@ -29,6 +29,7 @@ CORE_TESTS := \
   test-core-hazard \
   test-core-hotpath-wiring \
   test-core-memory-managed \
+  test-core-mlx-wmma \
   test-core-pipeline-core \
   test-core-pipeline-wmma \
   test-core-pretranslate \
