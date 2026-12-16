@@ -236,46 +236,24 @@ struct GarnetCLI {
         }
     }
 
-    private static func parseOCModes(_ parsed: ParsedArgs) throws -> (mode: OpenCoreMode, installMode: OpenCoreInstallMode) {
-        var installMode: OpenCoreInstallMode = .auxkc
-        var mode: OpenCoreMode = .full
-
-        if let rawMode = parsed.options["--mode"] {
-            if let im = OpenCoreInstallMode.parseCLI(rawMode) {
-                installMode = im
-            } else if let m = OpenCoreMode(rawValue: rawMode) {
-                mode = m
-            } else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Invalid --mode '\(rawMode)' (expected full, small, auxkc, or bootkc)"
-                ])
-            }
-        }
-        if let rawBar = parsed.options["--bar"] {
-            guard let m = OpenCoreMode(rawValue: rawBar) else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Invalid --bar '\(rawBar)' (expected full or small)"
-                ])
-            }
-            mode = m
-        }
-        if let imStr = parsed.options["--install-mode"] {
-            guard let im = OpenCoreInstallMode.parseCLI(imStr) else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Invalid --install-mode '\(imStr)' (expected auxkc or bootkc)"
-                ])
-            }
-            installMode = im
-        }
-        return (mode, installMode)
+    private static func parseOCModes(_ parsed: ParsedArgs, env: HostEnvironment) throws -> (mode: OpenCoreMode, installMode: OpenCoreInstallMode, autoDetectedInstallMode: Bool) {
+        return try SystemDiskInstaller.resolveCLIOCModes(
+            rawMode: parsed.options["--mode"],
+            rawBar: parsed.options["--bar"],
+            rawInstallMode: parsed.options["--install-mode"],
+            explicitBootKC: parsed.flags.contains("--bootkc"),
+            explicitAuxKC: parsed.flags.contains("--auxkc"),
+            env: env
+        )
     }
 
     private static func cmdValidateOC(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode"], boolFlags: ["--json"])
+        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--sysroot"], boolFlags: ["--bootkc", "--auxkc", "--json"])
         guard let cfgPath = parsed.options["--config"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "validate-oc requires --config <path>"])
         }
-        let (mode, installMode) = try parseOCModes(parsed)
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let (mode, installMode, _) = try parseOCModes(parsed, env: env)
         let amfiStr = parsed.options["--amfi"] ?? "legacy"
         guard let amfiMode = OpenCoreAMFIMode(rawValue: amfiStr) else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --amfi '\(amfiStr)' (expected anchor or legacy)"])
@@ -293,11 +271,19 @@ struct GarnetCLI {
     }
 
     private static func cmdConfigureOC(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--payload"], boolFlags: ["--seal-ssv", "--json"])
+        let parsed = try parse(
+            args,
+            valueFlags: ["--config", "--mode", "--bar", "--amfi", "--install-mode", "--payload", "--sysroot"],
+            boolFlags: ["--bootkc", "--auxkc", "--seal-ssv", "--keep-fs-sip-unlocked", "--json"]
+        )
         guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "configure-oc requires --config <EFI-or-config.plist>"])
         }
-        let (mode, installMode) = try parseOCModes(parsed)
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let (mode, installMode, autoDetectedInstallMode) = try parseOCModes(parsed, env: env)
+        if autoDetectedInstallMode && !parsed.flags.contains("--json") {
+            print("Auto-detected Full SIP BootKC host (preserving BootKC mode; pass --auxkc or --mode auxkc to switch to AuxKC).")
+        }
         var amfiMode: OpenCoreAMFIMode? = nil
         if let amfiStr = parsed.options["--amfi"] {
             guard let parsedAmfi = OpenCoreAMFIMode(rawValue: amfiStr) else {
@@ -315,7 +301,9 @@ struct GarnetCLI {
             amfiMode: amfiMode,
             payloadURL: payloadURL,
             sealSSV: parsed.flags.contains("--seal-ssv"),
-            installMode: installMode
+            installMode: installMode,
+            keepFsSipUnlockedForInstall: parsed.flags.contains("--keep-fs-sip-unlocked"),
+            env: env
         )
         if parsed.flags.contains("--json") {
             try emitJSON(result)
@@ -331,8 +319,14 @@ struct GarnetCLI {
             if let gPath = result.bootKCGarnetInstalledPath {
                 print("  BootKC Garnet.kext: \(gPath)")
             }
+            if let hPath = result.bootKCHdauInstalledPath {
+                print("  BootKC GarnetHDAU.kext: \(hPath)")
+            }
             if let aPath = result.bootKCAccelInstalledPath {
                 print("  BootKC GarnetAccel.kext: \(aPath)")
+            }
+            if let sPath = result.smcGarnetInstalledPath {
+                print("  SMCGarnetGPU.kext: \(sPath)")
             }
             if let recPath = result.recoverToolInstalledPath {
                 print("  Recovery Tool: \(recPath)")
@@ -342,6 +336,9 @@ struct GarnetCLI {
             }
             if let amfiPath = result.amfiAnchorInstalledPath {
                 print("  AMFIAnchor: \(amfiPath)")
+            }
+            for f in result.report.findings where f.severity == .warn {
+                print("  [WARN] \(f.keyPath): \(f.message)")
             }
         }
         return result.report.valid ? 0 : 5
@@ -495,7 +492,7 @@ struct GarnetCLI {
                 print("  DisplayPort UHBR:         \(show.dpUhbr ? "ON (default)" : "OFF")")
                 let vrrStr = show.vrrMode == 0 ? "off" : (show.vrrMode == 2 ? "force" : "standby (default)")
                 print("  Adaptive Sync / VRR:      \(vrrStr)")
-                print("  HDMI 2.1 FRL opt-in:      \(show.hdmiFrlOptIn ? "ON (pending HPO PHY)" : "OFF (default; HDMI 2.0 TMDS <= 600 MHz automatic)")")
+                print("  HDMI 2.1 FRL:             \(show.hdmiFrlOptIn ? "ON (default)" : "OFF (garnet-hdmi-frl=0)")")
             }
             return 0
         case "set":
@@ -684,7 +681,9 @@ struct GarnetCLI {
                 print("  Externalized Firmware Files: \(res.firmwareStagedCount) (\(GarnetPaths.firmwareDir))")
             }
             if res.legacyAuxKCKextsDetected {
-                print("  Legacy AuxKC Advisory: /Library/Extensions/Garnet*.kext present; remove old AuxKC install while SIP 0x0003 is active before flipping to 0x00000000.")
+                print(res.dryRun
+                    ? "  Legacy AuxKC Cleanup: /Library/Extensions/Garnet*.kext or AuxKC entries detected; will be automatically removed during BootKC install."
+                    : "  Legacy AuxKC Cleanup: automatically removed legacy /Library/Extensions/Garnet*.kext and stripped Garnet entries from AuxKC.")
             }
             print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
             let mediaExt = res.mediaExtension ?? DiagnosticsManager.collectMediaExtensionStatus(env: env)
@@ -768,6 +767,13 @@ struct GarnetCLI {
             let hdauStateSuffix = rep.hdauState.map { " (\($0))" } ?? ""
             print("Kexts Loaded: Garnet=\(garnetState), GarnetHDAU=\(rep.hdauLoaded)\(hdauStateSuffix), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded), SMCGarnetGPU=\(rep.smcLoaded)")
             print("Installed Version: \(rep.installedVersion ?? "none")")
+            if let runningVer = rep.loadedDriverVersion {
+                let buildSuffix = rep.loadedDriverBuild.map { " (build \($0))" } ?? ""
+                print("Running Kext Version: \(runningVer)\(buildSuffix)")
+                if rep.runningKextVersionMismatch {
+                    print("WARNING: Running kext version (\(runningVer)) differs from installed Data-volume payload (\(rep.installedVersion ?? "none")); update EFI/OC/Kexts/ or AuxKC and reboot so kernel and userspace versions match.")
+                }
+            }
             if let bs = rep.bootState {
                 let br = rep.bootReason.map { " (reason=\($0))" } ?? ""
                 let bt = rep.bootTimings.map { " | Timings: \($0)" } ?? ""

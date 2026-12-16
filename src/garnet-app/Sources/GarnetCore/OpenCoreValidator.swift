@@ -121,7 +121,9 @@ public struct OpenCoreConfigureResult: Codable, Equatable, Sendable {
     public let anchorInjectorInstalledPath: String?
     public let amfiAnchorInstalledPath: String?
     public let bootKCGarnetInstalledPath: String?
+    public let bootKCHdauInstalledPath: String?
     public let bootKCAccelInstalledPath: String?
+    public let smcGarnetInstalledPath: String?
     public let mode: OpenCoreMode
     public let amfiMode: OpenCoreAMFIMode
     public let installMode: OpenCoreInstallMode
@@ -136,7 +138,9 @@ public struct OpenCoreConfigureResult: Codable, Equatable, Sendable {
         anchorInjectorInstalledPath: String?,
         amfiAnchorInstalledPath: String?,
         bootKCGarnetInstalledPath: String? = nil,
+        bootKCHdauInstalledPath: String? = nil,
         bootKCAccelInstalledPath: String? = nil,
+        smcGarnetInstalledPath: String? = nil,
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode,
         installMode: OpenCoreInstallMode = .auxkc,
@@ -150,7 +154,9 @@ public struct OpenCoreConfigureResult: Codable, Equatable, Sendable {
         self.anchorInjectorInstalledPath = anchorInjectorInstalledPath
         self.amfiAnchorInstalledPath = amfiAnchorInstalledPath
         self.bootKCGarnetInstalledPath = bootKCGarnetInstalledPath
+        self.bootKCHdauInstalledPath = bootKCHdauInstalledPath
         self.bootKCAccelInstalledPath = bootKCAccelInstalledPath
+        self.smcGarnetInstalledPath = smcGarnetInstalledPath
         self.mode = mode
         self.amfiMode = amfiMode
         self.installMode = installMode
@@ -225,6 +231,7 @@ public enum OpenCoreValidator {
     public static let requiredCSRMask: UInt32 = 0x0003
     public static let unauthenticatedRootCSRBit: UInt32 = 0x0800
     public static let minimumLiluVersionForAMFIAnchor = "1.7.2"
+    public static let minimumVirtualSMCVersionForSMCGarnet = "1.3.8"
 
     public struct LiluVersionInfo: Equatable, Sendable {
         public let rawVersion: String
@@ -241,11 +248,19 @@ public enum OpenCoreValidator {
             self.isPrerelease = isPrerelease
         }
 
-        public var meetsMinimumForAMFIAnchor: Bool {
-            if major != 1 { return major > 1 }
-            if minor != 7 { return minor > 7 }
-            if patch != 2 { return patch > 2 }
+        public func isAtLeast(_ minMajor: Int, _ minMinor: Int, _ minPatch: Int) -> Bool {
+            if major != minMajor { return major > minMajor }
+            if minor != minMinor { return minor > minMinor }
+            if patch != minPatch { return patch > minPatch }
             return !isPrerelease
+        }
+
+        public var meetsMinimumForAMFIAnchor: Bool {
+            isAtLeast(1, 7, 2)
+        }
+
+        public var meetsMinimumForSMCGarnetVirtualSMC: Bool {
+            isAtLeast(1, 3, 8)
         }
     }
 
@@ -274,20 +289,25 @@ public enum OpenCoreValidator {
         )
     }
 
-    /// Read CFBundleShortVersionString from EFI/OC/Kexts/Lilu.kext/Contents/Info.plist (rejecting symlinks).
-    public static func readLiluVersion(inKextsDir kextsDir: URL) -> LiluVersionInfo? {
-        let liluURL = kextsDir.appendingPathComponent("Lilu.kext")
-        let contentsURL = liluURL.appendingPathComponent("Contents")
+    /// Read CFBundleShortVersionString from EFI/OC/Kexts/<bundleName>/Contents/Info.plist (rejecting symlinks).
+    public static func readKextVersion(named bundleName: String, inKextsDir kextsDir: URL) -> LiluVersionInfo? {
+        let kextURL = kextsDir.appendingPathComponent(bundleName)
+        let contentsURL = kextURL.appendingPathComponent("Contents")
         let plistURL = contentsURL.appendingPathComponent("Info.plist")
-        guard isRegularDir(at: liluURL), isRegularDir(at: contentsURL) else { return nil }
+        guard isRegularDir(at: kextURL), isRegularDir(at: contentsURL) else { return nil }
         var st = stat()
         guard lstat(plistURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
         guard let data = try? Data(contentsOf: plistURL, options: .mappedIfSafe),
               let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              let rawVer = dict["CFBundleShortVersionString"] as? String else {
+              let rawVer = (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) else {
             return nil
         }
         return parseSemanticVersion(rawVer)
+    }
+
+    /// Read CFBundleShortVersionString from EFI/OC/Kexts/Lilu.kext/Contents/Info.plist (rejecting symlinks).
+    public static func readLiluVersion(inKextsDir kextsDir: URL) -> LiluVersionInfo? {
+        readKextVersion(named: "Lilu.kext", inKextsDir: kextsDir)
     }
 
     /// Detect Apple macOS beta/seed builds (e.g. "25A5279m", "25G5012a") vs release builds (e.g. "25G332").
@@ -611,8 +631,8 @@ public enum OpenCoreValidator {
     // MARK: - Display, High-Refresh & HDR Options
 
     /// Display, high-refresh, HiDPI, and HDR10 options.
-    /// hdrEnabled, highRefreshSynth, hidpiScaler, dpUhbr default ON (10 bpc, VRR standby);
-    /// hdmiFrlOptIn defaults OFF (experimental HDMI 2.1 FRL > 600 MHz opt-in).
+    /// hdrEnabled, highRefreshSynth, hidpiScaler, dpUhbr, and hdmiFrlOptIn all default ON
+    /// (10 bpc, VRR standby, HDMI 2.1 FRL > 600 MHz enabled).
     public struct DisplayFeatureOptions: Codable, Equatable, Sendable {
         public var hdrEnabled: Bool
         public var linkBpcCap: Int
@@ -629,7 +649,7 @@ public enum OpenCoreValidator {
             hidpiScaler: Bool = true,
             dpUhbr: Bool = true,
             vrrMode: Int = 1,
-            hdmiFrlOptIn: Bool = false
+            hdmiFrlOptIn: Bool = true
         ) {
             self.hdrEnabled = hdrEnabled
             self.linkBpcCap = linkBpcCap
@@ -668,7 +688,7 @@ public enum OpenCoreValidator {
                 vrrMode = 1
             }
 
-            let frlOn = lastValue(in: ordered, prefix: "garnet-hdmi-frl=") == "1"
+            let frlOn = lastValue(in: ordered, prefix: "garnet-hdmi-frl=") != "0"
 
             return DisplayFeatureOptions(
                 hdrEnabled: !hdrAdvOff && !hdr10Off && !fb30Off && normBpc >= 10,
@@ -715,8 +735,8 @@ public enum OpenCoreValidator {
             if r.vrrMode != 1 {
                 tokens.append("garnet-vrr=\(r.vrrMode)")
             }
-            if r.hdmiFrlOptIn {
-                tokens.append("garnet-hdmi-frl=1")
+            if !r.hdmiFrlOptIn {
+                tokens.append("garnet-hdmi-frl=0")
             }
             return tokens
         }
@@ -1055,8 +1075,74 @@ public enum OpenCoreValidator {
         ("RDNA4Bringup.kext", "Retired legacy bringup kext; must be disabled/removed"),
         ("RDNA4FB.kext", "Retired legacy framebuffer kext; must be disabled/removed"),
         ("RDNA4Accel.kext", "Retired legacy accel kext; must be disabled/removed"),
-        ("Navi48Bringup.kext", "Retired Navi 48 bringup kext; must be disabled/removed")
+        ("Navi48Bringup.kext", "Retired Navi 48 bringup kext; must be disabled/removed"),
+        ("Navi48FB.kext", "Retired Navi 48 framebuffer kext; must be disabled/removed"),
+        ("Navi48Accel.kext", "Retired Navi 48 accel kext; must be disabled/removed")
     ]
+
+    /// Matches retired pre-Garnet legacy kexts (`RDNA4*.kext`, `*RDNA4*.kext`, `Navi48*.kext`).
+    private static func isRetiredLegacyKextName(_ baseName: String) -> Bool {
+        guard baseName.hasSuffix(".kext") else { return false }
+        return baseName.contains("RDNA4") || baseName.hasPrefix("Navi48")
+    }
+
+    /// Fail-closed ownership check for retired pre-Garnet kext bundles in `EFI/OC/Kexts/`.
+    private static func isRetiredLegacyBundleID(_ bundleID: String) -> Bool {
+        if bundleID.hasPrefix("org.garnet.") { return false }
+        return bundleID.hasPrefix("com.rdna4.")
+            || bundleID.hasPrefix("com.navi48.")
+            || bundleID.hasPrefix("com.hackintosh.RDNA4")
+            || bundleID.contains("RDNA4")
+    }
+
+    /// Removes retired legacy `*RDNA4*.kext` / `Navi48*.kext` entries from a baseline plist so
+    /// `GarnetRecover.efi [2]` and `restore` never re-inject deleted pre-Garnet kexts.
+    /// Returns `nil` when no legacy entries exist (preserving byte-for-byte baseline SHA).
+    private static func sanitizeBaselinePlistData(_ data: Data) -> Data? {
+        guard var root = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any],
+              var kernel = root["Kernel"] as? [String: Any],
+              var kernelAdd = kernel["Add"] as? [[String: Any]] else {
+            return nil
+        }
+        let originalCount = kernelAdd.count
+        kernelAdd.removeAll { entry in
+            let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+            return isRetiredLegacyKextName(base)
+        }
+        guard kernelAdd.count != originalCount else { return nil }
+        kernel["Add"] = kernelAdd
+        root["Kernel"] = kernel
+        return try? PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+    }
+
+    private static func removeRetiredLegacyESPKexts(
+        in kextsDir: URL,
+        recordArtifact: ((URL) throws -> Void)? = nil
+    ) throws -> [String] {
+        try rejectSymlink(at: kextsDir)
+        guard isRegularDir(at: kextsDir) else { return [] }
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: kextsDir, includingPropertiesForKeys: nil, options: [])) ?? []
+        var removed: [String] = []
+        for itemURL in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = itemURL.lastPathComponent
+            guard isRetiredLegacyKextName(name) else { continue }
+            try rejectSymlink(at: itemURL)
+            guard isRegularDir(at: itemURL) else { continue }
+            let plistURL = itemURL.appendingPathComponent("Contents/Info.plist")
+            try rejectSymlink(at: plistURL)
+            guard let data = try? Data(contentsOf: plistURL),
+                  let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let bid = dict["CFBundleIdentifier"] as? String,
+                  isRetiredLegacyBundleID(bid) else {
+                continue
+            }
+            try recordArtifact?(itemURL)
+            try fm.removeItem(at: itemURL)
+            removed.append(itemURL.path)
+        }
+        return removed
+    }
 
     private static let baseRequiredBootArgs: [String] = []
 
@@ -1209,17 +1295,27 @@ public enum OpenCoreValidator {
                     bootKCAccelEntry = entry
                 }
             }
+            var reportedForbidden = false
             for rule in forbiddenSystemKexts {
                 if installMode == .bootkc && (rule.pattern == "Garnet.kext" || rule.pattern == "GarnetHDAU.kext" || rule.pattern == "GarnetAccel.kext") {
                     continue
                 }
-                if (baseName == rule.pattern || baseName.hasPrefix("Navi48")) && enabled {
+                if baseName == rule.pattern && enabled {
                     findings.append(OpenCoreFinding(
                         severity: .error,
                         keyPath: "Kernel.Add[\(bundlePath)]",
                         message: "\(baseName) is enabled in OpenCore: \(rule.why)"
                     ))
+                    reportedForbidden = true
+                    break
                 }
+            }
+            if !reportedForbidden && enabled && isRetiredLegacyKextName(baseName) {
+                findings.append(OpenCoreFinding(
+                    severity: .error,
+                    keyPath: "Kernel.Add[\(bundlePath)]",
+                    message: "\(baseName) is enabled in OpenCore: Retired legacy RDNA4/Navi48 kext; must be disabled/removed"
+                ))
             }
         }
         if !findings.contains(where: { $0.keyPath.hasPrefix("Kernel.Add[") }) {
@@ -1600,6 +1696,7 @@ public enum OpenCoreValidator {
             ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
             ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
             ("garnet-multi-display", "automatic DP / HDMI multi-display (up to 4 displays)"),
+            ("garnet-hdmi-frl", "HDMI 2.1 Fixed Rate Link (FRL)"),
             ("garnet-mes-umq", "MES 12.1 user-mode graphics queue (UMQ)")
         ] {
             let lastTok = argTokens.last(where: { $0.hasPrefix("\(key)=") })
@@ -1709,7 +1806,7 @@ public enum OpenCoreValidator {
             ("garnet-hdr10", "HDR10 signaling"),
             ("garnet-scaler", "HiDPI scaled resolutions"),
             ("garnet-uhbr", "DisplayPort 2.1 UHBR link rates"),
-            ("garnet-hdmi-frl", "HDMI 2.1 FRL opt-in")
+            ("garnet-hdmi-frl", "HDMI 2.1 FRL")
         ] {
             for tok in argTokens where tok.hasPrefix("\(key)=") {
                 let val = String(tok.dropFirst(key.count + 1))
@@ -2055,7 +2152,8 @@ public enum OpenCoreValidator {
         sealSSV: Bool = false,
         installMode: OpenCoreInstallMode = .auxkc,
         keepFsSipUnlockedForInstall: Bool = false,
-        espAvailableCapacityOverrideBytes: Int64? = nil
+        espAvailableCapacityOverrideBytes: Int64? = nil,
+        env: HostEnvironment? = nil
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
@@ -2101,6 +2199,20 @@ public enum OpenCoreValidator {
             bootKCAccelSrc = candAccel
         }
 
+        // Optional SMCGarnetGPU.kext in payload: verify before mutating config.plist or EFI.
+        var smcGarnetSrc: URL?
+        if let payloadURL {
+            let candSMC = payloadURL.appendingPathComponent("optional/SMCGarnetGPU.kext")
+            var st = stat()
+            if lstat(candSMC.path, &st) == 0 {
+                try verifySMCGarnetKext(at: candSMC)
+                smcGarnetSrc = candSMC
+            }
+        }
+        let smcInEFI = kextsDir.appendingPathComponent("SMCGarnetGPU.kext")
+        try rejectSymlink(at: smcInEFI)
+        let hasSMCInEFI = isRegularDir(at: smcInEFI)
+
         let liluInEFI = kextsDir.appendingPathComponent("Lilu.kext")
         let amfiAnchorInEFI = kextsDir.appendingPathComponent("AMFIAnchor.kext")
         let injectorInEFI = kextsDir.appendingPathComponent("GarnetAnchorInjector.kext")
@@ -2110,7 +2222,16 @@ public enum OpenCoreValidator {
 
         let hasLiluInEFI = isRegularDir(at: liluInEFI)
         let liluVersion = hasLiluInEFI ? readLiluVersion(inKextsDir: kextsDir) : nil
+        let virtualSMCVersion = readKextVersion(named: "VirtualSMC.kext", inKextsDir: kextsDir)
         let hasValidLiluInEFI = (liluVersion?.meetsMinimumForAMFIAnchor == true)
+        var smcVersionWarnings: [String] = []
+        if let lv = liluVersion, !lv.meetsMinimumForAMFIAnchor {
+            smcVersionWarnings.append("Lilu.kext \(lv.rawVersion) < \(minimumLiluVersionForAMFIAnchor)")
+        }
+        if let vv = virtualSMCVersion, !vv.meetsMinimumForSMCGarnetVirtualSMC {
+            smcVersionWarnings.append("VirtualSMC.kext \(vv.rawVersion) < \(minimumVirtualSMCVersionForSMCGarnet)")
+        }
+        let smcDepsMeetMinimum = smcVersionWarnings.isEmpty
         let hasAmfiInPayload = amfiAnchorInPayload.map { isRegularDir(at: $0) } ?? false
         let hasAmfiInEFI = isRegularDir(at: amfiAnchorInEFI)
         let hasInjectorInPayload = injectorInPayload.map { isRegularDir(at: $0) } ?? false
@@ -2180,7 +2301,15 @@ public enum OpenCoreValidator {
             willInstallRecover = false
         }
 
-        applyKernelSettings(to: &root, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
+        let willStageSMCGarnet = applyKernelSettings(
+            to: &root,
+            mode: mode,
+            amfiMode: resolvedAmfiMode,
+            installMode: installMode,
+            smcGarnetAvailableInPayload: smcGarnetSrc != nil,
+            smcGarnetPresentOnESP: hasSMCInEFI,
+            smcDepsMeetMinimum: smcDepsMeetMinimum
+        )
         applyQuirks(to: &root, mode: mode)
         applySecurityAndNVRAM(
             to: &root,
@@ -2235,6 +2364,9 @@ public enum OpenCoreValidator {
             espArtifactPairs.append((hSrc, kextsDir.appendingPathComponent("GarnetHDAU.kext")))
             espArtifactPairs.append((aSrc, kextsDir.appendingPathComponent("GarnetAccel.kext")))
         }
+        if willStageSMCGarnet, let smcSrc = smcGarnetSrc {
+            espArtifactPairs.append((smcSrc, smcInEFI))
+        }
         let configGrowthBytes = max(Int64(0), Int64(newData.count) - Int64(rawData.count))
         let configBackupBytes = Int64(rawData.count) + (willWriteBaseline ? Int64(rawData.count) : Int64(0))
         _ = try checkESPFreeSpace(
@@ -2247,16 +2379,26 @@ public enum OpenCoreValidator {
         let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
         var baselineRecordedPath: String?
         if fm.fileExists(atPath: baselineURL.path) {
+            if let existingBaseline = try? Data(contentsOf: baselineURL),
+               let sanitizedBaseline = sanitizeBaselinePlistData(existingBaseline) {
+                try sanitizedBaseline.write(to: baselineURL, options: .atomic)
+            }
             baselineRecordedPath = baselineURL.path
         } else if !wasAlreadyGarnetConfigured {
-            try rawData.write(to: baselineURL, options: .atomic)
+            let baselineOut = sanitizeBaselinePlistData(rawData) ?? rawData
+            try baselineOut.write(to: baselineURL, options: .atomic)
             baselineRecordedPath = baselineURL.path
         }
 
         // Snapshot any EFI/OC/{Kexts,Tools} items we are about to mutate so we can roll back atomically on error.
         let stageBackupDir = fm.temporaryDirectory.appendingPathComponent("garnet-oc-rollback-\(UUID().uuidString)")
         try fm.createDirectory(at: stageBackupDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: stageBackupDir) }
+        var keepStageBackupDir = false
+        defer {
+            if !keepStageBackupDir {
+                try? fm.removeItem(at: stageBackupDir)
+            }
+        }
         var efiJournal: [(target: URL, backup: URL?)] = []
         func recordEFIArtifact(_ target: URL) throws {
             try rejectSymlink(at: target)
@@ -2268,15 +2410,35 @@ public enum OpenCoreValidator {
                 efiJournal.append((target, nil))
             }
         }
-        func rollbackEFIArtifacts() {
+        func rollbackEFIArtifacts() -> [String] {
+            var failures: [String] = []
             for item in efiJournal.reversed() {
-                try? fm.removeItem(at: item.target)
+                if fm.fileExists(atPath: item.target.path) {
+                    do {
+                        try fm.removeItem(at: item.target)
+                    } catch {
+                        failures.append("remove \(item.target.path): \(error.localizedDescription)")
+                        continue
+                    }
+                }
                 if let bak = item.backup {
-                    try? fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? fm.copyItem(at: bak, to: item.target)
+                    do {
+                        try fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try fm.copyItem(at: bak, to: item.target)
+                    } catch {
+                        failures.append("restore \(item.target.path): \(error.localizedDescription)")
+                    }
                 }
             }
-            try? rawData.write(to: configURL, options: .atomic)
+            do {
+                try rawData.write(to: configURL, options: .atomic)
+            } catch {
+                failures.append("restore \(configURL.path): \(error.localizedDescription)")
+            }
+            if !failures.isEmpty {
+                keepStageBackupDir = true
+            }
+            return failures
         }
 
         var kextInstalledPath: String?
@@ -2284,7 +2446,9 @@ public enum OpenCoreValidator {
         var anchorInjectorInstalledPath: String?
         var amfiAnchorInstalledPath: String?
         var bootKCGarnetInstalledPath: String?
+        var bootKCHdauInstalledPath: String?
         var bootKCAccelInstalledPath: String?
+        var smcGarnetInstalledPath: String?
         let report: OpenCoreReport
 
         do {
@@ -2329,22 +2493,112 @@ public enum OpenCoreValidator {
                 try recordEFIArtifact(aDst)
                 if fm.fileExists(atPath: gDst.path) { try fm.removeItem(at: gDst) }
                 try fm.copyItem(at: gSrc, to: gDst)
+                SystemDiskInstaller.stripQuarantineXattr(at: gDst)
                 if fm.fileExists(atPath: hDst.path) { try fm.removeItem(at: hDst) }
                 try fm.copyItem(at: hSrc, to: hDst)
+                SystemDiskInstaller.stripQuarantineXattr(at: hDst)
                 if fm.fileExists(atPath: aDst.path) { try fm.removeItem(at: aDst) }
                 try fm.copyItem(at: aSrc, to: aDst)
+                SystemDiskInstaller.stripQuarantineXattr(at: aDst)
                 bootKCGarnetInstalledPath = gDst.path
+                bootKCHdauInstalledPath = hDst.path
                 bootKCAccelInstalledPath = aDst.path
+            } else if installMode == .auxkc {
+                // Switching BootKC -> AuxKC: remove orphaned verified BootKC kext bundles from EFI/OC/Kexts/.
+                for (name, bid) in [
+                    ("Garnet.kext", SystemDiskInstaller.garnetBundleID),
+                    ("GarnetHDAU.kext", SystemDiskInstaller.hdauBundleID),
+                    ("GarnetAccel.kext", SystemDiskInstaller.accelBundleID)
+                ] {
+                    let kextURL = kextsDir.appendingPathComponent(name)
+                    try rejectSymlink(at: kextURL)
+                    if isRegularDir(at: kextURL), hasVerifiedBundleID(at: kextURL, expectedBundleIDs: [bid]) {
+                        try recordEFIArtifact(kextURL)
+                        try fm.removeItem(at: kextURL)
+                    }
+                }
             }
 
-            try newData.write(to: configURL, options: .atomic)
-            report = try validate(configURL: configURL, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
-            guard report.valid else {
-                let issues = report.findings.filter { $0.severity == .error }.map { "\($0.keyPath): \($0.message)" }.joined(separator: "; ")
-                throw OpenCoreConfigureError.failed("Post-write validation failed (restored original EFI files and config.plist): \(issues)")
+            if willStageSMCGarnet, let smcSrc = smcGarnetSrc {
+                try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+                try recordEFIArtifact(smcInEFI)
+                if fm.fileExists(atPath: smcInEFI.path) { try fm.removeItem(at: smcInEFI) }
+                try fm.copyItem(at: smcSrc, to: smcInEFI)
+                SystemDiskInstaller.stripQuarantineXattr(at: smcInEFI)
+                smcGarnetInstalledPath = smcInEFI.path
             }
+
+            _ = try removeRetiredLegacyESPKexts(in: kextsDir, recordArtifact: recordEFIArtifact)
+
+            try newData.write(to: configURL, options: .atomic)
+            let postReport = try validate(configURL: configURL, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
+            guard postReport.valid else {
+                let issues = postReport.findings.filter { $0.severity == .error }.map { "\($0.keyPath): \($0.message)" }.joined(separator: "; ")
+                throw OpenCoreConfigureError.failed("Post-write validation failed: \(issues)")
+            }
+            var mergedFindings = postReport.findings
+            if smcGarnetSrc != nil && !smcDepsMeetMinimum {
+                mergedFindings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "Kernel.Add[SMCGarnetGPU]",
+                    message: "SMCGarnetGPU.kext was not auto-enabled because EFI kext dependency version is below minimum (\(smcVersionWarnings.joined(separator: "; "))). Update Lilu.kext (>= \(minimumLiluVersionForAMFIAnchor)) and VirtualSMC.kext (>= \(minimumVirtualSMCVersionForSMCGarnet)) before enabling SMCGarnetGPU.kext."
+                ))
+            }
+            if installMode == .bootkc, let env {
+                let bundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+                    env: env,
+                    payloadURL: payloadURL,
+                    installMode: .bootkc
+                )
+                if !bundleState.metalBundlePresent {
+                    mergedFindings.append(OpenCoreFinding(
+                        severity: keepFsSipUnlockedForInstall ? .info : .warn,
+                        keyPath: "System.BootKC[DataVolume]",
+                        message: keepFsSipUnlockedForInstall
+                            ? "GarnetMetal.bundle is not installed on the system Data volume yet; FS-SIP remains unlocked (0x0002) so you can run 'sudo garnetctl install --mode bootkc' before re-locking Full SIP."
+                            : "GarnetMetal.bundle is not installed on the system Data volume yet, while OpenCore is configured with Full SIP (0x00000000). Run 'sudo garnetctl install --mode bootkc' BEFORE rebooting into Full SIP, or pass --keep-fs-sip-unlocked so /Library/GPUBundles stays writable."
+                    ))
+                } else if payloadURL != nil && !bundleState.matchesCurrentPayload {
+                    mergedFindings.append(OpenCoreFinding(
+                        severity: .warn,
+                        keyPath: "System.BootKC[VersionMismatch]",
+                        message: "Mixed-generation warning: installed Data-volume GarnetMetal.bundle (\(bundleState.installedVersion ?? "unknown")) does not match this payload (\(bundleState.payloadVersion ?? "unknown")). Run 'sudo garnetctl install --mode bootkc'\(keepFsSipUnlockedForInstall ? "" : " before locking Full SIP (0x00000000)") so userspace Metal/Vulkan/firmware stay matched with EFI/OC/Kexts/."
+                    ))
+                }
+                let legacyKextsPresent = ["Garnet.kext", "GarnetHDAU.kext", "GarnetAccel.kext"].filter {
+                    fm.fileExists(atPath: env.url(forSystemPath: "\(SystemDiskInstaller.extensionsDir)/\($0)").path)
+                }
+                if !legacyKextsPresent.isEmpty {
+                    mergedFindings.append(OpenCoreFinding(
+                        severity: .warn,
+                        keyPath: "System.BootKC[LegacyAuxKC]",
+                        message: "Legacy AuxKC kext(s) still exist in /Library/Extensions (\(legacyKextsPresent.joined(separator: ", "))). Run 'sudo garnetctl install --mode bootkc' while FS-SIP is unlocked to automatically remove them and strip Garnet entries from AuxKC before re-locking Full SIP (0x00000000)."
+                    ))
+                }
+            }
+            let errCount = mergedFindings.filter { $0.severity == .error }.count
+            let warnCount = mergedFindings.filter { $0.severity == .warn }.count
+            report = OpenCoreReport(
+                configPath: postReport.configPath,
+                mode: postReport.mode,
+                amfiMode: postReport.amfiMode,
+                installMode: postReport.installMode,
+                valid: errCount == 0,
+                errorCount: errCount,
+                warnCount: warnCount,
+                findings: mergedFindings,
+                readOnlyVerified: postReport.readOnlyVerified
+            )
         } catch {
-            rollbackEFIArtifacts()
+            let rollbackFailures = rollbackEFIArtifacts()
+            if !rollbackFailures.isEmpty {
+                throw OpenCoreConfigureError.failed(
+                    "\(error) [INCOMPLETE ROLLBACK — preserved original EFI artifact backups at \(stageBackupDir.path); rollback errors: \(rollbackFailures.joined(separator: "; "))]"
+                )
+            }
+            if let ocErr = error as? OpenCoreConfigureError {
+                throw OpenCoreConfigureError.failed("\(ocErr.description) (restored original EFI files and config.plist)")
+            }
             throw error
         }
 
@@ -2357,7 +2611,9 @@ public enum OpenCoreValidator {
             anchorInjectorInstalledPath: anchorInjectorInstalledPath,
             amfiAnchorInstalledPath: amfiAnchorInstalledPath,
             bootKCGarnetInstalledPath: bootKCGarnetInstalledPath,
+            bootKCHdauInstalledPath: bootKCHdauInstalledPath,
             bootKCAccelInstalledPath: bootKCAccelInstalledPath,
+            smcGarnetInstalledPath: smcGarnetInstalledPath,
             mode: mode,
             amfiMode: resolvedAmfiMode,
             installMode: installMode,
@@ -2406,7 +2662,8 @@ public enum OpenCoreValidator {
                 guard obj is [String: Any] else {
                     throw OpenCoreConfigureError.failed("Backup plist is not a valid dictionary: \(srcBackup.path)")
                 }
-                try bakData.write(to: configURL, options: .atomic)
+                let outData = (backupURL == nil) ? (sanitizeBaselinePlistData(bakData) ?? bakData) : bakData
+                try outData.write(to: configURL, options: .atomic)
                 restoredFrom = srcBackup.path
             } else {
                 effectiveStripOnly = true
@@ -2449,6 +2706,7 @@ public enum OpenCoreValidator {
         if try removeVerifiedKextIfPresent(at: smcGarnetURL, expectedBundleID: "org.garnet.smc") {
             removed.append(smcGarnetURL.path)
         }
+        removed.append(contentsOf: try removeRetiredLegacyESPKexts(in: kextsDir))
         let recoverToolURL = toolsDir.appendingPathComponent(recoverToolFilename)
         try rejectSymlink(at: recoverToolURL)
         if fm.fileExists(atPath: recoverToolURL.path) {
@@ -2623,15 +2881,58 @@ public enum OpenCoreValidator {
         })
     }
 
+    private static func hasVerifiedBundleID(at kextURL: URL, expectedBundleIDs: Set<String>) -> Bool {
+        let plistURL = kextURL.appendingPathComponent("Contents/Info.plist")
+        var st = stat()
+        guard lstat(plistURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return false }
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let bid = dict["CFBundleIdentifier"] as? String else {
+            return false
+        }
+        return expectedBundleIDs.contains(bid)
+    }
+
+    private static func verifySMCGarnetKext(at kextURL: URL) throws {
+        try rejectSymlink(at: kextURL)
+        guard isRegularDir(at: kextURL) else {
+            throw OpenCoreConfigureError.failed("SMCGarnetGPU.kext bundle missing or not a directory: \(kextURL.path)")
+        }
+        let plistURL = kextURL.appendingPathComponent("Contents/Info.plist")
+        try rejectSymlink(at: plistURL)
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Cannot parse Info.plist for SMCGarnetGPU.kext: \(kextURL.path)")
+        }
+        guard (dict["CFBundleIdentifier"] as? String) == "org.garnet.smc",
+              (dict["CFBundleExecutable"] as? String) == "SMCGarnetGPU" else {
+            throw OpenCoreConfigureError.failed("Invalid SMCGarnetGPU.kext Info.plist identity at \(kextURL.path)")
+        }
+        let execURL = kextURL.appendingPathComponent("Contents/MacOS/SMCGarnetGPU")
+        try rejectSymlink(at: execURL)
+        var st = stat()
+        guard lstat(execURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw OpenCoreConfigureError.failed("SMCGarnetGPU.kext executable missing or not a regular file: \(execURL.path)")
+        }
+        guard let libs = dict["OSBundleLibraries"] as? [String: Any],
+              libs["as.vit9696.Lilu"] != nil,
+              libs["as.vit9696.VirtualSMC"] != nil,
+              !libs.keys.contains(where: { $0.hasPrefix("org.garnet.") }) else {
+            throw OpenCoreConfigureError.failed("SMCGarnetGPU.kext OSBundleLibraries must require Lilu + VirtualSMC and never link org.garnet.*")
+        }
+    }
+
     private static func removeVerifiedKextIfPresent(at kextURL: URL, expectedBundleID: String) throws -> Bool {
+        try removeVerifiedKextIfPresent(at: kextURL, expectedBundleIDs: [expectedBundleID])
+    }
+
+    private static func removeVerifiedKextIfPresent(at kextURL: URL, expectedBundleIDs: Set<String>) throws -> Bool {
         try rejectSymlink(at: kextURL)
         let fm = FileManager.default
         guard isRegularDir(at: kextURL) else { return false }
         let plistURL = kextURL.appendingPathComponent("Contents/Info.plist")
         try rejectSymlink(at: plistURL)
-        guard let data = try? Data(contentsOf: plistURL),
-              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              (dict["CFBundleIdentifier"] as? String) == expectedBundleID else {
+        guard hasVerifiedBundleID(at: kextURL, expectedBundleIDs: expectedBundleIDs) else {
             return false
         }
         try fm.removeItem(at: kextURL)
@@ -2697,12 +2998,16 @@ public enum OpenCoreValidator {
         root["Misc"] = misc
     }
 
+    @discardableResult
     private static func applyKernelSettings(
         to root: inout [String: Any],
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode,
-        installMode: OpenCoreInstallMode = .auxkc
-    ) {
+        installMode: OpenCoreInstallMode = .auxkc,
+        smcGarnetAvailableInPayload: Bool = false,
+        smcGarnetPresentOnESP: Bool = false,
+        smcDepsMeetMinimum: Bool = true
+    ) -> Bool {
         var kernel = (root["Kernel"] as? [String: Any]) ?? [:]
         var kernelAdd = (kernel["Add"] as? [[String: Any]]) ?? []
         var foundCompat = false
@@ -2711,7 +3016,7 @@ public enum OpenCoreValidator {
             let bundlePath = (kernelAdd[idx]["BundlePath"] as? String) ?? ""
             let baseName = (bundlePath as NSString).lastPathComponent
 
-            if forbiddenSystemKexts.contains(where: { baseName == $0.pattern }) || baseName.hasPrefix("Navi48") {
+            if forbiddenSystemKexts.contains(where: { baseName == $0.pattern }) || isRetiredLegacyKextName(baseName) {
                 kernelAdd[idx]["Enabled"] = false
             }
 
@@ -2758,10 +3063,67 @@ public enum OpenCoreValidator {
             kernelAdd = arrangeAMFIAnchorEntries(in: kernelAdd)
         }
 
+        // Optional SMCGarnetGPU.kext auto-staging & upgrade:
+        // - If Lilu.kext and VirtualSMC.kext are both enabled (and ordered Lilu < VirtualSMC),
+        //   automatically stage/upgrade SMCGarnetGPU.kext and place it enabled immediately after VirtualSMC.kext.
+        // - If SMCGarnetGPU.kext already exists on ESP or in Kernel.Add (e.g. upgrade from 0.2.6b3)
+        //   without Lilu + VirtualSMC enabled, still upgrade the bundle on ESP while keeping Enabled = false.
+        var shouldStageSMCGarnet = false
+        if smcGarnetAvailableInPayload {
+            let liluIdx = kernelAdd.firstIndex { entry in
+                let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                return base == "Lilu.kext" && (entry["Enabled"] as? Bool) == true
+            }
+            let virtualSMCIdx = kernelAdd.firstIndex { entry in
+                let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                return base == "VirtualSMC.kext" && (entry["Enabled"] as? Bool) == true
+            }
+            let hasExistingSMCEntry = kernelAdd.contains { entry in
+                (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent == "SMCGarnetGPU.kext"
+            }
+            let canEnableSMC: Bool
+            if smcDepsMeetMinimum, let li = liluIdx, let vi = virtualSMCIdx, li < vi {
+                canEnableSMC = true
+            } else {
+                canEnableSMC = false
+            }
+
+            if canEnableSMC {
+                shouldStageSMCGarnet = true
+                kernelAdd.removeAll { entry in
+                    (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent == "SMCGarnetGPU.kext"
+                }
+                if let insertAfter = kernelAdd.firstIndex(where: { entry in
+                    let base = (((entry["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                    return base == "VirtualSMC.kext" && (entry["Enabled"] as? Bool) == true
+                }) {
+                    let smcEntry: [String: Any] = [
+                        "Arch": "x86_64",
+                        "BundlePath": "SMCGarnetGPU.kext",
+                        "Comment": "Garnet RDNA 4 VirtualSMC GPU sensor plugin",
+                        "Enabled": true,
+                        "ExecutablePath": "Contents/MacOS/SMCGarnetGPU",
+                        "MaxKernel": "25.99.99",
+                        "MinKernel": "20.0.0",
+                        "PlistPath": "Contents/Info.plist"
+                    ]
+                    kernelAdd.insert(smcEntry, at: insertAfter + 1)
+                }
+            } else if smcGarnetPresentOnESP || hasExistingSMCEntry {
+                shouldStageSMCGarnet = true
+                for idx in kernelAdd.indices {
+                    let base = (((kernelAdd[idx]["BundlePath"] as? String) ?? "") as NSString).lastPathComponent
+                    if base == "SMCGarnetGPU.kext" {
+                        kernelAdd[idx]["Enabled"] = false
+                    }
+                }
+            }
+        }
+
         if installMode == .bootkc {
             // Enforce exact BootKC order:
             // Lilu -> AMFIAnchor -> GarnetAnchorInjector -> (preserved user kexts)
-            // -> GarnetPCIBarCompat (Full-BAR only) -> Garnet -> GarnetAccel.
+            // -> GarnetPCIBarCompat (Full-BAR only) -> Garnet -> GarnetHDAU -> GarnetAccel.
             var compatEntryForBootKC: [String: Any]?
             if mode == .full {
                 for entry in kernelAdd {
@@ -2819,6 +3181,7 @@ public enum OpenCoreValidator {
         kernel["Add"] = kernelAdd
         kernel["Quirks"] = quirks
         root["Kernel"] = kernel
+        return shouldStageSMCGarnet
     }
 
     private static func darwinMajorVersion(from kernelStr: String) -> Int? {
@@ -2947,6 +3310,7 @@ public enum OpenCoreValidator {
                     || base == "GarnetHDAU.kext"
                     || base == "GarnetAccel.kext"
                     || base == "SMCGarnetGPU.kext"
+                    || isRetiredLegacyKextName(base)
             }
             kernel["Add"] = kernelAdd
             root["Kernel"] = kernel
@@ -2965,26 +3329,15 @@ public enum OpenCoreValidator {
            var nvramAdd = nvram["Add"] as? [String: Any],
            var bootDict = nvramAdd[nvramBootGUID] as? [String: Any],
            let existing = bootDict["boot-args"] as? String {
-            let stripPrefixes = [
-                "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
-                "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
-                "garnet-apps=", "garnet-apps-all=", "garnet-apps-allowlist=", "garnet-full-bar=", "garnet-aux=",
-                "garnet-rebar-compat=", "garnet-vcn=", "garnet-vcn-dpg=", "garnet-vt=", "garnet-gva=", "garnet-gl=",
-                "garnet-watchdog=", "garnet-webkitgpu=", "garnet-hpd-recover=", "garnet-idle-dpm=",
-                "garnet-idle-clamp=", "garnet-uclk-pin=", "garnet-synth-modes=", "garnet-cold-post=",
-                "garnet-pcie-atomic=", "garnet-fams2=", "garnet-mall=", "garnet-dpms=", "garnet-irq-wait=",
-                "garnet-vbl-irq=", "garnet-gfx-cg=", "garnet-det0=", "garnet-dcc=", "garnet-async-compute=",
-                "garnet-hwcursor=", "garnet-hugepage=", "garnet-pdb0=", "garnet-syssleep=", "garnet-row120=",
-                "garnet-pat-wc=", "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
-                "garnet-audio=", "garnet-vrr=", "garnet-hdmi-frl=",
-                "garnet-jpeg=", "garnet-mst=", "garnet-odm=", "garnet-mes-umq=",
-                "garnet-bootkc=", "garnet-fanctl=", "garnet-smc-fans=", "garnet-smc-gpus=",
-                multiDisplayBootArgPrefix,
-                legacyDualDisplayBootArgPrefix,
-                "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
-            ] + powerManagedPrefixes + legacyManualMultiDisplayPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
-                !stripPrefixes.contains(where: { tok.hasPrefix($0) })
+                if tok == "garnet" || tok.hasPrefix("garnet=") || tok.hasPrefix("garnet-") {
+                    return false
+                }
+                if tok.hasPrefix("rdna4-") || tok.hasPrefix("rdna4bringup")
+                    || tok.hasPrefix("navi48-") || tok.hasPrefix("navi48bringup") {
+                    return false
+                }
+                return true
             }
             bootDict["boot-args"] = kept.joined(separator: " ")
             nvramAdd[nvramBootGUID] = bootDict
@@ -3071,16 +3424,22 @@ public enum OpenCoreValidator {
         powerOptions: PowerFeatureOptions = PowerFeatureOptions()
     ) -> String {
         let managedPrefixes = [
-            "garnet=", "garnet-interrupts=", "garnet-stage=", "garnet-native=",
-            "garnet-metal=", "garnet-metal-disp=", "garnet-metal-ws=", "garnet-multisession=",
-            "garnet-apps=", "garnet-apps-all=", "garnet-full-bar=", "garnet-aux=",
-            "garnet-rebar-compat=", "amfi=", "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
+            "garnet-stage=", "garnet-apps-all=",
+            "amfi=", "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
         ] + powerManagedPrefixes
+        let redundantDefaultOnOrRetiredTokens: Set<String> = [
+            "garnet=1", "garnet-interrupts=1", "garnet-native=1",
+            "garnet-metal=1", "garnet-metal-disp=1", "garnet-metal-ws=1",
+            "garnet-multisession=1", "garnet-apps=1", "garnet-apps-all",
+            "garnet-full-bar=1", "garnet-aux=1", "garnet-rebar-compat=1",
+            "garnet-dual-display=1", "garnet-multi-display=1", "garnet-hdmi-frl=1"
+        ]
         var kept: [String] = []
         for raw in existing.split(whereSeparator: { $0.isWhitespace }) {
             let tok = String(raw)
             if tok == "-radvesa" { continue }
             if mode == .full && (tok == "npci=0x2000" || tok == "npci=0x3000") { continue }
+            if redundantDefaultOnOrRetiredTokens.contains(tok) { continue }
             if managedPrefixes.contains(where: { tok.hasPrefix($0) }) { continue }
             kept.append(tok)
         }
@@ -3120,7 +3479,7 @@ public enum OpenCoreValidator {
             csrLineFull = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
             csrLineSmall = "csr-active-config = <00000000>  (0x0000, Full SIP ON, SSV sealed)"
         case .auxkc:
-            kextPlacementStep = "NEVER put Garnet.kext or GarnetAccel.kext inside EFI/OC/Kexts/."
+            kextPlacementStep = "NEVER put Garnet.kext, GarnetHDAU.kext, or GarnetAccel.kext inside EFI/OC/Kexts/."
             csrLineFull = "csr-active-config = <03000000>  (0x0003, SSV sealed)"
             csrLineSmall = "csr-active-config = <03000000>  (0x0003, SSV sealed, or bitwise-OR 0x0003 with existing SIP bits)"
         }
@@ -3215,7 +3574,7 @@ public enum OpenCoreValidator {
           - garnet-audio=1 / =0   DCN 4.0.1 DisplayPort/HDMI display audio output (default ON; =0 disables).
           - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
           - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.
-          - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
+          - garnet-hdmi-frl=0     Disables default-ON HDMI 2.1 Fixed Rate Link (FRL) modeset (falls back to HDMI 2.0 TMDS <= 600 MHz).
           - garnet-multi-display=0 Disables default-ON automatic DP / HDMI multi-display (up to 4 displays; legacy alias garnet-dual-display=0 is still accepted; single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
           - garnet-dmubcmd=0      Disables DMUB display command submission independently (overrides default-ON garnet-multi-display).
         """

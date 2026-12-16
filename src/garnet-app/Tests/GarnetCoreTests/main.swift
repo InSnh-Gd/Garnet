@@ -582,6 +582,7 @@ struct GarnetCoreTestsRunner {
         </dict>
         """
         try writeDummyBundle(at: payload.appendingPathComponent("Garnet.kext"), bid: "org.garnet.driver", exec: "Garnet", ver: version)
+        try writeDummyBundle(at: payload.appendingPathComponent("GarnetHDAU.kext"), bid: "org.garnet.hdau", exec: "GarnetHDAU", ver: version)
         try writeDummyBundle(at: vDir.appendingPathComponent("GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", ver: version, extraDictXML: accelPersonalities)
         try writeDummyBundle(at: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext"), bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat", ver: "1.0.0")
 
@@ -750,6 +751,7 @@ struct GarnetCoreTestsRunner {
         var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
+        var omitBundleIDsInKmutilCreate: Set<String> = []
         var failChmodPathSuffix: String? = nil
         var failGarnetTest = false
         var nvramWatchdogValue: String?
@@ -998,9 +1000,11 @@ struct GarnetCoreTestsRunner {
                             let kPath = arguments[idx + 1]
                             let bid: String
                             if kPath.hasSuffix("/Garnet.kext") { bid = "org.garnet.driver" }
+                            else if kPath.hasSuffix("/GarnetHDAU.kext") { bid = "org.garnet.hdau" }
                             else if kPath.hasSuffix("/GarnetAccel.kext") { bid = "org.garnet.accel" }
                             else if let fk = foreignAuxKexts.first(where: { kPath.hasSuffix($0.bundlePath) }) { bid = fk.bundleID }
                             else { bid = "org.unknown.\(idx)" }
+                            if omitBundleIDsInKmutilCreate.contains(bid) { continue }
                             pListEntries.append("<dict><key>CFBundleIdentifier</key><string>\(bid)</string><key>_PrelinkBundlePath</key><string>\(kPath)</string></dict>")
                         }
                         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>_PrelinkInfoDictionary</key><array>\(pListEntries.joined())</array></dict></plist>\n"
@@ -2107,6 +2111,40 @@ struct GarnetCoreTestsRunner {
               && fm.fileExists(atPath: ocDir.appendingPathComponent("Kexts/Lilu.kext").path)
               && fm.fileExists(atPath: ocDir.appendingPathComponent("Kexts/AMFIAnchor.kext").path))
 
+        // 5b. Retired legacy *RDNA4*.kext / Navi48*.kext validation, ESP cleanup on configure, and baseline sanitization
+        let legacyEFI = tempRoot.appendingPathComponent("efi-legacy-clean")
+        let legacyOC = legacyEFI.appendingPathComponent("EFI/OC")
+        let legacyKexts = legacyOC.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: legacyKexts.appendingPathComponent("LegacyRDNA4.kext/Contents"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: legacyKexts.appendingPathComponent("Navi48Accel.kext/Contents"), withIntermediateDirectories: true)
+        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.rdna4.legacy</string></dict></plist>".utf8)
+            .write(to: legacyKexts.appendingPathComponent("LegacyRDNA4.kext/Contents/Info.plist"))
+        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.navi48.accelprobe</string></dict></plist>".utf8)
+            .write(to: legacyKexts.appendingPathComponent("Navi48Accel.kext/Contents/Info.plist"))
+        let legacyCfgURL = legacyOC.appendingPathComponent("config.plist")
+        let legacyBaselineURL = legacyOC.appendingPathComponent(OpenCoreValidator.baselineBackupFilename)
+        let staleLegacyPlist = makeOCPlist(
+            exts: [("Lilu.kext", true), ("LegacyRDNA4.kext", true), ("Navi48Accel.kext", true), ("VirtualSMC.kext", true)],
+            resizeApple: -1, resizeUefi: -1, bootArgs: "-v amfi=0x80"
+        )
+        try writePlist(staleLegacyPlist, to: legacyCfgURL)
+        try writePlist(staleLegacyPlist, to: legacyBaselineURL)
+        let legacyVal = try OpenCoreValidator.validate(configURL: legacyCfgURL, mode: .full)
+        check("OC validate rejects arbitrary enabled *RDNA4*.kext and Navi48*.kext",
+              !legacyVal.valid
+              && legacyVal.findings.contains { $0.keyPath == "Kernel.Add[LegacyRDNA4.kext]" && $0.severity == .error }
+              && legacyVal.findings.contains { $0.keyPath == "Kernel.Add[Navi48Accel.kext]" && $0.severity == .error })
+        _ = try OpenCoreValidator.configure(targetURL: legacyEFI, mode: .full, payloadURL: payloadDir)
+        let sanitizedBase = try PropertyListSerialization.propertyList(from: Data(contentsOf: legacyBaselineURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let sanitizedBaseNames = (((sanitizedBase["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []).map { ($0["BundlePath"] as? String) ?? "" }
+        check("OC configure removes retired legacy ESP kexts and sanitizes stale pre-garnet baseline",
+              !fm.fileExists(atPath: legacyKexts.appendingPathComponent("LegacyRDNA4.kext").path)
+              && !fm.fileExists(atPath: legacyKexts.appendingPathComponent("Navi48Accel.kext").path)
+              && !sanitizedBaseNames.contains("LegacyRDNA4.kext")
+              && !sanitizedBaseNames.contains("Navi48Accel.kext")
+              && sanitizedBaseNames.contains("Lilu.kext")
+              && sanitizedBaseNames.contains("VirtualSMC.kext"))
+
         // Reconfigure then test --strip-only
         _ = try OpenCoreValidator.configure(targetURL: efi16, mode: .full, payloadURL: payloadDir)
         let reconfRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
@@ -2350,10 +2388,11 @@ struct GarnetCoreTestsRunner {
         check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
         let kextChmodIdx = mock.calls.firstIndex(where: {
             $0.exe == "/bin/chmod"
-            && $0.args.count == 4
+            && $0.args.count == 5
             && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
             && $0.args[2].hasSuffix("/Library/Extensions/Garnet.kext")
-            && $0.args[3].hasSuffix("/Library/Extensions/GarnetAccel.kext")
+            && $0.args[3].hasSuffix("/Library/Extensions/GarnetHDAU.kext")
+            && $0.args[4].hasSuffix("/Library/Extensions/GarnetAccel.kext")
         })
         let kmCreateIdx = mock.calls.firstIndex(where: {
             $0.exe == "/usr/bin/kmutil" && $0.args.first == "create"
@@ -2919,7 +2958,7 @@ struct GarnetCoreTestsRunner {
         check("OpenCoreValidator.sampleConfigSnippet matches AuxKC vs BootKC modes with zero raw backticks",
               auxSnippetFull.contains("Full-BAR (8/16/32 GiB)")
               && auxSnippetFull.contains("csr-active-config = <03000000>")
-              && auxSnippetFull.contains("NEVER put Garnet.kext or GarnetAccel.kext inside EFI/OC/Kexts/")
+              && auxSnippetFull.contains("NEVER put Garnet.kext, GarnetHDAU.kext, or GarnetAccel.kext inside EFI/OC/Kexts/")
               && !auxSnippetFull.contains("<00000000>")
               && !auxSnippetFull.contains("`")
               && auxSnippetSmall.contains("csr-active-config = <03000000>")
@@ -2969,7 +3008,7 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-audio=1")
               && killText.contains("garnet-vrr=0")
               && killText.contains("garnet-mst=0")
-              && killText.contains("garnet-hdmi-frl=1")
+              && killText.contains("garnet-hdmi-frl=0")
               && killText.contains("garnet-multi-display=0")
               && killText.contains("garnet-dmubcmd=0")
               && killText.contains("garnet-watchdog=0")
@@ -3173,14 +3212,14 @@ struct GarnetCoreTestsRunner {
         let afmfMock = MockCommandRunner()
         let afmfEnv = HostEnvironment(sysRoot: afmfRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: afmfMock, effectiveUID: 501)
 
-        // 1. Even with installVulkanICD=false, hoisted /usr/local/share/vulkan/implicit_layer.d symlink check fails closed
+        // 1. Symlinked /Library/Vulkan/implicit_layer.d still fails closed even when installVulkanICD=false
         let afmfOutside = tempRoot.appendingPathComponent("afmf-outside-dir")
         try fm.createDirectory(at: afmfOutside, withIntermediateDirectories: true)
-        let afmfVulkanShare = afmfRoot.appendingPathComponent("usr/local/share/vulkan")
-        try fm.createDirectory(at: afmfVulkanShare, withIntermediateDirectories: true)
-        let afmfImplicitLink = afmfVulkanShare.appendingPathComponent("implicit_layer.d")
-        try fm.createSymbolicLink(at: afmfImplicitLink, withDestinationURL: afmfOutside)
-        var refusedAFMFDirSymlink = false
+        let afmfPrimaryVulkanRoot = afmfRoot.appendingPathComponent("Library/Vulkan")
+        try fm.createDirectory(at: afmfPrimaryVulkanRoot, withIntermediateDirectories: true)
+        let afmfPrimaryImplicitLink = afmfPrimaryVulkanRoot.appendingPathComponent("implicit_layer.d")
+        try fm.createSymbolicLink(at: afmfPrimaryImplicitLink, withDestinationURL: afmfOutside)
+        var refusedAFMFPrimaryDirSymlink = false
         do {
             _ = try SystemDiskInstaller.install(
                 payloadURL: afmfFix.payloadDir,
@@ -3188,25 +3227,26 @@ struct GarnetCoreTestsRunner {
                 env: afmfEnv
             )
         } catch SystemInstallError.symlinkRefused {
-            refusedAFMFDirSymlink = true
+            refusedAFMFPrimaryDirSymlink = true
         }
-        check("Installer refuses symlinked /usr/local/share/vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFDirSymlink)
-        try fm.removeItem(at: afmfImplicitLink)
+        check("Installer refuses symlinked /Library/Vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFPrimaryDirSymlink)
+        try fm.removeItem(at: afmfPrimaryImplicitLink)
 
-        // 1b. With optional/afmf present, symlinked /usr/local/share/vulkan also fails closed
-        try fm.removeItem(at: afmfVulkanShare)
+        // 1b. With optional/afmf present, symlinked /usr/local/share/vulkan (Homebrew/VulkanSDK) skips /usr/local mirror cleanly
+        let afmfVulkanShare = afmfRoot.appendingPathComponent("usr/local/share/vulkan")
+        try fm.createDirectory(at: afmfVulkanShare.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.createSymbolicLink(at: afmfVulkanShare, withDestinationURL: afmfOutside)
-        var refusedAFMFShareSymlink = false
-        do {
-            _ = try SystemDiskInstaller.install(
-                payloadURL: afmfFix.payloadDir,
-                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
-                env: afmfEnv
-            )
-        } catch SystemInstallError.symlinkRefused {
-            refusedAFMFShareSymlink = true
-        }
-        check("Installer refuses symlinked /usr/local/share/vulkan when optional/afmf is present", refusedAFMFShareSymlink)
+        let afmfSymRes = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        let primaryAFMFJson = afmfRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json")
+        check("Installer with optional/afmf tolerates symlinked /usr/local/share/vulkan, writes /Library/Vulkan/implicit_layer.d, and leaves symlink target untouched",
+              afmfSymRes.executed
+              && fm.fileExists(atPath: primaryAFMFJson.path)
+              && afmfSymRes.message.contains("skipped optional /usr/local/share/vulkan/implicit_layer.d AFMF mirror")
+              && !fm.fileExists(atPath: afmfOutside.appendingPathComponent("implicit_layer.d/garnet_afmf_layer.json").path))
         try fm.removeItem(at: afmfVulkanShare)
 
         // 2. With installVulkanICD=false, optional/afmf is STILL planned and installed atomically (0755/0644) and codesign-verified
@@ -3219,6 +3259,7 @@ struct GarnetCoreTestsRunner {
               !afmfDry.vulkanICDInstalled
               && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfDylibPath)
               && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfLayerManifestPath)
+              && afmfDry.plannedPaths.contains(SystemDiskInstaller.usrLocalAFMFLayerManifestPath)
               && afmfMock.calls.contains(where: { $0.exe == "/usr/bin/codesign" && $0.args.contains("--strict") && $0.args.last?.hasSuffix("optional/afmf/libgarnet_afmf_layer.dylib") == true }))
 
         let afmfNoVkInst = try SystemDiskInstaller.install(
@@ -3229,14 +3270,17 @@ struct GarnetCoreTestsRunner {
         let installedAFMFLib = afmfRoot.appendingPathComponent("usr/local/lib/libgarnet_afmf_layer.dylib")
         let installedAFMFJson = afmfRoot.appendingPathComponent("usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json")
         let afmfLibMode = (try? fm.attributesOfItem(atPath: installedAFMFLib.path)[.posixPermissions] as? Int) ?? 0
+        let afmfPrimaryJsonMode = (try? fm.attributesOfItem(atPath: primaryAFMFJson.path)[.posixPermissions] as? Int) ?? 0
         let afmfJsonMode = (try? fm.attributesOfItem(atPath: installedAFMFJson.path)[.posixPermissions] as? Int) ?? 0
-        check("AFMF installs with 0755/0644 when installVulkanICD=false while Vulkan ICD stays omitted",
+        check("AFMF installs primary and /usr/local mirror with 0755/0644 when installVulkanICD=false while Vulkan ICD stays omitted",
               afmfNoVkInst.executed
               && !afmfNoVkInst.vulkanICDInstalled
               && !fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
               && (try? Data(contentsOf: installedAFMFLib)) == afmfDylibBytes
+              && (try? String(contentsOf: primaryAFMFJson, encoding: .utf8)) == afmfValidManifest
               && (try? String(contentsOf: installedAFMFJson, encoding: .utf8)) == afmfValidManifest
               && (afmfLibMode & 0o777) == 0o755
+              && (afmfPrimaryJsonMode & 0o777) == 0o644
               && (afmfJsonMode & 0o777) == 0o644)
 
         // 3. Rollback on kmutil failure restores previous AFMF dylib bytes
@@ -5324,10 +5368,10 @@ struct GarnetCoreTestsRunner {
             options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
             env: env
         )
-        check("BootKC dry-run detects legacy /Library/Extensions/Garnet*.kext and emits pre-flip advisory",
+        check("BootKC dry-run detects legacy /Library/Extensions/Garnet*.kext and plans automatic AuxKC cleanup",
               dryWithLegacy.dryRun
               && dryWithLegacy.legacyAuxKCKextsDetected
-              && dryWithLegacy.message.contains("0x0003"))
+              && dryWithLegacy.message.contains("automatically removed"))
         try fm.removeItem(at: legacyExtURL)
 
         let res = try SystemDiskInstaller.install(
@@ -6275,13 +6319,14 @@ struct GarnetCoreTestsRunner {
               && cliExplicitBoot?.mode == .bootkc && cliExplicitBoot?.autoDetected == false
               && cliInvalidMode == nil)
 
-        // Preflight cross-mode guard warns when installMode=.auxkc while live BootKCLateBind="armed"
+        // Preflight cross-mode guard blocks when installMode=.auxkc while live BootKCLateBind="armed"
         let crossModeAuxPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .auxkc)
         let crossModeItem = crossModeAuxPF.checks.first(where: { $0.name == "Install Mode" })
         let matchedBootKCPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .bootkc)
-        check("PreflightChecker emits cross-mode WARN when targeting AuxKC on a live BootKC host and stays quiet in BootKC mode",
-              crossModeAuxPF.overallStatus == .ready
-              && crossModeItem?.level == "WARN"
+        check("PreflightChecker blocks AuxKC install on a live BootKC host to prevent double-loading and stays quiet in BootKC mode",
+              crossModeAuxPF.overallStatus == .blocked
+              && !crossModeAuxPF.canInstall
+              && crossModeItem?.level == "ERROR"
               && crossModeItem?.passed == false
               && (crossModeItem?.detail.contains("BootKC") ?? false)
               && (crossModeItem?.detail.contains("--mode bootkc") ?? false)
@@ -6547,12 +6592,12 @@ struct GarnetCoreTestsRunner {
         try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 alcid=11 garnet-gfxoff=1"), to: cfgURL)
 
         let initial = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
-        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, FRL off)",
+        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, HDMI 2.1 FRL ON)",
               initial.hdrEnabled && initial.linkBpcCap == 10 && initial.highRefreshSynth
-              && initial.hidpiScaler && initial.dpUhbr && initial.vrrMode == 1 && !initial.hdmiFrlOptIn
+              && initial.hidpiScaler && initial.dpUhbr && initial.vrrMode == 1 && initial.hdmiFrlOptIn
               && initial.bootArgTokens.isEmpty)
 
-        // Disable HDR + cap 8 bpc + disable synth + force VRR + opt-in FRL; verify non-display args preserved.
+        // Disable HDR + cap 8 bpc + disable synth + force VRR + disable FRL; verify non-display args preserved.
         let custom = OpenCoreValidator.DisplayFeatureOptions(
             hdrEnabled: true, // resolved() must drop hdrEnabled when linkBpcCap == 8
             linkBpcCap: 8,
@@ -6560,13 +6605,14 @@ struct GarnetCoreTestsRunner {
             hidpiScaler: false,
             dpUhbr: false,
             vrrMode: 2,
-            hdmiFrlOptIn: true
+            hdmiFrlOptIn: false
         )
         let res = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: custom)
         let readBack = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
         let toks = Set(res.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides, and preserves unrelated boot-args",
+        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides (including garnet-hdmi-frl=0), and preserves unrelated boot-args",
               !res.displayOptions.hdrEnabled
+              && !res.displayOptions.hdmiFrlOptIn
               && readBack == res.displayOptions
               && FileManager.default.fileExists(atPath: res.backupPath)
               && toks.contains("alcid=11")
@@ -6576,7 +6622,7 @@ struct GarnetCoreTestsRunner {
               && toks.contains("garnet-scaler=0")
               && toks.contains("garnet-uhbr=0")
               && toks.contains("garnet-vrr=2")
-              && toks.contains("garnet-hdmi-frl=1"))
+              && toks.contains("garnet-hdmi-frl=0"))
 
         // Reset back to defaults: strips all display tokens cleanly.
         let resetRes = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: .init())
@@ -6861,6 +6907,616 @@ struct GarnetCoreTestsRunner {
               && statusValidJson)
     }
 
+    static func runUpgradeAndHardeningTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+
+        // 1. AuxKC upgrade: GarnetHDAU.kext, OpenCL under simulated macOS /etc -> private/etc symlink,
+        //    AFMF, payload/garnetctl self-upgrade, retired remnant cleanup, rebuildAuxKC HDAU omission fail-closed,
+        //    and complete uninstall including /Users/Shared/Garnet/cxroot-*.
+        let auxRoot = tempRoot.appendingPathComponent("upgrade-auxkc-sysroot")
+        try fm.createDirectory(at: auxRoot.appendingPathComponent("private/etc"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: auxRoot.appendingPathComponent("etc").path,
+            withDestinationPath: "private/etc"
+        )
+        let auxFix = try buildSyntheticKCsAndPayload(root: auxRoot, iopciData: iopci)
+
+        let oclPayloadDir = auxFix.payloadDir.appendingPathComponent("optional/opencl")
+        try fm.createDirectory(at: oclPayloadDir, withIntermediateDirectories: true)
+        let oclDylibBytes = Data("opencl-runtime-v027\n".utf8)
+        let oclICDText = "/usr/local/lib/libgarnetopencl.dylib\n"
+        try oclDylibBytes.write(to: oclPayloadDir.appendingPathComponent("libgarnetopencl.dylib"))
+        try Data(oclICDText.utf8).write(to: oclPayloadDir.appendingPathComponent("garnet.icd"))
+
+        let afmfPayloadDir = auxFix.payloadDir.appendingPathComponent("optional/afmf")
+        try fm.createDirectory(at: afmfPayloadDir, withIntermediateDirectories: true)
+        let afmfManifest = """
+        {"file_format_version":"1.0.0","layer":{"name":"VK_LAYER_GARNET_afmf","library_path":"/usr/local/lib/libgarnet_afmf_layer.dylib","disable_environment":{"GARNET_AFMF":"0"}}}
+        """
+        try Data("afmf-dylib-v027\n".utf8).write(to: afmfPayloadDir.appendingPathComponent("libgarnet_afmf_layer.dylib"))
+        try Data(afmfManifest.utf8).write(to: afmfPayloadDir.appendingPathComponent("garnet_afmf_layer.json"))
+
+        let payloadCLIBin = auxFix.payloadDir.appendingPathComponent("garnetctl")
+        let payloadCLIBytes = Data("#!/bin/sh\necho payload-garnetctl-0.2.7\n".utf8)
+        try payloadCLIBytes.write(to: payloadCLIBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: payloadCLIBin.path)
+        try regenerateSHA256SUMS(at: auxFix.payloadDir)
+
+        // Seed retired remnants from older releases across HAL, AFMF, OpenCL, MediaExt, and Navi44/RDNA4.
+        let legacyRemnants: [(path: String, isDir: Bool)] = [
+            ("/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver", true),
+            ("/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json", false),
+            ("/usr/local/lib/libVkLayer_garnet_afmf.dylib", false),
+            ("/Library/Vulkan/implicit_layer.d/VkLayer_garnet_afmf.json", false),
+            ("/Library/Vulkan/lib/libgarnet_afmf_layer.dylib", false),
+            ("/Library/GPUBundles/GarnetOpenCL.dylib", false),
+            ("/usr/local/lib/GarnetOpenCL.dylib", false),
+            ("/Library/GPUBundles/GarnetMediaExtension.appex", true),
+            ("/Library/Application Support/Garnet/GarnetMediaExtension.appex", true),
+            ("/Library/Application Support/Garnet/GarnetVideoDecoder.appex", true),
+            ("/usr/local/navi48", true),
+            ("/usr/local/rdna4", true),
+            ("/Library/Application Support/Navi44/native", true),
+            ("/Library/LaunchDaemons/com.navi44.native.plist", false),
+            ("/Library/LaunchDaemons/com.navi44.translate.plist", false),
+            ("/Library/LaunchDaemons/com.navi44.desktop-test.plist", false),
+            ("/Library/LaunchDaemons/com.rdna4.translate.plist", false),
+            ("/Library/LaunchDaemons/com.navi48.translate.plist", false)
+        ]
+        for rem in legacyRemnants {
+            let u = auxRoot.appendingPathComponent(String(rem.path.dropFirst()))
+            if rem.isDir {
+                try fm.createDirectory(at: u, withIntermediateDirectories: true)
+                try Data("legacy".utf8).write(to: u.appendingPathComponent("marker"))
+            } else {
+                try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("legacy".utf8).write(to: u)
+            }
+        }
+        let cxRootMirror = auxRoot.appendingPathComponent("Users/Shared/Garnet/cxroot-game1")
+        try fm.createDirectory(at: cxRootMirror, withIntermediateDirectories: true)
+        try Data("cx".utf8).write(to: cxRootMirror.appendingPathComponent("bottle.txt"))
+
+        let auxMock = MockCommandRunner()
+        let auxEnv = HostEnvironment(
+            sysRoot: auxRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: auxMock,
+            effectiveUID: 501
+        )
+        let auxInstRes = try SystemDiskInstaller.install(
+            payloadURL: auxFix.payloadDir,
+            options: InstallOptions(installVulkanICD: true, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+            env: auxEnv
+        )
+        let installedHdau = auxRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext/Contents/Info.plist")
+        let installedAuxKC = auxRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        let auxKCRaw = (try? String(contentsOf: installedAuxKC, encoding: .utf8)) ?? ""
+        let installedOclLib = auxRoot.appendingPathComponent("usr/local/lib/libgarnetopencl.dylib")
+        let installedOclICD = auxRoot.appendingPathComponent("private/etc/OpenCL/vendors/garnet.icd")
+        let installedSelfCLI = auxRoot.appendingPathComponent("Library/Application Support/Garnet/native/garnetctl")
+        let activeAFMFPrimary = auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json")
+        let allLegacyRemoved = legacyRemnants.allSatisfy {
+            !fm.fileExists(atPath: auxRoot.appendingPathComponent(String($0.path.dropFirst())).path)
+        }
+        check("AuxKC upgrade installs GarnetHDAU.kext into /L/E & AuxKC, installs OpenCL via /private/etc symlink guard, self-upgrades payload/garnetctl, and cleans all legacy remnants while keeping active AFMF",
+              auxInstRes.executed
+              && fm.fileExists(atPath: installedHdau.path)
+              && auxKCRaw.contains("org.garnet.driver")
+              && auxKCRaw.contains("org.garnet.hdau")
+              && auxKCRaw.contains("org.garnet.accel")
+              && (try? Data(contentsOf: installedOclLib)) == oclDylibBytes
+              && (try? String(contentsOf: installedOclICD, encoding: .utf8)) == oclICDText
+              && (try? Data(contentsOf: installedSelfCLI)) == payloadCLIBytes
+              && fm.fileExists(atPath: activeAFMFPrimary.path)
+              && allLegacyRemoved)
+
+        // 1b. rebuildAuxKC requires org.garnet.hdau and fails closed when kmutil inspect omits it.
+        let auxBeforeFail = try Data(contentsOf: installedAuxKC)
+        auxMock.omitBundleIDsInKmutilCreate = ["org.garnet.hdau"]
+        var rebuildFailedOnMissingHdau = false
+        do {
+            _ = try SystemDiskInstaller.rebuildAuxKC(
+                options: RebuildAuxOptions(dryRun: false, allowNonRootSandbox: true),
+                env: auxEnv
+            )
+        } catch SystemInstallError.kmutilFailed {
+            rebuildFailedOnMissingHdau = true
+        }
+        auxMock.omitBundleIDsInKmutilCreate = []
+        let auxAfterFail = try Data(contentsOf: installedAuxKC)
+        check("rebuildAuxKC fails closed and leaves existing AuxKC untouched when kmutil inspect omits org.garnet.hdau",
+              rebuildFailedOnMissingHdau && auxBeforeFail == auxAfterFail)
+
+        // 1c. Uninstall cleans GarnetHDAU.kext, OpenCL via /private/etc, AFMF, /Users/Shared/Garnet/cxroot-*, and empty /Library/Vulkan/implicit_layer.d
+        let auxUninst = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
+            env: auxEnv
+        )
+        check("Uninstall removes GarnetHDAU.kext, OpenCL (/private/etc), AFMF manifests, cxroot-* mirrors, and AuxKC",
+              auxUninst.executed
+              && auxUninst.auxKCRemoved
+              && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext").path)
+              && !fm.fileExists(atPath: installedOclLib.path)
+              && !fm.fileExists(atPath: installedOclICD.path)
+              && !fm.fileExists(atPath: activeAFMFPrimary.path)
+              && !fm.fileExists(atPath: auxRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d").path)
+              && !fm.fileExists(atPath: cxRootMirror.path)
+              && !fm.fileExists(atPath: installedAuxKC.path))
+
+        // 2. Cross-mode AuxKC -> BootKC upgrade: auto-removes legacy /L/E/Garnet*.kext, strips AuxKC (with & without foreign kexts), and prunes obsolete firmware blobs.
+        let crossRoot = tempRoot.appendingPathComponent("cross-mode-bootkc-sysroot")
+        try fm.createDirectory(at: crossRoot, withIntermediateDirectories: true)
+        let crossFix = try buildSyntheticKCsAndPayload(root: crossRoot, iopciData: iopci)
+        let crossFwDir = crossFix.payloadDir.appendingPathComponent("firmware")
+        try fm.createDirectory(at: crossFwDir, withIntermediateDirectories: true)
+        try Data("fw-new-blob".utf8).write(to: crossFwDir.appendingPathComponent("psp_new.bin"))
+        try Data("abcd  psp_new.bin\n".utf8).write(to: crossFwDir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(at: crossFix.payloadDir)
+
+        let crossMock = MockCommandRunner()
+        let crossEnv = HostEnvironment(
+            sysRoot: crossRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: crossMock,
+            effectiveUID: 501
+        )
+        // First install in AuxKC mode, seed obsolete firmware blob, then upgrade to BootKC mode (no foreign kexts).
+        _ = try SystemDiskInstaller.install(
+            payloadURL: crossFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+            env: crossEnv
+        )
+        let staleFwDst = crossRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/obsolete_v026.bin")
+        try Data("stale-fw".utf8).write(to: staleFwDst)
+        let crossBootResA = try SystemDiskInstaller.install(
+            payloadURL: crossFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: crossEnv
+        )
+        check("AuxKC -> BootKC upgrade auto-removes legacy /L/E/Garnet{,HDAU,Accel}.kext, deletes Garnet-only AuxKC, and prunes obsolete firmware .bin",
+              crossBootResA.executed
+              && crossBootResA.legacyAuxKCKextsDetected
+              && !fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)
+              && !fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext").path)
+              && !fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext").path)
+              && !fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc").path)
+              && !fm.fileExists(atPath: staleFwDst.path)
+              && fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/psp_new.bin").path))
+
+        // Case B: AuxKC -> BootKC upgrade WITH a foreign AuxKC kext preserves foreign kext and strips Garnet bundle IDs.
+        let foreignExtURL = crossRoot.appendingPathComponent("Library/Extensions/VirtualSMC.kext")
+        try fm.createDirectory(at: foreignExtURL, withIntermediateDirectories: true)
+        let crossAuxKCURL = crossRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try fm.createDirectory(at: crossAuxKCURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("seed-foreign-auxkc".utf8).write(to: crossAuxKCURL)
+        crossMock.foreignAuxKexts = [("as.vit9696.VirtualSMC", "/Library/Extensions/VirtualSMC.kext")]
+        _ = try SystemDiskInstaller.install(
+            payloadURL: crossFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+            env: crossEnv
+        )
+        let crossBootResB = try SystemDiskInstaller.install(
+            payloadURL: crossFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: crossEnv
+        )
+        let strippedAuxRaw = (try? String(contentsOf: crossRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc"), encoding: .utf8)) ?? ""
+        check("AuxKC -> BootKC upgrade with foreign AuxKC kext strips Garnet IDs and preserves foreign kext",
+              crossBootResB.executed
+              && crossBootResB.legacyAuxKCKextsDetected
+              && crossBootResB.preservedForeignAuxKexts.count == 1
+              && !fm.fileExists(atPath: crossRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext").path)
+              && strippedAuxRaw.contains("as.vit9696.VirtualSMC")
+              && !strippedAuxRaw.contains("org.garnet.driver")
+              && !strippedAuxRaw.contains("org.garnet.hdau")
+              && !strippedAuxRaw.contains("org.garnet.accel"))
+
+        // 3. OpenCoreValidator: SMCGarnetGPU auto-stage/upgrade, bootKCHdauInstalledPath, BootKC->AuxKC kext removal,
+        //    updatedBootArgs kill-switch preservation, restore --strip-only wildcard & legacy kexts, rollback safety,
+        //    and BootKC mixed-generation / un-installed Data-volume guard.
+        let ocPayload = tempRoot.appendingPathComponent("oc-hardening-payload")
+        func writeKextBundle(at url: URL, bid: String, exec: String, ver: String = "0.2.7b1", extraXML: String = "", body: String = "bin") throws {
+            try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>\(bid)</string>
+            <key>CFBundleExecutable</key><string>\(exec)</string>
+            <key>CFBundleVersion</key><string>\(ver)</string>
+            <key>CFBundleShortVersionString</key><string>\(ver)</string>
+            \(extraXML)
+            </dict></plist>
+            """
+            try Data(plist.utf8).write(to: url.appendingPathComponent("Contents/Info.plist"))
+            try Data(body.utf8).write(to: url.appendingPathComponent("Contents/MacOS/\(exec)"))
+        }
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/GarnetPCIBarCompat.kext"), bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat")
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/AMFIAnchor.kext"), bid: "org.b00t0x.AMFIAnchor", exec: "AMFIAnchor", ver: "0.1.0")
+        try writeDummyAnchorInjector(at: ocPayload.appendingPathComponent("optional/GarnetAnchorInjector.kext"), skidHex: "11223344556677889900aabbccddeeff00112233")
+        try makeSyntheticPE32PlusEFI().write(to: ocPayload.appendingPathComponent("optional/GarnetRecover.efi"))
+        let bootKCXML = "<key>GarnetBootKCLateBind</key><true/>"
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/bootkc/Garnet.kext"), bid: "org.garnet.driver", exec: "Garnet", extraXML: bootKCXML)
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/bootkc/GarnetHDAU.kext"), bid: "org.garnet.hdau", exec: "GarnetHDAU", extraXML: bootKCXML)
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/bootkc/GarnetAccel.kext"), bid: "org.garnet.accel", exec: "GarnetAccel", extraXML: bootKCXML)
+        let smcLibsXML = "<key>OSBundleLibraries</key><dict><key>as.vit9696.Lilu</key><string>1.6.0</string><key>as.vit9696.VirtualSMC</key><string>1.3.0</string></dict>"
+        try writeKextBundle(at: ocPayload.appendingPathComponent("optional/SMCGarnetGPU.kext"), bid: "org.garnet.smc", exec: "SMCGarnetGPU", extraXML: smcLibsXML, body: "smc-v027")
+        try Data("GARNET_VERSION=0.2.7b1\nBUILD_UTC=2026-12-16T00:00:00Z\n".utf8).write(to: ocPayload.appendingPathComponent("MANIFEST.txt"))
+
+        let efiA = tempRoot.appendingPathComponent("efi-hardening-a")
+        let ocDirA = efiA.appendingPathComponent("EFI/OC")
+        let kextsDirA = ocDirA.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDirA, withIntermediateDirectories: true)
+        try writeKextBundle(at: kextsDirA.appendingPathComponent("Lilu.kext"), bid: "as.vit9696.Lilu", exec: "Lilu", ver: "1.7.2")
+        let cfgA = ocDirA.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(
+            exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+            bootArgs: "-v keepsyms=1 garnet-apps-all garnet-dual-display=1 garnet-multi-display=1 garnet-hdmi-frl=1 garnet-vrr=0 garnet-metal-disp=0"
+        ), to: cfgA)
+
+        // 3a. BootKC configure with Lilu+VirtualSMC auto-stages SMCGarnetGPU after VirtualSMC, populates bootKCHdauInstalledPath & smcGarnetInstalledPath,
+        //     preserves user kill-switches, strips retired/redundant flags, and emits BootKC Data-volume guard warning when env has no GarnetMetal.bundle.
+        let guardRoot = tempRoot.appendingPathComponent("bootkc-guard-sysroot")
+        try fm.createDirectory(at: guardRoot, withIntermediateDirectories: true)
+        let guardEnv = HostEnvironment(sysRoot: guardRoot, runner: MockCommandRunner(), effectiveUID: 501)
+        let bootCfgRes = try OpenCoreValidator.configure(
+            targetURL: efiA,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: ocPayload,
+            installMode: .bootkc,
+            keepFsSipUnlockedForInstall: false,
+            env: guardEnv
+        )
+        let bootRootPlist = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgA), options: [], format: nil) as? [String: Any] ?? [:]
+        let bootKernelAdd = ((bootRootPlist["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let vsmcIdx = bootKernelAdd.firstIndex(where: { ($0["BundlePath"] as? String) == "VirtualSMC.kext" })
+        let smcIdx = bootKernelAdd.firstIndex(where: { ($0["BundlePath"] as? String) == "SMCGarnetGPU.kext" && ($0["Enabled"] as? Bool) == true })
+        let bootArgsOut = ((((bootRootPlist["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String) ?? ""
+        let bootToks = Set(bootArgsOut.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("BootKC configure auto-stages SMCGarnetGPU after VirtualSMC, reports bootKCHdauInstalledPath + smcGarnetInstalledPath, preserves kill-switches, strips retired tokens, and warns on missing Data-volume install",
+              bootCfgRes.report.valid
+              && bootCfgRes.bootKCHdauInstalledPath == kextsDirA.appendingPathComponent("GarnetHDAU.kext").path
+              && bootCfgRes.smcGarnetInstalledPath == kextsDirA.appendingPathComponent("SMCGarnetGPU.kext").path
+              && vsmcIdx != nil && smcIdx == vsmcIdx! + 1
+              && fm.fileExists(atPath: kextsDirA.appendingPathComponent("SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU").path)
+              && bootToks.contains("garnet-vrr=0")
+              && bootToks.contains("garnet-metal-disp=0")
+              && !bootToks.contains("garnet-apps-all")
+              && !bootToks.contains("garnet-dual-display=1")
+              && !bootToks.contains("garnet-multi-display=1")
+              && !bootToks.contains("garnet-hdmi-frl=1")
+              && bootCfgRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "System.BootKC[DataVolume]" }))
+
+        // 3b. Mixed-generation version mismatch + legacy /L/E/GarnetHDAU.kext warnings in BootKC configure guard.
+        try fm.createDirectory(at: guardRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: guardRoot.appendingPathComponent("Library/Application Support/Garnet/native"), withIntermediateDirectories: true)
+        try Data("GARNET_VERSION=0.2.6b3\nBUILD_UTC=2026-12-01T00:00:00Z\n".utf8)
+            .write(to: guardRoot.appendingPathComponent("Library/Application Support/Garnet/native/MANIFEST.txt"))
+        try fm.createDirectory(at: guardRoot.appendingPathComponent("Library/Extensions/GarnetHDAU.kext"), withIntermediateDirectories: true)
+        let mixedRes = try OpenCoreValidator.configure(
+            targetURL: efiA,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: ocPayload,
+            installMode: .bootkc,
+            keepFsSipUnlockedForInstall: false,
+            env: guardEnv
+        )
+        check("BootKC configure guard warns on mixed-generation Data-volume version mismatch and legacy /L/E/GarnetHDAU.kext",
+              mixedRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "System.BootKC[VersionMismatch]" })
+              && mixedRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "System.BootKC[LegacyAuxKC]" }))
+
+        // 3c. Switching BootKC -> AuxKC deletes orphaned EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext from ESP.
+        let auxSwitchRes = try OpenCoreValidator.configure(
+            targetURL: efiA,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: ocPayload,
+            installMode: .auxkc
+        )
+        check("Switching BootKC -> AuxKC removes orphaned BootKC kext bundles from EFI/OC/Kexts/",
+              auxSwitchRes.report.valid
+              && !fm.fileExists(atPath: kextsDirA.appendingPathComponent("Garnet.kext").path)
+              && !fm.fileExists(atPath: kextsDirA.appendingPathComponent("GarnetHDAU.kext").path)
+              && !fm.fileExists(atPath: kextsDirA.appendingPathComponent("GarnetAccel.kext").path))
+
+        // 3d. SMCGarnetGPU upgrade without VirtualSMC replaces ESP bundle and keeps Enabled = false.
+        let efiB = tempRoot.appendingPathComponent("efi-hardening-smc-upgrade")
+        let ocDirB = efiB.appendingPathComponent("EFI/OC")
+        let kextsDirB = ocDirB.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDirB, withIntermediateDirectories: true)
+        try writeKextBundle(at: kextsDirB.appendingPathComponent("SMCGarnetGPU.kext"), bid: "org.garnet.smc", exec: "SMCGarnetGPU", ver: "0.2.6b3", extraXML: smcLibsXML, body: "smc-old-026")
+        let cfgB = ocDirB.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(exts: [("SMCGarnetGPU.kext", true)]), to: cfgB)
+        let smcUpgRes = try OpenCoreValidator.configure(
+            targetURL: efiB,
+            mode: .full,
+            amfiMode: .legacy,
+            payloadURL: ocPayload,
+            installMode: .auxkc
+        )
+        let smcBRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgB), options: [], format: nil) as? [String: Any] ?? [:]
+        let smcBAdd = ((smcBRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let smcBEntry = smcBAdd.first(where: { ($0["BundlePath"] as? String) == "SMCGarnetGPU.kext" })
+        let upgradedSMCBody = try String(contentsOf: kextsDirB.appendingPathComponent("SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"), encoding: .utf8)
+        check("Pre-existing SMCGarnetGPU.kext without Lilu+VirtualSMC is upgraded on ESP and forced Enabled=false",
+              smcUpgRes.report.valid
+              && smcUpgRes.smcGarnetInstalledPath != nil
+              && upgradedSMCBody == "smc-v027"
+              && (smcBEntry?["Enabled"] as? Bool) == false)
+
+        // 3e. restore --strip-only strips ALL garnet* tokens and removes legacy RDNA4*/Navi48*.kext entries & dirs.
+        let efiStrip = tempRoot.appendingPathComponent("efi-strip-legacy")
+        let ocDirStrip = efiStrip.appendingPathComponent("EFI/OC")
+        let kextsDirStrip = ocDirStrip.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDirStrip, withIntermediateDirectories: true)
+        try writeKextBundle(at: kextsDirStrip.appendingPathComponent("RDNA4Bringup.kext"), bid: "com.rdna4.bringup", exec: "RDNA4Bringup")
+        try writeKextBundle(at: kextsDirStrip.appendingPathComponent("Navi48Accel.kext"), bid: "com.navi48.accelprobe", exec: "Navi48Accel")
+        let cfgStrip = ocDirStrip.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(
+            exts: [("Lilu.kext", true), ("RDNA4Bringup.kext", true), ("Navi48Accel.kext", true)],
+            bootArgs: "-v alcid=11 garnet garnet=0 garnet-future-flag=1 garnet-hdmi-frl=0 rdna4-old=1"
+        ), to: cfgStrip)
+        let stripLegacyRes = try OpenCoreValidator.restore(targetURL: efiStrip, stripOnly: true)
+        let strippedPlist = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgStrip), options: [], format: nil) as? [String: Any] ?? [:]
+        let strippedAdd = ((strippedPlist["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let strippedArgs = ((((strippedPlist["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String) ?? ""
+        let strippedToks = Set(strippedArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("OC restore --strip-only strips all garnet* tokens and removes legacy RDNA4*/Navi48*.kext entries & bundles",
+              stripLegacyRes.stripOnly
+              && strippedToks == Set(["-v", "alcid=11"])
+              && strippedAdd.count == 1 && (strippedAdd[0]["BundlePath"] as? String) == "Lilu.kext"
+              && !fm.fileExists(atPath: kextsDirStrip.appendingPathComponent("RDNA4Bringup.kext").path)
+              && !fm.fileExists(atPath: kextsDirStrip.appendingPathComponent("Navi48Accel.kext").path))
+
+        // 3f. EFI rollback safety: if rollback fails to remove a read-only staged kext dir, configure surfaces INCOMPLETE ROLLBACK and preserves stageBackupDir.
+        let roPayload = tempRoot.appendingPathComponent("oc-ro-rollback-payload")
+        let roCompatDir = roPayload.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
+        try writeKextBundle(at: roCompatDir, bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat")
+        try Data("not-an-efi-binary".utf8).write(to: roPayload.appendingPathComponent("optional/GarnetRecover.efi"))
+        let roCompatContents = roCompatDir.appendingPathComponent("Contents")
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roCompatContents.path)
+        let efiRO = tempRoot.appendingPathComponent("efi-ro-rollback")
+        let ocDirRO = efiRO.appendingPathComponent("EFI/OC")
+        let kextsDirRO = ocDirRO.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDirRO, withIntermediateDirectories: true)
+        try writeKextBundle(at: kextsDirRO.appendingPathComponent("GarnetPCIBarCompat.kext"), bid: "org.garnet.pcibarcompat", exec: "GarnetPCIBarCompat", body: "orig-compat")
+        let cfgRO = ocDirRO.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(), to: cfgRO)
+        var rollbackErrText = ""
+        do {
+            _ = try OpenCoreValidator.configure(
+                targetURL: efiRO,
+                mode: .full,
+                amfiMode: .legacy,
+                payloadURL: roPayload,
+                installMode: .auxkc
+            )
+        } catch {
+            rollbackErrText = "\(error)"
+        }
+        // Restore writable perms so tempRoot cleanup succeeds cleanly
+        let stagedROContents = kextsDirRO.appendingPathComponent("GarnetPCIBarCompat.kext/Contents")
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagedROContents.path)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roCompatContents.path)
+        var preservedBackupDirExists = false
+        if let start = rollbackErrText.range(of: "preserved original EFI artifact backups at "),
+           let end = rollbackErrText.range(of: "; rollback errors:", range: start.upperBound..<rollbackErrText.endIndex) {
+            let bakPath = String(rollbackErrText[start.upperBound..<end.lowerBound])
+            preservedBackupDirExists = fm.fileExists(atPath: bakPath)
+            try? fm.removeItem(atPath: bakPath)
+        }
+        if geteuid() != 0 {
+            check("OpenCoreValidator.configure surfaces INCOMPLETE ROLLBACK and preserves backup dir when rollback cannot restore an EFI artifact",
+                  rollbackErrText.contains("INCOMPLETE ROLLBACK")
+                  && !rollbackErrText.contains("restored original EFI files")
+                  && preservedBackupDirExists)
+        }
+
+        // 4. Loaded kext UUID mismatch covers org.garnet.hdau and org.garnet.accel in addition to org.garnet.driver.
+        let uuidRoot = tempRoot.appendingPathComponent("uuid-hdau-accel-root")
+        try fm.createDirectory(at: uuidRoot, withIntermediateDirectories: true)
+        let uuidFix = try buildSyntheticKCsAndPayload(root: uuidRoot, iopciData: iopci)
+        let drvBytes: [UInt8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x47, 0x00, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+        let hdauExpectedBytes: [UInt8] = [0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x47, 0x00, 0x80, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]
+        let accelExpectedBytes: [UInt8] = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x47, 0x00, 0x80, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27]
+        let bootKCUUIDDir = uuidFix.payloadDir.appendingPathComponent("optional/bootkc")
+        for (b, e, bytes) in [
+            ("Garnet.kext", "Garnet", drvBytes),
+            ("GarnetHDAU.kext", "GarnetHDAU", hdauExpectedBytes),
+            ("GarnetAccel.kext", "GarnetAccel", accelExpectedBytes)
+        ] {
+            let mDir = bootKCUUIDDir.appendingPathComponent("\(b)/Contents/MacOS")
+            try fm.createDirectory(at: mDir, withIntermediateDirectories: true)
+            try makeMinimalMachOWithUUID(bytes).write(to: mDir.appendingPathComponent(e))
+        }
+        let drvUUID = "10203040-5060-4700-8001-020304050607"
+        let staleHdauUUID = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+        let staleAccelUUID = "FFFFFFFF-1111-4222-8333-444444444444"
+        let uuidMock = MockCommandRunner()
+        uuidMock.kmutilLoaded = """
+          101 1 0xffffff7f95c00000 0x1000 0x1000 org.garnet.driver (0.2.7) \(drvUUID) <1>
+          102 1 0xffffff7f95d00000 0x1000 0x1000 org.garnet.hdau (0.2.7) \(staleHdauUUID) <1>
+          103 1 0xffffff7f95e00000 0x1000 0x1000 org.garnet.accel (0.2.7) \(staleAccelUUID) <1>
+        """
+        let uuidEnv = HostEnvironment(
+            sysRoot: uuidRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: uuidMock,
+            effectiveUID: 501
+        )
+        let uuidPF = PreflightChecker.run(env: uuidEnv, payloadURL: uuidFix.payloadDir, installMode: .bootkc)
+        let uuidCheckItem = uuidPF.checks.first(where: { $0.name == "Loaded Kernel Driver" })
+        let uuidState = DiagnosticsManager.inspectInstalledGPUBundleState(env: uuidEnv, payloadURL: uuidFix.payloadDir, installMode: .bootkc)
+        check("Loaded kext UUID mismatch check detects stale org.garnet.hdau and org.garnet.accel even when org.garnet.driver matches",
+              uuidCheckItem?.level == "WARN"
+              && (uuidCheckItem?.detail.contains("GarnetHDAU.kext") ?? false)
+              && (uuidCheckItem?.detail.contains("GarnetAccel.kext") ?? false)
+              && uuidState.driverKextMatchesPayload == false
+              && uuidState.mismatchedLoadedKexts.count == 2)
+
+        // 7. CLI parseOCModes auto-detects BootKC on a BootKC host, honors explicit overrides, and rejects conflicts.
+        let ocModeRoot = tempRoot.appendingPathComponent("oc-cli-mode-autodetect")
+        try fm.createDirectory(at: ocModeRoot, withIntermediateDirectories: true)
+        let ocModeMock = MockCommandRunner()
+        ocModeMock.garnetDriverIoreg = "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,BootKCLateBind\" = \"armed\""
+        let ocModeEnv = HostEnvironment(sysRoot: ocModeRoot, runner: ocModeMock, effectiveUID: 501)
+        let ocDefaultOnBootKC = try SystemDiskInstaller.resolveCLIOCModes(
+            rawMode: nil, rawBar: nil, rawInstallMode: nil, env: ocModeEnv
+        )
+        let ocExplicitAuxOnBootKC = try SystemDiskInstaller.resolveCLIOCModes(
+            rawMode: nil, rawBar: "small", rawInstallMode: nil, explicitAuxKC: true, env: ocModeEnv
+        )
+        var ocConflictThrew = false
+        do {
+            _ = try SystemDiskInstaller.resolveCLIOCModes(
+                rawMode: nil, rawBar: nil, rawInstallMode: nil, explicitBootKC: true, explicitAuxKC: true, env: ocModeEnv
+            )
+        } catch { ocConflictThrew = true }
+        check("resolveCLIOCModes auto-detects BootKC on a BootKC host, honors explicit overrides, and rejects conflicting flags",
+              ocDefaultOnBootKC.installMode == .bootkc
+              && ocDefaultOnBootKC.autoDetectedInstallMode
+              && ocDefaultOnBootKC.mode == .full
+              && ocExplicitAuxOnBootKC.installMode == .auxkc
+              && !ocExplicitAuxOnBootKC.autoDetectedInstallMode
+              && ocExplicitAuxOnBootKC.mode == .modeSmall
+              && ocConflictThrew)
+
+        // 8. Quarantine xattr stripping on installed files & backup pruning (keep 3 most recent install-* snapshots).
+        let qRoot = tempRoot.appendingPathComponent("quarantine-and-prune-sysroot")
+        try fm.createDirectory(at: qRoot, withIntermediateDirectories: true)
+        let qFix = try buildSyntheticKCsAndPayload(root: qRoot, iopciData: iopci)
+        let qOclDir = qFix.payloadDir.appendingPathComponent("optional/opencl")
+        try fm.createDirectory(at: qOclDir, withIntermediateDirectories: true)
+        let qOclLib = qOclDir.appendingPathComponent("libgarnetopencl.dylib")
+        let qOclICD = qOclDir.appendingPathComponent("garnet.icd")
+        try Data("ocl-dylib".utf8).write(to: qOclLib)
+        try Data("/usr/local/lib/libgarnetopencl.dylib\n".utf8).write(to: qOclICD)
+        let qAfmfDir = qFix.payloadDir.appendingPathComponent("optional/afmf")
+        try fm.createDirectory(at: qAfmfDir, withIntermediateDirectories: true)
+        let qAfmfLib = qAfmfDir.appendingPathComponent("libgarnet_afmf_layer.dylib")
+        let qAfmfJson = qAfmfDir.appendingPathComponent("garnet_afmf_layer.json")
+        try Data("afmf-dylib".utf8).write(to: qAfmfLib)
+        try Data("{\"file_format_version\":\"1.0.0\",\"layer\":{\"name\":\"VK_LAYER_GARNET_afmf\",\"type\":\"GLOBAL\",\"library_path\":\"/usr/local/lib/libgarnet_afmf_layer.dylib\",\"api_version\":\"1.3.0\",\"implementation_version\":\"1\",\"description\":\"Garnet AFMF\",\"disable_environment\":{\"GARNET_AFMF\":\"0\"}}}\n".utf8).write(to: qAfmfJson)
+        try regenerateSHA256SUMS(at: qFix.payloadDir)
+
+        #if canImport(Darwin)
+        let qVal = "0081;65a00000;Safari;12345678-1234-1234-1234-1234567890AB"
+        qVal.withCString { cstr in
+            let len = strlen(cstr)
+            _ = setxattr(qOclLib.path, "com.apple.quarantine", cstr, len, 0, XATTR_NOFOLLOW)
+            _ = setxattr(qOclICD.path, "com.apple.quarantine", cstr, len, 0, XATTR_NOFOLLOW)
+            _ = setxattr(qAfmfJson.path, "com.apple.quarantine", cstr, len, 0, XATTR_NOFOLLOW)
+        }
+        #endif
+        let qBackupsRoot = qRoot.appendingPathComponent("Library/Application Support/Garnet/backups")
+        try fm.createDirectory(at: qBackupsRoot, withIntermediateDirectories: true)
+        for oldName in [
+            "install-2026-01-01T000001Z-aaa001",
+            "install-2026-01-02T000002Z-aaa002",
+            "install-2026-01-03T000003Z-aaa003",
+            "install-2026-01-04T000004Z-aaa004",
+            "uninstall-2026-01-01T000000Z-keep01"
+        ] {
+            try fm.createDirectory(at: qBackupsRoot.appendingPathComponent(oldName), withIntermediateDirectories: true)
+        }
+        let qMock = MockCommandRunner()
+        let qEnv = HostEnvironment(
+            sysRoot: qRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: qMock,
+            effectiveUID: 501
+        )
+        _ = try SystemDiskInstaller.install(
+            payloadURL: qFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+            env: qEnv
+        )
+        #if canImport(Darwin)
+        let installedQOclLib = qRoot.appendingPathComponent("usr/local/lib/libgarnetopencl.dylib").path
+        let installedQOclICD = qRoot.appendingPathComponent("etc/OpenCL/vendors/garnet.icd").path
+        let installedQAfmf = qRoot.appendingPathComponent("Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json").path
+        let quarantineCleared = (getxattr(installedQOclLib, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) == -1)
+            && (getxattr(installedQOclICD, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) == -1)
+            && (getxattr(installedQAfmf, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) == -1)
+        #else
+        let quarantineCleared = true
+        #endif
+        let remainingBackups = (try? fm.contentsOfDirectory(atPath: qBackupsRoot.path)) ?? []
+        let remainingInstallBackups = remainingBackups.filter { $0.hasPrefix("install-") }
+        check("Installer strips com.apple.quarantine xattr on installed outputs and prunes old install-* backups keeping 3 newest",
+              quarantineCleared
+              && remainingInstallBackups.count == 3
+              && !remainingInstallBackups.contains("install-2026-01-01T000001Z-aaa001")
+              && !remainingInstallBackups.contains("install-2026-01-02T000002Z-aaa002")
+              && remainingInstallBackups.contains("install-2026-01-03T000003Z-aaa003")
+              && remainingInstallBackups.contains("install-2026-01-04T000004Z-aaa004")
+              && remainingBackups.contains("uninstall-2026-01-01T000000Z-keep01"))
+
+        // 9. Full-BAR macOS Software Update warning mentions ResizeAppleGpuBars=-1, --bar small, and GarnetRecover.efi.
+        check("PreflightChecker.macOSUpdateWarning warns Full-BAR users to switch to Small-BAR before macOS updates",
+              PreflightChecker.macOSUpdateWarning.contains("ResizeAppleGpuBars=-1")
+              && PreflightChecker.macOSUpdateWarning.contains("--bar small")
+              && PreflightChecker.macOSUpdateWarning.contains("GarnetRecover.efi"))
+
+        // 10. SMCGarnetGPU version guard refuses to auto-enable when VirtualSMC.kext on ESP is below 1.3.8.
+        let oldSmcESP = tempRoot.appendingPathComponent("oc-old-vsmc-esp")
+        let oldSmcOC = oldSmcESP.appendingPathComponent("EFI/OC")
+        let oldSmcKexts = oldSmcOC.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: oldSmcKexts, withIntermediateDirectories: true)
+        try writeKextBundle(at: oldSmcKexts.appendingPathComponent("Lilu.kext"), bid: "as.vit9696.Lilu", exec: "Lilu", ver: "1.7.2")
+        try writeKextBundle(at: oldSmcKexts.appendingPathComponent("VirtualSMC.kext"), bid: "as.vit9696.VirtualSMC", exec: "VirtualSMC", ver: "1.3.5")
+        let oldSmcCfg = oldSmcOC.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(
+            exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+            bootArgs: "-v keepsyms=1"
+        ), to: oldSmcCfg)
+        let oldSmcRes = try OpenCoreValidator.configure(
+            targetURL: oldSmcESP,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: ocPayload,
+            installMode: .bootkc,
+            keepFsSipUnlockedForInstall: true
+        )
+        let oldSmcRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: oldSmcCfg), options: [], format: nil) as? [String: Any]
+        let oldSmcAdd = ((oldSmcRoot?["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
+        let oldSmcEnabled = oldSmcAdd.first(where: { ($0["BundlePath"] as? String) == "SMCGarnetGPU.kext" })?["Enabled"] as? Bool
+        let hasOldVsmcWarn = oldSmcRes.report.findings.contains(where: {
+            $0.severity == .warn && $0.keyPath == "Kernel.Add[SMCGarnetGPU]" && $0.message.contains("VirtualSMC.kext 1.3.5")
+        })
+        check("OpenCoreValidator.configure refuses to auto-enable SMCGarnetGPU.kext when VirtualSMC.kext < 1.3.8 and emits warning",
+              oldSmcEnabled != true && hasOldVsmcWarn)
+
+        // 11. StatusAndDiagnostics parses Garnet,Version / Garnet,Build and flags mismatch against installed MANIFEST.txt.
+        let verRoot = tempRoot.appendingPathComponent("running-version-mismatch-sysroot")
+        let verManifestDir = verRoot.appendingPathComponent("Library/Application Support/Garnet/native")
+        try fm.createDirectory(at: verManifestDir, withIntermediateDirectories: true)
+        try Data("FORMAT=garnet-delivery-v1\nGARNET_VERSION=0.2.7b1\n".utf8)
+            .write(to: verManifestDir.appendingPathComponent("MANIFEST.txt"))
+        let verMock = MockCommandRunner()
+        verMock.garnetDriverIoreg = "\"Garnet,Version\" = \"0.2.6\"\n\"Garnet,Build\" = 206\n\"Garnet,BootState\" = \"ARMED\""
+        let verEnv = HostEnvironment(sysRoot: verRoot, runner: verMock, effectiveUID: 501)
+        let verMismatchRep = DiagnosticsManager.collectStatus(env: verEnv)
+        verMock.garnetDriverIoreg = "\"Garnet,Version\" = \"0.2.7b1\"\n\"Garnet,Build\" = 207\n\"Garnet,BootState\" = \"ARMED\""
+        let verMatchRep = DiagnosticsManager.collectStatus(env: verEnv)
+        check("DiagnosticsManager.collectStatus parses Garnet,Version/Build and detects mismatch against installed MANIFEST.txt",
+              verMismatchRep.loadedDriverVersion == "0.2.6"
+              && verMismatchRep.loadedDriverBuild == 206
+              && verMismatchRep.runningKextVersionMismatch
+              && verMatchRep.loadedDriverVersion == "0.2.7b1"
+              && verMatchRep.loadedDriverBuild == 207
+              && !verMatchRep.runningKextVersionMismatch)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6889,6 +7545,7 @@ struct GarnetCoreTestsRunner {
             try runBootKCUpgradeGuardTests(tempRoot: tempRoot)
             try runESPFreeSpacePreflightTests(tempRoot: tempRoot)
             try runCrashReportRedactionTests(tempRoot: tempRoot)
+            try runUpgradeAndHardeningTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

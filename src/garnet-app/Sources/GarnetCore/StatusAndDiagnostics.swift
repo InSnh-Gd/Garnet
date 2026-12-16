@@ -573,6 +573,8 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let driverAttached: Bool
     public let loadedDriverUUID: String?
+    public let loadedDriverVersion: String?
+    public let loadedDriverBuild: Int?
     public let hdauLoaded: Bool
     public let hdauState: String?
     public let accelLoaded: Bool
@@ -624,6 +626,16 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let iommuMapperName: String?
     public let iommuStatus: String?
 
+    public var runningKextVersionMismatch: Bool {
+        guard let running = loadedDriverVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !running.isEmpty,
+              let installed = installedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !installed.isEmpty else {
+            return false
+        }
+        return running != installed
+    }
+
     public var s3Telemetry: S3Telemetry {
         S3Telemetry(optIn: s3OptIn, state: s3State, status: s3Status)
     }
@@ -659,6 +671,7 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     public let loadedDriverUUID: String?
     public let expectedDriverUUID: String?
     public let driverKextMatchesPayload: Bool?
+    public let mismatchedLoadedKexts: [String]
 
     public var anyProtectedBundlePresent: Bool {
         metalBundlePresent || vaDriverPresent
@@ -674,7 +687,8 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         matchesCurrentPayload: Bool,
         loadedDriverUUID: String? = nil,
         expectedDriverUUID: String? = nil,
-        driverKextMatchesPayload: Bool? = nil
+        driverKextMatchesPayload: Bool? = nil,
+        mismatchedLoadedKexts: [String] = []
     ) {
         self.metalBundlePresent = metalBundlePresent
         self.vaDriverPresent = vaDriverPresent
@@ -686,6 +700,7 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         self.loadedDriverUUID = loadedDriverUUID
         self.expectedDriverUUID = expectedDriverUUID
         self.driverKextMatchesPayload = driverKextMatchesPayload
+        self.mismatchedLoadedKexts = mismatchedLoadedKexts
     }
 }
 
@@ -728,6 +743,8 @@ public enum DiagnosticsManager {
         let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
         var bar0MB: Int?
         var dispStatus: String?
+        var loadedDrvVersion: String?
+        var loadedDrvBuild: Int?
         var bootState: String?
         var bootReason: String?
         var bootTimings: String?
@@ -769,6 +786,10 @@ public enum DiagnosticsManager {
                 bar0MB = v
             } else if line.contains("\"Garnet,DisplayPrimaryStatus\""), let s = stringValue(from: line) {
                 dispStatus = s
+            } else if line.contains("\"Garnet,Version\""), let s = stringValue(from: line) {
+                loadedDrvVersion = s
+            } else if line.contains("\"Garnet,Build\""), let v = intValue(from: line) {
+                loadedDrvBuild = v
             } else if line.contains("\"Garnet,BootState\""), let s = stringValue(from: line) {
                 bootState = s
             } else if line.contains("\"Garnet,BootReason\""), let s = stringValue(from: line) {
@@ -987,6 +1008,8 @@ public enum DiagnosticsManager {
             driverLoaded: drvLoaded,
             driverAttached: drvAttached,
             loadedDriverUUID: loadedDrvUUID,
+            loadedDriverVersion: loadedDrvVersion,
+            loadedDriverBuild: loadedDrvBuild,
             hdauLoaded: hdauLoaded,
             hdauState: hdauState,
             accelLoaded: accLoaded,
@@ -1809,7 +1832,8 @@ public enum DiagnosticsManager {
         payloadURL: URL,
         installMode: OpenCoreInstallMode,
         bundleFilename: String,
-        executableName: String
+        executableName: String,
+        matchedVariantRelPath: String? = nil
     ) -> URL? {
         let fm = FileManager.default
         if installMode == .bootkc {
@@ -1821,12 +1845,76 @@ public enum DiagnosticsManager {
             if fm.fileExists(atPath: bootKCExec.path) {
                 return bootKCExec
             }
+        } else if bundleFilename == "GarnetAccel.kext" {
+            if let rel = matchedVariantRelPath, !rel.isEmpty {
+                let varExec = payloadURL
+                    .appendingPathComponent(rel)
+                    .appendingPathComponent("Contents/MacOS")
+                    .appendingPathComponent(executableName)
+                if fm.fileExists(atPath: varExec.path) {
+                    return varExec
+                }
+            }
+            let idxURL = payloadURL.appendingPathComponent("variants/index.json")
+            if let data = try? Data(contentsOf: idxURL),
+               let idx = try? JSONDecoder().decode(VariantsIndex.self, from: data),
+               let defVar = idx.variants.first(where: { $0.layoutId == idx.defaultVariant }) ?? idx.variants.first {
+                let defExec = payloadURL
+                    .appendingPathComponent(defVar.accelBundleRelPath)
+                    .appendingPathComponent("Contents/MacOS")
+                    .appendingPathComponent(executableName)
+                if fm.fileExists(atPath: defExec.path) {
+                    return defExec
+                }
+            }
         }
         let directExec = payloadURL
             .appendingPathComponent(bundleFilename)
             .appendingPathComponent("Contents/MacOS")
             .appendingPathComponent(executableName)
         return fm.fileExists(atPath: directExec.path) ? directExec : nil
+    }
+
+    public struct LoadedKextUUIDCheck: Equatable, Sendable {
+        public let bundleFilename: String
+        public let bundleID: String
+        public let loadedUUID: String
+        public let expectedUUID: String
+        public var matches: Bool { loadedUUID == expectedUUID }
+    }
+
+    public static func checkLoadedKextUUIDs(
+        kmutilOutput: String,
+        payloadURL: URL,
+        installMode: OpenCoreInstallMode,
+        matchedVariantRelPath: String? = nil
+    ) -> [LoadedKextUUIDCheck] {
+        let targets: [(bundle: String, bundleID: String, exec: String)] = [
+            ("Garnet.kext", SystemDiskInstaller.garnetBundleID, "Garnet"),
+            ("GarnetHDAU.kext", SystemDiskInstaller.hdauBundleID, "GarnetHDAU"),
+            ("GarnetAccel.kext", SystemDiskInstaller.accelBundleID, "GarnetAccel")
+        ]
+        var results: [LoadedKextUUIDCheck] = []
+        for t in targets {
+            guard let loadedUUID = parseLoadedKextUUID(fromKmutilOutput: kmutilOutput, bundleID: t.bundleID),
+                  let expectedExec = resolvePayloadKextExecutableURL(
+                      payloadURL: payloadURL,
+                      installMode: installMode,
+                      bundleFilename: t.bundle,
+                      executableName: t.exec,
+                      matchedVariantRelPath: matchedVariantRelPath
+                  ),
+                  let expectedUUID = readMachOUUID(at: expectedExec) else {
+                continue
+            }
+            results.append(LoadedKextUUIDCheck(
+                bundleFilename: t.bundle,
+                bundleID: t.bundleID,
+                loadedUUID: loadedUUID,
+                expectedUUID: expectedUUID
+            ))
+        }
+        return results
     }
 
     /// Verifies that EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext match the payload BootKC kexts by LC_UUID.
@@ -1905,21 +1993,49 @@ public enum DiagnosticsManager {
         }
 
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
-        let loadedDriverUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
+        let loadedDriverUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: SystemDiskInstaller.garnetBundleID)
         let expectedDriverUUID: String?
-        if let payloadURL,
-           let execURL = resolvePayloadKextExecutableURL(
-               payloadURL: payloadURL,
-               installMode: installMode,
-               bundleFilename: "Garnet.kext",
-               executableName: "Garnet"
-           ) {
-            expectedDriverUUID = readMachOUUID(at: execURL)
+        let kextChecks: [LoadedKextUUIDCheck]
+        if let payloadURL {
+            if let execURL = resolvePayloadKextExecutableURL(
+                payloadURL: payloadURL,
+                installMode: installMode,
+                bundleFilename: "Garnet.kext",
+                executableName: "Garnet"
+            ) {
+                expectedDriverUUID = readMachOUUID(at: execURL)
+            } else {
+                expectedDriverUUID = nil
+            }
+            var matchedVariantRel: String? = nil
+            if installMode == .auxkc {
+                if let lm = try? MachOKCVerifier.matchVariant(
+                    variantsDirPayload: payloadURL,
+                    bootKCPath: env.url(forSystemPath: env.bootKCPath).path,
+                    systemKCPath: env.url(forSystemPath: env.systemKCPath).path
+                ),
+                   lm.matched {
+                    matchedVariantRel = lm.matchedVariantRelPath
+                }
+            }
+            kextChecks = checkLoadedKextUUIDs(
+                kmutilOutput: km,
+                payloadURL: payloadURL,
+                installMode: installMode,
+                matchedVariantRelPath: matchedVariantRel
+            )
         } else {
             expectedDriverUUID = nil
+            kextChecks = []
+        }
+        let mismatchedChecks = kextChecks.filter { !$0.matches }
+        let mismatchedLoadedKexts = mismatchedChecks.map {
+            "\($0.bundleFilename) (\($0.loadedUUID) != \($0.expectedUUID))"
         }
         let driverKextMatchesPayload: Bool?
-        if let loaded = loadedDriverUUID, let expected = expectedDriverUUID {
+        if !kextChecks.isEmpty {
+            driverKextMatchesPayload = mismatchedChecks.isEmpty
+        } else if let loaded = loadedDriverUUID, let expected = expectedDriverUUID {
             driverKextMatchesPayload = (loaded == expected)
         } else {
             driverKextMatchesPayload = nil
@@ -1935,7 +2051,8 @@ public enum DiagnosticsManager {
             matchesCurrentPayload: metalPresent && versionMatches,
             loadedDriverUUID: loadedDriverUUID,
             expectedDriverUUID: expectedDriverUUID,
-            driverKextMatchesPayload: driverKextMatchesPayload
+            driverKextMatchesPayload: driverKextMatchesPayload,
+            mismatchedLoadedKexts: mismatchedLoadedKexts
         )
     }
 
@@ -2804,7 +2921,7 @@ public enum VerifyManager {
             name: "Accelerator PCI Parent",
             passed: directPCI,
             detail: directPCI ? "GarnetAccelerator attached directly to IOPCIDevice" : "GarnetAccelerator not found as direct child of IOPCIDevice",
-            remedy: directPCI ? nil : (stateRemedy ?? "Verify GarnetAccel.kext (ABI 4, IOPCIDevice provider) is built into the Auxiliary Kernel Collection.")
+            remedy: directPCI ? nil : (stateRemedy ?? "Verify GarnetAccel.kext (GARNET_METAL_ABI 7, IOPCIDevice provider) is loaded via OpenCore BootKC (EFI/OC/Kexts/) or the Auxiliary Kernel Collection.")
         ))
 
         let agdcIoreg = env.runner.run("/usr/sbin/ioreg", ["-rn", "GarnetAGDC", "-d", "1"]).stdout

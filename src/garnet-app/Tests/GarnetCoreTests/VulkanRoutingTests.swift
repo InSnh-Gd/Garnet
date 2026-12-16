@@ -174,10 +174,11 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           enableRes.enabled
           && (agentPlist?["Label"] as? String) == GarnetPaths.vulkanEnvAgentLabel
           && (agentPlist?["ProgramArguments"] as? [String]) == [GarnetPaths.selfContainedCLIPath, "vulkan", "apply-session-env"])
-    check("Vulkan enable sets VK_DRIVER_FILES, VK_ICD_FILENAMES, LIBVULKAN_PATH, and GARNET_WSI_PRESENT_MODE",
+    check("Vulkan enable sets VK_DRIVER_FILES, VK_ICD_FILENAMES, LIBVULKAN_PATH, VK_ADD_IMPLICIT_LAYER_PATH, and GARNET_WSI_PRESENT_MODE",
           runner.launchctlEnv["VK_DRIVER_FILES"] == GarnetPaths.vulkanICDPath
           && runner.launchctlEnv["VK_ICD_FILENAMES"] == GarnetPaths.vulkanICDPath
           && runner.launchctlEnv["LIBVULKAN_PATH"] == GarnetPaths.vulkanLoaderDylibPath
+          && runner.launchctlEnv["VK_ADD_IMPLICIT_LAYER_PATH"] == GarnetPaths.vulkanImplicitLayerDir
           && runner.launchctlEnv["GARNET_WSI_PRESENT_MODE"] == "iosurface")
     check("Vulkan enable reports Steam restart advisory when steam_osx is running",
           enableRes.steamRunning && enableRes.steamRestartAdvisory != nil)

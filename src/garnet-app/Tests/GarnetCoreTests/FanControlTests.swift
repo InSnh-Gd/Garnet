@@ -250,6 +250,19 @@ func runFanControlTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
           && parsedWithOd.od?.zeroRpmHysteresisC == 5
           && parsedWithOd.od?.s3ReapplyCount == 1)
 
+    let odIoreg64 = """
+    +-o GarnetDriver  <class GarnetDriver>
+      {
+        "Garnet,OverDrive" = {"allowed"=Yes,"pptAllowed"=Yes,"fanCurveSupported"=Yes,"zeroRpmSupported"=Yes,"pptSupported"=Yes,"fanMode"="auto","customCurve"=No,"curveTempC"="0,0,0,0,0","curvePwmPct"="0,0,0,0,0","pwmMinPct"=30,"pwmMaxPct"=100,"tempMinC"=25,"tempMaxC"=100,"zeroRpmEnable"=Yes,"zeroRpmStopTempC"=50,"zeroRpmHysteresisC"=0,"baselineZeroRpmStopTempC"=50,"pptActive"=Yes,"pptOffsetPct"=18446744073709551601,"pptMinPct"=18446744073709551586,"pptMaxPct"=10,"pptBaselinePct"=0,"s3ReapplyCount"=0,"reason"="ok"}
+      }
+    """
+    let parsedWithOd64 = GarnetFanControl.parseIoregFanSnapshot(driverIoreg: odIoreg64, accelIoreg: "")
+    check("IORegistry parser decodes 64-bit sign-extended unsigned OSNumber PPT bounds (e.g. -30, -15)",
+          parsedWithOd64.od != nil
+          && parsedWithOd64.od?.pptOffsetPct == -15
+          && parsedWithOd64.od?.pptMinPct == -30
+          && parsedWithOd64.od?.pptMaxPct == 10)
+
     check("OD CLI arg builders produce expected garnetctl fan curve/zero-rpm/ppt/reset commands",
           GarnetFanControl.buildCLIArgsForCurve(parsedCurve, zeroRpm: true, stopTempC: 35, hysteresisC: 5)
             == ["fan", "curve", "40:25,55:35,70:55,80:75,90:100", "--zero-rpm", "on", "--stop-temp", "35", "--hysteresis", "5"]

@@ -185,6 +185,7 @@ public enum PayloadVerifier {
               manifest["CHIPS"] == (targetSilicon == "rdna4" ? "navi48 navi44" : targetSilicon),
               manifest["AMD_FIRMWARE_LICENSE"] == "LICENSE.amdgpu",
               manifest["GARNET_BUNDLE_ID"] == "org.garnet.driver",
+              (manifest["HDAU_BUNDLE_ID"] == nil || manifest["HDAU_BUNDLE_ID"] == SystemDiskInstaller.hdauBundleID),
               manifest["ACCEL_BUNDLE_ID"] == "org.garnet.accel",
               manifest["PCIBARCOMPAT_BUNDLE_ID"] == "org.garnet.pcibarcompat",
               let lid = manifest["DEFAULT_LAYOUT_ID"], lid.count == 64 else {
@@ -196,6 +197,8 @@ public enum PayloadVerifier {
             "LICENSE.amdgpu",
             "default-app-denylist.txt",
             "Garnet.kext/Contents/Info.plist",
+            "GarnetHDAU.kext/Contents/Info.plist",
+            "GarnetHDAU.kext/Contents/MacOS/GarnetHDAU",
             "optional/GarnetPCIBarCompat.kext/Contents/Info.plist",
             "optional/vulkan/radeon_icd.x86_64.json",
             "optional/vulkan/radv-app.sh",
@@ -212,9 +215,35 @@ public enum PayloadVerifier {
         for rel in requiredRel where !coveredFiles.contains(rel) {
             throw PayloadVerifyError.failed("Required release payload item missing: \(rel)")
         }
+        try verifyHDAUKextPlist(at: root.appendingPathComponent("GarnetHDAU.kext/Contents/Info.plist"))
         let licenseData = try Data(contentsOf: root.appendingPathComponent("LICENSE.amdgpu"))
         if licenseData.isEmpty {
             throw PayloadVerifyError.failed("LICENSE.amdgpu must not be empty")
+        }
+
+        let bootKCFilesPresent = coveredFiles.contains(where: { $0.hasPrefix("optional/bootkc/") })
+        let bootKCBundles: [(name: String, bundleID: String, executable: String)] = [
+            ("Garnet.kext", SystemDiskInstaller.garnetBundleID, "Garnet"),
+            ("GarnetHDAU.kext", SystemDiskInstaller.hdauBundleID, "GarnetHDAU"),
+            ("GarnetAccel.kext", SystemDiskInstaller.accelBundleID, "GarnetAccel")
+        ]
+        if bootKCFilesPresent {
+            for item in bootKCBundles {
+                let plistRel = "optional/bootkc/\(item.name)/Contents/Info.plist"
+                let execRel = "optional/bootkc/\(item.name)/Contents/MacOS/\(item.executable)"
+                guard coveredFiles.contains(plistRel), coveredFiles.contains(execRel) else {
+                    throw PayloadVerifyError.failed("optional/bootkc missing required bundle files for \(item.name)")
+                }
+                do {
+                    try OpenCoreValidator.verifyBootKCLateBindKext(
+                        at: root.appendingPathComponent("optional/bootkc/\(item.name)"),
+                        expectedBundleID: item.bundleID,
+                        expectedExecutable: item.executable
+                    )
+                } catch {
+                    throw PayloadVerifyError.failed("BootKC payload verification failed for \(item.name): \(error)")
+                }
+            }
         }
 
         let recoverEFIRel = "optional/GarnetRecover.efi"
@@ -313,8 +342,14 @@ public enum PayloadVerifier {
         if verifyCodeSignatures {
             var bundlesToCheck = [
                 root.appendingPathComponent("Garnet.kext").path,
+                root.appendingPathComponent("GarnetHDAU.kext").path,
                 root.appendingPathComponent("optional/GarnetPCIBarCompat.kext").path
             ]
+            if bootKCFilesPresent {
+                for item in bootKCBundles {
+                    bundlesToCheck.append(root.appendingPathComponent("optional/bootkc/\(item.name)").path)
+                }
+            }
             if vaDriverBundled {
                 bundlesToCheck.append(root.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath).path)
             }
@@ -442,6 +477,19 @@ public enum PayloadVerifier {
         let subsystem = readUInt16LE(data, offset: optOff + 68)
         guard machine == 0x8664, magic == 0x020B, subsystem == 10 else {
             throw PayloadVerifyError.failed("EFI binary is not x86_64 PE32+ EFI application: \(url.path)")
+        }
+    }
+
+    private static func verifyHDAUKextPlist(at url: URL) throws {
+        let data = try Data(contentsOf: url)
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        guard let info = obj as? [String: Any],
+              (info["CFBundleIdentifier"] as? String) == SystemDiskInstaller.hdauBundleID,
+              (info["CFBundleExecutable"] as? String) == "GarnetHDAU" else {
+            throw PayloadVerifyError.failed("Invalid GarnetHDAU.kext Info.plist identity (expected \(SystemDiskInstaller.hdauBundleID) / GarnetHDAU)")
+        }
+        if let libs = info["OSBundleLibraries"] as? [String: Any], libs["as.vit9696.Lilu"] != nil {
+            throw PayloadVerifyError.failed("GarnetHDAU.kext must not link as.vit9696.Lilu")
         }
     }
 

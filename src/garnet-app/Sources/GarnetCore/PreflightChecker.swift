@@ -41,7 +41,7 @@ public struct PreflightReport: Codable, Equatable, Sendable {
 
 public enum PreflightChecker {
     public static let macOSUpdateWarning =
-        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 15-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
+        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. If you use Full-BAR (ResizeAppleGpuBars=-1), garnet=0 does NOT disable GarnetPCIBarCompat.kext or revert ResizeAppleGpuBars=-1 — switch OpenCore to 256 MiB Small-BAR (--bar small, ResizeAppleGpuBars=0) BEFORE updating (or use GarnetRecover.efi [2] to restore the pre-Garnet baseline), because system updates rebuild the Kernel Collection and can invalidate GarnetAccel's 15-class layout fingerprint and IOPCIFamily UUID until verified."
 
     public static func run(env: HostEnvironment, payloadURL: URL, installMode: OpenCoreInstallMode = .auxkc) -> PreflightReport {
         let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
@@ -383,13 +383,15 @@ public enum PreflightChecker {
             detail: wdDetail
         ))
 
-        // Cross-mode guard: warn clearly if user targets AuxKC while live kernel is booted in BootKC mode.
+        // Cross-mode guard: block AuxKC installation while live kernel is booted in BootKC mode
+        // so users never end up with duplicate org.garnet.* bundle IDs loaded from BOTH BootKC and AuxKC.
         if !isBootKC && env.readBootKCLateBindArmed() {
+            hardFailed = true
             checks.append(PreflightCheckItem(
                 name: "Install Mode",
                 passed: false,
-                level: "WARN",
-                detail: "Host is currently booted in Full SIP BootKC mode (Garnet,BootKCLateBind=armed). Switch Install Mode to Full SIP BootKC (0x00000000) or pass --mode bootkc to avoid a cross-mode AuxKC mismatch."
+                level: "ERROR",
+                detail: "Host is currently booted in Full SIP BootKC mode (Garnet,BootKCLateBind=armed). Installing AuxKC kexts while BootKC is active risks loading duplicate org.garnet.* kexts from both BootKC and AuxKC. Switch Install Mode to Full SIP BootKC (--mode bootkc), or run 'garnetctl configure-oc --mode auxkc' and reboot out of BootKC first."
             ))
         }
 
@@ -397,38 +399,39 @@ public enum PreflightChecker {
         if isBootKC {
             let fm = FileManager.default
             let leGarnet = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path)
+            let leHdau = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/GarnetHDAU.kext").path)
             let leAccel = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/GarnetAccel.kext").path)
-            if leGarnet || leAccel {
+            if leGarnet || leHdau || leAccel {
                 checks.append(PreflightCheckItem(
                     name: "Legacy AuxKC Kexts",
                     passed: false,
                     level: "WARN",
-                    detail: "Legacy /Library/Extensions/Garnet*.kext detected while in Full SIP BootKC mode. Run Uninstall Garnet (or garnetctl uninstall) while SIP is unlocked to clear AuxKC residue before re-locking SIP to 0x00000000."
+                    detail: "Legacy /Library/Extensions/Garnet*.kext detected while in Full SIP BootKC mode. Installing in BootKC mode automatically removes these legacy kexts and strips Garnet entries from AuxKC (preserving third-party kexts)."
                 ))
             }
         }
 
-        // Loaded kext UUID check: surface stale EFI/AuxKC kexts that share the same marketing version.
-        if let expectedExec = DiagnosticsManager.resolvePayloadKextExecutableURL(
-               payloadURL: payloadURL,
-               installMode: installMode,
-               bundleFilename: "Garnet.kext",
-               executableName: "Garnet"
-           ),
-           let expectedUUID = DiagnosticsManager.readMachOUUID(at: expectedExec) {
-            let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
-            if let loadedUUID = DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver"),
-               loadedUUID != expectedUUID {
-                let guidance = isBootKC
-                    ? "Update EFI/OC/Kexts/ with OpenCore Assistant (Full SIP BootKC mode) and reboot."
-                    : "Run Install / Upgrade Driver and reboot to load the updated kext."
-                checks.append(PreflightCheckItem(
-                    name: "Loaded Kernel Driver",
-                    passed: false,
-                    level: "WARN",
-                    detail: "Loaded Garnet.kext UUID (\(loadedUUID)) does not match this release payload (\(expectedUUID)). \(guidance)"
-                ))
-            }
+        // Loaded kext UUID check: surface stale EFI/AuxKC kexts (Garnet, GarnetHDAU, GarnetAccel) sharing the same version.
+        let kmLoaded = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+        let mismatchedKexts = DiagnosticsManager.checkLoadedKextUUIDs(
+            kmutilOutput: kmLoaded,
+            payloadURL: payloadURL,
+            installMode: installMode,
+            matchedVariantRelPath: layoutResult?.matchedVariantRelPath
+        ).filter { !$0.matches }
+        if !mismatchedKexts.isEmpty {
+            let guidance = isBootKC
+                ? "Update EFI/OC/Kexts/ with OpenCore Assistant (Full SIP BootKC mode) and reboot."
+                : "Run Install / Upgrade Driver and reboot to load the updated kext(s)."
+            let summary = mismatchedKexts.map {
+                "\($0.bundleFilename) UUID (\($0.loadedUUID)) does not match this release payload (\($0.expectedUUID))"
+            }.joined(separator: "; ")
+            checks.append(PreflightCheckItem(
+                name: "Loaded Kernel Driver",
+                passed: false,
+                level: "WARN",
+                detail: "Loaded \(summary). \(guidance)"
+            ))
         }
 
         // AppleVTD / IOMMU status check (informational; native IOMapper support is default-ON).

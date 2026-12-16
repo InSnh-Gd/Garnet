@@ -900,6 +900,11 @@ public enum GarnetFanControl {
             }
             return Int(signed)
         }
+        // macOS ioreg formats 32-bit OSNumber values with bit 31 set as sign-extended unsigned 64-bit
+        // (e.g. -30 -> 18446744073709551586), which overflows Int64(s).
+        if let unsigned64 = UInt64(s) {
+            return Int(Int32(bitPattern: UInt32(truncatingIfNeeded: unsigned64)))
+        }
         return nil
     }
 
