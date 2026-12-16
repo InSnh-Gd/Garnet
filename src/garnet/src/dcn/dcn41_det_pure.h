@@ -346,6 +346,41 @@ inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
 	return status;
 }
 
+// Discover all HUBP/DET pipes driven by live sibling OTGs (otg != excludeOtg),
+// including cross-mapped single pipes and 2:1 / 4:1 ODM combine partner pipes
+// whose own OTG_CONTROL is disabled. Unreadable OTGs fail safe by marking `otg` active.
+template <typename ReadSeg2Fn>
+inline uint32_t collect_live_peer_hubp_mask(ReadSeg2Fn &&rdSeg2, uint32_t excludeOtg) {
+	uint32_t mask = 0u;
+	for (uint32_t otg = 0u; otg < kNumPipes; ++otg) {
+		if (otg == excludeOtg) continue;
+		const uint32_t ctrl = rdSeg2(kSeg2Otg0Control + otg * kSeg2OtgStride);
+		if (ctrl == UINT32_MAX) {
+			mask |= (1u << otg);
+			continue;
+		}
+		if ((ctrl & kOtgActiveMask) == 0u) continue;
+		const uint32_t srcSel = rdSeg2(kSeg2Optc0DataSrcSel + otg * kSeg2OdmStride);
+		if (srcSel == UINT32_MAX || srcSel == 0u) {
+			mask |= (1u << otg);
+			continue;
+		}
+		const uint32_t segCountMinus1 = srcSel & 3u;
+		bool anyMapped = false;
+		for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+			const uint32_t segPipe = (srcSel >> (16u + s * 4u)) & 0xFu;
+			if (segPipe < kNumPipes) {
+				mask |= (1u << segPipe);
+				anyMapped = true;
+			}
+		}
+		if (!anyMapped) {
+			mask |= (1u << otg);
+		}
+	}
+	return mask;
+}
+
 // Safely zero a single inactive pipe's DET segments (for example, rolling back after a failed
 // secondary bringup) after confirming no active OTG or 2:1 ODM combine partner maps that pipe.
 inline Status zero_inactive_pipe_det(const Hw &hw, uint32_t pipe,
@@ -845,18 +880,42 @@ inline uint64_t pack_hubp_underflow_word(const HubpUnderflowSnapshot &s) {
 }
 
 // Read sticky HUBP0..3 underflow status bits [30:28] only for pipes whose power domain
-// (DOMAIN{i}_PG_STATUS[31:30] == 0) AND OTG master enable are both live. Never touches
-// MMIO of a power-gated or inactive pipe. When clear==true, pulses bit 31 (1 -> 0).
+// (DOMAIN{i}_PG_STATUS[31:30] == 0) AND driving OTG master enable (including 2:1 / 4:1 ODM
+// partner pipes mapped via OPTC_DATA_SOURCE_SELECT) are both live. Never touches MMIO of a
+// power-gated, inactive, or unreadable pipe. When clear==true, pulses bit 31 (1 -> 0).
 inline HubpUnderflowSnapshot read_active_hubp_underflows(const Hw &hw, bool clear = false) {
 	HubpUnderflowSnapshot out {};
 	if (!hw.rdSeg2) return out;
-	for (uint32_t pipe = 0u; pipe < kNumPipes; ++pipe) {
-		const uint32_t pgStat = hw.rdSeg2(hw.cookie, kSeg2Domain0PgStatus + pipe * kSeg2DomainPgStride);
-		if (pgStat == UINT32_MAX || (pgStat & kDomainPgPwrStatusMask) != 0u) {
+	uint32_t liveHubpMask = 0u;
+	for (uint32_t otg = 0u; otg < kNumPipes; ++otg) {
+		const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + otg * kSeg2OtgStride);
+		if (otgCtrl == UINT32_MAX || (otgCtrl & kOtgActiveMask) == 0u) {
 			continue;
 		}
-		const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + pipe * kSeg2OtgStride);
-		if (otgCtrl == UINT32_MAX || (otgCtrl & kOtgActiveMask) == 0u) {
+		const uint32_t srcSel = hw.rdSeg2(hw.cookie, kSeg2Optc0DataSrcSel + otg * kSeg2OdmStride);
+		if (srcSel == UINT32_MAX || srcSel == 0u) {
+			liveHubpMask |= (1u << otg);
+			continue;
+		}
+		const uint32_t segCountMinus1 = srcSel & 3u;
+		bool anyMapped = false;
+		for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+			const uint32_t segPipe = (srcSel >> (16u + s * 4u)) & 0xFu;
+			if (segPipe < kNumPipes) {
+				liveHubpMask |= (1u << segPipe);
+				anyMapped = true;
+			}
+		}
+		if (!anyMapped) {
+			liveHubpMask |= (1u << otg);
+		}
+	}
+	for (uint32_t pipe = 0u; pipe < kNumPipes; ++pipe) {
+		if ((liveHubpMask & (1u << pipe)) == 0u) {
+			continue;
+		}
+		const uint32_t pgStat = hw.rdSeg2(hw.cookie, kSeg2Domain0PgStatus + pipe * kSeg2DomainPgStride);
+		if (pgStat == UINT32_MAX || (pgStat & kDomainPgPwrStatusMask) != 0u) {
 			continue;
 		}
 		out.activeMask |= static_cast<uint8_t>(1u << pipe);

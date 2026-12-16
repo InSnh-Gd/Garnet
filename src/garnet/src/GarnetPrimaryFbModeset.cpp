@@ -1566,15 +1566,21 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     const uint8_t effHdrLinkBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
     const bool want = rdna4fbprimary::hdr10_preconditions_met(
         fHdr10Gate, fCtaCaps, effHdrLinkBpc, fCurrentDepth, fHdrRequested);
-    if (want == fHdrActive && !want) return;
+    bool gammaHdrActive = false;
+    (void)garnet::dcn::sharedDisplayGammaController().getHdr10Flags(
+        activeOtg(), &gammaHdrActive, nullptr);
+    if (want == fHdrActive && !want && !gammaHdrActive) return;
 
     GarnetDriver *drv = retainOwnerDriver();
     if (!drv) return;
 
     bool hwOk = false;
+    bool gammaSynced = false;
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found) {
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (txn.ok) {
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (lease.ensure()) {
             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (fActiveOutput.isDp) {
@@ -1605,30 +1611,26 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
                 RDNA4LOG("primary-fb: HDMI HDR10 %s -> %s (otg=%u dig=%u)",
                          want ? "enter" : "exit", hwOk ? "OK" : "FAILED", activeOtg(), dig);
             }
+
+            if (hwOk && want != fHdrActive) {
+                fHdrActive = want;
+                if (outHdrChanged) *outHdrChanged = true;
+            }
+            // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC (mirroring 2:1 ODM partner
+            // pipe) inside the same display lease so dual-display lease contention can never
+            // leave SDR gamma unlocked on top of HDR10 PQ.
+            (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                gammaPipes, gammaPipeCount, fHdrActive);
+            gammaSynced = true;
+        } else {
+            RDNA4LOG("primary-fb: HDR10 %s deferred (display lease busy, otg=%u)",
+                     want ? "enter" : "exit", activeOtg());
         }
     }
     drv->release();
 
-    if (hwOk && want != fHdrActive) {
-        fHdrActive = want;
-        if (outHdrChanged) *outHdrChanged = true;
-    }
     if (outHdrActive) *outHdrActive = fHdrActive;
-
-    // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC (mirroring 2:1 ODM partner pipe)
-    // so SDR gamma never corrupts HDR10 PQ.
-    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
-    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
-    if (GarnetDriver *gDrv = retainOwnerDriver()) {
-        if (rdna4dcn::bind(gDrv) == 0u) {
-            rdna4_display_txn gTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-            if (gTxn.ok) {
-                (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
-                    gammaPipes, gammaPipeCount, fHdrActive);
-            }
-        }
-        gDrv->release();
-    } else {
+    if (!gammaSynced && !fActiveOutput.found) {
         (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
             gammaPipes, gammaPipeCount, fHdrActive);
     }

@@ -14,6 +14,9 @@ namespace rdna4dcn {
 // Default-ON boot-arg latch for HDMI 2.1 FRL modeset (garnet-hdmi-frl=0 disables FRL).
 bool hdmiFrlLatchedOn();
 
+// Default-ON boot-arg latch for HDMI 2.1 HF-VSIF ALLM signaling (garnet-hdmi-allm=0 disables).
+bool hdmiAllmEnabled();
+
 // True only when the runtime HPO HDMI 2.1 FRL PHY backend is wired and ready to train links.
 bool hdmiFrlPhyReady();
 

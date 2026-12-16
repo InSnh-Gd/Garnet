@@ -24,6 +24,13 @@ constexpr uint32_t kFp16One = 0x3c00u;
 constexpr uint32_t kCmControlBypassBit = 0x1u;
 constexpr uint32_t kCmHdrMultMask = 0x7ffffu;
 constexpr uint32_t kCmHdrMultOne = 0x1f000u;
+constexpr uint8_t  kOdmVisKnown = 0x80u;
+constexpr uint8_t  kOdmVisLeft  = 0x01u;
+constexpr uint8_t  kOdmVisRight = 0x02u;
+constexpr uint8_t  odm_vis_mask(bool leftEnabled, bool rightEnabled) {
+    return static_cast<uint8_t>(kOdmVisKnown | (leftEnabled ? kOdmVisLeft : 0u) |
+                                (rightEnabled ? kOdmVisRight : 0u));
+}
 
 constexpr uint32_t kSeg2HubpStride = 0xdcu;
 constexpr uint32_t kSeg2DppStride = 0x16bu;
@@ -505,13 +512,16 @@ inline bool program_cursor_pipe_locked(const CursorHw &hw, uint32_t hubp, uint64
     return ok;
 }
 
-inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
+inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg,
+                                 uint8_t *outOdmVisMask = nullptr) {
+    if (outOdmVisMask) *outOdmVisMask = 0u;
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
     if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = true;
+    uint8_t newMask = 0u;
     if (cursor_is_odm_dual(cfg)) {
         OdmCursorSegmentPlan plan {};
         plan_odm_cursor_segments(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY,
@@ -522,36 +532,56 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
             ok = program_cursor_pipe_locked(hw, cfg.partnerHubp, cfg.mcAddr, cfg.width, cfg.height,
                                             plan.rightPos, plan.rightEnabled);
         }
+        if (ok) {
+            newMask = odm_vis_mask(plan.leftEnabled, plan.rightEnabled);
+        }
     } else {
         EncodedPos pos {};
         encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
         ok = program_cursor_pipe_locked(hw, hubp, cfg.mcAddr, cfg.width, cfg.height, pos, cfg.enabled);
     }
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    if (ok && unlockOk && outOdmVisMask) {
+        *outOdmVisMask = newMask;
+    }
     return ok && unlockOk;
 }
 
-inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, bool visibilityChanged) {
+inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, bool visibilityChanged,
+                              uint8_t *ioOdmVisMask = nullptr) {
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     const bool odmDual = cursor_is_odm_dual(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 ||
-        ((visibilityChanged || odmDual) && !hw.rdSeg2)) return false;
+        ((visibilityChanged || odmDual) && !hw.rdSeg2)) {
+        if (ioOdmVisMask) *ioOdmVisMask = 0u;
+        return false;
+    }
     // Bracket CUR_POS / CUR_HOT / CUR_DST_OFF (and any visibility change) inside
     // OTG_MASTER_UPDATE_LOCK with UPDATE_LOCK_STATUS polling so high-refresh VUPDATE
     // never latches torn position vs hotspot coordinates across scanlines or 2:1 ODM seams.
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) return false;
+    if (!lock_otg_master_update(hw, lock)) {
+        if (ioOdmVisMask) *ioOdmVisMask = 0u;
+        return false;
+    }
     bool ok = true;
+    uint8_t newMask = 0u;
     if (odmDual) {
         OdmCursorSegmentPlan plan {};
         plan_odm_cursor_segments(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY,
                                  cfg.segmentWidth, cfg.rasterHeight, cfg.pixClkKhz, cfg.enabled, &plan);
+        newMask = odm_vis_mask(plan.leftEnabled, plan.rightEnabled);
+        const bool havePrev = (!visibilityChanged && ioOdmVisMask != nullptr &&
+                               ((*ioOdmVisMask & kOdmVisKnown) != 0u));
+        const uint8_t prevMask = havePrev ? *ioOdmVisMask : 0u;
         const uint32_t pipes[2] = { hubp, cfg.partnerHubp };
         const bool enabled[2] = { plan.leftEnabled, plan.rightEnabled };
+        const uint8_t bits[2] = { kOdmVisLeft, kOdmVisRight };
         const EncodedPos *positions[2] = { &plan.leftPos, &plan.rightPos };
         for (uint32_t i = 0u; ok && i < 2u; ++i) {
             const uint32_t p = pipes[i];
+            const bool pipeVisChanged = !havePrev || (enabled[i] != ((prevMask & bits[i]) != 0u));
             if (enabled[i]) {
                 const uint32_t regs[3] = {
                     hubp_reg(p, kSeg2HubpCursorPosition),
@@ -562,10 +592,17 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
                     positions[i]->posReg, positions[i]->hotReg, positions[i]->dstOffset
                 };
                 for (uint32_t r = 0u; ok && r < 3u; ++r) ok = hw.wrSeg2(hw.cookie, regs[r], vals[r]);
-                if (ok) ok = clear_cursor_mall(hw, p);
-                if (ok) ok = ensure_cursor_cm_enabled(hw, p);
-                if (ok) ok = cursor_write_visibility(hw, p, true, cfg.width);
-            } else {
+                if (pipeVisChanged) {
+                    if (ok) ok = clear_cursor_mall(hw, p);
+                    if (ok) ok = ensure_cursor_cm_enabled(hw, p);
+                    if (visibilityChanged) {
+                        if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(p, kSeg2DppCursorCmScaleGY), kFp16One);
+                        if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(p, kSeg2DppCursorCmScaleRB), kFp16One);
+                        if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(p, kSeg2DppCursorCmMatrix), 0u);
+                    }
+                    if (ok) ok = cursor_write_visibility(hw, p, true, cfg.width);
+                }
+            } else if (pipeVisChanged) {
                 ok = cursor_write_visibility(hw, p, false, cfg.width);
             }
         }
@@ -589,6 +626,9 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
         }
     }
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    if (ioOdmVisMask) {
+        *ioOdmVisMask = (ok && unlockOk && odmDual) ? newMask : 0u;
+    }
     return ok && unlockOk;
 }
 

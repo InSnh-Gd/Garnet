@@ -1290,11 +1290,24 @@ void test_dynamic_det_handoff_roundtrip() {
 		       "2:1 ODM DET0=8+DET1=8 + compbuf=4 shrinks symmetrically to 7+7 for secondary=3");
 	}
 
-	// 4. Infeasible CRB budget and COMPBUF CONFIG_ERROR fail closed.
+	// 4. Single-head Inline DCC COMPBUF=17 + DET0=4 shrinks COMPBUF cleanly to host secondary
+	//    (5 or 14 segs) without starving DET0, while impossible CRB budgets & CONFIG_ERROR fail closed.
 	{
+		const auto dcc5 = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(4u), false, 0xFFFFFFFFu, 0u, detReg(17u), 5u, 3u);
+		expect(dcc5.feasible && dcc5.needsShrink && dcc5.targetPrimarySegs == 4u &&
+		       dcc5.compbufSegs == 12u && dcc5.crbPlan.status == rdna4det::kOk &&
+		       dcc5.crbPlan.compbufSegs == 12u && dcc5.crbPlan.detSegs[0] == 4u,
+		       "single-head DCC COMPBUF=17 + DET0=4 shrinks COMPBUF to 12 for secondary=5 keeping DET0=4");
+		const auto dcc14 = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(4u), false, 0xFFFFFFFFu, 0u, detReg(17u), 14u, 3u);
+		expect(dcc14.feasible && dcc14.needsShrink && dcc14.targetPrimarySegs == 4u &&
+		       dcc14.compbufSegs == 3u && dcc14.crbPlan.status == rdna4det::kOk &&
+		       dcc14.crbPlan.compbufSegs == 3u && dcc14.crbPlan.detSegs[0] == 4u,
+		       "single-head DCC COMPBUF=17 + DET0=4 shrinks COMPBUF to 3 for 2:1 ODM secondary=14");
 		const auto noRoom = plan_primary_det_shrink_for_secondary(
-		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(16u), 3u, 3u);
-		expect(!noRoom.feasible, "compbuf=16 + secondary=3 leaves <3 primary segs and fails closed");
+		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(17u), 18u, 3u);
+		expect(!noRoom.feasible, "minCompbuf(1) + minPrimary(3) + secondary(18) > 21 fails closed");
 		const auto cfgErr = plan_primary_det_shrink_for_secondary(
 		    0u, detReg(17u), false, 0xFFFFFFFFu, 0u, detReg(4u) | rdna4det::kCompbufCfgErrMask, 3u, 3u);
 		expect(!cfgErr.feasible, "COMPBUF CONFIG_ERROR fails closed");

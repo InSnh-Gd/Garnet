@@ -9,6 +9,7 @@ namespace rdna4dcn {
 namespace {
 
 volatile uint32_t gFrlOptInLatch = rdna4hdmi::kLatchUnset;
+volatile uint32_t gHdmiAllmLatch = rdna4hdmi::kLatchUnset;
 volatile uint32_t gHdmiDscForceLatch = 0xFFFFFFFFu;
 
 struct HdmiLeaseHolder {
@@ -585,6 +586,27 @@ bool hdmiFrlLatchedOn() {
     return rdna4hdmi::hdmi_frl_latch_is_on(state);
 }
 
+bool hdmiAllmEnabled() {
+    uint32_t state = __atomic_load_n(&gHdmiAllmLatch, __ATOMIC_ACQUIRE);
+    if (state == rdna4hdmi::kLatchUnset) {
+        uint32_t argVal = 1u;
+        const bool hasArg = PE_parse_boot_argn("garnet-hdmi-allm", &argVal, sizeof(argVal));
+        const uint32_t resolved = (!hasArg || argVal != 0u) ? rdna4hdmi::kLatchOn : rdna4hdmi::kLatchOff;
+        uint32_t expected = rdna4hdmi::kLatchUnset;
+        __atomic_compare_exchange_n(&gHdmiAllmLatch,
+                                    &expected,
+                                    resolved,
+                                    false,
+                                    __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        state = __atomic_load_n(&gHdmiAllmLatch, __ATOMIC_ACQUIRE);
+        if (state != rdna4hdmi::kLatchOn) {
+            RDNA4LOG("hdmi-modeset: garnet-hdmi-allm=0 disabled HDMI 2.1 HF-VSIF ALLM for this boot");
+        }
+    }
+    return state == rdna4hdmi::kLatchOn;
+}
+
 bool hdmiFrlPhyReady() {
     return true;
 }
@@ -626,13 +648,14 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             bool allowDualDsc,
                                             uint32_t singlePipeMaxClkKhz) {
     const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+    const bool allowAllm = hdmiAllmEnabled();
     const uint16_t effDscBpp = (dscBppX16 != 0u) ? dscBppX16 : hdmiDscForcedBppX16();
     if (allowSdrBpcFallback) {
         return rdna4hdmi::plan_hdmi_mode_with_sdr_fallback(
-            target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz);
+            target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
     }
     return rdna4hdmi::plan_hdmi_mode(
-        target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz);
+        target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
@@ -726,11 +749,12 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
                                : "TMDS";
     const uint32_t dscBppWhole = plan.useDsc ? (plan.dscBppX16 / 16u) : 0u;
     const uint32_t dscBppFrac  = plan.useDsc ? (((plan.dscBppX16 % 16u) * 100u) / 16u) : 0u;
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s dsc=%u(%ux@%u.%02ubpp,dual=%u) cvtem=%u/%u cold=%u detached=%u resized=%u odm=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s dsc=%u(%ux@%u.%02ubpp,dual=%u) cvtem=%u/%u allm=%u cold=%u detached=%u resized=%u odm=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
              linkKind, out.dscConfigured ? 1u : 0u,
              static_cast<unsigned>(plan.useDsc ? plan.dscSlicesH : 0u), dscBppWhole, dscBppFrac,
              plan.dscDualEngine ? 1u : 0u, out.cvtemUploaded ? 1u : 0u, out.cvtemNewCleared ? 1u : 0u,
+             out.hfVsifUploaded ? 1u : 0u,
              coldStart ? 1u : 0u, plan.detachedPlane ? 1u : 0u, out.resized ? 1u : 0u,
              out.odmCombined ? 1u : 0u, static_cast<uint32_t>(out.status),
              rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.frlTrainStatus),

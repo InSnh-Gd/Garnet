@@ -2,6 +2,7 @@
 // 2:1 ODM combine register programming (garnet-odm=1), and DP MST planning (garnet-mst=1).
 #include "dcn_multihead.h"
 #include "dcn_internal.hpp"
+#include "garnet_display_lease.h"
 #include "amd/amdgpu_asic.h"
 
 namespace rdna4dcn {
@@ -185,7 +186,7 @@ rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::Mu
 	}
 	if (bind(owner) != 0u) return rdna4det::kIoError;
 
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) return rdna4det::kIoError;
 
 	MultiHeadHwCookie cookie { "multihead-crb" };

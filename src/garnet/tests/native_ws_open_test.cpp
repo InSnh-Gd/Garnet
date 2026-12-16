@@ -237,8 +237,9 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
         s.check(!kSelectorWireTable[sel].defined &&
                 !kSelectorWireTable[sel].active &&
                 selector_is_retired_unsupported(sel) &&
+                selector_permitted(kRouteBringup, false, false, sel, false) &&
                 !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
-                "sel 9..14 retired scanout slots tombstoned and rejected fail-closed");
+                "sel 9..14 retired scanout slots tombstoned and rejected fail-closed (kIOReturnUnsupported for WS)");
     }
 
     // 15..20: Retired DAL/mode/nub slots retain exact ABI shapes and active==false
@@ -265,8 +266,9 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
         s.check(!kSelectorWireTable[sel].defined &&
                 !kSelectorWireTable[sel].active &&
                 selector_is_retired_unsupported(sel) &&
+                selector_permitted(kRouteBringup, false, false, sel, false) &&
                 !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
-                "sel 22..26 retired secondary scanout slots tombstoned and rejected fail-closed");
+                "sel 22..26 retired secondary scanout slots tombstoned and rejected fail-closed (kIOReturnUnsupported for WS)");
     }
 
     // 27, 28, 39: BUFFER_COPY / BUFFER_FILL / BUFFER_COPY_APP (0, 1, 48, 0)
@@ -426,6 +428,12 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "kernel client and native engine sources readable");
     s.check(nc.find("selector_wire_args_ok(") != std::string::npos,
             "GarnetNativeClient.cpp enforces declarative selector_wire_args_ok table");
+    {
+        const size_t retPos = nc.find("selector_is_retired_unsupported(rawSelector)");
+        const size_t wirePos = nc.find("selector_wire_args_ok(");
+        s.check(retPos != std::string::npos && wirePos != std::string::npos && retPos < wirePos,
+                "GarnetNativeClient.cpp rejects retired selectors (9..14, 22..26, 44..45) with kIOReturnUnsupported BEFORE payload wire checks");
+    }
     s.check(nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_2") != std::string::npos &&
             nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_1") == std::string::npos,
             "GarnetNativeClient.cpp upper selector bound matches RDNA4N_SEL_COUNT_2_2 (61)");

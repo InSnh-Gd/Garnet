@@ -240,6 +240,7 @@ private:
 	uint32_t                fCursorSlotTotalBytes { 0u };
 	uint8_t                 fCursorActiveSlot { 0u };
 	uint8_t                 fCursorProgrammedSlot { 0u };
+	uint8_t                 fCursorOdmVisMask { 0u };
 	uint32_t               *fCursorStage { nullptr };
 	uint32_t               *fCursorPacked { nullptr };
 	uint32_t                fCursorRawW { 0u };

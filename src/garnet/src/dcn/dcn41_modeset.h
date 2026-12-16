@@ -3039,19 +3039,30 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		                                  geom->detSegsPrimary, geom->detSegsPartner)
 		    : rdna4det::plan_single_pipe_crb(primaryPipe, geom->compbufSegs, geom->detSegsPrimary);
 		if (resizeSnap.crbCaptured && crb.status == rdna4det::kOk) {
+			const uint32_t peerMask = rdna4det::collect_live_peer_hubp_mask(
+			    [&](uint32_t reg) { return hw.rdSeg(hw.cookie, 2u, reg); }, out.otg);
 			uint32_t mask = 0u;
 			uint32_t peerSegs = 0u;
 			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
-				if (pipe != primaryPipe && pipe != targetPartner && pipe != priorPartner) {
-					const uint32_t control = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + pipe * kSeg2OtgStride);
-					if (control == UINT32_MAX || (control & rdna4det::kOtgActiveMask) != 0u) {
-						crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
-						peerSegs += crb.detSegs[pipe];
-					}
+				if (pipe != primaryPipe && (!plan.useOdmCombine || pipe != targetPartner) &&
+				    (peerMask & (1u << pipe)) != 0u) {
+					crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
+					peerSegs += crb.detSegs[pipe];
 				}
 			}
-			// Clamp primary (and optional ODM partner) DET to remaining CRB budget when peer pipes are live.
+			// Clamp primary (and optional ODM partner) DET and COMPBUF to remaining CRB budget when peer pipes are live.
 			if (peerSegs > 0u) {
+				const uint32_t minOwnDet = (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes)
+				                               ? (2u * rdna4det::kDisp2DetSegs)
+				                               : rdna4det::kDisp2DetSegs;
+				if (crb.compbufSegs > 1u &&
+				    crb.compbufSegs + peerSegs + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
+					const uint32_t targetComp =
+					    (peerSegs + minOwnDet < rdna4det::kHardwareCrbBudgetSegs)
+					        ? (rdna4det::kHardwareCrbBudgetSegs - peerSegs - minOwnDet)
+					        : 1u;
+					crb.compbufSegs = (targetComp >= 1u) ? targetComp : 1u;
+				}
 				const uint32_t usedFixed = crb.compbufSegs + peerSegs;
 				const uint32_t avail = (usedFixed < rdna4det::kHardwareCrbBudgetSegs)
 				                           ? (rdna4det::kHardwareCrbBudgetSegs - usedFixed)

@@ -2253,8 +2253,8 @@ struct PrimaryDetShrinkPlan {
 };
 
 // Compute whether an active primary pipe (single-pipe or 2:1 ODM combine) must shrink
-// its single-monitor expanded DET allocation before secondary bringup so
-// compbuf + primary + partner + secondary fits inside the 21-segment CRB budget.
+// its single-monitor expanded DET or Inline DCC COMPBUF allocation before secondary bringup
+// so compbuf + primary + partner + secondary fits inside the 21-segment CRB budget.
 inline PrimaryDetShrinkPlan plan_primary_det_shrink_for_secondary(
     uint32_t primaryPipe,
     uint32_t primaryDetRaw,
@@ -2263,12 +2263,14 @@ inline PrimaryDetShrinkPlan plan_primary_det_shrink_for_secondary(
     uint32_t partnerDetRaw,
     uint32_t compbufRaw,
     uint32_t secondarySegs = kMinSecondaryDetSegs,
-    uint32_t primaryMinSegs = kMinPrimaryDetSegs) {
+    uint32_t primaryMinSegs = kMinPrimaryDetSegs,
+    uint32_t minCompbufSegs = 1u) {
 	PrimaryDetShrinkPlan out {};
 	if (primaryPipe >= rdna4det::kNumPipes ||
 	    primaryDetRaw == 0xFFFFFFFFu || compbufRaw == 0xFFFFFFFFu ||
 	    (compbufRaw & rdna4det::kCompbufCfgErrMask) != 0u ||
-	    secondarySegs < kMinSecondaryDetSegs || primaryMinSegs < kMinPrimaryDetSegs) {
+	    secondarySegs < kMinSecondaryDetSegs || primaryMinSegs < kMinPrimaryDetSegs ||
+	    minCompbufSegs == 0u) {
 		return out;
 	}
 	if (partnerActive && (partnerPipe >= rdna4det::kNumPipes || partnerPipe == primaryPipe ||
@@ -2290,29 +2292,71 @@ inline PrimaryDetShrinkPlan plan_primary_det_shrink_for_secondary(
 		if (partnerProg != partnerCur || partnerCur < primaryMinSegs) return out;
 	}
 
-	if (compEff + secondarySegs >= rdna4det::kHardwareCrbBudgetSegs) return out;
-	const uint32_t maxPrimaryTotal = rdna4det::kHardwareCrbBudgetSegs - compEff - secondarySegs;
-
-	out.compbufSegs = compEff;
-	if ((priCur + partnerCur) <= maxPrimaryTotal) {
+	const uint32_t liveUsed = compEff + priCur + partnerCur;
+	if (liveUsed + secondarySegs <= rdna4det::kHardwareCrbBudgetSegs) {
 		out.feasible = true;
 		out.needsShrink = false;
+		out.compbufSegs = compEff;
 		out.targetPrimarySegs = priCur;
 		out.targetPartnerSegs = partnerCur;
 		return out;
 	}
 
-	if (!partnerActive) {
-		if (maxPrimaryTotal < primaryMinSegs) return out;
-		out.targetPrimarySegs = maxPrimaryTotal;
-		out.crbPlan = rdna4det::plan_single_pipe_crb(primaryPipe, compEff, maxPrimaryTotal);
-	} else {
-		const uint32_t half = maxPrimaryTotal / 2u;
-		if (half < primaryMinSegs) return out;
-		out.targetPrimarySegs = half;
-		out.targetPartnerSegs = half;
-		out.crbPlan = rdna4det::plan_odm_split_crb(primaryPipe, partnerPipe, compEff, half, half);
+	const uint32_t minPriTotal = partnerActive ? (2u * primaryMinSegs) : primaryMinSegs;
+	const uint32_t effCompFloor = (compEff < minCompbufSegs) ? compEff : minCompbufSegs;
+	if (effCompFloor + minPriTotal + secondarySegs > rdna4det::kHardwareCrbBudgetSegs) {
+		return out;
 	}
+
+	uint32_t targetComp = compEff;
+	uint32_t targetPri = priCur;
+	uint32_t targetPartner = partnerCur;
+	uint32_t excess = (liveUsed + secondarySegs) - rdna4det::kHardwareCrbBudgetSegs;
+
+	// 1. Single-head Inline DCC expands COMPBUF into spare CRB segments (e.g. COMPBUF=17, DET0=4).
+	//    Reclaim oversized COMPBUF (> 4 segs) down toward effCompFloor before shrinking primary DET.
+	if (targetComp > 4u && targetComp > effCompFloor) {
+		const uint32_t headroom = targetComp - effCompFloor;
+		const uint32_t trim = (excess < headroom) ? excess : headroom;
+		targetComp -= trim;
+		excess -= trim;
+	}
+
+	// 2. Shrink expanded primary DET (symmetrically for 2:1 ODM) down to primaryMinSegs.
+	if (excess > 0u) {
+		if (!partnerActive) {
+			const uint32_t priHead = (targetPri > primaryMinSegs) ? (targetPri - primaryMinSegs) : 0u;
+			const uint32_t trim = (excess < priHead) ? excess : priHead;
+			targetPri -= trim;
+			excess -= trim;
+		} else {
+			const uint32_t maxEach = (targetPri + targetPartner > excess)
+			                             ? ((targetPri + targetPartner - excess) / 2u)
+			                             : 0u;
+			const uint32_t clampedEach = (maxEach >= primaryMinSegs) ? maxEach : primaryMinSegs;
+			const uint32_t freed = (targetPri + targetPartner) - (2u * clampedEach);
+			targetPri = clampedEach;
+			targetPartner = clampedEach;
+			excess = (excess > freed) ? (excess - freed) : 0u;
+		}
+	}
+
+	// 3. Reclaim remaining COMPBUF down to effCompFloor (1 seg) if tight multi-head budget requires it.
+	if (excess > 0u && targetComp > effCompFloor) {
+		const uint32_t headroom = targetComp - effCompFloor;
+		const uint32_t trim = (excess < headroom) ? excess : headroom;
+		targetComp -= trim;
+		excess -= trim;
+	}
+	if (excess > 0u) return out;
+
+	out.compbufSegs = targetComp;
+	out.targetPrimarySegs = targetPri;
+	out.targetPartnerSegs = targetPartner;
+	out.crbPlan = partnerActive
+	                  ? rdna4det::plan_odm_split_crb(primaryPipe, partnerPipe, targetComp,
+	                                                 targetPri, targetPartner)
+	                  : rdna4det::plan_single_pipe_crb(primaryPipe, targetComp, targetPri);
 	if (out.crbPlan.status != rdna4det::kOk) return out;
 	out.feasible = true;
 	out.needsShrink = true;

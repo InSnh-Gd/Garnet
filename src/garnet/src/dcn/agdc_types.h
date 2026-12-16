@@ -449,6 +449,14 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
 #define RDNA4_AGDC_GAMMA_PLANE_MASK    0xffull
 #define RDNA4_AGDC_GAMMA_LUT_16BIT     0x2000u
 #define RDNA4_AGDC_GAMMA_ENTRY_COUNT   256ull
+/* Bit 14 inside IOPresentment/CoreDisplay's 0x1f000 curve-monotonicity flag mask
+ * (without atomic bit 2): satisfies GammaChannelTableEntryCountAndType() (no "no gamma"
+ * log spam) while rejecting every non-constant DisplayPipe EOTF curve (including HDR10
+ * ST.2084 PQ) in IsEOTFSupportedInHW() so unscaled 1:1 modes stay on GPU PQ instead of
+ * detaching into unhandled IOAccelDisplayPipeTransactionSetPipePostGammaTable.
+ * shortcut: keep DisplayPipe EOTF on GPU until perform_inner honors PipePostGammaTable
+ * atomically with DisplayGammaController single-owner MPCC_OGAM coordination. */
+#define RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY 0x4000u
 /* Plane/scaler fourcc bitmasks mapped by IOPresentment:
  * - 0x00010001u: 'ARGB', 0x00020002u: 'l10r', 0x00040004u: 'BGRA', 0x01000000u: 'RGhA'.
  * Gate 'RGhA' (8 Bpp FP16) strictly to primary 10-bpc/HDR-capable Metal-backed endpoints so
@@ -493,7 +501,7 @@ static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uin
     for (size_t i = 0; i < len; i++) out[i] = 0;
     if (type == RDNA4_AGDC_GAMMA_TYPE) {
         rdna4_le32(out, 0x08u, 1u);
-        rdna4_le32(out, 0x0cu, 0u);
+        rdna4_le32(out, 0x0cu, RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY);
         rdna4_le64(out, 0x10u, RDNA4_AGDC_GAMMA_PLANE_MASK);
         rdna4_le32(out, 0x18u, RDNA4_AGDC_IB_LATENCY);
         rdna4_le32(out, 0x1cu, RDNA4_AGDC_GAMMA_LUT_16BIT);

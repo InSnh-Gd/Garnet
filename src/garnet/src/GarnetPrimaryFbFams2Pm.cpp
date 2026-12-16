@@ -439,14 +439,16 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
         }
     }
 
-    // 3. Shrink expanded single-monitor DET if needed so primary + secondary fit within 21 CRB segs.
+    // 3. Shrink expanded single-monitor DET / Inline DCC COMPBUF if needed so primary + secondary fit within 21 CRB segs.
     const uint32_t otg = activeOtg();
     if (ok && otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (!txn.ok) {
+        PrimaryLeaseHolder lease(getRegistryEntryID());
+        if (!lease.ensure()) {
+            RDNA4LOG("primary-fb: prepare for secondary deferred (display lease busy, otg=%u)", otg);
             ok = false;
         } else {
-            PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-sec-prep", fMaxDispClkKhz, fMaxDppClkKhz };
+            PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-sec-prep",
+                                     fMaxDispClkKhz, fMaxDppClkKhz, &lease };
             const rdna4det::Hw detHw = make_det_hw(&cookie);
             const uint32_t optcSrc = detHw.rdSeg2(
                 detHw.cookie, rdna4det::kSeg2Optc0DataSrcSel + otg * rdna4det::kSeg2OdmStride);

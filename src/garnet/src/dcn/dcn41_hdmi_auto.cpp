@@ -1103,7 +1103,8 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		// 1b. Secondary HDMI bringup enforcing single-FRL-encoder silicon limit.
 		rdna4hdmi::HdmiModePlan hdmiPlan = rdna4hdmi::plan_hdmi_mode(
 		    mode.timing, mode.caps, scdc, mode.bpc, /*hdr10=*/false, allowFrl,
-		    mode.dscEnabled ? mode.dscBppX16 : hdmiDscForcedBppX16());
+		    mode.dscEnabled ? mode.dscBppX16 : hdmiDscForcedBppX16(),
+		    /*allowDualDsc=*/false, /*singlePipeMaxClkKhz=*/0u, hdmiAllmEnabled());
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
 			RDNA4LOG("multi-display: plan_hdmi_mode rejected %ux%u@%ukHz (status=%u allowFrl=%u)",
 			         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
@@ -3248,7 +3249,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					const bool wantDsc = (fbPass == 0u);
 					rdna4hdmi::HdmiModePlan fbPlan = rdna4hdmi::plan_hdmi_frl_fallback_mode(
 					    target, sl.mode.caps, sl.scdc, hdmiPlan, wantHdr10, allowFrlNow, wantDsc,
-					    allowSecDualDsc, singlePipeMaxClkKhz);
+					    allowSecDualDsc, singlePipeMaxClkKhz, hdmiAllmEnabled());
 					if (fbPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
 					    !rdna4fbprimary::depth_supported_on_link(depth, fbPlan.bpc)) {
 						continue;
@@ -4076,6 +4077,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			if (!sec_dp_raise_clocks(&clkCk, jointPlan.ptr->requiredDispClkKhz,
 			                         jointPlan.ptr->requiredDppClkKhz)) {
 				memoizeFail();
+				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u clock raise failed disp=%u (disp=%u dpp=%u)",
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u, dispIdx,
+				         jointPlan.ptr->requiredDispClkKhz, jointPlan.ptr->requiredDppClkKhz);
 				break;
 			}
 		}
@@ -4083,7 +4088,11 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		// Rebalance DET segments (safe for linear, SW_64KB_2D, and Inline DCC) under display lease.
 		SecDpLeaseHolder lease;
 		if (!lease.ensure()) {
-			memoizeFail();
+			// Transient display-lease contention: do not permanently memoize failure so the
+			// next frame retries zero-copy DML2.1 bringup instead of sticking in CPU copy.
+			RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u deferred disp=%u (display lease busy)",
+			         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+			         targetDcc ? 1u : 0u, dispIdx);
 			break;
 		}
 		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
@@ -4127,6 +4136,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		const uint32_t targetOtg = specOtgs[targetSpecIdx];
 		uint32_t nTargetHubps = 0u;
 		bool progOk = true;
+		bool leaseBusy = false;
 		for (uint32_t h = 0u; h < nSpecs; ++h) {
 			const rdna4mhdml::SolvedHead *sh =
 			    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
@@ -4156,6 +4166,14 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			const bool peerDeferLiveDcc = (h != targetSpecIdx && specs[h].dccEnable && !specPeerHwDcc[h]);
 			bool headProgOk = true;
 			if (!peerDeferLiveDcc) {
+				// program_multi_pipe_det may release `lease` across >=1 ms polls inside sec_dp_delay_us;
+				// re-acquire the exclusive display lease before direct dcn41_otg_lock / mcache writes.
+				if (!lease.ensure()) {
+					leaseBusy = true;
+					progOk = false;
+					break;
+				}
+				ScopedOtgUpdateLock otgLock(specOtgs[h]);
 				if (dcn41_otg_lock(&gDcn.d, specOtgs[h]) != DCN41_OK) {
 					if (h == targetSpecIdx || specs[h].dccEnable) progOk = false;
 					continue;
@@ -4172,6 +4190,9 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 						const uint32_t mIdx = (p < 2u && sh->mcache[p].valid) ? p : 0u;
 						if (!sh->mcache[mIdx].valid) {
 							mcacheOk = false;
+						} else if (!lease.ensure()) {
+							leaseBusy = true;
+							mcacheOk = false;
 						} else {
 							gDcn.tag = "dispdccpeer";
 							mcacheOk = (dcn41_hubp_set_dcc_mcache(
@@ -4183,7 +4204,12 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 					}
 					headProgOk &= (rqOk && ttuOk && mcacheOk);
 				}
-				(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
+				if (!lease.ensure()) {
+					leaseBusy = true;
+					headProgOk = false;
+				} else {
+					(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
+				}
 				if (h == targetSpecIdx || specs[h].dccEnable) {
 					progOk &= headProgOk;
 				}
@@ -4250,7 +4276,16 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			         static_cast<unsigned>(snap.mcache[0].splitLocation),
 			         targetOtg, nTargetHubps, solvedTarget->detSegments[0], jointPlan.ptr->compbufSegments);
 		} else if (!progOk) {
-			memoizeFail();
+			if (leaseBusy) {
+				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u deferred disp=%u (lease busy after DET)",
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u, dispIdx);
+			} else {
+				memoizeFail();
+				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u prog failed disp=%u otg=%u",
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u, dispIdx, targetOtg);
+			}
 		}
 	} while (false);
 

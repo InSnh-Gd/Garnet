@@ -313,7 +313,7 @@ void test_wire_builders(Suite &s) {
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
             rdna4_agdc_rd32(pc, 0x08u) == 1u &&
-            rdna4_agdc_rd32(pc, 0x0cu) == 0u &&
+            rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY &&
             rdna4_agdc_rd64(pc, 0x10u) == RDNA4_AGDC_GAMMA_PLANE_MASK &&
             rdna4_agdc_rd32(pc, 0x18u) == RDNA4_AGDC_IB_LATENCY &&
             rdna4_agdc_rd32(pc, 0x1cu) == RDNA4_AGDC_GAMMA_LUT_16BIT &&
@@ -322,7 +322,20 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(pc, 0x2cu) == 0u &&
             rdna4_agdc_rd32(pc, 0x30u) == RDNA4_AGDC_IB_LATENCY &&
             rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
-            "pipeline caps fills GammaArray entry (ConfigurationID=0, MaximumSize=256) for CoreDisplay/IOPresentment");
+            "pipeline caps fills GammaArray entry (ConfigurationID=0, MaximumSize=256, flat-only flags) for CoreDisplay/IOPresentment");
+    // Verify IOPresentment/CoreDisplay IsEOTFSupportedInHW monotonicity contract:
+    // AGDCFlagsToIOPresentment preserves flags & 0x803fffff; non-zero flags within 0x1f000
+    // disable CoreDisplay's 0-flag wildcard and reject every non-constant transfer curve
+    // (strictly increasing 0x9000, non-decreasing 0x8000, strictly decreasing 0x12000,
+    // non-increasing/non-monotonic 0x10000) plus atomic updates (bit 2 = 0x4).
+    const uint32_t gammaFlagsIop = rdna4_agdc_rd32(pc, 0x0cu) & 0x803fffffu;
+    s.check((gammaFlagsIop & 0x4u) == 0u &&
+            (gammaFlagsIop & 0x1f000u) != 0u &&
+            (gammaFlagsIop & 0x9000u) == 0u &&
+            (gammaFlagsIop & 0x8000u) == 0u &&
+            (gammaFlagsIop & 0x12000u) == 0u &&
+            (gammaFlagsIop & 0x10000u) == 0u,
+            "GammaArray flags reject non-constant EOTF/PQ curves (unscaled 1:1 HDR10 stays on GPU PQ) and atomic updates");
 
     // CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain untouched (zeroed) by rdna4_agdc_fill_pipeline_caps.
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_CURSOR_TYPE);
@@ -700,8 +713,10 @@ void test_secondary_geometry_isolation(Suite &s) {
 
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
-            rdna4_agdc_rd32(pc, 0x08u) == 1u && rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
-            "offline secondary 0x711 GAMMA keeps 256-entry LUT advertisement intact");
+            rdna4_agdc_rd32(pc, 0x08u) == 1u &&
+            rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY &&
+            rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
+            "offline secondary 0x711 GAMMA keeps 256-entry LUT advertisement with flat-only flags intact");
 }
 
 } // namespace

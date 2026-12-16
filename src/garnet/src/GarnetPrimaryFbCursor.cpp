@@ -18,6 +18,7 @@
 #include "amd/native_s1c.h"
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn_display_pipe_pure.h"
 
 namespace {
@@ -286,6 +287,7 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
                 cfg.width   = fCursorW ? fCursorW : 64u;
                 cfg.height  = fCursorH ? fCursorH : 64u;
                 cfg.enabled = false;
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 (void)rdna4cursor::move_cursor_plane(hw, cfg, /*visibilityChanged=*/true);
             }
         }
@@ -485,10 +487,12 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             cfg.enabled   = fCursorVisible;
 
             if (moveOnly && !fCursorNeedsProgram) {
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
             } else {
                 amdgpu::storeFence();
                 (void)amdgpu::gmc_hdp_flush(*dev);
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 ok = rdna4cursor::program_cursor_plane(hw, cfg);
                 if (ok) {
                     fCursorProgrammedSlot = fCursorActiveSlot;

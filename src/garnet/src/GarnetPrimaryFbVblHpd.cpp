@@ -656,6 +656,26 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         if (!connected) {
             shortRetry = PrimaryShortHpdRetryState {};
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
+            // Clear stale HDR10 request/metadata state on unplug so a newly hotplugged
+            // monitor never inherits HDR10 PQ signaling from the unplugged monitor.
+            fHdrExitDefer.cancel();
+            fHdrMetaValid = false;
+            fHdrRequested = false;
+            fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+            if (fHdrActive) {
+                fHdrActive = false;
+                hdrChanged = true;
+                hdrActive = false;
+                uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                if (rdna4dcn::bind(drv) == 0u) {
+                    PrimaryLeaseHolder lease(getRegistryEntryID());
+                    if (lease.ensure()) {
+                        (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                            gammaPipes, gammaPipeCount, false);
+                    }
+                }
+            }
         } else if (fHpdRecoverAllowed &&
                    __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u) {
             if (onlineEdge) {

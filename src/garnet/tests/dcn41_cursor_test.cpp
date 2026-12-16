@@ -1273,6 +1273,148 @@ void test_odm_dual_pipe_cursor_seam_and_lifecycle() {
 	}
 }
 
+void test_odm_dual_pipe_cached_visibility_fast_path() {
+	using namespace rdna4cursor;
+
+	MockCursorHw mock;
+	const uint32_t otg = 2u, hubpL = 2u, hubpR = 3u;
+	const uint32_t lockReg = otg_reg(otg, kSeg2OtgMasterUpdateLock);
+
+	CursorPlaneConfig cfg {};
+	cfg.pipe = otg;
+	cfg.hubp = hubpL;
+	cfg.partnerHubp = hubpR;
+	cfg.segmentWidth = 1920u;
+	cfg.rasterHeight = 2160u;
+	cfg.mcAddr = 0x008002000000ull;
+	cfg.width = 64u;
+	cfg.height = 64u;
+	cfg.x = 200; // left-only
+	cfg.y = 300;
+	cfg.pixClkKhz = 1408000u;
+	cfg.enabled = true;
+
+	auto countWritesToPipe = [&](uint32_t pipe) -> size_t {
+		const uint32_t hBase = pipe * kSeg2HubpStride;
+		const uint32_t dBase = pipe * kSeg2DppStride;
+		size_t n = 0u;
+		for (const auto &w : mock.writes) {
+			if (w.offset == hBase + kSeg2HubpCursorPosition ||
+			    w.offset == hBase + kSeg2HubpCursorHotSpot ||
+			    w.offset == hBase + kSeg2HubpCursorDstOffset ||
+			    w.offset == hBase + kSeg2HubpCursorControl ||
+			    w.offset == hBase + kSeg2HubpMallConfig ||
+			    w.offset == dBase + kSeg2DppCursorCmControl ||
+			    w.offset == dBase + kSeg2DppCmControl) {
+				++n;
+			}
+		}
+		return n;
+	};
+	auto wroteCtrlOnPipe = [&](uint32_t pipe) -> bool {
+		for (const auto &w : mock.writes) {
+			if (w.offset == hubp_reg(pipe, kSeg2HubpCursorControl) ||
+			    w.offset == dpp_reg(pipe, kSeg2DppCursorCmControl)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	// 1. Initial program populates cached mask for left-only.
+	uint8_t visMask = 0u;
+	check(program_cursor_plane(mock.hw(), cfg, &visMask), "2:1 ODM program_cursor_plane left-only succeeds");
+	check(visMask == odm_vis_mask(true, false), "program_cursor_plane records left-only visMask");
+
+	// 2. Steady-state left-only move: strictly 5 writes (OTG lock, 3 pos regs on HUBP2, OTG unlock),
+	//    strictly 1 read (OTG lock status poll), zero writes to HUBP3 or any control/CM/MALL reg.
+	mock.clearLog();
+	cfg.x = 240; cfg.y = 320;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached left-only steady move succeeds");
+	check(visMask == odm_vis_mask(true, false), "cached left-only steady move preserves visMask");
+	check(mock.writes.size() == 5u && mock.reads.size() == 1u && mock.reads[0] == lockReg &&
+	      mock.writes[0].offset == lockReg && mock.writes[0].value == 1u &&
+	      mock.writes[1].offset == hubp_reg(hubpL, kSeg2HubpCursorPosition) &&
+	      mock.writes[2].offset == hubp_reg(hubpL, kSeg2HubpCursorHotSpot) &&
+	      mock.writes[3].offset == hubp_reg(hubpL, kSeg2HubpCursorDstOffset) &&
+	      mock.writes[4].offset == lockReg && mock.writes[4].value == 0u &&
+	      countWritesToPipe(hubpR) == 0u && !wroteCtrlOnPipe(hubpL),
+	      "cached left-only steady move emits only 3 pos writes on HUBP2 and 0 extra BAR5 reads");
+
+	// 3. Cross into seam (x=1900): HUBP2 stays pos-only, HUBP3 transitions off->on with MALL/CM/control.
+	mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] = 0x07u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] = 0x1u;
+	mock.clearLog();
+	cfg.x = 1900; cfg.y = 500;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached left->seam transition succeeds");
+	check(visMask == odm_vis_mask(true, true), "left->seam updates visMask to both pipes");
+	check(!wroteCtrlOnPipe(hubpL) && wroteCtrlOnPipe(hubpR) &&
+	      mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] == 0x03u &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] == 0u &&
+	      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u,
+	      "left->seam leaves HUBP2 control untouched and initializes HUBP3 MALL/CM/control");
+
+	// 4. Steady-state seam-straddling move (x=1905): 8 writes (OTG lock + 6 pos regs + unlock), 1 read.
+	mock.clearLog();
+	cfg.x = 1905; cfg.y = 505;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached seam steady move succeeds");
+	check(visMask == odm_vis_mask(true, true), "seam steady move preserves both-pipes visMask");
+	check(mock.writes.size() == 8u && mock.reads.size() == 1u &&
+	      !wroteCtrlOnPipe(hubpL) && !wroteCtrlOnPipe(hubpR),
+	      "cached seam steady move emits only 6 pos writes and 0 control/MALL/CM ops");
+
+	// 5. Exit seam to right-only (x=2200): disables HUBP2 only, updates HUBP3 pos without HUBP3 control.
+	mock.clearLog();
+	cfg.x = 2200; cfg.y = 600;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached seam->right transition succeeds");
+	check(visMask == odm_vis_mask(false, true), "seam->right updates visMask to right-only");
+	check(wroteCtrlOnPipe(hubpL) && !wroteCtrlOnPipe(hubpR) &&
+	      (mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 0u &&
+	      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u,
+	      "seam->right disables only HUBP2 and keeps HUBP3 control untouched");
+
+	// 6. Steady-state right-only move (x=2300): 5 writes, 1 read, 0 writes to HUBP2.
+	mock.clearLog();
+	cfg.x = 2300; cfg.y = 620;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached right-only steady move succeeds");
+	check(mock.writes.size() == 5u && mock.reads.size() == 1u &&
+	      countWritesToPipe(hubpL) == 0u && !wroteCtrlOnPipe(hubpR),
+	      "cached right-only steady move emits only 3 pos writes on HUBP3 and 0 HUBP2 writes");
+
+	// 7. Visibility hide->show restores DPP CM unity scale on active right pipe.
+	mock.clearLog();
+	cfg.enabled = false;
+	check(move_cursor_plane(mock.hw(), cfg, true, &visMask) && visMask == odm_vis_mask(false, false),
+	      "cached visibility=false clears both pipe bits while keeping known bit");
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleGY)] = 0u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleRB)] = 0u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmMatrix)] = 1u;
+	mock.clearLog();
+	cfg.enabled = true;
+	check(move_cursor_plane(mock.hw(), cfg, true, &visMask) && visMask == odm_vis_mask(false, true) &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleGY)] == kFp16One &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleRB)] == kFp16One &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmMatrix)] == 0u,
+	      "cached visibility=true restores DPP CM unity scale on active 2:1 ODM pipe");
+
+	// 8. Write failure invalidates cached mask so the next move conservatively resyncs both pipes.
+	mock.clearLog();
+	mock.failOnWriteNum = 2u;
+	check(!move_cursor_plane(mock.hw(), cfg, false, &visMask), "injected write failure returns false");
+	check(visMask == 0u, "failed move_cursor_plane invalidates cached visMask to 0");
+	mock.clearLog();
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask) &&
+	      visMask == odm_vis_mask(false, true) &&
+	      wroteCtrlOnPipe(hubpL) && wroteCtrlOnPipe(hubpR),
+	      "invalidated visMask forces conservative resync of both pipes on next move");
+
+	// 9. program_cursor_plane write failure leaves outOdmVisMask cleared.
+	mock.clearLog();
+	mock.failOnWriteNum = 3u;
+	check(!program_cursor_plane(mock.hw(), cfg, &visMask) && visMask == 0u,
+	      "failed program_cursor_plane leaves outOdmVisMask cleared");
+}
+
 } // namespace
 
 int main() {
@@ -1288,6 +1430,7 @@ int main() {
 	test_scaled_cursor_dims_and_positions();
 	test_scale_and_pack_cursor_surface_premult_bilinear();
 	test_odm_dual_pipe_cursor_seam_and_lifecycle();
+	test_odm_dual_pipe_cached_visibility_fast_path();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

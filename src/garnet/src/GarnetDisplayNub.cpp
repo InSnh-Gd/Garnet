@@ -2454,6 +2454,7 @@ bool GarnetDisplayNub::initCursorSlot() {
 		fCursorSlotTotalBytes = allocBytes;
 		fCursorActiveSlot     = 0u;
 		fCursorProgrammedSlot = 0u;
+		fCursorOdmVisMask     = 0u;
 		fCursorStage          = stage;
 		fCursorPacked         = packed;
 		__atomic_store_n(&fCursorReady, 1u, __ATOMIC_RELEASE);
@@ -2491,6 +2492,7 @@ void GarnetDisplayNub::teardownCursorSlot() {
 		fCursorSlotTotalBytes = 0u;
 		fCursorActiveSlot = 0u;
 		fCursorProgrammedSlot = 0u;
+		fCursorOdmVisMask = 0u;
 		stage = fCursorStage;
 		fCursorStage = nullptr;
 		packed = fCursorPacked;
@@ -2546,6 +2548,8 @@ void GarnetDisplayNub::disableCursorHwLocked(GarnetDriver *driver, uint32_t otg,
 		return true;
 	};
 	hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+	fCursorOdmVisMask = 0u;
+	rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
 	(void)rdna4cursor::disable_cursor_plane_pipes(hw, otg, hubp, partnerHubp);
 }
 
@@ -2701,11 +2705,14 @@ bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilit
 		cfg.enabled      = fCursorVisible;
 
 		if (moveOnly && !fCursorNeedsProgram) {
-			ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
+			rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
+			ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged, &fCursorOdmVisMask);
 		} else {
+			fCursorOdmVisMask = 0u;
 			amdgpu::storeFence();
 			(void)amdgpu::gmc_hdp_flush(*dev);
-			ok = rdna4cursor::program_cursor_plane(hw, cfg);
+			rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
+			ok = rdna4cursor::program_cursor_plane(hw, cfg, &fCursorOdmVisMask);
 			if (ok) {
 				fCursorProgrammedSlot = fCursorActiveSlot;
 				fCursorNeedsProgram = false;
@@ -2883,6 +2890,7 @@ IOReturn GarnetDisplayNub::handleCursorRequest(GarnetDispCursorReq *req) {
 		fCursorPackedScaledH = 0u;
 		fCursorVisible = false;
 		fCursorDpmsSavedVisible = false;
+		fCursorOdmVisMask = 0u;
 		if (wasVis && drv && __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
 		    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u) {
 			disableCursorHwLocked(drv,
@@ -3613,6 +3621,10 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
                                                 void *param4) {
 	if (functionName) {
 		const char *name = functionName->getCStringNoCopy();
+		// Fast-path cursor state/image updates first (highest-frequency platform function).
+		if (name && strcmp(name, GARNET_DISP_FN_CURSOR) == 0) {
+			return handleCursorRequest(static_cast<GarnetDispCursorReq *>(param1));
+		}
 		if (name && strcmp(name, GARNET_DISP_FN_SYMBOL) == 0) {
 			if (!param1) return kIOReturnBadArgument;
 			*static_cast<const GarnetDispOps **>(param1) = &kDispOps;
@@ -3655,9 +3667,6 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
 		}
 		if (name && strcmp(name, GARNET_DISP_FN_DDC) == 0) {
 			return handleDdcRequest(static_cast<const GarnetDispDdcReq *>(param1));
-		}
-		if (name && strcmp(name, GARNET_DISP_FN_CURSOR) == 0) {
-			return handleCursorRequest(static_cast<GarnetDispCursorReq *>(param1));
 		}
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

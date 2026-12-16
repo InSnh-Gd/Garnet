@@ -36,6 +36,7 @@ struct PipeGeom {
 
 struct DispPipeState {
 	IOLock *lock { nullptr };
+	IOLock *otgUpdateLocks[DCN41_NUM_PIPES] {};
 	rdna4vrrpace::PacerState vrrPacer {};
 	rdna4vrrpace::PresentPlan lastVrrPlan {};
 	bool     vrrPacerRegDirty { false };
@@ -74,6 +75,19 @@ IOLock *disp_pipe_lock() {
 		}
 	}
 	return gPipe.lock;
+}
+
+IOLock *disp_otg_update_lock(uint32_t otg) {
+	if (otg >= DCN41_NUM_PIPES) return nullptr;
+	if (gPipe.otgUpdateLocks[otg] == nullptr) {
+		IOLock *fresh = IOLockAlloc();
+		if (fresh != nullptr &&
+		    !OSCompareAndSwapPtr(nullptr, fresh,
+		                         reinterpret_cast<void *volatile *>(&gPipe.otgUpdateLocks[otg]))) {
+			IOLockFree(fresh);
+		}
+	}
+	return gPipe.otgUpdateLocks[otg];
 }
 
 uint32_t cnvc_reg(uint32_t baseOff, uint32_t pipe) {
@@ -773,6 +787,22 @@ bool dispDccScanoutEnabled() {
 	return dispTiledScanoutEnabled() && amdgpu::display_vm_dcc_scanout_enabled();
 }
 
+bool dispOtgUpdateLock(uint32_t otg) {
+	if (IOLock *mtx = disp_otg_update_lock(otg)) {
+		IOLockLock(mtx);
+		return true;
+	}
+	return false;
+}
+
+void dispOtgUpdateUnlock(uint32_t otg) {
+	if (otg < DCN41_NUM_PIPES) {
+		if (IOLock *mtx = __atomic_load_n(&gPipe.otgUpdateLocks[otg], __ATOMIC_ACQUIRE)) {
+			IOLockUnlock(mtx);
+		}
+	}
+}
+
 bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t nHubps, uint64_t targetMc, bool isPrimary,
                      uint32_t pitchPx, bool isRestore,
@@ -860,12 +890,16 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 
 	// Lock OTG_MASTER_UPDATE_LOCK outside disp_pipe_lock() whenever switching tiling, DCC/mcache,
 	// VMID, HDR10 FP16 PQ, format, or multi-pipe ODM so HUBP and MPCC registers latch atomically.
+	// Serialize per-OTG against concurrent hardware cursor moves so neither path clears
+	// OTG_MASTER_UPDATE_LOCK while the other is mid-update across 2:1 ODM pipes.
 	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition ||
 	                        surfaceModeWillChange || isRestore;
+	ScopedOtgUpdateLock otgUpdateLock(otg, useOtgLock);
 	bool lockedOtg = false;
 	if (useOtgLock) {
 		lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
 		if (!lockedOtg && (fmtWillChange || hdr10Fp16Transition || surfaceModeWillChange)) {
+			otgUpdateLock.release();
 			releaseFastLease();
 			return false;
 		}
@@ -876,6 +910,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		        hubps, nHubps, wantHdr10Fp16, DCN41_HDR_GAMUT_P3_TO_BT2020);
 		if (wantHdr10Fp16 && gs != DCN41_GAMMA_OK) {
 			if (lockedOtg) (void)dcn41_otg_unlock(&gDcn.d, otg);
+			otgUpdateLock.release();
 			releaseFastLease();
 			return false;
 		}
@@ -884,6 +919,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	IOLock *mtx = disp_pipe_lock();
 	if (!mtx) {
 		if (lockedOtg) (void)dcn41_otg_unlock(&gDcn.d, otg);
+		otgUpdateLock.release();
 		releaseFastLease();
 		return false;
 	}
@@ -960,6 +996,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	if (lockedOtg) {
 		(void)dcn41_otg_unlock(&gDcn.d, otg);
 	}
+	otgUpdateLock.release();
 
 	bool fams2Disarm = false;
 	if (!isRestore && ok && isPrimary && dispIdx == 0u) {
@@ -1050,6 +1087,7 @@ bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
 		return false;
 	}
 
+	ScopedOtgUpdateLock otgUpdateLock(otg);
 	const bool lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
 	IOLockLock(mtx);
 	bool ok = __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) != 0u;
@@ -1063,6 +1101,7 @@ bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,
 	if (lockedOtg) {
 		(void)dcn41_otg_unlock(&gDcn.d, otg);
 	}
+	otgUpdateLock.release();
 	if (acquiredFast && leaseTok != 0ull) {
 		rdna4displaytxn::end(leaseTok);
 	}
@@ -1235,17 +1274,33 @@ bool dispReadHubpUnderflow(uint32_t hubp, uint32_t *outSticky, bool clearSticky)
 	if (hubp >= DCN41_NUM_PIPES || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
 		return false;
 	}
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (clearSticky && !rdna4displaytxn::held() &&
+	    !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) {
+			acquiredFast = true;
+		} else {
+			clearSticky = false;
+		}
+	}
 	constexpr uint32_t kOffHubpCntl = 0x05f4u;
 	const uint32_t reg = hubp_reg(kOffHubpCntl, hubp);
 	IOLock *mtx = disp_pipe_lock();
-	if (!mtx) return false;
+	if (!mtx) {
+		if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
+		return false;
+	}
 	IOLockLock(mtx);
 	const uint32_t val = dcn_rreg(&gDcn, reg);
 	if (val != UINT32_MAX && clearSticky && (val & 0x70000000u) != 0u) {
+		const uint32_t base = val & ~0xF0000000u;
 		gDcn.tag = "dispufclr";
-		dcn_wreg(&gDcn, reg, val | 0x80000000u);
+		dcn_wreg(&gDcn, reg, base | 0x80000000u);
+		dcn_wreg(&gDcn, reg, base);
 	}
 	IOLockUnlock(mtx);
+	if (acquiredFast && leaseTok != 0ull) rdna4displaytxn::end(leaseTok);
 	if (val == UINT32_MAX) return false;
 	if (outSticky) *outSticky = val & 0x70000000u;
 	return true;

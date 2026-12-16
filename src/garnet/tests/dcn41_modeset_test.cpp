@@ -2692,6 +2692,53 @@ void testBlankDeferredFallbackAndDpDtoRestore() {
 	assert((mock.regs[kSeg1 + rdna4modeset::kSeg1Otg0PixRateCntl + mock.otg * 4u] & 0x1090u) == 0x1090u);
 }
 
+void testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf() {
+	using namespace rdna4modeset;
+	// Regression: dual 4K@160Hz (primary DP OTG0 + secondary HDMI OTG2 2:1 ODM HUBP2+HUBP3).
+	// When primary DP switches 4K@60 -> 4K@160 with single-head DML CRB values, OTG3_CONTROL is 0
+	// (HUBP3 is OPTC2's ODM partner), so applyMode MUST preserve BOTH DET2 and DET3 and trim
+	// DET0 / COMPBUF to stay within 21 segments instead of zeroing DET3.
+	auto runCase = [](uint32_t reqComp, uint32_t reqDet0, uint32_t expectComp, uint32_t expectDet0) {
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto hw = mock.makeHw();
+		const auto out = makeOut();
+		auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		// Live sibling secondary display on OTG2 in 2:1 ODM (HUBP2=7, HUBP3=7, OTG3 disabled).
+		mock.regs[kSeg2 + kSeg2Otg0Control + 2u * kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+		mock.regs[kSeg2 + kSeg2Otg0Control + 3u * kSeg2OtgStride] = 0u;
+		mock.regs[kSeg2 + kSeg2OptcDataSrcSel + 2u * kSeg2OdmStride] = (1u) | (2u << 16u) | (3u << 20u);
+		mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] = 0x00040101u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] = 0x00000606u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 1u] = 0u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] = 0x00000707u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] = 0x00000707u;
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		geom.pitchPixels = 3840u;
+		geom.compbufSegs = reqComp;
+		geom.detSegsPrimary = reqDet0;
+		const auto res = applyMode(hw, out, dpcd, t4k160, 1900000u, 1800000u,
+		                           /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		                           10u, 10u, 1, &geom);
+		assert(res.status == kOk && !res.odmCombined);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & rdna4det::kDetSizeMask) == 7u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] & rdna4det::kDetSizeMask) == 7u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] & rdna4det::kDetSizeMask) == expectDet0);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] & rdna4det::kDetSizeMask) == expectComp);
+		assert(mock.deniedWrites == 0u && mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+	};
+
+	// (a) Single-head linear DML (comp=1, det0=20) clamps det0 to 6, keeping DET2=7 & DET3=7.
+	runCase(1u, 20u, 1u, 6u);
+	// (b) High compbuf request (comp=6, det0=15) trims compbuf down to 4 and det0 to kDisp2DetSegs (3).
+	runCase(6u, 15u, 4u, 3u);
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2720,6 +2767,7 @@ int main() {
 	testBoundedTrainingAndRollbackBudget();
 	testPconLinkPlanningAndClockCeiling();
 	testBlankDeferredFallbackAndDpDtoRestore();
+	testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

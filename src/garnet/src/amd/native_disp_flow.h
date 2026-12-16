@@ -793,6 +793,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         }
     } fbRestore { e };
 
+    bool pipeHdr10 = false;
+    bool queriedHw = false;
     if (e.vram_flip_on()) {
         const int slotIdx = e.flip_slot(pipe);
         bool needPoll = false;
@@ -821,6 +823,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         const bool gotBo = e.lookup_scanout_bo(res, surf, &bo);
         DispPipeHwFlow hw {};
         const bool gotHw = e.pipe_hw_info(pipe, &hw);
+        queriedHw = true;
+        pipeHdr10 = gotHw && hw.hdr10Active;
 
         VramFlipIn vin {};
         vin.enabled       = true;
@@ -919,6 +923,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                     canCommit = false;
                 } else {
                     hw = hw2;
+                    pipeHdr10 = hw.hdr10Active;
                 }
             }
         }
@@ -1041,10 +1046,16 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
     if (!sysmem_md(e, sm, &s.smLen, &md)) return kPfBadSrc;
     e.note_source(s);
 
+    if (!queriedHw && s.fmt == kFmtRGhA) {
+        DispPipeHwFlow hw {};
+        if (e.pipe_hw_info(pipe, &hw)) {
+            pipeHdr10 = hw.hdr10Active;
+        }
+    }
     const uint32_t planeFmt = (fbRestore.armed && fbRestore.fallbackFmt != 0u)
                                   ? fbRestore.fallbackFmt
                                   : e.plane_format(pipe);
-    const CopyOp copyOp = copy_op_for_formats(s.fmt, planeFmt);
+    const CopyOp copyOp = copy_op_for_formats(s.fmt, planeFmt, pipeHdr10);
     if (!source_admitted(s.base, s.planes, s.fmt, s.bpe, planeFmt) || copyOp == kCopyReject) {
         return kPfFormat;
     }
@@ -1074,7 +1085,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         mdc_release(e.mdc(), ci);
         return kPfNoScratch;
     }
-    const bool isRgha = (copyOp == kCopyRghaToBgra || copyOp == kCopyRghaToL10r);
+    const bool isRgha = (copyOp == kCopyRghaToBgra || copyOp == kCopyRghaToL10r ||
+                         copyOp == kCopyRghaToL10rPq);
     const uint64_t row = s.sw * 4ull;
     uint32_t reason = kPfCopied;
     if (!buf || (!isRgha && cap < row) || (isRgha && cap < 8u)) {

@@ -108,12 +108,15 @@ constexpr uint32_t kHdmiVbiAcpSendBit       = (1u << 12);  // HDMI_ACP_SEND
 // DIG_HDMI_GC bits
 constexpr uint32_t kHdmiGcAvMuteBit         = (1u << 0);
 
-// DIG_HDMI_GENERIC_PACKET_CONTROL0 bits (VPG slot 0 = AVI, VPG slot 3 = HDR SMD)
+// DIG_HDMI_GENERIC_PACKET_CONTROL0 bits (VPG slot 0 = AVI, slot 1 = HF-VSIF, slot 3 = HDR SMD)
 constexpr uint32_t kHdmiGen0SendBit         = (1u << 0);
 constexpr uint32_t kHdmiGen0ContBit         = (1u << 1);
+constexpr uint32_t kHdmiGen1SendBit         = (1u << 4);
+constexpr uint32_t kHdmiGen1ContBit         = (1u << 5);
 constexpr uint32_t kHdmiGen3SendBit         = (1u << 12);
 constexpr uint32_t kHdmiGen3ContBit         = (1u << 13);
 constexpr uint32_t kVpgSlotAvi              = 0u;
+constexpr uint32_t kVpgSlotHfVsif           = 1u;
 constexpr uint32_t kVpgSlotHdrSmd           = 3u;
 
 // ---- SCDC I2C (slave 0x54) register addresses & bitfields (HDMI 2.0 / 2.1a) ----
@@ -238,6 +241,7 @@ struct HdmiModePlan {
 	bool dscDualEngine { false };
 	struct dcn41_frl_tb_params tbParams {};
 	bool hdr10 { false };
+	bool enableAllm { false };         // True on uncompressed HDMI modes when sink HF-VSDB advertises ALLM=1 and policy allows HF-VSIF ALLM_Mode=1
 	uint8_t deepColorRatioCode { 0u }; // DMUB SET_PIXEL_CLOCK deep color ratio (0=8bpc, 1=10bpc, 2=12bpc)
 	const rdna4modeset::ModeGeometry *geom { nullptr }; // Optional runtime HUBP/DPP/DSCL/DET resize or global-sync plan
 	bool detachedPlane { false }; // True when caller detached HUBP/DPP before link switch and will verify underflow after re-attach
@@ -281,7 +285,8 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
                                    bool allowFrl,
                                    uint16_t dscBppX16 = 0u,
                                    bool allowDualDsc = false,
-                                   uint32_t singlePipeMaxClkKhz = 0u) {
+                                   uint32_t singlePipeMaxClkKhz = 0u,
+                                   bool allowAllm = true) {
 	HdmiModePlan p {};
 	if (!caps.valid || (bpc != 8u && bpc != 10u && bpc != 12u)) {
 		p.status = HdmiPlanStatus::InvalidArgs;
@@ -310,6 +315,11 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 	p.hdr10 = hdr10;
 	p.deepColorRatioCode = hdmi_deep_color_code(bpc);
 	p.useDsc = (dscBppX16 != 0u);
+	// Omit HF-VSIF on compressed FRL DSC streams: sinks decoding 6-packet CVTEM EMP + DSC
+	// (e.g. Dual-DSC 4K160) can corrupt all slice rows when HF-VSIF ALLM is also active,
+	// whereas AVI ITC=1 stays enabled on every HDMI mode and HF-VSIF remains active on
+	// uncompressed HDMI TMDS / FRL streams.
+	p.enableAllm = caps.isHdmi && caps.allmSupported && allowAllm && !p.useDsc;
 	p.dscBppX16 = (dscBppX16 == rdna4hdmifrl::kHdmiDscForceAutoBpp) ? 0u : dscBppX16;
 	p.requiredVideoKbps = hdmi_required_video_kbps(pclkKhz, bpc, p.dscBppX16);
 
@@ -404,6 +414,7 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 			p.frlRate = cand;
 			p.minFrlRate = cand;
 			p.useDsc = true;
+			p.enableAllm = false;
 			p.dscBppX16 = dscPlan.dscBppX16;
 			p.dscSlicesH = dscPlan.dscSlicesH;
 			p.dscSliceHeight = dscPlan.dscSliceHeight;
@@ -447,6 +458,7 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 			p.frlRate = cand;
 			p.minFrlRate = cand;
 			p.useDsc = true;
+			p.enableAllm = false;
 			p.dscSlicesH = slicesH;
 			p.dscSliceHeight = sliceH;
 			p.tbParams = tb;
@@ -473,14 +485,15 @@ inline HdmiModePlan plan_hdmi_mode_with_sdr_fallback(const rdna4edidmodes::Detai
                                                      bool allowFrl,
                                                      uint16_t dscBppX16 = 0u,
                                                      bool allowDualDsc = false,
-                                                     uint32_t singlePipeMaxClkKhz = 0u) {
+                                                     uint32_t singlePipeMaxClkKhz = 0u,
+                                                     bool allowAllm = true) {
 	const HdmiModePlan primary = plan_hdmi_mode(
-	    timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz);
+	    timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
 	if (primary.status == HdmiPlanStatus::Ok || hdr10 || bpc <= 8u) {
 		return primary;
 	}
 	const HdmiModePlan sdr8 = plan_hdmi_mode(
-	    timing, caps, scdc, 8u, false, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz);
+	    timing, caps, scdc, 8u, false, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
 	return (sdr8.status == HdmiPlanStatus::Ok) ? sdr8 : primary;
 }
 
@@ -496,7 +509,8 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
                                                 bool allowFrl,
                                                 bool tryDsc = true,
                                                 bool allowDualDsc = false,
-                                                uint32_t singlePipeMaxClockKhz = 0u) {
+                                                uint32_t singlePipeMaxClockKhz = 0u,
+                                                bool allowAllm = true) {
 	HdmiModePlan none {};
 	if (failedPlan.status != HdmiPlanStatus::Ok || failedPlan.transport != HdmiTransport::HdmiFrl) {
 		return none;
@@ -506,7 +520,7 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
 		for (uint16_t bppX16 : kDscBppsX16) {
 			const HdmiModePlan dscPlan = plan_hdmi_mode(
 			    timing, caps, scdc, failedPlan.bpc, hdr10, /*allowFrl=*/true, bppX16,
-			    allowDualDsc, singlePipeMaxClockKhz);
+			    allowDualDsc, singlePipeMaxClockKhz, allowAllm);
 			if (dscPlan.status == HdmiPlanStatus::Ok &&
 			    dscPlan.transport == HdmiTransport::HdmiFrl &&
 			    dscPlan.useDsc &&
@@ -517,7 +531,8 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
 	}
 	if (!hdr10 && failedPlan.bpc > 8u) {
 		const HdmiModePlan tmds8 = plan_hdmi_mode(
-		    timing, caps, scdc, 8u, /*hdr10=*/false, /*allowFrl=*/false, /*dscBppX16=*/0u);
+		    timing, caps, scdc, 8u, /*hdr10=*/false, /*allowFrl=*/false, /*dscBppX16=*/0u,
+		    false, 0u, allowAllm);
 		if (tmds8.status == HdmiPlanStatus::Ok && tmds8.transport != HdmiTransport::HdmiFrl) {
 			return tmds8;
 		}
@@ -552,6 +567,8 @@ struct AviInfoParams {
 	HdmiQuantRange quantRange { HdmiQuantRange::Full };
 	uint8_t vic { 0u };        // CTA-861 VIC (0 = non-CEA / CVT)
 	uint8_t aspectCode { 2u }; // 1 = 4:3, 2 = 16:9
+	bool itContent { true };   // CTA-861 PB3[7] ITC=1 (PC desktop graphics)
+	uint8_t contentType { 0u }; // CTA-861 PB5[5:4] CN (0=Graphics, 1=Photo, 2=Cinema, 3=Game) when ITC=1
 };
 
 inline uint8_t cta_infoframe_checksum(uint8_t hb0, uint8_t hb1, uint8_t hb2,
@@ -586,16 +603,38 @@ inline void pack_hdmi_avi_infoframe(const AviInfoParams &p, uint8_t out[36]) {
 	}
 	pb[2] = static_cast<uint8_t>((cBits << 6) | ((p.aspectCode & 3u) << 4) | 0x08u);
 
-	// PB3: EC[6:4] extended colorimetry, Q[3:2] RGB quantization range
-	pb[3] = static_cast<uint8_t>(((ecBits & 7u) << 4) | ((static_cast<uint8_t>(p.quantRange) & 3u) << 2));
+	// PB3: ITC[7] IT content valid, EC[6:4] extended colorimetry, Q[3:2] RGB quantization range
+	pb[3] = static_cast<uint8_t>((p.itContent ? 0x80u : 0x00u) |
+	                             ((ecBits & 7u) << 4) |
+	                             ((static_cast<uint8_t>(p.quantRange) & 3u) << 2));
 
 	// PB4: VIC (bits [7:0] in v3, [6:0] in v2)
 	pb[4] = needV3 ? p.vic : static_cast<uint8_t>(p.vic & 0x7Fu);
 
-	// PB5: YQ[7:6]=0, CN[5:4]=0 (graphics/default), PR[3:0]=0 (no pixel repetition)
-	pb[5] = 0x00u;
+	// PB5: YQ[7:6]=0, CN[5:4] content type (0=Graphics when ITC=1), PR[3:0]=0 (no pixel repetition)
+	pb[5] = static_cast<uint8_t>(p.itContent ? ((p.contentType & 3u) << 4) : 0x00u);
 
 	pb[0] = cta_infoframe_checksum(out[0], out[1], out[2], pb + 1u, 13u);
+}
+
+// Pack 36-byte HDMI 2.1 Forum Vendor-Specific InfoFrame (HF-VSIF, OUI 0xC45DD8) for VPG slot 1.
+// Only transmit when the sink's EDID HF-VSDB advertises ALLM=1. Keeps CCBPC=0 (standard ALLM-only
+// signaling without VRR/FVA metadata) to avoid Dual-DSC sink misinterpretation.
+inline void pack_hdmi_hf_vsif_infoframe(bool allmMode, uint8_t out[36]) {
+	memset(out, 0, 36u);
+	out[0] = 0x81u; // HB0: Vendor-Specific InfoFrame
+	out[1] = 0x01u; // HB1: Version 1
+	out[2] = 0x05u; // HB2: Length = 5 bytes (PB1..PB5)
+	out[3] = 0x00u; // HB3: reserved
+
+	uint8_t *pb = out + 4u;
+	pb[1] = 0xD8u; // HDMI Forum IEEE OUI 0xC45DD8 (LSB-first)
+	pb[2] = 0x5Du;
+	pb[3] = 0xC4u;
+	pb[4] = 0x01u; // HF-VSIF Version 1
+	// PB5: CCBPC[7:4]=0, ALLM_Mode[1], 3D_Valid[0]=0
+	pb[5] = allmMode ? 0x02u : 0x00u;
+	pb[0] = cta_infoframe_checksum(out[0], out[1], out[2], pb + 1u, 5u);
 }
 
 // Pack 36-byte CTA-861-G Dynamic Range & Mastering (HDR10 Static Metadata) InfoFrame
@@ -1260,6 +1299,7 @@ struct HdmiSwitchResult {
 	uint32_t rateDiagDtUs { 0u };
 	rdna4det::Status crbStatus { rdna4det::kOk };
 	bool aviUploaded { false };
+	bool hfVsifUploaded { false };
 	bool hdrInfoUploaded { false };
 	bool dscConfigured { false };
 	bool cvtemUploaded { false };
@@ -1619,43 +1659,43 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			crb = rdna4det::plan_single_pipe_crb(primaryPipe, effGeom->compbufSegs, effGeom->detSegsPrimary);
 		}
 		if (resizeSnap.crbCaptured && crb.status == rdna4det::kOk) {
+			const uint32_t siblingMask = rdna4det::collect_live_peer_hubp_mask(rd2, route.otg);
 			uint32_t siblingDetTotal = 0u;
 			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
-				if (pipe != primaryPipe && (!activeUseOdm || pipe != targetPartner)) {
-					const uint32_t ctrl = rd2(rdna4modeset::kSeg2Otg0Control + pipe * rdna4modeset::kSeg2OtgStride);
-					if (ctrl == 0xFFFFFFFFu || (ctrl & rdna4det::kOtgActiveMask) != 0u) {
-						crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
-						siblingDetTotal += crb.detSegs[pipe];
-					}
+				if (pipe != primaryPipe && (!activeUseOdm || pipe != targetPartner) &&
+				    (siblingMask & (1u << pipe)) != 0u) {
+					crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
+					siblingDetTotal += crb.detSegs[pipe];
 				}
 			}
-			// Single-stream DML 2.1 fills the entire 21-segment CRB budget. When a sibling pipe is
-			// live, preserve its DET verbatim and trim only primary/partner DET / compbuf to fit <= 21.
+			// Single-stream DML 2.1 fills the entire 21-segment CRB budget. When a sibling pipe
+			// (including any sibling 2:1 ODM partner) is live, preserve its DET verbatim and trim
+			// primary/partner DET (symmetrically for 2:1 ODM) and compbuf to fit <= 21.
 			if (siblingDetTotal > 0u) {
-				const uint32_t partnerDet = (activeUseOdm && targetPartner < rdna4det::kNumPipes)
-				                                ? crb.detSegs[targetPartner]
-				                                : 0u;
-				const uint32_t total = crb.compbufSegs + crb.detSegs[primaryPipe] + partnerDet + siblingDetTotal;
-				if (total > rdna4det::kHardwareCrbBudgetSegs) {
-					uint32_t excess = total - rdna4det::kHardwareCrbBudgetSegs;
-					const uint32_t detHeadroom = (crb.detSegs[primaryPipe] > rdna4det::kDisp2DetSegs)
-					                                 ? (crb.detSegs[primaryPipe] - rdna4det::kDisp2DetSegs)
-					                                 : 0u;
-					const uint32_t trimDet = (excess < detHeadroom) ? excess : detHeadroom;
-					crb.detSegs[primaryPipe] -= trimDet;
-					excess -= trimDet;
-					if (excess > 0u && activeUseOdm && targetPartner < rdna4det::kNumPipes &&
-					    crb.detSegs[targetPartner] > rdna4det::kDisp2DetSegs) {
-						const uint32_t pHead = crb.detSegs[targetPartner] - rdna4det::kDisp2DetSegs;
-						const uint32_t trimP = (excess < pHead) ? excess : pHead;
-						crb.detSegs[targetPartner] -= trimP;
-						excess -= trimP;
+				const uint32_t minOwnDet = (activeUseOdm && targetPartner < rdna4det::kNumPipes)
+				                               ? (2u * rdna4det::kDisp2DetSegs)
+				                               : rdna4det::kDisp2DetSegs;
+				if (crb.compbufSegs > 1u &&
+				    crb.compbufSegs + siblingDetTotal + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
+					const uint32_t targetComp =
+					    (siblingDetTotal + minOwnDet < rdna4det::kHardwareCrbBudgetSegs)
+					        ? (rdna4det::kHardwareCrbBudgetSegs - siblingDetTotal - minOwnDet)
+					        : 1u;
+					crb.compbufSegs = (targetComp >= 1u) ? targetComp : 1u;
+				}
+				const uint32_t usedFixed = crb.compbufSegs + siblingDetTotal;
+				const uint32_t avail = (usedFixed < rdna4det::kHardwareCrbBudgetSegs)
+				                           ? (rdna4det::kHardwareCrbBudgetSegs - usedFixed)
+				                           : 0u;
+				if (activeUseOdm && targetPartner < rdna4det::kNumPipes) {
+					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
+					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+						const uint32_t half = avail / 2u;
+						crb.detSegs[primaryPipe] = half;
+						crb.detSegs[targetPartner] = half;
 					}
-					if (excess > 0u && crb.compbufSegs > 1u) {
-						const uint32_t compHeadroom = crb.compbufSegs - 1u;
-						const uint32_t trimComp = (excess < compHeadroom) ? excess : compHeadroom;
-						crb.compbufSegs -= trimComp;
-					}
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+					crb.detSegs[primaryPipe] = avail;
 				}
 			}
 			uint32_t mask = 0u;
@@ -2529,6 +2569,17 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		res.aviUploaded = true;
 
+		if (plan.enableAllm && !plan.useDsc) {
+			uint8_t hfVsifPkt[36] {};
+			pack_hdmi_hf_vsif_infoframe(/*allmMode=*/true, hfVsifPkt);
+			if (dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpgSlotHfVsif, hfVsifPkt, 3u, false, true) ==
+			    DCN41_FRL_OK) {
+				res.hfVsifUploaded = true;
+			}
+		} else {
+			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpgSlotHfVsif);
+		}
+
 		if (plan.hdr10) {
 			const rdna4modeset::HdrMeta effectiveMeta =
 			    hdrMeta ? *hdrMeta : rdna4modeset::defaultBt2020HdrMeta();
@@ -2575,8 +2626,19 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 
 		const uint32_t baseGen0 = coldStart ? 0u : snap.hdmiGen0;
 		uint32_t gen0 = (baseGen0 & ~(kHdmiGen0SendBit | kHdmiGen0ContBit |
+		                              kHdmiGen1SendBit | kHdmiGen1ContBit |
 		                              kHdmiGen3SendBit | kHdmiGen3ContBit)) |
 		                kHdmiGen0SendBit | kHdmiGen0ContBit;
+		uint32_t gen1Lines = 2u; // AVI line ref = 2
+		if (plan.enableAllm) {
+			uint8_t hfVsifPkt[36] {};
+			pack_hdmi_hf_vsif_infoframe(/*allmMode=*/true, hfVsifPkt);
+			if (detail::upload_vpg_hdmi_packet(hw, route.dig, kVpgSlotHfVsif, hfVsifPkt)) {
+				gen0 |= kHdmiGen1SendBit | kHdmiGen1ContBit;
+				gen1Lines |= (3u << 16); // HF-VSIF line ref = 3 (separated from Line 2 AVI/HDR)
+				res.hfVsifUploaded = true;
+			}
+		}
 		if (plan.hdr10) {
 			const rdna4modeset::HdrMeta effectiveMeta =
 			    hdrMeta ? *hdrMeta : rdna4modeset::defaultBt2020HdrMeta();
@@ -2604,7 +2666,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			}
 		}
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase, gen0);
-		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl1 + digBase, 2u);            // AVI line ref = 2
+		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl1 + digBase, gen1Lines);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl2 + digBase, (2u << 16));    // HDR line ref = 2
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiDbCtrl + digBase, 0u);                 // Double-buffered on VUPDATE
 	}

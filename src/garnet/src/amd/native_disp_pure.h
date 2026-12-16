@@ -537,11 +537,12 @@ enum CopyOp : uint32_t {
     kCopyRaw        = 1u,
     kCopyBgraToL10r = 2u,
     kCopyL10rToBgra = 3u,
-    kCopyRghaToBgra = 4u,
-    kCopyRghaToL10r = 5u,
+    kCopyRghaToBgra   = 4u,
+    kCopyRghaToL10r   = 5u,
+    kCopyRghaToL10rPq = 6u,
 };
 
-constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt) {
+constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt, bool hdr10Active = false) {
     if (planeFmt == kPlaneFmtARGB8888) {
         if (srcFmt == kFmtBGRA) return kCopyRaw;
         if (srcFmt == kFmtL10R) return kCopyL10rToBgra;
@@ -551,7 +552,7 @@ constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt) {
     if (planeFmt == kPlaneFmtARGB2101010) {
         if (srcFmt == kFmtL10R) return kCopyRaw;
         if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
-        if (srcFmt == kFmtRGhA) return kCopyRghaToL10r;
+        if (srcFmt == kFmtRGhA) return hdr10Active ? kCopyRghaToL10rPq : kCopyRghaToL10r;
         return kCopyReject;
     }
     return kCopyReject;
@@ -604,19 +605,80 @@ constexpr uint32_t rgha_to_l10r(uint16_t r16, uint16_t g16, uint16_t b16, uint16
     return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
 }
 
+// Pure integer (zero-FP/SIMD) linear extended FP16 (1.0 == 203 nits SDR white) ->
+// 10-bit SMPTE ST.2084 PQ OETF [0..1023]. Indexed by (h >> 6) over [0x0000..0x5240]
+// (0..50.0 linear, clamping >= 49.28125 / 10,000 nits to 1023 and negatives/NaN to 0).
+inline uint32_t fp16_linear_to_pq10(uint16_t h) {
+    if ((h & 0x8000u) != 0u) return 0u;
+    if ((h & 0x7FFFu) > 0x7C00u) return 0u;  // NaN -> 0
+    if (h >= 0x5229u) return 1023u;          // >= 49.28125 (>= 10,000 nits) or +Inf -> 1023
+    static constexpr uint16_t kFp16ToPq16[330] = {
+            0u,   358u,   527u,   657u,   767u,   864u,   951u,  1030u,  1104u,  1173u,
+         1238u,  1299u,  1357u,  1413u,  1466u,  1517u,  1566u,  1614u,  1660u,  1704u,
+         1748u,  1790u,  1830u,  1870u,  1909u,  1947u,  1984u,  2020u,  2055u,  2089u,
+         2123u,  2156u,  2189u,  2252u,  2313u,  2372u,  2430u,  2485u,  2539u,  2592u,
+         2643u,  2692u,  2741u,  2788u,  2835u,  2880u,  2924u,  2967u,  3010u,  3093u,
+         3172u,  3249u,  3323u,  3395u,  3465u,  3533u,  3598u,  3663u,  3725u,  3786u,
+         3845u,  3903u,  3960u,  4016u,  4070u,  4175u,  4277u,  4375u,  4469u,  4560u,
+         4648u,  4734u,  4817u,  4898u,  4977u,  5053u,  5128u,  5201u,  5272u,  5342u,
+         5410u,  5541u,  5668u,  5789u,  5907u,  6020u,  6129u,  6235u,  6338u,  6438u,
+         6535u,  6629u,  6721u,  6811u,  6898u,  6983u,  7067u,  7228u,  7382u,  7530u,
+         7673u,  7810u,  7943u,  8072u,  8196u,  8317u,  8434u,  8547u,  8658u,  8766u,
+         8871u,  8973u,  9073u,  9266u,  9450u,  9627u,  9797u,  9961u, 10119u, 10271u,
+        10418u, 10561u, 10699u, 10833u, 10964u, 11091u, 11214u, 11335u, 11452u, 11678u,
+        11895u, 12101u, 12300u, 12490u, 12674u, 12851u, 13022u, 13188u, 13348u, 13503u,
+        13654u, 13801u, 13943u, 14082u, 14217u, 14477u, 14725u, 14962u, 15189u, 15407u,
+        15617u, 15819u, 16014u, 16202u, 16384u, 16560u, 16731u, 16897u, 17058u, 17215u,
+        17368u, 17661u, 17941u, 18207u, 18462u, 18707u, 18942u, 19168u, 19385u, 19595u,
+        19798u, 19995u, 20185u, 20369u, 20548u, 20722u, 20892u, 21217u, 21526u, 21820u,
+        22102u, 22371u, 22629u, 22878u, 23117u, 23347u, 23569u, 23784u, 23992u, 24194u,
+        24389u, 24579u, 24764u, 25118u, 25454u, 25773u, 26078u, 26370u, 26649u, 26918u,
+        27176u, 27424u, 27664u, 27895u, 28119u, 28335u, 28545u, 28749u, 28947u, 29326u,
+        29685u, 30027u, 30352u, 30663u, 30960u, 31246u, 31520u, 31783u, 32038u, 32283u,
+        32520u, 32749u, 32971u, 33186u, 33395u, 33795u, 34173u, 34533u, 34875u, 35201u,
+        35513u, 35812u, 36099u, 36375u, 36640u, 36896u, 37144u, 37383u, 37614u, 37838u,
+        38055u, 38471u, 38864u, 39237u, 39592u, 39930u, 40252u, 40561u, 40857u, 41142u,
+        41416u, 41680u, 41934u, 42180u, 42418u, 42648u, 42871u, 43298u, 43701u, 44083u,
+        44445u, 44791u, 45120u, 45435u, 45737u, 46027u, 46306u, 46574u, 46833u, 47083u,
+        47325u, 47558u, 47785u, 48217u, 48625u, 49011u, 49377u, 49726u, 50058u, 50376u,
+        50681u, 50972u, 51253u, 51523u, 51783u, 52034u, 52276u, 52511u, 52738u, 53171u,
+        53579u, 53965u, 54332u, 54680u, 55012u, 55328u, 55632u, 55922u, 56201u, 56470u,
+        56728u, 56978u, 57219u, 57451u, 57676u, 58106u, 58511u, 58893u, 59255u, 59599u,
+        59927u, 60240u, 60539u, 60826u, 61101u, 61365u, 61620u, 61865u, 62102u, 62331u,
+        62552u, 62974u, 63371u, 63746u, 64101u, 64438u, 64759u, 65065u, 65357u, 65535u
+    };
+    const uint32_t idx  = static_cast<uint32_t>(h) >> 6;
+    const uint32_t frac = static_cast<uint32_t>(h) & 63u;
+    const uint32_t lo   = kFp16ToPq16[idx];
+    const uint32_t hi   = kFp16ToPq16[idx + 1u];
+    const uint32_t pq16 = lo + (((hi - lo) * frac + 32u) >> 6);
+    const uint32_t pq10 = (pq16 * 1023u + 32768u) >> 16;
+    return (pq10 > 1023u) ? 1023u : pq10;
+}
+
+// Pure integer 64-bit linear RGBA16F ('RGhA') -> 10-bit ST.2084 PQ ARGB2101010 ('l10r')
+// for HDR10 CPU fallback frames so 203-nit linear white encodes to ~594/1023 instead of 10,000 nits.
+inline uint32_t rgha_to_l10r_pq(uint16_t r16, uint16_t g16, uint16_t b16, uint16_t a16) {
+    const uint32_t r10 = fp16_linear_to_pq10(r16);
+    const uint32_t g10 = fp16_linear_to_pq10(g16);
+    const uint32_t b10 = fp16_linear_to_pq10(b16);
+    const uint32_t a2  = (fp16_to_unorm16(a16) * 3u + 32768u) >> 16;
+    return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
 // Convert 8 Bpp 'RGhA' pixels in buf[0..pixelCount*8) in-place into 4 Bpp buf[0..pixelCount*4).
 // Safe in-place because destination index i*4 <= source index i*8 for all i >= 0.
 inline void convert_rgha_chunk_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
-    if (op != kCopyRghaToBgra && op != kCopyRghaToL10r) return;
+    if (op != kCopyRghaToBgra && op != kCopyRghaToL10r && op != kCopyRghaToL10rPq) return;
     for (uint64_t i = 0ull; i < pixelCount; ++i) {
         const uint8_t *s = buf + i * 8ull;
         const uint16_t r16 = static_cast<uint16_t>(static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8));
         const uint16_t g16 = static_cast<uint16_t>(static_cast<uint32_t>(s[2]) | (static_cast<uint32_t>(s[3]) << 8));
         const uint16_t b16 = static_cast<uint16_t>(static_cast<uint32_t>(s[4]) | (static_cast<uint32_t>(s[5]) << 8));
         const uint16_t a16 = static_cast<uint16_t>(static_cast<uint32_t>(s[6]) | (static_cast<uint32_t>(s[7]) << 8));
-        const uint32_t dst = (op == kCopyRghaToL10r)
-            ? rgha_to_l10r(r16, g16, b16, a16)
-            : rgha_to_bgra8(r16, g16, b16, a16);
+        const uint32_t dst = (op == kCopyRghaToL10rPq) ? rgha_to_l10r_pq(r16, g16, b16, a16)
+                           : (op == kCopyRghaToL10r)   ? rgha_to_l10r(r16, g16, b16, a16)
+                                                       : rgha_to_bgra8(r16, g16, b16, a16);
         uint8_t *d = buf + i * 4ull;
         d[0] = static_cast<uint8_t>(dst & 0xFFu);
         d[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);

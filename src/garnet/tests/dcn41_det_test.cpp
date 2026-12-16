@@ -859,6 +859,22 @@ int main() {
 		expect(after.activeMask == 0x5u && after.underflowMask == 0u && after.flags[0] == 0u,
 		       "post-clear snapshot reports zero sticky underflows on pipe 0");
 
+		// (c2) 2:1 ODM combine partner pipe (OTG2 active mapping HUBP2+HUBP3 while OTG3=0):
+		//      collect_live_peer_hubp_mask and read_active_hubp_underflows both discover HUBP3.
+		hm.regs[kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = (1u) | (2u << 16u) | (3u << 20u);
+		const uint32_t peerExcl0 = collect_live_peer_hubp_mask(
+		    [&](uint32_t reg) { return hm.rd(reg); }, /*excludeOtg=*/0u);
+		const uint32_t peerExcl2 = collect_live_peer_hubp_mask(
+		    [&](uint32_t reg) { return hm.rd(reg); }, /*excludeOtg=*/2u);
+		expect(peerExcl0 == ((1u << 1u) | (1u << 2u) | (1u << 3u)) &&
+		       peerExcl2 == ((1u << 0u) | (1u << 1u)),
+		       "collect_live_peer_hubp_mask includes sibling 2:1 ODM partner pipe 3 and excludes own OTG");
+		const auto odmUf = read_active_hubp_underflows(hm.hw(), /*clear=*/true);
+		expect(odmUf.activeMask == 0xdu && odmUf.underflowMask == 0x8u &&
+		       odmUf.clearedMask == 0x8u && odmUf.flags[3] == 3u,
+		       "read_active_hubp_underflows detects and clears sticky underflow on 2:1 ODM partner pipe 3");
+		hm.regs[kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = 0u;
+
 		// (d) Unreadable DOMAIN_PG_STATUS (0xFFFFFFFF) fails closed without touching HUBP_CNTL.
 		hm.readRegs.clear();
 		hm.regs[kSeg2Domain0PgStatus + 0u * kSeg2DomainPgStride] = 0xFFFFFFFFu;

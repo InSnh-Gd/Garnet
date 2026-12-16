@@ -60,6 +60,25 @@ struct PipeSurfaceDmlSnap {
 
 bool dispTiledScanoutEnabled();
 bool dispDccScanoutEnabled();
+// Per-OTG serialization for OTG_MASTER_UPDATE_LOCK between concurrent flips and HW cursor updates.
+// Always acquired outside disp_pipe_lock() and gamma controller locks.
+bool dispOtgUpdateLock(uint32_t otg);
+void dispOtgUpdateUnlock(uint32_t otg);
+struct ScopedOtgUpdateLock {
+    uint32_t otg;
+    bool     locked;
+    explicit ScopedOtgUpdateLock(uint32_t o, bool acquire = true)
+        : otg(o), locked(acquire && o < 4u && dispOtgUpdateLock(o)) {}
+    void release() {
+        if (locked) {
+            dispOtgUpdateUnlock(otg);
+            locked = false;
+        }
+    }
+    ~ScopedOtgUpdateLock() { release(); }
+    ScopedOtgUpdateLock(const ScopedOtgUpdateLock &) = delete;
+    ScopedOtgUpdateLock &operator=(const ScopedOtgUpdateLock &) = delete;
+};
 bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out);
 bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t nHubps, uint64_t targetMc, bool isPrimary,

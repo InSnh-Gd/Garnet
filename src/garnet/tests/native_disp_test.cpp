@@ -1770,6 +1770,39 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             env.lastPerfReason == kPfCopied &&
             readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u,
             "primary 8-bpc RGhA fallback resumes cleanly");
+
+    // 2e. HDR10 linear FP16 ('RGhA') CPU fallback applies 203-nit ST.2084 PQ OETF instead of
+    //     clamping 1.0 linear to 1023 (10,000 nits) while SDR mode preserves linear rgha_to_l10r.
+    s.check(fp16_linear_to_pq10(0x0000u) == 0u &&      // 0.0 -> 0
+            fp16_linear_to_pq10(0xB800u) == 0u &&      // negative -> 0
+            fp16_linear_to_pq10(0x7E00u) == 0u &&      // NaN -> 0
+            fp16_linear_to_pq10(0x3800u) == 521u &&    // 0.5 (101.5 nits) -> 521
+            fp16_linear_to_pq10(0x3C00u) == 594u &&    // 1.0 (203 nits SDR white) -> 594 (NOT 1023)
+            fp16_linear_to_pq10(0x4000u) == 669u &&    // 2.0 (406 nits) -> 669
+            fp16_linear_to_pq10(0x4900u) == 848u &&    // 10.0 (2030 nits) -> 848
+            fp16_linear_to_pq10(0x5229u) == 1023u &&   // >= 10,000 nits -> 1023
+            fp16_linear_to_pq10(0x7C00u) == 1023u,     // +Inf -> 1023
+            "fp16_linear_to_pq10 maps 203-nit linear FP16 to ST.2084 PQ without overexposure");
+
+    const uint32_t pqSub = fp16_linear_to_pq10(0x03FFu);
+    const uint32_t pqQtr = fp16_linear_to_pq10(0x3400u);
+    const uint32_t wantPqA = (3u << 30) | (669u << 20) | (521u << 10) | 0u;
+    const uint32_t wantPqB = (3u << 30) | (0u << 20) | (pqSub << 10) | pqQtr;
+    s.check(pqSub > 0u && pqSub < 40u && pqQtr > 400u && pqQtr < 480u &&
+            rgha_to_l10r_pq(0x4000u, 0x3800u, 0xB800u, 0x3C00u) == wantPqA &&
+            rgha_to_l10r_pq(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == wantPqB,
+            "rgha_to_l10r_pq packs PQ-encoded channels with 2-bit alpha and preserves near-black shadow detail");
+
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    env.hwByDisp[0].hdr10Active = true;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == wantPqA &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == wantPqB &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == wantPqA,
+            "disp:perform RGhA CPU fallback uses ST.2084 PQ OETF when pipe HDR10 is active");
+    env.hwByDisp[0].hdr10Active = false;
 }
 
 void test_atomic_pipe_fb_map_fail_closed(Suite &s) {
