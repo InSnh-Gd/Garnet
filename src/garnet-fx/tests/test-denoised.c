@@ -98,28 +98,54 @@ static void test_provider_passthrough(const char *fixture_dir) {
         .subgroup_size = 32u,
         .min_subgroup_size = 32u,
         .max_subgroup_size = 64u,
-        .host_features = GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8,
+        .host_features = GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8 |
+                         GARNET_FX_HOST_FEAT_BF16_DOT_PRODUCT |
+                         GARNET_FX_HOST_FEAT_COOP_MATRIX_MAINT1 |
+                         GARNET_FX_HOST_FEAT_REPLICATED_COMPOSITES |
+                         GARNET_FX_HOST_FEAT_RAY_QUERY,
     };
 
     char path[4096];
     garnet_fx_loaded_provider_t loaded = {0};
 
-    /* Provider without denoised entrypoints falls back to Priority 2. */
+    /* Provider without denoised entrypoints falls back to Priority 2 and must not set DENOISED_UPSCALER. */
     assert(snprintf(path, sizeof(path), "%s/valid.provider", fixture_dir) > 0);
     assert(setenv("GARNET_FSR4_PROVIDER_PATH", path, 1) == 0);
     assert(garnet_fx_provider_load(&host, &loaded));
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) == 0u);
     assert(!garnet_fx_provider_has_denoised(&loaded.ops));
     assert(garnet_fx_denoised_select_route(0, "auto", garnet_fx_provider_has_denoised(&loaded.ops), true) ==
            GARNET_FX_DENOISED_ROUTE_BUILTIN_CASCADE);
     garnet_fx_provider_unload(&loaded);
 
-    /* Provider with denoised entrypoints wins at Priority 1 and receives full G-buffer zero-copy. */
+    /* Provider advertising GARNET_FX_PROV_CAP_DENOISED_UPSCALER without entrypoints fails closed at load. */
+    assert(snprintf(path, sizeof(path), "%s/fake-denoised-cap.provider", fixture_dir) > 0);
+    assert(setenv("GARNET_FSR4_PROVIDER_PATH", path, 1) == 0);
+    assert(!garnet_fx_provider_load(&host, &loaded));
+    assert(!loaded.handle);
+
+    /* Provider with denoised entrypoints advertises DENOISED_UPSCALER, wins at Priority 1,
+     * and receives full G-buffer zero-copy. */
     assert(snprintf(path, sizeof(path), "%s/denoised.provider", fixture_dir) > 0);
     assert(setenv("GARNET_FSR4_PROVIDER_PATH", path, 1) == 0);
     assert(garnet_fx_provider_load(&host, &loaded));
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) != 0u);
     assert(garnet_fx_provider_has_denoised(&loaded.ops));
     assert(garnet_fx_denoised_select_route(0, "auto", garnet_fx_provider_has_denoised(&loaded.ops), true) ==
            GARNET_FX_DENOISED_ROUTE_PROVIDER);
+
+    /* Backward compatibility: ABI v1/v2 denoised ops with provider_capabilities == 0 still report
+     * has_denoised == true, whereas DENOISED_UPSCALER cap without entrypoints reports false. */
+    garnet_fx_provider_t compat_ops = loaded.ops;
+    compat_ops.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_1;
+    compat_ops.struct_size = GARNET_FX_PROVIDER_V1_SIZE;
+    compat_ops.provider_capabilities = 0u;
+    assert(garnet_fx_provider_has_denoised(&compat_ops));
+    compat_ops.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2;
+    compat_ops.struct_size = (uint32_t)sizeof(compat_ops);
+    compat_ops.provider_capabilities = GARNET_FX_PROV_CAP_DENOISED_UPSCALER;
+    compat_ops.create_denoised_upscaler = NULL;
+    assert(!garnet_fx_provider_has_denoised(&compat_ops));
 
     garnet_fx_effect_desc_t desc = {
         .input_extent = {960, 540},

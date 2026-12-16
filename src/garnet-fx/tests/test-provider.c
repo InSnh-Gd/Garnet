@@ -27,11 +27,31 @@ static void select_fixture(const char *directory, const char *name) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    /* ABI v1 prefix byte-offset invariants. */
+    /* ABI v1/v2 prefix byte-offset invariants & strictly additive ray-regeneration capability bits. */
+    assert(GARNET_FX_PROVIDER_ABI_VERSION == GARNET_FX_PROVIDER_ABI_VERSION_2);
     assert(GARNET_FX_VK_HOST_V1_SIZE == 80u);
+    assert(sizeof(garnet_fx_vk_host_t) == 128u);
     assert(GARNET_FX_EFFECT_DESC_V1_SIZE == 80u);
     assert(GARNET_FX_FRAME_V1_SIZE == 648u);
     assert(GARNET_FX_PROVIDER_V1_SIZE == 64u);
+    assert(sizeof(garnet_fx_provider_t) == 88u);
+
+    const uint64_t additive_host_bits =
+        GARNET_FX_HOST_FEAT_BF16_DOT_PRODUCT |
+        GARNET_FX_HOST_FEAT_COOP_MATRIX_MAINT1 |
+        GARNET_FX_HOST_FEAT_REPLICATED_COMPOSITES |
+        GARNET_FX_HOST_FEAT_RAY_QUERY;
+    assert(GARNET_FX_HOST_FEAT_BF16_DOT_PRODUCT == (1ull << 18));
+    assert(GARNET_FX_HOST_FEAT_COOP_MATRIX_MAINT1 == (1ull << 19));
+    assert(GARNET_FX_HOST_FEAT_REPLICATED_COMPOSITES == (1ull << 20));
+    assert(GARNET_FX_HOST_FEAT_RAY_QUERY == (1ull << 21));
+    assert((additive_host_bits & GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8) == 0ull);
+    assert(GARNET_FX_PROV_CAP_DENOISED_UPSCALER == (1u << 7));
+    assert((GARNET_FX_PROV_CAP_DENOISED_UPSCALER &
+            (GARNET_FX_PROV_CAP_FP8_WMMA | GARNET_FX_PROV_CAP_INT8_DOT |
+             GARNET_FX_PROV_CAP_PAIRED_SCALER | GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION |
+             GARNET_FX_PROV_CAP_METAL4_FX | GARNET_FX_PROV_CAP_MULTI_FRAME_GEN |
+             GARNET_FX_PROV_CAP_COLOR_ONLY_FG)) == 0u);
 
     const VkCooperativeMatrixPropertiesKHR matrix = {
         .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
@@ -59,7 +79,7 @@ int main(int argc, char **argv) {
         .min_subgroup_size = 32u,
         .max_subgroup_size = 64u,
         .host_features = GARNET_FX_HOST_PROFILE_RDNA4_FSR41_FP8 | GARNET_FX_HOST_FEAT_SHADER_INT_DOT_PRODUCT |
-                         GARNET_FX_HOST_FEAT_COMPUTE_DERIVATIVES_QUADS,
+                         GARNET_FX_HOST_FEAT_COMPUTE_DERIVATIVES_QUADS | additive_host_bits,
     };
 
     garnet_fx_loaded_provider_t loaded = {0};
@@ -68,7 +88,7 @@ int main(int argc, char **argv) {
     assert(setenv("GARNET_FSR4_PROVIDER_PATH", "valid.provider", 1) == 0);
     assert(!garnet_fx_provider_load(&host, &loaded));
 
-    const char *unusable[] = {"missing", "invalid", "symlink", "no-symbol", "wrong-version", "wrong-size", "incomplete"};
+    const char *unusable[] = {"missing", "invalid", "symlink", "no-symbol", "wrong-version", "wrong-size", "incomplete", "fake-denoised-cap"};
     for (size_t index = 0; index < sizeof(unusable) / sizeof(*unusable); ++index) {
         select_fixture(argv[1], unusable[index]);
         assert(!garnet_fx_provider_load(&host, &loaded));
@@ -107,6 +127,7 @@ int main(int argc, char **argv) {
     assert(loaded.ops.struct_size == sizeof(garnet_fx_provider_t));
     assert(loaded.ops.provider_name && strcmp(loaded.ops.provider_name, "garnet-fixture-v2") == 0);
     assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_PAIRED_SCALER) != 0);
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) == 0);
     assert(!loaded.ops.create_denoised_upscaler);
     assert(!garnet_fx_provider_load(&host, &loaded));
 
@@ -164,12 +185,15 @@ int main(int argc, char **argv) {
     garnet_fx_provider_unload(&loaded);
     assert(!loaded.handle && !loaded.ops.create_temporal_upscaler);
 
-    /* Backwards-compatible ABI v2 -> v1 fallback negotiation against legacy v1 fixture. */
+    /* Backwards-compatible ABI v2 -> v1 fallback negotiation against legacy v1 fixture
+     * (even when host advertises all additive v2 ray-regeneration/coopmat feature bits). */
     select_fixture(argv[1], "legacy-v1");
+    assert((host.host_features & additive_host_bits) == additive_host_bits);
     assert(garnet_fx_provider_load(&host, &loaded));
     assert(loaded.ops.abi_version == GARNET_FX_PROVIDER_ABI_VERSION_1);
     assert(loaded.ops.struct_size == GARNET_FX_PROVIDER_V1_SIZE);
     assert(loaded.ops.provider_capabilities == 0u && loaded.ops.provider_name == NULL && loaded.ops.configure == NULL);
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) == 0u);
     garnet_fx_vk_host_t host_v1 = host;
     host_v1.abi_version = GARNET_FX_PROVIDER_ABI_VERSION_1;
     host_v1.struct_size = GARNET_FX_VK_HOST_V1_SIZE;
@@ -182,6 +206,21 @@ int main(int argc, char **argv) {
     loaded.ops.destroy(legacy_fx);
     garnet_fx_provider_unload(&loaded);
     assert(!loaded.handle);
+
+    /* ABI v2 denoised provider advertises GARNET_FX_PROV_CAP_DENOISED_UPSCALER and loads cleanly
+     * with or without the 4 additive host feature bits (strictly additive compatibility). */
+    select_fixture(argv[1], "denoised");
+    assert(garnet_fx_provider_load(&host, &loaded));
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) != 0u);
+    assert(garnet_fx_provider_has_denoised(&loaded.ops));
+    garnet_fx_provider_unload(&loaded);
+
+    host.host_features &= ~additive_host_bits;
+    assert(garnet_fx_provider_load(&host, &loaded));
+    assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) != 0u);
+    assert(garnet_fx_provider_has_denoised(&loaded.ops));
+    garnet_fx_provider_unload(&loaded);
+    host.host_features |= additive_host_bits;
 
     puts("provider ABI v2, v2->v1 fallback, capability validation, paired scaler, lifecycle and unload passed");
     return 0;

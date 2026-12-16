@@ -332,6 +332,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME,
         "VK_AMDX_multi_level_acceleration_structure",
         VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
         VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
@@ -340,6 +341,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME,
         VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
         VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
+        VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME,
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
@@ -368,6 +370,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
             continue;
         if (g_mock && g_mock->omit_coop_matrix_maint1 &&
             strcmp(k_exts[i], VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_replicated_composites &&
+            strcmp(k_exts[i], VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_rt_maint1 &&
+            strcmp(k_exts[i], VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME) == 0)
             continue;
         filtered[total++] = k_exts[i];
     }
@@ -556,6 +564,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *f =
                 (VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *)n;
             f->rayTracingPositionFetch = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR) {
+            VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR *f =
+                (VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR *)n;
+            f->rayTracingMaintenance1 = g_mock->disable_rt_maint1_feat ? VK_FALSE : v;
+            f->rayTracingPipelineTraceRaysIndirect2 = g_mock->disable_rt_maint1_feat ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT) {
             VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *f =
                 (VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *)n;
@@ -584,6 +597,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
                 (VkPhysicalDeviceShaderFloat8FeaturesEXT *)n;
             f->shaderFloat8 = v;
             f->shaderFloat8CooperativeMatrix = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT) {
+            VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT *f =
+                (VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT *)n;
+            f->shaderReplicatedComposites = g_mock->disable_replicated_composites_feat ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
             VkPhysicalDeviceRobustness2FeaturesEXT *f =
                 (VkPhysicalDeviceRobustness2FeaturesEXT *)n;
@@ -663,6 +680,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
     g_mock->last_create_dev_had_core10_feats = (ci && ci->pEnabledFeatures != NULL) ? 1u : 0u;
     g_mock->last_bf16_dot_enabled = 0u;
     g_mock->last_cm_maint1_enabled = 0u;
+    g_mock->last_rep_comp_enabled = 0u;
+    g_mock->last_rt_maint1_enabled = 0u;
+    g_mock->last_rt_trace_indirect2_enabled = 0u;
     if (ci) {
         for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
             if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
@@ -677,6 +697,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
                     f->cooperativeMatrixGetCoordinate) {
                     g_mock->last_cm_maint1_enabled = 1u;
                 }
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT) {
+                const VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT *f =
+                    (const VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT *)n;
+                if (f->shaderReplicatedComposites != VK_FALSE) g_mock->last_rep_comp_enabled = 1u;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR) {
+                const VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR *f =
+                    (const VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR *)n;
+                if (f->rayTracingMaintenance1 != VK_FALSE) g_mock->last_rt_maint1_enabled = 1u;
+                if (f->rayTracingPipelineTraceRaysIndirect2 != VK_FALSE)
+                    g_mock->last_rt_trace_indirect2_enabled = 1u;
             }
         }
     }

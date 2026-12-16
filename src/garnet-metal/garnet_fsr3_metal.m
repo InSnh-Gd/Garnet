@@ -134,6 +134,7 @@ static BOOL garnet_fsr3_available(BOOL interpolation) {
 
 static uint64_t garnet_fsr4_host_features(const rdna4dc_matrix_caps *matrix) {
     uint64_t feats = 0ull;
+    const gm_vk_features_t *coreFeats = &RDNA4R.coreDev.feats;
     if (matrix && matrix->count) feats |= GARNET_FX_HOST_FEAT_COOP_MATRIX;
     if (matrix && (matrix->types & RDNA4DC_MATRIX_FP8)) feats |= GARNET_FX_HOST_FEAT_FP8_COOP_MATRIX;
     if (matrix && (matrix->types & RDNA4DC_MATRIX_BF16)) feats |= GARNET_FX_HOST_FEAT_BF16_COOP_MATRIX;
@@ -153,6 +154,14 @@ static uint64_t garnet_fsr4_host_features(const rdna4dc_matrix_caps *matrix) {
         feats |= GARNET_FX_HOST_FEAT_STORAGE_IMAGE_EXT_FORMATS;
     if (RDNA4R.scalarBlockLayout) feats |= GARNET_FX_HOST_FEAT_SCALAR_BLOCK_LAYOUT;
     if (RDNA4R.maintenance4) feats |= GARNET_FX_HOST_FEAT_MAINTENANCE4;
+    if (coreFeats->shader_bfloat16_dot_product)
+        feats |= GARNET_FX_HOST_FEAT_BF16_DOT_PRODUCT;
+    if (coreFeats->cooperative_matrix_maintenance1)
+        feats |= GARNET_FX_HOST_FEAT_COOP_MATRIX_MAINT1;
+    if (coreFeats->shader_replicated_composites)
+        feats |= GARNET_FX_HOST_FEAT_REPLICATED_COMPOSITES;
+    if (RDNA4R.rayQuery && coreFeats->ray_query)
+        feats |= GARNET_FX_HOST_FEAT_RAY_QUERY;
     return feats;
 }
 
@@ -260,9 +269,11 @@ static const garnet_fx_provider_t *garnet_fsr4_provider(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         if (garnet_fx_provider_load(&garnet_fsr4_host, &loaded)) {
-            RDNA4LOG("MetalFX legacy external provider active: name=%s abi=v%u ver=0x%x caps=0x%x host_feats=0x%llx",
+            RDNA4LOG("MetalFX legacy external provider active: name=%s abi=v%u ver=0x%x caps=0x%x denoised=%u host_feats=0x%llx",
                 loaded.ops.provider_name ? loaded.ops.provider_name : "(unnamed)",
                 loaded.ops.abi_version, loaded.ops.provider_version_id, loaded.ops.provider_capabilities,
+                ((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) ||
+                 garnet_fx_provider_has_denoised(&loaded.ops)) ? 1u : 0u,
                 (unsigned long long)garnet_fsr4_host.host_features);
         } else {
             RDNA4LOG("MetalFX legacy external provider unavailable or rejected; falling back to built-in backend");
@@ -293,12 +304,14 @@ static const garnet_fx_provider_t *garnet_mlfg_provider(void) {
     return ready ? &ops : NULL;
 }
 
-static const garnet_fx_provider_t *garnet_fx_select_provider(BOOL interpolation) {
+static const garnet_fx_provider_t *garnet_fx_select_provider(GarnetFXEffectKind kind) {
     const garnet_fx_resolved_config_t cfg = garnet_fx_process_config();
-    if (!interpolation) {
+    if (kind != GarnetFXEffectFrameInterpolator) {
         if (cfg.upscaler == GARNET_FX_UPSCALER_FSR3) return NULL;
         if (cfg.upscaler != GARNET_FX_UPSCALER_AUTO) return NULL;
         const garnet_fx_provider_t *ext = garnet_fsr4_provider();
+        if (kind == GarnetFXEffectTemporalDenoisedScaler)
+            return garnet_fx_provider_has_denoised(ext) ? ext : NULL;
         return (ext && ext->create_temporal_upscaler) ? ext : NULL;
     }
 
@@ -503,7 +516,7 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
         }
         state->ownsFGMutex = YES;
     }
-    const garnet_fx_provider_t *provider = garnet_fx_select_provider(_kind == GarnetFXEffectFrameInterpolator);
+    const garnet_fx_provider_t *provider = garnet_fx_select_provider(_kind);
     if (provider) {
         garnet_fx_create_fn create = NULL;
         garnet_fx_encode_fn encodeFn = NULL;
