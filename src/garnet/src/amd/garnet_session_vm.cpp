@@ -31,6 +31,7 @@ IOLock *gClearPtLock      { nullptr };
 IOLock *gHangLock         { nullptr };
 IOLock *gTlbLock          { nullptr };
 IOLock *gWaitLock         { nullptr };
+IOLock *gPmWaitLock       { nullptr };
 
 BringupContext *gCtx            { nullptr };
 Session         gSess           {};
@@ -333,6 +334,7 @@ bool n1c_ensure_locks() {
         ensure_n1c_lock_once(&gHangLock) &&
         ensure_n1c_lock_once(&gTlbLock) &&
         ensure_n1c_lock_once(&gWaitLock) &&
+        ensure_n1c_lock_once(&gPmWaitLock) &&
         ensure_n1c_lock_once(&gSess.lock);
     if (!ok) return false;
     __atomic_store_n(&gSlot[0], &gSess, __ATOMIC_RELEASE);
@@ -1987,6 +1989,37 @@ void n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy,
     }
 }
 
+void n1c_pm_wake_waiters() {
+    IOLock *lk = __atomic_load_n(&gPmWaitLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    IOLockWakeup(lk, &gPmBarrier, /*oneThread=*/false);
+    IOLockUnlock(lk);
+}
+
+IOReturn n1c_pm_wait_for_open() {
+    if (!ensure_n1c_lock_once(&gPmWaitLock)) {
+        IOSleep(5);
+        return kIOReturnSuccess;
+    }
+    IOLock *lk = __atomic_load_n(&gPmWaitLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOSleep(5);
+        return kIOReturnSuccess;
+    }
+    IOLockLock(lk);
+    const auto ph = gPmBarrier.phase();
+    if (ph == garnets3::BarrierPhase::Draining || ph == garnets3::BarrierPhase::Suspended) {
+        AbsoluteTime dl {};
+        clock_interval_to_deadline(500u, kMillisecondScale, &dl);
+        const int wr = IOLockSleepDeadline(lk, &gPmBarrier, dl, THREAD_ABORTSAFE);
+        IOLockUnlock(lk);
+        return (wr == THREAD_INTERRUPTED) ? kIOReturnAborted : kIOReturnSuccess;
+    }
+    IOLockUnlock(lk);
+    return kIOReturnSuccess;
+}
+
 IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
     if (!gPmBarrier.begin_drain()) return kIOReturnBusy;
 
@@ -1994,6 +2027,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
     while (gPmBarrier.in_flight() != 0u) {
         if (n1c_now_ns() >= deadlineNs) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return kIOReturnTimeout;
         }
         IOSleep(1);
@@ -2006,6 +2040,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const IOReturn rc = wait_gfx_seq(gfxTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return rc;
         }
     }
@@ -2015,6 +2050,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const IOReturn rc = kcq_wait(kcqTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return rc;
         }
     }
@@ -2022,6 +2058,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const kern_return_t vkr = vcn5::quiesce(ctx);
         if (vkr != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return vkr;
         }
     }
@@ -2031,6 +2068,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
 void n1c_pm_abort_suspend(BringupContext &ctx) {
     if (ctx.vcn.lock != nullptr) vcn5::resume(ctx);
     (void)gPmBarrier.abort_drain();
+    n1c_pm_wake_waiters();
 }
 
 void n1c_pm_finish_suspend() {
@@ -2039,10 +2077,12 @@ void n1c_pm_finish_suspend() {
 
 void n1c_pm_resume_open() {
     (void)gPmBarrier.resume_open();
+    n1c_pm_wake_waiters();
 }
 
 void n1c_pm_quarantine() {
     gPmBarrier.quarantine();
+    n1c_pm_wake_waiters();
     if (gCtx && gCtx->dev) {
         gSdmaUserRings.quarantineOnHang(*gCtx->dev);
     }

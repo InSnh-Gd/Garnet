@@ -594,6 +594,8 @@ static void test_source_contracts(const std::string &root) {
     const std::string dmub  = slurp(srcDir + "/dcn/dcn_dmub_handoff.cpp");
     const std::string dcn   = slurp(srcDir + "/dcn/dcn.cpp");
     const std::string pfb   = slurp(srcDir + "/GarnetPrimaryFbFams2Pm.cpp");
+    const std::string pfbM  = slurp(srcDir + "/GarnetPrimaryFbModeset.cpp");
+    const std::string mes   = slurp(srcDir + "/amd/mes_v12_1.cpp");
     const std::string accel = slurp(root + "/src/garnet-accel/src/garnet_accel_display_impl.inc");
 
     expect(ip.find("EnterBaco                  = 0x15") != std::string::npos &&
@@ -682,6 +684,79 @@ static void test_source_contracts(const std::string &root) {
     expect(accel.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos &&
            accel.find("kIOPMPreventSystemSleep") != std::string::npos,
            "garnet_accel_display_impl.inc gates sleep veto strictly on garnet-s3=1");
+
+    // Live-silicon S3 regression guards:
+    // 1) WillSleep with garnet-s3=1 must NOT call performS3Suspend() before IOGraphicsFamily;
+    //    suspend runs in setPowerState(0) after framebuffer child power-down.
+    {
+        const std::string pmS3 = slurp(srcDir + "/GarnetDriverPmS3.cpp");
+        const auto optInPos = pmS3.find("if (messageType == kIOMessageCanSystemSleep)");
+        const auto willSleepPos = (optInPos != std::string::npos)
+            ? pmS3.find("if (messageType == kIOMessageSystemWillSleep)", optInPos)
+            : std::string::npos;
+        const auto willNotSleepPos = (willSleepPos != std::string::npos)
+            ? pmS3.find("if (messageType == kIOMessageSystemWillNotSleep)", willSleepPos)
+            : std::string::npos;
+        const std::string willSleepBody = (willSleepPos != std::string::npos && willNotSleepPos != std::string::npos)
+            ? pmS3.substr(willSleepPos, willNotSleepPos - willSleepPos)
+            : std::string();
+        const auto setPsPos = pmS3.find("IOReturn GarnetDriver::setPowerState(");
+        const auto setPsEnd = (setPsPos != std::string::npos)
+            ? pmS3.find("\n}\n", setPsPos + 1u)
+            : std::string::npos;
+        const std::string setPsBody = (setPsPos != std::string::npos && setPsEnd != std::string::npos)
+            ? pmS3.substr(setPsPos, setPsEnd - setPsPos)
+            : std::string();
+        expect(!willSleepBody.empty() &&
+               willSleepBody.find("performS3Suspend()") == std::string::npos &&
+               !setPsBody.empty() &&
+               setPsBody.find("performS3Suspend()") != std::string::npos &&
+               setPsBody.find("on_fb_power_off()") != std::string::npos,
+               "garnet-s3=1 defers GPU suspend from WillSleep to setPowerState(0) after IOGraphicsFamily");
+    }
+    // 2) Cold-DCN wake clears DPMS AUX blank gate, wakes DP sink to D0 before AUX probe,
+    //    and defers DET_SIZE_CURRENT latch check for cold power-gated pipe.
+    expect(pfbM.find("rdna4dpms::dpmsWakePrepare(probeHw, tmpOut, &padHw)") != std::string::npos &&
+           pfbM.find("rdna4det::program_multi_pipe_det(detHw, crb, 50000u, &detDiag, (1u << cand.otg))") != std::string::npos &&
+           pfb.find("ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), false)") != std::string::npos,
+           "cold-DCN S3 wake clears AUX blank gate, wakes DP sink D0, and defers cold-pipe DET current check");
+    // 3) Post-S3 MES/CP hygiene: SCHQ unmap sets unmap_legacy_queue, resume zeroes MES/IH/KCQ
+    //    sysmem buffers, and bringup_hw_resume verifies KGQ EOP+IB pre-CG and post-CG.
+    expect(mes.find("pkt.flags           = kRemoveQueueFlag_unmap_legacy_queue;") != std::string::npos &&
+           init.find("mp.sch_ctx_mem.cpu") != std::string::npos &&
+           init.find("ctx.ih.ring_mem.cpu") != std::string::npos &&
+           init.find("ctx.cp.fence_counter = 0u;") != std::string::npos &&
+           init.find("hw_resume: pre-CG KGQ") != std::string::npos &&
+           init.find("hw_resume: post-CG KGQ") != std::string::npos,
+           "MES SCHQ unmap, resume SysMem buffer zeroing, and pre/post-CG KGQ EOP+IB self-checks wired");
+    // 4) Post-D3cold live-silicon S3 regression guards:
+    //    - finishColdWakeUnlocked uses async pipe refresh (no sync requestProbe AB-BA deadlock).
+    //    - ScopedPmAccess sleeps on n1c_pm_wait_for_open across S3 instead of returning ENXIO.
+    //    - performS3Resume brings up primary & secondary DCN BEFORE n1c_timeline_s3_resume / n1c_pm_resume_open.
+    //    - smu_repin_uclk_after_wake raises PPCLK::DCFCLK floor after D3cold.
+    {
+        const std::string pmS3   = slurp(srcDir + "/GarnetDriverPmS3.cpp");
+        const std::string subInt = slurp(srcDir + "/amd/garnet_submit_internal.hpp");
+        const std::string smu    = slurp(srcDir + "/amd/smu_v14_0.cpp");
+        const auto resumePos = pmS3.find("IOReturn GarnetDriver::performS3Resume()");
+        const std::string resumeBody = (resumePos != std::string::npos) ? pmS3.substr(resumePos) : std::string();
+        const auto pfbWakePos  = resumeBody.find("garnet_primary_fb_notify_wake(this);");
+        const auto secWakePos  = resumeBody.find("autoSecondaryResumeFromS3(this);");
+        const auto umqResPos   = resumeBody.find("amdgpu::n1c_timeline_s3_resume();");
+        const auto openResPos  = resumeBody.find("amdgpu::n1c_pm_resume_open();");
+        expect(pfb.find("rdna4disp_refresh_pipes_async();") != std::string::npos &&
+               subInt.find("n1c_pm_wait_for_open()") != std::string::npos &&
+               ring.find("n1c_pm_wake_waiters()") != std::string::npos &&
+               smu.find("PPCLK::DCFCLK") != std::string::npos &&
+               pfbWakePos != std::string::npos &&
+               secWakePos != std::string::npos &&
+               umqResPos != std::string::npos &&
+               openResPos != std::string::npos &&
+               pfbWakePos < umqResPos &&
+               secWakePos < umqResPos &&
+               umqResPos < openResPos,
+               "S3 wake avoids sync requestProbe deadlock, waits cleanly in ScopedPmAccess, raises DCFCLK, and lights DCN before UMQ/open");
+    }
 }
 
 int main(int argc, char **argv) {

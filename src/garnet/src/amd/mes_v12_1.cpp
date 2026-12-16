@@ -808,7 +808,8 @@ kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes,
     pkt.queue_type      = kMESQueueType_SCHQ;
     pkt.pipe_id         = 0u;
     pkt.queue_id        = 0u;
-    pkt.flags           = 0u;
+    // Match Linux mes_v12_0_kiq_hw_fini -> mes_v12_0_unmap_legacy_queue (unmap_legacy_queue=1).
+    pkt.flags           = kRemoveQueueFlag_unmap_legacy_queue;
 
     return mes_submit_pkt(dev, mes, MESPipe::KIQ,
                           reinterpret_cast<const uint32_t *>(&pkt),

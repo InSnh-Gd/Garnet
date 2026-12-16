@@ -358,6 +358,7 @@ private:
     bool                        fRegisteredPmChild { false };
     uint32_t                    fPowerState   { 2u };
     uint32_t                    fConnPower    { 1u };
+    bool                        fSleepNotified { false };
     bool                        fDdcAttached  { false };
     rdna4aux::ActiveOutput      fActiveOutput {};
     rdna4aux::DpcdCaps          fDpcdCaps     {};

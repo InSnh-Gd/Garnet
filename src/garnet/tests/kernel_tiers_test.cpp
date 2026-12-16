@@ -1591,14 +1591,22 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           "s3Resume remaps VMID-0 GART pages, guards MES_ADD_QUEUE, leaves GFXOFF depth=0 while mapped, and restores BAR2 lookup");
     {
         const uint64_t mqdOff = hw.adds[addsBeforeS3].mqd_addr - gmc.vram_start;
-        uint32_t mqdActive = 0u, mqdRptr = 0u, mqdWptrLo = 0u, mqdWptrHi = 0u;
+        uint32_t mqdActive = 0u, mqdRptr = 0u, mqdOffset = 0u, mqdCsmd = 0u, mqdWptrLo = 0u, mqdWptrHi = 0u;
         std::memcpy(&mqdActive, fakeBar0.data() + mqdOff + 130u * 4u, sizeof(mqdActive));
         std::memcpy(&mqdRptr,   fakeBar0.data() + mqdOff + 138u * 4u, sizeof(mqdRptr));
+        std::memcpy(&mqdOffset, fakeBar0.data() + mqdOff + 144u * 4u, sizeof(mqdOffset));
+        std::memcpy(&mqdCsmd,   fakeBar0.data() + mqdOff + 148u * 4u, sizeof(mqdCsmd));
         std::memcpy(&mqdWptrLo, fakeBar0.data() + mqdOff + 149u * 4u, sizeof(mqdWptrLo));
         std::memcpy(&mqdWptrHi, fakeBar0.data() + mqdOff + 150u * 4u, sizeof(mqdWptrHi));
         const uint64_t mqdWptr = (static_cast<uint64_t>(mqdWptrHi) << 32) | mqdWptrLo;
-        check(mqdActive == 1u && mqdRptr == rptr0a && mqdWptr == wptr0a,
-              "s3Resume repopulates wiped GFX MQD VRAM and syncs rptr/wptr to quiescent pre-S3 host wptr");
+        check(mqdActive == 1u && mqdRptr == 0u && mqdOffset == rptr0a && mqdCsmd == rptr0a && mqdWptr == wptr0a,
+              "s3Resume repopulates wiped GFX MQD VRAM and syncs offset/csmd_rptr/wptr (rptr=0) to quiescent pre-S3 host wptr");
+
+        uint32_t mqdPage[1024]{};
+        std::memcpy(mqdPage, fakeBar0.data() + mqdOff, sizeof(mqdPage));
+        check(garnet_umq_saved_mqd_valid(mqdPage, hw.adds[addsBeforeS3].mqd_addr) &&
+              !garnet_umq_saved_mqd_valid(mqdPage, hw.adds[addsBeforeS3].mqd_addr + 0x1000ull),
+              "garnet_umq_saved_mqd_valid verifies MQD base address match");
 
         const uint64_t cmqdOff = hw.adds[addsBeforeS3 + 2u].mqd_addr - gmc.vram_start;
         uint32_t cRptr = 0u, cWptrLo = 0u, cWptrHi = 0u;

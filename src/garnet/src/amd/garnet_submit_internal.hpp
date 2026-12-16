@@ -349,6 +349,8 @@ extern uint64_t          gHostDramTop;
 extern garnets3::SuspendBarrier gPmBarrier;
 extern N1cPmWakeFn              gPmWakeFn;
 extern void                    *gPmWakeCtx;
+IOReturn                        n1c_pm_wait_for_open();
+void                            n1c_pm_wake_waiters();
 extern S3EvictChunk            *gS3Evict;
 extern uint32_t                 gS3EvictCap;
 extern uint32_t                 gS3EvictCount;
@@ -441,20 +443,29 @@ static inline bool n1c_async_compute_on() {
 }
 
 // RAII barrier guard for user-client entries: transparently wakes Runtime PM
-// if suspended, refuses while Draining or Quarantined.
+// if suspended, waits cleanly across S3 suspend/resume so live userspace
+// callers (WindowServer/RADV) do not receive spurious ENXIO/OOM mid-sleep,
+// and fails closed immediately when Quarantined or signal-interrupted.
 struct ScopedPmAccess {
     bool     entered { false };
     IOReturn status  { kIOReturnSuccess };
 
     ScopedPmAccess() {
-        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+        constexpr uint32_t kMaxS3WaitSlices = 60u; // 30 s awake time (mach_absolute_time pauses in S3)
+        bool triedRunPmWake = false;
+        for (uint32_t slice = 0u; slice < kMaxS3WaitSlices; ++slice) {
             if (gPmBarrier.try_enter()) {
                 entered = true;
                 status = kIOReturnSuccess;
                 return;
             }
             const auto phase = gPmBarrier.phase();
-            if (phase == garnets3::BarrierPhase::Suspended) {
+            if (phase == garnets3::BarrierPhase::Quarantined) {
+                status = kIOReturnAborted;
+                return;
+            }
+            if (phase == garnets3::BarrierPhase::Suspended && !triedRunPmWake) {
+                triedRunPmWake = true;
                 N1cPmWakeFn fn = __atomic_load_n(&gPmWakeFn, __ATOMIC_ACQUIRE);
                 void *ctx = __atomic_load_n(&gPmWakeCtx, __ATOMIC_ACQUIRE);
                 if (fn != nullptr) {
@@ -463,13 +474,22 @@ struct ScopedPmAccess {
                         status = wrc;
                         return;
                     }
-                    continue;
+                    if (gPmBarrier.try_enter()) {
+                        entered = true;
+                        status = kIOReturnSuccess;
+                        return;
+                    }
                 }
             }
-            status = (phase == garnets3::BarrierPhase::Quarantined) ? kIOReturnAborted : kIOReturnNotReady;
-            return;
+            const IOReturn wrc = n1c_pm_wait_for_open();
+            if (wrc != kIOReturnSuccess) {
+                status = wrc;
+                return;
+            }
         }
-        status = kIOReturnNotReady;
+        status = (gPmBarrier.phase() == garnets3::BarrierPhase::Quarantined)
+                     ? kIOReturnAborted
+                     : kIOReturnNotReady;
     }
 
     ~ScopedPmAccess() {

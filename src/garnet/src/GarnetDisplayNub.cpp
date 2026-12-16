@@ -3922,7 +3922,12 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 
 	nub->PMinit();
 	nub->fPmInited = true;
-	pci->joinPMtree(nub);
+	// Under garnet-s3=1, parent secondary display nubs under GarnetDriver so all
+	// GarnetFramebuffers power down before GarnetDriver::setPowerState(0) and wake
+	// after GarnetDriver::setPowerState(1).
+	if (!owner->registerFramebufferPowerChild(nub)) {
+		pci->joinPMtree(nub);
+	}
 	(void)nub->registerPowerDriver(nub, gNubPowerStates, 2);
 	(void)nub->changePowerStateTo(1ul);
 

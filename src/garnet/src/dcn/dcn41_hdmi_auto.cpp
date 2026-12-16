@@ -1043,7 +1043,13 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 		}
 		IOSleep(25);
 	}
-	const bool pipesRefreshed = rdna4disp_refresh_pipes();
+	// Avoid synchronous requestProbe(1) inside S3 resume / PM callbacks where
+	// IOFramebuffer::checkPowerWork() may hold IOGraphics locks and invoke
+	// GarnetDisplayPipe::fb_notify (AB-BA deadlock with IOGraphicsAccelerator2).
+	const bool pipesRefreshed = rdna4disp_pipe_adopted();
+	if (pipesRefreshed) {
+		rdna4disp_refresh_pipes_async();
+	}
 	RDNA4LOG("multi-display: index=%u otg=%u hubp=%u %s published (%ux%u, pipesRefreshed=%u)",
 	         displayIndex, plane.otg, plane.pipe, route.isDp ? "DP" : "HDMI",
 	         plane.width, plane.height, pipesRefreshed ? 1u : 0u);

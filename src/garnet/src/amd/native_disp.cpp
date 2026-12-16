@@ -107,6 +107,7 @@ State gD {};
 
 constexpr uint32_t kFbMaskAccelUnavail    = 1u << 1;
 constexpr uint32_t kFbMaskReleaseDispFlip = 1u << 2;
+constexpr uint32_t kFbMaskRefreshPipes    = 1u << 3;
 
 IOLock *ensure_flip_lock() {
     IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
@@ -231,6 +232,9 @@ void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
             }
             if ((mask & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
+            }
+            if ((mask & kFbMaskRefreshPipes) != 0u) {
+                (void)rdna4disp_refresh_pipes();
             }
         }
     }
@@ -1456,6 +1460,11 @@ bool rdna4disp_refresh_pipes(void) {
     if (!rdna4disp_latched_on() || !rdna4disp_pipe_adopted()) return false;
     KernelEnv env;
     return rdna4disp::refresh_pipes_flow(env) == rdna4disp::kOk;
+}
+
+void rdna4disp_refresh_pipes_async(void) {
+    if (!rdna4disp_latched_on() || !rdna4disp_pipe_adopted()) return;
+    schedule_auto_fallback(kFbMaskRefreshPipes, /*syncFallbackAllowed=*/false);
 }
 
 bool rdna4disp_pipe_adopted(void) {

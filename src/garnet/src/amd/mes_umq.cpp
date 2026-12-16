@@ -13,6 +13,7 @@
 #include <IOKit/IOLib.h>
 #include <string.h>
 #else
+#include <cstdlib>
 #include <cstring>
 #endif
 
@@ -20,6 +21,24 @@ namespace amdgpu {
 namespace mes_umq {
 
 namespace {
+
+uint32_t *alloc_saved_mqd() {
+#ifdef KERNEL
+    return static_cast<uint32_t *>(IOMalloc(GARNET_UMQ_PAGE_BYTES));
+#else
+    return static_cast<uint32_t *>(std::malloc(GARNET_UMQ_PAGE_BYTES));
+#endif
+}
+
+void free_saved_mqd(uint32_t *&buf) {
+    if (!buf) return;
+#ifdef KERNEL
+    IOFree(buf, GARNET_UMQ_PAGE_BYTES);
+#else
+    std::free(buf);
+#endif
+    buf = nullptr;
+}
 
 kern_return_t pure_rc_to_kr(uint32_t rc) {
     switch (rc) {
@@ -193,6 +212,7 @@ void MesUmqManager::shutdown(const DeviceContext &dev, GMCContext &gmc, MESConte
         if (qb.allocated) {
             freeVram(gmc, qb.mqdGang, keepDma);
         }
+        free_saved_mqd(qb.s3SavedMqd);
 
         VRAMAllocation procToFree {};
         bool retainProc = keepDma;
@@ -633,7 +653,10 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
         out->status = GARNET_UMQ_ERR_NO_MEMORY;
         return kIOReturnNoMemory;
     }
-    qb.allocated = true;
+    qb.allocated  = true;
+    qb.mqdBar0Off = (qb.mqdGang.gpu_va >= gmc.vram_start)
+                        ? (qb.mqdGang.gpu_va - gmc.vram_start)
+                        : 0ull;
 
     // Allocate shared 4 KiB session process_context_addr on first queue (race-safe).
     if (needProcCtxAlloc) {
@@ -915,6 +938,7 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
     if (qb.allocated) {
         freeVram(gmc, qb.mqdGang, keepDma);
     }
+    free_saved_mqd(qb.s3SavedMqd);
 
     VRAMAllocation procToFree {};
     bool retainProc = keepDma;
@@ -1017,6 +1041,7 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
         if (qb.allocated) {
             freeVram(gmc, qb.mqdGang, keepDma);
         }
+        free_saved_mqd(qb.s3SavedMqd);
         if (keepDma) allClean = false;
 
         VRAMAllocation procToFree {};
@@ -1054,22 +1079,81 @@ void MesUmqManager::s3Quiesce(const DeviceContext &dev, MESContext &mes) {
     ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return;
 
+    uint32_t unmapped = 0u, failed = 0u, savedCount = 0u;
     IOLockLock(lock_);
     table_.s3_quiesced = true;
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active || !table_.slots[i].hw_mapped) continue;
-        const uint32_t qType     = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t qid       = table_.slots[i].queue_id;
+        const uint32_t abiType   = table_.slots[i].queue_type;
+        const uint32_t qType     = mes_queue_type_for(abiType);
         const uint32_t dbOff     = table_.slots[i].doorbell_dword_offset;
         const uint64_t gangCtx   = table_.slots[i].gang_ctx_gpu_va;
         const uint32_t ringBytes = table_.slots[i].ring_size_bytes;
         const UmqQueueBacking qb = queueBacking_[i];
+        uint32_t *oldSaved       = queueBacking_[i].s3SavedMqd;
+        queueBacking_[i].s3SavedMqd = nullptr;
         table_.slots[i].hw_mapped = false;
         IOLockUnlock(lock_);
-        (void)drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
-                                 /*resetBeforeRemove=*/false);
+
+        free_saved_mqd(oldSaved);
+        const kern_return_t ukr = drainAndUnmapQueue(
+            dev, mes, qType, dbOff, gangCtx, ringBytes, qb, /*resetBeforeRemove=*/false);
+        uint64_t quiescedWptr = qb.lastObservedWptr;
+        if (qb.wptrCpu) {
+            sysmem_rmb();
+            quiescedWptr = *qb.wptrCpu;
+        }
+        uint32_t *savedMqd = nullptr;
+        if (ukr == kIOReturnSuccess) {
+            ++unmapped;
+            // On real MES hardware, MES_REMOVE_QUEUE writes the live HQD registers back to
+            // the 4 KiB MQD page in VRAM. Snapshot it into host RAM so s3Resume can restore
+            // the exact hardware MQD state verbatim (matching Linux amdgpu_userq).
+            if (!hwOps_.removeQueue && qb.allocated && dev.bar0 &&
+                qb.mqdGang.size >= kQueueVramBytes &&
+                bar0_range_ok(dev, qb.mqdBar0Off, GARNET_UMQ_PAGE_BYTES)) {
+                amdgpu_hdp_invalidate(dev);
+                savedMqd = alloc_saved_mqd();
+                if (savedMqd) {
+                    for (uint32_t dw = 0u; dw < GARNET_UMQ_PAGE_DWORDS; ++dw) {
+                        savedMqd[dw] = RBAR0_32(dev, qb.mqdBar0Off + static_cast<uint64_t>(dw) * 4ull);
+                    }
+                    if (garnet_umq_saved_mqd_valid(savedMqd, qb.mqdGang.gpu_va)) {
+                        ++savedCount;
+                        if (abiType == RDNA4N_UMQ_TYPE_COMPUTE) {
+                            AMDGPU_LOG("umq", "s3Quiesce slot=%u compute saved MQD active=%u rptr=0x%x wptr=0x%x:%08x hostW=0x%llx",
+                                       i, savedMqd[130], savedMqd[138], savedMqd[183], savedMqd[182],
+                                       static_cast<unsigned long long>(quiescedWptr));
+                        } else {
+                            AMDGPU_LOG("umq", "s3Quiesce slot=%u gfx saved MQD active=%u rptr=0x%x off=0x%x csmd=0x%x wptr=0x%x:%08x hostW=0x%llx",
+                                       i, savedMqd[130], savedMqd[138], savedMqd[144], savedMqd[148],
+                                       savedMqd[150], savedMqd[149],
+                                       static_cast<unsigned long long>(quiescedWptr));
+                        }
+                    } else {
+                        free_saved_mqd(savedMqd);
+                    }
+                }
+            }
+        } else {
+            ++failed;
+        }
+
+        IOLockLock(lock_);
+        if (table_.slots[i].active && table_.slots[i].queue_id == qid) {
+            queueBacking_[i].s3QuiescedWptr = quiescedWptr;
+            queueBacking_[i].s3SavedMqd     = savedMqd;
+            savedMqd = nullptr;
+        }
+        IOLockUnlock(lock_);
+        free_saved_mqd(savedMqd);
         IOLockLock(lock_);
     }
     IOLockUnlock(lock_);
+    if (unmapped != 0u || failed != 0u) {
+        AMDGPU_LOG("umq", "s3Quiesce done unmapped=%u failed=%u savedMqd=%u", unmapped, failed, savedCount);
+    }
 }
 
 void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes) {
@@ -1077,6 +1161,7 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
     ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return;
 
+    uint32_t mapped = 0u, failed = 0u, fromSaved = 0u;
     IOLockLock(lock_);
     if (table_.quarantined) {
         IOLockUnlock(lock_);
@@ -1095,21 +1180,38 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
         const uint32_t qid      = table_.slots[i].queue_id;
         const uint32_t sessSlot = table_.slots[i].session_slot;
         const uint64_t sessTok  = table_.slots[i].session_token;
+        const uint64_t dbByte   = table_.slots[i].doorbell_byte_offset;
         const MESAddQueueInput mesIn = savedMesIn_[i];
         const UmqQueueBacking qbSnap = queueBacking_[i];
+        uint32_t *savedMqd = queueBacking_[i].s3SavedMqd;
+        queueBacking_[i].s3SavedMqd = nullptr;
+        bool usedSavedMqd = false;
         if (qbSnap.allocated && qbSnap.mqdGang.size >= kQueueVramBytes) {
             VRAMAllocation gangOnly = qbSnap.mqdGang;
             gangOnly.gpu_va += GARNET_UMQ_PAGE_BYTES;
             gangOnly.size   -= GARNET_UMQ_PAGE_BYTES;
             zeroVramRange(dev, gmc, gangOnly, GARNET_UMQ_PAGE_BYTES);
-            uint64_t quiescentPtr = qbSnap.lastObservedWptr;
-            if (qbSnap.wptrCpu) {
-                sysmem_rmb();
-                quiescentPtr = *qbSnap.wptrCpu;
+            const uint64_t off = (qbSnap.mqdGang.gpu_va >= gmc.vram_start)
+                                     ? (qbSnap.mqdGang.gpu_va - gmc.vram_start)
+                                     : 0ull;
+            if (savedMqd && garnet_umq_saved_mqd_valid(savedMqd, qbSnap.mqdGang.gpu_va) &&
+                dev.bar0 && bar0_range_ok(dev, off, GARNET_UMQ_PAGE_BYTES)) {
+                bar0_memcpy_to_vram(dev, off, savedMqd, GARNET_UMQ_PAGE_BYTES);
+                storeFence();
+                (void)gmc_hdp_flush(dev);
+                usedSavedMqd = true;
+                ++fromSaved;
+            } else {
+                uint64_t quiescentPtr = qbSnap.lastObservedWptr;
+                if (qbSnap.wptrCpu) {
+                    sysmem_rmb();
+                    quiescentPtr = *qbSnap.wptrCpu;
+                }
+                populateMqdVramLocked(dev, gmc, table_.slots[i], qbSnap, quiescentPtr);
             }
-            populateMqdVramLocked(dev, gmc, table_.slots[i], qbSnap, quiescentPtr);
         }
         IOLockUnlock(lock_);
+        free_saved_mqd(savedMqd);
 
         uint64_t remapWptrMc = 0ull, remapRptrMc = 0ull;
         kern_return_t mkr = mapQueueGartPages(
@@ -1120,6 +1222,13 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
                 ? callAddQueue(dev, mes, mesIn, gfxGuard.kernelOwnsGfxOff())
                 : gfxGuard.status;
         }
+        if (mkr == kIOReturnSuccess && usedSavedMqd && !hwOps_.addQueue && qbSnap.wptrCpu) {
+            sysmem_rmb();
+            const uint64_t curWptr = *qbSnap.wptrCpu;
+            if (curWptr != qbSnap.s3QuiescedWptr) {
+                WDOORBELL64(dev, dbByte, curWptr);
+            }
+        }
 
         IOLockLock(lock_);
         if (mkr == kIOReturnSuccess && !table_.quarantined &&
@@ -1128,12 +1237,14 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
             queueBacking_[i].wptrGartPageMc = remapWptrMc;
             queueBacking_[i].rptrGartPageMc = remapRptrMc;
             queueBacking_[i].gartMapped     = true;
+            ++mapped;
             if (queueBacking_[i].wptrCpu) {
                 sysmem_rmb();
                 queueBacking_[i].lastObservedWptr       = *queueBacking_[i].wptrCpu;
                 queueBacking_[i].lastObservedGfxOffWptr = queueBacking_[i].lastObservedWptr;
             }
         } else {
+            ++failed;
             // Re-add failed (or quarantined mid-resume): release slot; tombstone & retain DMA if MES mapped it.
             const bool keepDma = (mkr == kIOReturnSuccess);
             UmqQueueBacking qb = queueBacking_[i];
@@ -1159,6 +1270,7 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
             if (qb.allocated) {
                 freeVram(gmc, qb.mqdGang, keepDma);
             }
+            free_saved_mqd(qb.s3SavedMqd);
             freeVram(gmc, procToFree, retainProc);
             IOLockLock(lock_);
         }
@@ -1167,6 +1279,9 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
         table_.s3_quiesced = false;
     }
     IOLockUnlock(lock_);
+    if (mapped != 0u || failed != 0u) {
+        AMDGPU_LOG("umq", "s3Resume done mapped=%u failed=%u fromSavedMqd=%u", mapped, failed, fromSaved);
+    }
 }
 
 void MesUmqManager::quarantineOnHang() {

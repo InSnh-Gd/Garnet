@@ -81,6 +81,7 @@ struct UmqSessionBacking {
 
 struct UmqQueueBacking {
     VRAMAllocation           mqdGang {};          // 4 KiB MQD + 4 KiB gang_ctx = 8 KiB
+    uint64_t                 mqdBar0Off     { 0ull };
     bool                     allocated { false };
     uint64_t                 wptrPhysPage   { 0ull };
     uint32_t                 wptrPageOff    { 0u };
@@ -94,6 +95,8 @@ struct UmqQueueBacking {
     uint64_t                 lastObservedWptr        { 0ull };
     uint64_t                 lastObservedComputeWptr { 0ull };
     uint64_t                 lastObservedGfxOffWptr  { 0ull };
+    uint64_t                 s3QuiescedWptr          { 0ull };
+    uint32_t                *s3SavedMqd              { nullptr };
 };
 
 class MesUmqManager {

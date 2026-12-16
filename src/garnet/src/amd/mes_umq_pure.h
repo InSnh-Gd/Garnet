@@ -321,6 +321,11 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
  * Syncs a freshly rebuilt GFX12 user-mode MQD's rptr/wptr fields to a quiescent
  * pre-S3 host wptr before MES_ADD_QUEUE so CP/MEC does not re-execute stale ring
  * commands [0..wptr) after D3cold / BACO resume.
+ *
+ * On GC 12.0 GFX HQDs, CP uses cp_gfx_hqd_offset (dw[144]) and cp_gfx_hqd_csmd_rptr
+ * (dw[148]) as the active ring read cursor while cp_gfx_hqd_rptr (dw[138]) resets to 0.
+ * Writing rptr only to dw[138] leaves offset/csmd_rptr at 0 and causes CP to replay
+ * stale pre-S3 ring dwords [0..wptr) on MES_ADD_QUEUE.
  */
 static inline void garnet_umq_sync_mqd_ptrs(uint32_t mqd[1024],
                                             uint32_t queue_type,
@@ -331,14 +336,25 @@ static inline void garnet_umq_sync_mqd_ptrs(uint32_t mqd[1024],
     const uint32_t rptr_masked = (ring_dwords > 0u && garnet_umq_is_pow2_u32(ring_dwords))
                                      ? (((uint32_t)quiescent_wptr) & (ring_dwords - 1u))
                                      : 0u;
-    mqd[138] = rptr_masked; /* cp_gfx_hqd_rptr / cp_hqd_pq_rptr */
     if (queue_type == RDNA4N_UMQ_TYPE_COMPUTE) {
+        mqd[138] = rptr_masked;                                /* cp_hqd_pq_rptr */
         mqd[182] = (uint32_t)(quiescent_wptr & 0xFFFFFFFFull); /* cp_hqd_pq_wptr_lo */
         mqd[183] = (uint32_t)(quiescent_wptr >> 32);           /* cp_hqd_pq_wptr_hi */
     } else {
+        mqd[138] = 0u;                                         /* cp_gfx_hqd_rptr (default 0) */
+        mqd[144] = rptr_masked;                                /* cp_gfx_hqd_offset */
+        mqd[148] = rptr_masked;                                /* cp_gfx_hqd_csmd_rptr */
         mqd[149] = (uint32_t)(quiescent_wptr & 0xFFFFFFFFull); /* cp_gfx_hqd_wptr */
         mqd[150] = (uint32_t)(quiescent_wptr >> 32);           /* cp_gfx_hqd_wptr_hi */
     }
+}
+
+/* Validates that a hardware-saved 4 KiB MQD snapshot matches the queue's MQD MC address. */
+static inline bool garnet_umq_saved_mqd_valid(const uint32_t mqd[1024],
+                                              uint64_t expected_mqd_mc) {
+    if (!mqd || expected_mqd_mc == 0ull) return false;
+    return mqd[128] == (uint32_t)(expected_mqd_mc & 0xFFFFFFFCull) &&
+           mqd[129] == (uint32_t)(expected_mqd_mc >> 32);
 }
 
 /* Per-queue UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */

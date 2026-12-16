@@ -898,7 +898,7 @@ void AMDGarnetPrimaryFramebuffer::finishColdWakeUnlocked(GarnetDriver *driver, b
         registerPeerWithDriver(driver);
         (void)initCursorSlot(driver);
     }
-    (void)rdna4disp_refresh_pipes();
+    rdna4disp_refresh_pipes_async();
     rdna4disp_on_mode_change();
     attachDdcUnlocked();
     garnet_ddc_on_dpms(0u, false);
@@ -1392,6 +1392,11 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
 
     fActiveOutput = rdna4aux::ActiveOutput {};
     __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+    // Clear pre-S3 DPMS blank gate before AUX probing so DPCD D0 wake and EDID/DPCD
+    // reads are not blocked by stale blanked state from pre-sleep DPMS OFF.
+    if (fAuxInst < rdna4ddcpad::kMaxDdcLines) {
+        rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), false);
+    }
 
     (void)pinUclkForModesetLocked(driver);
     RDNA4LOG("primary-fb: post-D3cold wake detected cold DCN — running cold-bringup (prefHpd=%u)",

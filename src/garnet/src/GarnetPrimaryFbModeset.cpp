@@ -801,11 +801,13 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
     bool broughtUp = false;
     bool mmioUnavailable = false;
+    uint32_t seenHpdMask = 0u;
     for (uint32_t ri = 0u; ri < nRoutes && !broughtUp && !mmioUnavailable; ++ri) {
         rdna4hdmiauto::SecondaryRoute cand = sc->routes[ri];
         if (!rdna4hdmiauto::route_valid(cand)) continue;
         const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(cand.hpd));
         if (hpdVal == 0xFFFFFFFFu || !rdna4hpd::hpd_sense_connected(hpdVal)) continue;
+        seenHpdMask |= (1u << cand.hpd);
 
         bzero(sc->edid, sizeof(sc->edid));
         uint32_t edidLen = 0u;
@@ -818,6 +820,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             const uint8_t auxLine = cand.auxLine;
             rdna4dcn::ScopedAuxExclusive auxTxn(auxLine);
             if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_dpms_blanked(auxLine, false);
                 rdna4dcn::ddc_aux_set_modeset_active(auxLine, true);
                 PrimaryLeaseHolder probeLease(getRegistryEntryID());
                 const rdna4aux::ActiveOutput tmpOut = rdna4hdmiauto::active_output_for_route(cand, false);
@@ -826,20 +829,32 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 const rdna4modeset::Hw probeHw = make_modeset_hw(&probeCk);
                 const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&probeCk);
                 (void)rdna4hpd::restore_aux_routing(padHw, probeHw.auxIo, cand.auxLine, cand.hpd);
+                // Pre-S3 DPMS blank places DP sinks into DPCD D3 (0x00600=0x02); wake to D0
+                // before EDID/DPCD probing so primary DP recovers directly on D3cold wake.
+                const rdna4dpms::WakePrepResult dpWake =
+                    rdna4dpms::dpmsWakePrepare(probeHw, tmpOut, &padHw);
 
                 size_t got = 0u;
                 const uint32_t er = rdna4aux::readEdidOverAux(
                     probeHw.auxIo, cand.auxLine, cand.hpd, sc->edid, rdna4edidmodes::MaxBlocks, &got);
-                if (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
-                    rdna4edidmodes::baseBlockValid(sc->edid) &&
-                    rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd) == rdna4aux::kOk &&
+                uint32_t dpcdRc = rdna4aux::kTimeout;
+                const bool edidOk = (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
+                                     rdna4edidmodes::baseBlockValid(sc->edid));
+                if (edidOk) {
+                    dpcdRc = rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd);
+                }
+                if (edidOk && dpcdRc == rdna4aux::kOk &&
                     sc->dpcd.valid && !rdna4aux::dpcdBranchHasNoSink(sc->dpcd)) {
                     edidLen = static_cast<uint32_t>((got > sizeof(sc->edid)) ? sizeof(sc->edid) : got);
                     if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
                     rdna4hdmiauto::build_dp_fallback_ladder_into(
                         sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps, &sc->ladder);
                     probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
-                } else if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
+                } else {
+                    RDNA4LOG("primary-fb: cold-bringup DP probe miss AUX%u HPD%u (d0=%u edidRc=%u got=%zu dpcdRc=%u valid=%u)",
+                             cand.auxLine, cand.hpd, dpWake.sinkD0Written ? 1u : 0u,
+                             er, got, dpcdRc, sc->dpcd.valid ? 1u : 0u);
+                    if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
                     // Passive DP++ I2C fallback on the same connector pad (up to 8 blocks / 1024 B).
                     const bool padSwitched = rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/true);
                     probeLease.release();
@@ -872,6 +887,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     }
                     if (!probed) {
                         (void)rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/false);
+                    }
                     }
                 }
                 probeLease.release();
@@ -987,8 +1003,17 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     const rdna4det::Hw detHw = make_det_hw(&planeCk);
                     const rdna4det::CrbPlan crb =
                         rdna4hdmiauto::plan_primary_cold_crb_preserving_siblings(detHw, cand.otg, 4u);
-                    if (crb.status == rdna4det::kOk &&
-                        rdna4det::program_multi_pipe_det(detHw, crb, 50000u) == rdna4det::kOk) {
+                    // Defer DET_SIZE_CURRENT latch verification on the cold power-gated pipe:
+                    // DOMAIN<otg> is still off until bringup_secondary_plane() powers it on.
+                    rdna4det::DetDiag detDiag {};
+                    const rdna4det::Status detSt = (crb.status == rdna4det::kOk)
+                        ? rdna4det::program_multi_pipe_det(detHw, crb, 50000u, &detDiag, (1u << cand.otg))
+                        : crb.status;
+                    if (detSt != rdna4det::kOk) {
+                        RDNA4LOG("primary-fb: cold-bringup CRB/DET FAILED on OTG%u (crb=%u det=%u blk=%u target=%u raw=%#x->%#x)",
+                                 cand.otg, static_cast<unsigned>(crb.status), static_cast<unsigned>(detSt),
+                                 detDiag.failedBlock, detDiag.targetSegs, detDiag.rawBefore, detDiag.rawAfter);
+                    } else {
                         clearConsoleVram(static_cast<uint32_t>(rawFrameBytes));
                         rdna4secplane::PlaneHw phw {};
                         phw.cookie = &planeCk;
@@ -1096,6 +1121,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
     IOFree(sc, sizeof(ColdBringupScratch));
     if (!broughtUp) {
+        RDNA4LOG("primary-fb: cold-bringup exhausted %u route(s) (hpdMask=%#x secHpdMask=%#x mmioLost=%u)",
+                 nRoutes, seenHpdMask, secHpdMask, mmioUnavailable ? 1u : 0u);
         fActiveOutput = rdna4aux::ActiveOutput {};
         __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
         fDisplayConnected = false;

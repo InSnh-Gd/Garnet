@@ -708,6 +708,9 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
 
 static void reset_ring_pointers_for_resume(BringupContext &ctx) {
     ctx.ih.rptr = 0u;
+    if (ctx.ih.ring_mem.cpu && ctx.ih.ring_mem.size > 0ull) {
+        memset(ctx.ih.ring_mem.cpu, 0, static_cast<size_t>(ctx.ih.ring_mem.size));
+    }
     if (ctx.ih.wptr_shadow_cpu) {
         __atomic_store_n(ctx.ih.wptr_shadow_cpu, 0u, __ATOMIC_RELEASE);
     }
@@ -728,39 +731,59 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
             flushedVram = true;
         }
     }
-    ctx.cp.wptr       = 0ull;
-    ctx.cp.kgq_mapped = false;
+    ctx.cp.wptr          = 0ull;
+    ctx.cp.fence_counter = 0u;
+    ctx.cp.kgq_mapped    = false;
     if (ctx.cp.ring_cpu && ctx.cp.ring_size_dwords > 0u) {
         auto *rp = static_cast<uint32_t *>(ctx.cp.ring_cpu);
         for (uint32_t i = 0u; i < ctx.cp.ring_size_dwords; ++i) rp[i] = cp_p3_nop1();
-        sysmem_wmb();
     }
     if (ctx.cp.wb_cpu)   memset(ctx.cp.wb_cpu, 0, kCPWBPageBytes);
     if (ctx.cp.rptr_cpu) *ctx.cp.rptr_cpu = 0u;
 
-    ctx.kcq.wptr   = 0ull;
-    ctx.kcq.mapped = false;
+    ctx.kcq.wptr          = 0ull;
+    ctx.kcq.fence_counter = 0u;
+    ctx.kcq.mapped        = false;
     if (ctx.kcq.ring_cpu && ctx.kcq.ring_size_dwords > 0u) {
         auto *rp = static_cast<uint32_t *>(ctx.kcq.ring_cpu);
         for (uint32_t i = 0u; i < ctx.kcq.ring_size_dwords; ++i) rp[i] = cp_p3_nop1();
-        sysmem_wmb();
     }
-    if (ctx.kcq.wb_cpu)   memset(ctx.kcq.wb_cpu, 0, kCPWBPageBytes);
+    if (ctx.kcq.wb_cpu)      memset(ctx.kcq.wb_cpu, 0, kCPWBPageBytes);
+    if (ctx.kcq.eop_mem.cpu && ctx.kcq.eop_mem.size > 0ull) {
+        memset(ctx.kcq.eop_mem.cpu, 0, static_cast<size_t>(ctx.kcq.eop_mem.size));
+    }
     if (ctx.kcq.rptr_cpu) *ctx.kcq.rptr_cpu = 0u;
 
     for (uint32_t p = 0; p < kMaxMESPipes; ++p) {
-        ctx.mes.pipe[p].sw_wptr = 0ull;
-        ctx.mes.pipe[p].enabled = false;
-        if (ctx.mes.pipe[p].wb_cpu) memset(ctx.mes.pipe[p].wb_cpu, 0, kASPageSize);
-        if (ctx.dev && ctx.mes.pipe[p].resource_1_vram.size != 0ull &&
-            ctx.mes.pipe[p].resource_1_vram.gpu_va >= ctx.gmc.vram_start) {
-            const uint64_t r1Off = ctx.mes.pipe[p].resource_1_vram.gpu_va - ctx.gmc.vram_start;
-            if (bar0_range_ok(*ctx.dev, r1Off, ctx.mes.pipe[p].resource_1_vram.size)) {
-                bar0_memset_vram(*ctx.dev, r1Off, 0u, ctx.mes.pipe[p].resource_1_vram.size);
+        MESInstance &mp = ctx.mes.pipe[p];
+        mp.sw_wptr = 0ull;
+        mp.enabled = false;
+        if (mp.wb_cpu) memset(mp.wb_cpu, 0, kASPageSize);
+        if (mp.ring_mem.cpu && mp.ring_mem.size > 0ull) {
+            memset(mp.ring_mem.cpu, 0, static_cast<size_t>(mp.ring_mem.size));
+        }
+        if (mp.eop_mem.cpu && mp.eop_mem.size > 0ull) {
+            memset(mp.eop_mem.cpu, 0, static_cast<size_t>(mp.eop_mem.size));
+        }
+        if (mp.cmd_mem.cpu && mp.cmd_mem.size > 0ull) {
+            memset(mp.cmd_mem.cpu, 0, static_cast<size_t>(mp.cmd_mem.size));
+        }
+        if (mp.sch_ctx_mem.cpu && mp.sch_ctx_mem.size > 0ull) {
+            memset(mp.sch_ctx_mem.cpu, 0, static_cast<size_t>(mp.sch_ctx_mem.size));
+        }
+        if (mp.status_fence_mem.cpu && mp.status_fence_mem.size > 0ull) {
+            memset(mp.status_fence_mem.cpu, 0, static_cast<size_t>(mp.status_fence_mem.size));
+        }
+        if (ctx.dev && mp.resource_1_vram.size != 0ull &&
+            mp.resource_1_vram.gpu_va >= ctx.gmc.vram_start) {
+            const uint64_t r1Off = mp.resource_1_vram.gpu_va - ctx.gmc.vram_start;
+            if (bar0_range_ok(*ctx.dev, r1Off, mp.resource_1_vram.size)) {
+                bar0_memset_vram(*ctx.dev, r1Off, 0u, mp.resource_1_vram.size);
                 flushedVram = true;
             }
         }
     }
+    sysmem_wmb();
     if (flushedVram && ctx.dev) {
         storeFence();
         (void)gmc_hdp_flush(*ctx.dev);
@@ -900,6 +923,30 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
             INIT_LOG("hw_resume: cp_ring_test failed (%#x)", rt);
             return rt;
         }
+        uint32_t eopFence = 0u;
+        const kern_return_t et = cp_submit_eop_test(dev, ctx.cp, 1000000u, &eopFence);
+        ctx.cpEopPassed = (et == kIOReturnSuccess);
+        if (et != kIOReturnSuccess) {
+            INIT_LOG("hw_resume: cp_submit_eop_test failed (%#x)", et);
+            return et;
+        }
+        if (ctx.gmc.vram_alloc.is_inited() && ctx.gmc.vram_alloc.bytes_free() >= 16384ull) {
+            const kern_return_t wt = cp_submit_write_data_test(dev, ctx.gmc, ctx.cp, 1000000u);
+            ctx.cpWriteDataPassed = (wt == kIOReturnSuccess);
+            if (wt != kIOReturnSuccess) {
+                INIT_LOG("hw_resume: cp_submit_write_data_test failed (%#x)", wt);
+                return wt;
+            }
+        }
+        if (static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::ComputeDispatch) &&
+            ctx.gmc.vram_alloc.is_inited() && ctx.gmc.vram_alloc.bytes_free() >= 65536ull) {
+            const kern_return_t ct = compute_dispatch_test(dev, ctx.gmc, ctx.cp, &ctx.computeResult, ctx.hsaAbi);
+            ctx.computePassed = (ct == kIOReturnSuccess);
+            if (ct != kIOReturnSuccess) {
+                INIT_LOG("hw_resume: pre-CG compute_dispatch_test (IB+EOP) failed (%#x)", ct);
+                return ct;
+            }
+        }
         if (ctx.kcq.inited && !ctx.mesFailed) {
             kern_return_t r = cp_compute_mqd_init(dev, ctx.kcq);
             if (r == kIOReturnSuccess) r = cp_compute_mqd_publish(dev, ctx.kcq);
@@ -913,6 +960,8 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
                 return kt;
             }
         }
+        INIT_LOG("hw_resume: pre-CG KGQ (ring+eop+wd+ib) & KCQ verify OK (wptr=%#llx)",
+                 (unsigned long long)ctx.cp.wptr);
     }
 
     // 5. Re-apply post-ladder power policy after all engines are verified live.
@@ -935,6 +984,26 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/false,
                                    &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             }
+        }
+        // Verify KGQ EOP + IB still retires cleanly AFTER RLC clock gating is enabled.
+        if (static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::PM4Test) &&
+            plan.enableCg && ctx.gfxOffBootDisallowed && !dev.graphicsPowerQuarantined()) {
+            uint32_t postCgFence = 0u;
+            const kern_return_t pet = cp_submit_eop_test(dev, ctx.cp, 1000000u, &postCgFence);
+            if (pet != kIOReturnSuccess) {
+                INIT_LOG("hw_resume: post-CG cp_submit_eop_test FAILED (%#x)", pet);
+                return pet;
+            }
+            if (static_cast<uint32_t>(target) >= static_cast<uint32_t>(BringupStage::ComputeDispatch) &&
+                ctx.gmc.vram_alloc.is_inited() && ctx.gmc.vram_alloc.bytes_free() >= 65536ull) {
+                const kern_return_t pct = compute_dispatch_test(dev, ctx.gmc, ctx.cp, &ctx.computeResult, ctx.hsaAbi);
+                if (pct != kIOReturnSuccess) {
+                    INIT_LOG("hw_resume: post-CG compute_dispatch_test (IB+EOP) FAILED (%#x)", pct);
+                    return pct;
+                }
+            }
+            INIT_LOG("hw_resume: post-CG KGQ (eop+ib) verify OK (wptr=%#llx)",
+                     (unsigned long long)ctx.cp.wptr);
         }
     }
 

@@ -1922,19 +1922,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     }
     if (attribute == kIOPowerAttribute) {
         const uint32_t next = static_cast<uint32_t>(value);
-        IOLockLock(fFbLock);
-        const uint32_t prev = fPowerState;
-        rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
-        IOLockUnlock(fFbLock);
-
         const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
             __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
             __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
             garnet_primary_fb_transitions_blocked(),
             true);
-        const bool goingOff = (next < 2u && prev >= 2u);
-        const bool goingOn  = (next >= 2u && prev < 2u);
-        if (goingOff && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+        IOLockLock(fFbLock);
+        const uint32_t prev = fPowerState;
+        const bool goingOff   = (next < 2u && prev >= 2u);
+        const bool goingOn    = (next >= 2u && prev < 2u);
+        const bool goingSleep = (next == 0u && prev != 0u);
+        if (goingSleep) fSleepNotified = true;
+        const bool emitWake   = (goingOn && hwAllowed && fSleepNotified);
+        if (emitWake) fSleepNotified = false;
+        rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
+        IOLockUnlock(fFbLock);
+        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+        if (goingSleep) (void)fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
+        if (goingOn && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOn, nullptr);
 
         IOLockLock(fFbLock);
         const bool wasBlank = fDpmsBlanked;
@@ -1962,8 +1967,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             scheduleVblTimerIfEnabled();
             syncUclkWatchdog();
             syncHdrExitTimer();
-            if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         }
+        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOff, nullptr);
+        if (emitWake && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
+        if (goingOn && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         return rc;
     }
 

@@ -135,12 +135,47 @@ IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService 
     IOLockLock(pmLock);
     const unsigned long prev = curPowerState;
     curPowerState = powerStateOrdinal;
+    const bool alreadySuspended = (s3Machine.state == garnet_s3::S3State::Suspended);
     IOLockUnlock(pmLock);
 
     if (s3OptIn && prev != powerStateOrdinal) {
         if (powerStateOrdinal == 0ul) {
-            (void)performS3Suspend();
+            if (!alreadySuspended) {
+                RDNA4LOG("s3: setPowerState(0) — quiescing display and suspending GPU");
+                amdgpu::runpm_set_s3_inhibit(runPm, true);
+                (void)amdgpu::runpm_ensure_awake(runPm);
+                // Tear down secondary OTG + DET before blocking system transitions.
+                rdna4dcn::autoSecondarySuspendForS3(this);
+                garnet_primary_fb_block_system_transitions(true);
+                garnet_primary_fb_drain_system_transitions();
+                garnet_primary_fb_disarm_fams2_for_sleep(this);
+                garnet_primary_fb_notify_sleep(this, true);
+                rdna4dcn::dmubHandoffSuspend();
+                IOLockLock(pmLock);
+                (void)s3Machine.on_fb_power_off();
+                IOLockUnlock(pmLock);
+                const IOReturn rc = performS3Suspend();
+                if (rc != kIOReturnSuccess) {
+                    // Unwind display, secondary, DMUB, transition block, and RunPM inhibit so a
+                    // refused suspend (e.g. low-RAM eviction OOM) never strands a black display.
+                    IOLockLock(pmLock);
+                    (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillNotSleep);
+                    (void)s3Machine.on_fb_power_on();
+                    if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
+                        __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
+                    }
+                    amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+                    IOLockUnlock(pmLock);
+                    rdna4dcn::dmubHandoffPrepareS3Resume();
+                    rdna4dcn::handoffDalDmub(this);
+                    garnet_primary_fb_resume_system_transitions();
+                    garnet_primary_fb_notify_wake(this);
+                    rdna4dcn::autoSecondaryResumeFromS3(this);
+                    amdgpu::runpm_set_s3_inhibit(runPm, false);
+                }
+            }
         } else {
+            RDNA4LOG("s3: setPowerState(1) — resuming GPU");
             (void)performS3Resume();
         }
     }
@@ -420,38 +455,14 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         return kIOReturnSuccess;
     }
     if (messageType == kIOMessageSystemWillSleep) {
+        // Defer display quiesce and GPU suspend to setPowerState(0), which XNU invokes
+        // after IOGraphicsFamily and power child GarnetPrimaryFramebuffer power down.
+        // Suspending inside WillSleep kills the GPU before IOGraphicsFamily handles
+        // WillSleep and triggers a 90 s IOGraphicsFamily ack timeout.
         amdgpu::runpm_set_s3_inhibit(runPm, true);
         (void)amdgpu::runpm_ensure_awake(runPm);
-        // Tear down secondary OTG1 + DET1 before blocking system transitions.
-        rdna4dcn::autoSecondarySuspendForS3(this);
-        garnet_primary_fb_block_system_transitions(true);
-        garnet_primary_fb_drain_system_transitions();
-        garnet_primary_fb_disarm_fams2_for_sleep(this);
-        garnet_primary_fb_notify_sleep(this, true);
-        rdna4dcn::dmubHandoffSuspend();
-        if (pmLock) IOLockLock(pmLock);
-        (void)s3Machine.on_fb_power_off();
-        if (pmLock) IOLockUnlock(pmLock);
-        const IOReturn rc = performS3Suspend();
-        if (rc != kIOReturnSuccess) {
-            // Unwind display, secondary, DMUB, transition block, and RunPM inhibit so a
-            // refused suspend (e.g. low-RAM eviction OOM) never strands a black display.
-            if (pmLock) IOLockLock(pmLock);
-            (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillNotSleep);
-            (void)s3Machine.on_fb_power_on();
-            if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
-                __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
-            }
-            amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
-            if (pmLock) IOLockUnlock(pmLock);
-            rdna4dcn::dmubHandoffPrepareS3Resume();
-            rdna4dcn::handoffDalDmub(this);
-            garnet_primary_fb_resume_system_transitions();
-            garnet_primary_fb_notify_wake(this);
-            rdna4dcn::autoSecondaryResumeFromS3(this);
-            amdgpu::runpm_set_s3_inhibit(runPm, false);
-        }
-        return rc;
+        RDNA4LOG("s3: kIOMessageSystemWillSleep — RunPM inhibited, deferring suspend to setPowerState(0)");
+        return kIOReturnSuccess;
     }
     if (messageType == kIOMessageSystemWillNotSleep) {
         garnet_s3::WillNotSleepAction act = garnet_s3::WillNotSleepAction::ResumeTransitionsOnly;
@@ -721,13 +732,11 @@ IOReturn GarnetDriver::performS3Resume() {
         }
 
         amdgpu::vcn5::resume(bringup, /*hwReset=*/true);
-        amdgpu::n1c_timeline_s3_resume();
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
     }
     (void)s3Machine.mark_restored();
     (void)s3Machine.finish_wake();
     (void)s3Machine.on_fb_power_on();
-    amdgpu::n1c_pm_resume_open();
     if (telemThmBaseDw != 0u && mmioBase != nullptr && !devCtx.graphicsPowerQuarantined()) {
         __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
     }
@@ -744,12 +753,22 @@ IOReturn GarnetDriver::performS3Resume() {
     setProperty("Garnet,S3Status", "ok");
     IOLockUnlock(pmLock);
 
+    // Bring up cold DCN primary & secondary displays BEFORE resuming UMQs and opening
+    // the userspace submission barrier so 4K@160Hz cold-bringup runs free of GPU/UMQ
+    // memory-fabric contention (userspace waiters sleep cleanly in ScopedPmAccess until
+    // n1c_pm_resume_open() wakes them immediately below).
     rdna4dcn::s3ResetHwIrqCache(this);
     garnet_primary_fb_resume_system_transitions();
     rdna4dcn::dmubHandoffPrepareS3Resume();
     rdna4dcn::handoffDalDmub(this);
     garnet_primary_fb_notify_wake(this);
     rdna4dcn::autoSecondaryResumeFromS3(this);
+
+    {
+        amdgpu::ScopedGfxOffGuard umqResumeGuard(devCtx);
+        amdgpu::n1c_timeline_s3_resume();
+    }
+    amdgpu::n1c_pm_resume_open();
     RDNA4LOG("s3: resume complete (restored %llu MiB, aborted=%u)",
              (unsigned long long)(restoredBytes >> 20), abortedS3 ? 1u : 0u);
     return kIOReturnSuccess;
