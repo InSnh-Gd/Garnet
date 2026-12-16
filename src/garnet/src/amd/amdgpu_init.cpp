@@ -13,6 +13,7 @@
 
 #include "../fw/fw_table.h"
 #include "amdgpu_init.h"
+#include "amdgpu_ip_dispatch.hpp"
 #include "amdgpu_log.h"
 #include "amdgpu_ucode_extract.h"
 #include "amdgpu_ucode_psp.h"
@@ -224,6 +225,10 @@ kern_return_t bringup_ip_discovery(BringupContext &ctx) {
     if (!(ctx.dev->ip.isResolved(IPBlock::MP0) && ctx.dev->ip.isResolved(IPBlock::GC))) {
         return kIOReturnNotReady;
     }
+    if (ctx.v030IpDispatchActive) {
+        const kern_return_t dr = ip_dispatch_run_early_init(ctx);
+        if (dr != kIOReturnSuccess) return dr;
+    }
     (void)init_nbif_doorbells(ctx);
     return kIOReturnSuccess;
 }
@@ -246,8 +251,15 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         return ih_init_full(dev, ctx.ih);
     }
 
-    case BringupStage::GMCInit:
+    case BringupStage::GMCInit: {
+        if (ctx.v030IpDispatchActive) {
+            if (const auto *ops = ctx.v030IpOps.get(garnet::v030::IpBlockKind::kGmc)) {
+                return static_cast<kern_return_t>(ops->hwInit(&ctx, 0u));
+            }
+            return kIOReturnUnsupported;
+        }
         return gmc_init(dev, ctx.gmc);
+    }
 
     case BringupStage::PSPInit: {
         if (ctx.adoptProvisioned) {
@@ -379,7 +391,14 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
     case BringupStage::MESInit: {
         const kern_return_t gr = ensure_gfxhub_gart(ctx);
         if (gr != kIOReturnSuccess) return gr;
-        const kern_return_t r = mes_init_full(dev, ctx.psp, ctx.gmc, ctx.mes);
+        kern_return_t r = kIOReturnUnsupported;
+        if (ctx.v030IpDispatchActive) {
+            if (const auto *ops = ctx.v030IpOps.get(garnet::v030::IpBlockKind::kMes)) {
+                r = static_cast<kern_return_t>(ops->hwInit(&ctx, 0u));
+            }
+        } else {
+            r = mes_init_full(dev, ctx.psp, ctx.gmc, ctx.mes);
+        }
         if (r != kIOReturnSuccess) {
             ctx.mesFailed = true;
             if (ctx.mesNonFatal) {
@@ -394,13 +413,26 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
     case BringupStage::GFXInit: {
         const kern_return_t gr = ensure_gfxhub_gart(ctx);
         if (gr != kIOReturnSuccess) return gr;
+        if (ctx.v030IpDispatchActive) {
+            if (const auto *ops = ctx.v030IpOps.get(garnet::v030::IpBlockKind::kGfx)) {
+                return static_cast<kern_return_t>(ops->hwInit(&ctx, 0u));
+            }
+            return kIOReturnUnsupported;
+        }
         return gfx_constants_init(dev, ctx.gfx);
     }
 
     case BringupStage::SDMAInit: {
         const kern_return_t gr = ensure_gfxhub_gart(ctx);
         if (gr != kIOReturnSuccess) return gr;
-        const kern_return_t r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
+        kern_return_t r = kIOReturnUnsupported;
+        if (ctx.v030IpDispatchActive) {
+            if (const auto *ops = ctx.v030IpOps.get(garnet::v030::IpBlockKind::kSdma)) {
+                r = static_cast<kern_return_t>(ops->hwInit(&ctx, 0u));
+            }
+        } else {
+            r = sdma_init_full(dev, ctx.psp, ctx.gmc, ctx.sdma);
+        }
         if (r != kIOReturnSuccess) return r;
         rdna4_sdmadcc_reset();
         rdna4_sdmadcc_default();

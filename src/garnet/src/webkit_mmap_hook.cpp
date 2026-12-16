@@ -12,12 +12,19 @@
 
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"
+#include "../v030/garnet_webkit_prologue_pure.h"
 #include "amd/native_s1c.h"
 #include "amd/rdna4_log.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <i386/machine_routines.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include <sys/fcntl.h>
 #include <sys/mount.h>
@@ -54,13 +61,18 @@ using ProcBestNameFn     = const char *(*)(proc_t p);
 using MpRendezvousFn     = void (*)(void (*action_func)(void *), void *arg);
 
 constexpr char   kKernelPath[]        = "/System/Library/Kernels/kernel";
+constexpr char   kMetalBundlePath[]   = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
+constexpr char   kGarnetAnchorId[]    = "org.garnet.code-signing";
 constexpr size_t kHeaderReadBytes     = 64u * 1024u;
 constexpr size_t kSymChunkBytes       = 64u * 1024u;
 
-garnet_webkit::HookStatus      gStatus         = garnet_webkit::HookStatus::kNotEvaluated;
-garnet_webkit::ResolvedTargets gTargets        {};
-garnet_webkit::DecodedPrologue gPrologue       {};
-MacFileCheckMmapFn             gOrigMmap       = nullptr;
+garnet_webkit::HookStatus             gStatus          = garnet_webkit::HookStatus::kNotEvaluated;
+garnet_webkit::ResolvedTargets        gTargets         {};
+garnet_webkit::DecodedPrologue        gPrologue        {};
+garnet::v030::AdaptiveWebKitHookMachine gAdaptiveMachine {};
+bool                                  gProloguesOn     = true;
+bool                                  gAmfiAnchorSeen  = false;
+MacFileCheckMmapFn                    gOrigMmap        = nullptr;
 FgGetVnodeFn                   gFgGetVnode     = nullptr;
 ProcBestNameFn                 gProcBestName   = nullptr;
 MpRendezvousFn                 gMpRendezvous   = nullptr;
@@ -313,6 +325,97 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
     return r;
 }
 
+bool amfi_loaded_anchors_has_garnet(OSObject *anchorsObj) {
+    if (!anchorsObj) return false;
+    if (auto *dict = OSDynamicCast(OSDictionary, anchorsObj)) {
+        return dict->getObject(kGarnetAnchorId) != nullptr;
+    }
+    if (auto *arr = OSDynamicCast(OSArray, anchorsObj)) {
+        const unsigned int count = arr->getCount();
+        for (unsigned int i = 0u; i < count; ++i) {
+            if (auto *entry = OSDynamicCast(OSDictionary, arr->getObject(i))) {
+                if (auto *idStr = OSDynamicCast(OSString, entry->getObject("ID"))) {
+                    if (idStr->isEqualTo(kGarnetAnchorId)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool probe_metal_bundle_root_attrs() {
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return false;
+    vnode_t vp = nullptr;
+    if (vnode_open(kMetalBundlePath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        return false;
+    }
+    bool ok = false;
+    if (vnode_isreg(vp) != 0) {
+        struct vnode_attr va {};
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        if (vnode_getattr(vp, &va, ctx) == 0 &&
+            VATTR_IS_SUPPORTED(&va, va_uid) &&
+            VATTR_IS_SUPPORTED(&va, va_mode)) {
+            ok = garnet::v030::is_safe_root_binary_attrs(
+                true, static_cast<uint32_t>(va.va_uid), static_cast<uint32_t>(va.va_mode));
+        }
+    }
+    vnode_close(vp, FREAD, ctx);
+    return ok;
+}
+
+// Honest IORegistry + VFS probe for AMFIAnchor native clearance.
+// Never synthesizes Seatbelt clearance unless AMFIAnchor explicitly publishes
+// verified SeatbeltAllowsWebKit / SeatbeltAllowsVtXpc properties.
+garnet::v030::AmfiClearanceProbe probe_amfi_native_clearance() {
+    garnet::v030::AmfiClearanceProbe p {};
+    p.probeCompleted = true;
+
+    OSDictionary *match = IOService::serviceMatching("AMFIAnchor");
+    if (!match) return p;
+
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return p;
+
+    while (OSObject *obj = it->getNextObject()) {
+        auto *svc = OSDynamicCast(IOService, obj);
+        if (!svc) continue;
+
+        OSObject *stObj     = svc->copyProperty("InstallStatus");
+        OSObject *readyObj  = svc->copyProperty("AnchorReady");
+        OSObject *loadedObj = svc->copyProperty("LoadedAnchors");
+        OSObject *sbWkObj   = svc->copyProperty("SeatbeltAllowsWebKit");
+        OSObject *sbVtObj   = svc->copyProperty("SeatbeltAllowsVtXpc");
+
+        const auto *stNum = OSDynamicCast(OSNumber, stObj);
+        const bool installOk = (stNum != nullptr && stNum->unsigned32BitValue() == 1u);
+        const bool readyOk   = (readyObj == kOSBooleanTrue);
+        const bool anchorOk  = (loadedObj == nullptr) || amfi_loaded_anchors_has_garnet(loadedObj);
+
+        if (installOk && readyOk && anchorOk) {
+            p.amfiAnchorActive      = true;
+            p.bundleSignaturesValid = probe_metal_bundle_root_attrs();
+            p.seatbeltAllowsWebKit  = (sbWkObj == kOSBooleanTrue);
+            p.seatbeltAllowsVtXpc   = (sbVtObj == kOSBooleanTrue);
+        }
+
+        if (stObj)     stObj->release();
+        if (readyObj)  readyObj->release();
+        if (loadedObj) loadedObj->release();
+        if (sbWkObj)   sbWkObj->release();
+        if (sbVtObj)   sbVtObj->release();
+
+        if (p.amfiAnchorActive) break;
+    }
+    it->release();
+    gAmfiAnchorSeen = p.amfiAnchorActive;
+    return p;
+}
+
 void publish_telemetry(IOService *owner) {
     if (!owner) return;
     const char *stName = garnet_webkit::status_name(gStatus);
@@ -323,6 +426,19 @@ void publish_telemetry(IOService *owner) {
     owner->setProperty("Garnet,WebKitMmapPrologueBytes",
                        static_cast<uint64_t>(gPrologue.len), 32);
     owner->setProperty("Garnet,WebKitMmapRendezvous", gMpRendezvous != nullptr);
+
+    // Additive v030 multi-prologue & AMFIAnchor adaptive state telemetry.
+    const auto telem = gAdaptiveMachine.telemetry();
+    owner->setProperty("Garnet,WebKitProloguesEnabled", gProloguesOn);
+    owner->setProperty("Garnet,WebKitAdaptiveState",
+                       gProloguesOn ? garnet::v030::adaptive_hook_state_name(telem.state) : "legacy-fallback");
+    owner->setProperty("Garnet,WebKitPrologueProfile",
+                       gProloguesOn ? garnet::v030::prologue_profile_name(telem.prologueProfile) : "legacy");
+    owner->setProperty("Garnet,WebKitDarwinMajor",
+                       static_cast<uint64_t>(version_major > 0 ? version_major : 0), 32);
+    owner->setProperty("Garnet,WebKitAmfiAnchorActive", gAmfiAnchorSeen);
+    owner->setProperty("Garnet,WebKitAmfiAutoSkipped",
+                       gStatus == garnet_webkit::HookStatus::kAutoSkippedAmfiNative);
 }
 
 void install_impl(IOService *owner, bool isRetry) {
@@ -334,17 +450,67 @@ void install_impl(IOService *owner, bool isRetry) {
 
     uint32_t argVal = 1u;
     const bool present = PE_parse_boot_argn("garnet-webkitgpu", &argVal, sizeof(argVal)) != FALSE;
+    uint32_t gvaVal = 1u;
+    const bool gvaPresent = PE_parse_boot_argn("garnet-gva", &gvaVal, sizeof(gvaVal)) != FALSE;
+    uint32_t prolVal = 1u;
+    const bool prolPresent = PE_parse_boot_argn("garnet-webkit-prologues", &prolVal, sizeof(prolVal)) != FALSE;
+    gProloguesOn = prologues_boot_enabled(prolPresent, prolVal);
+
     if (!enabled_by_boot_arg(present, argVal)) {
         __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
+        if (gProloguesOn) {
+            garnet::v030::BootHookConfig cfg {};
+            cfg.webkitBootArgPresent = present;
+            cfg.webkitBootArgVal     = argVal;
+            cfg.gvaBootArgPresent    = gvaPresent;
+            cfg.gvaBootArgVal        = gvaVal;
+            (void)gAdaptiveMachine.configure(
+                garnet::v030::DarwinVersion {
+                    static_cast<uint16_t>(version_major > 0 ? version_major : 0),
+                    static_cast<uint16_t>(version_minor > 0 ? version_minor : 0),
+                    static_cast<uint16_t>(version_revision > 0 ? version_revision : 0) },
+                cfg);
+        }
         gStatus = HookStatus::kDisabledByBootArg;
         amdgpu::rdna4_logf("Garnet: webkit-mmap: disabled by boot-arg garnet-webkitgpu=0\n");
         publish_telemetry(owner);
         return;
     }
 
-    uint32_t gvaVal = 1u;
-    const bool gvaPresent = PE_parse_boot_argn("garnet-gva", &gvaVal, sizeof(gvaVal)) != FALSE;
     const bool vtMmapOn = vt_xpc_mmap_boot_enabled(present, argVal, gvaPresent, gvaVal);
+
+    if (gProloguesOn) {
+        garnet::v030::BootHookConfig cfg {};
+        cfg.webkitBootArgPresent = present;
+        cfg.webkitBootArgVal     = argVal;
+        cfg.gvaBootArgPresent    = gvaPresent;
+        cfg.gvaBootArgVal        = gvaVal;
+        const garnet::v030::DarwinVersion dv {
+            static_cast<uint16_t>(version_major > 0 ? version_major : 0),
+            static_cast<uint16_t>(version_minor > 0 ? version_minor : 0),
+            static_cast<uint16_t>(version_revision > 0 ? version_revision : 0)
+        };
+        const auto cfgSt = gAdaptiveMachine.configure(dv, cfg);
+        if (cfgSt == garnet::v030::AdaptiveHookState::kUnsupportedDarwin) {
+            gStatus = HookStatus::kUnsupportedDarwin;
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: Darwin %u.%u.%u unsupported by multi-prologue decoder; failing closed\n",
+                               static_cast<unsigned>(dv.major),
+                               static_cast<unsigned>(dv.minor),
+                               static_cast<unsigned>(dv.patch));
+            publish_telemetry(owner);
+            return;
+        }
+        const auto probe = probe_amfi_native_clearance();
+        const auto action = gAdaptiveMachine.applyAmfiProbe(probe);
+        if (action == garnet::v030::HookPatchAction::kNone &&
+            gAdaptiveMachine.state() == garnet::v030::AdaptiveHookState::kAutoSkippedAmfiNative) {
+            __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
+            gStatus = HookStatus::kAutoSkippedAmfiNative;
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: AMFIAnchor native clearance confirmed; auto-skipping kernel text patch\n");
+            publish_telemetry(owner);
+            return;
+        }
+    }
 
     DiskSymbols disk {};
     const HookStatus symSt = read_disk_kernel_symbols(disk);
@@ -378,36 +544,63 @@ void install_impl(IOService *owner, bool isRetry) {
         return;
     }
 
-    const uint8_t *targetCode = reinterpret_cast<const uint8_t *>(gTargets.macFileCheckMmap);
-    if (!decode_safe_prologue(targetCode, kMaxPrologueBytes, gPrologue)) {
-        gStatus = HookStatus::kUnsupportedPrologue;
-        amdgpu::rdna4_logf("Garnet: webkit-mmap: unsupported _mac_file_check_mmap prologue at %#llx "
-                           "(first4=%02x %02x %02x %02x); inactive\n",
-                           static_cast<unsigned long long>(gTargets.macFileCheckMmap),
-                           targetCode[0], targetCode[1], targetCode[2], targetCode[3]);
-        publish_telemetry(owner);
-        return;
-    }
-
-    uint8_t trampBytes[kTrampolineCapBytes] {};
-    size_t trampLen = 0u;
-    uint8_t detourBytes[kMaxPrologueBytes] {};
-    const uint64_t resumeAddr = gTargets.macFileCheckMmap + gPrologue.len;
-    const uint64_t hookAddr   = reinterpret_cast<uint64_t>(&hooked_mac_file_check_mmap);
-    if (!encode_trampoline(trampBytes, sizeof(trampBytes), gPrologue, resumeAddr, trampLen) ||
-        !encode_detour(detourBytes, sizeof(detourBytes), gPrologue.len, hookAddr)) {
-        gStatus = HookStatus::kUnsupportedPrologue;
-        publish_telemetry(owner);
-        return;
-    }
-
     // Fail closed if mp_rendezvous_no_intrs is unavailable: never byte-patch live
     // kernel __TEXT on a single CPU while peer cores execute _mac_file_check_mmap.
     if (gTargets.mpRendezvousNoIntrs == 0ULL) {
+        if (gProloguesOn) {
+            (void)gAdaptiveMachine.commitProloguePatch(nullptr, 0u, false);
+        }
         gStatus = HookStatus::kSymbolsMissing;
         amdgpu::rdna4_logf("Garnet: webkit-mmap: mp_rendezvous_no_intrs unavailable; failing closed\n");
         publish_telemetry(owner);
         return;
+    }
+
+    const uint8_t *targetCode = reinterpret_cast<const uint8_t *>(gTargets.macFileCheckMmap);
+    uint8_t trampBytes[kTrampolineCapBytes] {};
+    size_t trampLen = 0u;
+    uint8_t detourBytes[kMaxPrologueBytes] {};
+    const uint64_t hookAddr = reinterpret_cast<uint64_t>(&hooked_mac_file_check_mmap);
+
+    if (gProloguesOn) {
+        if (!gAdaptiveMachine.commitProloguePatch(targetCode, kMaxPrologueBytes, true)) {
+            gStatus = HookStatus::kUnsupportedPrologue;
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: multi-prologue decode failed at %#llx "
+                               "(darwin=%d first4=%02x %02x %02x %02x); inactive\n",
+                               static_cast<unsigned long long>(gTargets.macFileCheckMmap),
+                               version_major,
+                               targetCode[0], targetCode[1], targetCode[2], targetCode[3]);
+            publish_telemetry(owner);
+            return;
+        }
+        const auto &mp = gAdaptiveMachine.prologue();
+        gPrologue.len = mp.len;
+        memcpy(gPrologue.bytes, mp.bytes, mp.len);
+        const uint64_t resumeAddr = gTargets.macFileCheckMmap + mp.len;
+        if (!garnet::v030::encode_trampoline(trampBytes, sizeof(trampBytes), mp, resumeAddr, trampLen) ||
+            !garnet::v030::encode_detour(detourBytes, sizeof(detourBytes), mp.len, hookAddr)) {
+            (void)gAdaptiveMachine.disarm();
+            gStatus = HookStatus::kUnsupportedPrologue;
+            publish_telemetry(owner);
+            return;
+        }
+    } else {
+        if (!decode_safe_prologue(targetCode, kMaxPrologueBytes, gPrologue)) {
+            gStatus = HookStatus::kUnsupportedPrologue;
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: unsupported _mac_file_check_mmap prologue at %#llx "
+                               "(first4=%02x %02x %02x %02x); inactive\n",
+                               static_cast<unsigned long long>(gTargets.macFileCheckMmap),
+                               targetCode[0], targetCode[1], targetCode[2], targetCode[3]);
+            publish_telemetry(owner);
+            return;
+        }
+        const uint64_t resumeAddr = gTargets.macFileCheckMmap + gPrologue.len;
+        if (!encode_trampoline(trampBytes, sizeof(trampBytes), gPrologue, resumeAddr, trampLen) ||
+            !encode_detour(detourBytes, sizeof(detourBytes), gPrologue.len, hookAddr)) {
+            gStatus = HookStatus::kUnsupportedPrologue;
+            publish_telemetry(owner);
+            return;
+        }
     }
 
     gFgGetVnode   = reinterpret_cast<FgGetVnodeFn>(gTargets.fgGetVnode);
@@ -426,6 +619,7 @@ void install_impl(IOService *owner, bool isRetry) {
     __atomic_store_n(&gUninstalling, 0u, __ATOMIC_RELEASE);
     if (!patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
                                detourBytes, gPrologue.len)) {
+        if (gProloguesOn) (void)gAdaptiveMachine.disarm();
         gStatus = HookStatus::kSymbolsMissing;
         publish_telemetry(owner);
         return;
@@ -434,10 +628,13 @@ void install_impl(IOService *owner, bool isRetry) {
     __atomic_store_n(&gInstalled, 1u, __ATOMIC_RELEASE);
     gStatus = HookStatus::kInstalled;
     amdgpu::rdna4_logf("Garnet: webkit-mmap: installed on _mac_file_check_mmap=%#llx "
-                       "(slide=%#llx, prologue=%zuB, smp_rendezvous=%u, vt_gva=%u)\n",
+                       "(slide=%#llx, prologue=%zuB, profile=%s, darwin=%d, smp_rendezvous=%u, vt_gva=%u)\n",
                        static_cast<unsigned long long>(gTargets.macFileCheckMmap),
                        static_cast<unsigned long long>(gTargets.slide),
-                       gPrologue.len, gMpRendezvous ? 1u : 0u, vtMmapOn ? 1u : 0u);
+                       gPrologue.len,
+                       gProloguesOn ? garnet::v030::prologue_profile_name(gAdaptiveMachine.prologue().profile) : "legacy",
+                       version_major,
+                       gMpRendezvous ? 1u : 0u, vtMmapOn ? 1u : 0u);
     publish_telemetry(owner);
 }
 
@@ -457,6 +654,7 @@ void retry_deferred(IOService *owner) {
 
 void uninstall() {
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) == 0u) {
+        if (gProloguesOn) (void)gAdaptiveMachine.disarm();
         if (gStatus == HookStatus::kDeferredRootMount) {
             gStatus = HookStatus::kUninstalled;
         }
@@ -482,12 +680,39 @@ void uninstall() {
     }
 
     __atomic_store_n(&gInstalled, 0u, __ATOMIC_RELEASE);
+    if (gProloguesOn) (void)gAdaptiveMachine.disarm();
     gStatus = HookStatus::kUninstalled;
     amdgpu::rdna4_logf("Garnet: webkit-mmap: restored _mac_file_check_mmap "
                        "(allowed=%llu, vtxpc_allowed=%llu, passed_deny=%llu)\n",
                        static_cast<unsigned long long>(__atomic_load_n(&gAllowCount, __ATOMIC_RELAXED)),
                        static_cast<unsigned long long>(__atomic_load_n(&gVtXpcAllowCnt, __ATOMIC_RELAXED)),
                        static_cast<unsigned long long>(__atomic_load_n(&gPassDenyCount, __ATOMIC_RELAXED)));
+}
+
+void reevaluate_amfi_clearance(IOService *owner) {
+    if (!gProloguesOn) return;
+    const auto probe = probe_amfi_native_clearance();
+    const auto action = gAdaptiveMachine.applyAmfiProbe(probe);
+    if (action == garnet::v030::HookPatchAction::kRemovePatch &&
+        __atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUninstalling, 1u, __ATOMIC_RELEASE);
+        if (gTargets.macFileCheckMmap != 0ULL && gPrologue.len >= kMinDetourBytes) {
+            (void)patch_kernel_text_smp(static_cast<uintptr_t>(gTargets.macFileCheckMmap),
+                                        gPrologue.bytes, gPrologue.len);
+        }
+        while (__atomic_load_n(&gActiveCalls, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(1);
+        }
+        IOSleep(50);
+        while (__atomic_load_n(&gActiveCalls, __ATOMIC_ACQUIRE) != 0u) {
+            IOSleep(1);
+        }
+        __atomic_store_n(&gInstalled, 0u, __ATOMIC_RELEASE);
+        gStatus = HookStatus::kAutoSkippedAmfiNative;
+        amdgpu::rdna4_logf("Garnet: webkit-mmap: AMFIAnchor native clearance confirmed post-boot; removed kernel text patch\n");
+    }
+    publish_telemetry(owner);
 }
 
 void set_vt_xpc_mmap(bool enabled) {

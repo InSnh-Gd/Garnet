@@ -39,6 +39,20 @@ enum class AllocStatus : uint32_t {
     kInvalidHandle,
 };
 
+inline const char *alloc_status_name(AllocStatus s) {
+    switch (s) {
+    case AllocStatus::kOk:             return "ok";
+    case AllocStatus::kNotInitialized: return "not-initialized";
+    case AllocStatus::kInvalidArg:     return "invalid-arg";
+    case AllocStatus::kTooLarge:       return "too-large";
+    case AllocStatus::kOutOfMemory:    return "out-of-memory";
+    case AllocStatus::kOverlap:        return "overlap";
+    case AllocStatus::kDoubleFree:     return "double-free";
+    case AllocStatus::kInvalidHandle:  return "invalid-handle";
+    }
+    return "unknown";
+}
+
 namespace detail {
 
 constexpr bool is_pow2_u64(uint64_t v) {
@@ -228,7 +242,19 @@ public:
         totalChunks_  = 0u;
         freeChunkTop_ = 0u;
         for (uint32_t i = 0u; i < MaxChunks; ++i) {
-            chunks_[i] = Chunk {};
+            Chunk &c = chunks_[i];
+            for (uint32_t w = 0u; w < kL0Words; ++w) c.l0[w] = 0ull;
+            for (uint32_t w = 0u; w < kL1Words; ++w) c.l1[w] = 0ull;
+            for (uint32_t s = 0u; s < kMaxSlotsPerChunk; ++s) c.slotGen[s] = 0u;
+            c.l2         = 0u;
+            c.generation = 0u;
+            c.totalSlots = 0u;
+            c.usedSlots  = 0u;
+            c.prevChunk  = kInvalidChunk;
+            c.nextChunk  = kInvalidChunk;
+            c.bucketIdx  = 0u;
+            c.active     = false;
+            c.inList     = false;
             freeChunkStack_[i] = 0u;
         }
         for (uint32_t b = 0u; b < kNumSlabBuckets; ++b) {
@@ -421,8 +447,7 @@ public:
         return AllocStatus::kOk;
     }
 
-    SlabTelemetry telemetry() const {
-        SlabTelemetry t {};
+    void telemetryInto(SlabTelemetry &t) const {
         t.arenaBytes              = arenaSize_;
         t.chunkBytes              = chunkBytes_;
         t.totalChunks             = totalChunks_;
@@ -452,8 +477,18 @@ public:
         for (uint32_t b = 0u; b < kNumSlabBuckets; ++b) {
             t.buckets[b] = bucketStats_[b];
         }
+    }
+
+    SlabTelemetry telemetry() const {
+        SlabTelemetry t {};
+        telemetryInto(t);
         return t;
     }
+
+    uint64_t arenaBytes() const { return arenaSize_; }
+    uint64_t allocatedBytesLive() const { return allocatedBytesLive_; }
+    uint64_t doubleFreeRejects() const { return doubleFreeRejects_; }
+    uint64_t invalidFreeRejects() const { return invalidFreeRejects_; }
 
 private:
     void activateChunk(uint32_t chunkIdx, uint32_t bucketIdx, uint32_t shift) {

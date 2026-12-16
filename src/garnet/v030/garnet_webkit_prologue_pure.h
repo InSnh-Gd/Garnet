@@ -14,7 +14,8 @@ namespace garnet::v030 {
 
 constexpr uint16_t kDarwinMacOs15Major    = 24u;
 constexpr uint16_t kDarwinMacOs26Major    = 25u;
-constexpr uint64_t kKernelCanonicalMin    = 0xFFFFFF8000000000ull;
+constexpr uint64_t kKextCanonicalMin      = 0xFFFFFF7F80000000ull; // x86_64 macOS KEXT __TEXT base
+constexpr uint64_t kKernelCanonicalMin    = 0xFFFFFF8000000000ull; // x86_64 XNU kernel __TEXT base
 
 constexpr size_t   kMinDetourBytes        = 14u; // FF 25 00 00 00 00 <u64 target>
 constexpr size_t   kMaxPrologueBytes      = 32u;
@@ -33,6 +34,10 @@ constexpr bool is_supported_darwin_version(DarwinVersion v) {
 
 constexpr bool is_kernel_canonical_addr(uint64_t addr) {
     return addr >= kKernelCanonicalMin;
+}
+
+constexpr bool is_kext_or_kernel_addr(uint64_t addr) {
+    return addr >= kKextCanonicalMin;
 }
 
 enum class PrologueProfile : uint8_t {
@@ -352,7 +357,7 @@ inline bool decode_multi_prologue(const uint8_t *code, size_t avail,
 
 inline bool encode_detour(uint8_t *out, size_t outCap, size_t prologueLen, uint64_t hookTarget) {
     if (!out || prologueLen < kMinDetourBytes || prologueLen > kMaxPrologueBytes ||
-        prologueLen > outCap || !is_kernel_canonical_addr(hookTarget)) {
+        prologueLen > outCap || !is_kext_or_kernel_addr(hookTarget)) {
         return false;
     }
     out[0] = 0xFFu;

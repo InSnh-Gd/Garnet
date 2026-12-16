@@ -81,6 +81,7 @@ TESTS += $(BUILD)/garnet_ioaccel_res_pure_test
 TESTS += $(BUILD)/garnet_dma_mapper_pure_test
 TESTS += $(BUILD)/display_vm_test
 TESTS += $(BUILD)/sdma_tiled_test
+TESTS += $(BUILD)/v030_kern_wire_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -558,5 +559,8 @@ $(BUILD)/display_vm_test: display_vm_test.cpp $(SRC)/amd/garnet_display_vm_pure.
 
 $(BUILD)/sdma_tiled_test: sdma_tiled_test.cpp $(SRC)/amd/sdma_tiled_pure.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
+
+$(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 test: all

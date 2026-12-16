@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Host ASan+UBSan integration tests for Track 2 (v030 kernel wiring):
+//   1. amdgpu_ip_dispatch_pure.h (boot-arg kill-switch, IPBaseTable -> IpVersionSet,
+//      multi-GPU registry, table-driven ops dispatch, GFX 13.x fail-closed).
+//   2. garnet_vram_slab_bridge_pure.h (boot-arg kill-switch, Small-BAR & Full-BAR
+//      arena planning, VRAMAllocation packing/unpacking, ABA double-free guards,
+//      >64 MiB range fallback, slab+range free-bytes parity, coalescing <4 GiB
+//      LowVaMapTrackerT reserve/carve/release).
+//   3. webkit_mmap_hook_pure.h + garnet_webkit_prologue_pure.h (boot-arg kill-switch,
+//      Darwin 24/25 multi-prologue decode + AMFIAnchor auto-skip state machine +
+//      BootKC deferred root-mount interplay).
+
+#include "amd/amdgpu_ip_dispatch_pure.h"
+#include "amd/garnet_vram_slab_bridge_pure.h"
+#include "webkit_mmap_hook_pure.h"
+#include "../v030/garnet_webkit_prologue_pure.h"
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+static int gPassed = 0;
+static int gFailed = 0;
+
+static void check(const char *name, bool cond) {
+    if (cond) {
+        ++gPassed;
+    } else {
+        ++gFailed;
+        std::printf("FAIL: %s\n", name);
+    }
+}
+
+static void test_ip_dispatch_bridge() {
+    using namespace amdgpu::ip_dispatch;
+    using namespace garnet::v030;
+
+    // 1. Boot-arg kill-switch (default-ON unless garnet-ip-dispatch=0)
+    check("ip_dispatch default ON when boot-arg absent", boot_enabled(false, 0u));
+    check("ip_dispatch ON when garnet-ip-dispatch=1", boot_enabled(true, 1u));
+    check("ip_dispatch OFF when garnet-ip-dispatch=0", !boot_enabled(true, 0u));
+
+    // 2. Navi 48 (0x7550) IPBaseTable -> IpVersionSet & VramGeometry
+    amdgpu::IPBaseTable n48Ip {};
+    n48Ip.set(amdgpu::IPBlock::GC, 0x1000u);
+    n48Ip.set(amdgpu::IPBlock::GMC, 0x2000u);
+    n48Ip.set(amdgpu::IPBlock::SDMA0, 0x3000u);
+    n48Ip.set(amdgpu::IPBlock::VCN, 0x4000u);
+    n48Ip.set(amdgpu::IPBlock::DMU, 0x5000u);
+    n48Ip.setVersion(amdgpu::IPBlock::GC,    amdgpu::IPVersion { 12u, 0u, 1u });
+    n48Ip.setVersion(amdgpu::IPBlock::GMC,   amdgpu::IPVersion { 12u, 0u, 0u });
+    n48Ip.setVersion(amdgpu::IPBlock::SDMA0, amdgpu::IPVersion { 7u,  0u, 1u });
+    n48Ip.setVersion(amdgpu::IPBlock::VCN,   amdgpu::IPVersion { 5u,  0u, 0u });
+    n48Ip.setVersion(amdgpu::IPBlock::DMU,   amdgpu::IPVersion { 4u,  0u, 1u });
+
+    const IpVersionSet n48Vers = build_ip_version_set(n48Ip, /*hasActiveVcn=*/true, /*hasDcn=*/true);
+    check("Navi 48 GC 12.0.1 mapped with RDNA4 integrated MES 12.1.0",
+          n48Vers.get(IpBlockKind::kGfx)  == IpVersion { 12u, 0u, 1u } &&
+          n48Vers.get(IpBlockKind::kGmc)  == IpVersion { 12u, 0u, 0u } &&
+          n48Vers.get(IpBlockKind::kMes)  == IpVersion { 12u, 1u, 0u } &&
+          n48Vers.get(IpBlockKind::kSdma) == IpVersion { 7u,  0u, 1u } &&
+          n48Vers.get(IpBlockKind::kVcn)  == IpVersion { 5u,  0u, 0u } &&
+          n48Vers.get(IpBlockKind::kDcn)  == IpVersion { 4u,  0u, 1u });
+
+    const SkuInfo *n48Sku = lookup_sku(kVendorAmd, 0x7550u, 0xC0u);
+    const SkuInfo *r9700Sku = lookup_sku(kVendorAmd, 0x7551u, 0xC0u);
+    const SkuInfo *n44Sku = lookup_sku(kVendorAmd, 0x7590u, 0xC0u);
+    check("RDNA 4 SKU table resolves Navi 48 (0x7550), AI PRO R9700 (0x7551), Navi 44 (0x7590)",
+          n48Sku != nullptr && r9700Sku != nullptr && n44Sku != nullptr);
+
+    const VramGeometry n48FullBar = build_vram_geometry(
+        16ull << 30, 16ull << 30, 0x8000000000ull, 16ull << 30, n48Sku);
+    check("Navi 48 Full-BAR geometry sets rebarFull=true",
+          n48FullBar.rebarFull && n48FullBar.totalBytes == (16ull << 30) &&
+          n48FullBar.visibleBytes == (16ull << 30) && n48FullBar.highBytes == 0ull);
+
+    const VramGeometry n44SmallBar = build_vram_geometry(
+        8ull << 30, 256ull << 20, 0x8000000000ull, 256ull << 20, n44Sku);
+    check("Navi 44 Small-BAR geometry sets rebarFull=false and splits highBytes",
+          !n44SmallBar.rebarFull && n44SmallBar.totalBytes == (8ull << 30) &&
+          n44SmallBar.visibleBytes == (256ull << 20) &&
+          n44SmallBar.highBytes == ((8ull << 30) - (256ull << 20)));
+
+    // 3. Multi-GPU GarnetEngineRegistry + table-driven ops dispatch (Navi 48 + R9700 + Navi 44)
+    auto reg = std::make_unique<GarnetEngineRegistry>();
+    auto tbl = std::make_unique<IpDispatchTable>();
+
+    static uint32_t gEarlyCalls = 0u;
+    gEarlyCalls = 0u;
+    auto dummyEarly = [](void *, uint32_t) -> int32_t { ++gEarlyCalls; return 0; };
+    auto dummyOp    = [](void *, uint32_t) -> int32_t { return 0; };
+
+    static const IpBlockOps kGfx12_0_0 { IpBackendId::kGfx12_0_0, "gfx_v12_0_0", dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kGfx12Csa | GpuCap::kComputePm4 };
+    static const IpBlockOps kGfx12_0_1 { IpBackendId::kGfx12_0_1, "gfx_v12_0_1", dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kGfx12Csa | GpuCap::kComputePm4 };
+    static const IpBlockOps kGmc12_0   { IpBackendId::kGmc12_0,   "gmc_v12_0",   dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kNone };
+    static const IpBlockOps kMes12_1   { IpBackendId::kMes12_1,   "mes_v12_1",   dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kMesUmq };
+    static const IpBlockOps kSdma7_0   { IpBackendId::kSdma7_0,   "sdma_v7_0",   dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kTimeline64 };
+    static const IpBlockOps kVcn5_0    { IpBackendId::kVcn5_0,    "vcn_v5_0",    dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kVcn5 };
+    static const IpBlockOps kDcn4_0_1  { IpBackendId::kDcn4_0_1,  "dcn_v4_0_1",  dummyEarly, dummyOp, dummyOp, dummyOp, dummyOp, GpuCap::kDcn4Mpo };
+
+    check("register all 7 RDNA4 ops tables succeeds",
+          tbl->registerExtension(IpBlockKind::kGfx,  { 12u, 0u, 0u     }, &kGfx12_0_0) == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kGfx,  { 12u, 0u, 1u     }, &kGfx12_0_1) == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kGmc,  { 12u, 0u, kIpAny }, &kGmc12_0)   == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kMes,  { 12u, 1u, kIpAny }, &kMes12_1)   == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kSdma, { 7u,  0u, kIpAny }, &kSdma7_0)   == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kVcn,  { 5u,  0u, kIpAny }, &kVcn5_0)    == DispatchStatus::kOk &&
+          tbl->registerExtension(IpBlockKind::kDcn,  { 4u,  0u, 1u     }, &kDcn4_0_1)  == DispatchStatus::kOk);
+
+    // Navi 48 (0x7550)
+    InstanceRegisterParams p0 {};
+    p0.pciRegistryId = 0x10000001ull;
+    p0.bdf           = PciBdf { 0u, 3u, 0u, 0u };
+    p0.pciVendorId   = kVendorAmd;
+    p0.pciDeviceId   = 0x7550u;
+    p0.pciRevId      = 0xC0u;
+    p0.ipVersions    = n48Vers;
+    p0.vram          = n48FullBar;
+    InstanceHandle h0 {};
+    check("Navi 48 0x7550 registers cleanly",
+          reg->registerInstance(p0, *tbl, h0) == RegistryStatus::kOk && h0.isValid());
+
+    // AI PRO R9700 (0x7551) with 32 GiB VRAM
+    InstanceRegisterParams p1 = p0;
+    p1.pciRegistryId = 0x10000002ull;
+    p1.bdf           = PciBdf { 0u, 4u, 0u, 0u };
+    p1.pciDeviceId   = 0x7551u;
+    p1.vram          = build_vram_geometry(32ull << 30, 32ull << 30, 0xC000000000ull, 32ull << 30, r9700Sku);
+    InstanceHandle h1 {};
+    check("AI PRO R9700 0x7551 registers cleanly alongside Navi 48",
+          reg->registerInstance(p1, *tbl, h1) == RegistryStatus::kOk && h1.isValid() &&
+          reg->activeCount() == 2u);
+
+    // Navi 44 (0x7590) with GC 12.0.0 + SDMA 7.0.0 + headless (no DCN/VCN)
+    amdgpu::IPBaseTable n44Ip {};
+    n44Ip.set(amdgpu::IPBlock::GC, 0x1000u);
+    n44Ip.set(amdgpu::IPBlock::SDMA0, 0x3000u);
+    n44Ip.setVersion(amdgpu::IPBlock::GC,    amdgpu::IPVersion { 12u, 0u, 0u });
+    n44Ip.setVersion(amdgpu::IPBlock::SDMA0, amdgpu::IPVersion { 7u,  0u, 0u });
+    const IpVersionSet n44Vers = build_ip_version_set(n44Ip, /*hasActiveVcn=*/false, /*hasDcn=*/false);
+    check("Navi 44 headless has GC 12.0.0, MES 12.1.0, and empty DCN/VCN",
+          n44Vers.get(IpBlockKind::kGfx) == IpVersion { 12u, 0u, 0u } &&
+          n44Vers.get(IpBlockKind::kMes) == IpVersion { 12u, 1u, 0u } &&
+          n44Vers.get(IpBlockKind::kDcn).isAbsent() &&
+          n44Vers.get(IpBlockKind::kVcn).isAbsent());
+
+    InstanceRegisterParams p2 {};
+    p2.pciRegistryId = 0x10000003ull;
+    p2.bdf           = PciBdf { 0u, 5u, 0u, 0u };
+    p2.pciVendorId   = kVendorAmd;
+    p2.pciDeviceId   = 0x7590u;
+    p2.pciRevId      = 0xC0u;
+    p2.ipVersions    = n44Vers;
+    p2.vram          = n44SmallBar;
+    InstanceHandle h2 {};
+    check("Navi 44 0x7590 headless registers cleanly",
+          reg->registerInstance(p2, *tbl, h2) == RegistryStatus::kOk && h2.isValid() &&
+          reg->activeCount() == 3u);
+
+    const GarnetEngineInstance *inst0 = reg->get(h0);
+    check("Navi 48 resolved ops invoke earlyInit callbacks",
+          inst0 != nullptr && inst0->ipOps.get(IpBlockKind::kGfx) != nullptr &&
+          inst0->ipOps.get(IpBlockKind::kGfx)->earlyInit(nullptr, 0u) == 0 &&
+          gEarlyCalls == 1u);
+
+    // 4. Fail-closed GFX 13.x future silicon slot
+    amdgpu::IPBaseTable gfx13Ip {};
+    gfx13Ip.set(amdgpu::IPBlock::GC, 0x1000u);
+    gfx13Ip.set(amdgpu::IPBlock::SDMA0, 0x3000u);
+    gfx13Ip.setVersion(amdgpu::IPBlock::GC,    amdgpu::IPVersion { 13u, 0u, 0u });
+    gfx13Ip.setVersion(amdgpu::IPBlock::SDMA0, amdgpu::IPVersion { 8u,  0u, 0u });
+    const IpVersionSet gfx13Vers = build_ip_version_set(gfx13Ip, /*hasActiveVcn=*/false, /*hasDcn=*/false);
+    check("GFX 13.x does NOT synthesize RDNA4 MES 12.1.0",
+          gfx13Vers.get(IpBlockKind::kGfx) == IpVersion { 13u, 0u, 0u } &&
+          gfx13Vers.get(IpBlockKind::kMes).isAbsent());
+    ResolvedIpOps gfx13Ops {};
+    IpBlockKind failedBlock = IpBlockKind::kCount;
+    check("GFX 13.x fails closed with kReservedFutureIp",
+          tbl->resolveAll(gfx13Vers, gfx13Ops, &failedBlock) == DispatchStatus::kReservedFutureIp &&
+          failedBlock == IpBlockKind::kGfx &&
+          std::strcmp(dispatch_status_name(DispatchStatus::kReservedFutureIp), "reserved-future-ip") == 0);
+
+    // Teardown & stale handle rejection
+    check("unregister Navi 44 succeeds and rejects double-unregister",
+          reg->unregisterInstance(h2) == RegistryStatus::kOk &&
+          reg->get(h2) == nullptr &&
+          reg->unregisterInstance(h2) == RegistryStatus::kNotFound &&
+          reg->activeCount() == 2u &&
+          std::strcmp(registry_status_name(RegistryStatus::kOk), "active") == 0);
+}
+
+static void test_vram_slab_bridge() {
+    using namespace amdgpu::vram_slab;
+    using namespace garnet::v030;
+
+    // 1. Boot-arg kill-switch (default-ON unless garnet-vram-slab=0)
+    check("vram_slab default ON when boot-arg absent", boot_enabled(false, 0u));
+    check("vram_slab ON when garnet-vram-slab=1", boot_enabled(true, 1u));
+    check("vram_slab OFF when garnet-vram-slab=0", !boot_enabled(true, 0u));
+
+    // 2. Arena planning across Small-BAR, Full-BAR, and tiny pool fallback
+    const SlabArenaPlan sbVis = plan_slab_arena(232ull << 20, /*isSmallBarVis=*/true);
+    check("Small-BAR 232 MiB vis carves 4 MiB chunks <= 12.5% BAR0",
+          sbVis.valid && sbVis.chunkBytes == (4ull << 20) &&
+          sbVis.chunkCount >= 2u && sbVis.chunkCount <= 4u &&
+          sbVis.arenaBytes <= (32ull << 20));
+
+    const SlabArenaPlan fbVis = plan_slab_arena(15ull << 30, /*isSmallBarVis=*/false);
+    check("Full-BAR 15 GiB vis carves 16 x 64 MiB = 1 GiB arena",
+          fbVis.valid && fbVis.chunkBytes == kSlabMaxBytes &&
+          fbVis.chunkCount == kKernelSlabMaxChunks &&
+          fbVis.arenaBytes == (1ull << 30));
+
+    const SlabArenaPlan tiny = plan_slab_arena(16ull << 20, /*isSmallBarVis=*/true);
+    check("Tiny 16 MiB pool declines slab carving safely", !tiny.valid);
+
+    // 3. Live pool + VRAMBumpAllocator integration: Small-BAR vis + Full-BAR hi
+    constexpr uint64_t kVisBaseMc = 0x8000000000ull + (24ull << 20);
+    constexpr uint64_t kVisPoolSz = 512ull << 20;
+    uint8_t dummyCpuBuf[64] {};
+
+    amdgpu::VRAMBumpAllocator rangeAlloc {};
+    rangeAlloc.init(kVisBaseMc, kVisPoolSz, dummyCpuBuf);
+    const uint64_t initialRangeFree = rangeAlloc.bytes_free();
+
+    const SlabArenaPlan plan = plan_slab_arena(rangeAlloc.size(), /*isSmallBarVis=*/false);
+    check("512 MiB pool plans 2 x 64 MiB chunks",
+          plan.valid && plan.chunkBytes == kSlabMaxBytes && plan.chunkCount == 2u);
+
+    amdgpu::VRAMAllocation arena {};
+    check("carve 64 MiB-aligned slab arena from VRAMBumpAllocator",
+          rangeAlloc.alloc(plan.arenaBytes, plan.chunkBytes, &arena) &&
+          (arena.gpu_va & (plan.chunkBytes - 1ull)) == 0ull);
+
+    auto pool = std::make_unique<KernelSlabPool>();
+    check("KernelSlabPool initializes over carved arena",
+          pool->init(arena.gpu_va, arena.size, plan.chunkBytes) == AllocStatus::kOk);
+
+    // Total free parity: rangeFree + slabFree == initialRangeFree!
+    const uint64_t slabFree0 = compute_slab_free_bytes(pool->arenaBytes(), pool->allocatedBytesLive());
+    check("rangeFree + slabFree equals initial pool free (zero double-counting)",
+          rangeAlloc.bytes_free() + slabFree0 == initialRangeFree);
+
+    // Allocate 12 KiB from slab -> 16 KiB bucket, pack into VRAMAllocation, unpack, free
+    SlabAllocation sa {};
+    check("slab alloc 12 KiB succeeds in O(1)",
+          pool->alloc(12ull << 10, 4096ull, sa) == AllocStatus::kOk);
+    amdgpu::VRAMAllocation va {};
+    pack_slab_into_vram(sa, arena.gpu_va, static_cast<uint8_t *>(arena.cpu_ptr),
+                        /*hi=*/false, 4096ull, va);
+    check("pack_slab_into_vram preserves gpu_va, cpu_ptr, size=16 KiB, slab_valid=1",
+          va.gpu_va == sa.gpuVa &&
+          va.cpu_ptr == static_cast<uint8_t *>(arena.cpu_ptr) + (sa.gpuVa - arena.gpu_va) &&
+          va.size == (16ull << 10) &&
+          va.slab_requested == (12u << 10) &&
+          va.slab_valid == 1u && va.slab_hi == 0u);
+
+    const uint64_t slabFreeAfterAlloc =
+        compute_slab_free_bytes(pool->arenaBytes(), pool->allocatedBytesLive());
+    check("slab free decreases by exact 16 KiB bucket",
+          slabFreeAfterAlloc == slabFree0 - (16ull << 10));
+
+    // >64 MiB allocation returns kTooLarge and falls back to VRAMBumpAllocator
+    SlabAllocation bigSa {};
+    amdgpu::VRAMAllocation bigVa {};
+    check(">64 MiB returns kTooLarge from slab and succeeds from VRAMBumpAllocator",
+          pool->alloc(96ull << 20, 2ull << 20, bigSa) == AllocStatus::kTooLarge &&
+          rangeAlloc.alloc(96ull << 20, 2ull << 20, &bigVa) &&
+          bigVa.slab_valid == 0u && bigVa.size == (96ull << 20));
+    rangeAlloc.free(bigVa);
+
+    // Unpack and free slab allocation; second free must be rejected by ABA double-free guard
+    SlabAllocation unpacked {};
+    check("unpack_vram_to_slab round-trips exact SlabAllocation",
+          unpack_vram_to_slab(va, unpacked) &&
+          unpacked.gpuVa == sa.gpuVa &&
+          unpacked.chunkIdx == sa.chunkIdx &&
+          unpacked.slotIdx == sa.slotIdx &&
+          unpacked.chunkGeneration == sa.chunkGeneration &&
+          unpacked.slotGeneration == sa.slotGeneration);
+    check("first slab free succeeds, second rejects as kDoubleFree",
+          pool->free(unpacked) == AllocStatus::kOk &&
+          pool->free(unpacked) == AllocStatus::kDoubleFree &&
+          pool->doubleFreeRejects() == 1ull);
+
+    // High-VRAM packing must keep cpu_ptr == nullptr and slab_hi == 1
+    SlabAllocation hiSa {};
+    check("alloc for hi-pool packing test succeeds",
+          pool->alloc(64ull << 10, 64ull << 10, hiSa) == AllocStatus::kOk);
+    amdgpu::VRAMAllocation hiVa {};
+    pack_slab_into_vram(hiSa, arena.gpu_va, nullptr, /*hi=*/true, 64ull << 10, hiVa);
+    check("hi-pool VRAMAllocation has null cpu_ptr and slab_hi=1",
+          hiVa.cpu_ptr == nullptr && hiVa.slab_hi == 1u && hiVa.slab_valid == 1u);
+    SlabAllocation hiUnpacked {};
+    check("hi-pool unpack + free restores full free bytes",
+          unpack_vram_to_slab(hiVa, hiUnpacked) &&
+          pool->free(hiUnpacked) == AllocStatus::kOk &&
+          compute_slab_free_bytes(pool->arenaBytes(), pool->allocatedBytesLive()) == slabFree0);
+
+    // 4. Coalescing <4 GiB LowVaMapTrackerT (reserveFixed + partial carve + releaseRange)
+    auto lowVa = std::make_unique<KernelLowVaTracker>();
+    check("LowVaMapTrackerT initializes cleanly",
+          lowVa->init() == AllocStatus::kOk && lowVa->isInitialized());
+
+    LowVaAllocation rFixed {};
+    check("reserveFixed 64 KiB at 0x0020_0000 succeeds",
+          lowVa->reserveFixed(0x00200000ull, 64ull << 10, rFixed) == AllocStatus::kOk &&
+          rFixed.va == 0x00200000ull && rFixed.size == (64ull << 10));
+
+    // Carve middle 16 KiB [0x0020_4000 .. 0x0020_8000): should leave 16 KiB prefix + 32 KiB suffix!
+    const uint32_t carved = lowVa->releaseRange(0x00204000ull, 16ull << 10);
+    const LowVaTelemetry tCarved = lowVa->telemetry();
+    check("partial-carve releaseRange splits reservation into prefix (16 KiB) + suffix (32 KiB)",
+          carved == 1u && tCarved.usedBytes == (48ull << 10) && tCarved.liveAllocations == 2u);
+
+    // Re-reserve the carved middle 16 KiB cleanly
+    LowVaAllocation rMid {};
+    check("re-reserving carved hole [0x0020_4000..0x0020_8000) succeeds",
+          lowVa->reserveFixed(0x00204000ull, 16ull << 10, rMid) == AllocStatus::kOk);
+
+    // Release entire 64 KiB span -> coalesces completely back to 1 free extent
+    const uint32_t clearedAll = lowVa->releaseRange(0x00200000ull, 64ull << 10);
+    const LowVaTelemetry tEmpty = lowVa->telemetry();
+    check("releasing whole range coalesces back to 0 used bytes and 1 free extent",
+          clearedAll == 3u && tEmpty.usedBytes == 0ull && tEmpty.freeExtentCount == 1u);
+
+    // Dynamic alloc stays strictly < 4 GiB and rejects ABA double-free
+    LowVaAllocation dyn {};
+    check("dynamic low-VA alloc stays < 4 GiB",
+          lowVa->alloc(2ull << 20, 2ull << 20, dyn) == AllocStatus::kOk &&
+          dyn.va >= kLowVaWindowBase && (dyn.va + dyn.size) <= kLowVaWindowLimit &&
+          (dyn.va & ((2ull << 20) - 1ull)) == 0ull);
+    check("freeHandle succeeds once and rejects second free as kDoubleFree",
+          lowVa->freeHandle(dyn) == AllocStatus::kOk &&
+          lowVa->freeHandle(dyn) == AllocStatus::kDoubleFree);
+}
+
+static void test_webkit_prologue_bridge() {
+    using namespace garnet_webkit;
+    using namespace garnet::v030;
+
+    // 1. Kill-switch garnet-webkit-prologues=0
+    check("webkit-prologues default ON when absent", prologues_boot_enabled(false, 0u));
+    check("webkit-prologues ON when =1", prologues_boot_enabled(true, 1u));
+    check("webkit-prologues OFF when =0", !prologues_boot_enabled(true, 0u));
+    check("status_name covers kAutoSkippedAmfiNative & kUnsupportedDarwin",
+          std::strcmp(status_name(HookStatus::kAutoSkippedAmfiNative), "auto-skipped-amfi-native") == 0 &&
+          std::strcmp(status_name(HookStatus::kUnsupportedDarwin), "unsupported-darwin") == 0);
+
+    // 2. Darwin 25 extended frame with GS stack canary (macOS 26)
+    const uint8_t d25Canary[] = {
+        0x55,                                           // push rbp
+        0x48, 0x89, 0xE5,                               // mov rbp, rsp
+        0x41, 0x57,                                     // push r15
+        0x41, 0x56,                                     // push r14
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, gs:[0x28] (17 B total)
+        0x48, 0x83, 0xEC, 0x20,                         // sub $0x20, rsp
+    };
+    AdaptiveWebKitHookMachine m {};
+    BootHookConfig cfg {};
+    check("Darwin 25.4.0 configures to kUnprobed",
+          m.configure(DarwinVersion { 25u, 4u, 0u }, cfg) == AdaptiveHookState::kUnprobed);
+
+    // Honest AMFIAnchor active without native Seatbelt clearance -> kInstallPatch
+    AmfiClearanceProbe partialProbe {};
+    partialProbe.probeCompleted        = true;
+    partialProbe.amfiAnchorActive      = true;
+    partialProbe.bundleSignaturesValid = true;
+    partialProbe.seatbeltAllowsWebKit  = false;
+    partialProbe.seatbeltAllowsVtXpc   = false;
+    check("AMFIAnchor without Seatbelt clearance requests kInstallPatch",
+          m.applyAmfiProbe(partialProbe) == HookPatchAction::kInstallPatch &&
+          m.state() == AdaptiveHookState::kPendingPatch);
+
+    // Commit Darwin 25 GS-canary prologue with SMP rendezvous -> kArmedActive
+    check("commitProloguePatch decodes Darwin 25 GS stack canary (17 B)",
+          m.commitProloguePatch(d25Canary, sizeof(d25Canary), true) &&
+          m.state() == AdaptiveHookState::kArmedActive &&
+          m.prologue().len == 17u &&
+          m.prologue().hasStackCanary &&
+          m.prologue().profile == PrologueProfile::kDarwin25ExtendedFrame);
+
+    // Encode detour & trampoline from decoded multi-prologue
+    uint8_t tramp[garnet::v030::kTrampolineCapBytes] {};
+    size_t trampLen = 0u;
+    uint8_t detour[garnet::v030::kMaxPrologueBytes] {};
+    check("encode_trampoline + encode_detour succeed for canonical kernel addresses",
+          garnet::v030::encode_trampoline(tramp, sizeof(tramp), m.prologue(),
+                                          0xFFFFFF8012340011ull, trampLen) &&
+          trampLen == 17u + 14u &&
+          garnet::v030::encode_detour(detour, sizeof(detour), m.prologue().len,
+                                      0xFFFFFF7F90001000ull));
+
+    // Post-boot native Seatbelt clearance triggers kRemovePatch -> kAutoSkippedAmfiNative
+    AmfiClearanceProbe fullProbe = partialProbe;
+    fullProbe.seatbeltAllowsWebKit = true;
+    fullProbe.seatbeltAllowsVtXpc  = true;
+    check("post-boot native clearance emits kRemovePatch and enters kAutoSkippedAmfiNative",
+          m.applyAmfiProbe(fullProbe) == HookPatchAction::kRemovePatch &&
+          m.state() == AdaptiveHookState::kAutoSkippedAmfiNative);
+
+    // 3. Boot-time auto-skip when native clearance already present
+    AdaptiveWebKitHookMachine m2 {};
+    check("Darwin 24.6.0 configures cleanly",
+          m2.configure(DarwinVersion { 24u, 6u, 0u }, cfg) == AdaptiveHookState::kUnprobed);
+    check("boot-time full native clearance auto-skips with kNone (no text patch)",
+          m2.applyAmfiProbe(fullProbe) == HookPatchAction::kNone &&
+          m2.state() == AdaptiveHookState::kAutoSkippedAmfiNative);
+
+    // 4. Unsupported Darwin major & RIP-relative prologue fail closed
+    AdaptiveWebKitHookMachine m3 {};
+    check("Darwin 26.0.0 fails closed as kUnsupportedDarwin",
+          m3.configure(DarwinVersion { 26u, 0u, 0u }, cfg) == AdaptiveHookState::kUnsupportedDarwin);
+
+    AdaptiveWebKitHookMachine m4 {};
+    (void)m4.configure(DarwinVersion { 25u, 0u, 0u }, cfg);
+    (void)m4.applyAmfiProbe(partialProbe);
+    const uint8_t badRipRel[] = {
+        0x55, 0x48, 0x89, 0xE5,
+        0x48, 0x8B, 0x05, 0x10, 0x20, 0x00, 0x00, // mov rax, [rip+0x2010] (FAIL CLOSED!)
+        0x48, 0x83, 0xEC, 0x20,
+    };
+    check("RIP-relative instruction in prologue fails closed as kPrologueRejected",
+          !m4.commitProloguePatch(badRipRel, sizeof(badRipRel), true) &&
+          m4.state() == AdaptiveHookState::kPrologueRejected);
+}
+
+int main() {
+    test_ip_dispatch_bridge();
+    test_vram_slab_bridge();
+    test_webkit_prologue_bridge();
+    std::printf("v030_kern_wire_test: %d passed, %d failed\n", gPassed, gFailed);
+    return gFailed ? 1 : 0;
+}

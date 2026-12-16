@@ -19,6 +19,8 @@
 
 namespace amdgpu {
 
+struct VramSlabRuntime;
+
 // High-VRAM top reserve (PSP TMR + IP discovery + VBIOS + firmware + safety margin).
 constexpr uint64_t kVramHiTotalReserve  = (512ULL + 256ULL) << 20; // 768 MiB
 constexpr uint64_t kFallbackVisibleVRAM = 256ULL << 20;
@@ -140,6 +142,7 @@ struct GMCContext {
 
     VRAMBumpAllocator vram_alloc {};
     VRAMBumpAllocator vram_alloc_hi {};
+    VramSlabRuntime  *slab_state   = nullptr;
     uint64_t          vram_hi_base = 0;
     uint64_t          vram_hi_size = 0;
 };

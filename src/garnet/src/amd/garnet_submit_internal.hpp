@@ -58,6 +58,7 @@
 #include "garnet_multisession_pure.h"
 #include "garnet_native_boot_pure.h"
 #include "garnet_s3_driver_pure.h"
+#include "garnet_vram_slab.hpp"
 #include "garnet_submit_pure.h"
 #include "garnet_telemetry.hpp"
 #include "garnet_telemetry_pure.h"
@@ -217,6 +218,7 @@ struct Session {
     uint32_t  vaHighWater { 0u };
     uint32_t  execHint[kExecHintEntries] { kMaxMaps, kMaxMaps, kMaxMaps, kMaxMaps };
     uint32_t  execHintPos { 0u };
+    VramLowVaTracker *lowVa { nullptr }; // Heap-allocated coalescing <4 GiB VA tracker (garnet-vram-slab)
 
     // Contexts & GART user-fence slots.
     uint8_t   ctxUsed[RDNA4N_MAX_CTX + 1u] {};
