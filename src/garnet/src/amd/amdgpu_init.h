@@ -26,6 +26,7 @@
 #include "compute_test.h"
 #include "fw_loader.h"
 #include "garnet_vcn_device.h"
+#include "../../v030/garnet_ip_dispatch_pure.h"
 
 namespace amdgpu {
 
@@ -107,6 +108,9 @@ struct BringupContext {
     BringupStage    reached          = BringupStage::None;
     BringupStage    failedAt         = BringupStage::None;
     kern_return_t   lastResult       = kIOReturnSuccess;
+
+    garnet::v030::ResolvedIpOps v030IpOps {};
+    bool                        v030IpDispatchActive = false;
 
     bool            adoptProvisioned     = false;
     bool            smuFullSetup         = false;

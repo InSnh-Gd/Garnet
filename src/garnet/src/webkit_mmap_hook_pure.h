@@ -52,21 +52,25 @@ enum class HookStatus : uint32_t {
     kUnsupportedPrologue,
     kInstalled,
     kUninstalled,
+    kAutoSkippedAmfiNative,
+    kUnsupportedDarwin,
 };
 
 inline const char *status_name(HookStatus s) {
     switch (s) {
-    case HookStatus::kNotEvaluated:        return "not-evaluated";
-    case HookStatus::kDisabledByBootArg:   return "disabled-by-boot-arg";
-    case HookStatus::kDeferredRootMount:   return "deferred-root-mount";
-    case HookStatus::kKernelOpenFailed:    return "kernel-open-failed";
-    case HookStatus::kInvalidMachO:        return "invalid-macho";
-    case HookStatus::kSymbolsMissing:      return "symbols-missing";
-    case HookStatus::kSlideMismatch:       return "slide-mismatch";
-    case HookStatus::kBadTargetAddr:       return "bad-target-addr";
-    case HookStatus::kUnsupportedPrologue: return "unsupported-prologue";
-    case HookStatus::kInstalled:           return "installed";
-    case HookStatus::kUninstalled:         return "uninstalled";
+    case HookStatus::kNotEvaluated:          return "not-evaluated";
+    case HookStatus::kDisabledByBootArg:     return "disabled-by-boot-arg";
+    case HookStatus::kDeferredRootMount:     return "deferred-root-mount";
+    case HookStatus::kKernelOpenFailed:      return "kernel-open-failed";
+    case HookStatus::kInvalidMachO:          return "invalid-macho";
+    case HookStatus::kSymbolsMissing:        return "symbols-missing";
+    case HookStatus::kSlideMismatch:         return "slide-mismatch";
+    case HookStatus::kBadTargetAddr:         return "bad-target-addr";
+    case HookStatus::kUnsupportedPrologue:   return "unsupported-prologue";
+    case HookStatus::kInstalled:             return "installed";
+    case HookStatus::kUninstalled:           return "uninstalled";
+    case HookStatus::kAutoSkippedAmfiNative: return "auto-skipped-amfi-native";
+    case HookStatus::kUnsupportedDarwin:     return "unsupported-darwin";
     }
     return "unknown";
 }
@@ -86,6 +90,13 @@ inline bool should_retry_deferred(HookStatus currentStatus) {
 
 // Default ON; boot-arg garnet-webkitgpu=0 disables the hook cleanly.
 inline bool enabled_by_boot_arg(bool present, uint32_t value) {
+    return !present || value != 0u;
+}
+
+// Default ON; boot-arg garnet-webkit-prologues=0 disables the Darwin 24/25
+// multi-prologue decoder + AMFIAnchor auto-skip state machine and falls back
+// to the legacy single-profile prologue decoder.
+inline bool prologues_boot_enabled(bool present, uint32_t value) {
     return !present || value != 0u;
 }
 

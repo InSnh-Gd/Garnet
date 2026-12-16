@@ -24,6 +24,16 @@ struct VRAMAllocation {
     void    *cpu_ptr;
     uint64_t size;
     uint64_t alignment;
+    // Optional v0.3.0 O(1) slab metadata (slab_valid == 0 => range allocator).
+    uint32_t slab_requested;
+    uint32_t slab_chunk_idx;
+    uint32_t slab_slot_idx;
+    uint32_t slab_chunk_gen;
+    uint32_t slab_slot_gen;
+    uint8_t  slab_bucket_idx;
+    uint8_t  slab_valid;
+    uint8_t  slab_hi;
+    uint8_t  _slab_pad;
 };
 
 class VRAMBumpAllocator {
@@ -169,6 +179,7 @@ public:
                 if (nodeLen >= __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED)) {
                     recompute_largest_free();
                 }
+                *out = VRAMAllocation {};
                 out->gpu_va = m_base + allocOff;
                 out->size = rounded;
                 out->alignment = alignment;
@@ -216,6 +227,7 @@ public:
                 if (nodeLen >= __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED)) {
                     recompute_largest_free();
                 }
+                *out = VRAMAllocation {};
                 out->gpu_va = gpuVa;
                 out->size = rounded;
                 out->alignment = kMinAlign;

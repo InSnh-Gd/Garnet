@@ -555,6 +555,13 @@ void test_vram_slab_pool_unit_and_stress() {
         check("free bucket allocation succeeds", pool.free(allBuckets[b]) == AllocStatus::kOk);
     }
     const SlabTelemetry afterEmpty = pool.telemetry();
+    SlabTelemetry afterEmptyInto {};
+    pool.telemetryInto(afterEmptyInto);
+    check("telemetryInto matches telemetry() and alloc_status_name covers statuses",
+          afterEmptyInto.arenaBytes == afterEmpty.arenaBytes &&
+          afterEmptyInto.liveAllocations == afterEmpty.liveAllocations &&
+          std::strcmp(alloc_status_name(AllocStatus::kOk), "ok") == 0 &&
+          std::strcmp(alloc_status_name(AllocStatus::kDoubleFree), "double-free") == 0);
     check("all chunks recycled back to 0 active and 0 live bytes",
           afterEmpty.activeChunks == 0u && afterEmpty.liveAllocations == 0u &&
           afterEmpty.requestedBytesLive == 0ull && afterEmpty.allocatedBytesLive == 0ull &&

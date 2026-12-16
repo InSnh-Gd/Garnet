@@ -71,8 +71,7 @@ void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, ui
             ScopedLock vp(gVramPoolLock);
             deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
             if (!needWaitForInv && gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
-                if (hi) gCtx->gmc.vram_alloc_hi.free(a);
-                else    gCtx->gmc.vram_alloc.free(a);
+                vram_pool_free_locked(gCtx->gmc, hi, a);
                 telemetry_v2_sync_vram(gCtx);
                 return;
             }
@@ -82,8 +81,7 @@ void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, ui
             }
             if (attempt == rdna4native::g2::kDeferredReclaimMaxRetries) {
                 if (gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
-                    if (hi) gCtx->gmc.vram_alloc_hi.free(a);
-                    else    gCtx->gmc.vram_alloc.free(a);
+                    vram_pool_free_locked(gCtx->gmc, hi, a);
                     telemetry_v2_sync_vram(gCtx);
                     return;
                 }
@@ -214,8 +212,7 @@ void deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired) {
     for (uint32_t i = 0u; i < gDeferredFreeCount; ++i) {
         const auto &e = gDeferredFrees[i];
         if (gfxRetired >= e.retireGfxSeq && kcqRetired >= e.retireKcqSeq) {
-            if (e.hi) gCtx->gmc.vram_alloc_hi.free(e.a);
-            else      gCtx->gmc.vram_alloc.free(e.a);
+            vram_pool_free_locked(gCtx->gmc, e.hi, e.a);
             freedAny = true;
         } else {
             gDeferredFrees[out++] = e;
@@ -586,7 +583,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             auto tryAllocPools = [&]() {
                 if (hiFirst) {
                     if (!isApp || app_budget_take(s, p.size, false)) {
-                        if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                        if (vram_pool_alloc_locked(gCtx->gmc, true, p.size, align, &a)) {
                             allocatedHi = true;
                         } else if (isApp) {
                             app_budget_drop(s, p.size, false);
@@ -595,7 +592,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
                 }
                 if (a.size == 0ull) {
                     if (!isApp || app_budget_take(s, p.size, true)) {
-                        if (gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
+                        if (vram_pool_alloc_locked(gCtx->gmc, false, p.size, align, &a)) {
                             allocatedHi = false;
                         } else if (isApp) {
                             app_budget_drop(s, p.size, true);
@@ -604,7 +601,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
                 }
                 if (a.size == 0ull && !hiFirst && hiAvail) {
                     if (!isApp || app_budget_take(s, p.size, false)) {
-                        if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                        if (vram_pool_alloc_locked(gCtx->gmc, true, p.size, align, &a)) {
                             allocatedHi = true;
                         } else if (isApp) {
                             app_budget_drop(s, p.size, false);
@@ -658,8 +655,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     // Fail fast if session BO handle table is already exhausted before zeroing VRAM.
     if (s->boFreeTop == 0u) {
         ScopedLock vp(gVramPoolLock);
-        if (allocatedHi) gCtx->gmc.vram_alloc_hi.free(a);
-        else             gCtx->gmc.vram_alloc.free(a);
+        vram_pool_free_locked(gCtx->gmc, allocatedHi, a);
         if (isApp) app_budget_drop(s, p.size, !allocatedHi);
         telemetry_v2_sync_vram(gCtx);
         IOLockUnlock(s->lock);
@@ -714,8 +710,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
         {
             ScopedLock vp(gVramPoolLock);
             if (!n1c_hung() && !quarantineZero && gCtx) {
-                if (allocatedHi) gCtx->gmc.vram_alloc_hi.free(a);
-                else             gCtx->gmc.vram_alloc.free(a);
+                vram_pool_free_locked(gCtx->gmc, allocatedHi, a);
                 telemetry_v2_sync_vram(gCtx);
             }
             if (isApp) app_budget_drop(s, p.size, !allocatedHi);
@@ -810,6 +805,7 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
                 const VaEnt &e = s->maps[s->vaOrder[i]];
                 if (e.handle == handle) {
                     pt_unmap(s->rootPa, va_canonicalize(e.start), e.size >> kPageShift, mem);
+                    vram_low_va_release_range(s->lowVa, e.start, e.size);
                 }
             }
             storeFence();
@@ -1009,6 +1005,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         const uint32_t slot = va_idx_alloc_slot(s->maps, kMaxMaps, s->vaFreeHint);
         va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->vaHighWater, slot,
                          VaEnt{ chk.gpuStripped, size, 0ull, handle, effFlags });
+        vram_low_va_reserve_fixed(s->lowVa, chk.gpuStripped, size);
         b.mapCount = 1u;
         session_invalidate_exec_hints(s);
         (void)session_flush_if_bound(s);
@@ -1171,7 +1168,7 @@ bool n1c_vram_alloc_excl(BringupContext &ctx, uint64_t bytes, uint64_t align, VR
     n1c_ensure_locks();
     ScopedLock vp(gVramPoolLock);
     deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-    const bool ok = ctx.gmc.vram_alloc.alloc(bytes, align, out);
+    const bool ok = vram_pool_alloc_locked(ctx.gmc, false, bytes, align, out);
     if (ok) telemetry_v2_sync_vram(&ctx);
     return ok;
 }
@@ -1189,7 +1186,7 @@ void n1c_vram_free_excl(BringupContext &ctx, const VRAMAllocation &a) {
     if (a.size == 0ull) return;
     n1c_ensure_locks();
     ScopedLock vp(gVramPoolLock);
-    ctx.gmc.vram_alloc.free(a);
+    vram_pool_free_locked(ctx.gmc, a.slab_hi != 0u, a);
     telemetry_v2_sync_vram(&ctx);
 }
 
@@ -1197,8 +1194,14 @@ void n1c_vram_free_bytes_excl(BringupContext &ctx, uint64_t *visFree, uint64_t *
     n1c_ensure_locks();
     ScopedLock vp(gVramPoolLock);
     deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-    if (visFree) *visFree = ctx.gmc.vram_alloc.is_inited() ? ctx.gmc.vram_alloc.bytes_free() : 0ull;
-    if (hiFree)  *hiFree  = ctx.gmc.vram_alloc_hi.is_inited() ? ctx.gmc.vram_alloc_hi.bytes_free() : 0ull;
+    if (visFree) {
+        const uint64_t rangeFree = ctx.gmc.vram_alloc.is_inited() ? ctx.gmc.vram_alloc.bytes_free() : 0ull;
+        *visFree = rangeFree + vram_slab_free_bytes_locked(ctx.gmc, false);
+    }
+    if (hiFree) {
+        const uint64_t rangeFree = ctx.gmc.vram_alloc_hi.is_inited() ? ctx.gmc.vram_alloc_hi.bytes_free() : 0ull;
+        *hiFree = rangeFree + vram_slab_free_bytes_locked(ctx.gmc, true);
+    }
 }
 
 // ---- S3 / BACO VRAM Eviction & Restore -------------------------------------

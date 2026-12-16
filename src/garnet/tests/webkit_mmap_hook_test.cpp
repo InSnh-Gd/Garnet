@@ -114,6 +114,19 @@ static void test_boot_arg() {
           !vt_xpc_mmap_boot_enabled(true, 0u, true, 1u));
     check("vt/replayd MACF OFF when garnet-webkitgpu=0 and garnet-gva absent",
           !vt_xpc_mmap_boot_enabled(true, 0u, false, 0u));
+
+    // v030 multi-prologue decoder + AMFIAnchor auto-skip kill-switch (garnet-webkit-prologues=0)
+    check("webkit-prologues default ON when boot-arg absent",
+          prologues_boot_enabled(false, 0u));
+    check("webkit-prologues ON when =1",
+          prologues_boot_enabled(true, 1u));
+    check("webkit-prologues OFF when =0",
+          !prologues_boot_enabled(true, 0u));
+    check("kAutoSkippedAmfiNative and kUnsupportedDarwin status names valid and non-retryable",
+          std::strcmp(status_name(HookStatus::kAutoSkippedAmfiNative), "auto-skipped-amfi-native") == 0 &&
+          std::strcmp(status_name(HookStatus::kUnsupportedDarwin), "unsupported-darwin") == 0 &&
+          !should_retry_deferred(HookStatus::kAutoSkippedAmfiNative) &&
+          !should_retry_deferred(HookStatus::kUnsupportedDarwin));
 }
 
 static void test_macho_and_dual_anchor_slide() {

@@ -9,7 +9,7 @@
 
 namespace amdgpu {
 bool fail_dma;
-unsigned dma_allocations, dma_frees;
+unsigned dma_allocations, dma_frees, slab_destroys;
 struct Zeroed { uint64_t offset, bytes; };
 std::vector<Zeroed> zeroed;
 std::map<uint32_t, uint32_t> registers;
@@ -22,6 +22,10 @@ kern_return_t sysmem_alloc(SysMem &memory, uint64_t bytes, uint64_t) {
 void sysmem_free(SysMem &memory) {
     if (memory.bus) ++dma_frees;
     memory = {};
+}
+void vram_slab_destroy(GMCContext &gmc) {
+    ++slab_destroys;
+    gmc.slab_state = nullptr;
 }
 void zero_vram(const DeviceContext &, uint64_t offset, uint8_t, uint64_t bytes) {
     zeroed.push_back({offset, bytes});

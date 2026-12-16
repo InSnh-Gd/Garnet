@@ -290,6 +290,7 @@ void session_free_tables(Session *s) {
     if (s->boFreeStack) { IOFree(s->boFreeStack, RDNA4N_MAX_BOS * sizeof(uint16_t)); s->boFreeStack = nullptr; }
     if (s->maps)        { IOFree(s->maps, kMaxMaps * sizeof(VaEnt)); s->maps = nullptr; }
     if (s->vaOrder)        { IOFree(s->vaOrder, kMaxMaps * sizeof(uint16_t)); s->vaOrder = nullptr; }
+    vram_low_va_destroy(s->lowVa);
     if (s->videoIbScratch) { IOFree(s->videoIbScratch, static_cast<size_t>(kVideoArenaPages) * kPage); s->videoIbScratch = nullptr; }
     garnet_vcn_ib_ring_reset(&s->videoIbRing);
     for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
@@ -1831,6 +1832,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             : in->flags;
         const VaEnt ne { q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, effFlags };
         va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->vaHighWater, slot, ne);
+        vram_low_va_reserve_fixed(s->lowVa, q.stripped, in->map_size);
         if (!prt && bp) ++bp->mapCount;
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
@@ -1866,6 +1868,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         if (pos < s->vaCount && s->vaOrder[pos] == static_cast<uint16_t>(slot)) {
             va_idx_erase_pos(s->maps, s->vaOrder, s->vaCount, s->vaFreeHint, pos);
         }
+        vram_low_va_release_range(s->lowVa, q.stripped, in->map_size);
         if (!prt && bp && bp->mapCount > 0u) --bp->mapCount;
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
@@ -1899,6 +1902,7 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             }
             (void)va_idx_carve(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                q.stripped, in->map_size, onDelta);
+            vram_low_va_release_range(s->lowVa, q.stripped, in->map_size);
             session_sync_prt(s);
             session_invalidate_exec_hints(s);
             needFlush = true;
@@ -1950,6 +1954,8 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         const VaEnt ne { q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, effFlags };
         (void)va_idx_replace_apply(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                    ne, onDelta);
+        vram_low_va_release_range(s->lowVa, q.stripped, in->map_size);
+        vram_low_va_reserve_fixed(s->lowVa, q.stripped, in->map_size);
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
         needFlush = true;
