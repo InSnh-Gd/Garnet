@@ -53,6 +53,7 @@
 #include "amd/garnet_boot_seq_pure.h"
 #include "amd/garnet_dma_mapper.h"
 #include "amd/garnet_fan_control.hpp"
+#include "amd/garnet_fw_loader_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_trace_ring.hpp"
 #include "amd/mes_kern_gfx.hpp"
@@ -96,6 +97,8 @@ thread_call_t gBootDeadlineCall     { nullptr };
 uint32_t      gBootDeadlineDepth    { 0u };
 uint32_t      gBootDeadlinePhase    { kBootPhaseIdle };
 uint32_t      gBootDeadlineSec      { kBootDeadlineDefaultSec };
+uint32_t      gBootDeadlineBaseMs   { 0u };
+bool          gBootDeadlineExplicit { false };
 uint32_t      gBootDeadlineInFlight { 0u };
 uint32_t      gBootDeadlineTripped  { 0u };
 
@@ -829,15 +832,19 @@ void garnet_boot_deadline_arm(uint32_t phase) {
     if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
     __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
     const uint32_t prev = __atomic_fetch_add(&gBootDeadlineDepth, 1u, __ATOMIC_ACQ_REL);
-    if (prev == 0u && deadlineMs > 0u) {
-        __atomic_store_n(&gBootDeadlineSec, deadlineMs / 1000u, __ATOMIC_RELEASE);
-        if (!gBootDeadlineCall) {
-            gBootDeadlineCall = thread_call_allocate(&boot_deadline_callback, nullptr);
-        }
-        if (gBootDeadlineCall) {
-            uint64_t deadline = 0ull;
-            clock_interval_to_deadline(deadlineMs, kMillisecondScale, &deadline);
-            (void)thread_call_enter_delayed(gBootDeadlineCall, deadline);
+    if (prev == 0u) {
+        gBootDeadlineBaseMs = deadlineMs;
+        gBootDeadlineExplicit = secPresent;
+        if (deadlineMs > 0u) {
+            __atomic_store_n(&gBootDeadlineSec, deadlineMs / 1000u, __ATOMIC_RELEASE);
+            if (!gBootDeadlineCall) {
+                gBootDeadlineCall = thread_call_allocate(&boot_deadline_callback, nullptr);
+            }
+            if (gBootDeadlineCall) {
+                uint64_t deadline = 0ull;
+                clock_interval_to_deadline(deadlineMs, kMillisecondScale, &deadline);
+                (void)thread_call_enter_delayed(gBootDeadlineCall, deadline);
+            }
         }
     }
     if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
@@ -845,6 +852,45 @@ void garnet_boot_deadline_arm(uint32_t phase) {
 
 static void garnet_boot_deadline_mark(uint32_t phase) {
     __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
+}
+
+uint32_t garnet_boot_deadline_begin_fw_wait(uint32_t defaultBudgetMs) {
+    ensure_driver_locks();
+    uint32_t budgetMs = (defaultBudgetMs != 0u) ? defaultBudgetMs : garnet_fw::kFwMountWaitBudgetMs;
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    if (__atomic_load_n(&gBootDeadlineDepth, __ATOMIC_ACQUIRE) > 0u &&
+        __atomic_load_n(&gBootDeadlineTripped, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_store_n(&gBootDeadlinePhase, kBootPhaseFwMount, __ATOMIC_RELEASE);
+        const uint32_t baseMs = gBootDeadlineBaseMs;
+        const bool explicitArg = gBootDeadlineExplicit;
+        const uint32_t policyBudget = garnet_fw::effective_mount_wait_budget_ms(baseMs, explicitArg);
+        if (policyBudget < budgetMs) budgetMs = policyBudget;
+        const uint32_t extMs = garnet_boot_deadline_with_fw_wait_ms(baseMs, explicitArg, budgetMs);
+        if (gBootDeadlineCall && extMs > baseMs) {
+            __atomic_store_n(&gBootDeadlineSec, extMs / 1000u, __ATOMIC_RELEASE);
+            uint64_t deadline = 0ull;
+            clock_interval_to_deadline(extMs, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(gBootDeadlineCall, deadline);
+        }
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
+    return budgetMs;
+}
+
+void garnet_boot_deadline_end_fw_wait(uint32_t nextPhase) {
+    ensure_driver_locks();
+    if (gBootDeadlineLock) IOLockLock(gBootDeadlineLock);
+    if (__atomic_load_n(&gBootDeadlineDepth, __ATOMIC_ACQUIRE) > 0u &&
+        __atomic_load_n(&gBootDeadlineTripped, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_store_n(&gBootDeadlinePhase, nextPhase, __ATOMIC_RELEASE);
+        if (gBootDeadlineCall && gBootDeadlineBaseMs > 0u && !gBootDeadlineExplicit) {
+            __atomic_store_n(&gBootDeadlineSec, gBootDeadlineBaseMs / 1000u, __ATOMIC_RELEASE);
+            uint64_t deadline = 0ull;
+            clock_interval_to_deadline(gBootDeadlineBaseMs, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(gBootDeadlineCall, deadline);
+        }
+    }
+    if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
 void garnet_boot_deadline_disarm(void) {

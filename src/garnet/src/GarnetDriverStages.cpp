@@ -22,8 +22,10 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_boot_watchdog_pure.h"
 #include "amd/garnet_display_vm.h"
 #include "amd/garnet_display_vm_pure.h"
+#include "amd/garnet_fw_loader_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -271,9 +273,18 @@ bool GarnetDriver::stagePSP() {
 
     // Ensure external VFS firmware blobs are loaded even when PSP SOS is already live
     // from warm reboot, so SMU/IMU/RLC/CP/MES/SDMA/VCN/DCN blobs remain available under EMBED_FW=0.
+    // Coordinate mount-wait ceiling with the boot-hang deadline so slow SATA/FileVault/APFS
+    // mounts (up to 25 s) never falsely trip the default 30 s GPU-hang watchdog.
     const char *fwStatus = nullptr;
     const char *fwSource = nullptr;
-    const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource);
+    const bool extFw = amdgpu::fw_is_externalized();
+    const uint32_t fwWaitBudgetMs = extFw
+        ? garnet_boot_deadline_begin_fw_wait(garnet_fw::kFwMountWaitBudgetMs)
+        : 0u;
+    const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource, fwWaitBudgetMs);
+    if (extFw) {
+        garnet_boot_deadline_end_fw_wait(kBootPhaseStagePsp);
+    }
     if (fwStatus) setProperty("Garnet,FirmwareStatus", fwStatus);
     if (fwSource) setProperty("ASIC,FirmwareSource", fwSource);
     if (!fwReady) {

@@ -194,7 +194,8 @@ void fw_table_clear_external() {
 
 #else
 
-bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource) {
+bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource, uint32_t maxWaitMs) {
+    (void)maxWaitMs;
     const bool ok = fw_chip_complete(asic);
     if (outStatus) *outStatus = ok ? "ready-embedded" : "missing-embedded";
     if (outSource) *outSource = ok ? "embedded" : "unavailable";

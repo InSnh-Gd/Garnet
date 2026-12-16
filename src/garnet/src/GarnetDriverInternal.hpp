@@ -38,6 +38,8 @@ bool garnet_boot_watchdog_is_parked(uint32_t *outCount = nullptr);
 bool garnet_park_boot_watchdog_nvram(void);
 void garnet_boot_deadline_arm(uint32_t phase);
 void garnet_boot_deadline_disarm(void);
+uint32_t garnet_boot_deadline_begin_fw_wait(uint32_t defaultBudgetMs);
+void garnet_boot_deadline_end_fw_wait(uint32_t nextPhase);
 
 bool     rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords);
 bool     rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);

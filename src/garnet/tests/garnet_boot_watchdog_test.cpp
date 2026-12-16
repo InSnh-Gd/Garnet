@@ -114,8 +114,20 @@ int main() {
 	      "phase name stage-psp");
 	check(std::strcmp(garnet_boot_phase_name(kBootPhaseComplete), "complete") == 0,
 	      "phase name complete");
+	check(std::strcmp(garnet_boot_phase_name(kBootPhaseFwMount), "fw-mount") == 0,
+	      "phase name fw-mount");
 	check(std::strcmp(garnet_boot_phase_name(999u), "unknown") == 0,
 	      "phase name out of range");
+
+	// Bounded boot deadline extension during BootKC external firmware mount waits.
+	check(garnet_boot_deadline_with_fw_wait_ms(0u, false, 25000u) == 0u,
+	      "disabled boot deadline stays 0 during fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(30000u, false, 25000u) == 55000u,
+	      "default 30s deadline extends to 55s (< 60s) during 25s fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(15000u, true, 5000u) == 15000u,
+	      "explicit garnet-boot-timeout is never extended during fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(110000u, false, 25000u) == kBootDeadlineMaxSec * 1000u,
+	      "extended fw mount deadline clamps at kBootDeadlineMaxSec (120s)");
 
 	check(garnet_watchdog_should_write_on_start(0u, false, false) == false,
 	      "zero-wear steady state skips NVRAM write on normal boot");

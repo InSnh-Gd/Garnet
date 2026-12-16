@@ -101,6 +101,7 @@ enum GarnetBootPhase : uint32_t {
 	kBootPhasePmInit      = 10u,
 	kBootPhaseFbNotify    = 11u,
 	kBootPhaseComplete    = 12u,
+	kBootPhaseFwMount     = 13u,
 };
 
 constexpr const char *garnet_boot_phase_name(uint32_t phase) {
@@ -118,6 +119,7 @@ constexpr const char *garnet_boot_phase_name(uint32_t phase) {
 	case kBootPhasePmInit:      return "pm-init";
 	case kBootPhaseFbNotify:    return "fb-notify";
 	case kBootPhaseComplete:    return "complete";
+	case kBootPhaseFwMount:     return "fw-mount";
 	default:                    return "unknown";
 	}
 }
@@ -130,6 +132,22 @@ constexpr uint32_t garnet_boot_deadline_ms(bool argPresent, uint32_t argSec, boo
 	if (sec < kBootDeadlineMinSec) sec = kBootDeadlineMinSec;
 	if (sec > kBootDeadlineMaxSec) sec = kBootDeadlineMaxSec;
 	return sec * 1000u;
+}
+
+// Bounded one-shot deadline extension for external BootKC VFS firmware mount waits.
+// When the user did NOT explicitly override garnet-boot-timeout, adds fwWaitBudgetMs
+// (clamped to kBootDeadlineMaxSec) so slow SATA/FileVault/APFS-replay mounts cannot
+// falsely trip the 30s GPU-hang watchdog. Explicit overrides are never extended.
+constexpr uint32_t garnet_boot_deadline_with_fw_wait_ms(
+	uint32_t baseDeadlineMs,
+	bool deadlineExplicit,
+	uint32_t fwWaitBudgetMs
+) {
+	if (baseDeadlineMs == 0u) return 0u;
+	if (deadlineExplicit) return baseDeadlineMs;
+	const uint64_t sum = static_cast<uint64_t>(baseDeadlineMs) + static_cast<uint64_t>(fwWaitBudgetMs);
+	const uint64_t maxMs = static_cast<uint64_t>(kBootDeadlineMaxSec) * 1000ull;
+	return static_cast<uint32_t>(sum < maxMs ? sum : maxMs);
 }
 
 constexpr bool garnet_boot_hang_reboot_enabled(bool argPresent, uint32_t argVal, bool watchdogBypass) {

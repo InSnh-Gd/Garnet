@@ -111,8 +111,16 @@ bool query_vnode_attrs(vnode_t vp, vfs_context_t ctx, garnet_fw::VnodeAttrs &out
     return true;
 }
 
-bool kern_stat_dir(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs, bool *outNotFound) {
+struct KernelStatWaitCtx {
+    uint32_t budgetMs;
+    uint32_t waitedMs;
+    uint32_t polls;
+};
+
+bool kern_stat_dir_once(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs,
+                        bool *outTransient, bool *outNotFound) {
     if (outAttrs) *outAttrs = garnet_fw::VnodeAttrs {};
+    if (outTransient) *outTransient = false;
     if (outNotFound) *outNotFound = false;
     vfs_context_t ctx = vfs_context_current();
     if (!ctx || !path) {
@@ -120,20 +128,12 @@ bool kern_stat_dir(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs, bo
         return false;
     }
 
-    // Wait boundedly for APFS root & Data firmlink mount during early boot.
     vnode_t vp = nullptr;
-    int err = 0;
-    uint32_t waitedMs = 0u;
-    for (;;) {
-        vp = nullptr;
-        err = vnode_open(path, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
-        if (err == 0 && vp != nullptr) break;
-        if (err != ENOENT || waitedMs >= garnet_fw::kFwMountWaitBudgetMs) {
-            if (outNotFound) *outNotFound = (err == ENOENT);
-            return false;
-        }
-        IOSleep(garnet_fw::kFwMountPollSliceMs);
-        waitedMs += garnet_fw::kFwMountPollSliceMs;
+    const int err = vnode_open(path, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
+    if (err != 0 || vp == nullptr) {
+        if (outNotFound) *outNotFound = (err == ENOENT);
+        if (outTransient) *outTransient = (err == ENOENT || err == EAGAIN);
+        return false;
     }
 
     garnet_fw::VnodeAttrs attrs {};
@@ -142,6 +142,27 @@ bool kern_stat_dir(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs, bo
     if (!ok) return false;
     if (outAttrs) *outAttrs = attrs;
     return true;
+}
+
+void kern_sleep_ms(void *, uint32_t ms) {
+    if (ms > 0u) IOSleep(ms);
+}
+
+bool kern_stat_dir(void *rawCtx, const char *path, garnet_fw::VnodeAttrs *outAttrs, bool *outNotFound) {
+    auto *waitCtx = static_cast<KernelStatWaitCtx *>(rawCtx);
+    const uint32_t budgetMs = (waitCtx && waitCtx->budgetMs > 0u)
+                                  ? waitCtx->budgetMs
+                                  : garnet_fw::kFwMountWaitBudgetMs;
+    uint32_t waitedMs = 0u;
+    uint32_t polls = 0u;
+    const bool ok = garnet_fw::wait_for_fw_dir(
+        path, budgetMs, &kern_stat_dir_once, &kern_sleep_ms, nullptr,
+        outAttrs, outNotFound, &waitedMs, &polls);
+    if (waitCtx) {
+        waitCtx->waitedMs = waitedMs;
+        waitCtx->polls = polls;
+    }
+    return ok;
 }
 
 void *kern_open_file(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs,
@@ -215,9 +236,9 @@ void kern_free_aligned64(void *, void *allocHandle, size_t allocSize) {
     }
 }
 
-garnet_fw::VfsOps make_kernel_vfs_ops() {
+garnet_fw::VfsOps make_kernel_vfs_ops(void *ctx = nullptr) {
     garnet_fw::VfsOps ops {};
-    ops.ctx = nullptr;
+    ops.ctx = ctx;
     ops.stat_dir = &kern_stat_dir;
     ops.open_file = &kern_open_file;
     ops.read_file = &kern_read_file;
@@ -229,7 +250,7 @@ garnet_fw::VfsOps make_kernel_vfs_ops() {
 
 } // anonymous namespace
 
-bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource) {
+bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char **outSource, uint32_t maxWaitMs) {
     if (!g_fwLock) g_fwLock = IOLockAlloc();
     if (g_fwLock) IOLockLock(g_fwLock);
     ensure_cache_init();
@@ -245,13 +266,23 @@ bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char *
     }
 
     const bool wasLoaded = g_cache.loaded && g_cache.loadedChip == chip;
-    const garnet_fw::VfsOps ops = make_kernel_vfs_ops();
+    KernelStatWaitCtx waitCtx {
+        (maxWaitMs > 0u) ? maxWaitMs : garnet_fw::kFwMountWaitBudgetMs,
+        0u,
+        0u
+    };
+    const garnet_fw::VfsOps ops = make_kernel_vfs_ops(&waitCtx);
     const garnet_fw::FwLoadStatus st = g_cache.load_for_chip(chip, g_garnet_fw_manifest[chip], ops);
     if (st == garnet_fw::FwLoadStatus::ReadyExternal) {
         if (!wasLoaded) {
             fw_table_publish_external(chip, g_cache);
-            rdna4_logf("Garnet: fw-vfs: verified & loaded %u external blobs for %s (SHA-256 pinned, wired for S3)\n",
-                       g_cache.loadedBlobCount, asic->family);
+            if (waitCtx.waitedMs > 0u) {
+                rdna4_logf("Garnet: fw-vfs: verified & loaded %u external blobs for %s (waited %u ms / %u polls, SHA-256 pinned, wired for S3)\n",
+                           g_cache.loadedBlobCount, asic->family, waitCtx.waitedMs, waitCtx.polls);
+            } else {
+                rdna4_logf("Garnet: fw-vfs: verified & loaded %u external blobs for %s (SHA-256 pinned, wired for S3)\n",
+                           g_cache.loadedBlobCount, asic->family);
+            }
         }
         const char *stName = garnet_fw::status_name(st);
         if (g_fwLock) IOLockUnlock(g_fwLock);
@@ -269,8 +300,8 @@ bool fw_ensure_loaded(const AsicInfo *asic, const char **outStatus, const char *
     const char *stName = garnet_fw::status_name(st);
     if (g_fwLock) IOLockUnlock(g_fwLock);
 
-    rdna4_logf("Garnet: fw-vfs: FAIL-CLOSED (%s) on %s for %s; refusing GPU bring-up\n",
-               stName, failBlob, asic->family);
+    rdna4_logf("Garnet: fw-vfs: FAIL-CLOSED (%s) on %s for %s (waited %u/%u ms, %u polls); refusing GPU bring-up\n",
+               stName, failBlob, asic->family, waitCtx.waitedMs, waitCtx.budgetMs, waitCtx.polls);
     if (outStatus) *outStatus = stName;
     if (outSource) *outSource = "unavailable";
     return false;
