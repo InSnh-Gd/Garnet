@@ -89,18 +89,20 @@ static void test_suspend_barrier() {
     // Multi-threaded stress test: 6 workers contend with 40 suspend/resume cycles
     b.reset();
     std::atomic<bool> stop { false };
+    std::atomic<uint32_t> ready { 0 };
     std::atomic<uint64_t> enteredOk { 0 };
     std::atomic<uint64_t> refused { 0 };
     std::atomic<uint32_t> suspendedViolation { 0 };
     std::vector<std::thread> workers;
     for (int t = 0; t < 6; ++t) {
         workers.emplace_back([&]() {
+            ready.fetch_add(1u, std::memory_order_release);
             while (!stop.load(std::memory_order_acquire)) {
                 if (b.try_enter()) {
                     if (b.phase() == BarrierPhase::Suspended) {
                         suspendedViolation.fetch_add(1u, std::memory_order_relaxed);
                     }
-                    enteredOk.fetch_add(1u, std::memory_order_relaxed);
+                    enteredOk.fetch_add(1u, std::memory_order_release);
                     b.leave();
                 } else {
                     refused.fetch_add(1u, std::memory_order_relaxed);
@@ -108,6 +110,12 @@ static void test_suspend_barrier() {
                 }
             }
         });
+    }
+    // Wait until workers are scheduled and enter the open barrier so slow runners
+    // cannot exhaust all 40 cycles before thread startup.
+    while (ready.load(std::memory_order_acquire) < 6u ||
+           enteredOk.load(std::memory_order_acquire) == 0u) {
+        std::this_thread::yield();
     }
     for (int cyc = 0; cyc < 40; ++cyc) {
         while (!b.begin_drain()) std::this_thread::yield();
@@ -493,6 +501,80 @@ static void test_pci_s5_quiesce() {
     }
 }
 
+static void test_sdma7_eviction_policy_and_ring_seed() {
+    using namespace garnets3;
+
+    // 1. Copy-mode selection: visible VRAM >= 64 KiB uses SDMA7 DMA (fixes 109.5 s BAR0 readback),
+    //    tiny < 64 KiB / unaligned / SDMA-down keeps BAR0 CPU fallback safety rail; hi VRAM requires SDMA.
+    expect(select_s3_vram_copy_mode(16ull << 20, true, true, true) == S3VramCopyMode::SdmaDma,
+           "16 MiB visible VRAM uses SDMA7 DMA");
+    expect(select_s3_vram_copy_mode(64ull << 10, true, true, true) == S3VramCopyMode::SdmaDma,
+           "64 KiB visible VRAM boundary uses SDMA7 DMA");
+    expect(select_s3_vram_copy_mode(4096ull, true, true, true) == S3VramCopyMode::Bar0CpuFallback,
+           "4 KiB visible VRAM uses BAR0 CPU fallback safety rail");
+    expect(select_s3_vram_copy_mode((64ull << 10) - 4096ull, true, true, true) == S3VramCopyMode::Bar0CpuFallback,
+           "60 KiB visible VRAM uses BAR0 CPU fallback");
+    expect(select_s3_vram_copy_mode(16ull << 20, true, false, true) == S3VramCopyMode::Bar0CpuFallback,
+           "SDMA down falls back to BAR0 CPU on visible VRAM");
+    expect(select_s3_vram_copy_mode(100000ull, true, true, false) == S3VramCopyMode::Bar0CpuFallback,
+           "unaligned visible VRAM falls back to BAR0 CPU");
+    expect(select_s3_vram_copy_mode(4096ull, false, true, true) == S3VramCopyMode::SdmaDma,
+           "4 KiB high VRAM (non-BAR0) still uses SDMA7 DMA");
+    expect(select_s3_vram_copy_mode(16ull << 20, false, false, true) == S3VramCopyMode::Unavailable,
+           "high VRAM without SDMA fails closed Unavailable");
+    expect(select_s3_vram_copy_mode(100000ull, false, true, false) == S3VramCopyMode::Unavailable,
+           "unaligned high VRAM fails closed Unavailable");
+
+    // 2. Fallback safety gate: never race timed-out/unresolved SDMA DMA or hung GPU with BAR0 CPU.
+    expect(s3_sdma_fallback_allowed(true, false, false, false),
+           "non-timeout setup error on visible VRAM permits BAR0 fallback");
+    expect(!s3_sdma_fallback_allowed(false, false, false, false),
+           "non-visible VRAM forbids BAR0 fallback");
+    expect(!s3_sdma_fallback_allowed(true, true, false, false),
+           "SDMA timeout forbids BAR0 fallback");
+    expect(!s3_sdma_fallback_allowed(true, false, true, false),
+           "unresolved SDMA fence forbids BAR0 fallback");
+    expect(!s3_sdma_fallback_allowed(true, false, false, true),
+           "hung device forbids BAR0 fallback");
+
+    // 3. Batched SDMA7 copy plan: 16 MiB -> 4x4 MiB single kick, 5 MiB -> 4+1 MiB, 64 KiB -> 1x64 KiB.
+    {
+        const auto p16 = plan_s3_sdma_batch(16ull << 20);
+        expect(p16.complete && p16.count == 4u && p16.totalBytes == (16ull << 20),
+               "16 MiB chunk packs into 4 batched 4 MiB SDMA ops");
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            expect_u("16 MiB op offset", p16.ops[i].offset, static_cast<uint64_t>(i) * (4ull << 20));
+            expect_u("16 MiB op bytes", p16.ops[i].bytes, static_cast<uint32_t>(4ull << 20));
+        }
+    }
+    {
+        const auto p5 = plan_s3_sdma_batch(5ull << 20);
+        expect(p5.complete && p5.count == 2u && p5.totalBytes == (5ull << 20) &&
+               p5.ops[0].offset == 0ull && p5.ops[0].bytes == (4ull << 20) &&
+               p5.ops[1].offset == (4ull << 20) && p5.ops[1].bytes == (1ull << 20),
+               "5 MiB chunk splits cleanly into 4 MiB + 1 MiB");
+    }
+    {
+        const auto p64k = plan_s3_sdma_batch(64ull << 10);
+        expect(p64k.complete && p64k.count == 1u && p64k.ops[0].bytes == (64u << 10),
+               "64 KiB chunk produces 1 SDMA op");
+    }
+    expect(!plan_s3_sdma_batch(0ull).complete, "0-byte SDMA batch rejected");
+    expect(!plan_s3_sdma_batch((16ull << 20) + 4096ull).complete, ">16 MiB SDMA batch rejected");
+
+    // 4. Post-S3 CP/KCQ ring WB seqno re-seeding prevents WAIT_REG_MEM64(N) deadlock + instant hang latch.
+    {
+        const auto seed = s3_ring_resume_seed(4217ull, 99ull, 16ull, 8ull);
+        expect_u("gfxWbSeq seeded to pre-S3 emitted", seed.gfxWbSeq, 4217ull);
+        expect_u("gfxRetired seeded to pre-S3 emitted", seed.gfxRetired, 4217ull);
+        expect_u("kcqWbSeq seeded to pre-S3 emitted", seed.kcqWbSeq, 99ull);
+        expect_u("kcqRetired seeded to pre-S3 emitted", seed.kcqRetired, 99ull);
+        expect_u("gfxWptr synced to post-resume cp.wptr", seed.gfxWptr, 16ull);
+        expect_u("kcqWptr synced to post-resume kcq.wptr", seed.kcqWptr, 8ull);
+        expect(!seed.gfxHung && !seed.kcqHung, "hang latches cleared on clean S3 resume");
+    }
+}
+
 static void test_source_contracts(const std::string &root) {
     const std::string srcDir = root + "/src/garnet/src";
     const std::string drv   = slurp(srcDir + "/GarnetDriverCore.cpp") + "\n" +
@@ -506,6 +588,12 @@ static void test_source_contracts(const std::string &root) {
                               slurp(srcDir + "/amd/garnet_ring_gfx.cpp") + "\n" +
                               slurp(srcDir + "/amd/garnet_ring_compute.cpp");
     const std::string life  = slurp(srcDir + "/amd/garnet_s3_lifecycle.cpp");
+    const std::string dvm   = slurp(srcDir + "/amd/garnet_display_vm.cpp");
+    const std::string vcn   = slurp(srcDir + "/amd/garnet_vcn_device.cpp");
+    const std::string umq   = slurp(srcDir + "/amd/mes_umq.cpp");
+    const std::string dmub  = slurp(srcDir + "/dcn/dcn_dmub_handoff.cpp");
+    const std::string dcn   = slurp(srcDir + "/dcn/dcn.cpp");
+    const std::string pfb   = slurp(srcDir + "/GarnetPrimaryFbFams2Pm.cpp");
     const std::string accel = slurp(root + "/src/garnet-accel/src/garnet_accel_display_impl.inc");
 
     expect(ip.find("EnterBaco                  = 0x15") != std::string::npos &&
@@ -532,25 +620,49 @@ static void test_source_contracts(const std::string &root) {
            drv.find("coldReinitAfterS3(") != std::string::npos &&
            drv.find("bringup_hw_resume") != std::string::npos &&
            drv.find("n1c_s3_restore_vram") != std::string::npos &&
-           drv.find("n1c_s3_restore_contexts") != std::string::npos,
-           "GarnetDriver::performS3Resume runs full wake restore sequence");
+           drv.find("n1c_s3_restore_contexts") != std::string::npos &&
+           drv.find("decide_will_not_sleep_action") != std::string::npos &&
+           drv.find("dmubHandoffPrepareS3Resume") != std::string::npos &&
+           drv.find("s3ResetHwIrqCache") != std::string::npos &&
+           drv.find("vcn5::resume(bringup, /*hwReset=*/true)") != std::string::npos,
+           "GarnetDriver::performS3Resume and WillNotSleep wire all 4 S3 blocker fixes");
     expect(init.find("bringup_hw_suspend(") != std::string::npos &&
            init.find("bringup_hw_resume(") != std::string::npos &&
-           init.find("smu_prepare_mp1_for_unload") != std::string::npos,
-           "amdgpu_init.cpp provides non-destructive hw_suspend and hw_resume");
+           init.find("smu_prepare_mp1_for_unload") != std::string::npos &&
+           init.find("kSDMAWBPageBytes") != std::string::npos &&
+           init.find("resource_1_vram") != std::string::npos,
+           "amdgpu_init.cpp provides non-destructive hw_suspend/hw_resume and zeroes SDMA/MES VRAM");
     expect(vram.find("n1c_live_user_bar0_mmap_count()") != std::string::npos &&
            vram.find("n1c_s3_evict_vram(") != std::string::npos &&
            vram.find("n1c_s3_restore_vram(") != std::string::npos &&
-           vram.find("sdma_linear_copy_vram_sys") != std::string::npos,
-           "garnet_vram_alloc.cpp tracks BAR0 mmaps and evicts/restores via SDMA0");
+           vram.find("s3_sdma_transfer_chunk(") != std::string::npos &&
+           vram.find("n1c_sdma_copy_batch_locked(") != std::string::npos &&
+           vram.find("select_s3_vram_copy_mode(") != std::string::npos &&
+           vram.find("s3_sdma_fallback_allowed(") != std::string::npos,
+           "garnet_vram_alloc.cpp evicts and restores visible+high VRAM via batched SDMA7 with BAR0 fallback rail");
     expect(ring.find("n1c_pm_begin_suspend(") != std::string::npos &&
            ring.find("wait_gfx_seq(") != std::string::npos &&
-           ring.find("n1c_s3_restore_contexts(") != std::string::npos,
-           "M3 decomposed engine implements suspend barrier, queue drain, and context restore");
+           ring.find("n1c_s3_restore_contexts(") != std::string::npos &&
+           ring.find("s3_ring_resume_seed(") != std::string::npos &&
+           ring.find("kcq_s3_reset_state_locked()") != std::string::npos &&
+           ring.find("display_vm_s3_resume(ctx)") != std::string::npos &&
+           ring.find("gHdpInvTracker.reset()") != std::string::npos,
+           "M3 decomposed engine re-seeds CP/KCQ WB seqnos, hang trackers, HDP tracker, and DisplayVM on S3 resume");
+    expect(dvm.find("display_vm_s3_resume(") != std::string::npos &&
+           vcn.find("load_firmware(ctx, index)") != std::string::npos &&
+           umq.find("garnet_umq_sync_mqd_ptrs(") != std::string::npos,
+           "DisplayVM, VCN5, and MES UMQ rebuild post-D3cold state cleanly");
+    expect(dmub.find("dmubHandoffPrepareS3Resume()") != std::string::npos &&
+           dmub.find("dcn41_dmub_prepare_cold_reset(") != std::string::npos &&
+           dcn.find("s3ResetHwIrqCache(") != std::string::npos &&
+           pfb.find("coldWakePrimaryLocked(") != std::string::npos &&
+           pfb.find("decide_primary_s3_wake_action(") != std::string::npos,
+           "DCN display resume resets IRQ cache, unlocks DMUB handoff, and runs cold-bringup on cold DCN");
     expect(life.find("s3_inspect_companion_audio") != std::string::npos &&
            life.find("\"Garnet,RunPmStatus\"") != std::string::npos &&
-           life.find("evaluate_runpm_gate") != std::string::npos,
-           "garnet_s3_lifecycle.cpp implements companion Func 1 check and RunPM telemetry");
+           life.find("evaluate_runpm_gate") != std::string::npos &&
+           life.find("vcn5::resume(*ctl.bringup, /*hwReset=*/true)") != std::string::npos,
+           "garnet_s3_lifecycle.cpp implements companion Func 1 check, RunPM telemetry, and BACO VCN fw reload");
     expect(accel.find("PE_parse_boot_argn(\"garnet-s3\"") != std::string::npos &&
            accel.find("kIOPMPreventSystemSleep") != std::string::npos,
            "garnet_accel_display_impl.inc gates sleep veto strictly on garnet-s3=1");
@@ -563,6 +675,7 @@ int main(int argc, char **argv) {
     test_pci_rebar_and_pfm64_wake();
     test_aborted_s3_and_runpm();
     test_pci_s5_quiesce();
+    test_sdma7_eviction_policy_and_ring_seed();
     if (argc > 1) test_source_contracts(argv[1]);
     std::printf("garnet_s3_kernel_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;

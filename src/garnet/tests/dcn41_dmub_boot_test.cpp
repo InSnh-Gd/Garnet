@@ -735,6 +735,60 @@ int main(int argc, char **argv) {
               "CW4 inbox consume timeout latches fail-closed");
     }
 
+    // S3 / D3cold DMUB entry classification & cold-reset path.
+    {
+        constexpr uint64_t kCw4Mc = 0x8001200000ULL;
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_ALIVE_IDLE, 0u, false,
+                                                     DCN41_DMUB_MAP_REGION4, 0x8000000000ULL,
+                                                     0ull, DCN41_DMUB_RB_SIZE) ==
+                  rdna4dmub::DmubHandoffEntryMode::StopAndResetVbios,
+              "idle VBIOS DMUB classifies as StopAndResetVbios");
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_NOT_RUNNING, 0u, true,
+                                                     DCN41_DMUB_MAP_UNKNOWN, 0ull,
+                                                     kCw4Mc, 0u) ==
+                  rdna4dmub::DmubHandoffEntryMode::ColdResetHalted,
+              "post-D3cold NOT_RUNNING DMUB classifies as ColdResetHalted");
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_IN_RESET, 0u, true,
+                                                     DCN41_DMUB_MAP_UNKNOWN, 0ull,
+                                                     kCw4Mc, 0u) ==
+                  rdna4dmub::DmubHandoffEntryMode::ColdResetHalted,
+              "post-D3cold IN_RESET DMUB classifies as ColdResetHalted");
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_ALIVE_IDLE, 1u, true,
+                                                     DCN41_DMUB_MAP_CW4, kCw4Mc,
+                                                     kCw4Mc, DCN41_DMUB_RB_SIZE) ==
+                  rdna4dmub::DmubHandoffEntryMode::ReattachRunningDal,
+              "aborted-S3 running DAL DMUB on our matching CW4 arena classifies as ReattachRunningDal");
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_ALIVE_IDLE, 1u, true,
+                                                     DCN41_DMUB_MAP_CW4, kCw4Mc + 0x10000ULL,
+                                                     kCw4Mc, DCN41_DMUB_RB_SIZE) ==
+                  rdna4dmub::DmubHandoffEntryMode::Refuse,
+              "DAL DMUB on mismatched CW4 address refuses");
+        check(rdna4dmub::classify_dmub_handoff_entry(DCN41_DMUB_ALIVE_BUSY, 0u, false,
+                                                     DCN41_DMUB_MAP_REGION4, 0ull,
+                                                     0ull, DCN41_DMUB_RB_SIZE) ==
+                  rdna4dmub::DmubHandoffEntryMode::Refuse,
+              "busy DMUB refuses handoff");
+    }
+    {
+        // dcn41_dmub_prepare_cold_reset: refuses running DMUB with zero writes, prepares halted DMUB cleanly.
+        SimDmubHw hw;
+        // Default SimDmubHw starts with running VBIOS DMUB (ENABLE=1, SOFT_RESET=0).
+        hw.writes = 0u;
+        check(dcn41_dmub_prepare_cold_reset(&hw.dev) == DCN41_E_STATE && hw.writes == 0u,
+              "prepare_cold_reset refuses running DMUB with zero MMIO writes");
+
+        // Post-D3cold halted (ENABLE=0, SOFT_RESET=0) asserts SOFT_RESET=1, clears windows/scratch0/gpint.
+        hw.regs[kCntl]     = 0u;
+        hw.regs[kCntl2]    = 0u;
+        hw.regs[kScratch0] = 0x12345678u;
+        hw.regs[kGpint]    = 0xDEAD0001u;
+        hw.writes = 0u;
+        check(dcn41_dmub_prepare_cold_reset(&hw.dev) == DCN41_OK &&
+              dcn41_dmub_verify_reset(&hw.dev) == DCN41_OK &&
+              hw.regs[kScratch0] == 0u && hw.regs[kGpint] == 0u,
+              "prepare_cold_reset transitions halted post-D3cold DMUB into verified reset state");
+    }
+
     std::printf("%d/%d checks passed\n", gRun - gFail, gRun);
     return gFail == 0 ? 0 : 1;
 }

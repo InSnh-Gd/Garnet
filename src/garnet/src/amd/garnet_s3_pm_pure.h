@@ -265,6 +265,29 @@ struct S3StateMachine {
     }
 };
 
+// Action classifier for kIOMessageSystemWillNotSleep across all S3State values.
+// Prevents stranding the GPU/displays suspended when macOS cancels sleep after
+// performS3Suspend() already transitioned s3Machine.state to S3State::Suspended.
+enum class WillNotSleepAction : uint8_t {
+    ResumeTransitionsOnly = 0u, // Running && !fbPoweredOff: nothing torn down
+    UnwindFbOnly          = 1u, // Running && fbPoweredOff: FB/DMUB torn down before suspend began
+    UnwindEarlySuspend    = 2u, // Suspending / Evicted: abort drain, discard evicted, restore FB/DMUB
+    FullS3Resume          = 3u, // Suspended: hw_suspend already ran -> must call performS3Resume()
+    QuarantinedNoOp       = 4u, // WakeQuarantined: fail-closed terminal latch
+};
+
+constexpr WillNotSleepAction decide_will_not_sleep_action(S3State state, bool fbPoweredOff) {
+    if (state == S3State::WakeQuarantined) return WillNotSleepAction::QuarantinedNoOp;
+    if (state == S3State::Suspended) return WillNotSleepAction::FullS3Resume;
+    if (state == S3State::Suspending || state == S3State::Evicted) {
+        return WillNotSleepAction::UnwindEarlySuspend;
+    }
+    if (state == S3State::Running && fbPoweredOff) {
+        return WillNotSleepAction::UnwindFbOnly;
+    }
+    return WillNotSleepAction::ResumeTransitionsOnly;
+}
+
 // ---- Host-RAM VRAM Eviction Budgeting & Chunk Plan -------------------------
 
 enum class EvictionBudgetStatus : uint8_t {

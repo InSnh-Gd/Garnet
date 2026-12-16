@@ -556,6 +556,50 @@ void test_ia32_pat_pa6_wc_helpers() {
            "0 cores / null arrays fail closed");
 }
 
+void test_will_not_sleep_unwind_matrix() {
+    using namespace garnet_s3;
+
+    // Every S3State x fbPoweredOff combination must map cleanly with zero stuck-suspended gaps.
+    expect(decide_will_not_sleep_action(S3State::Suspended, true) == WillNotSleepAction::FullS3Resume,
+           "WillNotSleep while Suspended (fb off) runs FullS3Resume");
+    expect(decide_will_not_sleep_action(S3State::Suspended, false) == WillNotSleepAction::FullS3Resume,
+           "WillNotSleep while Suspended (fb on) runs FullS3Resume");
+    expect(decide_will_not_sleep_action(S3State::Suspending, true) == WillNotSleepAction::UnwindEarlySuspend,
+           "WillNotSleep while Suspending unwinds early suspend");
+    expect(decide_will_not_sleep_action(S3State::Evicted, true) == WillNotSleepAction::UnwindEarlySuspend,
+           "WillNotSleep while Evicted unwinds early suspend");
+    expect(decide_will_not_sleep_action(S3State::Running, true) == WillNotSleepAction::UnwindFbOnly,
+           "WillNotSleep while Running with fbPoweredOff unwinds FB/DMUB/secondary");
+    expect(decide_will_not_sleep_action(S3State::Running, false) == WillNotSleepAction::ResumeTransitionsOnly,
+           "WillNotSleep while Running with fb on only resumes transitions");
+    expect(decide_will_not_sleep_action(S3State::WakeQuarantined, true) == WillNotSleepAction::QuarantinedNoOp,
+           "WillNotSleep while WakeQuarantined stays quarantined fail-closed");
+    expect(decide_will_not_sleep_action(S3State::WakeQuarantined, false) == WillNotSleepAction::QuarantinedNoOp,
+           "WillNotSleep while WakeQuarantined (fb on) stays quarantined fail-closed");
+
+    // End-to-end simulation: WillSleep reaches Suspended -> WillNotSleep triggers FullS3Resume ->
+    // subsequent HasPoweredOn is an idempotent no-op because state is already Running.
+    S3StateMachine sm {};
+    sm.configure(true);
+    expect(sm.on_fb_power_off() == TransitionError::Ok &&
+           sm.begin_suspend() == TransitionError::Ok &&
+           sm.mark_evicted() == TransitionError::Ok &&
+           sm.finish_suspend() == TransitionError::Ok &&
+           sm.state == S3State::Suspended,
+           "setup Suspended state before WillNotSleep");
+    expect(decide_will_not_sleep_action(sm.state, sm.fbPoweredOff) == WillNotSleepAction::FullS3Resume,
+           "WillNotSleep detects Suspended and selects FullS3Resume");
+    expect(sm.begin_wake(/*abortedS3Detected=*/true) == TransitionError::Ok &&
+           sm.mark_rebar_checked() == TransitionError::Ok &&
+           sm.mark_restored() == TransitionError::Ok &&
+           sm.finish_wake() == TransitionError::Ok &&
+           sm.on_fb_power_on() == TransitionError::Ok &&
+           sm.state == S3State::Running && !sm.fbPoweredOff,
+           "FullS3Resume from WillNotSleep restores Running + fbPoweredOff=false");
+    expect(decide_will_not_sleep_action(sm.state, sm.fbPoweredOff) == WillNotSleepAction::ResumeTransitionsOnly,
+           "subsequent WillNotSleep/HasPoweredOn sees Running cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -564,6 +608,7 @@ int main() {
     test_eviction_budget_and_chunk_plan();
     test_pci_rebar_bar_pfm64_and_devctl2_restore();
     test_ia32_pat_pa6_wc_helpers();
+    test_will_not_sleep_unwind_matrix();
 
     if (gFail != 0) {
         std::fprintf(stderr, "garnet_s3_pm_test: %d/%d FAILED\n", gFail, gRun);

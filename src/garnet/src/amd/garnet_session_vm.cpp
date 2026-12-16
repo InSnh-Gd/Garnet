@@ -11,6 +11,7 @@
 #include "../webkit_mmap_hook.hpp"
 #include "amdgpu_asic.h"
 #include "garnet_boot_default_pure.h"
+#include "garnet_display_vm.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "garnet_trace_ring.hpp"
@@ -2053,12 +2054,46 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     if (!ctx.dev || !ctx.gmc.gfxhub.inited) return kIOReturnNotReady;
     n1c_ensure_locks();
 
-    // Reset ring accounting cursors cleanly to match post-resume writeback slots.
+    // Re-zero SDMA pre-zeroed source, then re-seed CP/KCQ WB seqno slots and hang
+    // trackers from pre-S3 emitted counters. reset_ring_pointers_for_resume() zeroes
+    // cp.wb_cpu and kcq.wb_cpu; without re-seeding *seq_slot = g*Emitted, the very
+    // first post-S3 submit sees retired(0) < emitted(N), emits WAIT_REG_MEM64(N)
+    // (deadlocking packet 1), and immediately trips hang_detect.
     n1c_s3_rezero_sdma_src(ctx);
-    __atomic_store_n(&gWc, ctx.cp.wptr, __ATOMIC_RELEASE);
     const uint64_t nowNs = n1c_now_ns();
-    garnet_telem::ring_acct_reset(gGfxAcct, gfx_seq_read(), nowNs);
-    garnet_telem::ring_acct_reset(gKcqAcct, kcq_seq_read(), nowNs);
+    const uint64_t gfxEm = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+    const uint64_t kcqEm = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+    const auto seed = garnets3::s3_ring_resume_seed(gfxEm, kcqEm, ctx.cp.wptr, ctx.kcq.wptr);
+    {
+        ScopedLock rl(gRingLock);
+        if (volatile uint64_t *slot = gfx_seq_slot()) {
+            __atomic_store_n(slot, seed.gfxWbSeq, __ATOMIC_RELEASE);
+            sysmem_wmb();
+        }
+        __atomic_store_n(&gGfxRetired, seed.gfxRetired, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWc, seed.gfxWptr, __ATOMIC_RELEASE);
+        garnet_telem::ring_acct_reset(gGfxAcct, seed.gfxRetired, nowNs);
+    }
+    {
+        ScopedLock kl(gKcqRingLock);
+        if (volatile uint64_t *kslot = kcq_seq_slot()) {
+            __atomic_store_n(kslot, seed.kcqWbSeq, __ATOMIC_RELEASE);
+            sysmem_wmb();
+        }
+        __atomic_store_n(&gKcqRetired, seed.kcqRetired, __ATOMIC_RELEASE);
+        kcq_s3_reset_state_locked();
+        garnet_telem::ring_acct_reset(gKcqAcct, seed.kcqRetired, nowNs);
+    }
+    {
+        ScopedLock hl(gHangLock);
+        gHang.lastRetired    = seed.gfxRetired;
+        gHang.tProgress      = nowNs;
+        gHang.hung           = seed.gfxHung;
+        gKcqHang.lastRetired = seed.kcqRetired;
+        gKcqHang.tProgress   = nowNs;
+        gKcqHang.hung        = seed.kcqHung;
+    }
+    gHdpInvTracker.reset();
 
     // Re-initialize VMID pool and re-program WS VMID 8 if active.
     {
@@ -2105,6 +2140,16 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
                     IOLockUnlock(s->lock);
                     return rc;
                 }
+                {
+                    ScopedLock vl(gVmidLock);
+                    uint32_t mask = s->sdmaDirectSlotMask;
+                    while (mask != 0u) {
+                        if ((mask & 1u) != 0u) gVmidPool.beginSubmit(vmid);
+                        mask >>= 1u;
+                    }
+                    // Balance the 1 transient submit pin acquired by vmid_bind_for_submit().
+                    gVmidPool.endSubmit(vmid);
+                }
                 if (s->sdmaDirectSlotMask != 0u) {
                     s->sdmaDirectVmid = vmid;
                     gSdmaUserRings.rebindSessionVmid(sessTok, vmid);
@@ -2139,7 +2184,8 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         IOLockUnlock(s->lock);
     }
 
-    if (ctx.vcn.lock != nullptr) vcn5::resume(ctx);
+    // Rebuild MMHUB/DCN VMID 15 page tables wiped by D3cold/BACO (fails closed to VMID 0 on error).
+    (void)display_vm_s3_resume(ctx);
     return kIOReturnSuccess;
 }
 

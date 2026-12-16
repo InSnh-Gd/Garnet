@@ -1966,4 +1966,68 @@ inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
     return false;
 }
 
+// Post-S3 / post-D3cold primary display wake action selector:
+// After D3cold or BACO reset, DCN 4.01 clocks/PLLs/OTGs/HUBPs/PHYs are completely cold
+// (`liveFound == false`), so calling live applyMode() fails captureSnapshot() with status=1.
+// Cold DCN MUST execute full AtomBIOS cold-bringup before any runtime mode/depth restore.
+enum class PrimaryS3WakeAction : uint8_t {
+    ColdBringup     = 0u, // DCN is cold (!liveFound): run coldBringupPrimaryLocked + mode restore
+    DpmsUnblankLive = 1u, // DCN stayed live & DPMS was blanked & OS wants display ON
+    FastWakeLive    = 2u, // DCN stayed live & not DPMS-blanked: fast plane/DIG check
+    StayBlankedLive = 3u, // DCN stayed live & OS wants display OFF (DarkWake / DPMS blank)
+};
+
+constexpr PrimaryS3WakeAction decide_primary_s3_wake_action(bool liveFound,
+                                                            bool dpmsBlanked,
+                                                            bool shouldBeOn) {
+    if (!liveFound) return PrimaryS3WakeAction::ColdBringup;
+    if (!shouldBeOn) return PrimaryS3WakeAction::StayBlankedLive;
+    return dpmsBlanked ? PrimaryS3WakeAction::DpmsUnblankLive
+                       : PrimaryS3WakeAction::FastWakeLive;
+}
+
+constexpr bool timing_matches_for_wake(const rdna4edidmodes::DetailedTiming &a,
+                                       const rdna4edidmodes::DetailedTiming &b) {
+    if (a.width != b.width || a.height != b.height) return false;
+    if (a.hBlank != b.hBlank || a.vBlank != b.vBlank) return false;
+    const uint64_t diff = (a.pixelClockHz >= b.pixelClockHz)
+                              ? (a.pixelClockHz - b.pixelClockHz)
+                              : (b.pixelClockHz - a.pixelClockHz);
+    return diff <= 10000ull;
+}
+
+// Resolve the target mode ID to restore after post-D3cold cold-bringup rebuilt ModeTable.
+// Preserves the exact pre-S3 modeId (including CoreDisplay 0x80001xxx installed modes)
+// whenever the same EDID reappeared; falls back to matching width/height/refresh or activeModeId.
+inline uint32_t resolve_s3_wake_target_mode(const ModeTable &t,
+                                            int32_t savedModeId,
+                                            bool hadSavedTiming,
+                                            const rdna4edidmodes::DetailedTiming &savedTiming,
+                                            bool sameEdid) {
+    if (sameEdid && modeForId(t, savedModeId, nullptr)) {
+        return static_cast<uint32_t>(savedModeId);
+    }
+    if (hadSavedTiming) {
+        const uint32_t wantMhz = savedTiming.refreshMilliHz();
+        uint32_t bestId = 0u;
+        uint32_t bestDist = 0xFFFFFFFFu;
+        for (size_t i = 0u; i < t.list.count; ++i) {
+            const rdna4edidmodes::Mode &m = t.list.modes[i];
+            if (m.timing.width != savedTiming.width || m.timing.height != savedTiming.height) {
+                continue;
+            }
+            const uint32_t mhz = m.timing.refreshMilliHz();
+            const uint32_t dist = (mhz >= wantMhz) ? (mhz - wantMhz) : (wantMhz - mhz);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestId = m.modeId;
+            }
+        }
+        if (bestId != 0u && bestDist <= 500u) {
+            return bestId;
+        }
+    }
+    return t.activeModeId;
+}
+
 }  // namespace rdna4fbprimary

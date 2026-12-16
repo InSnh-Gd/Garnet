@@ -2632,17 +2632,38 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	if (!owner || !multiDisplayLatchedOn()) return;
 	ensure_auto_lock();
 	if (!gAutoLock) return;
+	(void)bind(owner);
 
-	bool anyHpdHigh = false;
-	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
-	rdna4aux::ActiveOutput priOut {};
-	const uint32_t priHpd = read_primary_output_ro(primaryOtg, &priOut) ? priOut.hpd : 0xFFu;
-	for (uint32_t h = 0u; h < rdna4hpd::kMaxHpdPins; ++h) {
-		if (h == priHpd) continue;
-		if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(h)) ==
-		    rdna4hdmiauto::HpdSenseSample::Connected) {
-			anyHpdHigh = true;
-			break;
+	bool wasActiveBeforeS3 = false;
+	IOLockLock(gAutoLock);
+	ensure_sm_inited_locked();
+	wasActiveBeforeS3 = gAutoSm.wasActiveBeforeS3;
+	IOLockUnlock(gAutoLock);
+
+	auto probeSecondaryHpd = [&]() -> bool {
+		const uint32_t primaryOtg = garnet_primary_fb_active_otg();
+		rdna4aux::ActiveOutput priOut {};
+		const uint32_t priHpd = read_primary_output_ro(primaryOtg, &priOut) ? priOut.hpd : 0xFFu;
+		for (uint32_t h = 0u; h < rdna4hpd::kMaxHpdPins; ++h) {
+			if (h == priHpd) continue;
+			if (rdna4hdmiauto::classify_hpd_sense(read_hpd_sense_ro(h)) ==
+			    rdna4hdmiauto::HpdSenseSample::Connected) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	bool anyHpdHigh = probeSecondaryHpd();
+	// After D3cold / BACO reset, secondary HDMI/DP sinks waking from standby may
+	// need up to ~500 ms after 5V/PHY restore before asserting HPD high.
+	if (wasActiveBeforeS3 && !anyHpdHigh) {
+		constexpr uint32_t kWakeSettleSlices = 20u;
+		constexpr uint32_t kWakeSettleStepMs = 25u;
+		for (uint32_t i = 0u; i < kWakeSettleSlices && !anyHpdHigh; ++i) {
+			if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) break;
+			IOSleep(kWakeSettleStepMs);
+			anyHpdHigh = probeSecondaryHpd();
 		}
 	}
 
@@ -2650,6 +2671,7 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
 	bool spawn = false;
 	IOLockLock(gAutoLock);
+	ensure_sm_inited_locked();
 	act = gAutoSm.on_s3_resume(anyHpdHigh, nowMs);
 	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
 		gAutoReprobePending = true;

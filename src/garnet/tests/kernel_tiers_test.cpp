@@ -1566,7 +1566,12 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     }
 
     // S3 quiesce & resume across 3 active queues (2 in Session 0 + 1 in Session 1):
-    // unmaps all 3, wipes VRAM + GART map, then s3Resume remaps GART, repopulates MQDs, and re-adds all 3!
+    // advance queue 0a's quiescent host wptr/rptr before S3 so s3Resume must sync MQD rptr/wptr
+    // instead of resetting to 0 (which would re-execute stale ring commands [0..wptr) on resume).
+    wptr0a = 0x100000240ull;
+    rptr0a = static_cast<uint32_t>(wptr0a & ((in0a.ring_size_bytes >> 2) - 1u));
+    wptr1a = 0x200000180ull;
+    rptr1a = static_cast<uint32_t>(wptr1a & ((in1.ring_size_bytes >> 2) - 1u));
     const uint32_t addsBeforeS3 = hw.addCalls;
     const uint32_t remsBeforeS3 = hw.removeCalls;
     mgr.s3Quiesce(dev, mes);
@@ -1586,9 +1591,23 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           "s3Resume remaps VMID-0 GART pages, guards MES_ADD_QUEUE, leaves GFXOFF depth=0 while mapped, and restores BAR2 lookup");
     {
         const uint64_t mqdOff = hw.adds[addsBeforeS3].mqd_addr - gmc.vram_start;
-        uint32_t mqdActive = 0u;
+        uint32_t mqdActive = 0u, mqdRptr = 0u, mqdWptrLo = 0u, mqdWptrHi = 0u;
         std::memcpy(&mqdActive, fakeBar0.data() + mqdOff + 130u * 4u, sizeof(mqdActive));
-        check(mqdActive == 1u, "s3Resume repopulates wiped MQD VRAM before re-submitting MES_ADD_QUEUE");
+        std::memcpy(&mqdRptr,   fakeBar0.data() + mqdOff + 138u * 4u, sizeof(mqdRptr));
+        std::memcpy(&mqdWptrLo, fakeBar0.data() + mqdOff + 149u * 4u, sizeof(mqdWptrLo));
+        std::memcpy(&mqdWptrHi, fakeBar0.data() + mqdOff + 150u * 4u, sizeof(mqdWptrHi));
+        const uint64_t mqdWptr = (static_cast<uint64_t>(mqdWptrHi) << 32) | mqdWptrLo;
+        check(mqdActive == 1u && mqdRptr == rptr0a && mqdWptr == wptr0a,
+              "s3Resume repopulates wiped GFX MQD VRAM and syncs rptr/wptr to quiescent pre-S3 host wptr");
+
+        const uint64_t cmqdOff = hw.adds[addsBeforeS3 + 2u].mqd_addr - gmc.vram_start;
+        uint32_t cRptr = 0u, cWptrLo = 0u, cWptrHi = 0u;
+        std::memcpy(&cRptr,   fakeBar0.data() + cmqdOff + 138u * 4u, sizeof(cRptr));
+        std::memcpy(&cWptrLo, fakeBar0.data() + cmqdOff + 182u * 4u, sizeof(cWptrLo));
+        std::memcpy(&cWptrHi, fakeBar0.data() + cmqdOff + 183u * 4u, sizeof(cWptrHi));
+        const uint64_t cWptr = (static_cast<uint64_t>(cWptrHi) << 32) | cWptrLo;
+        check(cRptr == rptr1a && cWptr == wptr1a,
+              "s3Resume repopulates wiped Compute MQD VRAM and syncs pq_rptr/pq_wptr to quiescent pre-S3 host wptr");
     }
 
     // S3 resume failure releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!

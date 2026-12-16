@@ -23,9 +23,12 @@ struct DalDmubState {
 	volatile uint32_t active { 0 };
 	volatile uint32_t faulted { 0 };
 	volatile uint32_t suspended { 0 };
+	volatile uint32_t shutdown { 0 };
 	volatile uint32_t fams2Ver { 0 };
 	volatile uint32_t fams2Armed { 0 };
 	amdgpu::DeviceContext *dev { nullptr };
+	amdgpu::VRAMAllocation arena {};
+	bool hasArena { false };
 	uint64_t arenaVramOff { 0 };
 	uint32_t arenaBytes { 0 };
 	uint64_t mailboxMc { 0 };
@@ -112,6 +115,7 @@ struct LiveHandoffOps {
 	amdgpu::BringupContext *bringup;
 	const uint8_t *vfctRom;
 	uint32_t vfctRomSize;
+	rdna4dmub::DmubHandoffEntryMode entryMode;
 
 	bool prepare_handoff(const rdna4dmub::RegionLayout &layout) {
 		bool supported = false;
@@ -120,9 +124,19 @@ struct LiveHandoffOps {
 			return false;
 		}
 		dcn41_dmub_state st {};
-		if (dcn41_dmub_probe(&gDcn.d, &st) != DCN41_OK || st.verdict != DCN41_DMUB_ALIVE_IDLE || st.dal_fw) {
-			RDNA4LOG("dmcub-fw: preflight refused: DMUB not idle VBIOS (verdict=%u dal_fw=%u; zero writes)",
-			         static_cast<unsigned>(st.verdict), static_cast<unsigned>(st.dal_fw));
+		if (dcn41_dmub_probe(&gDcn.d, &st) != DCN41_OK) {
+			RDNA4LOG("dmcub-fw: preflight refused: DMUB register probe failed (zero writes)");
+			return false;
+		}
+		const bool stateOk =
+		    (entryMode == rdna4dmub::DmubHandoffEntryMode::StopAndResetVbios)
+		        ? (st.verdict == DCN41_DMUB_ALIVE_IDLE && !st.dal_fw)
+		        : (entryMode == rdna4dmub::DmubHandoffEntryMode::ColdResetHalted &&
+		           (st.verdict == DCN41_DMUB_NOT_RUNNING || st.verdict == DCN41_DMUB_IN_RESET));
+		if (!stateOk) {
+			RDNA4LOG("dmcub-fw: preflight refused: DMUB state mismatch (mode=%u verdict=%u dal_fw=%u; zero writes)",
+			         static_cast<unsigned>(entryMode), static_cast<unsigned>(st.verdict),
+			         static_cast<unsigned>(st.dal_fw));
 			return false;
 		}
 		if (!vfctRom || !vfctRomSize || vfctRomSize > layout.cw3Size) {
@@ -141,6 +155,10 @@ struct LiveHandoffOps {
 	}
 
 	int stop_and_reset(uint32_t timeoutUs) {
+		if (entryMode == rdna4dmub::DmubHandoffEntryMode::ColdResetHalted) {
+			gDcn.tag = "dmubrst";
+			return dcn41_dmub_prepare_cold_reset(&gDcn.d);
+		}
 		gDcn.tag = "dmubstop";
 		return dcn41_dmub_stop_and_reset(&gDcn.d, timeoutUs);
 	}
@@ -286,55 +304,170 @@ void handoffDalDmub(GarnetDriver *owner) {
 		return;
 	}
 
-	// Verify CC_DC_PIPE_DIS and idle VBIOS DMUB before allocating VRAM.
+	if (__atomic_load_n(&gDalDmub.shutdown, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) != 0u) {
+		RDNA4LOG("dmcub-fw: preflight aborted: system sleep/shutdown already in progress (zero writes)");
+		owner->setProperty("Garnet,DalDmub", "vbios:suspended");
+		return;
+	}
+	if (__atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) != 0u) {
+		RDNA4LOG("dmcub-fw: preflight refused: prior post-STOP fault latched fail-closed (zero writes)");
+		owner->setProperty("Garnet,DalDmub", "faulted");
+		return;
+	}
+
+	// Snapshot any previously allocated persistent VRAM arena so S3/RunPM resumes
+	// reuse the same arena and aborted sleeps can re-attach a still-running DAL CW4 ring.
+	bool savedHasArena = false;
+	amdgpu::VRAMAllocation savedArena {};
+	uint64_t savedMailboxMc = 0ull;
+	uint32_t savedFwVersion = 0u;
+	IOLockLock(lock);
+	savedHasArena  = gDalDmub.hasArena;
+	savedArena     = gDalDmub.arena;
+	savedMailboxMc = gDalDmub.mailboxMc;
+	savedFwVersion = gDalDmub.fwVersion;
+	IOLockUnlock(lock);
+
+	// Verify CC_DC_PIPE_DIS and classify DMUB entry state before allocating VRAM.
 	bool supported = false;
 	dcn41_dmub_state pre {};
 	if (dcn41_dmub_is_supported(&gDcn.d, &supported) != DCN41_OK || !supported ||
-	    dcn41_dmub_probe(&gDcn.d, &pre) != DCN41_OK || pre.verdict != DCN41_DMUB_ALIVE_IDLE || pre.dal_fw) {
-		RDNA4LOG("dmcub-fw: preflight refused: supported=%u verdict=%u dal_fw=%u (zero writes)",
-		         supported ? 1u : 0u, static_cast<unsigned>(pre.verdict), static_cast<unsigned>(pre.dal_fw));
+	    dcn41_dmub_probe(&gDcn.d, &pre) != DCN41_OK) {
+		RDNA4LOG("dmcub-fw: preflight refused: supported=%u probe failed (zero writes)",
+		         supported ? 1u : 0u);
+		owner->setProperty("Garnet,DalDmub", "vbios:preflight-state");
+		return;
+	}
+	const rdna4dmub::DmubHandoffEntryMode entryMode = rdna4dmub::classify_dmub_handoff_entry(
+	    pre.verdict, pre.dal_fw, savedHasArena, pre.ring_map, pre.ring_addr,
+	    savedMailboxMc, pre.inbox1_size);
+	if (entryMode == rdna4dmub::DmubHandoffEntryMode::Refuse) {
+		RDNA4LOG("dmcub-fw: preflight refused: supported=%u verdict=%u dal_fw=%u ring_map=%u (zero writes)",
+		         supported ? 1u : 0u, static_cast<unsigned>(pre.verdict),
+		         static_cast<unsigned>(pre.dal_fw), static_cast<unsigned>(pre.ring_map));
 		owner->setProperty("Garnet,DalDmub", "vbios:preflight-state");
 		return;
 	}
 
-	amdgpu::VRAMAllocation arena {};
-	if (!bringup->gmc.vram_alloc.alloc(arenaNeed, 4096u, &arena)) {
-		RDNA4LOG("dmcub-fw: preflight refused: visible BAR0 VRAM allocation (%u B) failed (zero writes)", arenaNeed);
-		owner->setProperty("Garnet,DalDmub", "vbios:vram-oom");
+	// Aborted S3 / WillNotSleep path: DAL DMUB stayed alive on our own CW4 arena.
+	// Re-attach the ring and re-verify QUERY_FEATURE_CAPS with zero FW reload.
+	if (entryMode == rdna4dmub::DmubHandoffEntryMode::ReattachRunningDal) {
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		if (!txn.ok) {
+			RDNA4LOG("dmcub-fw: reattach refused: display transaction lease unavailable");
+			owner->setProperty("Garnet,DalDmub", "vbios:lease-unavailable");
+			return;
+		}
+		IOLockLock(lock);
+		if (__atomic_load_n(&gDalDmub.shutdown, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&gDalDmub.faulted, __ATOMIC_ACQUIRE) != 0u) {
+			IOLockUnlock(lock);
+			owner->setProperty("Garnet,DalDmub", "vbios:suspended");
+			return;
+		}
+		dcn41_dmub_state post {};
+		bool reattached = false;
+		dcn41_dmub_feature_caps caps {};
+		uint8_t fams2Ver = 0u;
+		if (dcn41_dmub_probe(&gDcn.d, &post) == DCN41_OK &&
+		    rdna4dmub::classify_dmub_handoff_entry(
+		        post.verdict, post.dal_fw, gDalDmub.hasArena, post.ring_map,
+		        post.ring_addr, gDalDmub.mailboxMc, post.inbox1_size) ==
+		        rdna4dmub::DmubHandoffEntryMode::ReattachRunningDal) {
+			gDalDmub.dev = dev;
+			if (dcn41_dmub_ring_attach(&gDalDmub.ring, &gDcn.d, &post, cw4_mread, cw4_mwrite, &gDalDmub) == DCN41_OK) {
+				dcn41_dmub_cmd query {};
+				dcn41_dmub_build_query_feature_caps(&query);
+				const uint32_t replyHeader = query.header & ~DCN41_DMUB_HDR_RET_STATUS_MASK;
+				gDcn.tag = "dmubcap";
+				if (dcn41_dmub_ring_submit(&gDalDmub.ring, &query) == DCN41_OK &&
+				    dcn41_dmub_ring_wait_idle(&gDalDmub.ring, 1000000u) == DCN41_OK) {
+					amdgpu::amdgpu_hdp_flush(*dev);
+					if (dcn41_dmub_ring_return_data(&gDalDmub.ring, &query) == DCN41_OK &&
+					    query.header == replyHeader &&
+					    query.payload[offsetof(dcn41_dmub_feature_caps, fw_assisted_mclk_switch_ver)] == rdna4dmub::kFams2Version21) {
+						for (uint32_t i = 0u; i < sizeof(caps); ++i) {
+							reinterpret_cast<uint8_t *>(&caps)[i] = query.payload[i];
+						}
+						fams2Ver = caps.fw_assisted_mclk_switch_ver;
+						gDalDmub.caps = caps;
+						__atomic_store_n(&gDalDmub.fams2Ver, fams2Ver, __ATOMIC_RELEASE);
+						__atomic_store_n(&gDalDmub.active, 1u, __ATOMIC_RELEASE);
+						reattached = true;
+					}
+				}
+			}
+		}
+		if (!reattached) {
+			zero_ring_locked();
+			gDalDmub.dev = nullptr;
+		}
+		const uint32_t fwVer = gDalDmub.fwVersion ? gDalDmub.fwVersion : savedFwVersion;
+		const uint64_t cw4Mc = gDalDmub.mailboxMc;
+		IOLockUnlock(lock);
+		if (reattached) {
+			owner->setProperty("Garnet,DalDmub", "active");
+			owner->setProperty("Garnet,DalDmubFwVersion", fwVer, 32);
+			owner->setProperty("Garnet,DalDmubFams2Ver", fams2Ver, 32);
+			RDNA4LOG("dmcub-fw: REATTACHED DAL DMUB fw=%#010x fams2=%#04x cw4_mc=%#llx",
+			         fwVer, static_cast<unsigned>(fams2Ver), static_cast<unsigned long long>(cw4Mc));
+		} else {
+			owner->setProperty("Garnet,DalDmub", "vbios:reattach-failed");
+			RDNA4LOG("dmcub-fw: DAL DMUB CW4 reattach failed");
+		}
 		return;
 	}
-	uint64_t arenaVramOff = 0;
-	if (arena.size < arenaNeed || !bar0_mc_to_off(*dev, arena.gpu_va, arenaNeed, &arenaVramOff)) {
-		bringup->gmc.vram_alloc.free(arena);
-		RDNA4LOG("dmcub-fw: preflight refused: allocated arena %#llx (%llu B) outside BAR0 (zero writes)",
-		         static_cast<unsigned long long>(arena.gpu_va), static_cast<unsigned long long>(arena.size));
-		owner->setProperty("Garnet,DalDmub", "vbios:arena-outside-bar0");
-		return;
+
+	amdgpu::VRAMAllocation arena {};
+	uint64_t arenaVramOff = 0ull;
+	bool reusedArena = false;
+	if (savedHasArena && savedArena.size >= arenaNeed &&
+	    bar0_mc_to_off(*dev, savedArena.gpu_va, arenaNeed, &arenaVramOff)) {
+		arena = savedArena;
+		reusedArena = true;
+	} else {
+		if (!bringup->gmc.vram_alloc.alloc(arenaNeed, 4096u, &arena)) {
+			RDNA4LOG("dmcub-fw: preflight refused: visible BAR0 VRAM allocation (%u B) failed (zero writes)", arenaNeed);
+			owner->setProperty("Garnet,DalDmub", "vbios:vram-oom");
+			return;
+		}
+		if (arena.size < arenaNeed || !bar0_mc_to_off(*dev, arena.gpu_va, arenaNeed, &arenaVramOff)) {
+			bringup->gmc.vram_alloc.free(arena);
+			RDNA4LOG("dmcub-fw: preflight refused: allocated arena %#llx (%llu B) outside BAR0 (zero writes)",
+			         static_cast<unsigned long long>(arena.gpu_va), static_cast<unsigned long long>(arena.size));
+			owner->setProperty("Garnet,DalDmub", "vbios:arena-outside-bar0");
+			return;
+		}
 	}
 
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
 	if (!txn.ok) {
-		bringup->gmc.vram_alloc.free(arena);
+		if (!reusedArena) bringup->gmc.vram_alloc.free(arena);
 		RDNA4LOG("dmcub-fw: preflight refused: display transaction lease unavailable (zero writes)");
 		owner->setProperty("Garnet,DalDmub", "vbios:lease-unavailable");
 		return;
 	}
 
 	IOLockLock(lock);
-	if (__atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) != 0u) {
+	if (__atomic_load_n(&gDalDmub.shutdown, __ATOMIC_ACQUIRE) != 0u ||
+	    __atomic_load_n(&gDalDmub.suspended, __ATOMIC_ACQUIRE) != 0u) {
 		IOLockUnlock(lock);
-		bringup->gmc.vram_alloc.free(arena);
+		if (!reusedArena) bringup->gmc.vram_alloc.free(arena);
 		RDNA4LOG("dmcub-fw: preflight aborted: system sleep/shutdown already in progress (zero writes)");
 		owner->setProperty("Garnet,DalDmub", "vbios:suspended");
 		return;
 	}
-	LiveHandoffOps ops { dev, bringup, vfctRom, vfctRomSize };
+	LiveHandoffOps ops { dev, bringup, vfctRom, vfctRomSize, entryMode };
 	const rdna4dmub::HandoffResult res = rdna4dmub::execute_handoff(
 	    ops, present, optIn, dmubEntry->src, dmubEntry->size, 0u,
 	    arena.gpu_va, arena.size, bringup->psp.sosFwVersion,
 	    1000000u, 1000000u, vfctRomSize);
 
 	if (res.usingDalFw) {
+		gDalDmub.arena = arena;
+		gDalDmub.hasArena = true;
 		gDalDmub.arenaVramOff = arenaVramOff;
 		gDalDmub.arenaBytes = res.layout.totalBytes;
 		gDalDmub.fwVersion = res.fwVersion;
@@ -346,23 +479,26 @@ void handoffDalDmub(GarnetDriver *owner) {
 		owner->setProperty("Garnet,DalDmub", "active");
 		owner->setProperty("Garnet,DalDmubFwVersion", res.fwVersion, 32);
 		owner->setProperty("Garnet,DalDmubFams2Ver", res.fams2Version, 32);
-		RDNA4LOG("dmcub-fw: ACTIVE DAL DMUB fw=%#010x fams2=%#04x cw4_mc=%#llx arena=vram+%#llx (%u B, vfct=%u B)",
+		RDNA4LOG("dmcub-fw: ACTIVE DAL DMUB fw=%#010x fams2=%#04x cw4_mc=%#llx arena=vram+%#llx (%u B, vfct=%u B, mode=%u, reused=%u)",
 		         res.fwVersion, static_cast<unsigned>(res.fams2Version),
 		         static_cast<unsigned long long>(res.layout.mailboxGpuAddr),
-		         static_cast<unsigned long long>(arenaVramOff), res.layout.totalBytes, vfctRomSize);
+		         static_cast<unsigned long long>(arenaVramOff), res.layout.totalBytes, vfctRomSize,
+		         static_cast<unsigned>(entryMode), reusedArena ? 1u : 0u);
 		return;
 	}
 
 	if (res.fallbackVbios && !res.faulted) {
 		zero_ring_locked();
 		IOLockUnlock(lock);
-		bringup->gmc.vram_alloc.free(arena);
+		if (!reusedArena) bringup->gmc.vram_alloc.free(arena);
 		owner->setProperty("Garnet,DalDmub", rdna4dmub::handoff_stage_name(res.stage));
 		RDNA4LOG("dmcub-fw: aborted pre-STOP (%s); VBIOS DMUB untouched", rdna4dmub::handoff_stage_name(res.stage));
 		return;
 	}
 
 	// Post-STOP fault: keep arena pinned (never free VRAM that DMCUB windows may reference).
+	gDalDmub.arena = arena;
+	gDalDmub.hasArena = true;
 	IOLockUnlock(lock);
 	owner->setProperty("Garnet,DalDmub", rdna4dmub::handoff_stage_name(res.stage));
 	RDNA4LOG("dmcub-fw: handoff failed post-STOP (%s); latched fail-closed (FAMS2/MALL/INBOX1 blocked, scanout untouched)",
@@ -371,8 +507,8 @@ void handoffDalDmub(GarnetDriver *owner) {
 
 namespace {
 
-void dmub_handoff_deactivate(uint32_t leaseKind) {
-	// One-way deactivation across S3 sleep, shutdown, or driver stop:
+void dmub_handoff_deactivate(uint32_t leaseKind, bool permanentShutdown) {
+	// Reversible on S3 suspend (cleared by dmubHandoffPrepareS3Resume); permanent on S5/stop.
 	//   1. If FAMS2 is armed, pin UCLK outside rdna4_display_txn and gDalDmub.lock.
 	//   2. Acquire rdna4_display_txn(leaseKind) BEFORE gDalDmub.lock so dcn_wreg()
 	//      never drops DMCUB_INBOX0/INBOX1 writes, bracket FAMS2 disable with INBOX0 HW lock,
@@ -396,6 +532,7 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);
+		if (permanentShutdown) __atomic_store_n(&gDalDmub.shutdown, 1u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
@@ -438,6 +575,7 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 		}
 	}
 	__atomic_store_n(&gFams2FlipRoute, 0u, __ATOMIC_RELEASE);
+	if (permanentShutdown) __atomic_store_n(&gDalDmub.shutdown, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.suspended, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.active, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gDalDmub.fams2Ver, 0u, __ATOMIC_RELEASE);
@@ -450,11 +588,26 @@ void dmub_handoff_deactivate(uint32_t leaseKind) {
 } // namespace
 
 void dmubHandoffSuspend() {
-	dmub_handoff_deactivate(rdna4peer::kLeaseLocalDisplay);
+	dmub_handoff_deactivate(rdna4peer::kLeaseLocalDisplay, /*permanentShutdown=*/false);
+}
+
+void dmubHandoffPrepareS3Resume() {
+	IOLock *lock = __atomic_load_n(&gDalDmub.lock, __ATOMIC_ACQUIRE);
+	if (lock) {
+		IOLockLock(lock);
+		if (__atomic_load_n(&gDalDmub.shutdown, __ATOMIC_ACQUIRE) == 0u) {
+			__atomic_store_n(&gDalDmub.suspended, 0u, __ATOMIC_RELEASE);
+		}
+		IOLockUnlock(lock);
+		return;
+	}
+	if (__atomic_load_n(&gDalDmub.shutdown, __ATOMIC_ACQUIRE) == 0u) {
+		__atomic_store_n(&gDalDmub.suspended, 0u, __ATOMIC_RELEASE);
+	}
 }
 
 void dmubHandoffShutdown() {
-	dmub_handoff_deactivate(rdna4peer::kLeaseDisplayStop);
+	dmub_handoff_deactivate(rdna4peer::kLeaseDisplayStop, /*permanentShutdown=*/true);
 }
 
 void dcn_dal_dmub_note_fams2_armed(bool armed) {

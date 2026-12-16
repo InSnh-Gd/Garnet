@@ -317,6 +317,30 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     mqd[184] = (1u << 15);                                 /* reserved_184 */
 }
 
+/*
+ * Syncs a freshly rebuilt GFX12 user-mode MQD's rptr/wptr fields to a quiescent
+ * pre-S3 host wptr before MES_ADD_QUEUE so CP/MEC does not re-execute stale ring
+ * commands [0..wptr) after D3cold / BACO resume.
+ */
+static inline void garnet_umq_sync_mqd_ptrs(uint32_t mqd[1024],
+                                            uint32_t queue_type,
+                                            uint32_t ring_size_bytes,
+                                            uint64_t quiescent_wptr) {
+    if (!mqd) return;
+    const uint32_t ring_dwords = ring_size_bytes >> 2;
+    const uint32_t rptr_masked = (ring_dwords > 0u && garnet_umq_is_pow2_u32(ring_dwords))
+                                     ? (((uint32_t)quiescent_wptr) & (ring_dwords - 1u))
+                                     : 0u;
+    mqd[138] = rptr_masked; /* cp_gfx_hqd_rptr / cp_hqd_pq_rptr */
+    if (queue_type == RDNA4N_UMQ_TYPE_COMPUTE) {
+        mqd[182] = (uint32_t)(quiescent_wptr & 0xFFFFFFFFull); /* cp_hqd_pq_wptr_lo */
+        mqd[183] = (uint32_t)(quiescent_wptr >> 32);           /* cp_hqd_pq_wptr_hi */
+    } else {
+        mqd[149] = (uint32_t)(quiescent_wptr & 0xFFFFFFFFull); /* cp_gfx_hqd_wptr */
+        mqd[150] = (uint32_t)(quiescent_wptr >> 32);           /* cp_gfx_hqd_wptr_hi */
+    }
+}
+
 /* Per-queue UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */
 struct GarnetUmqVaPinSet {
     bool     active;

@@ -227,6 +227,8 @@ private:
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
     bool     coldBringupPrimaryLocked(GarnetDriver *driver, uint32_t preferredHpd = 0xFFFFFFFFu);
+    bool     coldWakePrimaryLocked(GarnetDriver *driver, bool *outHdrChanged,
+                                   bool *outHdrActive, bool *outSameEdid);
     IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
                                      bool forceRetrain = false,
                                      bool deferPostModePolicy = false);

@@ -489,7 +489,8 @@ void MesUmqManager::zeroVramRange(const DeviceContext &dev, const GMCContext &gm
 }
 
 void MesUmqManager::populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
-                                          const GarnetUmqEntry &entry, const UmqQueueBacking &b) {
+                                          const GarnetUmqEntry &entry, const UmqQueueBacking &b,
+                                          uint64_t initialPtr) {
     if (!b.allocated || b.mqdGang.size < kQueueVramBytes || b.mqdGang.gpu_va < gmc.vram_start) {
         return;
     }
@@ -503,6 +504,9 @@ void MesUmqManager::populateMqdVramLocked(const DeviceContext &dev, const GMCCon
             mqdScratch_, b.mqdGang.gpu_va, entry.ring_gpu_va, entry.ring_size_bytes,
             entry.rptr_gpu_va, entry.wptr_gpu_va, entry.eop_gpu_va,
             entry.doorbell_dword_offset);
+    }
+    if (initialPtr != 0ull) {
+        garnet_umq_sync_mqd_ptrs(mqdScratch_, entry.queue_type, entry.ring_size_bytes, initialPtr);
     }
     const uint64_t off = b.mqdGang.gpu_va - gmc.vram_start;
     if (dev.bar0 && bar0_range_ok(dev, off, GARNET_UMQ_PAGE_BYTES)) {
@@ -1098,7 +1102,12 @@ void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESConte
             gangOnly.gpu_va += GARNET_UMQ_PAGE_BYTES;
             gangOnly.size   -= GARNET_UMQ_PAGE_BYTES;
             zeroVramRange(dev, gmc, gangOnly, GARNET_UMQ_PAGE_BYTES);
-            populateMqdVramLocked(dev, gmc, table_.slots[i], qbSnap);
+            uint64_t quiescentPtr = qbSnap.lastObservedWptr;
+            if (qbSnap.wptrCpu) {
+                sysmem_rmb();
+                quiescentPtr = *qbSnap.wptrCpu;
+            }
+            populateMqdVramLocked(dev, gmc, table_.slots[i], qbSnap, quiescentPtr);
         }
         IOLockUnlock(lock_);
 

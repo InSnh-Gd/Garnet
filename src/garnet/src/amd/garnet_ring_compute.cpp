@@ -30,6 +30,12 @@ uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t d
 
 } // namespace
 
+void kcq_s3_reset_state_locked() {
+    gKcqLastSessionId = 0u;
+    gKcqLastVmid      = 0u;
+    gKcqLastNSigs     = 0u;
+}
+
 // Caller holds ScopedGfxOffGuard OUTSIDE gKcqRingLock.
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !gCtx->kcq.ring_cpu ||

@@ -333,6 +333,10 @@ void AMDGarnetPrimaryFramebuffer::markCursorNeedsProgram() {
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
         fCursorNeedsProgram = true;
+        // Force cursor VRAM re-upload on next reprogramCursorAfterModeset() so
+        // post-D3cold wake restores cached host-RAM cursor pixels into wiped VRAM.
+        fCursorPackedTimingW = 0u;
+        fCursorPackedTimingH = 0u;
     }
     IOLockUnlock(fCursorLock);
 }

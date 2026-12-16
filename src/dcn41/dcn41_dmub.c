@@ -1013,6 +1013,104 @@ int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t limit_us)
     return DCN41_OK;
 }
 
+int dcn41_dmub_prepare_cold_reset(struct dcn41_dev *dev)
+{
+    if (!dcn41_ready(dev)) {
+        return DCN41_E_UNINIT;
+    }
+
+    uint32_t r_cntl  = DCN41_ADDR(dev, DCN41_DMCUB_CNTL);
+    uint32_t r_cntl2 = DCN41_ADDR(dev, DCN41_DMCUB_CNTL2);
+    uint32_t r_gpint = DCN41_ADDR(dev, DCN41_DMCUB_GPINT_DATAIN1);
+    if (r_cntl == DCN41_BAD_OFFSET || r_cntl2 == DCN41_BAD_OFFSET ||
+        r_gpint == DCN41_BAD_OFFSET) {
+        return DCN41_E_WINDOW;
+    }
+
+    uint32_t clear_regs[14];
+    clear_regs[0]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW2_TOP_ADDRESS);
+    clear_regs[1]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW3_TOP_ADDRESS);
+    clear_regs[2]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW4_TOP_ADDRESS);
+    clear_regs[3]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW5_TOP_ADDRESS);
+    clear_regs[4]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW6_TOP_ADDRESS);
+    clear_regs[5]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION3_CW7_TOP_ADDRESS);
+    clear_regs[6]  = DCN41_ADDR(dev, DCN41_DMCUB_REGION4_TOP_ADDRESS);
+    clear_regs[7]  = DCN41_ADDR(dev, DCN41_DMCUB_INBOX1_RPTR);
+    clear_regs[8]  = DCN41_ADDR(dev, DCN41_DMCUB_INBOX1_WPTR);
+    clear_regs[9]  = DCN41_ADDR(dev, DCN41_DMCUB_OUTBOX1_RPTR);
+    clear_regs[10] = DCN41_ADDR(dev, DCN41_DMCUB_OUTBOX1_WPTR);
+    clear_regs[11] = DCN41_ADDR(dev, DCN41_DMCUB_OUTBOX0_RPTR);
+    clear_regs[12] = DCN41_ADDR(dev, DCN41_DMCUB_OUTBOX0_WPTR);
+    clear_regs[13] = DCN41_ADDR(dev, DCN41_DMCUB_SCRATCH0);
+    for (uint32_t i = 0u; i < 14u; ++i) {
+        if (clear_regs[i] == DCN41_BAD_OFFSET) {
+            return DCN41_E_WINDOW;
+        }
+    }
+
+    uint32_t cntl = 0u;
+    int rc = dcn41_read(dev, r_cntl, &cntl);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    uint32_t cntl2 = 0u;
+    rc = dcn41_read(dev, r_cntl2, &cntl2);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    if (cntl == DMUB_BUS_DEAD || cntl2 == DMUB_BUS_DEAD) {
+        return DCN41_E_HW;
+    }
+    /* Refuse with zero writes if DMUB is currently running out of reset. */
+    if (DCN41_FG(DCN41_DMCUB_CNTL, DMCUB_ENABLE, cntl) != 0u &&
+        DCN41_FG(DCN41_DMCUB_CNTL2, DMCUB_SOFT_RESET, cntl2) == 0u) {
+        return DCN41_E_STATE;
+    }
+
+    if (DCN41_FG(DCN41_DMCUB_CNTL2, DMCUB_SOFT_RESET, cntl2) == 0u) {
+        rc = dcn41_write(dev, r_cntl2,
+                         cntl2 | DCN41_M(DCN41_DMCUB_CNTL2, DMCUB_SOFT_RESET));
+        if (rc != DCN41_OK) {
+            return rc;
+        }
+        dev->udelay(dev->cookie, 1u);
+    }
+    uint32_t rb_cntl2 = 0u;
+    rc = dcn41_read(dev, r_cntl2, &rb_cntl2);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    if (rb_cntl2 == DMUB_BUS_DEAD ||
+        DCN41_FG(DCN41_DMCUB_CNTL2, DMCUB_SOFT_RESET, rb_cntl2) == 0u) {
+        return DCN41_E_READBACK;
+    }
+
+    if (DCN41_FG(DCN41_DMCUB_CNTL, DMCUB_ENABLE, cntl) != 0u) {
+        rc = dcn41_write(dev, r_cntl,
+                         cntl & ~DCN41_M(DCN41_DMCUB_CNTL, DMCUB_ENABLE));
+        if (rc != DCN41_OK) {
+            return rc;
+        }
+    }
+    uint32_t rb_cntl = 0u;
+    rc = dcn41_read(dev, r_cntl, &rb_cntl);
+    if (rc != DCN41_OK) {
+        return rc;
+    }
+    if (rb_cntl == DMUB_BUS_DEAD ||
+        DCN41_FG(DCN41_DMCUB_CNTL, DMCUB_ENABLE, rb_cntl) != 0u) {
+        return DCN41_E_READBACK;
+    }
+
+    for (uint32_t i = 0u; i < 14u; ++i) {
+        rc = dcn41_write(dev, clear_regs[i], 0u);
+        if (rc != DCN41_OK) {
+            return rc;
+        }
+    }
+    return dcn41_write(dev, r_gpint, 0u);
+}
+
 static int dmub_write_cw(struct dcn41_dev *dev, const struct dcn41_dmub_window *w,
                          uint32_t r_off, uint32_t r_hi, uint32_t r_base, uint32_t r_top,
                          uint32_t base_mask, uint32_t top_mask, uint32_t en_mask)

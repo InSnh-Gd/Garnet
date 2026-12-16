@@ -149,6 +149,37 @@ inline uint32_t measure_arena_bytes(uint32_t instConstBytes, uint32_t bssDataByt
     return probe.valid ? probe.totalBytes : 0u;
 }
 
+enum class DmubHandoffEntryMode : uint8_t {
+    Refuse             = 0u,
+    StopAndResetVbios  = 1u, // VBIOS DMUB alive & idle (cold boot / post-AtomBIOS-init)
+    ColdResetHalted    = 2u, // DMUB halted or in reset after D3cold / BACO
+    ReattachRunningDal = 3u, // DAL DMUB already running on our matching CW4 arena (WillNotSleep abort)
+};
+
+constexpr DmubHandoffEntryMode classify_dmub_handoff_entry(uint8_t verdict,
+                                                           uint8_t dalFw,
+                                                           bool hasMatchingArena,
+                                                           uint8_t ringMap,
+                                                           uint64_t ringAddr,
+                                                           uint64_t expectedMailboxMc,
+                                                           uint32_t inbox1Size) {
+    if (verdict == DCN41_DMUB_ALIVE_IDLE) {
+        if (dalFw == 0u) return DmubHandoffEntryMode::StopAndResetVbios;
+        if (hasMatchingArena &&
+            ringMap == DCN41_DMUB_MAP_CW4 &&
+            ringAddr == expectedMailboxMc &&
+            expectedMailboxMc != 0ull &&
+            inbox1Size == DCN41_DMUB_RB_SIZE) {
+            return DmubHandoffEntryMode::ReattachRunningDal;
+        }
+        return DmubHandoffEntryMode::Refuse;
+    }
+    if (verdict == DCN41_DMUB_NOT_RUNNING || verdict == DCN41_DMUB_IN_RESET) {
+        return DmubHandoffEntryMode::ColdResetHalted;
+    }
+    return DmubHandoffEntryMode::Refuse;
+}
+
 enum class HandoffStage : uint8_t {
     DisabledByPolicy = 0,
     NoFirmware,

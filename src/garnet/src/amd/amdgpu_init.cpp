@@ -558,6 +558,10 @@ static kern_return_t s3_restore_gart_pt(const DeviceContext &dev, BringupContext
     for (uint64_t i = 0; i < count; ++i) {
         WBAR0_64_WC(dev, ptOff + i * 8ull, src[i]);
     }
+    if (ctx.gmc.mem_scratch_bus != 0ull &&
+        bar0_range_ok(dev, ctx.gmc.mem_scratch_vram_offset, kGMCScratchBytes)) {
+        bar0_memset_vram(dev, ctx.gmc.mem_scratch_vram_offset, 0u, kGMCScratchBytes);
+    }
     storeFence();
     (void)gmc_hdp_flush(dev);
     INIT_LOG("s3: restored %llu KiB GART PT (%llu PTEs)",
@@ -707,12 +711,22 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
     if (ctx.ih.wptr_shadow_cpu) {
         __atomic_store_n(ctx.ih.wptr_shadow_cpu, 0u, __ATOMIC_RELEASE);
     }
+    bool flushedVram = false;
     for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
         ctx.sdma.instance[i].wptr                 = 0ull;
         ctx.sdma.instance[i].enabled              = false;
         ctx.sdma.instance[i].doorbell_test_passed = false;
         ctx.sdma.instance[i].unresolved_fence     = false;
         ctx.sdma.instance[i].dma_unconfirmed      = false;
+        if (ctx.sdma.instance[i].wb_cpu) {
+            memset(ctx.sdma.instance[i].wb_cpu, 0, kSDMAWBPageBytes);
+        }
+        if (ctx.dev && ctx.sdma.instance[i].ring_vram.size != 0ull &&
+            bar0_range_ok(*ctx.dev, ctx.sdma.instance[i].ring_vram_off, ctx.sdma.instance[i].ring_vram.size)) {
+            bar0_memset_vram(*ctx.dev, ctx.sdma.instance[i].ring_vram_off, 0u,
+                             ctx.sdma.instance[i].ring_vram.size);
+            flushedVram = true;
+        }
     }
     ctx.cp.wptr       = 0ull;
     ctx.cp.kgq_mapped = false;
@@ -738,6 +752,18 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
         ctx.mes.pipe[p].sw_wptr = 0ull;
         ctx.mes.pipe[p].enabled = false;
         if (ctx.mes.pipe[p].wb_cpu) memset(ctx.mes.pipe[p].wb_cpu, 0, kASPageSize);
+        if (ctx.dev && ctx.mes.pipe[p].resource_1_vram.size != 0ull &&
+            ctx.mes.pipe[p].resource_1_vram.gpu_va >= ctx.gmc.vram_start) {
+            const uint64_t r1Off = ctx.mes.pipe[p].resource_1_vram.gpu_va - ctx.gmc.vram_start;
+            if (bar0_range_ok(*ctx.dev, r1Off, ctx.mes.pipe[p].resource_1_vram.size)) {
+                bar0_memset_vram(*ctx.dev, r1Off, 0u, ctx.mes.pipe[p].resource_1_vram.size);
+                flushedVram = true;
+            }
+        }
+    }
+    if (flushedVram && ctx.dev) {
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
     }
     ctx.rlc.csb_populated   = false;
     ctx.rlc.csib_programmed = false;

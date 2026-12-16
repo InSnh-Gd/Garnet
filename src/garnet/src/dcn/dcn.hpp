@@ -93,10 +93,12 @@ bool primaryHpdIrqSet(GarnetDriver *drv, uint32_t hpdPin, bool enable);
 void primaryHpdRecoverAck(uint32_t hpdPin);
 void primaryHpdRecoverAckAll();
 void primaryHpdShutdown();
+void s3ResetHwIrqCache(GarnetDriver *drv);
 
 // DAL DMUB firmware handoff, FAMS2 routing, and clock snapshot bridge.
 void handoffDalDmub(GarnetDriver *drv);
 void dmubHandoffSuspend();
+void dmubHandoffPrepareS3Resume();
 void dmubHandoffShutdown();
 bool dcn_dal_dmub_active();
 bool dcn_dal_dmub_faulted();

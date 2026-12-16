@@ -266,8 +266,17 @@ void test_kernel_hardening_contracts(const std::string &root) {
     expect(drv.find("runpm_set_s3_inhibit(runPm, true)") != std::string::npos &&
            drv.find("runpm_set_s3_inhibit(runPm, false)") != std::string::npos,
            "GarnetDriver inhibits runtime PM timer across S3 suspend/resume");
-    expect(drv.find("kIOMessageSystemWillNotSleep") != std::string::npos,
-           "GarnetDriver handles kIOMessageSystemWillNotSleep in S3 callback");
+    expect(drv.find("kIOMessageSystemWillNotSleep") != std::string::npos &&
+           drv.find("decide_will_not_sleep_action") != std::string::npos &&
+           drv.find("FullS3Resume") != std::string::npos,
+           "GarnetDriver handles kIOMessageSystemWillNotSleep including Suspended -> FullS3Resume unwind");
+    expect(drv.find("dmubHandoffPrepareS3Resume()") != std::string::npos &&
+           drv.find("s3ResetHwIrqCache(this)") != std::string::npos &&
+           drv.find("ScopedGfxOffGuard resumeGfxGuard") != std::string::npos,
+           "GarnetDriver S3 resume resets DCN IRQ cache, unlocks DMUB handoff, and guards restore under ScopedGfxOffGuard");
+    expect(pfb.find("coldWakePrimaryLocked(") != std::string::npos &&
+           pfb.find("decide_primary_s3_wake_action(") != std::string::npos,
+           "GarnetPrimaryFramebuffer performs cold-DCN bringup on post-D3cold/BACO wake");
 
     // Runtime PM failed-enter barrier recovery & D3hot return check & VCN/compute snapshot.
     expect(life.find("n1c_pm_activity_snapshot") != std::string::npos &&

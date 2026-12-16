@@ -201,7 +201,8 @@ private:
     void zeroVramRange(const DeviceContext &dev, const GMCContext &gmc,
                        const VRAMAllocation &a, uint64_t bytes);
     void populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
-                               const GarnetUmqEntry &entry, const UmqQueueBacking &b);
+                               const GarnetUmqEntry &entry, const UmqQueueBacking &b,
+                               uint64_t initialPtr = 0ull);
     void freeVram(GMCContext &gmc, const VRAMAllocation &a, bool retain);
     void releaseSessionProcCtxLocked(uint32_t sessionSlot, bool retain,
                                      VRAMAllocation *outFreeAlloc, bool *outRetain);

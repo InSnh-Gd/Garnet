@@ -1021,14 +1021,30 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             }
         } else {
             // Wake: ensure GPU awake, pin UCLK, restore AUX pads + DPCD D0 + retrain/unblank link.
+            // If DCN 4.01 is cold (post-D3cold / post-BACO), execute cold-bringup instead of
+            // live applyMode() (which would fail captureSnapshot with status=1).
             (void)drv->ensureAwakeForDisplay();
             drv->notePrimaryDisplayActive(true);
             if (!pinUclkForModesetLocked(drv)) {
                 RDNA4LOG("primary-fb: DPMS wake UCLK floor pin failed (will recheck post-wake)");
             }
 
+            rdna4aux::ActiveOutput dpmsLive {};
+            const bool dpmsLiveFound = detectLiveOutputLocked(drv, &dpmsLive);
+            bool coldWokeInDpms = false;
+            if (!dpmsLiveFound) {
+                bool hdrChg = false, hdrAct = false, sameEdid = true;
+                coldWokeInDpms = coldWakePrimaryLocked(drv, &hdrChg, &hdrAct, &sameEdid);
+                if (coldWokeInDpms) {
+                    garnet_ddc_set_hdr_active(0u, hdrAct);
+                    (void)rdna4disp_refresh_pipes();
+                } else {
+                    RDNA4LOG("primary-fb: DPMS wake cold-bringup failed on cold DCN");
+                }
+            }
+
             bool needFullRetrain = false;
-            if (fActiveOutput.found) {
+            if (!coldWokeInDpms && dpmsLiveFound && fActiveOutput.found) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
                     PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-wake", fMaxDispClkKhz, fMaxDppClkKhz };
@@ -1084,15 +1100,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                     }
                 }
             }
-            if (needFullRetrain) {
-                (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
-                                              /*forceRetrain=*/true, /*deferPostModePolicy=*/true);
-            } else if (haveTiming) {
-                syncAudioAndVrrLocked(drv, curTiming);
+            if (!coldWokeInDpms && dpmsLiveFound) {
+                if (needFullRetrain) {
+                    (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
+                                                  /*forceRetrain=*/true, /*deferPostModePolicy=*/true);
+                } else if (haveTiming) {
+                    syncAudioAndVrrLocked(drv, curTiming);
+                }
+                bool hdrChg = false, hdrAct = false;
+                syncHdr10SignalingLocked(&hdrChg, &hdrAct);
+                garnet_ddc_set_hdr_active(0u, hdrAct);
             }
-            bool hdrChg = false, hdrAct = false;
-            syncHdr10SignalingLocked(&hdrChg, &hdrAct);
-            garnet_ddc_set_hdr_active(0u, hdrAct);
         }
     }
 
@@ -1305,12 +1323,154 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     syncHdrExitTimer();
 }
 
+__attribute__((noinline))
+bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
+                                                        bool *outHdrChanged,
+                                                        bool *outHdrActive,
+                                                        bool *outSameEdid) {
+    if (outHdrChanged) *outHdrChanged = false;
+    if (outHdrActive)  *outHdrActive  = false;
+    if (outSameEdid)   *outSameEdid   = true;
+    if (!driver) return false;
+
+    // Snapshot pre-S3 connector, EDID, mode/depth, and CoreDisplay installed modes
+    // on the heap before clearing stale state and running AtomBIOS cold-bringup.
+    const uint32_t savedHpd = fActiveOutput.found
+                                  ? fActiveOutput.hpd
+                                  : __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+    const IODisplayModeID savedModeId = fCurrentMode;
+    const IOIndex savedDepth          = fCurrentDepth;
+    rdna4edidmodes::DetailedTiming savedTiming {};
+    const bool hadSavedTiming = rdna4fbprimary::modeForId(fModes, savedModeId, &savedTiming);
+    const bool savedWasHdr10  = rdna4fbprimary::modeIsHdr10(fModes, savedModeId);
+
+    const size_t savedEdidLen = fEdidLen;
+    uint8_t *savedEdid = nullptr;
+    if (savedEdidLen >= rdna4edidmodes::BlockSize && savedEdidLen <= sizeof(fEdid)) {
+        savedEdid = static_cast<uint8_t *>(IOMalloc(savedEdidLen));
+        if (savedEdid) memcpy(savedEdid, fEdid, savedEdidLen);
+    }
+    const size_t savedInstalledCount = fModes.installedCount;
+    const size_t savedInstalledBytes = savedInstalledCount * sizeof(rdna4fbprimary::InstalledMode);
+    rdna4fbprimary::InstalledMode *savedInstalled = nullptr;
+    if (savedInstalledCount > 0u && savedInstalledCount <= rdna4fbprimary::kMaxInstalledModes) {
+        savedInstalled = static_cast<rdna4fbprimary::InstalledMode *>(IOMalloc(savedInstalledBytes));
+        if (savedInstalled) memcpy(savedInstalled, fModes.installed, savedInstalledBytes);
+    }
+
+    auto freeSnapshots = [&]() {
+        if (savedEdid) {
+            IOFree(savedEdid, savedEdidLen);
+            savedEdid = nullptr;
+        }
+        if (savedInstalled) {
+            IOFree(savedInstalled, savedInstalledBytes);
+            savedInstalled = nullptr;
+        }
+    };
+
+    fActiveOutput = rdna4aux::ActiveOutput {};
+    __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+
+    (void)pinUclkForModesetLocked(driver);
+    RDNA4LOG("primary-fb: post-D3cold wake detected cold DCN — running cold-bringup (prefHpd=%u)",
+             savedHpd);
+    if (!coldBringupPrimaryLocked(driver, savedHpd)) {
+        RDNA4LOG("primary-fb: post-D3cold cold-bringup failed (prefHpd=%u)", savedHpd);
+        fDisplayConnected = false;
+        __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
+        freeSnapshots();
+        return false;
+    }
+
+    fDpmsBlanked = false;
+    __atomic_store_n(&fDpmsBlankedAtomic, 0u, __ATOMIC_RELEASE);
+    if (fActiveOutput.isDp) {
+        rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), false);
+    }
+
+    const bool sameEdid = (savedEdid != nullptr && savedEdidLen == fEdidLen &&
+                           memcmp(savedEdid, fEdid, savedEdidLen) == 0);
+    if (outSameEdid) *outSameEdid = sameEdid;
+
+    if (sameEdid && savedInstalled && savedInstalledCount > 0u) {
+        memcpy(fModes.installed, savedInstalled, savedInstalledBytes);
+        fModes.installedCount = savedInstalledCount;
+    }
+
+    const uint32_t targetModeU32 = rdna4fbprimary::resolve_s3_wake_target_mode(
+        fModes, static_cast<int32_t>(savedModeId), hadSavedTiming, savedTiming, sameEdid);
+    const IODisplayModeID targetModeId = static_cast<IODisplayModeID>(targetModeU32);
+    const IOIndex targetDepth = sameEdid ? savedDepth : 0;
+
+    rdna4edidmodes::DetailedTiming broughtUpTiming {}, targetTiming {};
+    const bool hadBroughtUp = rdna4fbprimary::modeForId(fModes, fCurrentMode, &broughtUpTiming);
+    const bool hadTarget    = rdna4fbprimary::modeForId(fModes, targetModeId, &targetTiming);
+    const bool targetHdr10  = rdna4fbprimary::modeIsHdr10(fModes, targetModeId);
+    const bool needSwitch   = hadTarget && (
+        (targetDepth != 0) ||
+        (sameEdid && savedWasHdr10) ||
+        targetHdr10 ||
+        !hadBroughtUp ||
+        !rdna4fbprimary::timing_matches_for_wake(broughtUpTiming, targetTiming));
+
+    if (needSwitch) {
+        RDNA4LOG("primary-fb: post-D3cold restoring pre-S3 mode=%#x depth=%d (%ux%u@%ukHz)",
+                 static_cast<unsigned>(targetModeId), static_cast<int>(targetDepth),
+                 targetTiming.width, targetTiming.height,
+                 static_cast<unsigned>((targetTiming.pixelClockHz + 500ull) / 1000ull));
+        if (applyHardwareModeLocked(targetModeId, targetDepth,
+                                    /*forceRetrain=*/false, /*deferPostModePolicy=*/true) == kIOReturnSuccess) {
+            fCurrentMode  = targetModeId;
+            fCurrentDepth = targetDepth;
+            publishActiveModeDimsLocked();
+        }
+    } else if (hadTarget) {
+        fCurrentMode  = targetModeId;
+        fCurrentDepth = targetDepth;
+        publishActiveModeDimsLocked();
+    }
+
+    rdna4edidmodes::DetailedTiming activeTiming {};
+    const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &activeTiming);
+    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
+                                     haveTiming ? &activeTiming : nullptr,
+                                     fActiveOutput.isDp);
+    rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
+    if (haveTiming) {
+        syncAudioAndVrrLocked(driver, activeTiming);
+    }
+    syncHdr10SignalingLocked(outHdrChanged, outHdrActive);
+    optimizeDet0AndUclkLocked(driver);
+    markCursorNeedsProgram();
+    freeSnapshots();
+    return true;
+}
+
 void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     garnet_primary_fb_resume_system_transitions();
     __atomic_store_n(&fSystemSleeping, 0u, __ATOMIC_RELEASE);
 
-    bool hdrChanged = false;
-    bool hdrActive  = false;
+    // After D3cold, monitors waking from standby may need briefly (~50-300 ms) to assert HPD
+    // after 5V/PHY restore. Poll OUTSIDE fFbLock only when DCN has neither lit OTG nor HPD.
+    if (driver && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+        bool anyLit = false;
+        uint32_t hpdMask = 0u;
+        if (rdna4dcn::dcn_has_lit_otg_or_hpd(driver, &anyLit, &hpdMask) && !anyLit && hpdMask == 0u) {
+            for (uint32_t i = 0u; i < 12u; ++i) {
+                if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) break;
+                IOSleep(25);
+                if (rdna4dcn::dcn_has_lit_otg_or_hpd(driver, &anyLit, &hpdMask) && (anyLit || hpdMask != 0u)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    bool hdrChanged    = false;
+    bool hdrActive     = false;
+    bool coldBroughtUp = false;
+    bool sameEdid      = true;
     if (driver && fFbLock && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         IOLockLock(fFbLock);
         // S3 resume may reset CRB/DET back to firmware defaults; re-verify DET, FAMS2, and UCLK.
@@ -1323,11 +1483,15 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         }
 
         rdna4aux::ActiveOutput live {};
-        (void)detectLiveOutputLocked(driver, &live);
+        const bool liveFound = detectLiveOutputLocked(driver, &live);
+        const auto wakeAct = rdna4fbprimary::decide_primary_s3_wake_action(
+            liveFound, fDpmsBlanked, rdna4dpms::should_be_on(fPowerState, fConnPower));
 
-        if (fDpmsBlanked && rdna4dpms::should_be_on(fPowerState, fConnPower)) {
+        if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::ColdBringup) {
+            coldBroughtUp = coldWakePrimaryLocked(driver, &hdrChanged, &hdrActive, &sameEdid);
+        } else if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::DpmsUnblankLive) {
             (void)applyDpmsLocked(/*blank=*/false);
-        } else {
+        } else if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::FastWakeLive) {
             (void)pinUclkForModesetLocked(driver);
             bool wakeNeedsRetrain = false;
             if (fActiveOutput.found && rdna4dcn::bind(driver) == 0u) {
@@ -1380,6 +1544,18 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         }
         IOLockUnlock(fFbLock);
 
+        if (coldBroughtUp) {
+            driver->notePrimaryDisplayActive(true);
+            registerPeerWithDriver(driver);
+            (void)initCursorSlot(driver);
+            (void)rdna4disp_refresh_pipes();
+            rdna4disp_on_mode_change();
+            attachDdcUnlocked();
+            garnet_ddc_on_dpms(0u, false);
+            publishEdidProperty();
+            publishTimingRangeProperty();
+        }
+
         syncHardwareVbl(!__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE), driver);
         scheduleVblTimerIfEnabled();
         syncHardwareHpd(true, driver);
@@ -1398,7 +1574,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
             const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
             (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
-                gammaPipes, gammaPipeCount, /*reconnect=*/false);
+                gammaPipes, gammaPipeCount, /*reconnect=*/coldBroughtUp && !sameEdid);
         }
     }
     syncUclkWatchdog();

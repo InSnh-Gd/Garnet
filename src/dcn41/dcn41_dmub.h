@@ -309,6 +309,7 @@ int dcn41_dmub_is_supported(struct dcn41_dev *dev, bool *out_sup);
 int dcn41_dmub_verify_reset(struct dcn41_dev *dev);
 int dcn41_dmub_write_boot_options(struct dcn41_dev *dev, uint32_t opts);
 int dcn41_dmub_stop_and_reset(struct dcn41_dev *dev, uint32_t limit_us);
+int dcn41_dmub_prepare_cold_reset(struct dcn41_dev *dev);
 int dcn41_dmub_program_windows(struct dcn41_dev *dev,
                                const struct dcn41_dmub_handoff_windows *cfg);
 int dcn41_dmub_release_and_wait(struct dcn41_dev *dev, uint32_t psp_ver,

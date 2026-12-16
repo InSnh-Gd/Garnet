@@ -417,7 +417,7 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl, bool skipBacoExit = 
         return crc;
     }
 
-    vcn5::resume(*ctl.bringup);
+    vcn5::resume(*ctl.bringup, /*hwReset=*/true);
     n1c_timeline_s3_resume();
     (void)n1c_sdma_user_s3_resume(*ctl.bringup);
 
