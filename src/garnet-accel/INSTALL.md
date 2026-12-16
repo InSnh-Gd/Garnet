@@ -1,30 +1,30 @@
-# `GarnetAccel` (`org.garnet.accel`) installation notes (v0.2.5)
+# `GarnetAccel` (`org.garnet.accel`) installation notes (v0.2.7)
 
-`GarnetAccel.kext` (`org.garnet.accel`, version `0.2.5`) attaches `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`), exposes the `'GRNT'` native user client (ABI `2.1`), and pairs with `Garnet.kext` (`org.garnet.driver`) and `/Library/GPUBundles/GarnetMetal.bundle`.
+`GarnetAccel.kext` (`org.garnet.accel`, version `0.2.7`) attaches `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`), exposes the `'GRNT'` native user client (ABI `2.1`, `GARNET_METAL_ABI` `7`), and pairs with `Garnet.kext` (`org.garnet.driver`), `GarnetHDAU.kext` (`org.garnet.hdau`), and `/Library/GPUBundles/GarnetMetal.bundle`.
 
 Never overwrite a running Auxiliary Kernel Extension bundle in `/Library/Extensions/` while it is loaded. In AuxKC mode, replace the bundle cleanly, remove any superseded auxiliary kext bundle, rebuild only the AuxKC, and verify before rebooting:
 
 NEVER `kmutil install --update-all`
 
-Use `Garnet.app` or `tools/rdna4/install-native.sh` for normal installation; the steps below document the underlying manual layout for `v0.2.5`.
+Use `Garnet.app` or `tools/rdna4/install-native.sh` for normal installation; the steps below document the underlying manual layout for `v0.2.7`.
 
 ## Full SIP (`0x00000000`) BootKC mode (recommended)
 
-Full SIP BootKC mode injects late-binding builds of `Garnet.kext` and `GarnetAccel.kext` directly from OpenCore `EFI/OC/Kexts/` with zero `/Library/Extensions/` kexts and no AuxKC.
+Full SIP BootKC mode injects late-binding builds of `Garnet.kext`, `GarnetHDAU.kext`, and `GarnetAccel.kext` directly from OpenCore `EFI/OC/Kexts/` with zero `/Library/Extensions/` kexts and no AuxKC.
 
-1. Build or obtain the late-binding BootKC kexts (`GARNET_BOOTKC_LATEBIND=1` for `src/garnet-accel`, `GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0` for `src/garnet`), staged under `optional/bootkc/` in a `GARNET_BUILD_BOOTKC=1` release payload alongside externalized SHA-256 firmware under `firmware/`.
-2. Run the matched installer in BootKC mode:
+1. Build or obtain the late-binding BootKC kexts (`GARNET_BOOTKC_LATEBIND=1` for `src/garnet-accel` and `src/garnet-hdau`, `GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0` for `src/garnet`), staged under `optional/bootkc/` in a `GARNET_BUILD_BOOTKC=1` release payload alongside externalized SHA-256 firmware under `firmware/`.
+2. Temporarily unlock Filesystem Protections (`csr-active-config` `0x0002` via `garnetctl sip unlock-fs --config /Volumes/EFI/EFI/OC/config.plist` and reboot) before mutating `/Library/GPUBundles`, then run the matched installer in BootKC mode:
 
    ```sh
    sudo bash tools/rdna4/install-native.sh --mode bootkc /Volumes/EFI
    ```
 
-   This copies `optional/bootkc/Garnet.kext` and `optional/bootkc/GarnetAccel.kext` into `EFI/OC/Kexts/`, stages `/Library/Application Support/Garnet/firmware/`, installs `/Library/GPUBundles/GarnetMetal.bundle`, sets `csr-active-config` to `AAAAAA==` (`0x00000000`), and leaves `/Library/Extensions/` untouched.
+   This copies `optional/bootkc/{Garnet,GarnetHDAU,GarnetAccel}.kext` into `EFI/OC/Kexts/`, stages `/Library/Application Support/Garnet/firmware/`, installs `/Library/GPUBundles/GarnetMetal.bundle`, and sets `csr-active-config` to `AAAAAA==` (`0x00000000`).
 3. Reboot, then verify IORegistry attachment (`GarnetAccelerator` on `IOPCIDevice`) and self-checks with `garnetctl verify`.
 
 ## AuxKC mode (`SIP 0x0003`)
 
-AuxKC mode installs `Garnet.kext` (with embedded firmware) and `GarnetAccel.kext` into `/Library/Extensions/` with SSV sealed (`csr-active-config` `AwAAAA==` = `0x0003`) and links them into the Auxiliary Kernel Collection without a `Lilu.kext` dependency.
+AuxKC mode installs `Garnet.kext` (with embedded firmware), `GarnetHDAU.kext`, and `GarnetAccel.kext` into `/Library/Extensions/` with SSV sealed (`csr-active-config` `AwAAAA==` = `0x0003`) and links them into the Auxiliary Kernel Collection without a `Lilu.kext` dependency.
 
 1. Confirm `GarnetAccel.kext` matches the target macOS build's `IOAcceleratorFamily2` layout fingerprint (`variants/index.json`, 15-class check via `tools/ioaccel-layout/`).
 2. Remove any superseded `GarnetAccel*.kext` from `/Library/Extensions/` after booting safely (or via `tools/rdna4/uninstall-native.sh`), then stage `GarnetAccel.kext` at `/Library/Extensions/GarnetAccel.kext`:
