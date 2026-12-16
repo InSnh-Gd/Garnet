@@ -18,7 +18,7 @@ extern "C" {
 #define GM_XLATE_V4_ABI_VERSION          4u
 #define GM_XLATE_WMMA_VERSION            2u
 #define GM_XLATE_V4_KEY_TAG              "rdna4x-v4-m2v02-bindless"
-#define GM_XLATE_V4_LIB_NAME             "libgarnetxlate.dylib"
+#define GM_XLATE_V4_LIB_NAME             "libgarnet_m2vrt.dylib"
 #define GM_XLATE_V4_CACHE_SUB            "org.garnet.xlate-v4"
 #define GM_XLATE_PATH_MAX                1024u
 #define GM_XLATE_MAX_AIR                 (16u * 1024u * 1024u)

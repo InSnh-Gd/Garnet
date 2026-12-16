@@ -14,7 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include "garnet_mtl4_pure.h"
-#include "garnet_xlate_v4_bind.h"
+#include "garnet_m2vrt_bind.h"
 
 /* Spec-exact ABI fallbacks when building against Vulkan-Headers predating these extensions. */
 #ifndef VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME

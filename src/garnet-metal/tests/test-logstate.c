@@ -9,7 +9,7 @@
 
 #define VK_NO_PROTOTYPES
 #include "garnet_logstate_pure.h"
-#include "garnet_xlate_v4_bind.h"
+#include "garnet_m2vrt_bind.h"
 
 static int g_pass = 0;
 static int g_fail = 0;

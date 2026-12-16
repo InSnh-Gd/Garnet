@@ -323,9 +323,9 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_v2_fn)(VkDevice dev,
 
 #include "garnet_devcaps.h"
 #include "garnet_gate.h"
-#include "garnet_xlate_v4.h"
-#include "garnet_xlate_v4_bind.h"
-#include "garnet_xlate_v5.h"
+#include "garnet_m2vrt.h"
+#include "garnet_m2vrt_loader.h"
+#include "garnet_m2vrt_bind.h"
 #include "garnet_heapalloc.h"
 #include "garnet_heap_backing.h"
 #include "garnet_pool.h"
@@ -725,6 +725,7 @@ typedef struct {
     uint32_t              ioAccelLinearFmtMask;
     char                  osVersion[64];
     char                  radvUuid8[16];
+    gm2vrt_runtime_handle_t m2vrt;
 } RDNA4RuntimeFacade;
 
 /* Per-stage Vulkan descriptor binding record populated from SPIR-V reflection. */

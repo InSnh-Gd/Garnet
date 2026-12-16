@@ -242,8 +242,8 @@ rss_out=$(
     printf 'RSS_MIB=%s\n' "$GARNET_OPT_LAST_PEAK_RSS_MIB"
 )
 grep -Fq 'RSS_MIB=100' <<< "$rss_out"
-! grep -Fq 'garnet_opt_run_timed libgarnetxlate.dylib run_cargo_build' "$repo/tools/rdna4/build-xlate.sh"
-grep -Fq 'garnet_opt_run_timed libgarnetxlate.dylib env' "$repo/tools/rdna4/build-xlate.sh"
+! grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" run_cargo_build' "$repo/tools/rdna4/build-xlate.sh"
+grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" env' "$repo/tools/rdna4/build-xlate.sh"
 
 # 20. GarnetMetal build.sh under zsh with nonexistent GARNET_METAL_PGO_DIR must not clobber $PATH via dep_output
 if command -v zsh >/dev/null 2>&1; then

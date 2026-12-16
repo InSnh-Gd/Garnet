@@ -69,6 +69,7 @@ NOARG_TESTS := \
   test-io-residency \
   test-ledger \
   test-logstate \
+  test-m2vrt-cutover \
   test-mesh-runtime \
   test-mps-wmma \
   test-mtl4-ml \
@@ -87,11 +88,7 @@ NOARG_TESTS := \
   test-tensor-matrix-pure \
   test-vertex-divisor \
   test-vulkan-mc-audit \
-  test-workgroup-spec \
-  test-xlate-v4 \
-  test-xlate-v4-bind \
-  test-xlate-v4-vulkan \
-  test-xlate-v5
+  test-workgroup-spec
 
 SRCDIR_TESTS := \
   test-fencewait \
@@ -124,16 +121,14 @@ CORE_LINK_TESTS := \
   test-intfmt \
   test-ioalias \
   test-ledger \
+  test-m2vrt-cutover \
   test-mesh-runtime \
   test-occ \
   test-pipeline-fallback \
   test-texdesc \
   test-vkpool \
   test-workgroup-spec \
-  test-xlate-fallback \
-  test-xlate-v4 \
-  test-xlate-v4-bind \
-  test-xlate-v5
+  test-xlate-fallback
 
 ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
 
@@ -225,11 +220,11 @@ $(BUILD)/test-rt-sbt-vulkan: ../garnet_rt_sbt.h ../garnet_rt_triangle_pipeline.h
 $(BUILD)/test-mtl4-ml: ../garnet_mtl4_ml_pure.h ../garnet_mtl4_pure.h ../garnet_tensor_pure.h
 $(BUILD)/test-compute-icb: ../garnet_icb_abi.h ../garnet_icb_expand.h ../garnet_dgc_pure.h
 $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
-$(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_xlate_v4_bind.h
+$(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_m2vrt_bind.h
+$(BUILD)/test-m2vrt-cutover: ../garnet_m2vrt.h ../garnet_m2vrt_loader.h ../garnet_m2vrt_bind.h
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
-$(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../garnet_xlate_v4_bind.h
+$(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../garnet_m2vrt_bind.h
 $(BUILD)/test-airr-synth: ../garnet_airr_synth.h
-$(BUILD)/test-xlate-v5: ../garnet_xlate_v5.h ../garnet_xlate_v4.h ../garnet_xlate_v4_bind.h
 
 $(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
 	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"

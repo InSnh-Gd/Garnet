@@ -3,49 +3,81 @@ set -euo pipefail
 export LC_ALL=C
 . "$(dirname "$0")/dep-common.sh"
 dep_reject_retired
-abi=4
-[ "$#" -ge 1 ] && [ "$1" = verify ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4|5] REPO_ROOT LIB'
+abi=m2vrt
+[ "$#" -ge 1 ] && [ "$1" = verify ] || dep_fail 'usage: xlate-guard.sh verify [--abi m2vrt|4|5] REPO_ROOT LIB'
 shift
 if [ "$#" -ge 2 ] && [ "$1" = --abi ]; then
     abi=$2
     shift 2
 fi
-[ "$#" -eq 2 ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4|5] REPO_ROOT LIB'
+[ "$#" -eq 2 ] || dep_fail 'usage: xlate-guard.sh verify [--abi m2vrt|4|5] REPO_ROOT LIB'
 case "$abi" in
-    4|5) ;;
-    *) dep_fail "unsupported translator ABI version: $abi (ABI v3 is removed; ABI v4/v5 supported)" ;;
+    m2vrt|4|5) ;;
+    *) dep_fail "unsupported translator ABI version: $abi (ABI v3 is removed; m2vrt / ABI v4/v5 supported)" ;;
 esac
 dep_load_lock "$1/deps/deps.lock"
 lib=$2
-REQUIRED_SYMBOLS=(
-    garnetx_abi_version
-    garnetx_free
-    garnetx_v4_profile_fingerprint
-    garnetx_v4_inspect_air
-    garnetx_v4_translate_stage
-    garnetx_v4_translate_render
-    garnetx_v4_specialize_spirv
-    garnetx_v4_texture_word
-    garnetx_v4_sampler_word
-)
-xlate_hdrs=("$1/src/garnet-metal/garnet_xlate_v4.h")
-if [ "$abi" = 5 ] && [ -f "$1/src/garnet-metal/garnet_xlate_v5.h" ]; then
-    xlate_hdrs+=("$1/src/garnet-metal/garnet_xlate_v5.h")
-fi
-for xlate_hdr in "${xlate_hdrs[@]}"; do
-    [ -f "$xlate_hdr" ] || continue
-    while IFS= read -r sym; do
-        [ -n "$sym" ] || continue
-        case " ${REQUIRED_SYMBOLS[*]} " in
-            *" $sym "*) ;;
-            *) REQUIRED_SYMBOLS+=("$sym") ;;
-        esac
-    done < <(
-        {
-            grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$xlate_hdr" || [ "$?" -eq 1 ]
-        } | grep -oE 'garnetx_[A-Za-z0-9_]+' | sort -u
+if [ "$abi" = m2vrt ]; then
+    REQUIRED_SYMBOLS=(
+        gm2vrt_abi_version
+        gm2vrt_last_error
+        gm2vrt_clear_last_error
+        gm2vrt_bytes_free
+        gm2vrt_instance_create
+        gm2vrt_device_create
+        gm2vrt_device_query_caps
+        gm2vrt_compute_plan_threads
+        gm2vrt_mtl4_compiler_create
+        gm2vrt_mtl4_compiler_supports_gpl
     )
-done
+    loader_hdr="$1/src/garnet-metal/garnet_m2vrt_loader.h"
+    if [ -f "$loader_hdr" ]; then
+        while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            case " ${REQUIRED_SYMBOLS[*]} " in
+                *" $sym "*) ;;
+                *) REQUIRED_SYMBOLS+=("$sym") ;;
+            esac
+        done < <(
+            {
+                grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$loader_hdr" || [ "$?" -eq 1 ]
+            } | tr -d '"' | sort -u
+        )
+    fi
+else
+    REQUIRED_SYMBOLS=(
+        garnetx_abi_version
+        garnetx_free
+        garnetx_v4_profile_fingerprint
+        garnetx_v4_inspect_air
+        garnetx_v4_translate_stage
+        garnetx_v4_translate_render
+        garnetx_v4_specialize_spirv
+        garnetx_v4_texture_word
+        garnetx_v4_sampler_word
+    )
+    xlate_hdrs=("$1/src/garnet-metal/garnet_m2vrt_bind.h")
+    if [ -f "$1/src/garnet-metal/garnet_xlate_v4.h" ]; then
+        xlate_hdrs=("$1/src/garnet-metal/garnet_xlate_v4.h")
+        if [ "$abi" = 5 ] && [ -f "$1/src/garnet-metal/garnet_xlate_v5.h" ]; then
+            xlate_hdrs+=("$1/src/garnet-metal/garnet_xlate_v5.h")
+        fi
+    fi
+    for xlate_hdr in "${xlate_hdrs[@]}"; do
+        [ -f "$xlate_hdr" ] || continue
+        while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            case " ${REQUIRED_SYMBOLS[*]} " in
+                *" $sym "*) ;;
+                *) REQUIRED_SYMBOLS+=("$sym") ;;
+            esac
+        done < <(
+            {
+                grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$xlate_hdr" || [ "$?" -eq 1 ]
+            } | grep -oE 'garnetx_[A-Za-z0-9_]+' | sort -u
+        )
+    done
+fi
 dep_check_exports "$lib" "${REQUIRED_SYMBOLS[@]}"
 case $(uname -s) in
     Darwin)

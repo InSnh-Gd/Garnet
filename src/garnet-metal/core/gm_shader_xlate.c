@@ -4,7 +4,7 @@
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
 #include "gm_shader_xlate.h"
-#include "../garnet_xlate_v4_bind.h"
+#include "../garnet_m2vrt_bind.h"
 
 #include <ctype.h>
 #include <dirent.h>

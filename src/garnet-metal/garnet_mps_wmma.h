@@ -22,7 +22,7 @@
 #include <string.h>
 
 #include "garnet_devcaps.h"
-#include "garnet_xlate_v4_bind.h"
+#include "garnet_m2vrt_bind.h"
 
 #define GARNET_MPS_WMMA_KERNEL_NAME "AMDConvolution::ndArrayConvolution2DAMD_NHWC"
 

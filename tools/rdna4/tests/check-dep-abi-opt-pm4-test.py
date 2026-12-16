@@ -177,9 +177,9 @@ def main():
         pm4_h = winsys_dir / "radv_darwin_pm4.h"
         pm4_h.write_text(pm4_text, encoding="utf-8")
 
-        m2v_hdr = m2v / "crates/garnetxlate/garnetxlate.h"
+        m2v_hdr = m2v / "crates/garnet-m2vrt/garnet_m2vrt.h"
         m2v_hdr.parent.mkdir(parents=True)
-        m2v_text = build_synthetic_m2v_header()
+        m2v_text = (REPO / "src/garnet-metal/garnet_m2vrt.h").read_text(encoding="utf-8")
         m2v_hdr.write_text(m2v_text, encoding="utf-8")
 
         # 1. Positive pass with radv_darwin_pm4.h
@@ -206,20 +206,14 @@ def main():
         run(mesa, m2v, "240")
         pm4_h.write_text(pm4_text, encoding="utf-8")
 
-        # 5. OPT bit missing & bit mismatch caught
+        # 5. garnet_m2vrt.h drift & ABI version mismatch caught
         m2v_hdr.write_text(
-            re.sub(r"^#define GARNETX_V4_OPT_NATIVE_FASTPATH.*\n", "", m2v_text, flags=re.M),
+            m2v_text.replace("#define GM2VRT_ABI_VERSION          1u", "#define GM2VRT_ABI_VERSION          2u"),
             encoding="utf-8",
         )
-        run(mesa, m2v, "GARNETX_V4_OPT_NATIVE_FASTPATH")
+        run(mesa, m2v, "garnet_m2vrt.h drift")
 
-        m2v_hdr.write_text(
-            m2v_text.replace("GARNETX_V4_OPT_RT_CURVES (1u << 3)", "GARNETX_V4_OPT_RT_CURVES (1u << 12)"),
-            encoding="utf-8",
-        )
-        run(mesa, m2v, "translator v4 opt bit")
-
-    print("check-dep-abi-opt-pm4-test: 9 checks passed")
+    print("check-dep-abi-opt-pm4-test: 8 checks passed")
 
 
 if __name__ == "__main__":

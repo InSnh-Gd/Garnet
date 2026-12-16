@@ -126,56 +126,9 @@ static void gm_compute_fill_buf_residuals(const rdna4x_v4_bind_plan_t *plan,
     }
 }
 
-typedef struct {
-    uint32_t gbase[3];
-    uint32_t local[3];
-    uint32_t groups[3];
-} GMComputeRegion;
-
-/* Decompose a Metal thread grid (threads[0..2]) against nominal threadgroup size
- * (nom[0..2]) into 1..8 uniform-workgroup regions so non-uniform dispatchThreads:
- * never executes out-of-bounds lanes on Vulkan. */
-static uint32_t gm_decompose_compute_grid(const uint32_t threads[3], const uint32_t nom[3],
-                                          GMComputeRegion out[8]) {
-    uint32_t nSeg[3];
-    uint32_t segBase[3][2];
-    uint32_t segLocal[3][2];
-    uint32_t segGroups[3][2];
-
-    for (uint32_t d = 0u; d < 3u; ++d) {
-        uint32_t t = threads[d];
-        uint32_t l = nom[d] ? nom[d] : 1u;
-        uint32_t full = t / l;
-        uint32_t rem = t % l;
-        nSeg[d] = 0u;
-        if (full > 0u) {
-            segBase[d][nSeg[d]] = 0u;
-            segLocal[d][nSeg[d]] = l;
-            segGroups[d][nSeg[d]] = full;
-            nSeg[d]++;
-        }
-        if (rem > 0u) {
-            segBase[d][nSeg[d]] = full;
-            segLocal[d][nSeg[d]] = rem;
-            segGroups[d][nSeg[d]] = 1u;
-            nSeg[d]++;
-        }
-        if (nSeg[d] == 0u) return 0u;
-    }
-
-    uint32_t count = 0u;
-    for (uint32_t iz = 0u; iz < nSeg[2]; ++iz) {
-        for (uint32_t iy = 0u; iy < nSeg[1]; ++iy) {
-            for (uint32_t ix = 0u; ix < nSeg[0]; ++ix) {
-                GMComputeRegion *r = &out[count++];
-                r->gbase[0] = segBase[0][ix];     r->gbase[1] = segBase[1][iy];     r->gbase[2] = segBase[2][iz];
-                r->local[0] = segLocal[0][ix];    r->local[1] = segLocal[1][iy];    r->local[2] = segLocal[2][iz];
-                r->groups[0] = segGroups[0][ix];  r->groups[1] = segGroups[1][iy];  r->groups[2] = segGroups[2][iz];
-            }
-        }
-    }
-    return count;
-}
+/* Ragged dispatchThreads: lowering is handled natively by metal2vulkan-runtime
+ * (gm2vrt_plan_compute_threads: single-dispatch partial-TG / grid_tile lowering).
+ * Legacy 8-region grid decomposition is retired. */
 
 /* ---- Native GFX12 WMMA Conv2D pipeline cache (fail-closed, opt-in via GARNET_MPS_WMMA) ---- */
 typedef struct {
@@ -1044,16 +997,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     return queued;
 }
 
-static BOOL gm_partial_tg_enabled(void) {
-    static dispatch_once_t once;
-    static BOOL enabled = YES;
-    dispatch_once(&once, ^{
-        const char *env = garnet_getenv("GARNET_PARTIAL_TG");
-        enabled = !(env && env[0] == '0' && env[1] == '\0');
-    });
-    return enabled;
-}
-
 static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDNA4StageState *st,
                                     uint64_t *loOut, uint64_t *hiOut) {
     uint64_t lo = 0ull, hi = 0ull;
@@ -1855,7 +1798,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         }
     }
 
-    /* 4. Standard ABI v4 compute dispatch (uniform, lazy partial-TG, or fallback multi-region). */
+    /* 4. metal2vulkan-runtime compute dispatch (uniform or single-dispatch partial-TG / grid_tile). */
     uint32_t threads[3];
     for (uint32_t d = 0u; d < 3u; ++d) {
         if (exact) {
@@ -1869,7 +1812,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
 
     const BOOL isRagged = exact &&
         ((threads[0] % nom[0]) != 0u || (threads[1] % nom[1]) != 0u || (threads[2] % nom[2]) != 0u);
-    if (isRagged && gm_partial_tg_enabled() && [realPso rdna4IsV4]) {
+    if (isRagged) {
         const rdna4x_v4_bind_plan_t *ptgPlan = NULL;
         VkPipelineLayout ptgLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout ptgDsl = VK_NULL_HANDLE;
@@ -1877,84 +1820,78 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         BOOL ptgIndirectStorage = NO;
         const uint64_t *ptgStorageSlots = NULL;
         const uint32_t *ptgCIdx = NULL;
-        if ([realPso rdna4V4PreparePartialPlan:&ptgPlan layout:&ptgLayout dsl:&ptgDsl
-                                      pushDesc:&ptgPushDesc indirectStorage:&ptgIndirectStorage
-                                  storageSlots:&ptgStorageSlots constexprIndices:&ptgCIdx]) {
-            const uint32_t ptgSpecLocal[3] = {
-                ptgPlan->uses_grid_tiles ? 256u : nom[0],
-                ptgPlan->uses_grid_tiles ? 1u : nom[1],
-                ptgPlan->uses_grid_tiles ? 1u : nom[2],
-            };
-            uint32_t ptgNom[3];
-            if (ptgPlan->uses_grid_tiles) {
-                gm_grid_tile(threads, ptgNom);
-            } else {
-                ptgNom[0] = nom[0]; ptgNom[1] = nom[1]; ptgNom[2] = nom[2];
-            }
-            const BOOL ptgStorageAlpha = !ptgIndirectStorage && ptgStorageSlots &&
-                ((ptgStorageSlots[0] & _slots.storage_alpha_mask[0]) ||
-                 (ptgStorageSlots[1] & _slots.storage_alpha_mask[1]));
-            uint64_t ptgSparseLo = 0ull, ptgSparseHi = 0ull;
-            gm_compute_sparse_masks(ptgPlan, &_st, &ptgSparseLo, &ptgSparseHi);
-            VkPipeline ptgPipe = [realPso rdna4V4PartialPipelineForLocal:ptgSpecLocal multiRegion:YES
-                                                               tgLengths:_tgMemLen tgCount:_slots.tg_count
-                                                                sparseLo:ptgSparseLo sparseHi:ptgSparseHi
-                                                            storageAlpha:ptgStorageAlpha];
-            if (ptgPipe != VK_NULL_HANDLE) {
-                const uint32_t z3[3] = { 0u, 0u, 0u };
-                if (ptgCIdx) memcpy(cin.constexpr_samp_idx, ptgCIdx, sizeof(cin.constexpr_samp_idx));
-                else memset(cin.constexpr_samp_idx, 0, sizeof(cin.constexpr_samp_idx));
-                cin.log_buffer_addr = ptgPlan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull;
-                rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, ptgNom, threads, 1u);
-                if (![self rdna4BindComputeV4Layout:ptgLayout dsl:ptgDsl usePush:ptgPushDesc plan:ptgPlan inputs:&cin]) {
-                    return;
-                }
-                if (ptgPipe != _boundPipe && vk->cmd_bind_pipeline) {
-                    vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptgPipe);
-                    _boundPipe = ptgPipe;
-                }
-                if (vk->cmd_dispatch) {
-                    const uint32_t nx = ptgNom[0] ?: 1u;
-                    const uint32_t ny = ptgNom[1] ?: 1u;
-                    const uint32_t nz = ptgNom[2] ?: 1u;
-                    const uint32_t gx = 1u + (threads[0] - 1u) / nx;
-                    const uint32_t gy = 1u + (threads[1] - 1u) / ny;
-                    const uint32_t gz = 1u + (threads[2] - 1u) / nz;
-                    vk->cmd_dispatch(_vkCmd, gx, gy, gz);
-                }
-                _dispatchedAny = YES;
-                _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
-                gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
-                _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
-                return;
-            }
-        }
-    }
-
-    GMComputeRegion regs[8];
-    uint32_t nr = gm_decompose_compute_grid(threads, nom, regs);
-    if (nr == 0u) return;
-
-    const BOOL multiRegion = (nr > 1u);
-    for (uint32_t r = 0u; r < nr; ++r) {
-        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, regs[r].gbase, nom, threads, 0u);
-        if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+        if (![realPso rdna4IsV4] ||
+            ![realPso rdna4V4PreparePartialPlan:&ptgPlan layout:&ptgLayout dsl:&ptgDsl
+                                       pushDesc:&ptgPushDesc indirectStorage:&ptgIndirectStorage
+                                   storageSlots:&ptgStorageSlots constexprIndices:&ptgCIdx]) {
+            [_cb rdna4Fail:rdna4_err(63, @"failed to prepare partial-threadgroup compute plan")];
             return;
         }
-        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
-                                                 tgLengths:_tgMemLen tgCount:_slots.tg_count
-                                                  sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
-        if (pipe == VK_NULL_HANDLE) {
-            [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
+        gm2vrt_compute_dispatch_plan_t dplan;
+        if (gm2vrt_plan_compute_threads(&RDNA4R.m2vrt.api, threads, nom,
+                                        ptgPlan->uses_grid_tiles ? 0u : 1u, &dplan) != GM2VRT_OK) {
+            [_cb rdna4Fail:rdna4_err(63, @"invalid ragged compute dispatch grid")];
             return;
         }
-        if (pipe != _boundPipe && vk->cmd_bind_pipeline) {
-            vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            _boundPipe = pipe;
+        const uint32_t *ptgNom = ptgPlan->uses_grid_tiles ? dplan.grid_tile : nom;
+        const BOOL ptgStorageAlpha = !ptgIndirectStorage && ptgStorageSlots &&
+            ((ptgStorageSlots[0] & _slots.storage_alpha_mask[0]) ||
+             (ptgStorageSlots[1] & _slots.storage_alpha_mask[1]));
+        uint64_t ptgSparseLo = 0ull, ptgSparseHi = 0ull;
+        gm_compute_sparse_masks(ptgPlan, &_st, &ptgSparseLo, &ptgSparseHi);
+        VkPipeline ptgPipe = [realPso rdna4V4PartialPipelineForLocal:dplan.workgroup_size multiRegion:YES
+                                                           tgLengths:_tgMemLen tgCount:_slots.tg_count
+                                                            sparseLo:ptgSparseLo sparseHi:ptgSparseHi
+                                                        storageAlpha:ptgStorageAlpha];
+        if (ptgPipe == VK_NULL_HANDLE) {
+            [_cb rdna4Fail:rdna4_err(63, @"failed to compile partial-threadgroup compute pipeline")];
+            return;
+        }
+        const uint32_t z3[3] = { 0u, 0u, 0u };
+        if (ptgCIdx) memcpy(cin.constexpr_samp_idx, ptgCIdx, sizeof(cin.constexpr_samp_idx));
+        else memset(cin.constexpr_samp_idx, 0, sizeof(cin.constexpr_samp_idx));
+        cin.log_buffer_addr = ptgPlan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull;
+        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, ptgNom, threads, 1u);
+        if (![self rdna4BindComputeV4Layout:ptgLayout dsl:ptgDsl usePush:ptgPushDesc plan:ptgPlan inputs:&cin]) {
+            return;
+        }
+        if (ptgPipe != _boundPipe && vk->cmd_bind_pipeline) {
+            vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptgPipe);
+            _boundPipe = ptgPipe;
         }
         if (vk->cmd_dispatch) {
-            vk->cmd_dispatch(_vkCmd, regs[r].groups[0], regs[r].groups[1], regs[r].groups[2]);
+            vk->cmd_dispatch(_vkCmd, dplan.group_count[0], dplan.group_count[1], dplan.group_count[2]);
         }
+        _dispatchedAny = YES;
+        _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
+        _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
+        return;
+    }
+
+    const uint32_t z3[3] = { 0u, 0u, 0u };
+    const uint32_t groups[3] = {
+        threads[0] / (nom[0] ?: 1u),
+        threads[1] / (nom[1] ?: 1u),
+        threads[2] / (nom[2] ?: 1u),
+    };
+    rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, nom, threads, 0u);
+    if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+        return;
+    }
+    VkPipeline pipe = [realPso rdna4V4PipelineForLocal:nom multiRegion:NO
+                                             tgLengths:_tgMemLen tgCount:_slots.tg_count
+                                              sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
+    if (pipe == VK_NULL_HANDLE) {
+        [_cb rdna4Fail:rdna4_err(63, @"failed to compile compute pipeline variant")];
+        return;
+    }
+    if (pipe != _boundPipe && vk->cmd_bind_pipeline) {
+        vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        _boundPipe = pipe;
+    }
+    if (vk->cmd_dispatch) {
+        vk->cmd_dispatch(_vkCmd, groups[0], groups[1], groups[2]);
     }
     _dispatchedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;

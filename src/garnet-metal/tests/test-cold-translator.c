@@ -7,7 +7,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <time.h>
-#include "garnet_xlate_v4.h"
+#include "garnet_m2vrt_bind.h"
 
 static void *realLibrary;
 static _Atomic unsigned calls;

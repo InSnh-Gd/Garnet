@@ -670,6 +670,14 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
         }
         output.writeMask = input.writeMask;
     }
+    BOOL gplActive = (RDNA4R.m2vrt.active && RDNA4R.m2vrt.mtl4_compiler &&
+                      RDNA4R.m2vrt.api.mtl4_compiler_supports_gpl &&
+                      RDNA4R.m2vrt.api.mtl4_compiler_supports_gpl(RDNA4R.m2vrt.mtl4_compiler) != 0) ||
+                     RDNA4R.gpl;
+    if (gplActive) {
+        RDNA4LOG("MTL4Compiler GPL specialization active for render pipeline '%s'",
+                 specialized.label.UTF8String ?: "<unlabeled>");
+    }
     id<MTLRenderPipelineState> pso = legacyOpts
         ? [_device newRenderPipelineStateWithDescriptor:specialized options:legacyOpts reflection:NULL error:error]
         : [_device newRenderPipelineStateWithDescriptor:specialized error:error];

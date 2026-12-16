@@ -379,14 +379,16 @@ GARNET_INTERNAL BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
 }
 
 GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
+    const char *envM2vrt = garnet_getenv("GARNET_M2VRT_LIB");
+    if (envM2vrt && envM2vrt[0]) return [NSString stringWithUTF8String:envM2vrt];
     const char *envPath = garnet_getenv("GARNET_XLATE_LIB");
     if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
-    NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM2VRT_LIB_NAME] : nil;
     if (rp.length && access(rp.fileSystemRepresentation, R_OK) == 0) return rp;
-    NSString *fp = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    NSString *fp = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@GM2VRT_LIB_NAME] : nil;
     if (fp.length && access(fp.fileSystemRepresentation, R_OK) == 0) return fp;
-    return rp ?: (fp ?: @GM_XLATE_V4_LIB_NAME);
+    return rp ?: (fp ?: @GM2VRT_LIB_NAME);
 }
 
 GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
@@ -409,7 +411,7 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     if (!ok) {
         rdna4x_translation_error(err, loadErr[0]
             ? [NSString stringWithUTF8String:loadErr]
-            : @"libgarnetxlate.dylib unavailable");
+            : @"libgarnet_m2vrt.dylib unavailable");
         return NULL;
     }
     return &g_xlib;
