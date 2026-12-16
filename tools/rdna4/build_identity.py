@@ -35,12 +35,28 @@ RELEASE_VULKAN_LIB = (
 GARNET_KEXT = "Garnet.kext"
 GARNET_ID = "org.garnet.driver"
 GARNET_EXECUTABLE = "Garnet"
+HDAU_KEXT = "GarnetHDAU.kext"
+HDAU_ID = "org.garnet.hdau"
+HDAU_EXECUTABLE = "GarnetHDAU"
 ACCEL_KEXT = "GarnetAccel.kext"
 ACCEL_ID = "org.garnet.accel"
 ACCEL_EXECUTABLE = "GarnetAccel"
 PCIBARCOMPAT_KEXT = "GarnetPCIBarCompat.kext"
 PCIBARCOMPAT_ID = "org.garnet.pcibarcompat"
 PCIBARCOMPAT_EXECUTABLE = "GarnetPCIBarCompat"
+SMC_KEXT = "SMCGarnetGPU.kext"
+SMC_ID = "org.garnet.smc"
+SMC_EXECUTABLE = "SMCGarnetGPU"
+DISPLAY_AUDIO_BUNDLE = "GarnetDisplayAudio.driver"
+DISPLAY_AUDIO_ID = "org.garnet.GarnetDisplayAudio"
+DISPLAY_AUDIO_EXECUTABLE = "GarnetDisplayAudio"
+OPENCL_DYLIB_TARGET = "/usr/local/lib/libgarnetopencl.dylib"
+AFMF_DYLIB_TARGET = "/usr/local/lib/libgarnet_afmf_layer.dylib"
+BOOTKC_FORBIDDEN_LIBS = (
+    "com.apple.iokit.IOGraphicsFamily",
+    "com.apple.iokit.IOAcceleratorFamily2",
+    "as.vit9696.Lilu",
+)
 ANCHOR_INJECTOR_KEXT = "GarnetAnchorInjector.kext"
 ANCHOR_INJECTOR_ID = "org.garnet.anchor-injector"
 ANCHOR_ID = "org.garnet.code-signing"
@@ -388,6 +404,14 @@ def verify_accel_personality(info):
     pers = info.get("IOKitPersonalities")
     if not isinstance(pers, dict):
         raise IdentityError("accel Info.plist missing IOKitPersonalities")
+    if info.get("GarnetBootKCLateBind") is True:
+        if pers:
+            raise IdentityError(
+                "BootKC GarnetAccel.kext must not declare static IOKitPersonalities (got {!r})".format(
+                    sorted(pers.keys())
+                )
+            )
+        return
     ga = pers.get("GarnetAccelerator")
     if not isinstance(ga, dict):
         raise IdentityError("accel Info.plist missing GarnetAccelerator personality")
@@ -839,6 +863,205 @@ def _verify_fingerprint_doc(fp_path, expected_layout_id=None):
     return fp
 
 
+def verify_bootkc_latebind_kext(kext_path, expected_bundle, expected_id, expected_exec, prefix):
+    verify_standalone_kext(kext_path, expected_bundle, expected_id, expected_exec, prefix)
+    plist = Path(kext_path).resolve() / "Contents/Info.plist"
+    info = plistlib.loads(plist.read_bytes())
+    if info.get("GarnetBootKCLateBind") is not True:
+        raise IdentityError(
+            "BootKC {} missing GarnetBootKCLateBind=true".format(expected_bundle)
+        )
+    libs = info.get("OSBundleLibraries")
+    if isinstance(libs, dict):
+        for forbidden in BOOTKC_FORBIDDEN_LIBS:
+            if forbidden in libs:
+                raise IdentityError(
+                    "BootKC {} declares forbidden library {}".format(expected_bundle, forbidden)
+                )
+
+
+def verify_smc_kext(kext_path):
+    raw_path = Path(kext_path)
+    if raw_path.is_symlink() or not raw_path.is_dir():
+        raise IdentityError("SMCGarnetGPU kext missing or symlink: {}".format(kext_path))
+    kext = raw_path.resolve()
+    if kext.name != SMC_KEXT:
+        raise IdentityError("SMC kext must be {}, got {}".format(SMC_KEXT, kext.name))
+    plist = kext / "Contents/Info.plist"
+    try:
+        data = plist.read_bytes()
+        info = plistlib.loads(data)
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise IdentityError("cannot read {}: {}".format(plist, error)) from error
+    if info.get("CFBundleIdentifier") != SMC_ID:
+        raise IdentityError(
+            "wrong SMCGarnetGPU CFBundleIdentifier: {!r}".format(info.get("CFBundleIdentifier"))
+        )
+    if info.get("CFBundleExecutable") != SMC_EXECUTABLE:
+        raise IdentityError(
+            "wrong SMCGarnetGPU CFBundleExecutable: {!r}".format(info.get("CFBundleExecutable"))
+        )
+    binary = kext / "Contents/MacOS" / SMC_EXECUTABLE
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise IdentityError("missing or empty SMCGarnetGPU executable: {}".format(binary))
+    libs = info.get("OSBundleLibraries")
+    if not isinstance(libs, dict) or not libs:
+        raise IdentityError("SMCGarnetGPU Info.plist missing OSBundleLibraries")
+    if "as.vit9696.Lilu" not in libs or "as.vit9696.VirtualSMC" not in libs:
+        raise IdentityError("SMCGarnetGPU must declare as.vit9696.Lilu and as.vit9696.VirtualSMC")
+    for lib_key in libs:
+        if lib_key.startswith("org.garnet."):
+            raise IdentityError("SMCGarnetGPU must not declare forbidden dependency {}".format(lib_key))
+        if lib_key not in ("as.vit9696.Lilu", "as.vit9696.VirtualSMC") and not lib_key.startswith("com.apple.kpi."):
+            raise IdentityError("SMCGarnetGPU declares non-whitelisted dependency {}".format(lib_key))
+    if not info.get("CFBundleVersion"):
+        raise IdentityError("SMCGarnetGPU bundle has no CFBundleVersion")
+    binary_data = binary.read_bytes()
+    for label, blob in (("Info.plist", data), ("executable", binary_data)):
+        for token in LEGACY_IDENTITY_TOKENS:
+            if token == b"as.vit9696.Lilu":
+                continue
+            if token in blob:
+                raise IdentityError(
+                    "legacy {} identity remains in SMCGarnetGPU {}".format(token.decode("ascii"), label)
+                )
+
+
+def verify_display_audio_driver(bundle_path):
+    raw_path = Path(bundle_path)
+    if raw_path.is_symlink() or not raw_path.is_dir():
+        raise IdentityError("GarnetDisplayAudio.driver missing or symlink: {}".format(bundle_path))
+    bundle = raw_path.resolve()
+    if bundle.name != DISPLAY_AUDIO_BUNDLE:
+        raise IdentityError("display audio bundle must be {}, got {}".format(DISPLAY_AUDIO_BUNDLE, bundle.name))
+    plist = bundle / "Contents/Info.plist"
+    try:
+        info = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise IdentityError("cannot read {}: {}".format(plist, error)) from error
+    if info.get("CFBundleIdentifier") != DISPLAY_AUDIO_ID:
+        raise IdentityError(
+            "wrong GarnetDisplayAudio CFBundleIdentifier: {!r}".format(info.get("CFBundleIdentifier"))
+        )
+    if info.get("CFBundleExecutable") != DISPLAY_AUDIO_EXECUTABLE:
+        raise IdentityError(
+            "wrong GarnetDisplayAudio CFBundleExecutable: {!r}".format(info.get("CFBundleExecutable"))
+        )
+    binary = bundle / "Contents/MacOS" / DISPLAY_AUDIO_EXECUTABLE
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise IdentityError("missing or empty GarnetDisplayAudio executable: {}".format(binary))
+
+
+def verify_firmware_manifest(fw_dir):
+    manifest = fw_dir / "manifest.sha256"
+    if not manifest.is_file():
+        raise IdentityError("missing firmware/manifest.sha256")
+    entries = 0
+    seen = set()
+    for line_no, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        m = re.fullmatch(r"([0-9a-f]{64})  ([^/\\]+\.bin)", raw)
+        if not m:
+            raise IdentityError("firmware/manifest.sha256 line {} malformed: {!r}".format(line_no, raw))
+        expected_hash, blob = m.group(1), m.group(2)
+        if blob in seen:
+            raise IdentityError("duplicate firmware/manifest.sha256 entry: {}".format(blob))
+        seen.add(blob)
+        blob_path = fw_dir / blob
+        if not blob_path.is_file() or blob_path.stat().st_size == 0:
+            raise IdentityError("missing or empty firmware blob listed in manifest.sha256: {}".format(blob))
+        actual_hash = sha256_file(blob_path)
+        if actual_hash != expected_hash:
+            raise IdentityError(
+                "firmware blob {} SHA256 mismatch: expected {}, got {}".format(blob, expected_hash, actual_hash)
+            )
+        entries += 1
+    if entries == 0:
+        raise IdentityError("firmware/manifest.sha256 contains no firmware entries")
+
+
+def verify_opencl_payload(opencl_dir):
+    if not opencl_dir.is_dir():
+        raise IdentityError("missing optional/opencl directory")
+    dylib = opencl_dir / "libgarnetopencl.dylib"
+    icd = opencl_dir / "garnet.icd"
+    if not dylib.is_file() or dylib.stat().st_size == 0:
+        raise IdentityError("missing or empty optional/opencl/libgarnetopencl.dylib")
+    if not icd.is_file():
+        raise IdentityError("missing optional/opencl/garnet.icd")
+    target = icd.read_text(encoding="utf-8").strip()
+    if target != OPENCL_DYLIB_TARGET:
+        raise IdentityError(
+            "unexpected optional/opencl/garnet.icd content: {!r} (expected {!r})".format(target, OPENCL_DYLIB_TARGET)
+        )
+
+
+def verify_afmf_payload(afmf_dir):
+    if not afmf_dir.is_dir():
+        raise IdentityError("missing optional/afmf directory")
+    dylib = afmf_dir / "libgarnet_afmf_layer.dylib"
+    manifest = afmf_dir / "garnet_afmf_layer.json"
+    if not dylib.is_file() or dylib.stat().st_size == 0:
+        raise IdentityError("missing or empty optional/afmf/libgarnet_afmf_layer.dylib")
+    if not manifest.is_file():
+        raise IdentityError("missing optional/afmf/garnet_afmf_layer.json")
+    try:
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise IdentityError("invalid optional/afmf/garnet_afmf_layer.json: {}".format(error)) from error
+    layer = doc.get("layer") if isinstance(doc, dict) else None
+    if (
+        not isinstance(layer, dict)
+        or layer.get("library_path") != AFMF_DYLIB_TARGET
+        or layer.get("name") != "VK_LAYER_GARNET_afmf"
+        or layer.get("disable_environment") != {"GARNET_AFMF": "0"}
+    ):
+        raise IdentityError("invalid optional/afmf/garnet_afmf_layer.json schema")
+
+
+def verify_zink_gl_payload(gl_dir):
+    if not gl_dir.is_dir():
+        raise IdentityError("missing optional/gl directory")
+    for lib_name in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libGLzink.dylib", "libglfw.3.dylib"):
+        p = gl_dir / lib_name
+        if not p.is_file() or p.stat().st_size == 0:
+            raise IdentityError("missing or empty optional/gl/{}".format(lib_name))
+    galliums = [p for p in sorted(gl_dir.iterdir()) if p.is_file() and p.name.startswith("libgallium-") and p.name.endswith(".dylib")]
+    if len(galliums) != 1 or galliums[0].stat().st_size == 0:
+        raise IdentityError("optional/gl must contain exactly 1 non-empty libgallium-*.dylib, found {}".format(len(galliums)))
+    win64_dir = gl_dir / "win64"
+    if win64_dir.exists():
+        if not win64_dir.is_dir():
+            raise IdentityError("optional/gl/win64 must be a directory")
+        manifest = win64_dir / "MANIFEST.sha256"
+        if not manifest.is_file():
+            raise IdentityError("missing optional/gl/win64/MANIFEST.sha256")
+        for dll in ("opengl32.dll", "libgallium_wgl.dll"):
+            p = win64_dir / dll
+            if not p.is_file() or p.stat().st_size == 0:
+                raise IdentityError("missing or empty optional/gl/win64/{}".format(dll))
+        for line_no, raw in enumerate(manifest.read_text(encoding="utf-8").splitlines(), 1):
+            if not raw.strip():
+                continue
+            m = re.fullmatch(r"([0-9a-f]{64})  (\./)?([^/\\]+)", raw)
+            if not m:
+                raise IdentityError("optional/gl/win64/MANIFEST.sha256 line {} malformed: {!r}".format(line_no, raw))
+            expected_hash, fname = m.group(1), m.group(3)
+            target = win64_dir / fname
+            if not target.is_file() or sha256_file(target) != expected_hash:
+                raise IdentityError("optional/gl/win64/{} failed MANIFEST.sha256 check".format(fname))
+
+
+def verify_vulkan_loader_payload(vk_dir):
+    loader = vk_dir / "libvulkan.1.dylib"
+    bridge = vk_dir / "garnet-mvk-bridge" / "libMoltenVK.dylib"
+    if not loader.is_file() or loader.stat().st_size == 0:
+        raise IdentityError("missing or empty optional/vulkan/libvulkan.1.dylib")
+    if not bridge.is_file() or bridge.stat().st_size == 0:
+        raise IdentityError("missing or empty optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib")
+
+
 def command_verify_release_payload(args):
     payload = Path(args.payload).resolve()
     if not payload.is_dir():
@@ -945,6 +1168,12 @@ def command_verify_release_payload(args):
         raise IdentityError("unexpected Vulkan ICD library_path: {!r}".format(icd.get("ICD", {}).get("library_path")))
 
     verify_standalone_kext(payload / GARNET_KEXT, GARNET_KEXT, GARNET_ID, GARNET_EXECUTABLE, "garnet")
+    hdau_required = manifest_kv.get("BUILD_HDAU", "1") != "0"
+    hdau_path = payload / HDAU_KEXT
+    if hdau_required or hdau_path.exists():
+        if not hdau_path.is_dir():
+            raise IdentityError("missing required release kext: {}".format(HDAU_KEXT))
+        verify_standalone_kext(hdau_path, HDAU_KEXT, HDAU_ID, HDAU_EXECUTABLE, "hdau")
     verify_standalone_kext(
         payload / "optional" / PCIBARCOMPAT_KEXT,
         PCIBARCOMPAT_KEXT,
@@ -953,6 +1182,61 @@ def command_verify_release_payload(args):
         "pcibarcompat",
     )
     _verify_fingerprint_doc(payload / "layout-fingerprint.json", expected_layout_id=default_lid)
+
+    bootkc_dir = payload / "optional" / "bootkc"
+    if bootkc_dir.exists():
+        if not bootkc_dir.is_dir():
+            raise IdentityError("optional/bootkc must be a directory")
+        verify_bootkc_latebind_kext(
+            bootkc_dir / GARNET_KEXT, GARNET_KEXT, GARNET_ID, GARNET_EXECUTABLE, "bootkc_garnet"
+        )
+        if hdau_required or (bootkc_dir / HDAU_KEXT).exists():
+            if not (bootkc_dir / HDAU_KEXT).is_dir():
+                raise IdentityError("optional/bootkc missing required {}".format(HDAU_KEXT))
+            verify_bootkc_latebind_kext(
+                bootkc_dir / HDAU_KEXT, HDAU_KEXT, HDAU_ID, HDAU_EXECUTABLE, "bootkc_hdau"
+            )
+        verify_bootkc_latebind_kext(
+            bootkc_dir / ACCEL_KEXT, ACCEL_KEXT, ACCEL_ID, ACCEL_EXECUTABLE, "bootkc_accel"
+        )
+        verify_firmware_manifest(payload / "firmware")
+    elif (payload / "firmware").exists():
+        verify_firmware_manifest(payload / "firmware")
+
+    smc_kext = payload / "optional" / SMC_KEXT
+    if manifest_kv.get("BUILD_SMC") == "1" or smc_kext.exists():
+        verify_smc_kext(smc_kext)
+
+    opencl_dir = payload / "optional" / "opencl"
+    if manifest_kv.get("BUILD_OPENCL") == "1" or opencl_dir.exists():
+        verify_opencl_payload(opencl_dir)
+
+    afmf_dir = payload / "optional" / "afmf"
+    if afmf_dir.exists():
+        verify_afmf_payload(afmf_dir)
+
+    gl_dir = payload / "optional" / "gl"
+    if manifest_kv.get("BUILD_ZINK_GL") == "1" or gl_dir.exists():
+        verify_zink_gl_payload(gl_dir)
+
+    display_audio = payload / "optional" / DISPLAY_AUDIO_BUNDLE
+    if display_audio.exists():
+        verify_display_audio_driver(display_audio)
+
+    vk_dir = payload / "optional" / "vulkan"
+    if (
+        manifest_kv.get("BUILD_VULKAN_LOADER") == "1"
+        or (vk_dir / "libvulkan.1.dylib").exists()
+        or (vk_dir / "garnet-mvk-bridge").exists()
+    ):
+        verify_vulkan_loader_payload(vk_dir)
+
+    garnetctl_bin = payload / "garnetctl"
+    if garnetctl_bin.exists():
+        if not garnetctl_bin.is_file() or garnetctl_bin.stat().st_size == 0:
+            raise IdentityError("payload garnetctl must be a non-empty regular file")
+        if (garnetctl_bin.stat().st_mode & 0o111) == 0:
+            raise IdentityError("payload garnetctl must be executable")
 
     idx = json.loads((payload / "variants/index.json").read_text(encoding="utf-8"))
     if idx.get("schema") != VARIANTS_SCHEMA:

@@ -66,13 +66,19 @@ printf 'profdata\n' > "$pgo_dir/xlate.profdata"
 verify_release_pgo_profdata 1 use "$pgo_dir" 0
 verify_release_pgo_profdata 1 off "" 1
 
-# 4. FSR3 under RDNA4_RELEASE=1
+# 4. FSR3 and GarnetRecover.efi under RDNA4_RELEASE=1
 verify_release_fsr3_policy 1 /ffx /shaders 0
 verify_release_fsr3_policy 1 "" "" 1
 verify_release_fsr3_policy 0 "" "" 0
 expect_fail "GARNET_ALLOW_NO_FSR3=1" verify_release_fsr3_policy 1 "" "" 0
 expect_fail "Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS" verify_release_fsr3_policy 1 /ffx "" 0
 expect_fail "Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS" verify_release_fsr3_policy 1 "" /shaders 0
+
+verify_release_recover_efi_policy 1 1 0
+verify_release_recover_efi_policy 1 0 1
+verify_release_recover_efi_policy 0 0 0
+expect_fail "GARNET_ALLOW_NO_RECOVER_EFI=1" verify_release_recover_efi_policy 1 0 0
+expect_fail "GARNET_ALLOW_NO_RECOVER_EFI must be 0 or 1" verify_release_recover_efi_policy 1 1 bad
 
 # 5. Clean pinned mesa_rev / m2v_rev under RDNA4_RELEASE=1
 sha=0123456789abcdef0123456789abcdef01234567
@@ -118,7 +124,7 @@ rm -f "$cache_dir/bad_json.meta.json"
 
 # 7. Check coreml-check and manifest allow flags in build-all.sh
 grep -F 'tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)' "$repo/tools/rdna4/build-all.sh" >/dev/null
-for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER; do
+for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER GARNET_ALLOW_NO_RECOVER_EFI; do
     grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
 done
 

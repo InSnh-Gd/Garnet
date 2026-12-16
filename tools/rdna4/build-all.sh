@@ -147,6 +147,16 @@ resolve_release_bootkc() {
     fi
     printf '%s\n' "$requested"
 }
+verify_release_recover_efi_policy() {
+    local release_mode=$1 staged=${2:-0} allow_no=${3:-0}
+    case "$allow_no" in
+        0|1) ;;
+        *) fail "GARNET_ALLOW_NO_RECOVER_EFI must be 0 or 1: $allow_no" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ "$staged" != 1 ] && [ "$allow_no" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 requires optional/GarnetRecover.efi (provide RDNA4_RECOVER_EFI, install lld-link, or set GARNET_ALLOW_NO_RECOVER_EFI=1 only for explicit dev/CI opt-out)'
+    fi
+}
 resolve_release_pgo_mode() {
     local release_mode=$1 baseline=$2 requested=${3:-} allow_no=${4:-0}
     case "$allow_no" in
@@ -579,7 +589,8 @@ if [ "$1" = --label-self-check ]; then
     input_identities="$work/input-identities.txt"
     : > "$input_identities"
     printf 'fixture\n' > "$work/fixture"
-    for name in Garnet GarnetHDAU GarnetAccel GarnetPCIBarCompat SMCGarnetGPU; do
+    for name in Garnet GarnetHDAU GarnetAccel GarnetPCIBarCompat SMCGarnetGPU \
+        BootKC_Garnet BootKC_GarnetHDAU BootKC_GarnetAccel; do
         record_input "OUTPUT_${name}_EXECUTABLE" "$work/fixture"
         record_input "OUTPUT_${name}_INFO_PLIST" "$work/fixture"
     done
@@ -995,6 +1006,11 @@ GARNET_ALLOW_NO_BOOTKC=${GARNET_ALLOW_NO_BOOTKC:-0}
 GARNET_ALLOW_NO_PGO=${GARNET_ALLOW_NO_PGO:-0}
 GARNET_ALLOW_NO_FSR3=${GARNET_ALLOW_NO_FSR3:-0}
 GARNET_ALLOW_NO_VULKAN_LOADER=${GARNET_ALLOW_NO_VULKAN_LOADER:-0}
+GARNET_ALLOW_NO_RECOVER_EFI=${GARNET_ALLOW_NO_RECOVER_EFI:-0}
+case "$GARNET_ALLOW_NO_RECOVER_EFI" in
+    0|1) ;;
+    *) fail "GARNET_ALLOW_NO_RECOVER_EFI must be 0 or 1: $GARNET_ALLOW_NO_RECOVER_EFI" ;;
+esac
 GARNET_BUILD_BOOTKC=$(resolve_release_bootkc "$RDNA4_RELEASE" "${GARNET_SIGN_CA_DIR:-}" "${GARNET_BUILD_BOOTKC:-}" "$GARNET_ALLOW_NO_BOOTKC")
 GARNET_BUILD_HDAU=$(resolve_build_hdau "${GARNET_BUILD_HDAU:-}") \
     || fail "GARNET_BUILD_HDAU must be 0 or 1: ${GARNET_BUILD_HDAU:-}"
@@ -1484,6 +1500,7 @@ elif command -v "${LLD_LINK:-lld-link}" >/dev/null 2>&1; then
     cp "$work/recover-efi/GarnetRecover.efi" "$payload/optional/GarnetRecover.efi"
     recover_efi_staged=1
 fi
+verify_release_recover_efi_policy "$RDNA4_RELEASE" "$recover_efi_staged" "$GARNET_ALLOW_NO_RECOVER_EFI"
 if [ -n "$garnetctl_bin" ]; then
     install -m 755 "$garnetctl_bin" "$payload/garnetctl"
 fi
@@ -1534,11 +1551,15 @@ check_identity() {
 check_identity "$payload/Garnet.kext" org.garnet.driver Garnet
 if [ "$GARNET_BUILD_HDAU" = 1 ]; then
     check_identity "$payload/GarnetHDAU.kext" org.garnet.hdau GarnetHDAU
-    if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
-        check_identity "$payload/optional/bootkc/GarnetHDAU.kext" org.garnet.hdau GarnetHDAU
-    fi
 fi
 check_identity "$accel_kext" org.garnet.accel GarnetAccel
+if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+    check_identity "$payload/optional/bootkc/Garnet.kext" org.garnet.driver Garnet
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        check_identity "$payload/optional/bootkc/GarnetHDAU.kext" org.garnet.hdau GarnetHDAU
+    fi
+    check_identity "$payload/optional/bootkc/GarnetAccel.kext" org.garnet.accel GarnetAccel
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     check_identity "$payload/optional/GarnetPCIBarCompat.kext" org.garnet.pcibarcompat GarnetPCIBarCompat
 fi
@@ -1568,13 +1589,23 @@ ensure_signed() {
 ensure_signed "$payload/Garnet.kext" || fail 'Cannot sign payload kext: Garnet'
 if [ "$GARNET_BUILD_HDAU" = 1 ]; then
     ensure_signed "$payload/GarnetHDAU.kext" || fail 'Cannot sign payload kext: GarnetHDAU'
-    if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
-        ensure_signed "$payload/optional/bootkc/GarnetHDAU.kext" || fail 'Cannot sign BootKC kext: GarnetHDAU'
-    fi
     record_input OUTPUT_GARNETHDAU_EXECUTABLE "$payload/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
     record_input OUTPUT_GARNETHDAU_INFO_PLIST "$payload/GarnetHDAU.kext/Contents/Info.plist"
 fi
 ensure_signed "$accel_kext" || fail 'Cannot sign payload kext: GarnetAccel'
+if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+    ensure_signed "$payload/optional/bootkc/Garnet.kext" || fail 'Cannot sign BootKC kext: Garnet'
+    record_input OUTPUT_BOOTKC_GARNET_EXECUTABLE "$payload/optional/bootkc/Garnet.kext/Contents/MacOS/Garnet"
+    record_input OUTPUT_BOOTKC_GARNET_INFO_PLIST "$payload/optional/bootkc/Garnet.kext/Contents/Info.plist"
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        ensure_signed "$payload/optional/bootkc/GarnetHDAU.kext" || fail 'Cannot sign BootKC kext: GarnetHDAU'
+        record_input OUTPUT_BOOTKC_GARNETHDAU_EXECUTABLE "$payload/optional/bootkc/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+        record_input OUTPUT_BOOTKC_GARNETHDAU_INFO_PLIST "$payload/optional/bootkc/GarnetHDAU.kext/Contents/Info.plist"
+    fi
+    ensure_signed "$payload/optional/bootkc/GarnetAccel.kext" || fail 'Cannot sign BootKC kext: GarnetAccel'
+    record_input OUTPUT_BOOTKC_GARNETACCEL_EXECUTABLE "$payload/optional/bootkc/GarnetAccel.kext/Contents/MacOS/GarnetAccel"
+    record_input OUTPUT_BOOTKC_GARNETACCEL_INFO_PLIST "$payload/optional/bootkc/GarnetAccel.kext/Contents/Info.plist"
+fi
 if [ "$GARNET_BUILD_SMC" = 1 ]; then
     ensure_signed "$payload/optional/SMCGarnetGPU.kext" || fail 'Cannot sign payload kext: SMCGarnetGPU'
     record_input OUTPUT_SMCGARNETGPU_EXECUTABLE "$payload/optional/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
@@ -1687,7 +1718,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
             bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$vk_dylib" >&2
         fi
     done
-    (cd "$extracted" && COPYFILE_DISABLE=1 tar -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
+    (cd "$extracted" && COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf "$payload/GarnetMetal.bundle.tar" GarnetMetal.bundle)
     mkdir -p "$payload/optional"
     python3 "$repo/tools/rdna4/make_anchor_injector.py" generate \
         --certificate "$GARNET_SIGN_CA_DIR/root.cert.pem" \
@@ -1861,6 +1892,18 @@ if [ "$GARNET_BUILD_HDAU" = 1 ]; then
     require_file 'Kext executable' "$payload/GarnetHDAU.kext/Contents/MacOS/$executable"
     check_legacy "$payload/GarnetHDAU.kext/Contents/MacOS/$executable"
 fi
+if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+    for kext_check in "$payload/optional/bootkc/Garnet.kext" "$payload/optional/bootkc/GarnetAccel.kext"; do
+        executable=$(plist_value "$kext_check/Contents/Info.plist" CFBundleExecutable)
+        require_file 'BootKC kext executable' "$kext_check/Contents/MacOS/$executable"
+        check_legacy "$kext_check/Contents/MacOS/$executable"
+    done
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        executable=$(plist_value "$payload/optional/bootkc/GarnetHDAU.kext/Contents/Info.plist" CFBundleExecutable)
+        require_file 'BootKC kext executable' "$payload/optional/bootkc/GarnetHDAU.kext/Contents/MacOS/$executable"
+        check_legacy "$payload/optional/bootkc/GarnetHDAU.kext/Contents/MacOS/$executable"
+    fi
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     executable=$(plist_value "$payload/optional/GarnetPCIBarCompat.kext/Contents/Info.plist" CFBundleExecutable)
     require_file 'Kext executable' "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
@@ -1997,6 +2040,7 @@ fi
     printf 'GARNET_ALLOW_NO_PGO=%s\n' "$GARNET_ALLOW_NO_PGO"
     printf 'GARNET_ALLOW_NO_FSR3=%s\n' "$GARNET_ALLOW_NO_FSR3"
     printf 'GARNET_ALLOW_NO_VULKAN_LOADER=%s\n' "$GARNET_ALLOW_NO_VULKAN_LOADER"
+    printf 'GARNET_ALLOW_NO_RECOVER_EFI=%s\n' "$GARNET_ALLOW_NO_RECOVER_EFI"
     printf 'BUILD_OPENCL=%s\n' "$([ -n "$opencl_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_VULKAN_LOADER=%s\n' "$([ -n "$vulkan_loader_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_METAL_SPVCACHE_SOURCE=%s spv=%s meta=%s\n' \

@@ -520,8 +520,53 @@ verify_legacy_bundles() {
     [ ! -e "$path" ] && [ ! -L "$path" ] || \
         verify_bundle_identity "$path" com.rdna4.metal RDNA4Metal 'legacy RDNA4Metal'
 }
+resolve_payload_accel_relpath() {  # $1 payload -> stdout relative path to GarnetAccel.kext
+    local payload=$1 idx="$1/variants/index.json" def_id short_id rel=
+    if [ -d "$payload/$ACCEL_BUNDLE" ] || [ -L "$payload/$ACCEL_BUNDLE" ]; then
+        printf '%s\n' "$ACCEL_BUNDLE"
+        return 0
+    fi
+    if [ -f "$idx" ] && [ ! -L "$idx" ]; then
+        def_id=$(awk '
+            { src = src $0 }
+            END {
+                if (match(src, /"defaultVariant"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+                    s = substr(src, RSTART, RLENGTH)
+                    sub(/^.*:[[:space:]]*"/, "", s)
+                    sub(/"$/, "", s)
+                    print s
+                }
+            }
+        ' "$idx")
+        if [ -n "$def_id" ] && [ "${#def_id}" -ge 16 ]; then
+            short_id=${def_id:0:16}
+            rel="variants/$short_id/$ACCEL_BUNDLE"
+        fi
+        if [ -z "$rel" ] || { [ ! -d "$payload/$rel" ] && [ ! -L "$payload/$rel" ]; }; then
+            rel=$(awk '
+                { src = src $0 }
+                END {
+                    if (match(src, /"accelBundleRelPath"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+                        s = substr(src, RSTART, RLENGTH)
+                        sub(/^.*:[[:space:]]*"/, "", s)
+                        sub(/"$/, "", s)
+                        print s
+                    }
+                }
+            ' "$idx")
+        fi
+        case "$rel" in
+            ''|/*|*../*|*/..*) return 1 ;;
+        esac
+        if [ -d "$payload/$rel" ] || [ -L "$payload/$rel" ]; then
+            printf '%s\n' "$rel"
+            return 0
+        fi
+    fi
+    return 1
+}
 verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
-    local payload=$1 manifest=$2 actual
+    local payload=$1 manifest=$2 actual accel_rel accel_bundle_path
     [ "$(manifest_any "$manifest" FORMAT BUILD_MANIFEST_FORMAT)" = "$DELIVERY_MANIFEST_FORMAT" ] \
         || fail "Unsupported build manifest format: $manifest"
     MF_GARNET_BUNDLE_ID=$(manifest_require "$manifest" GARNET_BUNDLE_ID GARNET_BUNDLE_ID)
@@ -559,22 +604,25 @@ verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
     fi
     verify_kext_kmod_abi "$payload/$GARNET_BUNDLE" "$GARNET_EXECUTABLE" "payload $GARNET_BUNDLE"
 
-    verify_bundle_identity "$payload/$ACCEL_BUNDLE" "$MF_ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
-        "payload $ACCEL_BUNDLE"
-    actual=$(bundle_value "$payload/$ACCEL_BUNDLE" CFBundleVersion) \
-        || fail "payload $ACCEL_BUNDLE has no CFBundleVersion"
+    accel_rel=$(resolve_payload_accel_relpath "$payload") \
+        || fail "Missing payload: $ACCEL_BUNDLE"
+    accel_bundle_path="$payload/$accel_rel"
+    verify_bundle_identity "$accel_bundle_path" "$MF_ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
+        "payload $accel_rel"
+    actual=$(bundle_value "$accel_bundle_path" CFBundleVersion) \
+        || fail "payload $accel_rel has no CFBundleVersion"
     [ "$actual" = "$MF_ACCEL_VERSION" ] \
         || fail "Payload Accel version is $actual, manifest says $MF_ACCEL_VERSION"
-    actual=$(sha256_file "$payload/$ACCEL_BUNDLE/Contents/MacOS/$ACCEL_EXECUTABLE")
+    actual=$(sha256_file "$accel_bundle_path/Contents/MacOS/$ACCEL_EXECUTABLE")
     [ "$actual" = "$MF_ACCEL_EXECUTABLE_SHA256" ] \
         || fail "Payload Accel executable hash differs from build manifest"
-    actual=$(sha256_file "$payload/$ACCEL_BUNDLE/Contents/Info.plist")
+    actual=$(sha256_file "$accel_bundle_path/Contents/Info.plist")
     [ "$actual" = "$MF_ACCEL_INFO_SHA256" ] \
         || fail "Payload Accel Info.plist hash differs from build manifest"
-    if actual=$(bundle_value "$payload/$ACCEL_BUNDLE" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
-        fail "Payload $ACCEL_BUNDLE must not declare a Lilu dependency"
+    if actual=$(bundle_value "$accel_bundle_path" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
+        fail "Payload $accel_rel must not declare a Lilu dependency"
     fi
-    verify_kext_kmod_abi "$payload/$ACCEL_BUNDLE" "$ACCEL_EXECUTABLE" "payload $ACCEL_BUNDLE"
+    verify_kext_kmod_abi "$accel_bundle_path" "$ACCEL_EXECUTABLE" "payload $accel_rel"
 
     if [ -e "$payload/$HDAU_BUNDLE" ] || [ -L "$payload/$HDAU_BUNDLE" ]; then
         verify_bundle_identity "$payload/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \

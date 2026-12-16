@@ -16,6 +16,7 @@ if [ -z "${TMPDIR:-}" ]; then
     export TMPDIR
 fi
 work=$(mktemp -d "${TMPDIR%/}/garnet-install-test.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
 if [ "${RDNA4_KEEP_TEST_WORK:-0}" = 1 ]; then
     printf 'TEST_WORK=%s\n' "$work"
 else
@@ -948,14 +949,19 @@ elif mode == "add-afmf-payload":
         os.symlink("libgarnet_afmf_layer.dylib", afmf_dir / "extra-link.dylib")
 elif mode == "check-afmf-installed":
     lib_dst = root / "usr/local/lib/libgarnet_afmf_layer.dylib"
-    json_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    json_dst = root / "Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    mirror_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
     assert lib_dst.is_file() and not lib_dst.is_symlink(), "missing AFMF dylib"
-    assert json_dst.is_file() and not json_dst.is_symlink(), "missing AFMF manifest"
+    assert json_dst.is_file() and not json_dst.is_symlink(), "missing primary AFMF manifest"
+    assert mirror_dst.is_file() and not mirror_dst.is_symlink(), "missing /usr/local AFMF mirror manifest"
     assert lib_dst.read_bytes() == (payload / "optional/afmf/libgarnet_afmf_layer.dylib").read_bytes()
     assert json_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
+    assert mirror_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
     for d in (
         root / "usr/local",
         root / "usr/local/lib",
+        root / "Library/Vulkan",
+        root / "Library/Vulkan/implicit_layer.d",
         root / "usr/local/share",
         root / "usr/local/share/vulkan",
         root / "usr/local/share/vulkan/implicit_layer.d",
@@ -963,13 +969,16 @@ elif mode == "check-afmf-installed":
         assert_mode(d, 0o755)
     assert_mode(lib_dst, 0o755)
     assert_mode(json_dst, 0o644)
+    assert_mode(mirror_dst, 0o644)
     trace = (base_arg / "trace").read_text()
     assert f"codesign --verify --strict {payload / 'optional/afmf/libgarnet_afmf_layer.dylib'}" in trace, trace
     assert f"chown root:wheel {lib_dst}.garnet-next." in trace, trace
     assert f"chown root:wheel {json_dst}.garnet-next." in trace, trace
+    assert f"chown root:wheel {mirror_dst}.garnet-next." in trace, trace
 elif mode == "check-afmf-uninstalled":
     for rel in (
         "usr/local/lib/libgarnet_afmf_layer.dylib",
+        "Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
         "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json",
     ):
         p = root / rel
@@ -2023,7 +2032,7 @@ case_afmf_install_and_uninstall() {
     deploy install --check
     assert_check_unchanged
     grep -Fq "AFMF_LIB_INSTALL=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
-    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
 
     deploy install
     check installed with-lilu
@@ -2066,10 +2075,20 @@ case_afmf_rejections_and_rollback() {
     assert_check_unchanged
     [ "$(cat "$base/outside/lib.dylib")" = keep ]
 
-    fresh afmf-symlink-target-dir
+    fresh afmf-symlink-usr-local-dir-skips-mirror
     check add-afmf-payload valid
     mkdir -p "$base/root/usr/local/share/vulkan" "$base/outside-dir"
     ln -s "$base/outside-dir" "$base/root/usr/local/share/vulkan/implicit_layer.d"
+    deploy install
+    grep -Fq 'skipping optional /usr/local/share/vulkan/implicit_layer.d AFMF mirror' "$base/output"
+    [ -f "$base/root/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" ]
+    [ -f "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" ]
+    [ ! -e "$base/outside-dir/garnet_afmf_layer.json" ]
+
+    fresh afmf-symlink-primary-dir-fails
+    check add-afmf-payload valid
+    mkdir -p "$base/root/Library/Vulkan" "$base/outside-primary-dir"
+    ln -s "$base/outside-primary-dir" "$base/root/Library/Vulkan/implicit_layer.d"
     before_check
     expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
     assert_check_unchanged
