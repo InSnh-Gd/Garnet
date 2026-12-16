@@ -1187,7 +1187,36 @@ struct HdmiPriorLink {
 	uint8_t  scdcTmdsConfig { 0u };
 	FrlRate  frlRate { FrlRate::None };
 	bool     scdcPresent { false };
+	bool     odmCombined { false };
 };
+
+// Compute required DISPCLK/DPPCLK floors (kHz) for an HDMI mode switch.
+// Both 2:1 ODM Dual-DSC target and 2:1 ODM prior halve pixelClockKhz because two
+// combined pipes scan half the active width in parallel.
+inline void hdmi_switch_clock_floors_khz(const HdmiModePlan &plan,
+                                         const HdmiPriorLink &prior,
+                                         bool coldStart,
+                                         uint32_t *outNeedDispKhz,
+                                         uint32_t *outNeedDppKhz,
+                                         bool targetOdmCombine = false) {
+	const bool targetOdm = plan.dscDualEngine || targetOdmCombine ||
+	                       (plan.geom != nullptr && plan.geom->allowOdmCombine);
+	const uint32_t targetClkFloorKhz =
+	    targetOdm ? ((plan.pixelClockKhz + 1u) / 2u) : plan.pixelClockKhz;
+	const uint32_t priorClkFloorKhz =
+	    prior.odmCombined ? ((prior.pixelClockKhz + 1u) / 2u) : prior.pixelClockKhz;
+	const uint32_t clockFloorKhz = (!coldStart && priorClkFloorKhz > targetClkFloorKhz)
+	                                   ? priorClkFloorKhz
+	                                   : targetClkFloorKhz;
+	if (outNeedDispKhz) {
+		*outNeedDispKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(clockFloorKhz) * 105ULL + 99ULL) / 100ULL);
+	}
+	if (outNeedDppKhz) {
+		*outNeedDppKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(clockFloorKhz) * 103ULL + 99ULL) / 100ULL);
+	}
+}
 
 // Return true when a failed FRL switch already rolled back to the exact non-FRL TMDS link
 // that a fallback plan would reprogram (same timing, transport, bpc, clock, SCDC config,
@@ -1495,17 +1524,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	                                   : rdna4dpms::kDigModeDviTmds;
 
 	// 0. Raise DISPCLK/DPPCLK outside display lease before any MMIO write (cold-start and live switches),
-	//    holding the higher of prior and target clock floors until the new stream is verified.
+	//    holding the higher of prior and target per-pipe clock floors until the new stream is verified.
 	if (hw.raiseClocks) {
-		const uint32_t targetClkFloorKhz =
-		    plan.dscDualEngine ? ((plan.pixelClockKhz + 1u) / 2u) : plan.pixelClockKhz;
-		const uint32_t clockFloorKhz = (!coldStart && prior.pixelClockKhz > targetClkFloorKhz)
-		                                   ? prior.pixelClockKhz
-		                                   : targetClkFloorKhz;
-		const uint32_t needDispKhz = static_cast<uint32_t>(
-		    (static_cast<uint64_t>(clockFloorKhz) * 105ULL + 99ULL) / 100ULL);
-		const uint32_t needDppKhz = static_cast<uint32_t>(
-		    (static_cast<uint64_t>(clockFloorKhz) * 103ULL + 99ULL) / 100ULL);
+		uint32_t needDispKhz = 0u;
+		uint32_t needDppKhz = 0u;
+		hdmi_switch_clock_floors_khz(plan, prior, coldStart, &needDispKhz, &needDppKhz,
+		                             effGeom != nullptr && effGeom->allowOdmCombine);
 		if (!hw.raiseClocks(hw.cookie, needDispKhz, needDppKhz)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::RaiseClocks;

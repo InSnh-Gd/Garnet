@@ -888,28 +888,31 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		}
 	}
 
-	// Lock OTG_MASTER_UPDATE_LOCK outside disp_pipe_lock() whenever switching tiling, DCC/mcache,
-	// VMID, HDR10 FP16 PQ, format, or multi-pipe ODM so HUBP and MPCC registers latch atomically.
-	// Serialize per-OTG against concurrent hardware cursor moves so neither path clears
-	// OTG_MASTER_UPDATE_LOCK while the other is mid-update across 2:1 ODM pipes.
+	// Lock OTG_MASTER_UPDATE_LOCK whenever switching tiling, DCC/mcache, VMID, HDR10 FP16 PQ,
+	// format, or multi-pipe ODM so HUBP and MPCC registers latch atomically on VUPDATE.
+	// Keep ScopedOtgUpdateLock strictly outside disp_pipe_lock() and gamma controller locks.
+	// For rare hdr10Fp16Transition, lock OTG before setHdr10Fp16Mode() (which acquires gamma
+	// locks outside disp_pipe_lock()); for steady-state flips (!hdr10Fp16Transition), acquire
+	// disp_pipe_lock() and run read-only tiling validation BEFORE dcn41_otg_lock() and release
+	// dcn41_otg_unlock() BEFORE IOLockUnlock(disp_pipe_lock()) to minimize hardware lock hold time.
 	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition ||
 	                        surfaceModeWillChange || isRestore;
+	const bool otgLockMandatory = fmtWillChange || hdr10Fp16Transition ||
+	                              surfaceModeWillChange || (nHubps > 1u && !isRestore);
 	ScopedOtgUpdateLock otgUpdateLock(otg, useOtgLock);
 	bool lockedOtg = false;
-	if (useOtgLock) {
+	if (hdr10Fp16Transition) {
 		lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
-		if (!lockedOtg && (fmtWillChange || hdr10Fp16Transition || surfaceModeWillChange)) {
+		if (!lockedOtg) {
 			otgUpdateLock.release();
 			releaseFastLease();
 			return false;
 		}
-	}
-	if (hdr10Fp16Transition) {
 		const dcn41_gamma_status_t gs =
 		    garnet::dcn::sharedDisplayGammaController().setHdr10Fp16Mode(
 		        hubps, nHubps, wantHdr10Fp16, DCN41_HDR_GAMUT_P3_TO_BT2020);
 		if (wantHdr10Fp16 && gs != DCN41_GAMMA_OK) {
-			if (lockedOtg) (void)dcn41_otg_unlock(&gDcn.d, otg);
+			(void)dcn41_otg_unlock(&gDcn.d, otg);
 			otgUpdateLock.release();
 			releaseFastLease();
 			return false;
@@ -933,6 +936,20 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	do {
 		if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) break;
 		if (!isRestore && isPrimary && displayTransitionBusy()) break;
+		bool tileOk = true;
+		for (uint32_t i = 0u; i < nHubps; ++i) {
+			if (dcn41_hubp_require_supported_tiling(&gDcn.d, hubps[i]) != DCN41_OK) {
+				tileOk = false;
+				break;
+			}
+		}
+		if (!tileOk) break;
+		if (useOtgLock && !lockedOtg) {
+			lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
+			// Fail closed on multi-pipe ODM and structural transitions: never split-write
+			// HUBP2/HUBP3 unlocked across VUPDATE.
+			if (!lockedOtg && otgLockMandatory) break;
+		}
 		if (isPrimary && dispIdx == 0u) {
 			if (isRestore) {
 				__atomic_store_n(&gDispVramFlipOwned, 0u, __ATOMIC_RELEASE);
@@ -942,7 +959,6 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			}
 		}
 		if (nHubps == 1u) {
-			if (dcn41_hubp_require_supported_tiling(&gDcn.d, hubps[0]) != DCN41_OK) break;
 			ok = program_single_hubp_flip_atomic(
 			    hubps[0], targetMc, pitchPx, targetCnvcFmt, swapRb,
 			    effSw, surfaceModeWillChange || isRestore, effDcc,
@@ -950,14 +966,6 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			    dmlSnap.valid ? &dmlSnap : nullptr,
 			    &pitchChanged, &fmtChanged, lockedOtg);
 		} else {
-			bool tileOk = true;
-			for (uint32_t i = 0u; i < nHubps; ++i) {
-				if (dcn41_hubp_require_supported_tiling(&gDcn.d, hubps[i]) != DCN41_OK) {
-					tileOk = false;
-					break;
-				}
-			}
-			if (!tileOk) break;
 			ok = true;
 			for (uint32_t i = 0u; i < nHubps; ++i) {
 				if (surfaceModeWillChange || isRestore) {
@@ -991,11 +999,12 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	if (!ok && setOwnedHere) {
 		__atomic_store_n(&gDispVramFlipOwned, prevOwned, __ATOMIC_RELEASE);
 	}
-
-	IOLockUnlock(mtx);
 	if (lockedOtg) {
 		(void)dcn41_otg_unlock(&gDcn.d, otg);
+		lockedOtg = false;
 	}
+
+	IOLockUnlock(mtx);
 	otgUpdateLock.release();
 
 	bool fams2Disarm = false;
@@ -1037,28 +1046,60 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	return ok;
 }
 
-bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
-                        bool *outLatched, uint64_t *outEarliestMc) {
+bool dispPollFlipStatusMulti(const uint32_t *hubps, uint32_t nHubps, uint64_t expectedMc,
+                             bool *outLatched, uint64_t *outEarliestMc,
+                             uint64_t *outEarliestMcs, uint32_t *outEarliestCount) {
 	if (outLatched) *outLatched = false;
 	if (outEarliestMc) *outEarliestMc = 0ull;
-	if (hubp >= DCN41_NUM_PIPES || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+	if (outEarliestCount) *outEarliestCount = 0u;
+	if (!hubps || nHubps == 0u || nHubps > DCN41_NUM_PIPES ||
+	    !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
 		return false;
+	}
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) return false;
 	}
 	IOLock *mtx = disp_pipe_lock();
 	if (!mtx) return false;
 	IOLockLock(mtx);
 
-	bool hwPend = true;
-	uint64_t earliestMc = 0ull;
-	const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, hubp, &hwPend, &earliestMc);
+	bool     allOk = true;
+	bool     hwPend[DCN41_NUM_PIPES] {};
+	uint64_t earliest[DCN41_NUM_PIPES] {};
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		hwPend[i] = true;
+		earliest[i] = 0ull;
+		const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, hubps[i], &hwPend[i], &earliest[i]);
+		if (rc != DCN41_OK && rc != DCN41_E_NOREQ) {
+			allOk = false;
+			break;
+		}
+	}
 	IOLockUnlock(mtx);
 
-	if (rc != DCN41_OK && rc != DCN41_E_NOREQ) {
-		return false;
+	if (!allOk) return false;
+
+	bool allLatched = true;
+	uint64_t repEarliest = earliest[0];
+	for (uint32_t i = 0u; i < nHubps; ++i) {
+		if (outEarliestMcs) outEarliestMcs[i] = earliest[i];
+		const bool pipeLatched = (!hwPend[i] && earliest[i] == expectedMc);
+		if (!pipeLatched) {
+			allLatched = false;
+			if (repEarliest == expectedMc && earliest[i] != expectedMc) {
+				repEarliest = earliest[i];
+			}
+		}
 	}
-	if (outEarliestMc) *outEarliestMc = earliestMc;
-	if (outLatched) *outLatched = (!hwPend && earliestMc == expectedMc);
+	if (outEarliestCount) *outEarliestCount = nHubps;
+	if (outEarliestMc) *outEarliestMc = repEarliest;
+	if (outLatched) *outLatched = allLatched;
 	return true;
+}
+
+bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
+                        bool *outLatched, uint64_t *outEarliestMc) {
+	return dispPollFlipStatusMulti(&hubp, 1u, expectedMc, outLatched, outEarliestMc);
 }
 
 bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,

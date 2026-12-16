@@ -658,18 +658,45 @@ struct MockEnv {
         return true;
     }
 
+    uint32_t restoreFallbackLastNHubps = 0u;
+    uint32_t waitFallbackLastNHubps = 0u;
+    uint32_t waitPendingFlipLastNHubps = 0u;
+    uint32_t deferredRestoreLastNHubps = 0u;
+
+    bool poll_flip_status_multi(const uint32_t *hubps, uint32_t nHubps, uint64_t expectedMc,
+                                bool *outLatched, uint64_t *outEarliestMc,
+                                uint64_t *outEarliestMcs = nullptr,
+                                uint32_t *outEarliestCount = nullptr) {
+        if (outLatched) *outLatched = false;
+        if (outEarliestMc) *outEarliestMc = 0ull;
+        if (outEarliestCount) *outEarliestCount = 0u;
+        if (!pollFlipOk || !hubps || nHubps == 0u) return false;
+        bool allLatched = true;
+        uint64_t repEarliest = 0ull;
+        uint32_t recorded = 0u;
+        for (uint32_t i = 0u; i < nHubps; ++i) {
+            const uint32_t h = hubps[i];
+            if (h >= 4u) return false;
+            const bool l = hwFlipLatched[h];
+            const uint64_t e = hwEarliestMc[h] != 0ull ? hwEarliestMc[h] : expectedMc;
+            if (outEarliestMcs && recorded < kMaxSlotHubps) {
+                outEarliestMcs[recorded] = e;
+            }
+            ++recorded;
+            if (!l) allLatched = false;
+            if (i == 0u || (expectedMc != 0ull && e != expectedMc)) {
+                repEarliest = e;
+            }
+        }
+        if (outLatched) *outLatched = allLatched;
+        if (outEarliestMc) *outEarliestMc = repEarliest;
+        if (outEarliestCount) *outEarliestCount = (recorded <= kMaxSlotHubps) ? recorded : kMaxSlotHubps;
+        return true;
+    }
+
     bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
                           bool *outLatched, uint64_t *outEarliestMc) {
-        if (!pollFlipOk || hubp >= 4u) {
-            if (outLatched) *outLatched = false;
-            if (outEarliestMc) *outEarliestMc = 0ull;
-            return false;
-        }
-        if (outLatched) *outLatched = hwFlipLatched[hubp];
-        if (outEarliestMc) {
-            *outEarliestMc = hwEarliestMc[hubp] != 0ull ? hwEarliestMc[hubp] : expectedMc;
-        }
-        return true;
+        return poll_flip_status_multi(&hubp, 1u, expectedMc, outLatched, outEarliestMc);
     }
 
     bool sampleFrameOk = false;
@@ -684,55 +711,63 @@ struct MockEnv {
 
     void set_disp_flip_owned(bool owned) { dispFlipOwned = owned; }
 
-    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
-                               uint64_t fallbackMc, uint32_t fallbackPitchPx,
+    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
+                               uint32_t nHubps, uint64_t fallbackMc, uint32_t fallbackPitchPx,
                                uint32_t fallbackFmt) {
         (void)otg;
         restoreFallbackCalls++;
+        restoreFallbackLastNHubps = nHubps;
         consoleWritesAtRestore = consoleWrites;
         // Mirrors dispProgramFlip(..., isRestore=true): clears dispFlipOwned under lock
         // and succeeds even while transitionBusy == true (modeset/DPMS caller IS the transition).
         if (dispIdx == 0u) dispFlipOwned = false;
-        if (restoreFallbackShouldFail) return false;
-        if (hubp < 4u) {
-            hwLastMc[hubp] = fallbackMc;
-            if (fallbackPitchPx != 0u) hwLastPitchPx[hubp] = fallbackPitchPx;
-            const uint32_t effFmt = fallbackFmt ? fallbackFmt
-                                                : (dispIdx < 4u ? hwByDisp[dispIdx].fallbackFmt : 0u);
-            if (effFmt != 0u) {
-                hwLastCnvcFmt[hubp] = effFmt;
-                if (dispIdx == 0u) primaryPlaneFmt = effFmt;
-                else if (dispIdx < 4u) hwByDisp[dispIdx].fmt = effFmt;
-            }
-            hwLastSwapRb[hubp] = false;
-            hwLastHdr10Fp16[hubp] = false;
-            hwLastSwizzle[hubp] = 0u;
-            hwLastDcc[hubp] = false;
-            hwLastVmid[hubp] = 0u;
-            if (dispIdx < 4u) {
-                hwByDisp[dispIdx].sw = 0u;
-                hwByDisp[dispIdx].dcc = false;
+        if (restoreFallbackShouldFail || !hubps || nHubps == 0u) return false;
+        for (uint32_t i = 0u; i < nHubps; ++i) {
+            const uint32_t hubp = hubps[i];
+            if (hubp < 4u) {
+                hwLastMc[hubp] = fallbackMc;
+                if (fallbackPitchPx != 0u) hwLastPitchPx[hubp] = fallbackPitchPx;
+                const uint32_t effFmt = fallbackFmt ? fallbackFmt
+                                                    : (dispIdx < 4u ? hwByDisp[dispIdx].fallbackFmt : 0u);
+                if (effFmt != 0u) {
+                    hwLastCnvcFmt[hubp] = effFmt;
+                    if (dispIdx == 0u) primaryPlaneFmt = effFmt;
+                    else if (dispIdx < 4u) hwByDisp[dispIdx].fmt = effFmt;
+                }
+                hwLastSwapRb[hubp] = false;
+                hwLastHdr10Fp16[hubp] = false;
+                hwLastSwizzle[hubp] = 0u;
+                hwLastDcc[hubp] = false;
+                hwLastVmid[hubp] = 0u;
+                if (dispIdx < 4u) {
+                    hwByDisp[dispIdx].sw = 0u;
+                    hwByDisp[dispIdx].dcc = false;
+                }
             }
         }
         return true;
     }
 
-    bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
-        (void)hubp;
+    bool wait_fallback_latched(const uint32_t *hubps, uint32_t nHubps, uint64_t fallbackMc) {
+        (void)hubps;
         (void)fallbackMc;
         waitFallbackCalls++;
+        waitFallbackLastNHubps = nHubps;
         return !waitFallbackShouldFail;
     }
 
-    bool wait_pending_flip_latched(uint64_t pipe, uint32_t hubp, uint32_t otg,
-                                   uint64_t expectedMc) {
+    bool wait_pending_flip_latched(uint64_t pipe, const uint32_t *hubps, uint32_t nHubps,
+                                   uint32_t otg, uint64_t expectedMc) {
         (void)pipe;
         waitPendingFlipCalls++;
         waitPendingFlipLastMc = expectedMc;
-        if (!waitPendingFlipShouldLatch) return false;
-        if (hubp < 4u) {
-            hwFlipLatched[hubp] = true;
-            hwEarliestMc[hubp] = expectedMc;
+        waitPendingFlipLastNHubps = nHubps;
+        if (!waitPendingFlipShouldLatch || !hubps || nHubps == 0u) return false;
+        for (uint32_t i = 0u; i < nHubps; ++i) {
+            if (hubps[i] < 4u) {
+                hwFlipLatched[hubps[i]] = true;
+                hwEarliestMc[hubps[i]] = expectedMc;
+            }
         }
         if (otg < 4u) {
             otgFrameCount[otg] += 1u;
@@ -740,16 +775,17 @@ struct MockEnv {
         return true;
     }
 
-    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
-                                uint64_t fallbackMc, uint32_t fallbackPitchPx,
+    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
+                                uint32_t nHubps, uint64_t fallbackMc, uint32_t fallbackPitchPx,
                                 uint32_t fallbackFmt) {
         (void)dispIdx;
         (void)otg;
-        (void)hubp;
+        (void)hubps;
         (void)fallbackMc;
         (void)fallbackPitchPx;
         (void)fallbackFmt;
         deferredRestoreCalls++;
+        deferredRestoreLastNHubps = nHubps;
     }
 
     void defer_flip_batch(const ReleaseBatch &rel, bool leakAll) {
@@ -3327,6 +3363,150 @@ void test_vram_flip_pending_txn_samebo_and_scanout_retire_query(Suite &s) {
     }
 }
 
+void test_odm_dual_hubp_flip_latch_retire_and_teardown(Suite &s) {
+    MockEnv env;
+    env.setupDefaultObjects();
+    env.secondaryPublished = true;
+    env.probeInstallsSecondPipe = true;
+    s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+            "ODM dual-HUBP test adopts and arms both displays");
+
+    env.vramFlipEnabled = true;
+    env.sampleFrameOk = true;
+    env.hwByDisp[1].ready = true;
+    env.hwByDisp[1].vblArmed = true;
+    env.hwByDisp[1].dispIdx = 1u;
+    env.hwByDisp[1].otg = 2u;
+    env.hwByDisp[1].nHubps = 2u;
+    env.hwByDisp[1].hubps[0] = 2u;
+    env.hwByDisp[1].hubps[1] = 3u;
+    env.hwByDisp[1].width = 64u;
+    env.hwByDisp[1].height = 8u;
+    env.hwByDisp[1].pitchPx = 64u;
+    env.hwByDisp[1].fallbackPitchPx = 64u;
+    env.hwByDisp[1].fmt = kPlaneFmtARGB8888;
+    env.hwByDisp[1].fallbackFmt = kPlaneFmtARGB8888;
+    env.hwByDisp[1].scanoutLo = 0x8000000000ull;
+    env.hwByDisp[1].scanoutHi = 0x8100000000ull;
+    env.hwByDisp[1].fallbackMc = 0x8001000000ull;
+    env.hwByDisp[1].fallbackBytes = 256ull * 8ull;
+
+    const uint64_t kBo1Tok = 0xB101ull, kBo1Mc = 0x8002000000ull;
+    const uint64_t kBo2Tok = 0xB102ull, kBo2Mc = 0x8003000000ull;
+    const uint64_t kBo3Tok = 0xB103ull, kBo3Mc = 0x8004000000ull;
+    constexpr uint64_t kTxn3 = 0xffffff8000106600ull;
+    env.mem.alloc(kTxn3, kTxnSize);
+    env.mem.wr<uint64_t>(kTxn3 + kTxnPlanes, env.planesAddr);
+    env.mem.wr<uint64_t>(kTxn3 + kTxnDirty, kDirtyPlane0);
+    env.mem.wr<uint32_t>(kTxn3 + kTxnStatus, 0u);
+    env.classNames[kTxn3] = kTxnClass;
+
+    uint64_t ret = 0ull;
+    const uint64_t arg1[1] = { env.txnAddr };
+    const uint64_t arg2[1] = { env.txn2Addr };
+    const uint64_t arg3[1] = { kTxn3 };
+
+    // 1. Flip 2:1 ODM secondary (HUBP2 + HUBP3) to BO1 and latch both pipes.
+    env.boByRes[env.resAddr] = ScanoutBoFlow{
+        kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
+    };
+    env.hwFlipLatched[2] = true;
+    env.hwFlipLatched[3] = true;
+    env.hwEarliestMc[2]  = kBo1Mc;
+    env.hwEarliestMc[3]  = kBo1Mc;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfVramFlipped &&
+            env.hwLastMc[2] == kBo1Mc && env.hwLastMc[3] == kBo1Mc,
+            "2:1 ODM flip programs both HUBP2 and HUBP3 to BO1");
+
+    const ScanoutBoQuery qAct = pipe_flip_bo_scanout_state(env.flipTable, kBo1Tok);
+    s.check(qAct.state == kScanoutBoStationaryActive && qAct.nHubps == 2u &&
+            qAct.hubps[0] == 2u && qAct.hubps[1] == 3u && qAct.otg == 2u,
+            "ScanoutBoQuery tracks both active HUBPs (2 and 3) on 2:1 ODM slot");
+
+    // 2. Flip to BO2 where HUBP2 latched BO2 early while partner HUBP3 still scans BO1!
+    env.boByRes[env.resAddr] = ScanoutBoFlow{
+        kBo2Tok, kBo2Mc, 256ull * 8ull, 256u, 64u, 8u, true, 2ull, true, true, 1u, 1u
+    };
+    env.hwFlipLatched[2] = true;
+    env.hwEarliestMc[2]  = kBo2Mc;
+    env.hwFlipLatched[3] = false;
+    env.hwEarliestMc[3]  = kBo1Mc;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfVramFlipped,
+            "2:1 ODM queues BO2 across HUBP2 and HUBP3");
+
+    const uint64_t splitMcs[2] = { kBo2Mc, kBo1Mc };
+    const uint64_t bothMcs[2]  = { kBo2Mc, kBo2Mc };
+    s.check(!scanout_bo_hw_off_surface_multi(true, kBo1Mc, splitMcs, 2u) &&
+            scanout_bo_hw_off_surface_multi(true, kBo1Mc, bothMcs, 2u) &&
+            !scanout_bo_hw_off_surface_multi(false, kBo1Mc, bothMcs, 2u),
+            "scanout_bo_hw_off_surface_multi requires ALL active HUBPs to leave displaced BO1");
+
+    const ScanoutBoQuery qRet = pipe_flip_bo_scanout_state(env.flipTable, kBo1Tok);
+    s.check(qRet.state == kScanoutBoRetiring && qRet.nHubps == 2u &&
+            qRet.hubps[0] == 2u && qRet.hubps[1] == 3u,
+            "retiring BO1 query reports both HUBP2 and HUBP3");
+
+    // iscomplete MUST stay 0 and MUST NOT retire BO1 while HUBP3 lags on BO1!
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+            ret == 0ull && env.boRefs[kBo1Tok] == 1 && env.boRefs[kBo2Tok] == 1,
+            "iscomplete stays 0 and pins displaced BO1 while partner HUBP3 lags on BO1");
+
+    // Once partner HUBP3 latches BO2, txn2 completes and BO1 retires cleanly.
+    env.hwFlipLatched[3] = true;
+    env.hwEarliestMc[3]  = kBo2Mc;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipe2Addr, arg2, 1u, &ret) == 1 &&
+            ret == 1ull && env.boRefs[kBo1Tok] == 0 && env.boRefs[kBo2Tok] == 1,
+            "iscomplete returns 1 and retires BO1 only after BOTH HUBP2 and HUBP3 latch BO2");
+
+    // 3. Pending-flip latch wait when BO3 arrives while HUBP3 still hasn't latched BO2.
+    env.hwFlipLatched[2] = true;
+    env.hwEarliestMc[2]  = kBo2Mc;
+    env.hwFlipLatched[3] = false;
+    env.hwEarliestMc[3]  = kBo1Mc;
+    env.boByRes[env.resAddr] = ScanoutBoFlow{
+        kBo3Tok, kBo3Mc, 256ull * 8ull, 256u, 64u, 8u, true, 3ull, true, true, 1u, 1u
+    };
+    env.waitPendingFlipCalls = 0u;
+    env.waitPendingFlipLastNHubps = 0u;
+    env.waitPendingFlipShouldLatch = true;
+    // Queue BO2 back so pendingTxns is non-empty, then queue BO3.
+    env.boByRes[env.resAddr] = ScanoutBoFlow{
+        kBo1Tok, kBo1Mc, 256ull * 8ull, 256u, 64u, 8u, true, 4ull, true, true, 1u, 1u
+    };
+    env.hwFlipLatched[2] = true;
+    env.hwEarliestMc[2]  = kBo2Mc;
+    env.hwFlipLatched[3] = true;
+    env.hwEarliestMc[3]  = kBo2Mc;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg1, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfVramFlipped,
+            "2:1 ODM queues BO1 while HUBP2/3 currently scan BO2");
+    env.hwFlipLatched[2] = true;
+    env.hwEarliestMc[2]  = kBo1Mc;
+    env.hwFlipLatched[3] = false;
+    env.hwEarliestMc[3]  = kBo2Mc;
+    env.boByRes[env.resAddr] = ScanoutBoFlow{
+        kBo3Tok, kBo3Mc, 256ull * 8ull, 256u, 64u, 8u, true, 5ull, true, true, 1u, 1u
+    };
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, arg3, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfVramFlipped &&
+            env.waitPendingFlipCalls == 1u && env.waitPendingFlipLastNHubps == 2u &&
+            env.boRefs[kBo2Tok] == 0 && env.boRefs[kBo1Tok] == 1 && env.boRefs[kBo3Tok] == 1,
+            "2:1 ODM wait_pending_flip_latched polls both HUBP2+HUBP3 before programming BO3");
+    env.waitPendingFlipShouldLatch = false;
+
+    // 4. Modeset teardown restores and waits for fallback latch on BOTH HUBP2 and HUBP3.
+    env.restoreFallbackLastNHubps = 0u;
+    env.waitFallbackLastNHubps = 0u;
+    flip_teardown_disp_flow(env, 1u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/true);
+    s.check(env.restoreFallbackLastNHubps == 2u && env.waitFallbackLastNHubps == 2u &&
+            env.hwLastMc[2] == env.hwByDisp[1].fallbackMc &&
+            env.hwLastMc[3] == env.hwByDisp[1].fallbackMc &&
+            env.boRefs[kBo1Tok] == 0 && env.boRefs[kBo3Tok] == 0,
+            "flip_teardown_disp_flow restores and waits for fallback latch on BOTH HUBP2 and HUBP3");
+}
+
 }  // namespace
 
 int main() {
@@ -3350,6 +3530,7 @@ int main() {
     test_vram_flip_rotation_validation(s);
     test_gfx12_inline_dcc_vmid15_flip_and_retirement(s);
     test_vram_flip_pending_txn_samebo_and_scanout_retire_query(s);
+    test_odm_dual_hubp_flip_latch_retire_and_teardown(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

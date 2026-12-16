@@ -162,6 +162,20 @@ bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     if (!dev.smuOnline) return false;
 
     const uint32_t otgIdx = (c->out && c->out->found) ? c->out->otg : 0u;
+    if (dev.rmmio) {
+        const uint32_t pllReq = amdgpu::RREG32(dev, rdna4dal::kRegPllReq);
+        const uint32_t dfs0   = amdgpu::RREG32(dev, rdna4dal::kRegDfs0);
+        const uint32_t dfs1   = amdgpu::RREG32(dev, rdna4dal::kRegDfs1);
+        const uint32_t dent   = rdna4dcn::readSeg(1u, rdna4dal::kDmuDentistOff);
+        const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
+        if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+            amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
+            return true;
+        }
+    }
+    if (c->maxDispClkKhz > 0u && dispClkKhz > c->maxDispClkKhz) return false;
+    if (c->maxDppClkKhz > 0u && dppClkKhz > c->maxDppClkKhz) return false;
+
     rdna4dal::Decoded after {};
     return amdgpu::smu_dal_set_pipe_display_clocks(
                dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
@@ -1035,6 +1049,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
                 fHdmiPrior.frlRate = hdmiRes.trainedFrlRate;
                 fHdmiPrior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
+                fHdmiPrior.odmCombined = false;
             }
             fLinkBpc = 8u;
             fDscOn = false;
@@ -1476,6 +1491,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
+            fHdmiPrior.odmCombined    = fOdmCombined;
 
             bool planeOk = false;
             if (modeLease.ensure()) {

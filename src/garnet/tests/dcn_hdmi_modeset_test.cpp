@@ -118,6 +118,7 @@ struct FakeHdmiHw {
 	uint32_t raiseClockCalls { 0u };
 	uint32_t lastDispClkKhz { 0u };
 	uint32_t lastDppClkKhz { 0u };
+	uint32_t maxClockCeilingKhz { 0u };
 	bool raiseClocksBeforeAnyWrite { false };
 	bool injectConcurrentIpReqBit { false };
 	bool sinkClearsScdcBeforePhy { false };
@@ -687,6 +688,10 @@ struct FakeHdmiHw {
 		++s->raiseClockCalls;
 		s->lastDispClkKhz = dispKhz;
 		s->lastDppClkKhz = dppKhz;
+		if (s->maxClockCeilingKhz > 0u &&
+		    (dispKhz > s->maxClockCeilingKhz || dppKhz > s->maxClockCeilingKhz)) {
+			return false;
+		}
 		return !s->failRaiseClocks;
 	}
 
@@ -3456,6 +3461,89 @@ void test_avi_itc_and_hf_vsif_allm() {
 	}
 }
 
+void test_hdmi_odm_clock_floor_halving_and_rollback() {
+	using namespace rdna4hdmi;
+
+	// 1. Direct floor math: 4K@60 (594 MHz) <-> 4K@160 2:1 ODM Dual-DSC (1462.63 MHz)
+	//    Both target 2:1 ODM and prior 2:1 ODM must halve pixelClockKhz so rollback
+	//    from 4K@160 Dual-DSC back to 4K@60 requests ~768/754 MHz (NOT 1536 MHz > 1200 MHz DPM cap!).
+	{
+		HdmiModePlan plan160 {};
+		plan160.pixelClockKhz = 1462630u;
+		plan160.dscDualEngine = true;
+
+		HdmiPriorLink prior60 {};
+		prior60.pixelClockKhz = 594000u;
+		prior60.odmCombined = false;
+
+		uint32_t dispKhz = 0u, dppKhz = 0u;
+		hdmi_switch_clock_floors_khz(plan160, prior60, false, &dispKhz, &dppKhz, false);
+		// ceil(1462630/2) = 731315 -> disp = ceil(731315*1.05) = 767881, dpp = ceil(731315*1.03) = 753255
+		expect(dispKhz == 767881u && dppKhz == 753255u,
+		       "4K60 -> 4K160 2:1 ODM Dual-DSC halves target pixel clock to 768/754 MHz");
+
+		HdmiModePlan plan60 {};
+		plan60.pixelClockKhz = 594000u;
+		plan60.dscDualEngine = false;
+
+		HdmiPriorLink prior160Odm {};
+		prior160Odm.pixelClockKhz = 1462630u;
+		prior160Odm.odmCombined = true;
+
+		hdmi_switch_clock_floors_khz(plan60, prior160Odm, false, &dispKhz, &dppKhz, false);
+		expect(dispKhz == 767881u && dppKhz == 753255u,
+		       "4K160 2:1 ODM Dual-DSC -> 4K60 halves prior ODM pixel clock to 768/754 MHz (stays under 1200 MHz DPM max)");
+
+		// Non-ODM prior at 1188 MHz keeps full unhalved floor during switch to 4K60.
+		HdmiPriorLink prior120Single {};
+		prior120Single.pixelClockKhz = 1188000u;
+		prior120Single.odmCombined = false;
+		hdmi_switch_clock_floors_khz(plan60, prior120Single, false, &dispKhz, &dppKhz, false);
+		expect(dispKhz == 1247400u && dppKhz == 1223640u,
+		       "non-ODM prior keeps full unhalved pixel clock floor");
+
+		// Cold-start ignores prior pixel clock completely.
+		hdmi_switch_clock_floors_khz(plan60, prior120Single, true, &dispKhz, &dppKhz, false);
+		expect(dispKhz == 623700u && dppKhz == 611820u,
+		       "cold-start computes floor strictly from target pixel clock");
+	}
+
+	// 2. End-to-end switch_hdmi_mode with 1200 MHz DPM ceiling:
+	//    Switching FROM 4K@160 2:1 ODM Dual-DSC (odmCombined=true) BACK TO 4K@60 FRL succeeds
+	//    cleanly instead of failing substage=raise-clocks with 1536 MHz > 1200 MHz!
+	{
+		const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+		const auto scdc = make_scdc_ok();
+		auto capsFrl = make_hdmi21_caps(6u);
+		const auto plan60 = plan_hdmi_mode(t4k60, capsFrl, scdc, 10u, false, true, 0u, false, 1200000u, false);
+		expect(plan60.status == HdmiPlanStatus::Ok && plan60.transport == HdmiTransport::HdmiFrl,
+		       "4K60 10bpc FRL plan succeeds");
+
+		FakeHdmiHw hw {};
+		const HdmiRoute route { 2u, 2u, 2u, 2u, 2u, 2u };
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 16667ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		hw.maxClockCeilingKhz = 1200000u; // realistic 1200 MHz Navi 44 DPM ceiling
+
+		HdmiPriorLink prior160Odm {};
+		prior160Odm.transport = HdmiTransport::HdmiFrl;
+		prior160Odm.frlRate = FrlRate::R4x8;
+		prior160Odm.pixelClockKhz = 1462630u;
+		prior160Odm.bpc = 10u;
+		prior160Odm.scdcPresent = true;
+		prior160Odm.odmCombined = true;
+
+		AviInfoParams avi {};
+		avi.quantRange = HdmiQuantRange::Full;
+
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k60, plan60, prior160Odm, avi);
+		expect(res.status == HdmiSwitchStatus::Ok &&
+		       hw.lastDispClkKhz == 767881u && hw.lastDppClkKhz == 753255u,
+		       "4K160 2:1 ODM Dual-DSC -> 4K60 switch passes 1200 MHz DPM ceiling via halved prior clock floor");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -3473,6 +3561,7 @@ int main() {
 	test_hpo_frl_dp_dto_training_and_rollback();
 	test_hpo_frl_dsc_teardown_dual_odm_and_boot_args();
 	test_avi_itc_and_hf_vsif_allm();
+	test_hdmi_odm_clock_floor_halving_and_rollback();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

@@ -86,11 +86,14 @@ struct VirtualPmfw {
     bool acquired = false;
     bool frame_fail = false;
     bool hang_mailbox = false;
+    bool hang_hm_status = false;
     bool reject_hardmin = false;
     bool freeze_clocks = false;
     bool stall_frames = false;
     bool at_interrupt = false;
     bool boot_present = true;
+    uint32_t dal_busy_rejects_left = 0u;
+    uint32_t dal_pre_drain_polls_left = 0u;
     uint32_t boot_level = 4u;
     uint32_t snapshot_opt_in = 1u;
 
@@ -157,11 +160,14 @@ struct VirtualPmfw {
         acquired = false;
         frame_fail = false;
         hang_mailbox = false;
+        hang_hm_status = false;
         reject_hardmin = false;
         freeze_clocks = false;
         stall_frames = false;
         at_interrupt = false;
         boot_present = has_arg;
+        dal_busy_rejects_left = 0u;
+        dal_pre_drain_polls_left = 0u;
         boot_level = level;
         snapshot_opt_in = 1u;
 
@@ -236,6 +242,13 @@ struct VirtualPmfw {
 
     void service_mailbox() {
         service_ppsmc_mailbox();
+        if (regs[kRegResp] == 0u && regs[kRegMsg] == 0u && dal_pre_drain_polls_left > 0u) {
+            --dal_pre_drain_polls_left;
+            if (dal_pre_drain_polls_left == 0u) {
+                regs[kRegResp] = kRespOk;
+            }
+            return;
+        }
         if (regs[kRegResp] != 0u || regs[kRegMsg] == 0u) {
             return;
         }
@@ -244,7 +257,15 @@ struct VirtualPmfw {
         }
         const uint32_t msg = regs[kRegMsg];
         const uint32_t arg = regs[kRegArg];
+        if (hang_hm_status && msg == kMsgReturnHardMinStatus) {
+            return;
+        }
         regs[kRegMsg] = 0u;
+        if (dal_busy_rejects_left > 0u) {
+            --dal_busy_rejects_left;
+            regs[kRegResp] = kRespRejectedBusy;
+            return;
+        }
 
         switch (msg) {
         case kMsgGetSmuVersion:
@@ -1462,6 +1483,67 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuCache);
 }
 
+void test_runtime_dalsmc_non_latching_and_resilience(Suite &s) {
+    gPmfw.reset(0u, false);
+    const uint32_t hiDisp[5] = { 273u, 600u, 1000u, 1200u, 1600u };
+    const uint32_t hiDpp[5]  = { 273u, 600u, 1000u, 1200u, 1600u };
+    std::memcpy(gPmfw.dpm_disp, hiDisp, sizeof(hiDisp));
+    std::memcpy(gPmfw.dpm_dpp, hiDpp, sizeof(hiDpp));
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+
+    // 1. Transient mailbox timeout in smu_dal_set_display_clocks MUST NOT latch gLatched;
+    //    subsequent DP/HDMI modeset clock raises must recover cleanly without reboot.
+    gPmfw.hang_mailbox = true;
+    Decoded after {};
+    IOReturn rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 780000u, 750000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnTimeout, "transient DALSMC hang returns kIOReturnTimeout");
+
+    gPmfw.hang_mailbox = false;
+    gPmfw.regs[kRegMsg] = 0u;
+    gPmfw.regs[kRegResp] = kRespOk;
+    after = Decoded {};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 780000u, 750000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnSuccess && after.ok && after.dispKhz >= 780000u && after.dppKhz >= 750000u,
+            "runtime smu_dal_set_display_clocks recovers cleanly after prior timeout (non-latching)");
+
+    // 2. Fast DALSMC replies complete via IODelay spin-poll with ZERO IOSleep calls.
+    gPmfw.ppsmc_sleep_calls = 0u;
+    gPmfw.ppsmc_delay_calls = 0u;
+    after = Decoded {};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 815000u, 815000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnSuccess && gPmfw.ppsmc_sleep_calls == 0u && after.dispKhz >= 815000u,
+            "fast DALSMC raise completes via spin-poll with zero IOSleep stalls");
+
+    // 3. In-flight preResp == 0 drains boundedly via IODelay spin-poll instead of failing immediately.
+    gPmfw.ppsmc_sleep_calls = 0u;
+    gPmfw.regs[kRegResp] = 0u;
+    gPmfw.regs[kRegMsg]  = 0u;
+    gPmfw.dal_pre_drain_polls_left = 3u;
+    after = Decoded {};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 855000u, 855000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnSuccess && gPmfw.dal_pre_drain_polls_left == 0u &&
+            gPmfw.ppsmc_sleep_calls == 0u && after.dispKhz >= 855000u,
+            "in-flight preResp == 0 drains boundedly and succeeds without sleeping");
+
+    // 4. Transient kRespRejectedBusy (0xFC) retries and succeeds cleanly.
+    gPmfw.dal_busy_rejects_left = 2u;
+    after = Decoded {};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 900000u, 880000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnSuccess && gPmfw.dal_busy_rejects_left == 0u && after.dispKhz >= 900000u,
+            "transient kRespRejectedBusy (0xFC) retries and succeeds");
+
+    // 5. ReturnHardMinStatus timeout after SetHardMinByFreq already raised live DFS clocks succeeds.
+    gPmfw.hang_hm_status = true;
+    after = Decoded {};
+    rc = amdgpu::smu_dal_set_display_clocks(gPmfw.dev, 1000000u, 945000u, 1200000u, 1200000u, &after);
+    s.check(rc == kIOReturnSuccess && after.ok && after.dispKhz >= 1000000u && after.dppKhz >= 945000u,
+            "ReturnHardMinStatus timeout accepts already-satisfied live DFS clocks");
+    gPmfw.hang_hm_status = false;
+    gPmfw.regs[kRegMsg] = 0u;
+    gPmfw.regs[kRegResp] = kRespOk;
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1471,6 +1553,7 @@ int main(int argc, char **argv) {
     Suite s;
     test_pure_decoders_and_allowlist(s);
     test_default_boot_clocks_and_snapshot(s);
+    test_runtime_dalsmc_non_latching_and_resilience(s);
     test_dal_steps_hold_and_fams2(s);
     test_gfxoff_breaker_and_scoped_guard(s);
     test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(s);

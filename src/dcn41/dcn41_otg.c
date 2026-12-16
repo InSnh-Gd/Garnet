@@ -31,10 +31,12 @@ int dcn41_otg_lock(struct dcn41_dev *dev, uint32_t pipe)
         return rc;
     }
 
+    /* Bounded 1000 us wait (200 x 5 us) so VUPDATE clears cleanly at 120/160 Hz
+     * without leaving 2:1 ODM dual-HUBP flips unlocked. */
     rc = dcn41_wait(dev, reg_lock,
                     DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS_MASK,
                     DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS__SHIFT,
-                    1u, 10u, 10u);
+                    1u, 5u, 200u);
     if (rc != DCN41_OK) {
         (void)dcn41_otg_unlock(dev, pipe);
     }

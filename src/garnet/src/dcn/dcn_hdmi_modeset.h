@@ -35,6 +35,14 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             bool allowDualDsc = false,
                                             uint32_t singlePipeMaxClkKhz = 0u);
 
+// Pre-flight DISPCLK/DPPCLK floors for a planned HDMI mode switch BEFORE shrinking
+// primary DET or tearing down a live secondary plane.
+bool preflightHdmiSwitchClocks(GarnetDriver *owner,
+                               uint32_t otg,
+                               const rdna4hdmi::HdmiModePlan &plan,
+                               const rdna4hdmi::HdmiPriorLink &prior,
+                               bool coldStart = false);
+
 // Execute a runtime HDMI refresh-rate / transport switch (or cold-start secondary bringup
 // when coldStart=true) on bound DCN 4.01 hardware, with automatic rollback on failure.
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,

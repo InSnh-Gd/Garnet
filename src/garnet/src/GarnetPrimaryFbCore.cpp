@@ -1274,10 +1274,91 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         return kIOReturnSuccess;
     }
 
+    rdna4edidmodes::DetailedTiming curTiming {};
+    rdna4edidmodes::DetailedTiming targetTiming {};
+    const bool sameTiming =
+        (displayMode == fCurrentMode) ||
+        (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming) &&
+         rdna4fbprimary::modeForId(fModes, displayMode, &targetTiming) &&
+         rdna4fbprimary::same_physical_timing(curTiming, targetTiming));
+    const bool geomChanged = (px.activeWidth != fConsoleW ||
+                              px.activeHeight != fConsoleH ||
+                              px.bytesPerRow != fConsoleRow);
     const bool needLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
                                   fActiveOutput.found && fLinkBpc < 10u);
-    const bool depthOnly       = (displayMode == fCurrentMode && depth != fCurrentDepth &&
-                                  !needLinkUpgrade && !vrrModeChanged);
+    const rdna4fbprimary::PrimaryModesetKind modesetKind =
+        rdna4fbprimary::classify_primary_modeset(
+            sameTiming, geomChanged, depth != fCurrentDepth,
+            needLinkUpgrade, vrrModeChanged, fActiveOutput.found);
+
+    // Same physical wire timing, same console geometry, same depth, and no link-bpc or VRR
+    // transition (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode-ID switches):
+    // skip OTG/link teardown, exclusive display lease contention, FAMS2 disarm, and SMU clock
+    // mailbox calls entirely; only update mode/transform/HDR metadata and HW cursor state.
+    if (modesetKind == rdna4fbprimary::PrimaryModesetKind::NoHwChange) {
+        const uint32_t prevTransform = fTransform;
+        const bool prevHdrRequested  = fHdrRequested;
+        uint32_t prevTW = 0u, prevTH = 0u, prevSW = 0u, prevSH = 0u;
+        loadActiveModeDims(&prevTW, &prevTH, &prevSW, &prevSH);
+
+        fCurrentMode = displayMode;
+        fTransform   = targetTransform;
+        __atomic_store_n(&fTransformAtomic, targetTransform, __ATOMIC_RELEASE);
+        if (targetIsHdr10) {
+            fHdrRequested = true;
+        } else if (!fHdrMetaValid) {
+            fHdrRequested = false;
+        }
+        publishActiveModeDimsLocked();
+
+        uint32_t newTW = 0u, newTH = 0u, newSW = 0u, newSH = 0u;
+        loadActiveModeDims(&newTW, &newTH, &newSW, &newSH);
+        const bool cursorDimsChanged = (newSW != prevSW || newSH != prevSH);
+
+        bool hdrChanged = false, hdrActive = false;
+        if (fHdrRequested != prevHdrRequested) {
+            syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+        }
+        const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
+            fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
+            fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
+        if (targetTransform == 0u && (prevTransform != 0u || cursorDimsChanged)) {
+            markCursorNeedsProgram();
+        }
+        GarnetDriver *drv = retainOwnerDriver();
+        IOLockUnlock(fFbLock);
+
+        if (drv) {
+            if (targetTransform != 0u) {
+                suspendCursorForDpms(drv);
+            } else if (prevTransform != 0u) {
+                restoreCursorAfterDpms(drv);
+            }
+            drv->release();
+        }
+        if (transformChanged) {
+            setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            setProperty("Garnet,RotationDeg",
+                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
+        }
+        if (agdcSnap.valid) {
+            rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+        }
+        rdna4disp_on_mode_change();
+        if (hdrChanged) {
+            garnet_ddc_set_hdr_active(0u, hdrActive);
+        }
+        if (targetTransform == 0u && prevTransform == 0u && cursorDimsChanged) {
+            reprogramCursorAfterModeset();
+        }
+        syncHdrExitTimer();
+        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnSuccess;
+    }
+
+    const bool depthOnly = (modesetKind == rdna4fbprimary::PrimaryModesetKind::DepthOnly);
 
     // Pause HW VBL and drain callbacks, mark cursor for reprogram, and disarm FAMS2 before modeset.
     syncHardwareVbl(false);

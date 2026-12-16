@@ -59,6 +59,15 @@ constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u;
 constexpr uint32_t kSeg2DppCmDealpha = 0x0dc5u;
 constexpr uint32_t kSeg2OtgMasterUpdateLock = 0x1b89u;
 
+// DMU Segment 3 (BASE_IDX 3, default 0x9000): MPCC_UPDATE_LOCK_SEL and MPC CUR_VUPDATE_LOCK_SET0..3.
+// All offsets lie inside src/dcn41/dcn41_allow_ranges.h ([0x9000..0x91ef], [0x92b2..0x935c]).
+constexpr uint32_t kDefaultDmuSeg3Base = 0x9000u;
+constexpr uint32_t kSeg3Mpcc0UpdateLockSel = 0x0005u;    // MPCC0_MPCC_UPDATE_LOCK_SEL
+constexpr uint32_t kSeg3MpccStride = 0x0015u;            // DCN 4.01 MPCC stride
+constexpr uint32_t kSeg3CurVupdateLockSet0 = 0x02c5u;    // CUR_VUPDATE_LOCK_SET0 (0x02c5/ca/cf/d4)
+constexpr uint32_t kSeg3CurVupdateLockSetStride = 0x0005u;
+constexpr uint32_t kCurVupdateLockSetBit = 0x1u;
+
 struct CursorSlotPlan { uint64_t slotOffset = 0, physAddr = 0, mcAddr = 0; uint32_t sizeBytes = 0; };
 struct EncodedPos { uint32_t px = 0, py = 0, hx = 0, hy = 0, posReg = 0, hotReg = 0, dstOffset = 0; };
 struct CursorPlaneConfig {
@@ -91,6 +100,8 @@ struct CursorHw {
     uint32_t (*rdSeg2)(void *, uint32_t) = nullptr;
     bool (*wrSeg2)(void *, uint32_t, uint32_t) = nullptr;
     void (*delayUs)(void *, uint32_t) = nullptr;
+    uint32_t (*rdSeg3)(void *, uint32_t) = nullptr;
+    bool (*wrSeg3)(void *, uint32_t, uint32_t) = nullptr;
 };
 
 constexpr uint8_t cursor_next_slot(uint8_t activeSlot, uint32_t totalBytes) {
@@ -481,6 +492,88 @@ inline bool lock_otg_master_update(const CursorHw &hw, uint32_t lockReg) {
     return true;
 }
 
+constexpr uint32_t mpcc_update_lock_sel_reg(uint32_t pipe) {
+    return kSeg3Mpcc0UpdateLockSel + pipe * kSeg3MpccStride;
+}
+
+constexpr uint32_t cur_vupdate_lock_reg(uint32_t lockSet) {
+    return kSeg3CurVupdateLockSet0 + lockSet * kSeg3CurVupdateLockSetStride;
+}
+
+inline uint32_t resolve_cursor_lock_set(const CursorHw &hw, uint32_t pipe, uint32_t fallbackOtg) {
+    if (hw.rdSeg3 && pipe < kCursorMaxPipes) {
+        const uint32_t v = hw.rdSeg3(hw.cookie, mpcc_update_lock_sel_reg(pipe));
+        if (v != UINT32_MAX && (v & 0xFu) < kCursorMaxPipes) {
+            return v & 0xFu;
+        }
+    }
+    return fallbackOtg;
+}
+
+inline bool cursor_pipe_needs_cm_enable(const CursorHw &hw, uint32_t pipe) {
+    if (!hw.rdSeg2 || pipe >= kCursorMaxPipes) return false;
+    const uint32_t cmCtl = hw.rdSeg2(hw.cookie, dpp_reg(pipe, kSeg2DppCmControl));
+    return cmCtl != UINT32_MAX && (cmCtl & kCmControlBypassBit) != 0u;
+}
+
+// Returns true when program_cursor_plane() needs OTG_MASTER_UPDATE_LOCK (either no seg3 MPC
+// callback was wired or CM_CONTROL.CM_BYPASS == 1 must be cleared alongside CM sub-blocks).
+inline bool cursor_program_needs_otg_lock(const CursorHw &hw, const CursorPlaneConfig &cfg) {
+    if (!hw.wrSeg3) return true;
+    if (!cfg.enabled) return false;
+    const uint32_t hubp = cursor_hubp_pipe(cfg);
+    if (cursor_pipe_needs_cm_enable(hw, hubp)) return true;
+    if (cursor_is_odm_dual(cfg) && cursor_pipe_needs_cm_enable(hw, cfg.partnerHubp)) return true;
+    return false;
+}
+
+struct CursorUpdateLock {
+    bool     useMpc  { false };
+    uint32_t otgReg  { 0u };
+    uint32_t lock0   { 0u };
+    uint32_t lock1   { UINT32_MAX };
+};
+
+// DCN 4.01 MPC CUR_VUPDATE_LOCK_SET[lockSet] atomically brackets cursor-only updates without
+// contending on OTG_MASTER_UPDATE_LOCK or spinning on UPDATE_LOCK_STATUS / IODelay.
+inline bool acquire_cursor_lock(const CursorHw &hw, uint32_t otg, uint32_t hubp,
+                                uint32_t partnerHubp, bool useMpc, CursorUpdateLock *out) {
+    if (!out) return false;
+    *out = CursorUpdateLock {};
+    if (useMpc && hw.wrSeg3) {
+        out->useMpc = true;
+        out->lock0 = resolve_cursor_lock_set(hw, hubp, otg);
+        if (partnerHubp < kCursorMaxPipes && partnerHubp != hubp) {
+            const uint32_t l1 = resolve_cursor_lock_set(hw, partnerHubp, otg);
+            if (l1 != out->lock0) out->lock1 = l1;
+        }
+        if (!hw.wrSeg3(hw.cookie, cur_vupdate_lock_reg(out->lock0), kCurVupdateLockSetBit)) {
+            return false;
+        }
+        if (out->lock1 < kCursorMaxPipes &&
+            !hw.wrSeg3(hw.cookie, cur_vupdate_lock_reg(out->lock1), kCurVupdateLockSetBit)) {
+            (void)hw.wrSeg3(hw.cookie, cur_vupdate_lock_reg(out->lock0), 0u);
+            return false;
+        }
+        return true;
+    }
+    out->useMpc = false;
+    out->otgReg = otg_reg(otg, kSeg2OtgMasterUpdateLock);
+    return lock_otg_master_update(hw, out->otgReg);
+}
+
+inline bool release_cursor_lock(const CursorHw &hw, const CursorUpdateLock &lk) {
+    if (lk.useMpc) {
+        bool ok = true;
+        if (lk.lock1 < kCursorMaxPipes) {
+            ok = hw.wrSeg3(hw.cookie, cur_vupdate_lock_reg(lk.lock1), 0u) && ok;
+        }
+        ok = hw.wrSeg3(hw.cookie, cur_vupdate_lock_reg(lk.lock0), 0u) && ok;
+        return ok;
+    }
+    return hw.wrSeg2(hw.cookie, lk.otgReg, 0u);
+}
+
 inline bool program_cursor_pipe_locked(const CursorHw &hw, uint32_t hubp, uint64_t mcAddr,
                                        uint32_t width, uint32_t height, const EncodedPos &pos,
                                        bool enabled) {
@@ -518,19 +611,29 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
-    const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) return false;
+    const bool odmDual = cursor_is_odm_dual(cfg);
+    const bool useMpcLock = !cursor_program_needs_otg_lock(hw, cfg);
+    CursorUpdateLock lk {};
+    if (!acquire_cursor_lock(hw, cfg.pipe, hubp, odmDual ? cfg.partnerHubp : UINT32_MAX, useMpcLock, &lk)) {
+        return false;
+    }
     bool ok = true;
     uint8_t newMask = 0u;
-    if (cursor_is_odm_dual(cfg)) {
+    if (odmDual) {
         OdmCursorSegmentPlan plan {};
         plan_odm_cursor_segments(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY,
                                  cfg.segmentWidth, cfg.rasterHeight, cfg.pixClkKhz, cfg.enabled, &plan);
         ok = program_cursor_pipe_locked(hw, hubp, cfg.mcAddr, cfg.width, cfg.height,
                                         plan.leftPos, plan.leftEnabled);
+        if (ok && cfg.enabled && !plan.leftEnabled && cursor_pipe_needs_cm_enable(hw, hubp)) {
+            ok = ensure_cursor_cm_enabled(hw, hubp);
+        }
         if (ok) {
             ok = program_cursor_pipe_locked(hw, cfg.partnerHubp, cfg.mcAddr, cfg.width, cfg.height,
                                             plan.rightPos, plan.rightEnabled);
+        }
+        if (ok && cfg.enabled && !plan.rightEnabled && cursor_pipe_needs_cm_enable(hw, cfg.partnerHubp)) {
+            ok = ensure_cursor_cm_enabled(hw, cfg.partnerHubp);
         }
         if (ok) {
             newMask = odm_vis_mask(plan.leftEnabled, plan.rightEnabled);
@@ -540,7 +643,7 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
         encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
         ok = program_cursor_pipe_locked(hw, hubp, cfg.mcAddr, cfg.width, cfg.height, pos, cfg.enabled);
     }
-    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    const bool unlockOk = release_cursor_lock(hw, lk);
     if (ok && unlockOk && outOdmVisMask) {
         *outOdmVisMask = newMask;
     }
@@ -557,11 +660,11 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
         if (ioOdmVisMask) *ioOdmVisMask = 0u;
         return false;
     }
-    // Bracket CUR_POS / CUR_HOT / CUR_DST_OFF (and any visibility change) inside
-    // OTG_MASTER_UPDATE_LOCK with UPDATE_LOCK_STATUS polling so high-refresh VUPDATE
-    // never latches torn position vs hotspot coordinates across scanlines or 2:1 ODM seams.
-    const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) {
+    // Prefer MPC CUR_VUPDATE_LOCK_SET (zero polling, zero OTG_MASTER_UPDATE_LOCK contention with
+    // 160 Hz flips) whenever seg3 callbacks are wired; fall back to OTG_MASTER_UPDATE_LOCK otherwise.
+    CursorUpdateLock lk {};
+    if (!acquire_cursor_lock(hw, cfg.pipe, hubp, odmDual ? cfg.partnerHubp : UINT32_MAX,
+                             /*useMpc=*/(hw.wrSeg3 != nullptr), &lk)) {
         if (ioOdmVisMask) *ioOdmVisMask = 0u;
         return false;
     }
@@ -625,7 +728,7 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
             if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
         }
     }
-    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    const bool unlockOk = release_cursor_lock(hw, lk);
     if (ioOdmVisMask) {
         *ioOdmVisMask = (ok && unlockOk && odmDual) ? newMask : 0u;
     }
@@ -635,13 +738,16 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
 inline bool disable_cursor_plane_pipes(const CursorHw &hw, uint32_t otgPipe,
                                        uint32_t hubp, uint32_t partnerHubp = UINT32_MAX) {
     if (otgPipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || !hw.rdSeg2 || !hw.wrSeg2) return false;
-    const uint32_t lock = otg_reg(otgPipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) return false;
+    CursorUpdateLock lk {};
+    if (!acquire_cursor_lock(hw, otgPipe, hubp, partnerHubp,
+                             /*useMpc=*/(hw.wrSeg3 != nullptr), &lk)) {
+        return false;
+    }
     bool ok = cursor_set_visibility(hw, hubp, false);
     if (partnerHubp < kCursorMaxPipes && partnerHubp != hubp) {
         ok = cursor_set_visibility(hw, partnerHubp, false) && ok;
     }
-    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    const bool unlockOk = release_cursor_lock(hw, lk);
     return ok && unlockOk;
 }
 

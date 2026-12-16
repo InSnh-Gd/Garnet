@@ -471,6 +471,47 @@ constexpr HdrMetaPayloadAction classifyHdrMetaPayload(bool isData, size_t dataLe
 	return HdrMetaPayloadAction::Invalid;
 }
 
+// True when two physical DetailedTimings describe the exact same wire raster and sync waveform
+// (allowing rotation and HiDPI scaled mode-ID switches to skip OTG/link teardown & retraining).
+constexpr bool same_physical_timing(const rdna4edidmodes::DetailedTiming &a,
+                                    const rdna4edidmodes::DetailedTiming &b) {
+	return a.width == b.width &&
+	       a.height == b.height &&
+	       a.pixelClockHz == b.pixelClockHz &&
+	       a.hBlank == b.hBlank &&
+	       a.vBlank == b.vBlank &&
+	       a.hSyncOffset == b.hSyncOffset &&
+	       a.hSyncWidth == b.hSyncWidth &&
+	       a.vSyncOffset == b.vSyncOffset &&
+	       a.vSyncWidth == b.vSyncWidth &&
+	       a.interlaced == b.interlaced &&
+	       a.hPositive == b.hPositive &&
+	       a.vPositive == b.vPositive;
+}
+
+enum class PrimaryModesetKind : uint8_t {
+	FullModeset = 0u,
+	DepthOnly   = 1u,
+	NoHwChange  = 2u,
+};
+
+// Classify a primary setDisplayMode() transition:
+//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, and VRR mode
+//    (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode ID) -> skip OTG/link/SMU/lease work.
+//  - DepthOnly: identical wire timing/geometry/link/VRR with depth change -> lightweight HUBP/CNVC format switch.
+//  - FullModeset: timing, geometry, link-bpc upgrade, or VRR mode change -> full OTG/link modeset.
+constexpr PrimaryModesetKind classify_primary_modeset(bool sameTiming,
+                                                      bool geomChanged,
+                                                      bool depthChanged,
+                                                      bool needLinkUpgrade,
+                                                      bool vrrModeChanged,
+                                                      bool activeOutputFound) {
+	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged || !activeOutputFound) {
+		return PrimaryModesetKind::FullModeset;
+	}
+	return depthChanged ? PrimaryModesetKind::DepthOnly : PrimaryModesetKind::NoHwChange;
+}
+
 // Strict CTA-861 HDR10 capability gate: BT.2020 RGB + SMPTE ST.2084 PQ EOTF + Static Metadata Type 1.
 constexpr bool ctaHdr10Supported(const rdna4edidmodes::CtaColorCaps &cta) {
 	return cta.bt2020rgb && ((cta.eotfMask & 0x04u) != 0u) && ((cta.smdMask & 0x01u) != 0u);

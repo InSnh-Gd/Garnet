@@ -491,11 +491,16 @@ bool sec_dp_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) 
 		return true;
 	}
 
-	// Never lower global DISPCLK/DPPCLK below any live pipe's clock floor.
-	const uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
-	const uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
-	if (c->maxDispClkKhz > 0u && reqDisp > c->maxDispClkKhz) return false;
-	if (c->maxDppClkKhz > 0u && reqDpp > c->maxDppClkKhz) return false;
+	// Validate requested target against DPM ceiling (not un-clamped live DFS quantization).
+	if (c->maxDispClkKhz > 0u && dispClkKhz > c->maxDispClkKhz) return false;
+	if (c->maxDppClkKhz > 0u && dppClkKhz > c->maxDppClkKhz) return false;
+
+	// Never lower global DISPCLK/DPPCLK below any live pipe's clock floor, clamping
+	// DFS divider overshoot above nominal DPM MHz to the DPM ceiling.
+	uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
+	uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+	if (c->maxDispClkKhz > 0u && reqDisp > c->maxDispClkKhz) reqDisp = c->maxDispClkKhz;
+	if (c->maxDppClkKhz > 0u && reqDpp > c->maxDppClkKhz) reqDpp = c->maxDppClkKhz;
 	const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
 	    *dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz);
 	if (rc == kIOReturnSuccess) {
@@ -1648,6 +1653,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 				slot.hdmiPrior.bpc = effMode.bpc ? effMode.bpc : 8u;
 				slot.hdmiPrior.scdcTmdsConfig = (!candIsFrl && effMode.pixelClockKhz > 340000u) ? 0x03u : 0x00u;
 				slot.hdmiPrior.scdcPresent = effMode.caps.scdcPresent && scdc.readable;
+				slot.hdmiPrior.odmCombined = slot.odmCombined;
 			}
 			slot.agdcState = rdna4hdmiauto::build_secondary_agdc_port_state(
 			    slot.route, effMode, edid, edidLen,
@@ -3216,6 +3222,14 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				                                     sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone);
 			}
 
+			// Pre-flight DISPCLK/DPPCLK BEFORE shrinking primary DET0 or tearing down the live
+			// secondary plane so a transient clock failure leaves the working display untouched.
+			if (!preflightHdmiSwitchClocks(owner, sl.otg, hdmiPlan, sl.hdmiPrior, /*coldStart=*/false)) {
+				RDNA4LOG("multi-display: HDMI index=%u mode switch %ux%u@%ukHz clock preflight failed; keeping active mode intact",
+				         displayIndex, target.width, target.height, hdmiPlan.pixelClockKhz);
+				return false;
+			}
+
 			const uint32_t needSecDet = rdna4mhdml::secondary_det_total(*targetPlan.ptr, 1u);
 			if (needSecDet > 0u && !garnet_primary_fb_prepare_for_secondary(owner, needSecDet)) {
 				return false;
@@ -3420,15 +3434,21 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				if (activePartnerPipe < DCN41_NUM_PIPES) {
 					rollback_blanked_secondary_det_hw(owner, activePartnerPipe);
 				}
+				const rdna4mhdml::SolvedHead *rbSolved =
+				    (rollbackPlan.ptr && rollbackPlan.ptr->ok)
+				        ? rdna4mhdml::find_solved_head(*rollbackPlan.ptr, targetDisplayId)
+				        : nullptr;
 				rdna4hdmi::HdmiModePlan rbPlan = planHdmiRuntimeMode(
 				    sl.mode.timing, sl.mode.caps, sl.scdc, sl.mode.bpc ? sl.mode.bpc : 8u,
 				    sl.mode.hdrEnabled, /*dscBppX16=*/0u, /*allowSdrBpcFallback=*/!sl.mode.hdrEnabled,
 				    sl.odmCombined, singlePipeMaxClkKhz);
+				bool rbLinkOk = false;
 				if (rbPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
 					rdna4modeset::ModeGeometry rbGeom {};
 					rbGeom.enableResize = false;
 					rbGeom.allowOdmCombine = sl.odmCombined;
 					rbGeom.partnerPipe = sl.odmCombined ? sl.partnerPipe : rdna4modeset::kNoPartnerPipe;
+					rbGeom.globalSync = rbSolved ? &rbSolved->globalSync : nullptr;
 					rbPlan.geom = &rbGeom;
 					rbPlan.detachedPlane = true;
 					rdna4hdmi::HdmiPriorLink curLink {};
@@ -3438,13 +3458,23 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					curLink.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
 					curLink.frlRate = sw.trainedFrlRate;
 					curLink.scdcPresent = sl.mode.caps.scdcPresent && sl.scdc.readable;
+					curLink.odmCombined = (activePartnerPipe < DCN41_NUM_PIPES);
 					rdna4hdmi::AviInfoParams rbAvi = avi;
 					rbAvi.colorimetry = sl.mode.hdrEnabled ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
 					                                       : rdna4hdmi::HdmiColorimetry::Bt709;
-					(void)switchHdmiRefreshRate(owner, hRoute, sl.mode.timing, rbPlan, curLink, rbAvi,
-					                            sl.mode.hdrEnabled ? &hdrMeta : nullptr, /*coldStart=*/false);
+					const rdna4hdmi::HdmiSwitchResult rbSw = switchHdmiRefreshRate(
+					    owner, hRoute, sl.mode.timing, rbPlan, curLink, rbAvi,
+					    sl.mode.hdrEnabled ? &hdrMeta : nullptr, /*coldStart=*/false);
+					rbLinkOk = (rbSw.status == rdna4hdmi::HdmiSwitchStatus::Ok);
+					if (!rbLinkOk) {
+						RDNA4LOG("multi-display: HDMI index=%u rollback switchHdmiRefreshRate FAILED (status=%u substage=%s); skipping plane restore to avoid ODM mismatch underflow",
+						         displayIndex, static_cast<unsigned>(rbSw.status),
+						         rdna4hdmi::hdmi_fail_substage_name(rbSw.failSubstage));
+					}
 				}
-				restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
+				if (rbLinkOk) {
+					restore_previous_secondary_plane(owner, displayIndex, primaryOtg, sl, rollbackPlan.ptr, &planeInfo);
+				}
 				return false;
 			}
 			{
@@ -3472,6 +3502,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			nextHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
 			nextHdmiPrior.frlRate = sw.trainedFrlRate;
 			nextHdmiPrior.scdcPresent = sl.mode.caps.scdcPresent && sl.scdc.readable;
+			nextHdmiPrior.odmCombined = nextOdmCombined;
 		}
 	} else {
 		uint8_t dpBpc = desiredBpc;
@@ -3560,6 +3591,24 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			        ? rdna4mhdml::find_solved_head(*rollbackPlan.ptr, targetDisplayId)
 			        : nullptr;
 
+			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
+
+			// Pre-flight DISPCLK/DPPCLK BEFORE shrinking primary DET0 or tearing down the live
+			// secondary DP plane so a clock failure leaves the active display untouched.
+			{
+				const uint32_t preNeedDispKhz = static_cast<uint32_t>(
+				    (static_cast<uint64_t>(dpTarget.pixelClockKhz) * 105ULL + 99ULL) / 100ULL);
+				const uint32_t preNeedDppKhz = static_cast<uint32_t>(
+				    (static_cast<uint64_t>(dpTarget.pixelClockKhz) * 103ULL + 99ULL) / 100ULL);
+				SecDpHwCookie preCk { owner, dpOut, nullptr, maxDispKhz, maxDppKhz };
+				if (!sec_dp_raise_clocks(&preCk, preNeedDispKhz, preNeedDppKhz)) {
+					RDNA4LOG("multi-display: DP index=%u mode switch %ux%u@%ukHz clock preflight failed; keeping active mode intact",
+					         displayIndex, target.width, target.height, dpTarget.pixelClockKhz);
+					return false;
+				}
+			}
+
 			const uint32_t needSecDet = rdna4mhdml::secondary_det_total(*targetPlan.ptr, 1u);
 			if (needSecDet > 0u && !garnet_primary_fb_prepare_for_secondary(owner, needSecDet)) {
 				return false;
@@ -3568,9 +3617,6 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			if (!teardownSecondaryPlane(owner, displayIndex)) return false;
 			planeReplaced = true;
 			rollback_blanked_secondary_det_hw(owner, sl.hubp);
-
-			uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
-			const uint32_t dprefClkHz = resolve_live_dpref_clk_hz(owner, primaryOtg, &maxDispKhz, &maxDppKhz);
 
 			ScopedAuxExclusive auxTxn(sl.route.auxLine);
 			if (auxTxn.held()) ddc_aux_set_modeset_active(sl.route.auxLine, true);

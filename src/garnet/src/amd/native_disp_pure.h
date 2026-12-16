@@ -1437,10 +1437,14 @@ enum ScanoutBoState : uint32_t {
     kScanoutBoStationaryActive = 2u,
 };
 
+constexpr uint32_t kMaxSlotHubps      = 2u;
+
 struct ScanoutBoQuery {
     uint32_t state      { kScanoutBoIdle };
     uint32_t slotIdx    { 0u };
     uint32_t hubp       { 0u };
+    uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
+    uint32_t nHubps     { 0u };
     uint32_t otg        { 0u };
     uint32_t dispIdx    { 0u };
     uint64_t boMc       { 0ull };
@@ -1457,6 +1461,8 @@ struct PipeFlipSlot {
     uint32_t       fallbackPitchPx { 0u };
     uint32_t       fallbackFmt     { 0u };
     uint32_t       hubp            { 0u };
+    uint32_t       hubps[kMaxSlotHubps] { 0u, 0u };
+    uint32_t       nHubps          { 0u };
     uint32_t       otg             { 0u };
     uint32_t       dispIdx         { 0u };
     bool           flipPending     { false };
@@ -1470,6 +1476,18 @@ struct PipeFlipSlot {
     RetiringBo     quarantine[kMaxQuarantinedBos] {};
     uint32_t       quarantineCount { 0u };
 };
+
+inline uint32_t pipe_slot_hubps(const PipeFlipSlot &slot, uint32_t outHubps[kMaxSlotHubps]) {
+    if (slot.nHubps >= 1u) {
+        const uint32_t n = (slot.nHubps > kMaxSlotHubps) ? kMaxSlotHubps : slot.nHubps;
+        for (uint32_t i = 0u; i < n; ++i) outHubps[i] = slot.hubps[i];
+        for (uint32_t i = n; i < kMaxSlotHubps; ++i) outHubps[i] = 0u;
+        return n;
+    }
+    outHubps[0] = slot.hubp;
+    for (uint32_t i = 1u; i < kMaxSlotHubps; ++i) outHubps[i] = 0u;
+    return 1u;
+}
 
 struct PipeFlipTable {
     PipeFlipSlot s[kMaxPipes] {};
@@ -1531,13 +1549,45 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
                                   bool *outTimedOut = nullptr,
                                   uint32_t *outQuarantined = nullptr,
                                   bool hasCurFrame = false,
-                                  uint32_t curFrameCount = 0u) {
+                                  uint32_t curFrameCount = 0u,
+                                  const uint64_t *earliestMcs = nullptr,
+                                  uint32_t nEarliest = 0u) {
     if (outTimedOut) *outTimedOut = false;
     if (outQuarantined) *outQuarantined = 0u;
 
+    uint64_t singleMc[1] = { earliestMc };
+    const uint64_t *mcs = (earliestMcs != nullptr && nEarliest > 0u) ? earliestMcs : singleMc;
+    const uint32_t nMcs = (earliestMcs != nullptr && nEarliest > 0u) ? nEarliest : 1u;
+
+    auto allNonZero = [&]() -> bool {
+        for (uint32_t k = 0u; k < nMcs; ++k) {
+            if (mcs[k] == 0ull) return false;
+        }
+        return true;
+    };
+    auto anyEqMc = [&](uint64_t mc) -> bool {
+        for (uint32_t k = 0u; k < nMcs; ++k) {
+            if (mcs[k] == mc) return true;
+        }
+        return false;
+    };
+    auto allOffMc = [&](uint64_t mc) -> bool {
+        for (uint32_t k = 0u; k < nMcs; ++k) {
+            if (mcs[k] == 0ull || mcs[k] == mc) return false;
+        }
+        return true;
+    };
+    auto allEqMc = [&](uint64_t mc) -> bool {
+        if (mc == 0ull) return false;
+        for (uint32_t k = 0u; k < nMcs; ++k) {
+            if (mcs[k] != mc) return false;
+        }
+        return true;
+    };
+
     if (slot.pendingTxnCount > 0u) {
         // Identify the latest real hardware flip entry (non-heldBusy) so superseded
-        // transactions can retire as soon as HUBP moves off their displaced frontbuffer.
+        // transactions can retire as soon as ALL active HUBPs move off their displaced frontbuffer.
         int32_t latestHwIdx = -1;
         for (uint32_t i = 0u; i < slot.pendingTxnCount && i < kMaxPendingTxns; ++i) {
             if (!slot.pendingTxns[i].heldBusy) latestHwIdx = static_cast<int32_t>(i);
@@ -1560,16 +1610,15 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
                     done = pollOk && hwLatched && frameAdvanced;
                 } else if (static_cast<int32_t>(i) == latestHwIdx) {
                     const bool offDisplaced =
-                        (p.displacedMc == 0ull) || (earliestMc != 0ull && earliestMc != p.displacedMc);
+                        (p.displacedMc == 0ull) || allOffMc(p.displacedMc);
                     done = pollOk && hwLatched && offDisplaced;
                 } else {
-                    // Superseded flip: complete only once HUBP EARLIEST_INUSE is provably
-                    // off the displaced frontbuffer and has latched either this target or
-                    // the newer programmed target.
+                    // Superseded flip: complete only once ALL active HUBPs' EARLIEST_INUSE are
+                    // provably off the displaced frontbuffer and have latched either this target
+                    // or the newer programmed target.
                     const bool offDisplaced =
-                        (p.displacedMc == 0ull) || (earliestMc != 0ull && earliestMc != p.displacedMc);
-                    const bool hwMovedOn =
-                        (earliestMc != 0ull && earliestMc == p.targetMc) || hwLatched;
+                        (p.displacedMc == 0ull) || allOffMc(p.displacedMc);
+                    const bool hwMovedOn = allEqMc(p.targetMc) || hwLatched;
                     done = pollOk && offDisplaced && hwMovedOn;
                 }
             }
@@ -1599,14 +1648,14 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
         }
     }
 
-    // Re-poll previously quarantined BOs: only recycle once HUBP is provably off them.
+    // Re-poll previously quarantined BOs: only recycle once ALL active HUBPs are provably off them.
     uint32_t qKeep = 0u;
     for (uint32_t i = 0u; i < slot.quarantineCount && i < kMaxQuarantinedBos; ++i) {
         const RetiringBo &q = slot.quarantine[i];
         if (q.boToken == 0ull) continue;
         const bool hwAwayFromQ =
-            pollOk && ((hwLatched && q.mc != earliestMc) ||
-                       (earliestMc != 0ull && q.mc != earliestMc && q.mc != slot.activeMc));
+            pollOk && !anyEqMc(q.mc) &&
+            (hwLatched || (allNonZero() && q.mc != slot.activeMc));
         if (hwAwayFromQ) {
             rel.push(q.boToken, leak, q.vmMapped);
         } else if (forceRelease) {
@@ -1620,18 +1669,37 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
     }
     slot.quarantineCount = qKeep;
 
-    // When a flip is still in flight (!hwLatched) and earliestMc points to an older
-    // retiring entry (e.g. BO1 while BO2 was pipelined behind BO3), only entries strictly
-    // older than earliestMc are provably off-screen; newer entries stay retained until
-    // hardware latches past them so pipelined BOs cannot be recycled mid-VUPDATE.
+    // When a flip is still in flight (!hwLatched) and any HUBP points to an older retiring
+    // entry, only entries strictly older than the LAGGING HUBP are provably off-screen; newer
+    // entries stay retained until ALL active HUBPs latch past them.
     int32_t earliestRetIdx = -1;
-    if (pollOk && !hwLatched && earliestMc != 0ull && earliestMc != slot.activeMc) {
-        for (uint32_t i = 0u; i < slot.retireCount && i < kMaxRetiringBos; ++i) {
-            if (slot.retiring[i].boToken != 0ull && slot.retiring[i].mc == earliestMc) {
-                earliestRetIdx = static_cast<int32_t>(i);
+    if (pollOk && !hwLatched && allNonZero() && slot.retireCount > 0u) {
+        int32_t minIdx = static_cast<int32_t>(slot.retireCount);
+        bool allLocated = true;
+        for (uint32_t k = 0u; k < nMcs; ++k) {
+            if (slot.activeMc != 0ull && mcs[k] == slot.activeMc) {
+                continue;
             }
+            int32_t idxK = -1;
+            for (uint32_t i = 0u; i < slot.retireCount && i < kMaxRetiringBos; ++i) {
+                if (slot.retiring[i].boToken != 0ull && slot.retiring[i].mc == mcs[k]) {
+                    idxK = static_cast<int32_t>(i);
+                }
+            }
+            if (idxK < 0) {
+                allLocated = false;
+                break;
+            }
+            if (idxK < minIdx) minIdx = idxK;
+        }
+        if (allLocated && minIdx < static_cast<int32_t>(slot.retireCount)) {
+            earliestRetIdx = minIdx;
         }
     }
+
+    const bool hwAtTarget =
+        (slot.activeMc != 0ull && allEqMc(slot.activeMc)) ||
+        (slot.restoringFb && slot.fallbackMc != 0ull && allEqMc(slot.fallbackMc));
 
     uint32_t keep = 0u;
     for (uint32_t i = 0u; i < slot.retireCount && i < kMaxRetiringBos; ++i) {
@@ -1639,19 +1707,15 @@ inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
         if (r.boToken == 0ull) continue;
         const bool retTimedOut =
             (nowNs < r.queuedNs) || ((nowNs - r.queuedNs) >= kFlipRetireTimeoutNs);
-        const bool hwAtTarget =
-            (earliestMc != 0ull) &&
-            ((slot.activeMc != 0ull && earliestMc == slot.activeMc) ||
-             (slot.restoringFb && slot.fallbackMc != 0ull && earliestMc == slot.fallbackMc));
         const bool hwAwayFromR =
-            pollOk && ((hwLatched && r.mc != earliestMc) ||
-                       (hwAtTarget && r.mc != earliestMc) ||
-                       (earliestRetIdx >= 0 && static_cast<int32_t>(i) < earliestRetIdx &&
-                        r.mc != earliestMc && r.mc != slot.activeMc));
+            pollOk && !anyEqMc(r.mc) &&
+            (hwLatched || hwAtTarget ||
+             (earliestRetIdx >= 0 && static_cast<int32_t>(i) < earliestRetIdx &&
+              r.mc != slot.activeMc));
         if (forceRelease || hwAwayFromR) {
             rel.push(r.boToken, leak, r.vmMapped);
         } else if (retTimedOut) {
-            // Never recycle a BO while HUBP may still be scanning it; quarantine or leak.
+            // Never recycle a BO while any HUBP may still be scanning it; quarantine or leak.
             if (slot.quarantineCount < kMaxQuarantinedBos) {
                 slot.quarantine[slot.quarantineCount++] = r;
             } else {
@@ -1717,7 +1781,9 @@ inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
                                   bool newVmMapped = false,
                                   bool *dupVmMapped = nullptr,
                                   bool hasStartFrame = false,
-                                  uint32_t startFrameCount = 0u) {
+                                  uint32_t startFrameCount = 0u,
+                                  const uint32_t *hubps = nullptr,
+                                  uint32_t nHubps = 0u) {
     if (dupBoToDrop) *dupBoToDrop = 0ull;
     if (dupVmMapped) *dupVmMapped = false;
     if (!pipe_flip_can_commit(slot, newBo)) return false;
@@ -1747,7 +1813,18 @@ inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
     if ((!wasActive || slot.fallbackFmt == 0u) && fallbackFmt != 0u) {
         slot.fallbackFmt = fallbackFmt;
     }
-    slot.hubp           = hubp;
+    if (hubps != nullptr && nHubps >= 1u) {
+        const uint32_t n = (nHubps > kMaxSlotHubps) ? kMaxSlotHubps : nHubps;
+        slot.nHubps = n;
+        for (uint32_t i = 0u; i < n; ++i) slot.hubps[i] = hubps[i];
+        for (uint32_t i = n; i < kMaxSlotHubps; ++i) slot.hubps[i] = 0u;
+        slot.hubp = slot.hubps[0];
+    } else {
+        slot.nHubps   = 1u;
+        slot.hubps[0] = hubp;
+        for (uint32_t i = 1u; i < kMaxSlotHubps; ++i) slot.hubps[i] = 0u;
+        slot.hubp     = hubp;
+    }
     slot.otg            = otg;
     slot.dispIdx        = dispIdx;
     slot.flipPending    = true;
@@ -1830,16 +1907,18 @@ inline uint64_t pipe_flip_is_complete(PipeFlipSlot &slot,
                                       bool *outTimedOut = nullptr,
                                       uint32_t *outQuarantined = nullptr,
                                       bool hasCurFrame = false,
-                                      uint32_t curFrameCount = 0u) {
+                                      uint32_t curFrameCount = 0u,
+                                      const uint64_t *earliestMcs = nullptr,
+                                      uint32_t nEarliest = 0u) {
     if (!armed || hung) {
         pipe_flip_poll_retire(slot, pollOk, hwLatched, earliestMc, nowNs,
                               /*forceRelease=*/true, /*leak=*/hung, rel, outTimedOut, outQuarantined,
-                              hasCurFrame, curFrameCount);
+                              hasCurFrame, curFrameCount, earliestMcs, nEarliest);
         return 1ull;
     }
     pipe_flip_poll_retire(slot, pollOk, hwLatched, earliestMc, nowNs,
                           /*forceRelease=*/false, /*leak=*/false, rel, outTimedOut, outQuarantined,
-                          hasCurFrame, curFrameCount);
+                          hasCurFrame, curFrameCount, earliestMcs, nEarliest);
     if (transitionBusy) {
         pipe_flip_clear_pending(slot);
         return 1ull;
@@ -1881,7 +1960,8 @@ inline ScanoutBoQuery pipe_flip_bo_scanout_state(const PipeFlipTable &ft, uint64
             if (sl.flipPending && sl.pendingMc != 0ull && sl.pendingMc != sl.activeMc) {
                 q.state      = kScanoutBoRetiring;
                 q.slotIdx    = i;
-                q.hubp       = sl.hubp;
+                q.nHubps     = pipe_slot_hubps(sl, q.hubps);
+                q.hubp       = q.hubps[0];
                 q.otg        = sl.otg;
                 q.dispIdx    = sl.dispIdx;
                 q.boMc       = sl.activeMc;
@@ -1889,13 +1969,14 @@ inline ScanoutBoQuery pipe_flip_bo_scanout_state(const PipeFlipTable &ft, uint64
                 return q;
             }
             if (!foundStationary) {
-                foundStationary     = true;
-                stationaryQ.state   = kScanoutBoStationaryActive;
-                stationaryQ.slotIdx = i;
-                stationaryQ.hubp    = sl.hubp;
-                stationaryQ.otg     = sl.otg;
-                stationaryQ.dispIdx = sl.dispIdx;
-                stationaryQ.boMc    = sl.activeMc;
+                foundStationary        = true;
+                stationaryQ.state      = kScanoutBoStationaryActive;
+                stationaryQ.slotIdx    = i;
+                stationaryQ.nHubps     = pipe_slot_hubps(sl, stationaryQ.hubps);
+                stationaryQ.hubp       = stationaryQ.hubps[0];
+                stationaryQ.otg        = sl.otg;
+                stationaryQ.dispIdx    = sl.dispIdx;
+                stationaryQ.boMc       = sl.activeMc;
                 stationaryQ.expectedMc = sl.activeMc;
             }
             continue;
@@ -1904,7 +1985,8 @@ inline ScanoutBoQuery pipe_flip_bo_scanout_state(const PipeFlipTable &ft, uint64
             if (sl.retiring[j].boToken == boToken) {
                 q.state      = kScanoutBoRetiring;
                 q.slotIdx    = i;
-                q.hubp       = sl.hubp;
+                q.nHubps     = pipe_slot_hubps(sl, q.hubps);
+                q.hubp       = q.hubps[0];
                 q.otg        = sl.otg;
                 q.dispIdx    = sl.dispIdx;
                 q.boMc       = sl.retiring[j].mc;
@@ -1917,7 +1999,8 @@ inline ScanoutBoQuery pipe_flip_bo_scanout_state(const PipeFlipTable &ft, uint64
             if (sl.quarantine[j].boToken == boToken) {
                 q.state      = kScanoutBoRetiring;
                 q.slotIdx    = i;
-                q.hubp       = sl.hubp;
+                q.nHubps     = pipe_slot_hubps(sl, q.hubps);
+                q.hubp       = q.hubps[0];
                 q.otg        = sl.otg;
                 q.dispIdx    = sl.dispIdx;
                 q.boMc       = sl.quarantine[j].mc;
@@ -1932,6 +2015,15 @@ inline ScanoutBoQuery pipe_flip_bo_scanout_state(const PipeFlipTable &ft, uint64
 
 constexpr bool scanout_bo_hw_off_surface(bool pollOk, uint64_t boMc, uint64_t earliestMc) {
     return pollOk && boMc != 0ull && earliestMc != 0ull && earliestMc != boMc;
+}
+
+inline bool scanout_bo_hw_off_surface_multi(bool pollOk, uint64_t boMc,
+                                            const uint64_t *earliestMcs, uint32_t nEarliest) {
+    if (!pollOk || boMc == 0ull || !earliestMcs || nEarliest == 0u) return false;
+    for (uint32_t i = 0u; i < nEarliest; ++i) {
+        if (earliestMcs[i] == 0ull || earliestMcs[i] == boMc) return false;
+    }
+    return true;
 }
 
 } // namespace rdna4disp

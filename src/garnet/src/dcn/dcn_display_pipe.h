@@ -86,6 +86,9 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t targetCnvcFmt = 0u, bool swapRb = false,
                      bool hdr10Fp16 = false, uint32_t targetSwizzle = 0u,
                      bool targetDcc = false, uint32_t targetVmid = 0u);
+bool dispPollFlipStatusMulti(const uint32_t *hubps, uint32_t nHubps, uint64_t expectedMc,
+                             bool *outLatched, uint64_t *outEarliestMc,
+                             uint64_t *outEarliestMcs = nullptr, uint32_t *outEarliestCount = nullptr);
 bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
                         bool *outLatched, uint64_t *outEarliestMc);
 bool dispProgramVmidFlip(uint32_t otg, const uint32_t *hubps, uint32_t nHubps,

@@ -206,14 +206,23 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
         return true;
     }
 
-    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor.
-    const uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
-    const uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
-    if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
+    // Validate requested target against DPM ceiling (not un-clamped live DFS quantization).
+    if (audit->maxDispClkKhz > 0u && dispClkKhz > audit->maxDispClkKhz) {
         return false;
     }
-    if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
+    if (audit->maxDppClkKhz > 0u && dppClkKhz > audit->maxDppClkKhz) {
         return false;
+    }
+
+    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor, clamping
+    // DFS divider overshoot above nominal DPM MHz to the DPM ceiling.
+    uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
+    uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+    if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
+        reqDisp = audit->maxDispClkKhz;
+    }
+    if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
+        reqDpp = audit->maxDppClkKhz;
     }
     const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
         *dev, otgIdx, dispClkKhz, dppClkKhz, audit->maxDispClkKhz, audit->maxDppClkKhz);
@@ -656,6 +665,39 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
     }
     return rdna4hdmi::plan_hdmi_mode(
         target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
+}
+
+bool preflightHdmiSwitchClocks(GarnetDriver *drv,
+                               uint32_t otg,
+                               const rdna4hdmi::HdmiModePlan &plan,
+                               const rdna4hdmi::HdmiPriorLink &prior,
+                               bool coldStart) {
+    if (!drv || plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
+        return false;
+    }
+    if (bind(drv) != 0u) {
+        return false;
+    }
+    uint32_t maxDispKhz = 0u;
+    uint32_t maxDppKhz = 0u;
+    rdna4dal::ClockSnapshot clkSnap {};
+    bool haveSnap = dcn_dal_clock_snapshot(&clkSnap);
+    if (!haveSnap) {
+        haveSnap = dcn_dal_refresh_clock_snapshot(drv, &clkSnap);
+    }
+    if (haveSnap) {
+        if (clkSnap.dispclk.count > 0u && clkSnap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDispKhz = clkSnap.dispclk.kHz[clkSnap.dispclk.count - 1u];
+        }
+        if (clkSnap.dppclk.count > 0u && clkSnap.dppclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDppKhz = clkSnap.dppclk.kHz[clkSnap.dppclk.count - 1u];
+        }
+    }
+    uint32_t needDispKhz = 0u;
+    uint32_t needDppKhz = 0u;
+    rdna4hdmi::hdmi_switch_clock_floors_khz(plan, prior, coldStart, &needDispKhz, &needDppKhz);
+    HdmiAuditTag audit { "hdmi-preflight", drv, nullptr, maxDispKhz, maxDppKhz, otg };
+    return hdmi_raise_clocks(&audit, needDispKhz, needDppKhz);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,

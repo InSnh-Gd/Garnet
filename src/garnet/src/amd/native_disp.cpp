@@ -47,7 +47,8 @@ volatile UInt32 gVramFlipLatch = rdna4disp::kLatchUnset;
 struct PendingFlipRestore {
     uint32_t dispIdx         { 0u };
     uint32_t otg             { 0u };
-    uint32_t hubp            { 0u };
+    uint32_t hubps[rdna4disp::kMaxSlotHubps] { 0u, 0u };
+    uint32_t nHubps          { 0u };
     uint64_t fallbackMc      { 0ull };
     uint32_t fallbackPitchPx { 0u };
     uint32_t fallbackFmt     { 0u };
@@ -88,8 +89,8 @@ struct State {
     rdna4disp::MdCache       mdc;
     IOLock                  *flipLock;
     volatile uint32_t        flipWaiters;
-    volatile uint32_t        vblSeq;
-    uint32_t                 flipWakeToken;
+    volatile uint32_t        vblSeq[DCN41_NUM_PIPES];
+    uint32_t                 flipWakeToken[DCN41_NUM_PIPES];
     rdna4disp::PipeFlipTable flips;
     rdna4disp::ReleaseItem   deferredRel[kMaxDeferredFlipRel];
     uint32_t                 deferredRelCount;
@@ -119,10 +120,11 @@ IOLock *ensure_flip_lock() {
     return __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
 }
 
-bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg,
+                              const uint32_t *hubps, uint32_t nHubps,
                               uint64_t fallbackMc, uint32_t fallbackPitchPx,
                               uint32_t fallbackFmt) {
-    if (fallbackMc == 0ull) return false;
+    if (fallbackMc == 0ull || !hubps || nHubps == 0u) return false;
     rdna4dcn::DispPipeHwInfo hw {};
     if (rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) {
         const uint64_t mc = hw.fallbackMc ? hw.fallbackMc : fallbackMc;
@@ -134,16 +136,16 @@ bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
                                              fmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
         }
     }
-    return rdna4dcn::dispProgramFlip(dispIdx, otg, &hubp, 1u,
+    return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps,
                                      fallbackMc, dispIdx == 0u, fallbackPitchPx, /*isRestore=*/true,
                                      fallbackFmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
 }
 
-bool wait_fallback_latched_hw(uint32_t hubp, uint64_t fallbackMc) {
-    if (fallbackMc == 0ull) return false;
+bool wait_fallback_latched_hw(const uint32_t *hubps, uint32_t nHubps, uint64_t fallbackMc) {
+    if (fallbackMc == 0ull || !hubps || nHubps == 0u) return false;
     for (uint32_t i = 0u; i < 50u; ++i) {
         bool latched = false;
-        if (rdna4dcn::dispPollFlipStatus(hubp, fallbackMc, &latched, nullptr) && latched) {
+        if (rdna4dcn::dispPollFlipStatusMulti(hubps, nHubps, fallbackMc, &latched, nullptr) && latched) {
             return true;
         }
         IODelay(1000u);
@@ -182,10 +184,13 @@ void flush_deferred_flips() {
 
         bool anyRestoreUnconfirmed = false;
         for (uint32_t i = 0u; i < nRest; ++i) {
+            const uint32_t nh = (rests[i].nHubps >= 1u && rests[i].nHubps <= rdna4disp::kMaxSlotHubps)
+                                    ? rests[i].nHubps
+                                    : 1u;
             const bool progOk = restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
-                                                         rests[i].hubp, rests[i].fallbackMc,
+                                                         rests[i].hubps, nh, rests[i].fallbackMc,
                                                          rests[i].fallbackPitchPx, rests[i].fallbackFmt);
-            if (!progOk || !wait_fallback_latched_hw(rests[i].hubp, rests[i].fallbackMc)) {
+            if (!progOk || !wait_fallback_latched_hw(rests[i].hubps, nh, rests[i].fallbackMc)) {
                 anyRestoreUnconfirmed = true;
             }
         }
@@ -697,9 +702,11 @@ struct KernelEnv {
                                          targetSwizzle, targetDcc, targetVmid);
     }
 
-    bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
-                          bool *outLatched, uint64_t *outEarliestMc) {
-        return rdna4dcn::dispPollFlipStatus(hubp, expectedMc, outLatched, outEarliestMc);
+    bool poll_flip_status_multi(const uint32_t *hubps, uint32_t nHubps, uint64_t expectedMc,
+                                bool *outLatched, uint64_t *outEarliestMc,
+                                uint64_t *outEarliestMcs = nullptr, uint32_t *outEarliestCount = nullptr) {
+        return rdna4dcn::dispPollFlipStatusMulti(hubps, nHubps, expectedMc, outLatched,
+                                                 outEarliestMc, outEarliestMcs, outEarliestCount);
     }
 
     bool sample_otg_frame_count(uint32_t otg, uint32_t *outFrameCount) {
@@ -707,41 +714,45 @@ struct KernelEnv {
     }
 
     void notify_flip_waiters() {
-        rdna4disp_notify_vbl(0u);
+        rdna4disp_notify_vbl(0xFFFFFFFFu);
     }
 
     void set_disp_flip_owned(bool owned) {
         rdna4dcn::dispSetVramFlipOwned(owned);
     }
 
-    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg,
+                               const uint32_t *hubps, uint32_t nHubps,
                                uint64_t fallbackMc, uint32_t fallbackPitchPx,
                                uint32_t fallbackFmt) {
-        return restore_pipe_fallback_hw(dispIdx, otg, hubp, fallbackMc, fallbackPitchPx,
+        return restore_pipe_fallback_hw(dispIdx, otg, hubps, nHubps, fallbackMc, fallbackPitchPx,
                                         fallbackFmt);
     }
 
-    bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
-        return wait_fallback_latched_hw(hubp, fallbackMc);
+    bool wait_fallback_latched(const uint32_t *hubps, uint32_t nHubps, uint64_t fallbackMc) {
+        return wait_fallback_latched_hw(hubps, nHubps, fallbackMc);
     }
 
-    bool wait_pending_flip_latched(uint64_t pipe, uint32_t hubp, uint32_t otg,
-                                   uint64_t expectedMc) {
-        (void)otg;
-        if (expectedMc == 0ull || hubp >= DCN41_NUM_PIPES ||
+    bool wait_pending_flip_latched(uint64_t pipe, const uint32_t *hubps, uint32_t nHubps,
+                                   uint32_t otg, uint64_t expectedMc) {
+        if (expectedMc == 0ull || !hubps || nHubps == 0u || nHubps > rdna4disp::kMaxSlotHubps ||
             __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
             __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
             hung() || transition_busy(pipe)) {
             return false;
         }
+        for (uint32_t i = 0u; i < nHubps; ++i) {
+            if (hubps[i] >= DCN41_NUM_PIPES) return false;
+        }
         IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
         if (!lk) return false;
 
+        const uint32_t otgSlot = (otg < DCN41_NUM_PIPES) ? otg : 0u;
         const uint64_t startNs = disp_now_ns();
         for (;;) {
-            const uint32_t seqBefore = __atomic_load_n(&gD.vblSeq, __ATOMIC_ACQUIRE);
+            const uint32_t seqBefore = __atomic_load_n(&gD.vblSeq[otgSlot], __ATOMIC_ACQUIRE);
             bool latched = false;
-            if (!rdna4dcn::dispPollFlipStatus(hubp, expectedMc, &latched, nullptr)) {
+            if (!rdna4dcn::dispPollFlipStatusMulti(hubps, nHubps, expectedMc, &latched, nullptr)) {
                 return false;
             }
             if (latched) return true;
@@ -771,22 +782,31 @@ struct KernelEnv {
                 return false;
             }
             __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&gD.vblSeq, __ATOMIC_SEQ_CST) == seqBefore) {
-                (void)IOLockSleepDeadline(lk, &gD.flipWakeToken, deadline, THREAD_ABORTSAFE);
+            if (__atomic_load_n(&gD.vblSeq[otgSlot], __ATOMIC_SEQ_CST) == seqBefore) {
+                (void)IOLockSleepDeadline(lk, &gD.flipWakeToken[otgSlot], deadline, THREAD_ABORTSAFE);
             }
             __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
             IOLockUnlock(lk);
         }
     }
 
-    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg,
+                                const uint32_t *hubps, uint32_t nHubps,
                                 uint64_t fallbackMc, uint32_t fallbackPitchPx,
                                 uint32_t fallbackFmt) {
-        if (fallbackMc == 0ull) return;
+        if (fallbackMc == 0ull || !hubps || nHubps == 0u) return;
+        const uint32_t nh = (nHubps > rdna4disp::kMaxSlotHubps) ? rdna4disp::kMaxSlotHubps : nHubps;
+        PendingFlipRestore r {};
+        r.dispIdx         = dispIdx;
+        r.otg             = otg;
+        r.nHubps          = nh;
+        for (uint32_t i = 0u; i < nh; ++i) r.hubps[i] = hubps[i];
+        r.fallbackMc      = fallbackMc;
+        r.fallbackPitchPx = fallbackPitchPx;
+        r.fallbackFmt     = fallbackFmt;
         flip_lock();
         if (gD.deferredRestoreCount < rdna4disp::kMaxPipes) {
-            gD.deferredRestore[gD.deferredRestoreCount++] =
-                PendingFlipRestore{ dispIdx, otg, hubp, fallbackMc, fallbackPitchPx, fallbackFmt };
+            gD.deferredRestore[gD.deferredRestoreCount++] = r;
         }
         flip_unlock();
         schedule_auto_fallback(kFbMaskReleaseDispFlip, false);
@@ -1352,7 +1372,7 @@ void rdna4disp_on_unlink(void) {
 
 void rdna4disp_shutdown(void) {
     __atomic_store_n(&gD.autoFallbackStopping, 1u, __ATOMIC_SEQ_CST);
-    rdna4disp_notify_vbl(0u);
+    rdna4disp_notify_vbl(0xFFFFFFFFu);
     rdna4disp_on_unlink();
     if (thread_call_t call = __atomic_exchange_n(&gD.autoFallbackCall, static_cast<thread_call_t>(nullptr),
                                                  __ATOMIC_ACQ_REL)) {
@@ -1366,9 +1386,9 @@ void rdna4disp_shutdown(void) {
     }
     flush_deferred_flips();
     amdgpu::display_vm_teardown(amdgpu::n1c_hung());
-    rdna4disp_notify_vbl(0u);
+    rdna4disp_notify_vbl(0xFFFFFFFFu);
     for (uint32_t i = 0u; i < 200u && __atomic_load_n(&gD.flipWaiters, __ATOMIC_ACQUIRE) != 0u; ++i) {
-        rdna4disp_notify_vbl(0u);
+        rdna4disp_notify_vbl(0xFFFFFFFFu);
         IOSleep(1);
     }
     if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_ACQUIRE) == 0u) {
@@ -1451,13 +1471,24 @@ bool rdna4disp_ws_rearm_pending(void) {
 }
 
 void rdna4disp_notify_vbl(uint32_t otg) {
-    (void)otg;
-    __atomic_fetch_add(&gD.vblSeq, 1u, __ATOMIC_SEQ_CST);
+    if (otg < DCN41_NUM_PIPES) {
+        __atomic_fetch_add(&gD.vblSeq[otg], 1u, __ATOMIC_SEQ_CST);
+    } else {
+        for (uint32_t p = 0u; p < DCN41_NUM_PIPES; ++p) {
+            __atomic_fetch_add(&gD.vblSeq[p], 1u, __ATOMIC_SEQ_CST);
+        }
+    }
     if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_SEQ_CST) == 0u) return;
     IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
     if (!lk) return;
     IOLockLock(lk);
-    IOLockWakeup(lk, &gD.flipWakeToken, /*oneThread=*/false);
+    if (otg < DCN41_NUM_PIPES) {
+        IOLockWakeup(lk, &gD.flipWakeToken[otg], /*oneThread=*/false);
+    } else {
+        for (uint32_t p = 0u; p < DCN41_NUM_PIPES; ++p) {
+            IOLockWakeup(lk, &gD.flipWakeToken[p], /*oneThread=*/false);
+        }
+    }
     IOLockUnlock(lk);
 }
 
@@ -1489,8 +1520,8 @@ bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
             const uint64_t hz = ++gD.flips.scanoutWriteHazard;
             IOLockUnlock(lk);
             if (hz <= 4ull || (hz & 0xffull) == 0ull) {
-                DLOG("scanout write hazard #%llu: disp=%u hubp=%u mc=%#llx still activeBo (no flip away)",
-                     (unsigned long long)hz, (unsigned)q.dispIdx, (unsigned)q.hubp,
+                DLOG("scanout write hazard #%llu: disp=%u hubp=%u n=%u mc=%#llx still activeBo (no flip away)",
+                     (unsigned long long)hz, (unsigned)q.dispIdx, (unsigned)q.hubp, (unsigned)q.nHubps,
                      (unsigned long long)q.boMc);
             }
             return false;
@@ -1501,12 +1532,18 @@ bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
         }
         IOLockUnlock(lk);
 
+        const uint32_t otgSlot = (q.otg < DCN41_NUM_PIPES) ? q.otg : 0u;
+        const uint32_t seqBefore = __atomic_load_n(&gD.vblSeq[otgSlot], __ATOMIC_ACQUIRE);
+        const uint32_t nHubps = (q.nHubps >= 1u && q.nHubps <= rdna4disp::kMaxSlotHubps) ? q.nHubps : 1u;
         bool hwLatched = false;
         uint64_t earliestMc = 0ull;
-        const bool pollOk = rdna4dcn::dispPollFlipStatus(q.hubp, q.expectedMc, &hwLatched, &earliestMc);
+        uint64_t earliestMcs[rdna4disp::kMaxSlotHubps] {};
+        uint32_t nEarliest = 0u;
+        const bool pollOk = rdna4dcn::dispPollFlipStatusMulti(
+            q.hubps, nHubps, q.expectedMc, &hwLatched, &earliestMc, earliestMcs, &nEarliest);
         const uint64_t nowNs = disp_now_ns();
 
-        if (rdna4disp::scanout_bo_hw_off_surface(pollOk, q.boMc, earliestMc)) {
+        if (rdna4disp::scanout_bo_hw_off_surface_multi(pollOk, q.boMc, earliestMcs, nEarliest)) {
             uint32_t curFrame = 0u;
             const bool hasCurFrame = rdna4dcn::dispSampleOtgFrameCount(q.otg, &curFrame);
             rdna4disp::ReleaseBatch rel {};
@@ -1517,7 +1554,7 @@ bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
                 rdna4disp::pipe_flip_poll_retire(gD.flips.s[q.slotIdx], pollOk, hwLatched,
                                                  earliestMc, nowNs, /*forceRelease=*/false,
                                                  /*leak=*/false, rel, &timedOut, &quarantined,
-                                                 hasCurFrame, curFrame);
+                                                 hasCurFrame, curFrame, earliestMcs, nEarliest);
                 if (timedOut) ++gD.flips.txnTimeouts;
                 gD.flips.boQuarantined += quarantined;
                 gD.flips.boRetired += rel.count;
@@ -1543,8 +1580,8 @@ bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
             const uint64_t to = ++gD.flips.scanoutWriteTimeouts;
             IOLockUnlock(lk);
             if (to <= 4ull || (to & 0xffull) == 0ull) {
-                DLOG("scanout retire wait timeout #%llu: disp=%u hubp=%u boMc=%#llx earliest=%#llx",
-                     (unsigned long long)to, (unsigned)q.dispIdx, (unsigned)q.hubp,
+                DLOG("scanout retire wait timeout #%llu: disp=%u hubp=%u n=%u boMc=%#llx earliest=%#llx",
+                     (unsigned long long)to, (unsigned)q.dispIdx, (unsigned)q.hubp, (unsigned)nHubps,
                      (unsigned long long)q.boMc, (unsigned long long)earliestMc);
             }
             return false;
@@ -1563,9 +1600,13 @@ bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
             IOLockUnlock(lk);
             return q2.state == rdna4disp::kScanoutBoIdle;
         }
-        __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
-        (void)IOLockSleepDeadline(lk, &gD.flipWakeToken, deadline, THREAD_ABORTSAFE);
-        __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+        if (q2.otg == q.otg) {
+            __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&gD.vblSeq[otgSlot], __ATOMIC_SEQ_CST) == seqBefore) {
+                (void)IOLockSleepDeadline(lk, &gD.flipWakeToken[otgSlot], deadline, THREAD_ABORTSAFE);
+            }
+            __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+        }
         IOLockUnlock(lk);
     }
 }
