@@ -587,6 +587,14 @@ constexpr uint32_t kFbGammaEntryCount  = 256u;
 constexpr uint32_t kFbGammaHeaderBytes = 0u;
 constexpr uint32_t kFbGammaScaleOneQ16 = 0x10000u;
 
+constexpr uint32_t kFbCursorMaxDim     = 128u;
+constexpr uint32_t kFbCursorSlotBytes  = 65536u;
+
+constexpr bool fb_cursor_image_valid(uint32_t width, uint32_t height) {
+    return width >= 1u && width <= kFbCursorMaxDim &&
+           height >= 1u && height <= kFbCursorMaxDim;
+}
+
 enum FbAttrAction : uint32_t {
     kFbAttrSuper       = 0u,
     kFbAttrHandled     = 1u,
@@ -637,13 +645,17 @@ inline FbAttrAction fb_connection_attr_state(int32_t connectIndex, uint32_t attr
     }
 }
 
-inline FbAttrAction fb_attr(uint32_t attr, uint64_t *value) {
+inline FbAttrAction fb_attr_with_cursor(uint32_t attr, bool hwCursorReady, uint64_t *value) {
     if (attr == kFbAttrHWCursor) {
         if (!value) return kFbAttrUnsupported;
-        *value = 0u;
+        *value = hwCursorReady ? 1u : 0u;
         return kFbAttrHandled;
     }
     return kFbAttrSuper;
+}
+
+inline FbAttrAction fb_attr(uint32_t attr, uint64_t *value) {
+    return fb_attr_with_cursor(attr, false, value);
 }
 
 inline bool fb_power_attr(uint32_t attr) {

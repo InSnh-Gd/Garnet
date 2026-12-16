@@ -213,9 +213,13 @@ bool GarnetFramebuffer::start(IOService *provider) {
     fIndex = pidx;
     fHasStateFn = hasStateFn;
     fHasModesFn = false;
+    fHasCursorFn = false;
     fAllow30Bit = false;
     fSyncedPropsGen = 0ull;
     fPmRegistered = false;
+    fCursorLock = nullptr;
+    fCursorStage = nullptr;
+    __atomic_store_n(&fCursorInFlight, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fStopping, 0u, __ATOMIC_RELEASE);
     fPowerState = 2u;
     fConnPower = 1u;
@@ -245,6 +249,26 @@ bool GarnetFramebuffer::start(IOService *provider) {
         }
     }
 
+    {
+        GarnetDispCursorReq curProbe {};
+        curProbe.abi = GARNET_DISP_CURSOR_ABI;
+        curProbe.op = GARNET_DISP_CURSOR_OP_QUERY;
+        if (provider->callPlatformFunction(
+                GARNET_DISP_FN_CURSOR, false, &curProbe, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            IOLock *clk = IOLockAlloc();
+            auto *stg = static_cast<uint32_t *>(IOMalloc(garnetaccel::kFbCursorSlotBytes));
+            if (clk && stg) {
+                bzero(stg, garnetaccel::kFbCursorSlotBytes);
+                fCursorLock = clk;
+                fCursorStage = stg;
+                fHasCursorFn = true;
+            } else {
+                if (stg) IOFree(stg, garnetaccel::kFbCursorSlotBytes);
+                if (clk) IOLockFree(clk);
+            }
+        }
+    }
+
     fb_copy_dependent_properties(this, provider);
     fb_publish_gamma_properties(this);
     if (fHasModesFn) {
@@ -263,13 +287,33 @@ bool GarnetFramebuffer::start(IOService *provider) {
         if (fOps && fOps->trace) {
             fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(this), fIndex);
         }
+    } else {
+        fHasCursorFn = false;
+        if (fCursorStage) {
+            IOFree(fCursorStage, garnetaccel::kFbCursorSlotBytes);
+            fCursorStage = nullptr;
+        }
+        if (fCursorLock) {
+            IOLockFree(fCursorLock);
+            fCursorLock = nullptr;
+        }
     }
     return started;
 }
 
 void GarnetFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0u; i < 500u; ++i) {
+        if (__atomic_load_n(&fCursorInFlight, __ATOMIC_ACQUIRE) == 0u) break;
+        IOSleep(1);
+    }
     if (fNub) {
+        if (fHasCursorFn) {
+            GarnetDispCursorReq curClr {};
+            curClr.abi = GARNET_DISP_CURSOR_ABI;
+            curClr.op = GARNET_DISP_CURSOR_OP_CLEAR;
+            (void)fNub->callPlatformFunction(GARNET_DISP_FN_CURSOR, false, &curClr, nullptr, nullptr, nullptr);
+        }
         GarnetDispDdcReq ddcReq {};
         ddcReq.abi = GARNET_DISP_DDC_ABI;
         ddcReq.op = GARNET_DISP_DDC_OP_DETACH_FB;
@@ -282,6 +326,15 @@ void GarnetFramebuffer::stop(IOService *provider) {
         fNub->removeProperty(GARNET_DISP_STARTED_KEY);
     }
     IOFramebuffer::stop(provider);
+    fHasCursorFn = false;
+    if (fCursorStage) {
+        IOFree(fCursorStage, garnetaccel::kFbCursorSlotBytes);
+        fCursorStage = nullptr;
+    }
+    if (fCursorLock) {
+        IOLockFree(fCursorLock);
+        fCursorLock = nullptr;
+    }
 }
 
 void GarnetFramebuffer::initForPM() {
@@ -621,6 +674,19 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     return IOFramebuffer::setAttribute(attribute, value);
 }
 
+bool GarnetFramebuffer::queryHardwareCursorReady() {
+    if (!fHasCursorFn || !fNub || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    GarnetDispCursorReq req {};
+    req.abi = GARNET_DISP_CURSOR_ABI;
+    req.op = GARNET_DISP_CURSOR_OP_QUERY;
+    if (fNub->callPlatformFunction(GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
+        return false;
+    }
+    return (req.flags & GARNET_DISP_CURSOR_CAP_READY) != 0u;
+}
+
 IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
     if (const char *gammaKey = fb_gamma_scale_key(attribute)) {
         OSNumber *num = OSDynamicCast(OSNumber, getProperty(gammaKey));
@@ -629,7 +695,8 @@ IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
         return kIOReturnSuccess;
     }
     uint64_t out = 0u;
-    const garnetaccel::FbAttrAction act = garnetaccel::fb_attr(attribute, &out);
+    const bool hwCurReady = (attribute == garnetaccel::kFbAttrHWCursor) ? queryHardwareCursorReady() : false;
+    const garnetaccel::FbAttrAction act = garnetaccel::fb_attr_with_cursor(attribute, hwCurReady, &out);
     if (act == garnetaccel::kFbAttrHandled) {
         if (!value) return kIOReturnBadArgument;
         *value = static_cast<uintptr_t>(out);
@@ -819,6 +886,83 @@ IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSe
         }
     }
     return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
+}
+
+IOReturn GarnetFramebuffer::setCursorImage(void *cursorImage) {
+    __atomic_fetch_add(&fCursorInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (!fHasCursorFn || !fNub || !fCursorLock || !fCursorStage ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    IOLockLock(fCursorLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fCursorStage) {
+        IOLockUnlock(fCursorLock);
+        __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    bzero(fCursorStage, garnetaccel::kFbCursorSlotBytes);
+
+    IOHardwareCursorDescriptor desc {};
+    bzero(&desc, sizeof(desc));
+    desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+    desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    desc.height       = garnetaccel::kFbCursorMaxDim;
+    desc.width        = garnetaccel::kFbCursorMaxDim;
+    desc.bitDepth     = kIO32ARGBPixelFormat;
+
+    IOHardwareCursorInfo info {};
+    bzero(&info, sizeof(info));
+    info.majorVersion       = kHardwareCursorInfoMajorVersion;
+    info.minorVersion       = kHardwareCursorInfoMinorVersion;
+    info.hardwareCursorData = reinterpret_cast<UInt8 *>(fCursorStage);
+
+    const bool conv = IOFramebuffer::convertCursorImage(cursorImage, &desc, &info);
+    if (!conv || !garnetaccel::fb_cursor_image_valid(info.cursorWidth, info.cursorHeight)) {
+        GarnetDispCursorReq clrReq {};
+        clrReq.abi = GARNET_DISP_CURSOR_ABI;
+        clrReq.op = GARNET_DISP_CURSOR_OP_CLEAR;
+        (void)fNub->callPlatformFunction(GARNET_DISP_FN_CURSOR, false, &clrReq, nullptr, nullptr, nullptr);
+        IOLockUnlock(fCursorLock);
+        __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    GarnetDispCursorReq req {};
+    req.abi       = GARNET_DISP_CURSOR_ABI;
+    req.op        = GARNET_DISP_CURSOR_OP_IMAGE;
+    req.width     = info.cursorWidth;
+    req.height    = info.cursorHeight;
+    req.hotX      = info.cursorHotSpotX;
+    req.hotY      = info.cursorHotSpotY;
+    req.data      = fCursorStage;
+    req.dataBytes = static_cast<uint64_t>(info.cursorWidth) *
+                    static_cast<uint64_t>(info.cursorHeight) * 4ull;
+    const IOReturn rc = fNub->callPlatformFunction(
+        GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr);
+    IOLockUnlock(fCursorLock);
+    __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+    return rc;
+}
+
+IOReturn GarnetFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {
+    __atomic_fetch_add(&fCursorInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (!fHasCursorFn || !fNub || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+    GarnetDispCursorReq req {};
+    req.abi     = GARNET_DISP_CURSOR_ABI;
+    req.op      = GARNET_DISP_CURSOR_OP_STATE;
+    req.x       = x;
+    req.y       = y;
+    req.visible = visible ? 1u : 0u;
+    const IOReturn rc = fNub->callPlatformFunction(
+        GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr);
+    __atomic_fetch_sub(&fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+    return rc;
 }
 
 bool GarnetFramebuffer::hasDDCConnect(IOIndex connectIndex) {

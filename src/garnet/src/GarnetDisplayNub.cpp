@@ -15,6 +15,7 @@
 #include "dcn/GarnetAudioRate.h"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_gamma_hw.hpp"
 #include "dcn/dcn41_hdmi_auto.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
@@ -434,6 +435,7 @@ IOReturn GarnetDisplayNub::setPowerState(unsigned long, IOService *) {
 
 void GarnetDisplayNub::systemWillShutdown(IOOptionBits specifier) {
 	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&fCursorOnline, 0u, __ATOMIC_RELEASE);
 	OSObject *dropTarget = nullptr;
 	uint32_t slotIndex = 0u;
 	bool wasDdc = false;
@@ -1333,6 +1335,8 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 
 	fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
 	fCurrentDepth = 0;
+	__atomic_store_n(&fCursorTransform, fTransform, __ATOMIC_RELEASE);
+	publishCursorModeDimsLocked();
 }
 
 __attribute__((noinline))
@@ -1502,6 +1506,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		bool wantHdr = false;
 		bool noOp = false;
 		uint32_t targetRot = 0u;
+		uint32_t prevRot = 0u;
 		bool targetVrr = false;
 		bool rotChanged = false;
 		bool vrrModeChanged = false;
@@ -1531,6 +1536,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			targetRot = fRotateAllowed ? targetInstalled.rotateFlags() : 0u;
 			targetVrr = targetInstalled.isVrr();
 		}
+		prevRot = fTransform;
 		wantHdr = fAllow30Bit &&
 		          rdna4fbprimary::hdr10_preconditions_met(
 		              fHdrAdvOn && fHdr10Gate, fCtaCaps, 10u, req->depth,
@@ -1541,6 +1547,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			vrrModeChanged = (targetVrr != fVrrModeEnabled);
 			if (rotChanged) {
 				fTransform = targetRot;
+				__atomic_store_n(&fCursorTransform, targetRot, __ATOMIC_RELEASE);
 				if (fFb) {
 					fbForProps = fFb;
 					fbForProps->retain();
@@ -1566,6 +1573,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOFree(edidCopy, kEdidBufBytes);
 			if (rotChanged) {
 				publishTransformProperties(fbForProps, targetRot);
+				if (targetRot != 0u) suspendCursorForRotation();
+				else if (prevRot != 0u) restoreCursorAfterRotation();
 			}
 			if (fbForProps) fbForProps->release();
 			if (vrrModeChanged) {
@@ -1578,6 +1587,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			return kIOReturnNotReady;
 		}
 
+		suspendCursorForModeset();
 		teardownSecondaryVrr("modeset", /*touchHw=*/true);
 		teardownSecondaryAudio("modeset", /*touchHw=*/true);
 		syncHardwareVbl(false);
@@ -1607,6 +1617,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			}
 			syncSecondaryAudio();
 			syncSecondaryVrr();
+			reprogramCursorAfterModeset();
 			return kIOReturnUnsupported;
 		}
 
@@ -1623,6 +1634,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			fLinkBpc = newLinkBpc;
 			fHdrActive = newHdrActive;
 			fTransform = targetRot;
+			__atomic_store_n(&fCursorTransform, targetRot, __ATOMIC_RELEASE);
 			fVrrModeEnabled = targetVrr;
 			if (fFb) {
 				fbForProps = fFb;
@@ -1655,6 +1667,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			fModes->consoleWidth = fSnap.w;
 			fModes->consoleHeight = fSnap.h;
 			fModes->consoleRowBytes = fSnap.pitchBytes;
+			publishCursorModeDimsLocked();
 			updatedOtg = fSnap.otg;
 			updatedPeriodUs = vbl_period_us_from_timing(fSnap.pixHz, fHTotal, fVTotal);
 			didUpdate = true;
@@ -1662,6 +1675,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		}
 		IOLockUnlock(gNubLock);
 		if (didUpdate) {
+			syncCursorTopologyFromSlot(dispIdx, true);
 			uint32_t rearmOtg = DCN41_NUM_PIPES;
 			uint32_t rearmPeriodUs = 16667u;
 			if (rdna4vbl::rearm_otg_after_modeset(
@@ -1679,6 +1693,13 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			publishTransformProperties(fbForProps, targetRot);
 			syncSecondaryAudio();
 			syncSecondaryVrr();
+			if (targetRot != 0u) {
+				suspendCursorForRotation();
+			} else if (prevRot != 0u) {
+				restoreCursorAfterRotation();
+			} else {
+				reprogramCursorAfterModeset();
+			}
 		}
 		if (fbForProps) fbForProps->release();
 		return kIOReturnSuccess;
@@ -1873,6 +1894,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		auto *array = static_cast<OSArray *>(req->buf);
 		req->outObj = nullptr;
 		if (!array) {
+			bool dimsChanged = false;
 			IOLockLock(gNubLock);
 			if (nub_owned_locked(this, nullptr) && fModes) {
 				rdna4fbprimary::clearInstalledModes(*fModes);
@@ -1880,8 +1902,14 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				if (!rdna4fbprimary::modeForId(*fModes, fCurrentMode, &tmp)) {
 					fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
 				}
+				const uint64_t prevDims = __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE);
+				publishCursorModeDimsLocked();
+				dimsChanged = (__atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE) != prevDims);
 			}
 			IOLockUnlock(gNubLock);
+			if (dimsChanged) {
+				reprogramCursorAfterModeset();
+			}
 			return kIOReturnSuccess;
 		}
 		struct InstallScratch {
@@ -1963,7 +1991,14 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		if (!rdna4fbprimary::modeForId(*fModes, fCurrentMode, &curTmp)) {
 			fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
 		}
+		const uint64_t prevDims = __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE);
+		publishCursorModeDimsLocked();
+		const bool dimsChanged = (__atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE) != prevDims);
 		IOLockUnlock(gNubLock);
+
+		if (dimsChanged) {
+			reprogramCursorAfterModeset();
+		}
 
 		if (acceptedCount > 0u) {
 			if (OSArray *filtered = OSArray::withCapacity(static_cast<unsigned int>(acceptedCount))) {
@@ -2068,6 +2103,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 		if (req->attr == rdna4fbprimary::kFbAttrTransform) {
 			const uint32_t nextRot = static_cast<uint32_t>(req->value);
+			uint32_t prevRot = 0u;
 			IOService *fb = nullptr;
 			IOReturn rc = kIOReturnUnsupported;
 			IOLockLock(gNubLock);
@@ -2077,7 +2113,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				if (!rdna4fbprimary::rotate_flags_valid(nextRot)) {
 					rc = kIOReturnBadArgument;
 				} else {
+					prevRot = fTransform;
 					fTransform = nextRot;
+					__atomic_store_n(&fCursorTransform, nextRot, __ATOMIC_RELEASE);
 					if (fFb) {
 						fb = fFb;
 						fb->retain();
@@ -2088,6 +2126,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOLockUnlock(gNubLock);
 			if (rc == kIOReturnSuccess) {
 				publishTransformProperties(fb, nextRot);
+				if (nextRot != 0u) suspendCursorForRotation();
+				else if (prevRot != 0u) restoreCursorAfterRotation();
 			}
 			if (fb) fb->release();
 			return rc;
@@ -2261,6 +2301,703 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		}
 		IOLockUnlock(gNubLock);
 		return kIOReturnSuccess;
+	}
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
+void GarnetDisplayNub::publishCursorModeDimsLocked() {
+	uint32_t timingW = fSnap.w;
+	uint32_t timingH = fSnap.h;
+	uint32_t scaledW = fSnap.w;
+	uint32_t scaledH = fSnap.h;
+	if (fModes) {
+		rdna4edidmodes::DetailedTiming t {};
+		if (rdna4fbprimary::modeForId(*fModes, fCurrentMode, &t) && t.width > 0u && t.height > 0u) {
+			timingW = t.width;
+			timingH = t.height;
+			scaledW = t.width;
+			scaledH = t.height;
+			rdna4fbprimary::InstalledMode im {};
+			if (rdna4fbprimary::installedModeForId(*fModes, fCurrentMode, &im)) {
+				scaledW = im.nominalWidth();
+				scaledH = im.nominalHeight();
+			}
+		}
+	}
+	const uint64_t packed = rdna4cursor::pack_cursor_mode_dims(timingW, timingH, scaledW, scaledH);
+	__atomic_store_n(&fCursorModeDims, packed, __ATOMIC_RELEASE);
+}
+
+void GarnetDisplayNub::syncCursorTopologyFromSlot(uint32_t dispIdx, bool online) {
+	if (!online || dispIdx < 1u || dispIdx > GARNET_DISP_INDEX_MAX) {
+		__atomic_store_n(&fCursorOnline, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	uint32_t otg = 0xFFFFFFFFu;
+	uint32_t hubp = 0xFFFFFFFFu;
+	uint32_t partnerHubp = UINT32_MAX;
+	uint32_t segW = 0u;
+	uint32_t pixClkKhz = 0u;
+
+	rdna4dcn::SecondaryPlaneInfo plane {};
+	if (rdna4dcn::querySecondaryPlane(dispIdx, &plane) && plane.active) {
+		otg = plane.otg;
+		hubp = plane.pipe;
+		pixClkKhz = static_cast<uint32_t>(plane.pixHz / 1000ull);
+		if (plane.partnerPipe < rdna4cursor::kCursorMaxPipes && plane.partnerPipe != plane.pipe &&
+		    plane.width >= 2u && (plane.width & 1u) == 0u) {
+			partnerHubp = plane.partnerPipe;
+			segW = plane.width / 2u;
+		}
+	}
+	if (otg >= rdna4cursor::kCursorMaxPipes && gNubLock) {
+		IOLockLock(gNubLock);
+		if (fSnapValid) {
+			otg = fSnap.otg;
+			hubp = fSnap.otg;
+			pixClkKhz = static_cast<uint32_t>(fSnap.pixHz / 1000ull);
+		}
+		IOLockUnlock(gNubLock);
+	}
+	rdna4dcn::SecondarySlotLinkInfo linkInfo {};
+	if (partnerHubp == UINT32_MAX &&
+	    rdna4dcn::querySecondarySlotLinkInfo(dispIdx, &linkInfo) &&
+	    linkInfo.odmCombined && linkInfo.partnerPipe < rdna4cursor::kCursorMaxPipes &&
+	    hubp < rdna4cursor::kCursorMaxPipes && linkInfo.partnerPipe != hubp) {
+		uint32_t tW = 0u, tH = 0u, sW = 0u, sH = 0u;
+		rdna4cursor::unpack_cursor_mode_dims(
+		    __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE), &tW, &tH, &sW, &sH);
+		if (tW >= 2u && (tW & 1u) == 0u) {
+			partnerHubp = linkInfo.partnerPipe;
+			segW = tW / 2u;
+		}
+	}
+
+	__atomic_store_n(&fCursorOtg, otg, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCursorHubp, hubp, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCursorPartnerHubp, partnerHubp, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCursorSegW, segW, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCursorPixClkKhz, pixClkKhz, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCursorOnline,
+	                 (otg < rdna4cursor::kCursorMaxPipes && hubp < rdna4cursor::kCursorMaxPipes) ? 1u : 0u,
+	                 __ATOMIC_RELEASE);
+}
+
+bool GarnetDisplayNub::initCursorSlot() {
+	if (!fCursorLock || !fOwner || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return false;
+
+	uint32_t hwCursorArg = 1u;
+	if (PE_parse_boot_argn("garnet-hwcursor", &hwCursorArg, sizeof(hwCursorArg)) && hwCursorArg == 0u) {
+		return false;
+	}
+
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+		return true;
+	}
+
+	GarnetDriver *drv = fOwner;
+	drv->retain();
+	auto *bc = drv->bringupContext();
+	auto *dev = drv->deviceContext();
+	if (!bc || !dev || !dev->rmmio) {
+		drv->release();
+		return false;
+	}
+
+	amdgpu::VRAMAllocation vramAlloc {};
+	uint32_t allocBytes = rdna4cursor::kCursorTotalBytes;
+	bool allocated = amdgpu::n1c_vram_alloc_excl(*bc, allocBytes, rdna4cursor::kCursorSlotAlign, &vramAlloc);
+	if (!allocated) {
+		allocBytes = rdna4cursor::kCursorSlotBytes;
+		allocated = amdgpu::n1c_vram_alloc_excl(*bc, allocBytes, rdna4cursor::kCursorSlotAlign, &vramAlloc);
+	}
+	if (!allocated || vramAlloc.gpu_va < bc->gmc.vram_start) {
+		if (allocated) amdgpu::n1c_vram_free_excl(*bc, vramAlloc);
+		drv->release();
+		return false;
+	}
+	const uint64_t barOff = vramAlloc.gpu_va - bc->gmc.vram_start;
+	if (!amdgpu::bar0_range_ok(*dev, barOff, allocBytes)) {
+		amdgpu::n1c_vram_free_excl(*bc, vramAlloc);
+		drv->release();
+		return false;
+	}
+
+	uint32_t *stage = static_cast<uint32_t *>(IOMalloc(rdna4cursor::kCursorSlotBytes));
+	uint32_t *packed = static_cast<uint32_t *>(IOMalloc(rdna4cursor::kCursorSlotBytes));
+	if (!stage || !packed) {
+		if (stage) IOFree(stage, rdna4cursor::kCursorSlotBytes);
+		if (packed) IOFree(packed, rdna4cursor::kCursorSlotBytes);
+		amdgpu::n1c_vram_free_excl(*bc, vramAlloc);
+		drv->release();
+		return false;
+	}
+	bzero(stage, rdna4cursor::kCursorSlotBytes);
+	bzero(packed, rdna4cursor::kCursorSlotBytes);
+
+	// Zero the VRAM cursor slot(s) before publishing.
+	for (uint32_t off = 0u; off < allocBytes; off += rdna4cursor::kCursorSlotBytes) {
+		amdgpu::bar0_memcpy_to_vram(*dev, barOff + off, packed, rdna4cursor::kCursorSlotBytes);
+	}
+	amdgpu::storeFence();
+	(void)amdgpu::gmc_hdp_flush(*dev);
+
+	bool published = false;
+	IOLockLock(fCursorLock);
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		fCursorVram           = vramAlloc;
+		fCursorMcAddr         = vramAlloc.gpu_va;
+		fCursorSlotTotalBytes = allocBytes;
+		fCursorActiveSlot     = 0u;
+		fCursorProgrammedSlot = 0u;
+		fCursorStage          = stage;
+		fCursorPacked         = packed;
+		__atomic_store_n(&fCursorReady, 1u, __ATOMIC_RELEASE);
+		published = true;
+	}
+	IOLockUnlock(fCursorLock);
+
+	if (!published) {
+		IOFree(stage, rdna4cursor::kCursorSlotBytes);
+		IOFree(packed, rdna4cursor::kCursorSlotBytes);
+		amdgpu::n1c_vram_free_excl(*bc, vramAlloc);
+		drv->release();
+		return __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u;
+	}
+
+	NUBLOG("hwcursor slot index=%u mc=%#llx size=%u",
+	       fSlotIndex, static_cast<unsigned long long>(vramAlloc.gpu_va), allocBytes);
+	drv->release();
+	return true;
+}
+
+void GarnetDisplayNub::teardownCursorSlot() {
+	amdgpu::VRAMAllocation a {};
+	uint32_t *stage = nullptr;
+	uint32_t *packed = nullptr;
+	if (fCursorLock) {
+		IOLockLock(fCursorLock);
+		fCursorVisible = false;
+		fCursorDpmsSavedVisible = false;
+		__atomic_store_n(&fCursorReady, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&fCursorOnline, 0u, __ATOMIC_RELEASE);
+		a = fCursorVram;
+		fCursorVram = amdgpu::VRAMAllocation {};
+		fCursorMcAddr = 0ull;
+		fCursorSlotTotalBytes = 0u;
+		fCursorActiveSlot = 0u;
+		fCursorProgrammedSlot = 0u;
+		stage = fCursorStage;
+		fCursorStage = nullptr;
+		packed = fCursorPacked;
+		fCursorPacked = nullptr;
+		fCursorRawW = 0u;
+		fCursorRawH = 0u;
+		fCursorRawHotX = 0u;
+		fCursorRawHotY = 0u;
+		fCursorW = 0u;
+		fCursorH = 0u;
+		fCursorHotX = 0u;
+		fCursorHotY = 0u;
+		fCursorPackedTimingW = 0u;
+		fCursorPackedTimingH = 0u;
+		fCursorPackedScaledW = 0u;
+		fCursorPackedScaledH = 0u;
+		IOLockUnlock(fCursorLock);
+	}
+	if (stage) IOFree(stage, rdna4cursor::kCursorSlotBytes);
+	if (packed) IOFree(packed, rdna4cursor::kCursorSlotBytes);
+	if (a.size != 0ull && fOwner && fOwner->bringupContext()) {
+		amdgpu::n1c_vram_free_excl(*fOwner->bringupContext(), a);
+	}
+}
+
+void GarnetDisplayNub::disableCursorHwLocked(GarnetDriver *driver, uint32_t otg,
+                                             uint32_t hubp, uint32_t partnerHubp) {
+	if (!driver || otg >= rdna4cursor::kCursorMaxPipes || hubp >= rdna4cursor::kCursorMaxPipes ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return;
+	}
+	auto *dev = driver->deviceContext();
+	if (!dev || !dev->rmmio) return;
+	const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+	                             : rdna4aux::kDefaultDmuSeg2Base;
+	rdna4_display_fast_txn txn(false, getRegistryEntryID());
+	if (!txn.ok) return;
+	struct CursorMmioCtx {
+		GarnetDriver *drv;
+		uint32_t      seg2;
+	} mmioCtx { driver, dmuSeg2 };
+	rdna4cursor::CursorHw hw {};
+	hw.cookie = &mmioCtx;
+	hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
+		const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+		return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg2 + seg2Off) : 0xFFFFFFFFu;
+	};
+	hw.wrSeg2 = [](void *c, uint32_t seg2Off, uint32_t val) -> bool {
+		const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+		if (!ctx || !ctx->drv) return false;
+		ctx->drv->mmioWrite32(ctx->seg2 + seg2Off, val);
+		return true;
+	};
+	hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+	(void)rdna4cursor::disable_cursor_plane_pipes(hw, otg, hubp, partnerHubp);
+}
+
+bool GarnetDisplayNub::packAndUploadCursorLocked(GarnetDriver *driver,
+                                                 uint32_t timingW, uint32_t timingH,
+                                                 uint32_t scaledW, uint32_t scaledH) {
+	if (!driver || !fCursorStage || !fCursorPacked || fCursorRawW == 0u || fCursorRawH == 0u) {
+		return false;
+	}
+	uint32_t outW = fCursorRawW;
+	uint32_t outH = fCursorRawH;
+	uint32_t outHotX = fCursorRawHotX;
+	uint32_t outHotY = fCursorRawHotY;
+	rdna4cursor::scale_cursor_dims(
+	    fCursorRawW, fCursorRawH, fCursorRawHotX, fCursorRawHotY,
+	    scaledW, scaledH, timingW, timingH,
+	    &outW, &outH, &outHotX, &outHotY);
+
+	rdna4cursor::scale_and_pack_cursor_surface(
+	    fCursorStage, fCursorRawW, fCursorRawH, outW, outH, fCursorPacked);
+
+	const uint8_t nextSlot = rdna4cursor::cursor_next_slot(fCursorProgrammedSlot, fCursorSlotTotalBytes);
+	const uint64_t slotOff = rdna4cursor::cursor_slot_byte_offset(nextSlot);
+	bool uploaded = false;
+	auto *dev = driver->deviceContext();
+	auto *bc  = driver->bringupContext();
+	if (dev && bc && fCursorVram.gpu_va >= bc->gmc.vram_start &&
+	    fCursorVram.size >= slotOff + rdna4cursor::kCursorSlotBytes) {
+		const uint64_t off = (fCursorVram.gpu_va - bc->gmc.vram_start) + slotOff;
+		if (amdgpu::bar0_range_ok(*dev, off, rdna4cursor::kCursorSlotBytes)) {
+			amdgpu::bar0_memcpy_to_vram(*dev, off, fCursorPacked, rdna4cursor::kCursorSlotBytes);
+			amdgpu::storeFence();
+			(void)amdgpu::gmc_hdp_flush(*dev);
+			uploaded = true;
+		}
+	}
+	if (!uploaded) {
+		fCursorNeedsProgram = true;
+		return false;
+	}
+
+	fCursorActiveSlot    = nextSlot;
+	fCursorW             = outW;
+	fCursorH             = outH;
+	fCursorHotX          = outHotX;
+	fCursorHotY          = outHotY;
+	fCursorPackedTimingW = timingW;
+	fCursorPackedTimingH = timingH;
+	fCursorPackedScaledW = scaledW;
+	fCursorPackedScaledH = scaledH;
+	fCursorNeedsProgram  = true;
+	return true;
+}
+
+bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilityChanged) {
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u || fCursorMcAddr == 0ull) {
+		return false;
+	}
+	if ((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) {
+		return true;
+	}
+	if (__atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) == 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		fCursorNeedsProgram = true;
+		return true;
+	}
+
+	GarnetDriver *drv = fOwner;
+	if (!drv) return false;
+	drv->retain();
+	auto *dev = drv->deviceContext();
+	if (!dev || !dev->rmmio) {
+		drv->release();
+		return false;
+	}
+
+	uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
+	rdna4cursor::unpack_cursor_mode_dims(
+	    __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE),
+	    &timingW, &timingH, &scaledW, &scaledH);
+	if (fCursorRawW > 0u && fCursorRawH > 0u && fCursorStage && fCursorPacked &&
+	    (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
+	     scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
+		if (!packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH)) {
+			drv->release();
+			return false;
+		}
+		moveOnly = false;
+	}
+	if (fCursorW == 0u || fCursorH == 0u) {
+		drv->release();
+		return true;
+	}
+
+	const uint32_t otg = __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE);
+	const uint32_t hubp = __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE);
+	const uint32_t partnerHubp = __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE);
+	const uint32_t segW = __atomic_load_n(&fCursorSegW, __ATOMIC_ACQUIRE);
+	if (otg >= rdna4cursor::kCursorMaxPipes || hubp >= rdna4cursor::kCursorMaxPipes) {
+		fCursorNeedsProgram = true;
+		drv->release();
+		return true;
+	}
+
+	const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+	                             : rdna4aux::kDefaultDmuSeg2Base;
+
+	bool ok = false;
+	rdna4_display_fast_txn txn(false, getRegistryEntryID());
+	if (txn.ok) {
+		struct CursorMmioCtx {
+			GarnetDriver *drv;
+			uint32_t      seg2;
+		} mmioCtx { drv, dmuSeg2 };
+		rdna4cursor::CursorHw hw {};
+		hw.cookie = &mmioCtx;
+		hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
+			const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+			return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg2 + seg2Off) : 0xFFFFFFFFu;
+		};
+		hw.wrSeg2 = [](void *c, uint32_t seg2Off, uint32_t val) -> bool {
+			const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+			if (!ctx || !ctx->drv) return false;
+			ctx->drv->mmioWrite32(ctx->seg2 + seg2Off, val);
+			return true;
+		};
+		hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+
+		int32_t physX = fCursorX;
+		int32_t physY = fCursorY;
+		rdna4cursor::scale_cursor_position(
+		    fCursorX, fCursorY,
+		    fCursorRawHotX, fCursorRawHotY,
+		    fCursorHotX, fCursorHotY,
+		    scaledW, scaledH, timingW, timingH,
+		    &physX, &physY);
+
+		rdna4cursor::CursorPlaneConfig cfg {};
+		cfg.pipe         = otg;
+		cfg.hubp         = hubp;
+		cfg.partnerHubp  = partnerHubp;
+		cfg.segmentWidth = segW;
+		cfg.rasterHeight = timingH;
+		cfg.mcAddr       = rdna4cursor::cursor_slot_mc_addr(fCursorMcAddr, fCursorActiveSlot, fCursorSlotTotalBytes);
+		cfg.width        = fCursorW;
+		cfg.height       = fCursorH;
+		cfg.x            = physX;
+		cfg.y            = physY;
+		cfg.hotX         = 0u;
+		cfg.hotY         = 0u;
+		cfg.pixClkKhz    = __atomic_load_n(&fCursorPixClkKhz, __ATOMIC_ACQUIRE);
+		cfg.enabled      = fCursorVisible;
+
+		if (moveOnly && !fCursorNeedsProgram) {
+			ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
+		} else {
+			amdgpu::storeFence();
+			(void)amdgpu::gmc_hdp_flush(*dev);
+			ok = rdna4cursor::program_cursor_plane(hw, cfg);
+			if (ok) {
+				fCursorProgrammedSlot = fCursorActiveSlot;
+				fCursorNeedsProgram = false;
+			}
+		}
+	}
+	drv->release();
+	return ok;
+}
+
+void GarnetDisplayNub::suspendCursorForDpms() {
+	if (!fCursorLock) return;
+	GarnetDriver *drv = fOwner;
+	if (drv) drv->retain();
+	IOLockLock(fCursorLock);
+	if (!fCursorDpmsBlanked) {
+		fCursorDpmsSavedVisible = fCursorVisible || fCursorDpmsSavedVisible;
+	}
+	fCursorDpmsBlanked = true;
+	const bool wasVis = fCursorVisible;
+	fCursorVisible = false;
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+		if (wasVis && drv) {
+			disableCursorHwLocked(drv,
+			                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
+		}
+		fCursorNeedsProgram = true;
+	}
+	IOLockUnlock(fCursorLock);
+	if (drv) drv->release();
+}
+
+void GarnetDisplayNub::restoreCursorAfterDpms() {
+	if (!fCursorLock) return;
+	IOLockLock(fCursorLock);
+	fCursorDpmsBlanked = false;
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+		fCursorNeedsProgram = true;
+		if (fCursorDpmsSavedVisible && (fCursorW > 0u || fCursorRawW > 0u)) {
+			fCursorVisible = true;
+			(void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+		}
+	}
+	IOLockUnlock(fCursorLock);
+}
+
+void GarnetDisplayNub::suspendCursorForRotation() {
+	if (!fCursorLock) return;
+	GarnetDriver *drv = fOwner;
+	if (drv) drv->retain();
+	IOLockLock(fCursorLock);
+	if (fCursorVisible) {
+		fCursorDpmsSavedVisible = true;
+		fCursorVisible = false;
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u && drv) {
+			disableCursorHwLocked(drv,
+			                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
+		}
+	}
+	fCursorNeedsProgram = true;
+	IOLockUnlock(fCursorLock);
+	if (drv) drv->release();
+}
+
+void GarnetDisplayNub::restoreCursorAfterRotation() {
+	if (!fCursorLock) return;
+	IOLockLock(fCursorLock);
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
+	    !fCursorDpmsBlanked &&
+	    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+		fCursorNeedsProgram = true;
+		if (fCursorDpmsSavedVisible && (fCursorW > 0u || fCursorRawW > 0u)) {
+			fCursorVisible = true;
+			(void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+		}
+	}
+	IOLockUnlock(fCursorLock);
+}
+
+void GarnetDisplayNub::suspendCursorForModeset() {
+	if (!fCursorLock) return;
+	GarnetDriver *drv = fOwner;
+	if (drv) drv->retain();
+	IOLockLock(fCursorLock);
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+		if (fCursorVisible && drv) {
+			disableCursorHwLocked(drv,
+			                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
+		}
+		fCursorNeedsProgram = true;
+	}
+	IOLockUnlock(fCursorLock);
+	if (drv) drv->release();
+}
+
+void GarnetDisplayNub::suspendCursorForQuiesce(bool touchHw) {
+	__atomic_store_n(&fCursorOnline, 0u, __ATOMIC_RELEASE);
+	if (!fCursorLock) return;
+	GarnetDriver *drv = (touchHw && fOwner) ? fOwner : nullptr;
+	if (drv) drv->retain();
+	IOLockLock(fCursorLock);
+	if (fCursorVisible) {
+		fCursorDpmsSavedVisible = true;
+	}
+	if (touchHw && drv && __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u && fCursorVisible) {
+		disableCursorHwLocked(drv,
+		                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
+		                      __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE),
+		                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
+	}
+	fCursorNeedsProgram = true;
+	IOLockUnlock(fCursorLock);
+	if (drv) drv->release();
+}
+
+void GarnetDisplayNub::reprogramCursorAfterModeset() {
+	if (!fCursorLock) return;
+	IOLockLock(fCursorLock);
+	if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
+	    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
+	    !fCursorDpmsBlanked &&
+	    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+		fCursorNeedsProgram = true;
+		if ((fCursorVisible || fCursorDpmsSavedVisible) && (fCursorW > 0u || fCursorRawW > 0u)) {
+			fCursorVisible = true;
+			(void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+		}
+	}
+	IOLockUnlock(fCursorLock);
+}
+
+IOReturn GarnetDisplayNub::handleCursorRequest(GarnetDispCursorReq *req) {
+	if (!req || req->abi != GARNET_DISP_CURSOR_ABI || !fCursorLock) {
+		return kIOReturnBadArgument;
+	}
+
+	switch (req->op) {
+	case GARNET_DISP_CURSOR_OP_QUERY: {
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u &&
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+			(void)initCursorSlot();
+		}
+		const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) &&
+		                   (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+		                   (__atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u);
+		req->flags = ready ? GARNET_DISP_CURSOR_CAP_READY : 0u;
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_CURSOR_OP_CLEAR: {
+		GarnetDriver *drv = fOwner;
+		if (drv) drv->retain();
+		IOLockLock(fCursorLock);
+		const bool wasVis = fCursorVisible;
+		fCursorRawW = 0u;
+		fCursorRawH = 0u;
+		fCursorRawHotX = 0u;
+		fCursorRawHotY = 0u;
+		fCursorW = 0u;
+		fCursorH = 0u;
+		fCursorHotX = 0u;
+		fCursorHotY = 0u;
+		fCursorPackedTimingW = 0u;
+		fCursorPackedTimingH = 0u;
+		fCursorPackedScaledW = 0u;
+		fCursorPackedScaledH = 0u;
+		fCursorVisible = false;
+		fCursorDpmsSavedVisible = false;
+		if (wasVis && drv && __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
+		    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u) {
+			disableCursorHwLocked(drv,
+			                      __atomic_load_n(&fCursorOtg, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorHubp, __ATOMIC_ACQUIRE),
+			                      __atomic_load_n(&fCursorPartnerHubp, __ATOMIC_ACQUIRE));
+		}
+		IOLockUnlock(fCursorLock);
+		if (drv) drv->release();
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_CURSOR_OP_IMAGE: {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) != 0u) {
+			return kIOReturnUnsupported;
+		}
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u && !initCursorSlot()) {
+			return kIOReturnUnsupported;
+		}
+		if (!req->data || req->width == 0u || req->height == 0u ||
+		    req->width > rdna4cursor::kCursorMaxDim || req->height > rdna4cursor::kCursorMaxDim) {
+			return kIOReturnBadArgument;
+		}
+		const uint64_t needBytes = static_cast<uint64_t>(req->width) *
+		                           static_cast<uint64_t>(req->height) * 4ull;
+		if (req->dataBytes < needBytes || needBytes > rdna4cursor::kCursorSlotBytes) {
+			return kIOReturnBadArgument;
+		}
+		GarnetDriver *drv = fOwner;
+		if (!drv) return kIOReturnUnsupported;
+		drv->retain();
+
+		IOLockLock(fCursorLock);
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+		    !fCursorStage || !fCursorPacked) {
+			IOLockUnlock(fCursorLock);
+			drv->release();
+			return kIOReturnUnsupported;
+		}
+		bzero(fCursorStage, rdna4cursor::kCursorSlotBytes);
+		memcpy(fCursorStage, req->data, static_cast<size_t>(needBytes));
+		fCursorRawW    = req->width;
+		fCursorRawH    = req->height;
+		fCursorRawHotX = req->hotX;
+		fCursorRawHotY = req->hotY;
+
+		uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
+		rdna4cursor::unpack_cursor_mode_dims(
+		    __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE),
+		    &timingW, &timingH, &scaledW, &scaledH);
+		const bool uploaded = packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
+		if (!uploaded) {
+			fCursorPackedTimingW = 0u;
+			fCursorPackedTimingH = 0u;
+			fCursorPackedScaledW = 0u;
+			fCursorPackedScaledH = 0u;
+			IOLockUnlock(fCursorLock);
+			drv->release();
+			return kIOReturnError;
+		}
+
+		bool ok = true;
+		if (fCursorVisible && !fCursorDpmsBlanked &&
+		    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) != 0u &&
+		    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) == 0u) {
+			ok = programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/false);
+		}
+		IOLockUnlock(fCursorLock);
+		drv->release();
+		return ok ? kIOReturnSuccess : kIOReturnError;
+	}
+
+	case GARNET_DISP_CURSOR_OP_STATE: {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+		    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) != 0u) {
+			return kIOReturnUnsupported;
+		}
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u) {
+			return kIOReturnUnsupported;
+		}
+		IOLockLock(fCursorLock);
+		if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+			IOLockUnlock(fCursorLock);
+			return kIOReturnUnsupported;
+		}
+
+		const bool vis = (req->visible != 0u);
+		const bool visibilityChanged = (vis != fCursorVisible);
+		const bool posChanged = (req->x != fCursorX || req->y != fCursorY);
+		fCursorX = req->x;
+		fCursorY = req->y;
+
+		if (fCursorDpmsBlanked ||
+		    __atomic_load_n(&fCursorOnline, __ATOMIC_ACQUIRE) == 0u ||
+		    __atomic_load_n(&fCursorTransform, __ATOMIC_ACQUIRE) != 0u) {
+			fCursorDpmsSavedVisible = vis;
+			fCursorNeedsProgram = true;
+			IOLockUnlock(fCursorLock);
+			return kIOReturnSuccess;
+		}
+
+		fCursorVisible = vis;
+		fCursorDpmsSavedVisible = vis;
+		if (((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) ||
+		    (!visibilityChanged && !fCursorNeedsProgram && (!vis || !posChanged))) {
+			IOLockUnlock(fCursorLock);
+			return kIOReturnSuccess;
+		}
+
+		const bool ok = programCursorHardwareLocked(/*moveOnly=*/!fCursorNeedsProgram, visibilityChanged);
+		IOLockUnlock(fCursorLock);
+		return ok ? kIOReturnSuccess : kIOReturnError;
 	}
 
 	default:
@@ -2919,12 +3656,20 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
 		if (name && strcmp(name, GARNET_DISP_FN_DDC) == 0) {
 			return handleDdcRequest(static_cast<const GarnetDispDdcReq *>(param1));
 		}
+		if (name && strcmp(name, GARNET_DISP_FN_CURSOR) == 0) {
+			return handleCursorRequest(static_cast<GarnetDispCursorReq *>(param1));
+		}
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 void GarnetDisplayNub::free(void) {
 	teardownVbl(/*destroyWorkLoop=*/true);
+	teardownCursorSlot();
+	if (fCursorLock) {
+		IOLockFree(fCursorLock);
+		fCursorLock = nullptr;
+	}
 	if (fVblLock) {
 		IOLockFree(fVblLock);
 		fVblLock = nullptr;
@@ -3019,6 +3764,7 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 
 	const bool powerOn = (state >= 2u);
 	if (!powerOn) {
+		self->suspendCursorForDpms();
 		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, true);
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, true);
 		self->teardownSecondaryVrr("dpms-off", /*touchHw=*/true);
@@ -3030,6 +3776,7 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, false);
 		self->syncSecondaryAudio();
 		self->syncSecondaryVrr();
+		self->restoreCursorAfterDpms();
 	}
 	self->release();
 	owner->release();
@@ -3067,16 +3814,18 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 	nub->fVblLock = IOLockAlloc();
 	nub->fAudioLock = IOLockAlloc();
 	nub->fVrrLock = IOLockAlloc();
+	nub->fCursorLock = IOLockAlloc();
 	nub->fAudio.gateEnabled = audio_boot_arg_enabled();
 	nub->fVrrGateSnap = vrr_boot_arg_enabled();
 	nub->fVrrForceArmSnap = vrr_boot_arg_force_arm();
 	nub->fVrr.gateEnabled = nub->fVrrGateSnap;
 	nub->fVrr.forceArm = nub->fVrrForceArmSnap;
 	nub->fRotateAllowed = rotate_boot_arg_enabled();
-	if (!nub->fVblLock || !nub->fAudioLock || !nub->fVrrLock) {
+	if (!nub->fVblLock || !nub->fAudioLock || !nub->fVrrLock || !nub->fCursorLock) {
 		nub->release();
 		return false;
 	}
+	(void)nub->initCursorSlot();
 
 	// Allocate a tiny 64 KiB zeroed offline BAR0 backing so GarnetFramebuffer::getApertureRange()
 	// always returns a valid IODeviceMemory while the persistent connector slot is unplugged.
@@ -3217,11 +3966,14 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	NUBLOG("online index=%u otg=%u %ux%u pitch=%u %s gen=%llu",
 	       snap.index, snap.otg, snap.w, snap.h, snap.pitchBytes, isDp ? "DP" : "HDMI",
 	       static_cast<unsigned long long>(nub->fGeneration));
+	nub->syncCursorTopologyFromSlot(snap.index, true);
+	(void)nub->initCursorSlot();
 	nub->updateVblOnlineState(true, snap.otg, vbl_period_us_from_timing(snap.pixHz, hTotal, vTotal));
 	nub->syncDdcAfterOnline(nullptr, /*forceAttach=*/false);
 	nub->syncSecondaryAudio();
 	nub->syncSecondaryVrr();
 	nub->publishTransformProperties(nullptr, 0u);
+	nub->reprogramCursorAfterModeset();
 	nub->dispatchConnectChange();
 	nub->release();
 	return true;
@@ -3236,6 +3988,7 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	IOLockUnlock(gNubLock);
 	if (audioNub) {
 		const bool touch = !garnet_primary_fb_transitions_blocked();
+		audioNub->suspendCursorForQuiesce(touch);
 		audioNub->teardownSecondaryVrr(notifyOs ? "hpd-unplug" : "s3-sleep", /*touchHw=*/touch);
 		audioNub->teardownSecondaryAudio(notifyOs ? "hpd-unplug" : "s3-sleep", /*touchHw=*/touch);
 		audioNub->release();
@@ -3253,6 +4006,7 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		nub->fSnapValid = false;
 		nub->fFullEdidLen = 0u;
 		nub->fTransform = 0u;
+		__atomic_store_n(&nub->fCursorTransform, 0u, __ATOMIC_RELEASE);
 		nub->fVrrModeEnabled = false;
 		nub->fVrrActiveSnap = false;
 		nub->fHdrMetaValid = false;
@@ -3297,6 +4051,7 @@ void GarnetDisplayNub::quiesceAllForShutdown() {
 		GarnetDisplayNub *nub = gNubs[i];
 		if (!nub) continue;
 		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nub->fCursorOnline, 0u, __ATOMIC_RELEASE);
 		ddcQuiesce[i] = nub->fDdcAttached;
 		nub->fSnapValid = false;
 		nub->fIrqEnabled = false;
@@ -3336,6 +4091,7 @@ void GarnetDisplayNub::withdraw(uint32_t index) {
 	gNubs[index - 1u] = nullptr;
 	if (nub) {
 		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&nub->fCursorOnline, 0u, __ATOMIC_RELEASE);
 		wasDdc = nub->fDdcAttached;
 		nub->fDdcAttached = false;
 		nub->fDdcBusKey = {};

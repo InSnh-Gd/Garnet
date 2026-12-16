@@ -52,12 +52,16 @@ struct LateFbExtra {
     uint32_t             fConnPower;
     bool                 fHasStateFn;
     bool                 fHasModesFn;
+    bool                 fHasCursorFn;
     bool                 fAllow30Bit;
     bool                 fPmRegistered;
     uint64_t             fSyncedPropsGen;
     volatile uint32_t    fStopping;
     uint32_t             fConnectIrqToken;
     uint32_t             fVblIrqToken;
+    IOLock              *fCursorLock;
+    uint32_t            *fCursorStage;
+    volatile uint32_t    fCursorInFlight;
 };
 
 struct LateStatsExtra {

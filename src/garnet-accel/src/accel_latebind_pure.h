@@ -51,6 +51,12 @@ constexpr char kSymIOAccelTaskInit[] =
     "__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator";
 constexpr char kSymIOFramebufferHandleEvent[] =
     "__ZN13IOFramebuffer11handleEventEiPv";
+constexpr char kSymIOFramebufferConvertCursor[] =
+    "__ZN13IOFramebuffer18convertCursorImageEPvP26IOHardwareCursorDescriptorP20IOHardwareCursorInfo";
+constexpr char kSymIOFramebufferSetCursorImage[] =
+    "__ZN13IOFramebuffer14setCursorImageEPv";
+constexpr char kSymIOFramebufferSetCursorState[] =
+    "__ZN13IOFramebuffer14setCursorStateEiib";
 constexpr char kSymIOAccelStatsAddChannel[] =
     "__ZN18IOAccelStatistics210addChannelEPKcy";
 constexpr char kSymIOAccelStatsSetChannelValue[] =
@@ -632,6 +638,49 @@ inline bool resolve_vtable_slot_checked(const uint8_t *nlistBuf, uint32_t nsyms,
     }
     outSlot = static_cast<uint16_t>(verifiedFallbackSlot);
     return true;
+}
+
+struct FbCursorSlots {
+    bool     available      { false };
+    uint16_t convertCursor  { 0u };
+    uint16_t setCursorImage { 0u };
+    uint16_t setCursorState { 0u };
+};
+
+// Dynamically resolve IOFramebuffer cursor vtable slots strictly by LC_SYMTAB symbol
+// lookup (zero guessed slot indices). Fails closed (available=false) if any symbol is
+// missing, ambiguous, out of range, or collides with another resolved cursor slot.
+inline FbCursorSlots resolve_fb_cursor_slots(const uint8_t *gfxNl, uint32_t gfxNsyms,
+                                             const uint8_t *gfxStr, uint32_t gfxStrSize,
+                                             uint64_t slide,
+                                             const uintptr_t *liveFbVtWithHdr,
+                                             uint32_t fbNSlots) {
+    FbCursorSlots out {};
+    if (!gfxNl || !gfxStr || !liveFbVtWithHdr || fbNSlots == 0u || fbNSlots > kMaxClassSlots) {
+        return out;
+    }
+    uint16_t conv = 0u, setImg = 0u, setSt = 0u;
+    if (!resolve_vtable_slot_by_symbol(gfxNl, gfxNsyms, gfxStr, gfxStrSize, slide,
+                                       liveFbVtWithHdr, fbNSlots,
+                                       kSymIOFramebufferConvertCursor, conv) ||
+        !resolve_vtable_slot_by_symbol(gfxNl, gfxNsyms, gfxStr, gfxStrSize, slide,
+                                       liveFbVtWithHdr, fbNSlots,
+                                       kSymIOFramebufferSetCursorImage, setImg) ||
+        !resolve_vtable_slot_by_symbol(gfxNl, gfxNsyms, gfxStr, gfxStrSize, slide,
+                                       liveFbVtWithHdr, fbNSlots,
+                                       kSymIOFramebufferSetCursorState, setSt)) {
+        return out;
+    }
+    if (conv == 0u || setImg == 0u || setSt == 0u ||
+        conv == setImg || conv == setSt || setImg == setSt ||
+        conv >= fbNSlots || setImg >= fbNSlots || setSt >= fbNSlots) {
+        return out;
+    }
+    out.available      = true;
+    out.convertCursor  = conv;
+    out.setCursorImage = setImg;
+    out.setCursorState = setSt;
+    return out;
 }
 
 inline bool find_unique_pure_virtual_addr(const uintptr_t *liveVtWithHdr, uint32_t nslots,

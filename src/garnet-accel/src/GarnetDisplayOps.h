@@ -548,4 +548,36 @@ static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
 _Static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
 #endif
 
+/* ---- Optional secondary DCN hardware cursor platform function ---- */
+#define GARNET_DISP_FN_CURSOR          "garnet.disp.cursor-v1"
+#define GARNET_DISP_CURSOR_ABI         1u
+
+#define GARNET_DISP_CURSOR_OP_QUERY    1u /* out: flags bit0 = GARNET_DISP_CURSOR_CAP_READY */
+#define GARNET_DISP_CURSOR_OP_IMAGE    2u /* in: width, height, hotX, hotY, data (ARGB8888), dataBytes */
+#define GARNET_DISP_CURSOR_OP_STATE    3u /* in: x, y, visible */
+#define GARNET_DISP_CURSOR_OP_CLEAR    4u /* hide + invalidate cached cursor image */
+
+#define GARNET_DISP_CURSOR_CAP_READY   (1u << 0)
+
+struct GarnetDispCursorReq {
+    uint32_t    abi;
+    uint32_t    op;
+    uint32_t    width;
+    uint32_t    height;
+    uint32_t    hotX;
+    uint32_t    hotY;
+    int32_t     x;
+    int32_t     y;
+    uint32_t    visible;
+    uint32_t    flags;
+    const void *data;
+    uint64_t    dataBytes;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct GarnetDispCursorReq) == 56, "GarnetDispCursorReq size");
+#else
+_Static_assert(sizeof(struct GarnetDispCursorReq) == 56, "GarnetDispCursorReq size");
+#endif
+
 #endif /* GARNET_DISPLAY_OPS_H */

@@ -1453,11 +1453,15 @@ int main() {
 		expect_u("165 MHz exact boundary uses numLinks=1", builtinTimingNumLinks(165000000ULL), 1u);
 		expect_u(">165 MHz built-in timing uses numLinks=2", builtinTimingNumLinks(165000001ULL), 2u);
 
-		// Verify exact DP vs HDMI built-in wire colorimetry and dynamic range.
-		const TimingColorInfo dpSdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/false);
-		const TimingColorInfo dpHdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/true);
-		const TimingColorInfo hdmiSdr8 = builtinTimingColorInfo(8u,  /*isDp=*/false, /*hdr10=*/false);
-		const TimingColorInfo hdmiHdr  = builtinTimingColorInfo(10u, /*isDp=*/false, /*hdr10=*/true);
+		// Verify both DP and HDMI built-in DisplayID/CVT-RB2 wire colorimetry emit NativeRGB (0x0001)
+		// for both SDR and HDR10 so macOS CoreDisplay preserves the monitor's native EDID ICC profile
+		// (never forcing kCGColorSpaceITUR_2020/709), while physical HDMI AVI/DRM InfoFrames stay driven
+		// by modeIsHdr10() (dynamicRange == 0x0002).
+		const TimingColorInfo dpSdr10   = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/false);
+		const TimingColorInfo dpHdr10   = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/true);
+		const TimingColorInfo hdmiSdr8  = builtinTimingColorInfo(8u,  /*isDp=*/false, /*hdr10=*/false);
+		const TimingColorInfo hdmiSdr10 = builtinTimingColorInfo(10u, /*isDp=*/false, /*hdr10=*/false);
+		const TimingColorInfo hdmiHdr   = builtinTimingColorInfo(10u, /*isDp=*/false, /*hdr10=*/true);
 		expect(dpSdr10.pixelEncoding == 0x0001u && dpSdr10.bitsPerColorComponent == 0x0004u &&
 		       dpSdr10.colorimetry == 0x0001u && dpSdr10.dynamicRange == 0x0001u,
 		       "DP 10-bit built-in SDR reports RGB444 / 10bpc / NativeRGB / SDR");
@@ -1465,11 +1469,14 @@ int main() {
 		       dpHdr10.colorimetry == 0x0001u && dpHdr10.dynamicRange == 0x0002u,
 		       "DP built-in HDR10 reports RGB444 / 10bpc / NativeRGB / HDR10");
 		expect(hdmiSdr8.pixelEncoding == 0x0001u && hdmiSdr8.bitsPerColorComponent == 0x0002u &&
-		       hdmiSdr8.colorimetry == 0x0080u && hdmiSdr8.dynamicRange == 0x0001u,
-		       "HDMI 8-bit built-in SDR reports RGB444 / 8bpc / BT709 / SDR");
+		       hdmiSdr8.colorimetry == 0x0001u && hdmiSdr8.dynamicRange == 0x0001u,
+		       "HDMI 8-bit built-in SDR reports RGB444 / 8bpc / NativeRGB / SDR (preserves native EDID ICC)");
+		expect(hdmiSdr10.pixelEncoding == 0x0001u && hdmiSdr10.bitsPerColorComponent == 0x0004u &&
+		       hdmiSdr10.colorimetry == 0x0001u && hdmiSdr10.dynamicRange == 0x0001u,
+		       "HDMI 10-bit built-in SDR reports RGB444 / 10bpc / NativeRGB / SDR (preserves native EDID ICC)");
 		expect(hdmiHdr.pixelEncoding == 0x0001u && hdmiHdr.bitsPerColorComponent == 0x0004u &&
-		       hdmiHdr.colorimetry == 0x0100u && hdmiHdr.dynamicRange == 0x0002u,
-		       "HDMI built-in HDR10 reports RGB444 / 10bpc / BT2020 / HDR10");
+		       hdmiHdr.colorimetry == 0x0001u && hdmiHdr.dynamicRange == 0x0002u,
+		       "HDMI built-in HDR10 reports RGB444 / 10bpc / NativeRGB / HDR10 (matches DP, avoids forced BT.2020 ICC)");
 
 		// Disabled gate (SDR monitor / escape hatch): 0 HDR10 siblings exposed and sibling lookup rejected.
 		ModeTable sdrOnlyTbl {};
@@ -1546,14 +1553,65 @@ int main() {
 			       "DisplayID/CVT-RB2 HDR10 sibling populates DP numLinks=2 / 10bpc / NativeRGB / HDR10");
 			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(baseId),
 			                                    10u, 8u, 10u, true, false, &wSdrHdmi) &&
-			       wSdrHdmi.numLinks == 2u && wSdrHdmi.color.colorimetry == 0x0080u &&
+			       wSdrHdmi.numLinks == 2u && wSdrHdmi.color.colorimetry == 0x0001u &&
 			       wSdrHdmi.color.dynamicRange == 0x0001u,
-			       "DisplayID/CVT-RB2 SDR base populates HDMI numLinks=2 / BT709 / SDR");
+			       "DisplayID/CVT-RB2 SDR base populates HDMI numLinks=2 / NativeRGB / SDR");
 			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(builtinHdr10SiblingId(baseId)),
 			                                    10u, 8u, 10u, true, false, &wHdrHdmi) &&
-			       wHdrHdmi.numLinks == 2u && wHdrHdmi.color.colorimetry == 0x0100u &&
+			       wHdrHdmi.numLinks == 2u && wHdrHdmi.color.colorimetry == 0x0001u &&
 			       wHdrHdmi.color.dynamicRange == 0x0002u,
-			       "DisplayID/CVT-RB2 HDR10 sibling populates HDMI numLinks=2 / BT2020 / HDR10");
+			       "DisplayID/CVT-RB2 HDR10 sibling populates HDMI numLinks=2 / NativeRGB / HDR10");
+		}
+
+		// Verify IODisplayTimingRangeV2 retains NativeRGB|sRGB|BT709|BT2020 (8726cd31 fbRange_b invariant)
+		// AND CoreDisplay-derived scaled 5120x2880@160Hz HDMI HDR10 with NativeRGB validates cleanly.
+		{
+			rdna4edidmodes::CtaColorCaps hdmiCtaHdr {};
+			hdmiCtaHdr.bt2020rgb = true;
+			hdmiCtaHdr.eotfMask  = 0x04u;
+			hdmiCtaHdr.smdMask   = 0x01u;
+			const TimingRangeCaps hdmiRange = buildTimingRangeCaps(
+			    10u, 10u, hdmiCtaHdr, 1600000000ULL, 41386666000ULL, /*allowHdr10=*/true);
+			expect((hdmiRange.supportedColorimetryModes & (0x0001u | 0x0002u | 0x0080u | 0x0100u)) ==
+			           (0x0001u | 0x0002u | 0x0080u | 0x0100u) &&
+			       (hdmiRange.supportedDynamicRangeModes & 0x0003u) == 0x0003u,
+			       "TimingRangeV2 keeps NativeRGB|sRGB|BT709|BT2020 and SDR|HDR10 for HDMI CTA+DisplayID modes");
+			DetailedTimingValidationCaps hdmiValCaps {};
+			hdmiValCaps.maxPixelClockHz        = 1600000000ULL;
+			hdmiValCaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes;
+			hdmiValCaps.consoleWidth           = 3840u;
+			hdmiValCaps.consoleHeight          = 2160u;
+			hdmiValCaps.consoleRowBytes        = 3840u * 4u;
+			hdmiValCaps.supportedPixelEncoding = hdmiRange.supportedPixelEncoding;
+			hdmiValCaps.supportedBpc           = hdmiRange.supportedBitsPerColorComponent;
+			hdmiValCaps.supportedColorimetry   = hdmiRange.supportedColorimetryModes;
+			hdmiValCaps.supportedDynamicRange  = hdmiRange.supportedDynamicRangeModes;
+			hdmiValCaps.allow30Bit             = true;
+			hdmiValCaps.dscSupported           = true;
+			hdmiValCaps.allowScaledModes       = true;
+			DetailedTimingCandidate cand {};
+			cand.modeId                = 0x80001234u;
+			cand.horizontalScaled      = 5120u;
+			cand.verticalScaled        = 2880u;
+			cand.pixelClockHz          = 1408000000ULL;
+			cand.hActive               = 3840u;
+			cand.hBlank                = 160u;
+			cand.hSyncOffset           = 48u;
+			cand.hSyncWidth            = 32u;
+			cand.vActive               = 2160u;
+			cand.vBlank                = 40u;
+			cand.vSyncOffset           = 3u;
+			cand.vSyncWidth            = 5u;
+			cand.numLinks              = 2u;
+			cand.pixelEncoding         = 0x0001u;
+			cand.bitsPerColorComponent = 0x0004u;
+			cand.colorimetry           = 0x0001u; // NativeRGB from builtinTimingColorInfo
+			cand.dynamicRange          = 0x0002u; // HDR10
+			InstalledMode parsed {};
+			expect(validateDetailedTimingCandidate(cand, hdmiValCaps, &parsed) &&
+			       parsed.color.colorimetry == 0x0001u && parsed.color.dynamicRange == 0x0002u &&
+			       parsed.horizontalScaled == 5120u && parsed.verticalScaled == 2880u,
+			       "CoreDisplay scaled 5120x2880@160Hz HDMI HDR10 NativeRGB mode validates and preserves NativeRGB");
 		}
 
 		// When allowBuiltinHdr10 is disabled, DisplayID/CVT-RB2 also stay on pre-sibling legacy wire format;

@@ -30,6 +30,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
@@ -152,6 +153,8 @@ struct AccelResolvedSlots {
     uint16_t fbSetDisplayMode, fbGetStartupMode, fbSetCLUT, fbSetGammaTable4;
     uint16_t fbSetAttr, fbGetAttr, fbGetTimingInfo, fbValidateTiming, fbSetDetailedTimings;
     uint16_t fbGetConnCount, fbSetAttrConn, fbGetAttrConn;
+    uint16_t fbConvertCursor, fbSetCursorImage, fbSetCursorState;
+    bool     fbCursorAvailable;
     uint16_t fbHasDDC, fbGetDDCBlock, fbRegisterIrq, fbUnregisterIrq, fbSetIrqState;
 };
 

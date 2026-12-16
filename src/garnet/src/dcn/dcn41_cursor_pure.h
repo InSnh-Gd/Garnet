@@ -61,11 +61,24 @@ struct CursorPlaneConfig {
     int32_t x = 0, y = 0;
     uint32_t hotX = 0, hotY = 0, pixClkKhz = 0;
     bool enabled = false;
-    uint32_t hubp = UINT32_MAX; // UINT32_MAX defaults to `pipe` (1:1 OTG->HUBP mapping)
+    uint32_t hubp = UINT32_MAX;        // UINT32_MAX defaults to `pipe` (1:1 OTG->HUBP mapping)
+    uint32_t partnerHubp = UINT32_MAX; // UINT32_MAX = 1:1 single-pipe; < kCursorMaxPipes = 2:1 ODM right HUBP
+    uint32_t segmentWidth = 0u;        // 2:1 ODM per-pipe segment width (e.g. 1920 for 3840px 2:1 ODM)
+    uint32_t rasterHeight = 0u;        // Optional physical raster height for 2:1 ODM vertical clipping (0 = unchecked)
 };
 constexpr uint32_t cursor_hubp_pipe(const CursorPlaneConfig &cfg) {
     return (cfg.hubp == UINT32_MAX) ? cfg.pipe : cfg.hubp;
 }
+constexpr bool cursor_is_odm_dual(const CursorPlaneConfig &cfg) {
+    const uint32_t lead = cursor_hubp_pipe(cfg);
+    return cfg.partnerHubp < kCursorMaxPipes && cfg.partnerHubp != lead && cfg.segmentWidth > 0u;
+}
+struct OdmCursorSegmentPlan {
+    bool       leftEnabled = false;
+    bool       rightEnabled = false;
+    EncodedPos leftPos {};
+    EncodedPos rightPos {};
+};
 struct CursorHw {
     void *cookie = nullptr;
     uint32_t (*rdSeg2)(void *, uint32_t) = nullptr;
@@ -358,6 +371,40 @@ inline void encode_cursor_position(int32_t x, int32_t y, uint32_t curW, uint32_t
     out->dstOffset = pixClkKhz ? (uint32_t)(((uint64_t)out->px * 50000u) / pixClkKhz) : 0u;
 }
 
+inline void plan_odm_cursor_segments(int32_t x, int32_t y, uint32_t curW, uint32_t curH,
+                                     uint32_t hotX, uint32_t hotY, uint32_t segW,
+                                     uint32_t rasterH, uint32_t pixClkKhz, bool enabled,
+                                     OdmCursorSegmentPlan *out) {
+    if (!out) return;
+    *out = OdmCursorSegmentPlan {};
+    const uint32_t w = curW < 1u ? 1u : (curW > kCursorMaxDim ? kCursorMaxDim : curW);
+    const uint32_t h = curH < 1u ? 1u : (curH > kCursorMaxDim ? kCursorMaxDim : curH);
+    const int64_t left = static_cast<int64_t>(x) - static_cast<int64_t>(hotX);
+    const int64_t top = static_cast<int64_t>(y) - static_cast<int64_t>(hotY);
+    const uint32_t segPixClkKhz = (pixClkKhz >= 2u) ? (pixClkKhz / 2u) : pixClkKhz;
+    const bool vertVis = enabled && segW > 0u &&
+                         (top + static_cast<int64_t>(h) > 0) &&
+                         (rasterH == 0u || top < static_cast<int64_t>(rasterH));
+    if (!vertVis) return;
+
+    const int32_t clampY = top < INT32_MIN ? INT32_MIN : (top > INT32_MAX ? INT32_MAX : static_cast<int32_t>(top));
+
+    // Left segment covers [0, segW).
+    if (left + static_cast<int64_t>(w) > 0 && left < static_cast<int64_t>(segW)) {
+        const int32_t lx = left < INT32_MIN ? INT32_MIN : (left > INT32_MAX ? INT32_MAX : static_cast<int32_t>(left));
+        out->leftEnabled = true;
+        encode_cursor_position(lx, clampY, w, h, 0u, 0u, segPixClkKhz, &out->leftPos);
+    }
+
+    // Right segment covers [segW, 2 * segW).
+    const int64_t rightLeft = left - static_cast<int64_t>(segW);
+    if (rightLeft + static_cast<int64_t>(w) > 0 && rightLeft < static_cast<int64_t>(segW)) {
+        const int32_t rx = rightLeft < INT32_MIN ? INT32_MIN : (rightLeft > INT32_MAX ? INT32_MAX : static_cast<int32_t>(rightLeft));
+        out->rightEnabled = true;
+        encode_cursor_position(rx, clampY, w, h, 0u, 0u, segPixClkKhz, &out->rightPos);
+    }
+}
+
 inline bool clear_cursor_mall(const CursorHw &hw, uint32_t pipe) {
     const uint32_t reg = hubp_reg(pipe, kSeg2HubpMallConfig);
     const uint32_t value = hw.rdSeg2(hw.cookie, reg);
@@ -427,81 +474,139 @@ inline bool lock_otg_master_update(const CursorHw &hw, uint32_t lockReg) {
     return true;
 }
 
-inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
-    const uint32_t hubp = cursor_hubp_pipe(cfg);
-    if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
-        cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
-    const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) return false;
+inline bool program_cursor_pipe_locked(const CursorHw &hw, uint32_t hubp, uint64_t mcAddr,
+                                       uint32_t width, uint32_t height, const EncodedPos &pos,
+                                       bool enabled) {
     bool ok = clear_cursor_mall(hw, hubp);
     const uint32_t addr = hubp_reg(hubp, kSeg2HubpCursorAddr);
     const uint32_t settings = hubp_reg(hubp, kSeg2HubpCursorSettings);
     const uint32_t size = hubp_reg(hubp, kSeg2HubpCursorSize);
-    EncodedPos pos {};
-    encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
     const uint32_t regs[] = { settings, addr, addr + 1u, size,
         hubp_reg(hubp, kSeg2HubpCursorPosition), hubp_reg(hubp, kSeg2HubpCursorHotSpot),
         hubp_reg(hubp, kSeg2HubpCursorDstOffset) };
     // DCN 4.01 CURSOR_SIZE uses 1-based 9-bit width/height (dcn32_hubp.c hubp32_cursor_set_attributes).
-    const uint32_t vals[] = { kCursorSettingsDefault, (uint32_t)cfg.mcAddr, (uint32_t)(cfg.mcAddr >> 32) & 0xffffu,
-        (cfg.height & 0x1ffu) | ((cfg.width & 0x1ffu) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
+    const uint32_t vals[] = { kCursorSettingsDefault, (uint32_t)mcAddr, (uint32_t)(mcAddr >> 32) & 0xffffu,
+        (height & 0x1ffu) | ((width & 0x1ffu) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
     for (uint32_t i = 0; ok && i < sizeof(regs) / sizeof(regs[0]); ++i)
         ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
-    if (cfg.enabled && ok)
+    if (enabled && ok)
         ok = ensure_cursor_cm_enabled(hw, hubp);
-    if (cfg.enabled && ok)
-        ok = hw.wrSeg2(hw.cookie, hubp_reg(hubp, kSeg2HubpCursorControl), cursor_control_word(true, cfg.width));
+    if (enabled && ok)
+        ok = hw.wrSeg2(hw.cookie, hubp_reg(hubp, kSeg2HubpCursorControl), cursor_control_word(true, width));
     if (ok)
         ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleGY), kFp16One);
     if (ok)
         ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleRB), kFp16One);
     if (ok)
         ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmMatrix), 0u);
-    if (cfg.enabled && ok)
+    if (enabled && ok)
         ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmControl), cursor_cm_control_word(true));
-    if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
+    if (!enabled) ok = cursor_write_visibility(hw, hubp, false, width) && ok;
+    return ok;
+}
+
+inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
+    const uint32_t hubp = cursor_hubp_pipe(cfg);
+    if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
+        cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
+    const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
+    if (!lock_otg_master_update(hw, lock)) return false;
+    bool ok = true;
+    if (cursor_is_odm_dual(cfg)) {
+        OdmCursorSegmentPlan plan {};
+        plan_odm_cursor_segments(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY,
+                                 cfg.segmentWidth, cfg.rasterHeight, cfg.pixClkKhz, cfg.enabled, &plan);
+        ok = program_cursor_pipe_locked(hw, hubp, cfg.mcAddr, cfg.width, cfg.height,
+                                        plan.leftPos, plan.leftEnabled);
+        if (ok) {
+            ok = program_cursor_pipe_locked(hw, cfg.partnerHubp, cfg.mcAddr, cfg.width, cfg.height,
+                                            plan.rightPos, plan.rightEnabled);
+        }
+    } else {
+        EncodedPos pos {};
+        encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
+        ok = program_cursor_pipe_locked(hw, hubp, cfg.mcAddr, cfg.width, cfg.height, pos, cfg.enabled);
+    }
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
     return ok && unlockOk;
 }
 
 inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, bool visibilityChanged) {
     const uint32_t hubp = cursor_hubp_pipe(cfg);
+    const bool odmDual = cursor_is_odm_dual(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
-        cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 || (visibilityChanged && !hw.rdSeg2)) return false;
+        cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 ||
+        ((visibilityChanged || odmDual) && !hw.rdSeg2)) return false;
     // Bracket CUR_POS / CUR_HOT / CUR_DST_OFF (and any visibility change) inside
     // OTG_MASTER_UPDATE_LOCK with UPDATE_LOCK_STATUS polling so high-refresh VUPDATE
-    // never latches torn position vs hotspot coordinates across scanlines.
+    // never latches torn position vs hotspot coordinates across scanlines or 2:1 ODM seams.
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
     if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = true;
-    if (visibilityChanged) ok = clear_cursor_mall(hw, hubp);
-    EncodedPos pos {};
-    encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
-    const uint32_t regs[] = { hubp_reg(hubp, kSeg2HubpCursorPosition),
-        hubp_reg(hubp, kSeg2HubpCursorHotSpot), hubp_reg(hubp, kSeg2HubpCursorDstOffset) };
-    const uint32_t vals[] = { pos.posReg, pos.hotReg, pos.dstOffset };
-    for (uint32_t i = 0; ok && i < 3u; ++i) ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
-    if (visibilityChanged) {
-        if (cfg.enabled && ok) {
-            ok = ensure_cursor_cm_enabled(hw, hubp);
-            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleGY), kFp16One);
-            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleRB), kFp16One);
-            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmMatrix), 0u);
-            if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
+    if (odmDual) {
+        OdmCursorSegmentPlan plan {};
+        plan_odm_cursor_segments(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY,
+                                 cfg.segmentWidth, cfg.rasterHeight, cfg.pixClkKhz, cfg.enabled, &plan);
+        const uint32_t pipes[2] = { hubp, cfg.partnerHubp };
+        const bool enabled[2] = { plan.leftEnabled, plan.rightEnabled };
+        const EncodedPos *positions[2] = { &plan.leftPos, &plan.rightPos };
+        for (uint32_t i = 0u; ok && i < 2u; ++i) {
+            const uint32_t p = pipes[i];
+            if (enabled[i]) {
+                const uint32_t regs[3] = {
+                    hubp_reg(p, kSeg2HubpCursorPosition),
+                    hubp_reg(p, kSeg2HubpCursorHotSpot),
+                    hubp_reg(p, kSeg2HubpCursorDstOffset),
+                };
+                const uint32_t vals[3] = {
+                    positions[i]->posReg, positions[i]->hotReg, positions[i]->dstOffset
+                };
+                for (uint32_t r = 0u; ok && r < 3u; ++r) ok = hw.wrSeg2(hw.cookie, regs[r], vals[r]);
+                if (ok) ok = clear_cursor_mall(hw, p);
+                if (ok) ok = ensure_cursor_cm_enabled(hw, p);
+                if (ok) ok = cursor_write_visibility(hw, p, true, cfg.width);
+            } else {
+                ok = cursor_write_visibility(hw, p, false, cfg.width);
+            }
         }
-        if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
+    } else {
+        if (visibilityChanged) ok = clear_cursor_mall(hw, hubp);
+        EncodedPos pos {};
+        encode_cursor_position(cfg.x, cfg.y, cfg.width, cfg.height, cfg.hotX, cfg.hotY, cfg.pixClkKhz, &pos);
+        const uint32_t regs[] = { hubp_reg(hubp, kSeg2HubpCursorPosition),
+            hubp_reg(hubp, kSeg2HubpCursorHotSpot), hubp_reg(hubp, kSeg2HubpCursorDstOffset) };
+        const uint32_t vals[] = { pos.posReg, pos.hotReg, pos.dstOffset };
+        for (uint32_t i = 0; ok && i < 3u; ++i) ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
+        if (visibilityChanged) {
+            if (cfg.enabled && ok) {
+                ok = ensure_cursor_cm_enabled(hw, hubp);
+                if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleGY), kFp16One);
+                if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleRB), kFp16One);
+                if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmMatrix), 0u);
+                if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
+            }
+            if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
+        }
+    }
+    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
+    return ok && unlockOk;
+}
+
+inline bool disable_cursor_plane_pipes(const CursorHw &hw, uint32_t otgPipe,
+                                       uint32_t hubp, uint32_t partnerHubp = UINT32_MAX) {
+    if (otgPipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || !hw.rdSeg2 || !hw.wrSeg2) return false;
+    const uint32_t lock = otg_reg(otgPipe, kSeg2OtgMasterUpdateLock);
+    if (!lock_otg_master_update(hw, lock)) return false;
+    bool ok = cursor_set_visibility(hw, hubp, false);
+    if (partnerHubp < kCursorMaxPipes && partnerHubp != hubp) {
+        ok = cursor_set_visibility(hw, partnerHubp, false) && ok;
     }
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
     return ok && unlockOk;
 }
 
 inline bool disable_cursor_plane(const CursorHw &hw, uint32_t pipe) {
-    if (pipe >= kCursorMaxPipes || !hw.rdSeg2 || !hw.wrSeg2) return false;
-    const uint32_t lock = otg_reg(pipe, kSeg2OtgMasterUpdateLock);
-    if (!lock_otg_master_update(hw, lock)) return false;
-    const bool ok = cursor_set_visibility(hw, pipe, false);
-    const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
-    return ok && unlockOk;
+    return disable_cursor_plane_pipes(hw, pipe, pipe, UINT32_MAX);
 }
 
 }

@@ -890,6 +890,32 @@ void test_secondary_vrr_rotation_and_hdrm_parity() {
           fb_attr_forwards_to_nub(kFbAttrHdrMeta) &&
           !fb_attr_forwards_to_nub(kFbAttrHWCursor) &&
           !fb_attr_forwards_to_nub(kFbAttrPower));
+
+    // 4. Secondary DCN hardware cursor attribute, dimension guard, and platform-fn ABI.
+    uint64_t crsrOut = 99u;
+    check("fb_attr_with_cursor advertises 'crsr'=1 when hardware cursor is ready",
+          fb_attr_with_cursor(kFbAttrHWCursor, true, &crsrOut) == kFbAttrHandled && crsrOut == 1u);
+    check("fb_attr_with_cursor fails closed ('crsr'=0) when unavailable or rotated",
+          fb_attr_with_cursor(kFbAttrHWCursor, false, &crsrOut) == kFbAttrHandled && crsrOut == 0u);
+    check("fb_attr_with_cursor rejects null output pointer",
+          fb_attr_with_cursor(kFbAttrHWCursor, true, nullptr) == kFbAttrUnsupported);
+    check("fb_cursor_image_valid accepts 1..128 and rejects 0 or >128",
+          fb_cursor_image_valid(1u, 1u) &&
+          fb_cursor_image_valid(64u, 128u) &&
+          fb_cursor_image_valid(128u, 128u) &&
+          !fb_cursor_image_valid(0u, 64u) &&
+          !fb_cursor_image_valid(64u, 0u) &&
+          !fb_cursor_image_valid(129u, 64u) &&
+          !fb_cursor_image_valid(64u, 129u));
+    check("GARNET_DISP_FN_CURSOR ABI struct size and op constants",
+          strcmp(GARNET_DISP_FN_CURSOR, "garnet.disp.cursor-v1") == 0 &&
+          GARNET_DISP_CURSOR_ABI == 1u &&
+          GARNET_DISP_CURSOR_OP_QUERY == 1u &&
+          GARNET_DISP_CURSOR_OP_IMAGE == 2u &&
+          GARNET_DISP_CURSOR_OP_STATE == 3u &&
+          GARNET_DISP_CURSOR_OP_CLEAR == 4u &&
+          GARNET_DISP_CURSOR_CAP_READY == 1u &&
+          sizeof(GarnetDispCursorReq) == 56u);
 }
 
 } // namespace

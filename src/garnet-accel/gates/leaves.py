@@ -9,7 +9,7 @@ import os
 OSDEFINE_SLOTS: list[int] = [0, 1, 7]
 
 FB_PURE: list[int] = [309, 312, 313, 314, 315, 316, 317, 318]
-FB_EXTRA: list[int] = [96, 184, 185, 271, 273, 310, 311, 319, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 344, 345, 346, 347, 348]
+FB_EXTRA: list[int] = [96, 184, 185, 271, 273, 310, 311, 319, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 334, 335, 344, 345, 346, 347, 348]
 
 # Hand-implemented non-pure overrides on classes that also use generated trampolines.
 HAND: dict[str, list[int]] = {

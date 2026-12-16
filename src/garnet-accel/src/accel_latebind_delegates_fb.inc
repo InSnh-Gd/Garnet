@@ -206,9 +206,13 @@ bool late_fb_start(void *self, IOService *provider) {
     fe->fIndex = pidx;
     fe->fHasStateFn = hasStateFn;
     fe->fHasModesFn = false;
+    fe->fHasCursorFn = false;
     fe->fAllow30Bit = false;
     fe->fSyncedPropsGen = 0ull;
     fe->fPmRegistered = false;
+    fe->fCursorLock = nullptr;
+    fe->fCursorStage = nullptr;
+    __atomic_store_n(&fe->fCursorInFlight, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fe->fStopping, 0u, __ATOMIC_RELEASE);
     fe->fPowerState = 2u;
     fe->fConnPower = 1u;
@@ -235,6 +239,29 @@ bool late_fb_start(void *self, IOService *provider) {
             fe->fAllow30Bit = (probeReq.flags & GARNET_DISP_CAP_ALLOW_30BIT) != 0u;
         }
     }
+    if (gLate.slots.fbCursorAvailable) {
+        GarnetDispCursorReq curProbe {};
+        curProbe.abi = GARNET_DISP_CURSOR_ABI;
+        curProbe.op = GARNET_DISP_CURSOR_OP_QUERY;
+        if (provider->callPlatformFunction(
+                GARNET_DISP_FN_CURSOR, false, &curProbe, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            fe->fCursorLock = IOLockAlloc();
+            fe->fCursorStage = static_cast<uint32_t *>(IOMalloc(garnetaccel::kFbCursorSlotBytes));
+            if (fe->fCursorLock && fe->fCursorStage) {
+                bzero(fe->fCursorStage, garnetaccel::kFbCursorSlotBytes);
+                fe->fHasCursorFn = true;
+            } else {
+                if (fe->fCursorStage) {
+                    IOFree(fe->fCursorStage, garnetaccel::kFbCursorSlotBytes);
+                    fe->fCursorStage = nullptr;
+                }
+                if (fe->fCursorLock) {
+                    IOLockFree(fe->fCursorLock);
+                    fe->fCursorLock = nullptr;
+                }
+            }
+        }
+    }
 
     IOService *svc = reinterpret_cast<IOService *>(self);
     late_fb_copy_dependent_properties(svc, provider);
@@ -257,6 +284,16 @@ bool late_fb_start(void *self, IOService *provider) {
         if (fe->fOps && fe->fOps->trace) {
             fe->fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(self), fe->fIndex);
         }
+    } else {
+        fe->fHasCursorFn = false;
+        if (fe->fCursorStage) {
+            IOFree(fe->fCursorStage, garnetaccel::kFbCursorSlotBytes);
+            fe->fCursorStage = nullptr;
+        }
+        if (fe->fCursorLock) {
+            IOLockFree(fe->fCursorLock);
+            fe->fCursorLock = nullptr;
+        }
     }
     return started;
 }
@@ -264,7 +301,19 @@ bool late_fb_start(void *self, IOService *provider) {
 void late_fb_stop(void *self, IOService *provider) {
     LateFbExtra *fe = fb_extra(self);
     __atomic_store_n(&fe->fStopping, 1u, __ATOMIC_RELEASE);
+    for (uint32_t waitMs = 0u;
+         waitMs < 500u && __atomic_load_n(&fe->fCursorInFlight, __ATOMIC_ACQUIRE) != 0u;
+         ++waitMs) {
+        IOSleep(1);
+    }
     if (fe->fNub) {
+        if (fe->fHasCursorFn) {
+            GarnetDispCursorReq clrReq {};
+            clrReq.abi = GARNET_DISP_CURSOR_ABI;
+            clrReq.op = GARNET_DISP_CURSOR_OP_CLEAR;
+            (void)fe->fNub->callPlatformFunction(
+                GARNET_DISP_FN_CURSOR, false, &clrReq, nullptr, nullptr, nullptr);
+        }
         GarnetDispDdcReq ddcReq {};
         ddcReq.abi = GARNET_DISP_DDC_ABI;
         ddcReq.op = GARNET_DISP_DDC_OP_DETACH_FB;
@@ -279,6 +328,15 @@ void late_fb_stop(void *self, IOService *provider) {
     using BaseStopFn = void (*)(void *, IOService *);
     const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbStop);
     if (base) reinterpret_cast<BaseStopFn>(base)(self, provider);
+    fe->fHasCursorFn = false;
+    if (fe->fCursorStage) {
+        IOFree(fe->fCursorStage, garnetaccel::kFbCursorSlotBytes);
+        fe->fCursorStage = nullptr;
+    }
+    if (fe->fCursorLock) {
+        IOLockFree(fe->fCursorLock);
+        fe->fCursorLock = nullptr;
+    }
 }
 
 IOReturn late_fb_enable_controller(void *self) {
@@ -611,6 +669,19 @@ IOReturn late_fb_set_attr(void *self, IOSelect attribute, uintptr_t value) {
     return base ? reinterpret_cast<BaseFn>(base)(self, attribute, value) : kIOReturnUnsupported;
 }
 
+bool late_fb_query_hw_cursor(LateFbExtra *fe) {
+    if (!gLate.slots.fbCursorAvailable || !fe || !fe->fHasCursorFn || !fe->fNub ||
+        __atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    GarnetDispCursorReq req {};
+    req.abi = GARNET_DISP_CURSOR_ABI;
+    req.op = GARNET_DISP_CURSOR_OP_QUERY;
+    return fe->fNub->callPlatformFunction(
+               GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+           (req.flags & GARNET_DISP_CURSOR_CAP_READY) != 0u;
+}
+
 IOReturn late_fb_get_attr(void *self, IOSelect attribute, uintptr_t *value) {
     if (const char *gammaKey = late_fb_gamma_scale_key(attribute)) {
         IOService *svc = reinterpret_cast<IOService *>(self);
@@ -620,7 +691,11 @@ IOReturn late_fb_get_attr(void *self, IOSelect attribute, uintptr_t *value) {
         return kIOReturnSuccess;
     }
     uint64_t out = 0u;
-    const garnetaccel::FbAttrAction act = garnetaccel::fb_attr(attribute, &out);
+    const bool hwCursorReady = (attribute == garnetaccel::kFbAttrHWCursor)
+                                   ? late_fb_query_hw_cursor(fb_extra(self))
+                                   : false;
+    const garnetaccel::FbAttrAction act =
+        garnetaccel::fb_attr_with_cursor(attribute, hwCursorReady, &out);
     if (act == garnetaccel::kFbAttrHandled) {
         if (!value) return kIOReturnBadArgument;
         *value = static_cast<uintptr_t>(out);
@@ -644,6 +719,97 @@ IOReturn late_fb_get_attr(void *self, IOSelect attribute, uintptr_t *value) {
     using BaseFn = IOReturn (*)(void *, IOSelect, uintptr_t *);
     const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbGetAttr);
     return base ? reinterpret_cast<BaseFn>(base)(self, attribute, value) : kIOReturnUnsupported;
+}
+
+IOReturn late_fb_set_cursor_image(void *self, void *cursorImage) {
+    LateFbExtra *fe = fb_extra(self);
+    if (!fe) return kIOReturnUnsupported;
+    __atomic_fetch_add(&fe->fCursorInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (!gLate.slots.fbCursorAvailable || !fe->fHasCursorFn || !fe->fNub ||
+        !fe->fCursorLock || !fe->fCursorStage ||
+        __atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    using ConvertCursorFn = bool (*)(void *, void *, IOHardwareCursorDescriptor *, IOHardwareCursorInfo *);
+    const uintptr_t convFn = parent_slot_fn(kClsFramebuffer, gLate.slots.fbConvertCursor);
+    if (!convFn) {
+        __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    IOLockLock(fe->fCursorLock);
+    if (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u || !fe->fCursorStage) {
+        IOLockUnlock(fe->fCursorLock);
+        __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    bzero(fe->fCursorStage, garnetaccel::kFbCursorSlotBytes);
+
+    IOHardwareCursorDescriptor desc {};
+    bzero(&desc, sizeof(desc));
+    desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+    desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    desc.height       = garnetaccel::kFbCursorMaxDim;
+    desc.width        = garnetaccel::kFbCursorMaxDim;
+    desc.bitDepth     = kIO32ARGBPixelFormat;
+
+    IOHardwareCursorInfo info {};
+    bzero(&info, sizeof(info));
+    info.majorVersion       = kHardwareCursorInfoMajorVersion;
+    info.minorVersion       = kHardwareCursorInfoMinorVersion;
+    info.hardwareCursorData = reinterpret_cast<UInt8 *>(fe->fCursorStage);
+
+    const bool conv = reinterpret_cast<ConvertCursorFn>(convFn)(self, cursorImage, &desc, &info);
+    if (!conv || !garnetaccel::fb_cursor_image_valid(info.cursorWidth, info.cursorHeight)) {
+        GarnetDispCursorReq clrReq {};
+        clrReq.abi = GARNET_DISP_CURSOR_ABI;
+        clrReq.op = GARNET_DISP_CURSOR_OP_CLEAR;
+        (void)fe->fNub->callPlatformFunction(
+            GARNET_DISP_FN_CURSOR, false, &clrReq, nullptr, nullptr, nullptr);
+        IOLockUnlock(fe->fCursorLock);
+        __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+
+    GarnetDispCursorReq req {};
+    req.abi       = GARNET_DISP_CURSOR_ABI;
+    req.op        = GARNET_DISP_CURSOR_OP_IMAGE;
+    req.width     = info.cursorWidth;
+    req.height    = info.cursorHeight;
+    req.hotX      = info.cursorHotSpotX;
+    req.hotY      = info.cursorHotSpotY;
+    req.data      = fe->fCursorStage;
+    req.dataBytes = static_cast<uint64_t>(info.cursorWidth) *
+                    static_cast<uint64_t>(info.cursorHeight) * 4ull;
+    const IOReturn rc = fe->fNub->callPlatformFunction(
+        GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr);
+    IOLockUnlock(fe->fCursorLock);
+    __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+    return rc;
+}
+
+IOReturn late_fb_set_cursor_state(void *self, SInt32 x, SInt32 y, bool visible) {
+    LateFbExtra *fe = fb_extra(self);
+    if (!fe) return kIOReturnUnsupported;
+    __atomic_fetch_add(&fe->fCursorInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (!gLate.slots.fbCursorAvailable || !fe->fHasCursorFn || !fe->fNub ||
+        __atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+        return kIOReturnUnsupported;
+    }
+    GarnetDispCursorReq req {};
+    req.abi     = GARNET_DISP_CURSOR_ABI;
+    req.op      = GARNET_DISP_CURSOR_OP_STATE;
+    req.x       = x;
+    req.y       = y;
+    req.visible = visible ? 1u : 0u;
+    const IOReturn rc = fe->fNub->callPlatformFunction(
+        GARNET_DISP_FN_CURSOR, false, &req, nullptr, nullptr, nullptr);
+    __atomic_fetch_sub(&fe->fCursorInFlight, 1u, __ATOMIC_ACQ_REL);
+    return rc;
 }
 
 IOReturn late_fb_set_properties(void *self, OSObject *properties) {
@@ -1178,6 +1344,18 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
             outSlots.fbSetProperties = static_cast<uint16_t>(fbSetPropsCand);
         }
     }
+    {
+        // Optional DCN hardware cursor slots: strictly resolved from IOGraphicsFamily
+        // LC_SYMTAB + live IOFramebuffer vtable (zero guessed slot numbers, fail-closed).
+        const FbCursorSlots curSlots = resolve_fb_cursor_slots(
+            gfxNl, gfxNsyms, gfxStr, gfxStrSize, slide,
+            bindings[kClsFramebuffer].liveVtWithHdr,
+            resolvedLayout.classes[kClsFramebuffer].nSlots);
+        outSlots.fbCursorAvailable = curSlots.available;
+        outSlots.fbConvertCursor   = curSlots.convertCursor;
+        outSlots.fbSetCursorImage  = curSlots.setCursorImage;
+        outSlots.fbSetCursorState  = curSlots.setCursorState;
+    }
 
     auto add = [&](uint32_t c, uint16_t slot, auto fnPtr) -> bool {
         const uint32_t k = ov->ovrCounts[c];
@@ -1386,6 +1564,12 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         !add(kClsFramebuffer, outSlots.fbUnregisterIrq,    &late_fb_unregister_irq) ||
         !add(kClsFramebuffer, outSlots.fbSetIrqState,      &late_fb_set_irq_state)) {
         return false;
+    }
+    if (outSlots.fbCursorAvailable) {
+        if (!add(kClsFramebuffer, outSlots.fbSetCursorImage, &late_fb_set_cursor_image) ||
+            !add(kClsFramebuffer, outSlots.fbSetCursorState, &late_fb_set_cursor_state)) {
+            return false;
+        }
     }
 
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {

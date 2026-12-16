@@ -555,19 +555,22 @@ constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc, bool hdrActive = fa
 }
 
 // Built-in driver timing numLinks and wire colorimetry matching CoreDisplay expectations:
-// >165 MHz requires numLinks=2; DP uses NativeRGB (0x0001) for SDR/HDR10 while HDMI uses
-// BT709 (0x0080) for SDR and BT2020 (0x0100) for HDR10.
+// >165 MHz requires numLinks=2; both DP and HDMI emit NativeRGB (0x0001) for built-in
+// DisplayID/CVT-RB2 SDR and HDR10 timings so macOS CoreDisplay preserves the monitor's
+// native EDID ICC profile instead of forcing kCGColorSpaceITUR_2020/709, while physical
+// HDMI wire AVI/DRM BT.2020 + ST.2084 InfoFrames remain driven by modeIsHdr10().
 constexpr uint32_t builtinTimingNumLinks(uint64_t pixelClockHz) {
 	return (pixelClockHz > 165000000ULL) ? 2u : 1u;
 }
 
 constexpr TimingColorInfo builtinTimingColorInfo(uint8_t effBpc, bool isDp, bool hdr10) {
+	(void)isDp;
 	if (hdr10) {
 		return TimingColorInfo {
-			0x0001u,                                       // kIOPixelEncodingRGB444
-			0x0004u,                                       // kIOBitsPerColorComponent10
-			isDp ? uint16_t(0x0001u) : uint16_t(0x0100u),  // NativeRGB (DP) : BT2020 (HDMI)
-			0x0002u,                                       // kIODynamicRangeHDR10
+			0x0001u, // kIOPixelEncodingRGB444
+			0x0004u, // kIOBitsPerColorComponent10
+			0x0001u, // kIOColorimetryNativeRGB (preserves native EDID ICC on both DP & HDMI)
+			0x0002u, // kIODynamicRangeHDR10
 		};
 	}
 	const uint16_t bpcMask = (effBpc >= 12u) ? 0x0008u
@@ -575,10 +578,10 @@ constexpr TimingColorInfo builtinTimingColorInfo(uint8_t effBpc, bool isDp, bool
 	                       : (effBpc <= 6u)  ? 0x0001u
 	                                         : 0x0002u;
 	return TimingColorInfo {
-		0x0001u,                                           // kIOPixelEncodingRGB444
+		0x0001u, // kIOPixelEncodingRGB444
 		bpcMask,
-		isDp ? uint16_t(0x0001u) : uint16_t(0x0080u),      // NativeRGB (DP) : BT709 (HDMI)
-		0x0001u,                                           // kIODynamicRangeSDR
+		0x0001u, // kIOColorimetryNativeRGB (preserves native EDID ICC on both DP & HDMI)
+		0x0001u, // kIODynamicRangeSDR
 	};
 }
 
