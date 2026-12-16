@@ -892,7 +892,26 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog() {
     }
 }
 
-IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
+void AMDGarnetPrimaryFramebuffer::finishColdWakeUnlocked(GarnetDriver *driver, bool hdrActive) {
+    if (driver) {
+        driver->notePrimaryDisplayActive(true);
+        registerPeerWithDriver(driver);
+        (void)initCursorSlot(driver);
+    }
+    (void)rdna4disp_refresh_pipes();
+    rdna4disp_on_mode_change();
+    attachDdcUnlocked();
+    garnet_ddc_on_dpms(0u, false);
+    garnet_ddc_set_hdr_active(0u, hdrActive);
+    publishEdidProperty();
+    publishTimingRangeProperty();
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
+                                                      bool *coldWokeOut,
+                                                      bool *coldHdrActiveOut) {
+    if (coldWokeOut) *coldWokeOut = false;
+    if (coldHdrActiveOut) *coldHdrActiveOut = false;
     if (blank == fDpmsBlanked) return kIOReturnSuccess;
     if (!fDpmsAllowed ||
         !rdna4fbprimary::dpms_hw_allowed(
@@ -1038,8 +1057,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                 bool hdrChg = false, hdrAct = false, sameEdid = true;
                 coldWokeInDpms = coldWakePrimaryLocked(drv, &hdrChg, &hdrAct, &sameEdid);
                 if (coldWokeInDpms) {
-                    garnet_ddc_set_hdr_active(0u, hdrAct);
-                    (void)rdna4disp_refresh_pipes();
+                    if (coldWokeOut) *coldWokeOut = true;
+                    if (coldHdrActiveOut) *coldHdrActiveOut = hdrAct;
                 } else {
                     RDNA4LOG("primary-fb: DPMS wake cold-bringup failed on cold DCN");
                 }
@@ -1492,7 +1511,13 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::ColdBringup) {
             coldBroughtUp = coldWakePrimaryLocked(driver, &hdrChanged, &hdrActive, &sameEdid);
         } else if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::DpmsUnblankLive) {
-            (void)applyDpmsLocked(/*blank=*/false);
+            bool dpmsCold = false, dpmsHdr = false;
+            (void)applyDpmsLocked(/*blank=*/false, &dpmsCold, &dpmsHdr);
+            if (dpmsCold) {
+                coldBroughtUp = true;
+                hdrChanged = true;
+                hdrActive = dpmsHdr;
+            }
         } else if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::FastWakeLive) {
             (void)pinUclkForModesetLocked(driver);
             bool wakeNeedsRetrain = false;
@@ -1547,15 +1572,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         IOLockUnlock(fFbLock);
 
         if (coldBroughtUp) {
-            driver->notePrimaryDisplayActive(true);
-            registerPeerWithDriver(driver);
-            (void)initCursorSlot(driver);
-            (void)rdna4disp_refresh_pipes();
-            rdna4disp_on_mode_change();
-            attachDdcUnlocked();
-            garnet_ddc_on_dpms(0u, false);
-            publishEdidProperty();
-            publishTimingRangeProperty();
+            finishColdWakeUnlocked(driver, hdrActive);
         }
 
         syncHardwareVbl(!__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE), driver);

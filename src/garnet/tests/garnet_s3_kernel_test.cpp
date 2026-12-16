@@ -656,8 +656,24 @@ static void test_source_contracts(const std::string &root) {
            dmub.find("dcn41_dmub_prepare_cold_reset(") != std::string::npos &&
            dcn.find("s3ResetHwIrqCache(") != std::string::npos &&
            pfb.find("coldWakePrimaryLocked(") != std::string::npos &&
+           pfb.find("finishColdWakeUnlocked(") != std::string::npos &&
            pfb.find("decide_primary_s3_wake_action(") != std::string::npos,
            "DCN display resume resets IRQ cache, unlocks DMUB handoff, and runs cold-bringup on cold DCN");
+    {
+        const auto dpmsPos = pfb.find("AMDGarnetPrimaryFramebuffer::applyDpmsLocked(");
+        const auto dpmsEnd = (dpmsPos != std::string::npos)
+            ? pfb.find("\n}\n", dpmsPos + 1u)
+            : std::string::npos;
+        const std::string dpmsBody = (dpmsPos != std::string::npos)
+            ? pfb.substr(dpmsPos, dpmsEnd == std::string::npos ? std::string::npos : (dpmsEnd - dpmsPos))
+            : std::string();
+        const std::string pfbCore = slurp(root + "/src/garnet/src/GarnetPrimaryFbCore.cpp");
+        expect(!dpmsBody.empty() &&
+               dpmsBody.find("rdna4disp_refresh_pipes(") == std::string::npos &&
+               pfb.find("void AMDGarnetPrimaryFramebuffer::finishColdWakeUnlocked(") != std::string::npos &&
+               pfbCore.find("finishColdWakeUnlocked(") != std::string::npos,
+               "applyDpmsLocked defers cold-wake pipe refresh outside fFbLock to finishColdWakeUnlocked");
+    }
     expect(life.find("s3_inspect_companion_audio") != std::string::npos &&
            life.find("\"Garnet,RunPmStatus\"") != std::string::npos &&
            life.find("evaluate_runpm_gate") != std::string::npos &&

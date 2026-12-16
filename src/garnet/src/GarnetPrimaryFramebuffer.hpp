@@ -275,7 +275,8 @@ private:
     void     syncUclkWatchdog();
     void     teardownUclkWatchdog();
     void     onUclkWatchdog();
-    IOReturn applyDpmsLocked(bool blank);
+    IOReturn applyDpmsLocked(bool blank, bool *coldWokeOut = nullptr, bool *coldHdrActiveOut = nullptr);
+    void     finishColdWakeUnlocked(GarnetDriver *driver, bool hdrActive);
     void     acquireIdleSleepAssertionIfNeeded();
     void     releaseIdleSleepAssertion();
     static void uclkWatchdogTrampoline(OSObject *target, IOTimerEventSource *sender);

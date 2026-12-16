@@ -1940,15 +1940,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         const bool wasBlank = fDpmsBlanked;
         fPowerState = next;
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
+        bool dpmsColdWoke = false;
+        bool dpmsColdHdrActive = false;
         IOReturn rc = kIOReturnSuccess;
         if (hwAllowed) {
-            rc = applyDpmsLocked(blank);
+            rc = applyDpmsLocked(blank, &dpmsColdWoke, &dpmsColdHdrActive);
         } else {
             fDpmsBlanked = blank;
             __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {
+            if (dpmsColdWoke) {
+                GarnetDriver *drv = retainOwnerDriver();
+                finishColdWakeUnlocked(drv, dpmsColdHdrActive);
+                if (drv) drv->release();
+            }
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
@@ -2098,15 +2105,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
             garnet_primary_fb_transitions_blocked(),
             true);
+        bool dpmsColdWoke = false;
+        bool dpmsColdHdrActive = false;
         IOReturn rc = kIOReturnSuccess;
         if (hwAllowed) {
-            rc = applyDpmsLocked(blank);
+            rc = applyDpmsLocked(blank, &dpmsColdWoke, &dpmsColdHdrActive);
         } else {
             fDpmsBlanked = blank;
             __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {
+            if (dpmsColdWoke) {
+                GarnetDriver *drv = retainOwnerDriver();
+                finishColdWakeUnlocked(drv, dpmsColdHdrActive);
+                if (drv) drv->release();
+            }
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
