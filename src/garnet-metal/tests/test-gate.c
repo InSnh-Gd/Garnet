@@ -20,6 +20,7 @@ typedef struct {
     uint32_t    grnt_flags;
     uint32_t    grnt_abi_major;
     uint32_t    grnt_abi_minor;
+    uint32_t    grnt_kext_build;
     uint32_t    grnt_vmid;
     uint32_t    grnt_pressure_level;
     uint32_t    grnt_pressure_permille;
@@ -64,8 +65,9 @@ static int fake_grnt_call(void *ctx, uint32_t sel,
         }
         if (!out_s || !out_cnt || *out_cnt < 4u) return -1;
         uint32_t maj = c->grnt_abi_major ? c->grnt_abi_major : GM_GRNT_ABI_VERSION;
+        uint32_t build = c->grnt_kext_build ? c->grnt_kext_build : 2026u;
         out_s[0] = (uint64_t)maj | ((uint64_t)c->grnt_abi_minor << 16);
-        out_s[1] = 2026u;
+        out_s[1] = build;
         out_s[2] = 64u;
         out_s[3] = c->grnt_vmid;
         *out_cnt = 4u;
@@ -269,6 +271,19 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     ctx.grnt_pressure_level = 99u; /* unknown level clamps fail-closed to CRITICAL */
     assert(gm_gate_probe_grnt(&plat, &probe));
     assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_CRITICAL);
+
+    /* Fail closed on stale 0.2.6b3 (build 206) kext or stale GarnetAccel without DisplayPipe scanout. */
+    ctx.grnt_kext_build = 206u;
+    assert(!gm_gate_probe_grnt(&plat, &probe));
+    ctx.grnt_kext_build = GM_GRNT_MIN_KEXT_BUILD;
+    assert(gm_gate_probe_grnt(&plat, &probe));
+    assert(probe.kext_build == GM_GRNT_MIN_KEXT_BUILD);
+    assert(!gm_gate_kext_build_compatible(true, 206u, true, true, true));
+    assert(!gm_gate_kext_build_compatible(true, 206u, false, false, false));
+    assert(!gm_gate_kext_build_compatible(true, 207u, true, true, false));
+    assert(gm_gate_kext_build_compatible(true, 207u, true, true, true));
+    assert(gm_gate_kext_build_compatible(true, 207u, false, true, false));
+    assert(gm_gate_kext_build_compatible(false, 0u, true, false, false));
 
     unlink(primary_kill);
     unlink(deny_path);

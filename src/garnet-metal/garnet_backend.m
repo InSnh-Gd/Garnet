@@ -597,11 +597,9 @@ GARNET_INTERNAL BOOL rdna4_allow(void) {
 }
 
 #ifdef __APPLE__
-static int gm_darwin_reg_display_active(uint32_t port) {
-    if (!port) return -1;
-    CFTypeRef val = IORegistryEntryCreateCFProperty((io_registry_entry_t)port,
-                                                    CFSTR("Garnet,DisplayActive"),
-                                                    kCFAllocatorDefault, 0);
+static int gm_darwin_reg_bool_prop(io_registry_entry_t entry, CFStringRef key) {
+    if (!entry) return -1;
+    CFTypeRef val = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
     if (!val) return -1;
     int res = -1;
     if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
@@ -613,6 +611,26 @@ static int gm_darwin_reg_display_active(uint32_t port) {
     }
     CFRelease(val);
     return res;
+}
+
+static BOOL gm_darwin_reg_u32_prop(io_registry_entry_t entry, CFStringRef key, uint32_t *out) {
+    if (!entry || !out) return NO;
+    CFTypeRef val = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!val) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &n) && n >= 0 && n <= UINT32_MAX) {
+            *out = (uint32_t)n;
+            ok = YES;
+        }
+    }
+    CFRelease(val);
+    return ok;
+}
+
+static int gm_darwin_reg_display_active(uint32_t port) {
+    return gm_darwin_reg_bool_prop((io_registry_entry_t)port, CFSTR("Garnet,DisplayActive"));
 }
 
 static int gm_darwin_transient_grnt_call(void *ctx, uint32_t selector,
@@ -663,6 +681,54 @@ static BOOL gm_darwin_probe_grnt_snapshot(gm_grnt_probe_t *out) {
     return NO;
 }
 #endif
+
+GARNET_INTERNAL BOOL rdna4_kext_compatible_for_port(uint32_t port) {
+#ifdef __APPLE__
+    uint32_t kextBuild = 0u;
+    BOOL hasBuild = NO;
+    int dispActive = -1;
+    int dispPipeScanout = -1;
+
+    io_registry_entry_t accelEntry = (io_registry_entry_t)port;
+    BOOL ownsAccel = NO;
+    if (!accelEntry) {
+        io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetAccelerator"));
+        if (svc != IO_OBJECT_NULL) {
+            accelEntry = (io_registry_entry_t)svc;
+            ownsAccel = YES;
+        }
+    }
+    if (accelEntry) {
+        hasBuild = gm_darwin_reg_u32_prop(accelEntry, CFSTR("Garnet,KextBuild"), &kextBuild);
+        dispActive = gm_darwin_reg_bool_prop(accelEntry, CFSTR("Garnet,DisplayActive"));
+        dispPipeScanout = gm_darwin_reg_bool_prop(accelEntry, CFSTR("Garnet,DisplayPipeScanout"));
+        if (ownsAccel) IOObjectRelease(accelEntry);
+    }
+    if (!hasBuild) {
+        const char *kServices[2];
+        gm_darwin_service_order(kServices);
+        for (size_t i = 0u; i < 2u && !hasBuild; ++i) {
+            io_service_t drv = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+            if (drv != IO_OBJECT_NULL) {
+                hasBuild = gm_darwin_reg_u32_prop((io_registry_entry_t)drv, CFSTR("Garnet,Build"), &kextBuild);
+                IOObjectRelease(drv);
+            }
+        }
+    }
+
+    if (!gm_gate_kext_build_compatible(hasBuild ? true : false, kextBuild,
+                                       rdna4_is_ws() ? true : false,
+                                       dispActive == 1,
+                                       dispPipeScanout == 1)) {
+        RDNA4LOG("incompatible kernel kext (build=%u hasBuild=%d dispActive=%d dispPipeScanout=%d; requires >= %u) — declining Metal device; update OpenCore EFI BootKC kexts",
+                 kextBuild, hasBuild ? 1 : 0, dispActive, dispPipeScanout, GM_GRNT_MIN_KEXT_BUILD);
+        return NO;
+    }
+#else
+    (void)port;
+#endif
+    return YES;
+}
 
 GARNET_INTERNAL BOOL rdna4_headless(uint32_t port) {
     static BOOL v = YES;

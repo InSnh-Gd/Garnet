@@ -352,13 +352,17 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
 
     const uint32_t abi_major = (uint32_t)(hello_out[0] & 0xFFFFu);
     const uint32_t abi_minor = (uint32_t)((hello_out[0] >> 16) & 0xFFFFu);
+    const uint32_t kext_build = (uint32_t)hello_out[1];
     const uint64_t vmid = hello_out[3];
     if (abi_major != GM_GRNT_ABI_VERSION || vmid > 15ull) {
         return false;
     }
+    if (kext_build != 0u && kext_build < GM_GRNT_MIN_KEXT_BUILD) {
+        return false;
+    }
     out->abi_major  = abi_major;
     out->abi_minor  = abi_minor;
-    out->kext_build = (uint32_t)hello_out[1];
+    out->kext_build = kext_build;
     out->max_ibs    = (uint32_t)hello_out[2];
     out->vmid       = (uint32_t)vmid;
 

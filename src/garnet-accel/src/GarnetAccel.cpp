@@ -868,6 +868,7 @@ bool GarnetAccelerator::start(IOService *provider) {
         removeProperty("IOGLBundleName");
     }
     setProperty("Garnet,IOReport", garnet_ioreport_killed() ? "disabled" : "active");
+    setProperty("Garnet,DisplayPipeScanout", kOSBooleanTrue);
 
     registerService();
     garnet_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(this));

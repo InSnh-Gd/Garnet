@@ -794,6 +794,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_heap_reserve_capacity(uint64_t bytes, uint64_t
 GARNET_INTERNAL_EXTERN const char *garnet_getenv(const char *name);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_ws(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_allow(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_kext_compatible_for_port(uint32_t port);
 GARNET_INTERNAL_EXTERN BOOL rdna4_headless(uint32_t port);
 GARNET_INTERNAL_EXTERN rdna4dc_caps rdna4_device_caps(void);
 GARNET_INTERNAL_EXTERN rdna4dc_metal3_caps rdna4_metal3_caps(void);

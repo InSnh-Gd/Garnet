@@ -994,6 +994,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     self = [super initWithAcceleratorPort:port];
     if (!self) return nil;
     if (!rdna4_allow()) return nil;
+    if (!rdna4_kext_compatible_for_port(port)) return nil;
     [self gmInitCommonStateWithPort:port];
     if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     return self;
@@ -1003,6 +1004,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     self = [super init];
     if (!self) return nil;
     if (!rdna4_allow()) return nil;
+    if (!rdna4_kext_compatible_for_port(0u)) return nil;
     [self gmInitCommonStateWithPort:0u];
     if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     return self;

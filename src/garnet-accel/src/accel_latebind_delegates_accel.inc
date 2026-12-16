@@ -556,6 +556,7 @@ bool late_accel_start(void *self, IOService *provider) {
         ? "disabled"
         : (gLate.ioreportAvailable ? "active" : "unavailable");
     svc->setProperty("Garnet,IOReport", iorepStatus);
+    svc->setProperty("Garnet,DisplayPipeScanout", kOSBooleanTrue);
 
     svc->registerService();
     late_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(self));

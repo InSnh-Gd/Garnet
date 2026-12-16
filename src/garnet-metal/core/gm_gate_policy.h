@@ -67,6 +67,9 @@ enum {
 /* 'GRNT' user-client handshake constants (ABI 2.0). */
 #define GM_GRNT_MAGIC                  0x47524E54u
 #define GM_GRNT_ABI_VERSION            2u
+/* Minimum kernel build with IOAccelDisplayPipe kernel-driven scanout (0.2.7b1 = 207;
+ * 0.2.6b3 = 206 relied on retired userspace scanout flip selectors). */
+#define GM_GRNT_MIN_KEXT_BUILD         207u
 #define GM_GRNT_SEL_HELLO              0u
 #define GM_GRNT_SEL_QUERYINFO          1u
 #define GM_GRNT_HELLO_MINOR_CAP        (1ull << 8)
@@ -97,6 +100,23 @@ enum {
 static inline bool gm_gate_abi_at_least(uint32_t major, uint32_t minor,
                                         uint32_t req_major, uint32_t req_minor) {
     return (major > req_major) || (major == req_major && minor >= req_minor);
+}
+
+/* Fail closed when GarnetMetal.bundle is loaded against an incompatible older kext
+ * (e.g. BootKC EFI still carrying 0.2.6b3 build 206 after upgrading Data-volume bundles).
+ * Declining lets WindowServer stay on visible software compositing instead of a black screen. */
+static inline bool gm_gate_kext_build_compatible(bool has_build,
+                                                 uint32_t kext_build,
+                                                 bool is_ws,
+                                                 bool display_active,
+                                                 bool has_disp_pipe_scanout) {
+    if (has_build && kext_build < GM_GRNT_MIN_KEXT_BUILD) {
+        return false;
+    }
+    if (is_ws && display_active && !has_disp_pipe_scanout) {
+        return false;
+    }
+    return true;
 }
 
 /* Process-scoped Seatbelt latch state. */
