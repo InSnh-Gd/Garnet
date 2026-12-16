@@ -8,7 +8,7 @@
 #include "core/gm_mlx_wmma.h"
 
 #ifdef __OBJC__
-#import "garnet_metal_internal.h"
+#import "garnet_commands_internal.h"
 
 GARNET_INTERNAL BOOL gm_try_mlx_gemm_wmma(
     const gm_mlx_wmma_kernel_info_t *kinfo,

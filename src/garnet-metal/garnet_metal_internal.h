@@ -359,7 +359,7 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_v2_fn)(VkDevice dev,
 #include "garnet_icb_abi.h"
 #include "garnet_workgroup_spec.h"
 #include "garnet_mps_wmma.h"
-#include "garnet_mlx_wmma.h"
+#include "core/gm_mlx_wmma.h"
 #include "garnet_xlate.h"
 #include "garnet_radv_v021_pure.h"
 #include "garnet_rt_sbt.h"
