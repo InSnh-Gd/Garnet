@@ -211,7 +211,17 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
   - Rejected: global edge tiles under `partial_threadgroups` are not guaranteed 16×16-aligned (risking OOB faults/corrupt writes), and capped-slot batching emits a `Workgroup` barrier that deadlocks when out-of-grid simdgroups return early at entry.
 
 ### Consequences
-- Establishes a unified, zero-fork acceleration stack for native macOS ML frameworks on GFX12 Wave32 WMMA, with every optimization guarded by deterministic offline ASan+UBSan / `spirv-val` tests and explicit kill-switches; live macOS RX 9060 XT benchmark and correctness validation remains **`UNTESTED / RELEASE-BLOCKING`**.
+- Establishes a unified, zero-fork acceleration stack for native macOS ML frameworks on GFX12 Wave32 WMMA, with every optimization guarded by deterministic offline ASan+UBSan / `spirv-val` tests and explicit kill-switches.
+- **Live RX 9060 XT Verification (`2026-12-16`, macOS 26.x, AMFI ON, FS-SIP `0x0003`, `Garnet,IRQFaults = 0`)**:
+  - **Dual-track MLX Metal 3 GFX12 WMMA** (`GARNET_MLX_WMMA=1` default-ON outside WindowServer + `metal2vulkan` `1613af7d9` compiler `BlockMMA` unroll / `<64>-><2>-><64>` shuffle-bridge coalescing emitting `4× OpCooperativeMatrixMulAddKHR` on live `steel_gemm_fused` bitcode + `GarnetDevice::architecture` returning `amdgpu_gfx12` when `[MTLIOAccelDevice architecture].name` is `"Unknown"`):
+    - `20× 2048³` `float16`: `93.13 ms` (`3.69 TFLOP/s` scalar) -> **`12.79 ms` (`26.86 TFLOP/s`, 7.3×)**, 2-step chained `max_err = 0.000012`.
+    - `20× 2048³` `bfloat16`: `75.46 ms` (`4.55 TFLOP/s` scalar) -> **`10.56 ms` (`32.55 TFLOP/s`, 7.1×)**, 2-step chained `max_err = 0.000245`.
+    - `20× 4096³` `float16`: **`72.66 ms` (`37.83 TFLOP/s`, ~10.3×)**, 2-step chained `max_err = 0.000016`.
+    - `20× 4096³` `bfloat16`: **`71.75 ms` (`38.31 TFLOP/s`, ~8.5×)**, 2-step chained `max_err = 0.000575`.
+    - `float32`: untouched exact FP32 (`62.59 ms` / `5.49 TFLOP/s`, `max_err = 0.000001`).
+    - Unaligned (`643×517×389`) and `NN/NT/TN/TT` variants verified exact (`max_err <= 0.000365` FP16 / `<= 0.003906` BF16).
+    - `GARNET_MLX_WMMA=0` kill-switch cleanly falls back to the `metal2vulkan` translated shader (`OpCooperativeMatrixMulAddKHR=4`).
+  - `gm_hazard` / `gm_pretranslate` / FP8 WMMA on the cutting-edge `0.3.0` branch remain **`UNTESTED / RELEASE-BLOCKING`** until full `0.3.0` silicon sign-off.
 
 ---
 
@@ -220,3 +230,4 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
 - `2026-12-14`: Added Decision 9 documenting GFX12 bare-metal graphics queue non-preemption and MES-before-CP teardown / `CP_STAT` bit-31 idle masking.
 - `2026-12-15`: Added Decision 10 documenting the native Apple MLX + CoreML/MPS GFX12 WMMA strategy (rejecting a Vulkan `llama.cpp` detour) and the `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` tail `partial_threadgroups` + native FP8 co-design.
+- `2026-12-16`: Recorded live RX 9060 XT MLX Metal 3 GFX12 WMMA benchmark results (`37.83 TFLOP/s` FP16 / `38.31 TFLOP/s` BF16 at `4096³`, `architecture = amdgpu_gfx12`, `0` faults) and MLX 0.32+ suffix + BDA push-slot matching fix.

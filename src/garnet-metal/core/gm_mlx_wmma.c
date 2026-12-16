@@ -159,7 +159,25 @@ bool gm_mlx_wmma_classify_kernel(
     if (!gm_mlx_parse_u16_tag(&p, "_bk", 8u, 256u, &bk)) return false;
     if (!gm_mlx_parse_u16_tag(&p, "_wm", 1u, 16u, &wm)) return false;
     if (!gm_mlx_parse_u16_tag(&p, "_wn", 1u, 16u, &wn)) return false;
-    if (*p != '\0') return false;
+    if (*p != '\0') {
+        /* MLX 0.32+ embeds specialized boolean flags directly in the kernel name suffix.
+         * Accept ONLY pure dense GEMM (`has_batch_n`, `use_out_source_n`, `do_axpby_n`)
+         * with any `{t,n}` alignment combination; fail closed on all other suffixes. */
+        static const char kPureSuffix[] = "_has_batch_n_use_out_source_n_do_axpby_n_align_M_";
+        if (strncmp(p, kPureSuffix, sizeof(kPureSuffix) - 1u) != 0) return false;
+        p += sizeof(kPureSuffix) - 1u;
+        if (p[0] != 't' && p[0] != 'n') return false;
+        p += 1;
+        static const char kAlignN[] = "_align_N_";
+        if (strncmp(p, kAlignN, sizeof(kAlignN) - 1u) != 0) return false;
+        p += sizeof(kAlignN) - 1u;
+        if (p[0] != 't' && p[0] != 'n') return false;
+        p += 1;
+        static const char kAlignK[] = "_align_K_";
+        if (strncmp(p, kAlignK, sizeof(kAlignK) - 1u) != 0) return false;
+        p += sizeof(kAlignK) - 1u;
+        if ((p[0] != 't' && p[0] != 'n') || p[1] != '\0') return false;
+    }
 
     /* 2. Explicit function-constant gate (if supplied): reject fused epilogue & broadcast batch. */
     if (fc_flags && fc_flags->has_explicit_fcs) {
@@ -169,11 +187,13 @@ bool gm_mlx_wmma_classify_kernel(
 
     /* 3. Strict ABI v4 bind-plan proof:
      *    Pure dense `steel_gemm_fused` (use_out_source=false, has_batch=false) MUST bind
-     *    EXACTLY storage buffer slots {0 (A), 1 (B), 3 (D), 4 (GEMMParams)}.
-     *    Any presence of slot 2 (C), slot 5 (GEMMAddMMParams), slot 6 (batch_shape),
-     *    slot 7 (batch_strides), bindless heap, or extra resource fails closed. */
+     *    EXACTLY buffer slots {0 (A), 1 (B), 3 (D), 4 (GEMMParams)} across set0 storage
+     *    descriptors and/or 64-bit PhysicalStorageBuffer BDA push fields (`SLOT_GUEST_BASE`,
+     *    `SLOT_BOUNDS`, `SLOT_BIND_OFFSET`). Any presence of slot 2 (C), slot 5
+     *    (GEMMAddMMParams), slot 6/7 (batch_shape/strides), bindless heap, argument table,
+     *    or texture/extra resource fails closed. */
     if (plan->uses_bindless_heap || plan->needs_zero_address ||
-        plan->uses_multi_level_rt || plan->nset0 == 0u) {
+        plan->uses_multi_level_rt) {
         return false;
     }
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
@@ -189,6 +209,23 @@ bool gm_mlx_wmma_classify_kernel(
             return false;
         }
         slot_mask |= (1u << b->slot_index);
+    }
+    for (uint32_t i = 0u; i < sp->npush; ++i) {
+        const rdna4x_v4_push_entry_t *pf = &sp->push[i];
+        switch (pf->kind) {
+        case RDNA4X_V4_PF_SLOT_GUEST_BASE:
+        case RDNA4X_V4_PF_SLOT_BOUNDS:
+        case RDNA4X_V4_PF_SLOT_BIND_OFFSET:
+            if (pf->slot_stage != RDNA4X_V4_STAGE_KERNEL || pf->slot_index >= 31u)
+                return false;
+            slot_mask |= (1u << pf->slot_index);
+            break;
+        case RDNA4X_V4_PF_DISPATCH_REGION:
+        case RDNA4X_V4_PF_PRIVATE_ARENA_ADDR:
+            break;
+        default:
+            return false;
+        }
     }
     const uint32_t kExpectedSlots = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
     if (slot_mask != kExpectedSlots) return false;

@@ -158,6 +158,52 @@ static void test_classify_kernel(void) {
     assert(gm_mlx_wmma_classify_kernel(
         "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2", &clean, &fc, &info) == true);
 
+    /* Accept MLX 0.32+ explicit suffix with pure dense flags and any align_{M,N,K} combo. */
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_t",
+        &clean, NULL, &info) == true);
+    assert(info.eligible == 1u && info.dtype == GM_MLX_WMMA_DTYPE_FP16);
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nt_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_n_align_M_n_align_N_t_align_K_n",
+        &clean, NULL, &info) == true);
+    assert(info.eligible == 1u && info.dtype == GM_MLX_WMMA_DTYPE_BF16 && info.trans_b == 1u);
+
+    /* Reject MLX 0.32+ suffix when has_batch, use_out_source, or do_axpby is true. */
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_t_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_t",
+        &clean, NULL, &info) == false);
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_t_do_axpby_n_align_M_t_align_N_t_align_K_t",
+        &clean, NULL, &info) == false);
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_t_align_M_t_align_N_t_align_K_t",
+        &clean, NULL, &info) == false);
+
+    /* Accept BDA push-constant buffer bindings: set0={4} + push={0,1,3}, and set0={} + push={0,1,3,4}. */
+    rdna4x_v4_bind_plan_t bda_mix = make_mlx_plan(1u << 4u);
+    bda_mix.stages[0].npush = 3u;
+    bda_mix.stages[0].push[0] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 0u };
+    bda_mix.stages[0].push[1] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 1u };
+    bda_mix.stages[0].push[2] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 3u };
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_t",
+        &bda_mix, NULL, &info) == true);
+
+    rdna4x_v4_bind_plan_t bda_all = make_mlx_plan(0u);
+    bda_all.stages[0].npush = 4u;
+    bda_all.stages[0].push[0] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 0u };
+    bda_all.stages[0].push[1] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 1u };
+    bda_all.stages[0].push[2] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 3u };
+    bda_all.stages[0].push[3] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 4u };
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2", &bda_all, NULL, &info) == true);
+
+    /* Reject extra BDA slot 2 (epilogue C buffer) in push constants. */
+    bda_mix.stages[0].npush = 4u;
+    bda_mix.stages[0].push[3] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 2u };
+    assert(gm_mlx_wmma_classify_kernel(
+        "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2", &bda_mix, NULL, &info) == false);
+
     /* Reject bindless heap. */
     rdna4x_v4_bind_plan_t bindless = clean;
     bindless.uses_bindless_heap = 1u;

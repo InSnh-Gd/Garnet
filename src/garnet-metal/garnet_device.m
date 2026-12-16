@@ -1133,7 +1133,9 @@ static BOOL gm_device_mock_or_test_mode(void) {
         id native = ((id (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, @selector(architecture));
         if (native && [native respondsToSelector:@selector(name)]) {
             id nm = ((id (*)(id, SEL))objc_msgSend)(native, @selector(name));
-            if ([nm isKindOfClass:NSString.class] && [(NSString *)nm length] > 0u) {
+            if ([nm isKindOfClass:NSString.class] &&
+                [(NSString *)nm length] > 0u &&
+                [(NSString *)nm caseInsensitiveCompare:@"Unknown"] != NSOrderedSame) {
                 return native;
             }
         }
