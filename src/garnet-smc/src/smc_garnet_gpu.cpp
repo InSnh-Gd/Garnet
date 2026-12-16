@@ -529,13 +529,18 @@ extern "C" kern_return_t smc_garnet_gpu_kmod_start(kmod_info_t *, void *) {
         } else {
             SYSLOG("gsmc", "Lilu refused plugin load (%d)", static_cast<int>(error));
         }
+        // Always release Lilu's global access lock; leaking it deadlocks every subsequent Lilu plugin at early boot.
+        lilu.releaseAccess();
     } else {
         SYSLOG("gsmc", "Lilu requestAccess failed (%d)", static_cast<int>(error));
     }
 
+    if (checkKernelArgument("-vsmcdbg") || checkKernelArgument("-liludbgall")) {
+        ADDPR(debugEnabled) = true;
+    }
     return KERN_SUCCESS;
 }
 
 extern "C" kern_return_t smc_garnet_gpu_kmod_stop(kmod_info_t *, void *) {
-    return KERN_FAILURE;
+    return gPluginAllowed ? KERN_FAILURE : KERN_SUCCESS;
 }
