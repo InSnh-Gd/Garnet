@@ -10,6 +10,7 @@
  */
 #include "garnet_metal_internal.h"
 #include "garnet_commands_internal.h"
+#include "garnet_mlx_wmma.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_mps_wmma_spv.h"

@@ -6,7 +6,7 @@
  * never active in WindowServer (M4EX06), falls back transparently to the
  * translated compute pipeline on any cap/binding/shape/epilogue mismatch.
  */
-#include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_mlx_wmma.h"
 #include "mlx-wmma/garnet_mlx_wmma_spv.h"
 #include <pthread.h>
