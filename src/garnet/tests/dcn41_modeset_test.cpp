@@ -1980,9 +1980,11 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((2160u << 16) | 1920u));
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp1] == ((2160u << 16) | 1920u));
 
-		// Dual DSCC engines (DSC2 + DSC3) enabled with OPTC 2:1 combine + 21-seg DET split.
+		// Dual DSCC engines (DSC2 + DSC3) enabled with per-engine PIC_WIDTH = 1920, OPTC 2:1 combine + 21-seg DET split.
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 3u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + 2u * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + 3u * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
 		assert(mock.regs[kSeg1 + rdna4modeset::seg1DscClkDtoParam(2u)] == ((1u << 16u) | 1u));
 		assert(mock.regs[kSeg1 + rdna4modeset::kSeg1DscClk3DtoParam] == ((1u << 16u) | 1u));
 		// Sibling OTG0 DPDTO0_INT=1 in OTG_PIXEL_RATE_DIV (0x006f) must remain intact (never clobbered by DSC3).

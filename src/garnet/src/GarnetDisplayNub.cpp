@@ -514,12 +514,14 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 
 	GarnetDriver *owner = nullptr;
 	uint32_t pipe = 0xFFFFFFFFu;
+	uint32_t dispIdx = 0u;
 	bool online = false;
 	bool hdrLocked = false;
 	IOLockLock(gNubLock);
 	if (nub_owned_locked(this, nullptr) && fSnapValid && fOwner) {
 		online = true;
 		pipe = fSnap.otg;
+		dispIdx = fSlotIndex;
 		hdrLocked = fHdrActive;
 		owner = fOwner;
 		owner->retain();
@@ -534,6 +536,15 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 		return kIOReturnNotPermitted;
 	}
 
+	uint32_t gammaPipes[2] { pipe, 0xFFFFFFFFu };
+	uint32_t gammaPipeCount = 1u;
+	rdna4dcn::SecondarySlotLinkInfo linkInfo {};
+	if (dispIdx >= 1u && rdna4dcn::querySecondarySlotLinkInfo(dispIdx, &linkInfo) &&
+	    linkInfo.odmCombined && linkInfo.partnerPipe < DCN41_NUM_PIPES &&
+	    linkInfo.partnerPipe != pipe) {
+		gammaPipes[gammaPipeCount++] = linkInfo.partnerPipe;
+	}
+
 	dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
 	if (req->kind == GARNET_DISP_GAMMA_TABLE) {
 		if (dcn41_gamma_validate_table(req->channelCount, req->dataCount, req->dataWidth, req->data) != DCN41_GAMMA_OK) {
@@ -543,8 +554,9 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 		if (rdna4dcn::bind(owner) == 0u) {
 			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
 			if (txn.ok) {
-				st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
-				    pipe, req->channelCount, req->dataCount, req->dataWidth, req->data, true);
+				st = garnet::dcn::sharedDisplayGammaController().applyGammaTableForPipes(
+				    gammaPipes, gammaPipeCount, req->channelCount, req->dataCount,
+				    req->dataWidth, req->data, true);
 			}
 		}
 	} else if (req->kind == GARNET_DISP_GAMMA_CLUT) {
@@ -596,8 +608,8 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 		if (rdna4dcn::bind(owner) == 0u) {
 			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
 			if (txn.ok) {
-				st = garnet::dcn::sharedDisplayGammaController().applyClut(
-				    pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+				st = garnet::dcn::sharedDisplayGammaController().applyClutForPipes(
+				    gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
 			}
 		}
 		if (staging) IOFree(staging, kStagingBytes);

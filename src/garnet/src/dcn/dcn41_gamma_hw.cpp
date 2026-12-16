@@ -558,8 +558,9 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10Active(uint32_t pipe, bool 
 
     dcn41_gamma_status_t res = DCN41_GAMMA_OK;
     if (!st.quiesced) {
-        if (hdr10Active && !wasHdr) {
-            // Entering HDR10: cleanly bypass SDR OGAM/CSC so PQ transfer is untouched.
+        if (hdr10Active && (!wasHdr || (!st.hdr10_fp16_active && hasMmioLocked()))) {
+            // Entering HDR10 (or re-enforcing after a modeset): cleanly bypass SDR OGAM/CSC
+            // so PQ transfer is untouched.
             res = forceBypassLocked(pipe);
         } else if (!hdr10Active && wasHdr) {
             if (wasFp16 && hasMmioLocked()) {
@@ -735,6 +736,120 @@ dcn41_gamma_status_t DisplayGammaController::resetForHpdReconnect(uint32_t pipe)
         st.csc_black = false;
     }
     st.hpd_resets++;
+    unlock();
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::applyGammaTableForPipes(const uint32_t *pipes,
+                                                                     uint32_t pipeCount,
+                                                                     uint32_t channelCount,
+                                                                     uint32_t dataCount,
+                                                                     uint32_t dataWidth,
+                                                                     const void *data,
+                                                                     bool syncToVbl) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        const dcn41_gamma_status_t st =
+            applyGammaTable(pipes[i], channelCount, dataCount, dataWidth, data, syncToVbl);
+        if (st != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = st;
+    }
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::applyClutForPipes(const uint32_t *pipes,
+                                                               uint32_t pipeCount,
+                                                               const dcn41_clut_entry_t *entries,
+                                                               uint32_t entryCount) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        const dcn41_gamma_status_t st = applyClut(pipes[i], entries, entryCount);
+        if (st != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = st;
+    }
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::setHdr10ActiveForPipes(const uint32_t *pipes,
+                                                                    uint32_t pipeCount,
+                                                                    bool hdr10Active) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        const dcn41_gamma_status_t st = setHdr10Active(pipes[i], hdr10Active);
+        if (st != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = st;
+    }
+    if (!hdr10Active && pipeCount > 1u && pipes[0] < DCN41_GAMMA_MAX_PIPES) {
+        lock();
+        const dcn41_gamma_pipe_state_t &lead = fPipes[pipes[0]];
+        for (uint32_t i = 1u; i < pipeCount; ++i) {
+            const uint32_t p = pipes[i];
+            if (p >= DCN41_GAMMA_MAX_PIPES || p == pipes[0]) continue;
+            dcn41_gamma_pipe_state_t &dst = fPipes[p];
+            if (lead.ogam_valid && !dst.ogam_valid) {
+                copy_bytes(&dst.last_pwl, &lead.last_pwl, sizeof(dcn41_gamma_pwl_t));
+                dst.ogam_valid = true;
+                if (!dst.quiesced && hasMmioLocked()) {
+                    const dcn41_gamma_status_t pr = programOgamLocked(p, dst.last_pwl);
+                    if (pr != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = pr;
+                }
+            }
+            if (lead.csc_valid && !dst.csc_valid) {
+                copy_bytes(&dst.last_csc, &lead.last_csc, sizeof(dcn41_csc_encoded_t));
+                dst.csc_valid = true;
+                if (!dst.quiesced && hasMmioLocked()) {
+                    const dcn41_gamma_status_t pr = programCscLocked(p, dst.last_csc);
+                    if (pr != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = pr;
+                }
+            }
+        }
+        unlock();
+    }
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::syncTransitionForPipes(const uint32_t *pipes,
+                                                                    uint32_t pipeCount,
+                                                                    bool reconnect) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        const dcn41_gamma_status_t st = reconnect ? resetForHpdReconnect(pipes[i])
+                                                  : restorePipeAfterResume(pipes[i]);
+        if (st != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = st;
+    }
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::releaseOdmPartner(uint32_t partnerPipe) {
+    if (partnerPipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[partnerPipe];
+    const bool wasFp16 = st.hdr10_fp16_active;
+    st.hdr10_active = false;
+    st.hdr10_fp16_active = false;
+    st.ogam_valid = false;
+    st.csc_valid = false;
+    st.ogam_black = false;
+    st.csc_black = false;
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    if (!st.quiesced) {
+        if (wasFp16 && hasMmioLocked()) {
+            res = programHdrMultLocked(partnerPipe, DCN41_CM_HDR_MULT_ONE, /*clearCmBypass=*/false);
+        }
+        const dcn41_gamma_status_t bp = forceBypassLocked(partnerPipe);
+        if (bp != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = bp;
+    }
     unlock();
     return res;
 }

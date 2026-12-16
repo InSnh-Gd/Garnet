@@ -2953,8 +2953,9 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 	       "FRL+DSC -> FRL uncompressed tears down DSCRM, DSC_TOP, DSCCLK DTO, and OPTC_DSC_MODE");
 
 	// 3. Dynamic Dual-DSC / 2:1 ODM (>4 slices, e.g. 4K240 10bpc HDR10 on 8-slice FRL6 sink):
-	//    Zero monitor hardcoding; programs DSC0 + partner DSC1, HDMI_TB_ENC_PIXEL_FORMAT.DSC_MODE=2,
-	//    HDMI_STREAM_ENC_FIFO_CTRL0.COMP_FMT=1, and 2-segment OPTC_DATA_SOURCE_SELECT, then tears down cleanly.
+	//    Zero monitor hardcoding; programs DSC0 + partner DSC1 with per-engine picWidth/2 (1920),
+	//    full 3840 in CVTEM EMP PPS, HDMI_TB_ENC_PIXEL_FORMAT.DSC_MODE=1 (444), FIFO COMP_FMT=0,
+	//    OTG_V_SYNC_A_CNTL.OTG_V_SYNC_MODE=1, CVTEM line=2/EMP=0 (0x00020002), and 2-segment OPTC.
 	const auto t4k240 = make_timing(3840u, 2160u, 160u, 160u, 2227200000ULL);
 	rdna4hdmiauto::HdmiSinkCaps sink8sl = sinkDsc;
 	sink8sl.dscMaxSlicesCode = 4u; // up to 8 slices @ 340 MHz/slice -> 4K240 (2227 MHz) requires 8 slices!
@@ -2978,25 +2979,39 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 	       resDual.dscConfigured && resDual.odmCombined && resDual.cvtemUploaded && resDual.cvtemNewCleared &&
 	       !hwDual.sawHazard && !hwDual.sawDisallowed,
 	       "Dual-DSC 2:1 ODM 8-slice FRL6+DSC modeset succeeds cleanly within allowlist");
+	const uint32_t dsc0Pps2 = hwDual.regs[seg2 + rdna4modeset::kSeg2Dscc0Pps0 + 2u];
+	const uint32_t dsc1Pps2 = hwDual.regs[seg2 + rdna4modeset::kSeg2Dscc0Pps0 + rdna4modeset::kSeg2DscStride + 2u];
+	// Wire CVTEM EMP Packet 0 (VPG4 slot 4): header[0..3]=dw0, PB0..PB6 (7 EMP header bytes), PPS starts at byte 11.
+	// PPS[8..9] (pic_width big-endian) lives at packet bytes 19..20 (dw4 byte 3 = 0x0F, dw5 byte 0 = 0x00 -> 3840).
+	const uint32_t empWirePicW =
+	    (((hwDual.vpg4Slots[4][4] >> 24u) & 0xFFu) << 8u) | (hwDual.vpg4Slots[4][5] & 0xFFu);
 	expect((hwDual.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT] & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
-	       (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
-	       (hwDual.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0] & DCN41_HDMI_SE_FIFO_COMP_FMT_MASK) != 0u &&
+	       (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
+	       (hwDual.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0] &
+	        (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+	           DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Otg0VSyncACntl] & (1u << 8u)) != 0u &&
+	       hwDual.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 2u] == 0x00020002u &&
+	       hwDual.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 3u] == 0x00020002u &&
+	       hwDual.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 4u] == 0x00020002u &&
+	       (dsc0Pps2 & 0xFFFFu) == 1920u && (dsc1Pps2 & 0xFFFFu) == 1920u && empWirePicW == 3840u &&
 	       (hwDual.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel] & 3u) == rdna4modeset::kOptcNumSeg2 &&
 	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 0u] & 1u) == 1u &&
 	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 1u] & 1u) == 1u,
-	       "Dual-DSC 2:1 ODM sets TB DSC_MODE=2, FIFO COMP_FMT=1, 2-seg OPTC, and both DSC0+DSC1 engines");
+	       "Dual-DSC 2:1 ODM sets DSC_MODE=1, FIFO COMP_FMT=0, OTG_V_SYNC_MODE=1, CVTEM line=2/EMP=0, DSC0/1 PPS2=1920, wire PPS=3840");
 
-	// Switch Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL: tears down BOTH DSC0 & DSC1 and restores 1-segment OPTC.
+	// Switch Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL: tears down BOTH DSC0 & DSC1, clears OTG_V_SYNC_MODE, and restores 1-segment OPTC.
 	const HdmiPriorLink priorDual { HdmiTransport::HdmiFrl, 2227200u, 10u, 0u, resDual.trainedFrlRate, true };
 	hwDual.activeFramePeriodUs = 6250ULL;
 	hwDual.frlStepCursor = 0u;
 	hwDual.frlScript = { { 0x00u, 0x00u } };
 	const auto resExitDual = switch_hdmi_mode(hwDual.iface(), route, t4k160, uncompPlan, priorDual, avi);
 	expect(resExitDual.status == HdmiSwitchStatus::Ok && !resExitDual.odmCombined && !resExitDual.dscConfigured &&
+	       (hwDual.regs[seg2 + rdna4modeset::kSeg2Otg0VSyncACntl] & (1u << 8u)) == 0u &&
 	       (hwDual.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel] & 3u) == rdna4modeset::kOptcNumSeg1 &&
 	       hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 0u] == 0u &&
 	       hwDual.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 1u] == 0u,
-	       "Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL disables both DSC0 & DSC1 and restores 1-segment OPTC");
+	       "Dual-DSC 2:1 ODM -> 1:1 uncompressed FRL disables DSC0/1, clears OTG_V_SYNC_MODE, and restores 1-segment OPTC");
 
 	// 4. Early-boot transient SCDC NACK burst (up to 800 ms, e.g. 80 x 10ms) on stage=flt-ready off=0x40
 	//    must recover cleanly on Attempt 1 without rolling back the FRL modeset.
@@ -3062,12 +3077,22 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 				sawDto2Disable = true;
 			}
 		}
+		const uint32_t dsc2Pps2 = hwSec.regs[seg2 + rdna4modeset::kSeg2Dscc0Pps0 + 2u * rdna4modeset::kSeg2DscStride + 2u];
+		const uint32_t dsc3Pps2 = hwSec.regs[seg2 + rdna4modeset::kSeg2Dscc0Pps0 + 3u * rdna4modeset::kSeg2DscStride + 2u];
 		expect(resSecDual.status == HdmiSwitchStatus::Ok && !resSecDual.rolledBack &&
 		       resSecDual.dscConfigured && resSecDual.odmCombined && resSecDual.partnerPipe == 3u &&
 		       !hwSec.otgClkOnDuringDpDtoWrite && sawOtg2ClkGateOff && sawDto2Disable &&
 		       (src2 & 3u) == rdna4modeset::kOptcNumSeg2 &&
 		       ((src2 >> 16u) & 0xFu) == 2u && ((src2 >> 20u) & 0xFu) == 3u &&
 		       mem2 == 0x50u && wid2 == ((1920u) | (480u << 16u)) &&
+		       (dsc2Pps2 & 0xFFFFu) == 1920u && (dsc3Pps2 & 0xFFFFu) == 1920u &&
+		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0VSyncACntl + otg2] & (1u << 8u)) != 0u &&
+		       (hwSec.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT] & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
+		           (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
+		       (hwSec.regs[seg3 + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0] &
+		        (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+		           DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK &&
+		       hwSec.regs[seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 2u] == 0x00020002u &&
 		       hwSec.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otg2] == 1u &&
 		       hwSec.regs[seg1 + rdna4modeset::seg1DscClkDtoParam(2u)] == ((1u << 16u) | 1u) &&
 		       hwSec.regs[seg1 + rdna4modeset::kSeg1DscClk3DtoParam] == ((1u << 16u) | 1u) &&
@@ -3076,7 +3101,7 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 2u] & 1u) == 1u &&
 		       (hwSec.regs[seg2 + rdna4modeset::kSeg2Dscrm0Forward + 3u] & 1u) == 1u &&
 		       (hwSec.regs[hubp3CntlReg] & 1u) == 1u,
-		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC gates OTG2/DP_DTO2, sets MEM=0x50, WID=1920|(480<<16), DSCCLK3=0x0045 without clobbering OTG_PIXEL_RATE_DIV, and keeps HUBP3 blanked");
+		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC sets DSC2/3 PPS2=1920, V_SYNC_MODE=1, DSC_MODE=1, COMP_FMT=0, CVTEM line=2/EMP=0, MEM=0x50, WID=1920|(480<<16), DSCCLK3=0x0045");
 
 		// Live HPO FRL HDR10 toggle via sync_hdmi_hdr10_signaling must target HPO VPG4 (not DIO).
 		rdna4modeset::Hw msHw {};

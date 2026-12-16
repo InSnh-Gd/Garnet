@@ -570,6 +570,94 @@ void testOdm8SliceDscBlankingEnvelope() {
 	assert(maxOdm > 2000000000ULL);
 }
 
+void testOdmDualDscPpsAndOptcVsync() {
+	constexpr uint32_t kSeg1 = 0x00c0u;
+	constexpr uint32_t kSeg2 = 0x34c0u;
+	struct DualDscHw {
+		std::unordered_map<uint32_t, uint32_t> regs;
+		uint32_t vpgIdx { 0u };
+		uint8_t slotData[15][36] {};
+		uint32_t dig { 2u };
+	} st;
+	const uint32_t otg = 2u;
+	const uint32_t partner = 3u;
+	const uint32_t dig = 2u;
+	const uint32_t odmOff = otg * rdna4modeset::kSeg2OdmStride;
+	const uint32_t otgOff = otg * rdna4modeset::kSeg2OtgStride;
+	st.regs[kSeg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] = 1920u;
+	st.regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncACntl + otgOff] = 0x00000001u;
+	st.regs[kSeg2 + rdna4modeset::kSeg2Vpg0MemPwr + dig * rdna4modeset::kSeg2DigStride] = 0u;
+	st.regs[kSeg1 + rdna4modeset::kSeg1DscClkDtoCtrl] = 0u;
+
+	rdna4modeset::Hw hw {};
+	hw.cookie = &st;
+	hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+		auto *s = static_cast<DualDscHw *>(c);
+		const uint32_t a = (seg == 1u ? kSeg1 : kSeg2) + off;
+		return s->regs.count(a) ? s->regs[a] : 0u;
+	};
+	hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+		auto *s = static_cast<DualDscHw *>(c);
+		const uint32_t a = (seg == 1u ? kSeg1 : kSeg2) + off;
+		s->regs[a] = val;
+		const uint32_t db = s->dig * rdna4modeset::kSeg2DigStride;
+		if (seg == 2u && off == rdna4modeset::kSeg2Vpg0AccessCtrl + db) {
+			s->vpgIdx = val & rdna4modeset::kVpgGenericDataIndexMask;
+		} else if (seg == 2u && off == rdna4modeset::kSeg2Vpg0PacketData + db) {
+			const uint32_t slot = s->vpgIdx / 9u;
+			const uint32_t dw = s->vpgIdx % 9u;
+			if (slot < 15u && dw < 9u) {
+				s->slotData[slot][dw * 4u + 0u] = static_cast<uint8_t>(val & 0xFFu);
+				s->slotData[slot][dw * 4u + 1u] = static_cast<uint8_t>((val >> 8u) & 0xFFu);
+				s->slotData[slot][dw * 4u + 2u] = static_cast<uint8_t>((val >> 16u) & 0xFFu);
+				s->slotData[slot][dw * 4u + 3u] = static_cast<uint8_t>((val >> 24u) & 0xFFu);
+			}
+			++s->vpgIdx;
+		}
+		return true;
+	};
+	hw.delayUs = [](void *, uint32_t) {};
+
+	rdna4aux::ActiveOutput out {};
+	out.found = true;
+	out.isDp = true;
+	out.otg = otg;
+	out.dig = dig;
+	out.link = dig;
+	out.aux = 2u;
+	out.hpd = 2u;
+
+	rdna4modeset::DscParams dp8 {};
+	assert(rdna4modeset::computeDscParams(3840u, 2160u, 8u, 108u, 13u, &dp8, true, 2u, 10u, 128u));
+	// Per-engine DSCC programming in 2:1 ODM Dual-DSC uses picWidth/2 (1920) while wire PPS keeps full 3840.
+	assert(rdna4modeset::configureSingleDscEngine(hw, otg, otg, true, &dp8, 4u, dp8.picWidth / 2u));
+	assert(rdna4modeset::configureSingleDscEngine(hw, partner, partner, true, &dp8, 4u, dp8.picWidth / 2u));
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + otg * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + partner * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
+	uint8_t wirePps[128] {};
+	rdna4modeset::packDscPps128(dp8, wirePps);
+	const uint32_t dpWirePicW = (static_cast<uint32_t>(wirePps[8]) << 8u) | static_cast<uint32_t>(wirePps[9]);
+	assert(dpWirePicW == 3840u);
+
+	// Odd picWidth fails closed for 2:1 ODM Dual-DSC before touching AUX.
+	rdna4modeset::DscParams oddPic = dp8;
+	oddPic.picWidth = 3841u;
+	assert(!rdna4modeset::configureDscHardware(hw, out, true, &oddPic, partner, otg));
+
+	// DP configureOptcDsc (isHdmiFrl=false): preserves OPTC_SEGMENT_WIDTH=1920, sets sliceWidth=480, V_SYNC_MODE=0.
+	rdna4modeset::configureOptcDsc(hw, otg, true, &dp8, /*isHdmiFrl=*/false);
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] == (1920u | (480u << 16u)));
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncACntl + otgOff] & (1u << 8u)) == 0u);
+
+	// HDMI FRL configureOptcDsc (isHdmiFrl=true): sets V_SYNC_MODE=1, preserves OPTC_SEGMENT_WIDTH=1920; disable clears both.
+	rdna4modeset::configureOptcDsc(hw, otg, true, &dp8, /*isHdmiFrl=*/true);
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] == (1920u | (480u << 16u)));
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncACntl + otgOff] & (1u << 8u)) != 0u);
+	rdna4modeset::configureOptcDsc(hw, otg, false, nullptr, /*isHdmiFrl=*/true);
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2OptcWidthCtrl + odmOff] == 1920u);
+	assert((st.regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncACntl + otgOff] & (1u << 8u)) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -577,6 +665,7 @@ int main() {
 	testVscAndHdrSmdGoldenBytes();
 	testSdrExitOrderingAndAllowlist();
 	testOdm8SliceDscBlankingEnvelope();
+	testOdmDualDscPpsAndOptcVsync();
 	printf("dcn_dsc_hdr_test: ALL PASS\n");
 	return 0;
 }

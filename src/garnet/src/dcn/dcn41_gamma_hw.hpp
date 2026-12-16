@@ -93,6 +93,27 @@ public:
     void quiesceAllForS3();
     dcn41_gamma_status_t restorePipeAfterResume(uint32_t pipe);
 
+    // 2:1 ODM multi-pipe mirroring helpers (apply to lead + partner pipe symmetrically,
+    // and reset a retired partner pipe cleanly back to BYPASS when leaving 2:1 ODM).
+    dcn41_gamma_status_t applyGammaTableForPipes(const uint32_t *pipes,
+                                                 uint32_t pipeCount,
+                                                 uint32_t channelCount,
+                                                 uint32_t dataCount,
+                                                 uint32_t dataWidth,
+                                                 const void *data,
+                                                 bool syncToVbl = true);
+    dcn41_gamma_status_t applyClutForPipes(const uint32_t *pipes,
+                                           uint32_t pipeCount,
+                                           const dcn41_clut_entry_t *entries,
+                                           uint32_t entryCount);
+    dcn41_gamma_status_t setHdr10ActiveForPipes(const uint32_t *pipes,
+                                                uint32_t pipeCount,
+                                                bool hdr10Active);
+    dcn41_gamma_status_t syncTransitionForPipes(const uint32_t *pipes,
+                                                uint32_t pipeCount,
+                                                bool reconnect);
+    dcn41_gamma_status_t releaseOdmPartner(uint32_t partnerPipe);
+
     // Read a snapshot of pipe state (metadata + counters + active bank).
     bool getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const;
     // Lightweight zero-stack HDR10 state query for kernel flip paths.

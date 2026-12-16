@@ -1041,6 +1041,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             fDscSlices = 0u;
             fDscBppX16 = 0u;
             fOdmCombined = false;
+            __atomic_store_n(&fPartnerPipe, 0xFFFFFFFFu, __ATOMIC_RELEASE);
             fConsoleW = mode.timing.width;
             fConsoleH = mode.timing.height;
             fConsoleRow = pitchBytes;
@@ -1400,7 +1401,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fDscSlices       = fDscOn ? static_cast<uint8_t>(
                                             rdna4modeset::chooseDscSlicesH(timing.width, fDpcdCaps))
                                       : 0u;
-            fOdmCombined     = ar.odmCombined;
+            const uint32_t priorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
+            const uint32_t nextPartner = (ar.odmCombined && ar.partnerPipe < DCN41_NUM_PIPES && ar.partnerPipe != otg)
+                                             ? ar.partnerPipe
+                                             : 0xFFFFFFFFu;
+            fOdmCombined = (nextPartner < DCN41_NUM_PIPES);
+            __atomic_store_n(&fPartnerPipe, nextPartner, __ATOMIC_RELEASE);
+            if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner && modeLease.ensure()) {
+                (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
+            }
             fActiveOutput.isHpo  = ar.uhbrActive;
             fActiveOutput.outMux = ar.uhbrActive ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
             if (ar.uhbrActive) {
@@ -1455,7 +1464,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fDscOn       = hdmiPlan.useDsc;
             fDscSlices   = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
             fDscBppX16   = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
-            fOdmCombined = hr.odmCombined;
+            const uint32_t priorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
+            const uint32_t nextPartner = (hr.odmCombined && hr.partnerPipe < DCN41_NUM_PIPES && hr.partnerPipe != otg)
+                                             ? hr.partnerPipe
+                                             : 0xFFFFFFFFu;
+            fOdmCombined = (nextPartner < DCN41_NUM_PIPES);
+            __atomic_store_n(&fPartnerPipe, nextPartner, __ATOMIC_RELEASE);
             fHdmiPrior.transport      = hdmiPlan.transport;
             fHdmiPrior.pixelClockKhz  = hdmiPlan.pixelClockKhz;
             fHdmiPrior.bpc            = hdmiPlan.bpc;
@@ -1469,6 +1483,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                           fMaxDispClkKhz, fMaxDppClkKhz, &modeLease };
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
                 planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
+                if (planeOk && nextPartner < DCN41_NUM_PIPES) {
+                    planeOk = rdna4modeset::programPlaneFormat(pHw, nextPartner, static_cast<int32_t>(depth));
+                }
+                if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
+                    (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
+                }
             }
             if (!planeOk) {
                 RDNA4LOG("primary-fb: HDMI modeset plane format program failed otg=%u depth=%d",
@@ -1596,17 +1616,22 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     }
     if (outHdrActive) *outHdrActive = fHdrActive;
 
-    // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC so SDR gamma never corrupts HDR10 PQ.
+    // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC (mirroring 2:1 ODM partner pipe)
+    // so SDR gamma never corrupts HDR10 PQ.
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     if (GarnetDriver *gDrv = retainOwnerDriver()) {
         if (rdna4dcn::bind(gDrv) == 0u) {
             rdna4_display_txn gTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (gTxn.ok) {
-                (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
+                (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                    gammaPipes, gammaPipeCount, fHdrActive);
             }
         }
         gDrv->release();
     } else {
-        (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
+        (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+            gammaPipes, gammaPipeCount, fHdrActive);
     }
 }
 

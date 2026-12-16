@@ -223,8 +223,8 @@ enum dcn41_frl_status {
 
 enum dcn41_frl_borrow_mode {
     DCN41_FRL_BORROW_NONE = 0,
-    DCN41_FRL_BORROW_FROM_BLANK = 1,
-    DCN41_FRL_BORROW_FROM_ACTIVE = 2
+    DCN41_FRL_BORROW_FROM_ACTIVE = 1,
+    DCN41_FRL_BORROW_FROM_BLANK = 2
 };
 
 enum dcn41_frl_pixel_encoding {
