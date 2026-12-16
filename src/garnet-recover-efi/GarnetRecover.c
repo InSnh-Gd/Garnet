@@ -11,6 +11,10 @@
  *   [3] Emergency Safe Mode (-x): skips AuxiliaryKernelExtensions.kc before
  *       OSKext::__start runs, clears pending recovery flags, and writes zero
  *       ESP files.
+ *   [4] Switch to Small-BAR Safe Fallback (ResizeAppleGpuBars = 0): backs up
+ *       config.plist as config.plist.garnet-before-recover and patches only
+ *       Booter -> Quirks -> ResizeAppleGpuBars to 0 (256 MiB) on the booted
+ *       ESP, preserving all other OpenCore settings and NVRAM variables.
  *   [Esc]/[Q] Cancel: modifies zero NVRAM variables and zero ESP files.
  */
 #include <stddef.h>
@@ -686,6 +690,80 @@ static EFI_STATUS create_and_write_file(
     return rc;
 }
 
+typedef struct {
+    EFI_SYSTEM_TABLE  *st;
+    EFI_FILE_PROTOCOL *root;
+} esp_kext_probe_ctx_t;
+
+static bool esp_kext_exists_cb(
+    void *raw_ctx,
+    const uint8_t *bundle_path,
+    size_t bundle_path_len,
+    const uint8_t *plist_path,
+    size_t plist_path_len
+) {
+    esp_kext_probe_ctx_t *ctx = (esp_kext_probe_ctx_t *)raw_ctx;
+    if (!ctx || !ctx->root || !ctx->root->Open || !bundle_path || bundle_path_len == 0u) {
+        return false;
+    }
+    /* Reject path traversal or non-ASCII/control bytes so only clean relative kext paths probe. */
+    static const CHAR16 kPrefix[] = u"\\EFI\\OC\\Kexts\\";
+    CHAR16 full_path[384];
+    size_t pos = 0u;
+    const size_t cap = (sizeof(full_path) / sizeof(full_path[0])) - 1u;
+    for (size_t i = 0u; kPrefix[i] != 0u; ++i) {
+        full_path[pos++] = kPrefix[i];
+    }
+    for (size_t i = 0u; i < bundle_path_len; ++i) {
+        const uint8_t c = bundle_path[i];
+        if (c < 0x20u || c >= 0x7Fu || pos >= cap) {
+            return false;
+        }
+        if (c == '.' && i + 1u < bundle_path_len && bundle_path[i + 1u] == '.') {
+            return false;
+        }
+        full_path[pos++] = (c == '/') ? (CHAR16)'\\' : (CHAR16)c;
+    }
+    if (plist_path != NULL && plist_path_len > 0u) {
+        if (pos >= cap) {
+            return false;
+        }
+        full_path[pos++] = (CHAR16)'\\';
+        for (size_t i = 0u; i < plist_path_len; ++i) {
+            const uint8_t c = plist_path[i];
+            if (c < 0x20u || c >= 0x7Fu || pos >= cap) {
+                return false;
+            }
+            if (c == '.' && i + 1u < plist_path_len && plist_path[i + 1u] == '.') {
+                return false;
+            }
+            full_path[pos++] = (c == '/') ? (CHAR16)'\\' : (CHAR16)c;
+        }
+    }
+    full_path[pos] = 0u;
+
+    EFI_FILE_PROTOCOL *f = NULL;
+    const EFI_STATUS rc = ctx->root->Open(ctx->root, &f, full_path, EFI_FILE_MODE_READ, 0u);
+    if (rc == EFI_SUCCESS && f != NULL) {
+        if (f->Close) {
+            (void)f->Close(f);
+        }
+        return true;
+    }
+
+    print_str(ctx->st, u"Disabled missing kext in restored baseline: ");
+    CHAR16 name_buf[128];
+    size_t n = 0u;
+    for (size_t i = 0u; i < bundle_path_len && n + 1u < (sizeof(name_buf) / sizeof(name_buf[0])); ++i) {
+        const uint8_t c = bundle_path[i];
+        name_buf[n++] = (c >= 0x20u && c < 0x7Fu) ? (CHAR16)c : (CHAR16)'?';
+    }
+    name_buf[n] = 0u;
+    print_str(ctx->st, name_buf);
+    print_str(ctx->st, u"\r\n");
+    return false;
+}
+
 static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle) {
     print_str(st, u"Restoring validated OpenCore baseline on the booted ESP...\r\n");
 
@@ -700,6 +778,9 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
 
     uint8_t *pre_garnet = NULL;
     size_t pre_garnet_len = 0u;
+    uint8_t *sanitized = NULL;
+    size_t sanitized_len = 0u;
+    size_t disabled_missing = 0u;
     uint8_t *current = NULL;
     size_t current_len = 0u;
     uint8_t *verify = NULL;
@@ -735,6 +816,35 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
         goto done;
     }
 
+    /* Disable any enabled Kernel -> Add kext in the baseline whose bundle is absent on disk
+     * so OpenCore never halts on a deleted pre-Garnet kext after recovery. */
+    const uint8_t *write_buf = pre_garnet;
+    size_t write_len = pre_garnet_len;
+    size_t san_cap = GARNET_PLIST_MAX_BYTES;
+    if (pre_garnet_len <= GARNET_PLIST_MAX_BYTES - 4096u) {
+        san_cap = pre_garnet_len + 4096u;
+    }
+    if (st->BootServices->AllocatePool(EFI_LOADER_DATA, (UINTN)san_cap, (void **)&sanitized) == EFI_SUCCESS &&
+        sanitized != NULL) {
+        esp_kext_probe_ctx_t probe_ctx;
+        probe_ctx.st = st;
+        probe_ctx.root = root;
+        const garnet_plist_patch_status_t sst = garnet_recover_sanitize_missing_kexts(
+            pre_garnet,
+            pre_garnet_len,
+            esp_kext_exists_cb,
+            &probe_ctx,
+            sanitized,
+            san_cap,
+            &sanitized_len,
+            &disabled_missing
+        );
+        if (sst == GARNET_PLIST_PATCH_OK && sanitized_len > 0u) {
+            write_buf = sanitized;
+            write_len = sanitized_len;
+        }
+    }
+
     rc = read_file(
         st->BootServices,
         root,
@@ -767,7 +877,7 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
 
     rc = delete_file_if_exists(root, kConfigPath);
     if (rc == EFI_SUCCESS) {
-        rc = create_and_write_file(st->BootServices, root, kConfigPath, pre_garnet, pre_garnet_len);
+        rc = create_and_write_file(st->BootServices, root, kConfigPath, write_buf, write_len);
     }
     if (rc != EFI_SUCCESS) {
         print_str(st, u"ERROR: Failed to recreate config.plist from the validated baseline.\r\n");
@@ -781,17 +891,21 @@ static const char *restore_booted_esp(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_han
         kConfigPath,
         &verify,
         &verify_len,
-        pre_garnet_len
+        write_len
     );
-    if (rc != EFI_SUCCESS || verify_len != pre_garnet_len ||
-        !bytes_equal(verify, pre_garnet, pre_garnet_len)) {
+    if (rc != EFI_SUCCESS || verify_len != write_len ||
+        !bytes_equal(verify, write_buf, write_len)) {
         print_str(st, u"ERROR: Restored config.plist did not match the baseline byte-for-byte.\r\n");
         print_str(st, u"       Use config.plist.garnet-pre-garnet or config.plist.garnet-before-recover to recover manually.\r\n");
         goto done;
     }
 
     result = GARNET_ESP_STATUS_RESTORED;
-    print_str(st, u"OK: config.plist restored from the validated baseline and verified byte-for-byte.\r\n");
+    if (disabled_missing > 0u) {
+        print_str(st, u"OK: config.plist restored from baseline (missing kext entries disabled) and verified.\r\n");
+    } else {
+        print_str(st, u"OK: config.plist restored from the validated baseline and verified byte-for-byte.\r\n");
+    }
 
 done:
     if (verify) {
@@ -800,6 +914,9 @@ done:
     if (current) {
         st->BootServices->FreePool(current);
     }
+    if (sanitized) {
+        st->BootServices->FreePool(sanitized);
+    }
     if (pre_garnet) {
         st->BootServices->FreePool(pre_garnet);
     }
@@ -807,6 +924,158 @@ done:
         (void)root->Close(root);
     }
     return result;
+}
+
+static EFI_STATUS patch_booted_esp_small_bar(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle) {
+    print_str(st, u"Patching Booter -> Quirks -> ResizeAppleGpuBars to 0 on the booted ESP...\r\n");
+
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_STATUS rc = open_booted_esp(st, image_handle, &root);
+    if (rc != EFI_SUCCESS || root == NULL) {
+        print_str(st, u"ERROR: Could not open the ESP this recovery tool was booted from.\r\n");
+        print_str(st, u"       Ensure Misc -> Tools -> RealPath is true for GarnetRecover.efi.\r\n");
+        print_str(st, u"       No ESP files were changed.\r\n");
+        return rc != EFI_SUCCESS ? rc : EFI_NOT_FOUND;
+    }
+
+    uint8_t *current = NULL;
+    size_t current_len = 0u;
+    uint8_t *patched = NULL;
+    size_t patched_len = 0u;
+    uint8_t *verify = NULL;
+    size_t verify_len = 0u;
+
+    rc = read_file(
+        st->BootServices,
+        root,
+        kConfigPath,
+        &current,
+        &current_len,
+        GARNET_PLIST_MAX_BYTES
+    );
+    if (rc == EFI_NOT_FOUND) {
+        print_str(st, u"ERROR: \\EFI\\OC\\config.plist was not found on this booted ESP.\r\n");
+        print_str(st, u"       No ESP files were changed.\r\n");
+        goto done;
+    }
+    if (rc == EFI_BUFFER_TOO_SMALL) {
+        print_str(st, u"ERROR: config.plist exceeds the 4 MiB safety limit; ESP remains untouched.\r\n");
+        goto done;
+    }
+    if (rc != EFI_SUCCESS || current == NULL || current_len == 0u) {
+        print_str(st, u"ERROR: Failed to read \\EFI\\OC\\config.plist; ESP remains untouched.\r\n");
+        rc = (rc != EFI_SUCCESS) ? rc : EFI_DEVICE_ERROR;
+        goto done;
+    }
+    if (!garnet_recover_validate_plist_bytes(current, current_len)) {
+        print_str(st, u"ERROR: config.plist failed XML plist envelope validation; ESP remains untouched.\r\n");
+        rc = EFI_DEVICE_ERROR;
+        goto done;
+    }
+
+    size_t out_cap = GARNET_PLIST_MAX_BYTES;
+    if (current_len <= GARNET_PLIST_MAX_BYTES - GARNET_SMALL_BAR_PATCH_SLACK_BYTES) {
+        out_cap = current_len + GARNET_SMALL_BAR_PATCH_SLACK_BYTES;
+    }
+    rc = st->BootServices->AllocatePool(EFI_LOADER_DATA, (UINTN)out_cap, (void **)&patched);
+    if (rc != EFI_SUCCESS || patched == NULL) {
+        print_str(st, u"ERROR: Failed to allocate buffer for patched config.plist; ESP remains untouched.\r\n");
+        rc = (rc != EFI_SUCCESS) ? rc : EFI_DEVICE_ERROR;
+        goto done;
+    }
+
+    const garnet_plist_patch_status_t pst = garnet_recover_patch_small_bar_plist(
+        current,
+        current_len,
+        patched,
+        out_cap,
+        &patched_len
+    );
+    if (pst == GARNET_PLIST_PATCH_ALREADY_ZERO) {
+        print_str(st, u"OK: Booter -> Quirks -> ResizeAppleGpuBars is already 0 (256 MiB Small-BAR).\r\n");
+        print_str(st, u"    Zero ESP files or NVRAM variables were modified.\r\n");
+        rc = EFI_SUCCESS;
+        goto done;
+    }
+    if (pst == GARNET_PLIST_PATCH_MISSING_BOOTER) {
+        print_str(st, u"ERROR: config.plist has no Booter dictionary; ESP remains untouched.\r\n");
+        rc = EFI_DEVICE_ERROR;
+        goto done;
+    }
+    if (pst == GARNET_PLIST_PATCH_BUFFER_TOO_SMALL) {
+        print_str(st, u"ERROR: Patched config.plist would exceed the 4 MiB safety limit; ESP remains untouched.\r\n");
+        rc = EFI_BUFFER_TOO_SMALL;
+        goto done;
+    }
+    if (pst != GARNET_PLIST_PATCH_OK || patched_len == 0u) {
+        print_str(st, u"ERROR: config.plist is malformed or ResizeAppleGpuBars is not a valid integer.\r\n");
+        print_str(st, u"       Refusing to write; ESP remains untouched.\r\n");
+        rc = EFI_DEVICE_ERROR;
+        goto done;
+    }
+
+    rc = delete_file_if_exists(root, kSnapshotPath);
+    if (rc == EFI_SUCCESS) {
+        rc = create_and_write_file(st->BootServices, root, kSnapshotPath, current, current_len);
+    }
+    if (rc != EFI_SUCCESS) {
+        print_str(st, u"ERROR: Failed to save config.plist.garnet-before-recover.\r\n");
+        print_str(st, u"       config.plist was not modified.\r\n");
+        goto done;
+    }
+    print_str(st, u"Saved current config.plist as config.plist.garnet-before-recover.\r\n");
+
+    st->BootServices->FreePool(current);
+    current = NULL;
+    current_len = 0u;
+
+    rc = delete_file_if_exists(root, kConfigPath);
+    if (rc == EFI_SUCCESS) {
+        rc = create_and_write_file(st->BootServices, root, kConfigPath, patched, patched_len);
+    }
+    if (rc != EFI_SUCCESS) {
+        print_str(st, u"ERROR: Failed to write patched config.plist.\r\n");
+        print_str(st, u"       config.plist.garnet-before-recover preserves the previous file.\r\n");
+        goto done;
+    }
+
+    rc = read_file(
+        st->BootServices,
+        root,
+        kConfigPath,
+        &verify,
+        &verify_len,
+        patched_len
+    );
+    if (rc != EFI_SUCCESS || verify_len != patched_len ||
+        !bytes_equal(verify, patched, patched_len)) {
+        print_str(st, u"ERROR: Patched config.plist did not match the expected bytes on readback.\r\n");
+        print_str(st, u"       Use config.plist.garnet-before-recover to restore manually.\r\n");
+        rc = (rc != EFI_SUCCESS) ? rc : EFI_DEVICE_ERROR;
+        goto done;
+    }
+
+    print_str(st, u"OK: Patched Booter -> Quirks -> ResizeAppleGpuBars to 0 (256 MiB Small-BAR)\r\n");
+    print_str(st, u"    and verified config.plist byte-for-byte. All other settings preserved.\r\n");
+    print_str(st, u"    Zero NVRAM variables were modified.\r\n\r\n");
+    print_str(st, u"Next: REBOOT / RESTART your computer before booting macOS so OpenCore\r\n");
+    print_str(st, u"      reloads the updated config.plist and applies 256 MiB Small-BAR.\r\n");
+    rc = EFI_SUCCESS;
+
+done:
+    if (verify) {
+        st->BootServices->FreePool(verify);
+    }
+    if (patched) {
+        st->BootServices->FreePool(patched);
+    }
+    if (current) {
+        st->BootServices->FreePool(current);
+    }
+    if (root && root->Close) {
+        (void)root->Close(root);
+    }
+    return rc;
 }
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
@@ -837,8 +1106,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     print_str(SystemTable, u"  [3] Emergency Safe Mode (-x, bypass AuxKC)\r\n");
     print_str(SystemTable, u"      Skip AuxiliaryKernelExtensions.kc completely if macOS panics\r\n");
     print_str(SystemTable, u"      during kext load (__start); zero ESP disk writes.\r\n\r\n");
+    print_str(SystemTable, u"  [4] Switch to Small-BAR Safe Fallback (ResizeAppleGpuBars = 0)\r\n");
+    print_str(SystemTable, u"      Patch Booter -> Quirks -> ResizeAppleGpuBars to 0 (256 MiB) in\r\n");
+    print_str(SystemTable, u"      EFI/OC/config.plist after saving config.plist.garnet-before-recover.\r\n");
+    print_str(SystemTable, u"      Preserves all other settings; use if a macOS update hangs Full-BAR.\r\n\r\n");
     print_str(SystemTable, u"  [Esc] / [Q] Cancel and return to OpenCore Picker\r\n\r\n");
-    print_str(SystemTable, u"Select [1], [2], [3], or [Esc]: ");
+    print_str(SystemTable, u"Select [1], [2], [3], [4], or [Esc]: ");
 
     EFI_INPUT_KEY key = { 0u, 0u };
     garnet_recover_choice_t choice = GARNET_MENU_IGNORE;
@@ -854,6 +1127,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     if (choice == GARNET_MENU_CANCEL) {
         print_str(SystemTable, u"Cancelled. No NVRAM or disk changes made.\r\n");
         return EFI_SUCCESS;
+    }
+
+    if (choice == GARNET_MENU_FORCE_SMALL_BAR) {
+        EFI_STATUS sb_rc = patch_booted_esp_small_bar(SystemTable, ImageHandle);
+        print_str(SystemTable, u"\r\nPress any key to return to OpenCore Picker...");
+        (void)wait_key(SystemTable, &key);
+        return sb_rc;
     }
 
     const bool bypass_auxkc_safe_mode = (choice == GARNET_MENU_SAFE_MODE_NO_AUXKC);
