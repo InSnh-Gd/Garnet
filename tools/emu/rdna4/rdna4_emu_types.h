@@ -132,6 +132,11 @@ typedef enum rdna4_trap_code {
     RDNA4_TRAP_GFXOFF_MMIO,            /* GC register access while GFXOFF is entered */
     RDNA4_TRAP_DTBCLK_UNCLOCKED,       /* DTBCLK_P enabled on unclocked DTBCLK0 (src=2) */
     RDNA4_TRAP_HPO_CLOCK_ORDER,        /* HPO HDMI FRL clock/PHY/SOCCLK sequencing violation */
+    RDNA4_TRAP_DSC_ODM_MISMATCH,       /* 2:1 ODM DSC PIC_WIDTH != OPTC_SEGMENT_WIDTH */
+    RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, /* HPO HDMI FRL TB/FIFO/VSYNC/CVTEM format mismatch */
+    RDNA4_TRAP_ODM_OGAM_ASYMMETRY,     /* 2:1 ODM partner pipes diverged on MPCC_OGAM mode/bank */
+    RDNA4_TRAP_MCACHE_COLLISION,       /* Independent active DCC heads share an MCACHE ID */
+    RDNA4_TRAP_HPO_FRL_BUDGET,         /* Single HPO_HDMI0 FRL encoder claimed by >1 port */
     RDNA4_TRAP_COUNT
 } rdna4_trap_code_t;
 

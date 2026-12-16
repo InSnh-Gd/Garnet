@@ -76,6 +76,7 @@ static bool any_port_phy_frl_enabled(const rdna4_dcn4_ctx_t *ctx) {
 
 #define SEG2_OPTC0_GLOBAL         0x1ACAu
 #define SEG2_OPTC0_SRC_SEL        0x1ACBu
+#define SEG2_OPTC0_WIDTH_CTRL     0x1ACEu
 #define SEG2_OPTC0_IN_CLK         0x1AD0u
 #define SEG2_ODM_STRIDE           0x0010u
 
@@ -85,6 +86,7 @@ static bool any_port_phy_frl_enabled(const rdna4_dcn4_ctx_t *ctx) {
 #define SEG2_OTG0_VTOTAL_MIN      0x1B30u
 #define SEG2_OTG0_VTOTAL_MAX      0x1B31u
 #define SEG2_OTG0_VTOTAL_CTRL     0x1B33u
+#define SEG2_OTG0_VSYNC_A_CNTL    0x1B3Au
 #define SEG2_OTG0_CONTROL         0x1B43u
 #define SEG2_OTG0_STATUS          0x1B49u
 #define SEG2_OTG0_FRAME_CNT       0x1B4Du
@@ -100,6 +102,8 @@ static bool any_port_phy_frl_enabled(const rdna4_dcn4_ctx_t *ctx) {
 
 #define SEG2_DSC0_BASE            0x3000u
 #define SEG2_DSC_STRIDE           0x005Cu
+#define SEG2_DSC_REL_TOP_CTRL     0x0000u
+#define SEG2_DSC_REL_PPS_CONFIG2  0x0014u
 
 /* Segment 3 Register Constants */
 #define SEG3_MPCC0_BASE           0x0000u
@@ -172,7 +176,11 @@ static void encode_dtd(uint8_t *dtd, uint32_t pclk_khz, uint32_t hactive,
 size_t rdna4_dcn4_generate_edid(const rdna4_edid_spec_t *spec, uint8_t *out_buf, size_t cap) {
     if (!spec || !out_buf || cap < 128u) return 0u;
     uint8_t blocks = spec->total_blocks;
-    if (blocks < 1u) blocks = 1u;
+    if (blocks == 0u) {
+        blocks = (spec->width > 4095u || spec->height > 4095u) ? 3u : 1u;
+    } else if ((spec->width > 4095u || spec->height > 4095u) && blocks < 3u && cap >= 384u) {
+        blocks = 3u;
+    }
     if (blocks > RDNA4_DCN_EDID_MAX_BLOCKS) blocks = RDNA4_DCN_EDID_MAX_BLOCKS;
     const size_t full_bytes = (size_t)blocks * 128u;
     if (cap < full_bytes) return 0u;
@@ -195,8 +203,13 @@ size_t rdna4_dcn4_generate_edid(const rdna4_edid_spec_t *spec, uint8_t *out_buf,
     b0[17] = 36u; /* Year 2026 */
     b0[18] = 1u;  /* EDID 1.4 */
     b0[19] = 4u;
-    /* Video input: Digital + color bit depth (8bpc=2, 10bpc=3) + DP/HDMI */
-    const uint8_t bpc_bits = (spec->bpc >= 10u) ? 0x30u : 0x20u;
+    /* Video input: Digital + color bit depth (8bpc=2, 10bpc=3, 12bpc=4) + DP/HDMI */
+    uint8_t bpc_bits = 0x20u;
+    if (spec->bpc >= 12u) {
+        bpc_bits = 0x40u;
+    } else if (spec->bpc >= 10u) {
+        bpc_bits = 0x30u;
+    }
     b0[20] = (uint8_t)(0x80u | bpc_bits | 0x05u);
     b0[21] = 60u; /* 60 cm */
     b0[22] = 34u; /* 34 cm */
@@ -214,14 +227,19 @@ size_t rdna4_dcn4_generate_edid(const rdna4_edid_spec_t *spec, uint8_t *out_buf,
     }
     encode_dtd(b0 + 54u, pclk, spec->width, hblank, spec->height, vblank);
 
-    /* Descriptor 1 (0x48): Display Range Limits (0xFD) for VRR */
+    /* Descriptor 1 (0x48): Display Range Limits (0xFD) for VRR (clamped safely to uint8_t) */
+    const uint32_t eff_refresh = spec->refresh_hz ? spec->refresh_hz : 60u;
+    const uint8_t refresh_u8 = (eff_refresh > 255u) ? 255u : (uint8_t)eff_refresh;
+    const uint8_t vrr_min_u8 = spec->vrr_min_hz ? spec->vrr_min_hz : 48u;
+    const uint8_t vrr_max_u8 = spec->vrr_max_hz ? spec->vrr_max_hz : refresh_u8;
+    const uint32_t max_pclk_10m = (pclk + 9999u) / 10000u;
     uint8_t *d1 = b0 + 72u;
     d1[3] = 0xFDu;
-    d1[5] = spec->vrr ? (spec->vrr_min_hz ? spec->vrr_min_hz : 48u) : 60u;
-    d1[6] = spec->vrr ? (spec->vrr_max_hz ? spec->vrr_max_hz : (uint8_t)(spec->refresh_hz > 255u ? 240u : spec->refresh_hz)) : 60u;
+    d1[5] = spec->vrr ? vrr_min_u8 : (refresh_u8 < 60u ? refresh_u8 : 60u);
+    d1[6] = spec->vrr ? vrr_max_u8 : (refresh_u8 > 60u ? refresh_u8 : 60u);
     d1[7] = 30u;   /* Min H kHz */
     d1[8] = 255u;  /* Max H kHz */
-    d1[9] = 120u;  /* Max pixel clock * 10 MHz */
+    d1[9] = (max_pclk_10m > 255u) ? 255u : (max_pclk_10m > 120u ? (uint8_t)max_pclk_10m : 120u);
     d1[10] = 0x01u;
 
     /* Descriptor 2 (0x5A): Monitor Name (0xFC) */
@@ -269,8 +287,8 @@ size_t rdna4_dcn4_generate_edid(const rdna4_edid_spec_t *spec, uint8_t *out_buf,
             b1[pos++] = 0x80u; /* SCDC_Present */
             b1[pos++] = (uint8_t)((((uint8_t)spec->max_frl_rate) & 0x0Fu) << 4);
             b1[pos++] = spec->vrr ? 0x20u : 0x00u; /* FVA / VRR */
-            b1[pos++] = spec->vrr ? (spec->vrr_min_hz ? spec->vrr_min_hz : 48u) : 0u;
-            b1[pos++] = spec->vrr ? (spec->vrr_max_hz ? spec->vrr_max_hz : 120u) : 0u;
+            b1[pos++] = spec->vrr ? vrr_min_u8 : 0u;
+            b1[pos++] = spec->vrr ? vrr_max_u8 : 0u;
             b1[pos++] = spec->dsc_12 ? 0x80u : 0x00u; /* DSC 1.2 */
         }
 
@@ -280,8 +298,8 @@ size_t rdna4_dcn4_generate_edid(const rdna4_edid_spec_t *spec, uint8_t *out_buf,
             b1[pos++] = 0x1Au; b1[pos++] = 0x00u; b1[pos++] = 0x00u;
             b1[pos++] = 0x01u; /* Version 1 */
             b1[pos++] = 0x01u; /* Flags */
-            b1[pos++] = spec->vrr_min_hz ? spec->vrr_min_hz : 48u;
-            b1[pos++] = spec->vrr_max_hz ? spec->vrr_max_hz : 240u;
+            b1[pos++] = vrr_min_u8;
+            b1[pos++] = vrr_max_u8;
             b1[pos++] = 0x00u;
         }
 
@@ -609,7 +627,22 @@ void rdna4_dcn4_set_link_trained(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool trai
 /* ---- HDMI 2.1 SCDC & Degraded-Cable FRL Link Training ---- */
 bool rdna4_dcn4_set_phy_frl_enabled(rdna4_dcn4_ctx_t *ctx, uint32_t port, bool enabled) {
     if (!ctx || port >= RDNA4_DCN_MAX_PORTS) return false;
-    if (!enabled) {
+    if (enabled) {
+        for (uint32_t other = 0u; other < RDNA4_DCN_MAX_PORTS; ++other) {
+            if (other != port && ctx->ports[other].phy_frl_enabled) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "HPO HDMI FRL budget exceeded: PHY%u requested FRL while PHY%u holds HPO_HDMI0",
+                         port, other);
+                rdna4_trap_record_push(
+                    ctx->traps, RDNA4_TRAP_HPO_FRL_BUDGET, true,
+                    (port << 4) | other,
+                    RDNA4_DMU_SEG2_BASE + DCN41_SEG2_PHY_MUX0_CONTROL + port * DCN41_SEG2_PHY_MUX_STRIDE,
+                    other, "dcn4/hpo-budget", msg);
+                return false;
+            }
+        }
+    } else {
         const uint32_t char_cntl = ctx->seg2[DCN41_SEG2_HDMICHARCLK0_CLOCK_CNTL];
         const uint32_t char_phy =
             (char_cntl & DCN41_HDMICHARCLK0_SRC_SEL_MASK) >> DCN41_HDMICHARCLK0_SRC_SEL_SHIFT;
@@ -910,6 +943,261 @@ static bool pipes_are_odm_partners(const rdna4_dcn4_ctx_t *ctx, uint32_t a, uint
     return false;
 }
 
+static bool odm_owning_otg_locked(const rdna4_dcn4_ctx_t *ctx, uint32_t pipe) {
+    if (pipe >= RDNA4_DCN_MAX_PIPES) return false;
+    if (ctx->pipes[pipe].otg_master_locked) return true;
+    for (uint32_t o = 0u; o < RDNA4_DCN_MAX_PIPES; ++o) {
+        const rdna4_dcn_pipe_t *op = &ctx->pipes[o];
+        if (op->odm_combine_mode == 1u && op->otg_master_locked &&
+            (op->odm_seg_pipes[0] == pipe || op->odm_seg_pipes[1] == pipe)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dcn4_commit_pipe_ogam(rdna4_dcn4_ctx_t *ctx, uint32_t pipe) {
+    if (pipe >= RDNA4_DCN_MAX_PIPES || !ctx->pipes[pipe].domain_powered) return;
+    rdna4_dcn_pipe_t *pp = &ctx->pipes[pipe];
+    pp->ogam_mode_cur = pp->ogam_mode_prog;
+    pp->ogam_bank_cur = pp->ogam_bank_prog;
+    const uint32_t ogam_off = SEG3_OGAM0_BASE + pipe * SEG3_OGAM_STRIDE + SEG3_OGAM_REL_CONTROL;
+    uint32_t ogam_ctl = ctx->seg3[ogam_off];
+    ogam_ctl = (ogam_ctl & ~0x00000380u) |
+               ((pp->ogam_mode_cur & 3u) << 7) |
+               ((pp->ogam_bank_cur & 1u) << 9);
+    ctx->seg3[ogam_off] = ogam_ctl;
+}
+
+static void check_dsc_odm_mismatch(rdna4_dcn4_ctx_t *ctx) {
+    for (uint32_t otg = 0u; otg < RDNA4_DCN_MAX_PIPES; ++otg) {
+        const rdna4_dcn_pipe_t *op = &ctx->pipes[otg];
+        if (!op->otg_enabled || op->odm_combine_mode != 1u) continue;
+        const uint32_t seg_width =
+            ctx->seg2[SEG2_OPTC0_WIDTH_CTRL + otg * SEG2_ODM_STRIDE] & 0x7FFFu;
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            const uint32_t dsc_idx = op->odm_seg_pipes[s];
+            if (dsc_idx >= RDNA4_DCN_MAX_PIPES) continue;
+            if (!ctx->pipes[dsc_idx].dsc_domain_powered) continue;
+            const uint32_t dsc_base = SEG2_DSC0_BASE + dsc_idx * SEG2_DSC_STRIDE;
+            if ((ctx->seg2[dsc_base + SEG2_DSC_REL_TOP_CTRL] & 0x1u) == 0u) continue;
+            const uint32_t pps2 = ctx->seg2[dsc_base + SEG2_DSC_REL_PPS_CONFIG2];
+            const uint32_t pic_width = pps2 & 0xFFFFu;
+            if (seg_width == 0u || pic_width != seg_width) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "2:1 ODM%u DSC%u PIC_WIDTH=%u != OPTC_SEGMENT_WIDTH=%u",
+                         otg, dsc_idx, pic_width, seg_width);
+                rdna4_trap_record_push(
+                    ctx->traps, RDNA4_TRAP_DSC_ODM_MISMATCH, true,
+                    (otg << 4) | dsc_idx,
+                    RDNA4_DMU_SEG2_BASE + dsc_base + SEG2_DSC_REL_PPS_CONFIG2,
+                    (pic_width << 16) | (seg_width & 0xFFFFu),
+                    "dcn4/dsc-odm", msg);
+            }
+        }
+    }
+}
+
+static void check_hdmi_frl_format_invariants(rdna4_dcn4_ctx_t *ctx) {
+    const uint32_t fifo = ctx->seg3[DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0];
+    const uint32_t tb_ctrl = ctx->seg3[DCN41_SEG3_HDMI_TB_ENC_CONTROL];
+    const bool fifo_active =
+        (fifo & (DCN41_HDMI_SE_FIFO_ENABLE_MASK | DCN41_HDMI_SE_FIFO_STREAM_ACTIVE_MASK)) != 0u;
+    const bool tb_active = (tb_ctrl & DCN41_HDMI_TB_CTRL_EN_MASK) != 0u;
+    if (!fifo_active || !tb_active) return;
+
+    const uint32_t pf = ctx->seg3[DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT];
+    const uint32_t hw_enc =
+        (pf & DCN41_HDMI_TB_PF_PIXEL_ENC_MASK) >> DCN41_HDMI_TB_PF_PIXEL_ENC_SHIFT;
+    const uint32_t dsc_mode =
+        (pf & DCN41_HDMI_TB_PF_DSC_MODE_MASK) >> DCN41_HDMI_TB_PF_DSC_MODE_SHIFT;
+    const bool enc_type = (fifo & DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK) != 0u;
+    const bool uncomp_fmt = (fifo & DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK) != 0u;
+    const bool comp_fmt = (fifo & DCN41_HDMI_SE_FIFO_COMP_FMT_MASK) != 0u;
+
+    /* H2: Tri-Byte pixel format & DSC mode encoding validity */
+    if (hw_enc == 3u || dsc_mode == 3u ||
+        (dsc_mode == 1u && hw_enc != 0u) ||
+        (dsc_mode == 2u && hw_enc != 1u && hw_enc != 2u)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "HDMI FRL TB_ENC_PIXEL_FORMAT mismatch: hw_enc=%u dsc_mode=%u",
+                 hw_enc, dsc_mode);
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, true,
+                               0u, RDNA4_DMU_SEG3_BASE + DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT,
+                               pf, "dcn4/hpo-fmt", msg);
+    }
+
+    /* H3: Stream encoder FIFO format agreement with TB pixel format & DSC mode */
+    const bool comp_disagree = (enc_type != (dsc_mode != 0u));
+    const bool comp_fmt_bad = enc_type &&
+                              ((hw_enc == 0u && comp_fmt) ||
+                               ((hw_enc == 1u || hw_enc == 2u) && !comp_fmt));
+    const bool uncomp_fmt_bad = !enc_type &&
+                                ((hw_enc == 2u && !uncomp_fmt) ||
+                                 (hw_enc != 2u && uncomp_fmt));
+    if (comp_disagree || comp_fmt_bad || uncomp_fmt_bad) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "HDMI FRL FIFO_CTRL0 mismatch: enc_type=%u uncomp=%u comp=%u vs hw_enc=%u dsc=%u",
+                 enc_type ? 1u : 0u, uncomp_fmt ? 1u : 0u, comp_fmt ? 1u : 0u, hw_enc, dsc_mode);
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, true,
+                               0u, RDNA4_DMU_SEG3_BASE + DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
+                               fifo, "dcn4/hpo-fmt", msg);
+    }
+
+    /* H4: Reserved Tri-Byte borrow mode (bits[1:0] == 3) */
+    const uint32_t tb_mode = ctx->seg3[DCN41_SEG3_HDMI_TB_ENC_MODE];
+    if ((tb_mode & DCN41_HDMI_TB_MODE_BORROW_MASK) == 3u) {
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, true,
+                               0u, RDNA4_DMU_SEG3_BASE + DCN41_SEG3_HDMI_TB_ENC_MODE,
+                               tb_mode, "dcn4/hpo-fmt",
+                               "HDMI FRL TB_ENC_MODE uses reserved borrow mode 3");
+    }
+
+    /* H5: OTG_V_SYNC_MODE (bit 8) must match compressed (1) vs uncompressed (0) FRL */
+    const uint32_t otg =
+        ctx->seg3[DCN41_SEG3_HDMI_STREAM_ENC_INPUT_MUX_CTRL] & DCN41_HDMI_SE_INPUT_MUX_SRC_MASK;
+    if (otg < RDNA4_DCN_MAX_PIPES) {
+        const uint32_t vsync_off = SEG2_OTG0_VSYNC_A_CNTL + otg * SEG2_OTG_STRIDE;
+        const uint32_t vsync_val = ctx->seg2[vsync_off];
+        const bool vsync_mode = (vsync_val & 0x00000100u) != 0u;
+        if (vsync_mode != enc_type) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "HDMI FRL OTG%u_V_SYNC_MODE=%u mismatches compressed=%u",
+                     otg, vsync_mode ? 1u : 0u, enc_type ? 1u : 0u);
+            rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, true,
+                                   otg, RDNA4_DMU_SEG2_BASE + vsync_off,
+                                   vsync_val, "dcn4/hpo-fmt", msg);
+        }
+    }
+
+    /* H6: DSC CVTEM VPG4 slots 4..9 must have line > 0 and EMP=0 */
+    if (dsc_mode != 0u) {
+        for (uint32_t slot = 4u; slot <= 9u; ++slot) {
+            const uint32_t ctrl_reg = (slot < 8u)
+                ? ctx->seg3[DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0]
+                : ctx->seg3[DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1];
+            const uint32_t nibble_shift = (slot & 7u) * 4u;
+            const bool send_en = ((ctrl_reg >> nibble_shift) & 0x1u) != 0u;
+            if (!send_en) continue;
+            const uint32_t line_off = DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + (slot / 2u);
+            const uint32_t line_reg = ctx->seg3[line_off];
+            const uint32_t half = (line_reg >> ((slot & 1u) * 16u)) & 0xFFFFu;
+            const uint32_t line_num = half & 0x7FFFu;
+            const bool is_emp = (half & 0x8000u) != 0u;
+            if (line_num == 0u || is_emp) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "HDMI FRL DSC CVTEM slot %u invalid: line=%u emp=%u (need line>0, emp=0)",
+                         slot, line_num, is_emp ? 1u : 0u);
+                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH, true,
+                                       slot, RDNA4_DMU_SEG3_BASE + line_off,
+                                       half, "dcn4/hpo-fmt", msg);
+            }
+        }
+    }
+}
+
+static void check_odm_ogam_asymmetry(rdna4_dcn4_ctx_t *ctx) {
+    for (uint32_t otg = 0u; otg < RDNA4_DCN_MAX_PIPES; ++otg) {
+        const rdna4_dcn_pipe_t *op = &ctx->pipes[otg];
+        if (!op->otg_enabled || op->odm_combine_mode != 1u || op->otg_master_locked) continue;
+        const uint32_t p0 = op->odm_seg_pipes[0];
+        const uint32_t p1 = op->odm_seg_pipes[1];
+        if (p0 >= RDNA4_DCN_MAX_PIPES || p1 >= RDNA4_DCN_MAX_PIPES || p0 == p1) continue;
+        const rdna4_dcn_pipe_t *a = &ctx->pipes[p0];
+        const rdna4_dcn_pipe_t *b = &ctx->pipes[p1];
+        if (!a->domain_powered || !b->domain_powered || a->hubp_blanked || b->hubp_blanked) {
+            continue;
+        }
+        const bool mode_diff = (a->ogam_mode_cur != b->ogam_mode_cur);
+        const bool bank_diff = (a->ogam_mode_cur == 2u) && (a->ogam_bank_cur != b->ogam_bank_cur);
+        if (mode_diff || bank_diff) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "2:1 ODM%u OGAM asymmetry: pipe%u(mode=%u,bank=%u) vs pipe%u(mode=%u,bank=%u)",
+                     otg, p0, a->ogam_mode_cur, a->ogam_bank_cur,
+                     p1, b->ogam_mode_cur, b->ogam_bank_cur);
+            rdna4_trap_record_push(
+                ctx->traps, RDNA4_TRAP_ODM_OGAM_ASYMMETRY, true,
+                (p0 << 4) | p1,
+                RDNA4_DMU_SEG3_BASE + SEG3_OGAM0_BASE + p1 * SEG3_OGAM_STRIDE,
+                (a->ogam_mode_cur << 8) | (a->ogam_bank_cur << 4) |
+                    (b->ogam_mode_cur << 1) | (b->ogam_bank_cur & 1u),
+                "dcn4/odm-ogam", msg);
+        }
+    }
+}
+
+static uint32_t mcache_id_bitmask(uint32_t cfg) {
+    uint32_t mask = 0u;
+    const uint32_t id0 = cfg & 0xFu;
+    const uint32_t id1 = (cfg >> 4) & 0xFu;
+    if (id0 < 15u) mask |= (1u << id0);
+    if (id1 < 15u) mask |= (1u << id1);
+    return mask;
+}
+
+static void check_mcache_collision(rdna4_dcn4_ctx_t *ctx) {
+    for (uint32_t a = 0u; a < RDNA4_DCN_MAX_PIPES; ++a) {
+        const rdna4_dcn_pipe_t *pa = &ctx->pipes[a];
+        if (!pa->domain_powered || pa->hubp_blanked || !pa->dcc_enabled ||
+            pa->mcache_id_config == 0xFFFFFFFFu) {
+            continue;
+        }
+        const uint32_t mask_a = mcache_id_bitmask(pa->mcache_id_config);
+        if (mask_a == 0u) continue;
+        for (uint32_t b = a + 1u; b < RDNA4_DCN_MAX_PIPES; ++b) {
+            const rdna4_dcn_pipe_t *pb = &ctx->pipes[b];
+            if (!pb->domain_powered || pb->hubp_blanked || !pb->dcc_enabled ||
+                pb->mcache_id_config == 0xFFFFFFFFu) {
+                continue;
+            }
+            if (pipes_are_odm_partners(ctx, a, b)) {
+                continue; /* 2:1 ODM sibling pipes legitimately share head MCACHE IDs */
+            }
+            const uint32_t mask_b = mcache_id_bitmask(pb->mcache_id_config);
+            if ((mask_a & mask_b) != 0u) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "MCACHE ID collision between HUBP%u (0x%x) and HUBP%u (0x%x)",
+                         a, pa->mcache_id_config, b, pb->mcache_id_config);
+                rdna4_trap_record_push(
+                    ctx->traps, RDNA4_TRAP_MCACHE_COLLISION, true,
+                    (a << 4) | b,
+                    RDNA4_DMU_SEG2_BASE + SEG2_HUBP0_MCACHEID_CFG + b * SEG2_HUBP_STRIDE,
+                    mask_a & mask_b, "dcn4/mcache", msg);
+            }
+        }
+    }
+}
+
+static void check_hpo_frl_budget(rdna4_dcn4_ctx_t *ctx) {
+    uint32_t phy_frl_count = 0u;
+    uint32_t mux_frl_count = 0u;
+    for (uint32_t pt = 0u; pt < RDNA4_DCN_MAX_PORTS; ++pt) {
+        if (ctx->ports[pt].phy_frl_enabled) phy_frl_count++;
+        const uint32_t mux_val =
+            ctx->seg2[DCN41_SEG2_PHY_MUX0_CONTROL + pt * DCN41_SEG2_PHY_MUX_STRIDE];
+        if ((mux_val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL) {
+            mux_frl_count++;
+        }
+    }
+    if (phy_frl_count > 1u || mux_frl_count > 1u) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "HPO HDMI FRL budget exceeded: phy_frl_ports=%u phy_mux_frl_ports=%u (max 1)",
+                 phy_frl_count, mux_frl_count);
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_FRL_BUDGET, true,
+                               0u, RDNA4_DMU_SEG2_BASE + DCN41_SEG2_PHY_MUX0_CONTROL,
+                               (phy_frl_count << 8) | mux_frl_count,
+                               "dcn4/hpo-budget", msg);
+    }
+}
+
 static void check_cross_head_hubp_aliasing(rdna4_dcn4_ctx_t *ctx) {
     for (uint32_t a = 0u; a < RDNA4_DCN_MAX_PIPES; ++a) {
         const rdna4_dcn_pipe_t *pa = &ctx->pipes[a];
@@ -1032,13 +1320,24 @@ void rdna4_dcn4_tick_frame(rdna4_dcn4_ctx_t *ctx) {
                  (pipe->surface_vmid != 0u && !pipe->last_vm_walk_ok))) {
                 (void)dcn4_commit_hubp_surface(ctx, p, true);
             }
-            pipe->ogam_mode_cur = pipe->ogam_mode_prog;
-            pipe->ogam_bank_cur = pipe->ogam_bank_prog;
-            uint32_t ogam_ctl = ctx->seg3[SEG3_OGAM0_BASE + p * SEG3_OGAM_STRIDE + SEG3_OGAM_REL_CONTROL];
-            ogam_ctl = (ogam_ctl & ~0x00000380u) |
-                       ((pipe->ogam_mode_cur & 3u) << 7) |
-                       ((pipe->ogam_bank_cur & 1u) << 9);
-            ctx->seg3[SEG3_OGAM0_BASE + p * SEG3_OGAM_STRIDE + SEG3_OGAM_REL_CONTROL] = ogam_ctl;
+            dcn4_commit_pipe_ogam(ctx, p);
+        }
+        /* Also commit 2:1 ODM partner pipe on the owning OTG's unlocked VUPDATE */
+        if (!pipe->otg_master_locked && pipe->odm_combine_mode == 1u) {
+            for (uint32_t s = 0u; s < 2u; ++s) {
+                const uint32_t sp = pipe->odm_seg_pipes[s];
+                if (sp >= RDNA4_DCN_MAX_PIPES || sp == p) continue;
+                rdna4_dcn_pipe_t *partner = &ctx->pipes[sp];
+                if (!partner->surface_update_locked && partner->domain_powered) {
+                    if (partner->surface_addr != 0u &&
+                        (partner->earliest_inuse_addr != partner->surface_addr ||
+                         partner->active_vmid != partner->surface_vmid ||
+                         (partner->surface_vmid != 0u && !partner->last_vm_walk_ok))) {
+                        (void)dcn4_commit_hubp_surface(ctx, sp, true);
+                    }
+                    dcn4_commit_pipe_ogam(ctx, sp);
+                }
+            }
         }
 
         if (ctx->host_ops.raise_irq) {
@@ -1048,6 +1347,11 @@ void rdna4_dcn4_tick_frame(rdna4_dcn4_ctx_t *ctx) {
 
     check_cross_head_hubp_aliasing(ctx);
     check_fams2_vrr_conflict(ctx, 0u, 0u);
+    check_dsc_odm_mismatch(ctx);
+    check_hdmi_frl_format_invariants(ctx);
+    check_odm_ogam_asymmetry(ctx);
+    check_mcache_collision(ctx);
+    check_hpo_frl_budget(ctx);
 }
 
 bool rdna4_dcn4_check_invariants(rdna4_dcn4_ctx_t *ctx) {
@@ -1056,6 +1360,11 @@ bool rdna4_dcn4_check_invariants(rdna4_dcn4_ctx_t *ctx) {
     check_det_crb_budget(ctx, RDNA4_DMU_SEG2_BASE + SEG2_COMPBUF_CTRL);
     check_cross_head_hubp_aliasing(ctx);
     check_fams2_vrr_conflict(ctx, 0u, 0u);
+    check_dsc_odm_mismatch(ctx);
+    check_hdmi_frl_format_invariants(ctx);
+    check_odm_ogam_asymmetry(ctx);
+    check_mcache_collision(ctx);
+    check_hpo_frl_budget(ctx);
     const uint32_t after = ctx->traps ? ctx->traps->total_recorded : 0u;
     return after == before;
 }
@@ -1266,15 +1575,31 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             off < DCN41_SEG2_PHY_MUX0_CONTROL + RDNA4_DCN_MAX_PORTS * DCN41_SEG2_PHY_MUX_STRIDE &&
             ((off - DCN41_SEG2_PHY_MUX0_CONTROL) % DCN41_SEG2_PHY_MUX_STRIDE) == 0u) {
             const uint32_t phy = (off - DCN41_SEG2_PHY_MUX0_CONTROL) / DCN41_SEG2_PHY_MUX_STRIDE;
-            if ((val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL &&
-                !ctx->ports[phy].phy_frl_enabled) {
-                char msg[128];
-                snprintf(msg, sizeof(msg),
-                         "Fatal clock-order: PHY_MUX%u routed to HDMI_FRL before PHY FRL enable",
-                         phy);
-                rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
-                                       phy, abs_dw, val, "dcn4/hpo-clk", msg);
-                return false;
+            if ((val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL) {
+                for (uint32_t other = 0u; other < RDNA4_DCN_MAX_PORTS; ++other) {
+                    if (other == phy) continue;
+                    const uint32_t other_val =
+                        ctx->seg2[DCN41_SEG2_PHY_MUX0_CONTROL + other * DCN41_SEG2_PHY_MUX_STRIDE];
+                    if ((other_val & DCN41_PHY_MUX_ENC_TYPE_MASK) == DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg),
+                                 "HPO HDMI FRL budget exceeded: PHY_MUX%u routed to HDMI_FRL while PHY_MUX%u holds it",
+                                 phy, other);
+                        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_FRL_BUDGET, true,
+                                               (phy << 4) | other, abs_dw, val,
+                                               "dcn4/hpo-budget", msg);
+                        return false;
+                    }
+                }
+                if (!ctx->ports[phy].phy_frl_enabled) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg),
+                             "Fatal clock-order: PHY_MUX%u routed to HDMI_FRL before PHY FRL enable",
+                             phy);
+                    rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_HPO_CLOCK_ORDER, true,
+                                           phy, abs_dw, val, "dcn4/hpo-clk", msg);
+                    return false;
+                }
             }
             ctx->seg2[off] = val;
             return true;
@@ -1377,7 +1702,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 p->dcc_enabled = (val & 0x2u) != 0u;
             } else if (off == SEG2_HUBP0_PRI_ADDR_LO + pipe * SEG2_HUBP_STRIDE) {
                 p->surface_addr = (p->surface_addr & 0xFFFFFFFF00000000ULL) | val;
-                if (!p->otg_master_locked && !p->surface_update_locked) {
+                if (!odm_owning_otg_locked(ctx, pipe) && !p->surface_update_locked) {
                     if (p->surface_vmid == 0u) {
                         p->active_vmid = 0u;
                         p->last_vm_walk_ok = true;
@@ -1391,7 +1716,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 }
             } else if (off == SEG2_HUBP0_PRI_ADDR_HI + pipe * SEG2_HUBP_STRIDE) {
                 p->surface_addr = (p->surface_addr & 0x00000000FFFFFFFFULL) | ((uint64_t)val << 32);
-                if (!p->otg_master_locked && !p->surface_update_locked) {
+                if (!odm_owning_otg_locked(ctx, pipe) && !p->surface_update_locked) {
                     if (p->surface_vmid == 0u) {
                         p->active_vmid = 0u;
                         p->last_vm_walk_ok = true;
@@ -1409,7 +1734,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                 p->surface_update_locked = (val & 0x00000001u) != 0u;
                 if (!p->surface_update_locked) {
                     p->surface_lock_held_frames = 0u;
-                    if (!p->otg_master_locked && p->surface_addr != 0u) {
+                    if (!odm_owning_otg_locked(ctx, pipe) && p->surface_addr != 0u) {
                         (void)dcn4_commit_hubp_surface(ctx, pipe, false);
                     }
                 }
@@ -1562,13 +1887,20 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                         (void)dcn4_commit_hubp_surface(ctx, pipe, false);
                     }
                     /* Commit OGAM bank on master unlock */
-                    p->ogam_mode_cur = p->ogam_mode_prog;
-                    p->ogam_bank_cur = p->ogam_bank_prog;
-                    uint32_t ogam_ctl = ctx->seg3[SEG3_OGAM0_BASE + pipe * SEG3_OGAM_STRIDE + SEG3_OGAM_REL_CONTROL];
-                    ogam_ctl = (ogam_ctl & ~0x00000380u) |
-                               ((p->ogam_mode_cur & 3u) << 7) |
-                               ((p->ogam_bank_cur & 1u) << 9);
-                    ctx->seg3[SEG3_OGAM0_BASE + pipe * SEG3_OGAM_STRIDE + SEG3_OGAM_REL_CONTROL] = ogam_ctl;
+                    dcn4_commit_pipe_ogam(ctx, pipe);
+                    /* Atomically commit 2:1 ODM partner pipe on the same master unlock */
+                    if (p->odm_combine_mode == 1u) {
+                        for (uint32_t s = 0u; s < 2u; ++s) {
+                            const uint32_t sp = p->odm_seg_pipes[s];
+                            if (sp >= RDNA4_DCN_MAX_PIPES || sp == pipe) continue;
+                            rdna4_dcn_pipe_t *partner = &ctx->pipes[sp];
+                            if (!partner->surface_update_locked && partner->domain_powered &&
+                                partner->surface_addr != 0u) {
+                                (void)dcn4_commit_hubp_surface(ctx, sp, false);
+                            }
+                            dcn4_commit_pipe_ogam(ctx, sp);
+                        }
+                    }
                 }
             }
             return true;
@@ -1644,7 +1976,7 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             if (rel == SEG3_OGAM_REL_CONTROL) {
                 p->ogam_mode_prog = val & 0x3u;
                 p->ogam_bank_prog = (val >> 2) & 0x1u;
-                if (!p->otg_master_locked) {
+                if (!odm_owning_otg_locked(ctx, pipe)) {
                     p->ogam_mode_cur = p->ogam_mode_prog;
                     p->ogam_bank_cur = p->ogam_bank_prog;
                 }

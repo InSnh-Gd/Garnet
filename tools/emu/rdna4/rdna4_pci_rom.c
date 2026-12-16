@@ -265,6 +265,11 @@ const char *rdna4_trap_code_name(rdna4_trap_code_t code) {
         case RDNA4_TRAP_GFXOFF_MMIO:            return "gfxoff-mmio";
         case RDNA4_TRAP_DTBCLK_UNCLOCKED:       return "dtbclk-unclocked";
         case RDNA4_TRAP_HPO_CLOCK_ORDER:        return "hpo-clock-order";
+        case RDNA4_TRAP_DSC_ODM_MISMATCH:       return "dsc-odm-mismatch";
+        case RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH: return "hdmi-frl-format-mismatch";
+        case RDNA4_TRAP_ODM_OGAM_ASYMMETRY:     return "odm-ogam-asymmetry";
+        case RDNA4_TRAP_MCACHE_COLLISION:       return "mcache-collision";
+        case RDNA4_TRAP_HPO_FRL_BUDGET:         return "hpo-frl-budget";
         default:                                return "unknown";
     }
 }

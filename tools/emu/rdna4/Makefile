@@ -28,14 +28,16 @@ CORE_SRCS := \
 CORE_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 QEMU_MOCK_OBJ := $(BUILD_DIR)/garnet_rdna4_qemu_mock.o
 DCN41_FRL_OBJ := $(BUILD_DIR)/dcn41_hdmi_frl.o
+ASIC_OBJ := $(BUILD_DIR)/amdgpu_asic.o
 LIB_EMU := $(BUILD_DIR)/librdna4_emu.a
 
 TEST_CORE := $(BUILD_DIR)/test_emu_core
 TEST_DISP := $(BUILD_DIR)/test_multidisplay_stress
+TEST_MATRIX := $(BUILD_DIR)/test_topology_matrix
 
 .PHONY: all test clean qemu-check
 
-all: $(LIB_EMU) $(QEMU_MOCK_OBJ) $(TEST_CORE) $(TEST_DISP)
+all: $(LIB_EMU) $(QEMU_MOCK_OBJ) $(TEST_CORE) $(TEST_DISP) $(TEST_MATRIX)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -55,8 +57,14 @@ $(TEST_CORE): tests/test_emu_core.c $(LIB_EMU) $(QEMU_MOCK_OBJ) $(DCN41_FRL_OBJ)
 $(DCN41_FRL_OBJ): ../../../src/dcn41/dcn41_hdmi_frl.c ../../../src/dcn41/dcn41_hdmi_frl.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(ASIC_OBJ): ../../../src/garnet/src/amd/amdgpu_asic.cpp ../../../src/garnet/src/amd/amdgpu_asic.h | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(TEST_DISP): tests/test_multidisplay_stress.cpp $(LIB_EMU) $(DCN41_FRL_OBJ) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $< $(DCN41_FRL_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
+
+$(TEST_MATRIX): tests/test_topology_matrix.cpp $(LIB_EMU) $(DCN41_FRL_OBJ) $(ASIC_OBJ) | $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $< $(DCN41_FRL_OBJ) $(ASIC_OBJ) $(LIB_EMU) $(LDFLAGS) -o $@
 
 qemu-check: $(QEMU_MOCK_OBJ)
 	@echo "PASS: QEMU wrapper syntax & type check clean (garnet_rdna4_qemu.c)"
@@ -66,6 +74,8 @@ test: all
 	./$(TEST_CORE)
 	@echo "=== Running Heterogeneous Multi-Display Stress Matrix CI (ASan+UBSan) ==="
 	./$(TEST_DISP)
+	@echo "=== Running 3-Display & 140+ Heterogeneous Topology Matrix CI (ASan+UBSan) ==="
+	./$(TEST_MATRIX)
 
 clean:
 	rm -rf $(BUILD_DIR)
