@@ -860,6 +860,18 @@ static inline bool gm_texture_should_zero_reused(bool skip_zero,
     return !skip_zero && !uses_lazy_memory;
 }
 
+/* Decide whether SYNC_SEED should attach an external timeline wait semaphore to
+ * the consumer's VkSubmitInfo. Returns false when the kernel omitted/cleared the
+ * fence or when the imported semaphore has already reached out_val. */
+static inline bool gm_ioaccel_sync_should_attach_wait(uint64_t out_token,
+                                                      uint64_t out_val,
+                                                      bool sem_queried_ok,
+                                                      uint64_t sem_cur_val) {
+    if (out_token == 0ull || out_val == 0ull) return false;
+    if (sem_queried_ok && sem_cur_val >= out_val) return false;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -2970,6 +2970,26 @@ static void test_submit_resync_att_fetch_view_and_memoryless_zero(void) {
     free(cb_src);
 }
 
+static void test_issue18_sync_seed_wait_attach_and_source_pins(void) {
+    /* 1. Pure wait-attachment admission policy for SYNC_SEED external timeline waits. */
+    assert(!gm_ioaccel_sync_should_attach_wait(0ull, 5ull, false, 0ull));
+    assert(!gm_ioaccel_sync_should_attach_wait(99ull, 0ull, false, 0ull));
+    assert(!gm_ioaccel_sync_should_attach_wait(99ull, 5ull, true, 5ull));
+    assert(!gm_ioaccel_sync_should_attach_wait(99ull, 5ull, true, 9ull));
+    assert(gm_ioaccel_sync_should_attach_wait(99ull, 5ull, true, 4ull));
+    assert(gm_ioaccel_sync_should_attach_wait(99ull, 5ull, false, 99ull));
+
+    /* 2. Source contract: garnet_surface.m uses gm_ioaccel_sync_should_attach_wait and clears
+     *    stale shadow-fence state instead of resurrecting dropped kernel tokens. */
+    char *surf_src = read_text_file_alloc("../garnet_surface.m");
+    if (!surf_src) surf_src = read_text_file_alloc("src/garnet-metal/garnet_surface.m");
+    assert(surf_src != NULL);
+    assert(strstr(surf_src, "gm_ioaccel_sync_should_attach_wait(") != NULL);
+    assert(strstr(surf_src, "get_semaphore_counter_value(") != NULL);
+    assert(strstr(surf_src, "token = root->_ioAccelSyncFenceToken;") == NULL);
+    free(surf_src);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -2995,6 +3015,7 @@ int main(void) {
     test_422_formats_and_simmetalhost_wait_sched();
     test_vs_cache_cross_wrapper_write_gen_and_gfx_att();
     test_submit_resync_att_fetch_view_and_memoryless_zero();
+    test_issue18_sync_seed_wait_attach_and_source_pins();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

@@ -382,6 +382,18 @@ static inline gm_cb_iosurface_handoff_plan_t gm_cb_plan_iosurface_handoff(
     return plan;
 }
 
+/* Decide whether a timed-out IOSurface transfer CB must quarantine the entire
+ * process's Metal device (permanently failing all future submits & BO reclaim)
+ * vs retaining only the unresolved CB to prevent DMA UAF. Fails closed when the
+ * kernel RO seqno page is unavailable or reports a real GPU hang. */
+static inline bool gm_cb_should_quarantine_device_on_ios_timeout(bool already_quarantined,
+                                                                 bool seqno_page_attached,
+                                                                 bool seqno_hung) {
+    if (already_quarantined) return true;
+    if (!seqno_page_attached) return true;
+    return seqno_hung;
+}
+
 /* Telemetry ring helpers. */
 void gm_cblog_init(gm_cblog_t *log);
 void gm_cblog_flush_interval(gm_cblog_t *log, uint64_t now_ns);

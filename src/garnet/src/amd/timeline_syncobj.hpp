@@ -170,6 +170,12 @@ public:
     kern_return_t resolveFenceToken(uint64_t sessionToken, uint32_t localHandle,
                                     uint64_t *outExportToken);
 
+    // Inspects a shared producer timeline fence for cross-process IOAccel admission
+    // (returns GarnetTimelineProducerFenceState; waits up to waitUnsubmittedNs if the
+    // producer is alive and its submit has not yet reached the kernel ring).
+    uint32_t inspectProducerFence(uint64_t exportToken, uint64_t targetValue,
+                                  uint64_t waitUnsubmittedNs);
+
     // ---- Bounded-DAG GPU submit vs per-session SW dependency queue ----
     kern_return_t submitTimeline(uint64_t sessionToken,
                                  const void *inBuf, uint32_t inBytes,

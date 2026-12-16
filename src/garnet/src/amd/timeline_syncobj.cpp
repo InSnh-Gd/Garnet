@@ -395,11 +395,19 @@ kern_return_t TimelineSyncobjManager::destroy(uint64_t sessionToken, uint32_t lo
     IOLockLock(lock_);
     syncAllHwSlotsLocked();
     bool freed = false;
+    bool ownerClosed = false;
     uint32_t objIdx = GARNET_TIMELINE_SLOT_NONE;
-    const uint32_t rc = garnet_timeline_destroy_handle(
-        &slab_, sessionToken, localHandle, &freed, &objIdx);
+    const uint32_t rc = garnet_timeline_destroy_handle_ex(
+        &slab_, sessionToken, localHandle, /*force_release=*/false,
+        &freed, &objIdx, &ownerClosed);
     if (rc == GARNET_TIMELINE_OK && freed && objIdx < GARNET_TIMELINE_MAX_GLOBAL) {
         writeWbSlotLocked(objIdx, 0ull);
+    }
+    if (rc == GARNET_TIMELINE_OK && ownerClosed) {
+        __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
     }
     IOLockUnlock(lock_);
     if (rc == GARNET_TIMELINE_OK) {
@@ -513,6 +521,12 @@ kern_return_t TimelineSyncobjManager::waitSync(uint64_t sessionToken,
             out->status    = GARNET_TIMELINE_OK;
             return kIOReturnSuccess;
         }
+        if (garnet_timeline_is_unresolvable_orphan(&o, in.target_value)) {
+            IOLockUnlock(lock_);
+            out->satisfied = 0u;
+            out->status    = GARNET_TIMELINE_ERR_ABORTED;
+            return kTlKrAborted;
+        }
         const uint64_t now = nowNs();
         const uint64_t elapsed = (now >= startNs) ? (now - startNs) : 0ull;
         if (elapsed >= capNs) {
@@ -577,6 +591,10 @@ kern_return_t TimelineSyncobjManager::registerAsyncWait(uint64_t sessionToken,
         IOLockUnlock(lock_);
         return kIOReturnSuccess;
     }
+    if (garnet_timeline_is_unresolvable_orphan(&o, targetValue)) {
+        IOLockUnlock(lock_);
+        return kTlKrAborted;
+    }
 
     uint32_t slot = GARNET_TIMELINE_SLOT_NONE;
     const uint32_t rc = garnet_timeline_waiter_arm(
@@ -619,7 +637,85 @@ kern_return_t TimelineSyncobjManager::importHandle(uint64_t sessionToken, uint32
 
 kern_return_t TimelineSyncobjManager::resolveFenceToken(uint64_t sessionToken, uint32_t localHandle,
                                                         uint64_t *outExportToken) {
-    return exportHandle(sessionToken, localHandle, outExportToken);
+    if (!outExportToken) return kIOReturnBadArgument;
+    *outExportToken = 0ull;
+    if (!inited_ || !lock_) return kIOReturnNotReady;
+    IOLockLock(lock_);
+    const uint32_t rc = garnet_timeline_export(&slab_, sessionToken, localHandle, outExportToken);
+    if (rc == GARNET_TIMELINE_OK) {
+        const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, localHandle);
+        if (hi != GARNET_TIMELINE_SLOT_NONE) {
+            auto &o = slab_.objs[slab_.handles[hi].obj_idx];
+            if (o.occupied && o.owner_session == sessionToken) {
+                o.producer_bound = true;
+            }
+        }
+    }
+    IOLockUnlock(lock_);
+    return pure_rc_to_kr(rc);
+}
+
+uint32_t TimelineSyncobjManager::inspectProducerFence(uint64_t exportToken, uint64_t targetValue,
+                                                      uint64_t waitUnsubmittedNs) {
+    if (!inited_ || !lock_ || exportToken == 0ull || targetValue == 0ull) {
+        return GARNET_TL_PROD_DROP;
+    }
+    const uint64_t startNs = nowNs();
+    const uint64_t capNs   = (waitUnsubmittedNs < RDNA4N_WAIT_CAP_NS)
+                                 ? waitUnsubmittedNs
+                                 : RDNA4N_WAIT_CAP_NS;
+
+    for (;;) {
+        IOLockLock(lock_);
+        if (!inited_ || quarantined_) {
+            IOLockUnlock(lock_);
+            return GARNET_TL_PROD_DROP;
+        }
+        uint32_t found = GARNET_TIMELINE_SLOT_NONE;
+        for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL; ++i) {
+            if (slab_.objs[i].occupied && slab_.objs[i].shared &&
+                slab_.objs[i].export_token == exportToken) {
+                found = i;
+                break;
+            }
+        }
+        if (found == GARNET_TIMELINE_SLOT_NONE) {
+            IOLockUnlock(lock_);
+            return GARNET_TL_PROD_DROP;
+        }
+        if (wbCpu_) {
+            sysmem_rmb();
+            const bool advanced = garnet_timeline_sync_hw_value(
+                &slab_.objs[found], __atomic_load_n(&wbCpu_[found], __ATOMIC_ACQUIRE));
+            invalidateHdpIfNeededLocked(advanced);
+        }
+        const uint32_t st = garnet_timeline_classify_producer_fence(&slab_.objs[found], targetValue);
+        if (st != GARNET_TL_PROD_UNSUBMITTED) {
+            IOLockUnlock(lock_);
+            return st;
+        }
+        const uint64_t now = nowNs();
+        const uint64_t elapsed = (now >= startNs) ? (now - startNs) : 0ull;
+        if (capNs == 0ull || elapsed >= capNs) {
+            IOLockUnlock(lock_);
+            return GARNET_TL_PROD_DROP;
+        }
+#ifdef KERNEL
+        const uint64_t rem = capNs - elapsed;
+        const uint64_t sliceNs = (rem < 1000000ull) ? rem : 1000000ull;
+        AbsoluteTime deadline {};
+        clock_interval_to_deadline(static_cast<uint32_t>(sliceNs), kNanosecondScale, &deadline);
+        const int sr = IOLockSleepDeadline(lock_, const_cast<uint32_t *>(&waitWakeToken_),
+                                           deadline, THREAD_ABORTSAFE);
+        IOLockUnlock(lock_);
+        if (sr == THREAD_INTERRUPTED) {
+            return GARNET_TL_PROD_DROP;
+        }
+#else
+        IOLockUnlock(lock_);
+        IOSleep(1);
+#endif
+    }
 }
 
 kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
@@ -877,10 +973,12 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     tl_free(hwJob, sizeof(TimelineHardwareSubmit));
 
     bool wokeReset = false;
+    bool dispatchedSig = false;
     bool pumpAfterSig = false;
     IOLockLock(lock_);
     if (dkr == kIOReturnSuccess) {
         totalGpuWaitsEmitted_ += nGpuWaits;
+        dispatchedSig = (view.num_signals > 0u);
         for (uint32_t i = 0u; i < view.num_signals; ++i) {
             if (recordDispatchedSignalLocked(sigObjIdx[i], sigObjId[i], sigs[i].value,
                                              seqno, ringKind, maxWaitDagDepth + 1u)) {
@@ -908,7 +1006,7 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
         }
     }
     syncAllHwSlotsLocked();
-    if (wokeReset) {
+    if (wokeReset || dispatchedSig) {
         __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
         IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
@@ -965,6 +1063,9 @@ void TimelineSyncobjManager::deliverReadyWaiters() {
                 } else if (o.signaled_value >= w.target_value) {
                     fire = true;
                     st   = kIOReturnSuccess;
+                } else if (garnet_timeline_is_unresolvable_orphan(&o, w.target_value)) {
+                    fire = true;
+                    st   = kTlKrAborted;
                 }
             }
 
@@ -1035,6 +1136,7 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
         const uint64_t now = nowNs();
 
         // 1. Expire timed-out or aborted deferred jobs first so dead producers never wedge slots.
+        bool expiredPoisoned = false;
         for (uint32_t i = 0u; i < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++i) {
             DeferredSubmitSlot &d = swQueue_[i];
             if (!d.occupied) continue;
@@ -1044,7 +1146,8 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                 if (oi >= GARNET_TIMELINE_MAX_GLOBAL ||
                     !slab_.objs[oi].occupied ||
                     slab_.objs[oi].obj_id != d.waits[w].obj_id ||
-                    slab_.objs[oi].poisoned) {
+                    slab_.objs[oi].poisoned ||
+                    garnet_timeline_is_unresolvable_orphan(&slab_.objs[oi], d.waits[w].value)) {
                     failJob = true;
                 }
             }
@@ -1056,12 +1159,19 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                         slab_.objs[oi].occupied &&
                         slab_.objs[oi].obj_id == d.signals[s].obj_id) {
                         slab_.objs[oi].poisoned = true;
+                        expiredPoisoned = true;
                     }
                 }
                 d.occupied = false;
                 if (swQueuedCount_ > 0u) swQueuedCount_--;
                 totalSwExpired_++;
             }
+        }
+        if (expiredPoisoned) {
+            __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+            IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
         }
 
         // 2. Select oldest FIFO job (lowest job_id) whose dependencies are all SATISFIED or GPU_BOUNDED
@@ -1114,6 +1224,9 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
 
         if (bestIdx == GARNET_TIMELINE_SLOT_NONE) {
             IOLockUnlock(lock_);
+            if (expiredPoisoned) {
+                deliverReadyWaiters();
+            }
             break;
         }
 
@@ -1246,14 +1359,15 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             }
         }
         syncAllHwSlotsLocked();
-        if (wokeReset) {
+        const bool dispatchPoisoned = (dkr != kIOReturnSuccess && promotedSigCount > 0u);
+        if (wokeReset || promotedSigCount > 0u) {
             __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
             IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
 #endif
         }
         IOLockUnlock(lock_);
-        if (wokeReset) {
+        if (wokeReset || expiredPoisoned || dispatchPoisoned) {
             deliverReadyWaiters();
         }
     }
@@ -1316,15 +1430,35 @@ void TimelineSyncobjManager::onProgress() {
 void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
     if (!inited_ || !lock_ || sessionToken == 0ull) return;
 
-    // 1. Cancel every SW-queued deferred submit owned by this session so it never touches hardware.
+    // 1. Cancel every SW-queued deferred submit owned by this session so it never touches hardware,
+    //    and poison its target signal timelines so cross-session waiters abort instead of hanging.
+    bool wokeConsumers = false;
     IOLockLock(lock_);
     if (swQueue_) {
+        bool poisonedAny = false;
         for (uint32_t i = 0u; i < GARNET_TIMELINE_SWQ_MAX_GLOBAL; ++i) {
-            if (swQueue_[i].occupied && swQueue_[i].session_token == sessionToken) {
-                swQueue_[i].occupied = false;
+            DeferredSubmitSlot &d = swQueue_[i];
+            if (d.occupied && d.session_token == sessionToken) {
+                for (uint32_t s = 0u; s < d.num_signals; ++s) {
+                    const uint32_t oi = d.signals[s].obj_idx;
+                    if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
+                        slab_.objs[oi].occupied &&
+                        slab_.objs[oi].obj_id == d.signals[s].obj_id) {
+                        slab_.objs[oi].poisoned = true;
+                        poisonedAny = true;
+                    }
+                }
+                d.occupied = false;
                 if (swQueuedCount_ > 0u) swQueuedCount_--;
                 totalSwCancelled_++;
             }
+        }
+        if (poisonedAny) {
+            wokeConsumers = true;
+            __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+            IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
         }
     }
     IOLockUnlock(lock_);
@@ -1379,18 +1513,35 @@ void TimelineSyncobjManager::drainSession(uint64_t sessionToken) {
     //    GPU RELEASE_MEM enter retiring state and are NOT recycled until GPU write completes).
     IOLockLock(lock_);
     syncAllHwSlotsLocked();
+    bool ownerClosedAny = false;
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
         if (slab_.handles[i].occupied && slab_.handles[i].session_token == sessionToken) {
             const uint32_t lh = slab_.handles[i].local_handle;
             bool freed = false;
+            bool ownerClosed = false;
             uint32_t oi = GARNET_TIMELINE_SLOT_NONE;
-            (void)garnet_timeline_destroy_handle(&slab_, sessionToken, lh, &freed, &oi);
+            (void)garnet_timeline_destroy_handle_ex(
+                &slab_, sessionToken, lh, /*force_release=*/true, &freed, &oi, &ownerClosed);
             if (freed && oi < GARNET_TIMELINE_MAX_GLOBAL) {
                 writeWbSlotLocked(oi, 0ull);
             }
+            if (ownerClosed) {
+                ownerClosedAny = true;
+            }
         }
     }
+    if (ownerClosedAny) {
+        wokeConsumers = true;
+        __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+#endif
+    }
     IOLockUnlock(lock_);
+    if (wokeConsumers) {
+        deliverReadyWaiters();
+        pumpDeferredJobs();
+    }
 }
 
 void TimelineSyncobjManager::completeOnRingReset(uint32_t ringKind, uint64_t resetSeqno) {

@@ -1067,6 +1067,37 @@ static void test_present_drawable_iosurface_handoff_plan(void) {
     assert(!p5.wait_prior_handoff && !p5.publish_new_handoff && !p5.require_async_retire);
 }
 
+static void test_issue18_ios_timeout_quarantine_policy_and_source_pins(void) {
+    /* Healthy GPU confirmed by RO seqno page must NOT brick the whole process's Metal device. */
+    assert(!gm_cb_should_quarantine_device_on_ios_timeout(false, true, false));
+    /* Real GPU hang or missing seqno page (fail-closed) or prior quarantine MUST quarantine. */
+    assert(gm_cb_should_quarantine_device_on_ios_timeout(false, true, true));
+    assert(gm_cb_should_quarantine_device_on_ios_timeout(false, false, false));
+    assert(gm_cb_should_quarantine_device_on_ios_timeout(false, false, true));
+    assert(gm_cb_should_quarantine_device_on_ios_timeout(true, true, false));
+
+    /* Verify garnet_command_buffer.m wires per-CB unresolved retention + counter fast-path skip. */
+    FILE *fp = fopen("../garnet_command_buffer.m", "rb");
+    if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long flen = ftell(fp);
+    assert(flen > 0);
+    rewind(fp);
+    char *cbuf = (char *)malloc((size_t)flen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)flen, fp) == (size_t)flen);
+    cbuf[flen] = '\0';
+    fclose(fp);
+    assert(strstr(cbuf, "gm_cb_should_quarantine_device_on_ios_timeout(") != NULL);
+    assert(strstr(cbuf, "gm_cb_handle_unresolved_ios_timeout(") != NULL);
+    assert(strstr(cbuf, "gm_cb_retain_unresolved(") != NULL);
+    const char *ext_wait = strstr(cbuf, "- (void)rdna4AddExternalTimelineWait:");
+    assert(ext_wait != NULL);
+    assert(strstr(ext_wait, "get_semaphore_counter_value(") != NULL);
+    free(cbuf);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -1079,6 +1110,7 @@ int main(void) {
     test_targeted_indirect_compute_barrier_and_source_pins();
     test_commit_and_hold_and_wait_sched_pins();
     test_present_drawable_iosurface_handoff_plan();
+    test_issue18_ios_timeout_quarantine_policy_and_source_pins();
     puts("PASS test-core-command-sched");
     return 0;
 }

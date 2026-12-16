@@ -19,6 +19,7 @@
 #include "amd/vram_pressure_pure.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -2117,11 +2118,234 @@ void test_timeline_ring_reset_completion() {
     h.teardown();
 }
 
+void test_timeline_issue18_orphan_refcount_and_producer_admission() {
+    TimelineTestHarness h;
+    h.setup();
+
+    auto steadyNowNs = [](void *) -> uint64_t {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    };
+    h.mgr.setClockHook(steadyNowNs, nullptr);
+
+    // 1. Same-session import refcounting: destroying a re-imported alias (e.g. g_shadowFences LRU
+    //    eviction of WindowServer's own queue timeline) MUST NOT destroy the live owner handle,
+    //    while drainSession() force-releases the slot cleanly on client close.
+    {
+        constexpr uint64_t kSessWs = 0x7101ull;
+        rdna4n_timeline_create_out ownTl{};
+        check(h.mgr.create(kSessWs, 88u, rdna4n_timeline_create_in{ 1ull, 0u, 0u }, &ownTl) == kIOReturnSuccess,
+              "issue18: create WS queue timeline");
+        uint64_t tok = 0ull;
+        check(h.mgr.resolveFenceToken(kSessWs, ownTl.handle, &tok) == kIOReturnSuccess && tok != 0ull,
+              "issue18: resolveFenceToken exports WS timeline");
+        uint32_t aliasH = 0u;
+        uint64_t aliasV = 0ull;
+        check(h.mgr.importHandle(kSessWs, 88u, true, tok, &aliasH, &aliasV) == kIOReturnSuccess &&
+              aliasH == ownTl.handle && aliasV == 1ull,
+              "issue18: same-session re-import returns existing handle with incremented refcount");
+        check(h.mgr.destroy(kSessWs, aliasH) == kIOReturnSuccess,
+              "issue18: destroying re-imported alias drops only one handle_refcnt");
+        uint64_t qv = 0ull, qf = 0ull;
+        check(h.mgr.query(kSessWs, ownTl.handle, &qv, &qf) == kIOReturnSuccess && qv == 1ull,
+              "issue18: live owner timeline handle survives alias eviction");
+        check(h.mgr.signalCpu(kSessWs, ownTl.handle, 3ull, &qv) == kIOReturnSuccess && qv == 3ull,
+              "issue18: live owner timeline remains signalable after alias eviction");
+
+        // Re-import again (handle_refcnt=2) and verify drainSession() reaps the slot completely.
+        check(h.mgr.importHandle(kSessWs, 88u, true, tok, &aliasH, &aliasV) == kIOReturnSuccess,
+              "issue18: second same-session re-import succeeds");
+        h.mgr.drainSession(kSessWs);
+        check(h.mgr.diagStats().active_objs == 0u,
+              "issue18: drainSession force-releases multi-refcounted same-session handle");
+    }
+
+    // 2. drainSession() cancelling a swQueue_ deferred submit MUST poison its signal timeline
+    //    and immediately wake both blocking waitSync() and armed async waiters with kTlKrAborted.
+    {
+        constexpr uint64_t kSessProd = 0x7201ull;
+        constexpr uint64_t kSessWs   = 0x7202ull;
+        rdna4n_timeline_create_out waitTl{}, sigTl{};
+        check(h.mgr.create(kSessProd, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &waitTl) == kIOReturnSuccess &&
+              h.mgr.create(kSessProd, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &sigTl) == kIOReturnSuccess,
+              "issue18: create producer wait and signal timelines");
+        uint64_t sigTok = 0ull;
+        check(h.mgr.exportHandle(kSessProd, sigTl.handle, &sigTok) == kIOReturnSuccess && sigTok != 0ull,
+              "issue18: export producer signal timeline");
+        uint32_t wsH = 0u;
+        uint64_t wsV = 0ull;
+        check(h.mgr.importHandle(kSessWs, 88u, true, sigTok, &wsH, &wsV) == kIOReturnSuccess,
+              "issue18: WS imports producer signal timeline");
+
+        auto deferPayload = h.buildSubmitPayload(
+            1u,
+            { rdna4n_timeline_dep{ waitTl.handle, 0u, 99ull } },
+            { rdna4n_timeline_dep{ sigTl.handle, 0u, 5ull } });
+        rdna4n_cs_timeline_out deferOut{};
+        check(h.mgr.submitTimeline(kSessProd, deferPayload.data(),
+                                   static_cast<uint32_t>(deferPayload.size()), &deferOut) == kIOReturnSuccess &&
+              (deferOut.flags & RDNA4N_CS_TL_OUT_DEFERRED) != 0u,
+              "issue18: producer future-wait submit defers to swQueue_");
+
+        h.deliveries.clear();
+        uint64_t asyncRef[8]{ 0xD101ull, 0x2000ull, 0x4001ull, 0, 0, 0, 0, 0 };
+        bool already = false;
+        check(h.mgr.registerAsyncWait(kSessWs, wsH, 5ull, 0ull, 0xD101ull, 0x2000ull, 0x4001ull,
+                                      asyncRef, &already) == kIOReturnSuccess && !already,
+              "issue18: WS arms async waiter on deferred producer signal");
+
+        std::atomic<kern_return_t> waitKr{ kIOReturnSuccess };
+        rdna4n_timeline_wait_out wout{};
+        std::thread waiter([&]() {
+            rdna4n_timeline_wait_in win{};
+            win.handle = wsH;
+            win.target_value = 5ull;
+            win.timeout_ns = 300000000ull; // 300 ms
+            waitKr.store(h.mgr.waitSync(kSessWs, win, &wout), std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        h.mgr.drainSession(kSessProd);
+        waiter.join();
+
+        check(waitKr.load(std::memory_order_acquire) == kTlKrAborted &&
+              wout.status == GARNET_TIMELINE_ERR_ABORTED,
+              "issue18: drainSession poisons cancelled swQueue_ signals and aborts blocking WS waitSync");
+        check(h.deliveries.size() == 1u && h.deliveries[0].status == kTlKrAborted,
+              "issue18: drainSession delivers kTlKrAborted to WS async waiter on cancelled swQueue_ signal");
+        check(h.mgr.inspectProducerFence(sigTok, 5ull, 50000000ull) == GARNET_TL_PROD_DROP,
+              "issue18: inspectProducerFence immediately drops poisoned timeline");
+        h.mgr.drainSession(kSessWs);
+    }
+
+    // 3. Orphaned producer_bound timeline: in-flight GPU work (<= pending_gpu) stays resolvable,
+    //    while unsubmitted values (> pending_gpu) abort immediately across waitSync / async /
+    //    inspectProducerFence. Generic non-producer_bound shared events remain unaffected.
+    {
+        constexpr uint64_t kSessProd = 0x7301ull;
+        constexpr uint64_t kSessWs   = 0x7302ull;
+        rdna4n_timeline_create_out prodTl{};
+        check(h.mgr.create(kSessProd, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &prodTl) == kIOReturnSuccess,
+              "issue18: create producer_bound timeline");
+        uint64_t tok = 0ull;
+        check(h.mgr.resolveFenceToken(kSessProd, prodTl.handle, &tok) == kIOReturnSuccess && tok != 0ull,
+              "issue18: resolveFenceToken marks timeline producer_bound");
+
+        auto gpuPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ prodTl.handle, 0u, 10ull } });
+        rdna4n_cs_timeline_out gpuOut{};
+        check(h.mgr.submitTimeline(kSessProd, gpuPayload.data(),
+                                   static_cast<uint32_t>(gpuPayload.size()), &gpuOut) == kIOReturnSuccess,
+              "issue18: dispatch producer GPU signal val=10 onto ring");
+
+        uint32_t wsH = 0u;
+        uint64_t wsV = 0ull;
+        check(h.mgr.importHandle(kSessWs, 88u, true, tok, &wsH, &wsV) == kIOReturnSuccess,
+              "issue18: WS imports producer_bound timeline");
+
+        // Producer exits right after submitting val=10 (and hypothetically publishing unsubmitted val=11).
+        h.mgr.drainSession(kSessProd);
+
+        rdna4n_timeline_wait_in w11{};
+        w11.handle = wsH;
+        w11.target_value = 11ull;
+        w11.timeout_ns = 100000000ull;
+        rdna4n_timeline_wait_out out11{};
+        check(h.mgr.waitSync(kSessWs, w11, &out11) == kTlKrAborted &&
+              out11.status == GARNET_TIMELINE_ERR_ABORTED,
+              "issue18: orphaned producer_bound waitSync on unsubmitted val=11 aborts immediately");
+
+        uint64_t asyncRef[8]{ 0xD201ull, 0x2000ull, 0x4002ull, 0, 0, 0, 0, 0 };
+        bool already = false;
+        check(h.mgr.registerAsyncWait(kSessWs, wsH, 11ull, 0ull, 0xD201ull, 0x2000ull, 0x4002ull,
+                                      asyncRef, &already) == kTlKrAborted,
+              "issue18: orphaned producer_bound registerAsyncWait on unsubmitted val=11 aborts immediately");
+        check(h.mgr.inspectProducerFence(tok, 11ull, 50000000ull) == GARNET_TL_PROD_DROP,
+              "issue18: inspectProducerFence drops orphaned unsubmitted val=11");
+        check(h.mgr.inspectProducerFence(tok, 10ull, 0ull) == GARNET_TL_PROD_GPU_PENDING,
+              "issue18: inspectProducerFence preserves in-flight GPU signal val=10 after producer exit");
+
+        // Simulate GPU RELEASE_MEM64 retiring val=10 on the WB slot.
+        const uint64_t wbAddr = h.jobs.back().sigs[0].wb_gpu_addr;
+        const uint32_t objIdx = static_cast<uint32_t>((wbAddr - h.mgr.wbGpuAddrOfSlot(0u)) / GARNET_TIMELINE_WB_SLOT_STRIDE);
+        *h.mgr.wbCpuPtrOfSlot(objIdx) = 10ull;
+        h.mgr.onProgress();
+
+        rdna4n_timeline_wait_in w10{};
+        w10.handle = wsH;
+        w10.target_value = 10ull;
+        w10.timeout_ns = 10000000ull;
+        rdna4n_timeline_wait_out out10{};
+        check(h.mgr.waitSync(kSessWs, w10, &out10) == kIOReturnSuccess && out10.satisfied == 1u,
+              "issue18: in-flight GPU val=10 still retires cleanly after producer exit");
+        check(h.mgr.inspectProducerFence(tok, 10ull, 0ull) == GARNET_TL_PROD_SIGNALED,
+              "issue18: inspectProducerFence reports SIGNALED once WB advances to 10");
+        h.mgr.drainSession(kSessWs);
+
+        // Non-producer_bound generic shared timeline (MTLSharedEvent) remains signalable after creator closes.
+        constexpr uint64_t kSessA = 0x7311ull;
+        constexpr uint64_t kSessB = 0x7312ull;
+        rdna4n_timeline_create_out evTl{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &evTl) == kIOReturnSuccess,
+              "issue18: create generic shared timeline");
+        uint64_t evTok = 0ull;
+        check(h.mgr.exportHandle(kSessA, evTl.handle, &evTok) == kIOReturnSuccess,
+              "issue18: export generic shared timeline");
+        uint32_t bH = 0u;
+        uint64_t bV = 0ull;
+        check(h.mgr.importHandle(kSessB, 501u, false, evTok, &bH, &bV) == kIOReturnSuccess,
+              "issue18: peer imports generic shared timeline");
+        h.mgr.drainSession(kSessA);
+        h.deliveries.clear();
+        uint64_t evRef[8]{ 0xD202ull, 0x2000ull, 0x4003ull, 0, 0, 0, 0, 0 };
+        check(h.mgr.registerAsyncWait(kSessB, bH, 5ull, 0ull, 0xD202ull, 0x2000ull, 0x4003ull,
+                                      evRef, &already) == kIOReturnSuccess && !already,
+              "issue18: generic non-producer_bound shared timeline stays armable after creator closes");
+        uint64_t newEvV = 0ull;
+        check(h.mgr.signalCpu(kSessB, bH, 5ull, &newEvV) == kIOReturnSuccess && newEvV == 5ull &&
+              h.deliveries.size() == 1u && h.deliveries[0].status == kIOReturnSuccess,
+              "issue18: peer can still signal generic shared timeline after creator closes");
+        h.mgr.drainSession(kSessB);
+    }
+
+    // 4. inspectProducerFence live-unsubmitted bounded wait + wakeup when concurrent submit hits kernel.
+    {
+        constexpr uint64_t kSessLive = 0x7401ull;
+        rdna4n_timeline_create_out liveTl{};
+        check(h.mgr.create(kSessLive, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &liveTl) == kIOReturnSuccess,
+              "issue18: create live producer timeline");
+        uint64_t tok = 0ull;
+        check(h.mgr.resolveFenceToken(kSessLive, liveTl.handle, &tok) == kIOReturnSuccess && tok != 0ull,
+              "issue18: export live producer timeline");
+
+        check(h.mgr.inspectProducerFence(tok, 4ull, 0ull) == GARNET_TL_PROD_DROP,
+              "issue18: zero-wait inspectProducerFence drops unsubmitted live producer");
+        check(h.mgr.inspectProducerFence(tok, 4ull, 10000000ull) == GARNET_TL_PROD_DROP,
+              "issue18: bounded-wait inspectProducerFence drops stalled unsubmitted live producer");
+
+        std::atomic<uint32_t> inspected{ GARNET_TL_PROD_DROP };
+        std::thread inspector([&]() {
+            inspected.store(h.mgr.inspectProducerFence(tok, 4ull, 300000000ull), std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        auto subPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ liveTl.handle, 0u, 4ull } });
+        rdna4n_cs_timeline_out subOut{};
+        check(h.mgr.submitTimeline(kSessLive, subPayload.data(),
+                                   static_cast<uint32_t>(subPayload.size()), &subOut) == kIOReturnSuccess,
+              "issue18: concurrent producer submit dispatches val=4 to ring");
+        inspector.join();
+        check(inspected.load(std::memory_order_acquire) == GARNET_TL_PROD_GPU_PENDING,
+              "issue18: inspectProducerFence wakes on concurrent submitTimeline and returns GPU_PENDING");
+        h.mgr.drainSession(kSessLive);
+    }
+
+    h.teardown();
+}
+
 int main() {
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
     test_timeline_ring_reset_completion();
+    test_timeline_issue18_orphan_refcount_and_producer_admission();
     test_vram_pressure_watermarks_all_skus();
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();
     test_mes_umq_exclusive_doorbell_pages();
