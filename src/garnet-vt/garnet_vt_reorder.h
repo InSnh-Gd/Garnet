@@ -44,6 +44,8 @@ struct garnet_vt_reorder_job {
     uint32_t displayOrder;
     uint32_t h264FrameNum;
     uint16_t h264IdrId;
+    uint32_t h264UnmarkCount;
+    uint32_t h264UnmarkFrameNums[2];
     uint8_t showExistingMapIdx;
 };
 
@@ -54,6 +56,11 @@ struct garnet_vt_reorder_queue {
     bool hasAnchor;
     uint8_t currAnchorSlot;
     uint8_t prevAnchorSlot;
+    uint32_t currAnchorFrameNum;
+    uint32_t prevAnchorFrameNum;
+    bool hasPrevAnchor;
+    uint32_t midRefFrameNum;
+    bool hasMidRef;
     uint32_t gopDisplay;
     uint32_t nextFrameNum;
     uint16_t nextIdrId;

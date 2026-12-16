@@ -1,5 +1,5 @@
 /*
- * gm_gate_policy.c - Pure C11 implementation of process admission, Seatbelt latch,
+ * gm_gate_policy.c - Implementation of process admission, Seatbelt latch,
  * denylist/kill-file checks, WindowServer M4EX06 isolation, 'GRNT' handshake probe,
  * CoreImage env overrides, and shader dump ACL enforcement.
  */
@@ -51,7 +51,8 @@ void gm_gate_probe_seatbelt(gm_seatbelt_latch_t *latch, const gm_platform_ops_t 
     int s_den = 0, r_den = 0, w_den = 0;
     if (plat && plat->sandbox_check_fn) {
         s_den = plat->sandbox_check_fn(plat->ctx, "file-read-metadata", GM_PATH_KILL_PRIMARY) != 0 ? 1 : 0;
-        r_den = plat->sandbox_check_fn(plat->ctx, "file-read-data", GM_PATH_DENY_DIR_PRIMARY) != 0 ? 1 : 0;
+        r_den = plat->sandbox_check_fn(plat->ctx, "file-read-data",
+                                       GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME) != 0 ? 1 : 0;
         w_den = plat->sandbox_check_fn(plat->ctx, "file-write-data", "/private/var/tmp") != 0 ? 1 : 0;
     }
     atomic_store_explicit(&latch->stat_denied, s_den, memory_order_relaxed);
@@ -351,13 +352,17 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
 
     const uint32_t abi_major = (uint32_t)(hello_out[0] & 0xFFFFu);
     const uint32_t abi_minor = (uint32_t)((hello_out[0] >> 16) & 0xFFFFu);
+    const uint32_t kext_build = (uint32_t)hello_out[1];
     const uint64_t vmid = hello_out[3];
     if (abi_major != GM_GRNT_ABI_VERSION || vmid > 15ull) {
         return false;
     }
+    if (kext_build != 0u && kext_build < GM_GRNT_MIN_KEXT_BUILD) {
+        return false;
+    }
     out->abi_major  = abi_major;
     out->abi_minor  = abi_minor;
-    out->kext_build = (uint32_t)hello_out[1];
+    out->kext_build = kext_build;
     out->max_ibs    = (uint32_t)hello_out[2];
     out->vmid       = (uint32_t)vmid;
 
@@ -386,6 +391,17 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
     out->has_iosurf_multi_cons = (flags & GM_GRNT_CAP_IOSURF_MULTI_CONS) != 0u;
     out->has_vram_pressure     = (flags & GM_GRNT_CAP_VRAM_PRESSURE) != 0u;
     out->has_mes_umq           = (flags & GM_GRNT_CAP_MES_UMQ) != 0u;
+
+    uint32_t budget_flags = 0u;
+    uint32_t budget_cap_lo = 0u;
+    uint32_t budget_cap_hi = 0u;
+    memcpy(&budget_flags, info_buf + GM_GRNT_INFO_OFF_BUDGET_FLAGS, sizeof(budget_flags));
+    memcpy(&budget_cap_lo, info_buf + GM_GRNT_INFO_OFF_BUDGET_CAP_LO, sizeof(budget_cap_lo));
+    memcpy(&budget_cap_hi, info_buf + GM_GRNT_INFO_OFF_BUDGET_CAP_HI, sizeof(budget_cap_hi));
+    out->budget_flags         = budget_flags;
+    out->app_budget_cap_bytes = ((uint64_t)budget_cap_hi << 32) | (uint64_t)budget_cap_lo;
+    out->has_app_budget_cap   = ((budget_flags & GM_GRNT_BUDGET_VALID) != 0u &&
+                                 out->app_budget_cap_bytes > 0ull);
 
     uint32_t pressure_lvl = 0u;
     uint32_t util_permille = 0u;

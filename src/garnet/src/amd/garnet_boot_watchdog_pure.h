@@ -8,11 +8,16 @@
 	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdog"
 #define GARNET_WATCHDOG_SIG_NVRAM_KEY \
 	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdogSig"
+#define GARNET_WATCHDOG_DISK_DIR \
+	"/Library/Application Support/Garnet"
+#define GARNET_WATCHDOG_DISK_STRIKE_PATH \
+	GARNET_WATCHDOG_DISK_DIR "/.watchdog-unproven-strikes"
 
 constexpr uint32_t kWatchdogParkThreshold = 2u;
 constexpr uint32_t kWatchdogMaxCount = 99u;
 constexpr size_t   kWatchdogSigMaxLen = 32u;
 constexpr size_t   kWatchdogOsTagMaxLen = 16u;
+constexpr uint64_t kWatchdogDiskStrikeMaxBytes = 64u;
 
 enum WatchdogDecision : uint8_t {
 	kWatchdogDisabled = 0u,
@@ -96,6 +101,7 @@ enum GarnetBootPhase : uint32_t {
 	kBootPhasePmInit      = 10u,
 	kBootPhaseFbNotify    = 11u,
 	kBootPhaseComplete    = 12u,
+	kBootPhaseFwMount     = 13u,
 };
 
 constexpr const char *garnet_boot_phase_name(uint32_t phase) {
@@ -113,6 +119,7 @@ constexpr const char *garnet_boot_phase_name(uint32_t phase) {
 	case kBootPhasePmInit:      return "pm-init";
 	case kBootPhaseFbNotify:    return "fb-notify";
 	case kBootPhaseComplete:    return "complete";
+	case kBootPhaseFwMount:     return "fw-mount";
 	default:                    return "unknown";
 	}
 }
@@ -125,6 +132,22 @@ constexpr uint32_t garnet_boot_deadline_ms(bool argPresent, uint32_t argSec, boo
 	if (sec < kBootDeadlineMinSec) sec = kBootDeadlineMinSec;
 	if (sec > kBootDeadlineMaxSec) sec = kBootDeadlineMaxSec;
 	return sec * 1000u;
+}
+
+// Bounded one-shot deadline extension for external BootKC VFS firmware mount waits.
+// When the user did NOT explicitly override garnet-boot-timeout, adds fwWaitBudgetMs
+// (clamped to kBootDeadlineMaxSec) so slow SATA/FileVault/APFS-replay mounts cannot
+// falsely trip the 30s GPU-hang watchdog. Explicit overrides are never extended.
+constexpr uint32_t garnet_boot_deadline_with_fw_wait_ms(
+	uint32_t baseDeadlineMs,
+	bool deadlineExplicit,
+	uint32_t fwWaitBudgetMs
+) {
+	if (baseDeadlineMs == 0u) return 0u;
+	if (deadlineExplicit) return baseDeadlineMs;
+	const uint64_t sum = static_cast<uint64_t>(baseDeadlineMs) + static_cast<uint64_t>(fwWaitBudgetMs);
+	const uint64_t maxMs = static_cast<uint64_t>(kBootDeadlineMaxSec) * 1000ull;
+	return static_cast<uint32_t>(sum < maxMs ? sum : maxMs);
 }
 
 constexpr bool garnet_boot_hang_reboot_enabled(bool argPresent, uint32_t argVal, bool watchdogBypass) {
@@ -301,4 +324,53 @@ constexpr bool garnet_watchdog_should_write_on_start(
 	if (watchdogBypass) return false;
 	if (storedCount >= kWatchdogParkThreshold) return false;
 	return eagerArg || storedCount > 0u || buildSigChanged;
+}
+
+// Emulated-NVRAM persistent disk strike fallback: when NVRAM persistence across
+// reboot is unproven (e.g. RAM-only emulated UEFI NVRAM), combine the disk
+// strike counter with the NVRAM counter so repeated hard-reset boot loops park
+// cleanly at kWatchdogParkThreshold. Proven NVRAM remains authoritative.
+constexpr uint32_t garnet_watchdog_effective_count(
+	uint32_t nvramCount,
+	bool persistenceProven,
+	uint32_t diskStrikeCount
+) {
+	if (persistenceProven) return nvramCount;
+	return (diskStrikeCount > nvramCount) ? diskStrikeCount : nvramCount;
+}
+
+// Re-evaluate emulated-NVRAM disk strikes after the root filesystem mounts
+// (BootKC start() runs before /Library/Application Support/Garnet is mounted).
+// Proven NVRAM remains authoritative and garnet-watchdog=0 still bypasses.
+constexpr bool garnet_watchdog_should_park_after_mount(
+	bool persistenceProven,
+	bool bypassArg,
+	uint32_t diskStrikeCount
+) {
+	if (persistenceProven || bypassArg) return false;
+	return garnet_watchdog_decide(
+		true, false, garnet_watchdog_effective_count(0u, false, diskStrikeCount)
+	).decision == kWatchdogPark;
+}
+
+// Validate vnode ownership, type, permissions, and bounded size for the disk
+// strike directory or regular file before reading it in kernel context.
+constexpr bool garnet_watchdog_disk_dir_vnode_ok(
+	bool isDir,
+	bool isSymlink,
+	uint32_t uid,
+	uint32_t mode
+) {
+	return isDir && !isSymlink && uid == 0u && (mode & 0022u) == 0u;
+}
+
+constexpr bool garnet_watchdog_disk_strike_vnode_ok(
+	bool isReg,
+	bool isSymlink,
+	uint32_t uid,
+	uint32_t mode,
+	uint64_t size
+) {
+	return isReg && !isSymlink && uid == 0u && (mode & 0022u) == 0u &&
+	       size > 0u && size <= kWatchdogDiskStrikeMaxBytes;
 }

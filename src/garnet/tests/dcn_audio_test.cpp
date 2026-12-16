@@ -584,6 +584,184 @@ void testAudioRateCacheAndReplay() {
 	       cache.requestedChannels == 6u && cache.requestedEndpoint == 1u);
 }
 
+void testLiveAudioIdempotency() {
+	rdna4aux::ActiveOutput out {};
+	out.found = true;
+	out.isDp = false;
+	out.isHpo = false;
+	out.dig = 2u;
+	out.link = 2u;
+
+	rdna4audio::EdidAudioCaps caps {};
+	caps.audioSupported = true;
+	caps.lpcmRateMask = 0x07u;  // 32/44.1/48 kHz
+	caps.maxChannels = 2u;
+	caps.speakerAlloc = 0x01u;
+
+	const rdna4audio::AudioConfig cfg =
+	    rdna4audio::resolveEffectiveAudioConfig(out, caps, nullptr);
+	assert(cfg.sampleRateHz == 48000u && cfg.channels == 2u && cfg.endpoint == 2u);
+
+	rdna4audio::LiveAudioKey live {
+		/*active=*/true,
+		/*azaliaProgrammed=*/true,
+		/*isDp=*/false,
+		/*isHpo=*/false,
+		/*dig=*/2u,
+		/*hpoStreamEnc=*/0u,
+		/*endpoint=*/2u,
+		/*sampleRateHz=*/48000u,
+		/*channels=*/2u,
+		/*bitsPerSample=*/16u,
+		/*speakerAlloc=*/0x01u,
+		/*dpLinkRateCode=*/0x1eu,
+		/*pixelClockHz=*/594000000ULL,
+	};
+
+	// Identical live HDMI re-apply must match (avoid mid-stream HDMI A/V re-sync blank).
+	assert(rdna4audio::liveAudioMatches(live, out, cfg, 594000000ULL, 0x1eu, true));
+	assert(rdna4audio::liveAudioMatches(live, out, cfg, 594000000ULL, 0x1eu, false));
+
+	// Rate, channel, pixelClock, endpoint, DIG, output type, or inactive state must force reprogram.
+	rdna4audio::AudioConfig rateChanged = cfg;
+	rateChanged.sampleRateHz = 44100u;
+	assert(!rdna4audio::liveAudioMatches(live, out, rateChanged, 594000000ULL, 0x1eu, true));
+
+	rdna4audio::AudioConfig chChanged = cfg;
+	chChanged.channels = 6u;
+	assert(!rdna4audio::liveAudioMatches(live, out, chChanged, 594000000ULL, 0x1eu, true));
+
+	assert(!rdna4audio::liveAudioMatches(live, out, cfg, 297000000ULL, 0x1eu, true));
+
+	rdna4aux::ActiveOutput otherDig = out;
+	otherDig.dig = 1u;
+	assert(!rdna4audio::liveAudioMatches(live, otherDig, cfg, 594000000ULL, 0x1eu, true));
+
+	rdna4audio::LiveAudioKey noAzalia = live;
+	noAzalia.azaliaProgrammed = false;
+	assert(!rdna4audio::liveAudioMatches(noAzalia, out, cfg, 594000000ULL, 0x1eu, true));
+	assert(rdna4audio::liveAudioMatches(noAzalia, out, cfg, 594000000ULL, 0x1eu, false));
+
+	rdna4audio::LiveAudioKey inactive = live;
+	inactive.active = false;
+	assert(!rdna4audio::liveAudioMatches(inactive, out, cfg, 594000000ULL, 0x1eu, true));
+
+	// DP link rate change must force DP audio M/N reprogram.
+	rdna4aux::ActiveOutput dpOut = out;
+	dpOut.isDp = true;
+	rdna4audio::LiveAudioKey dpLive = live;
+	dpLive.isDp = true;
+	assert(rdna4audio::liveAudioMatches(dpLive, dpOut, cfg, 594000000ULL, 0x1eu, true));
+	assert(!rdna4audio::liveAudioMatches(dpLive, dpOut, cfg, 594000000ULL, 0x14u, true));
+}
+
+void testMultiheadAudioEdidEndpointAndWallDto() {
+	// Scenario: primary DP (DIG0/OTG0/EP0) has no audio SADs; secondary HDMI (DIG2/OTG2/EP2)
+	// has CEA-861 LPCM SAD + speaker allocation + monitor name.
+	uint8_t edidPrimaryNoAudio[128] {};
+	edidPrimaryNoAudio[0] = 0x00u;
+	for (uint32_t i = 1u; i <= 6u; ++i) edidPrimaryNoAudio[i] = 0xFFu;
+	edidPrimaryNoAudio[7] = 0x00u;
+	uint8_t sum0 = 0u;
+	for (uint32_t i = 0u; i < 127u; ++i) sum0 = static_cast<uint8_t>(sum0 + edidPrimaryNoAudio[i]);
+	edidPrimaryNoAudio[127] = static_cast<uint8_t>(0u - sum0);
+
+	rdna4audio::EdidAudioCaps priCaps {};
+	assert(rdna4audio::parseEdidAudioCaps(edidPrimaryNoAudio, sizeof(edidPrimaryNoAudio), &priCaps));
+	assert(!priCaps.audioSupported && priCaps.maxChannels == 0u && priCaps.sadCount == 0u);
+
+	// Secondary HDMI EDID: 128-byte base + 128-byte CEA-861 extension with 2ch 32/44.1/48/96 kHz SAD.
+	uint8_t edidSecHdmi[256] {};
+	memcpy(edidSecHdmi, edidPrimaryNoAudio, 128u);
+	edidSecHdmi[126] = 1u; // 1 extension block
+	// Monitor name descriptor at 0x36: "Mi Monitor"
+	edidSecHdmi[0x36 + 3] = 0xFCu;
+	const char *name = "Mi Monitor";
+	memcpy(edidSecHdmi + 0x36 + 5, name, 10u);
+	edidSecHdmi[0x36 + 5 + 10] = '\n';
+	sum0 = 0u;
+	for (uint32_t i = 0u; i < 127u; ++i) sum0 = static_cast<uint8_t>(sum0 + edidSecHdmi[i]);
+	edidSecHdmi[127] = static_cast<uint8_t>(0u - sum0);
+
+	uint8_t *cea = edidSecHdmi + 128u;
+	cea[0] = 0x02u; // CEA-861 tag
+	cea[1] = 0x03u; // rev 3
+	cea[2] = 12u;   // DTD offset -> 8 bytes of data blocks at [4..11]
+	cea[3] = 0x40u; // basic audio
+	// Audio Data Block (tag 1, len 3): 2ch LPCM, 32/44.1/48/96 kHz, 16/20/24-bit
+	cea[4] = static_cast<uint8_t>((1u << 5) | 3u);
+	cea[5] = 0x09u; // format 1 (LPCM), 2ch (ch-1 = 1)
+	cea[6] = 0x17u; // 32/44.1/48/96 kHz
+	cea[7] = 0x07u; // 16/20/24-bit
+	// Speaker Allocation Data Block (tag 4, len 3): FL/FR
+	cea[8] = static_cast<uint8_t>((4u << 5) | 3u);
+	cea[9] = 0x01u;
+	cea[10] = 0x00u;
+	cea[11] = 0x00u;
+	uint8_t sum1 = 0u;
+	for (uint32_t i = 0u; i < 127u; ++i) sum1 = static_cast<uint8_t>(sum1 + cea[i]);
+	cea[127] = static_cast<uint8_t>(0u - sum1);
+
+	rdna4audio::EdidAudioCaps secCaps {};
+	assert(rdna4audio::parseEdidAudioCaps(edidSecHdmi, sizeof(edidSecHdmi), &secCaps));
+	assert(secCaps.audioSupported && secCaps.maxChannels == 2u && secCaps.sadCount == 1u);
+	assert((secCaps.lpcmRateMask & 0x17u) == 0x17u);
+	assert(strcmp(secCaps.monitorName, "Mi Monitor") == 0);
+
+	rdna4audio::EldPacket eld {};
+	assert(rdna4audio::buildEld(secCaps, /*connType=*/0u, /*portId=*/2u, &eld));
+	assert(eld.valid && eld.length >= 20u && eld.bytes[0] == 0x10u);
+
+	// Program secondary HDMI on DIG2/OTG2/EP2 and verify EP0 stays untouched (presence=0)
+	// while EP2 gets AUDIO_ENABLED=1 (presence=1) + HDMI ACR + InfoFrame.
+	MockAudioRegs mock {};
+	mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] = rdna4audio::kAzHotPlugClockOnState;
+	mock.seg1Regs[rdna4audio::kSeg1AudioDtoSource] = 0x10000010u; // previously DP DTO1
+
+	rdna4aux::ActiveOutput secOut {};
+	secOut.found = true;
+	secOut.isDp = false;
+	secOut.otg = 2u;
+	secOut.dig = 2u;
+	secOut.link = 2u;
+
+	const rdna4audio::AudioHw hw {
+		&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2,
+		mockWrAzalia, 600000u
+	};
+	const auto secRes = rdna4audio::configureDisplayAudio(hw, secOut, secCaps, 594000000ULL, 0u);
+	assert(secRes.ok && secRes.dig == 2u && secRes.endpoint == 2u);
+	assert((mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
+	assert((mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) == 0u);
+	assert(rdna4audio::wallDtoMatches(hw, secOut, 594000000ULL));
+
+	// Now bring up primary DP audio on DIG0/OTG0/EP0 simultaneously -> shared DCCG wall DTO switches to DTO1.
+	rdna4aux::ActiveOutput priDpOut {};
+	priDpOut.found = true;
+	priDpOut.isDp = true;
+	priDpOut.otg = 0u;
+	priDpOut.dig = 0u;
+	priDpOut.link = 0u;
+	mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] = rdna4audio::kAzHotPlugClockOnState;
+	const auto priRes = rdna4audio::configureDisplayAudio(hw, priDpOut, secCaps, 1408000000ULL, 0x1eu);
+	assert(priRes.ok && priRes.dig == 0u && priRes.endpoint == 0u);
+	assert((mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
+	assert((mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
+	assert(rdna4audio::wallDtoMatches(hw, priDpOut, 1408000000ULL));
+	// Secondary HDMI's wall DTO no longer matches because primary DP re-aimed shared DCCG_AUDIO_DTO_SOURCE!
+	assert(!rdna4audio::wallDtoMatches(hw, secOut, 594000000ULL));
+
+	// Re-aiming wall DTO for secondary HDMI restores wallDtoMatches(secOut) cleanly.
+	assert(rdna4audio::programWallDto(hw, secOut, 594000000ULL));
+	assert(rdna4audio::wallDtoMatches(hw, secOut, 594000000ULL));
+	assert(!rdna4audio::wallDtoMatches(hw, priDpOut, 1408000000ULL));
+
+	// Secondary HDMI teardown clears EP2 presence=0 while leaving primary DP EP0 untouched!
+	assert(rdna4audio::disableDisplayAudio(hw, secOut, secRes.endpoint));
+	assert((mock.azData[2][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) == 0u);
+	assert((mock.azData[0][rdna4audio::kAzIxHotPlugCtrl] & rdna4audio::kAzHotPlugAudioEnabled) != 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +773,8 @@ int main() {
 	testAzaliaAllowlistBoundaries();
 	testHardwareProgramAndTeardownMatrix();
 	testAudioRateCacheAndReplay();
+	testLiveAudioIdempotency();
+	testMultiheadAudioEdidEndpointAndWallDto();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;
 }

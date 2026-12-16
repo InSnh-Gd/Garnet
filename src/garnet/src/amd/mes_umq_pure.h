@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define GARNET_UMQ_MAX_SESSIONS           64u
+#define GARNET_UMQ_MAX_SESSIONS           256u
 #define GARNET_UMQ_MAX_QUEUES_PER_SESSION 2u
 #define GARNET_UMQ_MAX_SLOTS              GARNET_UMQ_MAX_SESSIONS
 #define GARNET_UMQ_MAX_QUEUES             (GARNET_UMQ_MAX_SESSIONS * GARNET_UMQ_MAX_QUEUES_PER_SESSION)
@@ -73,7 +73,7 @@ static inline uint32_t garnet_umq_max_pages_for_bar2(uint64_t bar2_size) {
 }
 
 /*
- * Computes the exclusive 4 KiB BAR2 page for `session_slot` (0..63).
+ * Computes the exclusive 4 KiB BAR2 page for `session_slot` (0..255).
  * Page 0 is strictly forbidden; slot s always receives pageIdx = 1 + s.
  */
 static inline bool garnet_umq_page_for_slot(uint32_t session_slot,
@@ -368,14 +368,18 @@ static inline uint32_t garnet_umq_global_slot(uint32_t session_slot, uint32_t qu
 
 /*
  * Computes a non-zero 16-bit MES process_id / GFX12 IH PASID uniquely identifying
- * a session (low 6 bits = session_slot 0..63, high 10 bits = non-zero session_id
+ * a session (low 8 bits = session_slot 0..255, high 8 bits = non-zero session_id
  * generation). Both queues in a session share the same PASID/VMID while UTCL2 IH
  * fault packets (16-bit PASID) resolve the exact session without PID > 65535 aliasing.
  */
 static inline uint16_t garnet_umq_session_pasid(uint32_t session_slot, uint32_t session_id) {
-    uint32_t gen = session_id & 0x3FFu;
+    uint32_t gen = session_id & 0xFFu;
     if (gen == 0u) gen = 1u;
-    return (uint16_t)((gen << 6) | (session_slot & 0x3Fu));
+    return (uint16_t)((gen << 8) | (session_slot & 0xFFu));
+}
+
+static inline uint32_t garnet_umq_pasid_slot(uint16_t pasid) {
+    return (uint32_t)(pasid & 0xFFu);
 }
 
 struct GarnetUmqEntry {

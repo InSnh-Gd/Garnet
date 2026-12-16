@@ -19,6 +19,27 @@ constexpr uint32_t kEntryCount = 8u;
 constexpr uint32_t kPa6Shift   = 48u;
 constexpr uint64_t kPa6Mask    = 0xFFull << kPa6Shift;
 
+constexpr uint64_t kCr0CdBit      = 1ull << 30; // Cache Disable
+constexpr uint64_t kCr0NwBit      = 1ull << 29; // Not Write-through
+constexpr uint64_t kCr4PgeBit     = 1ull << 7;  // Page Global Enable
+constexpr uint64_t kCr3NoFlushBit = 1ull << 63; // PCID no-flush bit on MOV to CR3
+
+constexpr uint64_t cr0_enter_no_fill_cache(uint64_t cr0) {
+    return (cr0 | kCr0CdBit) & ~kCr0NwBit;
+}
+
+constexpr bool cr4_has_pge(uint64_t cr4) {
+    return (cr4 & kCr4PgeBit) != 0ull;
+}
+
+constexpr uint64_t cr4_clear_pge(uint64_t cr4) {
+    return cr4 & ~kCr4PgeBit;
+}
+
+constexpr uint64_t cr3_flush_value(uint64_t cr3) {
+    return cr3 & ~kCr3NoFlushBit;
+}
+
 constexpr uint8_t kMemUC  = 0x00u;  // Uncacheable
 constexpr uint8_t kMemWC  = 0x01u;  // Write Combining
 constexpr uint8_t kMemWT  = 0x04u;  // Write Through

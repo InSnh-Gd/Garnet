@@ -6,6 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(KERNEL)
+#include <IOKit/IOLib.h>
+#endif
 
 #include "dcn41_hazard_pure.h"
 #include "dcn41_modeset_resize_pure.h"
@@ -18,8 +21,19 @@ namespace rdna4modeset {
 
 // ---- DCN 4.1 register offsets (dcn_4_1_0_offset.h) ----
 // Segment 1 (BASE_IDX 1, default 0xc0)
-constexpr uint32_t kSeg1DscClk0DtoParam  = 0x006cu; // DSCCLK0_DTO_PARAM (stride 1)
+constexpr uint32_t kSeg1DscClk3DtoParam  = 0x0045u; // DSCCLK3_DTO_PARAM (non-contiguous; 0x006f is OTG_PIXEL_RATE_DIV)
+constexpr uint32_t kSeg1DscClk0DtoParam  = 0x006cu; // DSCCLK0..2_DTO_PARAM (0x006c..0x006e); use seg1DscClkDtoParam()
 constexpr uint32_t kSeg1OtgPixRateDiv    = 0x006fu; // OTG_PIXEL_RATE_DIV (DPDTO0_INT bits [4:1])
+
+inline constexpr uint32_t seg1DscClkDtoParam(uint32_t dscInst) {
+	switch (dscInst) {
+		case 0u: return kSeg1DscClk0DtoParam;
+		case 1u: return kSeg1DscClk0DtoParam + 1u;
+		case 2u: return kSeg1DscClk0DtoParam + 2u;
+		case 3u: return kSeg1DscClk3DtoParam;
+		default: return 0xFFFFFFFFu;
+	}
+}
 constexpr uint32_t kSeg1Otg0PixRateCntl  = 0x0080u; // OTG0_PIXEL_RATE_CNTL (stride 4)
 constexpr uint32_t kSeg1DpDto0Phase      = 0x0081u; // DP_DTO0_PHASE (stride 4)
 constexpr uint32_t kSeg1DpDto0Modulo         = 0x0082u; // DP_DTO0_MODULO (stride 4)
@@ -1768,22 +1782,42 @@ __attribute__((noinline)) inline bool trainDpLinkWithFallback(const Hw &hw, cons
 }
 
 // ---- Program OPTC DSC framing (must be called under OTG_MASTER_UPDATE_LOCK) ----
-inline void configureOptcDsc(const Hw &hw, uint32_t otg, bool enable, const DscParams *d) {
+inline void configureOptcDsc(const Hw &hw, uint32_t otg, bool enable,
+                             const DscParams *d, bool isHdmiFrl = false) {
 	const uint32_t optcBase = otg * kSeg2OdmStride;
+	const uint32_t otgBase  = otg * kSeg2OtgStride;
 	uint32_t dfmt = hw.rdSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase);
+	const uint32_t vsync = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase);
 	if (enable && d) {
 		if (dfmt != 0xffffffffu) {
 			dfmt = (dfmt & ~(3u << 4)) | (1u << 4); // OPTC_DSC_MODE = 1 (single-stream DSC)
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase, dfmt);
 		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + optcBase, d->optcBytesPerPixel);
+		const uint32_t curW = hw.rdSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase);
+		const uint32_t segW = (curW != 0xffffffffu && (curW & 0x1fffu) != 0u)
+		                          ? (curW & 0x1fffu)
+		                          : (d->picWidth & 0x1fffu);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase,
-		               (d->picWidth & 0x1fffu) | ((d->sliceWidth & 0x1fffu) << 16));
+		               segW | ((d->sliceWidth & 0x1fffu) << 16));
+		if (vsync != 0xffffffffu) {
+			const uint32_t nextVsync = isHdmiFrl ? (vsync | (1u << 8)) : (vsync & ~(1u << 8));
+			if (nextVsync != vsync) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase, nextVsync);
+			}
+		}
 	} else {
 		if (dfmt != 0xffffffffu) {
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase, dfmt & ~(3u << 4));
 		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + optcBase, 0u);
+		const uint32_t curW = hw.rdSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase);
+		if (curW != 0xffffffffu && (curW & (0x1fffu << 16)) != 0u) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase, curW & 0x1fffu);
+		}
+		if (vsync != 0xffffffffu && (vsync & (1u << 8)) != 0u) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase, vsync & ~(1u << 8));
+		}
 	}
 }
 
@@ -1884,9 +1918,11 @@ struct DscEngineSnapshot {
 };
 
 inline bool captureDscEngine(const Hw &hw, uint32_t pipe, DscEngineSnapshot &s) {
+	const uint32_t dtoReg = seg1DscClkDtoParam(pipe);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t base = pipe * kSeg2DscStride;
 	s.forward = hw.rdSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + pipe);
-	s.dto = hw.rdSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + pipe);
+	s.dto = hw.rdSeg(hw.cookie, 1u, dtoReg);
 	s.top = hw.rdSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + base);
 	s.interfaceConfig = hw.rdSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + base);
 	s.config0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dscc0Cfg0 + base);
@@ -1900,10 +1936,12 @@ inline bool captureDscEngine(const Hw &hw, uint32_t pipe, DscEngineSnapshot &s) 
 }
 
 inline bool restoreDscEngine(const Hw &hw, uint32_t pipe, const DscEngineSnapshot &s) {
+	const uint32_t dtoReg = seg1DscClkDtoParam(pipe);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t base = pipe * kSeg2DscStride;
 	const uint32_t dtoCtrl = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 	if (dtoCtrl == UINT32_MAX) return false;
-	bool ok = hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + pipe, s.dto);
+	bool ok = hw.wrSeg(hw.cookie, 1u, dtoReg, s.dto);
 	ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dtoCtrl | (1u << pipe));
 	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + base, s.top);
 	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dsccif0Cfg0 + base, s.interfaceConfig);
@@ -1938,8 +1976,11 @@ inline bool captureDscPackets(const Hw &hw, uint32_t digBase, uint32_t (&slots)[
 
 // ---- Program a single DCN 4.01 DSCC engine (dscInst 0..3) and DSCRM routing ----
 inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t oppPipe,
-                                     bool enable, const DscParams *d, uint32_t slicesForEngine) {
+                                     bool enable, const DscParams *d, uint32_t slicesForEngine,
+                                     uint32_t enginePicWidth = 0u) {
 	if (!hw.rdSeg || !hw.wrSeg || dscInst >= 4u || oppPipe >= 4u) return false;
+	const uint32_t dtoReg = seg1DscClkDtoParam(dscInst);
+	if (dtoReg == 0xFFFFFFFFu) return false;
 	const uint32_t dscBase = dscInst * kSeg2DscStride;
 	if (!enable) {
 		bool ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dscrm0Forward + dscInst, 0u);
@@ -1947,16 +1988,18 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 		if (top != 0xffffffffu) ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DscTop0Ctrl + dscBase, top & ~1u);
 		uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 		ok &= dscClk != 0xffffffffu && hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk & ~(1u << dscInst));
-		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + dscInst, 0u);
+		ok &= hw.wrSeg(hw.cookie, 1u, dtoReg, 0u);
 		return ok;
 	}
 	if (!d || slicesForEngine == 0u || slicesForEngine > 4u) return false;
+	const uint32_t ppsPicWidth = (enginePicWidth != 0u) ? enginePicWidth : d->picWidth;
+	if (ppsPicWidth == 0u) return false;
 
 	// 0. Power-ungate DSC domain BEFORE writing any DSC registers (UEFI GOP leaves DOMAIN16..19 gated off).
 	setDscPowerGate(hw, dscInst, true);
 
-	// 1. Enable DSCCLK DTO (dccg401_set_dto_dscclk: PHASE=1, MODULO=1, EN=1).
-	if (!hw.wrSeg(hw.cookie, 1u, kSeg1DscClk0DtoParam + dscInst, (1u << 16) | 1u)) return false;
+	// 1. Enable DSCCLK DTO (PHASE=1, MODULO=1, DSCCLK<n>_EN=1).
+	if (!hw.wrSeg(hw.cookie, 1u, dtoReg, (1u << 16) | 1u)) return false;
 	uint32_t dscClk = hw.rdSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl);
 	if (dscClk == 0xffffffffu) return false;
 	if (!hw.wrSeg(hw.cookie, 1u, kSeg1DscClkDtoCtrl, dscClk | (1u << dscInst))) return false;
@@ -1985,7 +2028,7 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 1u,
 	               (d->bppX16 & 0x3ffu) | (1u << 12) | (d->blockPredEnable ? (1u << 13) : 0u) |
 	               (d->sliceChunkSize << 16));
-	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 2u, (d->picWidth & 0xffffu) | (d->picHeight << 16));
+	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 2u, (ppsPicWidth & 0xffffu) | (d->picHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 3u, (d->sliceWidth & 0xffffu) | (d->sliceHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 4u, (d->initialXmitDelay & 0x3ffu) | (d->initialDecDelay << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 5u, (d->initialScaleValue & 0x3fu) | (d->scaleIncrementInterval << 16));
@@ -2051,10 +2094,12 @@ __attribute__((noinline)) inline bool configureDscHardware(const Hw &hw, const r
 	}
 	if (!d) return false;
 
+	if (dualDsc && ((d->numSlicesH % 2u) != 0u || (d->picWidth % 2u) != 0u)) return false;
 	const uint32_t perEngineSlices = dualDsc ? (d->numSlicesH / 2u) : d->numSlicesH;
-	if (!configureSingleDscEngine(hw, priPipe, priPipe, true, d, perEngineSlices)) return false;
+	const uint32_t perEngineWidth  = dualDsc ? (d->picWidth / 2u) : d->picWidth;
+	if (!configureSingleDscEngine(hw, priPipe, priPipe, true, d, perEngineSlices, perEngineWidth)) return false;
 	if (dualDsc) {
-		if (!configureSingleDscEngine(hw, partnerPipe, partnerPipe, true, d, perEngineSlices)) {
+		if (!configureSingleDscEngine(hw, partnerPipe, partnerPipe, true, d, perEngineSlices, perEngineWidth)) {
 			(void)configureSingleDscEngine(hw, priPipe, priPipe, false, nullptr, 0u);
 			return false;
 		}
@@ -2927,7 +2972,34 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	const ResizeIo rio { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
 
-	Snapshot snap {};
+	struct ApplyScratch {
+		Snapshot snap;
+		ResizeSnapshot resizeSnap;
+		ResizeSnapshot priorPartnerSnap;
+		DscParams dscParams;
+		DscEngineSnapshot priorDsc;
+		DscEngineSnapshot priorPartnerDsc;
+		uint32_t priorPps[kPpsSlotCount][9];
+	};
+#if defined(KERNEL)
+	struct ScopedApplyScratch {
+		ApplyScratch *ptr { nullptr };
+		~ScopedApplyScratch() {
+			if (ptr) IOFree(ptr, sizeof(ApplyScratch));
+		}
+	} scratchGuard { static_cast<ApplyScratch *>(IOMalloc(sizeof(ApplyScratch))) };
+	if (!scratchGuard.ptr) {
+		res.status = kInvalid;
+		return res;
+	}
+	memset(scratchGuard.ptr, 0, sizeof(ApplyScratch));
+	scratchGuard.ptr->resizeSnap.prevPartnerPipe = kNoPartnerPipe;
+	scratchGuard.ptr->priorPartnerSnap.prevPartnerPipe = kNoPartnerPipe;
+	ApplyScratch &sc = *scratchGuard.ptr;
+#else
+	ApplyScratch sc {};
+#endif
+	Snapshot &snap = sc.snap;
 	if (!captureSnapshot(hw, out, dpcd, &snap)) {
 		res.status = kInvalid;
 		return res;
@@ -2935,8 +3007,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	const uint32_t primaryPipe = (snap.planePipeCount > 0u) ? snap.planeSnaps[0].pipe : out.otg;
 
-	ResizeSnapshot resizeSnap {};
-	ResizeSnapshot priorPartnerSnap {};
+	ResizeSnapshot &resizeSnap = sc.resizeSnap;
+	ResizeSnapshot &priorPartnerSnap = sc.priorPartnerSnap;
 	if (resizeActive) {
 		captureResizeSnapshot(rio, out.otg, snap.optcDataSrc, &resizeSnap, primaryPipe);
 		if (resizeSnap.wasOdmCombine) {
@@ -2967,14 +3039,46 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		                                  geom->detSegsPrimary, geom->detSegsPartner)
 		    : rdna4det::plan_single_pipe_crb(primaryPipe, geom->compbufSegs, geom->detSegsPrimary);
 		if (resizeSnap.crbCaptured && crb.status == rdna4det::kOk) {
+			const uint32_t peerMask = rdna4det::collect_live_peer_hubp_mask(
+			    [&](uint32_t reg) { return hw.rdSeg(hw.cookie, 2u, reg); }, out.otg);
 			uint32_t mask = 0u;
+			uint32_t peerSegs = 0u;
 			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
-				if (pipe != primaryPipe && pipe != targetPartner && pipe != priorPartner) {
-					const uint32_t control = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + pipe * kSeg2OtgStride);
-					if (control == UINT32_MAX || (control & rdna4det::kOtgActiveMask) != 0u) {
-						crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
-					}
+				if (pipe != primaryPipe && (!plan.useOdmCombine || pipe != targetPartner) &&
+				    (peerMask & (1u << pipe)) != 0u) {
+					crb.detSegs[pipe] = resizeSnap.detSegs[pipe];
+					peerSegs += crb.detSegs[pipe];
 				}
+			}
+			// Clamp primary (and optional ODM partner) DET and COMPBUF to remaining CRB budget when peer pipes are live.
+			if (peerSegs > 0u) {
+				const uint32_t minOwnDet = (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes)
+				                               ? (2u * rdna4det::kDisp2DetSegs)
+				                               : rdna4det::kDisp2DetSegs;
+				if (crb.compbufSegs > 1u &&
+				    crb.compbufSegs + peerSegs + minOwnDet > rdna4det::kHardwareCrbBudgetSegs) {
+					const uint32_t targetComp =
+					    (peerSegs + minOwnDet < rdna4det::kHardwareCrbBudgetSegs)
+					        ? (rdna4det::kHardwareCrbBudgetSegs - peerSegs - minOwnDet)
+					        : 1u;
+					crb.compbufSegs = (targetComp >= 1u) ? targetComp : 1u;
+				}
+				const uint32_t usedFixed = crb.compbufSegs + peerSegs;
+				const uint32_t avail = (usedFixed < rdna4det::kHardwareCrbBudgetSegs)
+				                           ? (rdna4det::kHardwareCrbBudgetSegs - usedFixed)
+				                           : 0u;
+				if (plan.useOdmCombine && targetPartner < rdna4det::kNumPipes) {
+					if (crb.detSegs[primaryPipe] + crb.detSegs[targetPartner] > avail &&
+					    avail >= 2u * rdna4det::kDisp2DetSegs) {
+						const uint32_t half = avail / 2u;
+						crb.detSegs[primaryPipe] = half;
+						crb.detSegs[targetPartner] = half;
+					}
+				} else if (crb.detSegs[primaryPipe] > avail && avail >= rdna4det::kDisp2DetSegs) {
+					crb.detSegs[primaryPipe] = avail;
+				}
+			}
+			for (uint32_t pipe = 0u; pipe < rdna4det::kNumPipes; ++pipe) {
 				if (crb.detSegs[pipe] != 0u) mask |= 1u << pipe;
 			}
 			crb = rdna4det::plan_crb_distribution(mask, crb.compbufSegs, crb.detSegs);
@@ -3020,7 +3124,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	DscParams dscParams {};
+	DscParams &dscParams = sc.dscParams;
 	if (plan.useDsc) {
 		if (!computeDscParams(target.width, target.height, plan.dscSlicesH, plan.dscSliceHeight,
 		                      plan.dscLineBufDepth, &dscParams,
@@ -3063,8 +3167,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			partnerPlaneSaved = true;
 		}
 	}
-	DscEngineSnapshot priorDsc {}, priorPartnerDsc {};
-	uint32_t priorPps[kPpsSlotCount][9] {};
+	DscEngineSnapshot &priorDsc = sc.priorDsc;
+	DscEngineSnapshot &priorPartnerDsc = sc.priorPartnerDsc;
+	uint32_t (&priorPps)[kPpsSlotCount][9] = sc.priorPps;
 	uint32_t priorGsp = 0u, priorSec2 = 0u;
 	bool savedDsc = false;
 	bool savedPps = false;
@@ -3149,6 +3254,19 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
 			if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
 			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!idle) {
+			// Fallback to immediate disable (DIS_DEFER=0) if frame-end defer timed out
+			// on a mismatched/wedged OTG pixel clock.
+			if (v == 0xffffffffu ||
+			    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db, v & ~(1u | (3u << 8)))) {
+				return false;
+			}
+			for (uint32_t i = 0u; i < 2000u; ++i) {
+				v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+				if (v != 0xffffffffu && (v & (1u << 16)) == 0u) { idle = true; break; }
+				hw.delayUs(hw.cookie, 10u);
+			}
 		}
 		if (!idle) return false;
 		uint32_t sf = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SteerFifo + db);
@@ -3503,11 +3621,17 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	// 5. Program DP_DTO while OTG clocks are off (dccg401_set_dp_dto).
+	// 5. Program DP_DTO while OTG clocks are off (dccg401_set_dp_dto) and ensure
+	//    OTG_PIXEL_RATE_CNTL selects DP_DTO (clearing any stale PHYPLL source bits).
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + out.otg * 4u, tr.dtoPhase);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + out.otg * 4u, tr.dtoModulo);
 	const uint32_t nextDiv = (snap.pixRateDiv & ~divMask) | ((tr.dtoInt << divShift) & divMask);
 	(void)hw.wrSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv, nextDiv);
+	const uint32_t pixRateCntl = hw.rdSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u);
+	if (pixRateCntl != 0xffffffffu) {
+		(void)hw.wrSeg(hw.cookie, 1u, kSeg1Otg0PixRateCntl + out.otg * 4u,
+		               (pixRateCntl & ~0x1093u) | 0x1090u);
+	}
 
 	// 6. Start timing while DP video and the DPG are still blanked.
 	startOtgClocks();
@@ -3542,12 +3666,12 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		const uint32_t src2 = kOptcNumSeg2 | ((primaryPipe & 0xfu) << 16) |
 		                      ((targetPartner & 0xfu) << 20) |
 		                      (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		const uint32_t mem2 = (1u << primaryPipe) | (1u << targetPartner);
+		const uint32_t mem2 = odmMemoryConfigMask(primaryPipe, targetPartner, true, target.width);
 		startOtgWithSrc(src2, mem2, targetOutMux);
 	} else if (resizeActive && resizeSnap.wasOdmCombine) {
 		const uint32_t src1 = kOptcNumSeg1 | ((primaryPipe & 0xfu) << 16) |
 		                      (kOptcSegSrcNone << 20) | (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		startOtgWithSrc(src1, (1u << primaryPipe), targetOutMux);
+		startOtgWithSrc(src1, 0u, targetOutMux);
 	} else {
 		startOtg(targetOutMux);
 	}

@@ -15,6 +15,7 @@
 #include "garnet_vt_h265_encode.h"
 #include "garnet_vt_images.h"
 #include "garnet_vt_jpeg.h"
+#include "garnet_vt_nal.h"
 #include "garnet_vt_reorder.h"
 #include "garnet_vt_session.h"
 #include "garnet_vt_surface_layout.h"
@@ -110,6 +111,11 @@ static struct {
     StdVideoH264SliceType lastEncH264SliceType;
     uint8_t lastEncH264L0;
     uint8_t lastEncH264L1;
+    bool lastEncH264RplmL0;
+    uint8_t lastEncH264RplmL0Count;
+    StdVideoEncodeH264RefListModEntry lastEncH264RplmL0Ops[2];
+    uint8_t lastEncH264MmcoCount;
+    StdVideoEncodeH264RefPicMarkingEntry lastEncH264MmcoOps[4];
     bool hasLastEncH265;
     StdVideoEncodeH265PictureInfo lastEncH265Pic;
     StdVideoH265ShortTermRefPicSet lastEncH265StRps;
@@ -121,6 +127,7 @@ static struct {
     VkVideoEncodeAV1PredictionModeKHR lastEncAv1PredMode;
     VkVideoEncodeAV1RateControlGroupKHR lastEncAv1RateGroup;
     int32_t lastEncAv1RefSlots[VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR];
+    bool reject444Caps;
 } mock;
 
 static void mock_reset(void) {
@@ -131,6 +138,9 @@ static void mock_reset(void) {
 static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *profile,
                                                           VkVideoCapabilitiesKHR *caps) {
     (void)pd;
+    assert(profile != NULL && caps != NULL);
+    if (mock.reject444Caps && profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR)
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     caps->minBitstreamBufferOffsetAlignment = 128;
     caps->minBitstreamBufferSizeAlignment = 256;
     caps->pictureAccessGranularity = (VkExtent2D){16, 16};
@@ -138,7 +148,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, c
     caps->maxCodedExtent = (VkExtent2D){8192, 4352};
     caps->maxDpbSlots = 17;
     caps->maxActiveReferencePictures = 16;
+    VkStructureType needDir = VK_STRUCTURE_TYPE_MAX_ENUM;
+    VkStructureType needCodec = VK_STRUCTURE_TYPE_MAX_ENUM;
+    switch (profile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+    bool sawDir = false;
+    bool sawCodec = false;
     for (VkBaseOutStructure *n = caps->pNext; n; n = n->pNext) {
+        if (n->sType == needDir) sawDir = true;
+        if (n->sType == needCodec) sawCodec = true;
         if (n->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR) {
             ((VkVideoDecodeCapabilitiesKHR *)n)->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
         } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR) {
@@ -150,7 +198,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, c
             e->maxBitrate = 100000000;
         }
     }
-    (void)profile;
+    /* Match RADV radv_GetPhysicalDeviceVideoCapabilitiesKHR: codec-specific caps struct is mandatory. */
+    assert(sawDir && sawCodec);
     return VK_SUCCESS;
 }
 
@@ -393,6 +442,22 @@ static VKAPI_ATTR void VKAPI_CALL mock_encode_video(VkCommandBuffer cmd, const V
                 ? p->pStdPictureInfo->pRefLists->RefPicList0[0] : STD_VIDEO_H264_NO_REFERENCE_PICTURE;
             mock.lastEncH264L1 = p->pStdPictureInfo->pRefLists
                 ? p->pStdPictureInfo->pRefLists->RefPicList1[0] : STD_VIDEO_H264_NO_REFERENCE_PICTURE;
+            mock.lastEncH264RplmL0 = p->pStdPictureInfo->pRefLists &&
+                p->pStdPictureInfo->pRefLists->flags.ref_pic_list_modification_flag_l0;
+            mock.lastEncH264RplmL0Count = p->pStdPictureInfo->pRefLists
+                ? p->pStdPictureInfo->pRefLists->refList0ModOpCount : 0u;
+            memset(mock.lastEncH264RplmL0Ops, 0, sizeof(mock.lastEncH264RplmL0Ops));
+            if (p->pStdPictureInfo->pRefLists && p->pStdPictureInfo->pRefLists->pRefList0ModOperations) {
+                for (uint8_t k = 0; k < mock.lastEncH264RplmL0Count && k < 2; ++k)
+                    mock.lastEncH264RplmL0Ops[k] = p->pStdPictureInfo->pRefLists->pRefList0ModOperations[k];
+            }
+            mock.lastEncH264MmcoCount = p->pStdPictureInfo->pRefLists
+                ? p->pStdPictureInfo->pRefLists->refPicMarkingOpCount : 0u;
+            memset(mock.lastEncH264MmcoOps, 0, sizeof(mock.lastEncH264MmcoOps));
+            if (p->pStdPictureInfo->pRefLists && p->pStdPictureInfo->pRefLists->pRefPicMarkingOperations) {
+                for (uint8_t k = 0; k < mock.lastEncH264MmcoCount && k < 4; ++k)
+                    mock.lastEncH264MmcoOps[k] = p->pStdPictureInfo->pRefLists->pRefPicMarkingOperations[k];
+            }
             mock.hasLastEncH264 = true;
         } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR) {
             const VkVideoEncodeH265PictureInfoKHR *p = (const void *)n;
@@ -1852,6 +1917,27 @@ static void test_encoder_vui_entropy_and_dynamic_rate(void) {
     rateDisabled.pendingUpdate = true;
     rateDisabled.previousInfo = &rateDisabled.info;
 
+    /* AverageBitRate alone (no ConstantBitRate, no DataRateLimits) uses VBR with 1.5x peak headroom
+     * instead of CBR filler-stuffing; falls back to CBR when at maxBitrate or VBR is unavailable. */
+    struct garnet_vt_rate_control rateAvgOnly;
+    struct garnet_vt_rate_request reqAvgOnly = { .averageBitrate = 12000000, .frameRate = {24000, 1001} };
+    assert(garnet_vt_init_rate_control(&rateAvgOnly, &reqAvgOnly, &caps) == VK_SUCCESS);
+    assert(rateAvgOnly.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR &&
+           rateAvgOnly.layer.averageBitrate == 12000000 && rateAvgOnly.layer.maxBitrate == 18000000);
+    struct garnet_vt_rate_request reqAvgCap = { .averageBitrate = 80000000, .frameRate = {30, 1} };
+    assert(garnet_vt_init_rate_control(&rateAvgOnly, &reqAvgCap, &caps) == VK_SUCCESS);
+    assert(rateAvgOnly.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR &&
+           rateAvgOnly.layer.maxBitrate == caps.maxBitrate);
+    struct garnet_vt_rate_request reqAvgMax = { .averageBitrate = caps.maxBitrate, .frameRate = {30, 1} };
+    assert(garnet_vt_init_rate_control(&rateAvgOnly, &reqAvgMax, &caps) == VK_SUCCESS);
+    assert(rateAvgOnly.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR &&
+           rateAvgOnly.layer.maxBitrate == caps.maxBitrate);
+    VkVideoEncodeCapabilitiesKHR cbrOnlyCaps = caps;
+    cbrOnlyCaps.rateControlModes = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
+    assert(garnet_vt_init_rate_control(&rateAvgOnly, &reqAvgOnly, &cbrOnlyCaps) == VK_SUCCESS);
+    assert(rateAvgOnly.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR &&
+           rateAvgOnly.layer.maxBitrate == 12000000);
+
     const struct garnet_video_device dev = make_mock_device();
     const VkVideoPictureResourceInfoKHR src = { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
         .codedExtent = {1920, 1080}, .imageViewBinding = (VkImageView)(uintptr_t)1 };
@@ -2197,6 +2283,75 @@ static void test_encoder_min_extent_rgba_and_bframe_reorder(void) {
     h264Pic.dpbSlotCount = 2;
     assert(garnet_vt_record_h264_encode_pic(&dev, &sess, cmd, &output, &src, slots3, &h264Pic, 24, NULL, qp, &h264Refs[2]) ==
            VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    /* H.264 3-B hierarchical pyramid: SPS VUI bitstream_restriction_flag + P-anchor RPLM L0 & MMCO unmarking */
+    struct garnet_vt_h264_encoder h264PyrEnc;
+    assert(garnet_vt_h264_encode_parameters_cropped(&h264PyrEnc, (VkExtent2D){1920, 1080}, (VkExtent2D){1920, 1080},
+                                                    STD_VIDEO_H264_PROFILE_IDC_HIGH, STD_VIDEO_H264_LEVEL_IDC_4_1,
+                                                    true, false, 3, NULL) == VK_SUCCESS);
+    assert(h264PyrEnc.sps.flags.vui_parameters_present_flag == 1 &&
+           h264PyrEnc.vui.flags.bitstream_restriction_flag == 1 &&
+           h264PyrEnc.vui.max_num_reorder_frames == 2 &&
+           h264PyrEnc.vui.max_dec_frame_buffering == 3);
+    assert(garnet_vt_reorder_init(&q, 'avc1', 3) && q.enabled && q.maxBFrames == 3);
+    struct garnet_vt_reorder_job avcPyr[16];
+    uint32_t avcPyrCount = 0;
+    for (int i = 0; i < 9; ++i) {
+        const struct garnet_vt_reorder_input in = {
+            .frame = (void *)(uintptr_t)(i + 1), .image = (void *)(uintptr_t)(0x400 + i),
+            .pts = { .value = i * 1001, .timescale = 24000 }, .duration = { .value = 1001, .timescale = 24000 },
+        };
+        struct garnet_vt_reorder_job batch[GARNET_VT_REORDER_MAX_EMIT];
+        uint32_t count = 0;
+        assert(garnet_vt_reorder_push(&q, &in, batch, &count));
+        memcpy(&avcPyr[avcPyrCount], batch, count * sizeof(batch[0]));
+        avcPyrCount += count;
+    }
+    assert(avcPyrCount == 9);
+    /* Mini-GOP 0 anchor P (index 1, fn=1): no prior midRef or prevAnchor to unmark. */
+    assert(avcPyr[1].picType == GARNET_VT_ENC_PIC_P && avcPyr[1].h264FrameNum == 1 && avcPyr[1].h264UnmarkCount == 0);
+    /* Mini-GOP 1 anchor P (index 5, fn=3, l0=slot1 fn=1): must unmark midRef(fn=2) and oldAnchor(fn=0). */
+    assert(avcPyr[5].picType == GARNET_VT_ENC_PIC_P && avcPyr[5].h264FrameNum == 3 &&
+           avcPyr[5].l0Slot == 1 && avcPyr[5].h264UnmarkCount == 2 &&
+           avcPyr[5].h264UnmarkFrameNums[0] == 2 && avcPyr[5].h264UnmarkFrameNums[1] == 0);
+    const VkVideoPictureResourceInfoKHR slots4Avc[4] = {
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {384, 180}, .imageViewBinding = (VkImageView)(uintptr_t)2 },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {384, 180}, .imageViewBinding = (VkImageView)(uintptr_t)3 },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {384, 180}, .imageViewBinding = (VkImageView)(uintptr_t)4 },
+        { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedExtent = {384, 180}, .imageViewBinding = (VkImageView)(uintptr_t)5 },
+    };
+    StdVideoEncodeH264ReferenceInfo h264PyrRefs[4] = {0};
+    for (uint32_t j = 0; j <= 5; ++j) {
+        const StdVideoH264PictureType pt =
+            avcPyr[j].picType == GARNET_VT_ENC_PIC_IDR ? STD_VIDEO_H264_PICTURE_TYPE_IDR :
+            avcPyr[j].picType == GARNET_VT_ENC_PIC_B ? STD_VIDEO_H264_PICTURE_TYPE_B :
+            STD_VIDEO_H264_PICTURE_TYPE_P;
+        const struct garnet_vt_h264_encode_pic p = {
+            .dpbSlotCount = 4, .setupSlot = avcPyr[j].setupSlot,
+            .l0Slot = avcPyr[j].l0Slot, .l1Slot = avcPyr[j].l1Slot,
+            .pictureType = pt, .isReference = avcPyr[j].isReference,
+            .frameNum = avcPyr[j].h264FrameNum, .poc = (int32_t)(avcPyr[j].displayOrder * 2u),
+            .idrId = avcPyr[j].h264IdrId,
+            .unmarkCount = avcPyr[j].h264UnmarkCount,
+            .unmarkFrameNums = { avcPyr[j].h264UnmarkFrameNums[0], avcPyr[j].h264UnmarkFrameNums[1] },
+            .initialized = (j > 0), .dpbRefs = h264PyrRefs,
+        };
+        assert(garnet_vt_record_h264_encode_pic(&dev, &sess, cmd, &output, &src, slots4Avc, &p, 24, NULL, qp,
+                                                &h264PyrRefs[p.setupSlot]) == VK_SUCCESS);
+    }
+    assert(mock.hasLastEncH264 && mock.lastEncH264RplmL0 && mock.lastEncH264RplmL0Count == 1 &&
+           mock.lastEncH264RplmL0Ops[0].modification_of_pic_nums_idc ==
+               STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_SUBTRACT &&
+           mock.lastEncH264RplmL0Ops[0].abs_diff_pic_num_minus1 == 1);
+    assert(mock.lastEncH264MmcoCount == 3 &&
+           mock.lastEncH264MmcoOps[0].memory_management_control_operation ==
+               STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_SHORT_TERM &&
+           mock.lastEncH264MmcoOps[0].difference_of_pic_nums_minus1 == 0 &&
+           mock.lastEncH264MmcoOps[1].memory_management_control_operation ==
+               STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_SHORT_TERM &&
+           mock.lastEncH264MmcoOps[1].difference_of_pic_nums_minus1 == 2 &&
+           mock.lastEncH264MmcoOps[2].memory_management_control_operation ==
+               STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_END);
 
     mock_reset();
     sess.operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
@@ -2740,28 +2895,583 @@ static void test_native_dpb_planners_multi_idr_and_show_existing(void) {
            h264Plan.nextDpb.references[1].PicOrderCnt[0] == 0);
 }
 
+static bool test_mem_sample_reader(const void *sample, size_t offset, void *destination, size_t bytes) {
+    memcpy(destination, (const uint8_t *)sample + offset, bytes);
+    return true;
+}
+
+static size_t append_avcc_nal(uint8_t *dst, size_t pos, size_t cap, const uint8_t *nal, size_t len) {
+    assert(pos + 4u + len <= cap);
+    dst[pos] = (uint8_t)(len >> 24);
+    dst[pos + 1] = (uint8_t)(len >> 16);
+    dst[pos + 2] = (uint8_t)(len >> 8);
+    dst[pos + 3] = (uint8_t)len;
+    memcpy(dst + pos + 4u, nal, len);
+    return pos + 4u + len;
+}
+
+static size_t build_h264_slice_mmco(uint8_t *out, size_t cap, uint8_t nalRefIdc, uint8_t nalType,
+                                    uint32_t sliceType, uint32_t ppsId, uint32_t frameNum,
+                                    uint32_t pocLsb, bool adaptive, const uint32_t *unmarkDistances,
+                                    size_t unmarkCount) {
+    struct bit_writer w = {0};
+    bw_ue(&w, 0);
+    bw_ue(&w, sliceType);
+    bw_ue(&w, ppsId);
+    bw_put(&w, frameNum, 4);
+    if (nalType == 5) bw_ue(&w, 0);
+    bw_put(&w, pocLsb, 4);
+    if (sliceType == 0 || sliceType == 1) {
+        if (sliceType == 1) bw_put(&w, 0, 1);
+        bw_put(&w, 0, 1); /* num_ref_idx_active_override_flag */
+        bw_put(&w, 0, 1); /* ref_pic_list_modification_flag_l0 */
+        if (sliceType == 1) bw_put(&w, 0, 1);
+    }
+    if (nalRefIdc != 0) {
+        if (nalType == 5) {
+            bw_put(&w, 0, 1);
+            bw_put(&w, 0, 1);
+        } else {
+            bw_put(&w, adaptive ? 1u : 0u, 1);
+            if (adaptive) {
+                for (size_t i = 0; i < unmarkCount; ++i) {
+                    bw_ue(&w, 1); /* MMCO op=1: mark short-term ref unused */
+                    assert(unmarkDistances[i] >= 1u);
+                    bw_ue(&w, unmarkDistances[i] - 1u);
+                }
+                bw_ue(&w, 0); /* MMCO END */
+            }
+        }
+    }
+    bw_rbsp_trailing(&w);
+    const size_t len = w.bits / 8;
+    assert(1 + len <= cap);
+    out[0] = (uint8_t)(((nalRefIdc & 3u) << 5) | (nalType & 0x1Fu));
+    memcpy(out + 1, w.data, len);
+    return 1 + len;
+}
+
+static void test_inband_param_sets_and_h264_mmco_dpb(void) {
+    /* 1. H.264 AVCC sample with in-band SPS(7) + PPS(8) + SEI(6) + IDR(5) (e.g. Premiere Pro MP4). */
+    const uint8_t h264Sps[] = { 0x67, 0x4d, 0x00, 0x29, 0x95 };
+    const uint8_t h264Pps[] = { 0x68, 0xee, 0x3c, 0x80 };
+    const uint8_t h264Sei[] = { 0x06, 0x05, 0x02, 0xaa, 0xbb };
+    const uint8_t h264Idr[] = { 0x65, 0x88, 0x84, 0x21, 0x43 };
+    uint8_t sample[128], out[128];
+    uint32_t offsets[4];
+    size_t written = 0;
+    uint32_t slices = 0;
+
+    size_t pos = 0;
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Sps, sizeof(h264Sps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Pps, sizeof(h264Pps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Sei, sizeof(h264Sei));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Idr, sizeof(h264Idr));
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos,
+                                     out, sizeof(out), offsets, 4, &written, &slices) == VK_SUCCESS);
+    assert(slices == 1 && offsets[0] == 0 && written == 4u + sizeof(h264Idr));
+    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 1 &&
+           memcmp(out + 4, h264Idr, sizeof(h264Idr)) == 0);
+
+    /* Parameter-set-only sample (no VCL slices) must still fail closed. */
+    pos = 0;
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Sps, sizeof(h264Sps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), h264Pps, sizeof(h264Pps));
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sample, pos,
+                                     out, sizeof(out), offsets, 4, &written, &slices) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    /* 2. HEVC HVCC sample with in-band VPS(32) + SPS(33) + PPS(34) + PREFIX_SEI(39) + IDR_W_RADL(19). */
+    const uint8_t hevcVps[] = { (uint8_t)(32u << 1), 0x01, 0x0c, 0x01 };
+    const uint8_t hevcSps[] = { (uint8_t)(33u << 1), 0x01, 0x01, 0x60 };
+    const uint8_t hevcPps[] = { (uint8_t)(34u << 1), 0x01, 0xc1, 0x72 };
+    const uint8_t hevcSei[] = { (uint8_t)(39u << 1), 0x01, 0x00, 0x80 };
+    const uint8_t hevcIdr[] = { (uint8_t)(19u << 1), 0x01, 0xaf, 0x08, 0x11 };
+    pos = 0;
+    pos = append_avcc_nal(sample, pos, sizeof(sample), hevcVps, sizeof(hevcVps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), hevcSps, sizeof(hevcSps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), hevcPps, sizeof(hevcPps));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), hevcSei, sizeof(hevcSei));
+    pos = append_avcc_nal(sample, pos, sizeof(sample), hevcIdr, sizeof(hevcIdr));
+    assert(garnet_vt_pack_nal_sample('hvc1', 4, test_mem_sample_reader, sample, pos,
+                                     out, sizeof(out), offsets, 4, &written, &slices) == VK_SUCCESS);
+    assert(slices == 1 && offsets[0] == 0 && written == 4u + sizeof(hevcIdr));
+    assert(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 1 &&
+           memcmp(out + 4, hevcIdr, sizeof(hevcIdr)) == 0);
+
+    /* 3. H.264 8.2.5.1: adaptive MMCO replaces sliding-window eviction when DPB is full.
+     *    With max_num_ref_frames = 3 and active {fn=0, fn=1, fn=2}, frame fn=3 unmarks ONLY fn=2
+     *    via MMCO op=1 (distance=1). Oldest anchor fn=0 MUST stay active; fn=2 MUST be evicted. */
+    uint8_t sps[128], pps[64];
+    const size_t spsLen = build_h264_sps(sps, sizeof(sps), 0, 20, 12, 3, false, false);
+    const size_t ppsLen = build_h264_pps(pps, sizeof(pps), 0, 0, false);
+    struct garnet_vt_h264_parameters h264Params;
+    assert(garnet_vt_h264_parameters_init(&h264Params, sps, spsLen, pps, ppsLen) == VK_SUCCESS);
+    struct garnet_vt_h264_dpb dpb = {0};
+    struct garnet_vt_h264_native_plan plan;
+    uint8_t sb[128];
+    const uint32_t off = 0;
+    sb[0] = 0; sb[1] = 0; sb[2] = 0; sb[3] = 1;
+
+    /* IDR fn=0 -> slot 0 */
+    size_t slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 3, 5, 2, 0, 0, 0, false, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    dpb = plan.nextDpb;
+    /* P fn=1 -> slot 1 */
+    slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 1, 8, false, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    dpb = plan.nextDpb;
+    /* B-ref fn=2 -> slot 2 (DPB now full: 3/3 active = {0, 1, 2}) */
+    slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 1, 0, 2, 4, false, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    dpb = plan.nextDpb;
+    assert(dpb.active == 0x7u);
+
+    /* P fn=3 with adaptive MMCO op=1 unmarking distance=1 (fn=2) ONLY -> fn=0 must survive! */
+    const uint32_t unmarkDist[] = { 1u };
+    slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 3, 12, true, unmarkDist, 1);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) == VK_SUCCESS);
+    assert(plan.picture.hasAdaptiveMarking && plan.picture.unmarkedCount == 1 && plan.picture.unmarked[0] == 2u);
+    assert(plan.setupSlot == 3u);
+    assert((plan.nextDpb.active & (1u << 0)) != 0 && plan.nextDpb.references[0].FrameNum == 0u);
+    assert((plan.nextDpb.active & (1u << 1)) != 0 && plan.nextDpb.references[1].FrameNum == 1u);
+    assert((plan.nextDpb.active & (1u << 2)) == 0);
+    assert((plan.nextDpb.active & (1u << 3)) != 0 && plan.nextDpb.references[3].FrameNum == 3u);
+
+    /* Adaptive marking with zero unmarked on a full DPB must fail closed instead of overflowing maxRefs. */
+    slen = build_h264_slice_mmco(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 3, 12, true, NULL, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &dpb, &plan) ==
+           VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
+}
+
+static void test_presubmit_failure_dpb_mutation_matrix(void) {
+    /* HEVC: IRAP (16..21) and regular refs (1, 3, 5) mutate DPB; SLNR (0, 2, 4), RADL/RASL (6..9),
+     * and non-VCL (32..40) preserve DPB; malformed/truncated fail closed (true). */
+    const uint8_t hevcIdr[] = { 0, 0, 0, 1, (uint8_t)(19u << 1), 1u, 0xAA };
+    const uint8_t hevcCra[] = { 0, 0, 0, 1, (uint8_t)(21u << 1), 1u, 0xAA };
+    const uint8_t hevcTrailR[] = { 0, 0, 0, 1, (uint8_t)(1u << 1), 1u, 0xAA };
+    const uint8_t hevcTrailN[] = { 0, 0, 0, 1, (uint8_t)(0u << 1), 1u, 0xAA };
+    const uint8_t hevcRaslR[] = { 0, 0, 0, 1, (uint8_t)(9u << 1), 1u, 0xAA };
+    const uint8_t hevcRadlN[] = { 0, 0, 0, 1, (uint8_t)(6u << 1), 1u, 0xAA };
+    const uint8_t hevcSeiOnly[] = { 0, 0, 0, 1, (uint8_t)(39u << 1), 1u, 0xAA };
+    const uint8_t hevcTrunc[] = { 0, 0, 0, 1, (uint8_t)(1u << 1) };
+
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcIdr, sizeof(hevcIdr), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcCra, sizeof(hevcCra), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcTrailR, sizeof(hevcTrailR), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcTrailN, sizeof(hevcTrailN), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcRaslR, sizeof(hevcRaslR), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcRadlN, sizeof(hevcRadlN), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcSeiOnly, sizeof(hevcSeiOnly), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcTrunc, sizeof(hevcTrunc), 0u));
+
+    /* HVCC length-prefixed (2-byte and 4-byte) */
+    const uint8_t hvccTrailR2[] = { 0, 3, (uint8_t)(1u << 1), 1u, 0xAA };
+    const uint8_t hvccTrailN4[] = { 0, 0, 0, 3, (uint8_t)(0u << 1), 1u, 0xAA };
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hvccTrailR2, sizeof(hvccTrailR2), 2u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hvccTrailN4, sizeof(hvccTrailN4), 4u));
+
+    /* H.264: IDR (5) and ref slice (nri != 0) mutate DPB; non-ref (nri == 0) preserves DPB. */
+    const uint8_t avcIdr[] = { 0, 0, 1, 0x65, 0x88 };
+    const uint8_t avcRefP[] = { 0, 0, 1, 0x41, 0x9A };
+    const uint8_t avcNonRefB[] = { 0, 0, 1, 0x01, 0x9A };
+    const uint8_t avcBad[] = { 0, 0, 1, 0x81, 0x9A }; /* forbidden_zero_bit set */
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcIdr, sizeof(avcIdr), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcRefP, sizeof(avcRefP), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('avc1', avcNonRefB, sizeof(avcNonRefB), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcBad, sizeof(avcBad), 0u));
+
+    /* VP9 pre-submit failure decision and full DPB reset. */
+    struct garnet_vt_vp9_tu_result vp9NonRef = { .outputSlot = -1 };
+    assert(!garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, true, false));
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, false, false));
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, true, true));
+    struct garnet_vt_vp9_tu_result vp9Ref = { .dpbWrittenMask = 1u << 2, .outputSlot = 2 };
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9Ref, true, false));
+    struct garnet_vt_vp9_dpb vp9Dpb;
+    memset(&vp9Dpb, 0x11, sizeof(vp9Dpb));
+    garnet_vt_vp9_dpb_reset(&vp9Dpb);
+    assert(!vp9Dpb.initialized && vp9Dpb.previous.slot == -1);
+    for (unsigned i = 0; i < STD_VIDEO_VP9_NUM_REF_FRAMES; ++i)
+        assert(vp9Dpb.references[i].slot == -1);
+
+    /* AV1 pre-submit failure decision and full DPB reset. */
+    struct garnet_vt_av1_tu_result av1ShowExisting = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(!garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, true, false));
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, false, false));
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, true, true));
+    struct garnet_vt_av1_tu_result av1SeqChange = { .sequenceBytes = 12u, .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1SeqChange, true, false));
+    struct garnet_vt_av1_dpb av1Dpb;
+    memset(&av1Dpb, 0x22, sizeof(av1Dpb));
+    garnet_vt_av1_dpb_reset(&av1Dpb);
+    assert(!av1Dpb.initialized);
+    for (unsigned i = 0; i < STD_VIDEO_AV1_NUM_REF_FRAMES; ++i)
+        assert(av1Dpb.map[i] == UINT8_MAX && av1Dpb.mirrorMap[i] == UINT8_MAX);
+}
+
+static size_t build_av1_seq_obu_fg(uint8_t *out, size_t cap, uint32_t width, uint32_t height,
+                                   bool filmGrainPresent, uint8_t *payloadOut, size_t *payloadLenOut) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 3); /* Main profile */
+    bw_put(&w, 0, 1); /* still_picture */
+    bw_put(&w, 0, 1); /* reduced_still_picture_header */
+    bw_put(&w, 0, 1); /* timing_info_present_flag */
+    bw_put(&w, 0, 1); /* initial_display_delay_present_flag */
+    bw_put(&w, 0, 5); /* operating_points_cnt_minus_1 */
+    bw_put(&w, 0, 12); /* operating_point_idc[0] */
+    bw_put(&w, 8, 5); /* seq_level_idx = 4.0 */
+    bw_put(&w, 0, 1); /* seq_tier = 0 */
+    bw_put(&w, 13, 4); /* frame_width_bits_minus_1 = 13 */
+    bw_put(&w, 12, 4); /* frame_height_bits_minus_1 = 12 */
+    bw_put(&w, width - 1u, 14);
+    bw_put(&w, height - 1u, 13);
+    bw_put(&w, 0, 1); /* frame_id_numbers_present_flag */
+    bw_put(&w, 0, 1); /* use_128x128_superblock */
+    bw_put(&w, 0, 1); /* enable_filter_intra */
+    bw_put(&w, 0, 1); /* enable_intra_edge_filter */
+    bw_put(&w, 0, 1); /* enable_interintra_compound */
+    bw_put(&w, 0, 1); /* enable_masked_compound */
+    bw_put(&w, 0, 1); /* enable_warped_motion */
+    bw_put(&w, 0, 1); /* enable_dual_filter */
+    bw_put(&w, 1, 1); /* enable_order_hint */
+    bw_put(&w, 0, 1); /* enable_jnt_comp */
+    bw_put(&w, 0, 1); /* enable_ref_frame_mvs */
+    bw_put(&w, 1, 1); /* seq_choose_screen_content_tools */
+    bw_put(&w, 1, 1); /* seq_choose_integer_mv */
+    bw_put(&w, 7, 3); /* order_hint_bits_minus_1 = 7 */
+    bw_put(&w, 0, 1); /* enable_superres */
+    bw_put(&w, 0, 1); /* enable_cdef */
+    bw_put(&w, 0, 1); /* enable_restoration */
+    bw_put(&w, 0, 1); /* high_bitdepth = 0 */
+    bw_put(&w, 0, 1); /* mono_chrome = 0 */
+    bw_put(&w, 0, 1); /* color_description_present_flag = 0 */
+    bw_put(&w, 0, 1); /* color_range = 0 */
+    bw_put(&w, 0, 2); /* chroma_sample_position = 0 */
+    bw_put(&w, 0, 1); /* separate_uv_delta_q = 0 */
+    bw_put(&w, filmGrainPresent ? 1u : 0u, 1); /* film_grain_params_present */
+    bw_rbsp_trailing(&w);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (1u << 3) | 0x02u;
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    if (payloadOut) memcpy(payloadOut, w.data, pLen);
+    if (payloadLenOut) *payloadLenOut = pLen;
+    return pLen + 2;
+}
+
+static size_t build_av1_keyframe_obu_with_grain(uint8_t *out, size_t cap, uint32_t width, uint32_t height,
+                                                uint16_t seed) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 1); /* show_existing_frame = 0 */
+    bw_put(&w, 0, 2); /* KEY_FRAME */
+    bw_put(&w, 1, 1); /* show_frame = 1 */
+    bw_put(&w, 0, 1); /* disable_cdf_update */
+    bw_put(&w, 0, 1); /* allow_screen_content_tools */
+    bw_put(&w, 0, 1); /* frame_size_override_flag */
+    bw_put(&w, 0, 8); /* order_hint */
+    bw_put(&w, 0, 1); /* render_and_frame_size_different */
+    bw_put(&w, 0, 1); /* disable_frame_end_update_cdf */
+    /* tiles: uniform = 1, 1x1 */
+    bw_put(&w, 1, 1);
+    const unsigned across = (width + 63u) / 64u, down = (height + 63u) / 64u;
+    if (across > 1) bw_put(&w, 0, 1);
+    if (down > 1) bw_put(&w, 0, 1);
+    /* quant */
+    bw_put(&w, 100, 8);
+    bw_put(&w, 0, 1); bw_put(&w, 0, 1); bw_put(&w, 0, 1);
+    bw_put(&w, 0, 1); /* using_qmatrix */
+    bw_put(&w, 0, 1); /* segmentation_enabled */
+    bw_put(&w, 0, 1); /* delta_q_present */
+    /* loop filter */
+    bw_put(&w, 0, 6); bw_put(&w, 0, 6);
+    bw_put(&w, 0, 3); /* sharpness */
+    bw_put(&w, 0, 1); /* loop_filter_delta_enabled */
+    bw_put(&w, 0, 1); /* tx_mode */
+    bw_put(&w, 0, 1); /* reduced_tx_set */
+    /* film_grain_params() */
+    bw_put(&w, 1, 1); /* apply_grain = 1 */
+    bw_put(&w, seed, 16); /* grain_seed */
+    /* update_grain is implicitly 1 for KEY_FRAME */
+    bw_put(&w, 2, 4); /* num_y_points = 2 */
+    bw_put(&w, 16, 8); bw_put(&w, 40, 8); /* point_y[0] */
+    bw_put(&w, 128, 8); bw_put(&w, 96, 8); /* point_y[1] */
+    bw_put(&w, 1, 1); /* chroma_scaling_from_luma = 1 */
+    bw_put(&w, 2, 2); /* grain_scaling_minus_8 = 2 */
+    bw_put(&w, 1, 2); /* ar_coeff_lag = 1 (2*1*(1+1) = 4 luma coeffs, 5 chroma coeffs each) */
+    for (unsigned i = 0; i < 4; ++i) bw_put(&w, 10u + i, 8); /* ar_coeffs_y_plus_128 */
+    for (unsigned i = 0; i < 5; ++i) bw_put(&w, 20u + i, 8); /* ar_coeffs_cb_plus_128 */
+    for (unsigned i = 0; i < 5; ++i) bw_put(&w, 30u + i, 8); /* ar_coeffs_cr_plus_128 */
+    bw_put(&w, 1, 2); /* ar_coeff_shift_minus_6 = 1 */
+    bw_put(&w, 2, 2); /* grain_scale_shift = 2 */
+    bw_put(&w, 1, 1); /* overlap_flag = 1 */
+    bw_put(&w, 1, 1); /* clip_to_restricted_range = 1 */
+    while (w.bits & 7u) bw_put(&w, 0, 1);
+    /* append 2 tile bytes */
+    bw_put(&w, 0xaa, 8);
+    bw_put(&w, 0xbb, 8);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (6u << 3) | 0x02u; /* OBU_FRAME + has_size */
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2;
+}
+
+static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
+    /* 1. Screen Sharing pixel-rate query helper. */
+    const uint64_t dec8k = garnet_vt_max_pixels_per_second((VkExtent2D){8192, 4352}, 'hvc1', false);
+    assert(dec8k == 8192ull * 4352ull * 30ull);
+    const uint64_t enc4k = garnet_vt_max_pixels_per_second((VkExtent2D){3840, 2160}, 'hvc1', true);
+    assert(enc4k == 3840ull * 2160ull * 60ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){0, 0}, 'avc1', false) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){0, 0}, 'av01', true) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'XXXX', false) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'vp09', false) == 1920ull * 1080ull * 60ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'vp09', true) == 0ull);
+
+    /* 2. 4:4:4 encode profile parsing + honest hardware-gated capability probe. */
+    struct garnet_vt_profile_level lvl = {0};
+    assert(garnet_vt_parse_profile_level('avc1', 8, "H264_High444_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE && lvl.autoLevel);
+    assert(garnet_vt_parse_profile_level('avc1', 8, "H264_High444_4_1", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h264Level == STD_VIDEO_H264_LEVEL_IDC_4_1 && !lvl.autoLevel);
+    assert(!garnet_vt_parse_profile_level('avc1', 10, "H264_High444_AutoLevel", &lvl));
+
+    assert(garnet_vt_parse_profile_level('hvc1', 8, "HEVC_Main444_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h265Profile == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+    assert(!garnet_vt_parse_profile_level('hvc1', 10, "HEVC_Main444_AutoLevel", &lvl));
+    assert(garnet_vt_parse_profile_level('hvc1', 10, "HEVC_Main44410_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h265Profile == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+    assert(!garnet_vt_parse_profile_level('hvc1', 8, "HEVC_Main44410_AutoLevel", &lvl));
+
+    assert(garnet_vt_parse_profile_level('av01', 8, "AV1_High_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.av1Profile == STD_VIDEO_AV1_PROFILE_HIGH);
+    assert(garnet_vt_parse_profile_level('av01', 10, "AV1_High_5_1", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.av1Level == STD_VIDEO_AV1_LEVEL_5_1);
+
+    struct garnet_vt_profile prof444 = {0};
+    assert(garnet_vt_init_profile(&prof444, 'hvc1', VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR, 10,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    assert(prof444.info.chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           prof444.codec.encodeH265.stdProfileIdc == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+
+    mock_reset();
+    const struct garnet_video_device dev = make_mock_device();
+    /* Fail closed when hardware reports 4:4:4 profile unsupported. */
+    mock.reject444Caps = true;
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'avc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'hvc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'hvc1', 10));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'av01', 10));
+    /* Succeeds only when hardware caps query accepts the 4:4:4 profile. */
+    mock.reject444Caps = false;
+    assert(garnet_vt_probe_encode_444_support(&dev, 'avc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'avc1', 10));
+    assert(garnet_vt_probe_encode_444_support(&dev, 'hvc1', 10));
+    assert(garnet_vt_probe_encode_444_support(&dev, 'av01', 8));
+    assert(!garnet_vt_probe_encode_444_support(NULL, 'hvc1', 8));
+
+    /* 2b. Video capabilities queries must chain the codec-specific caps struct for every codec/direction. */
+    const uint32_t decFourccs[4] = { 'avc1', 'hvc1', 'av01', 'vp09' };
+    for (size_t i = 0; i < 4; ++i) {
+        struct garnet_vt_profile dp = {0};
+        assert(garnet_vt_init_profile(&dp, decFourccs[i], VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                      VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                      STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+        VkVideoCapabilitiesKHR dc = {0};
+        assert(garnet_vt_query_video_capabilities(&dev, &dp.info, &dc) == VK_SUCCESS);
+        assert(dc.pNext == NULL && dc.maxCodedExtent.width == 8192u && dc.maxCodedExtent.height == 4352u);
+    }
+    const uint32_t encFourccs[3] = { 'avc1', 'hvc1', 'av01' };
+    for (size_t i = 0; i < 3; ++i) {
+        struct garnet_vt_profile ep = {0};
+        assert(garnet_vt_init_profile(&ep, encFourccs[i], VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                      VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                      STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+        VkVideoCapabilitiesKHR ec = {0};
+        assert(garnet_vt_query_video_capabilities(&dev, &ep.info, &ec) == VK_SUCCESS);
+        assert(ec.pNext == NULL && ec.maxCodedExtent.width == 8192u && ec.maxCodedExtent.height == 4352u);
+    }
+    VkVideoProfileInfoKHR badOp = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+        .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_NONE_KHR,
+    };
+    VkVideoCapabilitiesKHR badCaps = {0};
+    assert(garnet_vt_query_video_capabilities(&dev, &badOp, &badCaps) ==
+           VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR);
+
+    /* 3. AV1 film grain synthesis metadata plumbing (inspect + native planner + binary packing). */
+    uint8_t seqObu[64], seqPayload[64], fgFrameObu[128];
+    size_t seqPayloadLen = 0;
+    build_av1_seq_obu_fg(seqObu, sizeof(seqObu), 640, 360, true, seqPayload, &seqPayloadLen);
+    const size_t fgFrameLen = build_av1_keyframe_obu_with_grain(fgFrameObu, sizeof(fgFrameObu), 640, 360, 0x5A3Cu);
+    struct garnet_vt_av1_parameters av1Params;
+    assert(garnet_vt_av1_parse_sequence(&av1Params, seqPayload, seqPayloadLen) == VK_SUCCESS);
+    assert(av1Params.sequence.flags.film_grain_params_present == 1);
+
+    struct garnet_vt_av1_dpb av1Dpb = {0};
+    struct garnet_vt_av1_tu_result tuSummary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(garnet_vt_inspect_av1_tu(&av1Params, fgFrameObu, fgFrameLen, (VkExtent2D){640, 360},
+                                    &av1Dpb, &tuSummary) == VK_SUCCESS);
+    assert(tuSummary.hasFilmGrain);
+    assert(tuSummary.filmGrain.grain_seed == 0x5A3Cu);
+    assert(tuSummary.filmGrain.num_y_points == 2u);
+    assert(tuSummary.filmGrain.point_y_value[0] == 16u && tuSummary.filmGrain.point_y_scaling[0] == 40u);
+    assert(tuSummary.filmGrain.point_y_value[1] == 128u && tuSummary.filmGrain.point_y_scaling[1] == 96u);
+    assert(tuSummary.filmGrain.flags.chroma_scaling_from_luma == 1u);
+    assert(tuSummary.filmGrain.flags.overlap_flag == 1u);
+    assert(tuSummary.filmGrain.flags.clip_to_restricted_range == 1u);
+    assert(tuSummary.filmGrain.ar_coeff_lag == 1u && tuSummary.filmGrain.ar_coeffs_y_plus_128[3] == 13);
+
+    struct garnet_vt_av1_native_plan plans[2];
+    uint32_t planCount = 0;
+    assert(garnet_vt_av1_plan_tu(&av1Params, fgFrameObu, fgFrameLen, (VkExtent2D){640, 360},
+                                 &av1Dpb, plans, 2, &planCount, NULL) == VK_SUCCESS);
+    assert(planCount == 1u && plans[0].hasFilmGrain && plans[0].filmGrain.grain_seed == 0x5A3Cu);
+
+    uint8_t packedGrain[GARNET_VT_AV1_FILM_GRAIN_META_BYTES];
+    size_t packedBytes = 0;
+    assert(garnet_vt_av1_pack_film_grain_meta(&tuSummary.filmGrain, packedGrain, &packedBytes));
+    assert(packedBytes == GARNET_VT_AV1_FILM_GRAIN_META_BYTES);
+    assert(memcmp(packedGrain, "GFG1", 4) == 0);
+    assert(packedGrain[4] == (0x01u | 0x02u | 0x04u | 0x08u));
+    assert(packedGrain[5] == 0x3Cu && packedGrain[6] == 0x5Au);
+    assert(packedGrain[20] == 2u); /* num_y_points */
+    StdVideoAV1FilmGrain badGrain = tuSummary.filmGrain;
+    badGrain.num_y_points = STD_VIDEO_AV1_MAX_NUM_Y_POINTS + 1u;
+    assert(!garnet_vt_av1_pack_film_grain_meta(&badGrain, packedGrain, &packedBytes));
+
+    /* 4. HEVC BLA IRAP reset + LTR + mid-stream atomic resolution change with OOM rollback. */
+    mock_reset();
+    uint8_t vps0[128], spsSmall[256], ppsSmall[128];
+    const size_t vps0Len = build_hevc_vps(vps0, sizeof(vps0), 0, false);
+    const size_t spsSmallLen = build_hevc_sps(spsSmall, sizeof(spsSmall), 0, 0, 640, 360, 8, false, false, true, false);
+    const size_t ppsSmallLen = build_hevc_pps(ppsSmall, sizeof(ppsSmall), 0, 0, false);
+    const uint8_t *smallNals[3] = { vps0, spsSmall, ppsSmall };
+    const size_t smallLens[3] = { vps0Len, spsSmallLen, ppsSmallLen };
+
+    uint8_t spsBig[256], ppsBig[128], spsBig10[256];
+    const size_t spsBigLen = build_hevc_sps(spsBig, sizeof(spsBig), 0, 0, 1920, 1080, 8, false, false, true, false);
+    const size_t ppsBigLen = build_hevc_pps(ppsBig, sizeof(ppsBig), 0, 0, false);
+    const size_t spsBig10Len = build_hevc_sps(spsBig10, sizeof(spsBig10), 0, 0, 1920, 1080, 10, false, false, true, false);
+    const uint8_t *bigNals[3] = { vps0, spsBig, ppsBig };
+    const size_t bigLens[3] = { vps0Len, spsBigLen, ppsBigLen };
+    const uint8_t *big10Nals[3] = { vps0, spsBig10, ppsBig };
+    const size_t big10Lens[3] = { vps0Len, spsBig10Len, ppsBigLen };
+
+    struct garnet_vt_h265_parameters smallParams = {0}, bigParams = {0}, big10Params = {0};
+    assert(garnet_vt_h265_parameters_init(&smallParams, smallNals, smallLens) == VK_SUCCESS);
+    assert(garnet_vt_h265_parameters_init(&bigParams, bigNals, bigLens) == VK_SUCCESS);
+    assert(garnet_vt_h265_parameters_init(&big10Params, big10Nals, big10Lens) == VK_SUCCESS);
+
+    VkExtent2D nextCoded = {0}, nextVis = {0};
+    uint32_t nextLayers = 0;
+    assert(!garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &smallParams, &nextCoded, &nextVis, &nextLayers));
+    assert(!garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &big10Params, &nextCoded, &nextVis, &nextLayers));
+    assert(garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &bigParams, &nextCoded, &nextVis, &nextLayers));
+    assert(nextCoded.width == 1920 && nextCoded.height == 1080 && nextVis.width == 1920 && nextVis.height == 1080);
+
+    struct garnet_vt_profile hevcProf = {0};
+    assert(garnet_vt_init_profile(&hevcProf, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    struct garnet_vt_session hevcSession = {0};
+    struct garnet_vt_dpb_image hevcDpbImg = {0};
+    struct garnet_vt_h265_dpb hevcDpb = {0};
+    VkExtent2D activeCoded = {640, 360};
+    bool initDpb = true;
+    assert(garnet_vt_h265_decode_session(&dev, &smallParams, &hevcSession) == VK_SUCCESS);
+    assert(garnet_vt_create_dpb(&dev, &hevcProf.info, activeCoded, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                4, false, &hevcDpbImg) == VK_SUCCESS);
+
+    /* Verify BLA_W_LP (nalType=16) resets DPB cleanly after an IDR + P frame. */
+    uint8_t sliceBuf[128] = {0, 0, 0, 1};
+    const uint32_t off0 = 0;
+    struct garnet_vt_h265_native_plan hevcPlan = {0};
+    size_t slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 1, 0, 1, 1, true, true, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    assert(hevcDpb.active == 0x3u);
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 16, 0, 2, 0, false, true, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    assert(hevcPlan.reset && hevcPlan.nextDpb.active == 0x1u);
+    hevcDpb = hevcPlan.nextDpb;
+
+    /* Inject DPB image OOM during mid-stream resize: old session/DPB must stay intact with zero leaks. */
+    const VkVideoSessionKHR origSession = hevcSession.handle;
+    const VkImage origDpbImg = hevcDpbImg.image;
+    mock.failCreateImageAt = mock.createImageCalls + 1;
+    assert(garnet_vt_h265_resize_session(&dev, &hevcProf, &bigParams, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &smallParams, &hevcSession, &hevcDpbImg, &hevcDpb,
+                                         &activeCoded, &initDpb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(hevcSession.handle == origSession && hevcDpbImg.image == origDpbImg);
+    assert(activeCoded.width == 640 && activeCoded.height == 360 && initDpb == true && hevcDpb.active == 0x1u);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Now allow resize to succeed: 640x360 -> 1920x1080 atomically. */
+    mock.failCreateImageAt = 0;
+    assert(garnet_vt_h265_resize_session(&dev, &hevcProf, &bigParams, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &smallParams, &hevcSession, &hevcDpbImg, &hevcDpb,
+                                         &activeCoded, &initDpb) == VK_SUCCESS);
+    assert(hevcSession.handle != origSession && hevcDpbImg.image != origDpbImg);
+    assert(activeCoded.width == 1920 && activeCoded.height == 1080 && !initDpb && !hevcDpb.initialized);
+    assert(mock.lastSessionExtent.width == 1920 && mock.lastSessionExtent.height == 1080);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Decode IDR + LTR P-frame on the resized 1920x1080 parameter set. */
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 1, 0, 1, 1, false, true, 0, 0, 1, 0, true, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    assert(hevcPlan.refCount == 1 && hevcPlan.refSlots[0] == 0);
+
+    garnet_vt_destroy_dpb(&dev, &hevcDpbImg);
+    garnet_vt_destroy_session(&dev, &hevcSession);
+    assert(mock.liveSessions == 0 && mock.liveParams == 0 && mock.liveImages == 0 &&
+           mock.liveViews == 0 && mock.liveMemories == 0);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
-    puts("PASS 1/10 H.264 VUI HRD and custom scaling matrices");
+    puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
     test_h264_multi_sps_pps();
-    puts("PASS 2/10 H.264 multi-SPS/PPS and slice selection");
+    puts("PASS 2/12 H.264 multi-SPS/PPS and slice selection");
     test_hevc_hrd_and_scaling();
-    puts("PASS 3/10 HEVC VPS/VUI HRD and custom scaling lists");
+    puts("PASS 3/12 HEVC VPS/VUI HRD and custom scaling lists");
     test_hevc_ltr_and_multi_param_sets();
-    puts("PASS 4/10 HEVC LTR and multi-VPS/SPS/PPS");
+    puts("PASS 4/12 HEVC LTR and multi-VPS/SPS/PPS");
     test_vp9_dynamic_resize();
-    puts("PASS 5/10 VP9 dynamic resolution change and atomic session resize");
+    puts("PASS 5/12 VP9 dynamic resolution change and atomic session resize");
     test_av1_dynamic_resize();
-    puts("PASS 6/10 AV1 dynamic resolution change, RPR, and atomic session resize");
+    puts("PASS 6/12 AV1 dynamic resolution change, RPR, and atomic session resize");
     test_encoder_profile_level_and_helpers();
     test_encoder_vui_entropy_and_dynamic_rate();
-    puts("PASS 7/10 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
+    puts("PASS 7/12 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
     test_encoder_min_extent_rgba_and_bframe_reorder();
-    puts("PASS 8/10 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
+    puts("PASS 8/12 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
     test_vcn5_jpeg_parser_planner_and_fuzz();
-    puts("PASS 9/10 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
+    puts("PASS 9/12 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
     test_native_dpb_planners_multi_idr_and_show_existing();
-    puts("PASS 10/10 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
-    puts("ALL 10/10 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    puts("PASS 10/12 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
+    test_inband_param_sets_and_h264_mmco_dpb();
+    puts("PASS 11/12 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
+    test_presubmit_failure_dpb_mutation_matrix();
+    puts("PASS 12/13 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
+    test_screen_sharing_444_av1_grain_and_hevc_resize();
+    puts("PASS 13/13 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
+    puts("ALL 13/13 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

@@ -232,6 +232,135 @@ static void test_fan_write_debounce_coalescing() {
     assert(ctx.last_req_source == GARNET_FAN_SRC_SMC);
 }
 
+static void test_multi_gpu_binding_sensors_and_fan_isolation() {
+    auto *ctx0 = new MockDriverCtx{};
+    auto *ctx1 = new MockDriverCtx{};
+
+    ctx0->v2.valid_mask = GARNET_TELEM2_TEMP | GARNET_TELEM2_TOTAL_POWER | GARNET_TELEM2_FAN_RPM;
+    ctx0->v2.temp_c = 52;
+    ctx0->v2.total_power_w = 180u;
+    ctx0->v2.fan_rpm = 1200u;
+    ctx0->v3.valid_mask = GARNET_TELEM3_HOTSPOT_TEMP | GARNET_TELEM3_SOCKET_POWER |
+                          GARNET_TELEM3_GFX_VOLTAGE | GARNET_TELEM3_GFX_CURRENT;
+    ctx0->v3.hotspot_temp_c = 68;
+    ctx0->v3.socket_power_w = 155u;
+    ctx0->v3.gfx_voltage_mv = 925u;
+    ctx0->v3.gfx_current_ma = 42500u;
+    ctx0->fan.valid = 1u;
+    ctx0->fan.mode = 1u;
+    ctx0->fan.user_pct = 50u;
+    ctx0->fan.rpm_est_max = 3000u;
+
+    ctx1->v2.valid_mask = GARNET_TELEM2_TEMP | GARNET_TELEM2_TOTAL_POWER | GARNET_TELEM2_FAN_RPM;
+    ctx1->v2.temp_c = 44;
+    ctx1->v2.total_power_w = 95u;
+    ctx1->v2.fan_rpm = 900u;
+    ctx1->v3.valid_mask = GARNET_TELEM3_HOTSPOT_TEMP | GARNET_TELEM3_SOCKET_POWER |
+                          GARNET_TELEM3_GFX_VOLTAGE;
+    ctx1->v3.hotspot_temp_c = 59;
+    ctx1->v3.socket_power_w = 82u;
+    ctx1->v3.gfx_voltage_mv = 850u;
+    ctx1->fan.valid = 1u;
+    ctx1->fan.mode = 0u;
+    ctx1->fan.rpm_est_max = 2800u;
+
+    GarnetSmcOpsV2 ops0{};
+    ops0.v1 = make_valid_ops(ctx0);
+    ops0.v1.version = GARNET_SMC_OPS_VERSION_V2;
+    ops0.v1.struct_size = sizeof(GarnetSmcOpsV2);
+    ops0.gpu_index = 0u;
+    ops0.pci_bdf = 0x00030000u;
+
+    GarnetSmcOpsV2 ops1{};
+    ops1.v1 = make_valid_ops(ctx1);
+    ops1.v1.version = GARNET_SMC_OPS_VERSION_V2;
+    ops1.v1.struct_size = sizeof(GarnetSmcOpsV2);
+    ops1.gpu_index = 1u;
+    ops1.pci_bdf = 0x00080000u;
+
+    // Out-of-range V2 gpu_index fails closed.
+    GarnetSmcOpsV2 badIdx = ops1;
+    badIdx.gpu_index = kSmcMaxGpus;
+    GarnetSmcMultiBinding multi;
+    assert(!multi.bind_driver(&badIdx.v1, reinterpret_cast<const void *>(0x1001)));
+
+    uint32_t slot0 = kInvalidSlot, slot1 = kInvalidSlot;
+    assert(multi.bind_driver(&ops0.v1, reinterpret_cast<const void *>(0x1001), &slot0) && slot0 == 0u);
+    assert(multi.bind_driver(&ops1.v1, reinterpret_cast<const void *>(0x1002), &slot1) && slot1 == 1u);
+    assert(multi.bound_count() == 2u && multi.bound_mask() == 0x3u);
+
+    uint8_t b1[1]{}, b2[2]{}, b4[4]{}, fid[16]{};
+    float f = 0.0f;
+
+    // FNum == 2 and per-GPU F0ID / F1ID labels.
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::FanNum, b1, 1u);
+    assert(b1[0] == 2u);
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::FanId, fid, 16u);
+    assert(memcmp(fid + 4u, "GPU 0 Fan   ", 12u) == 0);
+    smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::FanId, fid, 16u);
+    assert(memcmp(fid + 4u, "GPU 1 Fan   ", 12u) == 0);
+
+    // TG0P / TG1P proximity temps and PG0C / PG1C core power.
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::TempProximity, b2, 2u);
+    assert(smc_decode_sp78_int(b2) == 52);
+    smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::TempProximity, b2, 2u);
+    assert(smc_decode_sp78_int(b2) == 44);
+
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::PowerCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 155.0f);
+    smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::PowerCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 82.0f);
+
+    // PGTR sums rail power across both bound GPUs (180 + 95 = 275 W).
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::PowerTotalRail, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 275.0f);
+
+    // VG0C = 0.925 V, VG1C = 0.850 V; IG0C = 42.5 A, IG1C = 0.0 A (bit unset -> fail closed).
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::VoltageCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 0.925f);
+    smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::VoltageCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 0.85f);
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::CurrentCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 42.5f);
+    smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::CurrentCore, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 0.0f);
+
+    // FS! combines GPU 0 (manual -> bit 0) and GPU 1 (auto -> bit 1 clear) => 0x0001.
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::FanForceMask, b2, 2u);
+    assert(smc_decode_ui16_be(b2) == 0x0001u);
+
+    // Writing FS! = 0x0002 switches GPU 0 to auto and GPU 1 to manual independently.
+    GarnetSmcFanDebounce deb0, deb1;
+    uint64_t t0 = 5000ull * 1000ull * 1000ull;
+    deb0.stage_force_mask_for_gpu(0x0002u, 0u, t0);
+    deb1.stage_force_mask_for_gpu(0x0002u, 1u, t0);
+    deb1.stage_target_rpm(1400u, t0 + 10ull * 1000ull * 1000ull);
+    assert(deb0.flush(multi.slot(0u), t0 + 100ull * 1000ull * 1000ull));
+    assert(deb1.flush(multi.slot(1u), t0 + 110ull * 1000ull * 1000ull));
+    assert(ctx0->last_req_mode == 0u && ctx0->last_req_pct == 0u);
+    assert(ctx1->last_req_mode == 1u && ctx1->last_req_pct == 50u);
+
+    // Unbinding GPU 0 leaves GPU 1 intact and updates PGTR to 95 W.
+    uint32_t unbSlot = kInvalidSlot;
+    assert(multi.unbind_driver(reinterpret_cast<const void *>(0x1001), &unbSlot) && unbSlot == 0u);
+    delete ctx0;
+    assert(multi.bound_count() == 1u && multi.bound_mask() == 0x2u);
+    smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::PowerTotalRail, b4, 4u);
+    memcpy(&f, b4, 4u);
+    assert(f == 95.0f);
+
+    multi.unbind_all();
+    delete ctx1;
+    assert(multi.bound_count() == 0u && multi.bound_mask() == 0u);
+}
+
 static void test_garnet_zero_disables_submission() {
     assert(smc_should_submit_plugin(false));
     assert(!smc_should_submit_plugin(true));
@@ -242,6 +371,7 @@ int main() {
     test_ops_validation();
     test_bind_read_and_terminate_invalidation();
     test_fan_write_debounce_coalescing();
+    test_multi_gpu_binding_sensors_and_fan_isolation();
     test_garnet_zero_disables_submission();
     std::printf("PASS: smc_bind_test\n");
     return 0;

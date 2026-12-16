@@ -33,9 +33,14 @@ PCI device BAR ranges, upstream PCIe switch windows, and host-bridge PFM64 decod
 
 ### Independent disable and recovery
 
+- **One-keypress pre-OS Small-BAR recovery (`GarnetRecover.efi` option `[4]`)**: If a macOS 26.x update shifts `IOPCIFamily` so `GarnetPCIBarCompat.kext` fails closed (`status != installed`) and Full-BAR (`ResizeAppleGpuBars = -1`) hangs at `[ PCI configuration begin ]`, launch `GarnetRecover.efi` from the OpenCore Picker and press **`[4]`** (`Switch to Small-BAR Safe Fallback`). It saves `\EFI\OC\config.plist` to `\EFI\OC\config.plist.garnet-before-recover`, patches only `Booter -> Quirks -> ResizeAppleGpuBars` to `0` (256 MiB Small-BAR) while preserving all other OpenCore settings (including `UEFI -> Quirks -> ResizeGpuBars` for Windows/Linux dual-boot) and NVRAM variables, verifies the file byte-for-byte, and prompts you to reboot so OpenCore applies Small-BAR on the next boot.
+- **Why Small-BAR clamping is done in UEFI (`GarnetRecover.efi` / OpenCore), not inside `GarnetPCIBarCompat.kext`**:
+  - `GarnetPCIBarCompat::kmod_start` executes before `IOPCIFamily` initializes PCIe ECAM (`ACPI MCFG`) or instantiates `IOPCIDevice`, while the PCIe Resizable BAR Extended Capability (`CapID 0x0015`) resides in extended config space (`offset >= 0x100`), unreachable via legacy `CF8h/CFCh` I/O ports.
+  - Shrinking BAR0 in-kernel while EFI GOP (`PE_state.video`) is actively scanning out without reprogramming upstream PCIe switch/root-port PFM64 windows risks decode conflicts or display hangs.
+  - `GarnetPCIBarCompat::start()` runs on `IOResources` *after* `[ PCI configuration begin ]`, too late to prevent an unpatched `IOPCIFamily` BAR0 truncation hang. Leaving `GarnetPCIBarCompat.kext` strictly fail-closed and recovering via `GarnetRecover.efi [4]` keeps PCI BAR sizing cleanly inside UEFI firmware before `ExitBootServices`.
 - Pass `garnet-rebar-compat=0` in `boot-args` to disable the hook; `GarnetPCIBarCompat` exits in `kmod_start` with zero writes (`GarnetPCIBarCompat,Status = disabled-by-boot-arg`).
 - Set `Enabled = False` on the `Kernel -> Add` entry for `GarnetPCIBarCompat.kext` in OpenCore to drop the kext entirely.
-- Set `ResizeAppleGpuBars = 0` and `ResizeGpuBars = 0` (or pass `garnet-full-bar=0`) to recover in standard 256 MiB Small-BAR mode. Any BAR at or below 1 GiB falls through to unmodified Apple `probeBaseAddressRegister`.
+- Manually set `Booter -> Quirks -> ResizeAppleGpuBars = 0` (leaving `UEFI -> Quirks -> ResizeGpuBars` untouched for dual-boot, or pass `garnet-full-bar=0`) to recover in standard 256 MiB Small-BAR mode. Any BAR at or below 1 GiB falls through to unmodified Apple `probeBaseAddressRegister`.
 
 ## 3. Fail-closed validation and invariants
 

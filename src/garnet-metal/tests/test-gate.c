@@ -20,9 +20,12 @@ typedef struct {
     uint32_t    grnt_flags;
     uint32_t    grnt_abi_major;
     uint32_t    grnt_abi_minor;
+    uint32_t    grnt_kext_build;
     uint32_t    grnt_vmid;
     uint32_t    grnt_pressure_level;
     uint32_t    grnt_pressure_permille;
+    uint32_t    grnt_budget_flags;
+    uint64_t    grnt_app_budget_cap;
     uint64_t    grnt_vram_free;
     uint64_t    grnt_vram_budget;
     size_t      grnt_query_override_sz;
@@ -62,8 +65,9 @@ static int fake_grnt_call(void *ctx, uint32_t sel,
         }
         if (!out_s || !out_cnt || *out_cnt < 4u) return -1;
         uint32_t maj = c->grnt_abi_major ? c->grnt_abi_major : GM_GRNT_ABI_VERSION;
+        uint32_t build = c->grnt_kext_build ? c->grnt_kext_build : 2026u;
         out_s[0] = (uint64_t)maj | ((uint64_t)c->grnt_abi_minor << 16);
-        out_s[1] = 2026u;
+        out_s[1] = build;
         out_s[2] = 64u;
         out_s[3] = c->grnt_vmid;
         *out_cnt = 4u;
@@ -80,6 +84,11 @@ static int fake_grnt_call(void *ctx, uint32_t sel,
         memcpy(b + 4u, &build, sizeof(build));
         memcpy(b + 8u, &c->grnt_flags, sizeof(c->grnt_flags));
         if (reply_sz >= GM_GRNT_QUERYINFO_BYTES) {
+            uint32_t cap_lo = (uint32_t)(c->grnt_app_budget_cap & 0xFFFFFFFFull);
+            uint32_t cap_hi = (uint32_t)(c->grnt_app_budget_cap >> 32);
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_FLAGS, &c->grnt_budget_flags, sizeof(c->grnt_budget_flags));
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_CAP_LO, &cap_lo, sizeof(cap_lo));
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_CAP_HI, &cap_hi, sizeof(cap_hi));
             memcpy(b + 192u, &c->grnt_pressure_level, sizeof(c->grnt_pressure_level));
             memcpy(b + 196u, &c->grnt_pressure_permille, sizeof(c->grnt_pressure_permille));
             memcpy(b + 200u, &c->grnt_vram_free, sizeof(c->grnt_vram_free));
@@ -206,6 +215,8 @@ static void test_killfile_denylist_and_grnt_probe(void) {
                       GM_GRNT_CAP_MES_UMQ,
         .grnt_pressure_level = GM_GRNT_VRAM_PRESSURE_WARN,
         .grnt_pressure_permille = 825u,
+        .grnt_budget_flags = GM_GRNT_BUDGET_VALID | GM_GRNT_BUDGET_APP,
+        .grnt_app_budget_cap = 11664ull << 20,
         .grnt_vram_free = 2ull << 30,
         .grnt_vram_budget = 12ull << 30,
     };
@@ -221,7 +232,24 @@ static void test_killfile_denylist_and_grnt_probe(void) {
            probe.has_iosurf_multi_cons && probe.has_vram_pressure && probe.has_mes_umq);
     assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_WARN);
     assert(probe.vram_pressure_util_permille == 825u);
+    assert(probe.has_app_budget_cap && probe.app_budget_cap_bytes == (11664ull << 20));
     assert(probe.vram_free_bytes == (2ull << 30) && probe.vram_budget_bytes == (12ull << 30));
+
+    /* Effective VRAM budget aligns non-WS with kernel BUDGET_CAP (Full-BAR & Small-BAR)
+     * while preserving full VRAM for WindowServer and safe 75% fallback when absent/oversized. */
+    const uint64_t vram16 = 16ull << 30;
+    assert(gm_gate_effective_vram_budget(true, vram16, &probe) == vram16);
+    assert(gm_gate_effective_vram_budget(false, vram16, &probe) == (11664ull << 20));
+    gm_grnt_probe_t smallBarProbe = probe;
+    smallBarProbe.app_budget_cap_bytes = 64ull << 20;
+    assert(gm_gate_effective_vram_budget(false, vram16, &smallBarProbe) == (64ull << 20));
+    gm_grnt_probe_t noCapProbe = probe;
+    noCapProbe.has_app_budget_cap = false;
+    assert(gm_gate_effective_vram_budget(false, vram16, &noCapProbe) == (12ull << 30));
+    gm_grnt_probe_t oversizedProbe = probe;
+    oversizedProbe.app_budget_cap_bytes = 15ull << 30;
+    assert(gm_gate_effective_vram_budget(false, vram16, &oversizedProbe) == (12ull << 30));
+    assert(gm_gate_effective_vram_budget(false, vram16, NULL) == (12ull << 30));
 
     /* Fail closed on hung GPU, ABI 1.x major mismatch, short 192 B QUERYINFO, or bad VMID. */
     ctx.grnt_flags = GM_GRNT_INFO_FLAG_HUNG;
@@ -244,9 +272,51 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     assert(gm_gate_probe_grnt(&plat, &probe));
     assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_CRITICAL);
 
+    /* Fail closed on stale 0.2.6b3 (build 206) kext or stale GarnetAccel without DisplayPipe scanout. */
+    ctx.grnt_kext_build = 206u;
+    assert(!gm_gate_probe_grnt(&plat, &probe));
+    ctx.grnt_kext_build = GM_GRNT_MIN_KEXT_BUILD;
+    assert(gm_gate_probe_grnt(&plat, &probe));
+    assert(probe.kext_build == GM_GRNT_MIN_KEXT_BUILD);
+    assert(!gm_gate_kext_build_compatible(true, 206u, true, true, true));
+    assert(!gm_gate_kext_build_compatible(true, 206u, false, false, false));
+    assert(!gm_gate_kext_build_compatible(true, 207u, true, true, false));
+    assert(gm_gate_kext_build_compatible(true, 207u, true, true, true));
+    assert(gm_gate_kext_build_compatible(true, 207u, false, true, false));
+    assert(gm_gate_kext_build_compatible(false, 0u, true, false, false));
+
     unlink(primary_kill);
     unlink(deny_path);
     rmdir(dir);
+}
+
+typedef struct {
+    bool saw_exact_deny_file;
+    bool deny_only_file;
+} exact_deny_probe_ctx_t;
+
+static int fake_sandbox_deny_exact_denylist_file(void *ctx, const char *op, const char *path) {
+    exact_deny_probe_ctx_t *c = (exact_deny_probe_ctx_t *)ctx;
+    if (op && strcmp(op, "file-read-data") == 0 && path &&
+        strcmp(path, GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME) == 0) {
+        c->saw_exact_deny_file = true;
+        return c->deny_only_file ? 1 : 0;
+    }
+    return 0;
+}
+
+static void test_seatbelt_probes_exact_denylist_file(void) {
+    exact_deny_probe_ctx_t ctx = { .saw_exact_deny_file = false, .deny_only_file = true };
+    gm_platform_ops_t plat = {
+        .ctx = &ctx,
+        .sandbox_check_fn = fake_sandbox_deny_exact_denylist_file,
+    };
+    gm_seatbelt_latch_t latch = { 0 };
+    gm_gate_probe_seatbelt(&latch, &plat);
+    assert(ctx.saw_exact_deny_file);
+    assert(atomic_load(&latch.read_denied) == 1);
+    assert(atomic_load(&latch.stat_denied) == 0);
+    assert(atomic_load(&latch.write_denied) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -255,6 +325,7 @@ int main(int argc, char **argv) {
     test_process_classification_and_root_gate();
     test_seatbelt_latch_and_ws_m4ex06_lockout();
     test_killfile_denylist_and_grnt_probe();
+    test_seatbelt_probes_exact_denylist_file();
     printf("PASS test-gate\n");
     return 0;
 }

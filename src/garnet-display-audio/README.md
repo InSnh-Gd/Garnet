@@ -70,7 +70,7 @@ sudo killall coreaudiod
 
 ## Offline host tests
 
-The pure C11 state machine, volume/mute curves, coalescing debouncer, HPD fail-closed visibility, ELD fallback parser, and HDA float-to-S16/ring/seqlock helpers run on Linux or macOS under ASan and UBSan (plus linker-wrapped allocation trapping on Linux):
+The standalone state machine, volume/mute curves, coalescing debouncer, HPD fail-closed visibility, ELD fallback parser, and HDA float-to-S16/ring/seqlock helpers run on Linux or macOS under ASan and UBSan (plus linker-wrapped allocation trapping on Linux):
 
 ```bash
 make -C src/garnet-display-audio host-test

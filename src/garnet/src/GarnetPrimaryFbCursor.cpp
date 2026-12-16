@@ -18,14 +18,15 @@
 #include "amd/native_s1c.h"
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_modeset.h"
-#include "dcn/scanout_pure.h"
+#include "dcn/dcn_display_pipe.h"
+#include "dcn/dcn_display_pipe_pure.h"
 
 namespace {
 
 uint32_t resolve_cursor_hubp(GarnetDriver *drv, uint32_t dmuSeg2, uint32_t pipe) {
     const uint32_t optcSrc = drv->mmioRead32(
         dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4modeset::kSeg2OdmStride);
-    return rdna4scan::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
+    return rdna4dcn::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
 }
 
 } // namespace
@@ -76,7 +77,7 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
                 const uint32_t dmuSeg2 = rdna4aux::kDefaultDmuSeg2Base;
                 const uint32_t optcDw = dmuSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + pipe * rdna4modeset::kSeg2OdmStride;
                 const uint32_t optcSrc = (optcDw < dwords) ? rmmio[optcDw] : 0xFFFFFFFFu;
-                const uint32_t hubp = rdna4scan::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
+                const uint32_t hubp = rdna4dcn::resolve_hubp_from_optc_src_sel(pipe, optcSrc, rdna4cursor::kCursorMaxPipes);
                 if (hubp < rdna4cursor::kCursorMaxPipes) {
                     const uint32_t loDw = dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddr);
                     const uint32_t hiDw = dmuSeg2 + rdna4cursor::hubp_reg(hubp, rdna4cursor::kSeg2HubpPrimaryAddrHigh);
@@ -286,6 +287,7 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
                 cfg.width   = fCursorW ? fCursorW : 64u;
                 cfg.height  = fCursorH ? fCursorH : 64u;
                 cfg.enabled = false;
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 (void)rdna4cursor::move_cursor_plane(hw, cfg, /*visibilityChanged=*/true);
             }
         }
@@ -485,10 +487,12 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             cfg.enabled   = fCursorVisible;
 
             if (moveOnly && !fCursorNeedsProgram) {
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
             } else {
                 amdgpu::storeFence();
                 (void)amdgpu::gmc_hdp_flush(*dev);
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 ok = rdna4cursor::program_cursor_plane(hw, cfg);
                 if (ok) {
                     fCursorProgrammedSlot = fCursorActiveSlot;

@@ -1,5 +1,5 @@
 /*
- * gm_shader_xlate.h - Pure C11 ABI v4 libgarnetxlate loader, cached opaque module
+ * gm_shader_xlate.h - ABI v4 libgarnetxlate loader, cached opaque module
  * handles, 64 MiB-stack worker pool & 64-slot coalescer, Seatbelt-safe atomic disk
  * cache & Tier-2 memcache, SPIR-V binary reflection, and WindowServer hot-swap state machine.
  */
@@ -139,13 +139,22 @@ struct rdna4x_v4_bind_plan;
 uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
                                       const struct rdna4x_v4_bind_plan *plan);
 
+/* Minimal built-in SPIR-V 1.0 fallback module generator (zero inputs/descriptors). */
+#define GM_SPV_MODEL_VERTEX              0u
+#define GM_SPV_MODEL_FRAGMENT            4u
+#define GM_SPV_MODEL_GLCOMPUTE           5u
+bool gm_spv_fallback_module(uint32_t exec_model, uint32_t **out_words, size_t *out_word_count);
+
 /* ---- Tier-2 In-Memory Shader Cache ---- */
+typedef struct gm_mc_parsed_v4 gm_mc_parsed_v4_t;
+
 typedef struct gm_mc_node {
     char               sha[65];
     uint8_t           *spv;
     size_t             spv_len;
     uint8_t           *meta;
     size_t             meta_len;
+    gm_mc_parsed_v4_t *parsed_v4;
     uint64_t           lru;
     struct gm_mc_node *next;
 } gm_mc_node_t;
@@ -167,6 +176,23 @@ int  gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
                            uint8_t **out_spv, size_t *out_spv_len,
                            uint8_t **out_meta, size_t *out_meta_len,
                            char *err, size_t err_cap);
+bool gm_xlate_memcache_contains(gm_xlate_memcache_t *mc, const char *sha);
+bool gm_xlate_memcache_get_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     struct rdna4x_v4_bind_plan *out_plan,
+                                     bool *out_needs_json_dict,
+                                     bool *out_has_ro_slots,
+                                     uint32_t *out_ro_slots);
+void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     const struct rdna4x_v4_bind_plan *plan,
+                                     bool needs_json_dict,
+                                     bool has_ro_slots,
+                                     uint32_t ro_slots);
+int  gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
+                                       struct rdna4x_v4_bind_plan *out_plan,
+                                       bool *out_needs_json_dict,
+                                       uint32_t *out_ro_slots,
+                                       bool *out_cache_hit,
+                                       char *err, size_t err_cap);
 
 /* ---- Seatbelt-Safe Atomic Disk Cache & Directory Selection ---- */
 bool gm_xlate_sha_valid(const char *sha);
@@ -343,6 +369,7 @@ int      gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
                              const char *user_mesa_max_override, uint64_t free_bytes,
                              gm_cache_tier_plan_t *out);
 int      gm_cache_mark_dir_hygiene(const char *dir);
+int      gm_cache_mark_dir_hygiene_ex(const char *dir, bool allow_xattr);
 bool     gm_cache_touch_on_hit(const char *path, uint64_t now_sec);
 uint32_t gm_cache_touch_render_pair(const char *dir, const char *sha, uint64_t now_sec);
 int      gm_cache_write_keymeta(const char *key_dir, const char *xl_uuid, const char *os_ver);

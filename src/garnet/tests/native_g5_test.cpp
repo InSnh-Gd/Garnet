@@ -48,7 +48,7 @@ void test_latches_and_ws_activity(Suite &s) {
 void test_owner_log_and_fifo_fairness(Suite &s) {
     g2::OwnerLog log{};
     // Emit 4 entries: kernel(seq1), WS(seq2), appA(seq3), appB(seq4)
-    auto rec = [&](uint64_t seq, uint8_t slot, uint32_t sess) {
+    auto rec = [&](uint64_t seq, uint16_t slot, uint32_t sess) {
         log.e[seq % g2::kOwnerN] = g2::OwnerEnt{seq, 0ull, 0ull, sess, slot, 0u, 0u};
     };
     rec(1u, g2::kOwnerKernel, 0u);

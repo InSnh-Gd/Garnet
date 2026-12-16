@@ -49,9 +49,11 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.shader_bfloat16 && dev.feats.shader_bfloat16_dot_product);
     assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
+    assert(dev.async_transfer_on && dev.transfer_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
-    /* Default-ON non-WS paths: HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
+    /* Default-ON non-WS paths: UIL, HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
     assert(!dev.is_ws);
+    assert(dev.feats.unified_image_layouts);
     assert(dev.feats.host_image_copy);
     assert(dev.feats.descriptor_buffer);
     assert(dev.feats.shader_object);
@@ -61,6 +63,7 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.cmd_set_depth_bounds_test_enable != NULL);
     assert(dev.cmd_set_line_width != NULL);
     assert(dev.cmd_set_sample_locations_enable != NULL);
+    assert(dev.cmd_resolve_image != NULL);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
@@ -70,23 +73,33 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     mock_vk_set_env(&mv, "GARNET_HIC", "1");
     mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
     g_last_service_class = NULL;
     g_service_class_calls = 0u;
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
     assert(ws.is_ws);
+    assert(!ws.async_transfer_on);
     assert(g_service_class_calls == 0u && g_last_service_class == NULL);
     assert(ws.vulkan14_paths == 0u);
     assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
     assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
     assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
+    assert(!ws.feats.unified_image_layouts);
     assert(!ws.feats.host_image_copy);
     assert(!ws.feats.descriptor_buffer);
     assert(!ws.feats.shader_object);
     assert(!ws.feats.extended_dynamic_state3);
     assert(!ws.feats.eds3_sample_locations_enable);
     assert(ws.feats.eds3_polygon_mode && ws.feats.eds3_depth_clamp_enable);
+    assert(ws.feats.logic_op && ws.feats.extended_dynamic_state2 && ws.feats.eds2_logic_op);
+    assert(ws.feats.eds3_logic_op_enable && ws.feats.eds3_sample_mask &&
+           ws.feats.eds3_provoking_vertex_mode);
+    assert(ws.feats.provoking_vertex && ws.feats.provoking_vertex_last);
+    assert(ws.feats.custom_border_colors && ws.feats.custom_border_color_without_format);
+    assert(ws.vk.cmd_set_logic_op != NULL && ws.vk.cmd_set_provoking_vertex_mode != NULL);
     gm_vk_device_close(&ws);
     assert(mock_vk_assert_no_leaks(&mv));
 
@@ -554,6 +567,238 @@ static void test_hic_host_write_gl2_sync_tracking(void) {
     mock_vk_destroy(&mv);
 }
 
+static int fake_sandbox_deny_var_tmp_seed(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (op && strcmp(op, "file-read-data") == 0 &&
+        path && strcmp(path, "/private/var/tmp/garnet-pipecache.bin") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void test_sandboxed_pipecache_seed_skip(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Unsandboxed process retains read-only /private/var/tmp/garnet-pipecache.bin seed path. */
+    gm_vk_device_t dev_open;
+    assert(gm_vk_device_open(&dev_open, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(dev_open.seed_path, "/private/var/tmp/garnet-pipecache.bin") == 0);
+    gm_vk_device_close(&dev_open);
+
+    /* Sandboxed process where Seatbelt denies file-read-data clears seed_path cleanly. */
+    plat.sandbox_check_fn = fake_sandbox_deny_var_tmp_seed;
+    gm_vk_device_t dev_sb;
+    assert(gm_vk_device_open(&dev_sb, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev_sb.seed_path[0] == '\0');
+    gm_vk_device_close(&dev_sb);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static mock_vk_state_t *g_env_obs_mv = NULL;
+static PFN_vkCreateInstance g_env_obs_next_create_instance = NULL;
+static char g_seen_mesa_disable[64];
+static char g_seen_mesa_dir[256];
+static bool g_env_obs_fail_instance = false;
+
+static VKAPI_ATTR VkResult VKAPI_CALL observe_env_create_instance(
+    const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *ac, VkInstance *out) {
+    const char *dis = g_env_obs_mv ? mock_vk_get_env(g_env_obs_mv, "MESA_SHADER_CACHE_DISABLE") : NULL;
+    const char *dir = g_env_obs_mv ? mock_vk_get_env(g_env_obs_mv, "MESA_SHADER_CACHE_DIR") : NULL;
+    snprintf(g_seen_mesa_disable, sizeof(g_seen_mesa_disable), "%s", dis ? dis : "<unset>");
+    snprintf(g_seen_mesa_dir, sizeof(g_seen_mesa_dir), "%s", dir ? dir : "<unset>");
+    if (g_env_obs_fail_instance) return VK_ERROR_INITIALIZATION_FAILED;
+    return g_env_obs_next_create_instance(ci, ac, out);
+}
+
+static int fake_user_cache_dir(void *ctx, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "/tmp/garnet-test-cache");
+    return 0;
+}
+
+static void test_mesa_shader_cache_env_restore(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    plat.user_cache_dir_fn = fake_user_cache_dir;
+
+    g_env_obs_mv = &mv;
+    g_env_obs_next_create_instance = vk.create_instance;
+    vk.create_instance = observe_env_create_instance;
+
+    /* 1. Garnet-set MESA_SHADER_CACHE_DIR is visible during vkCreateInstance and unset after open. */
+    g_env_obs_fail_instance = false;
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_dir, "/tmp/garnet-test-cache/org.garnet.radv-cache") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR") == NULL);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    gm_vk_device_close(&dev);
+
+    /* 2. GARNET_NO_DISK_CACHE sets MESA_SHADER_CACHE_DISABLE=true during open and unsets on exit. */
+    mock_vk_set_env(&mv, "GARNET_NO_DISK_CACHE", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_disable, "true") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    gm_vk_device_close(&dev);
+
+    /* 3. Error path during vkCreateInstance still restores prior user-supplied values. */
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DISABLE", "false");
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DIR", "/user/custom-radv");
+    g_env_obs_fail_instance = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(strcmp(g_seen_mesa_disable, "true") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/custom-radv") == 0);
+
+    /* 4. Pre-existing user MESA_SHADER_CACHE_DIR is never clobbered on disk-cache open. */
+    mock_vk_unset_env(&mv, "GARNET_NO_DISK_CACHE");
+    g_env_obs_fail_instance = false;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_dir, "/user/custom-radv") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/custom-radv") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    gm_vk_device_close(&dev);
+
+    /* 5. Direct guard test covering all 3 vars: overwrite+restore user var, unset Garnet-only vars. */
+    mock_vk_unset_env(&mv, "MESA_SHADER_CACHE_DISABLE");
+    mock_vk_unset_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE");
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DIR", "/user/keep");
+    gm_mesa_cache_env_guard_t guard;
+    gm_mesa_cache_env_init(&guard);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_DISABLE", "false", 0) == 0);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_DIR", "/garnet/tmp", 1) == 0);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_MAX_SIZE", "512M", 0) == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/garnet/tmp") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE"), "512M") == 0);
+    gm_mesa_cache_env_restore(&guard, &plat);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/keep") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE") == NULL);
+
+    g_env_obs_mv = NULL;
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static bool mv_has_enabled_ext(const mock_vk_state_t *mv, const char *name) {
+    for (uint32_t i = 0u; i < mv->last_enabled_ext_count; ++i) {
+        if (strcmp(mv->last_enabled_exts[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void test_video_queue_gating_and_wine_optout(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.expose_video_queues = true;
+    mv.proc_name = "Safari";
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Ordinary non-WS app receives shared VCN decode/encode queues and VK_KHR_video_queue. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] != VK_NULL_HANDLE && dev.video_qfi[0] != UINT32_MAX);
+    assert(dev.video_q[1] != VK_NULL_HANDLE && dev.video_qfi[1] != UINT32_MAX);
+    assert(mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* GARNET_NO_VT=1 disables VK_KHR_video_* extensions and VCN queue creation. */
+    mock_vk_set_env(&mv, "GARNET_NO_VT", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+    assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mock_vk_unset_env(&mv, "GARNET_NO_VT");
+
+    /* GARNET_VT=0 disables VK_KHR_video_* and VCN queues symmetrically with GARNET_NO_VT=1. */
+    mock_vk_set_env(&mv, "GARNET_VT", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+    assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+
+    /* Wine/CrossOver host executables skip VCN queues and video bridge even with GARNET_VT=1. */
+    mock_vk_set_env(&mv, "GARNET_VT", "1");
+    static const char *const k_wine_procs[] = {
+        "wineloader",
+        "wineloader64",
+        "wine64-preloader",
+        "wine-preloader",
+        "wine64",
+        "wine",
+        "wineserver",
+        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineloader",
+    };
+    for (size_t i = 0u; i < sizeof(k_wine_procs) / sizeof(k_wine_procs[0]); ++i) {
+        mv.proc_name = k_wine_procs[i];
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+        assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+        gm_vk_device_close(&dev);
+        assert(!gm_gate_video_bridge_allowed(false, 501u, k_wine_procs[i], "1", NULL));
+    }
+
+    /* Direct video-bridge policy checks for WS, root, GARNET_VT=0, GARNET_NO_VT=1, and normal app. */
+    assert(!gm_gate_video_bridge_allowed(true, 501u, "WindowServer", "1", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 0u, "Safari", "1", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 501u, "Safari", "0", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 501u, "Safari", "1", "1"));
+    assert(gm_gate_video_bridge_allowed(false, 501u, "Safari", NULL, NULL));
+    assert(gm_gate_video_bridge_allowed(false, 501u, "Safari", "1", NULL));
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_host_visible_vram_bytes_helper(void) {
+    gm_vk_device_t d;
+    memset(&d, 0, sizeof(d));
+    assert(gm_vk_host_visible_vram_bytes(NULL) == 0ull);
+
+    /* Falls back to BAR0 bytes when Vulkan reports no DEVICE_LOCAL|HOST_VISIBLE heap. */
+    d.bar.bar0_bytes = 256ull << 20;
+    assert(gm_vk_host_visible_vram_bytes(&d) == (256ull << 20));
+
+    /* Deduplicates multiple memory types referencing the same DEVICE_LOCAL|HOST_VISIBLE heap. */
+    d.mem_props.memoryHeapCount = 3u;
+    d.mem_props.memoryHeaps[0] = (VkMemoryHeap){ .size = 15ull << 30, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    d.mem_props.memoryHeaps[1] = (VkMemoryHeap){ .size = 256ull << 20, .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT };
+    d.mem_props.memoryHeaps[2] = (VkMemoryHeap){ .size = 32ull << 30, .flags = 0u };
+    d.mem_props.memoryTypeCount = 4u;
+    d.mem_props.memoryTypes[0] = (VkMemoryType){ .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, .heapIndex = 0u };
+    d.mem_props.memoryTypes[1] = (VkMemoryType){
+        .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+        .heapIndex = 1u,
+    };
+    d.mem_props.memoryTypes[2] = (VkMemoryType){
+        .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        .heapIndex = 1u,
+    };
+    d.mem_props.memoryTypes[3] = (VkMemoryType){ .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, .heapIndex = 2u };
+    assert(gm_vk_host_visible_vram_bytes(&d) == (256ull << 20));
+
+    /* Full-BAR single unified DEVICE_LOCAL|HOST_VISIBLE heap reports full size. */
+    d.mem_props.memoryHeaps[1].size = 16ull << 30;
+    assert(gm_vk_host_visible_vram_bytes(&d) == (16ull << 30));
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -562,6 +807,10 @@ int main(void) {
     test_restored_extensions_and_spec_dependencies();
     test_bar0_sample_resolution_prefers_rebar_property();
     test_hic_host_write_gl2_sync_tracking();
+    test_sandboxed_pipecache_seed_skip();
+    test_mesa_shader_cache_env_restore();
+    test_video_queue_gating_and_wine_optout();
+    test_host_visible_vram_bytes_helper();
     puts("PASS test-core-vk-device");
     return 0;
 }

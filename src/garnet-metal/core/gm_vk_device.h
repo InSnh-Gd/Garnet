@@ -1,5 +1,5 @@
 /*
- * gm_vk_device.h - Pure C11 Vulkan 1.3/1.4 device lifecycle, FSR 4.1 feature negotiation,
+ * gm_vk_device.h - Vulkan 1.3/1.4 device lifecycle, FSR 4.1 feature negotiation,
  * Dual-BAR VRAM policy, Seatbelt-safe async VkPipelineCache persistence, T1 + feedback
  * telemetry, and device-lost quarantine.
  */
@@ -11,6 +11,201 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+/* Spec-exact Vulkan extension ABI fallbacks for older Vulkan-Headers (e.g. v1.4.328). */
+#ifndef VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME
+#define VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME "VK_KHR_unified_image_layouts"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR ((VkStructureType)1000527000)
+typedef struct VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 unifiedImageLayouts;
+    VkBool32 unifiedImageLayoutsVideo;
+} VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME
+#define VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME "VK_KHR_shader_bfloat16"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR ((VkStructureType)1000141000)
+typedef struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderBFloat16Type;
+    VkBool32 shaderBFloat16DotProduct;
+    VkBool32 shaderBFloat16CooperativeMatrix;
+} VkPhysicalDeviceShaderBfloat16FeaturesKHR;
+#endif
+
+#ifndef VK_EXT_SHADER_FLOAT8_EXTENSION_NAME
+#define VK_EXT_SHADER_FLOAT8_EXTENSION_NAME "VK_EXT_shader_float8"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT ((VkStructureType)1000567000)
+typedef struct VkPhysicalDeviceShaderFloat8FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderFloat8;
+    VkBool32 shaderFloat8CooperativeMatrix;
+} VkPhysicalDeviceShaderFloat8FeaturesEXT;
+#endif
+
+#ifndef VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME
+#define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT ((VkStructureType)1000659000)
+typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 cooperativeMatrixProperties2;
+    VkBool32 cooperativeMatrixReductions;
+    VkBool32 cooperativeMatrixConversions;
+    VkBool32 cooperativeMatrixPerElementOperations;
+    VkBool32 cooperativeMatrixGetCoordinate;
+} VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
+#endif
+
+#ifndef VK_KHR_MAINTENANCE_8_EXTENSION_NAME
+#define VK_KHR_MAINTENANCE_8_EXTENSION_NAME "VK_KHR_maintenance8"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR ((VkStructureType)1000574000)
+typedef struct VkPhysicalDeviceMaintenance8FeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 maintenance8;
+} VkPhysicalDeviceMaintenance8FeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME
+#define VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME "VK_KHR_shader_maximal_reconvergence"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR ((VkStructureType)1000434000)
+typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderMaximalReconvergence;
+} VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
+#endif
+
+#ifndef VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME
+#define VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME "VK_EXT_shader_split_barrier"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT ((VkStructureType)1000305000)
+typedef struct VkPhysicalDeviceShaderSplitBarrierFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSplitBarrier;
+} VkPhysicalDeviceShaderSplitBarrierFeaturesEXT;
+#endif
+
+#ifndef VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME
+#define VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME "VK_KHR_shader_subgroup_uniform_control_flow"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR ((VkStructureType)1000323000)
+typedef struct VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSubgroupUniformControlFlow;
+} VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_FMA_EXTENSION_NAME
+#define VK_KHR_SHADER_FMA_EXTENSION_NAME "VK_KHR_shader_fma"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR ((VkStructureType)1000579000)
+typedef struct VkPhysicalDeviceShaderFmaFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderFmaFloat16;
+    VkBool32 shaderFmaFloat32;
+    VkBool32 shaderFmaFloat64;
+} VkPhysicalDeviceShaderFmaFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME
+#define VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME "VK_KHR_shader_subgroup_rotate"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR ((VkStructureType)1000416000)
+typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSubgroupRotate;
+    VkBool32 shaderSubgroupRotateClustered;
+} VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME
+#define VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME "VK_KHR_workgroup_memory_explicit_layout"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR ((VkStructureType)1000336000)
+typedef struct VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 workgroupMemoryExplicitLayout;
+    VkBool32 workgroupMemoryExplicitLayoutScalarBlockLayout;
+    VkBool32 workgroupMemoryExplicitLayout8BitAccess;
+    VkBool32 workgroupMemoryExplicitLayout16BitAccess;
+} VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME
+#define VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME "VK_KHR_shader_quad_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR ((VkStructureType)1000235000)
+typedef struct VkPhysicalDeviceShaderQuadControlFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderQuadControl;
+} VkPhysicalDeviceShaderQuadControlFeaturesKHR;
+#endif
+
+#ifndef VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME
+#define VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME "VK_EXT_attachment_feedback_loop_layout"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT ((VkStructureType)1000339000)
+#define VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ((VkImageLayout)1000339000)
+#define VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT ((VkImageUsageFlags)0x00080000)
+#define VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT ((VkPipelineCreateFlags)0x02000000)
+#define VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT ((VkDependencyFlags)0x00000008)
+typedef struct VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 attachmentFeedbackLoopLayout;
+} VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
+#define VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME "VK_EXT_shader_stencil_export"
+#endif
+
+#ifndef VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME
+#define VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME "VK_EXT_border_color_swizzle"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT ((VkStructureType)1000411000)
+typedef struct VkPhysicalDeviceBorderColorSwizzleFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 borderColorSwizzle;
+    VkBool32 borderColorSwizzleFromImage;
+} VkPhysicalDeviceBorderColorSwizzleFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME
+#define VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME "VK_EXT_depth_clamp_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT ((VkStructureType)1000582000)
+typedef struct VkPhysicalDeviceDepthClampControlFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 depthClampControl;
+} VkPhysicalDeviceDepthClampControlFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME
+#define VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME "VK_EXT_depth_clip_enable"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT ((VkStructureType)1000102000)
+typedef struct VkPhysicalDeviceDepthClipEnableFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 depthClipEnable;
+} VkPhysicalDeviceDepthClipEnableFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME
+#define VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME "VK_EXT_shader_image_atomic_int64"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT ((VkStructureType)1000234000)
+typedef struct VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderImageInt64Atomics;
+    VkBool32 sparseImageInt64Atomics;
+} VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT;
 #endif
 
 #define GM_PIPECACHE_MAGIC        0x474D5043u /* 'GMPC' */
@@ -107,6 +302,16 @@ typedef struct {
     bool eds3_polygon_mode;
     bool eds3_depth_clamp_enable;
     bool eds3_sample_locations_enable;
+    bool eds3_logic_op_enable;
+    bool eds3_sample_mask;
+    bool eds3_provoking_vertex_mode;
+    bool extended_dynamic_state2;
+    bool eds2_logic_op;
+    bool logic_op;
+    bool provoking_vertex;
+    bool provoking_vertex_last;
+    bool custom_border_colors;
+    bool custom_border_color_without_format;
     bool depth_bounds;
     bool fragment_shader_barycentric;
     bool draw_indirect_count;
@@ -185,6 +390,27 @@ typedef struct {
     bool sampler_anisotropy;
     bool sampler_mirror_clamp;
     bool has_atomic_int64_ext;
+    bool maintenance8;
+    bool shader_maximal_reconvergence;
+    bool shader_subgroup_uniform_control_flow;
+    bool shader_fma_float32;
+    bool shader_fma_float16;
+    bool shader_subgroup_rotate;
+    bool shader_subgroup_rotate_clustered;
+    bool workgroup_memory_explicit_layout;
+    bool shader_quad_control;
+    bool attachment_feedback_loop_layout;
+    bool shader_stencil_export;
+    bool border_color_swizzle;
+    bool border_color_swizzle_from_image;
+    bool depth_clamp_control;
+    bool depth_clip_enable;
+    bool shader_float64;
+    bool storage_io16;
+    bool storage_push_constant16;
+    bool storage_push_constant8;
+    bool atomic_float16;
+    bool image_int64_atomics;
 } gm_vk_features_t;
 
 typedef struct {
@@ -239,10 +465,11 @@ typedef struct {
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
 
-    /* Additional dynamic-state procs required for full VUID-vkCmdDraw-None-086xx coverage. */
+    /* Additional dynamic-state & resolve procs (VUID-vkCmdDraw-None-086xx + late MSAA resolve). */
     PFN_vkCmdSetDepthBoundsTestEnable    cmd_set_depth_bounds_test_enable;
     PFN_vkCmdSetLineWidth                cmd_set_line_width;
     PFN_vkCmdSetSampleLocationsEnableEXT cmd_set_sample_locations_enable;
+    PFN_vkCmdResolveImage                cmd_resolve_image;
 
     /* Device-level BAR0 host-image-copy write generation & per-queue GPU sync completion
      * (index 0 = graphics queue, index 1 = compute queue). */
@@ -280,6 +507,28 @@ bool gm_vk_resolve_bar0_samples(const gm_bar0_probe_sample_t *samples,
 gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
                                         uint64_t vram_bytes,
                                         bool shared_vram_env);
+
+/* Compute CPU-visible device-local VRAM aperture bytes from Vulkan memory properties,
+ * falling back to IORegistry BAR0 discovery when Vulkan exposes no split heap. */
+uint64_t gm_vk_host_visible_vram_bytes(const gm_vk_device_t *d);
+
+/* Scoped save/restore guard for MESA_SHADER_CACHE_* env vars set during VkDevice open
+ * so loginwindow/WindowServer never leak Garnet-injected cache vars into child processes
+ * while preserving any pre-existing user-supplied values. */
+typedef struct {
+    bool  modified[3];
+    bool  had_prior[3];
+    char *prior_val[3];
+} gm_mesa_cache_env_guard_t;
+
+void gm_mesa_cache_env_init(gm_mesa_cache_env_guard_t *g);
+int  gm_mesa_cache_env_set(gm_mesa_cache_env_guard_t *g,
+                           const gm_platform_ops_t *plat,
+                           const char *key,
+                           const char *val,
+                           int overwrite);
+void gm_mesa_cache_env_restore(gm_mesa_cache_env_guard_t *g,
+                               const gm_platform_ops_t *plat);
 
 /* Initialize Vulkan 1.3/1.4 device through injected dispatch table (RADV or Mock VkDevice). */
 VkResult gm_vk_device_open(gm_vk_device_t *d,

@@ -25,10 +25,27 @@ struct DdcBusTarget {
 void ddc_transport_init();
 void ddc_transport_shutdown();
 
-// Modeset and HPD paths bracket AUX traffic with active=true/false so in-flight
-// DP AUX DDC/CI yields immediately without delaying link training or hotplug.
+// Modeset and HPD paths bracket AUX / DC_I2C traffic with active=true/false so in-flight
+// DDC/CI yields immediately without delaying link training, SCDC, or hotplug.
 void ddc_aux_set_modeset_active(uint8_t auxInst, bool active);
 void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked);
+void ddc_i2c_set_modeset_active(uint8_t ddcLine, bool active);
+
+// Lightweight RAII serializer for the shared DC_I2C controller lock (gDcnI2cLock).
+// Callers MUST acquire ScopedI2cBusLock strictly outside any display lease (matching
+// ddc_execute_xfer's gDcnI2cLock -> display-lease lock order).
+class ScopedI2cBusLock {
+public:
+    ScopedI2cBusLock();
+    ~ScopedI2cBusLock();
+    bool held() const { return lock_ != nullptr; }
+
+    ScopedI2cBusLock(const ScopedI2cBusLock &) = delete;
+    ScopedI2cBusLock &operator=(const ScopedI2cBusLock &) = delete;
+
+private:
+    void *lock_ { nullptr };
+};
 
 class ScopedAuxExclusive {
 public:

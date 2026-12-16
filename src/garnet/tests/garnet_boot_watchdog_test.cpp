@@ -114,8 +114,20 @@ int main() {
 	      "phase name stage-psp");
 	check(std::strcmp(garnet_boot_phase_name(kBootPhaseComplete), "complete") == 0,
 	      "phase name complete");
+	check(std::strcmp(garnet_boot_phase_name(kBootPhaseFwMount), "fw-mount") == 0,
+	      "phase name fw-mount");
 	check(std::strcmp(garnet_boot_phase_name(999u), "unknown") == 0,
 	      "phase name out of range");
+
+	// Bounded boot deadline extension during BootKC external firmware mount waits.
+	check(garnet_boot_deadline_with_fw_wait_ms(0u, false, 25000u) == 0u,
+	      "disabled boot deadline stays 0 during fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(30000u, false, 25000u) == 55000u,
+	      "default 30s deadline extends to 55s (< 60s) during 25s fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(15000u, true, 5000u) == 15000u,
+	      "explicit garnet-boot-timeout is never extended during fw mount wait");
+	check(garnet_boot_deadline_with_fw_wait_ms(110000u, false, 25000u) == kBootDeadlineMaxSec * 1000u,
+	      "extended fw mount deadline clamps at kBootDeadlineMaxSec (120s)");
 
 	check(garnet_watchdog_should_write_on_start(0u, false, false) == false,
 	      "zero-wear steady state skips NVRAM write on normal boot");
@@ -214,6 +226,65 @@ int main() {
 	      "watchdog bypass suppresses write even on build change");
 	check(!garnet_watchdog_should_write_on_start(2u, false, false, true),
 	      "parked state never writes even on build change");
+
+	// Emulated-NVRAM disk strike fallback (unproven persistence only).
+	check(std::strcmp(GARNET_WATCHDOG_DISK_STRIKE_PATH,
+	                  "/Library/Application Support/Garnet/.watchdog-unproven-strikes") == 0,
+	      "disk strike fallback path");
+	check(garnet_watchdog_effective_count(0u, false, 0u) == 0u,
+	      "unproven NVRAM with 0 disk strikes stays 0");
+	check(garnet_watchdog_effective_count(0u, false, 1u) == 1u,
+	      "unproven NVRAM with 1 disk strike resolves to 1");
+	check(garnet_watchdog_effective_count(0u, false, 2u) == 2u,
+	      "unproven NVRAM with 2 disk strikes reaches park threshold");
+	check(garnet_watchdog_effective_count(1u, false, 0u) == 1u,
+	      "unproven NVRAM preserves higher NVRAM count");
+	check(garnet_watchdog_effective_count(0u, true, 5u) == 0u,
+	      "proven NVRAM remains authoritative over stale disk strike count");
+	d = garnet_watchdog_decide(true, false, garnet_watchdog_effective_count(0u, false, 2u));
+	check(d.decision == kWatchdogPark,
+	      "2 disk strikes on unproven NVRAM parks cleanly");
+	d = garnet_watchdog_decide(true, true, garnet_watchdog_effective_count(0u, false, 2u));
+	check(d.decision == kWatchdogBypassed,
+	      "garnet-watchdog=0 bypasses disk strike park");
+
+	// Post-mount BootKC disk-strike re-check parks before PSP/GPU bring-up on unproven NVRAM.
+	check(!garnet_watchdog_should_park_after_mount(false, false, 0u),
+	      "post-mount re-check continues with 0 strikes on unproven NVRAM");
+	check(!garnet_watchdog_should_park_after_mount(false, false, 1u),
+	      "post-mount re-check continues with 1 strike on unproven NVRAM");
+	check(garnet_watchdog_should_park_after_mount(false, false, 2u),
+	      "post-mount re-check parks at 2 strikes on unproven NVRAM");
+	check(garnet_watchdog_should_park_after_mount(false, false, 5u),
+	      "post-mount re-check parks above threshold on unproven NVRAM");
+	check(!garnet_watchdog_should_park_after_mount(false, true, 2u),
+	      "post-mount re-check respects garnet-watchdog=0 bypass");
+	check(!garnet_watchdog_should_park_after_mount(true, false, 5u),
+	      "post-mount re-check keeps proven NVRAM authoritative over disk strikes");
+
+	// Disk strike vnode validation rejects symlinks, non-root owners, group/world-writable modes, and oversized files.
+	check(garnet_watchdog_disk_dir_vnode_ok(true, false, 0u, 0755u),
+	      "root 0755 strike dir accepted");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, true, 0u, 0755u),
+	      "symlink strike dir rejected");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, false, 501u, 0755u),
+	      "non-root strike dir rejected");
+	check(!garnet_watchdog_disk_dir_vnode_ok(true, false, 0u, 0775u),
+	      "group-writable strike dir rejected");
+	check(garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 2u),
+	      "root 0644 regular 2-byte strike file accepted");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, true, 0u, 0644u, 2u),
+	      "symlink strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(false, false, 0u, 0644u, 2u),
+	      "non-regular strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 501u, 0644u, 2u),
+	      "non-root strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0664u, 2u),
+	      "group-writable strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 0u),
+	      "empty strike file rejected");
+	check(!garnet_watchdog_disk_strike_vnode_ok(true, false, 0u, 0644u, 65u),
+	      "oversized strike file rejected");
 
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);

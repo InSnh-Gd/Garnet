@@ -9,7 +9,6 @@
 
 #ifdef KERNEL
 #include <IOKit/IOBufferMemoryDescriptor.h>
-#include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
@@ -156,63 +155,20 @@ kern_return_t sysmem_alloc(SysMem &out, uint64_t bytes, uint64_t alignment) {
         return kIOReturnNoMemory;
     }
 
-    IODMACommand *dma = IODMACommand::withSpecification(
-        kIODMACommandOutputHost64,
-        44,
-        0,
-        IODMACommand::kMapped,
-        0,
-        static_cast<UInt32>(alignment));
-    if (!dma) {
-        md->complete(kIODirectionInOut);
-        md->release();
-        return kIOReturnNoMemory;
-    }
-
-    kern_return_t kr = dma->setMemoryDescriptor(md, false);
-    if (kr != kIOReturnSuccess) {
-        dma->release();
-        md->complete(kIODirectionInOut);
-        md->release();
-        return kr;
-    }
-
-    kr = dma->prepare(0, rounded);
-    if (kr != kIOReturnSuccess) {
-        dma->clearMemoryDescriptor(false);
-        dma->release();
-        md->complete(kIODirectionInOut);
-        md->release();
-        return kr;
-    }
-
-    UInt64 offset = 0;
-    IODMACommand::Segment64 seg {};
-    UInt32 numSegs = 1;
-    kr = dma->gen64IOVMSegments(&offset, &seg, &numSegs);
-    dma->complete();
-    dma->clearMemoryDescriptor(false);
-    dma->release();
-
-    if (kr != kIOReturnSuccess || numSegs != 1 || seg.fLength < rounded ||
-        seg.fIOVMAddr == 0ull || (seg.fIOVMAddr & (alignment - 1ull)) != 0ull ||
-        seg.fIOVMAddr >= kGpuDmaCeiling || rounded > (kGpuDmaCeiling - seg.fIOVMAddr)) {
+    GarnetDmaMapping dma {};
+    const kern_return_t kr = dma.mapContiguous(md, rounded, alignment, garnet_dma::kGpuDmaAddressBits);
+    if (kr != kIOReturnSuccess || !dma.valid()) {
+        dma.release();
         md->complete(kIODirectionInOut);
         md->release();
         return (kr != kIOReturnSuccess) ? kr : kIOReturnNotAligned;
     }
 
-    // Clamp against EFI-derived per-descriptor RAM bounds when available to refuse non-DRAM ranges.
-    if (!sysmem_ramtop_range_allowed(seg.fIOVMAddr, rounded)) {
-        md->complete(kIODirectionInOut);
-        md->release();
-        return kIOReturnNotAligned;
-    }
-
     bzero(cpu, static_cast<size_t>(rounded));
-    out.md = md;
-    out.cpu = cpu;
-    out.bus = seg.fIOVMAddr;
+    out.md   = md;
+    out.dma  = dma;
+    out.cpu  = cpu;
+    out.bus  = dma.contiguousIova;
     out.size = rounded;
     return kIOReturnSuccess;
 #else
@@ -223,6 +179,7 @@ kern_return_t sysmem_alloc(SysMem &out, uint64_t bytes, uint64_t alignment) {
 
 void sysmem_free(SysMem &m) {
 #ifdef KERNEL
+    m.dma.release();
     if (m.md) {
         m.md->complete(kIODirectionInOut);
         m.md->release();

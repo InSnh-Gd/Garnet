@@ -711,11 +711,12 @@ static VKAPI_ATTR void VKAPI_CALL mock_reentrant_destroy_buffer(
 }
 
 static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
-    /* 1. Default eager VRAM allocation (>= 64 KiB) with init_bytes queues initial upload,
-     *    and write-then-sync does NOT permanently demote compute buffers to GTT. */
+    /* 1. GARNET_MANAGED_ADAPTIVE=0 eager VRAM allocation (>= 64 KiB) with init_bytes queues
+     *    initial upload, and write-then-sync does NOT permanently demote compute buffers to GTT. */
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
         mock_vk_bind_current(&mv);
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
@@ -800,7 +801,8 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         mock_vk_destroy(&mv);
     }
 
-    /* 2. In opt-in adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
+    /* 2. In opt-in non-WS adaptive mode (GARNET_MANAGED_ADAPTIVE=1), gm_managed_pin_bda promotes
+     *    even init_bytes/host_modified buffers. */
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
@@ -837,6 +839,7 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -848,6 +851,7 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         gm_memory_pool_init(&pool, &dev, 64ull << 20);
         gm_managed_mgr_t mgr;
         gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(!mgr.adaptive_enabled);
 
         gm_managed_buf_t b1, b2;
         assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
@@ -1394,8 +1398,619 @@ static void test_v026_managed_6site_bda_stage_narrowing_and_vram_oom(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_managed_adaptive_defaults_ws_and_killswitch(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Non-WS Full-BAR unset env: eager creation-time promotion is default-ON (!adaptive_enabled). */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+    gm_managed_buf_t b;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Non-WS Full-BAR GARNET_MANAGED_ADAPTIVE=1 opts into lazy adaptive mode. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(!b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Non-WS Full-BAR GARNET_MANAGED_ADAPTIVE=0 explicitly selects eager dual-copy. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Low-headroom Full-BAR (usable VRAM < 64 KiB) defaults safely to lazy adaptive. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 1ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Small-BAR unset env defaults safely to lazy adaptive; =0 overrides to eager. */
+    dev.bar.full_bar = false;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+    dev.bar.full_bar = true;
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+
+    /* WindowServer stays strictly OFF with unset env and even if GARNET_MANAGED_ADAPTIVE=1. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "");
+    gm_vk_device_t wsdev;
+    assert(gm_vk_device_open(&wsdev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t wspool;
+    gm_memory_pool_init(&wspool, &wsdev, 64ull << 20);
+    gm_managed_mgr_t wsmgr;
+    gm_managed_mgr_init(&wsmgr, &wsdev, &wspool, 8ull << 30);
+    assert(!wsmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&wsmgr);
+
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_managed_mgr_init(&wsmgr, &wsdev, &wspool, 8ull << 30);
+    assert(!wsmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&wsmgr);
+
+    /* NULL device fails closed to adaptive_enabled == false. */
+    gm_managed_mgr_t nullmgr;
+    gm_managed_mgr_init(&nullmgr, NULL, NULL, 8ull << 30);
+    assert(!nullmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&nullmgr);
+
+    gm_memory_pool_destroy(&wspool);
+    gm_vk_device_close(&wsdev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_managed_adaptive_readonly_compute_skip(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+
+    uint8_t *init_data = (uint8_t *)malloc(256u << 10);
+    assert(init_data != NULL);
+    memset(init_data, 0x5A, 256u << 10);
+    gm_managed_buf_t ro_buf, rw_buf;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, true, init_data, &ro_buf) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, true, init_data, &rw_buf) == VK_SUCCESS);
+    assert(!ro_buf.managed_dual && !rw_buf.managed_dual);
+
+    /* Opt 1: Read-only >= 64 KiB compute buffer promotes on first compute use under
+     * Full-BAR + healthy VRAM headroom while keeping vram_dirty_for_host=false.
+     * Writable compute buffer evaluated BEFORE encode_refs++ promotes on dispatch #1. */
+    const uint64_t t0 = UINT64_C(1000000000);
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &ro_buf, false, false, true, t0) == GM_PROMOTE_COMPUTE_READ);
+    assert(ro_buf.managed_dual && !ro_buf.vram_dirty_for_host && !ro_buf.shadow_gpu_written);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &rw_buf, true, false, t0) == GM_PROMOTE_MULTI_OR_WRITE);
+    assert(rw_buf.managed_dual && rw_buf.vram_dirty_for_host && !rw_buf.shadow_gpu_written);
+
+    /* Clear initial upload dirty ranges so demotion eligibility can be verified. */
+    garnet_managed_range_t drained[4];
+    (void)gm_managed_drain_buf_dirty(&mgr, &ro_buf, drained, 4u);
+    (void)gm_managed_drain_buf_dirty(&mgr, &rw_buf, drained, 4u);
+
+    /* Clean demotion of ro_buf requires ZERO sync copies; dirty rw_buf requires sync copy. */
+    int before_sync = g_sync_copy_calls;
+    assert(gm_managed_demote_to_gtt(&mgr, &ro_buf, 1ull, t0 + 5000ull, NULL, NULL) == VK_SUCCESS);
+    assert(!ro_buf.managed_dual && g_sync_copy_calls == before_sync);
+    assert(gm_managed_demote_to_gtt(&mgr, &rw_buf, 1ull, t0 + 5000ull, NULL, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+    assert(gm_managed_demote_to_gtt(&mgr, &rw_buf, 1ull, t0 + 5000ull, mock_sync_copy, NULL) == VK_SUCCESS);
+    assert(!rw_buf.managed_dual && g_sync_copy_calls == before_sync + 1);
+
+    /* BDA safety: never promote if already in_encode_segment or encode_refs > 0. */
+    ro_buf.in_encode_segment = true;
+    atomic_fetch_add(&ro_buf.encode_refs, 1u);
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &ro_buf, false, false, true, t0 + 6000ull) == GM_PROMOTE_NONE);
+    assert(!ro_buf.managed_dual);
+    atomic_fetch_sub(&ro_buf.encode_refs, 1u);
+    ro_buf.in_encode_segment = false;
+
+    /* Sub-64KiB read-only compute buffer (< GM_MANAGED_MIN_BYTES) stays in GTT. */
+    gm_managed_buf_t small_ro_buf;
+    assert(gm_managed_buf_create(&mgr, 32768ull, true, init_data, &small_ro_buf) == VK_SUCCESS);
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &small_ro_buf, false, false, true, t0 + 7000ull) == GM_PROMOTE_NONE);
+    assert(!small_ro_buf.managed_dual);
+    gm_managed_buf_destroy(&mgr, &small_ro_buf, 1ull);
+
+    /* Fail-closed checks for first-use read-only compute promotion:
+     * 1) Small-BAR must NOT fast-promote on first touch; 2) VRAM pressure >= low_wm must NOT fast-promote. */
+    gm_managed_buf_t sbar_ro_buf, press_ro_buf;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, true, init_data, &sbar_ro_buf) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, true, init_data, &press_ro_buf) == VK_SUCCESS);
+
+    dev.bar.full_bar = false;
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &sbar_ro_buf, false, false, true, t0 + 8000ull) == GM_PROMOTE_NONE);
+    assert(!sbar_ro_buf.managed_dual);
+    dev.bar.full_bar = true;
+
+    const uint64_t saved_vram = atomic_load(&pool.vram_alloc_total);
+    atomic_store(&pool.vram_alloc_total, gm_managed_low_watermark(mgr.working_set_bytes));
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &press_ro_buf, false, false, true, t0 + 9000ull) == GM_PROMOTE_NONE);
+    assert(!press_ro_buf.managed_dual);
+    atomic_store(&pool.vram_alloc_total, saved_vram);
+
+    gm_managed_buf_destroy(&mgr, &sbar_ro_buf, 1ull);
+    gm_managed_buf_destroy(&mgr, &press_ro_buf, 1ull);
+
+    /* Healthy Full-BAR first-use promotion succeeds on fresh >= 64 KiB read-only buffer. */
+    gm_managed_buf_t ro_buf2;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, true, init_data, &ro_buf2) == VK_SUCCESS);
+    assert(gm_managed_on_pre_encode_touch_ex(&mgr, &ro_buf2, false, false, true, t0 + 10000ull) == GM_PROMOTE_COMPUTE_READ);
+    assert(ro_buf2.managed_dual && !ro_buf2.vram_dirty_for_host);
+    gm_managed_buf_destroy(&mgr, &ro_buf2, 1ull);
+    free(init_data);
+
+    /* Source pin: garnet_compute_blit_encoder.m evaluates pre-encode write/read promotion
+     * BEFORE rdna4TouchManaged: and BEFORE gm_stage_sync_backing_gen, and does NOT call
+     * rdna4TouchManaged: in setBuffer:offset:atIndex:. */
+    FILE *efp = fopen("../garnet_compute_blit_encoder.m", "rb");
+    if (!efp) efp = fopen("src/garnet-metal/garnet_compute_blit_encoder.m", "rb");
+    assert(efp != NULL);
+    assert(fseek(efp, 0, SEEK_END) == 0);
+    long elen = ftell(efp);
+    assert(elen > 0);
+    rewind(efp);
+    char *ebuf = (char *)malloc((size_t)elen + 1u);
+    assert(ebuf != NULL);
+    assert(fread(ebuf, 1u, (size_t)elen, efp) == (size_t)elen);
+    ebuf[elen] = '\0';
+    fclose(efp);
+    assert(strstr(ebuf, "|| RDNA4R.managedMgr.adaptive_enabled") == NULL);
+    assert(strstr(ebuf, "&& !RDNA4R.managedMgr.adaptive_enabled") == NULL);
+    const char *rec = strstr(ebuf, "- (void)rdna4RecordComputeGrid:");
+    assert(rec != NULL);
+    const char *pre_w = strstr(rec, "rdna4NotePreEncodeWrite:YES");
+    const char *pre_ro = strstr(rec, "rdna4NotePreEncodeComputeRead");
+    const char *touch_m = strstr(rec, "[_cb rdna4TouchManaged:");
+    const char *sync_gen = strstr(rec, "gm_stage_sync_backing_gen(");
+    assert(pre_w != NULL && pre_ro != NULL && touch_m != NULL && sync_gen != NULL);
+    assert(pre_w < touch_m && pre_ro < touch_m && touch_m < sync_gen);
+    const char *set_buf = strstr(ebuf, "- (void)setBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx");
+    const char *set_buf_end = set_buf ? strstr(set_buf, "- (void)setBufferOffset:") : NULL;
+    assert(set_buf != NULL && set_buf_end != NULL && set_buf < set_buf_end);
+    const char *bad_touch = strstr(set_buf, "[_cb rdna4TouchManaged:");
+    assert(bad_touch == NULL || bad_touch > set_buf_end);
+    free(ebuf);
+
+    gm_managed_buf_destroy(&mgr, &ro_buf, 1ull);
+    gm_managed_buf_destroy(&mgr, &rw_buf, 1ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+typedef struct {
+    uint32_t calls;
+    uint32_t vram_calls;
+    uint32_t gtt_calls;
+    bool     free_on_vram;
+    bool     free_on_gtt;
+    uint64_t min_completed_for_free;
+    gm_memory_pool_t *pool;
+} mock_ded_oom_flush_ctx_t;
+
+static bool mock_ded_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)mem_type;
+    mock_ded_oom_flush_ctx_t *c = (mock_ded_oom_flush_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    c->calls++;
+    if (is_device_local) c->vram_calls++;
+    else c->gtt_calls++;
+    uint64_t comp = c->pool ? atomic_load_explicit(&c->pool->completed_serial, memory_order_acquire) : 0ull;
+    if (comp < c->min_completed_for_free) return false;
+    return is_device_local ? c->free_on_vram : c->free_on_gtt;
+}
+
+typedef struct {
+    gm_memory_pool_t *pool;
+    uint64_t          pending_serial;
+    bool              gpu_done;
+    uint32_t          poll_calls;
+} mock_free_poll_ctx_t;
+
+static void mock_free_poll_cb(void *ctx) {
+    mock_free_poll_ctx_t *c = (mock_free_poll_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    c->poll_calls++;
+    if (c->gpu_done && c->pending_serial != 0ull) {
+        uint64_t ser = c->pending_serial;
+        c->pending_serial = 0ull;
+        gm_memory_pool_complete_serial(c->pool, ser);
+    }
+}
+
+static void test_oom_reclaim_helpers_and_free_poll_extra(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    mock_ded_oom_flush_ctx_t fctx = {
+        .pool = &pool,
+        .free_on_vram = true,
+        .free_on_gtt = false,
+        .min_completed_for_free = 0ull,
+    };
+    gm_memory_pool_set_oom_flush(&pool, mock_ded_oom_flush_cb, &fctx);
+
+    /* 1. Dedicated-path ready reclaim flushes ready recycled blocks + invokes VRAM oom_flush_fn
+     *    without calling vkDeviceWaitIdle. */
+    gm_mem_alloc_t r1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 2ull << 20, 4096ull, false, false, false, &r1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &r1, 0ull);
+    assert(pool.nrecycled == 1u);
+    assert(gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(pool.nrecycled == 0u && fctx.vram_calls == 1u && g_oom_wait_idle_calls == 0);
+
+    /* 2. Pending retired dedicated block (retire_serial > completed_serial): ready reclaim
+     *    cannot free it when oom_flush_fn returns false; wait_idle runs vkDeviceWaitIdle,
+     *    advances completed_serial, flushes retired[], and re-invokes oom_flush_fn. */
+    fctx.free_on_vram = false;
+    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big1, ser1);
+    assert(pool.nretired == 1u);
+
+    assert(!gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(pool.nretired == 1u && g_oom_wait_idle_calls == 0);
+
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 1 && pool.nretired == 0u);
+    assert(atomic_load(&pool.completed_serial) >= ser1);
+    assert(fctx.vram_calls == 3u);
+
+    /* 3. In-flight serial with empty retired[] still runs wait_idle when oom_flush_fn is set
+     *    (allowing previously-in-flight Managed / IOAccel VRAM entries to be evicted). */
+    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
+    fctx.free_on_vram = true;
+    fctx.min_completed_for_free = ser2;
+    assert(!gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 2 && atomic_load(&pool.completed_serial) >= ser2);
+
+    /* 4. Ranked lock held suppresses wait_idle cleanly (no lock-order inversion). */
+    uint64_t ser3 = gm_memory_pool_next_serial(&pool);
+    gm_mutex_lock(&dev.queue_mu);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    gm_mutex_unlock(&dev.queue_mu);
+    assert(g_oom_wait_idle_calls == 2);
+    gm_memory_pool_complete_serial(&pool, ser3);
+
+    /* 5. gm_memory_pool_free() polls poll_extra_fn at entry so direct callers (e.g. Managed/ring)
+     *    unstick completed async-zero serials and free immediately without growing retired[]. */
+    gm_memory_pool_set_oom_flush(&pool, NULL, NULL);
+    mock_free_poll_ctx_t pctx = { .pool = &pool };
+    gm_memory_pool_set_poll_extra(&pool, mock_free_poll_cb, &pctx);
+    pctx.pending_serial = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    pctx.gpu_done = true;
+    uint32_t polls_before = pctx.poll_calls;
+    gm_memory_pool_free(&pool, &big2, pctx.pending_serial);
+    assert(pctx.poll_calls > polls_before);
+    assert(pctx.pending_serial == 0ull);
+    assert(pool.nretired == 0u);
+
+    /* 6. Quarantined device suppresses wait_idle fail-closed (zero vkDeviceWaitIdle calls). */
+    uint64_t ser4 = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_set_oom_flush(&pool, mock_ded_oom_flush_cb, &fctx);
+    gm_vk_quarantine(&dev, VK_ERROR_DEVICE_LOST);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 2);
+    gm_memory_pool_complete_serial(&pool, ser4);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_azero_drain_deadline_helpers(void) {
+    assert(gm_azero_drain_budget_ns(true) == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(gm_azero_drain_budget_ns(false) == GM_AZERO_DRAIN_BUDGET_APP_NS);
+    assert(gm_azero_drain_budget_ns(true) < gm_azero_drain_budget_ns(false));
+
+    const uint64_t t0 = UINT64_C(100000000000);
+    const uint64_t dl = t0 + gm_azero_drain_budget_ns(true);
+    assert(gm_deadline_remaining_ns(t0, dl) == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(gm_deadline_remaining_ns(t0 + UINT64_C(1500000000), dl) == UINT64_C(3500000000));
+    assert(gm_deadline_remaining_ns(dl, dl) == 0ull);
+    assert(gm_deadline_remaining_ns(dl + 1ull, dl) == 0ull);
+}
+
+typedef struct {
+    gm_vk_device_t *dev;
+    uint32_t        created;
+    uint32_t        destroyed;
+    uint32_t        submits;
+    uint32_t        waits;
+    uint32_t        last_wait_count;
+    uint64_t        last_wait_timeout;
+    bool            queue_mu_unlocked_during_wait;
+    VkResult        wait_result;
+    uint32_t        fail_submit_at;
+    VkResult        fail_submit_result;
+} mock_bounded_drain_t;
+
+static mock_bounded_drain_t *g_bd = NULL;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_create_fence(
+    VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
+    (void)d; (void)ci; (void)a;
+    g_bd->created++;
+    *out = (VkFence)(uintptr_t)(0x5000u + g_bd->created);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_bd_destroy_fence(
+    VkDevice d, VkFence f, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (f != VK_NULL_HANDLE) g_bd->destroyed++;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_queue_submit(
+    VkQueue q, uint32_t cnt, const VkSubmitInfo *sis, VkFence f) {
+    (void)q; (void)cnt; (void)sis; (void)f;
+    g_bd->submits++;
+    if (g_bd->fail_submit_at != 0u && g_bd->submits == g_bd->fail_submit_at)
+        return g_bd->fail_submit_result;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_wait_for_fences(
+    VkDevice d, uint32_t cnt, const VkFence *fences, VkBool32 wait_all, uint64_t timeout) {
+    (void)d; (void)fences; (void)wait_all;
+    g_bd->waits++;
+    g_bd->last_wait_count = cnt;
+    g_bd->last_wait_timeout = timeout;
+    if (g_bd->dev) {
+        /* Proves queue locks were released prior to waiting on the GPU. */
+        gm_mutex_lock(&g_bd->dev->queue_mu);
+        g_bd->queue_mu_unlocked_during_wait = true;
+        gm_mutex_unlock(&g_bd->dev->queue_mu);
+    }
+    return g_bd->wait_result;
+}
+
+static void test_oom_wait_idle_bounded_fence_drain(void) {
+    /* 1. Multi-queue WS bounded fence drain: unlocks queue_mu before waiting, uses WS 5s budget,
+     *    destroys all fences on success, advances completed_serial, never calls vkDeviceWaitIdle. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    vk.create_fence    = mock_bd_create_fence;
+    vk.destroy_fence   = mock_bd_destroy_fence;
+    vk.queue_submit    = mock_bd_queue_submit;
+    vk.wait_for_fences = mock_bd_wait_for_fences;
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    dev.async_compute_on = true;
+    dev.compute_q = (VkQueue)(uintptr_t)0x9001u;
+    dev.async_transfer_on = true;
+    dev.transfer_q = (VkQueue)(uintptr_t)0x9002u;
+
+    mock_bounded_drain_t bd = { .dev = &dev, .wait_result = VK_SUCCESS };
+    g_bd = &bd;
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big1, ser1);
+    assert(pool.nretired == 1u);
+
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0);
+    assert(bd.created == 3u && bd.destroyed == 3u && bd.submits == 3u && bd.waits == 1u);
+    assert(bd.last_wait_count == 3u && bd.last_wait_timeout == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(bd.queue_mu_unlocked_during_wait);
+    assert(pool.nretired == 0u && atomic_load(&pool.completed_serial) >= ser1);
+
+    /* 2. Timeout fails closed: retired BO stays alive, completed_serial does NOT advance,
+     *    and unresolved submitted fences are NOT destroyed. */
+    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big2, ser2);
+    assert(pool.nretired == 1u);
+
+    bd.wait_result = VK_TIMEOUT;
+    uint32_t destroyed_before = bd.destroyed;
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0);
+    assert(bd.destroyed == destroyed_before);
+    assert(pool.nretired == 1u && atomic_load(&pool.completed_serial) < ser2);
+
+    /* 3. Device lost quarantines device and fails closed without freeing retired BO. */
+    bd.wait_result = VK_ERROR_DEVICE_LOST;
+    destroyed_before = bd.destroyed;
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(gm_vk_is_quarantined(&dev));
+    assert(bd.destroyed == destroyed_before);
+    assert(pool.nretired == 1u && atomic_load(&pool.completed_serial) < ser2);
+
+    gm_memory_pool_complete_serial(&pool, ser2);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    /* 4. WindowServer without fence procs refuses unbounded vkDeviceWaitIdle fail-closed. */
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    uint64_t ser3 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big3) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big3, ser3);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0 && pool.nretired == 1u);
+
+    gm_memory_pool_complete_serial(&pool, ser3);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+    g_bd = NULL;
+}
+
+static void test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    gm_memory_pool_t pool;
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* Advance to steady-state idle: submitted_serial == completed_serial == 1. */
+    uint64_t s1 = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_complete_serial(&pool, s1);
+    assert(atomic_load(&pool.submitted_serial) == 1ull);
+    assert(atomic_load(&pool.completed_serial) == 1ull);
+    assert(gm_memory_pool_retire_serial(&pool) == 1ull);
+
+    /* 1. Active uncommitted CB prevents premature slab-span & image retirement when sub == comp. */
+    gm_memory_pool_encode_cb_begin(&pool);
+    assert(gm_memory_pool_retire_serial(&pool) == 2ull);
+
+    gm_mem_alloc_t a1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a1) == VK_SUCCESS);
+    assert(a1.pooled);
+    const uint64_t a1_off = a1.offset;
+    const uint64_t rser1 = gm_memory_pool_retire_serial(&pool);
+    assert(rser1 == 2ull);
+    gm_memory_pool_free(&pool, &a1, rser1);
+    assert(pool.nslab_deferred == 1u);
+
+    /* Allocating while uncommitted CB is still encoding MUST NOT reuse a1's offset. */
+    gm_mem_alloc_t a2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a2) == VK_SUCCESS);
+    assert(a2.pooled && a2.offset != a1_off);
+
+    /* Deferring an image at rser1 MUST NOT destroy it immediately while CB is encoding. */
+    VkImage dummy_img = (VkImage)(uintptr_t)0xA100u;
+    gm_memory_pool_defer_image(&pool, dummy_img, VK_NULL_HANDLE, VK_NULL_HANDLE, 0ull, 0u, false, rser1);
+    assert(pool.nretired == 1u);
+    gm_memory_pool_reap(&pool, 1ull, 1000ull);
+    assert(pool.nretired == 1u && pool.nslab_deferred == 1u);
+
+    /* Commit CB (next_serial -> 2, then encode_cb_end(false)): stays protected until GPU completes 2. */
+    uint64_t s2 = gm_memory_pool_next_serial(&pool);
+    assert(s2 == 2ull);
+    gm_memory_pool_encode_cb_end(&pool, false);
+    gm_memory_pool_reap(&pool, 1ull, 2000ull);
+    assert(pool.nretired == 1u && pool.nslab_deferred == 1u);
+
+    /* Once GPU completes serial 2, both image and slab span reap promptly and a1_off is reusable. */
+    gm_memory_pool_reap(&pool, s2, 3000ull);
+    assert(pool.nretired == 0u && pool.nslab_deferred == 0u);
+    gm_mem_alloc_t a3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 4096ull, false, false, true, &a3) == VK_SUCCESS);
+    assert(a3.offset == a1_off);
+    gm_memory_pool_free(&pool, &a2, s2);
+    gm_memory_pool_free(&pool, &a3, s2);
+
+    /* 2. Abandoned uncommitted CB: retirement is held while encoding, then reaps cleanly
+     * with zero leak once the abandoned CB ends and GPU is idle (sub == comp == 2). */
+    gm_memory_pool_encode_cb_begin(&pool);
+    const uint64_t rser_ab = gm_memory_pool_retire_serial(&pool);
+    assert(rser_ab == 3ull);
+    VkImage ab_img = (VkImage)(uintptr_t)0xA200u;
+    gm_memory_pool_defer_image(&pool, ab_img, VK_NULL_HANDLE, VK_NULL_HANDLE, 0ull, 0u, false, rser_ab);
+    assert(pool.nretired == 1u);
+    gm_memory_pool_reap(&pool, 2ull, 4000ull);
+    assert(pool.nretired == 1u);
+
+    gm_memory_pool_encode_cb_end(&pool, true);
+    assert(atomic_load(&pool.active_encode_cbs) == 0u);
+    assert(gm_memory_pool_idle_reap_limit(&pool, 2ull) == 3ull);
+    gm_memory_pool_reap(&pool, 2ull, 5000ull);
+    assert(pool.nretired == 0u);
+
+    /* 3. BAR0 WC flush helper drains via readback and bumps hic_host_write_gen for GL2 invalidation. */
+    uint32_t bar0_buf[4] = { 0x11223344u, 0u, 0u, 0u };
+    const uint64_t gen_before = atomic_load(&dev.hic_host_write_gen);
+    gm_bar0_wc_flush_after_memset(&dev, bar0_buf, sizeof(bar0_buf));
+    assert(atomic_load(&dev.hic_host_write_gen) == gen_before + 1ull);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
+    test_managed_adaptive_defaults_ws_and_killswitch();
     test_managed_adaptive_promotion_bda_and_hysteresis();
     test_managed_background_clean_only_sweep();
     test_managed_killswitches();
@@ -1403,11 +2018,16 @@ int main(void) {
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
     test_v021_oom_flush_and_wait_idle_retry();
+    test_oom_reclaim_helpers_and_free_poll_extra();
     test_eager_managed_vram_bda_init_sync_and_pool_improvements();
     test_heap_reuse_highwater_and_alias_gate();
     test_heap_subresource_and_placement_validation();
     test_managed_and_host_cached_fullbar_oom_fallback();
     test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
+    test_managed_adaptive_readonly_compute_skip();
+    test_azero_drain_deadline_helpers();
+    test_oom_wait_idle_bounded_fence_drain();
+    test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush();
     puts("PASS test-core-memory-managed");
     return 0;
 }

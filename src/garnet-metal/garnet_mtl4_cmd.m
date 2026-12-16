@@ -265,6 +265,8 @@ API_AVAILABLE(macos(26.0))
 - (void)rdna4Unsubmit;
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits;
+- (void)rdna4BeginAsyncResSyncCommit;
+- (void)rdna4AbortAsyncResSyncCommit;
 - (void)rdna4PublishSubmission:(uint64_t)epoch
                  syncobjHandle:(uint32_t)syncobjHandle
                     fenceValue:(uint64_t)fenceValue;
@@ -512,6 +514,22 @@ API_AVAILABLE(macos(26.0))
         }
     }
     return VK_SUCCESS;
+}
+
+- (void)rdna4BeginAsyncResSyncCommit {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            [rec rdna4BeginAsyncResSyncCommit];
+        }
+    }
+}
+
+- (void)rdna4AbortAsyncResSyncCommit {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            [rec rdna4AbortAsyncResSyncCommit];
+        }
+    }
 }
 
 - (void)rdna4PublishSubmission:(uint64_t)epoch
@@ -1143,6 +1161,7 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
             pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
         }
         if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
+        for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4BeginAsyncResSyncCommit];
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
@@ -1311,13 +1330,19 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     [buffer rdna4PublishSubmission:submissionEpoch
                                      syncobjHandle:self->_orderTlKhandle
                                         fenceValue:lastSignalVal];
-            if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
+            if (result != VK_SUCCESS) {
+                for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4AbortAsyncResSyncCommit];
+                atomic_store(&self->_fault, result);
+            }
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
                 double times[2] = {0};
                 uint64_t retiredHost = 0;
                 if (retired == VK_SUCCESS) {
-                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, UINT64_C(60000000000));
+                    const uint64_t retireWaitNs = rdna4_is_ws()
+                        ? GM_AZERO_DRAIN_BUDGET_WS_NS
+                        : UINT64_C(30000000000);
+                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, retireWaitNs);
                     if (retired == VK_SUCCESS) retiredHost = rdna4_now();
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);
@@ -1695,6 +1720,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
     error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     const NSUInteger count = descriptor.count;
     if (descriptor.type != MTL4CounterHeapTypeTimestamp || !count || count > UINT32_MAX) {
@@ -1713,6 +1739,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(nonnull MTL4CommandAllocatorDescriptor *)descriptor
                                                                  error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     id<MTL4CommandAllocator> allocator = [[RDNA4MTL4CommandAllocator alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
     if (!allocator && error) *error = rdna4_err(1, @"Cannot create Metal 4 Vulkan command pool");
@@ -1731,6 +1758,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
     error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     id<MTL4CommandQueue> queue = [[RDNA4MTL4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
     if (!queue && error) *error = rdna4_err(1, @"Cannot create Metal 4 command queue");
@@ -1739,6 +1767,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(nonnull MTL4ArgumentTableDescriptor *)descriptor
                                                          error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     return [[RDNA4MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor error:error];
 }

@@ -13,6 +13,7 @@
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
 #include "amdgpu_ucode_psp.h"
+#include "garnet_power_policy_pure.h"
 #include "mes_umq_pure.h"
 #include "../fw/fw_table.h"
 
@@ -511,7 +512,7 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
     return kIOReturnTimeout;
 }
 
-kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
+kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
     if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_ME_CNTL);
@@ -524,8 +525,8 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
     const uint32_t statReg = cp_reg(dev, CPRegs::CP_STAT);
     for (uint32_t elapsed = 0; elapsed < 1000000u; ) {
         const uint32_t st = RREG32(dev, statReg);
-        if (st == 0u) return kIOReturnSuccess;
         if (st == UINT32_MAX) return kIOReturnNotAttached;
+        if (rdna4pwr::cp_stat_is_idle(st, mesActive)) return kIOReturnSuccess;
         if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
         else                 { IOSleep(1);  elapsed += 1000u; }
     }

@@ -13,20 +13,19 @@
 #define RDNA4_SDMA_LINEAR_COPY_DWORDS       8u
 #define RDNA4_SDMA_FENCE_DWORDS             4u
 
-/* GCR control flags (amdgpu_sdma.h / gc_12_0_0_sh_mask.h):
- * GL2_WB | GL2_INV | GL2_US | GL1_INV | GLV_INV | GLK_INV | GLI_INV = 0xC3A1.
+/* GFX12 GCR control flags (0x0001C181u):
+ * SEQ_FORWARD | GL2_WB | GL2_INV | GLV_INV | GLK_INV | GLI_INV.
  */
-#define SDMA_GCR_GLI_INV    (1u << 0)
-#define SDMA_GCR_GLK_INV    (1u << 5)
-#define SDMA_GCR_GLV_INV    (1u << 7)
-#define SDMA_GCR_GL1_INV    (1u << 8)
-#define SDMA_GCR_GL2_US     (1u << 9)
-#define SDMA_GCR_GL2_INV    (1u << 14)
-#define SDMA_GCR_GL2_WB     (1u << 15)
+#define SDMA_GCR_GLI_INV      (1u << 0)
+#define SDMA_GCR_GLK_INV      (1u << 7)
+#define SDMA_GCR_GLV_INV      (1u << 8)
+#define SDMA_GCR_GL2_INV      (1u << 14)
+#define SDMA_GCR_GL2_WB       (1u << 15)
+#define SDMA_GCR_SEQ_FORWARD  (1u << 16)
 
 #define RDNA4_SDMA_GCR_CNTL \
-    (SDMA_GCR_GL2_WB | SDMA_GCR_GL2_INV | SDMA_GCR_GL2_US | \
-     SDMA_GCR_GL1_INV | SDMA_GCR_GLV_INV | SDMA_GCR_GLK_INV | SDMA_GCR_GLI_INV)
+    (SDMA_GCR_SEQ_FORWARD | SDMA_GCR_GL2_WB | SDMA_GCR_GL2_INV | \
+     SDMA_GCR_GLV_INV | SDMA_GCR_GLK_INV | SDMA_GCR_GLI_INV)
 
 #define RDNA4_SCANOUT_MODE_MASK  0x7Fu
 #define RDNA4_SCANOUT_GCR_FLAG   0x80u
@@ -78,12 +77,20 @@ static inline uint32_t rdna4_gcr_src_reason(uint64_t off, uint64_t bytes, uint64
 
 static inline uint32_t rdna4_sdma_tiled_copy_dwords(int withGcr) {
     return RDNA4_SDMA_TILED_SUB_WINDOW_DWORDS + RDNA4_SDMA_FENCE_DWORDS +
-           (withGcr ? RDNA4_SDMA_GCR_REQ_DWORDS : 0u);
+           (withGcr ? (2u * RDNA4_SDMA_GCR_REQ_DWORDS) : 0u);
 }
 
 static inline uint32_t rdna4_sdma_linear_copy_dwords(int withGcr) {
     return RDNA4_SDMA_LINEAR_COPY_DWORDS + RDNA4_SDMA_FENCE_DWORDS +
-           (withGcr ? RDNA4_SDMA_GCR_REQ_DWORDS : 0u);
+           (withGcr ? (2u * RDNA4_SDMA_GCR_REQ_DWORDS) : 0u);
+}
+
+static inline uint32_t rdna4_sdma_linear_batch_max_ops(uint32_t ringSizeDwords) {
+    return (ringSizeDwords >= 128u)
+               ? ((ringSizeDwords / 2u -
+                   (2u * RDNA4_SDMA_GCR_REQ_DWORDS + RDNA4_SDMA_FENCE_DWORDS)) /
+                  RDNA4_SDMA_LINEAR_COPY_DWORDS)
+               : 1u;
 }
 
 #endif /* RDNA4_SDMA_GCR_H */

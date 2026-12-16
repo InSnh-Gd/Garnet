@@ -502,9 +502,10 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
           rig.ringDword(rt, 9) == 18u,
           "Compute->SDMA SDMA_OP_POLL_REGMEM packet matches Compute fence address and ref=18");
     check(rig.ringDword(rt, 12) == GARNET_SDMA_OP_GCR_REQ &&
-          rig.ringDword(rt, 14) == 0xC3A10000u &&
+          rig.ringDword(rt, 14) == 0xC1810000u &&
+          rig.ringDword(rt, 15) == 0x00000001u &&
           rig.ringDword(rt, 16) == (4u << 24),
-          "SDMA_OP_GCR_REQ emitted with user VMID=4");
+          "SDMA_OP_GCR_REQ emitted with GFX12 0x0001C181 and user VMID=4");
     check(rig.ringDword(rt, 17) == GARNET_SDMA_OP_NOP,
           "1 alignment NOP emitted before SDMA_OP_INDIRECT to align tail to 8-DW boundary (dw 24)");
     check(rig.ringDword(rt, 18) == (GARNET_SDMA_OP_INDIRECT | (4u << 16)) &&

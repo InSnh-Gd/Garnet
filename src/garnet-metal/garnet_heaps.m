@@ -49,7 +49,7 @@
 
 - (void)destroyHandles {
     if (!RDNA4R.ok) return;
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (_img != VK_NULL_HANDLE || _view != VK_NULL_HANDLE) {
         gm_memory_pool_defer_image(&RDNA4P.core, _img, _view, VK_NULL_HANDLE, 0ull, 0u, false, ser);
         _img = VK_NULL_HANDLE;
@@ -500,7 +500,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     if (immediate) {
         [self rdna4Free:allocId];
     } else {
-        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+        uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
         rdna4_heap_defer_span_free(self, allocId, ser);
     }
 }
@@ -611,7 +611,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
         [backing destroyHandles];
     }
     if (lease) {
-        uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+        uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
         rdna4_heap_defer_span_free(self, lease, ser);
     }
 }

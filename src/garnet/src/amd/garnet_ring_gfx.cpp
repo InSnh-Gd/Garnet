@@ -15,6 +15,28 @@
 
 namespace amdgpu {
 
+namespace {
+
+volatile uint32_t gGfxQosDepthLatch { rdna4native::g2::kGfxQosDepthUnset };
+volatile uint64_t gGfxQosLastWsNs   { 0ull };
+
+uint32_t n1c_gfx_qos_depth() {
+    uint32_t v = __atomic_load_n(&gGfxQosDepthLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4native::g2::kGfxQosDepthUnset) {
+        uint32_t arg = rdna4native::g2::kGfxQosDefaultDepth;
+        const bool present = PE_parse_boot_argn("garnet-gfx-depth", &arg, sizeof(arg));
+        v = rdna4native::g2::gfx_qos_depth_value(present, arg);
+        __atomic_store_n(&gGfxQosDepthLatch, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
+void n1c_gfx_qos_note_ws_submit(uint64_t nowNs) {
+    __atomic_store_n(&gGfxQosLastWsNs, nowNs, __ATOMIC_RELEASE);
+}
+
+} // namespace
+
 volatile uint64_t *gfx_seq_slot() {
     if (!gCtx || !gCtx->cp.wb_cpu) return nullptr;
     return reinterpret_cast<volatile uint64_t *>(
@@ -256,7 +278,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
     constexpr uint32_t kGfxPktCap = 448u;
-    uint32_t pkt[kGfxPktCap];
+    static uint32_t gGfxPktScratch[kGfxPktCap];
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
@@ -266,17 +288,28 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
+        uint32_t *const pkt = gGfxPktScratch;
         if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
             return kIOReturnAborted;
         }
         const uint64_t retired = gfx_seq_read();
-        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED);
+        nextSeq = prevEmitted + 1ull;
 
         uint32_t k = 0u;
         // 1. CONTEXT_CONTROL
         pkt[k++] = cp_p3(kP3_CONTEXT_CONTROL, 1u);
         pkt[k++] = 0x80000000u;
         pkt[k++] = 0u;
+
+        // 1b. Pipeline sync before ACQUIRE_MEM(GL2_INV|GLV_INV|GLK_INV): drain prior
+        // in-flight KGQ EOP RELEASE_MEM64 so cache invalidations never overlap live CB/DB/PS waves.
+        if (prevEmitted > retired) {
+            const uint32_t pn = garnet_kgq_emit_pipeline_sync(
+                pkt + k, kGfxPktCap - k, seqAddr, prevEmitted, retired);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
+        }
 
         // 2. Bounded-DAG GPU WAIT_REG_MEM64 (only for already-submitted in-flight GPU signals!)
         for (uint32_t i = 0u; i < nWaits; ++i) {
@@ -326,7 +359,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
         // Kick gHang and record owner BEFORE publishing gGfxEmitted so a concurrent
         // hang_poll() on cold start or post-idle never sees nextSeq with stale tProgress.
         const uint64_t kickNs = n1c_now_ns();
-        rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint8_t>(s->slot), s->id,
+        rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(nextSeq, s->slot, kickNs);
         {
@@ -350,6 +383,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     clock_get_uptime(&nowAbs);
     n1c_note_session_submit(s->slot, s->id, nowAbs);
     s->lastGfxSeq = nextSeq;
+    rdna4native::g2::gfx_qos_note_submit(s->gfxQos, nextSeq);
     n1c_session_seqno_publish_locked(s);
     trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, s->id,
                     trace_ring::trace_pid_of(s->ownerPid), nextSeq, vmid, nIbs);
@@ -366,8 +400,9 @@ IOReturn ring_submit(Session *s, uint32_t vmid, const uint64_t *ibVa, const uint
 IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint64_t *outSeq) {
     if (!outSeq || !gCtx || !gCtx->dev || !gCtx->cp.inited) return kIOReturnNotReady;
     if (!vmid_ok(vmid)) return kIOReturnBadArgument;
-    uint32_t pkt[32];
+    uint32_t pkt[64] {};
     const uint64_t seqAddr = gCtx->cp.wb_bus + kWbOffsetNativeSeq;
+    if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
     uint64_t nextSeq = 0ull;
     {
@@ -375,10 +410,11 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
-        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        const uint64_t prevEmitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED);
+        nextSeq = prevEmitted + 1ull;
 
-        const uint32_t n = build_submit(pkt, 32u, &ibVa, &ibBytes, 1u, vmid,
-                                        false, 0ull, seqAddr, nextSeq);
+        const uint32_t n = garnet_kgq_build_kernel_submit(
+            pkt, 64u, ibVa, ibBytes, vmid, seqAddr, prevEmitted, retired, nextSeq);
         if (n == 0u) return kIOReturnBadArgument;
 
         const IOReturn prc = ring_put_locked(pkt, n);
@@ -796,14 +832,48 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
         return kIOReturnNotFound;
     }
 
-    // G5 WindowServer-priority credit scheduler for non-WS GFX/compute/SDMA apps.
+    // Per-client GFX ring-depth QoS and G5 credit scheduling.
     // Exempt VCN submits: VCN0 is an independent hardware engine that does not touch the GFX ring.
     const uint64_t nowNs = n1c_now_ns();
     if (s->ws) {
+        if (v.ipType == RDNA4N_HW_IP_GFX) {
+            n1c_gfx_qos_note_ws_submit(nowNs);
+        }
         g5_note_ws_submit(nowNs);
-    } else if (v.ipType != RDNA4N_HW_IP_VCN_UNIFIED && s->isApp && g5_on() && !g5_credit_check(s, nowNs)) {
-        IOLockUnlock(s->lock);
-        return kIOReturnBusy;
+    } else {
+        if (v.ipType == RDNA4N_HW_IP_GFX) {
+            const uint32_t maxDepth = n1c_gfx_qos_depth();
+            const bool wsActive = rdna4native::g2::gfx_qos_ws_active(
+                __atomic_load_n(&gWsSlot, __ATOMIC_ACQUIRE) < kMaxSessions,
+                __atomic_load_n(&gGfxQosLastWsNs, __ATOMIC_ACQUIRE), nowNs);
+            const uint64_t qosTarget = rdna4native::g2::gfx_qos_wait_target(
+                s->gfxQos, gfx_seq_read(), maxDepth, s->ws, true, wsActive);
+            if (qosTarget != 0ull) {
+                const bool *faultFlag = &s->faulted;
+                // Drop Session::lock (Rank 1) before waiting; hold zero locks across EOP wait.
+                IOLockUnlock(s->lock);
+                uint64_t waitedRet = 0ull;
+                const IOReturn qrc = wait_gfx_seq(
+                    qosTarget, rdna4native::g2::kGfxQosMaxWaitNs, &waitedRet, faultFlag);
+                if (qrc == kIOReturnAborted) return kIOReturnAborted;
+                s = session_acquire(ref);
+                if (!s) return kIOReturnNotOpen;
+                const IOReturn reGateRc = gpu_gate(s);
+                if (reGateRc != kIOReturnSuccess || !gCtx || !gCtx->dev) {
+                    IOLockUnlock(s->lock);
+                    return reGateRc != kIOReturnSuccess ? reGateRc : kIOReturnNotReady;
+                }
+                if (!id_live(s->ctxUsed, RDNA4N_MAX_CTX, v.ctx)) {
+                    IOLockUnlock(s->lock);
+                    return kIOReturnNotFound;
+                }
+            }
+        }
+        if (v.ipType != RDNA4N_HW_IP_VCN_UNIFIED && s->isApp && g5_on() &&
+            !g5_credit_check(s, n1c_now_ns())) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBusy;
+        }
     }
 
     // Validate every IB VA against the session's VA table (using 4-entry MRU cache).
@@ -939,6 +1009,10 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
             IOLockUnlock(s->lock);
             return kIOReturnNotPermitted;
         }
+    }
+
+    if (s->ws && batchIp == RDNA4N_HW_IP_GFX) {
+        n1c_gfx_qos_note_ws_submit(n1c_now_ns());
     }
 
     const bool videoSession = (s->emittedVcn != 0ull);

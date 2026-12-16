@@ -33,9 +33,29 @@ struct Suite {
 void test_slot_picker_and_vmids(Suite &s) {
     s.check(latch_value(false, 0u) == kLatchOn && latch_value(true, 0u) == kLatchOff,
             "multi-session latch defaults ON");
-    s.check(slots_in_use(true) == kMaxSessions && slots_in_use(false) == 1u, "slot count");
+    s.check(slots_in_use(true) == kMaxSessions && kMaxSessions == 256u && slots_in_use(false) == 1u,
+            "slot count expanded to 256");
     s.check(vmid_of_slot(0u) == kNativeVmid && vmid_of_slot(7u) == kNativeVmid + 7u &&
-            vmid_of_slot(8u) == kNativeVmid, "64 sessions multiplex onto 8 hardware VMIDs");
+            vmid_of_slot(8u) == kNativeVmid && vmid_of_slot(255u) == kNativeVmid + 7u,
+            "256 sessions multiplex onto 8 hardware VMIDs");
+
+    // statPage range covers 0..8 and 100..355 (100 + kMaxSessions - 1)
+    s.check(args_ok(kActSessStat, 100ull) && args_ok(kActSessStat, 355ull) &&
+            !args_ok(kActSessStat, 356ull) &&
+            stat_slot_of_page(100ull) == 0u && stat_slot_of_page(355ull) == 255u &&
+            stat_slot_of_page(356ull) == kNoSlot,
+            "statPage query range covers slots 0..255 (pages 100..355)");
+
+    // global_out saturates 8-bit open/dead counters at 255 instead of wrapping 256 -> 0
+    {
+        GlobalView gv{};
+        gv.open = kMaxSessions;
+        gv.dead = kMaxSessions;
+        uint64_t out[kOutN]{};
+        global_out(gv, out);
+        s.check((out[2] & 0xFFull) == 255ull && ((out[2] >> 8) & 0xFFull) == 255ull,
+                "global_out saturates 256 open/dead sessions to 255 without wrapping");
+    }
 
     std::array<uint8_t, kMaxSessions> st{};
     st.fill(kSlotFree);
@@ -47,14 +67,14 @@ void test_slot_picker_and_vmids(Suite &s) {
     // G1 active blocks all multi-session opens
     s.check(open_pick(true, st.data(), 0u, false, true).rc == kExclusive, "active hang test blocks open");
 
-    // Apps ON: last free slot is reserved for WindowServer when WS is not open
+    // Apps ON: last free slot (255) is reserved for WindowServer when WS is not open
     st.fill(kSlotOpen);
-    st[63] = kSlotFree;
-    s.check(open_pick(true, st.data(), 63u, false, false, true, false).rc == kExclusive,
+    st[255] = kSlotFree;
+    s.check(open_pick(true, st.data(), 255u, false, false, true, false).rc == kExclusive,
             "non-WS app refuses last slot reserved for WS");
-    s.check(open_pick(true, st.data(), 63u, true, false, true, false).slot == 63u,
-            "WS claims its reserved last slot");
-    s.check(open_pick(true, st.data(), 63u, true, false, true, true).rc == kExclusive,
+    s.check(open_pick(true, st.data(), 255u, true, false, true, false).slot == 255u,
+            "WS claims its reserved last slot 255");
+    s.check(open_pick(true, st.data(), 255u, true, false, true, true).rc == kExclusive,
             "duplicate WS session refused");
 
     s.check(slot_after_close(true, true) == kSlotFree, "idle parked slot returns to Free");
@@ -74,11 +94,15 @@ void test_slot_picker_and_vmids(Suite &s) {
 void test_owner_log_and_recovery(Suite &s) {
     OwnerLog log{};
     owner_note(log, 10u, 3u, 103u, 512u, 11u, 1000ull);
-    owner_note(log, 11u, 4u, 104u, 640u, 12u, 2000ull);
+    owner_note(log, 11u, 255u, 355u, 640u, 15u, 2000ull);
 
     const Guilty g = guilty_of(log, 9u, 11u);
     s.check(g.known && g.seq == 10u && g.slot == 3u && g.sessId == 103u && g.vmid == 11u,
             "guilty_of identifies oldest unretired submission");
+    const Guilty g255 = guilty_of(log, 10u, 11u);
+    s.check(g255.known && g255.seq == 11u && g255.slot == 255u && g255.slot != kOwnerKernel &&
+            g255.sessId == 355u && g255.vmid == 15u,
+            "slot 255 owner attribution does not collide with kOwnerKernel");
     s.check(!guilty_of(log, 11u, 11u).known, "no guilty when retired==emitted");
     s.check(!guilty_of(log, 0u, kOwnerN + 1u).known, "wrapped owner log reports unknown guilty");
     s.check(collateral(10u, 13u) == 3u, "collateral counts submissions queued behind guilty");
@@ -138,6 +162,87 @@ void test_host_memory_budgets(Suite &s) {
             "SEQ_LAST resolves to session's own last seq");
     s.check(ctx_state2(false, true) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY),
             "poisoned session sets RESET|GUILTY flags");
+
+    // n1c_bo_free bounded flush retry and leak-classification policy.
+    s.check(bofree_retry_flush(false, false, 0u), "bofree retries first transient wait/flush failure");
+    s.check(bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 2u), "bofree retries up to max attempts - 1");
+    s.check(!bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 1u), "bofree stops retrying at attempt ceiling");
+    s.check(!bofree_retry_flush(false, true, 0u), "bofree does not retry after success");
+    s.check(!bofree_retry_flush(true, false, 0u), "bofree never retries when GPU is hung");
+    s.check(!bofree_release_leaks(false, true, true), "clean drain+flush reclaims normally");
+    s.check(bofree_release_leaks(false, false, true), "failed drain fails closed to kRelLeak");
+    s.check(bofree_release_leaks(false, true, false), "failed TLB flush fails closed to kRelLeak");
+    s.check(bofree_release_leaks(true, true, true), "hung GPU fails closed to kRelLeak");
+}
+
+void test_gfx_ring_depth_qos(Suite &s) {
+    // Boot-arg parsing: default ON (depth=1), =0 unlimited kill-switch, 1..16 clamped.
+    s.check(gfx_qos_depth_value(false, 0u) == kGfxQosDefaultDepth && kGfxQosDefaultDepth == 1u,
+            "garnet-gfx-depth defaults to 1 when absent");
+    s.check(gfx_qos_depth_value(true, 0u) == 0u,
+            "garnet-gfx-depth=0 disables QoS throttling (unlimited kill-switch)");
+    s.check(gfx_qos_depth_value(true, 3u) == 3u &&
+            gfx_qos_depth_value(true, kGfxQosMaxDepth) == kGfxQosMaxDepth &&
+            gfx_qos_depth_value(true, 99u) == kGfxQosMaxDepth,
+            "garnet-gfx-depth honors 1..kGfxQosMaxDepth and clamps above ceiling");
+
+    // WindowServer activity window boundary checks.
+    s.check(gfx_qos_ws_active(true, 1000ull, 1000ull + kGfxQosWsWindowNs - 1ull),
+            "WS active inside 250ms QoS window");
+    s.check(!gfx_qos_ws_active(true, 1000ull, 1000ull + kGfxQosWsWindowNs),
+            "WS inactive at exact 250ms boundary");
+    s.check(!gfx_qos_ws_active(false, 1000ull, 2000ull) &&
+            !gfx_qos_ws_active(true, 0ull, 2000ull) &&
+            !gfx_qos_ws_active(true, 5000ull, 2000ull),
+            "closed WS, zero timestamp, or backwards clock treated as inactive");
+
+    // Per-client tracker: depth=1 caps client to 1 in-flight GFX submit when WS is active.
+    GfxQosTracker t{};
+    gfx_qos_reset(t);
+    s.check(gfx_qos_in_flight(t, 0ull) == 0u &&
+            gfx_qos_wait_target(t, 0ull, 1u, false, true, true) == 0ull,
+            "idle client submits without waiting");
+
+    gfx_qos_note_submit(t, 10ull);
+    s.check(gfx_qos_in_flight(t, 9ull) == 1u &&
+            gfx_qos_wait_target(t, 9ull, 1u, false, true, true) == 10ull,
+            "depth=1 throttles second GFX submit on oldest in-flight seq 10");
+    s.check(gfx_qos_wait_target(t, 10ull, 1u, false, true, true) == 0ull,
+            "once seq 10 retires, depth=1 admits immediately");
+
+    // Exemptions: WindowServer, non-GFX IP (compute/VCN), inactive WS, and kill-switch (depth=0).
+    s.check(gfx_qos_wait_target(t, 9ull, 1u, true, true, true) == 0ull,
+            "WindowServer is never throttled");
+    s.check(gfx_qos_wait_target(t, 9ull, 1u, false, false, true) == 0ull,
+            "non-GFX engines (KCQ/VCN) are never throttled by GFX QoS");
+    s.check(gfx_qos_wait_target(t, 9ull, 1u, false, true, false) == 0ull,
+            "inactive WindowServer releases client to unlimited throughput");
+    s.check(gfx_qos_wait_target(t, 9ull, 0u, false, true, true) == 0ull,
+            "depth=0 kill-switch disables throttling even while WS is active");
+
+    // Depth=2 allows 2 in-flight submits and waits only for the oldest of the 2.
+    gfx_qos_note_submit(t, 12ull);
+    s.check(gfx_qos_in_flight(t, 9ull) == 2u &&
+            gfx_qos_wait_target(t, 9ull, 2u, false, true, true) == 10ull &&
+            gfx_qos_wait_target(t, 10ull, 2u, false, true, true) == 0ull,
+            "depth=2 waits only for oldest of 2 in-flight seqs and resumes once seq 10 retires");
+
+    // Wraparound beyond kGfxQosMaxDepth (16) and mid-burst WS activation.
+    for (uint64_t seq = 20ull; seq < 45ull; ++seq) {
+        gfx_qos_note_submit(t, seq);
+    }
+    // Latest recorded seqs are 29..44 (16 entries). With retired=40, in-flight={41,42,43,44} (4).
+    s.check(gfx_qos_in_flight(t, 40ull) == 4u &&
+            gfx_qos_wait_target(t, 40ull, 1u, false, true, true) == 44ull &&
+            gfx_qos_wait_target(t, 40ull, 2u, false, true, true) == 43ull &&
+            gfx_qos_wait_target(t, 40ull, 4u, false, true, true) == 41ull &&
+            gfx_qos_wait_target(t, 40ull, 5u, false, true, true) == 0ull,
+            "ring wraparound selects exact target seqno to drain client below maxDepth");
+
+    gfx_qos_reset(t);
+    s.check(gfx_qos_in_flight(t, 0ull) == 0u &&
+            gfx_qos_wait_target(t, 0ull, 1u, false, true, true) == 0ull,
+            "gfx_qos_reset clears stale seqnos (e.g. across S3 resume)");
 }
 
 }  // namespace
@@ -149,6 +254,7 @@ int main(int argc, char **argv) {
     test_slot_picker_and_vmids(s);
     test_owner_log_and_recovery(s);
     test_host_memory_budgets(s);
+    test_gfx_ring_depth_qos(s);
     std::printf("native_g2_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

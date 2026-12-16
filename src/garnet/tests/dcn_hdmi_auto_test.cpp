@@ -2,6 +2,7 @@
 // mode negotiation, dynamic CRB/DET dual-pipe arbitration, parameterized HDMI
 // DPMS/HPD/S3 state machine, and primary-DP isolation on every failure path.
 #include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/dispread_flow.h"
 #include "dcn41_allow_ranges.h"
 
 #include <cstdio>
@@ -178,7 +179,23 @@ struct MockCrbHw {
 void test_unified_policy() {
 	using namespace rdna4hdmiauto;
 
-	// Default ON on absent or nonzero; explicit =0 disables.
+	// Canonical garnet-multi-display + legacy garnet-dual-display alias precedence (default ON; =0 disables).
+	expect(multi_display_boot_enabled(false, 0u, false, 0u), "absent garnet-multi-display and legacy defaults ON");
+	expect(!multi_display_boot_enabled(true, 0u, false, 0u), "garnet-multi-display=0 disables");
+	expect(multi_display_boot_enabled(true, 1u, true, 0u), "garnet-multi-display=1 overrides legacy garnet-dual-display=0");
+	expect(!multi_display_boot_enabled(true, 0u, true, 1u), "garnet-multi-display=0 overrides legacy garnet-dual-display=1");
+	expect(!multi_display_boot_enabled(false, 0u, true, 0u), "legacy garnet-dual-display=0 disables when canonical absent");
+	expect(multi_display_boot_enabled(false, 0u, true, 1u), "legacy garnet-dual-display=1 stays ON");
+	expect(multi_display_latch_value(false, 0u, false, 0u) == kLatchOn &&
+	       multi_display_latch_value(true, 0u, false, 0u) == kLatchOff &&
+	       multi_display_latch_value(true, 1u, true, 0u) == kLatchOn &&
+	       multi_display_latch_value(false, 0u, true, 0u) == kLatchOff &&
+	       multi_display_latch_is_on(kLatchOn) &&
+	       !multi_display_latch_is_on(kLatchOff) &&
+	       !multi_display_latch_is_on(kLatchUnset),
+	       "multi-display latch transitions match canonical-first default-ON / =0 policy");
+
+	// Legacy helper wrapper continues to work identically.
 	expect(dual_display_boot_enabled(false, 0u), "absent garnet-dual-display defaults ON");
 	expect(dual_display_boot_enabled(false, 1u), "absent with stale value 1 defaults ON");
 	expect(!dual_display_boot_enabled(true, 0u), "garnet-dual-display=0 disables");
@@ -476,8 +493,8 @@ void test_route_isolation_and_dmub_builders() {
 	       pclk.dw[2] == 0x00022017u && pclk.dw[3] == 0x00000002u &&
 	       enc.dw[0] == 0x0C000080u && enc.dw[1] == 0x04020F03u && enc.dw[2] == 0x00005E56u &&
 	       xmit.dw[0] == 0x3C000180u && xmit.dw[1] == 0x04020103u &&
-	       xmit.dw[2] == 0x00005E56u && xmit.dw[3] == 0x000C0004u,
-	       "build_hdmi_auto_dmub_bringup generates exact hardware-verified 1440p60 DMUB commands");
+	       xmit.dw[2] == 0x00005E56u && xmit.dw[3] == 0x000C0804u,
+	       "build_hdmi_auto_dmub_bringup generates exact 1440p60 DMUB commands with digFeSel=1<<dig");
 
 	// Refuses >600 MHz FRL pixel clock.
 	mode.pixelClockKhz = 1188000u;
@@ -609,20 +626,17 @@ void test_dpms_hpd_s3_state_machine_and_isolation() {
 		SecondaryRoute sec { 2u, 3u, 3u, 3u, 3u, 3u, 2u };
 		const auto hdmiOut = active_output_for_route(sec, true);
 		const auto pOff = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, false, /*wantOn=*/false, /*currentlyOff=*/false, 0u);
+		                                                 true, true, /*wantOn=*/false, /*currentlyOff=*/false, 0u);
 		expect(pOff.action == rdna4dpms::SecondaryDpmsAction::Off, "HDMI TMDS off admitted on non-primary OTG2");
 		const auto pWake = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                  true, true, false, /*wantOn=*/true, /*currentlyOff=*/true, 0u);
+		                                                  true, true, /*wantOn=*/true, /*currentlyOff=*/true, 0u);
 		expect(pWake.action == rdna4dpms::SecondaryDpmsAction::Wake, "HDMI TMDS wake admitted on non-primary OTG2");
 		const auto pFrl = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 1188000u,
-		                                                 true, true, false, false, false, 0u);
+		                                                 true, true, false, false, 0u);
 		expect(pFrl.action == rdna4dpms::SecondaryDpmsAction::Refuse, "unproven >600 MHz HDMI FRL refused by DPMS planner");
 		const auto pPri = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, false, false, false, /*primaryOtg=*/2u);
+		                                                 true, true, false, false, /*primaryOtg=*/2u);
 		expect(pPri.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses touching active primary OTG");
-		const auto pGpu = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, /*scanXGpuHeld=*/true, false, false, 0u);
-		expect(pGpu.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses blanking while scanX holds GPU flips");
 	}
 
 	// 3. Full lifecycle: boot unplugged -> debounced HPD plug -> Active -> DPMS off/on ->
@@ -805,6 +819,10 @@ struct MockSecDpHw {
 	bool otgMasterReadyBeforeFifoReset = false;
 	bool failRaiseClocks = false;
 	bool failDomainPg = false;
+	uint64_t faultAt = UINT64_MAX;
+	bool faulted = false;
+	bool lateAccess = false;
+	bool missingRoot = false;
 	bool failDmubEnc = false;
 	bool failOptcClkOn = false;
 	bool failOtgClkOn = false;
@@ -812,6 +830,7 @@ struct MockSecDpHw {
 	bool failDigFifoReset = false;
 	bool failUnblank = false;
 	bool failAux = false;
+	uint8_t failRateAbove = 0u;
 
 	static uint64_t key(uint32_t seg, uint32_t off) {
 		return (static_cast<uint64_t>(seg) << 32) | off;
@@ -844,6 +863,7 @@ struct MockSecDpHw {
 		otgMasterReadyBeforeFifoReset = false;
 		failRaiseClocks = failDomainPg = failDmubEnc = false;
 		failOptcClkOn = failOtgClkOn = failOtgMasterEn = failDigFifoReset = failUnblank = failAux = false;
+		failRateAbove = 0u;
 		dpcdMem[0x202] = 0x77u; // lane 0+1 CR+EQ+SYM
 		dpcdMem[0x203] = 0x77u; // lane 2+3 CR+EQ+SYM
 		dpcdMem[0x204] = 0x01u; // INTERLANE_ALIGN_DONE
@@ -854,6 +874,17 @@ struct MockSecDpHw {
 		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwStat))] = 0u;
 	}
 	uint32_t rd(uint32_t seg, uint32_t off) {
+		if (faulted) lateAccess = true;
+		if (key(seg, off) == faultAt) {
+			faulted = true;
+			return UINT32_MAX;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Dig0BeClkCntl + linkInst * rdna4modeset::kSeg2DigStride) {
+			const uint32_t roots = (1u << (18u + linkInst)) | (1u << (24u + digInst));
+			const bool symOnPhyBeforePll = ((regs[key(1u, 0xa0u + linkInst)] & 1u) != 0u) &&
+			                               (phyEnableCalls == 0u);
+			missingRoot |= (regs[key(1u, 0x69u)] & roots) != roots || symOnPhyBeforePll;
+		}
 		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwData)) {
 			const uint8_t b = (replyPos < replyLen) ? replyBuf[replyPos++] : 0u;
 			return static_cast<uint32_t>(b) << 8;
@@ -862,6 +893,9 @@ struct MockSecDpHw {
 		return (it != regs.end()) ? it->second : 0u;
 	}
 	bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+		if (faulted) lateAccess = true;
+		if (seg == 2u && off == rdna4hdmiauto::kSeg2Domain0PgConfig + otgInst * 2u)
+			missingRoot |= !(regs[key(1u, 0xa9u)] & (1u << otgInst));
 		if (!allowed(seg, off)) {
 			++deniedWrites;
 			return false;
@@ -904,8 +938,10 @@ struct MockSecDpHw {
 				replyBuf[0] = 0u; // ACK
 				replyLen = 1u;
 				if ((act & 0x10u) != 0u) { // read (0x90)
+					const bool rateFail = (failRateAbove != 0u && dpcdMem[0x100] > failRateAbove);
 					for (uint32_t i = 0u; i < len && (addr + i) < sizeof(dpcdMem); ++i) {
-						replyBuf[1u + i] = dpcdMem[addr + i];
+						const uint32_t a = addr + i;
+						replyBuf[1u + i] = (rateFail && a >= 0x202u && a <= 0x204u) ? 0u : dpcdMem[a];
 					}
 					replyLen = 1u + len;
 				} else { // write (0x80)
@@ -989,12 +1025,11 @@ struct MockSecDpHw {
 					const uint32_t beEn = m->rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be);
 					const uint32_t beCntl = m->rd(2u, rdna4modeset::kSeg2Dig0BeCntl + be);
 					const uint32_t symLink = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->linkInst);
-					const uint32_t symFe = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->digInst);
 					m->digBeReadyBeforeFirstPhyEnable =
 					    ((beClk & 0x17u) == 0x10u) && ((beEn & 1u) == 1u) &&
 					    ((beCntl & 7u) == 0u) && (((beCntl >> 28) & 7u) == m->hpdInst) &&
 					    ((beCntl & (0x100u << m->digInst)) != 0u) &&
-					    ((symLink & 1u) == 1u) && ((symFe & 0x10u) == 0x10u);
+					    ((symLink & 1u) == 0u);
 					m->dmubEncBeforeFirstPhyEnable = (m->dmubEncCalls >= 1u);
 				}
 				++m->phyEnableCalls;
@@ -1182,6 +1217,32 @@ void test_atombios_routing_dp_and_frl_budget() {
 		expect((mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 0x10001u) == 0x10001u,
 		       "secondary DP starts OTG2 MASTER_EN and verifies CURRENT_MASTER_EN_STATE");
 
+		// 6b. 10-bpc DP secondary mode (2560x1600@60Hz, 293.76 MHz -> 8.81 Gbps) must NOT downgrade to HBR1 (8.64 Gbps).
+		{
+			MockSecDpHw mock10;
+			mock10.init(/*aux=*/2u, /*hpd=*/2u, /*dig=*/2u);
+			mock10.failRateAbove = 0x0au; // force downgrade attempt from HBR2 -> HBR1
+			HdmiNegotiatedMode m10 = m1;
+			m10.timing.width = 2560u;
+			m10.timing.height = 1600u;
+			m10.timing.hBlank = 160u;
+			m10.timing.vBlank = 52u;
+			m10.timing.pixelClockHz = 293760000ULL;
+			m10.pixelClockKhz = 293760u;
+			m10.bpc = 10u;
+			m10.dpLinkRate = 0x14u;
+			m10.dpLanes = 4u;
+			uint8_t rate10 = 0u;
+			SecondaryDpBringupDiag diag10 {};
+			expect(!bringup_secondary_dp_link(mock10.makeHw(), dpSec, dpcd, m10, kDefaultDprefClkHz, &rate10, &diag10) &&
+			       diag10.stage == SecondaryDpFailStage::LinkTrain,
+			       "10-bpc 2560x1600@60Hz refuses HBR1 downgrade that would under-provision link bandwidth");
+			mock10.failRateAbove = 0x14u;
+			expect(bringup_secondary_dp_link(mock10.makeHw(), dpSec, dpcd, m10, kDefaultDprefClkHz, &rate10, &diag10) &&
+			       rate10 == 0x14u,
+			       "10-bpc 2560x1600@60Hz trains cleanly at HBR2");
+		}
+
 		// Failure path: stream unblank timeout reports stage + cleans up PHY and all OTG2/DIG2/DCCG regs.
 		mock.failUnblank = true;
 		const uint32_t disBefore = mock.phyDisableCalls;
@@ -1229,11 +1290,24 @@ void test_dynamic_det_handoff_roundtrip() {
 		       "2:1 ODM DET0=8+DET1=8 + compbuf=4 shrinks symmetrically to 7+7 for secondary=3");
 	}
 
-	// 4. Infeasible CRB budget and COMPBUF CONFIG_ERROR fail closed.
+	// 4. Single-head Inline DCC COMPBUF=17 + DET0=4 shrinks COMPBUF cleanly to host secondary
+	//    (5 or 14 segs) without starving DET0, while impossible CRB budgets & CONFIG_ERROR fail closed.
 	{
+		const auto dcc5 = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(4u), false, 0xFFFFFFFFu, 0u, detReg(17u), 5u, 3u);
+		expect(dcc5.feasible && dcc5.needsShrink && dcc5.targetPrimarySegs == 4u &&
+		       dcc5.compbufSegs == 12u && dcc5.crbPlan.status == rdna4det::kOk &&
+		       dcc5.crbPlan.compbufSegs == 12u && dcc5.crbPlan.detSegs[0] == 4u,
+		       "single-head DCC COMPBUF=17 + DET0=4 shrinks COMPBUF to 12 for secondary=5 keeping DET0=4");
+		const auto dcc14 = plan_primary_det_shrink_for_secondary(
+		    0u, detReg(4u), false, 0xFFFFFFFFu, 0u, detReg(17u), 14u, 3u);
+		expect(dcc14.feasible && dcc14.needsShrink && dcc14.targetPrimarySegs == 4u &&
+		       dcc14.compbufSegs == 3u && dcc14.crbPlan.status == rdna4det::kOk &&
+		       dcc14.crbPlan.compbufSegs == 3u && dcc14.crbPlan.detSegs[0] == 4u,
+		       "single-head DCC COMPBUF=17 + DET0=4 shrinks COMPBUF to 3 for 2:1 ODM secondary=14");
 		const auto noRoom = plan_primary_det_shrink_for_secondary(
-		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(16u), 3u, 3u);
-		expect(!noRoom.feasible, "compbuf=16 + secondary=3 leaves <3 primary segs and fails closed");
+		    0u, detReg(3u), false, 0xFFFFFFFFu, 0u, detReg(17u), 18u, 3u);
+		expect(!noRoom.feasible, "minCompbuf(1) + minPrimary(3) + secondary(18) > 21 fails closed");
 		const auto cfgErr = plan_primary_det_shrink_for_secondary(
 		    0u, detReg(17u), false, 0xFFFFFFFFu, 0u, detReg(4u) | rdna4det::kCompbufCfgErrMask, 3u, 3u);
 		expect(!cfgErr.feasible, "COMPBUF CONFIG_ERROR fails closed");
@@ -1438,8 +1512,14 @@ void test_secondary_dp_cold_start_and_rollback() {
 		    mock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, &trainedRate, &diag);
 		expect(ok && diag.stage == SecondaryDpFailStage::None && mock.deniedWrites == 0u,
 		       "cold-start DP bringup succeeds from power-gated domain with zero denied writes");
-		expect(mock.digBeReadyBeforeFirstPhyEnable && mock.dmubEncBeforeFirstPhyEnable,
+		expect(!mock.missingRoot && mock.digBeReadyBeforeFirstPhyEnable && mock.dmubEncBeforeFirstPhyEnable,
 		       "DIG BE, SYMCLK, DIG_BE_CNTL (HPD/MODE=0), and DMUB encoder setup precede PHY enable");
+		MockSecDpHw lost {};
+		lost.init(tc.aux, sec.hpd, sec.dig, sec.link, sec.otg);
+		lost.faultAt = MockSecDpHw::key(2u, rdna4modeset::kSeg2Dig0BeCntl + sec.link * rdna4modeset::kSeg2DigStride);
+		expect(!bringup_secondary_dp_link(lost.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, nullptr, &diag) &&
+		       lost.faulted && !lost.lateAccess && !lost.dmubEncCalls && !lost.phyDisableCalls && !lost.phyEnableCalls,
+		       "DP does not probe gated blocks or call firmware after a failed BE read");
 		expect(mock.otgMasterReadyBeforeFifoReset,
 		       "OTG_CURRENT_MASTER_EN_STATE == 1 verified before DIG FIFO reset");
 		expect(((mock.rd(2u, kSeg2Domain0PgStatus + tc.otg * 2u) >> 30) & 3u) == 0u,
@@ -1468,6 +1548,30 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 2)) != 0u &&
 		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u,
 		       "primary OTG0 registers and shared clock slices untouched during secondary bringup");
+
+		// Explicit DML 2.1 GlobalSync overrides OTG VSTARTUP/VUPDATE/VREADY/PSTATE on secondary DP bringup.
+		{
+			MockSecDpHw syncMock;
+			syncMock.init(tc.aux, tc.hpd, tc.dig, tc.link, tc.otg);
+			seedLivePrimary(syncMock, /*priOtg=*/0u, /*priDig=*/0u, /*priLink=*/1u);
+			rdna4dml::GlobalSync gs {};
+			gs.vstartupLines = 24u;
+			gs.vupdateOffsetPixels = 440u;
+			gs.vupdateWidthPixels = 160u;
+			gs.vreadyOffsetPixels = 128u;
+			gs.pstateKeepoutStartLines = 9u;
+			uint8_t gsRate = 0u;
+			SecondaryDpBringupDiag gsDiag {};
+			const bool gsOk = bringup_secondary_dp_link(
+			    syncMock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, &gsRate, &gsDiag, &gs);
+			const uint32_t ob = tc.otg * rdna4modeset::kSeg2OtgStride;
+			expect(gsOk && syncMock.deniedWrites == 0u && gsDiag.stage == SecondaryDpFailStage::None &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VStartup + ob) == 24u &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VUpdate + ob) == ((160u << 16) | 440u) &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VReady + ob) == 128u &&
+			       (syncMock.rd(2u, rdna4modeset::kSeg2Otg0PstateReg + ob) & 0x7FFFu) == 9u,
+			       "bringup_secondary_dp_link programs explicit DML 2.1 GlobalSync onto secondary OTG");
+		}
 	}
 
 	// 3. Failure injection across every critical stage verifies exact SecondaryDpFailStage,
@@ -2128,6 +2232,441 @@ void test_primary_cold_routes_pcon_and_dp_plus_fallback() {
 		expect(cap600.ok && cap600.timing.width == 3840u && cap600.timing.height == 2160u,
 		       "600 MHz TMDS PCON admits 533 MHz 4K60 cleanly");
 	}
+	// 4. Tri-state HPD sense classification and persistent secondary slot sizing.
+	{
+		expect(classify_hpd_sense(0xFFFFFFFFu) == HpdSenseSample::Unavailable,
+		       "0xFFFFFFFF unreadable HPD sense classifies as Unavailable (never Disconnected)");
+		expect(classify_hpd_sense(0x00000000u) == HpdSenseSample::Disconnected,
+		       "0x00000000 HPD sense classifies as Disconnected");
+		expect(classify_hpd_sense(rdna4hpd::kHpdConnectedMask) == HpdSenseSample::Connected,
+		       "HPD sense connected bits (0x12) classify as Connected");
+		expect(kUnplugSettleMs >= 1000u && kUnplugSettlePollMs > 0u && kUnplugSettlePollMs <= kUnplugSettleMs,
+		       "unplug confirmation debounce bounds are valid");
+		expect(persistent_secondary_slot_count(0u) == 0u &&
+		       persistent_secondary_slot_count(2u) == 2u &&
+		       persistent_secondary_slot_count(3u) == 3u &&
+		       persistent_secondary_slot_count(6u) == 4u &&
+		       persistent_secondary_slot_count(3u, 2u) == 2u,
+		       "persistent_secondary_slot_count clamps non-primary routes to slot capacity");
+		expect(secondary_det_reserve_segs(0u, false, 1u) == 0u &&
+		       secondary_det_reserve_segs(1u, false, 1u) == 10u &&
+		       secondary_det_reserve_segs(2u, false, 1u) == 12u &&
+		       secondary_det_reserve_segs(3u, false, 1u) == 15u &&
+		       secondary_det_reserve_segs(1u, true, 1u) == 6u &&
+		       secondary_det_reserve_segs(2u, true, 1u) == 10u,
+		       "secondary_det_reserve_segs splits CRB fairly across active pipes");
+	}
+	// 5. PrimaryLiveTiming preserves explicit porch/sync/pitch fields and aligns pitch when omitted.
+	{
+		const auto lt = normalize_primary_live_timing(
+		    false, 3840u, 2160u, 4400u, 2250u, 594000000ULL, 8u, 176u, 88u, 8u, 10u, 0u);
+		expect(lt.fromHardware && !lt.isDp && lt.width == 3840u && lt.height == 2160u &&
+		       lt.hFront == 176u && lt.hSync == 88u && lt.vFront == 8u && lt.vSync == 10u &&
+		       lt.pitchPixels == 3840u && lt.pixelClockKhz == 594000u,
+		       "normalize_primary_live_timing preserves explicit HDMI porch/sync and aligns pitch");
+		const auto ltPitch = normalize_primary_live_timing(
+		    true, 2560u, 1600u, 2720u, 1646u, 268500000ULL, 10u, 48u, 32u, 3u, 6u, 2624u);
+		expect(ltPitch.fromHardware && ltPitch.isDp && ltPitch.pitchPixels == 2624u && ltPitch.bpc == 10u,
+		       "normalize_primary_live_timing preserves live HUBP pitch and bpc");
+
+		// Standard OTG register decode + non-zero sync start offset.
+		const auto decStd = decode_primary_otg_timing(
+		    /*hTotalReg=*/2719u,
+		    /*hBlankSeReg=*/(112u << 16) | 2672u,
+		    /*hSyncAReg=*/(42u << 16) | 10u,
+		    /*vTotalReg=*/1799u,
+		    /*vBlankSeReg=*/(197u << 16) | 1797u,
+		    /*vSyncAReg=*/(8u << 16) | 2u);
+		expect(decStd.hTotal == 2720u && decStd.hActive == 2560u &&
+		       decStd.hFront == 48u && decStd.hSync == 32u &&
+		       decStd.vTotal == 1800u && decStd.vActive == 1600u &&
+		       decStd.vFront == 3u && decStd.vSync == 6u,
+		       "decode_primary_otg_timing decodes standard registers and non-zero sync starts");
+
+		// Wrapped blanking interval (blank_start < blank_end) still yields exact active/front/sync.
+		const auto decWrap = decode_primary_otg_timing(
+		    /*hTotalReg=*/2199u,
+		    /*hBlankSeReg=*/(300u << 16) | 20u,
+		    /*hSyncAReg=*/(152u << 16) | 108u,
+		    /*vTotalReg=*/1124u,
+		    /*vBlankSeReg=*/(55u << 16) | 10u,
+		    /*vSyncAReg=*/(19u << 16) | 14u);
+		expect(decWrap.hTotal == 2200u && decWrap.hActive == 1920u &&
+		       decWrap.hFront == 88u && decWrap.hSync == 44u &&
+		       decWrap.vTotal == 1125u && decWrap.vActive == 1080u &&
+		       decWrap.vFront == 4u && decWrap.vSync == 5u,
+		       "decode_primary_otg_timing handles wrapped blanking intervals cleanly");
+
+		// Implausible DTO clocks (>2.5 GHz, <20 Hz, or >540 Hz) fall back to 60 Hz estimate;
+		// legitimate high-refresh clocks (e.g. 240 Hz) are preserved.
+		expect(!primary_pixel_clock_plausible_hz(3000000000ULL, 2720u, 1800u) &&
+		       !primary_pixel_clock_plausible_hz(50000000ULL, 2720u, 1800u) &&
+		       !primary_pixel_clock_plausible_hz(2400000000ULL, 2200u, 1125u) &&
+		       primary_pixel_clock_plausible_hz(1175050000ULL, 2720u, 1800u),
+		       "primary_pixel_clock_plausible_hz rejects scaled/over-range DTO clocks and admits 240Hz");
+		const auto ltBadClk = normalize_primary_live_timing(
+		    true, 2560u, 1600u, 2720u, 1800u, 3200000000ULL, 10u, 48u, 32u, 3u, 6u, 2560u);
+		expect(ltBadClk.fromHardware && ltBadClk.pixelClockKhz == 293760u,
+		       "normalize_primary_live_timing replaces >2.5 GHz DTO clock with 60 Hz estimate");
+	}
+}
+
+void test_multiblock_hfeeodb_hfscdb_and_eddc_i2c() {
+	using namespace rdna4hdmiauto;
+
+	auto fixCsum = [](uint8_t blk[128]) {
+		uint8_t s = 0u;
+		for (size_t i = 0u; i < 127u; ++i) s = static_cast<uint8_t>(s + blk[i]);
+		blk[127] = static_cast<uint8_t>(0u - s);
+	};
+
+	// 1. 4-block (512 B) HF-EEODB EDID with HF-VSDB (FRL6 + VRR + ALLM/FVA/QMS + DSC 1.2a) in Block 2
+	//    and HDR10 + BT.2020 + >16 VICs spread across Blocks 1 and 3.
+	uint8_t edid4[512] {};
+	edid4[0] = 0x00u; edid4[1] = 0xFFu; edid4[2] = 0xFFu; edid4[3] = 0xFFu;
+	edid4[4] = 0xFFu; edid4[5] = 0xFFu; edid4[6] = 0xFFu; edid4[7] = 0x00u;
+	edid4[18] = 1u; edid4[19] = 4u; edid4[20] = 0xA5u;
+	edid4[126] = 1u; // Overridden by HF-EEODB=3 -> 4 blocks total
+	fixCsum(edid4);
+
+	// Block 1: CTA with HF-EEODB=3 + HDMI 1.4 VSDB (300 MHz) + 18 SVDs (filling >16)
+	uint8_t *b1 = edid4 + 128u;
+	b1[0] = 0x02u; b1[1] = 0x03u;
+	size_t p1 = 4u;
+	b1[p1++] = 0xE2u; b1[p1++] = 0x78u; b1[p1++] = 3u; // HF-EEODB: 3 ext blocks (4 total)
+	b1[p1++] = 0x67u; b1[p1++] = 0x03u; b1[p1++] = 0x0Cu; b1[p1++] = 0x00u;
+	b1[p1++] = 0x10u; b1[p1++] = 0x00u; b1[p1++] = 0x38u; b1[p1++] = 60u; // 300 MHz TMDS
+	b1[p1++] = static_cast<uint8_t>((2u << 5) | 18u);
+	static constexpr uint8_t kVics1[18] = {
+		1u, 2u, 3u, 4u, 16u, 17u, 18u, 19u, 31u, 32u, 33u, 34u, 60u, 61u, 62u, 63u, 64u, 93u
+	};
+	for (uint8_t v : kVics1) b1[p1++] = v;
+	b1[2] = static_cast<uint8_t>(p1);
+	fixCsum(b1);
+
+	// Block 2: CTA with full 13-byte HF-VSDB (0xC45DD8) carrying FRL6, VRR 48..160Hz, ALLM/FVA/QMS, DSC 1.2a (4 slices@400MHz or 8@340MHz, 10/12bpc, FRL6, 8KB chunk)
+	uint8_t *b2 = edid4 + 256u;
+	b2[0] = 0x02u; b2[1] = 0x03u;
+	size_t p2 = 4u;
+	b2[p2++] = static_cast<uint8_t>((3u << 5) | 13u); // VSDB len=13
+	b2[p2++] = 0xD8u; b2[p2++] = 0x5Du; b2[p2++] = 0xC4u; // HDMI Forum OUI
+	b2[p2++] = 0x01u; // Version 1
+	b2[p2++] = 120u;  // Max_TMDS_Character_Rate = 600 MHz
+	b2[p2++] = 0x80u; // SCDC_Present
+	b2[p2++] = 0x60u; // Max_FRL_Rate = 6 (48 Gbps)
+	b2[p2++] = 0x82u; // FVA(bit7) | ALLM(bit1)
+	b2[p2++] = 48u;   // VRRmin = 48 Hz (bits [5:0])
+	b2[p2++] = 160u;  // VRRmax[7:0] = 160 Hz
+	b2[p2++] = 0x83u; // DSC_1p2(bit7) | DSC_10bpc(bit0) | DSC_12bpc(bit1)
+	b2[p2++] = 0x65u; // DSC_Max_FRL_Rate=6 (bits[7:4]) | DSC_Max_Slices=5 (8@400MHz, bits[3:0])
+	b2[p2++] = 0x47u; // QMS(bit6) | DSC_TotalChunkKBytes=7 -> (7+1)*1024 = 8192 B
+	b2[2] = static_cast<uint8_t>(p2);
+	fixCsum(b2);
+
+	// Block 3: CTA with 4K60 VIC 97 (TMDS 594 MHz) & 4K120 VIC 118 (>600 MHz FRL)
+	uint8_t *b3 = edid4 + 384u;
+	b3[0] = 0x02u; b3[1] = 0x03u;
+	b3[4] = static_cast<uint8_t>((2u << 5) | 2u);
+	b3[5] = 97u;  // 3840x2160@60Hz (594 MHz)
+	b3[6] = 118u; // 3840x2160@120Hz (1188 MHz)
+	b3[2] = 7u;
+	fixCsum(b3);
+
+	HdmiSinkCaps caps {};
+	expect(parse_hdmi_cta_caps(edid4, sizeof(edid4), &caps), "4-block HF-EEODB caps parsed");
+	expect(caps.isHdmi && caps.hasHfVsdb && caps.scdcPresent && caps.maxFrlRateCode == 6u,
+	       "Block 2 HF-VSDB FRL6 & SCDC parsed");
+	expect(caps.fvaSupported && caps.allmSupported && caps.qmsSupported &&
+	       caps.vrrMinHz == 48u && caps.vrrMaxHz == 160u,
+	       "Block 2 HF-VSDB VRR/ALLM/FVA/QMS parsed");
+	expect(caps.dsc12Supported && caps.dsc10bpc && caps.dsc12bpc &&
+	       caps.dscMaxFrlRateCode == 6u && caps.dscMaxSlicesCode == 5u &&
+	       caps.dscTotalChunkKBytesValid && caps.dscTotalChunkKBytes == 7u,
+	       "Block 2 HF-VSDB DSC 1.2a capabilities parsed");
+
+	// Streaming >16 VICs across Blocks 1 & 3 selects 4K60 VIC 97 from Block 3!
+	ScdcProbe scdcOk {};
+	scdcOk.attempted = true; scdcOk.readable = true; scdcOk.sinkVersion = 1u;
+	const HdmiNegotiatedMode neg = probe_and_select_hdmi_mode(edid4, sizeof(edid4), scdcOk);
+	expect(neg.ok && neg.timing.width == 3840u && neg.timing.height == 2160u &&
+	       ((neg.timing.refreshMilliHz() + 500u) / 1000u) == 60u,
+	       "probe_and_select_hdmi_mode discovers Block 3 VIC 97 (>16 SVDs) on 4-block HF-EEODB");
+
+	// 2. CTA-861-H HF-SCDB (extended tag 0x79) without HF-VSDB in Block 2 parses identically.
+	memset(b2, 0, 128u);
+	b2[0] = 0x02u; b2[1] = 0x03u;
+	p2 = 4u;
+	b2[p2++] = static_cast<uint8_t>((7u << 5) | 11u); // Ext tag 7, len=11 (ext byte + 10 body bytes)
+	b2[p2++] = 0x79u; // HF-SCDB
+	b2[p2++] = 0x01u; // Version 1
+	b2[p2++] = 120u;  // 600 MHz TMDS
+	b2[p2++] = 0x80u; // SCDC_Present
+	b2[p2++] = 0x50u; // Max_FRL_Rate = 5 (40 Gbps)
+	b2[p2++] = 0x82u; // FVA | ALLM
+	b2[p2++] = 40u;   // VRRmin = 40
+	b2[p2++] = 144u;  // VRRmax = 144
+	b2[p2++] = 0x81u; // DSC_1p2 | DSC_10bpc
+	b2[p2++] = 0x53u; // DSC_Max_FRL_Rate=5 | DSC_Max_Slices=3 (4@340MHz)
+	b2[p2++] = 0x03u; // DSC_TotalChunkKBytes=3 -> 4096 B
+	b2[2] = static_cast<uint8_t>(p2);
+	fixCsum(b2);
+
+	HdmiSinkCaps scdbCaps {};
+	expect(parse_hdmi_cta_caps(edid4, sizeof(edid4), &scdbCaps) &&
+	       scdbCaps.hasHfScdb && !scdbCaps.hasHfVsdb &&
+	       scdbCaps.scdcPresent && scdbCaps.maxFrlRateCode == 5u &&
+	       scdbCaps.vrrMinHz == 40u && scdbCaps.vrrMaxHz == 144u &&
+	       scdbCaps.dsc12Supported && scdbCaps.dsc10bpc && !scdbCaps.dsc12bpc &&
+	       scdbCaps.dscMaxFrlRateCode == 5u && scdbCaps.dscMaxSlicesCode == 3u &&
+	       scdbCaps.dscTotalChunkKBytesValid && scdbCaps.dscTotalChunkKBytes == 3u,
+	       "CTA-861-H HF-SCDB (ext 0x79) in Block 2 parses FRL5 + VRR + DSC 1.2a");
+
+	// 3. Mock DC_I2C hardware test for rdna4dr::ddc_read_edid_multiblock (4-block E-DDC + segment 0x60 NACK fallback).
+	struct MockEddcBus {
+		const uint8_t *edid { nullptr };
+		size_t totalBlocks { 0u };
+		bool nackSegPtr { false };
+		uint8_t curSeg { 0u };
+		uint8_t curOff { 0u };
+		uint32_t dataIdx { 0u };
+		bool reading { false };
+		bool gotNack { false };
+		uint32_t segWrites { 0u };
+		uint32_t lastTxCount { 0u };
+		uint8_t txBuf[16] {};
+		uint32_t txLen { 0u };
+
+		uint32_t arbState { 0u };
+
+		uint32_t rd(uint32_t seg, uint32_t off) {
+			if (seg == 1u && off == RDNA4DR_MICROSECOND_TIME_BASE_DIV) return 24u;
+			if (seg != 2u) return 0u;
+			if (off == RDNA4DR_I2C_ARBITRATION) return arbState;
+			if (off == RDNA4DR_I2C_SW_STATUS) {
+				uint32_t st = RDNA4DR_ST_DONE;
+				if (gotNack) st |= RDNA4DR_ST_NACK;
+				return st;
+			}
+			if (off == RDNA4DR_I2C_DATA) {
+				const size_t blk = static_cast<size_t>(curSeg) * 2u + ((curOff >= 128u) ? 1u : 0u);
+				const size_t byteIdx = (curOff & 0x7Fu) + dataIdx;
+				++dataIdx;
+				if (blk < totalBlocks && byteIdx < 128u) {
+					return static_cast<uint32_t>(edid[blk * 128u + byteIdx]) << RDNA4DR_DATA_SHIFT;
+				}
+				return 0u;
+			}
+			return 0u;
+		}
+		void wr2(uint32_t off, uint32_t val) {
+			if (off == RDNA4DR_I2C_ARBITRATION) {
+				if ((val & RDNA4DR_ARB_SW_DONE_USING) != 0u) {
+					arbState = 0u;
+				} else if ((val & RDNA4DR_ARB_SW_USE_REQ) != 0u) {
+					arbState = (1u << RDNA4DR_ARB_RW_STATUS_SHIFT);
+				}
+			} else if (off == RDNA4DR_I2C_CONTROL) {
+				if ((val & RDNA4DR_CTL_GO) != 0u) {
+					gotNack = false;
+					if (txLen >= 2u && txBuf[0] == 0x60u) {
+						++segWrites;
+						if (nackSegPtr) {
+							gotNack = true;
+						} else {
+							curSeg = txBuf[1];
+						}
+					} else if (txLen >= 2u && txBuf[0] == 0xA0u) {
+						curSeg = 0u;
+						curOff = txBuf[1];
+					}
+					if (txLen >= 4u && txBuf[0] == 0x60u && txBuf[2] == 0xA0u) {
+						curOff = txBuf[3];
+					}
+					dataIdx = 0u;
+				} else if ((val & RDNA4DR_CTL_SOFT_RESET) != 0u) {
+					txLen = 0u;
+				}
+			} else if (off == RDNA4DR_I2C_DATA) {
+				if ((val & RDNA4DR_DATA_INDEX_WRITE) != 0u) {
+					if ((val & RDNA4DR_DATA_READ) != 0u) {
+						dataIdx = 0u;
+					} else {
+						txLen = 0u;
+						txBuf[txLen++] = static_cast<uint8_t>((val >> RDNA4DR_DATA_SHIFT) & 0xFFu);
+					}
+				} else if ((val & RDNA4DR_DATA_READ) == 0u) {
+					if (txLen < sizeof(txBuf)) {
+						txBuf[txLen++] = static_cast<uint8_t>((val >> RDNA4DR_DATA_SHIFT) & 0xFFu);
+					}
+				}
+			}
+		}
+		bool refused() const { return false; }
+		void delay_us(uint32_t) {}
+	};
+
+	uint8_t i2cOut[1024] {};
+	size_t i2cLen = 0u;
+	bool i2cWrapped = false;
+	bool i2cSegNack = false;
+	MockEddcBus busOk {};
+	busOk.edid = edid4;
+	busOk.totalBlocks = 4u;
+	expect(rdna4dr::ddc_read_edid_multiblock(busOk, /*line=*/0u, i2cOut, 8u, &i2cLen, &i2cWrapped, &i2cSegNack) == RDNA4DR_OK &&
+	       i2cLen == 512u && !i2cWrapped && !i2cSegNack && busOk.segWrites >= 2u &&
+	       memcmp(i2cOut, edid4, 512u) == 0,
+	       "ddc_read_edid_multiblock reads 4-block HF-EEODB over line 0 with segment 0x60 writes");
+
+	MockEddcBus busNack {};
+	busNack.edid = edid4;
+	busNack.totalBlocks = 4u;
+	busNack.nackSegPtr = true;
+	memset(i2cOut, 0, sizeof(i2cOut));
+	expect(rdna4dr::ddc_read_edid_multiblock(busNack, /*line=*/2u, i2cOut, 8u, &i2cLen, &i2cWrapped, &i2cSegNack) == RDNA4DR_OK &&
+	       i2cLen == 256u && !i2cWrapped && i2cSegNack && memcmp(i2cOut, edid4, 256u) == 0,
+	       "ddc_read_edid_multiblock falls back cleanly to 256 B on segment 0x60 NACK");
+}
+
+void test_primary_hotplug_secondary_isolation_and_otg_reset() {
+	using namespace rdna4hdmiauto;
+
+	// 1. build_primary_cold_routes_from_topology must strictly exclude active secondary HPD/DIG/link/OTG.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.count = 3u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 1u; topo.connectors[0].phy = 1u;
+		topo.connectors[0].hpdIndex = 1u; topo.connectors[0].ddcLine = 1u;
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[1].dig = 2u; topo.connectors[1].phy = 2u;
+		topo.connectors[1].hpdIndex = 2u; topo.connectors[1].ddcLine = 2u;
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[2].dig = 0u; topo.connectors[2].phy = 0u;
+		topo.connectors[2].hpdIndex = 0u; topo.connectors[2].ddcLine = 0u;
+
+		SecondaryRoute out[rdna4det::kNumPipes] {};
+		// Secondary owns HPD2/DIG2/LINK2/OTG2; even if preferredHpd=2, primary must NEVER select DIG2/HPD2!
+		const uint32_t n = build_primary_cold_routes_from_topology(
+		    &topo, out, /*preferredHpd=*/2u,
+		    /*excludedHpdMask=*/(1u << 2u),
+		    /*excludedDigMask=*/(1u << 2u),
+		    /*excludedLinkMask=*/(1u << 2u),
+		    /*excludedOtgMask=*/(1u << 2u));
+		bool sawExcluded = false;
+		for (uint32_t i = 0u; i < n; ++i) {
+			if (out[i].hpd == 2u || out[i].dig == 2u || out[i].link == 2u || out[i].otg == 2u) {
+				sawExcluded = true;
+			}
+		}
+		expect(n == 2u && !sawExcluded && out[0].otg == 0u && out[0].hpd == 1u && out[1].hpd == 0u,
+		       "primary cold routes strictly exclude active secondary HPD2/DIG2/LINK2/OTG2");
+
+		// If secondary owns OTG0 as well, primary selects free OTG1 instead of colliding on OTG0.
+		SecondaryRoute out2[rdna4det::kNumPipes] {};
+		const uint32_t n2 = build_primary_cold_routes_from_topology(
+		    &topo, out2, /*preferredHpd=*/1u,
+		    /*excludedHpdMask=*/(1u << 2u),
+		    /*excludedDigMask=*/(1u << 2u),
+		    /*excludedLinkMask=*/(1u << 2u),
+		    /*excludedOtgMask=*/(1u << 0u) | (1u << 2u));
+		expect(n2 == 2u && out2[0].otg == 1u && out2[0].hpd == 1u,
+		       "primary cold routes pick free OTG1 when OTG0 and OTG2 are occupied");
+	}
+
+	// 2. plan_primary_cold_crb_preserving_siblings preserves live sibling DET2 instead of clobbering it to 0.
+	{
+		struct MockDet {
+			uint32_t otg2Ctrl { 0x00010201u };
+			uint32_t optc2Src { 0xFFF20000u };
+			uint32_t compbuf { 0x00040101u }; // COMPBUF=1
+			uint32_t det2 { 0x00000D0Du };    // DET2=13 active
+		} md {};
+		rdna4det::Hw dhw {};
+		dhw.cookie = &md;
+		dhw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t {
+			const auto *m = static_cast<const MockDet *>(c);
+			if (off == rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride) return m->otg2Ctrl;
+			if (off == rdna4det::kSeg2Optc0DataSrcSel + 2u * rdna4det::kSeg2OdmStride) return m->optc2Src;
+			if (off == rdna4det::kSeg2CompbufCtrl) return m->compbuf;
+			if (off == rdna4det::kSeg2Det0Ctrl + 2u) return m->det2;
+			return 0u;
+		};
+		const rdna4det::CrbPlan crb = plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+		expect(crb.status == rdna4det::kOk && crb.compbufSegs == 1u &&
+		       crb.detSegs[2] == 13u && crb.detSegs[0] == 7u &&
+		       (crb.compbufSegs + crb.detSegs[0] + crb.detSegs[2]) == rdna4det::kHardwareCrbBudgetSegs,
+		       "primary cold CRB preserves active sibling DET2=13 and allocates remaining DET0=7");
+
+		// Without any active sibling, uses full single-pipe budget (COMPBUF=4, DET0=17).
+		md.otg2Ctrl = 0x00000200u;
+		const rdna4det::CrbPlan single = plan_primary_cold_crb_preserving_siblings(dhw, /*primaryPipe=*/0u, 4u);
+		expect(single.status == rdna4det::kOk && single.compbufSegs == 4u &&
+		       single.detSegs[0] == 17u && single.detSegs[2] == 0u,
+		       "primary cold CRB keeps full 4+17 single-pipe budget when no sibling is active");
+	}
+
+	// 3. bringup_secondary_dp_link cleanly stops an already-running reused OTG0 (from prior HDMI PHYPLL)
+	//    before switching OTG0_PIXEL_RATE_CNTL to DP_DTO (0x1090).
+	{
+		MockSecDpHw mock;
+		mock.init(/*aux=*/1u, /*hpd=*/1u, /*dig=*/1u);
+		mock.otgInst = 0u;
+		mock.regs[MockSecDpHw::key(2u, rdna4hdmiauto::kSeg2Domain0PgStatus + 0u)] = 0u; // DOMAIN0 already ON
+		mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0ClkCtrl)] = 0x00000103u; // OTG0_CLK_ON already set
+		mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control)] = 0x00010201u; // OTG0 already running (HDMI)
+		mock.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1Otg0PixRateCntl)] = 0x0fe20000u; // PHYPLL mode (DP_DTO off)
+
+		SecondaryRoute route {};
+		route.otg = 0u; route.dig = 1u; route.link = 1u; route.pll = 1u;
+		route.hpd = 1u; route.ddcLine = 1u; route.auxLine = 1u; route.isDp = true;
+
+		rdna4aux::DpcdCaps caps {};
+		caps.valid = true; caps.maxLinkRate = 0x1eu; caps.maxLaneCount = 4u; caps.enhancedFraming = true;
+
+		HdmiNegotiatedMode mode {};
+		mode.ok = true; mode.isDp = true; mode.dpLinkRate = 0x1eu; mode.dpLanes = 4u; mode.bpc = 8u;
+		mode.timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1600u, 60u);
+		mode.pixelClockKhz = static_cast<uint32_t>((mode.timing.pixelClockHz + 500ULL) / 1000ULL);
+
+		uint8_t trainedRate = 0u;
+		SecondaryDpBringupDiag diag {};
+		const bool ok = bringup_secondary_dp_link(
+		    mock.makeHw(), route, caps, mode, 720000000u, &trainedRate, &diag);
+		expect(ok &&
+		       (mock.rd(1u, rdna4modeset::kSeg1Otg0PixRateCntl) & 0x1090u) == 0x1090u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Otg0Control) & 0x00010001u) == 0x00010001u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeCntl + 1u * rdna4modeset::kSeg2DigStride) & 7u) == 0u,
+		       "bringup_secondary_dp_link cleanly resets already-active OTG0 and activates DP_DTO (0x1090)");
+	}
+
+	// Transport label reported in Garnet,MultiDisplayMode distinguishes HDMI-FRL from HDMI-TMDS.
+	expect(std::strcmp(secondary_transport_label(true, false, false), "DP") == 0 &&
+	       std::strcmp(secondary_transport_label(false, true, true), "HDMI-FRL") == 0 &&
+	       std::strcmp(secondary_transport_label(false, true, false), "HDMI-TMDS") == 0 &&
+	       std::strcmp(secondary_transport_label(false, false, false), "DVI-TMDS") == 0 &&
+	       std::strcmp(secondary_short_transport_label(true, false), "DP") == 0 &&
+	       std::strcmp(secondary_short_transport_label(false, true), "HDMI-FRL") == 0 &&
+	       std::strcmp(secondary_short_transport_label(false, false), "HDMI") == 0,
+	       "MultiDisplayMode transport labels accurately report HDMI-FRL vs HDMI-TMDS/DVI-TMDS/DP");
+
+	// Secondary HDMI AGDC port state propagates HF-VSDB DSC support and active DSC BPP.
+	{
+		SecondaryRoute r {};
+		r.isDp = false;
+		r.ddcLine = 2u;
+		HdmiNegotiatedMode m {};
+		m.caps.valid = true;
+		m.caps.isHdmi = true;
+		m.caps.dsc12Supported = true;
+		m.bpc = 10u;
+		m.dscEnabled = true;
+		m.dscSlices = 4u;
+		m.dscBppX16 = 192u;
+		const rdna4_agdc_port_state st = build_secondary_agdc_port_state(r, m, nullptr, 0u, nullptr, 0u, 4u);
+		expect(st.dsc_supported == 1u && st.dsc_active == 1u && st.dsc_bpp_x16 == 192u,
+		       "build_secondary_agdc_port_state exposes HDMI DSC support, active flag, and BPP");
+	}
 }
 
 } // namespace
@@ -2143,6 +2682,8 @@ int main() {
 	test_secondary_dp_cold_start_and_rollback();
 	test_multidisplay_fallback_and_agdc_metadata();
 	test_primary_cold_routes_pcon_and_dp_plus_fallback();
+	test_multiblock_hfeeodb_hfscdb_and_eddc_i2c();
+	test_primary_hotplug_secondary_isolation_and_otg_reset();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

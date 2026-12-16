@@ -99,7 +99,7 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
     constexpr uint32_t kKcqPktCap = 448u;
-    uint32_t pkt[kKcqPktCap];
+    static uint32_t gKcqPktScratch[kKcqPktCap];
     const uint64_t seqAddr = gCtx->kcq.wb_bus + kWbOffsetComputeSeq;
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
@@ -112,6 +112,7 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gKcqRingLock);
+        uint32_t *const pkt = gKcqPktScratch;
         if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
             return kIOReturnAborted;
         }
@@ -178,7 +179,7 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         // Kick gKcqHang and record owner BEFORE publishing gKcqEmitted so a concurrent
         // hang_poll() on cold start or post-idle never sees nextRaw with stale tProgress.
         const uint64_t kickNs = n1c_now_ns();
-        rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
+        rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
         {

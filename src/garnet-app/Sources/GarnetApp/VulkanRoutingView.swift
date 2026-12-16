@@ -9,14 +9,16 @@ struct VulkanRoutingView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualDenyTarget: String = ""
     @State private var manualOpenGLDenyTarget: String = ""
+    @State private var showVulkanDetails: Bool = false
+    @State private var showOpenGLDetails: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Native Vulkan & OpenGL 4.6 Routing")
+                    Text("Vulkan & OpenGL")
                         .font(.title2).bold()
-                    Text("Zero-modification RADV Vulkan 1.4 and Mesa 27 Zink OpenGL 4.6 routing for macOS apps, Minecraft/LWJGL 3, and Wine/CrossOver")
+                    Text("Native RADV Vulkan and Zink OpenGL 4.6 routing without modifying apps.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -35,7 +37,7 @@ struct VulkanRoutingView: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundColor(.orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Steam Restart Required")
+                                Text("Restart Steam to Apply")
                                     .font(.caption).bold()
                                     .foregroundColor(.orange)
                                 Text(advisory)
@@ -46,33 +48,51 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("Global Native Vulkan Routing") {
+                Section("Vulkan Routing") {
                     let isEnabled = model.vulkanStatus?.globalRoutingEnabled ?? false
-                    Toggle(
-                        "Enable Global Native Vulkan Routing (Zero .app Mutation)",
-                        isOn: Binding(
-                            get: { isEnabled },
-                            set: { model.setVulkanGlobalRoutingEnabled($0) }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle(
+                            "Route Vulkan apps through Garnet",
+                            isOn: Binding(
+                                get: { isEnabled },
+                                set: { model.setVulkanGlobalRoutingEnabled($0) }
+                            )
                         )
-                    )
-                    .disabled(model.isBusy)
+                        .disabled(model.isBusy)
 
-                    Text("Sets session VK_DRIVER_FILES, VK_ICD_FILENAMES, and LIBVULKAN_PATH via /Library/LaunchAgents/com.garnet.vulkan-env.plist. Third-party .app bundles and code signatures are never modified.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                        Text("Directs compatible macOS apps to Garnet's native Vulkan driver without changing app bundles or code signatures.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
 
                     if let st = model.vulkanStatus {
-                        HStack(spacing: 12) {
-                            statusPill("ICD Manifest", ok: st.icdManifestInstalled && st.icdManifestValid)
-                            statusPill("libvulkan.1.dylib", ok: st.loaderInstalled)
-                            statusPill("MoltenVK Bridge", ok: st.mvkBridgeInstalled)
-                            statusPill("Session Env", ok: st.sessionEnv.isRoutingActive)
-                        }
-                        if let api = st.icdManifestAPIVersion {
-                            Text("Active ICD API version: \(api) | LaunchAgent: \(st.launchAgentInstalled ? "installed" : "not installed")")
-                                .font(.caption2)
+                        let ready = st.icdManifestInstalled && st.icdManifestValid && st.loaderInstalled && st.mvkBridgeInstalled
+                        HStack(spacing: 8) {
+                            Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundColor(ready ? .green : .orange)
+                            Text(vulkanStatusSummary(st, ready: ready))
+                                .font(.caption)
                                 .foregroundColor(.secondary)
+                            Spacer()
                         }
+
+                        DisclosureGroup("Runtime Details", isExpanded: $showVulkanDetails) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    statusPill("ICD Manifest", ok: st.icdManifestInstalled && st.icdManifestValid)
+                                    statusPill("libvulkan.1.dylib", ok: st.loaderInstalled)
+                                    statusPill("MoltenVK Bridge", ok: st.mvkBridgeInstalled)
+                                    statusPill("Session Env", ok: st.sessionEnv.isRoutingActive)
+                                }
+                                if let api = st.icdManifestAPIVersion {
+                                    Text("Vulkan API: \(api) · LaunchAgent: \(st.launchAgentInstalled ? "installed" : "not installed")")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption)
                     }
 
                     if !model.vulkanActionMessage.isEmpty {
@@ -83,7 +103,7 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("WSI Present Mode") {
+                Section("Vulkan Presentation") {
                     Picker("Present Mode", selection: $model.selectedVulkanWSIMode) {
                         ForEach(VulkanWSIPresentMode.allCases, id: \.self) { mode in
                             Text(mode.displayName).tag(mode)
@@ -101,19 +121,19 @@ struct VulkanRoutingView: View {
                                 .foregroundColor(.orange)
                                 .cornerRadius(4)
                         }
-                        Text(model.selectedVulkanWSIMode.shortDescription)
+                        Text(wsiModeDescription(model.selectedVulkanWSIMode))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
 
                     if model.selectedVulkanWSIMode.isExperimental {
-                        Text("Warning: vram-shadow is an experimental opt-in path (default OFF) requiring Full-BAR and at least 512 MiB free VRAM. Switch back to auto or metal if you observe screen-capture issues or frame drops.")
-                            .font(.caption2)
+                        Text("Requires Full-BAR and at least 512 MiB of free VRAM. Switch back to Auto or Metal Blit if you see screen-capture issues or frame drops.")
+                            .font(.caption)
                             .foregroundColor(.orange)
                     }
 
                     HStack {
-                        Button("Apply WSI Present Mode") {
+                        Button("Apply Present Mode") {
                             model.applyVulkanWSIMode(model.selectedVulkanWSIMode)
                         }
                         .disabled(model.isBusy || model.selectedVulkanWSIMode == model.vulkanStatus?.wsiPresentMode)
@@ -121,15 +141,15 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("Per-App MoltenVK Opt-Out (Vulkan Denylist)") {
-                    Text("Listed apps bypass native RADV in-driver and transparently delegate to their bundled MoltenVK without modifying the .app bundle. GarnetMetal remains recursion-safe.")
+                Section("MoltenVK Opt-Out") {
+                    Text("Apps on this list skip native RADV and use their bundled MoltenVK instead.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
                     FileDropRow(
                         systemImage: "hand.raised.circle",
-                        message: "Drop an .app bundle here, or choose one to opt out back to MoltenVK",
-                        buttonTitle: "Choose .app…",
+                        message: "Drop an app here or choose one to use MoltenVK",
+                        buttonTitle: "Choose App…",
                         disabled: model.isBusy,
                         onPick: pickAppForDenylist,
                         onDropURL: { model.addVulkanDenylistTarget($0.path) }
@@ -148,7 +168,7 @@ struct VulkanRoutingView: View {
 
                     let entries = model.vulkanStatus?.denylistEntries ?? []
                     if entries.isEmpty {
-                        Text("No apps opted out. All Cat 1 and Cat 1.5 Vulkan apps use native RADV when global routing is enabled.")
+                        Text("No apps opted out. Compatible Vulkan apps use native RADV when routing is enabled.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -159,7 +179,7 @@ struct VulkanRoutingView: View {
                                         .fontWeight(.medium)
                                     if !entry.executablePath.isEmpty {
                                         Text(entry.executablePath)
-                                            .font(.caption2)
+                                            .font(.caption)
                                             .foregroundColor(.secondary)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
@@ -177,12 +197,12 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("Steam & Emulator Diagnostics (Read-Only)") {
+                Section("Installed Vulkan Apps") {
                     HStack {
                         Button {
                             model.scanVulkanApps()
                         } label: {
-                            Label("Scan Installed Apps (Read-Only)", systemImage: "magnifyingglass")
+                            Label("Scan Installed Apps", systemImage: "magnifyingglass")
                         }
                         .disabled(model.isBusy || model.isScanningVulkanApps)
 
@@ -195,7 +215,7 @@ struct VulkanRoutingView: View {
 
                     if let scan = model.vulkanScanReport {
                         if scan.apps.isEmpty {
-                            Text("No Vulkan-linked Steam games or emulators detected in scanned locations.")
+                            Text("No Vulkan games or emulators found in scanned locations.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         } else {
@@ -214,11 +234,11 @@ struct VulkanRoutingView: View {
                                         Spacer()
                                         if app.category == .cat1LibVulkan || app.category == .cat15LibVulkanPath {
                                             if app.isDenylisted {
-                                                Text("Opted Out (MoltenVK)")
-                                                    .font(.caption2)
+                                                Text("Using MoltenVK")
+                                                    .font(.caption)
                                                     .foregroundColor(.orange)
                                             } else {
-                                                Button("Opt Out to MoltenVK") {
+                                                Button("Use MoltenVK") {
                                                     model.addVulkanDenylistTarget(app.appPath)
                                                 }
                                                 .controlSize(.small)
@@ -227,10 +247,10 @@ struct VulkanRoutingView: View {
                                         }
                                     }
                                     Text(app.routingSummary)
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundColor(.secondary)
                                     Text(app.appPath)
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundColor(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
@@ -239,18 +259,18 @@ struct VulkanRoutingView: View {
                             }
                         }
                     } else {
-                        Text("Inspects Steam libraries and installed emulators read-only via Mach-O LC_LOAD_DYLIB without touching any .app bundle.")
+                        Text("Scans Steam libraries and emulators read-only to check how they load Vulkan, without changing any app.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                 }
 
-                Section("OpenGL 4.6 (Mesa 27 Zink)") {
+                Section("OpenGL 4.6 (Zink)") {
                     let glEnabled = model.openglStatus?.enabled ?? false
                     let lwjglEnabled = model.openglStatus?.globalLWJGLEnabled ?? false
 
                     Toggle(
-                        "Enable OpenGL 4.6 Zink Runtime (/Library/Vulkan/gl)",
+                        "Enable OpenGL 4.6 (Zink)",
                         isOn: Binding(
                             get: { glEnabled },
                             set: { model.setOpenGLEnabled($0) }
@@ -258,30 +278,18 @@ struct VulkanRoutingView: View {
                     )
                     .disabled(model.isBusy)
 
-                    Toggle(
-                        "Global LWJGL 3 Auto-Routing (JAVA_TOOL_OPTIONS, Opt-In)",
-                        isOn: Binding(
-                            get: { lwjglEnabled },
-                            set: { model.setOpenGLGlobalLWJGLEnabled($0) }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle(
+                            "Auto-configure Minecraft (LWJGL 3)",
+                            isOn: Binding(
+                                get: { lwjglEnabled },
+                                set: { model.setOpenGLGlobalLWJGLEnabled($0) }
+                            )
                         )
-                    )
-                    .disabled(model.isBusy)
+                        .disabled(model.isBusy)
 
-                    Text("Merges only inert -Dorg.lwjgl.* properties into JAVA_TOOL_OPTIONS while preserving all existing user JVM options. Unlocks OpenGL 4.6 (Sodium, Iris, Distant Horizons) without modifying any launcher.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    if let gl = model.openglStatus {
-                        HStack(spacing: 8) {
-                            statusPill("libEGL.1", ok: gl.eglInstalled)
-                            statusPill("Gallium Zink", ok: gl.galliumInstalled)
-                            statusPill("libGLESv2.2", ok: gl.glesv2Installed)
-                            statusPill("libGLzink", ok: gl.glZinkShimInstalled)
-                            statusPill("GLFW 3.4", ok: gl.glfwInstalled)
-                            statusPill("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
-                        }
-                        Text("LaunchAgent: \(gl.launchAgentInstalled ? "installed" : "not installed") | Session GARNET_GL_ZINK: \(gl.sessionEnv.garnetGLZink ?? "unset") | LWJGL Tokens Active: \(gl.sessionEnv.hasGarnetLWJGLTokens ? "yes" : "no")")
-                            .font(.caption2)
+                        Text("Unlocks OpenGL 4.6 for Minecraft shaders and mods like Sodium, Iris, and Distant Horizons while keeping your existing JVM flags intact.")
+                            .font(.caption)
                             .foregroundColor(.secondary)
                     }
 
@@ -296,7 +304,7 @@ struct VulkanRoutingView: View {
                         Button {
                             model.runOpenGLSelfTest(onscreen: false)
                         } label: {
-                            Label("Run GL 4.6 Self-Test", systemImage: "checkmark.shield")
+                            Label("Run OpenGL Check", systemImage: "checkmark.shield")
                         }
                         .disabled(model.isBusy || model.isRunningOpenGLSelfTest)
 
@@ -307,11 +315,6 @@ struct VulkanRoutingView: View {
                         Spacer()
                     }
 
-                    Text(OpenGLRoutingManager.minecraftArgs())
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .textSelection(.enabled)
-
                     if let testRes = model.openglSelfTestResult {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(testRes.summary)
@@ -319,20 +322,49 @@ struct VulkanRoutingView: View {
                                 .foregroundColor(testRes.passed ? .green : .red)
                                 .textSelection(.enabled)
                             if let ver = testRes.glVersion {
-                                Text("GL_VERSION: \(ver)")
-                                    .font(.caption2)
+                                Text("Version: \(ver)")
+                                    .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                             if let rend = testRes.glRenderer {
-                                Text("GL_RENDERER: \(rend)")
-                                    .font(.caption2)
+                                Text("Renderer: \(rend)")
+                                    .font(.caption)
                                     .foregroundColor(.secondary)
                             }
-                            Text("Compute Shader: \(testRes.computePassed ? "PASS" : "FAIL") | SSBO Readback: \(testRes.ssboPassed ? "PASS" : "FAIL")")
-                                .font(.caption2)
+                            Text("Compute shader: \(testRes.computePassed ? "Pass" : "Fail") · SSBO readback: \(testRes.ssboPassed ? "Pass" : "Fail")")
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                     }
+
+                    DisclosureGroup("Runtime Details", isExpanded: $showOpenGLDetails) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let gl = model.openglStatus {
+                                HStack(spacing: 8) {
+                                    statusPill("libEGL.1", ok: gl.eglInstalled)
+                                    statusPill("Gallium Zink", ok: gl.galliumInstalled)
+                                    statusPill("libGLESv2.2", ok: gl.glesv2Installed)
+                                    statusPill("libGLzink", ok: gl.glZinkShimInstalled)
+                                    statusPill("GLFW 3.4", ok: gl.glfwInstalled)
+                                    statusPill("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
+                                }
+                                Text("LaunchAgent: \(gl.launchAgentInstalled ? "installed" : "not installed") · GARNET_GL_ZINK: \(gl.sessionEnv.garnetGLZink ?? "unset") · LWJGL tokens: \(gl.sessionEnv.hasGarnetLWJGLTokens ? "active" : "inactive")")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Minecraft JVM Arguments")
+                                    .font(.caption).bold()
+                                Text(OpenGLRoutingManager.minecraftArgs())
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
 
                     if !model.openglActionMessage.isEmpty {
                         Text(model.openglActionMessage)
@@ -342,15 +374,15 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("Per-App Apple OpenGL 4.1 Fallback (OpenGL Denylist)") {
-                    Text("Listed apps bypass Zink OpenGL 4.6 in libglfw.3.dylib and libGLzink.dylib and fall back to native Apple OpenGL 4.1 without modifying the .app bundle.")
+                Section("OpenGL 4.1 Fallback") {
+                    Text("Apps on this list skip Zink OpenGL 4.6 and use Apple's built-in OpenGL 4.1 instead.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
                     FileDropRow(
                         systemImage: "hand.raised.circle",
-                        message: "Drop an .app bundle here, or choose one to fall back to Apple OpenGL 4.1",
-                        buttonTitle: "Choose .app…",
+                        message: "Drop an app here or choose one to use Apple OpenGL 4.1",
+                        buttonTitle: "Choose App…",
                         disabled: model.isBusy,
                         onPick: pickAppForOpenGLDenylist,
                         onDropURL: { model.addOpenGLDenylistTarget($0.path) }
@@ -369,7 +401,7 @@ struct VulkanRoutingView: View {
 
                     let glEntries = model.openglStatus?.denylistEntries ?? []
                     if glEntries.isEmpty {
-                        Text("No apps in the OpenGL fallback denylist. LWJGL 3 and GLFW Zink apps use OpenGL 4.6.")
+                        Text("No apps on the OpenGL fallback list.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -380,7 +412,7 @@ struct VulkanRoutingView: View {
                                         .fontWeight(.medium)
                                     if !entry.executablePath.isEmpty {
                                         Text(entry.executablePath)
-                                            .font(.caption2)
+                                            .font(.caption)
                                             .foregroundColor(.secondary)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
@@ -398,11 +430,11 @@ struct VulkanRoutingView: View {
                     }
                 }
 
-                Section("CrossOver & Wine Bottles (Zero CrossOver.app Mutation)") {
+                Section("CrossOver & Wine Bottles") {
                     let bottles = model.vulkanStatus?.bottles ?? []
                     let win64Ready = (model.openglStatus?.win64WGLInstalled == true) && (model.openglStatus?.win64ManifestValid == true)
                     if bottles.isEmpty {
-                        Text("No CrossOver, Sikarugir, Kegworks, or Whisky bottles detected.")
+                        Text("No CrossOver, Sikarugir, Kegworks, or Whisky bottles found.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -413,8 +445,8 @@ struct VulkanRoutingView: View {
                                         Text(bottle.name)
                                             .fontWeight(.medium)
                                         let strategyLabel = (bottle.activeStrategy ?? bottle.recommendedStrategy).displayName
-                                        Text("\(bottle.engine.rawValue) — \(strategyLabel)")
-                                            .font(.caption2)
+                                        Text("\(bottle.engine.rawValue) · \(strategyLabel)")
+                                            .font(.caption)
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
@@ -435,7 +467,7 @@ struct VulkanRoutingView: View {
                                             .background(Color.green.opacity(0.16))
                                             .foregroundColor(.green)
                                             .cornerRadius(4)
-                                        Button("Undo Bottle Override", role: .destructive) {
+                                        Button("Undo Override", role: .destructive) {
                                             model.undoVulkanBottle(bottle)
                                         }
                                         .controlSize(.small)
@@ -450,7 +482,7 @@ struct VulkanRoutingView: View {
                                     }
                                 }
                                 Toggle(
-                                    "Windows OpenGL 4.6 (WGL Zink opengl32.dll)",
+                                    "Enable Windows OpenGL 4.6 (Zink)",
                                     isOn: Binding(
                                         get: { bottle.opengl46Enabled },
                                         set: { model.setVulkanBottleOpenGL46(bottle, enabled: $0) }
@@ -459,7 +491,7 @@ struct VulkanRoutingView: View {
                                 .font(.caption)
                                 .disabled(model.isBusy || (!bottle.opengl46Enabled && !win64Ready))
                                 Text(bottle.detail)
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                             .padding(.vertical, 2)
@@ -468,6 +500,31 @@ struct VulkanRoutingView: View {
                 }
             }
             .formStyle(.grouped)
+        }
+    }
+
+    private func vulkanStatusSummary(_ st: VulkanRoutingStatus, ready: Bool) -> String {
+        if ready {
+            if let api = st.icdManifestAPIVersion {
+                return st.sessionEnv.isRoutingActive
+                    ? "Active (Vulkan \(api))"
+                    : "Installed (Vulkan \(api), routing off)"
+            }
+            return st.sessionEnv.isRoutingActive ? "Active" : "Installed (routing off)"
+        }
+        return "Some Vulkan runtime components are missing. Open Runtime Details to inspect."
+    }
+
+    private func wsiModeDescription(_ mode: VulkanWSIPresentMode) -> String {
+        switch mode {
+        case .auto:
+            return "Uses Direct IOSurface zero-copy presentation on Full-BAR and falls back to Metal automatically."
+        case .iosurface:
+            return "Presents directly via IOSurface zero-copy on Full-BAR."
+        case .metal:
+            return "Uses Metal blit presentation for broad compatibility."
+        case .vramShadow:
+            return "Compatibility alias for Direct IOSurface presentation."
         }
     }
 
@@ -489,7 +546,7 @@ struct VulkanRoutingView: View {
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
         panel.allowedContentTypes = [UTType.applicationBundle, UTType.unixExecutable]
-        panel.prompt = "Opt Out"
+        panel.prompt = "Add Opt-Out"
         if panel.runModal() == .OK, let url = panel.url {
             model.addVulkanDenylistTarget(url.path)
         }

@@ -3,7 +3,7 @@
 //
 // native_s1c.h: Public kernel interface of the Garnet native GPU submission,
 // session/VM, VRAM/GTT/host-import allocator, hang-recovery, and app-policy
-// engine (M3).
+// engine.
 
 #pragma once
 
@@ -23,6 +23,8 @@ namespace amdgpu {
 
 struct BringupContext;
 struct IHEntry;
+struct SDMALinearCopyOp;
+struct SDMATiledSubWindowOp;
 
 constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;
 
@@ -58,6 +60,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out);
 void     n1c_close(const N1cRef &ref, const char *how);
 void     n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc);
 IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key);
+bool     n1c_app_denied_lockfree(const char *comm);
 bool     n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut);
 void     n1c_video_strike(uint64_t appKey);
 
@@ -72,14 +75,6 @@ IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out);
 IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint64_t *seqOut);
 IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[3]);
 IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits *options, IOMemoryDescriptor **memory);
-
-// Scanout & display-control selectors (delegated through DCN).
-IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out);
-IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]);
-IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]);
-IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]);
-IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out);
-IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]);
 
 // Host import, buffer copy/fill, video info, GPU timestamp.
 IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
@@ -122,6 +117,10 @@ void     n1c_sdma_lock();
 void     n1c_sdma_unlock();
 IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstMc,
                               uint32_t bytes, uint64_t timeoutUs);
+IOReturn n1c_sdma_copy_batch_locked(BringupContext &ctx, const SDMALinearCopyOp *ops,
+                                    uint32_t count, uint64_t timeoutUs);
+IOReturn n1c_sdma_copy_tiled_locked(BringupContext &ctx, const SDMATiledSubWindowOp &op,
+                                    uint64_t timeoutUs);
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);

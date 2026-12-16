@@ -80,8 +80,8 @@ void test_open_and_selector_policy(Suite &s) {
             "app allowed buffer copy alias");
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_READREGS, false),
             "app blocked from ReadRegs");
-    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
-            "app blocked from scanout query");
+    s.check(!selector_permitted(kRouteAccelerator, false, true, 9u, false),
+            "app blocked from retired scanout slot 9");
 
     // ABI 2.0 SDMA, IOSurface shadow, and timeline selectors for Admin, WS, and apps
     for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_SUBMIT_TIMELINE; ++sel) {
@@ -108,7 +108,7 @@ void test_open_and_selector_policy(Suite &s) {
                 "video helper blocked from MES UMQ creation/destruction");
     }
     s.check(!selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_READREGS, false) &&
-            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_SCAN_QUERY, false) &&
+            !selector_permitted(kRouteBringup, false, true, 9u, false) &&
             !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_TRACE_CTRL, false),
             "app on bringup route remains blocked from privileged/display/trace selectors");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
@@ -232,25 +232,15 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 3u, 4u, 0u, 0u, false, false),
             "sel 8 WAITSEQ rejects mismatched scalar counts");
 
-    // 9..14: SCANOUT selectors (exact struct & scalar contract matching Mesa acd_kext_scan_*)
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 0u, 0u, sizeof(rdna4n_scan_query), false, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 6u, 0u, 0u, false, false),
-            "sel 9 SCAN_QUERY exact (0,0,0,96)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 1u, 2u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 0u, 4u, 0u, 0u, false, false),
-            "sel 10 SCAN_ACQUIRE exact (1,2,0,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 0u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 6u, 4u, 0u, 0u, false, false),
-            "sel 11 SCAN_REGISTER exact (0,2,32,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 2u, 3u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 3u, 4u, 0u, 0u, false, false),
-            "sel 12 SCAN_PRESENT exact (2,3,0,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 0u, 0u, sizeof(rdna4n_scan_status), false, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 6u, 0u, 0u, false, false),
-            "sel 13 SCAN_STATUS exact (0,0,0,256)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 2u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 4u, 0u, 0u, false, false),
-            "sel 14 SCAN_RELEASE exact (0,2,0,0)");
+    // 9..14: Retired scanout selector slots are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = 9u; sel <= 14u; ++sel) {
+        s.check(!kSelectorWireTable[sel].defined &&
+                !kSelectorWireTable[sel].active &&
+                selector_is_retired_unsupported(sel) &&
+                selector_permitted(kRouteBringup, false, false, sel, false) &&
+                !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
+                "sel 9..14 retired scanout slots tombstoned and rejected fail-closed (kIOReturnUnsupported for WS)");
+    }
 
     // 15..20: Retired DAL/mode/nub slots retain exact ABI shapes and active==false
     s.check(!kSelectorWireTable[RDNA4N_SEL_DAL_STEP].active &&
@@ -271,15 +261,15 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             kSelectorWireTable[RDNA4N_SEL_BO_IMPORT_HOST_APP].canonical == RDNA4N_SEL_BO_IMPORT_HOST,
             "sel 21/31 BO_IMPORT_HOST exact (4,4,0,0)");
 
-    // 22..26: Retired SCANX selectors retain ABI 1.11/1.12 shapes and active==false
-    s.check(!kSelectorWireTable[RDNA4N_SEL_SCANX_ACQUIRE].active &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 4u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 5u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_REGISTER, 1u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_PRESENT, 3u, 3u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_STATUS, 1u, 4u, 0u, sizeof(rdna4n_scan_status), false, true) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_RELEASE, 1u, 2u, 0u, 0u, false, false),
-            "sel 22..26 retired SCANX specs match ABI 1.11/1.12");
+    // 22..26: Retired secondary scanout selector slots are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = 22u; sel <= 26u; ++sel) {
+        s.check(!kSelectorWireTable[sel].defined &&
+                !kSelectorWireTable[sel].active &&
+                selector_is_retired_unsupported(sel) &&
+                selector_permitted(kRouteBringup, false, false, sel, false) &&
+                !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
+                "sel 22..26 retired secondary scanout slots tombstoned and rejected fail-closed (kIOReturnUnsupported for WS)");
+    }
 
     // 27, 28, 39: BUFFER_COPY / BUFFER_FILL / BUFFER_COPY_APP (0, 1, 48, 0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_BUFFER_COPY, 0u, 1u, sizeof(rdna4n_buffer_op), 0u, true, false) &&
@@ -438,6 +428,12 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "kernel client and native engine sources readable");
     s.check(nc.find("selector_wire_args_ok(") != std::string::npos,
             "GarnetNativeClient.cpp enforces declarative selector_wire_args_ok table");
+    {
+        const size_t retPos = nc.find("selector_is_retired_unsupported(rawSelector)");
+        const size_t wirePos = nc.find("selector_wire_args_ok(");
+        s.check(retPos != std::string::npos && wirePos != std::string::npos && retPos < wirePos,
+                "GarnetNativeClient.cpp rejects retired selectors (9..14, 22..26, 44..45) with kIOReturnUnsupported BEFORE payload wire checks");
+    }
     s.check(nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_2") != std::string::npos &&
             nc.find("rawSelector >= RDNA4N_SEL_COUNT_2_1") == std::string::npos,
             "GarnetNativeClient.cpp upper selector bound matches RDNA4N_SEL_COUNT_2_2 (61)");

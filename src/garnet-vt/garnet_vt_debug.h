@@ -9,4 +9,4 @@ static inline int garnet_vt_debug(void) {
     return enabled;
 }
 
-#define VT_LOG(...) do { if (garnet_vt_debug()) fprintf(stderr, __VA_ARGS__); } while (0)
+#define VT_LOG(...) do { if (garnet_vt_debug()) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)

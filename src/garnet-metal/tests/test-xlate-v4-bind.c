@@ -132,7 +132,13 @@ static void test_bind_plan_parse_and_pack_compute(void) {
     uint32_t vals[RDNA4X_V4_MAX_SPEC];
     VkSpecializationInfo si;
     const uint32_t tgLens[1] = { 4096u };
-    rdna4x_v4_spec_ctx_t sctx = { { 16u, 16u, 1u }, 0u, 0, tgLens, 1u, 1u, 1u, 0u, 0u };
+    rdna4x_v4_spec_ctx_t sctx = {
+        .local_xyz = { 16u, 16u, 1u },
+        .tg_lengths = tgLens,
+        .tg_length_count = 1u,
+        .sample_count = 1u,
+        .amp_count = 1u,
+    };
     assert(rdna4x_v4_build_vk_spec(sp, &sctx, me, vals, &si) == 0);
     assert(si.mapEntryCount == 10u);
     assert(vals[3] == 256u && vals[4] == 0u && vals[5] == 16u && vals[6] == 16u && vals[7] == 1u && vals[9] == 4096u);
@@ -152,6 +158,55 @@ static void test_bind_plan_parse_and_pack_compute(void) {
     sctx.sparse_tex_mask_hi = (1ull << 6);
     assert(rdna4x_v4_build_vk_spec(&sparseStage, &sctx, me, vals, &si) == 0);
     assert(si.mapEntryCount == 3u && vals[0] == 1u && vals[1] == 0u && vals[2] == 1u);
+
+    /* TextureSwizzle (kind 13) resolves explicit swizzle words (including all-zero 0u) and keeps
+     * default_val when unset in tex_swizzle_mask_{lo,hi}. */
+    const uint32_t defaultSwz = rdna4x_v4_pack_texture_swizzle_word(2u, 3u, 4u, 5u);
+    const uint32_t bgraOneSwz = rdna4x_v4_pack_texture_swizzle_word(4u, 3u, 2u, 1u);
+    const uint32_t zeroSwz    = rdna4x_v4_pack_texture_swizzle_word(0u, 0u, 0u, 0u);
+    assert(defaultSwz == 0x0B1Au && zeroSwz == 0u);
+    uint32_t swzTable[4] = { bgraOneSwz, zeroSwz, 0u, 0u };
+    rdna4x_v4_stage_plan_t swzStage;
+    memset(&swzStage, 0, sizeof swzStage);
+    swzStage.nspec = 3u;
+    swzStage.spec[0] = (rdna4x_v4_stage_spec_t){ 10u, RDNA4X_V4_SPEC_TEXTURE_SWIZZLE, 0u, defaultSwz };
+    swzStage.spec[1] = (rdna4x_v4_stage_spec_t){ 11u, RDNA4X_V4_SPEC_TEXTURE_SWIZZLE, 1u, defaultSwz };
+    swzStage.spec[2] = (rdna4x_v4_stage_spec_t){ 12u, RDNA4X_V4_SPEC_TEXTURE_SWIZZLE, 2u, defaultSwz };
+    sctx.tex_swizzles = swzTable;
+    sctx.tex_swizzle_count = 4u;
+    sctx.tex_swizzle_mask_lo = (1ull << 0) | (1ull << 1);
+    assert(rdna4x_v4_build_vk_spec(&swzStage, &sctx, me, vals, &si) == 0);
+    assert(si.mapEntryCount == 3u && vals[0] == bgraOneSwz && vals[1] == zeroSwz && vals[2] == defaultSwz);
+
+    /* PushField::FetchedColor (19u) detection and packing for [[color(n)]] under IdentityDomains. */
+    rdna4x_v4_bind_plan_t fetchPlan;
+    memset(&fetchPlan, 0, sizeof fetchPlan);
+    fetchPlan.nstages = 1u;
+    fetchPlan.stages[0].stage = RDNA4X_V4_STAGE_FRAGMENT;
+    fetchPlan.stages[0].npush = 2u;
+    fetchPlan.stages[0].push[0] = (rdna4x_v4_push_entry_t){
+        .kind = RDNA4X_V4_PF_FETCHED_COLOR, .slot_stage = RDNA4X_V4_STAGE_FRAGMENT,
+        .slot_index = 0u, .offset = 0u, .size = 4u
+    };
+    fetchPlan.stages[0].push[1] = (rdna4x_v4_push_entry_t){
+        .kind = RDNA4X_V4_PF_FETCHED_COLOR, .slot_stage = RDNA4X_V4_STAGE_FRAGMENT,
+        .slot_index = 2u, .offset = 4u, .size = 4u
+    };
+    uint32_t fetchMax = 0u;
+    int usesPushed = 0;
+    assert(rdna4x_v4_plan_detect_fetch(&fetchPlan, &fetchMax, &usesPushed) == 1);
+    assert(fetchMax == 3u && usesPushed == 1);
+    rdna4x_v4_stage_inputs_t fetchIn;
+    memset(&fetchIn, 0, sizeof fetchIn);
+    fetchIn.fetched_color[0] = 42u;
+    fetchIn.fetched_color[2] = 99u;
+    uint8_t fetchPush[16];
+    memset(fetchPush, 0xCC, sizeof fetchPush);
+    assert(rdna4x_v4_pack_stage_push(&fetchPlan.stages[0], &fetchIn, fetchPush, sizeof fetchPush, NULL, 0u) == 0);
+    uint32_t fc0 = 0u, fc2 = 0u;
+    memcpy(&fc0, fetchPush + 0, 4u);
+    memcpy(&fc2, fetchPush + 4, 4u);
+    assert(fc0 == 42u && fc2 == 99u);
 
     /* Constexpr sampler CI preserves reduction mode chain. */
     VkSamplerReductionModeCreateInfo red;
@@ -515,7 +570,10 @@ static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
     sc.border = 1;
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
-    sc.as = 4; /* ClampToZero overrides opaque white/black -> INT_TRANSPARENT_BLACK */
+    sc.as = 4; /* ClampToZero preserves opaque black rather than overriding it */
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    sc.border = 0; /* Explicit transparent black -> INT_TRANSPARENT_BLACK */
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
 }
@@ -651,6 +709,78 @@ static void test_128_texture_mps_push_fields_and_limit(void) {
     free(plan);
 }
 
+static void test_small_bar_bindless_budget_scaling_and_oom_halving(void) {
+    const rdna4x_v4_heap_caps_t full = rdna4x_v4_clamp_heap_caps(
+        1048576u, 1048576u, 1048576u, 1048576u, 1048576u);
+    assert(full.sampled_images == 65536u && full.storage_images == 131072u &&
+           full.samplers_per_array == 4000u && full.tex_slots == 65536u);
+    const uint64_t fullBytes = rdna4x_v4_estimate_bindless_pool_bytes(&full);
+    assert(fullBytes > (14ull << 20) && fullBytes < (16ull << 20));
+
+    /* 1. Full-BAR (>= 1 GiB) and WindowServer keep full caps unchanged. */
+    const rdna4x_v4_heap_caps_t fullBarApp =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 16ull << 30, 0);
+    assert(fullBarApp.sampled_images == full.sampled_images &&
+           fullBarApp.storage_images == full.storage_images &&
+           fullBarApp.samplers_per_array == full.samplers_per_array);
+
+    const rdna4x_v4_heap_caps_t smallBarWs =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 256ull << 20, 1);
+    assert(smallBarWs.sampled_images == full.sampled_images &&
+           smallBarWs.storage_images == full.storage_images &&
+           smallBarWs.samplers_per_array == full.samplers_per_array);
+
+    const rdna4x_v4_heap_caps_t unknownBar =
+        rdna4x_v4_scale_heap_caps_for_budget(full, 0ull, 0);
+    assert(unknownBar.sampled_images == full.sampled_images);
+
+    /* 2. Small-BAR (256 MiB) non-WS scales down to <= 1 MiB (host_vis / 256) cleanly. */
+    const uint64_t smallBarBytes = 256ull << 20;
+    const rdna4x_v4_heap_caps_t sb =
+        rdna4x_v4_scale_heap_caps_for_budget(full, smallBarBytes, 0);
+    assert(rdna4x_v4_estimate_bindless_pool_bytes(&sb) <= (smallBarBytes / 256ull));
+    assert(sb.sampled_images == 4096u && sb.tex_slots == 4096u &&
+           sb.storage_images == 8192u && sb.level_run_base == 4096u &&
+           sb.level_run_count == 256u && sb.samplers_per_array == 250u);
+
+    /* 3. OOM halving converges monotonically to safe floor (256 images/texels, 64 samplers). */
+    rdna4x_v4_heap_caps_t cur = sb;
+    uint32_t steps = 0u;
+    for (;;) {
+        rdna4x_v4_heap_caps_t next;
+        int shrunk = rdna4x_v4_halve_heap_caps(cur, &next);
+        if (!shrunk) break;
+        assert(rdna4x_v4_estimate_bindless_pool_bytes(&next) <
+               rdna4x_v4_estimate_bindless_pool_bytes(&cur));
+        assert(next.storage_images == next.tex_slots + next.level_run_count * RDNA4X_V4_LEVEL_RUN);
+        assert(next.level_run_base == next.tex_slots);
+        cur = next;
+        steps++;
+        assert(steps < 16u);
+    }
+    assert(cur.sampled_images == 256u && cur.storage_images == 256u &&
+           cur.samplers_per_array == 64u && cur.uniform_texel_bufs == 256u &&
+           cur.storage_texel_bufs == 256u);
+    assert(rdna4x_v4_estimate_bindless_pool_bytes(&cur) < (64ull << 10));
+
+    /* 4. Slot allocator limit clamping drops out-of-range free slots and preserves live next. */
+    rdna4x_v4_slot_alloc_t sa;
+    assert(rdna4x_v4_slot_alloc_init(&sa, 1024u) == 0);
+    uint32_t s1 = rdna4x_v4_slot_alloc_take(&sa);
+    uint32_t s2 = rdna4x_v4_slot_alloc_take(&sa);
+    assert(s1 == 1u && s2 == 2u);
+    rdna4x_v4_slot_alloc_clamp_limit(&sa, 256u);
+    assert(sa.limit == 256u);
+    /* Attempting to clamp below already-allocated next preserves next (no invalidation). */
+    sa.next = 300u;
+    sa.limit = 512u;
+    rdna4x_v4_slot_alloc_give(&sa, 400u);
+    rdna4x_v4_slot_alloc_give(&sa, 100u);
+    rdna4x_v4_slot_alloc_clamp_limit(&sa, 256u);
+    assert(sa.limit == 300u && sa.free_count == 1u && sa.free_list[0] == 100u);
+    rdna4x_v4_slot_alloc_destroy(&sa);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
@@ -659,6 +789,7 @@ int main(void) {
     test_arg_table_inline_bump_allocator();
     test_bicubic_int_channels_set0_push_retire_and_int_sampler();
     test_128_texture_mps_push_fields_and_limit();
+    test_small_bar_bindless_budget_scaling_and_oom_halving();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

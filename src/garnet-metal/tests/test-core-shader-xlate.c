@@ -380,6 +380,7 @@ static void test_persistent_cache_tiers_pruning_and_eviction(void) {
     assert(strstr(app_plan.cache_root, "/Library/Caches/org.garnet") != NULL);
     assert(strstr(app_plan.radv_dir, "/radv-cache/radv1111") != NULL);
     assert(strcmp(app_plan.mesa_max_size, "2G") == 0);
+    assert(strcmp(app_plan.pipecache_ro_seed, "/private/var/tmp/garnet-pipecache.bin") == 0);
     char marker[320];
     snprintf(marker, sizeof(marker), "%s/.metadata_never_index", app_plan.cache_root);
     struct stat mst;
@@ -392,7 +393,7 @@ static void test_persistent_cache_tiers_pruning_and_eviction(void) {
     assert(sb_plan.effective_budget_bytes == GM_CACHE_CLAMP_APP_BYTES);
     assert(sb_plan.drop_n1_grace == true);
     assert(strcmp(sb_plan.mesa_max_size, "128M") == 0);
-    assert(strcmp(sb_plan.pipecache_ro_seed, "/private/var/tmp/garnet-pipecache.bin") == 0);
+    assert(sb_plan.pipecache_ro_seed[0] == '\0');
 
     gm_cache_tier_plan_t crit_plan;
     assert(gm_cache_plan_tiers(false, false, false, home_dir, uc_dir, NULL,
@@ -747,6 +748,98 @@ static void test_alpha_attachment_export(void) {
     free(patched);
 }
 
+static void test_alpha_attachment_subpass_read(void) {
+    /* Fragment shader with InputAttachmentIndex 1 (Dim=SubpassData) + OpImageRead,
+     * and Location 1 output export. */
+    const uint32_t shader[] = {
+        GM_SPV_MAGIC, 0x10000, 0, 19, 0,
+        (2u<<16)|17, 1, (2u<<16)|17, 40, /* Shader, InputAttachment */
+        (3u<<16)|14, 0, 1,
+        (6u<<16)|15, 4, 14, 0x6e69616d, 0, 13,
+        (3u<<16)|16, 14, 7,
+        (4u<<16)|71, 11, 34, 0,   /* DescriptorSet 0 */
+        (4u<<16)|71, 11, 33, 0,   /* Binding 0 */
+        (4u<<16)|71, 11, 43, 1,   /* InputAttachmentIndex 1 */
+        (4u<<16)|71, 13, 30, 1,   /* Location 1 output */
+        (2u<<16)|19, 1,           /* %1 = void */
+        (3u<<16)|33, 2, 1,        /* %2 = void() */
+        (3u<<16)|22, 3, 32,       /* %3 = float */
+        (4u<<16)|23, 4, 3, 4,     /* %4 = v4float */
+        (4u<<16)|21, 5, 32, 1,    /* %5 = int */
+        (4u<<16)|23, 6, 5, 2,     /* %6 = v2int */
+        (3u<<16)|46, 6, 7,        /* %7 = ivec2(0, 0) */
+        (9u<<16)|25, 8, 3, 6, 0, 0, 0, 2, 0, /* %8 = OpTypeImage float SubpassData */
+        (4u<<16)|32, 9, 0, 8,     /* %9 = UniformConstant ptr to %8 */
+        (4u<<16)|32, 10, 3, 4,    /* %10 = Output ptr to v4float */
+        (4u<<16)|59, 9, 11, 0,    /* %11 = input attachment var */
+        (4u<<16)|59, 10, 13, 3,   /* %13 = output var */
+        (5u<<16)|54, 1, 14, 0, 2, /* OpFunction %14 */
+        (2u<<16)|248, 15,         /* OpLabel %15 */
+        (4u<<16)|61, 8, 16, 11,   /* %16 = OpLoad %8 %11 */
+        (5u<<16)|98, 4, 17, 16, 7,/* %17 = OpImageRead %4 %16 %7 */
+        (3u<<16)|62, 13, 17,      /* OpStore %13 %17 */
+        (1u<<16)|253,             /* OpReturn */
+        (1u<<16)|56,              /* OpFunctionEnd */
+    };
+
+    /* 1. Non-matching mask (bit 0 only) leaves shader untouched. */
+    size_t count = sizeof(shader) / sizeof(*shader);
+    uint32_t *patched = NULL;
+    assert(gm_spv_alpha_to_red(shader, &count, 1u, &patched));
+    assert(patched == NULL && count == sizeof(shader) / sizeof(*shader));
+
+    /* 2. Matching mask (bit 1) rewrites BOTH OpImageRead -> (0,0,0,r) AND OpReturn export. */
+    assert(gm_spv_alpha_to_red(shader, &count, 2u, &patched));
+    assert(patched != NULL);
+    /* +3 (OpConstantNull) +9 (OpVectorShuffle for read) +16 (output export). */
+    assert(count == sizeof(shader) / sizeof(*shader) + 3u + 9u + 16u);
+    gm_spv_mod_t parsed;
+    assert(gm_spv_parse(patched, count, &parsed, NULL, 0) == 0);
+    gm_spv_free(&parsed);
+
+    uint32_t zero_id = 0u, raw_read = 0u;
+    bool saw_func = false, saw_zero_before_func = false, saw_read_shuf = false;
+    for (size_t pos = 5u; pos < count; ) {
+        const uint32_t wc = patched[pos] >> 16u;
+        const uint32_t op = patched[pos] & 0xffffu;
+        if (op == 46u && patched[pos + 1u] == 4u) {
+            zero_id = patched[pos + 2u];
+            if (!saw_func) saw_zero_before_func = true;
+        }
+        if (op == 54u) saw_func = true;
+        if (op == 98u && patched[pos + 3u] == 16u) {
+            raw_read = patched[pos + 2u];
+            assert(raw_read != 17u);
+            const uint32_t *shuf = patched + pos + wc;
+            assert(shuf[0] == ((9u << 16u) | 79u));
+            assert(shuf[1] == 4u && shuf[2] == 17u);
+            assert(shuf[3] == zero_id && shuf[4] == raw_read);
+            assert(shuf[5] == 0u && shuf[6] == 1u && shuf[7] == 2u && shuf[8] == 4u);
+            saw_read_shuf = true;
+        }
+        pos += wc;
+    }
+    assert(saw_zero_before_func && zero_id >= 19u && raw_read >= 19u && saw_read_shuf);
+    free(patched);
+
+    /* 3. Read-only subpassLoad (input attachment 1, output at location 0): only read is swizzled. */
+    uint32_t ro_shader[sizeof(shader) / sizeof(*shader)];
+    memcpy(ro_shader, shader, sizeof(shader));
+    /* Change OpDecorate %13 Location 1 -> Location 0. */
+    for (size_t pos = 5u; pos < sizeof(ro_shader) / sizeof(*ro_shader); pos += ro_shader[pos] >> 16u) {
+        if ((ro_shader[pos] & 0xffffu) == 71u && ro_shader[pos + 1u] == 13u && ro_shader[pos + 2u] == 30u) {
+            ro_shader[pos + 3u] = 0u;
+        }
+    }
+    count = sizeof(ro_shader) / sizeof(*ro_shader);
+    patched = NULL;
+    assert(gm_spv_alpha_to_red(ro_shader, &count, 2u, &patched));
+    assert(patched != NULL && count == sizeof(ro_shader) / sizeof(*ro_shader) + 3u + 9u);
+    assert(gm_spv_parse(patched, count, &parsed, NULL, 0) == 0);
+    gm_spv_free(&parsed);
+    free(patched);
+}
+
 static void test_storage_alpha(const char *dump_path) {
     /* Read descriptor zero and store that value to descriptor one of the same array. */
     const uint32_t shader[] = {
@@ -805,9 +898,90 @@ static void test_storage_alpha(const char *dump_path) {
     free(out);
 }
 
+static void test_memcache_v4_parsed_cache_and_eviction(void) {
+    gm_xlate_memcache_t mc;
+    gm_xlate_memcache_init(&mc, 4096u);
+
+    char sha1[65], sha2[65], sha3[65];
+    make_sha64(sha1, 101u);
+    make_sha64(sha2, 202u);
+    make_sha64(sha3, 303u);
+
+    /* Minimal valid SPIR-V header (magic, version, gen, bound=1, schema=0). */
+    const uint32_t spv_words[5] = { 0x07230203u, 0x00010500u, 0u, 1u, 0u };
+    static const char meta_80[] =
+        "{\"abi_version\":4,\"bind_plan\":{"
+        "\"push_window\":256,\"push_range_offset\":0,\"push_range_size\":80,"
+        "\"push_stage_mask\":32,\"uses_bindless_heap\":1,"
+        "\"set0\":[],"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main_kernel\","
+        "\"required_subgroup_size\":32,\"argument_table_size\":0,\"has_tail_word\":0,"
+        "\"tail_word\":0,\"push_offset\":0,\"push_size\":80,\"spec\":[],\"push\":[]}],"
+        "\"vertex_bindings\":[],\"vertex_attributes\":[]"
+        "}}";
+    static const char meta_96[] =
+        "{\"abi_version\":4,\"bind_plan\":{"
+        "\"push_window\":256,\"push_range_offset\":0,\"push_range_size\":96,"
+        "\"push_stage_mask\":32,\"uses_bindless_heap\":0,"
+        "\"set0\":[],"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main_kernel\","
+        "\"required_subgroup_size\":32,\"argument_table_size\":0,\"has_tail_word\":0,"
+        "\"tail_word\":0,\"push_offset\":0,\"push_size\":96,\"spec\":[],\"push\":[]}],"
+        "\"vertex_bindings\":[],\"vertex_attributes\":[]"
+        "}}";
+
+    assert(!gm_xlate_memcache_contains(&mc, sha1));
+    assert(gm_xlate_memcache_put(&mc, sha1,
+                                 (const uint8_t *)spv_words, sizeof(spv_words),
+                                 (const uint8_t *)meta_80, sizeof(meta_80) - 1u) == 0);
+    assert(gm_xlate_memcache_contains(&mc, sha1));
+
+    /* Optional output pointers in gm_xlate_memcache_get can be NULL cleanly. */
+    uint8_t *only_meta = NULL;
+    size_t only_meta_len = 0u;
+    assert(gm_xlate_memcache_get(&mc, sha1, NULL, NULL, &only_meta, &only_meta_len, NULL, 0u) == 1);
+    assert(only_meta != NULL && only_meta_len == sizeof(meta_80) - 1u);
+    free(only_meta);
+
+    /* First get_or_parse_v4 parses & populates memcache parsed_v4; second hits directly. */
+    rdna4x_v4_bind_plan_t plan;
+    bool needs_json = false, hit = false;
+    uint32_t ro_slots = 0u;
+    char err[128] = "";
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(!hit && plan.abi_version == 4u && plan.push_range_size == 80u && needs_json);
+
+    memset(&plan, 0, sizeof(plan));
+    needs_json = false;
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(hit && plan.abi_version == 4u && plan.push_range_size == 80u && needs_json);
+
+    /* Overwriting sha1 invalidates cached parsed_v4 and frees old parsed state cleanly. */
+    assert(gm_xlate_memcache_put(&mc, sha1,
+                                 (const uint8_t *)spv_words, sizeof(spv_words),
+                                 (const uint8_t *)meta_96, sizeof(meta_96) - 1u) == 0);
+    memset(&plan, 0, sizeof(plan));
+    needs_json = true;
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(!hit && plan.push_range_size == 96u && !needs_json);
+
+    /* Evict sha1 by inserting two larger blobs exceeding the 4096-byte cap. */
+    uint8_t *big = (uint8_t *)malloc(2200u);
+    assert(big != NULL);
+    memset(big, 0x3cu, 2200u);
+    assert(gm_xlate_memcache_put(&mc, sha2, big, 2200u, NULL, 0u) == 0);
+    assert(gm_xlate_memcache_put(&mc, sha3, big, 2200u, NULL, 0u) == 0);
+    free(big);
+    assert(!gm_xlate_memcache_contains(&mc, sha1));
+    assert(gm_xlate_memcache_contains(&mc, sha3));
+
+    gm_xlate_memcache_destroy(&mc);
+}
+
 int main(int argc, char **argv) {
     test_storage_alpha(argc == 2 ? argv[1] : NULL);
     test_alpha_attachment_export();
+    test_alpha_attachment_subpass_read();
     test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();
     test_coalescer_timed_deadline_and_slot_reclaim();
@@ -817,6 +991,7 @@ int main(int argc, char **argv) {
     test_persistent_cache_tiers_pruning_and_eviction();
     test_single_parse_modpool_concurrency_and_lru();
     test_safari_fsync_atomic_cache_and_ro_fallback();
+    test_memcache_v4_parsed_cache_and_eviction();
     printf("PASS test-core-shader-xlate\n");
     return 0;
 }

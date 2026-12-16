@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build.sh - Modular build script for GarnetMetal.bundle.
 # Compatible with both zsh (invoked by tools/rdna4/build-all.sh) and bash.
-# Compiles the Pure C11 Core and PM4 modules alongside the GarnetMetal
+# Compiles the Core C and PM4 modules alongside the GarnetMetal
 # Objective-C compilation units, stages Contents/Resources/{libvulkan_radeon,
 # libgarnetxlate}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.
@@ -147,6 +147,7 @@ ${SCRIPT_DIR}/core/gm_texture_format.c
 ${SCRIPT_DIR}/core/gm_surface_display.c
 ${SCRIPT_DIR}/core/gm_shader_xlate.c
 ${SCRIPT_DIR}/core/gm_pipeline_core.c
+${SCRIPT_DIR}/core/gm_mlx_wmma.c
 ${SCRIPT_DIR}/core/gm_binding_encode.c
 ${SCRIPT_DIR}/core/gm_draw_dirty.c
 ${SCRIPT_DIR}/core/gm_command_sched.c
@@ -162,6 +163,7 @@ ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
 ${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c
+${REPO_ROOT}/src/garnet-fx/garnet_fx_loader.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"
@@ -184,6 +186,7 @@ ${SCRIPT_DIR}/garnet_command_buffer.m
 ${SCRIPT_DIR}/garnet_counters.m
 ${SCRIPT_DIR}/garnet_logstate.m
 ${SCRIPT_DIR}/garnet_render_encoder.m
+${SCRIPT_DIR}/garnet_mlx_wmma.m
 ${SCRIPT_DIR}/garnet_compute_blit_encoder.m
 ${SCRIPT_DIR}/garnet_arguments.m
 ${SCRIPT_DIR}/garnet_argument_encoder.m
@@ -204,6 +207,8 @@ ${SCRIPT_DIR}/garnet_mtl4_cmd.m
 ${SCRIPT_DIR}/garnet_mtl4_enc.m
 ${SCRIPT_DIR}/garnet_mtl4_compiler.m
 ${SCRIPT_DIR}/garnet_mtl4_ml.m
+${SCRIPT_DIR}/garnet_metalfx.m
+${SCRIPT_DIR}/garnet_fsr3_metal.m
 EOF
 
 if [ -f "${SCRIPT_DIR}/garnet_video_device.m" ]; then
@@ -211,10 +216,6 @@ if [ -f "${SCRIPT_DIR}/garnet_video_device.m" ]; then
 elif [ -n "${VT_LIB}" ]; then
     echo "ERROR: VT_LIB is set (${VT_LIB}) but ${SCRIPT_DIR}/garnet_video_device.m is missing" >&2
     exit 1
-fi
-if [ "${FSR3_ENABLED}" = "1" ]; then
-    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_fx_loader.c" >> "${CORE_LIST}"
-    printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"
 fi
 
 arch_opt_flags() {
@@ -323,19 +324,19 @@ build_arch() {
                     -o "${GM_OBJDIR}/garnet_fsr3_${effect}.o"
             ' _ "${effect}"
         done
-        for ml_src in garnet_mlfg garnet_mlfg_weights; do
-            sh -c '
-                set -eu
-                ml_src="$1"
-                # shellcheck disable=SC2086
-                exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
-                    -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
-                    -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
-                    -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
-                    -o "${GM_OBJDIR}/${ml_src}.o"
-            ' _ "${ml_src}"
-        done
     fi
+    for ml_src in garnet_mlfg garnet_mlfg_weights; do
+        sh -c '
+            set -eu
+            ml_src="$1"
+            # shellcheck disable=SC2086
+            exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
+                -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
+                -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
+                -o "${GM_OBJDIR}/${ml_src}.o"
+        ' _ "${ml_src}"
+    done
 
     xargs -P "${JOBS}" -n 1 sh -c '
         set -eu
@@ -398,10 +399,7 @@ build_arch() {
         -Wl,-rpath,@loader_path \
         -framework Foundation -framework Metal -framework IOSurface \
         -framework IOKit -framework CoreFoundation -framework QuartzCore \
-        -framework CoreVideo -lpthread -ldl
-    if [ "${FSR3_ENABLED}" = "1" ]; then
-        set -- "$@" -lc++ -framework MetalFX
-    fi
+        -framework CoreVideo -lpthread -ldl -lc++ -framework MetalFX
     if command -v garnet_opt_run_timed >/dev/null 2>&1; then
         garnet_opt_run_timed "GarnetMetal.${arch}" clang "$@" -o "${out_bin}"
     else

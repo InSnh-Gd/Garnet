@@ -120,7 +120,7 @@ volatile uint32_t gLocksReady { 0u };
 
 void ensure_fence_windows_locked() {
     if (gFenceWinBaseMc != 0ull || !gCtx || !gCtx->dev) return;
-    // Reserve RDNA4N_FENCE_SLOTS (16) GART pages per session slot (64 * 16 = 1024 pages = 4 MiB)
+    // Reserve RDNA4N_FENCE_SLOTS (16) GART pages per session slot (256 * 16 = 4096 pages = 16 MiB)
     // so every session owns a fixed, stable GART fence window across VMID rebinds.
     const uint64_t totalPages = static_cast<uint64_t>(kMaxSessions) *
                                 static_cast<uint64_t>(RDNA4N_FENCE_SLOTS);
@@ -1029,7 +1029,6 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     __atomic_store_n(&chosen->guilty, false, __ATOMIC_RELEASE);
     chosen->lastFaultAddr = 0ull;
     chosen->lastFaultProt = 0u;
-    chosen->hasScanout = false;
     chosen->appKey     = 0ull;
     chosen->nblk       = 0u;
     chosen->pagesInBlk = 4u;
@@ -1249,16 +1248,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
         s->sdmaDirectVmid = 0u;
     }
 
-    // 2. Restore primary scanout console if this session acquired it.
-    if (s->hasScanout) {
-        uint64_t relOut[2] {};
-        if (sessId != 0u) {
-            (void)rdna4dcn::scanRelease(how ? how : "close", relOut, sessId);
-        }
-        s->hasScanout = false;
-    }
-
-    // 3. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
+    // 2. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
     if (gCtx && s->emittedVcn != 0ull) {
         const kern_return_t vrel = vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
         if (vrel != kIOReturnSuccess) {
@@ -1330,7 +1320,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
         gart_reset_all_fence_slots(s);
     }
     const uint32_t relMode = mustLeak ? kRelLeak : kRelClosing;
-    session_release_all_bos(s, relMode);
+    DetachedSysMem *detachedList = nullptr;
+    uint32_t detachedCount = 0u;
+    uint32_t detachedCap = 0u;
+    session_release_all_bos(s, relMode, &detachedList, &detachedCount, &detachedCap);
 
     // 8. Release (or quarantine/leak) page-table blocks, heap tables, and per-session RO seqno page.
     pt_release_session_blocks(s, mustLeak);
@@ -1351,10 +1344,14 @@ void n1c_close(const N1cRef &ref, const char *how) {
     // (s->open/s->ws/gWsSlot) ONLY under gSessionTableLock so concurrent n1c_open()
     // cannot reuse the slot before teardown finishes.
     __atomic_store_n(&s->id, 0u, __ATOMIC_RELEASE);
+    const int32_t closingPid = s->ownerPid;
     s->ownerPid = 0;
     __atomic_store_n(&s->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&s->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
     IOLockUnlock(s->lock);
+
+    // Complete persistent IODMACommand mappings & descriptors strictly OUTSIDE s->lock (Rank 1).
+    detached_sys_release_list(detachedList, detachedCount, detachedCap);
 
     {
         ScopedLock tbl(gSessionTableLock);
@@ -1368,9 +1365,12 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: drain any remaining timeline
-    //    syncobj waiters/jobs/handles.
+    //    syncobj waiters/jobs/handles and flush same-task retired IOAccel VRAM pool entries.
     if (sessId != 0u) {
         gTimelineMgr.drainSession(sessTok);
+    }
+    if (closingPid > 0) {
+        ioaccel_res::flush_recycle_pool_pid(closingPid);
     }
 
     if (mustLeak) {
@@ -1478,7 +1478,10 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->vram_hi_total  = gmc.vram_alloc_hi.size();
     o->vram_hi_free   = hiFree;
     o->gtt_cap        = gttLim.cap;
-    o->gtt_used       = s->gttBytes;
+    {
+        ScopedLock pool(gVramPoolLock);
+        o->gtt_used = rdna4native::g2::gtt_reported_used(gSysHeldBytes, gSysPendingBytes, gttLim.cap);
+    }
     o->gtt_max_bo     = gttLim.maxBo;
     o->pt_cap         = kPtCap;
     o->pt_used        = static_cast<uint64_t>(s->ptPages) * kPage;
@@ -1527,10 +1530,11 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->reserved[1] = static_cast<uint32_t>(wc >> 32);
     o->reserved[2] = RDNA4N_ABI_MINOR;
     const uint64_t vramCap = app_vram_cap_bytes();
+    const uint64_t visCap  = app_vis_cap_bytes();
     const uint64_t held    = __atomic_load_n(&gAppVramHeld, __ATOMIC_RELAXED);
-    const uint64_t capAvail = (vramCap > held) ? (vramCap - held) : 0ull;
-    const uint64_t poolFree = visFree + hiFree;
-    const uint64_t avail    = capAvail < poolFree ? capAvail : poolFree;
+    const uint64_t visHeld = __atomic_load_n(&gAppVisHeld, __ATOMIC_RELAXED);
+    const uint64_t avail   = rdna4native::g4::app_budget_avail(
+        vramCap, held, visCap, visHeld, visFree, hiFree);
     if (!s->ws && multi_on()) {
         o->reserved[RDNA4N_INFO_R_BUDGET_FLAGS]    = RDNA4N_BUDGET_VALID | (s->isApp ? RDNA4N_BUDGET_APP : 0u);
         o->reserved[RDNA4N_INFO_R_BUDGET_CAP_LO]   = static_cast<uint32_t>(vramCap & 0xFFFFFFFFull);
@@ -2080,6 +2084,7 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         if (s->open) {
             s->boundVmid = 0u;
             ++s->tlbSeq;
+            rdna4native::g2::gfx_qos_reset(s->gfxQos);
             garnet_vcn_ib_ring_reset(&s->videoIbRing);
             // Re-bind live GTT user-fence slots into this session's GART fence window.
             if (s->fWindowMc != 0ull && s->boUsed && s->bo) {

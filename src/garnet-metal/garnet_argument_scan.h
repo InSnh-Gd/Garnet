@@ -988,8 +988,9 @@ typedef struct {
  * via -contents without didModifyRange: and remain on direct word scanning. */
 static inline bool rdna4_as_buffer_can_use_epoch_cache(uint8_t storage,
                                                        bool host_read_only,
-                                                       bool has_active_gpu_writer) {
-    if (has_active_gpu_writer) return false;
+                                                       bool has_active_gpu_writer,
+                                                       bool host_imported) {
+    if (has_active_gpu_writer || host_imported) return false;
     return host_read_only || storage == RDNA4_AS_STORAGE_MANAGED;
 }
 

@@ -1,12 +1,18 @@
-name: Bug report
-description: Report a crash, kernel panic, visual glitch, or functional defect in Garnet.
+name: Bug Report
+description: Report a crash, kernel panic, black screen, display glitch, or driver issue in Garnet.
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Before filing a bug report, check the Known Limits section in `README.md` and export a diagnostic bundle with `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz` (or via **Garnet.app -> Status & Denylist**).
+        Before filing a bug report, check the Known Limits section in `README.md` and complete every required field so maintainers can reproduce and diagnose the issue across GPU SKUs, BAR configurations, and BootKC/AuxKC setups.
+
+        **Diagnostics are required for driver, display, and crash reports.** Export a diagnostics archive from **Garnet.app -> Status & Denylist** or run:
+        ```sh
+        garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz
+        ```
+        Attach `garnet-diag.tar.gz` and any relevant `~/Library/Logs/DiagnosticReports/*.ips` or `/Library/Logs/Garnet/` logs directly in the Diagnostics field below.
 
   - type: dropdown
     id: channel
@@ -15,6 +21,7 @@ body:
       description: Which release branch or package channel are you running?
       options:
         - stable (main release)
+        - beta (pre-release)
         - cutting-edge (rolling pre-release)
         - rc (release candidate)
         - local source build
@@ -24,86 +31,110 @@ body:
   - type: input
     id: garnet_version
     attributes:
-      label: Garnet version and build UUID
-      description: Output of `garnetctl status` (version string, commit SHA, or `Garnet,BuildUUID`).
-      placeholder: "e.g. 0.3.0-ce.20261210.9d7b23a"
+      label: Garnet version, commit, and build UUID
+      description: Release tag (e.g., v0.2.7b1), output of `garnetctl status` (`Garnet,BuildUUID`), or git commit SHA.
+      placeholder: "e.g., v0.2.7b1 or 0.3.0-ce.20261217.9d7b23a"
+    validations:
+      required: true
+
+  - type: input
+    id: macos_build
+    attributes:
+      label: macOS version & build (sw_vers)
+      description: Output of `sw_vers` (ProductVersion and BuildVersion).
+      placeholder: "macOS 26.x (Build ...)"
     validations:
       required: true
 
   - type: dropdown
     id: gpu_sku
     attributes:
-      label: GPU model (PCI ID)
+      label: GPU SKU (PCI ID)
       options:
         - Radeon RX 9060 XT 16 GB (1002:7590)
         - Radeon RX 9060 XT 8 GB (1002:7590)
+        - Radeon RX 9060 8 GB (1002:7590)
         - Radeon RX 9070 XT 16 GB (1002:7550)
         - Radeon RX 9070 16 GB (1002:7550)
         - Radeon RX 9070 GRE 12 GB (1002:7550)
-        - Radeon AI PRO R9700 32 GB (1002:7551)
+        - Radeon AI PRO R9700 / R9700S 32 GB (1002:7551)
         - Multi-GPU / Other (describe below)
-    validations:
-      required: true
-
-  - type: input
-    id: macos_version
-    attributes:
-      label: macOS version and build number
-      description: Run `sw_vers` and paste both `ProductVersion` and `BuildVersion`.
-      placeholder: "e.g. macOS 26.x (BuildVersion from sw_vers)"
     validations:
       required: true
 
   - type: dropdown
     id: install_mode
     attributes:
-      label: Install and signing mode
+      label: Install & SIP mode
       options:
-        - AuxKC + AMFIAnchor (AMFI enabled)
-        - AuxKC + Legacy (amfi=0x80)
-        - BootKC Full SIP (OpenCore EFI/OC/Kexts)
-        - Custom / developer manual install
+        - BootKC — Full SIP (0x00000000)
+        - BootKC — FS-SIP / SIP unlocked
+        - AuxKC + AMFIAnchor (SIP 0x0003, AMFI enabled)
+        - AuxKC + Legacy (SIP 0x0003, amfi=0x80)
+        - Source / custom build
     validations:
       required: true
 
   - type: dropdown
-    id: bar_mode
+    id: bar_size
     attributes:
-      label: PCIe BAR mode
+      label: ReBAR / BAR0 size
       options:
-        - Full-BAR (Above 4G Decoding + Re-Size BAR enabled)
-        - 256 MiB Small-BAR
+        - Full-BAR (8 GiB / 16 GiB / 32 GiB via BIOS ReBAR or GarnetPCIBarCompat.kext)
+        - Small-BAR (256 MiB BAR0)
         - Unknown
     validations:
       required: true
 
   - type: textarea
-    id: description
+    id: display_setup
     attributes:
-      label: What happened and how to reproduce it
-      description: Include exact steps, affected application(s), display resolution/refresh rate, and whether the issue happens consistently or intermittently.
+      label: Monitor & display connection
+      description: List connector(s) (DP 2.1 / DP 1.4 / HDMI 2.1, single or dual display), resolution, refresh rate, HiDPI scaling, and HDR10 / VRR state.
+      placeholder: "e.g., Display 0: DP 2.1 3840x2160 @ 160Hz, HDR10 on, VRR standby; Display 1: none"
+    validations:
+      required: true
+
+  - type: textarea
+    id: boot_args_env
+    attributes:
+      label: Custom boot-args or environment variables
+      description: List any non-default `garnet-*` boot arguments or `GARNET_*` environment variables (leave blank if all defaults).
+      placeholder: "None (all defaults)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps & observed behavior
+      description: Describe what happened, what you expected instead, and exact steps to reproduce (cold boot, S3 sleep/wake, display hotplug, specific app, etc.).
       placeholder: |
         1. Boot macOS with ...
-        2. Launch ...
-        3. Observed behavior vs expected behavior ...
+        2. Launch ... / connect secondary display ...
+        3. Observed: ...
+        Expected: ...
     validations:
       required: true
 
   - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostics (`garnetctl verify` / `garnetctl status` / crash or panic logs)
-      description: Paste `garnetctl verify` output or attach the archive generated by `garnetctl export-diag`. Remove any personal identifiers before uploading.
-      render: text
+      label: Diagnostics (`garnetctl verify` / `garnetctl export-diag` / crash or panic logs)
+      description: |
+        Drag and drop `garnet-diag.tar.gz` (from `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`) and any matching `~/Library/Logs/DiagnosticReports/*.ips` or `/Library/Logs/Garnet/` logs here.
+      placeholder: "Attach garnet-diag.tar.gz and any .ips / kernel panic logs here."
     validations:
       required: true
 
   - type: checkboxes
     id: checklist
     attributes:
-      label: Pre-submission checks
+      label: Pre-submission checklist
       options:
-        - label: I tested on bare-metal x86_64 macOS (not inside a VM or on Apple Silicon).
+        - label: I tested on bare-metal x86_64 macOS with OpenCore (not inside a VM or on Apple Silicon).
           required: true
-        - label: I attached or pasted `garnetctl verify` / `garnetctl export-diag` or kernel panic logs.
+        - label: I attached `garnetctl export-diag` output and relevant `.ips` / panic logs (or explained why export was impossible, e.g., early boot hang).
+          required: true
+        - label: I searched existing issues to confirm this is not a duplicate.
           required: true

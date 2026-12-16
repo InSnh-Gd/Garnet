@@ -265,7 +265,7 @@ gm_pm4_status_t gm_pm4_ws2d_can_handle(const gm_pm4_ws2d_pass_desc_t *pass,
     return GM_PM4_OK;
 }
 
-/* ---- SDMA copy & DCN direct scanout metadata planner ---- */
+/* ---- SDMA copy metadata planner ---- */
 gm_pm4_status_t gm_pm4_ws2d_plan_present(const gm_pm4_ws2d_pass_desc_t *pass,
                                          gm_pm4_ws2d_present_meta_t *out_meta) {
     if (!pass || !out_meta) return GM_PM4_ERR_INVALID_ARG;
@@ -292,32 +292,6 @@ gm_pm4_status_t gm_pm4_ws2d_plan_present(const gm_pm4_ws2d_pass_desc_t *pass,
             out_meta->need_sdma_gcr_rinse = true;
             out_meta->sdma_gcr_cntl = GM_PM4_WS2D_SDMA_GCR_CNTL;
         }
-    }
-
-    /* Check DCN direct scanout eligibility (RDNA4N_SEL_SCAN_REGISTER / SCAN_PRESENT).
-     * DCN ARGB2101010 uses BGRA bit order (MTLPixelFormatBGR10A2Unorm = 94), NEVER RGB10A2 (90). */
-    uint32_t scan_fmt = 0u;
-    if (pass->dst_mtl_format == GM_MTL_FMT_BGRA8_UNORM ||
-        pass->dst_mtl_format == GM_MTL_FMT_BGRA8_SRGB) {
-        scan_fmt = RDNA4N_SCAN_FMT_ARGB8888;
-    } else if (pass->dst_mtl_format == GM_MTL_FMT_BGR10A2_UNORM) {
-        scan_fmt = RDNA4N_SCAN_FMT_ARGB2101010;
-    }
-
-    if (scan_fmt != 0u &&
-        pass->dst_bo_handle != 0u &&
-        pass->dst_swizzle_mode == 0u &&
-        pass->dst_pitch_bytes >= pass->dst_width * 4u &&
-        (pass->dst_pitch_bytes & 255u) == 0u &&
-        (pass->dst_bo_offset & 255ull) == 0ull) {
-        out_meta->scanout_eligible = true;
-        out_meta->scan_reg.handle      = pass->dst_bo_handle;
-        out_meta->scan_reg.reserved0   = 0u;
-        out_meta->scan_reg.offset      = pass->dst_bo_offset;
-        out_meta->scan_reg.pitch_bytes = pass->dst_pitch_bytes;
-        out_meta->scan_reg.height      = pass->dst_height;
-        out_meta->scan_reg.width       = pass->dst_width;
-        out_meta->scan_reg.format      = scan_fmt;
     }
     return GM_PM4_OK;
 }

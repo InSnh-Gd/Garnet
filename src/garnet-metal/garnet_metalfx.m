@@ -6,7 +6,63 @@
 #include <mach/mach_time.h>
 #import <simd/simd.h>
 #import <MetalFX/MTLFXTemporalScaler.h>
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
 #import <MetalFX/MTLFXFrameInterpolator.h>
+#else
+API_AVAILABLE(macos(26.0))
+@interface MTLFXFrameInterpolatorDescriptor : NSObject <NSCopying>
+@property (nonatomic) MTLPixelFormat colorTextureFormat;
+@property (nonatomic) MTLPixelFormat outputTextureFormat;
+@property (nonatomic) MTLPixelFormat depthTextureFormat;
+@property (nonatomic) MTLPixelFormat motionTextureFormat;
+@property (nonatomic) MTLPixelFormat uiTextureFormat;
+@property (nonatomic) NSUInteger inputWidth;
+@property (nonatomic) NSUInteger inputHeight;
+@property (nonatomic) NSUInteger outputWidth;
+@property (nonatomic) NSUInteger outputHeight;
+@property (nonatomic, strong, nullable) id scaler;
+@end
+
+API_AVAILABLE(macos(26.0))
+@protocol MTLFXFrameInterpolator <NSObject>
+@property (nonatomic, readonly) MTLTextureUsage colorTextureUsage;
+@property (nonatomic, readonly) MTLTextureUsage outputTextureUsage;
+@property (nonatomic, readonly) MTLTextureUsage depthTextureUsage;
+@property (nonatomic, readonly) MTLTextureUsage motionTextureUsage;
+@property (nonatomic, readonly) MTLTextureUsage uiTextureUsage;
+@property (nonatomic, readonly) MTLPixelFormat colorTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat depthTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat motionTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat outputTextureFormat;
+@property (nonatomic, readonly) MTLPixelFormat uiTextureFormat;
+@property (nonatomic, readonly) NSUInteger inputWidth;
+@property (nonatomic, readonly) NSUInteger inputHeight;
+@property (nonatomic, readonly) NSUInteger outputWidth;
+@property (nonatomic, readonly) NSUInteger outputHeight;
+@property (nonatomic, strong, nullable) id<MTLTexture> colorTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> prevColorTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> depthTexture;
+@property (nonatomic, strong, nullable) id<MTLTexture> motionTexture;
+@property (nonatomic) float motionVectorScaleX;
+@property (nonatomic) float motionVectorScaleY;
+@property (nonatomic) float deltaTime;
+@property (nonatomic) float nearPlane;
+@property (nonatomic) float farPlane;
+@property (nonatomic) float fieldOfView;
+@property (nonatomic) float aspectRatio;
+@property (nonatomic, strong, nullable, setter=setUITexture:) id<MTLTexture> uiTexture;
+@property (nonatomic) float jitterOffsetX;
+@property (nonatomic) float jitterOffsetY;
+@property (nonatomic, getter=isUITextureComposited, setter=setIsUITextureComposited:) BOOL uiTextureComposited;
+@property (nonatomic) BOOL shouldResetHistory;
+@property (nonatomic, strong, nullable) id<MTLTexture> outputTexture;
+@property (nonatomic, strong, nullable) id<MTLFence> fence;
+@property (nonatomic, getter=isDepthReversed) BOOL depthReversed;
+@property (nonatomic) simd_float4x4 viewToClipMatrix;
+@property (nonatomic) simd_float4x4 worldToViewMatrix;
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+@end
+#endif
 #if __has_include(<MetalFX/MTLFXTemporalDenoisedScaler.h>)
 #import <MetalFX/MTLFXTemporalDenoisedScaler.h>
 #define GARNET_HAS_DENOISED_FX 1

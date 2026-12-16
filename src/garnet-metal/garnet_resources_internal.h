@@ -56,6 +56,7 @@ GARNET_INTERNAL_EXTERN RDNA4VramSurfState RDNA4VS;
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL dedicated, VkBuffer b, VkImage i, RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_private_fill_align(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_reused_ex(RDNA4Mem *m, BOOL preferGpu, BOOL *outUsedGpu);
 GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_reused(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_drain(void);
@@ -81,5 +82,6 @@ GARNET_INTERNAL_EXTERN void rdna4_vs_wait_flush_done(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_put(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_shadow_fence_release(uint64_t exportToken);
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym);
+GARNET_INTERNAL_EXTERN size_t gm_host_ptr_readable_extent(const void *ptr, size_t len);
 
 #endif /* GARNET_RESOURCES_INTERNAL_H */

@@ -644,7 +644,10 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
         if ([t rdna4DispImgOnly]) (void)[self->_cb rdna4IOFirstTouch:t];
         if (([t rdna4IsIOS] || [t rdna4DispImgOnly]) && writable) {
             [self->_cb rdna4IOWritten:t];
-            [self->_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
+        } else if (writable && t) {
+            RDNA4Texture *wroot = t;
+            while (wroot->_parentTex) wroot = wroot->_parentTex;
+            if (wroot->_parentBuf) [self->_cb rdna4IOWritten:t];
         }
         [self rdna4Need:t layout:l];
     };
@@ -991,7 +994,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     rdna4_dgc_preprocess_barrier(cmd);
 
     void (^needTex)(RDNA4Texture *, VkImageLayout, BOOL) = ^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-        rdna4_ios_usek(self->_cb, t, YES, writable, RDNA4DF_W_COMPUTE);
+        (void)rdna4_ios_touch(self->_cb, t, YES, writable, nil);
         rdna4_tex_to([self->_cb vk], t, l);
     };
 

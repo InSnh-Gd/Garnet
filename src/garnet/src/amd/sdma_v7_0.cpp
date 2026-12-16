@@ -15,6 +15,7 @@
 #include "amdgpu_smu.h"
 #include "garnet_gfxoff_pure.h"
 #include "nbif_v6_3_1.h"
+#include "sdma_gcr.h"
 #include "sdma_user_ring_pure.h"
 
 #define SDMA_LOG(fmt, ...) AMDGPU_LOG("sdma", fmt, ##__VA_ARGS__)
@@ -367,51 +368,180 @@ kern_return_t sdma_ring_test(const DeviceContext &dev, SDMAInstance &inst, uint6
     return kIOReturnTimeout;
 }
 
+kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &inst,
+                                     const SDMALinearCopyOp *ops, uint32_t count,
+                                     uint64_t timeout_us) {
+    if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
+    if (!ops || count == 0u) return kIOReturnBadArgument;
+
+    // Pre-validate every op before mutating ring contents or inst.wptr.
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (ops[i].byte_count == 0u || ops[i].byte_count > kSDMACopyLinearMaxBytes) {
+            return kIOReturnBadArgument;
+        }
+    }
+
+    // Leave ample ring headroom: pre/post 5-dword GCR_REQ + 8-dword COPY_LINEAR * chunk + 4-dword FENCE.
+    const uint32_t maxOpsPerKick = rdna4_sdma_linear_batch_max_ops(inst.ring_size_dwords);
+    constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
+
+    uint32_t idx = 0u;
+    while (idx < count) {
+        uint32_t chunk = count - idx;
+        if (chunk > maxOpsPerKick) chunk = maxOpsPerKick;
+
+        sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
+        const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
+        const uint64_t savedWptr = inst.wptr;
+
+        uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+        const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+        if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+            sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
+        }
+
+        for (uint32_t i = 0u; i < chunk; ++i) {
+            const SDMALinearCopyOp &op = ops[idx + i];
+            const uint32_t pkt[8] = {
+                SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
+                    SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
+                    SDMA_PKT_HEADER_CPV(1),
+                op.byte_count - 1u,
+                0u,
+                static_cast<uint32_t>(op.src_bus),
+                static_cast<uint32_t>(op.src_bus >> 32),
+                static_cast<uint32_t>(op.dst_bus),
+                static_cast<uint32_t>(op.dst_bus >> 32),
+                0u,
+            };
+            if (sdma_ring_write(dev, inst, pkt, 8u) != 8u) {
+                inst.wptr = savedWptr;
+                return kIOReturnNoSpace;
+            }
+        }
+        if (sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
+        }
+        const uint32_t fencePkt[4] = {
+            sdma_fence_header(),
+            static_cast<uint32_t>(fenceGpu),
+            static_cast<uint32_t>(fenceGpu >> 32),
+            kFenceValue,
+        };
+        if (sdma_ring_write(dev, inst, fencePkt, 4u) != 4u) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
+        }
+
+        const kern_return_t kr = sdma_kick_doorbell(dev, inst);
+        if (kr != kIOReturnSuccess) {
+            inst.wptr = savedWptr;
+            return kr;
+        }
+
+        uint64_t elapsed = 0;
+        bool retired = false;
+        while (true) {
+            if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
+                retired = true;
+                break;
+            }
+            if (elapsed >= timeout_us) break;
+            if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
+            else                 { IOSleep(1);  elapsed += 1000u; }
+        }
+        if (!retired) {
+            inst.doorbell_test_passed = false;
+            inst.unresolved_fence     = true;
+            inst.dma_unconfirmed      = true;
+            return kIOReturnTimeout;
+        }
+        idx += chunk;
+    }
+    amdgpu_hdp_invalidate(dev);
+    return kIOReturnSuccess;
+}
+
 kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst,
                                     uint64_t src_bus, uint64_t dst_bus,
                                     uint32_t byte_count, uint64_t timeout_us) {
-    if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
-    if (byte_count == 0u || byte_count > kSDMACopyLinearMaxBytes) return kIOReturnBadArgument;
+    const SDMALinearCopyOp op { src_bus, dst_bus, byte_count };
+    return sdma_copy_linear_batch(dev, inst, &op, 1u, timeout_us);
+}
 
+kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance &inst,
+                                         const SDMATiledSubWindowOp &op,
+                                         uint64_t timeout_us) {
+    if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
+
+    uint32_t pkt[kSDMA7TiledSwDccDwords] {};
+    uint32_t pktDwords = 0u;
+    if (!build_sdma7_tiled_sub_window_pkt_ex(op, pkt, &pktDwords) || pktDwords == 0u) {
+        return kIOReturnBadArgument;
+    }
+
+    constexpr uint32_t kFenceValue = 0xDEC0711Eu;
     sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
     const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
-    constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
+    const uint64_t savedWptr = inst.wptr;
 
-    uint32_t pkt[16];
-    uint32_t n = 0;
-    pkt[n++] = SDMA_PKT_HEADER_OP(SDMA_OP_COPY)
-             | SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR)
-             | SDMA_PKT_HEADER_CPV(1);
-    pkt[n++] = byte_count - 1u;
-    pkt[n++] = 0u;
-    pkt[n++] = static_cast<uint32_t>(src_bus);
-    pkt[n++] = static_cast<uint32_t>(src_bus >> 32);
-    pkt[n++] = static_cast<uint32_t>(dst_bus);
-    pkt[n++] = static_cast<uint32_t>(dst_bus >> 32);
-    pkt[n++] = 0u;
-    pkt[n++] = sdma_fence_header();
-    pkt[n++] = static_cast<uint32_t>(fenceGpu);
-    pkt[n++] = static_cast<uint32_t>(fenceGpu >> 32);
-    pkt[n++] = kFenceValue;
+    uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+    const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+    if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+        sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
 
-    if (sdma_ring_write(dev, inst, pkt, n) != n) return kIOReturnNoSpace;
+    if (sdma_ring_write(dev, inst, pkt, pktDwords) != pktDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
+    if (sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
+    const uint32_t fencePkt[4] = {
+        sdma_fence_header(),
+        static_cast<uint32_t>(fenceGpu),
+        static_cast<uint32_t>(fenceGpu >> 32),
+        kFenceValue,
+    };
+    if (sdma_ring_write(dev, inst, fencePkt, 4u) != 4u) {
+        inst.wptr = savedWptr;
+        return kIOReturnNoSpace;
+    }
+
     const kern_return_t kr = sdma_kick_doorbell(dev, inst);
-    if (kr != kIOReturnSuccess) return kr;
+    if (kr != kIOReturnSuccess) {
+        inst.wptr = savedWptr;
+        return kr;
+    }
 
-    uint64_t elapsed = 0;
+    uint64_t elapsed = 0ull;
+    bool retired = false;
     while (true) {
         if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
-            amdgpu_hdp_invalidate(dev);
-            return kIOReturnSuccess;
+            retired = true;
+            break;
         }
         if (elapsed >= timeout_us) break;
         if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
         else                 { IOSleep(1);  elapsed += 1000u; }
     }
-    inst.doorbell_test_passed = false;
-    inst.unresolved_fence     = true;
-    inst.dma_unconfirmed      = true;
-    return kIOReturnTimeout;
+    if (!retired) {
+        inst.doorbell_test_passed = false;
+        inst.unresolved_fence     = true;
+        inst.dma_unconfirmed      = true;
+        return kIOReturnTimeout;
+    }
+    amdgpu_hdp_invalidate(dev);
+    return kIOReturnSuccess;
 }
 
 kern_return_t sdma_vram_copy_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,

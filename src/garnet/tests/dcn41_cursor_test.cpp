@@ -1055,6 +1055,366 @@ void test_scale_and_pack_cursor_surface_premult_bilinear() {
 	}
 }
 
+void test_odm_dual_pipe_cursor_seam_and_lifecycle() {
+	using namespace rdna4cursor;
+
+	// 1. cursor_is_odm_dual() validation
+	{
+		CursorPlaneConfig c {};
+		c.pipe = 2u;
+		c.hubp = 2u;
+		c.partnerHubp = 3u;
+		c.segmentWidth = 1920u;
+		check(cursor_is_odm_dual(c), "valid 2:1 ODM HUBP2+HUBP3 config recognized");
+
+		c.partnerHubp = 2u;
+		check(!cursor_is_odm_dual(c), "partnerHubp == hubp rejected as 2:1 ODM");
+		c.partnerHubp = kCursorMaxPipes;
+		check(!cursor_is_odm_dual(c), "out-of-range partnerHubp rejected as 2:1 ODM");
+		c.partnerHubp = 3u;
+		c.segmentWidth = 0u;
+		check(!cursor_is_odm_dual(c), "zero segmentWidth rejected as 2:1 ODM");
+	}
+
+	// 2. plan_odm_cursor_segments() across left, seam, right, negative-hotspot, and offscreen bounds.
+	{
+		const uint32_t segW = 1920u, rasterH = 2160u, curW = 64u, curH = 64u;
+		const uint32_t pixClkKhz = 1408000u; // 4K@160Hz total; per-segment = 704 MHz
+		const auto expectedDst = [](uint32_t px) -> uint32_t {
+			return static_cast<uint32_t>((static_cast<uint64_t>(px) * 50000u) / 704000u);
+		};
+
+		OdmCursorSegmentPlan p {};
+
+		// Left-only interior and exact right edge of left segment (1856 + 64 == 1920).
+		plan_odm_cursor_segments(1856, 500, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(p.leftEnabled && !p.rightEnabled &&
+		      p.leftPos.px == 1856u && p.leftPos.py == 500u &&
+		      p.leftPos.hx == 0u && p.leftPos.hy == 0u &&
+		      p.leftPos.dstOffset == expectedDst(1856u),
+		      "2:1 ODM x=1856 (touching seam, zero overlap) stays strictly on left pipe");
+
+		// Seam crossing: sweep every pixel from x=1857 (1px right) to x=1919 (1px left).
+		bool seamSweepOk = true;
+		for (int32_t sx = 1857; sx <= 1919; ++sx) {
+			plan_odm_cursor_segments(sx, 1080, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+			if (!p.leftEnabled || !p.rightEnabled ||
+			    p.leftPos.px != static_cast<uint32_t>(sx) || p.leftPos.hx != 0u ||
+			    p.rightPos.px != 0u || p.rightPos.hx != static_cast<uint32_t>(1920 - sx) ||
+			    p.leftPos.py != 1080u || p.rightPos.py != 1080u ||
+			    p.leftPos.dstOffset != expectedDst(static_cast<uint32_t>(sx)) ||
+			    p.rightPos.dstOffset != 0u) {
+				seamSweepOk = false;
+				break;
+			}
+		}
+		check(seamSweepOk, "2:1 ODM seam sweep x=1857..1919 maintains exact left/right continuity");
+
+		// Right-only starting exactly at x=1920.
+		plan_odm_cursor_segments(1920, 1080, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && p.rightEnabled &&
+		      p.rightPos.px == 0u && p.rightPos.py == 1080u &&
+		      p.rightPos.hx == 0u && p.rightPos.hy == 0u,
+		      "2:1 ODM x=1920 switches cleanly to right pipe only with px=0");
+
+		// Right-only interior and right screen edge.
+		plan_odm_cursor_segments(3839, 2159, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && p.rightEnabled &&
+		      p.rightPos.px == 1919u && p.rightPos.py == 2159u && p.rightPos.hx == 0u &&
+		      p.rightPos.dstOffset == expectedDst(1919u),
+		      "2:1 ODM x=3839 stays visible on right pipe at px=1919");
+		plan_odm_cursor_segments(3840, 100, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && !p.rightEnabled,
+		      "2:1 ODM x=3840 off right edge hides both pipes");
+
+		// Left-edge negative overhang and complete left-edge hide.
+		plan_odm_cursor_segments(-10, -6, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(p.leftEnabled && !p.rightEnabled &&
+		      p.leftPos.px == 0u && p.leftPos.hx == 10u &&
+		      p.leftPos.py == 0u && p.leftPos.hy == 6u,
+		      "2:1 ODM negative top-left clips cleanly via left HW hotspot");
+		plan_odm_cursor_segments(-64, 100, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && !p.rightEnabled,
+		      "2:1 ODM x=-64 completely off left edge hides both pipes");
+
+		// Non-zero hotspot crossing the seam: x=1910, hotX=20 -> topLeft=1890 (30px left, 34px right).
+		plan_odm_cursor_segments(1910, 500, curW, curH, 20u, 12u, segW, rasterH, pixClkKhz, true, &p);
+		check(p.leftEnabled && p.rightEnabled &&
+		      p.leftPos.px == 1890u && p.leftPos.hx == 0u &&
+		      p.rightPos.px == 0u && p.rightPos.hx == 30u &&
+		      p.leftPos.py == 488u && p.rightPos.py == 488u,
+		      "2:1 ODM non-zero hotspot across seam places left=1890/hx=0 and right=0/hx=30");
+
+		// Vertical off-screen above/below raster hides both pipes.
+		plan_odm_cursor_segments(1900, -64, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && !p.rightEnabled,
+		      "2:1 ODM y=-64 above screen hides both pipes");
+		plan_odm_cursor_segments(1900, 2160, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, true, &p);
+		check(!p.leftEnabled && !p.rightEnabled,
+		      "2:1 ODM y=2160 below raster hides both pipes");
+
+		// Disabled flag hides both pipes regardless of coordinates.
+		plan_odm_cursor_segments(1900, 100, curW, curH, 0u, 0u, segW, rasterH, pixClkKhz, false, &p);
+		check(!p.leftEnabled && !p.rightEnabled,
+		      "2:1 ODM enabled=false hides both pipes");
+	}
+
+	// 3. HiDPI 5120x2880 -> 3840x2160 scaled coordinates crossing 2:1 ODM 1920px seam.
+	{
+		int32_t sx = 0, sy = 0;
+		scale_cursor_position(2540, 1440, 0u, 0u, 0u, 0u, 5120u, 2880u, 3840u, 2160u, &sx, &sy);
+		check(sx == 1905 && sy == 1080, "HiDPI 5120x2880->3840x2160 maps (2540,1440) to seam-straddling (1905,1080)");
+		OdmCursorSegmentPlan p {};
+		plan_odm_cursor_segments(sx, sy, 48u, 96u, 0u, 0u, 1920u, 2160u, 1408000u, true, &p);
+		check(p.leftEnabled && p.rightEnabled &&
+		      p.leftPos.px == 1905u && p.leftPos.hx == 0u &&
+		      p.rightPos.px == 0u && p.rightPos.hx == 15u,
+		      "HiDPI scaled 48x96 cursor at (1905,1080) splits 15px left / 33px right across 1920 seam");
+	}
+
+	// 4. Hardware register programming, atomic single-OTG locking, moves across seam, and disable.
+	{
+		MockCursorHw mock;
+		const uint32_t otg = 2u, hubpL = 2u, hubpR = 3u;
+		mock.regs[hubp_reg(hubpL, kSeg2HubpMallConfig)] = 0x07u;
+		mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] = 0x07u;
+		mock.regs[dpp_reg(hubpL, kSeg2DppCmControl)] = 0x1u;
+		mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] = 0x1u;
+
+		CursorPlaneConfig cfg {};
+		cfg.pipe = otg;
+		cfg.hubp = hubpL;
+		cfg.partnerHubp = hubpR;
+		cfg.segmentWidth = 1920u;
+		cfg.rasterHeight = 2160u;
+		cfg.mcAddr = 0x008002000000ull;
+		cfg.width = 64u;
+		cfg.height = 64u;
+		cfg.x = 1900; // straddles seam: 20px left, 44px right
+		cfg.y = 1000;
+		cfg.pixClkKhz = 1408000u;
+		cfg.enabled = true;
+
+		check(program_cursor_plane(mock.hw(), cfg), "2:1 ODM program_cursor_plane succeeds across seam");
+		// Verify exactly one OTG2_MASTER_UPDATE_LOCK acquire (first write) and release (last write).
+		uint32_t lockWrites = 0u, unlockWrites = 0u;
+		for (const auto &w : mock.writes) {
+			if (w.offset == otg_reg(otg, kSeg2OtgMasterUpdateLock)) {
+				if (w.value == 1u) ++lockWrites;
+				else if (w.value == 0u) ++unlockWrites;
+			}
+		}
+		check(lockWrites == 1u && unlockWrites == 1u &&
+		      mock.writes.front().offset == otg_reg(otg, kSeg2OtgMasterUpdateLock) &&
+		      mock.writes.front().value == 1u &&
+		      mock.writes.back().offset == otg_reg(otg, kSeg2OtgMasterUpdateLock) &&
+		      mock.writes.back().value == 0u,
+		      "2:1 ODM program brackets both HUBP2+HUBP3 under one atomic OTG2 lock");
+		check(mock.regs[hubp_reg(hubpL, kSeg2HubpMallConfig)] == 0x03u &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] == 0x03u &&
+		      mock.regs[dpp_reg(hubpL, kSeg2DppCmControl)] == 0u &&
+		      mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] == 0u,
+		      "2:1 ODM clears MALL bit and CM_BYPASS on both HUBP2/DPP2 and HUBP3/DPP3");
+		check((mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      (mock.regs[dpp_reg(hubpL, kSeg2DppCursorCmControl)] & 1u) == 1u &&
+		      (mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmControl)] & 1u) == 1u &&
+		      mock.regs[hubp_reg(hubpL, kSeg2HubpCursorPosition)] == ((1900u << 15) | 1000u) &&
+		      mock.regs[hubp_reg(hubpL, kSeg2HubpCursorHotSpot)] == 0u &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpCursorPosition)] == ((0u << 15) | 1000u) &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpCursorHotSpot)] == (20u << 16),
+		      "2:1 ODM seam program enables both pipes with exact left=(1900,1000,hx=0) right=(0,1000,hx=20)");
+
+		// Move right-only (x=2200) via move_cursor_plane: must atomically disable left pipe and keep right enabled.
+		mock.clearLog();
+		cfg.x = 2200; cfg.y = 1020;
+		check(move_cursor_plane(mock.hw(), cfg, /*visibilityChanged=*/false),
+		      "2:1 ODM move across seam to right-only succeeds");
+		check((mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 0u &&
+		      (mock.regs[dpp_reg(hubpL, kSeg2DppCursorCmControl)] & 1u) == 0u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      (mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmControl)] & 1u) == 1u &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpCursorPosition)] == ((280u << 15) | 1020u) &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpCursorHotSpot)] == 0u,
+		      "2:1 ODM move to x=2200 disables HUBP2/DPP2 and positions HUBP3 at (280,1020)");
+
+		// Move left-only (x=100): atomically enables left and disables right.
+		mock.clearLog();
+		cfg.x = 100; cfg.y = 200;
+		check(move_cursor_plane(mock.hw(), cfg, /*visibilityChanged=*/false),
+		      "2:1 ODM move to left-only succeeds");
+		check((mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 0u &&
+		      mock.regs[hubp_reg(hubpL, kSeg2HubpCursorPosition)] == ((100u << 15) | 200u),
+		      "2:1 ODM move to x=100 enables HUBP2 and disables HUBP3");
+
+		// Visibility toggle false -> true.
+		cfg.enabled = false;
+		check(move_cursor_plane(mock.hw(), cfg, /*visibilityChanged=*/true) &&
+		      (mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 0u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 0u,
+		      "2:1 ODM visibility=false disables both pipes");
+
+		cfg.enabled = true; cfg.x = 1919; cfg.y = 300;
+		check(move_cursor_plane(mock.hw(), cfg, /*visibilityChanged=*/true) &&
+		      (mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u &&
+		      mock.regs[hubp_reg(hubpR, kSeg2HubpCursorHotSpot)] == (1u << 16),
+		      "2:1 ODM visibility=true at x=1919 re-enables both pipes");
+
+		// disable_cursor_plane_pipes disables both HUBP2 and HUBP3 atomically.
+		mock.clearLog();
+		check(disable_cursor_plane_pipes(mock.hw(), otg, hubpL, hubpR) &&
+		      (mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 0u &&
+		      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 0u &&
+		      (mock.regs[dpp_reg(hubpL, kSeg2DppCursorCmControl)] & 1u) == 0u &&
+		      (mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmControl)] & 1u) == 0u,
+		      "disable_cursor_plane_pipes disables both HUBP2+HUBP3 and DPP2+DPP3");
+	}
+}
+
+void test_odm_dual_pipe_cached_visibility_fast_path() {
+	using namespace rdna4cursor;
+
+	MockCursorHw mock;
+	const uint32_t otg = 2u, hubpL = 2u, hubpR = 3u;
+	const uint32_t lockReg = otg_reg(otg, kSeg2OtgMasterUpdateLock);
+
+	CursorPlaneConfig cfg {};
+	cfg.pipe = otg;
+	cfg.hubp = hubpL;
+	cfg.partnerHubp = hubpR;
+	cfg.segmentWidth = 1920u;
+	cfg.rasterHeight = 2160u;
+	cfg.mcAddr = 0x008002000000ull;
+	cfg.width = 64u;
+	cfg.height = 64u;
+	cfg.x = 200; // left-only
+	cfg.y = 300;
+	cfg.pixClkKhz = 1408000u;
+	cfg.enabled = true;
+
+	auto countWritesToPipe = [&](uint32_t pipe) -> size_t {
+		const uint32_t hBase = pipe * kSeg2HubpStride;
+		const uint32_t dBase = pipe * kSeg2DppStride;
+		size_t n = 0u;
+		for (const auto &w : mock.writes) {
+			if (w.offset == hBase + kSeg2HubpCursorPosition ||
+			    w.offset == hBase + kSeg2HubpCursorHotSpot ||
+			    w.offset == hBase + kSeg2HubpCursorDstOffset ||
+			    w.offset == hBase + kSeg2HubpCursorControl ||
+			    w.offset == hBase + kSeg2HubpMallConfig ||
+			    w.offset == dBase + kSeg2DppCursorCmControl ||
+			    w.offset == dBase + kSeg2DppCmControl) {
+				++n;
+			}
+		}
+		return n;
+	};
+	auto wroteCtrlOnPipe = [&](uint32_t pipe) -> bool {
+		for (const auto &w : mock.writes) {
+			if (w.offset == hubp_reg(pipe, kSeg2HubpCursorControl) ||
+			    w.offset == dpp_reg(pipe, kSeg2DppCursorCmControl)) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	// 1. Initial program populates cached mask for left-only.
+	uint8_t visMask = 0u;
+	check(program_cursor_plane(mock.hw(), cfg, &visMask), "2:1 ODM program_cursor_plane left-only succeeds");
+	check(visMask == odm_vis_mask(true, false), "program_cursor_plane records left-only visMask");
+
+	// 2. Steady-state left-only move: strictly 5 writes (OTG lock, 3 pos regs on HUBP2, OTG unlock),
+	//    strictly 1 read (OTG lock status poll), zero writes to HUBP3 or any control/CM/MALL reg.
+	mock.clearLog();
+	cfg.x = 240; cfg.y = 320;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached left-only steady move succeeds");
+	check(visMask == odm_vis_mask(true, false), "cached left-only steady move preserves visMask");
+	check(mock.writes.size() == 5u && mock.reads.size() == 1u && mock.reads[0] == lockReg &&
+	      mock.writes[0].offset == lockReg && mock.writes[0].value == 1u &&
+	      mock.writes[1].offset == hubp_reg(hubpL, kSeg2HubpCursorPosition) &&
+	      mock.writes[2].offset == hubp_reg(hubpL, kSeg2HubpCursorHotSpot) &&
+	      mock.writes[3].offset == hubp_reg(hubpL, kSeg2HubpCursorDstOffset) &&
+	      mock.writes[4].offset == lockReg && mock.writes[4].value == 0u &&
+	      countWritesToPipe(hubpR) == 0u && !wroteCtrlOnPipe(hubpL),
+	      "cached left-only steady move emits only 3 pos writes on HUBP2 and 0 extra BAR5 reads");
+
+	// 3. Cross into seam (x=1900): HUBP2 stays pos-only, HUBP3 transitions off->on with MALL/CM/control.
+	mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] = 0x07u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] = 0x1u;
+	mock.clearLog();
+	cfg.x = 1900; cfg.y = 500;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached left->seam transition succeeds");
+	check(visMask == odm_vis_mask(true, true), "left->seam updates visMask to both pipes");
+	check(!wroteCtrlOnPipe(hubpL) && wroteCtrlOnPipe(hubpR) &&
+	      mock.regs[hubp_reg(hubpR, kSeg2HubpMallConfig)] == 0x03u &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] == 0u &&
+	      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u,
+	      "left->seam leaves HUBP2 control untouched and initializes HUBP3 MALL/CM/control");
+
+	// 4. Steady-state seam-straddling move (x=1905): 8 writes (OTG lock + 6 pos regs + unlock), 1 read.
+	mock.clearLog();
+	cfg.x = 1905; cfg.y = 505;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached seam steady move succeeds");
+	check(visMask == odm_vis_mask(true, true), "seam steady move preserves both-pipes visMask");
+	check(mock.writes.size() == 8u && mock.reads.size() == 1u &&
+	      !wroteCtrlOnPipe(hubpL) && !wroteCtrlOnPipe(hubpR),
+	      "cached seam steady move emits only 6 pos writes and 0 control/MALL/CM ops");
+
+	// 5. Exit seam to right-only (x=2200): disables HUBP2 only, updates HUBP3 pos without HUBP3 control.
+	mock.clearLog();
+	cfg.x = 2200; cfg.y = 600;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached seam->right transition succeeds");
+	check(visMask == odm_vis_mask(false, true), "seam->right updates visMask to right-only");
+	check(wroteCtrlOnPipe(hubpL) && !wroteCtrlOnPipe(hubpR) &&
+	      (mock.regs[hubp_reg(hubpL, kSeg2HubpCursorControl)] & 1u) == 0u &&
+	      (mock.regs[hubp_reg(hubpR, kSeg2HubpCursorControl)] & 1u) == 1u,
+	      "seam->right disables only HUBP2 and keeps HUBP3 control untouched");
+
+	// 6. Steady-state right-only move (x=2300): 5 writes, 1 read, 0 writes to HUBP2.
+	mock.clearLog();
+	cfg.x = 2300; cfg.y = 620;
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask), "cached right-only steady move succeeds");
+	check(mock.writes.size() == 5u && mock.reads.size() == 1u &&
+	      countWritesToPipe(hubpL) == 0u && !wroteCtrlOnPipe(hubpR),
+	      "cached right-only steady move emits only 3 pos writes on HUBP3 and 0 HUBP2 writes");
+
+	// 7. Visibility hide->show restores DPP CM unity scale on active right pipe.
+	mock.clearLog();
+	cfg.enabled = false;
+	check(move_cursor_plane(mock.hw(), cfg, true, &visMask) && visMask == odm_vis_mask(false, false),
+	      "cached visibility=false clears both pipe bits while keeping known bit");
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleGY)] = 0u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleRB)] = 0u;
+	mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmMatrix)] = 1u;
+	mock.clearLog();
+	cfg.enabled = true;
+	check(move_cursor_plane(mock.hw(), cfg, true, &visMask) && visMask == odm_vis_mask(false, true) &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleGY)] == kFp16One &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmScaleRB)] == kFp16One &&
+	      mock.regs[dpp_reg(hubpR, kSeg2DppCursorCmMatrix)] == 0u,
+	      "cached visibility=true restores DPP CM unity scale on active 2:1 ODM pipe");
+
+	// 8. Write failure invalidates cached mask so the next move conservatively resyncs both pipes.
+	mock.clearLog();
+	mock.failOnWriteNum = 2u;
+	check(!move_cursor_plane(mock.hw(), cfg, false, &visMask), "injected write failure returns false");
+	check(visMask == 0u, "failed move_cursor_plane invalidates cached visMask to 0");
+	mock.clearLog();
+	check(move_cursor_plane(mock.hw(), cfg, false, &visMask) &&
+	      visMask == odm_vis_mask(false, true) &&
+	      wroteCtrlOnPipe(hubpL) && wroteCtrlOnPipe(hubpR),
+	      "invalidated visMask forces conservative resync of both pipes on next move");
+
+	// 9. program_cursor_plane write failure leaves outOdmVisMask cleared.
+	mock.clearLog();
+	mock.failOnWriteNum = 3u;
+	check(!program_cursor_plane(mock.hw(), cfg, &visMask) && visMask == 0u,
+	      "failed program_cursor_plane leaves outOdmVisMask cleared");
+}
+
 } // namespace
 
 int main() {
@@ -1069,6 +1429,8 @@ int main() {
 	test_cm_bypass_enable_for_cursor();
 	test_scaled_cursor_dims_and_positions();
 	test_scale_and_pack_cursor_surface_premult_bilinear();
+	test_odm_dual_pipe_cursor_seam_and_lifecycle();
+	test_odm_dual_pipe_cached_visibility_fast_path();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

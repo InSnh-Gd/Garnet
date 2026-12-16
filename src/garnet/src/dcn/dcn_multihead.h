@@ -32,6 +32,7 @@ bool applyOdmCombine(GarnetDriver *owner, const rdna4multi::OdmCombineRegs &regs
                      bool modeRequired = false);
 
 // Program multi-pipe CRB/DET distribution from a validated MultiHeadPlan.
-rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::MultiHeadPlan &plan);
+rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::MultiHeadPlan &plan,
+                                       uint32_t deferredCurMask = 0u);
 
 } // namespace rdna4dcn

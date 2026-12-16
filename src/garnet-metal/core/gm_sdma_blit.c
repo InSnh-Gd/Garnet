@@ -1,5 +1,5 @@
 /*
- * gm_sdma_blit.c - Pure C11 async SDMA 7.0 native blit/copy planner, multi-chunk
+ * gm_sdma_blit.c - async SDMA 7.0 native blit/copy planner, multi-chunk
  * segmenter, and Vulkan transfer queue submission helper.
  */
 #include "gm_sdma_blit.h"

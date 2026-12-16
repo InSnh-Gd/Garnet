@@ -1,5 +1,5 @@
 /*
- * gm_states_residency.h - Pure C11 hardware sampler deduplication & budget accounting,
+ * gm_states_residency.h - hardware sampler deduplication & budget accounting,
  * depth-stencil Vulkan state conversion, and immutable residency-set snapshots.
  */
 #ifndef GARNET_METAL_CORE_GM_STATES_RESIDENCY_H
@@ -30,9 +30,12 @@ typedef struct {
     uint8_t  is_integer_variant;
     uint8_t  reduction_mode;
     uint8_t  is_vk_ci;
+    uint8_t  custom_border;
+    uint8_t  force_seams_cubemap;
     float    lod_min_clamp;
     float    lod_max_clamp;
     float    mip_lod_bias;
+    uint32_t custom_border_color[4];
 } gm_sampler_key_t;
 
 typedef struct {
@@ -106,7 +109,14 @@ void     gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_
 void     gm_sampler_mgr_destroy(gm_sampler_mgr_t *mgr);
 bool     gm_sampler_key_valid(const gm_sampler_key_t *k);
 bool     gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max);
+bool     gm_sampler_lod_clamp_bias_is_noop(const gm_sampler_key_t *k,
+                                           float lod_min, float lod_max, float mip_lod_bias);
 VkSamplerCreateInfo gm_sampler_fallback_ci(void);
+/* Clamp Metal SPI custom border color (3) to TransparentBlack (0) for garnetx_v4_sampler_word,
+ * which accepts only standard Metal border color enum values 0..2. */
+static inline uint32_t gm_sampler_v4_border_color(uint32_t mtl_border_color) {
+    return (mtl_border_color <= 2u) ? mtl_border_color : 0u;
+}
 VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out);
 VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out);
 void     gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler);

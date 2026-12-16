@@ -1,5 +1,5 @@
 /*
- * gm_shader_xlate.c - Pure C11 implementation of SPIR-V reflection, Tier-2 memcache,
+ * gm_shader_xlate.c - Implementation of SPIR-V reflection, Tier-2 memcache,
  * Seatbelt-safe atomic disk cache, WindowServer hot-swap state machine, and
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
@@ -34,7 +34,8 @@ static int gm_spv_ensure_struct_arrays(gm_spv_id_t *slot, uint32_t n) {
     return 0;
 }
 
-/* Preserve the logical alpha for blending and alpha-to-coverage. R8 stores lane zero. */
+/* Preserve the logical alpha for blending, alpha-to-coverage, and subpassLoad
+ * input-attachment reads on R8-backed A8Unorm color attachments. */
 bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachment_mask, uint32_t **patched) {
     gm_spv_mod_t mod;
     *patched = NULL;
@@ -53,44 +54,174 @@ bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachme
             outputs[n++].type = type;
         }
     }
+
+    const uint32_t orig_bound = mod.bound;
+    uint8_t *alpha_ids = NULL;
+    bool has_input_var = false;
+    if (ok && attachment_mask != 0u && orig_bound > 1u) {
+        alpha_ids = (uint8_t *)calloc(orig_bound, 1u);
+        if (!alpha_ids) {
+            gm_spv_free(&mod);
+            return false;
+        }
+        for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+            if (op != 71u || width < 4u || words[pos + 2] != 43u) continue; /* OpDecorate InputAttachmentIndex */
+            const uint32_t var_id = words[pos + 1];
+            const uint32_t att_idx = words[pos + 3];
+            if (var_id >= orig_bound || att_idx >= 8u || !(attachment_mask & (1u << att_idx))) continue;
+            const gm_spv_id_t *var = &mod.id[var_id];
+            if (var->op != 59u || var->sc != 0u || var->elem >= orig_bound) continue;
+            const gm_spv_id_t *ptr = &mod.id[var->elem];
+            if (ptr->op != 32u || ptr->elem >= orig_bound) continue;
+            const gm_spv_id_t *img = &mod.id[ptr->elem];
+            if (img->op == 25u && img->dim == 6u) { /* OpTypeImage Dim=SubpassData */
+                alpha_ids[var_id] |= 1u;
+                has_input_var = true;
+            }
+        }
+    }
+
+    uint32_t zero_types[16];
+    uint32_t zero_ids[16];
+    size_t n_zero_types = 0;
+    size_t n_reads = 0;
+    bool has_func = false;
+    if (ok && has_input_var) {
+        for (size_t pos = 5; ok && pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+            if (op == 54u) has_func = true;
+            if (op == 61u && width >= 4u) { /* OpLoad */
+                const uint32_t rid = words[pos + 2], ptr = words[pos + 3];
+                if (rid < orig_bound && ptr < orig_bound && (alpha_ids[ptr] & 1u)) {
+                    alpha_ids[rid] |= 2u;
+                }
+            } else if (op == 83u && width >= 4u) { /* OpCopyObject */
+                const uint32_t rid = words[pos + 2], src = words[pos + 3];
+                if (rid < orig_bound && src < orig_bound && (alpha_ids[src] & 2u)) {
+                    alpha_ids[rid] |= 2u;
+                }
+            } else if (op == 98u && width >= 5u) { /* OpImageRead */
+                const uint32_t rtype = words[pos + 1], img_id = words[pos + 3];
+                if (img_id < orig_bound && (alpha_ids[img_id] & 2u)) {
+                    if (rtype >= orig_bound || mod.id[rtype].op != 23u || mod.id[rtype].n != 4u) {
+                        ok = false;
+                        break;
+                    }
+                    bool found = false;
+                    for (size_t k = 0; k < n_zero_types; k++) {
+                        if (zero_types[k] == rtype) { found = true; break; }
+                    }
+                    if (!found) {
+                        if (n_zero_types >= 16u) { ok = false; break; }
+                        zero_types[n_zero_types++] = rtype;
+                    }
+                    n_reads++;
+                }
+            }
+        }
+        if (n_reads > 0u && !has_func) ok = false;
+    }
+
     const uint32_t entry = mod.ep_id;
     uint32_t next = mod.bound;
     gm_spv_free(&mod);
-    if (!ok || !n) return ok;
+    if (!ok || (!n && !n_reads)) {
+        free(alpha_ids);
+        return ok;
+    }
 
     bool in_entry = false;
     size_t returns = 0;
-    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
-        const unsigned op = words[pos] & 0xffffu;
-        if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
-        if (op == 253 && in_entry) returns++;
+    if (n > 0u) {
+        for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+            const unsigned op = words[pos] & 0xffffu;
+            if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
+            if (op == 253 && in_entry) returns++;
+        }
     }
-    if (!returns) return true;
-    if (returns > (GM_SPV_MAX_ID_BOUND - next) / (2 * n) ||
-        returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16 * n)) return false;
-    uint32_t *out = malloc((*count + returns * 16 * n) * sizeof(*out));
-    if (!out) return false;
+    if (!returns && !n_reads) {
+        free(alpha_ids);
+        return true;
+    }
+    if (n > 0u &&
+        (returns > (GM_SPV_MAX_ID_BOUND - next) / (2u * n) ||
+         returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16u * n))) {
+        free(alpha_ids);
+        return false;
+    }
+    const size_t export_ids = (n > 0u && returns > 0u) ? (returns * 2u * n) : 0u;
+    const size_t export_words = (n > 0u && returns > 0u) ? (returns * 16u * n) : 0u;
+    if (n_reads > GM_SPV_MAX_ID_BOUND - next - export_ids ||
+        n_zero_types > GM_SPV_MAX_ID_BOUND - next - export_ids - n_reads ||
+        n_reads > (SIZE_MAX / sizeof(uint32_t) - *count - export_words) / 9u ||
+        n_zero_types > (SIZE_MAX / sizeof(uint32_t) - *count - export_words - n_reads * 9u) / 3u) {
+        free(alpha_ids);
+        return false;
+    }
+    const size_t extra_words = export_words + n_reads * 9u + n_zero_types * 3u;
+    uint32_t *out = malloc((*count + extra_words) * sizeof(*out));
+    if (!out) {
+        free(alpha_ids);
+        return false;
+    }
+    for (size_t k = 0; k < n_zero_types; k++) {
+        zero_ids[k] = next++;
+    }
     memcpy(out, words, 5 * sizeof(*out));
     size_t used = 5;
+    bool emitted_zeros = false;
+    in_entry = false;
     for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
         const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
-        if (op == 54) in_entry = width >= 5 && words[pos + 2] == entry;
-        if (op == 253 && in_entry) {
+        if (op == 54) {
+            if (!emitted_zeros && n_zero_types > 0u) {
+                for (size_t k = 0; k < n_zero_types; k++) {
+                    const uint32_t z_words[] = { (3u << 16) | 46u, zero_types[k], zero_ids[k] };
+                    memcpy(out + used, z_words, sizeof(z_words));
+                    used += 3u;
+                }
+                emitted_zeros = true;
+            }
+            in_entry = width >= 5 && words[pos + 2] == entry;
+        }
+        if (op == 98u && width >= 5u && alpha_ids &&
+            words[pos + 3] < orig_bound && (alpha_ids[words[pos + 3]] & 2u)) {
+            const uint32_t rtype = words[pos + 1];
+            const uint32_t orig_rid = words[pos + 2];
+            uint32_t z_id = 0u;
+            for (size_t k = 0; k < n_zero_types; k++) {
+                if (zero_types[k] == rtype) { z_id = zero_ids[k]; break; }
+            }
+            const uint32_t raw_id = next++;
+            memcpy(out + used, words + pos, width * sizeof(*out));
+            out[used + 2] = raw_id;
+            used += width;
+            /* R8 input attachment reads (r, 0, 0, 1); swizzle to A8Unorm (0, 0, 0, r). */
+            const uint32_t shuf_words[] = {
+                (9u << 16) | 79u, rtype, orig_rid, z_id, raw_id, 0u, 1u, 2u, 4u,
+            };
+            memcpy(out + used, shuf_words, sizeof(shuf_words));
+            used += 9u;
+            continue;
+        }
+        if (op == 253 && in_entry && n > 0u) {
             for (size_t i = 0; i < n; i++) {
                 const uint32_t var = outputs[i].var, type = outputs[i].type;
                 const uint32_t value = next++, swizzled = next++;
-                const uint32_t export_words[] = {
+                const uint32_t export_words_i[] = {
                     (4u << 16) | 61, type, value, var,                     /* OpLoad */
                     (9u << 16) | 79, type, swizzled, value, value, 3, 1, 2, 3, /* OpVectorShuffle */
                     (3u << 16) | 62, var, swizzled,                        /* OpStore */
                 };
-                memcpy(out + used, export_words, sizeof(export_words));
-                used += sizeof(export_words) / sizeof(*out);
+                memcpy(out + used, export_words_i, sizeof(export_words_i));
+                used += sizeof(export_words_i) / sizeof(*out);
             }
         }
         memcpy(out + used, words + pos, width * sizeof(*out));
         used += width;
     }
+    free(alpha_ids);
     out[3] = next;
     *patched = out;
     *count = used;
@@ -606,6 +737,13 @@ uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
 
+struct gm_mc_parsed_v4 {
+    rdna4x_v4_bind_plan_t bind_plan;
+    bool                  needs_json_dict;
+    bool                  has_ro_slots;
+    uint32_t              ro_slots;
+};
+
 void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes) {
     if (!mc) return;
     memset(mc, 0, sizeof(*mc));
@@ -621,6 +759,7 @@ void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
         gm_mc_node_t *nxt = cur->next;
         free(cur->spv);
         free(cur->meta);
+        free(cur->parsed_v4);
         free(cur);
         cur = nxt;
     }
@@ -646,6 +785,7 @@ static void gm_mc_evict_lru_locked(gm_xlate_memcache_t *mc, size_t need) {
         mc->used_bytes = (mc->used_bytes >= sz) ? (mc->used_bytes - sz) : 0u;
         free(v->spv);
         free(v->meta);
+        free(v->parsed_v4);
         free(v);
     }
 }
@@ -676,6 +816,8 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
             mc->used_bytes = (mc->used_bytes >= old_sz) ? (mc->used_bytes - old_sz) : 0u;
             free(n->spv);
             free(n->meta);
+            free(n->parsed_v4);
+            n->parsed_v4 = NULL;
             n->spv = spv_copy;
             n->spv_len = spv_len;
             n->meta = meta_copy;
@@ -722,28 +864,149 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
     for (gm_mc_node_t *n = mc->head; n; n = n->next) {
         if (strcmp(n->sha, sha) == 0) {
             n->lru = ++mc->seq;
-            uint8_t *sc = (uint8_t *)malloc(n->spv_len);
-            uint8_t *mc_b = n->meta_len ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
-            if (!sc || (n->meta_len && !mc_b)) {
+            uint8_t *sc = out_spv ? (uint8_t *)malloc(n->spv_len) : NULL;
+            uint8_t *mc_b = (out_meta && n->meta_len) ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
+            if ((out_spv && !sc) || (out_meta && n->meta_len && !mc_b)) {
                 free(sc);
                 free(mc_b);
                 gm_fast_mutex_unlock(&mc->mu);
                 return -ENOMEM;
             }
-            memcpy(sc, n->spv, n->spv_len);
-            if (n->meta_len) {
+            if (sc) memcpy(sc, n->spv, n->spv_len);
+            if (mc_b && n->meta_len) {
                 memcpy(mc_b, n->meta, n->meta_len);
                 mc_b[n->meta_len] = '\0';
             }
-            if (out_spv) *out_spv = sc; else free(sc);
+            if (out_spv) *out_spv = sc;
             if (out_spv_len) *out_spv_len = n->spv_len;
-            if (out_meta) *out_meta = mc_b; else free(mc_b);
+            if (out_meta) *out_meta = mc_b;
             if (out_meta_len) *out_meta_len = n->meta_len;
             gm_fast_mutex_unlock(&mc->mu);
             return 1;
         }
     }
     gm_fast_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+bool gm_xlate_memcache_contains(gm_xlate_memcache_t *mc, const char *sha) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool found = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            found = true;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return found;
+}
+
+bool gm_xlate_memcache_get_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     rdna4x_v4_bind_plan_t *out_plan,
+                                     bool *out_needs_json_dict,
+                                     bool *out_has_ro_slots,
+                                     uint32_t *out_ro_slots) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool hit = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            if (n->parsed_v4) {
+                if (out_plan) *out_plan = n->parsed_v4->bind_plan;
+                if (out_needs_json_dict) *out_needs_json_dict = n->parsed_v4->needs_json_dict;
+                if (out_has_ro_slots) *out_has_ro_slots = n->parsed_v4->has_ro_slots;
+                if (out_ro_slots) *out_ro_slots = n->parsed_v4->ro_slots;
+                hit = true;
+            }
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return hit;
+}
+
+void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     const rdna4x_v4_bind_plan_t *plan,
+                                     bool needs_json_dict,
+                                     bool has_ro_slots,
+                                     uint32_t ro_slots) {
+    if (!mc || !plan || !gm_xlate_sha_valid(sha)) return;
+    gm_mc_parsed_v4_t *pv = (gm_mc_parsed_v4_t *)calloc(1u, sizeof(*pv));
+    if (!pv) return;
+    pv->bind_plan = *plan;
+    pv->needs_json_dict = needs_json_dict;
+    pv->has_ro_slots = has_ro_slots;
+    pv->ro_slots = ro_slots;
+
+    gm_fast_mutex_lock(&mc->mu);
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            free(n->parsed_v4);
+            n->parsed_v4 = pv;
+            n->lru = ++mc->seq;
+            pv = NULL;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    free(pv);
+}
+
+int gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
+                                      rdna4x_v4_bind_plan_t *out_plan,
+                                      bool *out_needs_json_dict,
+                                      uint32_t *out_ro_slots,
+                                      bool *out_cache_hit,
+                                      char *err, size_t err_cap) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (err && err_cap) err[0] = '\0';
+    if (!mc || !out_plan || !gm_xlate_sha_valid(sha)) return -EINVAL;
+
+    bool has_ro = false;
+    bool needs_json = false;
+    uint32_t ro_slots = 0u;
+    if (gm_xlate_memcache_get_v4_parsed(mc, sha, out_plan, &needs_json, &has_ro, &ro_slots)) {
+        if (has_ro) {
+            if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+            if (out_ro_slots) *out_ro_slots = ro_slots;
+            if (out_cache_hit) *out_cache_hit = true;
+            return 0;
+        }
+    }
+
+    uint8_t *spv = NULL, *meta = NULL;
+    size_t spv_len = 0u, meta_len = 0u;
+    int gr = gm_xlate_memcache_get(mc, sha, &spv, &spv_len, &meta, &meta_len, err, err_cap);
+    if (gr != 1) {
+        free(spv);
+        free(meta);
+        return (gr < 0) ? gr : -ENOENT;
+    }
+    if (!meta || meta_len == 0u) {
+        free(spv);
+        free(meta);
+        if (err && err_cap) snprintf(err, err_cap, "missing metadata JSON");
+        return -EINVAL;
+    }
+    if (rdna4x_v4_bind_plan_parse((const char *)meta, meta_len, out_plan, err, err_cap) != 0) {
+        free(spv);
+        free(meta);
+        return -EINVAL;
+    }
+    needs_json = (out_plan->uses_bindless_heap != 0u) ||
+                 (rdna4x_v4_meta_needs_json_dict((const char *)meta, meta_len) != 0);
+    ro_slots = (spv && spv_len >= 20u && (spv_len & 3u) == 0u)
+        ? gm_spv_readonly_compute_slots((const uint32_t *)spv, spv_len, out_plan) : 0u;
+    free(spv);
+    free(meta);
+
+    gm_xlate_memcache_put_v4_parsed(mc, sha, out_plan, needs_json, true, ro_slots);
+    if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+    if (out_ro_slots) *out_ro_slots = ro_slots;
     return 0;
 }
 
@@ -1396,7 +1659,7 @@ uint64_t gm_cache_effective_budget(bool is_ws, uint64_t free_bytes,
     return budget;
 }
 
-int gm_cache_mark_dir_hygiene(const char *dir) {
+int gm_cache_mark_dir_hygiene_ex(const char *dir, bool allow_xattr) {
     if (!dir || dir[0] != '/') return -EINVAL;
     struct stat st;
     if (lstat(dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -ENOTDIR;
@@ -1406,14 +1669,22 @@ int gm_cache_mark_dir_hygiene(const char *dir) {
     int fd = open(marker, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
     if (fd >= 0) close(fd);
 #ifdef __APPLE__
-    static const uint8_t kTmExcludePlist[] =
-        "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
-        "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00\x00\x1c";
-    (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
-                   kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    if (allow_xattr) {
+        static const uint8_t kTmExcludePlist[] =
+            "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
+            "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x1c";
+        (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
+                       kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    }
+#else
+    (void)allow_xattr;
 #endif
     return 0;
+}
+
+int gm_cache_mark_dir_hygiene(const char *dir) {
+    return gm_cache_mark_dir_hygiene_ex(dir, true);
 }
 
 int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
@@ -1430,8 +1701,10 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
 
     const char *prog = (prog_name && prog_name[0]) ? prog_name : "app";
     const char *ruuid = (radv_uuid8 && radv_uuid8[0]) ? radv_uuid8 : "default0";
-    snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
-             "/private/var/tmp/garnet-pipecache.bin");
+    if (!sandboxed) {
+        snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
+                 "/private/var/tmp/garnet-pipecache.bin");
+    }
 
     /* WindowServer MUST keep MESA_SHADER_CACHE_DISABLE=true (SIGBUS/ENOSPC safety). */
     if (is_ws) {
@@ -1499,7 +1772,7 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
     }
 
     snprintf(out->cache_root, sizeof(out->cache_root), "%s", root);
-    (void)gm_cache_mark_dir_hygiene(out->cache_root);
+    (void)gm_cache_mark_dir_hygiene_ex(out->cache_root, !sandboxed);
 
     snprintf(out->xlate_parent, sizeof(out->xlate_parent), "%s/xlate-v4", root);
     if (gm_xlate_key_valid(xlate_key)) {
@@ -1936,4 +2209,81 @@ int gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t rev
     int n = snprintf(out, cap, "v%04x-d%04x-r%02x-%s",
                      vendor_id & 0xffffu, device_id & 0xffffu, revision_id & 0xffu, ov);
     return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
+}
+
+bool gm_spv_fallback_module(uint32_t exec_model, uint32_t **out_words, size_t *out_word_count) {
+    if (!out_words || !out_word_count) return false;
+    *out_words = NULL;
+    *out_word_count = 0u;
+
+    /* Minimal valid SPIR-V 1.0 ("main" = 0x6e69616du, 0x00000000u), zero inputs/descriptors. */
+    static const uint32_t kFallbackVs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 14u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (6u << 16) | 15u, 0u, 4u, 0x6e69616du, 0u, 9u,          /* OpEntryPoint Vertex %4 "main" %9 */
+        (4u << 16) | 71u, 9u, 11u, 0u,                          /* OpDecorate %9 BuiltIn Position */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (3u << 16) | 22u, 6u, 32u,                              /* %6 = OpTypeFloat 32 */
+        (4u << 16) | 23u, 7u, 6u, 4u,                           /* %7 = OpTypeVector %6 4 */
+        (4u << 16) | 32u, 8u, 3u, 7u,                           /* %8 = OpTypePointer Output %7 */
+        (4u << 16) | 59u, 8u, 9u, 3u,                           /* %9 = OpVariable %8 Output */
+        (4u << 16) | 43u, 6u, 10u, 0x00000000u,                 /* %10 = OpConstant %6 0.0 */
+        (4u << 16) | 43u, 6u, 11u, 0x3f800000u,                 /* %11 = OpConstant %6 1.0 */
+        (7u << 16) | 44u, 7u, 12u, 10u, 10u, 10u, 11u,          /* %12 = OpConstantComposite %7 (0,0,0,1) */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (3u << 16) | 62u, 9u, 12u,                              /* OpStore %9 %12 */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackFs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 4u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint Fragment %4 "main" */
+        (3u << 16) | 16u, 4u, 7u,                               /* OpExecutionMode %4 OriginUpperLeft */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackCs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 5u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint GLCompute %4 "main" */
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,                  /* OpExecutionMode %4 LocalSize 1 1 1 */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+
+    const uint32_t *src = NULL;
+    size_t count = 0u;
+    if (exec_model == GM_SPV_MODEL_VERTEX) {
+        src = kFallbackVs;
+        count = sizeof(kFallbackVs) / sizeof(kFallbackVs[0]);
+    } else if (exec_model == GM_SPV_MODEL_FRAGMENT) {
+        src = kFallbackFs;
+        count = sizeof(kFallbackFs) / sizeof(kFallbackFs[0]);
+    } else if (exec_model == GM_SPV_MODEL_GLCOMPUTE) {
+        src = kFallbackCs;
+        count = sizeof(kFallbackCs) / sizeof(kFallbackCs[0]);
+    } else {
+        return false;
+    }
+
+    uint32_t *copy = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (!copy) return false;
+    memcpy(copy, src, count * sizeof(uint32_t));
+    *out_words = copy;
+    *out_word_count = count;
+    return true;
 }

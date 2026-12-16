@@ -10,6 +10,7 @@
 
 #include "dcn41_hazard_pure.h"
 #include "dispread.h"
+#include "edid_modes_pure.h"
 
 namespace rdna4dr {
 
@@ -178,10 +179,69 @@ inline DdcResult ddc_read(E &e, uint32_t line, uint32_t block) {
 }
 
 template <typename E>
+inline DdcResult ddc_read_eddc(E &e, uint32_t line, uint32_t block) {
+    DdcResult r {};
+    rdna4dr_plan p {};
+    if (rdna4dr_plan_eddc(line, block, &p) != 0u) return r;
+    return i2c_xfer(e, line, p, RDNA4DR_EDID_BLOCK);
+}
+
+// Read 1..8 EDID blocks (up to 1024 B) over DC_I2C using VESA E-DDC segment pointer 0x30
+// (wire byte 0x60) and CTA-861-H HF-EEODB (ext tag 0x78) override block count.
+// Fails closed gracefully to validated preceding blocks (e.g. 256 B) if a sink/cable NACKs
+// segment pointer 0x30 or wraps around to Block 0.
+template <typename E>
+inline uint32_t ddc_read_edid_multiblock(E &e,
+                                         uint32_t line,
+                                         uint8_t *outBuf,
+                                         size_t maxBlocks,
+                                         size_t *outLen,
+                                         bool *outExtWrapped = nullptr,
+                                         bool *outSegNack = nullptr) {
+    if (outLen) *outLen = 0u;
+    if (outExtWrapped) *outExtWrapped = false;
+    if (outSegNack) *outSegNack = false;
+    if (!outBuf || maxBlocks == 0u || !rdna4dr_eddc_line_ok(line)) {
+        return RDNA4DR_BAD_ARG;
+    }
+    uint32_t block0Status = RDNA4DR_OK;
+    const bool ok = rdna4edidmodes::readEdidMultiBlock(
+        outBuf,
+        maxBlocks,
+        [&](uint32_t blockIdx, uint8_t dst[rdna4edidmodes::BlockSize]) -> rdna4edidmodes::MultiBlockReadStatus {
+            const DdcResult res = ddc_read_eddc(e, line, blockIdx);
+            if (blockIdx == 0u) block0Status = res.status;
+            if (res.status == RDNA4DR_OK) {
+                for (size_t i = 0u; i < rdna4edidmodes::BlockSize; ++i) dst[i] = res.data[i];
+                return rdna4edidmodes::MultiBlockOk;
+            }
+            if (res.status == RDNA4DR_NACK) {
+                return rdna4edidmodes::MultiBlockNack;
+            }
+            return rdna4edidmodes::MultiBlockError;
+        },
+        outLen,
+        outExtWrapped,
+        outSegNack);
+    if (!ok) {
+        return (block0Status != RDNA4DR_OK) ? block0Status : RDNA4DR_NO_DATA;
+    }
+    return RDNA4DR_OK;
+}
+
+template <typename E>
 inline DdcResult scdc_read(E &e, uint32_t line, uint32_t off, uint32_t len) {
     DdcResult r {};
     rdna4dr_plan p {};
     if (rdna4dr_plan_scdc(line, off, len, &p) != 0u) return r;
+    return i2c_xfer(e, line, p, len);
+}
+
+template <typename E>
+inline DdcResult scdc_read_any_line(E &e, uint32_t line, uint32_t off, uint32_t len) {
+    DdcResult r {};
+    rdna4dr_plan p {};
+    if (rdna4dr_plan_scdc_any_line(line, off, len, &p) != 0u) return r;
     return i2c_xfer(e, line, p, len);
 }
 

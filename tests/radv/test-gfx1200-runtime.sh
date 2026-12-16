@@ -20,7 +20,7 @@ if [[ $(uname -s) == Linux ]]; then flags+=(-DHAVE_ENDIAN_H=1); fi
 set -x
 "$cc" "${flags[@]}" -Wall -Wextra -Werror -c "$test_dir/gfx1200_runtime_test.c" -o "$out/test.o"
 objects=("$out/test.o")
-for source in ac_darwin_drm ac_darwin_kext ac_darwin_mock ac_darwin_sync amdgpu_vamgr; do
+for source in ac_darwin_drm ac_darwin_kext ac_darwin_mock ac_darwin_sync ac_darwin_umq amdgpu_vamgr; do
     if [ "$source" = ac_darwin_sync ]; then
         "$cc" "${flags[@]}" -Drealloc=acd_test_sync_realloc -Wall -c "$mesa/src/amd/common/darwin/$source.c" -o "$out/$source.o"
     else

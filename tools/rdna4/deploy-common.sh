@@ -48,6 +48,92 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 
+# FAT32 cluster rounding + backup headroom floor (4096 KiB = 4 MiB).
+GARNET_ESP_SPACE_MARGIN_KIB=4096
+
+# Disk usage of a file or directory in KiB (0 if absent). Bash 3.2 + GNU/BSD portable.
+path_kib() {  # $1 path -> stdout integer KiB
+    local p=$1 out
+    if [ -z "$p" ] || { [ ! -e "$p" ] && [ ! -L "$p" ]; }; then
+        printf '0\n'
+        return 0
+    fi
+    out=$(du -sk "$p" 2>/dev/null | awk '{print $1; exit}') || out=
+    case "$out" in
+        ''|*[!0-9]*) fail "Unable to measure disk usage for $p" ;;
+    esac
+    printf '%s\n' "$out"
+}
+
+# Available free space on an ESP mount/directory in KiB via POSIX df -kP.
+# Test hook: GARNET_ESP_FREE_KIB_OVERRIDE overrides the df query with a non-negative integer KiB.
+esp_available_kib() {  # $1 esp_path -> stdout integer KiB
+    local esp=$1 avail
+    if [ -n "${GARNET_ESP_FREE_KIB_OVERRIDE:-}" ]; then
+        avail=$GARNET_ESP_FREE_KIB_OVERRIDE
+        case "$avail" in
+            ''|*[!0-9]*) fail "Invalid GARNET_ESP_FREE_KIB_OVERRIDE: $avail" ;;
+        esac
+        printf '%s\n' "$avail"
+        return 0
+    fi
+    avail=$(df -kP "$esp" 2>/dev/null | awk 'NR==2 {print $4; exit}') || avail=
+    case "$avail" in
+        ''|*[!0-9]*) fail "Unable to determine free space on ESP ($esp)" ;;
+    esac
+    printf '%s\n' "$avail"
+}
+
+# Preflight ESP free space before mutating EFI/OC/{Kexts,Tools,config.plist}.
+# Usage: check_esp_free_space ESP_PATH [MARGIN_KIB] -- SRC1 DEST1 [SRC2 DEST2 ...]
+# Net required KiB = max(MARGIN_KIB, sum(du -sk SRC) - sum(du -sk existing DEST) + MARGIN_KIB).
+# Fails closed with zero ESP mutations when available KiB < needed KiB.
+check_esp_free_space() {
+    local esp=$1 margin=$GARNET_ESP_SPACE_MARGIN_KIB
+    shift
+    if [ $# -gt 0 ] && [ "$1" != "--" ]; then
+        margin=$1
+        shift
+    fi
+    case "$margin" in
+        ''|*[!0-9]*) fail "Invalid ESP space margin: $margin" ;;
+    esac
+    [ $# -gt 0 ] && [ "$1" = "--" ] && shift
+    [ $(( $# % 2 )) -eq 0 ] || fail "check_esp_free_space requires SRC DEST pairs"
+
+    local staged_kib=0 replaced_kib=0 src dst k
+    while [ $# -ge 2 ]; do
+        src=$1
+        dst=$2
+        shift 2
+        if [ -n "$src" ]; then
+            k=$(path_kib "$src")
+            staged_kib=$((staged_kib + k))
+        fi
+        if [ -n "$dst" ] && [ -e "$dst" ] && [ ! -L "$dst" ]; then
+            k=$(path_kib "$dst")
+            replaced_kib=$((replaced_kib + k))
+        fi
+    done
+
+    local net_delta=$((staged_kib - replaced_kib))
+    local needed_kib=$((net_delta + margin))
+    if [ "$needed_kib" -lt "$margin" ]; then
+        needed_kib=$margin
+    fi
+
+    local avail_kib
+    avail_kib=$(esp_available_kib "$esp")
+    if [ "$avail_kib" -lt "$needed_kib" ]; then
+        fail "Insufficient free space on ESP ($esp): ${avail_kib} KiB available, need at least ${needed_kib} KiB (staged ${staged_kib} KiB - replaced ${replaced_kib} KiB + ${margin} KiB margin). Free space on the EFI partition before retrying."
+    fi
+    ESP_FREE_PREFLIGHT_AVAIL_KIB=$avail_kib
+    ESP_FREE_PREFLIGHT_NEEDED_KIB=$needed_kib
+    ESP_FREE_PREFLIGHT_STAGED_KIB=$staged_kib
+    ESP_FREE_PREFLIGHT_REPLACED_KIB=$replaced_kib
+    return 0
+}
+
 # True when SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are disabled,
 # allowing writes/removals under /Library/GPUBundles (SF_RESTRICTED).
 sip_fs_protections_disabled() {
@@ -130,7 +216,7 @@ strip_args() {  # $1 boot-args -> stdout
     printf '%s\n' "${kept# }"
 }
 # Drop retired spellings and profile/installer-managed tokens while preserving user opt-in garnet-* flags
-# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-dual-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
+# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-multi-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
 strip_install_args() {  # $1 boot-args -> stdout
     local kept= flag
     for flag in $1; do
@@ -434,8 +520,53 @@ verify_legacy_bundles() {
     [ ! -e "$path" ] && [ ! -L "$path" ] || \
         verify_bundle_identity "$path" com.rdna4.metal RDNA4Metal 'legacy RDNA4Metal'
 }
+resolve_payload_accel_relpath() {  # $1 payload -> stdout relative path to GarnetAccel.kext
+    local payload=$1 idx="$1/variants/index.json" def_id short_id rel=
+    if [ -d "$payload/$ACCEL_BUNDLE" ] || [ -L "$payload/$ACCEL_BUNDLE" ]; then
+        printf '%s\n' "$ACCEL_BUNDLE"
+        return 0
+    fi
+    if [ -f "$idx" ] && [ ! -L "$idx" ]; then
+        def_id=$(awk '
+            { src = src $0 }
+            END {
+                if (match(src, /"defaultVariant"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"/)) {
+                    s = substr(src, RSTART, RLENGTH)
+                    sub(/^.*:[[:space:]]*"/, "", s)
+                    sub(/"$/, "", s)
+                    print s
+                }
+            }
+        ' "$idx")
+        if [ -n "$def_id" ] && [ "${#def_id}" -ge 16 ]; then
+            short_id=${def_id:0:16}
+            rel="variants/$short_id/$ACCEL_BUNDLE"
+        fi
+        if [ -z "$rel" ] || { [ ! -d "$payload/$rel" ] && [ ! -L "$payload/$rel" ]; }; then
+            rel=$(awk '
+                { src = src $0 }
+                END {
+                    if (match(src, /"accelBundleRelPath"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+                        s = substr(src, RSTART, RLENGTH)
+                        sub(/^.*:[[:space:]]*"/, "", s)
+                        sub(/"$/, "", s)
+                        print s
+                    }
+                }
+            ' "$idx")
+        fi
+        case "$rel" in
+            ''|/*|*../*|*/..*) return 1 ;;
+        esac
+        if [ -d "$payload/$rel" ] || [ -L "$payload/$rel" ]; then
+            printf '%s\n' "$rel"
+            return 0
+        fi
+    fi
+    return 1
+}
 verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
-    local payload=$1 manifest=$2 actual
+    local payload=$1 manifest=$2 actual accel_rel accel_bundle_path
     [ "$(manifest_any "$manifest" FORMAT BUILD_MANIFEST_FORMAT)" = "$DELIVERY_MANIFEST_FORMAT" ] \
         || fail "Unsupported build manifest format: $manifest"
     MF_GARNET_BUNDLE_ID=$(manifest_require "$manifest" GARNET_BUNDLE_ID GARNET_BUNDLE_ID)
@@ -473,22 +604,25 @@ verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
     fi
     verify_kext_kmod_abi "$payload/$GARNET_BUNDLE" "$GARNET_EXECUTABLE" "payload $GARNET_BUNDLE"
 
-    verify_bundle_identity "$payload/$ACCEL_BUNDLE" "$MF_ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
-        "payload $ACCEL_BUNDLE"
-    actual=$(bundle_value "$payload/$ACCEL_BUNDLE" CFBundleVersion) \
-        || fail "payload $ACCEL_BUNDLE has no CFBundleVersion"
+    accel_rel=$(resolve_payload_accel_relpath "$payload") \
+        || fail "Missing payload: $ACCEL_BUNDLE"
+    accel_bundle_path="$payload/$accel_rel"
+    verify_bundle_identity "$accel_bundle_path" "$MF_ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
+        "payload $accel_rel"
+    actual=$(bundle_value "$accel_bundle_path" CFBundleVersion) \
+        || fail "payload $accel_rel has no CFBundleVersion"
     [ "$actual" = "$MF_ACCEL_VERSION" ] \
         || fail "Payload Accel version is $actual, manifest says $MF_ACCEL_VERSION"
-    actual=$(sha256_file "$payload/$ACCEL_BUNDLE/Contents/MacOS/$ACCEL_EXECUTABLE")
+    actual=$(sha256_file "$accel_bundle_path/Contents/MacOS/$ACCEL_EXECUTABLE")
     [ "$actual" = "$MF_ACCEL_EXECUTABLE_SHA256" ] \
         || fail "Payload Accel executable hash differs from build manifest"
-    actual=$(sha256_file "$payload/$ACCEL_BUNDLE/Contents/Info.plist")
+    actual=$(sha256_file "$accel_bundle_path/Contents/Info.plist")
     [ "$actual" = "$MF_ACCEL_INFO_SHA256" ] \
         || fail "Payload Accel Info.plist hash differs from build manifest"
-    if actual=$(bundle_value "$payload/$ACCEL_BUNDLE" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
-        fail "Payload $ACCEL_BUNDLE must not declare a Lilu dependency"
+    if actual=$(bundle_value "$accel_bundle_path" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
+        fail "Payload $accel_rel must not declare a Lilu dependency"
     fi
-    verify_kext_kmod_abi "$payload/$ACCEL_BUNDLE" "$ACCEL_EXECUTABLE" "payload $ACCEL_BUNDLE"
+    verify_kext_kmod_abi "$accel_bundle_path" "$ACCEL_EXECUTABLE" "payload $accel_rel"
 
     if [ -e "$payload/$HDAU_BUNDLE" ] || [ -L "$payload/$HDAU_BUNDLE" ]; then
         verify_bundle_identity "$payload/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \

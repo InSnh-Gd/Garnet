@@ -418,6 +418,9 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdSetAlphaToCoverageEnableEXT             cmd_set_alpha_to_coverage_enable;
     PFN_vkCmdSetAlphaToOneEnableEXT                  cmd_set_alpha_to_one_enable;
     PFN_vkCmdSetLogicOpEnableEXT                     cmd_set_logic_op_enable;
+    PFN_vkCmdSetProvokingVertexModeEXT               cmd_set_provoking_vertex_mode;
+    /* VK_EXT_extended_dynamic_state2 */
+    PFN_vkCmdSetLogicOpEXT                           cmd_set_logic_op;
     /* VK_EXT_descriptor_buffer */
     PFN_vkGetDescriptorSetLayoutSizeEXT              get_descriptor_set_layout_size;
     PFN_vkGetDescriptorSetLayoutBindingOffsetEXT     get_descriptor_set_layout_binding_offset;
@@ -445,6 +448,7 @@ typedef struct gm_platform_ops {
     void        *ctx;
     const char *(*getenv_fn)(void *ctx, const char *key);
     int         (*setenv_fn)(void *ctx, const char *key, const char *val, int overwrite);
+    int         (*unsetenv_fn)(void *ctx, const char *key);
     uint64_t    (*now_ns_fn)(void *ctx);
     int         (*sandbox_check_fn)(void *ctx, const char *op, const char *path);
     int         (*user_cache_dir_fn)(void *ctx, char *buf, size_t cap);
@@ -458,6 +462,7 @@ typedef struct gm_platform_ops {
     int         (*fsync_fn)(void *ctx, int fd);
     void        (*dispatch_bg_fn)(void *ctx, void (*fn)(void *), void *arg);
     void        (*log_fn)(void *ctx, int level, const char *msg);
+    const char *(*proc_name_fn)(void *ctx);
 } gm_platform_ops_t;
 
 /* Monotonic clock fallback using POSIX CLOCK_MONOTONIC. */
@@ -483,6 +488,16 @@ static inline int gm_posix_setenv(void *ctx, const char *key, const char *val, i
 #endif
 }
 
+static inline int gm_posix_unsetenv(void *ctx, const char *key) {
+    (void)ctx;
+#if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || defined(_GNU_SOURCE) || defined(__APPLE__)
+    return key ? unsetenv(key) : -1;
+#else
+    (void)key;
+    return -1;
+#endif
+}
+
 static inline int gm_posix_fsync(void *ctx, int fd) {
     (void)ctx;
     return fsync(fd);
@@ -493,10 +508,11 @@ static inline gm_platform_ops_t gm_platform_posix_default(void) {
     memset(&ops, 0, sizeof(ops));
     /* Leave getenv_fn NULL for POSIX getenv() so hot-path callers can distinguish
      * real process env (safe to cache via pthread_once) from test-injected mocks. */
-    ops.getenv_fn = NULL;
-    ops.setenv_fn = gm_posix_setenv;
-    ops.now_ns_fn = gm_posix_now_ns;
-    ops.fsync_fn  = gm_posix_fsync;
+    ops.getenv_fn   = NULL;
+    ops.setenv_fn   = gm_posix_setenv;
+    ops.unsetenv_fn = gm_posix_unsetenv;
+    ops.now_ns_fn   = gm_posix_now_ns;
+    ops.fsync_fn    = gm_posix_fsync;
     return ops;
 }
 
@@ -514,7 +530,7 @@ static inline uint64_t gm_fnv1a64(const void *data, size_t len) {
     return gm_fnv1a64_update(UINT64_C(0xcbf29ce484222325), data, len);
 }
 
-/* Pure-C11 FIPS 180-4 SHA-256 (zero external crypto dependencies). */
+/* FIPS 180-4 SHA-256 (zero external crypto dependencies). */
 typedef struct {
     uint32_t state[8];
     uint64_t bitlen;

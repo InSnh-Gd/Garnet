@@ -11,9 +11,12 @@
 
 namespace garnet_telem {
 
-constexpr uint64_t kRefreshIntervalNs    = 1000000000ull; // 1 s active poll ceiling
-constexpr uint32_t kMaxPlausibleClockMhz = 5000u;
-constexpr uint32_t kMaxPlausiblePowerW   = 1500u;
+constexpr uint64_t kRefreshIntervalNs       = 1000000000ull; // 1 s active poll ceiling
+constexpr uint32_t kMaxPlausibleClockMhz    = 5000u;
+constexpr uint32_t kMaxPlausiblePowerW      = 1500u;
+constexpr uint32_t kMinPlausibleGfxVoltMv   = 200u;
+constexpr uint32_t kMaxPlausibleGfxVoltMv   = 2000u;
+constexpr uint32_t kMaxPlausibleGfxCurrMa   = 500000u;
 
 struct SmuTelemetryInput {
     bool     layoutVerified   { false };
@@ -112,8 +115,11 @@ inline void apply_memory_snapshot(GarnetTelemetryV2 *out,
                                   bool sysKnown, uint64_t sysUsedBytes) {
     if (!out) return;
     if (vramKnown && realVramBytes > 0ull) {
+        // Report allocator-managed pool accounting directly so un-allocatable boot/firmware
+        // reserves (vramBase + kGMCVRAMAllocOffset and kVramHiTotalReserve) are excluded
+        // from vramUsedBytes instead of being permanently billed as live VRAM usage.
         const uint64_t freeB = poolFreeBytes <= realVramBytes ? poolFreeBytes : realVramBytes;
-        const uint64_t usedB = (realVramBytes >= freeB) ? (realVramBytes - freeB) : poolUsedBytes;
+        const uint64_t usedB = poolUsedBytes <= realVramBytes ? poolUsedBytes : realVramBytes;
         out->vram_free_bytes = freeB;
         out->vram_used_bytes = usedB;
         out->valid_mask |= GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED;
@@ -281,6 +287,8 @@ struct SmuTelemetryV3Input {
     uint32_t vclkMhz         { 0u };
     uint32_t pcieGen         { 0u };
     uint32_t pcieWidth       { 0u };
+    uint32_t gfxVoltageMv    { 0u };
+    uint32_t gfxCurrentMa    { 0u };
 };
 
 inline bool decode_smu_sample_v3(const SmuTelemetryV3Input &in, GarnetTelemetryV3 *out) {
@@ -340,6 +348,14 @@ inline bool decode_smu_sample_v3(const SmuTelemetryV3Input &in, GarnetTelemetryV
         out->pcie_width = in.pcieWidth;
         mask |= GARNET_TELEM3_PCIE_LINK;
     }
+    if (in.gfxVoltageMv >= kMinPlausibleGfxVoltMv && in.gfxVoltageMv <= kMaxPlausibleGfxVoltMv) {
+        out->gfx_voltage_mv = in.gfxVoltageMv;
+        mask |= GARNET_TELEM3_GFX_VOLTAGE;
+    }
+    if (in.gfxCurrentMa > 0u && in.gfxCurrentMa <= kMaxPlausibleGfxCurrMa) {
+        out->gfx_current_ma = in.gfxCurrentMa;
+        mask |= GARNET_TELEM3_GFX_CURRENT;
+    }
     out->valid_mask = mask;
     return mask != 0u;
 }
@@ -370,6 +386,8 @@ struct TelemetryV3Cache {
     uint32_t vclkMhz         { 0u };
     uint32_t pcieGen         { 0u };
     uint32_t pcieWidth       { 0u };
+    uint32_t gfxVoltageMv    { 0u };
+    uint32_t gfxCurrentMa    { 0u };
 };
 
 inline void cache_write_v3(TelemetryV3Cache &c, const GarnetTelemetryV3 &s) {
@@ -389,6 +407,8 @@ inline void cache_write_v3(TelemetryV3Cache &c, const GarnetTelemetryV3 &s) {
     __atomic_store_n(&c.vclkMhz, s.vclk_mhz, __ATOMIC_RELAXED);
     __atomic_store_n(&c.pcieGen, s.pcie_gen, __ATOMIC_RELAXED);
     __atomic_store_n(&c.pcieWidth, s.pcie_width, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.gfxVoltageMv, s.gfx_voltage_mv, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.gfxCurrentMa, s.gfx_current_ma, __ATOMIC_RELAXED);
     __atomic_store_n(&c.hasSample, static_cast<uint8_t>(1u), __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&c.seq, seq + 2u, __ATOMIC_RELEASE);
@@ -414,6 +434,8 @@ inline bool cache_read_v3(const TelemetryV3Cache &c, bool *hasSampleOut, GarnetT
         tmp.vclk_mhz          = __atomic_load_n(&c.vclkMhz, __ATOMIC_RELAXED);
         tmp.pcie_gen          = __atomic_load_n(&c.pcieGen, __ATOMIC_RELAXED);
         tmp.pcie_width        = __atomic_load_n(&c.pcieWidth, __ATOMIC_RELAXED);
+        tmp.gfx_voltage_mv    = __atomic_load_n(&c.gfxVoltageMv, __ATOMIC_RELAXED);
+        tmp.gfx_current_ma    = __atomic_load_n(&c.gfxCurrentMa, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         const uint32_t s2 = __atomic_load_n(&c.seq, __ATOMIC_ACQUIRE);
         if (s1 == s2) {

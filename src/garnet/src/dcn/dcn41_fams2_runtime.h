@@ -27,6 +27,7 @@ struct KernelArmParams {
 	uint32_t      pitchPixels { 0u };
 	uint8_t       activeLinkRate { 0u };
 	uint8_t       bpc { 8u };
+	uint8_t       dscSlices { 0u };
 	uint16_t      dscBppX16 { 0u };
 	bool          dscEnabled { false };
 	bool          det0Allowed { true };

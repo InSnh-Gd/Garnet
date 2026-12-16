@@ -14,7 +14,7 @@ extension GarnetAppModel {
             self.fxActionMessage = statusNote
         } catch {
             self.fxActionFailed = true
-            self.fxActionMessage = "Failed to save MetalFX configuration: \(error)"
+            self.fxActionMessage = "Failed to save MetalFX settings: \(error)"
         }
     }
 
@@ -27,7 +27,7 @@ extension GarnetAppModel {
         next.upscaler = upscaler
         next.framegen = framegen
         next.pluginId = (pluginId?.isEmpty == false) ? pluginId : nil
-        saveFXConfig(next, statusNote: "Saved global MetalFX and frame generation settings.")
+        saveFXConfig(next, statusNote: "Saved global MetalFX and frame generation defaults.")
     }
 
     func setFXAppOverride(
@@ -39,7 +39,7 @@ extension GarnetAppModel {
         let trimmed = appKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             fxActionFailed = true
-            fxActionMessage = "Enter a bundle identifier or executable name."
+            fxActionMessage = "Enter a bundle ID or executable name."
             return
         }
         var next = fxConfig
@@ -48,13 +48,13 @@ extension GarnetAppModel {
             framegen: framegen,
             pluginId: (pluginId?.isEmpty == false) ? pluginId : nil
         )
-        saveFXConfig(next, statusNote: "Saved per-app MetalFX override for \(trimmed).")
+        saveFXConfig(next, statusNote: "Saved MetalFX override for \(trimmed).")
     }
 
     func removeFXAppOverride(appKey: String) {
         var next = fxConfig
         next.appOverrides.removeValue(forKey: appKey)
-        saveFXConfig(next, statusNote: "Removed per-app MetalFX override for \(appKey).")
+        saveFXConfig(next, statusNote: "Removed MetalFX override for \(appKey).")
     }
 
     func importFXPlugin(from sourceURL: URL) {
@@ -84,7 +84,7 @@ extension GarnetAppModel {
                 }
                 self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
                 self.fxActionFailed = false
-                self.fxActionMessage = "Installed plugin \(installed.manifest.displayName) (\(installed.manifest.pluginId))."
+                self.fxActionMessage = "Installed plugin \(installed.manifest.displayName)."
             case .failure(let err):
                 if let fxErr = err as? FXPluginError,
                    case .quarantineConfirmationRequired(let inspection) = fxErr {
@@ -144,7 +144,7 @@ extension GarnetAppModel {
     func reprobeFXPlugin(_ plugin: FXInstalledPlugin) {
         guard let cliURL = Self.locateBundledCLI() else {
             fxActionFailed = true
-            fxActionMessage = "Bundled garnetctl not found for isolated plugin probe."
+            fxActionMessage = "Bundled garnetctl not found for plugin check."
             return
         }
         isBusy = true
@@ -159,9 +159,9 @@ extension GarnetAppModel {
             self.fxProbeResults[pid] = probe
             self.fxActionFailed = !probe.ok
             if probe.ok {
-                self.fxActionMessage = "Probe succeeded for \(probe.displayName) v\(probe.version)."
+                self.fxActionMessage = "Verified \(probe.displayName) v\(probe.version)."
             } else {
-                self.fxActionMessage = "Probe failed for \(pid): \(probe.error ?? "unknown error")"
+                self.fxActionMessage = "Check failed for \(pid): \(probe.error ?? "unknown error")"
             }
         }
     }
@@ -182,7 +182,7 @@ extension GarnetAppModel {
             }
             self.installedFXPlugins = FXPluginManager.listInstalledPlugins()
             self.fxActionFailed = false
-            self.fxActionMessage = "Removed plugin \(pid)."
+            self.fxActionMessage = "Removed plugin \(plugin.manifest.displayName)."
         } catch {
             self.fxActionFailed = true
             self.fxActionMessage = "Failed to remove plugin \(pid): \(error)"
@@ -203,9 +203,9 @@ struct MetalFXPluginsView: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("MetalFX & Plugins")
+                    Text("MetalFX")
                         .font(.title2).bold()
-                    Text("Configure MetalFX upscaling, frame generation backends, and user-installed .garnetfx plugins")
+                    Text("Choose upscaling and frame generation backends, or manage external plugins.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -273,7 +273,7 @@ struct MetalFXPluginsView: View {
                         .disabled(model.isBusy)
                     }
 
-                    Text("Configuration is saved in your user directory (no administrator password required). It applies automatically to standalone apps, Steam, and CrossOver; Mac App Store sandboxed apps remain on default Auto.")
+                    Text("Applies automatically to standalone apps, Steam, and CrossOver without admin access. Sandboxed Mac App Store apps stay on Auto.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -287,7 +287,7 @@ struct MetalFXPluginsView: View {
 
                 Section("Per-App Overrides") {
                     HStack(spacing: 8) {
-                        TextField("Bundle ID or executable name (e.g. com.example.game)", text: $newAppKey)
+                        TextField("Bundle ID or executable name (for example com.example.game)", text: $newAppKey)
                             .textFieldStyle(.roundedBorder)
                         Picker("Upscaler", selection: $newAppUpscaler) {
                             ForEach(upscalerChoices, id: \.self) { u in
@@ -297,7 +297,7 @@ struct MetalFXPluginsView: View {
                         .labelsHidden()
                         .frame(width: 110)
 
-                        Picker("FrameGen", selection: $newAppFrameGen) {
+                        Picker("Frame Generation", selection: $newAppFrameGen) {
                             ForEach(FXFrameGenBackend.allCases, id: \.self) { f in
                                 Text(f.displayName).tag(f)
                             }
@@ -331,7 +331,7 @@ struct MetalFXPluginsView: View {
 
                     let sortedKeys = model.fxConfig.appOverrides.keys.sorted()
                     if sortedKeys.isEmpty {
-                        Text("No per-app overrides configured. All apps inherit global defaults unless overridden via environment variables.")
+                        Text("No per-app overrides yet. All apps use the global defaults above.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -343,13 +343,13 @@ struct MetalFXPluginsView: View {
                                             .font(.subheadline).bold()
                                         let uLabel = (ov.upscaler ?? model.fxConfig.upscaler).displayName
                                         let fLabel = (ov.framegen ?? model.fxConfig.framegen).displayName
-                                        let pSuffix = ov.pluginId.map { " | Plugin: \($0)" } ?? ""
-                                        Text("Upscaler: \(uLabel) | FrameGen: \(fLabel)\(pSuffix)")
+                                        let pSuffix = ov.pluginId.map { " · Plugin: \($0)" } ?? ""
+                                        Text("Upscaler: \(uLabel) · FrameGen: \(fLabel)\(pSuffix)")
                                             .font(.caption)
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
-                                    Button("Remove", role: .destructive) {
+                                    Button("Remove Override", role: .destructive) {
                                         model.removeFXAppOverride(appKey: key)
                                     }
                                     .disabled(model.isBusy)
@@ -359,18 +359,18 @@ struct MetalFXPluginsView: View {
                     }
                 }
 
-                Section("Installed FX Plugins") {
+                Section("External Plugins") {
                     FileDropRow(
                         systemImage: "puzzlepiece.extension",
-                        message: "Drop a .garnetfx bundle or bare .dylib here to precheck, probe in an isolated subprocess, and install",
-                        buttonTitle: "Import Plugin...",
+                        message: "Drop a .garnetfx plugin or .dylib here to verify and install",
+                        buttonTitle: "Import Plugin…",
                         disabled: model.isBusy,
                         onPick: { pickPluginPanel() },
                         onDropURL: { url in model.importFXPlugin(from: url) }
                     )
 
                     if model.installedFXPlugins.isEmpty {
-                        Text("No external plugins installed. Built-in MIT FSR 3.1 and WMMA ML-FG remain available automatically.")
+                        Text("No external plugins installed. Built-in FSR 3.1 and Garnet frame generation work out of the box.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -403,7 +403,7 @@ struct MetalFXPluginsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(plugin.manifest.displayName) v\(plugin.manifest.version)")
                         .font(.headline)
-                    Text("\(plugin.manifest.pluginId) by \(plugin.manifest.vendor)")
+                    Text(plugin.manifest.vendor)
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -432,25 +432,35 @@ struct MetalFXPluginsView: View {
                 }
             }
 
-            Text("SHA-256: \(plugin.manifest.sha256.prefix(16))... | Signing: \(plugin.signature.authority)")
-                .font(.caption2.monospaced())
-                .foregroundColor(.secondary)
-
             if let p = probe {
-                Text(p.ok
-                     ? "Probe OK (required host features: 0x\(String(p.requiredHostFeatures, radix: 16)))"
-                     : "Probe failed: \(p.error ?? "unknown error")")
-                    .font(.caption2)
+                Text(p.ok ? "Plugin verified." : "Check failed: \(p.error ?? "unknown error")")
+                    .font(.caption)
                     .foregroundColor(p.ok ? .green : .red)
             }
 
+            DisclosureGroup("Signing & Hash Details") {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Plugin ID: \(plugin.manifest.pluginId)")
+                    Text("SHA-256: \(plugin.manifest.sha256)")
+                    Text("Signing: \(plugin.signature.authority)")
+                    if let p = probe, p.ok {
+                        Text("Required host features: 0x\(String(p.requiredHostFeatures, radix: 16))")
+                    }
+                }
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.secondary)
+                .textSelection(.enabled)
+                .padding(.top, 2)
+            }
+            .font(.caption)
+
             HStack {
-                Button("Re-Probe") {
+                Button("Check Plugin") {
                     model.reprobeFXPlugin(plugin)
                 }
                 .disabled(model.isBusy)
 
-                Button("Uninstall", role: .destructive) {
+                Button("Remove Plugin", role: .destructive) {
                     model.removeFXPlugin(plugin)
                 }
                 .disabled(model.isBusy)
@@ -489,11 +499,11 @@ struct MetalFXPluginsView: View {
                 Image(systemName: "exclamationmark.shield.fill")
                     .font(.title2)
                     .foregroundColor(.orange)
-                Text("Confirm Downloaded Plugin Trust")
+                Text("Trust Downloaded Plugin?")
                     .font(.title3).bold()
             }
 
-            Text("This plugin carries the macOS com.apple.quarantine attribute. macOS blocks quarantined libraries when games attempt to load them. Garnet never removes quarantine silently.")
+            Text("macOS blocks newly downloaded plugins until you approve them. Garnet never removes quarantine automatically.")
                 .font(.callout)
                 .foregroundColor(.secondary)
 
@@ -513,7 +523,7 @@ struct MetalFXPluginsView: View {
             .background(Color.secondary.opacity(0.08))
             .cornerRadius(8)
 
-            Text("Clicking Trust and Install copies the plugin into your Garnet Plugins folder and clears com.apple.quarantine on the installed copy only.")
+            Text("Trusting this plugin copies it into your Garnet Plugins folder and clears quarantine on the installed copy only.")
                 .font(.caption)
                 .foregroundColor(.secondary)
 

@@ -18,9 +18,9 @@ constexpr uint32_t kGarnetUabiRecordBytes = 32u;
 
 // Expected kernel/userspace ABI constants (static_assert verified in Garnet.kext
 // against GarnetUserClientABI.h and GarnetNativeABI.h).
-constexpr uint32_t kGarnetUabiExpectedUc  = 7u;
+constexpr uint32_t kGarnetUabiExpectedUc  = 8u;
 constexpr uint16_t kGarnetUabiNativeMajor = 2u;
-constexpr uint16_t kGarnetUabiNativeMinor = 1u;
+constexpr uint16_t kGarnetUabiNativeMinor = 2u;
 
 constexpr char kGarnetUabiPath[] =
     "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/garnet-abi";

@@ -403,55 +403,75 @@ int main() {
 		       "MES SCHED/KIQ doorbells are 8-byte aligned, 8 bytes apart, inside CP_MEC_DOORBELL_RANGE");
 	}
 
-	// Mode-aware UCLK unpin timing margin policy (prevents OPTC0 underflow on 4K@160Hz DSC).
+	// Mode-aware UCLK unpin timing margin policy (non-FAMS2 requires >= 600 us VBLANK).
+	static_assert(kUclkUnpinMinVblankUs == 600u, "non-FAMS2 UCLK unpin floor is 600 us");
+	const uint32_t det1080p60 = det0_buffer_us(kDet0ExpandedBytes, 1920u, 2200u, 148500000ULL);
+	const uint32_t vb1080p60  = vblank_us(1080u, 1125u, 2200u, 148500000ULL);
+	expect(det1080p60 >= 1100u, "1080p@60Hz 576 KiB DET0 exceeds 250 us floor");
+	expect(vb1080p60 >= 660u && vb1080p60 <= 670u, "1080p@60Hz VBLANK is ~666 us (>= 600 us)");
+	expect(uclk_unpin_safe_for_mode(false, true, false, det1080p60, vb1080p60),
+	       "1080p@60Hz non-DSC with 576 KiB DET0 and >= 600 us VBLANK is safe to unpin UCLK");
+	expect(!uclk_unpin_safe_for_mode(true, true, false, det1080p60, vb1080p60),
+	       "garnet-uclk-pin=1 blocks UCLK unpin even on >= 600 us VBLANK");
+	expect(!uclk_unpin_safe_for_mode(false, false, false, det1080p60, vb1080p60),
+	       "unexpanded DET0 blocks UCLK unpin");
+	expect(!uclk_unpin_safe_for_mode(false, true, true, det1080p60, vb1080p60),
+	       "DSC always forces UCLK pinned without FAMS2 proof even with >= 600 us VBLANK");
+
+	// Exact non-FAMS2 VBLANK floor boundaries: 462 us and 599 us hold UCLK; 600 us allows unpin.
+	expect(!uclk_unpin_safe_for_mode(false, true, false, kUclkUnpinMinDetBufUs, 462u),
+	       "462 us VBLANK without FAMS2 proof holds UCLK pinned");
+	expect(!uclk_unpin_safe_for_mode(false, true, false, kUclkUnpinMinDetBufUs, 599u),
+	       "599 us VBLANK without FAMS2 proof holds UCLK pinned");
+	expect(uclk_unpin_safe_for_mode(false, true, false, kUclkUnpinMinDetBufUs, 600u),
+	       "600 us VBLANK with >= 250 us DET0 allows UCLK unpin");
+
 	const uint32_t det4k60 = det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 533250000ULL);
 	const uint32_t vb4k60  = vblank_us(2160u, 2222u, 4000u, 533250000ULL);
 	expect(det4k60 >= 280u && det4k60 <= 295u, "4K@60Hz 576 KiB DET0 holds ~288 us");
-	expect(vb4k60 >= 460u && vb4k60 <= 470u, "4K@60Hz VBLANK is ~465 us");
-	expect(uclk_unpin_safe_for_mode(false, true, false, det4k60, vb4k60),
-	       "4K@60Hz non-DSC with 576 KiB DET0 is safe to unpin UCLK");
-	expect(!uclk_unpin_safe_for_mode(true, true, false, det4k60, vb4k60),
-	       "garnet-uclk-pin=1 blocks UCLK unpin even on 4K@60Hz");
-	expect(!uclk_unpin_safe_for_mode(false, false, false, det4k60, vb4k60),
-	       "unexpanded DET0 blocks UCLK unpin");
+	expect(vb4k60 >= 460u && vb4k60 <= 470u, "4K@60Hz VBLANK is ~465 us (< 600 us)");
+	expect(!uclk_unpin_safe_for_mode(false, true, false, det4k60, vb4k60),
+	       "4K@60Hz (~465 us VBLANK) holds UCLK pinned without FAMS2 proof");
 
-	const uint32_t det4k160 = det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 1479000000ULL);
-	const uint32_t vb4k160  = vblank_us(2160u, 2200u, 4000u, 1479000000ULL);
-	expect(det4k160 >= 100u && det4k160 <= 110u, "4K@160Hz DSC 576 KiB DET0 holds only ~103 us");
-	expect(vb4k160 >= 105u && vb4k160 <= 112u, "4K@160Hz DSC VBLANK is only ~108 us");
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160),
-	       "4K@160Hz DSC stays pinned at top UCLK to prevent top-1/10th OPTC0 underflow");
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k60, vb4k60),
-	       "DSC always forces UCLK pinned even with wide timing margins");
+	const uint32_t detHighHz = det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 1479000000ULL);
+	const uint32_t vbHighHz  = vblank_us(2160u, 2200u, 4000u, 1479000000ULL);
+	expect(detHighHz >= 100u && detHighHz <= 110u, "high-refresh DSC 576 KiB DET0 holds only ~103 us");
+	expect(vbHighHz >= 105u && vbHighHz <= 112u, "high-refresh DSC VBLANK is only ~108 us");
+	expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz),
+	       "high-refresh DSC stays pinned at top UCLK without FAMS2 proof");
 	Fams2ModeProof proof {};
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160, proof),
+	expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz, proof),
 	       "without DAL/DML/FAMS2 proof, DSC stays pinned");
 	proof = {true, true, true, true, true, 0x41u, 7u, 7u, false};
-	expect(uclk_unpin_safe_for_mode(false, false, true, det4k160, vb4k160, proof),
-	       "confirmed FAMS2/MALL permits DSC even without Stage 3 timing margins");
+	expect(uclk_unpin_safe_for_mode(false, false, true, detHighHz, vbHighHz, proof),
+	       "confirmed FAMS2/MALL permits DSC even without non-FAMS2 timing margins");
+	expect(uclk_unpin_safe_for_mode(false, true, false, det4k60, vb4k60, proof),
+	       "confirmed FAMS2/MALL permits 465 us non-DSC UCLK unpin");
+	expect(uclk_unpin_safe_for_mode(false, true, false, kUclkUnpinMinDetBufUs, 462u, proof),
+	       "confirmed FAMS2/MALL permits 462 us non-DSC UCLK unpin");
 	expect(uclk_unpin_safe_for_mode(false, false, false, 0u, 0u, proof),
 	       "confirmed FAMS2/MALL does not require a single expanded DET pipe");
-	expect(!uclk_unpin_safe_for_mode(true, false, true, det4k160, vb4k160, proof),
+	expect(!uclk_unpin_safe_for_mode(true, false, true, detHighHz, vbHighHz, proof),
 	       "forced UCLK pin overrides confirmed hardware programming");
 	for (bool Fams2ModeProof::*field : {&Fams2ModeProof::allowed, &Fams2ModeProof::dalActive,
 	                                    &Fams2ModeProof::dmlPstateSupported,
 	                                    &Fams2ModeProof::configCompleted, &Fams2ModeProof::mallProgrammed}) {
 		Fams2ModeProof incomplete = proof;
 		incomplete.*field = false;
-		expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160, incomplete),
+		expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz, incomplete),
 		       "missing any FAMS2 dependency prevents a framebuffer UCLK floor change");
 	}
 	Fams2ModeProof stale = proof;
 	stale.liveModeGeneration = 8u;
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160, stale), "stale config keeps UCLK pinned");
+	expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz, stale), "stale config keeps UCLK pinned");
 	stale.liveModeGeneration = stale.configGeneration = 0u;
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160, stale), "no active mode binding keeps UCLK pinned");
+	expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz, stale), "no active mode binding keeps UCLK pinned");
 	proof.fwVersion = 21u;
-	expect(!uclk_unpin_safe_for_mode(false, true, true, det4k160, vb4k160, proof), "decimal 21 is not the firmware's packed version");
+	expect(!uclk_unpin_safe_for_mode(false, true, true, detHighHz, vbHighHz, proof), "decimal 21 is not the firmware's packed version");
 	proof.fwVersion = 0x41u;
 	proof.underflowLatched = true;
-	expect(!uclk_unpin_safe_for_mode(false, true, false, det4k60, vb4k60, proof),
-	       "an underflow overrides even the legacy timing-margin fallback");
+	expect(!uclk_unpin_safe_for_mode(false, true, false, det1080p60, vb1080p60, proof),
+	       "an underflow overrides even the >= 600 us non-FAMS2 timing-margin fallback");
 
 	const uint32_t det4k120 = det0_buffer_us(kDet0ExpandedBytes, 3840u, 4000u, 1066500000ULL);
 	const uint32_t vb4k120  = vblank_us(2160u, 2222u, 4000u, 1066500000ULL);
@@ -460,8 +480,8 @@ int main() {
 
 	const uint32_t det1440p120 = det0_buffer_us(kDet0ExpandedBytes, 2560u, 2720u, 497750000ULL);
 	const uint32_t vb1440p120  = vblank_us(1440u, 1525u, 2720u, 497750000ULL);
-	expect(uclk_unpin_safe_for_mode(false, true, false, det1440p120, vb1440p120),
-	       "1440p@120Hz non-DSC has sufficient DET0 (~314 us) and VBLANK (~464 us)");
+	expect(!uclk_unpin_safe_for_mode(false, true, false, det1440p120, vb1440p120),
+	       "1440p@120Hz (~464 us VBLANK < 600 us) keeps UCLK pinned without FAMS2 proof");
 
 	const uint32_t det1440p144 = det0_buffer_us(kDet0ExpandedBytes, 2560u, 2720u, 580000000ULL);
 	const uint32_t vb1440p144  = vblank_us(1440u, 1481u, 2720u, 580000000ULL);
@@ -1046,6 +1066,22 @@ int main() {
 		IdleDpmGovernor satGov {};
 		satGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, UINT64_MAX - 100ULL);
 		expect(satGov.graceUntilNs == UINT64_MAX, "graceUntilNs saturates on uint64_t overflow");
+	}
+
+	// CP_STAT idle check under active vs halted MES (bit 31 stays set while MES runs).
+	{
+		static_assert(kCpStatMesBusyBit == 0x80000000u, "CP_STAT MES busy bit is bit 31");
+		static_assert(cp_stat_is_idle(0x00000000u, false), "CP_STAT=0 is idle with MES halted");
+		static_assert(cp_stat_is_idle(0x00000000u, true), "CP_STAT=0 is idle with MES active");
+		static_assert(cp_stat_is_idle(0x80000000u, true), "CP_STAT bit 31 alone is idle while MES is active");
+		static_assert(!cp_stat_is_idle(0x80000000u, false), "CP_STAT bit 31 alone is busy when MES is halted");
+		static_assert(!cp_stat_is_idle(0x80000001u, true), "CP_STAT low busy bit stays busy with MES active");
+		static_assert(!cp_stat_is_idle(0x80000001u, false), "CP_STAT low busy bit stays busy with MES halted");
+		static_assert(!cp_stat_is_idle(0x00000001u, true), "CP_STAT bit 0 alone is busy with MES active");
+		static_assert(!cp_stat_is_idle(0xFFFFFFFFu, true), "CP_STAT 0xFFFFFFFF fails closed as busy");
+		expect(cp_stat_is_idle(0x80000000u, true), "runtime CP_STAT 0x80000000 idle iff MES active");
+		expect(!cp_stat_is_idle(0x80000000u, false), "runtime CP_STAT 0x80000000 busy when MES halted");
+		expect(!cp_stat_is_idle(0x80000001u, true), "runtime CP_STAT 0x80000001 busy even with MES active");
 	}
 
 	std::printf("garnet_power_policy_test: %d checks, %d failed\n", gChecks, gFail);

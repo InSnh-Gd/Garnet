@@ -43,10 +43,12 @@ const FwBlob *fw_find_by_name(const char *name);
 bool          fw_chip_complete(const AsicInfo *asic);
 
 // External VFS firmware lifecycle (active when GARNET_EMBED_FW == 0;
-// embedded builds always report ready).
+// embedded builds always report ready). `maxWaitMs == 0` uses the default
+// garnet_fw::kFwMountWaitBudgetMs ceiling.
 bool        fw_ensure_loaded(const AsicInfo *asic,
                              const char **outStatus = nullptr,
-                             const char **outSource = nullptr);
+                             const char **outSource = nullptr,
+                             uint32_t maxWaitMs = 0u);
 void        fw_release_runtime();
 const char *fw_status_name();
 const char *fw_source_name();

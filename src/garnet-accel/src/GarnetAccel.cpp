@@ -8,20 +8,30 @@
 #include <string.h>
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
+#include <IOKit/IOReportTypes.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 
 #include "GarnetDisplayOps.h"
@@ -77,6 +87,10 @@ void garnet_family_init_config(IOGraphicsAccelerator2 *self)
 bool garnet_family_task_init(IOAccelTask *self, IOGraphicsAccelerator2 *accel,
                              uint32_t kind, IORangeAllocator **ra)
     __asm__("__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator");
+void garnet_stats_add_channel(IOAccelStatistics2 *self, const char *name, uint64_t chId)
+    __asm__("__ZN18IOAccelStatistics210addChannelEPKcy");
+void garnet_stats_set_channel_value(IOAccelStatistics2 *self, uint64_t chId, uint64_t value)
+    __asm__("__ZN18IOAccelStatistics215setChannelValueEyy");
 }
 
 namespace {
@@ -102,6 +116,13 @@ static inline bool garnet_aux_killed() {
     uint32_t v = 1u;
     const bool present = PE_parse_boot_argn("garnet-aux", &v, sizeof(v));
     return !garnetaccel::aux_enabled(present, v);
+}
+
+static inline bool garnet_ioreport_killed() {
+    if (garnet_aux_killed()) return true;
+    uint32_t v = 1u;
+    const bool present = PE_parse_boot_argn("garnet-ioreport", &v, sizeof(v));
+    return !garnetaccel::ioreport_enabled(present, v);
 }
 
 static inline void garnet_trace(uint32_t ev, uint64_t a, uint64_t b) {
@@ -275,6 +296,11 @@ class GarnetStatistics : public IOAccelStatistics2 {
     OSDeclareDefaultStructors(GarnetStatistics)
 public:
     virtual void _vslot36() override;
+    virtual void _vslot39() override;
+    virtual void _vslot40() override;
+    virtual void _vslot41() override;
+
+    garnetaccel::StatsReportState fReportState {};
 };
 
 class IOAccelGarnetSubmitter : public IOAccelSubmitter2 {
@@ -323,7 +349,11 @@ private:
 class GarnetFramebuffer : public IOFramebuffer {
     OSDeclareDefaultStructors(GarnetFramebuffer)
 public:
+    virtual IOReturn setProperties(OSObject *properties) override;
     virtual bool start(IOService *provider) override;
+    virtual void stop(IOService *provider) override;
+    virtual IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                   UInt32 dataWidth, void *data, bool syncToVBL) override;
     virtual IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     virtual IODeviceMemory *getVRAMRange() override;
     virtual IOReturn enableController() override;
@@ -342,26 +372,60 @@ public:
     virtual IOReturn setDisplayMode(IODisplayModeID displayMode, IOIndex depth) override;
     virtual IOReturn getStartupDisplayMode(IODisplayModeID *displayMode,
                                            IOIndex *depth) override;
+    virtual IOReturn setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                        UInt32 numEntries, IOOptionBits options) override;
+    virtual IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                   UInt32 dataWidth, void *data) override;
     virtual IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
     virtual IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
+    virtual IOReturn getTimingInfoForDisplayMode(IODisplayModeID displayMode,
+                                                 IOTimingInformation *info) override;
+    virtual IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override;
+    virtual IOReturn setDetailedTimings(OSArray *array) override;
     virtual IOItemCount getConnectionCount() override;
     virtual IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                uintptr_t value) override;
     virtual IOReturn getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                uintptr_t *value) override;
+    virtual IOReturn setCursorImage(void *cursorImage) override;
+    virtual IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
     virtual bool hasDDCConnect(IOIndex connectIndex) override;
     virtual IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                  IOSelect blockType, IOOptionBits options,
                                  UInt8 *data, IOByteCount *length) override;
+    virtual IOReturn registerForInterruptType(IOSelect interruptType,
+                                              IOFBInterruptProc proc, OSObject *target, void *ref,
+                                              void **interruptRef) override;
+    virtual IOReturn unregisterInterrupt(void *interruptRef) override;
+    virtual IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+    virtual IOReturn doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing,
+                                  struct IOI2CRequest *request) override;
 
 private:
     void initForPM();
+    bool refreshState();
+    void syncDisplayProperties();
+    bool queryHardwareCursorReady();
 
-    const GarnetDispOps *fOps        { nullptr };
-    IOService           *fNub        { nullptr };
-    GarnetDispSnap       fSnap       {};
-    uint32_t             fPowerState { 2u };
-    uint32_t             fConnPower  { 1u };
+    const GarnetDispOps *fOps             { nullptr };
+    IOService           *fNub             { nullptr };
+    GarnetDispSnap       fSnap            {};
+    GarnetDispState      fState           {};
+    uint32_t             fIndex           { 0u };
+    uint32_t             fPowerState      { 2u };
+    uint32_t             fConnPower       { 1u };
+    bool                 fHasStateFn      { false };
+    bool                 fHasModesFn      { false };
+    bool                 fHasCursorFn     { false };
+    bool                 fAllow30Bit      { false };
+    bool                 fPmRegistered    { false };
+    uint64_t             fSyncedPropsGen  { 0ull };
+    volatile uint32_t    fStopping        { 0u };
+    uint32_t             fConnectIrqToken { 0u };
+    uint32_t             fVblIrqToken     { 0u };
+    IOLock              *fCursorLock      { nullptr };
+    uint32_t            *fCursorStage     { nullptr };
+    volatile uint32_t    fCursorInFlight  { 0u };
 };
 
 // Compile-time instance size sanity checks against the generated parent declarations.
@@ -622,6 +686,8 @@ extern "C" void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *di
                 }
                 if (t3.valid_mask & GARNET_TELEM3_VRAM_LARGEST_FREE)
                     garnet_dict_set_u64(dict, "vramLargestFreeBytes", t3.vram_largest_free_bytes);
+                if (t3.valid_mask & GARNET_TELEM3_GFX_VOLTAGE)
+                    garnet_dict_set_u64(dict, "Core Voltage(mV)", t3.gfx_voltage_mv);
             }
         }
         return;
@@ -645,6 +711,87 @@ extern "C" void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *di
 
 __attribute__((naked)) void GarnetStatistics::_vslot36() {
     __asm__("jmp _garnet_stats_write_perf");
+}
+
+extern "C" void garnet_stats_setup_channels(GarnetStatistics *self) {
+    using BaseFn = void (*)(void *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOAccelStatistics2[2u + 39u]);
+    if (baseFn) baseFn(self);
+
+    if (!self) return;
+    garnetaccel::stats_report_state_init(&self->fReportState);
+    if (garnet_ioreport_killed()) return;
+
+    garnetaccel::stats_register_all_channels(
+        &self->fReportState, self,
+        [](void *s, const char *name, uint64_t chId) {
+            garnet_stats_add_channel(static_cast<IOAccelStatistics2 *>(s), name, chId);
+        });
+}
+
+extern "C" IOReturn garnet_stats_configure_report(GarnetStatistics *self,
+                                                  IOReportChannelList *channels,
+                                                  IOReportConfigureAction action,
+                                                  void *result, void *destination) {
+    if (!garnet_ioreport_killed() && self && channels &&
+        __atomic_load_n(&self->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u) {
+        const uint32_t n = (channels->nchannels > garnetaccel::kMaxConfigureChannels)
+            ? garnetaccel::kMaxConfigureChannels
+            : channels->nchannels;
+        for (uint32_t i = 0u; i < n; ++i) {
+            garnetaccel::stats_configure_channel(&self->fReportState,
+                                                 static_cast<uint32_t>(action),
+                                                 channels->channels[i].channel_id);
+        }
+    }
+    using BaseFn = IOReturn (*)(void *, IOReportChannelList *, IOReportConfigureAction, void *, void *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOAccelStatistics2[2u + 40u]);
+    return baseFn ? baseFn(self, channels, action, result, destination) : kIOReturnSuccess;
+}
+
+extern "C" IOReturn garnet_stats_update_report(GarnetStatistics *self,
+                                               IOReportChannelList *channels,
+                                               IOReportUpdateAction action,
+                                               void *result, void *destination) {
+    if (!garnet_ioreport_killed() && self && action == kIOReportCopyChannelData &&
+        __atomic_load_n(&self->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u &&
+        gOps && gCtx && garnetaccel::telemetry_v2_enabled(gOps)) {
+        GarnetTelemetryV2 t2 {};
+        const bool v2Ok = (gOps->get_telemetry_v2(gCtx, &t2) == 0 && t2.valid_mask != 0u);
+        GarnetTelemetryV3 t3 {};
+        const bool v3Ok = garnetaccel::telemetry_v3_enabled(gOps) &&
+                          (gOps->get_telemetry_v3(gCtx, &t3) == 0 && t3.valid_mask != 0u);
+
+        uint64_t ticks = 0ull, nowNs = 0ull;
+        clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks, &nowNs);
+
+        garnetaccel::StatsChannelSample sample {};
+        garnetaccel::stats_sample_step(&self->fReportState, nowNs,
+                                       v2Ok ? &t2 : nullptr,
+                                       v3Ok ? &t3 : nullptr,
+                                       &sample);
+        garnetaccel::stats_emit_sample(
+            &sample, self,
+            [](void *s, uint64_t chId, uint64_t val) {
+                garnet_stats_set_channel_value(static_cast<IOAccelStatistics2 *>(s), chId, val);
+            });
+    }
+    using BaseFn = IOReturn (*)(void *, IOReportChannelList *, IOReportUpdateAction, void *, void *);
+    auto baseFn = reinterpret_cast<BaseFn>(garnet_ztvfam_IOAccelStatistics2[2u + 41u]);
+    return baseFn ? baseFn(self, channels, action, result, destination) : kIOReturnSuccess;
+}
+
+__attribute__((naked)) void GarnetStatistics::_vslot39() {
+    __asm__("jmp _garnet_stats_setup_channels");
+}
+
+__attribute__((naked)) void GarnetStatistics::_vslot40() {
+    __asm__("jmp _garnet_stats_configure_report");
+}
+
+__attribute__((naked)) void GarnetStatistics::_vslot41() {
+    __asm__("jmp _garnet_stats_update_report");
 }
 
 // ---- GarnetAccelerator ----
@@ -720,6 +867,8 @@ bool GarnetAccelerator::start(IOService *provider) {
     } else {
         removeProperty("IOGLBundleName");
     }
+    setProperty("Garnet,IOReport", garnet_ioreport_killed() ? "disabled" : "active");
+    setProperty("Garnet,DisplayPipeScanout", kOSBooleanTrue);
 
     registerService();
     garnet_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(this));
@@ -1178,6 +1327,13 @@ void IOAccelGarnetSubmitter::releaseTokenOnce() {
 }
 
 bool IOAccelGarnetSubmitter::start(IOService *provider) {
+    // Match IOSurfaceRootUserClient: atomic fOpened/fReleasing/fInFlight and delegated
+    // per-session locks protect all methods; XNU IOUserClientDefaultLocking would otherwise
+    // block IOConnectMapMemory64 behind concurrent TIMELINE_WAIT readers and deadlock.
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanTrue);
+
     if (!IOAccelSubmitter2::start(provider)) return false;
 
     OSNumber *nLast = OSNumber::withNumber(0ull, 64u);

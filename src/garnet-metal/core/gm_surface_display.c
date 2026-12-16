@@ -1,7 +1,7 @@
 /*
- * gm_surface_display.c - Pure C11 implementation of CRC32, IOSurface import cache,
+ * gm_surface_display.c - Implementation of CRC32, IOSurface import cache,
  * WindowServer OPTIMAL hi-pool VRAM surface cache, alias detection, resource ledger,
- * and multi-slot scanout flip with adaptive condvar Present Hold.
+ * and rectangle helpers.
  */
 #include "gm_surface_display.h"
 
@@ -381,7 +381,7 @@ static void gm_vs_release_evicted_outside_lock(gm_vram_surf_cache_t *vc,
         evict_release(evict_owner);
     }
     if (evict_img != VK_NULL_HANDLE || (evict_mem && evict_mem->mem != VK_NULL_HANDLE)) {
-        uint64_t sub = atomic_load_explicit(&vc->pool->submitted_serial, memory_order_acquire);
+        uint64_t sub = gm_memory_pool_retire_serial(vc->pool);
         if (evict_mem && evict_mem->mem != VK_NULL_HANDLE)
             gm_memory_pool_account_logical(vc->pool, -(int64_t)evict_mem->size);
         gm_memory_pool_defer_image(vc->pool, evict_img, VK_NULL_HANDLE,
@@ -611,7 +611,9 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         const VkImageUsageFlags base_usage =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+            ((vc->vkd && vc->vkd->feats.attachment_feedback_loop_layout)
+                ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0u);
         const VkImageCreateFlags base_flags = (fmt_cnt > 1u) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u;
         const VkImageCreateFlags st_flags =
             base_flags | ((fmt->srgb_partner != VK_FORMAT_UNDEFINED) ? VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u);
@@ -735,6 +737,7 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         slot->is_class2 = !immediate_admit;
         slot->vram_bytes = vmem.size;
         slot->needs_read_barrier = false;
+        slot->last_writer_was_gfx_att = false;
         slot->write_gen = 0ull;
         slot->admitted = true;
         if (slot->is_class2) vc->class2_vram_bytes += slot->vram_bytes;
@@ -983,6 +986,79 @@ VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id) {
     }
     gm_mutex_unlock(&vc->surface_mu);
     return lay;
+}
+
+uint64_t gm_vs_cache_note_write(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att) {
+    if (!vc || vs_id == 0ull) return 0ull;
+    uint64_t gen = 0ull;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->needs_read_barrier = true;
+            if (is_gfx_att) e->last_writer_was_gfx_att = true;
+            gen = ++e->write_gen;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return gen;
+}
+
+void gm_vs_cache_set_last_writer_gfx_att(gm_vram_surf_cache_t *vc, uint64_t vs_id, bool is_gfx_att) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->last_writer_was_gfx_att = is_gfx_att;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+}
+
+bool gm_vs_cache_sync_state(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                            VkImageLayout *out_layout,
+                            uint64_t *out_write_gen,
+                            bool *out_last_writer_gfx_att) {
+    if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (out_write_gen) *out_write_gen = 0ull;
+    if (out_last_writer_gfx_att) *out_last_writer_gfx_att = false;
+    if (!vc || vs_id == 0ull) return false;
+    bool found = false;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        const gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            if (out_layout) *out_layout = e->last_layout;
+            if (out_write_gen) *out_write_gen = e->write_gen;
+            if (out_last_writer_gfx_att) *out_last_writer_gfx_att = e->last_writer_was_gfx_att;
+            found = true;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return found;
+}
+
+uint64_t gm_vs_cache_note_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                                  VkImageLayout layout, bool clear_gfx_att) {
+    if (!vc || vs_id == 0ull) return 0ull;
+    uint64_t gen = 0ull;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            e->last_layout = layout;
+            e->needs_read_barrier = false;
+            if (clear_gfx_att) e->last_writer_was_gfx_att = false;
+            gen = e->write_gen;
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+    return gen;
 }
 
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed) {
@@ -1435,153 +1511,7 @@ const gm_ledger_entry_t *gm_ledger_find(const gm_ledger_t *l, uint64_t id) {
     return NULL;
 }
 
-/* ---- Scanout Flip & Adaptive Condvar Present Hold ---- */
-
-void gm_dispflip_init(gm_dispflip_t *df, uint32_t num_slots) {
-    if (!df) return;
-    memset(df, 0, sizeof(*df));
-    if (num_slots == 0u || num_slots > GM_DF_MAX_SLOTS) num_slots = GM_DF_MAX_SLOTS;
-    df->num_slots = num_slots;
-    df->active = true;
-    df->hold_armed = true;
-    df->hold_window_ns = GM_DF_HOLD_WINDOW_NS;
-    gm_mutex_init(&df->surface_mu, GM_LOCK_RANK_SURFACE, "dispflip_surface_mu");
-    pthread_cond_init(&df->hold_cond, NULL);
-}
-
-void gm_dispflip_destroy(gm_dispflip_t *df) {
-    if (!df) return;
-    pthread_cond_destroy(&df->hold_cond);
-    gm_mutex_destroy(&df->surface_mu);
-    memset(df, 0, sizeof(*df));
-}
-
-int gm_dispflip_acquire_slot(gm_dispflip_t *df, uint32_t sid, uint64_t commit_order,
-                             const gm_rect_t *damage) {
-    if (!df || !df->active || sid == 0u) return -1;
-    gm_mutex_lock(&df->surface_mu);
-    int chosen = -1;
-    for (uint32_t i = 0u; i < df->num_slots; ++i) {
-        if (!df->inflight[i]) {
-            chosen = (int)i;
-            break;
-        }
-    }
-    if (chosen >= 0) {
-        df->inflight[chosen] = true;
-        df->superseded[chosen] = false;
-        df->slot_sid[chosen] = sid;
-        df->slot_commit[chosen] = commit_order;
-        df->slot_retries[chosen] = 0u;
-        df->slot_damage[chosen] = damage ? *damage : (gm_rect_t){ 0, 0, 0, 0 };
-    }
-    gm_mutex_unlock(&df->surface_mu);
-    return chosen;
-}
-
-bool gm_dispflip_retry_slot(gm_dispflip_t *df, int slot) {
-    if (!df || slot < 0 || (uint32_t)slot >= df->num_slots) return false;
-    gm_mutex_lock(&df->surface_mu);
-    bool ok = false;
-    if (df->inflight[slot] && df->slot_retries[slot] < GM_DF_RETRY_CAP) {
-        df->slot_retries[slot]++;
-        ok = true;
-    }
-    gm_mutex_unlock(&df->surface_mu);
-    return ok;
-}
-
-void gm_dispflip_complete_slot(gm_dispflip_t *df, int slot) {
-    if (!df || slot < 0 || (uint32_t)slot >= df->num_slots) return;
-    gm_mutex_lock(&df->surface_mu);
-    df->inflight[slot] = false;
-    df->superseded[slot] = false;
-    df->slot_sid[slot] = 0u;
-    df->slot_commit[slot] = 0ull;
-    df->slot_retries[slot] = 0u;
-    gm_mutex_unlock(&df->surface_mu);
-}
-
-void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer_commit) {
-    if (!df || sid == 0u) return;
-    gm_mutex_lock(&df->surface_mu);
-    bool any = false;
-    for (uint32_t i = 0u; i < df->num_slots; ++i) {
-        if (df->inflight[i] && df->slot_sid[i] == sid && df->slot_commit[i] < newer_commit) {
-            df->superseded[i] = true;
-            any = true;
-        }
-    }
-    if (any) {
-        df->wake_superseded_count++;
-        pthread_cond_broadcast(&df->hold_cond);
-    }
-    gm_mutex_unlock(&df->surface_mu);
-}
-
-bool gm_dispflip_is_superseded(gm_dispflip_t *df, int slot) {
-    if (!df || slot < 0 || (uint32_t)slot >= df->num_slots) return false;
-    gm_mutex_lock(&df->surface_mu);
-    const bool sup = df->inflight[slot] && df->superseded[slot];
-    gm_mutex_unlock(&df->surface_mu);
-    return sup;
-}
-
-void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns) {
-    if (!df) return;
-    gm_mutex_lock(&df->surface_mu);
-    if (is_comp_commit) {
-        /* Post-hoc re-arm when COMP arrives within 3.0 ms window, and wake waiting thread. */
-        if (df->last_single_submit_ns != 0ull && now_ns >= df->last_single_submit_ns &&
-            (now_ns - df->last_single_submit_ns) <= GM_DF_HOLD_WINDOW_NS) {
-            df->hold_armed = true;
-            df->hold_window_ns = GM_DF_HOLD_WINDOW_NS;
-        }
-        df->single_pass_streak = 0u;
-        df->wake_comp_count++;
-        pthread_cond_broadcast(&df->hold_cond);
-    } else {
-        df->last_single_submit_ns = now_ns;
-        df->single_pass_streak++;
-        if (df->single_pass_streak >= GM_DF_HOLD_ADAPT_DECAY) {
-            df->hold_armed = false;
-            df->hold_window_ns = 0ull;
-        }
-    }
-    gm_mutex_unlock(&df->surface_mu);
-}
-
-int gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns) {
-    if (!df || slot < 0 || (uint32_t)slot >= df->num_slots) return 0;
-    gm_mutex_lock(&df->surface_mu);
-    if (!df->hold_armed || wait_ns == 0ull) {
-        gm_mutex_unlock(&df->surface_mu);
-        return 0;
-    }
-    if (df->superseded[slot]) {
-        gm_mutex_unlock(&df->surface_mu);
-        return 1;
-    }
-
-    uint64_t comp_before = df->wake_comp_count;
-    struct timespec ts;
-#if defined(__APPLE__)
-    ts.tv_sec = (time_t)(wait_ns / UINT64_C(1000000000));
-    ts.tv_nsec = (long)(wait_ns % UINT64_C(1000000000));
-    int rc = pthread_cond_timedwait_relative_np(&df->hold_cond, &df->surface_mu.mu, &ts);
-#else
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t ns = (uint64_t)ts.tv_nsec + wait_ns;
-    ts.tv_sec += (time_t)(ns / UINT64_C(1000000000));
-    ts.tv_nsec = (long)(ns % UINT64_C(1000000000));
-    int rc = pthread_cond_timedwait(&df->hold_cond, &df->surface_mu.mu, &ts);
-#endif
-    int woken = (df->superseded[slot] || df->wake_comp_count != comp_before) ? 1 : 0;
-    if (!woken && rc == ETIMEDOUT)
-        df->wake_timeout_count++;
-    gm_mutex_unlock(&df->surface_mu);
-    return woken;
-}
+/* ---- Rectangle Helpers ---- */
 
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b) {
     if (a.w <= 0 || a.h <= 0) return b;
@@ -1694,8 +1624,10 @@ static void gm_shadow_fence_defer_reap(gm_shadow_fence_cache_t *c,
                                        gm_shadow_fence_reap_t *evict_node) {
     if (!c || !evict_node) return;
     if (c->pool) {
-        /* Retire after submitted_serial + 1 so any concurrently encoding CB finishes first. */
-        uint64_t ser = atomic_load_explicit(&c->pool->submitted_serial, memory_order_acquire) + 1ull;
+        /* Retire after at least submitted_serial + 1 (and past all active encoding CBs). */
+        uint64_t ret_ser = gm_memory_pool_retire_serial(c->pool);
+        uint64_t min_ser = atomic_load_explicit(&c->pool->submitted_serial, memory_order_seq_cst) + 1ull;
+        uint64_t ser = (ret_ser > min_ser) ? ret_ser : min_ser;
         gm_memory_pool_defer_callback(c->pool, gm_shadow_fence_reap_cb, evict_node, ser);
     } else {
         gm_shadow_fence_reap_cb(evict_node);

@@ -95,7 +95,8 @@ static void test_key_decoding(void) {
     expect_true(garnet_recover_decode_key(0u, 0x001Bu) == GARNET_MENU_CANCEL, "ASCII ESC -> cancel");
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'q') == GARNET_MENU_CANCEL, "q -> cancel");
     expect_true(garnet_recover_decode_key(0u, (uint16_t)'Q') == GARNET_MENU_CANCEL, "Q -> cancel");
-    expect_true(garnet_recover_decode_key(0u, (uint16_t)'4') == GARNET_MENU_IGNORE, "other key ignored");
+    expect_true(garnet_recover_decode_key(0u, (uint16_t)'4') == GARNET_MENU_FORCE_SMALL_BAR, "key 4 -> Small-BAR fallback");
+    expect_true(garnet_recover_decode_key(0u, (uint16_t)'5') == GARNET_MENU_IGNORE, "other key ignored");
     expect_true(garnet_recover_decode_key(0x0001u, 0u) == GARNET_MENU_IGNORE, "arrow scan code ignored");
 }
 
@@ -165,6 +166,575 @@ static void test_plist_validation(void) {
     expect_true(!garnet_recover_validate_plist_bytes(buf, 128u), "NUL at last byte rejected");
 }
 
+static void expect_bytes(const uint8_t *got, size_t got_len, const char *want, const char *msg) {
+    const size_t want_len = strlen(want);
+    if (got_len != want_len || memcmp(got, want, want_len) != 0) {
+        fprintf(stderr, "FAIL: %s\n  got (%zu): '%.*s'\n  want(%zu): '%s'\n",
+                msg, got_len, (int)got_len, (const char *)got, want_len, want);
+        g_failures++;
+    }
+}
+
+static void test_small_bar_patch_replace_and_preserve(void) {
+    /* Realistic OpenCore config.plist with comments, decoy strings, ACPI/Kernel/UEFI sections,
+     * and UEFI -> Quirks -> ResizeGpuBars = -1 which MUST remain untouched. */
+    const char *in =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<!-- Decoy comment: <key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict> -->\n"
+        "\t<key>ACPI</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Add</key>\n"
+        "\t\t<array>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>Comment</key>\n"
+        "\t\t\t\t<string>ResizeAppleGpuBars decoy string</string>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<true/>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</array>\n"
+        "\t</dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>MmioWhitelist</key>\n"
+        "\t\t<array/>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>AllowRelocationBlock</key>\n"
+        "\t\t\t<false/>\n"
+        "\t\t\t<!-- Keep this comment intact -->\n"
+        "\t\t\t<key>ResizeAppleGpuBars</key>\n"
+        "\t\t\t<integer>-1</integer>\n"
+        "\t\t\t<key>SetupVirtualMap</key>\n"
+        "\t\t\t<true/>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "\t<key>NVRAM</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Add</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>csr-active-config</key>\n"
+        "\t\t\t\t<data>AAAAAA==</data>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "\t<key>UEFI</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>ResizeAppleGpuBars</key>\n"
+        "\t\t\t<integer>-1</integer>\n"
+        "\t\t\t<key>ResizeGpuBars</key>\n"
+        "\t\t\t<integer>-1</integer>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+
+    const char *want =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<!-- Decoy comment: <key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict> -->\n"
+        "\t<key>ACPI</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Add</key>\n"
+        "\t\t<array>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>Comment</key>\n"
+        "\t\t\t\t<string>ResizeAppleGpuBars decoy string</string>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<true/>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</array>\n"
+        "\t</dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>MmioWhitelist</key>\n"
+        "\t\t<array/>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>AllowRelocationBlock</key>\n"
+        "\t\t\t<false/>\n"
+        "\t\t\t<!-- Keep this comment intact -->\n"
+        "\t\t\t<key>ResizeAppleGpuBars</key>\n"
+        "\t\t\t<integer>0</integer>\n"
+        "\t\t\t<key>SetupVirtualMap</key>\n"
+        "\t\t\t<true/>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "\t<key>NVRAM</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Add</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>csr-active-config</key>\n"
+        "\t\t\t\t<data>AAAAAA==</data>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "\t<key>UEFI</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>ResizeAppleGpuBars</key>\n"
+        "\t\t\t<integer>-1</integer>\n"
+        "\t\t\t<key>ResizeGpuBars</key>\n"
+        "\t\t\t<integer>-1</integer>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+
+    uint8_t out[4096];
+    size_t out_len = 0u;
+    garnet_plist_patch_status_t st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)in, strlen(in), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "-1 -> 0 patches cleanly");
+    expect_bytes(out, out_len, want, "-1 -> 0 preserves all surrounding XML and UEFI.Quirks verbatim");
+
+    /* Idempotent second pass: 0 -> ALREADY_ZERO with identical bytes. */
+    uint8_t out2[4096];
+    size_t out2_len = 0u;
+    st = garnet_recover_patch_small_bar_plist(out, out_len, out2, sizeof(out2), &out2_len);
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "second pass is idempotent ALREADY_ZERO");
+    expect_bytes(out2, out2_len, want, "idempotent 0 -> 0 preserves exact bytes");
+
+    /* Positive non-zero value (10 -> 0) and whitespace-padded -1. */
+    const char *pos10 =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>ResizeAppleGpuBars</key><integer> 10 </integer>"
+        "</dict></dict></dict></plist>";
+    const char *pos10_want =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>ResizeAppleGpuBars</key><integer>0</integer>"
+        "</dict></dict></dict></plist>";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)pos10, strlen(pos10), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "10 -> 0 succeeds");
+    expect_bytes(out, out_len, pos10_want, "10 -> 0 exact output");
+
+    /* Whitespace-padded 0 is already zero. */
+    const char *ws0 =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>ResizeAppleGpuBars</key><integer> 0 </integer>"
+        "</dict></dict></dict></plist>";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)ws0, strlen(ws0), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "whitespace-padded 0 reports ALREADY_ZERO");
+    expect_bytes(out, out_len, ws0, "whitespace-padded 0 leaves bytes unchanged");
+
+    /* UTF-8 BOM preserved verbatim across patch. */
+    const char *bom_in =
+        "\xEF\xBB\xBF<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>ResizeAppleGpuBars</key><integer>-1</integer>"
+        "</dict></dict></dict></plist>";
+    const char *bom_want =
+        "\xEF\xBB\xBF<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>ResizeAppleGpuBars</key><integer>0</integer>"
+        "</dict></dict></dict></plist>";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)bom_in, strlen(bom_in), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "UTF-8 BOM plist patches cleanly");
+    expect_bytes(out, out_len, bom_want, "UTF-8 BOM preserved verbatim");
+}
+
+static void test_small_bar_patch_missing_key_insertions(void) {
+    uint8_t out[4096];
+    uint8_t out2[4096];
+    size_t out_len = 0u;
+    size_t out2_len = 0u;
+
+    /* 1. Missing ResizeAppleGpuBars in populated Booter -> Quirks (tabs + LF). */
+    const char *missing_key =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>AllowRelocationBlock</key>\n"
+        "\t\t\t<false/>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    const char *missing_key_want =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict>\n"
+        "\t\t\t<key>AllowRelocationBlock</key>\n"
+        "\t\t\t<false/>\n"
+        "\t\t\t<key>ResizeAppleGpuBars</key>\n"
+        "\t\t\t<integer>0</integer>\n"
+        "\t\t</dict>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    garnet_plist_patch_status_t st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)missing_key, strlen(missing_key), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "missing key inserted into Booter->Quirks");
+    expect_bytes(out, out_len, missing_key_want, "inserted key matches sibling tab indentation and LF");
+    st = garnet_recover_patch_small_bar_plist(out, out_len, out2, sizeof(out2), &out2_len);
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "inserted key is idempotent on second pass");
+
+    /* 2. Missing key with CRLF + spaces indentation. */
+    const char *crlf_in =
+        "<?xml version=\"1.0\"?>\r\n"
+        "<plist version=\"1.0\">\r\n"
+        "<dict>\r\n"
+        "  <key>Booter</key>\r\n"
+        "  <dict>\r\n"
+        "    <key>Quirks</key>\r\n"
+        "    <dict>\r\n"
+        "      <key>SetupVirtualMap</key>\r\n"
+        "      <true/>\r\n"
+        "    </dict>\r\n"
+        "  </dict>\r\n"
+        "</dict>\r\n"
+        "</plist>\r\n";
+    const char *crlf_want =
+        "<?xml version=\"1.0\"?>\r\n"
+        "<plist version=\"1.0\">\r\n"
+        "<dict>\r\n"
+        "  <key>Booter</key>\r\n"
+        "  <dict>\r\n"
+        "    <key>Quirks</key>\r\n"
+        "    <dict>\r\n"
+        "      <key>SetupVirtualMap</key>\r\n"
+        "      <true/>\r\n"
+        "      <key>ResizeAppleGpuBars</key>\r\n"
+        "      <integer>0</integer>\r\n"
+        "    </dict>\r\n"
+        "  </dict>\r\n"
+        "</dict>\r\n"
+        "</plist>\r\n";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)crlf_in, strlen(crlf_in), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "CRLF missing key insert succeeds");
+    expect_bytes(out, out_len, crlf_want, "CRLF + space indentation preserved");
+
+    /* 3. Self-closing empty Booter -> Quirks <dict/>. */
+    const char *empty_quirks =
+        "<?xml version=\"1.0\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Quirks</key>\n"
+        "\t\t<dict/>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)empty_quirks, strlen(empty_quirks), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "empty Quirks <dict/> expanded");
+    st = garnet_recover_patch_small_bar_plist(out, out_len, out2, sizeof(out2), &out2_len);
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "expanded empty Quirks re-parses as ALREADY_ZERO");
+
+    /* 4. Missing Quirks dict inside Booter dict. */
+    const char *missing_quirks =
+        "<?xml version=\"1.0\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>MmioWhitelist</key>\n"
+        "\t\t<array/>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)missing_quirks, strlen(missing_quirks), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "missing Quirks dict inserted inside Booter");
+    st = garnet_recover_patch_small_bar_plist(out, out_len, out2, sizeof(out2), &out2_len);
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "inserted Quirks dict re-parses as ALREADY_ZERO");
+
+    /* 5. Empty self-closing Booter <dict/>. */
+    const char *empty_booter =
+        "<?xml version=\"1.0\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Booter</key>\n"
+        "\t<dict/>\n"
+        "</dict>\n"
+        "</plist>\n";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)empty_booter, strlen(empty_booter), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "empty Booter <dict/> expanded");
+    st = garnet_recover_patch_small_bar_plist(out, out_len, out2, sizeof(out2), &out2_len);
+    expect_true(st == GARNET_PLIST_PATCH_ALREADY_ZERO, "expanded empty Booter re-parses as ALREADY_ZERO");
+
+    /* 6. Minified single-line XML without newlines. */
+    const char *minified =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict><key>SetupVirtualMap</key><true/></dict></dict>"
+        "</dict></plist>";
+    const char *minified_want =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict><key>SetupVirtualMap</key><true/>"
+        "<key>ResizeAppleGpuBars</key><integer>0</integer></dict></dict>"
+        "</dict></plist>";
+    st = garnet_recover_patch_small_bar_plist(
+        (const uint8_t *)minified, strlen(minified), out, sizeof(out), &out_len
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "minified missing key insert succeeds");
+    expect_bytes(out, out_len, minified_want, "minified insert stays compact and valid");
+}
+
+static void test_small_bar_patch_fail_closed(void) {
+    uint8_t out[4096];
+    size_t out_len = 99u;
+
+    /* Missing Booter key in valid plist (e.g. non-OpenCore Info.plist). */
+    const char *no_booter =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>CFBundleIdentifier</key><string>org.garnet.test</string>"
+        "</dict></plist>";
+    expect_true(
+        garnet_recover_patch_small_bar_plist(
+            (const uint8_t *)no_booter, strlen(no_booter), out, sizeof(out), &out_len
+        ) == GARNET_PLIST_PATCH_MISSING_BOOTER && out_len == 0u,
+        "missing Booter returns MISSING_BOOTER"
+    );
+
+    const char *empty_root =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
+    expect_true(
+        garnet_recover_patch_small_bar_plist(
+            (const uint8_t *)empty_root, strlen(empty_root), out, sizeof(out), &out_len
+        ) == GARNET_PLIST_PATCH_MISSING_BOOTER,
+        "empty root <dict/> returns MISSING_BOOTER"
+    );
+
+    /* Malformed XML cases must all return INVALID_PLIST. */
+    const char *bad_cases[] = {
+        /* Unclosed dict */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict></plist>",
+        /* Mismatched close tag after Booter */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict><key>UEFI</key><array></dict></dict></plist>",
+        /* Unterminated comment */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><!-- unterminated <key>Booter</key><dict/></dict></plist>",
+        /* Non-integer ResizeAppleGpuBars (<string>) */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><string>-1</string></dict></dict></dict></plist>",
+        /* Self-closing empty <integer/> */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer/></dict></dict></dict></plist>",
+        /* Non-numeric integer text */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>abc</integer></dict></dict></dict></plist>",
+        /* Double minus integer text */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>--1</integer></dict></dict></dict></plist>",
+        /* Duplicate ResizeAppleGpuBars key */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer><key>ResizeAppleGpuBars</key><integer>0</integer></dict></dict></dict></plist>",
+        /* Duplicate Quirks key */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict/><key>Quirks</key><dict/></dict></dict></plist>",
+        /* Duplicate Booter key */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict/><key>Booter</key><dict/></dict></plist>",
+        /* Booter is not a dict */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><array/></dict></plist>",
+        /* Quirks is not a dict */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><true/></dict></dict></plist>",
+        /* Trailing garbage after </plist> */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict></dict></plist>TRAILING",
+        /* Garbage text inside dict */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>STRAY<key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</integer></dict></dict></dict></plist>",
+        /* Unclosed <integer> tag */
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Booter</key><dict><key>Quirks</key><dict><key>ResizeAppleGpuBars</key><integer>-1</dict></dict></dict></plist>",
+    };
+    for (size_t i = 0u; i < sizeof(bad_cases) / sizeof(bad_cases[0]); ++i) {
+        out_len = 77u;
+        garnet_plist_patch_status_t st = garnet_recover_patch_small_bar_plist(
+            (const uint8_t *)bad_cases[i], strlen(bad_cases[i]), out, sizeof(out), &out_len
+        );
+        expect_true(st == GARNET_PLIST_PATCH_INVALID_PLIST && out_len == 0u,
+                    "malformed plist fails closed with INVALID_PLIST");
+    }
+
+    /* Undersized output buffer fails cleanly with BUFFER_TOO_SMALL. */
+    const char *valid =
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+        "<key>Booter</key><dict><key>Quirks</key><dict>"
+        "<key>SetupVirtualMap</key><true/>"
+        "</dict></dict></dict></plist>";
+    expect_true(
+        garnet_recover_patch_small_bar_plist(
+            (const uint8_t *)valid, strlen(valid), out, strlen(valid) + 8u, &out_len
+        ) == GARNET_PLIST_PATCH_BUFFER_TOO_SMALL,
+        "undersized out_cap returns BUFFER_TOO_SMALL"
+    );
+
+    /* Aliasing / NULL guards. */
+    expect_true(
+        garnet_recover_patch_small_bar_plist(NULL, 128u, out, sizeof(out), &out_len) ==
+        GARNET_PLIST_PATCH_INVALID_PLIST,
+        "NULL input rejected"
+    );
+    expect_true(
+        garnet_recover_patch_small_bar_plist((const uint8_t *)valid, strlen(valid), NULL, sizeof(out), &out_len) ==
+        GARNET_PLIST_PATCH_INVALID_PLIST,
+        "NULL output rejected"
+    );
+    memcpy(out, valid, strlen(valid));
+    expect_true(
+        garnet_recover_patch_small_bar_plist(out, strlen(valid), out, sizeof(out), &out_len) ==
+        GARNET_PLIST_PATCH_INVALID_PLIST,
+        "in == out aliasing rejected"
+    );
+
+    /* Excessive container nesting (> GARNET_XML_MAX_DEPTH) fails closed cleanly. */
+    char deep[4096];
+    size_t dp = 0u;
+    const char *hdr = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>A</key>";
+    memcpy(deep + dp, hdr, strlen(hdr));
+    dp += strlen(hdr);
+    for (unsigned d = 0u; d < GARNET_XML_MAX_DEPTH + 4u; ++d) {
+        memcpy(deep + dp, "<array>", 7u);
+        dp += 7u;
+    }
+    for (unsigned d = 0u; d < GARNET_XML_MAX_DEPTH + 4u; ++d) {
+        memcpy(deep + dp, "</array>", 8u);
+        dp += 8u;
+    }
+    const char *ftr = "<key>Booter</key><dict/></dict></plist>";
+    memcpy(deep + dp, ftr, strlen(ftr));
+    dp += strlen(ftr);
+    expect_true(
+        garnet_recover_patch_small_bar_plist((const uint8_t *)deep, dp, out, sizeof(out), &out_len) ==
+        GARNET_PLIST_PATCH_INVALID_PLIST,
+        "excessive nesting depth fails closed"
+    );
+}
+
+static bool test_kext_exists_lilu_only(
+    void *ctx,
+    const uint8_t *bundle_path,
+    size_t bundle_path_len,
+    const uint8_t *plist_path,
+    size_t plist_path_len
+) {
+    (void)ctx;
+    if (bundle_path_len == 9u && memcmp(bundle_path, "Lilu.kext", 9u) == 0 &&
+        plist_path_len == 19u && memcmp(plist_path, "Contents/Info.plist", 19u) == 0) {
+        return true;
+    }
+    if (bundle_path_len == 15u && memcmp(bundle_path, "VirtualSMC.kext", 15u) == 0 &&
+        plist_path_len == 21u && memcmp(plist_path, "Contents/Custom.plist", 21u) == 0) {
+        return true;
+    }
+    return false;
+}
+
+static void test_sanitize_missing_kexts(void) {
+    const char *plist_with_missing =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>Kernel</key>\n"
+        "\t<dict>\n"
+        "\t\t<key>Add</key>\n"
+        "\t\t<array>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>BundlePath</key>\n"
+        "\t\t\t\t<string>Lilu.kext</string>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<true/>\n"
+        "\t\t\t\t<key>PlistPath</key>\n"
+        "\t\t\t\t<string>Contents/Info.plist</string>\n"
+        "\t\t\t</dict>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<true/>\n"
+        "\t\t\t\t<key>BundlePath</key>\n"
+        "\t\t\t\t<string>LegacyRDNA4.kext</string>\n"
+        "\t\t\t</dict>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>BundlePath</key>\n"
+        "\t\t\t\t<string>VirtualSMC.kext</string>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<true/>\n"
+        "\t\t\t\t<key>PlistPath</key>\n"
+        "\t\t\t\t<string>Contents/Custom.plist</string>\n"
+        "\t\t\t</dict>\n"
+        "\t\t\t<dict>\n"
+        "\t\t\t\t<key>BundlePath</key>\n"
+        "\t\t\t\t<string>AlreadyDisabled.kext</string>\n"
+        "\t\t\t\t<key>Enabled</key>\n"
+        "\t\t\t\t<false/>\n"
+        "\t\t\t</dict>\n"
+        "\t\t</array>\n"
+        "\t</dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+
+    uint8_t out[4096];
+    size_t out_len = 0u;
+    size_t disabled = 0u;
+    const garnet_plist_patch_status_t st = garnet_recover_sanitize_missing_kexts(
+        (const uint8_t *)plist_with_missing,
+        strlen(plist_with_missing),
+        test_kext_exists_lilu_only,
+        NULL,
+        out,
+        sizeof(out),
+        &out_len,
+        &disabled
+    );
+    expect_true(st == GARNET_PLIST_PATCH_OK, "sanitize missing kexts returns OK");
+    expect_true(disabled == 1u, "exactly one missing enabled kext disabled");
+    expect_true(out_len == strlen(plist_with_missing) + 1u, "output grows by 1 byte (<true/> -> <false/>)");
+    out[out_len] = '\0';
+    expect_true(strstr((const char *)out, "<string>Lilu.kext</string>\n\t\t\t\t<key>Enabled</key>\n\t\t\t\t<true/>") != NULL,
+                "existing Lilu.kext stays enabled");
+    expect_true(strstr((const char *)out, "<key>Enabled</key>\n\t\t\t\t<false/>\n\t\t\t\t<key>BundlePath</key>\n\t\t\t\t<string>LegacyRDNA4.kext</string>") != NULL,
+                "missing enabled kext (Enabled before BundlePath) is disabled");
+    expect_true(strstr((const char *)out, "<string>VirtualSMC.kext</string>\n\t\t\t\t<key>Enabled</key>\n\t\t\t\t<true/>") != NULL,
+                "custom PlistPath existing kext stays enabled");
+
+    /* Idempotency: second pass disables 0 and preserves bytes identically. */
+    uint8_t out2[4096];
+    size_t out2_len = 0u;
+    size_t disabled2 = 99u;
+    expect_true(
+        garnet_recover_sanitize_missing_kexts(
+            out, out_len, test_kext_exists_lilu_only, NULL, out2, sizeof(out2), &out2_len, &disabled2
+        ) == GARNET_PLIST_PATCH_OK && disabled2 == 0u && out2_len == out_len && memcmp(out, out2, out_len) == 0,
+        "sanitize missing kexts is byte-identical when all enabled kexts exist"
+    );
+
+    /* Small output buffer fails closed. */
+    expect_true(
+        garnet_recover_sanitize_missing_kexts(
+            (const uint8_t *)plist_with_missing, strlen(plist_with_missing),
+            test_kext_exists_lilu_only, NULL, out2, 64u, &out2_len, &disabled2
+        ) == GARNET_PLIST_PATCH_BUFFER_TOO_SMALL,
+        "undersized buffer rejected"
+    );
+}
+
 int main(void) {
     test_empty_and_null_boot_args();
     test_strip_and_preserve_tokens();
@@ -174,6 +744,10 @@ int main(void) {
     test_key_decoding();
     test_emergency_safe_mode_boot_args();
     test_plist_validation();
+    test_small_bar_patch_replace_and_preserve();
+    test_small_bar_patch_missing_key_insertions();
+    test_small_bar_patch_fail_closed();
+    test_sanitize_missing_kexts();
 
     if (g_failures != 0) {
         fprintf(stderr, "recover_pure_test: %d failure(s)\n", g_failures);

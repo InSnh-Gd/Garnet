@@ -102,18 +102,28 @@ static void test_smu_decode_and_fallbacks() {
     expect(empty.device_util_pct == 100u,
            "ring-busy fallback does not overwrite already-valid utilization");
 
-    // Atomic VRAM + sysmem snapshot across both 16 GiB and 32 GiB topologies.
+    // Atomic VRAM + sysmem snapshot across both 16 GiB and 32 GiB topologies:
+    // boot/firmware reserves (~856 MiB outside vram_alloc + vram_alloc_hi) must NOT
+    // be billed as live vram_used_bytes.
     for (uint64_t totalVram : { 16ull << 30, 32ull << 30 }) {
+        const uint64_t reserveB = 856ull << 20;
+        const uint64_t poolTotal = totalVram - reserveB;
+        const uint64_t usedB = 2ull << 30;
+        const uint64_t freeB = poolTotal - usedB;
         GarnetTelemetryV2 mem {};
-        const uint64_t freeB = totalVram - (3ull << 30);
-        apply_memory_snapshot(&mem, true, totalVram, freeB, 2ull << 30, true, 512ull << 20);
+        apply_memory_snapshot(&mem, true, totalVram, freeB, usedB, true, 512ull << 20);
         expect_u("vram_free_bytes", mem.vram_free_bytes, freeB);
-        expect_u("vram_used_bytes == real - free", mem.vram_used_bytes, 3ull << 30);
-        expect_u("vram_used + vram_free == real", mem.vram_used_bytes + mem.vram_free_bytes, totalVram);
+        expect_u("vram_used_bytes == poolUsed (excludes boot/fw reserve)", mem.vram_used_bytes, usedB);
+        expect_u("vram_used + vram_free == poolTotal", mem.vram_used_bytes + mem.vram_free_bytes, poolTotal);
         expect_u("sys_used_bytes", mem.sys_used_bytes, 512ull << 20);
         expect((mem.valid_mask & (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED)) ==
                (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED),
                "memory valid bits set");
+
+        GarnetTelemetryV2 idle {};
+        apply_memory_snapshot(&idle, true, totalVram, poolTotal, 0ull, true, 0ull);
+        expect_u("idle vram_used_bytes == 0 despite reserve gap", idle.vram_used_bytes, 0ull);
+        expect_u("idle vram_free_bytes == poolTotal", idle.vram_free_bytes, poolTotal);
     }
 }
 
@@ -319,6 +329,8 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     in.vclkMhz = 1900u;
     in.pcieGen = 5u;
     in.pcieWidth = 16u;
+    in.gfxVoltageMv = 915u;
+    in.gfxCurrentMa = 0u; // unverified -> must stay unset
     expect(decode_smu_sample_v3(in, &v3), "v3 valid sample decodes");
     expect((v3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP) == 0u, "v3 0 C hotspot sensor filtered");
     expect((v3.valid_mask & GARNET_TELEM3_VR_TEMP) == 0u, "v3 0 C VR sensor filtered");
@@ -327,6 +339,24 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     expect_u("v3 socket power", v3.socket_power_w, 185u);
     expect_u("v3 pcie gen", v3.pcie_gen, 5u);
     expect_u("v3 pcie width", v3.pcie_width, 16u);
+    expect((v3.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) != 0u, "v3 plausible gfx voltage valid");
+    expect_u("v3 gfx voltage mv", v3.gfx_voltage_mv, 915u);
+    expect((v3.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u, "v3 zero gfx current stays unset");
+
+    // Out-of-bounds voltage (e.g. unscaled or garbage) must fail closed.
+    SmuTelemetryV3Input badVolt = in;
+    badVolt.gfxVoltageMv = 3600u;
+    GarnetTelemetryV3 v3Bad {};
+    expect(decode_smu_sample_v3(badVolt, &v3Bad), "v3 sample still decodes other sensors");
+    expect((v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) == 0u, "v3 implausible voltage filtered");
+
+    // Seqlock cache preserves gfx_voltage_mv round-trip.
+    TelemetryV3Cache v3Cache {};
+    cache_write_v3(v3Cache, v3);
+    bool hasV3 = false;
+    GarnetTelemetryV3 v3Read {};
+    expect(cache_read_v3(v3Cache, &hasV3, &v3Read) && hasV3, "v3 cache round-trip ok");
+    expect_u("v3 cache gfx voltage mv", v3Read.gfx_voltage_mv, 915u);
 
     // 3. apply_vram_largest_free sets largest contiguous free span and slab free bytes.
     apply_vram_largest_free(&v3, true, 512ull << 20, 128ull << 20);

@@ -614,3 +614,17 @@ void garnet_vt_vp9_dpb_clear_mask(struct garnet_vt_vp9_dpb *dpb, uint16_t slotMa
             garnet_vt_vp9_dpb_clear_slot(dpb, (int32_t)slot);
     }
 }
+
+void garnet_vt_vp9_dpb_reset(struct garnet_vt_vp9_dpb *dpb) {
+    if (!dpb) return;
+    *dpb = (struct garnet_vt_vp9_dpb){0};
+    dpb->previous.slot = -1;
+    for (size_t name = 0; name < STD_VIDEO_VP9_NUM_REF_FRAMES; ++name)
+        dpb->references[name].slot = -1;
+}
+
+bool garnet_vt_vp9_failure_mutates_dpb(const struct garnet_vt_vp9_tu_result *summary, bool inspected, bool partialFlushed) {
+    if (!inspected || partialFlushed || !summary) return true;
+    return summary->keyReset || summary->slotAllocMask != 0u || summary->dpbWrittenMask != 0u ||
+           summary->requiresSessionResize;
+}

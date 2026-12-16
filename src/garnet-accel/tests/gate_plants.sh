@@ -68,8 +68,8 @@ plant_leaves "leaves-drop-submitter" \
     ''
 
 plant_leaves "leaves-fb-isconsole-override" \
-    'FB_EXTRA: list[int] = [184,' \
-    'FB_EXTRA: list[int] = [184, 305,'
+    'FB_EXTRA: list[int] = [96, 184,' \
+    'FB_EXTRA: list[int] = [96, 184, 305,'
 
 # 3. Optional linked-kext binary plants when GARNET_PLANT_KEXT + GARNET_LAYOUT_OUT + GARNET_KC_WORK are set.
 if [ -n "${GARNET_PLANT_KEXT:-}" ] && [ -f "${GARNET_PLANT_KEXT}" ] && \

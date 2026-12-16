@@ -50,16 +50,25 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     const bool encode = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
     const bool allow12Bit = (fourcc == 'av01' && !encode);
-    if (protectedContent || chroma != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR ||
+    const bool is420 = chroma == VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+    const bool is444 = chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+    if (protectedContent || (!is420 && !is444) ||
         (bitDepth != 8 && bitDepth != 10 && (!allow12Bit || bitDepth != 12)))
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
     VkVideoCodecOperationFlagBitsKHR operation;
     switch (fourcc) {
     case 'avc1':
-        if (bitDepth != 8 || (avcProfile != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
-                              avcProfile != STD_VIDEO_H264_PROFILE_IDC_MAIN && avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH))
+        if (bitDepth != 8)
             return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        if (is444) {
+            if (avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE)
+                return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        } else if (avcProfile != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
+                   avcProfile != STD_VIDEO_H264_PROFILE_IDC_MAIN &&
+                   avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH) {
+            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        }
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
             profile->codec.encodeH264 = (VkVideoEncodeH264ProfileInfoKHR){
@@ -72,7 +81,9 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         }
         break;
     case 'hvc1': {
-        const StdVideoH265ProfileIdc hevcProfile = bitDepth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10;
+        const StdVideoH265ProfileIdc hevcProfile = is444
+            ? STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS
+            : (bitDepth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10);
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
             profile->codec.encodeH265 = (VkVideoEncodeH265ProfileInfoKHR){
@@ -88,16 +99,19 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
             profile->codec.encodeAV1 = (VkVideoEncodeAV1ProfileInfoKHR){
-                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
+                .stdProfile = is444 ? STD_VIDEO_AV1_PROFILE_HIGH : STD_VIDEO_AV1_PROFILE_MAIN };
         } else {
             operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
             profile->codec.decodeAV1 = (VkVideoDecodeAV1ProfileInfoKHR){
                 .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
-                .stdProfile = bitDepth == 12 ? STD_VIDEO_AV1_PROFILE_PROFESSIONAL : STD_VIDEO_AV1_PROFILE_MAIN };
+                .stdProfile = bitDepth == 12 ? STD_VIDEO_AV1_PROFILE_PROFESSIONAL
+                            : is444          ? STD_VIDEO_AV1_PROFILE_HIGH
+                                             : STD_VIDEO_AV1_PROFILE_MAIN };
         }
         break;
     case 'vp09':
-        if (encode) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+        if (encode || is444) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
         operation = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
         profile->codec.decodeVP9 = (VkVideoDecodeVP9ProfileInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
@@ -133,6 +147,7 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         .h265Level = STD_VIDEO_H265_LEVEL_IDC_INVALID,
         .av1Profile = STD_VIDEO_AV1_PROFILE_INVALID,
         .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
+        .chroma = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
     };
     const char *levelStr = NULL;
     if (fourcc == 'avc1') {
@@ -144,6 +159,9 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
             out->h264Constrained = true;
         } else if (match_prefix(value, "H264_Main_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        } else if (match_prefix(value, "H264_High444_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
         } else if (match_prefix(value, "H264_High_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
         } else if (match_prefix(value, "H264_ConstrainedHigh_", &levelStr)) {
@@ -177,7 +195,15 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         return false;
     }
     if (fourcc == 'hvc1') {
-        if (match_prefix(value, "HEVC_Main_", &levelStr)) {
+        if (match_prefix(value, "HEVC_Main44410_", &levelStr)) {
+            if (bitDepth != 10) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        } else if (match_prefix(value, "HEVC_Main444_", &levelStr)) {
+            if (bitDepth != 8) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        } else if (match_prefix(value, "HEVC_Main_", &levelStr)) {
             if (bitDepth != 8) return false;
             out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_MAIN;
         } else if (match_prefix(value, "HEVC_Main10_", &levelStr)) {
@@ -219,6 +245,9 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         } else if (match_prefix(value, "AV1_Main10_", &levelStr)) {
             if (bitDepth != 10) return false;
             out->av1Profile = STD_VIDEO_AV1_PROFILE_MAIN;
+        } else if (match_prefix(value, "AV1_High_", &levelStr)) {
+            out->av1Profile = STD_VIDEO_AV1_PROFILE_HIGH;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
         } else {
             return false;
         }
@@ -249,6 +278,120 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         return false;
     }
     return false;
+}
+
+uint64_t garnet_vt_max_pixels_per_second(VkExtent2D maxCodedExtent, uint32_t fourcc, bool isEncode) {
+    if (!maxCodedExtent.width || !maxCodedExtent.height) return 0ull;
+    if (isEncode) {
+        if (fourcc != 'avc1' && fourcc != 'hvc1' && fourcc != 'av01') return 0ull;
+    } else {
+        if (fourcc != 'avc1' && fourcc != 'hvc1' && fourcc != 'av01' && fourcc != 'vp09') return 0ull;
+    }
+    const uint64_t framePixels = (uint64_t)maxCodedExtent.width * (uint64_t)maxCodedExtent.height;
+    /* Up to 4K max coded extent rates at 60 fps; 8K-class extents rate at 30 fps. */
+    const uint64_t refFps = (framePixels <= (4096ull * 2304ull)) ? 60ull : 30ull;
+    if (framePixels > UINT64_MAX / refFps) return UINT64_MAX;
+    return framePixels * refFps;
+}
+
+VkResult garnet_vt_query_video_capabilities(const struct garnet_video_device *device,
+                                            const VkVideoProfileInfoKHR *profile,
+                                            VkVideoCapabilitiesKHR *capsOut) {
+    if (!device || !device->instance || !device->physicalDevice || !device->getInstanceProcAddr ||
+        !profile || !capsOut) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query =
+        (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)device->getInstanceProcAddr(
+            device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    if (!query) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkVideoDecodeH264CapabilitiesKHR decH264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeH265CapabilitiesKHR decH265 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeAV1CapabilitiesKHR decAv1 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeVP9CapabilitiesKHR decVp9 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeH264CapabilitiesKHR encH264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeH265CapabilitiesKHR encH265 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeAV1CapabilitiesKHR encAv1 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeCapabilitiesKHR decCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeCapabilitiesKHR encCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+    };
+    VkVideoCapabilitiesKHR caps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
+    };
+
+    switch (profile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        decCaps.pNext = &decH264;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        decCaps.pNext = &decH265;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        decCaps.pNext = &decAv1;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+        decCaps.pNext = &decVp9;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        encCaps.pNext = &encH264;
+        caps.pNext = &encCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        encCaps.pNext = &encH265;
+        caps.pNext = &encCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        encCaps.pNext = &encAv1;
+        caps.pNext = &encCaps;
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+
+    const VkResult res = query(device->physicalDevice, profile, &caps);
+    if (res != VK_SUCCESS) return res;
+    caps.pNext = NULL;
+    *capsOut = caps;
+    return VK_SUCCESS;
+}
+
+bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device, uint32_t fourcc,
+                                        uint32_t bitDepth) {
+    const StdVideoH264ProfileIdc avcProfile = (fourcc == 'avc1')
+        ? STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE
+        : STD_VIDEO_H264_PROFILE_IDC_INVALID;
+    struct garnet_vt_profile profile;
+    if (garnet_vt_init_profile(&profile, fourcc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                               VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR, bitDepth,
+                               avcProfile, false) != VK_SUCCESS) {
+        return false;
+    }
+    VkVideoCapabilitiesKHR caps = {0};
+    if (garnet_vt_query_video_capabilities(device, &profile.info, &caps) != VK_SUCCESS)
+        return false;
+    return caps.maxCodedExtent.width > 0u && caps.maxCodedExtent.height > 0u;
 }
 
 int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp) {
@@ -382,8 +525,24 @@ VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, con
     *control = (struct garnet_vt_rate_control){0};
     const uint64_t average = request->averageBitrate;
     if (request->constantBitrate && !average) return VK_ERROR_FEATURE_NOT_PRESENT;
-    const uint64_t peak = request->constantBitrate ? average :
-                          (request->maximumBitrate ? request->maximumBitrate : average);
+    uint64_t peak = 0;
+    if (request->constantBitrate) {
+        peak = average;
+    } else if (request->maximumBitrate) {
+        peak = request->maximumBitrate;
+    } else if (average) {
+        /* VideoToolbox AverageBitRate without ConstantBitRate/DataRateLimits is a soft VBR target;
+         * give VBR 1.5x peak headroom when supported so VCN 5.0 does not stuff frames with CBR filler NALs. */
+        if ((capabilities->rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) &&
+            average < capabilities->maxBitrate) {
+            const uint64_t headroom = average / 2u;
+            const uint64_t vbrPeak = (UINT64_MAX - average < headroom) ? capabilities->maxBitrate : average + headroom;
+            peak = vbrPeak <= capabilities->maxBitrate ? vbrPeak : capabilities->maxBitrate;
+            if (peak <= average) peak = average + 1u;
+        } else {
+            peak = average;
+        }
+    }
     const uint32_t fpsNumerator = request->frameRate.numerator, fpsDenominator = request->frameRate.denominator;
     if (peak && (!average || !fpsNumerator || !fpsDenominator || average > peak || peak > capabilities->maxBitrate ||
                  !capabilities->maxRateControlLayers)) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -629,18 +788,45 @@ VkResult garnet_vt_create_session(const struct garnet_video_device *device, cons
         memory[index].sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR;
     result = requirements(logical, handle, &count, memory);
     if (result != VK_SUCCESS) goto done;
+    PFN_vkGetPhysicalDeviceMemoryProperties getTypes = device->getInstanceProcAddr
+        ? (PFN_vkGetPhysicalDeviceMemoryProperties)device->getInstanceProcAddr(
+              device->instance, "vkGetPhysicalDeviceMemoryProperties")
+        : NULL;
+    VkPhysicalDeviceMemoryProperties memProps;
+    const bool haveProps = getTypes && device->physicalDevice;
+    if (haveProps) getTypes(device->physicalDevice, &memProps);
     for (uint32_t index = 0; index < count; ++index) {
         const VkMemoryRequirements *need = &memory[index].memoryRequirements;
         if (!need->memoryTypeBits || !need->size) {
             result = VK_ERROR_INITIALIZATION_FAILED;
             goto done;
         }
-        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = need->size, .memoryTypeIndex = (uint32_t)__builtin_ctz(need->memoryTypeBits) };
+        uint32_t ranked[VK_MAX_MEMORY_TYPES];
+        uint32_t rankedCount = 0;
+        if (haveProps) {
+            rankedCount = garnet_vt_rank_session_memory_types(&memProps, need->memoryTypeBits, ranked);
+        } else {
+            for (uint32_t bit = 0; bit < VK_MAX_MEMORY_TYPES; ++bit) {
+                if (need->memoryTypeBits & (1u << bit)) ranked[rankedCount++] = bit;
+            }
+        }
+        if (!rankedCount) {
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
+            goto done;
+        }
         VkBindVideoSessionMemoryInfoKHR *binding = &session->bindings[index];
         *binding = (VkBindVideoSessionMemoryInfoKHR){ .sType = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
             .memoryBindIndex = memory[index].memoryBindIndex, .memorySize = need->size };
-        result = allocate(logical, &allocation, NULL, &binding->memory);
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        for (uint32_t attempt = 0; attempt < rankedCount; ++attempt) {
+            const VkMemoryAllocateInfo allocation = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = need->size,
+                .memoryTypeIndex = ranked[attempt],
+            };
+            result = allocate(logical, &allocation, NULL, &binding->memory);
+            if (result == VK_SUCCESS) break;
+        }
         if (result != VK_SUCCESS) goto done;
         ++session->bindingCount;
     }
@@ -706,6 +892,71 @@ static bool has_codec_picture(const VkBaseInStructure *chain, VkVideoCodecOperat
     return false;
 }
 
+static bool props_have_full_bar_visible_vram(const VkPhysicalDeviceMemoryProperties *props) {
+    if (!props) return false;
+    const VkMemoryPropertyFlags visVram = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const uint32_t heapCount = props->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? props->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+    for (uint32_t i = 0; i < typeCount; ++i) {
+        const VkMemoryType t = props->memoryTypes[i];
+        if ((t.propertyFlags & visVram) == visVram && t.heapIndex < heapCount &&
+            props->memoryHeaps[t.heapIndex].size > (1ull << 30)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t garnet_vt_rank_host_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                          uint32_t memoryTypeBits, bool preferDeviceLocal,
+                                          uint32_t outTypes[VK_MAX_MEMORY_TYPES]) {
+    if (!props || !outTypes || !memoryTypeBits) return 0;
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const bool useVisVramFirst = preferDeviceLocal && props_have_full_bar_visible_vram(props);
+    uint32_t out = 0;
+    for (uint32_t tier = 0; tier < 3u; ++tier) {
+        for (uint32_t i = 0; i < typeCount; ++i) {
+            if (!(memoryTypeBits & (1u << i))) continue;
+            const VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+            if ((flags & host) != host) continue;
+            const bool isDevLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool isCached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            uint32_t matchTier;
+            if (useVisVramFirst) {
+                matchTier = isDevLocal ? 0u : (!isCached ? 1u : 2u);
+            } else {
+                matchTier = (!isDevLocal && isCached) ? 0u : (!isDevLocal ? 1u : 2u);
+            }
+            if (matchTier == tier) outTypes[out++] = i;
+        }
+    }
+    return out;
+}
+
+uint32_t garnet_vt_rank_session_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                             uint32_t memoryTypeBits,
+                                             uint32_t outTypes[VK_MAX_MEMORY_TYPES]) {
+    if (!props || !outTypes || !memoryTypeBits) return 0;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const bool fullBar = props_have_full_bar_visible_vram(props);
+    uint32_t out = 0;
+    for (uint32_t tier = 0; tier < 3u; ++tier) {
+        for (uint32_t i = 0; i < typeCount; ++i) {
+            if (!(memoryTypeBits & (1u << i))) continue;
+            const VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+            const bool isDevLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool isHostVis = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            uint32_t matchTier;
+            if (isDevLocal && !isHostVis) matchTier = 0u;
+            else if (isDevLocal) matchTier = fullBar ? 1u : 2u;
+            else matchTier = fullBar ? 2u : 1u;
+            if (matchTier == tier) outTypes[out++] = i;
+        }
+    }
+    return out;
+}
+
 void garnet_vt_destroy_bitstream(const struct garnet_video_device *device, struct garnet_vt_bitstream *bitstream) {
     if (bitstream->mapping) DeviceProc(vkUnmapMemory)(device->device, bitstream->memory);
     if (bitstream->buffer) DeviceProc(vkDestroyBuffer)(device->device, bitstream->buffer, NULL);
@@ -732,10 +983,11 @@ VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, co
     if (!create || !requirements || !allocate || !bind || !map || !getTypes || !DeviceProc(vkDestroyBuffer) ||
         !DeviceProc(vkUnmapMemory) || !DeviceProc(vkFreeMemory)) return VK_ERROR_FEATURE_NOT_PRESENT;
 
+    const bool encode = is_encode(session->operation);
     const VkVideoProfileListInfoKHR profiles = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
         .profileCount = 1, .pProfiles = profile };
     const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &profiles, .size = size,
-        .usage = is_encode(session->operation) ? VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR : VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR };
+        .usage = encode ? VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR : VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR };
     VkResult result = create(device->device, &info, NULL, &bitstream->buffer);
     if (result != VK_SUCCESS) return result;
     const VkBufferMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
@@ -745,19 +997,22 @@ VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, co
     requirements(device->device, &query, &req);
     VkPhysicalDeviceMemoryProperties types;
     getTypes(device->physicalDevice, &types);
-    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t type = 0;
-    while (type < types.memoryTypeCount && (!(req.memoryRequirements.memoryTypeBits & (1u << type)) ||
-           (types.memoryTypes[type].propertyFlags & host) != host)) ++type;
-    if (type == types.memoryTypeCount || req.memoryRequirements.size < size) {
+    uint32_t ranked[VK_MAX_MEMORY_TYPES];
+    const uint32_t rankedCount = garnet_vt_rank_host_memory_types(
+        &types, req.memoryRequirements.memoryTypeBits, !encode, ranked);
+    if (!rankedCount || req.memoryRequirements.size < size) {
         result = VK_ERROR_FEATURE_NOT_PRESENT;
     } else {
         const VkMemoryDedicatedAllocateInfo target = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
             .buffer = bitstream->buffer };
-        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = dedicated.requiresDedicatedAllocation ? &target : NULL,
-            .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = type };
-        result = allocate(device->device, &allocation, NULL, &bitstream->memory);
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        for (uint32_t attempt = 0; attempt < rankedCount; ++attempt) {
+            const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = dedicated.requiresDedicatedAllocation ? &target : NULL,
+                .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = ranked[attempt] };
+            result = allocate(device->device, &allocation, NULL, &bitstream->memory);
+            if (result == VK_SUCCESS) break;
+        }
         if (result == VK_SUCCESS) result = bind(device->device, bitstream->buffer, bitstream->memory, 0);
         if (result == VK_SUCCESS) result = map(device->device, bitstream->memory, 0, size, 0, &bitstream->mapping);
     }

@@ -570,12 +570,97 @@ static void test_shader_object_cached_posix_env_vs_mock(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_eds3_mrt_shrink_and_variant_resync(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(gm_eds3_is_enabled(&dev));
+
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC360u;
+    gm_eds3_state_t eds3;
+    gm_eds3_reset(&eds3);
+
+    /* 1. Bind a 2-attachment MRT PSO (att 0 writeMask=0, att 1 writeMask=RG with blend). */
+    VkPipelineColorBlendAttachmentState mrt2[2] = {
+        {
+            .blendEnable = VK_FALSE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0u,
+        },
+        {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .colorBlendOp = VK_BLEND_OP_MAX,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .alphaBlendOp = VK_BLEND_OP_MAX,
+            .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT,
+        },
+    };
+    gm_eds3_sync_from_pipeline(&eds3, 2u, 2u, mrt2, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu, false);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(eds3.color_attachment_count == 2u);
+    assert(eds3.color_write_mask[0] == 0u);
+    assert(eds3.color_write_mask[1] == (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT));
+    assert(eds3.color_blend_enable[1] == VK_TRUE);
+
+    /* 2. Switch to a 1-attachment PSO inside the same 2-attachment MRT pass: att 1 must be
+     * explicitly cleared to blendEnable=FALSE and writeMask=0 instead of staying stale. */
+    VkPipelineColorBlendAttachmentState single1[1] = {
+        {
+            .blendEnable = VK_TRUE,
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .colorBlendOp = VK_BLEND_OP_ADD,
+            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+            .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .alphaBlendOp = VK_BLEND_OP_ADD,
+            .colorWriteMask = 0xFu,
+        },
+    };
+    gm_eds3_sync_from_pipeline(&eds3, 2u, 1u, single1, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu, false);
+    assert(eds3.color_attachment_count == 2u);
+    assert(eds3.color_blend_enable[0] == VK_TRUE && eds3.color_write_mask[0] == 0xFu);
+    assert(eds3.color_blend_enable[1] == VK_FALSE && eds3.color_write_mask[1] == 0u);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 3u);
+    assert(mv.eds3_blend_en_calls == 2u && mv.eds3_blend_eq_calls == 2u && mv.eds3_write_mask_calls == 2u);
+
+    /* 3. Simulate a v5 runtime variant swap or PM4 reset + re-sync: all dirty EDS3 state
+     * (including polygon mode, depth clamp, and new PSO blend/sample mask) re-emits cleanly. */
+    gm_eds3_reset(&eds3);
+    gm_eds3_set_polygon_mode(&eds3, VK_POLYGON_MODE_LINE);
+    gm_eds3_set_depth_clamp(&eds3, true);
+    gm_eds3_sync_from_pipeline(&eds3, 2u, 2u, mrt2, VK_SAMPLE_COUNT_4_BIT, 0xAu, true);
+    assert(gm_eds3_flush(&dev, cmd, &eds3) == 8u);
+    assert(eds3.polygon_mode == VK_POLYGON_MODE_LINE && eds3.depth_clamp_enable == VK_TRUE);
+    assert(eds3.rasterization_samples == VK_SAMPLE_COUNT_4_BIT);
+    assert(eds3.sample_mask[0] == 0xAu && eds3.alpha_to_coverage_enable == VK_TRUE);
+    assert(eds3.color_write_mask[0] == 0u && eds3.color_write_mask[1] == 0x3u);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_per_stage_lifecycle_and_binary_cache();
     test_lru_eviction_and_eds3_dirty_tracking();
     test_shader_object_kill_switch();
     test_shader_object_vertex_input_translation_and_emit();
     test_shader_object_cached_posix_env_vs_mock();
+    test_eds3_mrt_shrink_and_variant_resync();
     puts("PASS test-core-shader-object");
     return 0;
 }

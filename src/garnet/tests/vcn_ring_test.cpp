@@ -1333,7 +1333,7 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "headless skip leaves DCHUBBUB_ARB_DRAM_STATE_CNTL untouched");
     }
 
-    // 3. Long-vblank active display (1920x1080@60Hz -> 666 us >= 350 us): guard does not engage.
+    // 3. Long-vblank active display (1920x1080@60Hz -> 666 us >= 600 us): guard does not engage.
     {
         MockDcn dcn;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000000u;
@@ -1346,7 +1346,7 @@ static bool test_vcn_powerup_short_vblank_guard() {
         }
     }
 
-    // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 350 us).
+    // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 600 us).
     //    Verifies UCLK pin fires first, then DRAM_STATE_CNTL is forced ALLOW (bits 5:4 = 11) and
     //    unconditionally restored on scope exit (never force-disallow, which deadlocks SMU 14.0.x PMFW).
     {
@@ -1360,7 +1360,7 @@ static bool test_vcn_powerup_short_vblank_guard() {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() && g.regModified() &&
                         g.probe().activePipeMask == ((1u << 0) | (1u << 2)) &&
-                        g.probe().triggerPipe == 2u && g.probe().minVblankUs < 350u &&
+                        g.probe().triggerPipe == 2u && g.probe().minVblankUs < rdna4pwr::kUclkUnpinMinVblankUs &&
                         dcn.seg2[kSeg2DramStateCntl] == kAllowReg,
                         "short-vblank on non-zero OTG pins UCLK then forces DRAM_STATE_CNTL ALLOW");
             dcn.events.push_back("powerup_fail");
@@ -1396,16 +1396,16 @@ static bool test_vcn_powerup_short_vblank_guard() {
     {
         MockDcn dcn;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000030u; // already force-allow -> no-op write
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz; // 450 us HW watermark > 350 us floor
-        dcn.setOtgDto(3u, true, 3920u, 2160u, 2222u, 0ull); // DP DTO inactive
-        // 50 MHz / 600 MHz * 2^19 = 43690 -> vblank = (62*3920*1e6)/600e6 = 405 us (< 450 us HW WM!)
-        dcn.seg2[kSeg2HubpReq0RefPix + 3u * kSeg2HubpStride] = 43690u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz; // 750 us HW watermark > 600 us floor
+        dcn.setOtgDto(3u, true, 2200u, 1080u, 1125u, 0ull); // DP DTO inactive
+        // 50 MHz / 148.5 MHz * 2^19 = 176528 -> vblank = (45*2200*1e6)/148.5e6 = ~666 us (< 750 us HW WM!)
+        dcn.seg2[kSeg2HubpReq0RefPix + 3u * kSeg2HubpStride] = 176528u;
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.probe().triggerPipe == 3u &&
-                        g.probe().watermarkUs == 450u && !g.regModified() &&
+                        g.probe().watermarkUs == 750u && !g.regModified() &&
                         dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
-                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage UCLK-pin guard on OTG3");
+                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>600 us) engage UCLK-pin guard on OTG3");
             g.restore();
             ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
                         "explicit restore() leaves already-allow DRAM_STATE_CNTL untouched and is idempotent");
@@ -1414,25 +1414,25 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "destructor after explicit restore() does not emit any register write");
     }
 
-    // 6. UCLK unpin leak fix: single non-VRR 350..407 us pipe (e.g. 405 us < 450 us HW WM)
+    // 6. UCLK unpin leak fix: single non-VRR >= 600 us pipe (666 us < 750 us HW WM)
     //    that was unpinned before VCN power-up -> restores DRAM_STATE_CNTL FIRST, then unpins UCLK.
     {
         MockDcn dcn;
         constexpr uint32_t kOrigReg = 0x00000013u;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // vblank = 405 us (>= 350 us, < 450 us)
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull); // vblank = 666 us (>= 600 us, < 750 us)
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.uclkPinned() && g.uclkPinnedByGuard() && !dcn.uclkUnpinned &&
                         !g.probe().anyVrrActive && g.probe().minVblankUs >= rdna4pwr::kUclkUnpinMinVblankUs,
-                        "350..407 us single non-VRR pipe records uclkPinnedByGuard=true");
+                        "600..750 us single non-VRR pipe records uclkPinnedByGuard=true");
             dcn.events.push_back("vcn_msg");
             g.restore();
             ok &= check(g.uclkUnpinAttempted() && g.uclkUnpinned() && dcn.uclkUnpinned &&
                         dcn.unpinCalls == 1u,
-                        "restore() unpins UCLK when guard pinned it on single non-VRR >= 350 us pipe");
+                        "restore() unpins UCLK when guard pinned it on single non-VRR >= 600 us pipe");
             // Explicit second restore() and destructor must be idempotent.
             g.restore();
         }
@@ -1446,13 +1446,13 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "restore() restores DRAM_STATE_CNTL before unpinning UCLK and is idempotent");
     }
 
-    // 7. VRR active on a 350..407 us pipe must NOT unpin UCLK on restore.
+    // 7. VRR active on a >= 600 us pipe must NOT unpin UCLK on restore.
     {
         MockDcn dcn;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
         dcn.seg2[kSeg2Otg0VTotalCtrl] = kOtgVrrActiveMask;
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
@@ -1468,8 +1468,8 @@ static bool test_vcn_powerup_short_vblank_guard() {
         MockDcn dcn;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
         dcn.seg2[kSeg2Otg0VTotalCtrl] = 0xFFFFFFFFu;
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
@@ -1480,33 +1480,57 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "failed OTG_V_TOTAL_CONTROL read never unpins UCLK on restore");
     }
 
-    // 8. Sub-350 us short-vblank pipe (even if isUclkUnpinned returned true) must NOT unpin UCLK.
+    // 8. Sub-600 us short-vblank pipes (166 us, 462 us, 599 us) must engage guard and NEVER unpin UCLK on restore.
     {
         MockDcn dcn;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
-        dcn.setOtgDto(0u, true, 2640u, 1440u, 1500u, 950000000ull); // ~166 us < 350 us
+        dcn.setOtgDto(0u, true, 2640u, 1440u, 1500u, 950000000ull); // ~166 us < 600 us
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.probe().minVblankUs < rdna4pwr::kUclkUnpinMinVblankUs,
-                        "sub-350 us pipe engages guard");
+                        "sub-600 us pipe (166 us) engages guard");
         }
         ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
-                    "sub-350 us pipe never unpins UCLK on restore");
+                    "sub-600 us pipe (166 us) never unpins UCLK on restore");
     }
-
-    // 9. Multi-pipe active displays (even with >= 350 us vblank) must NOT unpin UCLK on restore.
     {
         MockDcn dcn;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
-        dcn.setOtgDto(1u, true, 3920u, 2160u, 2222u, 600000000ull);
+        // 462 us QHD@60Hz timing: (41 * 2720 * 1e6) / 241000000 = 462 us (< 600 us floor).
+        dcn.setOtgDto(0u, true, 2720u, 1440u, 1481u, 241000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().minVblankUs == 462u,
+                        "462 us VBLANK pipe engages PowerUpVcn P-state guard");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "462 us VBLANK pipe holds UCLK pinned on restore");
+    }
+    {
+        ShortVblankProbe p599 {};
+        p599.activePipeMask = 1u;
+        p599.minVblankUs = 599u;
+        ShortVblankProbe p600 = p599;
+        p600.minVblankUs = 600u;
+        ok &= check(!should_unpin_uclk_on_restore(true, p599) &&
+                    should_unpin_uclk_on_restore(true, p600),
+                    "should_unpin_uclk_on_restore holds UCLK at 599 us and allows unpin at 600 us");
+    }
+
+    // 9. Multi-pipe active displays (even with >= 600 us vblank) must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
+        dcn.setOtgDto(1u, true, 2200u, 1080u, 1125u, 148500000ull);
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.probe().activePipeMask == 0x3u,
-                        "multi-pipe 405 us display engages guard");
+                        "multi-pipe 666 us display engages guard");
         }
         ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
                     "multi-pipe display never unpins UCLK on restore");
@@ -1517,8 +1541,8 @@ static bool test_vcn_powerup_short_vblank_guard() {
         MockDcn dcn;
         dcn.uclkUnpinned = false;
         dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && g.uclkPinned() && !g.uclkPinnedByGuard(),
@@ -1534,8 +1558,8 @@ static bool test_vcn_powerup_short_vblank_guard() {
         MockDcn dcn;
         dcn.uclkUnpinned = false;
         dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 408u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 4000u, 2160u, 2220u, 1480000000ull); // short vblank (~162 us < 408 us)
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 4000u, 2160u, 2220u, 1480000000ull); // short vblank (~162 us < 750 us)
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && !g.regModified() && g.savedReg() == 0x20001032u &&
@@ -1550,13 +1574,13 @@ static bool test_vcn_powerup_short_vblank_guard() {
     }
 
     // 12. Even if isUclkUnpinned erroneously reports true while 0x30 is already forced on a
-    //     350..408 us pipe, ScopedPowerUpPstateGuard::restore() refuses to unpin UCLK.
+    //     >= 600 us pipe, ScopedPowerUpPstateGuard::restore() refuses to unpin UCLK.
     {
         MockDcn dcn;
         dcn.uclkUnpinned = true;
         dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
-        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
-        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // ~405 us (>= 350, < 450)
+        dcn.seg2[kSeg2UclkPstateWmA] = 750u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull); // ~666 us (>= 600, < 750)
         {
             ScopedPowerUpPstateGuard g(dcn.hw());
             ok &= check(g.engaged() && !g.regModified(), "pre-forced 0x30 skips register write");

@@ -16,6 +16,7 @@ if [ -z "${TMPDIR:-}" ]; then
     export TMPDIR
 fi
 work=$(mktemp -d "${TMPDIR%/}/garnet-install-test.XXXXXXXX")
+work=$(cd "$work" && pwd -P)
 if [ "${RDNA4_KEEP_TEST_WORK:-0}" = 1 ]; then
     printf 'TEST_WORK=%s\n' "$work"
 else
@@ -959,14 +960,19 @@ elif mode == "add-afmf-payload":
         os.symlink("libgarnet_afmf_layer.dylib", afmf_dir / "extra-link.dylib")
 elif mode == "check-afmf-installed":
     lib_dst = root / "usr/local/lib/libgarnet_afmf_layer.dylib"
-    json_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    json_dst = root / "Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    mirror_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
     assert lib_dst.is_file() and not lib_dst.is_symlink(), "missing AFMF dylib"
-    assert json_dst.is_file() and not json_dst.is_symlink(), "missing AFMF manifest"
+    assert json_dst.is_file() and not json_dst.is_symlink(), "missing primary AFMF manifest"
+    assert mirror_dst.is_file() and not mirror_dst.is_symlink(), "missing /usr/local AFMF mirror manifest"
     assert lib_dst.read_bytes() == (payload / "optional/afmf/libgarnet_afmf_layer.dylib").read_bytes()
     assert json_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
+    assert mirror_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
     for d in (
         root / "usr/local",
         root / "usr/local/lib",
+        root / "Library/Vulkan",
+        root / "Library/Vulkan/implicit_layer.d",
         root / "usr/local/share",
         root / "usr/local/share/vulkan",
         root / "usr/local/share/vulkan/implicit_layer.d",
@@ -974,13 +980,16 @@ elif mode == "check-afmf-installed":
         assert_mode(d, 0o755)
     assert_mode(lib_dst, 0o755)
     assert_mode(json_dst, 0o644)
+    assert_mode(mirror_dst, 0o644)
     trace = (base_arg / "trace").read_text()
     assert f"codesign --verify --strict {payload / 'optional/afmf/libgarnet_afmf_layer.dylib'}" in trace, trace
     assert f"chown root:wheel {lib_dst}.garnet-next." in trace, trace
     assert f"chown root:wheel {json_dst}.garnet-next." in trace, trace
+    assert f"chown root:wheel {mirror_dst}.garnet-next." in trace, trace
 elif mode == "check-afmf-uninstalled":
     for rel in (
         "usr/local/lib/libgarnet_afmf_layer.dylib",
+        "Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
         "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json",
     ):
         p = root / rel
@@ -1121,6 +1130,12 @@ elif mode == "check-hdau-smc-uninstalled":
     assert (esp / "Kexts/Lilu.kext").is_dir()
     if (esp / "Kexts/VirtualSMC.kext").exists():
         assert by_name(entries, "VirtualSMC.kext"), entries
+elif mode == "pad-bootkc-garnet":
+    kib = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
+    res_dir = payload / "optional/bootkc/Garnet.kext/Contents/Resources"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    (res_dir / "esp-space-fixture.bin").write_bytes(b"\x5a" * (kib * 1024))
+    write_checksums(payload)
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1136,7 +1151,8 @@ fresh() {
     unset RDNA4_DEPLOY_STUB_FAIL RDNA4_DEPLOY_TEST_VMM RDNA4_DEPLOY_TEST_LOADED_JOBS \
     RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD \
     RDNA4_DEPLOY_TEST_CPU_FEATURES RDNA4_DEPLOY_TEST_CPU_LEAF7 \
-    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE
+    RDNA4_DEPLOY_TEST_CPU_EXT RDNA4_DEPLOY_TEST_HW_OPT_FAIL GARNET_OPT_BASELINE \
+    GARNET_ESP_FREE_KIB_OVERRIDE
 }
 before() { check snapshot > "$base/before"; }
 before_check() { RDNA4_TEST_SNAPSHOT_METADATA=1 check snapshot > "$base/before"; }
@@ -2050,7 +2066,7 @@ case_afmf_install_and_uninstall() {
     deploy install --check
     assert_check_unchanged
     grep -Fq "AFMF_LIB_INSTALL=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
-    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
 
     deploy install
     check installed with-lilu
@@ -2093,10 +2109,20 @@ case_afmf_rejections_and_rollback() {
     assert_check_unchanged
     [ "$(cat "$base/outside/lib.dylib")" = keep ]
 
-    fresh afmf-symlink-target-dir
+    fresh afmf-symlink-usr-local-dir-skips-mirror
     check add-afmf-payload valid
     mkdir -p "$base/root/usr/local/share/vulkan" "$base/outside-dir"
     ln -s "$base/outside-dir" "$base/root/usr/local/share/vulkan/implicit_layer.d"
+    deploy install
+    grep -Fq 'skipping optional /usr/local/share/vulkan/implicit_layer.d AFMF mirror' "$base/output"
+    [ -f "$base/root/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" ]
+    [ -f "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" ]
+    [ ! -e "$base/outside-dir/garnet_afmf_layer.json" ]
+
+    fresh afmf-symlink-primary-dir-fails
+    check add-afmf-payload valid
+    mkdir -p "$base/root/Library/Vulkan" "$base/outside-primary-dir"
+    ln -s "$base/outside-primary-dir" "$base/root/Library/Vulkan/implicit_layer.d"
     before_check
     expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
     assert_check_unchanged
@@ -2559,6 +2585,50 @@ case_hdau_smc_security_and_version_gates() {
     assert_check_unchanged
 }
 
+case_esp_free_space_preflight() {
+    # 1. Tight ESP on fresh BootKC install (~2 MiB staged + 4 MiB margin > 5000 KiB available):
+    #    both --check and real install fail closed with zero ESP or system mutations.
+    fresh esp-space-preflight
+    check add-bootkc-payload valid
+    check pad-bootkc-garnet 2048
+    check seed-bootkc-foreign-only-aux
+    before_check
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 expect_failure 'Insufficient free space on ESP' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+    # Invalid override value also fails closed with zero mutations.
+    GARNET_ESP_FREE_KIB_OVERRIDE=bogus expect_failure 'Invalid GARNET_ESP_FREE_KIB_OVERRIDE' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+    # Real install (non---check) also fails closed before creating backups or touching ESP.
+    before
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 expect_failure 'Insufficient free space on ESP' \
+        deploy install --mode bootkc
+    check rollback
+
+    # 2. Sufficient ESP free space succeeds on fresh BootKC install.
+    GARNET_ESP_FREE_KIB_OVERRIDE=16384 deploy install --check --mode bootkc
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    grep -Fq 'ESP_FREE_KIB=16384 ' "$base/output"
+    GARNET_ESP_FREE_KIB_OVERRIDE=16384 deploy install --mode bootkc
+    [ -f "$base/root/ESP/EFI/OC/Kexts/Garnet.kext/Contents/Resources/esp-space-fixture.bin" ]
+
+    # 3. In-place upgrade credits existing replaced ESP kexts: net delta ~ 0 -> clamped to 4096 KiB
+    #    margin, so 5000 KiB (which failed fresh install) now passes while 4095 KiB still fails closed.
+    before
+    GARNET_ESP_FREE_KIB_OVERRIDE=4095 expect_failure 'Insufficient free space on ESP' \
+        deploy install --mode bootkc
+    check rollback
+    before_check
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --check --mode bootkc
+    grep -Fq 'ESP_FREE_KIB=5000 ' "$base/output"
+    needed_kib=$(awk '/^ESP_FREE_KIB=5000 ESP_NEEDED_KIB=/{sub(/^.*ESP_NEEDED_KIB=/, ""); print $1; exit}' "$base/output")
+    [ -n "$needed_kib" ] && [ "$needed_kib" -ge 4096 ] && [ "$needed_kib" -le 4160 ]
+    assert_check_unchanged
+    GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --mode bootkc
+    ! grep -Fq 'Installation failed' "$base/output"
+}
+
 base=
 failures=0
 run_case() {
@@ -2631,5 +2701,6 @@ run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
 run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_and_uninstall
 run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
 run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
-printf 'DEPLOY_SUITE cases=52 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z18-esp-free-space-preflight case_esp_free_space_preflight
+printf 'DEPLOY_SUITE cases=53 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

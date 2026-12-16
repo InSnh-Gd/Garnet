@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * Pure C11/C++11 shared contract, ABI payloads, multi-SKU slot state machine,
+ * Shared C/C++ shared contract, ABI payloads, multi-SKU slot state machine,
  * packet encoders, and cross-queue dependency validators for User-Space SDMA
  * Transfer Rings & Async DMA.
  */
@@ -802,11 +802,11 @@ static inline uint32_t garnet_sdma_pkt_poll_regmem(uint32_t out[GARNET_SDMA_PKT_
 
 static inline uint32_t garnet_sdma_pkt_gcr_req_vmid(uint32_t out[GARNET_SDMA_PKT_GCR_REQ_DW],
                                                     uint32_t vmid) {
-    /* GL2_WB | GL2_INV | GLM_INV | GL1_INV | GLV_INV | GLK_INV | GLI_INV(1) = 0xC3A1 */
+    /* GFX12 SEQ_FORWARD | GL2_WB | GL2_INV | GLV_INV | GLK_INV | GLI_INV(1) = 0x0001C181 */
     out[0] = GARNET_SDMA_OP_GCR_REQ;
     out[1] = 0u;
-    out[2] = 0xC3A10000u;
-    out[3] = 0u;
+    out[2] = 0xC1810000u;
+    out[3] = 0x00000001u;
     out[4] = (vmid & 0xFu) << 24;
     return GARNET_SDMA_PKT_GCR_REQ_DW;
 }

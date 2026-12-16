@@ -12,6 +12,7 @@
 #include "native_display_identity.h"
 #include "native_s1c.h"
 #include "amdgpu_log.h"
+#include "garnet_display_vm.h"
 #include "garnet_ioaccel_res.hpp"
 #include "garnet_ioaccel_res_pure.h"
 #include "../GarnetAccelLink.hpp"
@@ -20,9 +21,10 @@
 #include "../GarnetDriverInternal.hpp"
 #include "../GarnetPrimaryFramebuffer.hpp"
 #include "../dcn/dcn.hpp"
-#include "../dcn/dcn_scanout_mt.h"
+#include "../dcn/dcn_display_pipe.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
@@ -39,17 +41,29 @@
 
 namespace {
 
-volatile UInt32 gLatch = rdna4disp::kLatchUnset;
+volatile UInt32 gLatch         = rdna4disp::kLatchUnset;
+volatile UInt32 gVramFlipLatch = rdna4disp::kLatchUnset;
+
+struct PendingFlipRestore {
+    uint32_t dispIdx         { 0u };
+    uint32_t otg             { 0u };
+    uint32_t hubp            { 0u };
+    uint64_t fallbackMc      { 0ull };
+    uint32_t fallbackPitchPx { 0u };
+    uint32_t fallbackFmt     { 0u };
+};
+
+constexpr uint32_t kMaxDeferredFlipRel =
+    rdna4disp::kMaxPipes * (rdna4disp::kMaxRetiringBos + 1u) * 4u;
 
 // Lockless atomic state: pipe hooks run on WindowServer's transaction path.
+// Leaf flipLock protects flips + deferred flip release/restore queues only.
 struct State {
     volatile uint32_t factBits;
-    uint64_t          pipes[rdna4disp::kMaxPipes];
-    volatile uint32_t nPipes;
-    uint64_t          mapPipe[rdna4disp::kMaxPipes];
-    uint32_t          mapDispIdx[rdna4disp::kMaxPipes];
-    volatile uint32_t mapCount;
-    volatile uint32_t adoptBusy, adopted, armed, capsDone, shortcutOff;
+    uint64_t                   pipes[rdna4disp::kMaxPipes];
+    volatile uint32_t          nPipes;
+    rdna4disp::AtomicPipeFbMap pipeMap;
+    volatile uint32_t          adoptBusy, adopted, armed, capsDone, shortcutOff;
     IOService        *accel;
     uint64_t          adoptedPipe;
     uint8_t          *scratch; // 16 KiB row buffer allocated once at first adopt
@@ -63,7 +77,6 @@ struct State {
     uint64_t pipeTraces, pipeTracesOurs, pipeTableFull, dmStarts, dmSubst, lastDmProvider;
     uint64_t arms, disarms, adoptTries, sourceLogged, autoDisarms, nullPipeAdopts;
     rdna4disp::Ival ivl;
-    uint64_t submitScanSkipped;
     volatile uint32_t vblOff;
     uint64_t vbl[rdna4disp::kVblCount];
     uint64_t vblLastT, vblLastNext, vblLastPeriodNs, vblLastDelayNs, vblLastPeriodAbs;
@@ -73,6 +86,15 @@ struct State {
     rdna4disp::ModeChangeWin modeChange;
     rdna4disp::CrashGuard    guard;
     rdna4disp::MdCache       mdc;
+    IOLock                  *flipLock;
+    volatile uint32_t        flipWaiters;
+    volatile uint32_t        vblSeq;
+    uint32_t                 flipWakeToken;
+    rdna4disp::PipeFlipTable flips;
+    rdna4disp::ReleaseItem   deferredRel[kMaxDeferredFlipRel];
+    uint32_t                 deferredRelCount;
+    PendingFlipRestore       deferredRestore[rdna4disp::kMaxPipes];
+    uint32_t                 deferredRestoreCount;
     uint32_t lastAdopt;
     volatile uint32_t autoFallbackStopping;
     volatile uint32_t autoFallbackInFlight;
@@ -82,8 +104,105 @@ struct State {
 
 State gD {};
 
-constexpr uint32_t kFbMaskReleaseScanout = 1u << 0;
-constexpr uint32_t kFbMaskAccelUnavail   = 1u << 1;
+constexpr uint32_t kFbMaskAccelUnavail    = 1u << 1;
+constexpr uint32_t kFbMaskReleaseDispFlip = 1u << 2;
+
+IOLock *ensure_flip_lock() {
+    IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, created,
+                             reinterpret_cast<void *volatile *>(&gD.flipLock))) {
+        IOLockFree(created);
+    }
+    return __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+}
+
+bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+                              uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                              uint32_t fallbackFmt) {
+    if (fallbackMc == 0ull) return false;
+    rdna4dcn::DispPipeHwInfo hw {};
+    if (rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) {
+        const uint64_t mc = hw.fallbackMc ? hw.fallbackMc : fallbackMc;
+        const uint32_t pitchPx = hw.fallbackPitchPx ? hw.fallbackPitchPx : fallbackPitchPx;
+        const uint32_t fmt = fallbackFmt ? fallbackFmt : hw.fallbackFmt;
+        if (hw.ready && hw.nHubps > 0u) {
+            return rdna4dcn::dispProgramFlip(dispIdx, hw.otg, hw.hubps, hw.nHubps,
+                                             mc, dispIdx == 0u, pitchPx, /*isRestore=*/true,
+                                             fmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
+        }
+    }
+    return rdna4dcn::dispProgramFlip(dispIdx, otg, &hubp, 1u,
+                                     fallbackMc, dispIdx == 0u, fallbackPitchPx, /*isRestore=*/true,
+                                     fallbackFmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
+}
+
+bool wait_fallback_latched_hw(uint32_t hubp, uint64_t fallbackMc) {
+    if (fallbackMc == 0ull) return false;
+    for (uint32_t i = 0u; i < 50u; ++i) {
+        bool latched = false;
+        if (rdna4dcn::dispPollFlipStatus(hubp, fallbackMc, &latched, nullptr) && latched) {
+            return true;
+        }
+        IODelay(1000u);
+    }
+    return false;
+}
+
+void flush_deferred_flips() {
+    constexpr uint32_t kRelChunkCap = 16u;
+    for (;;) {
+        PendingFlipRestore rests[rdna4disp::kMaxPipes] {};
+        uint32_t nRest = 0u;
+        rdna4disp::ReleaseItem rels[kRelChunkCap] {};
+        uint32_t nRel = 0u;
+        bool moreRels = false;
+
+        if (IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE)) {
+            IOLockLock(lk);
+            nRest = gD.deferredRestoreCount;
+            if (nRest > rdna4disp::kMaxPipes) nRest = rdna4disp::kMaxPipes;
+            for (uint32_t i = 0u; i < nRest; ++i) rests[i] = gD.deferredRestore[i];
+            gD.deferredRestoreCount = 0u;
+
+            uint32_t avail = gD.deferredRelCount;
+            if (avail > kMaxDeferredFlipRel) avail = kMaxDeferredFlipRel;
+            nRel = (avail > kRelChunkCap) ? kRelChunkCap : avail;
+            for (uint32_t i = 0u; i < nRel; ++i) rels[i] = gD.deferredRel[i];
+            const uint32_t rem = avail - nRel;
+            for (uint32_t i = 0u; i < rem; ++i) {
+                gD.deferredRel[i] = gD.deferredRel[nRel + i];
+            }
+            gD.deferredRelCount = rem;
+            moreRels = (rem != 0u);
+            IOLockUnlock(lk);
+        }
+
+        bool anyRestoreUnconfirmed = false;
+        for (uint32_t i = 0u; i < nRest; ++i) {
+            const bool progOk = restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
+                                                         rests[i].hubp, rests[i].fallbackMc,
+                                                         rests[i].fallbackPitchPx, rests[i].fallbackFmt);
+            if (!progOk || !wait_fallback_latched_hw(rests[i].hubp, rests[i].fallbackMc)) {
+                anyRestoreUnconfirmed = true;
+            }
+        }
+        for (uint32_t i = 0u; i < nRel; ++i) {
+            if (rels[i].boToken != 0ull) {
+                const bool lk = rels[i].leak || anyRestoreUnconfirmed;
+                if (rels[i].vmMapped) {
+                    amdgpu::display_vm_unmap_vram_bo(rels[i].boToken, lk);
+                }
+                amdgpu::ioaccel_res::release_scanout_bo(
+                    reinterpret_cast<void *>(static_cast<uintptr_t>(rels[i].boToken)),
+                    lk);
+            }
+        }
+        if (!moreRels) break;
+    }
+}
 
 void publish_auto_disarm_cause(uint32_t cause) {
     if (IOService *svc = garnet_driver_service_retained()) {
@@ -92,8 +211,8 @@ void publish_auto_disarm_cause(uint32_t cause) {
     }
 }
 
-// Asynchronous fallback worker so scanEscape() and onAccelUnavailable() never block
-// irqWorkLoop (kAdHung) or IOAccelDisplayPipe's command gate (kAdGuard).
+// Asynchronous fallback worker so flush_deferred_flips(), onAccelUnavailable(), and BO pool
+// releases never block irqWorkLoop (kAdHung) or IOAccelDisplayPipe's command gate.
 void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gD.autoFallbackInFlight, 1u, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_SEQ_CST) == 0u) {
@@ -102,8 +221,8 @@ void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
             if (mask == 0u || __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_SEQ_CST) != 0u) {
                 break;
             }
-            if ((mask & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
-                rdna4dcn::scanEscape("displaypipe auto-disarm");
+            if ((mask & kFbMaskReleaseDispFlip) != 0u) {
+                flush_deferred_flips();
             }
             if ((mask & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
@@ -127,8 +246,8 @@ void schedule_auto_fallback(uint32_t bits, bool syncFallbackAllowed) {
     }
     if (!call) {
         if (syncFallbackAllowed) {
-            if ((bits & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
-                rdna4dcn::scanEscape("displaypipe auto-disarm");
+            if ((bits & kFbMaskReleaseDispFlip) != 0u) {
+                flush_deferred_flips();
             }
             if ((bits & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
@@ -168,30 +287,16 @@ void standin_init_vt() {
 }
 
 uint32_t disp_index_for_pipe(uint64_t pipe) {
-    if (pipe == 0ull) return 0u;
-    uint32_t n = __atomic_load_n(&gD.mapCount, __ATOMIC_ACQUIRE);
-    if (n > rdna4disp::kMaxPipes) n = rdna4disp::kMaxPipes;
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (__atomic_load_n(&gD.mapPipe[i], __ATOMIC_ACQUIRE) == pipe) {
-            return __atomic_load_n(&gD.mapDispIdx[i], __ATOMIC_ACQUIRE);
-        }
-    }
-    return 0u;
+    return gD.pipeMap.lookup(pipe);
 }
 
 void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
-    const uint32_t n = m.count > rdna4disp::kMaxPipes ? rdna4disp::kMaxPipes : m.count;
-    __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
-    for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
-        __atomic_store_n(&gD.mapDispIdx[i], (i < n) ? m.e[i].dispIndex : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gD.mapPipe[i], (i < n) ? m.e[i].pipe : 0ull, __ATOMIC_RELEASE);
-    }
-    __atomic_store_n(&gD.mapCount, n, __ATOMIC_RELEASE);
+    gD.pipeMap.commit(m);
 }
 
 struct KernelEnv {
     rdna4disp::PipeFbMap probedMap {};
-    bool syncScanRelease { false };
+    bool syncFallbackRelease { false };
     template <class T>
     bool rdT(uint64_t a, T *o) {
         if (!rdna4disp::kptr_ok(a)) return false;
@@ -265,17 +370,8 @@ struct KernelEnv {
         }
     }
 
-    void release_scanout() {
-        if (!rdna4dcn::scanActive()) return;
-        if (syncScanRelease) {
-            rdna4dcn::scanEscape("WindowServer client closed");
-        } else {
-            schedule_auto_fallback(kFbMaskReleaseScanout, false);
-        }
-    }
-
     void notify_accel_unavailable() {
-        schedule_auto_fallback(kFbMaskAccelUnavail, syncScanRelease);
+        schedule_auto_fallback(kFbMaskAccelUnavail, syncFallbackRelease);
     }
 
     void note_reload(uint32_t ev) {
@@ -310,6 +406,7 @@ struct KernelEnv {
         nanoseconds_to_absolutetime(1000000000ull, &perSec);
         if (perSec == 0ull || perSec > 0xffffffffull) return false;
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         bool ok = false;
         if (dispIdx == 0u) {
             ok = rdna4dcn::vblSample(&s->periodNs, &s->delayNs, &s->nowAbs);
@@ -344,14 +441,12 @@ struct KernelEnv {
         }
     }
 
-    bool scan_active(uint64_t pipe) {
-        return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::scanActive() : false;
-    }
     bool transition_busy(uint64_t pipe) {
         return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::displayTransitionBusy() : false;
     }
     uint32_t plane_format(uint64_t pipe) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return 0u;
         if (dispIdx == 0u) {
             return rdna4dcn::primaryPlaneFormat();
         }
@@ -361,7 +456,15 @@ struct KernelEnv {
         }
         return 0u;
     }
-    void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
+
+    bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return amdgpu::ioaccel_res::note_display_source(reinterpret_cast<void *>(res),
+                                                        reinterpret_cast<void *>(surf),
+                                                        dispIdx,
+                                                        reinterpret_cast<void *>(md));
+    }
 
     void note_null_pipe() {
         gD.nullPipeAdopts++;
@@ -377,11 +480,9 @@ struct KernelEnv {
         __atomic_store_n(&gD.adopted, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.capsDone, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.nPipes, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
+        gD.pipeMap.clear();
         for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
             __atomic_store_n(&gD.pipes[i], 0ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gD.mapPipe[i], 0ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gD.mapDispIdx[i], 0u, __ATOMIC_RELEASE);
         }
         gD.adoptedPipe = 0ull;
     }
@@ -389,6 +490,7 @@ struct KernelEnv {
     // -- perform --
     bool console(uint64_t pipe, rdna4disp::ConsoleInfo *c) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         if (dispIdx != 0u) {
             return GarnetDisplayNub::activeRegionForIndex(dispIdx, &c->width, &c->height, &c->stride, &c->bytes);
         }
@@ -425,6 +527,7 @@ struct KernelEnv {
 
     bool console_write(uint64_t pipe, uint64_t off, const uint8_t *src, uint64_t len) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         if (dispIdx != 0u) {
             return GarnetDisplayNub::writeRegion(dispIdx, off, src, static_cast<size_t>(len));
         }
@@ -439,12 +542,272 @@ struct KernelEnv {
         if (r == rdna4disp::kPfCopied) {
             __atomic_add_fetch(&gD.bytes, bytes, __ATOMIC_RELAXED);
             rdna4disp::dur_note(gD.dur, ns);
+        } else if (r == rdna4disp::kPfVramFlipped || r == rdna4disp::kPfVramHeldBusy) {
+            rdna4disp::dur_note(gD.dur, ns);
         }
-        if (n <= 3u || (r == rdna4disp::kPfCopied && (n & 0x3ffu) == 0u)) {
+        if (n <= 3u || ((r == rdna4disp::kPfCopied || r == rdna4disp::kPfVramFlipped ||
+                         r == rdna4disp::kPfVramHeldBusy) && (n & 0x3ffu) == 0u)) {
             DLOG("perform: %s #%llu bytes=%llu ns=%llu",
                  rdna4disp::perf_name(r), (unsigned long long)n,
                  (unsigned long long)bytes, (unsigned long long)ns);
         }
+    }
+
+    // -- Zero-copy GarnetSharedVramBo flip helpers --
+    bool vram_flip_on() { return rdna4disp_vram_flip_enabled(); }
+    bool sync_flip_release() { return syncFallbackRelease; }
+
+    int flip_slot(uint64_t pipe) {
+        return rdna4disp::pipe_table_find(gD.pipes, cap_n(), pipe);
+    }
+    rdna4disp::PipeFlipTable &flips() { return gD.flips; }
+    void flip_lock() {
+        if (IOLock *lk = ensure_flip_lock()) IOLockLock(lk);
+    }
+    void flip_unlock() {
+        if (IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
+    }
+
+    bool vram_flip_active(uint64_t pipe) {
+        const int slotIdx = flip_slot(pipe);
+        if (slotIdx < 0) return false;
+        flip_lock();
+        const bool active = gD.flips.s[slotIdx].vramActive;
+        flip_unlock();
+        return active;
+    }
+
+    bool prepare_scanout_bo(uint64_t res, uint64_t surf, bool *outProducerBusy) {
+        bool didPageon = false;
+        const bool ok = amdgpu::ioaccel_res::prepare_scanout_bo_for_res(
+            reinterpret_cast<void *>(static_cast<uintptr_t>(res)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf)),
+            &didPageon,
+            outProducerBusy);
+        if (didPageon) {
+            __atomic_add_fetch(&gD.flips.pageonPerTxn, 1ull, __ATOMIC_RELAXED);
+        }
+        return ok;
+    }
+
+    bool pageoff_scanout_bo(uint64_t res, uint64_t surf, uint64_t md) {
+        return amdgpu::ioaccel_res::pageoff_scanout_bo_for_fallback(
+            reinterpret_cast<void *>(static_cast<uintptr_t>(res)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(surf)),
+            reinterpret_cast<void *>(static_cast<uintptr_t>(md)));
+    }
+
+    bool lookup_scanout_bo(uint64_t res, uint64_t surf, rdna4disp::ScanoutBoFlow *out) {
+        if (!out) return false;
+        amdgpu::ioaccel_res::ScanoutBoSnap snap {};
+        if (!amdgpu::ioaccel_res::lookup_scanout_bo_for_res(
+                reinterpret_cast<void *>(static_cast<uintptr_t>(res)),
+                reinterpret_cast<void *>(static_cast<uintptr_t>(surf)),
+                &snap)) {
+            return false;
+        }
+        out->boToken       = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(snap.bo_token));
+        out->gpuMc         = snap.gpu_mc;
+        out->size          = snap.size;
+        out->vramPitch     = snap.vram_pitch;
+        out->width         = snap.width;
+        out->height        = snap.height;
+        out->vramValid     = snap.vram_valid;
+        out->writeGen      = snap.write_gen;
+        out->producerReady = snap.producer_ready;
+        out->seedKnown     = snap.seed_known;
+        out->liveSeed      = snap.live_seed;
+        out->syncedSeed    = snap.synced_seed;
+        out->swizzleMode   = snap.swizzle_mode;
+        out->dcc           = snap.dcc;
+        return true;
+    }
+
+    bool map_display_vm_bo(uint64_t boToken, uint64_t gpuMc, uint64_t sizeBytes,
+                           bool enableDcc, uint64_t *outGpuVa) {
+        return amdgpu::display_vm_map_vram_bo(boToken, gpuMc, sizeBytes, enableDcc, outGpuVa);
+    }
+
+    void unmap_display_vm_bo(uint64_t boToken, bool leak) {
+        amdgpu::display_vm_unmap_vram_bo(boToken, leak);
+    }
+
+    void release_scanout_bo(uint64_t boToken, bool leak) {
+        if (boToken != 0ull) {
+            amdgpu::ioaccel_res::release_scanout_bo(
+                reinterpret_cast<void *>(static_cast<uintptr_t>(boToken)), leak);
+        }
+    }
+
+    bool pipe_hw_info(uint64_t pipe, rdna4disp::DispPipeHwFlow *out) {
+        if (!out) return false;
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        rdna4dcn::DispPipeHwInfo hw {};
+        if (!rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) return false;
+        out->ready           = hw.ready;
+        out->transitionBusy  = hw.transitionBusy;
+        out->hdr10Active     = hw.hdr10Active;
+        out->fp16DmlReady    = hw.fp16DmlReady;
+        out->tiledDmlReady   = hw.tiledDmlReady;
+        out->tiledAllowed    = hw.tiledAllowed;
+        out->dccDmlReady     = hw.dccDmlReady;
+        out->dccAllowed      = hw.dccAllowed;
+        out->vblArmed        = hw.vblArmed;
+        out->dispIdx         = dispIdx;
+        out->otg             = hw.otg;
+        out->nHubps          = hw.nHubps;
+        for (uint32_t i = 0u; i < 4u; ++i) out->hubps[i] = hw.hubps[i];
+        out->width           = hw.width;
+        out->height          = hw.height;
+        out->pitchPx         = hw.pitchPx;
+        out->fallbackPitchPx = hw.fallbackPitchPx;
+        out->fmt             = hw.fmt;
+        out->fallbackFmt     = hw.fallbackFmt;
+        out->sw              = hw.sw;
+        out->dcc             = hw.dcc;
+        out->scanoutLo       = hw.scanoutLo;
+        out->scanoutHi       = hw.scanoutHi;
+        out->fallbackMc      = hw.fallbackMc;
+        out->fallbackBytes   = hw.fallbackBytes;
+        return true;
+    }
+
+    bool pipe_vbl_armed(uint64_t pipe) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return (dispIdx == 0u) ? garnet_primary_fb_vbl_armed()
+                               : GarnetDisplayNub::vblArmedForIndex(dispIdx);
+    }
+
+    bool ensure_pipe_surface_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx,
+                                 uint8_t targetSwizzle = 0u, bool targetDcc = false) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx, targetSwizzle, targetDcc);
+    }
+
+    bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
+                      uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
+                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
+                      uint32_t targetSwizzle = 0u, bool targetDcc = false,
+                      uint32_t targetVmid = 0u) {
+        return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx,
+                                         /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16,
+                                         targetSwizzle, targetDcc, targetVmid);
+    }
+
+    bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
+                          bool *outLatched, uint64_t *outEarliestMc) {
+        return rdna4dcn::dispPollFlipStatus(hubp, expectedMc, outLatched, outEarliestMc);
+    }
+
+    bool sample_otg_frame_count(uint32_t otg, uint32_t *outFrameCount) {
+        return rdna4dcn::dispSampleOtgFrameCount(otg, outFrameCount);
+    }
+
+    void notify_flip_waiters() {
+        rdna4disp_notify_vbl(0u);
+    }
+
+    void set_disp_flip_owned(bool owned) {
+        rdna4dcn::dispSetVramFlipOwned(owned);
+    }
+
+    bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+                               uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                               uint32_t fallbackFmt) {
+        return restore_pipe_fallback_hw(dispIdx, otg, hubp, fallbackMc, fallbackPitchPx,
+                                        fallbackFmt);
+    }
+
+    bool wait_fallback_latched(uint32_t hubp, uint64_t fallbackMc) {
+        return wait_fallback_latched_hw(hubp, fallbackMc);
+    }
+
+    bool wait_pending_flip_latched(uint64_t pipe, uint32_t hubp, uint32_t otg,
+                                   uint64_t expectedMc) {
+        (void)otg;
+        if (expectedMc == 0ull || hubp >= DCN41_NUM_PIPES ||
+            __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+            hung() || transition_busy(pipe)) {
+            return false;
+        }
+        IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+        if (!lk) return false;
+
+        const uint64_t startNs = disp_now_ns();
+        for (;;) {
+            const uint32_t seqBefore = __atomic_load_n(&gD.vblSeq, __ATOMIC_ACQUIRE);
+            bool latched = false;
+            if (!rdna4dcn::dispPollFlipStatus(hubp, expectedMc, &latched, nullptr)) {
+                return false;
+            }
+            if (latched) return true;
+
+            if (__atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+                hung() || transition_busy(pipe)) {
+                return false;
+            }
+
+            const uint64_t nowNs = disp_now_ns();
+            const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
+            if (elapsed >= rdna4disp::kFlipPendingWaitCapNs) {
+                return false;
+            }
+
+            const uint64_t rem = rdna4disp::kFlipPendingWaitCapNs - elapsed;
+            const uint64_t sliceNs = (rem < 1000000ull) ? rem : 1000000ull;
+            AbsoluteTime deadline {};
+            clock_interval_to_deadline(static_cast<uint32_t>(sliceNs), kNanosecondScale, &deadline);
+
+            IOLockLock(lk);
+            if (__atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+                hung()) {
+                IOLockUnlock(lk);
+                return false;
+            }
+            __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&gD.vblSeq, __ATOMIC_SEQ_CST) == seqBefore) {
+                (void)IOLockSleepDeadline(lk, &gD.flipWakeToken, deadline, THREAD_ABORTSAFE);
+            }
+            __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+            IOLockUnlock(lk);
+        }
+    }
+
+    void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
+                                uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                                uint32_t fallbackFmt) {
+        if (fallbackMc == 0ull) return;
+        flip_lock();
+        if (gD.deferredRestoreCount < rdna4disp::kMaxPipes) {
+            gD.deferredRestore[gD.deferredRestoreCount++] =
+                PendingFlipRestore{ dispIdx, otg, hubp, fallbackMc, fallbackPitchPx, fallbackFmt };
+        }
+        flip_unlock();
+        schedule_auto_fallback(kFbMaskReleaseDispFlip, false);
+    }
+
+    void defer_flip_batch(const rdna4disp::ReleaseBatch &rel, bool leakAll) {
+        if (rel.count == 0u) return;
+        flip_lock();
+        for (uint32_t i = 0u; i < rel.count; ++i) {
+            if (rel.items[i].boToken == 0ull) continue;
+            if (gD.deferredRelCount < kMaxDeferredFlipRel) {
+                gD.deferredRel[gD.deferredRelCount++] =
+                    rdna4disp::ReleaseItem{
+                        rel.items[i].boToken,
+                        leakAll || rel.items[i].leak,
+                        rel.items[i].vmMapped
+                    };
+            }
+        }
+        flip_unlock();
+        schedule_auto_fallback(kFbMaskReleaseDispFlip, false);
     }
 
     void note_source(const rdna4disp::SourceLog &s) {
@@ -456,23 +819,23 @@ struct KernelEnv {
     }
 
     // -- prepared-descriptor cache --
-    bool md_prepare(uint64_t a) {
+    bool md_prepare(uint64_t a, bool writable) {
         uint64_t vt = 0ull;
         if (!rdna4disp::kptr_ok(a) || !rd64(a, &vt) || !rdna4disp::kptr_ok(vt)) return false;
         IOMemoryDescriptor *d = OSDynamicCast(
             IOMemoryDescriptor, reinterpret_cast<OSObject *>(static_cast<uintptr_t>(a)));
         if (!d) return false;
         d->retain();
-        if (d->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        if (d->prepare(writable ? kIODirectionInOut : kIODirectionOut) != kIOReturnSuccess) {
             d->release();
             return false;
         }
         return true;
     }
 
-    void md_unprepare(uint64_t a) {
+    void md_unprepare(uint64_t a, bool writable) {
         IOMemoryDescriptor *d = reinterpret_cast<IOMemoryDescriptor *>(static_cast<uintptr_t>(a));
-        d->complete(kIODirectionOut);
+        d->complete(writable ? kIODirectionInOut : kIODirectionOut);
         d->release();
     }
 
@@ -599,8 +962,10 @@ struct KernelEnv {
         }
         p.dmReadable = true;
         if (!rd32(dm + rdna4disp::kDmCount, &p.count)) p.count = 0u;
-        const uint32_t pubSec = GarnetDisplayNub::publishedCount();
-        p.maxPipes = (1u + pubSec > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : (1u + pubSec);
+        const uint32_t slotCap = GarnetDisplayNub::slotCapacity();
+        const uint32_t pubCap = 1u + GarnetDisplayNub::publishedCount();
+        const uint32_t cap = (slotCap > pubCap) ? slotCap : pubCap;
+        p.maxPipes = (cap > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : cap;
         if (p.count == 0u) return p;
 
         struct KnownFb {
@@ -623,7 +988,7 @@ struct KernelEnv {
             };
         }
         for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
-            if (IOService *sec = GarnetDisplayNub::framebufferOf(idx)) {
+            if (IOService *sec = GarnetDisplayNub::framebufferOf(idx, /*requireOnline=*/false)) {
                 uint32_t otg = 0u;
                 (void)GarnetDisplayNub::timingForIndex(idx, &otg, nullptr);
                 known[nKnown++] = KnownFb {
@@ -821,20 +1186,33 @@ uint32_t flags_word() {
         __atomic_load_n(&gD.capsDone, __ATOMIC_ACQUIRE) != 0u,
         rdy_shortcut(),
         rdna4_bar0_write_combined(),
-        __atomic_load_n(&gD.autoCause, __ATOMIC_ACQUIRE));
+        __atomic_load_n(&gD.autoCause, __ATOMIC_ACQUIRE),
+        rdna4disp_vram_flip_enabled());
 }
 
 } // namespace
 
 void rdna4disp_latch_boot_args(void) {
-    if (__atomic_load_n(&gLatch, __ATOMIC_ACQUIRE) != rdna4disp::kLatchUnset) return;
-    uint32_t v = 0u;
-    const bool present = PE_parse_boot_argn("garnet-metal-disp", &v, sizeof(v));
-    const UInt32 next = rdna4disp::latch_value(present, v);
-    if (OSCompareAndSwap(rdna4disp::kLatchUnset, next, &gLatch)) {
-        DLOG("boot-arg garnet-metal-disp %s -> display pipe %s",
-             present ? (v == 0u ? "=0" : "nonzero") : "absent (default ON)",
-             rdna4disp::latch_is_on(next) ? "ENABLED" : "OFF");
+    if (__atomic_load_n(&gLatch, __ATOMIC_ACQUIRE) == rdna4disp::kLatchUnset) {
+        uint32_t v = 0u;
+        const bool present = PE_parse_boot_argn("garnet-metal-disp", &v, sizeof(v));
+        const UInt32 next = rdna4disp::latch_value(present, v);
+        if (OSCompareAndSwap(rdna4disp::kLatchUnset, next, &gLatch)) {
+            DLOG("boot-arg garnet-metal-disp %s -> display pipe %s",
+                 present ? (v == 0u ? "=0" : "nonzero") : "absent (default ON)",
+                 rdna4disp::latch_is_on(next) ? "ENABLED" : "OFF");
+        }
+    }
+    if (__atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE) == rdna4disp::kLatchUnset) {
+        uint32_t fv = 0u;
+        const bool fpresent = PE_parse_boot_argn("garnet-disp-vram-flip", &fv, sizeof(fv));
+        const UInt32 fnext = rdna4disp::vram_flip_boot_enabled(fpresent, fv)
+            ? rdna4disp::kLatchOn : rdna4disp::kLatchOff;
+        if (OSCompareAndSwap(rdna4disp::kLatchUnset, fnext, &gVramFlipLatch)) {
+            DLOG("boot-arg garnet-disp-vram-flip %s -> zero-copy VRAM flip %s",
+                 fpresent ? (fv == 0u ? "=0" : "nonzero") : "absent (default ON)",
+                 rdna4disp::latch_is_on(fnext) ? "ENABLED" : "OFF");
+        }
     }
 }
 
@@ -843,6 +1221,15 @@ bool rdna4disp_latched_on(void) {
     if (l == rdna4disp::kLatchUnset) {
         rdna4disp_latch_boot_args();
         l = __atomic_load_n(&gLatch, __ATOMIC_ACQUIRE);
+    }
+    return rdna4disp::latch_is_on(l);
+}
+
+bool rdna4disp_vram_flip_enabled(void) {
+    UInt32 l = __atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE);
+    if (l == rdna4disp::kLatchUnset) {
+        rdna4disp_latch_boot_args();
+        l = __atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE);
     }
     return rdna4disp::latch_is_on(l);
 }
@@ -915,7 +1302,7 @@ int rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *
 void rdna4disp_on_ws_client_closed(bool closingIsWsSession) {
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
-    env.syncScanRelease = true;
+    env.syncFallbackRelease = true;
     (void)rdna4disp::ws_client_closed_flow(env, closingIsWsSession);
 }
 
@@ -931,17 +1318,41 @@ void rdna4disp_on_mode_change(void) {
     rdna4disp::mode_change_arm_flow(env);
 }
 
+void rdna4disp_on_primary_modeset(bool restoreHw) {
+    rdna4dcn::dispResetPipeBppDml(0u);
+    if (!rdna4disp_latched_on()) return;
+    KernelEnv env;
+    const bool hung = env.hung();
+    // Callers may hold fFbLock: defer BO release to thread_call so vram_reclaim_or_defer
+    // never waits on GPU sequences under fFbLock.
+    rdna4disp::flip_teardown_disp_flow(
+        env, /*dispIdx=*/0u, /*restoreHw=*/restoreHw && !hung,
+        /*leak=*/hung || !restoreHw, /*syncRelease=*/false);
+}
+
+void rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk) {
+    if (displayIndex == 0u) return;
+    rdna4dcn::dispResetPipeBppDml(displayIndex);
+    if (!rdna4disp_latched_on()) return;
+    KernelEnv env;
+    const bool leak = (!drainedOk) || env.hung();
+    rdna4disp::flip_teardown_disp_flow(
+        env, displayIndex, /*restoreHw=*/false, /*leak=*/leak, /*syncRelease=*/true);
+}
+
 void rdna4disp_on_unlink(void) {
     if (rdna4disp_latched_on()) {
         KernelEnv env;
         rdna4disp::withdraw_flow(env);
     }
+    rdna4dcn::dispSetVramFlipOwned(false);
     IOService *a = __atomic_exchange_n(&gD.accel, static_cast<IOService *>(nullptr), __ATOMIC_ACQ_REL);
     if (a) a->release();
 }
 
 void rdna4disp_shutdown(void) {
     __atomic_store_n(&gD.autoFallbackStopping, 1u, __ATOMIC_SEQ_CST);
+    rdna4disp_notify_vbl(0u);
     rdna4disp_on_unlink();
     if (thread_call_t call = __atomic_exchange_n(&gD.autoFallbackCall, static_cast<thread_call_t>(nullptr),
                                                  __ATOMIC_ACQ_REL)) {
@@ -953,10 +1364,23 @@ void rdna4disp_shutdown(void) {
             (void)thread_call_free(call);
         }
     }
+    flush_deferred_flips();
+    amdgpu::display_vm_teardown(amdgpu::n1c_hung());
+    rdna4disp_notify_vbl(0u);
+    for (uint32_t i = 0u; i < 200u && __atomic_load_n(&gD.flipWaiters, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        rdna4disp_notify_vbl(0u);
+        IOSleep(1);
+    }
+    if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_ACQUIRE) == 0u) {
+        if (IOLock *lk = __atomic_exchange_n(&gD.flipLock, static_cast<IOLock *>(nullptr), __ATOMIC_ACQ_REL)) {
+            IOLockFree(lk);
+        }
+    }
 }
 
 uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],
                              uint32_t *failStep, uint32_t *outPipes) {
+    (void)ensure_flip_lock();
     if (out) {
         for (unsigned i = 0u; i < 13u; ++i) out[i] = 0ull;
     }
@@ -1020,4 +1444,146 @@ bool rdna4disp_pipe_adopted(void) {
 
 bool rdna4disp_is_armed(void) {
     return __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool rdna4disp_ws_rearm_pending(void) {
+    return rdna4disp::ws_rearm_pending(gD.wsRearm);
+}
+
+void rdna4disp_notify_vbl(uint32_t otg) {
+    (void)otg;
+    __atomic_fetch_add(&gD.vblSeq, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gD.flipWaiters, __ATOMIC_SEQ_CST) == 0u) return;
+    IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    IOLockWakeup(lk, &gD.flipWakeToken, /*oneThread=*/false);
+    IOLockUnlock(lk);
+}
+
+bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
+    if (!boToken || !rdna4disp_vram_flip_enabled() ||
+        __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+        amdgpu::n1c_hung()) {
+        return true;
+    }
+    IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+    if (!lk) return true;
+
+    const uint64_t tok = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(boToken));
+    const uint64_t capNs = (timeoutNs == 0ull || timeoutNs > rdna4disp::kScanoutRetireWaitCapNs)
+                               ? rdna4disp::kScanoutRetireWaitCapNs
+                               : timeoutNs;
+    const uint64_t startNs = disp_now_ns();
+    bool countedWait = false;
+
+    for (;;) {
+        IOLockLock(lk);
+        const rdna4disp::ScanoutBoQuery q = rdna4disp::pipe_flip_bo_scanout_state(gD.flips, tok);
+        if (q.state == rdna4disp::kScanoutBoIdle) {
+            IOLockUnlock(lk);
+            return true;
+        }
+        if (q.state == rdna4disp::kScanoutBoStationaryActive) {
+            const uint64_t hz = ++gD.flips.scanoutWriteHazard;
+            IOLockUnlock(lk);
+            if (hz <= 4ull || (hz & 0xffull) == 0ull) {
+                DLOG("scanout write hazard #%llu: disp=%u hubp=%u mc=%#llx still activeBo (no flip away)",
+                     (unsigned long long)hz, (unsigned)q.dispIdx, (unsigned)q.hubp,
+                     (unsigned long long)q.boMc);
+            }
+            return false;
+        }
+        if (!countedWait) {
+            ++gD.flips.scanoutWriteWaits;
+            countedWait = true;
+        }
+        IOLockUnlock(lk);
+
+        bool hwLatched = false;
+        uint64_t earliestMc = 0ull;
+        const bool pollOk = rdna4dcn::dispPollFlipStatus(q.hubp, q.expectedMc, &hwLatched, &earliestMc);
+        const uint64_t nowNs = disp_now_ns();
+
+        if (rdna4disp::scanout_bo_hw_off_surface(pollOk, q.boMc, earliestMc)) {
+            uint32_t curFrame = 0u;
+            const bool hasCurFrame = rdna4dcn::dispSampleOtgFrameCount(q.otg, &curFrame);
+            rdna4disp::ReleaseBatch rel {};
+            bool timedOut = false;
+            uint32_t quarantined = 0u;
+            IOLockLock(lk);
+            if (q.slotIdx < rdna4disp::kMaxPipes) {
+                rdna4disp::pipe_flip_poll_retire(gD.flips.s[q.slotIdx], pollOk, hwLatched,
+                                                 earliestMc, nowNs, /*forceRelease=*/false,
+                                                 /*leak=*/false, rel, &timedOut, &quarantined,
+                                                 hasCurFrame, curFrame);
+                if (timedOut) ++gD.flips.txnTimeouts;
+                gD.flips.boQuarantined += quarantined;
+                gD.flips.boRetired += rel.count;
+            }
+            IOLockUnlock(lk);
+            if (rel.count != 0u) {
+                KernelEnv env;
+                env.defer_flip_batch(rel, false);
+            }
+            return true;
+        }
+
+        if (!pollOk ||
+            __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+            amdgpu::n1c_hung()) {
+            return true;
+        }
+
+        const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
+        if (elapsed >= capNs) {
+            IOLockLock(lk);
+            const uint64_t to = ++gD.flips.scanoutWriteTimeouts;
+            IOLockUnlock(lk);
+            if (to <= 4ull || (to & 0xffull) == 0ull) {
+                DLOG("scanout retire wait timeout #%llu: disp=%u hubp=%u boMc=%#llx earliest=%#llx",
+                     (unsigned long long)to, (unsigned)q.dispIdx, (unsigned)q.hubp,
+                     (unsigned long long)q.boMc, (unsigned long long)earliestMc);
+            }
+            return false;
+        }
+
+        const uint64_t rem = capNs - elapsed;
+        const uint64_t sliceNs = (rem < 2000000ull) ? rem : 2000000ull;
+        AbsoluteTime deadline {};
+        clock_interval_to_deadline(static_cast<uint32_t>(sliceNs), kNanosecondScale, &deadline);
+
+        IOLockLock(lk);
+        const rdna4disp::ScanoutBoQuery q2 = rdna4disp::pipe_flip_bo_scanout_state(gD.flips, tok);
+        if (q2.state != rdna4disp::kScanoutBoRetiring ||
+            __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
+            amdgpu::n1c_hung()) {
+            IOLockUnlock(lk);
+            return q2.state == rdna4disp::kScanoutBoIdle;
+        }
+        __atomic_fetch_add(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+        (void)IOLockSleepDeadline(lk, &gD.flipWakeToken, deadline, THREAD_ABORTSAFE);
+        __atomic_fetch_sub(&gD.flipWaiters, 1u, __ATOMIC_ACQ_REL);
+        IOLockUnlock(lk);
+    }
+}
+
+void rdna4disp_flip_counters(Rdna4DispFlipCounters *out) {
+    if (!out) return;
+    *out = Rdna4DispFlipCounters {};
+    IOLock *lk = __atomic_load_n(&gD.flipLock, __ATOMIC_ACQUIRE);
+    if (lk) IOLockLock(lk);
+    out->vramFlips            = gD.flips.vramFlips;
+    out->vramSameBo           = gD.flips.vramSameBo;
+    out->vramHeldBusy         = gD.flips.vramHeldBusy;
+    out->txnWaits             = gD.flips.txnWaits;
+    out->txnTimeouts          = gD.flips.txnTimeouts;
+    out->boRetired            = gD.flips.boRetired;
+    out->boQuarantined        = gD.flips.boQuarantined;
+    out->scanoutWriteWaits    = gD.flips.scanoutWriteWaits;
+    out->scanoutWriteTimeouts = gD.flips.scanoutWriteTimeouts;
+    out->scanoutWriteHazard   = gD.flips.scanoutWriteHazard;
+    if (lk) IOLockUnlock(lk);
 }

@@ -853,6 +853,216 @@ void testHdrExitNeverRestoresBlack() {
     EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals on HDR black exit");
 }
 
+void testHdr10Fp16GamutAndPqOetf() {
+    // 1. Pure-integer HDR gamut matrices (Display-P3 -> BT.2020, BT.709 -> BT.2020, identity)
+    dcn41_csc_encoded_t p3 {};
+    dcn41_csc_encoded_t srgb {};
+    dcn41_csc_encoded_t ident {};
+    dcn41_csc_build_hdr_gamut(DCN41_HDR_GAMUT_P3_TO_BT2020, &p3);
+    dcn41_csc_build_hdr_gamut(DCN41_HDR_GAMUT_BT709_TO_BT2020, &srgb);
+    dcn41_csc_build_hdr_gamut(DCN41_HDR_GAMUT_IDENTITY_BT2020, &ident);
+    EXPECT(!p3.is_identity && !srgb.is_identity && ident.is_identity,
+           "HDR gamut matrix identity classification matches mode");
+    for (uint32_t row = 0u; row < 3u; ++row) {
+        const int32_t sumP3 = static_cast<int32_t>(p3.coeff_s3_13[row * 4u + 0u]) +
+                              static_cast<int32_t>(p3.coeff_s3_13[row * 4u + 1u]) +
+                              static_cast<int32_t>(p3.coeff_s3_13[row * 4u + 2u]);
+        const int32_t sum709 = static_cast<int32_t>(srgb.coeff_s3_13[row * 4u + 0u]) +
+                               static_cast<int32_t>(srgb.coeff_s3_13[row * 4u + 1u]) +
+                               static_cast<int32_t>(srgb.coeff_s3_13[row * 4u + 2u]);
+        EXPECT(sumP3 == DCN41_CSC_S3_13_ONE && sum709 == DCN41_CSC_S3_13_ONE,
+               "Display-P3 and BT.709 -> BT.2020 matrix rows sum to exact 1.0 (8192) preserving D65 white");
+    }
+
+    // 2. Pure-integer 225-knot 24-stop log2 ST.2084 PQ OETF PWL verification
+    dcn41_gamma_pwl_t pq {};
+    EXPECT(dcn41_gamma_build_pq_oetf_pwl(&pq) == DCN41_GAMMA_OK,
+           "dcn41_gamma_build_pq_oetf_pwl builds cleanly");
+    EXPECT(!pq.is_identity && pq.channels_identical &&
+               pq.src_count == DCN41_GAMMA_PQ_KNOT_COUNT && pq.src_count == 225u &&
+               DCN41_GAMMA_PQ_ACTIVE_REGIONS == 24u,
+           "PQ OETF PWL uses 24 log2 regions and 225 knots across identical R/G/B channels");
+    EXPECT(pq.start_cntl[0] == DCN41_E6M12_EXP_M24 &&
+               pq.start_slope[0] == DCN41_PQ_START_SLOPE_E6M12 &&
+               pq.end_cntl1[0] == DCN41_E6M12_ONE && pq.end_cntl2[0] == DCN41_E6M10_ONE,
+           "PQ OETF PWL anchors [2^-24..2^0] with exact start slope and 1.0 endpoint");
+    bool monotonic = true;
+    for (uint32_t k = 1u; k < DCN41_GAMMA_PQ_KNOT_COUNT; ++k) {
+        if (pq.lut_data[0][k] < pq.lut_data[0][k - 1u]) {
+            monotonic = false;
+            break;
+        }
+    }
+    EXPECT(monotonic && pq.lut_data[0][0] > 0u && pq.lut_data[0][224] == DCN41_E6M12_ONE,
+           "PQ OETF 225 knots are strictly monotonic from >0 at 2^-24 to exact 1.0 at 2^0");
+
+    // 3. Hardware controller: 2:1 ODM dual-pipe HDR10 FP16 enable, ping-pong, 'w30r' bypass,
+    //    S3 resume + HPD reconnect replay, and clean SDR restoration.
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((v * 85u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((v * 60u) / 100u);
+    }
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK &&
+               ctl.applyGammaTable(1u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "install SDR Night Shift LUT on ODM pipes 0 and 1");
+    hw.latchVUpdate();
+
+    EXPECT(ctl.setHdr10Active(0u, true) == DCN41_GAMMA_OK &&
+               ctl.setHdr10Active(1u, true) == DCN41_GAMMA_OK,
+           "enter HDR10 on ODM pipes 0 and 1");
+    const uint32_t pipes[2] = { 0u, 1u };
+    EXPECT(ctl.setHdr10Fp16Mode(pipes, 2u, true, DCN41_HDR_GAMUT_P3_TO_BT2020) == DCN41_GAMMA_OK,
+           "enable HDR10 FP16 PQ OETF + Display-P3->BT.2020 CSC + 203-nit HDR_MULT across 2:1 ODM pipes");
+
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL);
+        const uint32_t cscCtrlAbs  = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(p, DCN41_CM_POST_CSC_REL_CONTROL);
+        const uint32_t hdrMultAbs  = DCN41_GAMMA_SEG2_BASE + dcn41_cm_hdr_mult_off(p);
+        EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+               "HDR10 FP16 enables MPCC_OGAM RAM mode on each ODM partner pipe");
+        EXPECT((hw.regs[cscCtrlAbs] & DCN41_CM_POST_CSC_MODE_MASK) != DCN41_CM_POST_CSC_MODE_BYPASS,
+               "HDR10 FP16 enables CM_POST_CSC gamut matrix on each ODM partner pipe");
+        EXPECT(hw.regs[hdrMultAbs] == DCN41_CM_HDR_MULT_203NITS,
+               "HDR10 FP16 programs CM_HDR_MULT_COEF = 203/10000 (0x194ca)");
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && st.hdr10_active && st.hdr10_fp16_active &&
+                   st.hdr10_gamut == DCN41_HDR_GAMUT_P3_TO_BT2020,
+               "pipe state tracks hdr10_fp16_active and gamut");
+    }
+
+    // Ping-pong gamut change under VUpdate flips to inactive bank without clobbering active bank.
+    hw.latchVUpdate();
+    EXPECT(ctl.setHdr10Fp16Mode(pipes, 2u, true, DCN41_HDR_GAMUT_BT709_TO_BT2020) == DCN41_GAMMA_OK,
+           "switching HDR10 FP16 gamut to BT.709->BT.2020 succeeds");
+    dcn41_gamma_pipe_state_t st0 {};
+    EXPECT(ctl.getPipeState(0u, &st0) && st0.active_ogam_bank == 1u && st0.active_csc_bank == 1u,
+           "second HDR10 FP16 update ping-pongs both OGAM and CSC to RAM B");
+
+    // S3 suspend & resume replays HDR10 FP16 PQ + CSC + HDR_MULT onto reset hardware.
+    ctl.quiesceForS3(0u);
+    ctl.quiesceForS3(1u);
+    hw.resetHardwareRegs();
+    EXPECT(ctl.restorePipeAfterResume(0u) == DCN41_GAMMA_OK &&
+               ctl.restorePipeAfterResume(1u) == DCN41_GAMMA_OK,
+           "S3 resume replays HDR10 FP16 PQ OETF + CSC + HDR_MULT");
+    EXPECT(hw.regs[DCN41_GAMMA_SEG2_BASE + dcn41_cm_hdr_mult_off(0u)] == DCN41_CM_HDR_MULT_203NITS &&
+               (hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL)] &
+                DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "S3 resume restores CM_HDR_MULT_203NITS and MPCC_OGAM PQ RAM");
+
+    // HPD reconnect while HDR10 FP16 is active also replays HDR10 FP16 state.
+    hw.resetHardwareRegs();
+    EXPECT(ctl.resetForHpdReconnect(0u) == DCN41_GAMMA_OK, "HPD reconnect under HDR10 FP16 succeeds");
+    EXPECT(hw.regs[DCN41_GAMMA_SEG2_BASE + dcn41_cm_hdr_mult_off(0u)] == DCN41_CM_HDR_MULT_203NITS &&
+               (hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL)] &
+                DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "HPD reconnect restores HDR10 FP16 PQ + HDR_MULT");
+
+    // Switching from linear FP16 ('RGhA') to pre-encoded PQ ('w30r') disables FP16 pipeline -> bypass + 1.0 mult.
+    EXPECT(ctl.setHdr10Fp16Mode(pipes, 2u, false, DCN41_HDR_GAMUT_P3_TO_BT2020) == DCN41_GAMMA_OK,
+           "disabling HDR10 FP16 returns HDR10 pipe to PQ pass-through bypass");
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        EXPECT(hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                   DCN41_MPCC_OGAM_MODE_BYPASS &&
+               hw.regs[DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(p, DCN41_CM_POST_CSC_REL_CONTROL)] ==
+                   DCN41_CM_POST_CSC_MODE_BYPASS &&
+               hw.regs[DCN41_GAMMA_SEG2_BASE + dcn41_cm_hdr_mult_off(p)] == DCN41_CM_HDR_MULT_ONE,
+               "disabling HDR10 FP16 restores OGAM bypass, CSC bypass, and CM_HDR_MULT = 1.0");
+    }
+
+    // Re-enable FP16 then leave HDR10 directly -> SDR Night Shift LUT + CM_HDR_MULT_ONE restored cleanly.
+    EXPECT(ctl.setHdr10Fp16Mode(pipes, 2u, true, DCN41_HDR_GAMUT_P3_TO_BT2020) == DCN41_GAMMA_OK,
+           "re-enable HDR10 FP16 before SDR exit");
+    EXPECT(ctl.setHdr10Active(0u, false) == DCN41_GAMMA_OK &&
+               ctl.setHdr10Active(1u, false) == DCN41_GAMMA_OK,
+           "leaving HDR10 directly from FP16 mode restores SDR cleanly");
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && !st.hdr10_active && !st.hdr10_fp16_active &&
+                   hw.regs[DCN41_GAMMA_SEG2_BASE + dcn41_cm_hdr_mult_off(p)] == DCN41_CM_HDR_MULT_ONE &&
+                   (hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] &
+                    DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+               "exiting HDR10 clears hdr10_fp16_active, restores CM_HDR_MULT=1.0 and SDR Night Shift LUT");
+    }
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across HDR10 FP16 PQ/CSC/HDR_MULT");
+}
+
+void testOdmPartnerPipeMirroringAndRelease() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>((i * 65535u) / 255u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((static_cast<uint32_t>(v) * 90u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((static_cast<uint32_t>(v) * 75u) / 100u);
+    }
+
+    const uint32_t odmPipes[2] = { 2u, 3u };
+    // 1. SDR gamma table programmed on lead pipe 2 before entering 2:1 ODM.
+    EXPECT(ctl.applyGammaTable(2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "lead pipe 2 SDR LUT succeeds");
+    // 2. Entering 2:1 ODM HDR10 mirrors BYPASS + HDR10 lock to BOTH PIPE2 and PIPE3.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK,
+           "2:1 ODM HDR10 mirrors bypass + lock to PIPE2 and PIPE3");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && st.hdr10_active &&
+                   hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                       DCN41_MPCC_OGAM_MODE_BYPASS,
+               "both PIPE2 and PIPE3 are in HDR10 BYPASS");
+    }
+
+    // 3. Re-calling setHdr10ActiveForPipes(..., true) when hardware OGAM was dirtied re-enforces BYPASS.
+    hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(2u, DCN41_MPCC_OGAM_REL_CONTROL)] = 0x00000102u;
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK &&
+               hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(2u, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                   DCN41_MPCC_OGAM_MODE_BYPASS,
+           "idempotent HDR10 re-enforcement clears stale MPCC2_OGAM back to BYPASS");
+
+    // 4. Leaving HDR10 in 2:1 ODM mirrors lead pipe 2's SDR LUT onto partner pipe 3 as well.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, false) == DCN41_GAMMA_OK,
+           "exiting HDR10 in 2:1 ODM mirrors SDR LUT to partner PIPE3");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && !st.hdr10_active && st.ogam_valid &&
+                   (hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] &
+                    DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+               "both PIPE2 and PIPE3 restore SDR LUT RAM mode symmetrically");
+    }
+
+    // 5. applyGammaTableForPipes and applyClutForPipes mirror updates to BOTH PIPE2 and PIPE3.
+    dcn41_clut_entry_t clut[DCN41_GAMMA_CLUT_ENTRIES] {};
+    for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
+        const uint16_t v = static_cast<uint16_t>((i * 65535u) / 255u);
+        clut[i] = { static_cast<uint16_t>(i), v, static_cast<uint16_t>(v * 4u / 5u), v };
+    }
+    EXPECT(ctl.applyGammaTableForPipes(odmPipes, 2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK &&
+               ctl.applyClutForPipes(odmPipes, 2u, clut, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_OK,
+           "applyGammaTableForPipes and applyClutForPipes program PIPE2 and PIPE3 symmetrically");
+
+    // 6. Leaving 2:1 ODM releases partner PIPE3 back to clean BYPASS with zero stale HDR10/LUT state.
+    EXPECT(ctl.releaseOdmPartner(3u) == DCN41_GAMMA_OK, "releaseOdmPartner(3) succeeds");
+    {
+        dcn41_gamma_pipe_state_t st2 {}, st3 {};
+        EXPECT(ctl.getPipeState(2u, &st2) && st2.ogam_valid &&
+                   ctl.getPipeState(3u, &st3) && !st3.hdr10_active && !st3.ogam_valid &&
+                   hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                       DCN41_MPCC_OGAM_MODE_BYPASS,
+               "releaseOdmPartner(3) clears PIPE3 state to BYPASS while preserving PIPE2");
+    }
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across 2:1 ODM gamma mirroring");
+}
+
 }  // namespace
 
 int main() {
@@ -868,6 +1078,8 @@ int main() {
     testBlackFadeNeverRestored();
     testHpdReconnectResetsGamma();
     testHdrExitNeverRestoresBlack();
+    testHdr10Fp16GamutAndPqOetf();
+    testOdmPartnerPipeMirroringAndRelease();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);

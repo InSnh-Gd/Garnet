@@ -9,7 +9,7 @@ cp "$repo/tools/rdna4/"{fetch-deps,dep-common}.sh "$fixture/tools/rdna4/"
 fetch="$fixture/tools/rdna4/fetch-deps.sh"
 lock="$fixture/deps/deps.lock"
 
-for dep in mesa metal2vulkan; do
+for dep in mesa metal2vulkan vulkan-loader; do
     git init -q "$work/$dep-source"
     printf '%s\n' "$dep" > "$work/$dep-source/input"
     git -C "$work/$dep-source" add input
@@ -18,10 +18,14 @@ for dep in mesa metal2vulkan; do
 done
 mesa=$(git -C "$work/mesa-source" rev-parse HEAD)
 m2v=$(git -C "$work/metal2vulkan-source" rev-parse HEAD)
-sed -e "s/^MESA_COMMIT=.*/MESA_COMMIT=$mesa/" -e "s/^M2V_COMMIT=.*/M2V_COMMIT=$m2v/" \
+vk=$(git -C "$work/vulkan-loader-source" rev-parse HEAD)
+sed -e "s/^MESA_COMMIT=.*/MESA_COMMIT=$mesa/" \
+    -e "s/^M2V_COMMIT=.*/M2V_COMMIT=$m2v/" \
+    -e "s/^VULKAN_LOADER_COMMIT=.*/VULKAN_LOADER_COMMIT=$vk/" \
     "$repo/deps/deps.lock" > "$lock"
 export GARNET_MESA_FETCH_URL="file://$work/mesa.git"
 export GARNET_M2V_FETCH_URL="file://$work/metal2vulkan.git"
+export GARNET_VULKAN_LOADER_FETCH_URL="file://$work/vulkan-loader.git"
 out="$work/checkout"
 reject() {
     local expected=$1
@@ -35,6 +39,7 @@ reject() {
 bash "$fetch" "$out"
 [ "$(git -C "$out/mesa" rev-parse HEAD)" = "$mesa" ]
 [ "$(git -C "$out/metal2vulkan" rev-parse HEAD)" = "$m2v" ]
+[ "$(git -C "$out/vulkan-loader" rev-parse HEAD)" = "$vk" ]
 [ "$(git -C "$out/mesa" rev-parse --is-shallow-repository)" = true ]
 [ -z "$(git -C "$out/metal2vulkan" status --porcelain)" ]
 bash "$fetch" "$out"

@@ -46,6 +46,7 @@ UNIT_SUITES = [
     ("test_dcn41_modes", ["dcn41_core.c", "tests/test_dcn41_modes.c"]),
     ("test_dcn41_allow", ["dcn41_allow.c", "tests/test_dcn41_allow.c"]),
     ("test_dcn41_otg_timing", CORE_SRCS + ["dcn41_otg_timing.c", "tests/test_dcn41_otg_timing.c"]),
+    ("test_dcn41_hdmi_frl", ["dcn41_allow.c", "dcn41_hdmi_frl.c", "tests/test_dcn41_hdmi_frl.c"]),
 ]
 
 

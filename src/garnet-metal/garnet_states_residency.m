@@ -22,7 +22,8 @@ static uint32_t gm_sampler_v4_word(const gm_sampler_key_t *k) {
     if (xl && xl->sampler_word) {
         (void)xl->sampler_word((uint32_t)k->min_filter, (uint32_t)k->mag_filter, (uint32_t)k->mip_filter,
                                (uint32_t)k->s_addr, (uint32_t)k->t_addr, (uint32_t)k->r_addr,
-                               (uint32_t)k->border_color, k->normalized_coords ? 1u : 0u,
+                               gm_sampler_v4_border_color((uint32_t)k->border_color),
+                               k->normalized_coords ? 1u : 0u,
                                k->lod_min_clamp, k->lod_max_clamp, k->max_anisotropy ? k->max_anisotropy : 1u,
                                (uint32_t)k->compare_func, 0u, &word);
     }
@@ -120,7 +121,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     if (winner) {
         pthread_mutex_unlock(&g_smpRegMu);
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot,
-                                atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
+                                gm_memory_pool_retire_serial(&RDNA4P.core));
         return winner;
     }
     if (!g_v4Samplers) g_v4Samplers = [NSMapTable strongToWeakObjectsMapTable];
@@ -179,7 +180,7 @@ static void gm_sampler_defer_release(const VkSampler *samps, uint32_t count, uin
 }
 
 GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler samp) {
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (idx != 0u) {
         gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, idx, ser);
     }
@@ -187,6 +188,17 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         gm_sampler_defer_release(&samp, 1u, ser);
     }
 }
+
+@protocol GMPrivateSamplerDescriptorSPI <NSObject>
+@optional
+- (NSUInteger)borderColorSPI;
+- (uint32_t)customBorderColorValue_0;
+- (uint32_t)customBorderColorValue_1;
+- (uint32_t)customBorderColorValue_2;
+- (uint32_t)customBorderColorValue_3;
+- (BOOL)forceSeamsOnCubemapFiltering;
+- (float)lodBias;
+@end
 
 @implementation RDNA4SamplerState {
     VkSampler _smpAlt;
@@ -204,6 +216,29 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     _dev = dev;
     _lbl = [d.label copy];
     _supportArgumentBuffers = [d respondsToSelector:@selector(supportArgumentBuffers)] ? d.supportArgumentBuffers : NO;
+    NSUInteger bColor = (NSUInteger)d.borderColor;
+    NSUInteger bColorSPI = [d respondsToSelector:@selector(borderColorSPI)]
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(borderColorSPI))
+        : bColor;
+    BOOL useCustomBorder = (bColor == 3u || bColorSPI == 3u);
+    uint8_t resolvedBorder = useCustomBorder ? 3u : (uint8_t)(bColor != 0u ? bColor : bColorSPI);
+    BOOL forceSeams = [d respondsToSelector:@selector(forceSeamsOnCubemapFiltering)]
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(forceSeamsOnCubemapFiltering))
+        : NO;
+    float mipBias = [d respondsToSelector:@selector(lodBias)]
+        ? ((float (*)(id, SEL))objc_msgSend)(d, @selector(lodBias))
+        : 0.0f;
+    uint32_t cbc[4] = { 0u, 0u, 0u, 0u };
+    if (useCustomBorder) {
+        if ([d respondsToSelector:@selector(customBorderColorValue_0)])
+            cbc[0] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_0));
+        if ([d respondsToSelector:@selector(customBorderColorValue_1)])
+            cbc[1] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_1));
+        if ([d respondsToSelector:@selector(customBorderColorValue_2)])
+            cbc[2] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_2));
+        if ([d respondsToSelector:@selector(customBorderColorValue_3)])
+            cbc[3] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_3));
+    }
     _key = (gm_sampler_key_t){
         .min_filter = (uint8_t)d.minFilter,
         .mag_filter = (uint8_t)d.magFilter,
@@ -211,12 +246,16 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         .s_addr = (uint8_t)d.sAddressMode,
         .t_addr = (uint8_t)d.tAddressMode,
         .r_addr = (uint8_t)d.rAddressMode,
-        .border_color = (uint8_t)d.borderColor,
+        .border_color = resolvedBorder,
         .normalized_coords = d.normalizedCoordinates ? 1u : 0u,
         .compare_func = (uint8_t)d.compareFunction,
         .max_anisotropy = (uint8_t)(d.maxAnisotropy ? d.maxAnisotropy : 1u),
+        .custom_border = useCustomBorder ? 1u : 0u,
+        .force_seams_cubemap = forceSeams ? 1u : 0u,
         .lod_min_clamp = d.lodMinClamp,
         .lod_max_clamp = d.lodMaxClamp,
+        .mip_lod_bias = mipBias,
+        .custom_border_color = { cbc[0], cbc[1], cbc[2], cbc[3] },
     };
     if (RDNA4R.ok) {
         if (!gm_sampler_acquire_triad(&_key, &_smp, &_smpCmp, &_smpInt)) return nil;
@@ -234,7 +273,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     _smpAlt = VK_NULL_HANDLE;
     _smpAltCmp = VK_NULL_HANDLE;
     pthread_mutex_unlock(&g_smpRegMu);
-    uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
+    uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (slot) gm_bindless_heap_retire(&RDNA4R.samplerBindlessHeap, slot, ser);
     const VkSampler toRelease[5] = { _smp, _smpCmp, _smpInt, alt, altCmp };
     _smp = VK_NULL_HANDLE;
@@ -296,8 +335,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     return self;
 }
 
-- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
-    if (gm_sampler_lod_clamp_is_noop(&_key, a, b)) return self;
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b lodBias:(float)bias error:(NSError **)err {
+    if (gm_sampler_lod_clamp_bias_is_noop(&_key, a, b, bias)) return self;
     RDNA4SamplerState *v = [[RDNA4SamplerState alloc] init];
     if (!v) {
         if (err) *err = rdna4_err(70, @"out of memory allocating sampler LOD variant");
@@ -309,6 +348,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     v->_key = _key;
     v->_key.lod_min_clamp = a;
     v->_key.lod_max_clamp = b;
+    v->_key.mip_lod_bias = bias;
     if (RDNA4R.ok) {
         if (!gm_sampler_acquire_triad(&v->_key, &v->_smp, &v->_smpCmp, &v->_smpInt)) {
             if (err) *err = rdna4_err(70, @"failed to create LOD-clamped Vulkan sampler");
@@ -316,6 +356,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         }
     }
     return v;
+}
+
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
+    return [self rdna4BindingWithLODMinClamp:a lodMaxClamp:b lodBias:_key.mip_lod_bias error:err];
 }
 
 @end
@@ -451,6 +495,114 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 @end
 
 @implementation RDNA4FenceCheckpoint
+
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    pthread_mutex_init(&_waitMu, NULL);
+    pthread_cond_init(&_waitCond, NULL);
+    _gpuSem = VK_NULL_HANDLE;
+    _gpuVal = 0ull;
+    _gpuSubmitted = NO;
+    return self;
+}
+
+- (void)dealloc {
+    _gpuQueueOwner = nil;
+    pthread_cond_destroy(&_waitCond);
+    pthread_mutex_destroy(&_waitMu);
+}
+
+- (void)rdna4PublishGpuSignalSem:(VkSemaphore)sem val:(uint64_t)val queue:(id)queue {
+    if (sem == VK_NULL_HANDLE || val == 0ull) return;
+    pthread_mutex_lock(&_waitMu);
+    if (atomic_load_explicit(&state, memory_order_acquire) == RDNA4FenceCheckpointPending) {
+        _gpuSem = sem;
+        _gpuVal = val;
+        _gpuQueueOwner = queue;
+        _gpuSubmitted = YES;
+        pthread_cond_broadcast(&_waitCond);
+    }
+    pthread_mutex_unlock(&_waitMu);
+}
+
+- (void)rdna4CompleteWithOk:(BOOL)ok fault:(int)faultCode {
+    pthread_mutex_lock(&_waitMu);
+    int exp = RDNA4FenceCheckpointPending;
+    if (ok) {
+        if (atomic_compare_exchange_strong_explicit(&state, &exp, RDNA4FenceCheckpointSignaled,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            _ready = YES;
+        }
+    } else {
+        atomic_store_explicit(&fault, faultCode ? faultCode : (int)VK_ERROR_UNKNOWN, memory_order_release);
+        if (atomic_compare_exchange_strong_explicit(&state, &exp, RDNA4FenceCheckpointFailed,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            _failed = YES;
+        }
+    }
+    _gpuQueueOwner = nil;
+    pthread_cond_broadcast(&_waitCond);
+    pthread_mutex_unlock(&_waitMu);
+}
+
+- (BOOL)rdna4IsSubmittedOrComplete {
+    if (atomic_load_explicit(&state, memory_order_acquire) != RDNA4FenceCheckpointPending) return YES;
+    pthread_mutex_lock(&_waitMu);
+    BOOL done = (_gpuSubmitted || atomic_load_explicit(&state, memory_order_acquire) != RDNA4FenceCheckpointPending) ? YES : NO;
+    pthread_mutex_unlock(&_waitMu);
+    return done;
+}
+
+- (int)rdna4AwaitSubmittedOrCompleteSem:(VkSemaphore *)semOut val:(uint64_t *)valOut timeoutNs:(uint64_t)timeoutNs {
+    if (semOut) *semOut = VK_NULL_HANDLE;
+    if (valOut) *valOut = 0ull;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    uint64_t nsec = (uint64_t)deadline.tv_nsec + (timeoutNs ? timeoutNs : UINT64_C(5000000000));
+    deadline.tv_sec += (time_t)(nsec / UINT64_C(1000000000));
+    deadline.tv_nsec = (long)(nsec % UINT64_C(1000000000));
+
+    pthread_mutex_lock(&_waitMu);
+    for (;;) {
+        int st = atomic_load_explicit(&state, memory_order_acquire);
+        if (st == RDNA4FenceCheckpointFailed) {
+            pthread_mutex_unlock(&_waitMu);
+            return -1;
+        }
+        if (st == RDNA4FenceCheckpointSignaled) {
+            pthread_mutex_unlock(&_waitMu);
+            return 0;
+        }
+        if (_gpuSubmitted && _gpuSem != VK_NULL_HANDLE && _gpuVal != 0ull) {
+            if (semOut) *semOut = _gpuSem;
+            if (valOut) *valOut = _gpuVal;
+            pthread_mutex_unlock(&_waitMu);
+            return 1;
+        }
+        int r = pthread_cond_timedwait(&_waitCond, &_waitMu, &deadline);
+        if (r == ETIMEDOUT) {
+            int st2 = atomic_load_explicit(&state, memory_order_acquire);
+            if (st2 == RDNA4FenceCheckpointFailed) {
+                pthread_mutex_unlock(&_waitMu);
+                return -1;
+            }
+            if (st2 == RDNA4FenceCheckpointSignaled) {
+                pthread_mutex_unlock(&_waitMu);
+                return 0;
+            }
+            if (_gpuSubmitted && _gpuSem != VK_NULL_HANDLE && _gpuVal != 0ull) {
+                if (semOut) *semOut = _gpuSem;
+                if (valOut) *valOut = _gpuVal;
+                pthread_mutex_unlock(&_waitMu);
+                return 1;
+            }
+            pthread_mutex_unlock(&_waitMu);
+            return -2;
+        }
+    }
+}
+
 @end
 
 @implementation RDNA4ResidencySnapshot

@@ -279,7 +279,7 @@ bool MesUmqManager::findSessionByPasid(uint16_t pasid,
         IOLockUnlock(lock_);
         return true;
     }
-    const uint32_t slot = static_cast<uint32_t>(pasid & 0x3Fu);
+    const uint32_t slot = garnet_umq_pasid_slot(pasid);
     if (slot < GARNET_UMQ_MAX_SESSIONS && evictedPasid_[slot] == pasid) {
         if (outSessionSlot)    *outSessionSlot    = slot;
         if (outAlreadyEvicted) *outAlreadyEvicted = true;

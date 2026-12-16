@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mock_vk_device.h"
+#include "GarnetNativeABI.h"
 #include "core/gm_command_sched.h"
 #include "core/gm_render_compute_encode.h"
 #include "core/gm_texture_format.h"
@@ -71,22 +72,22 @@ static void test_pipelining_fifo_and_superseded_dispcopy(void) {
     for (int i = 0; i < 17; ++i) gm_cb_state_destroy(&cbs[i]);
     gm_cmd_sched_destroy(&sched);
 
-    /* WindowServer device caps pipelining at 4-deep. */
+    /* WindowServer device caps pipelining at 8-deep (for multi-head 240Hz + 160Hz cadence). */
     dev.is_ws = true;
     assert(gm_cmd_sched_init(&sched, &dev, &mmgr, &pool, false) == VK_SUCCESS);
-    assert(sched.max_inflight == 4u);
-    gm_cb_state_t wscbs[5];
-    for (int i = 0; i < 5; ++i) {
+    assert(sched.max_inflight == 8u);
+    gm_cb_state_t wscbs[9];
+    for (int i = 0; i < 9; ++i) {
         gm_cb_state_init(&wscbs[i], (uint64_t)(100 + i), (VkCommandBuffer)(uintptr_t)(0x5500 + i));
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         assert(gm_cmd_sched_submit(&sched, &wscbs[i]) == VK_SUCCESS);
     }
-    assert(gm_cmd_sched_submit(&sched, &wscbs[4]) == VK_NOT_READY);
-    for (int i = 0; i < 4; ++i) {
+    assert(gm_cmd_sched_submit(&sched, &wscbs[8]) == VK_NOT_READY);
+    for (int i = 0; i < 8; ++i) {
         assert(gm_cmd_sched_complete_next_fifo(&sched) == &wscbs[i]);
     }
-    for (int i = 0; i < 5; ++i) gm_cb_state_destroy(&wscbs[i]);
+    for (int i = 0; i < 9; ++i) gm_cb_state_destroy(&wscbs[i]);
     gm_cmd_sched_destroy(&sched);
     dev.is_ws = false;
 
@@ -404,6 +405,7 @@ static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
     /* Compute-queue managed upload barrier MUST NOT emit graphics stages even if work mask has graphics bits. */
     gm_managed_buf_t b;
     assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b, mv.mock_clock_ns) == VK_SUCCESS);
     assert(b.managed_dual);
     assert(gm_managed_did_modify_range(&mmgr, &b, 0ull, 4096ull));
 
@@ -649,6 +651,37 @@ static void test_empty_cb_skip_and_ext_timeline_waits(void) {
     assert(gm_cmd_sched_complete_next_fifo(&sched) == &empty_skip_again);
     gm_cb_state_destroy(&empty_skip_again);
 
+    /* 6. Fresh CB starts strictly at GM_CB_STATUS_NOT_ENQUEUED (0); both direct commit and
+     *    explicit ENQUEUED transitions succeed, and overlapping ext_wait semaphores coalesce. */
+    gm_cb_state_t cb_direct;
+    gm_cb_state_init(&cb_direct, 8ull, (VkCommandBuffer)(uintptr_t)0x9001u);
+    assert(cb_direct.status == GM_CB_STATUS_NOT_ENQUEUED);
+    assert(gm_cmd_sched_submit(&sched, &cb_direct) == VK_SUCCESS);
+    assert(cb_direct.status == GM_CB_STATUS_SCHEDULED);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb_direct);
+    assert(cb_direct.status == GM_CB_STATUS_COMPLETED);
+    gm_cb_state_destroy(&cb_direct);
+
+    gm_cb_state_t cb_dedup;
+    gm_cb_state_init(&cb_dedup, 9ull, (VkCommandBuffer)(uintptr_t)0x9002u);
+    assert(cb_dedup.status == GM_CB_STATUS_NOT_ENQUEUED);
+    cb_dedup.status = GM_CB_STATUS_ENQUEUED;
+    cb_dedup.uses_compute_queue = true;
+    cb_dedup.wait_gfx_val = 2ull;
+    assert(gm_cb_add_ext_timeline_wait(&cb_dedup, sched.gfx_timeline, 5ull,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&cb_dedup, sems[0], 9ull,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    g_last_submit_wait_count = 0u;
+    assert(gm_cmd_sched_submit(&sched, &cb_dedup) == VK_SUCCESS);
+    assert(cb_dedup.status == GM_CB_STATUS_SCHEDULED);
+    assert(g_last_submit_wait_count == 2u);
+    assert(g_last_submit_waits[0] == sched.gfx_timeline && g_last_submit_wait_vals[0] == 5ull);
+    assert(g_last_submit_waits[1] == sems[0] && g_last_submit_wait_vals[1] == 9ull);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb_dedup);
+    assert(cb_dedup.status == GM_CB_STATUS_COMPLETED);
+    gm_cb_state_destroy(&cb_dedup);
+
     /* Exercise portable WC store fence helper cleanly under ASan/UBSan. */
     gm_wc_sfence();
 
@@ -716,6 +749,322 @@ static void test_event_seg_plan_ios_import_and_rpbuf_size(void) {
            GM_EVSEG_SUBMIT_SYNC_WAIT);
     assert(gm_event_seg_plan_submit(true, true, true, false, true, false, false, false, /*can_gpu_chain_plain_signals=*/false) ==
            GM_EVSEG_SUBMIT_SYNC_WAIT);
+
+    /* Shared-event GPU chaining with IOAccel shared-VRAM surfaces (no mid-CB CPU publish)
+     * stays on GPU_CHAIN / ASYNC_TAIL; disabling timeline import falls back to SYNC_WAIT. */
+    assert(gm_event_seg_plan_submit(true, true, true, false, true,
+                                    /*has_unchainable_shared=*/false, false,
+                                    /*has_mid_non_ioaccel_publish=*/false,
+                                    /*can_gpu_chain_signals=*/true) == GM_EVSEG_SUBMIT_GPU_CHAIN);
+    assert(gm_event_seg_plan_submit(true, true, true, false, false,
+                                    /*has_unchainable_shared=*/false, false, false,
+                                    /*can_gpu_chain_signals=*/true) == GM_EVSEG_SUBMIT_ASYNC_TAIL);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true,
+                                    /*has_unchainable_shared=*/true, false, false,
+                                    /*can_gpu_chain_signals=*/false) == GM_EVSEG_SUBMIT_SYNC_WAIT);
+
+    /* External wait deduplication and RDNA4N_TIMELINE_MAX_DEPS (8) headroom invariant. */
+    gm_cb_state_t ext_cb;
+    gm_cb_state_init(&ext_cb, 99ull, VK_NULL_HANDLE);
+    VkSemaphore s1 = (VkSemaphore)(uintptr_t)0x101u;
+    VkSemaphore s2 = (VkSemaphore)(uintptr_t)0x102u;
+    VkSemaphore s3 = (VkSemaphore)(uintptr_t)0x103u;
+    VkSemaphore s4 = (VkSemaphore)(uintptr_t)0x104u;
+    VkSemaphore s5 = (VkSemaphore)(uintptr_t)0x105u;
+    VkSemaphore s6 = (VkSemaphore)(uintptr_t)0x106u;
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s1, 4ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s1, 9ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(ext_cb.ext_wait_count == 1u && ext_cb.ext_wait_vals[0] == 9ull);
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s2, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s3, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s4, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s5, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(ext_cb.ext_wait_count == GM_CB_MAX_EXT_WAITS);
+    assert(GM_CB_MAX_EXT_WAITS + 3u <= RDNA4N_TIMELINE_MAX_DEPS);
+    assert(!gm_cb_add_ext_timeline_wait(&ext_cb, s6, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    gm_cb_state_destroy(&ext_cb);
+
+    /* Standin host_import writebacks and non-ioaccel_vram publishes block ASYNC_TAIL
+     * GPU-signaling of MTLSharedEvent; pure ioaccel_vram / non-IOSurface chains stay enabled. */
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, true, false));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, false, true));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, true, true));
+    assert(gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, false, false));
+    assert(gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_GPU_CHAIN, false, false));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_SYNC_WAIT, false, false));
+
+    /* Same-ring self-wait omission: GFX skips gfx_timeline and waits only on compute_timeline;
+     * Compute skips compute_timeline and waits only on gfx_timeline (avoids dag_depth >= 8). */
+    VkSemaphore gfx_sem = (VkSemaphore)(uintptr_t)0xA001u;
+    VkSemaphore comp_sem = (VkSemaphore)(uintptr_t)0xA002u;
+    VkSemaphore picked_sem = VK_NULL_HANDLE;
+    uint64_t picked_val = 0ull;
+    assert(!gm_cmd_sched_select_cross_ring_wait(false, 9ull, gfx_sem, 0ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == VK_NULL_HANDLE && picked_val == 0ull);
+    assert(gm_cmd_sched_select_cross_ring_wait(false, 9ull, gfx_sem, 4ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == comp_sem && picked_val == 4ull);
+    assert(!gm_cmd_sched_select_cross_ring_wait(true, 0ull, gfx_sem, 7ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == VK_NULL_HANDLE && picked_val == 0ull);
+    assert(gm_cmd_sched_select_cross_ring_wait(true, 11ull, gfx_sem, 7ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == gfx_sem && picked_val == 11ull);
+
+    /* Event CBs writing ioaccel_vram defer SCHEDULED + scheduledHandlers until PUBLISH_WRITE. */
+    assert(gm_cb_event_defer_scheduled_for_ioaccel(false, true));
+    assert(!gm_cb_event_defer_scheduled_for_ioaccel(false, false));
+    assert(!gm_cb_event_defer_scheduled_for_ioaccel(true, true));
+
+    /* Monotonic GPU signal freshness check prevents -EINVAL (-22) regressive signals. */
+    assert(!gm_timeline_signal_is_fresh(0ull, 0ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 5ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 6ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 0ull, 5ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 0ull, 0ull, 5ull));
+    assert(!gm_timeline_signal_is_fresh(4ull, 0ull, 0ull, 7ull));
+    assert(gm_timeline_signal_is_fresh(8ull, 5ull, 6ull, 7ull));
+
+    /* Verify garnet_command_buffer.m preserves PUBLISH_WRITE before shared-signal submission,
+     * cross-ring wait selection, post-wait resync on usedGpuWaits, and cached layout propagation. */
+    FILE *fp = fopen("../garnet_command_buffer.m", "rb");
+    if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long flen = ftell(fp);
+    assert(flen > 0);
+    rewind(fp);
+    char *cbuf = (char *)malloc((size_t)flen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)flen, fp) == (size_t)flen);
+    cbuf[flen] = '\0';
+    fclose(fp);
+
+    assert(strstr(cbuf, "gm_event_seg_can_gpu_signal_shared") != NULL);
+    assert(strstr(cbuf, "gm_cmd_sched_select_cross_ring_wait") != NULL);
+    assert(strstr(cbuf, "gm_cb_event_defer_scheduled_for_ioaccel") != NULL);
+    assert(strstr(cbuf, "rdna4_event_prepare_gpu_signal") != NULL);
+    assert(strstr(cbuf, "[root setLayout:VK_IMAGE_LAYOUT_GENERAL];") != NULL);
+
+    /* In ASYNC_TAIL: PUBLISH_WRITE strictly precedes rdna4MarkSharedSignalSubmitted. */
+    const char *tail_blk = strstr(cbuf, "if (mode == GM_EVSEG_SUBMIT_ASYNC_TAIL)");
+    assert(tail_blk != NULL);
+    const char *tail_pub = strstr(tail_blk, "rdna4PublishIOAccelSharedWritesWithSyncobj");
+    const char *tail_mark = strstr(tail_blk, "rdna4MarkSharedSignalSubmitted");
+    const char *tail_sched = strstr(tail_blk, "rdna4FireDeferredEventScheduledHandlers");
+    assert(tail_pub != NULL && tail_mark != NULL && tail_sched != NULL);
+    assert(tail_pub < tail_mark && tail_mark < tail_sched);
+
+    /* In GPU_CHAIN: PUBLISH_WRITE strictly precedes rdna4MarkSharedSignalSubmitted and propagate. */
+    const char *chain_blk = strstr(cbuf, "if (mode == GM_EVSEG_SUBMIT_GPU_CHAIN)");
+    assert(chain_blk != NULL);
+    const char *chain_pub = strstr(chain_blk, "rdna4PublishMidChainIOAccelWritesWithSyncobj");
+    const char *chain_mark = strstr(chain_blk, "rdna4MarkSharedSignalSubmitted");
+    const char *chain_prop = strstr(chain_blk, "rdna4_event_propagate_gpu_signal_async");
+    assert(chain_pub != NULL && chain_mark != NULL && chain_prop != NULL);
+    assert(chain_pub < chain_mark && chain_mark < chain_prop);
+
+    /* usedGpuWaits branch still runs rdna4ResyncIOAccelSharedTexturesAfterWait. */
+    const char *gpu_wait_resync = strstr(cbuf, "if (usedGpuWaits) {");
+    assert(gpu_wait_resync != NULL);
+    const char *resync_call = strstr(gpu_wait_resync, "rdna4ResyncIOAccelSharedTexturesAfterWait");
+    const char *fallback_blk = strstr(gpu_wait_resync, "if (!usedGpuWaits && seg->waits.count)");
+    assert(resync_call != NULL && fallback_blk != NULL && resync_call < fallback_blk);
+
+    free(cbuf);
+}
+
+static void test_targeted_indirect_compute_barrier_and_source_pins(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.enable_all_v14_features = true;
+    mock_vk_bind_current(&mv);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256ull,
+        .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    VkBuffer ind_buf = VK_NULL_HANDLE;
+    assert(vk.create_buffer(dev.dev, &bci, NULL, &ind_buf) == VK_SUCCESS);
+    assert(ind_buf != VK_NULL_HANDLE);
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xabcdu;
+
+    /* 1. dirty=0 early-out emits no barrier. */
+    gm_cb_emit_compute_barrier(&dev, cmd, 0u, false, true, ind_buf, 64ull, 12ull);
+    assert(mv.barrier2_calls == 0u && mv.barrier_calls == 0u);
+
+    /* 2. Targeted indirect compute dispatch keeps global VkMemoryBarrier2 strictly
+     * COMPUTE_SHADER -> COMPUTE_SHADER and puts DRAW_INDIRECT on the 12-byte buffer slice. */
+    gm_cb_emit_compute_barrier(&dev, cmd, GM_SEG_DIRTY_COMPUTE, false, true, ind_buf, 64ull, 12ull);
+    assert(mv.barrier2_calls == 1u);
+    assert(mv.last_barrier2_mem_count == 1u);
+    assert(mv.last_barrier2_buf_count == 1u);
+    assert(mv.last_barrier2_src_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(mv.last_barrier2_src_access == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(mv.last_barrier2_dst_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert((mv.last_barrier2_dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) == 0ull);
+    assert(mv.last_barrier2_dst_access ==
+           (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT));
+    assert(mv.last_barrier2_buf == ind_buf);
+    assert(mv.last_barrier2_buf_offset == 64ull);
+    assert(mv.last_barrier2_buf_size == 12ull);
+    assert(mv.last_barrier2_buf_src_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(mv.last_barrier2_buf_src_access == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(mv.last_barrier2_buf_dst_stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+    assert(mv.last_barrier2_buf_dst_access == VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+
+    /* 3. Missing indirect buffer falls back to global DRAW_INDIRECT cleanly. */
+    gm_cb_emit_compute_barrier(&dev, cmd, GM_SEG_DIRTY_COMPUTE | GM_SEG_DIRTY_TRANSFER,
+                               true, true, VK_NULL_HANDLE, 0ull, 0ull);
+    assert(mv.barrier2_calls == 2u);
+    assert(mv.last_barrier2_mem_count == 1u);
+    assert(mv.last_barrier2_buf_count == 0u);
+    assert((mv.last_barrier2_dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0ull);
+    assert((mv.last_barrier2_dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0ull);
+
+    vk.destroy_buffer(dev.dev, ind_buf, NULL);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    /* 4. Source pin checks in garnet_compute_blit_encoder.m:
+     * indirectBuf forwarded, tgCount:_slots.tg_count used (no tgCount:32u), logAddr guarded. */
+    FILE *efp = fopen("../garnet_compute_blit_encoder.m", "rb");
+    if (!efp) efp = fopen("src/garnet-metal/garnet_compute_blit_encoder.m", "rb");
+    assert(efp != NULL);
+    assert(fseek(efp, 0, SEEK_END) == 0);
+    long elen = ftell(efp);
+    assert(elen > 0);
+    rewind(efp);
+    char *ebuf = (char *)malloc((size_t)elen + 1u);
+    assert(ebuf != NULL);
+    assert(fread(ebuf, 1u, (size_t)elen, efp) == (size_t)elen);
+    ebuf[elen] = '\0';
+    fclose(efp);
+    assert(strstr(ebuf, "indirectBuf:indBuf") != NULL);
+    assert(strstr(ebuf, "indirectOff:indOff") != NULL);
+    assert(strstr(ebuf, "tgCount:_slots.tg_count") != NULL);
+    assert(strstr(ebuf, "tgCount:32u") == NULL);
+    assert(strstr(ebuf, "plan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull") != NULL);
+    free(ebuf);
+}
+
+static void test_commit_and_hold_and_wait_sched_pins(void) {
+    /* Pure policy: safe batchable CB defers; any unsafe condition fails closed to immediate commit. */
+    assert(gm_cb_commit_and_hold_can_defer(
+        /*env_hold_allowed=*/true, /*has_queue=*/true, /*is_metal4=*/false, /*has_error=*/false,
+        /*already_committed=*/false, /*already_held=*/false, /*has_present_drawables=*/false,
+        /*has_event_segments=*/false, /*has_pending_signals=*/false, /*has_pending_waits=*/false,
+        /*has_scheduled_handlers=*/false, /*has_completed_handlers=*/false, /*has_ios_writes=*/false));
+    assert(!gm_cb_commit_and_hold_can_defer(false, true, false, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, false, false, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, true, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, true, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, true, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, true, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, true, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, true, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, true, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, true, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, true, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, true, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, false, true));
+
+    /* Querying status/timestamps on a held CB must trigger flush; timer bound <= 2 ms. */
+    assert(gm_cb_commit_and_hold_should_flush_on_query(true));
+    assert(!gm_cb_commit_and_hold_should_flush_on_query(false));
+    assert(GM_HELD_CB_FLUSH_NS > 0ull && GM_HELD_CB_FLUSH_NS <= UINT64_C(2000000));
+
+    /* Verify garnet_command_buffer.m & garnet_commands.m wire commitAndHold flushes
+     * (including status/GPUEndTime polling + bounded timer) and waitUntilScheduled
+     * scheduledHandler/event-segment/status-transition guards. */
+    FILE *fp = fopen("../garnet_command_buffer.m", "rb");
+    if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long flen = ftell(fp);
+    assert(flen > 0);
+    rewind(fp);
+    char *cbuf = (char *)malloc((size_t)flen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)flen, fp) == (size_t)flen);
+    cbuf[flen] = '\0';
+    fclose(fp);
+    assert(strstr(cbuf, "gm_cb_wait_scheduled_needs_completion_ex") != NULL);
+    assert(strstr(cbuf, "GARNET_SYNC_WAIT_SCHEDULED") != NULL);
+    assert(strstr(cbuf, "GARNET_NO_COMMIT_AND_HOLD") != NULL);
+    assert(strstr(cbuf, "gm_cb_commit_and_hold_can_defer") != NULL);
+    assert(strstr(cbuf, "gm_cb_commit_and_hold_should_flush_on_query") != NULL);
+    assert(strstr(cbuf, "gm_cb_flush_if_held") != NULL);
+    assert(strstr(cbuf, "rdna4FlushHeldAndCommit:") != NULL);
+    assert(strstr(cbuf, "rdna4HoldCommandBuffer:") != NULL);
+    assert(strstr(cbuf, "[root rdna4IsIOS]") != NULL);
+    const char *wait_sched = strstr(cbuf, "- (void)waitUntilScheduled {");
+    assert(wait_sched != NULL);
+    const char *wait_comp = strstr(wait_sched, "- (void)waitUntilCompleted {");
+    assert(wait_comp != NULL && wait_comp > wait_sched);
+    size_t ws_len = (size_t)(wait_comp - wait_sched);
+    char *ws_slice = (char *)malloc(ws_len + 1u);
+    assert(ws_slice != NULL);
+    memcpy(ws_slice, wait_sched, ws_len);
+    ws_slice[ws_len] = '\0';
+    assert(strstr(ws_slice, "GM_CB_STATUS_SCHEDULED") != NULL);
+    assert(strstr(ws_slice, "hasEventSegments") != NULL);
+    assert(strstr(ws_slice, "gm_cb_has_unsubmitted_event_segments") != NULL);
+    assert(strstr(ws_slice, "hasSchedHandlers") != NULL);
+    assert(strstr(ws_slice, "schedulingHere") != NULL);
+    assert(strstr(ws_slice, "dispatch_semaphore_wait(schedSem") != NULL);
+    free(ws_slice);
+    free(cbuf);
+
+    FILE *qfp = fopen("../garnet_commands.m", "rb");
+    if (!qfp) qfp = fopen("src/garnet-metal/garnet_commands.m", "rb");
+    assert(qfp != NULL);
+    assert(fseek(qfp, 0, SEEK_END) == 0);
+    long qlen = ftell(qfp);
+    assert(qlen > 0);
+    rewind(qfp);
+    char *qbuf = (char *)malloc((size_t)qlen + 1u);
+    assert(qbuf != NULL);
+    assert(fread(qbuf, 1u, (size_t)qlen, qfp) == (size_t)qlen);
+    qbuf[qlen] = '\0';
+    fclose(qfp);
+    assert(strstr(qbuf, "rdna4FlushHeldCommandBuffers") != NULL);
+    assert(strstr(qbuf, "rdna4FlushHeldAndCommit:") != NULL);
+    assert(strstr(qbuf, "rdna4FlushFromHold") != NULL);
+    assert(strstr(qbuf, "GM_HELD_CB_FLUSH_NS") != NULL);
+    assert(strstr(qbuf, "_heldFlushTimerPending") != NULL);
+    assert(strstr(qbuf, "dispatch_after(") != NULL);
+    free(qbuf);
+}
+
+static void test_present_drawable_iosurface_handoff_plan(void) {
+    /* Writeback CB without prior handoff publishes a new handoff group. */
+    gm_cb_iosurface_handoff_plan_t p1 = gm_cb_plan_iosurface_handoff(true, 0u, false);
+    assert(!p1.wait_prior_handoff && p1.publish_new_handoff && p1.require_async_retire);
+
+    /* Writeback CB with prior handoff chains onto prior AND publishes a new handoff group. */
+    gm_cb_iosurface_handoff_plan_t p2 = gm_cb_plan_iosurface_handoff(true, 0u, true);
+    assert(p2.wait_prior_handoff && p2.publish_new_handoff && p2.require_async_retire);
+
+    /* Empty presentDrawable CB following a pending writeback MUST wait on prior handoff
+     * without overwriting the queue's writeback handoff slot. */
+    gm_cb_iosurface_handoff_plan_t p3 = gm_cb_plan_iosurface_handoff(false, 1u, true);
+    assert(p3.wait_prior_handoff && !p3.publish_new_handoff && p3.require_async_retire);
+
+    /* presentDrawable CB with no prior writeback does not require handoff chaining. */
+    gm_cb_iosurface_handoff_plan_t p4 = gm_cb_plan_iosurface_handoff(false, 1u, false);
+    assert(!p4.wait_prior_handoff && !p4.publish_new_handoff && !p4.require_async_retire);
+
+    /* Non-writeback, non-presenting CB does not spuriously block on a prior writeback. */
+    gm_cb_iosurface_handoff_plan_t p5 = gm_cb_plan_iosurface_handoff(false, 0u, true);
+    assert(!p5.wait_prior_handoff && !p5.publish_new_handoff && !p5.require_async_retire);
 }
 
 int main(void) {
@@ -727,6 +1076,9 @@ int main(void) {
     test_cross_queue_out_of_order_retire_no_uaf_and_serial_watermark();
     test_empty_cb_skip_and_ext_timeline_waits();
     test_event_seg_plan_ios_import_and_rpbuf_size();
+    test_targeted_indirect_compute_barrier_and_source_pins();
+    test_commit_and_hold_and_wait_sched_pins();
+    test_present_drawable_iosurface_handoff_plan();
     puts("PASS test-core-command-sched");
     return 0;
 }

@@ -869,6 +869,8 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         summary->outputExtent = (VkExtent2D){
             working->slots[refSlot].upscaledWidth, working->slots[refSlot].height
         };
+        summary->hasFilmGrain = working->slots[refSlot].applyGrain;
+        if (summary->hasFilmGrain) summary->filmGrain = working->slots[refSlot].grain;
         ++summary->frameCount;
         return VK_SUCCESS;
     }
@@ -937,6 +939,8 @@ static VkResult commit_or_record_frame(const struct garnet_video_device *device,
         summary->outputDpbSlot = (isRef && !applyGrain) ? (int8_t)slot : -1;
         summary->outputWasWritten = true;
         summary->outputExtent = (VkExtent2D){ frame->reference.upscaledWidth, frame->reference.height };
+        summary->hasFilmGrain = applyGrain;
+        if (applyGrain) summary->filmGrain = frame->reference.grain;
     }
 
     if (record) {
@@ -1263,6 +1267,19 @@ void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMa
     }
 }
 
+void garnet_vt_av1_dpb_reset(struct garnet_vt_av1_dpb *dpb) {
+    if (!dpb) return;
+    *dpb = (struct garnet_vt_av1_dpb){0};
+    memset(dpb->map, 0xFF, sizeof(dpb->map));
+    memset(dpb->mirrorMap, 0xFF, sizeof(dpb->mirrorMap));
+}
+
+bool garnet_vt_av1_failure_mutates_dpb(const struct garnet_vt_av1_tu_result *summary, bool inspected, bool partialFlushed) {
+    if (!inspected || partialFlushed || !summary) return true;
+    return summary->keyReset || summary->dpbWrittenMask != 0u || summary->requiresSessionResize ||
+           summary->sequenceBytes != 0u;
+}
+
 static VkResult av1_finalize_native_plan(const struct garnet_vt_av1_parameters *active,
                                          const struct av1_frame *current,
                                          struct garnet_vt_av1_dpb *working,
@@ -1305,6 +1322,11 @@ static VkResult av1_finalize_native_plan(const struct garnet_vt_av1_parameters *
         plan->codedWidth = working->slots[refSlot].upscaledWidth;
         plan->upscaledWidth = working->slots[refSlot].upscaledWidth;
         plan->height = working->slots[refSlot].height;
+        plan->hasFilmGrain = working->slots[refSlot].applyGrain;
+        if (plan->hasFilmGrain) {
+            plan->filmGrain = working->slots[refSlot].grain;
+            plan->standard.pFilmGrain = &plan->filmGrain;
+        }
         for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name)
             plan->referenceNameSlotIndices[name] = -1;
         plan->nextDpb = next;
@@ -1396,6 +1418,13 @@ static VkResult av1_finalize_native_plan(const struct garnet_vt_av1_parameters *
     plan->showFrame = current->showFrame;
     plan->hasCdef = current->standard.pCDEF != NULL;
     plan->hasRestoration = current->standard.pLoopRestoration != NULL;
+    plan->hasFilmGrain = current->reference.applyGrain;
+    if (plan->hasFilmGrain) {
+        plan->filmGrain = current->reference.grain;
+        plan->standard.pFilmGrain = &plan->filmGrain;
+    } else {
+        plan->standard.pFilmGrain = NULL;
+    }
     plan->nextDpb = next;
     *working = next;
     return VK_SUCCESS;
@@ -1474,8 +1503,7 @@ VkResult garnet_vt_av1_plan_tu(const struct garnet_vt_av1_parameters *parameters
                     return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
                 if (candidate.color.BitDepth != parameters->color.BitDepth ||
                     candidate.color.flags.color_range != parameters->color.flags.color_range ||
-                    !candidate.color.subsampling_x || !candidate.color.subsampling_y ||
-                    candidate.sequence.flags.film_grain_params_present)
+                    !candidate.color.subsampling_x || !candidate.color.subsampling_y)
                     return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
                 active = candidate;
                 garnet_vt_av1_rebind_parameters(&active);
@@ -1504,8 +1532,6 @@ VkResult garnet_vt_av1_plan_tu(const struct garnet_vt_av1_parameters *parameters
             struct av1_bits reader = { .data = sample + cursor, .bits = (size_t)size * 8u };
             if (!av1_frame_header(&reader, &current, &active, &working, activeExtent, temporalId, spatialId))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-            if (!current.showExisting && current.standard.flags.apply_grain)
-                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
             current.info.frameHeaderOffset = (uint32_t)start;
             if (type == 3 || current.showExisting) {
                 if (av1_read(&reader, 1) != 1) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1703,4 +1729,77 @@ VkResult garnet_vt_record_av1_decode(const struct garnet_video_device *device, c
     return walk_av1_tu(device, session, parameters, commands, bitstream, bitstream->mapping, bytes,
                        bytes + padding, destination->codedExtent, destination, NULL, NULL, NULL, slots,
                        NULL, NULL, state, pending, &summary, true, false);
+}
+
+bool garnet_vt_av1_pack_film_grain_meta(const StdVideoAV1FilmGrain *grain,
+                                        uint8_t out[GARNET_VT_AV1_FILM_GRAIN_META_BYTES],
+                                        size_t *outBytes) {
+    if (!grain || !out) return false;
+    if (grain->num_y_points > STD_VIDEO_AV1_MAX_NUM_Y_POINTS ||
+        grain->num_cb_points > STD_VIDEO_AV1_MAX_NUM_CB_POINTS ||
+        grain->num_cr_points > STD_VIDEO_AV1_MAX_NUM_CR_POINTS ||
+        grain->ar_coeff_lag > 3u)
+        return false;
+
+    memset(out, 0, GARNET_VT_AV1_FILM_GRAIN_META_BYTES);
+    size_t pos = 0u;
+    /* Header: magic "GFG1" (4 bytes), flags (1), grain_seed LE16 (2), ref_idx (1). */
+    out[pos++] = 'G';
+    out[pos++] = 'F';
+    out[pos++] = 'G';
+    out[pos++] = '1';
+    out[pos++] = (uint8_t)((grain->flags.chroma_scaling_from_luma ? 0x01u : 0u) |
+                           (grain->flags.overlap_flag ? 0x02u : 0u) |
+                           (grain->flags.clip_to_restricted_range ? 0x04u : 0u) |
+                           (grain->flags.update_grain ? 0x08u : 0u));
+    out[pos++] = (uint8_t)(grain->grain_seed & 0xFFu);
+    out[pos++] = (uint8_t)((grain->grain_seed >> 8) & 0xFFu);
+    out[pos++] = grain->film_grain_params_ref_idx;
+
+    /* Scaling / AR parameters (4 bytes). */
+    out[pos++] = grain->grain_scaling_minus_8;
+    out[pos++] = grain->ar_coeff_lag;
+    out[pos++] = grain->ar_coeff_shift_minus_6;
+    out[pos++] = grain->grain_scale_shift;
+
+    /* Chroma luma/offset parameters (8 bytes). */
+    out[pos++] = grain->cb_mult;
+    out[pos++] = grain->cb_luma_mult;
+    out[pos++] = (uint8_t)(grain->cb_offset & 0xFFu);
+    out[pos++] = (uint8_t)((grain->cb_offset >> 8) & 0xFFu);
+    out[pos++] = grain->cr_mult;
+    out[pos++] = grain->cr_luma_mult;
+    out[pos++] = (uint8_t)(grain->cr_offset & 0xFFu);
+    out[pos++] = (uint8_t)((grain->cr_offset >> 8) & 0xFFu);
+
+    /* Point counts (4 bytes). */
+    out[pos++] = grain->num_y_points;
+    out[pos++] = grain->num_cb_points;
+    out[pos++] = grain->num_cr_points;
+    out[pos++] = 0u;
+
+    /* Piecewise-linear scaling LUT points (68 bytes). */
+    memcpy(out + pos, grain->point_y_value, STD_VIDEO_AV1_MAX_NUM_Y_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_Y_POINTS;
+    memcpy(out + pos, grain->point_y_scaling, STD_VIDEO_AV1_MAX_NUM_Y_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_Y_POINTS;
+    memcpy(out + pos, grain->point_cb_value, STD_VIDEO_AV1_MAX_NUM_CB_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_CB_POINTS;
+    memcpy(out + pos, grain->point_cb_scaling, STD_VIDEO_AV1_MAX_NUM_CB_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_CB_POINTS;
+    memcpy(out + pos, grain->point_cr_value, STD_VIDEO_AV1_MAX_NUM_CR_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_CR_POINTS;
+    memcpy(out + pos, grain->point_cr_scaling, STD_VIDEO_AV1_MAX_NUM_CR_POINTS);
+    pos += STD_VIDEO_AV1_MAX_NUM_CR_POINTS;
+
+    /* Autoregressive coefficients (24 + 25 + 25 = 74 bytes; total = 166 bytes, 2 reserved). */
+    memcpy(out + pos, grain->ar_coeffs_y_plus_128, STD_VIDEO_AV1_MAX_NUM_POS_LUMA);
+    pos += STD_VIDEO_AV1_MAX_NUM_POS_LUMA;
+    memcpy(out + pos, grain->ar_coeffs_cb_plus_128, STD_VIDEO_AV1_MAX_NUM_POS_CHROMA);
+    pos += STD_VIDEO_AV1_MAX_NUM_POS_CHROMA;
+    memcpy(out + pos, grain->ar_coeffs_cr_plus_128, STD_VIDEO_AV1_MAX_NUM_POS_CHROMA);
+    pos += STD_VIDEO_AV1_MAX_NUM_POS_CHROMA;
+
+    if (outBytes) *outBytes = GARNET_VT_AV1_FILM_GRAIN_META_BYTES;
+    return pos <= GARNET_VT_AV1_FILM_GRAIN_META_BYTES;
 }

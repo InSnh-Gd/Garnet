@@ -225,7 +225,7 @@ RDNA4_DNR(RDNA4IntersectionFunctionTable)
     _stage = stage;
     _lock = [NSLock new];
 
-    uint32_t abiVer = (refl && refl->present) ? refl->abi_version : RDNA4RTR_IFT_ABI_VERSION_V2;
+    uint32_t abiVer = (refl && refl->present) ? refl->abi_version : RDNA4RTR_IFT_ABI_VERSION_M2V;
     rdna4rtr_status_t st = rdna4rtr_ift_init_with_abi(&_table, (uint32_t)count, maxHid, abiVer);
     if (st != RDNA4RTR_OK) {
         if (error) *error = rdna4_err(145, [NSString stringWithFormat:@"intersection function table init failed: %s",
@@ -303,8 +303,9 @@ RDNA4_DNR(RDNA4IntersectionFunctionTable)
         return NO;
     }
     uint32_t hid = [fh rdna4HandleId];
-    if (hid == RDNA4RTR_IFT_HANDLE_NULL || hid > _table.max_handle_id ||
-        !_handleKinds || _handleKinds[hid] == 0xFFu) {
+    if (hid == RDNA4RTR_IFT_HANDLE_NULL ||
+        (_table.abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V && hid == RDNA4RTR_IFT_HANDLE_OPAQUE_TRI) ||
+        hid > _table.max_handle_id || !_handleKinds || _handleKinds[hid] == 0xFFu) {
         RDNA4LOG_WARN("RDNA4IntersectionFunctionTable: rejected invalid handle id %u (max %u)", hid, _table.max_handle_id);
         return NO;
     }

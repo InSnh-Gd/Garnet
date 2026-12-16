@@ -7,6 +7,7 @@
 // / PSP re-init helpers.
 
 #include "GarnetDriver.hpp"
+#include "GarnetDriverInternal.hpp"
 
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
@@ -21,6 +22,10 @@
 #include "amd/amdgpu_smu.h"
 #include "amd/cold_post.h"
 #include "amd/fw_loader.h"
+#include "amd/garnet_boot_watchdog_pure.h"
+#include "amd/garnet_display_vm.h"
+#include "amd/garnet_display_vm_pure.h"
+#include "amd/garnet_fw_loader_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -180,7 +185,14 @@ bool GarnetDriver::loadIpDiscovery() {
 bool GarnetDriver::assembleDeviceContext() {
     if (!mmioBase || !disc.isValid()) return false;
 
-    devCtx = amdgpu::DeviceContext{};
+    bzero(&devCtx, sizeof(devCtx));
+    for (int i = 0; i < static_cast<int>(amdgpu::IPBlock::Count); ++i) {
+        for (int j = 0; j < amdgpu::IPBaseTable::kMaxBaseSegments; ++j) {
+            devCtx.ip.base[i][j] = 0xFFFFFFFFu;
+        }
+    }
+    devCtx.gfxoffGuardNeeded = true;
+    devCtx.doorbell = amdgpu::DoorbellState{};
     devCtx.rmmio         = mmioBase;
     devCtx.rmmioSize     = bar5Size;
     devCtx.bar2          = reinterpret_cast<volatile uint8_t *>(doorbellBase);
@@ -262,9 +274,18 @@ bool GarnetDriver::stagePSP() {
 
     // Ensure external VFS firmware blobs are loaded even when PSP SOS is already live
     // from warm reboot, so SMU/IMU/RLC/CP/MES/SDMA/VCN/DCN blobs remain available under EMBED_FW=0.
+    // Coordinate mount-wait ceiling with the boot-hang deadline so slow SATA/FileVault/APFS
+    // mounts (up to 25 s) never falsely trip the default 30 s GPU-hang watchdog.
     const char *fwStatus = nullptr;
     const char *fwSource = nullptr;
-    const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource);
+    const bool extFw = amdgpu::fw_is_externalized();
+    const uint32_t fwWaitBudgetMs = extFw
+        ? garnet_boot_deadline_begin_fw_wait(garnet_fw::kFwMountWaitBudgetMs)
+        : 0u;
+    const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource, fwWaitBudgetMs);
+    if (extFw) {
+        garnet_boot_deadline_end_fw_wait(kBootPhaseStagePsp);
+    }
     firmwareReady = fwReady;
     if (fwStatus) setProperty("Garnet,FirmwareStatus", fwStatus);
     if (fwSource) setProperty("ASIC,FirmwareSource", fwSource);
@@ -272,6 +293,14 @@ bool GarnetDriver::stagePSP() {
         RDNA4LOG("psp: firmware load failed (status=%s source=%s)",
                  fwStatus ? fwStatus : "unknown", fwSource ? fwSource : "unknown");
         setProperty("PSP,Stage", "no-firmware");
+        return false;
+    }
+
+    // BootKC start() runs before /Library/Application Support/Garnet is mounted.
+    // Re-check emulated-NVRAM disk strikes now that fw_ensure_loaded() confirmed
+    // the volume is mounted, before touching PSP/GMC/SMU/MES/SDMA/VCN/DCN hardware.
+    if (!garnet_recheck_boot_watchdog_after_mount(this)) {
+        setProperty("PSP,Stage", "watchdog-parked");
         return false;
     }
 
@@ -439,6 +468,9 @@ void GarnetDriver::runStages() {
             RDNA4LOG("stages: garnet-vcn=0 — VCN 5.0 boot probe skipped");
         }
     }
+
+    // garnet-vmid15-probe=1 executes in GarnetDriver::start() immediately after
+    // rdna4dcn::attach(this) so both GMC/MMHUB and DCN display pipes are armed.
 }
 
 bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {

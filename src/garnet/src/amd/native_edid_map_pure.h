@@ -1,7 +1,7 @@
 //
 //  native_edid_map_pure.h - the pure half of the display-nub EDID adapter.
 //
-//  It keeps ONE table for the local M6 instances:
+//  It keeps ONE table for the local multi-display instances:
 //    instance 0 = the DP console display, OTG0, no display nub;
 //    instance 1 = monitor A, GarnetDisplayIndex 2, OTG1, DDC line 2;
 //    instance 2 = monitor B, GarnetDisplayIndex 1, OTG2, DDC line 3.

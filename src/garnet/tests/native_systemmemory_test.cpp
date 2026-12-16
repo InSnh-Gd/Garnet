@@ -322,6 +322,14 @@ static void s5_source_pins(const std::string &root) {
            "the pure host-budget and import checks are present");
 }
 
+static void test_gtt_pressure() {
+    const uint64_t cap = gtt_limits(16ull * GiB, false).cap;
+    expect_u("held imports and pending GTT share the cap", g2::gtt_reported_used(512 * MiB, 64 * MiB, cap), 576 * MiB);
+    expect_u("pending reservations exhaust GTT", g2::gtt_reported_used(cap - MiB, 2 * MiB, cap), cap);
+    expect_u("overflow leaves no headroom", g2::gtt_reported_used(~0ull - MiB, 2 * MiB, cap), cap);
+    expect_u("zero cap has no allocatable bytes", g2::gtt_reported_used(MiB, 0, 0), 0);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { std::printf("usage: %s REPO_ROOT\n", argv[0]); return 2; }
     s1_host_caps();
@@ -329,6 +337,7 @@ int main(int argc, char **argv) {
     s3_reservations();
     s4_free_leak();
     s5_source_pins(argv[1]);
+    test_gtt_pressure();
     std::printf("native_systemmemory_test: %d checks, %d failed\n", gRun, gFail);
     return gFail == 0 ? 0 : 1;
 }

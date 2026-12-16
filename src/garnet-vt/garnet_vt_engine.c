@@ -9,6 +9,7 @@
 #include "garnet_vt_h264_encode.h"
 #include "garnet_vt_h265.h"
 #include "garnet_vt_h265_encode.h"
+#include "garnet_vt_nal.h"
 #include "garnet_vt_pipeline.h"
 
 #define GARNET_VT_ENGINE_MAX_SLICES 4096u
@@ -378,6 +379,17 @@ fail:
     return res;
 }
 
+static void engine_invalidate_dpb_on_presubmit_failure(struct garnet_vt_decode_engine *engine,
+                                                       const struct garnet_vt_decode_submit *req) {
+    if (!engine || !engine->sessionReady) return;
+    const uint32_t nalLenSize = (req && req->sliceOffsets && req->sliceCount) ? 0u
+                                                                              : (req ? req->nalLengthSize : 0u);
+    if (!req || garnet_vt_annexb_mutates_dpb(engine->fourcc, req->bitstream, req->bitstreamBytes, nalLenSize)) {
+        if (engine->fourcc == 'avc1') engine->h264Dpb = (struct garnet_vt_h264_dpb){0};
+        else engine->h265Dpb = (struct garnet_vt_h265_dpb){0};
+    }
+}
+
 VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
                                         const struct garnet_vt_decode_submit *req,
                                         uint64_t *outFence) {
@@ -397,6 +409,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     if (!preSplit) {
         res = scan_nals(engine->fourcc, req->bitstream, req->bitstreamBytes, req->nalLengthSize, &scan);
         if (res != VK_SUCCESS) {
+            engine_invalidate_dpb_on_presubmit_failure(engine, req);
             pthread_mutex_unlock(&engine->lock);
             return res;
         }
@@ -429,6 +442,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
         res = garnet_vt_ring_drain(&engine->ring, &engine->imports, GARNET_VT_DEFAULT_TIMEOUT_NS,
                                    decode_slot_completed, engine);
         if (res != VK_SUCCESS) {
+            engine_invalidate_dpb_on_presubmit_failure(engine, req);
             pthread_mutex_unlock(&engine->lock);
             return res;
         }
@@ -438,6 +452,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     res = garnet_vt_ring_acquire_slot(&engine->handles, &engine->ring, &engine->imports, true, true,
                                       GARNET_VT_DEFAULT_TIMEOUT_NS, decode_slot_completed, engine, &slot);
     if (res != VK_SUCCESS) {
+        engine_invalidate_dpb_on_presubmit_failure(engine, req);
         pthread_mutex_unlock(&engine->lock);
         return res;
     }
@@ -490,6 +505,7 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     }
 
     if (res != VK_SUCCESS) {
+        engine_invalidate_dpb_on_presubmit_failure(engine, req);
         garnet_vt_ring_abort_slot(&engine->ring, &engine->imports, slot);
         pthread_mutex_unlock(&engine->lock);
         return res;

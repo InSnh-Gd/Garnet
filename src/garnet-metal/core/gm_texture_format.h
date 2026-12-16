@@ -1,5 +1,5 @@
 /*
- * gm_texture_format.h - Pure C11 Metal-to-Vulkan pixel/depth/stencil format table,
+ * gm_texture_format.h - Metal-to-Vulkan pixel/depth/stencil format table,
  * integer clear clamping, texture descriptor/view/swizzle validation, plane geometry,
  * image layout transition masks, and Host Image Copy (HIC) bounds guards.
  */
@@ -90,6 +90,8 @@ enum {
     GM_PF_BC6H_RGBUfloat        = 151u,
     GM_PF_BC7_RGBAUnorm         = 152u,
     GM_PF_BC7_RGBAUnorm_sRGB    = 153u,
+    GM_PF_GBGR422               = 240u,
+    GM_PF_BGRG422               = 241u,
     GM_PF_Depth16Unorm          = 250u,
     GM_PF_Depth32Float          = 252u,
     GM_PF_Stencil8              = 253u,
@@ -164,6 +166,7 @@ const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_v
 bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_422(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
 
 /* Integer render target clear saturation & color write-mask mapping. */
@@ -192,9 +195,9 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
                                       uint64_t bytes_per_row, uint64_t pitch_align,
                                       bool disable_env, bool imported_env, bool is_imported);
 
-/* Pre-flight parameters for MTLIOAccelTexture IOSurface Path A initialization.
+/* Pre-flight parameters for MTLIOAccelTexture IOSurface ioaccel_vram initialization.
  * Models Apple Metal's _mtlValidateStrideTextureParameters and MTLIOAccelTexture
- * invariants so unaligned or incompatible IOSurfaces fall back cleanly to Path 3
+ * invariants so unaligned or incompatible IOSurfaces fall back cleanly to host_import
  * standin instead of triggering MTLReportFailure (SIGABRT). */
 typedef struct {
     uint32_t texture_type;
@@ -216,16 +219,26 @@ typedef struct {
     uint64_t bytes_per_row;
     uint64_t plane_offset;
     uint64_t alloc_size;
-    uint64_t linear_align;      /* From [dev minimumLinearTextureAlignmentForPixelFormat:] */
+    uint64_t linear_align;      /* From [dev iosurface{ReadOnly,}TextureAlignmentBytes] */
     uint32_t max_dim_2d;        /* Device 2D texture dimension limit (16384 on RDNA4) */
 } gm_ioaccel_tex_preflight_t;
 
 /* Minimum bytesPerRow for regular, packed, compressed, and planar textures; 0 on invalid/overflow. */
 uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim);
 
+/* Kernel GarnetSharedVramBo linear-import limits (match garnet_ioaccel_res_pure.h). */
+#define GM_IOACCEL_MAX_BO_BYTES  (512ull << 20)
+#define GM_IOACCEL_MAX_ROW_BYTES UINT64_C(0x10000000)
+
 /* Returns true iff all MTLIOAccelTexture / _mtlValidateStrideTextureParameters and
- * Garnet Path A requirements hold so super IOSurface init cannot abort. */
+ * Garnet ioaccel_vram requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
+
+/* Shared-VRAM IOAccel import preflight: rejects iosurface_id == 0, invalid/unaligned-to-bpp
+ * strides, and allocations (including 256B-aligned kernel vram_pitch) exceeding kernel BO
+ * limits before IOAccelResourceCreate / IOACCEL_RES_IMPORT. */
+bool     gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
+                                            const gm_ioaccel_tex_preflight_t *p);
 
 /* Computed IOSurface backing properties for -[GarnetDevice copyIOSurfaceSharedTextureProperties:]. */
 typedef struct {
@@ -245,6 +258,16 @@ bool     gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixe
                                         uint32_t bytes_per_pixel, bool is_compressed, bool is_depth_stencil,
                                         uint64_t linear_align, uint32_t max_dim_2d,
                                         gm_shared_tex_iosurface_props_t *out);
+
+/* Returns validated linear texture pitch alignment (>= 256B and a multiple of format block bytes)
+ * for -[GarnetDevice minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly:]. */
+uint32_t gm_min_linear_texture_pitch_alignment(uint32_t mtl_pixel_format,
+                                               uint64_t linear_align,
+                                               bool must_match_exactly);
+
+/* Maps an IOSurface FourCC pixel format (or bytes_per_element when fourcc == 0) to
+ * a Metal pixel format for newTextureWithSurface:buffer:; returns GM_PF_INVALID if unsupported. */
+uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_element);
 
 /* Max tile size (2 MiB) for pooling immutable deallocator-owned read-only NoCopy tiles
  * instead of per-tile kernel host-BO import / GEMVA / page-pin churn. */
@@ -317,6 +340,90 @@ bool     gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optima
                              uint32_t ox, uint32_t oy, uint32_t oz,
                              uint32_t rw, uint32_t rh, uint32_t rd,
                              uint32_t mip_w, uint32_t mip_h, uint32_t mip_d);
+
+/* Action for synchronizing a buffer-backed texture (root, view, or texel buffer)
+ * when written by the GPU. Callers walk _parentTex to the root texture first. */
+typedef enum {
+    GM_BUF_TEX_WRITE_NONE = 0,
+    GM_BUF_TEX_WRITE_DIRECT_BUF = 1, /* Linear alias or texel buffer: GPU writes parent buffer directly */
+    GM_BUF_TEX_WRITE_STAGE_IMG = 2,  /* Optimal image fallback: defer image-to-buffer copy */
+} gm_buf_tex_write_action_t;
+
+gm_buf_tex_write_action_t gm_tex_parent_buf_write_action(bool has_parent_buf,
+                                                         bool is_buf_linear,
+                                                         bool is_texel,
+                                                         bool host_read_only);
+bool     gm_tex_parent_buf_should_touch_managed(bool has_parent_buf);
+
+/* Fail-closed validation parameters for vkCmdCopyImage texture-to-texture blits. */
+typedef struct {
+    bool               src_has_image;
+    bool               dst_has_image;
+    bool               src_is_texel;
+    bool               dst_is_texel;
+    VkFormat           src_vk_fmt;
+    VkFormat           dst_vk_fmt;
+    VkImageAspectFlags src_valid_aspects;
+    VkImageAspectFlags dst_valid_aspects;
+    VkImageAspectFlags src_copy_aspect;
+    VkImageAspectFlags dst_copy_aspect;
+    uint8_t            src_bytes_per_block;
+    uint8_t            dst_bytes_per_block;
+    uint8_t            src_block_dim;
+    uint8_t            dst_block_dim;
+    uint32_t           src_samples;
+    uint32_t           dst_samples;
+    uint32_t           src_width;
+    uint32_t           src_height;
+    uint32_t           src_depth;
+    uint32_t           src_mips;
+    uint32_t           src_layers;
+    uint32_t           src_parent_level;
+    uint32_t           src_parent_slice;
+    uint32_t           src_root_mips;
+    uint32_t           src_root_layers;
+    uint32_t           dst_width;
+    uint32_t           dst_height;
+    uint32_t           dst_depth;
+    uint32_t           dst_mips;
+    uint32_t           dst_layers;
+    uint32_t           dst_parent_level;
+    uint32_t           dst_parent_slice;
+    uint32_t           dst_root_mips;
+    uint32_t           dst_root_layers;
+    uint64_t           src_slice;
+    uint64_t           src_level;
+    uint64_t           src_ox;
+    uint64_t           src_oy;
+    uint64_t           src_oz;
+    uint64_t           dst_slice;
+    uint64_t           dst_level;
+    uint64_t           dst_ox;
+    uint64_t           dst_oy;
+    uint64_t           dst_oz;
+    uint64_t           ext_w;
+    uint64_t           ext_h;
+    uint64_t           ext_d;
+} gm_blit_copy_image_params_t;
+
+typedef struct {
+    uint32_t src_base_level;
+    uint32_t dst_base_level;
+    uint32_t level_count;
+    uint32_t slice_count;
+} gm_blit_whole_copy_plan_t;
+
+bool     gm_blit_copy_image_compatible(const gm_blit_copy_image_params_t *p);
+bool     gm_blit_subresource_range_ok(uint64_t src_slice, uint64_t src_level,
+                                      uint64_t dst_slice, uint64_t dst_level,
+                                      uint64_t slice_count, uint64_t level_count,
+                                      uint32_t src_layers, uint32_t src_mips,
+                                      uint32_t dst_layers, uint32_t dst_mips);
+bool     gm_blit_whole_copy_plan(uint32_t src_w, uint32_t src_h, uint32_t src_d,
+                                 uint32_t src_mips, uint32_t src_layers, uint8_t src_block_dim,
+                                 uint32_t dst_w, uint32_t dst_h, uint32_t dst_d,
+                                 uint32_t dst_mips, uint32_t dst_layers, uint8_t dst_block_dim,
+                                 gm_blit_whole_copy_plan_t *out);
 
 #ifdef __cplusplus
 }

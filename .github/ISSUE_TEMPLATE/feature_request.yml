@@ -1,5 +1,5 @@
-name: Feature request
-description: Propose a new driver capability, macOS API integration, or application compatibility improvement.
+name: Feature Request
+description: Propose a new driver capability, macOS API integration, compatibility improvement, or tooling enhancement.
 title: "[Feature]: "
 labels: ["enhancement", "triage"]
 body:
@@ -14,7 +14,7 @@ body:
       label: Component area
       options:
         - Kernel / Display / Power (`Garnet.kext`)
-        - Accelerator / BootKC (`GarnetAccel.kext` / `GarnetPCIBarCompat.kext`)
+        - Accelerator / BootKC (`GarnetAccel.kext` / `GarnetHDAU.kext` / `GarnetPCIBarCompat.kext`)
         - Metal / Ray Tracing / Shaders (`GarnetMetal.bundle`)
         - MetalFX / Upscaling / Frame Generation (`garnet-fx` / `garnet-afmf`)
         - Video / Audio (`garnet-vt` / `garnet-media-ext` / `garnet-display-audio`)
@@ -27,21 +27,33 @@ body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or use case
-      description: Describe the workload, macOS feature, or application need this would address.
+      label: Problem or limitation
+      description: Describe the workflow, API, GPU SKU, display setup, or application need this would address.
+      placeholder: "What cannot be done today, or what fails/degrades?"
     validations:
       required: true
 
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior or technical approach
-      description: Outline expected API/CLI behavior, compatibility constraints, or relevant upstream specifications.
+      label: Proposed behavior & technical approach
+      description: Describe what Garnet should do, expected API/CLI behavior, compatibility constraints, or relevant upstream specifications.
     validations:
       required: true
 
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives or workarounds considered
-      description: Optional notes on existing boot-args, env toggles, or trade-offs.
+      label: Affected components & alternatives considered
+      description: Optional — note affected subsystems, existing boot-args, env toggles, or trade-offs.
+    validations:
+      required: false
+
+  - type: input
+    id: hardware_context
+    attributes:
+      label: Hardware / macOS context
+      description: Optional — GPU SKU, macOS version, and target application or workload.
+      placeholder: "e.g., RX 9070 XT, macOS 26.x, BootKC Full SIP"
+    validations:
+      required: false

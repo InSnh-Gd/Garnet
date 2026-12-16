@@ -70,10 +70,15 @@ struct MockDcn {
 	bool holdDetCurrent = false;
 	uint32_t rejectNextWrite = 0u;
 	bool clobberDigOnPhyDisable = true;
+	bool wedgeDeferredBlank = false;
+	uint32_t blankDeferredAttempts = 0u;
+	uint32_t blankImmediateAttempts = 0u;
 	uint32_t otgLockDelayPolls = 0u;
 	bool otgLockStuck = false;
 	uint32_t otgLockPollsRemaining = 0u;
 	uint32_t otgLockPollsSeen = 0u;
+	uint32_t otgLockDisabledMask = 0u;
+	uint32_t otgLockWrites[4] {};
 
 	// AUX state machine (DPCD native read/write over DP_AUX1)
 	uint8_t auxTx[20] {};
@@ -340,8 +345,8 @@ struct MockDcn {
 				uint32_t cur = regs.count(absDw) ? regs[absDw] : 0u;
 				if ((cur & 1u) != 0u) {
 					++otgLockPollsSeen;
-					if (otgLockStuck) {
-						return 1u; // LOCK=1, UPDATE_LOCK_STATUS=0 (stuck)
+					if (otgLockStuck || ((otgLockDisabledMask & (1u << p)) != 0u)) {
+						return 1u; // LOCK=1, UPDATE_LOCK_STATUS=0 (stuck or OTG disabled)
 					}
 					if (otgLockPollsRemaining > 0u) {
 						--otgLockPollsRemaining;
@@ -424,9 +429,11 @@ struct MockDcn {
 		}
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + p * rdna4modeset::kSeg2OtgStride) {
+				++otgLockWrites[p];
 				if (val & 1u) {
 					otgLockPollsRemaining = otgLockDelayPolls;
-					regs[absDw] = (otgLockStuck || otgLockDelayPolls > 0u) ? 0x00000001u : 0x00000101u;
+					const bool stuck = otgLockStuck || ((otgLockDisabledMask & (1u << p)) != 0u);
+					regs[absDw] = (stuck || otgLockDelayPolls > 0u) ? 0x00000001u : 0x00000101u;
 				} else {
 					otgLockPollsRemaining = 0u;
 					regs[absDw] = 0x00000000u;
@@ -453,6 +460,14 @@ struct MockDcn {
 			return true;
 		}
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db) {
+			if ((val & 1u) == 0u && wedgeDeferredBlank) {
+				if (((val >> 8) & 3u) != 0u) {
+					++blankDeferredAttempts;
+					regs[absDw] = val | 0x00010000u; // keep STATUS stuck under DIS_DEFER=2
+					return true;
+				}
+				++blankImmediateAttempts;
+			}
 			regs[absDw] = (val & 1u) ? (val | 0x00010000u) : (val & ~0x00010000u); // mirror STATUS
 			return true;
 		}
@@ -1648,6 +1663,47 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 0));
 			assert(mock.deniedWrites == 0u);
 		}
+
+		// Secondary 2:1 ODM combine (OTG2 fed by HUBP2 + HUBP3, with partner OTG3 disabled):
+		// a single programPlaneFormat(hw, 2, depth) updates BOTH HUBP2/CNVC2 and HUBP3/CNVC3
+		// under OTG2_MASTER_UPDATE_LOCK without touching disabled OTG3, whereas calling
+		// programPlaneFormat(hw, 3, depth) on disabled OTG3 fails with lock timeout.
+		{
+			MockDcn mock;
+			mock.otg = 2u;
+			mock.initLiveMiMonitor4k60();
+			mock.otgLockDisabledMask = (1u << 3u);
+			const uint32_t hb2 = 2u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb2 = 2u * rdna4modeset::kSeg2CnvcStride;
+			const uint32_t hb3 = 3u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb3 = 3u * rdna4modeset::kSeg2CnvcStride;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb2] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb2] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb3] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb3] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + 2u * rdna4modeset::kSeg2OdmStride] = 0xff320001u;
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 2u, 1));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] & 0x17fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] & 0x17fu) == 10u);
+			assert(mock.otgLockWrites[2] >= 2u && mock.otgLockWrites[3] == 0u);
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 2u, 0));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 8u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] & 0x7fu) == 8u);
+			assert(mock.otgLockWrites[3] == 0u);
+
+			// Passing partnerPipe (3) as OTG index fails on disabled OTG3.
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 3u, 1));
+			assert(mock.otgLockWrites[3] >= 2u);
+			assert(mock.deniedWrites == 0u);
+		}
 	}
 }
 
@@ -1906,10 +1962,21 @@ __attribute__((noinline)) void testPhysicalResolutionSwitch2kTo4k160AndDownsize(
 }
 
 __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
+	// Verify non-contiguous DCN 4.01 DSCCLK3_DTO_PARAM mapping (0x0045, never 0x006f OTG_PIXEL_RATE_DIV).
+	static_assert(rdna4modeset::seg1DscClkDtoParam(0u) == 0x006cu, "DSCCLK0_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(1u) == 0x006du, "DSCCLK1_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(2u) == 0x006eu, "DSCCLK2_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(3u) == 0x0045u, "DSCCLK3_DTO_PARAM");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(3u) != rdna4modeset::kSeg1OtgPixRateDiv,
+	              "DSCCLK3_DTO_PARAM must never alias OTG_PIXEL_RATE_DIV");
+	static_assert(rdna4modeset::seg1DscClkDtoParam(4u) == 0xFFFFFFFFu, "invalid DSC instance fails closed");
+
 	// Case A: pixClk > maxSinglePipeDppClk triggers 2:1 ODM combine on non-OTG0 (OTG2 + partner 3).
 	{
 		MockDcn mock;
 		initUefiGop2kScaledState(mock, 2u);
+		// Seed OTG0 DPDTO0_INT = 1 (bits [4:1]) to verify DSC3 enable/disable never clobbers OTG_PIXEL_RATE_DIV.
+		mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] = (1u << 1u);
 		const auto hw = mock.makeHw();
 		auto out = makeOut();
 		out.otg = 2u;
@@ -1958,11 +2025,17 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((2160u << 16) | 1920u));
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp1] == ((2160u << 16) | 1920u));
 
-		// Dual DSCC engines (DSC2 + DSC3) enabled with OPTC 2:1 combine + 21-seg DET split.
+		// Dual DSCC engines (DSC2 + DSC3) enabled with per-engine PIC_WIDTH = 1920, OPTC 2:1 combine + 21-seg DET split.
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 2u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl + 3u * rdna4modeset::kSeg2DscStride] & 1u) == 1u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + 2u * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dscc0Pps0 + 3u * rdna4modeset::kSeg2DscStride + 2u] & 0xFFFFu) == 1920u);
+		assert(mock.regs[kSeg1 + rdna4modeset::seg1DscClkDtoParam(2u)] == ((1u << 16u) | 1u));
+		assert(mock.regs[kSeg1 + rdna4modeset::kSeg1DscClk3DtoParam] == ((1u << 16u) | 1u));
+		// Sibling OTG0 DPDTO0_INT=1 in OTG_PIXEL_RATE_DIV (0x006f) must remain intact (never clobbered by DSC3).
+		assert(((mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] >> 1u) & 0xFu) == 1u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg2);
-		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == ((1u << 2u) | (1u << 3u)));
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2OptcMemCfg + odmB] == 0x50u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0HTimingCntl + ob] & 3u) == 1u);
 		assert(mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 3u * rdna4modeset::kSeg3MpccStride] == 3u);
 		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & 0x1fu) == 8u);
@@ -1980,6 +2053,8 @@ __attribute__((noinline)) void testOdmCombineSwitchTeardownAndNonOtg0() {
 		const auto rDrop = rdna4modeset::applyMode(
 			hw, out, dpcd, t2k60, kDispMax, kDppMax, true, true, false, 8u, 8u, -1, &geom1p);
 		assert(rDrop.status == rdna4modeset::kOk && !rDrop.odmCombined && !rDrop.rolledBack);
+		assert(mock.regs[kSeg1 + rdna4modeset::kSeg1DscClk3DtoParam] == 0u);
+		assert(((mock.regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv] >> 1u) & 0xFu) == 1u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == ((1440u << 16) | 2560u));
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dp0] == ((1440u << 16) | 2560u));
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] & 3u) == rdna4modeset::kOptcNumSeg1);
@@ -2599,6 +2674,71 @@ void testPconLinkPlanningAndClockCeiling() {
 	assert(pFrl120.tier != rdna4modeset::LinkTier::Unsupported && pFrl120.useDsc && pFrl120.bpc == 10u);
 }
 
+void testBlankDeferredFallbackAndDpDtoRestore() {
+	MockDcn mock;
+	mock.initLiveMiMonitor4k60();
+	mock.wedgeDeferredBlank = true;
+	// Simulate corrupted PHYPLL OTG0_PIXEL_RATE_CNTL (DP_DTO0_ENABLE=0, DIO_ERROR_COUNT=0x0fe2).
+	mock.regs[kSeg1 + rdna4modeset::kSeg1Otg0PixRateCntl + mock.otg * 4u] = 0x0fe20000u;
+
+	const auto dpcd = makeMiMonitorDpcd(0x1eu);
+	const auto out = makeOut();
+	const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u, 352000u, 1420000000ULL);
+	const auto ar = rdna4modeset::applyMode(
+	    mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+	    /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false, 10u, 10u);
+	assert(ar.status == rdna4modeset::kOk);
+	assert(mock.blankDeferredAttempts >= 1u && mock.blankImmediateAttempts >= 1u);
+	assert((mock.regs[kSeg1 + rdna4modeset::kSeg1Otg0PixRateCntl + mock.otg * 4u] & 0x1090u) == 0x1090u);
+}
+
+void testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf() {
+	using namespace rdna4modeset;
+	// Regression: dual 4K@160Hz (primary DP OTG0 + secondary HDMI OTG2 2:1 ODM HUBP2+HUBP3).
+	// When primary DP switches 4K@60 -> 4K@160 with single-head DML CRB values, OTG3_CONTROL is 0
+	// (HUBP3 is OPTC2's ODM partner), so applyMode MUST preserve BOTH DET2 and DET3 and trim
+	// DET0 / COMPBUF to stay within 21 segments instead of zeroing DET3.
+	auto runCase = [](uint32_t reqComp, uint32_t reqDet0, uint32_t expectComp, uint32_t expectDet0) {
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto hw = mock.makeHw();
+		const auto out = makeOut();
+		auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		// Live sibling secondary display on OTG2 in 2:1 ODM (HUBP2=7, HUBP3=7, OTG3 disabled).
+		mock.regs[kSeg2 + kSeg2Otg0Control + 2u * kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+		mock.regs[kSeg2 + kSeg2Otg0Control + 3u * kSeg2OtgStride] = 0u;
+		mock.regs[kSeg2 + kSeg2OptcDataSrcSel + 2u * kSeg2OdmStride] = (1u) | (2u << 16u) | (3u << 20u);
+		mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] = 0x00040101u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] = 0x00000606u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 1u] = 0u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] = 0x00000707u;
+		mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] = 0x00000707u;
+
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		geom.pitchPixels = 3840u;
+		geom.compbufSegs = reqComp;
+		geom.detSegsPrimary = reqDet0;
+		const auto res = applyMode(hw, out, dpcd, t4k160, 1900000u, 1800000u,
+		                           /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		                           10u, 10u, 1, &geom);
+		assert(res.status == kOk && !res.odmCombined);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] & rdna4det::kDetSizeMask) == 7u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 3u] & rdna4det::kDetSizeMask) == 7u);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] & rdna4det::kDetSizeMask) == expectDet0);
+		assert((mock.regs[kSeg2 + rdna4det::kSeg2CompbufCtrl] & rdna4det::kDetSizeMask) == expectComp);
+		assert(mock.deniedWrites == 0u && mock.maxLiveCrbSum <= rdna4det::kHardwareCrbBudgetSegs);
+	};
+
+	// (a) Single-head linear DML (comp=1, det0=20) clamps det0 to 6, keeping DET2=7 & DET3=7.
+	runCase(1u, 20u, 1u, 6u);
+	// (b) High compbuf request (comp=6, det0=15) trims compbuf down to 4 and det0 to kDisp2DetSegs (3).
+	runCase(6u, 15u, 4u, 3u);
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2626,6 +2766,8 @@ int main() {
 	testCrossMappedResizeAndOdmRollback();
 	testBoundedTrainingAndRollbackBudget();
 	testPconLinkPlanningAndClockCeiling();
+	testBlankDeferredFallbackAndDpDtoRestore();
+	testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

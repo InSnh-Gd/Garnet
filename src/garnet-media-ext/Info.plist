@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.5</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>5</string>
+	<string>30000</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>EXAppExtensionAttributes</key>
@@ -48,5 +48,9 @@
 			</dict>
 		</array>
 	</dict>
+	<key>GarnetDisplayVersion</key>
+	<string>0.3.0-alpha.0</string>
+	<key>GarnetChannel</key>
+	<string>cutting-edge</string>
 </dict>
 </plist>

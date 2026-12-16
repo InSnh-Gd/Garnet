@@ -320,12 +320,12 @@ inline LadderPowerPlan ladder_exit_power_plan(bool ladderOk,
 }
 
 // Minimum DET0 buffer time and VBLANK duration required to safely absorb GDDR6 UCLK
-// P-state switch blackouts (~150-250 us) without DMUB FAMS2 / DML2 watermark programming.
-// Representative RDNA4 timing budgets with 576 KiB DET0:
-//   4K@60Hz  (533.25 MHz, non-DSC): detBuf=288 us, vblank=465 us -> safe to unpin UCLK
-//   4K@160Hz (1479 MHz,   DSC):     detBuf=103 us, vblank=108 us -> requires UCLK pin / FAMS2
+// P-state switch blackouts (~400 us switch + prefetch/urgent latency) without DMUB FAMS2.
+// Without a valid Fams2ModeProof (including multi-display disarmed states), modes below
+// 600 us VBLANK (e.g. 462-465 us QHD/4K@60Hz) can underflow during concurrent VCN decode
+// and therefore hold UCLK pinned unless FAMS2 is proven active.
 constexpr uint32_t kUclkUnpinMinDetBufUs = 250u;
-constexpr uint32_t kUclkUnpinMinVblankUs = 350u;
+constexpr uint32_t kUclkUnpinMinVblankUs = 600u;
 constexpr uint32_t kDet0ExpandedBytes    = 9u * 65536u; // 576 KiB (9 x 64 KiB CRB segments)
 
 inline uint32_t det0_buffer_us(uint32_t detBytes, uint32_t hActive, uint32_t hTotal,
@@ -445,6 +445,15 @@ inline uint32_t gfx12_doorbell_dword_index(uint32_t qwordIndex) {
 
 inline uint32_t gfx12_cp_doorbell_range_reg(uint32_t qwordIndex) {
 	return (qwordIndex * 2u) << 2;
+}
+
+// CP_STAT bit 31 (CP_BUSY) remains asserted while the MES microcontroller is running.
+// Ignore bit 31 when polling CP idle with MES active; require all bits clear when MES is halted.
+constexpr uint32_t kCpStatMesBusyBit = 0x80000000u;
+
+constexpr bool cp_stat_is_idle(uint32_t cpStat, bool mesActive) {
+	const uint32_t effective = mesActive ? (cpStat & ~kCpStatMesBusyBit) : cpStat;
+	return effective == 0u;
 }
 
 }  // namespace rdna4pwr

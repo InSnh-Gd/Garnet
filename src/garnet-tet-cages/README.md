@@ -1,6 +1,6 @@
 # Garnet Tetrahedral Cages SDK
 
-C11 library and MSL 3.1+ compute shaders for ray tracing deforming triangle meshes via static per-tetrahedron micro-BLAS instancing.
+C library and MSL 3.1+ compute shaders for ray tracing deforming triangle meshes via static per-tetrahedron micro-BLAS instancing.
 
 ## Layout
 
@@ -19,7 +19,7 @@ The end-to-end macOS Metal 3/4 fixture lives in `src/garnet-metal/tests/test-met
 3. Each frame, deform only `cage_verts[0..cage_vert_count-1]` and dispatch `garnet_tet_update_instances` (or call `garnet_tet_build_metal_instances()` on CPU) with `plane_eps = GARNET_TET_DEFAULT_EPS` (`2.5e-6f`) to expand each deformed tetrahedron's 4 face planes outward and avoid grazing-ray cracks on shared faces.
 4. Rebuild the `MTLInstanceAccelerationStructureDescriptor` TLAS over the static micro-BLASes and trace normally.
 
-Deformed tetrahedra with determinant `<= min_det` (degenerate or inverted) fail closed: the C11 API returns `GARNET_TET_ERR_DEGENERATE` or `GARNET_TET_ERR_INVERTED`, and the MSL kernels mask the instance out (`mask = 0`) with a finite zero matrix while incrementing `degenerate_count`.
+Deformed tetrahedra with determinant `<= min_det` (degenerate or inverted) fail closed: the C API returns `GARNET_TET_ERR_DEGENERATE` or `GARNET_TET_ERR_INVERTED`, and the MSL kernels mask the instance out (`mask = 0`) with a finite zero matrix while incrementing `degenerate_count`.
 
 ## Mode Selection (RX 9060 XT Crossover)
 

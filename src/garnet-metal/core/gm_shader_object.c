@@ -1,5 +1,5 @@
 /*
- * gm_shader_object.c - Pure C11 VK_EXT_shader_object + VK_EXT_extended_dynamic_state3
+ * gm_shader_object.c - VK_EXT_shader_object + VK_EXT_extended_dynamic_state3
  * implementation with binary disk caching, linked-stage fallback, and dirty-tracked state.
  *
  * SPDX-License-Identifier: MIT
@@ -1105,6 +1105,51 @@ void gm_eds3_set_alpha_to_coverage(gm_eds3_state_t *st, bool enable) {
         st->alpha_to_coverage_enable = v;
         st->dirty_mask |= GM_EDS3_DIRTY_ALPHA_TO_COVERAGE;
     }
+}
+
+void gm_eds3_sync_from_pipeline(gm_eds3_state_t *st,
+                                uint32_t pass_color_count,
+                                uint32_t pso_color_count,
+                                const VkPipelineColorBlendAttachmentState *pso_blends,
+                                VkSampleCountFlagBits samples,
+                                uint32_t sample_mask,
+                                bool alpha_to_coverage) {
+    if (!st) return;
+    uint32_t nca = (pass_color_count > pso_color_count) ? pass_color_count : pso_color_count;
+    if (nca == 0u) nca = 1u;
+    if (nca > GM_EDS3_MAX_COLOR_ATTS) nca = GM_EDS3_MAX_COLOR_ATTS;
+    gm_eds3_set_color_attachment_count(st, nca);
+    static const VkColorBlendEquationEXT kIdentityEq = {
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+    };
+    for (uint32_t i = 0u; i < nca; ++i) {
+        if (pso_blends != NULL && i < pso_color_count) {
+            const VkPipelineColorBlendAttachmentState *b = &pso_blends[i];
+            gm_eds3_set_color_blend_enable(st, i, b->blendEnable != VK_FALSE);
+            VkColorBlendEquationEXT eq = {
+                .srcColorBlendFactor = b->srcColorBlendFactor,
+                .dstColorBlendFactor = b->dstColorBlendFactor,
+                .colorBlendOp = b->colorBlendOp,
+                .srcAlphaBlendFactor = b->srcAlphaBlendFactor,
+                .dstAlphaBlendFactor = b->dstAlphaBlendFactor,
+                .alphaBlendOp = b->alphaBlendOp,
+            };
+            gm_eds3_set_color_blend_equation(st, i, &eq);
+            gm_eds3_set_color_write_mask(st, i, b->colorWriteMask);
+        } else {
+            gm_eds3_set_color_blend_enable(st, i, false);
+            gm_eds3_set_color_blend_equation(st, i, &kIdentityEq);
+            gm_eds3_set_color_write_mask(st, i, 0u);
+        }
+    }
+    gm_eds3_set_rasterization_samples(st, samples ? samples : VK_SAMPLE_COUNT_1_BIT);
+    gm_eds3_set_sample_mask(st, sample_mask, 0xFFFFFFFFu);
+    gm_eds3_set_alpha_to_coverage(st, alpha_to_coverage);
 }
 
 uint32_t gm_eds3_flush(const gm_vk_device_t *vkd, VkCommandBuffer cmd, gm_eds3_state_t *st) {

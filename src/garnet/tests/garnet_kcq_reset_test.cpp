@@ -288,7 +288,7 @@ struct KcqModel {
     uint64_t submit_kcq(uint32_t slot) {
         if (globalHung || sess[slot].poisoned) return 0ull;
         const uint64_t seq = ++kcqEmitted;
-        rdna4native::g2::owner_note(kcqOwners, seq, static_cast<uint8_t>(slot), sess[slot].id, seq * 12u, 9u);
+        rdna4native::g2::owner_note(kcqOwners, seq, static_cast<uint16_t>(slot), sess[slot].id, seq * 12u, 9u);
         sess[slot].emittedKcq = seq;
         return seq;
     }

@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define GARNET_QP_DEFAULT_MAX_INFLIGHT 4u
+#define GARNET_QP_DEFAULT_MAX_INFLIGHT 8u
 #define GARNET_QP_COMPUTE_MAX_INFLIGHT 16u
 #define GARNET_QP_SERIAL_MAX_INFLIGHT  1u
 #define GARNET_QP_CAP                  32u
@@ -125,10 +125,8 @@ static inline uint64_t garnet_qp_final_defer_ns(int is_ws, int has_disp_copy_vk,
     return (elapsed < win) ? (win - elapsed) : 0u;
 }
 
-// Active scanout flip (RDNA4DF_ACTIVE) publishes frames asynchronously from the GPU
-// fence completion handler on the single FIFO Vulkan queue, so WindowServer's
-// commitAndWaitUntilSubmitted only needs waitUntilCompleted in fallback/non-active
-// scanout mode, on slotless late copies, or when forced via ws_completion_all.
+// Async WindowServer GPU completion helper: only waits for GPU completion when
+// DisplayPipe requires a synchronous DRAM fallback or ws_completion_all is set.
 static inline int garnet_qp_ws_needs_completion_wait(int is_ws, int no_ws_completion,
                                                      int ws_completion_all, int is_frame,
                                                      int scanout_active, int dlate) {

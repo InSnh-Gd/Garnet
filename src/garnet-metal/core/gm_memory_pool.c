@@ -1,5 +1,5 @@
 /*
- * gm_memory_pool.c - Pure C11 implementation of slab sub-allocator, dedicated
+ * gm_memory_pool.c - Implementation of slab sub-allocator, dedicated
  * DEVICE_LOCAL VRAM counter, fence-ordered deferred retirement, logical heap
  * allocator, MTLHeapTypeAutomatic VRAM vs cached-GTT routing, and NoCopy validation.
  */
@@ -247,6 +247,8 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     atomic_init(&p->heap_reserved, 0ull);
     atomic_init(&p->submitted_serial, 0ull);
     atomic_init(&p->completed_serial, 0ull);
+    atomic_init(&p->active_encode_cbs, 0u);
+    atomic_init(&p->abandoned_encode_watermark, 0ull);
 }
 
 void gm_memory_pool_set_poll_extra(gm_memory_pool_t *p, gm_pool_poll_fn fn, void *ctx) {
@@ -496,7 +498,7 @@ static void gm_pool_advance_completed_locked(gm_memory_pool_t *p) {
 uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p) {
     if (!p) return 0ull;
     pthread_mutex_lock(&p->serial_mu);
-    uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_acq_rel) + 1ull;
+    uint64_t ser = atomic_fetch_add_explicit(&p->submitted_serial, 1ull, memory_order_seq_cst) + 1ull;
     if (p->active_heap) {
         if (p->nactive == p->active_cap) {
             size_t nc = p->active_cap * 2u;
@@ -574,6 +576,67 @@ static void gm_memory_pool_complete_all_up_to(gm_memory_pool_t *p, uint64_t up_t
     pthread_mutex_unlock(&p->serial_mu);
 }
 
+void gm_memory_pool_encode_cb_begin(gm_memory_pool_t *p) {
+    if (!p) return;
+    atomic_fetch_add_explicit(&p->active_encode_cbs, 1u, memory_order_seq_cst);
+}
+
+void gm_memory_pool_encode_cb_end(gm_memory_pool_t *p, bool abandoned) {
+    if (!p) return;
+    if (abandoned) {
+        const uint32_t enc = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+        const uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+        const uint64_t cand = sub + (uint64_t)enc;
+        uint64_t cur_wm = atomic_load_explicit(&p->abandoned_encode_watermark, memory_order_seq_cst);
+        while (cand > cur_wm) {
+            if (atomic_compare_exchange_weak_explicit(&p->abandoned_encode_watermark, &cur_wm, cand,
+                                                      memory_order_seq_cst, memory_order_seq_cst)) {
+                break;
+            }
+        }
+    }
+    uint32_t cur = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(&p->active_encode_cbs, &cur, cur - 1u,
+                                                  memory_order_seq_cst, memory_order_seq_cst)) {
+            break;
+        }
+    }
+}
+
+uint64_t gm_memory_pool_retire_serial(const gm_memory_pool_t *p) {
+    if (!p) return 0ull;
+    /* Load active_encode_cbs BEFORE submitted_serial with seq_cst so a committing CB
+     * (which increments submitted_serial BEFORE decrementing active_encode_cbs) is
+     * always covered by sub + enc. */
+    const uint32_t enc = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    const uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    return sub + (uint64_t)enc;
+}
+
+uint64_t gm_memory_pool_idle_reap_limit(const gm_memory_pool_t *p, uint64_t completed) {
+    if (!p) return completed;
+    const uint64_t sub1 = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    const uint32_t enc  = atomic_load_explicit(&p->active_encode_cbs, memory_order_seq_cst);
+    const uint64_t sub2 = atomic_load_explicit(&p->submitted_serial, memory_order_seq_cst);
+    if (enc == 0u && sub1 == sub2 && completed >= sub2) {
+        const uint64_t wm = atomic_load_explicit(&p->abandoned_encode_watermark, memory_order_seq_cst);
+        if (wm > completed) return wm;
+    }
+    return completed;
+}
+
+void gm_bar0_wc_flush_after_memset(gm_vk_device_t *vkd, void *bar0_ptr, size_t size) {
+    gm_wc_sfence();
+    if (bar0_ptr && size >= sizeof(uint32_t)) {
+        volatile uint32_t *p32 = (volatile uint32_t *)bar0_ptr;
+        uint32_t drain = *p32;
+        (void)drain;
+    }
+    atomic_thread_fence(memory_order_seq_cst);
+    if (vkd) (void)gm_vk_note_hic_host_write(vkd);
+}
+
 void gm_memory_pool_account_logical(gm_memory_pool_t *p, int64_t delta_bytes) {
     if (!p || delta_bytes == 0) return;
     if (delta_bytes > 0) {
@@ -606,6 +669,7 @@ static bool gm_mem_type_is_device_local(const gm_vk_device_t *vkd, uint32_t mem_
 
 static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_t now_ns,
                                 gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
+    completed = gm_memory_pool_idle_reap_limit(p, completed);
     /* 0. Reclaim completed per-span deferred slab frees (without stalling whole slabs). */
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -673,6 +737,7 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
 
 static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
                                        gm_vk_destroy_list_t *dl, gm_retire_cb_list_t *cbs) {
+    completed = gm_memory_pool_idle_reap_limit(p, completed);
     bool freed_any = false;
     size_t keep_sd = 0u;
     for (size_t i = 0u; i < p->nslab_deferred; ++i) {
@@ -746,6 +811,150 @@ void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_
     gm_retire_cb_list_run(&cbs);
 }
 
+bool gm_memory_pool_oom_reclaim_ready(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local) {
+    if (!p || !p->vkd) return false;
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
+    gm_vk_destroy_list_t oom_dl = { 0 };
+    gm_retire_cb_list_t oom_cbs = { 0 };
+
+    gm_pool_poll_extra_unlocked(p);
+    uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    gm_mutex_lock(&p->pool_mu);
+    bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
+                                                  can_run_cbs ? &oom_cbs : NULL);
+    gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &oom_dl);
+    gm_retire_cb_list_run(&oom_cbs);
+    if (can_run_cbs && p->oom_flush_fn) {
+        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+            freed_ready = true;
+    }
+    return freed_ready;
+}
+
+bool gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local) {
+    if (!p || !p->vkd || gm_vk_is_quarantined(p->vkd))
+        return false;
+    if (gm_lock_tls()->depth != 0u) return false;
+
+    const gm_vk_dispatch_t *vk = &p->vkd->vk;
+    const bool can_fence_drain =
+        vk->create_fence && vk->destroy_fence && vk->queue_submit && vk->wait_for_fences &&
+        p->vkd->gfx_q != VK_NULL_HANDLE;
+    if (!can_fence_drain && (p->vkd->is_ws || !vk->device_wait_idle))
+        return false;
+
+    gm_mutex_lock(&p->pool_mu);
+    bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
+    gm_mutex_unlock(&p->pool_mu);
+    if (!has_pending && p->oom_flush_fn) {
+        uint64_t sub_cur = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        uint64_t comp_cur = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+        if (sub_cur > comp_cur) has_pending = true;
+    }
+    if (!has_pending) return false;
+
+    uint64_t sub = 0ull;
+    VkResult wr = VK_SUCCESS;
+    if (can_fence_drain) {
+        VkQueue queues[3];
+        VkFence fences[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+        uint32_t nq = 0u;
+        queues[nq++] = p->vkd->gfx_q;
+        if (p->vkd->async_compute_on && p->vkd->compute_q != VK_NULL_HANDLE &&
+            p->vkd->compute_q != p->vkd->gfx_q) {
+            queues[nq++] = p->vkd->compute_q;
+        }
+        if (p->vkd->async_transfer_on && p->vkd->transfer_q != VK_NULL_HANDLE &&
+            p->vkd->transfer_q != p->vkd->gfx_q &&
+            p->vkd->transfer_q != p->vkd->compute_q) {
+            queues[nq++] = p->vkd->transfer_q;
+        }
+
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        for (uint32_t i = 0u; i < nq; ++i) {
+            if (vk->create_fence(p->vkd->dev, &fi, NULL, &fences[i]) != VK_SUCCESS) {
+                for (uint32_t j = 0u; j < i; ++j)
+                    vk->destroy_fence(p->vkd->dev, fences[j], NULL);
+                return false;
+            }
+        }
+
+        /* Submit empty drain fences in canonical queue lock order, then unlock before waiting
+         * so concurrent threads are not blocked on queue locks and waits stay strictly bounded. */
+        uint32_t submitted_cnt = 0u;
+        VkResult sr = VK_SUCCESS;
+        gm_mutex_lock(&p->vkd->queue_mu);
+        pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+        pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+        sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        for (uint32_t i = 0u; i < nq; ++i) {
+            sr = vk->queue_submit(queues[i], 0u, NULL, fences[i]);
+            if (sr != VK_SUCCESS) break;
+            submitted_cnt++;
+        }
+        pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+        pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+        gm_mutex_unlock(&p->vkd->queue_mu);
+
+        if (sr != VK_SUCCESS) {
+            for (uint32_t i = submitted_cnt; i < nq; ++i)
+                vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+            if (sr == VK_ERROR_DEVICE_LOST) {
+                gm_vk_quarantine(p->vkd, sr);
+            } else if (submitted_cnt > 0u) {
+                const uint64_t wait_ns = gm_azero_drain_budget_ns(p->vkd->is_ws);
+                if (vk->wait_for_fences(p->vkd->dev, submitted_cnt, fences, VK_TRUE, wait_ns) == VK_SUCCESS) {
+                    for (uint32_t i = 0u; i < submitted_cnt; ++i)
+                        vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+                }
+            }
+            return false;
+        }
+
+        const uint64_t wait_ns = gm_azero_drain_budget_ns(p->vkd->is_ws);
+        wr = vk->wait_for_fences(p->vkd->dev, nq, fences, VK_TRUE, wait_ns);
+        if (wr == VK_SUCCESS) {
+            for (uint32_t i = 0u; i < nq; ++i)
+                vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+        } else {
+            if (wr == VK_ERROR_DEVICE_LOST) gm_vk_quarantine(p->vkd, wr);
+            /* Keep unresolved submitted fences leaked and fail closed without freeing retired BOs. */
+            return false;
+        }
+    } else {
+        /* Non-WindowServer fallback when fence/submit procs are unavailable in minimal dispatch. */
+        gm_mutex_lock(&p->vkd->queue_mu);
+        pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+        pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+        sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        wr = vk->device_wait_idle(p->vkd->dev);
+        pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+        pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+        gm_mutex_unlock(&p->vkd->queue_mu);
+        if (wr != VK_SUCCESS) {
+            if (wr == VK_ERROR_DEVICE_LOST) gm_vk_quarantine(p->vkd, wr);
+            return false;
+        }
+    }
+
+    gm_memory_pool_complete_all_up_to(p, sub);
+    gm_pool_poll_extra_unlocked(p);
+    uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    gm_vk_destroy_list_t oom_dl = { 0 };
+    gm_retire_cb_list_t oom_cbs = { 0 };
+    gm_mutex_lock(&p->pool_mu);
+    bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
+    gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &oom_dl);
+    gm_retire_cb_list_run(&oom_cbs);
+    if (p->oom_flush_fn) {
+        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+            freed_idle = true;
+    }
+    return freed_idle;
+}
+
 VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                               uint32_t mem_type,
                               uint64_t size,
@@ -769,6 +978,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     gm_vk_destroy_list_t dlist = { 0 };
     gm_retire_cb_list_t cbs = { 0 };
     gm_mutex_lock(&p->pool_mu);
+    const uint64_t ready_limit = gm_memory_pool_idle_reap_limit(p, completed);
     gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);
 
     /* 1. Try slab sub-allocation for small allocations (<= 256 KiB). */
@@ -777,7 +987,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
             gm_slab_t *s = &p->slabs[i];
             if (!s->active || s->mem_type != mem_type) continue;
             if (map_host && !s->mapped) continue;
-            if (s->ready_serial > completed) continue;
+            if (s->ready_serial > ready_limit) continue;
             uint64_t off = 0ull, span_id = 0ull;
             if (gm_heap_alloc_ext(&s->suballoc, size, size, align, &off, &span_id)) {
                 s->live_subs++;
@@ -794,7 +1004,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                 if (zero_fill && out->mapped) {
                     memset(out->mapped, 0, (size_t)size);
-                    if (s->is_device_local) gm_wc_sfence();
+                    if (s->is_device_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
                 }
                 gm_memory_pool_account_logical(p, (int64_t)size);
                 gm_mutex_unlock(&p->pool_mu);
@@ -886,7 +1096,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     out->mapped = s->mapped ? ((uint8_t *)s->mapped + off) : NULL;
                     if (zero_fill && out->mapped) {
                         memset(out->mapped, 0, (size_t)size);
-                        if (is_dev_local) gm_wc_sfence();
+                        if (is_dev_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
                     }
                     gm_memory_pool_account_logical(p, (int64_t)size);
                     gm_mutex_unlock(&p->pool_mu);
@@ -901,10 +1111,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         }
     }
 
-    /* 2. Try recycling a matching standalone block (ready_serial <= completed). */
+    /* 2. Try recycling a matching standalone block (ready_serial <= ready_limit). */
     for (size_t i = 0u; i < p->nrecycled; ++i) {
         gm_recycle_block_t *rb = &p->recycled[i];
-        if (rb->mem_type != mem_type || rb->ready_serial > completed) continue;
+        if (rb->mem_type != mem_type || rb->ready_serial > ready_limit) continue;
         if (rb->size < size || rb->size > size * 2ull) continue;
         if (map_host && !rb->mapped) continue;
 
@@ -922,7 +1132,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         p->nrecycled--;
         if (zero_fill && out->mapped) {
             memset(out->mapped, 0, (size_t)size);
-            if (out->is_device_local) gm_wc_sfence();
+            if (out->is_device_local) gm_bar0_wc_flush_after_memset(p->vkd, out->mapped, (size_t)size);
         }
         gm_memory_pool_account_logical(p, (int64_t)out->size);
         gm_mutex_unlock(&p->pool_mu);
@@ -949,59 +1159,13 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
     if (r != VK_SUCCESS) {
-        /* Reclaim ready recycled standalone blocks, empty slabs, and idle host-import
+        /* Reclaim ready recycled standalone blocks, empty slabs, and external OOM
          * caches before failing, then drain in-flight retirements via vkDeviceWaitIdle. */
-        gm_vk_destroy_list_t oom_dl = { 0 };
-        gm_retire_cb_list_t oom_cbs = { 0 };
-        gm_pool_poll_extra_unlocked(p);
-        uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-        gm_mutex_lock(&p->pool_mu);
-        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
-                                                      can_run_cbs ? &oom_cbs : NULL);
-        gm_mutex_unlock(&p->pool_mu);
-        gm_vk_destroy_list_run(p->vkd, &oom_dl);
-        gm_retire_cb_list_run(&oom_cbs);
-        if (can_run_cbs && p->oom_flush_fn) {
-            if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
-                freed_ready = true;
-        }
-        if (freed_ready) {
+        if (gm_memory_pool_oom_reclaim_ready(p, mem_type, is_dev_local)) {
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
-        if (r != VK_SUCCESS && p->vkd->vk.device_wait_idle && !gm_vk_is_quarantined(p->vkd) &&
-            can_run_cbs) {
-            gm_mutex_lock(&p->pool_mu);
-            bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
-            gm_mutex_unlock(&p->pool_mu);
-            if (has_pending) {
-                /* Hold all Vulkan queue locks in fixed canonical order across vkDeviceWaitIdle
-                 * so no concurrent vkQueueSubmit violates Vulkan external queue sync rules. */
-                gm_mutex_lock(&p->vkd->queue_mu);
-                pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
-                pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
-                uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
-                VkResult wr = p->vkd->vk.device_wait_idle(p->vkd->dev);
-                pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
-                pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
-                gm_mutex_unlock(&p->vkd->queue_mu);
-                if (wr == VK_SUCCESS) {
-                    gm_memory_pool_complete_all_up_to(p, sub);
-                    gm_pool_poll_extra_unlocked(p);
-                    uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-                    gm_mutex_lock(&p->pool_mu);
-                    bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
-                    gm_mutex_unlock(&p->pool_mu);
-                    gm_vk_destroy_list_run(p->vkd, &oom_dl);
-                    gm_retire_cb_list_run(&oom_cbs);
-                    if (p->oom_flush_fn) {
-                        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
-                            freed_idle = true;
-                    }
-                    if (freed_idle) {
-                        r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
-                    }
-                }
-            }
+        if (r != VK_SUCCESS && gm_memory_pool_oom_wait_idle(p, mem_type, is_dev_local)) {
+            r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
     }
     if (r != VK_SUCCESS) return r;
@@ -1017,7 +1181,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         }
         if (zero_fill) {
             memset(mapped, 0, (size_t)size);
-            if (is_dev_local) gm_wc_sfence();
+            if (is_dev_local) gm_bar0_wc_flush_after_memset(p->vkd, mapped, (size_t)size);
         }
     }
     if (is_dev_local)
@@ -1057,6 +1221,7 @@ static void gm_pool_push_retire_locked(gm_memory_pool_t *p, const gm_retire_item
 
 void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t retire_serial) {
     if (!p || !alloc || alloc->mem == VK_NULL_HANDLE) return;
+    gm_pool_poll_extra_unlocked(p);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
@@ -1209,6 +1374,7 @@ void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView vi
 void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
                                    uint64_t retire_serial) {
     if (!p || !cb) return;
+    gm_pool_poll_extra_unlocked(p);
     gm_retire_item_t it = {
         .retire_serial = retire_serial,
         .cb = cb,
@@ -1222,7 +1388,9 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
      * overtakes queued Vulkan handle destruction at the same or earlier serial. */
     gm_pool_push_retire_locked(p, &it, &dlist);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    if (retire_serial <= completed) {
+    const uint64_t ready_limit = gm_memory_pool_idle_reap_limit(p, completed);
+    if (retire_serial <= ready_limit || p->nretired >= 64u ||
+        p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
         const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
             ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
         gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);

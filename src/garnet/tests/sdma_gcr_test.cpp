@@ -32,7 +32,10 @@ void test_gcr_packet_and_guards(Suite &s) {
     s.check(rdna4_sdma_gcr_req(pkt) == RDNA4_SDMA_GCR_REQ_DWORDS, "emits 5 dwords");
     s.check(pkt[0] == RDNA4_SDMA_OP_GCR_REQ && pkt[1] == 0u && pkt[4] == 0u, "header and reserved words");
     const uint32_t decoded_cntl = (pkt[2] >> 16) | ((pkt[3] & 0x7u) << 16);
-    s.check(decoded_cntl == RDNA4_SDMA_GCR_CNTL, "GCR_CNTL bitfield split roundtrips exactly");
+    s.check(decoded_cntl == RDNA4_SDMA_GCR_CNTL && RDNA4_SDMA_GCR_CNTL == 0x0001C181u &&
+            pkt[2] == 0xC1810000u && pkt[3] == 0x00000001u &&
+            (RDNA4_SDMA_GCR_CNTL & ((1u << 4) | (1u << 5) | (1u << 9) | (1u << 10))) == 0u,
+            "GCR_CNTL encodes GFX12-clean 0x0001C181 across dw2/dw3 without deprecated GFX10/11 bits");
 
     // Mode-7 scalar roundtrip
     const uint64_t s_on = rdna4_scanout7_scalar(0x12345000ull, 1);
@@ -60,11 +63,21 @@ void test_gcr_packet_and_guards(Suite &s) {
     s.check(rdna4_gcr_src_reason(pool_hi, 0x1000u, vram, pool_a, pool_a_sz, pool_hi, pool_hi_sz) == kRDNA4GcrSrcOverlap,
             "source overlapping high pool refused");
 
-    // Packet length totals with and without GCR_REQ
-    s.check(rdna4_sdma_tiled_copy_dwords(1) == rdna4_sdma_tiled_copy_dwords(0) + RDNA4_SDMA_GCR_REQ_DWORDS,
-            "tiled copy adds 5 dwords for GCR");
-    s.check(rdna4_sdma_linear_copy_dwords(1) == rdna4_sdma_linear_copy_dwords(0) + RDNA4_SDMA_GCR_REQ_DWORDS,
-            "linear copy adds 5 dwords for GCR");
+    // Packet length totals with and without pre+post GCR_REQ
+    s.check(rdna4_sdma_tiled_copy_dwords(1) == rdna4_sdma_tiled_copy_dwords(0) + 2u * RDNA4_SDMA_GCR_REQ_DWORDS,
+            "tiled copy adds 10 dwords for pre+post GCR");
+    s.check(rdna4_sdma_linear_copy_dwords(1) == rdna4_sdma_linear_copy_dwords(0) + 2u * RDNA4_SDMA_GCR_REQ_DWORDS,
+            "linear copy adds 10 dwords for pre+post GCR");
+
+    // Batch headroom accounting for pre-GCR_REQ + COPY_LINEAR * maxOps + post-GCR_REQ + FENCE
+    static const uint32_t kRingDws[] = {64u, 128u, 256u, 1024u};
+    for (uint32_t ringDw : kRingDws) {
+        const uint32_t maxOps = rdna4_sdma_linear_batch_max_ops(ringDw);
+        const uint32_t usedDw = maxOps * RDNA4_SDMA_LINEAR_COPY_DWORDS +
+                                2u * RDNA4_SDMA_GCR_REQ_DWORDS + RDNA4_SDMA_FENCE_DWORDS;
+        s.check(maxOps >= 1u && usedDw <= (ringDw >= 128u ? ringDw / 2u : ringDw),
+                "linear batch max ops respects half-ring headroom with pre+post GCR_REQ");
+    }
 }
 
 }  // namespace

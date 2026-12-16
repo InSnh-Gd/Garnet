@@ -296,6 +296,10 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 	}
 	const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
 	const uint32_t effRefKhz = (refClkKhz > 0u) ? refClkKhz : 50000u;
+	const uint32_t effHTotal = (hTotal > 0u) ? hTotal : vpW;
+	uint64_t perLineVal = (static_cast<uint64_t>(effHTotal) * effRefKhz) / pixClkKhz;
+	if (perLineVal == 0ull) perLineVal = 1ull;
+	if (perLineVal > 0x1fffu) perLineVal = 0x1fffu;
 
 	bool ok = true;
 	// 1. Surface pitch (pixels - 1; linear non-DCC META_PITCH = 0).
@@ -375,15 +379,15 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 		ok &= resizeWr(io, 2u, 0x0652u + hb, perLine);
 		ok &= resizeWr(io, 2u, kSeg2HubpReq0DrqLimit + hb, r.dstYDeltaDrqLimit & 0x7fffu);
 		ok &= resizeWr(io, 2u, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
-
-		if (dmlTtu) {
-			const rdna4det::Hw detHw = makeDetHwAdapter(&io);
-			ok &= rdna4det::program_hubp_ttu(detHw, pipe, *dmlTtu);
-		}
 	} else {
-		// Conservative fallback floor when DML2.1 solve is unavailable.
+		// Timing-derived fallback when DML 2.1 solved registers are unavailable.
 		const uint32_t curReq = resizeRd(io, 2u, kSeg2Hubp0ReqSizeCfg + hb);
 		const uint32_t nextReq = (curReq != 0u && curReq != 0xffffffffu) ? curReq : kConservativeReqSizeCfg;
+		const uint32_t chunkCode = (nextReq >> 8) & 0x7u;
+		const uint32_t drqExp = (chunkCode >= 4u) ? 0u : 2u; // <32 KiB chunk uses 4x DRQ expansion
+		const uint32_t expMode = drqExp | (1u << 2) | (1u << 4) | (1u << 6);
+
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0ExpMode + hb, expMode);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0ReqSizeCfg + hb, nextReq);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0ReqSizeCfgC + hb, 0u);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0DebugDb + hb, kHubpDebugDbMissionMode);
@@ -391,20 +395,51 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 		const uint64_t refHBlank = (static_cast<uint64_t>(hBlankEnd) * effRefKhz) / pixClkKhz;
 		const uint32_t blank0 = ((vBlankEnd & 0x7fffu) << 16) |
 		                        static_cast<uint32_t>((refHBlank > 0x1fffu) ? 0x1fffu : refHBlank);
-		uint64_t refHTotal = ((static_cast<uint64_t>(hTotal) * effRefKhz) << 8) / pixClkKhz;
+		const uint32_t blank1 = (vpH << 2) & 0x3ffffu; // U16.2 min_dst_y_next_start
+		uint64_t refHTotal = ((static_cast<uint64_t>(effHTotal) * effRefKhz) << 8) / pixClkKhz;
+		if (refHTotal == 0ull) refHTotal = 1ull;
 		if (refHTotal > 0x1fffffu) refHTotal = 0x1fffffu;
 		uint64_t refToPix = (static_cast<uint64_t>(effRefKhz) << 19) / pixClkKhz;
 		if (refToPix == 0ull) refToPix = 1ull;
 		if (refToPix > 0x1fffffu) refToPix = 0x1fffffu;
-		uint64_t perLineVal = (static_cast<uint64_t>(hTotal) * effRefKhz) / pixClkKhz;
-		if (perLineVal == 0ull) perLineVal = 1ull;
-		if (perLineVal > 0x1fffu) perLineVal = 0x1fffu;
+
+		const uint32_t dstYPreLines = (vBlankEnd >= 8u) ? 8u : ((vBlankEnd >= 2u) ? vBlankEnd : 2u);
+		const uint32_t prefetch = ((dstYPreLines << 2) << 24) | (1u << 19); // U6.2 dst_y_prefetch | U3.19 unity vratio
+		const uint32_t globalTtu =
+		    (static_cast<uint32_t>(perLineVal) & 0x00ffffffu) | (14u << 28); // QOS_LEVEL_FLIP = 14
 
 		ok &= resizeWr(io, 2u, 0x063bu + hb, blank0);
+		ok &= resizeWr(io, 2u, 0x063cu + hb, blank1);
 		ok &= resizeWr(io, 2u, 0x063du + hb, static_cast<uint32_t>(refHTotal));
+		ok &= resizeWr(io, 2u, 0x063eu + hb, 0u);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0Prefetch + hb, prefetch);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0PrefetchC + hb, 0u);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0Vblank0 + hb, 0u);
 		ok &= resizeWr(io, 2u, 0x0654u + hb, static_cast<uint32_t>(refToPix));
 		ok &= resizeWr(io, 2u, 0x0651u + hb, static_cast<uint32_t>(perLineVal));
 		ok &= resizeWr(io, 2u, 0x0652u + hb, static_cast<uint32_t>(perLineVal));
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0DrqLimit + hb, 0x7fffu);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
+	}
+
+	const rdna4det::Hw detHw = makeDetHwAdapter(&io);
+	if (dmlTtu) {
+		ok &= rdna4det::program_hubp_ttu(detHw, pipe, *dmlTtu);
+	} else {
+		const uint32_t reqsPerLine = (vpW + 63u) / 64u;
+		uint64_t refPerReq = ((static_cast<uint64_t>(effHTotal) * effRefKhz) << 10) /
+		                     (static_cast<uint64_t>(pixClkKhz) * static_cast<uint64_t>(reqsPerLine));
+		if (refPerReq == 0ull) refPerReq = 1ull;
+		if (refPerReq > 0x7fffffu) refPerReq = 0x7fffffu;
+		const uint64_t highWm64 = perLineVal * 4ull;
+		rdna4det::HubpTtuTiming fallbackTtu {};
+		fallbackTtu.qosLevelLowWm = 0u;
+		fallbackTtu.qosLevelHighWm = (highWm64 > 0x3fffu) ? 0x3fffu : static_cast<uint32_t>(highWm64);
+		fallbackTtu.refcycPerReqDelivery = static_cast<uint32_t>(refPerReq);
+		fallbackTtu.qosLevelFixed = 8u;
+		fallbackTtu.qosRampDisable = false;
+		fallbackTtu.refcycPerReqDeliveryPre = static_cast<uint32_t>(refPerReq);
+		ok &= rdna4det::program_hubp_ttu(detHw, pipe, fallbackTtu);
 	}
 	return ok;
 }
@@ -539,6 +574,34 @@ inline void disableOdmPartnerPipe(const ResizeIo &io, uint32_t partnerPipe) {
 	(void)resizeWr(io, 1u, kSeg1DppClk0DtoParam + partnerPipe, 0u);
 }
 
+// DCN 4.01 OPTC_MEMORY_CONFIG.OPTC_MEM_SEL bank allocation:
+// Each OPP pipe i owns 2 ODM_MEM banks (2048 px each): bit (i*2) = first preferred, bit (i*2+1) = second.
+// 1:1 bypass uses 0 (no ODM_MEM); 2:1 combine uses 2 banks for hActive<=4096 and 4 banks for >4096.
+inline uint32_t odmMemoryConfigMask(uint32_t primaryPipe, uint32_t partnerPipe,
+                                    bool enableCombine, uint32_t hActive) {
+	if (!enableCombine || primaryPipe >= rdna4det::kNumPipes || partnerPipe >= rdna4det::kNumPipes ||
+	    partnerPipe == primaryPipe || hActive == 0u) {
+		return 0u;
+	}
+	const uint32_t totalRequired = ((hActive + 4095u) / 4096u) * 2u;
+	uint32_t mask = (1u << (primaryPipe * 2u)) | (1u << (partnerPipe * 2u));
+	if (totalRequired > 2u) {
+		mask |= (2u << (primaryPipe * 2u)) | (2u << (partnerPipe * 2u));
+	}
+	return mask;
+}
+
+// DCN 4.01 OPTC_WIDTH_CONTROL: bits [12:0] = OPTC_SEGMENT_WIDTH (pixels per OPP segment),
+// bits [28:16] = OPTC_DSC_SLICE_WIDTH (pixels per horizontal DSC slice when DSC is active).
+inline uint32_t optcWidthControlValue(uint32_t segmentWidthPx, bool dscEnabled,
+                                      uint32_t dscSliceWidthPx) {
+	uint32_t v = segmentWidthPx & 0x1fffu;
+	if (dscEnabled && dscSliceWidthPx > 0u) {
+		v |= (dscSliceWidthPx & 0x1fffu) << 16u;
+	}
+	return v;
+}
+
 // Program MPCC/MPC_OUT/OPTC/OTG_H_TIMING_CNTL for 2:1 ODM combine or 1:1 bypass.
 // Caller must already hold OTG_MASTER_UPDATE_LOCK (or OTG stopped).
 inline bool programOdmTopologyLocked(const ResizeIo &io,
@@ -551,10 +614,15 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
                                      bool dscEnabled,
                                      uint32_t dscSlicesTotal,
                                      uint32_t dscSliceChunkBytes) {
+	(void)dscSliceChunkBytes;
 	if (otg >= rdna4det::kNumPipes || primaryPipe >= rdna4det::kNumPipes ||
 	    hActive == 0u || vActive == 0u || hActive > 0x3fffu || vActive > 0x3fffu) {
 		return false;
 	}
+	if (dscEnabled && (dscSlicesTotal == 0u || (hActive % dscSlicesTotal) != 0u)) {
+		return false;
+	}
+	const uint32_t sliceWidthPx = dscEnabled ? (hActive / dscSlicesTotal) : 0u;
 	const uint32_t odmOff = otg * 0x0010u;
 	const uint32_t otgOff = otg * 0x0080u;
 	const uint32_t m0 = primaryPipe * kSeg3MpccStride;
@@ -577,9 +645,7 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 			return false;
 		}
 		const uint32_t segWidth = hActive / 2u;
-		const uint32_t slicesPerOpp = dscEnabled ? (dscSlicesTotal / 2u) : 0u;
-		const uint32_t optcSeg = dscEnabled ? (slicesPerOpp * dscSliceChunkBytes) : segWidth;
-		if (optcSeg == 0u || optcSeg > 0x1fffu) return false;
+		if (segWidth == 0u || segWidth > 0x1fffu) return false;
 
 		const uint32_t m1 = partnerPipe * kSeg3MpccStride;
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + m1, partnerPipe);
@@ -591,12 +657,11 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 
 		optcSrc = kOptcNumSeg2 | ((primaryPipe & 0xfu) << 16) | ((partnerPipe & 0xfu) << 20) |
 		          (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		optcWid = (optcSeg & 0x1fffu) | ((optcSeg & 0x1fffu) << 16);
-		optcMem = (1u << primaryPipe) | (1u << partnerPipe);
+		optcWid = optcWidthControlValue(segWidth, dscEnabled, sliceWidthPx);
+		optcMem = odmMemoryConfigMask(primaryPipe, partnerPipe, true, hActive);
 		hDiv = 1u; // 2 pixels/clock
 	} else {
-		const uint32_t optcSeg = dscEnabled ? (dscSlicesTotal * dscSliceChunkBytes) : hActive;
-		if (optcSeg == 0u || optcSeg > 0x1fffu) return false;
+		if (hActive > 0x1fffu) return false;
 		if (partnerPipe < rdna4det::kNumPipes && partnerPipe != primaryPipe) {
 			const uint32_t m1 = partnerPipe * kSeg3MpccStride;
 			ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + m1, kMpccSrcNone);
@@ -607,8 +672,8 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 		}
 		optcSrc = kOptcNumSeg1 | ((primaryPipe & 0xfu) << 16) | (kOptcSegSrcNone << 20) |
 		          (kOptcSegSrcNone << 24) | (kOptcSegSrcNone << 28);
-		optcWid = optcSeg & 0x1fffu;
-		optcMem = (1u << primaryPipe);
+		optcWid = optcWidthControlValue(hActive, dscEnabled, sliceWidthPx);
+		optcMem = 0u;
 		hDiv = 0u; // 1 pixel/clock
 	}
 

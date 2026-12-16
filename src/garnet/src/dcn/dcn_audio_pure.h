@@ -672,6 +672,77 @@ inline bool programWallDto(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
 	return hw.wrSeg1(hw.cookie, kSeg1AudioDto0Phase, kAudioDtoPhase100Hz);
 }
 
+// Check whether the shared DCCG audio wall-clock DTO still targets `out`
+// (another active display head may have re-aimed DCCG_AUDIO_DTO_SOURCE).
+inline bool wallDtoMatches(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                           uint64_t pixelClockHz) {
+	if (!hw.rdSeg1 || !out.found) return false;
+	const uint32_t src = hw.rdSeg1(hw.cookie, kSeg1AudioDtoSource);
+	if (src == 0xffffffffu) return false;
+	if (out.isDp) {
+		if (hw.dpDtoSourceClockKhz == 0u) return false;
+		if ((src & kAudioDtoSelMask) != kAudioDtoSelDp1) return false;
+		const uint32_t mod = hw.rdSeg1(hw.cookie, kSeg1AudioDto1Module);
+		const uint32_t phase = hw.rdSeg1(hw.cookie, kSeg1AudioDto1Phase);
+		return mod == hw.dpDtoSourceClockKhz * 10u && phase == kAudioDtoPhase100Hz;
+	}
+	const uint64_t module = pixelClockHz / 100u;
+	if (module == 0u || module > 0xffffffffull) return false;
+	if ((src & kAudioDtoSelMask) != 0u) return false;
+	if ((src & kAudioDto0SourceMask) != (out.otg & kAudioDto0SourceMask)) return false;
+	const uint32_t mod = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Module);
+	const uint32_t phase = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Phase);
+	return mod == static_cast<uint32_t>(module) && phase == kAudioDtoPhase100Hz;
+}
+
+struct LiveAudioKey {
+	bool active { false };
+	bool azaliaProgrammed { false };
+	bool isDp { false };
+	bool isHpo { false };
+	uint32_t dig { 0u };
+	uint32_t hpoStreamEnc { 0u };
+	uint32_t endpoint { 0u };
+	uint32_t sampleRateHz { 0u };
+	uint8_t channels { 0u };
+	uint8_t bitsPerSample { 0u };
+	uint8_t speakerAlloc { 0u };
+	uint8_t dpLinkRateCode { 0u };
+	uint64_t pixelClockHz { 0u };
+};
+
+inline AudioConfig resolveEffectiveAudioConfig(const rdna4aux::ActiveOutput &out,
+                                               const EdidAudioCaps &caps,
+                                               const AudioConfig *overrideCfg) {
+	if (overrideCfg) return *overrideCfg;
+	AudioConfig cfg {};
+	cfg.sampleRateHz = choosePreferredSampleRate(caps);
+	cfg.channels = (caps.maxChannels >= 2u && caps.maxChannels <= 8u) ? caps.maxChannels : 2u;
+	// The HDA shared-memory HAL path supplies S16 frames, so keep the
+	// IEC 60958 word length in lockstep even if the sink accepts more.
+	cfg.bitsPerSample = 16u;
+	cfg.speakerAlloc = caps.speakerAlloc ? caps.speakerAlloc : 0x01u;
+	cfg.endpoint = selectEndpointForOutput(out);
+	return cfg;
+}
+
+inline bool liveAudioMatches(const LiveAudioKey &live, const rdna4aux::ActiveOutput &out,
+                             const AudioConfig &cfg, uint64_t pixelClockHz,
+                             uint8_t dpLinkRateCode, bool needAzalia) {
+	if (!live.active || !out.found) return false;
+	if (needAzalia && !live.azaliaProgrammed) return false;
+	if (live.isDp != out.isDp || live.isHpo != out.isHpo || live.dig != out.dig) return false;
+	if (out.isHpo && live.hpoStreamEnc != out.hpoStreamEnc) return false;
+	if (live.endpoint != cfg.endpoint || live.sampleRateHz != cfg.sampleRateHz ||
+	    live.channels != cfg.channels || live.bitsPerSample != cfg.bitsPerSample ||
+	    live.speakerAlloc != cfg.speakerAlloc) {
+		return false;
+	}
+	if (live.pixelClockHz != pixelClockHz) return false;
+	if (out.isDp && live.dpLinkRateCode != dpLinkRateCode) return false;
+	return true;
+}
+
 // Program DCN 4.01 Azalia endpoint + AFMT + DP/HDMI audio transport for the active output.
 // Preserves all non-audio bits in DP_SEC_CNTL (DSC PPS, HDR10 GSP0/GSP3, VRR GSP4/GSP5).
 inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
@@ -684,18 +755,7 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 		return res;
 	}
 
-	AudioConfig cfg {};
-	if (overrideCfg) {
-		cfg = *overrideCfg;
-	} else {
-		cfg.sampleRateHz = choosePreferredSampleRate(caps);
-		cfg.channels = (caps.maxChannels >= 2u && caps.maxChannels <= 8u) ? caps.maxChannels : 2u;
-		// The HDA shared-memory HAL path supplies S16 frames, so keep the
-		// IEC 60958 word length in lockstep even if the sink accepts more.
-		cfg.bitsPerSample = 16u;
-		cfg.speakerAlloc = caps.speakerAlloc ? caps.speakerAlloc : 0x01u;
-		cfg.endpoint = selectEndpointForOutput(out);
-	}
+	const AudioConfig cfg = resolveEffectiveAudioConfig(out, caps, overrideCfg);
 	if (!isSupportedSampleRate(cfg.sampleRateHz) || cfg.endpoint >= kMaxAzaliaEndpoints) {
 		return res;
 	}

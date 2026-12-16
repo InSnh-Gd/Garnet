@@ -174,10 +174,11 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
           enableRes.enabled
           && (agentPlist?["Label"] as? String) == GarnetPaths.vulkanEnvAgentLabel
           && (agentPlist?["ProgramArguments"] as? [String]) == [GarnetPaths.selfContainedCLIPath, "vulkan", "apply-session-env"])
-    check("Vulkan enable sets VK_DRIVER_FILES, VK_ICD_FILENAMES, LIBVULKAN_PATH, and GARNET_WSI_PRESENT_MODE",
+    check("Vulkan enable sets VK_DRIVER_FILES, VK_ICD_FILENAMES, LIBVULKAN_PATH, VK_ADD_IMPLICIT_LAYER_PATH, and GARNET_WSI_PRESENT_MODE",
           runner.launchctlEnv["VK_DRIVER_FILES"] == GarnetPaths.vulkanICDPath
           && runner.launchctlEnv["VK_ICD_FILENAMES"] == GarnetPaths.vulkanICDPath
           && runner.launchctlEnv["LIBVULKAN_PATH"] == GarnetPaths.vulkanLoaderDylibPath
+          && runner.launchctlEnv["VK_ADD_IMPLICIT_LAYER_PATH"] == GarnetPaths.vulkanImplicitLayerDir
           && runner.launchctlEnv["GARNET_WSI_PRESENT_MODE"] == "iosurface")
     check("Vulkan enable reports Steam restart advisory when steam_osx is running",
           enableRes.steamRunning && enableRes.steamRestartAdvisory != nil)
@@ -427,9 +428,22 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
 
     // 5b. T4b when wineloader enforces Hardened Runtime without allow-dyld-environment-variables (CrossOver 26)
     runner.allowDyldEntitlement = false
+    let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)
+    var missingBridgeThrew = false
+    do {
+        _ = try VulkanRoutingManager.buildCXRootMirror(crossOverAppURL: cxAppURL, env: env)
+    } catch VulkanRoutingError.notFound(let msg) {
+        missingBridgeThrew = msg.contains(GarnetPaths.vulkanMvkBridgeDylibPath)
+    }
+    check("buildCXRootMirror fails closed with actionable error when MoltenVK bridge is absent (no dangling symlink)",
+          missingBridgeThrew && !fm.fileExists(atPath: mirrorURL.path))
+
+    let sandboxBridgeURL = env.url(forSystemPath: GarnetPaths.vulkanMvkBridgeDylibPath)
+    try fm.createDirectory(at: sandboxBridgeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("garnet-mvk-bridge\n".utf8).write(to: sandboxBridgeURL)
+
     let t4bRes = try VulkanRoutingManager.enableBottle(nameOrPath: "Win11DX11", env: env)
     let t4bConf = try String(contentsOf: cxConfURL, encoding: .utf8)
-    let mirrorURL = VulkanRoutingManager.cxRootMirrorURL(env: env)
     let swappedMvkTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libMoltenVK.dylib"))
     let siblingLibTarget = VulkanRoutingManager.readSymlinkTarget(at: mirrorURL.appendingPathComponent("lib64/libwine.1.dylib"))
     let stockMvkBytes = try Data(contentsOf: cxShared.appendingPathComponent("lib64/libMoltenVK.dylib"))

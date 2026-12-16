@@ -280,6 +280,36 @@ static void test_versions_and_paths(void) {
     assert(garnet_glir_format_paths(32023u, GARNET_BITCODE_TYPE_GLCOREIR,
                                     tiny, sizeof tiny, plug_path, sizeof plug_path) == -1);
     assert(tiny[0] == '\0' && plug_path[0] == '\0');
+
+    /* Path-based LLVM version extraction and ordered deduplicated probe list. */
+    uint32_t parsed = 0u;
+    assert(garnet_glir_parse_version_from_path(
+               "/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32025/Libraries/libLLVM.dylib",
+               &parsed) == 1 && parsed == 32025u);
+    assert(garnet_glir_parse_version_from_path(
+               "/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/PlugIns/libGLDPlugin32024.dylib",
+               &parsed) == 1 && parsed == 32024u);
+    assert(garnet_glir_parse_version_from_path(
+               "/System/iOSSupport/System/Library/Frameworks/OpenGLES.framework/Libraries/libGLVMPlugin32026.dylib",
+               &parsed) == 1 && parsed == 32026u);
+    assert(garnet_glir_parse_version_from_path("32027", &parsed) == 1 && parsed == 32027u);
+    assert(garnet_glir_parse_version_from_path("Current", &parsed) == 0);
+    assert(garnet_glir_parse_version_from_path("42", &parsed) == 0);
+    assert(garnet_glir_parse_version_from_path(NULL, &parsed) == 0);
+
+    const uint32_t disc[3] = { 32025u, 32023u, 32025u };
+    uint32_t probed[GARNET_GLIR_MAX_PROBE_VERSIONS] = { 0u };
+    size_t np = garnet_glir_probe_versions(32024, disc, 3u, probed, GARNET_GLIR_MAX_PROBE_VERSIONS);
+    assert(np >= 4u && np <= GARNET_GLIR_MAX_PROBE_VERSIONS);
+    assert(probed[0] == 32025u && probed[1] == 32023u && probed[2] == 32024u);
+    for (size_t i = 0u; i < np; ++i) {
+        for (size_t j = i + 1u; j < np; ++j) {
+            assert(probed[i] != probed[j]);
+        }
+    }
+    uint32_t small_cap[2] = { 0u, 0u };
+    assert(garnet_glir_probe_versions(32024, disc, 3u, small_cap, 2u) == 2u);
+    assert(small_cap[0] == 32025u && small_cap[1] == 32023u);
 }
 
 static void test_lowering_lifecycle_and_disposal_order(void) {

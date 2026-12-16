@@ -39,6 +39,7 @@
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
+#include "dcn/dcn_display_pipe.h"
 
 #if !GARNET_BOOTKC_LATEBIND
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
@@ -108,30 +109,15 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
     const bool allowUhbr = uhbr_boot_arg_allowed();
     uint64_t maxPclk = 600000000ULL;
-    if (activeOut.found && !activeOut.isDp) {
-        rdna4fbprimary::hdmiNonFrlTimingLimits(
-            hdmiCaps.valid, hdmiCaps.maxTmdsClockKhz, &maxPclk, nullptr);
-    }
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
-    } else if (activeOut.found && !activeOut.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-               rdna4dcn::hdmiFrlPhyReady() &&
-               hdmiCaps.valid && hdmiCaps.isHdmi && hdmiCaps.hasHfVsdb &&
-               hdmiCaps.maxFrlRateCode > 0u) {
-        const uint8_t maxCode = (hdmiCaps.maxFrlRateCode <= 6u) ? hdmiCaps.maxFrlRateCode : 6u;
-        const rdna4hdmi::FrlRateSpec spec =
-            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-        if (maxDispClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(maxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (maxDppClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(maxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (frlMaxHz > maxPclk) maxPclk = frlMaxHz;
+    } else if (activeOut.found && !activeOut.isDp) {
+        const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
+            &maxPclk, nullptr, nullptr);
     }
     return maxPclk;
 }
@@ -198,7 +184,8 @@ rdna4_agdc_port_state make_primary_agdc_state(bool displayConnected,
                                               bool hdrActive, bool dscOn, uint16_t dscBppX16,
                                               uint8_t trainedLinkRate, uint8_t trainedLanes,
                                               const rdna4fbprimary::ModeTable &modes,
-                                              IODisplayModeID currentMode) {
+                                              IODisplayModeID currentMode,
+                                              bool desktopMetalBacked) {
     rdna4_agdc_port_state ps {};
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(edid, edidLen);
     const bool isDp = activeOut.found ? activeOut.isDp : isDpFallback;
@@ -237,6 +224,7 @@ rdna4_agdc_port_state make_primary_agdc_state(bool displayConnected,
     ps.colorimetry        = activeColor.colorimetry;
     ps.dynamic_range      = activeColor.dynamicRange;
     ps.dsc_bpp_x16        = dscOn ? dscBppX16 : 0u;
+    ps.desktop_metal_backed = desktopMetalBacked ? 1u : 0u;
     ps.max_pipes          = rdna4det::kNumPipes;
     return ps;
 }
@@ -267,9 +255,24 @@ bool AMDGarnetPrimaryFramebuffer::desktopMetalBackedLocked() const {
     return rdna4fbprimary::desktop_metal_accel_allowed(gate);
 }
 
+namespace {
+
+// Treat DisplayPipe as permanently disarmed only when adopted, disarmed, and NOT
+// in bounded WindowServer respawn soft-disarm (ws_rearm_pending). Re-checking
+// is_armed() after ws_rearm_pending()==false closes the init_fb_flow re-arm race
+// where armed transitions 0->1 just before ws_rearm_pending clears 1->0.
+bool runtime_disp_permanently_disarmed(bool runtimeHung) {
+    if (runtimeHung || !rdna4disp_pipe_adopted()) return false;
+    if (rdna4disp_is_armed()) return false;
+    if (rdna4disp_ws_rearm_pending()) return false;
+    return !rdna4disp_is_armed();
+}
+
+} // namespace
+
 void AMDGarnetPrimaryFramebuffer::syncAccelUnavailableLocked() {
     const bool runtimeHung = amdgpu::n1c_hung();
-    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    const bool runtimeDispDisarm = runtime_disp_permanently_disarmed(runtimeHung);
     rdna4fbprimary::AccelLatchState st { fAccelUnavailable, fAccelRuntimeDegraded };
     const bool changed = rdna4fbprimary::sync_accel_latch(
         &st, garnet_boot_accel_unavailable(), runtimeHung, runtimeDispDisarm);
@@ -290,6 +293,9 @@ void AMDGarnetPrimaryFramebuffer::syncAccelUnavailableLocked() {
         rdna4edidmodes::DetailedTiming tmp {};
         if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
             fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+        }
+        if (fCurrentDepth != 0 && !allow30BitLocked()) {
+            fCurrentDepth = 0;
         }
         publishActiveModeDimsLocked();
     }
@@ -428,8 +434,16 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fAudio.gateEnabled = rdna4audio::boot_arg_enabled(
         PE_parse_boot_argn("garnet-audio", &arg, sizeof(arg)), arg);
     arg = 1u;
-    fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(
-        PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg)), arg);
+    const bool vrrArgPresent = PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg));
+    fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(vrrArgPresent, arg);
+    fVrr.forceArm    = rdna4vrr::boot_arg_force_arm(vrrArgPresent, arg);
+    fVrrAttrEnabled  = false;
+    fVrrModeEnabled  = false;
+    arg = 1u;
+    fRotateAllowed = rdna4fbprimary::rotate_boot_arg_enabled(
+        PE_parse_boot_argn("garnet-rotate", &arg, sizeof(arg)), arg);
+    fTransform = rdna4fbprimary::kRotate0;
+    __atomic_store_n(&fTransformAtomic, rdna4fbprimary::kRotate0, __ATOMIC_RELEASE);
 
     arg = 1u;
     fDet0Allowed = rdna4pwr::det0_expand_enabled(
@@ -521,6 +535,13 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     setProperty(kIOFBRedGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
     setProperty(kIOFBGreenGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
     setProperty(kIOFBBlueGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
+    // Publish IOFBDependentID/Index before IOFramebuffer::start() so IOGraphicsFamily
+    // groups primary (index 0) and persistent secondary framebuffers (1..N)
+    // under one IOFBController for CoreDisplay cold boot and runtime hotplug.
+    setProperty("IOFBDependentID", pciRegId, 64);
+    setProperty("IOFBDependentIndex", static_cast<uint64_t>(0u), 32);
+    setProperty("IOFBTransform", static_cast<uint64_t>(fTransform), 32);
+    setProperty("Garnet,RotationDeg", static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(fTransform)), 32);
     // Arm the hardware cursor slot BEFORE super::start() so IOGraphicsFamily / WindowServer
     // see kIOHardwareCursorAttribute == 1 on initial probe (never falling back to SW cursor).
     (void)initCursorSlot(earlyDrv);
@@ -637,6 +658,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::enableController(void) {
         syncUclkWatchdog();
         drv->release();
     }
+    rdna4dcn::vblInvalidateOtg(activeOtg());
 
     RDNA4LOG("primary-fb: enableController ready (%ux%u mode=%d edid=%zu)",
              fConsoleW, fConsoleH, static_cast<int>(fCurrentMode), fEdidLen);
@@ -650,45 +672,23 @@ bool AMDGarnetPrimaryFramebuffer::isConsoleDevice(void) {
 void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
                              fActiveOutput.auxValid && fDpcdCaps.valid;
+    const bool canHdmiSwitch = fActiveOutput.found && !fActiveOutput.isDp;
     uint32_t synthArg = 1u;
-    const bool synth = canDpSwitch && rdna4fbprimary::synth_modes_enabled(
-        PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg);
+    const bool synth = rdna4fbprimary::mode_table_synth_enabled(
+        rdna4fbprimary::synth_modes_enabled(
+            PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg),
+        canDpSwitch, canHdmiSwitch);
 
-    uint64_t maxPixClkHz = 600000000ULL;
-    const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
-    const bool allowUhbr = uhbr_boot_arg_allowed();
-    const bool canHdmiFrlSwitch =
-        fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-        rdna4dcn::hdmiFrlPhyReady() &&
-        fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
-        fHdmiCaps.maxFrlRateCode > 0u;
-    if (canDpSwitch) {
-        maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true,
-            allowOdm, allowUhbr);
-    } else if (canHdmiFrlSwitch) {
-        const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
-        const rdna4hdmi::FrlRateSpec spec =
-            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-        if (fMaxDispClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (fMaxDppClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (frlMaxHz > maxPixClkHz) maxPixClkHz = frlMaxHz;
-    }
+    const uint64_t maxPixClkHz = compute_max_pixel_clock_hz(
+        fActiveOutput, fDpcdCaps, fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz);
 
     uint32_t sameSizeArg = 0u;
     const bool forceSameSize =
         PE_parse_boot_argn("garnet-same-size", &sameSizeArg, sizeof(sameSizeArg)) && sameSizeArg != 0u;
-    // Allow physical resolution switches on DP and active HDMI 2.1 FRL whenever the surface fits fConsoleLen;
-    // keep legacy HDMI TMDS and explicit garnet-same-size=1 locked to the boot console dimensions.
+    // Allow physical resolution switches on DP and HDMI whenever the surface fits fConsoleLen;
+    // keep explicit garnet-same-size=1 locked to the boot console dimensions.
     const bool sameSizeOnly = rdna4fbprimary::mode_table_same_size_only(
-        forceSameSize, canDpSwitch, canHdmiFrlSwitch);
+        forceSameSize, canDpSwitch, canHdmiSwitch);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const bool allow30 = allow30BitLocked();
     const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
@@ -968,7 +968,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     bool connected = false;
     bool clearDdcHdr = false;
     const bool runtimeHung = amdgpu::n1c_hung();
-    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    const bool runtimeDispDisarm = runtime_disp_permanently_disarmed(runtimeHung);
     const bool runtimeDegrade = runtimeHung || runtimeDispDisarm;
     __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(fFbLock);
@@ -1031,7 +1031,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelAvailable(GarnetDriver *driver) {
     if (fPci && driver && driver->pci() && driver->pci() != fPci) return;
 
     const bool runtimeHung = amdgpu::n1c_hung();
-    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    const bool runtimeDispDisarm = runtime_disp_permanently_disarmed(runtimeHung);
     bool shouldPublish = false;
     bool controllerUp = false;
     bool connected = false;
@@ -1169,6 +1169,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::getPixelInformation(IODisplayModeID displa
 IOReturn AMDGarnetPrimaryFramebuffer::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
     if (!displayMode || !depth || !fFbLock) return kIOReturnBadArgument;
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
+    if (fCurrentDepth != 0 && !allow30BitLocked()) {
+        fCurrentDepth = 0;
+    }
     *displayMode = fCurrentMode;
     *depth       = fCurrentDepth;
     IOLockUnlock(fFbLock);
@@ -1224,8 +1228,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 
     const bool targetIsHdr10 = rdna4fbprimary::modeIsHdr10(fModes, displayMode);
     const bool wantHdrReq    = targetIsHdr10 || fHdrMetaValid;
+    rdna4fbprimary::InstalledMode targetIm {};
+    const bool targetIsInstalled = rdna4fbprimary::installedModeForId(fModes, displayMode, &targetIm);
+    const bool targetWantsVrr = targetIsInstalled && targetIm.isVrr() &&
+                                fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
+    const uint32_t targetTransform = targetIsInstalled ? targetIm.rotateFlags() : fTransform;
+    const bool transformChanged = (targetTransform != fTransform);
+    const bool vrrModeChanged = (targetWantsVrr != fVrrModeEnabled);
 
-    if (displayMode == fCurrentMode && depth == fCurrentDepth && wantHdrReq == fHdrRequested) {
+    if (displayMode == fCurrentMode && depth == fCurrentDepth && wantHdrReq == fHdrRequested &&
+        !transformChanged && !vrrModeChanged) {
         IOLockUnlock(fFbLock);
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnSuccess;
@@ -1235,6 +1247,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     if (fDpmsBlanked) {
         fCurrentMode  = displayMode;
         fCurrentDepth = depth;
+        fTransform    = targetTransform;
+        __atomic_store_n(&fTransformAtomic, targetTransform, __ATOMIC_RELEASE);
+        fVrrModeEnabled = targetWantsVrr;
+        fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
         publishActiveModeDimsLocked();
         if (targetIsHdr10) {
             fHdrRequested = true;
@@ -1244,8 +1260,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
+        if (transformChanged) {
+            setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            setProperty("Garnet,RotationDeg",
+                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
+        }
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         rdna4disp_on_mode_change();
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
@@ -1254,7 +1276,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 
     const bool needLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
                                   fActiveOutput.found && fLinkBpc < 10u);
-    const bool depthOnly       = (displayMode == fCurrentMode && depth != fCurrentDepth && !needLinkUpgrade);
+    const bool depthOnly       = (displayMode == fCurrentMode && depth != fCurrentDepth &&
+                                  !needLinkUpgrade && !vrrModeChanged);
 
     // Pause HW VBL and drain callbacks, mark cursor for reprogram, and disarm FAMS2 before modeset.
     syncHardwareVbl(false);
@@ -1283,14 +1306,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
     }
 
-    // Propagate target mode's dynamicRange into fHdrRequested before applyHardwareModeLocked()
-    // so HDMI modeset planning sees wantHdr accurately; roll back on failure.
+    // Propagate target mode's dynamicRange, VRR intent, and rotation before applyHardwareModeLocked()
+    // so modeset and post-mode VRR/FAMS2 arbitration see target intent; roll back on failure.
     const bool prevHdrRequested = fHdrRequested;
+    const bool prevVrrMode      = fVrrModeEnabled;
+    const uint32_t prevTransform = fTransform;
     if (targetIsHdr10) {
         fHdrRequested = true;
     } else if (!fHdrMetaValid) {
         fHdrRequested = false;
     }
+    fVrrModeEnabled = targetWantsVrr;
+    fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
+    fTransform      = targetTransform;
+    __atomic_store_n(&fTransformAtomic, targetTransform, __ATOMIC_RELEASE);
 
     IOReturn rc = kIOReturnSuccess;
     {
@@ -1342,7 +1371,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
 
         // Check OPTC underflow immediately post-modeset; pin UCLK and disarm FAMS2 if tripped.
         const uint32_t otg = activeOtg();
@@ -1361,15 +1391,30 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
             }
         }
     } else {
-        fHdrRequested = prevHdrRequested;
+        fHdrRequested   = prevHdrRequested;
+        fVrrModeEnabled = prevVrrMode;
+        fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
+        fTransform      = prevTransform;
+        __atomic_store_n(&fTransformAtomic, prevTransform, __ATOMIC_RELEASE);
     }
+    const uint32_t finalTransform = fTransform;
     IOLockUnlock(fFbLock);
 
     syncHardwareVbl(true, drv);
     scheduleVblTimerIfEnabled();
+    if (rc == kIOReturnSuccess && finalTransform != 0u) {
+        suspendCursorForDpms(drv);
+    } else if (rc == kIOReturnSuccess && prevTransform != 0u && finalTransform == 0u) {
+        restoreCursorAfterDpms(drv);
+    }
     drv->release();
 
     if (rc == kIOReturnSuccess) {
+        if (transformChanged) {
+            setProperty("IOFBTransform", static_cast<uint64_t>(finalTransform), 32);
+            setProperty("Garnet,RotationDeg",
+                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(finalTransform)), 32);
+        }
         if (agdcSnap.valid) {
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
@@ -1432,7 +1477,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getTimingInfoForDisplayMode(IODisplayModeI
     info->flags = kIODetailedTimingValid;
     auto &d = info->detailedInfo.v2;
     if (isInstalled) {
-        if (im.isScaled()) {
+        if (im.isScaled() || im.isRotated()) {
             info->flags |= kIOScalingInfoValid;
         }
         info->appleTimingID               = im.appleTimingId ? im.appleTimingId : kIOTimingIDInvalid;
@@ -1545,10 +1590,21 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
-                                   fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    bool hdmiDscCap = false;
+    if (fActiveOutput.found && !fActiveOutput.isDp) {
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
+            nullptr, nullptr, &hdmiDscCap);
+    }
+    vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
+                                    fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
+                                   hdmiDscCap;
     vcaps.allowScaledModes       = desktopMetal && fModes.allowScaledModes;
     vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
+    vcaps.allowRotate            = vcaps.allowScaledModes && fRotateAllowed;
+    vcaps.allowVrr               = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
 
     ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
     consW = fModes.consoleWidth;
@@ -1582,7 +1638,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
             modeDesc->info.flags |= kDisplayModeNativeFlag;
         }
         modeDesc->timingInfo.flags |= kIODetailedTimingValid;
-        if (validated.isScaled()) {
+        if (validated.isScaled() || validated.isRotated()) {
             modeDesc->timingInfo.flags |= kIOScalingInfoValid;
         } else {
             modeDesc->timingInfo.flags &= ~kIOScalingInfoValid;
@@ -1593,9 +1649,23 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
 
 IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     if (!fFbLock) return kIOReturnNotReady;
+    struct SetTimingsScratch {
+        rdna4_agdc_port_state agdcSnap;
+        uint16_t acceptedSrcIdx[rdna4fbprimary::kMaxInstalledModes];
+        IODetailedTimingInformationV2 tLocal;
+    };
+    struct ScopedSetTimingsScratch {
+        SetTimingsScratch *ptr { nullptr };
+        ~ScopedSetTimingsScratch() {
+            if (ptr) IOFree(ptr, sizeof(SetTimingsScratch));
+        }
+    } scGuard { static_cast<SetTimingsScratch *>(IOMalloc(sizeof(SetTimingsScratch))) };
+    if (!scGuard.ptr) return kIOReturnNoMemory;
+    bzero(scGuard.ptr, sizeof(SetTimingsScratch));
+    rdna4_agdc_port_state &agdcSnap = scGuard.ptr->agdcSnap;
+
     if (!array) {
         bool resetCurrent = false;
-        rdna4_agdc_port_state agdcSnap {};
         IOLockLock(fFbLock);
         rdna4fbprimary::clearInstalledModes(fModes);
         rdna4edidmodes::DetailedTiming curTmp {};
@@ -1606,7 +1676,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
             agdcSnap = make_primary_agdc_state(
                 fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
                 fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+                desktopMetalBackedLocked());
+        }
+        if (fCurrentDepth != 0 && !allow30BitLocked()) {
+            fCurrentDepth = 0;
         }
         const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
         publishActiveModeDimsLocked();
@@ -1624,8 +1698,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
 
     bool sawAny = false;
     bool resetCurrent = false;
-    rdna4_agdc_port_state agdcSnap {};
-    uint16_t acceptedSrcIdx[rdna4fbprimary::kMaxInstalledModes];
+    uint16_t (&acceptedSrcIdx)[rdna4fbprimary::kMaxInstalledModes] = scGuard.ptr->acceptedSrcIdx;
     for (size_t k = 0u; k < rdna4fbprimary::kMaxInstalledModes; ++k) acceptedSrcIdx[k] = 0xFFFFu;
     size_t acceptedCount = 0u;
     const unsigned int n = array->getCount();
@@ -1655,10 +1728,21 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
-    vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
-                                   fDpcdCaps.valid && fDpcdCaps.dscSupported;
+    const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    bool hdmiDscCap = false;
+    if (fActiveOutput.found && !fActiveOutput.isDp) {
+        rdna4fbprimary::hdmiFrlTimingLimits(
+            fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
+            /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
+            nullptr, nullptr, &hdmiDscCap);
+    }
+    vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
+                                    fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
+                                   hdmiDscCap;
     vcaps.allowScaledModes       = desktopMetalBackedLocked() && fModes.allowScaledModes;
     vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
+    vcaps.allowRotate            = vcaps.allowScaledModes && fRotateAllowed;
+    vcaps.allowVrr               = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
 
     for (unsigned int i = 0u; i < n && i < 1024u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));
@@ -1672,7 +1756,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
         } else {
             continue;
         }
-        IODetailedTimingInformationV2 tLocal {};
+        IODetailedTimingInformationV2 &tLocal = scGuard.ptr->tLocal;
+        bzero(&tLocal, sizeof(tLocal));
         memcpy(&tLocal, static_cast<const uint8_t *>(d->getBytesNoCopy()) + v2Off, sizeof(tLocal));
         sawAny = true;
         if (i < 32u) {
@@ -1701,7 +1786,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
         agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
     }
     const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
     publishActiveModeDimsLocked();
@@ -1757,30 +1843,86 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
         IOLockUnlock(fFbLock);
 
+        const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
+            garnet_primary_fb_transitions_blocked(),
+            true);
         const bool goingOff = (next < 2u && prev >= 2u);
         const bool goingOn  = (next >= 2u && prev < 2u);
-        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
+        if (goingOff && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
 
         IOLockLock(fFbLock);
         const bool wasBlank = fDpmsBlanked;
         fPowerState = next;
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
-        const IOReturn rc = applyDpmsLocked(blank);
-        IOLockUnlock(fFbLock);
-        if (!blank && wasBlank && rc == kIOReturnSuccess) {
-            syncGammaForDisplayTransition(false);
+        IOReturn rc = kIOReturnSuccess;
+        if (hwAllowed) {
+            rc = applyDpmsLocked(blank);
+        } else {
+            fDpmsBlanked = blank;
+            __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         }
-        scheduleVblTimerIfEnabled();
-        syncUclkWatchdog();
-        syncHdrExitTimer();
-
-        if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
+        IOLockUnlock(fFbLock);
+        if (hwAllowed) {
+            if (!blank && wasBlank && rc == kIOReturnSuccess) {
+                syncGammaForDisplayTransition(false);
+            }
+            scheduleVblTimerIfEnabled();
+            syncUclkWatchdog();
+            syncHdrExitTimer();
+            if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
+        }
         return rc;
     }
 
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
     IOLockUnlock(fFbLock);
+
+    if (attribute == kIOFBVariableRefreshRate) {
+        GarnetDriver *drv = retainOwnerDriver();
+        bool wantVrr = false;
+        bool needWatchdog = false;
+        IOReturn rc = kIOReturnUnsupported;
+        IOLockLock(fFbLock);
+        if (rdna4vrr::vrrAttributeSetAllowed(fVrr.gateEnabled, fVrr.caps,
+                                             static_cast<uint64_t>(value), &wantVrr)) {
+            rc = applyVrrOsToggleLocked(drv, wantVrr, /*fromAttr=*/true, &needWatchdog);
+        }
+        IOLockUnlock(fFbLock);
+        if (drv) drv->release();
+        if (needWatchdog) syncUclkWatchdog();
+        return rc;
+    }
+
+    if (attribute == rdna4fbprimary::kFbAttrTransform) {
+        const uint32_t nextRot = static_cast<uint32_t>(value);
+        uint32_t prevRot = 0u;
+        bool allowed = false;
+        IOLockLock(fFbLock);
+        allowed = fRotateAllowed && desktopMetalBackedLocked();
+        if (allowed && rdna4fbprimary::rotate_flags_valid(nextRot)) {
+            prevRot = fTransform;
+            fTransform = nextRot;
+            __atomic_store_n(&fTransformAtomic, nextRot, __ATOMIC_RELEASE);
+        } else {
+            allowed = false;
+        }
+        IOLockUnlock(fFbLock);
+        if (!allowed) {
+            return rdna4fbprimary::rotate_flags_valid(nextRot) ? kIOReturnUnsupported : kIOReturnBadArgument;
+        }
+        setProperty("IOFBTransform", static_cast<uint64_t>(nextRot), 32);
+        setProperty("Garnet,RotationDeg",
+                    static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(nextRot)), 32);
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            if (nextRot != 0u) suspendCursorForDpms(drv);
+            else if (prevRot != 0u) restoreCursorAfterDpms(drv);
+            drv->release();
+        }
+        return kIOReturnSuccess;
+    }
 
     if (attribute == kIOFBHDRMetaDataAttribute) {
         if (!fHdrAdvOn) return fbSuperSetAttribute(this, attribute, value);
@@ -1796,7 +1938,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         if (hdrChanged) {
@@ -1811,7 +1954,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
     if (!fFbLock) return kIOReturnNotReady;
     if (attribute == kIOHardwareCursorAttribute) {
-        if (value) *value = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) ? 1u : 0u;
+        const bool hwCursorOk = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) &&
+                                (__atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE) == 0u);
+        if (value) *value = hwCursorOk ? 1u : 0u;
         return kIOReturnSuccess;
     }
     if (const char *gammaKey = gammaScalePropertyKey(attribute)) {
@@ -1832,6 +1977,23 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
+    if (attribute == kIOFBVariableRefreshRate) {
+        uint64_t vrrVal = 0ull;
+        const bool ok = rdna4vrr::vrrAttributeGet(
+            fVrr.gateEnabled, fVrr.caps, fVrr.osEnabled, fVrr.active, &vrrVal);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(vrrVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrTransform) {
+        const bool ok = fRotateAllowed && desktopMetalBackedLocked();
+        const uint32_t curRot = fTransform;
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(curRot);
+        return kIOReturnSuccess;
+    }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttribute(this, attribute, value);
 }
@@ -1847,14 +2009,27 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         const bool wasBlank = fDpmsBlanked;
         fConnPower = static_cast<uint32_t>(value);
         const bool blank = !rdna4dpms::should_be_on(fPowerState, fConnPower);
-        const IOReturn rc = applyDpmsLocked(blank);
-        IOLockUnlock(fFbLock);
-        if (!blank && wasBlank && rc == kIOReturnSuccess) {
-            syncGammaForDisplayTransition(false);
+        const bool hwAllowed = rdna4fbprimary::dpms_hw_allowed(
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
+            garnet_primary_fb_transitions_blocked(),
+            true);
+        IOReturn rc = kIOReturnSuccess;
+        if (hwAllowed) {
+            rc = applyDpmsLocked(blank);
+        } else {
+            fDpmsBlanked = blank;
+            __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         }
-        scheduleVblTimerIfEnabled();
-        syncUclkWatchdog();
-        syncHdrExitTimer();
+        IOLockUnlock(fFbLock);
+        if (hwAllowed) {
+            if (!blank && wasBlank && rc == kIOReturnSuccess) {
+                syncGammaForDisplayTransition(false);
+            }
+            scheduleVblTimerIfEnabled();
+            syncUclkWatchdog();
+            syncHdrExitTimer();
+        }
         return rc;
     }
     if (attribute == kConnectionColorMode) {
@@ -1878,6 +2053,50 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     }
     IOLockUnlock(fFbLock);
 
+    if (attribute == kIOFBVariableRefreshRate) {
+        GarnetDriver *drv = retainOwnerDriver();
+        bool wantVrr = false;
+        bool needWatchdog = false;
+        IOReturn rc = kIOReturnUnsupported;
+        IOLockLock(fFbLock);
+        if (rdna4vrr::vrrAttributeSetAllowed(fVrr.gateEnabled, fVrr.caps,
+                                             static_cast<uint64_t>(value), &wantVrr)) {
+            rc = applyVrrOsToggleLocked(drv, wantVrr, /*fromAttr=*/true, &needWatchdog);
+        }
+        IOLockUnlock(fFbLock);
+        if (drv) drv->release();
+        if (needWatchdog) syncUclkWatchdog();
+        return rc;
+    }
+
+    if (attribute == rdna4fbprimary::kFbAttrTransform) {
+        const uint32_t nextRot = static_cast<uint32_t>(value);
+        uint32_t prevRot = 0u;
+        bool allowed = false;
+        IOLockLock(fFbLock);
+        allowed = fRotateAllowed && desktopMetalBackedLocked();
+        if (allowed && rdna4fbprimary::rotate_flags_valid(nextRot)) {
+            prevRot = fTransform;
+            fTransform = nextRot;
+            __atomic_store_n(&fTransformAtomic, nextRot, __ATOMIC_RELEASE);
+        } else {
+            allowed = false;
+        }
+        IOLockUnlock(fFbLock);
+        if (!allowed) {
+            return rdna4fbprimary::rotate_flags_valid(nextRot) ? kIOReturnUnsupported : kIOReturnBadArgument;
+        }
+        setProperty("IOFBTransform", static_cast<uint64_t>(nextRot), 32);
+        setProperty("Garnet,RotationDeg",
+                    static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(nextRot)), 32);
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            if (nextRot != 0u) suspendCursorForDpms(drv);
+            else if (prevRot != 0u) restoreCursorAfterDpms(drv);
+            drv->release();
+        }
+        return kIOReturnSuccess;
+    }
+
     if (attribute == kIOFBHDRMetaDataAttribute) {
         if (!fHdrAdvOn) return fbSuperSetAttributeForConnection(this, connectIndex, attribute, value);
         // Reject non-zero scalar pointers from setAttributeForConnection; callers must use setProperties("Garnet,HdrMetaV1").
@@ -1892,7 +2111,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         if (hdrChanged) {
@@ -1971,6 +2191,23 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         IOLockUnlock(fFbLock);
         return kIOReturnSuccess;
     }
+    if (attribute == kIOFBVariableRefreshRate) {
+        uint64_t vrrVal = 0ull;
+        const bool ok = rdna4vrr::vrrAttributeGet(
+            fVrr.gateEnabled, fVrr.caps, fVrr.osEnabled, fVrr.active, &vrrVal);
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(vrrVal);
+        return kIOReturnSuccess;
+    }
+    if (attribute == rdna4fbprimary::kFbAttrTransform) {
+        const bool ok = fRotateAllowed && desktopMetalBackedLocked();
+        const uint32_t curRot = fTransform;
+        IOLockUnlock(fFbLock);
+        if (!ok) return kIOReturnUnsupported;
+        if (value) *value = static_cast<uintptr_t>(curRot);
+        return kIOReturnSuccess;
+    }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttributeForConnection(this, connectIndex, attribute, value);
 }
@@ -2019,11 +2256,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
         last = p[dataCount - 1u];
     }
 
-    uint32_t pipe = 0u;
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    uint32_t gammaPipeCount = 1u;
     bool hdrActive = false;
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordGamma(fTelem, channelCount, dataCount, dataWidth, syncToVBL, first, last);
-    pipe = activeOtg();
+    gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     IOLockUnlock(fFbLock);
 
@@ -2031,20 +2269,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
         return kIOReturnNotPermitted;
     }
 
-    // Program MPCC_OGAM strictly outside fFbLock and any I2C lock.
+    // Program MPCC_OGAM strictly outside fFbLock and any I2C lock (mirroring 2:1 ODM partner pipe).
     dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
     if (GarnetDriver *drv = retainOwnerDriver()) {
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
-                    pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+                st = garnet::dcn::sharedDisplayGammaController().applyGammaTableForPipes(
+                    gammaPipes, gammaPipeCount, channelCount, dataCount, dataWidth, data, syncToVBL);
             }
         }
         drv->release();
     } else {
-        st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
-            pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+        st = garnet::dcn::sharedDisplayGammaController().applyGammaTableForPipes(
+            gammaPipes, gammaPipeCount, channelCount, dataCount, dataWidth, data, syncToVBL);
     }
 
     if (st == DCN41_GAMMA_ERR_HW_UNAVAILABLE) {
@@ -2070,10 +2308,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
     static_assert(__builtin_offsetof(IOColorEntry, green) == __builtin_offsetof(dcn41_clut_entry_t, green), "green offset");
     static_assert(__builtin_offsetof(IOColorEntry, blue) == __builtin_offsetof(dcn41_clut_entry_t, blue), "blue offset");
 
-    uint32_t pipe = 0u;
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    uint32_t gammaPipeCount = 1u;
     bool hdrActive = false;
     IOLockLock(fFbLock);
-    pipe = activeOtg();
+    gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     IOLockUnlock(fFbLock);
 
@@ -2120,14 +2359,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                st = garnet::dcn::sharedDisplayGammaController().applyClut(
-                    pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+                st = garnet::dcn::sharedDisplayGammaController().applyClutForPipes(
+                    gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
             }
         }
         drv->release();
     } else {
-        st = garnet::dcn::sharedDisplayGammaController().applyClut(
-            pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+        st = garnet::dcn::sharedDisplayGammaController().applyClutForPipes(
+            gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
     }
 
     if (staging) {
@@ -2140,34 +2379,30 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
 }
 
 void AMDGarnetPrimaryFramebuffer::syncGammaForDisplayTransition(bool reconnect) {
-    const uint32_t pipe = activeOtg();
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     GarnetDriver *drv = retainOwnerDriver();
     if (drv) {
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                if (reconnect) {
-                    (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
-                } else {
-                    (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
-                }
+                (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+                    gammaPipes, gammaPipeCount, reconnect);
             }
         }
         drv->release();
         return;
     }
 
-    if (reconnect) {
-        (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
-    } else {
-        (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
-    }
+    (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+        gammaPipes, gammaPipeCount, reconnect);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
     OSObject *hdrObj = dict ? dict->getObject("Garnet,HdrMetaV1") : nullptr;
-    if (!hdrObj) return fbSuperSetProperties(this, properties);
+    OSObject *vrrObj = dict ? dict->getObject("Garnet,VrrEnabled") : nullptr;
+    if (!hdrObj && !vrrObj) return fbSuperSetProperties(this, properties);
     if (!fFbLock) return kIOReturnNotReady;
 
     // Require root + Administrator privilege at the IORegistry boundary.
@@ -2176,6 +2411,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
                                                            kIOClientPrivilegeAdministrator) ==
                           kIOReturnSuccess);
     if (!isAdmin) return kIOReturnNotPrivileged;
+
+    if (vrrObj) {
+        const OSBoolean *vb = OSDynamicCast(OSBoolean, vrrObj);
+        if (!vb) return kIOReturnBadArgument;
+        const IOReturn vrc = setAttribute(kIOFBVariableRefreshRate, vb->isTrue() ? 1u : 0u);
+        if (!hdrObj || vrc != kIOReturnSuccess) return vrc;
+    }
+
     if (!fHdrAdvOn || !fHdr10Gate) return kIOReturnUnsupported;
 
     const OSData *data = OSDynamicCast(OSData, hdrObj);
@@ -2217,7 +2460,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
         fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
         fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-        fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+        fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+        desktopMetalBackedLocked());
     IOLockUnlock(fFbLock);
 
     rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
@@ -2307,6 +2551,24 @@ void garnet_primary_fb_disarm_fams2_for_fault() {
     }
 }
 
+bool garnet_primary_fb_disarm_fams2_for_vrr(GarnetDriver *driver) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (!fb) return true;
+    const bool ok = fb->disarmFams2ForVrr(driver);
+    fb->release();
+    return ok;
+}
+
+void garnet_primary_fb_notify_vrr_inactive(GarnetDriver *driver) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (fb) {
+        fb->onVrrInactive(driver);
+        fb->release();
+    }
+}
+
 void garnet_primary_fb_block_system_transitions(bool block) {
     __atomic_store_n(&gSystemTransitionsBlocked, block ? 1u : 0u, __ATOMIC_RELEASE);
 }
@@ -2343,6 +2605,24 @@ bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {
         fb->release();
     }
     return active;
+}
+
+bool garnet_primary_fb_dpms_blanked() {
+    bool blanked = false;
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        blanked = fb->dpmsBlanked();
+        fb->release();
+    }
+    return blanked;
+}
+
+bool garnet_primary_fb_vbl_armed() {
+    bool armed = false;
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        armed = fb->vblArmed();
+        fb->release();
+    }
+    return armed;
 }
 
 void garnet_primary_fb_notify_vbl(uint32_t otg) {

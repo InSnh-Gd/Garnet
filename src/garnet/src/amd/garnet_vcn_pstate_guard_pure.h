@@ -172,7 +172,7 @@ struct ShortVblankProbe {
 };
 
 // Restore UCLK unpin only when this guard transitioned UCLK from unpinned -> pinned,
-// a single non-VRR pipe is active, and its vblank meets PrimaryFb's >= 350 us floor.
+// a single non-VRR pipe is active, and its vblank meets PrimaryFb's >= 600 us floor.
 constexpr bool should_unpin_uclk_on_restore(bool uclkPinnedByGuard,
                                             const ShortVblankProbe &probe) {
     if (!uclkPinnedByGuard || probe.anyVrrActive) return false;

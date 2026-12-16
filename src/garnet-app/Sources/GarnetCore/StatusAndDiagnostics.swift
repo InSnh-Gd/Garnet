@@ -245,22 +245,28 @@ public struct RunPmTelemetry: Equatable, Sendable {
     }
 }
 
-public struct DualDisplayStatus: Codable, Equatable, Sendable {
+public struct MultiDisplayStatus: Codable, Equatable, Sendable {
     public let enabled: Bool?
     public let state: String?
     public let mode: String?
     public let reason: String?
+    public let activeCount: Int?
+    public let slotCount: Int?
 
     public init(
         enabled: Bool? = nil,
         state: String? = nil,
         mode: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        activeCount: Int? = nil,
+        slotCount: Int? = nil
     ) {
         self.enabled = enabled
         self.state = state
         self.mode = mode
         self.reason = reason
+        self.activeCount = activeCount
+        self.slotCount = slotCount
     }
 
     public var badge: String {
@@ -282,6 +288,8 @@ public struct DualDisplayStatus: Codable, Equatable, Sendable {
         var parts: [String] = [badge]
         if let mode, !mode.isEmpty, mode != "none" {
             parts.append(mode)
+        } else if state == "unplugged", let slotCount, slotCount > 0 {
+            parts.append("\(slotCount) secondary \(slotCount == 1 ? "slot" : "slots") ready")
         }
         if let reason, !reason.isEmpty, reason != "ok", reason != "disabled" {
             parts.append("reason=\(reason)")
@@ -564,6 +572,9 @@ public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let driverAttached: Bool
+    public let loadedDriverUUID: String?
+    public let loadedDriverVersion: String?
+    public let loadedDriverBuild: Int?
     public let hdauLoaded: Bool
     public let hdauState: String?
     public let accelLoaded: Bool
@@ -601,7 +612,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let securityPosture: SecurityPostureInfo
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
-    public let dualDisplay: DualDisplayStatus
+    public let multiDisplay: MultiDisplayStatus
     public let s3OptIn: Bool?
     public let s3State: String?
     public let s3Status: String?
@@ -610,6 +621,20 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let thermalStatus: String?
     public let fanStatus: GarnetFanSnapshot?
     public let bootWatchdog: BootWatchdogStatus
+    public let iommuActive: Bool?
+    public let iommuDomainBound: Bool?
+    public let iommuMapperName: String?
+    public let iommuStatus: String?
+
+    public var runningKextVersionMismatch: Bool {
+        guard let running = loadedDriverVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !running.isEmpty,
+              let installed = installedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !installed.isEmpty else {
+            return false
+        }
+        return running != installed
+    }
 
     public var s3Telemetry: S3Telemetry {
         S3Telemetry(optIn: s3OptIn, state: s3State, status: s3Status)
@@ -617,6 +642,21 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
 
     public var runPmTelemetry: RunPmTelemetry {
         RunPmTelemetry.parse(runPmStatus)
+    }
+
+    public var iommuSummary: String {
+        if iommuStatus == "refused-killswitch" {
+            return "Refused (garnet-iommu=0 with active AppleVTD)"
+        }
+        if iommuActive == true {
+            let mapper = (iommuMapperName?.isEmpty == false) ? iommuMapperName! : "AppleVTD"
+            let dom = (iommuDomainBound == true) ? "device domain" : "system mapper"
+            return "Active (\(mapper), \(dom))"
+        }
+        if iommuActive == false {
+            return "Off (no system IOMapper)"
+        }
+        return "Unavailable"
     }
 }
 
@@ -628,6 +668,10 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     public let installedBuildUTC: String?
     public let payloadBuildUTC: String?
     public let matchesCurrentPayload: Bool
+    public let loadedDriverUUID: String?
+    public let expectedDriverUUID: String?
+    public let driverKextMatchesPayload: Bool?
+    public let mismatchedLoadedKexts: [String]
 
     public var anyProtectedBundlePresent: Bool {
         metalBundlePresent || vaDriverPresent
@@ -640,7 +684,11 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         payloadVersion: String? = nil,
         installedBuildUTC: String? = nil,
         payloadBuildUTC: String? = nil,
-        matchesCurrentPayload: Bool
+        matchesCurrentPayload: Bool,
+        loadedDriverUUID: String? = nil,
+        expectedDriverUUID: String? = nil,
+        driverKextMatchesPayload: Bool? = nil,
+        mismatchedLoadedKexts: [String] = []
     ) {
         self.metalBundlePresent = metalBundlePresent
         self.vaDriverPresent = vaDriverPresent
@@ -649,12 +697,18 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         self.installedBuildUTC = installedBuildUTC
         self.payloadBuildUTC = payloadBuildUTC
         self.matchesCurrentPayload = matchesCurrentPayload
+        self.loadedDriverUUID = loadedDriverUUID
+        self.expectedDriverUUID = expectedDriverUUID
+        self.driverKextMatchesPayload = driverKextMatchesPayload
+        self.mismatchedLoadedKexts = mismatchedLoadedKexts
     }
 }
 
 public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+    public static let bootWatchdogDiskStrikeRelPath =
+        "Library/Application Support/Garnet/.watchdog-unproven-strikes"
     public static let recoverActionNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction"
     public static let recoverEspStatusNVRAMKey =
@@ -667,15 +721,16 @@ public enum DiagnosticsManager {
         "(process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
-        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
+        let loadedDrvUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
         let hdauLoaded = tokens.contains("org.garnet.hdau")
         let accLoaded = tokens.contains("org.garnet.accel")
         let barCompatLoaded = tokens.contains("org.garnet.pcibarcompat")
         let smcLoaded = tokens.contains("org.garnet.smc")
 
-        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"]).stdout
+        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"], timeoutSeconds: 10).stdout
         var hdauState: String?
         for rawLine in hdauIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -685,9 +740,11 @@ public enum DiagnosticsManager {
             }
         }
 
-        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
         var bar0MB: Int?
         var dispStatus: String?
+        var loadedDrvVersion: String?
+        var loadedDrvBuild: Int?
         var bootState: String?
         var bootReason: String?
         var bootTimings: String?
@@ -708,10 +765,20 @@ public enum DiagnosticsManager {
         var runPmStatus: String?
         var patStatus: String?
         var thermalStatus: String?
-        var dualDisplayEnabled: Bool?
-        var dualDisplayState: String?
-        var dualDisplayMode: String?
-        var dualDisplayReason: String?
+        var iommuActive: Bool?
+        var iommuDomainBound: Bool?
+        var iommuMapperName: String?
+        var iommuStatus: String?
+        var multiDisplayEnabled: Bool?
+        var multiDisplayState: String?
+        var multiDisplayMode: String?
+        var multiDisplayReason: String?
+        var multiDisplayActiveCount: Int?
+        var multiDisplaySlotCount: Int?
+        var legacyDualEnabled: Bool?
+        var legacyDualState: String?
+        var legacyDualMode: String?
+        var legacyDualReason: String?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -719,6 +786,10 @@ public enum DiagnosticsManager {
                 bar0MB = v
             } else if line.contains("\"Garnet,DisplayPrimaryStatus\""), let s = stringValue(from: line) {
                 dispStatus = s
+            } else if line.contains("\"Garnet,Version\""), let s = stringValue(from: line) {
+                loadedDrvVersion = s
+            } else if line.contains("\"Garnet,Build\""), let v = intValue(from: line) {
+                loadedDrvBuild = v
             } else if line.contains("\"Garnet,BootState\""), let s = stringValue(from: line) {
                 bootState = s
             } else if line.contains("\"Garnet,BootReason\""), let s = stringValue(from: line) {
@@ -759,20 +830,40 @@ public enum DiagnosticsManager {
                 patStatus = s
             } else if line.contains("\"Garnet,Thermal\""), let s = stringValue(from: line) {
                 thermalStatus = s
+            } else if line.contains("\"Garnet,IommuActive\""), let b = boolValue(from: line) {
+                iommuActive = b
+            } else if line.contains("\"Garnet,IommuDomainBound\""), let b = boolValue(from: line) {
+                iommuDomainBound = b
+            } else if line.contains("\"Garnet,IommuMapperName\""), let s = stringValue(from: line) {
+                iommuMapperName = s
+            } else if line.contains("\"Garnet,IommuStatus\""), let s = stringValue(from: line) {
+                iommuStatus = s
+            } else if line.contains("\"Garnet,MultiDisplayEnabled\""), let b = boolValue(from: line) {
+                multiDisplayEnabled = b
+            } else if line.contains("\"Garnet,MultiDisplayState\""), let s = stringValue(from: line) {
+                multiDisplayState = s
+            } else if line.contains("\"Garnet,MultiDisplayMode\""), let s = stringValue(from: line) {
+                multiDisplayMode = s
+            } else if line.contains("\"Garnet,MultiDisplayReason\""), let s = stringValue(from: line) {
+                multiDisplayReason = s
+            } else if line.contains("\"Garnet,MultiDisplayActiveCount\""), let v = intValue(from: line) {
+                multiDisplayActiveCount = v
+            } else if line.contains("\"Garnet,MultiDisplaySlotCount\""), let v = intValue(from: line) {
+                multiDisplaySlotCount = v
             } else if line.contains("\"Garnet,DualDisplayEnabled\""), let b = boolValue(from: line) {
-                dualDisplayEnabled = b
+                legacyDualEnabled = b
             } else if line.contains("\"Garnet,DualDisplayState\""), let s = stringValue(from: line) {
-                dualDisplayState = s
+                legacyDualState = s
             } else if line.contains("\"Garnet,DualDisplayMode\""), let s = stringValue(from: line) {
-                dualDisplayMode = s
+                legacyDualMode = s
             } else if line.contains("\"Garnet,DualDisplayReason\""), let s = stringValue(from: line) {
-                dualDisplayReason = s
+                legacyDualReason = s
             }
         }
 
         if matchMode == nil {
             for svcClass in ["GarnetPCIBarCompat", "IOPCIDevice"] where matchMode == nil {
-                let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", svcClass, "-d", "1"]).stdout
+                let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", svcClass, "-d", "1"], timeoutSeconds: 10).stdout
                 for rawLine in pciIoreg.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
                     if matchMode == nil && line.contains("\"GarnetPCIBarCompat,MatchMode\"") {
@@ -837,11 +928,11 @@ public enum DiagnosticsManager {
         let legacyTest = env.url(forSystemPath: GarnetPaths.legacyGarnetTestPath)
         let garnettest = FileManager.default.isExecutableFile(atPath: primaryTest.path) ? primaryTest : legacyTest
         if env.effectiveUID == 0 && FileManager.default.isExecutableFile(atPath: garnettest.path) {
-            let vr = env.runner.run(garnettest.path, ["accel", "vramstat"])
+            let vr = env.runner.run(garnettest.path, ["accel", "vramstat"], timeoutSeconds: 15)
             if vr.exitCode == 0 && !vr.stdout.isEmpty {
                 vramSummary = vr.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let mr = env.runner.run(garnettest.path, ["metrics"])
+            let mr = env.runner.run(garnettest.path, ["metrics"], timeoutSeconds: 15)
             if mr.exitCode == 0 && !mr.stdout.isEmpty {
                 let parsed = parseSmuMetricsOutput(mr.stdout)
                 if let v = parsed.driverIfVersion { smuIfVer = v }
@@ -891,7 +982,8 @@ public enum DiagnosticsManager {
 
         let watchdogOutput = env.runner.run(
             "/usr/sbin/nvram",
-            [bootWatchdogNVRAMKey]
+            [bootWatchdogNVRAMKey],
+            timeoutSeconds: 10
         ).stdout
         let watchdogValue = nvramValue(from: watchdogOutput, key: bootWatchdogNVRAMKey)
         let watchdogBypassed = Set(
@@ -908,13 +1000,16 @@ public enum DiagnosticsManager {
             bypassed: watchdogBypassed
         )
 
-        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"]).stdout
+        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"], timeoutSeconds: 10).stdout
         let parsedFan = GarnetFanControl.parseIoregFanSnapshot(driverIoreg: drvIoreg, accelIoreg: accelIoregForFan)
         let fanStatus: GarnetFanSnapshot? = parsedFan.available ? parsedFan : nil
 
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
             driverAttached: drvAttached,
+            loadedDriverUUID: loadedDrvUUID,
+            loadedDriverVersion: loadedDrvVersion,
+            loadedDriverBuild: loadedDrvBuild,
             hdauLoaded: hdauLoaded,
             hdauState: hdauState,
             accelLoaded: accLoaded,
@@ -952,11 +1047,13 @@ public enum DiagnosticsManager {
             securityPosture: securityPosture,
             recoveryCompleteNotice: recoveryNotice,
             powerFeatures: powerStatus,
-            dualDisplay: DualDisplayStatus(
-                enabled: dualDisplayEnabled,
-                state: dualDisplayState,
-                mode: dualDisplayMode,
-                reason: dualDisplayReason
+            multiDisplay: MultiDisplayStatus(
+                enabled: multiDisplayEnabled ?? legacyDualEnabled,
+                state: multiDisplayState ?? legacyDualState,
+                mode: multiDisplayMode ?? legacyDualMode,
+                reason: multiDisplayReason ?? legacyDualReason,
+                activeCount: multiDisplayActiveCount,
+                slotCount: multiDisplaySlotCount
             ),
             s3OptIn: s3OptIn,
             s3State: s3State,
@@ -965,7 +1062,11 @@ public enum DiagnosticsManager {
             patStatus: patStatus,
             thermalStatus: thermalStatus,
             fanStatus: fanStatus,
-            bootWatchdog: watchdogStatus
+            bootWatchdog: watchdogStatus,
+            iommuActive: iommuActive,
+            iommuDomainBound: iommuDomainBound,
+            iommuMapperName: iommuMapperName,
+            iommuStatus: iommuStatus
         )
     }
 
@@ -1026,7 +1127,8 @@ public enum DiagnosticsManager {
             if let guiUID = VulkanRoutingManager.activeConsoleUID(env: env) {
                 let res = env.runner.run(
                     "/bin/launchctl",
-                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments
+                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments,
+                    timeoutSeconds: 10
                 )
                 if res.exitCode == 0 || !allowDirectFallbackWhenRoot {
                     return res
@@ -1035,7 +1137,7 @@ public enum DiagnosticsManager {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "no active GUI user session")
             }
         }
-        return env.runner.run(executable, arguments)
+        return env.runner.run(executable, arguments, timeoutSeconds: 10)
     }
 
     public static func collectMediaExtensionStatus(
@@ -1211,7 +1313,7 @@ public enum DiagnosticsManager {
                 continue
             }
             for sql in queries {
-                let res = env.runner.run("/usr/bin/sqlite3", ["-readonly", dbURL.path, sql])
+                let res = env.runner.run("/usr/bin/sqlite3", ["-readonly", dbURL.path, sql], timeoutSeconds: 10)
                 if res.exitCode == 0,
                    let elected = MediaExtensionStatus.parseLaunchServicesElectionOutput(res.stdout) {
                     return elected
@@ -1239,9 +1341,44 @@ public enum DiagnosticsManager {
         return line.isEmpty ? nil : line
     }
 
+    @discardableResult
+    public static func clearUnprovenWatchdogStrikeFile(env: HostEnvironment) -> Bool {
+        let dirURL = env.sysRoot.appendingPathComponent("Library/Application Support/Garnet")
+        let fileURL = env.sysRoot.appendingPathComponent(bootWatchdogDiskStrikeRelPath)
+        var dirSt = stat()
+        if lstat(dirURL.path, &dirSt) != 0 {
+            return false
+        }
+        guard (dirSt.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        var fileSt = stat()
+        if lstat(fileURL.path, &fileSt) != 0 {
+            return false
+        }
+        guard (fileSt.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public static func resetBootWatchdog(env: HostEnvironment) -> (ok: Bool, message: String) {
+        let removedStrike = clearUnprovenWatchdogStrikeFile(env: env)
         let deletion = env.runner.run("/usr/sbin/nvram", ["-d", bootWatchdogNVRAMKey])
-        if deletion.exitCode != 0 {
+        let verification = env.runner.run("/usr/sbin/nvram", [bootWatchdogNVRAMKey])
+        let remaining: String? = (verification.exitCode == 0)
+            ? nvramValue(from: verification.stdout, key: bootWatchdogNVRAMKey)
+            : nil
+
+        if let rem = remaining, !rem.isEmpty {
+            return (false, "Boot watchdog is still present after reset (raw value: \(rem))")
+        }
+        if deletion.exitCode != 0 && !removedStrike {
             let detail = deletion.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             let reason = detail.isEmpty
                 ? deletion.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1250,13 +1387,6 @@ public enum DiagnosticsManager {
                 false,
                 "Failed to clear the boot watchdog\(reason.isEmpty ? "" : ": \(reason)")"
             )
-        }
-
-        let verification = env.runner.run("/usr/sbin/nvram", [bootWatchdogNVRAMKey])
-        if verification.exitCode == 0,
-           let remaining = nvramValue(from: verification.stdout, key: bootWatchdogNVRAMKey),
-           !remaining.isEmpty {
-            return (false, "Boot watchdog is still present after reset (raw value: \(remaining))")
         }
         return (true, "Boot watchdog cleared. Reboot once to re-enable GPU acceleration.")
     }
@@ -1311,46 +1441,36 @@ public enum DiagnosticsManager {
         return targetDir.appendingPathComponent("garnet-diagnostics-\(df.string(from: now)).tar.gz")
     }
 
-    public static func sanitizeText(_ raw: String) -> String {
-        var text = raw
-        let home = NSHomeDirectory()
-        if !home.isEmpty && home != "/" {
-            text = text.replacingOccurrences(of: home, with: "/Users/<USER>")
-        }
-        let user = NSUserName()
-        if !user.isEmpty && user != "root" && user != "Shared" {
-            text = text.replacingOccurrences(of: "/Users/\(user)", with: "/Users/<USER>")
-        }
-        if let sudoUser = ProcessInfo.processInfo.environment["SUDO_USER"],
-           !sudoUser.isEmpty, sudoUser != "root", sudoUser != "Shared" {
-            text = text.replacingOccurrences(of: "/Users/\(sudoUser)", with: "/Users/<USER>")
-        }
-        // Redact any remaining /Users/<name> path segments except Shared and <USER> (covers sudo/multi-user logs)
-        if let regex = try? NSRegularExpression(pattern: #"/Users/(?!Shared(?:/|$|\s|"|')|<USER>(?:/|$|\s|"|'))[^/\s"'<>]+"#) {
-            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = regex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "/Users/<USER>")
-        }
-        // Also redact JSON-escaped \/Users\/<name> segments (e.g., .ips diagnostic headers).
-        if let escapedRegex = try? NSRegularExpression(pattern: #"\\/Users\\/(?!Shared(?:\\/|$|\s|"|')|<USER>(?:\\/|$|\s|"|'))[^/\\\s"'<>]+"#) {
-            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
-            let replacement = NSRegularExpression.escapedTemplate(for: #"\/Users\/<USER>"#)
-            text = escapedRegex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: replacement)
-        }
-        // Mask Mac serial / MLB / hardware UUID lines if present
-        let outLines = text.components(separatedBy: .newlines).map { line -> String in
-            let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
-            if lower.contains("ioplatformserialnumber")
-                || lower.contains("ioplatformuuid")
-                || lower.contains("serial-number")
-                || lower.contains("hardware uuid:")
-                || lower.contains("provisioning udid:")
-                || lower.contains("serial number (system):")
-                || lower.contains("\"mlb\"") {
-                return "  [REDACTED HARDWARE IDENTIFIER]"
+    public static func sanitizeText(
+        _ raw: String,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
+        DiagnosticRedaction.redact(raw, context: context)
+    }
+
+    public static func redactionContext(env: HostEnvironment) -> DiagnosticRedactionContext {
+        let base = DiagnosticRedactionContext.current
+        var hosts = base.hostnames
+        for key in ["LocalHostName", "HostName", "ComputerName"] {
+            let res = env.runner.run(
+                "/usr/sbin/scutil",
+                arguments: ["--get", key],
+                environment: nil,
+                timeoutSeconds: 5,
+                maxOutputBytes: 4096
+            )
+            if res.exitCode == 0 {
+                let value = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty && !hosts.contains(value) {
+                    hosts.append(value)
+                }
             }
-            return line
         }
-        return outLines.joined(separator: "\n")
+        return DiagnosticRedactionContext(
+            homeDirectories: base.homeDirectories,
+            usernames: base.usernames,
+            hostnames: hosts
+        )
     }
 
     private static func readRegularFileTail(at url: URL, maxBytes: Int) -> String? {
@@ -1413,17 +1533,22 @@ public enum DiagnosticsManager {
             || name.hasPrefix("garnet")
     }
 
-    private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
-        var text = sanitizeText(raw)
-        if let keyRegex = try? NSRegularExpression(pattern: ##"("(?:crashReporterKey|deviceId)"\s*:\s*")[^"]*""##) {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = keyRegex.stringByReplacingMatches(in: text, range: range, withTemplate: ##"$1[REDACTED]""##)
-        }
-        if let anonRegex = try? NSRegularExpression(pattern: #"(?i)(Anonymous\s+UUID\s*:\s*)\S+"#) {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = anonRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
-        }
-        return text
+    private static func isUserDiagnosticReportName(_ name: String) -> Bool {
+        guard !name.isEmpty && !name.hasPrefix(".") else { return false }
+        let lower = name.lowercased()
+        return lower.hasSuffix(".ips") || lower.hasSuffix(".crash")
+    }
+
+    private static func isRealDirectoryNoFollow(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func sanitizeDiagnosticHeader(
+        _ raw: String,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
+        DiagnosticRedaction.redact(raw, context: context)
     }
 
     public static func collectDiagnosticReportsSummary(
@@ -1431,16 +1556,14 @@ public enum DiagnosticsManager {
         maxListed: Int = 20,
         maxHeaders: Int = 10,
         maxHeaderLines: Int = 20,
-        maxHeaderBytes: Int = 2048
+        maxHeaderBytes: Int = 2048,
+        userMaxListed: Int = 15,
+        userMaxHeaders: Int = 5,
+        userMaxAgeDays: Int = 7,
+        now: Date = Date(),
+        redactionContext: DiagnosticRedactionContext? = nil
     ) -> String {
-        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
-        var dirStat = stat()
-        guard lstat(reportsDir.path, &dirStat) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) else {
-            return "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===\n(directory absent or unreadable)\n"
-        }
-
+        let redactionCtx = redactionContext ?? Self.redactionContext(env: env)
         struct ReportEntry {
             let name: String
             let url: URL
@@ -1449,12 +1572,54 @@ public enum DiagnosticsManager {
             let mtimeNsec: Int64
         }
 
-        var entries: [ReportEntry] = []
-        for name in names where isRelevantDiagnosticReportName(name) {
-            let fileURL = reportsDir.appendingPathComponent(name)
+        let utcFmt = ISO8601DateFormatter()
+        let lineLimit = max(1, maxHeaderLines)
+        var lines: [String] = []
+
+        func appendReportSection(
+            title: String,
+            directoryAvailable: Bool,
+            entries: [ReportEntry],
+            listedLimit: Int,
+            headerLimit: Int
+        ) {
+            if !lines.isEmpty {
+                lines.append("")
+            }
+            lines.append(title)
+            if !directoryAvailable {
+                lines.append("(directory absent or unreadable)")
+                return
+            }
+            if entries.isEmpty {
+                lines.append("(none found)")
+                return
+            }
+            let listed = entries.prefix(max(0, listedLimit))
+            lines.append("matched=\(entries.count) listed=\(listed.count)")
+            for entry in listed {
+                let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+                lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
+            }
+            for entry in entries.prefix(max(0, headerLimit)) {
+                let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+                lines.append("")
+                lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
+                if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
+                    let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
+                    let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"), context: redactionCtx)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
+                } else {
+                    lines.append("(unreadable)")
+                }
+            }
+        }
+
+        func readEntry(at fileURL: URL, name: String) -> (entry: ReportEntry, fileKey: String)? {
             var st = stat()
             guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-                continue
+                return nil
             }
             #if canImport(Darwin)
             let mtimeSec = Int64(st.st_mtimespec.tv_sec)
@@ -1463,54 +1628,92 @@ public enum DiagnosticsManager {
             let mtimeSec = Int64(st.st_mtim.tv_sec)
             let mtimeNsec = Int64(st.st_mtim.tv_nsec)
             #endif
-            entries.append(ReportEntry(
+            let entry = ReportEntry(
                 name: name,
                 url: fileURL,
                 size: Int64(st.st_size),
                 mtimeSec: mtimeSec,
                 mtimeNsec: mtimeNsec
-            ))
+            )
+            return (entry, "\(st.st_dev):\(st.st_ino)")
         }
 
-        entries.sort { a, b in
-            if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
-            if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
-            return a.name < b.name
-        }
-
-        var lines: [String] = [
-            "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ==="
-        ]
-        if entries.isEmpty {
-            lines.append("(none found)")
-            return lines.joined(separator: "\n") + "\n"
-        }
-
-        let utcFmt = ISO8601DateFormatter()
-        let listed = entries.prefix(max(0, maxListed))
-        lines.append("matched=\(entries.count) listed=\(listed.count)")
-        for entry in listed {
-            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
-            lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
-        }
-
-        let headerCount = max(0, maxHeaders)
-        let lineLimit = max(1, maxHeaderLines)
-        for entry in entries.prefix(headerCount) {
-            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
-            lines.append("")
-            lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
-            if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
-                let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
-                let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
-            } else {
-                lines.append("(unreadable)")
+        func sortNewestFirst(_ entries: inout [ReportEntry]) {
+            entries.sort { a, b in
+                if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
+                if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
+                return a.name < b.name
             }
         }
 
-        return sanitizeText(lines.joined(separator: "\n") + "\n")
+        // 1. System-wide DiagnosticReports (/Library/Logs/DiagnosticReports)
+        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
+        var sysDirAvailable = false
+        var sysEntries: [ReportEntry] = []
+        if isRealDirectoryNoFollow(reportsDir),
+           let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) {
+            sysDirAvailable = true
+            for name in names where isRelevantDiagnosticReportName(name) {
+                let fileURL = reportsDir.appendingPathComponent(name)
+                if let parsed = readEntry(at: fileURL, name: name) {
+                    sysEntries.append(parsed.entry)
+                }
+            }
+            sortNewestFirst(&sysEntries)
+        }
+        appendReportSection(
+            title: "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===",
+            directoryAvailable: sysDirAvailable,
+            entries: sysEntries,
+            listedLimit: maxListed,
+            headerLimit: maxHeaders
+        )
+
+        // 2. Per-user DiagnosticReports (~/Library/Logs/DiagnosticReports) for user-process .ips/.crash reports.
+        let cutoffSec: Int64? = userMaxAgeDays > 0
+            ? Int64(now.timeIntervalSince1970) - Int64(userMaxAgeDays) * 86_400
+            : nil
+        var userDirAvailable = false
+        var seenUserFiles: Set<String> = []
+        var userEntries: [ReportEntry] = []
+        for homeURL in env.candidateUserHomeURLs() {
+            let libURL = homeURL.appendingPathComponent("Library")
+            let logsURL = libURL.appendingPathComponent("Logs")
+            let userReportsDir = logsURL.appendingPathComponent("DiagnosticReports")
+            guard isRealDirectoryNoFollow(homeURL),
+                  isRealDirectoryNoFollow(libURL),
+                  isRealDirectoryNoFollow(logsURL),
+                  isRealDirectoryNoFollow(userReportsDir),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: userReportsDir.path) else {
+                continue
+            }
+            userDirAvailable = true
+            for name in names where isUserDiagnosticReportName(name) {
+                let fileURL = userReportsDir.appendingPathComponent(name)
+                guard let parsed = readEntry(at: fileURL, name: name) else {
+                    continue
+                }
+                if let cutoffSec, parsed.entry.mtimeSec < cutoffSec {
+                    continue
+                }
+                if seenUserFiles.insert(parsed.fileKey).inserted {
+                    userEntries.append(parsed.entry)
+                }
+            }
+        }
+        sortNewestFirst(&userEntries)
+        let userSectionTitle = userMaxAgeDays > 0
+            ? "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last \(userMaxAgeDays)d) ==="
+            : "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash) ==="
+        appendReportSection(
+            title: userSectionTitle,
+            directoryAvailable: userDirAvailable,
+            entries: userEntries,
+            listedLimit: userMaxListed,
+            headerLimit: userMaxHeaders
+        )
+
+        return sanitizeText(lines.joined(separator: "\n") + "\n", context: redactionCtx)
     }
 
     private static func truncateUTF8Tail(_ text: String, maxBytes: Int) -> String {
@@ -1526,7 +1729,8 @@ public enum DiagnosticsManager {
     }
 
     private static func formatCommandDump(title: String, result: CommandResult) -> String {
-        var parts = ["=== \(title) (exit=\(result.exitCode)) ==="]
+        let statusTag = result.timedOut ? "exit=\(result.exitCode), timed_out=true" : "exit=\(result.exitCode)"
+        var parts = ["=== \(title) (\(statusTag)) ==="]
         if !result.stdout.isEmpty {
             parts.append(result.stdout.trimmingCharacters(in: .newlines))
         }
@@ -1536,7 +1740,11 @@ public enum DiagnosticsManager {
         return parts.joined(separator: "\n") + "\n"
     }
 
-    private static func describeSystemPath(_ absPath: String, env: HostEnvironment) -> String {
+    private static func describeSystemPath(
+        _ absPath: String,
+        env: HostEnvironment,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
         let url = env.url(forSystemPath: absPath)
         var st = stat()
         if lstat(url.path, &st) != 0 {
@@ -1552,14 +1760,196 @@ public enum DiagnosticsManager {
         let modeHex = String(format: "%04o", st.st_mode & 0o7777)
         if ftype == "file" && url.lastPathComponent == "profile" {
             let content = readRegularFileTail(at: url, maxBytes: 1024)?.trimmingCharacters(in: .newlines) ?? "<unreadable>"
-            return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size) content=\(sanitizeText(content))"
+            return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size) content=\(sanitizeText(content, context: context))"
         }
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
     }
 
+    public static func parseLoadedKextUUID(fromKmutilOutput output: String, bundleID: String) -> String? {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let cols = rawLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let idIdx = cols.firstIndex(of: bundleID) else { continue }
+            for token in cols[(idIdx + 1)...] {
+                if isCanonicalUUIDString(token) {
+                    return token.uppercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isCanonicalUUIDString(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard bytes.count == 36 else { return false }
+        for (i, b) in bytes.enumerated() {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if b != 45 { return false }
+            } else {
+                let isHex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+                if !isHex { return false }
+            }
+        }
+        return true
+    }
+
+    private static func readLE32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    /// Reads the Mach-O LC_UUID (0x1B) from a 64-bit Mach-O executable header without loading the full binary.
+    public static func readMachOUUID(at url: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let header = try? fh.read(upToCount: 32), header.count == 32 else { return nil }
+        guard readLE32(header, at: 0) == 0xFEEDFACF else { return nil }
+        let ncmds = readLE32(header, at: 16)
+        let sizeofcmds = Int(readLE32(header, at: 20))
+        guard sizeofcmds >= 8, sizeofcmds <= 4 * 1024 * 1024 else { return nil }
+        guard let cmds = try? fh.read(upToCount: sizeofcmds), cmds.count == sizeofcmds else { return nil }
+        var off = 0
+        for _ in 0..<ncmds {
+            guard off + 8 <= cmds.count else { break }
+            let cmd = readLE32(cmds, at: off)
+            let cmdsize = Int(readLE32(cmds, at: off + 4))
+            guard cmdsize >= 8, off + cmdsize <= cmds.count else { return nil }
+            if cmd == 0x1B && cmdsize >= 24 {
+                let u = Array(cmds[(off + 8)..<(off + 24)])
+                return String(
+                    format: "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                    u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+                )
+            }
+            off += cmdsize
+        }
+        return nil
+    }
+
+    public static func resolvePayloadKextExecutableURL(
+        payloadURL: URL,
+        installMode: OpenCoreInstallMode,
+        bundleFilename: String,
+        executableName: String,
+        matchedVariantRelPath: String? = nil
+    ) -> URL? {
+        let fm = FileManager.default
+        if installMode == .bootkc {
+            let bootKCExec = payloadURL
+                .appendingPathComponent("optional/bootkc")
+                .appendingPathComponent(bundleFilename)
+                .appendingPathComponent("Contents/MacOS")
+                .appendingPathComponent(executableName)
+            if fm.fileExists(atPath: bootKCExec.path) {
+                return bootKCExec
+            }
+        } else if bundleFilename == "GarnetAccel.kext" {
+            if let rel = matchedVariantRelPath, !rel.isEmpty {
+                let varExec = payloadURL
+                    .appendingPathComponent(rel)
+                    .appendingPathComponent("Contents/MacOS")
+                    .appendingPathComponent(executableName)
+                if fm.fileExists(atPath: varExec.path) {
+                    return varExec
+                }
+            }
+            let idxURL = payloadURL.appendingPathComponent("variants/index.json")
+            if let data = try? Data(contentsOf: idxURL),
+               let idx = try? JSONDecoder().decode(VariantsIndex.self, from: data),
+               let defVar = idx.variants.first(where: { $0.layoutId == idx.defaultVariant }) ?? idx.variants.first {
+                let defExec = payloadURL
+                    .appendingPathComponent(defVar.accelBundleRelPath)
+                    .appendingPathComponent("Contents/MacOS")
+                    .appendingPathComponent(executableName)
+                if fm.fileExists(atPath: defExec.path) {
+                    return defExec
+                }
+            }
+        }
+        let directExec = payloadURL
+            .appendingPathComponent(bundleFilename)
+            .appendingPathComponent("Contents/MacOS")
+            .appendingPathComponent(executableName)
+        return fm.fileExists(atPath: directExec.path) ? directExec : nil
+    }
+
+    public struct LoadedKextUUIDCheck: Equatable, Sendable {
+        public let bundleFilename: String
+        public let bundleID: String
+        public let loadedUUID: String
+        public let expectedUUID: String
+        public var matches: Bool { loadedUUID == expectedUUID }
+    }
+
+    public static func checkLoadedKextUUIDs(
+        kmutilOutput: String,
+        payloadURL: URL,
+        installMode: OpenCoreInstallMode,
+        matchedVariantRelPath: String? = nil
+    ) -> [LoadedKextUUIDCheck] {
+        let targets: [(bundle: String, bundleID: String, exec: String)] = [
+            ("Garnet.kext", SystemDiskInstaller.garnetBundleID, "Garnet"),
+            ("GarnetHDAU.kext", SystemDiskInstaller.hdauBundleID, "GarnetHDAU"),
+            ("GarnetAccel.kext", SystemDiskInstaller.accelBundleID, "GarnetAccel")
+        ]
+        var results: [LoadedKextUUIDCheck] = []
+        for t in targets {
+            guard let loadedUUID = parseLoadedKextUUID(fromKmutilOutput: kmutilOutput, bundleID: t.bundleID),
+                  let expectedExec = resolvePayloadKextExecutableURL(
+                      payloadURL: payloadURL,
+                      installMode: installMode,
+                      bundleFilename: t.bundle,
+                      executableName: t.exec,
+                      matchedVariantRelPath: matchedVariantRelPath
+                  ),
+                  let expectedUUID = readMachOUUID(at: expectedExec) else {
+                continue
+            }
+            results.append(LoadedKextUUIDCheck(
+                bundleFilename: t.bundle,
+                bundleID: t.bundleID,
+                loadedUUID: loadedUUID,
+                expectedUUID: expectedUUID
+            ))
+        }
+        return results
+    }
+
+    /// Verifies that EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext match the payload BootKC kexts by LC_UUID.
+    /// Returns `nil` if the payload does not provide readable BootKC kext binaries.
+    public static func efiBootKCKextsMatchPayload(configURL: URL, payloadURL: URL) -> Bool? {
+        let kextsDir = configURL.deletingLastPathComponent().appendingPathComponent("Kexts")
+        let targets: [(bundle: String, exec: String)] = [
+            ("Garnet.kext", "Garnet"),
+            ("GarnetHDAU.kext", "GarnetHDAU"),
+            ("GarnetAccel.kext", "GarnetAccel"),
+        ]
+        for target in targets {
+            guard let payloadExec = resolvePayloadKextExecutableURL(
+                payloadURL: payloadURL,
+                installMode: .bootkc,
+                bundleFilename: target.bundle,
+                executableName: target.exec
+            ), let expectedUUID = readMachOUUID(at: payloadExec) else {
+                return nil
+            }
+            let efiExec = kextsDir
+                .appendingPathComponent(target.bundle)
+                .appendingPathComponent("Contents/MacOS")
+                .appendingPathComponent(target.exec)
+            guard let actualUUID = readMachOUUID(at: efiExec), actualUUID == expectedUUID else {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func inspectInstalledGPUBundleState(
         env: HostEnvironment,
-        payloadURL: URL? = nil
+        payloadURL: URL? = nil,
+        installMode: OpenCoreInstallMode = .auxkc
     ) -> InstalledGPUBundleState {
         let fm = FileManager.default
         let metalURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
@@ -1602,6 +1992,55 @@ public enum DiagnosticsManager {
             versionMatches = metalPresent
         }
 
+        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
+        let loadedDriverUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: SystemDiskInstaller.garnetBundleID)
+        let expectedDriverUUID: String?
+        let kextChecks: [LoadedKextUUIDCheck]
+        if let payloadURL {
+            if let execURL = resolvePayloadKextExecutableURL(
+                payloadURL: payloadURL,
+                installMode: installMode,
+                bundleFilename: "Garnet.kext",
+                executableName: "Garnet"
+            ) {
+                expectedDriverUUID = readMachOUUID(at: execURL)
+            } else {
+                expectedDriverUUID = nil
+            }
+            var matchedVariantRel: String? = nil
+            if installMode == .auxkc {
+                if let lm = try? MachOKCVerifier.matchVariant(
+                    variantsDirPayload: payloadURL,
+                    bootKCPath: env.url(forSystemPath: env.bootKCPath).path,
+                    systemKCPath: env.url(forSystemPath: env.systemKCPath).path
+                ),
+                   lm.matched {
+                    matchedVariantRel = lm.matchedVariantRelPath
+                }
+            }
+            kextChecks = checkLoadedKextUUIDs(
+                kmutilOutput: km,
+                payloadURL: payloadURL,
+                installMode: installMode,
+                matchedVariantRelPath: matchedVariantRel
+            )
+        } else {
+            expectedDriverUUID = nil
+            kextChecks = []
+        }
+        let mismatchedChecks = kextChecks.filter { !$0.matches }
+        let mismatchedLoadedKexts = mismatchedChecks.map {
+            "\($0.bundleFilename) (\($0.loadedUUID) != \($0.expectedUUID))"
+        }
+        let driverKextMatchesPayload: Bool?
+        if !kextChecks.isEmpty {
+            driverKextMatchesPayload = mismatchedChecks.isEmpty
+        } else if let loaded = loadedDriverUUID, let expected = expectedDriverUUID {
+            driverKextMatchesPayload = (loaded == expected)
+        } else {
+            driverKextMatchesPayload = nil
+        }
+
         return InstalledGPUBundleState(
             metalBundlePresent: metalPresent,
             vaDriverPresent: vaPresent,
@@ -1609,7 +2048,11 @@ public enum DiagnosticsManager {
             payloadVersion: payloadVersion?.isEmpty == true ? nil : payloadVersion,
             installedBuildUTC: installedBuildUTC?.isEmpty == true ? nil : installedBuildUTC,
             payloadBuildUTC: payloadBuildUTC?.isEmpty == true ? nil : payloadBuildUTC,
-            matchesCurrentPayload: metalPresent && versionMatches
+            matchesCurrentPayload: metalPresent && versionMatches,
+            loadedDriverUUID: loadedDriverUUID,
+            expectedDriverUUID: expectedDriverUUID,
+            driverKextMatchesPayload: driverKextMatchesPayload,
+            mismatchedLoadedKexts: mismatchedLoadedKexts
         )
     }
 
@@ -1617,6 +2060,9 @@ public enum DiagnosticsManager {
         env: HostEnvironment,
         status: RuntimeStatusReport? = nil
     ) -> OpenCoreInstallMode {
+        if SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc {
+            return .bootkc
+        }
         let sipReady = status?.sipReadyForAuxKC ?? env.readSIPStatus().readyForAuxKC
         let drvLoaded = status?.driverLoaded ?? false
         let leGarnetPath = env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path
@@ -1639,52 +2085,77 @@ public enum DiagnosticsManager {
         defer { try? fm.removeItem(at: stageDir) }
 
         var summaryLines: [String] = []
+        var timedOutCount = 0
         let utcFmt = ISO8601DateFormatter()
         summaryLines.append("timestamp_utc=\(utcFmt.string(from: Date()))")
         summaryLines.append("macos=\(env.readProductVersion()) (\(env.readBuildVersion()))")
         summaryLines.append("arch=\(env.readArch())")
         summaryLines.append("effective_uid=\(env.effectiveUID)")
 
+        let redactionCtx = redactionContext(env: env)
         func writeText(_ name: String, _ text: String) {
-            let ok = (try? sanitizeText(text).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(name))) != nil
+            let ok = (try? sanitizeText(text, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(name))) != nil
             summaryLines.append("artifact.\(name)=\(ok ? "written" : "write_failed")")
+        }
+
+        func runDiag(
+            _ label: String,
+            _ executable: String,
+            _ arguments: [String],
+            timeoutSeconds: TimeInterval,
+            maxOutputBytes: Int = 4 * 1024 * 1024
+        ) -> CommandResult {
+            let res = env.runner.run(
+                executable,
+                arguments: arguments,
+                environment: nil,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputBytes: maxOutputBytes
+            )
+            if res.timedOut {
+                timedOutCount += 1
+                summaryLines.append("timeout.\(label)=timed_out(\(Int(timeoutSeconds))s)")
+            }
+            return res
         }
 
         let status = collectStatus(env: env)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(status).write(to: stageDir.appendingPathComponent("status.json"))
+        let statusRaw = String(decoding: try enc.encode(status), as: UTF8.self)
+        try sanitizeText(statusRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("status.json"))
         summaryLines.append("artifact.status.json=written")
 
         if let pURL = payloadURL {
             let inferredMode = inferredInstallMode(env: env, status: status)
             let preflight = PreflightChecker.run(env: env, payloadURL: pURL, installMode: inferredMode)
-            try enc.encode(preflight).write(to: stageDir.appendingPathComponent("preflight.json"))
+            let preflightRaw = String(decoding: try enc.encode(preflight), as: UTF8.self)
+            try sanitizeText(preflightRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("preflight.json"))
             summaryLines.append("artifact.preflight.json=written(mode=\(inferredMode.rawValue))")
         } else {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")
         }
 
-        let ioregRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "3"]).stdout
+        let ioregRaw = runDiag("ioreg-garnet", "/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "3"], timeoutSeconds: 10).stdout
         writeText("ioreg-garnet.txt", ioregRaw)
 
-        let pciRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"]).stdout
+        let pciRaw = runDiag("ioreg-pci", "/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"], timeoutSeconds: 10).stdout
         writeText("ioreg-pci.txt", pciRaw)
 
-        let accelIoregRes = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"])
+        let accelIoregRes = runDiag("ioreg-accel", "/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"], timeoutSeconds: 10)
         let accelDispParts = [
             ("ioreg -rc GarnetAccelerator -d 3 -l", accelIoregRes),
-            ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
-            ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
-            ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
-            ("ioreg -rc GarnetHDAU -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"])),
-            ("ioreg -rc GarnetBootFramebufferHold -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"])),
-            ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
+            ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", runDiag("ioreg-primary-fb", "/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetDisplayNub -d 2", runDiag("ioreg-disp-nub", "/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetFramebuffer -d 2", runDiag("ioreg-fb", "/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetHDAU -d 2", runDiag("ioreg-hdau", "/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetBootFramebufferHold -d 2", runDiag("ioreg-boot-fb-hold", "/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetPCIBarCompat -d 1", runDiag("ioreg-pci-compat", "/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"], timeoutSeconds: 10))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))
 
-        let nativeClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"]).stdout
-        let driverUserClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"]).stdout
+        let nativeClientIoreg = runDiag("ioreg-native-client", "/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"], timeoutSeconds: 10).stdout
+        let driverUserClientIoreg = runDiag("ioreg-user-client", "/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"], timeoutSeconds: 10).stdout
         let gpuClients = parseGPUUserClients(fromIoregOutputs: [
             accelIoregRes.stdout,
             nativeClientIoreg,
@@ -1692,8 +2163,8 @@ public enum DiagnosticsManager {
             ioregRaw
         ])
 
-        let amfiRaw = env.runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
-        try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
+        let amfiRaw = runDiag("ioreg-amfianchor", "/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"], timeoutSeconds: 10).stdout
+        try sanitizeText(amfiRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
 
         let logTailLimit = 256 * 1024
         for (srcAbs, dstName) in [
@@ -1708,21 +2179,21 @@ public enum DiagnosticsManager {
             }
         }
 
-        let kmLoaded = env.runner.run("/usr/bin/kmutil", ["showloaded"]).stdout
+        let kmLoaded = runDiag("kmutil-showloaded", "/usr/bin/kmutil", ["showloaded"], timeoutSeconds: 15).stdout
         writeText("kmutil-showloaded.txt", kmLoaded)
 
         let sysInfoParts = [
-            ("sw_vers", env.runner.run("/usr/bin/sw_vers", [])),
-            ("uname -a", env.runner.run("/usr/bin/uname", ["-a"])),
-            ("sysctl kern.osversion", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.osversion"])),
-            ("sysctl kern.bootargs", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"])),
-            ("sysctl kern.boottime", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.boottime"])),
-            ("csrutil status", env.runner.run("/usr/bin/csrutil", ["status"]))
+            ("sw_vers", runDiag("sw_vers", "/usr/bin/sw_vers", [], timeoutSeconds: 10)),
+            ("uname -a", runDiag("uname", "/usr/bin/uname", ["-a"], timeoutSeconds: 10)),
+            ("sysctl kern.osversion", runDiag("sysctl-osversion", "/usr/sbin/sysctl", ["-n", "kern.osversion"], timeoutSeconds: 10)),
+            ("sysctl kern.bootargs", runDiag("sysctl-bootargs", "/usr/sbin/sysctl", ["-n", "kern.bootargs"], timeoutSeconds: 10)),
+            ("sysctl kern.boottime", runDiag("sysctl-boottime", "/usr/sbin/sysctl", ["-n", "kern.boottime"], timeoutSeconds: 10)),
+            ("csrutil status", runDiag("csrutil", "/usr/bin/csrutil", ["status"], timeoutSeconds: 10))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("system-info.txt", sysInfoParts.joined(separator: "\n"))
 
         if env.effectiveUID == 0 {
-            let dmesgRes = env.runner.run("/sbin/dmesg", [])
+            let dmesgRes = runDiag("dmesg", "/sbin/dmesg", [], timeoutSeconds: 15, maxOutputBytes: 2 * 1024 * 1024)
             let dmesgBody = truncateUTF8Tail(formatCommandDump(title: "dmesg", result: dmesgRes), maxBytes: 512 * 1024)
             writeText("dmesg.txt", dmesgBody)
         } else {
@@ -1747,7 +2218,7 @@ public enum DiagnosticsManager {
             GarnetPaths.legacyNativeSupportDir,
             GarnetPaths.auxKCPath
         ]
-        writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env) }.joined(separator: "\n") + "\n")
+        writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env, context: redactionCtx) }.joined(separator: "\n") + "\n")
 
         let logFiles: [(name: String, path: String)] = [
             ("recovery.stdout", "\(GarnetPaths.logsDir)/recovery.stdout"),
@@ -1767,43 +2238,45 @@ public enum DiagnosticsManager {
         }
 
         let nvramParts = [
-            bootWatchdogNVRAMKey,
-            recoverActionNVRAMKey,
-            recoverEspStatusNVRAMKey
-        ].map { key in
+            ("nvram-watchdog", bootWatchdogNVRAMKey),
+            ("nvram-recover-action", recoverActionNVRAMKey),
+            ("nvram-recover-esp", recoverEspStatusNVRAMKey)
+        ].map { label, key in
             formatCommandDump(
                 title: "nvram \(key)",
-                result: env.runner.run("/usr/sbin/nvram", [key])
+                result: runDiag(label, "/usr/sbin/nvram", [key], timeoutSeconds: 10)
             )
         }
         writeText("garnet-nvram.txt", nvramParts.joined(separator: "\n"))
 
-        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env))
+        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env, redactionContext: redactionCtx))
 
-        let launchXlate = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native-translate"])
+        let launchXlate = runDiag("launchctl-translate", "/bin/launchctl", ["print", "system/com.garnet.native-translate"], timeoutSeconds: 10)
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
 
-        let displaysRes = env.runner.run("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"])
+        let displaysRes = runDiag("system_profiler-displays", "/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"], timeoutSeconds: 20)
         writeText("displays.txt", formatCommandDump(title: "system_profiler SPDisplaysDataType -timeout 15", result: displaysRes))
 
-        let psRes = env.runner.run("/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"])
+        let psRes = runDiag("ps", "/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"], timeoutSeconds: 10)
         let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
-        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate]).stdout
-        writeText("kernel-logs-15m.txt", logShow)
+        let logShowRes = runDiag("log-show-15m", "/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate], timeoutSeconds: 20, maxOutputBytes: 4 * 1024 * 1024)
+        writeText("kernel-logs-15m.txt", logShowRes.timedOut ? formatCommandDump(title: "log show --last 15m", result: logShowRes) : logShowRes.stdout)
 
-        let unifiedRes = env.runner.run("/usr/bin/log", [
+        let unifiedRes = runDiag("log-show-30m", "/usr/bin/log", [
             "show", "--last", "30m", "--style", "compact", "--info", "--predicate",
             "process == \"WindowServer\" OR process == \"kernelmanagerd\" OR eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS \"IOAccelerator\""
-        ])
+        ], timeoutSeconds: 20, maxOutputBytes: 8 * 1024 * 1024)
         let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 2 * 1024 * 1024)
         writeText("unified-logs-30m.txt", unifiedBody)
 
-        let bootHistoryRes = env.runner.run("/usr/bin/log", [
-            "show", "--last", "24h", "--style", "compact", "--info", "--predicate",
+        // Omit --info on the 24h window so log show scans only default/error/fault persisted
+        // entries instead of multi-GB .tracev3 info archives.
+        let bootHistoryRes = runDiag("log-show-24h", "/usr/bin/log", [
+            "show", "--last", "24h", "--style", "compact", "--predicate",
             bootHistory24hPredicate
-        ])
+        ], timeoutSeconds: 25, maxOutputBytes: 8 * 1024 * 1024)
         let bootHistoryBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 24h", result: bootHistoryRes), maxBytes: 1024 * 1024)
         writeText("boot-history-24h.txt", bootHistoryBody)
 
@@ -1821,7 +2294,7 @@ public enum DiagnosticsManager {
                 ("garnettest-vcnctl-status.txt", ["accel", "vcnctl", "status"])
             ]
             for (fname, gtArgs) in gtCmds {
-                let res = env.runner.run(garnettest.path, gtArgs)
+                let res = runDiag("garnettest-\(gtArgs.joined(separator: "-"))", garnettest.path, gtArgs, timeoutSeconds: 15)
                 writeText(fname, formatCommandDump(title: "garnettest \(gtArgs.joined(separator: " "))", result: res))
             }
         } else {
@@ -1848,10 +2321,11 @@ public enum DiagnosticsManager {
             writeText("app-action-log.txt", appActionLog)
         }
 
-        try sanitizeText(summaryLines.joined(separator: "\n") + "\n").data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
+        summaryLines.append("timeouts.count=\(timedOutCount)")
+        try sanitizeText(summaryLines.joined(separator: "\n") + "\n", context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
 
         try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."])
+        let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."], timeoutSeconds: 30)
         if tarRes.exitCode != 0 {
             throw NSError(domain: "GarnetDiag", code: Int(tarRes.exitCode), userInfo: [NSLocalizedDescriptionKey: "tar failed: \(tarRes.stderr)"])
         }
@@ -2447,7 +2921,7 @@ public enum VerifyManager {
             name: "Accelerator PCI Parent",
             passed: directPCI,
             detail: directPCI ? "GarnetAccelerator attached directly to IOPCIDevice" : "GarnetAccelerator not found as direct child of IOPCIDevice",
-            remedy: directPCI ? nil : (stateRemedy ?? "Verify GarnetAccel.kext (ABI 4, IOPCIDevice provider) is built into the Auxiliary Kernel Collection.")
+            remedy: directPCI ? nil : (stateRemedy ?? "Verify GarnetAccel.kext (GARNET_METAL_ABI 7, IOPCIDevice provider) is loaded via OpenCore BootKC (EFI/OC/Kexts/) or the Auxiliary Kernel Collection.")
         ))
 
         let agdcIoreg = env.runner.run("/usr/sbin/ioreg", ["-rn", "GarnetAGDC", "-d", "1"]).stdout

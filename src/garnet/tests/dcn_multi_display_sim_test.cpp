@@ -13,6 +13,7 @@
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dml21_bridge.h"
 #include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/dcn41_multihead_dml.h"
 #include "dcn/dcn_odm_mst_pure.h"
 #include "dcn/dcn_secondary_plane_pure.h"
 #include "dcn41_allow_ranges.h"
@@ -746,6 +747,493 @@ void test_sim_multi_display_fault_isolation() {
 	}
 }
 
+// Scenario 6: Joint multi-stream DML 2.1 planner (dcn41_multihead_dml.h) across
+// Navi 44 (16-ch/32 MiB) and Navi 48 (32-ch/64 MiB), DP+HDMI, HDMI-primary -> DP hotplug,
+// 3-head topologies, primary-first non-disruptive rejection, and blanked DET rollback.
+void test_sim_joint_multihead_dml_and_blanked_det_rollback() {
+	struct SocVariant {
+		amdgpu::AsicId asic;
+		uint32_t mallMiB;
+		uint32_t dramCh;
+		uint32_t umcCh;
+	};
+	const SocVariant variants[3] = {
+		{ amdgpu::AsicId::Navi44, 32u,  8u,  8u },
+		{ amdgpu::AsicId::Navi44, 32u, 16u, 16u },
+		{ amdgpu::AsicId::Navi48, 64u, 32u, 32u },
+	};
+
+	auto makeSpec = [](uint32_t id, bool primary, bool isDp, uint32_t w, uint32_t h,
+	                   uint32_t ht, uint32_t vt, uint32_t hf, uint32_t hs, uint32_t vf, uint32_t vs,
+	                   uint32_t pclkKhz, uint8_t bpc, uint32_t otg, uint32_t dig, uint8_t dpRate = 0u) {
+		rdna4mhdml::HeadStreamSpec sp {};
+		sp.displayId = id;
+		sp.isPrimary = primary;
+		sp.isDp = isDp;
+		sp.width = w;
+		sp.height = h;
+		sp.hTotal = ht;
+		sp.vTotal = vt;
+		sp.hFront = hf;
+		sp.hSync = hs;
+		sp.vFront = vf;
+		sp.vSync = vs;
+		sp.pixelClockKhz = pclkKhz;
+		sp.bpc = bpc;
+		sp.dpLanes = isDp ? 4u : 0u;
+		sp.dpLinkRate = dpRate;
+		sp.preferredOtg = otg;
+		sp.dig = dig;
+		sp.hpd = dig;
+		return sp;
+	};
+
+	for (const auto &v : variants) {
+		const rdna4dml::Soc soc = makeDmlSoc(v.mallMiB, v.dramCh);
+		rdna4multi::AllocatorConfig cfg {};
+		cfg.allowOdmCombine = true;
+		cfg.allowMst = true;
+		cfg.mall = rdna4multi::query_mall_profile(v.asic, v.umcCh);
+
+		// A. Dual-head DP primary (2560x1600@60) + HDMI secondary (3840x2160@60) -> joint DML2.1 + plane bringup.
+		{
+			const rdna4mhdml::HeadStreamSpec specs[2] = {
+				makeSpec(1u, true,  true,  2560u, 1600u, 2720u, 1646u, 48u, 32u, 3u, 6u, 268500u, 10u, 0u, 0u, 0x1Eu),
+				makeSpec(2u, false, false, 3840u, 2160u, 4400u, 2250u, 176u, 88u, 8u, 10u, 594000u, 8u, 2u, 2u, 0u),
+			};
+			rdna4mhdml::JointPlan plan {};
+			expect(rdna4mhdml::plan_joint_multihead(soc, specs, 2u, cfg, &plan) &&
+			       plan.ok && plan.dmlSolved && plan.disarmFams2 && plan.headCount == 2u,
+			       "joint DML2.1 solves DP 2560x1600@60 + HDMI 4K60 cleanly");
+			const auto *secHead = rdna4mhdml::find_solved_head(plan, 2u);
+			const auto *secPipe = rdna4mhdml::find_pipe_tuple(plan, 2u);
+			const auto *priPipe = rdna4mhdml::find_pipe_tuple(plan, 1u);
+			expect(secHead && secPipe && priPipe &&
+			       priPipe->otg == 0u && secPipe->otg == 2u &&
+			       secHead->hubpRegs[0].valid && secHead->hubpRegs[0].refcycPerHTotal > 0u &&
+			       secHead->hubpRegs[0].refcycPerLineDeliveryL > 0u &&
+			       secHead->globalSync.vstartupLines > 0u &&
+			       secHead->detSegments[0] >= 1u &&
+			       (plan.compbufSegments + priPipe->detSegsPrimary + secPipe->detSegsPrimary) <= 21u,
+			       "joint DML2.1 outputs valid HUBP/TTU/GlobalSync and CRB<=21 with primary pinned on OTG0");
+
+			// Feed joint DML2.1 plan directly into stateful DCN4.01 CRB + secondary plane bringup.
+			SimDcn41Hw hw;
+			hw.initSinglePrimaryBoot(4u, 17u);
+			expect(rdna4det::program_multi_pipe_det(hw.detHw(), plan.topoPlan.crbPlan) == rdna4det::kOk,
+			       "joint DML2.1 CRB plan programs cleanly on simulated DCN4.01");
+			hw.setOtgActive(secPipe->otg, true);
+			auto pcfg = makeSecondaryPlaneCfg(secPipe->hubp, secPipe->otg, 3840u, 2160u, 594000u,
+			                                  secHead->detSegments[0]);
+			pcfg.hTotal = 4400u;
+			pcfg.vTotal = 2250u;
+			pcfg.hBlankEnd = 4400u - 3840u - 176u;
+			pcfg.hBlankStart = 4400u - 176u;
+			pcfg.vBlankEnd = 2250u - 2160u - 8u;
+			pcfg.vBlankStart = 2250u - 8u;
+			pcfg.dmlHubp = &secHead->hubpRegs[0];
+			pcfg.dmlTtu = &secHead->ttu[0];
+			pcfg.dchubRefClkKhz = plan.dchubRefClkKhz;
+			const auto br = rdna4secplane::bringup_secondary_plane(hw.planeHw(), pcfg);
+			expect(br.status == rdna4secplane::Status::Ok && hw.deniedWrites == 0u &&
+			       hw.hazardTouches == 0u && hw.maxLiveCrbSum <= 21u && hw.primaryOtgDisables == 0u,
+			       "secondary plane bringup with joint DML2.1 regs succeeds with zero violations");
+		}
+
+		// B. Reverse boot order: single HDMI primary (OTG0) -> DP hotplug secondary (OTG1).
+		{
+			const rdna4mhdml::HeadStreamSpec specs[2] = {
+				makeSpec(1u, true,  false, 3840u, 2160u, 4400u, 2250u, 176u, 88u, 8u, 10u, 594000u, 8u, 0u, 2u, 0u),
+				makeSpec(2u, false, true,  2560u, 1600u, 2720u, 1646u, 48u, 32u, 3u, 6u, 268500u, 8u, 1u, 0u, 0x1Eu),
+			};
+			rdna4mhdml::JointPlan plan {};
+			expect(rdna4mhdml::plan_joint_multihead(soc, specs, 2u, cfg, &plan) &&
+			       plan.ok && plan.disarmFams2 &&
+			       rdna4mhdml::find_pipe_tuple(plan, 1u)->otg == 0u &&
+			       rdna4mhdml::find_pipe_tuple(plan, 2u)->otg == 1u,
+			       "single-HDMI primary -> DP hotplug solves cleanly via joint DML2.1");
+		}
+
+		// C. 3-head mixed DP + HDMI + DP fits inside 21 CRB segments with valid HUBP/TTU on all heads.
+		{
+			const rdna4mhdml::HeadStreamSpec specs[3] = {
+				makeSpec(1u, true,  true,  2560u, 1600u, 2720u, 1646u, 48u, 32u, 3u, 6u, 268500u, 8u, 0u, 0u, 0x1Eu),
+				makeSpec(2u, false, false, 2560u, 1440u, 2720u, 1481u, 48u, 32u, 3u, 5u, 241500u, 8u, 1u, 1u, 0u),
+				makeSpec(3u, false, true,  1920u, 1080u, 2200u, 1125u, 88u, 44u, 4u, 5u, 148500u, 8u, 2u, 2u, 0x14u),
+			};
+			rdna4mhdml::JointPlan plan {};
+			expect(rdna4mhdml::plan_joint_multihead(soc, specs, 3u, cfg, &plan) &&
+			       plan.ok && plan.headCount == 3u && plan.topoPlan.totalPipesUsed == 3u,
+			       "3-head mixed DP+HDMI+DP solves cleanly via joint DML2.1");
+		}
+
+		// D. Primary-first non-disruptive arbitration: candidate exceeding TMDS 600 MHz ceiling is
+		//    rejected by joint DML2.1 BEFORE touching hardware, while stepped-down rung passes.
+		{
+			const rdna4mhdml::HeadStreamSpec badSpecs[2] = {
+				makeSpec(1u, true,  true,  2560u, 1600u, 2720u, 1646u, 48u, 32u, 3u, 6u, 268500u, 8u, 0u, 0u, 0x1Eu),
+				makeSpec(2u, false, false, 3840u, 2160u, 4400u, 2250u, 176u, 88u, 8u, 10u, 594000u, 10u, 2u, 2u, 0u),
+			};
+			rdna4mhdml::JointPlan badPlan {};
+			expect(!rdna4mhdml::plan_joint_multihead(soc, badSpecs, 2u, cfg, &badPlan) &&
+			       !badPlan.ok && badPlan.failStage == rdna4mhdml::FailStage::DmlSolve &&
+			       std::strcmp(rdna4mhdml::fail_stage_name(badPlan.failStage), "dml-solve") == 0,
+			       "joint DML2.1 rejects over-TMDS 4K60 10bpc candidate with FailStage::DmlSolve");
+
+			// Step down ONLY the secondary to 1080p60 10bpc (185.6 MHz TMDS) while primary is unchanged.
+			const rdna4mhdml::HeadStreamSpec stepDown[2] = {
+				badSpecs[0],
+				makeSpec(2u, false, false, 1920u, 1080u, 2200u, 1125u, 88u, 44u, 4u, 5u, 148500u, 10u, 2u, 2u, 0u),
+			};
+			rdna4mhdml::JointPlan okPlan {};
+			expect(rdna4mhdml::plan_joint_multihead(soc, stepDown, 2u, cfg, &okPlan) &&
+			       okPlan.ok && okPlan.failStage == rdna4mhdml::FailStage::None,
+			       "stepping down only the candidate secondary passes joint DML2.1 with primary untouched");
+		}
+	}
+
+	// F. Self-aliased scratchInput regression + DSC high-refresh dual-head + exact FailStage diagnostics.
+	{
+		const rdna4dml::Soc soc8 = makeDmlSoc(32u, 8u);
+		rdna4multi::AllocatorConfig cfg {};
+		cfg.allowOdmCombine = true;
+		cfg.allowMst = true;
+		cfg.mall = rdna4multi::query_mall_profile(amdgpu::AsicId::Navi44, 8u);
+
+		// Calling plan_joint_multihead with soc aliasing scratchIn.soc must preserve soc (never zero it).
+		auto *scratchIn = static_cast<rdna4dml::Input *>(std::calloc(1u, sizeof(rdna4dml::Input)));
+		auto *scratchOut = static_cast<rdna4dml::Result *>(std::calloc(1u, sizeof(rdna4dml::Result)));
+		expect(scratchIn != nullptr && scratchOut != nullptr, "heap scratch allocated");
+		scratchIn->soc = soc8;
+		const rdna4mhdml::HeadStreamSpec aliasedSpecs[2] = {
+			makeSpec(1u, true,  true,  2560u, 1600u, 2720u, 1800u, 48u, 32u, 3u, 6u, 293760u, 10u, 0u, 1u, 0u),
+			makeSpec(2u, false, false, 3840u, 2160u, 4400u, 2250u, 176u, 88u, 8u, 10u, 594000u, 8u, 1u, 2u, 0u),
+		};
+		rdna4mhdml::JointPlan aliasedPlan {};
+		expect(rdna4mhdml::plan_joint_multihead(scratchIn->soc, aliasedSpecs, 2u, cfg, &aliasedPlan,
+		                                        scratchIn, scratchOut) &&
+		       aliasedPlan.ok && aliasedPlan.dmlSolved &&
+		       aliasedPlan.failStage == rdna4mhdml::FailStage::None &&
+		       aliasedPlan.topoStatus == rdna4multi::AllocStatus::Ok,
+		       "plan_joint_multihead succeeds even when soc aliases scratchInput->soc");
+
+		// High-refresh DSC primary (2560x1600@240Hz 4-slice DSC) + 4K60 HDMI TMDS on 8-ch Navi 44.
+		rdna4mhdml::HeadStreamSpec dscSpecs[2] = {
+			makeSpec(1u, true,  true,  2560u, 1600u, 2720u, 1800u, 48u, 32u, 3u, 6u, 1175050u, 10u, 0u, 1u, 0u),
+			makeSpec(2u, false, false, 3840u, 2160u, 4400u, 2250u, 176u, 88u, 8u, 10u, 594000u, 8u, 1u, 2u, 0u),
+		};
+		dscSpecs[0].dscSlices = 4u;
+		dscSpecs[0].dscBppX16 = 240u;
+		rdna4mhdml::JointPlan dscPlan {};
+		expect(rdna4mhdml::plan_joint_multihead(soc8, dscSpecs, 2u, cfg, &dscPlan,
+		                                        scratchIn, scratchOut) &&
+		       dscPlan.ok && dscPlan.dmlSolved && dscPlan.compbufSegments +
+		       dscPlan.heads[0].detSegments[0] + dscPlan.heads[1].detSegments[0] <= 21u,
+		       "8-ch Navi 44 joint DML2.1 solves 240Hz DSC DP + 4K60 HDMI TMDS cleanly");
+
+		// BuildStream failure reports exact FailStage::BuildStream, head index, and detail code.
+		rdna4mhdml::HeadStreamSpec badClkSpecs[2] = { aliasedSpecs[0], aliasedSpecs[1] };
+		badClkSpecs[0].pixelClockKhz = 3000000u; // > 2.5 GHz ceiling
+		rdna4mhdml::JointPlan badClkPlan {};
+		expect(!rdna4mhdml::plan_joint_multihead(soc8, badClkSpecs, 2u, cfg, &badClkPlan,
+		                                         scratchIn, scratchOut) &&
+		       badClkPlan.failStage == rdna4mhdml::FailStage::BuildStream &&
+		       badClkPlan.failHeadIndex == 0u && badClkPlan.failDetail == 3u &&
+		       std::strcmp(rdna4mhdml::fail_stage_name(badClkPlan.failStage), "build-stream") == 0,
+		       "over-range pixel clock reports FailStage::BuildStream idx=0 detail=3");
+
+		// 8-BPP linear FP16 (dml2_444_64) primary + 4-BPP 4K60 secondary solves cleanly via joint DML2.1.
+		rdna4mhdml::HeadStreamSpec fp16Specs[2] = { aliasedSpecs[0], aliasedSpecs[1] };
+		fp16Specs[0].srcBytesPerPixel = 8u;
+		rdna4mhdml::JointPlan fp16Plan {};
+		expect(rdna4mhdml::plan_joint_multihead(soc8, fp16Specs, 2u, cfg, &fp16Plan,
+		                                        scratchIn, scratchOut) &&
+		       fp16Plan.ok && fp16Plan.dmlSolved &&
+		       fp16Plan.heads[0].hubpRegs[0].valid && fp16Plan.heads[1].hubpRegs[0].valid &&
+		       (fp16Plan.compbufSegments + fp16Plan.heads[0].detSegments[0] +
+		        fp16Plan.heads[1].detSegments[0]) <= 21u,
+		       "8-ch Navi 44 joint DML2.1 solves 8-BPP FP16 primary + 4-BPP 4K60 HDMI secondary");
+
+		// DIG collision reports FailStage::TopoAlloc with DigConflict status.
+		rdna4mhdml::HeadStreamSpec digClashSpecs[2] = { aliasedSpecs[0], aliasedSpecs[1] };
+		digClashSpecs[1].dig = digClashSpecs[0].dig;
+		rdna4mhdml::JointPlan digClashPlan {};
+		expect(!rdna4mhdml::plan_joint_multihead(soc8, digClashSpecs, 2u, cfg, &digClashPlan,
+		                                         scratchIn, scratchOut) &&
+		       digClashPlan.failStage == rdna4mhdml::FailStage::TopoAlloc &&
+		       digClashPlan.topoStatus == rdna4multi::AllocStatus::DigConflict &&
+		       std::strcmp(rdna4mhdml::fail_stage_name(digClashPlan.failStage), "topo-alloc") == 0,
+		       "DIG collision reports FailStage::TopoAlloc + AllocStatus::DigConflict");
+
+		std::free(scratchOut);
+		std::free(scratchIn);
+	}
+
+	// E. Blanked DET rollback (zero_blanked_pipe_det): refuses live unblanked pipe, temporarily
+	//    re-clocks a gated blanked/drained pipe while OTG is still ticking so DET_CUR drops to 0,
+	//    restores HUBP_CLK_CNTL, and leaves zero_inactive_pipe_det a clean no-op after OTG disable.
+	{
+		struct BlankedDetMock {
+			std::unordered_map<uint32_t, uint32_t> regs;
+			uint32_t detWrites = 0u;
+			bool sawClockedWrite = false;
+			uint32_t rd(uint32_t off) const {
+				auto it = regs.find(off);
+				return (it != regs.end()) ? it->second : 0u;
+			}
+			bool wr(uint32_t off, uint32_t val) {
+				if (off == rdna4det::kSeg2Det0Ctrl + 2u) {
+					++detWrites;
+					const uint32_t req = val & rdna4det::kDetSizeMask;
+					const uint32_t clk = rd(rdna4det::kSeg2Hubp0ClkCntl + 2u * rdna4det::kSeg2HubpStride);
+					const uint32_t otg = rd(rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride);
+					if ((clk & rdna4det::kHubpClkEnableMask) == rdna4det::kHubpClkEnableMask &&
+					    (otg & rdna4det::kOtgActiveMask) != 0u) {
+						sawClockedWrite = true;
+						regs[off] = req | (req << rdna4det::kDetCurShift);
+					} else {
+						// Unclocked or stopped OTG: DET_CUR stalls at old value (matches live HW status=4).
+						regs[off] = (regs[off] & rdna4det::kDetCurMask) | req;
+					}
+					return true;
+				}
+				regs[off] = val;
+				return true;
+			}
+			rdna4det::Hw hw() {
+				return rdna4det::Hw {
+					this,
+					[](void *c, uint32_t o) -> uint32_t { return static_cast<BlankedDetMock *>(c)->rd(o); },
+					[](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<BlankedDetMock *>(c)->wr(o, v); },
+					[](void *, uint32_t) {},
+				};
+			}
+		} bm;
+		bm.regs[rdna4det::kSeg2CompbufCtrl] = 0x00040101u;
+		bm.regs[rdna4det::kSeg2Otg0Control + 0u * rdna4det::kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+		bm.regs[rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride] = rdna4det::kOtgActiveMask;
+		bm.regs[rdna4det::kSeg2Det0Ctrl + 0u] = 0x00000a0au;
+		bm.regs[rdna4det::kSeg2Det0Ctrl + 2u] = 0x00000a0au;
+		// Live unblanked pipe 2 -> must refuse with kSkippedMultiPipe.
+		bm.regs[rdna4det::kSeg2Hubp0Cntl + 2u * rdna4det::kSeg2HubpStride] = 0x00000020u;
+		bm.regs[rdna4det::kSeg2Hubp0ClkCntl + 2u * rdna4det::kSeg2HubpStride] = 0u;
+		expect(rdna4det::zero_blanked_pipe_det(bm.hw(), 2u) == rdna4det::kSkippedMultiPipe && bm.detWrites == 0u,
+		       "zero_blanked_pipe_det refuses unblanked pipe without touching DET");
+
+		// Blanked + drained pipe 2 with HUBP clock gated off while OTG2 is still ticking -> succeeds!
+		bm.regs[rdna4det::kSeg2Hubp0Cntl + 2u * rdna4det::kSeg2HubpStride] =
+		    rdna4det::kHubpBlankEnBit | rdna4det::kHubpNoOutstandingBit | 0x20u;
+		expect(rdna4det::zero_blanked_pipe_det(bm.hw(), 2u) == rdna4det::kOk &&
+		       bm.sawClockedWrite &&
+		       bm.regs[rdna4det::kSeg2Det0Ctrl + 2u] == 0u &&
+		       bm.regs[rdna4det::kSeg2Hubp0ClkCntl + 2u * rdna4det::kSeg2HubpStride] == 0u,
+		       "zero_blanked_pipe_det re-clocks blanked HUBP2 to drain DET2_CUR->0 and restores HUBP_CLK");
+
+		// After OTG2 stops, zero_inactive_pipe_det is a zero-write kOk no-op.
+		bm.regs[rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride] = 0u;
+		const uint32_t writesBefore = bm.detWrites;
+		expect(rdna4det::zero_inactive_pipe_det(bm.hw(), 2u) == rdna4det::kOk &&
+		       bm.detWrites == writesBefore,
+		       "zero_inactive_pipe_det is a clean zero-write no-op after blanked DET drain");
+	}
+
+	// F. Runtime secondary rollback with live OTG2 & DPPCLK-gated DET latching:
+	//    rollback_secondary_plane must zero DET2 (0xd -> 0) BEFORE gating HUBP2/DPPCLK2,
+	//    so subsequent CRB rebalance (e.g. rollback target=6 with deferredCurMask) enters
+	//    phase=grow (0 -> 6) and succeeds on the first try without status=4 shrink stall.
+	{
+		struct DppGatedRollbackMock {
+			std::unordered_map<uint64_t, uint32_t> regs;
+			bool sawClockedDetZero = false;
+			bool sawUnclockedDetWrite = false;
+			static uint64_t key(uint32_t seg, uint32_t off) {
+				return (static_cast<uint64_t>(seg) << 32) | off;
+			}
+			uint32_t rd(uint32_t seg, uint32_t off) const {
+				auto it = regs.find(key(seg, off));
+				return (it != regs.end()) ? it->second : 0u;
+			}
+			bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+				const uint32_t hb = 2u * rdna4secplane::kSeg2HubpStride;
+				const uint32_t mb = 2u * rdna4secplane::kSeg3MpccStride;
+				if (seg == 2u && off == rdna4secplane::kSeg2Hubp0Cntl + hb) {
+					uint32_t next = val;
+					if ((val & rdna4secplane::kHubpBlankEnMask) != 0u) {
+						next |= rdna4secplane::kHubpNoOutstandingReq | rdna4secplane::kHubpInBlankMask;
+					}
+					regs[key(seg, off)] = next;
+					return true;
+				}
+				if (seg == 2u && off == rdna4secplane::kSeg2Hubp0ClkCntl + hb) {
+					uint32_t next = val & ~rdna4secplane::kHubpClkStatusMask;
+					if ((val & rdna4secplane::kHubpClkEnableMask) != 0u) next |= rdna4secplane::kHubpClkStatusMask;
+					regs[key(seg, off)] = next;
+					return true;
+				}
+				if (seg == 3u && off == rdna4secplane::kSeg3Mpcc0Control + mb) {
+					regs[key(seg, off)] = val;
+					regs[key(3u, rdna4secplane::kSeg3Mpcc0Status + mb)] =
+					    ((val & 3u) == 0u) ? rdna4secplane::kMpccStatusIdleDisVal : 0u;
+					return true;
+				}
+				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + 0u) {
+					const uint32_t req = val & rdna4det::kDetSizeMask;
+					regs[key(seg, off)] = req | (req << rdna4det::kDetCurShift);
+					return true;
+				}
+				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + 2u) {
+					const uint32_t req = val & rdna4det::kDetSizeMask;
+					const bool dppOn = ((rd(1u, rdna4det::kSeg1DppClkCtrl) & (1u << (3u * 2u))) != 0u) &&
+					                   ((rd(1u, rdna4det::kSeg1DppClk0DtoParam + 2u) & 0xFFFFu) != 0u);
+					const bool hubpOn = (rd(2u, rdna4secplane::kSeg2Hubp0ClkCntl + hb) &
+					                     rdna4secplane::kHubpClkEnableMask) == rdna4secplane::kHubpClkEnableMask;
+					const bool otgOn = (rd(2u, rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride) &
+					                    rdna4det::kOtgActiveMask) != 0u;
+					if (dppOn && hubpOn && otgOn) {
+						if (req == 0u) sawClockedDetZero = true;
+						regs[key(seg, off)] = req | (req << rdna4det::kDetCurShift);
+					} else {
+						sawUnclockedDetWrite = true;
+						// Simulate real DCN 4.01 silicon: DET_CUR stalls when DPPCLK2/HUBP2_CLK are off.
+						regs[key(seg, off)] = (rd(seg, off) & rdna4det::kDetCurMask) | req;
+					}
+					return true;
+				}
+				regs[key(seg, off)] = val;
+				return true;
+			}
+			rdna4secplane::PlaneHw planeHw() {
+				return rdna4secplane::PlaneHw {
+					this,
+					[](void *c, uint32_t s, uint32_t o) -> uint32_t {
+						return static_cast<DppGatedRollbackMock *>(c)->rd(s, o);
+					},
+					[](void *c, uint32_t s, uint32_t o, uint32_t v) -> bool {
+						return static_cast<DppGatedRollbackMock *>(c)->wr(s, o, v);
+					},
+					[](void *, uint32_t) {},
+				};
+			}
+			rdna4det::Hw detHw() {
+				rdna4det::Hw h {};
+				h.cookie = this;
+				h.rdSeg1 = [](void *c, uint32_t o) -> uint32_t {
+					return static_cast<DppGatedRollbackMock *>(c)->rd(1u, o);
+				};
+				h.wrSeg1 = [](void *c, uint32_t o, uint32_t v) -> bool {
+					return static_cast<DppGatedRollbackMock *>(c)->wr(1u, o, v);
+				};
+				h.rdSeg2 = [](void *c, uint32_t o) -> uint32_t {
+					return static_cast<DppGatedRollbackMock *>(c)->rd(2u, o);
+				};
+				h.wrSeg2 = [](void *c, uint32_t o, uint32_t v) -> bool {
+					return static_cast<DppGatedRollbackMock *>(c)->wr(2u, o, v);
+				};
+				h.delayUs = [](void *, uint32_t) {};
+				return h;
+			}
+		} rm;
+		const uint32_t hb2 = 2u * rdna4secplane::kSeg2HubpStride;
+		rm.regs[DppGatedRollbackMock::key(1u, rdna4det::kSeg1DppClkCtrl)] = (1u << 0) | (1u << 6);
+		rm.regs[DppGatedRollbackMock::key(1u, rdna4det::kSeg1DppClk0DtoParam + 2u)] = rdna4det::kDppClkDtoUnit;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2CompbufCtrl)] = 0x00040101u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Otg0Control + 0u * rdna4det::kSeg2OtgStride)] =
+		    rdna4det::kOtgActiveMask;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride)] =
+		    0x00010201u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Det0Ctrl + 0u)] = 0x00000707u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4det::kSeg2Det0Ctrl + 2u)] = 0x00000d0du;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4secplane::kSeg2Hubp0Cntl + hb2)] = 0x00000020u;
+		rm.regs[DppGatedRollbackMock::key(2u, rdna4secplane::kSeg2Hubp0ClkCntl + hb2)] =
+		    rdna4secplane::kHubpClkEnableMask | rdna4secplane::kHubpClkStatusMask;
+
+		const auto rb = rdna4secplane::rollback_secondary_plane(rm.planeHw(), 2u, 2u, 3840u, 2160u);
+		expect(rb.drainedOk && rb.detZeroed && rb.mpccIdle && rb.hubpClkOff &&
+		       rm.sawClockedDetZero && !rm.sawUnclockedDetWrite &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 2u) == 0u &&
+		       (rm.rd(1u, rdna4det::kSeg1DppClkCtrl) & (1u << 6)) == 0u &&
+		       rm.rd(1u, rdna4det::kSeg1DppClk0DtoParam + 2u) == 0u,
+		       "rollback_secondary_plane zeroes DET2 while DPPCLK2+HUBP2_CLK are active before gating clocks");
+
+		// Subsequent standalone zero_blanked_pipe_det is a clean no-op.
+		expect(rdna4det::zero_blanked_pipe_det(rm.detHw(), 2u) == rdna4det::kOk,
+		       "zero_blanked_pipe_det is kOk no-op after rollback_secondary_plane drained DET2");
+
+		// Post-rollback CRB rebalance to target=6 (with primary growing 7->14) enters phase=grow
+		// on pipe 2 (0->6) and succeeds on the first try with deferredCurMask = 1<<2.
+		rdna4det::CrbPlan rbPlan {};
+		rbPlan.status = rdna4det::kOk;
+		rbPlan.compbufSegs = 1u;
+		rbPlan.detSegs[0] = 14u;
+		rbPlan.detSegs[2] = 6u;
+		rdna4det::DetDiag diag {};
+		expect(rdna4det::program_multi_pipe_det(rm.detHw(), rbPlan, rdna4det::kDetPollBudgetUs, &diag, 1u << 2u) ==
+		       rdna4det::kOk &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 0u) == 0x00000e0eu &&
+		       rm.rd(2u, rdna4det::kSeg2Det0Ctrl + 2u) == 0x00000006u,
+		       "post-rollback program_multi_pipe_det grows DET2 0->6 with deferredCurMask on first try");
+	}
+
+	// 4. Fail-closed DCC MCACHE disjointness verifier (prevents two live DCC heads colliding on MCACHE 0).
+	{
+		rdna4mhdml::HeadStreamSpec specs[2] {};
+		specs[0].displayId = 1u;
+		specs[0].dccEnable = true;
+		specs[1].displayId = 3u;
+		specs[1].dccEnable = true;
+
+		rdna4mhdml::JointPlan jp {};
+		jp.ok = true;
+		jp.headCount = 2u;
+		jp.heads[0].valid = true;
+		jp.heads[0].displayId = 1u;
+		jp.heads[0].dppCount = 1u;
+		jp.heads[0].mcache[0] = { true, true, 0u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		jp.heads[1].valid = true;
+		jp.heads[1].displayId = 3u;
+		jp.heads[1].dppCount = 1u;
+		jp.heads[1].mcache[0] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts distinct MCACHE IDs (0 vs 1)");
+
+		jp.heads[1].mcache[0].mcacheIdFirst = 0u;
+		expect(!rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint rejects colliding MCACHE ID 0 across two live DCC heads");
+
+		// 2:1 ODM secondary (2 pipes) + 1-pipe primary:
+		// sibling ODM pipes of one plane legitimately share that plane's MCACHE ID (1, 1);
+		// distinct IDs (1, 2) also pass, while any overlap with primary MCACHE 0 fails.
+		jp.heads[1].dppCount = 2u;
+		jp.heads[1].mcache[0] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		jp.heads[1].mcache[1] = { true, true, 1u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary sharing plane MCACHE (1, 1)");
+		jp.heads[1].mcache[1] = { true, true, 2u, 15u, 0xFFFFu, 15u, 15u, 0xFFFFu };
+		expect(rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint accepts 1-pipe primary (0) + 2:1 ODM secondary (1, 2)");
+		jp.heads[1].mcache[1].mcacheIdFirst = 0u;
+		expect(!rdna4mhdml::dcc_mcaches_disjoint(jp, specs, 2u),
+		       "dcc_mcaches_disjoint rejects 2:1 ODM partner pipe colliding with primary MCACHE 0");
+
+		// 5. Peer DCC preservation across transient post-modeset invalidation windows.
+		uint8_t sw = 0u;
+		bool dcc = false;
+		rdna4mhdml::resolve_peer_dcc_state(false, false, true, sw, dcc);
+		expect(dcc && sw == 3u,
+		       "resolve_peer_dcc_state preserves peer DCC+SW_64KB_2D when live HUBP still scans DCC after invalidation");
+		sw = 0u;
+		dcc = false;
+		rdna4mhdml::resolve_peer_dcc_state(false, true, false, sw, dcc);
+		expect(dcc && sw == 3u,
+		       "resolve_peer_dcc_state preserves peer DCC+SW_64KB_2D when peer DCC request is queued");
+		sw = 3u;
+		dcc = true;
+		rdna4mhdml::resolve_peer_dcc_state(false, false, false, sw, dcc);
+		expect(!dcc && sw == 3u,
+		       "resolve_peer_dcc_state clears DCC while keeping tiled non-DCC swizzle when all DCC signals are false");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -754,6 +1242,7 @@ int main() {
 	test_sim_odm_plus_multi_display_and_downgrade();
 	test_sim_mst_hub_plus_hdmi_live_rebalance();
 	test_sim_multi_display_fault_isolation();
+	test_sim_joint_multihead_dml_and_blanked_det_rollback();
 	std::printf("dcn_multi_display_sim_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

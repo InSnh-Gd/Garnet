@@ -411,25 +411,17 @@ const NativeS1bState &native_s1b_state() { return gPmfw.s1b; }
 }  // namespace amdgpu
 
 namespace rdna4dcn {
-uint32_t scanStatus(struct rdna4n_scan_status *out) {
-    if (gPmfw.frame_fail) return 0xe00002d8u;
+bool dispSamplePrimaryFrameCount(uint32_t *outFrameCount) {
+    if (!outFrameCount || gPmfw.frame_fail || !gPmfw.lit) return false;
     pthread_mutex_lock(&gPmfw.mu);
     gPmfw.now_ns += 1000ull;
     gPmfw.advance_frames();
-    std::memset(out, 0, sizeof(*out));
-    out->frame_count = static_cast<uint64_t>(gPmfw.frame_acc);
+    *outFrameCount = static_cast<uint32_t>(gPmfw.frame_acc);
     pthread_mutex_unlock(&gPmfw.mu);
-    return 0u;
+    return true;
 }
 
-bool modeTrialBusy() { return gTrialBusy; }
-
-uint32_t scanQuery(struct rdna4n_scan_query *out) {
-    std::memset(out, 0, sizeof(*out));
-    out->flags = (gPmfw.lit ? RDNA4N_SCANQ_LIT : 0u) |
-                 (gPmfw.acquired ? RDNA4N_SCANQ_ACQUIRED : 0u);
-    return 0u;
-}
+bool displayTransitionBusy() { return gTrialBusy; }
 }  // namespace rdna4dcn
 
 namespace {
@@ -513,6 +505,22 @@ void test_default_boot_clocks_and_snapshot(Suite &s) {
             gPmfw.hardmin_clk_order[0] == kClkDispclk &&
             gPmfw.hardmin_clk_order[1] == kClkDppclk,
             "smu_dal_set_display_clocks raises DISPCLK (clk 6) before DPPCLK (clk 7)");
+
+    // 2b. Per-OTG multi-head clock floor: lower-clock OTG0 must never undercut higher-clock OTG2.
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 2u, 624000u, 612000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 624u && gPmfw.hardmin_dpp == 612u,
+            "smu_dal_set_pipe_display_clocks sets OTG2 4K60 floor (624/612 MHz)");
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 0u, 309000u, 303000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 624u && gPmfw.hardmin_dpp == 612u,
+            "OTG0 2560x1600 modeset cannot lower SMU hard-min below active OTG2 4K60 floor");
+    amdgpu::smu_dal_clear_pipe_display_clocks(2u);
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 0u, 309000u, 303000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 309u && gPmfw.hardmin_dpp == 303u,
+            "clearing OTG2 floor lets OTG0 relax DISPCLK/DPPCLK cleanly");
+    amdgpu::smu_dal_reset_pipe_display_clocks();
 
     // 3. Read-only clock snapshot succeeds without garnet-dmcub-fw=1 whenever SMU is online.
     ClockSnapshot snap{};

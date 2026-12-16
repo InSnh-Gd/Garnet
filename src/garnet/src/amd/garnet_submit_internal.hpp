@@ -3,7 +3,7 @@
 //
 // garnet_submit_internal.hpp: Shared internal state, ranked lock hierarchy,
 // hot/cold BO & Session structures, transactional PtMem page-table allocator,
-// and cross-TU declarations for the decomposed M3 native GPU engine.
+// and cross-TU declarations for the native GPU submission engine.
 //
 // Strict Lock Order (never invert; never wait on GPU under Ranks 1..3):
 //   Rank 0: ScopedGfxOffGuard    (SmuSeq / DisallowGfxOff RPC — ALWAYS acquired
@@ -52,6 +52,7 @@
 #include "garnet_app_credit_pure.h"
 #include "garnet_app_policy_pure.h"
 #include "garnet_compute_power_pure.h"
+#include "garnet_dma_mapper.h"
 #include "garnet_hang_recovery_pure.h"
 #include "garnet_irq_wait_pure.h"
 #include "garnet_multisession_pure.h"
@@ -131,10 +132,9 @@ struct Bo {
     IOMemoryDescriptor     *vmd  { nullptr };   // BAR0 sub-descriptor (visible VRAM)
     IOBufferMemoryDescriptor *gmd { nullptr };  // GTT backing descriptor
     IOMemoryDescriptor     *hmd  { nullptr };   // Wired host-import descriptor
-    uint64_t               *hpages { nullptr }; // Physical page array (GTT or host)
+    GarnetDmaMapping        dma  {};            // Persistent IODMACommand::kMapped IOVA owner
+    uint64_t               *hpages { nullptr }; // Persistent IOVA (or phys) page array owned by dma
     uint32_t                pageCount  { 0u };
-    uint32_t                scanPinMask { 0u };
-    uint32_t                scanPinGen  { 0u };
     uint8_t                 pinLeak     { 0u };
     uint8_t                 sysCounted  { 0u };
     uint8_t                 visCounted  { 0u };
@@ -145,12 +145,16 @@ struct Bo {
 };
 
 struct DetachedSysMem {
-    IOBufferMemoryDescriptor *gmd    { nullptr };
-    IOMemoryDescriptor       *hmd    { nullptr };
-    uint64_t                 *hpages { nullptr };
-    uint32_t                  pageCount { 0u };
-    uint64_t                  bytes  { 0ull };
-    bool                      isHost { false };
+    IOBufferMemoryDescriptor *gmd              { nullptr };
+    IOMemoryDescriptor       *hmd              { nullptr };
+    GarnetDmaMapping          dma              {};
+    uint64_t                 *hpages           { nullptr };
+    uint32_t                  pageCount        { 0u };
+    uint64_t                  bytes            { 0ull };
+    bool                      isHost           { false };
+    uint32_t                  mode             { kRelNormal };
+    void                     *sharedVramBo     { nullptr };
+    bool                      sharedVramBoLeak { false };
 };
 
 struct DeferredVramFree {
@@ -185,7 +189,6 @@ struct Session {
     bool      poisoned { false };
     bool      faulted  { false };
     bool      guilty   { false };
-    bool      hasScanout { false };
     uint64_t  appKey   { 0ull };
     uint64_t  lastFaultAddr { 0ull };
     uint32_t  lastFaultProt { 0u };
@@ -224,6 +227,7 @@ struct Session {
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
     uint64_t  lastSdmaSeq { 0ull };
+    rdna4native::g2::GfxQosTracker gfxQos {};
     uint64_t  lastSdmaSubmitNs     { 0ull };
     uint64_t  lastSdmaAccountedSeq { 0ull };
     uint32_t  sdmaDirectSlotMask { 0u };
@@ -284,7 +288,7 @@ extern IOLock          *gWaitLock;
 
 extern BringupContext  *gCtx;
 extern Session          gSess;                   // Slot 0 (static primary/WS slot)
-extern Session         *gSlot[kMaxSessions];     // Slots 0..63
+extern Session         *gSlot[kMaxSessions];     // Slots 0..255
 extern uint32_t         gNextSessionId;
 extern uint32_t         gActiveSessions;
 extern uint32_t         gWsSlot;
@@ -676,9 +680,13 @@ void     deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired);
 void     vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
                                bool needWaitForInv);
 void     bo_detach_sysmem(Bo &b, DetachedSysMem *out);
-void     detached_sys_release(const DetachedSysMem &d, uint32_t mode);
+void     detached_sys_release(DetachedSysMem &d, uint32_t mode);
 void     bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut);
-void     session_release_all_bos(Session *s, uint32_t mode);
+void     session_release_all_bos(Session *s, uint32_t mode,
+                                 DetachedSysMem **outDetachedList = nullptr,
+                                 uint32_t *outDetachedCount = nullptr,
+                                 uint32_t *outDetachedCap = nullptr);
+void     detached_sys_release_list(DetachedSysMem *list, uint32_t count, uint32_t cap);
 void     s3_evict_discard_locked();
 
 // GFX ring & waits (garnet_ring_gfx.cpp)
@@ -734,6 +742,8 @@ void     n1c_utcl2_shutdown();
 // App policy & G4/G5 scheduler (garnet_app_policy.cpp)
 bool     apps_on();
 bool     allowlist_strict_on();
+uint64_t app_vram_cap_bytes_for(uint64_t visPool, uint64_t hiPool,
+                                uint64_t visibleVram, uint64_t realVram);
 uint64_t app_vram_cap_bytes();
 uint64_t app_vis_cap_bytes();
 bool     app_budget_take(Session *s, uint64_t bytes, bool vis);

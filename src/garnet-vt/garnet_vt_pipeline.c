@@ -155,11 +155,26 @@ VkResult garnet_vt_ring_ensure_bitstream(const struct garnet_video_device *devic
                                          size_t bytes, size_t maxBytes) {
     if (!device || !session || !profile || !slot || !bytes || (maxBytes && bytes > maxBytes))
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const size_t want = bytes <= SIZE_MAX / 2u ? bytes * 2u : bytes;
-    const size_t clamped = (maxBytes && want > maxBytes) ? maxBytes : want;
-    if (clamped <= slot->bitstream.bytes) return VK_SUCCESS;
+    const VkDeviceSize align = session->bitstreamSizeAlignment ? session->bitstreamSizeAlignment : 1u;
+    if (align > UINT32_MAX || bytes > UINT32_MAX)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const VkDeviceSize minAligned = (((VkDeviceSize)bytes + align - 1u) / align) * align;
+    if (minAligned > UINT32_MAX)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    if (slot->bitstream.buffer && minAligned <= slot->bitstream.bytes) return VK_SUCCESS;
+    const size_t minBytes = (size_t)minAligned;
+    size_t want = minBytes <= SIZE_MAX / 2u ? minBytes * 2u : minBytes;
+    if (maxBytes && want > maxBytes) want = maxBytes;
+    if (want < bytes) want = bytes;
+    struct garnet_vt_bitstream next = {0};
+    VkResult res = garnet_vt_create_bitstream(device, session, profile, want, &next);
+    if (res != VK_SUCCESS && want > bytes) {
+        res = garnet_vt_create_bitstream(device, session, profile, bytes, &next);
+    }
+    if (res != VK_SUCCESS) return res;
     garnet_vt_destroy_bitstream(device, &slot->bitstream);
-    return garnet_vt_create_bitstream(device, session, profile, clamped, &slot->bitstream);
+    slot->bitstream = next;
+    return VK_SUCCESS;
 }
 
 VkResult garnet_vt_ring_ensure_optimal(const struct garnet_video_device *device,
@@ -172,8 +187,12 @@ VkResult garnet_vt_ring_ensure_optimal(const struct garnet_video_device *device,
         slot->optimal.extent.height == codedExtent.height &&
         slot->optimal.toSurface == toSurface)
         return VK_SUCCESS;
+    struct garnet_vt_optimal_image next = {0};
+    const VkResult res = garnet_vt_create_optimal_image(device, profile, codedExtent, format, toSurface, &next);
+    if (res != VK_SUCCESS) return res;
     garnet_vt_destroy_optimal_image(device, &slot->optimal);
-    return garnet_vt_create_optimal_image(device, profile, codedExtent, format, toSurface, &slot->optimal);
+    slot->optimal = next;
+    return VK_SUCCESS;
 }
 
 VkResult garnet_vt_ring_prepare_surface(const struct garnet_video_device *device,

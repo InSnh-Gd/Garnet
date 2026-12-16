@@ -36,6 +36,7 @@ GARNET_INTERNAL _Atomic uint64_t rdna4_vram_alloc_total = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_heap_reserved = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_pipes_new = 0;
 GARNET_INTERNAL _Atomic int      rdna4_submit_fault = VK_SUCCESS;
+static _Atomic uint32_t          g_ioAccelLinearStorageMask = 0u;
 GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT = NULL;
 GARNET_INTERNAL PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable  = NULL;
@@ -528,6 +529,27 @@ static void gm_darwin_init_grnt_tiers(void) {
 }
 #endif
 
+#ifdef __APPLE__
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+#ifndef SANDBOX_FILTER_NONE
+#define SANDBOX_FILTER_NONE     0
+#endif
+#ifndef SANDBOX_FILTER_PATH
+#define SANDBOX_FILTER_PATH     1
+#endif
+#ifndef SANDBOX_CHECK_NO_REPORT
+#define SANDBOX_CHECK_NO_REPORT 0x40000000
+#endif
+static int gm_darwin_sandbox_check(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (!op) return sandbox_check(getpid(), NULL, SANDBOX_FILTER_NONE);
+    if (path && path[0]) {
+        return sandbox_check(getpid(), op, SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
+    }
+    return sandbox_check(getpid(), op, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT);
+}
+#endif
+
 static gm_platform_ops_t gm_default_platform(void) {
     gm_platform_ops_t ops = gm_platform_posix_default();
     ops.user_cache_dir_fn = gm_darwin_user_cache_dir;
@@ -535,6 +557,7 @@ static gm_platform_ops_t gm_default_platform(void) {
     ops.bundle_res_dir_fn = gm_darwin_bundle_res_dir;
     ops.dispatch_bg_fn = gm_darwin_dispatch_bg;
 #ifdef __APPLE__
+    ops.sandbox_check_fn = gm_darwin_sandbox_check;
     ops.query_bar0_bytes_fn = gm_darwin_query_bar0_bytes;
 #endif
     return ops;
@@ -574,11 +597,9 @@ GARNET_INTERNAL BOOL rdna4_allow(void) {
 }
 
 #ifdef __APPLE__
-static int gm_darwin_reg_display_active(uint32_t port) {
-    if (!port) return -1;
-    CFTypeRef val = IORegistryEntryCreateCFProperty((io_registry_entry_t)port,
-                                                    CFSTR("Garnet,DisplayActive"),
-                                                    kCFAllocatorDefault, 0);
+static int gm_darwin_reg_bool_prop(io_registry_entry_t entry, CFStringRef key) {
+    if (!entry) return -1;
+    CFTypeRef val = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
     if (!val) return -1;
     int res = -1;
     if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
@@ -590,6 +611,26 @@ static int gm_darwin_reg_display_active(uint32_t port) {
     }
     CFRelease(val);
     return res;
+}
+
+static BOOL gm_darwin_reg_u32_prop(io_registry_entry_t entry, CFStringRef key, uint32_t *out) {
+    if (!entry || !out) return NO;
+    CFTypeRef val = IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+    if (!val) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t n = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &n) && n >= 0 && n <= UINT32_MAX) {
+            *out = (uint32_t)n;
+            ok = YES;
+        }
+    }
+    CFRelease(val);
+    return ok;
+}
+
+static int gm_darwin_reg_display_active(uint32_t port) {
+    return gm_darwin_reg_bool_prop((io_registry_entry_t)port, CFSTR("Garnet,DisplayActive"));
 }
 
 static int gm_darwin_transient_grnt_call(void *ctx, uint32_t selector,
@@ -640,6 +681,54 @@ static BOOL gm_darwin_probe_grnt_snapshot(gm_grnt_probe_t *out) {
     return NO;
 }
 #endif
+
+GARNET_INTERNAL BOOL rdna4_kext_compatible_for_port(uint32_t port) {
+#ifdef __APPLE__
+    uint32_t kextBuild = 0u;
+    BOOL hasBuild = NO;
+    int dispActive = -1;
+    int dispPipeScanout = -1;
+
+    io_registry_entry_t accelEntry = (io_registry_entry_t)port;
+    BOOL ownsAccel = NO;
+    if (!accelEntry) {
+        io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("GarnetAccelerator"));
+        if (svc != IO_OBJECT_NULL) {
+            accelEntry = (io_registry_entry_t)svc;
+            ownsAccel = YES;
+        }
+    }
+    if (accelEntry) {
+        hasBuild = gm_darwin_reg_u32_prop(accelEntry, CFSTR("Garnet,KextBuild"), &kextBuild);
+        dispActive = gm_darwin_reg_bool_prop(accelEntry, CFSTR("Garnet,DisplayActive"));
+        dispPipeScanout = gm_darwin_reg_bool_prop(accelEntry, CFSTR("Garnet,DisplayPipeScanout"));
+        if (ownsAccel) IOObjectRelease(accelEntry);
+    }
+    if (!hasBuild) {
+        const char *kServices[2];
+        gm_darwin_service_order(kServices);
+        for (size_t i = 0u; i < 2u && !hasBuild; ++i) {
+            io_service_t drv = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+            if (drv != IO_OBJECT_NULL) {
+                hasBuild = gm_darwin_reg_u32_prop((io_registry_entry_t)drv, CFSTR("Garnet,Build"), &kextBuild);
+                IOObjectRelease(drv);
+            }
+        }
+    }
+
+    if (!gm_gate_kext_build_compatible(hasBuild ? true : false, kextBuild,
+                                       rdna4_is_ws() ? true : false,
+                                       dispActive == 1,
+                                       dispPipeScanout == 1)) {
+        RDNA4LOG("incompatible kernel kext (build=%u hasBuild=%d dispActive=%d dispPipeScanout=%d; requires >= %u) — declining Metal device; update OpenCore EFI BootKC kexts",
+                 kextBuild, hasBuild ? 1 : 0, dispActive, dispPipeScanout, GM_GRNT_MIN_KEXT_BUILD);
+        return NO;
+    }
+#else
+    (void)port;
+#endif
+    return YES;
+}
 
 GARNET_INTERNAL BOOL rdna4_headless(uint32_t port) {
     static BOOL v = YES;
@@ -745,9 +834,13 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
             : nowNs;
         gm_memory_pool_reap(&RDNA4P.core, doneSer, reapNowNs);
     }
-    /* Evict idle (>2s) host-import cache entries on every throttled tick (or immediately on
-     * emergency OOM / pressure shed) after pool reap drops completed texture refcounts. */
+    /* Evict idle (>2s) host-import and IOAccel VRAM/staging cache entries on every throttled tick
+     * (or immediately on emergency OOM / pressure shed) after pool reap drops completed refcounts. */
     (void)rdna4_linimg_evict_idle((pressureShed || emergencyOom) ? UINT64_MAX : nowNs);
+    (void)rdna4_ioaccel_vram_evict_idle(nowNs,
+                                        (pressureShed || emergencyOom)
+                                            ? RDNA4N_VRAM_PRESSURE_CRITICAL
+                                            : effectivePressure);
     if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
         /* Pass NULL sync_fn so background sweep demotes only clean idle Managed VRAM buffers. */
         (void)gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs,
@@ -795,21 +888,27 @@ static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_lo
     (void)ctx;
     (void)mem_type;
     if (is_device_local) {
-        if (!RDNA4R.managedMgr.vkd || !RDNA4R.managedMgr.dualcopy_enabled) return false;
-        int expected = 0;
-        if (!atomic_compare_exchange_strong_explicit(&g_managedOomSweepActive, &expected, 1,
-                                                     memory_order_acq_rel, memory_order_relaxed)) {
-            return false;
+        bool freedAny = false;
+        if (rdna4_ioaccel_vram_evict_idle(UINT64_MAX, RDNA4N_VRAM_PRESSURE_CRITICAL) > 0u) {
+            freedAny = true;
         }
-        uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
-        uint64_t nowNs = rdna4_now();
-        uint32_t dem = gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs, true,
-                                               gm_managed_vram_to_shadow_sync_cb, NULL);
-        if (dem > 0u && RDNA4P.on) {
-            gm_memory_pool_reap(&RDNA4P.core, doneSer, nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&g_managedOomSweepActive, &expected, 1,
+                                                        memory_order_acq_rel, memory_order_relaxed)) {
+                uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+                uint64_t nowNs = rdna4_now();
+                uint32_t dem = gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs, true,
+                                                       gm_managed_vram_to_shadow_sync_cb, NULL);
+                if (dem > 0u) freedAny = true;
+                atomic_store_explicit(&g_managedOomSweepActive, 0, memory_order_release);
+            }
         }
-        atomic_store_explicit(&g_managedOomSweepActive, 0, memory_order_release);
-        return dem > 0u;
+        if (freedAny && RDNA4P.on) {
+            uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+            gm_memory_pool_reap(&RDNA4P.core, doneSer, rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        }
+        return freedAny;
     }
     return rdna4_linimg_flush_idle() > 0u;
 }
@@ -955,6 +1054,42 @@ GARNET_INTERNAL VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
     return RDNA4R.coreDev.vk.get_buffer_device_address(useDev, info);
 }
 
+GARNET_INTERNAL VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs) {
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || q == VK_NULL_HANDLE ||
+        gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->queue_submit || !vk->wait_for_fences) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult sr = rdna4_fence_take(&fence);
+    if (sr != VK_SUCCESS) return sr;
+
+    if (queueKind == 1) rdna4_compute_qlock();
+    else if (queueKind == 2) gm_mutex_lock(&RDNA4R.coreDev.transfer_q_mu);
+    else rdna4_qlock();
+    sr = vk->queue_submit(q, 0u, NULL, fence);
+    if (queueKind == 1) rdna4_compute_qunlock();
+    else if (queueKind == 2) gm_mutex_unlock(&RDNA4R.coreDev.transfer_q_mu);
+    else rdna4_qunlock();
+
+    if (sr != VK_SUCCESS) {
+        rdna4_fence_give(fence);
+        if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, sr);
+        return sr;
+    }
+
+    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, budgetNs);
+    if (wr == VK_SUCCESS) {
+        rdna4_fence_give(fence);
+        return VK_SUCCESS;
+    }
+    if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, wr);
+    /* Keep unresolved fence leaked so RADV never signals a recycled/destroyed fence. */
+    return wr;
+}
+
 GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer cmd), BOOL *unresolved) {
     if (unresolved) *unresolved = NO;
     if (!block || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) {
@@ -963,7 +1098,8 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
     }
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->allocate_command_buffers || !vk->begin_command_buffer ||
-        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence) {
+        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence ||
+        !vk->wait_for_fences) {
         if (err) *err = rdna4_err(11, @"RADV command dispatch unavailable");
         return NO;
     }
@@ -1011,28 +1147,36 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
     VkResult sr = (er == VK_SUCCESS) ? rdna4_fence_take(&fence) : er;
     BOOL keepLeaked = NO;
     if (sr == VK_SUCCESS) {
-        /* Drain in-flight async compute work before one-shot GFX copies (replaceRegion:/getBytes:)
-         * so host transfers observe prior MEC writes and never race with live compute dispatches. */
-        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE && vk->queue_wait_idle) {
-            rdna4_compute_qlock();
-            (void)vk->queue_wait_idle(RDNA4R.coreDev.compute_q);
-            rdna4_compute_qunlock();
-        }
-        VkSubmitInfo si = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1u,
-            .pCommandBuffers = &cmd,
-        };
-        rdna4_qlock();
-        if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
-            gm_wc_sfence();
-        sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
-        rdna4_qunlock();
-        if (sr == VK_SUCCESS) {
-            sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
-            if (sr != VK_SUCCESS) {
-                keepLeaked = YES;
+        const uint64_t drainDeadlineNs =
+            rdna4_now() + gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+        /* Drain in-flight async compute work with a bounded fence wait before one-shot GFX copies
+         * so host transfers observe prior MEC writes without unbounded queue_wait_idle stalls. */
+        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
+            const uint64_t compBudgetNs = gm_deadline_remaining_ns(rdna4_now(), drainDeadlineNs);
+            VkResult dr = rdna4_drain_queue_bounded(RDNA4R.coreDev.compute_q, 1, compBudgetNs);
+            if (dr != VK_SUCCESS) {
+                sr = dr;
                 if (unresolved) *unresolved = YES;
+            }
+        }
+        if (sr == VK_SUCCESS) {
+            VkSubmitInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1u,
+                .pCommandBuffers = &cmd,
+            };
+            rdna4_qlock();
+            if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+                gm_wc_sfence();
+            sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
+            rdna4_qunlock();
+            if (sr == VK_SUCCESS) {
+                const uint64_t waitBudgetNs = gm_deadline_remaining_ns(rdna4_now(), drainDeadlineNs);
+                sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitBudgetNs);
+                if (sr != VK_SUCCESS) {
+                    keepLeaked = YES;
+                    if (unresolved) *unresolved = YES;
+                }
             }
         }
         if (!keepLeaked) rdna4_fence_give(fence);
@@ -1292,9 +1436,10 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     if (nheaps == 0u && vramBytes > 0ull) {
         heaps[nheaps++] = (rdna4dc_heap){ .size = vramBytes, .device_local = 1 };
     }
-    /* Non-WindowServer apps are capped at 75% of VRAM (matching kernel app_vram_cap_bytes());
-     * WindowServer keeps the full VRAM budget. */
-    const uint64_t budgetBytes = rdna4_is_ws() ? vramBytes : ((vramBytes * 3ull) / 4ull);
+    /* Non-WindowServer apps follow kernel QueryInfo BUDGET_CAP (capped at 75% VRAM fallback)
+     * across Full-BAR and Small-BAR GPUs; WindowServer keeps the full VRAM budget. */
+    const uint64_t budgetBytes = gm_gate_effective_vram_budget(
+        rdna4_is_ws() ? true : false, vramBytes, &RDNA4R.grntProbe);
     const rdna4dc_metal3_probe m3probe = gm_build_metal3_probe();
     rdna4dc_properties p = {
         .name = props->deviceName[0] ? props->deviceName : "AMD Radeon (native Vulkan)",
@@ -1388,6 +1533,7 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
     RDNA4R.radvRdna4nCall = (rdna4_darwin_rdna4n_call_fn)dlsym(h, "radv_darwin_rdna4n_call");
     RDNA4R.radvImportVramBo = (rdna4_darwin_import_vram_bo_fn)dlsym(h, "radv_darwin_import_vram_bo");
+    RDNA4R.radvImportVramBoV2 = (rdna4_darwin_import_vram_bo_v2_fn)dlsym(h, "radv_darwin_import_vram_bo_v2");
 #ifdef __APPLE__
     g_radvGetConn = (gm_radv_get_conn_fn)dlsym(h, "radv_darwin_rdna4n_get_conn");
 #endif
@@ -1429,6 +1575,27 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
         GM_GDPA_FIELD(RDNA4R.cmdSetDepthClampEnable, "vkCmdSetDepthClampEnableEXT");
     } else {
         RDNA4R.cmdSetDepthClampEnable = NULL;
+    }
+    if (d->feats.eds2_logic_op) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOpEXT");
+        if (!RDNA4R.cmdSetLogicOp) GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOp");
+    } else {
+        RDNA4R.cmdSetLogicOp = NULL;
+    }
+    if (d->feats.eds3_logic_op_enable) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetLogicOpEnable, "vkCmdSetLogicOpEnableEXT");
+    } else {
+        RDNA4R.cmdSetLogicOpEnable = NULL;
+    }
+    if (d->feats.eds3_sample_mask) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetSampleMask, "vkCmdSetSampleMaskEXT");
+    } else {
+        RDNA4R.cmdSetSampleMask = NULL;
+    }
+    if (d->feats.eds3_provoking_vertex_mode) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetProvokingVertexMode, "vkCmdSetProvokingVertexModeEXT");
+    } else {
+        RDNA4R.cmdSetProvokingVertexMode = NULL;
     }
     GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnable");
     if (!RDNA4R.cmdSetDepthTestEnable) GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT");
@@ -1534,6 +1701,15 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.dynamicRenderingLocalRead = f->dynamic_rendering_local_read ? YES : NO;
     RDNA4R.shaderObject = f->shader_object ? YES : NO;
     RDNA4R.extendedDynamicState3 = f->extended_dynamic_state3 ? YES : NO;
+    RDNA4R.logicOp = f->logic_op ? YES : NO;
+    RDNA4R.eds2LogicOp = f->eds2_logic_op ? YES : NO;
+    RDNA4R.eds3LogicOpEnable = f->eds3_logic_op_enable ? YES : NO;
+    RDNA4R.eds3SampleMask = f->eds3_sample_mask ? YES : NO;
+    RDNA4R.eds3ProvokingVertexMode = f->eds3_provoking_vertex_mode ? YES : NO;
+    RDNA4R.provokingVertex = f->provoking_vertex ? YES : NO;
+    RDNA4R.provokingVertexLast = f->provoking_vertex_last ? YES : NO;
+    RDNA4R.customBorderColors = f->custom_border_colors ? YES : NO;
+    RDNA4R.customBorderColorWithoutFormat = f->custom_border_color_without_format ? YES : NO;
     RDNA4R.descriptorBuffer = f->descriptor_buffer ? YES : NO;
     RDNA4R.pipelineBinary = f->pipeline_binary ? YES : NO;
     RDNA4R.variablePointers = f->variable_pointers ? YES : NO;
@@ -1690,8 +1866,9 @@ static void gm_sync_radv_facade_from_core(void) {
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
 
-    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 Path A. */
+    /* Startup RADV VK_IMAGE_TILING_LINEAR format + storage capability probe for ioaccel_vram. */
     uint32_t linMask = 0u;
+    uint32_t linStorageMask = 0u;
     if (d->ok && d->pd != VK_NULL_HANDLE &&
         d->vk.get_pd_image_format_properties && d->vk.get_pd_format_properties) {
         static const struct {
@@ -1724,30 +1901,56 @@ static void gm_sync_radv_facade_from_core(void) {
                     d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
                     VK_IMAGE_TILING_LINEAR, probeUsage, 0u, &ifp) == VK_SUCCESS) {
                 linMask |= kLinearProbeFmts[i].bit;
+                if ((fp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
+                    VkImageFormatProperties sifp;
+                    memset(&sifp, 0, sizeof(sifp));
+                    if (d->vk.get_pd_image_format_properties(
+                            d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
+                            VK_IMAGE_TILING_LINEAR, probeUsage | VK_IMAGE_USAGE_STORAGE_BIT,
+                            0u, &sifp) == VK_SUCCESS) {
+                        linStorageMask |= kLinearProbeFmts[i].bit;
+                    }
+                }
             }
         }
     }
     RDNA4R.ioAccelLinearFmtMask = linMask;
-    RDNA4LOG("ioaccel linear format probe: mask=0x%x importVramBo=%d importTimeline=%d rdna4nCall=%d",
-             linMask, RDNA4R.radvImportVramBo != NULL ? 1 : 0,
+    atomic_store_explicit(&g_ioAccelLinearStorageMask, linStorageMask, memory_order_release);
+    RDNA4LOG("ioaccel linear format probe: mask=0x%x storage=0x%x (bgra8=%d bgr10a2=%d rgba16f=%d) "
+             "importVramBo=%d importTimeline=%d rdna4nCall=%d",
+             linMask, linStorageMask,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_BGRA8) ? 1 : 0,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_BGR10A2) ? 1 : 0,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_RGBA16F) ? 1 : 0,
+             RDNA4R.radvImportVramBo != NULL ? 1 : 0,
              d->vk.radv_import_timeline_syncobj_v1 != NULL ? 1 : 0,
              RDNA4R.radvRdna4nCall != NULL ? 1 : 0);
 }
 
-GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
-    const uint32_t m = RDNA4R.ioAccelLinearFmtMask;
+static uint32_t gm_ioaccel_linear_fmt_bit(VkFormat vkFmt) {
     switch (vkFmt) {
-    case VK_FORMAT_B8G8R8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_BGRA8) != 0u;
-    case VK_FORMAT_R8G8B8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_RGBA8) != 0u;
-    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_BGR10A2) != 0u;
-    case VK_FORMAT_R16G16B16A16_SFLOAT:      return (m & GM_IOACCEL_LIN_FMT_RGBA16F) != 0u;
-    case VK_FORMAT_R8_UNORM:                 return (m & GM_IOACCEL_LIN_FMT_R8) != 0u;
-    case VK_FORMAT_R8G8_UNORM:               return (m & GM_IOACCEL_LIN_FMT_RG8) != 0u;
-    case VK_FORMAT_B8G8R8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_BGRA8_SRGB) != 0u;
-    case VK_FORMAT_R8G8B8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_RGBA8_SRGB) != 0u;
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_RGB10A2) != 0u;
-    default:                                 return NO;
+    case VK_FORMAT_B8G8R8A8_UNORM:           return GM_IOACCEL_LIN_FMT_BGRA8;
+    case VK_FORMAT_R8G8B8A8_UNORM:           return GM_IOACCEL_LIN_FMT_RGBA8;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return GM_IOACCEL_LIN_FMT_BGR10A2;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:      return GM_IOACCEL_LIN_FMT_RGBA16F;
+    case VK_FORMAT_R8_UNORM:                 return GM_IOACCEL_LIN_FMT_R8;
+    case VK_FORMAT_R8G8_UNORM:               return GM_IOACCEL_LIN_FMT_RG8;
+    case VK_FORMAT_B8G8R8A8_SRGB:            return GM_IOACCEL_LIN_FMT_BGRA8_SRGB;
+    case VK_FORMAT_R8G8B8A8_SRGB:            return GM_IOACCEL_LIN_FMT_RGBA8_SRGB;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return GM_IOACCEL_LIN_FMT_RGB10A2;
+    default:                                 return 0u;
     }
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
+    const uint32_t bit = gm_ioaccel_linear_fmt_bit(vkFmt);
+    return bit != 0u && (RDNA4R.ioAccelLinearFmtMask & bit) != 0u;
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFmt) {
+    const uint32_t bit = gm_ioaccel_linear_fmt_bit(vkFmt);
+    return bit != 0u &&
+           (atomic_load_explicit(&g_ioAccelLinearStorageMask, memory_order_acquire) & bit) != 0u;
 }
 
 static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemory *outMem,
@@ -1827,7 +2030,7 @@ static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemor
     return YES;
 }
 
-/* Typed Mesa 27 RADV Darwin compute PM4 + timeline syncobj transport (radv_darwin_scanout.h). */
+/* Typed Mesa 27 RADV Darwin compute PM4 + timeline syncobj transport. */
 typedef struct {
     gm_radv_submit_compute_pm4_v1_fn submit_fn;
     gm_radv_wait_seqno_v1_fn         wait_fn;
@@ -2253,13 +2456,17 @@ static void gm_open_radv_attempt(void) {
                         preXlateKey, radvUuid8, getenv("MESA_SHADER_CACHE_MAX_SIZE"),
                         freeBytes, &RDNA4R.cachePlan);
 
+    gm_platform_ops_t plat = gm_default_platform();
+    gm_mesa_cache_env_guard_t mesaEnvGuard;
+    gm_mesa_cache_env_init(&mesaEnvGuard);
     if (RDNA4R.cachePlan.mesa_cache_disable) {
-        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DISABLE", "true", 1);
     } else {
-        if (!getenv("MESA_SHADER_CACHE_DISABLE")) setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
-        if (RDNA4R.cachePlan.radv_dir[0]) setenv("MESA_SHADER_CACHE_DIR", RDNA4R.cachePlan.radv_dir, 1);
-        if (RDNA4R.cachePlan.mesa_max_size[0] && !getenv("MESA_SHADER_CACHE_MAX_SIZE"))
-            setenv("MESA_SHADER_CACHE_MAX_SIZE", RDNA4R.cachePlan.mesa_max_size, 0);
+        (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DISABLE", "false", 0);
+        if (RDNA4R.cachePlan.radv_dir[0])
+            (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DIR", RDNA4R.cachePlan.radv_dir, 1);
+        if (RDNA4R.cachePlan.mesa_max_size[0])
+            (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_MAX_SIZE", RDNA4R.cachePlan.mesa_max_size, 0);
     }
 
     /* Requested GPL / dynamic-state-3 / RT extensions configured on Vulkan device open. */
@@ -2281,6 +2488,7 @@ static void gm_open_radv_attempt(void) {
     }
     gm_vk_dispatch_t vk;
     if (!gm_populate_radv_dispatch_preopen(g_radvHandle, &vk)) {
+        gm_mesa_cache_env_restore(&mesaEnvGuard, &plat);
         RDNA4LOG_ERR("failed to load libvulkan_radeon.dylib Vulkan entry points");
         return;
     }
@@ -2289,8 +2497,9 @@ static void gm_open_radv_attempt(void) {
         vk.radv_set_service_class = NULL;
     }
 
-    gm_platform_ops_t plat = gm_default_platform();
-    if (gm_vk_device_open(&RDNA4R.coreDev, &vk, &plat, rdna4_is_ws() ? true : false) != VK_SUCCESS) {
+    VkResult openR = gm_vk_device_open(&RDNA4R.coreDev, &vk, &plat, rdna4_is_ws() ? true : false);
+    gm_mesa_cache_env_restore(&mesaEnvGuard, &plat);
+    if (openR != VK_SUCCESS) {
         return;
     }
 
@@ -2336,7 +2545,7 @@ static void gm_open_radv_attempt(void) {
         uint8_t *blob = NULL;
         size_t blobLen = 0u;
         int loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_path, &blob, &blobLen);
-        if (loaded != 0 && !rdna4_is_ws()) {
+        if (loaded != 0 && !rdna4_is_ws() && RDNA4R.cachePlan.pipecache_ro_seed[0]) {
             loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_ro_seed, &blob, &blobLen);
             if (loaded == 0) {
                 RDNA4LOG("pipeline cache seeded read-only from %s", RDNA4R.cachePlan.pipecache_ro_seed);
@@ -2392,12 +2601,22 @@ static void gm_open_radv_attempt(void) {
         uint32_t maxSamps   = dl->maxDescriptorSetUpdateAfterBindSamplers      ?: 3072u;
         rdna4x_v4_heap_caps_t blCaps = rdna4x_v4_clamp_heap_caps(
             maxSampled, maxStorage, maxSamps, maxSampled, maxStorage);
+        blCaps = rdna4x_v4_scale_heap_caps_for_budget(
+            blCaps, gm_vk_host_visible_vram_bytes(&RDNA4R.coreDev), rdna4_is_ws() ? 1 : 0);
         uint32_t texCap = blCaps.tex_slots ? blCaps.tex_slots : 65536u;
         if (texCap > 65536u) texCap = 65536u;
         uint32_t smpCap = blCaps.samplers_per_array ? blCaps.samplers_per_array : 1024u;
         if (smpCap > 4000u) smpCap = 4000u;
         gm_bindless_heap_init(&RDNA4R.bindlessHeap, texCap);
+        gm_bindless_heap_set_encode_gate(&RDNA4R.bindlessHeap,
+                                         &RDNA4P.core.submitted_serial,
+                                         &RDNA4P.core.active_encode_cbs,
+                                         &RDNA4P.core.abandoned_encode_watermark);
         gm_bindless_heap_init(&RDNA4R.samplerBindlessHeap, smpCap);
+        gm_bindless_heap_set_encode_gate(&RDNA4R.samplerBindlessHeap,
+                                         &RDNA4P.core.submitted_serial,
+                                         &RDNA4P.core.active_encode_cbs,
+                                         &RDNA4P.core.abandoned_encode_watermark);
     }
     (void)gm_shader_xlate_ctx_init(&RDNA4R.xlateCtx, sysconf(_SC_NPROCESSORS_ONLN),
                                    GARNET_XLATE_POOL_STACK_BYTES,

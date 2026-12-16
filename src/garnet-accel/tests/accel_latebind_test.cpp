@@ -741,6 +741,190 @@ int main() {
         }
     }
 
+    // 9. IOAccelStatistics2 IOReport slot resolution (slots 39/40/41) fails closed under dynamic discovery
+    {
+        Fixture14 fx;
+        auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+        auto push64 = [](std::vector<uint8_t> &v, uint64_t x) {
+            for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+
+        constexpr uint64_t kSlide = 0x100000ULL;
+        const uint32_t stSlots = kAccel15ClassSpecs[12].expectedNSlots;
+        const char *stSyms[3] = {
+            "__ZN18IOAccelStatistics213setupChannelsEv",
+            "__ZN18IOAccelStatistics215configureReportEP19IOReportChannelListjPvS2_",
+            "__ZN18IOAccelStatistics212updateReportEP19IOReportChannelListjPvS2_",
+        };
+        const uint16_t stSlotIds[3] = { 39u, 40u, 41u };
+        std::vector<uint8_t> strtab(1u, 0u);
+        std::vector<uint8_t> nlist;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t sx = static_cast<uint32_t>(strtab.size());
+            for (size_t k = 0; k <= strlen(stSyms[i]); ++k) strtab.push_back(static_cast<uint8_t>(stSyms[i][k]));
+            push32(nlist, sx);
+            nlist.push_back(0x0Fu); nlist.push_back(1u); nlist.push_back(0u); nlist.push_back(0u);
+            push64(nlist, static_cast<uint64_t>(fx.famVt[12][kVtableHeaderPtrs + stSlotIds[i]]) - kSlide);
+        }
+
+        uint16_t resolved[3] = {};
+        check("IOAccelStatistics2 IOReport slots 39/40/41 resolve dynamically via symtab",
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[0], true, 39, resolved[0]) && resolved[0] == 39u &&
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[1], true, 40, resolved[1]) && resolved[1] == 40u &&
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[2], true, 41, resolved[2]) && resolved[2] == 41u);
+
+        uint16_t missingSlot = 0xFFFFu;
+        check("IOAccelStatistics2 IOReport non-virtual symbol queries fail closed when absent",
+              !resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                           static_cast<uint32_t>(strtab.size()),
+                                           kSlide, fx.famVt[12].data(), stSlots,
+                                           kSymIOAccelStatsAddChannel, true, 0, missingSlot));
+
+        SymbolQuery missQ[2] = {
+            { kSymIOAccelStatsAddChannel, 0ULL, false },
+            { kSymIOAccelStatsSetChannelValue, 0ULL, false },
+        };
+        check("resolve_symtab_queries reports missing addChannel/setChannelValue cleanly for optional probe",
+              !resolve_symtab_queries(nlist.data(), 3u, strtab.data(),
+                                      static_cast<uint32_t>(strtab.size()), missQ, 2u));
+
+        // Optional BootKC IOReport tier: absent symbols, invalid prologues, missing slots, or
+        // garnet-ioreport=0 skip IOReport without failing the 15-class BootKC late-bind!
+        check("bootkc_ioreport_active honors garnet-ioreport=0 kill-switch and optional symbol/prologue/slot checks",
+              bootkc_ioreport_active(true, false, 0u, true, true, true) &&
+              bootkc_ioreport_active(true, true, 1u, true, true, true) &&
+              !bootkc_ioreport_active(false, false, 0u, true, true, true) &&
+              !bootkc_ioreport_active(true, true, 0u, true, true, true) &&
+              !bootkc_ioreport_active(true, false, 0u, false, true, true) &&
+              !bootkc_ioreport_active(true, false, 0u, true, false, true) &&
+              !bootkc_ioreport_active(true, false, 0u, true, true, false));
+
+        // Simulate BootKC late-bind succeeding when IOAccelStatistics2 only overrides slot 36
+        // (writePerformanceStats) and skips optional IOReport slots 39/40/41.
+        std::vector<uint16_t> statsSlots = { 0u, 1u, 7u, 36u };
+        std::vector<uintptr_t> statsFns = {
+            Fixture14::kOwnLo + 0x10u, Fixture14::kOwnLo + 0x20u,
+            Fixture14::kOwnLo + 0x30u, Fixture14::kOwnLo + 0x40u
+        };
+        fx.bindings[12].overrideSlots = statsSlots.data();
+        fx.bindings[12].overrideFns   = statsFns.data();
+        fx.bindings[12].numOverrides  = static_cast<uint32_t>(statsSlots.size());
+        const AccelLateBindReport repNoIorep = fx.run();
+        check("15-class BootKC late-bind succeeds when optional IOReport overrides are skipped",
+              repNoIorep.verdict == AccelLateBindVerdict::kOk && repNoIorep.readyToRegister);
+        fx.bindings[12].overrideSlots = fx.ovrSlots[12];
+        fx.bindings[12].overrideFns   = fx.ovrFns[12];
+        fx.bindings[12].numOverrides  = 3u;
+    }
+
+    // 10. IOFramebuffer BootKC late-bind cursor slot resolution (strict symtab, zero guessed slots)
+    {
+        Fixture14 fx;
+        auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+        auto push64 = [](std::vector<uint8_t> &v, uint64_t x) {
+            for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+
+        constexpr uint64_t kSlide = 0x200000ULL;
+        const uint32_t fbSlots = kAccel15ClassSpecs[14].expectedNSlots;
+        auto buildSymtab = [&](uint16_t convSlot, uint16_t imgSlot, uint16_t stSlot,
+                               bool includeSt, std::vector<uint8_t> &nlist,
+                               std::vector<uint8_t> &strtab) -> uint32_t {
+            nlist.clear();
+            strtab.assign(1u, 0u);
+            const char *syms[3] = {
+                kSymIOFramebufferConvertCursor,
+                kSymIOFramebufferSetCursorImage,
+                kSymIOFramebufferSetCursorState,
+            };
+            const uint16_t slots[3] = { convSlot, imgSlot, stSlot };
+            const uint32_t count = includeSt ? 3u : 2u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t sx = static_cast<uint32_t>(strtab.size());
+                for (size_t k = 0; k <= strlen(syms[i]); ++k) {
+                    strtab.push_back(static_cast<uint8_t>(syms[i][k]));
+                }
+                push32(nlist, sx);
+                nlist.push_back(0x0Fu); nlist.push_back(1u); nlist.push_back(0u); nlist.push_back(0u);
+                push64(nlist, static_cast<uint64_t>(fx.famVt[14][kVtableHeaderPtrs + slots[i]]) - kSlide);
+            }
+            return count;
+        };
+
+        std::vector<uint8_t> nlist, strtab;
+        // Standard Tahoe slots (268 / 334 / 335).
+        uint32_t ns = buildSymtab(268u, 334u, 335u, true, nlist, strtab);
+        FbCursorSlots cs = resolve_fb_cursor_slots(
+            nlist.data(), ns, strtab.data(), static_cast<uint32_t>(strtab.size()),
+            kSlide, fx.famVt[14].data(), fbSlots);
+        check("resolve_fb_cursor_slots resolves standard IOFramebuffer cursor slots 268/334/335",
+              cs.available && cs.convertCursor == 268u &&
+              cs.setCursorImage == 334u && cs.setCursorState == 335u);
+
+        // Shifted future-macOS vtable slots (zero hardcoded slot assumptions).
+        ns = buildSymtab(272u, 331u, 332u, true, nlist, strtab);
+        cs = resolve_fb_cursor_slots(
+            nlist.data(), ns, strtab.data(), static_cast<uint32_t>(strtab.size()),
+            kSlide, fx.famVt[14].data(), fbSlots);
+        check("resolve_fb_cursor_slots dynamically follows shifted cursor slots 272/331/332",
+              cs.available && cs.convertCursor == 272u &&
+              cs.setCursorImage == 331u && cs.setCursorState == 332u);
+
+        // Missing symbol fails closed cleanly without breaking late-bind.
+        ns = buildSymtab(268u, 334u, 335u, false, nlist, strtab);
+        cs = resolve_fb_cursor_slots(
+            nlist.data(), ns, strtab.data(), static_cast<uint32_t>(strtab.size()),
+            kSlide, fx.famVt[14].data(), fbSlots);
+        check("resolve_fb_cursor_slots fails closed when setCursorState symbol is absent",
+              !cs.available && cs.convertCursor == 0u &&
+              cs.setCursorImage == 0u && cs.setCursorState == 0u);
+
+        // Colliding slots fail closed.
+        ns = buildSymtab(268u, 334u, 334u, true, nlist, strtab);
+        cs = resolve_fb_cursor_slots(
+            nlist.data(), ns, strtab.data(), static_cast<uint32_t>(strtab.size()),
+            kSlide, fx.famVt[14].data(), fbSlots);
+        check("resolve_fb_cursor_slots rejects colliding setCursorImage/setCursorState slots",
+              !cs.available);
+
+        // Ambiguous duplicate vtable address fails closed.
+        const uintptr_t savedSlot = fx.famVt[14][kVtableHeaderPtrs + 333u];
+        fx.famVt[14][kVtableHeaderPtrs + 333u] = fx.famVt[14][kVtableHeaderPtrs + 334u];
+        ns = buildSymtab(268u, 334u, 335u, true, nlist, strtab);
+        cs = resolve_fb_cursor_slots(
+            nlist.data(), ns, strtab.data(), static_cast<uint32_t>(strtab.size()),
+            kSlide, fx.famVt[14].data(), fbSlots);
+        check("resolve_fb_cursor_slots rejects ambiguous duplicate vtable entry", !cs.available);
+        fx.famVt[14][kVtableHeaderPtrs + 333u] = savedSlot;
+
+        // 15-class BootKC gate passes with GarnetFramebuffer overriding cursor slots 334/335.
+        std::vector<uint16_t> fbOvr = { 0u, 1u, 7u, 334u, 335u };
+        std::vector<uintptr_t> fbFns = {
+            Fixture14::kOwnLo + 0x10u, Fixture14::kOwnLo + 0x20u,
+            Fixture14::kOwnLo + 0x30u, Fixture14::kOwnLo + 0x40u,
+            Fixture14::kOwnLo + 0x50u
+        };
+        fx.bindings[14].overrideSlots = fbOvr.data();
+        fx.bindings[14].overrideFns   = fbFns.data();
+        fx.bindings[14].numOverrides  = static_cast<uint32_t>(fbOvr.size());
+        const AccelLateBindReport repCur = fx.run();
+        check("15-class BootKC gate passes with GarnetFramebuffer cursor overrides on slots 334/335",
+              repCur.verdict == AccelLateBindVerdict::kOk && repCur.readyToRegister);
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

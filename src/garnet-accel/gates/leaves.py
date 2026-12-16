@@ -9,7 +9,7 @@ import os
 OSDEFINE_SLOTS: list[int] = [0, 1, 7]
 
 FB_PURE: list[int] = [309, 312, 313, 314, 315, 316, 317, 318]
-FB_EXTRA: list[int] = [184, 310, 311, 319, 322, 325, 326, 330, 331, 332, 344, 345]
+FB_EXTRA: list[int] = [96, 184, 185, 271, 273, 310, 311, 319, 322, 323, 324, 325, 326, 327, 328, 329, 330, 331, 332, 334, 335, 344, 345, 346, 347, 348]
 
 # Hand-implemented non-pure overrides on classes that also use generated trampolines.
 HAND: dict[str, list[int]] = {
@@ -33,7 +33,7 @@ LEAVES: list[tuple[str, str, list[int]]] = [
     ("GarnetSharedUserClient", "IOAccelSharedUserClient2", []),
     ("GarnetCommandQueue", "IOAccelCommandQueue", []),
     ("GarnetDisplayPipe", "IOAccelDisplayPipe", [277]),
-    ("GarnetStatistics", "IOAccelStatistics2", [36]),
+    ("GarnetStatistics", "IOAccelStatistics2", [36, 39, 40, 41]),
     ("IOAccelGarnetSubmitter", "IOAccelSubmitter2", [18, 95, 184, 185, 266, 286, 292]),
     ("GarnetFramebuffer", "IOFramebuffer", list(FB_EXTRA)),
 ]

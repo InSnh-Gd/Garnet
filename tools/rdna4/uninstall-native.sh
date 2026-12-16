@@ -579,6 +579,11 @@ clear_uninstall_nvram_keys() {
         '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'; do
         "$nvram_bin" -d "$key" >/dev/null 2>&1 || :
     done
+    local strike_dir="$R/Library/Application Support/Garnet"
+    local strike_file="$strike_dir/.watchdog-unproven-strikes"
+    if [ ! -L "$strike_dir" ] && [ ! -L "$strike_file" ] && [ -f "$strike_file" ]; then
+        rm -f "$strike_file" >/dev/null 2>&1 || :
+    fi
     note 'watchdog: cleared GarnetBootWatchdog and recovery NVRAM keys (best-effort)'
 }
 [ "$legacy_only" -eq 1 ] || clear_uninstall_nvram_keys

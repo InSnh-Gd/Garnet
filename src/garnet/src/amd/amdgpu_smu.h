@@ -90,7 +90,15 @@ namespace SMUTemp {
     constexpr uint32_t COUNT       = 12;
 }
 
-constexpr uint32_t kSMUSviPlaneCount  = 4u;
+namespace SMUSviPlane {
+    constexpr uint32_t VDD_GFX   = 0;
+    constexpr uint32_t VDD_SOC   = 1;
+    constexpr uint32_t VDDCI_MEM = 2;
+    constexpr uint32_t VDDIO_MEM = 3;
+    constexpr uint32_t COUNT     = 4;
+}
+
+constexpr uint32_t kSMUSviPlaneCount  = SMUSviPlane::COUNT;
 constexpr uint32_t kSMUThrottlerCount = 21u;
 constexpr uint32_t kSMUD3HotSeqCount  = 4u;
 

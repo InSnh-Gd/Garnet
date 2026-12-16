@@ -31,10 +31,14 @@ int dcn41_otg_lock(struct dcn41_dev *dev, uint32_t pipe)
         return rc;
     }
 
-    return dcn41_wait(dev, reg_lock,
-                      DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS_MASK,
-                      DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS__SHIFT,
-                      1u, 1u, 10u);
+    rc = dcn41_wait(dev, reg_lock,
+                    DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS_MASK,
+                    DCN41_OTG_OTG_MASTER_UPDATE_LOCK__UPDATE_LOCK_STATUS__SHIFT,
+                    1u, 10u, 10u);
+    if (rc != DCN41_OK) {
+        (void)dcn41_otg_unlock(dev, pipe);
+    }
+    return rc;
 }
 
 int dcn41_otg_unlock(struct dcn41_dev *dev, uint32_t pipe)

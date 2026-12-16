@@ -50,11 +50,42 @@ inline uint32_t parse_build(const std::string &ver) {
     return maj * 10000u + min * 100u + pat;
 }
 
+inline std::string short_version(const std::string &ver) {
+    // Extract leading numeric X.Y.Z prefix (e.g. "0.2.7b1" -> "0.2.7", "0.2.6" -> "0.2.6").
+    size_t i = 0;
+    int dots = 0;
+    while (i < ver.size()) {
+        const char c = ver[i];
+        if (c >= '0' && c <= '9') {
+            ++i;
+        } else if (c == '.' && dots < 2) {
+            ++dots;
+            ++i;
+        } else {
+            break;
+        }
+    }
+    return (dots == 2) ? ver.substr(0, i) : std::string();
+}
+
+inline std::string plist_string_value(const std::string &plist, const std::string &key) {
+    const std::string keyTag = "<key>" + key + "</key>";
+    const size_t kpos = plist.find(keyTag);
+    if (kpos == std::string::npos) return std::string();
+    const size_t spos = plist.find("<string>", kpos + keyTag.size());
+    if (spos == std::string::npos) return std::string();
+    const size_t vstart = spos + 8u;
+    const size_t epos = plist.find("</string>", vstart);
+    if (epos == std::string::npos) return std::string();
+    return plist.substr(vstart, epos - vstart);
+}
+
 inline bool plist_matches_version(const std::string &root, const std::string &plist) {
     const std::string ver = read_version(root);
-    if (ver.empty()) return false;
-    const std::string tag = "<string>" + ver + "</string>";
-    return count_sub(plist, tag) == 2;
+    const std::string shortVer = short_version(ver);
+    if (ver.empty() || shortVer.empty()) return false;
+    return plist_string_value(plist, "CFBundleShortVersionString") == shortVer &&
+           plist_string_value(plist, "CFBundleVersion") == ver;
 }
 
 inline bool header_and_sources_match(const std::string &root, const std::string &s1ch) {

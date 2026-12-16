@@ -177,12 +177,12 @@ enum GarnetSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .install: return "Install / Uninstall"
-        case .opencore: return "OpenCore Assistant"
-        case .status: return "Status & Denylist"
-        case .apps: return "Apps & Tuning"
+        case .install: return "Install"
+        case .opencore: return "OpenCore"
+        case .status: return "Status"
+        case .apps: return "App Tuning"
         case .vulkan: return "Vulkan & OpenGL"
-        case .metalfx: return "MetalFX & Plugins"
+        case .metalfx: return "MetalFX"
         }
     }
 
@@ -246,10 +246,14 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var installVulkanICD: Bool = true
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
+    private var installModeEditedByUser: Bool = false
+    private var installModeInitializedFromHost: Bool = false
     @Published var installedBundleState: InstalledGPUBundleState?
+    @Published var bootKCEFIKextsUpToDate: Bool? = nil
     @Published var keepFsSipUnlockedInBootKC: Bool = false
     private var keepFsSipEditedByUser: Bool = false
     @Published var justCompletedBootKCInstall: Bool = false
+    @Published var showPostBootKCUpdateEFIAlert: Bool = false
     @Published var sipActionMessage: String = ""
     @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
@@ -286,9 +290,14 @@ final class GarnetAppModel: ObservableObject {
     @Published var powerOptionsEditedByUser: Bool = false
     @Published var powerOptionsUpdateResult: PowerOptionsUpdateResult?
     @Published var powerOptionsUpdateError: String?
-    @Published var experimentalDualDisplayEnabled: Bool = false
-    @Published var dualDisplayToggleResult: DualDisplayToggleResult?
-    @Published var dualDisplayToggleError: String?
+    @Published var displayOptions: OpenCoreValidator.DisplayFeatureOptions = .init()
+    private var displayOptionsInitializedFromConfig: Bool = false
+    @Published var displayOptionsEditedByUser: Bool = false
+    @Published var displayOptionsUpdateResult: DisplayOptionsUpdateResult?
+    @Published var displayOptionsUpdateError: String?
+    @Published var multiDisplayEnabled: Bool = true
+    @Published var multiDisplayToggleResult: MultiDisplayToggleResult?
+    @Published var multiDisplayToggleError: String?
 
     private let env = HostEnvironment()
 
@@ -331,6 +340,13 @@ final class GarnetAppModel: ObservableObject {
         return nil
     }
 
+    func setInstallModeByUser(_ mode: OpenCoreInstallMode) {
+        installModeEditedByUser = true
+        guard selectedInstallMode != mode else { return }
+        selectedInstallMode = mode
+        refreshPreflight()
+    }
+
     func refreshPreflight() {
         let currentEnv = env
         let pURL = payloadURL
@@ -348,23 +364,28 @@ final class GarnetAppModel: ObservableObject {
     func refreshAll() {
         let currentEnv = env
         let pURL = payloadURL
-        let installMode = selectedInstallMode
+        let shouldDetectInstallMode = !installModeEditedByUser && !installModeInitializedFromHost
+        let initialInstallMode = selectedInstallMode
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (detectedInstallMode: OpenCoreInstallMode?, effectiveInstallMode: OpenCoreInstallMode, vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+                let detectedMode: OpenCoreInstallMode? = shouldDetectInstallMode
+                    ? SystemDiskInstaller.detectInstalledMode(env: currentEnv)
+                    : nil
+                let effectiveInstallMode = detectedMode ?? initialInstallMode
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
                 if let u = pURL {
                     do {
                         vInfo = try PayloadVerifier.verify(payloadURL: u, runner: currentEnv.runner, verifyCodeSignatures: true)
-                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
+                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: effectiveInstallMode)
                     } catch {
                         pErr = "\(error)"
                     }
                 } else {
                     pErr = "Embedded driver payload not found in application bundle."
                 }
-                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL)
+                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL, installMode: effectiveInstallMode)
                 let meReg = DiagnosticsManager.registerMediaExtension(
                     env: currentEnv,
                     forceRegister: false,
@@ -378,13 +399,23 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
+                return (detectedMode, effectiveInstallMode, vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
+            if let detectedMode = snap.detectedInstallMode {
+                self.installModeInitializedFromHost = true
+                if !self.installModeEditedByUser {
+                    self.selectedInstallMode = detectedMode
+                }
+            }
             self.verifiedPayload = snap.vInfo
             self.payloadError = snap.pErr
-            self.preflight = snap.pf
+            if self.selectedInstallMode == snap.effectiveInstallMode {
+                self.preflight = snap.pf
+            } else {
+                self.refreshPreflight()
+            }
             self.installedBundleState = snap.bState
             if !self.keepFsSipEditedByUser {
                 self.keepFsSipUnlockedInBootKC = OpenCoreValidator.shouldWarnBootKCSelfLockout(
@@ -419,9 +450,22 @@ final class GarnetAppModel: ObservableObject {
                let bootArgs = snap.st.bootArgs {
                 self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
             }
+            if !self.displayOptionsEditedByUser && !self.displayOptionsInitializedFromConfig,
+               let bootArgs = snap.st.bootArgs {
+                self.displayOptions = OpenCoreValidator.DisplayFeatureOptions.from(bootArgs: bootArgs)
+            }
             self.refreshEFIPartitions()
+            self.refreshBootKCEFIKextState()
             self.refreshCacheStatus()
         }
+    }
+
+    func refreshBootKCEFIKextState() {
+        guard let cfgURL = activeOpenCoreConfigURL, let pURL = payloadURL else {
+            bootKCEFIKextsUpToDate = nil
+            return
+        }
+        bootKCEFIKextsUpToDate = DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: pURL)
     }
 
     func markOCModeEditedByUser() {
@@ -440,6 +484,7 @@ final class GarnetAppModel: ObservableObject {
            FileManager.default.fileExists(atPath: cfgPath) {
             let cfgURL = URL(fileURLWithPath: cfgPath)
             activeOpenCoreConfigURL = cfgURL
+            refreshBootKCEFIKextState()
             updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: verifiedPayload?.trustAnchorEnabled ?? false)
             if !powerOptionsEditedByUser {
                 if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -447,7 +492,13 @@ final class GarnetAppModel: ObservableObject {
                     powerOptionsInitializedFromConfig = true
                 }
             }
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
+            if !displayOptionsEditedByUser {
+                if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: cfgURL) {
+                    displayOptions = dOpts
+                    displayOptionsInitializedFromConfig = true
+                }
+            }
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
         } else {
             // Selected ESP is unmounted or lacks EFI/OC/config.plist: clear active URL so Apply never patches another ESP.
             activeOpenCoreConfigURL = nil
@@ -524,6 +575,7 @@ final class GarnetAppModel: ObservableObject {
                 if let ocPath = mounted.openCoreConfigPath {
                     let cfgURL = URL(fileURLWithPath: ocPath)
                     self.activeOpenCoreConfigURL = cfgURL
+                    self.refreshBootKCEFIKextState()
                     self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
                     if !self.powerOptionsEditedByUser {
                         if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -531,15 +583,22 @@ final class GarnetAppModel: ObservableObject {
                             self.powerOptionsInitializedFromConfig = true
                         }
                     }
-                    self.experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
-                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") — detected \(ocPath)"
+                    if !self.displayOptionsEditedByUser {
+                        if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: cfgURL) {
+                            self.displayOptions = dOpts
+                            self.displayOptionsInitializedFromConfig = true
+                        }
+                    }
+                    self.multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
+                    self.efiStatusMessage = "Mounted \(deviceID). Found \(ocPath)."
                 } else {
-                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") (no EFI/OC/config.plist found)"
+                    self.efiStatusMessage = "Mounted \(deviceID), no OpenCore config.plist found."
                 }
             } else {
                 if let active = self.activeOpenCoreConfigURL,
                    !FileManager.default.fileExists(atPath: active.path) {
                     self.activeOpenCoreConfigURL = nil
+                    self.bootKCEFIKextsUpToDate = nil
                 }
                 self.efiStatusMessage = "Unmounted \(deviceID)"
             }
@@ -561,8 +620,7 @@ final class GarnetAppModel: ObservableObject {
             appendLog("ERROR: Experimental Navi 48 (non-0xC0/0xC2 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
             return
         }
-        var args = ["install", "--payload", pURL.path]
-        if selectedInstallMode == .bootkc { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkc.rawValue]) }
+        var args = ["install", "--payload", pURL.path, "--mode", selectedInstallMode.rawValue]
         args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
@@ -573,6 +631,10 @@ final class GarnetAppModel: ObservableObject {
             runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
                 if wasBootKC {
                     self?.justCompletedBootKCInstall = true
+                    self?.refreshBootKCEFIKextState()
+                    if self?.bootKCEFIKextsUpToDate != true {
+                        self?.showPostBootKCUpdateEFIAlert = true
+                    }
                 }
                 self?.handlePostInstallMediaExtension()
             }
@@ -1042,7 +1104,7 @@ final class GarnetAppModel: ObservableObject {
             appProfileFailed = false
             let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
             let summary = overrides.isEmpty
-                ? "default synchronous rendering, AFMF off"
+                ? "default settings"
                 : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: ", ")
             appProfileMessage = "Updated \(profile.displayName): \(summary)"
             appendLog(appProfileMessage)
@@ -1072,7 +1134,7 @@ final class GarnetAppModel: ObservableObject {
         let launchEnv = AppColdCacheConfig.launchEnvironment(for: profile, baseEnv: baseEnv)
         let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: baseEnv)
         let overrideText = overrides.isEmpty
-            ? "default synchronous rendering"
+            ? "default settings"
             : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
 
         var bundleURL: URL?
@@ -1171,6 +1233,10 @@ final class GarnetAppModel: ObservableObject {
         powerOptionsEditedByUser = true
     }
 
+    func markDisplayOptionsEdited() {
+        displayOptionsEditedByUser = true
+    }
+
     func validateOpenCoreConfig(at url: URL) {
         ocError = nil
         ocConfigureResult = nil
@@ -1182,8 +1248,11 @@ final class GarnetAppModel: ObservableObject {
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
-            dualDisplayToggleError = nil
+            displayOptions = (try? OpenCoreValidator.readDisplayOptions(configURL: configURL)) ?? .init()
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: configURL)) ?? true
+            multiDisplayToggleError = nil
             ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: selectedInstallMode)
         } catch {
             ocReport = nil
@@ -1234,14 +1303,19 @@ final class GarnetAppModel: ObservableObject {
                 payloadURL: payloadURL,
                 powerOptions: effectivePower,
                 installMode: selectedInstallMode,
-                keepFsSipUnlockedForInstall: keepFsUnlocked
+                keepFsSipUnlockedForInstall: keepFsUnlocked,
+                env: env
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
+            displayOptions = (try? OpenCoreValidator.readDisplayOptions(configURL: configURL)) ?? displayOptions
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: configURL)) ?? true
             ocConfigureResult = result
             ocReport = result.report
+            refreshBootKCEFIKextState()
         } catch {
             ocError = "Failed to configure OpenCore: \(error)"
         }
@@ -1264,6 +1338,23 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func applyDisplayOptionsOnly(at url: URL) {
+        displayOptionsUpdateError = nil
+        do {
+            let effectiveDisplay = displayOptions.resolved()
+            let res = try OpenCoreValidator.setDisplayOptions(targetURL: url, displayOptions: effectiveDisplay)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            displayOptions = res.displayOptions
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            displayOptionsUpdateResult = res
+            appendLog("Updated display/HDR boot-args in \(res.configPath) (backup: \(res.backupPath); reboot required)")
+        } catch {
+            displayOptionsUpdateError = "Failed to save display settings: \(error)"
+            appendLog("ERROR [Display Settings]: \(error)")
+        }
+    }
+
     func restoreOpenCore(at url: URL, stripOnly: Bool = false) {
         ocError = nil
         ocConfigureResult = nil
@@ -1277,26 +1368,33 @@ final class GarnetAppModel: ObservableObject {
                 powerOptionsInitializedFromConfig = true
                 powerOptionsEditedByUser = false
             }
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: URL(fileURLWithPath: res.configPath))) ?? false
-            dualDisplayToggleResult = nil
-            dualDisplayToggleError = nil
+            if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: URL(fileURLWithPath: res.configPath)) {
+                displayOptions = dOpts
+                displayOptionsInitializedFromConfig = true
+                displayOptionsEditedByUser = false
+            }
+            displayOptionsUpdateResult = nil
+            displayOptionsUpdateError = nil
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: URL(fileURLWithPath: res.configPath))) ?? true
+            multiDisplayToggleResult = nil
+            multiDisplayToggleError = nil
         } catch {
             ocError = "Failed to restore OpenCore: \(error)"
         }
     }
 
-    func setExperimentalDualDisplay(_ enabled: Bool, at url: URL) {
-        dualDisplayToggleError = nil
+    func setMultiDisplay(_ enabled: Bool, at url: URL) {
+        multiDisplayToggleError = nil
         do {
-            let res = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: url, enabled: enabled)
+            let res = try OpenCoreValidator.setMultiDisplay(targetURL: url, enabled: enabled)
             activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
-            experimentalDualDisplayEnabled = res.enabled
-            dualDisplayToggleResult = res
+            multiDisplayEnabled = res.enabled
+            multiDisplayToggleResult = res
             ocReport = res.report
-            appendLog("Dual Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+            appendLog("Multi-Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
         } catch {
-            dualDisplayToggleError = "Failed to update dual-display setting: \(error)"
-            appendLog("ERROR [Dual Display]: \(error)")
+            multiDisplayToggleError = "Failed to update multi-display setting: \(error)"
+            appendLog("ERROR [Multi-Display]: \(error)")
         }
     }
 
@@ -1344,8 +1442,8 @@ final class GarnetAppModel: ObservableObject {
         isRunningCacheAction = true
         cacheActionFailed = false
         cacheActionMessage = enabled
-            ? "Installing 24h background cache janitor LaunchAgent..."
-            : "Uninstalling 24h background cache janitor LaunchAgent..."
+            ? "Enabling automatic cache cleanup..."
+            : "Disabling automatic cache cleanup..."
         let currentEnv = env
         let fallbackCLI = Self.locateBundledCLI()?.path
 
@@ -1391,7 +1489,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Pruning retired shader and pipeline caches..."
+        cacheActionMessage = "Removing old shader caches..."
         let currentEnv = env
 
         Task { [weak self] in
@@ -1425,7 +1523,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Clearing active shader and pipeline caches atomically..."
+        cacheActionMessage = "Clearing active shader caches..."
         let currentEnv = env
 
         Task { [weak self] in
@@ -1512,6 +1610,46 @@ final class GarnetAppModel: ObservableObject {
     func resetFanAuto() {
         let args = GarnetFanControl.buildCLIArgsForAuto()
         runCLI(args: args, requiresAdmin: true, title: "Restore Auto Fan") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func setFanCurve(_ curve: GarnetFanCurve) {
+        let args = GarnetFanControl.buildCLIArgsForCurve(curve)
+        runCLI(args: args, requiresAdmin: true, title: "Apply 5-Point Fan Curve") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func setFanZeroRpm(enable: Bool, stopTempC: Int?, hysteresisC: Int?) {
+        let args = GarnetFanControl.buildCLIArgsForZeroRpm(
+            enable: enable,
+            stopTempC: stopTempC,
+            hysteresisC: hysteresisC
+        )
+        runCLI(args: args, requiresAdmin: true, title: "Zero-RPM (\(enable ? "On" : "Off"))") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func setPptLimit(offsetPct: Int) {
+        let args = GarnetFanControl.buildCLIArgsForPpt(offsetPct: offsetPct)
+        let prefix = offsetPct > 0 ? "+" : ""
+        runCLI(args: args, requiresAdmin: true, title: "PPT Power Limit (\(prefix)\(offsetPct)%)") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetPptLimit() {
+        let args = GarnetFanControl.buildCLIArgsForPptReset()
+        runCLI(args: args, requiresAdmin: true, title: "Reset PPT Power Limit") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetOdStock() {
+        let args = GarnetFanControl.buildCLIArgsForResetStock()
+        runCLI(args: args, requiresAdmin: true, title: "Reset Fan & PPT to Stock") { [weak self] in
             self?.refreshAll()
         }
     }

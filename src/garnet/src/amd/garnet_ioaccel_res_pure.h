@@ -17,14 +17,36 @@ namespace garnet_ioaccel {
 
 constexpr uint32_t kLinearPitchAlign       = 256u;
 constexpr uint64_t kVramPageSize           = 4096ull;
+constexpr uint64_t kTiled64kAlign          = 65536ull;
+constexpr uint64_t kDcc256kAlign           = 256ull * 1024ull; // Matches DCN4 DML2.1 / VMID 15 FRAG=6 256 KiB leaf PTEs.
+constexpr uint64_t kDccZeroLinearBytes     = 1ull << 20;       // 1 MiB (256-page) read-only zero source window in VMID 0 GART.
+constexpr uint8_t  kSwizzleLinear          = 0u;
+constexpr uint8_t  kSwizzle64k2d           = 3u;
+constexpr uint8_t  kDccMaxBlock64B         = 0u;
+constexpr uint8_t  kDccMaxBlock128B        = 1u;
+constexpr uint8_t  kDccMaxBlock256B        = 2u;
+constexpr uint32_t kTiledMinDimPx          = 64u;
 constexpr uint64_t kMaxIoAccelBoBytes      = 512ull << 20;
+constexpr uint64_t kDccGartWindowBytes     = 128ull << 20; // Dedicated VMID 0 GART PTE.D=1 window for SDMA7 DCC detile/tile.
 constexpr uint64_t kVisHeadroomBytes       = 64ull << 20; // Preserve visible headroom on Full-BAR before spilling to hi.
 constexpr uint64_t kProducerWaitTimeoutNs  = 2000000000ull; // 2000 ms bounded wait on producer timeline.
 constexpr uint32_t kPagingStageChunkBytes  = 16u * 1024u * 1024u;
 constexpr uint32_t kMaxSurfaceDim          = 16384u;
+constexpr int32_t  kIoSuccess              = 0;
+constexpr int32_t  kIoTimeout              = static_cast<int32_t>(0xE00002D6u);
 
 // Default-ON unless garnet-ioaccel-res=0 is passed on boot-args.
 constexpr bool ioaccel_res_boot_enabled(bool argPresent, uint32_t argVal) {
+    return garnetboot::on_unless_zero(argPresent, argVal);
+}
+
+// Default-ON unless garnet-tiled-scanout=0 is passed on boot-args.
+constexpr bool tiled_scanout_boot_enabled(bool argPresent, uint32_t argVal) {
+    return garnetboot::on_unless_zero(argPresent, argVal);
+}
+
+// Default-ON unless garnet-dcc-scanout=0 is passed on boot-args.
+constexpr bool dcc_scanout_boot_enabled(bool argPresent, uint32_t argVal) {
     return garnetboot::on_unless_zero(argPresent, argVal);
 }
 
@@ -35,7 +57,7 @@ constexpr bool ioaccel_res_can_probe(bool bootOn, bool gpuHung, ProbeState probe
 
 // Advertise RDNA4N_CAP_IOACCEL_RES during kUnprobed/kProbing/kValid (withheld when
 // garnet-ioaccel-res=0, GPU hung, or kFailed) so early daemons like WindowServer
-// that cache GET_INFO once at device init still enter Path A once kValid latches.
+// that cache GET_INFO once at device init still enter ioaccel_vram once kValid latches.
 constexpr bool ioaccel_res_cap_advertised(bool bootOn, bool gpuHung, ProbeState probeState) {
     return ioaccel_res_can_probe(bootOn, gpuHung, probeState);
 }
@@ -51,6 +73,29 @@ constexpr bool res62_should_shortcut(bool legacyShortcutSwitch, bool ioaccelResA
     return legacyShortcutSwitch && !ioaccelResActive;
 }
 
+// Resolve IOAccelMemory::getLength() call target: accept direct family vtable pointers
+// (raw IOAccelSysMemory/IOAccelVidMemory or BootKC late-bind) and verified subclasses
+// (GarnetSysMemory/GarnetVidMemory AuxKC forwarder thunks) by falling back to the
+// validated IOAcceleratorFamily2 base getter when OSMetaClass ancestry matches.
+enum class MemLenTarget : uint8_t {
+    kReject         = 0u,
+    kCallSlotFn     = 1u,
+    kCallSysMemBase = 2u,
+    kCallVidMemBase = 3u,
+};
+
+constexpr MemLenTarget select_mem_get_length_target(uint64_t fnAddr, uint64_t sysFn,
+                                                    uint64_t vidFn, bool isSysMeta,
+                                                    bool isVidMeta) {
+    if (fnAddr == 0ull) return MemLenTarget::kReject;
+    if ((sysFn != 0ull && fnAddr == sysFn) || (vidFn != 0ull && fnAddr == vidFn)) {
+        return MemLenTarget::kCallSlotFn;
+    }
+    if (isSysMeta && sysFn != 0ull) return MemLenTarget::kCallSysMemBase;
+    if (isVidMeta && vidFn != 0ull) return MemLenTarget::kCallVidMemBase;
+    return MemLenTarget::kReject;
+}
+
 constexpr uint32_t align_up_256(uint32_t v) {
     return (v == 0u || v > (0xFFFFFFFFu - (kLinearPitchAlign - 1u)))
                ? 0u
@@ -63,6 +108,42 @@ constexpr uint64_t align_up_page(uint64_t v) {
                : ((v + (kVramPageSize - 1ull)) & ~(kVramPageSize - 1ull));
 }
 
+// Detect multi-plane / multi-slice IOSurfaces (e.g. NV12/P010) whose SysMem backing spans
+// beyond plane 0 (`align_up_page(height * surfBpr)`), so single-plane vramPitch expansion never drops chroma.
+constexpr bool is_multiplane_iosurface(uint32_t planeCount, uint32_t surfBpr,
+                                       uint32_t height, uint64_t sysMemLen) {
+    if (planeCount > 1u) return true;
+    if (surfBpr != 0u && height != 0u && sysMemLen != 0ull) {
+        const uint64_t plane0Bytes = static_cast<uint64_t>(surfBpr) * static_cast<uint64_t>(height);
+        const uint64_t plane0Aligned = align_up_page(plane0Bytes);
+        if (plane0Aligned != 0ull &&
+            plane0Aligned <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
+            sysMemLen > plane0Aligned + kVramPageSize) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// VidMemory-side multi-plane check: GarnetVidMemory allocates `align_up_page(align_up_256(surfBpr) * height)`
+// for single-plane 64B/16B-aligned IOSurfaces, so compare against pitched VRAM bytes rather than raw surfBpr.
+constexpr bool is_multiplane_vidmem(uint32_t planeCount, uint32_t surfBpr,
+                                    uint32_t height, uint64_t vidMemLen) {
+    if (planeCount > 1u) return true;
+    if (surfBpr != 0u && height != 0u && vidMemLen != 0ull) {
+        const uint32_t pitch = align_up_256(surfBpr);
+        if (pitch == 0u) return true;
+        const uint64_t plane0VramBytes = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(height);
+        const uint64_t plane0VramAligned = align_up_page(plane0VramBytes);
+        if (plane0VramAligned != 0ull &&
+            plane0VramAligned <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
+            vidMemLen > plane0VramAligned + kVramPageSize) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct LinearLayout {
     bool     ok        { false };
     uint32_t vramPitch { 0u };
@@ -71,8 +152,12 @@ struct LinearLayout {
 
 constexpr LinearLayout compute_linear_layout(uint32_t width, uint32_t height,
                                              uint32_t surfBpr, uint32_t bpp,
-                                             uint64_t sysMemLen) {
+                                             uint64_t sysMemLen,
+                                             uint32_t planeCount = 1u) {
     if (width == 0u || height == 0u || width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+        return LinearLayout {};
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, sysMemLen)) {
         return LinearLayout {};
     }
     const uint64_t minFromBpp = static_cast<uint64_t>(width) * static_cast<uint64_t>(bpp);
@@ -93,6 +178,209 @@ constexpr LinearLayout compute_linear_layout(uint32_t width, uint32_t height,
         return LinearLayout {};
     }
     return LinearLayout{ true, pitch, allocBytes };
+}
+
+// ---- GFX12 SW_64KB_2D layout & import swizzle negotiation ------------------
+
+constexpr uint64_t align_up_64k(uint64_t v) {
+    return (v == 0ull || v > (0xFFFFFFFFFFFFFFFFull - (kTiled64kAlign - 1ull)))
+               ? 0ull
+               : ((v + (kTiled64kAlign - 1ull)) & ~(kTiled64kAlign - 1ull));
+}
+
+constexpr uint64_t align_up_256k(uint64_t v) {
+    return (v == 0ull || v > (0xFFFFFFFFFFFFFFFFull - (kDcc256kAlign - 1ull)))
+               ? 0ull
+               : ((v + (kDcc256kAlign - 1ull)) & ~(kDcc256kAlign - 1ull));
+}
+
+// Compute base alignment and allocation size for an Inline DCC BO: rounds up to
+// 256 KiB so DCN4 MMHUB VMID 15 hits 100% FRAG=6 (256 KiB) leaf PTEs, and rejects
+// allocations exceeding the 128 MiB VMID 15 slot / VMID 0 DCC GART window.
+constexpr bool compute_dcc_alloc_geometry(uint64_t rawAllocBytes,
+                                          uint64_t rawAlign,
+                                          bool effDcc,
+                                          uint64_t *outBytes,
+                                          uint64_t *outAlign) {
+    if (outBytes) *outBytes = rawAllocBytes;
+    if (outAlign) *outAlign = rawAlign;
+    if (rawAllocBytes == 0ull) return false;
+    if (!effDcc) return rawAllocBytes <= kMaxIoAccelBoBytes;
+    const uint64_t alignedBytes = align_up_256k(rawAllocBytes);
+    if (alignedBytes == 0ull || alignedBytes > kDccGartWindowBytes) return false;
+    const uint64_t align = (rawAlign < kDcc256kAlign) ? kDcc256kAlign : rawAlign;
+    if (outBytes) *outBytes = alignedBytes;
+    if (outAlign) *outAlign = align;
+    return true;
+}
+
+constexpr bool tiled_64k_2d_align(uint32_t bpe, uint32_t *outWAlign, uint32_t *outHAlign) {
+    uint32_t wa = 0u, ha = 0u;
+    switch (bpe) {
+    case 1u:  wa = 256u; ha = 256u; break;
+    case 2u:  wa = 256u; ha = 128u; break;
+    case 4u:  wa = 128u; ha = 128u; break;
+    case 8u:  wa = 128u; ha = 64u;  break;
+    case 16u: wa = 64u;  ha = 64u;  break;
+    default:  return false;
+    }
+    if (outWAlign) *outWAlign = wa;
+    if (outHAlign) *outHAlign = ha;
+    return true;
+}
+
+// Unambiguously infer scanout BPE (4 or 8) for tiled-eligible surfaces (>= 64x64).
+// Returns 0 if stride is ambiguous or non-standard, failing closed to linear.
+constexpr uint32_t infer_tiled_scanout_bpe(uint32_t width, uint32_t height, uint32_t surfBpr) {
+    if (width < kTiledMinDimPx || height < kTiledMinDimPx ||
+        width > kMaxSurfaceDim || height > kMaxSurfaceDim || surfBpr == 0u) {
+        return 0u;
+    }
+    const uint64_t b4 = static_cast<uint64_t>(width) * 4ull;
+    const uint32_t b4Max = align_up_256(static_cast<uint32_t>(b4));
+    if (b4Max != 0u && surfBpr >= b4 && surfBpr <= b4Max && (surfBpr % 4u) == 0u) {
+        return 4u;
+    }
+    const uint64_t b8 = static_cast<uint64_t>(width) * 8ull;
+    if (b8 <= 0x10000000ull) {
+        const uint32_t b8Max = align_up_256(static_cast<uint32_t>(b8));
+        if (b8Max != 0u && surfBpr >= b8 && surfBpr <= b8Max && (surfBpr % 8u) == 0u) {
+            return 8u;
+        }
+    }
+    return 0u;
+}
+
+struct Tiled64k2dLayout {
+    bool     ok            { false };
+    uint32_t bpe           { 0u };
+    uint32_t pitchPx       { 0u };
+    uint32_t vramPitch     { 0u };
+    uint32_t alignedHeight { 0u };
+    uint64_t allocSize     { 0ull };
+    uint64_t baseAlign     { kTiled64kAlign };
+};
+
+constexpr Tiled64k2dLayout compute_tiled_64k_2d_layout(uint32_t width, uint32_t height,
+                                                       uint32_t surfBpr, uint32_t bpe,
+                                                       uint64_t sysMemLen = 0ull,
+                                                       uint32_t planeCount = 1u) {
+    if (width < kTiledMinDimPx || height < kTiledMinDimPx ||
+        width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+        return Tiled64k2dLayout {};
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, sysMemLen)) {
+        return Tiled64k2dLayout {};
+    }
+    uint32_t wa = 0u, ha = 0u;
+    if (!tiled_64k_2d_align(bpe, &wa, &ha)) {
+        return Tiled64k2dLayout {};
+    }
+    if (surfBpr == 0u || (surfBpr % bpe) != 0u) {
+        return Tiled64k2dLayout {};
+    }
+    const uint64_t minRowBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(bpe);
+    if (static_cast<uint64_t>(surfBpr) < minRowBytes) {
+        return Tiled64k2dLayout {};
+    }
+
+    const uint32_t pitchPx = (width + (wa - 1u)) & ~(wa - 1u);
+    const uint32_t alignedH = (height + (ha - 1u)) & ~(ha - 1u);
+    if (pitchPx == 0u || alignedH == 0u) return Tiled64k2dLayout {};
+    const uint64_t pitchBytes64 = static_cast<uint64_t>(pitchPx) * static_cast<uint64_t>(bpe);
+    if (pitchBytes64 == 0ull || pitchBytes64 > 0x10000000ull ||
+        pitchBytes64 < static_cast<uint64_t>(surfBpr)) {
+        return Tiled64k2dLayout {};
+    }
+    const uint64_t rawBytes = pitchBytes64 * static_cast<uint64_t>(alignedH);
+    const uint64_t allocBytes = align_up_64k(rawBytes);
+    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+        return Tiled64k2dLayout {};
+    }
+    return Tiled64k2dLayout{
+        true, bpe, pitchPx, static_cast<uint32_t>(pitchBytes64),
+        alignedH, allocBytes, kTiled64kAlign,
+    };
+}
+
+constexpr uint32_t kImportStatusPageonDoneBit = (1u << 22);
+
+constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode,
+                                        bool dcc = false,
+                                        uint8_t dccMaxBlk = kDccMaxBlock256B,
+                                        bool pageonDone = false) {
+    uint32_t st = (code & 0x0000FFFFu) | ((static_cast<uint32_t>(swizzleMode) & 0x7u) << 16);
+    if (dcc && swizzleMode == kSwizzle64k2d) {
+        st |= (1u << 19) | ((static_cast<uint32_t>(dccMaxBlk) & 0x3u) << 20);
+    }
+    if (pageonDone && (code & 0x0000FFFFu) == 0u) {
+        st |= kImportStatusPageonDoneBit;
+    }
+    return st;
+}
+
+// Negotiate swizzle mode and GFX12 Inline DCC on IOACCEL_RES_IMPORT with cross-process safety:
+//   - If an existing BO is SW_64KB_2D and importer omits ALLOW_TILED_64K_2D, reject (return false)
+//     so the linear-only importer falls back to standin + SDMA7 detile pageoff.
+//   - If an existing BO is DCC-compressed and importer omits ALLOW_DCC_64K_2D, reject (return false)
+//     so non-DCC importers never alias a DCC BO without PTE.DCC=1.
+//   - If an existing BO is SW_LINEAR, preserve linear (never reinterpret existing linear as tiled/DCC).
+//   - For new BOs, admit SW_64KB_2D iff kernelTiledOn && clientAllowsTiled && infer_tiled_scanout_bpe != 0,
+//     and admit Inline DCC iff additionally kernelDccOn && clientAllowsDcc.
+constexpr bool resolve_import_swizzle_dcc(bool kernelTiledOn, bool kernelDccOn,
+                                          bool clientAllowsTiled, bool clientAllowsDcc,
+                                          bool clientPrefers128B,
+                                          bool hasExistingBo, uint8_t existingSwMode,
+                                          bool existingDcc, uint8_t existingDccMaxBlk,
+                                          uint32_t width, uint32_t height, uint32_t surfBpr,
+                                          uint32_t *outBpe, uint8_t *outSwMode,
+                                          bool *outDcc, uint8_t *outDccMaxBlk) {
+    if (outBpe) *outBpe = 0u;
+    if (outSwMode) *outSwMode = kSwizzleLinear;
+    if (outDcc) *outDcc = false;
+    if (outDccMaxBlk) *outDccMaxBlk = kDccMaxBlock256B;
+
+    if (hasExistingBo) {
+        if (existingSwMode == kSwizzle64k2d) {
+            if (!clientAllowsTiled) return false;
+            if (existingDcc && !clientAllowsDcc) return false;
+            const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
+            if (bpe == 0u) return false;
+            if (outBpe) *outBpe = bpe;
+            if (outSwMode) *outSwMode = kSwizzle64k2d;
+            if (outDcc) *outDcc = existingDcc;
+            if (outDccMaxBlk) {
+                *outDccMaxBlk = existingDcc ? existingDccMaxBlk : kDccMaxBlock256B;
+            }
+            return true;
+        }
+        if (existingDcc) return false;
+        return true;
+    }
+    if (kernelTiledOn && clientAllowsTiled) {
+        const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
+        if (bpe != 0u) {
+            const bool useDcc = kernelDccOn && clientAllowsDcc;
+            if (outBpe) *outBpe = bpe;
+            if (outSwMode) *outSwMode = kSwizzle64k2d;
+            if (outDcc) *outDcc = useDcc;
+            if (outDccMaxBlk) {
+                *outDccMaxBlk = (useDcc && clientPrefers128B) ? kDccMaxBlock128B
+                                                              : kDccMaxBlock256B;
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+constexpr bool resolve_import_swizzle(bool kernelTiledOn, bool clientAllowsTiled,
+                                      bool hasExistingBo, uint8_t existingSwMode,
+                                      uint32_t width, uint32_t height, uint32_t surfBpr,
+                                      uint32_t *outBpe, uint8_t *outSwMode) {
+    return resolve_import_swizzle_dcc(kernelTiledOn, false, clientAllowsTiled, false, false,
+                                      hasExistingBo, existingSwMode, false, kDccMaxBlock256B,
+                                      width, height, surfBpr, outBpe, outSwMode, nullptr, nullptr);
 }
 
 // ---- Full-BAR vs Small-BAR placement policy --------------------------------
@@ -129,6 +417,40 @@ constexpr VramPoolChoice choose_vram_pool(bool fullBar, bool isScanout,
     return VramPoolChoice::kNone;
 }
 
+// Secondary pool retry when the primary pool is fragmented despite sufficient aggregate bytes.
+constexpr VramPoolChoice fallback_vram_pool(VramPoolChoice primary, bool fullBar, bool isScanout,
+                                            uint64_t visFree, uint64_t hiFree,
+                                            uint64_t allocBytes) {
+    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes || isScanout) {
+        return VramPoolChoice::kNone;
+    }
+    if (primary == VramPoolChoice::kVisible && hiFree >= allocBytes) {
+        return VramPoolChoice::kHigh;
+    }
+    if (primary == VramPoolChoice::kHigh && fullBar && visFree >= allocBytes) {
+        return VramPoolChoice::kVisible;
+    }
+    return VramPoolChoice::kNone;
+}
+
+// Non-scanout visible VRAM BOs use full 48-bit GPU MC / BAR0 offsets (including >4 GiB on 16/24/32 GiB
+// Full-BAR GPUs) and only require 256B alignment, visible-span bounds, and console non-overlap.
+constexpr bool visible_vram_range_ok(uint64_t mc, uint64_t size,
+                                     uint64_t vramStart, uint64_t visibleVramSize,
+                                     uint64_t consoleMc, uint64_t consoleSize) {
+    if (size == 0ull || (mc & (kLinearPitchAlign - 1ull)) != 0ull) return false;
+    if (vramStart == 0ull || visibleVramSize == 0ull) return false;
+    if (mc < vramStart || mc > 0xFFFFFFFFFFFFFFFFull - size) return false;
+    const uint64_t off = mc - vramStart;
+    if (off > visibleVramSize || size > visibleVramSize - off) return false;
+    const uint64_t end = mc + size;
+    if (consoleSize != 0ull && consoleMc <= 0xFFFFFFFFFFFFFFFFull - consoleSize) {
+        const uint64_t consoleEnd = consoleMc + consoleSize;
+        if (mc < consoleEnd && end > consoleMc) return false;
+    }
+    return true;
+}
+
 constexpr bool visible_console_hi_ok(uint64_t mc, uint64_t size,
                                      uint64_t consoleMc, uint64_t consoleSize,
                                      uint32_t consoleHi) {
@@ -161,7 +483,45 @@ inline bool compute_physical_segment(bool boVis, uint64_t offset, uint64_t boSiz
     return true;
 }
 
+// CPU span for the Full-BAR fallback copy; bar0Va is DeviceContext::bar0.
+inline bool bar0_fallback_span(uintptr_t bar0Va, uint64_t bar0CpuBound, uint64_t vramStart,
+                               uint64_t vramMc, uint64_t bytes, uintptr_t *cpuOut) {
+    if (cpuOut) *cpuOut = 0u;
+    if (!cpuOut || bar0Va == 0u || bar0CpuBound == 0ull || vramStart == 0ull || bytes == 0ull) {
+        return false;
+    }
+    if (vramMc < vramStart || vramMc > 0xFFFFFFFFFFFFFFFFull - bytes) {
+        return false;
+    }
+    const uint64_t off = vramMc - vramStart;
+    if (off > bar0CpuBound || bytes > bar0CpuBound - off) {
+        return false;
+    }
+    const uintptr_t maxPtr = ~static_cast<uintptr_t>(0);
+    if (off > static_cast<uint64_t>(maxPtr) || bytes > static_cast<uint64_t>(maxPtr)) {
+        return false;
+    }
+    const uintptr_t offPtr = static_cast<uintptr_t>(off);
+    const uintptr_t bytesPtr = static_cast<uintptr_t>(bytes);
+    if (bar0Va > maxPtr - offPtr) return false;
+    const uintptr_t startVa = bar0Va + offPtr;
+    if (startVa > maxPtr - bytesPtr) return false;
+    *cpuOut = startVa;
+    return true;
+}
+
 // ---- Paging (pageon / pageoff) & row-stride transfer planning --------------
+template <typename Descriptor, typename Direction, typename Transfer>
+inline auto with_paging_descriptor(Descriptor &md, bool vramToSys, Direction out, Direction in,
+                                   Transfer transfer) -> decltype(transfer()) {
+    const Direction direction = vramToSys ? in : out;
+    const auto prepared = md.prepare(direction);
+    if (prepared != 0) return prepared;
+    const auto result = transfer();
+    const auto completed = md.complete(direction);
+    return result != 0 ? result : completed;
+}
+
 enum class PagingAction : uint8_t {
     kSkipNoOp     = 0u,
     kSdmaTransfer = 1u,
@@ -195,11 +555,18 @@ struct TransferPlan {
 };
 
 constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr,
-                                            uint32_t height, uint64_t boSize, uint64_t mdLen) {
+                                            uint32_t height, uint64_t boSize, uint64_t mdLen,
+                                            uint32_t planeCount = 1u) {
     if (boSize == 0ull || mdLen == 0ull) return TransferPlan {};
-    if (height == 0u || surfBpr == 0u || vramPitch == 0u || vramPitch == surfBpr) {
+    if (vramPitch == surfBpr || (vramPitch == 0u && surfBpr == 0u)) {
         const uint64_t bytes = (boSize < mdLen) ? boSize : mdLen;
         return TransferPlan{ bytes != 0ull, true, 0u, vramPitch, surfBpr, height, bytes };
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, mdLen)) {
+        return TransferPlan {};
+    }
+    if (height == 0u || surfBpr == 0u || vramPitch == 0u) {
+        return TransferPlan {};
     }
     const uint32_t rowBytes = (vramPitch < surfBpr) ? vramPitch : surfBpr;
     const uint64_t vramNeed = static_cast<uint64_t>(vramPitch) * static_cast<uint64_t>(height);
@@ -208,6 +575,401 @@ constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr
     return TransferPlan{ true, false, rowBytes, vramPitch, surfBpr, height,
                          static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(height) };
 }
+
+// Fail-closed producer wait policy for pageoff: never proceed to VRAM->SysMem copy on timeout.
+constexpr int32_t producer_wait_result(bool gpuHung, bool hasTimeline, int32_t timelineRc,
+                                       bool needGfx, int32_t gfxRc,
+                                       bool needKcq, int32_t kcqRc) {
+    if (gpuHung) return kIoSuccess;
+    if (hasTimeline) {
+        if (timelineRc == kIoSuccess) return kIoSuccess;
+        if (timelineRc == kIoTimeout) return kIoTimeout;
+    }
+    if (needGfx && gfxRc != kIoSuccess) {
+        return (gfxRc == kIoTimeout) ? kIoTimeout : gfxRc;
+    }
+    if (needKcq && kcqRc != kIoSuccess) {
+        return (kcqRc == kIoTimeout) ? kIoTimeout : kcqRc;
+    }
+    return kIoSuccess;
+}
+
+// Quarantine VRAM allocation if zeroing timed out or left an unresolved SDMA fence.
+constexpr bool should_quarantine_zero_failure(int32_t zrc, bool sdmaUnconfirmed) {
+    return zrc == kIoTimeout || sdmaUnconfirmed;
+}
+
+// Select the coherent VRAM zeroing path for an ioaccel_vram BO:
+// GFX12 Inline DCC BOs MUST zero through SDMA7 COPY_TILED_SUB_WINDOW (WRITE_CM=2)
+// over a PTE.DCC=1 VMID 0 GART window so hardware DCC metadata is initialized
+// coherently (CP_DMA ignores PTE.D on GFX12); non-DCC BOs use linear SDMA zeroing.
+enum class IoAccelBoZeroPath : uint8_t {
+    kSkip    = 0u,
+    kSdma    = 1u,
+    kSdmaDcc = 2u,
+};
+
+constexpr IoAccelBoZeroPath choose_ioaccel_bo_zero_path(bool needsZero, bool effDcc) {
+    if (!needsZero) return IoAccelBoZeroPath::kSkip;
+    return effDcc ? IoAccelBoZeroPath::kSdmaDcc : IoAccelBoZeroPath::kSdma;
+}
+
+// Pure tile-strip geometry for zeroing any 64 KiB-aligned GFX12 Inline DCC BO
+// (<= 128 MiB) via SDMA7 COPY_TILED_SUB_WINDOW (bpe=4, SW_64KB_2D, WRITE_CM=2)
+// from a 1 MiB read-only zero linear GART source window:
+//   - Bulk: full 1 MiB chunks as 2048 x (128 * fullMiB) in 128-row (1 MiB) strips.
+//   - Tail: remaining 1..15 64 KiB tiles at tailByteOffset as 128 x (128 * tailTiles).
+struct DccZeroPlan {
+    bool     valid             { false };
+    uint32_t bulkWidthPx       { 0u };
+    uint32_t bulkHeightPx      { 0u };
+    uint32_t bulkStripHeightPx { 0u };
+    uint64_t tailByteOffset    { 0ull };
+    uint32_t tailWidthPx       { 0u };
+    uint32_t tailHeightPx      { 0u };
+};
+
+constexpr bool plan_sdma7_dcc_zero(uint64_t sizeBytes,
+                                   uint64_t maxWindowBytes,
+                                   DccZeroPlan *out) {
+    if (!out) return false;
+    *out = DccZeroPlan {};
+    if (sizeBytes == 0ull || maxWindowBytes == 0ull) return false;
+    const uint64_t cap = (maxWindowBytes < kDccGartWindowBytes) ? maxWindowBytes : kDccGartWindowBytes;
+    if (sizeBytes > cap || (sizeBytes & (kTiled64kAlign - 1ull)) != 0ull) return false;
+
+    const uint64_t fullMiB = sizeBytes >> 20;
+    const uint32_t tailTiles = static_cast<uint32_t>((sizeBytes & 0xFFFFFull) >> 16);
+    if (fullMiB * 128ull > kMaxSurfaceDim) return false;
+    if (tailTiles * 128u > kMaxSurfaceDim) return false;
+
+    out->valid = true;
+    if (fullMiB > 0ull) {
+        out->bulkWidthPx       = 2048u;
+        out->bulkHeightPx      = static_cast<uint32_t>(fullMiB * 128ull);
+        out->bulkStripHeightPx = 128u;
+    }
+    if (tailTiles > 0u) {
+        out->tailByteOffset = fullMiB << 20;
+        out->tailWidthPx    = 128u;
+        out->tailHeightPx   = tailTiles * 128u;
+    }
+    return true;
+}
+
+// Monotonically advance a per-BO IOSurface unlock seed without regressing backwards
+// across overlapping PUBLISH_WRITE calls or clobbering a known non-zero seed with 0.
+constexpr uint32_t advance_synced_seed(uint32_t prevSeed, uint32_t nextSeed) {
+    if (nextSeed == 0u) return prevSeed;
+    if (prevSeed == 0u) return nextSeed;
+    return (static_cast<int32_t>(nextSeed - prevSeed) > 0) ? nextSeed : prevSeed;
+}
+
+// Decide whether IMPORT or SYNC_SEED must run SDMA pageon from CPU SysMem to VRAM.
+// Suppresses spurious pageon while PUBLISH_WRITE is mid-dirtyLevel() or when the
+// caller's observed IOSurface seed lags behind the already-synced VRAM seed.
+constexpr bool should_pageon_for_seed(bool allowPageon,
+                                      bool vramValid,
+                                      bool gpuDirty,
+                                      uint32_t publishDirtyInflight,
+                                      uint32_t curSeed,
+                                      uint32_t lastSyncedSeed) {
+    if (!allowPageon) return false;
+    if (!vramValid) return true;
+    if (publishDirtyInflight > 0u) return false;
+    if (curSeed == lastSyncedSeed) return false;
+    if (curSeed == 0u) return !gpuDirty;
+    if (lastSyncedSeed != 0u) {
+        return static_cast<int32_t>(curSeed - lastSyncedSeed) > 0;
+    }
+    return true;
+}
+
+// Decide whether DisplayPipe prepare_scanout_bo_for_res must run SDMA pageon.
+// When the live IOSurface unlock seed cannot be queried, only page on if VRAM
+// has never been validated; otherwise apply the same monotonic / publish-inflight
+// guard used by IMPORT and SYNC_SEED.
+constexpr bool should_scanout_prepare_pageon(bool vramValid,
+                                             bool gpuDirty,
+                                             uint32_t publishDirtyInflight,
+                                             bool seedKnown,
+                                             uint32_t liveSeed,
+                                             uint32_t lastSyncedSeed) {
+    if (!vramValid) return true;
+    if (!seedKnown) return false;
+    return should_pageon_for_seed(true, vramValid, gpuDirty, publishDirtyInflight,
+                                  liveSeed, lastSyncedSeed);
+}
+
+// ---- Bounded same-task retired VRAM recycle pool (eliminates per-frame zeroing) ----
+constexpr uint32_t kVramRecyclePoolCap       = 16u;
+constexpr uint64_t kVramRecyclePoolMaxBytes  = 128ull << 20;
+constexpr uint64_t kVramRecycleMaxEntryBytes = 64ull << 20;
+constexpr uint64_t kVramRecycleMaxSlackBytes = 2ull << 20;
+constexpr uint64_t kVramRecycleSlabGranBytes = 1ull << 20;
+
+// Round cold >=1 MiB resize BO allocations up to 1 MiB slabs (clamped to kMaxIoAccelBoBytes)
+// so outward drag steps hit the same recycled VRAM allocation across ~1 MiB of growth.
+constexpr uint64_t ioaccel_slab_alloc_bytes(uint64_t allocBytes) {
+    const uint64_t pageAligned = align_up_page(allocBytes);
+    if (pageAligned == 0ull || pageAligned > kMaxIoAccelBoBytes) return 0ull;
+    if (pageAligned < kVramRecycleSlabGranBytes) return pageAligned;
+    if (pageAligned > kMaxIoAccelBoBytes - (kVramRecycleSlabGranBytes - 1ull)) return kMaxIoAccelBoBytes;
+    const uint64_t slab = (pageAligned + (kVramRecycleSlabGranBytes - 1ull)) &
+                          ~(kVramRecycleSlabGranBytes - 1ull);
+    return (slab <= kMaxIoAccelBoBytes) ? slab : kMaxIoAccelBoBytes;
+}
+
+constexpr uint64_t vram_recycle_slack_bytes(uint64_t allocBytes) {
+    if (allocBytes == 0ull) return 0ull;
+    const uint64_t quarter = allocBytes >> 2;
+    if (allocBytes >= kVramRecycleSlabGranBytes) {
+        const uint64_t bounded = (quarter > kVramRecycleMaxSlackBytes) ? kVramRecycleMaxSlackBytes : quarter;
+        return (bounded > kVramRecycleSlabGranBytes) ? bounded : kVramRecycleSlabGranBytes;
+    }
+    if (quarter >= 65536ull) return quarter;
+    return (allocBytes >= 65536ull) ? 65536ull : allocBytes;
+}
+
+// Monotonic process identity match for same-owner VRAM recycle pooling.
+// Zero represents unresolved _proc_uniqueid (pre-init/missing), kernel task (pid 0),
+// or cleared cross-process ownership; two zero UIDs NEVER match or alias.
+constexpr bool same_proc_uid(uint64_t ownerUid, uint64_t callerUid) {
+    return ownerUid != 0ull && callerUid != 0ull && ownerUid == callerUid;
+}
+
+struct PurePooledVram {
+    uint64_t gpuVa        { 0ull };
+    uint64_t cpuPtr       { 0ull };
+    uint64_t size         { 0ull };
+    uint64_t alignment    { 0ull };
+    uint64_t ownerUid     { 0ull };
+    uint64_t retireGfxSeq { 0ull };
+    uint64_t retireKcqSeq { 0ull };
+    uint64_t ageSeq       { 0ull };
+    int32_t  ownerPid     { 0 };
+    uint32_t width        { 0u };
+    uint32_t height       { 0u };
+    uint32_t vramPitch    { 0u };
+    uint8_t  swizzleMode  { kSwizzleLinear };
+    uint8_t  bpe          { 4u };
+    bool     inUse        { false };
+    bool     vis          { false };
+    bool     wasShared    { false };
+    bool     dcc          { false };
+};
+
+// Same-task recycled VRAM skips SDMA zeroing only for exact-geometry linear blocks;
+// any size, swizzle, BPE, DCC, or geometry (width/height/pitch) mismatch — and all
+// recycled SW_64KB_2D tiled allocations — must zero so stale tiled pixels/padding never leak.
+constexpr bool pooled_vram_needs_zero(const PurePooledVram &hit,
+                                      uint64_t allocBytes,
+                                      uint8_t swizzleMode,
+                                      uint8_t bpe,
+                                      bool dcc,
+                                      uint32_t width = 0u,
+                                      uint32_t height = 0u,
+                                      uint32_t vramPitch = 0u) {
+    return swizzleMode != kSwizzleLinear ||
+           hit.swizzleMode != kSwizzleLinear ||
+           hit.size != allocBytes ||
+           hit.bpe != bpe ||
+           hit.dcc != dcc ||
+           hit.width == 0u || hit.height == 0u || hit.vramPitch == 0u ||
+           width == 0u || height == 0u || vramPitch == 0u ||
+           hit.width != width ||
+           hit.height != height ||
+           hit.vramPitch != vramPitch;
+}
+
+struct PureVramRecyclePool {
+    PurePooledVram entries[kVramRecyclePoolCap] {};
+    uint32_t       count      { 0u };
+    uint64_t       totalBytes { 0ull };
+    uint64_t       nextAgeSeq { 0ull };
+    uint64_t       hits       { 0ull };
+    uint64_t       misses     { 0ull };
+
+    static constexpr bool can_pool(uint64_t ownerUid, int32_t ownerPid, uint64_t size,
+                                   bool wasShared = false) {
+        return ownerUid != 0ull && ownerPid > 0 && !wasShared && size != 0ull &&
+               size <= kVramRecycleMaxEntryBytes && size <= kVramRecyclePoolMaxBytes;
+    }
+
+    bool retire_push(const PurePooledVram &in,
+                     PurePooledVram *evictedOut, uint32_t *evictedCount, uint32_t evictedCap) {
+        if (evictedCount) *evictedCount = 0u;
+        if (!can_pool(in.ownerUid, in.ownerPid, in.size, in.wasShared) || in.gpuVa == 0ull) {
+            return false;
+        }
+        uint32_t nEvicted = 0u;
+        while (count >= kVramRecyclePoolCap || totalBytes + in.size > kVramRecyclePoolMaxBytes) {
+            int oldestIdx = -1;
+            uint64_t oldestAge = UINT64_MAX;
+            for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+                if (entries[i].inUse && entries[i].ageSeq < oldestAge) {
+                    oldestAge = entries[i].ageSeq;
+                    oldestIdx = static_cast<int>(i);
+                }
+            }
+            if (oldestIdx < 0) break;
+            if (evictedOut && nEvicted < evictedCap) {
+                evictedOut[nEvicted++] = entries[oldestIdx];
+            }
+            totalBytes = (totalBytes >= entries[oldestIdx].size)
+                             ? (totalBytes - entries[oldestIdx].size) : 0ull;
+            entries[oldestIdx] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        if (evictedCount) *evictedCount = nEvicted;
+
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse) {
+                entries[i] = in;
+                entries[i].inUse = true;
+                entries[i].ageSeq = ++nextAgeSeq;
+                ++count;
+                totalBytes += in.size;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Security invariant: NEVER match unless monotonic ownerUid, ownerPid, !wasShared, vis,
+    // and GPU retirement hold.
+    bool acquire_same_owner(uint64_t callerUid, int32_t callerPid, bool wantVis,
+                            uint64_t allocBytes, uint64_t gfxRetired, uint64_t kcqRetired,
+                            PurePooledVram *out) {
+        if (out) *out = PurePooledVram {};
+        if (callerUid == 0ull || callerPid <= 0 || allocBytes == 0ull) {
+            ++misses;
+            return false;
+        }
+        const uint64_t slack = vram_recycle_slack_bytes(allocBytes);
+        const uint64_t maxSize = (allocBytes <= UINT64_MAX - slack) ? (allocBytes + slack) : UINT64_MAX;
+
+        int bestIdx = -1;
+        uint64_t bestSize = UINT64_MAX;
+        uint64_t bestAge = 0ull;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            const PurePooledVram &e = entries[i];
+            if (!e.inUse || e.ownerPid <= 0 || e.wasShared) continue;
+            if (!same_proc_uid(e.ownerUid, callerUid) || e.ownerPid != callerPid) continue;
+            if (e.vis != wantVis) continue;
+            if (gfxRetired < e.retireGfxSeq || kcqRetired < e.retireKcqSeq) continue;
+            if (e.size < allocBytes || e.size > maxSize) continue;
+            if (bestIdx < 0 || e.size < bestSize || (e.size == bestSize && e.ageSeq > bestAge)) {
+                bestIdx = static_cast<int>(i);
+                bestSize = e.size;
+                bestAge = e.ageSeq;
+            }
+        }
+        if (bestIdx < 0) {
+            ++misses;
+            return false;
+        }
+        if (out) *out = entries[bestIdx];
+        totalBytes = (totalBytes >= entries[bestIdx].size)
+                         ? (totalBytes - entries[bestIdx].size) : 0ull;
+        entries[bestIdx] = PurePooledVram {};
+        if (count > 0u) --count;
+        ++hits;
+        return true;
+    }
+
+    uint32_t flush_pid(int32_t pid, PurePooledVram *out, uint32_t outCap) {
+        if (pid <= 0) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse || entries[i].ownerPid != pid) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            totalBytes = (totalBytes >= entries[i].size) ? (totalBytes - entries[i].size) : 0ull;
+            entries[i] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        return n;
+    }
+
+    uint32_t flush_all(PurePooledVram *out, uint32_t outCap) {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
+        totalBytes = 0ull;
+        return n;
+    }
+
+    void discard_on_hang() {
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
+        totalBytes = 0ull;
+    }
+};
+
+constexpr uint32_t kVramQuarantineCap = 64u;
+
+struct PureVramQuarantine {
+    PurePooledVram entries[kVramQuarantineCap] {};
+    uint32_t       count { 0u };
+    uint64_t       totalQuarantinedEver { 0ull };
+
+    bool push(uint64_t gpuVa, uint64_t cpuPtr, uint64_t size, uint64_t alignment, bool vis) {
+        if (size == 0ull || gpuVa == 0ull) return false;
+        ++totalQuarantinedEver;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) {
+                entries[i] = PurePooledVram {};
+                entries[i].inUse = true;
+                entries[i].gpuVa = gpuVa;
+                entries[i].cpuPtr = cpuPtr;
+                entries[i].size = size;
+                entries[i].alignment = alignment;
+                entries[i].vis = vis;
+                ++count;
+                return true;
+            }
+        }
+        // Full: caller must still NOT free the range back to vram_alloc (intentional safe leak).
+        return false;
+    }
+
+    bool pop_one_safe(bool sdmaConfirmedClear, PurePooledVram *out) {
+        if (!sdmaConfirmedClear || count == 0u) return false;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out) *out = entries[i];
+            entries[i] = PurePooledVram {};
+            --count;
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t drain_if_safe(bool sdmaConfirmedClear, PurePooledVram *out, uint32_t outCap) {
+        if (!sdmaConfirmedClear || count == 0u) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            entries[i] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        return n;
+    }
+
+    void discard_on_hang() {
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
+    }
+};
 
 // ---- Lock-order invariant verifier -----------------------------------------
 enum class LockId : uint8_t {
@@ -294,6 +1056,8 @@ struct PureSharedBo {
     bool     inUse          { false };
     uint32_t id             { 0u };
     uint32_t refcnt         { 0u };
+    uint64_t owner_uid      { 0ull };
+    int32_t  owner_pid      { 0 };
     uint64_t gpu_mc         { 0ull };
     uint64_t size           { 0ull };
     uint32_t vram_pitch     { 0u };
@@ -302,6 +1066,7 @@ struct PureSharedBo {
     uint32_t surf_bpr       { 0u };
     uint32_t iosurface_id   { 0u };
     bool     vis            { false };
+    bool     was_shared     { false };
     bool     vram_valid     { false };
     bool     gpu_dirty      { false };
     uint32_t last_synced_seed { 0u };
@@ -316,6 +1081,7 @@ struct PureResSlot {
     uint64_t vmSelf       { 0ull };
     uint64_t surfPtr      { 0ull };
     uint64_t ownerTask    { 0ull };
+    uint64_t ownerUid     { 0ull };
     uint32_t resourceId   { 0u };
     uint32_t iosurfaceId  { 0u };
     uint32_t prepareDepth { 0u };
@@ -337,8 +1103,10 @@ struct PureResRegistry {
     uint32_t     nextBoId      { 1u };
     uint32_t     deferredFrees { 0u };
     uint64_t     lastFreedMc   { 0ull };
+    PureVramRecyclePool recyclePool {};
 
-    uint32_t alloc_vidmem(uint64_t vmSelf, uint64_t mc, uint64_t size, uint32_t pitch, bool vis) {
+    uint32_t alloc_vidmem(uint64_t vmSelf, uint64_t mc, uint64_t size, uint32_t pitch, bool vis,
+                          uint64_t ownerUid = 0ull, int32_t ownerPid = 0) {
         if (vmSelf == 0ull || size == 0ull) return 0xFFFFFFFFu;
         uint32_t bi = 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
@@ -355,6 +1123,9 @@ struct PureResRegistry {
         bos[bi].inUse = true;
         bos[bi].id = nextBoId++;
         bos[bi].refcnt = 1u; // Held by GarnetVidMemory
+        bos[bi].owner_uid = ownerUid;
+        bos[bi].owner_pid = ownerPid;
+        bos[bi].was_shared = (ownerUid == 0ull);
         bos[bi].gpu_mc = mc;
         bos[bi].size = size;
         bos[bi].vram_pitch = pitch;
@@ -374,7 +1145,20 @@ struct PureResRegistry {
         if (bi >= kCap || !bos[bi].inUse || bos[bi].refcnt == 0u) return;
         --bos[bi].refcnt;
         if (bos[bi].refcnt == 0u) {
-            if (!gpuHung) {
+            bool pooled = false;
+            if (!gpuHung && PureVramRecyclePool::can_pool(
+                    bos[bi].owner_uid, bos[bi].owner_pid, bos[bi].size, bos[bi].was_shared)) {
+                PurePooledVram entry {};
+                entry.gpuVa = bos[bi].gpu_mc;
+                entry.size = bos[bi].size;
+                entry.alignment = kVramPageSize;
+                entry.ownerUid = bos[bi].owner_uid;
+                entry.ownerPid = bos[bi].owner_pid;
+                entry.vis = bos[bi].vis;
+                entry.wasShared = bos[bi].was_shared;
+                pooled = recyclePool.retire_push(entry, nullptr, nullptr, 0u);
+            }
+            if (!gpuHung && !pooled) {
                 ++deferredFrees;
                 lastFreedMc = bos[bi].gpu_mc;
             }
@@ -396,7 +1180,8 @@ struct PureResRegistry {
     }
 
     bool res_initialize(uint64_t resSelf, uint64_t vmSelf, uint64_t surfPtr,
-                        uint64_t ownerTask, uint32_t resourceId, uint32_t iosurfId) {
+                        uint64_t ownerTask, uint32_t resourceId, uint32_t iosurfId,
+                        uint64_t ownerUid = 0ull) {
         if (resSelf == 0ull || ownerTask == 0ull) return false;
         uint32_t bi = 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
@@ -406,7 +1191,10 @@ struct PureResRegistry {
         for (uint32_t i = 0u; i < kCap; ++i) {
             if (!res[i].inUse) {
                 retain_bo(bi);
-                res[i] = PureResSlot{ true, resSelf, vmSelf, surfPtr, ownerTask, resourceId, iosurfId, 0u, bi };
+                res[i] = PureResSlot{ true, resSelf, vmSelf, surfPtr, ownerTask, ownerUid, resourceId, iosurfId, 0u, bi };
+                if (!same_proc_uid(bos[bi].owner_uid, ownerUid)) {
+                    bos[bi].was_shared = true;
+                }
                 if (iosurfId != 0u && bos[bi].iosurface_id == 0u) {
                     bos[bi].iosurface_id = iosurfId;
                 }
@@ -428,7 +1216,8 @@ struct PureResRegistry {
     }
 
     // Zero-trust ownership lookup: requires ownerTask == callerTask and matching iosurface/resource IDs.
-    uint32_t import_for_task(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId) {
+    uint32_t import_for_task(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId,
+                             uint64_t callerUid = 0ull, bool writable = false) {
         if (callerTask == 0ull || iosurfId == 0u || resourceId == 0u) return 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
             if (!res[i].inUse || res[i].ownerTask != callerTask) continue;
@@ -437,6 +1226,10 @@ struct PureResRegistry {
             const uint32_t bi = res[i].boIdx;
             if (bi >= kCap || !bos[bi].inUse) continue;
             if (bos[bi].iosurface_id != 0u && bos[bi].iosurface_id != iosurfId) continue;
+            if (!same_proc_uid(bos[bi].owner_uid, callerUid)) {
+                bos[bi].was_shared = true;
+                if (writable) bos[bi].owner_uid = 0ull;
+            }
             res[i].resourceId = resourceId;
             res[i].iosurfaceId = iosurfId;
             bos[bi].iosurface_id = iosurfId;
@@ -445,6 +1238,117 @@ struct PureResRegistry {
         }
         return 0xFFFFFFFFu;
     }
+
+    bool publish_write(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId, uint64_t callerUid) {
+        if (callerTask == 0ull || iosurfId == 0u || resourceId == 0u) return false;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (!res[i].inUse || res[i].ownerTask != callerTask) continue;
+            if (res[i].resourceId != resourceId || res[i].iosurfaceId != iosurfId) continue;
+            const uint32_t bi = res[i].boIdx;
+            if (bi >= kCap || !bos[bi].inUse) continue;
+            if (!same_proc_uid(bos[bi].owner_uid, callerUid)) {
+                bos[bi].was_shared = true;
+                bos[bi].owner_uid = 0ull;
+            }
+            bos[bi].gpu_dirty = true;
+            bos[bi].vram_valid = true;
+            bos[bi].write_gen += 1ull;
+            return true;
+        }
+        return false;
+    }
 };
+
+// Bounded LRU-evicting map of kernel IOSurface* pointers confirmed by DisplayPipe
+// as primary (dispIdx == 0) or secondary (dispIdx > 0) scanout sources, so shared-VRAM
+// BOs imported before or after DisplayPipe submission (or via a sibling IOAccelResource2
+// wrapper) inherit deterministic primary vs secondary ownership.
+struct PrimarySurfaceSet {
+    static constexpr uint32_t kCap = 16u;
+    static constexpr uint32_t kUnknownDisp = 0xFFFFFFFFu;
+    uint64_t ptrs[kCap] {};
+    uint64_t ticks[kCap] {};
+    uint32_t dispIdx[kCap] {
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+    };
+    uint64_t clock { 0ull };
+
+    void clear() {
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            ptrs[i] = 0ull;
+            ticks[i] = 0ull;
+            dispIdx[i] = kUnknownDisp;
+        }
+        clock = 0ull;
+    }
+
+    uint32_t display_index(uint64_t surf) const {
+        if (surf == 0ull) return kUnknownDisp;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) return dispIdx[i];
+        }
+        return kUnknownDisp;
+    }
+
+    bool contains(uint64_t surf) const {
+        return display_index(surf) == 0u;
+    }
+
+    bool is_secondary(uint64_t surf) const {
+        const uint32_t di = display_index(surf);
+        return di != kUnknownDisp && di != 0u;
+    }
+
+    void mark_display(uint64_t surf, uint32_t disp) {
+        if (surf == 0ull || disp == kUnknownDisp) return;
+        const uint64_t now = ++clock;
+        uint32_t victim = 0u;
+        uint64_t oldest = ~0ull;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) {
+                ticks[i] = now;
+                dispIdx[i] = disp;
+                return;
+            }
+            if (ptrs[i] == 0ull) {
+                victim = i;
+                oldest = 0ull;
+            } else if (oldest != 0ull && ticks[i] < oldest) {
+                oldest = ticks[i];
+                victim = i;
+            }
+        }
+        ptrs[victim] = surf;
+        ticks[victim] = now;
+        dispIdx[victim] = disp;
+    }
+
+    void erase(uint64_t surf) {
+        if (surf == 0ull) return;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) {
+                ptrs[i] = 0ull;
+                ticks[i] = 0ull;
+                dispIdx[i] = kUnknownDisp;
+            }
+        }
+    }
+
+    void mark(uint64_t surf, bool primary) {
+        mark_display(surf, primary ? 0u : 1u);
+    }
+};
+
+constexpr uint32_t display_plane_sync_flags(bool primaryPlane,
+                                            uint32_t displayIndex,
+                                            uint32_t flagPrimary,
+                                            uint32_t flagSecondary) {
+    if (primaryPlane || displayIndex == 0u) return flagPrimary;
+    if (displayIndex != PrimarySurfaceSet::kUnknownDisp) return flagSecondary;
+    return 0u;
+}
 
 } // namespace garnet_ioaccel

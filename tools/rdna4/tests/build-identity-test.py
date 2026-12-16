@@ -858,6 +858,7 @@ class BuildIdentityTests(unittest.TestCase):
         vdir.mkdir(parents=True, exist_ok=True)
         (vdir / "layout-fingerprint.json").write_text(fp_json, encoding="utf-8")
         make_kext(payload / "Garnet.kext", "org.garnet.driver", "Garnet", "0.0.673")
+        make_kext(payload / "GarnetHDAU.kext", "org.garnet.hdau", "GarnetHDAU", "0.0.673")
         make_kext(vdir / "GarnetAccel.kext", "org.garnet.accel", "GarnetAccel", "0.0.8")
         make_kext(
             payload / "optional" / "GarnetPCIBarCompat.kext",
@@ -1681,6 +1682,137 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertNotEqual(bad_res.returncode, 0)
         self.assertIn("--build-uuid must be 32 lowercase hex", bad_res.stderr)
 
+    def test_verify_release_payload_extended_components(self):
+        import json
+
+        payload = self._make_release_payload(self.root / "ext-payload")
+        # 1. Missing GarnetHDAU.kext must fail closed by default.
+        shutil.rmtree(payload / "GarnetHDAU.kext")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        make_kext(payload / "GarnetHDAU.kext", "org.garnet.hdau", "GarnetHDAU", "0.0.673")
+
+        # 2. Populate optional/bootkc (external-FW mode), firmware, SMCGarnetGPU, opencl, afmf, gl, display audio, vulkan loader, garnetctl.
+        bootkc = payload / "optional" / "bootkc"
+        make_kext(
+            bootkc / "Garnet.kext",
+            "org.garnet.driver",
+            "Garnet",
+            "0.0.673",
+            extra_plist={"GarnetBootKCLateBind": True, "GarnetExternalFirmware": True},
+        )
+        make_kext(bootkc / "GarnetHDAU.kext", "org.garnet.hdau", "GarnetHDAU", "0.0.673", extra_plist={"GarnetBootKCLateBind": True})
+        make_kext(bootkc / "GarnetAccel.kext", "org.garnet.accel", "GarnetAccel", "0.0.8", extra_plist={"GarnetBootKCLateBind": True, "IOKitPersonalities": {}})
+        fw_dir = payload / "firmware"
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        fw_blob = b"firmware-blob-bytes\n"
+        (fw_dir / "psp_14_0_2_sos.bin").write_bytes(fw_blob)
+        (fw_dir / "manifest.sha256").write_text(f"{sha256_bytes(fw_blob)}  psp_14_0_2_sos.bin\n", encoding="utf-8")
+
+        make_kext(
+            payload / "optional" / "SMCGarnetGPU.kext",
+            "org.garnet.smc",
+            "SMCGarnetGPU",
+            "0.2.7",
+            libraries={
+                "as.vit9696.Lilu": "1.6.0",
+                "as.vit9696.VirtualSMC": "1.3.0",
+                "com.apple.kpi.iokit": "20.0",
+            },
+        )
+        ocl_dir = payload / "optional" / "opencl"
+        ocl_dir.mkdir(parents=True, exist_ok=True)
+        (ocl_dir / "libgarnetopencl.dylib").write_bytes(b"opencl-dylib\n")
+        (ocl_dir / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n", encoding="utf-8")
+
+        afmf_dir = payload / "optional" / "afmf"
+        afmf_dir.mkdir(parents=True, exist_ok=True)
+        (afmf_dir / "libgarnet_afmf_layer.dylib").write_bytes(b"afmf-dylib\n")
+        (afmf_dir / "garnet_afmf_layer.json").write_text(
+            json.dumps({
+                "file_format_version": "1.0.0",
+                "layer": {
+                    "name": "VK_LAYER_GARNET_afmf",
+                    "library_path": "/usr/local/lib/libgarnet_afmf_layer.dylib",
+                    "disable_environment": {"GARNET_AFMF": "0"},
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        gl_dir = payload / "optional" / "gl"
+        gl_dir.mkdir(parents=True, exist_ok=True)
+        for lib in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libGLzink.dylib", "libglfw.3.dylib", "libgallium-26.0.0.dylib"):
+            (gl_dir / lib).write_bytes(b"gl-lib-" + lib.encode("ascii") + b"\n")
+
+        make_kext(
+            payload / "optional" / "GarnetDisplayAudio.driver",
+            "org.garnet.GarnetDisplayAudio",
+            "GarnetDisplayAudio",
+            "0.2.7",
+        )
+        vk_bridge = payload / "optional" / "vulkan" / "garnet-mvk-bridge"
+        vk_bridge.mkdir(parents=True, exist_ok=True)
+        (payload / "optional" / "vulkan" / "libvulkan.1.dylib").write_bytes(b"vk-loader\n")
+        (vk_bridge / "libMoltenVK.dylib").write_bytes(b"mvk-bridge\n")
+        ctl = payload / "garnetctl"
+        ctl.write_bytes(b"#!/bin/sh\nexit 0\n")
+        ctl.chmod(0o755)
+        self._write_sha256sums(payload)
+        ok = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # 3. Negative checks: corrupt BootKC flag, mixed embedded-FW + payload/firmware, corrupt firmware blob, forbidden SMC dep, bad OpenCL ICD.
+        make_kext(bootkc / "Garnet.kext", "org.garnet.driver", "Garnet", "0.0.673")  # missing GarnetBootKCLateBind
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+        # Embedded-FW BootKC (GarnetExternalFirmware absent/false) refuses stray payload/firmware/ and succeeds once removed.
+        make_kext(bootkc / "Garnet.kext", "org.garnet.driver", "Garnet", "0.0.673", extra_plist={"GarnetBootKCLateBind": True})
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        shutil.rmtree(fw_dir)
+        self._write_sha256sums(payload)
+        embedded_ok = self.run_cli("verify-release-payload", str(payload))
+        self.assertEqual(embedded_ok.returncode, 0, embedded_ok.stderr)
+
+        # Restore external-FW mode for remaining negative checks.
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        (fw_dir / "psp_14_0_2_sos.bin").write_bytes(fw_blob)
+        (fw_dir / "manifest.sha256").write_text(f"{sha256_bytes(fw_blob)}  psp_14_0_2_sos.bin\n", encoding="utf-8")
+        make_kext(
+            bootkc / "Garnet.kext",
+            "org.garnet.driver",
+            "Garnet",
+            "0.0.673",
+            extra_plist={"GarnetBootKCLateBind": True, "GarnetExternalFirmware": True},
+        )
+
+        (fw_dir / "psp_14_0_2_sos.bin").write_bytes(b"corrupted-fw\n")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        (fw_dir / "psp_14_0_2_sos.bin").write_bytes(fw_blob)
+
+        make_kext(
+            payload / "optional" / "SMCGarnetGPU.kext",
+            "org.garnet.smc",
+            "SMCGarnetGPU",
+            "0.2.7",
+            libraries={"as.vit9696.Lilu": "1.6.0", "as.vit9696.VirtualSMC": "1.3.0", "org.garnet.driver": "0.2.7"},
+        )
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        make_kext(
+            payload / "optional" / "SMCGarnetGPU.kext",
+            "org.garnet.smc",
+            "SMCGarnetGPU",
+            "0.2.7",
+            libraries={"as.vit9696.Lilu": "1.6.0", "as.vit9696.VirtualSMC": "1.3.0"},
+        )
+
+        (ocl_dir / "garnet.icd").write_text("/tmp/evil.dylib\n", encoding="utf-8")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

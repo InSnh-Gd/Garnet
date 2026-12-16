@@ -111,10 +111,11 @@ VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
 DCN_CPP_SRCS := \
 	src/dcn/agdc_service.cpp \
 	src/dcn/dcn.cpp \
-	src/dcn/dcn_scanout_mt.cpp \
+	src/dcn/dcn_display_pipe.cpp \
 	src/dcn/dcn_dmub_handoff.cpp \
 	src/dcn/dcn_dmub_telemetry.cpp \
 	src/dcn/dcn_multihead.cpp \
+	src/dcn/dcn41_multihead_dml.cpp \
 	src/dcn/dcn_hdmi_modeset.cpp \
 	src/dcn/dcn_secondary_plane.cpp \
 	src/dcn/dcn41_hdmi_auto.cpp \
@@ -134,6 +135,7 @@ DCN41_C_SRCS := \
 	$(DCN41_DIR)/dcn41_allow.c \
 	$(DCN41_DIR)/dcn41_core.c \
 	$(DCN41_DIR)/dcn41_dmub.c \
+	$(DCN41_DIR)/dcn41_hdmi_frl.c \
 	$(DCN41_DIR)/dcn41_hubp.c \
 	$(DCN41_DIR)/dcn41_irq.c \
 	$(DCN41_DIR)/dcn41_otg.c \
@@ -180,7 +182,7 @@ BASE_FLAGS := \
 	-Wall -Os -g -MMD -MP \
 	-nostdinc -fno-builtin -fno-common -fno-stack-protector -fno-jump-tables \
 	-mkernel -mno-sse -mno-mmx -mno-80387 -mno-red-zone \
-	-Wframe-larger-than=3072 -Werror=frame-larger-than \
+	-Wframe-larger-than=1536 -Werror=frame-larger-than \
 	$(COMMON_DEFS) $(SDK_INCLUDES)
 
 CFLAGS   := -std=c11 $(BASE_FLAGS)
@@ -191,7 +193,7 @@ CXXFLAGS := -std=c++17 $(BASE_FLAGS) \
 DML_ISO_FLAGS := \
 	-msoft-float -mno-sse -mno-mmx -mno-80387 -mno-avx -mno-red-zone \
 	-fno-jump-tables -ffp-contract=off -fvisibility=hidden \
-	-Wframe-larger-than=3072 -Werror=frame-larger-than
+	-Wframe-larger-than=1536 -Werror=frame-larger-than
 
 DML_C_FLAGS := \
 	-target x86_64-apple-macos11.0 -std=c11 -Os -g -MMD -MP \
@@ -237,11 +239,15 @@ check-mksdk:
 check-version:
 	@python3 -c 'import plistlib, re, sys; from pathlib import Path; \
 		v = Path("VERSION").read_text().strip(); \
+		sv = re.match(r"^(\d+\.\d+\.\d+)", v); \
+		assert sv, f"invalid kext version in VERSION: {v}"; \
+		short_v = sv.group(1); \
 		h = Path("src/garnet_version.h").read_text(); \
 		m = re.search(r"GARNET_KEXT_VERSION_STR\s+\"([^\"]+)\"", h); \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
+		cs, cv = p.get("CFBundleShortVersionString"), p.get("CFBundleVersion"); \
 		assert m and m.group(1) == v, f"version header mismatch: {m.group(1) if m else None} != {v}"; \
-		assert p["CFBundleShortVersionString"] == v and p["CFBundleVersion"] == v, "Info.plist version mismatch"; \
+		assert cs == short_v and cv == v, f"Info.plist version mismatch: {cs}/{cv} != {short_v}/{v}"; \
 		u, rel = sys.argv[1], int(sys.argv[2]); \
 		assert re.fullmatch(r"[0-9a-f]{32}", u), f"GARNET_BUILD_UUID must be 32 lowercase hex chars: {u!r}"; \
 		assert not (rel == 1 and u == "0" * 32), "RDNA4_RELEASE=1 forbids all-zero GARNET_BUILD_UUID"; \
@@ -340,6 +346,8 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		(sys.stderr.write(f"FAIL: invalid kmod ABI symbol(s): {kbad}\n"), sys.exit(1)) if kbad else None; \
 		fbad = [s for s in undefs if s in ("___chkstk_darwin", "___cxa_pure_virtual", "___udivti3", "___divti3")]; \
 		(sys.stderr.write(f"FAIL: forbidden kernel runtime import(s): {fbad}\n"), sys.exit(1)) if fbad else None; \
+		pbad = [s for s in undefs if s in ("_proc_uniqueid", "_pmap_find_phys", "_kernel_pmap", "_proc_best_name", "_fg_get_vnode", "_mac_file_check_mmap")]; \
+		(sys.stderr.write(f"FAIL: forbidden private/non-KPI import(s): {pbad}\n"), sys.exit(1)) if pbad else None; \
 		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
 		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
 

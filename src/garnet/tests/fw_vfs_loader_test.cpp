@@ -515,6 +515,144 @@ static void test_external_cache_lifecycle_and_negatives() {
     }
 }
 
+struct MockMountWait {
+    uint32_t mountAtMs { 0u };
+    bool     neverMount { false };
+    bool     nonTransientError { false };
+    uint32_t nowMs { 0u };
+    std::vector<uint32_t> slices;
+};
+
+static bool mock_try_stat_once(void *ctx, const char *path, VnodeAttrs *outAttrs,
+                               bool *outTransient, bool *outNotFound) {
+    auto *m = static_cast<MockMountWait *>(ctx);
+    if (std::strcmp(path, kFirmwareDirPath) != 0) {
+        if (outNotFound) *outNotFound = true;
+        return false;
+    }
+    if (m->nonTransientError) {
+        if (outTransient) *outTransient = false;
+        if (outNotFound) *outNotFound = false;
+        return false;
+    }
+    if (!m->neverMount && m->nowMs >= m->mountAtMs) {
+        if (outAttrs) *outAttrs = VnodeAttrs{ true, true, false, false, 0u, 0755u, 0ULL };
+        return true;
+    }
+    if (outTransient) *outTransient = true;
+    if (outNotFound) *outNotFound = true;
+    return false;
+}
+
+static void mock_sleep_ms(void *ctx, uint32_t ms) {
+    auto *m = static_cast<MockMountWait *>(ctx);
+    m->slices.push_back(ms);
+    m->nowMs += ms;
+}
+
+static void test_mount_wait_policy_and_retry() {
+    // 1. Constants and stepped poll schedule (50 ms -> 100 ms -> 250 ms)
+    check("mount wait budget expanded to 25 s", kFwMountWaitBudgetMs == 25000u);
+    check("fast phase poll slice is 50 ms at 0 ms", next_mount_poll_slice_ms(0u, 25000u) == 50u);
+    check("fast phase poll slice is 50 ms at 950 ms", next_mount_poll_slice_ms(950u, 25000u) == 50u);
+    check("mid phase poll slice steps up to 100 ms at 1000 ms", next_mount_poll_slice_ms(1000u, 25000u) == 100u);
+    check("mid phase poll slice is 100 ms at 4900 ms", next_mount_poll_slice_ms(4900u, 25000u) == 100u);
+    check("slow phase poll slice steps up to 250 ms at 5000 ms", next_mount_poll_slice_ms(5000u, 25000u) == 250u);
+    check("tail poll slice clamps cleanly to remaining budget", next_mount_poll_slice_ms(24900u, 25000u) == 100u);
+    check("poll slice returns 0 at exact budget exhaustion", next_mount_poll_slice_ms(25000u, 25000u) == 0u);
+    check("poll slice returns 0 past budget", next_mount_poll_slice_ms(30000u, 25000u) == 0u);
+
+    // 2. Watchdog-coordinated mount wait budgets
+    check("disabled boot deadline uses full 25 s mount budget",
+          effective_mount_wait_budget_ms(0u, false) == 25000u &&
+          effective_mount_wait_budget_ms(0u, true) == 25000u);
+    check("default 30 s boot deadline uses full 25 s mount budget (with deadline extension)",
+          effective_mount_wait_budget_ms(30000u, false) == 25000u);
+    check("explicit 10 s boot deadline caps mount budget to 5 s (keeps 5 s bring-up headroom)",
+          effective_mount_wait_budget_ms(10000u, true) == 5000u);
+    check("explicit 15 s boot deadline caps mount budget to 5 s (keeps 10 s reserve)",
+          effective_mount_wait_budget_ms(15000u, true) == 5000u);
+    check("explicit 20 s boot deadline caps mount budget to 10 s (keeps 10 s reserve)",
+          effective_mount_wait_budget_ms(20000u, true) == 10000u);
+    check("explicit 35 s boot deadline allows full 25 s mount budget",
+          effective_mount_wait_budget_ms(35000u, true) == 25000u);
+    check("explicit 120 s boot deadline clamps mount budget to 25 s",
+          effective_mount_wait_budget_ms(120000u, true) == 25000u);
+
+    // 3. NVMe immediate mount: zero sleeps, 1 poll
+    {
+        MockMountWait m {};
+        m.mountAtMs = 0u;
+        VnodeAttrs attrs {};
+        bool notFound = true;
+        uint32_t waited = 99u, polls = 0u;
+        check("NVMe immediate mount succeeds with 0 ms sleep and 1 poll",
+              wait_for_fw_dir(kFirmwareDirPath, kFwMountWaitBudgetMs,
+                              &mock_try_stat_once, &mock_sleep_ms, &m,
+                              &attrs, &notFound, &waited, &polls) &&
+              attrs.attrsValid && attrs.isDir && !notFound &&
+              waited == 0u && polls == 1u && m.slices.empty());
+    }
+
+    // 4. Fast SSD mount at 350 ms stays in 50 ms fast phase (7 sleeps)
+    {
+        MockMountWait m {};
+        m.mountAtMs = 350u;
+        VnodeAttrs attrs {};
+        bool notFound = false;
+        uint32_t waited = 0u, polls = 0u;
+        check("350 ms SSD mount succeeds in 50 ms fast phase without step-up penalty",
+              wait_for_fw_dir(kFirmwareDirPath, kFwMountWaitBudgetMs,
+                              &mock_try_stat_once, &mock_sleep_ms, &m,
+                              &attrs, &notFound, &waited, &polls) &&
+              waited == 350u && polls == 8u && m.slices.size() == 7u &&
+              m.slices.front() == 50u && m.slices.back() == 50u);
+    }
+
+    // 5. Slow SATA/HDD / FileVault / APFS crash-replay mount at 22 s succeeds under 25 s budget
+    {
+        MockMountWait m {};
+        m.mountAtMs = 22000u;
+        VnodeAttrs attrs {};
+        bool notFound = false;
+        uint32_t waited = 0u, polls = 0u;
+        const bool ok = wait_for_fw_dir(kFirmwareDirPath, kFwMountWaitBudgetMs,
+                                        &mock_try_stat_once, &mock_sleep_ms, &m,
+                                        &attrs, &notFound, &waited, &polls);
+        check("22 s slow Data volume mount succeeds under 25 s budget",
+              ok && !notFound && waited == 22000u &&
+              !m.slices.empty() && m.slices.front() == 50u && m.slices.back() == 250u);
+    }
+
+    // 6. Permanent ENOENT exhausts at exact budgetMs without overshoot (140 sleeps = 20*50 + 40*100 + 80*250)
+    {
+        MockMountWait m {};
+        m.neverMount = true;
+        VnodeAttrs attrs {};
+        bool notFound = false;
+        uint32_t waited = 0u, polls = 0u;
+        const bool ok = wait_for_fw_dir(kFirmwareDirPath, kFwMountWaitBudgetMs,
+                                        &mock_try_stat_once, &mock_sleep_ms, &m,
+                                        &attrs, &notFound, &waited, &polls);
+        check("permanent ENOENT fails closed at exact 25 s ceiling (140 sleeps, 141 polls)",
+              !ok && notFound && waited == 25000u && polls == 141u && m.slices.size() == 140u);
+    }
+
+    // 7. Non-transient error (e.g. EACCES/ELOOP) fails closed immediately with 0 ms sleep
+    {
+        MockMountWait m {};
+        m.nonTransientError = true;
+        VnodeAttrs attrs {};
+        bool notFound = true;
+        uint32_t waited = 99u, polls = 0u;
+        const bool ok = wait_for_fw_dir(kFirmwareDirPath, kFwMountWaitBudgetMs,
+                                        &mock_try_stat_once, &mock_sleep_ms, &m,
+                                        &attrs, &notFound, &waited, &polls);
+        check("non-transient VFS error fails closed on attempt 1 with 0 ms sleep",
+              !ok && !notFound && waited == 0u && polls == 1u && m.slices.empty());
+    }
+}
+
 static bool read_real_file(const std::string &path, std::vector<uint8_t> &out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
@@ -615,6 +753,7 @@ int main(int argc, char **argv) {
     test_sha256_fips_vectors();
     test_path_and_attrs_policy();
     test_external_cache_lifecycle_and_negatives();
+    test_mount_wait_policy_and_retry();
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         test_real_firmware_directory(argv[1]);
     }

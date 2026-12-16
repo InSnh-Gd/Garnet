@@ -1,5 +1,5 @@
 /*
- * gm_render_compute_encode.h - Pure C11 render, compute, and blit command recording,
+ * gm_render_compute_encode.h - render, compute, and blit command recording,
  * occlusion query pool state machine, Metal 4 Suspending/Resuming pass-chain lowering,
  * integrated WMMA compute dispatch hook, copyFromTensor:, Private indirect dispatch,
  * and fail-closed read-only NoCopy rejection.
@@ -83,6 +83,24 @@ bool gm_m4_lower_pass_chain(const gm_m4_pass_node_t *nodes, uint32_t count,
                             gm_m4_pass_lowered_t *out_lowered);
 
 /* ---- Render, Compute, and Blit Recording Validation & Dispatch ---- */
+bool gm_render_image_view_ready(VkResult create_rc, VkImageView view);
+
+bool gm_render_validate_sample_positions(bool ext_supported,
+                                         uint32_t supported_counts,
+                                         uint32_t sample_count,
+                                         uint32_t pos_count);
+
+bool gm_render_pass_begin_fail(gm_cb_state_t *cb, int err_code,
+                               bool *drop_writes_out,
+                               VkCommandBuffer *vk_cmd_out);
+
+bool gm_render_should_emit_commands(bool ended, bool drop_writes,
+                                    VkCommandBuffer vk_cmd);
+
+bool gm_render_should_emit_clear_only_pass(bool pass_started, bool in_pass,
+                                           bool has_target, bool drop_writes,
+                                           VkCommandBuffer vk_cmd);
+
 bool gm_render_validate_attachments(gm_cb_state_t *cb,
                                     const bool *color_ro, uint32_t color_count,
                                     bool depth_ro, bool stencil_ro);

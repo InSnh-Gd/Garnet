@@ -114,6 +114,8 @@ enum {
 #define RDNA4DR_DDC_LINE_MIN     2u
 #define RDNA4DR_DDC_LINE_MAX     3u
 #define RDNA4DR_DDC_BLOCK_MAX    3u
+#define RDNA4DR_EDDC_MAX_LINES   4u
+#define RDNA4DR_EDDC_MAX_BLOCKS  8u
 #define RDNA4DR_EDID_BLOCK       128u
 #define RDNA4DR_DDC_PAGE0_BYTES  88u
 #define RDNA4DR_DDC_ADDR_EDID_W  0xA0u
@@ -318,15 +320,15 @@ static inline void rdna4dr_populate_fifo(struct rdna4dr_plan *plan) {
     plan->read_index = plan->fifo_len;
 }
 
-static inline uint32_t rdna4dr_plan_ddc(uint32_t lineIdx, uint32_t blockIdx, struct rdna4dr_plan *plan) {
-    if (!plan) {
-        return RDNA4DR_BAD_ARG;
-    }
-    rdna4dr_zero_plan(plan);
-    if (!rdna4dr_ddc_line_ok(lineIdx) || !rdna4dr_ddc_block_ok(blockIdx)) {
-        return RDNA4DR_BAD_ARG;
-    }
+static inline int rdna4dr_eddc_line_ok(uint32_t lineIdx) {
+    return lineIdx < RDNA4DR_EDDC_MAX_LINES;
+}
 
+static inline int rdna4dr_eddc_block_ok(uint32_t blockIdx) {
+    return blockIdx < RDNA4DR_EDDC_MAX_BLOCKS;
+}
+
+static inline uint32_t rdna4dr_plan_eddc_unchecked(uint32_t blockIdx, struct rdna4dr_plan *plan) {
     plan->offset = (uint8_t)((blockIdx * RDNA4DR_EDID_BLOCK) & 0xFFu);
     plan->has_seg = (blockIdx >= 2u) ? 1u : 0u;
     plan->seg = (uint8_t)(blockIdx >> 1);
@@ -352,6 +354,28 @@ static inline uint32_t rdna4dr_plan_ddc(uint32_t lineIdx, uint32_t blockIdx, str
     plan->ntxn = (uint8_t)count;
     rdna4dr_populate_fifo(plan);
     return 0u;
+}
+
+static inline uint32_t rdna4dr_plan_ddc(uint32_t lineIdx, uint32_t blockIdx, struct rdna4dr_plan *plan) {
+    if (!plan) {
+        return RDNA4DR_BAD_ARG;
+    }
+    rdna4dr_zero_plan(plan);
+    if (!rdna4dr_ddc_line_ok(lineIdx) || !rdna4dr_ddc_block_ok(blockIdx)) {
+        return RDNA4DR_BAD_ARG;
+    }
+    return rdna4dr_plan_eddc_unchecked(blockIdx, plan);
+}
+
+static inline uint32_t rdna4dr_plan_eddc(uint32_t lineIdx, uint32_t blockIdx, struct rdna4dr_plan *plan) {
+    if (!plan) {
+        return RDNA4DR_BAD_ARG;
+    }
+    rdna4dr_zero_plan(plan);
+    if (!rdna4dr_eddc_line_ok(lineIdx) || !rdna4dr_eddc_block_ok(blockIdx)) {
+        return RDNA4DR_BAD_ARG;
+    }
+    return rdna4dr_plan_eddc_unchecked(blockIdx, plan);
 }
 
 static inline uint32_t rdna4dr_txn_reg(const struct rdna4dr_txn *txn) {
@@ -436,12 +460,12 @@ static inline int rdna4dr_scdc_range_ok(uint32_t off, uint32_t len) {
     return off <= RDNA4DR_SCDC_OFF_MAX && len >= 1u && len <= RDNA4DR_SCDC_LEN_MAX && off + len <= RDNA4DR_SCDC_END;
 }
 
-static inline uint32_t rdna4dr_plan_scdc(uint32_t line, uint32_t off, uint32_t len, struct rdna4dr_plan *p) {
+static inline uint32_t rdna4dr_plan_scdc_any_line(uint32_t line, uint32_t off, uint32_t len, struct rdna4dr_plan *p) {
     if (!p) {
         return RDNA4DR_BAD_ARG;
     }
     rdna4dr_zero_plan(p);
-    if (!rdna4dr_ddc_line_ok(line) || !rdna4dr_scdc_range_ok(off, len)) {
+    if (!rdna4dr_eddc_line_ok(line) || !rdna4dr_scdc_range_ok(off, len)) {
         return RDNA4DR_BAD_ARG;
     }
     unsigned k = 0u;
@@ -451,6 +475,17 @@ static inline uint32_t rdna4dr_plan_scdc(uint32_t line, uint32_t off, uint32_t l
     p->ntxn = (uint8_t)k;
     rdna4dr_populate_fifo(p);
     return 0u;
+}
+
+static inline uint32_t rdna4dr_plan_scdc(uint32_t line, uint32_t off, uint32_t len, struct rdna4dr_plan *p) {
+    if (!p) {
+        return RDNA4DR_BAD_ARG;
+    }
+    rdna4dr_zero_plan(p);
+    if (!rdna4dr_ddc_line_ok(line) || !rdna4dr_scdc_range_ok(off, len)) {
+        return RDNA4DR_BAD_ARG;
+    }
+    return rdna4dr_plan_scdc_any_line(line, off, len, p);
 }
 // argument: line | off << 8 | len << 16
 static inline int rdna4dr_scdc_arg_ok(uint64_t packed) {

@@ -26,6 +26,10 @@ inline bool gl_enabled(bool present, uint32_t value) {
     return !(present && value == 0u);
 }
 
+inline bool ioreport_enabled(bool present, uint32_t value) {
+    return !present || value != 0u;
+}
+
 inline bool metal_ws_on(bool present, uint32_t value) {
     return !present || value != 0u;
 }
@@ -34,8 +38,15 @@ inline bool m6_on(bool present, uint32_t value) {
     return present && value == 1u;
 }
 
+inline bool multi_display_enabled(bool multiPresent, uint32_t multiVal,
+                                  bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+    if (multiPresent) return multiVal != 0u;
+    if (legacyDualPresent) return legacyDualVal != 0u;
+    return true;
+}
+
 inline bool dual_display_enabled(bool present, uint32_t value) {
-    return !present || value != 0u;
+    return multi_display_enabled(present, value);
 }
 
 inline bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) {
@@ -43,19 +54,29 @@ inline bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) {
 }
 
 // Secondary GarnetFramebuffer boot-arg gate:
-// - garnet-dual-display=0 disables secondary FB unless legacy garnet-m6=1 is set.
-// - Explicit garnet-metal-ws=1 blocks secondary FB unless explicit garnet-m6=1 or
-//   explicit garnet-dual-display=1 is also passed (default-ON absent garnet-dual-display
-//   does NOT neutralize explicit garnet-metal-ws=1).
+// - garnet-multi-display=0 (or legacy garnet-dual-display=0 when garnet-multi-display
+//   is absent) disables secondary FBs unless legacy garnet-m6=1 is set.
+// - Explicit garnet-metal-ws=1 blocks secondary FBs unless explicit garnet-m6=1 or
+//   explicit garnet-multi-display=1 / garnet-dual-display=1 is also passed.
+inline bool fb_secondary_blocked_multi(bool multiPresent, uint32_t multiVal,
+                                       bool legacyDualPresent, uint32_t legacyDualVal,
+                                       bool mwsPresent, uint32_t mwsVal,
+                                       bool m6Present, uint32_t m6Val) {
+    const bool m6Explicit = m6_on(m6Present, m6Val);
+    if (!multi_display_enabled(multiPresent, multiVal, legacyDualPresent, legacyDualVal) && !m6Explicit) {
+        return true;
+    }
+    const bool explicitMultiOverride = m6Explicit ||
+                                       (multiPresent && multiVal == 1u) ||
+                                       (!multiPresent && legacyDualPresent && legacyDualVal == 1u);
+    return fb_metal_ws_blocks(mwsPresent && metal_ws_on(mwsPresent, mwsVal), explicitMultiOverride);
+}
+
 inline bool fb_secondary_blocked(bool dualPresent, uint32_t dualVal,
                                  bool mwsPresent, uint32_t mwsVal,
                                  bool m6Present, uint32_t m6Val) {
-    const bool m6Explicit = m6_on(m6Present, m6Val);
-    if (!dual_display_enabled(dualPresent, dualVal) && !m6Explicit) {
-        return true;
-    }
-    const bool explicitDualOverride = m6Explicit || (dualPresent && dualVal == 1u);
-    return fb_metal_ws_blocks(mwsPresent && metal_ws_on(mwsPresent, mwsVal), explicitDualOverride);
+    return fb_secondary_blocked_multi(false, 1u, dualPresent, dualVal,
+                                      mwsPresent, mwsVal, m6Present, m6Val);
 }
 
 // ---- GarnetMetalOps validation and capability routing ----
@@ -393,6 +414,37 @@ inline uint32_t fb_snap_for_index_ops(const GarnetDispOps *ops,
     return GARNET_DSV_OK;
 }
 
+inline FbStartVerdict fb_start_state_verdict(bool auxOn, bool metalWsBlocks,
+                                             bool providerIsNub, bool layoutOk,
+                                             uint32_t opsVerdict,
+                                             const GarnetDispOps *ops,
+                                             uint32_t providerIndex,
+                                             bool hasStateFn,
+                                             const GarnetDispState *state,
+                                             int legacySnapRc,
+                                             uint32_t legacySnapVerdict) {
+    if (!auxOn) return kFbStartAuxOff;
+    if (metalWsBlocks) return kFbStartMetalWs;
+    if (!providerIsNub) return kFbStartNotNub;
+    if (!layoutOk) return kFbStartLayout;
+    if (opsVerdict != GARNET_DOV_OK) return kFbStartOps;
+    if (hasStateFn) {
+        if (!state || state->abi != GARNET_DISP_STATE_ABI || providerIndex == 0u) {
+            return kFbStartSnapshot;
+        }
+        if (state->online != 0u) {
+            return (fb_snap_for_index_ops(ops, &state->snap, providerIndex) == GARNET_DSV_OK)
+                       ? kFbStartOk
+                       : kFbStartSnapshot;
+        }
+        return (state->offlineAperPhys != 0ull && state->offlineAperLen != 0ull)
+                   ? kFbStartOk
+                   : kFbStartSnapshot;
+    }
+    if (legacySnapRc != 0 || legacySnapVerdict != GARNET_DSV_OK) return kFbStartSnapshot;
+    return kFbStartOk;
+}
+
 inline uint32_t fb_snap_for_index(const GarnetDispSnap *snap, uint32_t providerIndex) {
     const uint32_t v = garnetdisp_snap_valid(snap);
     if (v != GARNET_DSV_OK) return v;
@@ -480,12 +532,68 @@ inline bool fb_aperture(const GarnetDispSnap *snap, int32_t aperture, FbAperture
     return true;
 }
 
+inline bool fb_state_aperture(const GarnetDispState *st, int32_t aperture, FbAperture *out) {
+    if (!st || !out || aperture != 0) return false;
+    if (st->online != 0u) {
+        return fb_aperture(&st->snap, aperture, out);
+    }
+    if (st->offlineAperPhys == 0ull || st->offlineAperLen == 0ull) return false;
+    out->phys = st->offlineAperPhys;
+    out->len = st->offlineAperLen;
+    return true;
+}
+
+constexpr uint32_t fb_state_mode_count(bool online) {
+    return online ? 1u : 0u;
+}
+
 constexpr uint32_t kFbAttrEnable       = 0x656E6162u; // 'enab'
 constexpr uint32_t kFbAttrCheckEnable  = 0x63656E61u; // 'cena'
+constexpr uint32_t kFbAttrChanged      = 0x63686E67u; // 'chng'
 constexpr uint32_t kFbAttrFlags        = 0x666C6773u; // 'flgs'
 constexpr uint32_t kFbAttrHLDDC        = 0x68646463u; // 'hddc'
 constexpr uint32_t kFbAttrHWCursor     = 0x63727372u; // 'crsr'
 constexpr uint32_t kFbAttrPower        = 0x706F7772u; // 'powr'
+constexpr uint32_t kFbAttrVrr          = 0x7672723Fu; // 'vrr?' (kIOFBVariableRefreshRate)
+constexpr uint32_t kFbAttrTransform    = 0x7472666Du; // 'trfm' (kIOFBTransformAttribute)
+constexpr uint32_t kFbAttrHdrMeta      = 0x6864726Du; // 'hdrm' (kIOFBHDRMetaDataAttribute)
+constexpr uint32_t kFbIrqConnect       = 0x64636920u; // 'dci '
+
+// Exact-size validation for secondary Garnet,HdrMetaV1 (64-byte IOFBHDRMetaDataV1) payloads.
+enum class HdrMetaPayloadAction : uint8_t {
+    Invalid = 0u,
+    Clear   = 1u,
+    Apply   = 2u,
+};
+
+constexpr HdrMetaPayloadAction classify_hdr_meta_payload(bool isData, size_t dataLen, bool isBoolFalse) {
+    if (isBoolFalse) return HdrMetaPayloadAction::Clear;
+    if (!isData) return HdrMetaPayloadAction::Invalid;
+    if (dataLen == 0u) return HdrMetaPayloadAction::Clear;
+    if (dataLen == 64u) return HdrMetaPayloadAction::Apply;
+    return HdrMetaPayloadAction::Invalid;
+}
+
+constexpr bool fb_rotate_flags_valid(uint32_t flags) {
+    return flags == 0x00u || flags == 0x30u || flags == 0x60u || flags == 0x50u;
+}
+
+constexpr bool fb_attr_forwards_to_nub(uint32_t attr) {
+    return attr == kFbAttrVrr || attr == kFbAttrTransform || attr == kFbAttrHdrMeta;
+}
+
+constexpr uint32_t kFbGammaWidthBits   = 16u;
+constexpr uint32_t kFbGammaEntryCount  = 256u;
+constexpr uint32_t kFbGammaHeaderBytes = 0u;
+constexpr uint32_t kFbGammaScaleOneQ16 = 0x10000u;
+
+constexpr uint32_t kFbCursorMaxDim     = 128u;
+constexpr uint32_t kFbCursorSlotBytes  = 65536u;
+
+constexpr bool fb_cursor_image_valid(uint32_t width, uint32_t height) {
+    return width >= 1u && width <= kFbCursorMaxDim &&
+           height >= 1u && height <= kFbCursorMaxDim;
+}
 
 enum FbAttrAction : uint32_t {
     kFbAttrSuper       = 0u,
@@ -513,13 +621,41 @@ inline FbAttrAction fb_connection_attr(int32_t connectIndex, uint32_t attr,
     }
 }
 
-inline FbAttrAction fb_attr(uint32_t attr, uint64_t *value) {
-    if (attr == kFbAttrHWCursor) {
+inline FbAttrAction fb_connection_attr_state(int32_t connectIndex, uint32_t attr,
+                                             bool online, uint32_t edidLen,
+                                             uint64_t *value) {
+    if (connectIndex != 0) return kFbAttrUnsupported;
+    switch (attr) {
+    case kFbAttrEnable:
+    case kFbAttrCheckEnable:
+        if (!value) return kFbAttrUnsupported;
+        *value = online ? 1u : 0u;
+        return kFbAttrHandled;
+    case kFbAttrChanged:
+        if (value) *value = 0u;
+        return kFbAttrHandled;
+    case kFbAttrFlags:
         if (!value) return kFbAttrUnsupported;
         *value = 0u;
         return kFbAttrHandled;
+    case kFbAttrHLDDC:
+        return (online && edidLen != 0u) ? kFbAttrHandled : kFbAttrUnsupported;
+    default:
+        return kFbAttrSuper;
+    }
+}
+
+inline FbAttrAction fb_attr_with_cursor(uint32_t attr, bool hwCursorReady, uint64_t *value) {
+    if (attr == kFbAttrHWCursor) {
+        if (!value) return kFbAttrUnsupported;
+        *value = hwCursorReady ? 1u : 0u;
+        return kFbAttrHandled;
     }
     return kFbAttrSuper;
+}
+
+inline FbAttrAction fb_attr(uint32_t attr, uint64_t *value) {
+    return fb_attr_with_cursor(attr, false, value);
 }
 
 inline bool fb_power_attr(uint32_t attr) {
@@ -534,6 +670,10 @@ inline bool fb_has_ddc(int32_t connectIndex, uint32_t edidLen) {
     return connectIndex == 0 && edidLen >= 128u;
 }
 
+inline bool fb_has_ddc_state(int32_t connectIndex, bool online, uint32_t edidLen) {
+    return connectIndex == 0 && online && edidLen >= 128u;
+}
+
 inline bool fb_ddc_block(const GarnetDispSnap *snap, int32_t connectIndex,
                          uint32_t blockNumber, uint32_t blockType,
                          uint8_t *out, uint64_t *lenInOut) {
@@ -546,6 +686,233 @@ inline bool fb_ddc_block(const GarnetDispSnap *snap, int32_t connectIndex,
     memcpy(out, snap->edid + off, 128u);
     *lenInOut = 128ull;
     return true;
+}
+
+// ---- GarnetStatistics IOReport channels and monotonic busy accumulators ----
+
+constexpr uint64_t kIoRepChVramUsed      = 0x69ull;
+constexpr uint64_t kIoRepChSysUsed       = 0x6aull;
+
+constexpr uint64_t kIoRepChGpuBusy       = 0xfa0ull;
+constexpr uint64_t kIoRepChGpuTotal      = 0xfa1ull;
+constexpr uint64_t kIoRepCh3dBusy        = 0xfa2ull;
+constexpr uint64_t kIoRepCh3dTotal       = 0xfa3ull;
+constexpr uint64_t kIoRepChVideoBusy     = 0xfa6ull;
+constexpr uint64_t kIoRepChVideoTotal    = 0xfa7ull;
+constexpr uint64_t kIoRepChComputeBusy   = 0xfa8ull;
+constexpr uint64_t kIoRepChComputeTotal  = 0xfa9ull;
+constexpr uint64_t kIoRepChDmaBusy       = 0xfaaull;
+constexpr uint64_t kIoRepChDmaTotal      = 0xfabull;
+
+constexpr uint32_t kIoRepOpDisable       = 0x00u;
+constexpr uint32_t kIoRepOpEnable        = 0x01u;
+constexpr uint32_t kIoRepActionMask      = 0x03u;
+constexpr uint32_t kMaxConfigureChannels = 256u;
+
+enum StatsEngineIdx : uint32_t {
+    kStatsEngOverall = 0u,
+    kStatsEng3d      = 1u,
+    kStatsEngCompute = 2u,
+    kStatsEngVideo   = 3u,
+    kStatsEngDma     = 4u,
+    kStatsEngCount   = 5u,
+};
+
+struct StatsChannelPair {
+    uint64_t    busyId;
+    const char *busyName;
+    uint64_t    totalId;
+    const char *totalName;
+};
+
+inline constexpr StatsChannelPair kStatsChannelPairs[kStatsEngCount] = {
+    { kIoRepChGpuBusy,     "Overall GPU Busy", kIoRepChGpuTotal,     "Overall GPU total time" },
+    { kIoRepCh3dBusy,      "3d Busy",          kIoRepCh3dTotal,      "3d total time"          },
+    { kIoRepChComputeBusy, "Compute Busy",     kIoRepChComputeTotal, "Compute total time"     },
+    { kIoRepChVideoBusy,   "Video Busy",       kIoRepChVideoTotal,   "Video total time"       },
+    { kIoRepChDmaBusy,     "DMA Busy",         kIoRepChDmaTotal,     "DMA total time"         },
+};
+
+struct StatsReportState {
+    uint32_t channelsReady;
+    uint32_t enabledMask;
+    uint64_t lastUptimeNs;
+    uint64_t accumBusyNs[kStatsEngCount];
+};
+
+struct StatsChannelSample {
+    bool     hasVramUsed;
+    bool     hasSysUsed;
+    uint32_t emitMask;
+    uint64_t vramUsedBytes;
+    uint64_t sysUsedBytes;
+    uint64_t totalTimeNs;
+    uint64_t busyNs[kStatsEngCount];
+};
+
+inline void stats_report_state_init(StatsReportState *st) {
+    if (!st) return;
+    __atomic_store_n(&st->channelsReady, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->enabledMask, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->lastUptimeNs, 0ull, __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        __atomic_store_n(&st->accumBusyNs[i], 0ull, __ATOMIC_RELAXED);
+    }
+}
+
+inline uint32_t stats_channel_bit(uint64_t channelId) {
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        if (channelId == kStatsChannelPairs[i].busyId) return 1u << (2u * i);
+        if (channelId == kStatsChannelPairs[i].totalId) return 1u << (2u * i + 1u);
+    }
+    return 0u;
+}
+
+inline void stats_configure_channel(StatsReportState *st, uint32_t action, uint64_t channelId) {
+    if (!st) return;
+    const uint32_t op = action & kIoRepActionMask;
+    if (op != kIoRepOpEnable && op != kIoRepOpDisable) return;
+    const uint32_t bit = stats_channel_bit(channelId);
+    if (bit == 0u) return;
+    if (op == kIoRepOpEnable) {
+        (void)__atomic_fetch_or(&st->enabledMask, bit, __ATOMIC_ACQ_REL);
+    } else {
+        (void)__atomic_fetch_and(&st->enabledMask, ~bit, __ATOMIC_ACQ_REL);
+    }
+}
+
+inline void stats_configure_channel_list(StatsReportState *st, uint32_t action,
+                                         const uint64_t *ids, uint32_t count) {
+    if (!st || !ids) return;
+    const uint32_t op = action & kIoRepActionMask;
+    if (op != kIoRepOpEnable && op != kIoRepOpDisable) return;
+    const uint32_t n = (count > kMaxConfigureChannels) ? kMaxConfigureChannels : count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        stats_configure_channel(st, action, ids[i]);
+    }
+}
+
+inline uint32_t stats_clamp_pct(uint32_t pct) {
+    return (pct > 100u) ? 100u : pct;
+}
+
+// 64-bit exact (dt * pct) / 100 without 128-bit division (__udivti3).
+inline uint64_t stats_mul_div100_u64(uint64_t dt, uint32_t pct) {
+    const uint64_t p = static_cast<uint64_t>(stats_clamp_pct(pct));
+    return (dt / 100ull) * p + ((dt % 100ull) * p) / 100ull;
+}
+
+inline uint64_t stats_sat_add_u64(uint64_t a, uint64_t b) {
+    return (a > (~0ull - b)) ? ~0ull : (a + b);
+}
+
+inline void stats_sample_step(StatsReportState *st, uint64_t nowNs,
+                              const GarnetTelemetryV2 *v2,
+                              const GarnetTelemetryV3 *v3,
+                              StatsChannelSample *out) {
+    if (!out) return;
+    *out = StatsChannelSample {};
+    out->totalTimeNs = nowNs;
+
+    if (v2) {
+        if (v2->valid_mask & GARNET_TELEM2_VRAM_USED) {
+            out->hasVramUsed = true;
+            out->vramUsedBytes = v2->vram_used_bytes;
+        }
+        if (v2->valid_mask & GARNET_TELEM2_SYS_USED) {
+            out->hasSysUsed = true;
+            out->sysUsedBytes = v2->sys_used_bytes;
+        }
+    }
+
+    if (!st) return;
+    out->emitMask = __atomic_load_n(&st->enabledMask, __ATOMIC_ACQUIRE);
+
+    uint64_t dt = 0ull;
+    uint64_t prev = __atomic_load_n(&st->lastUptimeNs, __ATOMIC_RELAXED);
+    for (;;) {
+        if (nowNs <= prev) {
+            dt = 0ull;
+            break;
+        }
+        dt = (prev == 0ull) ? 0ull : (nowNs - prev);
+        if (__atomic_compare_exchange_n(&st->lastUptimeNs, &prev, nowNs,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+
+    uint32_t overallPct = 0u;
+    uint32_t gfxPct = 0u;
+    if (v2) {
+        const bool hasDev = (v2->valid_mask & GARNET_TELEM2_DEVICE_UTIL) != 0u;
+        const bool hasGpu = (v2->valid_mask & GARNET_TELEM2_GPU_ACTIVITY) != 0u;
+        if (hasDev) overallPct = stats_clamp_pct(v2->device_util_pct);
+        else if (hasGpu) overallPct = stats_clamp_pct(v2->gpu_activity_pct);
+
+        gfxPct = hasGpu ? stats_clamp_pct(v2->gpu_activity_pct) : overallPct;
+    }
+    const uint32_t vcnPct = (v3 && (v3->valid_mask & GARNET_TELEM3_VCN_ACTIVITY))
+        ? stats_clamp_pct(v3->vcn_activity_pct) : 0u;
+
+    const uint32_t engPct[kStatsEngCount] = {
+        overallPct, // kStatsEngOverall
+        gfxPct,     // kStatsEng3d
+        gfxPct,     // kStatsEngCompute
+        vcnPct,     // kStatsEngVideo
+        0u,         // kStatsEngDma
+    };
+
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const uint64_t inc = stats_mul_div100_u64(dt, engPct[i]);
+        if (inc != 0ull) {
+            uint64_t cur = __atomic_load_n(&st->accumBusyNs[i], __ATOMIC_RELAXED);
+            for (;;) {
+                const uint64_t next = stats_sat_add_u64(cur, inc);
+                if (__atomic_compare_exchange_n(&st->accumBusyNs[i], &cur, next,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    out->busyNs[i] = next;
+                    break;
+                }
+            }
+        } else {
+            out->busyNs[i] = __atomic_load_n(&st->accumBusyNs[i], __ATOMIC_RELAXED);
+        }
+    }
+}
+
+using StatsAddChannelCallback = void (*)(void *self, const char *name, uint64_t chId);
+using StatsSetChannelCallback = void (*)(void *self, uint64_t chId, uint64_t value);
+
+inline void stats_register_all_channels(StatsReportState *st, void *self,
+                                        StatsAddChannelCallback addFn) {
+    if (!st || !self || !addFn) return;
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const StatsChannelPair &p = kStatsChannelPairs[i];
+        addFn(self, p.busyName, p.busyId);
+        addFn(self, p.totalName, p.totalId);
+    }
+    __atomic_store_n(&st->channelsReady, 1u, __ATOMIC_RELEASE);
+}
+
+inline void stats_emit_sample(const StatsChannelSample *sample, void *self,
+                              StatsSetChannelCallback setFn) {
+    if (!sample || !self || !setFn) return;
+    if (sample->hasVramUsed) {
+        setFn(self, kIoRepChVramUsed, sample->vramUsedBytes);
+    }
+    if (sample->hasSysUsed) {
+        setFn(self, kIoRepChSysUsed, sample->sysUsedBytes);
+    }
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const StatsChannelPair &p = kStatsChannelPairs[i];
+        if (sample->emitMask & (1u << (2u * i))) {
+            setFn(self, p.busyId, sample->busyNs[i]);
+        }
+        if (sample->emitMask & (1u << (2u * i + 1u))) {
+            setFn(self, p.totalId, sample->totalTimeNs);
+        }
+    }
 }
 
 } // namespace garnetaccel

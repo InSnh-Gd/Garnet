@@ -28,13 +28,55 @@ static_assert(sizeof(GarnetFwManifestEntry) == 96u,
 
 namespace garnet_fw {
 
-constexpr uint32_t kFwChips             = 2u;   // 0 = Navi 48, 1 = Navi 44
-constexpr uint32_t kFwIdCount           = 15u;  // must match amdgpu::FwId::Count
-constexpr size_t   kMaxFwBlobBytes      = 2u * 1024u * 1024u;
-constexpr size_t   kFwPathCap           = 160u;
-constexpr uint32_t kFwMountWaitBudgetMs = 8000u;
-constexpr uint32_t kFwMountPollSliceMs  = 50u;
-constexpr char     kFirmwareDirPath[]   = "/Library/Application Support/Garnet/firmware";
+constexpr uint32_t kFwChips                  = 2u;   // 0 = Navi 48, 1 = Navi 44
+constexpr uint32_t kFwIdCount                = 15u;  // must match amdgpu::FwId::Count
+constexpr size_t   kMaxFwBlobBytes           = 2u * 1024u * 1024u;
+constexpr size_t   kFwPathCap                = 160u;
+constexpr uint32_t kFwMountWaitBudgetMs      = 25000u; // slow SATA/HDD, FileVault, or APFS crash-replay Data mount
+constexpr uint32_t kFwMountMinWaitBudgetMs   = 4000u;  // floor for short explicit garnet-boot-timeout overrides
+constexpr uint32_t kFwMountDeadlineReserveMs = 10000u; // post-mount bring-up reserve for explicit timeouts
+constexpr uint32_t kFwMountFastPhaseMs       = 1000u;  // 50 ms polling during first 1 s (zero NVMe latency regression)
+constexpr uint32_t kFwMountMidPhaseMs        = 5000u;  // 100 ms polling from 1 s to 5 s
+constexpr uint32_t kFwMountPollSliceMs       = 50u;
+constexpr uint32_t kFwMountMidPollSliceMs    = 100u;
+constexpr uint32_t kFwMountSlowPollSliceMs   = 250u;
+constexpr char     kFirmwareDirPath[]        = "/Library/Application Support/Garnet/firmware";
+
+// Stepped poll interval for APFS root/Data firmlink mount waits:
+// 50 ms for [0, 1 s), 100 ms for [1 s, 5 s), 250 ms for [5 s, budgetMs),
+// clamped to the remaining budget so callers never overshoot budgetMs.
+constexpr uint32_t next_mount_poll_slice_ms(uint32_t waitedMs, uint32_t budgetMs) {
+    if (waitedMs >= budgetMs) return 0u;
+    const uint32_t remaining = budgetMs - waitedMs;
+    uint32_t slice = kFwMountSlowPollSliceMs;
+    if (waitedMs < kFwMountFastPhaseMs) {
+        slice = kFwMountPollSliceMs;
+    } else if (waitedMs < kFwMountMidPhaseMs) {
+        slice = kFwMountMidPollSliceMs;
+    }
+    return slice < remaining ? slice : remaining;
+}
+
+// Watchdog-bounded firmware mount wait budget.
+// - When boot deadline is disabled (0) or left at default (!deadlineExplicit),
+//   uses the full kFwMountWaitBudgetMs (25 s) paired with a bounded one-shot
+//   deadline extension in GarnetDriverCore so slow disks never trigger false
+//   watchdog reboots.
+// - When the user explicitly overrides garnet-boot-timeout (deadlineExplicit),
+//   caps mount wait strictly below activeDeadlineMs, keeping post-mount headroom.
+constexpr uint32_t effective_mount_wait_budget_ms(uint32_t activeDeadlineMs, bool deadlineExplicit) {
+    if (activeDeadlineMs == 0u || !deadlineExplicit) {
+        return kFwMountWaitBudgetMs;
+    }
+    if (activeDeadlineMs <= kFwMountDeadlineReserveMs) {
+        const uint32_t half = activeDeadlineMs / 2u;
+        return half < kFwMountWaitBudgetMs ? half : kFwMountWaitBudgetMs;
+    }
+    const uint32_t avail = activeDeadlineMs - kFwMountDeadlineReserveMs;
+    if (avail < kFwMountMinWaitBudgetMs) return kFwMountMinWaitBudgetMs;
+    if (avail > kFwMountWaitBudgetMs) return kFwMountWaitBudgetMs;
+    return avail;
+}
 
 enum class FwLoadStatus : uint32_t {
     NotLoaded = 0u,
@@ -299,6 +341,59 @@ struct VnodeAttrs {
     uint32_t mode       { 0777u };
     uint64_t size       { 0ULL };
 };
+
+// Bounded stepped-poll wait helper shared between fw_vfs_loader.cpp and host unit tests.
+// Attempts `tryStatOnce` immediately (0 ms latency when already mounted); retries only
+// transient mount errors (e.g. ENOENT / EAGAIN) using next_mount_poll_slice_ms() up to
+// `budgetMs`, failing closed immediately on any non-transient error.
+inline bool wait_for_fw_dir(
+    const char *path,
+    uint32_t budgetMs,
+    bool (*tryStatOnce)(void *ctx, const char *path, VnodeAttrs *outAttrs,
+                        bool *outTransient, bool *outNotFound),
+    void (*sleepMs)(void *ctx, uint32_t ms),
+    void *ctx,
+    VnodeAttrs *outAttrs,
+    bool *outNotFound,
+    uint32_t *outWaitedMs = nullptr,
+    uint32_t *outPolls = nullptr
+) {
+    if (outAttrs) *outAttrs = VnodeAttrs {};
+    if (outNotFound) *outNotFound = false;
+    if (outWaitedMs) *outWaitedMs = 0u;
+    if (outPolls) *outPolls = 0u;
+    if (!path || !tryStatOnce) {
+        if (outNotFound) *outNotFound = true;
+        return false;
+    }
+
+    uint32_t waitedMs = 0u;
+    uint32_t polls = 0u;
+    for (;;) {
+        VnodeAttrs attrs {};
+        bool transient = false;
+        bool notFound = false;
+        ++polls;
+        if (tryStatOnce(ctx, path, &attrs, &transient, &notFound)) {
+            if (outAttrs) *outAttrs = attrs;
+            if (outNotFound) *outNotFound = false;
+            if (outWaitedMs) *outWaitedMs = waitedMs;
+            if (outPolls) *outPolls = polls;
+            return true;
+        }
+        const uint32_t slice = transient ? next_mount_poll_slice_ms(waitedMs, budgetMs) : 0u;
+        if (slice == 0u) {
+            if (outNotFound) *outNotFound = notFound;
+            if (outWaitedMs) *outWaitedMs = waitedMs;
+            if (outPolls) *outPolls = polls;
+            return false;
+        }
+        if (sleepMs) {
+            sleepMs(ctx, slice);
+        }
+        waitedMs += slice;
+    }
+}
 
 inline FwLoadStatus validate_dir_attrs(const VnodeAttrs &a) {
     if (!a.attrsValid) return FwLoadStatus::DirBadAttrs;

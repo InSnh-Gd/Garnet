@@ -20,20 +20,20 @@ public enum VulkanWSIPresentMode: String, Codable, CaseIterable, Equatable, Send
         case .auto: return "Auto (Recommended)"
         case .iosurface: return "Direct IOSurface (Zero-Copy Fallback)"
         case .metal: return "Metal Blit (Safe Fallback)"
-        case .vramShadow: return "VRAM Shadow (Zero-PCIe)"
+        case .vramShadow: return "VRAM Shadow (Retired Alias)"
         }
     }
 
     public var shortDescription: String {
         switch self {
         case .auto:
-            return "Uses zero-PCIe kernel VRAM shadow by default on Full-BAR when kernel shadow/timeline capabilities are ready, with automatic fallback to iosurface or metal."
+            return "Uses Direct IOSurface zero-copy presentation on Full-BAR with automatic fallback to Metal blit."
         case .iosurface:
-            return "Direct GPU DMA into CAMetalDrawable IOSurface with async present thread (fallback when VRAM shadow is unavailable or disabled)."
+            return "Direct GPU DMA into CAMetalDrawable IOSurface with async present thread (default on Full-BAR)."
         case .metal:
             return "Legacy Metal blit baseline fallback (also forced by GARNET_WSI_ZERO_COPY=0)."
         case .vramShadow:
-            return "Zero-PCIe kernel VRAM shadow path; enabled automatically by default on Full-BAR when kernel shadow/timeline capabilities are ready (keeps iosurface and metal fallbacks)."
+            return "Retired alias for Direct IOSurface zero-copy presentation on Full-BAR (keeps iosurface and metal fallbacks)."
         }
     }
 }
@@ -100,17 +100,20 @@ public struct VulkanSessionEnvironment: Codable, Equatable, Sendable {
     public let vkIcdFilenames: String?
     public let libVulkanPath: String?
     public let wsiPresentMode: String?
+    public let vkAddImplicitLayerPath: String?
 
     public init(
         vkDriverFiles: String?,
         vkIcdFilenames: String?,
         libVulkanPath: String?,
-        wsiPresentMode: String?
+        wsiPresentMode: String?,
+        vkAddImplicitLayerPath: String? = nil
     ) {
         self.vkDriverFiles = vkDriverFiles
         self.vkIcdFilenames = vkIcdFilenames
         self.libVulkanPath = libVulkanPath
         self.wsiPresentMode = wsiPresentMode
+        self.vkAddImplicitLayerPath = vkAddImplicitLayerPath
     }
 
     public var isRoutingActive: Bool {
@@ -215,6 +218,7 @@ public enum VulkanRoutingManager {
         "VK_DRIVER_FILES",
         "VK_ICD_FILENAMES",
         "LIBVULKAN_PATH",
+        "VK_ADD_IMPLICIT_LAYER_PATH",
         "GARNET_WSI_PRESENT_MODE"
     ]
 
@@ -371,7 +375,8 @@ public enum VulkanRoutingManager {
             vkDriverFiles: getenv("VK_DRIVER_FILES"),
             vkIcdFilenames: getenv("VK_ICD_FILENAMES"),
             libVulkanPath: getenv("LIBVULKAN_PATH"),
-            wsiPresentMode: getenv("GARNET_WSI_PRESENT_MODE")
+            wsiPresentMode: getenv("GARNET_WSI_PRESENT_MODE"),
+            vkAddImplicitLayerPath: getenv("VK_ADD_IMPLICIT_LAYER_PATH")
         )
     }
 
@@ -393,6 +398,7 @@ public enum VulkanRoutingManager {
             runLaunchctlSessionEnv(["setenv", "VK_DRIVER_FILES", GarnetPaths.vulkanICDPath], env: env)
             runLaunchctlSessionEnv(["setenv", "VK_ICD_FILENAMES", GarnetPaths.vulkanICDPath], env: env)
             runLaunchctlSessionEnv(["setenv", "LIBVULKAN_PATH", GarnetPaths.vulkanLoaderDylibPath], env: env)
+            runLaunchctlSessionEnv(["setenv", "VK_ADD_IMPLICIT_LAYER_PATH", GarnetPaths.vulkanImplicitLayerDir], env: env)
             runLaunchctlSessionEnv(["setenv", "GARNET_WSI_PRESENT_MODE", cfg.wsiPresentMode.rawValue], env: env)
             return VulkanToggleResult(
                 enabled: true,
@@ -810,7 +816,7 @@ public enum VulkanRoutingManager {
             }
             unsetSessionEnv(env: env)
         }
-        actions.append("launchctl unsetenv VK_DRIVER_FILES/VK_ICD_FILENAMES/LIBVULKAN_PATH/GARNET_WSI_PRESENT_MODE")
+        actions.append("launchctl unsetenv VK_DRIVER_FILES/VK_ICD_FILENAMES/LIBVULKAN_PATH/VK_ADD_IMPLICIT_LAYER_PATH/GARNET_WSI_PRESENT_MODE")
 
         for symlinkAbs in [
             GarnetPaths.usrLocalVulkanICDPath,

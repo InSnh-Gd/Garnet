@@ -42,6 +42,10 @@
 #include "../GarnetMetalOps.h"
 #include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
+#include "amdgpu_sysmem.h"
+#include "garnet_display_vm.h"
+#include "native_disp.h"
+#include "garnet_display_vm_pure.h"
 #include "garnet_ioaccel_offsets_pure.h"
 #include "garnet_ioaccel_res_pure.h"
 #include "garnet_latch_pure.h"
@@ -51,8 +55,8 @@
 #define IORES_LOG(fmt, ...) AMDGPU_LOG("ioaccel-res", fmt, ##__VA_ARGS__)
 
 // Official com.apple.kpi.bsd anchors used for dual-anchor KASLR slide proof when
-// dynamically resolving _pmap_find_phys and _kernel_pmap from /System/Library/Kernels/kernel
-// (zero hard-linked com.apple.kpi.unsupported imports from this translation unit).
+// dynamically resolving _pmap_find_phys, _kernel_pmap, and _proc_uniqueid from
+// /System/Library/Kernels/kernel (zero hard-linked private/unsupported imports).
 extern "C" {
 proc_t current_proc(void);
 int vn_getpath(vnode_t vp, char *pathbuf, int *len);
@@ -67,10 +71,12 @@ using namespace garnet_ioaccel;
 
 using garnet_pmap_t  = void *;
 using PmapFindPhysFn = uint32_t (*)(garnet_pmap_t pmap, addr64_t va);
+using ProcUniqueIdFn = uint64_t (*)(proc_t p);
 
 constexpr uint32_t kResTableCap         = 2048u;
 constexpr uint32_t kVmTableCap          = 1024u;
 constexpr uint32_t kStageMaxPages       = kPagingStageChunkBytes >> kPageShift; // 4096 pages = 16 MiB
+constexpr uint32_t kStageBatchOpsCap    = 256u;
 constexpr uint32_t kBar0BounceBytes     = 4096u;
 constexpr uint64_t kKernelMinPtr        = 0xFFFFFF7F00000000ull;
 constexpr uint64_t kKernelMaxPtr        = 0xFFFFFFFFFFFFF000ull;
@@ -89,18 +95,30 @@ constexpr char     kIOSurfaceBundleId[] = "com.apple.iokit.IOSurface";
 struct GarnetSharedVramBo {
     volatile uint32_t refcnt                 { 0u };
     VRAMAllocation    vram                   {};
+    uint64_t          owner_uid              { 0ull };
+    int32_t           owner_pid              { 0 };
     uint64_t          gpu_mc                 { 0ull };
     uint64_t          size                   { 0ull };
     uint32_t          vram_pitch             { 0u };
     uint32_t          width                  { 0u };
     uint32_t          height                 { 0u };
     uint32_t          surf_bpr               { 0u };
+    uint32_t          plane_count            { 1u };
     uint32_t          iosurface_id           { 0u };
+    uint8_t           swizzle_mode           { kSwizzleLinear };
+    uint8_t           bpe                    { 4u };
+    bool              dcc                    { false };
+    uint8_t           dcc_max_block          { kDccMaxBlock256B };
     bool              vis                    { false };
+    bool              was_shared             { false };
     bool              vram_valid             { false };
     bool              gpu_dirty              { false };
+    bool              primary_plane          { false };
+    uint32_t          display_index          { PrimarySurfaceSet::kUnknownDisp };
     uint32_t          last_synced_seed       { 0u };
     uint64_t          write_gen              { 0ull };
+    volatile uint32_t publish_dirty_inflight { 0u };
+    uint64_t          producer_signaled_gen  { 0ull };
     uint64_t          producer_fence_token   { 0ull };
     uint64_t          producer_fence_value   { 0ull };
     uint64_t          producer_session_token { 0ull };
@@ -126,6 +144,7 @@ struct GarnetResEntry {
     void               *surf_ptr      { nullptr };
     task_t              owner_task    { nullptr };
     uint64_t            vm_len        { 0ull };
+    uint64_t            sysmem_len    { 0ull };
     uint64_t            seq           { 0ull };
     uint32_t            resource_id   { 0u };
     uint32_t            iosurface_id  { 0u };
@@ -133,6 +152,8 @@ struct GarnetResEntry {
     uint32_t            height        { 0u };
     uint32_t            surf_bpr      { 0u };
     uint32_t            vram_pitch    { 0u };
+    uint32_t            plane_count   { 1u };
+    bool                is_multiplane { false };
     uint32_t            prepare_depth { 0u };
     GarnetSharedVramBo *bo            { nullptr };
 };
@@ -166,13 +187,16 @@ struct MetaCache {
     uint64_t           surfGetWFn        { 0ull };
     uint64_t           surfGetHFn        { 0ull };
     uint64_t           surfGetBprFn      { 0ull };
-    uint64_t           surfGetIdFn       { 0ull };
-    uint64_t           surfGetSeedFn     { 0ull };
-    uint32_t           surfOffW          { 0u };
-    uint32_t           surfOffH          { 0u };
-    uint32_t           surfOffBpr        { 0u };
-    uint32_t           surfOffId         { 0u };
-    bool               surfFnsReady      { false };
+    uint64_t           surfGetIdFn         { 0ull };
+    uint64_t           surfGetSeedFn       { 0ull };
+    uint64_t           surfGetPlaneCountFn { 0ull };
+    uint32_t           surfOffW            { 0u };
+    uint32_t           surfOffH            { 0u };
+    uint32_t           surfOffBpr          { 0u };
+    uint32_t           surfOffId           { 0u };
+    uint32_t           surfOffPlaneCount   { 0u };
+    uint32_t           surfPlaneCountWidth { 0u };
+    bool               surfFnsReady        { false };
     bool               surfOffsReady     { false };
     uint32_t           resSize           { 0u };
     uint32_t           vmSize            { 0u };
@@ -182,23 +206,72 @@ struct MetaCache {
 
 // Global state: gMetaInitLock serializes one-shot KC/OSMetaClass initialization
 // strictly OUTSIDE gResRegLock; gResRegLock is strictly a leaf metadata lock;
-// gIoAccelStageLock serializes the 16 MiB GART paging window outside Ranks 0..4.
+// gGartSlotLock and gIovaCacheLock are leaf metadata locks NEVER held across
+// IOMemoryDescriptor::prepare/complete, IODMACommand::prepare/complete, PTE
+// writes, TLB flushes, or SDMA copies.
 IOLock            *gMetaInitLock      { nullptr };
 IOLock            *gResRegLock        { nullptr };
-IOLock            *gIoAccelStageLock  { nullptr };
-PmapFindPhysFn     gPmapFindPhysFn    { nullptr };
-garnet_pmap_t     *gKernelPmapPtr     { nullptr };
+IOLock            *gGartSlotLock      { nullptr };
+IOLock            *gIovaCacheLock     { nullptr };
+IOLock            *gDccGartLock       { nullptr };
+uint64_t           gDccGartBaseMc     { 0ull };
+uint64_t           gDccGartBytes      { 0ull };
+uint64_t           gDccZeroLinearMc   { 0ull };
+SysMem             gDccZeroPage       {};
+bool               gDccZeroPteValid   { false };
+PmapFindPhysFn     gPmapFindPhysFn      { nullptr };
+garnet_pmap_t     *gKernelPmapPtr       { nullptr };
+ProcUniqueIdFn     gProcUniqueIdFn      { nullptr };
+ProcUniqueIdFn     gProcUniqueIdPending { nullptr };
 volatile uint32_t  gBootLatch         { rdna4latch::kLatchUnset };
 volatile uint32_t  gFailLogged        { 0u };
 volatile uint32_t  gValidLogged       { 0u };
 volatile uint32_t  gSurfLogged        { 0u };
+volatile uint32_t  gPrimaryLogged     { 0u };
+volatile uint32_t  gPrimarySyncLogged { 0u };
 MetaCache          gMeta              {};
 GarnetOffsetProber gProber            {};
 GarnetResEntry    *gResTable          { nullptr };
 GarnetVmEntry     *gVmTable           { nullptr };
+PrimarySurfaceSet  gPrimarySurfaces   {};
 uint64_t           gResSeq            { 0ull };
-uint64_t           gIoAccelStageGartMc { 0ull };
-uint64_t          *gIoAccelStagePages { nullptr };
+
+struct CachedIovaRecord {
+    IOMemoryDescriptor *md    { nullptr };
+    GarnetDmaMapping    dma   {};
+    uint64_t            boKey { 0ull };
+    uint64_t            mdKey { 0ull };
+    uint64_t            mdLen { 0ull };
+    bool                mdPrepared { false };
+};
+
+garnet_dma::GartSlotAllocator gGartSlots {};
+SDMALinearCopyOp             *gSlotBatchOps[garnet_dma::kGartPagingMaxSlots] {};
+garnet_dma::LruIovaCache      gIovaCache {};
+bool                          gIovaCacheInited { false };
+PureVramRecyclePool           gRecyclePool     {};
+PureVramQuarantine            gZeroQuarantine  {};
+
+// Returns monotonic per-process unique ID via dynamically resolved _proc_uniqueid,
+// or 0 if unresolved/kernel-task (callers fail closed via !same_proc_uid(), disabling
+// unzeroed recycle pooling and never aliasing two zero UIDs).
+inline uint64_t current_proc_uid() {
+    const ProcUniqueIdFn fn = __atomic_load_n(&gProcUniqueIdFn, __ATOMIC_ACQUIRE);
+    if (fn) {
+        proc_t p = current_proc();
+        return p ? fn(p) : 0ull;
+    }
+    const ProcUniqueIdFn pending = __atomic_load_n(&gProcUniqueIdPending, __ATOMIC_ACQUIRE);
+    if (!pending || proc_selfpid() <= 0) return 0ull;
+    proc_t p = current_proc();
+    if (!p) return 0ull;
+    const uint64_t uid = pending(p);
+    if (uid != 0ull) {
+        __atomic_store_n(&gProcUniqueIdFn, pending, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gProcUniqueIdPending, static_cast<ProcUniqueIdFn>(nullptr), __ATOMIC_RELEASE);
+    return uid;
+}
 
 inline bool kptr_ok_u64(uint64_t p) {
     return p >= kKernelMinPtr && p < kKernelMaxPtr;
@@ -267,9 +340,21 @@ void ensure_locks() {
             IOLockFree(l);
         }
     }
-    if (!__atomic_load_n(&gIoAccelStageLock, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&gGartSlotLock, __ATOMIC_ACQUIRE)) {
         IOLock *l = IOLockAlloc();
-        if (l && !OSCompareAndSwapPtr(nullptr, l, &gIoAccelStageLock)) {
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gGartSlotLock)) {
+            IOLockFree(l);
+        }
+    }
+    if (!__atomic_load_n(&gIovaCacheLock, __ATOMIC_ACQUIRE)) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gIovaCacheLock)) {
+            IOLockFree(l);
+        }
+    }
+    if (!__atomic_load_n(&gDccGartLock, __ATOMIC_ACQUIRE)) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gDccGartLock)) {
             IOLockFree(l);
         }
     }
@@ -401,7 +486,7 @@ bool resolve_pmap_symbols_locked() {
     }
 
     uint64_t diskCurProc = 0ull, diskVnGetpath = 0ull, diskKTask = 0ull;
-    uint64_t diskPmapFn = 0ull, diskKPmap = 0ull;
+    uint64_t diskPmapFn = 0ull, diskKPmap = 0ull, diskProcUid = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(lay.stroff), strtab, lay.strsize);
     const size_t totalSymBytes = static_cast<size_t>(lay.nsyms) * 16u;
     size_t pos = 0u;
@@ -433,10 +518,12 @@ bool resolve_pmap_symbols_locked() {
                 diskPmapFn = val;
             } else if (!diskKPmap && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_kernel_pmap")) {
                 diskKPmap = val;
+            } else if (!diskProcUid && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_proc_uniqueid")) {
+                diskProcUid = val;
             }
         }
         pos += chunk;
-        if (diskCurProc && diskVnGetpath && diskKTask && diskPmapFn && diskKPmap) break;
+        if (diskCurProc && diskVnGetpath && diskKTask && diskPmapFn && diskKPmap && diskProcUid) break;
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -477,6 +564,32 @@ bool resolve_pmap_symbols_locked() {
     gMeta.kernelTextSlide = textSlide1;
     __atomic_store_n(&gKernelPmapPtr, pmapPtr, __ATOMIC_RELEASE);
     __atomic_store_n(&gPmapFindPhysFn, fn, __ATOMIC_RELEASE);
+
+    // Optional (non-fatal to pmap resolution): dynamically resolve _proc_uniqueid for
+    // monotonic same-owner recycle pooling; if absent or self-check fails, current_proc_uid()
+    // stays 0 and every caller fails closed (recycle pool disabled, SDMA zeroing active).
+    if (diskProcUid != 0ull) {
+        const uint64_t liveProcUidAddr = diskProcUid + textSlide1;
+        if (kptr_ok_u64(liveProcUidAddr) &&
+            fn(pmapVal, static_cast<addr64_t>(liveProcUidAddr & ~0xFFFull)) != 0u) {
+            const ProcUniqueIdFn uidFn = reinterpret_cast<ProcUniqueIdFn>(
+                static_cast<uintptr_t>(liveProcUidAddr));
+            proc_t curP = current_proc();
+            if (curP && proc_selfpid() > 0) {
+                if (uidFn(curP) != 0ull) {
+                    __atomic_store_n(&gProcUniqueIdFn, uidFn, __ATOMIC_RELEASE);
+                } else {
+                    IORES_LOG("pmap dynamic resolve: _proc_uniqueid self-check failed (recycle pool disabled)");
+                }
+            } else {
+                // kernproc (pid 0) has p_uniqueid == 0 in XNU; defer live non-zero check
+                // to the first userspace caller of current_proc_uid().
+                __atomic_store_n(&gProcUniqueIdPending, uidFn, __ATOMIC_RELEASE);
+            }
+        }
+    } else {
+        IORES_LOG("pmap dynamic resolve: _proc_uniqueid not found (recycle pool disabled)");
+    }
     return true;
 }
 
@@ -766,7 +879,8 @@ bool resolve_bootkc_iosurface_getters_locked() {
     }
 
     uint64_t diskGMeta = 0ull, diskMetaPtr = 0ull, diskGetMeta = 0ull;
-    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull;
+    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull,
+             diskGetPlaneCount = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
     const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
     size_t pos = 0u;
@@ -812,11 +926,14 @@ bool resolve_bootkc_iosurface_getters_locked() {
             } else if (!diskGetSeed && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZNK9IOSurface13getUnlockSeedEv")) {
                 diskGetSeed = val;
+            } else if (!diskGetPlaneCount && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface13getPlaneCountEv")) {
+                diskGetPlaneCount = val;
             }
         }
         pos += chunk;
         if (diskGMeta && diskMetaPtr && diskGetMeta &&
-            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed) break;
+            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed && diskGetPlaneCount) break;
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -881,6 +998,19 @@ bool resolve_bootkc_iosurface_getters_locked() {
     if (diskGetSeed != 0ull) {
         const uint64_t fnSeed = diskGetSeed + slide;
         if (fn_ok(fnSeed)) gMeta.surfGetSeedFn = fnSeed;
+    }
+    if (diskGetPlaneCount != 0ull) {
+        const uint64_t fnPlanes = diskGetPlaneCount + slide;
+        if (fn_ok(fnPlanes)) {
+            gMeta.surfGetPlaneCountFn = fnPlanes;
+            uint8_t cPlanes[16] {};
+            uint32_t oPlanes = 0u, bPlanes = 0u;
+            if (safe_kv_read(fnPlanes, cPlanes, sizeof(cPlanes)) &&
+                decode_x86_this_field_getter(cPlanes, sizeof(cPlanes), &oPlanes, &bPlanes)) {
+                gMeta.surfOffPlaneCount   = oPlanes;
+                gMeta.surfPlaneCountWidth = bPlanes;
+            }
+        }
     }
     gMeta.surfFnsReady = true;
 
@@ -1110,6 +1240,9 @@ struct KernelMetaReader {
 };
 
 // Tier 1 virtual getter: IOAccelMemory::getLength() at dynamically verified vtable slot.
+// AuxKC subclasses (GarnetSysMemory / GarnetVidMemory) populate slot 36 with naked
+// forwarder thunks in GarnetAccel.kext, so match either the verified family getter
+// directly or a validated IOAccelSysMemory / IOAccelVidMemory OSMetaClass subclass.
 uint64_t ioaccel_mem_get_length(void *memObj) {
     if (!kptr_aligned_ptr(memObj) || gMeta.memGetLenSlot == 0u) return 0ull;
     const uint64_t objAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memObj));
@@ -1120,25 +1253,183 @@ uint64_t ioaccel_mem_get_length(void *memObj) {
     if (!safe_kv_read(slotAddr, &fnAddr, sizeof(fnAddr)) || !kptr_ok_u64(fnAddr)) {
         return 0ull;
     }
-    if (fnAddr != gMeta.sysMemGetLenFn && fnAddr != gMeta.vidMemGetLenFn) {
+    using GetLenFn = uint64_t (*)(const void *);
+    if (fnAddr == gMeta.sysMemGetLenFn || fnAddr == gMeta.vidMemGetLenFn) {
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
+    }
+    const bool isSys = safe_is_meta(objAddr, gMeta.sysMem);
+    const bool isVid = !isSys && safe_is_meta(objAddr, gMeta.vidMem);
+    switch (select_mem_get_length_target(
+        fnAddr, gMeta.sysMemGetLenFn, gMeta.vidMemGetLenFn, isSys, isVid)) {
+    case MemLenTarget::kCallSlotFn:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
+    case MemLenTarget::kCallSysMemBase:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(gMeta.sysMemGetLenFn))(memObj);
+    case MemLenTarget::kCallVidMemBase:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(gMeta.vidMemGetLenFn))(memObj);
+    case MemLenTarget::kReject:
+    default:
         return 0ull;
     }
-    using GetLenFn = uint64_t (*)(const void *);
-    return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
 }
 
 inline void retain_bo(GarnetSharedVramBo *bo) {
     if (bo) __atomic_add_fetch(&bo->refcnt, 1u, __ATOMIC_RELAXED);
 }
 
+inline VRAMAllocation to_vram_alloc(const PurePooledVram &p) {
+    VRAMAllocation a {};
+    a.gpu_va    = p.gpuVa;
+    a.cpu_ptr   = reinterpret_cast<void *>(static_cast<uintptr_t>(p.cpuPtr));
+    a.size      = p.size;
+    a.alignment = p.alignment;
+    return a;
+}
+
+inline void free_retired_pooled_locked(const PurePooledVram &p) {
+    if (!gCtx || p.size == 0ull) return;
+    const VRAMAllocation a = to_vram_alloc(p);
+    if (p.vis) gCtx->gmc.vram_alloc.free(a);
+    else       gCtx->gmc.vram_alloc_hi.free(a);
+}
+
+void defer_pooled_list_unlocked(const PurePooledVram *list, uint32_t count) {
+    if (!list || count == 0u || n1c_hung() || !gCtx) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (list[i].size == 0ull) continue;
+        vram_reclaim_or_defer(to_vram_alloc(list[i]), !list[i].vis,
+                              list[i].retireGfxSeq, list[i].retireKcqSeq, false);
+    }
+}
+
+void drain_zero_quarantine_locked() {
+    if (!gCtx || gZeroQuarantine.count == 0u) return;
+    if (n1c_hung()) {
+        gZeroQuarantine.discard_on_hang();
+        return;
+    }
+    const auto &sdma = gCtx->sdma.instance[0];
+    const bool sdmaClear = !sdma.unresolved_fence && !sdma.dma_unconfirmed;
+    if (!sdmaClear) return;
+    uint32_t n = 0u;
+    PurePooledVram item {};
+    while (gZeroQuarantine.pop_one_safe(true, &item)) {
+        free_retired_pooled_locked(item);
+        ++n;
+    }
+    if (n > 0u) telemetry_v2_sync_vram(gCtx);
+}
+
+void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine);
+
 void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
 
+    // Evict any cached persistent IOVA mapping, warm GART slot, and cached VMID 15
+    // display mapping strictly outside gResRegLock and Ranks 0..4 before freeing the BO struct.
+    const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo));
+    const bool effLeak = leak || n1c_hung();
+    iova_cache_invalidate_bo(boKey, effLeak);
+    display_vm_evict_vram_bo(boKey, effLeak);
+
     if (!leak && !n1c_hung() && gCtx && bo->vram.size != 0ull) {
-        const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        // Flush/invalidate GL2 before recycling or reclaiming GFX12 Inline DCC blocks
+        // (both visible and hi-pool) so stale compressed GL2 lines can never write back
+        // onto reused non-DCC VRAM.
+        const bool needGl2Inv = bo->dcc || bo_needs_free_gl2_inv(bo->vis, bo->dcc);
+        uint64_t invSeq = 0ull;
+        bool invOk = true;
+        if (needGl2Inv) {
+            IOReturn irc = bo_gpu_gl2_inv_async(&invSeq);
+            if (irc != kIOReturnSuccess && !n1c_hung() && gCtx->cp.inited) {
+                const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+                const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+                if (curGfx > gfx_seq_read()) (void)wait_gfx_seq(curGfx, kWaitCapNs, nullptr);
+                if (curKcq > kcq_seq_read()) (void)kcq_wait(curKcq, kWaitCapNs, nullptr);
+                irc = bo_gpu_gl2_inv_async(&invSeq);
+            }
+            if (irc != kIOReturnSuccess) {
+                invOk = (!gCtx->cp.inited && !n1c_hung());
+            }
+        }
+        if (!invOk) {
+            IORES_LOG("release_bo: DCC GL2 inv failed (%llu KiB at mc %#llx, hung=%u); quarantining",
+                      static_cast<unsigned long long>(bo->vram.size >> 10),
+                      static_cast<unsigned long long>(bo->vram.gpu_va),
+                      n1c_hung() ? 1u : 0u);
+            IOFree(bo, sizeof(GarnetSharedVramBo));
+            return;
+        }
+        uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+        if (invSeq > gfxE) gfxE = invSeq;
         const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
-        vram_reclaim_or_defer(bo->vram, !bo->vis, gfxE, kcqE, false);
+        if (PureVramRecyclePool::can_pool(bo->owner_uid, bo->owner_pid, bo->vram.size, bo->was_shared) &&
+            gVramPoolLock) {
+            PurePooledVram entry {};
+            entry.gpuVa        = bo->vram.gpu_va;
+            entry.cpuPtr       = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo->vram.cpu_ptr));
+            entry.size         = bo->vram.size;
+            entry.alignment    = bo->vram.alignment;
+            entry.ownerUid     = bo->owner_uid;
+            entry.ownerPid     = bo->owner_pid;
+            entry.vis          = bo->vis;
+            entry.wasShared    = bo->was_shared;
+            entry.swizzleMode  = bo->swizzle_mode;
+            entry.bpe          = bo->bpe;
+            entry.dcc          = bo->dcc;
+            entry.width        = bo->width;
+            entry.height       = bo->height;
+            entry.vramPitch    = bo->vram_pitch;
+            entry.retireGfxSeq = gfxE;
+            entry.retireKcqSeq = kcqE;
+
+            constexpr size_t kEvictedBytes = sizeof(PurePooledVram) * kVramRecyclePoolCap;
+            auto *evicted = static_cast<PurePooledVram *>(IOMalloc(kEvictedBytes));
+            if (evicted) {
+                bzero(evicted, kEvictedBytes);
+                uint32_t nEvicted = 0u;
+                uint32_t nDefer = 0u;
+                bool pooled = false;
+                bool freedAny = false;
+                {
+                    ScopedLock vp(gVramPoolLock);
+                    deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+                    drain_zero_quarantine_locked();
+                    if (n1c_hung()) {
+                        gRecyclePool.discard_on_hang();
+                        gZeroQuarantine.discard_on_hang();
+                        IOFree(evicted, kEvictedBytes);
+                        IOFree(bo, sizeof(GarnetSharedVramBo));
+                        return;
+                    }
+                    pooled = gRecyclePool.retire_push(entry, evicted, &nEvicted, kVramRecyclePoolCap);
+                    const uint64_t gfxR = gfx_seq_read();
+                    const uint64_t kcqR = kcq_seq_read();
+                    for (uint32_t i = 0u; i < nEvicted; ++i) {
+                        if (gfxR >= evicted[i].retireGfxSeq && kcqR >= evicted[i].retireKcqSeq) {
+                            free_retired_pooled_locked(evicted[i]);
+                            freedAny = true;
+                        } else {
+                            if (nDefer != i) evicted[nDefer] = evicted[i];
+                            ++nDefer;
+                        }
+                    }
+                    if (freedAny) telemetry_v2_sync_vram(gCtx);
+                }
+                defer_pooled_list_unlocked(evicted, nDefer);
+                IOFree(evicted, kEvictedBytes);
+                if (pooled) {
+                    IOFree(bo, sizeof(GarnetSharedVramBo));
+                    return;
+                }
+            }
+        }
+        vram_reclaim_or_defer(bo->vram, !bo->vis, gfxE, kcqE, needGl2Inv && invSeq != 0ull);
+    } else if (n1c_hung() && gVramPoolLock) {
+        ScopedLock vp(gVramPoolLock);
+        gRecyclePool.discard_on_hang();
+        gZeroQuarantine.discard_on_hang();
     }
     IOFree(bo, sizeof(GarnetSharedVramBo));
 }
@@ -1175,144 +1466,493 @@ GarnetResEntry *alloc_or_find_res_locked(void *resSelf) {
     return freeSlot;
 }
 
-// ---- GART-staged SDMA & BAR0 visible paging helpers ------------------------
+// ---- Concurrent Multi-Slot VMID 0 GART + Bounded LRU Persistent IOVA Cache --
 
-IOReturn ensure_paging_stage_locked(BringupContext &ctx, uint64_t *outStageMc) {
-    if (!outStageMc || !ctx.dev || !ctx.gmc.inited) return kIOReturnNotReady;
-    if (!gIoAccelStagePages) {
-        gIoAccelStagePages = static_cast<uint64_t *>(
-            IOMalloc(static_cast<size_t>(kStageMaxPages) * sizeof(uint64_t)));
-        if (!gIoAccelStagePages) return kIOReturnNoMemory;
+volatile uint32_t gGartArenaReady { 0u };
+
+void sync_iova_telemetry_locked(bool holdCacheLock, bool holdSlotLock) {
+    uint64_t hits = 0ull, misses = 0ull, evictions = 0ull, cachedBytes = 0ull;
+    uint32_t cachedEntries = 0u, slotsTotal = 0u, slotsInUse = 0u;
+    if (holdCacheLock) {
+        hits          = gIovaCache.hits;
+        misses        = gIovaCache.misses;
+        evictions     = gIovaCache.evictions;
+        cachedBytes   = gIovaCache.usedBytes;
+        cachedEntries = gIovaCache.entryCount;
+    } else if (gIovaCacheLock) {
+        ScopedLock cl(gIovaCacheLock);
+        hits          = gIovaCache.hits;
+        misses        = gIovaCache.misses;
+        evictions     = gIovaCache.evictions;
+        cachedBytes   = gIovaCache.usedBytes;
+        cachedEntries = gIovaCache.entryCount;
     }
-    if (gIoAccelStageGartMc == 0ull) {
-        ScopedLock vl(gVmidLock);
-        if (gIoAccelStageGartMc == 0ull) {
-            const uint64_t stageBytes = static_cast<uint64_t>(kStageMaxPages) * kPage;
-            if (ctx.gmc.gart_bump_offset < kPage) ctx.gmc.gart_bump_offset = kPage;
-            if (ctx.gmc.gart_bump_offset + stageBytes > ctx.gmc.gart_size) {
-                return kIOReturnNoSpace;
+    if (holdSlotLock) {
+        slotsTotal = gGartSlots.slotCount;
+        slotsInUse = gGartSlots.in_use_count();
+    } else if (gGartSlotLock) {
+        ScopedLock sl(gGartSlotLock);
+        slotsTotal = gGartSlots.slotCount;
+        slotsInUse = gGartSlots.in_use_count();
+    }
+    dma_telemetry_update_cache_stats(hits, misses, evictions, cachedBytes,
+                                     cachedEntries, slotsTotal, slotsInUse);
+}
+
+void release_cached_iova_record(CachedIovaRecord *rec, bool quarantine) {
+    if (!rec) return;
+    rec->dma.release(quarantine);
+    if (rec->md) {
+        if (!quarantine) {
+            if (rec->mdPrepared) {
+                rec->md->complete(kIODirectionInOut);
             }
-            gIoAccelStageGartMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
-            ctx.gmc.gart_bump_offset += stageBytes;
+            rec->md->release();
+        }
+        rec->md = nullptr;
+    }
+    IOFree(rec, sizeof(CachedIovaRecord));
+}
+
+struct GartEvictKey {
+    uint64_t boKey { 0ull };
+    uint64_t mdKey { 0ull };
+};
+
+// Overwrite hardware VMID 0 GART PTEs for any paging slots referencing
+// keys[0..keyCount-1] with dummyPte (or 0ull if dummy_page_bus == 0) and flush
+// GFXHUB VMID 0 TLB strictly BEFORE unmapping the underlying AppleVTD IOVAs.
+// Must be called strictly OUTSIDE gResRegLock, gIovaCacheLock, gGartSlotLock,
+// and Ranks 0..4. Returns false if GPU is hung, busy-wait times out, or TLB
+// flush fails (caller MUST quarantine evicted records rather than unmapping).
+bool clear_gart_slots_for_keys(const GartEvictKey *keys, uint32_t keyCount) {
+    if (!keys || keyCount == 0u) return true;
+    if (!gGartSlotLock || __atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) == 0u) {
+        return true;
+    }
+    if (n1c_hung()) {
+        ScopedLock sl(gGartSlotLock);
+        for (uint32_t k = 0u; k < keyCount; ++k) {
+            if (keys[k].boKey != 0ull) {
+                gGartSlots.invalidate_key(keys[k].boKey);
+            }
+        }
+        return false;
+    }
+
+    for (uint32_t attempt = 0u; attempt < 200u; ++attempt) {
+        garnet_dma::GartClearSlot claimed[garnet_dma::kGartPagingMaxSlots] {};
+        uint32_t nClaimed = 0u;
+        bool hadBusy = false;
+        {
+            ScopedLock sl(gGartSlotLock);
+            for (uint32_t k = 0u; k < keyCount; ++k) {
+                nClaimed += gGartSlots.claim_slots_for_key(
+                    keys[k].boKey, keys[k].mdKey,
+                    claimed + nClaimed,
+                    garnet_dma::kGartPagingMaxSlots - nClaimed,
+                    &hadBusy);
+            }
+        }
+
+        if (nClaimed > 0u) {
+            bool flushOk = false;
+            if (gCtx && gCtx->dev && gCtx->gmc.inited && !n1c_hung()) {
+                const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus != 0ull)
+                                              ? ((gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                              : 0ull;
+                bool writesOk = true;
+                for (uint32_t i = 0u; i < nClaimed; ++i) {
+                    const uint64_t firstPte = (claimed[i].slotMc - gCtx->gmc.gart_start) >> kPageShift;
+                    const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
+                    const uint64_t spanBytes = static_cast<uint64_t>(claimed[i].pages) * 8ull;
+                    if (!bar0_range_ok(*gCtx->dev, pteByteOff, spanBytes)) {
+                        writesOk = false;
+                        break;
+                    }
+                    for (uint32_t p = 0u; p < claimed[i].pages; ++p) {
+                        WBAR0_64_WC(*gCtx->dev, pteByteOff + static_cast<uint64_t>(p) * 8ull, dummyPte);
+                    }
+                }
+                if (writesOk) {
+                    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+                    if (gfxGuard.ok()) {
+                        ScopedLock tlb(gTlbLock);
+                        storeFence();
+                        (void)gmc_hdp_flush(*gCtx->dev);
+                        flushOk = (gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc,
+                                                           gCtx->gmc.gfxhub, 0u, 0u) == kIOReturnSuccess);
+                    }
+                }
+            }
+            {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.finish_cleared_slots(claimed, nClaimed, flushOk);
+            }
+            if (!flushOk) {
+                return false;
+            }
+        }
+
+        if (!hadBusy) {
+            return true;
+        }
+        IOSleep(1);
+        if (n1c_hung()) return false;
+    }
+    return false;
+}
+
+void iova_cache_invalidate_bo(uint64_t boKey, bool quarantine) {
+    if (boKey == 0ull) return;
+
+    void *firstBatch[16] {};
+    uint32_t nFirst = 0u;
+    if (gIovaCacheLock) {
+        ScopedLock cl(gIovaCacheLock);
+        if (gIovaCacheInited) {
+            nFirst = gIovaCache.invalidate_bo(boKey, firstBatch, 16u);
         }
     }
-    *outStageMc = gIoAccelStageGartMc;
+
+    bool tlbOk = false;
+    if (quarantine || n1c_hung()) {
+        if (gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.invalidate_key(boKey);
+        }
+    } else {
+        const GartEvictKey key { boKey, 0ull };
+        tlbOk = clear_gart_slots_for_keys(&key, 1u);
+    }
+
+    const bool finalQuarantine = quarantine || !tlbOk || n1c_hung();
+    for (uint32_t i = 0u; i < nFirst; ++i) {
+        release_cached_iova_record(static_cast<CachedIovaRecord *>(firstBatch[i]), finalQuarantine);
+    }
+
+    if (gIovaCacheLock && nFirst == 16u) {
+        for (;;) {
+            void *more[16] {};
+            uint32_t nMore = 0u;
+            {
+                ScopedLock cl(gIovaCacheLock);
+                if (gIovaCacheInited) {
+                    nMore = gIovaCache.invalidate_bo(boKey, more, 16u);
+                }
+            }
+            if (nMore == 0u) break;
+            for (uint32_t i = 0u; i < nMore; ++i) {
+                release_cached_iova_record(static_cast<CachedIovaRecord *>(more[i]), finalQuarantine);
+            }
+        }
+    }
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn ensure_gart_paging_arena(BringupContext &ctx) {
+    if (__atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnSuccess;
+    }
+    if (!ctx.dev || !ctx.gmc.inited || !gGartSlotLock || !gVmidLock) {
+        return kIOReturnNotReady;
+    }
+    ScopedLock vl(gVmidLock);
+    if (__atomic_load_n(&gGartArenaReady, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnSuccess;
+    }
+    if (ctx.gmc.gart_bump_offset < kPage) {
+        ctx.gmc.gart_bump_offset = kPage;
+    }
+    constexpr uint64_t kHeadroomBytes = 64ull << 20; // preserve >= 64 MiB for static rings/fences/UMQ/S3
+    const uint64_t remain = (ctx.gmc.gart_size > ctx.gmc.gart_bump_offset)
+                                ? (ctx.gmc.gart_size - ctx.gmc.gart_bump_offset)
+                                : 0ull;
+    const uint64_t usable = (remain > kHeadroomBytes) ? (remain - kHeadroomBytes) : remain;
+    uint32_t numSlots = static_cast<uint32_t>(usable / garnet_dma::kGartPagingSlotBytes);
+    if (numSlots == 0u) return kIOReturnNoSpace;
+    if (numSlots > garnet_dma::kGartPagingMaxSlots) {
+        numSlots = garnet_dma::kGartPagingMaxSlots;
+    }
+    const uint64_t arenaBytes = static_cast<uint64_t>(numSlots) * garnet_dma::kGartPagingSlotBytes;
+    const uint64_t baseMc = ctx.gmc.gart_start + ctx.gmc.gart_bump_offset;
+    ctx.gmc.gart_bump_offset += arenaBytes;
+
+    // Reserve a dedicated 64 KiB-aligned VMID 0 GART window for GFX12 Inline DCC
+    // SDMA7 detile/tile (requires PTE.DCC=1 on the tiled VRAM address) plus a 1 MiB
+    // read-only zero linear source window for coherent SDMA7 DCC zeroing, while
+    // preserving >= 64 MiB headroom for static rings/fences/UMQ/S3.
+    const uint64_t dccOff = align_up_64k(ctx.gmc.gart_bump_offset);
+    if (dccOff != 0ull && ctx.gmc.gart_size > dccOff &&
+        (ctx.gmc.gart_size - dccOff) >= (kDccGartWindowBytes + kDccZeroLinearBytes + kHeadroomBytes)) {
+        gDccGartBaseMc   = ctx.gmc.gart_start + dccOff;
+        gDccGartBytes    = kDccGartWindowBytes;
+        gDccZeroLinearMc = gDccGartBaseMc + kDccGartWindowBytes;
+        ctx.gmc.gart_bump_offset = dccOff + kDccGartWindowBytes + kDccZeroLinearBytes;
+    }
+
+    {
+        ScopedLock sl(gGartSlotLock);
+        if (!gGartSlots.init(baseMc, numSlots, garnet_dma::kGartPagingSlotBytes)) {
+            return kIOReturnInternalError;
+        }
+    }
+    __atomic_store_n(&gGartArenaReady, 1u, __ATOMIC_RELEASE);
+    IORES_LOG("VMID 0 multi-slot GART paging arena ready: %u x %llu MiB = %llu MiB @ mc %#llx (dcc_win=%llu MiB @ %#llx)",
+              numSlots,
+              static_cast<unsigned long long>(garnet_dma::kGartPagingSlotBytes >> 20),
+              static_cast<unsigned long long>(arenaBytes >> 20),
+              static_cast<unsigned long long>(baseMc),
+              static_cast<unsigned long long>(gDccGartBytes >> 20),
+              static_cast<unsigned long long>(gDccGartBaseMc));
+    sync_iova_telemetry_locked(false, false);
     return kIOReturnSuccess;
 }
 
-void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages);
+SDMALinearCopyOp *ensure_slot_batch_ops(uint32_t slotIdx) {
+    if (slotIdx >= garnet_dma::kGartPagingMaxSlots) return nullptr;
+    SDMALinearCopyOp *ops = __atomic_load_n(&gSlotBatchOps[slotIdx], __ATOMIC_ACQUIRE);
+    if (ops != nullptr) return ops;
+    auto *fresh = static_cast<SDMALinearCopyOp *>(
+        IOMalloc(static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp)));
+    if (!fresh) return nullptr;
+    SDMALinearCopyOp *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gSlotBatchOps[slotIdx], &expected, fresh, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOFree(fresh, static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp));
+        return expected;
+    }
+    return fresh;
+}
 
-IOReturn map_md_slice_to_gart(BringupContext &ctx, IOMemoryDescriptor *md,
-                              uint64_t mdByteOff, uint64_t byteLen,
-                              uint64_t stageMc, uint64_t *pageScratch,
-                              uint32_t *outMappedPages, uint32_t *outFirstPageOff) {
-    if (!md || !pageScratch || !outMappedPages || !outFirstPageOff || byteLen == 0ull) {
+struct PagingIovaLease {
+    CachedIovaRecord *rec       { nullptr };
+    uint32_t          cacheIdx  { garnet_dma::kLruIovaMaxEntries };
+    bool              transient { false };
+};
+
+IOReturn acquire_paging_iova(uint64_t boKey, IOMemoryDescriptor *md, uint64_t mdLen,
+                             PagingIovaLease *outLease) {
+    if (!outLease || !md || mdLen == 0ull || !gIovaCacheLock) return kIOReturnBadArgument;
+    *outLease = PagingIovaLease {};
+    const uint64_t mdKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(md));
+
+    // 1. Fast-path bounded LRU cache lookup (zero IOMMU map/unmap on hot surfaces).
+    if (boKey != 0ull) {
+        ScopedLock cl(gIovaCacheLock);
+        if (!gIovaCacheInited) {
+            gIovaCache.init(garnet_dma::kLruIovaDefaultMaxBytes);
+            gIovaCacheInited = true;
+        }
+        void *payload = nullptr;
+        const uint32_t hitIdx = gIovaCache.lookup_and_pin(boKey, mdKey, mdLen, &payload);
+        if (hitIdx < garnet_dma::kLruIovaMaxEntries && payload != nullptr) {
+            outLease->rec       = static_cast<CachedIovaRecord *>(payload);
+            outLease->cacheIdx  = hitIdx;
+            outLease->transient = false;
+            return kIOReturnSuccess;
+        }
+    }
+
+    // 2. Cache miss: prepare persistent IODMACommand::kMapped strictly OUTSIDE all locks.
+    auto *rec = static_cast<CachedIovaRecord *>(IOMalloc(sizeof(CachedIovaRecord)));
+    if (!rec) return kIOReturnNoMemory;
+    bzero(rec, sizeof(CachedIovaRecord));
+    md->retain();
+    rec->md    = md;
+    rec->boKey = boKey;
+    rec->mdKey = mdKey;
+    rec->mdLen = mdLen;
+
+    const IOReturn prepRc = md->prepare(kIODirectionInOut);
+    if (prepRc != kIOReturnSuccess) {
+        release_cached_iova_record(rec, false);
+        return prepRc;
+    }
+    rec->mdPrepared = true;
+
+    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
+    const kern_return_t mkr = rec->dma.mapScatterGather(
+        md, 0ull, mdLen, garnet_dma::kGpuDmaAddressBits,
+        /*checkPciBars=*/false, nullptr, 0u, dramTop);
+    if (mkr != kIOReturnSuccess || !rec->dma.valid()) {
+        release_cached_iova_record(rec, false);
+        return (mkr != kIOReturnSuccess) ? mkr : kIOReturnNotReadable;
+    }
+
+    // 3. Insert into bounded LRU cache if boKey is cacheable and within global byte cap.
+    void *evicted[32] {};
+    uint32_t nEvicted = 0u;
+    uint32_t insertedIdx = garnet_dma::kLruIovaMaxEntries;
+    if (boKey != 0ull && mdLen <= garnet_dma::kLruIovaDefaultMaxBytes) {
+        ScopedLock cl(gIovaCacheLock);
+        if (!gIovaCacheInited) {
+            gIovaCache.init(garnet_dma::kLruIovaDefaultMaxBytes);
+            gIovaCacheInited = true;
+        }
+        insertedIdx = gIovaCache.insert_and_pin(boKey, mdKey, mdLen, rec,
+                                                evicted, 32u, &nEvicted);
+    }
+
+    // Evict LRU victims strictly OUTSIDE locks: clear hardware GART PTEs and flush
+    // VMID 0 TLB in one batch BEFORE unmapping any victim's AppleVTD IOVA.
+    if (nEvicted > 0u) {
+        GartEvictKey victimKeys[32] {};
+        uint32_t nKeys = 0u;
+        for (uint32_t i = 0u; i < nEvicted && nKeys < 32u; ++i) {
+            auto *victim = static_cast<CachedIovaRecord *>(evicted[i]);
+            if (victim && (victim->boKey != 0ull || victim->mdKey != 0ull)) {
+                victimKeys[nKeys++] = GartEvictKey { victim->boKey, victim->mdKey };
+            }
+        }
+        const bool tlbOk = clear_gart_slots_for_keys(victimKeys, nKeys);
+        const bool quarantine = !tlbOk || n1c_hung();
+        for (uint32_t i = 0u; i < nEvicted; ++i) {
+            release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+        }
+    }
+
+    outLease->rec       = rec;
+    outLease->cacheIdx  = insertedIdx;
+    outLease->transient = (insertedIdx >= garnet_dma::kLruIovaMaxEntries);
+    sync_iova_telemetry_locked(false, false);
+    return kIOReturnSuccess;
+}
+
+void release_paging_iova(PagingIovaLease &lease, bool quarantine) {
+    if (!lease.rec) return;
+    if (lease.transient) {
+        bool tlbOk = false;
+        if (!quarantine && !n1c_hung()) {
+            const GartEvictKey key { lease.rec->boKey, lease.rec->mdKey };
+            tlbOk = clear_gart_slots_for_keys(&key, 1u);
+        }
+        release_cached_iova_record(lease.rec, quarantine || !tlbOk || n1c_hung());
+        lease = PagingIovaLease {};
+        return;
+    }
+    void *evictedPayload = nullptr;
+    if (gIovaCacheLock && lease.cacheIdx < garnet_dma::kLruIovaMaxEntries) {
+        ScopedLock cl(gIovaCacheLock);
+        (void)gIovaCache.unpin(lease.cacheIdx, &evictedPayload);
+    }
+    if (evictedPayload != nullptr) {
+        auto *victim = static_cast<CachedIovaRecord *>(evictedPayload);
+        bool tlbOk = false;
+        if (!quarantine && !n1c_hung()) {
+            const GartEvictKey key { victim->boKey, victim->mdKey };
+            tlbOk = clear_gart_slots_for_keys(&key, 1u);
+        }
+        release_cached_iova_record(victim, quarantine || !tlbOk || n1c_hung());
+    }
+    lease = PagingIovaLease {};
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn acquire_gart_slot_bounded(uint64_t boKey, uint64_t mdKey, uint64_t sliceOff,
+                                   uint32_t nPages, bool allowWarmReuse,
+                                   garnet_dma::GartSlotAcquire *outAcq) {
+    if (!outAcq || !gGartSlotLock) return kIOReturnNotReady;
+    for (uint32_t attempt = 0u; attempt < 200u; ++attempt) {
+        {
+            ScopedLock sl(gGartSlotLock);
+            *outAcq = gGartSlots.acquire(boKey, mdKey, sliceOff, nPages, allowWarmReuse);
+            if (outAcq->ok) return kIOReturnSuccess;
+        }
+        IOSleep(1);
+        if (n1c_hung()) return kIOReturnAborted;
+    }
+    return kIOReturnBusy;
+}
+
+IOReturn program_gart_slot_from_iova(BringupContext &ctx,
+                                     const garnet_dma::GartSlotAcquire &acq,
+                                     const GarnetDmaMapping &dma,
+                                     uint64_t mdByteOff, uint64_t byteLen,
+                                     uint32_t *outFirstPageOff) {
+    if (!outFirstPageOff || !dma.valid() || !dma.pages || byteLen == 0ull) {
         return kIOReturnBadArgument;
     }
     const uint64_t alignedOff = mdByteOff & ~static_cast<uint64_t>(kPage - 1ull);
     const uint32_t pageOff    = static_cast<uint32_t>(mdByteOff - alignedOff);
     const uint64_t spanBytes  = align_up_page(static_cast<uint64_t>(pageOff) + byteLen);
+    const uint32_t firstPage  = static_cast<uint32_t>(alignedOff >> kPageShift);
     const uint32_t nPages     = static_cast<uint32_t>(spanBytes >> kPageShift);
-    if (nPages == 0u || nPages > kStageMaxPages) return kIOReturnBadArgument;
-
-    const uint64_t dramTop = __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE);
-    uint32_t pIdx = 0u;
-    uint64_t curOff = alignedOff;
-    while (pIdx < nPages) {
-        IOByteCount segLen = 0;
-        const addr64_t pa = md->getPhysicalSegment(
-            static_cast<IOByteCount>(curOff), &segLen, kIOMemoryMapperNone);
-        if (pa == 0 || segLen == 0) return kIOReturnNotReadable;
-        const uint64_t basePa = static_cast<uint64_t>(pa) & ~static_cast<uint64_t>(kPage - 1ull);
-        const uint64_t subOff = static_cast<uint64_t>(pa) - basePa;
-        uint64_t avail = static_cast<uint64_t>(segLen) + subOff;
-        uint64_t stepPa = basePa;
-        while (avail >= kPage && pIdx < nPages) {
-            if ((dramTop != 0ull && rdna4_rt_refuse(stepPa, dramTop) != RDNA4_RT_ACCEPT) ||
-                !sysmem_ramtop_range_allowed(stepPa, kPage)) {
-                return kIOReturnNotPermitted;
-            }
-            pageScratch[pIdx++] = stepPa;
-            stepPa += kPage;
-            curOff += kPage;
-            avail -= kPage;
-        }
-        if (avail > 0ull && avail < kPage && pIdx < nPages) {
-            // Tail sub-page fragment at the end of descriptor.
-            if ((dramTop != 0ull && rdna4_rt_refuse(stepPa, dramTop) != RDNA4_RT_ACCEPT) ||
-                !sysmem_ramtop_range_allowed(stepPa, kPage)) {
-                return kIOReturnNotPermitted;
-            }
-            pageScratch[pIdx++] = stepPa;
-            curOff += kPage;
-        }
+    if (nPages == 0u || nPages > kStageMaxPages ||
+        firstPage > dma.pageCount || nPages > dma.pageCount - firstPage) {
+        return kIOReturnBadArgument;
     }
 
-    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
+    if (acq.warmHit) {
+        dma_telemetry_note_tlb_flush_skipped();
+        *outFirstPageOff = pageOff;
+        return kIOReturnSuccess;
+    }
+
+    const uint32_t clearEnd = (acq.prevHwPages > nPages) ? acq.prevHwPages : nPages;
+    const uint64_t firstPte = (acq.slotMc - ctx.gmc.gart_start) >> kPageShift;
     const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
-    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(clearEnd) * 8ull)) {
         return kIOReturnNoSpace;
     }
     for (uint32_t i = 0u; i < nPages; ++i) {
-        const uint64_t pte = (pageScratch[i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
+        const uint64_t pte = (dma.pages[firstPage + i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
     }
-
-    IOReturn fl = kIOReturnSuccess;
-    {
-        ScopedGfxOffGuard gfxGuard(*ctx.dev);
-        if (!gfxGuard.ok()) {
-            fl = gfxGuard.status();
-        } else {
-            ScopedLock tlb(gTlbLock);
-            storeFence();
-            (void)gmc_hdp_flush(*ctx.dev);
-            fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    if (clearEnd > nPages) {
+        const uint64_t dummyPte = (ctx.gmc.dummy_page_bus != 0ull)
+                                      ? ((ctx.gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                      : 0ull;
+        for (uint32_t i = nPages; i < clearEnd; ++i) {
+            WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
         }
     }
-    if (fl != kIOReturnSuccess) {
-        unmap_gart_slice(ctx, stageMc, nPages);
-        return fl;
+
+    if (acq.needTlbFlush) {
+        ScopedGfxOffGuard gfxGuard(*ctx.dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
+        ScopedLock tlb(gTlbLock);
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+        if (fl != kIOReturnSuccess) return fl;
+        if (gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.note_tlb_flushed(acq.slotIndex);
+        }
+    } else {
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        if (acq.prevHwPages > 0u && gGartSlotLock) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.note_slot_overwritten(acq.slotIndex, nPages);
+        }
+        dma_telemetry_note_tlb_flush_skipped();
     }
 
-    *outMappedPages = nPages;
     *outFirstPageOff = pageOff;
     return kIOReturnSuccess;
-}
-
-void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages) {
-    if (!ctx.dev || stageMc == 0ull || ctx.gmc.dummy_page_bus == 0ull ||
-        nPages == 0u || nPages > kStageMaxPages) {
-        return;
-    }
-    const uint64_t firstPte = (stageMc - ctx.gmc.gart_start) >> kPageShift;
-    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
-    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) return;
-    const uint64_t dummyPte = (ctx.gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
-    for (uint32_t i = 0u; i < nPages; ++i) {
-        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
-    }
-    ScopedGfxOffGuard gfxGuard(*ctx.dev);
-    if (!gfxGuard.ok()) return;
-    ScopedLock tlb(gTlbLock);
-    storeFence();
-    (void)gmc_hdp_flush(*ctx.dev);
-    (void)gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
 }
 
 IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
                                 uint64_t vramMc, uint64_t boSize,
                                 const TransferPlan &plan, bool vramToSys) {
-    if (!ctx.dev || !md || !ctx.dev->vramBase || vramMc < ctx.gmc.vram_start) {
+    const uint64_t t0 = n1c_now_ns();
+    if (!ctx.dev || !md || !ctx.dev->bar0 || ctx.gmc.vram_start == 0ull ||
+        vramMc < ctx.gmc.vram_start) {
         return kIOReturnNotReady;
     }
-    const uint64_t vramOff = vramMc - ctx.gmc.vram_start;
-    if (!bar0_range_ok(*ctx.dev, vramOff, boSize)) return kIOReturnNoSpace;
+    uintptr_t span = 0u;
+    if (!bar0_fallback_span(reinterpret_cast<uintptr_t>(const_cast<uint8_t *>(ctx.dev->bar0)),
+                            bar0_cpu_bound(*ctx.dev), ctx.gmc.vram_start,
+                            vramMc, boSize, &span)) {
+        return kIOReturnNoSpace;
+    }
 
     uint8_t *bounce = static_cast<uint8_t *>(IOMalloc(kBar0BounceBytes));
     if (!bounce) return kIOReturnNoMemory;
 
-    auto *vramBase = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(ctx.dev->vramBase)) + vramOff;
+    auto *bar0Span = reinterpret_cast<uint8_t *>(span);
     if (vramToSys) {
         amdgpu_hdp_invalidate(*ctx.dev);
     }
@@ -1323,7 +1963,7 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
             const uint32_t chunk = static_cast<uint32_t>(
                 (len - done > kBar0BounceBytes) ? kBar0BounceBytes : (len - done));
             if (vramToSys) {
-                memcpy(bounce, vramBase + vOff + done, chunk);
+                memcpy(bounce, bar0Span + vOff + done, chunk);
                 if (md->writeBytes(static_cast<IOByteCount>(mOff + done), bounce, chunk) != chunk) {
                     return false;
                 }
@@ -1331,7 +1971,7 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
                 if (md->readBytes(static_cast<IOByteCount>(mOff + done), bounce, chunk) != chunk) {
                     return false;
                 }
-                memcpy(vramBase + vOff + done, bounce, chunk);
+                memcpy(bar0Span + vOff + done, bounce, chunk);
             }
             done += chunk;
         }
@@ -1357,20 +1997,22 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         (void)gmc_hdp_flush(*ctx.dev);
     }
     IOFree(bounce, kBar0BounceBytes);
+    const uint64_t t1 = n1c_now_ns();
+    if (t1 >= t0) dma_telemetry_note_cpu_copy_ns(t1 - t0);
     return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
-                              uint64_t vramMc, uint64_t boSize,
-                              const TransferPlan &plan, bool vramToSys) {
-    if (!gIoAccelStageLock) return kIOReturnNotReady;
-    ScopedLock stageLk(gIoAccelStageLock);
-
-    uint64_t stageMc = 0ull;
-    IOReturn kr = ensure_paging_stage_locked(ctx, &stageMc);
+IOReturn sdma_paged_transfer(BringupContext &ctx, const PagingIovaLease &lease,
+                             uint64_t vramMc, uint64_t boSize,
+                             const TransferPlan &plan, bool vramToSys) {
+    (void)boSize;
+    if (!lease.rec || !lease.rec->dma.valid()) return kIOReturnBadArgument;
+    IOReturn kr = ensure_gart_paging_arena(ctx);
     if (kr != kIOReturnSuccess) return kr;
 
+    const bool allowWarm = !lease.transient && (lease.rec->boKey != 0ull);
     const uint64_t maxChunkBytes = static_cast<uint64_t>(kStageMaxPages - 1u) * kPage;
+
     if (plan.bulkLinear) {
         uint64_t off = 0ull;
         while (off < plan.totalBytes) {
@@ -1378,24 +2020,42 @@ IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
             if (chunk > maxChunkBytes) chunk = maxChunkBytes;
             if (chunk > kSDMACopyLinearMaxBytes) chunk = kSDMACopyLinearMaxBytes;
 
-            uint32_t nPages = 0u, pgOff = 0u;
-            kr = map_md_slice_to_gart(ctx, md, off, chunk, stageMc,
-                                      gIoAccelStagePages, &nPages, &pgOff);
+            const uint64_t alignedOff = off & ~static_cast<uint64_t>(kPage - 1ull);
+            const uint32_t pageOff    = static_cast<uint32_t>(off - alignedOff);
+            const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + chunk) >> kPageShift);
+
+            garnet_dma::GartSlotAcquire acq {};
+            kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                           nPages, allowWarm, &acq);
             if (kr != kIOReturnSuccess) return kr;
 
-            const uint64_t sysMc = stageMc + pgOff;
+            uint32_t pgOff = 0u;
+            kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, off, chunk, &pgOff);
+            if (kr != kIOReturnSuccess) {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.release(acq.slotIndex, false);
+                return kr;
+            }
+
+            const uint64_t sysMc = acq.slotMc + pgOff;
             const uint64_t src = vramToSys ? (vramMc + off) : sysMc;
             const uint64_t dst = vramToSys ? sysMc : (vramMc + off);
+            const uint64_t t0 = n1c_now_ns();
             kr = n1c_sdma_copy_locked(ctx, src, dst, static_cast<uint32_t>(chunk), 2000000ull);
-            unmap_gart_slice(ctx, stageMc, nPages);
+            const uint64_t t1 = n1c_now_ns();
+            if (kr == kIOReturnSuccess && t1 >= t0) {
+                dma_telemetry_note_sdma_copy_ns(t1 - t0);
+            }
+            {
+                ScopedLock sl(gGartSlotLock);
+                gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+            }
             if (kr != kIOReturnSuccess) return kr;
             off += chunk;
         }
         return kIOReturnSuccess;
     }
 
-    // Stride-mismatch row-batched copy: map up to maxChunkBytes of consecutive sysmem rows
-    // per GART window setup and issue SDMA linear copy per row.
     const uint32_t rowsPerBatch = (plan.surfBpr > 0u && maxChunkBytes >= plan.surfBpr)
                                       ? static_cast<uint32_t>(maxChunkBytes / plan.surfBpr)
                                       : 1u;
@@ -1405,24 +2065,58 @@ IOReturn sdma_staged_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
         if (batch > rowsPerBatch) batch = rowsPerBatch;
         const uint64_t sysBase = static_cast<uint64_t>(row) * plan.surfBpr;
         const uint64_t sysSpan = static_cast<uint64_t>(batch) * plan.surfBpr;
+        const uint64_t alignedOff = sysBase & ~static_cast<uint64_t>(kPage - 1ull);
+        const uint32_t pageOff    = static_cast<uint32_t>(sysBase - alignedOff);
+        const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + sysSpan) >> kPageShift);
 
-        uint32_t nPages = 0u, pgOff = 0u;
-        kr = map_md_slice_to_gart(ctx, md, sysBase, sysSpan, stageMc,
-                                  gIoAccelStagePages, &nPages, &pgOff);
+        garnet_dma::GartSlotAcquire acq {};
+        kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                       nPages, allowWarm, &acq);
         if (kr != kIOReturnSuccess) return kr;
 
-        for (uint32_t r = 0u; r < batch; ++r) {
-            const uint64_t vRow = vramMc + static_cast<uint64_t>(row + r) * plan.vramPitch;
-            const uint64_t sRow = stageMc + pgOff + static_cast<uint64_t>(r) * plan.surfBpr;
-            const uint64_t src = vramToSys ? vRow : sRow;
-            const uint64_t dst = vramToSys ? sRow : vRow;
-            kr = n1c_sdma_copy_locked(ctx, src, dst, plan.rowBytes, 2000000ull);
-            if (kr != kIOReturnSuccess) {
-                unmap_gart_slice(ctx, stageMc, nPages);
-                return kr;
-            }
+        SDMALinearCopyOp *slotOps = ensure_slot_batch_ops(acq.slotIndex);
+        if (!slotOps) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            return kIOReturnNoMemory;
         }
-        unmap_gart_slice(ctx, stageMc, nPages);
+
+        uint32_t pgOff = 0u;
+        kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, sysBase, sysSpan, &pgOff);
+        if (kr != kIOReturnSuccess) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            return kr;
+        }
+
+        const uint64_t t0 = n1c_now_ns();
+        uint32_t r = 0u;
+        while (r < batch) {
+            uint32_t chunk = batch - r;
+            if (chunk > kStageBatchOpsCap) chunk = kStageBatchOpsCap;
+            for (uint32_t i = 0u; i < chunk; ++i) {
+                const uint32_t rowOff = r + i;
+                const uint64_t vRow = vramMc + static_cast<uint64_t>(row + rowOff) * plan.vramPitch;
+                const uint64_t sRow = acq.slotMc + pgOff + static_cast<uint64_t>(rowOff) * plan.surfBpr;
+                slotOps[i] = SDMALinearCopyOp{
+                    vramToSys ? vRow : sRow,
+                    vramToSys ? sRow : vRow,
+                    plan.rowBytes,
+                };
+            }
+            kr = n1c_sdma_copy_batch_locked(ctx, slotOps, chunk, 2000000ull);
+            if (kr != kIOReturnSuccess) break;
+            r += chunk;
+        }
+        const uint64_t t1 = n1c_now_ns();
+        if (kr == kIOReturnSuccess && t1 >= t0) {
+            dma_telemetry_note_sdma_copy_ns(t1 - t0);
+        }
+        {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+        }
+        if (kr != kIOReturnSuccess) return kr;
         row += batch;
     }
     return kIOReturnSuccess;
@@ -1435,7 +2129,13 @@ struct PagingSnap {
     uint64_t            size        { 0ull };
     uint32_t            vram_pitch  { 0u };
     uint32_t            surf_bpr    { 0u };
+    uint32_t            width       { 0u };
     uint32_t            height      { 0u };
+    uint32_t            plane_count { 1u };
+    uint8_t             swizzle_mode{ kSwizzleLinear };
+    uint8_t             bpe         { 4u };
+    bool                dcc         { false };
+    uint8_t             dcc_max_block{ kDccMaxBlock256B };
     bool                vis         { false };
     bool                gpu_dirty   { false };
     bool                vram_valid  { false };
@@ -1473,28 +2173,414 @@ struct PagingSnap {
     }
 };
 
-void wait_producer_bounded(const PagingSnap &sn) {
-    if (n1c_hung()) return;
-    bool waitedTimeline = false;
-    if (sn.prod_sess != 0ull && sn.prod_synch != 0u && sn.prod_val != 0ull && gTimelineMgr.isReady()) {
+constexpr uint64_t kScanoutProducerWaitNs = 16ull * 1000000ull; // 1 vblank (~16 ms) cap
+
+IOReturn wait_producer_bounded(const PagingSnap &sn, uint64_t timeoutNs = kProducerWaitTimeoutNs) {
+    if (n1c_hung()) return kIOReturnSuccess;
+    const bool hasTimeline = (sn.prod_sess != 0ull && sn.prod_synch != 0u &&
+                              sn.prod_val != 0ull && gTimelineMgr.isReady());
+    int32_t tlRc = kIoSuccess;
+    if (hasTimeline) {
         rdna4n_timeline_wait_in win {};
         rdna4n_timeline_wait_out wout {};
         win.handle = sn.prod_synch;
         win.target_value = sn.prod_val;
-        win.timeout_ns = kProducerWaitTimeoutNs;
+        win.timeout_ns = timeoutNs;
         const kern_return_t wkr = gTimelineMgr.waitSync(sn.prod_sess, win, &wout);
-        if (wkr == kIOReturnSuccess) {
-            waitedTimeline = true;
+        tlRc = static_cast<int32_t>(wkr);
+        if (wkr == kIOReturnSuccess || wkr == kIOReturnTimeout) {
+            return wkr;
         }
     }
-    if (!waitedTimeline) {
-        if (sn.prod_gfx > gfx_seq_read()) {
-            (void)wait_gfx_seq(sn.prod_gfx, kProducerWaitTimeoutNs, nullptr);
+    const bool needGfx = (sn.prod_gfx > gfx_seq_read());
+    const int32_t gfxRc = needGfx
+        ? static_cast<int32_t>(wait_gfx_seq(sn.prod_gfx, timeoutNs, nullptr))
+        : kIoSuccess;
+    if (needGfx && gfxRc != kIoSuccess) {
+        return static_cast<IOReturn>(producer_wait_result(false, hasTimeline, tlRc, true, gfxRc, false, kIoSuccess));
+    }
+    const bool needKcq = (sn.prod_kcq > kcq_seq_read());
+    const int32_t kcqRc = needKcq
+        ? static_cast<int32_t>(kcq_wait(sn.prod_kcq, timeoutNs, nullptr))
+        : kIoSuccess;
+    return static_cast<IOReturn>(
+        producer_wait_result(false, hasTimeline, tlRc, needGfx, gfxRc, needKcq, kcqRc));
+}
+
+void wait_publish_dirty_quiesce_unlocked(GarnetSharedVramBo *bo) {
+    if (!bo) return;
+    // Bounded wait for an in-flight PUBLISH_WRITE dirtyLevel() seed bump to finish.
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (__atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE) == 0u || n1c_hung()) {
+            return;
         }
-        if (sn.prod_kcq > kcq_seq_read()) {
-            (void)kcq_wait(sn.prod_kcq, kProducerWaitTimeoutNs, nullptr);
+        IODelay(50u);
+    }
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (__atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE) == 0u || n1c_hung()) {
+            return;
+        }
+        IOSleep(1);
+    }
+}
+
+bool tiled_scanout_enabled() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-tiled-scanout", &arg, sizeof(arg));
+    return tiled_scanout_boot_enabled(present, arg);
+}
+
+bool dcc_scanout_enabled() {
+    return tiled_scanout_enabled() && display_vm_dcc_scanout_enabled();
+}
+
+// Program the dedicated VMID 0 GART DCC window with VRAM-only PTE.DCC=1 entries
+// so kernel SDMA7 COPY_TILED_SUB_WINDOW can decompress (READ_CM=2) or write
+// uncompressed DCC (WRITE_CM=2) without touching SysMem with PTE.DCC=1.
+// Caller MUST hold gDccGartLock (strictly outside gGartSlotLock and Ranks 0..4).
+IOReturn map_vram_dcc_gart_window_locked(BringupContext &ctx, uint64_t vramMc,
+                                         uint64_t sizeBytes, uint32_t *outMappedPages) {
+    if (outMappedPages) *outMappedPages = 0u;
+    if (!ctx.dev || !ctx.gmc.inited || gDccGartBaseMc == 0ull || gDccGartBytes == 0ull) {
+        return kIOReturnNotReady;
+    }
+    const uint64_t alignedSize = align_up_page(sizeBytes);
+    if (alignedSize == 0ull || alignedSize > gDccGartBytes ||
+        (vramMc & (kTiled64kAlign - 1ull)) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    if (!garnetdispvm::vram_range_ok(vramMc, alignedSize, ctx.gmc.vram_start, ctx.gmc.real_vram_size)) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t nPages = static_cast<uint32_t>(alignedSize >> kPageShift);
+    const uint64_t firstPte = (gDccGartBaseMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(nPages) * 8ull)) {
+        return kIOReturnNoSpace;
+    }
+    constexpr uint64_t kVramDccRwPte =
+        PTEFlags::VALID | PTEFlags::READABLE | PTEFlags::WRITEABLE |
+        PTEFlags::IS_PTE | PTEFlags::DCC_GFX12;
+    for (uint32_t i = 0u; i < nPages; ++i) {
+        uint64_t walkerPa = 0ull;
+        if (!garnetdispvm::vram_mc_to_walker_pa(
+                vramMc + static_cast<uint64_t>(i) * kPage,
+                ctx.gmc.vram_start, ctx.gmc.real_vram_size, ctx.gmc.vram_base_offset, &walkerPa)) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t pte = (walkerPa & garnetdispvm::kPteAddrMask) | kVramDccRwPte;
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
+    }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    if (fl != kIOReturnSuccess) return fl;
+    if (outMappedPages) *outMappedPages = nPages;
+    return kIOReturnSuccess;
+}
+
+void unmap_vram_dcc_gart_window_locked(BringupContext &ctx, uint32_t mappedPages) {
+    if (!ctx.dev || !ctx.gmc.inited || gDccGartBaseMc == 0ull || mappedPages == 0u) return;
+    const uint64_t firstPte = (gDccGartBaseMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(mappedPages) * 8ull)) return;
+    for (uint32_t i = 0u; i < mappedPages; ++i) {
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, 0ull);
+    }
+    if (n1c_hung()) return;
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (gfxGuard.ok()) {
+        ScopedLock tlb(gTlbLock);
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+        (void)gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    }
+}
+
+// Lazily allocate a dedicated 4 KiB zeroed SysMem page and map all 256 pages of
+// gDccZeroLinearMc (1 MiB) strictly read-only to it for SDMA7 WRITE_CM=2 DCC zeroing.
+// Caller MUST hold gDccGartLock (strictly outside gGartSlotLock and Ranks 0..4).
+IOReturn ensure_dcc_zero_source_locked(BringupContext &ctx) {
+    if (!ctx.dev || !ctx.gmc.inited || gDccZeroLinearMc == 0ull) return kIOReturnNotReady;
+    if (gDccZeroPteValid && gDccZeroPage.bus != 0ull) return kIOReturnSuccess;
+    if (gDccZeroPage.bus == 0ull) {
+        SysMem page {};
+        const IOReturn akr = sysmem_alloc(page, kPage, kPage);
+        if (akr != kIOReturnSuccess || !page.cpu || page.bus == 0ull) {
+            sysmem_free(page);
+            return (akr != kIOReturnSuccess) ? akr : kIOReturnNoMemory;
+        }
+        bzero(page.cpu, kPage);
+        sysmem_wmb();
+        gDccZeroPage = page;
+    }
+    constexpr uint32_t kZeroPages = static_cast<uint32_t>(kDccZeroLinearBytes >> kPageShift);
+    const uint64_t firstPte = (gDccZeroLinearMc - ctx.gmc.gart_start) >> kPageShift;
+    const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+    if (!bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(kZeroPages) * 8ull)) {
+        return kIOReturnNoSpace;
+    }
+    constexpr uint64_t kRoZeroFlags =
+        PTEFlags::VALID | PTEFlags::SYSTEM | PTEFlags::SNOOPED |
+        PTEFlags::READABLE | PTEFlags::IS_PTE | PTEFlags::MTYPE_GFX12_UC;
+    const uint64_t roZeroPte = (gDccZeroPage.bus & ~0xFFFULL) | kRoZeroFlags;
+    for (uint32_t i = 0u; i < kZeroPages; ++i) {
+        WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, roZeroPte);
+    }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*ctx.dev);
+    const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    if (fl != kIOReturnSuccess) return fl;
+    gDccZeroPteValid = true;
+    return kIOReturnSuccess;
+}
+
+void clear_dcc_zero_source_locked(BringupContext &ctx, bool freePage) {
+    bool tlbOk = !gDccZeroPteValid;
+    if (ctx.dev && ctx.gmc.inited && gDccZeroLinearMc != 0ull && gDccZeroPteValid) {
+        constexpr uint32_t kZeroPages = static_cast<uint32_t>(kDccZeroLinearBytes >> kPageShift);
+        const uint64_t firstPte = (gDccZeroLinearMc - ctx.gmc.gart_start) >> kPageShift;
+        const uint64_t pteByteOff = ctx.gmc.gart_pt_vram_offset + firstPte * 8ull;
+        if (bar0_range_ok(*ctx.dev, pteByteOff, static_cast<uint64_t>(kZeroPages) * 8ull)) {
+            for (uint32_t i = 0u; i < kZeroPages; ++i) {
+                WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, 0ull);
+            }
+            if (!n1c_hung()) {
+                ScopedGfxOffGuard gfxGuard(*ctx.dev);
+                if (gfxGuard.ok()) {
+                    ScopedLock tlb(gTlbLock);
+                    storeFence();
+                    (void)gmc_hdp_flush(*ctx.dev);
+                    tlbOk = (gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u) ==
+                             kIOReturnSuccess);
+                }
+            }
         }
     }
+    gDccZeroPteValid = false;
+    if (freePage && tlbOk && !n1c_hung() && gDccZeroPage.bus != 0ull) {
+        sysmem_free(gDccZeroPage);
+        gDccZeroPage = SysMem {};
+    }
+}
+
+// Coherently zero a 64 KiB-aligned GFX12 Inline DCC VRAM BO via SDMA7
+// COPY_TILED_SUB_WINDOW (WRITE_CM=2, format-agnostic uncompressed DCC metadata)
+// over the dedicated PTE.DCC=1 VMID 0 GART window. Never uses CP_DMA (which
+// ignores PTE.D on GFX12) or PTE.DCC=0 linear SDMA fills.
+IOReturn bo_zero_sdma7_dcc_unlocked(uint64_t gpuMc, uint64_t sizeBytes, uint8_t dccMaxBlock) {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.inited || !gCtx->sdma.instance[0].inited ||
+        !gCtx->sdma.instance[0].enabled || gCtx->sdma.instance[0].dma_unconfirmed) {
+        return kIOReturnNotReady;
+    }
+    if (n1c_hung()) return kIOReturnAborted;
+    if (dccMaxBlock != kDccMaxBlock128B && dccMaxBlock != kDccMaxBlock256B) {
+        return kIOReturnBadArgument;
+    }
+    ensure_locks();
+    IOReturn kr = ensure_gart_paging_arena(*gCtx);
+    if (kr != kIOReturnSuccess) return kr;
+    if (!gDccGartLock || gDccGartBaseMc == 0ull || gDccZeroLinearMc == 0ull) {
+        return kIOReturnNotReady;
+    }
+
+    DccZeroPlan plan {};
+    if (!plan_sdma7_dcc_zero(sizeBytes, gDccGartBytes, &plan)) {
+        return kIOReturnBadArgument;
+    }
+
+    IOLockLock(gDccGartLock);
+    kr = ensure_dcc_zero_source_locked(*gCtx);
+    if (kr != kIOReturnSuccess) {
+        IOLockUnlock(gDccGartLock);
+        return kr;
+    }
+    uint32_t mappedPages = 0u;
+    kr = map_vram_dcc_gart_window_locked(*gCtx, gpuMc, sizeBytes, &mappedPages);
+    if (kr != kIOReturnSuccess) {
+        IOLockUnlock(gDccGartLock);
+        return kr;
+    }
+
+    IOReturn rc = kIOReturnSuccess;
+    if (plan.bulkWidthPx != 0u && plan.bulkHeightPx != 0u) {
+        for (uint32_t y = 0u; y < plan.bulkHeightPx; y += plan.bulkStripHeightPx) {
+            SDMATiledSubWindowOp op {};
+            op.tiled_mc                 = gDccGartBaseMc;
+            op.linear_mc                = gDccZeroLinearMc;
+            op.tiled_x                  = 0u;
+            op.tiled_y                  = y;
+            op.tiled_width              = plan.bulkWidthPx;
+            op.tiled_height             = plan.bulkHeightPx;
+            op.linear_x                 = 0u;
+            op.linear_y                 = 0u;
+            op.linear_pitch_px          = plan.bulkWidthPx;
+            op.linear_slice_pitch_px    = plan.bulkWidthPx * plan.bulkStripHeightPx;
+            op.copy_width               = plan.bulkWidthPx;
+            op.copy_height              = plan.bulkStripHeightPx;
+            op.bpe                      = 4u;
+            op.swizzle_mode             = kSDMA7Sw64k2d;
+            op.detile                   = false;
+            op.dcc                      = true;
+            op.dcc_max_compressed_block = dccMaxBlock;
+            op.dcc_data_format          = kSDMA7ColorFmtInvalid; // WRITE_CM=2: uncompressed DCC metadata
+            rc = n1c_sdma_copy_tiled_locked(*gCtx, op, 2000000ull);
+            if (rc != kIOReturnSuccess) break;
+        }
+    }
+    if (rc == kIOReturnSuccess && plan.tailWidthPx != 0u && plan.tailHeightPx != 0u) {
+        SDMATiledSubWindowOp op {};
+        op.tiled_mc                 = gDccGartBaseMc + plan.tailByteOffset;
+        op.linear_mc                = gDccZeroLinearMc;
+        op.tiled_x                  = 0u;
+        op.tiled_y                  = 0u;
+        op.tiled_width              = plan.tailWidthPx;
+        op.tiled_height             = plan.tailHeightPx;
+        op.linear_x                 = 0u;
+        op.linear_y                 = 0u;
+        op.linear_pitch_px          = plan.tailWidthPx;
+        op.linear_slice_pitch_px    = plan.tailWidthPx * plan.tailHeightPx;
+        op.copy_width               = plan.tailWidthPx;
+        op.copy_height              = plan.tailHeightPx;
+        op.bpe                      = 4u;
+        op.swizzle_mode             = kSDMA7Sw64k2d;
+        op.detile                   = false;
+        op.dcc                      = true;
+        op.dcc_max_compressed_block = dccMaxBlock;
+        op.dcc_data_format          = kSDMA7ColorFmtInvalid; // WRITE_CM=2: uncompressed DCC metadata
+        rc = n1c_sdma_copy_tiled_locked(*gCtx, op, 2000000ull);
+    }
+
+    if (mappedPages != 0u) {
+        unmap_vram_dcc_gart_window_locked(*gCtx, mappedPages);
+    }
+    IOLockUnlock(gDccGartLock);
+    return rc;
+}
+
+IOReturn sdma_paged_tiled_transfer(BringupContext &ctx, const PagingIovaLease &lease,
+                                   const PagingSnap &sn, bool vramToSys) {
+    if (!lease.rec || !lease.rec->dma.valid() || !sn.md) return kIOReturnNotReady;
+    if (sn.swizzle_mode != kSwizzle64k2d || (sn.bpe != 4u && sn.bpe != 8u)) {
+        return kIOReturnBadArgument;
+    }
+    if (sn.width < kTiledMinDimPx || sn.height < kTiledMinDimPx ||
+        sn.width > kMaxSurfaceDim || sn.height > kMaxSurfaceDim ||
+        sn.surf_bpr == 0u || (sn.surf_bpr % sn.bpe) != 0u ||
+        (sn.gpu_mc & (kTiled64kAlign - 1ull)) != 0ull) {
+        return kIOReturnBadArgument;
+    }
+    const uint32_t linearPitchPx = sn.surf_bpr / sn.bpe;
+    if (linearPitchPx < sn.width || linearPitchPx > 65536u) {
+        return kIOReturnBadArgument;
+    }
+    const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
+    const uint64_t totalSysBytes = static_cast<uint64_t>(sn.surf_bpr) * static_cast<uint64_t>(sn.height);
+    if (mdLen < totalSysBytes) {
+        return kIOReturnBadArgument;
+    }
+
+    IOReturn kr = ensure_gart_paging_arena(ctx);
+    if (kr != kIOReturnSuccess) return kr;
+
+    const bool useDcc = sn.dcc;
+    uint64_t tiledAddrMc = sn.gpu_mc;
+    uint32_t dccMappedPages = 0u;
+    bool dccLockHeld = false;
+    if (useDcc) {
+        if (!gDccGartLock || gDccGartBaseMc == 0ull) return kIOReturnNotReady;
+        IOLockLock(gDccGartLock);
+        dccLockHeld = true;
+        kr = map_vram_dcc_gart_window_locked(ctx, sn.gpu_mc, sn.size, &dccMappedPages);
+        if (kr != kIOReturnSuccess) {
+            IOLockUnlock(gDccGartLock);
+            return kr;
+        }
+        tiledAddrMc = gDccGartBaseMc;
+    }
+
+    auto cleanupDcc = [&]() {
+        if (dccLockHeld) {
+            if (dccMappedPages != 0u) {
+                unmap_vram_dcc_gart_window_locked(ctx, dccMappedPages);
+                dccMappedPages = 0u;
+            }
+            IOLockUnlock(gDccGartLock);
+            dccLockHeld = false;
+        }
+    };
+
+    const bool allowWarm = !lease.transient && (lease.rec->boKey != 0ull);
+    const uint64_t maxChunkBytes = static_cast<uint64_t>(kStageMaxPages - 1u) * kPage;
+    if (maxChunkBytes < sn.surf_bpr) { cleanupDcc(); return kIOReturnNoMemory; }
+    const uint32_t rowsPerBatch = static_cast<uint32_t>(maxChunkBytes / sn.surf_bpr);
+    if (rowsPerBatch == 0u) { cleanupDcc(); return kIOReturnNoMemory; }
+
+    uint32_t row = 0u;
+    while (row < sn.height) {
+        uint32_t batch = sn.height - row;
+        if (batch > rowsPerBatch) batch = rowsPerBatch;
+        const uint64_t sysBase = static_cast<uint64_t>(row) * sn.surf_bpr;
+        const uint64_t sysSpan = static_cast<uint64_t>(batch) * sn.surf_bpr;
+        const uint64_t alignedOff = sysBase & ~static_cast<uint64_t>(kPage - 1ull);
+        const uint32_t pageOff    = static_cast<uint32_t>(sysBase - alignedOff);
+        const uint32_t nPages     = static_cast<uint32_t>(align_up_page(pageOff + sysSpan) >> kPageShift);
+
+        garnet_dma::GartSlotAcquire acq {};
+        kr = acquire_gart_slot_bounded(lease.rec->boKey, lease.rec->mdKey, alignedOff,
+                                       nPages, allowWarm, &acq);
+        if (kr != kIOReturnSuccess) { cleanupDcc(); return kr; }
+
+        uint32_t pgOff = 0u;
+        kr = program_gart_slot_from_iova(ctx, acq, lease.rec->dma, sysBase, sysSpan, &pgOff);
+        if (kr != kIOReturnSuccess) {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, false);
+            cleanupDcc();
+            return kr;
+        }
+
+        SDMATiledSubWindowOp op {};
+        op.tiled_mc                 = tiledAddrMc;
+        op.linear_mc                = acq.slotMc + pgOff;
+        op.tiled_x                  = 0u;
+        op.tiled_y                  = row;
+        op.tiled_width              = sn.width;
+        op.tiled_height             = sn.height;
+        op.linear_x                 = 0u;
+        op.linear_y                 = 0u;
+        op.linear_pitch_px          = linearPitchPx;
+        op.linear_slice_pitch_px    = linearPitchPx * batch;
+        op.copy_width               = sn.width;
+        op.copy_height              = batch;
+        op.bpe                      = sn.bpe;
+        op.swizzle_mode             = kSDMA7Sw64k2d;
+        op.detile                   = vramToSys;
+        op.dcc                      = useDcc;
+        op.dcc_max_compressed_block = sn.dcc_max_block;
+        op.dcc_data_format          = kSDMA7ColorFmtInvalid; // Format-agnostic uncompressed DCC metadata (WRITE_CM=2) on pageon; READ_CM=2 decompress on pageoff.
+
+        const uint64_t t0 = n1c_now_ns();
+        kr = n1c_sdma_copy_tiled_locked(ctx, op, 2000000ull);
+        const uint64_t t1 = n1c_now_ns();
+        if (kr == kIOReturnSuccess && t1 >= t0) {
+            dma_telemetry_note_sdma_copy_ns(t1 - t0);
+        }
+        {
+            ScopedLock sl(gGartSlotLock);
+            gGartSlots.release(acq.slotIndex, allowWarm && kr == kIOReturnSuccess && !n1c_hung());
+        }
+        if (kr != kIOReturnSuccess) { cleanupDcc(); return kr; }
+        row += batch;
+    }
+    cleanupDcc();
+    return kIOReturnSuccess;
 }
 
 IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *outDidTransfer) {
@@ -1502,6 +2588,8 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (!gCtx || !gCtx->dev || !sn.bo || !sn.md || sn.size == 0ull) {
         return kIOReturnNotReady;
     }
+    ensure_locks();
+
     const bool sdmaReady = gCtx->sdma.instance[0].inited &&
                            gCtx->sdma.instance[0].enabled &&
                            !gCtx->sdma.instance[0].dma_unconfirmed;
@@ -1513,25 +2601,58 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (act == PagingAction::kSkipNoOp) return kIOReturnSuccess;
     if (act == PagingAction::kFailClosed) return kIOReturnAborted;
 
+    const uint64_t boKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sn.bo));
     const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
-    const TransferPlan plan = plan_paging_transfer(sn.vram_pitch, sn.surf_bpr, sn.height, sn.size, mdLen);
-    if (!plan.ok) return kIOReturnBadArgument;
 
-    // Wire IOMemoryDescriptor strictly OUTSIDE gResRegLock and Ranks 0..4.
-    const IOReturn prepRc = sn.md->prepare(kIODirectionInOut);
-    if (prepRc != kIOReturnSuccess) return prepRc;
-
-    IOReturn xferRc = kIOReturnError;
-    if (act == PagingAction::kSdmaTransfer) {
-        xferRc = sdma_staged_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
-        if (xferRc != kIOReturnSuccess && sn.vis) {
-            xferRc = bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+    if (sn.swizzle_mode == kSwizzle64k2d) {
+        // 2D-tiled surfaces require SDMA7 COPY_TILED_SUB_WINDOW hardware detile/tile;
+        // never fall back to raw linear BAR0 memcpy.
+        if (act != PagingAction::kSdmaTransfer) {
+            if (vramToSys) dma_telemetry_note_readback(false, false);
+            return kIOReturnNotReady;
         }
-    } else if (act == PagingAction::kBar0Fallback) {
-        xferRc = bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+        PagingIovaLease lease {};
+        IOReturn xferRc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
+        if (xferRc == kIOReturnSuccess) {
+            xferRc = sdma_paged_tiled_transfer(*gCtx, lease, sn, vramToSys);
+            release_paging_iova(lease, n1c_hung());
+        }
+        if (vramToSys) dma_telemetry_note_readback(xferRc == kIOReturnSuccess, false);
+        if (xferRc == kIOReturnSuccess && outDidTransfer) {
+            *outDidTransfer = true;
+        }
+        return xferRc;
     }
 
-    sn.md->complete(kIODirectionInOut);
+    const TransferPlan plan = plan_paging_transfer(
+        sn.vram_pitch, sn.surf_bpr, sn.height, sn.size, mdLen, sn.plane_count);
+    if (!plan.ok) return kIOReturnBadArgument;
+
+    // Fast path: persistent bounded-LRU IOVA + concurrent multi-slot VMID 0 GART + SDMA0
+    // (zero staging bounce buffer, zero CPU copy, strictly outside Ranks 0..4).
+    if (act == PagingAction::kSdmaTransfer) {
+        PagingIovaLease lease {};
+        IOReturn rc = acquire_paging_iova(boKey, sn.md, mdLen, &lease);
+        if (rc == kIOReturnSuccess) {
+            rc = sdma_paged_transfer(*gCtx, lease, sn.gpu_mc, sn.size, plan, vramToSys);
+            release_paging_iova(lease, n1c_hung());
+        }
+        if (rc == kIOReturnSuccess) {
+            if (vramToSys) dma_telemetry_note_readback(true, false);
+            if (outDidTransfer) *outDidTransfer = true;
+            return kIOReturnSuccess;
+        }
+        if (!sn.vis) {
+            if (vramToSys) dma_telemetry_note_readback(false, false);
+            return rc;
+        }
+    }
+
+    // Emergency BAR0 fallback guardrail (CPU bounce, preserved permanently).
+    const IOReturn xferRc = with_paging_descriptor(*sn.md, vramToSys, kIODirectionOut, kIODirectionIn, [&]() -> IOReturn {
+        return bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+    });
+    if (vramToSys) dma_telemetry_note_readback(xferRc == kIOReturnSuccess, true);
     if (xferRc == kIOReturnSuccess && outDidTransfer) {
         *outDidTransfer = true;
     }
@@ -1614,15 +2735,35 @@ void extract_res_ptrs_locked(void *resSelf, void **outSm, void **outMd, void **o
 // Returns kIOReturnSuccess on allocation/alias, kIOReturnNoResources if gVmTable is full,
 // or another error on VRAM OOM / SDMA zero failure.
 IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes,
-                                 uint64_t allocBytes, GarnetSharedVramBo **outCallerBo) {
+                                 uint64_t allocBytes, GarnetSharedVramBo **outCallerBo,
+                                 uint64_t alignBytes = kVramPageSize,
+                                 uint8_t swizzleMode = kSwizzleLinear,
+                                 uint8_t bpe = 4u,
+                                 bool dcc = false,
+                                 uint8_t dccMaxBlock = kDccMaxBlock256B,
+                                 uint32_t width = 0u,
+                                 uint32_t height = 0u,
+                                 uint32_t vramPitch = 0u) {
     if (outCallerBo) *outCallerBo = nullptr;
     if (!vmSelf || !gCtx || !gCtx->dev || !gCtx->gmc.inited || !gResRegLock) {
         return kIOReturnNotReady;
     }
-    allocBytes = align_up_page(allocBytes);
+    if (alignBytes < kVramPageSize || (alignBytes & (alignBytes - 1ull)) != 0ull) {
+        alignBytes = kVramPageSize;
+    }
+    if (alignBytes >= kDcc256kAlign) {
+        allocBytes = align_up_256k(allocBytes);
+    } else if (alignBytes >= kTiled64kAlign) {
+        allocBytes = align_up_64k(allocBytes);
+    } else {
+        allocBytes = align_up_page(allocBytes);
+    }
     if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
         return kIOReturnBadArgument;
     }
+
+    const uint64_t callerUid = current_proc_uid();
+    const int32_t callerPid = proc_selfpid();
 
     // Fast path: check if another thread / earlier allocPhysical already created a BO for vmSelf.
     {
@@ -1630,6 +2771,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
             if (ve->bo != nullptr) {
                 GarnetSharedVramBo *existing = ve->bo;
+                if (!same_proc_uid(existing->owner_uid, callerUid)) {
+                    existing->was_shared = true;
+                }
                 if (storageRes) {
                     if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                         if (se->bo != existing) {
@@ -1640,6 +2784,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                             }
                         }
                         if (!se->vm_self) se->vm_self = vmSelf;
+                        if (se->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(se->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                existing->display_index = di;
+                                existing->primary_plane = (di == 0u);
+                            }
+                        }
                     }
                 }
                 if (clientRes && clientRes != storageRes) {
@@ -1647,6 +2799,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                         if (!ce->bo) {
                             retain_bo(existing);
                             ce->bo = existing;
+                        }
+                        if (ce->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                existing->display_index = di;
+                                existing->primary_plane = (di == 0u);
+                            }
                         }
                     }
                 }
@@ -1661,51 +2821,169 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     const bool fullBar = rdna4rebar::is_full_bar_aperture(
         gCtx->dev->bar0Size, gCtx->dev->vramLimit);
-    const bool isScanout = false; // Non-scanout IOSurface BOs; WS _disp stays on rdna4scan.
+    const bool isScanout = false; // DisplayPipe zero-copy scanout BOs use the dedicated scanout allocator.
+    const bool effDcc = (swizzleMode == kSwizzle64k2d) && dcc;
+    const uint64_t slabBytes = ioaccel_slab_alloc_bytes(allocBytes);
 
     VRAMAllocation vramAlloc {};
     bool allocatedVis = false;
-    {
-        ScopedLock vp(gVramPoolLock);
-        deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-        const uint64_t visFree = gCtx->gmc.vram_alloc.is_inited()
-                                     ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
-        const uint64_t hiFree  = gCtx->gmc.vram_alloc_hi.is_inited()
-                                     ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
-        const VramPoolChoice choice = choose_vram_pool(fullBar, isScanout, visFree, hiFree, allocBytes);
-        bool ok = false;
-        if (choice == VramPoolChoice::kVisible && gCtx->gmc.vram_alloc.is_inited()) {
-            ok = gCtx->gmc.vram_alloc.alloc(allocBytes, kVramPageSize, &vramAlloc);
-            if (ok) {
-                const uint64_t consoleMc   = gCtx->gmc.vram_start;
-                const uint64_t consoleSize = rdna4rebar::kVisAllocOffset;
-                const uint32_t consoleHi   = static_cast<uint32_t>(gCtx->gmc.vram_start >> 32);
-                if (!visible_console_hi_ok(vramAlloc.gpu_va, vramAlloc.size,
-                                           consoleMc, consoleSize, consoleHi)) {
-                    gCtx->gmc.vram_alloc.free(vramAlloc);
-                    vramAlloc = VRAMAllocation {};
-                    ok = false;
-                } else {
+    bool needsZero = true;
+    for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+        uint64_t waitGfx = 0ull, waitKcq = 0ull;
+        {
+            ScopedLock vp(gVramPoolLock);
+            const uint64_t gfxR = gfx_seq_read();
+            const uint64_t kcqR = kcq_seq_read();
+            deferred_frees_drain_locked(gfxR, kcqR);
+            drain_zero_quarantine_locked();
+            if (n1c_hung()) {
+                gRecyclePool.discard_on_hang();
+                gZeroQuarantine.discard_on_hang();
+                return kIOReturnAborted;
+            }
+
+            const uint64_t visFree = gCtx->gmc.vram_alloc.is_inited()
+                                         ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
+            const uint64_t hiFree  = gCtx->gmc.vram_alloc_hi.is_inited()
+                                         ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
+            const uint64_t consoleMc   = gCtx->gmc.vram_start;
+            const uint64_t consoleSize = (gCtx->dev->vramBase <= 0xFFFFFFFFFFFFFFFFull - rdna4rebar::kVisAllocOffset)
+                                             ? (gCtx->dev->vramBase + rdna4rebar::kVisAllocOffset)
+                                             : rdna4rebar::kVisAllocOffset;
+            const uint64_t visSpan     = (gCtx->gmc.visible_vram_size != 0ull)
+                                             ? gCtx->gmc.visible_vram_size
+                                             : gCtx->dev->vramLimit;
+
+            auto tryRecyclePool = [&](VramPoolChoice pool) -> bool {
+                if (pool == VramPoolChoice::kNone) return false;
+                const bool wantVis = (pool == VramPoolChoice::kVisible);
+                PurePooledVram hit {};
+                if (!gRecyclePool.acquire_same_owner(callerUid, callerPid, wantVis,
+                                                     allocBytes, gfxR, kcqR, &hit)) {
+                    return false;
+                }
+                if ((hit.gpuVa & (alignBytes - 1ull)) != 0ull) {
+                    free_retired_pooled_locked(hit);
+                    return false;
+                }
+                if (wantVis && !visible_vram_range_ok(hit.gpuVa, hit.size,
+                                                      gCtx->gmc.vram_start, visSpan,
+                                                      consoleMc, consoleSize)) {
+                    free_retired_pooled_locked(hit);
+                    return false;
+                }
+                vramAlloc = to_vram_alloc(hit);
+                allocatedVis = wantVis;
+                needsZero = pooled_vram_needs_zero(hit, allocBytes, swizzleMode, bpe, effDcc,
+                                                   width, height, vramPitch);
+                return true;
+            };
+
+            auto tryAllocPool = [&](VramPoolChoice pool, uint64_t reqBytes) -> bool {
+                if (reqBytes == 0ull) return false;
+                if (pool == VramPoolChoice::kVisible && gCtx->gmc.vram_alloc.is_inited()) {
+                    if (!gCtx->gmc.vram_alloc.alloc(reqBytes, alignBytes, &vramAlloc)) {
+                        return false;
+                    }
+                    const bool rangeOk = isScanout
+                        ? visible_console_hi_ok(vramAlloc.gpu_va, vramAlloc.size,
+                                                consoleMc, consoleSize,
+                                                static_cast<uint32_t>(consoleMc >> 32))
+                        : visible_vram_range_ok(vramAlloc.gpu_va, vramAlloc.size,
+                                                gCtx->gmc.vram_start, visSpan,
+                                                consoleMc, consoleSize);
+                    if (!rangeOk) {
+                        gCtx->gmc.vram_alloc.free(vramAlloc);
+                        vramAlloc = VRAMAllocation {};
+                        return false;
+                    }
                     allocatedVis = true;
+                    return true;
+                }
+                if (pool == VramPoolChoice::kHigh && gCtx->gmc.vram_alloc_hi.is_inited()) {
+                    if (!gCtx->gmc.vram_alloc_hi.alloc(reqBytes, alignBytes, &vramAlloc)) {
+                        return false;
+                    }
+                    allocatedVis = false;
+                    return true;
+                }
+                return false;
+            };
+
+            const VramPoolChoice choice = choose_vram_pool(fullBar, isScanout, visFree, hiFree, allocBytes);
+            const VramPoolChoice alt = fallback_vram_pool(choice, fullBar, isScanout, visFree, hiFree, allocBytes);
+
+            // 1. Same-task retired VRAM recycle pool fast path (zero allocation + zero BAR0 memset).
+            bool ok = tryRecyclePool(choice);
+            if (!ok && alt != VramPoolChoice::kNone) {
+                ok = tryRecyclePool(alt);
+            }
+
+            // 2. Cold allocation: try slab-rounded size first (absorbs upward drag churn),
+            //    then flush recycle pool under pressure and retry exact allocBytes.
+            if (!ok) {
+                const uint64_t trySize = (slabBytes > allocBytes) ? slabBytes : allocBytes;
+                ok = tryAllocPool(choice, trySize) || tryAllocPool(alt, trySize);
+                if (!ok && trySize != allocBytes) {
+                    ok = tryAllocPool(choice, allocBytes) || tryAllocPool(alt, allocBytes);
+                }
+                if (!ok) {
+                    flush_recycle_pool_pressure_locked(&waitGfx, &waitKcq);
+                    const uint64_t visFree2 = gCtx->gmc.vram_alloc.is_inited()
+                                                  ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
+                    const uint64_t hiFree2  = gCtx->gmc.vram_alloc_hi.is_inited()
+                                                  ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
+                    const VramPoolChoice c2 = choose_vram_pool(fullBar, isScanout, visFree2, hiFree2, allocBytes);
+                    const VramPoolChoice a2 = fallback_vram_pool(c2, fullBar, isScanout, visFree2, hiFree2, allocBytes);
+                    ok = tryAllocPool(c2, allocBytes) || tryAllocPool(a2, allocBytes);
                 }
             }
-        } else if (choice == VramPoolChoice::kHigh && gCtx->gmc.vram_alloc_hi.is_inited()) {
-            ok = gCtx->gmc.vram_alloc_hi.alloc(allocBytes, kVramPageSize, &vramAlloc);
-            allocatedVis = false;
+            if (ok) telemetry_v2_sync_vram(gCtx);
         }
-        if (ok) telemetry_v2_sync_vram(gCtx);
+        if (vramAlloc.size != 0ull) break;
+        if (attempt == 0u && (waitGfx != 0ull || waitKcq != 0ull)) {
+            if (waitGfx > gfx_seq_read()) (void)wait_gfx_seq(waitGfx, kWaitCapNs, nullptr);
+            if (waitKcq > kcq_seq_read()) (void)kcq_wait(waitKcq, kWaitCapNs, nullptr);
+        } else {
+            break;
+        }
     }
 
     if (vramAlloc.size == 0ull) return kIOReturnNoMemory;
 
-    // Zero newly allocated VRAM once outside gVramPoolLock (prevents stale-VRAM disclosure).
-    const IOReturn zrc = bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
-    if (zrc != kIOReturnSuccess) {
-        ScopedLock vp(gVramPoolLock);
-        if (allocatedVis) gCtx->gmc.vram_alloc.free(vramAlloc);
-        else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
-        telemetry_v2_sync_vram(gCtx);
-        return zrc;
+    // Zero newly allocated VRAM (and recycled blocks whose size/swizzle/BPE/DCC changed)
+    // outside gVramPoolLock to prevent stale-VRAM disclosure or tiled padding leaks.
+    // GFX12 Inline DCC BOs MUST zero through SDMA7 COPY_TILED_SUB_WINDOW (WRITE_CM=2)
+    // over a PTE.DCC=1 VMID 0 GART window so hardware DCC metadata is initialized
+    // coherently (CP_DMA ignores PTE.D on GFX12; never fall back to PTE.DCC=0 SDMA).
+    const IoAccelBoZeroPath zeroPath = choose_ioaccel_bo_zero_path(needsZero, effDcc);
+    if (zeroPath != IoAccelBoZeroPath::kSkip) {
+        const IOReturn zrc = (zeroPath == IoAccelBoZeroPath::kSdmaDcc)
+            ? bo_zero_sdma7_dcc_unlocked(vramAlloc.gpu_va, vramAlloc.size, dccMaxBlock)
+            : bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
+        if (zrc != kIOReturnSuccess) {
+            const bool sdmaUnconf = (zeroPath == IoAccelBoZeroPath::kSdma ||
+                                     zeroPath == IoAccelBoZeroPath::kSdmaDcc) &&
+                                    (gCtx->sdma.instance[0].unresolved_fence ||
+                                     gCtx->sdma.instance[0].dma_unconfirmed);
+            if (should_quarantine_zero_failure(static_cast<int32_t>(zrc), sdmaUnconf)) {
+                ScopedLock vp(gVramPoolLock);
+                (void)gZeroQuarantine.push(
+                    vramAlloc.gpu_va,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vramAlloc.cpu_ptr)),
+                    vramAlloc.size, vramAlloc.alignment, allocatedVis);
+                IORES_LOG("quarantined VRAM [%#llx..%#llx) after %s zero failure (%#x)",
+                          vramAlloc.gpu_va, vramAlloc.gpu_va + vramAlloc.size,
+                          (zeroPath == IoAccelBoZeroPath::kSdmaDcc) ? "DCC SDMA7" : "SDMA",
+                          static_cast<unsigned>(zrc));
+            } else {
+                ScopedLock vp(gVramPoolLock);
+                if (allocatedVis) gCtx->gmc.vram_alloc.free(vramAlloc);
+                else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
+                telemetry_v2_sync_vram(gCtx);
+            }
+            return zrc;
+        }
     }
 
     auto *bo = static_cast<GarnetSharedVramBo *>(IOMalloc(sizeof(GarnetSharedVramBo)));
@@ -1717,11 +2995,21 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         return kIOReturnNoMemory;
     }
     bzero(bo, sizeof(*bo));
-    bo->refcnt = 1u; // Owned by gVmTable[vmSelf] (or released immediately if raced/full).
-    bo->vram   = vramAlloc;
-    bo->gpu_mc = vramAlloc.gpu_va;
-    bo->size   = vramAlloc.size;
-    bo->vis    = allocatedVis;
+    bo->refcnt     = 1u; // Owned by gVmTable[vmSelf] (or released immediately if raced/full).
+    bo->vram       = vramAlloc;
+    bo->owner_uid  = callerUid;
+    bo->owner_pid  = callerPid;
+    bo->was_shared = (callerUid == 0ull);
+    bo->gpu_mc       = vramAlloc.gpu_va;
+    bo->size         = vramAlloc.size;
+    bo->swizzle_mode  = swizzleMode;
+    bo->bpe           = bpe;
+    bo->dcc           = effDcc;
+    bo->dcc_max_block = bo->dcc ? dccMaxBlock : kDccMaxBlock256B;
+    bo->width         = width;
+    bo->height        = height;
+    bo->vram_pitch    = vramPitch;
+    bo->vis           = allocatedVis;
 
     GarnetSharedVramBo *winner = nullptr;
     GarnetSharedVramBo *dropDup = nullptr;
@@ -1747,6 +3035,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 if (!winner) dropDup = bo;
             }
             if (winner) {
+                if (winner != bo && !same_proc_uid(winner->owner_uid, callerUid)) {
+                    winner->was_shared = true;
+                }
                 if (storageRes) {
                     if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                         if (winner->width == 0u && se->width != 0u) {
@@ -1760,6 +3051,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                             retain_bo(winner);
                             se->bo = winner;
                         }
+                        if (se->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(se->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                winner->display_index = di;
+                                winner->primary_plane = (di == 0u);
+                            }
+                        }
                     }
                 }
                 if (clientRes && clientRes != storageRes) {
@@ -1767,6 +3066,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                         if (!ce->bo) {
                             retain_bo(winner);
                             ce->bo = winner;
+                        }
+                        if (ce->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                winner->display_index = di;
+                                winner->primary_plane = (di == 0u);
+                            }
                         }
                     }
                 }
@@ -1842,6 +3149,39 @@ bool read_surf_id_locked(void *surfPtr, uint32_t *outId) {
     return false;
 }
 
+bool read_surf_plane_count_locked(void *surfPtr, uint32_t *outPlanes) {
+    if (!surfPtr || !outPlanes) return false;
+    *outPlanes = 0u;
+    const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+    if (!kptr_aligned(sa)) return false;
+    if (gMeta.surfOffPlaneCount != 0u &&
+        (gMeta.surfPlaneCountWidth == 4u || gMeta.surfPlaneCountWidth == 8u)) {
+        KernelMetaReader rd {};
+        uint64_t raw = 0ull;
+        if (gMeta.surfPlaneCountWidth == 4u) {
+            uint32_t v32 = 0u;
+            if (!rd.rd32(sa + gMeta.surfOffPlaneCount, &v32)) return false;
+            raw = v32;
+        } else {
+            if (!rd.rd64(sa + gMeta.surfOffPlaneCount, &raw)) return false;
+        }
+        // Apple's IOSurface::getPlaneCount() returns 0 for single-plane surfaces and >= 2 for planar formats.
+        if (raw > 64ull) return false;
+        *outPlanes = (raw == 0ull) ? 1u : static_cast<uint32_t>(raw);
+        return true;
+    }
+    if (gMeta.surfGetPlaneCountFn != 0ull && class_size_sane(gMeta.surfSize) &&
+        safe_kv_mapped(sa, gMeta.surfSize)) {
+        const auto getPlanes = reinterpret_cast<SurfU64GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetPlaneCountFn));
+        const uint64_t raw = getPlanes(surfPtr);
+        if (raw > 64ull) return false;
+        *outPlanes = (raw == 0ull) ? 1u : static_cast<uint32_t>(raw);
+        return true;
+    }
+    return false;
+}
+
 // ---- Individual vhook handlers ---------------------------------------------
 
 int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
@@ -1860,6 +3200,8 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     void *smPtr = nullptr, *mdPtr = nullptr, *vmPtr = nullptr, *surfPtr = nullptr;
     bool hasVerifiedGeom = false;
     uint32_t w = 0u, h = 0u, surfBpr = 0u;
+    uint32_t planeCount = 0u;
+    bool havePlanes = false;
 
     {
         ScopedLock lk(gResRegLock);
@@ -1875,11 +3217,20 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
             return 0;
         }
         hasVerifiedGeom = read_surf_geom_locked(surfPtr, &w, &h, &surfBpr);
+        havePlanes = read_surf_plane_count_locked(surfPtr, &planeCount);
         if (GarnetResEntry *e = alloc_or_find_res_locked(resSelf)) {
             e->sysmem_ptr = smPtr;
             e->md_ptr     = mdPtr;
             e->surf_ptr   = surfPtr;
+            if (havePlanes) {
+                e->plane_count = planeCount;
+                if (planeCount > 1u) e->is_multiplane = true;
+            }
         }
+    }
+
+    if (havePlanes && planeCount > 1u) {
+        return 0; // Multi-plane IOSurface: fail closed to legacy SysMem.
     }
 
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength() outside gResRegLock.
@@ -1889,7 +3240,13 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     uint64_t allocSize = 0ull;
     uint32_t vramPitch = 0u;
     if (hasVerifiedGeom) {
-        const LinearLayout lay = compute_linear_layout(w, h, surfBpr, 0u, smLen);
+        if (is_multiplane_iosurface(havePlanes ? planeCount : 1u, surfBpr, h, smLen)) {
+            ScopedLock lk(gResRegLock);
+            if (GarnetResEntry *e = find_res_locked(resSelf)) e->is_multiplane = true;
+            return 0;
+        }
+        const LinearLayout lay = compute_linear_layout(
+            w, h, surfBpr, 0u, smLen, havePlanes ? planeCount : 1u);
         if (!lay.ok) return 0;
         allocSize = lay.allocSize;
         vramPitch = lay.vramPitch;
@@ -1902,7 +3259,17 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
         if (safe_kv_read(args[1], &inBpr, sizeof(inBpr)) &&
             inBpr != 0ull && inBpr <= 0x10000000ull) {
             vramPitch = align_up_256(static_cast<uint32_t>(inBpr));
-            allocSize = align_up_page(smLen);
+            uint64_t rawBytes = smLen;
+            if (vramPitch > inBpr && inBpr >= 4ull) {
+                const uint64_t estRows = (smLen + inBpr - 1ull) / inBpr;
+                if (estRows <= kMaxSurfaceDim) {
+                    const uint64_t pitchedBytes = estRows * static_cast<uint64_t>(vramPitch);
+                    if (pitchedBytes > rawBytes && pitchedBytes <= kMaxIoAccelBoBytes) {
+                        rawBytes = pitchedBytes;
+                    }
+                }
+            }
+            allocSize = align_up_page(rawBytes);
         } else {
             return 0;
         }
@@ -1915,6 +3282,7 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
             e->sysmem_ptr = smPtr;
             e->md_ptr     = mdPtr;
             e->surf_ptr   = surfPtr;
+            e->sysmem_len = smLen;
             if (w != 0u) e->width = w;
             if (h != 0u) e->height = h;
             if (surfBpr != 0u) e->surf_bpr = surfBpr;
@@ -1954,6 +3322,8 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     // through cleanly (return 0) to garnetmetal::vhook_handle -> *ret = 1ull.
     void *resSelf = nullptr;
     bool isIosurfaceRes = false;
+    bool isMultiplane = false;
+    uint32_t recH = 0u, recBpr = 0u, recPlanes = 1u;
     if (ensure_meta_cache()) {
         KernelMetaReader rd {};
         const uint64_t vmAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vmSelf));
@@ -1977,26 +3347,53 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
                 if (gProber.is_failed()) return 0;
             }
             if (!is_enabled()) return 0; // Passive probe only until kValid.
+            void *surfPtr = nullptr;
             if (GarnetResEntry *re = find_res_locked(resSelf)) {
-                if (re->surf_ptr != nullptr) isIosurfaceRes = true;
+                if (re->surf_ptr != nullptr) {
+                    isIosurfaceRes = true;
+                    surfPtr = re->surf_ptr;
+                }
+                isMultiplane = re->is_multiplane;
+                recH = re->height;
+                recBpr = re->surf_bpr;
+                recPlanes = re->plane_count ? re->plane_count : 1u;
             }
             if (!isIosurfaceRes) {
-                void *surfPtr = nullptr;
                 extract_res_ptrs_locked(resSelf, nullptr, nullptr, nullptr, &surfPtr);
                 isIosurfaceRes = (surfPtr != nullptr);
             }
+            if (surfPtr) {
+                uint32_t pc = 0u;
+                if (read_surf_plane_count_locked(surfPtr, &pc) && pc > 1u) {
+                    isMultiplane = true;
+                    recPlanes = pc;
+                }
+                if (recH == 0u || recBpr == 0u) {
+                    uint32_t lw = 0u, lh = 0u, lb = 0u;
+                    if (read_surf_geom_locked(surfPtr, &lw, &lh, &lb)) {
+                        recH = lh;
+                        recBpr = lb;
+                    }
+                }
+            }
         }
     }
-    if (!is_enabled() || !isIosurfaceRes) {
+    if (!is_enabled() || !isIosurfaceRes || isMultiplane) {
         return 0;
     }
 
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength().
     const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
+    if (is_multiplane_vidmem(recPlanes, recBpr, recH, reqLen)) {
+        return 0; // Multi-plane IOSurface: clean fallthrough to legacy SysMem.
+    }
     const uint64_t allocBytes = align_up_page(reqLen);
-    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+    if (allocBytes == 0ull) {
         *ret = 0ull;
         return 1;
+    }
+    if (allocBytes > kMaxIoAccelBoBytes) {
+        return 0; // Oversized allocation: clean fallthrough to legacy SysMem.
     }
 
     const IOReturn brc = ensure_vram_bo_unlocked(vmSelf, resSelf, nullptr, allocBytes, nullptr);
@@ -2073,6 +3470,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
     KernelMetaReader rd {};
     const uint64_t resAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resSelf));
     const task_t ownerTask = current_task();
+    const uint64_t callerUid = current_proc_uid();
 
     void *storageRes = resSelf;
     void *vmPtr = nullptr;
@@ -2126,10 +3524,28 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
             }
         }
 
-        uint32_t w = 0u, h = 0u, bpr = 0u, sid = 0u;
+        uint32_t w = 0u, h = 0u, bpr = 0u, sid = 0u, planeCount = 0u;
         const bool haveGeom = read_surf_geom_locked(surfPtr, &w, &h, &bpr);
         const bool haveId   = read_surf_id_locked(surfPtr, &sid);
-        const uint32_t alignedPitch = haveGeom ? align_up_256(bpr) : 0u;
+        const bool havePlanes = read_surf_plane_count_locked(surfPtr, &planeCount);
+        if (havePlanes && planeCount > 1u && !bo) {
+            return 0; // Multi-plane IOSurface: do not take over via single-plane VRAM path.
+        }
+        if (bo && !same_proc_uid(bo->owner_uid, callerUid)) {
+            bo->was_shared = true;
+        }
+        if (bo && surfPtr) {
+            const uint32_t di = gPrimarySurfaces.display_index(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr)));
+            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                bo->display_index = di;
+                bo->primary_plane = (di == 0u);
+            }
+        }
+        const uint32_t effPlanes = havePlanes ? planeCount : 1u;
+        const uint32_t alignedPitch = haveGeom
+            ? ((effPlanes > 1u) ? bpr : align_up_256(bpr))
+            : 0u;
 
         void *accelPtr = nullptr;
         if (gProber.off.has_res_accel) {
@@ -2140,6 +3556,8 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         }
 
         // Keep storage resource (0xC0) registered so deviceCacheControl -> pageoff(A) finds it.
+        uint64_t storageSysMemLen = 0ull;
+        bool storageMultiplane = false;
         if (storageRes != resSelf) {
             if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                 if (bo && se->bo != bo) {
@@ -2156,7 +3574,13 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                     se->width = w; se->height = h; se->surf_bpr = bpr;
                     se->vram_pitch = alignedPitch;
                 }
+                if (havePlanes) {
+                    se->plane_count = planeCount;
+                    if (planeCount > 1u) se->is_multiplane = true;
+                }
                 if (haveId)   { se->iosurface_id = sid; }
+                storageSysMemLen = se->sysmem_len;
+                storageMultiplane = se->is_multiplane;
             }
         }
 
@@ -2174,6 +3598,17 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         e->md_ptr      = mdPtr;
         e->surf_ptr    = surfPtr;
         e->owner_task  = ownerTask;
+        if (storageSysMemLen != 0ull && e->sysmem_len == 0ull) {
+            e->sysmem_len = storageSysMemLen;
+        }
+        if (storageMultiplane) {
+            e->is_multiplane = true;
+        }
+        if (havePlanes) {
+            e->plane_count = planeCount;
+            if (planeCount > 1u) e->is_multiplane = true;
+            if (bo) bo->plane_count = planeCount;
+        }
         if (haveGeom) {
             e->width = w;
             e->height = h;
@@ -2202,9 +3637,23 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         const uint64_t vmLen = align_up_page(ioaccel_mem_get_length(vmPtr));
         if (vmLen != 0ull && vmLen <= kMaxIoAccelBoBytes) {
             ScopedLock lk(gResRegLock);
-            if (GarnetResEntry *e = find_res_locked(resSelf)) e->vm_len = vmLen;
+            if (GarnetResEntry *e = find_res_locked(resSelf)) {
+                e->vm_len = vmLen;
+                if (is_multiplane_vidmem(e->plane_count, e->surf_bpr, e->height, vmLen) ||
+                    (e->sysmem_len != 0ull &&
+                     is_multiplane_iosurface(e->plane_count, e->surf_bpr, e->height, e->sysmem_len))) {
+                    e->is_multiplane = true;
+                }
+            }
             if (storageRes != resSelf) {
-                if (GarnetResEntry *se = find_res_locked(storageRes)) se->vm_len = vmLen;
+                if (GarnetResEntry *se = find_res_locked(storageRes)) {
+                    se->vm_len = vmLen;
+                    if (is_multiplane_vidmem(se->plane_count, se->surf_bpr, se->height, vmLen) ||
+                        (se->sysmem_len != 0ull &&
+                         is_multiplane_iosurface(se->plane_count, se->surf_bpr, se->height, se->sysmem_len))) {
+                        se->is_multiplane = true;
+                    }
+                }
             }
         }
     }
@@ -2219,8 +3668,22 @@ int handle_res_free(void *resSelf, uint64_t *ret) {
     {
         ScopedLock lk(gResRegLock);
         if (GarnetResEntry *e = find_res_locked(resSelf)) {
+            void *freedSurf = e->surf_ptr;
             dropBo = e->bo;
             bzero(e, sizeof(*e));
+            if (freedSurf && gResTable) {
+                bool stillRef = false;
+                for (uint32_t i = 0u; i < kResTableCap; ++i) {
+                    if (gResTable[i].inUse && gResTable[i].surf_ptr == freedSurf) {
+                        stillRef = true;
+                        break;
+                    }
+                }
+                if (!stillRef) {
+                    gPrimarySurfaces.erase(
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(freedSurf)));
+                }
+            }
         }
     }
     if (dropBo) {
@@ -2259,23 +3722,43 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         retain_bo(e->bo);
         sn.bo         = e->bo;
         sn.retain_md_locked(e->md_ptr);
-        sn.gpu_mc     = e->bo->gpu_mc;
-        sn.size       = e->bo->size;
-        sn.vram_pitch = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
-        sn.surf_bpr   = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
-        sn.height     = e->bo->height ? e->bo->height : e->height;
-        sn.vis        = e->bo->vis;
-        sn.vram_valid = e->bo->vram_valid;
-        sn.last_seed  = e->bo->last_synced_seed;
+        sn.gpu_mc       = e->bo->gpu_mc;
+        sn.size         = e->bo->size;
+        sn.vram_pitch   = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr     = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
+        sn.width        = e->bo->width ? e->bo->width : e->width;
+        sn.height       = e->bo->height ? e->bo->height : e->height;
+        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.swizzle_mode = e->bo->swizzle_mode;
+        sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
+        sn.dcc          = e->bo->dcc;
+        sn.dcc_max_block = e->bo->dcc_max_block;
+        sn.vis          = e->bo->vis;
+        sn.gpu_dirty    = e->bo->gpu_dirty;
+        sn.vram_valid   = e->bo->vram_valid;
+        sn.last_seed    = e->bo->last_synced_seed;
+        sn.write_gen    = e->bo->write_gen;
+        sn.prod_sess    = e->bo->producer_session_token;
+        sn.prod_synch   = e->bo->producer_syncobj_h;
+        sn.prod_val     = e->bo->producer_fence_value;
+        sn.prod_gfx     = e->bo->producer_gfx_seq;
+        sn.prod_kcq     = e->bo->producer_kcq_seq;
     }
 
     IOReturn kr = kIOReturnSuccess;
     if (!sn.vram_valid) {
-        bool didTransfer = false;
-        kr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+        kr = wait_producer_bounded(sn);
         if (kr == kIOReturnSuccess) {
-            ScopedLock lk(gResRegLock);
-            sn.bo->vram_valid = true;
+            bool didTransfer = false;
+            kr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+            if (kr == kIOReturnSuccess) {
+                if (!didTransfer) {
+                    kr = kIOReturnNotReady;
+                } else {
+                    ScopedLock lk(gResRegLock);
+                    sn.bo->vram_valid = true;
+                }
+            }
         }
     }
     sn.release_md();
@@ -2301,12 +3784,18 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
         retain_bo(e->bo);
         sn.bo         = e->bo;
         sn.retain_md_locked(e->md_ptr);
-        sn.gpu_mc     = e->bo->gpu_mc;
-        sn.size       = e->bo->size;
-        sn.vram_pitch = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
-        sn.surf_bpr   = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
-        sn.height     = e->bo->height ? e->bo->height : e->height;
-        sn.vis        = e->bo->vis;
+        sn.gpu_mc       = e->bo->gpu_mc;
+        sn.size         = e->bo->size;
+        sn.vram_pitch   = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr     = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
+        sn.width        = e->bo->width ? e->bo->width : e->width;
+        sn.height       = e->bo->height ? e->bo->height : e->height;
+        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.swizzle_mode = e->bo->swizzle_mode;
+        sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
+        sn.dcc          = e->bo->dcc;
+        sn.dcc_max_block = e->bo->dcc_max_block;
+        sn.vis          = e->bo->vis;
         sn.gpu_dirty  = e->bo->gpu_dirty;
         sn.write_gen  = e->bo->write_gen;
         sn.prod_sess  = e->bo->producer_session_token;
@@ -2319,13 +3808,16 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
     IOReturn kr = kIOReturnSuccess;
     if (sn.gpu_dirty) {
         // Bounded 2000 ms producer wait strictly OUTSIDE gResRegLock and Ranks 0..4.
-        wait_producer_bounded(sn);
-        bool didTransfer = false;
-        kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+        // Fail closed on timeout instead of copying stale or in-flight VRAM.
+        kr = wait_producer_bounded(sn);
         if (kr == kIOReturnSuccess) {
-            ScopedLock lk(gResRegLock);
-            if (sn.bo->write_gen == sn.write_gen) {
-                sn.bo->gpu_dirty = false;
+            bool didTransfer = false;
+            kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+            if (kr == kIOReturnSuccess) {
+                ScopedLock lk(gResRegLock);
+                if (sn.bo->write_gen == sn.write_gen) {
+                    sn.bo->gpu_dirty = false;
+                }
             }
         }
     }
@@ -2420,6 +3912,41 @@ bool is_prober_valid() {
     return gProber.is_valid();
 }
 
+bool note_display_source(void *res, void *surface, uint32_t dispIdx, void *md) {
+    if (!gResRegLock || !boot_enabled() || dispIdx == PrimarySurfaceSet::kUnknownDisp) return false;
+    const bool primary = (dispIdx == 0u);
+    bool sharedBacking = false;
+    uint32_t markedBos = 0u;
+    {
+        ScopedLock lk(gResRegLock);
+        if (surface) {
+            gPrimarySurfaces.mark_display(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), dispIdx);
+        }
+        if (gResTable) {
+            for (uint32_t i = 0u; i < kResTableCap; ++i) {
+                GarnetResEntry &e = gResTable[i];
+                if (!e.inUse || !e.bo) continue;
+                const bool matchRes = (res != nullptr && e.res_self == res &&
+                                       (surface == nullptr || e.surf_ptr == surface || e.surf_ptr == nullptr));
+                const bool matchSurf = (surface != nullptr && e.surf_ptr == surface);
+                if (!matchRes && !matchSurf) continue;
+                e.bo->display_index = dispIdx;
+                e.bo->primary_plane = primary;
+                ++markedBos;
+                if (md != nullptr && e.md_ptr == md) {
+                    sharedBacking = true;
+                }
+            }
+        }
+    }
+    if (primary && markedBos > 0u &&
+        __atomic_exchange_n(&gPrimaryLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        IORES_LOG("primary DisplayPipe source latched on shared VRAM (marked=%u)", markedBos);
+    }
+    return sharedBacking;
+}
+
 void shutdown() {
     if (!gResRegLock) return;
     GarnetSharedVramBo *dropList[64] {};
@@ -2452,10 +3979,240 @@ void shutdown() {
                     }
                 }
             }
+            gPrimarySurfaces.clear();
         }
         if (dropN == 0u) break;
         flushDrops();
     }
+    flush_recycle_pool_all();
+    s3_evict_iova_cache();
+    if (gDccGartLock && gCtx) {
+        ScopedLock dl(gDccGartLock);
+        clear_dcc_zero_source_locked(*gCtx, /*freePage=*/true);
+    }
+    for (uint32_t i = 0u; i < garnet_dma::kGartPagingMaxSlots; ++i) {
+        SDMALinearCopyOp *ops = __atomic_exchange_n(&gSlotBatchOps[i], static_cast<SDMALinearCopyOp *>(nullptr), __ATOMIC_ACQ_REL);
+        if (ops) {
+            IOFree(ops, static_cast<size_t>(kStageBatchOpsCap) * sizeof(SDMALinearCopyOp));
+        }
+    }
+    if (gVramPoolLock) {
+        ScopedLock vp(gVramPoolLock);
+        drain_zero_quarantine_locked();
+        gZeroQuarantine.discard_on_hang();
+    }
+}
+
+void s3_evict_iova_cache() {
+    (void)dma_mapper_bump_s3_epoch();
+
+    // Bump cache S3 epoch first so no concurrent lookup can hit pre-S3 entries.
+    if (gIovaCacheLock) {
+        ScopedLock cl(gIovaCacheLock);
+        if (gIovaCacheInited) {
+            (void)gIovaCache.evict_all_for_s3(nullptr, 0u, /*bumpEpoch=*/true);
+        }
+    }
+
+    uint64_t arenaBaseMc = 0ull;
+    uint32_t arenaSlots = 0u;
+    if (gGartSlotLock) {
+        ScopedLock sl(gGartSlotLock);
+        arenaBaseMc = gGartSlots.arenaBaseMc;
+        arenaSlots  = gGartSlots.slotCount;
+        gGartSlots.reset_for_s3();
+    }
+
+    // Rewrite dummy PTEs across the multi-slot GART paging arena and flush VMID 0
+    // BEFORE releasing any evicted AppleVTD IOVA mappings so zero stale PTEs survive.
+    bool s3TlbOk = (arenaBaseMc == 0ull || arenaSlots == 0u);
+    if (arenaBaseMc != 0ull && arenaSlots > 0u && gCtx && gCtx->dev &&
+        gCtx->gmc.inited && !n1c_hung()) {
+        const uint64_t totalPages =
+            static_cast<uint64_t>(arenaSlots) * static_cast<uint64_t>(garnet_dma::kGartPagingSlotPages);
+        const uint64_t firstPte = (arenaBaseMc - gCtx->gmc.gart_start) >> kPageShift;
+        const uint64_t pteByteOff = gCtx->gmc.gart_pt_vram_offset + firstPte * 8ull;
+        if (bar0_range_ok(*gCtx->dev, pteByteOff, totalPages * 8ull)) {
+            const uint64_t dummyPte = (gCtx->gmc.dummy_page_bus != 0ull)
+                                          ? ((gCtx->gmc.dummy_page_bus & ~0xFFFULL) | PTEFlags::SYSMEM_RW)
+                                          : 0ull;
+            for (uint64_t i = 0ull; i < totalPages; ++i) {
+                WBAR0_64_WC(*gCtx->dev, pteByteOff + i * 8ull, dummyPte);
+            }
+            ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+            if (gfxGuard.ok()) {
+                ScopedLock tlb(gTlbLock);
+                storeFence();
+                (void)gmc_hdp_flush(*gCtx->dev);
+                s3TlbOk = (gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc,
+                                                   gCtx->gmc.gfxhub, 0u, 0u) == kIOReturnSuccess);
+            }
+        }
+    }
+
+    // Clear the dedicated VMID 0 DCC GART window + zero-source PTEs and tear down
+    // MMHUB VMID 15 display GPUVM tables before VRAM eviction / driver teardown.
+    if (gDccGartLock && gCtx && gCtx->dev && gCtx->gmc.inited) {
+        ScopedLock dl(gDccGartLock);
+        if (gDccGartBaseMc != 0ull && gDccGartBytes != 0ull) {
+            const uint32_t dccPages = static_cast<uint32_t>(gDccGartBytes >> kPageShift);
+            unmap_vram_dcc_gart_window_locked(*gCtx, dccPages);
+        }
+        clear_dcc_zero_source_locked(*gCtx, /*freePage=*/false);
+    }
+    display_vm_teardown(n1c_hung());
+
+    // Drain all unpinned IOVA records in stack-bounded batches (no IOMalloc needed).
+    const bool quarantine = n1c_hung() || !s3TlbOk;
+    if (gIovaCacheLock) {
+        for (;;) {
+            void *evicted[32] {};
+            uint32_t nEvicted = 0u;
+            {
+                ScopedLock cl(gIovaCacheLock);
+                if (gIovaCacheInited) {
+                    nEvicted = gIovaCache.evict_all_for_s3(evicted, 32u, /*bumpEpoch=*/false);
+                }
+            }
+            if (nEvicted == 0u) break;
+            for (uint32_t i = 0u; i < nEvicted; ++i) {
+                release_cached_iova_record(static_cast<CachedIovaRecord *>(evicted[i]), quarantine);
+            }
+        }
+    }
+    sync_iova_telemetry_locked(false, false);
+}
+
+IOReturn run_dma_bench(BringupContext &ctx, uint32_t iters, uint32_t sizeBytes,
+                       uint64_t out[8]) {
+    if (!out) return kIOReturnBadArgument;
+    for (uint32_t i = 0u; i < 8u; ++i) out[i] = 0ull;
+    if (!ctx.dev || !ctx.gmc.inited || !ctx.sdma.instance[0].enabled || n1c_hung()) {
+        return kIOReturnNotReady;
+    }
+    if (iters == 0u) iters = 12288u;
+    if (iters > 65536u) iters = 65536u;
+    if (sizeBytes == 0u) sizeBytes = 4096u;
+    sizeBytes = static_cast<uint32_t>(align_up_page(sizeBytes));
+    if (sizeBytes > (4u << 20)) sizeBytes = (4u << 20);
+
+    ensure_locks();
+    IOReturn kr = ensure_gart_paging_arena(ctx);
+    if (kr != kIOReturnSuccess) return kr;
+
+    VRAMAllocation vram {};
+    if (!n1c_vram_alloc_excl(ctx, sizeBytes, kPage, &vram)) {
+        return kIOReturnNoMemory;
+    }
+
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut | kIOMemoryMapperNone,
+        static_cast<vm_size_t>(sizeBytes), PAGE_SIZE);
+    if (!md) {
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+    if (md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+
+    // Seed VRAM pattern via BAR0 so we verify real DMA readback integrity.
+    constexpr uint32_t kBenchMagic = 0x5A17D04Eu;
+    const uint64_t vramOff = vram.gpu_va - ctx.gmc.vram_start;
+    if (bar0_range_ok(*ctx.dev, vramOff, sizeBytes)) {
+        uint32_t words = sizeBytes / 4u;
+        for (uint32_t w = 0u; w < words; ++w) {
+            *reinterpret_cast<volatile uint32_t *>(ctx.dev->bar0 + vramOff + static_cast<uint64_t>(w) * 4ull) =
+                kBenchMagic ^ w;
+        }
+        storeFence();
+        (void)gmc_hdp_flush(*ctx.dev);
+    }
+
+    void *cpu = md->getBytesNoCopy();
+    if (cpu) bzero(cpu, sizeBytes);
+
+    // Unique synthetic cache key distinct from any GarnetSharedVramBo pointer.
+    const uint64_t benchBoKey = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(md)) | 1ull;
+    TransferPlan plan {};
+    plan.ok         = true;
+    plan.bulkLinear = true;
+    plan.totalBytes = sizeBytes;
+    plan.rows       = 1u;
+    plan.rowBytes   = sizeBytes;
+    plan.vramPitch  = sizeBytes;
+    plan.surfBpr    = sizeBytes;
+
+    garnet_dma::DmaTelemetrySnapshot beforeSnap {};
+    dma_telemetry_snapshot(&beforeSnap);
+
+    auto *benchWin = static_cast<garnet_dma::LatencyWindow *>(
+        IOMalloc(sizeof(garnet_dma::LatencyWindow)));
+    if (!benchWin) {
+        md->complete(kIODirectionInOut);
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+        return kIOReturnNoMemory;
+    }
+    bzero(benchWin, sizeof(*benchWin));
+    uint64_t okCount = 0ull;
+    uint64_t failCount = 0ull;
+    const uint64_t tStartAll = n1c_now_ns();
+
+    for (uint32_t i = 0u; i < iters; ++i) {
+        const uint64_t t0 = n1c_now_ns();
+        PagingIovaLease lease {};
+        IOReturn irc = acquire_paging_iova(benchBoKey, md, sizeBytes, &lease);
+        if (irc == kIOReturnSuccess) {
+            irc = sdma_paged_transfer(ctx, lease, vram.gpu_va, sizeBytes, plan, /*vramToSys=*/true);
+            release_paging_iova(lease, n1c_hung());
+        }
+        const uint64_t t1 = n1c_now_ns();
+        if (irc == kIOReturnSuccess && cpu != nullptr &&
+            (i == 0u || i + 1u == iters)) {
+            const auto *rb = static_cast<const uint32_t *>(cpu);
+            if (rb[0] != (kBenchMagic ^ 0u) || rb[(sizeBytes / 4u) - 1u] != (kBenchMagic ^ ((sizeBytes / 4u) - 1u))) {
+                irc = kIOReturnIOError;
+            }
+        }
+        dma_telemetry_note_readback(irc == kIOReturnSuccess, false);
+        if (irc == kIOReturnSuccess) {
+            ++okCount;
+            if (t1 >= t0) benchWin->record(t1 - t0);
+        } else {
+            ++failCount;
+            if (n1c_hung()) break;
+        }
+    }
+    const uint64_t tEndAll = n1c_now_ns();
+
+    // Evict synthetic benchmark entry from LRU cache and GART slot before freeing md/vram.
+    iova_cache_invalidate_bo(benchBoKey, n1c_hung());
+
+    garnet_dma::DmaTelemetrySnapshot afterSnap {};
+    dma_telemetry_snapshot(&afterSnap);
+
+    uint64_t p50Ns = 0ull, p95Ns = 0ull;
+    benchWin->quantiles(&p50Ns, &p95Ns);
+    IOFree(benchWin, sizeof(*benchWin));
+
+    out[0] = (tEndAll >= tStartAll) ? (tEndAll - tStartAll) : 0ull;
+    out[1] = p50Ns;
+    out[2] = p95Ns;
+    out[3] = okCount;
+    out[4] = failCount;
+    out[5] = (afterSnap.lruHits >= beforeSnap.lruHits) ? (afterSnap.lruHits - beforeSnap.lruHits) : 0ull;
+    out[6] = (afterSnap.tlbFlushCount >= beforeSnap.tlbFlushCount) ? (afterSnap.tlbFlushCount - beforeSnap.tlbFlushCount) : 0ull;
+    out[7] = (afterSnap.bounceFallbackCount >= beforeSnap.bounceFallbackCount) ? (afterSnap.bounceFallbackCount - beforeSnap.bounceFallbackCount) : 0ull;
+
+    if (!n1c_hung()) {
+        md->complete(kIODirectionInOut);
+        md->release();
+        n1c_vram_free_excl(ctx, vram);
+    }
+    return kIOReturnSuccess;
 }
 
 int handle_mm_hook(uint32_t op, void *obj) {
@@ -2520,14 +4277,20 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         return kIOReturnNoMemory;
     }
 
-    const LinearLayout wantLay = compute_linear_layout(in->width, in->height, in->bpr, 0u, 0ull);
-    if (!wantLay.ok) {
+    const LinearLayout wantLinLay = compute_linear_layout(in->width, in->height, in->bpr, 0u, 0ull);
+    if (!wantLinLay.ok) {
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
         return kIOReturnBadArgument;
     }
+    const bool clientAllowsTiled = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_TILED_64K_2D) != 0u;
+    const bool clientAllowsDcc   = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_64K_2D) != 0u;
+    const bool clientPrefers128B = (in->flags & RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B) != 0u;
+    const bool kernelTiledOn     = tiled_scanout_enabled();
+    const bool kernelDccOn       = dcc_scanout_enabled();
 
     // Initialize meta cache strictly OUTSIDE gResRegLock (never nest gMetaInitLock under gResRegLock).
     const bool metaReady = ensure_meta_cache();
+    const uint64_t callerUid = current_proc_uid();
 
     void *lazyVmSelf = nullptr;
     void *lazyStorageRes = nullptr;
@@ -2535,6 +4298,14 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     OSObject *prepResObj = nullptr;
     OSObject *prepAccelObj = nullptr;
     uint64_t lazyAllocBytes = 0ull;
+    uint64_t lazyAllocAlign = kVramPageSize;
+    uint8_t  lazySwizzle    = kSwizzleLinear;
+    uint8_t  lazyBpe        = 4u;
+    bool     lazyDcc        = false;
+    uint8_t  lazyDccMaxBlk  = kDccMaxBlock256B;
+    uint32_t lazyWidth      = 0u;
+    uint32_t lazyHeight     = 0u;
+    uint32_t lazyVramPitch  = 0u;
     GarnetSharedVramBo *lazyBo = nullptr;
 
     // Phase 1: locate caller-owned entry; if its GarnetVidMemory has not yet had
@@ -2551,12 +4322,25 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                                      : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
+        if (e->is_multiplane) {
+            out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
 
         // Validate (width, height, bpr, iosurface_id) against live IOSurface.
         // If Tier 1 BootKC getters are unavailable and fallback Tier 2 probing runs,
         // pass failOnZero=false so untrusted/cropped userspace dimensions reject ONLY
         // this request (kIOReturnBadArgument) and NEVER poison global gProber!
         if (e->surf_ptr && metaReady) {
+            uint32_t planeCount = 0u;
+            if (read_surf_plane_count_locked(e->surf_ptr, &planeCount)) {
+                e->plane_count = planeCount;
+                if (planeCount > 1u) {
+                    e->is_multiplane = true;
+                    out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    return kIOReturnBadArgument;
+                }
+            }
             if (!gProber.off.has_surf_geom || !gProber.off.has_surf_id) {
                 KernelMetaReader rd {};
                 const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr));
@@ -2588,11 +4372,67 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             }
         }
 
+        uint32_t negBpe = 0u;
+        uint8_t negSw = kSwizzleLinear;
+        bool negDcc = false;
+        uint8_t negDccMaxBlk = kDccMaxBlock256B;
+        if (!resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
+                                        clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
+                                        e->bo != nullptr, e->bo ? e->bo->swizzle_mode : kSwizzleLinear,
+                                        e->bo ? e->bo->dcc : false,
+                                        e->bo ? e->bo->dcc_max_block : kDccMaxBlock256B,
+                                        in->width, in->height, in->bpr,
+                                        &negBpe, &negSw, &negDcc, &negDccMaxBlk)) {
+            out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
+        uint64_t wantAllocBytes = wantLinLay.allocSize;
+        uint64_t wantAlign = kVramPageSize;
+        uint32_t wantPitch = wantLinLay.vramPitch;
+        if (negSw == kSwizzle64k2d) {
+            const Tiled64k2dLayout tlay = compute_tiled_64k_2d_layout(
+                in->width, in->height, in->bpr, negBpe, e->sysmem_len, e->plane_count);
+            if (tlay.ok) {
+                wantAllocBytes = tlay.allocSize;
+                wantAlign = tlay.baseAlign;
+                wantPitch = tlay.vramPitch;
+            } else {
+                if (e->bo != nullptr) {
+                    out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    return kIOReturnBadArgument;
+                }
+                negSw = kSwizzleLinear;
+                negBpe = 0u;
+                negDcc = false;
+            }
+        }
+        // Align Inline DCC BOs to 256 KiB (matching DCN4 DML2.1 / VMID 15 FRAG=6
+        // 256 KiB leaf PTEs) and cap at 128 MiB so every DCC BO fits in both a
+        // VMID 15 display slot (kDisplayVaSlotStride) and the VMID 0 SDMA7 DCC GART window.
+        if (negDcc && !e->bo) {
+            const uint64_t rawAlloc = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
+            uint64_t dccBytes = 0ull, dccAlign = 0ull;
+            if (compute_dcc_alloc_geometry(rawAlloc, wantAlign, true, &dccBytes, &dccAlign)) {
+                wantAllocBytes = dccBytes;
+                wantAlign      = dccAlign;
+            } else {
+                negDcc = false;
+            }
+        }
+
         if (!e->bo) {
             lazyVmSelf     = e->vm_self;
             lazyStorageRes = e->storage_res ? e->storage_res : e->res_self;
             lazyClientRes  = e->res_self;
-            lazyAllocBytes = (e->vm_len > wantLay.allocSize) ? e->vm_len : wantLay.allocSize;
+            lazyAllocBytes = (e->vm_len > wantAllocBytes) ? e->vm_len : wantAllocBytes;
+            lazyAllocAlign = wantAlign;
+            lazySwizzle    = negSw;
+            lazyBpe        = (negBpe != 0u) ? static_cast<uint8_t>(negBpe) : 4u;
+            lazyDcc        = negDcc;
+            lazyDccMaxBlk  = negDccMaxBlk;
+            lazyWidth      = in->width;
+            lazyHeight     = in->height;
+            lazyVramPitch  = wantPitch;
             if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr) {
                 prepResObj = static_cast<OSObject *>(e->res_self);
                 prepResObj->retain();
@@ -2603,6 +4443,39 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     }
 
     if (lazyVmSelf) {
+        // Allocate the backing VRAM BO BEFORE IOAccelResource2::prepare() so
+        // GarnetVidMemory::allocPhysical() aliases our negotiated swizzle/alignment
+        // (e.g. 64 KiB-aligned SW_64KB_2D / Inline DCC) instead of pre-creating a linear BO.
+        const IOReturn brc = ensure_vram_bo_unlocked(
+            lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo,
+            lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk,
+            lazyWidth, lazyHeight, lazyVramPitch);
+        if (brc != kIOReturnSuccess || !lazyBo) {
+            if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
+            if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
+            out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
+                              ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
+                              : RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;
+        }
+        if (lazyBo->dcc) {
+            static volatile uint32_t gDccAllocLogged = 0u;
+            if (__atomic_exchange_n(&gDccAllocLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                IORES_LOG("allocated GFX12 Inline DCC SW_64KB_2D VRAM BO: %ux%u bpe=%u maxBlk=%u mc=%#llx size=%llu",
+                          in->width, in->height, static_cast<unsigned>(lazyBo->bpe),
+                          static_cast<unsigned>(lazyBo->dcc_max_block),
+                          static_cast<unsigned long long>(lazyBo->gpu_mc),
+                          static_cast<unsigned long long>(lazyBo->size));
+            }
+        } else if (lazyBo->swizzle_mode == kSwizzle64k2d) {
+            static volatile uint32_t gTiledAllocLogged = 0u;
+            if (__atomic_exchange_n(&gTiledAllocLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                IORES_LOG("allocated SW_64KB_2D tiled VRAM BO: %ux%u bpe=%u mc=%#llx size=%llu",
+                          in->width, in->height, static_cast<unsigned>(lazyBo->bpe),
+                          static_cast<unsigned long long>(lazyBo->gpu_mc),
+                          static_cast<unsigned long long>(lazyBo->size));
+            }
+        }
         // Wire IOAccelVidMemory cleanly through Apple's IOAccelResource2::prepare/complete
         // (under IOGraphicsAccelerator2::lock_busy, strictly outside gResRegLock & Session::lock)
         // so IOAccelVidMemory's resident/wired flag bit (0x2) and vidmemList state are valid
@@ -2621,19 +4494,11 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         }
         if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
         if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
-
-        const IOReturn brc = ensure_vram_bo_unlocked(
-            lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo);
-        if (brc != kIOReturnSuccess || !lazyBo) {
-            out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
-                              ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
-                              : RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return (brc != kIOReturnSuccess) ? brc : kIOReturnNoMemory;
-        }
     }
 
     PagingSnap sn {};
     bool needPageon = false;
+    bool needPublishWait = false;
     IOReturn errKr = kIOReturnSuccess;
     uint32_t errStatus = RDNA4N_IOACCEL_RES_OK;
     {
@@ -2647,23 +4512,71 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             errStatus = permDenied ? RDNA4N_IOACCEL_RES_ERR_NOT_PERM
                                    : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
             errKr = permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
-        } else if (wantLay.allocSize > e->bo->size) {
+        } else if (e->is_multiplane ||
+                   is_multiplane_vidmem(e->plane_count, in->bpr, in->height, e->vm_len) ||
+                   (e->sysmem_len != 0ull &&
+                    is_multiplane_iosurface(e->plane_count, in->bpr, in->height, e->sysmem_len))) {
+            e->is_multiplane = true;
             errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
             errKr = kIOReturnBadArgument;
         } else {
             GarnetSharedVramBo *bo = e->bo;
+            uint32_t finalBpe = 0u;
+            uint8_t finalSw = kSwizzleLinear;
+            bool finalDcc = false;
+            uint8_t finalDccMaxBlk = kDccMaxBlock256B;
+            uint32_t finalPitch = wantLinLay.vramPitch;
+            uint64_t finalMinSize = wantLinLay.allocSize;
+            bool swOk = resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
+                                                   clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
+                                                   true, bo->swizzle_mode, bo->dcc, bo->dcc_max_block,
+                                                   in->width, in->height, in->bpr,
+                                                   &finalBpe, &finalSw, &finalDcc, &finalDccMaxBlk);
+            if (swOk && finalSw == kSwizzle64k2d) {
+                const Tiled64k2dLayout tlay = compute_tiled_64k_2d_layout(
+                    in->width, in->height, in->bpr, finalBpe, e->sysmem_len, e->plane_count);
+                if (!tlay.ok || (bo->gpu_mc & (kTiled64kAlign - 1ull)) != 0ull) {
+                    swOk = false;
+                } else if (finalDcc && bo->size > kDccGartWindowBytes) {
+                    swOk = false;
+                } else {
+                    finalPitch = tlay.vramPitch;
+                    finalMinSize = tlay.allocSize;
+                }
+            }
+            if (!swOk || finalMinSize > bo->size) {
+                errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                errKr = kIOReturnBadArgument;
+            } else {
+            if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+                const uint32_t di = gPrimarySurfaces.display_index(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+                if (di != PrimarySurfaceSet::kUnknownDisp) {
+                    bo->display_index = di;
+                    bo->primary_plane = (di == 0u);
+                }
+            }
+            const bool writableImport = (in->flags & RDNA4N_IOACCEL_IMPORT_F_WRITABLE) != 0u;
+            if (!same_proc_uid(bo->owner_uid, callerUid)) {
+                bo->was_shared = true;
+                if (writableImport) {
+                    bo->owner_uid = 0ull;
+                    bo->owner_pid = 0;
+                }
+            }
             e->resource_id  = in->ioaccel_resource_id;
             e->iosurface_id = in->iosurface_id;
             e->width        = in->width;
             e->height       = in->height;
             e->surf_bpr     = in->bpr;
-            e->vram_pitch   = wantLay.vramPitch;
+            e->vram_pitch   = finalPitch;
 
             bo->iosurface_id = in->iosurface_id;
             bo->width        = in->width;
             bo->height       = in->height;
             bo->surf_bpr     = in->bpr;
-            bo->vram_pitch   = wantLay.vramPitch;
+            bo->vram_pitch   = finalPitch;
+            if (finalBpe != 0u) bo->bpe = static_cast<uint8_t>(finalBpe);
 
             if (lazyBo == bo) {
                 // Reuse the +1 caller ref already returned by ensure_vram_bo_unlocked.
@@ -2674,17 +4587,34 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 sn.bo = bo;
             }
             sn.retain_md_locked(e->md_ptr);
-            sn.gpu_mc     = bo->gpu_mc;
-            sn.size       = bo->size;
-            sn.vram_pitch = bo->vram_pitch;
-            sn.surf_bpr   = bo->surf_bpr;
-            sn.height     = bo->height;
-            sn.vis        = bo->vis;
-            sn.vram_valid = bo->vram_valid;
-            sn.last_seed  = bo->last_synced_seed;
+            sn.gpu_mc       = bo->gpu_mc;
+            sn.size         = bo->size;
+            sn.vram_pitch   = bo->vram_pitch;
+            sn.surf_bpr     = bo->surf_bpr;
+            sn.width        = bo->width;
+            sn.height       = bo->height;
+            sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+            sn.swizzle_mode  = bo->swizzle_mode;
+            sn.bpe           = bo->bpe ? bo->bpe : 4u;
+            sn.dcc           = bo->dcc;
+            sn.dcc_max_block = bo->dcc_max_block;
+            sn.vis           = bo->vis;
+            sn.gpu_dirty     = bo->gpu_dirty;
+            sn.vram_valid    = bo->vram_valid;
+            sn.last_seed     = bo->last_synced_seed;
+            sn.write_gen     = bo->write_gen;
+            sn.prod_sess     = bo->producer_session_token;
+            sn.prod_synch    = bo->producer_syncobj_h;
+            sn.prod_val      = bo->producer_fence_value;
+            sn.prod_gfx      = bo->producer_gfx_seq;
+            sn.prod_kcq      = bo->producer_kcq_seq;
 
             const bool expectCpu = (in->flags & RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS) != 0u;
-            needPageon = expectCpu && (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
+            const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+            needPublishWait = expectCpu && bo->vram_valid && (pubInflight > 0u);
+            needPageon = should_pageon_for_seed(expectCpu, bo->vram_valid, bo->gpu_dirty,
+                                                pubInflight, in->cur_seed, bo->last_synced_seed);
+            }
         }
     }
     if (lazyBo) {
@@ -2696,18 +4626,47 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         return errKr;
     }
 
-    // Run on-demand SDMA pageon strictly OUTSIDE gResRegLock and Session::lock.
+    if (needPublishWait && sn.bo) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        const bool expectCpu = (in->flags & RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS) != 0u;
+        ScopedLock lk(gResRegLock);
+        sn.gpu_dirty  = sn.bo->gpu_dirty;
+        sn.vram_valid = sn.bo->vram_valid;
+        sn.last_seed  = sn.bo->last_synced_seed;
+        sn.write_gen  = sn.bo->write_gen;
+        sn.prod_sess  = sn.bo->producer_session_token;
+        sn.prod_synch = sn.bo->producer_syncobj_h;
+        sn.prod_val   = sn.bo->producer_fence_value;
+        sn.prod_gfx   = sn.bo->producer_gfx_seq;
+        sn.prod_kcq   = sn.bo->producer_kcq_seq;
+        const uint32_t pubInflight = __atomic_load_n(&sn.bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPageon = should_pageon_for_seed(expectCpu, sn.bo->vram_valid, sn.bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, sn.bo->last_synced_seed);
+    }
+
+    // Run on-demand SDMA pageon strictly OUTSIDE gResRegLock and Session::lock,
+    // waiting for any in-flight GPU producer fence before touching VRAM.
+    bool didPageon = false;
     if (needPageon) {
-        bool didTransfer = false;
-        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
-        sn.release_md();
-        if (pkr != kIOReturnSuccess) {
+        const IOReturn wkr = wait_producer_bounded(sn);
+        if (wkr != kIOReturnSuccess) {
+            sn.release_md();
             release_bo_internal(sn.bo, n1c_hung());
             out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return pkr;
+            return wkr;
+        }
+        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
+        sn.release_md();
+        if (pkr != kIOReturnSuccess || !didPageon) {
+            release_bo_internal(sn.bo, n1c_hung());
+            out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
-        sn.bo->last_synced_seed = in->cur_seed;
+        if (sn.bo->write_gen == sn.write_gen) {
+            sn.bo->last_synced_seed = advance_synced_seed(sn.bo->last_synced_seed, in->cur_seed);
+            sn.bo->gpu_dirty = false;
+        }
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();
@@ -2741,8 +4700,11 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     b.kind         = sn.vis ? kBoVis : kBoHi;
     b.mc           = sn.gpu_mc;
     b.size         = sn.size;
-    b.flags        = RDNA4N_GEM_VRAM_CLEARED | RDNA4N_GEM_VM_ALWAYS_VALID;
-    b.sharedVramBo = sn.bo; // Ownership of +1 ref transfers to Session BO slot.
+    b.flags        = RDNA4N_GEM_VRAM_CLEARED | RDNA4N_GEM_VM_ALWAYS_VALID |
+                     (sn.dcc ? RDNA4N_GEM_GFX12_DCC : 0ull);
+    b.dcc          = sn.dcc ? 1u : 0u;
+    retain_bo(sn.bo);       // Keep +1 ref across post-unlock gResRegLock readback (IOUserClientDefaultLocking=false).
+    b.sharedVramBo = sn.bo; // Ownership of original +1 ref transfers to Session BO slot.
     IOLockUnlock(s->lock);
 
     {
@@ -2753,8 +4715,10 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         out->fence_export_token = sn.bo->producer_fence_token;
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
-        out->status             = RDNA4N_IOACCEL_RES_OK;
+        out->status             = encode_import_status(
+            RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode, sn.bo->dcc, sn.bo->dcc_max_block, didPageon);
     }
+    release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;
 }
 
@@ -2774,7 +4738,15 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     }
     const bool hasSyncobj = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ) != 0u;
     const bool hasToken   = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN) != 0u;
-    if ((hasSyncobj && hasToken) || (in->flags & ~(RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN)) != 0u) {
+    const bool skipPageon = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
+                            ((in->flags & RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON) != 0u);
+    const bool forWrite   = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
+                            ((in->flags & RDNA4N_IOACCEL_SYNC_F_FOR_WRITE) != 0u);
+    const uint32_t validFlags = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED)
+        ? (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
+           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON | RDNA4N_IOACCEL_SYNC_F_FOR_WRITE)
+        : (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN);
+    if ((hasSyncobj && hasToken) || (in->flags & ~validFlags) != 0u) {
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
         return kIOReturnBadArgument;
     }
@@ -2813,6 +4785,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             resolvedToken = in->fence_export_token;
         }
 
+        const uint64_t callerUid = current_proc_uid();
         const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 
@@ -2831,9 +4804,22 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
             }
             GarnetSharedVramBo *bo = e->bo;
+            if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+                const uint32_t di = gPrimarySurfaces.display_index(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+                if (di != PrimarySurfaceSet::kUnknownDisp) {
+                    bo->display_index = di;
+                    bo->primary_plane = (di == 0u);
+                }
+            }
+            if (!same_proc_uid(bo->owner_uid, callerUid)) {
+                bo->was_shared = true;
+                bo->owner_uid  = 0ull;
+                bo->owner_pid  = 0;
+            }
             bo->gpu_dirty              = true;
             bo->vram_valid             = true;
-            bo->last_synced_seed       = in->cur_seed;
+            bo->last_synced_seed       = advance_synced_seed(bo->last_synced_seed, in->cur_seed);
             bo->write_gen             += 1ull;
             myWriteGen                 = bo->write_gen;
             bo->producer_fence_token   = resolvedToken;
@@ -2846,7 +4832,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             out->fence_export_token = bo->producer_fence_token;
             out->fence_value        = bo->producer_fence_value;
             out->synced_seed        = bo->last_synced_seed;
-            out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY | RDNA4N_IOACCEL_SYNC_F_VRAM_VALID;
+            out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY |
+                                      RDNA4N_IOACCEL_SYNC_F_VRAM_VALID |
+                                      display_plane_sync_flags(bo->primary_plane, bo->display_index,
+                                                               RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                                               RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
             out->status             = RDNA4N_IOACCEL_RES_OK;
 
             if (gMeta.resLifecycleReady && e->res_self) {
@@ -2854,6 +4844,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 dirtyResObj->retain();
                 retain_bo(bo);
                 dirtyBo = bo;
+                __atomic_add_fetch(&bo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
                 if (e->surf_ptr) {
                     surfObj = static_cast<OSObject *>(e->surf_ptr);
                     surfObj->retain();
@@ -2863,22 +4854,28 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
 
         // Notify IOSurfaceDeviceCache::setCurrent() + mark A's dirty-level bits via
         // IOAccelResource2::dirtyLevel(0, 0) strictly OUTSIDE all Garnet locks (preserving
-        // IOSurface::fLock -> Garnet lock hierarchy). Because setCurrent() bumps IOSurface's
-        // unlock seed, refresh bo->last_synced_seed immediately so cross-process GPU consumers
-        // do not mistake the GPU's own seed bump for a CPU write.
+        // IOSurface::fLock -> Garnet lock hierarchy). Because publish_dirty_inflight > 0
+        // across this window, concurrent IMPORT/SYNC_SEED serialize and never fire a spurious
+        // SDMA pageon from stale CPU SysMem before postSeed is recorded.
         if (dirtyResObj && dirtyBo) {
             const auto resDirty = reinterpret_cast<ResDirtyLevelFn>(
                 static_cast<uintptr_t>(gMeta.resDirtyLevelFn));
             resDirty(dirtyResObj, 0u, 0u);
+            uint32_t postSeed = 0u;
             if (surfObj && gMeta.surfGetSeedFn != 0ull) {
                 const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
                     static_cast<uintptr_t>(gMeta.surfGetSeedFn));
-                const uint32_t postSeed = getSeed(surfObj);
+                postSeed = getSeed(surfObj);
+            }
+            {
                 ScopedLock lk(gResRegLock);
-                if (dirtyBo->write_gen == myWriteGen) {
-                    dirtyBo->last_synced_seed = postSeed;
-                    out->synced_seed = postSeed;
+                if (postSeed != 0u) {
+                    dirtyBo->last_synced_seed = advance_synced_seed(dirtyBo->last_synced_seed, postSeed);
+                    if (dirtyBo->write_gen == myWriteGen) {
+                        out->synced_seed = dirtyBo->last_synced_seed;
+                    }
                 }
+                __atomic_sub_fetch(&dirtyBo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
             }
             if (surfObj) surfObj->release();
             dirtyResObj->release();
@@ -2888,8 +4885,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     }
 
     // RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED
+    const uint64_t callerUid = current_proc_uid();
     PagingSnap sn {};
     bool needPageon = false;
+    bool needPublishWait = false;
+    bool isDisplayPlane = false;
     bool permDenied = false;
     {
         ScopedLock lk(gResRegLock);
@@ -2901,46 +4901,118 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
         GarnetSharedVramBo *bo = e->bo;
+        if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+            const uint32_t di = gPrimarySurfaces.display_index(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                bo->display_index = di;
+                bo->primary_plane = (di == 0u);
+            }
+        }
+        if (!same_proc_uid(bo->owner_uid, callerUid)) {
+            bo->was_shared = true;
+        }
         retain_bo(bo);
-        sn.bo         = bo;
+        sn.bo            = bo;
         sn.retain_md_locked(e->md_ptr);
-        sn.gpu_mc     = bo->gpu_mc;
-        sn.size       = bo->size;
-        sn.vram_pitch = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
-        sn.surf_bpr   = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
-        sn.height     = bo->height ? bo->height : e->height;
-        sn.vis        = bo->vis;
-        sn.vram_valid = bo->vram_valid;
-        sn.last_seed  = bo->last_synced_seed;
+        sn.gpu_mc        = bo->gpu_mc;
+        sn.size          = bo->size;
+        sn.vram_pitch    = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr      = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.width         = bo->width ? bo->width : e->width;
+        sn.height        = bo->height ? bo->height : e->height;
+        sn.plane_count   = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
+        sn.gpu_dirty     = bo->gpu_dirty;
+        sn.vram_valid    = bo->vram_valid;
+        sn.last_seed     = bo->last_synced_seed;
+        sn.write_gen     = bo->write_gen;
+        sn.prod_sess     = bo->producer_session_token;
+        sn.prod_synch    = bo->producer_syncobj_h;
+        sn.prod_val      = bo->producer_fence_value;
+        sn.prod_gfx      = bo->producer_gfx_seq;
+        sn.prod_kcq      = bo->producer_kcq_seq;
+        isDisplayPlane   = bo->primary_plane || (bo->display_index != PrimarySurfaceSet::kUnknownDisp);
 
-        needPageon = (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
+        const uint32_t pubInflight = __atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPublishWait = !skipPageon && bo->vram_valid && (pubInflight > 0u);
+        needPageon = should_pageon_for_seed(!skipPageon, bo->vram_valid, bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, bo->last_synced_seed);
+    }
+
+    if (needPublishWait && sn.bo) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        ScopedLock lk(gResRegLock);
+        sn.gpu_dirty  = sn.bo->gpu_dirty;
+        sn.vram_valid = sn.bo->vram_valid;
+        sn.last_seed  = sn.bo->last_synced_seed;
+        sn.write_gen  = sn.bo->write_gen;
+        sn.prod_sess  = sn.bo->producer_session_token;
+        sn.prod_synch = sn.bo->producer_syncobj_h;
+        sn.prod_val   = sn.bo->producer_fence_value;
+        sn.prod_gfx   = sn.bo->producer_gfx_seq;
+        sn.prod_kcq   = sn.bo->producer_kcq_seq;
+        const uint32_t pubInflight = __atomic_load_n(&sn.bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        needPageon = should_pageon_for_seed(!skipPageon, sn.bo->vram_valid, sn.bo->gpu_dirty,
+                                            pubInflight, in->cur_seed, sn.bo->last_synced_seed);
     }
 
     bool didPageon = false;
     if (needPageon) {
-        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
-        sn.release_md();
-        if (pkr != kIOReturnSuccess) {
+        const IOReturn wkr = wait_producer_bounded(sn);
+        if (wkr != kIOReturnSuccess) {
+            sn.release_md();
             release_bo_internal(sn.bo, n1c_hung());
             out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return pkr;
+            return wkr;
+        }
+        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
+        sn.release_md();
+        if (pkr != kIOReturnSuccess || !didPageon) {
+            release_bo_internal(sn.bo, n1c_hung());
+            out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
+            return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
-        sn.bo->last_synced_seed = in->cur_seed;
+        if (sn.bo->write_gen == sn.write_gen) {
+            sn.bo->last_synced_seed = advance_synced_seed(sn.bo->last_synced_seed, in->cur_seed);
+            sn.bo->gpu_dirty = false;
+        }
         sn.bo->vram_valid = true;
     } else {
         sn.release_md();
     }
 
+    // Fence GPU writers targeting a display swapchain BO against active HUBP scanout
+    // retirement (primary or secondary head) strictly outside gResRegLock.
+    if (forWrite && isDisplayPlane && sn.bo) {
+        (void)rdna4disp_bo_wait_scanout_retire(sn.bo, 40ull * 1000000ull);
+    }
+
+    bool deliveredPrimary = false;
     {
         ScopedLock lk(gResRegLock);
+        const uint32_t dispFlags = display_plane_sync_flags(
+            sn.bo->primary_plane, sn.bo->display_index,
+            RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+            RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
+        deliveredPrimary        = (dispFlags & RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE) != 0u;
         out->fence_export_token = sn.bo->producer_fence_token;
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->flags              = (didPageon ? RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE : 0u) |
+                                  dispFlags |
                                   (sn.bo->gpu_dirty ? RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY : 0u) |
                                   (sn.bo->vram_valid ? RDNA4N_IOACCEL_SYNC_F_VRAM_VALID : 0u);
         out->status             = RDNA4N_IOACCEL_RES_OK;
+    }
+    if (deliveredPrimary &&
+        __atomic_exchange_n(&gPrimarySyncLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        IORES_LOG("primary DisplayPipe flag delivered to shared VRAM client");
     }
     release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;
@@ -2950,7 +5022,315 @@ void release_shared_bo(void *sharedBoPtr, bool leak) {
     release_bo_internal(static_cast<GarnetSharedVramBo *>(sharedBoPtr), leak);
 }
 
+namespace {
+
+GarnetResEntry *find_scanout_res_locked(void *resPtr, void *surfPtr) {
+    if (resPtr) {
+        if (GarnetResEntry *e = find_res_locked(resPtr)) {
+            if (e->bo) return e;
+        }
+    }
+    if (surfPtr && gResTable) {
+        GarnetResEntry *best = nullptr;
+        for (uint32_t i = 0u; i < kResTableCap; ++i) {
+            GarnetResEntry &cand = gResTable[i];
+            if (!cand.inUse || !cand.bo || cand.surf_ptr != surfPtr) continue;
+            if (!best || cand.seq >= best->seq) {
+                best = &cand;
+            }
+        }
+        if (best) return best;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out) {
+    if (!out) return false;
+    *out = ScanoutBoSnap {};
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    GarnetSharedVramBo *bo = nullptr;
+    OSObject *surfObj = nullptr;
+    bool needPublishWait = false;
+    auto fillDynamicLocked = [](const GarnetSharedVramBo *src, ScanoutBoSnap *dst) {
+        dst->vram_valid  = src->vram_valid;
+        dst->gpu_dirty   = src->gpu_dirty;
+        dst->synced_seed = src->last_synced_seed;
+        dst->write_gen   = src->write_gen;
+        const bool seqReady = (src->producer_syncobj_h == 0u) &&
+                              (src->producer_gfx_seq <= gfx_seq_read()) &&
+                              (src->producer_kcq_seq <= kcq_seq_read());
+        dst->producer_ready = (!src->gpu_dirty) ||
+                              (src->producer_signaled_gen >= src->write_gen && src->write_gen != 0ull) ||
+                              seqReady;
+    };
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        bo = e->bo;
+        retain_bo(bo);
+        out->bo_token     = bo;
+        out->gpu_mc       = bo->gpu_mc;
+        out->size         = bo->size;
+        out->vram_pitch   = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        out->width        = bo->width ? bo->width : e->width;
+        out->height       = bo->height ? bo->height : e->height;
+        out->surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        out->iosurface_id = bo->iosurface_id ? bo->iosurface_id : e->iosurface_id;
+        out->vis            = bo->vis;
+        out->swizzle_mode   = bo->swizzle_mode;
+        out->dcc            = bo->dcc;
+        out->dcc_max_block  = bo->dcc_max_block;
+        fillDynamicLocked(bo, out);
+        needPublishWait = bo->vram_valid &&
+                          (__atomic_load_n(&bo->publish_dirty_inflight, __ATOMIC_ACQUIRE) > 0u);
+        if (e->surf_ptr && gMeta.surfGetSeedFn != 0ull) {
+            surfObj = static_cast<OSObject *>(e->surf_ptr);
+            surfObj->retain();
+        }
+    }
+
+    if (needPublishWait && bo) {
+        wait_publish_dirty_quiesce_unlocked(bo);
+        ScopedLock lk(gResRegLock);
+        fillDynamicLocked(bo, out);
+    }
+
+    if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+        const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetSeedFn));
+        out->live_seed  = getSeed(surfObj);
+        out->seed_known = true;
+    }
+    if (surfObj) surfObj->release();
+    return true;
+}
+
+bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
+                                bool *outDidPageon,
+                                bool *outProducerBusy) {
+    if (outDidPageon) *outDidPageon = false;
+    if (outProducerBusy) *outProducerBusy = false;
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    PagingSnap sn {};
+    OSObject *surfObj = nullptr;
+    uint32_t pubInflight = 0u;
+    auto refreshSnapLocked = [](PagingSnap *dst, uint32_t *outPubInflight) {
+        const GarnetSharedVramBo *src = dst->bo;
+        dst->vram_valid = src->vram_valid;
+        dst->gpu_dirty  = src->gpu_dirty;
+        dst->last_seed  = src->last_synced_seed;
+        dst->write_gen  = src->write_gen;
+        dst->prod_sess  = src->producer_session_token;
+        dst->prod_synch = src->producer_syncobj_h;
+        dst->prod_val   = src->producer_fence_value;
+        dst->prod_gfx   = src->producer_gfx_seq;
+        dst->prod_kcq   = src->producer_kcq_seq;
+        if (outPubInflight) {
+            *outPubInflight = __atomic_load_n(&src->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+        }
+    };
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        GarnetSharedVramBo *bo = e->bo;
+        retain_bo(bo);
+        sn.bo         = bo;
+        sn.retain_md_locked(e->md_ptr);
+        sn.gpu_mc       = bo->gpu_mc;
+        sn.size         = bo->size;
+        sn.vram_pitch   = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.width        = bo->width ? bo->width : e->width;
+        sn.height       = bo->height ? bo->height : e->height;
+        sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
+        refreshSnapLocked(&sn, &pubInflight);
+        if (e->surf_ptr && gMeta.surfGetSeedFn != 0ull) {
+            surfObj = static_cast<OSObject *>(e->surf_ptr);
+            surfObj->retain();
+        }
+    }
+
+    if (sn.vram_valid && pubInflight > 0u) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        ScopedLock lk(gResRegLock);
+        refreshSnapLocked(&sn, &pubInflight);
+    }
+
+    // Bound producer wait to 1 vblank (~16 ms); caller holds frontbuffer or falls back on timeout.
+    if (sn.gpu_dirty) {
+        const IOReturn wkr = wait_producer_bounded(sn, kScanoutProducerWaitNs);
+        if (wkr != kIOReturnSuccess) {
+            if (outProducerBusy) *outProducerBusy = true;
+            if (surfObj) surfObj->release();
+            sn.release_md();
+            release_bo_internal(sn.bo, n1c_hung());
+            return false;
+        }
+        ScopedLock lk(gResRegLock);
+        if (sn.bo->write_gen == sn.write_gen && sn.write_gen != 0ull &&
+            sn.bo->producer_signaled_gen < sn.write_gen) {
+            sn.bo->producer_signaled_gen = sn.write_gen;
+        }
+        refreshSnapLocked(&sn, &pubInflight);
+    }
+
+    if (sn.vram_valid && pubInflight > 0u) {
+        wait_publish_dirty_quiesce_unlocked(sn.bo);
+        ScopedLock lk(gResRegLock);
+        refreshSnapLocked(&sn, &pubInflight);
+    }
+
+    // Invoked unlocked outside gResRegLock: IOSurface::getUnlockSeed reads an atomic seed.
+    bool seedKnown = false;
+    uint32_t liveSeed = 0u;
+    if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+        const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetSeedFn));
+        liveSeed = getSeed(surfObj);
+        seedKnown = true;
+    }
+    if (surfObj) surfObj->release();
+
+    // Re-check write_gen and publish_dirty_inflight under gResRegLock before deciding pageon
+    // so a concurrent PUBLISH_WRITE can never be overwritten by stale SysMem.
+    bool needSecondWait = false;
+    {
+        ScopedLock lk(gResRegLock);
+        if (sn.bo->write_gen != sn.write_gen) {
+            refreshSnapLocked(&sn, &pubInflight);
+            needSecondWait = sn.gpu_dirty;
+        } else {
+            pubInflight = __atomic_load_n(&sn.bo->publish_dirty_inflight, __ATOMIC_ACQUIRE);
+            sn.last_seed = sn.bo->last_synced_seed;
+            sn.vram_valid = sn.bo->vram_valid;
+            sn.gpu_dirty = sn.bo->gpu_dirty;
+        }
+    }
+    if (needSecondWait) {
+        const IOReturn wkr = wait_producer_bounded(sn, kScanoutProducerWaitNs);
+        if (wkr != kIOReturnSuccess) {
+            if (outProducerBusy) *outProducerBusy = true;
+            sn.release_md();
+            release_bo_internal(sn.bo, n1c_hung());
+            return false;
+        }
+        ScopedLock lk(gResRegLock);
+        if (sn.bo->write_gen == sn.write_gen && sn.write_gen != 0ull &&
+            sn.bo->producer_signaled_gen < sn.write_gen) {
+            sn.bo->producer_signaled_gen = sn.write_gen;
+        }
+        refreshSnapLocked(&sn, &pubInflight);
+    }
+
+    bool ok = true;
+    const bool needPageon = should_scanout_prepare_pageon(
+        sn.vram_valid, sn.gpu_dirty, pubInflight, seedKnown, liveSeed, sn.last_seed);
+    if (needPageon && sn.md != nullptr && sn.vram_pitch != 0u && sn.surf_bpr != 0u && sn.height != 0u) {
+        bool didTransfer = false;
+        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+        if (pkr == kIOReturnSuccess) {
+            if (outDidPageon) *outDidPageon = didTransfer;
+            ScopedLock lk(gResRegLock);
+            if (sn.bo->write_gen == sn.write_gen) {
+                sn.bo->vram_valid = true;
+                if (seedKnown) {
+                    sn.bo->last_synced_seed = advance_synced_seed(sn.bo->last_synced_seed, liveSeed);
+                }
+                if (didTransfer) sn.bo->gpu_dirty = false;
+            }
+        } else {
+            ok = false;
+        }
+    }
+    sn.release_md();
+    release_bo_internal(sn.bo, n1c_hung());
+    return ok;
+}
+
+bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr) {
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    PagingSnap sn {};
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        GarnetSharedVramBo *bo = e->bo;
+        if (!bo->vram_valid || !bo->gpu_dirty) return false;
+        void *const useMd = e->md_ptr ? e->md_ptr : mdPtr;
+        if (!useMd) return false;
+        retain_bo(bo);
+        sn.bo          = bo;
+        sn.retain_md_locked(useMd);
+        sn.gpu_mc       = bo->gpu_mc;
+        sn.size         = bo->size;
+        sn.vram_pitch   = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.width        = bo->width ? bo->width : e->width;
+        sn.height       = bo->height ? bo->height : e->height;
+        sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.swizzle_mode  = bo->swizzle_mode;
+        sn.bpe           = bo->bpe ? bo->bpe : 4u;
+        sn.dcc           = bo->dcc;
+        sn.dcc_max_block = bo->dcc_max_block;
+        sn.vis           = bo->vis;
+        sn.vram_valid  = bo->vram_valid;
+        sn.gpu_dirty   = bo->gpu_dirty;
+        sn.write_gen   = bo->write_gen;
+        sn.prod_sess   = bo->producer_session_token;
+        sn.prod_synch  = bo->producer_syncobj_h;
+        sn.prod_val    = bo->producer_fence_value;
+        sn.prod_gfx    = bo->producer_gfx_seq;
+        sn.prod_kcq    = bo->producer_kcq_seq;
+    }
+
+    // Strictly outside gResRegLock and Ranks 0..4: wait for GPU producer and pageoff VRAM -> SysMem.
+    bool didTransfer = false;
+    if (sn.md != nullptr && sn.vram_pitch != 0u && sn.surf_bpr != 0u && sn.height != 0u &&
+        wait_producer_bounded(sn, kScanoutProducerWaitNs) == kIOReturnSuccess) {
+        const IOReturn kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+        if (kr == kIOReturnSuccess) {
+            ScopedLock lk(gResRegLock);
+            if (sn.bo->write_gen == sn.write_gen) {
+                if (sn.write_gen != 0ull && sn.bo->producer_signaled_gen < sn.write_gen) {
+                    sn.bo->producer_signaled_gen = sn.write_gen;
+                }
+                if (didTransfer) sn.bo->gpu_dirty = false;
+            }
+        }
+    }
+    sn.release_md();
+    release_bo_internal(sn.bo, n1c_hung());
+    return didTransfer;
+}
+
+void retain_scanout_bo(void *boToken) {
+    retain_bo(static_cast<GarnetSharedVramBo *>(boToken));
+}
+
+void release_scanout_bo(void *boToken, bool leak) {
+    release_bo_internal(static_cast<GarnetSharedVramBo *>(boToken), leak);
+}
+
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
+    flush_recycle_pool_all();
     if (!fn || !gResRegLock || !gVmTable) return true;
     // Snapshot unique live BOs under gResRegLock, then push outside the leaf lock.
     struct RangeSnap {
@@ -2987,6 +5367,94 @@ bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {
     }
     IOFree(snaps, sizeof(RangeSnap) * kVmTableCap);
     return ok;
+}
+
+void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitKcq) {
+    if (outWaitGfx) *outWaitGfx = 0ull;
+    if (outWaitKcq) *outWaitKcq = 0ull;
+    if (!gCtx) return;
+    if (n1c_hung()) {
+        gRecyclePool.discard_on_hang();
+        return;
+    }
+    const uint64_t gfxR = gfx_seq_read();
+    const uint64_t kcqR = kcq_seq_read();
+    uint64_t waitGfx = 0ull, waitKcq = 0ull;
+    bool freedAny = false;
+    for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+        PurePooledVram &e = gRecyclePool.entries[i];
+        if (!e.inUse) continue;
+        if (gfxR >= e.retireGfxSeq && kcqR >= e.retireKcqSeq) {
+            free_retired_pooled_locked(e);
+            gRecyclePool.totalBytes = (gRecyclePool.totalBytes >= e.size)
+                                          ? (gRecyclePool.totalBytes - e.size) : 0ull;
+            e = PurePooledVram {};
+            if (gRecyclePool.count > 0u) --gRecyclePool.count;
+            freedAny = true;
+        } else {
+            if (e.retireGfxSeq > waitGfx) waitGfx = e.retireGfxSeq;
+            if (e.retireKcqSeq > waitKcq) waitKcq = e.retireKcqSeq;
+        }
+    }
+    if (freedAny) telemetry_v2_sync_vram(gCtx);
+    if (outWaitGfx) *outWaitGfx = waitGfx;
+    if (outWaitKcq) *outWaitKcq = waitKcq;
+}
+
+void flush_recycle_pool_pid(int32_t pid) {
+    if (pid <= 0 || !gVramPoolLock) return;
+    PurePooledVram flushed[kVramRecyclePoolCap] {};
+    uint32_t nDefer = 0u;
+    {
+        ScopedLock vp(gVramPoolLock);
+        if (n1c_hung()) {
+            gRecyclePool.discard_on_hang();
+            return;
+        }
+        const uint32_t n = gRecyclePool.flush_pid(pid, flushed, kVramRecyclePoolCap);
+        const uint64_t gfxR = gfx_seq_read();
+        const uint64_t kcqR = kcq_seq_read();
+        bool freedAny = false;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (gfxR >= flushed[i].retireGfxSeq && kcqR >= flushed[i].retireKcqSeq) {
+                free_retired_pooled_locked(flushed[i]);
+                freedAny = true;
+            } else {
+                if (nDefer != i) flushed[nDefer] = flushed[i];
+                ++nDefer;
+            }
+        }
+        if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
+    }
+    defer_pooled_list_unlocked(flushed, nDefer);
+}
+
+void flush_recycle_pool_all() {
+    if (!gVramPoolLock) return;
+    PurePooledVram flushed[kVramRecyclePoolCap] {};
+    uint32_t nDefer = 0u;
+    {
+        ScopedLock vp(gVramPoolLock);
+        if (n1c_hung()) {
+            gRecyclePool.discard_on_hang();
+            return;
+        }
+        const uint32_t n = gRecyclePool.flush_all(flushed, kVramRecyclePoolCap);
+        const uint64_t gfxR = gfx_seq_read();
+        const uint64_t kcqR = kcq_seq_read();
+        bool freedAny = false;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (gfxR >= flushed[i].retireGfxSeq && kcqR >= flushed[i].retireKcqSeq) {
+                free_retired_pooled_locked(flushed[i]);
+                freedAny = true;
+            } else {
+                if (nDefer != i) flushed[nDefer] = flushed[i];
+                ++nDefer;
+            }
+        }
+        if (freedAny && gCtx) telemetry_v2_sync_vram(gCtx);
+    }
+    defer_pooled_list_unlocked(flushed, nDefer);
 }
 
 } // namespace ioaccel_res

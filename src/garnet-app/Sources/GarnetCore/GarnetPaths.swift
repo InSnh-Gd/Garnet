@@ -86,10 +86,22 @@ public enum GarnetPaths {
     public static let userVulkanDenylistRelPath = "Library/Application Support/Garnet/vulkan-denylist.json"
     public static let vulkanRoutingConfigPath = "/Library/Application Support/Garnet/vulkan-routing.json"
     public static let userVulkanRoutingConfigRelPath = "Library/Application Support/Garnet/vulkan-routing.json"
-    public static let vulkanImplicitLayerDir = "/usr/local/share/vulkan/implicit_layer.d"
-    public static let vulkanAFMFLayerPath = "/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    public static let vulkanImplicitLayerDir = "/Library/Vulkan/implicit_layer.d"
+    public static let vulkanAFMFLayerPath = "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    public static let usrLocalVulkanImplicitLayerDir = "/usr/local/share/vulkan/implicit_layer.d"
+    public static let usrLocalVulkanAFMFLayerPath = "/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
     public static let userVulkanImplicitLayerRelPath = ".local/share/vulkan/implicit_layer.d"
     public static let radvAppBinPath = "/usr/local/bin/radv-app"
+
+    // OpenCL ICD & runtime
+    public static let openclPayloadRelDir = "optional/opencl"
+    public static let openclDylibPath = "/usr/local/lib/libgarnetopencl.dylib"
+    public static let openclRootDir = "/etc/OpenCL"
+    public static let openclVendorsDir = "/etc/OpenCL/vendors"
+    public static let openclICDPath = "/etc/OpenCL/vendors/garnet.icd"
+    public static let privateOpenclRootDir = "/private/etc/OpenCL"
+    public static let privateOpenclVendorsDir = "/private/etc/OpenCL/vendors"
+    public static let privateOpenclICDPath = "/private/etc/OpenCL/vendors/garnet.icd"
 
     // OpenGL 4.6 Zink runtime (native macOS EGL/GLES3.2/GL4.6 + Wine/CrossOver WGL Zink)
     public static let openglRootDir = "/Library/Vulkan/gl"

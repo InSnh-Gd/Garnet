@@ -166,9 +166,24 @@ extern "C" kern_return_t garnet_pci_compat_kmod_start(kmod_info_t *ki, void *dat
     const garnet_pcibar::CompatStatus st =
         garnet_pcibar::verify_iopcifamily_target(mh, SIZE_MAX, anchor, gTarget);
     if (st != garnet_pcibar::CompatStatus::kInstalled) {
+        // Fail closed with zero writes to IOPCIFamily and zero direct PCIe/ECAM
+        // writes: at kmod_start ACPI MCFG/ECAM is not yet initialized by IOPCIFamily,
+        // PCIe ReBAR Extended Cap (0x0015, offset >= 0x100) is unreachable via legacy
+        // CF8h/CFCh, and shrinking BAR0 under active EFI GOP without reprogramming
+        // upstream bridge PFM64 windows risks decode conflicts. GarnetRecover.efi [4]
+        // (ResizeAppleGpuBars = 0 before reboot) is the hardware-safe recovery path.
         gStatus = st;
-        IOLog("GarnetPCIBarCompat: verification failed (%s); no patch applied\n",
-              garnet_pcibar::status_name(st));
+        if (gTarget.hasDetectedUuid) {
+            char uuidStr[37] {};
+            garnet_pcibar::format_uuid(gTarget.detectedUuid, uuidStr);
+            IOLog("GarnetPCIBarCompat: verification failed (%s, uuid=%s); no patch applied "
+                  "(use GarnetRecover.efi [4] for Small-BAR fallback)\n",
+                  garnet_pcibar::status_name(st), uuidStr);
+        } else {
+            IOLog("GarnetPCIBarCompat: verification failed (%s); no patch applied "
+                  "(use GarnetRecover.efi [4] for Small-BAR fallback)\n",
+                  garnet_pcibar::status_name(st));
+        }
         return KERN_SUCCESS;
     }
 

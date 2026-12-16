@@ -483,6 +483,48 @@ inline void write_ia32_pat_msr(uint64_t val) {
     __asm__ volatile("wrmsr" : : "c"(garnetpat::kIa32PatMsr), "a"(lo), "d"(hi) : "memory");
 }
 
+inline uint64_t read_cr0() {
+    uint64_t val = 0ull;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(val));
+    return val;
+}
+
+inline void write_cr0(uint64_t val) {
+    __asm__ volatile("mov %0, %%cr0" : : "r"(val) : "memory");
+}
+
+inline uint64_t read_cr3() {
+    uint64_t val = 0ull;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(val));
+    return val;
+}
+
+inline void write_cr3(uint64_t val) {
+    __asm__ volatile("mov %0, %%cr3" : : "r"(val) : "memory");
+}
+
+inline uint64_t read_cr4() {
+    uint64_t val = 0ull;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(val));
+    return val;
+}
+
+inline void write_cr4(uint64_t val) {
+    __asm__ volatile("mov %0, %%cr4" : : "r"(val) : "memory");
+}
+
+// Flush all local TLB entries (including global entries and all PCIDs when CR4.PGE is set)
+// without touching CR4.PCIDE (clearing PCIDE while CR3[11:0] != 0 raises #GP).
+inline void flush_tlb_all_local() {
+    const uint64_t cr4 = read_cr4();
+    if (garnetpat::cr4_has_pge(cr4)) {
+        write_cr4(garnetpat::cr4_clear_pge(cr4));
+        write_cr4(cr4);
+    } else {
+        write_cr3(garnetpat::cr3_flush_value(read_cr3()));
+    }
+}
+
 struct PatRendezvousCtx {
     uint64_t beforeOr;
     uint64_t afterOr;
@@ -491,6 +533,9 @@ struct PatRendezvousCtx {
     bool     doWrite;
 };
 
+// Intel SDM Vol. 3A 11.12.4 / AMD64 APM Vol. 2 7.8.2 PAT update sequence inside
+// mp_rendezvous_no_intrs (interrupts disabled and online CPUs synchronized):
+//   CR0.CD=1, NW=0 -> wbinvd -> TLB flush -> wrmsr(IA32_PAT) -> wbinvd -> TLB flush -> restore CR0.
 void pat_rendezvous_cb(void *arg) {
     PatRendezvousCtx *c = static_cast<PatRendezvousCtx *>(arg);
     const uint64_t before = read_ia32_pat_msr();
@@ -498,9 +543,14 @@ void pat_rendezvous_cb(void *arg) {
     uint64_t after = before;
     if (c->doWrite && !garnetpat::pa6_wc_active(before)) {
         const uint64_t patched = garnetpat::patch_pa6_wc(before);
+        const uint64_t savedCr0 = read_cr0();
+        write_cr0(garnetpat::cr0_enter_no_fill_cache(savedCr0));
         __asm__ volatile("wbinvd" ::: "memory");
+        flush_tlb_all_local();
         write_ia32_pat_msr(patched);
         __asm__ volatile("wbinvd" ::: "memory");
+        flush_tlb_all_local();
+        write_cr0(savedCr0);
         after = read_ia32_pat_msr();
     }
     __atomic_fetch_or(&c->afterOr, after, __ATOMIC_RELAXED);

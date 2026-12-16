@@ -1,5 +1,5 @@
 /*
- * gm_timeline_sync.c - Pure C11 ABI 2.0 kernel tier client implementation:
+ * gm_timeline_sync.c - ABI 2.0 kernel tier client implementation:
  * timeline syncobj + IRQ async Mach notify, RO WB seqno page reader, VRAM
  * pressure watermarks, and MES UMQ exclusive doorbell validation.
  */

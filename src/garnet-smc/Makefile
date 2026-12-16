@@ -60,7 +60,7 @@ DARWIN_TRIPLE := -target x86_64-apple-macos11.0
 KERNEL_DEFS := \
 	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE \
 	-DAPPLE -DNeXT -D_FORTIFY_SOURCE=0 \
-	-DPRODUCT_NAME=SMCGarnetGPU -DMODULE_VERSION=0.2.6 \
+	-DPRODUCT_NAME=SMCGarnetGPU -DMODULE_VERSION=0.2.7 \
 	-DLILU_CUSTOM_KMOD_INIT=1 -DLILU_CUSTOM_IOKIT_INIT=1 -DLILU_USE_KEXT_VERSION=1
 
 KERNEL_COMMON_FLAGS := \
@@ -127,6 +127,13 @@ $(KEXT_EXEC): $(OBJS)
 		rm -f $@; \
 		exit 1; \
 	fi
+	@undef="$$($(NM) -u $@ | $(CXXFILT))"; \
+	if printf '%s\n' "$$undef" | grep -q 'LiluAPI::requestAccess(' && \
+	   ! printf '%s\n' "$$undef" | grep -q 'LiluAPI::releaseAccess('; then \
+		echo "error: $@ references LiluAPI::requestAccess without LiluAPI::releaseAccess (early-boot Lilu lock deadlock)" >&2; \
+		rm -f $@; \
+		exit 1; \
+	fi
 	@python3 -c 'import subprocess, sys; \
 		syms = {p[-1]: p[-2] for l in subprocess.run(sys.argv[1].split() + [sys.argv[2]], capture_output=True, text=True, check=True).stdout.splitlines() for p in (l.split(),) if len(p) >= 3}; \
 		kbad = [(k, syms.get(k)) for k in ("_kmod_info", "__realmain", "__antimain") if syms.get(k, "") not in set("DdBbSs")] + [(k, syms.get(k)) for k in ("__start", "__stop") if syms.get(k, "") not in set("Tt")]; \
@@ -134,9 +141,10 @@ $(KEXT_EXEC): $(OBJS)
 
 $(KEXT_PLST): Info.plist
 	@mkdir -p $(dir $@)
-	@python3 -c 'import plistlib, sys; \
+	@python3 -c 'import plistlib, re, sys; \
 		p = plistlib.load(open(sys.argv[1], "rb")); \
-		v = lambda s: tuple(int(x) for x in str(s).split(".")); \
+		st = {"d": 0, "a": 1, "b": 2, None: 3}; \
+		v = lambda s: (lambda m: (int(m[1]), int(m[2]), int(m[3]), st[m[4]], int(m[5] or 0)) if m else (_ for _ in ()).throw(AssertionError(f"invalid kext version: {s}")))(re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:([dab])(\d+))?", str(s))); \
 		cv, bv = p.get("OSBundleCompatibleVersion"), p.get("CFBundleVersion"); \
 		(sys.stderr.write(f"error: OSBundleCompatibleVersion ({cv}) > CFBundleVersion ({bv})\n"), sys.exit(1)) if (cv and bv and v(cv) > v(bv)) else None' $<
 	cp $< $@

@@ -193,7 +193,9 @@ cleanup_stage() { rm -rf "$stage"; }
 trap cleanup_stage EXIT
 
 manifest=$(delivery_manifest "$work")
-required=("$GARNET_BUNDLE" "$ACCEL_BUNDLE" "$METAL_BUNDLE.tar"
+accel_rel=$(resolve_payload_accel_relpath "$work") || fail "Missing payload: $ACCEL_BUNDLE"
+accel_src="$work/$accel_rel"
+required=("$GARNET_BUNDLE" "$accel_rel" "$METAL_BUNDLE.tar"
     native-bundle-check mtlprobe-direct garnettest
     MANIFEST.txt SHA256SUMS "$(basename "$manifest")")
 for file in "${required[@]}"; do
@@ -224,12 +226,18 @@ verify_checksum_coverage "$work" "$stage"
 (cd "$work" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) \
     || fail 'Payload checksum verification failed'
 has_hdau=0
-for kext in "$GARNET_BUNDLE" "$ACCEL_BUNDLE"; do
+for kext in "$GARNET_BUNDLE" "$accel_rel"; do
     codesign --verify --deep --strict "$work/$kext" || fail "Payload signature failed: $kext"
 done
 if [ -e "$work/$HDAU_BUNDLE" ] || [ -L "$work/$HDAU_BUNDLE" ]; then
     codesign --verify --deep --strict "$work/$HDAU_BUNDLE" || fail "Payload signature failed: $HDAU_BUNDLE"
     has_hdau=1
+fi
+has_recovery_plist=0
+if [ -f "$work/com.garnet.recovery.plist" ] && [ ! -L "$work/com.garnet.recovery.plist" ]; then
+    plutil -lint "$work/com.garnet.recovery.plist" >/dev/null \
+        || fail 'Invalid payload com.garnet.recovery.plist'
+    has_recovery_plist=1
 fi
 
 verify_delivery_manifest "$work" "$manifest"
@@ -294,7 +302,7 @@ validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1), [$3 require
     while IFS=$'\t' read -r i b e; do
         [ -n "$i" ] || continue
         case "$b" in
-            RDNA4Bringup.kext|RDNA4FB.kext|Navi48FB.kext|Navi48Bringup.kext|RDNA4Accel.kext|Navi48Accel.kext)
+            *RDNA4*.kext|Navi48*.kext)
                 [ "$e" != true ] || fail "Retired kext remains enabled in Kernel.Add: $b";;
             Lilu.kext) [ "$e" != true ] || [ "$lilu_i" -ge 0 ] || lilu_i=$i;;
             AMFIAnchor.kext) [ "$e" != true ] || [ "$amfi_i" -ge 0 ] || amfi_i=$i;;
@@ -378,7 +386,7 @@ if [ "$install_mode" = bootkc ]; then
     if [ -d "$work/optional/bootkc/$ACCEL_BUNDLE" ] || [ -L "$work/optional/bootkc/$ACCEL_BUNDLE" ]; then
         bootkc_accel_src="$work/optional/bootkc/$ACCEL_BUNDLE"
     else
-        bootkc_accel_src="$work/$ACCEL_BUNDLE"
+        bootkc_accel_src="$accel_src"
     fi
     verify_bootkc_kext "$bootkc_garnet_src" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "BootKC $GARNET_BUNDLE"
     if [ "$bootkc_has_hdau" -eq 1 ]; then
@@ -528,6 +536,14 @@ kernel_delete_bundle "$next" Navi48Accel.kext || fail 'Cannot remove Navi48Accel
 kernel_disable_bundle "$next" RDNA4Bringup.kext || fail 'Cannot disable RDNA4Bringup.kext in Kernel.Add'
 kernel_disable_bundle "$next" Navi48Bringup.kext || fail 'Cannot disable Navi48Bringup.kext in Kernel.Add'
 kernel_disable_bundle "$next" RDNA4Accel.kext || fail 'Cannot disable RDNA4Accel.kext in Kernel.Add'
+retired_scan=$(kernel_add_list "$next") || fail 'Cannot inspect Kernel.Add for retired legacy kexts'
+while IFS=$'\t' read -r _ri _rb _re; do
+    [ -n "$_rb" ] || continue
+    case "$_rb" in
+        *RDNA4*.kext|Navi48*.kext)
+            [ "$_re" != true ] || kernel_disable_bundle "$next" "$_rb" || fail "Cannot disable retired kext $_rb in Kernel.Add";;
+    esac
+done <<< "$retired_scan"
 
 if [ "$install_mode" = bootkc ]; then
     had_compat_enabled=0
@@ -668,7 +684,12 @@ fi
 
 opencl_src="$work/optional/opencl"
 opencl_lib_dst="$R/usr/local/lib/libgarnetopencl.dylib"
-opencl_icd_dst="$R/etc/OpenCL/vendors/garnet.icd"
+if [ -L "$R/etc" ]; then
+    opencl_root_dir="$R/private/etc/OpenCL"
+else
+    opencl_root_dir="$R/etc/OpenCL"
+fi
+opencl_icd_dst="$opencl_root_dir/vendors/garnet.icd"
 has_opencl=0
 if [ -e "$opencl_src" ] || [ -L "$opencl_src" ]; then
     [ -d "$opencl_src" ] && [ ! -L "$opencl_src" ] || fail 'Invalid optional/opencl directory'
@@ -812,7 +833,9 @@ verify_afmf_manifest() {  # manifest_json
 
 afmf_src="$work/optional/afmf"
 afmf_lib_dst="$R/usr/local/lib/libgarnet_afmf_layer.dylib"
-afmf_json_dst="$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+afmf_json_dst="$R/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json"
+afmf_usr_local_json_dst="$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+afmf_skip_usr_local_mirror=0
 has_afmf=0
 if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
     [ -d "$afmf_src" ] && [ ! -L "$afmf_src" ] || fail 'Invalid optional/afmf directory'
@@ -825,8 +848,8 @@ if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
         || fail 'Invalid optional/afmf/garnet_afmf_layer.json manifest'
     codesign --verify --strict "$afmf_src/libgarnet_afmf_layer.dylib" \
         || fail 'Garnet AFMF signature failed'
-    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
-        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d"; do
+    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/Library/Vulkan" \
+        "$R/Library/Vulkan/implicit_layer.d"; do
         [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install path: $afmf_parent"
         [ ! -e "$afmf_parent" ] || [ -d "$afmf_parent" ] \
             || fail "Refusing non-directory AFMF install parent path: $afmf_parent"
@@ -836,6 +859,20 @@ if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
         [ ! -e "$afmf_file_dst" ] || [ -f "$afmf_file_dst" ] \
             || fail "Refusing non-regular AFMF install target: $afmf_file_dst"
     done
+    if [ -L "$R/usr/local/share/vulkan" ] || [ -L "$R/usr/local/share/vulkan/implicit_layer.d" ]; then
+        afmf_skip_usr_local_mirror=1
+        note 'WARN: skipping optional /usr/local/share/vulkan/implicit_layer.d AFMF mirror because a parent Vulkan directory is a symlink (primary AFMF layer installed under /Library/Vulkan/implicit_layer.d)'
+    else
+        for afmf_parent in "$R/usr/local/share" "$R/usr/local/share/vulkan" \
+            "$R/usr/local/share/vulkan/implicit_layer.d"; do
+            [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install path: $afmf_parent"
+            [ ! -e "$afmf_parent" ] || [ -d "$afmf_parent" ] \
+                || fail "Refusing non-directory AFMF install parent path: $afmf_parent"
+        done
+        [ ! -L "$afmf_usr_local_json_dst" ] || fail "Refusing symbolic-link AFMF install path: $afmf_usr_local_json_dst"
+        [ ! -e "$afmf_usr_local_json_dst" ] || [ -f "$afmf_usr_local_json_dst" ] \
+            || fail "Refusing non-regular AFMF install target: $afmf_usr_local_json_dst"
+    fi
     has_afmf=1
 fi
 
@@ -982,9 +1019,27 @@ is_garnet_vulkan_symlink() {  # path
     esac
 }
 
+esp_space_pairs=("$next" "$config")
+if [ "$install_mode" = bootkc ]; then
+    esp_space_pairs+=("$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE")
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        esp_space_pairs+=("$bootkc_hdau_src" "$oc/Kexts/$HDAU_BUNDLE")
+    fi
+    esp_space_pairs+=("$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE")
+fi
+if [ "$has_smc" -eq 1 ]; then
+    esp_space_pairs+=("$smc_src" "$oc/Kexts/$SMC_BUNDLE")
+fi
+if [ "$bootkc_use_anchor" -eq 1 ]; then
+    [ -z "$bootkc_stage_amfi_src" ] || esp_space_pairs+=("$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext")
+    [ -z "$bootkc_stage_inj_src" ] || esp_space_pairs+=("$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext")
+fi
+check_esp_free_space "$esp" "$GARNET_ESP_SPACE_MARGIN_KIB" -- "${esp_space_pairs[@]}"
+
 if [ "$check" -eq 1 ]; then
     check_gpubundles_sip_for_plan
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
+    printf 'ESP_FREE_KIB=%s ESP_NEEDED_KIB=%s\n' "$ESP_FREE_PREFLIGHT_AVAIL_KIB" "$ESP_FREE_PREFLIGHT_NEEDED_KIB"
     printf 'INSTALL_MODE=%s\n' "$install_mode"
     [ "$efi_only" -eq 0 ] || printf 'EFI_ONLY=1\n'
     printf 'MANIFEST=%s\n' "$manifest"
@@ -1043,7 +1098,7 @@ if [ "$check" -eq 1 ]; then
     else
         for p in "$oc/Kexts/RDNA4Bringup.kext" \
             "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
-            "$oc/Kexts/$GARNET_BUNDLE"; do
+            "$oc/Kexts/$GARNET_BUNDLE" "$oc/Kexts/$HDAU_BUNDLE" "$oc/Kexts/$ACCEL_BUNDLE"; do
             [ ! -e "$p" ] || printf 'LEGACY_REMOVE=%s\n' "$p"
         done
     fi
@@ -1162,12 +1217,12 @@ install_file_atomic() {  # source target mode
 
 record_path "$oc/Kexts/$GARNET_BUNDLE"
 record_path "$oc/Kexts/$HDAU_BUNDLE"
+record_path "$oc/Kexts/$ACCEL_BUNDLE"
 record_path "$oc/Kexts/$SMC_BUNDLE"
 record_path "$oc/Kexts/RDNA4Bringup.kext"
 record_path "$oc/Kexts/RDNA4FB.kext"
 record_path "$oc/Kexts/Navi48Bringup.kext"
 if [ "$install_mode" = bootkc ]; then
-    record_path "$oc/Kexts/$ACCEL_BUNDLE"
     record_path "$GARNET_SUPPORT_ROOT/firmware"
 else
     record_path "$R/Library/Extensions/$GARNET_BUNDLE"
@@ -1188,12 +1243,18 @@ fi
 if [ "$has_afmf" -eq 1 ]; then
     record_path "$afmf_lib_dst"
     record_path "$afmf_json_dst"
+    if [ "$afmf_skip_usr_local_mirror" -eq 0 ]; then
+        record_path "$afmf_usr_local_json_dst"
+    fi
 fi
 for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt MANIFEST.txt; do
     record_path "$support/$name"
 done
 if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
     record_path "$support/recover-uninstall.sh"
+fi
+if [ "$has_recovery_plist" -eq 1 ]; then
+    record_path "$R/Library/LaunchDaemons/com.garnet.recovery.plist"
 fi
 if [ "$has_garnetctl" -eq 1 ]; then
     record_path "$support/garnetctl"
@@ -1290,14 +1351,34 @@ trap rollback EXIT
 if [ "$efi_only" -eq 1 ]; then
     ensure_dir "$oc/Kexts"
     install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        install_item "$bootkc_hdau_src" "$oc/Kexts/$HDAU_BUNDLE"
+    fi
     install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
+    if [ "$has_smc" -eq 1 ]; then
+        install_item "$smc_src" "$oc/Kexts/$SMC_BUNDLE"
+    fi
     if [ "$bootkc_use_anchor" -eq 1 ]; then
         [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
         [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
     fi
     cp "$next" "$oc/config-native-next.plist"
     mv "$oc/config-native-next.plist" "$config"
-    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor"
+    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor" "$bootkc_has_hdau"
+    if command -v xattr >/dev/null 2>&1; then
+        for qpath in \
+            "$oc/Kexts/$GARNET_BUNDLE" \
+            "$oc/Kexts/$HDAU_BUNDLE" \
+            "$oc/Kexts/$ACCEL_BUNDLE" \
+            "$oc/Kexts/$SMC_BUNDLE" \
+            "$oc/Kexts/GarnetAnchorInjector.kext" \
+            "$oc/Kexts/AMFIAnchor.kext"
+        do
+            if [ -n "$qpath" ] && [ -e "$qpath" ] && [ ! -L "$qpath" ]; then
+                xattr -dr com.apple.quarantine "$qpath" 2>/dev/null || true
+            fi
+        done
+    fi
     committed=1
     trap cleanup_stage EXIT
     note "bootkc-efi-only: updated verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ (Data volume and /Library/GPUBundles untouched)"
@@ -1340,9 +1421,8 @@ else
     install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
     if [ "$has_hdau" -eq 1 ]; then
         install_item "$work/$HDAU_BUNDLE" "$R/Library/Extensions/$HDAU_BUNDLE"
-        rm -rf "$oc/Kexts/$HDAU_BUNDLE"
     fi
-    install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+    install_item "$accel_src" "$R/Library/Extensions/$ACCEL_BUNDLE"
 fi
 if [ "$has_smc" -eq 1 ]; then
     install_item "$smc_src" "$oc/Kexts/$SMC_BUNDLE"
@@ -1384,7 +1464,7 @@ if [ "$has_opencl" -eq 1 ]; then
     ensure_dir "${opencl_icd_dst%/*}"
     repair_private_install_dir "$R/usr/local"
     repair_private_install_dir "${opencl_lib_dst%/*}"
-    repair_private_install_dir "$R/etc/OpenCL"
+    repair_private_install_dir "$opencl_root_dir"
     repair_private_install_dir "${opencl_icd_dst%/*}"
     install_item "$opencl_src/libgarnetopencl.dylib" "$opencl_lib_dst"
     install_item "$opencl_src/garnet.icd" "$opencl_icd_dst"
@@ -1392,22 +1472,35 @@ if [ "$has_opencl" -eq 1 ]; then
     chmod 644 "$opencl_icd_dst"
 fi
 if [ "$has_afmf" -eq 1 ]; then
-    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
-        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d"; do
+    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/Library/Vulkan" \
+        "$R/Library/Vulkan/implicit_layer.d"; do
         [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install directory: $afmf_parent"
     done
     ensure_dir "${afmf_lib_dst%/*}"
     ensure_dir "${afmf_json_dst%/*}"
     repair_private_install_dir "$R/usr/local"
     repair_private_install_dir "${afmf_lib_dst%/*}"
-    repair_private_install_dir "$R/usr/local/share"
-    repair_private_install_dir "$R/usr/local/share/vulkan"
+    repair_private_install_dir "$R/Library/Vulkan"
     repair_private_install_dir "${afmf_json_dst%/*}"
     install_file_atomic "$afmf_src/libgarnet_afmf_layer.dylib" "$afmf_lib_dst" 755
     install_file_atomic "$afmf_src/garnet_afmf_layer.json" "$afmf_json_dst" 644
+    if [ "$afmf_skip_usr_local_mirror" -eq 0 ]; then
+        for afmf_parent in "$R/usr/local/share" "$R/usr/local/share/vulkan" \
+            "$R/usr/local/share/vulkan/implicit_layer.d"; do
+            [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install directory: $afmf_parent"
+        done
+        ensure_dir "${afmf_usr_local_json_dst%/*}"
+        repair_private_install_dir "$R/usr/local/share"
+        repair_private_install_dir "$R/usr/local/share/vulkan"
+        repair_private_install_dir "${afmf_usr_local_json_dst%/*}"
+        install_file_atomic "$afmf_src/garnet_afmf_layer.json" "$afmf_usr_local_json_dst" 644
+    fi
 fi
 if [ "$install_mode" = auxkc ]; then
     chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+    if [ "$has_hdau" -eq 1 ]; then
+        chmod -R a+rX "$R/Library/Extensions/$HDAU_BUNDLE"
+    fi
 fi
 for name in native-bundle-check mtlprobe-direct garnettest; do
     install_item "$work/$name" "$support/$name"
@@ -1419,6 +1512,10 @@ fi
 if [ -f "$work/recover-uninstall.sh" ] && [ ! -L "$work/recover-uninstall.sh" ]; then
     install_item "$work/recover-uninstall.sh" "$support/recover-uninstall.sh"
     chmod 755 "$support/recover-uninstall.sh"
+fi
+if [ "$has_recovery_plist" -eq 1 ]; then
+    install_item "$work/com.garnet.recovery.plist" "$R/Library/LaunchDaemons/com.garnet.recovery.plist"
+    chmod 644 "$R/Library/LaunchDaemons/com.garnet.recovery.plist"
 fi
 printf '%s\n' "$profile" > "$stage/profile"
 install_item "$stage/profile" "$support/profile"
@@ -1449,7 +1546,7 @@ if [ "$install_mode" = bootkc ]; then
 else
     rm -rf "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext" \
-        "$oc/Kexts/$GARNET_BUNDLE"
+        "$oc/Kexts/$GARNET_BUNDLE" "$oc/Kexts/$HDAU_BUNDLE" "$oc/Kexts/$ACCEL_BUNDLE"
 fi
 
 if [ "$has_vulkan_icd" -eq 1 ]; then
@@ -1555,25 +1652,41 @@ else
     validate_kernel_config "$config" "$GARNET_BUNDLE"
 fi
 
-if [ "$install_mode" = auxkc ]; then
-    remove_legacy "$backup"
-else
-    if [ -e "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" ] || launch_job_loaded com.garnet.native-translate; then
-        launchctl bootout system/com.garnet.native-translate >/dev/null 2>&1 || :
-        note 'legacy: stopped com.garnet.native-translate'
-    fi
-    mkdir -p "$backup/legacy"
-    for p in "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" "$support/native-translate" \
-        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate* \
-        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
-        [ -e "$p" ] || [ -L "$p" ] || continue
-        [ ! -L "$p" ] || continue
-        dest="$backup/legacy/nt-${p##*/}"
-        mv "$p" "$dest"
-        printf '%s\t%s\n' "$p" "$dest" >> "$backup/legacy-map.tsv"
-        note "legacy: moved $p -> $dest"
+remove_legacy "$backup"
+
+# Strip browser-applied com.apple.quarantine xattrs from installed outputs (never follows symlinks).
+if command -v xattr >/dev/null 2>&1; then
+    for qpath in \
+        "$R/Library/GPUBundles/$METAL_BUNDLE" \
+        "$R/Library/Extensions/$GARNET_BUNDLE" \
+        "$R/Library/Extensions/$HDAU_BUNDLE" \
+        "$R/Library/Extensions/$ACCEL_BUNDLE" \
+        "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$audio_dst" \
+        "$R/Library/Vulkan" \
+        "$GARNET_SUPPORT_ROOT" \
+        "$R/usr/local/lib/libgarnetopencl.dylib" \
+        "$R/usr/local/lib/libgarnet_afmf_layer.dylib" \
+        "$opencl_icd_dst" \
+        "$oc/Kexts/$GARNET_BUNDLE" \
+        "$oc/Kexts/$HDAU_BUNDLE" \
+        "$oc/Kexts/$ACCEL_BUNDLE" \
+        "$oc/Kexts/$SMC_BUNDLE" \
+        "$oc/Kexts/GarnetPCIBarCompat.kext" \
+        "$oc/Kexts/GarnetAnchorInjector.kext" \
+        "$oc/Kexts/AMFIAnchor.kext"
+    do
+        if [ -n "$qpath" ] && [ -e "$qpath" ] && [ ! -L "$qpath" ]; then
+            xattr -dr com.apple.quarantine "$qpath" 2>/dev/null || true
+        fi
     done
+    if [ "$afmf_skip_usr_local_mirror" -eq 0 ] \
+        && [ -e "$afmf_usr_local_json_dst" ] \
+        && [ ! -L "$afmf_usr_local_json_dst" ]; then
+        xattr -d com.apple.quarantine "$afmf_usr_local_json_dst" 2>/dev/null || true
+    fi
 fi
+
 ensure_dir "$GARNET_XLATE_DUMP_DIR"
 ensure_dir "$GARNET_SPV_CACHE_DIR"
 chown root:wheel "$GARNET_XLATE_DUMP_DIR"; chmod 1777 "$GARNET_XLATE_DUMP_DIR"
