@@ -77,6 +77,8 @@ struct MockDcn {
 	bool otgLockStuck = false;
 	uint32_t otgLockPollsRemaining = 0u;
 	uint32_t otgLockPollsSeen = 0u;
+	uint32_t otgLockDisabledMask = 0u;
+	uint32_t otgLockWrites[4] {};
 
 	// AUX state machine (DPCD native read/write over DP_AUX1)
 	uint8_t auxTx[20] {};
@@ -343,8 +345,8 @@ struct MockDcn {
 				uint32_t cur = regs.count(absDw) ? regs[absDw] : 0u;
 				if ((cur & 1u) != 0u) {
 					++otgLockPollsSeen;
-					if (otgLockStuck) {
-						return 1u; // LOCK=1, UPDATE_LOCK_STATUS=0 (stuck)
+					if (otgLockStuck || ((otgLockDisabledMask & (1u << p)) != 0u)) {
+						return 1u; // LOCK=1, UPDATE_LOCK_STATUS=0 (stuck or OTG disabled)
 					}
 					if (otgLockPollsRemaining > 0u) {
 						--otgLockPollsRemaining;
@@ -427,9 +429,11 @@ struct MockDcn {
 		}
 		for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
 			if (absDw == kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + p * rdna4modeset::kSeg2OtgStride) {
+				++otgLockWrites[p];
 				if (val & 1u) {
 					otgLockPollsRemaining = otgLockDelayPolls;
-					regs[absDw] = (otgLockStuck || otgLockDelayPolls > 0u) ? 0x00000001u : 0x00000101u;
+					const bool stuck = otgLockStuck || ((otgLockDisabledMask & (1u << p)) != 0u);
+					regs[absDw] = (stuck || otgLockDelayPolls > 0u) ? 0x00000001u : 0x00000101u;
 				} else {
 					otgLockPollsRemaining = 0u;
 					regs[absDw] = 0x00000000u;
@@ -1657,6 +1661,47 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			// Explicitly unmapped OPTC_DATA_SOURCE_SELECT (0xFFFF0000) fails closed.
 			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] = 0xFFFF0000u;
 			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 0));
+			assert(mock.deniedWrites == 0u);
+		}
+
+		// Secondary 2:1 ODM combine (OTG2 fed by HUBP2 + HUBP3, with partner OTG3 disabled):
+		// a single programPlaneFormat(hw, 2, depth) updates BOTH HUBP2/CNVC2 and HUBP3/CNVC3
+		// under OTG2_MASTER_UPDATE_LOCK without touching disabled OTG3, whereas calling
+		// programPlaneFormat(hw, 3, depth) on disabled OTG3 fails with lock timeout.
+		{
+			MockDcn mock;
+			mock.otg = 2u;
+			mock.initLiveMiMonitor4k60();
+			mock.otgLockDisabledMask = (1u << 3u);
+			const uint32_t hb2 = 2u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb2 = 2u * rdna4modeset::kSeg2CnvcStride;
+			const uint32_t hb3 = 3u * rdna4modeset::kSeg2HubpStride;
+			const uint32_t cb3 = 3u * rdna4modeset::kSeg2CnvcStride;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb2] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb2] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb3] = 0x00000032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] = 8u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb3] = 0u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + 2u * rdna4modeset::kSeg2OdmStride] = 0xff320001u;
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 2u, 1));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] & 0x7fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] & 0x17fu) == 10u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] & 0x17fu) == 10u);
+			assert(mock.otgLockWrites[2] >= 2u && mock.otgLockWrites[3] == 0u);
+
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), 2u, 0));
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 8u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] & 0x7fu) == 8u);
+			assert(mock.otgLockWrites[3] == 0u);
+
+			// Passing partnerPipe (3) as OTG index fails on disabled OTG3.
+			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 3u, 1));
+			assert(mock.otgLockWrites[3] >= 2u);
 			assert(mock.deniedWrites == 0u);
 		}
 	}

@@ -3121,16 +3121,27 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(sl.route, sl.mode.isHdmiMode),
 			                   &lease, 0u, 0u };
 			const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
-			bool fmtOk = rdna4modeset::programPlaneFormat(hw, sl.otg, depth);
-			if (fmtOk && sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.otg) {
-				fmtOk = rdna4modeset::programPlaneFormat(hw, sl.partnerPipe, depth);
+			// programPlaneFormat(hw, sl.otg, depth) already resolves and atomically updates all
+			// 2:1 ODM HUBP/CNVC pipes feeding sl.otg under OTG{sl.otg}_MASTER_UPDATE_LOCK;
+			// never pass sl.partnerPipe (its OTG is disabled in 2:1 ODM).
+			const bool fmtOk = rdna4modeset::programPlaneFormat(hw, sl.otg, depth);
+			if (!fmtOk) {
+				lease.release();
+				RDNA4LOG("multi-display: HDMI index=%u otg=%u same-timing format program failed (depth=%d odm=%u)",
+				         displayIndex, sl.otg, static_cast<int>(depth), sl.odmCombined ? 1u : 0u);
+				return false;
 			}
 			const bool hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta);
+			if (wantHdr10 && !hdrOk) {
+				lease.release();
+				RDNA4LOG("multi-display: HDMI index=%u otg=%u HDR10 signaling sync failed",
+				         displayIndex, sl.otg);
+				return false;
+			}
 			sync_secondary_hdr10_gamma_locked(
 			    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
 			    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
 			lease.release();
-			if (!fmtOk || (wantHdr10 && !hdrOk)) return false;
 			nextLinkBpc = hdmiPlan.bpc;
 			nextHdrActive = effectiveHdr && hdrOk;
 		} else {
@@ -3463,6 +3474,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			SecDpHwCookie ck { owner, dpOut, &lease, 0u, 0u };
 			const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
 			const bool fmtOk = rdna4modeset::programPlaneFormat(hw, sl.otg, depth);
+			if (!fmtOk) {
+				lease.release();
+				return false;
+			}
 			bool hdrOk = true;
 			if (effectiveHdr != nextHdrActive) {
 				if (effectiveHdr) {
@@ -3472,11 +3487,14 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					hdrOk = rdna4modeset::exitHdr10Signaling(hw, dpOut, 0u);
 				}
 			}
+			if (wantHdr10 && !hdrOk) {
+				lease.release();
+				return false;
+			}
 			sync_secondary_hdr10_gamma_locked(
 			    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
 			    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
 			lease.release();
-			if (!fmtOk || (wantHdr10 && !hdrOk)) return false;
 			nextLinkBpc = dpBpc;
 			nextHdrActive = effectiveHdr && hdrOk;
 		} else {

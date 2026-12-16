@@ -1482,10 +1482,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth",
                                           fMaxDispClkKhz, fMaxDppClkKhz, &modeLease };
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
+                // programPlaneFormat(pHw, otg, depth) already resolves and atomically updates all
+                // 2:1 ODM HUBP/CNVC pipes feeding otg under OTG{otg}_MASTER_UPDATE_LOCK.
                 planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
-                if (planeOk && nextPartner < DCN41_NUM_PIPES) {
-                    planeOk = rdna4modeset::programPlaneFormat(pHw, nextPartner, static_cast<int32_t>(depth));
-                }
                 if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
                     (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
                 }

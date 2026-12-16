@@ -3103,16 +3103,40 @@ static void test_hpo_frl_dsc_teardown_dual_odm_and_boot_args() {
 		       (hwSec.regs[hubp3CntlReg] & 1u) == 1u,
 		       "detached secondary FRL->FRL 2:1 ODM Dual-DSC sets DSC2/3 PPS2=1920, V_SYNC_MODE=1, DSC_MODE=1, COMP_FMT=0, CVTEM line=2/EMP=0, MEM=0x50, WID=1920|(480<<16), DSCCLK3=0x0045");
 
-		// Live HPO FRL HDR10 toggle via sync_hdmi_hdr10_signaling must target HPO VPG4 (not DIO).
+		// Live HPO FRL HDR10 toggle via sync_hdmi_hdr10_signaling must target HPO VPG4 with
+		// frame-synchronized updates (not IMMED) and preserve all 6 CVTEM EMP slots (4..9).
 		rdna4modeset::Hw msHw {};
 		msHw.cookie = &hwSec;
 		msHw.rdSeg = hwSec.iface().rdSeg;
 		msHw.wrSeg = hwSec.iface().wrSeg;
 		msHw.delayUs = hwSec.iface().delayUs;
 		msHw.nowUs = hwSec.iface().nowUs;
-		expect(sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, true, hdrMeta) &&
-		       sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, false, hdrMeta),
-		       "sync_hdmi_hdr10_signaling enters and exits HDR10 cleanly on live HPO FRL VPG4");
+		const uint32_t vpgFrameReg = seg3 + DCN41_SEG3_VPG4_GSP_FRAME_UPDATE_CTRL;
+		const uint32_t vpgImmedReg = seg3 + DCN41_SEG3_VPG4_GSP_IMMED_UPDATE_CTRL;
+		const uint32_t genCtrl0Reg = seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL0;
+		const uint32_t genCtrl1Reg = seg3 + DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1;
+		hwSec.regs[vpgFrameReg] = 0u;
+		hwSec.regs[vpgImmedReg] = 0u;
+		const bool hdrEnterOk = sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, true, hdrMeta);
+		const uint32_t ctrl0Enter = hwSec.regs[genCtrl0Reg];
+		const uint32_t ctrl1Enter = hwSec.regs[genCtrl1Reg];
+		const uint32_t frameEnter = hwSec.regs[vpgFrameReg];
+		const uint32_t immedEnter = hwSec.regs[vpgImmedReg];
+
+		hwSec.regs[vpgFrameReg] = 0u;
+		hwSec.regs[vpgImmedReg] = 0u;
+		const bool hdrExitOk = sync_hdmi_hdr10_signaling(msHw, secRoute.otg, secRoute.dig, false, hdrMeta);
+		const uint32_t ctrl0Exit = hwSec.regs[genCtrl0Reg];
+		const uint32_t ctrl1Exit = hwSec.regs[genCtrl1Reg];
+		const uint32_t frameExit = hwSec.regs[vpgFrameReg];
+		const uint32_t immedExit = hwSec.regs[vpgImmedReg];
+
+		expect(hdrEnterOk && hdrExitOk &&
+		       frameEnter == (1u << kVpgSlotHdrSmd) && immedEnter == 0u &&
+		       ctrl0Enter == 0x33333003u && ctrl1Enter == 0x00000033u &&
+		       frameExit == (1u << kVpgSlotHdrSmd) && immedExit == 0u &&
+		       ctrl0Exit == 0x33330003u && ctrl1Exit == 0x00000033u,
+		       "sync_hdmi_hdr10_signaling uses frame-sync VPG4 updates on live HPO FRL and preserves CVTEM slots 4..9");
 
 		// Frozen OTG frame counter (RateMismatch df==0) captures pre-rollback diagnostics cleanly
 		// and DSC3 rollback clears DSCCLK3 (0x0045) without wiping sibling OTG0 DPDTO0_INT in 0x006f.

@@ -3072,16 +3072,16 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	avi.quantRange  = HdmiQuantRange::Full;
 	pack_hdmi_avi_infoframe(avi, aviPkt);
 
-	auto waitTwoFrames = [&]() {
+	auto waitFrames = [&](uint32_t minFrames) {
 		if (!hw.nowUs || !hw.delayUs) return;
 		const uint32_t fStart = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
 		const uint64_t tStart = hw.nowUs(hw.cookie);
 		if (fStart == 0xFFFFFFFFu) return;
 		for (;;) {
 			const uint32_t fNow = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
-			if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= 2u) break;
+			if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= minFrames) break;
 			const uint64_t tNow = hw.nowUs(hw.cookie);
-			if (tNow < tStart || (tNow - tStart) >= 60000ULL) break;
+			if (tNow < tStart || (tNow - tStart) >= 80000ULL) break;
 			hw.delayUs(hw.cookie, 1000u);
 		}
 	};
@@ -3092,12 +3092,13 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	                       DCN41_OTG_OUT_MUX_HPO);
 	if (isHpoFrl) {
 		struct dcn41_hdmi_frl_io frlIo { hw.cookie, hw.rdSeg, hw.wrSeg, hw.delayUs };
-		if (dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpgSlotAvi, aviPkt, 2u, false, true) != DCN41_FRL_OK ||
-		    dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpgSlotHdrSmd, drmPkt, 2u, false, true) != DCN41_FRL_OK) {
+		// Use frame-synchronized VPG4 update on a live HPO FRL stream to avoid mid-frame packet tear.
+		if (dcn41_hpo_hdmi_upload_vpg4_packet_ex(&frlIo, kVpgSlotAvi, aviPkt, 2u, false, true, true) != DCN41_FRL_OK ||
+		    dcn41_hpo_hdmi_upload_vpg4_packet_ex(&frlIo, kVpgSlotHdrSmd, drmPkt, 2u, false, true, true) != DCN41_FRL_OK) {
 			return false;
 		}
 		if (!wantHdr) {
-			waitTwoFrames();
+			waitFrames(3u);
 			(void)dcn41_hpo_hdmi_disable_vpg4_slot(&frlIo, kVpgSlotHdrSmd);
 		}
 		return true;
@@ -3117,7 +3118,7 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0 | aviBits | hdrBits)) {
 		return false;
 	}
-	waitTwoFrames();
+	waitFrames(2u);
 	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
