@@ -2256,11 +2256,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
         last = p[dataCount - 1u];
     }
 
-    uint32_t pipe = 0u;
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    uint32_t gammaPipeCount = 1u;
     bool hdrActive = false;
     IOLockLock(fFbLock);
     rdna4fbprimary::fbTelemetryRecordGamma(fTelem, channelCount, dataCount, dataWidth, syncToVBL, first, last);
-    pipe = activeOtg();
+    gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     IOLockUnlock(fFbLock);
 
@@ -2268,20 +2269,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
         return kIOReturnNotPermitted;
     }
 
-    // Program MPCC_OGAM strictly outside fFbLock and any I2C lock.
+    // Program MPCC_OGAM strictly outside fFbLock and any I2C lock (mirroring 2:1 ODM partner pipe).
     dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
     if (GarnetDriver *drv = retainOwnerDriver()) {
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
-                    pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+                st = garnet::dcn::sharedDisplayGammaController().applyGammaTableForPipes(
+                    gammaPipes, gammaPipeCount, channelCount, dataCount, dataWidth, data, syncToVBL);
             }
         }
         drv->release();
     } else {
-        st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
-            pipe, channelCount, dataCount, dataWidth, data, syncToVBL);
+        st = garnet::dcn::sharedDisplayGammaController().applyGammaTableForPipes(
+            gammaPipes, gammaPipeCount, channelCount, dataCount, dataWidth, data, syncToVBL);
     }
 
     if (st == DCN41_GAMMA_ERR_HW_UNAVAILABLE) {
@@ -2307,10 +2308,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
     static_assert(__builtin_offsetof(IOColorEntry, green) == __builtin_offsetof(dcn41_clut_entry_t, green), "green offset");
     static_assert(__builtin_offsetof(IOColorEntry, blue) == __builtin_offsetof(dcn41_clut_entry_t, blue), "blue offset");
 
-    uint32_t pipe = 0u;
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    uint32_t gammaPipeCount = 1u;
     bool hdrActive = false;
     IOLockLock(fFbLock);
-    pipe = activeOtg();
+    gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     IOLockUnlock(fFbLock);
 
@@ -2357,14 +2359,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                st = garnet::dcn::sharedDisplayGammaController().applyClut(
-                    pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+                st = garnet::dcn::sharedDisplayGammaController().applyClutForPipes(
+                    gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
             }
         }
         drv->release();
     } else {
-        st = garnet::dcn::sharedDisplayGammaController().applyClut(
-            pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+        st = garnet::dcn::sharedDisplayGammaController().applyClutForPipes(
+            gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
     }
 
     if (staging) {
@@ -2377,28 +2379,23 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
 }
 
 void AMDGarnetPrimaryFramebuffer::syncGammaForDisplayTransition(bool reconnect) {
-    const uint32_t pipe = activeOtg();
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     GarnetDriver *drv = retainOwnerDriver();
     if (drv) {
         if (rdna4dcn::bind(drv) == 0u) {
             rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (txn.ok) {
-                if (reconnect) {
-                    (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
-                } else {
-                    (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
-                }
+                (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+                    gammaPipes, gammaPipeCount, reconnect);
             }
         }
         drv->release();
         return;
     }
 
-    if (reconnect) {
-        (void)garnet::dcn::sharedDisplayGammaController().resetForHpdReconnect(pipe);
-    } else {
-        (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(pipe);
-    }
+    (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+        gammaPipes, gammaPipeCount, reconnect);
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {

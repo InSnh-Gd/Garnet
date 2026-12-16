@@ -974,8 +974,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                             // syncHdr10SignalingLocked() early-returns when both sides are
                             // already false, so release the gamma controller and DDC locks here
                             // or post-DPMS SDR gamma and brightness stay HDR10-locked.
-                            (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
-                                activeOtg(), false);
+                            uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                            const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                            (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                                gammaPipes, gammaPipeCount, false);
                             garnet_ddc_set_hdr_active(0u, false);
                         }
                     }
@@ -1254,7 +1256,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
             if (rdna4dcn::bind(driver) == 0u) {
                 rdna4_display_txn gammaTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (gammaTxn.ok) {
-                    (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(activeOtg());
+                    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                    (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+                        gammaPipes, gammaPipeCount, /*reconnect=*/false);
                 }
             }
         }
@@ -1388,7 +1393,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     if (driver && rdna4dcn::bind(driver) == 0u) {
         rdna4_display_txn gammaTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (gammaTxn.ok) {
-            (void)garnet::dcn::sharedDisplayGammaController().restorePipeAfterResume(activeOtg());
+            uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+            const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+            (void)garnet::dcn::sharedDisplayGammaController().syncTransitionForPipes(
+                gammaPipes, gammaPipeCount, /*reconnect=*/false);
         }
     }
     syncUclkWatchdog();

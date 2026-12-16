@@ -379,6 +379,18 @@ private:
     uint8_t                     fDscSlices       { 0u };
     bool                        fDscOn           { false };
     bool                        fOdmCombined     { false };
+    volatile uint32_t           fPartnerPipe     { 0xFFFFFFFFu };
+
+    uint32_t activeGammaPipes(uint32_t outPipes[2]) const {
+        const uint32_t pri = activeOtg();
+        outPipes[0] = pri;
+        const uint32_t partner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
+        if (partner < DCN41_NUM_PIPES && partner != pri) {
+            outPipes[1] = partner;
+            return 2u;
+        }
+        return 1u;
+    }
 
     uint8_t                     fEdid[rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize] {};
     size_t                      fEdidLen      { 0u };

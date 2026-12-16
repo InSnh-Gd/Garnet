@@ -798,7 +798,9 @@ int dcn41_hpo_hdmi_stream_configure(const struct dcn41_hdmi_frl_io *io,
         pf |= (hw_enc << DCN41_HDMI_TB_PF_PIXEL_ENC_SHIFT) & DCN41_HDMI_TB_PF_PIXEL_ENC_MASK;
     }
     if (cfg->compressed != 0u) {
-        const uint32_t dsc_mode = (cfg->odm_combine != 0u) ? 2u : 1u;
+        const uint32_t dsc_mode =
+            (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
+             cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) ? 2u : 1u;
         pf |= (dsc_mode << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK;
     }
     rc = io_wr(io, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT, pf);
@@ -835,12 +837,11 @@ int dcn41_hpo_hdmi_stream_enable(const struct dcn41_hdmi_frl_io *io,
 
     if (cfg->compressed != 0u) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK;
-        if (cfg->odm_combine != 0u) {
+        if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
+            cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) {
             fifo_fmt |= DCN41_HDMI_SE_FIFO_COMP_FMT_MASK;
         }
-    } else if (cfg->odm_combine != 0u ||
-               cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420 ||
-               cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR422) {
+    } else if (cfg->pixel_encoding == DCN41_FRL_ENC_YCBCR420) {
         fifo_fmt |= DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK;
     }
 

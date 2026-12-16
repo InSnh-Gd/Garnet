@@ -31,6 +31,8 @@ struct SecondarySlotLinkInfo {
 	uint8_t                  ddcLine { 0u };
 	uint8_t                  auxLine { 0u };
 	uint8_t                  trainedLinkRate { 0u };
+	bool                     odmCombined { false };
+	uint32_t                 partnerPipe { 0xFFFFFFFFu };
 	uint32_t                 maxDispClkKhz { 0u };
 	uint32_t                 maxDppClkKhz { 0u };
 	rdna4aux::DpcdCaps       dpcd {};

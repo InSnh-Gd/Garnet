@@ -454,21 +454,73 @@ static void test_hpo_register_lifecycle(void)
           "1:1 DSC sets FIFO ENC_TYPE=1 and COMP_FMT=0");
     CHECK(dcn41_hpo_hdmi_stream_set_avmute(&io, false) == DCN41_FRL_OK, "AVMUTE cleared");
 
-    /* 5a. Frame-synchronized VPG4 update (CVTEM New=0 transition) & 2:1 ODM Dual-DSC programming. */
+    /* 5a. Frame-synchronized VPG4 update (CVTEM New=0 transition), DCN 4.01 borrow enum encoding,
+     *     and 2:1 ODM RGB444 vs subsampled DSC/FIFO pixel-format encoding. */
+    CHECK(DCN41_FRL_BORROW_NONE == 0 &&
+          DCN41_FRL_BORROW_FROM_ACTIVE == 1 &&
+          DCN41_FRL_BORROW_FROM_BLANK == 2,
+          "DCN 4.01 FRL borrow mode enum matches hardware (0=none, 1=from_active, 2=from_blank)");
     pkt[4] = 0x06u;
-    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet_ex(&io, 4u, pkt, 1u, true, true, true) == DCN41_FRL_OK,
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet_ex(&io, 4u, pkt, 2u, false, true, true) == DCN41_FRL_OK,
           "VPG4 slot 4 frame-synchronized update ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_VPG4_GSP_FRAME_UPDATE_CTRL) & (1u << 4)) != 0u,
           "frame_update=true triggers VPG4_GSP_FRAME_UPDATE_CTRL");
+    CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT0_1_LINE + 2u) & 0xFFFFu) == 0x0002u,
+          "slot 4 line=2 + EMP=0 programmed");
+
+    /* 2:1 ODM RGB444 DSC: DSC_MODE must remain 1 (444) and FIFO COMP_FMT must remain 0. */
     scfg.odm_combine = 1u;
-    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM Dual-DSC stream_configure ok");
+    scfg.pixel_encoding = DCN41_FRL_ENC_RGB444;
+    scfg.compressed = 1u;
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM RGB444 Dual-DSC stream_configure ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
-          (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT), "2:1 ODM Dual-DSC sets TB DSC_MODE=2");
-    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM Dual-DSC stream_enable ok");
+          (1u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT), "2:1 ODM RGB444 Dual-DSC keeps TB DSC_MODE=1");
+    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK, "2:1 ODM RGB444 Dual-DSC stream_enable ok");
     CHECK((mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
            (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
-          (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK),
-          "2:1 ODM Dual-DSC sets FIFO ENC_TYPE=1 and COMP_FMT=1");
+          DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK,
+          "2:1 ODM RGB444 Dual-DSC sets FIFO ENC_TYPE=1 and COMP_FMT=0");
+
+    /* Subsampled YCbCr420 & YCbCr422 DSC: DSC_MODE=2 and FIFO COMP_FMT=1. */
+    scfg.pixel_encoding = DCN41_FRL_ENC_YCBCR420;
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
+              (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
+          dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+              (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK),
+          "YCbCr420 DSC sets TB DSC_MODE=2 and FIFO COMP_FMT=1");
+    scfg.pixel_encoding = DCN41_FRL_ENC_YCBCR422;
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) ==
+              (2u << DCN41_HDMI_TB_PF_DSC_MODE_SHIFT) &&
+          dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK)) ==
+              (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK),
+          "YCbCr422 DSC sets TB DSC_MODE=2 and FIFO COMP_FMT=1");
+
+    /* Uncompressed 2:1 ODM: UNCOMP_FMT=0 for RGB444 and YCbCr422, UNCOMP_FMT=1 ONLY for YCbCr420. */
+    scfg.compressed = 0u;
+    scfg.pixel_encoding = DCN41_FRL_ENC_RGB444;
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT) & DCN41_HDMI_TB_PF_DSC_MODE_MASK) == 0u &&
+          dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK)) == 0u,
+          "2:1 ODM RGB444 uncompressed sets DSC_MODE=0, ENC_TYPE=0, UNCOMP_FMT=0");
+    scfg.pixel_encoding = DCN41_FRL_ENC_YCBCR422;
+    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK)) == 0u,
+          "2:1 ODM YCbCr422 uncompressed sets ENC_TYPE=0 and UNCOMP_FMT=0");
+    scfg.pixel_encoding = DCN41_FRL_ENC_YCBCR420;
+    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &scfg) == DCN41_FRL_OK &&
+          (mock_get(&m, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0) &
+           (DCN41_HDMI_SE_FIFO_ENC_TYPE_MASK | DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK)) ==
+              DCN41_HDMI_SE_FIFO_UNCOMP_FMT_MASK,
+          "YCbCr420 uncompressed sets ENC_TYPE=0 and UNCOMP_FMT=1");
 
     CHECK(dcn41_hpo_hdmi_disable_vpg4_slot(&io, 9u) == DCN41_FRL_OK, "disable slot 9 ok");
     CHECK(((mock_get(&m, 3u, DCN41_SEG3_HDMI_TB_ENC_GEN_PKT_CONTROL1) >> 4) & 0x0Fu) == 0u,

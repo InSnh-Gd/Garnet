@@ -994,6 +994,75 @@ void testHdr10Fp16GamutAndPqOetf() {
     EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across HDR10 FP16 PQ/CSC/HDR_MULT");
 }
 
+void testOdmPartnerPipeMirroringAndRelease() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>((i * 65535u) / 255u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((static_cast<uint32_t>(v) * 90u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((static_cast<uint32_t>(v) * 75u) / 100u);
+    }
+
+    const uint32_t odmPipes[2] = { 2u, 3u };
+    // 1. SDR gamma table programmed on lead pipe 2 before entering 2:1 ODM.
+    EXPECT(ctl.applyGammaTable(2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "lead pipe 2 SDR LUT succeeds");
+    // 2. Entering 2:1 ODM HDR10 mirrors BYPASS + HDR10 lock to BOTH PIPE2 and PIPE3.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK,
+           "2:1 ODM HDR10 mirrors bypass + lock to PIPE2 and PIPE3");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && st.hdr10_active &&
+                   hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                       DCN41_MPCC_OGAM_MODE_BYPASS,
+               "both PIPE2 and PIPE3 are in HDR10 BYPASS");
+    }
+
+    // 3. Re-calling setHdr10ActiveForPipes(..., true) when hardware OGAM was dirtied re-enforces BYPASS.
+    hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(2u, DCN41_MPCC_OGAM_REL_CONTROL)] = 0x00000102u;
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK &&
+               hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(2u, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                   DCN41_MPCC_OGAM_MODE_BYPASS,
+           "idempotent HDR10 re-enforcement clears stale MPCC2_OGAM back to BYPASS");
+
+    // 4. Leaving HDR10 in 2:1 ODM mirrors lead pipe 2's SDR LUT onto partner pipe 3 as well.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, false) == DCN41_GAMMA_OK,
+           "exiting HDR10 in 2:1 ODM mirrors SDR LUT to partner PIPE3");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && !st.hdr10_active && st.ogam_valid &&
+                   (hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL)] &
+                    DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+               "both PIPE2 and PIPE3 restore SDR LUT RAM mode symmetrically");
+    }
+
+    // 5. applyGammaTableForPipes and applyClutForPipes mirror updates to BOTH PIPE2 and PIPE3.
+    dcn41_clut_entry_t clut[DCN41_GAMMA_CLUT_ENTRIES] {};
+    for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
+        const uint16_t v = static_cast<uint16_t>((i * 65535u) / 255u);
+        clut[i] = { static_cast<uint16_t>(i), v, static_cast<uint16_t>(v * 4u / 5u), v };
+    }
+    EXPECT(ctl.applyGammaTableForPipes(odmPipes, 2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK &&
+               ctl.applyClutForPipes(odmPipes, 2u, clut, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_OK,
+           "applyGammaTableForPipes and applyClutForPipes program PIPE2 and PIPE3 symmetrically");
+
+    // 6. Leaving 2:1 ODM releases partner PIPE3 back to clean BYPASS with zero stale HDR10/LUT state.
+    EXPECT(ctl.releaseOdmPartner(3u) == DCN41_GAMMA_OK, "releaseOdmPartner(3) succeeds");
+    {
+        dcn41_gamma_pipe_state_t st2 {}, st3 {};
+        EXPECT(ctl.getPipeState(2u, &st2) && st2.ogam_valid &&
+                   ctl.getPipeState(3u, &st3) && !st3.hdr10_active && !st3.ogam_valid &&
+                   hw.regs[DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_CONTROL)] ==
+                       DCN41_MPCC_OGAM_MODE_BYPASS,
+               "releaseOdmPartner(3) clears PIPE3 state to BYPASS while preserving PIPE2");
+    }
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across 2:1 ODM gamma mirroring");
+}
+
 }  // namespace
 
 int main() {
@@ -1010,6 +1079,7 @@ int main() {
     testHpdReconnectResetsGamma();
     testHdrExitNeverRestoresBlack();
     testHdr10Fp16GamutAndPqOetf();
+    testOdmPartnerPipeMirroringAndRelease();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);

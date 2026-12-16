@@ -1782,22 +1782,42 @@ __attribute__((noinline)) inline bool trainDpLinkWithFallback(const Hw &hw, cons
 }
 
 // ---- Program OPTC DSC framing (must be called under OTG_MASTER_UPDATE_LOCK) ----
-inline void configureOptcDsc(const Hw &hw, uint32_t otg, bool enable, const DscParams *d) {
+inline void configureOptcDsc(const Hw &hw, uint32_t otg, bool enable,
+                             const DscParams *d, bool isHdmiFrl = false) {
 	const uint32_t optcBase = otg * kSeg2OdmStride;
+	const uint32_t otgBase  = otg * kSeg2OtgStride;
 	uint32_t dfmt = hw.rdSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase);
+	const uint32_t vsync = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase);
 	if (enable && d) {
 		if (dfmt != 0xffffffffu) {
 			dfmt = (dfmt & ~(3u << 4)) | (1u << 4); // OPTC_DSC_MODE = 1 (single-stream DSC)
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase, dfmt);
 		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + optcBase, d->optcBytesPerPixel);
+		const uint32_t curW = hw.rdSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase);
+		const uint32_t segW = (curW != 0xffffffffu && (curW & 0x1fffu) != 0u)
+		                          ? (curW & 0x1fffu)
+		                          : (d->picWidth & 0x1fffu);
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase,
-		               (d->picWidth & 0x1fffu) | ((d->sliceWidth & 0x1fffu) << 16));
+		               segW | ((d->sliceWidth & 0x1fffu) << 16));
+		if (vsync != 0xffffffffu) {
+			const uint32_t nextVsync = isHdmiFrl ? (vsync | (1u << 8)) : (vsync & ~(1u << 8));
+			if (nextVsync != vsync) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase, nextVsync);
+			}
+		}
 	} else {
 		if (dfmt != 0xffffffffu) {
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataFmt + optcBase, dfmt & ~(3u << 4));
 		}
 		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + optcBase, 0u);
+		const uint32_t curW = hw.rdSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase);
+		if (curW != 0xffffffffu && (curW & (0x1fffu << 16)) != 0u) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcWidthCtrl + optcBase, curW & 0x1fffu);
+		}
+		if (vsync != 0xffffffffu && (vsync & (1u << 8)) != 0u) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + otgBase, vsync & ~(1u << 8));
+		}
 	}
 }
 
@@ -1956,7 +1976,8 @@ inline bool captureDscPackets(const Hw &hw, uint32_t digBase, uint32_t (&slots)[
 
 // ---- Program a single DCN 4.01 DSCC engine (dscInst 0..3) and DSCRM routing ----
 inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t oppPipe,
-                                     bool enable, const DscParams *d, uint32_t slicesForEngine) {
+                                     bool enable, const DscParams *d, uint32_t slicesForEngine,
+                                     uint32_t enginePicWidth = 0u) {
 	if (!hw.rdSeg || !hw.wrSeg || dscInst >= 4u || oppPipe >= 4u) return false;
 	const uint32_t dtoReg = seg1DscClkDtoParam(dscInst);
 	if (dtoReg == 0xFFFFFFFFu) return false;
@@ -1971,6 +1992,8 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 		return ok;
 	}
 	if (!d || slicesForEngine == 0u || slicesForEngine > 4u) return false;
+	const uint32_t ppsPicWidth = (enginePicWidth != 0u) ? enginePicWidth : d->picWidth;
+	if (ppsPicWidth == 0u) return false;
 
 	// 0. Power-ungate DSC domain BEFORE writing any DSC registers (UEFI GOP leaves DOMAIN16..19 gated off).
 	setDscPowerGate(hw, dscInst, true);
@@ -2005,7 +2028,7 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 1u,
 	               (d->bppX16 & 0x3ffu) | (1u << 12) | (d->blockPredEnable ? (1u << 13) : 0u) |
 	               (d->sliceChunkSize << 16));
-	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 2u, (d->picWidth & 0xffffu) | (d->picHeight << 16));
+	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 2u, (ppsPicWidth & 0xffffu) | (d->picHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 3u, (d->sliceWidth & 0xffffu) | (d->sliceHeight << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 4u, (d->initialXmitDelay & 0x3ffu) | (d->initialDecDelay << 16));
 	(void)hw.wrSeg(hw.cookie, 2u, ppsBase + 5u, (d->initialScaleValue & 0x3fu) | (d->scaleIncrementInterval << 16));
@@ -2071,10 +2094,12 @@ __attribute__((noinline)) inline bool configureDscHardware(const Hw &hw, const r
 	}
 	if (!d) return false;
 
+	if (dualDsc && ((d->numSlicesH % 2u) != 0u || (d->picWidth % 2u) != 0u)) return false;
 	const uint32_t perEngineSlices = dualDsc ? (d->numSlicesH / 2u) : d->numSlicesH;
-	if (!configureSingleDscEngine(hw, priPipe, priPipe, true, d, perEngineSlices)) return false;
+	const uint32_t perEngineWidth  = dualDsc ? (d->picWidth / 2u) : d->picWidth;
+	if (!configureSingleDscEngine(hw, priPipe, priPipe, true, d, perEngineSlices, perEngineWidth)) return false;
 	if (dualDsc) {
-		if (!configureSingleDscEngine(hw, partnerPipe, partnerPipe, true, d, perEngineSlices)) {
+		if (!configureSingleDscEngine(hw, partnerPipe, partnerPipe, true, d, perEngineSlices, perEngineWidth)) {
 			(void)configureSingleDscEngine(hw, priPipe, priPipe, false, nullptr, 0u);
 			return false;
 		}

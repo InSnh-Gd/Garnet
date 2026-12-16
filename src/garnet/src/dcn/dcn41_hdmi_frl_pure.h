@@ -395,7 +395,7 @@ inline bool upload_hdmi_hpo_dsc_emp(const struct dcn41_hdmi_frl_io *io,
 	pack_hdmi_dsc_cvtem_emp(pps, hFront, hSync, hBack, hcActiveBytes, pkts, /*isNew=*/true);
 	for (uint32_t i = 0u; i < kCvtemPacketCount; ++i) {
 		if (dcn41_hpo_hdmi_upload_vpg4_packet(io, kCvtemVpg4BaseSlot + i, pkts[i],
-		                                      /*line_num=*/1u, /*is_emp=*/true,
+		                                      /*line_num=*/2u, /*is_emp=*/false,
 		                                      /*continuous=*/true) != DCN41_FRL_OK) {
 			return false;
 		}
@@ -422,7 +422,7 @@ inline bool clear_hdmi_hpo_dsc_emp_new_bit(const struct dcn41_hdmi_frl_io *io,
 	uint8_t pkts[kCvtemPacketCount][kCvtemPacketBytes] {};
 	pack_hdmi_dsc_cvtem_emp(pps, hFront, hSync, hBack, hcActiveBytes, pkts, /*isNew=*/false);
 	return dcn41_hpo_hdmi_upload_vpg4_packet_ex(io, kCvtemVpg4BaseSlot, pkts[0],
-	                                            /*line_num=*/1u, /*is_emp=*/true,
+	                                            /*line_num=*/2u, /*is_emp=*/false,
 	                                            /*continuous=*/true, /*frame_update=*/true) == DCN41_FRL_OK;
 }
 
@@ -482,7 +482,7 @@ inline bool configure_hdmi_hpo_dsc(const rdna4modeset::Hw &msHw,
                                    bool dualDsc = false, uint32_t partnerPipe = 0xFFFFFFFFu) {
 	if (!msHw.rdSeg || !msHw.wrSeg || priPipe >= 4u || otg >= 4u) return false;
 	if (!enable) {
-		rdna4modeset::configureOptcDsc(msHw, otg, false, nullptr);
+		rdna4modeset::configureOptcDsc(msHw, otg, false, nullptr, /*isHdmiFrl=*/true);
 		bool ok = rdna4modeset::configureSingleDscEngine(msHw, priPipe, priPipe, false, nullptr, 0u);
 		if (dualDsc && partnerPipe < 4u && partnerPipe != priPipe) {
 			ok &= rdna4modeset::configureSingleDscEngine(msHw, partnerPipe, partnerPipe, false, nullptr, 0u);
@@ -491,24 +491,26 @@ inline bool configure_hdmi_hpo_dsc(const rdna4modeset::Hw &msHw,
 	}
 	if (!dscParams || dscParams->numSlicesH == 0u) return false;
 	if (dualDsc) {
-		if (partnerPipe >= 4u || partnerPipe == priPipe || (dscParams->numSlicesH % 2u) != 0u) {
+		if (partnerPipe >= 4u || partnerPipe == priPipe ||
+		    (dscParams->numSlicesH % 2u) != 0u || (dscParams->picWidth % 2u) != 0u) {
 			return false;
 		}
 		const uint32_t perEng = dscParams->numSlicesH / 2u;
-		if (!rdna4modeset::configureSingleDscEngine(msHw, priPipe, priPipe, true, dscParams, perEng)) {
+		const uint32_t perEngWidth = dscParams->picWidth / 2u;
+		if (!rdna4modeset::configureSingleDscEngine(msHw, priPipe, priPipe, true, dscParams, perEng, perEngWidth)) {
 			return false;
 		}
-		if (!rdna4modeset::configureSingleDscEngine(msHw, partnerPipe, partnerPipe, true, dscParams, perEng)) {
+		if (!rdna4modeset::configureSingleDscEngine(msHw, partnerPipe, partnerPipe, true, dscParams, perEng, perEngWidth)) {
 			(void)rdna4modeset::configureSingleDscEngine(msHw, priPipe, priPipe, false, nullptr, 0u);
 			return false;
 		}
 	} else {
 		if (!rdna4modeset::configureSingleDscEngine(msHw, priPipe, priPipe, true, dscParams,
-		                                            dscParams->numSlicesH)) {
+		                                            dscParams->numSlicesH, dscParams->picWidth)) {
 			return false;
 		}
 	}
-	rdna4modeset::configureOptcDsc(msHw, otg, true, dscParams);
+	rdna4modeset::configureOptcDsc(msHw, otg, true, dscParams, /*isHdmiFrl=*/true);
 	return true;
 }
 
