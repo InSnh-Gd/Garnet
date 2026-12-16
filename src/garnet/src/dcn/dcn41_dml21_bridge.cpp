@@ -35,9 +35,11 @@ bool validStream(const Stream &stream) {
 	    (stream.swizzleMode != 0u && stream.swizzleMode != 3u) ||
 	    (stream.dccEnable && stream.swizzleMode != 3u))
 		return false;
-	if (stream.link == Link::HdmiTmds)
+	if (stream.link == Link::HdmiTmds) {
+		const uint64_t maxProd = stream.outputYCbCr420 ? (600000ULL * 16ULL) : (600000ULL * 8ULL);
 		return !stream.lanes && !stream.dscBppX16 && !stream.dscSlices &&
-		       stream.pixelKHz * stream.bpc <= 600000u * 8u;
+		       static_cast<uint64_t>(stream.pixelKHz) * static_cast<uint64_t>(stream.bpc) <= maxProd;
+	}
 	if (stream.link == Link::HdmiFrl) {
 		if (stream.lanes != 0u) return false;
 		const uint32_t bitsPerPixelX16 = stream.dscBppX16 ? stream.dscBppX16 : stream.bpc * 48u;

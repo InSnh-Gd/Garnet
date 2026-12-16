@@ -16,6 +16,8 @@
 #include "dcn41_dpms_pure.h"
 #include "dcn41_hpd_pure.h"
 #include "dcn_cold_link_pure.h"
+#include "dcn_dp_dual_mode_pure.h"
+#include "dcn_hdmi_y420_pure.h"
 #include "edid_modes_pure.h"
 
 namespace rdna4hdmiauto {
@@ -275,6 +277,12 @@ struct HdmiSinkCaps {
 	uint8_t dscMaxSlicesCode { 0u };        // byte 12 [3:0] (HDMI 2.1a Table 10-7)
 	uint8_t dscTotalChunkKBytes { 0u };     // byte 13 [5:0] (total chunk bytes = (val + 1) * 1024)
 	bool dscTotalChunkKBytesValid { false };
+	// Passive DP++ dual-mode adapter caps (populated when a DP connector operates via DP++ TMDS).
+	bool passiveDpPlus { false };
+	uint8_t dpDualModeType { 0u };
+	uint32_t dpDualModeMaxTmdsKhz { 0u };
+	// CTA-861 YCbCr 4:2:0 capabilities (Y420VDB 0x0E, Y420CMDB 0x0F, HF-VSDB/SCDB DC_*_420).
+	rdna4hdmi420::HdmiY420Caps y420 {};
 };
 
 struct ScdcProbe {
@@ -396,17 +404,24 @@ inline bool parse_hdmi_cta_caps(const uint8_t *edid, size_t len, HdmiSinkCaps *o
 		maxKhz = out->isHdmi ? kHdmi14TmdsCeilingKhz : kDviBaselineTmdsKhz;
 	}
 	out->maxTmdsClockKhz = maxKhz;
+	(void)rdna4hdmi420::parse_cta_y420_caps(edid, len, &out->y420);
 	return true;
 }
 
 // Conservative TMDS pixel clock ceiling:
 // - Never exceeds 600 MHz (unproven HDMI 2.1 FRL >600 MHz is refused and falls back to TMDS).
 // - Rates >340 MHz require HF-VSDB + SCDC present + live readable SCDC sinkVersion >= 1.
+// - Passive DP++ adapters additionally clamp to their VESA DP++ TMDS clock limit (165 MHz Type 1,
+//   or adapter MAX_TMDS_CLOCK for Type 2).
 inline uint32_t effective_tmds_ceiling_khz(const HdmiSinkCaps &caps, const ScdcProbe &scdc) {
 	if (!caps.valid) return 0u;
 	uint32_t ceiling = caps.maxTmdsClockKhz;
 	if (ceiling == 0u) {
 		ceiling = caps.isHdmi ? kHdmi14TmdsCeilingKhz : kDviBaselineTmdsKhz;
+	}
+	if (caps.passiveDpPlus && caps.dpDualModeMaxTmdsKhz > 0u &&
+	    ceiling > caps.dpDualModeMaxTmdsKhz) {
+		ceiling = caps.dpDualModeMaxTmdsKhz;
 	}
 	if (ceiling > kHdmiTmdsSafeCeilingKhz) {
 		ceiling = kHdmiTmdsSafeCeilingKhz;
@@ -427,8 +442,10 @@ struct HdmiNegotiatedMode {
 	HdmiSinkCaps caps {};
 	rdna4edidmodes::DetailedTiming timing {};
 	uint32_t pixelClockKhz { 0u };
+	uint32_t tmdsCharRateKhz { 0u };
 	uint32_t tmdsCeilingKhz { 0u };
 	uint8_t bpc { 8u };         // Secondary HDMI default 8-bit SDR RGB 4:4:4; upgraded to 10-bit on HDR/30-bit modeset
+	bool useYCbCr420 { false };
 	bool hdrEnabled { false };  // Primary DP 10-bit/DSC/HDR10 remains isolated and untouched
 	bool dscEnabled { false };
 	uint8_t dscSlices { 0u };
@@ -472,17 +489,24 @@ __attribute__((noinline))
 inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
                                                      size_t edidBytes,
                                                      const ScdcProbe &scdc,
-                                                     bool preferAbi2Profile = false) {
+                                                     bool preferAbi2Profile = false,
+                                                     const rdna4dppp::DpDualModeCaps *dpDualMode = nullptr,
+                                                     bool allowY420 = true) {
 	HdmiNegotiatedMode res {};
 	if (!parse_hdmi_cta_caps(edid, edidBytes, &res.caps)) {
 		res.reason = Reason::BadEdid;
 		return res;
+	}
+	if (dpDualMode && dpDualMode->passiveDpPlus) {
+		rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&res.caps, *dpDualMode);
 	}
 	res.tmdsCeilingKhz = effective_tmds_ceiling_khz(res.caps, scdc);
 	if (res.tmdsCeilingKhz == 0u) {
 		res.reason = Reason::NoSafeMode;
 		return res;
 	}
+	const bool scdcReady = (res.caps.hasHfVsdb || res.caps.hasHfScdb) && res.caps.scdcPresent &&
+	                       scdc.attempted && scdc.readable && scdc.sinkVersion >= 1u;
 
 	// Score all progressive EDID/CTA/DisplayID candidates incrementally to stay well below kernel stack limits.
 	rdna4edidmodes::DetailedTiming scratch[6] {};
@@ -490,6 +514,7 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 	bool sawOverTmdsMode = false;
 	bool haveBest = false;
 	rdna4edidmodes::DetailedTiming best {};
+	rdna4hdmi420::TmdsEncodingPlan bestEnc {};
 	uint64_t bestScore = 0ULL;
 
 	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
@@ -498,19 +523,31 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		candCount++;
 		const uint64_t pclkKhz64 = (t.pixelClockHz + 500ULL) / 1000ULL;
-		if (pclkKhz64 > kHdmiTmdsSafeCeilingKhz) {
+		if (pclkKhz64 == 0ULL || pclkKhz64 > 0xFFFFFFFFULL) {
 			sawOverTmdsMode = true;
 			return;
 		}
-		if (pclkKhz64 == 0ULL || pclkKhz64 > res.tmdsCeilingKhz) return;
 		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
 		const uint32_t mhz = t.refreshMilliHz();
 		if (mhz < 24000u || mhz > 360000u) return;
 
+		const rdna4hdmi420::TmdsEncodingPlan enc = rdna4hdmi420::plan_tmds_encoding(
+		    t, static_cast<uint32_t>(pclkKhz64), 8u, res.caps.isHdmi,
+		    res.tmdsCeilingKhz, scdcReady, res.caps.y420, allowY420);
+		if (!enc.ok) {
+			if (pclkKhz64 > kHdmiTmdsSafeCeilingKhz) {
+				sawOverTmdsMode = true;
+			}
+			return;
+		}
+
 		const uint64_t score = mode_rank_score(t, preferAbi2Profile);
-		if (!haveBest || score > bestScore) {
+		const bool better = !haveBest || score > bestScore ||
+		                    (score == bestScore && !enc.useYCbCr420 && bestEnc.useYCbCr420);
+		if (better) {
 			haveBest = true;
 			best = t;
+			bestEnc = enc;
 			bestScore = score;
 		}
 	};
@@ -526,6 +563,10 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
 			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
 			rdna4edidmodes::forEachCtaVic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerCand(vt);
+				return candCount < 64u;
+			});
+			rdna4edidmodes::forEachCtaY420Vic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
 				considerCand(vt);
 				return candCount < 64u;
 			});
@@ -546,11 +587,13 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 	res.reason = Reason::Ok;
 	res.timing = best;
 	res.pixelClockKhz = static_cast<uint32_t>((best.pixelClockHz + 500ULL) / 1000ULL);
+	res.tmdsCharRateKhz = bestEnc.tmdsCharRateKhz;
 	res.bpc = 8u;
+	res.useYCbCr420 = bestEnc.useYCbCr420;
 	res.hdrEnabled = false;
 	res.dscEnabled = false;
 	res.isHdmiMode = res.caps.isHdmi;
-	res.needsTmdsScrambling = res.pixelClockKhz > kHdmi14TmdsCeilingKhz;
+	res.needsTmdsScrambling = bestEnc.scrambling;
 	res.frlDowngraded = sawOverTmdsMode;
 	res.matchedAbi2Index = abi2_index_for_timing(best);
 	return res;
@@ -754,38 +797,48 @@ inline void build_hdmi_fallback_ladder_into(const uint8_t *edid,
                                             size_t edidBytes,
                                             const ScdcProbe &scdc,
                                             bool preferAbi2Profile,
-                                            SecondaryFallbackLadder *outPtr) {
+                                            SecondaryFallbackLadder *outPtr,
+                                            const rdna4dppp::DpDualModeCaps *dpDualMode = nullptr,
+                                            bool allowY420 = true) {
 	if (!outPtr) return;
 	reset_fallback_ladder(outPtr);
 	SecondaryFallbackLadder &out = *outPtr;
 	const HdmiNegotiatedMode primary =
-	    probe_and_select_hdmi_mode(edid, edidBytes, scdc, preferAbi2Profile);
+	    probe_and_select_hdmi_mode(edid, edidBytes, scdc, preferAbi2Profile, dpDualMode, allowY420);
 	if (!primary.ok) {
 		out.failReason = primary.reason;
 		return;
 	}
 	out.modes[out.count++] = primary;
 	out.failReason = Reason::Ok;
+	const bool scdcReady = (primary.caps.hasHfVsdb || primary.caps.hasHfScdb) &&
+	                       primary.caps.scdcPresent && scdc.attempted &&
+	                       scdc.readable && scdc.sinkVersion >= 1u;
 
 	rdna4edidmodes::DetailedTiming scratch[6] {};
 	auto considerLower = [&](const rdna4edidmodes::DetailedTiming &t) {
 		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
 		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
 		const uint64_t pclkKhz64 = (t.pixelClockHz + 500ULL) / 1000ULL;
-		if (pclkKhz64 == 0ULL || pclkKhz64 >= primary.pixelClockKhz ||
-		    pclkKhz64 > primary.tmdsCeilingKhz || pclkKhz64 > kHdmiTmdsSafeCeilingKhz) {
+		if (pclkKhz64 == 0ULL || pclkKhz64 >= primary.pixelClockKhz || pclkKhz64 > 0xFFFFFFFFULL) {
 			return;
 		}
 		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
 		const uint32_t mhz = t.refreshMilliHz();
 		if (mhz < 24000u || mhz > 360000u) return;
+		const rdna4hdmi420::TmdsEncodingPlan enc = rdna4hdmi420::plan_tmds_encoding(
+		    t, static_cast<uint32_t>(pclkKhz64), 8u, primary.caps.isHdmi,
+		    primary.tmdsCeilingKhz, scdcReady, primary.caps.y420, allowY420);
+		if (!enc.ok) return;
 		HdmiNegotiatedMode m = primary;
 		m.timing = t;
 		m.pixelClockKhz = static_cast<uint32_t>(pclkKhz64);
+		m.tmdsCharRateKhz = enc.tmdsCharRateKhz;
 		m.bpc = 8u;
+		m.useYCbCr420 = enc.useYCbCr420;
 		m.hdrEnabled = false;
 		m.dscEnabled = false;
-		m.needsTmdsScrambling = m.pixelClockKhz > kHdmi14TmdsCeilingKhz;
+		m.needsTmdsScrambling = enc.scrambling;
 		m.matchedAbi2Index = abi2_index_for_timing(m.timing);
 		insert_descending_fallback_rung(out, m, preferAbi2Profile);
 	};
@@ -804,6 +857,11 @@ inline void build_hdmi_fallback_ladder_into(const uint8_t *edid,
 				considerLower(vt);
 				return ++vicSeen < 12u;
 			});
+			size_t y420VicSeen = 0u;
+			rdna4edidmodes::forEachCtaY420Vic(ext, [&](const rdna4edidmodes::DetailedTiming &vt) -> bool {
+				considerLower(vt);
+				return ++y420VicSeen < 12u;
+			});
 		} else if (ext[0] == 0x70u) {
 			(void)rdna4edidmodes::forEachDisplayIdTiming(
 			    ext,
@@ -820,9 +878,11 @@ inline void build_hdmi_fallback_ladder_into(const uint8_t *edid,
 inline SecondaryFallbackLadder build_hdmi_fallback_ladder(const uint8_t *edid,
                                                           size_t edidBytes,
                                                           const ScdcProbe &scdc,
-                                                          bool preferAbi2Profile = false) {
+                                                          bool preferAbi2Profile = false,
+                                                          const rdna4dppp::DpDualModeCaps *dpDualMode = nullptr,
+                                                          bool allowY420 = true) {
 	SecondaryFallbackLadder out {};
-	build_hdmi_fallback_ladder_into(edid, edidBytes, scdc, preferAbi2Profile, &out);
+	build_hdmi_fallback_ladder_into(edid, edidBytes, scdc, preferAbi2Profile, &out, dpDualMode, allowY420);
 	return out;
 }
 #endif
@@ -986,10 +1046,12 @@ struct SecondaryRoute {
 	uint8_t  ddcLine { 0u };
 	uint8_t  disp2Inst { 0u }; // 1 = OTG1/DIG2/PHYC, 2 = OTG2/DIG3/PHYD, 0 = generic
 	bool     isDp { false };
+	bool     isPassiveDpPlus { false };
 	uint8_t  auxLine { 0u };
 	uint32_t maxLinkRateMbps { 0u };
 	bool     fromAtomBios { false };
 	uint8_t  displayIndex { 1u };
+	rdna4dppp::DpDualModeCaps dpDualMode {};
 };
 
 inline bool route_valid(const SecondaryRoute &sec) {
@@ -999,9 +1061,14 @@ inline bool route_valid(const SecondaryRoute &sec) {
 
 // Convert a DisplayPort connector route to HDMI/DVI TMDS for passive DP++ (dual-mode) adapters
 // whose AUX channel is absent and whose EDID/SCDC lives on the shared I2C DDC pad.
-inline SecondaryRoute route_as_passive_dp_plus_hdmi(const SecondaryRoute &dpRoute) {
+inline SecondaryRoute route_as_passive_dp_plus_hdmi(const SecondaryRoute &dpRoute,
+                                                    const rdna4dppp::DpDualModeCaps *dpDualMode = nullptr) {
 	SecondaryRoute hdmi = dpRoute;
 	hdmi.isDp = false;
+	hdmi.isPassiveDpPlus = true;
+	hdmi.dpDualMode = (dpDualMode && dpDualMode->passiveDpPlus)
+	                      ? *dpDualMode
+	                      : rdna4dppp::make_legacy_type1_fallback();
 	return hdmi;
 }
 
@@ -1287,7 +1354,7 @@ inline rdna4_agdc_port_state build_secondary_agdc_port_state(
 	st.has_ddc = (!route.isDp && route.ddcLine < 6u) ? 1u : 0u;
 	st.h_positive = mode.timing.hPositive ? 1u : 0u;
 	st.v_positive = mode.timing.vPositive ? 1u : 0u;
-	st.pixel_encoding = 0x0001u; // RGB444
+	st.pixel_encoding = mode.useYCbCr420 ? 0x0008u : 0x0001u; // YCbCr420 vs RGB444
 
 	uint8_t sinkMaxBpc = (edid && edidLen >= rdna4edidmodes::BlockSize)
 	                         ? rdna4edidmodes::edidMaxBpc(edid, edidLen)
@@ -1797,7 +1864,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 
 	{
 		bool ok = true;
-		ok &= rmw(2u, kSeg2OptcDataFmt + odmB, 3u << 4, 0u);
+		ok &= rmw(2u, kSeg2OptcDataFmt + odmB, (3u << 4) | 3u, 0u);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + odmB, 0u);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcMemCfg + odmB, 0u);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xfff00000u | (otg << 16));
@@ -2069,30 +2136,36 @@ inline bool build_hdmi_auto_dmub_bringup(const SecondaryRoute &sec,
                                          rdna4dpms::DmubCmd *pclkCmd,
                                          rdna4dpms::DmubCmd *encCmd,
                                          rdna4dpms::DmubCmd *xmitCmd) {
-	if (!route_valid(sec) || !mode.ok || mode.pixelClockKhz == 0u ||
-	    mode.pixelClockKhz > kHdmiTmdsSafeCeilingKhz || !pclkCmd || !encCmd || !xmitCmd) {
+	const uint8_t bpc = (mode.bpc == 10u || mode.bpc == 12u) ? mode.bpc : 8u;
+	const uint32_t tmdsKhz = (mode.tmdsCharRateKhz != 0u)
+	                             ? mode.tmdsCharRateKhz
+	                             : rdna4hdmi420::tmds_char_rate_khz(mode.pixelClockKhz, bpc, mode.useYCbCr420);
+	if (!route_valid(sec) || !mode.ok || tmdsKhz == 0u ||
+	    tmdsKhz > kHdmiTmdsSafeCeilingKhz || !pclkCmd || !encCmd || !xmitCmd) {
 		return false;
 	}
 	const uint8_t encMode = static_cast<uint8_t>(
 	    mode.isHdmiMode ? rdna4dpms::kDigModeHdmiTmds : rdna4dpms::kDigModeDviTmds);
+	const uint8_t miscInfo = mode.useYCbCr420 ? rdna4hdmi420::kDmubPixClkMiscYuv420 : 0u;
+	const uint8_t dcRatio = (bpc == 10u) ? 1u : ((bpc == 12u) ? 2u : 0u);
 	rdna4dpms::build_dmub_set_pixel_clock(pclkCmd,
-	                                      mode.pixelClockKhz,
+	                                      tmdsKhz,
 	                                      rdna4dpms::pll_id_for_index(sec.pll),
 	                                      rdna4dpms::encoder_obj_id_for_phy(sec.link),
 	                                      encMode,
-	                                      0u,
+	                                      miscInfo,
 	                                      sec.otg,
-	                                      0u);
+	                                      dcRatio);
 	rdna4dpms::build_dmub_encoder_control(encCmd,
 	                                      sec.dig,
 	                                      rdna4dpms::kAtomEncStreamSetup,
 	                                      encMode,
 	                                      4u,
-	                                      mode.pixelClockKhz,
-	                                      0u,
+	                                      tmdsKhz,
+	                                      dcRatio,
 	                                      0u);
 	const rdna4aux::ActiveOutput out = active_output_for_route(sec, mode.isHdmiMode);
-	return rdna4dpms::build_phy_control_cmd(xmitCmd, out, 1u, 0u, 4u, 0u, 0u, mode.pixelClockKhz);
+	return rdna4dpms::build_phy_control_cmd(xmitCmd, out, 1u, 0u, 4u, 0u, 0u, tmdsKhz);
 }
 
 // ---- Dynamic CRB / DET dual-pipe arbitration (cooperating with dcn41_det_pure.h) ----

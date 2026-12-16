@@ -203,6 +203,7 @@ struct PrimaryModeInput {
 	uint8_t  dscSlices { 0u };
 	uint16_t dscBppX16 { 0u };
 	uint8_t  bpc { 8u };
+	bool     outputYCbCr420 { false };
 	bool     cursorEnabled { false };
 	uint32_t cursorWidth { 0u };
 	uint32_t cursorHeight { 0u };
@@ -258,6 +259,7 @@ inline bool build_primary_stream(const PrimaryModeInput &mode, rdna4dml::Stream 
 		out.lanes = 0u;
 		out.dscSlices = 0u;
 		out.dscBppX16 = 0u;
+		out.outputYCbCr420 = mode.outputYCbCr420;
 		return true;
 	}
 

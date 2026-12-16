@@ -80,7 +80,9 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 	destination.overrides.disable_dynamic_odm = true;
 	auto &budget = destination.overrides.hw.twait_budgeting;
 	budget.fclk_pstate = budget.uclk_pstate = budget.stutter_enter_exit = dml2_twait_budgeting_setting_if_needed;
-	output.output_format = dml2_444;
+	output.output_format = (source.link == Link::HdmiTmds && source.outputYCbCr420)
+	                           ? dml2_420
+	                           : dml2_444;
 	output.output_dp_lane_count = source.lanes;
 	output.validate_output = true;
 	switch (source.link) {

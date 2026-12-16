@@ -293,6 +293,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 						st.lanes = 0u;
 						st.dscSlices = dmlOpt ? dmlOpt->dscSlices : 0u;
 						st.dscBppX16 = dmlOpt ? dmlOpt->dscBppX16 : 0u;
+						st.outputYCbCr420 = (dmlOpt && !dmlOpt->isHdmiFrl && dmlOpt->outputYCbCr420);
 					}
 					st.cursorWidth = 64u;
 					if (rdna4dml::solve(dmlScratch.ptr->input, dmlScratch.ptr->result) &&

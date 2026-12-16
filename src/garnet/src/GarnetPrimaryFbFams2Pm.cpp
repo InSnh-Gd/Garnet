@@ -301,6 +301,8 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     params.pitchPixels    = pitchPixels;
     params.activeLinkRate = fTrainedLinkRate;
     params.bpc            = fLinkBpc;
+    params.outputYCbCr420 = !fActiveOutput.isDp &&
+                            (fHdmiPrior.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
     params.dscSlices      = dscEnabled ? fDscSlices : 0u;
     params.dscBppX16      = dscEnabled ? fDscBppX16 : 0u;
     params.dscEnabled     = dscEnabled;

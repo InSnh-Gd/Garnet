@@ -366,6 +366,7 @@ private:
     rdna4dpms::DpSavedState     fDpmsSavedDp  {};
     rdna4dpms::HdmiSavedState   fDpmsSavedHdmi {};
     rdna4hdmiauto::HdmiSinkCaps fHdmiCaps     {};
+    rdna4dppp::DpDualModeCaps   fDpDualMode   {};
     rdna4hdmiauto::ScdcProbe    fScdcProbe    {};
     rdna4hdmi::HdmiPriorLink    fHdmiPrior    {};
     rdna4dcn::AudioRuntimeState fAudio        {};

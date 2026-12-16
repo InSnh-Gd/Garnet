@@ -51,6 +51,7 @@ struct HeadStreamSpec {
 	uint8_t  srcBytesPerPixel { 4u }; // 4 (32-bit RGB) or 8 (64-bit FP16)
 	uint8_t  swizzleMode { 0u };      // 0 = SW_LINEAR, 3 = SW_64KB_2D
 	bool     dccEnable { false };     // true = GFX12 Inline DCC (requires swizzleMode == 3)
+	bool     outputYCbCr420 { false }; // true = HDMI TMDS YCbCr 4:2:0 output
 };
 
 struct SolvedHead {
@@ -289,6 +290,7 @@ inline bool build_dml_stream(const HeadStreamSpec &spec, rdna4dml::Stream *out, 
 	st.srcBytesPerPixel = effBpp;
 	st.swizzleMode = spec.swizzleMode;
 	st.dccEnable = spec.dccEnable;
+	st.outputYCbCr420 = (!spec.isDp && !spec.isHdmiFrl && spec.outputYCbCr420);
 	*out = st;
 	if (failDetailOut) *failDetailOut = 0u;
 	return true;

@@ -270,6 +270,8 @@ struct HdmiSavedState {
 	uint32_t pixelClockKhz { 0u };
 	bool hdmiControlValid { false };
 	uint32_t hdmiControl { 0u };
+	bool isYCbCr420 { false };
+	uint8_t deepColorRatio { 0u };
 };
 
 struct OffResult {
@@ -596,11 +598,17 @@ inline OffResult hdmiTmdsOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 		const uint32_t pllReg = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1Otg0PhyPllPixRateCntl + out.otg * 4u);
 		const uint32_t pllIdx = (pllReg != 0xffffffffu && (pllReg & 7u) < 4u) ? (pllReg & 7u) : link;
 		const uint32_t hdmiCtl = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0HdmiControl + db);
+		const uint32_t optcFmt = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2OptcDataFmt + out.otg * rdna4modeset::kSeg2OdmStride);
 		saved->pllIdx = static_cast<uint8_t>(pllIdx);
 		saved->digMode = static_cast<uint8_t>(is_tmds_dig_mode(out.digMode) ? out.digMode : kDigModeDviTmds);
 		saved->pixelClockKhz = pixelClockKhz;
 		saved->hdmiControlValid = (hdmiCtl != 0xffffffffu);
 		saved->hdmiControl = saved->hdmiControlValid ? hdmiCtl : 0u;
+		saved->isYCbCr420 = (optcFmt != 0xffffffffu) && ((optcFmt & 3u) == 2u);
+		if (saved->hdmiControlValid && (hdmiCtl & (1u << 24)) != 0u) {
+			const uint32_t dc = (hdmiCtl >> 28) & 3u;
+			if (dc == 1u || dc == 2u) saved->deepColorRatio = static_cast<uint8_t>(dc);
+		}
 		saved->valid = true;
 	}
 
@@ -666,12 +674,24 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	const uint8_t pllId = pll_id_for_index(saved.pllIdx);
 	const uint8_t encObjId = encoder_obj_id_for_phy(phyId);
 	const uint8_t encMode = tmds_encoder_mode(saved.digMode);
+	const uint8_t miscInfo = saved.isYCbCr420 ? 0x04u : 0u; // PIXEL_CLOCK_V7_MISC_YUV420_MODE
+	const uint8_t dcRatio = (saved.deepColorRatio <= 2u) ? saved.deepColorRatio : 0u;
+	uint32_t tmdsKhz = saved.pixelClockKhz;
+	if (saved.isYCbCr420) {
+		const uint32_t bpc = (dcRatio == 2u) ? 12u : ((dcRatio == 1u) ? 10u : 8u);
+		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * bpc + 15ULL) / 16ULL);
+	} else if (dcRatio == 1u) {
+		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * 10ULL + 7ULL) / 8ULL);
+	} else if (dcRatio == 2u) {
+		tmdsKhz = static_cast<uint32_t>((static_cast<uint64_t>(saved.pixelClockKhz) * 12ULL + 7ULL) / 8ULL);
+	}
+	if (tmdsKhz == 0u || tmdsKhz > kHdmiTmdsMaxPixelClockKhz) return res;
 
 	// 1. DMUB SET_PIXEL_CLOCK
 	DmubCmd pclkCmd {};
-	build_dmub_set_pixel_clock(&pclkCmd, saved.pixelClockKhz, pllId, encObjId,
-	                           encMode, 0u,
-	                           static_cast<uint8_t>(out.otg), 0u);
+	build_dmub_set_pixel_clock(&pclkCmd, tmdsKhz, pllId, encObjId,
+	                           encMode, miscInfo,
+	                           static_cast<uint8_t>(out.otg), dcRatio);
 	if (!hw.dmubSubmit(hw.cookie, pclkCmd.dw)) return res;
 	res.pixelClockSet = true;
 
@@ -679,7 +699,7 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	DmubCmd encCmd {};
 	build_dmub_encoder_control(&encCmd, static_cast<uint8_t>(out.dig), kAtomEncStreamSetup,
 	                           encMode, 4u,
-	                           saved.pixelClockKhz, 0u, 0u);
+	                           tmdsKhz, dcRatio, 0u);
 	if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) return res;
 	res.encoderSetup = true;
 
@@ -687,7 +707,7 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	rdna4aux::ActiveOutput wakeOut = out;
 	wakeOut.digMode = encMode;
 	DmubCmd xmitCmd {};
-	if (!build_phy_control_cmd(&xmitCmd, wakeOut, 1u, 0u, 4u, 0u, 0u, saved.pixelClockKhz) ||
+	if (!build_phy_control_cmd(&xmitCmd, wakeOut, 1u, 0u, 4u, 0u, 0u, tmdsKhz) ||
 	    !hw.dmubSubmit(hw.cookie, xmitCmd.dw)) {
 		return res;
 	}
@@ -712,8 +732,9 @@ inline HdmiWakeResult hdmiTmdsWake(const rdna4modeset::Hw &hw, const rdna4aux::A
 	                                0x17u, (feMode & 7u) | 0x10u);
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + db, 1u, 1u);
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + out.dig, 7u, link & 7u);
-	// Clear ENABLE[0], RESET[1], READ_START_LEVEL[6:2] (0x7c), PIX_PER_CYCLE[9:8] (0x300).
-	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 0x37fu, 7u << 2);
+	// Clear ENABLE[0], RESET[1], READ_START_LEVEL[6:2] (0x7c); set PIX_PER_CYCLE[9:8] (1 for YCbCr420, 0 for RGB444).
+	const uint32_t fifoPixPerCycle = saved.isYCbCr420 ? (1u << 8) : 0u;
+	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 0x37fu, (7u << 2) | fifoPixPerCycle);
 
 	// FIFO reset handshake (poll RESET_DONE bit 20 when SYMCLK_ON bit 11 is active).
 	unblankOk &= detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, 2u, 2u);

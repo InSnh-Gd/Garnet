@@ -14,6 +14,16 @@ namespace rdna4dcn {
 // Default-ON boot-arg latch for HDMI 2.1 FRL modeset (garnet-hdmi-frl=0 disables FRL).
 bool hdmiFrlLatchedOn();
 
+// Default-ON boot-arg latch for HDMI TMDS YCbCr 4:2:0 (garnet-hdmi-y420=0 disables Y420).
+bool hdmiY420LatchedOn();
+
+// Probe VESA DP++ dual-mode adapter at I2C slave 0x40 (offsets 0x00..0x20) on `lineIdx`.
+// On Type-2 adapters with TMDS_OEN disabled (0x20 bit 0 == 1), enables TMDS output buffer
+// with readback verification. Returns true when a passive DP++ adapter is detected (or
+// assumed as legacy Type-1 fallback when `isDpFallback` is true and 0x40 NACKed).
+bool probeDpDualModeLine(GarnetDriver *drv, uint32_t lineIdx, bool isDpFallback,
+                         rdna4dppp::DpDualModeCaps *out);
+
 // Default-ON boot-arg latch for HDMI 2.1 HF-VSIF ALLM signaling (garnet-hdmi-allm=0 disables).
 bool hdmiAllmEnabled();
 

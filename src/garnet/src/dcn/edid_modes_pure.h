@@ -380,66 +380,73 @@ inline size_t parseBaseBlock(const uint8_t *base, DetailedTiming *out, size_t ma
     return count;
 }
 
+namespace detail {
+
+struct CtaVicRow {
+    uint8_t vic;
+    uint16_t w, h, hb, hso, hsw, vb, vso, vsw;
+    uint32_t clkKhz;
+};
+
+// Standard progressive CTA-861-H VICs (16:9, 21:9, DCI 4K; positive H/V sync).
+static constexpr CtaVicRow kCtaVics[] = {
+    {   4u, 1280u,  720u,  370u,  110u, 40u,  30u, 5u, 5u,   74250u }, // 720p60
+    {  19u, 1280u,  720u,  700u,  440u, 40u,  30u, 5u, 5u,   74250u }, // 720p50
+    {  41u, 1280u,  720u,  700u,  440u, 40u,  30u, 5u, 5u,  148500u }, // 720p100
+    {  47u, 1280u,  720u,  370u,  110u, 40u,  30u, 5u, 5u,  148500u }, // 720p120
+    {  16u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,  148500u }, // 1080p60
+    {  31u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,  148500u }, // 1080p50
+    {  32u, 1920u, 1080u,  830u,  638u, 44u,  45u, 4u, 5u,   74250u }, // 1080p24
+    {  33u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,   74250u }, // 1080p25
+    {  34u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,   74250u }, // 1080p30
+    {  63u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,  297000u }, // 1080p120
+    {  64u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,  297000u }, // 1080p100
+    {  89u, 2560u, 1080u,  740u,  548u, 44u,  45u, 4u, 5u,  185625u }, // 2560x1080p50
+    {  90u, 2560u, 1080u,  440u,  248u, 44u,  20u, 4u, 5u,  198000u }, // 2560x1080p60
+    {  91u, 2560u, 1080u,  410u,  218u, 44u, 170u, 4u, 5u,  371250u }, // 2560x1080p100
+    {  92u, 2560u, 1080u,  740u,  548u, 44u, 170u, 4u, 5u,  495000u }, // 2560x1080p120
+    {  93u, 3840u, 2160u, 1660u, 1276u, 88u,  90u, 8u, 10u, 297000u }, // 2160p24
+    {  94u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u, 297000u }, // 2160p25
+    {  95u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u, 297000u }, // 2160p30
+    {  96u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u, 594000u }, // 2160p50
+    {  97u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u, 594000u }, // 2160p60
+    {  98u, 4096u, 2160u, 1404u, 1020u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp24
+    {  99u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp25
+    { 100u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp30
+    { 101u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp50
+    { 102u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp60
+    { 114u, 3840u, 2160u, 1660u, 1276u, 88u,  90u, 8u, 10u, 594000u }, // 2160p48
+    { 117u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u,1188000u }, // 2160p100
+    { 118u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u,1188000u }, // 2160p120
+    { 125u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p50
+    { 126u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p60
+    { 127u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p100
+    { 193u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p120
+    { 194u, 7680u, 4320u, 3320u, 2552u,176u, 180u,16u, 20u,1188000u }, // 4320p24
+    { 195u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,1188000u }, // 4320p25
+    { 196u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,1188000u }, // 4320p30
+    { 198u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,2376000u }, // 4320p50
+    { 199u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,2376000u }, // 4320p60
+    { 218u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp100
+    { 219u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp120
+};
+
+} // namespace detail
+
 inline bool ctaVicTiming(uint8_t vic, DetailedTiming &out) {
-    struct VicRow {
-        uint8_t vic;
-        uint16_t w, h, hb, hso, hsw, vb, vso, vsw;
-        uint32_t clkKhz;
-    };
-    // Standard progressive CTA-861-H VICs (16:9, 21:9, DCI 4K; positive H/V sync).
-    static constexpr VicRow kVics[] = {
-        {   4u, 1280u,  720u,  370u,  110u, 40u,  30u, 5u, 5u,   74250u }, // 720p60
-        {  19u, 1280u,  720u,  700u,  440u, 40u,  30u, 5u, 5u,   74250u }, // 720p50
-        {  41u, 1280u,  720u,  700u,  440u, 40u,  30u, 5u, 5u,  148500u }, // 720p100
-        {  47u, 1280u,  720u,  370u,  110u, 40u,  30u, 5u, 5u,  148500u }, // 720p120
-        {  16u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,  148500u }, // 1080p60
-        {  31u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,  148500u }, // 1080p50
-        {  32u, 1920u, 1080u,  830u,  638u, 44u,  45u, 4u, 5u,   74250u }, // 1080p24
-        {  33u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,   74250u }, // 1080p25
-        {  34u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,   74250u }, // 1080p30
-        {  63u, 1920u, 1080u,  280u,   88u, 44u,  45u, 4u, 5u,  297000u }, // 1080p120
-        {  64u, 1920u, 1080u,  720u,  528u, 44u,  45u, 4u, 5u,  297000u }, // 1080p100
-        {  89u, 2560u, 1080u,  740u,  548u, 44u,  45u, 4u, 5u,  185625u }, // 2560x1080p50
-        {  90u, 2560u, 1080u,  440u,  248u, 44u,  20u, 4u, 5u,  198000u }, // 2560x1080p60
-        {  91u, 2560u, 1080u,  410u,  218u, 44u, 170u, 4u, 5u,  371250u }, // 2560x1080p100
-        {  92u, 2560u, 1080u,  740u,  548u, 44u, 170u, 4u, 5u,  495000u }, // 2560x1080p120
-        {  93u, 3840u, 2160u, 1660u, 1276u, 88u,  90u, 8u, 10u, 297000u }, // 2160p24
-        {  94u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u, 297000u }, // 2160p25
-        {  95u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u, 297000u }, // 2160p30
-        {  96u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u, 594000u }, // 2160p50
-        {  97u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u, 594000u }, // 2160p60
-        {  98u, 4096u, 2160u, 1404u, 1020u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp24
-        {  99u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp25
-        { 100u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 297000u }, // DCI 4Kp30
-        { 101u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp50
-        { 102u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u, 594000u }, // DCI 4Kp60
-        { 114u, 3840u, 2160u, 1660u, 1276u, 88u,  90u, 8u, 10u, 594000u }, // 2160p48
-        { 117u, 3840u, 2160u, 1440u, 1056u, 88u,  90u, 8u, 10u,1188000u }, // 2160p100
-        { 118u, 3840u, 2160u,  560u,  176u, 88u,  90u, 8u, 10u,1188000u }, // 2160p120
-        { 125u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p50
-        { 126u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u, 742500u }, // 5120x2160p60
-        { 127u, 5120u, 2160u, 1480u, 1096u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p100
-        { 193u, 5120u, 2160u,  380u,  164u, 88u,  90u, 8u, 10u,1485000u }, // 5120x2160p120
-        { 194u, 7680u, 4320u, 3320u, 2552u,176u, 180u,16u, 20u,1188000u }, // 4320p24
-        { 195u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,1188000u }, // 4320p25
-        { 196u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,1188000u }, // 4320p30
-        { 198u, 7680u, 4320u, 2880u, 2112u,176u, 180u,16u, 20u,2376000u }, // 4320p50
-        { 199u, 7680u, 4320u, 1120u,  352u,176u, 180u,16u, 20u,2376000u }, // 4320p60
-        { 218u, 4096u, 2160u, 1184u,  968u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp100
-        { 219u, 4096u, 2160u,  304u,   88u, 88u,  90u, 8u, 10u,1188000u }, // DCI 4Kp120
-    };
-    for (size_t i = 0u; i < sizeof(kVics) / sizeof(kVics[0]); ++i) {
-        if (kVics[i].vic != vic) continue;
+    for (size_t i = 0u; i < sizeof(detail::kCtaVics) / sizeof(detail::kCtaVics[0]); ++i) {
+        const detail::CtaVicRow &r = detail::kCtaVics[i];
+        if (r.vic != vic) continue;
         memset(&out, 0, sizeof(out));
-        out.pixelClockHz = static_cast<uint64_t>(kVics[i].clkKhz) * 1000ULL;
-        out.width = kVics[i].w;
-        out.height = kVics[i].h;
-        out.hBlank = kVics[i].hb;
-        out.hSyncOffset = kVics[i].hso;
-        out.hSyncWidth = kVics[i].hsw;
-        out.vBlank = kVics[i].vb;
-        out.vSyncOffset = kVics[i].vso;
-        out.vSyncWidth = kVics[i].vsw;
+        out.pixelClockHz = static_cast<uint64_t>(r.clkKhz) * 1000ULL;
+        out.width = r.w;
+        out.height = r.h;
+        out.hBlank = r.hb;
+        out.hSyncOffset = r.hso;
+        out.hSyncWidth = r.hsw;
+        out.vBlank = r.vb;
+        out.vSyncOffset = r.vso;
+        out.vSyncWidth = r.vsw;
         out.hPositive = true;
         out.vPositive = true;
         out.interlaced = false;
@@ -448,6 +455,31 @@ inline bool ctaVicTiming(uint8_t vic, DetailedTiming &out) {
         return true;
     }
     return false;
+}
+
+// Match a progressive DetailedTiming to a known CTA-861 VIC (returns 0 if no match).
+// Tolerates 1000/1001 NTSC fractional clocks (e.g. 59.94 Hz vs 60.00 Hz) while requiring
+// exact active + blanking geometry so distinct VICs (e.g. 96 vs 97) never collide.
+inline uint8_t matchCtaVic(const DetailedTiming &t) {
+    if (t.interlaced || t.pixelClockHz == 0ULL) return 0u;
+    const uint32_t rMilli = t.refreshMilliHz();
+    if (rMilli == 0u) return 0u;
+    for (size_t i = 0u; i < sizeof(detail::kCtaVics) / sizeof(detail::kCtaVics[0]); ++i) {
+        const detail::CtaVicRow &r = detail::kCtaVics[i];
+        if (t.width != r.w || t.height != r.h || t.hBlank != r.hb || t.vBlank != r.vb) {
+            continue;
+        }
+        const uint64_t denom =
+            (static_cast<uint64_t>(r.w) + r.hb) * (static_cast<uint64_t>(r.h) + r.vb);
+        if (denom == 0ULL) continue;
+        const uint64_t clkHz = static_cast<uint64_t>(r.clkKhz) * 1000ULL;
+        const uint32_t rowMilli = static_cast<uint32_t>((clkHz * 1000ULL + denom / 2ULL) / denom);
+        const uint32_t diff = (rMilli >= rowMilli) ? (rMilli - rowMilli) : (rowMilli - rMilli);
+        if (diff <= 1500u) {
+            return r.vic;
+        }
+    }
+    return 0u;
 }
 
 struct CtaColorCaps {
@@ -510,6 +542,32 @@ inline void forEachCtaVic(const uint8_t *ext, Fn &&fn) {
             for (size_t i = 0u; i < len; ++i) {
                 const uint8_t svd = ext[pos + 1u + i];
                 // Short Video Descriptor: 1..64 use bit 7 as native flag; 65..127 and 129..192 use full byte.
+                const uint8_t vic = (svd >= 129u && svd <= 192u) ? (svd & 0x7Fu) : svd;
+                DetailedTiming t{};
+                if (ctaVicTiming(vic, t)) {
+                    if (!fn(t)) return;
+                }
+            }
+        }
+        pos += 1u + len;
+    }
+}
+
+// Iterate CTA-861 YCbCr 4:2:0 Video Data Block (extended tag 0x0E) VICs.
+template <typename Fn>
+inline void forEachCtaY420Vic(const uint8_t *ext, Fn &&fn) {
+    if (!ext || ext[0] != 0x02u || !blockChecksumOk(ext)) return;
+    const size_t dtdStart = ext[2];
+    if (dtdStart <= 4u || dtdStart > BlockSize - 1u) return;
+    size_t pos = 4u;
+    while (pos < dtdStart) {
+        const uint8_t hdr = ext[pos];
+        const uint8_t tag = (hdr >> 5) & 0x07u;
+        const size_t len = hdr & 0x1Fu;
+        if (pos + 1u + len > dtdStart) break;
+        if (tag == 7u && len >= 2u && ext[pos + 1u] == 0x0Eu) { // Y420VDB
+            for (size_t i = 1u; i < len; ++i) {
+                const uint8_t svd = ext[pos + 1u + i];
                 const uint8_t vic = (svd >= 129u && svd <= 192u) ? (svd & 0x7Fu) : svd;
                 DetailedTiming t{};
                 if (ctaVicTiming(vic, t)) {
@@ -1044,6 +1102,11 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
                 forEachCtaVic(ext, [&](const DetailedTiming &vt) -> bool {
+                    appendTimingIfBounded(out, vt, fbWidth, fbHeight, rowBytes,
+                                          maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
+                    return out.count < MaxModes;
+                });
+                forEachCtaY420Vic(ext, [&](const DetailedTiming &vt) -> bool {
                     appendTimingIfBounded(out, vt, fbWidth, fbHeight, rowBytes,
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                     return out.count < MaxModes;

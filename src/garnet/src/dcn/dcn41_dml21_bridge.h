@@ -42,6 +42,7 @@ struct Stream {
 	uint8_t srcBytesPerPixel = 0u; // 0 or 4 = 32-bit (ARGB8888/ARGB2101010); 8 = 64-bit FP16 (ABGR16161616F)
 	uint8_t swizzleMode      = 0u; // 0 = SW_LINEAR (dml2_sw_linear); 3 = SW_64KB_2D (dml2_sw_64kb_2d)
 	bool    dccEnable        = false; // true = GFX12 Inline DCC (requires swizzleMode == 3)
+	bool    outputYCbCr420   = false; // true = HDMI TMDS YCbCr 4:2:0 (dml2_420 OPP output)
 };
 
 struct Input {

@@ -13,6 +13,7 @@
 #include "dcn41_hazard_pure.h"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_hdmi_frl_pure.h"
+#include "dcn_hdmi_y420_pure.h"
 #include "dcn41_modeset.h"
 #include "dcn41_modeset_wait_pure.h"
 #include "edid_modes_pure.h"
@@ -55,6 +56,15 @@ inline uint32_t hdmi_frl_latch_value(bool present, uint32_t value) {
 	return hdmi_frl_boot_enabled(present, value) ? kLatchOn : kLatchOff;
 }
 inline bool hdmi_frl_latch_is_on(uint32_t latch) { return latch == kLatchOn; }
+
+// Default-ON boot-arg latch helpers for garnet-hdmi-y420 (garnet-hdmi-y420=0 disables YCbCr 4:2:0).
+inline bool hdmi_y420_boot_enabled(bool present, uint32_t value) {
+	return rdna4hdmi420::boot_arg_enabled(present, value);
+}
+inline uint32_t hdmi_y420_latch_value(bool present, uint32_t value) {
+	return hdmi_y420_boot_enabled(present, value) ? kLatchOn : kLatchOff;
+}
+inline bool hdmi_y420_latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
 // Opt-in diagnostic boot-arg resolver for HDMI 2.1 DSC 1.2a:
 //   - garnet-hdmi-dsc-bpp=<bpp_x16> (e.g. 192 = 12.0 bpp, 128 = 8.0 bpp) forces a
@@ -148,6 +158,13 @@ enum class HdmiTransport : uint8_t {
 	HdmiFrl  = 3u,
 };
 
+enum class HdmiPixelEncoding : uint8_t {
+	Rgb444   = 0u,
+	YCbCr422 = 1u,
+	YCbCr444 = 2u,
+	YCbCr420 = 3u,
+};
+
 enum class FrlRate : uint8_t {
 	None  = 0u,
 	R3x3  = 1u, // 3 lanes x  3 Gbps =  9 Gbps
@@ -225,6 +242,7 @@ enum class HdmiPlanStatus : uint32_t {
 struct HdmiModePlan {
 	HdmiPlanStatus status { HdmiPlanStatus::InvalidArgs };
 	HdmiTransport transport { HdmiTransport::None };
+	HdmiPixelEncoding pixelEncoding { HdmiPixelEncoding::Rgb444 };
 	FrlRate frlRate { FrlRate::None };
 	FrlRate minFrlRate { FrlRate::None }; // Lowest FRL rate that still carries this mode
 	uint32_t pixelClockKhz { 0u };
@@ -286,7 +304,8 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
                                    uint16_t dscBppX16 = 0u,
                                    bool allowDualDsc = false,
                                    uint32_t singlePipeMaxClkKhz = 0u,
-                                   bool allowAllm = true) {
+                                   bool allowAllm = true,
+                                   bool allowY420 = true) {
 	HdmiModePlan p {};
 	if (!caps.valid || (bpc != 8u && bpc != 10u && bpc != 12u)) {
 		p.status = HdmiPlanStatus::InvalidArgs;
@@ -308,6 +327,18 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 	const bool hasHfBlock = caps.hasHfVsdb || caps.hasHfScdb;
 	const bool scdcReady = hasHfBlock && caps.scdcPresent &&
 	                       scdc.attempted && scdc.readable && scdc.sinkVersion >= 1u;
+	// Passive DP++ adapters are TMDS-only bridges: never attempt HDMI 2.1 FRL or DSC over DP++.
+	const bool effAllowFrl = allowFrl && !caps.passiveDpPlus;
+	uint32_t sinkMaxTmds = caps.maxTmdsClockKhz
+	                           ? caps.maxTmdsClockKhz
+	                           : (caps.isHdmi ? kHdmiTmdsScrambleThreshKhz : kDviMaxPixelClockKhz);
+	if (caps.passiveDpPlus && caps.dpDualModeMaxTmdsKhz > 0u &&
+	    sinkMaxTmds > caps.dpDualModeMaxTmdsKhz) {
+		sinkMaxTmds = caps.dpDualModeMaxTmdsKhz;
+	}
+	const rdna4hdmi420::TimingY420Support y420Sup =
+	    caps.isHdmi ? rdna4hdmi420::classify_timing_y420(timing, caps.y420)
+	                : rdna4hdmi420::TimingY420Support::None;
 
 	p.pixelClockKhz = pclkKhz;
 	p.tmdsCharRateKhz = tmdsKhz;
@@ -323,29 +354,136 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 	p.dscBppX16 = (dscBppX16 == rdna4hdmifrl::kHdmiDscForceAutoBpp) ? 0u : dscBppX16;
 	p.requiredVideoKbps = hdmi_required_video_kbps(pclkKhz, bpc, p.dscBppX16);
 
-	// 1. Try TMDS path when uncompressed and within HDMI 2.0 600 MHz character-rate ceiling.
-	if (!p.useDsc && tmdsKhz <= kHdmiTmdsMaxCharRateKhz) {
-		const uint32_t sinkMaxTmds = caps.maxTmdsClockKhz
-		                                 ? caps.maxTmdsClockKhz
-		                                 : (caps.isHdmi ? kHdmiTmdsScrambleThreshKhz : kDviMaxPixelClockKhz);
-		if (tmdsKhz <= sinkMaxTmds) {
-			if (tmdsKhz > kHdmiTmdsScrambleThreshKhz) {
-				if (!scdcReady) {
-					// If >340 MHz TMDS lacks SCDC, try FRL if supported and enabled; otherwise fail closed.
-					if (!allowFrl || caps.maxFrlRateCode == 0u) {
-						p.status = HdmiPlanStatus::ScdcRequiredMissing;
-						return p;
-					}
-				} else {
-					p.transport = HdmiTransport::HdmiTmds;
-					p.scrambling = true;
-					p.clockRatio1to40 = true;
-					p.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
-					p.status = HdmiPlanStatus::Ok;
-					return p;
-				}
+	bool sawRgbScdcMissing = false;
+
+	// 1. Try RGB 4:4:4 TMDS path when uncompressed, not Y420-only, and within sink/HDMI 2.0 ceiling.
+	if (!p.useDsc && y420Sup != rdna4hdmi420::TimingY420Support::Y420Only &&
+	    tmdsKhz <= kHdmiTmdsMaxCharRateKhz && tmdsKhz <= sinkMaxTmds) {
+		if (tmdsKhz > kHdmiTmdsScrambleThreshKhz) {
+			if (!scdcReady) {
+				sawRgbScdcMissing = true;
 			} else {
-				p.transport = caps.isHdmi ? HdmiTransport::HdmiTmds : HdmiTransport::DviTmds;
+				p.transport = HdmiTransport::HdmiTmds;
+				p.pixelEncoding = HdmiPixelEncoding::Rgb444;
+				p.scrambling = true;
+				p.clockRatio1to40 = true;
+				p.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+				p.status = HdmiPlanStatus::Ok;
+				return p;
+			}
+		} else {
+			p.transport = caps.isHdmi ? HdmiTransport::HdmiTmds : HdmiTransport::DviTmds;
+			p.pixelEncoding = HdmiPixelEncoding::Rgb444;
+			p.scrambling = false;
+			p.clockRatio1to40 = false;
+			p.scdcTmdsConfig = 0u;
+			p.status = HdmiPlanStatus::Ok;
+			return p;
+		}
+	}
+
+	// 2. Try HDMI 2.1 FRL RGB 4:4:4 (uncompressed then DSC) before subsampling to YCbCr 4:2:0,
+	//    unless this timing is strictly Y420-only or the port is passive DP++.
+	const bool canTryFrl = (y420Sup != rdna4hdmi420::TimingY420Support::Y420Only) &&
+	                       effAllowFrl && caps.isHdmi && hasHfBlock &&
+	                       caps.maxFrlRateCode != 0u && scdcReady;
+	if (canTryFrl) {
+		const uint8_t sinkMaxCode = (caps.maxFrlRateCode <= 6u) ? caps.maxFrlRateCode : 6u;
+		if (!p.useDsc) {
+			for (uint8_t code = 1u; code <= sinkMaxCode; ++code) {
+				const FrlRate cand = frl_rate_from_code(code);
+				const FrlRateSpec spec = frl_rate_spec(cand);
+				if (p.requiredVideoKbps > spec.effectivePayloadKbps) continue;
+
+				struct dcn41_frl_tb_input tbin {};
+				tbin.frl_rate_code = code;
+				tbin.pixel_clock_khz = pclkKhz;
+				tbin.h_active = timing.width;
+				tbin.h_blank = timing.hBlank;
+				tbin.bpc = bpc;
+				tbin.pixel_encoding = DCN41_FRL_ENC_RGB444;
+				tbin.compressed = 0u;
+				tbin.audio_sample_hz = 48000u;
+				tbin.audio_channels = 2u;
+
+				struct dcn41_frl_tb_params tb {};
+				if (dcn41_hdmi_frl_calc_tb_params(&tbin, &tb) != DCN41_FRL_OK) continue;
+
+				p.transport = HdmiTransport::HdmiFrl;
+				p.pixelEncoding = HdmiPixelEncoding::Rgb444;
+				p.frlRate = cand;
+				p.minFrlRate = cand;
+				p.tbParams = tb;
+				p.scrambling = false;
+				p.clockRatio1to40 = false;
+				p.scdcTmdsConfig = 0u;
+				p.status = HdmiPlanStatus::Ok;
+				return p;
+			}
+		}
+
+		// 2b. Automatic or explicit HDMI 2.1a DSC 1.2a over FRL when uncompressed exceeds link
+		//     bandwidth or caller explicitly requested a compressed BPP target.
+		if (caps.dsc12Supported) {
+			const rdna4hdmifrl::HdmiFrlDscPlan dscPlan = rdna4hdmifrl::plan_hdmi_frl_and_dsc(
+			    timing, caps, bpc, /*allowDsc=*/true, allowDualDsc,
+			    /*forcedBppX16=*/dscBppX16, 48000u, 2u, singlePipeMaxClkKhz);
+			if (dscPlan.ok) {
+				const FrlRate cand = frl_rate_from_code(dscPlan.frlRateCode);
+				p.transport = HdmiTransport::HdmiFrl;
+				p.pixelEncoding = HdmiPixelEncoding::Rgb444;
+				p.frlRate = cand;
+				p.minFrlRate = cand;
+				p.useDsc = true;
+				p.enableAllm = false;
+				p.dscBppX16 = dscPlan.dscBppX16;
+				p.dscSlicesH = dscPlan.dscSlicesH;
+				p.dscSliceHeight = dscPlan.dscSliceHeight;
+				p.dscDualEngine = dscPlan.dualDsc;
+				p.tbParams = dscPlan.tb;
+				p.requiredVideoKbps = hdmi_required_video_kbps(pclkKhz, bpc, dscPlan.dscBppX16);
+				p.scrambling = false;
+				p.clockRatio1to40 = false;
+				p.scdcTmdsConfig = 0u;
+				p.status = HdmiPlanStatus::Ok;
+				return p;
+			}
+		} else if (dscBppX16 != 0u && dscBppX16 != rdna4hdmifrl::kHdmiDscForceAutoBpp) {
+			// Explicit caller-supplied DSC BPP without HF-VSDB DSC block (legacy callers/tests).
+			uint8_t slicesH = 4u;
+			if ((timing.width % 4u) != 0u) slicesH = ((timing.width % 2u) == 0u) ? 2u : 1u;
+			const uint32_t sliceH = rdna4modeset::chooseDscSliceHeight(timing.height);
+			for (uint8_t code = 1u; code <= sinkMaxCode; ++code) {
+				const FrlRate cand = frl_rate_from_code(code);
+				const FrlRateSpec spec = frl_rate_spec(cand);
+				if (p.requiredVideoKbps > spec.effectivePayloadKbps) continue;
+
+				struct dcn41_frl_tb_input tbin {};
+				tbin.frl_rate_code = code;
+				tbin.pixel_clock_khz = pclkKhz;
+				tbin.h_active = timing.width;
+				tbin.h_blank = timing.hBlank;
+				tbin.bpc = bpc;
+				tbin.pixel_encoding = DCN41_FRL_ENC_RGB444;
+				tbin.compressed = 1u;
+				tbin.dsc_slices_h = slicesH;
+				tbin.dsc_slice_width = timing.width / slicesH;
+				tbin.dsc_bpp_x16 = dscBppX16;
+				tbin.audio_sample_hz = 48000u;
+				tbin.audio_channels = 2u;
+
+				struct dcn41_frl_tb_params tb {};
+				if (dcn41_hdmi_frl_calc_tb_params(&tbin, &tb) != DCN41_FRL_OK) continue;
+
+				p.transport = HdmiTransport::HdmiFrl;
+				p.pixelEncoding = HdmiPixelEncoding::Rgb444;
+				p.frlRate = cand;
+				p.minFrlRate = cand;
+				p.useDsc = true;
+				p.enableAllm = false;
+				p.dscSlicesH = slicesH;
+				p.dscSliceHeight = sliceH;
+				p.tbParams = tb;
 				p.scrambling = false;
 				p.clockRatio1to40 = false;
 				p.scdcTmdsConfig = 0u;
@@ -355,9 +493,42 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 		}
 	}
 
-	// 2. Mode exceeds TMDS ceiling (or uses DSC): select lowest HDMI 2.1 FRL rate within sink caps.
-	if (!allowFrl) {
-		p.status = HdmiPlanStatus::FrlDisabled;
+	// 3. Try HDMI TMDS YCbCr 4:2:0 when uncompressed and sink advertises Y420 for this timing
+	//    (Y420-only mode, or RGB exceeded sink/DP++ TMDS ceiling and FRL was unavailable).
+	if (!p.useDsc && allowY420 && caps.isHdmi &&
+	    y420Sup != rdna4hdmi420::TimingY420Support::None) {
+		const rdna4hdmi420::TmdsEncodingPlan enc = rdna4hdmi420::plan_tmds_encoding(
+		    timing, pclkKhz, bpc, /*isHdmi=*/true, sinkMaxTmds, scdcReady, caps.y420, true);
+		if (enc.ok && enc.useYCbCr420) {
+			p.transport = HdmiTransport::HdmiTmds;
+			p.pixelEncoding = HdmiPixelEncoding::YCbCr420;
+			p.tmdsCharRateKhz = enc.tmdsCharRateKhz;
+			p.scrambling = enc.scrambling;
+			p.clockRatio1to40 = enc.clockRatio1to40;
+			p.scdcTmdsConfig = enc.scrambling ? (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40) : 0u;
+			p.requiredVideoKbps = (static_cast<uint64_t>(pclkKhz) * static_cast<uint64_t>(bpc) * 3ULL + 1ULL) / 2ULL;
+			p.status = HdmiPlanStatus::Ok;
+			return p;
+		}
+	}
+
+	// 4. Fail closed with accurate diagnostic status.
+	if (sawRgbScdcMissing && (!effAllowFrl || caps.maxFrlRateCode == 0u)) {
+		p.status = HdmiPlanStatus::ScdcRequiredMissing;
+		return p;
+	}
+	if (y420Sup == rdna4hdmi420::TimingY420Support::Y420Only) {
+		const uint32_t y420Khz = rdna4hdmi420::tmds_char_rate_khz(pclkKhz, bpc, true);
+		if (allowY420 && !scdcReady && y420Khz > kHdmiTmdsScrambleThreshKhz &&
+		    y420Khz <= sinkMaxTmds && y420Khz <= kHdmiTmdsMaxCharRateKhz) {
+			p.status = HdmiPlanStatus::ScdcRequiredMissing;
+			return p;
+		}
+		p.status = HdmiPlanStatus::ExceedsLinkBandwidth;
+		return p;
+	}
+	if (!effAllowFrl) {
+		p.status = caps.passiveDpPlus ? HdmiPlanStatus::ExceedsLinkBandwidth : HdmiPlanStatus::FrlDisabled;
 		return p;
 	}
 	if (!caps.isHdmi || !hasHfBlock || caps.maxFrlRateCode == 0u) {
@@ -368,115 +539,15 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 		p.status = HdmiPlanStatus::ScdcRequiredMissing;
 		return p;
 	}
-
-	const uint8_t sinkMaxCode = (caps.maxFrlRateCode <= 6u) ? caps.maxFrlRateCode : 6u;
-	if (!p.useDsc) {
-		for (uint8_t code = 1u; code <= sinkMaxCode; ++code) {
-			const FrlRate cand = frl_rate_from_code(code);
-			const FrlRateSpec spec = frl_rate_spec(cand);
-			if (p.requiredVideoKbps > spec.effectivePayloadKbps) continue;
-
-			struct dcn41_frl_tb_input tbin {};
-			tbin.frl_rate_code = code;
-			tbin.pixel_clock_khz = pclkKhz;
-			tbin.h_active = timing.width;
-			tbin.h_blank = timing.hBlank;
-			tbin.bpc = bpc;
-			tbin.pixel_encoding = DCN41_FRL_ENC_RGB444;
-			tbin.compressed = 0u;
-			tbin.audio_sample_hz = 48000u;
-			tbin.audio_channels = 2u;
-
-			struct dcn41_frl_tb_params tb {};
-			if (dcn41_hdmi_frl_calc_tb_params(&tbin, &tb) != DCN41_FRL_OK) continue;
-
-			p.transport = HdmiTransport::HdmiFrl;
-			p.frlRate = cand;
-			p.minFrlRate = cand;
-			p.tbParams = tb;
-			p.scrambling = false;
-			p.clockRatio1to40 = false;
-			p.scdcTmdsConfig = 0u;
-			p.status = HdmiPlanStatus::Ok;
-			return p;
-		}
-	}
-
-	// 3. Automatic or explicit HDMI 2.1a DSC 1.2a over FRL when uncompressed exceeds link
-	//    bandwidth or caller explicitly requested a compressed BPP target.
-	if (caps.dsc12Supported) {
-		const rdna4hdmifrl::HdmiFrlDscPlan dscPlan = rdna4hdmifrl::plan_hdmi_frl_and_dsc(
-		    timing, caps, bpc, /*allowDsc=*/true, allowDualDsc,
-		    /*forcedBppX16=*/dscBppX16, 48000u, 2u, singlePipeMaxClkKhz);
-		if (dscPlan.ok) {
-			const FrlRate cand = frl_rate_from_code(dscPlan.frlRateCode);
-			p.transport = HdmiTransport::HdmiFrl;
-			p.frlRate = cand;
-			p.minFrlRate = cand;
-			p.useDsc = true;
-			p.enableAllm = false;
-			p.dscBppX16 = dscPlan.dscBppX16;
-			p.dscSlicesH = dscPlan.dscSlicesH;
-			p.dscSliceHeight = dscPlan.dscSliceHeight;
-			p.dscDualEngine = dscPlan.dualDsc;
-			p.tbParams = dscPlan.tb;
-			p.requiredVideoKbps = hdmi_required_video_kbps(pclkKhz, bpc, dscPlan.dscBppX16);
-			p.scrambling = false;
-			p.clockRatio1to40 = false;
-			p.scdcTmdsConfig = 0u;
-			p.status = HdmiPlanStatus::Ok;
-			return p;
-		}
-	} else if (dscBppX16 != 0u && dscBppX16 != rdna4hdmifrl::kHdmiDscForceAutoBpp) {
-		// Explicit caller-supplied DSC BPP without HF-VSDB DSC block (legacy callers/tests).
-		uint8_t slicesH = 4u;
-		if ((timing.width % 4u) != 0u) slicesH = ((timing.width % 2u) == 0u) ? 2u : 1u;
-		const uint32_t sliceH = rdna4modeset::chooseDscSliceHeight(timing.height);
-		for (uint8_t code = 1u; code <= sinkMaxCode; ++code) {
-			const FrlRate cand = frl_rate_from_code(code);
-			const FrlRateSpec spec = frl_rate_spec(cand);
-			if (p.requiredVideoKbps > spec.effectivePayloadKbps) continue;
-
-			struct dcn41_frl_tb_input tbin {};
-			tbin.frl_rate_code = code;
-			tbin.pixel_clock_khz = pclkKhz;
-			tbin.h_active = timing.width;
-			tbin.h_blank = timing.hBlank;
-			tbin.bpc = bpc;
-			tbin.pixel_encoding = DCN41_FRL_ENC_RGB444;
-			tbin.compressed = 1u;
-			tbin.dsc_slices_h = slicesH;
-			tbin.dsc_slice_width = timing.width / slicesH;
-			tbin.dsc_bpp_x16 = dscBppX16;
-			tbin.audio_sample_hz = 48000u;
-			tbin.audio_channels = 2u;
-
-			struct dcn41_frl_tb_params tb {};
-			if (dcn41_hdmi_frl_calc_tb_params(&tbin, &tb) != DCN41_FRL_OK) continue;
-
-			p.transport = HdmiTransport::HdmiFrl;
-			p.frlRate = cand;
-			p.minFrlRate = cand;
-			p.useDsc = true;
-			p.enableAllm = false;
-			p.dscSlicesH = slicesH;
-			p.dscSliceHeight = sliceH;
-			p.tbParams = tb;
-			p.scrambling = false;
-			p.clockRatio1to40 = false;
-			p.scdcTmdsConfig = 0u;
-			p.status = HdmiPlanStatus::Ok;
-			return p;
-		}
-	}
-
 	p.status = HdmiPlanStatus::ExceedsLinkBandwidth;
 	return p;
 }
 
 // Plan an HDMI mode, falling back to 8-bpc TMDS for SDR requests when >8-bpc exceeds
-// TMDS/SCDC link limits (e.g. HDMI 2.0 4K60 or HDMI 1.4 4K30). HDR10 requests stay
-// strictly fail-closed at >=10 bpc.
+// TMDS/SCDC link limits (e.g. HDMI 2.0 4K60 or HDMI 1.4 4K30). For SDR desktop text quality,
+// prefers 8-bpc RGB 4:4:4 over chroma-subsampled 10-bpc YCbCr 4:2:0, then falls back to 8-bpc
+// YCbCr 4:2:0 when 8-bpc RGB 4:4:4 does not fit. HDR10 requests stay strictly fail-closed at >=10 bpc
+// (allowing 10-bpc YCbCr 4:2:0 when sink advertises DC_30bit_420).
 inline HdmiModePlan plan_hdmi_mode_with_sdr_fallback(const rdna4edidmodes::DetailedTiming &timing,
                                                      const rdna4hdmiauto::HdmiSinkCaps &caps,
                                                      const rdna4hdmiauto::ScdcProbe &scdc,
@@ -486,21 +557,41 @@ inline HdmiModePlan plan_hdmi_mode_with_sdr_fallback(const rdna4edidmodes::Detai
                                                      uint16_t dscBppX16 = 0u,
                                                      bool allowDualDsc = false,
                                                      uint32_t singlePipeMaxClkKhz = 0u,
-                                                     bool allowAllm = true) {
-	const HdmiModePlan primary = plan_hdmi_mode(
-	    timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
-	if (primary.status == HdmiPlanStatus::Ok || hdr10 || bpc <= 8u) {
-		return primary;
+                                                     bool allowAllm = true,
+                                                     bool allowY420 = true) {
+	if (!hdr10 && bpc > 8u) {
+		const HdmiModePlan primaryNoY420 = plan_hdmi_mode(
+		    timing, caps, scdc, bpc, false, allowFrl, dscBppX16, allowDualDsc,
+		    singlePipeMaxClkKhz, allowAllm, /*allowY420=*/false);
+		if (primaryNoY420.status == HdmiPlanStatus::Ok) {
+			return primaryNoY420;
+		}
+		const HdmiModePlan sdr8Rgb = plan_hdmi_mode(
+		    timing, caps, scdc, 8u, false, allowFrl, dscBppX16, allowDualDsc,
+		    singlePipeMaxClkKhz, allowAllm, /*allowY420=*/false);
+		if (sdr8Rgb.status == HdmiPlanStatus::Ok) {
+			return sdr8Rgb;
+		}
+		if (allowY420) {
+			const HdmiModePlan sdr8Y420 = plan_hdmi_mode(
+			    timing, caps, scdc, 8u, false, allowFrl, dscBppX16, allowDualDsc,
+			    singlePipeMaxClkKhz, allowAllm, /*allowY420=*/true);
+			if (sdr8Y420.status == HdmiPlanStatus::Ok) {
+				return sdr8Y420;
+			}
+		}
+		return primaryNoY420;
 	}
-	const HdmiModePlan sdr8 = plan_hdmi_mode(
-	    timing, caps, scdc, 8u, false, allowFrl, dscBppX16, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
-	return (sdr8.status == HdmiPlanStatus::Ok) ? sdr8 : primary;
+	return plan_hdmi_mode(
+	    timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16, allowDualDsc,
+	    singlePipeMaxClkKhz, allowAllm, allowY420);
 }
 
 // Compute a graceful fallback plan when an uncompressed HDMI 2.1 FRL modeset fails:
 //   1. If `tryDsc` is true and the sink advertises DSC 1.2a caps for `failedPlan.bpc`, try
 //      compressed FRL + DSC 1.2a (12/10/8 bpp) at a strictly lower FRL rate than `failedPlan.frlRate`.
-//   2. If `!hdr10` and `failedPlan.bpc > 8`, fall back to 8-bpc HDMI TMDS (e.g. 4K60 594 MHz).
+//   2. If `!hdr10` and `failedPlan.bpc > 8`, fall back to 8-bpc HDMI TMDS (RGB 4:4:4 or YCbCr 4:2:0).
+//   3. If `hdr10 && allowY420`, try 10-bpc HDMI TMDS YCbCr 4:2:0 if sink advertises DC_30bit_420.
 inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTiming &timing,
                                                 const rdna4hdmiauto::HdmiSinkCaps &caps,
                                                 const rdna4hdmiauto::ScdcProbe &scdc,
@@ -510,17 +601,18 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
                                                 bool tryDsc = true,
                                                 bool allowDualDsc = false,
                                                 uint32_t singlePipeMaxClockKhz = 0u,
-                                                bool allowAllm = true) {
+                                                bool allowAllm = true,
+                                                bool allowY420 = true) {
 	HdmiModePlan none {};
 	if (failedPlan.status != HdmiPlanStatus::Ok || failedPlan.transport != HdmiTransport::HdmiFrl) {
 		return none;
 	}
-	if (tryDsc && allowFrl && !failedPlan.useDsc && caps.dsc12Supported) {
+	if (tryDsc && allowFrl && !caps.passiveDpPlus && !failedPlan.useDsc && caps.dsc12Supported) {
 		static constexpr uint16_t kDscBppsX16[] = { 12u * 16u, 10u * 16u, 8u * 16u };
 		for (uint16_t bppX16 : kDscBppsX16) {
 			const HdmiModePlan dscPlan = plan_hdmi_mode(
 			    timing, caps, scdc, failedPlan.bpc, hdr10, /*allowFrl=*/true, bppX16,
-			    allowDualDsc, singlePipeMaxClockKhz, allowAllm);
+			    allowDualDsc, singlePipeMaxClockKhz, allowAllm, /*allowY420=*/false);
 			if (dscPlan.status == HdmiPlanStatus::Ok &&
 			    dscPlan.transport == HdmiTransport::HdmiFrl &&
 			    dscPlan.useDsc &&
@@ -532,22 +624,22 @@ inline HdmiModePlan plan_hdmi_frl_fallback_mode(const rdna4edidmodes::DetailedTi
 	if (!hdr10 && failedPlan.bpc > 8u) {
 		const HdmiModePlan tmds8 = plan_hdmi_mode(
 		    timing, caps, scdc, 8u, /*hdr10=*/false, /*allowFrl=*/false, /*dscBppX16=*/0u,
-		    false, 0u, allowAllm);
+		    false, 0u, allowAllm, allowY420);
 		if (tmds8.status == HdmiPlanStatus::Ok && tmds8.transport != HdmiTransport::HdmiFrl) {
 			return tmds8;
+		}
+	} else if (hdr10 && allowY420 && failedPlan.bpc >= 10u) {
+		const HdmiModePlan tmdsY420 = plan_hdmi_mode(
+		    timing, caps, scdc, failedPlan.bpc, /*hdr10=*/true, /*allowFrl=*/false, /*dscBppX16=*/0u,
+		    false, 0u, allowAllm, /*allowY420=*/true);
+		if (tmdsY420.status == HdmiPlanStatus::Ok && tmdsY420.transport == HdmiTransport::HdmiTmds) {
+			return tmdsY420;
 		}
 	}
 	return none;
 }
 
 // ---- CTA-861 AVI InfoFrame & HDR10 Static Metadata InfoFrame packers ----
-
-enum class HdmiPixelEncoding : uint8_t {
-	Rgb444   = 0u,
-	YCbCr422 = 1u,
-	YCbCr444 = 2u,
-	YCbCr420 = 3u,
-};
 
 enum class HdmiColorimetry : uint8_t {
 	DefaultSrgb = 0u,
@@ -582,6 +674,7 @@ inline uint8_t cta_infoframe_checksum(uint8_t hb0, uint8_t hb1, uint8_t hb2,
 // PB0 is the CTA-861 checksum: (HB0 + HB1 + HB2 + PB0 + sum(PB1..PB13)) & 0xFF == 0.
 inline void pack_hdmi_avi_infoframe(const AviInfoParams &p, uint8_t out[36]) {
 	memset(out, 0, 36u);
+	const bool isYcbcr = (p.encoding != HdmiPixelEncoding::Rgb444);
 	const bool needV3 = (p.vic >= 128u) || (p.colorimetry == HdmiColorimetry::Bt2020Rgb);
 	out[0] = 0x82u;                    // HB0: AVI InfoFrame type
 	out[1] = needV3 ? 0x03u : 0x02u;   // HB1: Version 2 (or 3 for BT.2020 / VIC >= 128)
@@ -589,29 +682,32 @@ inline void pack_hdmi_avi_infoframe(const AviInfoParams &p, uint8_t out[36]) {
 	out[3] = 0x00u;                    // HB3: reserved
 
 	uint8_t *pb = out + 4u;            // pb[0] = checksum, pb[1..13] = CTA-861 data bytes
-	// PB1: Y[6:5] pixel encoding, A0[4] active format info present = 1
+	// PB1: Y[6:5] pixel encoding (0=RGB, 1=422, 2=444, 3=420), A0[4] active format info present = 1
 	pb[1] = static_cast<uint8_t>(((static_cast<uint8_t>(p.encoding) & 3u) << 5) | 0x10u);
 
 	// PB2: C[7:6] colorimetry, M[5:4] picture aspect ratio, R[3:0] active format aspect (8 = same as picture)
 	uint8_t cBits = 0u;
 	uint8_t ecBits = 0u;
-	if (p.colorimetry == HdmiColorimetry::Bt709) {
-		cBits = 2u;
-	} else if (p.colorimetry == HdmiColorimetry::Bt2020Rgb) {
+	if (p.colorimetry == HdmiColorimetry::Bt2020Rgb) {
 		cBits = 3u;  // Extended colorimetry valid
 		ecBits = 6u; // BT.2020 RGB / YCbCr (CTA-861-G Table 11)
+	} else if (p.colorimetry == HdmiColorimetry::Bt709 || isYcbcr) {
+		cBits = 2u;  // ITU-R BT.709 (default explicit colorimetry for SDR YCbCr)
 	}
 	pb[2] = static_cast<uint8_t>((cBits << 6) | ((p.aspectCode & 3u) << 4) | 0x08u);
 
 	// PB3: ITC[7] IT content valid, EC[6:4] extended colorimetry, Q[3:2] RGB quantization range
+	// (CTA-861: Q MUST be 0 when transmitting YCbCr; YCC range is carried in PB5.YQ).
+	const uint8_t qBits = isYcbcr ? 0u : static_cast<uint8_t>(static_cast<uint8_t>(p.quantRange) & 3u);
 	pb[3] = static_cast<uint8_t>((p.itContent ? 0x80u : 0x00u) |
 	                             ((ecBits & 7u) << 4) |
-	                             ((static_cast<uint8_t>(p.quantRange) & 3u) << 2));
+	                             (qBits << 2));
 
 	// PB4: VIC (bits [7:0] in v3, [6:0] in v2)
 	pb[4] = needV3 ? p.vic : static_cast<uint8_t>(p.vic & 0x7Fu);
 
-	// PB5: YQ[7:6]=0, CN[5:4] content type (0=Graphics when ITC=1), PR[3:0]=0 (no pixel repetition)
+	// PB5: YQ[7:6]=0 (Limited Range YCbCr matching MPC_OUT_CSC limited matrix),
+	//      CN[5:4] content type (0=Graphics when ITC=1), PR[3:0]=0 (no pixel repetition)
 	pb[5] = static_cast<uint8_t>(p.itContent ? ((p.contentType & 3u) << 4) : 0x00u);
 
 	pb[0] = cta_infoframe_checksum(out[0], out[1], out[2], pb + 1u, 13u);
@@ -1188,6 +1284,7 @@ struct HdmiPriorLink {
 	FrlRate  frlRate { FrlRate::None };
 	bool     scdcPresent { false };
 	bool     odmCombined { false };
+	HdmiPixelEncoding pixelEncoding { HdmiPixelEncoding::Rgb444 };
 };
 
 // Compute required DISPCLK/DPPCLK floors (kHz) for an HDMI mode switch.
@@ -1232,6 +1329,7 @@ inline bool should_skip_redundant_tmds_fallback(bool rolledBack,
 		return false;
 	}
 	return prior.transport == fbPlan.transport &&
+	       prior.pixelEncoding == fbPlan.pixelEncoding &&
 	       prior.bpc == fbPlan.bpc &&
 	       prior.pixelClockKhz == fbPlan.pixelClockKhz &&
 	       prior.scdcTmdsConfig == fbPlan.scdcTmdsConfig;
@@ -1379,7 +1477,8 @@ inline bool wait_otg_state(const HdmiHw &hw, uint32_t otgOff, bool wantOn) {
 
 inline bool program_tmds_dmub_clocks(const HdmiHw &hw, const HdmiRoute &route,
                                      uint32_t pixelClockKhz, uint8_t bpc, bool isHdmi,
-                                     HdmiFailSubstage *failSubOut = nullptr) {
+                                     HdmiFailSubstage *failSubOut = nullptr,
+                                     HdmiPixelEncoding pixelEncoding = HdmiPixelEncoding::Rgb444) {
 	if (!hw.dmubSubmit || pixelClockKhz == 0u) {
 		if (failSubOut) *failSubOut = HdmiFailSubstage::TmdsPclkDmub;
 		return false;
@@ -1389,11 +1488,13 @@ inline bool program_tmds_dmub_clocks(const HdmiHw &hw, const HdmiRoute &route,
 	const uint8_t encObjId = rdna4dpms::encoder_obj_id_for_phy(phyId);
 	const uint8_t encMode = isHdmi ? static_cast<uint8_t>(rdna4dpms::kDigModeHdmiTmds)
 	                               : static_cast<uint8_t>(rdna4dpms::kDigModeDviTmds);
-	const uint32_t tmdsKhz = hdmi_tmds_char_rate_khz(pixelClockKhz, bpc);
+	const bool isY420 = isHdmi && (pixelEncoding == HdmiPixelEncoding::YCbCr420);
+	const uint32_t tmdsKhz = rdna4hdmi420::tmds_char_rate_khz(pixelClockKhz, bpc, isY420);
 	const uint8_t dcRatio = hdmi_deep_color_code(bpc);
+	const uint8_t miscInfo = isY420 ? rdna4hdmi420::kDmubPixClkMiscYuv420 : 0u;
 
 	rdna4dpms::DmubCmd pclkCmd {};
-	rdna4dpms::build_dmub_set_pixel_clock(&pclkCmd, tmdsKhz, pllId, encObjId, encMode, 0u,
+	rdna4dpms::build_dmub_set_pixel_clock(&pclkCmd, tmdsKhz, pllId, encObjId, encMode, miscInfo,
 	                                      static_cast<uint8_t>(route.otg), dcRatio);
 	if (!hw.dmubSubmit(hw.cookie, pclkCmd.dw)) {
 		if (failSubOut) *failSubOut = HdmiFailSubstage::TmdsPclkDmub;
@@ -1421,8 +1522,9 @@ inline bool program_tmds_dmub_clocks(const HdmiHw &hw, const HdmiRoute &route,
 	return true;
 }
 
-inline bool reset_and_enable_dig_fifo(const HdmiHw &hw, uint32_t digBase) {
-	if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 0x37Fu, 7u << 2)) return false;
+inline bool reset_and_enable_dig_fifo(const HdmiHw &hw, uint32_t digBase, uint32_t pixPerCycleCode = 0u) {
+	const uint32_t cfgBits = (7u << 2) | ((pixPerCycleCode & 3u) << rdna4hdmi420::kDigFifoPixPerCycleShift);
+	if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 0x37Fu, cfgBits)) return false;
 	if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 2u, 2u)) return false;
 	const uint32_t feClk = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase);
 	const bool symOn = (feClk != 0xFFFFFFFFu) && ((feClk & (1u << 11)) != 0u);
@@ -1548,6 +1650,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	//    until Steps 2b/3b un-gate them; reading clock-gated DCN 4.01 registers can stall the bus.
 	struct SwitchScratch {
 		HdmiModesetSnapshot snap;
+		rdna4hdmi420::PipeY420Snapshot y420Snap;
 		rdna4modeset::ResizeSnapshot resizeSnap;
 		struct dcn41_hpo_hdmi_stream_cfg hpoStreamCfg;
 		rdna4modeset::DscParams activeDscParams;
@@ -1621,8 +1724,15 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			res.failSubstage = HdmiFailSubstage::Snapshot;
 			return res;
 		}
+		rdna4hdmi420::capture_pipe_y420_snapshot(hw, primaryPipe, route.otg, &sc.y420Snap);
 		snap.valid = true;
 	}
+	const bool isY420 = (plan.transport == HdmiTransport::HdmiTmds) &&
+	                    (plan.pixelEncoding == HdmiPixelEncoding::YCbCr420);
+	const bool priorWasY420 = !coldStart &&
+	                          (prior.pixelEncoding == HdmiPixelEncoding::YCbCr420 ||
+	                           (sc.y420Snap.valid && sc.y420Snap.optcDataFmt != 0xFFFFFFFFu &&
+	                            (sc.y420Snap.optcDataFmt & rdna4hdmi420::kOptcDataFmtMask) == 2u));
 
 	rdna4modeset::ResizeSnapshot &resizeSnap = sc.resizeSnap;
 	rdna4det::CrbPlan crb {};
@@ -1809,6 +1919,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	const bool newPartner = activeUseOdm && (targetPartner != priorPartner);
 	bool touchedDto = false;
 	bool touchedFrlPhy = false;
+	bool touchedY420Dccg = false;
+	bool touchedY420Pipe = false;
 	bool gatedLiveOtgClocks = false;
 	const uint32_t dtoDivShift = 1u + route.otg * 5u;
 	const uint32_t dtoDivMask = 0x0Fu << dtoDivShift;
@@ -1928,6 +2040,14 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			if (touchedVtg) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, 1u << 31, 0u);
 			}
+			if (touchedY420Pipe) {
+				(void)rdna4hdmi420::program_mpc_output_csc(hw, primaryPipe, false, false);
+				(void)rdna4hdmi420::program_opp_fmt_y420(hw, primaryPipe, false, 8u);
+				(void)rdna4hdmi420::program_optc_y420(hw, route.otg, false, false);
+			}
+			if (touchedY420Dccg) {
+				(void)rdna4hdmi420::program_dccg_tmds_pixel_rate_div(hw, route.otg, false);
+			}
 			if (touchedOpp) {
 				(void)safe_rmw(hw, 2u, oppReg, 1u, 0u);
 			}
@@ -2038,11 +2158,14 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			} else if (prior.pixelClockKhz > 0u) {
 				phyRestored = detail::program_tmds_dmub_clocks(
 				    hw, route, prior.pixelClockKhz, prior.bpc,
-				    prior.transport == HdmiTransport::HdmiTmds);
+				    prior.transport == HdmiTransport::HdmiTmds, nullptr, prior.pixelEncoding);
 			}
 		}
 		if (gatedLiveOtgClocks) {
 			(void)enableLiveOtgOptcClocks();
+		}
+		if (touchedY420Dccg || touchedY420Pipe) {
+			rdna4hdmi420::restore_pipe_y420_snapshot(hw, primaryPipe, route.otg, sc.y420Snap);
 		}
 
 		// Restore OTG timing, FMT, DIG, and HDMI registers.
@@ -2128,7 +2251,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0GlobalCtrl2 + otgOff, resizeSnap.otgGlobalCtrl2);
 			}
 		}
-		(void)detail::reset_and_enable_dig_fifo(hw, digBase);
+		(void)detail::reset_and_enable_dig_fifo(hw, digBase, priorWasY420 ? 1u : 0u);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGc + digBase, snap.hdmiGc & ~kHdmiGcAvMuteBit);
 		res.rolledBack = phyRestored && otgRestored && !res.fault.lost;
 		res.activeTransport = prior.transport;
@@ -2373,11 +2496,21 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		touchedDmubPhy = true;
 		HdmiFailSubstage tmdsSub = HdmiFailSubstage::None;
 		if (!detail::program_tmds_dmub_clocks(hw, route, plan.pixelClockKhz, plan.bpc,
-		                                      plan.transport == HdmiTransport::HdmiTmds, &tmdsSub)) {
+		                                      plan.transport == HdmiTransport::HdmiTmds, &tmdsSub,
+		                                      plan.pixelEncoding)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = tmdsSub;
 			rollback();
 			return res;
+		}
+		if (isY420 || priorWasY420) {
+			touchedY420Dccg = true;
+			if (!rdna4hdmi420::program_dccg_tmds_pixel_rate_div(hw, route.otg, isY420)) {
+				res.status = HdmiSwitchStatus::ClockDmubFailed;
+				res.failSubstage = HdmiFailSubstage::DccgWrite;
+				rollback();
+				return res;
+			}
 		}
 	}
 
@@ -2468,7 +2601,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 
 		bool pipeOk = true;
-		pipeOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcDataFmt + odmOff, 3u << 4, 0u);
+		pipeOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcDataFmt + odmOff, (3u << 4) | 3u, 0u);
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcBytesPerPx + odmOff, 0u);
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, 0u);
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, 0xFFF00000u | (route.otg << 16));
@@ -2513,6 +2646,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	touchedVtg = true;
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff,
 	                rdna4modeset::fmtBitDepthControl(plan.bpc));
+	if (isY420 || priorWasY420) {
+		touchedY420Pipe = true;
+		wrOk &= rdna4hdmi420::program_mpc_output_csc(hw, primaryPipe, isY420, plan.hdr10);
+		wrOk &= rdna4hdmi420::program_opp_fmt_y420(hw, primaryPipe, isY420, plan.bpc);
+		wrOk &= rdna4hdmi420::program_optc_y420(hw, route.otg, isY420, activeUseOdm);
+	}
 
 	if (plan.transport == HdmiTransport::HdmiFrl) {
 		if (plan.useDsc) {
@@ -2581,11 +2720,22 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	}
 
 	// 5. Upload CTA-861 AVI + HDR10 Static Metadata InfoFrames (+ CVTEM EMP for FRL+DSC).
+	AviInfoParams effAvi = avi;
+	effAvi.encoding = plan.pixelEncoding;
+	if (isY420) {
+		if (effAvi.vic == 0u) {
+			effAvi.vic = rdna4edidmodes::matchCtaVic(target);
+		}
+		if (effAvi.colorimetry == HdmiColorimetry::DefaultSrgb) {
+			effAvi.colorimetry = plan.hdr10 ? HdmiColorimetry::Bt2020Rgb : HdmiColorimetry::Bt709;
+		}
+		effAvi.quantRange = HdmiQuantRange::Limited;
+	}
 	const bool leavingHdr10 = !coldStart && (plan.transport != HdmiTransport::DviTmds) &&
 	                          !plan.hdr10 && ((snap.hdmiGen0 & kHdmiGen3SendBit) != 0u);
 	if (plan.transport == HdmiTransport::HdmiFrl) {
 		uint8_t aviPkt[36] {};
-		pack_hdmi_avi_infoframe(avi, aviPkt);
+		pack_hdmi_avi_infoframe(effAvi, aviPkt);
 		if (dcn41_hpo_hdmi_upload_vpg4_packet(&frlIo, kVpgSlotAvi, aviPkt, 2u, false, true) != DCN41_FRL_OK) {
 			res.status = HdmiSwitchStatus::InfoFrameFailed;
 			rollback();
@@ -2640,7 +2790,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 	} else if (plan.transport != HdmiTransport::DviTmds) {
 		uint8_t aviPkt[36] {};
-		pack_hdmi_avi_infoframe(avi, aviPkt);
+		pack_hdmi_avi_infoframe(effAvi, aviPkt);
 		if (!detail::upload_vpg_hdmi_packet(hw, route.dig, kVpgSlotAvi, aviPkt)) {
 			res.status = HdmiSwitchStatus::InfoFrameFailed;
 			rollback();
@@ -2810,6 +2960,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			    plan.useDsc ? activeDscParams.numSlicesH : 0u,
 			    plan.useDsc ? activeDscParams.sliceChunkSize : 0u);
 		}
+		if (isY420) {
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+			               rdna4hdmi420::kOtgHTimingDivModeMask, 1u);
+		}
 	}
 
 	if (coldStart) {
@@ -2915,6 +3069,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			    target.width, target.height, plan.useDsc,
 			    plan.useDsc ? activeDscParams.numSlicesH : 0u,
 			    plan.useDsc ? activeDscParams.sliceChunkSize : 0u);
+			if (commitOk && isY420 && !activeUseOdm) {
+				commitOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+				                     rdna4hdmi420::kOtgHTimingDivModeMask, 1u);
+			}
 		}
 
 		if (effGeom->globalSync && effGeom->globalSync->vstartupLines > 0u && tr.hTotalVal > 0u) {
@@ -2979,7 +3137,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		(void)dcn41_hpo_hdmi_stream_set_avmute(&frlIo, false);
 	} else {
-		if (!detail::reset_and_enable_dig_fifo(hw, digBase)) {
+		if (!detail::reset_and_enable_dig_fifo(hw, digBase, isY420 ? 1u : 0u)) {
 			res.status = HdmiSwitchStatus::FifoResyncFailed;
 			rollback();
 			return res;
@@ -3139,10 +3297,14 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
                                       uint32_t otg,
                                       uint32_t dig,
                                       bool wantHdr,
-                                      const rdna4modeset::HdrMeta &hdrMeta) {
+                                      const rdna4modeset::HdrMeta &hdrMeta,
+                                      HdmiPixelEncoding pixelEncoding = HdmiPixelEncoding::Rgb444,
+                                      uint32_t primaryPipe = 0xFFFFFFFFu,
+                                      uint8_t vic = 0u) {
 	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || dig >= 4u) return false;
 	const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
 	const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+	const bool isY420 = (pixelEncoding == HdmiPixelEncoding::YCbCr420);
 
 	rdna4modeset::HdrMeta meta = wantHdr ? hdrMeta : rdna4modeset::HdrMeta {};
 	if (!wantHdr) {
@@ -3153,9 +3315,11 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 	pack_hdmi_hdr_infoframe(meta, drmPkt);
 	uint8_t aviPkt[36] {};
 	AviInfoParams avi {};
-	avi.encoding    = HdmiPixelEncoding::Rgb444;
-	avi.colorimetry = wantHdr ? HdmiColorimetry::Bt2020Rgb : HdmiColorimetry::DefaultSrgb;
-	avi.quantRange  = HdmiQuantRange::Full;
+	avi.encoding    = pixelEncoding;
+	avi.colorimetry = wantHdr ? HdmiColorimetry::Bt2020Rgb
+	                          : (isY420 ? HdmiColorimetry::Bt709 : HdmiColorimetry::DefaultSrgb);
+	avi.quantRange  = isY420 ? HdmiQuantRange::Limited : HdmiQuantRange::Full;
+	avi.vic         = vic;
 	pack_hdmi_avi_infoframe(avi, aviPkt);
 
 	auto waitFrames = [&](uint32_t minFrames) {
@@ -3190,6 +3354,12 @@ inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
 		return true;
 	}
 
+	if (isY420) {
+		const uint32_t pipe = (primaryPipe < 4u) ? primaryPipe : otg;
+		if (!rdna4hdmi420::program_mpc_output_csc(hw, pipe, true, wantHdr)) {
+			return false;
+		}
+	}
 	const bool aviOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotAvi, aviPkt);
 	const bool drmOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotHdrSmd, drmPkt);
 	const uint32_t gen0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);

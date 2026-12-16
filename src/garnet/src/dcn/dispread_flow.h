@@ -238,6 +238,14 @@ inline DdcResult scdc_read(E &e, uint32_t line, uint32_t off, uint32_t len) {
 }
 
 template <typename E>
+inline DdcResult i2c_reg_read_any_line(E &e, uint32_t line, uint8_t slaveAddr7, uint8_t off, uint32_t len) {
+    DdcResult r {};
+    rdna4dr_plan p {};
+    if (rdna4dr_plan_i2c_reg_read_any_line(line, slaveAddr7, off, len, &p) != 0u) return r;
+    return i2c_xfer(e, line, p, len);
+}
+
+template <typename E>
 inline DdcResult scdc_read_any_line(E &e, uint32_t line, uint32_t off, uint32_t len) {
     DdcResult r {};
     rdna4dr_plan p {};

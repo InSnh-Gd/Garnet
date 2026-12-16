@@ -806,7 +806,31 @@ inline void hdmiNonFrlTimingLimits(bool hdmiCapsValid, uint32_t maxTmdsClockKhz,
 	if (outMaxBwBps)  *outMaxBwBps  = pclkHz * 24ULL;
 }
 
-// HDMI 2.1 FRL (+ optional DSC 1.2a) TimingRange & mode ceiling helper.
+namespace detail {
+template <typename T>
+inline auto caps_passive_dp_plus(const T &c, int) -> decltype(c.passiveDpPlus, bool{}) {
+	return c.passiveDpPlus;
+}
+template <typename T>
+inline bool caps_passive_dp_plus(const T &, long) { return false; }
+
+template <typename T>
+inline auto caps_dp_dual_mode_max_tmds_khz(const T &c, int) -> decltype(c.dpDualModeMaxTmdsKhz, uint32_t{}) {
+	return c.dpDualModeMaxTmdsKhz;
+}
+template <typename T>
+inline uint32_t caps_dp_dual_mode_max_tmds_khz(const T &, long) { return 0u; }
+
+template <typename T>
+inline auto caps_y420_supported(const T &c, int) -> decltype(c.y420.ycbcr420Supported, bool{}) {
+	return c.y420.ycbcr420Supported;
+}
+template <typename T>
+inline bool caps_y420_supported(const T &, long) { return false; }
+} // namespace detail
+
+// HDMI 2.1 FRL (+ optional DSC 1.2a) and HDMI TMDS (+ optional YCbCr 4:2:0 / passive DP++)
+// TimingRange & mode ceiling helper.
 // Generalized across FRL1..FRL6 and arbitrary HF-VSDB / HF-SCDB DSC sink caps.
 // Always clamps to DCN DISPCLK / DPPCLK ceilings (accounting for 2:1 ODM when allowDualDsc).
 template <typename HdmiCapsT>
@@ -814,13 +838,31 @@ inline void hdmiFrlTimingLimits(const HdmiCapsT &caps,
                                 uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
                                 bool allowFrl, bool allowDsc, bool allowDualDsc,
                                 uint64_t *outMaxPclkHz, uint64_t *outMaxBwBps,
-                                bool *outDscCap = nullptr) {
+                                bool *outDscCap = nullptr,
+                                bool allowY420 = true) {
 	uint64_t pclkHz = 600000000ULL;
 	uint64_t bwBps = 14400000000ULL;
 	bool dscCap = false;
-	hdmiNonFrlTimingLimits(caps.valid, caps.maxTmdsClockKhz, &pclkHz, &bwBps);
+	const bool passiveDp = detail::caps_passive_dp_plus(caps, 0);
+	uint32_t effMaxTmdsKhz = caps.maxTmdsClockKhz;
+	const uint32_t dpCapKhz = detail::caps_dp_dual_mode_max_tmds_khz(caps, 0);
+	if (passiveDp && dpCapKhz > 0u && (effMaxTmdsKhz == 0u || effMaxTmdsKhz > dpCapKhz)) {
+		effMaxTmdsKhz = dpCapKhz;
+	}
+	hdmiNonFrlTimingLimits(caps.valid, effMaxTmdsKhz, &pclkHz, &bwBps);
 
-	if (allowFrl && caps.valid && caps.isHdmi && (caps.hasHfVsdb || caps.hasHfScdb) &&
+	// HDMI TMDS YCbCr 4:2:0 doubles admissible pixel clock up to 600 MHz (e.g. 4K@60Hz over
+	// 300/340 MHz TMDS), while Type-1 DP++ (165 MHz) stays capped at <= 330 MHz (rejects 4K@60).
+	if (allowY420 && caps.valid && caps.isHdmi && detail::caps_y420_supported(caps, 0)) {
+		const uint64_t y420PclkHz = (pclkHz <= 300000000ULL) ? (pclkHz * 2ULL) : 600000000ULL;
+		if (y420PclkHz > pclkHz) {
+			pclkHz = y420PclkHz;
+			bwBps = pclkHz * 24ULL;
+		}
+	}
+
+	const bool effAllowFrl = allowFrl && !passiveDp;
+	if (effAllowFrl && caps.valid && caps.isHdmi && (caps.hasHfVsdb || caps.hasHfScdb) &&
 	    caps.maxFrlRateCode > 0u) {
 		static constexpr uint64_t kFrlEffKbps[6] = {
 			7760000ULL,  // 3x3G  (9 Gbps raw)

@@ -837,7 +837,8 @@ bool probe_secondary_dp_sink(GarnetDriver *owner,
 }
 
 __attribute__((noinline))
-bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
+bool probe_secondary_hdmi_sink(GarnetDriver *owner,
+                               rdna4hdmiauto::SecondaryRoute *cand,
                                uint8_t *edid,
                                size_t maxBlocks,
                                uint32_t *edidLenOut,
@@ -846,7 +847,7 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 	*edidLenOut = 0u;
 	*scdcOut = rdna4hdmiauto::ScdcProbe {};
 	rdna4hdmiauto::reset_fallback_ladder(ladderOut);
-	if (!edid || maxBlocks == 0u) {
+	if (!cand || !edid || maxBlocks == 0u) {
 		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 		return false;
 	}
@@ -861,10 +862,10 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 			ladderOut->failReason = rdna4hdmiauto::Reason::Busy;
 			return false;
 		}
-		es = dcn_ddc_edid_read_blocks(cand.ddcLine, edid, maxBlocks, &edidBytes, &segNack);
+		es = dcn_ddc_edid_read_blocks(cand->ddcLine, edid, maxBlocks, &edidBytes, &segNack);
 	}
 	if (es != RDNA4DR_OK || edidBytes < rdna4edidmodes::BlockSize || !rdna4edidmodes::baseBlockValid(edid)) {
-		RDNA4LOG("multi-display: DDC%u EDID read failed (status %u bytes=%zu)", cand.ddcLine, es, edidBytes);
+		RDNA4LOG("multi-display: DDC%u EDID read failed (status %u bytes=%zu)", cand->ddcLine, es, edidBytes);
 		ladderOut->failReason = rdna4hdmiauto::Reason::BadEdid;
 		return false;
 	}
@@ -874,12 +875,23 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 	if (edidLen < capBytes) bzero(edid + edidLen, capBytes - edidLen);
 	*edidLenOut = edidLen;
 	if (segNack) {
-		RDNA4LOG("multi-display: DDC%u segment pointer 0x30 NACK; fell back to %u B", cand.ddcLine, edidLen);
+		RDNA4LOG("multi-display: DDC%u segment pointer 0x30 NACK; fell back to %u B", cand->ddcLine, edidLen);
+	}
+
+	// Probe VESA DP++ dual-mode register block at I2C 0x40 (enables TMDS_OEN on Type-2 adapters
+	// and falls back to conservative Type-1 165 MHz cap when cand->isPassiveDpPlus is true and
+	// 0x40 NACKs; leaves native HDMI monitors untouched when 0x40 NACKs).
+	rdna4dppp::DpDualModeCaps dm {};
+	if (probeDpDualModeLine(owner, cand->ddcLine, cand->isPassiveDpPlus, &dm) && dm.passiveDpPlus) {
+		cand->isPassiveDpPlus = true;
+		cand->dpDualMode = dm;
+	} else if (!cand->isPassiveDpPlus) {
+		cand->dpDualMode = rdna4dppp::DpDualModeCaps {};
 	}
 
 	scdcOut->attempted = true;
 	uint64_t scdcWords[13] {};
-	const uint64_t scdcArg = static_cast<uint64_t>(cand.ddcLine) |
+	const uint64_t scdcArg = static_cast<uint64_t>(cand->ddcLine) |
 	                         (static_cast<uint64_t>(RDNA4DR_SCDC_SINK_VERSION) << 8) | (1ULL << 16);
 	if (scdcRead(scdcArg, scdcWords, 13u) == RDNA4DR_OK) {
 		uint8_t scdcBytes[RDNA4DR_SCDC_LEN_MAX] {};
@@ -888,7 +900,9 @@ bool probe_secondary_hdmi_sink(const rdna4hdmiauto::SecondaryRoute &cand,
 		scdcOut->sinkVersion = scdcBytes[0];
 	}
 
-	rdna4hdmiauto::build_hdmi_fallback_ladder_into(edid, edidLen, *scdcOut, /*preferAbi2Profile=*/false, ladderOut);
+	rdna4hdmiauto::build_hdmi_fallback_ladder_into(
+	    edid, edidLen, *scdcOut, /*preferAbi2Profile=*/false, ladderOut,
+	    cand->isPassiveDpPlus ? &cand->dpDualMode : nullptr, hdmiY420LatchedOn());
 	return ladderOut->count > 0u && ladderOut->modes[0].ok;
 }
 
@@ -918,8 +932,9 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 	}
 	dmlIn.planeDepth = 0;
 	dmlIn.isDp = route.isDp;
-	dmlIn.isHdmiFrl = !route.isDp && allowFrl &&
+	dmlIn.isHdmiFrl = !route.isDp && !route.isPassiveDpPlus && allowFrl && !mode.useYCbCr420 &&
 	                  (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz || mode.dscEnabled);
+	dmlIn.outputYCbCr420 = !route.isDp && !dmlIn.isHdmiFrl && mode.useYCbCr420;
 	dmlIn.linkBpc = mode.bpc ? mode.bpc : 8u;
 	dmlIn.dpLanes = route.isDp ? mode.dpLanes : 0u;
 	dmlIn.dpLinkRate = route.isDp ? (trainedRate ? trainedRate : mode.dpLinkRate) : 0u;
@@ -1109,7 +1124,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		rdna4hdmi::HdmiModePlan hdmiPlan = rdna4hdmi::plan_hdmi_mode(
 		    mode.timing, mode.caps, scdc, mode.bpc, /*hdr10=*/false, allowFrl,
 		    mode.dscEnabled ? mode.dscBppX16 : hdmiDscForcedBppX16(),
-		    /*allowDualDsc=*/false, /*singlePipeMaxClkKhz=*/0u, hdmiAllmEnabled());
+		    /*allowDualDsc=*/false, /*singlePipeMaxClkKhz=*/0u, hdmiAllmEnabled(), hdmiY420LatchedOn());
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
 			RDNA4LOG("multi-display: plan_hdmi_mode rejected %ux%u@%ukHz (status=%u allowFrl=%u)",
 			         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
@@ -1142,9 +1157,12 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		prior.scdcPresent = mode.caps.scdcPresent && scdc.readable;
 
 		rdna4hdmi::AviInfoParams avi {};
-		avi.encoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+		avi.encoding = hdmiPlan.pixelEncoding;
 		avi.colorimetry = rdna4hdmi::HdmiColorimetry::Bt709;
-		avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
+		avi.quantRange = (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+		                     ? rdna4hdmi::HdmiQuantRange::Limited
+		                     : rdna4hdmi::HdmiQuantRange::Full;
+		avi.vic = rdna4edidmodes::matchCtaVic(mode.timing);
 
 		const rdna4hdmi::HdmiSwitchResult sw =
 		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
@@ -1154,10 +1172,11 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 			           ? rdna4hdmiauto::Reason::DmubFailed
 			           : rdna4hdmiauto::Reason::PipeBringupFailed;
 		}
-		RDNA4LOG("multi-display: HDMI secondary link trained on OTG%u DIG%u DDC%u (%ux%u@%ukHz, %ubpc SDR)",
+		RDNA4LOG("multi-display: HDMI secondary link trained on OTG%u DIG%u DDC%u (%ux%u@%ukHz, %ubpc %s SDR)",
 		         secPipe->otg, secPipe->dig, route.ddcLine,
 		         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
-		         static_cast<unsigned>(mode.bpc ? mode.bpc : 8u));
+		         static_cast<unsigned>(hdmiPlan.bpc ? hdmiPlan.bpc : 8u),
+		         (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420) ? "YCbCr420" : "RGB444");
 	}
 
 	// 2. Program multi-head CRB/DET budget only once the secondary link is live.
@@ -1205,6 +1224,7 @@ struct PrimaryPlanContext {
 	uint8_t priDscSlicesH { 0u };
 	uint16_t priDscBppX16 { 0u };
 	bool primaryIsHdmiFrl { false };
+	bool primaryIsYCbCr420 { false };
 };
 
 __attribute__((noinline))
@@ -1308,6 +1328,7 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	uint8_t priDscSlicesH = 0u;
 	uint16_t priDscBppX16 = 0u;
 	bool primaryIsHdmiFrl = false;
+	bool primaryIsYCbCr420 = false;
 	if (priFound && priOut.isDp && priDig < 4u) {
 		const uint32_t pf = dcn_rreg(
 		    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2Dp0PixelFormat + priDig * rdna4modeset::kSeg2DigStride);
@@ -1367,6 +1388,11 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 			if (hdmiCtrl != 0xFFFFFFFFu) {
 				priBpc = rdna4hdmi::decode_hdmi_control_bpc(hdmiCtrl);
 			}
+			const uint32_t dfmt = dcn_rreg(
+			    &gDcn, gDcn.seg[2] + rdna4modeset::kSeg2OptcDataFmt + primaryOtg * rdna4modeset::kSeg2OdmStride);
+			if (dfmt != 0xFFFFFFFFu && (dfmt & 3u) == 2u) {
+				primaryIsYCbCr420 = true;
+			}
 		}
 	}
 	const rdna4hdmiauto::PrimaryLiveTiming priLive = rdna4hdmiauto::normalize_primary_live_timing(
@@ -1383,9 +1409,11 @@ void capture_primary_plan_context(GarnetDriver *owner, PrimaryPlanContext *out) 
 	out->priDscActive = priDscActive;
 	out->priDscSlicesH = priDscSlicesH;
 	out->priDscBppX16 = priDscBppX16;
+	out->primaryIsYCbCr420 = primaryIsYCbCr420;
 	out->primaryIsHdmiFrl =
 	    primaryIsHdmiFrl ||
-	    (priFound && !priOut.isDp && priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
+	    (priFound && !priOut.isDp && !primaryIsYCbCr420 &&
+	     priLive.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
 }
 
 rdna4mhdml::HeadStreamSpec build_primary_stream_spec(const PrimaryPlanContext &pctx) {
@@ -1394,6 +1422,7 @@ rdna4mhdml::HeadStreamSpec build_primary_stream_spec(const PrimaryPlanContext &p
 	sp.isPrimary = true;
 	sp.isDp = pctx.priLive.isDp;
 	sp.isHdmiFrl = pctx.primaryIsHdmiFrl;
+	sp.outputYCbCr420 = !pctx.priLive.isDp && !pctx.primaryIsHdmiFrl && pctx.primaryIsYCbCr420;
 	sp.width = pctx.priLive.width;
 	sp.height = pctx.priLive.height;
 	sp.hTotal = pctx.priLive.hTotal;
@@ -1432,12 +1461,14 @@ rdna4mhdml::HeadStreamSpec build_secondary_stream_spec(uint32_t displayIndex,
                                                        uint8_t dscSlices = 0u,
                                                        uint16_t dscBppX16 = 0u,
                                                        bool forceOdm2to1 = false,
-                                                       uint32_t preferredPartnerPipe = rdna4multi::kPipeNone) {
+                                                       uint32_t preferredPartnerPipe = rdna4multi::kPipeNone,
+                                                       bool outputYCbCr420 = false) {
 	rdna4mhdml::HeadStreamSpec sp {};
 	sp.displayId = 1u + displayIndex;
 	sp.isPrimary = false;
 	sp.isDp = route.isDp;
 	sp.isHdmiFrl = !route.isDp && isHdmiFrl;
+	sp.outputYCbCr420 = !route.isDp && !isHdmiFrl && outputYCbCr420;
 	sp.width = timing.width;
 	sp.height = timing.height;
 	sp.hTotal = timing.width + timing.hBlank;
@@ -1525,18 +1556,22 @@ bool plan_and_try_rung(GarnetDriver *owner,
 	if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::PipeBringupFailed;
 	if (abortLoopOut) *abortLoopOut = false;
 
-	const bool allowFrl = !cand.isDp && rdna4hdmiauto::allow_secondary_hdmi_frl(
+	const bool allowFrl = !cand.isDp && !cand.isPassiveDpPlus && rdna4hdmiauto::allow_secondary_hdmi_frl(
 	    frlBudget, pctx.primaryIsHdmiFrl, static_cast<uint8_t>(pctx.priDig), cand.dig,
 	    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
 	rdna4hdmiauto::HdmiNegotiatedMode effMode = mode;
-	bool candIsFrl = !cand.isDp && allowFrl &&
+	bool candIsFrl = !cand.isDp && allowFrl && !mode.useYCbCr420 &&
 	                 (mode.pixelClockKhz > rdna4hdmiauto::kHdmiTmdsSafeCeilingKhz);
 	if (!cand.isDp) {
 		const rdna4hdmi::HdmiModePlan coldPlan = rdna4hdmi::plan_hdmi_mode(
 		    mode.timing, mode.caps, scdc, mode.bpc ? mode.bpc : 8u, /*hdr10=*/false,
-		    allowFrl, hdmiDscForcedBppX16());
+		    allowFrl, hdmiDscForcedBppX16(), /*allowDualDsc=*/false, /*singlePipeMaxClkKhz=*/0u,
+		    hdmiAllmEnabled(), hdmiY420LatchedOn());
 		if (coldPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
 			candIsFrl = (coldPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+			effMode.useYCbCr420 = (coldPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
+			effMode.tmdsCharRateKhz = coldPlan.tmdsCharRateKhz;
+			effMode.needsTmdsScrambling = coldPlan.scrambling;
 			effMode.dscEnabled = coldPlan.useDsc;
 			effMode.dscSlices = coldPlan.useDsc ? coldPlan.dscSlicesH : 0u;
 			effMode.dscBppX16 = coldPlan.useDsc ? coldPlan.dscBppX16 : 0u;
@@ -1558,14 +1593,16 @@ bool plan_and_try_rung(GarnetDriver *owner,
 		    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth,
 		    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
 		    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
-		    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone);
+		    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+		    sl.mode.useYCbCr420);
 	}
 	const uint32_t targetDisplayId = 1u + dispIdx;
 	specs[nSpecs++] = build_secondary_stream_spec(
 	    dispIdx, cand, secPrefOtg, effMode.timing,
 	    effMode.bpc ? effMode.bpc : 8u, effMode.dpLanes, effMode.dpLinkRate, candIsFrl, /*planeDepth=*/0,
 	    effMode.dscEnabled ? effMode.dscSlices : 0u,
-	    effMode.dscEnabled ? effMode.dscBppX16 : 0u);
+	    effMode.dscEnabled ? effMode.dscBppX16 : 0u,
+	    /*forceOdm2to1=*/false, rdna4multi::kPipeNone, effMode.useYCbCr420);
 
 	ScopedJointPlan jointPlan;
 	if (!jointPlan.ptr || !solveMultiHeadDml(owner, specs, nSpecs, jointPlan.ptr)) {
@@ -1651,7 +1688,10 @@ bool plan_and_try_rung(GarnetDriver *owner,
 				                                                     : rdna4hdmi::HdmiTransport::DviTmds);
 				slot.hdmiPrior.pixelClockKhz = effMode.pixelClockKhz;
 				slot.hdmiPrior.bpc = effMode.bpc ? effMode.bpc : 8u;
-				slot.hdmiPrior.scdcTmdsConfig = (!candIsFrl && effMode.pixelClockKhz > 340000u) ? 0x03u : 0x00u;
+				slot.hdmiPrior.pixelEncoding = (!candIsFrl && effMode.useYCbCr420)
+				                                   ? rdna4hdmi::HdmiPixelEncoding::YCbCr420
+				                                   : rdna4hdmi::HdmiPixelEncoding::Rgb444;
+				slot.hdmiPrior.scdcTmdsConfig = (!candIsFrl && effMode.needsTmdsScrambling) ? 0x03u : 0x00u;
 				slot.hdmiPrior.scdcPresent = effMode.caps.scdcPresent && scdc.readable;
 				slot.hdmiPrior.odmCombined = slot.odmCombined;
 			}
@@ -1708,12 +1748,12 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 	rdna4hdmiauto::SecondaryFallbackLadder ladder {};
 	bool probed = activeCand.isDp
 	    ? probe_secondary_dp_sink(owner, activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &dpcd, &ladder)
-	    : probe_secondary_hdmi_sink(activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder);
+	    : probe_secondary_hdmi_sink(owner, &activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder);
 	if (!probed && activeCand.isDp &&
 	    ladder.failReason == rdna4hdmiauto::Reason::BadEdid &&
 	    activeCand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
 		// Passive DP++ (dual-mode) I2C DDC fallback on the shared connector pad.
-		const rdna4hdmiauto::SecondaryRoute hdmiCand =
+		rdna4hdmiauto::SecondaryRoute hdmiCand =
 		    rdna4hdmiauto::route_as_passive_dp_plus_hdmi(activeCand);
 		SecDpHwCookie padCk { owner, rdna4hdmiauto::active_output_for_route(hdmiCand, true), nullptr, 0u, 0u };
 		const rdna4ddcpad::DdcPadHw padHw = make_sec_pad_hw(&padCk);
@@ -1725,11 +1765,13 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 			}
 		}
 		if (padSwitched) {
-			if (probe_secondary_hdmi_sink(hdmiCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder) && ladder.count > 0u) {
+			if (probe_secondary_hdmi_sink(owner, &hdmiCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder) && ladder.count > 0u) {
 				activeCand = hdmiCand;
 				probed = true;
-				RDNA4LOG("multi-display: passive DP++ I2C EDID fallback succeeded on DDC%u (%u B)",
-				         activeCand.ddcLine, edidLen);
+				RDNA4LOG("multi-display: passive DP++ I2C EDID fallback succeeded on DDC%u (%u B, %s cap=%ukHz)",
+				         activeCand.ddcLine, edidLen,
+				         rdna4dppp::dual_mode_type_name(activeCand.dpDualMode.type),
+				         activeCand.dpDualMode.maxTmdsClockKhz);
 			} else {
 				rdna4_display_txn padTxn(rdna4peer::kLeaseLocalDisplay);
 				if (padTxn.ok) {
@@ -2850,7 +2892,8 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
                                     uint8_t dscSlices = 0u,
                                     uint16_t dscBppX16 = 0u,
                                     bool forceOdm2to1 = false,
-                                    uint32_t preferredPartnerPipe = rdna4multi::kPipeNone) {
+                                    uint32_t preferredPartnerPipe = rdna4multi::kPipeNone,
+                                    bool outputYCbCr420 = false) {
 	if (!owner || !outPlan) return false;
 	struct SwitchDmlScratch {
 		PrimaryPlanContext pctx;
@@ -2896,13 +2939,14 @@ bool solve_runtime_switch_joint_dml(GarnetDriver *owner,
 		    o.trainedRate ? o.trainedRate : o.mode.dpLinkRate, oFrl, o.planeDepth,
 		    o.mode.dscEnabled ? o.mode.dscSlices : 0u,
 		    o.mode.dscEnabled ? o.mode.dscBppX16 : 0u,
-		    o.odmCombined, o.odmCombined ? o.partnerPipe : rdna4multi::kPipeNone);
+		    o.odmCombined, o.odmCombined ? o.partnerPipe : rdna4multi::kPipeNone,
+		    o.mode.useYCbCr420);
 	}
 
 	specs[nSpecs++] = build_secondary_stream_spec(
 	    displayIndex, sl.route, sl.otg, timing,
 	    bpc, dpLanes, dpRateCode, isHdmiFrl, planeDepth, dscSlices, dscBppX16,
-	    forceOdm2to1, preferredPartnerPipe);
+	    forceOdm2to1, preferredPartnerPipe, outputYCbCr420);
 
 	return solveMultiHeadDml(owner, specs, nSpecs, outPlan);
 }
@@ -2918,7 +2962,8 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
                                                 uint8_t dscSlices = 0u,
                                                 uint16_t dscBppX16 = 0u,
                                                 uint32_t partnerPipe = rdna4secplane::kNoPrimaryPipe,
-                                                uint32_t plannedDetSegsPartner = 0u) {
+                                                uint32_t plannedDetSegsPartner = 0u,
+                                                bool outputYCbCr420 = false) {
 	SecondaryPlaneDmlInput dmlIn {};
 	if (solved && solved->valid && solved->hubpRegs[0].valid) {
 		dmlIn.dmlHubp = &solved->hubpRegs[0];
@@ -2934,6 +2979,7 @@ SecondaryPlaneDmlInput make_sec_plane_dml_input(const rdna4mhdml::SolvedHead *so
 	dmlIn.planeDepth = planeDepth;
 	dmlIn.isDp = isDp;
 	dmlIn.isHdmiFrl = isHdmiFrl;
+	dmlIn.outputYCbCr420 = !isDp && !isHdmiFrl && outputYCbCr420;
 	dmlIn.linkBpc = linkBpc ? linkBpc : 8u;
 	dmlIn.dpLanes = isDp ? dpLanes : 0u;
 	dmlIn.dpLinkRate = isDp ? dpLinkRate : 0u;
@@ -3005,7 +3051,7 @@ void restore_previous_secondary_plane(GarnetDriver *owner,
 	    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
 	    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
 	    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
-	    rbPartner, rbDetPartner);
+	    rbPartner, rbDetPartner, sl.mode.useYCbCr420);
 	(void)bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 	                            sl.mode.timing, rbDet, planeInfoOut, &rbDml);
 }
@@ -3096,6 +3142,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 
 	uint8_t nextLinkBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
 	bool nextHdrActive = sl.mode.hdrEnabled;
+	bool nextUseYCbCr420 = sl.mode.useYCbCr420;
+	uint32_t nextTmdsCharRateKhz = sl.mode.tmdsCharRateKhz;
+	bool nextNeedsScrambling = sl.mode.needsTmdsScrambling;
 	bool nextDscEnabled = sl.mode.dscEnabled;
 	uint8_t nextDscSlices = sl.mode.dscEnabled ? sl.mode.dscSlices : 0u;
 	uint16_t nextDscBppX16 = sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u;
@@ -3140,6 +3189,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		const bool effectiveHdr = wantHdr10 && hdmiPlan.bpc >= 10u;
 		const bool needLinkRetrain = !sameTiming ||
 		                             (hdmiPlan.bpc != nextLinkBpc) ||
+		                             (hdmiPlan.pixelEncoding != sl.hdmiPrior.pixelEncoding) ||
 		                             (hdmiPlan.useDsc != sl.mode.dscEnabled) ||
 		                             (hdmiPlan.dscDualEngine != sl.odmCombined) ||
 		                             (hdmiPlan.useDsc && hdmiPlan.dscBppX16 != sl.mode.dscBppX16);
@@ -3160,7 +3210,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				         displayIndex, sl.otg, static_cast<int>(depth), sl.odmCombined ? 1u : 0u);
 				return false;
 			}
-			const bool hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta);
+			const bool hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(
+			    hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta,
+			    sl.hdmiPrior.pixelEncoding, sl.hubp, rdna4edidmodes::matchCtaVic(target));
 			if (wantHdr10 && !hdrOk) {
 				lease.release();
 				RDNA4LOG("multi-display: HDMI index=%u otg=%u HDR10 signaling sync failed",
@@ -3176,6 +3228,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		} else {
 			// Pre-flight joint DML 2.1 BEFORE touching any hardware registers.
 			const bool targetFrl = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+			const bool targetY420 = !targetFrl &&
+			                        (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
 			const bool targetWantOdm = hdmiPlan.useDsc && hdmiPlan.dscDualEngine;
 			const uint32_t prefPartner = (targetWantOdm && sl.odmCombined)
 			                                 ? sl.partnerPipe
@@ -3186,7 +3240,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			                                    hdmiPlan.bpc, 0u, 0u, targetFrl, depth, targetPlan.ptr,
 			                                    hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u,
 			                                    hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u,
-			                                    targetWantOdm, prefPartner)) {
+			                                    targetWantOdm, prefPartner, targetY420)) {
 				RDNA4LOG("multi-display: HDMI index=%u mode switch %ux%u@%ukHz rejected by joint DML2.1 "
 				         "(stage=%s idx=%u detail=%u topo=%s)",
 				         displayIndex, target.width, target.height, hdmiPlan.pixelClockKhz,
@@ -3219,7 +3273,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				                                     sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
 				                                     sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
 				                                     sl.odmCombined,
-				                                     sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone);
+				                                     sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+				                                     sl.mode.useYCbCr420);
 			}
 
 			// Pre-flight DISPCLK/DPPCLK BEFORE shrinking primary DET0 or tearing down the live
@@ -3261,10 +3316,13 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			hRoute.pllIdx = sl.route.pll;
 
 			rdna4hdmi::AviInfoParams avi {};
-			avi.encoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+			avi.encoding = hdmiPlan.pixelEncoding;
 			avi.colorimetry = effectiveHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
 			                               : rdna4hdmi::HdmiColorimetry::Bt709;
-			avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
+			avi.quantRange = (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+			                     ? rdna4hdmi::HdmiQuantRange::Limited
+			                     : rdna4hdmi::HdmiQuantRange::Full;
+			avi.vic = rdna4edidmodes::matchCtaVic(target);
 
 			bool effectiveHdrMut = effectiveHdr;
 			bool targetFrlMut = targetFrl;
@@ -3285,13 +3343,15 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					const bool wantDsc = (fbPass == 0u);
 					rdna4hdmi::HdmiModePlan fbPlan = rdna4hdmi::plan_hdmi_frl_fallback_mode(
 					    target, sl.mode.caps, sl.scdc, hdmiPlan, wantHdr10, allowFrlNow, wantDsc,
-					    allowSecDualDsc, singlePipeMaxClkKhz, hdmiAllmEnabled());
+					    allowSecDualDsc, singlePipeMaxClkKhz, hdmiAllmEnabled(), hdmiY420LatchedOn());
 					if (fbPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
 					    !rdna4fbprimary::depth_supported_on_link(depth, fbPlan.bpc)) {
 						continue;
 					}
 					if (wantDsc && !fbPlan.useDsc) continue;
 					const bool fbFrl = (fbPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+					const bool fbY420 = !fbFrl &&
+					                    (fbPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
 					const bool fbHdr = wantHdr10 && fbPlan.bpc >= 10u;
 					const bool fbNeedDualDsc = fbPlan.useDsc &&
 					                           (fbPlan.dscDualEngine || fbPlan.dscSlicesH > 4u);
@@ -3302,7 +3362,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					                                    fbPlan.bpc, 0u, 0u, fbFrl, depth, fbJointPlan.ptr,
 					                                    fbPlan.useDsc ? fbPlan.dscSlicesH : 0u,
 					                                    fbPlan.useDsc ? fbPlan.dscBppX16 : 0u,
-					                                    fbNeedDualDsc)) {
+					                                    fbNeedDualDsc, rdna4multi::kPipeNone, fbY420)) {
 						continue;
 					}
 					const rdna4mhdml::SolvedHead *fbSolved =
@@ -3328,8 +3388,12 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					fbPlan.geom = &fbSyncGeom;
 					fbPlan.detachedPlane = true;
 					rdna4hdmi::AviInfoParams fbAvi = avi;
+					fbAvi.encoding = fbPlan.pixelEncoding;
 					fbAvi.colorimetry = fbHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
 					                          : rdna4hdmi::HdmiColorimetry::Bt709;
+					fbAvi.quantRange = (fbPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+					                       ? rdna4hdmi::HdmiQuantRange::Limited
+					                       : rdna4hdmi::HdmiQuantRange::Full;
 					if (rdna4hdmi::should_skip_redundant_tmds_fallback(
 					        sw.rolledBack, sameTiming, sl.mode.hdrEnabled, sl.hdmiPrior, fbPlan)) {
 						RDNA4LOG("multi-display: HDMI index=%u FRL %s failed (status=%u frlTrain=%u); "
@@ -3352,7 +3416,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					         displayIndex, rdna4hdmi::frl_rate_name(hdmiPlan.frlRate),
 					         static_cast<unsigned>(sw.status), static_cast<unsigned>(sw.frlTrainStatus),
 					         static_cast<unsigned>(fbPlan.bpc),
-					         fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate) : "TMDS",
+					         fbFrl ? rdna4hdmi::frl_rate_name(fbPlan.frlRate)
+					               : (fbY420 ? "TMDS-Y420" : "TMDS"),
 					         fbPlan.useDsc ? "+DSC" : "");
 					// Allow the sink MCU to finish settling after rolled-back FRL and wait (bounded)
 					// until SCDC 0x01 responds cleanly before issuing the fallback modeset.
@@ -3418,12 +3483,14 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			    (activePartnerPipe < DCN41_NUM_PIPES)
 			        ? ((solvedTarget->detSegments[1] > 0u) ? solvedTarget->detSegments[1] : targetDet)
 			        : 0u;
+			const bool finalY420 = !targetFrlMut &&
+			                       (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
 			const SecondaryPlaneDmlInput targetDml = make_sec_plane_dml_input(
 			    solvedTarget, targetPlan.ptr->dchubRefClkKhz, depth,
 			    /*isDp=*/false, targetFrlMut, hdmiPlan.bpc, 0u, 0u,
 			    hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u,
 			    hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u,
-			    activePartnerPipe, targetDetPartner);
+			    activePartnerPipe, targetDetPartner, finalY420);
 			const bool planeOk = (crbSt == rdna4det::kOk) &&
 			    (bringupSecondaryPlane(owner, displayIndex, sl.hubp, sl.otg, primaryOtg,
 			                           target, targetDet, &planeInfo, &targetDml) == rdna4secplane::Status::Ok);
@@ -3455,13 +3522,19 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					curLink.transport = hdmiPlan.transport;
 					curLink.pixelClockKhz = hdmiPlan.pixelClockKhz;
 					curLink.bpc = hdmiPlan.bpc;
+					curLink.pixelEncoding = hdmiPlan.pixelEncoding;
 					curLink.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
 					curLink.frlRate = sw.trainedFrlRate;
 					curLink.scdcPresent = sl.mode.caps.scdcPresent && sl.scdc.readable;
 					curLink.odmCombined = (activePartnerPipe < DCN41_NUM_PIPES);
 					rdna4hdmi::AviInfoParams rbAvi = avi;
+					rbAvi.encoding = rbPlan.pixelEncoding;
 					rbAvi.colorimetry = sl.mode.hdrEnabled ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
 					                                       : rdna4hdmi::HdmiColorimetry::Bt709;
+					rbAvi.quantRange = (rbPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+					                       ? rdna4hdmi::HdmiQuantRange::Limited
+					                       : rdna4hdmi::HdmiQuantRange::Full;
+					rbAvi.vic = rdna4edidmodes::matchCtaVic(sl.mode.timing);
 					const rdna4hdmi::HdmiSwitchResult rbSw = switchHdmiRefreshRate(
 					    owner, hRoute, sl.mode.timing, rbPlan, curLink, rbAvi,
 					    sl.mode.hdrEnabled ? &hdrMeta : nullptr, /*coldStart=*/false);
@@ -3489,6 +3562,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			}
 			nextLinkBpc = hdmiPlan.bpc;
 			nextHdrActive = effectiveHdrMut;
+			nextUseYCbCr420 = finalY420;
+			nextTmdsCharRateKhz = hdmiPlan.tmdsCharRateKhz;
+			nextNeedsScrambling = hdmiPlan.scrambling;
 			nextDscEnabled = hdmiPlan.useDsc;
 			nextDscSlices = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
 			nextDscBppX16 = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
@@ -3499,6 +3575,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			nextHdmiPrior.transport = hdmiPlan.transport;
 			nextHdmiPrior.pixelClockKhz = hdmiPlan.pixelClockKhz;
 			nextHdmiPrior.bpc = hdmiPlan.bpc;
+			nextHdmiPrior.pixelEncoding = hdmiPlan.pixelEncoding;
 			nextHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
 			nextHdmiPrior.frlRate = sw.trainedFrlRate;
 			nextHdmiPrior.scdcPresent = sl.mode.caps.scdcPresent && sl.scdc.readable;
@@ -3737,6 +3814,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.mode.pixelClockKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
 		live.mode.bpc = nextLinkBpc;
 		live.mode.hdrEnabled = nextHdrActive;
+		live.mode.useYCbCr420 = nextUseYCbCr420;
+		live.mode.tmdsCharRateKhz = nextTmdsCharRateKhz;
+		live.mode.needsTmdsScrambling = nextNeedsScrambling;
 		live.mode.dscEnabled = nextDscEnabled;
 		live.mode.dscSlices = nextDscSlices;
 		live.mode.dscBppX16 = nextDscBppX16;
@@ -3818,7 +3898,9 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
 
 	if (!sl.route.isDp) {
-		hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta);
+		hdrOk = rdna4hdmi::sync_hdmi_hdr10_signaling(
+		    hw, sl.otg, sl.route.dig, effectiveHdr, hdrMeta,
+		    sl.hdmiPrior.pixelEncoding, sl.hubp, rdna4edidmodes::matchCtaVic(sl.mode.timing));
 	} else if (effectiveHdr) {
 		bool usedVsc = false;
 		hdrOk = rdna4modeset::enterHdr10Signaling(hw, out, sl.dpcd, curBpc, hdrMeta, &usedVsc);
@@ -4033,7 +4115,8 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth,
 			    sl.mode.dscEnabled ? sl.mode.dscSlices : 0u,
 			    sl.mode.dscEnabled ? sl.mode.dscBppX16 : 0u,
-			    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone);
+			    sl.odmCombined, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+			    sl.mode.useYCbCr420);
 			const bool isTarget = (sl.displayIndex == dispIdx);
 			specs[nSpecs].srcBytesPerPixel = isTarget ? targetBpp : dispQueryPipeBppDml(sl.displayIndex);
 			specs[nSpecs].swizzleMode      = isTarget ? targetSw  : dispQueryPipeSwizzleDml(sl.displayIndex);

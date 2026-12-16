@@ -114,10 +114,11 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
             dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
     } else if (activeOut.found && !activeOut.isDp) {
         const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+        const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
         rdna4fbprimary::hdmiFrlTimingLimits(
             hdmiCaps, maxDispClkKhz, maxDppClkKhz, allowHdmiFrl,
             /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowOdm,
-            &maxPclk, nullptr, nullptr);
+            &maxPclk, nullptr, nullptr, allowHdmiY420);
     }
     return maxPclk;
 }
@@ -1672,12 +1673,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
     const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
     bool hdmiDscCap = false;
     if (fActiveOutput.found && !fActiveOutput.isDp) {
         rdna4fbprimary::hdmiFrlTimingLimits(
             fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
             /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
-            nullptr, nullptr, &hdmiDscCap);
+            nullptr, nullptr, &hdmiDscCap, allowHdmiY420);
     }
     vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
                                     fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
@@ -1810,12 +1812,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
     vcaps.allow30Bit             = allow30;
     const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+    const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
     bool hdmiDscCap = false;
     if (fActiveOutput.found && !fActiveOutput.isDp) {
         rdna4fbprimary::hdmiFrlTimingLimits(
             fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
             /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/true,
-            nullptr, nullptr, &hdmiDscCap);
+            nullptr, nullptr, &hdmiDscCap, allowHdmiY420);
     }
     vcaps.dscSupported           = (fActiveOutput.found && fActiveOutput.isDp &&
                                     fDpcdCaps.valid && fDpcdCaps.dscSupported) ||
