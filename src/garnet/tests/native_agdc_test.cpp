@@ -310,21 +310,16 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(pc, 0x1b8u) == 2160u && rdna4_agdc_rd32(pc, 0x1bcu) == 5120u &&
             rdna4_agdc_rd32(pc, 0x1c0u) == 2160u && rdna4_agdc_rd32(pc, 0x1c4u) == 5120u,
             "pipeline caps tracks 5K/ultrawide panel timing strictly 1:1 without downscale");
+    // GammaArray (0x2, retired in 0.3.0), CursorArray (0x8000), CSC (0x1), and Degamma (0x4)
+    // remain zeroed by rdna4_agdc_fill_pipeline_caps (IOFramebuffer::setGammaTable / MPCC_OGAM stays permanent).
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
-            rdna4_agdc_rd32(pc, 0x08u) == 1u &&
-            rdna4_agdc_rd32(pc, 0x0cu) == 0u &&
-            rdna4_agdc_rd64(pc, 0x10u) == RDNA4_AGDC_GAMMA_PLANE_MASK &&
-            rdna4_agdc_rd32(pc, 0x18u) == RDNA4_AGDC_IB_LATENCY &&
-            rdna4_agdc_rd32(pc, 0x1cu) == RDNA4_AGDC_GAMMA_LUT_16BIT &&
-            rdna4_agdc_rd32(pc, 0x20u) == 1u &&
-            rdna4_agdc_rd64(pc, 0x24u) == 0ull &&
-            rdna4_agdc_rd32(pc, 0x2cu) == 0u &&
-            rdna4_agdc_rd32(pc, 0x30u) == RDNA4_AGDC_IB_LATENCY &&
-            rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
-            "pipeline caps fills GammaArray entry (ConfigurationID=0, MaximumSize=256) for CoreDisplay/IOPresentment");
+            rdna4_agdc_rd32(pc, 0x04u) == 0u &&
+            rdna4_agdc_rd32(pc, 0x08u) == 0u &&
+            rdna4_agdc_rd64(pc, 0x10u) == 0ull &&
+            rdna4_agdc_rd64(pc, 0x34u) == 0ull,
+            "pipeline caps leaves retired AGDC GammaArray 0x2 zeroed");
 
-    // CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain untouched (zeroed) by rdna4_agdc_fill_pipeline_caps.
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_CURSOR_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 2560u, 1440u) == 0 &&
             rdna4_agdc_rd32(pc, 0x04u) == 0u &&
@@ -686,7 +681,7 @@ void test_secondary_geometry_isolation(Suite &s) {
             rdna4_agdc_rd32(lc, 0xacu) == RDNA4_AGDC_STREAM_RELEASED,
             "offline secondary 0x921 link config zeroes dimensions and reports STREAM_RELEASED");
 
-    // 4. Offline secondary 0x711 leaves IB and SCALER zeroed (count=0) while keeping GAMMA valid.
+    // 4. Offline secondary 0x711 leaves IB, SCALER, and retired GAMMA zeroed (count=0).
     uint8_t pc[RDNA4_AGDC_PIPELINE_CAPS_LEN] {};
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
@@ -700,8 +695,8 @@ void test_secondary_geometry_isolation(Suite &s) {
 
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
-            rdna4_agdc_rd32(pc, 0x08u) == 1u && rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
-            "offline secondary 0x711 GAMMA keeps 256-entry LUT advertisement intact");
+            rdna4_agdc_rd32(pc, 0x08u) == 0u && rdna4_agdc_rd64(pc, 0x34u) == 0ull,
+            "offline secondary 0x711 retired GAMMA stays zeroed");
 }
 
 } // namespace

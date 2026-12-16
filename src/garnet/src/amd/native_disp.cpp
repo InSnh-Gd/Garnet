@@ -41,8 +41,7 @@
 
 namespace {
 
-volatile UInt32 gLatch         = rdna4disp::kLatchUnset;
-volatile UInt32 gVramFlipLatch = rdna4disp::kLatchUnset;
+volatile UInt32 gLatch = rdna4disp::kLatchUnset;
 
 struct PendingFlipRestore {
     uint32_t dispIdx         { 0u };
@@ -554,7 +553,6 @@ struct KernelEnv {
     }
 
     // -- Zero-copy GarnetSharedVramBo flip helpers --
-    bool vram_flip_on() { return rdna4disp_vram_flip_enabled(); }
     bool sync_flip_release() { return syncFallbackRelease; }
 
     int flip_slot(uint64_t pipe) {
@@ -1187,7 +1185,7 @@ uint32_t flags_word() {
         rdy_shortcut(),
         rdna4_bar0_write_combined(),
         __atomic_load_n(&gD.autoCause, __ATOMIC_ACQUIRE),
-        rdna4disp_vram_flip_enabled());
+        /*vramFlip=*/true);
 }
 
 } // namespace
@@ -1203,17 +1201,6 @@ void rdna4disp_latch_boot_args(void) {
                  rdna4disp::latch_is_on(next) ? "ENABLED" : "OFF");
         }
     }
-    if (__atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE) == rdna4disp::kLatchUnset) {
-        uint32_t fv = 0u;
-        const bool fpresent = PE_parse_boot_argn("garnet-disp-vram-flip", &fv, sizeof(fv));
-        const UInt32 fnext = rdna4disp::vram_flip_boot_enabled(fpresent, fv)
-            ? rdna4disp::kLatchOn : rdna4disp::kLatchOff;
-        if (OSCompareAndSwap(rdna4disp::kLatchUnset, fnext, &gVramFlipLatch)) {
-            DLOG("boot-arg garnet-disp-vram-flip %s -> zero-copy VRAM flip %s",
-                 fpresent ? (fv == 0u ? "=0" : "nonzero") : "absent (default ON)",
-                 rdna4disp::latch_is_on(fnext) ? "ENABLED" : "OFF");
-        }
-    }
 }
 
 bool rdna4disp_latched_on(void) {
@@ -1221,15 +1208,6 @@ bool rdna4disp_latched_on(void) {
     if (l == rdna4disp::kLatchUnset) {
         rdna4disp_latch_boot_args();
         l = __atomic_load_n(&gLatch, __ATOMIC_ACQUIRE);
-    }
-    return rdna4disp::latch_is_on(l);
-}
-
-bool rdna4disp_vram_flip_enabled(void) {
-    UInt32 l = __atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE);
-    if (l == rdna4disp::kLatchUnset) {
-        rdna4disp_latch_boot_args();
-        l = __atomic_load_n(&gVramFlipLatch, __ATOMIC_ACQUIRE);
     }
     return rdna4disp::latch_is_on(l);
 }
@@ -1462,7 +1440,7 @@ void rdna4disp_notify_vbl(uint32_t otg) {
 }
 
 bool rdna4disp_bo_wait_scanout_retire(const void *boToken, uint64_t timeoutNs) {
-    if (!boToken || !rdna4disp_vram_flip_enabled() ||
+    if (!boToken ||
         __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_ACQUIRE) != 0u ||
         amdgpu::n1c_hung()) {

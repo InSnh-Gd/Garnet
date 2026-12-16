@@ -57,9 +57,8 @@ enum {
     GM_VK14_REQ_FSR    = (1u << 1),
 };
 
-/* Primary and legacy compatibility paths. */
+/* Canonical kill-switch and denylist paths (legacy /private/tmp/rdna4m-off retired in 0.3.0). */
 #define GM_PATH_KILL_PRIMARY     "/private/tmp/garnet-off"
-#define GM_PATH_KILL_LEGACY      "/private/tmp/rdna4m-off"
 #define GM_PATH_DENY_DIR_PRIMARY "/Library/Application Support/Garnet/native"
 #define GM_PATH_DENY_DIR_LEGACY  "/Library/Application Support/RDNA4/native"
 #define GM_PATH_DENY_FILENAME    "app-denylist.txt"
@@ -169,11 +168,9 @@ gm_proc_class_t gm_gate_classify_process(const char *exec_basename, uint32_t eui
 /* Probe Seatbelt once and latch stat/read/write denials. */
 void gm_gate_probe_seatbelt(gm_seatbelt_latch_t *latch, const gm_platform_ops_t *plat);
 
-/* Probe primary kill file with legacy fallback. */
+/* Probe canonical kill file (/private/tmp/garnet-off). */
 gm_kill_state_t gm_gate_check_kill_file(const char *primary_path,
-                                        const char *legacy_path,
-                                        bool sandbox_stat_denied,
-                                        bool *used_legacy_out);
+                                        bool sandbox_stat_denied);
 
 /* Evaluate built-in denylist + file denylist (primary dir with legacy fallback). */
 gm_deny_kind_t gm_gate_check_denylist(const char *exec_basename,
@@ -190,7 +187,6 @@ void gm_gate_evaluate_admission(const gm_platform_ops_t *plat,
                                 const char *bundle_id,
                                 uint32_t euid,
                                 const char *kill_primary,
-                                const char *kill_legacy,
                                 const char *deny_primary,
                                 const char *deny_legacy,
                                 gm_admission_t *out);

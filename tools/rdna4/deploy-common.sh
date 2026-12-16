@@ -13,7 +13,6 @@ GARNET_XLATE_DUMP_DIR="$R/private/tmp/garnet-xlate"
 GARNET_SPV_CACHE_DIR="$R/private/var/tmp/garnet-spv"
 LEGACY_RDNA4_SUPPORT_DIR="$R/Library/Application Support/RDNA4/native"
 LEGACY_RDNA4_XLATE_DUMP_DIR="$R/private/tmp/rdna4m"
-LEGACY_RDNA4_SPV_CACHE_DIR="$R/private/var/tmp/rdna4m-spv"
 aux="$R/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 
 # The standalone Garnet components this delivery owns:
@@ -302,8 +301,7 @@ legacy_deletes() {
     local p
     for p in "$R"/private/tmp/n48m* "$R"/private/var/tmp/n48m* \
         "$LEGACY_RDNA4_XLATE_DUMP_DIR" \
-        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate* \
-        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
+        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate*; do
         [ -e "$p" ] || [ -L "$p" ] && printf '%s\n' "$p"
     done
     return 0

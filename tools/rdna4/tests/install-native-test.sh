@@ -162,7 +162,6 @@ caches = [
     "private/var/tmp/n48m-spv",
     "private/tmp/garnet-translate.sock",
     "private/tmp/rdna4m",
-    "private/var/tmp/rdna4m-spv",
 ]
 
 
@@ -1471,7 +1470,6 @@ case_v010_migration_idempotent() {
     grep -Fxq 'proc:LegacyTool' "$base/root/Library/Application Support/Garnet/native/app-denylist.txt"
     [ ! -e "$base/root/Library/Application Support/RDNA4/native" ]
     [ ! -e "$base/root/private/tmp/rdna4m" ]
-    [ ! -e "$base/root/private/var/tmp/rdna4m-spv" ]
     grep -qx 'preserve-hardware-test-backup' \
         "$base/root/Library/Application Support/RDNA4/hardware-test/backups/20261125T000000Z/sentinel.txt"
     # Second install must be idempotent and preserve user edits to the new denylist

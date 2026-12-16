@@ -446,9 +446,6 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
 #define RDNA4_AGDC_IB_TYPE           0x40u
 #define RDNA4_AGDC_CURSOR_TYPE       0x8000u
 #define RDNA4_AGDC_IB_LATENCY        0x3f800000u
-#define RDNA4_AGDC_GAMMA_PLANE_MASK    0xffull
-#define RDNA4_AGDC_GAMMA_LUT_16BIT     0x2000u
-#define RDNA4_AGDC_GAMMA_ENTRY_COUNT   256ull
 /* Plane/scaler fourcc bitmasks mapped by IOPresentment:
  * - 0x00010001u: 'ARGB', 0x00020002u: 'l10r', 0x00040004u: 'BGRA', 0x01000000u: 'RGhA'.
  * Gate 'RGhA' (8 Bpp FP16) strictly to primary 10-bpc/HDR-capable Metal-backed endpoints so
@@ -491,19 +488,6 @@ static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uin
     if (!out || len != RDNA4_AGDC_PIPELINE_CAPS_LEN) return 1;
     const uint32_t type = rdna4_agdc_rd32(out, 0x04u);
     for (size_t i = 0; i < len; i++) out[i] = 0;
-    if (type == RDNA4_AGDC_GAMMA_TYPE) {
-        rdna4_le32(out, 0x08u, 1u);
-        rdna4_le32(out, 0x0cu, 0u);
-        rdna4_le64(out, 0x10u, RDNA4_AGDC_GAMMA_PLANE_MASK);
-        rdna4_le32(out, 0x18u, RDNA4_AGDC_IB_LATENCY);
-        rdna4_le32(out, 0x1cu, RDNA4_AGDC_GAMMA_LUT_16BIT);
-        rdna4_le32(out, 0x20u, 1u);
-        rdna4_le64(out, 0x24u, 0ull);                         /* ConfigurationID */
-        rdna4_le32(out, 0x2cu, 0u);                           /* MinimumValue = 0.0f */
-        rdna4_le32(out, 0x30u, RDNA4_AGDC_IB_LATENCY);        /* MaximumValue = 1.0f */
-        rdna4_le64(out, 0x34u, RDNA4_AGDC_GAMMA_ENTRY_COUNT); /* MaximumSize = 256 */
-        return 0;
-    }
     if (type == RDNA4_AGDC_IB_TYPE) {
         if (w == 0u || h == 0u) return 0;
         rdna4_le32(out, 0x08u, 1u);
@@ -542,8 +526,9 @@ static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uin
         rdna4_le32(out, 0x1ccu, 4u);
         return 0;
     }
-    /* CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain zeroed until their
-     * macOS 26 IOPresentment struct layouts and DisplayPipe handlers are verified.
+    /* GammaArray (0x2, retired in 0.3.0 so WindowServer owns Night Shift/True Tone/EDR while
+     * IOFramebuffer::setGammaTable / MPCC_OGAM stays permanent), CursorArray (0x8000),
+     * CSC (0x1), and Degamma (0x4) remain zeroed.
      */
     return 0;
 }

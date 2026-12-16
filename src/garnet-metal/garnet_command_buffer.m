@@ -307,25 +307,14 @@ static BOOL gm_cb_publish_iosurface_staging(RDNA4CommandBuffer *cb,
 
 static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
                                       NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
+    (void)iow;
     (void)writes;
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
 
-    /* Flush fallback WindowServer OPTIMAL VRAM display surfaces to IOSurface DRAM
-     * when DisplayPipe owns presentation; ioaccel_vram surfaces flip directly in VRAM. */
+    /* Keep WindowServer Class-2 idle-flush cadence ticking; _disp surfaces flip directly
+     * in VRAM via ioaccel_vram or publish via generic host_import CPU staging above. */
     if (!rdna4_is_ws()) return;
     rdna4_vs_note_submit();
-    for (RDNA4Texture *t in iow) {
-        if (!t) continue;
-        RDNA4Texture *it = t;
-        while (it && it->_parentTex) it = it->_parentTex;
-        if (!it || !it->_ios) continue;
-        if (gm_disp_publish_needs_vs_flush(it->_ioAccelSharedVram ? true : false,
-                                           it->_vsOwned ? true : false,
-                                           it->_vsId,
-                                           [it rdna4IsDisp] ? true : false)) {
-            rdna4_vs_flush_one(it->_vsId);
-        }
-    }
 }
 
 static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {

@@ -574,7 +574,7 @@ static void gm_init_gate_once(void) {
 
     gm_platform_ops_t plat = gm_default_platform();
     gm_gate_evaluate_admission(&plat, &g_seatbeltLatch, prog, bundleId, (uint32_t)uid,
-                               GM_PATH_KILL_PRIMARY, GM_PATH_KILL_LEGACY,
+                               GM_PATH_KILL_PRIMARY,
                                GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME,
                                GM_PATH_DENY_DIR_LEGACY "/" GM_PATH_DENY_FILENAME,
                                &g_admission);

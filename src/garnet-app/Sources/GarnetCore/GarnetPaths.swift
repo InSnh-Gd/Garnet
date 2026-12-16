@@ -135,11 +135,9 @@ public enum GarnetPaths {
     public static let legacyLogsDir = "/Library/Logs/RDNA4"
     public static let legacyTranslateLogsDir = "/Library/Logs/RDNA4Translate"
     public static let legacyXlateDumpDir = "/private/tmp/rdna4m"
-    public static let legacySpvCacheDir = "/private/var/tmp/rdna4m-spv"
 
     public static let legacyRuntimeCleanupPaths: [String] = [
         legacyNativeSupportDir,
-        legacyXlateDumpDir,
-        legacySpvCacheDir
+        legacyXlateDumpDir
     ]
 }
