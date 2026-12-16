@@ -75,7 +75,7 @@ typedef struct rdna4_edid_spec {
     uint32_t                  pixel_clock_khz;
     uint32_t                  hblank;
     uint32_t                  vblank;
-    uint8_t                   bpc;             /* 8 or 10 */
+    uint8_t                   bpc;             /* 8, 10, or 12 */
     uint8_t                   total_blocks;    /* 1..8 (uses HF-EEODB when > 2) */
     bool                      hdr10;
     bool                      vrr;

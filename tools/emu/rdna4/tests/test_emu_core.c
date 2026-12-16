@@ -1083,6 +1083,254 @@ static void test_dcn4_hpo_frl_clock_order_traps(void) {
     }
 }
 
+static void test_dcn4_dsc_odm_and_ogam_invariants(void) {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI48_16G_FULL_BAR, NULL));
+
+    /* Power on pipe 1 and DSC0/DSC1 domains (DOMAIN1, DOMAIN16, DOMAIN17) */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0080u + 1u * 2u, 0x1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0089u + 0u * 2u, 0x1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0089u + 1u * 2u, 0x1u));
+
+    /* Configure 2:1 ODM on OTG0 combining pipes 0 and 1, segment width = 1920 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1ACBu, 1u | (0u << 16) | (1u << 20)));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1ACEu, 1920u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u, 1u)); /* OTG0 MASTER_EN */
+    /* Unblank HUBP0 and HUBP1 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05F4u + 0u * 0x00DCu, 0u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05F4u + 1u * 0x00DCu, 0u));
+
+    /* Negative H1: enable DSC0/DSC1 with full-frame PIC_WIDTH=3840 instead of segment 1920 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x3000u + 0u * 0x5Cu, 1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x3000u + 0u * 0x5Cu + 0x14u, 3840u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x3000u + 1u * 0x5Cu, 1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x3000u + 1u * 0x5Cu + 0x14u, 1920u));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_DSC_ODM_MISMATCH) == 1u);
+
+    /* Positive H1: fix DSC0 PIC_WIDTH to match OPTC_SEGMENT_WIDTH (1920) */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x3000u + 0u * 0x5Cu + 0x14u, 1920u));
+    CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_DSC_ODM_MISMATCH) == 1u);
+
+    /* Negative G1: asymmetric MPCC_OGAM mode/bank across 2:1 ODM partners 0 & 1 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, 0x007Eu + 0u * 0x5Eu, 2u | (1u << 2))); /* pipe0 RAMB */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, 0x007Eu + 1u * 0x5Eu, 2u | (0u << 2))); /* pipe1 RAMA */
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_ODM_OGAM_ASYMMETRY) == 1u);
+
+    /* Positive G1: atomic OTG0_MASTER_LOCK swap of BOTH ODM partners to RAMB */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B89u, 1u)); /* lock OTG0 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, 0x007Eu + 0u * 0x5Eu, 2u | (1u << 2)));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, 0x007Eu + 1u * 0x5Eu, 2u | (1u << 2)));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B89u, 0u)); /* atomic unlock commits both */
+    CHECK(dev.dcn.pipes[0].ogam_bank_cur == 1u && dev.dcn.pipes[1].ogam_bank_cur == 1u);
+    CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+    rdna4_emu_tick_frame(&dev);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_ODM_OGAM_ASYMMETRY) == 1u);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_DSC_ODM_MISMATCH), "dsc-odm-mismatch") == 0);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_ODM_OGAM_ASYMMETRY), "odm-ogam-asymmetry") == 0);
+
+    rdna4_emu_destroy(&dev);
+}
+
+static void test_dcn4_hdmi_frl_format_traps_h2_to_h6(void) {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI48_16G_FULL_BAR, NULL));
+    struct dcn41_hdmi_frl_io io = { &dev, frl_emu_rd_seg, frl_emu_wr_seg, frl_emu_delay_us };
+
+    struct dcn41_frl_tb_input tb_in;
+    memset(&tb_in, 0, sizeof(tb_in));
+    tb_in.frl_rate_code = 6u; /* FRL6 4x12 = 48 Gbps */
+    tb_in.pixel_clock_khz = 1188000u;
+    tb_in.h_active = 3840u;
+    tb_in.h_blank = 560u;
+    tb_in.bpc = 10u;
+    tb_in.pixel_encoding = DCN41_FRL_ENC_RGB444;
+    tb_in.compressed = 1u;
+    tb_in.dsc_bpp_x16 = 128u; /* 8.0 bpp */
+    tb_in.dsc_slices_h = 4u;
+    tb_in.dsc_slice_width = 960u;
+
+    struct dcn41_hpo_hdmi_stream_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.otg = 1u;
+    cfg.phy = 1u;
+    cfg.bpc = 10u;
+    cfg.pixel_encoding = DCN41_FRL_ENC_RGB444;
+    cfg.compressed = 1u;
+    CHECK(dcn41_hdmi_frl_calc_tb_params(&tb_in, &cfg.tb) == DCN41_FRL_OK);
+
+    CHECK(dcn41_hpo_hdmi_enable_stream_clocks(&io, cfg.otg) == DCN41_FRL_OK);
+    CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, cfg.phy, true));
+    CHECK(dcn41_hpo_hdmi_enable_char_clocks(&io, cfg.phy) == DCN41_FRL_OK);
+    CHECK(dcn41_hpo_hdmi_link_enable(&io, tb_in.frl_rate_code, true) == DCN41_FRL_OK);
+    CHECK(dcn41_hpo_hdmi_stream_configure(&io, &cfg) == DCN41_FRL_OK);
+    CHECK(dcn41_hpo_hdmi_stream_enable(&io, &cfg) == DCN41_FRL_OK);
+
+    /* Program valid OTG1_V_SYNC_MODE=1 for compressed FRL and valid CVTEM slots 4..9 */
+    const uint32_t otg1_vsync = 0x1B3Au + 1u * 0x80u;
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, otg1_vsync, 0x00000100u));
+    uint8_t cvtem[DCN41_HPO_HDMI_PACKET_BYTES];
+    memset(cvtem, 0x42, sizeof(cvtem));
+    for (uint32_t s = 4u; s <= 9u; ++s) {
+        CHECK(dcn41_hpo_hdmi_upload_vpg4_packet(&io, s, cvtem, 1u, false, true) == DCN41_FRL_OK);
+    }
+    CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(dev.traps.total_recorded == 0u);
+
+    const uint32_t saved_pf = rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT);
+    const uint32_t saved_fifo = rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0);
+    const uint32_t saved_mode = rdna4_dcn4_read_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_MODE);
+
+    /* H2 negative: DSC_MODE=1 (444) paired with hw_enc=2 (YCbCr420) */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT,
+                               (2u << 16) | (1u << 24)));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    uint32_t fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(fmt_traps >= 1u);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_PIXEL_FORMAT, saved_pf));
+
+    /* H3 negative: FIFO_CTRL0 COMP_FMT=1 with hw_enc=0 (RGB444 compressed requires COMP_FMT=0) */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0,
+                               saved_fifo | DCN41_HDMI_SE_FIFO_COMP_FMT_MASK));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) > fmt_traps);
+    fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_STREAM_ENC_FIFO_CTRL0, saved_fifo));
+
+    /* H4 negative: reserved borrow mode 3 in HDMI_TB_ENC_MODE */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_MODE, 3u));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) > fmt_traps);
+    fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 3u, DCN41_SEG3_HDMI_TB_ENC_MODE, saved_mode));
+
+    /* H5 negative: OTG1_V_SYNC_MODE=0 while compressed FRL is active */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, otg1_vsync, 0u));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) > fmt_traps);
+    fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, otg1_vsync, 0x00000100u));
+
+    /* H6 negative: CVTEM slot 4 with line=0 and slot 8 with EMP=1 */
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet(&io, 4u, cvtem, 0u, false, true) == DCN41_FRL_OK);
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) > fmt_traps);
+    fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet(&io, 4u, cvtem, 1u, false, true) == DCN41_FRL_OK);
+
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet(&io, 8u, cvtem, 1u, true, true) == DCN41_FRL_OK);
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) > fmt_traps);
+    fmt_traps = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH);
+    CHECK(dcn41_hpo_hdmi_upload_vpg4_packet(&io, 8u, cvtem, 1u, false, true) == DCN41_FRL_OK);
+
+    /* Positive: restored valid compressed FRL state passes cleanly */
+    CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH) == fmt_traps);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_HDMI_FRL_FORMAT_MISMATCH),
+                 "hdmi-frl-format-mismatch") == 0);
+
+    rdna4_emu_destroy(&dev);
+}
+
+static void test_dcn4_mcache_hpo_budget_and_edid_polish(void) {
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI48_16G_FULL_BAR, NULL));
+
+    /* Power on pipe 1 (ODM partner of pipe 0) and pipe 2 (independent head) */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0080u + 1u * 2u, 0x1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0080u + 2u * 2u, 0x1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1ACBu, 1u | (0u << 16) | (1u << 20)));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u, 1u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u + 2u * 0x80u, 1u));
+
+    /* Unblank + enable DCC on pipes 0, 1, 2 */
+    for (uint32_t p = 0u; p < 3u; ++p) {
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05F4u + p * 0x00DCu, 0u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x0612u + p * 0x00DCu, 0x2u)); /* DCC=1 */
+    }
+    /* Negative MCACHE collision: pipe 0 and independent pipe 2 share MCACHE ID 0 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05FBu + 0u * 0x00DCu, 0xFFFFFF10u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05FBu + 1u * 0x00DCu, 0xFFFFFF10u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05FBu + 2u * 0x00DCu, 0xFFFFFF20u));
+    CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_MCACHE_COLLISION) >= 1u);
+
+    /* Positive: give independent pipe 2 disjoint IDs (2,3); ODM partners 0 & 1 share (0,1) */
+    const uint32_t mc_before = rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_MCACHE_COLLISION);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x05FBu + 2u * 0x00DCu, 0xFFFFFF32u));
+    CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_MCACHE_COLLISION) == mc_before);
+
+    /* Negative HPO FRL budget: second port requesting PHY FRL or PHY_MUX=HDMI_FRL traps */
+    CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, true));
+    CHECK(!rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 2u, true));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_FRL_BUDGET) == 1u);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u,
+                               DCN41_SEG2_PHY_MUX0_CONTROL + 1u * DCN41_SEG2_PHY_MUX_STRIDE,
+                               DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL));
+    CHECK(!rdna4_dcn4_write_seg(&dev.dcn, 2u,
+                                DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE,
+                                DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_FRL_BUDGET) == 2u);
+
+    /* Positive HPO FRL handoff: release port 1, then acquire port 2 cleanly */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u,
+                               DCN41_SEG2_PHY_MUX0_CONTROL + 1u * DCN41_SEG2_PHY_MUX_STRIDE,
+                               DCN41_PHY_MUX_ENC_TYPE_DIG));
+    CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 1u, false));
+    CHECK(rdna4_dcn4_set_phy_frl_enabled(&dev.dcn, 2u, true));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u,
+                               DCN41_SEG2_PHY_MUX0_CONTROL + 2u * DCN41_SEG2_PHY_MUX_STRIDE,
+                               DCN41_PHY_MUX_ENC_TYPE_HDMI_FRL));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_HPO_FRL_BUDGET) == 2u);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_MCACHE_COLLISION), "mcache-collision") == 0);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_HPO_FRL_BUDGET), "hpo-frl-budget") == 0);
+
+    /* EDID polish: 12 bpc, >255 Hz safe Range Limits clamp, and >4095px DisplayID 2.0 Type VII */
+    uint8_t edid_buf[RDNA4_DCN_EDID_MAX_BYTES];
+    rdna4_edid_spec_t spec12;
+    memset(&spec12, 0, sizeof(spec12));
+    spec12.mfg_id = 0x1E6Du;
+    spec12.monitor_name = "GARNET-12BPC";
+    spec12.width = 7680u;
+    spec12.height = 4320u;
+    spec12.refresh_hz = 60u;
+    spec12.bpc = 12u;
+    spec12.total_blocks = 3u;
+    spec12.hdr10 = true;
+    spec12.dsc_12 = true;
+    spec12.max_frl_rate = RDNA4_FRL_4X12;
+    const size_t len12 = rdna4_dcn4_generate_edid(&spec12, edid_buf, sizeof(edid_buf));
+    CHECK(len12 == 384u);
+    CHECK((edid_buf[20] & 0x70u) == 0x40u); /* 12 bpc */
+    CHECK(rdna4_dcn4_edid_block_checksum_ok(edid_buf));
+    CHECK(rdna4_dcn4_edid_block_checksum_ok(edid_buf + 128u));
+    CHECK(rdna4_dcn4_edid_block_checksum_ok(edid_buf + 256u));
+    const uint16_t did_w = (uint16_t)edid_buf[256u + 12u] | ((uint16_t)edid_buf[256u + 13u] << 8);
+    CHECK((uint32_t)did_w + 1u == 7680u);
+
+    rdna4_edid_spec_t spec360;
+    memset(&spec360, 0, sizeof(spec360));
+    spec360.mfg_id = 0x06B3u;
+    spec360.monitor_name = "GARNET-360HZ";
+    spec360.width = 1920u;
+    spec360.height = 1080u;
+    spec360.refresh_hz = 360u;
+    spec360.bpc = 8u;
+    spec360.total_blocks = 2u;
+    spec360.vrr = true;
+    const size_t len360 = rdna4_dcn4_generate_edid(&spec360, edid_buf, sizeof(edid_buf));
+    CHECK(len360 == 256u);
+    CHECK(edid_buf[72u + 6u] == 255u); /* Safely clamped uint8_t max VRR/refresh */
+    CHECK(rdna4_dcn4_edid_block_checksum_ok(edid_buf));
+    CHECK(rdna4_dcn4_edid_block_checksum_ok(edid_buf + 128u));
+
+    rdna4_emu_destroy(&dev);
+}
+
 int main(void) {
     printf("Virtual RDNA 4 Core Hardware CI:\n");
     RUN_TEST(test_sku_profiles_rebar_and_rom);
@@ -1095,6 +1343,9 @@ int main(void) {
     RUN_TEST(test_dp_aux_transport_and_qemu_wrapper);
     RUN_TEST(test_applevtd_multislot_gart_s3_and_dual_func_dmar);
     RUN_TEST(test_dcn4_hpo_frl_clock_order_traps);
+    RUN_TEST(test_dcn4_dsc_odm_and_ogam_invariants);
+    RUN_TEST(test_dcn4_hdmi_frl_format_traps_h2_to_h6);
+    RUN_TEST(test_dcn4_mcache_hpo_budget_and_edid_polish);
     printf("Core CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }
