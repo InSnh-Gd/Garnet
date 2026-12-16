@@ -320,7 +320,7 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
         }
         return false;
     }
-    return hdmi_i2c_read_slave_bytes(opaque, lineIdx, RDNA4DR_SCDC_ADDR7, offsetByte, dstBuf, byteLen);
+    return hdmi_i2c_read_slave_bytes(opaque, lineIdx, static_cast<uint8_t>(RDNA4DR_SCDC_ADDR_W >> 1), offsetByte, dstBuf, byteLen);
 }
 
 static uint32_t scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg, uint32_t *arbOut) {
@@ -488,7 +488,7 @@ bool hdmi_i2c_write_slave_bytes(void *opaque, uint32_t lineIdx, uint8_t slaveAdd
 }
 
 bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
-    return hdmi_i2c_write_slave_bytes(opaque, lineIdx, RDNA4DR_SCDC_ADDR7, offsetByte, srcBuf, byteLen);
+    return hdmi_i2c_write_slave_bytes(opaque, lineIdx, static_cast<uint8_t>(RDNA4DR_SCDC_ADDR_W >> 1), offsetByte, srcBuf, byteLen);
 }
 
 bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ffeLevel,

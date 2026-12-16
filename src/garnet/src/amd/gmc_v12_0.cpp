@@ -26,7 +26,6 @@ namespace amdgpu {
 constexpr uint64_t kGMCGartPTVRAMOffset    = 0x00700000ULL;
 constexpr uint32_t kGMCGartPTBytes         = 2u * 1024u * 1024u; // 262144 PTEs = 1 GiB GART
 constexpr uint64_t kGMCScratchVRAMOffset   = 0x00900000ULL;
-constexpr uint64_t kGMCScratchBytes        = 4096ULL;
 constexpr uint64_t kGMCPDB0VRAMOffset      = 0x00901000ULL;
 constexpr uint64_t kGMCPDB0Bytes           = 4096ULL;
 constexpr uint64_t kGMCVRAMAllocOffset     = 0x01800000ULL; // 24 MiB above vramBase

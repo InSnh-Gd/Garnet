@@ -760,7 +760,7 @@ bool display_vm_s3_resume(BringupContext &ctx) {
         for (uint64_t off = 0ull; off < ptbBytes; off += 8ull) {
             WBAR0_64_WC(dev, ptbVramOff + off, 0ull);
         }
-        const uint64_t alignedBytes = (slot.sizeBytes + garnetdispvm::kPageMask) & ~garnetdispvm::kPageMask;
+        const uint64_t alignedBytes = (slot.alignedBytes + garnetdispvm::kPageMask) & ~garnetdispvm::kPageMask;
         const uint64_t surfacePages = alignedBytes / garnetdispvm::kPageSize;
         for (uint32_t k = 0u; ok && k < slot.ptbPages; ++k) {
             const uint64_t pageOff = ptbVramOff + static_cast<uint64_t>(k) * garnetdispvm::kPageSize;
@@ -776,7 +776,7 @@ bool display_vm_s3_resume(BringupContext &ctx) {
                 if (!garnetdispvm::build_vram_leaf_pte_walker(pageMc, ctx.gmc.vram_start,
                                                               ctx.gmc.real_vram_size,
                                                               ctx.gmc.vram_base_offset,
-                                                              slot.enableDcc, &pte, frag256k)) {
+                                                              slot.dcc, &pte, frag256k)) {
                     ok = false;
                     break;
                 }

@@ -144,6 +144,8 @@ struct GMCContext {
     uint64_t          vram_hi_size = 0;
 };
 
+constexpr uint64_t kGMCScratchBytes = 4096ULL;
+
 // Switch 83 TLB spin-poll control & counters (gmc_v12_0.cpp).
 extern volatile uint32_t  gTlb83On;
 extern IOLock            *gTlb83Lock;

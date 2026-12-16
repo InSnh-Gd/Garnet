@@ -678,8 +678,23 @@ bool disable_secondary_link_hw(GarnetDriver *owner,
 __attribute__((noinline))
 void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refreshPipes,
                               bool forPowerEvent = false) {
-	ActiveSecondarySlot toTear[kMaxSecondarySlots] {};
+	constexpr size_t kTearSlotsBytes = sizeof(ActiveSecondarySlot) * kMaxSecondarySlots;
+	struct ScopedTearSlots {
+		ActiveSecondarySlot *ptr { nullptr };
+		ScopedTearSlots() {
+			ptr = static_cast<ActiveSecondarySlot *>(IOMalloc(kTearSlotsBytes));
+			if (ptr) bzero(ptr, kTearSlotsBytes);
+		}
+		~ScopedTearSlots() {
+			if (ptr) IOFree(ptr, kTearSlotsBytes);
+		}
+	} tearBuf;
+	ActiveSecondarySlot *toTear = tearBuf.ptr;
 	uint32_t tearCount = 0u;
+	if (!toTear) {
+		RDNA4LOG("multi-display: teardown_secondary_slots IOMalloc(%zu) failed", kTearSlotsBytes);
+		return;
+	}
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
@@ -1727,25 +1742,29 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 	if (abortLoopOut) *abortLoopOut = false;
 	rdna4hdmiauto::SecondaryRoute activeCand = cand;
 	constexpr size_t kMaxEdidBytes = rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize;
-	struct ScopedEdidBuf {
-		uint8_t *ptr { nullptr };
-		ScopedEdidBuf() {
-			ptr = static_cast<uint8_t *>(IOMalloc(kMaxEdidBytes));
-			if (ptr) bzero(ptr, kMaxEdidBytes);
+	struct ProbeWorkBuf {
+		uint8_t edid[kMaxEdidBytes];
+		rdna4hdmiauto::SecondaryFallbackLadder ladder;
+	};
+	struct ScopedProbeWorkBuf {
+		ProbeWorkBuf *ptr { nullptr };
+		ScopedProbeWorkBuf() {
+			ptr = static_cast<ProbeWorkBuf *>(IOMalloc(sizeof(ProbeWorkBuf)));
+			if (ptr) bzero(ptr, sizeof(ProbeWorkBuf));
 		}
-		~ScopedEdidBuf() {
-			if (ptr) IOFree(ptr, kMaxEdidBytes);
+		~ScopedProbeWorkBuf() {
+			if (ptr) IOFree(ptr, sizeof(ProbeWorkBuf));
 		}
-	} edidBuf;
-	if (!edidBuf.ptr) {
+	} workBuf;
+	if (!workBuf.ptr) {
 		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::BadEdid;
 		return false;
 	}
-	uint8_t *edid = edidBuf.ptr;
+	uint8_t *edid = workBuf.ptr->edid;
 	uint32_t edidLen = 0u;
 	rdna4hdmiauto::ScdcProbe scdc {};
 	rdna4aux::DpcdCaps dpcd {};
-	rdna4hdmiauto::SecondaryFallbackLadder ladder {};
+	rdna4hdmiauto::SecondaryFallbackLadder &ladder = workBuf.ptr->ladder;
 	bool probed = activeCand.isDp
 	    ? probe_secondary_dp_sink(owner, activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &dpcd, &ladder)
 	    : probe_secondary_hdmi_sink(owner, &activeCand, edid, rdna4edidmodes::MaxBlocks, &edidLen, &scdc, &ladder);
