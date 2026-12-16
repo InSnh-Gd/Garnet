@@ -2682,17 +2682,14 @@ struct GarnetCoreTestsRunner {
         let legacyNativeDir = migRoot.appendingPathComponent("Library/Application Support/RDNA4/native")
         let hwBackupDir = migRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/20261125T000000Z")
         let legacyXlate = migRoot.appendingPathComponent("private/tmp/rdna4m")
-        let legacySpv = migRoot.appendingPathComponent("private/var/tmp/rdna4m-spv")
         try fm.createDirectory(at: legacyNativeDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: hwBackupDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: legacyXlate, withIntermediateDirectories: true)
-        try fm.createDirectory(at: legacySpv, withIntermediateDirectories: true)
         try Data("# v0.1.0 custom denylist\nbundle:com.example.MigratedApp\nproc:MigratedTool\n".utf8)
             .write(to: legacyNativeDir.appendingPathComponent("app-denylist.txt"))
         try Data("hardware-test-backup-sentinel\n".utf8)
             .write(to: hwBackupDir.appendingPathComponent("sentinel.txt"))
         try Data("stale-air\n".utf8).write(to: legacyXlate.appendingPathComponent("old.air"))
-        try Data("stale-spv\n".utf8).write(to: legacySpv.appendingPathComponent("old.spv"))
 
         let migMock = MockCommandRunner()
         let migEnv = HostEnvironment(sysRoot: migRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: migMock, effectiveUID: 501)
@@ -2712,8 +2709,7 @@ struct GarnetCoreTestsRunner {
               && postEntries.contains(where: { $0.kind == .proc && $0.value == "MigratedTool" }))
         check("v0.1.0 legacy runtime dirs removed",
               !fm.fileExists(atPath: legacyNativeDir.path)
-              && !fm.fileExists(atPath: legacyXlate.path)
-              && !fm.fileExists(atPath: legacySpv.path))
+              && !fm.fileExists(atPath: legacyXlate.path))
         check("RDNA4 hardware-test backup preserved untouched",
               (try? String(contentsOf: hwBackupDir.appendingPathComponent("sentinel.txt"), encoding: .utf8)) == "hardware-test-backup-sentinel\n")
         check("New Garnet runtime dirs created",
@@ -2748,7 +2744,7 @@ struct GarnetCoreTestsRunner {
 
         // Critical #2 + Important #1 regression: uninstalling an unmigrated v0.1.0 host with
         // removeDenylist=false preserves app-denylist.txt by migrating it to Garnet/native and
-        // removes stale /private/tmp/{garnet,rdna4m}-* and /private/var/tmp/{garnet,rdna4m}-* markers.
+        // removes stale /private/tmp/garnet-* and /private/var/tmp/garnet-* markers.
         let unmigRoot = tempRoot.appendingPathComponent("v010-uninstall-root")
         try fm.createDirectory(at: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/native"), withIntermediateDirectories: true)
         try fm.createDirectory(at: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native"), withIntermediateDirectories: true)
@@ -2763,10 +2759,8 @@ struct GarnetCoreTestsRunner {
             to: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/keep/sentinel.txt")
         )
         let markerGarnetOff = unmigRoot.appendingPathComponent("private/tmp/garnet-off")
-        let markerLegacyOff = unmigRoot.appendingPathComponent("private/tmp/rdna4m-off")
         let markerPcache = unmigRoot.appendingPathComponent("private/var/tmp/garnet-pipecache.bin")
         try Data("1\n".utf8).write(to: markerGarnetOff)
-        try Data("1\n".utf8).write(to: markerLegacyOff)
         try Data("pc\n".utf8).write(to: markerPcache)
         let unmigEnv = HostEnvironment(sysRoot: unmigRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: migMock, effectiveUID: 501)
         let unmigRes = try SystemDiskInstaller.uninstall(
@@ -2778,10 +2772,9 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/native").path)
               && fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/app-denylist.txt").path)
               && ((try? String(contentsOf: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/app-denylist.txt"), encoding: .utf8)) ?? "").contains("com.example.KeepOnUninstall"))
-        check("Uninstall cleans /private/tmp and /private/var/tmp garnet-* and rdna4m-* markers while preserving hardware-test backups",
+        check("Uninstall cleans /private/tmp and /private/var/tmp garnet-* markers while preserving hardware-test backups",
               !fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/profile").path)
               && !fm.fileExists(atPath: markerGarnetOff.path)
-              && !fm.fileExists(atPath: markerLegacyOff.path)
               && !fm.fileExists(atPath: markerPcache.path)
               && (try? String(contentsOf: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/keep/sentinel.txt"), encoding: .utf8)) == "keep-hw-bak\n")
 
@@ -2877,7 +2870,6 @@ struct GarnetCoreTestsRunner {
         try Data("legacy-plist\n".utf8).write(to: legacyLD.appendingPathComponent("com.garnet.native-translate.plist"))
         try Data("legacy-bin\n".utf8).write(to: legacyBinDir.appendingPathComponent("native-translate"))
         try Data("legacy-sock\n".utf8).write(to: legacyTmpDir.appendingPathComponent("garnet-translate.sock"))
-        try Data("legacy-rdna4m\n".utf8).write(to: legacyTmpDir.appendingPathComponent("rdna4m-old"))
         let onDemandMock = MockCommandRunner()
         let onDemandEnv = HostEnvironment(
             sysRoot: onDemandRoot,
@@ -2899,7 +2891,6 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: legacyLD.appendingPathComponent("com.garnet.native-translate.plist").path)
               && !fm.fileExists(atPath: legacyBinDir.appendingPathComponent("native-translate").path)
               && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("garnet-translate.sock").path)
-              && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("rdna4m-old").path)
               && !launchctlBootstrapCalled)
 
         check("OpenCoreMode and OpenCoreInstallMode displayName and CLI parsing use standardized labels",

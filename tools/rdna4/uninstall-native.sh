@@ -549,7 +549,6 @@ if [ "$legacy_only" -eq 0 ]; then
     done < <(vulkan_usr_local_links)
     for p in "$R"/private/tmp/garnet-* "$R"/private/var/tmp/garnet-* \
         "$LEGACY_RDNA4_XLATE_DUMP_DIR" \
-        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-* \
         "$R"/Users/Shared/Garnet/cxroot-*; do
         [ -e "$p" ] || [ -L "$p" ] || continue
         if [ -L "$p" ]; then

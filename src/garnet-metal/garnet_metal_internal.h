@@ -1200,7 +1200,6 @@ GARNET_INTERNAL_EXTERN void rdna4_vs_sync_tex_state(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_barrier(RDNA4Texture *tex, VkImageLayout layout, BOOL clearGfxAtt);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_submit(void);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed);
-GARNET_INTERNAL_EXTERN void rdna4_vs_flush_one(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_update_vram_pressure(uint32_t level);
 GARNET_INTERNAL_EXTERN void rdna4_ios_begin_pending_publish(uint64_t token, const uint32_t *sids, uint32_t count);
 GARNET_INTERNAL_EXTERN void rdna4_ios_end_pending_publish(uint64_t token);

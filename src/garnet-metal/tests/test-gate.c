@@ -110,13 +110,13 @@ static void test_process_classification_and_root_gate(void) {
 
     /* Non-WS root declines unless GARNET_ALLOW=1. */
     gm_gate_evaluate_admission(&plat, &latch, "launchd", "com.apple.daemon", 0u,
-                               "/nonexistent/k1", "/nonexistent/k2",
+                               "/nonexistent/k1",
                                "/nonexistent/d1", "/nonexistent/d2", &adm);
     assert(!adm.admitted && adm.proc_class == GM_PROC_ROOT);
 
     ctx.allow_env = "1";
     gm_gate_evaluate_admission(&plat, &latch, "launchd", "com.apple.daemon", 0u,
-                               "/nonexistent/k1", "/nonexistent/k2",
+                               "/nonexistent/k1",
                                "/nonexistent/d1", "/nonexistent/d2", &adm);
     assert(adm.admitted);
 }
@@ -168,9 +168,8 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     char *dir = mkdtemp(dir_tpl);
     assert(dir != NULL);
 
-    char primary_kill[256], legacy_kill[256], deny_path[256];
+    char primary_kill[256], deny_path[256];
     snprintf(primary_kill, sizeof(primary_kill), "%s/garnet-off", dir);
-    snprintf(legacy_kill, sizeof(legacy_kill), "%s/rdna4m-off", dir);
     snprintf(deny_path, sizeof(deny_path), "%s/denylist.txt", dir);
 
     FILE *f = fopen(deny_path, "w");
@@ -183,19 +182,13 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     assert(gm_gate_check_denylist("BadTool", "com.other", deny_path, NULL, false, &used_legacy) == GM_DENY_PROC);
     assert(gm_gate_check_denylist("GoodTool", "com.good.app", deny_path, NULL, false, &used_legacy) == GM_DENY_NONE);
 
-    assert(gm_gate_check_kill_file(primary_kill, legacy_kill, false, &used_legacy) == GM_KILL_ABSENT);
-    f = fopen(legacy_kill, "w");
-    assert(f != NULL);
-    fclose(f);
-    assert(gm_gate_check_kill_file(primary_kill, legacy_kill, false, &used_legacy) == GM_KILL_PRESENT);
-    assert(used_legacy);
-    unlink(legacy_kill);
+    assert(gm_gate_check_kill_file(primary_kill, false) == GM_KILL_ABSENT);
+    assert(gm_gate_check_kill_file(primary_kill, true) == GM_KILL_UNREADABLE);
 
     f = fopen(primary_kill, "w");
     assert(f != NULL);
     fclose(f);
-    assert(gm_gate_check_kill_file(primary_kill, legacy_kill, false, &used_legacy) == GM_KILL_PRESENT);
-    assert(!used_legacy);
+    assert(gm_gate_check_kill_file(primary_kill, false) == GM_KILL_PRESENT);
 
     /* 'GRNT' ABI 2.0 handshake (2-scalar HELLO + 224-byte QUERYINFO) & version comparison. */
     assert(gm_gate_abi_at_least(2u, 0u, 1u, 16u));

@@ -1644,8 +1644,7 @@ else
     fi
     mkdir -p "$backup/legacy"
     for p in "$R/Library/LaunchDaemons/com.garnet.native-translate.plist" "$support/native-translate" \
-        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate* \
-        "$R"/private/tmp/rdna4m-* "$R"/private/var/tmp/rdna4m-*; do
+        "$R"/private/tmp/garnet-translate* "$R"/private/var/tmp/garnet-translate*; do
         [ -e "$p" ] || [ -L "$p" ] || continue
         [ ! -L "$p" ] || continue
         dest="$backup/legacy/nt-${p##*/}"

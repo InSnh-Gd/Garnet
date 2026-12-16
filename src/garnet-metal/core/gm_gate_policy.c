@@ -70,25 +70,10 @@ static gm_kill_state_t gm_probe_single_kill(const char *path) {
 }
 
 gm_kill_state_t gm_gate_check_kill_file(const char *primary_path,
-                                        const char *legacy_path,
-                                        bool sandbox_stat_denied,
-                                        bool *used_legacy_out) {
-    if (used_legacy_out) *used_legacy_out = false;
+                                        bool sandbox_stat_denied) {
     if (sandbox_stat_denied) return GM_KILL_UNREADABLE;
-
     const char *p = primary_path ? primary_path : GM_PATH_KILL_PRIMARY;
-    gm_kill_state_t st = gm_probe_single_kill(p);
-    if (st == GM_KILL_PRESENT) return GM_KILL_PRESENT;
-
-    const char *l = legacy_path ? legacy_path : GM_PATH_KILL_LEGACY;
-    gm_kill_state_t lst = gm_probe_single_kill(l);
-    if (lst == GM_KILL_PRESENT) {
-        if (used_legacy_out) *used_legacy_out = true;
-        return GM_KILL_PRESENT;
-    }
-    if (st == GM_KILL_UNREADABLE || lst == GM_KILL_UNREADABLE)
-        return GM_KILL_UNREADABLE;
-    return GM_KILL_ABSENT;
+    return gm_probe_single_kill(p);
 }
 
 static bool gm_is_builtin_denied(const char *exec_basename, const char *bundle_id) {
@@ -210,7 +195,6 @@ void gm_gate_evaluate_admission(const gm_platform_ops_t *plat,
                                 const char *bundle_id,
                                 uint32_t euid,
                                 const char *kill_primary,
-                                const char *kill_legacy,
                                 const char *deny_primary,
                                 const char *deny_legacy,
                                 gm_admission_t *out) {
@@ -224,11 +208,11 @@ void gm_gate_evaluate_admission(const gm_platform_ops_t *plat,
     const char *allow_env  = gm_get_env(plat, "GARNET_ALLOW");
     const char *metal4_env = gm_get_env(plat, "GARNET_METAL4");
 
-    bool legacy_kill = false, legacy_deny = false;
-    out->kill_state = gm_gate_check_kill_file(kill_primary, kill_legacy, stat_denied, &legacy_kill);
+    bool legacy_deny = false;
+    out->kill_state = gm_gate_check_kill_file(kill_primary, stat_denied);
     out->deny_kind  = gm_gate_check_denylist(exec_basename, bundle_id, deny_primary, deny_legacy,
                                              read_denied, &legacy_deny);
-    out->used_legacy_path = legacy_kill || legacy_deny;
+    out->used_legacy_path = legacy_deny;
 
     if (out->kill_state == GM_KILL_PRESENT) {
         out->admitted = false;

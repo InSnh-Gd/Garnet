@@ -119,13 +119,8 @@ static NSError *make_me_error(int32_t code, NSString *reason) {
 static bool probe_kernel_gate(void) {
     struct stat st;
     const int primary = stat(GM_PATH_KILL_PRIMARY, &st), primaryErr = errno;
-    int legacy = -1, legacyErr = ENOENT;
-    if (garnet_vt_kill_state(primary, primaryErr) == GM_KILL_ABSENT) {
-        legacy = stat(GM_PATH_KILL_LEGACY, &st);
-        legacyErr = errno;
-    }
-    const gm_kill_state_t killState = garnet_vt_kill_state_pair(primary, primaryErr, legacy, legacyErr, NULL);
-    const int killErr = garnet_vt_kill_state(primary, primaryErr) == GM_KILL_ABSENT ? legacyErr : primaryErr;
+    const gm_kill_state_t killState = garnet_vt_kill_state(primary, primaryErr);
+    const int killErr = primaryErr;
 
     bool haveProbe = false;
     uint32_t abiMinor = 0, infoFlags = 0, budgetFlags = 0;

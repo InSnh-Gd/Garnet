@@ -422,15 +422,6 @@ static inline bool gm_iosurface_prefer_ioaccel_vram(bool in_vs_cache,
     return true;
 }
 
-/* Fallback standin OPTIMAL VRAM WindowServer display surfaces must flush to IOSurface
- * DRAM when DisplayPipe owns presentation; ioaccel_vram surfaces flip directly in VRAM. */
-static inline bool gm_disp_publish_needs_vs_flush(bool ioaccel_shared_vram,
-                                                  bool vs_owned,
-                                                  uint64_t vs_id,
-                                                  bool is_disp) {
-    return !ioaccel_shared_vram && vs_owned && vs_id != 0ull && is_disp;
-}
-
 /* Per-CB WindowServer DisplayPipe completion-sync decision: returns true only when
  * the CB wrote a fallback non-ioaccel_vram DisplaySurface requiring DRAM flush before
  * DisplayPipe reads it. Unified ioaccel_vram display surfaces synchronize via GPU timelines. */

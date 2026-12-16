@@ -1934,7 +1934,7 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
         .mipLevels = 1u,
         .arrayLayers = 1u,
         .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_LINEAR,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
         .usage = linUsage,
         .sharingMode = concurrentImg ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = concurrentImg ? 2u : 0u,
@@ -2181,13 +2181,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
         }
     }
 
-    /* Fail closed on tiled BOs: never fall back to VK_IMAGE_TILING_LINEAR when swizzle != LINEAR. */
-    if (img == VK_NULL_HANDLE && swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR &&
-        vk->create_image(RDNA4R.dev, &lic, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE) {
-        VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
-        vk->get_image_subresource_layout(RDNA4R.dev, img, &sr, &sl);
-        rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
-    }
+    /* RADV VK_EXT_image_drm_format_modifier is unconditional on 0.3.0; fail closed without
+     * legacy VK_IMAGE_TILING_LINEAR fallback if explicit DRM modifier creation did not succeed. */
 
     if (img != VK_NULL_HANDLE && sl.offset == 0u &&
         sl.rowPitch == (VkDeviceSize)impOut.vram_pitch &&
@@ -2767,9 +2762,10 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     /* Cached IOSurface images are keyed by Metal format and use its default Vulkan format. */
     const BOOL cacheFmt = _pf != MTLPixelFormatA8Unorm || _fmt == rdna4_fmt(_pf);
 
-    /* 1. WindowServer OPTIMAL VRAM surface pool / Tier 2 opt-in VRAM Shadow consumer. */
+    /* 1. WindowServer Class-2 OPTIMAL VRAM pool (non-_disp intermediates only; _disp uses
+     * unified ioaccel_vram or falls back directly to generic host_import CPU staging). */
     if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
-    if (cacheFmt && rdna4_is_ws() && RDNA4R.ok && rdna4_vs_try_bind(self, NULL)) {
+    if (cacheFmt && !_disp && rdna4_is_ws() && RDNA4R.ok && rdna4_vs_try_bind(self, NULL)) {
         _vsOwned = YES;
         boundSpecial = YES;
     }

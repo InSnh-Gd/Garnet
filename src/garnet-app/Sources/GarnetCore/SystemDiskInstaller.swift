@@ -248,11 +248,11 @@ public enum SystemDiskInstaller {
         "default-app-denylist.txt"
     ]
 
-    /// Removes retired native-translate sockets and legacy rdna4m temp artifacts (skipping symlinks).
+    /// Removes retired native-translate sockets (skipping symlinks).
     private static func removeLegacyTranslateSockets(env: HostEnvironment) {
         let fm = FileManager.default
         let dirs = ["/private/tmp", "/private/var/tmp"]
-        let prefixes = ["garnet-translate", "rdna4m-"]
+        let prefixes = ["garnet-translate"]
         for dir in dirs {
             let dirURL = env.url(forSystemPath: dir)
             guard let items = try? fm.contentsOfDirectory(atPath: dirURL.path) else { continue }
@@ -1662,12 +1662,12 @@ public enum SystemDiskInstaller {
         managedPaths.append(contentsOf: retiredSystemPaths)
         managedPaths.append(contentsOf: GarnetPaths.legacyRuntimeCleanupPaths)
 
-        // Enumerate runtime/kill-switch markers under /private/tmp and /private/var/tmp matching garnet-* or rdna4m-*
+        // Enumerate runtime/kill-switch markers under /private/tmp and /private/var/tmp matching garnet-*
         var seenPaths = Set(managedPaths)
         for tmpDir in ["/private/tmp", "/private/var/tmp"] {
             let tmpURL = env.url(forSystemPath: tmpDir)
             if let names = try? fm.contentsOfDirectory(atPath: tmpURL.path) {
-                for name in names.sorted() where name.hasPrefix("garnet-") || name.hasPrefix("rdna4m-") {
+                for name in names.sorted() where name.hasPrefix("garnet-") {
                     let candidate = "\(tmpDir)/\(name)"
                     let candURL = env.url(forSystemPath: candidate)
                     if let attrs = try? fm.attributesOfItem(atPath: candURL.path),

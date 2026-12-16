@@ -89,11 +89,6 @@ constexpr bool latch_is_on(uint32_t latch) {
     return latch == kLatchOn;
 }
 
-// Default ON unless garnet-disp-vram-flip=0 is passed on boot-args.
-constexpr bool vram_flip_boot_enabled(bool argPresent, uint32_t argVal) {
-    return garnetboot::on_unless_zero(argPresent, argVal);
-}
-
 // ---- Surviving diagnostic action admission ---------------------------------
 constexpr uint32_t kActVramStat = 108u;
 
@@ -519,12 +514,10 @@ constexpr bool ws_close_can_rearm(uint32_t rearmCount, bool hung) {
     return !hung && rearmCount < kWsRearmBudget;
 }
 
-// ---- Display pipe submit / completion / BAR0 console present bounds --------
+// ---- Display pipe submit / BAR0 recovery copy bounds -----------------------
 constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
     return (statusKnown && txnStatus != 0u) ? txnStatus : kWillPerform;
 }
-
-constexpr uint64_t iscomplete_result() { return 1ull; }
 
 constexpr uint32_t kFmtBGRA = 0x42475241u; // 'BGRA' (kCVPixelFormatType_32BGRA)
 constexpr uint32_t kFmtL10R = 0x6C313072u; // 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked)
@@ -716,7 +709,6 @@ constexpr uint32_t bounds_check(const BoundsIn &b) {
     if (b.width != b.consoleWidth || b.height > b.consoleHeight) return kBGeom;
     const uint64_t dstRow = b.width * 4ull;
     const uint64_t srcRow = b.width * static_cast<uint64_t>(b.srcBpe);
-    if (dstRow > kScratchBytes) return kBGeom;
     if (b.srcBytesPerRow < srcRow || b.consoleStride < dstRow) return kBStride;
     if (b.width * b.height * 4ull > b.consoleBytes) return kBDest;
     if ((b.height - 1ull) * b.consoleStride + dstRow > b.consoleBytes) return kBDest;
@@ -1169,28 +1161,26 @@ constexpr uint32_t vram_flip_format_bpe(uint32_t surfFourcc, uint32_t surfBpe, u
 
 enum VramFlipReject : uint32_t {
     kVfAdmit           = 0u,
-    kVfDisabled        = 1u,
-    kVfNoBo            = 2u,
-    kVfNotValid        = 3u,
-    kVfSeedStale       = 4u,
-    kVfPipeNotReady    = 5u,
-    kVfTiledOrDcc      = 6u,
-    kVfFormat          = 7u,
-    kVfGeom            = 8u,
-    kVfPitch           = 9u,
-    kVfAlign           = 10u,
-    kVfBounds          = 11u,
-    kVfAperture        = 12u,
-    kVfConsoleHit      = 13u,
-    kVfNotAuthoritative = 14u,
-    kVfProducerBusy    = 15u,
-    kVfNoVbl           = 16u,
-    kVfRejectCount     = 17u,
+    kVfNoBo            = 1u,
+    kVfNotValid        = 2u,
+    kVfSeedStale       = 3u,
+    kVfPipeNotReady    = 4u,
+    kVfTiledOrDcc      = 5u,
+    kVfFormat          = 6u,
+    kVfGeom            = 7u,
+    kVfPitch           = 8u,
+    kVfAlign           = 9u,
+    kVfBounds          = 10u,
+    kVfAperture        = 11u,
+    kVfConsoleHit      = 12u,
+    kVfNotAuthoritative = 13u,
+    kVfProducerBusy    = 14u,
+    kVfNoVbl           = 15u,
+    kVfRejectCount     = 16u,
 };
 
 constexpr const char *vram_flip_reject_name(uint32_t r) {
     return r == kVfAdmit            ? "admit"
-         : r == kVfDisabled         ? "disabled (garnet-disp-vram-flip=0)"
          : r == kVfNoBo             ? "no GarnetSharedVramBo"
          : r == kVfNotValid         ? "VRAM contents not valid"
          : r == kVfSeedStale        ? "IOSurface seed stale"
@@ -1210,7 +1200,6 @@ constexpr const char *vram_flip_reject_name(uint32_t r) {
 }
 
 struct VramFlipIn {
-    bool     enabled;
     bool     hasBo;
     bool     vramValid;
     uint64_t writeGen;
@@ -1261,7 +1250,6 @@ constexpr bool vram_flip_rotation_valid(uint32_t flags) {
 }
 
 constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
-    if (!in.enabled) return kVfDisabled;
     if (!in.hasBo || in.gpuMc == 0ull || in.boSize == 0ull) return kVfNoBo;
     if (!in.pipeReady || in.pipeW == 0u || in.pipeH == 0u || in.pipePitchPx == 0u) {
         return kVfPipeNotReady;

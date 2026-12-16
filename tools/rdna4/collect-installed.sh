@@ -89,7 +89,6 @@ cold_shader_file() {
 }
 capture_cold_shaders() {
     local keys=$1 cache="$tool_root/private/var/tmp/garnet-spv" key
-    [ -d "$cache" ] && [ ! -L "$cache" ] || cache="$tool_root/private/var/tmp/rdna4m-spv"
     local files=()
     [ -d "$cache" ] && [ ! -L "$cache" ] || return 0
     while IFS= read -r key; do
