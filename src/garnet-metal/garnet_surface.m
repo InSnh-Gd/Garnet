@@ -174,49 +174,67 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_flags(RDNA4Texture *tex,
     uint64_t val = out.fence_value;
     if (token == 0ull || val == 0ull) {
         pthread_mutex_lock(&g_surfMu);
-        if (root->_ioAccelSyncFenceToken != 0ull && root->_ioAccelSyncFenceVal != 0ull) {
-            token = root->_ioAccelSyncFenceToken;
-            val = root->_ioAccelSyncFenceVal;
-        }
+        root->_shadowWaitVal = 0ull;
+        root->_shadowFenceValue = 0ull;
+        root->_ioAccelSyncFenceToken = 0ull;
+        root->_ioAccelSyncFenceVal = 0ull;
         pthread_mutex_unlock(&g_surfMu);
+        return YES;
     }
-    if (token != 0ull && val != 0ull) {
-        VkSemaphore wsem = VK_NULL_HANDLE;
-        pthread_mutex_lock(&g_surfMu);
-        if (root->_shadowFenceHeld && root->_shadowFenceToken == token &&
-            root->_shadowWaitSem != VK_NULL_HANDLE) {
-            wsem = root->_shadowWaitSem;
-            root->_shadowWaitVal = val;
+
+    VkSemaphore wsem = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_surfMu);
+    if (root->_shadowFenceHeld && root->_shadowFenceToken == token &&
+        root->_shadowWaitSem != VK_NULL_HANDLE) {
+        wsem = root->_shadowWaitSem;
+        root->_shadowWaitVal = val;
+        root->_shadowFenceValue = val;
+        root->_ioAccelSyncFenceToken = token;
+        root->_ioAccelSyncFenceVal = val;
+        pthread_mutex_unlock(&g_surfMu);
+    } else {
+        pthread_mutex_unlock(&g_surfMu);
+        wsem = gm_shadow_fence_acquire(token);
+        if (wsem != VK_NULL_HANDLE) {
+            uint64_t oldToken = 0ull;
+            pthread_mutex_lock(&g_surfMu);
+            if (root->_shadowFenceHeld && root->_shadowFenceToken != 0ull) {
+                oldToken = root->_shadowFenceToken;
+            }
+            root->_shadowFenceToken = token;
             root->_shadowFenceValue = val;
+            root->_shadowWaitSem = wsem;
+            root->_shadowWaitVal = val;
+            root->_shadowFenceHeld = YES;
             root->_ioAccelSyncFenceToken = token;
             root->_ioAccelSyncFenceVal = val;
             pthread_mutex_unlock(&g_surfMu);
-        } else {
-            pthread_mutex_unlock(&g_surfMu);
-            wsem = gm_shadow_fence_acquire(token);
-            if (wsem != VK_NULL_HANDLE) {
-                uint64_t oldToken = 0ull;
-                pthread_mutex_lock(&g_surfMu);
-                if (root->_shadowFenceHeld && root->_shadowFenceToken != 0ull) {
-                    oldToken = root->_shadowFenceToken;
-                }
-                root->_shadowFenceToken = token;
-                root->_shadowFenceValue = val;
-                root->_shadowWaitSem = wsem;
-                root->_shadowWaitVal = val;
-                root->_shadowFenceHeld = YES;
-                root->_ioAccelSyncFenceToken = token;
-                root->_ioAccelSyncFenceVal = val;
-                pthread_mutex_unlock(&g_surfMu);
-                if (oldToken != 0ull) {
-                    rdna4_shadow_fence_release(oldToken);
-                }
+            if (oldToken != 0ull) {
+                rdna4_shadow_fence_release(oldToken);
             }
         }
-        if (wsem != VK_NULL_HANDLE) {
+    }
+    if (wsem != VK_NULL_HANDLE) {
+        uint64_t curVal = 0ull;
+        bool curOk = false;
+        if (RDNA4R.coreDev.vk.get_semaphore_counter_value) {
+            VkResult cr = RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, wsem, &curVal);
+            curOk = (cr == VK_SUCCESS);
+        }
+        if (gm_ioaccel_sync_should_attach_wait(token, val, curOk, curVal)) {
             if (outWaitSem) *outWaitSem = wsem;
             if (outWaitVal) *outWaitVal = val;
+        } else {
+            pthread_mutex_lock(&g_surfMu);
+            if (root->_shadowFenceToken == token && root->_shadowWaitVal <= val) {
+                root->_shadowWaitVal = 0ull;
+            }
+            pthread_mutex_unlock(&g_surfMu);
         }
+    } else {
+        pthread_mutex_lock(&g_surfMu);
+        root->_shadowWaitVal = 0ull;
+        pthread_mutex_unlock(&g_surfMu);
     }
     return YES;
 }

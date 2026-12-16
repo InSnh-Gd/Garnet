@@ -2224,6 +2224,41 @@ void wait_publish_dirty_quiesce_unlocked(GarnetSharedVramBo *bo) {
     }
 }
 
+// Validate a BO's published producer timeline fence strictly outside gResRegLock
+// before exposing it to cross-process consumers (IMPORT / SYNC_SEED). Guarantees
+// consumers never receive a dead, poisoned, or unsubmitted timeline value that
+// could wedge Mesa's UINT64_MAX vk_queue_submit_thread_func.
+void resolve_safe_producer_fence_unlocked(GarnetSharedVramBo *bo,
+                                          uint64_t *outToken,
+                                          uint64_t *outVal) {
+    if (outToken) *outToken = 0ull;
+    if (outVal)   *outVal   = 0ull;
+    if (!bo || !gTimelineMgr.isReady()) return;
+
+    uint64_t tok = 0ull;
+    uint64_t val = 0ull;
+    {
+        ScopedLock lk(gResRegLock);
+        tok = bo->producer_fence_token;
+        val = bo->producer_fence_value;
+    }
+    if (tok == 0ull || val == 0ull) return;
+
+    const uint32_t st = gTimelineMgr.inspectProducerFence(tok, val, kScanoutProducerWaitNs);
+    if (st == GARNET_TL_PROD_DROP) {
+        ScopedLock lk(gResRegLock);
+        if (bo->producer_fence_token == tok && bo->producer_fence_value == val) {
+            bo->producer_fence_token   = 0ull;
+            bo->producer_fence_value   = 0ull;
+            bo->producer_session_token = 0ull;
+            bo->producer_syncobj_h     = 0u;
+        }
+        return;
+    }
+    if (outToken) *outToken = tok;
+    if (outVal)   *outVal   = val;
+}
+
 bool tiled_scanout_enabled() {
     uint32_t arg = 1u;
     const bool present = PE_parse_boot_argn("garnet-tiled-scanout", &arg, sizeof(arg));
@@ -4707,13 +4742,17 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     b.sharedVramBo = sn.bo; // Ownership of original +1 ref transfers to Session BO slot.
     IOLockUnlock(s->lock);
 
+    uint64_t safeFenceTok = 0ull;
+    uint64_t safeFenceVal = 0ull;
+    resolve_safe_producer_fence_unlocked(sn.bo, &safeFenceTok, &safeFenceVal);
+
     {
         ScopedLock lk(gResRegLock);
         out->bo_handle          = handle;
         out->vram_pitch         = sn.bo->vram_pitch;
         out->bo_size            = sn.bo->size;
-        out->fence_export_token = sn.bo->producer_fence_token;
-        out->fence_value        = sn.bo->producer_fence_value;
+        out->fence_export_token = safeFenceTok;
+        out->fence_value        = safeFenceVal;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->status             = encode_import_status(
             RDNA4N_IOACCEL_RES_OK, sn.bo->swizzle_mode, sn.bo->dcc, sn.bo->dcc_max_block, didPageon);
@@ -4993,6 +5032,10 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         (void)rdna4disp_bo_wait_scanout_retire(sn.bo, 40ull * 1000000ull);
     }
 
+    uint64_t safeFenceTok = 0ull;
+    uint64_t safeFenceVal = 0ull;
+    resolve_safe_producer_fence_unlocked(sn.bo, &safeFenceTok, &safeFenceVal);
+
     bool deliveredPrimary = false;
     {
         ScopedLock lk(gResRegLock);
@@ -5001,8 +5044,8 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
             RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
         deliveredPrimary        = (dispFlags & RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE) != 0u;
-        out->fence_export_token = sn.bo->producer_fence_token;
-        out->fence_value        = sn.bo->producer_fence_value;
+        out->fence_export_token = safeFenceTok;
+        out->fence_value        = safeFenceVal;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->flags              = (didPageon ? RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE : 0u) |
                                   dispFlags |

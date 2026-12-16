@@ -1168,17 +1168,68 @@ kern_return_t quiesce(BringupContext &ctx) {
     return result;
 }
 
-void resume(BringupContext &ctx) {
+void resume(BringupContext &ctx, bool hwReset) {
     if (!ctx.vcn.lock) return;
     IOLockLock(ctx.vcn.lock);
-    ctx.vcn.suspended = false;
+    auto &video = ctx.vcn;
+    if (hwReset && ctx.dev != nullptr) {
+        auto &dev = *ctx.dev;
+        const uint32_t curStatus = __atomic_load_n(&video.probeStatus, __ATOMIC_ACQUIRE);
+        const bool dpg = (curStatus & kProbeDpg) != 0u;
+        __atomic_store_n(&video.activePowerMask, 0u, __ATOMIC_RELEASE);
+        for (uint32_t index = 0u; index < 2u; ++index) {
+            if ((curStatus & (1u << index)) == 0u) continue;
+            auto &instance = video.instances[index];
+            instance.routed           = false;
+            instance.powerUnconfirmed = false;
+            instance.ringEnabled      = false;
+            instance.dpgEnabled       = false;
+            instance.staticPowered    = false;
+            instance.writePointer     = 0u;
+            instance.idle.cancel();
+
+            bool instOk = (instance.backing.size >= kVramBytes) &&
+                          bar0_range_ok(dev, vram_offset(ctx, instance.backing.gpu_va), instance.backing.size);
+            if (instOk) {
+                const auto header = make_fw_shared();
+                bar0_memset_vram(dev, vram_offset(ctx, instance.backing.gpu_va), 0u, kVramBytes);
+                bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.shared), &header, sizeof(header));
+                WBAR0_32(dev, vram_offset(ctx, instance.memory.fence), static_cast<uint32_t>(instance.retired));
+                if (dpg) {
+                    uint32_t image[kDpgSramBytes / sizeof(uint32_t)] {};
+                    const size_t dwords = build_dpg_image(instance.base, instance.backing.gpu_va,
+                                                          instance.memory.shared, ctx.gfx.gb_addr_config_raw,
+                                                          image);
+                    if (dwords != 0u) {
+                        instance.sramBytes = static_cast<uint32_t>(dwords * sizeof(uint32_t));
+                        bar0_memcpy_to_vram(dev, vram_offset(ctx, instance.memory.sram), image, sizeof(image));
+                    } else {
+                        instOk = false;
+                    }
+                }
+                amdgpu_hdp_flush(dev);
+            }
+            if (instOk) {
+                const kern_return_t fkr = load_firmware(ctx, index);
+                if (fkr != kIOReturnSuccess) {
+                    AMDGPU_LOG("vcn", "s3 resume instance %u load_firmware failed (%#x) — disabling instance",
+                               index, fkr);
+                    instOk = false;
+                }
+            }
+            if (!instOk) {
+                __atomic_fetch_and(&video.probeStatus, ~(1u << index), __ATOMIC_ACQ_REL);
+            }
+        }
+    }
+    video.suspended = false;
     const bool sw = __atomic_load_n(&gWorkloadSwitch, __ATOMIC_ACQUIRE) != 0u;
-    garnet_vcn_workload_on_resume(&ctx.vcn.workload, sw ? 1 : 0);
-    garnet_vcn_perf_hint_on_resume(&ctx.vcn.perfHint);
+    garnet_vcn_workload_on_resume(&video.workload, sw ? 1 : 0);
+    garnet_vcn_perf_hint_on_resume(&video.perfHint);
     sync_workload_mask(ctx);
     sync_vcn_perf_hints(ctx, false);
-    arm_next_timer(ctx.vcn);
-    IOLockUnlock(ctx.vcn.lock);
+    arm_next_timer(video);
+    IOLockUnlock(video.lock);
 }
 
 kern_return_t teardown(BringupContext &ctx) {

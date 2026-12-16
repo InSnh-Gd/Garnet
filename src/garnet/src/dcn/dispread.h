@@ -460,6 +460,27 @@ static inline int rdna4dr_scdc_range_ok(uint32_t off, uint32_t len) {
     return off <= RDNA4DR_SCDC_OFF_MAX && len >= 1u && len <= RDNA4DR_SCDC_LEN_MAX && off + len <= RDNA4DR_SCDC_END;
 }
 
+static inline uint32_t rdna4dr_plan_i2c_reg_read_any_line(uint32_t line,
+                                                          uint8_t slaveAddr7,
+                                                          uint8_t off,
+                                                          uint32_t len,
+                                                          struct rdna4dr_plan *p) {
+    if (!p) {
+        return RDNA4DR_BAD_ARG;
+    }
+    rdna4dr_zero_plan(p);
+    if (!rdna4dr_eddc_line_ok(line) || slaveAddr7 > 0x7Fu || len < 1u || len > RDNA4DR_EDID_BLOCK) {
+        return RDNA4DR_BAD_ARG;
+    }
+    unsigned k = 0u;
+    p->offset = off;
+    p->t[k].addr8 = (uint8_t)(slaveAddr7 << 1); p->t[k].wlen = 1u; p->t[k].wdata = off; k++;
+    p->t[k].addr8 = (uint8_t)((slaveAddr7 << 1) | 1u); p->t[k].is_read = 1u; p->t[k].rlen = (uint16_t)len; p->t[k].stop = 1u; k++;
+    p->ntxn = (uint8_t)k;
+    rdna4dr_populate_fifo(p);
+    return 0u;
+}
+
 static inline uint32_t rdna4dr_plan_scdc_any_line(uint32_t line, uint32_t off, uint32_t len, struct rdna4dr_plan *p) {
     if (!p) {
         return RDNA4DR_BAD_ARG;
@@ -468,13 +489,7 @@ static inline uint32_t rdna4dr_plan_scdc_any_line(uint32_t line, uint32_t off, u
     if (!rdna4dr_eddc_line_ok(line) || !rdna4dr_scdc_range_ok(off, len)) {
         return RDNA4DR_BAD_ARG;
     }
-    unsigned k = 0u;
-    p->offset = (uint8_t)off;
-    p->t[k].addr8 = RDNA4DR_SCDC_ADDR_W; p->t[k].wlen = 1u; p->t[k].wdata = (uint8_t)off; k++;
-    p->t[k].addr8 = RDNA4DR_SCDC_ADDR_R; p->t[k].is_read = 1u; p->t[k].rlen = (uint16_t)len; p->t[k].stop = 1u; k++;
-    p->ntxn = (uint8_t)k;
-    rdna4dr_populate_fifo(p);
-    return 0u;
+    return rdna4dr_plan_i2c_reg_read_any_line(line, (uint8_t)(RDNA4DR_SCDC_ADDR_W >> 1), (uint8_t)off, len, p);
 }
 
 static inline uint32_t rdna4dr_plan_scdc(uint32_t line, uint32_t off, uint32_t len, struct rdna4dr_plan *p) {

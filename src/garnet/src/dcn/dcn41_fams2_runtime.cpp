@@ -92,6 +92,7 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 		out.dscEnabled = hdmiDscOk;
 		out.dscSlices = hdmiDscOk ? p.dscSlices : 0u;
 		out.dscBppX16 = hdmiDscOk ? p.dscBppX16 : 0u;
+		out.outputYCbCr420 = !hdmiDscOk && p.outputYCbCr420;
 		return true;
 	}
 

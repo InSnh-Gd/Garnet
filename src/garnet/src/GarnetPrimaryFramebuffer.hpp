@@ -227,6 +227,8 @@ private:
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
     bool     coldBringupPrimaryLocked(GarnetDriver *driver, uint32_t preferredHpd = 0xFFFFFFFFu);
+    bool     coldWakePrimaryLocked(GarnetDriver *driver, bool *outHdrChanged,
+                                   bool *outHdrActive, bool *outSameEdid);
     IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
                                      bool forceRetrain = false,
                                      bool deferPostModePolicy = false);
@@ -273,7 +275,8 @@ private:
     void     syncUclkWatchdog();
     void     teardownUclkWatchdog();
     void     onUclkWatchdog();
-    IOReturn applyDpmsLocked(bool blank);
+    IOReturn applyDpmsLocked(bool blank, bool *coldWokeOut = nullptr, bool *coldHdrActiveOut = nullptr);
+    void     finishColdWakeUnlocked(GarnetDriver *driver, bool hdrActive);
     void     acquireIdleSleepAssertionIfNeeded();
     void     releaseIdleSleepAssertion();
     static void uclkWatchdogTrampoline(OSObject *target, IOTimerEventSource *sender);
@@ -355,6 +358,7 @@ private:
     bool                        fRegisteredPmChild { false };
     uint32_t                    fPowerState   { 2u };
     uint32_t                    fConnPower    { 1u };
+    bool                        fSleepNotified { false };
     bool                        fDdcAttached  { false };
     rdna4aux::ActiveOutput      fActiveOutput {};
     rdna4aux::DpcdCaps          fDpcdCaps     {};
@@ -364,6 +368,7 @@ private:
     rdna4dpms::DpSavedState     fDpmsSavedDp  {};
     rdna4dpms::HdmiSavedState   fDpmsSavedHdmi {};
     rdna4hdmiauto::HdmiSinkCaps fHdmiCaps     {};
+    rdna4dppp::DpDualModeCaps   fDpDualMode   {};
     rdna4hdmiauto::ScdcProbe    fScdcProbe    {};
     rdna4hdmi::HdmiPriorLink    fHdmiPrior    {};
     rdna4dcn::AudioRuntimeState fAudio        {};

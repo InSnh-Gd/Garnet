@@ -48,6 +48,7 @@ void     rdna4disp_shutdown(void);
 
 // State queries, VBL wakeup, scanout-retire wait, and pipe refresh helpers.
 bool     rdna4disp_refresh_pipes(void);
+void     rdna4disp_refresh_pipes_async(void);
 bool     rdna4disp_pipe_adopted(void);
 bool     rdna4disp_is_armed(void);
 bool     rdna4disp_ws_rearm_pending(void);

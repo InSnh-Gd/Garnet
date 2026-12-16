@@ -375,7 +375,7 @@ static int fake_radv_grnt_probe_call(void *ctx, uint32_t sel,
         s->hello_calls++;
         if (sout && nsout && *nsout >= 4u) {
             sout[0] = (uint64_t)GM_GRNT_ABI_VERSION | (UINT64_C(2) << 16);
-            sout[1] = 1u;
+            sout[1] = GM_GRNT_MIN_KEXT_BUILD;
             sout[2] = 64u;
             sout[3] = 1u;
             *nsout = 4u;

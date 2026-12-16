@@ -1742,6 +1742,31 @@ void primaryHpdShutdown() {
     __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
 }
 
+void s3ResetHwIrqCache(GarnetDriver *owner) {
+    // D3cold / BACO resets all DCN VBL/HPD IRQ enable & routing registers to 0.
+    // Clear software enable caches so post-S3 primaryVblIrqSet / primaryHpdIrqSet
+    // / secondaryVblIrqSet reprogram hardware unconditionally instead of early-returning.
+    __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcn.secondaryVblMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcn.primaryHpdEnabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcn.primaryHpdMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcn.irqAckRecoveryMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    rdna4vbl::reset_storm(gDcn.primaryVblStorm);
+    for (uint32_t p = 0u; p < DCN41_NUM_PIPES; ++p) {
+        rdna4vbl::reset_storm(gDcn.secondaryVblStorm[p]);
+    }
+    for (uint32_t h = 0u; h < DCN41_NUM_HPD; ++h) {
+        rdna4hpd::reset_hpd_storm(gDcn.primaryHpdStorm[h]);
+    }
+    if (owner && __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+        const auto *dev = owner->deviceContext();
+        if (dev && dev->vramMcBase != 0ull && owner->bar0Limit != 0ull) {
+            (void)dcn41_dev_set_scanout_window(&gDcn.d, dev->vramMcBase, owner->bar0Limit);
+        }
+    }
+}
+
 void primaryVblShutdown() {
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
     primaryHpdShutdown();

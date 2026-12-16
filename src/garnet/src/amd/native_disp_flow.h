@@ -476,7 +476,8 @@ inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak
         bool     active          = false;
         uint32_t dispIdx         = 0u;
         uint32_t otg             = 0u;
-        uint32_t hubp            = 0u;
+        uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
+        uint32_t nHubps          = 1u;
         uint64_t fallbackMc      = 0ull;
         uint32_t fallbackPitchPx = 0u;
         uint32_t fallbackFmt     = 0u;
@@ -491,7 +492,7 @@ inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak
             active          = sl.vramActive;
             dispIdx         = sl.dispIdx;
             otg             = sl.otg;
-            hubp            = sl.hubp;
+            nHubps          = pipe_slot_hubps(sl, hubps);
             fallbackMc      = sl.fallbackMc;
             fallbackPitchPx = sl.fallbackPitchPx;
             fallbackFmt     = sl.fallbackFmt;
@@ -508,13 +509,13 @@ inline void flip_teardown_flow(E &e, bool restoreHw, bool syncRelease, bool leak
         bool slotLeak = leak;
         if (active && restoreHw && fallbackMc != 0ull) {
             if (syncRelease) {
-                if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
+                if (!e.restore_pipe_fallback(dispIdx, otg, hubps, nHubps,
                                              fallbackMc, fallbackPitchPx,
                                              fallbackFmt)) {
                     slotLeak = true;
                 }
             } else {
-                e.defer_restore_fallback(dispIdx, otg, hubp,
+                e.defer_restore_fallback(dispIdx, otg, hubps, nHubps,
                                          fallbackMc, fallbackPitchPx,
                                          fallbackFmt);
             }
@@ -537,7 +538,8 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
         ReleaseBatch rel         {};
         bool     active          = false;
         uint32_t otg             = 0u;
-        uint32_t hubp            = 0u;
+        uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
+        uint32_t nHubps          = 1u;
         uint64_t fallbackMc      = 0ull;
         uint32_t fallbackPitchPx = 0u;
         uint32_t fallbackFmt     = 0u;
@@ -551,7 +553,7 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
             sl.dispIdx == dispIdx) {
             active          = sl.vramActive;
             otg             = sl.otg;
-            hubp            = sl.hubp;
+            nHubps          = pipe_slot_hubps(sl, hubps);
             fallbackMc      = sl.fallbackMc;
             fallbackPitchPx = sl.fallbackPitchPx;
             fallbackFmt     = sl.fallbackFmt;
@@ -574,13 +576,13 @@ inline void flip_teardown_disp_flow(E &e, uint32_t dispIdx, bool restoreHw, bool
             }
         }
         if (active && restoreHw && fallbackMc != 0ull) {
-            if (!e.restore_pipe_fallback(dispIdx, otg, hubp,
+            if (!e.restore_pipe_fallback(dispIdx, otg, hubps, nHubps,
                                          fallbackMc, fallbackPitchPx,
                                          fallbackFmt)) {
                 slotLeak = true;
             } else if ((hasVmMapped || rel.count != 0u) && !slotLeak &&
-                       !e.wait_fallback_latched(hubp, fallbackMc)) {
-                // Fail closed: never unmap VMID 15 PTBs or free BOs until HUBP latches VMID 0 fallback.
+                       !e.wait_fallback_latched(hubps, nHubps, fallbackMc)) {
+                // Fail closed: never unmap VMID 15 PTBs or free BOs until ALL active HUBPs latch VMID 0 fallback.
                 slotLeak = true;
             }
         }
@@ -779,7 +781,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         bool     allowHw         { false };
         uint32_t dispIdx         { 0u };
         uint32_t otg             { 0u };
-        uint32_t hubp            { 0u };
+        uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
+        uint32_t nHubps          { 1u };
         uint64_t fallbackMc      { 0ull };
         uint32_t fallbackPitchPx { 0u };
         uint32_t fallbackFmt     { 0u };
@@ -787,7 +790,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             if (!armed) return;
             if (dispIdx == 0u) env.set_disp_flip_owned(false);
             if (allowHw && fallbackMc != 0ull) {
-                (void)env.restore_pipe_fallback(dispIdx, otg, hubp, fallbackMc,
+                (void)env.restore_pipe_fallback(dispIdx, otg, hubps, nHubps, fallbackMc,
                                                 fallbackPitchPx, fallbackFmt);
             }
         }
@@ -798,24 +801,28 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
     if (e.vram_flip_on()) {
         const int slotIdx = e.flip_slot(pipe);
         bool needPoll = false;
-        uint32_t pollHubp = 0u;
+        uint32_t pollHubps[kMaxSlotHubps] { 0u, 0u };
+        uint32_t pollNHubps = 1u;
         uint32_t pollOtg = 0u;
         uint64_t pollExpMc = 0ull;
         if (slotIdx >= 0) {
             e.flip_lock();
             const PipeFlipSlot &sl = e.flips().s[slotIdx];
-            needPoll  = sl.flipPending || sl.retireCount != 0u || sl.quarantineCount != 0u;
-            pollHubp  = sl.hubp;
-            pollOtg   = sl.otg;
-            pollExpMc = sl.pendingMc;
+            needPoll   = sl.flipPending || sl.retireCount != 0u || sl.quarantineCount != 0u;
+            pollNHubps = pipe_slot_hubps(sl, pollHubps);
+            pollOtg    = sl.otg;
+            pollExpMc  = sl.pendingMc;
             e.flip_unlock();
         }
         bool pollOk = false, hwLatched = false;
         uint64_t earliestMc = 0ull;
+        uint64_t earliestMcs[kMaxSlotHubps] {};
+        uint32_t nEarliest = 0u;
         bool hasPollFrame = false;
         uint32_t pollFrame = 0u;
         if (needPoll) {
-            pollOk = e.poll_flip_status(pollHubp, pollExpMc, &hwLatched, &earliestMc);
+            pollOk = e.poll_flip_status_multi(pollHubps, pollNHubps, pollExpMc,
+                                              &hwLatched, &earliestMc, earliestMcs, &nEarliest);
             hasPollFrame = e.sample_otg_frame_count(pollOtg, &pollFrame);
         }
 
@@ -878,7 +885,8 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
 
         if (vr == kVfAdmit && slotIdx >= 0) {
             bool needLatchWait = false;
-            uint32_t waitHubp = 0u;
+            uint32_t waitHubps[kMaxSlotHubps] { 0u, 0u };
+            uint32_t waitNHubps = 1u;
             uint32_t waitOtg = 0u;
             uint64_t waitExpMc = 0ull;
 
@@ -886,21 +894,22 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             PipeFlipTable &ft = e.flips();
             pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
                                   /*forceRelease=*/false, false, rel, &timedOut, &quarantined,
-                                  hasPollFrame, pollFrame);
+                                  hasPollFrame, pollFrame, earliestMcs, nEarliest);
             if (timedOut) ++ft.txnTimeouts;
             ft.boQuarantined += quarantined;
             ft.boRetired += rel.count;
             needLatchWait = pipe_flip_needs_latch_wait(ft.s[slotIdx], bo.boToken);
             if (needLatchWait) {
-                waitHubp  = ft.s[slotIdx].hubp;
-                waitOtg   = ft.s[slotIdx].otg;
-                waitExpMc = ft.s[slotIdx].pendingMc;
+                waitNHubps = pipe_slot_hubps(ft.s[slotIdx], waitHubps);
+                waitOtg    = ft.s[slotIdx].otg;
+                waitExpMc  = ft.s[slotIdx].pendingMc;
             }
             canCommit = pipe_flip_can_commit(ft.s[slotIdx], bo.boToken);
             e.flip_unlock();
 
-            if (needLatchWait && e.wait_pending_flip_latched(pipe, waitHubp, waitOtg, waitExpMc)) {
-                pollOk = e.poll_flip_status(waitHubp, waitExpMc, &hwLatched, &earliestMc);
+            if (needLatchWait && e.wait_pending_flip_latched(pipe, waitHubps, waitNHubps, waitOtg, waitExpMc)) {
+                pollOk = e.poll_flip_status_multi(waitHubps, waitNHubps, waitExpMc,
+                                                  &hwLatched, &earliestMc, earliestMcs, &nEarliest);
                 hasPollFrame = e.sample_otg_frame_count(waitOtg, &pollFrame);
                 nowNs = e.now_ns();
                 bool timedOut2 = false;
@@ -910,7 +919,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 e.flip_lock();
                 pipe_flip_poll_retire(ft.s[slotIdx], pollOk, hwLatched, earliestMc, nowNs,
                                       /*forceRelease=*/false, false, rel, &timedOut2, &quarantined2,
-                                      hasPollFrame, pollFrame);
+                                      hasPollFrame, pollFrame, earliestMcs, nEarliest);
                 if (timedOut2) ++ft.txnTimeouts;
                 ft.boQuarantined += quarantined2;
                 ft.boRetired += (rel.count - relBefore);
@@ -959,7 +968,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
             (void)pipe_flip_commit_vram(ft.s[slotIdx], bo.boToken, flipAddr, hw.fallbackMc,
                                         hw.hubps[0], hw.otg, hw.dispIdx, txn, nowNs, &dupBoToDrop,
                                         hw.fallbackPitchPx, hw.fallbackFmt, mappedDispVm, &dupVmMapped,
-                                        hasStartFrame, startFrame);
+                                        hasStartFrame, startFrame, hw.hubps, hw.nHubps);
             ++ft.vramFlips;
             if (dupBoToDrop != 0ull) ++ft.vramSameBo;
             e.flip_unlock();
@@ -1002,7 +1011,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 quarantined = 0u;
                 pipe_flip_poll_retire(sl, pollOk, hwLatched, earliestMc, nowNs,
                                       /*forceRelease=*/false, false, rel, &timedOut, &quarantined,
-                                      hasPollFrame, pollFrame);
+                                      hasPollFrame, pollFrame, earliestMcs, nEarliest);
                 if (timedOut) ++ft.txnTimeouts;
                 ft.boQuarantined += quarantined;
                 ft.boRetired += rel.count;
@@ -1018,7 +1027,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 fbRestore.armed           = true;
                 fbRestore.dispIdx         = sl.dispIdx;
                 fbRestore.otg             = sl.otg;
-                fbRestore.hubp            = sl.hubp;
+                fbRestore.nHubps          = pipe_slot_hubps(sl, fbRestore.hubps);
                 fbRestore.fallbackMc      = (gotHw && hw.fallbackMc != 0ull) ? hw.fallbackMc : sl.fallbackMc;
                 fbRestore.fallbackPitchPx = (gotHw && hw.fallbackPitchPx != 0u) ? hw.fallbackPitchPx : sl.fallbackPitchPx;
                 fbRestore.fallbackFmt     = (sl.fallbackFmt != 0u) ? sl.fallbackFmt : (gotHw ? hw.fallbackFmt : 0u);
@@ -1279,13 +1288,14 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
     if (slotIdx < 0) return iscomplete_result();
 
     bool needPoll = false;
-    uint32_t hubp = 0u;
+    uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
+    uint32_t nHubps = 1u;
     uint32_t otg = 0u;
     uint64_t expMc = 0ull;
     e.flip_lock();
     const PipeFlipSlot &sl0 = e.flips().s[slotIdx];
     needPoll = sl0.flipPending || sl0.retireCount != 0u || sl0.quarantineCount != 0u;
-    hubp     = sl0.hubp;
+    nHubps   = pipe_slot_hubps(sl0, hubps);
     otg      = sl0.otg;
     expMc    = sl0.pendingMc;
     e.flip_unlock();
@@ -1294,7 +1304,11 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
 
     bool hwLatched = false;
     uint64_t earliestMc = 0ull;
-    const bool pollOk      = e.poll_flip_status(hubp, expMc, &hwLatched, &earliestMc);
+    uint64_t earliestMcs[kMaxSlotHubps] {};
+    uint32_t nEarliest = 0u;
+    const bool pollOk      = e.poll_flip_status_multi(hubps, nHubps, expMc,
+                                                      &hwLatched, &earliestMc,
+                                                      earliestMcs, &nEarliest);
     uint32_t curFrame      = 0u;
     const bool hasCurFrame = e.sample_otg_frame_count(otg, &curFrame);
     const bool armed       = e.armed();
@@ -1313,7 +1327,7 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
     const bool wasDisp0Active = sl.vramActive && sl.dispIdx == 0u;
     const uint64_t done = pipe_flip_is_complete(
         sl, txn, armed, hung, transBusy, pollOk, hwLatched, earliestMc, nowNs, rel,
-        &timedOut, &quarantined, hasCurFrame, curFrame);
+        &timedOut, &quarantined, hasCurFrame, curFrame, earliestMcs, nEarliest);
     if (wasDisp0Active && !sl.vramActive) clearDisp0Owned = true;
     if (done == 0ull) ++ft.txnWaits;
     if (timedOut) ++ft.txnTimeouts;

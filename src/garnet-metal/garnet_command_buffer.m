@@ -417,6 +417,34 @@ static inline void gm_cb_begin_encode_tracking(RDNA4CommandBuffer *cb) {
     }
 }
 
+static void gm_cb_retain_unresolved(id obj) {
+    if (!obj) return;
+    static NSMutableArray *g_unresolvedCbs = nil;
+    static pthread_mutex_t g_uMu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&g_uMu);
+    if (!g_unresolvedCbs) g_unresolvedCbs = [NSMutableArray array];
+    [g_unresolvedCbs addObject:obj];
+    pthread_mutex_unlock(&g_uMu);
+}
+
+static void gm_cb_handle_unresolved_ios_timeout(RDNA4CommandBuffer *cb, VkResult fault) {
+    if (!cb) return;
+    cb->_gpuRetireUnresolved = YES;
+    bool seqnoHung = false, seqnoPoisoned = false;
+    if (RDNA4R.seqnoPage.attached) {
+        (void)gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &seqnoHung, &seqnoPoisoned);
+    }
+    const bool alreadyQuarantined =
+        gm_vk_is_quarantined(&RDNA4R.coreDev) || (fault == VK_ERROR_DEVICE_LOST);
+    if (gm_cb_should_quarantine_device_on_ios_timeout(alreadyQuarantined,
+                                                      RDNA4R.seqnoPage.attached,
+                                                      seqnoHung)) {
+        rdna4_quarantine(cb, (fault == VK_ERROR_DEVICE_LOST) ? fault : VK_ERROR_DEVICE_LOST);
+    } else {
+        gm_cb_retain_unresolved(cb);
+    }
+}
+
 static inline void gm_cb_end_encode_tracking(RDNA4CommandBuffer *cb, BOOL abandoned) {
     if (!cb) return;
     if (atomic_exchange_explicit(&cb->_activeEncodeTracked, false, memory_order_acq_rel)) {
@@ -1287,6 +1315,13 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 - (void)rdna4AddExternalTimelineWait:(VkSemaphore)sem value:(uint64_t)val stage:(VkPipelineStageFlags)stage {
     if (sem == VK_NULL_HANDLE || val == 0ull) return;
+    if (RDNA4R.ok && RDNA4R.coreDev.vk.get_semaphore_counter_value) {
+        uint64_t curVal = 0ull;
+        if (RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, sem, &curVal) == VK_SUCCESS &&
+            curVal >= val) {
+            return;
+        }
+    }
     if (gm_cb_add_ext_timeline_wait(&_core, sem, val, stage)) return;
     /* Overflow past GM_CB_MAX_EXT_WAITS (5): fail closed with synchronous wait. */
     if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
@@ -1849,7 +1884,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         return YES;
     }
     _gpuRetireUnresolved = YES;
-    if (_hasIOSWritebacks || _hasIOSUploads || wr == VK_ERROR_DEVICE_LOST) {
+    if (_hasIOSWritebacks || _hasIOSUploads) {
+        gm_cb_handle_unresolved_ios_timeout(self, wr);
+    } else if (wr == VK_ERROR_DEVICE_LOST) {
         rdna4_quarantine(self, wr);
     } else if (RDNA4R.seqnoPage.attached) {
         bool hung = false, poisoned = false;
@@ -2743,8 +2780,7 @@ static int gm_cb_wait_radv_seg(void *ctx, uint64_t wait_token) {
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
     } else if (sc && (sc->cb->_hasIOSWritebacks || sc->cb->_hasIOSUploads)) {
-        sc->cb->_gpuRetireUnresolved = YES;
-        rdna4_quarantine(sc->cb, wr);
+        gm_cb_handle_unresolved_ios_timeout(sc->cb, wr);
     } else if (vk->destroy_fence) {
         vk->destroy_fence(RDNA4R.dev, fence, NULL);
     }
@@ -3607,8 +3643,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         }
     }
     if (!gpuDone && hasSurfaceTransfers) {
-        _gpuRetireUnresolved = YES;
-        rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
+        gm_cb_handle_unresolved_ios_timeout(self, VK_TIMEOUT);
         [self rdna4Fail:rdna4_err(52, @"IOSurface GPU transfer did not retire")];
     }
     pthread_mutex_lock(&_retireMu);

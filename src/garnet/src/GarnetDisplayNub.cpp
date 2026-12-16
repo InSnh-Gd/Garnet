@@ -1206,10 +1206,11 @@ uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked(bool allowDualDsc,
 	uint64_t bwBps = 0ULL;
 	bool dscCap = false;
 	const bool allowHdmiFrl = rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady();
+	const bool allowHdmiY420 = rdna4dcn::hdmiY420LatchedOn();
 	rdna4fbprimary::hdmiFrlTimingLimits(
 	    fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz, allowHdmiFrl,
 	    /*allowDsc=*/allowHdmiFrl, /*allowDualDsc=*/allowHdmiFrl && allowDualDsc,
-	    &maxPclk, &bwBps, &dscCap);
+	    &maxPclk, &bwBps, &dscCap, allowHdmiY420);
 	if (outBwBps) *outBwBps = bwBps;
 	if (outDscCap) *outDscCap = dscCap;
 	return (maxPclk >= fSnap.pixHz) ? maxPclk : fSnap.pixHz;
@@ -1505,6 +1506,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		uint8_t bpcCap = 10u;
 		bool wantHdr = false;
 		bool noOp = false;
+		bool modeIdChanged = false;
+		bool cursorDimsChanged = false;
 		uint32_t targetRot = 0u;
 		uint32_t prevRot = 0u;
 		bool targetVrr = false;
@@ -1531,6 +1534,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			IOFree(edidCopy, kEdidBufBytes);
 			return kIOReturnBadArgument;
 		}
+		rdna4edidmodes::DetailedTiming curTiming {};
+		const bool sameTiming =
+		    (req->modeId == fCurrentMode) ||
+		    (rdna4fbprimary::modeForId(*fModes, fCurrentMode, &curTiming) &&
+		     rdna4fbprimary::same_physical_timing(target, curTiming));
 		rdna4fbprimary::InstalledMode targetInstalled {};
 		if (rdna4fbprimary::installedModeForId(*fModes, req->modeId, &targetInstalled)) {
 			targetRot = fRotateAllowed ? targetInstalled.rotateFlags() : 0u;
@@ -1541,8 +1549,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		          rdna4fbprimary::hdr10_preconditions_met(
 		              fHdrAdvOn && fHdr10Gate, fCtaCaps, 10u, req->depth,
 		              rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) || fHdrRequested);
-		if (req->modeId == fCurrentMode && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
+		if (sameTiming && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
 			noOp = true;
+			modeIdChanged = (req->modeId != fCurrentMode);
+			const uint64_t prevDims = __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE);
+			fCurrentMode = req->modeId;
 			rotChanged = (targetRot != fTransform);
 			vrrModeChanged = (targetVrr != fVrrModeEnabled);
 			if (rotChanged) {
@@ -1556,6 +1567,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			if (vrrModeChanged) {
 				fVrrModeEnabled = targetVrr;
 			}
+			publishCursorModeDimsLocked();
+			cursorDimsChanged = (__atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE) != prevDims);
 		} else {
 			owner = fOwner;
 			owner->retain();
@@ -1575,10 +1588,15 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				publishTransformProperties(fbForProps, targetRot);
 				if (targetRot != 0u) suspendCursorForRotation();
 				else if (prevRot != 0u) restoreCursorAfterRotation();
+			} else if (cursorDimsChanged && targetRot == 0u) {
+				reprogramCursorAfterModeset();
 			}
 			if (fbForProps) fbForProps->release();
 			if (vrrModeChanged) {
 				syncSecondaryVrr();
+			}
+			if (modeIdChanged || rotChanged) {
+				rdna4disp_on_mode_change();
 			}
 			return kIOReturnSuccess;
 		}
@@ -2529,12 +2547,16 @@ void GarnetDisplayNub::disableCursorHwLocked(GarnetDriver *driver, uint32_t otg,
 	const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
 	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
 	                             : rdna4aux::kDefaultDmuSeg2Base;
+	const uint32_t dmuSeg3 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 3)
+	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 3)
+	                             : rdna4cursor::kDefaultDmuSeg3Base;
 	rdna4_display_fast_txn txn(false, getRegistryEntryID());
 	if (!txn.ok) return;
 	struct CursorMmioCtx {
 		GarnetDriver *drv;
 		uint32_t      seg2;
-	} mmioCtx { driver, dmuSeg2 };
+		uint32_t      seg3;
+	} mmioCtx { driver, dmuSeg2, dmuSeg3 };
 	rdna4cursor::CursorHw hw {};
 	hw.cookie = &mmioCtx;
 	hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
@@ -2548,8 +2570,17 @@ void GarnetDisplayNub::disableCursorHwLocked(GarnetDriver *driver, uint32_t otg,
 		return true;
 	};
 	hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+	hw.rdSeg3 = [](void *c, uint32_t seg3Off) -> uint32_t {
+		const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+		return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg3 + seg3Off) : 0xFFFFFFFFu;
+	};
+	hw.wrSeg3 = [](void *c, uint32_t seg3Off, uint32_t val) -> bool {
+		const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+		if (!ctx || !ctx->drv) return false;
+		ctx->drv->mmioWrite32(ctx->seg3 + seg3Off, val);
+		return true;
+	};
 	fCursorOdmVisMask = 0u;
-	rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
 	(void)rdna4cursor::disable_cursor_plane_pipes(hw, otg, hubp, partnerHubp);
 }
 
@@ -2657,6 +2688,9 @@ bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilit
 	const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
 	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
 	                             : rdna4aux::kDefaultDmuSeg2Base;
+	const uint32_t dmuSeg3 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 3)
+	                             ? dev->ip.getBase(amdgpu::IPBlock::DMU, 3)
+	                             : rdna4cursor::kDefaultDmuSeg3Base;
 
 	bool ok = false;
 	rdna4_display_fast_txn txn(false, getRegistryEntryID());
@@ -2664,7 +2698,8 @@ bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilit
 		struct CursorMmioCtx {
 			GarnetDriver *drv;
 			uint32_t      seg2;
-		} mmioCtx { drv, dmuSeg2 };
+			uint32_t      seg3;
+		} mmioCtx { drv, dmuSeg2, dmuSeg3 };
 		rdna4cursor::CursorHw hw {};
 		hw.cookie = &mmioCtx;
 		hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
@@ -2678,6 +2713,16 @@ bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilit
 			return true;
 		};
 		hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+		hw.rdSeg3 = [](void *c, uint32_t seg3Off) -> uint32_t {
+			const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+			return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg3 + seg3Off) : 0xFFFFFFFFu;
+		};
+		hw.wrSeg3 = [](void *c, uint32_t seg3Off, uint32_t val) -> bool {
+			const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+			if (!ctx || !ctx->drv) return false;
+			ctx->drv->mmioWrite32(ctx->seg3 + seg3Off, val);
+			return true;
+		};
 
 		int32_t physX = fCursorX;
 		int32_t physY = fCursorY;
@@ -2705,13 +2750,12 @@ bool GarnetDisplayNub::programCursorHardwareLocked(bool moveOnly, bool visibilit
 		cfg.enabled      = fCursorVisible;
 
 		if (moveOnly && !fCursorNeedsProgram) {
-			rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
 			ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged, &fCursorOdmVisMask);
 		} else {
 			fCursorOdmVisMask = 0u;
 			amdgpu::storeFence();
 			(void)amdgpu::gmc_hdp_flush(*dev);
-			rdna4dcn::ScopedOtgUpdateLock otgLock(otg);
+			rdna4dcn::ScopedOtgUpdateLock otgLock(otg, rdna4cursor::cursor_program_needs_otg_lock(hw, cfg));
 			ok = rdna4cursor::program_cursor_plane(hw, cfg, &fCursorOdmVisMask);
 			if (ok) {
 				fCursorProgrammedSlot = fCursorActiveSlot;
@@ -3878,7 +3922,12 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 
 	nub->PMinit();
 	nub->fPmInited = true;
-	pci->joinPMtree(nub);
+	// Under garnet-s3=1, parent secondary display nubs under GarnetDriver so all
+	// GarnetFramebuffers power down before GarnetDriver::setPowerState(0) and wake
+	// after GarnetDriver::setPowerState(1).
+	if (!owner->registerFramebufferPowerChild(nub)) {
+		pci->joinPMtree(nub);
+	}
 	(void)nub->registerPowerDriver(nub, gNubPowerStates, 2);
 	(void)nub->changePowerStateTo(1ul);
 

@@ -57,6 +57,10 @@ void display_vm_evict_vram_bo(uint64_t boToken, bool leak);
 // Reads MMVM_L2_PROTECTION_FAULT_STATUS for live dcnstate diagnostics (0 if unavailable).
 uint32_t display_vm_read_mmhub_fault_status();
 
+// Rebuilds VRAM-resident VMID 15 root PT + active slot PTBs and reprograms
+// MMHUB/DCN CONTEXT15 + VMID 15 TLB after D3cold / BACO reset. Fails closed on error.
+bool display_vm_s3_resume(BringupContext &ctx);
+
 // Tears down all active VMID 15 display mappings and disables MMVM/DCN CONTEXT15.
 // Must be called strictly AFTER all HUBPs have reverted to VMID 0 (S3 suspend / shutdown).
 void display_vm_teardown(bool leak);

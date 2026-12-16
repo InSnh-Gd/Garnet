@@ -125,25 +125,62 @@ kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t p
         return kIOReturnNoDevice;
     }
 
+    // Drain any in-flight DALSMC/DMUB response briefly before refusing on preResp == 0.
+    // Fast spin-poll (10 us x 100 = 1 ms) avoids macOS IOSleep(1) timer-coalescing stalls.
     m.preResp = RREG32(dev, respReg);
+    if (m.preResp == 0u) {
+        constexpr uint64_t kPreDrainBudgetUs = 50000ull;
+        const uint64_t drainStart = now_us();
+        uint32_t drainIter = 0u;
+        while (m.preResp == 0u) {
+            const uint64_t now = now_us();
+            if (now - drainStart >= kPreDrainBudgetUs) break;
+            if (deadlineUs != 0ull && now >= deadlineUs) break;
+            if (drainIter < 100u) {
+                IODelay(10u);
+            } else {
+                IOSleep(1u);
+            }
+            ++drainIter;
+            m.preResp = RREG32(dev, respReg);
+        }
+    }
     if (resp_pre_check(m.preResp) != kAllow) {
         m.refuse = kRefRespZero;
         return kIOReturnNotReady;
     }
 
     const uint64_t t0 = now_us();
-    WREG32(dev, respReg, 0u);
-    WREG32(dev, argReg,  param);
-    WREG32(dev, msgReg,  msg);
-
     uint32_t resp = 0u;
-    while (true) {
-        resp = RREG32(dev, respReg);
-        if (resp != 0u) break;
+    constexpr uint32_t kMaxBusyRetries = 3u;
+    for (uint32_t attempt = 0u; attempt <= kMaxBusyRetries; ++attempt) {
+        WREG32(dev, respReg, 0u);
+        WREG32(dev, argReg,  param);
+        WREG32(dev, msgReg,  msg);
+
+        resp = 0u;
+        uint32_t pollIter = 0u;
+        while (true) {
+            resp = RREG32(dev, respReg);
+            if (resp != 0u) break;
+            const uint64_t now = now_us();
+            if (now - t0 >= kRespWaitUs) break;
+            if (deadlineUs != 0ull && now >= deadlineUs) break;
+            if (pollIter < 100u) {
+                IODelay(10u);
+            } else {
+                IOSleep(1u);
+            }
+            ++pollIter;
+        }
+        if (resp != kRespRejectedBusy || attempt == kMaxBusyRetries) {
+            break;
+        }
         const uint64_t now = now_us();
-        if (now - t0 >= kRespWaitUs) break;
-        if (deadlineUs != 0ull && now >= deadlineUs) break;
-        IOSleep(1);
+        if (now - t0 >= kRespWaitUs || (deadlineUs != 0ull && now >= deadlineUs)) {
+            break;
+        }
+        IOSleep(2u);
     }
 
     m.resp = resp;
@@ -443,9 +480,6 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
         DAL_LOG("set_clocks: refused (garnet-dalsmc=0) req disp=%u dpp=%u kHz", dispClkKhz, dppClkKhz);
         return kIOReturnNotPermitted;
     }
-    if (__atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u) {
-        return kIOReturnNotReady;
-    }
 
     uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
     resolve_mailbox_regs(dev, argReg, respReg, msgReg);
@@ -481,6 +515,8 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
     }
 
     // DCN 4.01 clk_mgr order: raise DISPCLK (clk 6) before DPPCLK (clk 7).
+    // Never latch experiment-only gLatched on a runtime modeset timeout so transient
+    // PMFW busy windows cannot permanently brick future DP/HDMI modesets for the boot.
     const uint32_t clks[2] = { kClkDispclk, kClkDppclk };
     const uint32_t reqMhz[2] = { dispMhz, dppMhz };
     for (uint32_t i = 0u; i < 2u; ++i) {
@@ -488,13 +524,13 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
         const kern_return_t rc = raw_send_locked(
             dev, kMsgSetHardMinByFreq, param_hardmin(clks[i], reqMhz[i]), deadlineUs, m);
         if (rc == kIOReturnTimeout) {
-            __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
-            DAL_LOG("set_clocks: mailbox timeout clk=%u mhz=%u", clks[i], reqMhz[i]);
+            DAL_LOG("set_clocks: mailbox timeout clk=%u mhz=%u preResp=0x%x us=%u",
+                    clks[i], reqMhz[i], m.preResp, m.us);
             return rc;
         }
         if (rc != kIOReturnSuccess) {
-            DAL_LOG("set_clocks: DALSMC rejected clk=%u mhz=%u resp=0x%x (%s)",
-                    clks[i], reqMhz[i], m.resp, resp_name(m.resp));
+            DAL_LOG("set_clocks: DALSMC rejected clk=%u mhz=%u preResp=0x%x resp=0x%x (%s)",
+                    clks[i], reqMhz[i], m.preResp, m.resp, resp_name(m.resp));
             return rc;
         }
     }
@@ -502,16 +538,31 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
     const uint32_t wantMask = (1u << kClkDispclk) | (1u << kClkDppclk);
     const uint64_t pollStart = now_us();
     constexpr uint64_t kSetClocksPollUs = 200000ull;
+    uint32_t hmPollIter = 0u;
     while (now_us() - pollStart < kSetClocksPollUs) {
         DalMsg pm {};
         const kern_return_t prc = raw_send_locked(dev, kMsgReturnHardMinStatus, 0u, deadlineUs, pm);
         if (prc == kIOReturnTimeout) {
-            __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
+            Decoded afterTo {};
+            if (read_display_clocks(dev, &afterTo) &&
+                afterTo.dispKhz >= dispClkKhz && afterTo.dppKhz >= dppClkKhz) {
+                if (afterOut) *afterOut = afterTo;
+                DAL_LOG("set_clocks: ReturnHardMinStatus timeout but live DFS satisfied disp=%u dpp=%u kHz",
+                        afterTo.dispKhz, afterTo.dppKhz);
+                return kIOReturnSuccess;
+            }
+            DAL_LOG("set_clocks: ReturnHardMinStatus timeout req disp=%u dpp=%u MHz actual disp=%u dpp=%u kHz",
+                    dispMhz, dppMhz, afterTo.dispKhz, afterTo.dppKhz);
             return prc;
         }
         if (prc != kIOReturnSuccess) break;
         if ((pm.arg & wantMask) == wantMask) break;
-        IOSleep(2u);
+        if (hmPollIter < 20u) {
+            IODelay(50u);
+        } else {
+            IOSleep(2u);
+        }
+        ++hmPollIter;
     }
 
     Decoded after {};

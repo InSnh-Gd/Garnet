@@ -260,12 +260,16 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
         const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
                                      ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
                                      : rdna4aux::kDefaultDmuSeg2Base;
+        const uint32_t dmuSeg3 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 3)
+                                     ? dev->ip.getBase(amdgpu::IPBlock::DMU, 3)
+                                     : rdna4cursor::kDefaultDmuSeg3Base;
         rdna4_display_fast_txn txn(false, getRegistryEntryID());
         if (txn.ok) {
             struct CursorMmioCtx {
                 GarnetDriver *drv;
                 uint32_t      seg2;
-            } mmioCtx { drv, dmuSeg2 };
+                uint32_t      seg3;
+            } mmioCtx { drv, dmuSeg2, dmuSeg3 };
             rdna4cursor::CursorHw hw {};
             hw.cookie = &mmioCtx;
             hw.rdSeg2 = [](void *c, uint32_t seg2Off) -> uint32_t {
@@ -279,6 +283,16 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
                 return true;
             };
             hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+            hw.rdSeg3 = [](void *c, uint32_t seg3Off) -> uint32_t {
+                const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+                return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg3 + seg3Off) : 0xFFFFFFFFu;
+            };
+            hw.wrSeg3 = [](void *c, uint32_t seg3Off, uint32_t val) -> bool {
+                const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+                if (!ctx || !ctx->drv) return false;
+                ctx->drv->mmioWrite32(ctx->seg3 + seg3Off, val);
+                return true;
+            };
             const uint32_t hubp = resolve_cursor_hubp(drv, dmuSeg2, pipe);
             if (hubp < rdna4cursor::kCursorMaxPipes) {
                 rdna4cursor::CursorPlaneConfig cfg {};
@@ -287,7 +301,6 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
                 cfg.width   = fCursorW ? fCursorW : 64u;
                 cfg.height  = fCursorH ? fCursorH : 64u;
                 cfg.enabled = false;
-                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 (void)rdna4cursor::move_cursor_plane(hw, cfg, /*visibilityChanged=*/true);
             }
         }
@@ -298,7 +311,9 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
 void AMDGarnetPrimaryFramebuffer::suspendCursorForDpms(GarnetDriver *driver) {
     if (!fCursorLock) return;
     IOLockLock(fCursorLock);
-    fDpmsSavedCursorVisible = fCursorVisible;
+    if (!fCursorDpmsSuspended) {
+        fDpmsSavedCursorVisible = fCursorVisible;
+    }
     fCursorDpmsSuspended = true;
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
         disableCursorLocked(driver);
@@ -333,6 +348,10 @@ void AMDGarnetPrimaryFramebuffer::markCursorNeedsProgram() {
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
         fCursorNeedsProgram = true;
+        // Force cursor VRAM re-upload on next reprogramCursorAfterModeset() so
+        // post-D3cold wake restores cached host-RAM cursor pixels into wiped VRAM.
+        fCursorPackedTimingW = 0u;
+        fCursorPackedTimingH = 0u;
     }
     IOLockUnlock(fCursorLock);
 }
@@ -436,6 +455,9 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
     const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
                                  ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
                                  : rdna4aux::kDefaultDmuSeg2Base;
+    const uint32_t dmuSeg3 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 3)
+                                 ? dev->ip.getBase(amdgpu::IPBlock::DMU, 3)
+                                 : rdna4cursor::kDefaultDmuSeg3Base;
 
     bool ok = false;
     rdna4_display_fast_txn txn(false, getRegistryEntryID());
@@ -443,7 +465,8 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
         struct CursorMmioCtx {
             GarnetDriver *drv;
             uint32_t      seg2;
-        } mmioCtx { drv, dmuSeg2 };
+            uint32_t      seg3;
+        } mmioCtx { drv, dmuSeg2, dmuSeg3 };
 
         rdna4cursor::CursorHw hw {};
         hw.cookie = &mmioCtx;
@@ -458,6 +481,16 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             return true;
         };
         hw.delayUs = [](void *, uint32_t us) { IODelay(us); };
+        hw.rdSeg3 = [](void *c, uint32_t seg3Off) -> uint32_t {
+            const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+            return (ctx && ctx->drv) ? ctx->drv->mmioRead32(ctx->seg3 + seg3Off) : 0xFFFFFFFFu;
+        };
+        hw.wrSeg3 = [](void *c, uint32_t seg3Off, uint32_t val) -> bool {
+            const auto *ctx = static_cast<const CursorMmioCtx *>(c);
+            if (!ctx || !ctx->drv) return false;
+            ctx->drv->mmioWrite32(ctx->seg3 + seg3Off, val);
+            return true;
+        };
 
         const uint32_t hubp = resolve_cursor_hubp(drv, dmuSeg2, pipe);
         if (hubp < rdna4cursor::kCursorMaxPipes) {
@@ -487,12 +520,11 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             cfg.enabled   = fCursorVisible;
 
             if (moveOnly && !fCursorNeedsProgram) {
-                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
                 ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
             } else {
                 amdgpu::storeFence();
                 (void)amdgpu::gmc_hdp_flush(*dev);
-                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe);
+                rdna4dcn::ScopedOtgUpdateLock otgLock(pipe, rdna4cursor::cursor_program_needs_otg_lock(hw, cfg));
                 ok = rdna4cursor::program_cursor_plane(hw, cfg);
                 if (ok) {
                     fCursorProgrammedSlot = fCursorActiveSlot;

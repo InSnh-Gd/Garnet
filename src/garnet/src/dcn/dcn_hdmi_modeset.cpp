@@ -9,6 +9,7 @@ namespace rdna4dcn {
 namespace {
 
 volatile uint32_t gFrlOptInLatch = rdna4hdmi::kLatchUnset;
+volatile uint32_t gHdmiY420Latch = rdna4hdmi::kLatchUnset;
 volatile uint32_t gHdmiAllmLatch = rdna4hdmi::kLatchUnset;
 volatile uint32_t gHdmiDscForceLatch = 0xFFFFFFFFu;
 
@@ -206,14 +207,23 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
         return true;
     }
 
-    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor.
-    const uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
-    const uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
-    if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
+    // Validate requested target against DPM ceiling (not un-clamped live DFS quantization).
+    if (audit->maxDispClkKhz > 0u && dispClkKhz > audit->maxDispClkKhz) {
         return false;
     }
-    if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
+    if (audit->maxDppClkKhz > 0u && dppClkKhz > audit->maxDppClkKhz) {
         return false;
+    }
+
+    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor, clamping
+    // DFS divider overshoot above nominal DPM MHz to the DPM ceiling.
+    uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
+    uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+    if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
+        reqDisp = audit->maxDispClkKhz;
+    }
+    if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
+        reqDpp = audit->maxDppClkKhz;
     }
     const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
         *dev, otgIdx, dispClkKhz, dppClkKhz, audit->maxDispClkKhz, audit->maxDppClkKhz);
@@ -260,9 +270,11 @@ void hdmi_scdc_last_err(void *opaque, uint32_t *statusOut, uint32_t *arbOut, uin
     if (swOut) *swOut = audit ? audit->lastScdcSwStatus : 0u;
 }
 
-bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
+bool hdmi_i2c_read_slave_bytes(void *opaque, uint32_t lineIdx, uint8_t slaveAddr7,
+                               uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
     auto *audit = static_cast<HdmiAuditTag *>(opaque);
-    if (!dstBuf || byteLen == 0u || byteLen > RDNA4DR_SCDC_LEN_MAX) {
+    if (!dstBuf || byteLen == 0u || byteLen > RDNA4DR_EDID_BLOCK ||
+        slaveAddr7 == 0u || slaveAddr7 > 0x7Fu) {
         if (audit) {
             audit->lastScdcStatus = RDNA4DR_BAD_ARG;
             audit->lastScdcArb = 0u;
@@ -283,7 +295,7 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
     }
     ScopedHdmiLeaseRelease releaseOnExit(audit ? audit->lease : nullptr);
     ScdcI2cBus bus {};
-    const rdna4dr::DdcResult res = rdna4dr::scdc_read_any_line(bus, lineIdx, offsetByte, byteLen);
+    const rdna4dr::DdcResult res = rdna4dr::i2c_reg_read_any_line(bus, lineIdx, slaveAddr7, offsetByte, byteLen);
     if (audit) {
         audit->lastScdcStatus = res.status;
         audit->lastScdcArb = res.arb;
@@ -296,6 +308,19 @@ bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, ui
         dstBuf[idx] = res.data[idx];
     }
     return true;
+}
+
+bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
+    if (byteLen > RDNA4DR_SCDC_LEN_MAX) {
+        auto *audit = static_cast<HdmiAuditTag *>(opaque);
+        if (audit) {
+            audit->lastScdcStatus = RDNA4DR_BAD_ARG;
+            audit->lastScdcArb = 0u;
+            audit->lastScdcSwStatus = 0u;
+        }
+        return false;
+    }
+    return hdmi_i2c_read_slave_bytes(opaque, lineIdx, static_cast<uint8_t>(RDNA4DR_SCDC_ADDR_W >> 1), offsetByte, dstBuf, byteLen);
 }
 
 static uint32_t scdc_wake_and_arbitrate(ScdcI2cBus &bus, uint32_t setupReg, uint32_t *arbOut) {
@@ -354,9 +379,11 @@ static void scdc_program_speed(ScdcI2cBus &bus, uint32_t speedReg) {
     bus.wr2(speedReg, (prescale << 16) | (2u << 8) | 2u);
 }
 
-bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
+bool hdmi_i2c_write_slave_bytes(void *opaque, uint32_t lineIdx, uint8_t slaveAddr7,
+                                uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
     auto *audit = static_cast<HdmiAuditTag *>(opaque);
-    if (!srcBuf || byteLen == 0u || byteLen > 4u || !rdna4dr_eddc_line_ok(lineIdx) || !dcn_hw_ready()) {
+    if (!srcBuf || byteLen == 0u || byteLen > 4u || slaveAddr7 == 0u || slaveAddr7 > 0x7Fu ||
+        !rdna4dr_eddc_line_ok(lineIdx) || !dcn_hw_ready()) {
         if (audit) {
             audit->lastScdcStatus = dcn_hw_ready() ? RDNA4DR_BAD_ARG : RDNA4DR_NO_DEVICE;
             audit->lastScdcArb = 0u;
@@ -402,12 +429,13 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
         bus.wr2(RDNA4DR_I2C_ARBITRATION, (curArb | RDNA4DR_ARB_SW_USE_REQ) & ~RDNA4DR_ARB_NO_QUEUED_SW_GO);
         scdc_program_speed(bus, speedReg);
 
-        // Single write transaction to SCDC slave address 0x54 (write byte 0xA8).
+        // Single write transaction to 7-bit I2C slave (wire write byte = slaveAddr7 << 1).
+        const uint32_t wireWriteAddr = static_cast<uint32_t>(slaveAddr7) << 1u;
         const uint32_t payloadCount = byteLen + 1u;
         const uint32_t txnDesc = RDNA4DR_TXN_STOP_ON_NACK | RDNA4DR_TXN_START | RDNA4DR_TXN_STOP |
                                  ((payloadCount & 0xFFu) << RDNA4DR_TXN_COUNT_SHIFT);
         bus.wr2(RDNA4DR_I2C_TRANSACTION0, txnDesc);
-        bus.wr2(RDNA4DR_I2C_DATA, RDNA4DR_DATA_INDEX_WRITE | (0xA8u << RDNA4DR_DATA_SHIFT));
+        bus.wr2(RDNA4DR_I2C_DATA, RDNA4DR_DATA_INDEX_WRITE | (wireWriteAddr << RDNA4DR_DATA_SHIFT));
         bus.wr2(RDNA4DR_I2C_DATA, static_cast<uint32_t>(offsetByte) << RDNA4DR_DATA_SHIFT);
         for (uint32_t idx = 0u; idx < byteLen; ++idx) {
             bus.wr2(RDNA4DR_I2C_DATA, static_cast<uint32_t>(srcBuf[idx]) << RDNA4DR_DATA_SHIFT);
@@ -444,7 +472,7 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
     bus.wr2(setupReg, 0u);
     bus.wr2(RDNA4DR_I2C_ARBITRATION, bus.rd(2u, RDNA4DR_I2C_ARBITRATION) | RDNA4DR_ARB_SW_DONE_USING);
     // Confirm DC_I2C_ARBITRATION settles to idle before releasing gDcnI2cLock so back-to-back
-    // SCDC operations never observe a transient SW_BUSY immediately after SW_DONE_USING.
+    // I2C operations never observe a transient SW_BUSY immediately after SW_DONE_USING.
     for (uint32_t settle = 0u; settle < 50u; ++settle) {
         const uint32_t arbAfter = bus.rd(2u, RDNA4DR_I2C_ARBITRATION);
         if (rdna4dr_arb_entry(arbAfter) == 0u) break;
@@ -457,6 +485,10 @@ bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, c
         audit->lastScdcSwStatus = swSnap;
     }
     return finalStatus == RDNA4DR_OK;
+}
+
+bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
+    return hdmi_i2c_write_slave_bytes(opaque, lineIdx, static_cast<uint8_t>(RDNA4DR_SCDC_ADDR_W >> 1), offsetByte, srcBuf, byteLen);
 }
 
 bool hdmi_frl_phy_op(void *opaque, uint32_t action, uint8_t rateCode, uint8_t ffeLevel,
@@ -586,6 +618,26 @@ bool hdmiFrlLatchedOn() {
     return rdna4hdmi::hdmi_frl_latch_is_on(state);
 }
 
+bool hdmiY420LatchedOn() {
+    uint32_t state = __atomic_load_n(&gHdmiY420Latch, __ATOMIC_ACQUIRE);
+    if (state == rdna4hdmi::kLatchUnset) {
+        uint32_t argVal = 1u;
+        const bool hasArg = PE_parse_boot_argn("garnet-hdmi-y420", &argVal, sizeof(argVal));
+        uint32_t expected = rdna4hdmi::kLatchUnset;
+        __atomic_compare_exchange_n(&gHdmiY420Latch,
+                                    &expected,
+                                    rdna4hdmi::hdmi_y420_latch_value(hasArg, argVal),
+                                    false,
+                                    __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE);
+        state = __atomic_load_n(&gHdmiY420Latch, __ATOMIC_ACQUIRE);
+        if (!rdna4hdmi::hdmi_y420_latch_is_on(state)) {
+            RDNA4LOG("hdmi-modeset: garnet-hdmi-y420=0 disabled HDMI TMDS YCbCr 4:2:0 for this boot");
+        }
+    }
+    return rdna4hdmi::hdmi_y420_latch_is_on(state);
+}
+
 bool hdmiAllmEnabled() {
     uint32_t state = __atomic_load_n(&gHdmiAllmLatch, __ATOMIC_ACQUIRE);
     if (state == rdna4hdmi::kLatchUnset) {
@@ -649,13 +701,49 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             uint32_t singlePipeMaxClkKhz) {
     const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
     const bool allowAllm = hdmiAllmEnabled();
+    const bool allowY420 = hdmiY420LatchedOn();
     const uint16_t effDscBpp = (dscBppX16 != 0u) ? dscBppX16 : hdmiDscForcedBppX16();
     if (allowSdrBpcFallback) {
         return rdna4hdmi::plan_hdmi_mode_with_sdr_fallback(
-            target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
+            target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc,
+            singlePipeMaxClkKhz, allowAllm, allowY420);
     }
     return rdna4hdmi::plan_hdmi_mode(
-        target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc, singlePipeMaxClkKhz, allowAllm);
+        target, caps, scdc, bpc, hdr10, allowFrl, effDscBpp, allowDualDsc,
+        singlePipeMaxClkKhz, allowAllm, allowY420);
+}
+
+bool preflightHdmiSwitchClocks(GarnetDriver *drv,
+                               uint32_t otg,
+                               const rdna4hdmi::HdmiModePlan &plan,
+                               const rdna4hdmi::HdmiPriorLink &prior,
+                               bool coldStart) {
+    if (!drv || plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
+        return false;
+    }
+    if (bind(drv) != 0u) {
+        return false;
+    }
+    uint32_t maxDispKhz = 0u;
+    uint32_t maxDppKhz = 0u;
+    rdna4dal::ClockSnapshot clkSnap {};
+    bool haveSnap = dcn_dal_clock_snapshot(&clkSnap);
+    if (!haveSnap) {
+        haveSnap = dcn_dal_refresh_clock_snapshot(drv, &clkSnap);
+    }
+    if (haveSnap) {
+        if (clkSnap.dispclk.count > 0u && clkSnap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDispKhz = clkSnap.dispclk.kHz[clkSnap.dispclk.count - 1u];
+        }
+        if (clkSnap.dppclk.count > 0u && clkSnap.dppclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDppKhz = clkSnap.dppclk.kHz[clkSnap.dppclk.count - 1u];
+        }
+    }
+    uint32_t needDispKhz = 0u;
+    uint32_t needDppKhz = 0u;
+    rdna4hdmi::hdmi_switch_clock_floors_khz(plan, prior, coldStart, &needDispKhz, &needDppKhz);
+    HdmiAuditTag audit { "hdmi-preflight", drv, nullptr, maxDispKhz, maxDppKhz, otg };
+    return hdmi_raise_clocks(&audit, needDispKhz, needDppKhz);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
@@ -746,7 +834,9 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     }
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
-                               : "TMDS";
+                               : ((plan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+                                      ? "TMDS-Y420"
+                                      : "TMDS");
     const uint32_t dscBppWhole = plan.useDsc ? (plan.dscBppX16 / 16u) : 0u;
     const uint32_t dscBppFrac  = plan.useDsc ? (((plan.dscBppX16 % 16u) * 100u) / 16u) : 0u;
     RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s dsc=%u(%ux@%u.%02ubpp,dual=%u) cvtem=%u/%u allm=%u cold=%u detached=%u resized=%u odm=%u status=%u substage=%s frlTrain=%u crb=%u diag=%#x rolledBack=%u measured=%umHz",
@@ -908,6 +998,46 @@ bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut) {
     HdmiLeaseHolder lease;
     HdmiAuditTag audit { "hdmi-scdc-probe", drv, &lease };
     return hdmi_scdc_read_bytes(&audit, lineIdx, 0x01u, sinkVerOut, 1u);
+}
+
+bool probeDpDualModeLine(GarnetDriver *drv, uint32_t lineIdx, bool isDpFallback,
+                         rdna4dppp::DpDualModeCaps *out) {
+    if (!out) return false;
+    *out = rdna4dppp::DpDualModeCaps {};
+    if (!drv || !rdna4dr_eddc_line_ok(lineIdx)) {
+        if (isDpFallback) {
+            *out = rdna4dppp::make_legacy_type1_fallback();
+            return true;
+        }
+        return false;
+    }
+    if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) && bind(drv) != 0u) {
+        if (isDpFallback) {
+            *out = rdna4dppp::make_legacy_type1_fallback();
+            return true;
+        }
+        return false;
+    }
+    HdmiLeaseHolder lease;
+    HdmiAuditTag audit { "dp-dual-mode", drv, &lease };
+    rdna4dppp::DualModeIo io {};
+    io.cookie = &audit;
+    io.readFromZero = [](void *cookie, uint32_t ddcLine, uint8_t *dst, uint32_t len) -> bool {
+        return hdmi_i2c_read_slave_bytes(cookie, ddcLine, rdna4dppp::kI2cSlaveAddr7, 0x00u, dst, len);
+    };
+    io.writeReg = [](void *cookie, uint32_t ddcLine, uint8_t regOff, uint8_t val) -> bool {
+        return hdmi_i2c_write_slave_bytes(cookie, ddcLine, rdna4dppp::kI2cSlaveAddr7, regOff, &val, 1u);
+    };
+    *out = rdna4dppp::probe_dp_dual_mode(io, lineIdx, isDpFallback);
+    if (out->passiveDpPlus) {
+        RDNA4LOG("dp++: DDC%u type=%s maxTmds=%ukHz ack=%u sig=%u id=%#04x reg1d=%#04x oen=%u->%u dvi=%u",
+                 lineIdx, rdna4dppp::dual_mode_type_name(out->type), out->maxTmdsClockKhz,
+                 out->i2cAcked ? 1u : 0u, out->signatureMatched ? 1u : 0u,
+                 static_cast<unsigned>(out->rawAdapterId), static_cast<unsigned>(out->rawMaxTmdsReg),
+                 out->tmdsOenWasDisabled ? 0u : 1u, out->tmdsOenEnabled ? 1u : 0u,
+                 out->forceDvi ? 1u : 0u);
+    }
+    return out->passiveDpPlus;
 }
 
 } // namespace rdna4dcn

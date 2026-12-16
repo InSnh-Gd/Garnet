@@ -35,6 +35,7 @@ struct SecondaryPlaneDmlInput {
 	uint8_t  dpLinkRate { 0u }; // DPCD LINK_BW_SET encoding (0x06/0x0a/0x14/0x1e/0x01/0x04/0x02)
 	uint8_t  dscSlices { 0u };
 	uint16_t dscBppX16 { 0u };
+	bool     outputYCbCr420 { false };
 };
 
 struct SecondaryPlaneInfo {

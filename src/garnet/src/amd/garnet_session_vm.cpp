@@ -11,6 +11,7 @@
 #include "../webkit_mmap_hook.hpp"
 #include "amdgpu_asic.h"
 #include "garnet_boot_default_pure.h"
+#include "garnet_display_vm.h"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "garnet_trace_ring.hpp"
@@ -30,6 +31,7 @@ IOLock *gClearPtLock      { nullptr };
 IOLock *gHangLock         { nullptr };
 IOLock *gTlbLock          { nullptr };
 IOLock *gWaitLock         { nullptr };
+IOLock *gPmWaitLock       { nullptr };
 
 BringupContext *gCtx            { nullptr };
 Session         gSess           {};
@@ -332,6 +334,7 @@ bool n1c_ensure_locks() {
         ensure_n1c_lock_once(&gHangLock) &&
         ensure_n1c_lock_once(&gTlbLock) &&
         ensure_n1c_lock_once(&gWaitLock) &&
+        ensure_n1c_lock_once(&gPmWaitLock) &&
         ensure_n1c_lock_once(&gSess.lock);
     if (!ok) return false;
     __atomic_store_n(&gSlot[0], &gSess, __ATOMIC_RELEASE);
@@ -1986,6 +1989,37 @@ void n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy,
     }
 }
 
+void n1c_pm_wake_waiters() {
+    IOLock *lk = __atomic_load_n(&gPmWaitLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    IOLockWakeup(lk, &gPmBarrier, /*oneThread=*/false);
+    IOLockUnlock(lk);
+}
+
+IOReturn n1c_pm_wait_for_open() {
+    if (!ensure_n1c_lock_once(&gPmWaitLock)) {
+        IOSleep(5);
+        return kIOReturnSuccess;
+    }
+    IOLock *lk = __atomic_load_n(&gPmWaitLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOSleep(5);
+        return kIOReturnSuccess;
+    }
+    IOLockLock(lk);
+    const auto ph = gPmBarrier.phase();
+    if (ph == garnets3::BarrierPhase::Draining || ph == garnets3::BarrierPhase::Suspended) {
+        AbsoluteTime dl {};
+        clock_interval_to_deadline(500u, kMillisecondScale, &dl);
+        const int wr = IOLockSleepDeadline(lk, &gPmBarrier, dl, THREAD_ABORTSAFE);
+        IOLockUnlock(lk);
+        return (wr == THREAD_INTERRUPTED) ? kIOReturnAborted : kIOReturnSuccess;
+    }
+    IOLockUnlock(lk);
+    return kIOReturnSuccess;
+}
+
 IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
     if (!gPmBarrier.begin_drain()) return kIOReturnBusy;
 
@@ -1993,6 +2027,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
     while (gPmBarrier.in_flight() != 0u) {
         if (n1c_now_ns() >= deadlineNs) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return kIOReturnTimeout;
         }
         IOSleep(1);
@@ -2005,6 +2040,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const IOReturn rc = wait_gfx_seq(gfxTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return rc;
         }
     }
@@ -2014,6 +2050,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const IOReturn rc = kcq_wait(kcqTarget, static_cast<uint64_t>(drainTimeoutMs) * 1000000ull, &retired);
         if (rc != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return rc;
         }
     }
@@ -2021,6 +2058,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
         const kern_return_t vkr = vcn5::quiesce(ctx);
         if (vkr != kIOReturnSuccess) {
             (void)gPmBarrier.abort_drain();
+            n1c_pm_wake_waiters();
             return vkr;
         }
     }
@@ -2030,6 +2068,7 @@ IOReturn n1c_pm_begin_suspend(BringupContext &ctx, uint32_t drainTimeoutMs) {
 void n1c_pm_abort_suspend(BringupContext &ctx) {
     if (ctx.vcn.lock != nullptr) vcn5::resume(ctx);
     (void)gPmBarrier.abort_drain();
+    n1c_pm_wake_waiters();
 }
 
 void n1c_pm_finish_suspend() {
@@ -2038,10 +2077,12 @@ void n1c_pm_finish_suspend() {
 
 void n1c_pm_resume_open() {
     (void)gPmBarrier.resume_open();
+    n1c_pm_wake_waiters();
 }
 
 void n1c_pm_quarantine() {
     gPmBarrier.quarantine();
+    n1c_pm_wake_waiters();
     if (gCtx && gCtx->dev) {
         gSdmaUserRings.quarantineOnHang(*gCtx->dev);
     }
@@ -2053,12 +2094,46 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     if (!ctx.dev || !ctx.gmc.gfxhub.inited) return kIOReturnNotReady;
     n1c_ensure_locks();
 
-    // Reset ring accounting cursors cleanly to match post-resume writeback slots.
+    // Re-zero SDMA pre-zeroed source, then re-seed CP/KCQ WB seqno slots and hang
+    // trackers from pre-S3 emitted counters. reset_ring_pointers_for_resume() zeroes
+    // cp.wb_cpu and kcq.wb_cpu; without re-seeding *seq_slot = g*Emitted, the very
+    // first post-S3 submit sees retired(0) < emitted(N), emits WAIT_REG_MEM64(N)
+    // (deadlocking packet 1), and immediately trips hang_detect.
     n1c_s3_rezero_sdma_src(ctx);
-    __atomic_store_n(&gWc, ctx.cp.wptr, __ATOMIC_RELEASE);
     const uint64_t nowNs = n1c_now_ns();
-    garnet_telem::ring_acct_reset(gGfxAcct, gfx_seq_read(), nowNs);
-    garnet_telem::ring_acct_reset(gKcqAcct, kcq_seq_read(), nowNs);
+    const uint64_t gfxEm = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
+    const uint64_t kcqEm = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+    const auto seed = garnets3::s3_ring_resume_seed(gfxEm, kcqEm, ctx.cp.wptr, ctx.kcq.wptr);
+    {
+        ScopedLock rl(gRingLock);
+        if (volatile uint64_t *slot = gfx_seq_slot()) {
+            __atomic_store_n(slot, seed.gfxWbSeq, __ATOMIC_RELEASE);
+            sysmem_wmb();
+        }
+        __atomic_store_n(&gGfxRetired, seed.gfxRetired, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWc, seed.gfxWptr, __ATOMIC_RELEASE);
+        garnet_telem::ring_acct_reset(gGfxAcct, seed.gfxRetired, nowNs);
+    }
+    {
+        ScopedLock kl(gKcqRingLock);
+        if (volatile uint64_t *kslot = kcq_seq_slot()) {
+            __atomic_store_n(kslot, seed.kcqWbSeq, __ATOMIC_RELEASE);
+            sysmem_wmb();
+        }
+        __atomic_store_n(&gKcqRetired, seed.kcqRetired, __ATOMIC_RELEASE);
+        kcq_s3_reset_state_locked();
+        garnet_telem::ring_acct_reset(gKcqAcct, seed.kcqRetired, nowNs);
+    }
+    {
+        ScopedLock hl(gHangLock);
+        gHang.lastRetired    = seed.gfxRetired;
+        gHang.tProgress      = nowNs;
+        gHang.hung           = seed.gfxHung;
+        gKcqHang.lastRetired = seed.kcqRetired;
+        gKcqHang.tProgress   = nowNs;
+        gKcqHang.hung        = seed.kcqHung;
+    }
+    gHdpInvTracker.reset();
 
     // Re-initialize VMID pool and re-program WS VMID 8 if active.
     {
@@ -2105,6 +2180,16 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
                     IOLockUnlock(s->lock);
                     return rc;
                 }
+                {
+                    ScopedLock vl(gVmidLock);
+                    uint32_t mask = s->sdmaDirectSlotMask;
+                    while (mask != 0u) {
+                        if ((mask & 1u) != 0u) gVmidPool.beginSubmit(vmid);
+                        mask >>= 1u;
+                    }
+                    // Balance the 1 transient submit pin acquired by vmid_bind_for_submit().
+                    gVmidPool.endSubmit(vmid);
+                }
                 if (s->sdmaDirectSlotMask != 0u) {
                     s->sdmaDirectVmid = vmid;
                     gSdmaUserRings.rebindSessionVmid(sessTok, vmid);
@@ -2139,7 +2224,8 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         IOLockUnlock(s->lock);
     }
 
-    if (ctx.vcn.lock != nullptr) vcn5::resume(ctx);
+    // Rebuild MMHUB/DCN VMID 15 page tables wiped by D3cold/BACO (fails closed to VMID 0 on error).
+    (void)display_vm_s3_resume(ctx);
     return kIOReturnSuccess;
 }
 

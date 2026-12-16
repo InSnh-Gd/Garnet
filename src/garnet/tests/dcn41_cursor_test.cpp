@@ -28,10 +28,15 @@ struct RegWrite {
 
 struct MockCursorHw {
 	uint32_t regs[0x4000] {};
+	uint32_t seg3Regs[0x400] {};
 	std::vector<RegWrite> writes;
 	std::vector<uint32_t> reads;
+	std::vector<RegWrite> seg3Writes;
+	std::vector<uint32_t> seg3Reads;
 	uint32_t writeAttempts { 0u };
 	uint32_t failOnWriteNum { 0u }; // 0 = never fail
+	uint32_t seg3WriteAttempts { 0u };
+	uint32_t failOnSeg3WriteNum { 0u }; // 0 = never fail
 	uint32_t lockStatusDelayPolls { 0u }; // polls returning bit8=0 before asserting bit8=1
 	uint32_t lockStatusPollsSeen { 0u };
 	uint32_t delayCalls { 0u };
@@ -86,20 +91,56 @@ struct MockCursorHw {
 		return true;
 	}
 
+	static uint32_t rd3(void *cookie, uint32_t seg3Off) {
+		auto *self = static_cast<MockCursorHw *>(cookie);
+		const uint32_t absDw = rdna4cursor::kDefaultDmuSeg3Base + seg3Off;
+		check(!dcn41_is_read_hazard(absDw), "cursor seg3 register read must not hit read hazard");
+		self->seg3Reads.push_back(seg3Off);
+		return (seg3Off < 0x400u) ? self->seg3Regs[seg3Off] : 0xffffffffu;
+	}
+
+	static bool wr3(void *cookie, uint32_t seg3Off, uint32_t value) {
+		auto *self = static_cast<MockCursorHw *>(cookie);
+		const uint32_t absDw = rdna4cursor::kDefaultDmuSeg3Base + seg3Off;
+		check(dcn41_allow_classify(absDw, 0x20000u, nullptr, nullptr) == DCN41_ALLOW_OK,
+		      "cursor seg3 register write must be inside dcn41 allowlist");
+		check(!dcn41_is_read_hazard(absDw),
+		      "cursor seg3 register write must not hit Navi 44 hazard register");
+		++self->seg3WriteAttempts;
+		if (self->failOnSeg3WriteNum != 0u && self->seg3WriteAttempts == self->failOnSeg3WriteNum) {
+			return false;
+		}
+		self->seg3Writes.push_back(RegWrite { seg3Off, value });
+		if (seg3Off < 0x400u) {
+			self->seg3Regs[seg3Off] = value;
+		}
+		return true;
+	}
+
 	static void delay(void *cookie, uint32_t /*us*/) {
 		auto *self = static_cast<MockCursorHw *>(cookie);
 		++self->delayCalls;
 	}
 
 	rdna4cursor::CursorHw hw() {
-		return rdna4cursor::CursorHw { this, &MockCursorHw::rd, &MockCursorHw::wr, &MockCursorHw::delay };
+		return rdna4cursor::CursorHw { this, &MockCursorHw::rd, &MockCursorHw::wr, &MockCursorHw::delay,
+		                               nullptr, nullptr };
+	}
+
+	rdna4cursor::CursorHw hwWithSeg3() {
+		return rdna4cursor::CursorHw { this, &MockCursorHw::rd, &MockCursorHw::wr, &MockCursorHw::delay,
+		                               &MockCursorHw::rd3, &MockCursorHw::wr3 };
 	}
 
 	void clearLog() {
 		writes.clear();
 		reads.clear();
+		seg3Writes.clear();
+		seg3Reads.clear();
 		writeAttempts = 0u;
 		failOnWriteNum = 0u;
+		seg3WriteAttempts = 0u;
+		failOnSeg3WriteNum = 0u;
 		lockStatusDelayPolls = 0u;
 		lockStatusPollsSeen = 0u;
 		delayCalls = 0u;
@@ -1415,6 +1456,146 @@ void test_odm_dual_pipe_cached_visibility_fast_path() {
 	      "failed program_cursor_plane leaves outOdmVisMask cleared");
 }
 
+void test_mpc_cur_vupdate_lock_set() {
+	using namespace rdna4cursor;
+
+	// Verify exact DCN 4.01 DMU Seg3 MPCC_UPDATE_LOCK_SEL & CUR_VUPDATE_LOCK_SET offsets
+	// stay strictly inside dcn41_allow_ranges.h for all 4 pipes.
+	check(kSeg3Mpcc0UpdateLockSel == 0x0005u && kSeg3MpccStride == 0x0015u &&
+	      kSeg3CurVupdateLockSet0 == 0x02c5u && kSeg3CurVupdateLockSetStride == 0x0005u,
+	      "DCN 4.01 MPC CUR_VUPDATE_LOCK_SET and MPCC_UPDATE_LOCK_SEL constants verified");
+	for (uint32_t p = 0u; p < kCursorMaxPipes; ++p) {
+		check(dcn41_allow_classify(kDefaultDmuSeg3Base + cur_vupdate_lock_reg(p), 0x20000u, nullptr, nullptr) ==
+		          DCN41_ALLOW_OK,
+		      "CUR_VUPDATE_LOCK_SET register passes dcn41 allowlist");
+		check(!dcn41_is_read_hazard(kDefaultDmuSeg3Base + mpcc_update_lock_sel_reg(p)),
+		      "MPCC_UPDATE_LOCK_SEL register has no read hazard");
+	}
+
+	auto hasAnyOtgLockWrite = [](const MockCursorHw &m) -> bool {
+		for (const auto &w : m.writes) {
+			if (MockCursorHw::isOtgMasterLock(w.offset)) return true;
+		}
+		return false;
+	};
+
+	// 1. Single-pipe move & disable with Seg3 wired: uses CUR_VUPDATE_LOCK_SET[lockSet]
+	//    with ZERO OTG_MASTER_UPDATE_LOCK writes, ZERO UPDATE_LOCK_STATUS polls, ZERO IODelay.
+	{
+		MockCursorHw mock;
+		mock.seg3Regs[mpcc_update_lock_sel_reg(2u)] = 2u;
+		CursorPlaneConfig cfg {};
+		cfg.pipe = 2u;
+		cfg.hubp = 2u;
+		cfg.mcAddr = 0x008002000000ull;
+		cfg.width = 64u;
+		cfg.height = 64u;
+		cfg.x = 400;
+		cfg.y = 300;
+		cfg.pixClkKhz = 594000u;
+		cfg.enabled = true;
+
+		check(!cursor_program_needs_otg_lock(mock.hwWithSeg3(), cfg),
+		      "cursor_program_needs_otg_lock is false when seg3 wired and CM_BYPASS==0");
+		check(cursor_program_needs_otg_lock(mock.hw(), cfg),
+		      "cursor_program_needs_otg_lock is true when wrSeg3 == nullptr");
+
+		mock.clearLog();
+		check(move_cursor_plane(mock.hwWithSeg3(), cfg, false), "Seg3 single-pipe move succeeds");
+		check(!hasAnyOtgLockWrite(mock) && mock.delayCalls == 0u && mock.reads.empty() &&
+		      mock.seg3Writes.size() == 2u &&
+		      mock.seg3Writes[0].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[0].value == 1u &&
+		      mock.seg3Writes[1].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[1].value == 0u &&
+		      mock.writes.size() == 3u,
+		      "Seg3 single-pipe pure move uses CUR_VUPDATE_LOCK_SET2 with zero OTG lock writes, polls, or delays");
+
+		mock.clearLog();
+		check(disable_cursor_plane_pipes(mock.hwWithSeg3(), 2u, 2u, UINT32_MAX),
+		      "Seg3 single-pipe disable succeeds");
+		check(!hasAnyOtgLockWrite(mock) && mock.delayCalls == 0u &&
+		      mock.seg3Writes.size() == 2u &&
+		      mock.seg3Writes[0].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[0].value == 1u &&
+		      mock.seg3Writes[1].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[1].value == 0u,
+		      "Seg3 disable uses CUR_VUPDATE_LOCK_SET2 with zero OTG lock contention");
+	}
+
+	// 2. 2:1 ODM dual-pipe (HUBP2 + HUBP3): identical lock-set locks once; distinct lock-sets lock both
+	//    and unlock in reverse order; second lock failure rolls back first lock cleanly.
+	{
+		MockCursorHw mock;
+		const uint32_t otg = 2u, hubpL = 2u, hubpR = 3u;
+		mock.seg3Regs[mpcc_update_lock_sel_reg(hubpL)] = 2u;
+		mock.seg3Regs[mpcc_update_lock_sel_reg(hubpR)] = 2u;
+
+		CursorPlaneConfig cfg {};
+		cfg.pipe = otg;
+		cfg.hubp = hubpL;
+		cfg.partnerHubp = hubpR;
+		cfg.segmentWidth = 1920u;
+		cfg.rasterHeight = 2160u;
+		cfg.mcAddr = 0x008002000000ull;
+		cfg.width = 64u;
+		cfg.height = 64u;
+		cfg.x = 1900; // straddles seam
+		cfg.y = 1000;
+		cfg.pixClkKhz = 1462630u;
+		cfg.enabled = true;
+
+		uint8_t visMask = 0u;
+		check(program_cursor_plane(mock.hwWithSeg3(), cfg, &visMask),
+		      "2:1 ODM program_cursor_plane with CM_BYPASS==0 uses CUR_VUPDATE_LOCK_SET");
+		check(!hasAnyOtgLockWrite(mock) && mock.delayCalls == 0u &&
+		      mock.seg3Writes.size() == 2u &&
+		      mock.seg3Writes[0].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[0].value == 1u &&
+		      mock.seg3Writes[1].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[1].value == 0u,
+		      "2:1 ODM shared lock-set locks CUR_VUPDATE_LOCK_SET2 once with zero OTG lock writes");
+
+		mock.clearLog();
+		cfg.x = 1905;
+		check(move_cursor_plane(mock.hwWithSeg3(), cfg, false, &visMask),
+		      "2:1 ODM steady seam move with Seg3 succeeds");
+		check(!hasAnyOtgLockWrite(mock) && mock.delayCalls == 0u &&
+		      mock.writes.size() == 6u && mock.seg3Writes.size() == 2u,
+		      "2:1 ODM steady seam move writes 6 HUBP pos regs under CUR_VUPDATE_LOCK_SET2 with zero delays");
+
+		// Distinct MPCC_UPDATE_LOCK_SEL on partner pipe (2 vs 3) locks both and unlocks reverse (3 then 2).
+		mock.seg3Regs[mpcc_update_lock_sel_reg(hubpR)] = 3u;
+		mock.clearLog();
+		cfg.x = 1910;
+		check(move_cursor_plane(mock.hwWithSeg3(), cfg, false, &visMask),
+		      "2:1 ODM distinct lock-set move succeeds");
+		check(!hasAnyOtgLockWrite(mock) && mock.delayCalls == 0u &&
+		      mock.seg3Writes.size() == 4u &&
+		      mock.seg3Writes[0].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[0].value == 1u &&
+		      mock.seg3Writes[1].offset == cur_vupdate_lock_reg(3u) && mock.seg3Writes[1].value == 1u &&
+		      mock.seg3Writes[2].offset == cur_vupdate_lock_reg(3u) && mock.seg3Writes[2].value == 0u &&
+		      mock.seg3Writes[3].offset == cur_vupdate_lock_reg(2u) && mock.seg3Writes[3].value == 0u,
+		      "2:1 ODM distinct lock-sets bracket writes with SET2=1,SET3=1 .. SET3=0,SET2=0");
+
+		// Failure acquiring second lock-set rolls back first lock-set fail-closed.
+		mock.clearLog();
+		mock.failOnSeg3WriteNum = 2u;
+		check(!move_cursor_plane(mock.hwWithSeg3(), cfg, false, &visMask),
+		      "failed second CUR_VUPDATE_LOCK_SET write fails closed");
+		check(mock.writes.empty() && mock.seg3Regs[cur_vupdate_lock_reg(2u)] == 0u,
+		      "failed second lock-set immediately releases SET2 without touching HUBP regs");
+
+		// When CM_BYPASS == 1 on partner DPP, program_cursor_plane falls back to OTG_MASTER_UPDATE_LOCK
+		// to keep CM sub-block init atomic, then switches to CUR_VUPDATE_LOCK_SET once CM_BYPASS == 0.
+		mock.clearLog();
+		mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] = kCmControlBypassBit;
+		check(cursor_program_needs_otg_lock(mock.hwWithSeg3(), cfg),
+		      "cursor_program_needs_otg_lock detects partner CM_BYPASS==1");
+		check(program_cursor_plane(mock.hwWithSeg3(), cfg, &visMask),
+		      "program_cursor_plane with CM_BYPASS==1 succeeds via OTG_MASTER_UPDATE_LOCK");
+		check(hasAnyOtgLockWrite(mock) && mock.seg3Writes.empty() &&
+		      mock.regs[dpp_reg(hubpR, kSeg2DppCmControl)] == 0u,
+		      "program_cursor_plane with CM_BYPASS==1 uses OTG lock and clears CM_BYPASS");
+		check(!cursor_program_needs_otg_lock(mock.hwWithSeg3(), cfg),
+		      "subsequent program_cursor_plane no longer needs OTG lock once CM_BYPASS==0");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1431,6 +1612,7 @@ int main() {
 	test_scale_and_pack_cursor_surface_premult_bilinear();
 	test_odm_dual_pipe_cursor_seam_and_lifecycle();
 	test_odm_dual_pipe_cached_visibility_fast_path();
+	test_mpc_cur_vupdate_lock_set();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

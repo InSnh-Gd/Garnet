@@ -2450,6 +2450,91 @@ int main() {
 			expect(spec4.dscMaxSlicePerLine == 4u && spec8.dscMaxSlicePerLine == 8u,
 			       "buildTimingRangeV2Spec defaults dscMaxSlicePerLine to 4 and supports 8 for 2:1 ODM Dual-DSC");
 		}
+
+		// Post-D3cold primary S3 wake decision & pre-S3 mode restoration helpers.
+		{
+			expect(decide_primary_s3_wake_action(/*liveFound=*/false, false, true) == PrimaryS3WakeAction::ColdBringup,
+			       "cold DCN (!liveFound) selects ColdBringup instead of live applyMode");
+			expect(decide_primary_s3_wake_action(/*liveFound=*/false, true, true) == PrimaryS3WakeAction::ColdBringup,
+			       "cold DCN with dpmsBlanked still selects ColdBringup");
+			expect(decide_primary_s3_wake_action(/*liveFound=*/false, true, false) == PrimaryS3WakeAction::ColdBringup,
+			       "cold DCN before setAttribute(kIOPowerAttribute,2) runs ColdBringup cleanly");
+			expect(decide_primary_s3_wake_action(/*liveFound=*/true, true, true) == PrimaryS3WakeAction::DpmsUnblankLive,
+			       "live DCN + dpmsBlanked + shouldBeOn selects DpmsUnblankLive");
+			expect(decide_primary_s3_wake_action(/*liveFound=*/true, false, true) == PrimaryS3WakeAction::FastWakeLive,
+			       "live DCN + unblanked + shouldBeOn selects FastWakeLive");
+			expect(decide_primary_s3_wake_action(/*liveFound=*/true, true, false) == PrimaryS3WakeAction::StayBlankedLive,
+			       "live DCN + shouldBeOn=false selects StayBlankedLive");
+
+			ModeTable wakeTbl {};
+			buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &wakeTbl,
+			               1200000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+			               false, true);
+			InstalledMode custom {};
+			custom.modeId = 0x80001000u;
+			custom.timing = rdna4edidmodes::makeConsoleTiming(3840u, 2160u, 120u);
+			expect(upsertInstalledMode(wakeTbl, custom), "upsert pre-S3 CoreDisplay installed mode");
+			expect_u("same EDID preserves pre-S3 CoreDisplay installed mode ID",
+			         resolve_s3_wake_target_mode(wakeTbl, static_cast<int32_t>(0x80001000u), true, custom.timing, true),
+			         0x80001000u);
+			expect_u("swapped EDID falls back to activeModeId when 120Hz timing absent",
+			         resolve_s3_wake_target_mode(wakeTbl, static_cast<int32_t>(0x80001000u), true, custom.timing, false),
+			         wakeTbl.activeModeId);
+			rdna4edidmodes::DetailedTiming t60a = rdna4edidmodes::makeConsoleTiming(3840u, 2160u, 60u);
+			rdna4edidmodes::DetailedTiming t60b = t60a;
+			t60b.pixelClockHz += 5000ull;
+			expect(timing_matches_for_wake(t60a, t60b), "timing_matches_for_wake tolerates <=10 kHz rounding");
+			expect(!timing_matches_for_wake(t60a, custom.timing), "timing_matches_for_wake distinguishes 60Hz vs 120Hz");
+		}
+	}
+
+	// 18. Same-timing classification for rapid 4-way rotation & HiDPI scaled switches.
+	{
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u);
+		auto sameMetaDiff = t4k160;
+		sameMetaDiff.preferred = !t4k160.preferred;
+		sameMetaDiff.source    = t4k160.source ^ 1u;
+		expect(same_physical_timing(t4k160, sameMetaDiff),
+		       "same_physical_timing matches identical wire waveform regardless of EDID metadata");
+
+		auto diffW = t4k160; diffW.width = 2560u;
+		auto diffH = t4k160; diffH.height = 1440u;
+		auto diffPclk = t4k160; diffPclk.pixelClockHz += 1000ull;
+		auto diffHB = t4k160; diffHB.hBlank += 8u;
+		auto diffVB = t4k160; diffVB.vBlank += 2u;
+		auto diffHSO = t4k160; diffHSO.hSyncOffset += 4u;
+		auto diffHSW = t4k160; diffHSW.hSyncWidth += 4u;
+		auto diffVSO = t4k160; diffVSO.vSyncOffset += 1u;
+		auto diffVSW = t4k160; diffVSW.vSyncWidth += 1u;
+		auto diffInt = t4k160; diffInt.interlaced = !t4k160.interlaced;
+		auto diffHP  = t4k160; diffHP.hPositive = !t4k160.hPositive;
+		auto diffVP  = t4k160; diffVP.vPositive = !t4k160.vPositive;
+		expect(!same_physical_timing(t4k160, diffW) &&
+		       !same_physical_timing(t4k160, diffH) &&
+		       !same_physical_timing(t4k160, diffPclk) &&
+		       !same_physical_timing(t4k160, diffHB) &&
+		       !same_physical_timing(t4k160, diffVB) &&
+		       !same_physical_timing(t4k160, diffHSO) &&
+		       !same_physical_timing(t4k160, diffHSW) &&
+		       !same_physical_timing(t4k160, diffVSO) &&
+		       !same_physical_timing(t4k160, diffVSW) &&
+		       !same_physical_timing(t4k160, diffInt) &&
+		       !same_physical_timing(t4k160, diffHP) &&
+		       !same_physical_timing(t4k160, diffVP),
+		       "same_physical_timing rejects any wire timing, sync, polarity, or interlace mismatch");
+
+		// Rapid 4-way rotation (0->90->180->270->0) and HiDPI scaled mode-ID switches with
+		// identical physical timing/geometry/depth/link/VRR classify as NoHwChange.
+		expect(classify_primary_modeset(true, false, false, false, false, true) == PrimaryModesetKind::NoHwChange,
+		       "same-timing rotation / HiDPI mode switch classifies as NoHwChange");
+		expect(classify_primary_modeset(true, false, true, false, false, true) == PrimaryModesetKind::DepthOnly,
+		       "same-timing depth change without link upgrade classifies as DepthOnly");
+		expect(classify_primary_modeset(false, false, false, false, false, true) == PrimaryModesetKind::FullModeset &&
+		       classify_primary_modeset(true, true, false, false, false, true) == PrimaryModesetKind::FullModeset &&
+		       classify_primary_modeset(true, false, true, true, false, true) == PrimaryModesetKind::FullModeset &&
+		       classify_primary_modeset(true, false, false, false, true, true) == PrimaryModesetKind::FullModeset &&
+		       classify_primary_modeset(true, false, false, false, false, false) == PrimaryModesetKind::FullModeset,
+		       "timing, geometry, link-bpc upgrade, VRR change, or inactive output requires FullModeset");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

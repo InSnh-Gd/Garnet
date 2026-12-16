@@ -187,6 +187,98 @@ constexpr uint32_t sdma_subcopy_len(uint64_t remainingBytes) {
     return static_cast<uint32_t>(n);
 }
 
+// SDMA7 DMA S3 VRAM eviction/restore policy (BAR0 CPU fallback preserved strictly
+// for tiny < 64 KiB visible chunks, unaligned sizes, or SDMA unavailable).
+constexpr uint64_t kS3SdmaMinBytes    = 64ull << 10; // 64 KiB threshold matching bo_zero_sdma_unlocked
+constexpr uint32_t kS3SdmaMaxBatchOps = static_cast<uint32_t>(kEvictChunkBytes / kSdmaCopyPacketBytes);
+
+enum class S3VramCopyMode : uint8_t {
+    SdmaDma         = 0u,
+    Bar0CpuFallback = 1u,
+    Unavailable     = 2u,
+};
+
+constexpr S3VramCopyMode select_s3_vram_copy_mode(uint64_t bytes,
+                                                  bool bar0Visible,
+                                                  bool sdmaReady,
+                                                  bool pageAligned) {
+    if (bytes == 0ull) return S3VramCopyMode::Bar0CpuFallback;
+    if (bar0Visible) {
+        if (sdmaReady && pageAligned && bytes >= kS3SdmaMinBytes) {
+            return S3VramCopyMode::SdmaDma;
+        }
+        return S3VramCopyMode::Bar0CpuFallback;
+    }
+    return (sdmaReady && pageAligned) ? S3VramCopyMode::SdmaDma : S3VramCopyMode::Unavailable;
+}
+
+// Fail closed on timeout, unresolved SDMA fence, or device hang so CPU BAR0
+// never races an in-flight/stalled DMA transaction.
+constexpr bool s3_sdma_fallback_allowed(bool bar0Visible,
+                                        bool timedOut,
+                                        bool unresolvedFence,
+                                        bool deviceHung) {
+    return bar0Visible && !timedOut && !unresolvedFence && !deviceHung;
+}
+
+struct S3SdmaSubCopy {
+    uint64_t offset = 0ull;
+    uint32_t bytes  = 0u;
+};
+
+struct S3SdmaBatchPlan {
+    S3SdmaSubCopy ops[kS3SdmaMaxBatchOps] = {};
+    uint32_t      count      = 0u;
+    uint64_t      totalBytes = 0ull;
+    bool          complete   = false;
+};
+
+constexpr S3SdmaBatchPlan plan_s3_sdma_batch(uint64_t chunkBytes) {
+    S3SdmaBatchPlan plan {};
+    if (chunkBytes == 0ull || chunkBytes > kEvictChunkBytes) return plan;
+    uint64_t off = 0ull;
+    while (off < chunkBytes && plan.count < kS3SdmaMaxBatchOps) {
+        const uint32_t step = sdma_subcopy_len(chunkBytes - off);
+        if (step == 0u) break;
+        plan.ops[plan.count++] = S3SdmaSubCopy{ off, step };
+        off += step;
+    }
+    plan.totalBytes = off;
+    plan.complete   = (off == chunkBytes);
+    return plan;
+}
+
+// Post-S3 ring WB seqno / hang-tracker re-seeding invariant:
+// reset_ring_pointers_for_resume() zeroes CP/KCQ WB pages, which would leave
+// retired=0 < emitted=N and cause the first post-S3 submit to self-deadlock on
+// WAIT_REG_MEM64(seqAddr, N) and trip hang_detect immediately.
+struct S3RingResumeSeed {
+    uint64_t gfxWbSeq   = 0ull;
+    uint64_t gfxRetired = 0ull;
+    uint64_t kcqWbSeq   = 0ull;
+    uint64_t kcqRetired = 0ull;
+    uint64_t gfxWptr    = 0ull;
+    uint64_t kcqWptr    = 0ull;
+    bool     gfxHung    = false;
+    bool     kcqHung    = false;
+};
+
+constexpr S3RingResumeSeed s3_ring_resume_seed(uint64_t gfxEmitted,
+                                               uint64_t kcqEmitted,
+                                               uint64_t cpWptrAfterResume,
+                                               uint64_t kcqWptrAfterResume) {
+    return S3RingResumeSeed{
+        gfxEmitted,
+        gfxEmitted,
+        kcqEmitted,
+        kcqEmitted,
+        cpWptrAfterResume,
+        kcqWptrAfterResume,
+        false,
+        false,
+    };
+}
+
 // PCIe S3 snapshot, active ReBAR/BAR0..5/DEVCTL2 restore, and PFM64 verification.
 constexpr uint32_t kPcieCapId                = 0x10u;
 constexpr uint32_t kPciPmCapId               = 0x01u;

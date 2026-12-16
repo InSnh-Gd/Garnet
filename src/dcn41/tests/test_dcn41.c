@@ -43,7 +43,7 @@ static unsigned g_failures = 0u;
 } while (0)
 
 #define MOCK_MMIO_DWORDS 0x10000u
-#define MOCK_LOG_CAP     256u
+#define MOCK_LOG_CAP     1024u
 
 struct mmio_op {
     char     kind;
@@ -666,7 +666,7 @@ static void test_otg_operations(struct mock_hw *hw)
     mock_reset(hw);
     EXPECT_EQ_INT(init_std_dev(&dev, hw), DCN41_OK);
 
-    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, polls 10x10us, and MUST release lock bit */
+    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, polls 200x5us (1000us), and MUST release lock bit */
     mock_clear_log(hw);
     EXPECT_EQ_INT(dcn41_otg_lock(&dev, 2u), DCN41_E_TIMEOUT);
     {
@@ -683,21 +683,21 @@ static void test_otg_operations(struct mock_hw *hw)
                       DCN41_OTG_OTG_MASTER_UPDATE_LOCK__OTG_MASTER_UPDATE_LOCK_MASK, 0u);
         for (uint32_t i = 0u; i < hw->nops; i++) {
             if (hw->log[i].kind == 'D') {
-                EXPECT_EQ_U64(hw->log[i].val, 10u);
+                EXPECT_EQ_U64(hw->log[i].val, 5u);
                 delays++;
             } else if (hw->log[i].kind == 'R' && hw->log[i].addr == lock_addr) {
                 lock_reads++;
             }
         }
-        /* 11 status poll reads + 10 udelay(10) before rollback unlock write */
-        EXPECT_EQ_U64(delays, 10u);
-        EXPECT_TRUE(lock_reads == 11u || lock_reads == 12u);
+        /* 201 status poll reads + 200 udelay(5) before rollback unlock write */
+        EXPECT_EQ_U64(delays, 200u);
+        EXPECT_TRUE(lock_reads == 201u || lock_reads == 202u);
     }
 
-    /* OTG lock succeeds when status bit rises within retries */
+    /* OTG lock succeeds when status bit rises past the old 100us window (read 40 ~= 195us) */
     mock_clear_log(hw);
     hw->lock_poll_addr = 0x34c0u + DCN41_OTG_OTG_MASTER_UPDATE_LOCK(1u);
-    hw->lock_rise_on_read = 4u;
+    hw->lock_rise_on_read = 40u;
     EXPECT_EQ_INT(dcn41_otg_lock(&dev, 1u), DCN41_OK);
 
     /* OTG unlock clears lock bit */

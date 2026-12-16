@@ -471,6 +471,47 @@ constexpr HdrMetaPayloadAction classifyHdrMetaPayload(bool isData, size_t dataLe
 	return HdrMetaPayloadAction::Invalid;
 }
 
+// True when two physical DetailedTimings describe the exact same wire raster and sync waveform
+// (allowing rotation and HiDPI scaled mode-ID switches to skip OTG/link teardown & retraining).
+constexpr bool same_physical_timing(const rdna4edidmodes::DetailedTiming &a,
+                                    const rdna4edidmodes::DetailedTiming &b) {
+	return a.width == b.width &&
+	       a.height == b.height &&
+	       a.pixelClockHz == b.pixelClockHz &&
+	       a.hBlank == b.hBlank &&
+	       a.vBlank == b.vBlank &&
+	       a.hSyncOffset == b.hSyncOffset &&
+	       a.hSyncWidth == b.hSyncWidth &&
+	       a.vSyncOffset == b.vSyncOffset &&
+	       a.vSyncWidth == b.vSyncWidth &&
+	       a.interlaced == b.interlaced &&
+	       a.hPositive == b.hPositive &&
+	       a.vPositive == b.vPositive;
+}
+
+enum class PrimaryModesetKind : uint8_t {
+	FullModeset = 0u,
+	DepthOnly   = 1u,
+	NoHwChange  = 2u,
+};
+
+// Classify a primary setDisplayMode() transition:
+//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, and VRR mode
+//    (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode ID) -> skip OTG/link/SMU/lease work.
+//  - DepthOnly: identical wire timing/geometry/link/VRR with depth change -> lightweight HUBP/CNVC format switch.
+//  - FullModeset: timing, geometry, link-bpc upgrade, or VRR mode change -> full OTG/link modeset.
+constexpr PrimaryModesetKind classify_primary_modeset(bool sameTiming,
+                                                      bool geomChanged,
+                                                      bool depthChanged,
+                                                      bool needLinkUpgrade,
+                                                      bool vrrModeChanged,
+                                                      bool activeOutputFound) {
+	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged || !activeOutputFound) {
+		return PrimaryModesetKind::FullModeset;
+	}
+	return depthChanged ? PrimaryModesetKind::DepthOnly : PrimaryModesetKind::NoHwChange;
+}
+
 // Strict CTA-861 HDR10 capability gate: BT.2020 RGB + SMPTE ST.2084 PQ EOTF + Static Metadata Type 1.
 constexpr bool ctaHdr10Supported(const rdna4edidmodes::CtaColorCaps &cta) {
 	return cta.bt2020rgb && ((cta.eotfMask & 0x04u) != 0u) && ((cta.smdMask & 0x01u) != 0u);
@@ -765,7 +806,31 @@ inline void hdmiNonFrlTimingLimits(bool hdmiCapsValid, uint32_t maxTmdsClockKhz,
 	if (outMaxBwBps)  *outMaxBwBps  = pclkHz * 24ULL;
 }
 
-// HDMI 2.1 FRL (+ optional DSC 1.2a) TimingRange & mode ceiling helper.
+namespace detail {
+template <typename T>
+inline auto caps_passive_dp_plus(const T &c, int) -> decltype(c.passiveDpPlus, bool{}) {
+	return c.passiveDpPlus;
+}
+template <typename T>
+inline bool caps_passive_dp_plus(const T &, long) { return false; }
+
+template <typename T>
+inline auto caps_dp_dual_mode_max_tmds_khz(const T &c, int) -> decltype(c.dpDualModeMaxTmdsKhz, uint32_t{}) {
+	return c.dpDualModeMaxTmdsKhz;
+}
+template <typename T>
+inline uint32_t caps_dp_dual_mode_max_tmds_khz(const T &, long) { return 0u; }
+
+template <typename T>
+inline auto caps_y420_supported(const T &c, int) -> decltype(c.y420.ycbcr420Supported, bool{}) {
+	return c.y420.ycbcr420Supported;
+}
+template <typename T>
+inline bool caps_y420_supported(const T &, long) { return false; }
+} // namespace detail
+
+// HDMI 2.1 FRL (+ optional DSC 1.2a) and HDMI TMDS (+ optional YCbCr 4:2:0 / passive DP++)
+// TimingRange & mode ceiling helper.
 // Generalized across FRL1..FRL6 and arbitrary HF-VSDB / HF-SCDB DSC sink caps.
 // Always clamps to DCN DISPCLK / DPPCLK ceilings (accounting for 2:1 ODM when allowDualDsc).
 template <typename HdmiCapsT>
@@ -773,13 +838,31 @@ inline void hdmiFrlTimingLimits(const HdmiCapsT &caps,
                                 uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
                                 bool allowFrl, bool allowDsc, bool allowDualDsc,
                                 uint64_t *outMaxPclkHz, uint64_t *outMaxBwBps,
-                                bool *outDscCap = nullptr) {
+                                bool *outDscCap = nullptr,
+                                bool allowY420 = true) {
 	uint64_t pclkHz = 600000000ULL;
 	uint64_t bwBps = 14400000000ULL;
 	bool dscCap = false;
-	hdmiNonFrlTimingLimits(caps.valid, caps.maxTmdsClockKhz, &pclkHz, &bwBps);
+	const bool passiveDp = detail::caps_passive_dp_plus(caps, 0);
+	uint32_t effMaxTmdsKhz = caps.maxTmdsClockKhz;
+	const uint32_t dpCapKhz = detail::caps_dp_dual_mode_max_tmds_khz(caps, 0);
+	if (passiveDp && dpCapKhz > 0u && (effMaxTmdsKhz == 0u || effMaxTmdsKhz > dpCapKhz)) {
+		effMaxTmdsKhz = dpCapKhz;
+	}
+	hdmiNonFrlTimingLimits(caps.valid, effMaxTmdsKhz, &pclkHz, &bwBps);
 
-	if (allowFrl && caps.valid && caps.isHdmi && (caps.hasHfVsdb || caps.hasHfScdb) &&
+	// HDMI TMDS YCbCr 4:2:0 doubles admissible pixel clock up to 600 MHz (e.g. 4K@60Hz over
+	// 300/340 MHz TMDS), while Type-1 DP++ (165 MHz) stays capped at <= 330 MHz (rejects 4K@60).
+	if (allowY420 && caps.valid && caps.isHdmi && detail::caps_y420_supported(caps, 0)) {
+		const uint64_t y420PclkHz = (pclkHz <= 300000000ULL) ? (pclkHz * 2ULL) : 600000000ULL;
+		if (y420PclkHz > pclkHz) {
+			pclkHz = y420PclkHz;
+			bwBps = pclkHz * 24ULL;
+		}
+	}
+
+	const bool effAllowFrl = allowFrl && !passiveDp;
+	if (effAllowFrl && caps.valid && caps.isHdmi && (caps.hasHfVsdb || caps.hasHfScdb) &&
 	    caps.maxFrlRateCode > 0u) {
 		static constexpr uint64_t kFrlEffKbps[6] = {
 			7760000ULL,  // 3x3G  (9 Gbps raw)
@@ -1964,6 +2047,70 @@ inline bool need_modeset_dml_resize(bool geomChanged, bool isDp,
     if (useOdmCombine || wasOdmCombined) return true;
     if (curPixClkHz > 0ull && targetPixClkHz != curPixClkHz) return true;
     return false;
+}
+
+// Post-S3 / post-D3cold primary display wake action selector:
+// After D3cold or BACO reset, DCN 4.01 clocks/PLLs/OTGs/HUBPs/PHYs are completely cold
+// (`liveFound == false`), so calling live applyMode() fails captureSnapshot() with status=1.
+// Cold DCN MUST execute full AtomBIOS cold-bringup before any runtime mode/depth restore.
+enum class PrimaryS3WakeAction : uint8_t {
+    ColdBringup     = 0u, // DCN is cold (!liveFound): run coldBringupPrimaryLocked + mode restore
+    DpmsUnblankLive = 1u, // DCN stayed live & DPMS was blanked & OS wants display ON
+    FastWakeLive    = 2u, // DCN stayed live & not DPMS-blanked: fast plane/DIG check
+    StayBlankedLive = 3u, // DCN stayed live & OS wants display OFF (DarkWake / DPMS blank)
+};
+
+constexpr PrimaryS3WakeAction decide_primary_s3_wake_action(bool liveFound,
+                                                            bool dpmsBlanked,
+                                                            bool shouldBeOn) {
+    if (!liveFound) return PrimaryS3WakeAction::ColdBringup;
+    if (!shouldBeOn) return PrimaryS3WakeAction::StayBlankedLive;
+    return dpmsBlanked ? PrimaryS3WakeAction::DpmsUnblankLive
+                       : PrimaryS3WakeAction::FastWakeLive;
+}
+
+constexpr bool timing_matches_for_wake(const rdna4edidmodes::DetailedTiming &a,
+                                       const rdna4edidmodes::DetailedTiming &b) {
+    if (a.width != b.width || a.height != b.height) return false;
+    if (a.hBlank != b.hBlank || a.vBlank != b.vBlank) return false;
+    const uint64_t diff = (a.pixelClockHz >= b.pixelClockHz)
+                              ? (a.pixelClockHz - b.pixelClockHz)
+                              : (b.pixelClockHz - a.pixelClockHz);
+    return diff <= 10000ull;
+}
+
+// Resolve the target mode ID to restore after post-D3cold cold-bringup rebuilt ModeTable.
+// Preserves the exact pre-S3 modeId (including CoreDisplay 0x80001xxx installed modes)
+// whenever the same EDID reappeared; falls back to matching width/height/refresh or activeModeId.
+inline uint32_t resolve_s3_wake_target_mode(const ModeTable &t,
+                                            int32_t savedModeId,
+                                            bool hadSavedTiming,
+                                            const rdna4edidmodes::DetailedTiming &savedTiming,
+                                            bool sameEdid) {
+    if (sameEdid && modeForId(t, savedModeId, nullptr)) {
+        return static_cast<uint32_t>(savedModeId);
+    }
+    if (hadSavedTiming) {
+        const uint32_t wantMhz = savedTiming.refreshMilliHz();
+        uint32_t bestId = 0u;
+        uint32_t bestDist = 0xFFFFFFFFu;
+        for (size_t i = 0u; i < t.list.count; ++i) {
+            const rdna4edidmodes::Mode &m = t.list.modes[i];
+            if (m.timing.width != savedTiming.width || m.timing.height != savedTiming.height) {
+                continue;
+            }
+            const uint32_t mhz = m.timing.refreshMilliHz();
+            const uint32_t dist = (mhz >= wantMhz) ? (mhz - wantMhz) : (wantMhz - mhz);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestId = m.modeId;
+            }
+        }
+        if (bestId != 0u && bestDist <= 500u) {
+            return bestId;
+        }
+    }
+    return t.activeModeId;
 }
 
 }  // namespace rdna4fbprimary

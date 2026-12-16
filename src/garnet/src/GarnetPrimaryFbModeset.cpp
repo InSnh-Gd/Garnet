@@ -162,6 +162,20 @@ bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     if (!dev.smuOnline) return false;
 
     const uint32_t otgIdx = (c->out && c->out->found) ? c->out->otg : 0u;
+    if (dev.rmmio) {
+        const uint32_t pllReq = amdgpu::RREG32(dev, rdna4dal::kRegPllReq);
+        const uint32_t dfs0   = amdgpu::RREG32(dev, rdna4dal::kRegDfs0);
+        const uint32_t dfs1   = amdgpu::RREG32(dev, rdna4dal::kRegDfs1);
+        const uint32_t dent   = rdna4dcn::readSeg(1u, rdna4dal::kDmuDentistOff);
+        const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
+        if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+            amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
+            return true;
+        }
+    }
+    if (c->maxDispClkKhz > 0u && dispClkKhz > c->maxDispClkKhz) return false;
+    if (c->maxDppClkKhz > 0u && dppClkKhz > c->maxDppClkKhz) return false;
+
     rdna4dal::Decoded after {};
     return amdgpu::smu_dal_set_pipe_display_clocks(
                dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
@@ -787,11 +801,13 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
     bool broughtUp = false;
     bool mmioUnavailable = false;
+    uint32_t seenHpdMask = 0u;
     for (uint32_t ri = 0u; ri < nRoutes && !broughtUp && !mmioUnavailable; ++ri) {
         rdna4hdmiauto::SecondaryRoute cand = sc->routes[ri];
         if (!rdna4hdmiauto::route_valid(cand)) continue;
         const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(cand.hpd));
         if (hpdVal == 0xFFFFFFFFu || !rdna4hpd::hpd_sense_connected(hpdVal)) continue;
+        seenHpdMask |= (1u << cand.hpd);
 
         bzero(sc->edid, sizeof(sc->edid));
         uint32_t edidLen = 0u;
@@ -804,6 +820,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             const uint8_t auxLine = cand.auxLine;
             rdna4dcn::ScopedAuxExclusive auxTxn(auxLine);
             if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_dpms_blanked(auxLine, false);
                 rdna4dcn::ddc_aux_set_modeset_active(auxLine, true);
                 PrimaryLeaseHolder probeLease(getRegistryEntryID());
                 const rdna4aux::ActiveOutput tmpOut = rdna4hdmiauto::active_output_for_route(cand, false);
@@ -812,20 +829,32 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 const rdna4modeset::Hw probeHw = make_modeset_hw(&probeCk);
                 const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&probeCk);
                 (void)rdna4hpd::restore_aux_routing(padHw, probeHw.auxIo, cand.auxLine, cand.hpd);
+                // Pre-S3 DPMS blank places DP sinks into DPCD D3 (0x00600=0x02); wake to D0
+                // before EDID/DPCD probing so primary DP recovers directly on D3cold wake.
+                const rdna4dpms::WakePrepResult dpWake =
+                    rdna4dpms::dpmsWakePrepare(probeHw, tmpOut, &padHw);
 
                 size_t got = 0u;
                 const uint32_t er = rdna4aux::readEdidOverAux(
                     probeHw.auxIo, cand.auxLine, cand.hpd, sc->edid, rdna4edidmodes::MaxBlocks, &got);
-                if (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
-                    rdna4edidmodes::baseBlockValid(sc->edid) &&
-                    rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd) == rdna4aux::kOk &&
+                uint32_t dpcdRc = rdna4aux::kTimeout;
+                const bool edidOk = (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
+                                     rdna4edidmodes::baseBlockValid(sc->edid));
+                if (edidOk) {
+                    dpcdRc = rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd);
+                }
+                if (edidOk && dpcdRc == rdna4aux::kOk &&
                     sc->dpcd.valid && !rdna4aux::dpcdBranchHasNoSink(sc->dpcd)) {
                     edidLen = static_cast<uint32_t>((got > sizeof(sc->edid)) ? sizeof(sc->edid) : got);
                     if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
                     rdna4hdmiauto::build_dp_fallback_ladder_into(
                         sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps, &sc->ladder);
                     probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
-                } else if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
+                } else {
+                    RDNA4LOG("primary-fb: cold-bringup DP probe miss AUX%u HPD%u (d0=%u edidRc=%u got=%zu dpcdRc=%u valid=%u)",
+                             cand.auxLine, cand.hpd, dpWake.sinkD0Written ? 1u : 0u,
+                             er, got, dpcdRc, sc->dpcd.valid ? 1u : 0u);
+                    if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
                     // Passive DP++ I2C fallback on the same connector pad (up to 8 blocks / 1024 B).
                     const bool padSwitched = rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/true);
                     probeLease.release();
@@ -837,22 +866,28 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                         rdna4edidmodes::baseBlockValid(sc->edid)) {
                         edidLen = static_cast<uint32_t>((i2cGot > sizeof(sc->edid)) ? sizeof(sc->edid) : i2cGot);
                         if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
+                        rdna4dppp::DpDualModeCaps dm {};
+                        (void)rdna4dcn::probeDpDualModeLine(driver, cand.ddcLine, /*isDpFallback=*/true, &dm);
                         uint8_t scdcVer = 0u;
                         sc->scdc.attempted = true;
                         if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {
                             sc->scdc.readable = true;
                             sc->scdc.sinkVersion = scdcVer;
                         }
-                        rdna4hdmiauto::build_hdmi_fallback_ladder_into(sc->edid, edidLen, sc->scdc, false, &sc->ladder);
+                        rdna4hdmiauto::build_hdmi_fallback_ladder_into(
+                            sc->edid, edidLen, sc->scdc, false, &sc->ladder,
+                            &dm, rdna4dcn::hdmiY420LatchedOn());
                         if (sc->ladder.count > 0u && sc->ladder.modes[0].ok) {
-                            cand = rdna4hdmiauto::route_as_passive_dp_plus_hdmi(cand);
+                            cand = rdna4hdmiauto::route_as_passive_dp_plus_hdmi(cand, &dm);
                             probed = true;
-                            RDNA4LOG("primary-fb: cold-bringup passive DP++ I2C fallback on DDC%u (%u B)",
-                                     cand.ddcLine, edidLen);
+                            RDNA4LOG("primary-fb: cold-bringup passive DP++ I2C fallback on DDC%u (%u B, type=%s cap=%ukHz)",
+                                     cand.ddcLine, edidLen, rdna4dppp::dual_mode_type_name(dm.type),
+                                     dm.maxTmdsClockKhz);
                         }
                     }
                     if (!probed) {
                         (void)rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/false);
+                    }
                     }
                 }
                 probeLease.release();
@@ -866,13 +901,21 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 rdna4edidmodes::baseBlockValid(sc->edid)) {
                 edidLen = static_cast<uint32_t>((i2cGot > sizeof(sc->edid)) ? sizeof(sc->edid) : i2cGot);
                 if (edidLen < sizeof(sc->edid)) bzero(sc->edid + edidLen, sizeof(sc->edid) - edidLen);
+                rdna4dppp::DpDualModeCaps dm {};
+                (void)rdna4dcn::probeDpDualModeLine(driver, cand.ddcLine, /*isDpFallback=*/false, &dm);
+                if (dm.passiveDpPlus) {
+                    cand.isPassiveDpPlus = true;
+                    cand.dpDualMode = dm;
+                }
                 uint8_t scdcVer = 0u;
                 sc->scdc.attempted = true;
                 if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {
                     sc->scdc.readable = true;
                     sc->scdc.sinkVersion = scdcVer;
                 }
-                rdna4hdmiauto::build_hdmi_fallback_ladder_into(sc->edid, edidLen, sc->scdc, false, &sc->ladder);
+                rdna4hdmiauto::build_hdmi_fallback_ladder_into(
+                    sc->edid, edidLen, sc->scdc, false, &sc->ladder,
+                    dm.passiveDpPlus ? &dm : nullptr, rdna4dcn::hdmiY420LatchedOn());
                 probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
             }
         }
@@ -934,9 +977,12 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     prior.bpc = 8u;
                     prior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
                     rdna4hdmi::AviInfoParams avi {};
-                    avi.encoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+                    avi.encoding = hdmiPlan.pixelEncoding;
                     avi.colorimetry = rdna4hdmi::HdmiColorimetry::Bt709;
-                    avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
+                    avi.quantRange = (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420)
+                                         ? rdna4hdmi::HdmiQuantRange::Limited
+                                         : rdna4hdmi::HdmiQuantRange::Full;
+                    avi.vic = rdna4edidmodes::matchCtaVic(mode.timing);
                     hdmiRes = rdna4dcn::switchHdmiRefreshRate(
                         driver, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
                     linkOk = (hdmiRes.status == rdna4hdmi::HdmiSwitchStatus::Ok);
@@ -957,8 +1003,17 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     const rdna4det::Hw detHw = make_det_hw(&planeCk);
                     const rdna4det::CrbPlan crb =
                         rdna4hdmiauto::plan_primary_cold_crb_preserving_siblings(detHw, cand.otg, 4u);
-                    if (crb.status == rdna4det::kOk &&
-                        rdna4det::program_multi_pipe_det(detHw, crb, 50000u) == rdna4det::kOk) {
+                    // Defer DET_SIZE_CURRENT latch verification on the cold power-gated pipe:
+                    // DOMAIN<otg> is still off until bringup_secondary_plane() powers it on.
+                    rdna4det::DetDiag detDiag {};
+                    const rdna4det::Status detSt = (crb.status == rdna4det::kOk)
+                        ? rdna4det::program_multi_pipe_det(detHw, crb, 50000u, &detDiag, (1u << cand.otg))
+                        : crb.status;
+                    if (detSt != rdna4det::kOk) {
+                        RDNA4LOG("primary-fb: cold-bringup CRB/DET FAILED on OTG%u (crb=%u det=%u blk=%u target=%u raw=%#x->%#x)",
+                                 cand.otg, static_cast<unsigned>(crb.status), static_cast<unsigned>(detSt),
+                                 detDiag.failedBlock, detDiag.targetSegs, detDiag.rawBefore, detDiag.rawAfter);
+                    } else {
                         clearConsoleVram(static_cast<uint32_t>(rawFrameBytes));
                         rdna4secplane::PlaneHw phw {};
                         phw.cookie = &planeCk;
@@ -1023,18 +1078,22 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
             fEdidLen = edidLen;
             if (cand.isDp) {
                 fDpcdCaps = sc->dpcd;
+                fDpDualMode = rdna4dppp::DpDualModeCaps {};
                 fTrainedLinkRate = trainedRate;
                 fTrainedLanes = mode.dpLanes ? mode.dpLanes : 4u;
             } else {
                 fDpcdCaps = rdna4aux::DpcdCaps {};
+                fDpDualMode = cand.isPassiveDpPlus ? cand.dpDualMode : rdna4dppp::DpDualModeCaps {};
                 fHdmiCaps = mode.caps;
                 fScdcProbe = sc->scdc;
                 fHdmiPrior.transport = hdmiPlan.transport;
+                fHdmiPrior.pixelEncoding = hdmiPlan.pixelEncoding;
                 fHdmiPrior.pixelClockKhz = hdmiPlan.pixelClockKhz;
                 fHdmiPrior.bpc = hdmiPlan.bpc;
                 fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
                 fHdmiPrior.frlRate = hdmiRes.trainedFrlRate;
                 fHdmiPrior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
+                fHdmiPrior.odmCombined = false;
             }
             fLinkBpc = 8u;
             fDscOn = false;
@@ -1062,6 +1121,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 
     IOFree(sc, sizeof(ColdBringupScratch));
     if (!broughtUp) {
+        RDNA4LOG("primary-fb: cold-bringup exhausted %u route(s) (hpdMask=%#x secHpdMask=%#x mmioLost=%u)",
+                 nRoutes, seenHpdMask, secHpdMask, mmioUnavailable ? 1u : 0u);
         fActiveOutput = rdna4aux::ActiveOutput {};
         __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
         fDisplayConnected = false;
@@ -1170,6 +1231,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
         if (!fHdmiCaps.valid) {
             (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
+            if (fDpDualMode.passiveDpPlus) {
+                rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&fHdmiCaps, fDpDualMode);
+            }
         }
         hdmiWantBpc =
             ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
@@ -1267,6 +1331,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                     st.lanes = rdna4fbprimary::dmlStreamLanes(false, 0u);
                     st.dscSlices = hdmiPlan.useDsc ? hdmiPlan.dscSlicesH : 0u;
                     st.dscBppX16 = hdmiPlan.useDsc ? hdmiPlan.dscBppX16 : 0u;
+                    st.outputYCbCr420 = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiTmds) &&
+                                        (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
                 }
                 st.cursorWidth = 64u;
                 dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
@@ -1447,10 +1513,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         route.pllIdx  = static_cast<uint8_t>(route.link & 3u);
 
         rdna4hdmi::AviInfoParams avi {};
-        avi.encoding    = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+        const bool isY420Plan = (hdmiPlan.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
+        avi.encoding    = hdmiPlan.pixelEncoding;
         avi.colorimetry = hdmiWantHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
-                                      : rdna4hdmi::HdmiColorimetry::DefaultSrgb;
-        avi.quantRange  = rdna4hdmi::HdmiQuantRange::Full;
+                                      : (isY420Plan ? rdna4hdmi::HdmiColorimetry::Bt709
+                                                    : rdna4hdmi::HdmiColorimetry::DefaultSrgb);
+        avi.quantRange  = isY420Plan ? rdna4hdmi::HdmiQuantRange::Limited
+                                     : rdna4hdmi::HdmiQuantRange::Full;
+        avi.vic         = rdna4edidmodes::matchCtaVic(timing);
 
         // Yield modeLease before switchHdmiRefreshRate so HdmiLeaseHolder can yield across >=1 ms waits.
         modeLease.release();
@@ -1471,11 +1541,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fOdmCombined = (nextPartner < DCN41_NUM_PIPES);
             __atomic_store_n(&fPartnerPipe, nextPartner, __ATOMIC_RELEASE);
             fHdmiPrior.transport      = hdmiPlan.transport;
+            fHdmiPrior.pixelEncoding  = hdmiPlan.pixelEncoding;
             fHdmiPrior.pixelClockKhz  = hdmiPlan.pixelClockKhz;
             fHdmiPrior.bpc            = hdmiPlan.bpc;
             fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
+            fHdmiPrior.odmCombined    = fOdmCombined;
 
             bool planeOk = false;
             if (modeLease.ensure()) {
@@ -1607,9 +1679,16 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
                 }
             } else {
                 const uint32_t dig = fActiveOutput.dig;
-                hwOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, activeOtg(), dig, want, fHdrMeta);
-                RDNA4LOG("primary-fb: HDMI HDR10 %s -> %s (otg=%u dig=%u)",
-                         want ? "enter" : "exit", hwOk ? "OK" : "FAILED", activeOtg(), dig);
+                rdna4edidmodes::DetailedTiming curT {};
+                const uint8_t curVic = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curT)
+                                           ? rdna4edidmodes::matchCtaVic(curT)
+                                           : 0u;
+                hwOk = rdna4hdmi::sync_hdmi_hdr10_signaling(
+                    hw, activeOtg(), dig, want, fHdrMeta,
+                    fHdmiPrior.pixelEncoding, activeOtg(), curVic);
+                RDNA4LOG("primary-fb: HDMI HDR10 %s -> %s (otg=%u dig=%u y420=%u)",
+                         want ? "enter" : "exit", hwOk ? "OK" : "FAILED", activeOtg(), dig,
+                         (fHdmiPrior.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420) ? 1u : 0u);
             }
 
             if (hwOk && want != fHdrActive) {

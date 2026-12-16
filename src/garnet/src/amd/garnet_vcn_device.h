@@ -80,7 +80,7 @@ bool jpeg_enabled();
 bool vt_proc_denied(const char *procName, bool isWsSession);
 kern_return_t boot_probe(BringupContext &ctx, bool dpg);
 kern_return_t quiesce(BringupContext &ctx);
-void resume(BringupContext &ctx);
+void resume(BringupContext &ctx, bool hwReset = false);
 kern_return_t teardown(BringupContext &ctx);
 
 } // namespace vcn5
