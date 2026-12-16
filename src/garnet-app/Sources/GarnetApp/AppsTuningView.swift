@@ -14,9 +14,9 @@ struct AppsTuningView: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Apps & Tuning")
+                    Text("App Tuning")
                         .font(.title2).bold()
-                    Text("Per-app shader compilation and optional frame generation overrides")
+                    Text("Optional shader and frame generation settings for individual apps.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -30,23 +30,23 @@ struct AppsTuningView: View {
 
             Form {
                 Section("Add Application") {
-                    Text("Default rendering is strictly synchronous and frame generation is disabled globally. Per-app overrides apply only to apps listed below when launched here or with garnetctl launch, and are stored per-user in ~/Library/Application Support/Garnet/app-profiles.json with no admin privileges or global changes.")
+                    Text("Apps use synchronous rendering by default. Overrides below apply when launched from here or with garnetctl launch.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
                     FileDropRow(
                         systemImage: "speedometer",
-                        message: "Drop an .app bundle or executable here, or choose one to add a per-app profile",
-                        buttonTitle: "Choose .app…",
+                        message: "Drop an app here or choose one to customize",
+                        buttonTitle: "Choose App…",
                         disabled: model.isBusy,
                         onPick: pickAppOrExecutable,
                         onDropURL: { model.addAppPerformanceProfile(at: $0) }
                     )
 
                     HStack {
-                        TextField("Bundle ID or executable name (e.g. com.example.Game)", text: $manualTarget)
+                        TextField("Bundle ID or executable name (for example com.example.Game)", text: $manualTarget)
                             .textFieldStyle(.roundedBorder)
-                        Button("Add") {
+                        Button("Add App") {
                             let value = manualTarget
                             manualTarget = ""
                             model.addAppPerformanceProfile(target: value)
@@ -62,9 +62,9 @@ struct AppsTuningView: View {
                     }
                 }
 
-                Section("Configured App Profiles") {
+                Section("App Profiles") {
                     if model.appProfiles.isEmpty {
-                        Text("No per-app overrides configured. All apps run with synchronous rendering and without frame generation.")
+                        Text("No app profiles yet. All apps use default rendering settings.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -112,7 +112,7 @@ struct AppsTuningView: View {
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
         panel.allowedContentTypes = [UTType.applicationBundle, UTType.unixExecutable]
-        panel.prompt = "Add"
+        panel.prompt = "Add App"
         if panel.runModal() == .OK, let url = panel.url {
             model.addAppPerformanceProfile(at: url)
         }
@@ -137,7 +137,7 @@ private struct AppTuningProfileRow: View {
                         .foregroundColor(.secondary)
                     if let path = profile.appPath, !path.isEmpty {
                         Text(path)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -170,14 +170,13 @@ private struct AppTuningProfileRow: View {
                         onUpdate(updated)
                     }
                 ))
-                .font(.caption)
                 .disabled(disabled)
-                Text("Reduces cold-cache shader hitches for graphics pipelines. Compute, CoreML, and MPS pipelines always stay synchronous.")
-                    .font(.caption2)
+                Text("Reduces shader stutter in games. Compute, CoreML, and MPS workloads stay synchronous.")
+                    .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 16) {
                     Toggle(isOn: Binding(
                         get: { profile.experimentalAFMF },
@@ -198,7 +197,6 @@ private struct AppTuningProfileRow: View {
                                 .cornerRadius(4)
                         }
                     }
-                    .font(.caption)
                     .disabled(disabled)
 
                     Toggle("Adaptive Guard", isOn: Binding(
@@ -209,17 +207,16 @@ private struct AppTuningProfileRow: View {
                             onUpdate(updated)
                         }
                     ))
-                    .font(.caption)
                     .disabled(disabled || !profile.experimentalAFMF)
                 }
-                Text("Opt-in optical-flow interpolation (disabled by default; unlisted apps bypass the layer with zero GPU overhead). Adaptive Guard pauses interpolation on scene cuts, rapid pans, < 35 FPS, or near display refresh.")
-                    .font(.caption2)
+                Text("Generates interpolated frames for smoother motion. Adaptive Guard pauses interpolation on scene cuts, fast pans, or low frame rates.")
+                    .font(.caption)
                     .foregroundColor(.secondary)
             }
 
-            DisclosureGroup("Diagnostic Kill-Switches") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Disable Async Prewarm (GARNET_ASYNC_PREWARM=0)", isOn: Binding(
+            DisclosureGroup("Troubleshooting Overrides") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Disable Async Prewarm", isOn: Binding(
                         get: { profile.disableAsyncPrewarm },
                         set: { next in
                             var updated = profile
@@ -227,7 +224,7 @@ private struct AppTuningProfileRow: View {
                             onUpdate(updated)
                         }
                     ))
-                    Toggle("Disable GPL Fast-Link (GARNET_GPL=0)", isOn: Binding(
+                    Toggle("Disable Fast Graphics Pipeline Linking", isOn: Binding(
                         get: { profile.disableGPL },
                         set: { next in
                             var updated = profile
@@ -235,7 +232,7 @@ private struct AppTuningProfileRow: View {
                             onUpdate(updated)
                         }
                     ))
-                    Toggle("Disable Disk Shader Cache (GARNET_NO_DISK_CACHE=1)", isOn: Binding(
+                    Toggle("Disable Disk Shader Cache", isOn: Binding(
                         get: { profile.disableDiskCache },
                         set: { next in
                             var updated = profile
@@ -245,7 +242,7 @@ private struct AppTuningProfileRow: View {
                     ))
                 }
                 .font(.caption)
-                .padding(.top, 2)
+                .padding(.top, 4)
                 .disabled(disabled)
             }
             .font(.caption)

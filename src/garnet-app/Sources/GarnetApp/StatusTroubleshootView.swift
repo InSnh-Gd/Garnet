@@ -9,6 +9,9 @@ struct StatusTroubleshootView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualProcName: String = ""
     @State private var showClearDenylistConfirm: Bool = false
+    @State private var showTechnicalDetails: Bool = false
+    @State private var showVideoCheckDetails: Bool = false
+    @State private var showPowerDetails: Bool = false
     @State private var fanTargetPct: Double = 50.0
     @State private var fanSliderInitialized: Bool = false
     @State private var odCurveSpecText: String = ""
@@ -24,10 +27,15 @@ struct StatusTroubleshootView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Runtime Status, App Denylist & Diagnostics")
-                    .font(.title2).bold()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Status")
+                        .font(.title2).bold()
+                    Text("Live driver health, cooling, video decoding, and troubleshooting tools.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
                 Spacer()
-                Button("Refresh Status") { model.refreshAll() }
+                Button("Refresh") { model.refreshAll() }
                     .disabled(model.isBusy)
             }
             .padding(.horizontal, 20)
@@ -39,21 +47,24 @@ struct StatusTroubleshootView: View {
             }
 
             if let bs = model.installedBundleState, bs.driverKextMatchesPayload == false {
+                let mismatchSummary = bs.mismatchedLoadedKexts.isEmpty
+                    ? "Garnet.kext"
+                    : bs.mismatchedLoadedKexts.joined(separator: ", ")
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Loaded Garnet.kext Does Not Match This Release")
+                        Text("Loaded Driver Does Not Match This Release")
                             .font(.subheadline).bold()
                         Text(
                             model.selectedInstallMode == .bootkc
-                                ? "Loaded Garnet.kext UUID (\(bs.loadedDriverUUID ?? "unknown")) differs from this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run OpenCore Assistant -> Configure OpenCore in Full SIP BootKC mode to update EFI/OC/Kexts/ and reboot."
-                                : "Loaded Garnet.kext UUID (\(bs.loadedDriverUUID ?? "unknown")) differs from this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run Install / Upgrade Driver and reboot."
+                                ? "Version mismatch detected (\(mismatchSummary)). Apply your Full SIP (BootKC) configuration on the OpenCore tab and reboot."
+                                : "Version mismatch detected (\(mismatchSummary)). Run Install or Upgrade on the Install tab and reboot."
                         )
                         .font(.caption)
                     }
                     Spacer()
-                    Button(model.selectedInstallMode == .bootkc ? "OpenCore Assistant" : "Install / Upgrade") {
+                    Button(model.selectedInstallMode == .bootkc ? "Open OpenCore" : "Open Install") {
                         model.selectedSection = (model.selectedInstallMode == .bootkc) ? .opencore : .install
                     }
                     .controlSize(.small)
@@ -64,133 +75,67 @@ struct StatusTroubleshootView: View {
             }
 
             Form {
-                Section("Driver & Display Status") {
+                Section("Overview") {
                     if let st = model.runtimeStatus {
-                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        let activeVideoReport = model.videoSelfcheckReport ?? st.hardwareVideo
+
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
                             GridRow {
-                                Text("Garnet.kext:").bold()
-                                Text(st.driverAttached ? "Loaded" : (st.driverLoaded ? "Loaded (Parked / Not Attached)" : "Not loaded"))
-                                    .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
-                                Text("GarnetAccel.kext:").bold()
-                                Text(st.accelLoaded ? "Loaded" : "Not loaded").foregroundColor(st.accelLoaded ? .green : .secondary)
-                            }
-                            GridRow {
-                                Text("GarnetHDAU.kext:").bold()
-                                Text(st.hdauLoaded ? (st.hdauState.map { "Loaded (\($0))" } ?? "Loaded") : "Not loaded")
-                                    .foregroundColor(st.hdauLoaded ? .green : .secondary)
-                                Text("SMCGarnetGPU.kext:").bold()
-                                Text(st.smcLoaded ? "Loaded" : "Not loaded")
-                                    .foregroundColor(st.smcLoaded ? .green : .secondary)
-                            }
-                            GridRow {
-                                Text("GarnetPCIBarCompat:").bold()
-                                Text(st.pciBarCompatLoaded ? "Loaded (\(st.iopciCompatMatchMode ?? "?"))" : "Not loaded")
-                                Text("IOPCIFamily UUID:").bold()
-                                Text(st.iopciCompatUUID ?? "n/a").font(.system(.caption, design: .monospaced))
-                            }
-                            GridRow {
-                                Text("BAR0 Aperture:").bold()
-                                Text(st.bar0CurrentMB.map { "\($0) MB" } ?? "unknown")
-                                Text("Display:").bold()
-                                Text(st.displayPrimaryStatus ?? "unknown")
-                            }
-                            GridRow {
-                                Text("AppleVTD / IOMMU:").bold()
-                                Text(st.iommuSummary)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundColor(st.iommuStatus == "refused-killswitch" ? .orange : (st.iommuActive == true ? .green : .secondary))
-                                    .gridCellColumns(3)
-                            }
-                            GridRow {
-                                Text("Multi-Display (DP / HDMI):").bold()
-                                Text(st.multiDisplay.summary)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
-                                    .gridCellColumns(3)
-                            }
-                            GridRow {
-                                Text("Installed Payload:").bold()
-                                Text(st.installedVersion ?? "none")
-                                Text("Vulkan ICD:").bold()
-                                Text(st.vulkanInstalled ? "Installed" : "Not Installed")
-                            }
-                            GridRow {
-                                Text("VideoToolbox Bridge:").bold()
-                                Text(st.videoToolboxBridgeInstalled ? "Installed" : "Not installed")
-                                    .foregroundColor(st.videoToolboxBridgeInstalled ? .green : .secondary)
-                                Text("VT Launcher:").bold()
-                                Text(st.videoToolboxBridgeInstalled ? "garnetctl vt-run -- <cmd>" : "n/a")
-                                    .font(.system(.caption, design: .monospaced))
-                            }
-                            GridRow {
-                                Text("VA-GVA Driver:").bold()
-                                Text(st.vaDriverInstalled ? "Installed" : "Not installed")
-                                    .foregroundColor(st.vaDriverInstalled ? .green : .secondary)
-                                Text("Hardware Video:").bold()
-                                Text((model.videoSelfcheckReport ?? st.hardwareVideo).summary)
-                                    .foregroundColor(videoSummaryColor(model.videoSelfcheckReport ?? st.hardwareVideo))
-                            }
-                            GridRow {
-                                Text("MediaExtension (AV1/VP9):").bold()
-                                Text(mediaExtBadge(st.mediaExtension))
-                                    .foregroundColor(mediaExtColor(st.mediaExtension))
-                                Text("Extension Settings:").bold()
-                                if st.mediaExtension.needsUserAction {
-                                    Button("Open Login Items & Extensions…") {
-                                        model.openMediaExtensionSettings()
+                                Text("Driver")
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(driverOverviewLabel(st))
+                                        .fontWeight(.medium)
+                                        .foregroundColor(driverOverviewColor(st))
+                                    if st.runningKextVersionMismatch {
+                                        Text("Update Needed")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.18))
+                                            .foregroundColor(.orange)
+                                            .cornerRadius(4)
                                     }
-                                    .buttonStyle(.link)
-                                    .font(.caption)
-                                } else {
-                                    Text(GarnetPaths.mediaExtensionSettingsPath)
-                                        .font(.caption2)
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                            if let thermal = st.thermalStatus {
-                                GridRow {
-                                    Text("Thermal (Temp / Fan):").bold()
-                                    Text(thermal)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .gridCellColumns(3)
                                 }
                             }
                             GridRow {
-                                Text("SMU Telemetry:").bold()
-                                Text(smuTelemetryLabel(st))
-                                    .foregroundColor(smuTelemetryColor(st))
-                                Text("SMU Driver IF:").bold()
-                                Text(st.smuDriverIfVersion ?? "n/a")
-                                    .font(.system(.caption, design: .monospaced))
+                                Text("Displays")
+                                    .foregroundColor(.secondary)
+                                Text(displayOverviewLabel(st))
+                                    .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
                             }
                             GridRow {
-                                Text("AMFI Trust Mode:").bold()
-                                Text(amfiStatusLabel(st))
-                                    .foregroundColor(st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
-                                Text("AMFIAnchor Status:").bold()
-                                Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? "Present" : "Not loaded"))
-                                    .font(.system(.caption, design: .monospaced))
+                                Text("Thermal & Fan")
+                                    .foregroundColor(.secondary)
+                                Text(thermalOverviewLabel(st))
+                                    .foregroundColor(st.thermalStatus != nil || st.fanStatus != nil ? .primary : .secondary)
                             }
                             GridRow {
-                                Text("Authenticated Root (SSV):").bold()
-                                Text(st.securityPosture.authenticatedRootState.displayName)
-                                    .foregroundColor(authRootColor(st.securityPosture.authenticatedRootState))
-                                Text("SIP Kext / FS Policy:").bold()
-                                Text(st.securityPosture.sipKextFsState.displayName(csrHex: st.securityPosture.csrActiveConfigHex))
-                                    .font(.system(.caption, design: .monospaced))
+                                Text("Security")
+                                    .foregroundColor(.secondary)
+                                Text(securityOverviewLabel(st))
+                                    .foregroundColor(securityOverviewColor(st))
                             }
                             GridRow {
-                                Text("Boot Watchdog:").bold()
-                                Text(watchdogLabel(st.bootWatchdog))
-                                    .foregroundColor(watchdogColor(st.bootWatchdog))
-                                Text("Failed Boot Count:").bold()
-                                Text("\(st.bootWatchdog.failCount)")
+                                Text("Hardware Video")
+                                    .foregroundColor(.secondary)
+                                HStack(spacing: 8) {
+                                    Text(activeVideoReport.summary)
+                                        .foregroundColor(videoSummaryColor(activeVideoReport))
+                                    if st.mediaExtension.needsUserAction {
+                                        Button("Open Extensions…") {
+                                            model.openMediaExtensionSettings()
+                                        }
+                                        .buttonStyle(.link)
+                                        .font(.caption)
+                                    }
+                                }
                             }
                         }
-                        .font(.caption)
+
                         if let recNotice = st.recoveryCompleteNotice {
                             Label {
-                                Text("Safe-Boot Recovery Uninstall Completed: \(recNotice.replacingOccurrences(of: "\n", with: " · "))")
+                                Text("Safe-boot recovery completed: \(recNotice.replacingOccurrences(of: "\n", with: " · "))")
                                     .font(.caption)
                             } icon: {
                                 Image(systemName: "arrow.uturn.backward.circle.fill")
@@ -198,6 +143,7 @@ struct StatusTroubleshootView: View {
                             .foregroundColor(.blue)
                             .padding(.top, 4)
                         }
+
                         if st.smuTelemetryState == .unverified {
                             Label {
                                 Text(smuUnverifiedWarning(st))
@@ -208,23 +154,22 @@ struct StatusTroubleshootView: View {
                             .foregroundColor(st.smuMetricsPlausible == false ? .red : .orange)
                             .padding(.top, 4)
                         }
+
                         if st.mediaExtension.needsUserAction {
                             MediaExtensionGuidanceCard(model: model, status: st.mediaExtension)
                         }
-                        VStack(alignment: .leading, spacing: 4) {
-                            Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption).bold()
-                                .foregroundColor(.orange)
-                            Text(PreflightChecker.macOSUpdateWarning)
-                                .font(.caption2)
+
+                        DisclosureGroup("Technical Details", isExpanded: $showTechnicalDetails) {
+                            technicalDetailsGrid(st)
+                                .padding(.top, 6)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Collecting driver status...")
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                         }
-                        .padding(8)
-                        .background(Color.orange.opacity(0.1))
-                        .cornerRadius(6)
-                        .padding(.top, 4)
-                    } else {
-                        Text("Collecting runtime status...").font(.caption).foregroundColor(.secondary)
                     }
                 }
 
@@ -235,91 +180,27 @@ struct StatusTroubleshootView: View {
                         fanControlSection(fan)
                     }
 
-                    Section("Power Saving Features") {
-                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                            GridRow {
-                                Text("Idle GPU Sleep (GFXOFF):").bold()
-                                Text(st.powerFeatures.gfxOffBadge)
-                                    .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
-                                Text(powerHint(for: "gfxoff", badge: st.powerFeatures.gfxOffBadge))
-                                    .foregroundColor(.secondary)
-                            }
-                            GridRow {
-                                Text("Display Power Firmware (DMUB):").bold()
-                                Text(st.powerFeatures.dalDmubBadge)
-                                    .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
-                                Text(powerHint(for: "dmub", badge: st.powerFeatures.dalDmubBadge))
-                                    .foregroundColor(.secondary)
-                            }
-                            GridRow {
-                                Text("Memory Power Saving (SubVP — Deprecated):").bold()
-                                Text(st.powerFeatures.subVPBadge)
-                                    .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
-                                Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
-                                    .foregroundColor(.secondary)
-                            }
-                            if st.s3Telemetry.isAvailable {
-                                GridRow {
-                                    Text("S3 Deep Sleep (garnet-s3):").bold()
-                                    Text(st.s3Telemetry.badge)
-                                        .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(st.s3Telemetry.summary)
-                                            .font(.system(.caption, design: .monospaced))
-                                        Text(s3Hint(st.s3Telemetry))
-                                            .foregroundColor(.secondary)
-                                    }
-                                }
-                            }
-                            if st.runPmTelemetry.isAvailable {
-                                GridRow {
-                                    Text("Runtime PM (garnet-runpm):").bold()
-                                    Text(st.runPmTelemetry.badge)
-                                        .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(st.runPmTelemetry.summary)
-                                            .font(.system(.caption, design: .monospaced))
-                                        Text(runPmHint(st.runPmTelemetry))
-                                            .foregroundColor(.secondary)
-                                    }
-                                }
-                            }
-                            if let pat = st.patStatus {
-                                GridRow {
-                                    Text("IA32_PAT WC (garnet-pat-wc):").bold()
-                                    Text(pat)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text("Default ON all-core PA6=WC write-combining; set garnet-pat-wc=0 to disable.")
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        .font(.caption)
-                        if let fams2 = st.powerFeatures.dalDmubFams2Ver {
-                            Text("Firmware version: \(fams2)")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
+                    powerManagementSection(st)
                 }
 
-                Section("Metal Application Denylist") {
-                    Text("Desktop Metal apps use Garnet GPU acceleration by default (pass garnet-apps-allowlist=1 for strict allow-list mode) with 3-strike timeout fallback. Add misbehaving apps below; WindowServer and GARNET_ALLOW=1 root tools are always immune. Stored in \(GarnetPaths.denylistPath).")
+                Section("Metal App Denylist") {
+                    Text("Exclude apps from Garnet Metal acceleration if they crash or render incorrectly. WindowServer is always exempt.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
                     FileDropRow(
                         systemImage: "app.dashed",
-                        message: "Drop an .app bundle here or choose one to extract its bundle ID and executable",
-                        buttonTitle: "Choose .app…",
+                        message: "Drop an app here or choose one to exclude from Garnet Metal",
+                        buttonTitle: "Choose App…",
                         disabled: model.isBusy,
                         onPick: pickAppToDenylist,
                         onDropURL: { model.addDenylistApp(at: $0) }
                     )
 
                     HStack {
-                        TextField("Process name (e.g. AdobeIllustrator)", text: $manualProcName)
+                        TextField("Process name (for example AdobeIllustrator)", text: $manualProcName)
                             .textFieldStyle(.roundedBorder)
-                        Button("Add") {
+                        Button("Add Process") {
                             let v = manualProcName
                             manualProcName = ""
                             model.addDenylistProc(v)
@@ -333,7 +214,7 @@ struct StatusTroubleshootView: View {
                     }
 
                     if model.denylistEntries.isEmpty {
-                        Text("No custom denylist entries configured.")
+                        Text("No apps excluded.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -342,7 +223,7 @@ struct StatusTroubleshootView: View {
                                 Text(entry.rawLine)
                                     .font(.system(.caption, design: .monospaced))
                                 Spacer()
-                                Button("Remove…") {
+                                Button("Remove Entry") {
                                     model.removeDenylistEntry(entry)
                                 }
                                 .buttonStyle(.borderless)
@@ -354,8 +235,8 @@ struct StatusTroubleshootView: View {
 
                 CacheManagementSectionView(model: model)
 
-                Section("Post-Update AuxKC Recovery") {
-                    Text("After a macOS 26.x point update invalidates AuxiliaryKernelExtensions.kc, rebuild it in one step without reinstalling userspace bundles or touching the EFI partition. Verifies kext identity and host KernelCollection layout compatibility before touching disk.")
+                Section("AuxKC Recovery") {
+                    Text("After a macOS update clears AuxKC extensions, rebuild the extension cache here without reinstalling bundles or changing your EFI.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -363,7 +244,7 @@ struct StatusTroubleshootView: View {
                         Button {
                             model.runRebuildAux(dryRun: true)
                         } label: {
-                            Label("Check AuxKC Layout", systemImage: "checkmark.shield")
+                            Label("Check Layout", systemImage: "checkmark.shield")
                         }
                         .disabled(model.isBusy)
 
@@ -382,8 +263,8 @@ struct StatusTroubleshootView: View {
                     }
                 }
 
-                Section("Troubleshooting Diagnostics") {
-                    Text("Exports a .tar.gz archive with activation & translator logs, LaunchDaemon status, preflight JSON, driver/accelerator/display IORegistry dumps, system_profiler displays, kmutil showloaded output, and unified logs (username, home paths, serial number, and hardware UUID scrubbed).")
+                Section("Export Diagnostics") {
+                    Text("Save a sanitized diagnostics archive with driver logs, display info, and system status for troubleshooting. Personal paths and hardware IDs are scrubbed.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -391,7 +272,7 @@ struct StatusTroubleshootView: View {
                         Button {
                             model.exportDiagnosticsOneClick()
                         } label: {
-                            Label("Export Diagnostics to Desktop", systemImage: "square.and.arrow.up")
+                            Label("Export to Desktop", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(model.isExportingDiag)
@@ -422,11 +303,26 @@ struct StatusTroubleshootView: View {
                 }
             }
             .formStyle(.grouped)
+            .onAppear {
+                syncExpandedDisclosures()
+            }
+            .onChange(of: model.videoSelfcheckReport) {
+                if model.videoSelfcheckReport != nil {
+                    showVideoCheckDetails = true
+                }
+            }
+            .onChange(of: model.runtimeStatus?.hardwareVideo.passed) {
+                syncExpandedDisclosures()
+            }
+            .onChange(of: model.runtimeStatus?.hardwareVideo.degraded) {
+                syncExpandedDisclosures()
+            }
             .confirmationDialog(
-                "Remove all \(model.denylistEntries.count) denylist \(model.denylistEntries.count == 1 ? "entry" : "entries")?",
-                isPresented: $showClearDenylistConfirm
+                "Remove all \(model.denylistEntries.count) excluded \(model.denylistEntries.count == 1 ? "app" : "apps")?",
+                isPresented: $showClearDenylistConfirm,
+                titleVisibility: .visible
             ) {
-                Button("Clear All", role: .destructive) {
+                Button("Clear Denylist", role: .destructive) {
                     model.clearDenylist()
                 }
                 Button("Cancel", role: .cancel) {}
@@ -434,8 +330,287 @@ struct StatusTroubleshootView: View {
         }
     }
 
-    private func amfiStatusLabel(_ st: RuntimeStatusReport) -> String {
-        st.securityPosture.amfiState.displayName
+    private func syncExpandedDisclosures() {
+        if let st = model.runtimeStatus {
+            let video = model.videoSelfcheckReport ?? st.hardwareVideo
+            if !video.passed || video.degraded || model.videoSelfcheckReport != nil {
+                showVideoCheckDetails = true
+            }
+            let powerAlert = [st.powerFeatures.gfxOffBadge, st.powerFeatures.dalDmubBadge, st.powerFeatures.subVPBadge]
+                .contains(where: { $0 == "Faulted" || $0 == "Refused" || $0 == "Quarantined" })
+                || st.s3Telemetry.isQuarantined
+                || st.runPmTelemetry.isQuarantined
+            if powerAlert {
+                showPowerDetails = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func technicalDetailsGrid(_ st: RuntimeStatusReport) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+            GridRow {
+                Text("Garnet.kext:").bold()
+                Text(st.driverAttached ? "Loaded" : (st.driverLoaded ? "Loaded (Parked)" : "Not loaded"))
+                    .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
+                Text("GarnetAccel.kext:").bold()
+                Text(st.accelLoaded ? "Loaded" : "Not loaded")
+                    .foregroundColor(st.accelLoaded ? .green : .secondary)
+            }
+            GridRow {
+                Text("GarnetHDAU.kext:").bold()
+                Text(st.hdauLoaded ? (st.hdauState.map { "Loaded (\($0))" } ?? "Loaded") : "Not loaded")
+                    .foregroundColor(st.hdauLoaded ? .green : .secondary)
+                Text("SMCGarnetGPU.kext:").bold()
+                Text(st.smcLoaded ? "Loaded" : "Not loaded")
+                    .foregroundColor(st.smcLoaded ? .green : .secondary)
+            }
+            GridRow {
+                Text("GarnetPCIBarCompat:").bold()
+                Text(st.pciBarCompatLoaded ? "Loaded (\(st.iopciCompatMatchMode ?? "?"))" : "Not loaded")
+                Text("IOPCIFamily UUID:").bold()
+                Text(st.iopciCompatUUID ?? "n/a")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            GridRow {
+                Text("BAR0 Aperture:").bold()
+                Text(st.bar0CurrentMB.map { "\($0) MB" } ?? "unknown")
+                Text("Display:").bold()
+                Text(st.displayPrimaryStatus ?? "unknown")
+            }
+            GridRow {
+                Text("AppleVTD / IOMMU:").bold()
+                Text(st.iommuSummary)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(st.iommuStatus == "refused-killswitch" ? .orange : (st.iommuActive == true ? .green : .secondary))
+                    .gridCellColumns(3)
+            }
+            GridRow {
+                Text("Multi-Display (DP / HDMI):").bold()
+                Text(st.multiDisplay.summary)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
+                    .gridCellColumns(3)
+            }
+            GridRow {
+                Text("Installed Payload:").bold()
+                Text(st.installedVersion ?? "none")
+                Text("Vulkan ICD:").bold()
+                Text(st.vulkanInstalled ? "Installed" : "Not installed")
+            }
+            if let runningVer = st.loadedDriverVersion {
+                GridRow {
+                    Text("Running Kext:").bold()
+                    Text(st.loadedDriverBuild.map { "\(runningVer) (build \($0))" } ?? runningVer)
+                        .foregroundColor(st.runningKextVersionMismatch ? .orange : .green)
+                        .gridCellColumns(3)
+                }
+                if st.runningKextVersionMismatch {
+                    GridRow {
+                        Text("Version Mismatch:").bold()
+                        Text("Running kext (\(runningVer)) differs from installed macOS payload (\(st.installedVersion ?? "none")). Update EFI/OC/Kexts or AuxKC and reboot.")
+                            .foregroundColor(.orange)
+                            .gridCellColumns(3)
+                    }
+                }
+            }
+            GridRow {
+                Text("VideoToolbox Bridge:").bold()
+                Text(st.videoToolboxBridgeInstalled ? "Installed" : "Not installed")
+                    .foregroundColor(st.videoToolboxBridgeInstalled ? .green : .secondary)
+                Text("VT Launcher:").bold()
+                Text(st.videoToolboxBridgeInstalled ? "garnetctl vt-run -- <cmd>" : "n/a")
+                    .font(.system(.caption, design: .monospaced))
+            }
+            GridRow {
+                Text("VA-GVA Driver:").bold()
+                Text(st.vaDriverInstalled ? "Installed" : "Not installed")
+                    .foregroundColor(st.vaDriverInstalled ? .green : .secondary)
+                Text("MediaExtension:").bold()
+                Text(mediaExtBadge(st.mediaExtension))
+                    .foregroundColor(mediaExtColor(st.mediaExtension))
+            }
+            if let thermal = st.thermalStatus {
+                GridRow {
+                    Text("Thermal:").bold()
+                    Text(thermal)
+                        .font(.system(.caption, design: .monospaced))
+                        .gridCellColumns(3)
+                }
+            }
+            GridRow {
+                Text("SMU Telemetry:").bold()
+                Text(smuTelemetryLabel(st))
+                    .foregroundColor(smuTelemetryColor(st))
+                Text("SMU Driver IF:").bold()
+                Text(st.smuDriverIfVersion ?? "n/a")
+                    .font(.system(.caption, design: .monospaced))
+            }
+            GridRow {
+                Text("AMFI Trust Mode:").bold()
+                Text(st.securityPosture.amfiState.displayName)
+                    .foregroundColor(st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
+                Text("AMFIAnchor Status:").bold()
+                Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? "Present" : "Not loaded"))
+                    .font(.system(.caption, design: .monospaced))
+            }
+            GridRow {
+                Text("Authenticated Root (SSV):").bold()
+                Text(st.securityPosture.authenticatedRootState.displayName)
+                    .foregroundColor(authRootColor(st.securityPosture.authenticatedRootState))
+                Text("SIP Policy:").bold()
+                Text(st.securityPosture.sipKextFsState.displayName(csrHex: st.securityPosture.csrActiveConfigHex))
+                    .font(.system(.caption, design: .monospaced))
+            }
+            GridRow {
+                Text("Boot Watchdog:").bold()
+                Text(watchdogLabel(st.bootWatchdog))
+                    .foregroundColor(watchdogColor(st.bootWatchdog))
+                Text("Failed Boot Count:").bold()
+                Text("\(st.bootWatchdog.failCount)")
+            }
+        }
+        .font(.caption)
+    }
+
+    @ViewBuilder
+    private func powerManagementSection(_ st: RuntimeStatusReport) -> some View {
+        Section("Power Management") {
+            HStack(spacing: 12) {
+                Label("Idle Sleep: \(st.powerFeatures.gfxOffBadge)", systemImage: "moon.zzz")
+                    .font(.caption)
+                    .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
+                Text("·")
+                    .foregroundColor(.secondary)
+                Label("Display Firmware: \(st.powerFeatures.dalDmubBadge)", systemImage: "display")
+                    .font(.caption)
+                    .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
+                Spacer()
+            }
+
+            DisclosureGroup("Power Management Details", isExpanded: $showPowerDetails) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                        GridRow {
+                            Text("Idle GPU Sleep (GFXOFF):").bold()
+                            Text(st.powerFeatures.gfxOffBadge)
+                                .foregroundColor(powerBadgeColor(st.powerFeatures.gfxOffBadge))
+                            Text(powerHint(for: "gfxoff", badge: st.powerFeatures.gfxOffBadge))
+                                .foregroundColor(.secondary)
+                        }
+                        GridRow {
+                            Text("Display Power Firmware (DMUB):").bold()
+                            Text(st.powerFeatures.dalDmubBadge)
+                                .foregroundColor(powerBadgeColor(st.powerFeatures.dalDmubBadge))
+                            Text(powerHint(for: "dmub", badge: st.powerFeatures.dalDmubBadge))
+                                .foregroundColor(.secondary)
+                        }
+                        GridRow {
+                            Text("Memory Power Saving (SubVP):").bold()
+                            Text(st.powerFeatures.subVPBadge)
+                                .foregroundColor(powerBadgeColor(st.powerFeatures.subVPBadge))
+                            Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
+                                .foregroundColor(.secondary)
+                        }
+                        if st.s3Telemetry.isAvailable {
+                            GridRow {
+                                Text("S3 Deep Sleep:").bold()
+                                Text(st.s3Telemetry.badge)
+                                    .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(st.s3Telemetry.summary)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text(s3Hint(st.s3Telemetry))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        if st.runPmTelemetry.isAvailable {
+                            GridRow {
+                                Text("Runtime PM (BACO):").bold()
+                                Text(st.runPmTelemetry.badge)
+                                    .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(st.runPmTelemetry.summary)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text(runPmHint(st.runPmTelemetry))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        if let pat = st.patStatus {
+                            GridRow {
+                                Text("Write-Combining (PAT):").bold()
+                                Text(pat)
+                                    .font(.system(.caption, design: .monospaced))
+                                Text("All-core write-combining is enabled by default for GPU memory performance.")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .font(.caption)
+
+                    if let fams2 = st.powerFeatures.dalDmubFams2Ver {
+                        Text("Display firmware version: \(fams2)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+    }
+
+    private func driverOverviewLabel(_ st: RuntimeStatusReport) -> String {
+        let state = st.driverAttached ? "Running" : (st.driverLoaded ? "Parked" : "Not loaded")
+        let ver = st.loadedDriverVersion ?? st.installedVersion
+        if let ver, !ver.isEmpty {
+            return "\(state) (\(ver))"
+        }
+        return state
+    }
+
+    private func driverOverviewColor(_ st: RuntimeStatusReport) -> Color {
+        if st.runningKextVersionMismatch { return .orange }
+        if st.driverAttached { return .green }
+        if st.driverLoaded { return .orange }
+        return .secondary
+    }
+
+    private func displayOverviewLabel(_ st: RuntimeStatusReport) -> String {
+        if !st.multiDisplay.summary.isEmpty && st.multiDisplay.badge != "Unavailable" {
+            return st.multiDisplay.summary
+        }
+        return st.displayPrimaryStatus ?? "Unknown"
+    }
+
+    private func thermalOverviewLabel(_ st: RuntimeStatusReport) -> String {
+        if let thermal = st.thermalStatus, !thermal.isEmpty {
+            return thermal
+        }
+        if let fan = st.fanStatus {
+            let rpm = fan.fanRPM.map { "\($0) RPM" } ?? "n/a"
+            let pwm = fan.fanPWMPct.map { "\($0)%" } ?? "n/a"
+            return "\(rpm) (\(pwm), \(fan.modeDisplayLabel))"
+        }
+        return "Unavailable"
+    }
+
+    private func securityOverviewLabel(_ st: RuntimeStatusReport) -> String {
+        let base = "\(st.securityPosture.authenticatedRootState.displayName) · \(st.securityPosture.amfiState.displayName)"
+        if st.bootWatchdog.state == .parked {
+            return "\(base) · Watchdog Parked"
+        }
+        return base
+    }
+
+    private func securityOverviewColor(_ st: RuntimeStatusReport) -> Color {
+        if st.bootWatchdog.state == .parked { return .orange }
+        if st.securityPosture.authenticatedRootState == .sealed && st.securityPosture.amfiState == .enabledViaAMFIAnchor {
+            return .green
+        }
+        return .primary
     }
 
     private func authRootColor(_ state: AuthenticatedRootState) -> Color {
@@ -451,7 +626,7 @@ struct StatusTroubleshootView: View {
         case .verified:
             return "Verified"
         case .unverified:
-            return st.smuMetricsPlausible == false ? "UNVERIFIED (Range Check Failed)" : "UNVERIFIED"
+            return st.smuMetricsPlausible == false ? "Unverified (range check failed)" : "Unverified"
         case .unavailable:
             return "Unavailable"
         }
@@ -467,17 +642,17 @@ struct StatusTroubleshootView: View {
 
     private func smuUnverifiedWarning(_ st: RuntimeStatusReport) -> String {
         let ver = st.smuDriverIfVersion ?? "unknown"
-        let rangeNote = st.smuMetricsPlausible == false ? " Range check FAILED." : ""
-        return "SMU PMFW interface \(ver) is outside the verified telemetry layout (0x2e–0x33 for SMU 14.0.2 / Navi 44; 0x2e–0x36 for SMU 14.0.3 / Navi 48).\(rangeNote) Reported clocks and sensors may be inaccurate."
+        let rangeNote = st.smuMetricsPlausible == false ? " Sensor range check failed." : ""
+        return "SMU firmware interface \(ver) is outside the verified telemetry layout (0x2e to 0x33 on Navi 44, 0x2e to 0x36 on Navi 48).\(rangeNote) Reported clocks and sensors may be inaccurate."
     }
 
     private func watchdogLabel(_ status: BootWatchdogStatus) -> String {
         switch status.state {
         case .healthy: return "Healthy"
         case .armed: return "Armed\(status.failCount > 0 ? " (\(status.failCount))" : "")"
-        case .parked: return "Parked — GPU acceleration paused"
-        case .bypassed: return "Bypassed by garnet-watchdog=0"
-        case .unavailable: return "Unavailable (NVRAM read/write failed)"
+        case .parked: return "Parked (GPU acceleration paused)"
+        case .bypassed: return "Bypassed"
+        case .unavailable: return "Unavailable"
         }
     }
 
@@ -495,7 +670,7 @@ struct StatusTroubleshootView: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [UTType.applicationBundle]
-        panel.prompt = "Add to Denylist"
+        panel.prompt = "Exclude App"
         if panel.runModal() == .OK, let u = panel.url {
             model.addDenylistApp(at: u)
         }
@@ -523,24 +698,25 @@ struct StatusTroubleshootView: View {
                     Text("Mode:").bold()
                     Text(fan.modeDisplayLabel)
                         .foregroundColor(fan.overrideActive ? .orange : (fan.allowed ? .primary : .secondary))
-                    Text("Source:").bold()
-                    Text(fan.source)
+                    Text("Current Speed:").bold()
+                    Text("\(fan.fanRPM.map { "\($0) RPM" } ?? "n/a") (\(fan.fanPWMPct.map { "\($0)%" } ?? "n/a"))")
                         .font(.system(.caption, design: .monospaced))
                 }
                 GridRow {
-                    Text("Current Speed:").bold()
-                    Text("\(fan.fanRPM.map { "\($0) RPM" } ?? "n/a") (\(fan.fanPWMPct.map { "\($0)%" } ?? "n/a") PWM)")
+                    Text("Safe Range:").bold()
+                    Text("\(bounds.lowerBound)% to \(bounds.upperBound)%")
                         .font(.system(.caption, design: .monospaced))
-                    Text("PWM Limits:").bold()
-                    Text("\(bounds.lowerBound)%..\(bounds.upperBound)%")
+                    Text("Control Source:").bold()
+                    Text(fan.source)
                         .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.secondary)
                 }
             }
             .font(.caption)
 
             if fan.allowed {
                 HStack(spacing: 12) {
-                    Text("Target PWM:")
+                    Text("Target Speed:")
                         .font(.caption)
                     Slider(
                         value: Binding(
@@ -557,7 +733,7 @@ struct StatusTroubleshootView: View {
                     Text("\(Int(effectiveTarget.rounded()))%")
                         .font(.system(.caption, design: .monospaced))
                         .frame(width: 40, alignment: .trailing)
-                    Button("Apply") {
+                    Button("Apply Fan Speed") {
                         model.setFanSpeed(pct: Int(effectiveTarget.rounded()))
                     }
                     .disabled(model.isBusy)
@@ -567,12 +743,12 @@ struct StatusTroubleshootView: View {
                     }
                     .disabled(model.isBusy)
                 }
-                Text("Manual speed applies a firmware-resident floor curve; high temperatures automatically ramp to 100%.")
-                    .font(.caption2)
+                Text("Manual speed sets a minimum floor. The GPU still ramps to 100% automatically under high temperatures.")
+                    .font(.caption)
                     .foregroundColor(.secondary)
             } else {
-                Text("Fan write control is unavailable (\(fan.reason ?? "read-only")). Monitoring remains active.")
-                    .font(.caption2)
+                Text("Manual fan control is unavailable (\(fan.reason ?? "read-only")). Monitoring remains active.")
+                    .font(.caption)
                     .foregroundColor(.secondary)
             }
 
@@ -598,11 +774,11 @@ struct StatusTroubleshootView: View {
         let pptHi = Double(max(od.pptMinPct + 1, od.pptMaxPct))
         let activePpt = min(pptHi, max(pptLo, odPptInitialized ? odPptOffsetPct : Double(od.pptOffsetPct)))
 
-        DisclosureGroup("Advanced: 5-Point Fan Curve, Zero-RPM Hysteresis & PPT Limit") {
+        DisclosureGroup("Fan Curve & Power Limit") {
             VStack(alignment: .leading, spacing: 10) {
                 if od.allowed && od.fanCurveSupported {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("5-Point Fan Curve (tempC:pwmPct, live limits \(od.tempMinC)..\(od.tempMaxC)C, \(od.pwmMinPct)..\(od.pwmMaxPct)%)")
+                        Text("5-Point Fan Curve (\(od.tempMinC) to \(od.tempMaxC) °C, \(od.pwmMinPct)% to \(od.pwmMaxPct)%)")
                             .font(.caption).bold()
                         HStack(spacing: 8) {
                             TextField(
@@ -640,7 +816,7 @@ struct StatusTroubleshootView: View {
                         }
                         if let err = odCurveValidationError {
                             Text(err)
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundColor(.red)
                         }
                     }
@@ -648,7 +824,7 @@ struct StatusTroubleshootView: View {
 
                 if od.allowed && od.zeroRpmSupported {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Zero-RPM Hysteresis (live stop bounds \(stopLo)..\(stopHi)C, stock \(od.baselineZeroRpmStopTempC)C)")
+                        Text("Zero-RPM Fan Stop (\(stopLo) to \(stopHi) °C, stock \(od.baselineZeroRpmStopTempC) °C)")
                             .font(.caption).bold()
                         HStack(spacing: 12) {
                             Toggle("Enable Zero-RPM", isOn: Binding(
@@ -661,7 +837,7 @@ struct StatusTroubleshootView: View {
                             .font(.caption)
                             .disabled(model.isBusy)
 
-                            Stepper("Stop: \(activeStopTemp)C", value: Binding(
+                            Stepper("Stop: \(activeStopTemp) °C", value: Binding(
                                 get: { activeStopTemp },
                                 set: {
                                     odZeroRpmInitialized = true
@@ -671,7 +847,7 @@ struct StatusTroubleshootView: View {
                             .font(.caption)
                             .disabled(model.isBusy)
 
-                            Stepper("Hyst: \(activeHyst)C", value: Binding(
+                            Stepper("Hysteresis: \(activeHyst) °C", value: Binding(
                                 get: { activeHyst },
                                 set: {
                                     odZeroRpmInitialized = true
@@ -692,14 +868,14 @@ struct StatusTroubleshootView: View {
                         }
                     }
                 } else {
-                    Text("Zero-RPM control is not advertised by this GPU's hardware OverDrive limits.")
-                        .font(.caption2)
+                    Text("Zero-RPM control is not exposed by this GPU's firmware limits.")
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
                 if od.pptAllowed && od.pptSupported && od.pptMinPct < od.pptMaxPct {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("PPT Power Limit Offset (live hardware bounds \(od.pptMinPct)%..+\(od.pptMaxPct)%)")
+                        Text("Power Limit Offset (\(od.pptMinPct)% to +\(od.pptMaxPct)%)")
                             .font(.caption).bold()
                         HStack(spacing: 12) {
                             Slider(
@@ -720,12 +896,12 @@ struct StatusTroubleshootView: View {
                                 .font(.system(.caption, design: .monospaced))
                                 .frame(width: 48, alignment: .trailing)
 
-                            Button("Apply PPT") {
+                            Button("Apply Power Limit") {
                                 model.setPptLimit(offsetPct: Int(activePpt.rounded()))
                             }
                             .disabled(model.isBusy)
 
-                            Button("Reset PPT") {
+                            Button("Reset Power Limit") {
                                 odPptInitialized = false
                                 model.resetPptLimit()
                             }
@@ -733,18 +909,18 @@ struct StatusTroubleshootView: View {
                         }
                     }
                 } else {
-                    Text("PPT power limit tuning is unavailable or locked by this GPU's OverDrive table.")
-                        .font(.caption2)
+                    Text("Power limit tuning is unavailable or locked on this GPU.")
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
                 if od.allowed || od.pptAllowed {
                     HStack {
-                        Text("Persistent curve/PPT settings are re-validated and re-applied on S3 resume (\(od.s3ReapplyCount) restored).")
-                            .font(.caption2)
+                        Text("Saved curve and power settings are re-applied after sleep (\(od.s3ReapplyCount) restored).")
+                            .font(.caption)
                             .foregroundColor(.secondary)
                         Spacer()
-                        Button("Reset Fan & PPT to Stock") {
+                        Button("Reset Fan & Power to Stock") {
                             fanSliderInitialized = false
                             odCurveInitialized = false
                             odZeroRpmInitialized = false
@@ -764,9 +940,9 @@ struct StatusTroubleshootView: View {
     private func mediaExtBadge(_ status: MediaExtensionStatus) -> String {
         switch status.state {
         case .enabled: return "Enabled"
-        case .disabled: return "Disabled (Enable in System Settings)"
-        case .registeredNotEnabled: return "Registered (Enable in System Settings)"
-        case .embeddedNotRegistered: return "Embedded (Not yet registered)"
+        case .disabled: return "Disabled in System Settings"
+        case .registeredNotEnabled: return "Needs approval in System Settings"
+        case .embeddedNotRegistered: return "Not yet registered"
         case .notEmbedded: return "Not embedded"
         }
     }
@@ -781,7 +957,7 @@ struct StatusTroubleshootView: View {
 
     @ViewBuilder
     private func hardwareVideoSection(_ videoRep: HardwareVideoSelfcheckReport) -> some View {
-        Section("Hardware Video Selfcheck") {
+        Section("Hardware Video") {
             HStack(spacing: 10) {
                 Text(videoRep.summary)
                     .font(.caption).bold()
@@ -793,35 +969,37 @@ struct StatusTroubleshootView: View {
                 Button {
                     model.runHardwareVideoSelfcheck()
                 } label: {
-                    Label("Run Video Selfcheck", systemImage: "play.rectangle")
+                    Label("Run Video Check", systemImage: "play.rectangle")
                 }
                 .disabled(model.isBusy || model.isRunningVideoSelfcheck)
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                ForEach(videoRep.checks) { item in
-                    GridRow {
-                        Text(videoStatusBadge(item.status))
-                            .font(.system(.caption2, design: .monospaced)).bold()
-                            .foregroundColor(videoStatusColor(item.status))
-                        Text(item.name).bold()
-                        Text(item.detail)
-                            .foregroundColor(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-            .font(.caption)
-
             if !videoRep.remedies.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(videoRep.remedies, id: \.self) { remedy in
-                        Text("Remedy: \(remedy)")
-                            .font(.caption2)
+                        Text(remedy)
+                            .font(.caption)
                             .foregroundColor(.orange)
                     }
                 }
-                .padding(.top, 2)
+            }
+
+            DisclosureGroup("Check Details (\(videoRep.checks.count))", isExpanded: $showVideoCheckDetails) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                    ForEach(videoRep.checks) { item in
+                        GridRow {
+                            Text(videoStatusBadge(item.status))
+                                .font(.system(.caption2, design: .monospaced)).bold()
+                                .foregroundColor(videoStatusColor(item.status))
+                            Text(item.name).bold()
+                            Text(item.detail)
+                                .foregroundColor(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .font(.caption)
+                .padding(.top, 6)
             }
         }
     }
@@ -873,45 +1051,45 @@ struct StatusTroubleshootView: View {
 
     private func s3Hint(_ telemetry: S3Telemetry) -> String {
         if telemetry.isQuarantined {
-            return "S3 wake faulted and entered quarantine; reboot to recover, and remove garnet-s3=1 if repeatable."
+            return "S3 wake failed and entered quarantine. Reboot to recover and turn off ACPI S3 Deep Sleep on the OpenCore tab."
         }
         if telemetry.isRefused {
-            return "Sleep transition was safely refused (for example VRAM eviction budget); remove garnet-s3=1 or set garnet-s3=0 to restore the sleep veto."
+            return "Sleep was safely blocked by the driver. Turn off ACPI S3 Deep Sleep on the OpenCore tab if you do not need it."
         }
-        return "Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto."
+        return "Controlled under Experimental Power Options on the OpenCore tab."
     }
 
     private func runPmHint(_ telemetry: RunPmTelemetry) -> String {
         if telemetry.isQuarantined {
-            return "Runtime PM wake faulted and entered quarantine; reboot to recover and remove garnet-runpm=1 if repeatable."
+            return "Runtime power management failed to wake and entered quarantine. Reboot and turn it off on the OpenCore tab."
         }
         if telemetry.audioPresent == true && telemetry.audioInD3 == false {
-            return "Blocked until companion PCI Function 1 display audio enters D3; requires zero active displays and zero BAR0 mmaps."
+            return "Waiting for GPU display audio to enter low power. Requires no active displays."
         }
-        return "Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3)."
+        return "For idle headless or secondary GPUs with no active displays or audio."
     }
 
     private func powerHint(for feature: String, badge: String) -> String {
         switch feature {
         case "gfxoff":
             switch badge {
-            case "Active": return "GPU enters low-power idle sleep. Disable in OpenCore Assistant if you notice wake issues."
+            case "Active": return "GPU enters low-power sleep when idle."
             case "Refused": return "Driver kept idle sleep off for safety on this system."
-            case "Faulted": return "Disabled after an unexpected wake issue. Uncheck in OpenCore Assistant."
-            default: return "Enable in the OpenCore Assistant tab to lower idle GPU temperature."
+            case "Faulted": return "Disabled after a wake issue. Turn off Idle GPU Sleep on the OpenCore tab."
+            default: return "Enable on the OpenCore tab to reduce idle GPU temperature."
             }
         case "dmub":
             switch badge {
-            case "Active": return "Display power firmware active (default ON). Enables hardware-assisted display power management."
-            case "Fallback": return "Fell back to VBIOS display firmware. Uncheck in OpenCore Assistant (sets garnet-dmcub-fw=0) if unneeded."
-            default: return "Disabled (garnet-dmcub-fw=0) or kept on VBIOS fallback. Re-enable in OpenCore Assistant for default-ON DAL DMUB."
+            case "Active": return "Hardware-assisted display power management is active."
+            case "Fallback": return "Using VBIOS display firmware fallback."
+            default: return "Disabled or using VBIOS fallback. Re-enable on the OpenCore tab for normal power management."
             }
         case "subvp":
             switch badge {
-            case "Active": return "Temporarily unsupported (may cause occasional single-frame white-bar flicker on 4K high-refresh UCLK switches). Uncheck in OpenCore Assistant for daily use."
-            case "Not needed": return "Not needed for your current display configuration (SubVP is deprecated)."
-            case "Fallback": return "Fell back to default mode. Uncheck in the OpenCore Assistant tab."
-            default: return "Temporarily unsupported / deprecated; kept opt-in for manual testing in OpenCore Assistant."
+            case "Active": return "Deprecated due to occasional 4K high-refresh flicker. Turn off on the OpenCore tab for daily use."
+            case "Not needed": return "Not needed for your current displays."
+            case "Fallback": return "Using standard display mode."
+            default: return "Deprecated and off by default."
             }
         default:
             return ""
@@ -926,13 +1104,13 @@ struct BootWatchdogParkedBanner: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(
-                "Garnet is paused to protect this Mac from a boot loop",
+                "Garnet is paused to prevent a boot loop",
                 systemImage: "exclamationmark.triangle.fill"
             )
             .font(.headline)
             .foregroundColor(.orange)
 
-            Text("Garnet paused GPU acceleration after \(status.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
+            Text("Garnet paused GPU acceleration after \(status.failCount) incomplete boots. macOS is using a basic safe display so you can recover.")
                 .font(.callout)
 
             HStack(spacing: 10) {
@@ -954,7 +1132,7 @@ struct BootWatchdogParkedBanner: View {
                 }
             }
 
-            Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
+            Text("Reboot once after resetting so Garnet can load normally again.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }

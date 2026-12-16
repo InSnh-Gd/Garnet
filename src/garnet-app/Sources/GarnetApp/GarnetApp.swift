@@ -177,12 +177,12 @@ enum GarnetSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .install: return "Install / Uninstall"
-        case .opencore: return "OpenCore Assistant"
-        case .status: return "Status & Denylist"
-        case .apps: return "Apps & Tuning"
+        case .install: return "Install"
+        case .opencore: return "OpenCore"
+        case .status: return "Status"
+        case .apps: return "App Tuning"
         case .vulkan: return "Vulkan & OpenGL"
-        case .metalfx: return "MetalFX & Plugins"
+        case .metalfx: return "MetalFX"
         }
     }
 
@@ -253,6 +253,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var keepFsSipUnlockedInBootKC: Bool = false
     private var keepFsSipEditedByUser: Bool = false
     @Published var justCompletedBootKCInstall: Bool = false
+    @Published var showPostBootKCUpdateEFIAlert: Bool = false
     @Published var sipActionMessage: String = ""
     @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
@@ -589,9 +590,9 @@ final class GarnetAppModel: ObservableObject {
                         }
                     }
                     self.multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
-                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") — detected \(ocPath)"
+                    self.efiStatusMessage = "Mounted \(deviceID). Found \(ocPath)."
                 } else {
-                    self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") (no EFI/OC/config.plist found)"
+                    self.efiStatusMessage = "Mounted \(deviceID), no OpenCore config.plist found."
                 }
             } else {
                 if let active = self.activeOpenCoreConfigURL,
@@ -630,6 +631,10 @@ final class GarnetAppModel: ObservableObject {
             runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
                 if wasBootKC {
                     self?.justCompletedBootKCInstall = true
+                    self?.refreshBootKCEFIKextState()
+                    if self?.bootKCEFIKextsUpToDate != true {
+                        self?.showPostBootKCUpdateEFIAlert = true
+                    }
                 }
                 self?.handlePostInstallMediaExtension()
             }
@@ -1099,7 +1104,7 @@ final class GarnetAppModel: ObservableObject {
             appProfileFailed = false
             let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
             let summary = overrides.isEmpty
-                ? "default synchronous rendering, AFMF off"
+                ? "default settings"
                 : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: ", ")
             appProfileMessage = "Updated \(profile.displayName): \(summary)"
             appendLog(appProfileMessage)
@@ -1129,7 +1134,7 @@ final class GarnetAppModel: ObservableObject {
         let launchEnv = AppColdCacheConfig.launchEnvironment(for: profile, baseEnv: baseEnv)
         let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: baseEnv)
         let overrideText = overrides.isEmpty
-            ? "default synchronous rendering"
+            ? "default settings"
             : overrides.keys.sorted().map { "\($0)=\(overrides[$0] ?? "")" }.joined(separator: " ")
 
         var bundleURL: URL?
@@ -1298,7 +1303,8 @@ final class GarnetAppModel: ObservableObject {
                 payloadURL: payloadURL,
                 powerOptions: effectivePower,
                 installMode: selectedInstallMode,
-                keepFsSipUnlockedForInstall: keepFsUnlocked
+                keepFsSipUnlockedForInstall: keepFsUnlocked,
+                env: env
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
@@ -1436,8 +1442,8 @@ final class GarnetAppModel: ObservableObject {
         isRunningCacheAction = true
         cacheActionFailed = false
         cacheActionMessage = enabled
-            ? "Installing 24h background cache janitor LaunchAgent..."
-            : "Uninstalling 24h background cache janitor LaunchAgent..."
+            ? "Enabling automatic cache cleanup..."
+            : "Disabling automatic cache cleanup..."
         let currentEnv = env
         let fallbackCLI = Self.locateBundledCLI()?.path
 
@@ -1483,7 +1489,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Pruning retired shader and pipeline caches..."
+        cacheActionMessage = "Removing old shader caches..."
         let currentEnv = env
 
         Task { [weak self] in
@@ -1517,7 +1523,7 @@ final class GarnetAppModel: ObservableObject {
         guard !isRunningCacheAction else { return }
         isRunningCacheAction = true
         cacheActionFailed = false
-        cacheActionMessage = "Clearing active shader and pipeline caches atomically..."
+        cacheActionMessage = "Clearing active shader caches..."
         let currentEnv = env
 
         Task { [weak self] in

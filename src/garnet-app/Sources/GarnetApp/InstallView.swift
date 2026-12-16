@@ -9,6 +9,8 @@ struct InstallView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showUninstallConfirm = false
     @State private var showAMFIWarningConfirm = false
+    @State private var showCheckDetails = false
+    @State private var showActivityLog = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,52 +26,50 @@ struct InstallView: View {
             Form {
                 if let me = model.runtimeStatus?.mediaExtension,
                    me.needsUserAction || (model.showPostInstallMediaExtCard && me.embedded) {
-                    Section("AV1 / VP9 Hardware Decode (MediaExtension)") {
+                    Section("AV1 & VP9 Hardware Video") {
                         MediaExtensionGuidanceCard(model: model, status: me)
                     }
                 }
 
-                Section("Preflight") {
+                Section("System Check") {
                     if let err = model.payloadError {
                         Label(err, systemImage: "xmark.octagon.fill")
                             .foregroundColor(.red)
                     }
-                    if let p = model.verifiedPayload {
-                        let targetLabel = ["navi48": "Navi 48", "navi44": "Navi 44", "rdna4": "RDNA 4"][p.targetSilicon] ?? p.targetSilicon
-                        Text("Payload: Garnet \(p.garnetVersion) | GarnetAccel \(p.accelVersion) | GarnetPCIBarCompat \(p.pcibarCompatVersion) | Target: \(targetLabel) (\(p.targetPCIIDs))")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+
                     if let pf = model.preflight {
-                        ForEach(pf.checks, id: \.name) { item in
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: iconName(level: item.level))
-                                    .foregroundColor(color(level: item.level))
-                                    .frame(width: 18)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name).fontWeight(.medium)
-                                    Text(item.detail).font(.caption).foregroundColor(.secondary)
+                        let attentionItems = pf.checks.filter { $0.level != "PASS" && $0.level != "INFO" }
+                        let passCount = pf.checks.filter { $0.level == "PASS" }.count
+
+                        HStack(alignment: .center, spacing: 10) {
+                            Image(systemName: summaryIcon(pf.overallStatus))
+                                .font(.title3)
+                                .foregroundColor(summaryColor(pf.overallStatus))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(summaryTitle(pf.overallStatus))
+                                    .fontWeight(.semibold)
+                                Text(summarySubtitle(pf, passCount: passCount))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        if !attentionItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(attentionItems, id: \.name) { item in
+                                    preflightRow(item)
                                 }
-                                Spacer()
-                                Text(item.level)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(color(level: item.level).opacity(0.15))
-                                    .cornerRadius(4)
                             }
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        if pf.barRecommendation != .fullBar {
                             Label(
-                                pf.barRecommendation == .fullBar
-                                    ? "Recommended OpenCore Mode: \(OpenCoreMode.full.displayName)"
-                                    : "Recommended OpenCore Mode: \(OpenCoreMode.modeSmall.displayName)",
-                                systemImage: pf.barRecommendation == .fullBar ? "checkmark.shield" : "exclamationmark.triangle"
+                                "Recommended OpenCore mode: \(OpenCoreMode.modeSmall.displayName). Check BIOS Above 4G Decoding and Re-Size BAR before enabling Full-BAR.",
+                                systemImage: "exclamationmark.triangle"
                             )
-                            .fontWeight(.semibold)
-                            Text(pf.barReason).font(.caption).foregroundColor(.secondary)
-                            Text(pf.biosReminder).font(.caption).foregroundColor(.orange)
+                            .font(.caption)
+                            .foregroundColor(.orange)
                         }
 
                         if pf.overallStatus == .sipSetupRequired {
@@ -79,26 +79,62 @@ struct InstallView: View {
                                 sipSetupGuide
                             }
                         }
+
+                        DisclosureGroup("System Check Details", isExpanded: $showCheckDetails) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if let p = model.verifiedPayload {
+                                    let targetLabel = siliconLabel(p.targetSilicon)
+                                    Text("Components: Garnet \(p.garnetVersion), GarnetAccel \(p.accelVersion), GarnetPCIBarCompat \(p.pcibarCompatVersion) (\(targetLabel), PCI IDs: \(p.targetPCIIDs))")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                ForEach(pf.checks, id: \.name) { item in
+                                    preflightRow(item)
+                                }
+
+                                Divider()
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Recommended OpenCore Mode: \(pf.barRecommendation == .fullBar ? OpenCoreMode.full.displayName : OpenCoreMode.modeSmall.displayName)")
+                                        .font(.caption)
+                                        .fontWeight(.semibold)
+                                    Text(pf.barReason)
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Text(pf.biosReminder)
+                                        .font(.caption)
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
                     } else {
-                        Text("Running preflight checks...")
-                            .foregroundColor(.secondary)
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking this Mac...")
+                                .foregroundColor(.secondary)
+                        }
                     }
 
-                    HStack {
-                        Button("Re-run Preflight") { model.refreshAll() }
+                    HStack(spacing: 10) {
+                        Button("Re-check") { model.refreshAll() }
                             .disabled(model.isBusy)
+
                         Button {
                             model.exportDiagnosticsOneClick()
                         } label: {
                             Label("Export Diagnostics", systemImage: "square.and.arrow.up")
                         }
                         .disabled(model.isExportingDiag)
+
                         if model.isExportingDiag {
                             ProgressView()
                                 .controlSize(.small)
                         }
                         Spacer()
                     }
+
                     if !model.diagExportMessage.isEmpty {
                         Text(model.diagExportMessage)
                             .font(.caption)
@@ -112,39 +148,41 @@ struct InstallView: View {
                         get: { model.selectedInstallMode },
                         set: { model.setInstallModeByUser($0) }
                     )) {
-                        Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
-                        Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
+                        Text("AuxKC").tag(OpenCoreInstallMode.auxkc)
+                        Text("Full SIP (BootKC)").tag(OpenCoreInstallMode.bootkc)
                     }
                     .pickerStyle(.segmented)
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Full SIP (0x00000000) is for daily BootKC runtime without /Library/Extensions or AuxKC writes. Because macOS protects /Library/GPUBundles (SF_RESTRICTED), temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003, or Recovery) before installing or upgrading GarnetMetal.bundle and firmware under \(GarnetPaths.firmwareDir), then configure OpenCore Assistant in Full SIP BootKC mode to re-lock SIP to 0x00000000."
-                            : "AuxKC mode installs Garnet kexts into /Library/Extensions (rebuilding AuxKC with SIP 0x0003 and SSV sealed), GarnetMetal.bundle, and translation services. Preserves third-party kexts and migrates v0.1.0 app-denylist.txt into \(GarnetPaths.nativeSupportDir)."
+                            ? "Loads Garnet from your OpenCore EFI so macOS can keep full SIP enabled for daily use. Filesystem protection only needs a temporary unlock during installation or removal."
+                            : "Installs Garnet into macOS system extensions with a sealed system volume and partial SIP."
                     )
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
+                        Label("Before macOS Updates", systemImage: "exclamationmark.triangle.fill")
                             .font(.caption).bold()
                             .foregroundColor(.orange)
                         Text(
                             model.selectedInstallMode == .bootkc
-                                ? "BootKC late-binding dynamically verifies SystemKernelExtensions.kc after macOS 26.x point updates and fails closed to safe VESA if Apple shifts an ABI slot. Keep GarnetRecover.efi installed and test updates with garnet=0 fallback ready."
-                                : PreflightChecker.macOSUpdateWarning
+                                ? "Switch OpenCore from Full-BAR to 256 MiB Small-BAR before installing a macOS update, and keep GarnetRecover.efi ready in case Apple changes kernel internals."
+                                : "Before installing a macOS update, disable Garnet (garnet=0) and switch Full-BAR to 256 MiB Small-BAR in OpenCore, or restore your backup config first."
                         )
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                     }
                     .padding(8)
                     .background(Color.orange.opacity(0.1))
                     .cornerRadius(6)
 
-                    Toggle("Install Vulkan ICD (\(GarnetPaths.vulkanICDPath) & radv-app)", isOn: $model.installVulkanICD)
-                    Text("Default ON: installs RADV Vulkan ICD and radv-app helper (uncheck to omit Vulkan ICD; Metal and OpenGL apps still use GarnetMetal directly).")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Install Vulkan driver (RADV)", isOn: $model.installVulkanICD)
+                        Text("Includes native Vulkan support and the radv-app helper. Metal and OpenGL work either way.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
 
                     let needsNavi48Ack = model.requiresExperimentalNavi48Ack && !model.allowExperimentalNavi48
                     if model.requiresExperimentalNavi48Ack {
@@ -155,7 +193,7 @@ struct InstallView: View {
 
                     if model.preflight?.amfiReady == false {
                         Label(
-                            "AMFI / Trust Anchor is not active yet: run OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only.",
+                            "Configure OpenCore before rebooting so macOS can trust Garnet's graphics bundle.",
                             systemImage: "exclamationmark.triangle.fill"
                         )
                         .font(.caption)
@@ -163,10 +201,13 @@ struct InstallView: View {
                     }
 
                     if let bs = model.installedBundleState, bs.driverKextMatchesPayload == false {
+                        let mismatchSummary = bs.mismatchedLoadedKexts.isEmpty
+                            ? "Garnet.kext"
+                            : bs.mismatchedLoadedKexts.joined(separator: ", ")
                         Label(
                             model.selectedInstallMode == .bootkc
-                                ? "Loaded Garnet.kext (\(bs.loadedDriverUUID ?? "unknown")) does not match this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run OpenCore Assistant -> Configure OpenCore in Full SIP BootKC mode to update EFI/OC/Kexts/ and reboot."
-                                : "Loaded Garnet.kext (\(bs.loadedDriverUUID ?? "unknown")) does not match this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run Install / Upgrade Driver and reboot.",
+                                ? "Loaded kext version mismatch (\(mismatchSummary)). Apply your Full SIP (BootKC) configuration on the OpenCore tab and reboot."
+                                : "Loaded kext version mismatch (\(mismatchSummary)). Run Install or Upgrade below and reboot.",
                             systemImage: "exclamationmark.triangle.fill"
                         )
                         .font(.caption)
@@ -175,8 +216,9 @@ struct InstallView: View {
 
                     if model.selectedInstallMode == .bootkc,
                        let pf = model.preflight,
-                       pf.sip.filesystemProtectionsDisabled,
-                       (model.justCompletedBootKCInstall || model.installedBundleState?.matchesCurrentPayload == true) {
+                       (model.bootKCEFIKextsUpToDate == false
+                        || (pf.sip.filesystemProtectionsDisabled
+                            && (model.justCompletedBootKCInstall || model.installedBundleState?.matchesCurrentPayload == true))) {
                         relockFullSIPCard
                     }
 
@@ -184,7 +226,7 @@ struct InstallView: View {
                         Button {
                             model.runInstall(dryRun: true)
                         } label: {
-                            Label("Dry-Run Plan", systemImage: "doc.text.magnifyingglass")
+                            Label("Preview Changes", systemImage: "doc.text.magnifyingglass")
                         }
                         .disabled(model.isBusy || !installReady || needsNavi48Ack)
 
@@ -195,7 +237,7 @@ struct InstallView: View {
                                 model.runInstall(dryRun: false)
                             }
                         } label: {
-                            Label("Install / Upgrade Driver…", systemImage: "square.and.arrow.down")
+                            Label("Install or Upgrade…", systemImage: "square.and.arrow.down")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(model.isBusy || !installReady || needsNavi48Ack)
@@ -207,21 +249,23 @@ struct InstallView: View {
                 Section("Uninstall") {
                     let uninstallBlockedByFullSIP = (model.preflight?.sip.filesystemProtectionsDisabled == false)
                         && (model.installedBundleState?.anyProtectedBundlePresent == true)
-                    Toggle("Also remove saved app-denylist.txt", isOn: $model.removeDenylistOnUninstall)
+
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Removes Garnet Data-volume bundles, staged firmware, and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories (AuxKC is rebuilt only if Garnet AuxKC kexts are installed). Temporarily disable Filesystem Protections (0x0002 or 0x0003, or Recovery) before uninstalling /Library/GPUBundles on a Full SIP host, then use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting."
-                            : "Removes Garnet components and legacy v0.1.0 runtime files from \(GarnetPaths.nativeSupportDir) and system directories, then rebuilds AuxKC. Use OpenCore Assistant -> Restore OpenCore… on your mounted EFI before rebooting to revert OpenCore entries."
+                            ? "Removes Garnet system files and firmware from this Mac. Use Restore OpenCore on the OpenCore tab before rebooting to remove EFI kexts."
+                            : "Removes Garnet system files from this Mac and rebuilds the extension cache. Use Restore OpenCore on the OpenCore tab before rebooting."
                     )
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                    Toggle("Also remove saved app denylist", isOn: $model.removeDenylistOnUninstall)
 
                     if uninstallBlockedByFullSIP {
                         bootKCSIPMaintenanceCard
                     }
 
                     HStack(spacing: 12) {
-                        Button("Uninstall Dry-Run") {
+                        Button("Preview Uninstall") {
                             model.runUninstall(dryRun: true)
                         }
                         .disabled(model.isBusy)
@@ -237,38 +281,82 @@ struct InstallView: View {
                     }
                 }
 
-                Section("Execution Log") {
-                    ScrollView {
-                        Text(model.actionLog.isEmpty ? "No actions executed yet." : model.actionLog)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Section {
+                    DisclosureGroup("Activity Log", isExpanded: $showActivityLog) {
+                        ScrollView {
+                            Text(model.actionLog.isEmpty ? "No actions run yet." : model.actionLog)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 150)
+                        .padding(.top, 4)
                     }
-                    .frame(height: 140)
                 }
             }
             .formStyle(.grouped)
+            .onAppear {
+                if let pf = model.preflight, pf.overallStatus != .ready {
+                    showCheckDetails = true
+                }
+                if !model.actionLog.isEmpty {
+                    showActivityLog = true
+                }
+            }
+            .onChange(of: model.preflight?.overallStatus) {
+                if let status = model.preflight?.overallStatus, status != .ready {
+                    showCheckDetails = true
+                }
+            }
+            .onChange(of: model.actionLog) {
+                if !model.actionLog.isEmpty {
+                    showActivityLog = true
+                }
+            }
             .confirmationDialog(
                 model.selectedInstallMode == .bootkc
-                    ? "Remove Garnet bundles and staged firmware from this Mac? Use OpenCore Assistant -> Restore OpenCore… to remove BootKC kexts from EFI."
-                    : "Remove Garnet from macOS system disk and rebuild AuxKC?",
-                isPresented: $showUninstallConfirm
+                    ? "Uninstall Garnet from this Mac?"
+                    : "Uninstall Garnet and rebuild the extension cache?",
+                isPresented: $showUninstallConfirm,
+                titleVisibility: .visible
             ) {
                 Button("Uninstall Garnet", role: .destructive) {
                     model.runUninstall(dryRun: false)
                 }
                 Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(
+                    model.selectedInstallMode == .bootkc
+                        ? "This removes Garnet bundles and firmware from macOS. Use Restore OpenCore on the OpenCore tab to remove BootKC kexts from your EFI before rebooting."
+                        : "This removes Garnet components from macOS and rebuilds AuxKC. Use Restore OpenCore on the OpenCore tab to revert your OpenCore config before rebooting."
+                )
             }
             .alert(
-                "AMFI / Trust Anchor Is Not Active Yet",
+                "OpenCore Trust Anchor Is Not Active Yet",
                 isPresented: $showAMFIWarningConfirm
             ) {
-                Button("Install Anyway (I Will Configure OpenCore Before Rebooting)") {
+                Button("Install Anyway") {
                     model.runInstall(dryRun: false)
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Neither AMFIAnchor (with org.garnet.code-signing) nor legacy amfi=0x80 is active on this Mac yet. You MUST run OpenCore Assistant and update EFI/OC/config.plist before rebooting, or macOS will reject GarnetMetal.bundle and boot to a grey screen with a cursor only.")
+                Text("Neither AMFIAnchor nor legacy amfi=0x80 is active yet. Configure OpenCore before rebooting, or macOS will reject Garnet's graphics bundle and boot to a grey screen with only a cursor.")
+            }
+            .alert(
+                "Update OpenCore EFI Before Rebooting",
+                isPresented: $model.showPostBootKCUpdateEFIAlert
+            ) {
+                if let activeURL = model.activeOpenCoreConfigURL {
+                    Button("Update OpenCore EFI Now") {
+                        model.configureOpenCore(at: activeURL)
+                    }
+                }
+                Button("Open OpenCore Tab") {
+                    model.selectedSection = .opencore
+                }
+                Button("Later", role: .cancel) {}
+            } message: {
+                Text("macOS driver files are now installed, but your OpenCore EFI still has older BootKC kexts. Do not reboot yet — update your OpenCore EFI first so macOS boots with matching kernel extensions and graphics acceleration.")
             }
         }
     }
@@ -276,10 +364,22 @@ struct InstallView: View {
     private var headerBanner: some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Garnet Driver Installer")
-                    .font(.title2).bold()
-                Text("Bare-metal x86_64 macOS 26.x — System disk only (ESP untouched)")
-                    .font(.subheadline).foregroundColor(.secondary)
+                HStack(spacing: 8) {
+                    Text("Install Garnet")
+                        .font(.title2).bold()
+                    if let p = model.verifiedPayload {
+                        Text("Release \(p.garnetVersion) (\(siliconLabel(p.targetSilicon)))")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.12))
+                            .cornerRadius(5)
+                    }
+                }
+                Text("Install, upgrade, or remove the RDNA 4 graphics driver on this Mac.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
             }
             Spacer()
             if let pf = model.preflight {
@@ -288,13 +388,41 @@ struct InstallView: View {
         }
     }
 
+    @ViewBuilder
+    private func preflightRow(_ item: PreflightCheckItem) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconName(level: item.level))
+                .foregroundColor(color(level: item.level))
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .font(.caption)
+                    .fontWeight(.medium)
+                Text(item.detail)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+    }
+
     private var sipSetupGuide: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label("SIP Setup Required Before AuxKC Install", systemImage: "lock.shield")
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Adjust SIP in OpenCore Before Installing", systemImage: "lock.shield")
                 .fontWeight(.semibold)
                 .foregroundColor(.orange)
-            Text("In OpenCore config.plist set NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82 -> csr-active-config = <03000000> (0x0003, SSV sealed), add csr-active-config to NVRAM -> Delete, then reboot and re-open Garnet.app. For Full SIP BootKC daily runtime, temporarily disable Filesystem Protections (0x0002 or 0x0003, or Recovery) to stage /Library/GPUBundles before re-locking SIP to 0x00000000.")
+            Text("Apply your AuxKC configuration on the OpenCore tab so macOS allows Garnet extensions, then reboot and return here.")
                 .font(.caption)
+            HStack(spacing: 8) {
+                Button {
+                    model.selectedSection = .opencore
+                } label: {
+                    Label("Open OpenCore Tab", systemImage: "checklist")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                Spacer()
+            }
         }
         .padding(8)
         .background(Color.orange.opacity(0.1))
@@ -303,10 +431,10 @@ struct InstallView: View {
 
     private var bootKCSIPMaintenanceCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Full SIP Locks /Library/GPUBundles Read-Only", systemImage: "lock.shield")
+            Label("Unlock Filesystem Protection to Make Changes", systemImage: "lock.shield")
                 .fontWeight(.semibold)
                 .foregroundColor(.orange)
-            Text("macOS Full SIP protects /Library/GPUBundles even for administrators. Click below to temporarily unlock Filesystem Protection (0x0002) in OpenCore for one reboot so Garnet can install, upgrade, or uninstall GarnetMetal.bundle. After completing the change, Garnet.app will prompt you to re-lock Full SIP (0x00000000) in one click.")
+            Text("Full SIP keeps macOS graphics folders read-only. Unlock filesystem protection in OpenCore for one reboot to install or remove Garnet, then re-lock it when finished.")
                 .font(.caption)
             HStack(spacing: 8) {
                 if model.activeOpenCoreConfigURL == nil,
@@ -325,8 +453,8 @@ struct InstallView: View {
                 } label: {
                     Label(
                         model.activeOpenCoreConfigURL != nil
-                            ? "Temporarily Unlock Filesystem Protection (0x0002)"
-                            : "Temporarily Unlock Filesystem Protection (0x0002)…",
+                            ? "Unlock Filesystem Protection"
+                            : "Unlock Filesystem Protection…",
                         systemImage: "lock.open.fill"
                     )
                 }
@@ -337,7 +465,7 @@ struct InstallView: View {
             }
             if !model.sipActionMessage.isEmpty {
                 Text(model.sipActionMessage)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(model.sipActionFailed ? .red : .green)
             }
         }
@@ -350,16 +478,16 @@ struct InstallView: View {
         let efiUpToDate = (model.bootKCEFIKextsUpToDate == true)
         return VStack(alignment: .leading, spacing: 6) {
             if efiUpToDate {
-                Label("Re-lock Full SIP (0x00000000) for Daily BootKC Mode", systemImage: "checkmark.shield.fill")
+                Label("Ready to Re-lock Full SIP", systemImage: "checkmark.shield.fill")
                     .fontWeight(.semibold)
                     .foregroundColor(.green)
-                Text("Data-volume bundles and EFI/OC/Kexts/ both match this release payload. Click below to re-lock Full SIP (0x00000000) in OpenCore, then reboot into daily Full SIP mode.")
+                Text("Both macOS driver files and your OpenCore EFI kexts match this release. Re-lock Full SIP, then reboot.")
                     .font(.caption)
                 HStack(spacing: 8) {
                     Button {
                         applyBootKCSipAction(unlockFs: false)
                     } label: {
-                        Label("Re-lock Full SIP (0x00000000) in OpenCore", systemImage: "lock.shield.fill")
+                        Label("Re-lock Full SIP in OpenCore", systemImage: "lock.shield.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -367,19 +495,27 @@ struct InstallView: View {
                     Spacer()
                 }
             } else {
-                Label("Next Step: Update EFI/OC/Kexts/ in OpenCore Assistant", systemImage: "exclamationmark.triangle.fill")
+                Label("Next Step: Update Your OpenCore EFI", systemImage: "exclamationmark.triangle.fill")
                     .fontWeight(.semibold)
                     .foregroundColor(.orange)
                 Text(
                     model.bootKCEFIKextsUpToDate == false
-                        ? "Install / Upgrade Driver only updated Data-volume bundles and firmware; EFI/OC/Kexts/ still contains older kexts. Open OpenCore Assistant and run Configure OpenCore (Full SIP BootKC mode) to update EFI/OC/Kexts/ and re-lock SIP before rebooting."
-                        : "Install / Upgrade Driver only updates Data-volume bundles and firmware, not EFI/OC/Kexts/. Mount your EFI and run Configure OpenCore (Full SIP BootKC mode) in OpenCore Assistant to stage the updated kexts and re-lock SIP before rebooting."
+                        ? "Your macOS bundles are up to date, but your EFI kexts are older. Open the OpenCore tab and apply your Full SIP (BootKC) configuration before rebooting."
+                        : "Your macOS bundles are installed. Mount your EFI on the OpenCore tab and apply your Full SIP (BootKC) configuration before rebooting."
                 )
                 .font(.caption)
                 HStack(spacing: 8) {
-                    if model.activeOpenCoreConfigURL == nil,
-                       let part = model.selectedEFIPartition,
-                       !part.isMounted {
+                    if let activeURL = model.activeOpenCoreConfigURL {
+                        Button {
+                            model.configureOpenCore(at: activeURL)
+                        } label: {
+                            Label("Update OpenCore EFI Now", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.isBusy || model.isMountingEFI)
+                    } else if let part = model.selectedEFIPartition,
+                              !part.isMounted {
                         Button {
                             model.mountSelectedEFI()
                         } label: {
@@ -391,17 +527,21 @@ struct InstallView: View {
                     Button {
                         model.selectedSection = .opencore
                     } label: {
-                        Label("Open OpenCore Assistant", systemImage: "checklist")
+                        Label("Open OpenCore Tab", systemImage: "checklist")
                     }
-                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(model.isBusy)
                     Spacer()
                 }
+                if let ocErr = model.ocError {
+                    Text(ocErr)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
             }
             if !model.sipActionMessage.isEmpty {
                 Text(model.sipActionMessage)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(model.sipActionFailed ? .red : .green)
             }
         }
@@ -419,7 +559,7 @@ struct InstallView: View {
             panel.canChooseFiles = true
             panel.canChooseDirectories = true
             panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
-            panel.prompt = unlockFs ? "Unlock FS-SIP (0x0002)" : "Re-lock Full SIP"
+            panel.prompt = unlockFs ? "Unlock Protection" : "Re-lock Full SIP"
             panel.message = "Select your mounted EFI folder, OC folder, or config.plist"
             if panel.runModal() == .OK, let u = panel.url {
                 model.setOpenCoreBootKCSipFsMode(unlockFs: unlockFs, at: u)
@@ -427,12 +567,45 @@ struct InstallView: View {
         }
     }
 
+    private func siliconLabel(_ raw: String) -> String {
+        ["navi48": "Navi 48", "navi44": "Navi 44", "rdna4": "RDNA 4"][raw] ?? raw
+    }
+
+    private func summaryIcon(_ s: PreflightStatus) -> String {
+        switch s {
+        case .ready: return "checkmark.circle.fill"
+        case .sipSetupRequired: return "lock.shield.fill"
+        case .blocked: return "xmark.octagon.fill"
+        }
+    }
+
+    private func summaryColor(_ s: PreflightStatus) -> Color {
+        switch s {
+        case .ready: return .green
+        case .sipSetupRequired: return .orange
+        case .blocked: return .red
+        }
+    }
+
+    private func summaryTitle(_ s: PreflightStatus) -> String {
+        switch s {
+        case .ready: return "Ready to install"
+        case .sipSetupRequired: return "SIP update needed before installing"
+        case .blocked: return "Requirements not met"
+        }
+    }
+
+    private func summarySubtitle(_ pf: PreflightReport, passCount: Int) -> String {
+        let modeText = pf.barRecommendation == .fullBar ? OpenCoreMode.full.displayName : OpenCoreMode.modeSmall.displayName
+        return "\(passCount) of \(pf.checks.count) checks passed. Recommended OpenCore mode: \(modeText)."
+    }
+
     private func statusBadge(_ s: PreflightStatus) -> some View {
         let (label, col): (String, Color) = {
             switch s {
-            case .ready: return ("READY", .green)
-            case .sipSetupRequired: return ("SIP SETUP NEEDED", .orange)
-            case .blocked: return ("BLOCKED", .red)
+            case .ready: return ("Ready", .green)
+            case .sipSetupRequired: return ("SIP Setup Needed", .orange)
+            case .blocked: return ("Blocked", .red)
             }
         }()
         return Text(label)
@@ -477,12 +650,12 @@ struct MediaExtensionGuidanceCard: View {
                 .foregroundColor(accent)
 
             Text(detailText)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundColor(.secondary)
 
             if let path = status.bundlePath, !path.hasPrefix("/Applications/") {
-                Text("Tip: Copy Garnet.app into /Applications so AV1/VP9 hardware decode stays available after ejecting the installer disk image.")
-                    .font(.caption2)
+                Text("Move Garnet.app into /Applications so AV1 and VP9 hardware video stays available after ejecting the disk image.")
+                    .font(.caption)
                     .foregroundColor(.orange)
             }
 
@@ -504,7 +677,7 @@ struct MediaExtensionGuidanceCard: View {
                     .controlSize(.small)
                     .disabled(model.isBusy || model.isRegisteringMediaExtension)
 
-                    Button("Refresh Status") {
+                    Button("Refresh") {
                         model.refreshAll()
                     }
                     .controlSize(.small)
@@ -519,7 +692,7 @@ struct MediaExtensionGuidanceCard: View {
 
             if !model.mediaExtensionActionMessage.isEmpty {
                 Text(model.mediaExtensionActionMessage)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundColor(model.mediaExtensionActionFailed ? .orange : .green)
             }
         }
@@ -531,23 +704,28 @@ struct MediaExtensionGuidanceCard: View {
     private var titleText: String {
         switch status.state {
         case .enabled:
-            return "AV1 / VP9 Hardware Decode Enabled (MediaExtension)"
+            return "AV1 and VP9 Hardware Video Enabled"
         case .disabled:
-            return "Garnet Video Decoder Is Disabled in System Settings"
+            return "Garnet Video Decoder Is Turned Off"
         case .registeredNotEnabled:
-            return "One-Time Toggle Needed for AV1 / VP9 Hardware Decode"
+            return "Approve Garnet Video Decoder in System Settings"
         case .embeddedNotRegistered:
-            return "Register & Enable Garnet Video Decoder for AV1 / VP9 Decode"
+            return "Register Garnet Video Decoder"
         case .notEmbedded:
-            return "Garnet Video Decoder Not Embedded"
+            return "Video Decoder Extension Not Included"
         }
     }
 
     private var detailText: String {
-        if status.enabled {
-            return "Garnet Video Decoder is registered and enabled for system-wide AV1 and VP9 hardware decode."
+        switch status.state {
+        case .enabled:
+            return "AV1 and VP9 hardware video decoding is active across macOS."
+        case .disabled, .registeredNotEnabled:
+            return "macOS requires a one-time approval for third-party video decoders. Open Login Items & Extensions and turn on Garnet Video Decoder."
+        case .embeddedNotRegistered:
+            return "Copy Garnet.app to /Applications, click Register Extension, then turn on Garnet Video Decoder in Login Items & Extensions."
+        case .notEmbedded:
+            return "This build of Garnet.app does not include the AV1 and VP9 MediaExtension."
         }
-        return status.actionGuidance
-            ?? "macOS keeps third-party MediaExtensions off by default under SIP until approved once. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
     }
 }

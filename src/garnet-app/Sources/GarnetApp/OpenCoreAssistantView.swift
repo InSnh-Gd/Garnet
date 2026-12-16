@@ -10,13 +10,19 @@ struct OpenCoreAssistantView: View {
     @State private var exportStatus: String = ""
     @State private var exportFailed: Bool = false
     @State private var copiedBanner: String?
+    @State private var showConfigureDetails: Bool = false
+    @State private var showModifiedFiles: Bool = false
+    @State private var showPassedFindings: Bool = false
+    @State private var showAdvancedDisplay: Bool = false
+    @State private var showExperimentalPower: Bool = false
+    @State private var showManualSetup: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("OpenCore Configuration Assistant")
+                Text("OpenCore")
                     .font(.title2).bold()
-                Text("Mount your EFI partition first. Garnet only reads or updates a config.plist you choose.")
+                Text("Mount your EFI partition, configure boot settings, and adjust display or power options.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
@@ -26,7 +32,7 @@ struct OpenCoreAssistantView: View {
             Divider()
 
             Form {
-                Section("EFI Partition (ESP)") {
+                Section("1. EFI Partition") {
                     if model.efiPartitions.isEmpty {
                         HStack {
                             Text("No EFI partitions detected.")
@@ -86,7 +92,7 @@ struct OpenCoreAssistantView: View {
                     }
 
                     if let activeURL = model.activeOpenCoreConfigURL {
-                        Text("Active config.plist: \(activeURL.path)")
+                        Label("Config ready: \(activeURL.path)", systemImage: "checkmark.circle.fill")
                             .font(.caption)
                             .foregroundColor(.green)
                     }
@@ -97,7 +103,7 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
-                Section("OpenCore Configuration") {
+                Section("2. Boot Configuration") {
                     Picker("BAR Mode", selection: Binding(
                         get: { model.selectedOCMode },
                         set: { newValue in
@@ -127,7 +133,7 @@ struct OpenCoreAssistantView: View {
                             || model.amfiRecommendationNote.contains("missing a valid")
                             || model.amfiRecommendationNote.contains("Advisory:")
                         Text(model.amfiRecommendationNote)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundColor(noteIsWarning ? .orange : (model.selectedAMFIMode == .anchor ? .green : .secondary))
                     }
 
@@ -135,18 +141,18 @@ struct OpenCoreAssistantView: View {
                         get: { model.selectedInstallMode },
                         set: { model.setInstallModeByUser($0) }
                     )) {
-                        Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
-                        Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
+                        Text("AuxKC").tag(OpenCoreInstallMode.auxkc)
+                        Text("Full SIP (BootKC)").tag(OpenCoreInstallMode.bootkc)
                     }
                     .pickerStyle(.segmented)
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON for daily runtime, zero AuxKC). Install, upgrade, or uninstall /Library/GPUBundles first while Filesystem Protections are temporarily disabled (0x0002 or 0x0003, or Recovery), then apply this profile to re-lock SIP. Requires AMFIAnchor with a CA-signed payload and Lilu.kext 1.7.2+."
-                            : "Keeps Garnet.kext + GarnetAccel.kext in /Library/Extensions/ (AuxKC) and sets csr-active-config = <03000000> (SSV sealed, preserving custom user SIP bits)."
+                            ? "Stages Garnet kexts into your EFI so macOS runs with full SIP enabled. Requires AMFIAnchor and Lilu 1.7.2 or newer."
+                            : "Keeps Garnet kexts in macOS extensions with a sealed system volume and partial SIP."
                     )
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                     let showBootKCSelfLockoutWarning = OpenCoreValidator.shouldWarnBootKCSelfLockout(
                         installMode: model.selectedInstallMode,
@@ -156,11 +162,11 @@ struct OpenCoreAssistantView: View {
 
                     if showBootKCSelfLockoutWarning {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label("Install Driver Bundles Before Locking Full SIP", systemImage: "exclamationmark.triangle.fill")
+                            Label("Install Driver Files Before Locking Full SIP", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption).bold()
                                 .foregroundColor(.orange)
-                            Text("GarnetMetal.bundle in /Library/GPUBundles is not installed yet or does not match this release. Locking SIP to 0x00000000 before installing will block /Library/GPUBundles writes on the next boot. Install the driver on the Install / Uninstall tab first, or keep Filesystem Protection temporarily unlocked (0x0002) below until installation completes.")
-                                .font(.caption2)
+                            Text("Your macOS graphics bundle is missing or outdated. Install it on the Install tab first, or keep filesystem protection unlocked below until installation completes.")
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                         }
                         .padding(8)
@@ -169,21 +175,21 @@ struct OpenCoreAssistantView: View {
                     }
 
                     if model.selectedInstallMode == .bootkc {
-                        Toggle("Keep Filesystem Protection unlocked (0x0002) until driver install completes", isOn: Binding(
+                        Toggle("Keep filesystem protection unlocked until driver install completes", isOn: Binding(
                             get: { model.keepFsSipUnlockedInBootKC },
                             set: { newValue in
                                 model.keepFsSipUnlockedInBootKC = newValue
                                 model.markKeepFsSipEditedByUser()
                             }
                         ))
-                        .font(.caption)
                     }
 
-                    let sipPostureLabel = model.selectedInstallMode == .bootkc
-                        ? (model.keepFsSipUnlockedInBootKC ? "FS-SIP Temporarily Unlocked (0x0002), SSV Sealed" : "Full SIP (0x00000000), SSV Sealed")
-                        : "SSV Sealed (SIP 0x0003)"
-                    Text("Security Posture: \(sipPostureLabel) · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
-                        .font(.caption2)
+                    let sipSummary = model.selectedInstallMode == .bootkc
+                        ? (model.keepFsSipUnlockedInBootKC ? "Filesystem protection unlocked temporarily" : "Full SIP enabled")
+                        : "Partial SIP (SSV sealed)"
+                    let amfiSummary = model.selectedAMFIMode == .anchor ? "AMFI enabled" : "AMFI disabled"
+                    Text("Security: \(sipSummary) · \(amfiSummary) · SecureBootModel kept")
+                        .font(.caption)
                         .foregroundColor(.secondary)
 
                     let bootKCRequiresAnchor = (model.selectedInstallMode == .bootkc && model.selectedAMFIMode == .legacy)
@@ -192,13 +198,13 @@ struct OpenCoreAssistantView: View {
 
                     if bootKCRequiresAnchor {
                         VStack(alignment: .leading, spacing: 6) {
-                            Label("Full SIP BootKC Requires AMFIAnchor", systemImage: "xmark.octagon.fill")
+                            Label("Full SIP (BootKC) Requires AMFIAnchor", systemImage: "xmark.octagon.fill")
                                 .font(.caption).bold()
                                 .foregroundColor(.red)
-                            Text("Full SIP BootKC (0x00000000) does not allow Legacy (amfi=0x80). Switch AMFI Mode to AMFIAnchor with a CA-signed payload (GarnetAnchorInjector.kext), AMFIAnchor.kext, and Lilu.kext 1.7.2+ in EFI/OC/Kexts/, or switch Install Mode back to AuxKC.")
-                                .font(.caption2)
+                            Text("Full SIP cannot be paired with Legacy AMFI mode. Switch AMFI Mode to AMFIAnchor (with Lilu 1.7.2 or newer), or choose AuxKC mode.")
+                                .font(.caption)
                                 .foregroundColor(.secondary)
-                            Button("Switch AMFI Mode to AMFIAnchor") {
+                            Button("Switch to AMFIAnchor") {
                                 model.selectedAMFIMode = .anchor
                                 model.markAMFIModeEditedByUser()
                             }
@@ -214,7 +220,7 @@ struct OpenCoreAssistantView: View {
                             applyConfigurationToActiveOrPick()
                         } label: {
                             Label(
-                                model.activeOpenCoreConfigURL != nil ? "Apply to Mounted config.plist" : "Configure OpenCore…",
+                                model.activeOpenCoreConfigURL != nil ? "Apply to Mounted Config" : "Configure OpenCore…",
                                 systemImage: "slider.horizontal.3"
                             )
                         }
@@ -239,113 +245,124 @@ struct OpenCoreAssistantView: View {
                         }
                     }
 
-                    Text(
-                        model.selectedInstallMode == .bootkc
-                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
-                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
-                    )
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Text("Emergency recovery: two consecutive incomplete boots automatically park Garnet on the third boot and skip GPU bring-up so macOS can reach a safe desktop. Reset from the Status & Denylist tab or run sudo garnetctl watchdog reset, then reboot once. garnet-watchdog=0 bypasses the watchdog for development.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
-                    Text("In the OpenCore Picker, GarnetRecover.efi [2] Safe Boot & Uninstall Garnet restores a validated config.plist.garnet-pre-garnet on the exact booted ESP after saving config.plist.garnet-before-recover. If no valid baseline exists, the ESP is left untouched and you can finish with garnetctl restore-oc --strip-only from the safe desktop.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
                     if let res = model.ocConfigureResult {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Updated: \(res.configPath) [\(res.mode.displayName), \(res.amfiMode.displayName), \(res.installMode.displayName)]")
-                                .font(.caption).foregroundColor(.green)
-                            Text("Backup: \(res.backupPath)")
-                                .font(.caption2).foregroundColor(.secondary)
-                            if let base = res.baselineBackupPath {
-                                Text("Baseline backup: \(base)")
-                                    .font(.caption2).foregroundColor(.secondary)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(
+                                "Updated \(URL(fileURLWithPath: res.configPath).lastPathComponent) (\(res.mode.displayName), \(res.installMode == .bootkc ? "Full SIP BootKC" : "AuxKC")). Reboot to apply.",
+                                systemImage: "checkmark.circle.fill"
+                            )
+                            .font(.caption)
+                            .foregroundColor(.green)
+
+                            DisclosureGroup("Modified Files & Backups", isExpanded: $showModifiedFiles) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Config: \(res.configPath)")
+                                    Text("Backup: \(res.backupPath)")
+                                    if let base = res.baselineBackupPath {
+                                        Text("Baseline backup: \(base)")
+                                    }
+                                    if let kextPath = res.kextInstalledPath {
+                                        Text("PCI BAR compat kext: \(kextPath)")
+                                    }
+                                    if let gPath = res.bootKCGarnetInstalledPath {
+                                        Text("BootKC Garnet.kext: \(gPath)")
+                                    }
+                                    if let hPath = res.bootKCHdauInstalledPath {
+                                        Text("BootKC GarnetHDAU.kext: \(hPath)")
+                                    }
+                                    if let aPath = res.bootKCAccelInstalledPath {
+                                        Text("BootKC GarnetAccel.kext: \(aPath)")
+                                    }
+                                    if let sPath = res.smcGarnetInstalledPath {
+                                        Text("SMC sensor kext: \(sPath)")
+                                    }
+                                    if let recPath = res.recoverToolInstalledPath {
+                                        Text("Recovery tool: \(recPath)")
+                                    }
+                                    if let injPath = res.anchorInjectorInstalledPath {
+                                        Text("Trust anchor injector: \(injPath)")
+                                    }
+                                }
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .textSelection(.enabled)
+                                .padding(.top, 2)
                             }
-                            if let kextPath = res.kextInstalledPath {
-                                Text("Installed kext: \(kextPath)")
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
-                            if let gPath = res.bootKCGarnetInstalledPath {
-                                Text("Installed BootKC Garnet.kext: \(gPath)")
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
-                            if let aPath = res.bootKCAccelInstalledPath {
-                                Text("Installed BootKC GarnetAccel.kext: \(aPath)")
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
-                            if let recPath = res.recoverToolInstalledPath {
-                                Text("Installed recovery tool: \(recPath)")
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
-                            if let injPath = res.anchorInjectorInstalledPath {
-                                Text("Installed trust anchor: \(injPath)")
-                                    .font(.caption2).foregroundColor(.secondary)
-                            }
+                            .font(.caption)
                         }
                     }
 
                     if let rest = model.ocRestoreResult {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Restored: \(rest.configPath)")
-                                .font(.caption).foregroundColor(.green)
+                            Label("Restored \(URL(fileURLWithPath: rest.configPath).lastPathComponent)", systemImage: "arrow.uturn.backward.circle.fill")
+                                .font(.caption)
+                                .foregroundColor(.green)
                             if let src = rest.restoredFromBackupPath {
-                                Text("Restored from baseline: \(src)")
-                                    .font(.caption2).foregroundColor(.secondary)
+                                Text("Restored from baseline backup: \(src)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             } else {
-                                Text("Stripped Garnet entries in-place (no pre-Garnet baseline found)")
-                                    .font(.caption2).foregroundColor(.secondary)
+                                Text("Removed Garnet entries in place (no baseline backup found).")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             }
                             Text("Pre-restore backup: \(rest.preRestoreBackupPath)")
-                                .font(.caption2).foregroundColor(.secondary)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                             if !rest.removedArtifacts.isEmpty {
-                                Text("Removed Garnet EFI files: \(rest.removedArtifacts.count)")
-                                    .font(.caption2).foregroundColor(.secondary)
+                                Text("Removed \(rest.removedArtifacts.count) Garnet EFI file(s).")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             }
                         }
                     }
 
                     if let ocErr = model.ocError {
-                        Text(ocErr).font(.caption).foregroundColor(.red)
+                        Text(ocErr)
+                            .font(.caption)
+                            .foregroundColor(.red)
                     }
+
                     if let rep = model.ocReport {
                         validationReportView(rep)
                     }
+
+                    DisclosureGroup("What Configure & Restore Change (and Emergency Recovery)", isExpanded: $showConfigureDetails) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(
+                                model.selectedInstallMode == .bootkc
+                                    ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet, GarnetHDAU, and GarnetAccel kexts, GarnetPCIBarCompat.kext (Full-BAR), optional SMCGarnetGPU.kext (when Lilu and VirtualSMC are enabled), GarnetRecover.efi, and GarnetAnchorInjector.kext (AMFIAnchor mode). Restore removes Garnet kexts without touching Lilu or AMFIAnchor, then restores your baseline backup or strips Garnet entries."
+                                    : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), optional SMCGarnetGPU.kext (when Lilu and VirtualSMC are enabled), GarnetRecover.efi, and GarnetAnchorInjector.kext (AMFIAnchor mode). Restore reverts to your baseline backup or strips Garnet entries."
+                            )
+                            Text("Boot watchdog: after two consecutive incomplete boots, Garnet automatically pauses GPU acceleration on the third boot so macOS reaches a safe desktop. Reset it on the Status tab or run sudo garnetctl watchdog reset, then reboot.")
+                            Text("OpenCore recovery tool: pick GarnetRecover.efi [2] Safe Boot & Uninstall Garnet in the OpenCore boot picker to restore your validated pre-Garnet config backup on the booted EFI.")
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
                 }
 
-                Section("Automatic Multi-Display (DP / HDMI, up to 4 Displays)") {
-                    Toggle(isOn: Binding(
-                        get: { model.multiDisplayEnabled },
-                        set: { newValue in
-                            toggleMultiDisplayOneClick(enabled: newValue)
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text("Automatic Multi-Display (DP / HDMI)")
-                                Text("Default ON")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.green.opacity(0.18))
-                                    .foregroundColor(.green)
-                                    .cornerRadius(4)
+                Section("3. Display Settings") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Automatic Multi-Display (DP & HDMI)", isOn: Binding(
+                            get: { model.multiDisplayEnabled },
+                            set: { newValue in
+                                toggleMultiDisplayOneClick(enabled: newValue)
                             }
-                            Text("Enabled by default without boot-args: automatically discovers and brings up up to 4 simultaneous DP and HDMI displays across DCN 4.01 pipes with independent refresh rate, HiDPI, and HDR while keeping full single-monitor DET0/UCLK power savings when no secondary display is connected. Disabling writes garnet-multi-display=0.")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
+                        ))
+                        Text("Supports up to 4 displays with independent refresh rates, HiDPI, and HDR. Saves to config.plist immediately; reboot to apply.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
 
                     if let st = model.runtimeStatus {
                         HStack(spacing: 8) {
-                            Text("Live Status:")
+                            Text("Connected Displays:")
                                 .font(.caption).bold()
                             Text(st.multiDisplay.summary)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.caption)
                                 .foregroundColor(multiDisplayBadgeColor(st.multiDisplay.badge))
                         }
                     }
@@ -353,17 +370,17 @@ struct OpenCoreAssistantView: View {
                     if let res = model.multiDisplayToggleResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
-                                "Reboot required — Multi-Display \(res.enabled ? "enabled (default ON)" : "disabled (garnet-multi-display=0)") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                "Reboot required. Multi-Display is now \(res.enabled ? "enabled" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
                                 systemImage: "arrow.triangle.2.circlepath.circle.fill"
                             )
                             .font(.caption)
                             .foregroundColor(.orange)
                             Text("Backup: \(res.backupPath)")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundColor(.secondary)
                             if !res.removedLegacyTokens.isEmpty {
-                                Text("Cleaned legacy tokens: \(res.removedLegacyTokens.joined(separator: " "))")
-                                    .font(.caption2)
+                                Text("Cleaned old boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
+                                    .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                         }
@@ -378,123 +395,108 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.red)
                     }
 
-                    Text(model.activeOpenCoreConfigURL != nil
-                         ? "One click updates your mounted config.plist immediately (with a timestamped backup). Reboot to apply; toggle off anytime to revert cleanly."
-                         : "Mount your EFI partition above first, or flip the switch to pick your config.plist directly. Reboot required after toggling.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                    Divider()
 
-                Section("Display, High-Refresh & HDR") {
-                    Toggle(isOn: Binding(
-                        get: { model.displayOptions.hdrEnabled },
-                        set: { newValue in
-                            model.displayOptions.hdrEnabled = newValue
-                            if newValue && model.displayOptions.linkBpcCap < 10 {
-                                model.displayOptions.linkBpcCap = 10
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("HDR10 & 10-bit Color", isOn: Binding(
+                            get: { model.displayOptions.hdrEnabled },
+                            set: { newValue in
+                                model.displayOptions.hdrEnabled = newValue
+                                if newValue && model.displayOptions.linkBpcCap < 10 {
+                                    model.displayOptions.linkBpcCap = 10
+                                }
+                                model.markDisplayOptionsEdited()
                             }
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("HDR10 & 10-bit Deep Color (Default ON)")
-                            Text("Enables 30-bit ARGB2101010 framebuffer, BT.2020 PQ HDR10 signaling (DP & HDMI), and the macOS High Dynamic Range toggle. Disabling writes garnet-hdradv=0.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
+                        ))
+                        Text("Enables 10-bit HDR10 output and the macOS High Dynamic Range toggle in System Settings.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
 
-                    Picker("Link Color Depth Cap", selection: Binding(
-                        get: { model.displayOptions.linkBpcCap },
-                        set: { newValue in
-                            model.displayOptions.linkBpcCap = newValue
-                            if newValue < 10 {
-                                model.displayOptions.hdrEnabled = false
-                            }
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        Text("8 bpc (SDR only, garnet-linkbpc=8)").tag(8)
-                        Text("10 bpc (Default — HDR10)").tag(10)
-                        Text("12 bpc (garnet-linkbpc=12)").tag(12)
-                    }
-                    .pickerStyle(.segmented)
-
-                    Toggle(isOn: Binding(
-                        get: { model.displayOptions.highRefreshSynth },
-                        set: { newValue in
-                            model.displayOptions.highRefreshSynth = newValue
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("High-Refresh Mode Synthesis (DP & HDMI — Default ON)")
-                            Text("Synthesizes safe CVT-RB2 refresh steps (e.g. 120/144/165/240 Hz within link ceiling: HDMI 2.0 TMDS up to 600 MHz and DP HBR3/UHBR). Disabling writes garnet-synth-modes=0.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.displayOptions.hidpiScaler },
-                        set: { newValue in
-                            model.displayOptions.hidpiScaler = newValue
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("HiDPI Scaled Resolutions (Default ON)")
-                            Text("Publishes IODisplayScalerInformation and virtual Retina HiDPI modes for primary and secondary displays. Disabling writes garnet-scaler=0.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.displayOptions.dpUhbr },
-                        set: { newValue in
-                            model.displayOptions.dpUhbr = newValue
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("DisplayPort 2.1 UHBR 128b/132b (Default ON)")
-                            Text("Allows UHBR10/13.5/20 link rates on DP 2.1 monitors for 4K 240 Hz+ without DSC. Disabling writes garnet-uhbr=0.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-
-                    Picker("Adaptive Sync / VRR", selection: Binding(
+                    Picker("Adaptive Sync (VRR)", selection: Binding(
                         get: { model.displayOptions.vrrMode },
                         set: { newValue in
                             model.displayOptions.vrrMode = newValue
                             model.markDisplayOptionsEdited()
                         }
                     )) {
-                        Text("Off (garnet-vrr=0)").tag(0)
-                        Text("Standby (Default)").tag(1)
-                        Text("Force Active (garnet-vrr=2)").tag(2)
+                        Text("Off").tag(0)
+                        Text("Standby").tag(1)
+                        Text("Force Active").tag(2)
                     }
                     .pickerStyle(.segmented)
 
-                    Toggle(isOn: Binding(
-                        get: { model.displayOptions.hdmiFrlOptIn },
-                        set: { newValue in
-                            model.displayOptions.hdmiFrlOptIn = newValue
-                            model.markDisplayOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("HDMI 2.1 FRL Opt-In (garnet-hdmi-frl=1)")
-                                Text("Pending HPO PHY")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.18))
-                                    .foregroundColor(.orange)
-                                    .cornerRadius(4)
+                    DisclosureGroup("Advanced Display Options", isExpanded: $showAdvancedDisplay) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Picker("Color Depth Cap", selection: Binding(
+                                get: { model.displayOptions.linkBpcCap },
+                                set: { newValue in
+                                    model.displayOptions.linkBpcCap = newValue
+                                    if newValue < 10 {
+                                        model.displayOptions.hdrEnabled = false
+                                    }
+                                    model.markDisplayOptionsEdited()
+                                }
+                            )) {
+                                Text("8-bit (SDR)").tag(8)
+                                Text("10-bit (Default)").tag(10)
+                                Text("12-bit").tag(12)
                             }
-                            Text("Opt-in flag for HDMI 2.1 FRL (> 600 MHz, e.g. 4K 120 Hz+). HDMI 2.0 TMDS high-refresh and HDR10 (<= 600 MHz, such as 1080p 240 Hz, 1440p 144 Hz, and 4K 60 Hz) work automatically without this flag; > 600 MHz FRL currently stays fail-closed until HPO FRL PHY programming is implemented.")
-                                .font(.caption2).foregroundColor(.secondary)
+                            .pickerStyle(.segmented)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("High-Refresh Mode Synthesis", isOn: Binding(
+                                    get: { model.displayOptions.highRefreshSynth },
+                                    set: { newValue in
+                                        model.displayOptions.highRefreshSynth = newValue
+                                        model.markDisplayOptionsEdited()
+                                    }
+                                ))
+                                Text("Adds safe high-refresh steps (such as 120, 144, 165, and 240 Hz) within your cable bandwidth.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("HiDPI Scaled Resolutions", isOn: Binding(
+                                    get: { model.displayOptions.hidpiScaler },
+                                    set: { newValue in
+                                        model.displayOptions.hidpiScaler = newValue
+                                        model.markDisplayOptionsEdited()
+                                    }
+                                ))
+                                Text("Enables Retina-style scaled resolutions on primary and secondary monitors.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("DisplayPort 2.1 UHBR", isOn: Binding(
+                                    get: { model.displayOptions.dpUhbr },
+                                    set: { newValue in
+                                        model.displayOptions.dpUhbr = newValue
+                                        model.markDisplayOptionsEdited()
+                                    }
+                                ))
+                                Text("Allows ultra-high-bandwidth DisplayPort 2.1 link rates for 4K 240 Hz without compression.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("HDMI 2.1 FRL", isOn: Binding(
+                                    get: { model.displayOptions.hdmiFrlOptIn },
+                                    set: { newValue in
+                                        model.displayOptions.hdmiFrlOptIn = newValue
+                                        model.markDisplayOptionsEdited()
+                                    }
+                                ))
+                                Text("Enables high-bandwidth HDMI 2.1 modes (such as 4K 120 Hz and above) on compatible displays. Turn off to fall back to HDMI 2.0.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
+                        .padding(.top, 6)
                     }
 
                     HStack(spacing: 10) {
@@ -509,11 +511,11 @@ struct OpenCoreAssistantView: View {
                         .buttonStyle(.borderedProminent)
 
                         if model.displayOptionsEditedByUser {
-                            Text("Unsaved changes — click Save Display Settings, then reboot.")
+                            Text("Unsaved changes. Save Display Settings, then reboot.")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                         } else if let res = model.displayOptionsUpdateResult {
-                            Text("Saved display boot-args to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
+                            Text("Saved to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to apply.")
                                 .font(.caption)
                                 .foregroundColor(.green)
                         }
@@ -526,91 +528,93 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.red)
                     }
 
-                    Text("Save Display Settings updates only display, high-refresh, and HDR boot-args in config.plist (with a timestamped backup) without changing kexts, power settings, quirks, or SIP policy. Resolution, refresh rate, and HDR toggles are selected in macOS System Settings -> Displays.")
+                    Text("Only updates display boot options in config.plist with a backup. Choose resolution, refresh rate, and HDR in System Settings > Displays.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
-                Section("Power Saving Features (Optional)") {
-                    Toggle(isOn: Binding(
-                        get: { model.powerOptions.idleGpuSleep },
-                        set: { newValue in
-                            model.powerOptions.idleGpuSleep = newValue
-                            model.markPowerOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Idle GPU Sleep (GFXOFF)")
-                            Text("Lowers idle GPU temperature and power. Safe to try; uncheck if you notice wake issues.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.powerOptions.displayPowerFirmware },
-                        set: { newValue in
-                            model.powerOptions.displayPowerFirmware = newValue
-                            if !newValue { model.powerOptions.highRefreshMemorySaving = false }
-                            model.markPowerOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Display Power Firmware (DAL DMUB — Default ON)")
-                            Text("Enabled by default for hardware-assisted display power management (disabling writes garnet-dmcub-fw=0 and retains VBIOS DMUB).")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { model.powerOptions.highRefreshMemorySaving },
-                        set: { newValue in
-                            model.powerOptions.highRefreshMemorySaving = newValue
-                            if newValue { model.powerOptions.displayPowerFirmware = true }
-                            model.markPowerOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("High-Refresh Memory Power Saving (SubVP)")
-                                Text("Temporarily Unsupported")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.18))
-                                    .foregroundColor(.orange)
-                                    .cornerRadius(4)
+                Section("4. Power Saving") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Idle GPU Sleep (GFXOFF)", isOn: Binding(
+                            get: { model.powerOptions.idleGpuSleep },
+                            set: { newValue in
+                                model.powerOptions.idleGpuSleep = newValue
+                                model.markPowerOptionsEdited()
                             }
-                            Text("Deprecated and temporarily unsupported due to occasional single-frame horizontal white-bar flicker during 4K high-refresh UCLK switches. Still opt-in for testing (requires Display Power Firmware); leave off for daily use.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
+                        ))
+                        Text("Lowers idle GPU temperature and power draw. Turn off if you notice wake issues.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { model.powerOptions.acpiS3Sleep },
-                        set: { newValue in
-                            model.powerOptions.acpiS3Sleep = newValue
-                            model.markPowerOptionsEdited()
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("ACPI S3 Deep Sleep (garnet-s3=1)")
-                            Text("Opt-in ACPI S3 sleep/wake. Default OFF vetoes S3 and idle sleep to prevent black screens; enable only if testing S3 on your board.")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Display Power Firmware (DMUB)", isOn: Binding(
+                            get: { model.powerOptions.displayPowerFirmware },
+                            set: { newValue in
+                                model.powerOptions.displayPowerFirmware = newValue
+                                if !newValue { model.powerOptions.highRefreshMemorySaving = false }
+                                model.markPowerOptionsEdited()
+                            }
+                        ))
+                        Text("Uses AMD display firmware for power management. Recommended for daily use.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
 
-                    Toggle(isOn: Binding(
-                        get: { model.powerOptions.runtimePM },
-                        set: { newValue in
-                            model.powerOptions.runtimePM = newValue
-                            model.markPowerOptionsEdited()
+                    DisclosureGroup("Experimental Power Options", isExpanded: $showExperimentalPower) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle(isOn: Binding(
+                                    get: { model.powerOptions.highRefreshMemorySaving },
+                                    set: { newValue in
+                                        model.powerOptions.highRefreshMemorySaving = newValue
+                                        if newValue { model.powerOptions.displayPowerFirmware = true }
+                                        model.markPowerOptionsEdited()
+                                    }
+                                )) {
+                                    HStack(spacing: 6) {
+                                        Text("High-Refresh Memory Saving (SubVP)")
+                                        Text("Deprecated")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.18))
+                                            .foregroundColor(.orange)
+                                            .cornerRadius(4)
+                                    }
+                                }
+                                Text("May cause occasional horizontal flicker during 4K high-refresh memory clock switches. Leave off for daily use.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("ACPI S3 Deep Sleep", isOn: Binding(
+                                    get: { model.powerOptions.acpiS3Sleep },
+                                    set: { newValue in
+                                        model.powerOptions.acpiS3Sleep = newValue
+                                        model.markPowerOptionsEdited()
+                                    }
+                                ))
+                                Text("Allows system S3 sleep and wake. Off by default to avoid wake black screens; enable only for testing.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("Runtime Power Management (BACO)", isOn: Binding(
+                                    get: { model.powerOptions.runtimePM },
+                                    set: { newValue in
+                                        model.powerOptions.runtimePM = newValue
+                                        model.markPowerOptionsEdited()
+                                    }
+                                ))
+                                Text("Powers down an idle headless or secondary GPU when no displays or HDMI audio streams are active.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                         }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Runtime PM (BAMACO/BACO, garnet-runpm=1)")
-                            Text("Opt-in PCIe D3hot power-down for idle headless or secondary GPUs (requires zero active displays, zero BAR0 mmaps, and Func 1 audio in D3).")
-                                .font(.caption2).foregroundColor(.secondary)
-                        }
+                        .padding(.top, 6)
                     }
 
                     HStack(spacing: 10) {
@@ -625,11 +629,11 @@ struct OpenCoreAssistantView: View {
                         .buttonStyle(.borderedProminent)
 
                         if model.powerOptionsEditedByUser {
-                            Text("Unsaved changes — click Save Power Settings, then reboot.")
+                            Text("Unsaved changes. Save Power Settings, then reboot.")
                                 .font(.caption)
                                 .foregroundColor(.orange)
                         } else if let res = model.powerOptionsUpdateResult {
-                            Text("Saved power boot-args to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to take effect.")
+                            Text("Saved to \(URL(fileURLWithPath: res.configPath).lastPathComponent). Reboot to apply.")
                                 .font(.caption)
                                 .foregroundColor(.green)
                         }
@@ -642,79 +646,96 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.red)
                     }
 
-                    Text("All power features are off by default. Save Power Settings updates only power-saving boot-args in config.plist (with a timestamped backup) without changing kexts, quirks, or SIP policy. Reboot to apply; uncheck and save again to revert.")
+                    Text("Only updates power boot options in config.plist with a backup. Reboot to apply.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
 
-                Section("Read-Only config.plist Inspector") {
-                    FileDropRow(
-                        systemImage: "doc.badge.gearshape",
-                        message: "Drop config.plist here for a read-only check",
-                        buttonTitle: "Inspect Read-Only…",
-                        onPick: pickConfigPlist,
-                        onDropURL: { model.validateOpenCoreConfig(at: $0) }
-                    )
-                }
-
-                Section("Manual Export & Reference") {
-                    HStack {
-                        Button {
-                            chooseAndExportPCIBarCompat()
-                        } label: {
-                            Label("Export GarnetPCIBarCompat.kext…", systemImage: "folder.badge.plus")
-                        }
-                        .disabled(model.payloadURL == nil)
-
-                        if !exportStatus.isEmpty {
-                            Text(exportStatus)
-                                .font(.caption)
-                                .foregroundColor(exportFailed ? .red : .green)
-                        }
-
-                        Spacer()
-
-                        Button("Copy Snippet") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(
-                                OpenCoreValidator.sampleConfigSnippet(
-                                    mode: model.selectedOCMode,
-                                    amfiMode: model.selectedAMFIMode,
-                                    installMode: model.selectedInstallMode
-                                ),
-                                forType: .string
+                Section {
+                    DisclosureGroup("Manual Setup & Config Inspector", isExpanded: $showManualSetup) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            FileDropRow(
+                                systemImage: "doc.badge.gearshape",
+                                message: "Drop config.plist here to inspect it without making changes",
+                                buttonTitle: "Inspect Read-Only…",
+                                onPick: pickConfigPlist,
+                                onDropURL: { model.validateOpenCoreConfig(at: $0) }
                             )
-                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(model.selectedInstallMode.displayName)) snippet"
-                        }
-                        if let copiedBanner {
-                            Text(copiedBanner).font(.caption).foregroundColor(.green)
-                        }
-                    }
 
-                    ScrollView {
-                        Text(
-                            OpenCoreValidator.sampleConfigSnippet(
-                                mode: model.selectedOCMode,
-                                amfiMode: model.selectedAMFIMode,
-                                installMode: model.selectedInstallMode
-                            )
-                        )
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 140)
-                    .padding(6)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .cornerRadius(6)
+                            Divider()
 
-                    Text(OpenCoreValidator.emergencyKillSwitchesText())
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .foregroundColor(.secondary)
+                            HStack {
+                                Button {
+                                    chooseAndExportPCIBarCompat()
+                                } label: {
+                                    Label("Export GarnetPCIBarCompat.kext…", systemImage: "folder.badge.plus")
+                                }
+                                .disabled(model.payloadURL == nil)
+
+                                if !exportStatus.isEmpty {
+                                    Text(exportStatus)
+                                        .font(.caption)
+                                        .foregroundColor(exportFailed ? .red : .green)
+                                }
+
+                                Spacer()
+
+                                Button("Copy Config Snippet") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(
+                                        OpenCoreValidator.sampleConfigSnippet(
+                                            mode: model.selectedOCMode,
+                                            amfiMode: model.selectedAMFIMode,
+                                            installMode: model.selectedInstallMode
+                                        ),
+                                        forType: .string
+                                    )
+                                    copiedBanner = "Copied snippet for \(model.selectedOCMode.displayName) (\(model.selectedInstallMode == .bootkc ? "Full SIP BootKC" : "AuxKC"))"
+                                }
+                                if let copiedBanner {
+                                    Text(copiedBanner).font(.caption).foregroundColor(.green)
+                                }
+                            }
+
+                            ScrollView {
+                                Text(
+                                    OpenCoreValidator.sampleConfigSnippet(
+                                        mode: model.selectedOCMode,
+                                        amfiMode: model.selectedAMFIMode,
+                                        installMode: model.selectedInstallMode
+                                    )
+                                )
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(height: 140)
+                            .padding(6)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .cornerRadius(6)
+
+                            Text("Recovery Boot-Arg Reference")
+                                .font(.caption).bold()
+                            Text(OpenCoreValidator.emergencyKillSwitchesText())
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.top, 6)
+                    }
                 }
             }
             .formStyle(.grouped)
+            .onAppear {
+                if hasActiveExperimentalPower {
+                    showExperimentalPower = true
+                }
+            }
+            .onChange(of: model.powerOptions) {
+                if hasActiveExperimentalPower {
+                    showExperimentalPower = true
+                }
+            }
             .onChange(of: model.selectedOCMode) {
                 copiedBanner = nil
             }
@@ -727,29 +748,59 @@ struct OpenCoreAssistantView: View {
         }
     }
 
+    private var hasActiveExperimentalPower: Bool {
+        model.powerOptions.highRefreshMemorySaving
+            || model.powerOptions.acpiS3Sleep
+            || model.powerOptions.runtimePM
+    }
+
     @ViewBuilder
     private func validationReportView(_ rep: OpenCoreReport) -> some View {
+        let issues = rep.findings.filter { $0.severity == .warn || $0.severity == .error }
+        let passed = rep.findings.filter { $0.severity == .pass || $0.severity == .info }
+
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label(
-                    rep.valid ? "PASS: Config matches \(rep.mode.displayName) (\(rep.installMode.displayName)) rules" : "INVALID: \(rep.errorCount) error(s), \(rep.warnCount) warning(s)",
+                    rep.valid
+                        ? "Config matches \(rep.mode.displayName) (\(rep.installMode == .bootkc ? "Full SIP BootKC" : "AuxKC"))"
+                        : "\(rep.errorCount) error(s), \(rep.warnCount) warning(s) found",
                     systemImage: rep.valid ? "checkmark.seal.fill" : "xmark.octagon.fill"
                 )
                 .foregroundColor(rep.valid ? .green : .red)
                 .bold()
                 Spacer()
-                Text(rep.configPath).font(.caption2).foregroundColor(.secondary)
+                Text(URL(fileURLWithPath: rep.configPath).lastPathComponent)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
-            ForEach(rep.findings.indices, id: \.self) { idx in
-                let f = rep.findings[idx]
-                HStack(alignment: .top, spacing: 6) {
-                    Text("[\(f.severity.rawValue)]")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(f.severity == .pass ? .green : (f.severity == .info ? .blue : (f.severity == .warn ? .orange : .red)))
-                    Text(f.keyPath).font(.system(.caption2, design: .monospaced)).bold()
-                    Text(f.message).font(.caption2).foregroundColor(.secondary)
+
+            ForEach(issues.indices, id: \.self) { idx in
+                findingRow(issues[idx])
+            }
+
+            if !passed.isEmpty {
+                DisclosureGroup("Passed Checks (\(passed.count))", isExpanded: $showPassedFindings) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(passed.indices, id: \.self) { idx in
+                            findingRow(passed[idx])
+                        }
+                    }
+                    .padding(.top, 4)
                 }
+                .font(.caption)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func findingRow(_ f: OpenCoreFinding) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("[\(f.severity.rawValue)]")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(f.severity == .pass ? .green : (f.severity == .info ? .blue : (f.severity == .warn ? .orange : .red)))
+            Text(f.keyPath).font(.system(.caption, design: .monospaced)).bold()
+            Text(f.message).font(.caption).foregroundColor(.secondary)
         }
     }
 
@@ -839,7 +890,7 @@ struct OpenCoreAssistantView: View {
         panel.canChooseDirectories = true
         panel.allowedContentTypes = [UTType.propertyList, UTType.folder]
         panel.prompt = "Restore"
-        panel.message = "Select your mounted EFI folder, OC folder, or config.plist to restore from baseline backup or strip Garnet entries"
+        panel.message = "Select your mounted EFI folder, OC folder, or config.plist to restore from backup or strip Garnet entries"
         if panel.runModal() == .OK, let u = panel.url {
             model.restoreOpenCore(at: u)
         }
@@ -852,7 +903,7 @@ struct OpenCoreAssistantView: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Export Here"
-        panel.message = "Choose destination folder for GarnetPCIBarCompat.kext (e.g. EFI/OC/Kexts)"
+        panel.message = "Choose destination folder for GarnetPCIBarCompat.kext (for example EFI/OC/Kexts)"
         if panel.runModal() == .OK, let dstDir = panel.url {
             do {
                 let dst = try SystemDiskInstaller.exportPCIBarCompat(fromPayload: pURL, toDestination: dstDir)
