@@ -54,10 +54,9 @@ VkResult garnet_vt_create_av1_decode_session(const struct garnet_video_device *d
     return result == VK_SUCCESS ? garnet_vt_av1_decode_session(device, parameters, session) : result;
 }
 
-VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
-                                              struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session) {
-    *session = (struct garnet_vt_session){0};
-    if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
+VkResult garnet_vt_parse_h264_format_parameters(CMVideoFormatDescriptionRef format,
+                                                struct garnet_vt_h264_parameters *parameters) {
+    if (!format || !parameters || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
         CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_H264)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ProtectedContentOriginalFormat))
@@ -92,10 +91,15 @@ VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *
         }
     }
     if (!spsCount || !ppsCount) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const VkResult result = garnet_vt_h264_parameters_init_many(parameters, spsNals, spsSizes, spsCount,
-                                                                ppsNals, ppsSizes, ppsCount);
-    if (result != VK_SUCCESS) return result;
-    return garnet_vt_h264_decode_session(device, parameters, session);
+    return garnet_vt_h264_parameters_init_many(parameters, spsNals, spsSizes, spsCount,
+                                               ppsNals, ppsSizes, ppsCount);
+}
+
+VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
+                                              struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session) {
+    *session = (struct garnet_vt_session){0};
+    const VkResult result = garnet_vt_parse_h264_format_parameters(format, parameters);
+    return result == VK_SUCCESS ? garnet_vt_h264_decode_session(device, parameters, session) : result;
 }
 
 VkResult garnet_vt_parse_h265_format_parameters(CMVideoFormatDescriptionRef format,
@@ -224,6 +228,30 @@ bool garnet_vt_h26x_sample_mutates_dpb(CMSampleBufferRef sample) {
     }
     if (status || lengthBytes <= 0) return true;
     return garnet_vt_nal_sample_mutates_dpb(codec, (uint32_t)lengthBytes, read_sample_block, data, sampleBytes);
+}
+
+VkResult garnet_vt_inspect_h264_sample(const struct garnet_vt_h264_parameters *current,
+                                       CMSampleBufferRef sample,
+                                       struct garnet_vt_h264_inband_update *out) {
+    if (!out) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    out->hasParamSets = false;
+    out->hasIdr = false;
+    out->changed = false;
+    out->activeSpsValid = false;
+    out->activeSpsId = 0;
+    CMFormatDescriptionRef format = NULL;
+    CMBlockBufferRef data = NULL;
+    size_t sampleBytes = 0;
+    const VkResult clearRes = clear_video_sample(sample, &format, &data, &sampleBytes);
+    if (clearRes != VK_SUCCESS) return clearRes;
+    if (CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_H264)
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    int lengthBytes = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes) ||
+        lengthBytes <= 0)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    return garnet_vt_h264_inspect_inband_sample(current, (uint32_t)lengthBytes, read_sample_block,
+                                                data, sampleBytes, out);
 }
 
 VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream, size_t capacity,

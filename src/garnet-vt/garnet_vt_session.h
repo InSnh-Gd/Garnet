@@ -92,6 +92,9 @@ struct garnet_vt_session {
     uint32_t bindingCount;
     VkVideoCodecOperationFlagBitsKHR operation;
     VkFormat pictureFormat;
+    VkExtent2D maxCodedExtent;
+    uint32_t maxDpbSlots;
+    uint32_t maxActiveReferencePictures;
     uint8_t bitDepth;
     bool fullRange;
     VkDeviceSize bitstreamOffsetAlignment, bitstreamSizeAlignment;

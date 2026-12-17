@@ -855,8 +855,16 @@ static void apply_color_attachments(const struct decoder *state, CMFormatDescrip
         { kCMFormatDescriptionExtension_GammaLevel, kCVImageBufferGammaLevelKey },
         { kCMFormatDescriptionExtension_CleanAperture, kCVImageBufferCleanApertureKey },
     };
+    const CMVideoDimensions fmtDims = CMVideoFormatDescriptionGetDimensions(format);
+    const bool sameDims =
+        fmtDims.width == (int32_t)state->pixelPoolExtent.width &&
+        fmtDims.height == (int32_t)state->pixelPoolExtent.height;
     bool hasAttachment[3] = { false, false, false };
     for (size_t index = 0; index < sizeof(attachments) / sizeof(attachments[0]); ++index) {
+        if (!sameDims && attachments[index].source == kCMFormatDescriptionExtension_CleanAperture) {
+            CVBufferRemoveAttachment(buffer, attachments[index].target);
+            continue;
+        }
         CFTypeRef value = CMFormatDescriptionGetExtension(format, attachments[index].source);
         if (!value && attachments[index].source != attachments[index].target)
             value = CMFormatDescriptionGetExtension(format, attachments[index].target);
@@ -1423,6 +1431,104 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
     return emitted;
 }
 
+static OSStatus apply_h264_resize_locked(struct decoder *state,
+                                         const struct garnet_vt_h264_parameters *nextParams,
+                                         const StdVideoH264SequenceParameterSet *matchedSps,
+                                         CMFormatDescriptionRef newFormat) {
+    if (!matchedSps) return kVTVideoDecoderUnsupportedDataFormatErr;
+    const VkExtent2D matchedCoded = garnet_vt_h264_sps_coded_extent(matchedSps);
+    const VkExtent2D matchedVisible = garnet_vt_h264_sps_visible_extent(matchedSps);
+    if (!decoder_extent_valid(matchedVisible))
+        return kVTVideoDecoderUnsupportedDataFormatErr;
+    CFDictionaryRef nextAperture = NULL;
+    if (matchedVisible.width != matchedCoded.width || matchedVisible.height != matchedCoded.height) {
+        nextAperture = make_clean_aperture(matchedCoded, (int32_t)matchedSps->frame_crop_left_offset,
+                                           (int32_t)matchedSps->frame_crop_right_offset,
+                                           (int32_t)matchedSps->frame_crop_top_offset,
+                                           (int32_t)matchedSps->frame_crop_bottom_offset);
+        if (!nextAperture) return kVTAllocationFailedErr;
+    }
+    const StdVideoH264SequenceParameterSetVui *vui = matchedSps->pSequenceParameterSetVui;
+    const bool prevFullRange = state->video.fullRange;
+    const bool nextFullRange = vui && vui->flags.video_full_range_flag != 0;
+    const VkResult resizeRes = garnet_vt_h264_resize_session(
+        &state->owner.handles, &state->profile, nextParams, state->pixelFormat,
+        &state->h264, &state->video, &state->dpb, &state->references,
+        &state->coded, &state->initializedDpb);
+    if (resizeRes != VK_SUCCESS) {
+        if (nextAperture) CFRelease(nextAperture);
+        return (OSStatus)garnet_vt_decode_error_status(resizeRes, VK_SUCCESS, false, state->poisoned);
+    }
+    if (newFormat) {
+        if (state->format) CFRelease(state->format);
+        state->format = (CMVideoFormatDescriptionRef)CFRetain(newFormat);
+    }
+    if (state->aperture) CFRelease(state->aperture);
+    state->aperture = nextAperture;
+    state->video.fullRange = nextFullRange;
+    if (vui && vui->flags.timing_info_present_flag &&
+        vui->num_units_in_tick && vui->time_scale &&
+        vui->time_scale <= (uint32_t)INT32_MAX) {
+        /* H.264 VUI time_scale runs at field rate (2 ticks per frame). */
+        state->defaultFrameBudgetNs = garnet_vt_frame_budget_ns(
+            (int64_t)vui->num_units_in_tick * 2ll, (int32_t)vui->time_scale);
+    }
+    if (state->pixelPoolExtent.width != matchedVisible.width ||
+        state->pixelPoolExtent.height != matchedVisible.height ||
+        prevFullRange != nextFullRange) {
+        if (state->pixels) {
+            CVPixelBufferPoolRelease(state->pixels);
+            state->pixels = NULL;
+        }
+        state->pixelPoolExtent = matchedVisible;
+        state->pixelAlloc = (struct garnet_vt_pixel_alloc_state){0};
+        configure_session_pixel_attributes(state, matchedVisible);
+    }
+    return noErr;
+}
+
+static OSStatus handle_h264_format_change_locked(struct decoder *state, CMFormatDescriptionRef format) {
+    if (!wait_ring_slot_available_locked(state, true))
+        return kVTVideoDecoderMalfunctionErr;
+    struct garnet_vt_h264_parameters *nextParams = calloc(1, sizeof(*nextParams));
+    if (!nextParams) return kVTAllocationFailedErr;
+    const VkResult parseRes = garnet_vt_parse_h264_format_parameters(format, nextParams);
+    if (parseRes != VK_SUCCESS || nextParams->spsCount == 0u) {
+        free(nextParams);
+        return kVTVideoDecoderBadDataErr;
+    }
+    const CMVideoDimensions nextDims = CMVideoFormatDescriptionGetDimensions(format);
+    const StdVideoH264SequenceParameterSet *matchedSps = NULL;
+    for (uint32_t i = 0; i < nextParams->spsCount; ++i) {
+        const StdVideoH264SequenceParameterSet *cur = &nextParams->spsList[i];
+        const VkExtent2D cw = garnet_vt_h264_sps_coded_extent(cur);
+        const VkExtent2D vw = garnet_vt_h264_sps_visible_extent(cur);
+        if (vw.width && vw.height &&
+            nextDims.width >= (int32_t)vw.width && nextDims.width <= (int32_t)cw.width &&
+            nextDims.height >= (int32_t)vw.height && nextDims.height <= (int32_t)cw.height) {
+            matchedSps = cur;
+            break;
+        }
+    }
+    const OSStatus status = apply_h264_resize_locked(state, nextParams, matchedSps, format);
+    free(nextParams);
+    return status;
+}
+
+static OSStatus handle_h264_inband_update_locked(struct decoder *state, CMSampleBufferRef sample) {
+    struct garnet_vt_h264_inband_update inband;
+    const VkResult inspectRes = garnet_vt_inspect_h264_sample(&state->h264, sample, &inband);
+    if (inspectRes != VK_SUCCESS)
+        return (OSStatus)garnet_vt_decode_error_status(inspectRes, VK_SUCCESS, false, state->poisoned);
+    if (!inband.changed) return noErr;
+    if (!inband.hasIdr || !inband.activeSpsValid) return kVTVideoDecoderBadDataErr;
+    if (!wait_ring_slot_available_locked(state, true))
+        return kVTVideoDecoderMalfunctionErr;
+    const StdVideoH264SequenceParameterSet *matchedSps =
+        garnet_vt_h264_find_sps(&inband.params, inband.activeSpsId);
+    return apply_h264_resize_locked(state, &inband.params, matchedSps, NULL);
+}
+
 static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame, CMSampleBufferRef sample,
                              VTDecodeFrameFlags flags, VTDecodeInfoFlags *info) {
     VT_LOG("GARNET_VT decode: enter\n");
@@ -1430,10 +1536,11 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
     CMFormatDescriptionRef format = sample ? CMSampleBufferGetFormatDescription(sample) : NULL;
     if (!state || !frame || !format)
         return kVTVideoDecoderBadDataErr;
-    const bool formatChanged = !CMFormatDescriptionEqual(state->format, format);
-    if (formatChanged &&
-        !(state->codec == kCMVideoCodecType_HEVC &&
-          CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC))
+    const FourCharCode sampleCodec = CMFormatDescriptionGetMediaSubType(format);
+    const bool dynamicCodec =
+        (state->codec == kCMVideoCodecType_HEVC && sampleCodec == kCMVideoCodecType_HEVC) ||
+        (state->codec == kCMVideoCodecType_H264 && sampleCodec == kCMVideoCodecType_H264);
+    if (!dynamicCodec && !CMFormatDescriptionEqual(state->format, format))
         return kVTVideoDecoderBadDataErr;
     if (!garnet_vt_video_allowed()) {
         if (info) *info = 0;
@@ -1445,6 +1552,21 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         pthread_mutex_unlock(&state->frameLock);
         if (info) *info = 0;
         return VTDecoderSessionEmitDecodedFrame(output, frame, kVTVideoDecoderMalfunctionErr, 0, NULL);
+    }
+    if (state->codec == kCMVideoCodecType_H264) {
+        OSStatus updateStatus = noErr;
+        if (!CMFormatDescriptionEqual(state->format, format))
+            updateStatus = handle_h264_format_change_locked(state, format);
+        if (updateStatus == noErr)
+            updateStatus = handle_h264_inband_update_locked(state, sample);
+        if (updateStatus != noErr) {
+            if (!state->poisoned)
+                invalidate_h26x_dpb_on_presubmit_failure(state, sample);
+            const VTVideoDecoderSession output = state->output;
+            pthread_mutex_unlock(&state->frameLock);
+            if (info) *info = 0;
+            return VTDecoderSessionEmitDecodedFrame(output, frame, updateStatus, 0, NULL);
+        }
     }
     if (state->codec == kCMVideoCodecType_HEVC && !CMFormatDescriptionEqual(state->format, format)) {
         if (!wait_ring_slot_available_locked(state, true)) {

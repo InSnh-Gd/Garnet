@@ -1,6 +1,8 @@
 #pragma once
 
 #include <stddef.h>
+#include "garnet_vt_images.h"
+#include "garnet_vt_nal.h"
 #include "garnet_vt_session.h"
 
 #define GARNET_VT_H264_MAX_SPS 16u
@@ -69,6 +71,43 @@ const StdVideoH264PictureParameterSet *garnet_vt_h264_find_pps(
     const struct garnet_vt_h264_parameters *parameters, uint8_t ppsId);
 VkResult garnet_vt_h264_decode_session(const struct garnet_video_device *device,
                                        const struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session);
+void garnet_vt_h264_copy_parameters(struct garnet_vt_h264_parameters *dst,
+                                    const struct garnet_vt_h264_parameters *src);
+bool garnet_vt_h264_parameters_equal(const struct garnet_vt_h264_parameters *a,
+                                     const struct garnet_vt_h264_parameters *b);
+VkExtent2D garnet_vt_h264_sps_coded_extent(const StdVideoH264SequenceParameterSet *sps);
+VkExtent2D garnet_vt_h264_sps_visible_extent(const StdVideoH264SequenceParameterSet *sps);
+bool garnet_vt_h264_needs_session_resize(VkExtent2D currentCoded,
+                                         const struct garnet_vt_h264_parameters *nextParams,
+                                         VkExtent2D *outCoded, VkExtent2D *outVisible,
+                                         uint32_t *outLayers, StdVideoH264ProfileIdc *outProfile);
+VkResult garnet_vt_h264_merge_parameters(const struct garnet_vt_h264_parameters *current,
+                                         const uint8_t *const *spsNals, const size_t *spsSizes, size_t spsCount,
+                                         const uint8_t *const *ppsNals, const size_t *ppsSizes, size_t ppsCount,
+                                         struct garnet_vt_h264_parameters *mergedOut, bool *changedOut);
+struct garnet_vt_h264_inband_update {
+    bool hasParamSets;
+    bool hasIdr;
+    bool changed;
+    bool activeSpsValid;
+    uint8_t activeSpsId;
+    struct garnet_vt_h264_parameters params;
+};
+VkResult garnet_vt_h264_inspect_inband_sample(const struct garnet_vt_h264_parameters *current,
+                                              uint32_t lengthBytes,
+                                              garnet_vt_sample_reader readSample,
+                                              const void *sample, size_t sampleBytes,
+                                              struct garnet_vt_h264_inband_update *out);
+VkResult garnet_vt_h264_resize_session(const struct garnet_video_device *device,
+                                       struct garnet_vt_profile *profile,
+                                       const struct garnet_vt_h264_parameters *nextParams,
+                                       VkFormat pixelFormat,
+                                       struct garnet_vt_h264_parameters *parameters,
+                                       struct garnet_vt_session *session,
+                                       struct garnet_vt_dpb_image *dpb,
+                                       struct garnet_vt_h264_dpb *h264Dpb,
+                                       VkExtent2D *codedOut,
+                                       bool *initializedDpb);
 VkResult garnet_vt_h264_picture_init(const struct garnet_vt_h264_parameters *parameters, const uint8_t *bitstream,
                                     size_t bytes, const uint32_t *offsets, uint32_t slices,
                                     const struct garnet_vt_h264_order *previous, struct garnet_vt_h264_picture *picture);
