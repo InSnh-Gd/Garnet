@@ -2404,6 +2404,185 @@ static void test_hevc_parsed_parameters(void) {
     seqBytes[0x8dd8] = 0u;
     sequence[0x2b34 / 4] = 3;
     assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+
+    /* HEIC Main Still Picture (profile_idc = 3) with default scaling lists (0x1154=1, 0x1155=0). */
+    uint32_t stillSeq[(0x8e82 + 3) / 4] = {
+        [0] = 0, [8 / 4] = 1, [0x14 / 4] = 3, [0x40 / 4] = 63,
+        [0xe04 / 4] = 0, [0xe08 / 4] = 1, [0xe10 / 4] = 368, [0xe14 / 4] = 368,
+        [0xe2c / 4] = 0, [0xe30 / 4] = 0, [0xe34 / 4] = 7,
+    };
+    uint8_t *stillSeqBytes = (uint8_t *)stillSeq;
+    stillSeqBytes[0xe18] = 1u; /* conformance_window_flag -> 356x356 */
+    stillSeq[0xe20 / 4] = 6u;
+    stillSeq[0xe28 / 4] = 6u;
+    stillSeqBytes[0x1154] = 1u; /* scaling_list_enabled_flag */
+    stillSeqBytes[0x1155] = 0u; /* sps_scaling_list_data_present_flag (default Table 7-6 lists) */
+    stillSeqBytes[0x2a35] = 1u; /* sample_adaptive_offset_enabled_flag */
+    uint32_t stillPic[(0x19e5 + 3) / 4] = { [0] = 0, [1] = 0 };
+    uint8_t *stillPicBytes = (uint8_t *)stillPic;
+    const void *stillCmd[GARNET_AVD_HEVC_DEC_PPS_OFF / sizeof(void *) + 1] = {
+        [GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF / sizeof(void *)] = stillSeq,
+        [GARNET_AVD_HEVC_DEC_PPS_OFF / sizeof(void *)] = stillPic,
+    };
+    assert(garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.spsProfiles[0].general_profile_idc == STD_VIDEO_H265_PROFILE_IDC_MAIN_STILL_PICTURE);
+    assert(decoded.sps.flags.scaling_list_enabled_flag == 1 &&
+           decoded.sps.flags.sps_scaling_list_data_present_flag == 0 &&
+           decoded.sps.pScalingLists == NULL);
+    assert(decoded.sps.pic_width_in_luma_samples == 368 && decoded.sps.pic_height_in_luma_samples == 368);
+
+    /* PPS scaling_list_data (copy/default mode, matching macOS 26 Big Sur / Catalina HEIC thumbnails). */
+    stillPicBytes[0x00fc] = 1u; /* pps_scaling_list_data_present_flag */
+    /* Zeroed pred_mode_flag (0) + pred_matrix_id_delta (0) requests default Table 7-6 lists;
+     * also exercise non-zero pred_matrix_id_delta copy on sizeId=1 idx=1 and sizeId=3 idx=1. */
+    stillPic[(0x0100 + 0x18 + (1u * 6u + 1u) * 4u) / 4] = 1u;
+    stillPic[(0x0100 + 0x18 + (3u * 6u + 1u) * 4u) / 4] = 1u;
+    assert(garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.pps.flags.pps_scaling_list_data_present_flag == 1 && decoded.pps.pScalingLists != NULL);
+    assert(decoded.pps.pScalingLists->ScalingList4x4[0][0] == 16u &&
+           decoded.pps.pScalingLists->ScalingList4x4[5][15] == 16u);
+    assert(decoded.pps.pScalingLists->ScalingList8x8[0][63] == 115u &&
+           decoded.pps.pScalingLists->ScalingList8x8[1][63] == 115u &&
+           decoded.pps.pScalingLists->ScalingList8x8[3][63] == 91u);
+    assert(decoded.pps.pScalingLists->ScalingListDCCoef16x16[0] == 16u &&
+           decoded.pps.pScalingLists->ScalingListDCCoef32x32[0] == 16u &&
+           decoded.pps.pScalingLists->ScalingListDCCoef32x32[1] == 16u &&
+           decoded.pps.pScalingLists->ScalingList32x32[1][63] == 115u); /* copied from intra idx=0 */
+
+    /* Explicit custom SPS scaling_list_data (raster -> diagonal scan + modular delta wrap-around)
+     * active simultaneously alongside PPS scaling_list_data. */
+    static const uint8_t scan4x4[16] = {
+        0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15,
+    };
+    static const uint8_t scan8x8[64] = {
+        0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 32, 25, 18, 11, 4, 40,
+        33, 26, 19, 12, 5, 48, 41, 34, 27, 20, 13, 6, 56, 49, 42, 35,
+        28, 21, 14, 7, 57, 50, 43, 36, 29, 22, 15, 58, 51, 44, 37, 30,
+        23, 59, 52, 45, 38, 31, 60, 53, 46, 39, 61, 54, 47, 62, 55, 63,
+    };
+    stillSeqBytes[0x1155] = 1u; /* sps_scaling_list_data_present_flag */
+    uint8_t *spsSl = stillSeqBytes + 0x1158;
+    /* sizeId=0 idx=0 explicit 4x4 with wrap-around deltas (8 -> 250 -> 12 -> 136 -> 1 -> 255). */
+    spsSl[0] = 1u;
+    const uint8_t custom4[16] = { 250, 12, 136, 1, 255, 16, 17, 240, 2, 129, 64, 192, 33, 161, 9, 254 };
+    for (unsigned i = 0; i < 16u; ++i) {
+        uint32_t v = custom4[i];
+        memcpy(spsSl + 0x00ac + (size_t)scan4x4[i] * 4u, &v, sizeof(v));
+    }
+    /* sizeId=2 idx=0 explicit 16x16 with dc_coef_minus8 = -7 (DC = 1); idx=1 with dc = 247 (DC = 255). */
+    spsSl[2u * 6u + 0u] = 1u;
+    spsSl[2u * 6u + 1u] = 1u;
+    int32_t dcMin = -7, dcMax = 247;
+    memcpy(spsSl + 0x0078 + 0u * 4u, &dcMin, sizeof(dcMin));
+    memcpy(spsSl + 0x0078 + 1u * 4u, &dcMax, sizeof(dcMax));
+    for (unsigned i = 0; i < 64u; ++i) {
+        uint32_t v0 = (uint32_t)((i * 7u) % 255u) + 1u;
+        uint32_t v1 = (uint32_t)(255u - ((i * 3u) % 254u));
+        memcpy(spsSl + 0x00ac + 2u * 0x600u + 0u * 0x100u + (size_t)scan8x8[i] * 4u, &v0, sizeof(v0));
+        memcpy(spsSl + 0x00ac + 2u * 0x600u + 1u * 0x100u + (size_t)scan8x8[i] * 4u, &v1, sizeof(v1));
+    }
+    /* sizeId=3 idx=0 explicit 32x32 (dc=40 -> DC=48), idx=1 copies idx=0 (pred_mode=0, delta=1). */
+    spsSl[3u * 6u + 0u] = 1u;
+    spsSl[3u * 6u + 1u] = 0u;
+    int32_t dc32 = 40;
+    uint32_t copyOne = 1u;
+    memcpy(spsSl + 0x0078 + 24u + 0u * 4u, &dc32, sizeof(dc32));
+    memcpy(spsSl + 0x0018 + (3u * 6u + 1u) * 4u, &copyOne, sizeof(copyOne));
+    for (unsigned i = 0; i < 64u; ++i) {
+        uint32_t v = (uint32_t)(10u + i * 3u);
+        memcpy(spsSl + 0x00ac + 3u * 0x600u + 0u * 0x100u + (size_t)scan8x8[i] * 4u, &v, sizeof(v));
+    }
+    assert(garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.flags.sps_scaling_list_data_present_flag == 1 && decoded.sps.pScalingLists != NULL);
+    assert(decoded.pps.flags.pps_scaling_list_data_present_flag == 1 && decoded.pps.pScalingLists != NULL);
+    assert(memcmp(decoded.sps.pScalingLists->ScalingList4x4[0], custom4, 16) == 0);
+    assert(decoded.sps.pScalingLists->ScalingListDCCoef16x16[0] == 1u &&
+           decoded.sps.pScalingLists->ScalingListDCCoef16x16[1] == 255u);
+    for (unsigned i = 0; i < 64u; ++i) {
+        assert(decoded.sps.pScalingLists->ScalingList16x16[0][i] == (uint8_t)(((i * 7u) % 255u) + 1u));
+        assert(decoded.sps.pScalingLists->ScalingList16x16[1][i] == (uint8_t)(255u - ((i * 3u) % 254u)));
+        assert(decoded.sps.pScalingLists->ScalingList32x32[0][i] == (uint8_t)(10u + i * 3u));
+        assert(decoded.sps.pScalingLists->ScalingList32x32[1][i] == (uint8_t)(10u + i * 3u));
+    }
+    assert(decoded.sps.pScalingLists->ScalingListDCCoef32x32[0] == 48u &&
+           decoded.sps.pScalingLists->ScalingListDCCoef32x32[1] == 48u);
+
+    /* Fail closed on invalid scaling_list_data fields:
+     * 1) pred_matrix_id_delta > idx (sizeId=3 idx=1 delta=2)
+     * 2) dc_coef_minus8 out of [-7, 247]
+     * 3) explicit matrix coefficient == 0 or > 255
+     * 4) pred_mode_flag > 1
+     * 5) pps_scaling_list_data_present_flag == 1 while scaling_list_enabled_flag == 0 */
+    uint32_t badDelta = 2u;
+    memcpy(spsSl + 0x0018 + (3u * 6u + 1u) * 4u, &badDelta, sizeof(badDelta));
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    memcpy(spsSl + 0x0018 + (3u * 6u + 1u) * 4u, &copyOne, sizeof(copyOne));
+
+    int32_t badDc = -8;
+    memcpy(spsSl + 0x0078, &badDc, sizeof(badDc));
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    badDc = 248;
+    memcpy(spsSl + 0x0078, &badDc, sizeof(badDc));
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    memcpy(spsSl + 0x0078, &dcMin, sizeof(dcMin));
+
+    uint32_t badCoef = 0u, origCoef = custom4[0];
+    memcpy(spsSl + 0x00ac, &badCoef, sizeof(badCoef));
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    badCoef = 256u;
+    memcpy(spsSl + 0x00ac, &badCoef, sizeof(badCoef));
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    memcpy(spsSl + 0x00ac, &origCoef, sizeof(origCoef));
+
+    spsSl[0] = 2u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    spsSl[0] = 1u;
+
+    stillSeqBytes[0x1154] = 0u; /* PPS scaling list present without SPS scaling_list_enabled_flag */
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+
+    /* Unwritten 0x1155 byte is ignored when scaling_list_enabled_flag == 0 and PPS scaling list is absent. */
+    stillPicBytes[0x00fc] = 0u;
+    stillSeqBytes[0x1155] = 0x5au;
+    assert(garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+
+    /* Fail closed: non-boolean scaling_list flags and 10-bit Main/Still. */
+    stillSeqBytes[0x1154] = 1u;
+    stillSeqBytes[0x1155] = 2u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    stillSeqBytes[0x1154] = 2u;
+    stillSeqBytes[0x1155] = 0u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    stillSeqBytes[0x1154] = 1u;
+    stillPicBytes[0x00fc] = 2u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 8, &headers));
+    stillPicBytes[0x00fc] = 0u;
+    stillSeq[0xe2c / 4] = 2u;
+    stillSeq[0xe30 / 4] = 2u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 10, &headers));
+    stillSeq[0x14 / 4] = 1u;
+    assert(!garnet_avd_hevc_headers(stillCmd, 368, 368, 10, &headers));
 }
 
 int main(void) {

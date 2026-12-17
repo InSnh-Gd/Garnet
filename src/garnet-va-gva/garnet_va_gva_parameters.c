@@ -3,15 +3,35 @@
 
 /* Offsets are relative to AppleGVA's active sequence and picture parameter records. */
 enum {
-    hevcSpsRecordBytes       = 0x8e82u,
-    hevcSpsPocLsbMinus4Off   = 0x0e34u,
-    hevcSpsLtrPresentFlagOff = 0x8dd8u,
-    hevcSpsLtrCountOff       = 0x8ddcu,
-    hevcSpsLtrPocLsbOff      = 0x8de0u,
-    hevcSpsLtrUsedFlagOff    = 0x8e60u,
-    hevcSpsMaxLtrPics        = 32u,
+    hevcSpsRecordBytes           = 0x8e82u,
+    hevcPpsRecordBytes           = 0x19e5u,
+    hevcSpsPocLsbMinus4Off       = 0x0e34u,
+    hevcSpsScalingListEnabledOff = 0x1154u,
+    hevcSpsScalingListPresentOff = 0x1155u,
+    hevcSpsScalingListDataOff    = 0x1158u,
+    hevcPpsScalingListPresentOff = 0x00fcu,
+    hevcPpsScalingListDataOff    = 0x0100u,
+    hevcScalingListDataBytes     = 0x18dcu,
+    hevcSlPredModeFlagOff        = 0x0000u,
+    hevcSlPredMatrixDeltaOff     = 0x0018u,
+    hevcSlDcCoefMinus8Off        = 0x0078u,
+    hevcSlMatrixDataOff          = 0x00acu,
+    hevcSlDcCoefOff              = 0x18acu,
+    hevcSpsLtrPresentFlagOff     = 0x8dd8u,
+    hevcSpsLtrCountOff           = 0x8ddcu,
+    hevcSpsLtrPocLsbOff          = 0x8de0u,
+    hevcSpsLtrUsedFlagOff        = 0x8e60u,
+    hevcSpsMaxLtrPics            = 32u,
 };
 
+_Static_assert(hevcSpsScalingListPresentOff == hevcSpsScalingListEnabledOff + 1u &&
+               hevcSpsScalingListDataOff + hevcScalingListDataBytes == 0x2a34u,
+               "HEVC SPS scaling_list_data must meet amp_enabled_flag in AppleGVA SPS record");
+_Static_assert(hevcPpsScalingListDataOff + hevcScalingListDataBytes == 0x19dcu,
+               "HEVC PPS scaling_list_data must meet lists_modification_present_flag in AppleGVA PPS record");
+_Static_assert(hevcSlMatrixDataOff + 4u * 6u * 64u * sizeof(uint32_t) == hevcSlDcCoefOff &&
+               hevcSlDcCoefOff + 2u * 6u * sizeof(uint32_t) == hevcScalingListDataBytes,
+               "HEVC scaling_list_data internal layout must match AppleGVA 0x18dc-byte record");
 _Static_assert(hevcSpsLtrPocLsbOff + hevcSpsMaxLtrPics * sizeof(uint32_t) == hevcSpsLtrUsedFlagOff,
                "HEVC LTR POC LSB table must meet used_by_curr_pic_lt_sps_flag");
 _Static_assert(hevcSpsLtrUsedFlagOff + hevcSpsMaxLtrPics <= hevcSpsRecordBytes,
@@ -85,6 +105,54 @@ static bool long_term_sets(struct vcn5_rbsp_writer *w, const uint8_t *sps) {
     return true;
 }
 
+static bool scaling_list_data(struct vcn5_rbsp_writer *w, const uint8_t *sl) {
+    /* ITU-T H.265 up-right diagonal scan order (matches AppleGVA's raster scatter table). */
+    static const uint8_t scan4x4[16] = {
+        0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15,
+    };
+    static const uint8_t scan8x8[64] = {
+        0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 32, 25, 18, 11, 4, 40,
+        33, 26, 19, 12, 5, 48, 41, 34, 27, 20, 13, 6, 56, 49, 42, 35,
+        28, 21, 14, 7, 57, 50, 43, 36, 29, 22, 15, 58, 51, 44, 37, 30,
+        23, 59, 52, 45, 38, 31, 60, 53, 46, 39, 61, 54, 47, 62, 55, 63,
+    };
+    for (unsigned sizeId = 0; sizeId < 4u; ++sizeId) {
+        const unsigned matrices = (sizeId == 3u) ? 2u : 6u;
+        const unsigned coefs = (sizeId == 0u) ? 16u : 64u;
+        const uint8_t *scan = (sizeId == 0u) ? scan4x4 : scan8x8;
+        for (unsigned idx = 0; idx < matrices; ++idx) {
+            const uint8_t predMode = sl[hevcSlPredModeFlagOff + sizeId * 6u + idx];
+            if (predMode > 1u) return false;
+            rw_put_bits(w, predMode, 1);
+            if (!predMode) {
+                const uint32_t delta = word(sl, hevcSlPredMatrixDeltaOff + (sizeId * 6u + idx) * sizeof(uint32_t));
+                if (delta > idx) return false;
+                rw_put_ue(w, delta);
+            } else {
+                int32_t nextCoef = 8;
+                if (sizeId >= 2u) {
+                    const int32_t dcMinus8 = (int32_t)word(sl,
+                        hevcSlDcCoefMinus8Off + ((sizeId - 2u) * 6u + idx) * sizeof(int32_t));
+                    if (dcMinus8 < -7 || dcMinus8 > 247) return false;
+                    rw_put_se(w, dcMinus8);
+                    nextCoef = dcMinus8 + 8;
+                }
+                const size_t matOff = hevcSlMatrixDataOff + sizeId * 0x600u + idx * 0x100u;
+                for (unsigned i = 0; i < coefs; ++i) {
+                    const uint32_t val = word(sl, matOff + (size_t)scan[i] * sizeof(uint32_t));
+                    if (val < 1u || val > 255u) return false;
+                    int32_t deltaCoef = (int32_t)val - nextCoef;
+                    if (deltaCoef > 127) deltaCoef -= 256;
+                    else if (deltaCoef < -128) deltaCoef += 256;
+                    rw_put_se(w, deltaCoef);
+                    nextCoef = (int32_t)val;
+                }
+            }
+        }
+    }
+    return !w->overflow;
+}
+
 static size_t emit(struct vcn5_rbsp_writer *w, uint8_t type, struct garnet_avd_headers *out, size_t offset) {
     const uint8_t header[] = {(uint8_t)(type << 1), 1};
     rw_trailing_bits(w);
@@ -94,18 +162,26 @@ static size_t emit(struct vcn5_rbsp_writer *w, uint8_t type, struct garnet_avd_h
 bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, uint32_t depth,
                              struct garnet_avd_headers *out) {
     const void *seq, *pic;
-    uint8_t s[hevcSpsRecordBytes], p[0x19e5];
+    uint8_t s[hevcSpsRecordBytes], p[hevcPpsRecordBytes];
     if (!garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF, &seq, sizeof(seq)) ||
         !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_PPS_OFF, &pic, sizeof(pic)) ||
         !garnet_avd_safe_read(seq, s, sizeof(s)) || !garnet_avd_safe_read(pic, p, sizeof(p))) return false;
 
     uint32_t layers = word(s, 4), vps = word(s, 0), sps = word(s, 0xe04);
     uint32_t profileId = word(s, 0x14), lumaDepth = word(s, 0xe2c);
+    const uint8_t scalingListEnabled = s[hevcSpsScalingListEnabledOff];
+    const uint8_t spsScalingListPresent = scalingListEnabled ? s[hevcSpsScalingListPresentOff] : 0u;
+    const uint8_t ppsScalingListPresent = p[hevcPpsScalingListPresentOff];
     if (layers > 6 || vps > 15 || sps > 15 || word(p, 0) > 63 || word(p, 4) != sps ||
-        (profileId != 1 && profileId != 2) || word(s, 0xe08) != 1 || s[0xe0c] ||
+        (profileId != 1 && profileId != 2 && profileId != 3) ||
+        (profileId != 2 && lumaDepth != 0) ||
+        word(s, 0xe08) != 1 || s[0xe0c] ||
         lumaDepth != word(s, 0xe30) || (lumaDepth != 0 && lumaDepth != 2) || depth != 8 + lumaDepth ||
         word(s, hevcSpsPocLsbMinus4Off) > 12u ||
-        width != word(s, 0xe10) || height != word(s, 0xe14) || s[0x1154] || p[0xfc] || s[0x2a36] ||
+        width != word(s, 0xe10) || height != word(s, 0xe14) ||
+        scalingListEnabled > 1u || spsScalingListPresent > 1u || ppsScalingListPresent > 1u ||
+        (ppsScalingListPresent && !scalingListEnabled) ||
+        s[0x2a36] ||
         word(p, 0x38) > 19 || word(p, 0x3c) > 21) return false;
 
     uint8_t rbsp[4096];
@@ -143,7 +219,11 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
     rw_put_ue(&w, word(s, 0xe34));
     ordering(&w, s, layers);
     for (unsigned i = 0; i < 6; i++) rw_put_ue(&w, word(s, 0x113c + i * 4));
-    rw_put_bits(&w, 0, 1); /* scaling_list_enabled_flag */
+    rw_put_bits(&w, scalingListEnabled, 1); /* scaling_list_enabled_flag */
+    if (scalingListEnabled) {
+        rw_put_bits(&w, spsScalingListPresent, 1); /* sps_scaling_list_data_present_flag */
+        if (spsScalingListPresent && !scaling_list_data(&w, s + hevcSpsScalingListDataOff)) return false;
+    }
     rw_put_bits(&w, s[0x2a34], 1);
     rw_put_bits(&w, s[0x2a35], 1);
     rw_put_bits(&w, 0, 1); /* pcm_enabled_flag */
@@ -191,7 +271,8 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
             rw_put_se(&w, (int32_t)word(p, 0xf8));
         }
     }
-    rw_put_bits(&w, 0, 1); /* pps_scaling_list_data_present_flag */
+    rw_put_bits(&w, ppsScalingListPresent, 1); /* pps_scaling_list_data_present_flag */
+    if (ppsScalingListPresent && !scaling_list_data(&w, p + hevcPpsScalingListDataOff)) return false;
     rw_put_bits(&w, p[0x19dc], 1);
     rw_put_ue(&w, word(p, 0x19e0));
     rw_put_bits(&w, p[0x19e4], 1);

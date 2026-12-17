@@ -1179,6 +1179,55 @@ static void test_hevc_hrd_and_scaling(void) {
     assert(garnet_vt_h265_parameters_init(&params, nals, truncVpsSz) == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
     const size_t truncSpsSz[3] = { vpsLen, spsLen - 5, ppsLen };
     assert(garnet_vt_h265_parameters_init(&params, nals, truncSpsSz) == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    /* HEVC Main Still Picture (profile_idc = 3) with default Table 7-6 scaling lists (HEIC thumbnail path). */
+    static const uint8_t stillVps[] = {
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00,
+        0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3f, 0x70, 0x24,
+    };
+    static const uint8_t stillSps[] = {
+        0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x3f, 0xa0, 0x0b, 0x88, 0x05, 0xc7, 0x3c,
+        0xf8, 0x87, 0xb9, 0x16, 0x55, 0x37, 0x02, 0x02, 0x06, 0x00, 0x80,
+    };
+    static const uint8_t stillPps[] = {
+        0x44, 0x01, 0xc0, 0x60, 0xac, 0xb2, 0x11, 0x14, 0xd9,
+    };
+    const uint8_t *stillNals[3] = { stillVps, stillSps, stillPps };
+    const size_t stillSizes[3] = { sizeof(stillVps), sizeof(stillSps), sizeof(stillPps) };
+    assert(garnet_vt_h265_parameters_init(&params, stillNals, stillSizes) == VK_SUCCESS);
+    assert(params.spsProfiles[0].general_profile_idc == STD_VIDEO_H265_PROFILE_IDC_MAIN_STILL_PICTURE);
+    assert(params.sps.flags.scaling_list_enabled_flag == 1 &&
+           params.sps.flags.sps_scaling_list_data_present_flag == 0 &&
+           params.sps.pScalingLists == NULL);
+    assert(params.sps.pic_width_in_luma_samples == 368 && params.sps.pic_height_in_luma_samples == 368);
+    mock_reset();
+    const struct garnet_video_device stillDev = make_mock_device();
+    struct garnet_vt_session stillSession = {0};
+    assert(garnet_vt_h265_decode_session(&stillDev, &params, &stillSession) == VK_SUCCESS);
+    assert(mock.lastSessionExtent.width == 368 && mock.lastSessionExtent.height == 368);
+    garnet_vt_destroy_session(&stillDev, &stillSession);
+
+    /* Fail closed: Main Still Picture (profile_idc = 3) with 10-bit depth is invalid per ITU-T H.265. */
+    struct bit_writer badStillW = {0};
+    bw_put(&badStillW, 0, 4);
+    bw_put(&badStillW, 0, 3);
+    bw_put(&badStillW, 1, 1);
+    write_hevc_ptl(&badStillW, 3);
+    bw_ue(&badStillW, 0);
+    bw_ue(&badStillW, 1);
+    bw_ue(&badStillW, 368);
+    bw_ue(&badStillW, 368);
+    bw_put(&badStillW, 0, 1);
+    bw_ue(&badStillW, 2); /* 10-bit luma */
+    bw_ue(&badStillW, 2); /* 10-bit chroma */
+    bw_rbsp_trailing(&badStillW);
+    uint8_t badStillSps[256];
+    const uint8_t spsHdr[2] = { (33u << 1), 1 };
+    const size_t badStillLen = rbsp_to_ebsp(badStillW.data, badStillW.bits / 8, badStillSps, sizeof(badStillSps), spsHdr, 2);
+    const uint8_t *badStillNals[3] = { stillVps, badStillSps, stillPps };
+    const size_t badStillSz[3] = { sizeof(stillVps), badStillLen, sizeof(stillPps) };
+    assert(garnet_vt_h265_parameters_init(&params, badStillNals, badStillSz) == VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
 }
 
 static void test_hevc_ltr_and_multi_param_sets(void) {

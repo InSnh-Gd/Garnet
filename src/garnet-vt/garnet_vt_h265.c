@@ -8,7 +8,8 @@ static bool hevc_profile(struct rbsp *reader, StdVideoH265ProfileTierLevel *prof
     profile->flags.general_tier_flag = read_bits(reader, 1);
     profile->general_profile_idc = read_bits(reader, 5);
     if (profile->general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN &&
-        profile->general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN_10) return false;
+        profile->general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN_10 &&
+        profile->general_profile_idc != STD_VIDEO_H265_PROFILE_IDC_MAIN_STILL_PICTURE) return false;
     read_bits(reader, 32);
     profile->flags.general_progressive_source_flag = read_bits(reader, 1);
     profile->flags.general_interlaced_source_flag = read_bits(reader, 1);
@@ -370,9 +371,6 @@ static bool hevc_sps(struct rbsp *reader, struct garnet_vt_h265_parameters *para
     if (slot && (sps->bit_depth_luma_minus8 != parameters->spsList[0].bit_depth_luma_minus8 ||
                  parameters->spsProfiles[slot].general_profile_idc != parameters->spsProfiles[0].general_profile_idc))
         return false;
-    if (slot && (sps->bit_depth_luma_minus8 != parameters->spsList[0].bit_depth_luma_minus8 ||
-                 parameters->spsProfiles[slot].general_profile_idc != parameters->spsProfiles[0].general_profile_idc))
-        return false;
     sps->log2_max_pic_order_cnt_lsb_minus4 = read_ue(reader, 12);
     sps->flags.sps_sub_layer_ordering_info_present_flag = read_bits(reader, 1);
     sps->pDecPicBufMgr = &parameters->spsBufferings[slot];
@@ -559,7 +557,13 @@ VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
     VkResult result = garnet_vt_init_profile(&profile, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
         depth, STD_VIDEO_H264_PROFILE_IDC_INVALID, false);
     if (result != VK_SUCCESS) return result;
-    if (parameters->spsProfiles[0].general_profile_idc != profile.codec.decodeH265.stdProfileIdc)
+    const StdVideoH265ProfileIdc spsProfile = parameters->spsProfiles[0].general_profile_idc;
+    /* ITU-T H.265 Main Still Picture (3) is a strict 8-bit 4:2:0 subset of Main (1). */
+    const StdVideoH265ProfileIdc sessionProfile =
+        (spsProfile == STD_VIDEO_H265_PROFILE_IDC_MAIN_STILL_PICTURE)
+            ? STD_VIDEO_H265_PROFILE_IDC_MAIN
+            : spsProfile;
+    if (sessionProfile != profile.codec.decodeH265.stdProfileIdc)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     uint32_t maxWidth = 0, maxHeight = 0, maxRefs = 1;
     for (uint32_t i = 0; i < spsCount; ++i) {
