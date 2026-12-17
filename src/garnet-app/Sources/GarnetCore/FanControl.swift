@@ -623,17 +623,35 @@ public enum GarnetFanControl {
         )
     }
 
-    public static func buildCLIArgsForSet(pct: Int, lease: Bool = false) -> [String] {
+    public static func buildCLIArgsForSet(
+        pct: Int,
+        lease: Bool = false,
+        save: Bool = false,
+        gpuIndex: Int? = nil
+    ) -> [String] {
         let clamped = max(0, min(100, pct))
         var args = ["fan", "set", "\(clamped)%"]
         if lease {
             args.append("--lease")
         }
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
         return args
     }
 
-    public static func buildCLIArgsForAuto() -> [String] {
-        ["fan", "auto"]
+    public static func buildCLIArgsForAuto(save: Bool = false, gpuIndex: Int? = nil) -> [String] {
+        var args = ["fan", "auto"]
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
     }
 
     public static func buildCLIArgsForCurve(
@@ -641,7 +659,9 @@ public enum GarnetFanControl {
         zeroRpm: Bool? = nil,
         stopTempC: Int? = nil,
         hysteresisC: Int? = nil,
-        lease: Bool = false
+        lease: Bool = false,
+        save: Bool = false,
+        gpuIndex: Int? = nil
     ) -> [String] {
         var args = ["fan", "curve", curve.formatSpec()]
         if let zeroRpm {
@@ -656,13 +676,21 @@ public enum GarnetFanControl {
         if lease {
             args.append("--lease")
         }
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
         return args
     }
 
     public static func buildCLIArgsForZeroRpm(
         enable: Bool,
         stopTempC: Int? = nil,
-        hysteresisC: Int? = nil
+        hysteresisC: Int? = nil,
+        save: Bool = false,
+        gpuIndex: Int? = nil
     ) -> [String] {
         var args = ["fan", "zero-rpm", enable ? "on" : "off"]
         if let stopTempC {
@@ -671,20 +699,74 @@ public enum GarnetFanControl {
         if let hysteresisC {
             args.append(contentsOf: ["--hysteresis", "\(hysteresisC)"])
         }
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
         return args
     }
 
-    public static func buildCLIArgsForPpt(offsetPct: Int) -> [String] {
+    public static func buildCLIArgsForPpt(
+        offsetPct: Int,
+        save: Bool = false,
+        gpuIndex: Int? = nil
+    ) -> [String] {
         let prefix = offsetPct > 0 ? "+" : ""
-        return ["fan", "ppt", "\(prefix)\(offsetPct)%"]
+        var args = ["fan", "ppt", "\(prefix)\(offsetPct)%"]
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
     }
 
-    public static func buildCLIArgsForPptReset() -> [String] {
-        ["fan", "ppt", "reset"]
+    public static func buildCLIArgsForPptReset(save: Bool = false, gpuIndex: Int? = nil) -> [String] {
+        var args = ["fan", "ppt", "reset"]
+        if save {
+            args.append("--save")
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
     }
 
-    public static func buildCLIArgsForResetStock() -> [String] {
-        ["fan", "reset"]
+    public static func buildCLIArgsForResetStock(gpuIndex: Int? = nil) -> [String] {
+        var args = ["fan", "reset"]
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
+    }
+
+    public static func buildCLIArgsForApplySaved(
+        gpuIndex: Int? = nil,
+        waitSeconds: Int? = nil
+    ) -> [String] {
+        var args = ["fan", "apply-saved"]
+        if let waitSeconds, waitSeconds > 0 {
+            args.append(contentsOf: ["--wait-seconds", "\(waitSeconds)"])
+        }
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
+    }
+
+    public static func buildCLIArgsForClearSaved(gpuIndex: Int? = nil) -> [String] {
+        var args = ["fan", "clear-saved"]
+        if let gpuIndex {
+            args.append(contentsOf: ["--gpu", "\(gpuIndex)"])
+        }
+        return args
+    }
+
+    public static func buildCLIArgsForSavedStatus(json: Bool = false) -> [String] {
+        json ? ["fan", "saved-status", "--json"] : ["fan", "saved-status"]
     }
 
     /// Unprivileged status reader backed by Garnet,Fan, Garnet,OverDrive, and PerformanceStatistics in IORegistry.

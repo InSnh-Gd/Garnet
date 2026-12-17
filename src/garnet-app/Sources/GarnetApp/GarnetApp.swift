@@ -299,6 +299,20 @@ final class GarnetAppModel: ObservableObject {
     @Published var multiDisplayToggleResult: MultiDisplayToggleResult?
     @Published var multiDisplayToggleError: String?
 
+    @Published var selectedReleaseChannel: ReleaseChannel = .stable
+    @Published var channelStatus: ChannelStatusReport?
+    @Published var channelUpdateResult: ChannelUpdateCheckResult?
+    @Published var isCheckingForUpdates: Bool = false
+    @Published var channelActionMessage: String = ""
+    @Published var channelActionFailed: Bool = false
+
+    @Published var bootKCMigrationStatus: BootKCMigrationHostStatus?
+    @Published var bootKCMigrationMessage: String = ""
+    @Published var bootKCMigrationFailed: Bool = false
+
+    @Published var persistFanSettingsAcrossReboots: Bool = true
+    @Published var savedTuningStatus: GarnetTuningSavedStatus?
+
     private let env = HostEnvironment()
 
     init() {
@@ -366,8 +380,9 @@ final class GarnetAppModel: ObservableObject {
         let pURL = payloadURL
         let shouldDetectInstallMode = !installModeEditedByUser && !installModeInitializedFromHost
         let initialInstallMode = selectedInstallMode
+        let activeCfgSnapshot = activeOpenCoreConfigURL
         Task { [weak self] in
-            let snap: (detectedInstallMode: OpenCoreInstallMode?, effectiveInstallMode: OpenCoreInstallMode, vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (detectedInstallMode: OpenCoreInstallMode?, effectiveInstallMode: OpenCoreInstallMode, vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin], chStatus: ChannelStatusReport, migStatus: BootKCMigrationHostStatus, tuningStatus: GarnetTuningSavedStatus) = await Task.detached {
                 let detectedMode: OpenCoreInstallMode? = shouldDetectInstallMode
                     ? SystemDiskInstaller.detectInstalledMode(env: currentEnv)
                     : nil
@@ -399,7 +414,10 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (detectedMode, effectiveInstallMode, vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
+                let chStatus = ChannelReleaseManager.collectChannelStatus(env: currentEnv, payloadURL: pURL)
+                let migStatus = BootKCMigrationRunner.collectHostStatus(env: currentEnv, configURL: activeCfgSnapshot)
+                let tuningStatus = GarnetTuningProfileStore.collectSavedStatus(env: currentEnv)
+                return (detectedMode, effectiveInstallMode, vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp, chStatus, migStatus, tuningStatus)
             }.value
 
             guard let self else { return }
@@ -440,6 +458,10 @@ final class GarnetAppModel: ObservableObject {
             self.selectedVulkanWSIMode = snap.vk.wsiPresentMode
             self.fxConfig = snap.fxc
             self.installedFXPlugins = snap.fxp
+            self.channelStatus = snap.chStatus
+            self.selectedReleaseChannel = snap.chStatus.selectedChannel
+            self.bootKCMigrationStatus = snap.migStatus
+            self.savedTuningStatus = snap.tuningStatus
             if !self.ocModeEditedByUser, let pf = snap.pf {
                 self.selectedOCMode = (pf.barRecommendation == .fullBar) ? .full : .modeSmall
             }
@@ -485,6 +507,7 @@ final class GarnetAppModel: ObservableObject {
             let cfgURL = URL(fileURLWithPath: cfgPath)
             activeOpenCoreConfigURL = cfgURL
             refreshBootKCEFIKextState()
+            refreshBootKCMigrationStatus()
             updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: verifiedPayload?.trustAnchorEnabled ?? false)
             if !powerOptionsEditedByUser {
                 if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -576,6 +599,7 @@ final class GarnetAppModel: ObservableObject {
                     let cfgURL = URL(fileURLWithPath: ocPath)
                     self.activeOpenCoreConfigURL = cfgURL
                     self.refreshBootKCEFIKextState()
+                    self.refreshBootKCMigrationStatus()
                     self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
                     if !self.powerOptionsEditedByUser {
                         if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -599,6 +623,7 @@ final class GarnetAppModel: ObservableObject {
                    !FileManager.default.fileExists(atPath: active.path) {
                     self.activeOpenCoreConfigURL = nil
                     self.bootKCEFIKextsUpToDate = nil
+                    self.refreshBootKCMigrationStatus()
                 }
                 self.efiStatusMessage = "Unmounted \(deviceID)"
             }
@@ -1654,48 +1679,259 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
-    func setFanSpeed(pct: Int) {
-        let args = GarnetFanControl.buildCLIArgsForSet(pct: pct)
+    func setReleaseChannel(_ channel: ReleaseChannel) {
+        selectedReleaseChannel = channel
+        channelActionFailed = false
+        let existing = (try? ChannelReleaseManager.loadChannelConfig(env: env).config) ?? GarnetChannelConfig(channel: channel)
+        let updated = GarnetChannelConfig(
+            schemaVersion: GarnetChannelConfig.currentSchemaVersion,
+            channel: channel,
+            lastCheckedISO8601: existing.lastCheckedISO8601,
+            lastKnownLatestVersion: existing.lastKnownLatestVersion,
+            lastKnownLatestChannel: existing.lastKnownLatestChannel,
+            lastKnownReleaseURL: existing.lastKnownReleaseURL
+        )
+        do {
+            let path = try ChannelReleaseManager.saveChannelConfig(updated, env: env)
+            channelStatus = ChannelReleaseManager.collectChannelStatus(env: env, payloadURL: payloadURL)
+            channelUpdateResult = nil
+            channelActionFailed = false
+            channelActionMessage = "Release channel set to \(channel.displayName) (\(path))."
+            appendLog(channelActionMessage)
+        } catch {
+            channelActionFailed = true
+            channelActionMessage = "Failed to save release channel: \(error)"
+            appendLog("ERROR [Channel]: \(error)")
+        }
+    }
+
+    func checkForChannelUpdates() {
+        guard !isCheckingForUpdates else { return }
+        isCheckingForUpdates = true
+        channelActionFailed = false
+        channelActionMessage = "Checking \(selectedReleaseChannel.displayName) channel for updates..."
+        let currentEnv = env
+        let targetChannel = selectedReleaseChannel
+        let pURL = payloadURL
+
+        Task { [weak self] in
+            let outcome: Result<(ChannelUpdateCheckResult, ChannelStatusReport), Error> = await Task.detached {
+                do {
+                    let res = try ChannelReleaseManager.checkForUpdates(
+                        channelOverride: targetChannel,
+                        persistCheckMetadata: true,
+                        env: currentEnv
+                    )
+                    let updatedStatus = ChannelReleaseManager.collectChannelStatus(env: currentEnv, payloadURL: pURL)
+                    return .success((res, updatedStatus))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+            guard let self else { return }
+            self.isCheckingForUpdates = false
+            switch outcome {
+            case .success(let (res, st)):
+                self.channelUpdateResult = res
+                self.channelStatus = st
+                self.channelActionFailed = (res.decision?.allowed == false)
+                self.channelActionMessage = res.summary
+                self.appendLog("Update Check (\(targetChannel.rawValue)): \(res.summary)")
+            case .failure(let error):
+                self.channelActionFailed = true
+                self.channelActionMessage = "Update check failed: \(error)"
+                self.appendLog("ERROR [Update Check]: \(error)")
+            }
+        }
+    }
+
+    func openVerifiedReleaseURL(_ rawURL: String) {
+        guard let url = URL(string: rawURL),
+              url.scheme?.lowercased() == "https" else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func refreshBootKCMigrationStatus() {
+        let currentEnv = env
+        let cfgURL = activeOpenCoreConfigURL
+        Task { [weak self] in
+            let status = await Task.detached {
+                BootKCMigrationRunner.collectHostStatus(env: currentEnv, configURL: cfgURL)
+            }.value
+            guard let self else { return }
+            self.bootKCMigrationStatus = status
+        }
+    }
+
+    func runBootKCMigrationStage(configURL: URL, dryRun: Bool) {
+        guard let pURL = payloadURL else {
+            bootKCMigrationFailed = true
+            bootKCMigrationMessage = "Embedded driver payload missing; cannot verify BootKC artifacts."
+            appendLog("ERROR [BootKC Migration]: \(bootKCMigrationMessage)")
+            return
+        }
+        var args = [
+            "migrate-bootkc", "stage",
+            "--config", configURL.path,
+            "--payload", pURL.path
+        ]
+        if selectedAMFIMode != .anchor {
+            args.append("--no-amfi-anchor")
+        }
+        if dryRun {
+            args.append("--dry-run")
+        }
+        bootKCMigrationFailed = false
+        bootKCMigrationMessage = dryRun ? "Previewing Step 1 (Stage BootKC)..." : "Running Step 1 (Stage BootKC)..."
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: dryRun ? "BootKC Migration Step 1 Dry-Run" : "BootKC Migration Step 1 (Stage)",
+            onSuccess: { [weak self] in
+                self?.bootKCMigrationFailed = false
+                self?.bootKCMigrationMessage = dryRun
+                    ? "Step 1 preview passed. Review Activity Log, then run Step 1 to stage BootKC kexts."
+                    : "Step 1 complete. Reboot now, then run Step 2 to verify BootKC armed and purge legacy AuxKC."
+                self?.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self?.bootKCMigrationFailed = true
+                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 1 failed (exit \(res.exitCode))." : detail
+            }
+        )
+    }
+
+    func runBootKCMigrationPurgeLegacy(dryRun: Bool) {
+        var args = ["migrate-bootkc", "purge-legacy"]
+        if let pURL = payloadURL {
+            args.append(contentsOf: ["--payload", pURL.path])
+        }
+        if dryRun {
+            args.append("--dry-run")
+        }
+        bootKCMigrationFailed = false
+        bootKCMigrationMessage = dryRun ? "Previewing Step 2 (Purge Legacy AuxKC)..." : "Running Step 2 (Purge Legacy AuxKC)..."
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: dryRun ? "BootKC Migration Step 2 Dry-Run" : "BootKC Migration Step 2 (Purge Legacy)",
+            onSuccess: { [weak self] in
+                self?.bootKCMigrationFailed = false
+                self?.bootKCMigrationMessage = dryRun
+                    ? "Step 2 preview passed. BootKC is armed and ready to purge legacy AuxKC."
+                    : "Step 2 complete. Reboot now to confirm Garnet,Tier=full before Step 3."
+                self?.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self?.bootKCMigrationFailed = true
+                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 2 failed (exit \(res.exitCode))." : detail
+            }
+        )
+    }
+
+    func runBootKCMigrationTightenSip(configURL: URL, dryRun: Bool) {
+        var args = [
+            "migrate-bootkc", "tighten-sip",
+            "--config", configURL.path
+        ]
+        if dryRun {
+            args.append("--dry-run")
+        }
+        bootKCMigrationFailed = false
+        bootKCMigrationMessage = dryRun ? "Previewing Step 3 (Tighten Full SIP)..." : "Running Step 3 (Tighten Full SIP)..."
+        runCLI(
+            args: args,
+            requiresAdmin: !dryRun,
+            title: dryRun ? "BootKC Migration Step 3 Dry-Run" : "BootKC Migration Step 3 (Tighten Full SIP)",
+            onSuccess: { [weak self] in
+                self?.bootKCMigrationFailed = false
+                self?.bootKCMigrationMessage = dryRun
+                    ? "Step 3 preview passed. Ready to tighten csr-active-config to 0x00000000."
+                    : "Step 3 complete. Full SIP (0x00000000) configured — reboot to finish Pure BootKC migration."
+                self?.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self?.bootKCMigrationFailed = true
+                self?.bootKCMigrationMessage = detail.isEmpty ? "Step 3 failed (exit \(res.exitCode))." : detail
+            }
+        )
+    }
+
+    func resetBootKCMigrationState() {
+        bootKCMigrationFailed = false
+        bootKCMigrationMessage = "Resetting BootKC migration state..."
+        runCLI(
+            args: ["migrate-bootkc", "reset-state"],
+            requiresAdmin: true,
+            title: "Reset BootKC Migration State",
+            onSuccess: { [weak self] in
+                self?.bootKCMigrationFailed = false
+                self?.bootKCMigrationMessage = "Migration state reset to not-started."
+                self?.refreshAll()
+            },
+            onFailure: { [weak self] res in
+                let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                self?.bootKCMigrationFailed = true
+                self?.bootKCMigrationMessage = detail.isEmpty ? "Reset failed (exit \(res.exitCode))." : detail
+            }
+        )
+    }
+
+    func setFanSpeed(pct: Int, save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
+        let args = GarnetFanControl.buildCLIArgsForSet(pct: pct, save: shouldSave)
         runCLI(args: args, requiresAdmin: true, title: "Fan Speed (\(pct)%)") { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func resetFanAuto() {
-        let args = GarnetFanControl.buildCLIArgsForAuto()
+    func resetFanAuto(save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
+        let args = GarnetFanControl.buildCLIArgsForAuto(save: shouldSave)
         runCLI(args: args, requiresAdmin: true, title: "Restore Auto Fan") { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func setFanCurve(_ curve: GarnetFanCurve) {
-        let args = GarnetFanControl.buildCLIArgsForCurve(curve)
+    func setFanCurve(_ curve: GarnetFanCurve, save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
+        let args = GarnetFanControl.buildCLIArgsForCurve(curve, save: shouldSave)
         runCLI(args: args, requiresAdmin: true, title: "Apply 5-Point Fan Curve") { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func setFanZeroRpm(enable: Bool, stopTempC: Int?, hysteresisC: Int?) {
+    func setFanZeroRpm(enable: Bool, stopTempC: Int?, hysteresisC: Int?, save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
         let args = GarnetFanControl.buildCLIArgsForZeroRpm(
             enable: enable,
             stopTempC: stopTempC,
-            hysteresisC: hysteresisC
+            hysteresisC: hysteresisC,
+            save: shouldSave
         )
         runCLI(args: args, requiresAdmin: true, title: "Zero-RPM (\(enable ? "On" : "Off"))") { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func setPptLimit(offsetPct: Int) {
-        let args = GarnetFanControl.buildCLIArgsForPpt(offsetPct: offsetPct)
+    func setPptLimit(offsetPct: Int, save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
+        let args = GarnetFanControl.buildCLIArgsForPpt(offsetPct: offsetPct, save: shouldSave)
         let prefix = offsetPct > 0 ? "+" : ""
         runCLI(args: args, requiresAdmin: true, title: "PPT Power Limit (\(prefix)\(offsetPct)%)") { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func resetPptLimit() {
-        let args = GarnetFanControl.buildCLIArgsForPptReset()
+    func resetPptLimit(save: Bool? = nil) {
+        let shouldSave = save ?? persistFanSettingsAcrossReboots
+        let args = GarnetFanControl.buildCLIArgsForPptReset(save: shouldSave)
         runCLI(args: args, requiresAdmin: true, title: "Reset PPT Power Limit") { [weak self] in
             self?.refreshAll()
         }
@@ -1708,14 +1944,30 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func applySavedTuningProfile() {
+        let args = GarnetFanControl.buildCLIArgsForApplySaved()
+        runCLI(args: args, requiresAdmin: true, title: "Apply Saved Fan & Power Profile") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func clearSavedTuningProfile() {
+        let args = GarnetFanControl.buildCLIArgsForClearSaved()
+        runCLI(args: args, requiresAdmin: true, title: "Clear Saved Fan & Power Profile") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
     private func runCLI(
         args: [String],
         requiresAdmin: Bool,
         title: String,
-        onSuccess: (@MainActor () -> Void)? = nil
+        onSuccess: (@MainActor () -> Void)? = nil,
+        onFailure: (@MainActor (CommandResult) -> Void)? = nil
     ) {
         guard let cliURL = Self.locateBundledCLI() else {
             appendLog("ERROR [\(title)]: Bundled garnetctl executable not found.")
+            onFailure?(CommandResult(exitCode: 127, stdout: "", stderr: "Bundled garnetctl executable not found."))
             return
         }
         isBusy = true
@@ -1745,6 +1997,9 @@ final class GarnetAppModel: ObservableObject {
             if res.exitCode == 0, let onSuccess {
                 onSuccess()
             } else {
+                if res.exitCode != 0 {
+                    onFailure?(res)
+                }
                 self.refreshAll()
             }
         }

@@ -4,12 +4,27 @@ import CryptoKit
 import GarnetCore
 #endif
 
+private final class ChannelTestMockRunner: CommandRunning, @unchecked Sendable {
+    var curlExitCode: Int32 = 0
+    var curlStdout: String = "[]"
+    var curlStderr: String = ""
+    var calls: [(exe: String, args: [String])] = []
+
+    func run(_ executable: String, arguments: [String], environment: [String: String]? = nil) -> CommandResult {
+        calls.append((executable, arguments))
+        if executable == "/usr/bin/curl" {
+            return CommandResult(exitCode: curlExitCode, stdout: curlStdout, stderr: curlStderr)
+        }
+        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+    }
+}
+
 func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
     let fm = FileManager.default
     let workDir = tempRoot.appendingPathComponent("channel-release-manager")
     try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-    // 1. VERSION.json parsing against real garnet-version-v1 schema (cutting-edge & stable).
+    // 1. VERSION.json parsing against real garnet-version-v1 schema (cutting-edge & stable, m2vrt_abi + legacy xlate_v4 fallback).
     let realCEVersionJSON = """
     {
       "schema": "garnet-version-v1",
@@ -25,7 +40,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "native_grnt": "2.0",
         "metal_ops": 6,
         "display_ops": 3,
-        "xlate_v4": 4,
+        "m2vrt_abi": 2,
         "fx_plugin": 1
       },
       "min_darwin_kernel": "24.0.0",
@@ -33,7 +48,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     }
     """
     let parsedCE = try ChannelReleaseManager.parseVersionJSON(Data(realCEVersionJSON.utf8))
-    check("VERSION.json parser decodes real garnet-version-v1 cutting-edge schema",
+    check("VERSION.json parser decodes real garnet-version-v1 cutting-edge schema with m2vrt_abi",
           parsedCE.schema == "garnet-version-v1"
           && parsedCE.semver == GarnetSemVerTriplet(major: 0, minor: 3, patch: 0)
           && parsedCE.channel == .cuttingEdge
@@ -42,6 +57,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
           && parsedCE.bundleBuild == 30000
           && parsedCE.abi.nativeGrnt == "2.0"
           && parsedCE.abi.metalOps == 6
+          && parsedCE.abi.m2vrtAbi == 2
           && parsedCE.minDarwinKernel == "24.0.0"
           && parsedCE.maxDarwinKernel == "25.99.99")
 
@@ -56,7 +72,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "native_grnt": "2.0",
         "metal_ops": 7,
         "display_ops": 3,
-        "xlate_v4": 4,
+        "m2vrt_abi": 2,
         "fx_plugin": 1,
         "core_hw_ops": 1
       },
@@ -65,10 +81,46 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     }
     """
     let parsedStable = try ChannelReleaseManager.parseVersionJSON(Data(stableVersionJSON.utf8))
-    check("VERSION.json parser decodes stable schema with empty prerelease and optional core_hw_ops",
+    let reEncodedStable = String(decoding: try JSONEncoder().encode(parsedStable), as: UTF8.self)
+    check("VERSION.json parser decodes stable schema with m2vrt_abi and optional core_hw_ops",
           parsedStable.channel == .stable
           && parsedStable.displayVersion == "0.3.0"
-          && parsedStable.abi.coreHwOps == 1)
+          && parsedStable.abi.m2vrtAbi == 2
+          && parsedStable.abi.coreHwOps == 1
+          && reEncodedStable.contains("\"m2vrt_abi\":2")
+          && !reEncodedStable.contains("\"xlate_v4\""))
+
+    let legacyV02VersionJSON = """
+    {
+      "schema": "garnet-version-v1",
+      "semver": { "major": 0, "minor": 2, "patch": 7 },
+      "channel": "stable",
+      "prerelease": "",
+      "bundle_build": 208,
+      "abi": {
+        "native_grnt": "2.0",
+        "metal_ops": 6,
+        "display_ops": 3,
+        "xlate_v4": 4,
+        "fx_plugin": 1
+      },
+      "min_darwin_kernel": "25.0.0",
+      "max_darwin_kernel": "25.99.99"
+    }
+    """
+    let parsedLegacyV02 = try ChannelReleaseManager.parseVersionJSON(Data(legacyV02VersionJSON.utf8))
+    let missingAbiFieldJSON = stableVersionJSON.replacingOccurrences(of: "\"m2vrt_abi\": 2,", with: "")
+    let zeroAbiFieldJSON = stableVersionJSON.replacingOccurrences(of: "\"m2vrt_abi\": 2,", with: "\"m2vrt_abi\": 0,")
+    var rejectedMissingAbi = false
+    do { _ = try ChannelReleaseManager.parseVersionJSON(Data(missingAbiFieldJSON.utf8)) }
+    catch ChannelReleaseError.invalidVersionJSON(_) { rejectedMissingAbi = true }
+    var rejectedZeroAbi = false
+    do { _ = try ChannelReleaseManager.parseVersionJSON(Data(zeroAbiFieldJSON.utf8)) }
+    catch ChannelReleaseError.invalidVersionJSON(_) { rejectedZeroAbi = true }
+    check("VERSION.json parser supports legacy v0.2 xlate_v4 fallback and rejects missing or zero m2vrt_abi",
+          parsedLegacyV02.abi.m2vrtAbi == 4
+          && parsedLegacyV02.displayVersion == "0.2.7"
+          && rejectedMissingAbi && rejectedZeroAbi)
 
     let badStableWithPre = stableVersionJSON.replacingOccurrences(of: "\"prerelease\": \"\"", with: "\"prerelease\": \"beta.1\"")
     let badInvertedKernel = stableVersionJSON.replacingOccurrences(of: "\"min_darwin_kernel\": \"24.0.0\"", with: "\"min_darwin_kernel\": \"26.0.0\"")
@@ -268,4 +320,194 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
 
     check("Local CA planner rejects missing required Full-AMFI targets, cloud key URIs, cloud-synced dirs, and repo paths",
           allOmissionsRejected && rejectedCloudURI && rejectedCloudDir && rejectedInsideRepo)
+
+    // 6. Channel configuration persistence (default stable, round-trip, corrupt JSON & symlink fail-closed).
+    let sysRoot = workDir.appendingPathComponent("channel-sysroot")
+    try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+    let mockRunner = ChannelTestMockRunner()
+    let chEnv = HostEnvironment(sysRoot: sysRoot, runner: mockRunner, effectiveUID: 501)
+
+    let defaultLoaded = try ChannelReleaseManager.loadChannelConfig(env: chEnv)
+    check("Channel config defaults to stable when absent",
+          defaultLoaded.config.channel == .stable && !defaultLoaded.exists)
+
+    let savedCfg = GarnetChannelConfig(
+        channel: .cuttingEdge,
+        lastCheckedISO8601: "2026-12-17T18:00:00Z",
+        lastKnownLatestVersion: "0.3.0-ce.20261217.abcdef0",
+        lastKnownLatestChannel: .cuttingEdge,
+        lastKnownReleaseURL: "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.0-ce.20261217.abcdef0"
+    )
+    let savedCfgPath = try ChannelReleaseManager.saveChannelConfig(savedCfg, env: chEnv)
+    let roundTrippedCfg = try ChannelReleaseManager.loadChannelConfig(env: chEnv)
+    check("Channel config persists and reloads cutting-edge selection + metadata cleanly",
+          roundTrippedCfg.exists
+          && roundTrippedCfg.path == savedCfgPath
+          && roundTrippedCfg.config == savedCfg)
+
+    let corruptCfgPath = workDir.appendingPathComponent("corrupt-channel.json").path
+    try Data("{bad json".utf8).write(to: URL(fileURLWithPath: corruptCfgPath))
+    var rejectedCorruptCfg = false
+    do { _ = try ChannelReleaseManager.loadChannelConfig(explicitPath: corruptCfgPath, env: chEnv) }
+    catch ChannelConfigError.invalidConfig(_) { rejectedCorruptCfg = true }
+
+    let badSchemaCfgPath = workDir.appendingPathComponent("bad-schema-channel.json").path
+    try Data("{\"schemaVersion\":99,\"channel\":\"stable\"}".utf8).write(to: URL(fileURLWithPath: badSchemaCfgPath))
+    var rejectedBadSchemaCfg = false
+    do { _ = try ChannelReleaseManager.loadChannelConfig(explicitPath: badSchemaCfgPath, env: chEnv) }
+    catch ChannelConfigError.invalidConfig(_) { rejectedBadSchemaCfg = true }
+
+    let symCfgPath = workDir.appendingPathComponent("symlink-channel.json").path
+    try fm.createSymbolicLink(atPath: symCfgPath, withDestinationPath: savedCfgPath)
+    var rejectedSymCfgLoad = false
+    do { _ = try ChannelReleaseManager.loadChannelConfig(explicitPath: symCfgPath, env: chEnv) }
+    catch ChannelConfigError.symlinkRefused(_) { rejectedSymCfgLoad = true }
+    var rejectedSymCfgSave = false
+    do { _ = try ChannelReleaseManager.saveChannelConfig(savedCfg, explicitPath: symCfgPath, env: chEnv) }
+    catch ChannelConfigError.symlinkRefused(_) { rejectedSymCfgSave = true }
+    check("Channel config fails closed on corrupt JSON, unsupported schemaVersion, and symlink paths",
+          rejectedCorruptCfg && rejectedBadSchemaCfg && rejectedSymCfgLoad && rejectedSymCfgSave)
+
+    // 7. GitHub release feed parsing + update checks (local candidate, release feed file, mocked curl).
+    let releasesFeedJSON = """
+    [
+      {
+        "tag_name": "v0.3.1-ce.20261218.deadbee",
+        "name": "Draft CE",
+        "prerelease": true,
+        "draft": true,
+        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.1-ce.20261218.deadbee",
+        "published_at": "2026-12-18T00:00:00Z"
+      },
+      {
+        "tag_name": "v0.2.7",
+        "name": "Garnet 0.2.7",
+        "prerelease": false,
+        "draft": false,
+        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.2.7",
+        "published_at": "2026-12-17T10:00:00Z"
+      },
+      {
+        "tag_name": "v0.3.0-ce.20261217.1234abc",
+        "name": "Garnet 0.3.0 CE",
+        "prerelease": true,
+        "draft": false,
+        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.0-ce.20261217.1234abc",
+        "published_at": "2026-12-17T12:00:00Z"
+      },
+      {
+        "tag_name": "v0.2.6",
+        "name": "Garnet 0.2.6",
+        "prerelease": false,
+        "draft": false,
+        "html_url": "http://insecure.example.com/tag/v0.2.6",
+        "published_at": "2026-12-10T10:00:00Z"
+      }
+    ]
+    """
+    let bestStable = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(releasesFeedJSON.utf8), for: .stable)
+    let bestCE = try ChannelReleaseManager.parseGitHubReleasesJSON(Data(releasesFeedJSON.utf8), for: .cuttingEdge)
+    check("GitHub release feed parser selects latest non-draft stable and cutting-edge candidates",
+          bestStable.descriptor.version.canonicalString == "0.2.7"
+          && bestStable.descriptor.channel == .stable
+          && bestStable.releaseURL == "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.2.7"
+          && bestCE.descriptor.version.canonicalString == "0.3.0-ce.20261217.1234abc"
+          && bestCE.descriptor.channel == .cuttingEdge)
+
+    // Install a 0.2.6 stable manifest in sandbox sysRoot and verify update checks.
+    let installedManifestURL = chEnv.url(forSystemPath: GarnetPaths.manifestPath)
+    try fm.createDirectory(at: installedManifestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let installedManifestText = """
+    FORMAT=garnet-delivery-v1
+    GARNET_CHANNEL=stable
+    GARNET_DISPLAY_VERSION=0.2.6
+    GARNET_VERSION=0.2.6
+    """
+    try Data(installedManifestText.utf8).write(to: installedManifestURL)
+
+    let feedFileURL = workDir.appendingPathComponent("releases-feed.json")
+    try Data(releasesFeedJSON.utf8).write(to: feedFileURL)
+
+    let stableUpdate = try ChannelReleaseManager.checkForUpdates(
+        channelOverride: .stable,
+        releasesJSONFileURL: feedFileURL,
+        persistCheckMetadata: true,
+        env: chEnv
+    )
+    let ceUpdate = try ChannelReleaseManager.checkForUpdates(
+        channelOverride: .cuttingEdge,
+        releasesJSONFileURL: feedFileURL,
+        persistCheckMetadata: false,
+        env: chEnv
+    )
+    mockRunner.curlStdout = releasesFeedJSON
+    let curlUpdate = try ChannelReleaseManager.checkForUpdates(
+        channelOverride: .stable,
+        releasesAPIURL: "https://api.github.com/repos/InSnh-Gd/Garnet/releases",
+        env: chEnv
+    )
+    var rejectedHTTPFeed = false
+    do {
+        _ = try ChannelReleaseManager.checkForUpdates(
+            channelOverride: .stable,
+            releasesAPIURL: "http://api.github.com/repos/InSnh-Gd/Garnet/releases",
+            env: chEnv
+        )
+    } catch ChannelConfigError.invalidURL(_) { rejectedHTTPFeed = true }
+
+    // Candidate directory check with valid SHA256SUMS + tampered SHA256SUMS rejection.
+    let candDir = workDir.appendingPathComponent("cand-030")
+    try fm.createDirectory(at: candDir, withIntermediateDirectories: true)
+    let candVerData = Data(stableVersionJSON.utf8)
+    try candVerData.write(to: candDir.appendingPathComponent("VERSION.json"))
+    let candVerHash = ChannelReleaseManager.sha256Hex(of: candVerData)
+    try Data("\(candVerHash)  ./VERSION.json\n".utf8).write(to: candDir.appendingPathComponent("SHA256SUMS"))
+    let candUpdate = try ChannelReleaseManager.checkForUpdates(
+        channelOverride: .stable,
+        candidateURL: candDir,
+        env: chEnv
+    )
+    try Data("\(String(repeating: "0", count: 64))  ./VERSION.json\n".utf8).write(to: candDir.appendingPathComponent("SHA256SUMS"))
+    var rejectedTamperedCandidate = false
+    do {
+        _ = try ChannelReleaseManager.checkForUpdates(channelOverride: .stable, candidateURL: candDir, env: chEnv)
+    } catch ChannelReleaseError.digestMismatch(path: "VERSION.json", expected: _, actual: _) {
+        rejectedTamperedCandidate = true
+    }
+
+    let statusReport = ChannelReleaseManager.collectChannelStatus(env: chEnv)
+    check("Channel update checks evaluate local feed, local verified candidate, mocked HTTPS curl, and reject HTTP or tampered candidate",
+          stableUpdate.updateAvailable && stableUpdate.candidate.version.canonicalString == "0.2.7"
+          && ceUpdate.updateAvailable && ceUpdate.decision?.kind == .channelSwitch
+          && curlUpdate.updateAvailable && mockRunner.calls.contains(where: { $0.exe == "/usr/bin/curl" })
+          && rejectedHTTPFeed
+          && candUpdate.updateAvailable && candUpdate.candidate.version.canonicalString == "0.3.0"
+          && rejectedTamperedCandidate
+          && statusReport.installed?.version.canonicalString == "0.2.6"
+          && statusReport.lastKnownLatestVersion == "0.2.7")
+
+    // 8. ChannelCLIArgs parsing.
+    let cliStatus = try ChannelCLIArgs.parse(["status", "--json", "--sysroot", "/tmp/sr"])
+    let cliSet = try ChannelCLIArgs.parse(["set", "cutting-edge", "--json"])
+    let cliCheck = try ChannelCLIArgs.parse(["check", "--channel", "stable", "--releases-json", "/tmp/r.json", "--force-channel"])
+    var rejectedBadChannel = false
+    do { _ = try ChannelCLIArgs.parse(["set", "nightly"]) }
+    catch ChannelConfigError.invalidCLIArgs(_) { rejectedBadChannel = true }
+    var rejectedConflict = false
+    do { _ = try ChannelCLIArgs.parse(["check", "--candidate", "/tmp/a", "--releases-url", "https://example.com"]) }
+    catch ChannelConfigError.invalidCLIArgs(_) { rejectedConflict = true }
+    check("ChannelCLIArgs parses status/set/check and rejects invalid channel names or conflicting feed flags",
+          cliStatus == .status(configPath: nil, sysRoot: "/tmp/sr", payloadPath: nil, json: true)
+          && cliSet == .set(channel: .cuttingEdge, configPath: nil, sysRoot: nil, json: true)
+          && cliCheck == .check(
+              channelOverride: .stable,
+              candidatePath: nil,
+              releasesJSONPath: "/tmp/r.json",
+              releasesURL: nil,
+              forceChannel: true,
+              configPath: nil,
+              sysRoot: nil,
+              json: false
+          )
+          && rejectedBadChannel && rejectedConflict)
 }

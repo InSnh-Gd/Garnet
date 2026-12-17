@@ -302,7 +302,8 @@ public enum SystemDiskInstaller {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
         let skipRecovery = skipRecoveryDaemonBootout || environment["GARNET_RECOVERY_DAEMON"] == "1"
-        return legacyDaemonLabels.filter { !($0 == "com.garnet.recovery" && skipRecovery) }
+        let labels = legacyDaemonLabels + [GarnetPaths.fanProfileDaemonLabel]
+        return labels.filter { !($0 == "com.garnet.recovery" && skipRecovery) }
     }
 
     /// Ensures com.garnet.native-translate.plist does not unconditionally auto-start under
@@ -1649,7 +1650,7 @@ public enum SystemDiskInstaller {
                 }
             }
 
-            // Copy recovery LaunchDaemon (shader translation runs in-process via libgarnetxlate).
+            // Copy recovery LaunchDaemon (shader translation runs in-process via libgarnet_m2vrt).
             let recoverySrc = payloadRoot.appendingPathComponent("com.garnet.recovery.plist")
             let recoveryDst = env.url(forSystemPath: GarnetPaths.recoveryDaemonPath)
             try recordAndBackup(target: recoveryDst)
@@ -2062,6 +2063,9 @@ public enum SystemDiskInstaller {
             "\(launchDaemonsDir)/org.garnet.cache-janitor.plist",
             "\(GarnetPaths.launchAgentsDir)/org.garnet.cache-janitor.plist",
             GarnetPaths.recoveryDaemonPath,
+            GarnetPaths.fanProfileDaemonPath,
+            GarnetPaths.tuningProfilePath,
+            GarnetPaths.fanProfileLogPath,
             GarnetPaths.vulkanEnvAgentPath,
             GarnetPaths.vulkanRoutingConfigPath,
             GarnetPaths.openglEnvAgentPath,

@@ -78,7 +78,7 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
     public let nativeGrnt: String
     public let metalOps: Int
     public let displayOps: Int
-    public let xlateV4: Int
+    public let m2vrtAbi: Int
     public let fxPlugin: Int
     public let coreHwOps: Int?
 
@@ -86,14 +86,14 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
         nativeGrnt: String,
         metalOps: Int,
         displayOps: Int,
-        xlateV4: Int,
+        m2vrtAbi: Int,
         fxPlugin: Int,
         coreHwOps: Int? = nil
     ) {
         self.nativeGrnt = nativeGrnt
         self.metalOps = metalOps
         self.displayOps = displayOps
-        self.xlateV4 = xlateV4
+        self.m2vrtAbi = m2vrtAbi
         self.fxPlugin = fxPlugin
         self.coreHwOps = coreHwOps
     }
@@ -102,9 +102,43 @@ public struct GarnetABIVersions: Codable, Equatable, Sendable {
         case nativeGrnt = "native_grnt"
         case metalOps = "metal_ops"
         case displayOps = "display_ops"
+        case m2vrtAbi = "m2vrt_abi"
         case xlateV4 = "xlate_v4"
         case fxPlugin = "fx_plugin"
         case coreHwOps = "core_hw_ops"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.nativeGrnt = try container.decode(String.self, forKey: .nativeGrnt)
+        self.metalOps = try container.decode(Int.self, forKey: .metalOps)
+        self.displayOps = try container.decode(Int.self, forKey: .displayOps)
+        // Prefer m2vrt_abi; accept legacy xlate_v4 for v0.2.x release manifests.
+        if let m2vrt = try container.decodeIfPresent(Int.self, forKey: .m2vrtAbi) {
+            self.m2vrtAbi = m2vrt
+        } else if let legacy = try container.decodeIfPresent(Int.self, forKey: .xlateV4) {
+            self.m2vrtAbi = legacy
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.m2vrtAbi,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Missing required abi.m2vrt_abi (or legacy abi.xlate_v4)"
+                )
+            )
+        }
+        self.fxPlugin = try container.decode(Int.self, forKey: .fxPlugin)
+        self.coreHwOps = try container.decodeIfPresent(Int.self, forKey: .coreHwOps)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(nativeGrnt, forKey: .nativeGrnt)
+        try container.encode(metalOps, forKey: .metalOps)
+        try container.encode(displayOps, forKey: .displayOps)
+        try container.encode(m2vrtAbi, forKey: .m2vrtAbi)
+        try container.encode(fxPlugin, forKey: .fxPlugin)
+        try container.encodeIfPresent(coreHwOps, forKey: .coreHwOps)
     }
 }
 
@@ -544,7 +578,7 @@ public enum ChannelReleaseManager {
         }
         guard decoded.abi.metalOps >= 1,
               decoded.abi.displayOps >= 1,
-              decoded.abi.xlateV4 >= 1,
+              decoded.abi.m2vrtAbi >= 1,
               decoded.abi.fxPlugin >= 1 else {
             throw ChannelReleaseError.invalidVersionJSON("abi version integers must be >= 1")
         }

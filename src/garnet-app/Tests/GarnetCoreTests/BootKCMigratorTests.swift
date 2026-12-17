@@ -4,6 +4,86 @@ import CryptoKit
 import GarnetCore
 #endif
 
+private final class BootKCRunnerTestMock: CommandRunning, @unchecked Sendable {
+    var darwinRelease: String = "25.1.0"
+    var optionsIoreg: String = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v amfi=0x80\"\n"
+    var csrutilStatus: String = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled\n"
+    var driverIoreg: String = ""
+    var pciIoreg: String = ""
+    var accelIoreg: String = ""
+    var loadedKexts: String = ""
+    var kmutilInspectOut: String = ""
+
+    func run(_ executable: String, arguments: [String], environment: [String: String]? = nil) -> CommandResult {
+        if executable == "/usr/sbin/sysctl", arguments == ["-n", "kern.osrelease"] {
+            return CommandResult(exitCode: 0, stdout: darwinRelease + "\n", stderr: "")
+        }
+        if executable == "/usr/sbin/ioreg" {
+            if arguments.contains("options") {
+                return CommandResult(exitCode: 0, stdout: optionsIoreg, stderr: "")
+            }
+            if arguments.contains("GarnetDriver") {
+                return CommandResult(exitCode: 0, stdout: driverIoreg, stderr: "")
+            }
+            if arguments.contains("IOPCIDevice") {
+                return CommandResult(exitCode: 0, stdout: pciIoreg, stderr: "")
+            }
+            if arguments.contains("GarnetAccelerator") {
+                return CommandResult(exitCode: 0, stdout: accelIoreg, stderr: "")
+            }
+        }
+        if executable == "/usr/bin/csrutil" {
+            if arguments == ["authenticated-root", "status"] {
+                return CommandResult(exitCode: 0, stdout: "Authenticated Root status: enabled\n", stderr: "")
+            }
+            return CommandResult(exitCode: 0, stdout: csrutilStatus, stderr: "")
+        }
+        if executable == "/usr/bin/kmutil" {
+            if arguments.first == "showloaded" {
+                return CommandResult(exitCode: 0, stdout: loadedKexts, stderr: "")
+            }
+            if arguments.first == "inspect" {
+                return CommandResult(exitCode: 0, stdout: kmutilInspectOut, stderr: "")
+            }
+        }
+        return CommandResult(exitCode: 0, stdout: "", stderr: "")
+    }
+}
+
+private func makeSyntheticBootKCRecoverEFI() -> Data {
+    var d = Data(count: 0x200)
+    d[0] = 0x4D; d[1] = 0x5A
+    d[0x3C] = 0x80
+    let pe = 0x80
+    d[pe] = 0x50; d[pe + 1] = 0x45; d[pe + 2] = 0x00; d[pe + 3] = 0x00
+    d[pe + 4] = 0x64; d[pe + 5] = 0x86 // x86_64
+    let opt = pe + 24
+    d[opt] = 0x0B; d[opt + 1] = 0x02 // PE32+
+    d[opt + 68] = 10; d[opt + 69] = 0 // EFI Application
+    return d
+}
+
+private func writeSyntheticBootKCKext(
+    at dir: URL,
+    bundleID: String,
+    execName: String,
+    markBootKCLateBind: Bool
+) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+    var dict: [String: Any] = [
+        "CFBundleIdentifier": bundleID,
+        "CFBundleExecutable": execName,
+        "CFBundleVersion": "0.3.0"
+    ]
+    if markBootKCLateBind {
+        dict["GarnetBootKCLateBind"] = true
+    }
+    let plistData = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+    try plistData.write(to: dir.appendingPathComponent("Contents/Info.plist"))
+    try Data("dummy-kext-\(execName)".utf8).write(to: dir.appendingPathComponent("Contents/MacOS/\(execName)"))
+}
+
 private func makeMigrationFixturePlist(
     bootArgs: String = "-v keepsyms=1 alcid=11 amfi=0x80 garnet-aux=0 garnet-auxkc=1 rdna4-debug=1 rdna4bringup=1 garnet-pat-wc=1 garnet-uabi-gate=0",
     csrBytes: [UInt8] = [0x03, 0x00, 0x00, 0x00],
@@ -496,4 +576,191 @@ func runBootKCMigratorTests(tempRoot: URL, check: (String, Bool) -> Void) throws
     let dirVerified = try BootKCMigrator.verifyPayloadDirectory(payloadDir)
     check("BootKCMigrator verifies on-disk SHA256SUMS payload coverage and rejects mismatches or missing optional HDAU",
           rejectedHashMismatch && rejectedMissingHDAU && dirVerified.count == 3)
+
+    // 10. BootKCMigrationRunner live verification parser (armed+full, armed+display-only, unarmed).
+    let liveFull = BootKCMigrationRunner.parseLiveVerification(
+        driverIoreg: "+-o GarnetDriver  <class GarnetDriver>\n  \"Garnet,BootKCLateBind\" = \"armed\"\n",
+        pciIoreg: "+-o GFX0@0  <class IOPCIDevice>\n  \"Garnet,AccelLink\" = Yes\n  \"Garnet,Tier\" = \"full\"\n",
+        accelIoreg: "+-o GarnetAccelerator  <class GarnetAccelerator>\n",
+        loadedKextsOutput: "org.garnet.driver\norg.garnet.accel\n",
+        legacyAuxKCPresent: false
+    )
+    let liveDisplayOnly = BootKCMigrationRunner.parseLiveVerification(
+        driverIoreg: "+-o GarnetDriver  <class GarnetDriver>\n  \"Garnet,BootKCLateBind\" = \"armed\"\n",
+        pciIoreg: "+-o GFX0@0  <class IOPCIDevice>\n  \"Garnet,AccelLink\" = Yes\n  \"Garnet,Tier\" = \"display-only\"\n",
+        accelIoreg: "",
+        loadedKextsOutput: "org.garnet.driver\n",
+        legacyAuxKCPresent: true
+    )
+    let liveUnarmed = BootKCMigrationRunner.parseLiveVerification(
+        driverIoreg: "",
+        pciIoreg: "",
+        accelIoreg: "",
+        loadedKextsOutput: "",
+        legacyAuxKCPresent: true
+    )
+    check("BootKCMigrationRunner parses live BootKC armed/full, armed/display-only, and unarmed IORegistry states",
+          liveFull.isBootKCArmed && liveFull.isAccelArmed && liveFull.isTierFull && !liveFull.legacyAuxKCPresent
+          && liveDisplayOnly.isBootKCArmed && liveDisplayOnly.isAccelArmed && !liveDisplayOnly.isTierFull
+          && !liveUnarmed.isBootKCArmed && !liveUnarmed.isAccelArmed)
+
+    // 11. BootKCMigrationRunner end-to-end 3-step sandbox lifecycle (stage -> purge-legacy -> tighten-sip -> reset-state).
+    let runnerRoot = workDir.appendingPathComponent("runner-e2e")
+    let runnerSysRoot = runnerRoot.appendingPathComponent("sysroot")
+    let runnerEFIDir = runnerRoot.appendingPathComponent("EFI/OC")
+    let runnerPayload = runnerRoot.appendingPathComponent("payload")
+    try fm.createDirectory(at: runnerSysRoot, withIntermediateDirectories: true)
+    try fm.createDirectory(at: runnerEFIDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: runnerPayload.appendingPathComponent("optional"), withIntermediateDirectories: true)
+
+    let runnerConfigURL = runnerEFIDir.appendingPathComponent("config.plist")
+    try fixturePlist.write(to: runnerConfigURL)
+
+    // Populate synthetic BootKC payload with SHA256SUMS + GarnetRecover.efi.
+    try makeSyntheticBootKCRecoverEFI().write(to: runnerPayload.appendingPathComponent("optional/GarnetRecover.efi"))
+    try writeSyntheticBootKCKext(
+        at: runnerPayload.appendingPathComponent("optional/GarnetPCIBarCompat.kext"),
+        bundleID: "org.garnet.pcibarcompat",
+        execName: "GarnetPCIBarCompat",
+        markBootKCLateBind: false
+    )
+    try writeSyntheticBootKCKext(
+        at: runnerPayload.appendingPathComponent("optional/bootkc/Garnet.kext"),
+        bundleID: SystemDiskInstaller.garnetBundleID,
+        execName: "Garnet",
+        markBootKCLateBind: true
+    )
+    try writeSyntheticBootKCKext(
+        at: runnerPayload.appendingPathComponent("optional/bootkc/GarnetAccel.kext"),
+        bundleID: SystemDiskInstaller.accelBundleID,
+        execName: "GarnetAccel",
+        markBootKCLateBind: true
+    )
+    let runnerRelFiles = [
+        "optional/GarnetPCIBarCompat.kext/Contents/Info.plist",
+        "optional/GarnetPCIBarCompat.kext/Contents/MacOS/GarnetPCIBarCompat",
+        "optional/bootkc/Garnet.kext/Contents/Info.plist",
+        "optional/bootkc/Garnet.kext/Contents/MacOS/Garnet",
+        "optional/bootkc/GarnetAccel.kext/Contents/Info.plist",
+        "optional/bootkc/GarnetAccel.kext/Contents/MacOS/GarnetAccel"
+    ]
+    let runnerSums = try runnerRelFiles.map { rel -> String in
+        let hex = try PayloadVerifier.sha256Hex(fileURL: runnerPayload.appendingPathComponent(rel))
+        return "\(hex)  ./\(rel)"
+    }.joined(separator: "\n") + "\n"
+    try Data(runnerSums.utf8).write(to: runnerPayload.appendingPathComponent("SHA256SUMS"))
+
+    // Seed legacy /Library/Extensions/Garnet.kext and Tier 1 GarnetMetal.bundle in sandbox sysRoot.
+    let legacyGarnetExt = runnerSysRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+    try fm.createDirectory(at: legacyGarnetExt, withIntermediateDirectories: true)
+    try Data("legacy".utf8).write(to: legacyGarnetExt.appendingPathComponent("marker"))
+    let tier1Metal = runnerSysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle")
+    try fm.createDirectory(at: tier1Metal, withIntermediateDirectories: true)
+
+    let runnerMock = BootKCRunnerTestMock()
+    let runnerEnv = HostEnvironment(sysRoot: runnerSysRoot, runner: runnerMock, effectiveUID: 501)
+
+    let status0 = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+    let dryStage = try BootKCMigrationRunner.stageBootKC(
+        configURL: runnerConfigURL,
+        payloadURL: runnerPayload,
+        useAMFIAnchor: true,
+        includeOptionalHDAUKext: false,
+        dryRun: true,
+        allowNonRootSandbox: true,
+        env: runnerEnv
+    )
+    let execStage = try BootKCMigrationRunner.stageBootKC(
+        configURL: runnerConfigURL,
+        payloadURL: runnerPayload,
+        useAMFIAnchor: true,
+        includeOptionalHDAUKext: false,
+        dryRun: false,
+        allowNonRootSandbox: true,
+        env: runnerEnv
+    )
+    let espAfterStep1 = BootKCMigrationRunner.inspectESPRecovery(configURL: runnerConfigURL)
+
+    // Simulate reboot with BootKC armed (before legacy purge).
+    runnerMock.driverIoreg = "+-o GarnetDriver <class GarnetDriver>\n  \"Garnet,BootKCLateBind\" = \"armed\"\n"
+    runnerMock.pciIoreg = "+-o GFX0@0 <class IOPCIDevice>\n  \"Garnet,AccelLink\" = Yes\n  \"Garnet,Tier\" = \"display-only\"\n"
+    runnerMock.loadedKexts = "org.garnet.driver\norg.garnet.accel\n"
+
+    let statusAfterStep1 = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+    let execPurge = try BootKCMigrationRunner.verifyAndPurgeLegacy(
+        payloadURL: nil,
+        dryRun: false,
+        verifyCodeSignatures: false,
+        allowNonRootSandbox: true,
+        env: runnerEnv
+    )
+
+    // Simulate second reboot: legacy gone, Garnet,Tier=full.
+    runnerMock.pciIoreg = "+-o GFX0@0 <class IOPCIDevice>\n  \"Garnet,AccelLink\" = Yes\n  \"Garnet,Tier\" = \"full\"\n"
+    let statusAfterStep2 = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+    let execTighten = try BootKCMigrationRunner.tightenFullSIP(
+        configURL: runnerConfigURL,
+        dryRun: false,
+        allowNonRootSandbox: true,
+        env: runnerEnv
+    )
+    let statusFinal = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+    let resetRemoved = try BootKCMigrationRunner.resetPersistedState(allowNonRootSandbox: true, env: runnerEnv)
+    let statusReset = BootKCMigrationRunner.collectHostStatus(env: runnerEnv, configURL: runnerConfigURL)
+
+    check("BootKCMigrationRunner executes full 3-step sandbox flow, purges legacy kexts, tightens CSR, and resets state cleanly",
+          status0.nextAction == .stageBootKC
+          && !dryStage.executed && dryStage.nextState.state == .bootKCStagedPendingReboot
+          && execStage.executed && execStage.nextState.state == .bootKCStagedPendingReboot
+          && espAfterStep1.recoverEFIPresent && espAfterStep1.dualSlotRollbackBackupPresent
+          && fm.fileExists(atPath: runnerEFIDir.appendingPathComponent("Kexts/Garnet.kext/Contents/Info.plist").path)
+          && statusAfterStep1.nextAction == .verifyAndPurgeLegacy
+          && execPurge.executed && execPurge.nextState.state == .legacyPurgedPendingReboot
+          && !fm.fileExists(atPath: legacyGarnetExt.path)
+          && statusAfterStep2.nextAction == .tightenFullSIP
+          && execTighten.executed && execTighten.nextState.state == .completed
+          && statusFinal.nextAction == .completed
+          && resetRemoved && statusReset.state == .notStarted)
+
+    // 12. BootKCMigrateCLIArgs parsing.
+    let cliSt = try BootKCMigrateCLIArgs.parse(["status", "--config", "/Volumes/EFI", "--json"])
+    let cliStage = try BootKCMigrateCLIArgs.parse(["stage", "--config", "/Volumes/EFI", "--payload", "/tmp/p", "--dry-run", "--without-hdau"])
+    let cliPurge = try BootKCMigrateCLIArgs.parse(["purge-legacy", "--dry-run", "--json"])
+    let cliTighten = try BootKCMigrateCLIArgs.parse(["tighten-sip", "--config", "/Volumes/EFI", "--dry-run"])
+    let cliReset = try BootKCMigrateCLIArgs.parse(["reset-state", "--json"])
+    var rejectedMissingCfg = false
+    do { _ = try BootKCMigrateCLIArgs.parse(["stage", "--dry-run"]) }
+    catch BootKCMigrateCLIArgsError.invalid(_) { rejectedMissingCfg = true }
+    var rejectedBadSub = false
+    do { _ = try BootKCMigrateCLIArgs.parse(["bogus"]) }
+    catch BootKCMigrateCLIArgsError.invalid(_) { rejectedBadSub = true }
+    check("BootKCMigrateCLIArgs parses all subcommands and rejects missing --config or unknown subcommands",
+          cliSt == .status(configPath: "/Volumes/EFI", sysRoot: nil, json: true)
+          && cliStage == .stage(
+              configPath: "/Volumes/EFI",
+              payloadPath: "/tmp/p",
+              useAMFIAnchor: true,
+              includeOptionalHDAUKext: false,
+              dryRun: true,
+              sysRoot: nil,
+              allowNonRootSandbox: false,
+              json: false
+          )
+          && cliPurge == .purgeLegacy(
+              payloadPath: nil,
+              dryRun: true,
+              sysRoot: nil,
+              noCodesignVerify: false,
+              allowNonRootSandbox: false,
+              json: true
+          )
+          && cliTighten == .tightenSip(
+              configPath: "/Volumes/EFI",
+              dryRun: true,
+              sysRoot: nil,
+              allowNonRootSandbox: false,
+              json: false
+          )
+          && cliReset == .resetState(sysRoot: nil, allowNonRootSandbox: false, json: true)
+          && rejectedMissingCfg && rejectedBadSub)
 }
