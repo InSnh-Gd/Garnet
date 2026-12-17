@@ -1636,10 +1636,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
             needLinkUpgrade, vrrModeChanged, fActiveOutput.found,
             hdrReqChanged, isDpOut);
 
-    // Same physical wire timing, same console geometry, same depth, and no link-bpc, VRR, or
-    // DP HDR10 transition (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode-ID switches):
-    // skip OTG/link teardown, exclusive display lease contention, FAMS2 disarm, and SMU clock
-    // mailbox calls entirely; only update mode/transform/HDR metadata and HW cursor state.
+    // Same physical wire timing, same console geometry, same depth, and no link-bpc or VRR
+    // transition (including same-timing SDR<->HDR10, 4-way rotation, and HiDPI scaled mode-ID
+    // switches): skip OTG/link teardown, exclusive display lease contention, FAMS2 disarm, and
+    // SMU clock mailbox calls; update mode/transform/HDR signaling online without stream blanking.
     if (modesetKind == rdna4fbprimary::PrimaryModesetKind::NoHwChange) {
         const uint32_t prevTransform = baseTransform;
         const bool prevHdrRequested  = baseHdrReq;

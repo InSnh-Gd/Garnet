@@ -2586,9 +2586,6 @@ inline bool enterHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 // Kernel callers split HDR exit into beginHdr10Exit() (lock-free, zero busy-wait) + a timer-deferred
 // finishHdr10ExitGsp3Disable() gated by HdrExitGsp3DeferState so no kernel lock is held across sleep.
 constexpr uint32_t kHdrExitGsp3HoldMs   = 2000u;
-// Blank dwell after DP stream disable on SDR<->HDR10 transitions so external DP sinks cleanly
-// mute their panel across TCON / 3D-LUT re-lock instead of showing transitional frames.
-constexpr uint32_t kDpHdrBlankDwellUs   = 60000u;
 constexpr uint32_t kHdrExitMinSdrHoldUs = 35000u;
 constexpr uint32_t kHdrExitMaxSdrHoldUs = 120000u;
 
@@ -3552,10 +3549,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const bool sameLinkNoDsc = !snap.wasHpo && !plan.useUhbr && same_link_no_dsc(
 	    forceRetrain, snap.linkRate, plan.targetLinkRate, snap.lanes, plan.targetLanes,
 	    snap.fecWasOn, plan.useFec, snap.dscWasOn, plan.useDsc);
-	const uint32_t baseBlankIdleUs = blank_idle_us(sameLinkNoDsc);
-	const uint32_t forwardBlankIdleUs = (hdrStateChanged && baseBlankIdleUs < kDpHdrBlankDwellUs)
-	                                        ? kDpHdrBlankDwellUs
-	                                        : baseBlankIdleUs;
+	const uint32_t forwardBlankIdleUs = blank_idle_us(sameLinkNoDsc);
 	res.blankIdleUs = forwardBlankIdleUs;
 
 	uint8_t activeLinkRate = plan.targetLinkRate;
@@ -3584,9 +3578,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	};
 
 	const uint64_t modesetStartUs = hw.nowUs(hw.cookie);
-	const uint64_t hdrDwellExtraUs = hdrStateChanged ? static_cast<uint64_t>(kDpHdrBlankDwellUs) : 0ULL;
-	const uint64_t totalDeadlineUs = modesetStartUs + kModesetTotalBudgetUs + hdrDwellExtraUs;
-	const uint64_t ladderDeadlineUs = modesetStartUs + (kModesetTotalBudgetUs - kRollbackMinBudgetUs) + hdrDwellExtraUs;
+	const uint64_t totalDeadlineUs = modesetStartUs + kModesetTotalBudgetUs;
+	const uint64_t ladderDeadlineUs = modesetStartUs + (kModesetTotalBudgetUs - kRollbackMinBudgetUs);
 
 	auto rollback = [&]() {
 		if (resizeActive) (void)dpgSetBlank(rio, primaryPipe, true);
