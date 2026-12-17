@@ -267,6 +267,9 @@ kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable,
                 running = true;
                 break;
             }
+            if (pcie_check_mmio_val(dev, pcReg, pc[0]) || pcie_check_mmio_val(dev, pcReg, pc[1])) {
+                return kIOReturnNotAttached;
+            }
             if (pc[0] == 0xFFFFFFFFu || pc[1] == 0xFFFFFFFFu) break;
             IODelay(50);
         }
@@ -528,6 +531,7 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
     if (kr != kIOReturnSuccess) return kr;
 
     uint64_t elapsed_us = 0u;
+    uint64_t nextLinkProbeUs = garnet_pcie::kSlowWaitProbeUs;
     while (true) {
         sysmem_rmb();
         const uint64_t v = *querySlot;
@@ -540,6 +544,11 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
             MES_LOG("submit_pkt: pipe %u API failed (api=%#llx want=%#llx)",
                     p, (unsigned long long)apiVal, (unsigned long long)fence_value);
             return kIOReturnError;
+        }
+        if (pcie_link_lost(dev)) return kIOReturnNotAttached;
+        if (elapsed_us >= nextLinkProbeUs) {
+            if (pcie_poll_link_lost(dev)) return kIOReturnNotAttached;
+            nextLinkProbeUs += garnet_pcie::kSlowWaitProbeUs;
         }
         if (elapsed_us >= timeout_us) break;
         if (elapsed_us < 2000u) {

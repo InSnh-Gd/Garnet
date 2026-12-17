@@ -54,10 +54,11 @@ kern_return_t cp_alloc_gart_buf(DeviceContext &dev, GMCContext &gmc, uint64_t si
 
 bool cp_poll_bits(const DeviceContext &dev, uint32_t reg, uint32_t mask, uint32_t want,
                   uint32_t timeoutUs) {
+    if (pcie_link_lost(dev)) return false;
     uint32_t elapsed = 0;
     while (true) {
         const uint32_t v = RREG32(dev, reg);
-        if (v == UINT32_MAX) return false;
+        if (pcie_check_mmio_val(dev, reg, v)) return false;
         if ((v & mask) == want) return true;
         if (elapsed >= timeoutUs) return false;
         if (elapsed < 1000u) { IODelay(10); elapsed += 10u; }
@@ -501,6 +502,7 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
     uint64_t elapsed = 0;
     while (true) {
         const uint32_t v = RREG32(dev, scratch);
+        if (pcie_check_mmio_val(dev, scratch, v)) return kIOReturnNotAttached;
         if (v == kExpect) {
             cp.fetch_proven = true;
             return kIOReturnSuccess;
@@ -515,9 +517,10 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
 kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
     if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_ME_CNTL);
     uint32_t tmp = RREG32(dev, reg);
-    if (tmp == UINT32_MAX) return kIOReturnNotAttached;
+    if (pcie_check_mmio_val(dev, reg, tmp) || tmp == UINT32_MAX) return kIOReturnNotAttached;
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, ME_HALT,  enable ? 0 : 1);
     tmp = REG_SET_FIELD(tmp, CP_ME_CNTL, PFP_HALT, enable ? 0 : 1);
     WREG32(dev, reg, tmp);
@@ -525,7 +528,7 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
     const uint32_t statReg = cp_reg(dev, CPRegs::CP_STAT);
     for (uint32_t elapsed = 0; elapsed < 1000000u; ) {
         const uint32_t st = RREG32(dev, statReg);
-        if (st == UINT32_MAX) return kIOReturnNotAttached;
+        if (pcie_check_mmio_val(dev, statReg, st) || st == UINT32_MAX) return kIOReturnNotAttached;
         if (rdna4pwr::cp_stat_is_idle(st, mesActive)) return kIOReturnSuccess;
         if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
         else                 { IOSleep(1);  elapsed += 1000u; }
@@ -536,9 +539,10 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable, bool mesActive) {
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
     if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_MEC_RS64_CNTL);
     uint32_t data = RREG32(dev, reg);
-    if (data == UINT32_MAX) return kIOReturnNotAttached;
+    if (pcie_check_mmio_val(dev, reg, data) || data == UINT32_MAX) return kIOReturnNotAttached;
     data = REG_SET_FIELD(data, CP_MEC_RS64_CNTL, MEC_INVALIDATE_ICACHE, enable ? 0 : 1);
     data = REG_SET_FIELD(data, CP_MEC_RS64_CNTL, MEC_PIPE0_RESET,       enable ? 0 : 1);
     data = REG_SET_FIELD(data, CP_MEC_RS64_CNTL, MEC_PIPE1_RESET,       enable ? 0 : 1);

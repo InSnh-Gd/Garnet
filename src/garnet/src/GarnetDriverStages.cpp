@@ -206,10 +206,19 @@ bool GarnetDriver::assembleDeviceContext() {
     devCtx.vramLimit     = bar0Limit;
     devCtx.vramSizeBytes = static_cast<uint64_t>(vramMB) << 20;
     devCtx.vramBase      = vramBase;
-    devCtx.pciDeviceId   = pciDeviceId;
-    devCtx.pciRevId      = pciRevId;
-    devCtx.mmIndexLock   = gMmIndexWindowLock;
-    devCtx.psoCAlive     = pspSosAlive;
+    devCtx.pciDeviceId     = pciDeviceId;
+    devCtx.pciRevId        = pciRevId;
+    devCtx.mmIndexLock     = gMmIndexWindowLock;
+    devCtx.psoCAlive       = pspSosAlive;
+    devCtx.linkConfirmReg  = amdgpu::BootstrapRegs::RCC_CONFIG_MEMSIZE;
+    devCtx.pciConfigRead32 = (pciDevice != nullptr)
+        ? +[](void *opaque, uint8_t off) -> uint32_t {
+              auto *p = static_cast<IOPCIDevice *>(opaque);
+              return p ? p->configRead32(off) : 0xFFFFFFFFu;
+          }
+        : nullptr;
+    devCtx.pciConfigCtx    = pciDevice;
+    amdgpu::pcie_link_reset(devCtx);
 
     if (!amdgpu::fill_ip_base_table(disc, devCtx.ip, devCtx.vcnDiscovery)) {
         RDNA4LOG("dev: IP base table incomplete");

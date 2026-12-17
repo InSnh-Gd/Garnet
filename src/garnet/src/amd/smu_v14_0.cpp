@@ -153,6 +153,7 @@ void smu_lock_exit() {
 }
 
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev) {
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     if (!gPpsmcPending) return kIOReturnSuccess;
     if (gPpsmcPendingDev != &dev) return kIOReturnBusy;
 
@@ -165,6 +166,7 @@ kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev) {
     while (true) {
         const uint32_t resp = RREG32(dev, respReg);
         if (resp == 0xFFFFFFFFu) {
+            if (pcie_check_mmio_val(dev, respReg, resp)) return kIOReturnNotAttached;
             return kIOReturnIOError;
         }
         if (resp != 0u) {
@@ -185,6 +187,7 @@ static kern_return_t uclk_wait_pending_reply(const DeviceContext &dev) {
 
 kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
                                       uint32_t param, uint32_t *readArg) {
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
 
@@ -226,6 +229,7 @@ kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
         return kIOReturnTimeout;
     }
     if (resp == 0xFFFFFFFFu) {
+        if (pcie_check_mmio_val(dev, respReg, resp)) return kIOReturnNotAttached;
         return kIOReturnIOError;
     }
 

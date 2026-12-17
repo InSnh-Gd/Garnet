@@ -84,6 +84,8 @@ TESTS += $(BUILD)/garnet_dma_mapper_pure_test
 TESTS += $(BUILD)/display_vm_test
 TESTS += $(BUILD)/sdma_tiled_test
 TESTS += $(BUILD)/v030_kern_wire_test
+TESTS += $(BUILD)/gpuvm_shadow_test
+TESTS += $(BUILD)/pcie_linkloss_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -362,8 +364,14 @@ PTMEM_INC := $(BUILD)/native_ptmem_actual.inc
 $(PTMEM_INC): test-native-ptmem-production.py $(SRC)/amd/garnet_submit_internal.hpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/garnet_submit_internal.hpp"
 
-$(BUILD)/native_ptmem_production_test: native_ptmem_production_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/native_hostimport_pure.h | $(BUILD)
+$(BUILD)/native_ptmem_production_test: native_ptmem_production_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_gpuvm_shadow_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/native_hostimport_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) $< -o $@
+
+$(BUILD)/gpuvm_shadow_test: gpuvm_shadow_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_gpuvm_shadow_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/native_hostimport_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) $< -o $@
+
+$(BUILD)/pcie_linkloss_test: pcie_linkloss_test.cpp $(SRC)/amd/amdgpu_regs.h $(SRC)/amd/garnet_pcie_linkloss_pure.h $(SRC)/amd/amdgpu_ip.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_large_pt_test: native_large_pt_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
@@ -380,7 +388,7 @@ system-memory: $(BUILD)/native_systemmemory_test
 	$(BUILD)/native_systemmemory_test "$(abspath ../../..)"
 
 $(PRT_SPARSE_TEST): native_prt_sparse_test.cpp $(PTMEM_INC) $(SRC)/amd/garnet_native_boot_pure.h \
-  $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/garnet_multisession_pure.h \
+  $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_gpuvm_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/garnet_multisession_pure.h \
   $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) $< -o $@
 

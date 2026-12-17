@@ -833,6 +833,11 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
     if (!ctx.dev) return kIOReturnNotReady;
     DeviceContext &dev = *ctx.dev;
 
+    if (!pcie_link_probe_alive(dev)) {
+        INIT_LOG("hw_resume: PCIe link-loss re-probe failed; refusing resume");
+        return kIOReturnNotAttached;
+    }
+
     gfx_off_s3_reset(dev, ctx.smu);
     reset_ring_pointers_for_resume(ctx);
     (void)init_nbif_doorbells(ctx);

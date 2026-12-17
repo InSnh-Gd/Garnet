@@ -151,6 +151,11 @@ kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t p
     m.msg   = msg;
     m.param = param;
 
+    if (pcie_link_lost(dev)) {
+        m.refuse = kRefNoDevice;
+        return kIOReturnNotAttached;
+    }
+
     uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
     resolve_mailbox_regs(dev, argReg, respReg, msgReg);
     if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
@@ -161,6 +166,10 @@ kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t p
     // Drain any in-flight DALSMC/DMUB response briefly before refusing on preResp == 0.
     // Fast spin-poll (10 us x 100 = 1 ms) avoids macOS IOSleep(1) timer-coalescing stalls.
     m.preResp = RREG32(dev, respReg);
+    if (pcie_check_mmio_val(dev, respReg, m.preResp)) {
+        m.refuse = kRefNoDevice;
+        return kIOReturnNotAttached;
+    }
     if (m.preResp == 0u) {
         constexpr uint64_t kPreDrainBudgetUs = 50000ull;
         const uint64_t drainStart = now_us();
@@ -176,6 +185,10 @@ kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t p
             }
             ++drainIter;
             m.preResp = RREG32(dev, respReg);
+            if (pcie_check_mmio_val(dev, respReg, m.preResp)) {
+                m.refuse = kRefNoDevice;
+                return kIOReturnNotAttached;
+            }
         }
     }
     if (resp_pre_check(m.preResp) != kAllow) {
@@ -195,6 +208,12 @@ kern_return_t raw_send_locked(const DeviceContext &dev, uint32_t msg, uint32_t p
         uint32_t pollIter = 0u;
         while (true) {
             resp = RREG32(dev, respReg);
+            if (pcie_check_mmio_val(dev, respReg, resp)) {
+                m.resp = resp;
+                m.refuse = kRefNoDevice;
+                m.us = static_cast<uint32_t>(now_us() - t0);
+                return kIOReturnNotAttached;
+            }
             if (resp != 0u) break;
             const uint64_t now = now_us();
             if (now - t0 >= kRespWaitUs) break;
