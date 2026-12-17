@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <sys/stat.h>
-#include "garnet_xlate.h"
+#include "core/gm_shader_cache.h"
 #include "garnet_t1.h"
 typedef struct {
     uint32_t vendorID;

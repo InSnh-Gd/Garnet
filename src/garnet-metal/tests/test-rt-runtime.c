@@ -1212,8 +1212,8 @@ static void test_source_pins(void) {
     free(args);
     free(argenc);
 
-    char *xl = read_source_file("src/garnet-metal/garnet_xlate.h", "garnet_xlate.h");
-    CHECK(xl != NULL, "read garnet_xlate.h for 64 MiB SPIR-V cap pin");
+    char *xl = read_source_file("src/garnet-metal/core/gm_shader_cache.h", "core/gm_shader_cache.h");
+    CHECK(xl != NULL, "read core/gm_shader_cache.h for 64 MiB SPIR-V cap pin");
     if (xl) {
         CHECK(strstr(xl, "#define RDNA4X_MAX_SPV       (64u * 1024u * 1024u)") != NULL,
               "R3: RDNA4X_MAX_SPV bumped to 64 MiB for Cycles uber-shaders");

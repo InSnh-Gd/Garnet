@@ -1,8 +1,8 @@
 /*
  * test-pipeline-fallback.c - C11 behavioral tests for WindowServer
- * hot-swap fallback state machine (gm_hotswap_entry_t / garnet_hotswap.h).
+ * hot-swap fallback state machine (gm_hotswap_entry_t / core/gm_shader_cache.h).
  */
-#include "garnet_hotswap.h"
+#include "core/gm_shader_cache.h"
 
 #include <assert.h>
 #include <stdio.h>

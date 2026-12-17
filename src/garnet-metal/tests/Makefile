@@ -36,7 +36,7 @@ CORE_TESTS := \
   test-core-res-sync \
   test-core-sdma-blit \
   test-core-shader-object \
-  test-core-shader-xlate \
+  test-core-shader-cache \
   test-core-surface-display \
   test-core-timeline-sync \
   test-core-vk-device
@@ -95,8 +95,7 @@ SRCDIR_TESTS := \
   test-gate \
   test-gpl \
   test-pipeline-fallback \
-  test-vkpool \
-  test-xlate-fallback
+  test-vkpool
 
 ASSEMBLED_TESTS := \
   test-cienv \
@@ -127,8 +126,7 @@ CORE_LINK_TESTS := \
   test-pipeline-fallback \
   test-texdesc \
   test-vkpool \
-  test-workgroup-spec \
-  test-xlate-fallback
+  test-workgroup-spec
 
 ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
 

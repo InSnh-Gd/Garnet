@@ -421,55 +421,8 @@ lacks `robustness2`, and a provisional module also exposed the VM host's
 `ArgumentBufferTextures/NotImplemented` pipeline path (do not retry that known
 fatal path as an ordinary regression).
 
-**CPU Vulkan sampler replay.** Build and run against a Linux CPU Vulkan ICD (refuses non-CPU devices):
-
-```sh
-cc -std=c11 -O1 -Wall -Wextra -Werror -I/path/to/vulkan/include \
-  src/garnet-metal/tests/test-sampler-replay.c -ldl -o /path/to/replay
-VK_DRIVER_FILES=/path/to/lvp_icd.json python3 \
-  src/garnet-metal/tests/test-sampler-replay.py /path/to/libgarnetxlate.so \
-  /path/to/libvulkan.so.1 /path/to/replay /path/to/new-results
-```
-
-Direct AIR, linked value-return helpers, linked checked-pointer helpers and
-cached postpass paths run under ABI 9 with empty and reused `VkPipelineCache`:
-four runtime output ranges (64 floats, 31 floats, read-only range, three-byte
-range), 190 exact values across eight pipelines, dynamic sampler ordinary/Dref
-selection across all eight compare ops, four corrupted-metadata rejection pairs,
-and repeated-postpass byte identity. A `--source /path/to/sampler-mixed.ll` capture
-may replace the authored default while preserving its sampling body and oracle.
-(On macOS VM, the original flat mixed-sampler shader hits the host's missing
-texture lowering; `test-argument-depth-mips.m` exercises mixed ordinary/Dref
-through native Metal separately.)
-
-**CPU Vulkan texel replay.** Build `test-texel-replay.c` with strict C flags and
-Vulkan headers, select a CPU ICD, and invoke
-`test-texel-replay.py TRANSLATOR VULKAN_LOADER PROBE AIR_DIRECTORY NEW_OUTPUT`
-using `capture-0/texel.air`..`capture-2/texel.air` (or `capture-0-read-write`..`capture-2-read-write`
-with `--read-write`). Each mode runs direct, linked-entry and repeated cached
-postpass results against seven buffer-view formats (R32 float/uint/sint,
-R8/RG8/RGBA8 UNORM, RGBA16Float), requiring `robustness2`, exact outputs,
-untouched backing and out-of-bounds alpha rules. Note: the translator emits
-ABI 10 for dynamic texture-buffer argument graphs, which the native
-postpass/runtime consumer still rejects; same-invocation out-of-bounds
-write/read forwarding and Vulkan volatile requirements also need an explicit audit.
-
-**CPU Vulkan buffer-reinterpret replay.** Build `test-buffer-reinterpret-replay.c`
-with the same strict flags and Vulkan headers, select a CPU ICD, and invoke
-`test-buffer-reinterpret-replay.py TRANSLATOR_LIBRARY VULKAN_LOADER PROBE NEW_OUTPUT`.
-Direct, linked and repeated cached translations execute four cold/warm pipelines
-and 128 exact sign-bit results with nonzero descriptor offsets and guards.
-
-**CPU Vulkan constant-helper replay.** Use the same probe and CPU ICD with
-`test-constant-helper-replay.py TRANSLATOR_LIBRARY VULKAN_LOADER PROBE NEW_OUTPUT`.
-The authored linked helper reads constant and dynamic float offsets from two
-distinct buffer cursors. Linked and cached translations execute eight cold/warm
-pipelines and check 64 exact float results, nonzero descriptor offsets, unchanged
-read-only input and address tables, and output guards. This checks helper address
-semantics on the CPU ICD; accelerated macOS icon rendering remains a separate check.
-
 **GPU resource tables.** Compile `test-gpu-resource-tables.c` (shares `test-vulkan-replay.h`),
-generate `tables.spv` via `garnetxlate` `gpu_resource_tables` with `GPU_RESOURCE_TABLE_EVIDENCE`,
+generate `tables.spv` via `garnet-m2vrt` `gpu_resource_tables` with `GPU_RESOURCE_TABLE_EVIDENCE`,
 compile `test-gpu-resource-producer.comp` with `glslangValidator -V --target-env vulkan1.2`,
 and pass `VULKAN_LIBRARY CONSUMER_SPV PRODUCER_SPV`. Checks four GPU-only
 update/consume rounds, high-word token collisions, missing/null tokens and guards
@@ -496,13 +449,6 @@ and candidate both produce `actual=23 expected=22` at `pixel=(3,1)`.
 `--mode uniform` and `--mode gradient` isolate descriptor divergence from
 sampler clamp, upload, and explicit gradient behavior; keep the divergent
 oracle and tolerance unchanged.
-
-`run-metal-test.sh test-cold-pipelines` runs nineteen default cases, including compute and
-render deadline/retry and first results from concurrent cold compute pipelines. Its test translator
-forwards ABI3 capability-aware exports to the matching real library; refusal
-cases check both the injected reason and underlying error (render failures
-preserve cache-miss code 41 and stage timeout code 9 within the three-second
-application deadline).
 
 `test-render-fallback.m` exercises the production render placeholder and watcher
 in an isolated MoltenVK VM bundle (`sudo test-render-fallback VM_TEST_BUNDLE EMPTY_CACHE_DIRECTORY`).
@@ -715,7 +661,7 @@ Offline translator checks for dual-source blending (`Decoration::Index`),
 `air.quad_shuffle_rotate_up`:
 
 ```sh
-cargo test --offline -p garnetxlate --lib --test linked --test stack --test metal2_msl21
+cargo test --offline -p garnet-m2vrt --lib
 cargo test --offline -p metal2vulkan --lib -- \
   fragment_dual_source_and_raster_order_groups_are_parsed \
   air_simd_active_threads_mask_and_rotate_up_lower_cleanly \

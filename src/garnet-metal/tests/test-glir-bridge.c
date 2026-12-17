@@ -452,7 +452,7 @@ static void test_reflection_stitch_policy_and_opencl_layout(void) {
     assert(rdna4_stitch_reflection(bogus, sizeof(bogus), NULL, &out, &out_len) == 0);
     assert(out == NULL && out_len == 0u);
 
-    /* 2. OpenCL hidden buffer table matches libgarnetxlate OPENCL_MODE ABI exactly. */
+    /* 2. OpenCL hidden buffer table matches libgarnet_m2vrt OPENCL_MODE ABI exactly. */
     size_t n = 0u;
     const garnet_opencl_hidden_buf_t *bufs = garnet_opencl_hidden_bufs(&n);
     assert(bufs != NULL && n == 3u);

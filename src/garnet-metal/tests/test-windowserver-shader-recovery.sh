@@ -12,7 +12,7 @@ trap 'rm -rf "$out"' EXIT
 #include <stdio.h>
 #include <stdlib.h>
 #include "garnet_gate.h"
-#include "garnet_hotswap.h"
+#include "core/gm_shader_cache.h"
 
 typedef bool BOOL;
 #define GARNET_INTERNAL static
