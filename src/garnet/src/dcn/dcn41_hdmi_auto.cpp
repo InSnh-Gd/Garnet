@@ -4126,49 +4126,56 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 }
 
 namespace {
-volatile uint32_t gPipeDmlBpp[4]        = { 4u, 4u, 4u, 4u };
-volatile uint32_t gPipeDmlSw[4]         = { 0u, 0u, 0u, 0u };
-volatile uint32_t gPipeDmlDcc[4]        = { 0u, 0u, 0u, 0u };
-volatile uint32_t gPipeDmlFailMask      = 0u;
-volatile uint32_t gPipeDmlSwFailMask    = 0u;
-volatile uint32_t gPipeDmlDccFailMask   = 0u;
-volatile uint32_t gPipeDmlPendingMask   = 0u;
-volatile uint32_t gPipeDmlReqBpp[4]     = { 4u, 4u, 4u, 4u };
-volatile uint32_t gPipeDmlReqSw[4]      = { 0u, 0u, 0u, 0u };
-volatile uint32_t gPipeDmlReqDcc[4]     = { 0u, 0u, 0u, 0u };
-volatile uint32_t gPipeDmlReqPitchPx[4] = { 0u, 0u, 0u, 0u };
-volatile uint32_t gPipeDmlEpoch[4]      = { 0u, 0u, 0u, 0u };
-thread_call_t     gPipeDmlCall          = nullptr;
-volatile uint32_t gPipeDmlStopping      = 0u;
-volatile uint32_t gPipeDmlInFlight      = 0u;
-volatile uint32_t gPipeDmlWorkerActive  = 0u; // Strictly serializes concurrent XNU thread_call_enter invocations
+volatile uint32_t gPipeDmlBpp[4]           = { 4u, 4u, 4u, 4u };
+volatile uint32_t gPipeDmlSw[4]            = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlDcc[4]           = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlSlotFailMask[4]  = { 0u, 0u, 0u, 0u }; // 6 bits per display (pipe_dml_surface_slot)
+volatile uint32_t gPipeDmlSlotValidMask[4] = { 0u, 0u, 0u, 0u }; // 6 bits per display (valid cached snapshots)
+volatile uint32_t gPipeDmlPendingMask      = 0u;
+volatile uint32_t gPipeDmlReqBpp[4]        = { 4u, 4u, 4u, 4u };
+volatile uint32_t gPipeDmlReqSw[4]         = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlReqDcc[4]        = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlReqPitchPx[4]    = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlEpoch[4]         = { 0u, 0u, 0u, 0u };
+thread_call_t     gPipeDmlCall             = nullptr;
+volatile uint32_t gPipeDmlStopping         = 0u;
+volatile uint32_t gPipeDmlInFlight         = 0u;
+volatile uint32_t gPipeDmlWorkerActive     = 0u; // Strictly serializes concurrent XNU thread_call_enter invocations
 
 struct PipeDmlCacheSlot {
 	volatile uint32_t  seq { 0u }; // even = quiescent, odd = writer active (seqlock)
 	PipeSurfaceDmlSnap snap {};
 };
-PipeDmlCacheSlot gPipeDmlCache[4][3] {}; // [0]=linear, [1]=SW_64KB_2D non-DCC, [2]=SW_64KB_2D + Inline DCC
+PipeDmlCacheSlot gPipeDmlCache[4][kPipeDmlSlotCount] {};
 
-inline uint32_t surface_cache_slot(uint8_t sw, bool dcc) {
-	if (sw != 3u) return 0u;
-	return dcc ? 2u : 1u;
-}
-
-void store_pipe_dml_cache(uint32_t dispIdx, uint8_t sw, bool dcc, const PipeSurfaceDmlSnap &snap) {
+void store_pipe_dml_cache(uint32_t dispIdx, uint8_t bpp, uint8_t sw, bool dcc,
+                          const PipeSurfaceDmlSnap &snap) {
 	if (dispIdx >= 4u) return;
-	PipeDmlCacheSlot &sl = gPipeDmlCache[dispIdx][surface_cache_slot(sw, dcc)];
+	const uint32_t slotIdx = pipe_dml_surface_slot(bpp, sw, dcc);
+	const uint32_t slotBit = (1u << slotIdx);
+	if (!snap.valid) {
+		__atomic_and_fetch(&gPipeDmlSlotValidMask[dispIdx], ~slotBit, __ATOMIC_ACQ_REL);
+	}
+	PipeDmlCacheSlot &sl = gPipeDmlCache[dispIdx][slotIdx];
 	const uint32_t s = __atomic_load_n(&sl.seq, __ATOMIC_RELAXED);
 	__atomic_store_n(&sl.seq, s + 1u, __ATOMIC_RELEASE);
 	sl.snap = snap;
 	__atomic_store_n(&sl.seq, s + 2u, __ATOMIC_RELEASE);
+	if (snap.valid) {
+		__atomic_or_fetch(&gPipeDmlSlotValidMask[dispIdx], slotBit, __ATOMIC_ACQ_REL);
+	}
 }
 
 void invalidate_pipe_dml_cache(uint32_t dispIdx) {
 	if (dispIdx >= 4u) return;
+	__atomic_store_n(&gPipeDmlSlotValidMask[dispIdx], 0u, __ATOMIC_RELEASE);
 	PipeSurfaceDmlSnap empty {};
-	store_pipe_dml_cache(dispIdx, 0u, false, empty);
-	store_pipe_dml_cache(dispIdx, 3u, false, empty);
-	store_pipe_dml_cache(dispIdx, 3u, true, empty);
+	store_pipe_dml_cache(dispIdx, 4u, 0u, false, empty);
+	store_pipe_dml_cache(dispIdx, 4u, 3u, false, empty);
+	store_pipe_dml_cache(dispIdx, 4u, 3u, true,  empty);
+	store_pipe_dml_cache(dispIdx, 8u, 0u, false, empty);
+	store_pipe_dml_cache(dispIdx, 8u, 3u, false, empty);
+	store_pipe_dml_cache(dispIdx, 8u, 3u, true,  empty);
 }
 
 uint32_t resolve_live_hubps_for_otg(uint32_t otg, uint32_t outHubps[4]) {
@@ -4179,7 +4186,45 @@ uint32_t resolve_live_hubps_for_otg(uint32_t otg, uint32_t outHubps[4]) {
 	return n;
 }
 
+bool read_live_hubp_surface_state(uint32_t otg, uint8_t *outBpp, uint8_t *outSw, bool *outDcc) {
+	if (otg >= DCN41_NUM_PIPES) return false;
+	uint32_t hubps[4] {};
+	const uint32_t count = resolve_live_hubps_for_otg(otg, hubps);
+	if (count == 0u) return false;
+	uint8_t bpp0 = 4u, sw0 = 0u;
+	bool dcc0 = false;
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (hubps[i] >= DCN41_NUM_PIPES) return false;
+		const uint32_t hb = hubps[i] * rdna4det::kSeg2HubpStride;
+		const uint32_t surfCfg = readSeg(2u, rdna4fams2rt::kSeg2Hubp0SurfConfig + hb);
+		const uint32_t tileCfg = readSeg(2u, rdna4fams2rt::kSeg2Hubp0TilingConfig + hb);
+		const uint32_t surfCtl = readSeg(2u, rdna4fams2rt::kSeg2HubpReq0SurfCtrl + hb);
+		if (surfCfg == UINT32_MAX || tileCfg == UINT32_MAX || surfCtl == UINT32_MAX) {
+			return false;
+		}
+		const uint8_t bpp = pipe_bpp_from_surf_cfg(surfCfg);
+		const uint8_t sw  = static_cast<uint8_t>(tileCfg & DCN41_HUBP_DCSURF_TILING_CONFIG__SW_MODE_MASK);
+		const bool dcc =
+		    (surfCtl & DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK) != 0u;
+		if (i == 0u) {
+			bpp0 = bpp;
+			sw0  = sw;
+			dcc0 = dcc;
+		} else if (bpp != bpp0 || sw != sw0 || dcc != dcc0) {
+			return false;
+		}
+	}
+	if (outBpp) *outBpp = bpp0;
+	if (outSw)  *outSw  = sw0;
+	if (outDcc) *outDcc = dcc0;
+	return true;
+}
+
 bool peer_hubp_dcc_active(uint32_t otg) {
+	bool dcc = false;
+	if (read_live_hubp_surface_state(otg, nullptr, nullptr, &dcc)) {
+		return dcc;
+	}
 	if (otg >= DCN41_NUM_PIPES) return false;
 	uint32_t hubps[4] {};
 	const uint32_t count = resolve_live_hubps_for_otg(otg, hubps);
@@ -4203,23 +4248,14 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		return;
 	}
 	if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch) return;
-	PipeSurfaceDmlSnap snap {};
-	const bool haveCached = dispFetchPipeSurfaceDml(dispIdx, targetSw, &snap, targetDcc) &&
-	                        snap.valid && snap.bpp == targetBpp;
+	const uint32_t targetSlotBit = pipe_dml_slot_bit(targetBpp, targetSw, targetDcc);
+	const bool haveCached =
+	    (__atomic_load_n(&gPipeDmlSlotValidMask[dispIdx], __ATOMIC_ACQUIRE) & targetSlotBit) != 0u;
 	const bool bppMatch = (__atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE) == targetBpp);
 	const bool swMatch  = (__atomic_load_n(&gPipeDmlSw[dispIdx], __ATOMIC_ACQUIRE) == targetSw);
 	const bool dccMatch = ((__atomic_load_n(&gPipeDmlDcc[dispIdx], __ATOMIC_ACQUIRE) != 0u) == targetDcc);
-	if (bppMatch && swMatch && dccMatch && (targetSw == 0u || haveCached)) return;
-	if (targetBpp == 8u &&
-	    (__atomic_load_n(&gPipeDmlFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
-		return;
-	}
-	if (targetSw == 3u && !targetDcc &&
-	    (__atomic_load_n(&gPipeDmlSwFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
-		return;
-	}
-	if (targetDcc &&
-	    (__atomic_load_n(&gPipeDmlDccFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
+	if (bppMatch && swMatch && dccMatch && ((targetSw == 0u && targetBpp == 4u) || haveCached)) return;
+	if ((__atomic_load_n(&gPipeDmlSlotFailMask[dispIdx], __ATOMIC_ACQUIRE) & targetSlotBit) != 0u) {
 		return;
 	}
 	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
@@ -4232,13 +4268,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 
 	auto memoizeFail = [&]() {
 		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch) return;
-		if (targetDcc) {
-			__atomic_or_fetch(&gPipeDmlDccFailMask, (1u << dispIdx), __ATOMIC_ACQ_REL);
-		} else if (targetSw == 3u) {
-			__atomic_or_fetch(&gPipeDmlSwFailMask, (1u << dispIdx), __ATOMIC_ACQ_REL);
-		} else if (targetBpp == 8u) {
-			__atomic_or_fetch(&gPipeDmlFailMask, (1u << dispIdx), __ATOMIC_ACQ_REL);
-		}
+		__atomic_or_fetch(&gPipeDmlSlotFailMask[dispIdx], targetSlotBit, __ATOMIC_ACQ_REL);
 	};
 
 	IOService *svc = garnet_driver_service_retained();
@@ -4251,7 +4281,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		struct PipeBppScratch {
 			PrimaryPlanContext pctx;
 			rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams];
+			rdna4mhdml::HeadStreamSpec baselineSpecs[rdna4dml::kMaxStreams];
 			ActiveSecondarySlot activeSnap[kMaxSecondarySlots];
+			PipeSurfaceDmlSnap snap;
+			PipeSurfaceDmlSnap peerSnap;
 		};
 		struct ScopedPipeBppScratch {
 			PipeBppScratch *ptr { nullptr };
@@ -4264,6 +4297,8 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		}
 		bzero(bppScratchGuard.ptr, sizeof(PipeBppScratch));
 		PrimaryPlanContext &pctx = bppScratchGuard.ptr->pctx;
+		PipeSurfaceDmlSnap &snap = bppScratchGuard.ptr->snap;
+		PipeSurfaceDmlSnap &peerSnap = bppScratchGuard.ptr->peerSnap;
 		capture_primary_plan_context(owner, &pctx);
 
 		rdna4mhdml::HeadStreamSpec (&specs)[rdna4dml::kMaxStreams] = bppScratchGuard.ptr->specs;
@@ -4341,42 +4376,66 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 			break;
 		}
 
-		// When promoting to SW_64KB_2D (with or without DCC), populate the linear baseline cache first
-		// so any subsequent console restore or linear flip can atomically restore linear RQ/DLG/TTU.
-		if (targetSw == 3u) {
-			if (!dispFetchPipeSurfaceDml(dispIdx, 0u, &snap, false) || !snap.valid) {
-				rdna4mhdml::HeadStreamSpec linSpecs[rdna4dml::kMaxStreams] {};
-				for (uint32_t i = 0u; i < nSpecs; ++i) linSpecs[i] = specs[i];
-				linSpecs[targetSpecIdx].swizzleMode = 0u;
-				linSpecs[targetSpecIdx].dccEnable = false;
-				linSpecs[targetSpecIdx].srcBytesPerPixel = 4u;
-				linSpecs[targetSpecIdx].pitchPixels = rdna4mhdml::aligned_pitch_pixels(
-				    linSpecs[targetSpecIdx].width, linSpecs[targetSpecIdx].width, 4u, 0u);
-				ScopedJointPlan linPlan;
-				if (!linPlan.ptr || !solveMultiHeadDml(owner, linSpecs, nSpecs, linPlan.ptr)) {
-					memoizeFail();
-					break;
-				}
-				const rdna4mhdml::SolvedHead *shLin =
-				    rdna4mhdml::find_solved_head(*linPlan.ptr, 1u + dispIdx);
-				if (!shLin || !shLin->valid || !shLin->hubpRegs[0].valid) {
-					memoizeFail();
-					break;
-				}
-				__builtin_memset(&snap, 0, sizeof(snap));
-				snap.valid     = true;
-				snap.bpp       = 4u;
-				snap.swizzle   = 0u;
-				snap.dcc       = false;
-				snap.hubpCount = shLin->dppCount ? shLin->dppCount : 1u;
-				snap.hubpRegs[0] = shLin->hubpRegs[0];
-				snap.ttu[0]      = shLin->ttu[0];
-				if (shLin->dppCount >= 2u && shLin->hubpRegs[1].valid) {
-					snap.hubpRegs[1] = shLin->hubpRegs[1];
-					snap.ttu[1]      = shLin->ttu[1];
-				}
-				store_pipe_dml_cache(dispIdx, 0u, false, snap);
+		// Populate a 4-BPP baseline cache slot (linear for console restore, or matching tiled/DCC
+		// for immediate atomic 8-BPP -> 4-BPP return without shrinking DET while live HW is 8-BPP).
+		auto ensureBaselineCached = [&](uint8_t baseSw, bool baseDcc) -> bool {
+			if (dispFetchPipeSurfaceDml(dispIdx, 4u, baseSw, &snap, baseDcc)) {
+				return true;
 			}
+			rdna4mhdml::HeadStreamSpec (&baseSpecs)[rdna4dml::kMaxStreams] =
+			    bppScratchGuard.ptr->baselineSpecs;
+			for (uint32_t i = 0u; i < nSpecs; ++i) baseSpecs[i] = specs[i];
+			baseSpecs[targetSpecIdx].swizzleMode      = baseSw;
+			baseSpecs[targetSpecIdx].dccEnable        = baseDcc;
+			baseSpecs[targetSpecIdx].srcBytesPerPixel = 4u;
+			baseSpecs[targetSpecIdx].pitchPixels      = rdna4mhdml::aligned_pitch_pixels(
+			    baseSpecs[targetSpecIdx].width, baseSpecs[targetSpecIdx].width, 4u, baseSw);
+			ScopedJointPlan basePlan;
+			if (!basePlan.ptr || !solveMultiHeadDml(owner, baseSpecs, nSpecs, basePlan.ptr)) {
+				return false;
+			}
+			const rdna4mhdml::SolvedHead *shBase =
+			    rdna4mhdml::find_solved_head(*basePlan.ptr, 1u + dispIdx);
+			if (!shBase || !shBase->valid || !shBase->hubpRegs[0].valid) {
+				return false;
+			}
+			if (baseDcc &&
+			    (!shBase->mcache[0].valid ||
+			     (shBase->dppCount >= 2u && !shBase->mcache[1].valid) ||
+			     !rdna4mhdml::dcc_mcaches_disjoint(*basePlan.ptr, baseSpecs, nSpecs))) {
+				return false;
+			}
+			__builtin_memset(&snap, 0, sizeof(snap));
+			snap.valid       = true;
+			snap.bpp         = 4u;
+			snap.swizzle     = baseSw;
+			snap.dcc         = baseDcc;
+			snap.hubpCount   = shBase->dppCount ? shBase->dppCount : 1u;
+			snap.hubpRegs[0] = shBase->hubpRegs[0];
+			snap.ttu[0]      = shBase->ttu[0];
+			snap.mcache[0]   = shBase->mcache[0];
+			if (shBase->dppCount >= 2u && shBase->hubpRegs[1].valid) {
+				snap.hubpRegs[1] = shBase->hubpRegs[1];
+				snap.ttu[1]      = shBase->ttu[1];
+				snap.mcache[1]   = shBase->mcache[1];
+			}
+			if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch) {
+				return false;
+			}
+			store_pipe_dml_cache(dispIdx, 4u, baseSw, baseDcc, snap);
+			return true;
+		};
+
+		if (targetSw == 3u || targetBpp == 8u) {
+			if (!ensureBaselineCached(0u, false)) {
+				memoizeFail();
+				break;
+			}
+		}
+		if (targetBpp == 8u && targetSw == 3u) {
+			// Best-effort 4-BPP tiled/DCC baseline so exiting an 8-BPP app (e.g. Blender)
+			// flips back to 4-BPP atomically on frame 1 with matching 4-BPP swathHeight/DLG/TTU.
+			(void)ensureBaselineCached(targetSw, targetDcc);
 		}
 
 		ScopedJointPlan jointPlan;
@@ -4455,33 +4514,50 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 		detHw.wrSeg2 = sec_dp_wr_seg2;
 		detHw.delayUs = sec_dp_delay_us;
 
-		rdna4det::CrbPlan crbPlan {};
-		crbPlan.status = rdna4det::kOk;
-		crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;
-		for (uint32_t h = 0u; h < nSpecs; ++h) {
-			const rdna4mhdml::SolvedHead *sh =
-			    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
-			if (!sh || !sh->valid) continue;
-			uint32_t hHubps[4] {};
-			const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
-			for (uint32_t p = 0u; p < hCount && p < 2u; ++p) {
-				if (hHubps[p] < rdna4det::kNumPipes) {
-					const uint32_t seg = (sh->detSegments[p] > 0u) ? sh->detSegments[p] : sh->detSegments[0];
-					crbPlan.detSegs[hHubps[p]] = seg;
+		const uint32_t targetOtg = specOtgs[targetSpecIdx];
+		uint8_t targetHwBpp = 4u, targetHwSw = 0u;
+		bool targetHwDcc = false;
+		const bool haveTargetHwState =
+		    read_live_hubp_surface_state(targetOtg, &targetHwBpp, &targetHwSw, &targetHwDcc);
+		const bool targetHwMatches =
+		    haveTargetHwState &&
+		    targetHwBpp == targetBpp &&
+		    targetHwSw == targetSw &&
+		    targetHwDcc == targetDcc;
+		// Never shrink live DET segments while target HUBP still scans 8-BPP FP16; cache the
+		// 4-BPP snapshot first so dispProgramFlip can switch HUBP back to 4-BPP atomically,
+		// then reclaim DET once hardware is scanning 4-BPP.
+		const bool deferDetShrinkForLiveFp16 =
+		    haveTargetHwState && targetHwBpp == 8u && targetBpp == 4u;
+
+		if (!deferDetShrinkForLiveFp16) {
+			rdna4det::CrbPlan crbPlan {};
+			crbPlan.status = rdna4det::kOk;
+			crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;
+			for (uint32_t h = 0u; h < nSpecs; ++h) {
+				const rdna4mhdml::SolvedHead *sh =
+				    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
+				if (!sh || !sh->valid) continue;
+				uint32_t hHubps[4] {};
+				const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
+				for (uint32_t p = 0u; p < hCount && p < 2u; ++p) {
+					if (hHubps[p] < rdna4det::kNumPipes) {
+						const uint32_t seg = (sh->detSegments[p] > 0u) ? sh->detSegments[p] : sh->detSegments[0];
+						crbPlan.detSegs[hHubps[p]] = seg;
+					}
 				}
 			}
-		}
-		const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
-		if (detSt != rdna4det::kOk) {
-			lease.release();
-			memoizeFail();
-			RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u DET rebalance failed disp=%u (status=%u)",
-			         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
-			         targetDcc ? 1u : 0u, dispIdx, static_cast<unsigned>(detSt));
-			break;
+			const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
+			if (detSt != rdna4det::kOk) {
+				lease.release();
+				memoizeFail();
+				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u DET rebalance failed disp=%u (status=%u)",
+				         static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
+				         targetDcc ? 1u : 0u, dispIdx, static_cast<unsigned>(detSt));
+				break;
+			}
 		}
 
-		const uint32_t targetOtg = specOtgs[targetSpecIdx];
 		uint32_t nTargetHubps = 0u;
 		bool progOk = true;
 		bool leaseBusy = false;
@@ -4502,18 +4578,28 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				}
 			}
 			if (hCount == 0u) continue;
-			// When transitioning the target pipe to SW_64KB_2D / Inline DCC while it still scans linear,
-			// defer writing tiled/DCC RQ/DLG/TTU/mcache until dispProgramFlip locks OTG_MASTER_UPDATE_LOCK
-			// together with DCSURF_TILING_CONFIG.SW_MODE=3, DCC_EN, MCACHEID_CONFIG, VMID, and address.
-			if (h == targetSpecIdx && targetSw == 3u) {
+			// Whenever the target pipe's live HUBP hardware does not yet match (targetBpp, targetSw, targetDcc)
+			// (e.g. 4-BPP -> 8-BPP, linear -> SW_64KB_2D, or non-DCC -> Inline DCC), defer writing
+			// RQ/DLG/TTU/mcache until dispProgramFlip locks OTG_MASTER_UPDATE_LOCK together with
+			// DCSURF_SURFACE_CONFIG, DCSURF_TILING_CONFIG, DCC_EN, MCACHEID_CONFIG, VMID, and address.
+			if (h == targetSpecIdx && !targetHwMatches) {
 				continue;
 			}
-			// Likewise, if a peer was solved as DCC solely from a queued request while its live HUBP
-			// still scans linear (PRIMARY_SURFACE_DCC_EN == 0), never enable DCC on the live linear
-			// scanout; only cache the disjoint peer snapshot for its upcoming atomic flip.
-			const bool peerDeferLiveDcc = (h != targetSpecIdx && specs[h].dccEnable && !specPeerHwDcc[h]);
+			// Likewise, if a peer's live HUBP still scans a different surface mode (or DET rebalance
+			// was deferred while target is live 8-BPP), never overwrite live peer RQ/DLG/TTU/DCC;
+			// only cache the solved peer snapshot for its upcoming atomic flip.
+			uint8_t peerHwBpp = 4u, peerHwSw = 0u;
+			bool peerHwDccLive = specPeerHwDcc[h];
+			const bool peerHwMatches =
+			    (h == targetSpecIdx) ||
+			    (!deferDetShrinkForLiveFp16 &&
+			     read_live_hubp_surface_state(specOtgs[h], &peerHwBpp, &peerHwSw, &peerHwDccLive) &&
+			     peerHwBpp == (specs[h].srcBytesPerPixel ? specs[h].srcBytesPerPixel : 4u) &&
+			     peerHwSw == specs[h].swizzleMode &&
+			     peerHwDccLive == specs[h].dccEnable);
+			const bool peerDeferLiveWrite = (h != targetSpecIdx && !peerHwMatches);
 			bool headProgOk = true;
-			if (!peerDeferLiveDcc) {
+			if (!peerDeferLiveWrite) {
 				// program_multi_pipe_det may release `lease` across >=1 ms polls inside sec_dp_delay_us;
 				// re-acquire the exclusive display lease before direct dcn41_otg_lock / mcache writes.
 				if (!lease.ensure()) {
@@ -4563,7 +4649,7 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				}
 			}
 			if (headProgOk && h != targetSpecIdx && specDispIdx[h] < 4u) {
-				PipeSurfaceDmlSnap peerSnap {};
+				__builtin_memset(&peerSnap, 0, sizeof(peerSnap));
 				peerSnap.valid       = true;
 				peerSnap.bpp         = specs[h].srcBytesPerPixel ? specs[h].srcBytesPerPixel : 4u;
 				peerSnap.swizzle     = specs[h].swizzleMode;
@@ -4577,10 +4663,10 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 					peerSnap.ttu[1]      = sh->ttu[1];
 					peerSnap.mcache[1]   = sh->mcache[1];
 				}
-				store_pipe_dml_cache(specDispIdx[h], specs[h].swizzleMode, specs[h].dccEnable, peerSnap);
+				store_pipe_dml_cache(specDispIdx[h], peerSnap.bpp, peerSnap.swizzle, peerSnap.dcc, peerSnap);
 				if (specs[h].dccEnable) {
 					RDNA4LOG("disp: DML2.1 peer DCC mcache %s disp=%u otg=%u pipes=%u mcache=(%u,%u@%u)",
-					         peerDeferLiveDcc ? "cached" : "updated",
+					         peerDeferLiveWrite ? "cached" : "updated",
 					         specDispIdx[h], specOtgs[h], hCount,
 					         static_cast<unsigned>(peerSnap.mcache[0].mcacheIdFirst),
 					         static_cast<unsigned>(peerSnap.mcache[0].mcacheIdSecond),
@@ -4605,24 +4691,22 @@ void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp, uint8_t target
 				snap.ttu[1]      = solvedTarget->ttu[1];
 				snap.mcache[1]   = solvedTarget->mcache[1];
 			}
-			store_pipe_dml_cache(dispIdx, targetSw, targetDcc, snap);
-			__atomic_store_n(&gPipeDmlBpp[dispIdx], static_cast<uint32_t>(targetBpp), __ATOMIC_RELEASE);
-			__atomic_store_n(&gPipeDmlSw[dispIdx], static_cast<uint32_t>(targetSw), __ATOMIC_RELEASE);
-			__atomic_store_n(&gPipeDmlDcc[dispIdx], targetDcc ? 1u : 0u, __ATOMIC_RELEASE);
-			if (targetDcc) {
-				__atomic_and_fetch(&gPipeDmlDccFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
-			} else if (targetSw == 3u) {
-				__atomic_and_fetch(&gPipeDmlSwFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
-			} else {
-				__atomic_and_fetch(&gPipeDmlFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
+			store_pipe_dml_cache(dispIdx, targetBpp, targetSw, targetDcc, snap);
+			if (!deferDetShrinkForLiveFp16) {
+				__atomic_store_n(&gPipeDmlBpp[dispIdx], static_cast<uint32_t>(targetBpp), __ATOMIC_RELEASE);
+				__atomic_store_n(&gPipeDmlSw[dispIdx], static_cast<uint32_t>(targetSw), __ATOMIC_RELEASE);
+				__atomic_store_n(&gPipeDmlDcc[dispIdx], targetDcc ? 1u : 0u, __ATOMIC_RELEASE);
 			}
-			RDNA4LOG("disp: DML2.1 surface ready disp=%u bpp=%u sw=%u dcc=%u mcache=(%u,%u@%u) otg=%u pipes=%u det=%u compbuf=%u",
+			__atomic_and_fetch(&gPipeDmlSlotFailMask[dispIdx], ~targetSlotBit, __ATOMIC_ACQ_REL);
+			RDNA4LOG("disp: DML2.1 surface ready disp=%u bpp=%u sw=%u dcc=%u swathH=%u dstYPref=%#x mcache=(%u,%u@%u) otg=%u pipes=%u det=%u compbuf=%u%s",
 			         dispIdx, static_cast<unsigned>(targetBpp), static_cast<unsigned>(targetSw),
 			         targetDcc ? 1u : 0u,
+			         snap.hubpRegs[0].swathHeight, snap.hubpRegs[0].dstYPrefetch,
 			         static_cast<unsigned>(snap.mcache[0].mcacheIdFirst),
 			         static_cast<unsigned>(snap.mcache[0].mcacheIdSecond),
 			         static_cast<unsigned>(snap.mcache[0].splitLocation),
-			         targetOtg, nTargetHubps, solvedTarget->detSegments[0], jointPlan.ptr->compbufSegments);
+			         targetOtg, nTargetHubps, solvedTarget->detSegments[0], jointPlan.ptr->compbufSegments,
+			         deferDetShrinkForLiveFp16 ? " (cached; DET shrink deferred)" : "");
 		} else if (!progOk) {
 			if (leaseBusy) {
 				RDNA4LOG("disp: DML2.1 %u-BPP sw=%u dcc=%u deferred disp=%u (lease busy after DET)",
@@ -4817,17 +4901,30 @@ bool dispQueryPipeDccDml(uint32_t dispIdx) {
 	return __atomic_load_n(&gPipeDmlDcc[dispIdx], __ATOMIC_ACQUIRE) != 0u;
 }
 
-bool dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t swizzle, PipeSurfaceDmlSnap *out, bool dcc) {
-	if (!out || dispIdx >= 4u || (swizzle != 0u && swizzle != 3u) || (dcc && swizzle != 3u)) return false;
-	const PipeDmlCacheSlot &sl = gPipeDmlCache[dispIdx][surface_cache_slot(swizzle, dcc)];
+uint8_t dispQueryPipeDmlSlotMask(uint32_t dispIdx) {
+	if (dispIdx >= 4u) return 0u;
+	return static_cast<uint8_t>(__atomic_load_n(&gPipeDmlSlotValidMask[dispIdx], __ATOMIC_ACQUIRE) & 0x3Fu);
+}
+
+bool dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t bpp, uint8_t swizzle,
+                             PipeSurfaceDmlSnap *out, bool dcc) {
+	if (!out || dispIdx >= 4u || (bpp != 4u && bpp != 8u) ||
+	    (swizzle != 0u && swizzle != 3u) || (dcc && swizzle != 3u)) {
+		return false;
+	}
+	const PipeDmlCacheSlot &sl = gPipeDmlCache[dispIdx][pipe_dml_surface_slot(bpp, swizzle, dcc)];
 	for (uint32_t tries = 0u; tries < 8u; ++tries) {
 		const uint32_t s0 = __atomic_load_n(&sl.seq, __ATOMIC_ACQUIRE);
 		if ((s0 & 1u) != 0u) continue;
 		const PipeSurfaceDmlSnap copy = sl.snap;
 		const uint32_t s1 = __atomic_load_n(&sl.seq, __ATOMIC_ACQUIRE);
 		if (s0 == s1) {
-			*out = copy;
-			return copy.valid;
+			if (copy.valid && copy.bpp == bpp && copy.swizzle == swizzle && copy.dcc == dcc) {
+				*out = copy;
+				return true;
+			}
+			*out = PipeSurfaceDmlSnap {};
+			return false;
 		}
 	}
 	*out = PipeSurfaceDmlSnap {};
@@ -4841,12 +4938,10 @@ void dispResetPipeBppDml(uint32_t dispIdx) {
 			__atomic_store_n(&gPipeDmlBpp[i], 4u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gPipeDmlSw[i], 0u, __ATOMIC_RELEASE);
 			__atomic_store_n(&gPipeDmlDcc[i], 0u, __ATOMIC_RELEASE);
+			__atomic_store_n(&gPipeDmlSlotFailMask[i], 0u, __ATOMIC_RELEASE);
 			invalidate_pipe_dml_cache(i);
 		}
 		__atomic_store_n(&gPipeDmlPendingMask, 0u, __ATOMIC_RELEASE);
-		__atomic_store_n(&gPipeDmlFailMask, 0u, __ATOMIC_RELEASE);
-		__atomic_store_n(&gPipeDmlSwFailMask, 0u, __ATOMIC_RELEASE);
-		__atomic_store_n(&gPipeDmlDccFailMask, 0u, __ATOMIC_RELEASE);
 		return;
 	}
 	__atomic_add_fetch(&gPipeDmlEpoch[dispIdx], 1u, __ATOMIC_ACQ_REL);
@@ -4854,10 +4949,8 @@ void dispResetPipeBppDml(uint32_t dispIdx) {
 	__atomic_store_n(&gPipeDmlBpp[dispIdx], 4u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gPipeDmlSw[dispIdx], 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gPipeDmlDcc[dispIdx], 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gPipeDmlSlotFailMask[dispIdx], 0u, __ATOMIC_RELEASE);
 	invalidate_pipe_dml_cache(dispIdx);
-	__atomic_and_fetch(&gPipeDmlFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
-	__atomic_and_fetch(&gPipeDmlSwFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
-	__atomic_and_fetch(&gPipeDmlDccFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
 }
 
 bool dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPixels,
@@ -4867,25 +4960,16 @@ bool dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPix
 	    (targetDcc && targetSwizzle != 3u)) {
 		return false;
 	}
-	PipeSurfaceDmlSnap cached {};
-	const bool haveCached = dispFetchPipeSurfaceDml(dispIdx, targetSwizzle, &cached, targetDcc) &&
-	                        cached.valid && cached.bpp == targetBpp;
+	const uint32_t targetSlotBit = pipe_dml_slot_bit(targetBpp, targetSwizzle, targetDcc);
+	const bool haveCached =
+	    (__atomic_load_n(&gPipeDmlSlotValidMask[dispIdx], __ATOMIC_ACQUIRE) & targetSlotBit) != 0u;
 	if (__atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE) == targetBpp &&
 	    __atomic_load_n(&gPipeDmlSw[dispIdx], __ATOMIC_ACQUIRE) == targetSwizzle &&
 	    ((__atomic_load_n(&gPipeDmlDcc[dispIdx], __ATOMIC_ACQUIRE) != 0u) == targetDcc) &&
-	    (targetSwizzle == 0u || haveCached)) {
+	    ((targetSwizzle == 0u && targetBpp == 4u) || haveCached)) {
 		return true;
 	}
-	if (targetBpp == 8u &&
-	    (__atomic_load_n(&gPipeDmlFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
-		return false;
-	}
-	if (targetSwizzle == 3u && !targetDcc &&
-	    (__atomic_load_n(&gPipeDmlSwFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
-		return false;
-	}
-	if (targetDcc &&
-	    (__atomic_load_n(&gPipeDmlDccFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
+	if ((__atomic_load_n(&gPipeDmlSlotFailMask[dispIdx], __ATOMIC_ACQUIRE) & targetSlotBit) != 0u) {
 		return false;
 	}
 	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||

@@ -439,6 +439,7 @@ struct DispPipeHwFlow {
     bool     dccDmlReady     { false };
     bool     dccAllowed      { false };
     bool     vblArmed        { false };
+    uint8_t  dmlSlotMask     { 0u };
     uint32_t dispIdx         { 0u };
     uint32_t otg             { 0u };
     uint32_t nHubps          { 0u };
@@ -660,25 +661,36 @@ inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
             }
             if (peekBo.boToken != 0ull) e.release_scanout_bo(peekBo.boToken, false);
         }
+        const uint8_t wantBpp = static_cast<uint8_t>(fs.bpe);
+        const bool wantSlotCached =
+            (hw.dmlSlotMask == 0u) ||
+            ((hw.dmlSlotMask & rdna4dcn::pipe_dml_slot_bit(wantBpp, boSw, boDcc)) != 0u);
         if (boDcc) {
             if (!hw.tiledAllowed || !hw.dccAllowed) {
                 expectDirect = false;
-            } else if (!hw.dccDmlReady || (fs.isFp16 && !hw.fp16DmlReady)) {
-                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx,
+            } else if (!hw.dccDmlReady || (fs.isFp16 && !hw.fp16DmlReady) || !wantSlotCached) {
+                if (!e.ensure_pipe_surface_dml(pipe, wantBpp, boPitchPx,
                                                kVramFlipSw64k2d, true)) {
                     expectDirect = false;
                 }
+            } else if (!fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && hw.fp16DmlReady) {
+                // Reclaim 4-BPP DML budget only after HUBP is already scanning 4-BPP.
+                (void)e.ensure_pipe_surface_dml(pipe, 4u, boPitchPx, kVramFlipSw64k2d, true);
             }
         } else if (boSw == kVramFlipSw64k2d) {
             if (!hw.tiledAllowed) {
                 expectDirect = false;
-            } else if (!hw.tiledDmlReady || (fs.isFp16 && !hw.fp16DmlReady)) {
-                if (!e.ensure_pipe_surface_dml(pipe, static_cast<uint8_t>(fs.bpe), boPitchPx,
+            } else if (!hw.tiledDmlReady || (fs.isFp16 && !hw.fp16DmlReady) || !wantSlotCached) {
+                if (!e.ensure_pipe_surface_dml(pipe, wantBpp, boPitchPx,
                                                boSw, false)) {
                     expectDirect = false;
                 }
+            } else if (!fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && hw.fp16DmlReady) {
+                // Reclaim 4-BPP DML budget only after HUBP is already scanning 4-BPP.
+                (void)e.ensure_pipe_surface_dml(pipe, 4u, boPitchPx, boSw, false);
             }
-        } else if (fs.isFp16 && hw.fmt != kPlaneFmtABGR16161616F && !hw.fp16DmlReady) {
+        } else if (fs.isFp16 &&
+                   ((hw.fmt != kPlaneFmtABGR16161616F && !hw.fp16DmlReady) || !wantSlotCached)) {
             // Upgrade DML 2.1 clocks/DET/RQ/DLG/TTU to 8-BPP BEFORE flipping HUBP to FP16.
             // If 8-BPP cannot fit the active multi-display budget, fail closed cleanly to SysMem fallback.
             if (!e.ensure_pipe_surface_dml(pipe, 8u, boPitchPx, 0u, false)) {
@@ -875,6 +887,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.boDcc         = bo.dcc;
         vin.dccDmlReady   = hw.dccDmlReady;
         vin.dccAllowed    = hw.dccAllowed;
+        vin.dmlSlotMask   = hw.dmlSlotMask;
 
         const uint32_t vr = vram_flip_validate(vin);
         uint64_t nowNs = e.now_ns();

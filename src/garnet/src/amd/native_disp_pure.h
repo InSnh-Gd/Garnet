@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "../GarnetMetalOps.h"
+#include "../dcn/dcn_display_pipe_pure.h"
 #include "garnet_boot_default_pure.h"
 #include "garnet_latch_pure.h"
 #include "native_metal_pure.h"
@@ -1312,6 +1313,7 @@ struct VramFlipIn {
     bool     boDcc         { false }; // GFX12 Inline DCC BO (requires SW_64KB_2D + VMID 15 + mcache)
     bool     dccDmlReady   { false }; // DML 2.1 solved & cached SW_64KB_2D + DCC mcache/RQ/DLG/TTU
     bool     dccAllowed    { false }; // boot-arg garnet-dcc-scanout enabled (default-ON)
+    uint8_t  dmlSlotMask   { 0u };    // Optional 6-bit cached (bpp, sw, dcc) DML snapshot mask (0 = legacy bools only)
 };
 
 constexpr uint32_t kVramFlipSwLinear   = 0u;
@@ -1357,6 +1359,15 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     // 8-BPP FP16 requires DML 2.1 (dml2_444_64) readiness unless pipe is already in FP16.
     if (fs.isFp16 && in.pipeFmt != kPlaneFmtABGR16161616F && !in.fp16DmlReady) {
         return kVfFormat;
+    }
+    // When the 6-slot DML cache mask is populated, verify the exact (bpp, sw, dcc) snapshot
+    // exists so BPP or tiling transitions never flip onto a stale-BPP RQ/DLG/TTU configuration.
+    if (in.dmlSlotMask != 0u && (wantTiled || fs.isFp16)) {
+        const uint8_t reqBit = rdna4dcn::pipe_dml_slot_bit(
+            static_cast<uint8_t>(fs.bpe), in.boSwMode, in.boDcc);
+        if ((in.dmlSlotMask & reqBit) == 0u) {
+            return wantTiled ? kVfTiledOrDcc : kVfFormat;
+        }
     }
     const uint32_t bpe = fs.bpe;
 

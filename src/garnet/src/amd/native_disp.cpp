@@ -663,6 +663,7 @@ struct KernelEnv {
         out->dccDmlReady     = hw.dccDmlReady;
         out->dccAllowed      = hw.dccAllowed;
         out->vblArmed        = hw.vblArmed;
+        out->dmlSlotMask     = hw.dmlSlotMask;
         out->dispIdx         = dispIdx;
         out->otg             = hw.otg;
         out->nHubps          = hw.nHubps;

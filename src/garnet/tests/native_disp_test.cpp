@@ -196,6 +196,8 @@ struct MockEnv {
     uint8_t  dmlBppByDisp[4] = { 4u, 4u, 4u, 4u };
     uint8_t  dmlSwByDisp[4]  = { 0u, 0u, 0u, 0u };
     bool     dmlDccByDisp[4] = { false, false, false, false };
+    uint8_t  dmlSlotMaskByDisp[4] = { 0u, 0u, 0u, 0u };
+    bool     dmlTrackSlotMask = false;
     bool     dmlShouldFail8Bpp = false;
     bool     dmlShouldFailTiled = false;
     bool     dmlShouldFailDcc = false;
@@ -581,9 +583,19 @@ struct MockEnv {
         if (dispIdx >= 4u) return false;
         *out = hwByDisp[dispIdx];
         out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
-        out->tiledDmlReady = (dmlSwByDisp[dispIdx] == 3u);
+        if (dmlTrackSlotMask) {
+            out->dmlSlotMask   = dmlSlotMaskByDisp[dispIdx];
+            out->tiledDmlReady = (out->dmlSlotMask &
+                                  (rdna4dcn::pipe_dml_slot_bit(4u, 3u, false) |
+                                   rdna4dcn::pipe_dml_slot_bit(8u, 3u, false))) != 0u;
+            out->dccDmlReady   = (out->dmlSlotMask &
+                                  (rdna4dcn::pipe_dml_slot_bit(4u, 3u, true) |
+                                   rdna4dcn::pipe_dml_slot_bit(8u, 3u, true))) != 0u;
+        } else {
+            out->tiledDmlReady = (dmlSwByDisp[dispIdx] == 3u);
+            out->dccDmlReady   = dmlDccByDisp[dispIdx];
+        }
         out->tiledAllowed = tiledAllowed;
-        out->dccDmlReady = dmlDccByDisp[dispIdx];
         out->dccAllowed = dccAllowed;
         if (dispIdx == 0u) {
             out->transitionBusy = transitionBusy;
@@ -611,17 +623,29 @@ struct MockEnv {
         if (targetBpp == 8u && dmlShouldFail8Bpp) return false;
         if (targetSwizzle == 3u && !targetDcc && dmlShouldFailTiled) return false;
         if (targetDcc && dmlShouldFailDcc) return false;
+        auto recordSlot = [&]() {
+            if (!dmlTrackSlotMask) return;
+            dmlSlotMaskByDisp[dispIdx] |= rdna4dcn::pipe_dml_slot_bit(targetBpp, targetSwizzle, targetDcc);
+            if (targetSwizzle == 3u || targetBpp == 8u) {
+                dmlSlotMaskByDisp[dispIdx] |= rdna4dcn::pipe_dml_slot_bit(4u, 0u, false);
+            }
+            if (targetBpp == 8u && targetSwizzle == 3u) {
+                dmlSlotMaskByDisp[dispIdx] |= rdna4dcn::pipe_dml_slot_bit(4u, targetSwizzle, targetDcc);
+            }
+        };
         if (targetSwizzle == 3u && dmlAsyncDeferTiled) {
             // Simulate async worker: frame 1 returns false, worker finishes for frame 2.
             dmlAsyncDeferTiled = false;
             dmlBppByDisp[dispIdx] = targetBpp;
             dmlSwByDisp[dispIdx] = targetSwizzle;
             dmlDccByDisp[dispIdx] = targetDcc;
+            recordSlot();
             return false;
         }
         dmlBppByDisp[dispIdx] = targetBpp;
         dmlSwByDisp[dispIdx] = targetSwizzle;
         dmlDccByDisp[dispIdx] = targetDcc;
+        recordSlot();
         return true;
     }
 
@@ -3507,6 +3531,171 @@ void test_odm_dual_hubp_flip_latch_retire_and_teardown(Suite &s) {
             "flip_teardown_disp_flow restores and waits for fallback latch on BOTH HUBP2 and HUBP3");
 }
 
+void test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(Suite &s) {
+    // 1. Pure vram_flip_validate enforces exact 6-slot (bpp, sw, dcc) snapshot availability.
+    {
+        VramFlipIn vin {};
+        vin.hasBo         = true;
+        vin.vramValid     = true;
+        vin.writeGen      = 1ull;
+        vin.producerReady = true;
+        vin.gpuMc         = 0x0000010001000000ull; // 64 KiB aligned
+        vin.surfW         = 128u;
+        vin.surfH         = 128u;
+        vin.surfBpr       = 128u * 8u;
+        vin.surfBpe       = 8u;
+        vin.surfFmt       = kFmtRGhA;
+        vin.surfPlanes    = 1u;
+        vin.vramPitch     = 128u * 8u;
+        vin.boSize        = 128ull * 128ull * 8ull;
+        vin.boWidth       = 128u;
+        vin.boHeight      = 128u;
+        vin.pipeReady     = true;
+        vin.pipeVblArmed  = true;
+        vin.pipeW         = 128u;
+        vin.pipeH         = 128u;
+        vin.pipePitchPx   = 128u;
+        vin.pipeFmt       = kPlaneFmtARGB8888;
+        vin.pipeSwMode    = kVramFlipSw64k2d;
+        vin.pipeDcc       = false;
+        vin.scanoutLo     = 0x0000010000000000ull;
+        vin.scanoutHi     = 0x0000050000000000ull;
+        vin.boSwMode      = kVramFlipSw64k2d;
+        vin.tiledAllowed  = true;
+        vin.tiledDmlReady = true;
+        vin.fp16DmlReady  = true;
+        // Only 4-BPP linear + 4-BPP SW_64KB_2D slots cached: 8-BPP SW_64KB_2D MUST fail closed!
+        vin.dmlSlotMask = rdna4dcn::pipe_dml_slot_bit(4u, 0u, false) |
+                          rdna4dcn::pipe_dml_slot_bit(4u, 3u, false);
+        s.check(vram_flip_validate(vin) == kVfTiledOrDcc,
+                "8-BPP SW_64KB_2D rejected fail-closed when only 4-BPP SW_64KB_2D DML slot is cached");
+
+        // Once 8-BPP SW_64KB_2D slot is cached, 8-BPP SW_64KB_2D is admitted while 8-BPP DCC stays rejected.
+        vin.dmlSlotMask |= rdna4dcn::pipe_dml_slot_bit(8u, 3u, false);
+        s.check(vram_flip_validate(vin) == kVfAdmit,
+                "8-BPP SW_64KB_2D admitted once exact 8-BPP tiled DML slot is cached");
+
+        auto dcc8 = vin;
+        dcc8.boDcc = true;
+        dcc8.dccAllowed = true;
+        dcc8.dccDmlReady = true;
+        s.check(vram_flip_validate(dcc8) == kVfTiledOrDcc,
+                "8-BPP SW_64KB_2D+DCC rejected until exact 8-BPP DCC DML slot is cached");
+        dcc8.dmlSlotMask |= rdna4dcn::pipe_dml_slot_bit(8u, 3u, true);
+        s.check(vram_flip_validate(dcc8) == kVfAdmit,
+                "8-BPP SW_64KB_2D+DCC admitted once exact 8-BPP DCC DML slot is cached");
+    }
+
+    // 2. Live round-trip: 4-BPP SW_64KB_2D -> 8-BPP FP16 ('RGhA') SW_64KB_2D -> back to 4-BPP SW_64KB_2D
+    //    with 4-BPP DML budget reclaim once hardware is scanning 4-BPP again.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.dmlTrackSlotMask = true;
+        env.hwByDisp[0].width           = 128u;
+        env.hwByDisp[0].height          = 128u;
+        env.hwByDisp[0].pitchPx         = 128u;
+        env.hwByDisp[0].fallbackPitchPx = 128u;
+        const uint64_t srcAddr = 0xFFFFFF80003C0000ull;
+        constexpr uint64_t bpr4 = 128ull * 4ull;
+        constexpr uint64_t bpr8 = 128ull * 8ull;
+        constexpr uint64_t bytes8 = bpr8 * 128ull;
+        env.mem.alloc(srcAddr, bytes8);
+        env.srcAddr = srcAddr;
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfW, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfH, 128u);
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, bpr4);
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, bpr4);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, bpr4 * 128ull);
+        env.mem.wr<uint16_t>(env.resAddr + kResW, 128u);
+        env.mem.wr<uint16_t>(env.resAddr + kResH, 128u);
+
+        ScanoutBoFlow bo4 {};
+        bo4.boToken       = 0x4B00u;
+        bo4.gpuMc         = 0x0000010002000000ull;
+        bo4.vramPitch     = static_cast<uint32_t>(bpr4);
+        bo4.size          = bpr4 * 128ull;
+        bo4.width         = 128u;
+        bo4.height        = 128u;
+        bo4.vramValid     = true;
+        bo4.writeGen      = 1ull;
+        bo4.producerReady = true;
+        bo4.swizzleMode   = kVramFlipSw64k2d;
+        env.boByRes[env.resAddr] = bo4;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "tiled 4-BPP <-> 8-BPP test adopts & arms cleanly");
+
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0u;
+        // Frame 1: promote 4-BPP SW_64KB_2D and flip.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtARGB8888,
+                "Frame 1 flips 4-BPP SW_64KB_2D zero-copy");
+
+        // Frame 2: Blender opens -> 8-BPP FP16 ('RGhA') SW_64KB_2D while sw is ALREADY 3.
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, bpr8);
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, bpr8);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, bytes8);
+        ScanoutBoFlow bo8 = bo4;
+        bo8.boToken   = 0x8B00u;
+        bo8.gpuMc     = 0x0000010003000000ull;
+        bo8.vramPitch = static_cast<uint32_t>(bpr8);
+        bo8.size      = bytes8;
+        bo8.writeGen  = 2ull;
+        env.boByRes[env.resAddr] = bo8;
+        env.dmlAsyncDeferTiled = true;
+        env.boGpuDirty = true;
+        const uint32_t dmlBefore8 = env.dmlBppCalls;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppCalls == dmlBefore8 + 1u &&
+                env.dmlBppByDisp[0] == 8u &&
+                (env.dmlSlotMaskByDisp[0] & rdna4dcn::pipe_dml_slot_bit(8u, 3u, false)) != 0u &&
+                (env.dmlSlotMaskByDisp[0] & rdna4dcn::pipe_dml_slot_bit(4u, 3u, false)) != 0u,
+                "Frame 2 queues async 8-BPP SW_64KB_2D DML solve while preserving 4-BPP SW_64KB_2D slot");
+
+        // Frame 3: 8-BPP SW_64KB_2D slot ready -> flips zero-copy CNVC=25 + SW_64KB_2D!
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtABGR16161616F &&
+                env.primaryPlaneFmt == kPlaneFmtABGR16161616F,
+                "Frame 3 flips native 8-BPP FP16 SW_64KB_2D zero-copy");
+
+        // Frame 4: Blender closes -> back to 4-BPP SW_64KB_2D flips immediately on preserved 4-BPP slot!
+        env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, bpr4);
+        env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
+        env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
+        env.mem.wr<uint64_t>(env.resAddr + kResBpr, bpr4);
+        env.mem.wr<uint64_t>(env.smAddr + kSmLen, bpr4 * 128ull);
+        bo4.writeGen = 3ull;
+        env.boByRes[env.resAddr] = bo4;
+        const uint32_t dmlBeforeClose = env.dmlBppCalls;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.hwLastSwizzle[0] == kVramFlipSw64k2d &&
+                env.hwLastCnvcFmt[0] == kPlaneFmtARGB8888 &&
+                env.primaryPlaneFmt == kPlaneFmtARGB8888 &&
+                env.dmlBppCalls == dmlBeforeClose,
+                "Frame 4 flips immediately back to 4-BPP SW_64KB_2D before reclaiming 8-BPP DET budget");
+
+        // Frame 5: now that HW is back on 4-BPP, submit_prepare reclaims 4-BPP DML budget.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.dmlBppCalls == dmlBeforeClose + 1u &&
+                env.dmlBppByDisp[0] == 4u,
+                "Frame 5 reclaims 4-BPP SW_64KB_2D DML budget after HW switched back to 4-BPP");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3531,6 +3720,7 @@ int main() {
     test_gfx12_inline_dcc_vmid15_flip_and_retirement(s);
     test_vram_flip_pending_txn_samebo_and_scanout_retire_query(s);
     test_odm_dual_hubp_flip_latch_retire_and_teardown(s);
+    test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

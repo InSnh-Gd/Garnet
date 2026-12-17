@@ -452,6 +452,40 @@ void test_display_pipe_plane_format_resolution() {
            "unsupported swizzle mode fails closed");
     expect(!rdna4dcn::pipe_geom_swizzle_compatible(1u, 1u, true, true),
            "unsupported swizzle mode with DCC fails closed");
+
+    // 6-slot DML surface cache indexing separates 4-BPP and 8-BPP across linear/tiled/DCC.
+    uint32_t seenMask = 0u;
+    const uint8_t bpps[2] = { 4u, 8u };
+    for (uint8_t bpp : bpps) {
+        const uint32_t sLin = rdna4dcn::pipe_dml_surface_slot(bpp, 0u, false);
+        const uint32_t sTil = rdna4dcn::pipe_dml_surface_slot(bpp, 3u, false);
+        const uint32_t sDcc = rdna4dcn::pipe_dml_surface_slot(bpp, 3u, true);
+        expect(sLin < rdna4dcn::kPipeDmlSlotCount &&
+               sTil < rdna4dcn::kPipeDmlSlotCount &&
+               sDcc < rdna4dcn::kPipeDmlSlotCount,
+               "pipe_dml_surface_slot stays within 6-slot table");
+        seenMask |= (1u << sLin) | (1u << sTil) | (1u << sDcc);
+        expect(rdna4dcn::pipe_dml_slot_bit(bpp, 0u, false) == static_cast<uint8_t>(1u << sLin) &&
+               rdna4dcn::pipe_dml_slot_bit(bpp, 3u, false) == static_cast<uint8_t>(1u << sTil) &&
+               rdna4dcn::pipe_dml_slot_bit(bpp, 3u, true)  == static_cast<uint8_t>(1u << sDcc),
+               "pipe_dml_slot_bit matches slot index");
+    }
+    expect(seenMask == 0x3Fu, "all 6 (bpp x {linear, SW_64KB_2D, DCC}) cache slots are distinct");
+    expect(rdna4dcn::pipe_bpp_from_surf_cfg(8u) == 4u &&
+           rdna4dcn::pipe_bpp_from_surf_cfg(10u) == 4u &&
+           rdna4dcn::pipe_bpp_from_surf_cfg(24u) == 8u &&
+           rdna4dcn::pipe_bpp_from_cnvc_fmt(8u) == 4u &&
+           rdna4dcn::pipe_bpp_from_cnvc_fmt(10u) == 4u &&
+           rdna4dcn::pipe_bpp_from_cnvc_fmt(25u) == 8u,
+           "pipe BPP helpers classify 4-BPP RGB vs 8-BPP FP16 (HUBP=24 / CNVC=25)");
+    expect(!rdna4dcn::pipe_flip_needs_dml_snap(false, false, false, false, false),
+           "steady-state flip without mode/BPP change skips DML snap reprogramming");
+    expect(rdna4dcn::pipe_flip_needs_dml_snap(false, false, false, true, false),
+           "4-BPP <-> 8-BPP flip on unchanged SW_64KB_2D MUST apply matching DML snap");
+    expect(rdna4dcn::pipe_flip_needs_dcc_mcache_update(false, true, true, false),
+           "4-BPP <-> 8-BPP flip while Inline DCC stays active MUST refresh MCACHEID_CONFIG");
+    expect(!rdna4dcn::pipe_flip_needs_dcc_mcache_update(false, false, true, false),
+           "non-DCC BPP flip does not force redundant MCACHE disable write");
 }
 
 void test_primary_short_hpd_link_loss_and_port_swap() {
