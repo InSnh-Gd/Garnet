@@ -478,6 +478,20 @@ constexpr bool canUpgradeLinkBpc(bool outputFound, bool isDp, bool hdmiCapsValid
 	return outputFound && (isDp || !hdmiCapsValid || isHdmi);
 }
 
+// True when a non-DP output is driving DVI-TMDS: prefers recorded modeset transport when
+// available, otherwise checks live DIG mode, passive DP++ DVI flag, or non-HDMI EDID.
+constexpr bool output_is_dvi_tmds(bool isDp,
+                                  bool priorKnown,
+                                  bool priorIsDvi,
+                                  bool digModeIsDvi,
+                                  bool dpDualForceDvi,
+                                  bool hdmiCapsValid,
+                                  bool hdmiCapsIsHdmi) {
+	if (isDp) return false;
+	if (priorKnown) return priorIsDvi;
+	return digModeIsDvi || dpDualForceDvi || (hdmiCapsValid && !hdmiCapsIsHdmi);
+}
+
 // On outputs where modeset can upgrade the link from GOP 8 bpc up to linkBpcCap,
 // use linkBpcCap so 30-bit depth is advertised before the first 10-bit modeset.
 constexpr uint8_t effective30BitLinkBpc(bool canUpgradeLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {
@@ -572,17 +586,21 @@ enum class PrimaryModesetKind : uint8_t {
 };
 
 // Classify a primary setDisplayMode() transition:
-//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, and VRR mode
-//    (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode ID) -> skip OTG/link/SMU/lease work.
-//  - DepthOnly: identical wire timing/geometry/link/VRR with depth change -> lightweight HUBP/CNVC format switch.
-//  - FullModeset: timing, geometry, link-bpc upgrade, or VRR mode change -> full OTG/link modeset.
+//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, VRR mode, and
+//    DP HDR10 state (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode ID) -> skip OTG/link/SMU/lease work.
+//  - DepthOnly: identical wire timing/geometry/link/VRR (and no DP HDR10 state change) with depth change -> lightweight HUBP/CNVC format switch.
+//  - FullModeset: timing, geometry, link-bpc upgrade, VRR mode change, inactive output, or
+//    DP SDR<->HDR10 transition -> full OTG/link modeset with pre-unblank MSA+SDP and blank dwell.
 constexpr PrimaryModesetKind classify_primary_modeset(bool sameTiming,
                                                       bool geomChanged,
                                                       bool depthChanged,
                                                       bool needLinkUpgrade,
                                                       bool vrrModeChanged,
-                                                      bool activeOutputFound) {
-	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged || !activeOutputFound) {
+                                                      bool activeOutputFound,
+                                                      bool hdrReqChanged = false,
+                                                      bool isDp = true) {
+	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged ||
+	    !activeOutputFound || (isDp && hdrReqChanged)) {
 		return PrimaryModesetKind::FullModeset;
 	}
 	return depthChanged ? PrimaryModesetKind::DepthOnly : PrimaryModesetKind::NoHwChange;
@@ -1933,6 +1951,44 @@ inline bool modeForId(const ModeTable &t, int32_t modeId,
 	return false;
 }
 
+inline void nativeModeDimensions(const ModeTable &t, uint32_t *outW, uint32_t *outH) {
+	uint32_t w = t.consoleWidth;
+	uint32_t h = t.consoleHeight;
+	if (t.fromEdid && t.list.count > 0u) {
+		bool foundPref = false;
+		for (size_t i = 0u; i < t.list.count; ++i) {
+			const auto &dt = t.list.modes[i].timing;
+			if (dt.preferred && dt.width > 0u && dt.height > 0u) {
+				w = dt.width;
+				h = dt.height;
+				foundPref = true;
+				break;
+			}
+		}
+		if (!foundPref && t.list.modes[0].timing.width > 0u && t.list.modes[0].timing.height > 0u) {
+			w = t.list.modes[0].timing.width;
+			h = t.list.modes[0].timing.height;
+		}
+	}
+	if (outW) *outW = w;
+	if (outH) *outH = h;
+}
+
+// Shared kDisplayModeNativeFlag policy for modeInfoForId() and validateDetailedTiming():
+// match EDID preferred panel dimensions (falling back to console size only when !fromEdid),
+// and exclude scaled, rotated, and HDR10 variants.
+inline bool isNativeSdrMode(const ModeTable &t,
+                            uint32_t width,
+                            uint32_t height,
+                            bool isScaled,
+                            bool isRotated,
+                            bool isHdr10) {
+	if (isScaled || isRotated || isHdr10 || width == 0u || height == 0u) return false;
+	uint32_t natW = 0u, natH = 0u;
+	nativeModeDimensions(t, &natW, &natH);
+	return natW != 0u && natH != 0u && width == natW && height == natH;
+}
+
 inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *out,
                           bool allow30 = false) {
 	if (!out) return false;
@@ -1953,16 +2009,15 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->imageWidthMm = t.imageWidthMm;
 	out->imageHeightMm = t.imageHeightMm;
 	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10);
-	// Native (0x02000000) only on unscaled SDR preferred/console matches (never HDR10).
+	// Native (0x02000000) only on unscaled, unrotated SDR native-panel matches (never HDR10).
 	out->flags = 0x3u;
 	if (!isInstalled && !isBuiltinHdr && static_cast<uint32_t>(modeId) == t.activeModeId) {
 		out->flags |= 0x4u;
 	}
-	const bool isScaled = isInstalled && im.isScaled();
-	const bool isHdr10 = isBuiltinHdr || (isInstalled && im.isHdr10());
-	if (!isScaled && !isHdr10 &&
-	    (m.preferred || (!isInstalled && t.fromEdid && idx == 0u) ||
-	     (m.width == t.consoleWidth && m.height == t.consoleHeight))) {
+	const bool isScaled  = isInstalled && im.isScaled();
+	const bool isRotated = isInstalled && im.isRotated();
+	const bool isHdr10   = isBuiltinHdr || (isInstalled && im.isHdr10());
+	if (isNativeSdrMode(t, m.width, m.height, isScaled, isRotated, isHdr10)) {
 		out->flags |= 0x02000000u;
 	}
 	return true;
@@ -2266,6 +2321,7 @@ enum class WsaaTransitionAction : uint8_t {
     EnterDefer  = 2u,
     CommitFlush = 3u,
     ActiveOnly  = 4u,
+    AbortDefer  = 5u,
 };
 
 constexpr WsaaTransitionAction classify_wsaa_transition(uint32_t prevState, uint64_t nextRawValue) {
@@ -2274,8 +2330,20 @@ constexpr WsaaTransitionAction classify_wsaa_transition(uint32_t prevState, uint
     const uint32_t next = static_cast<uint32_t>(nextRawValue & kWsaaStateMask);
     if (prev == next) return WsaaTransitionAction::NoChange;
     if (wsaa_state_is_defer(next)) return WsaaTransitionAction::EnterDefer;
-    if (wsaa_state_is_defer(prev)) return WsaaTransitionAction::CommitFlush;
+    if (wsaa_state_is_defer(prev)) {
+        return (next == kWsaaUnaccelerated) ? WsaaTransitionAction::AbortDefer
+                                            : WsaaTransitionAction::CommitFlush;
+    }
     return WsaaTransitionAction::ActiveOnly;
+}
+
+// Monotonic safety deadline so an abandoned WSAA Defer state cannot permanently
+// stall primary DisplayPipe flips.
+constexpr uint64_t kWsaaDeferMaxHoldNs = 5000000000ULL;
+
+constexpr bool wsaa_defer_expired(bool deferred, uint64_t enterNs, uint64_t nowNs,
+                                  uint64_t maxHoldNs = kWsaaDeferMaxHoldNs) {
+    return deferred && enterNs != 0ull && nowNs >= enterNs && (nowNs - enterNs) >= maxHoldNs;
 }
 
 constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState) {

@@ -1101,7 +1101,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                 }
             }
 
-            bool needFullRetrain = false;
+            bool needFullRetrain = (fCurrentMode != fHwCommittedMode) ||
+                                   (fVrrModeEnabled != fHwCommittedVrrMode) ||
+                                   fWsaaDeferredModePending;
             if (!coldWokeInDpms && dpmsLiveFound && fActiveOutput.found) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
@@ -1119,11 +1121,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         if (auxTxn.held()) {
                             rdna4dcn::ddc_aux_set_modeset_active(
                                 static_cast<uint8_t>(fAuxInst), true);
-                            if (rdna4dpms::dp_wake_requires_full_retrain(dscActive)) {
+                            if (needFullRetrain || rdna4dpms::dp_wake_requires_full_retrain(dscActive)) {
                                 const rdna4dpms::WakePrepResult prep =
                                     rdna4dpms::dpmsWakePrepare(hw, fActiveOutput, &padHw);
-                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u dsc=1 d0=%u pad=%u -> full retrain",
-                                         fActiveOutput.otg, prep.sinkD0Written ? 1u : 0u,
+                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u dsc=%u deferred=%u d0=%u pad=%u -> full retrain",
+                                         fActiveOutput.otg, dscActive ? 1u : 0u,
+                                         needFullRetrain ? 1u : 0u,
+                                         prep.sinkD0Written ? 1u : 0u,
                                          prep.auxPadRestored ? 1u : 0u);
                                 needFullRetrain = true;
                             } else {
@@ -1140,7 +1144,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         } else {
                             needFullRetrain = true;
                         }
-                    } else if (kind == rdna4dpms::OutputKind::HdmiTmds) {
+                    } else if (!needFullRetrain && kind == rdna4dpms::OutputKind::HdmiTmds) {
                         const rdna4dpms::HdmiWakeResult wr =
                             rdna4dpms::hdmiTmdsWake(hw, fActiveOutput, fDpmsSavedHdmi);
                         RDNA4LOG("primary-fb: HDMI TMDS DPMS WAKE otg=%u ok=%u pclk=%u enc=%u phy=%u unblank=%u",
@@ -1150,8 +1154,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         if (!wr.ok) needFullRetrain = true;
                     }
                     const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
-                    const bool wakeFmtIsDvi = !fActiveOutput.isDp &&
-                                              (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
+                    const bool wakeFmtIsDvi = activeOutputIsDviLocked();
                     if (!needFullRetrain &&
                         !rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
                                                           static_cast<int32_t>(fCurrentDepth),
@@ -1163,19 +1166,26 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                 }
             }
             if (!coldWokeInDpms && dpmsLiveFound) {
+                IOReturn retrainRc = kIOReturnSuccess;
                 if (needFullRetrain) {
-                    (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
-                                                  /*forceRetrain=*/true, /*deferPostModePolicy=*/true);
+                    retrainRc = applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
+                                                        /*forceRetrain=*/true, /*deferPostModePolicy=*/true);
                 } else if (haveTiming) {
                     syncAudioAndVrrLocked(drv, curTiming);
                 }
                 bool hdrChg = false, hdrAct = false;
                 syncHdr10SignalingLocked(&hdrChg, &hdrAct, /*forceReprogram=*/!needFullRetrain);
                 garnet_ddc_set_hdr_active(0u, hdrAct);
-                fWsaaDeferredModePending = false;
-                recordHwCommittedLocked();
+                if (retrainRc == kIOReturnSuccess) {
+                    if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
+                        fWsaaDeferredModePending = false;
+                    }
+                    recordHwCommittedLocked();
+                }
             } else if (coldWokeInDpms) {
-                fWsaaDeferredModePending = false;
+                if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
+                    fWsaaDeferredModePending = false;
+                }
                 recordHwCommittedLocked();
             }
         }
@@ -1320,9 +1330,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
         // Aborted sleep: unblock transitions and restore VBL/HPD/DDC/gamma state.
         __atomic_store_n(&fSystemSleeping, 0u, __ATOMIC_RELEASE);
         garnet_primary_fb_resume_system_transitions();
-        if (driver) {
-            if (fFbLock) {
-                IOLockLock(fFbLock);
+        if (fFbLock) {
+            IOLockLock(fFbLock);
+            resetWsaaDeferStateLocked();
+            if (driver) {
                 auto *dev = driver->deviceContext();
                 if (fUclkFloor == UclkFloor::Pinned && !fDpmsBlanked && dev &&
                     !amdgpu::smu_uclk_is_unpinned(*dev)) {
@@ -1333,8 +1344,12 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
                     (void)amdgpu::vcn5::pin_uclk_and_force_pstate_allow(
                         make_uclk_pstate_ops(&pctx), /*alreadyPinned=*/true);
                 }
-                IOLockUnlock(fFbLock);
             }
+            IOLockUnlock(fFbLock);
+        } else {
+            setWsaaDeferAtomic(false);
+        }
+        if (driver) {
             if (!__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE)) {
                 syncHardwareVbl(true, driver);
                 scheduleVblTimerIfEnabled();
@@ -1371,6 +1386,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
 
     if (fFbLock) {
         IOLockLock(fFbLock);
+        resetWsaaDeferStateLocked();
         if (driver) {
             // Snapshot live DCHUBBUB watermarks, SAT_LEVEL, COMPBUF_RESERVED_SPACE, and
             // GLOBAL_TIMER_CNTL before D3cold resets them to POR defaults.
@@ -1412,6 +1428,8 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
         fHdrExitDefer.cancel();
         teardownAudioAndVrrLocked(driver, "s3-sleep");
         IOLockUnlock(fFbLock);
+    } else {
+        setWsaaDeferAtomic(false);
     }
     syncHdrExitTimer();
 }
@@ -1611,7 +1629,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     if (driver && fFbLock && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         IOLockLock(fFbLock);
         // S3 resume may reset CRB/DET back to firmware defaults; re-verify DET, FAMS2, and UCLK.
-        fConsoleClean = false;
+        markConsoleDirtyLocked();
         fDet0Expanded = false;
         resetFams2AfterWakeLocked();
         ++fUclkWatchGeneration;
@@ -1619,6 +1637,11 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             fUclkFloor  = UclkFloor::MayBeLowered;
             fUclkPinned = false;
         }
+        const bool hadDeferredMode = fWsaaDeferredModePending;
+        fWsaaState                = rdna4fbprimary::kWsaaUnaccelerated;
+        fWsaaTransactional        = false;
+        fWsaaDeferredGammaPending = false;
+        setWsaaDeferAtomic(false);
 
         rdna4aux::ActiveOutput live {};
         const bool liveFound = detectLiveOutputLocked(driver, &live);
@@ -1637,7 +1660,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             }
         } else if (wakeAct == rdna4fbprimary::PrimaryS3WakeAction::FastWakeLive) {
             (void)pinUclkForModesetLocked(driver);
-            bool wakeNeedsRetrain = false;
+            bool wakeNeedsRetrain = (fCurrentMode != fHwCommittedMode) ||
+                                    (fVrrModeEnabled != fHwCommittedVrrMode) ||
+                                    hadDeferredMode;
             if (fActiveOutput.found && rdna4dcn::bind(driver) == 0u) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
@@ -1664,8 +1689,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
                     if (!wakeNeedsRetrain) {
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
                         const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
-                        const bool wakeFmtIsDvi = !fActiveOutput.isDp &&
-                                                  (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
+                        const bool wakeFmtIsDvi = activeOutputIsDviLocked();
                         if (!rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
                                                               static_cast<int32_t>(fCurrentDepth),
                                                               wakeFmtBpc, wakeFmtIsDvi)) {
@@ -1679,7 +1703,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             const bool prevWakeHdrActive = fHdrActive;
             bool wakeHdrChanged = false;
             if (wakeNeedsRetrain) {
-                RDNA4LOG("primary-fb: S3 wake detected DIG FIFO/stream fault on otg=%u — retraining", activeOtg());
+                RDNA4LOG("primary-fb: S3 wake detected DIG FIFO/stream fault or deferred mode on otg=%u — retraining", activeOtg());
                 (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
                                               /*forceRetrain=*/true, /*deferPostModePolicy=*/true,
                                               &wakeHdrChanged);
@@ -1697,6 +1721,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             optimizeDet0AndUclkLocked(driver);
             markCursorNeedsProgram();
         }
+        resetWsaaDeferStateLocked();
         IOLockUnlock(fFbLock);
 
         if (coldBroughtUp) {
@@ -1708,6 +1733,12 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         syncHardwareHpd(true, driver);
         rdna4dcn::primaryHpdRecoverAckAll();
         reprogramCursorAfterModeset();
+    } else if (fFbLock) {
+        IOLockLock(fFbLock);
+        resetWsaaDeferStateLocked();
+        IOLockUnlock(fFbLock);
+    } else {
+        setWsaaDeferAtomic(false);
     }
 
     // Notify GarnetDisplayDdc and restore DCN 4.1 hardware gamma strictly OUTSIDE fFbLock.
@@ -1777,6 +1808,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
 
     if (fFbLock) {
         IOLockLock(fFbLock);
+        resetWsaaDeferStateLocked();
         if (mmioOk) {
             teardownAudioAndVrrLocked(drv, "s5-shutdown");
             if (fActiveOutput.found && (fHdrActive || fHdrExitDefer.pending) && rdna4dcn::bind(drv) == 0u) {
@@ -1805,6 +1837,8 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
             }
         }
         IOLockUnlock(fFbLock);
+    } else {
+        setWsaaDeferAtomic(false);
     }
 
     if (mmioOk) {

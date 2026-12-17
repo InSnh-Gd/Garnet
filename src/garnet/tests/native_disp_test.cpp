@@ -154,6 +154,7 @@ struct MockEnv {
     uint32_t disarms = 0u;
     uint32_t softDisarms = 0u;
     uint32_t clearPipesActiveCalls = 0u;
+    uint32_t resetWsaaDeferCalls = 0u;
     uint32_t accelUnavailCalls = 0u;
     uint32_t wsRearmNotes = 0u;
     uint32_t autoDisarms = 0u;
@@ -442,6 +443,10 @@ struct MockEnv {
         forgotPipes++;
     }
 
+    void reset_primary_wsaa_defer() {
+        resetWsaaDeferCalls++;
+    }
+
     bool console(uint64_t pipe, ConsoleInfo *c) {
         (void)pipe;
         c->width  = consoleW;
@@ -575,10 +580,17 @@ struct MockEnv {
         if (leak) boLeakCount[boToken]++;
     }
 
+    bool flipTransitionBusyOnHwQuery = false;
+    bool flipTransitionBusyOnProgramFlip = false;
+
     bool pipe_hw_info(uint64_t pipe, DispPipeHwFlow *out) {
         if (!out) return false;
         const uint32_t dispIdx = pipe_map_disp_index(pipeMap, pipe);
         if (dispIdx >= 4u) return false;
+        if (dispIdx == 0u && flipTransitionBusyOnHwQuery) {
+            flipTransitionBusyOnHwQuery = false;
+            transitionBusy = true;
+        }
         *out = hwByDisp[dispIdx];
         out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
         if (dmlTrackSlotMask) {
@@ -654,6 +666,11 @@ struct MockEnv {
                       uint32_t targetVmid = 0u) {
         (void)otg;
         if (programFlipShouldFail || !hubps || nHubps == 0u) return false;
+        if (isPrimary && flipTransitionBusyOnProgramFlip) {
+            flipTransitionBusyOnProgramFlip = false;
+            transitionBusy = true;
+            return false;
+        }
         if (isPrimary && transitionBusy) return false;
         if (isPrimary && dispIdx == 0u) dispFlipOwned = true;
         programFlipCalls++;
@@ -1386,11 +1403,12 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 !permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 1u &&
                 env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 0u &&
+                env.resetWsaaDeferCalls == 1u &&
                 env.mdUnprepareCount == unprepBefore + 1u &&
                 env.guardSt.n == 0u && env.guardSt.lastPid == 0 &&
                 env.accelUnavailCalls == 0u &&
                 std::strcmp(env.publishedAutoCause, "none") == 0,
-                "WS crash #1 cleanly resets pipe/guard/MD without triggering permanent disarm");
+                "WS crash #1 cleanly resets pipe/guard/MD/WSAA defer without triggering permanent disarm");
 
         // Stray performTransaction during pending window is cleanly skipped.
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -1412,8 +1430,9 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
 
         // Crash #2 (budget 1 -> 2) + Respawn #2 re-arms cleanly.
         s.check(!ws_client_closed_flow(env, true) && env.wsRearmSt.count == 2u &&
+                env.resetWsaaDeferCalls == 2u &&
                 env.accelUnavailCalls == 0u,
-                "WS crash #2 consumes 2nd re-arm slot");
+                "WS crash #2 consumes 2nd re-arm slot and resets primary WSAA defer");
         env.callerPid = 401;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
                 env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
@@ -3685,6 +3704,121 @@ void test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(Suite &s) {
     }
 }
 
+void test_transition_busy_race_and_submit_skip(Suite &s) {
+    // 1. submit_prepare skips BO prepare, VRAM->SysMem pageoff, DML ensure, and MD prepare
+    //    immediately with kMdSkipTransition while transition_busy(pipe) is active (e.g., WSAA Defer).
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        ScanoutBoFlow bo {};
+        bo.boToken       = 0x9100u;
+        bo.gpuMc         = 0x0000010002000000ull;
+        bo.vramPitch     = env.consoleStride;
+        bo.size          = sizeof(env.consoleBuf);
+        bo.width         = env.consoleW;
+        bo.height        = env.consoleH;
+        bo.vramValid     = true;
+        bo.writeGen      = 1ull;
+        bo.producerReady = true;
+        env.boByRes[env.resAddr] = bo;
+        env.boGpuDirty = true;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "submit_prepare transition skip test adopts and arms cleanly");
+
+        env.transitionBusy = true;
+        const uint32_t prepRes = submit_prepare(env, env.pipeAddr, env.txnAddr);
+        s.check(prepRes == kMdSkipTransition &&
+                env.boPrepareCalls == 0u &&
+                env.boPageoffCalls == 0u &&
+                env.mdPrepareCount == 0u &&
+                env.dmlBppCalls == 0u,
+                "submit_prepare returns kMdSkipTransition with zero prepare/pageoff/DML work during transition");
+        env.transitionBusy = false;
+    }
+
+    // 2. perform_inner mid-call transitionBusy 0->1 race:
+    //    (A) hw.transitionBusy flips 0->1 inside pipe_hw_info after top-of-function check.
+    //    (B) transition_busy flips 0->1 inside program_flip after pipe_hw_info succeeded.
+    //    In both cases perform_inner must return kPfTransition immediately, release ONLY the
+    //    newly looked-up BO token, and NEVER call restore_pipe_fallback or mutate activeBo /
+    //    vramActive / dispFlipOwned / console VRAM.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        ScanoutBoFlow bo1 {};
+        bo1.boToken       = 0xA100u;
+        bo1.gpuMc         = 0x0000010004000000ull;
+        bo1.vramPitch     = env.consoleStride;
+        bo1.size          = sizeof(env.consoleBuf);
+        bo1.width         = env.consoleW;
+        bo1.height        = env.consoleH;
+        bo1.vramValid     = true;
+        bo1.writeGen      = 1ull;
+        bo1.producerReady = true;
+        env.boByRes[env.resAddr] = bo1;
+
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
+                "mid-call transitionBusy race test adopts and arms cleanly");
+
+        uint64_t arg[1] = { env.txnAddr };
+        uint64_t ret = 0ull;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfVramFlipped &&
+                env.flipTable.s[0].vramActive &&
+                env.flipTable.s[0].activeBo == bo1.boToken &&
+                env.boRefs[bo1.boToken] == 1 &&
+                env.dispFlipOwned,
+                "Frame 1 establishes live zero-copy VRAM scanout on bo1");
+
+        // Case A: transitionBusy flips 0->1 inside pipe_hw_info during Frame 2.
+        ScanoutBoFlow bo2 = bo1;
+        bo2.boToken  = 0xA200u;
+        bo2.gpuMc    = 0x0000010005000000ull;
+        bo2.writeGen = 2ull;
+        env.boByRes[env.resAddr] = bo2;
+        env.flipTransitionBusyOnHwQuery = true;
+        const uint64_t writesBeforeA = env.consoleWrites;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfTransition &&
+                env.boRefs[bo2.boToken] == 0 &&
+                env.boLeakCount[bo2.boToken] == 0u &&
+                env.boRefs[bo1.boToken] == 1 &&
+                env.flipTable.s[0].vramActive &&
+                env.flipTable.s[0].activeBo == bo1.boToken &&
+                env.flipTable.s[0].retireCount == 0u &&
+                env.flipTable.restores == 0u &&
+                env.restoreFallbackCalls == 0u &&
+                env.dispFlipOwned &&
+                env.consoleWrites == writesBeforeA,
+                "Case A: mid-call hw.transitionBusy 0->1 returns kPfTransition without restore or BO leak");
+
+        // Case B: transitionBusy clears, then flips 0->1 inside program_flip during Frame 3.
+        env.transitionBusy = false;
+        ScanoutBoFlow bo3 = bo1;
+        bo3.boToken  = 0xA300u;
+        bo3.gpuMc    = 0x0000010006000000ull;
+        bo3.writeGen = 3ull;
+        env.boByRes[env.resAddr] = bo3;
+        env.flipTransitionBusyOnProgramFlip = true;
+        const uint64_t writesBeforeB = env.consoleWrites;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfTransition &&
+                env.boRefs[bo3.boToken] == 0 &&
+                env.boLeakCount[bo3.boToken] == 0u &&
+                env.boRefs[bo1.boToken] == 1 &&
+                env.flipTable.s[0].vramActive &&
+                env.flipTable.s[0].activeBo == bo1.boToken &&
+                env.flipTable.s[0].retireCount == 0u &&
+                env.flipTable.restores == 0u &&
+                env.restoreFallbackCalls == 0u &&
+                env.dispFlipOwned &&
+                env.consoleWrites == writesBeforeB,
+                "Case B: mid-call program_flip transitionBusy 0->1 returns kPfTransition without restore or BO leak");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3710,6 +3844,7 @@ int main() {
     test_vram_flip_pending_txn_samebo_and_scanout_retire_query(s);
     test_odm_dual_hubp_flip_latch_retire_and_teardown(s);
     test_tiled_4bpp_to_8bpp_fp16_and_back_dml_slots(s);
+    test_transition_busy_race_and_submit_skip(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

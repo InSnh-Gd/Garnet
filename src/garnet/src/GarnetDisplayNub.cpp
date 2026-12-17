@@ -547,10 +547,6 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 		if (owner) owner->release();
 		return kIOReturnSuccess;
 	}
-	if (hdrLocked) {
-		owner->release();
-		return kIOReturnSuccess;
-	}
 
 	uint32_t gammaPipes[2] { pipe, 0xFFFFFFFFu };
 	uint32_t gammaPipeCount = 1u;
@@ -566,6 +562,13 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 		if (dcn41_gamma_validate_table(req->channelCount, req->dataCount, req->dataWidth, req->data) != DCN41_GAMMA_OK) {
 			owner->release();
 			return kIOReturnBadArgument;
+		}
+		if (hdrLocked) {
+			(void)garnet::dcn::sharedDisplayGammaController().stageDeferredSdrGammaForPipes(
+			    gammaPipes, gammaPipeCount, req->channelCount, req->dataCount,
+			    req->dataWidth, req->data);
+			owner->release();
+			return kIOReturnSuccess;
 		}
 		if (rdna4dcn::bind(owner) == 0u) {
 			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
@@ -620,6 +623,13 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 				staging[dstIdx].blue = b;
 			}
 			clutPtr = staging;
+		}
+		if (hdrLocked) {
+			(void)garnet::dcn::sharedDisplayGammaController().stageDeferredSdrClutForPipes(
+			    gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+			if (staging) IOFree(staging, kStagingBytes);
+			owner->release();
+			return kIOReturnSuccess;
 		}
 		if (rdna4dcn::bind(owner) == 0u) {
 			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
@@ -1684,15 +1694,32 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			targetVrr = targetInstalled.isVrr();
 		}
 		prevRot = fTransform;
+		const bool targetIsHdr10 = rdna4fbprimary::modeIsHdr10(*fModes, req->modeId);
+		const bool wantHdrReq = targetIsHdr10 || fHdrMetaValid;
+		size_t curEdidLen = 0u;
+		const uint8_t *curEdid = edidBytesLocked(&curEdidLen);
+		const uint8_t sinkBpc = (curEdid && curEdidLen >= rdna4edidmodes::BlockSize)
+		                            ? rdna4edidmodes::edidMaxBpc(curEdid, curEdidLen)
+		                            : 8u;
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const bool canUpgrade = rdna4fbprimary::canUpgradeLinkBpc(
+		    true, fIsDp, fHdmiCaps.valid, fHdmiCaps.isHdmi);
+		const uint8_t effLinkBpc =
+		    rdna4fbprimary::effective30BitLinkBpc(canUpgrade, fLinkBpc, colorCap);
+		const uint8_t hdrLinkBpc = (sinkBpc < effLinkBpc) ? sinkBpc : effLinkBpc;
 		wantHdr = fAllow30Bit &&
 		          rdna4fbprimary::hdr10_preconditions_met(
-		              fHdrAdvOn && fHdr10Gate, fCtaCaps, 10u, req->depth,
-		              rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) || fHdrRequested);
+		              fHdrAdvOn && fHdr10Gate, fCtaCaps, hdrLinkBpc, req->depth, wantHdrReq);
 		if (sameTiming && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
 			noOp = true;
 			modeIdChanged = (req->modeId != fCurrentMode);
 			const uint64_t prevDims = __atomic_load_n(&fCursorModeDims, __ATOMIC_ACQUIRE);
 			fCurrentMode = req->modeId;
+			if (targetIsHdr10) {
+				fHdrRequested = true;
+			} else if (!fHdrMetaValid) {
+				fHdrRequested = false;
+			}
 			rotChanged = (targetRot != fTransform);
 			vrrModeChanged = (targetVrr != fVrrModeEnabled);
 			if (rotChanged) {
@@ -1711,11 +1738,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		} else {
 			owner = fOwner;
 			owner->retain();
-			bpcCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			bpcCap = colorCap;
 			hdrMetaValid = fHdrMetaValid;
 			hdrMetaCopy = fHdrMeta;
-			size_t curEdidLen = 0u;
-			const uint8_t *curEdid = edidBytesLocked(&curEdidLen);
 			edidLen = (curEdidLen > kEdidBufBytes) ? kEdidBufBytes : curEdidLen;
 			if (curEdid && edidLen > 0u) memcpy(edidCopy, curEdid, edidLen);
 		}
@@ -1790,6 +1815,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			fCurrentDepth = req->depth;
 			fLinkBpc = newLinkBpc;
 			fHdrActive = newHdrActive;
+			if (rdna4fbprimary::modeIsHdr10(*fModes, req->modeId)) {
+				fHdrRequested = true;
+			} else if (!fHdrMetaValid) {
+				fHdrRequested = false;
+			}
 			fTransform = targetRot;
 			__atomic_store_n(&fCursorTransform, targetRot, __ATOMIC_RELEASE);
 			fVrrModeEnabled = targetVrr;
@@ -1977,8 +2007,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 
 		rdna4fbprimary::InstalledMode &validated = valGuard.ptr->validated;
 		bool ok = false;
+		bool nativeSdr = false;
 		bool allow30 = false;
-		uint32_t consW = 0u, consH = 0u;
 		uint16_t imgW = 0u, imgH = 0u;
 
 		const bool allowDualDsc = rdna4dcn::secondaryCanUseDualDsc(fSlotIndex);
@@ -2012,8 +2042,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 			vcaps.smallBar               = false;
 			ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
-			consW = fModes->consoleWidth;
-			consH = fModes->consoleHeight;
+			nativeSdr = ok && rdna4fbprimary::isNativeSdrMode(
+			                      *fModes, validated.timing.width, validated.timing.height,
+			                      validated.isScaled(), validated.isRotated(), validated.isHdr10());
 			imgW  = fModes->imageWidthMm;
 			imgH  = fModes->imageHeightMm;
 		}
@@ -2036,8 +2067,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
 			                               kDisplayModeValidForHiResFlag |
 			                               kDisplayModeAcceleratorBackedFlag;
-			if (!validated.isScaled() && !validated.isHdr10() &&
-			    validated.timing.width == consW && validated.timing.height == consH) {
+			if (nativeSdr) {
 				modeDesc->info.flags |= kDisplayModeNativeFlag;
 			}
 			modeDesc->timingInfo.flags |= kIODetailedTimingValid;
@@ -2348,9 +2378,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			}
 			const bool modeWantsHdr = (fModes != nullptr) &&
 			                          rdna4fbprimary::modeIsHdr10(*fModes, fCurrentMode);
+			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			const uint8_t effBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
 			wantHdr = fAllow30Bit &&
 			          rdna4fbprimary::hdr10_preconditions_met(
-			              fHdrAdvOn && fHdr10Gate, fCtaCaps, fLinkBpc, fCurrentDepth,
+			              fHdrAdvOn && fHdr10Gate, fCtaCaps, effBpc, fCurrentDepth,
 			              modeWantsHdr || fHdrRequested);
 			metaCopy = fHdrMeta;
 			owner = fOwner;

@@ -37,6 +37,8 @@ bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 bool     garnet_primary_fb_dpms_blanked();
 bool     garnet_primary_fb_vbl_armed();
 bool     garnet_primary_fb_wsaa_deferred();
+void     garnet_primary_fb_reset_wsaa_defer();
+void     garnet_primary_fb_note_console_dirty();
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
@@ -182,6 +184,15 @@ public:
                (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u) &&
                (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
     }
+    bool     wsaaDeferredAtomic() const {
+        return (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) &&
+               (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
+    }
+    void     clearWsaaDeferAtomicOnWatchdog() {
+        __atomic_store_n(&fWsaaDeferAtomic, 0u, __ATOMIC_RELEASE);
+    }
+    void     resetWsaaDeferForWsClose();
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
     bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
@@ -200,16 +211,25 @@ private:
     // Core & peer registration (GarnetPrimaryFbCore.cpp)
     bool                captureBootConsole();
     bool                canUpgradeLinkBpcLocked() const;
+    bool                activeOutputIsDviLocked() const;
     bool                desktopMetalBackedLocked() const;
     bool                allow30BitLocked() const;
     void                syncAccelUnavailableLocked();
     void                clearConsoleVram(uint32_t bytes);
+    bool                isConsoleCleanLocked() const;
+    void                markConsoleDirtyLocked();
     void                rebuildModeTableLocked();
+    void                clampModesAfterRebuildLocked();
     void                publishActiveModeDimsLocked();
     void                publishActiveModeDimsLocked(IODisplayModeID modeId);
     void                recordHwCommittedLocked();
     void                setWsaaDeferAtomic(bool deferred);
-    IOReturn            commitDisplayModeUnlocked(IODisplayModeID displayMode, IOIndex depth, bool fromWsaaFlush);
+    void                resetWsaaDeferStateLocked();
+    void                rollbackStagedWsaaStateLocked(rdna4_agdc_port_state *outAgdc);
+    void                publishTransformPropertiesUnlocked(uint32_t transform);
+    IOReturn            commitDisplayModeUnlocked(IODisplayModeID displayMode, IOIndex depth,
+                                                  bool fromWsaaFlush,
+                                                  bool transitionAlreadyCounted = false);
     void                loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
                                            uint32_t *scaledW, uint32_t *scaledH) const;
     void                registerPeerWithDriver(GarnetDriver *driver);
@@ -237,7 +257,8 @@ private:
     IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
                                      bool forceRetrain = false,
                                      bool deferPostModePolicy = false,
-                                     bool *outHdrChanged = nullptr);
+                                     bool *outHdrChanged = nullptr,
+                                     bool hdrStateChanged = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive,
                                       bool forceReprogram = false);
@@ -311,7 +332,7 @@ private:
     // Hardware cursor (GarnetPrimaryFbCursor.cpp)
     bool     initCursorSlot(GarnetDriver *driver);
     void     teardownCursorSlot();
-    void     disableCursorLocked(GarnetDriver *driver);
+    void     disableCursorLocked(GarnetDriver *driver, bool forceHw = false);
     void     suspendCursorForDpms(GarnetDriver *driver);
     void     restoreCursorAfterDpms(GarnetDriver *driver);
     void     suspendCursorForRotation(GarnetDriver *driver);
@@ -436,11 +457,15 @@ private:
     volatile uint32_t                fWsaaDeferAtomic { 0u };
     bool                             fWsaaTransactional { false };
     bool                             fWsaaDeferredModePending { false };
+    bool                             fWsaaDeferredGammaPending { false };
     IODisplayModeID                  fHwCommittedMode { 1 };
     IOIndex                          fHwCommittedDepth { 0 };
     uint32_t                         fHwCommittedTransform { 0u };
     bool                             fHwCommittedVrrMode { false };
     bool                             fHwCommittedHdrReq { false };
+    bool                             fHwCommittedHdrMetaValid { false };
+    uint32_t                         fHwCommittedHdrRefWhiteNits { 203u };
+    rdna4modeset::HdrMeta            fHwCommittedHdrMeta {};
 
     // VBL / HPD workloop, timers, slots, storm guard
     IOWorkLoop                 *fWorkLoop       { nullptr };
@@ -528,6 +553,7 @@ private:
     bool                        fCursorNeedsProgram { false };
     bool                        fCursorDpmsSuspended { false };
     bool                        fDpmsSavedCursorVisible { false };
+    uint8_t                     fCursorOdmVisMask { 0u };
 };
 
 #undef GARNET_FB_BASE_CLASS

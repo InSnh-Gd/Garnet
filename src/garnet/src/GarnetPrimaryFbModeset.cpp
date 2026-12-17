@@ -722,13 +722,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             // Zero console BEFORE switching ARGB8888 <-> ARGB2101010 so 0xFFxxxxxx boot logo /
             // progress bar pixels are never scanned out as red-shifted 10-bit RGB; skip repeated
             // 33 MB WC clears once already clean while DisplayPipe owns scanout.
-            if (rdna4fbprimary::should_clear_console_vram(/*geomChanged=*/false, fConsoleClean,
+            if (rdna4fbprimary::should_clear_console_vram(/*geomChanged=*/false, isConsoleCleanLocked(),
                                                           rdna4disp_is_armed())) {
                 clearConsoleVram(clearBytes);
             }
             const uint8_t fmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
-            const bool fmtIsDvi = !fActiveOutput.isDp &&
-                                  (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
+            const bool fmtIsDvi = activeOutputIsDviLocked();
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth), fmtBpc, fmtIsDvi)) {
                 rc = kIOReturnSuccess;
                 RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u fmtBpc=%u)",
@@ -1142,7 +1141,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                                               IOIndex depth,
                                                               bool forceRetrain,
                                                               bool deferPostModePolicy,
-                                                              bool *outHdrChanged) {
+                                                              bool *outHdrChanged,
+                                                              bool hdrStateChanged) {
     if (outHdrChanged) *outHdrChanged = false;
     rdna4edidmodes::DetailedTiming timing {};
     if (!rdna4fbprimary::modeForId(fModes, modeId, &timing)) {
@@ -1427,7 +1427,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
     if (needConsoleClear &&
-        rdna4fbprimary::should_clear_console_vram(geomChanged, fConsoleClean, rdna4disp_is_armed())) {
+        rdna4fbprimary::should_clear_console_vram(geomChanged, isConsoleCleanLocked(), rdna4disp_is_armed())) {
         // Clear console BEFORE switching plane depth or geometry so stale-format pixels never flash.
         clearConsoleVram(clearBytes);
     }
@@ -1455,12 +1455,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const uint8_t dpPlanBpc = prePlan.bpc ? prePlan.bpc : 8u;
         const bool dpWantHdr = rdna4fbprimary::hdr10_preconditions_met(
             fHdr10Gate, fCtaCaps, dpPlanBpc, static_cast<int32_t>(depth), fHdrRequested);
+        const bool dpHdrStateChanged = hdrStateChanged || (dpWantHdr != fHdrActive);
         const int32_t planeDepth = static_cast<int32_t>(depth);
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
             fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr,
-            allowUhbr, degradedCap, dpWantHdr ? &fHdrMeta : nullptr);
+            allowUhbr, degradedCap, dpWantHdr ? &fHdrMeta : nullptr, dpHdrStateChanged);
 
         if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
             rdna4aux::DpcdCaps postCaps {};

@@ -47,8 +47,11 @@ OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
 namespace garnet_primary_fb_internal {
 
-volatile uint32_t gSystemTransitionsBlocked { 0u };
-volatile uint32_t gPrimaryWsaaDeferred      { 0u };
+volatile uint32_t gSystemTransitionsBlocked   { 0u };
+volatile uint32_t gPrimaryWsaaDeferred        { 0u };
+volatile uint64_t gPrimaryWsaaDeferSinceNs    { 0ull };
+volatile uint32_t gPrimaryWsaaDeferTimeoutLog { 0u };
+volatile uint32_t gPrimaryConsoleDirty        { 0u };
 using LateDisplayCallbackFn = void (*)(GarnetDriver *);
 LateDisplayCallbackFn gLateDisplayCallback { nullptr };
 
@@ -248,6 +251,17 @@ bool AMDGarnetPrimaryFramebuffer::canUpgradeLinkBpcLocked() const {
         fActiveOutput.found, fActiveOutput.isDp, fHdmiCaps.valid, fHdmiCaps.isHdmi);
 }
 
+bool AMDGarnetPrimaryFramebuffer::activeOutputIsDviLocked() const {
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    const bool priorKnown = (fHdmiPrior.transport != rdna4hdmi::HdmiTransport::None);
+    const bool priorIsDvi = (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
+    const bool digIsDvi = fActiveOutput.found &&
+                          (fActiveOutput.digMode == rdna4dpms::kDigModeDviTmds);
+    return rdna4fbprimary::output_is_dvi_tmds(
+        isDp, priorKnown, priorIsDvi, digIsDvi,
+        fDpDualMode.forceDvi, fHdmiCaps.valid, fHdmiCaps.isHdmi);
+}
+
 static_assert(rdna4fbprimary::kDesktopMetalMinStage == static_cast<uint32_t>(amdgpu::BringupStage::ComputeDispatch),
               "kDesktopMetalMinStage must match BringupStage::ComputeDispatch");
 
@@ -292,13 +306,7 @@ void AMDGarnetPrimaryFramebuffer::syncAccelUnavailableLocked() {
     }
     if (rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate)) {
         rebuildModeTableLocked();
-        rdna4edidmodes::DetailedTiming tmp {};
-        if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
-            fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-        }
-        if (!rdna4fbprimary::modeForId(fModes, fHwCommittedMode, &tmp)) {
-            fHwCommittedMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-        }
+        clampModesAfterRebuildLocked();
         if (fCurrentDepth != 0 && !allow30BitLocked()) {
             fCurrentDepth = 0;
         }
@@ -324,10 +332,18 @@ void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
     if (!mem) return;
     IOMemoryMap *map = mem->map(kIOMapWriteCombineCache);
     if (!map) map = mem->map();
+    const uint64_t activePlaneBytes =
+        (fConsoleRow != 0u && fConsoleH != 0u)
+            ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
+            : fConsoleLen;
+    const bool fullClear = (len >= activePlaneBytes || len >= fConsoleLen);
+    if (fullClear && __atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) != 0xFFFFFFFFu) {
+        __atomic_store_n(&gPrimaryConsoleDirty, 0u, __ATOMIC_RELEASE);
+    }
     bool cleared = false;
     if (map && map->getVirtualAddress() && map->getLength() >= len) {
         bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(len));
-        __asm__ volatile("sfence" ::: "memory");
+        amdgpu::storeFence();
         cleared = true;
     }
     if (map) map->release();
@@ -338,14 +354,24 @@ void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
         }
         drv->release();
     }
-    if (cleared) {
-        const uint64_t activePlaneBytes =
-            (fConsoleRow != 0u && fConsoleH != 0u)
-                ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
-                : fConsoleLen;
-        if (len >= activePlaneBytes || len >= fConsoleLen) {
-            fConsoleClean = true;
-        }
+    if (cleared && fullClear) {
+        fConsoleClean = true;
+    }
+}
+
+bool AMDGarnetPrimaryFramebuffer::isConsoleCleanLocked() const {
+    if (!fConsoleClean) return false;
+    if (__atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) != 0xFFFFFFFFu &&
+        __atomic_load_n(&gPrimaryConsoleDirty, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+void AMDGarnetPrimaryFramebuffer::markConsoleDirtyLocked() {
+    fConsoleClean = false;
+    if (__atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) != 0xFFFFFFFFu) {
+        __atomic_store_n(&gPrimaryConsoleDirty, 1u, __ATOMIC_RELEASE);
     }
 }
 
@@ -503,6 +529,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fHdrActive = false;
     fHdrPayloadDirty = false;
     fConsoleClean = false;
+    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;
@@ -530,12 +557,13 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     }
     decodeEdidCapsLocked();
     rebuildModeTableLocked();
-    fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
-    fCurrentDepth = 0;
-    fWsaaState    = rdna4fbprimary::kWsaaUnaccelerated;
-    setWsaaDeferAtomic(false);
-    fWsaaTransactional       = false;
-    fWsaaDeferredModePending = false;
+    fCurrentMode              = static_cast<IODisplayModeID>(fModes.activeModeId);
+    fCurrentDepth             = 0;
+    fWsaaState                = rdna4fbprimary::kWsaaUnaccelerated;
+    __atomic_store_n(&fWsaaDeferAtomic, 0u, __ATOMIC_RELEASE);
+    fWsaaTransactional        = false;
+    fWsaaDeferredModePending  = false;
+    fWsaaDeferredGammaPending = false;
     recordHwCommittedLocked();
     publishActiveModeDimsLocked();
     IOLockUnlock(fFbLock);
@@ -559,6 +587,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         garnet_boot_deadline_disarm();
         return false;
     }
+    setWsaaDeferAtomic(false);
 
     publishEdidProperty();
     publishTimingRangeProperty();
@@ -614,17 +643,16 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
 void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
-    setWsaaDeferAtomic(false);
 
     // Detach GarnetDisplayDdc BEFORE locking fFbLock or tearing down hardware.
     detachDdcUnlocked();
 
     if (fFbLock) {
         IOLockLock(fFbLock);
-        fWsaaState = rdna4fbprimary::kWsaaUnaccelerated;
-        fWsaaTransactional = false;
-        fWsaaDeferredModePending = false;
+        resetWsaaDeferStateLocked();
         IOLockUnlock(fFbLock);
+    } else {
+        setWsaaDeferAtomic(false);
     }
 
     if (GarnetDriver *drv = retainOwnerDriver()) {
@@ -781,6 +809,16 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     }
 }
 
+void AMDGarnetPrimaryFramebuffer::clampModesAfterRebuildLocked() {
+    rdna4edidmodes::DetailedTiming tmp {};
+    if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
+        fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+    }
+    if (!rdna4fbprimary::modeForId(fModes, fHwCommittedMode, &tmp)) {
+        fHwCommittedMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+    }
+}
+
 void AMDGarnetPrimaryFramebuffer::publishActiveModeDimsLocked(IODisplayModeID modeId) {
     uint32_t timingW = fConsoleW;
     uint32_t timingH = fConsoleH;
@@ -807,17 +845,112 @@ void AMDGarnetPrimaryFramebuffer::publishActiveModeDimsLocked() {
 }
 
 void AMDGarnetPrimaryFramebuffer::recordHwCommittedLocked() {
-    fHwCommittedMode      = fCurrentMode;
-    fHwCommittedDepth     = fCurrentDepth;
-    fHwCommittedTransform = fTransform;
-    fHwCommittedVrrMode   = fVrrModeEnabled;
-    fHwCommittedHdrReq    = fHdrRequested;
+    fHwCommittedMode            = fCurrentMode;
+    fHwCommittedDepth           = fCurrentDepth;
+    fHwCommittedTransform       = fTransform;
+    fHwCommittedVrrMode         = fVrrModeEnabled;
+    fHwCommittedHdrReq          = fHdrRequested;
+    fHwCommittedHdrMetaValid    = fHdrMetaValid;
+    fHwCommittedHdrRefWhiteNits = __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE);
+    fHwCommittedHdrMeta         = fHdrMeta;
 }
 
 void AMDGarnetPrimaryFramebuffer::setWsaaDeferAtomic(bool deferred) {
     const uint32_t v = deferred ? 1u : 0u;
     __atomic_store_n(&fWsaaDeferAtomic, v, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPrimaryWsaaDeferred, v, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) != 0xFFFFFFFFu) {
+        if (deferred) {
+            const uint32_t prev = __atomic_exchange_n(&gPrimaryWsaaDeferred, 1u, __ATOMIC_ACQ_REL);
+            if (prev == 0u) {
+                __atomic_store_n(&gPrimaryWsaaDeferSinceNs, fb_now_ns(), __ATOMIC_RELEASE);
+                __atomic_store_n(&gPrimaryWsaaDeferTimeoutLog, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPrimaryWsaaDeferTimeoutLog, 0u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::resetWsaaDeferStateLocked() {
+    fWsaaState                = rdna4fbprimary::kWsaaUnaccelerated;
+    fWsaaTransactional        = false;
+    fWsaaDeferredModePending  = false;
+    fWsaaDeferredGammaPending = false;
+    setWsaaDeferAtomic(false);
+}
+
+void AMDGarnetPrimaryFramebuffer::rollbackStagedWsaaStateLocked(rdna4_agdc_port_state *outAgdc) {
+    fCurrentMode     = fHwCommittedMode;
+    fCurrentDepth    = fHwCommittedDepth;
+    fTransform       = fHwCommittedTransform;
+    __atomic_store_n(&fTransformAtomic, fHwCommittedTransform, __ATOMIC_RELEASE);
+    fVrrModeEnabled  = fHwCommittedVrrMode;
+    fVrr.osEnabled   = fVrrAttrEnabled || fVrrModeEnabled;
+    fHdrRequested    = fHwCommittedHdrReq;
+    fHdrMetaValid    = fHwCommittedHdrMetaValid;
+    fHdrMeta         = fHwCommittedHdrMeta;
+    __atomic_store_n(&fHdrRefWhiteNits, fHwCommittedHdrRefWhiteNits, __ATOMIC_RELEASE);
+    fHdrPayloadDirty = false;
+    publishActiveModeDimsLocked();
+    if (outAgdc) {
+        *outAgdc = make_primary_agdc_state(
+            fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
+            fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::publishTransformPropertiesUnlocked(uint32_t transform) {
+    uint32_t regTransform = rdna4fbprimary::kRotate0;
+    const bool haveReg = readRegistryTransformUnlocked(&regTransform);
+    if (!haveReg || regTransform != transform) {
+        setProperty("IOFBTransform", static_cast<uint64_t>(transform), 32);
+    }
+    setProperty("Garnet,RotationDeg",
+                static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(transform)), 32);
+}
+
+void AMDGarnetPrimaryFramebuffer::resetWsaaDeferForWsClose() {
+    if (!fFbLock) {
+        setWsaaDeferAtomic(false);
+        return;
+    }
+    bool wasDeferred = false;
+    bool needCursorFlush = false;
+    bool needSyncTransform = false;
+    uint32_t rolledTransform = rdna4fbprimary::kRotate0;
+    rdna4_agdc_port_state agdcSnap {};
+    IOLockLock(fFbLock);
+    wasDeferred = rdna4fbprimary::wsaa_state_is_defer(fWsaaState) ||
+                  (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u);
+    if (wasDeferred) {
+        if (fWsaaDeferredModePending) {
+            needSyncTransform = (fTransform != fHwCommittedTransform);
+            rollbackStagedWsaaStateLocked(&agdcSnap);
+            rolledTransform = fTransform;
+        }
+        needCursorFlush = !fDpmsBlanked && !garnet_primary_fb_transitions_blocked() &&
+                          (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+                          (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
+    }
+    resetWsaaDeferStateLocked();
+    IOLockUnlock(fFbLock);
+
+    if (wasDeferred) {
+        if (needSyncTransform) {
+            publishTransformPropertiesUnlocked(rolledTransform);
+        }
+        if (agdcSnap.valid) {
+            rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+        }
+        if (needCursorFlush) {
+            flushDeferredCursorAfterWsaa();
+        }
+        RDNA4LOG("primary-fb: cleared latched WSAA defer state on WindowServer disconnect");
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
@@ -1050,10 +1183,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     if (!fAccelUnavailNotified) {
         fAccelUnavailNotified = true;
         fAccelUnavailable = true;
-        fWsaaState = rdna4fbprimary::kWsaaUnaccelerated;
-        setWsaaDeferAtomic(false);
-        fWsaaTransactional = false;
-        fWsaaDeferredModePending = false;
+        resetWsaaDeferStateLocked();
         if (bootAllowed) {
             if (runtimeDegrade) {
                 fHdrRequested = false;
@@ -1063,13 +1193,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
                 fHdrRequested = false;
             }
             rebuildModeTableLocked();
-            rdna4edidmodes::DetailedTiming tmp {};
-            if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
-                fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-            }
-            if (!rdna4fbprimary::modeForId(fModes, fHwCommittedMode, &tmp)) {
-                fHwCommittedMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-            }
+            clampModesAfterRebuildLocked();
             publishActiveModeDimsLocked();
             // Runtime GPU HUNG or DisplayPipe auto-disarm drops WindowServer onto 8-bit software
             // IOFramebuffer writes; restore a 10-bit ARGB2101010 plane to 8-bit ARGB8888 immediately.
@@ -1125,13 +1249,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelAvailable(GarnetDriver *driver) {
         fAccelUnavailNotified = false;
         if (rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate)) {
             rebuildModeTableLocked();
-            rdna4edidmodes::DetailedTiming tmp {};
-            if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
-                fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-            }
-            if (!rdna4fbprimary::modeForId(fModes, fHwCommittedMode, &tmp)) {
-                fHwCommittedMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-            }
+            clampModesAfterRebuildLocked();
             publishActiveModeDimsLocked();
             shouldPublish = true;
             controllerUp = fControllerUp;
@@ -1276,37 +1394,75 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 
 IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID displayMode,
                                                                 IOIndex depth,
-                                                                bool fromWsaaFlush) {
+                                                                bool fromWsaaFlush,
+                                                                bool transitionAlreadyCounted) {
+    struct ScopedTransitionCount {
+        uint32_t *counter;
+        explicit ScopedTransitionCount(uint32_t *c, bool alreadyCounted) : counter(c) {
+            if (counter && !alreadyCounted) {
+                __atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL);
+            }
+        }
+        ~ScopedTransitionCount() {
+            if (counter) {
+                __atomic_fetch_sub(counter, 1u, __ATOMIC_ACQ_REL);
+            }
+        }
+    } transCountGuard(&fTransitionCount, transitionAlreadyCounted);
+
     if (!fFbLock) return kIOReturnNotReady;
     if (__atomic_load_n(&gSystemTransitionsBlocked, __ATOMIC_ACQUIRE) != 0u) {
+        if (fromWsaaFlush) {
+            rdna4_agdc_port_state rbAgdc {};
+            uint32_t rbTransform = rdna4fbprimary::kRotate0;
+            IOLockLock(fFbLock);
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
+            IOLockUnlock(fFbLock);
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnNotReady;
     }
 
-    __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     uint32_t regTransform = rdna4fbprimary::kRotate0;
     const bool haveRegTransform = readRegistryTransformUnlocked(&regTransform);
     IOLockLock(fFbLock);
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        rdna4_agdc_port_state rbAgdc {};
+        uint32_t rbTransform = rdna4fbprimary::kRotate0;
+        if (fromWsaaFlush) {
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
+        }
         IOLockUnlock(fFbLock);
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush) {
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnNotReady;
     }
     syncAccelUnavailableLocked();
 
     const bool allow30 = allow30BitLocked();
     if (depth != 0 && !(depth == 1 && allow30)) {
+        rdna4_agdc_port_state rbAgdc {};
+        uint32_t rbTransform = rdna4fbprimary::kRotate0;
         if (fromWsaaFlush) {
-            fCurrentMode    = fHwCommittedMode;
-            fCurrentDepth   = fHwCommittedDepth;
-            fTransform      = fHwCommittedTransform;
-            __atomic_store_n(&fTransformAtomic, fHwCommittedTransform, __ATOMIC_RELEASE);
-            fVrrModeEnabled = fHwCommittedVrrMode;
-            fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
-            fHdrRequested   = fHwCommittedHdrReq;
-            publishActiveModeDimsLocked();
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
         }
         IOLockUnlock(fFbLock);
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush) {
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnUnsupported;
     }
 
@@ -1321,18 +1477,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         static_cast<uint64_t>(px.bytesPerRow) < static_cast<uint64_t>(px.activeWidth) * 4ull ||
         planeBytes64 == 0ull || planeBytes64 > fConsoleLen ||
         static_cast<uint64_t>(px.bytesPerPlane) != planeBytes64) {
+        rdna4_agdc_port_state rbAgdc {};
+        uint32_t rbTransform = rdna4fbprimary::kRotate0;
         if (fromWsaaFlush) {
-            fCurrentMode    = fHwCommittedMode;
-            fCurrentDepth   = fHwCommittedDepth;
-            fTransform      = fHwCommittedTransform;
-            __atomic_store_n(&fTransformAtomic, fHwCommittedTransform, __ATOMIC_RELEASE);
-            fVrrModeEnabled = fHwCommittedVrrMode;
-            fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
-            fHdrRequested   = fHwCommittedHdrReq;
-            publishActiveModeDimsLocked();
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
         }
         IOLockUnlock(fFbLock);
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush) {
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnUnsupported;
     }
 
@@ -1384,7 +1541,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         if (agdcSnap.valid) {
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnSuccess;
     }
 
@@ -1396,9 +1552,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
     const bool transformChanged = (targetTransform != baseTransform);
     const bool vrrModeChanged   = (targetWantsVrr != baseVrrMode);
     const bool hdrReqChanged    = (wantHdrReq != baseHdrReq);
+    const bool hdrMetaChanged   = fromWsaaFlush &&
+                                  (fHdrMetaValid != fHwCommittedHdrMetaValid ||
+                                   memcmp(&fHdrMeta, &fHwCommittedHdrMeta, sizeof(fHdrMeta)) != 0);
 
     if (displayMode == baseMode && depth == baseDepth && !hdrReqChanged &&
-        !transformChanged && !vrrModeChanged && !fHdrPayloadDirty) {
+        !transformChanged && !vrrModeChanged && !fHdrPayloadDirty && !hdrMetaChanged) {
         fCurrentMode    = displayMode;
         fCurrentDepth   = depth;
         fTransform      = targetTransform;
@@ -1408,8 +1567,21 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         fHdrRequested   = wantHdrReq;
         recordHwCommittedLocked();
         publishActiveModeDimsLocked();
+        rdna4_agdc_port_state agdcSnap {};
+        if (fromWsaaFlush) {
+            agdcSnap = make_primary_agdc_state(
+                fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
+                fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
+                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+                desktopMetalBackedLocked());
+        }
         IOLockUnlock(fFbLock);
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush && (!haveRegTransform || regTransform != targetTransform)) {
+            publishTransformPropertiesUnlocked(targetTransform);
+        }
+        if (agdcSnap.valid) {
+            rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+        }
         return kIOReturnSuccess;
     }
 
@@ -1433,16 +1605,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
             fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
             desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
-        if (transformChanged) {
-            if (!haveRegTransform || regTransform != targetTransform) {
-                setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
-            }
-            setProperty("Garnet,RotationDeg",
-                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
+        if (transformChanged || (fromWsaaFlush && (!haveRegTransform || regTransform != targetTransform))) {
+            publishTransformPropertiesUnlocked(targetTransform);
         }
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         rdna4disp_on_mode_change();
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnSuccess;
     }
 
@@ -1458,13 +1625,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
                               px.bytesPerRow != fConsoleRow);
     const bool needLinkUpgrade = ((depth == 1 || targetIsHdr10) &&
                                   fActiveOutput.found && fLinkBpc < 10u);
+    const bool isDpOut = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
     const rdna4fbprimary::PrimaryModesetKind modesetKind =
         rdna4fbprimary::classify_primary_modeset(
             sameTiming, geomChanged, depth != baseDepth,
-            needLinkUpgrade, vrrModeChanged, fActiveOutput.found);
+            needLinkUpgrade, vrrModeChanged, fActiveOutput.found,
+            hdrReqChanged, isDpOut);
 
-    // Same physical wire timing, same console geometry, same depth, and no link-bpc or VRR
-    // transition (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode-ID switches):
+    // Same physical wire timing, same console geometry, same depth, and no link-bpc, VRR, or
+    // DP HDR10 transition (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode-ID switches):
     // skip OTG/link teardown, exclusive display lease contention, FAMS2 disarm, and SMU clock
     // mailbox calls entirely; only update mode/transform/HDR metadata and HW cursor state.
     if (modesetKind == rdna4fbprimary::PrimaryModesetKind::NoHwChange) {
@@ -1504,12 +1673,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         GarnetDriver *drv = retainOwnerDriver();
         IOLockUnlock(fFbLock);
 
-        if (transformChanged) {
-            if (!haveRegTransform || regTransform != targetTransform) {
-                setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
-            }
-            setProperty("Garnet,RotationDeg",
-                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
+        if (transformChanged || (fromWsaaFlush && (!haveRegTransform || regTransform != targetTransform))) {
+            publishTransformPropertiesUnlocked(targetTransform);
         }
         if (targetTransform != 0u) {
             suspendCursorForRotation(drv);
@@ -1528,7 +1693,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
             reprogramCursorAfterModeset();
         }
         syncHdrExitTimer();
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnSuccess;
     }
 
@@ -1541,39 +1705,41 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
 
     GarnetDriver *drv = retainOwnerDriver();
     if (!drv) {
+        rdna4_agdc_port_state rbAgdc {};
+        uint32_t rbTransform = rdna4fbprimary::kRotate0;
         if (fromWsaaFlush) {
-            fCurrentMode    = fHwCommittedMode;
-            fCurrentDepth   = fHwCommittedDepth;
-            fTransform      = fHwCommittedTransform;
-            __atomic_store_n(&fTransformAtomic, fHwCommittedTransform, __ATOMIC_RELEASE);
-            fVrrModeEnabled = fHwCommittedVrrMode;
-            fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
-            fHdrRequested   = fHwCommittedHdrReq;
-            publishActiveModeDimsLocked();
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
         }
         IOLockUnlock(fFbLock);
         syncHardwareVbl(true);
         scheduleVblTimerIfEnabled();
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush) {
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnNotReady;
     }
     if (!depthOnly && !pinUclkForModesetLocked(drv)) {
         RDNA4LOG("primary-fb: modeset refused: UCLK floor not confirmed");
+        rdna4_agdc_port_state rbAgdc {};
+        uint32_t rbTransform = rdna4fbprimary::kRotate0;
         if (fromWsaaFlush) {
-            fCurrentMode    = fHwCommittedMode;
-            fCurrentDepth   = fHwCommittedDepth;
-            fTransform      = fHwCommittedTransform;
-            __atomic_store_n(&fTransformAtomic, fHwCommittedTransform, __ATOMIC_RELEASE);
-            fVrrModeEnabled = fHwCommittedVrrMode;
-            fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
-            fHdrRequested   = fHwCommittedHdrReq;
-            publishActiveModeDimsLocked();
+            rollbackStagedWsaaStateLocked(&rbAgdc);
+            rbTransform = fTransform;
         }
         drv->release();
         IOLockUnlock(fFbLock);
         syncHardwareVbl(true);
         scheduleVblTimerIfEnabled();
-        __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+        if (fromWsaaFlush) {
+            publishTransformPropertiesUnlocked(rbTransform);
+            if (rbAgdc.valid) {
+                rdna4dcn::agdcUpdatePrimaryDisplayState(rbAgdc);
+            }
+        }
         return kIOReturnError;
     }
     if (!depthOnly && (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed)) {
@@ -1607,7 +1773,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
             rc = applyPlaneDepthOnlyLocked(depth);
         } else {
             rc = applyHardwareModeLocked(displayMode, depth, /*forceRetrain=*/false,
-                                         /*deferPostModePolicy=*/true, &modesetHdrChanged);
+                                         /*deferPostModePolicy=*/true, &modesetHdrChanged,
+                                         /*hdrStateChanged=*/hdrReqChanged);
         }
 
         if (rc == kIOReturnSuccess) {
@@ -1680,7 +1847,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         fVrr.osEnabled  = fVrrAttrEnabled || fVrrModeEnabled;
         fTransform      = prevTransform;
         __atomic_store_n(&fTransformAtomic, prevTransform, __ATOMIC_RELEASE);
+        if (fromWsaaFlush) {
+            fHdrMetaValid = fHwCommittedHdrMetaValid;
+            fHdrMeta = fHwCommittedHdrMeta;
+            __atomic_store_n(&fHdrRefWhiteNits, fHwCommittedHdrRefWhiteNits, __ATOMIC_RELEASE);
+            fHdrPayloadDirty = false;
+        }
         recordHwCommittedLocked();
+        if (fromWsaaFlush) {
+            agdcSnap = make_primary_agdc_state(
+                fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
+                fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
+                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+                desktopMetalBackedLocked());
+        }
+    } else if (fromWsaaFlush) {
+        rollbackStagedWsaaStateLocked(&agdcSnap);
     } else {
         fCurrentMode    = baseMode;
         fCurrentDepth   = baseDepth;
@@ -1696,12 +1878,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
 
     syncHardwareVbl(true, drv);
     scheduleVblTimerIfEnabled();
-    if (rc == kIOReturnSuccess && transformChanged) {
-        if (!haveRegTransform || regTransform != finalTransform) {
-            setProperty("IOFBTransform", static_cast<uint64_t>(finalTransform), 32);
+    if (rc == kIOReturnSuccess &&
+        (transformChanged || (fromWsaaFlush && (!haveRegTransform || regTransform != finalTransform)))) {
+        publishTransformPropertiesUnlocked(finalTransform);
+    } else if (rc != kIOReturnSuccess && fromWsaaFlush) {
+        publishTransformPropertiesUnlocked(finalTransform);
+        if (agdcSnap.valid) {
+            rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
-        setProperty("Garnet,RotationDeg",
-                    static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(finalTransform)), 32);
     }
     if (rc == kIOReturnSuccess && finalTransform != 0u) {
         suspendCursorForRotation(drv);
@@ -1725,7 +1909,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         syncUclkWatchdog();
         syncHdrExitTimer();
     }
-    __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     return rc;
 }
 
@@ -1854,9 +2037,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
 
     rdna4fbprimary::InstalledMode validated {};
     bool ok = false;
+    bool nativeSdr = false;
     bool desktopMetal = false;
     bool allow30 = false;
-    uint32_t consW = 0u, consH = 0u;
     uint16_t imgW = 0u, imgH = 0u;
 
     IOLockLock(fFbLock);
@@ -1906,8 +2089,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.allowVrr               = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
 
     ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
-    consW = fModes.consoleWidth;
-    consH = fModes.consoleHeight;
+    nativeSdr = ok && rdna4fbprimary::isNativeSdrMode(
+                          fModes, validated.timing.width, validated.timing.height,
+                          validated.isScaled(), validated.isRotated(), validated.isHdr10());
     imgW  = fModes.imageWidthMm;
     imgH  = fModes.imageHeightMm;
     IOLockUnlock(fFbLock);
@@ -1932,8 +2116,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
         modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
                                        kDisplayModeValidForHiResFlag |
                                        (desktopMetal ? kDisplayModeAcceleratorBackedFlag : 0u);
-        if (!validated.isScaled() && !validated.isHdr10() &&
-            validated.timing.width == consW && validated.timing.height == consH) {
+        if (nativeSdr) {
             modeDesc->info.flags |= kDisplayModeNativeFlag;
         }
         modeDesc->timingInfo.flags |= kIODetailedTimingValid;
@@ -2201,38 +2384,148 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             IOLockUnlock(fFbLock);
             return kIOReturnBadArgument;
         }
-        fWsaaState = static_cast<uint32_t>(value);
-        fWsaaTransactional = ((value & rdna4fbprimary::kWsaaTransactionalBit) != 0u);
-        const bool nowDefer = rdna4fbprimary::wsaa_state_is_defer(fWsaaState);
+        const uint32_t nextState = static_cast<uint32_t>(value);
+        const bool nextTransactional = ((value & rdna4fbprimary::kWsaaTransactionalBit) != 0u);
         const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
         const bool blocked = garnet_primary_fb_transitions_blocked();
         const bool dpmsBlanked = fDpmsBlanked;
-        const bool needFlush = (wsaaAct == rdna4fbprimary::WsaaTransitionAction::CommitFlush) &&
-                               fWsaaDeferredModePending && !dpmsBlanked && !stopping && !blocked;
-        const bool exitingDefer = (wsaaAct == rdna4fbprimary::WsaaTransitionAction::CommitFlush) &&
-                                  !dpmsBlanked && !stopping && !blocked;
-        const IODisplayModeID flushMode = fCurrentMode;
-        const IOIndex flushDepth = fCurrentDepth;
-        if (needFlush) {
-            // Keep DisplayPipe flips gated until the coalesced mode/plane/HDR10 commit finishes.
-            fWsaaDeferredModePending = false;
-            setWsaaDeferAtomic(true);
-        } else {
-            setWsaaDeferAtomic(nowDefer);
-        }
-        IOLockUnlock(fFbLock);
 
-        IOReturn rc = kIOReturnSuccess;
-        if (needFlush) {
-            rc = commitDisplayModeUnlocked(flushMode, flushDepth, /*fromWsaaFlush=*/true);
-            IOLockLock(fFbLock);
-            setWsaaDeferAtomic(rdna4fbprimary::wsaa_state_is_defer(fWsaaState));
+        if (stopping) {
+            resetWsaaDeferStateLocked();
             IOLockUnlock(fFbLock);
+            return kIOReturnNotReady;
         }
-        if (exitingDefer && rc == kIOReturnSuccess) {
+
+        if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::AbortDefer) {
+            const bool hadStagedMode = fWsaaDeferredModePending;
+            rdna4_agdc_port_state agdcSnap {};
+            uint32_t rolledTransform = fTransform;
+            if (hadStagedMode) {
+                rollbackStagedWsaaStateLocked(&agdcSnap);
+                rolledTransform = fTransform;
+            }
+            fWsaaState = nextState;
+            fWsaaTransactional = nextTransactional;
+            fWsaaDeferredModePending = false;
+            fWsaaDeferredGammaPending = false;
+            setWsaaDeferAtomic(false);
+            const bool doCursorFlush = !dpmsBlanked && !blocked;
+            IOLockUnlock(fFbLock);
+
+            if (hadStagedMode) {
+                publishTransformPropertiesUnlocked(rolledTransform);
+                if (agdcSnap.valid) {
+                    rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+                }
+            }
+            if (doCursorFlush) {
+                flushDeferredCursorAfterWsaa();
+            }
+            return kIOReturnSuccess;
+        }
+
+        if (blocked) {
+            if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::CommitFlush) {
+                // Refuse commit while system transitions are blocked without mutating
+                // fWsaaState or losing fWsaaDeferredModePending; never latch Defer.
+                setWsaaDeferAtomic(false);
+                IOLockUnlock(fFbLock);
+                return kIOReturnNotReady;
+            }
+            if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::EnterDefer ||
+                rdna4fbprimary::wsaa_state_is_defer(nextState)) {
+                setWsaaDeferAtomic(false);
+                IOLockUnlock(fFbLock);
+                return kIOReturnNotReady;
+            }
+            fWsaaState = nextState;
+            fWsaaTransactional = nextTransactional;
+            setWsaaDeferAtomic(false);
+            IOLockUnlock(fFbLock);
+            return kIOReturnSuccess;
+        }
+
+        if (wsaaAct == rdna4fbprimary::WsaaTransitionAction::CommitFlush) {
+            if (dpmsBlanked) {
+                // Display is DPMS-blanked: leave fWsaaDeferredModePending intact so DPMS wake
+                // retrains the staged mode, and release WSAA flip gating cleanly.
+                fWsaaState = nextState;
+                fWsaaTransactional = nextTransactional;
+                fWsaaDeferredGammaPending = false;
+                setWsaaDeferAtomic(false);
+                IOLockUnlock(fFbLock);
+                return kIOReturnSuccess;
+            }
+            if (fWsaaDeferredModePending) {
+                // Increment fTransitionCount before unlocking fFbLock so drainSystemTransitions()
+                // waits for the in-flight commit, and keep fWsaaState / fWsaaDeferredModePending
+                // unmutated until commitDisplayModeUnlocked() succeeds.
+                const IODisplayModeID flushMode = fCurrentMode;
+                const IOIndex flushDepth = fCurrentDepth;
+                __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+                setWsaaDeferAtomic(true);
+                IOLockUnlock(fFbLock);
+
+                const IOReturn rc = commitDisplayModeUnlocked(
+                    flushMode, flushDepth, /*fromWsaaFlush=*/true,
+                    /*transitionAlreadyCounted=*/true);
+
+                bool replayGamma = false;
+                bool doCursorFlush = false;
+                IOLockLock(fFbLock);
+                const bool nowStopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+                const bool nowBlocked = garnet_primary_fb_transitions_blocked();
+                if (nowStopping) {
+                    resetWsaaDeferStateLocked();
+                } else if (rc == kIOReturnSuccess) {
+                    fWsaaState = nextState;
+                    fWsaaTransactional = nextTransactional;
+                    fWsaaDeferredModePending = false;
+                    replayGamma = fWsaaDeferredGammaPending && !fHdrActive && !fDpmsBlanked && !nowBlocked;
+                    fWsaaDeferredGammaPending = false;
+                    setWsaaDeferAtomic(false);
+                    doCursorFlush = !fDpmsBlanked && !nowBlocked;
+                } else {
+                    // Commit failed and rolled back to fHwCommitted*: keep fWsaaState unchanged
+                    // so caller retries do not short-circuit as NoChange, while clearing the
+                    // flip gate and flushing deferred cursor so display/cursor never stall.
+                    fWsaaDeferredModePending = false;
+                    fWsaaDeferredGammaPending = false;
+                    setWsaaDeferAtomic(false);
+                    doCursorFlush = !fDpmsBlanked && !nowBlocked;
+                }
+                IOLockUnlock(fFbLock);
+
+                if (replayGamma) {
+                    syncGammaForDisplayTransition(false);
+                }
+                if (doCursorFlush) {
+                    flushDeferredCursorAfterWsaa();
+                }
+                return rc;
+            }
+
+            // Defer exit with no staged mode change: replay any staged SDR gamma and cursor.
+            fWsaaState = nextState;
+            fWsaaTransactional = nextTransactional;
+            const bool replayGamma = fWsaaDeferredGammaPending && !fHdrActive;
+            fWsaaDeferredGammaPending = false;
+            setWsaaDeferAtomic(false);
+            IOLockUnlock(fFbLock);
+
+            if (replayGamma) {
+                syncGammaForDisplayTransition(false);
+            }
             flushDeferredCursorAfterWsaa();
+            return kIOReturnSuccess;
         }
-        return rc;
+
+        // EnterDefer / ActiveOnly / NoChange (unblocked, not stopping).
+        fWsaaState = nextState;
+        fWsaaTransactional = nextTransactional;
+        setWsaaDeferAtomic(rdna4fbprimary::wsaa_state_is_defer(fWsaaState));
+        IOLockUnlock(fFbLock);
+        return kIOReturnSuccess;
     }
     IOLockUnlock(fFbLock);
 
@@ -2305,7 +2598,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             fWsaaDeferredModePending = true;
         } else {
             syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
-            fHwCommittedHdrReq = fHdrRequested;
+            fHwCommittedHdrReq          = fHdrRequested;
+            fHwCommittedHdrMetaValid    = fHdrMetaValid;
+            fHwCommittedHdrRefWhiteNits = __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE);
+            fHwCommittedHdrMeta         = fHdrMeta;
         }
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
@@ -2514,7 +2810,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             fWsaaDeferredModePending = true;
         } else {
             syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
-            fHwCommittedHdrReq = fHdrRequested;
+            fHwCommittedHdrReq          = fHdrRequested;
+            fHwCommittedHdrMetaValid    = fHdrMetaValid;
+            fHwCommittedHdrRefWhiteNits = __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE);
+            fHwCommittedHdrMeta         = fHdrMeta;
         }
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
@@ -2672,9 +2971,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setGammaTable(UInt32 channelCount, UInt32 
     gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     wsaaState = fWsaaState;
+    const bool deferGamma = rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState);
+    if (deferGamma && rdna4fbprimary::wsaa_state_is_defer(wsaaState)) {
+        fWsaaDeferredGammaPending = true;
+    }
     IOLockUnlock(fFbLock);
 
-    if (rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState)) {
+    if (deferGamma) {
+        (void)garnet::dcn::sharedDisplayGammaController().stageDeferredSdrGammaForPipes(
+            gammaPipes, gammaPipeCount, channelCount, dataCount, dataWidth, data);
         return kIOReturnSuccess;
     }
 
@@ -2725,11 +3030,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
     gammaPipeCount = activeGammaPipes(gammaPipes);
     hdrActive = fHdrActive;
     wsaaState = fWsaaState;
-    IOLockUnlock(fFbLock);
-
-    if (rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState)) {
-        return kIOReturnSuccess;
+    const bool deferGamma = rdna4fbprimary::gamma_should_noop_success(hdrActive, wsaaState);
+    if (deferGamma && rdna4fbprimary::wsaa_state_is_defer(wsaaState)) {
+        fWsaaDeferredGammaPending = true;
     }
+    IOLockUnlock(fFbLock);
 
     const dcn41_clut_entry_t *clutPtr = nullptr;
     dcn41_clut_entry_t *staging = nullptr;
@@ -2763,6 +3068,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCLUTWithEntries(IOColorEntry *colors, U
             staging[dstIdx].blue  = b;
         }
         clutPtr = staging;
+    }
+
+    if (deferGamma) {
+        (void)garnet::dcn::sharedDisplayGammaController().stageDeferredSdrClutForPipes(
+            gammaPipes, gammaPipeCount, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+        if (staging) {
+            IOFree(staging, kStagingBytes);
+        }
+        return kIOReturnSuccess;
     }
 
     dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
@@ -2876,7 +3190,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
         fWsaaDeferredModePending = true;
     } else {
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
-        fHwCommittedHdrReq = fHdrRequested;
+        fHwCommittedHdrReq          = fHdrRequested;
+        fHwCommittedHdrMetaValid    = fHdrMetaValid;
+        fHwCommittedHdrRefWhiteNits = __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE);
+        fHwCommittedHdrMeta         = fHdrMeta;
     }
     const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
         fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
@@ -3047,7 +3364,51 @@ bool garnet_primary_fb_vbl_armed() {
 }
 
 bool garnet_primary_fb_wsaa_deferred() {
-    return __atomic_load_n(&gPrimaryWsaaDeferred, __ATOMIC_ACQUIRE) != 0u;
+    if (__atomic_load_n(&gPrimaryWsaaDeferred, __ATOMIC_ACQUIRE) == 0u) {
+        return false;
+    }
+    AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
+    if (!fb) {
+        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+        return false;
+    }
+    const bool active = fb->wsaaDeferredAtomic();
+    if (!active) {
+        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+        fb->release();
+        return false;
+    }
+    const uint64_t enterNs = __atomic_load_n(&gPrimaryWsaaDeferSinceNs, __ATOMIC_ACQUIRE);
+    const uint64_t nowNs = fb_now_ns();
+    if (rdna4fbprimary::wsaa_defer_expired(true, enterNs, nowNs)) {
+        fb->clearWsaaDeferAtomicOnWatchdog();
+        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gPrimaryWsaaDeferTimeoutLog, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            RDNA4LOG("primary-fb: WSAA defer watchdog expired after %llu ms; releasing flip gate",
+                     static_cast<unsigned long long>((nowNs - enterNs) / 1000000ull));
+        }
+        fb->release();
+        return false;
+    }
+    fb->release();
+    return true;
+}
+
+void garnet_primary_fb_reset_wsaa_defer() {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        fb->resetWsaaDeferForWsClose();
+        fb->release();
+    } else {
+        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+    }
+}
+
+void garnet_primary_fb_note_console_dirty() {
+    __atomic_store_n(&gPrimaryConsoleDirty, 1u, __ATOMIC_RELEASE);
 }
 
 void garnet_primary_fb_notify_vbl(uint32_t otg) {

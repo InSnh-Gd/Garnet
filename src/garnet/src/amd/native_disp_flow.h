@@ -281,14 +281,15 @@ inline bool sysmem_md(E &e, uint64_t sm, uint64_t *smLen, uint64_t *md) {
 constexpr uint64_t kMdDrainNs = 200ull * 1000000ull;
 
 enum MdEnsure : uint32_t {
-    kMdHit           = 0u,
-    kMdFilled        = 1u,
-    kMdPrepFail      = 2u,
-    kMdFull          = 3u,
-    kMdHungRefused   = 4u,
-    kMdBadPtr        = 5u,
-    kMdSkipDisarmed  = 6u,
-    kMdNoSource      = 7u,
+    kMdHit            = 0u,
+    kMdFilled         = 1u,
+    kMdPrepFail       = 2u,
+    kMdFull           = 3u,
+    kMdHungRefused    = 4u,
+    kMdBadPtr         = 5u,
+    kMdSkipDisarmed   = 6u,
+    kMdNoSource       = 7u,
+    kMdSkipTransition = 8u,
 };
 
 enum MdNote : uint32_t {
@@ -640,6 +641,8 @@ inline bool submit_expects_direct_vram_flip(E &e, uint64_t pipe, uint64_t surf, 
 template <class E>
 inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     if (!e.armed()) return kMdSkipDisarmed;
+    // Skip BO prepare and VRAM->SysMem pageoffs while a modeset or WSAA Defer holds flips.
+    if (e.transition_busy(pipe)) return kMdSkipTransition;
     uint64_t surf = 0ull, res = 0ull, sm = 0ull, smLen = 0ull, md = 0ull;
     if (plane0_locate(e, txn, &surf, &res) != 0u) return kMdNoSource;
     bool producerBusy = false;
@@ -943,6 +946,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 DispPipeHwFlow hw2 {};
                 if (!e.pipe_hw_info(pipe, &hw2) || !hw2.ready || hw2.transitionBusy ||
                     hw2.nHubps == 0u) {
+                    if (hw2.transitionBusy) hw.transitionBusy = true;
                     canCommit = false;
                 } else {
                     hw = hw2;
@@ -1006,6 +1010,16 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         }
         if (gotBo && bo.boToken != 0ull) {
             e.release_scanout_bo(bo.boToken, false);
+        }
+        // If a modeset or WSAA Defer flipped transitionBusy 0->1 mid-call, return
+        // kPfTransition without beginning a fallback restore so the live scanout BO
+        // and gDispVramFlipOwned are not orphaned.
+        if ((gotHw && hw.transitionBusy) || e.transition_busy(pipe)) {
+            if (rel.count != 0u) {
+                release_flip_batch(e, rel, false);
+                e.notify_flip_waiters();
+            }
+            return kPfTransition;
         }
         uint32_t holdStartFrame = 0u;
         const bool hasHoldFrame =
@@ -1226,6 +1240,7 @@ inline bool ws_client_closed_flow(E &e, bool closingIsWsSession) {
         flip_teardown_flow(e, /*restoreHw=*/!hung, /*syncRelease=*/!hung, /*leak=*/hung);
         mdc_teardown(e);
         e.clear_pipes_active();
+        e.reset_primary_wsaa_defer();
         guard_reset(e.guard());
         reload_shut(e.rw());
         mode_change_shut(e.mc());
