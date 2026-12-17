@@ -59,10 +59,10 @@ mkdir -p "$pgo_dir"
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 off 0
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 generate 0
 expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 1 "" 0
-expect_fail "xlate.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
-: > "$pgo_dir/xlate.profdata"
-expect_fail "xlate.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
-printf 'profdata\n' > "$pgo_dir/xlate.profdata"
+expect_fail "m2vrt.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
+: > "$pgo_dir/m2vrt.profdata"
+expect_fail "m2vrt.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
+printf 'profdata\n' > "$pgo_dir/m2vrt.profdata"
 verify_release_pgo_profdata 1 use "$pgo_dir" 0
 verify_release_pgo_profdata 1 off "" 1
 

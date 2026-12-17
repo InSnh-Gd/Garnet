@@ -311,7 +311,7 @@ def validate_version_direct(repo_root: Path) -> CheckResult:
         header_checks = (
             ("metal_ops", ("shared/abi/garnet_metal_ops.h", "src/garnet/src/GarnetMetalOps.h"), "GARNET_METAL_ABI"),
             ("display_ops", ("shared/abi/garnet_display_ops.h", "src/garnet/src/GarnetDisplayOps.h"), "GARNET_DISP_ABI"),
-            ("xlate_v4", ("userspace/metal/garnet_xlate_v4.h", "src/garnet-metal/garnet_xlate_v4.h"), "RDNA4X_V4_ABI_VERSION"),
+            ("xlate_v4", ("src/garnet-metal/garnet_m2vrt_bind.h",), "RDNA4X_V4_ABI_VERSION"),
             ("fx_plugin", ("sdk/include/garnet_plugin_v1.h",), "GARNET_PLUGIN_ABI_V1"),
         )
         for key, paths, macro in header_checks:

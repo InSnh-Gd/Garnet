@@ -494,7 +494,7 @@ verify_vadriver_layout() {  # $1 bundle, $2 label
     verify_bundle_identity "$bundle" "$VADRIVER_BUNDLE_ID" "$VADRIVER_EXECUTABLE" "$label"
     links=$(find "$bundle" -type l -print)
     [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
-    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
     [ -z "$dup" ] || fail "$label must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
 }
 verify_zink_gl_bundle_layout() {  # $1 bundle, $2 label
@@ -503,7 +503,7 @@ verify_zink_gl_bundle_layout() {  # $1 bundle, $2 label
     verify_bundle_identity "$bundle" "$ZINK_GL_BUNDLE_ID" "$ZINK_GL_EXECUTABLE" "$label"
     links=$(find "$bundle" -type l -print)
     [ -z "$links" ] || fail "$label must not contain symbolic links: $links"
-    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    dup=$(find "$bundle" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
     [ -z "$dup" ] || fail "$label must load shared /Library/Vulkan/lib instead of bundling duplicate dylib: $dup"
     [ -d "$bundle/Contents/Resources" ] && [ ! -L "$bundle/Contents/Resources" ] \
         || fail "$label missing Contents/Resources directory"

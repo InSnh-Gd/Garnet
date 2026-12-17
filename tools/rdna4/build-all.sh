@@ -190,8 +190,8 @@ verify_release_pgo_profdata() {
     local release_mode=$1 pgo_mode=$2 pgo_dir=${3:-} allow_no=${4:-0}
     if [ "$release_mode" = 1 ] && [ "$allow_no" != 1 ]; then
         [ "$pgo_mode" = use ] || fail "RDNA4_RELEASE=1 requires GARNET_PGO=use"
-        [ -n "$pgo_dir" ] && [ -s "$pgo_dir/xlate.profdata" ] \
-            || fail "RDNA4_RELEASE=1 with GARNET_PGO=use requires non-empty GARNET_PGO_DIR/xlate.profdata (got ${pgo_dir:-<unset>})"
+        [ -n "$pgo_dir" ] && [ -s "$pgo_dir/m2vrt.profdata" ] \
+            || fail "RDNA4_RELEASE=1 with GARNET_PGO=use requires non-empty GARNET_PGO_DIR/m2vrt.profdata (got ${pgo_dir:-<unset>})"
     fi
 }
 verify_release_fsr3_policy() {
@@ -232,17 +232,16 @@ if not abi_m or not wmma_m:
 abi = int(abi_m.group(1))
 wmma = int(wmma_m.group(1))
 if m2v_src:
-    m2v_hdr = m2v_src / "crates/garnetxlate/garnetxlate.h"
+    m2v_hdr = m2v_src / "crates/garnet-m2vrt/garnet_m2vrt.h"
     if m2v_hdr.is_file():
         m_abi = re.search(
-            r"^#define\s+GARNETX_ABI_VERSION\s+(\d+)u?",
+            r"^#define\s+GM2VRT_ABI_VERSION\s+(\d+)u?",
             m2v_hdr.read_text(encoding="utf-8"),
             re.M,
         )
-        if m_abi and int(m_abi.group(1)) != abi:
-            raise SystemExit(
-                f"GARNETX_ABI_VERSION ({m_abi.group(1)}) != RDNA4X_V4_ABI_VERSION ({abi})"
-            )
+        if not m_abi or int(m_abi.group(1)) != 2:
+            got = m_abi.group(1) if m_abi else "missing"
+            raise SystemExit(f"GM2VRT_ABI_VERSION ({got}) != 2")
     wmma_rs = m2v_src / "crates/garnet-wmma-spv/src/lib.rs"
     if wmma_rs.is_file():
         m_wmma = re.search(
@@ -401,7 +400,7 @@ verify_va_gva_bundle_layout() {
         || fail "GarnetVADriver.bundle missing regular executable: $bundle_dir"
     links=$(find "$bundle_dir" -type l -print)
     [ -z "$links" ] || fail "GarnetVADriver.bundle must not contain symlinks: $links"
-    dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
     [ -z "$dup" ] || fail "GarnetVADriver.bundle must load shared GarnetMetal.bundle RADV instead of bundling duplicate dylib: $dup"
 }
 resolve_zink_gallium_dylib() {
@@ -549,6 +548,7 @@ verify_metal_bundle_dylib_paths() {
                     fail "Build-host /Users/ path in LC_LOAD_DYLIB of $bin: $dep"
                     ;;
                 @rpath/*|@loader_path/*) ;;
+                */libgarnet_m2vrt.dylib|libgarnet_m2vrt.dylib|\
                 */libgarnetxlate.dylib|libgarnetxlate.dylib|\
                 */libvulkan_radeon.dylib|libvulkan_radeon.dylib|\
                 */libgarnetvt.dylib|libgarnetvt.dylib|\
@@ -797,7 +797,7 @@ EOF
     metal_chk="${work}${mock_home}/GarnetMetal.bundle"
     mkdir -p "$metal_chk/Contents/MacOS" "$metal_chk/Contents/Resources"
     : > "$metal_chk/Contents/MacOS/GarnetMetal"
-    : > "$metal_chk/Contents/Resources/libgarnetxlate.dylib"
+    : > "$metal_chk/Contents/Resources/libgarnet_m2vrt.dylib"
     : > "$metal_chk/Contents/Resources/libvulkan_radeon.dylib"
     cat > "$work/mock-otool" <<'EOF'
 #!/bin/sh
@@ -805,14 +805,14 @@ mode=$1 target=$2 base=$(basename "$target")
 printf '%s:\n' "$target"
 if [ "$mode" = -D ]; then
     case "$base" in
-        libgarnetxlate.dylib) printf '%s\n' "${MOCK_XLATE_ID:-@rpath/libgarnetxlate.dylib}" ;;
+        libgarnet_m2vrt.dylib) printf '%s\n' "${MOCK_M2VRT_ID:-@rpath/libgarnet_m2vrt.dylib}" ;;
         *.dylib) printf '@rpath/%s\n' "$base" ;;
     esac
 else
     case "$base" in
         GarnetMetal)
             printf '\t@rpath/libvulkan_radeon.dylib (compatibility version 0.0.0)\n'
-            printf '\t%s (compatibility version 0.0.0)\n' "${MOCK_XLATE_DEP:-@rpath/libgarnetxlate.dylib}"
+            printf '\t%s (compatibility version 0.0.0)\n' "${MOCK_M2VRT_DEP:-@rpath/libgarnet_m2vrt.dylib}"
             printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n'
             ;;
         *.dylib)
@@ -823,17 +823,17 @@ fi
 EOF
     chmod 755 "$work/mock-otool"
     OTOOL="$work/mock-otool" verify_metal_bundle_dylib_paths "$metal_chk"
-    if (OTOOL="$work/mock-otool" MOCK_XLATE_ID="${mock_home}/target/release/libgarnetxlate.dylib" \
+    if (OTOOL="$work/mock-otool" MOCK_M2VRT_ID="${mock_home}/target/release/libgarnet_m2vrt.dylib" \
         verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
         fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_ID_DYLIB'
     fi
-    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="${mock_home}/target/release/libgarnetxlate.dylib" \
+    if (OTOOL="$work/mock-otool" MOCK_M2VRT_DEP="${mock_home}/target/release/libgarnet_m2vrt.dylib" \
         verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
         fail 'verify_metal_bundle_dylib_paths accepted /Users/ LC_LOAD_DYLIB'
     fi
-    if (OTOOL="$work/mock-otool" MOCK_XLATE_DEP="target/release/libgarnetxlate.dylib" \
+    if (OTOOL="$work/mock-otool" MOCK_M2VRT_DEP="target/release/libgarnet_m2vrt.dylib" \
         verify_metal_bundle_dylib_paths "$metal_chk") >/dev/null 2>&1; then
-        fail 'verify_metal_bundle_dylib_paths accepted non-@rpath libgarnetxlate.dylib'
+        fail 'verify_metal_bundle_dylib_paths accepted non-@rpath libgarnet_m2vrt.dylib'
     fi
     printf 'build-all metal dylib-path gate self-check passed\n'
     if (verify_release_amfianchor_policy 1 /ca "" 0) >/dev/null 2>&1; then
@@ -977,11 +977,15 @@ if [ -n "${GARNET_MESA_SRC:-}" ]; then
         dep_checkout "$GARNET_MESA_SRC" "$MESA_COMMIT"
     fi
 fi
+if [ -n "${GARNET_M2VRT_LIB:-}" ]; then
+    GARNET_XLATE_LIB="$GARNET_M2VRT_LIB"
+fi
 if [ -n "${GARNET_XLATE_LIB:-}" ]; then
-    require_file GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
+    require_file GARNET_M2VRT_LIB "$GARNET_XLATE_LIB"
     GARNET_XLATE_LIB=$(absolute_file "$GARNET_XLATE_LIB")
+    GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
 else
-    require_dir 'GARNET_M2V_SRC (or set GARNET_XLATE_LIB)' "${GARNET_M2V_SRC:-}"
+    require_dir 'GARNET_M2V_SRC (or set GARNET_M2VRT_LIB)' "${GARNET_M2V_SRC:-}"
     GARNET_M2V_SRC=$(cd "$GARNET_M2V_SRC" && pwd -P)
 fi
 if [ -z "${RDNA4_VK_INC:-}" ]; then
@@ -1186,7 +1190,7 @@ while IFS= read -r meta_file; do
 done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json')
 if [ "$metal_meta_count" -gt 0 ]; then
     read -r expected_spv_abi expected_spv_wmma < <(
-        resolve_xlate_expected_versions "$repo/src/garnet-metal/garnet_xlate_v4.h" "${GARNET_M2V_SRC:-}"
+        resolve_xlate_expected_versions "$repo/src/garnet-metal/garnet_m2vrt_bind.h" "${GARNET_M2V_SRC:-}"
     ) || fail 'cannot resolve expected translator ABI/WMMA versions for spvcache validation'
     verify_spvcache_metadata "$RDNA4_RELEASE" "$metal_cache" "$expected_spv_abi" "$expected_spv_wmma"
 fi
@@ -1234,10 +1238,11 @@ if [ -z "${GARNET_XLATE_LIB:-}" ]; then
         GARNET_LTO_MODE="$GARNET_LTO_MODE" \
         GARNET_PGO="$GARNET_PGO" \
         GARNET_PGO_DIR="${GARNET_PGO_DIR:-}" \
-        bash "$repo/tools/rdna4/build-xlate.sh" "$GARNET_M2V_SRC" "$work/xlate")
+        bash "$repo/tools/rdna4/build-m2vrt.sh" "$GARNET_M2V_SRC" "$work/m2vrt")
 else
-    bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
+    bash "$repo/tools/rdna4/m2vrt-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
 fi
+GARNET_M2VRT_LIB="$GARNET_XLATE_LIB"
 if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
     && { [ "$RDNA4_RELEASE" = 1 ] || [ "${GARNET_BUILD_VT:-}" = 1 ]; } \
     && [ -f "$repo/src/garnet-vt/Makefile" ]; then
@@ -1394,7 +1399,7 @@ if [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_BUILD_UUID" = "00000000000000000000000
 fi
 export GARNET_BUILD_UUID
 
-export GARNET_RADV_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WORK GARNET_FFX_SDK GARNET_FSR3_SHADERS
+export GARNET_RADV_LIB GARNET_M2VRT_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WORK GARNET_FFX_SDK GARNET_FSR3_SHADERS
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" \
     "GARNET_BUILD_UUID=$GARNET_BUILD_UUID" "RDNA4_RELEASE=$RDNA4_RELEASE" >&2
 if [ "$GARNET_BUILD_HDAU" = 1 ]; then
@@ -1671,7 +1676,9 @@ tar -xf "$payload/GarnetMetal.bundle.tar" -C "$extracted"
 bundle="$extracted/GarnetMetal.bundle"
 check_identity "$bundle" org.garnet.metal GarnetMetal
 require_file 'Bundled RADV' "$bundle/Contents/Resources/libvulkan_radeon.dylib"
-require_file 'Bundled XLATE' "$bundle/Contents/Resources/libgarnetxlate.dylib"
+require_file 'Bundled M2VRT' "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
+[ ! -e "$bundle/Contents/Resources/libgarnetxlate.dylib" ] && [ ! -L "$bundle/Contents/Resources/libgarnetxlate.dylib" ] \
+    || fail 'Forbidden retired libgarnetxlate.dylib found inside GarnetMetal.bundle'
 require_dir 'Bundled Metal shader cache' "$bundle/Contents/Resources/spvcache"
 bundle_spv_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.spv' | wc -l | tr -d ' ')
 bundle_meta_count=$(find "$bundle/Contents/Resources/spvcache" -maxdepth 1 -type f -name '*.meta.json' | wc -l | tr -d ' ')
@@ -1770,17 +1777,17 @@ else
     codesign --force --sign - "$work/signed-ref/libvulkan_radeon.dylib"
     cmp -s "$work/signed-ref/libvulkan_radeon.dylib" "$bundle/Contents/Resources/libvulkan_radeon.dylib" \
         || fail 'Bundled RADV differs from ad-hoc signed GARNET_RADV_LIB'
-    cp "$GARNET_XLATE_LIB" "$work/signed-ref/libgarnetxlate.dylib"
-    normalize_dylib_install_name "$work/signed-ref/libgarnetxlate.dylib"
-    codesign --force --sign - "$work/signed-ref/libgarnetxlate.dylib"
-    cmp -s "$work/signed-ref/libgarnetxlate.dylib" "$bundle/Contents/Resources/libgarnetxlate.dylib" \
-        || fail 'Bundled XLATE differs from ad-hoc signed GARNET_XLATE_LIB'
+    cp "$GARNET_M2VRT_LIB" "$work/signed-ref/libgarnet_m2vrt.dylib"
+    normalize_dylib_install_name "$work/signed-ref/libgarnet_m2vrt.dylib"
+    codesign --force --sign - "$work/signed-ref/libgarnet_m2vrt.dylib"
+    cmp -s "$work/signed-ref/libgarnet_m2vrt.dylib" "$bundle/Contents/Resources/libgarnet_m2vrt.dylib" \
+        || fail 'Bundled M2VRT differs from ad-hoc signed GARNET_M2VRT_LIB'
 fi
 record_input OUTPUT_METAL_BUNDLE "$payload/GarnetMetal.bundle.tar"
 record_input OUTPUT_METAL_EXECUTABLE "$bundle/Contents/MacOS/GarnetMetal"
 record_input OUTPUT_METAL_INFO "$bundle/Contents/Info.plist"
 record_input OUTPUT_METAL_RADV "$bundle/Contents/Resources/libvulkan_radeon.dylib"
-record_input OUTPUT_METAL_XLATE "$bundle/Contents/Resources/libgarnetxlate.dylib"
+record_input OUTPUT_METAL_M2VRT "$bundle/Contents/Resources/libgarnet_m2vrt.dylib"
 if [ -d "$bundle/Contents/Resources/spvcache" ]; then
     record_input OUTPUT_METAL_SPVCACHE "$bundle/Contents/Resources/spvcache"
 fi

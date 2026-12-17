@@ -59,7 +59,7 @@ def make_fixture_repo(root: Path, ver_data: dict, mesa_sha: str = "a" * 40) -> N
         f"#define GARNET_DISP_ABI {abi['display_ops']}u\n", encoding="utf-8"
     )
     (root / "src/garnet-metal").mkdir(parents=True, exist_ok=True)
-    (root / "src/garnet-metal/garnet_xlate_v4.h").write_text(
+    (root / "src/garnet-metal/garnet_m2vrt_bind.h").write_text(
         f"#define RDNA4X_V4_ABI_VERSION {abi['xlate_v4']}u\n", encoding="utf-8"
     )
     (root / "sdk/include").mkdir(parents=True, exist_ok=True)

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Build the x86_64 ABI v4 translator (pure-Rust metal2vulkan, zero LLVM/GPUCompiler).
+# Build the x86_64 libgarnet_m2vrt.dylib runtime (pure-Rust metal2vulkan-runtime, ABI v2, zero LLVM/GPUCompiler).
 # Prints the dylib path.
 #
 # Optimization env vars:
 #   GARNET_OPT_BASELINE=0|1       Disable x86-64-v3, LTO, and PGO for A/B baseline builds.
 #   GARNET_LTO_MODE=thin|fat|off  Default: thin (fat auto-capped to thin if host RAM < 24 GiB).
 #   GARNET_PGO=off|generate|use   Default: off. Requires GARNET_PGO_DIR when generate|use.
-#   GARNET_PGO_DIR=<dir>          Directory holding profraw/ and xlate.profdata (outside repo).
+#   GARNET_PGO_DIR=<dir>          Directory holding profraw/ and m2vrt.profdata (outside repo).
 #   GARNET_DRY_RUN=0|1            Validate config/flags and print resolved build env without compiling.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -16,7 +16,7 @@ dep_reject_retired
 case "$#" in
     1) SRC=${GARNET_M2V_SRC:?set GARNET_M2V_SRC}; OUT=$1 ;;
     2) SRC=$1; OUT=$2 ;;
-    *) dep_fail 'usage: build-xlate.sh [M2V_SRC] OUT_DIR' ;;
+    *) dep_fail 'usage: build-m2vrt.sh [M2V_SRC] OUT_DIR' ;;
 esac
 
 DRY_RUN="${GARNET_DRY_RUN:-0}"
@@ -58,14 +58,14 @@ if [ "$PGO_MODE" != "off" ]; then
     # Ensure rustc-matched llvm-tools is installed for both generate and use stages.
     LLVM_PROFDATA=$(find_rustc_llvm_profdata)
     if [ "$PGO_MODE" = "use" ]; then
-        PROFDATA_FILE="$PGO_DIR/xlate.profdata"
+        PROFDATA_FILE="$PGO_DIR/m2vrt.profdata"
         [ -s "$PROFDATA_FILE" ] || dep_fail \
-            "GARNET_PGO=use requires non-empty $PROFDATA_FILE (run tools/rdna4/train-pgo-xlate.sh first)"
+            "GARNET_PGO=use requires non-empty $PROFDATA_FILE (run tools/rdna4/train-pgo-m2vrt.sh first)"
     fi
 fi
 
 # Target-scoped rustflags only (never global RUSTFLAGS, which would also affect build scripts/proc-macros).
-# -dead_strip_dylibs drops unused Rust std transitive dylibs (e.g. libiconv.2.dylib) so xlate-guard stays strict.
+# -dead_strip_dylibs drops unused Rust std transitive dylibs (e.g. libiconv.2.dylib) so m2vrt-guard stays strict.
 TARGET_RUSTFLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs"
 if [ "$BASELINE" != "1" ]; then
     TARGET_RUSTFLAGS="-C target-cpu=x86-64-v3 ${TARGET_RUSTFLAGS}"
@@ -110,14 +110,8 @@ if [ "$PGO_MODE" = "generate" ]; then
 fi
 M2VRT_CRATE="garnet-m2vrt"
 M2VRT_LIB_NAME="libgarnet_m2vrt.dylib"
-GUARD_ABI="m2vrt"
-if [ ! -f "$SRC/crates/garnet-m2vrt/garnet_m2vrt.h" ]; then
-    [ -f "$SRC/crates/garnetxlate/garnetxlate.h" ] || \
-        dep_fail "garnet-m2vrt checkout required (missing crates/garnet-m2vrt/garnet_m2vrt.h under $SRC)"
-    M2VRT_CRATE="garnetxlate"
-    M2VRT_LIB_NAME="libgarnetxlate.dylib"
-    GUARD_ABI="4"
-fi
+[ -f "$SRC/crates/garnet-m2vrt/garnet_m2vrt.h" ] || \
+    dep_fail "garnet-m2vrt checkout required (missing crates/garnet-m2vrt/garnet_m2vrt.h under $SRC)"
 rustc_ver=$(rustc --version | awk '{print $2}')
 rustc_maj=${rustc_ver%%.*}
 rustc_rest=${rustc_ver#*.}
@@ -153,6 +147,6 @@ LIB="$OUT/target/x86_64-apple-darwin/release/$M2VRT_LIB_NAME"
 [ "$(lipo -archs "$LIB")" = x86_64 ] || dep_fail "$LIB is not thin x86_64"
 install_name_tool -id "@rpath/$M2VRT_LIB_NAME" "$LIB"
 dep_write_rev "$LIB" metal2vulkan
-bash "$repo/tools/rdna4/xlate-guard.sh" verify --abi "$GUARD_ABI" "$repo" "$LIB"
+bash "$repo/tools/rdna4/m2vrt-guard.sh" verify "$repo" "$LIB"
 garnet_opt_report_binary "$M2VRT_LIB_NAME" "$LIB" "$LTO_MODE" "$PGO_MODE"
 echo "$LIB"

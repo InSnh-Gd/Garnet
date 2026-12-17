@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../.." && pwd -P)
-guard="$repo/tools/rdna4/xlate-guard.sh"
-work=$(mktemp -d "${TMPDIR:-/tmp}/xlate-guard-test.XXXXXX")
+guard="$repo/tools/rdna4/m2vrt-guard.sh"
+work=$(mktemp -d "${TMPDIR:-/tmp}/m2vrt-guard-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 lib="$work/libgarnet_m2vrt.dylib"
 case $(uname -s) in
@@ -10,22 +10,31 @@ case $(uname -s) in
     *) shared=(-shared -fPIC) ;;
 esac
 
-# Generate stub exports covering every gm2vrt_* and garnetx_* symbol loaded by GarnetMetal.
+# Generate stub exports covering every pure gm2vrt_* symbol loaded by GarnetMetal.
 {
     {
         grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_loader.h" | tr -d '"'
-        grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_bind.h" \
-            | grep -oE 'garnetx_[A-Za-z0-9_]+'
+        grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_bind.h" | tr -d '"'
     } | sort -u | \
     while IFS= read -r sym; do
         if [ "$sym" = "gm2vrt_compute_plan_threads" ]; then
             printf '#ifndef OMIT_COMPUTE_PLAN\nvoid %s(void) {}\n#endif\n' "$sym"
-        elif [ "$sym" = "garnetx_v4_translate_render" ]; then
+        elif [ "$sym" = "gm2vrt_shader_translate_render" ]; then
             printf '#ifndef OMIT_TRANSLATE_RENDER\nvoid %s(void) {}\n#endif\n' "$sym"
+        elif [ "$sym" = "gm2vrt_pipeline_compile_render" ]; then
+            printf '#ifndef OMIT_PIPELINE_RENDER\nvoid %s(void) {}\n#endif\n' "$sym"
         else
             printf 'void %s(void) {}\n' "$sym"
         fi
     done
+    cat <<'C'
+#ifdef INCLUDE_RETIRED_GARNETX
+void garnetx_abi_version(void) {}
+#endif
+#ifdef INCLUDE_RETIRED_GARNETX_V4
+void garnetx_v4_translate_stage(void) {}
+#endif
+C
 } > "$work/exports.c"
 
 build() { "${CC:-clang}" "${shared[@]}" "$@" "$work/exports.c" -o "$lib"; }
@@ -46,15 +55,19 @@ reject 'freshness'
 stamp metal2vulkan "$pin" 0
 verify
 bash "$guard" verify --abi m2vrt "$repo" "$lib"
-if bash "$guard" verify --abi 3 "$repo" "$lib" > "$work/output" 2>&1; then
-    printf 'expected failure: --abi 3 rejected\n' >&2; exit 1
-fi
-grep -F 'ABI v3 is removed' "$work/output" >/dev/null || { cat "$work/output" >&2; exit 1; }
+for retired_abi in 3 4 5; do
+    if bash "$guard" verify --abi "$retired_abi" "$repo" "$lib" > "$work/output" 2>&1; then
+        printf 'expected failure: --abi %s rejected\n' "$retired_abi" >&2; exit 1
+    fi
+    grep -F 'legacy xlate ABI v3/v4/v5 is removed' "$work/output" >/dev/null || { cat "$work/output" >&2; exit 1; }
+done
 stamp mesa "$pin" 0
 reject 'freshness'
 stamp metal2vulkan 0000000000000000000000000000000000000000 0
 reject 'freshness'
 GARNET_ALLOW_STALE_XLATE=1 verify 2> "$work/output"
+grep -F 'WARNING' "$work/output" >/dev/null
+GARNET_ALLOW_STALE_M2VRT=1 verify 2> "$work/output"
 grep -F 'WARNING' "$work/output" >/dev/null
 
 stamp metal2vulkan "$pin" 0
@@ -62,7 +75,15 @@ RDNA4_ALLOW_STALE_XLATE=1 reject 'use GARNET_ALLOW_STALE_XLATE'
 build -DOMIT_COMPUTE_PLAN
 GARNET_ALLOW_STALE_XLATE=1 reject 'gm2vrt_compute_plan_threads'
 build -DOMIT_TRANSLATE_RENDER
-GARNET_ALLOW_STALE_XLATE=1 reject 'garnetx_v4_translate_render'
+GARNET_ALLOW_STALE_XLATE=1 reject 'gm2vrt_shader_translate_render'
+build -DOMIT_PIPELINE_RENDER
+GARNET_ALLOW_STALE_XLATE=1 reject 'gm2vrt_pipeline_compile_render'
+
+# Forbidden retired garnetx_* exports must fail closed even when all gm2vrt_* symbols exist.
+build -DINCLUDE_RETIRED_GARNETX
+reject 'forbidden retired garnetx_* export(s)'
+build -DINCLUDE_RETIRED_GARNETX_V4
+reject 'forbidden retired garnetx_* export(s)'
 
 # Synthetic header checks dynamic dlsym derivation for m2vrt.
 synth="$work/synth"
@@ -86,14 +107,14 @@ C
 build
 bash "$guard" verify "$synth" "$lib"
 
-# Legacy v3-only dylib must fail verification (missing gm2vrt exports).
-cat > "$work/exports_v3.c" <<'C'
+# Legacy garnetx_*-only dylib must fail verification (missing gm2vrt exports).
+cat > "$work/exports_legacy.c" <<'C'
 void garnetx_abi_version(void) {}
 void garnetx_free(void) {}
 void garnetx_translate(void) {}
 void garnetx_translate_stage3(void) {}
 C
-"${CC:-clang}" "${shared[@]}" "$work/exports_v3.c" -o "$lib"
+"${CC:-clang}" "${shared[@]}" "$work/exports_legacy.c" -o "$lib"
 stamp metal2vulkan "$pin" 0
 reject 'gm2vrt_abi_version'
-printf 'xlate-guard-test: 12 checks passed\n'
+printf 'm2vrt-guard-test: 17 checks passed\n'

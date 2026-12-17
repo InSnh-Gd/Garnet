@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared optimization policy and build metrics helper for Garnet userspace builds.
-# Compatible with both Bash 3.2 and zsh (sourced by build-xlate.sh, build-radv.sh,
+# Compatible with both Bash 3.2 and zsh (sourced by build-m2vrt.sh, build-radv.sh,
 # build-native-tools.sh, and src/garnet-metal/build.sh).
 
 garnet_opt_is_baseline() {

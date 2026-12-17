@@ -146,21 +146,26 @@ RADV on GFX12 advertises hardware shader/graphics capabilities (`VK_KHR_shader_f
 
 ---
 
-## 8. Roadmap: Complete ABI v5 `garnetxlate` Bridge, Then Cut Over to `metal2vulkan-runtime` in `0.3.0`
+## 8. Cut Over `GarnetMetal` to Pure `gm2vrt_*` ABI v2 (`libgarnet_m2vrt.dylib`) and Purge `xlate`/`garnetx_*`
 
-- **Status**: Accepted
-- **Date**: 2026-12-11
-- **Repos**: `Garnet` (`src/garnet-metal/`), `metal2vulkan` (`crates/garnetxlate/`, `crates/metal2vulkan-runtime/`)
+- **Status**: Accepted and Implemented (`0.3.0`, live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-17 (supersedes 2026-12-11 ABI v5 roadmap)
+- **Repos**: `Garnet` (`src/garnet-metal/{garnet_m2vrt.h,garnet_m2vrt_loader.h,garnet_m2vrt_bind.h,core/gm_shader_cache.{h,c}}`, `tools/rdna4/{build-m2vrt.sh,m2vrt-guard.sh,train-pgo-m2vrt.sh,check-dep-abi.py,native/native-bundle-check.m}`), `metal2vulkan` (`crates/garnet-m2vrt/`)
 
 ### Context
-ABI v4 exposed single-stage and simplified render-pair entry points, leaving gaps in full `RenderPipelineDescriptor` (per-attachment blend/write masks, OpenGL-on-Metal private SPI), `TileRenderPipelineDescriptor`, cross-stage linked `MeshPipelineDescriptor`, and runtime `VariantKey` specializations while `GarnetMetal` still owns bespoke descriptor binding and pipeline state orchestration.
+During `0.2.x`, `GarnetMetal` relied on separate `garnetx_*` ABI v4/v5 dynamic loaders (`libgarnetxlate.dylib`) alongside the newer `gm2vrt_*` runtime API, leaving compatibility shims (`garnet_xlate.h`, `garnet_hotswap.h`), duplicate symbol namespaces, and dead legacy v1/v3 replay tests.
 
 ### Decision
-1. **Short-term bridge (`0.2.7` / ABI v5)**: Extend `garnetxlate` with coexistence-safe `garnetx_v5_*` APIs (`GarnetxV5DeviceProfile` with `feature_flags_hi`, full render/tile/mesh descriptors, and a JSON `VariantKey` specialization channel) so `GarnetMetal` reaches full `metal2vulkan` parity without C ABI churn.
-2. **`0.3.0` end-state**: Migrate `GarnetMetal` from bespoke ABI v4/v5 FFI shims and hand-written descriptor/pipeline binding code onto upstream `metal2vulkan-runtime`, retiring the transitional bridge layers tracked in `docs/decisions/legacy-retirement.md`.
+1. **Unified Pure `gm2vrt_*` ABI v2 Contract (`GM2VRT_ABI_VERSION == 2u`)**:
+   - Resolve all 94 runtime symbols (`garnet_m2vrt_loader.h`) and all 24 migrated shader/AIR/descriptor/RT/pipeline compiler symbols plus `gm2vrt_abi_version` and `gm2vrt_bytes_free` (`garnet_m2vrt_bind.h`) exclusively from `libgarnet_m2vrt.dylib`.
+   - Verify `gm2vrt_abi_version() == 2u` across `garnet_m2vrt_loader.h`, `garnet_m2vrt_bind.h`, `check-dep-abi.py`, and `native-bundle-check.m`.
+2. **Fail-Closed Retirement of `garnetx_*` and `libgarnetxlate.dylib`**:
+   - Delete `garnet_xlate.h`, `garnet_hotswap.h`, legacy v1/v3 replay tests, and `test-cold-translator.c` / `test-cold-pipelines.m`; rename `core/gm_shader_xlate.{h,c}` -> `core/gm_shader_cache.{h,c}`, `garnet_xlate_{inflight,pool}.h` -> `garnet_shader_{inflight,pool}.h`, `build-xlate.sh` -> `build-m2vrt.sh`, `xlate-guard.sh` -> `m2vrt-guard.sh`, and `train-pgo-xlate.sh` -> `train-pgo-m2vrt.sh`.
+   - Enforce zero exported `garnetx_*` symbols in `m2vrt-guard.sh` and `native-bundle-check.m`, zero `garnetx_*` references in `src/garnet-metal/`, and reject any bundled `libgarnetxlate.dylib` in `build-all.sh` / `native-bundle-check.m`.
+   - Preserve upgrade-time cleanup of stale `/Library/GPUBundles/.../libgarnetxlate.dylib` in `SystemDiskInstaller.swift` and `install-native.sh` for users upgrading from `0.2.x`.
 
 ### Consequences
-- Delivers immediate correctness/performance parity (Blender Cycles, Metal 3 mesh/tile, OpenGL-on-Metal, runtime variants) on top of `GarnetMetal` today while keeping the `0.3.0` `metal2vulkan-runtime` cutover boundary crisp.
+- Eliminates dual-ABI drift and legacy `garnetx_*` surface across `GarnetMetal`, build scripts, and CI while preserving all active Metal 3/4, RT, Mesh, Tile, MPS, WMMA, and WindowServer capabilities.
 
 ---
 
@@ -231,3 +236,4 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 - `2026-12-14`: Added Decision 9 documenting GFX12 bare-metal graphics queue non-preemption and MES-before-CP teardown / `CP_STAT` bit-31 idle masking.
 - `2026-12-15`: Added Decision 10 documenting the native Apple MLX + CoreML/MPS GFX12 WMMA strategy (rejecting a Vulkan `llama.cpp` detour) and the `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` tail `partial_threadgroups` + native FP8 co-design.
 - `2026-12-16`: Recorded live RX 9060 XT MLX Metal 3 GFX12 WMMA benchmark results (`37.83 TFLOP/s` FP16 / `38.31 TFLOP/s` BF16 at `4096³`, `architecture = amdgpu_gfx12`, `0` faults) and MLX 0.32+ suffix + BDA push-slot matching fix.
+- `2026-12-17`: Updated Decision 8 for the completed pure `gm2vrt_*` ABI v2 (`GM2VRT_ABI_VERSION == 2u`) cutover and full `xlate`/`garnetx_*` purge (`feat/v030-purge-xlate`).

@@ -301,7 +301,7 @@ def check_abi_headers(repo_root: Path, abi: dict[str, Any]) -> list[str]:
     checks = (
         ("metal_ops", repo_root / "src/garnet/src/GarnetMetalOps.h", "GARNET_METAL_ABI"),
         ("display_ops", repo_root / "src/garnet/src/GarnetDisplayOps.h", "GARNET_DISP_ABI"),
-        ("xlate_v4", repo_root / "src/garnet-metal/garnet_xlate_v4.h", "RDNA4X_V4_ABI_VERSION"),
+        ("xlate_v4", repo_root / "src/garnet-metal/garnet_m2vrt_bind.h", "RDNA4X_V4_ABI_VERSION"),
         ("fx_plugin", repo_root / "sdk/include/garnet_plugin_v1.h", "GARNET_PLUGIN_ABI_V1"),
     )
     for key, hdr, macro in checks:

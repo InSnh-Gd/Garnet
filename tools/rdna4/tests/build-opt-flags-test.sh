@@ -23,68 +23,68 @@ out_dir="$work/out"
 pgo_dir="$work/pgo"
 mkdir -p "$out_dir" "$pgo_dir"
 
-# 1. build-xlate.sh default optimized flags (ThinLTO preserves multi-CGU parallelism)
-out=$(GARNET_DRY_RUN=1 GARNET_HOST_RAM_GIB=32 bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
+# 1. build-m2vrt.sh default optimized flags (ThinLTO preserves multi-CGU parallelism)
+out=$(GARNET_DRY_RUN=1 GARNET_HOST_RAM_GIB=32 bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir")
 grep -Fq 'GARNET_OPT_BASELINE=0' <<< "$out"
 grep -Fq 'GARNET_LTO_MODE=thin' <<< "$out"
 grep -Fq 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C target-cpu=x86-64-v3 -C link-arg=-Wl,-dead_strip' <<< "$out"
 grep -Fq 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=default' <<< "$out"
 grep -Fq 'CARGO_PROFILE_RELEASE_PANIC=unwind' <<< "$out"
 
-# 2. build-xlate.sh GARNET_OPT_BASELINE=1 disables x86-64-v3, LTO, and PGO
+# 2. build-m2vrt.sh GARNET_OPT_BASELINE=1 disables x86-64-v3, LTO, and PGO
 out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 GARNET_LTO_MODE=fat GARNET_PGO=use \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir")
 grep -Fq 'GARNET_OPT_BASELINE=1' <<< "$out"
 grep -Fq 'GARNET_LTO_MODE=off' <<< "$out"
 grep -Fq 'GARNET_PGO=off' <<< "$out"
 ! grep -Fq 'target-cpu=x86-64-v3' <<< "$out"
 grep -Fq 'CARGO_PROFILE_RELEASE_PANIC=unwind' <<< "$out"
 
-# 3. build-xlate.sh auto-caps GARNET_LTO_MODE=fat to thin when host RAM < 24 GiB
+# 3. build-m2vrt.sh auto-caps GARNET_LTO_MODE=fat to thin when host RAM < 24 GiB
 out=$(GARNET_DRY_RUN=1 GARNET_LTO_MODE=fat GARNET_HOST_RAM_GIB=16 \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir" 2>&1)
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir" 2>&1)
 grep -Fq 'GARNET_LTO_MODE=thin' <<< "$out"
 grep -Fq 'capping GARNET_LTO_MODE=fat to thin' <<< "$out"
 
-# 4. build-xlate.sh keeps fat LTO + CGU=1 when host RAM >= 24 GiB
+# 4. build-m2vrt.sh keeps fat LTO + CGU=1 when host RAM >= 24 GiB
 out=$(GARNET_DRY_RUN=1 GARNET_LTO_MODE=fat GARNET_HOST_RAM_GIB=32 \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir")
 grep -Fq 'GARNET_LTO_MODE=fat' <<< "$out"
 grep -Fq 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1' <<< "$out"
 
-# 5. build-xlate.sh GARNET_PGO=use fails closed when xlate.profdata is missing
+# 5. build-m2vrt.sh GARNET_PGO=use fails closed when m2vrt.profdata is missing
 if GARNET_DRY_RUN=1 GARNET_PGO=use GARNET_PGO_DIR="$pgo_dir" \
    GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_ok" \
-   bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
-    echo "FAIL: GARNET_PGO=use with missing xlate.profdata unexpectedly succeeded" >&2
+   bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
+    echo "FAIL: GARNET_PGO=use with missing m2vrt.profdata unexpectedly succeeded" >&2
     exit 1
 fi
-grep -Fq 'xlate.profdata' "$work/err"
+grep -Fq 'm2vrt.profdata' "$work/err"
 
-# 6. build-xlate.sh GARNET_PGO=generate fails closed when rustc llvm-tools is absent
+# 6. build-m2vrt.sh GARNET_PGO=generate fails closed when rustc llvm-tools is absent
 if GARNET_DRY_RUN=1 GARNET_PGO=generate GARNET_PGO_DIR="$pgo_dir" \
    GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_empty" \
-   bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
+   bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
     echo "FAIL: GARNET_PGO=generate without rustc llvm-profdata unexpectedly succeeded" >&2
     exit 1
 fi
 grep -Fq 'rustup component add llvm-tools' "$work/err"
 
-# 7. build-xlate.sh GARNET_PGO=use passes when profdata + rustc llvm-profdata exist
-printf 'profdata-stub\n' > "$pgo_dir/xlate.profdata"
+# 7. build-m2vrt.sh GARNET_PGO=use passes when profdata + rustc llvm-profdata exist
+printf 'profdata-stub\n' > "$pgo_dir/m2vrt.profdata"
 out=$(GARNET_DRY_RUN=1 GARNET_PGO=use GARNET_PGO_DIR="$pgo_dir" \
     GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_ok" \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$work/m2v" "$out_dir")
-grep -Fq "profile-use=$pgo_dir/xlate.profdata" <<< "$out"
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$work/m2v" "$out_dir")
+grep -Fq "profile-use=$pgo_dir/m2vrt.profdata" <<< "$out"
 grep -Fq "LLVM_PROFDATA=$sysroot_ok/lib/rustlib/x86_64-apple-darwin/bin/llvm-profdata" <<< "$out"
 
-# 8. train-pgo-xlate.sh dry-run uses sysroot llvm-profdata and fails closed if absent
+# 8. train-pgo-m2vrt.sh dry-run uses sysroot llvm-profdata and fails closed if absent
 out=$(GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_ok" \
-    bash "$repo/tools/rdna4/train-pgo-xlate.sh" --dry-run "$work/m2v" "$out_dir")
+    bash "$repo/tools/rdna4/train-pgo-m2vrt.sh" --dry-run "$work/m2v" "$out_dir")
 grep -Fq "LLVM_PROFDATA=$sysroot_ok/lib/rustlib/x86_64-apple-darwin/bin/llvm-profdata" <<< "$out"
 if GARNET_RUSTC_SYSROOT_OVERRIDE="$sysroot_empty" \
-   bash "$repo/tools/rdna4/train-pgo-xlate.sh" --dry-run "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
-    echo "FAIL: train-pgo-xlate.sh without rustc llvm-profdata unexpectedly succeeded" >&2
+   bash "$repo/tools/rdna4/train-pgo-m2vrt.sh" --dry-run "$work/m2v" "$out_dir" >"$work/err" 2>&1; then
+    echo "FAIL: train-pgo-m2vrt.sh without rustc llvm-profdata unexpectedly succeeded" >&2
     exit 1
 fi
 
@@ -215,7 +215,7 @@ grep -Fq 'not executable' "$work/err"
 bash "$repo/tools/rdna4/build-all.sh" --label-self-check >"$work/build-all-check.out"
 grep -Fq 'build-all opt/pgo passthrough self-check passed' "$work/build-all-check.out"
 
-# 19. opt-metrics.sh garnet_opt_run_timed parses BSD time -l stderr without -o, and build-xlate.sh execs env (not a shell fn)
+# 19. opt-metrics.sh garnet_opt_run_timed parses BSD time -l stderr without -o, and build-m2vrt.sh execs env (not a shell fn)
 mock_bsd_time="$work/mock-bsd-time"
 cat > "$mock_bsd_time" <<'EOF'
 #!/bin/sh
@@ -242,8 +242,8 @@ rss_out=$(
     printf 'RSS_MIB=%s\n' "$GARNET_OPT_LAST_PEAK_RSS_MIB"
 )
 grep -Fq 'RSS_MIB=100' <<< "$rss_out"
-! grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" run_cargo_build' "$repo/tools/rdna4/build-xlate.sh"
-grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" env' "$repo/tools/rdna4/build-xlate.sh"
+! grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" run_cargo_build' "$repo/tools/rdna4/build-m2vrt.sh"
+grep -Fq 'garnet_opt_run_timed "$M2VRT_LIB_NAME" env' "$repo/tools/rdna4/build-m2vrt.sh"
 
 # 20. GarnetMetal build.sh under zsh with nonexistent GARNET_METAL_PGO_DIR must not clobber $PATH via dep_output
 if command -v zsh >/dev/null 2>&1; then

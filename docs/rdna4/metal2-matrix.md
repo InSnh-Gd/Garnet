@@ -31,10 +31,10 @@ explicit reference tolerances.
 | C01 | Source vertex, fragment, kernel; MSL 2.0 and 2.1 (spec 4.1, 6.4) | AIR compiler, `library-source`, execution suite | Compile each explicit version and render/dispatch nonconstant inputs; invalid source returns `NSError` |
 | C02 | Scalar/vector/packed/matrix/aggregate layout, conversions, operators (spec 2.1 to 2.11, 2.14 to 3.2) | Translator fixtures, reflection | Layout/stride/bit-pattern round trips and matrix output vs CPU reference |
 | C03 | Device, constant, threadgroup, thread pointers/references/arrays (spec 4.2) | `gpu-pointer`, `garnetxlate` pointer lowering | Runtime indexing through helpers and nested fields, aliasing, legal readonly reads; invalid permissions rejected |
-| C04 | Function constants, optional arguments, stage inputs (spec 4.10) | `pipeline-reflection`, `test-cold-pipelines` | Distinct specializations produce distinct outputs in cold and warm cache; missing required constants fail |
+| C04 | Function constants, optional arguments, stage inputs (spec 4.10) | `pipeline-reflection`, `test-core-shader-cache` | Distinct specializations produce distinct outputs in cold and warm cache; missing required constants fail |
 | C05 | Uniform type, stage attributes, interpolation, vertex/fragment linkage (spec 2.13, 4.3, 4.5, 4.9) | AIR metadata, execution suite | Flat/perspective/centroid/sample inputs and built-ins match reference; invalid linkage fails |
 | C06 | Common, integer, relational, math, matrix, geometric library functions (spec 5.2 to 5.7) | Translator corpus, `test-metal2-msl-probe.m` | Overloads checked across finite, sign, NaN/Inf, and conversion edges |
-| C07 | Translation failure, bounded wait, cache identity | `garnet_shaders.m`, `test-cold-pipelines` | Refusal and deadline bounds preserved; incompatible address modes/constants/stages never share cache keys |
+| C07 | Translation failure, bounded wait, cache identity | `garnet_shaders.m`, `test-core-shader-cache` | Refusal and deadline bounds preserved; incompatible address modes/constants/stages never share cache keys |
 
 ### 2. Compute and memory model (`K01..K07`)
 

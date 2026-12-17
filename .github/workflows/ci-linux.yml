@@ -109,7 +109,7 @@ jobs:
             tools/rdna4/tests/radv-guard-test.sh \
             tools/rdna4/tests/recover-uninstall-test.sh \
             tools/rdna4/tests/wine-wgl-zink-test.sh \
-            tools/rdna4/tests/xlate-guard-test.sh; do
+            tools/rdna4/tests/m2vrt-guard-test.sh; do
             echo "==> Running $script"
             bash "$script"
           done

@@ -21,7 +21,7 @@
   - **Install mode**: `AuxKC` / `BootKC Full SIP` / `N/A`
 
 ### ABI, Version, and Dependency Impact
-- [ ] Checked whether `VERSION.json`, `deps/deps.lock`, `GarnetNativeABI.h`, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `garnet_xlate_v4.h`, or `sdk/include/` changed
+- [ ] Checked whether `VERSION.json`, `deps/deps.lock`, `GarnetNativeABI.h`, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `garnet_m2vrt.h`, `garnet_m2vrt_bind.h`, or `sdk/include/` changed
 - [ ] If shared ops headers (`GarnetMetalOps.h` / `GarnetDisplayOps.h`) changed, both `src/garnet/src/` and `src/garnet-accel/src/` copies are byte-identical
 - [ ] Backward compatibility and rollback impact explained (if ABI or installer behavior changed)
 

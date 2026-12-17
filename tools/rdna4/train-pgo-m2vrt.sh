@@ -1,11 +1,11 @@
 #!/bin/bash
-# Offline zero-GPU PGO training driver for libgarnetxlate.dylib.
+# Offline zero-GPU PGO training driver for libgarnet_m2vrt.dylib.
 # Uses rustc's own sysroot llvm-profdata (rustup component add llvm-tools) and never
 # Apple Xcode CLT xcrun llvm-profdata. Generated .profraw/.profdata stay under OUT_DIR
 # (outside the repository) and are never tracked.
 #
 # Usage:
-#   train-pgo-xlate.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]
+#   train-pgo-m2vrt.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 . "$repo/tools/rdna4/dep-common.sh"
@@ -19,7 +19,7 @@ while [ "$#" -gt 0 ]; do
         --profdata-only) PROFDATA_ONLY=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --help)
-            printf 'Usage: train-pgo-xlate.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]\n'
+            printf 'Usage: train-pgo-m2vrt.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]\n'
             exit 0 ;;
         --*) dep_fail "unknown option: $1" ;;
         *) break ;;
@@ -29,14 +29,14 @@ done
 case "$#" in
     1) SRC=${GARNET_M2V_SRC:?set GARNET_M2V_SRC}; OUT=$1; CORPUS_DIR=${GARNET_PGO_CORPUS_DIR:-} ;;
     2)
-        if [ -n "${GARNET_M2V_SRC:-}" ] && [ ! -f "$1/crates/garnetxlate/garnetxlate.h" ] && [ -d "$2" ]; then
+        if [ -n "${GARNET_M2V_SRC:-}" ] && [ ! -f "$1/crates/garnet-m2vrt/garnet_m2vrt.h" ] && [ -d "$2" ]; then
             SRC="$GARNET_M2V_SRC"; OUT=$1; CORPUS_DIR=$2
         else
             SRC=$1; OUT=$2; CORPUS_DIR=${GARNET_PGO_CORPUS_DIR:-}
         fi
         ;;
     3) SRC=$1; OUT=$2; CORPUS_DIR=$3 ;;
-    *) dep_fail 'usage: train-pgo-xlate.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]' ;;
+    *) dep_fail 'usage: train-pgo-m2vrt.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]' ;;
 esac
 
 find_rustc_llvm_profdata() {
@@ -72,7 +72,7 @@ if [ "$DRY_RUN" = "1" ]; then
     printf 'DRY_RUN=1\n'
     printf 'PGO_DIR=%s\n' "$PGO_DIR"
     printf 'LLVM_PROFDATA=%s\n' "$LLVM_PROFDATA"
-    printf 'PROFDATA_OUT=%s/xlate.profdata\n' "$PGO_DIR"
+    printf 'PROFDATA_OUT=%s/m2vrt.profdata\n' "$PGO_DIR"
     printf 'PROFDATA_ONLY=%s\n' "$PROFDATA_ONLY"
     [ -z "$CORPUS_DIR" ] || printf 'CORPUS_DIR=%s\n' "$CORPUS_DIR"
     exit 0
@@ -84,17 +84,16 @@ dep_checkout "$SRC" "$M2V_COMMIT"
 OUT=$(dep_output "$OUT" "$SRC")
 PGO_DIR=$(dep_output "$PGO_DIR" "$SRC")
 
-rm -rf "$PGO_DIR/profraw" "$PGO_DIR/xlate.profdata"
+rm -rf "$PGO_DIR/profraw" "$PGO_DIR/m2vrt.profdata"
 mkdir -p "$OUT" "$PGO_DIR/profraw"
 
-# 1. Build instrumented libgarnetxlate.dylib.
+# 1. Build instrumented libgarnet_m2vrt.dylib.
 GEN_LIB=$(GARNET_OPT_BASELINE=0 GARNET_PGO=generate GARNET_PGO_DIR="$PGO_DIR" \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$SRC" "$OUT/pgo-gen")
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$SRC" "$OUT/pgo-gen")
+[ -n "$GEN_LIB" ]
 
-# 2. Run offline zero-GPU AIR translation training workload.
-# Exercise metal2vulkan's built-in Rust translator tests against the instrumented profile
-# plus any supplied real AIR/metallib shader corpus via the translator CLI if present.
-PROFRAW_PATTERN="$PGO_DIR/profraw/xlate-%p-%m.profraw"
+# 2. Run offline zero-GPU AIR translation & runtime training workload.
+PROFRAW_PATTERN="$PGO_DIR/profraw/m2vrt-%p-%m.profraw"
 (
     cd "$SRC"
     RUSTC_WRAPPER= \
@@ -104,13 +103,14 @@ PROFRAW_PATTERN="$PGO_DIR/profraw/xlate-%p-%m.profraw"
     CARGO_PROFILE_RELEASE_LTO=thin \
     CARGO_PROFILE_RELEASE_PANIC=unwind \
     LLVM_PROFILE_FILE="$PROFRAW_PATTERN" \
-        cargo test --release -p garnetxlate --target x86_64-apple-darwin >&2
+        cargo test --release -p garnet-m2vrt --target x86_64-apple-darwin >&2
 )
 
-if [ -n "$CORPUS_DIR" ] && [ -n "${GARNET_XLATE_CLI:-}" ] && [ -x "${GARNET_XLATE_CLI}" ]; then
+if [ -n "$CORPUS_DIR" ] && [ -n "${GARNET_M2VRT_CLI:-${GARNET_XLATE_CLI:-}}" ] && [ -x "${GARNET_M2VRT_CLI:-${GARNET_XLATE_CLI:-}}" ]; then
+    cli_bin="${GARNET_M2VRT_CLI:-${GARNET_XLATE_CLI}}"
     find "$CORPUS_DIR" -type f \( -name '*.air' -o -name '*.metallib' -o -name '*.bc' \) -print | \
     while IFS= read -r shader; do
-        LLVM_PROFILE_FILE="$PROFRAW_PATTERN" "$GARNET_XLATE_CLI" "$shader" >/dev/null 2>&1 || true
+        LLVM_PROFILE_FILE="$PROFRAW_PATTERN" "$cli_bin" "$shader" >/dev/null 2>&1 || true
     done
 fi
 
@@ -120,16 +120,16 @@ shopt -u nullglob
 [ "${#profraws[@]}" -gt 0 ] || dep_fail "no .profraw files produced under $PGO_DIR/profraw"
 
 # 3. Merge profiles with rustc-matched llvm-profdata (never Xcode CLT).
-"$LLVM_PROFDATA" merge -o "$PGO_DIR/xlate.profdata" "${profraws[@]}" >&2
-[ -s "$PGO_DIR/xlate.profdata" ] || dep_fail "failed to produce non-empty $PGO_DIR/xlate.profdata"
-printf '[opt-metrics] target=xlate.profdata profraw_count=%s bytes=%s\n' \
-    "${#profraws[@]}" "$(wc -c < "$PGO_DIR/xlate.profdata" | tr -d ' ')" >&2
+"$LLVM_PROFDATA" merge -o "$PGO_DIR/m2vrt.profdata" "${profraws[@]}" >&2
+[ -s "$PGO_DIR/m2vrt.profdata" ] || dep_fail "failed to produce non-empty $PGO_DIR/m2vrt.profdata"
+printf '[opt-metrics] target=m2vrt.profdata profraw_count=%s bytes=%s\n' \
+    "${#profraws[@]}" "$(wc -c < "$PGO_DIR/m2vrt.profdata" | tr -d ' ')" >&2
 
 if [ "$PROFDATA_ONLY" = "1" ]; then
-    printf '%s\n' "$PGO_DIR/xlate.profdata"
+    printf '%s\n' "$PGO_DIR/m2vrt.profdata"
     exit 0
 fi
 
-# 4. Build final PGO-optimized libgarnetxlate.dylib.
+# 4. Build final PGO-optimized libgarnet_m2vrt.dylib.
 GARNET_OPT_BASELINE=0 GARNET_PGO=use GARNET_PGO_DIR="$PGO_DIR" \
-    bash "$repo/tools/rdna4/build-xlate.sh" "$SRC" "$OUT/pgo-use"
+    bash "$repo/tools/rdna4/build-m2vrt.sh" "$SRC" "$OUT/pgo-use"

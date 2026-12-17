@@ -1558,14 +1558,14 @@ class BuildIdentityTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(target.read_bytes(), b"signed")
 
-        # 3. GarnetMetal.bundle with libgarnetvt, libgarnetfx, libvulkan_radeon, libgarnetxlate
+        # 3. GarnetMetal.bundle with libgarnetvt, libgarnetfx, libvulkan_radeon, libgarnet_m2vrt
         metal = self.root / "GarnetMetal.bundle"
         (metal / "Contents/MacOS").mkdir(parents=True)
         (metal / "Contents/Resources").mkdir(parents=True)
         (metal / "Contents/MacOS/GarnetMetal").write_bytes(b"candidate-metal")
         (metal / "Contents/MacOS/libgarnetvt.dylib").write_bytes(b"candidate-vt")
         (metal / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(b"candidate-radv")
-        (metal / "Contents/Resources/libgarnetxlate.dylib").write_bytes(b"candidate-xlate")
+        (metal / "Contents/Resources/libgarnet_m2vrt.dylib").write_bytes(b"candidate-m2vrt")
         (metal / "Contents/Resources/libgarnetfx.dylib").write_bytes(b"candidate-fx")
         res = subprocess.run(
             ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(metal)],
@@ -1576,7 +1576,7 @@ class BuildIdentityTests(unittest.TestCase):
             "Contents/MacOS/GarnetMetal",
             "Contents/MacOS/libgarnetvt.dylib",
             "Contents/Resources/libvulkan_radeon.dylib",
-            "Contents/Resources/libgarnetxlate.dylib",
+            "Contents/Resources/libgarnet_m2vrt.dylib",
             "Contents/Resources/libgarnetfx.dylib",
         ):
             self.assertEqual((metal / rel).read_bytes(), b"signed", f"{rel} not signed")

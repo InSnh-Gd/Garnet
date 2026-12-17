@@ -69,6 +69,7 @@ VADRIVER_EXECUTABLE = "GarnetVADriver"
 VADRIVER_REL = "optional/GarnetVADriver.bundle"
 FORBIDDEN_VADRIVER_DYLIBS = (
     "libvulkan_radeon.dylib",
+    "libgarnet_m2vrt.dylib",
     "libgarnetxlate.dylib",
 )
 RECOVER_EFI_REL = "optional/GarnetRecover.efi"

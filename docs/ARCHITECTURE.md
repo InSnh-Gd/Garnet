@@ -167,7 +167,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 ### Compute, Metal 3/4, MES UMQ, VM faults, and shaders
 
-- Call path: Metal app -> `garnet_shaders.m` / `core/gm_shader_xlate.c` (`libgarnetxlate` ABI v4 AIR-to-SPIR-V) -> `garnet_command_buffer.m` + `core/gm_hotpath_dispatch.c` (RADV Vulkan 1.4 or opt-in `pm4/gm_pm4_compute.c`) -> `'GRNT'` `RDNA4N_SEL_SUBMIT` / `SUBMIT_TIMELINE` / `UMQ_CREATE`.
+- Call path: Metal app -> `garnet_shaders.m` / `core/gm_shader_cache.c` (`libgarnet_m2vrt` pure `gm2vrt_*` ABI v2 AIR-to-SPIR-V) -> `garnet_command_buffer.m` + `core/gm_hotpath_dispatch.c` (RADV Vulkan 1.4 or opt-in `pm4/gm_pm4_compute.c`) -> `'GRNT'` `RDNA4N_SEL_SUBMIT` / `SUBMIT_TIMELINE` / `UMQ_CREATE`.
 - Kernel execution: `garnet_session_vm.cpp` + `garnet_ring_compute.cpp` / `mes_umq.cpp` -> `gmc_v12_0_vmid.cpp` page tables and `GarnetDriverIrq.cpp` (IH ring drain, CP EOP notify, and `utcl2_fault_pure.h` VM fault decoding).
 - Checks: `Garnet,IRQFaults`, `Garnet,IRQCpErrors`, `Garnet,ComputeDispatch`, and `garnetctl trace` (selectors 57 and 58).
 

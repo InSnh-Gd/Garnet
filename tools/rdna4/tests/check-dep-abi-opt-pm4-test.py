@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Self-contained Linux tests for check-dep-abi.py OPT bit parity and PM4 layout checks."""
+"""Self-contained Linux tests for check-dep-abi.py PM4 layout and pure gm2vrt ABI v2 checks."""
 
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -24,91 +23,6 @@ def run(mesa, m2v, expected=None):
         assert result.returncode != 0 and expected in result.stderr, (
             f"expected {expected!r} in stderr, got rc={result.returncode}, stderr={result.stderr!r}"
         )
-
-
-def build_synthetic_m2v_header():
-    xlate_v4 = (REPO / "src/garnet-metal/garnet_xlate_v4.h").read_text(encoding="utf-8")
-    feats = re.findall(r"^#define\s+RDNA4X_V4_FEAT_(\w+)\s+\([^<]*<<\s*(\d+)\)", xlate_v4, re.M)
-    opts = re.findall(r"^#define\s+RDNA4X_V4_OPT_(\w+)\s+\([^<]*<<\s*(\d+)\)", xlate_v4, re.M)
-    lines = [
-        "#define GARNETX_ABI_VERSION 4u",
-        *[f"#define GARNETX_V4_FEAT_{name} (1ull << {bit})" for name, bit in feats],
-        *[f"#define GARNETX_V4_OPT_{name} (1u << {bit})" for name, bit in opts],
-        "",
-        "typedef struct GarnetxV4VertexBufferLayout {",
-        "    uint32_t buffer_index;",
-        "    uint32_t stride;",
-        "    uint32_t step_function;",
-        "    uint32_t step_rate;",
-        "} GarnetxV4VertexBufferLayout;",
-        "",
-        "typedef struct GarnetxV4VertexAttribute {",
-        "    uint32_t attribute_index;",
-        "    uint32_t format;",
-        "    uint32_t offset;",
-        "    uint32_t buffer_index;",
-        "} GarnetxV4VertexAttribute;",
-        "",
-        "typedef struct GarnetxV4VertexDescriptor {",
-        "    uint32_t struct_size;",
-        "    uint32_t layout_count;",
-        "    uint32_t attribute_count;",
-        "    uint32_t reserved;",
-        "    const GarnetxV4VertexBufferLayout *layouts;",
-        "    const GarnetxV4VertexAttribute *attributes;",
-        "} GarnetxV4VertexDescriptor;",
-        "",
-        "typedef struct GarnetxV4LinkedModule {",
-        "    const uint8_t *symbol;",
-        "    size_t symbol_len;",
-        "    const uint8_t *air;",
-        "    size_t air_len;",
-        "} GarnetxV4LinkedModule;",
-        "",
-        "typedef struct GarnetxV4DeviceProfile {",
-        "    uint32_t struct_size;",
-        "    uint32_t version;",
-        "    uint32_t api_version;",
-        "    uint32_t max_push_constants_size;",
-        "    uint32_t subgroup_size;",
-        "    uint32_t min_subgroup_size;",
-        "    uint32_t max_subgroup_size;",
-        "    uint32_t max_compute_shared_memory_size;",
-        "    uint32_t max_compute_workgroup_invocations;",
-        "    uint32_t max_compute_workgroup_size_x;",
-        "    uint32_t max_compute_workgroup_size_y;",
-        "    uint32_t max_compute_workgroup_size_z;",
-        "    uint32_t min_storage_buffer_offset_alignment;",
-        "    uint32_t max_storage_buffer_range;",
-        "    uint64_t feature_flags;",
-        "    uint64_t reserved;",
-        "} GarnetxV4DeviceProfile;",
-        "",
-        "typedef struct GarnetxV4CompileOptions {",
-        "    uint32_t struct_size;",
-        "    uint32_t version;",
-        "    uint32_t flags;",
-        "    uint32_t raster_samples;",
-        "    uint32_t timeout_ms;",
-        "    uint32_t color_format_count;",
-        "    uint32_t color_formats[8];",
-        "    uint32_t depth_format;",
-        "    uint32_t stencil_format;",
-        "    const GarnetxV4VertexDescriptor *vertex_descriptor;",
-        "} GarnetxV4CompileOptions;",
-        "",
-        "uint32_t garnetx_abi_version(void);",
-        "void garnetx_free(uint8_t *ptr, size_t len);",
-        "int garnetx_v4_profile_fingerprint(const GarnetxV4DeviceProfile *profile, uint8_t *out_sha256, char *err, size_t err_len);",
-        "int garnetx_v4_inspect_air(const uint8_t *air, size_t air_len, uint8_t **out_json, size_t *out_json_len, char *err, size_t err_len);",
-        "int garnetx_v4_translate_stage(const uint8_t *air, size_t air_len, const uint8_t *entry_name, size_t entry_name_len, const GarnetxV4LinkedModule *linked, size_t nlinked, const GarnetxV4DeviceProfile *profile, const GarnetxV4CompileOptions *opts, uint8_t **out_spv, size_t *out_spv_len, uint8_t **out_meta, size_t *out_meta_len, char *err, size_t err_len);",
-        "int garnetx_v4_translate_render(const uint8_t *vert_air, size_t vert_air_len, const uint8_t *vert_name, size_t vert_name_len, const uint8_t *frag_air, size_t frag_air_len, const uint8_t *frag_name, size_t frag_name_len, const GarnetxV4DeviceProfile *profile, const GarnetxV4CompileOptions *opts, uint8_t **out_vert_spv, size_t *out_vert_spv_len, uint8_t **out_frag_spv, size_t *out_frag_spv_len, uint8_t **out_meta, size_t *out_meta_len, char *err, size_t err_len);",
-        "int garnetx_v4_specialize_spirv(const uint8_t *spv, size_t spv_len, const uint32_t *spec_ids, const uint32_t *spec_vals, size_t count, uint8_t **out_spv, size_t *out_spv_len, char *err, size_t err_len);",
-        "int garnetx_v4_texture_word(uint32_t pixel_format, uint32_t swz_r, uint32_t swz_g, uint32_t swz_b, uint32_t swz_a, uint32_t *out_word);",
-        "int garnetx_v4_sampler_word(uint32_t min_filter, uint32_t mag_filter, uint32_t mip_filter, uint32_t s_addr, uint32_t t_addr, uint32_t r_addr, uint32_t border_color, uint32_t normalized_coords, float lod_min_clamp, float lod_max_clamp, uint32_t max_anisotropy, uint32_t compare_func, uint32_t reduction_mode, uint32_t *out_word);",
-        "",
-    ]
-    return "\n".join(lines)
 
 
 def build_mesa_pm4_struct_header():
@@ -208,7 +122,7 @@ def main():
 
         # 5. garnet_m2vrt.h drift & ABI version mismatch caught
         m2v_hdr.write_text(
-            m2v_text.replace("#define GM2VRT_ABI_VERSION          1u", "#define GM2VRT_ABI_VERSION          2u"),
+            m2v_text.replace("#define GM2VRT_ABI_VERSION          2u", "#define GM2VRT_ABI_VERSION          9u"),
             encoding="utf-8",
         )
         run(mesa, m2v, "garnet_m2vrt.h drift")

@@ -47,10 +47,13 @@ static int checkBundle(const char *argument) {
         return fail(3, [NSString stringWithFormat:@"NSBundle cannot resolve expected executable: %@", executable]);
     NSString *radvFile = [path stringByAppendingPathComponent:@"Contents/Resources/libvulkan_radeon.dylib"];
     NSString *m2vrtFile = [path stringByAppendingPathComponent:@"Contents/Resources/libgarnet_m2vrt.dylib"];
-    NSString *legacyXlateFile = [path stringByAppendingPathComponent:@"Contents/Resources/libgarnetxlate.dylib"];
-    BOOL useM2vrt = [fm fileExistsAtPath:m2vrtFile] || ![fm fileExistsAtPath:legacyXlateFile];
-    NSString *translatorFile = useM2vrt ? m2vrtFile : legacyXlateFile;
-    NSArray<NSString *> *files = @[executable, radvFile, translatorFile];
+    NSString *retiredXlateFile = [path stringByAppendingPathComponent:@"Contents/Resources/libgarnetxlate.dylib"];
+    if ([fm fileExistsAtPath:retiredXlateFile] ||
+        [fm attributesOfItemAtPath:retiredXlateFile error:nil] != nil) {
+        return fail(3, [NSString stringWithFormat:@"forbidden retired libgarnetxlate.dylib present in bundle: %@",
+                       retiredXlateFile]);
+    }
+    NSArray<NSString *> *files = @[executable, radvFile, m2vrtFile];
     for (NSString *file in files) {
         NSDictionary *attributes = [fm attributesOfItemAtPath:file.stringByResolvingSymlinksInPath error:&error];
         if (![attributes[NSFileType] isEqual:NSFileTypeRegular] || ![fm isReadableFileAtPath:file])
@@ -61,20 +64,32 @@ static int checkBundle(const char *argument) {
     const char *radvSymbols[] = {"vk_icdGetInstanceProcAddr", "radv_darwin_set_service_class",
         "radv_darwin_get_argument_limits_v1", "radv_darwin_buffer_copy",
         "radv_darwin_buffer_fill", "radv_darwin_buffer_wait", NULL};
-    const char *m2vrtSymbols[] = {"gm2vrt_abi_version", "gm2vrt_last_error",
-        "gm2vrt_clear_last_error", "gm2vrt_bytes_free", "gm2vrt_instance_create",
-        "gm2vrt_device_create", "gm2vrt_device_query_caps", "gm2vrt_compute_plan_threads",
+    const char *m2vrtSymbols[] = {
+        "gm2vrt_abi_version", "gm2vrt_last_error",
+        "gm2vrt_clear_last_error", "gm2vrt_bytes_free",
+        "gm2vrt_instance_create", "gm2vrt_device_create",
+        "gm2vrt_device_query_caps", "gm2vrt_compute_plan_threads",
         "gm2vrt_mtl4_compiler_create", "gm2vrt_mtl4_compiler_supports_gpl",
+        "gm2vrt_shader_profile_fingerprint", "gm2vrt_shader_inspect_air",
+        "gm2vrt_air_module_create", "gm2vrt_air_module_destroy",
+        "gm2vrt_shader_translate_stage", "gm2vrt_shader_translate_stage_modules",
+        "gm2vrt_shader_translate_matmul2d", "gm2vrt_shader_translate_render",
+        "gm2vrt_shader_translate_render_linked", "gm2vrt_shader_translate_render_modules",
+        "gm2vrt_shader_specialize_spirv",
+        "gm2vrt_desc_texture_word", "gm2vrt_desc_bicubic_texels",
+        "gm2vrt_desc_int_channels", "gm2vrt_desc_sampler_word",
+        "gm2vrt_rt_pipeline_profile", "gm2vrt_rt_lower_raygen", "gm2vrt_rt_lower_stage",
+        "gm2vrt_pipeline_profile_fingerprint", "gm2vrt_pipeline_variant_digest",
+        "gm2vrt_pipeline_compile_compute", "gm2vrt_pipeline_compile_tile",
+        "gm2vrt_pipeline_compile_render", "gm2vrt_pipeline_compile_mesh",
+        NULL
+    };
+    const char *forbiddenM2vrtSymbols[] = {
         "garnetx_abi_version", "garnetx_free",
-        "garnetx_v4_profile_fingerprint", "garnetx_v4_inspect_air",
-        "garnetx_v4_translate_stage", "garnetx_v4_translate_render",
-        "garnetx_v4_specialize_spirv", "garnetx_v4_texture_word",
-        "garnetx_v4_sampler_word", NULL};
-    const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_free",
-        "garnetx_v4_profile_fingerprint", "garnetx_v4_translate_stage",
-        "garnetx_v4_translate_render", "garnetx_v4_texture_word",
-        "garnetx_v4_sampler_word", NULL};
-    const char **symbols[] = {radvSymbols, useM2vrt ? m2vrtSymbols : xlateSymbols};
+        "garnetx_v4_translate_stage", "garnetx_v5_abi_version",
+        NULL
+    };
+    const char **symbols[] = {radvSymbols, m2vrtSymbols};
     // Keep both handles alive through NSBundle loading; only the pure ABI query is called.
     for (NSUInteger i = 0; i < 2; ++i) {
         NSString *file = files[i + 1];
@@ -96,12 +111,17 @@ static int checkBundle(const char *argument) {
             printf("PASS export: %s\n", *name);
             if (strcmp(*name, "gm2vrt_abi_version") == 0) {
                 uint32_t abi = ((uint32_t (*)(void))symbol)();
-                if (abi != 1) return fail(4, [NSString stringWithFormat:@"m2vrt ABI expected 1, got %u", abi]);
+                if (abi != 2) return fail(4, [NSString stringWithFormat:@"m2vrt ABI expected 2, got %u", abi]);
                 printf("PASS m2vrt ABI: %u\n", abi);
-            } else if (strcmp(*name, "garnetx_abi_version") == 0) {
-                uint32_t abi = ((uint32_t (*)(void))symbol)();
-                if (abi != 4) return fail(4, [NSString stringWithFormat:@"translator ABI expected 4, got %u", abi]);
-                printf("PASS translator ABI: %u\n", abi);
+            }
+        }
+        if (i == 1) {
+            for (const char **bad = forbiddenM2vrtSymbols; *bad; ++bad) {
+                dlerror();
+                if (dlsym(handle, *bad) != NULL) {
+                    return fail(4, [NSString stringWithFormat:@"forbidden retired symbol %s exported by %@",
+                                   *bad, file]);
+                }
             }
         }
     }
