@@ -8,14 +8,33 @@
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
 
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 
 #include "amd/amdgpu_log.h"
 #include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
+#include "garnet_sw_vbl_deadline_pure.h"
 
 using namespace garnet_primary_fb_internal;
+
+namespace {
+
+constexpr uint32_t kMaxPrimarySwVblSlots = 4u;
+rdna4swvbl::DeadlineState gPrimarySwVblState[kMaxPrimarySwVblSlots] {};
+
+rdna4swvbl::DeadlineState &sw_vbl_state_for_gpu(uint32_t gpuIndex) {
+    return gPrimarySwVblState[(gpuIndex < kMaxPrimarySwVblSlots) ? gpuIndex : 0u];
+}
+
+uint64_t sw_vbl_us_to_abs(uint32_t us) {
+    uint64_t ticks = 0ull;
+    clock_interval_to_absolutetime_interval(us, kMicrosecondScale, &ticks);
+    return ticks;
+}
+
+} // namespace
 
 uint32_t AMDGarnetPrimaryFramebuffer::vblInitialTimeoutUs() const {
     const uint32_t period = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
@@ -126,6 +145,7 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
         fHwVblArmed = false;
         fLastHwVblNs = 0ull;
         fLastVblDispatchNs = 0ull;
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         updateVblArmedLocked();
         IOLockUnlock(fVblLock);
     }
@@ -258,6 +278,7 @@ void AMDGarnetPrimaryFramebuffer::scheduleVblTimerIfEnabled(bool beginBlankDrain
     const bool sleeping = (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u);
     const bool blocked = garnet_primary_fb_transitions_blocked();
     IOLockLock(fVblLock);
+    rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
     if (stopping || sleeping) {
         rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
     } else if (!blanked) {
@@ -303,6 +324,7 @@ void AMDGarnetPrimaryFramebuffer::syncHardwareVbl(bool want, GarnetDriver *known
         __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u) {
         IOLockLock(fVblLock);
         fHwVblArmed = false;
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         updateVblArmedLocked();
         IOLockUnlock(fVblLock);
         (void)rdna4dcn::primaryVblIrqSet(knownDriver, otg, false);
@@ -327,6 +349,7 @@ void AMDGarnetPrimaryFramebuffer::syncHardwareVbl(bool want, GarnetDriver *known
     if (fHwVblArmed) {
         rdna4vbl::reset_storm(fVblStorm);
     }
+    rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
     updateVblArmedLocked();
     disarmRace = armed && !fHwVblArmed;
     IOLockUnlock(fVblLock);
@@ -448,6 +471,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         updateVblArmedLocked();
     } else if (fHwVblArmed && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fLastHwVblNs = nowNs;
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
             rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
             fLastVblDispatchNs = nowNs;
@@ -486,13 +510,17 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
         __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u || !fVblLock) {
         return;
     }
-    const uint64_t nowNs = fb_now_ns();
+    const uint64_t nowAbs = mach_absolute_time();
+    uint64_t nowNs = 0ull;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
     const uint32_t periodUs = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
 
     IOFBInterruptProc proc = nullptr;
     OSObject *target = nullptr;
     void *ref = nullptr;
     uint32_t nextUs = periodUs;
+    uint64_t nextAbs = 0ull;
+    bool useAbsDeadline = false;
     bool needAckRecover = false;
     bool notifyPipeVbl = false;
     uint32_t notifyOtg = 0xFFFFFFFFu;
@@ -502,12 +530,14 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
         rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         IOLockUnlock(fVblLock);
         return;
     }
     if (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u) {
         // Bounded software VBL drain while DPMS-blanked so IOAccelDisplayPipe::finishTransactionQueue()
         // drains cleanly if kConnectionPower=0 preceded kIOFBNotifyWillPowerOff; never touch HW or notify_vbl.
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         const rdna4vbl::OfflineVblTickAction drainAct = rdna4vbl::offline_drain_on_timer(
             fVblOfflineDrain, garnet_primary_fb_transitions_blocked(),
             fVblSlot.used, fVblSlot.enabled, fVblSlot.proc != nullptr);
@@ -531,7 +561,9 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
         const bool hwActive = fHwVblArmed;
         const bool suppressed = rdna4vbl::should_suppress_timer(hwActive, nowNs, fLastHwVblNs, periodUs);
         nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
-        if (!suppressed) {
+        if (hwActive && suppressed) {
+            rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
+        } else {
             needAckRecover = hwActive;
             if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
                 rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
@@ -550,6 +582,13 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
         if (rearm && fVblTimer) {
             vblTimer = fVblTimer;
             vblTimer->retain();
+            if (!(hwActive && suppressed)) {
+                nextAbs = rdna4swvbl::advance(
+                    sw_vbl_state_for_gpu(fGpuIndex), nowAbs, sw_vbl_us_to_abs(nextUs));
+                useAbsDeadline = (nextAbs != 0ull);
+            }
+        } else {
+            rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         }
         IOLockUnlock(fVblLock);
     }
@@ -569,7 +608,11 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
         }
     }
     if (vblTimer) {
-        (void)vblTimer->setTimeoutUS(nextUs);
+        if (useAbsDeadline) {
+            (void)vblTimer->wakeAtTime(nextAbs);
+        } else {
+            (void)vblTimer->setTimeoutUS(nextUs);
+        }
         vblTimer->release();
     }
 }
@@ -974,6 +1017,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
         fVblSlot.target  = target;
         fVblSlot.ref     = ref;
         fLastVblDispatchNs = 0ull;
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         *interruptRef    = &fVblSlot;
         needArmHw        = !fHwVblArmed && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
         initUs           = vblInitialTimeoutUs();
@@ -1037,6 +1081,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::unregisterInterrupt(void *interruptRef) {
         fHwVblArmed = false;
         fLastHwVblNs = 0ull;
         fLastVblDispatchNs = 0ull;
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         if (fVblTimer) {
             vblTimer = fVblTimer;
             vblTimer->retain();
@@ -1096,6 +1141,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setInterruptState(void *interruptRef, UInt
         const bool blanked  = (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
         const bool blocked  = garnet_primary_fb_transitions_blocked();
         fVblSlot.enabled = (state != 0u);
+        rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         if (!fVblSlot.enabled || stopping || sleeping) {
             rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
         } else if (blanked) {
