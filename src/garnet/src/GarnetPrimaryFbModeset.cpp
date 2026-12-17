@@ -728,7 +728,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             }
             const uint8_t fmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
             const bool fmtIsDvi = activeOutputIsDviLocked();
-            if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth), fmtBpc, fmtIsDvi)) {
+            const bool fmtIsRgb = activeOutputIsRgbLocked();
+            if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth), fmtBpc, fmtIsDvi, fmtIsRgb)) {
                 rc = kIOReturnSuccess;
                 RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u fmtBpc=%u)",
                          otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt,
@@ -1592,7 +1593,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 // 2:1 ODM HUBP/CNVC pipes feeding otg under OTG{otg}_MASTER_UPDATE_LOCK.
                 const bool hdmiIsDvi = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::DviTmds);
                 planeOk = rdna4modeset::programPlaneFormat(
-                    pHw, otg, static_cast<int32_t>(depth), rdna4modeset::normalizeLinkBpc(fLinkBpc), hdmiIsDvi);
+                    pHw, otg, static_cast<int32_t>(depth), rdna4modeset::normalizeLinkBpc(fLinkBpc),
+                    hdmiIsDvi, !isY420Plan);
                 if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
                     (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
                 }

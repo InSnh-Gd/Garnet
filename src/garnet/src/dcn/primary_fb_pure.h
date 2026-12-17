@@ -492,6 +492,12 @@ constexpr bool output_is_dvi_tmds(bool isDp,
 	return digModeIsDvi || dpDualForceDvi || (hdmiCapsValid && !hdmiCapsIsHdmi);
 }
 
+// True when FMT spatial dithering operates in RGB space (all DisplayPort outputs and
+// non-YCbCr-4:2:0 HDMI/DVI outputs); YCbCr 4:2:0 clears FMT_RGB_RANDOM_ENABLE.
+constexpr bool output_is_rgb(bool isDp, bool hdmiY420Active) {
+	return isDp || !hdmiY420Active;
+}
+
 // On outputs where modeset can upgrade the link from GOP 8 bpc up to linkBpcCap,
 // use linkBpcCap so 30-bit depth is advertised before the first 10-bit modeset.
 constexpr uint8_t effective30BitLinkBpc(bool canUpgradeLink, uint8_t activeLinkBpc, uint8_t linkBpcCap) {

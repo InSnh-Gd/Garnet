@@ -1155,10 +1155,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                     }
                     const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
                     const bool wakeFmtIsDvi = activeOutputIsDviLocked();
+                    const bool wakeFmtIsRgb = activeOutputIsRgbLocked();
                     if (!needFullRetrain &&
                         !rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
                                                           static_cast<int32_t>(fCurrentDepth),
-                                                          wakeFmtBpc, wakeFmtIsDvi)) {
+                                                          wakeFmtBpc, wakeFmtIsDvi, wakeFmtIsRgb)) {
                         RDNA4LOG("primary-fb: DPMS fast wake plane format sync failed otg=%u depth=%d — retraining",
                                  fActiveOutput.otg, static_cast<int>(fCurrentDepth));
                         needFullRetrain = true;
@@ -1690,9 +1691,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
                         const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
                         const bool wakeFmtIsDvi = activeOutputIsDviLocked();
+                        const bool wakeFmtIsRgb = activeOutputIsRgbLocked();
                         if (!rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
                                                               static_cast<int32_t>(fCurrentDepth),
-                                                              wakeFmtBpc, wakeFmtIsDvi)) {
+                                                              wakeFmtBpc, wakeFmtIsDvi, wakeFmtIsRgb)) {
                             RDNA4LOG("primary-fb: S3 fast wake plane format sync failed otg=%u depth=%d — retraining",
                                      fActiveOutput.otg, static_cast<int>(fCurrentDepth));
                             wakeNeedsRetrain = true;

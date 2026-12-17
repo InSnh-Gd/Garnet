@@ -283,6 +283,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
 
     if (live.isDp) {
         fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+        fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
         if (live.isHpo && live.hpoStreamEnc < 4u) {
             const uint32_t hpf = mmio.rdSeg(
                 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt + live.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
@@ -309,6 +310,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     } else if (live.dig < 4u) {
         if (live.digMode == rdna4dpms::kDigModeDviTmds) {
             fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+            fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
         } else if (live.digMode == rdna4dpms::kDigModeHdmiFrl) {
             fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
         } else if (live.digMode == rdna4dpms::kDigModeHdmiTmds) {
@@ -317,6 +319,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
             }
         } else {
             fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+            fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
         }
         const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
         const uint32_t hdmiCtrl = mmio.rdSeg(2u, rdna4hdmi::kSeg2Dig0HdmiControl + db);
@@ -398,6 +401,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 fIsDp    = true;
                 fDpDualMode = rdna4dppp::DpDualModeCaps {};
                 fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+                fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
                 fAuxInst = live.aux;
                 __atomic_store_n(&fHpdPin, live.hpd < 4u ? live.hpd : 0u, __ATOMIC_RELEASE);
                 fDdcLine = (live.link < 4u) ? live.link : live.aux;
@@ -431,6 +435,9 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                                             fActiveOutput.digMode == rdna4dpms::kDigModeDviTmds)
                                                ? rdna4hdmi::HdmiTransport::DviTmds
                                                : rdna4hdmi::HdmiTransport::HdmiTmds;
+                    if (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds) {
+                        fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+                    }
                     fScdcProbe = rdna4hdmiauto::ScdcProbe{};
                     if (driver && fHdmiCaps.valid && fHdmiCaps.scdcPresent) {
                         uint8_t scdcVer = 0u;
@@ -476,6 +483,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                     fIsDp    = true;
                     fDpDualMode = rdna4dppp::DpDualModeCaps {};
                     fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+                    fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
                     fAuxInst = aux;
                     __atomic_store_n(&fHpdPin, aux, __ATOMIC_RELEASE);
                     fDdcLine = aux;
@@ -536,6 +544,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 if (fDpDualMode.forceDvi || (fHdmiCaps.valid && !fHdmiCaps.isHdmi) ||
                     (haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeDviTmds)) {
                     fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+                    fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
                 } else if (haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeHdmiFrl) {
                     fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
                 } else if ((haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeHdmiTmds) ||
@@ -580,6 +589,7 @@ void AMDGarnetPrimaryFramebuffer::decodeEdidCapsLocked() {
     const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
     if (!isDp && (fDpDualMode.forceDvi || (fHdmiCaps.valid && !fHdmiCaps.isHdmi))) {
         fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+        fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
     }
     const bool dpAdaptive = fDpcdCaps.valid && fDpcdCaps.msaTimingParIgnore;
     const bool dpAsSdp = dpAdaptive && fDpcdCaps.adaptiveSyncSdpSupported;
