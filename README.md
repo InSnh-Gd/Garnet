@@ -149,7 +149,7 @@ Re-lock Full SIP (`0x00000000`) from `Garnet.app` afterward if you want Full SIP
 | `garnet-hdmi-frl=0` | Disable HDMI 2.1 FRL and force legacy HDMI TMDS mode. |
 | `garnet-multi-display=0` | Disable automatic secondary DisplayPort/HDMI bring-up (primary display only). |
 | `garnet-hdr10=0`, `garnet-vrr=0`, `garnet-hwcursor=0` | Individually disable HDR10, FreeSync VRR, or hardware cursors for triage. |
-| `garnet-hdr-refwhite=<80..1000>`, `garnet-hdr-slider=0` | Adjust HDR10 SDR desktop white luminance in nits (`0`/unset = `203` nits hardware bypass; also tunable live via `garnetctl display-options set --hdr-refwhite <nits\|auto> --live`), or disable locked-HDR macOS brightness slider bridging. |
+| `garnet-hdr-refwhite=<80..1000>`, `garnet-hdr-slider=<0\|1\|2>` | Adjust HDR10 SDR desktop white luminance in nits (`0`/unset = `203` nits hardware bypass; also tunable live via `garnetctl display-options set --hdr-refwhite <nits\|auto> --live`), or control HDR10 macOS brightness slider bridging (`0` = off, `1`/unset = auto on locked-DDC monitors, `2` = force in HDR10 while keeping SDR DDC isolated). |
 | `garnet-dcc=0`, `garnet-dcc-scanout=0` | Disable default-ON GFX12 Inline DCC VRAM compression globally or for display scanout only. |
 | `garnet-gva=0`, `garnet-vt=0` | Disable AppleGVA or VideoToolbox hardware video (useful when keeping an Intel iGPU for Quick Sync). |
 | `garnet-gfxoff=0` | Disable default-ON runtime GFXOFF idle GPU power gating. |

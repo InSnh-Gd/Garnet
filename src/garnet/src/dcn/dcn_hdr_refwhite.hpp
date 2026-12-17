@@ -24,6 +24,7 @@ uint32_t hdrRefWhiteEffectiveNits(uint32_t dispIdx);
 uint32_t hdrRefWhitePeakNits(uint32_t dispIdx);
 uint32_t hdrRefWhiteSliderMaxNits(uint32_t dispIdx);
 uint32_t hdrRefWhiteBootArgNits();
+uint32_t hdrRefWhiteSliderMode();
 bool     hdrRefWhiteSliderAllowed();
 
 // Record display online/HDR10/peak-luminance metadata (zero HW/lease work).

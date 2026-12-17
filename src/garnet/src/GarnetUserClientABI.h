@@ -50,11 +50,15 @@
 #define RDNA4_HDR_REFWHITE_SRC_BOOTARG          1u
 #define RDNA4_HDR_REFWHITE_SRC_LIVE             2u
 #define RDNA4_HDR_REFWHITE_SRC_SLIDER           3u
+#define RDNA4_HDR_SLIDER_MODE_OFF               0u
+#define RDNA4_HDR_SLIDER_MODE_AUTO              1u
+#define RDNA4_HDR_SLIDER_MODE_FORCE             2u
 #define RDNA4_HDR_REFWHITE_FLAG_HDR_ACTIVE      (1u << 0)
 #define RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED  (1u << 1)
 #define RDNA4_HDR_REFWHITE_FLAG_SLIDER_LOCKED   (1u << 2)
 #define RDNA4_HDR_REFWHITE_FLAG_ONLINE          (1u << 3)
 #define RDNA4_HDR_REFWHITE_FLAG_LUT_ACTIVE      (1u << 4)
+#define RDNA4_HDR_REFWHITE_FLAG_SLIDER_FORCED   (1u << 5)
 
 enum GarnetUserClientSelector : uint32_t {
     kGarnetUcGetInfo             = 0u,
@@ -251,7 +255,7 @@ struct RDNA4HdrRefWhiteHeadState {
 struct RDNA4HdrRefWhiteState {
     uint32_t version;         // RDNA4_HDR_REFWHITE_ABI_VERSION (1)
     uint32_t boot_arg_nits;   // 0 if unset, else clamped [80..1000]
-    uint32_t slider_allowed;  // 1 unless garnet-hdr-slider=0
+    uint32_t slider_allowed;  // 0 = off, 1 = auto (locked HDR10 only), 2 = force (always in HDR10)
     uint32_t head_count;      // RDNA4_HDR_REFWHITE_MAX_HEADS (4)
     struct RDNA4HdrRefWhiteHeadState heads[RDNA4_HDR_REFWHITE_MAX_HEADS];
 };

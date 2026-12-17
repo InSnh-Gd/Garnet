@@ -1299,13 +1299,15 @@ int test_multihead_hdr_isolation_and_secondary_rebind() {
 }
 
 int test_hdr10_locked_brightness_slider_bridge() {
-    // 1. BootPolicy: garnet-hdr-slider defaults ON; =0 disables bridge while keeping DDC active.
+    // 1. BootPolicy: garnet-hdr-slider defaults ON (auto, not forced); =0 disables; =2 forces in HDR10.
     const BootPolicy pDef = compute_boot_policy(false, 1u, false, 1u, false, 1u);
     const BootPolicy pOff = compute_boot_policy(false, 1u, false, 1u, false, 1u, true, 0u);
-    const BootPolicy pNoDdc = compute_boot_policy(false, 1u, true, 0u, false, 1u, true, 1u);
-    CHECK(pDef.hdrSliderEnabled);
-    CHECK(!pOff.hdrSliderEnabled && pOff.ddcParamHandlerEnabled);
-    CHECK(!pNoDdc.hdrSliderEnabled);
+    const BootPolicy pForce = compute_boot_policy(false, 1u, false, 1u, false, 1u, true, 2u);
+    const BootPolicy pNoDdc = compute_boot_policy(false, 1u, true, 0u, false, 1u, true, 2u);
+    CHECK(pDef.hdrSliderEnabled && !pDef.hdrSliderForce);
+    CHECK(!pOff.hdrSliderEnabled && !pOff.hdrSliderForce && pOff.ddcParamHandlerEnabled);
+    CHECK(pForce.hdrSliderEnabled && pForce.hdrSliderForce);
+    CHECK(!pNoDdc.hdrSliderEnabled && !pNoDdc.hdrSliderForce);
 
     // 2. SDR probe establishes physical brightness=45/100; entering HDR10 saves 45 without bridging yet.
     DisplayDdcState ddc {};
@@ -1379,6 +1381,60 @@ int test_hdr10_locked_brightness_slider_bridge() {
     CHECK(bridgeTargetNits == 0u);
     CHECK(!ddcOff.request_set_hdr_slider(50u, &clamped, &targetNits));
     CHECK(!ddcOff.request_set_param(kParamBrightness, 50u, 2100u, &clamped));
+
+    // 8. Force mode (garnet-hdr-slider=2): bridges immediately on HDR10 entry even when VCP 0x10
+    // is unlocked, while keeping SDR physical DDC brightness 100% isolated across enter/exit.
+    DisplayDdcState ddcForce {};
+    ddcForce.hdrSliderBridgeEnabled = true;
+    ddcForce.hdrSliderBridgeForce = true;
+    CHECK(ddcForce.apply_continuous_probe(kParamBrightness, rBr45, 1000u));
+    CHECK(!ddcForce.is_hdr_slider_bridged() && !ddcForce.is_hdr_physical_brightness_gated());
+    CHECK(ddcForce.can_write_param(kParamBrightness, 1500u));
+
+    CHECK(!ddcForce.set_hdr10_active(true));
+    CHECK(ddcForce.hdr10Active && !ddcForce.hdrBrightnessLocked);
+    CHECK(ddcForce.is_hdr_slider_bridged() && ddcForce.is_hdr_physical_brightness_gated());
+    CHECK(ddcForce.savedSdrBrightness == 45u && ddcForce.ch[kParamBrightness].cachedValue == 45u);
+    CHECK(snapshot_verified_params(ddcForce).entries[kParamBrightness].value == static_cast<int32_t>(anchor));
+
+    // Physical VCP 0x10 writes & read refreshes are gated while force-bridged in HDR10.
+    CHECK(!ddcForce.can_write_param(kParamBrightness, 2000u));
+    CHECK(!ddcForce.should_refresh_read_cache(kParamBrightness, 10000u));
+    CHECK(ddcForce.apply_continuous_probe(kParamBrightness, badReply, 10000u));
+    CHECK(ddcForce.ch[kParamBrightness].supported && ddcForce.hdrSliderValue == anchor);
+
+    // Slider move in force mode immediately updates refWhite with zero DDC writes & zero SDR mutation.
+    CHECK(ddcForce.request_set_hdr_slider(75u, &clamped, &targetNits));
+    CHECK(clamped == 75u &&
+          targetNits == rdna4hdr::slider_to_refwhite_nits(75u, 100u, DCN41_HDR_SLIDER_MAX_DEFAULT_NITS));
+    CHECK(!ddcForce.ch[kParamBrightness].pendingDirty);
+    CHECK(ddcForce.ch[kParamBrightness].cachedValue == 45u && ddcForce.savedSdrBrightness == 45u);
+    CHECK(snapshot_verified_params(ddcForce).entries[kParamBrightness].value == 75);
+
+    // External live refWhite reverse-syncs slider position in force mode too.
+    CHECK(ddcForce.sync_hdr_refwhite_slider(350u, 600u));
+    CHECK(ddcForce.hdrSliderValue == want350);
+    CHECK(ddcForce.savedSdrBrightness == 45u);
+
+    // Exiting HDR10 restores physical SDR brightness (45) and re-enables physical VCP 0x10 writes.
+    CHECK(ddcForce.set_hdr10_active(false));
+    CHECK(!ddcForce.is_hdr_slider_bridged() && !ddcForce.is_hdr_physical_brightness_gated());
+    CHECK(ddcForce.ch[kParamBrightness].cachedValue == 45u);
+    CHECK(snapshot_verified_params(ddcForce).entries[kParamBrightness].value == 45);
+    CHECK(ddcForce.request_set_param(kParamBrightness, 60u, 11000u, &clamped));
+    CHECK(clamped == 60u && ddcForce.ch[kParamBrightness].pendingDirty);
+
+    // 9. Cold boot directly into HDR10 with force mode: initial probe still runs to verify VCP 0x10,
+    // then immediately activates force bridging.
+    DisplayDdcState ddcColdHdr {};
+    ddcColdHdr.hdrSliderBridgeEnabled = true;
+    ddcColdHdr.hdrSliderBridgeForce = true;
+    CHECK(!ddcColdHdr.set_hdr10_active(true));
+    CHECK(!ddcColdHdr.is_hdr_slider_bridged() && !ddcColdHdr.is_hdr_physical_brightness_gated());
+    CHECK(ddcColdHdr.apply_continuous_probe(kParamBrightness, rBr45, 500u));
+    CHECK(ddcColdHdr.ch[kParamBrightness].supported && ddcColdHdr.savedSdrBrightness == 45u);
+    CHECK(ddcColdHdr.is_hdr_slider_bridged() && ddcColdHdr.is_hdr_physical_brightness_gated());
+    CHECK(snapshot_verified_params(ddcColdHdr).entries[kParamBrightness].value == static_cast<int32_t>(anchor));
     return 0;
 }
 

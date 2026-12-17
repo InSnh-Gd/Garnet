@@ -28,7 +28,7 @@ volatile uint32_t gBootParsed = 0u;
 rdna4hdr::PolicyTable gPolicy {};
 
 volatile uint32_t gBootArgNitsAtomic = 0u;
-volatile uint32_t gSliderAllowedAtomic = 1u;
+volatile uint32_t gSliderModeAtomic = RDNA4_HDR_SLIDER_MODE_AUTO;
 volatile uint32_t gEffNitsAtomic[rdna4hdr::kMaxHeads] = {
     DCN41_HDR_REFWHITE_DEFAULT_NITS,
     DCN41_HDR_REFWHITE_DEFAULT_NITS,
@@ -64,7 +64,7 @@ IOLock *ensure_lock() {
 
 void sync_atomics_locked() {
     __atomic_store_n(&gBootArgNitsAtomic, gPolicy.bootArgNits, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSliderAllowedAtomic, gPolicy.sliderAllowed ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSliderModeAtomic, gPolicy.sliderMode, __ATOMIC_RELEASE);
     for (uint32_t i = 0u; i < rdna4hdr::kMaxHeads; ++i) {
         __atomic_store_n(&gEffNitsAtomic[i], gPolicy.effective_nits(i), __ATOMIC_RELEASE);
         __atomic_store_n(&gPeakNitsAtomic[i], gPolicy.peak_nits(i), __ATOMIC_RELEASE);
@@ -96,13 +96,13 @@ void hdrRefWhiteInitBootArgs() {
     const bool hasRw = PE_parse_boot_argn("garnet-hdr-refwhite", &rawRw, sizeof(rawRw));
     const bool hasSl = PE_parse_boot_argn("garnet-hdr-slider", &rawSl, sizeof(rawSl));
     const uint32_t bootNits = rdna4hdr::boot_arg_refwhite_nits(hasRw, rawRw);
-    const bool allowSlider = rdna4hdr::boot_arg_hdr_slider_enabled(hasSl, rawSl);
+    const uint32_t sliderMode = rdna4hdr::boot_arg_hdr_slider_mode(hasSl, rawSl);
 
     bool firstInit = false;
     uint32_t eff0 = DCN41_HDR_REFWHITE_DEFAULT_NITS;
     IOLockLock(lk);
     if (__atomic_load_n(&gBootParsed, __ATOMIC_ACQUIRE) == 0u) {
-        gPolicy.configure_boot(bootNits, allowSlider);
+        gPolicy.configure_boot(bootNits, sliderMode);
         sync_atomics_locked();
         eff0 = gPolicy.effective_nits(0u);
         __atomic_store_n(&gBootParsed, 1u, __ATOMIC_RELEASE);
@@ -111,8 +111,8 @@ void hdrRefWhiteInitBootArgs() {
     IOLockUnlock(lk);
 
     if (firstInit) {
-        RDNA4LOG("hdr-refwhite: init bootArg=%u eff=%u nits slider=%u",
-                 bootNits, eff0, allowSlider ? 1u : 0u);
+        RDNA4LOG("hdr-refwhite: init bootArg=%u eff=%u nits sliderMode=%u",
+                 bootNits, eff0, sliderMode);
     }
 }
 
@@ -142,8 +142,12 @@ uint32_t hdrRefWhiteBootArgNits() {
     return __atomic_load_n(&gBootArgNitsAtomic, __ATOMIC_ACQUIRE);
 }
 
+uint32_t hdrRefWhiteSliderMode() {
+    return __atomic_load_n(&gSliderModeAtomic, __ATOMIC_ACQUIRE);
+}
+
 bool hdrRefWhiteSliderAllowed() {
-    return __atomic_load_n(&gSliderAllowedAtomic, __ATOMIC_ACQUIRE) != 0u;
+    return hdrRefWhiteSliderMode() != RDNA4_HDR_SLIDER_MODE_OFF;
 }
 
 void hdrRefWhiteNoteHeadState(uint32_t dispIdx,
@@ -249,7 +253,7 @@ void hdrRefWhiteApplyFromSlider(uint32_t dispIdx, uint32_t targetNits) {
     uint32_t peak = DCN41_HDR_PEAK_DEFAULT_NITS;
 
     IOLockLock(lk);
-    if (gPolicy.sliderAllowed &&
+    if (gPolicy.slider_allowed() &&
         gPolicy.apply_live_set(dispIdx, clamped, RDNA4_HDR_REFWHITE_SRC_SLIDER)) {
         sync_atomics_locked();
         eff = gPolicy.effective_nits(dispIdx);
@@ -279,10 +283,12 @@ void hdrRefWhitePublishDriverSummary(GarnetDriver *driver) {
     if (!driver) return;
     const uint32_t bootNits = __atomic_load_n(&gBootArgNitsAtomic, __ATOMIC_ACQUIRE);
     const uint32_t eff0 = __atomic_load_n(&gEffNitsAtomic[0], __ATOMIC_ACQUIRE);
-    const bool sliderOn = __atomic_load_n(&gSliderAllowedAtomic, __ATOMIC_ACQUIRE) != 0u;
+    const uint32_t sliderMode = __atomic_load_n(&gSliderModeAtomic, __ATOMIC_ACQUIRE);
     driver->setProperty("Garnet,HdrRefWhiteBootArgNits", static_cast<uint64_t>(bootNits), 32u);
     driver->setProperty("Garnet,HdrRefWhiteNits", static_cast<uint64_t>(eff0), 32u);
-    driver->setProperty("Garnet,HdrSliderEnabled", sliderOn ? kOSBooleanTrue : kOSBooleanFalse);
+    driver->setProperty("Garnet,HdrSliderEnabled",
+                        (sliderMode != RDNA4_HDR_SLIDER_MODE_OFF) ? kOSBooleanTrue : kOSBooleanFalse);
+    driver->setProperty("Garnet,HdrSliderMode", static_cast<uint64_t>(sliderMode), 32u);
 }
 
 }  // namespace rdna4dcn

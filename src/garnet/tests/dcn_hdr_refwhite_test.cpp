@@ -34,9 +34,23 @@ void testBootArgAndRequestValidation() {
     CHECK(boot_arg_refwhite_nits(true, 350u) == 350u, "boot-arg 350 preserved");
     CHECK(boot_arg_refwhite_nits(true, 2500u) == 1000u, "boot-arg >1000 clamps to 1000");
 
+    CHECK(boot_arg_hdr_slider_mode(false, 0u) == RDNA4_HDR_SLIDER_MODE_AUTO,
+          "slider mode defaults to AUTO (1) when absent");
+    CHECK(boot_arg_hdr_slider_mode(true, 0u) == RDNA4_HDR_SLIDER_MODE_OFF,
+          "slider mode OFF for =0 kill-switch");
+    CHECK(boot_arg_hdr_slider_mode(true, 1u) == RDNA4_HDR_SLIDER_MODE_AUTO,
+          "slider mode AUTO for =1");
+    CHECK(boot_arg_hdr_slider_mode(true, 2u) == RDNA4_HDR_SLIDER_MODE_FORCE,
+          "slider mode FORCE for =2");
+    CHECK(boot_arg_hdr_slider_mode(true, 9u) == RDNA4_HDR_SLIDER_MODE_AUTO,
+          "unknown non-zero slider mode falls back safely to AUTO");
     CHECK(boot_arg_hdr_slider_enabled(false, 0u), "slider defaults ON when absent");
     CHECK(boot_arg_hdr_slider_enabled(true, 1u), "slider ON for =1");
+    CHECK(boot_arg_hdr_slider_enabled(true, 2u), "slider ON for =2 force");
     CHECK(!boot_arg_hdr_slider_enabled(true, 0u), "slider OFF for =0 kill-switch");
+    CHECK(!boot_arg_hdr_slider_forced(false, 0u), "slider not forced when absent");
+    CHECK(!boot_arg_hdr_slider_forced(true, 1u), "slider not forced for =1");
+    CHECK(boot_arg_hdr_slider_forced(true, 2u), "slider forced for =2");
 
     RDNA4HdrRefWhiteRequest req {};
     req.version = RDNA4_HDR_REFWHITE_ABI_VERSION;
@@ -165,6 +179,26 @@ void testPolicyTablePrecedenceAndTelemetry() {
     CHECK(st.heads[0].effective_nits == 280u && st.heads[0].source == RDNA4_HDR_REFWHITE_SRC_SLIDER &&
               (st.heads[0].flags & RDNA4_HDR_REFWHITE_FLAG_LUT_ACTIVE) != 0u,
           "slider update sets SRC_SLIDER and LUT_ACTIVE");
+
+    // Force slider mode (=2) exposes slider_allowed=2 and SLIDER_FORCED without spoofing SLIDER_LOCKED.
+    PolicyTable ptForce {};
+    ptForce.configure_boot(0u, RDNA4_HDR_SLIDER_MODE_FORCE);
+    ptForce.note_head_state(0u, true, true, 1000u, 0u);
+    CHECK(ptForce.slider_allowed() && ptForce.slider_forced(), "force mode reports allowed and forced");
+    ptForce.fill_uc_state(&st);
+    CHECK(st.slider_allowed == RDNA4_HDR_SLIDER_MODE_FORCE &&
+              (st.heads[0].flags & RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED) != 0u &&
+              (st.heads[0].flags & RDNA4_HDR_REFWHITE_FLAG_SLIDER_FORCED) != 0u &&
+              (st.heads[0].flags & RDNA4_HDR_REFWHITE_FLAG_SLIDER_LOCKED) == 0u,
+          "force mode sets SLIDER_FORCED cleanly without spoofing physical SLIDER_LOCKED");
+
+    PolicyTable ptOff {};
+    ptOff.configure_boot(0u, RDNA4_HDR_SLIDER_MODE_OFF);
+    ptOff.fill_uc_state(&st);
+    CHECK(!ptOff.slider_allowed() && !ptOff.slider_forced() && st.slider_allowed == 0u &&
+              (st.heads[0].flags & (RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED |
+                                    RDNA4_HDR_REFWHITE_FLAG_SLIDER_FORCED)) == 0u,
+          "disabled slider mode clears SLIDER_ENABLED and SLIDER_FORCED");
 }
 
 }  // namespace

@@ -149,7 +149,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 | `garnet-hdmi-frl=0` | 关闭 HDMI 2.1 FRL，强制退回传统 HDMI TMDS 模式。 |
 | `garnet-multi-display=0` | 关闭自动副屏 DisplayPort/HDMI 点亮（仅保留主屏）。 |
 | `garnet-hdr10=0`、`garnet-vrr=0`、`garnet-hwcursor=0` | 分别关闭 HDR10、FreeSync VRR 或硬件光标，用于问题排查。 |
-| `garnet-hdr-refwhite=<80..1000>`、`garnet-hdr-slider=0` | 调整 HDR10 下桌面 SDR 参考白亮度（单位 nit，`0`/未设置 = `203` nit 硬件直通；也支持 `garnetctl display-options set --hdr-refwhite <nits\|auto> --live` 热生效），或关闭 HDR 亮度锁定时对 macOS 亮度滑块的桥接。 |
+| `garnet-hdr-refwhite=<80..1000>`、`garnet-hdr-slider=<0\|1\|2>` | 调整 HDR10 下桌面 SDR 参考白亮度（单位 nit，`0`/未设置 = `203` nit 硬件直通；也支持 `garnetctl display-options set --hdr-refwhite <nits\|auto> --live` 热生效），或控制 HDR10 下 macOS 亮度滑块桥接模式（`0` 关闭、`1`/默认 仅在显示器锁定 DDC 亮度时自动桥接、`2` 在 HDR10 下始终桥接并保持 SDR 物理背光隔离）。 |
 | `garnet-dcc=0`、`garnet-dcc-scanout=0` | 全局关闭默认开启的 GFX12 Inline DCC 显存压缩，或仅关闭显示扫描输出侧 DCC 压缩。 |
 | `garnet-gva=0`、`garnet-vt=0` | 关闭 AppleGVA 或 VideoToolbox 硬件视频（保留 Intel 核显使用 Quick Sync 时常用）。 |
 | `garnet-gfxoff=0` | 关闭默认开启的运行时 GFXOFF 空闲节能。 |

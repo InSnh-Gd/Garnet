@@ -12,6 +12,7 @@ public struct RDNA4HdrRefWhiteHeadSnapshot: Codable, Equatable, Sendable {
     public let lutActive: Bool
     public let sliderEnabled: Bool
     public let sliderLocked: Bool
+    public let sliderForced: Bool
 
     public init(
         displayIndex: Int,
@@ -24,7 +25,8 @@ public struct RDNA4HdrRefWhiteHeadSnapshot: Codable, Equatable, Sendable {
         source: String,
         lutActive: Bool,
         sliderEnabled: Bool,
-        sliderLocked: Bool
+        sliderLocked: Bool,
+        sliderForced: Bool = false
     ) {
         self.displayIndex = displayIndex
         self.online = online
@@ -37,6 +39,7 @@ public struct RDNA4HdrRefWhiteHeadSnapshot: Codable, Equatable, Sendable {
         self.lutActive = lutActive
         self.sliderEnabled = sliderEnabled
         self.sliderLocked = sliderLocked
+        self.sliderForced = sliderForced
     }
 }
 
@@ -44,17 +47,20 @@ public struct RDNA4HdrRefWhiteStateSnapshot: Codable, Equatable, Sendable {
     public let version: UInt32
     public let bootArgNits: Int
     public let sliderAllowed: Bool
+    public let sliderMode: Int
     public let heads: [RDNA4HdrRefWhiteHeadSnapshot]
 
     public init(
         version: UInt32,
         bootArgNits: Int,
         sliderAllowed: Bool,
+        sliderMode: Int? = nil,
         heads: [RDNA4HdrRefWhiteHeadSnapshot]
     ) {
         self.version = version
         self.bootArgNits = bootArgNits
         self.sliderAllowed = sliderAllowed
+        self.sliderMode = sliderMode ?? (sliderAllowed ? 1 : 0)
         self.heads = heads
     }
 }
@@ -64,17 +70,20 @@ public struct GarnetHdrRefWhiteIoregSnapshot: Codable, Equatable, Sendable {
     public let effectiveNits: Int
     public let bootArgNits: Int
     public let sliderEnabled: Bool
+    public let sliderMode: Int
 
     public init(
         available: Bool = false,
         effectiveNits: Int = GarnetHdrRefWhiteControl.defaultNits,
         bootArgNits: Int = 0,
-        sliderEnabled: Bool = true
+        sliderEnabled: Bool = true,
+        sliderMode: Int? = nil
     ) {
         self.available = available
         self.effectiveNits = effectiveNits
         self.bootArgNits = bootArgNits
         self.sliderEnabled = sliderEnabled
+        self.sliderMode = sliderMode ?? (sliderEnabled ? 1 : 0)
     }
 }
 
@@ -104,11 +113,13 @@ public enum GarnetHdrRefWhiteControl {
     public static let minNits = 80
     public static let maxNits = 1000
 
+    // Must match GarnetUserClientABI.h RDNA4_HDR_REFWHITE_FLAG_* bit positions exactly.
     public static let flagHdrActive: UInt32 = 1 << 0
-    public static let flagLutActive: UInt32 = 1 << 1
-    public static let flagSliderEnabled: UInt32 = 1 << 2
-    public static let flagSliderLocked: UInt32 = 1 << 3
-    public static let flagOnline: UInt32 = 1 << 4
+    public static let flagSliderEnabled: UInt32 = 1 << 1
+    public static let flagSliderLocked: UInt32 = 1 << 2
+    public static let flagOnline: UInt32 = 1 << 3
+    public static let flagLutActive: UInt32 = 1 << 4
+    public static let flagSliderForced: UInt32 = 1 << 5
 
     public static func sourceLabel(for code: UInt32) -> String {
         switch code {
@@ -190,7 +201,9 @@ public enum GarnetHdrRefWhiteControl {
         guard bytes.count >= stateStructSize else { return nil }
         let version = readLE32(bytes, offset: 0)
         let bootArgNits = Int(readLE32(bytes, offset: 4))
-        let sliderAllowed = readLE32(bytes, offset: 8) != 0
+        let rawSliderMode = Int(readLE32(bytes, offset: 8))
+        let sliderMode = (rawSliderMode == 0) ? 0 : ((rawSliderMode == 2) ? 2 : 1)
+        let sliderAllowed = sliderMode != 0
         let rawCount = Int(readLE32(bytes, offset: 12))
         let count = min(max(rawCount, 0), maxHeads)
 
@@ -218,13 +231,15 @@ public enum GarnetHdrRefWhiteControl {
                 source: source,
                 lutActive: (flags & flagLutActive) != 0,
                 sliderEnabled: (flags & flagSliderEnabled) != 0,
-                sliderLocked: (flags & flagSliderLocked) != 0
+                sliderLocked: (flags & flagSliderLocked) != 0,
+                sliderForced: (flags & flagSliderForced) != 0
             ))
         }
         return RDNA4HdrRefWhiteStateSnapshot(
             version: version,
             bootArgNits: bootArgNits,
             sliderAllowed: sliderAllowed,
+            sliderMode: sliderMode,
             heads: heads
         )
     }
@@ -238,12 +253,20 @@ public enum GarnetHdrRefWhiteControl {
         let eff = parseIntProperty(key: "Garnet,HdrRefWhiteNits", in: driverIoreg)
         let bootArg = parseIntProperty(key: "Garnet,HdrRefWhiteBootArgNits", in: driverIoreg)
         let slider = parseBoolProperty(key: "Garnet,HdrSliderEnabled", in: driverIoreg)
-        let available = (eff != nil || bootArg != nil || slider != nil)
+        let rawMode = parseIntProperty(key: "Garnet,HdrSliderMode", in: driverIoreg)
+        let resolvedMode: Int
+        if let rawMode {
+            resolvedMode = (rawMode == 0) ? 0 : ((rawMode == 2) ? 2 : 1)
+        } else {
+            resolvedMode = (slider ?? true) ? 1 : 0
+        }
+        let available = (eff != nil || bootArg != nil || slider != nil || rawMode != nil)
         return GarnetHdrRefWhiteIoregSnapshot(
             available: available,
             effectiveNits: eff ?? defaultNits,
             bootArgNits: bootArg ?? 0,
-            sliderEnabled: slider ?? true
+            sliderEnabled: slider ?? (resolvedMode != 0),
+            sliderMode: resolvedMode
         )
     }
 

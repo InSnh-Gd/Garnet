@@ -561,15 +561,20 @@ struct OpenCoreAssistantView: View {
                                     .foregroundColor(.secondary)
                             }
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Toggle("Bridge macOS Brightness Slider in HDR10", isOn: Binding(
-                                    get: { model.displayOptions.hdrBrightnessSlider },
+                            VStack(alignment: .leading, spacing: 4) {
+                                Picker("HDR10 Brightness Slider Bridge", selection: Binding(
+                                    get: { model.displayOptions.hdrSliderMode },
                                     set: { newValue in
-                                        model.displayOptions.hdrBrightnessSlider = newValue
+                                        model.displayOptions.hdrSliderMode = newValue
                                         model.markDisplayOptionsEdited()
                                     }
-                                ))
-                                Text("When an HDR10 display locks DDC/CI backlight brightness, maps the macOS brightness slider to HDR SDR reference white without modifying SDR backlight settings.")
+                                )) {
+                                    Text("Off").tag(0)
+                                    Text("Auto (Locked)").tag(1)
+                                    Text("Force in HDR10").tag(2)
+                                }
+                                .pickerStyle(.segmented)
+                                Text("Auto maps the macOS brightness slider to HDR SDR reference white only when a monitor locks DDC/CI brightness in HDR10. Force bridges it in HDR10 even on unlocked monitors, while keeping SDR physical backlight isolated.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
