@@ -35,9 +35,11 @@ TEST_CORE := $(BUILD_DIR)/test_emu_core
 TEST_DISP := $(BUILD_DIR)/test_multidisplay_stress
 TEST_MATRIX := $(BUILD_DIR)/test_topology_matrix
 
-.PHONY: all test clean qemu-check
+.PHONY: all lib test clean qemu-check
 
 all: $(LIB_EMU) $(QEMU_MOCK_OBJ) $(TEST_CORE) $(TEST_DISP) $(TEST_MATRIX)
+
+lib: $(LIB_EMU)
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -45,7 +47,7 @@ $(BUILD_DIR):
 $(BUILD_DIR)/%.o: %.c rdna4_emu_types.h rdna4_dcn4.h rdna4_gmc_iommu.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(QEMU_MOCK_OBJ): ../qemu/garnet_rdna4_qemu.c ../qemu/qemu_ci_mock.h rdna4_emu_device.h rdna4_dcn4.h rdna4_gmc_iommu.h | $(BUILD_DIR)
+$(QEMU_MOCK_OBJ): ../qemu/garnet_rdna4_qemu.c ../qemu/qemu_ci_mock.h ../qemu/garnet_qemu_mock_api.h rdna4_emu_device.h rdna4_dcn4.h rdna4_gmc_iommu.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -DGARNET_QEMU_CI_MOCK -c $< -o $@
 
 $(LIB_EMU): $(CORE_OBJS)
@@ -71,11 +73,11 @@ qemu-check: $(QEMU_MOCK_OBJ)
 
 test: all
 	@echo "=== Running Virtual RDNA 4 Core Hardware CI (ASan+UBSan) ==="
-	./$(TEST_CORE)
+	$(if $(filter /%,$(TEST_CORE)),$(TEST_CORE),./$(TEST_CORE))
 	@echo "=== Running Heterogeneous Multi-Display Stress Matrix CI (ASan+UBSan) ==="
-	./$(TEST_DISP)
+	$(if $(filter /%,$(TEST_DISP)),$(TEST_DISP),./$(TEST_DISP))
 	@echo "=== Running 3-Display & 140+ Heterogeneous Topology Matrix CI (ASan+UBSan) ==="
-	./$(TEST_MATRIX)
+	$(if $(filter /%,$(TEST_MATRIX)),$(TEST_MATRIX),./$(TEST_MATRIX))
 
 clean:
 	rm -rf $(BUILD_DIR)
