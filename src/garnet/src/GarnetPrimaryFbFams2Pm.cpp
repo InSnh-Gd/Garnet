@@ -1149,9 +1149,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                                  wr.streamUnblanked ? 1u : 0u);
                         if (!wr.ok) needFullRetrain = true;
                     }
+                    const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
+                    const bool wakeFmtIsDvi = !fActiveOutput.isDp &&
+                                              (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
                     if (!needFullRetrain &&
                         !rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
-                                                          static_cast<int32_t>(fCurrentDepth))) {
+                                                          static_cast<int32_t>(fCurrentDepth),
+                                                          wakeFmtBpc, wakeFmtIsDvi)) {
                         RDNA4LOG("primary-fb: DPMS fast wake plane format sync failed otg=%u depth=%d — retraining",
                                  fActiveOutput.otg, static_cast<int>(fCurrentDepth));
                         needFullRetrain = true;
@@ -1168,6 +1172,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                 bool hdrChg = false, hdrAct = false;
                 syncHdr10SignalingLocked(&hdrChg, &hdrAct, /*forceReprogram=*/!needFullRetrain);
                 garnet_ddc_set_hdr_active(0u, hdrAct);
+                fWsaaDeferredModePending = false;
+                recordHwCommittedLocked();
+            } else if (coldWokeInDpms) {
+                fWsaaDeferredModePending = false;
+                recordHwCommittedLocked();
             }
         }
     }
@@ -1567,6 +1576,8 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
         *outHdrChanged = true;
     }
     if (outHdrActive) *outHdrActive = fHdrActive;
+    fWsaaDeferredModePending = false;
+    recordHwCommittedLocked();
     optimizeDet0AndUclkLocked(driver);
     markCursorNeedsProgram();
     freeSnapshots();
@@ -1652,8 +1663,12 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
                     }
                     if (!wakeNeedsRetrain) {
                         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                        const uint8_t wakeFmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
+                        const bool wakeFmtIsDvi = !fActiveOutput.isDp &&
+                                                  (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
                         if (!rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
-                                                              static_cast<int32_t>(fCurrentDepth))) {
+                                                              static_cast<int32_t>(fCurrentDepth),
+                                                              wakeFmtBpc, wakeFmtIsDvi)) {
                             RDNA4LOG("primary-fb: S3 fast wake plane format sync failed otg=%u depth=%d — retraining",
                                      fActiveOutput.otg, static_cast<int>(fCurrentDepth));
                             wakeNeedsRetrain = true;
@@ -1677,6 +1692,8 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             syncHdr10SignalingLocked(&hdrChanged, &hdrActive, /*forceReprogram=*/!wakeNeedsRetrain);
             hdrChanged = hdrChanged || wakeHdrChanged || (fHdrActive != prevWakeHdrActive);
             hdrActive = fHdrActive;
+            fWsaaDeferredModePending = false;
+            recordHwCommittedLocked();
             optimizeDet0AndUclkLocked(driver);
             markCursorNeedsProgram();
         }

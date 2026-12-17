@@ -66,8 +66,16 @@ constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBP instance stride
 constexpr uint32_t kSeg2Cnvc0PixFmt      = 0x0ccfu; // CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT (stride 0x16b)
 constexpr uint32_t kSeg2Cnvc0FmtCntl     = 0x0cd0u; // CNVC_CFG0_FORMAT_CONTROL
 constexpr uint32_t kSeg2Cnvc0Alpha2BitLut = 0x0cddu; // CNVC_CFG0_ALPHA_2BIT_LUT
-constexpr uint32_t kSeg2CnvcStride       = 0x016bu; // CNVC_CFG0..3 stride (0x0ccf, 0x0e3a, 0x0fa5, 0x1110)
+constexpr uint32_t kSeg2DppCmControl     = 0x0d67u; // CM0_CM_CONTROL (CM_BYPASS bit 0, stride 0x16b)
+constexpr uint32_t kSeg2DppCmPostCscCntl = 0x0d68u; // CM0_CM_POST_CSC_CONTROL
+constexpr uint32_t kSeg2DppCmBiasCrR     = 0x0d75u; // CM0_CM_BIAS_CR_R
+constexpr uint32_t kSeg2DppCmBiasYgCbB   = 0x0d76u; // CM0_CM_BIAS_Y_G_CB_B
+constexpr uint32_t kSeg2DppCmGamcorCntl  = 0x0d77u; // CM0_CM_GAMCOR_CONTROL
+constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u; // CM0_CM_HDR_MULT_COEF
+constexpr uint32_t kSeg2DppCmDealpha     = 0x0dc5u; // CM0_CM_DEALPHA
+constexpr uint32_t kSeg2CnvcStride       = 0x016bu; // CNVC_CFG0..3 / DPP0..3 stride (0x0ccf, 0x0e3a, 0x0fa5, 0x1110)
 
+constexpr uint32_t kSeg2Fmt0DynExpCntl   = 0x183fu; // FMT0_FMT_DYNAMIC_EXP_CNTL (abs 0x4cff, stride 0x5a)
 constexpr uint32_t kSeg2Fmt0Control      = 0x1840u; // FMT0_FMT_CONTROL (stride 0x5a)
 constexpr uint32_t kSeg2Fmt0BitDepthCntl = 0x1841u; // FMT0_FMT_BIT_DEPTH_CONTROL (0x1841, 0x189b, 0x18f5, 0x194f)
 constexpr uint32_t kSeg2Fmt0ClampCntl    = 0x1845u; // FMT0_FMT_CLAMP_CNTL
@@ -311,6 +319,16 @@ inline uint32_t fmtBitDepthControl(uint8_t bpc) {
 	if (bpc >= 10u) return kSpatialBase | (2u << 11); // SPATIAL10 (0x0000d100)
 	if (bpc <= 6u)  return 0x00000023u | kSpatialBase; // TRUNCATE10_ROUND + SPATIAL6
 	return kSpatialBase | (1u << 11); // SPATIAL8 (0x0000c900)
+}
+
+// Linux dcn10_opp.c::opp1_set_dyn_expansion (used by DCN 4.01 via dcn20_opp_funcs):
+// FMT_DYNAMIC_EXP_EN = bit 0, FMT_DYNAMIC_EXP_MODE = bit 4 (1 = 8->12b, 0 = 10/12->12b).
+// Enabled for DP / HDMI / HDMI FRL at 8, 10, or 12 bpc; disabled (0) for DVI or <=6 bpc.
+inline uint32_t fmtDynamicExpControl(uint8_t bpc, bool isDvi = false) {
+	if (isDvi) return 0u;
+	if (bpc >= 10u) return 0x00000001u; // EN=1, MODE=0 (10/12->12 bit)
+	if (bpc >= 8u)  return 0x00000011u; // EN=1, MODE=1 (8->12 bit)
+	return 0u;
 }
 
 inline uint8_t normalizeLinkBpc(uint8_t bpc) {
@@ -2196,9 +2214,47 @@ inline uint32_t resolveOtgHubpPipes(const Hw &hw, uint32_t otg, uint32_t pipesOu
 	return count;
 }
 
+// Deterministically clear DPP CM_CONTROL.CM_BYPASS (UEFI GOP / reset default = 1)
+// after initializing CM sub-blocks to identity, strictly under caller's OTG update lock.
+// When CM_BYPASS is already 0, leave CM registers untouched so active CM_POST_CSC is preserved.
+inline bool ensureCmEnabledLocked(const Hw &hw, uint32_t pipe) {
+	if (!hw.rdSeg || !hw.wrSeg || pipe >= 4u) return false;
+	constexpr uint32_t kCmControlBypassBit = 0x00000001u;
+	constexpr uint32_t kCmHdrMultMask      = 0x0003ffffu;
+	constexpr uint32_t kCmHdrMultOne       = 0x0001f000u; // 1.0 in DCN E6M12
+	const uint32_t cb = pipe * kSeg2CnvcStride;
+	const uint32_t cmCtl = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmControl + cb);
+	if (cmCtl == 0xffffffffu || (cmCtl & kCmControlBypassBit) == 0u) return true;
+	const uint32_t hdrVal = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmHdrMultCoef + cb);
+	if (hdrVal == 0xffffffffu) return false;
+	const uint32_t regs[] = {
+		kSeg2DppCmPostCscCntl + cb,
+		kSeg2DppCmBiasCrR + cb,
+		kSeg2DppCmBiasYgCbB + cb,
+		kSeg2DppCmDealpha + cb,
+		kSeg2DppCmGamcorCntl + cb,
+		kSeg2DppCmHdrMultCoef + cb,
+		kSeg2DppCmControl + cb,
+	};
+	const uint32_t vals[] = {
+		0u,
+		0u,
+		0u,
+		0u,
+		0u,
+		(hdrVal & ~kCmHdrMultMask) | kCmHdrMultOne,
+		cmCtl & ~kCmControlBypassBit,
+	};
+	for (uint32_t i = 0u; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+		if (!hw.wrSeg(hw.cookie, 2u, regs[i], vals[i])) return false;
+	}
+	return true;
+}
+
 // Program a single HUBP + DPP/CNVC pipe's surface pixel format for depth 0 (ARGB8888, fmt 8) or
 // depth 1 (ARGB2101010, fmt 10). Caller must hold OTG_MASTER_UPDATE_LOCK for the owning OTG.
-// Restores non-swapped ARGB HUBPRET crossbar (B=2/R=3) and standard CNVC_FORMAT_CONTROL.
+// Restores non-swapped ARGB HUBPRET crossbar (B=2/R=3), standard CNVC_FORMAT_CONTROL, and
+// clears UEFI GOP CM_CONTROL.CM_BYPASS with identity sub-blocks.
 inline bool programPlaneFormatLocked(const Hw &hw, uint32_t pipe, int32_t depth) {
 	if (!hw.rdSeg || !hw.wrSeg || pipe >= 4u || (depth != 0 && depth != 1)) return false;
 	constexpr uint32_t kHubpRetCbCrMask     = 0x00f00000u;
@@ -2228,12 +2284,16 @@ inline bool programPlaneFormatLocked(const Hw &hw, uint32_t pipe, int32_t depth)
 		// Map 2-bit alpha {0,1,2,3} -> {0x00, 0x55, 0xAA, 0xFF} (Linux cnv_alpha_2bit_lut defaults).
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, 0xffaa5500u)) return false;
 	}
+	if (!ensureCmEnabledLocked(hw, pipe)) return false;
 	return true;
 }
 
 // Atomic depth-only plane format transition under OTG_MASTER_UPDATE_LOCK (no link retrain).
 // Programs every HUBP/CNVC pipe feeding `otg` (including cross-mapped HUBP and 2:1 ODM partners).
-inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
+// When fmtLinkBpc != 0, also synchronizes FMT_BIT_DEPTH_CONTROL and FMT_DYNAMIC_EXP_CNTL on each
+// pipe inside the same OTG lock so same-timing 60 Hz depth switches never inherit raw GOP FMT=0.
+inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth,
+                               uint8_t fmtLinkBpc = 0u, bool fmtIsDvi = false) {
 	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
 	uint32_t pipes[4] {};
 	const uint32_t nPipes = resolveOtgHubpPipes(hw, otg, pipes);
@@ -2244,14 +2304,21 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	uint32_t origPix[4] {};
 	uint32_t origCtl[4] {};
 	uint32_t origLut[4] {};
+	uint32_t origFmtBpc[4] {};
+	uint32_t origFmtDyn[4] {};
 	for (uint32_t i = 0u; i < nPipes; ++i) {
 		const uint32_t hb = pipes[i] * kSeg2HubpStride;
 		const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+		const uint32_t fb = pipes[i] * kSeg2FmtStride;
 		origRet[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb);
 		origSurf[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
 		origPix[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
 		origCtl[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
 		origLut[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+		if (fmtLinkBpc != 0u) {
+			origFmtBpc[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
+			origFmtDyn[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb);
+		}
 		if (origRet[i] == 0xffffffffu || origSurf[i] == 0xffffffffu ||
 		    origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu) {
 			return false;
@@ -2278,17 +2345,31 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	bool ok = true;
 	for (uint32_t i = 0u; ok && i < nPipes; ++i) {
 		ok = programPlaneFormatLocked(hw, pipes[i], depth);
+		if (ok && fmtLinkBpc != 0u) {
+			const uint32_t fb = pipes[i] * kSeg2FmtStride;
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(fmtLinkBpc)) &&
+			     hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, fmtDynamicExpControl(fmtLinkBpc, fmtIsDvi));
+		}
 	}
 	if (!ok) {
 		for (uint32_t i = 0u; i < nPipes; ++i) {
 			const uint32_t hb = pipes[i] * kSeg2HubpStride;
 			const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+			const uint32_t fb = pipes[i] * kSeg2FmtStride;
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb, origRet[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, origPix[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl[i]);
 			if (origLut[i] != 0xffffffffu) {
 				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, origLut[i]);
+			}
+			if (fmtLinkBpc != 0u) {
+				if (origFmtBpc[i] != 0xffffffffu) {
+					(void)hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, origFmtBpc[i]);
+				}
+				if (origFmtDyn[i] != 0xffffffffu) {
+					(void)hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, origFmtDyn[i]);
+				}
 			}
 		}
 	}
@@ -2643,7 +2724,7 @@ struct Snapshot {
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t optcDataSrc, optcMemCfg, optcDataFmt, optcBytesPerPx, optcWidthCtrl;
 	uint32_t msa1, msa2, msa3, msa4, pixelFmt, msaColorim, msaMisc, secCntl, vidTiming, vidN, vidM, msaVbidMisc;
-	uint32_t hubpBlank0, fmtBitDepth;
+	uint32_t hubpBlank0, fmtBitDepth, fmtDynExp;
 	uint32_t hubpSurfCfg, cnvcPixFmt, cnvcFmtCntl, cnvcAlpha2BitLut;
 	uint32_t planePipeCount;
 	PlaneFormatSnap planeSnaps[4];
@@ -2734,6 +2815,7 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->msaVbidMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
 	s->hubpBlank0  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb);
 	s->fmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
+	s->fmtDynExp   = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb);
 	s->planePipeCount = nPipes;
 	for (uint32_t i = 0u; i < nPipes; ++i) {
 		s->planeSnaps[i] = capturePlaneFormatSnap(hw, resolvedPipes[i]);
@@ -3532,6 +3614,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (locked) {
 			if (!resizeActive) restore(2u, kSeg2HubpReq0Blank0 + hb, snap.hubpBlank0);
 			restore(2u, kSeg2Fmt0BitDepthCntl + fb, snap.fmtBitDepth);
+			restore(2u, kSeg2Fmt0DynExpCntl + fb, snap.fmtDynExp);
 			if (planeDepth >= 0) {
 				auto restorePlaneSnap = [&](const PlaneFormatSnap &ps) {
 					const uint32_t phb = ps.pipe * kSeg2HubpStride;
@@ -3793,6 +3876,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				    hBlankStart, tr.hBlankEnd, vBlankStart, tr.vBlankEnd);
 				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + targetPartner * kSeg2FmtStride,
 				                    fmtBitDepthControl(activeBpc));
+				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + targetPartner * kSeg2FmtStride,
+				                    fmtDynamicExpControl(activeBpc));
 				if (planeDepth >= 0) {
 					commitOk &= programPlaneFormatLocked(hw, targetPartner, planeDepth);
 				}
@@ -3835,6 +3920,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (activeUseOdm && targetPartner < 4u) syncHubpVready(targetPartner);
 		}
 		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
+		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, fmtDynamicExpControl(activeBpc));
 		bool planeOk = true;
 		if (planeDepth >= 0) {
 			uint32_t pipes[4] {};

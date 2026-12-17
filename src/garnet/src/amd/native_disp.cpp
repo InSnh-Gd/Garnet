@@ -451,7 +451,10 @@ struct KernelEnv {
     }
 
     bool transition_busy(uint64_t pipe) {
-        return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::displayTransitionBusy() : false;
+        return disp_index_for_pipe(pipe) == 0u
+                   ? rdna4fbprimary::primary_pipe_should_hold_flips(
+                         rdna4dcn::displayTransitionBusy(), garnet_primary_fb_wsaa_deferred())
+                   : false;
     }
     uint32_t plane_format(uint64_t pipe) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);

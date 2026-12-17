@@ -1952,14 +1952,16 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 	out->maxDepthIndex = allow30 ? 1u : 0u;
 	out->imageWidthMm = t.imageWidthMm;
 	out->imageHeightMm = t.imageHeightMm;
-	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10); Native (0x02000000) on unscaled preferred/console match.
+	// Valid | Safe (0x3); Default (0x4) only on activeModeId (never HDR10);
+	// Native (0x02000000) only on unscaled SDR preferred/console matches (never HDR10).
 	out->flags = 0x3u;
 	if (!isInstalled && !isBuiltinHdr && static_cast<uint32_t>(modeId) == t.activeModeId) {
 		out->flags |= 0x4u;
 	}
 	const bool isScaled = isInstalled && im.isScaled();
-	if (!isScaled &&
-	    (m.preferred || (!isInstalled && !isBuiltinHdr && t.fromEdid && idx == 0u) ||
+	const bool isHdr10 = isBuiltinHdr || (isInstalled && im.isHdr10());
+	if (!isScaled && !isHdr10 &&
+	    (m.preferred || (!isInstalled && t.fromEdid && idx == 0u) ||
 	     (m.width == t.consoleWidth && m.height == t.consoleHeight))) {
 		out->flags |= 0x02000000u;
 	}
@@ -2225,6 +2227,67 @@ inline uint32_t resolve_s3_wake_target_mode(const ModeTable &t,
         }
     }
     return t.activeModeId;
+}
+
+// Native IOGraphicsFamily boot-console handoff and WSAA transactional Defer helpers.
+// Matches IOFramebuffer::findConsole() ('vrsv'), IOFramebuffer::initFB() ("AAPL,boot-display"),
+// IOFramebuffer::setWSAAAttribute() ('wsrv' / 'wsaa', states 0..4, transactional bit 0x10),
+// and Apple's native framebuffer Defer coalescing across states {2, 3, 4}.
+constexpr uint32_t kFbAttrWsrv           = 0x77737276u; // 'wsrv' (kIOWSAAttribute)
+constexpr uint32_t kFbAttrWsaa           = 0x77736161u; // 'wsaa' (legacy alias)
+constexpr uint32_t kWsaaStateMask        = 0x0000000Fu;
+constexpr uint32_t kWsaaTransactionalBit = 0x00000010u; // kIOWSAA_Transactional
+constexpr uint32_t kWsaaUnaccelerated    = 0u;
+constexpr uint32_t kWsaaAccelerated      = 1u;
+constexpr uint32_t kWsaaDeferStart       = 2u;
+constexpr uint32_t kWsaaDeferEnd         = 3u;
+constexpr uint32_t kWsaaDeferToOpen      = 4u;
+
+constexpr bool should_publish_boot_display(bool ownsBootConsole, uint64_t consolePhys) {
+    return ownsBootConsole && consolePhys != 0ull;
+}
+
+constexpr uint32_t vram_save_attribute_value(bool ownsBootConsole, bool displayConnected) {
+    return (ownsBootConsole && displayConnected) ? 1u : 0u;
+}
+
+constexpr bool wsaa_state_valid(uint64_t rawValue) {
+    return (rawValue & kWsaaStateMask) <= kWsaaDeferToOpen;
+}
+
+constexpr bool wsaa_state_is_defer(uint32_t wsaaState) {
+    const uint32_t s = wsaaState & kWsaaStateMask;
+    return s >= kWsaaDeferStart && s <= kWsaaDeferToOpen;
+}
+
+enum class WsaaTransitionAction : uint8_t {
+    Invalid     = 0u,
+    NoChange    = 1u,
+    EnterDefer  = 2u,
+    CommitFlush = 3u,
+    ActiveOnly  = 4u,
+};
+
+constexpr WsaaTransitionAction classify_wsaa_transition(uint32_t prevState, uint64_t nextRawValue) {
+    if (!wsaa_state_valid(nextRawValue)) return WsaaTransitionAction::Invalid;
+    const uint32_t prev = prevState & kWsaaStateMask;
+    const uint32_t next = static_cast<uint32_t>(nextRawValue & kWsaaStateMask);
+    if (prev == next) return WsaaTransitionAction::NoChange;
+    if (wsaa_state_is_defer(next)) return WsaaTransitionAction::EnterDefer;
+    if (wsaa_state_is_defer(prev)) return WsaaTransitionAction::CommitFlush;
+    return WsaaTransitionAction::ActiveOnly;
+}
+
+constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState) {
+    return hdrActive || wsaa_state_is_defer(wsaaState);
+}
+
+// Primary DisplayPipe flips hold back while DCN is in a modeset/HDR transition or while
+// WSAA is in Defer (states 2..4), so 10-bit PQ
+// WindowServer surfaces never scan out before deferred plane format + HDR10 SDP commit.
+constexpr bool primary_pipe_should_hold_flips(bool displayTransitionBusy,
+                                              bool wsaaDeferActive) {
+    return displayTransitionBusy || wsaaDeferActive;
 }
 
 }  // namespace rdna4fbprimary

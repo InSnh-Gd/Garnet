@@ -36,6 +36,7 @@ uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 bool     garnet_primary_fb_dpms_blanked();
 bool     garnet_primary_fb_vbl_armed();
+bool     garnet_primary_fb_wsaa_deferred();
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
@@ -206,6 +207,9 @@ private:
     void                rebuildModeTableLocked();
     void                publishActiveModeDimsLocked();
     void                publishActiveModeDimsLocked(IODisplayModeID modeId);
+    void                recordHwCommittedLocked();
+    void                setWsaaDeferAtomic(bool deferred);
+    IOReturn            commitDisplayModeUnlocked(IODisplayModeID displayMode, IOIndex depth, bool fromWsaaFlush);
     void                loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
                                            uint32_t *scaledW, uint32_t *scaledH) const;
     void                registerPeerWithDriver(GarnetDriver *driver);
@@ -318,6 +322,7 @@ private:
                                        uint32_t scaledW, uint32_t scaledH);
     bool     programCursorHardwareLocked(bool moveOnly = false, bool visibilityChanged = false);
     void     reprogramCursorAfterModeset();
+    void     flushDeferredCursorAfterWsaa();
 
     // Core IOKit / console / mode state
     // Lock hierarchy: fFbLock -> fCursorLock -> fVblLock / fHpdLock (never reversed).
@@ -427,6 +432,15 @@ private:
     rdna4fbprimary::FbTelemetryState fTelem   {};
     IODisplayModeID                  fCurrentMode  { 1 };
     IOIndex                          fCurrentDepth { 0 };
+    uint32_t                         fWsaaState    { 0u };
+    volatile uint32_t                fWsaaDeferAtomic { 0u };
+    bool                             fWsaaTransactional { false };
+    bool                             fWsaaDeferredModePending { false };
+    IODisplayModeID                  fHwCommittedMode { 1 };
+    IOIndex                          fHwCommittedDepth { 0 };
+    uint32_t                         fHwCommittedTransform { 0u };
+    bool                             fHwCommittedVrrMode { false };
+    bool                             fHwCommittedHdrReq { false };
 
     // VBL / HPD workloop, timers, slots, storm guard
     IOWorkLoop                 *fWorkLoop       { nullptr };

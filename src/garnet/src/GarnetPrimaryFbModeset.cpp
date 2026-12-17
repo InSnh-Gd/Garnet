@@ -726,10 +726,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
                                                           rdna4disp_is_armed())) {
                 clearConsoleVram(clearBytes);
             }
-            if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
+            const uint8_t fmtBpc = rdna4modeset::normalizeLinkBpc(fLinkBpc);
+            const bool fmtIsDvi = !fActiveOutput.isDp &&
+                                  (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::DviTmds);
+            if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth), fmtBpc, fmtIsDvi)) {
                 rc = kIOReturnSuccess;
-                RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
-                         otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt);
+                RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u fmtBpc=%u)",
+                         otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt,
+                         static_cast<unsigned>(fmtBpc));
             } else {
                 RDNA4LOG("primary-fb: programPlaneFormat(otg=%u depth=%d) FAILED", otg, static_cast<int>(depth));
             }
@@ -1279,7 +1283,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
     rdna4edidmodes::DetailedTiming curTiming {};
     const uint64_t curPixClkHz =
-        rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming) ? curTiming.pixelClockHz : 0ull;
+        rdna4fbprimary::modeForId(fModes, fHwCommittedMode, &curTiming) ? curTiming.pixelClockHz : 0ull;
     const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
                               targetPx.activeHeight != fConsoleH ||
                               targetPx.bytesPerRow != fConsoleRow);
@@ -1409,7 +1413,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     rdna4disp_on_primary_modeset(true);
     teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 
-    const bool needConsoleClear = (depth != fCurrentDepth) ||
+    const bool needConsoleClear = (depth != fHwCommittedDepth) ||
                                   (targetPx.activeWidth != fConsoleW ||
                                    targetPx.activeHeight != fConsoleH ||
                                    targetPx.bytesPerRow != fConsoleRow);
@@ -1585,7 +1589,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
                 // programPlaneFormat(pHw, otg, depth) already resolves and atomically updates all
                 // 2:1 ODM HUBP/CNVC pipes feeding otg under OTG{otg}_MASTER_UPDATE_LOCK.
-                planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
+                const bool hdmiIsDvi = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::DviTmds);
+                planeOk = rdna4modeset::programPlaneFormat(
+                    pHw, otg, static_cast<int32_t>(depth), rdna4modeset::normalizeLinkBpc(fLinkBpc), hdmiIsDvi);
                 if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
                     (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
                 }

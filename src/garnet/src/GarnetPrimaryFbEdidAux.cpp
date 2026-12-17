@@ -856,6 +856,7 @@ bool AMDGarnetPrimaryFramebuffer::hasDDCConnect(IOIndex connectIndex) {
             decodeEdidCapsLocked();
             rebuildModeTableLocked();
             fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            recordHwCommittedLocked();
             publishActiveModeDimsLocked();
             probed = true;
         }

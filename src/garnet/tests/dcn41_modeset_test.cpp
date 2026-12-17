@@ -152,6 +152,7 @@ struct MockDcn {
 		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb]     = 0x00000100u; // ALPHA_EN=1
 		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb] = 0xffaa5500u;
 		regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] = 0x0000d100u; // GOP 10 bpc SPATIAL10
+		regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb]   = 0x00000000u; // GOP dyn-exp default 0
 
 		// ODM0/OPTC
 		regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal + odmB]   = 0x00000000u;
@@ -1545,13 +1546,14 @@ void testTenBitSdrLinkAndPlaneFormat() {
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (2u << 8));
 		assert(((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaColorim + db] >> 24) & 0xffu) == 0x40u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000d100u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb] == 0x00000001u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 10u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 10u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb] & (1u << 8)) != 0u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb] == 0xffaa5500u);
 		assert(mock.deniedWrites == 0u);
 
-		// capBpc=8 kill switch downgrades link to 8 bpc + SPATIAL8, and planeDepth=0 restores fmt 8.
+		// capBpc=8 kill switch downgrades link to 8 bpc + SPATIAL8 + 8->12 dyn-exp, and planeDepth=0 restores fmt 8.
 		const auto r8 = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k60, kDispMax, kDppMax,
 		                                        true, true, false, /*sinkMaxBpc=*/10u, /*capBpc=*/8u,
 		                                        /*planeDepth=*/0);
@@ -1559,11 +1561,12 @@ void testTenBitSdrLinkAndPlaneFormat() {
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (1u << 8));
 		assert(((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaColorim + db] >> 24) & 0xffu) == 0x20u);
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000c900u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb] == 0x00000011u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 8u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 8u);
 		assert(mock.deniedWrites == 0u);
 
-		// Frame stall during 8->10 bpc + depth 1 switch rolls back FMT, MSA, DP_PIXEL_FORMAT, and HUBP/CNVC!
+		// Frame stall during 8->10 bpc + depth 1 switch rolls back FMT, DYN_EXP, MSA, DP_PIXEL_FORMAT, and HUBP/CNVC!
 		mock.injectFrameStall = true;
 		const auto rFail = rdna4modeset::applyMode(mock.makeHw(), out, d, t4k60, kDispMax, kDppMax,
 		                                           true, true, false, /*sinkMaxBpc=*/10u, /*capBpc=*/10u,
@@ -1571,6 +1574,7 @@ void testTenBitSdrLinkAndPlaneFormat() {
 		assert(rFail.status == rdna4modeset::kRateMismatch && rFail.rolledBack);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db] & 0x700u) == (1u << 8));
 		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] == 0x0000c900u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb] == 0x00000011u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb] & 0x7fu) == 8u);
 		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb] & 0x17fu) == 8u);
 		assert(mock.deniedWrites == 0u);
@@ -1588,19 +1592,43 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			const uint32_t pCb = pipe * rdna4modeset::kSeg2CnvcStride;
 
 			// Delayed UPDATE_LOCK_STATUS (3 polls) must be waited on before programming format.
-			// Also seed stale ABGR HUBPRET crossbar + CNVC_BYPASS=1 to prove ARGB & standard CNVC restore.
+			// Also seed stale ABGR HUBPRET crossbar, CNVC_BYPASS=1, GOP FMT=0, and CM_BYPASS=1
+			// to prove atomic ARGB/CNVC/FMT/DYN_EXP/CM identity programming under OTG lock.
+			const uint32_t pFb = pipe * rdna4modeset::kSeg2FmtStride;
 			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + pHb] = 0x00b40032u;
 			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + pCb] = 0x00000001u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + pFb] = 0x00000000u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + pFb] = 0x00000000u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmControl + pCb] = 0x00000001u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmPostCscCntl + pCb] = 0x00000003u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmHdrMultCoef + pCb] = 0x00000000u;
 			mock.otgLockDelayPolls = 3u;
 			mock.otgLockPollsSeen = 0u;
-			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1));
+			assert(rdna4modeset::fmtDynamicExpControl(8u) == 0x00000011u);
+			assert(rdna4modeset::fmtDynamicExpControl(10u) == 0x00000001u);
+			assert(rdna4modeset::fmtDynamicExpControl(12u) == 0x00000001u);
+			assert(rdna4modeset::fmtDynamicExpControl(10u, /*isDvi=*/true) == 0x00000000u);
+			assert(rdna4modeset::fmtDynamicExpControl(6u) == 0x00000000u);
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1, /*fmtLinkBpc=*/10u));
 			assert(mock.otgLockPollsSeen == 4u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + pHb] == 0x00e40032u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 10u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 10u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + pCb] == 0x24000100u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + pCb] == 0xffaa5500u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + pFb] == 0x0000d100u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + pFb] == 0x00000001u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmControl + pCb] & 1u) == 0u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmPostCscCntl + pCb] == 0u);
+			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmHdrMultCoef + pCb] & 0x0003ffffu) == 0x0001f000u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + pOb] == 0u);
+
+			// Once CM_BYPASS == 0, subsequent programPlaneFormat preserves active CM_POST_CSC_CONTROL!
+			mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmPostCscCntl + pCb] = 0x00000002u;
+			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1, /*fmtLinkBpc=*/8u, /*fmtIsDvi=*/false));
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2DppCmPostCscCntl + pCb] == 0x00000002u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + pFb] == 0x0000c900u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + pFb] == 0x00000011u);
 
 			// Stuck UPDATE_LOCK_STATUS fails closed, unlocks OTG, and leaves HUBP/CNVC untouched.
 			mock.otgLockDelayPolls = 0u;

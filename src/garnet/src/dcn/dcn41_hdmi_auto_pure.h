@@ -1888,6 +1888,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
 		touchedVtg = true;
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(wireBpc));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, fmtDynamicExpControl(wireBpc));
 		ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
 		touchedOtg = true;
 		if (!ok) {

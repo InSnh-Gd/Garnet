@@ -675,7 +675,8 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 	out->scanoutLo = gDcn.d.scanout_lo;
 	out->scanoutHi = gDcn.d.scanout_hi;
 	if (dispIdx == 0u) {
-		out->transitionBusy = displayTransitionBusy();
+		out->transitionBusy = rdna4fbprimary::primary_pipe_should_hold_flips(
+		    displayTransitionBusy(), garnet_primary_fb_wsaa_deferred());
 		uint32_t otg = garnet_primary_fb_active_otg();
 		if (otg >= DCN41_NUM_PIPES) {
 			const int lit = lit_otg();
@@ -960,7 +961,9 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	bool setOwnedHere = false;
 	do {
 		if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) break;
-		if (!isRestore && isPrimary && displayTransitionBusy()) break;
+		if (!isRestore && isPrimary &&
+		    rdna4fbprimary::primary_pipe_should_hold_flips(
+		        displayTransitionBusy(), garnet_primary_fb_wsaa_deferred())) break;
 		bool tileOk = true;
 		for (uint32_t i = 0u; i < nHubps; ++i) {
 			if (dcn41_hubp_require_supported_tiling(&gDcn.d, hubps[i]) != DCN41_OK) {
