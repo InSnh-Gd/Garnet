@@ -2309,7 +2309,7 @@ case_uninstall_clears_watchdog_nvram() {
 }
 
 case_rdna4_navi48_no_flag_install() {
-    # Unified RDNA 4 and Navi 48 payloads (covering RX 9060 XT 8/16 GB, RX 9070 XT 0xC0, and RX 9070 GRE 0xC2)
+    # Unified RDNA 4 and Navi 48 payloads (covering RX 9060 XT 8/16 GB, RX 9070 XT 0xC0, RX 9070 0xC3, and RX 9070 GRE 0xC2)
     # install cleanly in both AuxKC and BootKC modes without any experimental flag.
     fresh rdna4-auxkc-no-flag
     check set-manifest-target rdna4 '1002:7590,1002:7550,1002:7551' 'navi48 navi44'

@@ -305,10 +305,10 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
     }
 
     public var isVerifiedNavi48: Bool {
-        // RX 9070 XT (1002:7550 rev 0xC0) and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported; missing revision-id fails closed to experimental.
+        // RX 9070 XT (1002:7550 rev 0xC0), RX 9070 GRE (rev 0xC2), and RX 9070 (rev 0xC3) are formally supported; missing or unknown revision-id fails closed to experimental.
         guard isNavi48RX9070, let rev = revisionID else { return false }
         let revByte = rev & 0xFF
-        return revByte == 0xC0 || revByte == 0xC2
+        return revByte == 0xC0 || revByte == 0xC2 || revByte == 0xC3
     }
 
     public var verifiedNavi48DisplayName: String? {
@@ -316,6 +316,7 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
         switch rev & 0xFF {
         case 0xC0: return "RX 9070 XT (1002:7550 rev 0xC0)"
         case 0xC2: return "RX 9070 GRE (1002:7550 rev 0xC2)"
+        case 0xC3: return "RX 9070 (1002:7550 rev 0xC3)"
         default: return nil
         }
     }

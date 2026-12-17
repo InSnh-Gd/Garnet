@@ -1731,6 +1731,10 @@ struct GarnetCoreTestsRunner {
             vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC3,
             classCode: 0x030000, model: "AMD Radeon RX 9070", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
         )
+        let rx9070UnknownRevInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xCF,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 Series", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
         let rx9070NoRevInfo = PCIGPUInfo(
             vendorID: 0x1002, deviceID: 0x7550, revisionID: nil,
             classCode: 0x030000, model: "AMD Radeon RX 9070 Series", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
@@ -1739,13 +1743,16 @@ struct GarnetCoreTestsRunner {
             vendorID: 0x1002, deviceID: 0x7551, revisionID: 0xC0,
             classCode: 0x030000, model: "AMD Radeon AI PRO R9700", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
         )
-        check("PCIGPUInfo classifies 1002:7550 rev 0xC0/0xC2 as verified Navi 48, 1002:7590 as non-experimental Navi 44, and non-0xC0/0xC2/nil/R9700 as experimental",
+        check("PCIGPUInfo classifies 1002:7550 rev 0xC0/0xC2/0xC3 as verified Navi 48, 1002:7590 as non-experimental Navi 44, and non-0xC0/0xC2/0xC3/nil/R9700 as experimental",
               rx9070xtInfo.isVerifiedNavi48 && !rx9070xtInfo.isExperimentalNavi48 && rx9070xtInfo.isSupportedNavi48
               && rx9070xtInfo.verifiedNavi48DisplayName == "RX 9070 XT (1002:7550 rev 0xC0)"
               && rx9070greInfo.isVerifiedNavi48 && !rx9070greInfo.isExperimentalNavi48 && rx9070greInfo.isSupportedNavi48
               && rx9070greInfo.verifiedNavi48DisplayName == "RX 9070 GRE (1002:7550 rev 0xC2)"
+              && rx9070Info.isVerifiedNavi48 && !rx9070Info.isExperimentalNavi48 && rx9070Info.isSupportedNavi48
+              && rx9070Info.verifiedNavi48DisplayName == "RX 9070 (1002:7550 rev 0xC3)"
               && rx9060xt8gInfo.isNavi44 && !rx9060xt8gInfo.isExperimentalNavi48
-              && !rx9070Info.isVerifiedNavi48 && rx9070Info.isExperimentalNavi48 && rx9070Info.isSupportedNavi48
+              && !rx9070UnknownRevInfo.isVerifiedNavi48 && rx9070UnknownRevInfo.isExperimentalNavi48 && rx9070UnknownRevInfo.isSupportedNavi48
+              && rx9070UnknownRevInfo.verifiedNavi48DisplayName == nil
               && !rx9070NoRevInfo.isVerifiedNavi48 && rx9070NoRevInfo.isExperimentalNavi48 && rx9070NoRevInfo.isSupportedNavi48
               && !r9700Info.isVerifiedNavi48 && r9700Info.isExperimentalNavi48 && r9700Info.isSupportedNavi48)
 
@@ -1782,13 +1789,29 @@ struct GarnetCoreTestsRunner {
               n44Verified9060XT.overallStatus == .ready && n44Verified9060XT.canInstall && !n44Verified9060XT.requiresExperimentalNavi48Ack
               && n44Verified9060XTCheck?.passed == true && n44Verified9060XTCheck?.level == "PASS")
 
-        // Navi 48 payload against RX 9070 (0x7550 rev 0xC3) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        // Navi 48 payload against verified RX 9070 (0x7550 rev 0xC3, both 4-byte and 1-byte ioreg revision-id) -> ready + GPU PASS + no experimental ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c3000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070\""
-        let n48Exp9070 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
-        let n48Exp9070Check = n48Exp9070.checks.first(where: { $0.name == "GPU Hardware" })
-        check("Preflight passes Navi 48 payload on experimental 1002:7550 rev 0xC3 with WARN and ack flag",
-              n48Exp9070.overallStatus == .ready && n48Exp9070.canInstall && n48Exp9070.requiresExperimentalNavi48Ack
-              && n48Exp9070Check?.passed == true && n48Exp9070Check?.level == "WARN")
+        let n48Verified9070 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48Verified9070Check = n48Verified9070.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on verified 1002:7550 rev 0xC3 (RX 9070) with PASS and no experimental ack",
+              n48Verified9070.overallStatus == .ready && n48Verified9070.canInstall && !n48Verified9070.requiresExperimentalNavi48Ack
+              && n48Verified9070Check?.passed == true && n48Verified9070Check?.level == "PASS"
+              && n48Verified9070Check?.detail.contains("RX 9070 (1002:7550 rev 0xC3)") == true)
+
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c3>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070\""
+        let n48Verified9070ShortRev = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48Verified9070ShortRevCheck = n48Verified9070ShortRev.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight parses 1-byte revision-id <c3> for RX 9070 with PASS and no experimental ack",
+              n48Verified9070ShortRev.overallStatus == .ready && n48Verified9070ShortRev.canInstall && !n48Verified9070ShortRev.requiresExperimentalNavi48Ack
+              && n48Verified9070ShortRevCheck?.passed == true && n48Verified9070ShortRevCheck?.level == "PASS")
+
+        // Navi 48 payload against unknown 0x7550 revision (rev 0xCF) -> fail closed to GPU WARN + requiresExperimentalNavi48Ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <cf000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 Series\""
+        let n48ExpUnknownRev = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48ExpUnknownRevCheck = n48ExpUnknownRev.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on unknown 1002:7550 rev 0xCF with WARN and ack flag",
+              n48ExpUnknownRev.overallStatus == .ready && n48ExpUnknownRev.canInstall && n48ExpUnknownRev.requiresExperimentalNavi48Ack
+              && n48ExpUnknownRevCheck?.passed == true && n48ExpUnknownRevCheck?.level == "WARN")
 
         // Navi 48 payload against 0x7550 with missing revision-id -> fail closed to GPU WARN + requiresExperimentalNavi48Ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
@@ -3087,6 +3110,21 @@ struct GarnetCoreTestsRunner {
         check("Verified RX 9070 GRE (1002:7550 rev 0xC2) installs on navi48 payload without experimental ack",
               ok9070GREDry.dryRun && ok9070GREExec.executed)
 
+        // Verified RX 9070 (1002:7550 rev 0xC3) succeeds on navi48 payload WITHOUT allowExperimentalNavi48
+        n48Mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c3000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070\""
+        let ok9070Dry = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        let ok9070Exec = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        check("Verified RX 9070 (1002:7550 rev 0xC3) installs on navi48 payload without experimental ack",
+              ok9070Dry.dryRun && ok9070Exec.executed)
+
         let unifiedManifest = n48ManifestInst
             .replacingOccurrences(of: "TARGET_SILICON=navi48", with: "TARGET_SILICON=rdna4")
             .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550,1002:7551", with: "TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551")
@@ -3110,7 +3148,10 @@ struct GarnetCoreTestsRunner {
             ("single-n48-9070gre-c2", gpu("50750000", rev: "c2000000"), "PASS", false),
             ("single-n48-9070gre-c2-shortrev", gpu("50750000", rev: "c2"), "PASS", false),
             ("n48-9070gre-c2+amd-igpu", [gpu("50750000", rev: "c2000000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
-            ("single-n48-9070-c3", gpu("50750000", rev: "c3000000"), "WARN", true),
+            ("single-n48-9070-c3", gpu("50750000", rev: "c3000000"), "PASS", false),
+            ("single-n48-9070-c3-shortrev", gpu("50750000", rev: "c3"), "PASS", false),
+            ("n48-9070-c3+amd-igpu", [gpu("50750000", rev: "c3000000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
+            ("single-n48-9070-unknown-cf", gpu("50750000", rev: "cf000000"), "WARN", true),
             ("single-n48-9070-norev", gpu("50750000"), "WARN", true),
             ("n48-9070-norev+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
             ("single-n48-r9700-c0", gpu("51750000", rev: "c0000000"), "WARN", true),
@@ -3119,9 +3160,11 @@ struct GarnetCoreTestsRunner {
             ("dual-n44", [gpu("90750000"), gpu("90750000")].joined(separator: "\n"), "ERROR", false),
             ("dual-n48-9070xt-c0", [gpu("50750000", rev: "c0000000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("dual-n48-9070gre-c2", [gpu("50750000", rev: "c2000000"), gpu("50750000", rev: "c2000000")].joined(separator: "\n"), "ERROR", false),
+            ("dual-n48-9070-c3", [gpu("50750000", rev: "c3000000"), gpu("50750000", rev: "c3000000")].joined(separator: "\n"), "ERROR", false),
             ("dual-n48", [gpu("50750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-n48-9070xt-c0", [gpu("90750000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-n48-9070gre-c2", [gpu("90750000"), gpu("50750000", rev: "c2000000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-n48-9070-c3", [gpu("90750000"), gpu("50750000", rev: "c3000000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-n48", [gpu("90750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-r9700", [gpu("90750000"), gpu("51750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("non-rdna4-only", gpu("80740000"), "ERROR", false),
@@ -3139,6 +3182,9 @@ struct GarnetCoreTestsRunner {
             } else if tc.label == "single-n48-9070xt-c0" {
                 check("Unified GPU preflight detail identifies RX 9070 XT rev 0xC0",
                       gpuItem?.detail.contains("RX 9070 XT (1002:7550 rev 0xC0)") == true)
+            } else if tc.label == "single-n48-9070-c3" {
+                check("Unified GPU preflight detail identifies RX 9070 rev 0xC3",
+                      gpuItem?.detail.contains("RX 9070 (1002:7550 rev 0xC3)") == true)
             }
         }
 
@@ -3147,8 +3193,9 @@ struct GarnetCoreTestsRunner {
             ("90750000-c0", gpu("90750000", rev: "c0000000"), false, true),
             ("50750000-c0", gpu("50750000", rev: "c0000000"), false, true),
             ("50750000-c2", gpu("50750000", rev: "c2000000"), false, true),
-            ("50750000-c3", gpu("50750000", rev: "c3000000"), false, false),
-            ("50750000-c3", gpu("50750000", rev: "c3000000"), true, true),
+            ("50750000-c3", gpu("50750000", rev: "c3000000"), false, true),
+            ("50750000-cf", gpu("50750000", rev: "cf000000"), false, false),
+            ("50750000-cf", gpu("50750000", rev: "cf000000"), true, true),
             ("50750000-norev", gpu("50750000"), false, false),
             ("50750000-norev", gpu("50750000"), true, true),
             ("51750000-c0", gpu("51750000", rev: "c0000000"), false, false),
@@ -3168,7 +3215,7 @@ struct GarnetCoreTestsRunner {
                     )
                     check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun)", ic.allowed && result.executed == !dryRun)
                 } catch SystemInstallError.preflightFailed(let msg) {
-                    let expectedCopyOk = (ic.label != "50750000-c3" || ic.ack || msg.contains("non-0xC0/0xC2"))
+                    let expectedCopyOk = ((ic.label != "50750000-cf" && ic.label != "50750000-norev") || ic.ack || msg.contains("non-0xC0/0xC2/0xC3"))
                     check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun) blocked", !ic.allowed && expectedCopyOk)
                 }
             }
