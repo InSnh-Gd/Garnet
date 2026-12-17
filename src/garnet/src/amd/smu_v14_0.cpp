@@ -510,17 +510,6 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
         dev, PPSMC::SetHardMinByFreq, (PPCLK::UCLK << 16) | topMhz, nullptr);
     if (repinKr == kIOReturnSuccess) {
         __atomic_store_n(&dev.smuUclkUnpinned, false, __ATOMIC_RELEASE);
-        // After D3cold, SMU resets DCFCLK hardmin to DPM 0 (unlike cold boot where VBIOS/GOP
-        // raises DCFCLK). Best-effort raise DCFCLK floor so post-S3 4K@160Hz cold-bringup
-        // and concurrent UMQ traffic never starve DCHUBBUB into OPTC underflow.
-        uint32_t dcfTopMhz = 0u;
-        if (query_dpm_top_mhz_locked(dev, SMUClk::DCFCLK, dcfTopMhz) && dcfTopMhz <= 3000u) {
-            const uint32_t dcfFloorMhz = (dcfTopMhz > 800u) ? 800u : dcfTopMhz;
-            const kern_return_t dcfKr = smu_send_msg_with_param(
-                dev, PPSMC::SetHardMinByFreq, (SMUClk::DCFCLK << 16) | dcfFloorMhz, nullptr);
-            SMU_LOG("wake: UCLK=%u MHz DCFCLK floor=%u MHz (top=%u MHz, kr=0x%x)",
-                    topMhz, dcfFloorMhz, dcfTopMhz, (unsigned)dcfKr);
-        }
     }
     return repinKr;
 }

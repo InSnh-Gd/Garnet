@@ -33,8 +33,11 @@ constexpr uint32_t kSeg2WmFracMallA     = 0x0510u; // DCHUBBUB_ARB_FRAC_URG_BW_M
 constexpr uint32_t kSeg2WmUrgB          = 0x0511u; // DCHUBBUB_ARB_DATA_URGENCY_WATERMARK_B (matches set B order)
 constexpr uint32_t kSeg2WmChangeCntl    = 0x0524u; // DCHUBBUB_ARB_WATERMARK_CHANGE_CNTL (abs 0x39e4)
 constexpr uint32_t kSeg2ArbMallCntl     = 0x0525u; // DCHUBBUB_ARB_MALL_CNTL (abs 0x39e5)
+constexpr uint32_t kSeg2GlobalTimerCntl = 0x0527u; // DCHUBBUB_GLOBAL_TIMER_CNTL (abs 0x39e7)
 constexpr uint32_t kSeg2CtrlStatus      = 0x053au; // DCHUBBUB_CTRL_STATUS (abs 0x39fa)
 constexpr uint32_t kSeg2TimeoutDetect2  = 0x0541u; // DCHUBBUB_TIMEOUT_DETECTION_CTRL2 (abs 0x3a01)
+constexpr uint32_t kGlobalTimerEnableBit  = 0x00001000u; // DCHUBBUB_GLOBAL_TIMER_ENABLE [12]
+constexpr uint32_t kWmChangeTransientMask = 0x00000120u; // WATERMARK_CHANGE_REQUEST [8] | DONE_STATUS [5]
 
 constexpr uint32_t kSeg2Domain0PgStatus  = 0x0081u; // DOMAIN0_PG_STATUS (abs 0x3541, stride 2)
 constexpr uint32_t kSeg2DomainPgStride   = 0x0002u;
@@ -939,6 +942,100 @@ inline HubpUnderflowSnapshot read_active_hubp_underflows(const Hw &hw, bool clea
 		}
 	}
 	return out;
+}
+
+// ---- S3 D3cold DCHUBBUB arbiter / watermark / global-timer snapshot & restore ----
+// D3cold hardware-resets DCHUBBUB watermarks, SAT_LEVEL, COMPBUF_RESERVED_SPACE, and
+// DCHUBBUB_GLOBAL_TIMER_CNTL to POR defaults (causing >297 MHz modes to underflow on
+// cold-bringup). Snapshot the live boot/DML2.1 state before suspend and restore it
+// before cold-bringup on wake (all offsets lie inside DCHUBBUB..CURSOR0 allowlist).
+struct DchubbubS3Snapshot {
+	static constexpr uint32_t kWmRegCount = 38u; // 0x04fe..0x0523 (Bank A + Bank B)
+	bool     valid           { false };
+	bool     hasArbSatLevel  { false };
+	uint64_t wmValidMask     { 0ull };           // bit i set iff kSeg2WmUrgA + i was readable
+	uint32_t compbufRsvSpace { 0u };
+	uint32_t arbSatLevel     { 0u };
+	uint32_t wmRegs[kWmRegCount] {};
+	uint32_t wmChangeCntl    { 0u };
+	uint32_t globalTimerCntl { 0u };
+	uint32_t ctrlStatus      { 0u };
+	uint32_t timeoutDetect2  { 0u };
+};
+
+inline bool snapshot_dchubbub_for_s3(const Hw &hw, DchubbubS3Snapshot *out) {
+	if (!out) return false;
+	*out = DchubbubS3Snapshot {};
+	if (!hw.rdSeg2) return false;
+	const uint32_t rsv = hw.rdSeg2(hw.cookie, kSeg2CompbufRsvSpace);
+	const uint32_t sat = hw.rdSeg2(hw.cookie, kSeg2ArbSatLevel);
+	const uint32_t wmc = hw.rdSeg2(hw.cookie, kSeg2WmChangeCntl);
+	const uint32_t tmr = hw.rdSeg2(hw.cookie, kSeg2GlobalTimerCntl);
+	const uint32_t cst = hw.rdSeg2(hw.cookie, kSeg2CtrlStatus);
+	const uint32_t tmo = hw.rdSeg2(hw.cookie, kSeg2TimeoutDetect2);
+	// DCHUBBUB_ARB_SAT_LEVEL (0x04fa) is unimplemented (reads UINT32_MAX) on DCN 4.01 Navi 44;
+	// treat it as optional so it never aborts saving watermarks or COMPBUF_RESERVED_SPACE.
+	if (rsv == UINT32_MAX || wmc == UINT32_MAX || tmr == UINT32_MAX ||
+	    cst == UINT32_MAX || tmo == UINT32_MAX) {
+		return false;
+	}
+	uint64_t wmMask = 0ull;
+	for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
+		const uint32_t v = hw.rdSeg2(hw.cookie, kSeg2WmUrgA + i);
+		if (v != UINT32_MAX) {
+			out->wmRegs[i] = v;
+			wmMask |= (1ull << i);
+		}
+	}
+	if ((wmMask & 1ull) == 0ull) return false;
+	out->compbufRsvSpace = ((rsv & kCompbufRsvSpaceMask) != 0u)
+	                           ? rsv
+	                           : ((rsv & ~kCompbufRsvSpaceMask) | kCompbufRsvSpaceDcn401);
+	out->hasArbSatLevel  = (sat != UINT32_MAX);
+	out->arbSatLevel     = out->hasArbSatLevel ? sat : 0u;
+	out->wmValidMask     = wmMask;
+	out->wmChangeCntl    = wmc & ~kWmChangeTransientMask;
+	out->globalTimerCntl = tmr | kGlobalTimerEnableBit;
+	out->ctrlStatus      = cst & ~kCtrlStatusRobOverflowClearBit;
+	out->timeoutDetect2  = tmo;
+	out->valid           = true;
+	return true;
+}
+
+inline bool restore_dchubbub_after_s3(const Hw &hw, const DchubbubS3Snapshot &snap) {
+	if (!hw.rdSeg2 || !hw.wrSeg2) return false;
+	if (!snap.valid) {
+		// Still ensure DCHUBBUB global timer and COMPBUF_RESERVED_SPACE are initialized after D3cold.
+		const uint32_t curTmr = hw.rdSeg2(hw.cookie, kSeg2GlobalTimerCntl);
+		if (curTmr == UINT32_MAX) return false;
+		if ((curTmr & kGlobalTimerEnableBit) == 0u) {
+			if (!hw.wrSeg2(hw.cookie, kSeg2GlobalTimerCntl, curTmr | kGlobalTimerEnableBit)) {
+				return false;
+			}
+		}
+		const uint32_t curRsv = hw.rdSeg2(hw.cookie, kSeg2CompbufRsvSpace);
+		if (curRsv != UINT32_MAX && (curRsv & kCompbufRsvSpaceMask) == 0u) {
+			if (!hw.wrSeg2(hw.cookie, kSeg2CompbufRsvSpace,
+			               (curRsv & ~kCompbufRsvSpaceMask) | kCompbufRsvSpaceDcn401)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (!hw.wrSeg2(hw.cookie, kSeg2GlobalTimerCntl, snap.globalTimerCntl | kGlobalTimerEnableBit)) return false;
+	if (!hw.wrSeg2(hw.cookie, kSeg2CompbufRsvSpace, snap.compbufRsvSpace)) return false;
+	if (snap.hasArbSatLevel) {
+		if (!hw.wrSeg2(hw.cookie, kSeg2ArbSatLevel, snap.arbSatLevel)) return false;
+	}
+	for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
+		if ((snap.wmValidMask & (1ull << i)) == 0ull) continue;
+		if (!hw.wrSeg2(hw.cookie, kSeg2WmUrgA + i, snap.wmRegs[i])) return false;
+	}
+	if (!hw.wrSeg2(hw.cookie, kSeg2WmChangeCntl, snap.wmChangeCntl & ~kWmChangeTransientMask)) return false;
+	if (!hw.wrSeg2(hw.cookie, kSeg2CtrlStatus, snap.ctrlStatus & ~kCtrlStatusRobOverflowClearBit)) return false;
+	if (!hw.wrSeg2(hw.cookie, kSeg2TimeoutDetect2, snap.timeoutDetect2)) return false;
+	(void)force_wm_propagate_to_pipes(hw);
+	return true;
 }
 
 }  // namespace rdna4det

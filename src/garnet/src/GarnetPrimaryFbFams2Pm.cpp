@@ -1325,6 +1325,31 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     if (fFbLock) {
         IOLockLock(fFbLock);
         if (driver) {
+            // Snapshot live DCHUBBUB watermarks, SAT_LEVEL, COMPBUF_RESERVED_SPACE, and
+            // GLOBAL_TIMER_CNTL before D3cold resets them to POR defaults.
+            if (rdna4dcn::bind(driver) == 0u) {
+                rdna4_display_txn snapTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (snapTxn.ok) {
+                    PrimaryHwCookie snapCk {
+                        driver, &fActiveOutput, "primaryfb-s3-snap", fMaxDispClkKhz, fMaxDppClkKhz
+                    };
+                    const rdna4det::Hw detHw = make_det_hw(&snapCk);
+                    if (rdna4det::snapshot_dchubbub_for_s3(detHw, &fDchubbubS3Snap)) {
+                        RDNA4LOG("primary-fb: DCHUBBUB S3 snapshot saved (timer=%#x rsv=%#x wmUrgA=%#x wmMask=%#llx hasSat=%u)",
+                                 fDchubbubS3Snap.globalTimerCntl, fDchubbubS3Snap.compbufRsvSpace,
+                                 fDchubbubS3Snap.wmRegs[0],
+                                 static_cast<unsigned long long>(fDchubbubS3Snap.wmValidMask),
+                                 fDchubbubS3Snap.hasArbSatLevel ? 1u : 0u);
+                    } else {
+                        RDNA4LOG("primary-fb: DCHUBBUB S3 snapshot FAILED (timer=%#x rsv=%#x wmUrgA=%#x wmc=%#x)",
+                                 detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u,
+                                 detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u,
+                                 detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u,
+                                 detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmChangeCntl) : 0u);
+                    }
+                }
+            }
+
             PrimaryUclkPstateCtx pctx {
                 driver, &fActiveOutput, getRegistryEntryID(),
                 fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-s3-sleep", false
@@ -1399,6 +1424,36 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
     }
 
     (void)pinUclkForModesetLocked(driver);
+    // Raise DCFCLK floor via DALSMC (outside any display lease so SmuSeq never nests)
+    // and restore pre-S3 DCHUBBUB watermarks / SAT_LEVEL / GLOBAL_TIMER_CNTL before
+    // cold-bringup so >297 MHz modes do not underflow after hardware D3cold POR reset.
+    if (auto *dev = driver->deviceContext(); dev && dev->smuOnline) {
+        uint32_t dcfResp = 0u;
+        uint32_t dcfApplied = 0u;
+        const kern_return_t dcfRc = amdgpu::smu_dal_set_dcfclk_floor(*dev, 800u, &dcfResp, &dcfApplied);
+        RDNA4LOG("primary-fb: post-D3cold DALSMC DCFCLK floor=%u MHz (rc=%#x resp=%#x)",
+                 dcfApplied, static_cast<unsigned>(dcfRc), dcfResp);
+    }
+    if (rdna4dcn::bind(driver) == 0u) {
+        rdna4_display_txn restTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+        if (restTxn.ok) {
+            PrimaryHwCookie restCk {
+                driver, &fActiveOutput, "primaryfb-s3-dchubbub", fMaxDispClkKhz, fMaxDppClkKhz
+            };
+            const rdna4det::Hw detHw = make_det_hw(&restCk);
+            const uint32_t preTmr = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
+            const uint32_t preRsv = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
+            const uint32_t preWm  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
+            const bool restOk = rdna4det::restore_dchubbub_after_s3(detHw, fDchubbubS3Snap);
+            const uint32_t postTmr = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2GlobalTimerCntl) : 0u;
+            const uint32_t postRsv = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2CompbufRsvSpace) : 0u;
+            const uint32_t postWm  = detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, rdna4det::kSeg2WmUrgA) : 0u;
+            RDNA4LOG("primary-fb: post-D3cold DCHUBBUB restore=%u valid=%u timer=%#x->%#x rsv=%#x->%#x wmUrgA=%#x->%#x wmMask=%#llx",
+                     restOk ? 1u : 0u, fDchubbubS3Snap.valid ? 1u : 0u,
+                     preTmr, postTmr, preRsv, postRsv, preWm, postWm,
+                     static_cast<unsigned long long>(fDchubbubS3Snap.wmValidMask));
+        }
+    }
     RDNA4LOG("primary-fb: post-D3cold wake detected cold DCN — running cold-bringup (prefHpd=%u)",
              savedHpd);
     if (!coldBringupPrimaryLocked(driver, savedHpd)) {

@@ -41,6 +41,7 @@ void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);
 void     rdna4disp_on_hung_latched(void);
 void     rdna4disp_on_mode_change(void);
 void     rdna4disp_on_primary_modeset(bool restoreHw = true);
+void     rdna4disp_on_secondary_dpms_off(uint32_t displayIndex);
 void     rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk);
 void     rdna4disp_on_unlink(void);
 void     rdna4disp_shutdown(void);

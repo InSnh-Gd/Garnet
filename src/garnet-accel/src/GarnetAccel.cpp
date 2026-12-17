@@ -414,7 +414,6 @@ private:
     uint32_t             fIndex           { 0u };
     uint32_t             fPowerState      { 2u };
     uint32_t             fConnPower       { 1u };
-    bool                 fSleepNotified   { false };
     bool                 fHasStateFn      { false };
     bool                 fHasModesFn      { false };
     bool                 fHasCursorFn     { false };
