@@ -81,6 +81,8 @@ struct VirtualPmfw {
     bool ppsmc_fail_disallow = false;
     bool ppsmc_fail_next_transfer = false;
     std::vector<uint32_t> ppsmc_msg_log{};
+    void (*ppsmc_msg_hook)(void *, uint32_t) = nullptr;
+    void *ppsmc_msg_hook_ctx = nullptr;
 
     bool lit = true;
     bool acquired = false;
@@ -155,6 +157,8 @@ struct VirtualPmfw {
         ppsmc_fail_disallow = false;
         ppsmc_fail_next_transfer = false;
         ppsmc_msg_log.clear();
+        ppsmc_msg_hook = nullptr;
+        ppsmc_msg_hook_ctx = nullptr;
 
         lit = true;
         acquired = false;
@@ -220,6 +224,9 @@ struct VirtualPmfw {
         ppsmc_pending_msg = 0u;
         regs[msgReg] = 0u;
         ppsmc_msg_log.push_back(msg);
+        if (ppsmc_msg_hook) {
+            ppsmc_msg_hook(ppsmc_msg_hook_ctx, msg);
+        }
         if (msg == amdgpu::PPSMC::AllowGfxOff) {
             ++ppsmc_allow_count;
             regs[respReg] = amdgpu::SMUResp::OK;
@@ -1308,6 +1315,7 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
         amdgpu::DeviceContext *dev { nullptr };
         amdgpu::SMUContext    *smu { nullptr };
         std::atomic<uint32_t>  inCritical { 0u };
+        std::atomic<bool>      hwGfxOffAllowed { false };
         std::atomic<uint32_t>  sleepWhileActiveViolations { 0u };
         std::atomic<uint32_t>  awakeCheckViolations { 0u };
         std::atomic<uint32_t>  completedScopes { 0u };
@@ -1318,14 +1326,25 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     stress.dev = &gPmfw.dev;
     stress.smu = &smuCache;
 
-    amdgpu::gfx_off_set_transition_cb(
-        [](void *ctx, const amdgpu::GfxOffTelemetry &snap) {
-            auto *sc = static_cast<StressCtx *>(ctx);
-            if (!snap.hwDisallowed && sc->inCritical.load(std::memory_order_acquire) != 0u) {
+    // Observe AllowGfxOff / DisallowGfxOff synchronously at the simulated PMFW
+    // mailbox boundary (under SmuSeq). gfx_off_set_transition_cb runs after
+    // SmuSeq release via gfxoff_flush_notify with a staged snapshot, so a worker
+    // can legitimately wake GC via DisallowGfxOff and enter inCritical before
+    // a stale AllowGfxOff telemetry callback is delivered.
+    gPmfw.ppsmc_msg_hook_ctx = &stress;
+    gPmfw.ppsmc_msg_hook = [](void *ctx, uint32_t msg) {
+        auto *sc = static_cast<StressCtx *>(ctx);
+        if (msg == amdgpu::PPSMC::AllowGfxOff) {
+            if (sc->inCritical.load(std::memory_order_seq_cst) != 0u ||
+                (__atomic_load_n(&sc->dev->gfxoffFastState, __ATOMIC_SEQ_CST) &
+                 rdna4gfxoff::kGfxOffFastCountMask) != 0ull) {
                 sc->sleepWhileActiveViolations.fetch_add(1u, std::memory_order_relaxed);
             }
-        },
-        &stress);
+            sc->hwGfxOffAllowed.store(true, std::memory_order_seq_cst);
+        } else if (msg == amdgpu::PPSMC::DisallowGfxOff) {
+            sc->hwGfxOffAllowed.store(false, std::memory_order_seq_cst);
+        }
+    };
 
     pthread_t workers[4] {};
     for (int i = 0; i < 4; ++i) {
@@ -1336,12 +1355,13 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
                 for (int it = 0; it < 4000; ++it) {
                     amdgpu::ScopedGfxOffGuard g(*sc->dev);
                     if (g.ok()) {
-                        sc->inCritical.fetch_add(1u, std::memory_order_acq_rel);
-                        if (!sc->dev->gfxoffAwakeForMmio()) {
+                        sc->inCritical.fetch_add(1u, std::memory_order_seq_cst);
+                        if (!sc->dev->gfxoffAwakeForMmio() ||
+                            sc->hwGfxOffAllowed.load(std::memory_order_seq_cst)) {
                             sc->awakeCheckViolations.fetch_add(1u, std::memory_order_relaxed);
                         }
                         if ((it & 63) == 0) sched_yield();
-                        sc->inCritical.fetch_sub(1u, std::memory_order_acq_rel);
+                        sc->inCritical.fetch_sub(1u, std::memory_order_seq_cst);
                         sc->completedScopes.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
@@ -1371,7 +1391,8 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     for (int i = 0; i < 4; ++i) pthread_join(workers[i], nullptr);
     stress.stop.store(true, std::memory_order_release);
     pthread_join(timerThr, nullptr);
-    amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
+    gPmfw.ppsmc_msg_hook = nullptr;
+    gPmfw.ppsmc_msg_hook_ctx = nullptr;
 
     s.check(stress.completedScopes.load() == 16000u &&
             stress.sleepWhileActiveViolations.load() == 0u &&
