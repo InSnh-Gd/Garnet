@@ -57,9 +57,11 @@ int main() {
 	expect(!uclk_force_pin(true, 0u), "garnet-uclk-pin=0 allows auto DET0-guarded unpin");
 	expect(uclk_force_pin(true, 1u), "garnet-uclk-pin=1 forces UCLK pinned");
 
-	expect(!gfxoff_opt_in(false, 0u), "garnet-gfxoff absent defaults OFF");
-	expect(!gfxoff_opt_in(true, 0u), "garnet-gfxoff=0 stays OFF");
-	expect(gfxoff_opt_in(true, 1u), "garnet-gfxoff=1 opts into GFXOFF");
+	expect(gfxoff_opt_in(false, 0u), "garnet-gfxoff absent defaults ON");
+	expect(gfxoff_opt_in(false, 1u), "garnet-gfxoff absent with nonzero defaults ON");
+	expect(!gfxoff_opt_in(true, 0u), "garnet-gfxoff=0 kill-switch disables GFXOFF");
+	expect(gfxoff_opt_in(true, 1u), "garnet-gfxoff=1 keeps GFXOFF ON");
+	expect(gfxoff_opt_in(true, 2u), "garnet-gfxoff nonzero keeps GFXOFF ON");
 
 	expect(!idle_clamp_enabled(false, 0u), "garnet-idle-clamp absent defaults OFF (SMUPowerState::Auto)");
 	expect(!idle_clamp_enabled(false, 1u), "garnet-idle-clamp absent ignores uninitialized value");

@@ -14,7 +14,7 @@ namespace rdna4pwr {
 //   garnet-gfx-cg=0     disables GFX12 CGCG/CGLS/MGCG/FGCG (default ON)
 //   garnet-det0=0       disables single-pipe DCN41 DET0 expansion (default ON)
 //   garnet-uclk-pin=1   forces UCLK pinned at top DPM (default AUTO after DET0 expand)
-//   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default OFF; =1 opts into AllowGfxOff)
+//   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default ON; =0 disables)
 //   garnet-idle-clamp=1 opt-in Low GFXCLK clamp at boot (default OFF: SMUPowerState::Auto)
 //   garnet-idle-dpm=0   disables activity-driven SMU GFXCLK idle governor (default ON)
 //   garnet-subvp=1      opts into SubVP cold-phantom MALL bringup (default OFF; requires garnet-subvp-stage=1..4)
@@ -36,7 +36,7 @@ inline bool uclk_force_pin(bool present, uint32_t value) {
 	return present && value == 1u;
 }
 inline bool gfxoff_opt_in(bool present, uint32_t value) {
-	return present && value == 1u;
+	return !present || value != 0u;
 }
 inline bool idle_clamp_enabled(bool present, uint32_t value) {
 	return present && value != 0u;

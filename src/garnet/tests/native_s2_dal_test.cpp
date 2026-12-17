@@ -800,14 +800,14 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
             "telemetry snapshot reports disallow-fault reason");
 
     // 6. Boot-arg disabledReason distinction in production gfx_off_boot_init:
-    //    absent -> "opt-in-off", explicit =0 -> "kill-switch", =1 with allowArm=false -> "blocked".
+    //    absent -> armed ("none"), explicit =0 -> "kill-switch", absent/nonzero with allowArm=false -> "blocked".
     {
         amdgpu::SMUContext smuAbsent {};
-        bool armOut = true;
+        bool armOut = false;
         s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuAbsent, false, 0u, &armOut, true) == kIOReturnSuccess &&
-                !armOut && amdgpu::gfx_off_telemetry_snapshot(smuAbsent, &snap) &&
-                std::strcmp(snap.disabledReason, "opt-in-off") == 0,
-                "gfx_off_boot_init with absent boot-arg reports opt-in-off (not kill-switch)");
+                armOut && amdgpu::gfx_off_telemetry_snapshot(smuAbsent, &snap) &&
+                std::strcmp(snap.disabledReason, "none") == 0,
+                "gfx_off_boot_init with absent boot-arg arms by default and reports none");
 
         amdgpu::SMUContext smuKill {};
         armOut = true;
@@ -818,10 +818,10 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
 
         amdgpu::SMUContext smuBlocked {};
         armOut = true;
-        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuBlocked, true, 1u, &armOut, /*allowArm=*/false) == kIOReturnSuccess &&
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuBlocked, false, 0u, &armOut, /*allowArm=*/false) == kIOReturnSuccess &&
                 !armOut && amdgpu::gfx_off_telemetry_snapshot(smuBlocked, &snap) &&
                 std::strcmp(snap.disabledReason, "blocked") == 0,
-                "gfx_off_boot_init with garnet-gfxoff=1 and allowArm=false stays disarmed and reports blocked");
+                "gfx_off_boot_init with absent boot-arg and allowArm=false stays disarmed and reports blocked");
     }
 
     // 7. compute_power_init with Mode::ForceOff (garnet-idle-clamp=1) stays off even on KCQ submit.
@@ -1142,7 +1142,7 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     // S3 / BACO / unload transitions invalidate both IF version and DRAM address caches.
     amdgpu::SMUContext smuCache {};
     bool armed = false;
-    (void)amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, false, 0u, &armed, true);
+    (void)amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, /*present=*/true, 0u, &armed, true);
     (void)amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillSleep);
     amdgpu::gfx_off_s3_reset(gPmfw.dev, smuCache);
     gPmfw.ppsmc_msg_log.clear();
@@ -1166,11 +1166,11 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
             "implausible metrics read invalidates cached DRAM address");
     tableBuf.AverageGfxActivity = 12u;
 
-    // 3. ScopedGfxOffGuard lock-free fast bypass when GFXOFF is OFF:
+    // 3. ScopedGfxOffGuard lock-free fast bypass when GFXOFF is disabled via garnet-gfxoff=0:
     //    zero SmuSeq lock acquisitions even while another thread holds SmuSeq.
-    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, /*present=*/false, 0u, &armed, true) == kIOReturnSuccess &&
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, /*present=*/true, 0u, &armed, true) == kIOReturnSuccess &&
             !armed && !gPmfw.dev.gfxoffGuardNeeded,
-            "gfx_off_boot_init with opt-in OFF clears gfxoffGuardNeeded for fast bypass");
+            "gfx_off_boot_init with garnet-gfxoff=0 clears gfxoffGuardNeeded for fast bypass");
 
     const int locksBefore = gDalShimLockCount;
     {

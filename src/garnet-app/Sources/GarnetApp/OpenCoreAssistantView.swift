@@ -542,7 +542,7 @@ struct OpenCoreAssistantView: View {
                                 model.markPowerOptionsEdited()
                             }
                         ))
-                        Text("Lowers idle GPU temperature and power draw. Turn off if you notice wake issues.")
+                        Text("Lowers idle GPU temperature and power draw. On by default; turn off if you notice wake issues.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }

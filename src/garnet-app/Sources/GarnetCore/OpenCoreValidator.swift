@@ -475,9 +475,9 @@ public enum OpenCoreValidator {
 
     // MARK: - Power Feature Options
 
-    /// Power feature toggles. displayPowerFirmware (garnet-dmcub-fw) and
-    /// acpiS3Sleep (garnet-s3) default ON (=0 disables); idleGpuSleep (garnet-gfxoff),
-    /// highRefreshMemorySaving (garnet-subvp), and runtimePM (garnet-runpm) remain opt-in (default OFF).
+    /// Power feature toggles. idleGpuSleep (garnet-gfxoff), displayPowerFirmware (garnet-dmcub-fw),
+    /// and acpiS3Sleep (garnet-s3) default ON (=0 disables); highRefreshMemorySaving (garnet-subvp)
+    /// and runtimePM (garnet-runpm) remain opt-in (default OFF).
     public struct PowerFeatureOptions: Codable, Equatable, Sendable {
         public var idleGpuSleep: Bool
         public var displayPowerFirmware: Bool
@@ -486,7 +486,7 @@ public enum OpenCoreValidator {
         public var runtimePM: Bool
 
         public init(
-            idleGpuSleep: Bool = false,
+            idleGpuSleep: Bool = true,
             displayPowerFirmware: Bool = true,
             highRefreshMemorySaving: Bool = false,
             acpiS3Sleep: Bool = true,
@@ -503,12 +503,14 @@ public enum OpenCoreValidator {
         public static func from(bootArgs: String) -> PowerFeatureOptions {
             let ordered = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             let tokens = Set(ordered)
+            let lastGfxOff = ordered.last(where: { $0.hasPrefix("garnet-gfxoff=") })
+            let gfxOffOn = (lastGfxOff != "garnet-gfxoff=0")
             let lastDmub = ordered.last(where: { $0.hasPrefix("garnet-dmcub-fw=") })
             let dmubOn = (lastDmub != "garnet-dmcub-fw=0")
             let lastS3 = ordered.last(where: { $0.hasPrefix("garnet-s3=") })
             let s3On = (lastS3 != "garnet-s3=0")
             return PowerFeatureOptions(
-                idleGpuSleep: tokens.contains("garnet-gfxoff=1"),
+                idleGpuSleep: gfxOffOn,
                 displayPowerFirmware: dmubOn,
                 highRefreshMemorySaving: tokens.contains("garnet-subvp=1") && !tokens.contains("garnet-mall=0"),
                 acpiS3Sleep: s3On,
@@ -531,12 +533,12 @@ public enum OpenCoreValidator {
         }
 
         /// Boot-arg tokens this option set adds (after resolution).
-        /// Default-ON displayPowerFirmware and acpiS3Sleep write =0 only when disabled
-        /// and strip redundant =1 when enabled.
+        /// Default-ON idleGpuSleep, displayPowerFirmware, and acpiS3Sleep write =0 only
+        /// when disabled and strip redundant =1 when enabled.
         public var bootArgTokens: [String] {
             let r = resolved()
             var tokens: [String] = []
-            if r.idleGpuSleep { tokens.append("garnet-gfxoff=1") }
+            if !r.idleGpuSleep { tokens.append("garnet-gfxoff=0") }
             if !r.displayPowerFirmware { tokens.append("garnet-dmcub-fw=0") }
             if r.highRefreshMemorySaving {
                 tokens.append("garnet-subvp=1")
@@ -1727,6 +1729,8 @@ public enum OpenCoreValidator {
             ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
             ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
             ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
+            ("garnet-gfxoff", "SMU GFXOFF idle GPU power gating"),
+            ("garnet-dispclk-lower", "SMU DISPCLK/DPPCLK lowering to active pipe floors"),
             ("garnet-s3", "ACPI S3 deep sleep"),
             ("garnet-multi-display", "automatic DP / HDMI multi-display (up to 4 displays)"),
             ("garnet-hdmi-frl", "HDMI 2.1 Fixed Rate Link (FRL)"),
@@ -3581,7 +3585,8 @@ public enum OpenCoreValidator {
           - garnet-webkitgpu=0    Disables Garnet.kext's version-independent _mac_file_check_mmap denylist hook for sandboxed GPU/media clients.
           - garnet-hpd-recover=0  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
           - garnet-idle-dpm=0     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
-          - garnet-gfxoff=1 / garnet-gfxoff=0 Opt-in SMU GFXOFF idle GPU power-gating (default OFF; =0 keeps the graphics core awake).
+          - garnet-gfxoff=0 / =1  Disables default-ON SMU GFXOFF idle GPU power gating (=1 is redundant).
+          - garnet-dispclk-lower=0 Disables default-ON SMU DISPCLK/DPPCLK lowering to active pipe floors.
           - garnet-vcn=0          Skips VCN initialization while keeping the graphics driver enabled.
           - garnet-vcn-dpg=0      Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
           - garnet-vt=0           Disables kernel VideoToolbox VCN routing (default ON).

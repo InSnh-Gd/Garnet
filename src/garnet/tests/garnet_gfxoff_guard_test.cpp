@@ -28,31 +28,39 @@ static std::string slurp(const std::string &path) {
 static void test_boot_policy() {
     using namespace rdna4gfxoff;
     check(kGfxOffIdleDelayMs == 1000u, "idle hysteresis default is 1000 ms");
-    check(!gfxoff_hw_opt_in(false, 0u), "absent boot-arg keeps hardware GFXOFF opt-in off");
-    check(!gfxoff_hw_opt_in(true, 0u), "garnet-gfxoff=0 disables opt-in");
-    check(gfxoff_hw_opt_in(true, 1u), "garnet-gfxoff=1 opts in");
-    check(!gfxoff_hw_opt_in(true, 2u), "an unrecognized boot value leaves hardware GFXOFF off");
+    check(gfxoff_hw_opt_in(false, 0u), "absent boot-arg defaults hardware GFXOFF ON");
+    check(gfxoff_hw_opt_in(false, 1u), "absent boot-arg with nonzero value defaults hardware GFXOFF ON");
+    check(!gfxoff_hw_opt_in(true, 0u), "garnet-gfxoff=0 kill-switch disables hardware GFXOFF");
+    check(gfxoff_hw_opt_in(true, 1u), "garnet-gfxoff=1 keeps hardware GFXOFF ON");
+    check(gfxoff_hw_opt_in(true, 2u), "garnet-gfxoff nonzero value keeps hardware GFXOFF ON");
     check(gfxoff_kill_switch_active(true, 0u), "garnet-gfxoff=0 activates kill-switch");
     check(!gfxoff_kill_switch_active(false, 0u), "absent boot-arg does not set kill-switch");
+    check(!gfxoff_kill_switch_active(true, 2u), "nonzero boot-arg does not set kill-switch");
 
-    // disabled_reason() distinguishes absent opt-in ("opt-in-off") from explicit
-    // garnet-gfxoff=0 ("kill-switch") and opted-in-but-not-armed ("blocked").
+    // disabled_reason() distinguishes explicit garnet-gfxoff=0 ("kill-switch") from
+    // enabled-but-not-armed ("blocked") and armed ("none").
     {
         GuardState gAbsent;
         gAbsent.configure(false, 0u, true);
-        check(!gAbsent.kill_switch && gAbsent.opt_in_off &&
-              std::string(gAbsent.disabled_reason()) == "opt-in-off",
-              "absent garnet-gfxoff reports opt-in-off rather than kill-switch");
+        check(!gAbsent.kill_switch && !gAbsent.hw_enabled &&
+              std::string(gAbsent.disabled_reason()) == "blocked",
+              "absent garnet-gfxoff before arming reports blocked");
+        check(gAbsent.arm_while_awake() &&
+              std::string(gAbsent.disabled_reason()) == "none",
+              "absent garnet-gfxoff arms by default and reports none");
 
         GuardState gKill;
         gKill.configure(true, 0u, true);
-        check(gKill.kill_switch && !gKill.opt_in_off &&
+        check(gKill.kill_switch &&
               std::string(gKill.disabled_reason()) == "kill-switch",
               "explicit garnet-gfxoff=0 reports kill-switch");
+        check(!gKill.arm_while_awake() &&
+              std::string(gKill.disabled_reason()) == "kill-switch",
+              "explicit garnet-gfxoff=0 refuses arming");
 
         GuardState gBlocked;
         gBlocked.configure(true, 1u, true);
-        check(!gBlocked.kill_switch && !gBlocked.opt_in_off && !gBlocked.hw_enabled &&
+        check(!gBlocked.kill_switch && !gBlocked.hw_enabled &&
               std::string(gBlocked.disabled_reason()) == "blocked",
               "garnet-gfxoff=1 before arming reports blocked");
         check(gBlocked.arm_while_awake() &&
@@ -346,12 +354,12 @@ static void test_nested_raii_error_unwind_and_nonblocking() {
 static void test_guard_needed_fast_bypass_predicate() {
     using namespace rdna4gfxoff;
 
-    // Default opt-in-off, explicit kill-switch, and blocked states allow lock-free bypass
+    // Disarmed (blocked) and explicit kill-switch states allow lock-free bypass
     // whenever GC is awake, refcount is 0, and no sleep/wake/quarantine fence is active.
     GuardState g;
     g.configure(false, 0u, true);
     check(!g.guard_needed(false, false, false),
-          "opt-in-off awake state with balanced refcount allows lock-free bypass");
+          "unarmed awake state with balanced refcount allows lock-free bypass");
     check(g.guard_needed(true, false, false), "sleepPending disables lock-free bypass");
     check(g.guard_needed(false, true, false), "wakeUnverified disables lock-free bypass");
     check(g.guard_needed(false, false, true), "powerQuarantined disables lock-free bypass");

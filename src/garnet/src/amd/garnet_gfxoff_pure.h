@@ -2,9 +2,8 @@
 // 1000 ms delayed-idle AllowGfxOff hysteresis, and SDMA7 zero-MMIO doorbell policy.
 //
 // Boot-arg policy (`garnet-gfxoff`):
-//   absent          -> guarded hardware AllowGfxOff remains OFF (explicit opt-in required)
-//   garnet-gfxoff=0 -> explicit emergency kill-switch: forces GFXOFF off and blocks arming
-//   garnet-gfxoff=1 -> explicit hardware AllowGfxOff protected by balanced Disallow/Allow refcount
+//   absent / nonzero -> guarded hardware AllowGfxOff enabled by default (protected by balanced Disallow/Allow refcount)
+//   garnet-gfxoff=0  -> explicit emergency kill-switch: forces GFXOFF off and blocks arming
 //
 // Safety invariants:
 //   - Nested disallow calls increment refcount without spamming SMU mailbox (only 0 -> 1 sends DisallowGfxOff).
@@ -82,9 +81,9 @@ inline bool gfxoff_kill_switch_active(bool present, uint32_t value) {
     return present && value == 0u;
 }
 
-// Guarded GFXOFF is opt-in (aligned with rdna4pwr::gfxoff_opt_in).
+// Guarded GFXOFF defaults ON unless garnet-gfxoff=0 is set (aligned with rdna4pwr::gfxoff_opt_in).
 inline bool gfxoff_hw_opt_in(bool present, uint32_t value) {
-    return present && value == 1u;
+    return !present || value != 0u;
 }
 
 // Pure SDMA7 doorbell policy: when BAR2 covers [offs, offs + 8), sysmem wptr +
@@ -116,9 +115,8 @@ enum class Action : uint8_t {
 };
 
 struct GuardState {
-    bool     hw_enabled         { false }; // opt-in with a working guard and idle timer
+    bool     hw_enabled         { false }; // armed with a working guard and idle timer
     bool     kill_switch        { false }; // true when garnet-gfxoff=0 explicitly specified
-    bool     opt_in_off         { false }; // true when garnet-gfxoff absent or non-1 (default OFF)
     bool     hw_disallowed      { true };  // false also covers an unknown result from AllowGfxOff
     bool     faulted            { false }; // sticky fail-safe latch on DisallowGfxOff / SMU-not-ready failure
     bool     late_disabled      { false }; // sticky boot-lifetime latch after kGfxOffLateMax slow AllowGfxOff replies
@@ -137,7 +135,6 @@ struct GuardState {
 
     void configure(bool bootArgPresent, uint32_t bootArgValue, bool hysteresis = true) {
         kill_switch        = gfxoff_kill_switch_active(bootArgPresent, bootArgValue);
-        opt_in_off         = !kill_switch && !gfxoff_hw_opt_in(bootArgPresent, bootArgValue);
         hw_enabled         = false;
         hw_disallowed      = true;
         faulted            = false;
@@ -160,7 +157,6 @@ struct GuardState {
         if (late_disabled) return "late-allow-breaker";
         if (faulted)       return "disallow-fault";
         if (kill_switch)   return "kill-switch";
-        if (opt_in_off)    return "opt-in-off";
         if (!hw_enabled)   return "blocked";
         return "none";
     }

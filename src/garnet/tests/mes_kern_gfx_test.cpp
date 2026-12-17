@@ -94,11 +94,12 @@ int main() {
     assert(mgr.free_session(static_cast<uint32_t>(q1))); // Parked -> free without removeFn
     assert(mgr.slots[q1].state == QueueState::Free);
 
-    // 6. Guarded GFXOFF is opt-in (garnet-gfxoff=1), aligned with rdna4pwr::gfxoff_opt_in.
-    assert(!rdna4gfxoff::gfxoff_hw_opt_in(false, 0u));
+    // 6. Guarded GFXOFF defaults ON (garnet-gfxoff=0 disables), aligned with rdna4pwr::gfxoff_opt_in.
+    assert(rdna4gfxoff::gfxoff_hw_opt_in(false, 0u));
+    assert(rdna4gfxoff::gfxoff_hw_opt_in(false, 1u));
     assert(!rdna4gfxoff::gfxoff_hw_opt_in(true, 0u));
     assert(rdna4gfxoff::gfxoff_hw_opt_in(true, 1u));
-    assert(!rdna4gfxoff::gfxoff_hw_opt_in(true, 2u));
+    assert(rdna4gfxoff::gfxoff_hw_opt_in(true, 2u));
 
     std::printf("mes_kern_gfx_test PASS\n");
     return 0;
