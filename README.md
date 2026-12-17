@@ -12,9 +12,9 @@ Garnet is an open-source macOS 26 graphics, display, compute, audio, and video d
 
 ## Features at a glance
 
-| Area | Capabilities (`v0.2.7b1`) |
+| Area | Capabilities (`v0.2.7b2`) |
 | --- | --- |
-| Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR) and HDMI (default-on HDMI 2.1 FRL with DSC), up to 4K@160Hz, 10-bit SDR and native HDR10, 5-tile HiDPI, primary and secondary hardware cursors, rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
+| Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR and passive DP++ adapters) and HDMI (default-on HDMI 2.1 FRL with DSC and TMDS YCbCr 4:2:0), up to 4K@160Hz, 10-bit SDR and native HDR10, 5-tile HiDPI, primary and secondary hardware cursors, System Settings and CLI rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
 | Graphics and gaming | Native Metal 2, 3, and 4 with hardware ray tracing and zero-copy VRAM scanout; hardware OpenGL 4.1 on Metal (plus optional Zink OpenGL 4.6); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; MetalFX upscaling (FSR 3.1.6) and optional AFMF/WMMA frame generation. |
 | AI and compute | Apple MLX FP16 and BF16 matrix math on RDNA 4 WMMA units, Metal 4 `matmul2d` WMMA (`FP16`/`BF16`/`INT8`/`UINT8`), MPS, Core ML, per-session MES 12.1 user-mode queues, and Full-BAR VRAM residency. |
 | Hardware video | Unified Vulkan Video backend on VCN 5.0 and JPEG 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
@@ -65,7 +65,7 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 ## Supported GPUs
 
-| Graphics card | PCI ID | Silicon | Status (`v0.2.7b1`) |
+| Graphics card | PCI ID | Silicon | Status (`v0.2.7b2`) |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (BootKC Full SIP and AuxKC) |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported |
@@ -80,7 +80,7 @@ Release DMGs bundle both Navi 44 and Navi 48 firmware and select the matching se
 
 ## Bench measurements (RX 9060 XT 16 GB)
 
-Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.2.7b1` validation series; full microbenchmark history in [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
+Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR enabled and AMFI on (`v0.2.7` validation series; full microbenchmark history in [CHANGES.md](CHANGES.md)). Other RDNA 4 cards scale with compute unit count, memory bandwidth, and clock targets.
 
 | Workload | Result |
 | --- | --- |
@@ -94,12 +94,10 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 | VCN 5.0 1080p hardware encode | H.264 `70.1 fps`, HEVC `312.4 fps` |
 | Idle power (FAMS2 v2.1 + MES UMQ) | `26-29 W`, `0 RPM` (`31 MHz`, `2%` busy) |
 
-## Known limits (`v0.2.7b1`)
+## Known limits (`v0.2.7b2`)
 
-* HDMI 2.1 at 4K@160Hz can stutter or tear while dragging windows on dual-monitor setups, and switching into 4K@160Hz at runtime can briefly glitch the display (DisplayPort handles 4K@160Hz cleanly; fixes are queued for `0.2.7b2`).
-* Rotating the primary DisplayPort monitor through multiple angles in quick succession can fail a mode switch until reboot (queued for `0.2.7b2`).
-* Passive DisplayPort-to-HDMI (DP++) adapters and HDMI YCbCr 4:2:0 modes are not yet supported in `0.2.7b1` (queued for `0.2.7b2`).
 * Runtime GFXOFF (`garnet-gfxoff=1`) and runtime PM (`garnet-runpm=1`) remain opt-in (default off); ACPI S3 sleep/wake is on by default (`garnet-s3=0` disables it).
+* Hosts with an unclaimed integrated GPU enabled in BIOS can hit a ~90 s macOS sleep delay before entering S3; disable the unused iGPU in BIOS or load an iGPU driver for instant sleep entry.
 * IOMMU (AppleVTD) support is verified on AMD AM5 and untested on Intel VT-d.
 * RX 9060 (`rev 0xC7`) and Radeon AI PRO R9700 / R9700S (`1002:7551`) have not been tested on physical hardware yet; R9600D (`rev 0xC8`) is blocked.
 * Virtual machines, multi-RDNA 4 setups, and Apple Silicon GPU families are unsupported.
@@ -109,11 +107,11 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 > [!WARNING]
 > Disable Garnet with `garnet=0` or uninstall it before installing any macOS Software Update. System updates rebuild the kernel collection and can prevent booting until a matching Garnet release is ready. If you use Full-BAR, switch back to Small-BAR first or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting.
 
-BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.2.5` or a `0.2.6` beta must update OpenCore EFI before rebooting so EFI kexts match the installed `0.2.7b1` userspace stack.
+BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.2.5`, a `0.2.6` beta, or `0.2.7b1` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.2.7b2` userspace stack.
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.2.7b1-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.2.7b2-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app

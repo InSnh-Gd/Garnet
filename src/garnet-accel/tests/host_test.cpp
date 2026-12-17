@@ -709,9 +709,9 @@ void test_metadata_and_header_parity() {
     std::string plist, kmod, installMd;
     check("read Info.plist", read_file_bytes(accelRoot + "/Info.plist", plist));
     check("Info.plist bundle id", plist.find("<string>org.garnet.accel</string>") != std::string::npos);
-    check("Info.plist version 0.2.7 / 0.2.7b1",
+    check("Info.plist version 0.2.7 / 0.2.7b2",
           plist.find("<string>0.2.7</string>") != std::string::npos &&
-          plist.find("<string>0.2.7b1</string>") != std::string::npos);
+          plist.find("<string>0.2.7b2</string>") != std::string::npos);
     check("Info.plist has no OSBundleRequired (AuxKC only)", plist.find("OSBundleRequired") == std::string::npos);
     check("Info.plist has Garnet,AccelLink", plist.find("<key>Garnet,AccelLink</key>") != std::string::npos);
     check("Info.plist has MetalPluginName GarnetMetal", plist.find("<string>GarnetMetal</string>") != std::string::npos);
@@ -729,9 +729,9 @@ void test_metadata_and_header_parity() {
           plist.find("<string>20.0.0</string>") != std::string::npos);
 
     check("read kmod_info.c", read_file_bytes(accelRoot + "/src/kmod_info.c", kmod));
-    check("kmod_info.c declares org.garnet.accel 0.2.7b1",
+    check("kmod_info.c declares org.garnet.accel 0.2.7b2",
           kmod.find("org.garnet.accel") != std::string::npos &&
-          kmod.find("\"0.2.7b1\"") != std::string::npos);
+          kmod.find("\"0.2.7b2\"") != std::string::npos);
 
     check("read INSTALL.md", read_file_bytes(accelRoot + "/INSTALL.md", installMd));
     check("INSTALL.md preserves kmutil safety anchor",

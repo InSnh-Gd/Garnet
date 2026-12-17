@@ -12,9 +12,9 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 ## 功能概览
 
-| 模块 | 核心能力（`v0.2.7b1`） |
+| 模块 | 核心能力（`v0.2.7b2`） |
 | --- | --- |
-| 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR）与默认开启的 HDMI 2.1 FRL + DSC 输出，支持至 4K@160Hz、10 位 SDR 与原生 HDR10、5 档 HiDPI、主副屏硬件光标、旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
+| 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR 与被动 DP++ 转接器）与默认开启的 HDMI 2.1 FRL + DSC（及 TMDS YCbCr 4:2:0）输出，支持至 4K@160Hz、10 位 SDR 与原生 HDR10、5 档 HiDPI、主副屏硬件光标、系统设置与命令行旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
 | 图形与游戏 | 原生 Metal 2、3、4（含硬件光追与零拷贝显存扫描输出）；基于 Metal 的 OpenGL 4.1（可选 Zink OpenGL 4.6）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；FSR 3.1.6 MetalFX 超分与可选 AFMF/WMMA 帧生成。 |
 | AI 与计算 | Apple MLX 的 FP16/BF16 RDNA 4 WMMA 矩阵加速、Metal 4 `matmul2d` WMMA（`FP16`/`BF16`/`INT8`/`UINT8`）、MPS、Core ML、每会话 MES 12.1 用户态队列，以及 Full-BAR 显存直接驻留。 |
 | 硬件视频 | 基于 VCN 5.0 与 JPEG 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
@@ -65,7 +65,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 支持的显卡
 
-| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.2.7b1`） |
+| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.2.7b2`） |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（BootKC Full SIP 与 AuxKC） |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持 |
@@ -80,7 +80,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 实机测量数据（RX 9060 XT 16 GB）
 
-以下数据在单张 Radeon RX 9060 XT 16 GB、macOS 26.x、Full-BAR 与 AMFI 开启环境下测得（`v0.2.7b1` 验证序列；历史微基准见 [CHANGES.md](CHANGES.md)）。其他 RDNA 4 型号会随计算单元规模、显存带宽与频率目标变化。
+以下数据在单张 Radeon RX 9060 XT 16 GB、macOS 26.x、Full-BAR 与 AMFI 开启环境下测得（`v0.2.7` 验证序列；历史微基准见 [CHANGES.md](CHANGES.md)）。其他 RDNA 4 型号会随计算单元规模、显存带宽与频率目标变化。
 
 | 测试项 | 实测结果 |
 | --- | --- |
@@ -94,12 +94,10 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | VCN 5.0 1080p 硬编 | H.264 `70.1 fps`，HEVC `312.4 fps` |
 | 待机功耗（FAMS2 v2.1 + MES 用户态队列） | `26–29 W`、`0 RPM`（`31 MHz`、`2%` 占用） |
 
-## 已知限制（`v0.2.7b1`）
+## 已知限制（`v0.2.7b2`）
 
-* 双屏环境下，HDMI 2.1 在 4K@160Hz 下拖动窗口仍可能出现卡顿或撕裂，运行时切入 4K@160Hz 也可能短暂异常（DisplayPort 4K@160Hz 正常；修复已排入 `0.2.7b2`）。
-* 短时间内连续多角度旋转主 DisplayPort 显示器可能导致模式切换失败并需重启（修复已排入 `0.2.7b2`）。
-* 被动 DP++ 转接器与 HDMI YCbCr 4:2:0 模式尚未在 `0.2.7b1` 中支持（已排入 `0.2.7b2`）。
 * 运行时 GFXOFF（`garnet-gfxoff=1`）与运行时电源管理（`garnet-runpm=1`）目前默认关闭；ACPI S3 深度休眠现已默认开启（`garnet-s3=0` 可关闭）。
+* 如果主板开启了未被 macOS 接管的集成显卡，进入系统休眠前可能触发 macOS 约 90 秒的等待超时；建议在 BIOS 中关闭闲置核显，或为其加载对应驱动。
 * IOMMU（AppleVTD）支持已在 AMD AM5 验证，Intel VT-d 尚未实机验证。
 * RX 9060（`rev 0xC7`）与 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
 * 不支持虚拟机、同机多张 RDNA 4 显卡以及 Apple Silicon GPU 特性族。
@@ -109,11 +107,11 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 > [!WARNING]
 > 安装任何 macOS 系统更新前，请先使用 `garnet=0` 禁用 Garnet 或卸载驱动。系统更新会重建内核集合，在对应适配版本发布前可能导致无法启动。Full-BAR 用户在系统更新前建议先切回 Small-BAR；若更新后 Full-BAR 无法启动，可在 OpenCore 菜单使用 `GarnetRecover.efi` 选项 `[4]` 切回 Small-BAR。
 
-BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.2.5` 或 `0.2.6` 测试版升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.2.7b1` 用户态版本匹配。
+BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.2.5`、`0.2.6` 测试版或 `0.2.7b1` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.2.7b2` 用户态版本匹配。
 
 ### 1. 准备 BIOS 与 `Garnet.app`
 
-在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) 下载 `Garnet-0.2.7b1-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
+在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) 下载 `Garnet-0.2.7b2-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
