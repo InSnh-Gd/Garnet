@@ -766,11 +766,16 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		if (garnet::dcn::sharedDisplayGammaController().getHdr10Flags(out->otg, &hdr10On, nullptr)) {
 			out->hdr10Active = hdr10On;
 		}
-		out->fp16DmlReady = (dispQueryPipeBppDml(dispIdx) == 8u);
-		out->tiledDmlReady = (dispQueryPipeSwizzleDml(dispIdx) == 3u);
-		out->tiledAllowed = dispTiledScanoutEnabled();
-		out->dccDmlReady = dispQueryPipeDccDml(dispIdx);
-		out->dccAllowed = dispDccScanoutEnabled();
+		const uint8_t curDmlBpp = dispQueryPipeBppDml(dispIdx);
+		const uint8_t slotMask  = dispQueryPipeDmlSlotMask(dispIdx);
+		out->dmlSlotMask   = slotMask;
+		out->fp16DmlReady  = (curDmlBpp == 8u);
+		out->tiledDmlReady = (slotMask & (pipe_dml_slot_bit(4u, 3u, false) |
+		                                  pipe_dml_slot_bit(8u, 3u, false))) != 0u;
+		out->tiledAllowed  = dispTiledScanoutEnabled();
+		out->dccDmlReady   = (slotMask & (pipe_dml_slot_bit(4u, 3u, true) |
+		                                  pipe_dml_slot_bit(8u, 3u, true))) != 0u;
+		out->dccAllowed    = dispDccScanoutEnabled();
 		out->vblArmed = (dispIdx == 0u) ? garnet_primary_fb_vbl_armed()
 		                                : GarnetDisplayNub::vblArmedForIndex(dispIdx);
 	}
@@ -865,19 +870,38 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 			}
 		}
 	}
+	uint8_t targetBpp = 4u;
+	if (isRestore) {
+		targetBpp = (targetCnvcFmt == 25u) ? 8u : 4u;
+	} else if (targetCnvcFmt != 0u) {
+		targetBpp = pipe_bpp_from_cnvc_fmt(targetCnvcFmt);
+	} else {
+		const uint32_t surfCfg0 = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubps[0]));
+		targetBpp = (surfCfg0 != UINT32_MAX) ? pipe_bpp_from_surf_cfg(surfCfg0) : 4u;
+	}
+	bool bppWillChange = false;
 	bool swWillChange = false;
 	bool dccWillChange = false;
 	bool vmidWillChange = false;
 	for (uint32_t i = 0u; i < nHubps; ++i) {
+		const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubps[i]));
+		if (surfCfg == UINT32_MAX || pipe_bpp_from_surf_cfg(surfCfg) != targetBpp) {
+			bppWillChange = true;
+		}
 		if (pipe_needs_swizzle_update(hubps[i], effSw))   swWillChange = true;
 		if (pipe_needs_dcc_update(hubps[i], effDcc))      dccWillChange = true;
 		if (pipe_needs_vmid_update(hubps[i], effVmid))    vmidWillChange = true;
 	}
 	const bool surfaceModeWillChange = swWillChange || dccWillChange || vmidWillChange;
+	const bool dmlSnapNeeded = pipe_flip_needs_dml_snap(
+	    swWillChange, dccWillChange, vmidWillChange, bppWillChange, isRestore);
+	const bool dccMcacheNeeded = pipe_flip_needs_dcc_mcache_update(
+	    dccWillChange, effDcc, bppWillChange, isRestore);
 	PipeSurfaceDmlSnap dmlSnap {};
-	if (surfaceModeWillChange || isRestore) {
-		const bool haveSnap = dispFetchPipeSurfaceDml(dispIdx, static_cast<uint8_t>(effSw), &dmlSnap, effDcc);
-		if (effSw == 3u && !haveSnap) {
+	if (dmlSnapNeeded) {
+		const bool haveSnap = dispFetchPipeSurfaceDml(
+		    dispIdx, targetBpp, static_cast<uint8_t>(effSw), &dmlSnap, effDcc);
+		if ((effSw == 3u || targetBpp == 8u) && !haveSnap) {
 			releaseFastLease();
 			return false;
 		}
@@ -889,16 +913,17 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	}
 
 	// Lock OTG_MASTER_UPDATE_LOCK whenever switching tiling, DCC/mcache, VMID, HDR10 FP16 PQ,
-	// format, or multi-pipe ODM so HUBP and MPCC registers latch atomically on VUPDATE.
+	// format/BPP, or multi-pipe ODM so HUBP and MPCC registers latch atomically on VUPDATE.
 	// Keep ScopedOtgUpdateLock strictly outside disp_pipe_lock() and gamma controller locks.
 	// For rare hdr10Fp16Transition, lock OTG before setHdr10Fp16Mode() (which acquires gamma
 	// locks outside disp_pipe_lock()); for steady-state flips (!hdr10Fp16Transition), acquire
 	// disp_pipe_lock() and run read-only tiling validation BEFORE dcn41_otg_lock() and release
 	// dcn41_otg_unlock() BEFORE IOLockUnlock(disp_pipe_lock()) to minimize hardware lock hold time.
 	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition ||
-	                        surfaceModeWillChange || isRestore;
+	                        dmlSnapNeeded;
 	const bool otgLockMandatory = fmtWillChange || hdr10Fp16Transition ||
-	                              surfaceModeWillChange || (nHubps > 1u && !isRestore);
+	                              surfaceModeWillChange || bppWillChange ||
+	                              (nHubps > 1u && !isRestore);
 	ScopedOtgUpdateLock otgUpdateLock(otg, useOtgLock);
 	bool lockedOtg = false;
 	if (hdr10Fp16Transition) {
@@ -961,14 +986,14 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		if (nHubps == 1u) {
 			ok = program_single_hubp_flip_atomic(
 			    hubps[0], targetMc, pitchPx, targetCnvcFmt, swapRb,
-			    effSw, surfaceModeWillChange || isRestore, effDcc,
-			    dccWillChange || isRestore, effVmid,
+			    effSw, dmlSnapNeeded, effDcc,
+			    dccMcacheNeeded, effVmid,
 			    dmlSnap.valid ? &dmlSnap : nullptr,
 			    &pitchChanged, &fmtChanged, lockedOtg);
 		} else {
 			ok = true;
 			for (uint32_t i = 0u; i < nHubps; ++i) {
-				if (surfaceModeWillChange || isRestore) {
+				if (dmlSnapNeeded) {
 					gDcn.tag = "dispsw";
 					if (dcn41_hubp_set_sw_mode(&gDcn.d, hubps[i], effSw) != DCN41_OK) {
 						ok = false;
@@ -976,7 +1001,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 					if (ok && effVmid != 0u && !program_pipe_vm_aperture_locked(hubps[i])) {
 						ok = false;
 					}
-					if (ok && (dccWillChange || isRestore) &&
+					if (ok && dccMcacheNeeded &&
 					    !apply_pipe_dcc_mcache_locked(hubps[i], i, effDcc, dmlSnap.valid ? &dmlSnap : nullptr)) {
 						ok = false;
 					}
@@ -1035,6 +1060,15 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		if ((__atomic_fetch_or(&gTiledFlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
 			RDNA4LOG("disp-pipe: disp=%u OTG%u HUBP%u switched to SW_64KB_2D tiled scanout (mc=%#llx pitch=%u)",
 			         dispIdx, otg, hubps[0], static_cast<unsigned long long>(targetMc), pitchPx);
+		}
+	}
+	if (!isRestore && ok && bppWillChange && targetBpp == 8u && dispIdx < 4u) {
+		static volatile uint32_t gFp16FlipLogMask = 0u;
+		if ((__atomic_fetch_or(&gFp16FlipLogMask, (1u << dispIdx), __ATOMIC_ACQ_REL) & (1u << dispIdx)) == 0u) {
+			RDNA4LOG("disp-pipe: disp=%u OTG%u HUBP%u switched to 8-BPP FP16 scanout (sw=%u dcc=%u swathH=%u dstYPref=%#x)",
+			         dispIdx, otg, hubps[0], effSw, effDcc ? 1u : 0u,
+			         dmlSnap.valid ? dmlSnap.hubpRegs[0].swathHeight : 0xFFu,
+			         dmlSnap.valid ? dmlSnap.hubpRegs[0].dstYPrefetch : 0u);
 		}
 	}
 	if (fams2Disarm) {

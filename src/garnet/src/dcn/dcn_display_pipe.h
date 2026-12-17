@@ -29,6 +29,7 @@ struct DispPipeHwInfo {
     bool     dccDmlReady     { false };
     bool     dccAllowed      { false };
     bool     vblArmed        { false };
+    uint8_t  dmlSlotMask     { 0u };
     uint32_t otg             { 0u };
     uint32_t nHubps          { 0u };
     uint32_t hubps[4]        {};
@@ -124,8 +125,9 @@ bool     dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitc
 uint8_t  dispQueryPipeBppDml(uint32_t dispIdx);
 uint8_t  dispQueryPipeSwizzleDml(uint32_t dispIdx);
 bool     dispQueryPipeDccDml(uint32_t dispIdx);
-bool     dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t swizzle, PipeSurfaceDmlSnap *out,
-                                 bool dcc = false);
+uint8_t  dispQueryPipeDmlSlotMask(uint32_t dispIdx);
+bool     dispFetchPipeSurfaceDml(uint32_t dispIdx, uint8_t bpp, uint8_t swizzle,
+                                 PipeSurfaceDmlSnap *out, bool dcc = false);
 void     dispResetPipeBppDml(uint32_t dispIdx);
 
 } // namespace rdna4dcn

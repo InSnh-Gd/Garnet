@@ -93,4 +93,45 @@ constexpr bool pipe_geom_swizzle_compatible(uint32_t sw, uint32_t refSw,
     return (sw == 0u && !dcc) || (sw == 3u);
 }
 
+// 6 DML surface cache slots per display:
+//   [0] = 4-BPP SW_LINEAR,  [1] = 4-BPP SW_64KB_2D, [2] = 4-BPP SW_64KB_2D + DCC
+//   [3] = 8-BPP SW_LINEAR,  [4] = 8-BPP SW_64KB_2D, [5] = 8-BPP SW_64KB_2D + DCC
+constexpr uint32_t kPipeDmlSlotCount = 6u;
+
+constexpr uint32_t pipe_dml_surface_slot(uint8_t bpp, uint8_t sw, bool dcc) {
+    const uint32_t bppOff = (bpp == 8u) ? 3u : 0u;
+    if (sw != 3u) return bppOff;
+    return bppOff + (dcc ? 2u : 1u);
+}
+
+constexpr uint8_t pipe_dml_slot_bit(uint8_t bpp, uint8_t sw, bool dcc) {
+    return static_cast<uint8_t>(1u << pipe_dml_surface_slot(bpp, sw, dcc));
+}
+
+// Return scanout bytes-per-pixel from HUBP_DCSURF_SURFACE_CONFIG (24 = 64-bit FP16)
+// or CNVC_SURFACE_PIXEL_FORMAT (25 = ABGR16161616F).
+constexpr uint8_t pipe_bpp_from_surf_cfg(uint32_t hubpSurfCfg) {
+    return ((hubpSurfCfg & 0x7Fu) == 24u) ? 8u : 4u;
+}
+
+constexpr uint8_t pipe_bpp_from_cnvc_fmt(uint32_t cnvcFmt) {
+    return (cnvcFmt == 25u) ? 8u : 4u;
+}
+
+// DCN 4.01 SW_64KB_2D changes BlockHeight256Bytes/SwathHeight/DLG/TTU between 4-BPP
+// (swathHeight=3, 8 rows) and 8-BPP (swathHeight=2, 4 rows), so BPP transitions MUST
+// fetch and atomically apply the matching DML snapshot even when sw/dcc/vmid stay unchanged.
+constexpr bool pipe_flip_needs_dml_snap(bool swWillChange, bool dccWillChange,
+                                        bool vmidWillChange, bool bppWillChange,
+                                        bool isRestore) {
+    return swWillChange || dccWillChange || vmidWillChange || bppWillChange || isRestore;
+}
+
+// Inline DCC MCACHE split locations depend on BPP, so BPP changes while DCC stays on
+// must also re-program MCACHEID_CONFIG atomically under OTG_MASTER_UPDATE_LOCK.
+constexpr bool pipe_flip_needs_dcc_mcache_update(bool dccWillChange, bool effDcc,
+                                                 bool bppWillChange, bool isRestore) {
+    return dccWillChange || (effDcc && bppWillChange) || isRestore;
+}
+
 } // namespace rdna4dcn

@@ -412,6 +412,8 @@ int main() {
 	Result tiledFp16Res {};
 	assert(solve(tiledFp16In, tiledFp16Res));
 	assert(tiledFp16Res.streams[0].mainHubpRegs[0].valid && tiledFp16Res.streams[0].detSegments[0] > 0u);
+	assert(tiledRes.streams[0].mainHubpRegs[0].swathHeight == 3u &&
+	       tiledFp16Res.streams[0].mainHubpRegs[0].swathHeight == 2u);
 
 	auto badSwIn = tiledIn;
 	badSwIn.streams[0].swizzleMode = 2u;
