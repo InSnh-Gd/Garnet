@@ -18,7 +18,34 @@
 #include "garnet_trace_ring_pure.h"
 #include "mes_kern_gfx.hpp"
 
+namespace rdna4native { namespace s1c {
+PtShadowPool *gPtShadowPool { nullptr };
+} } // namespace rdna4native::s1c
+
 namespace amdgpu {
+
+namespace {
+
+PtShadowPool gPtShadowStorage {};
+
+void *pt_shadow_kernel_alloc(void *, size_t bytes) {
+    return IOMalloc(bytes);
+}
+
+void pt_shadow_kernel_free(void *, void *ptr, size_t bytes) {
+    if (ptr) IOFree(ptr, bytes);
+}
+
+void pt_shadow_ensure_init_locked() {
+    if (!n1c_pt_shadow_on()) return;
+    if (!gPtShadowStorage.initialized) {
+        const PtShadowAllocOps ops { &pt_shadow_kernel_alloc, &pt_shadow_kernel_free, nullptr };
+        gPtShadowStorage.init(ops, kPtShadowDefaultCapBlocks);
+        __atomic_store_n(&rdna4native::s1c::gPtShadowPool, &gPtShadowStorage, __ATOMIC_RELEASE);
+    }
+}
+
+} // namespace
 
 // ---- Global engine state definitions ---------------------------------------
 IOLock *gSessionTableLock { nullptr };
@@ -105,6 +132,7 @@ volatile uint64_t gIrqEpoch          { 0ull };
 uint32_t          gIrqWaitLatch      { rdna4latch::kLatchUnset };
 uint32_t          gDccLatch          { rdna4latch::kLatchUnset };
 uint32_t          gHugePageLatch     { rdna4latch::kLatchUnset };
+uint32_t          gPtShadowLatch     { rdna4latch::kLatchUnset };
 uint32_t          gAsyncComputeLatch { rdna4latch::kLatchUnset };
 uint32_t          gMultiLatch        { rdna4latch::kLatchUnset };
 uint32_t          gG1Latch           { rdna4latch::kLatchUnset };
@@ -340,6 +368,10 @@ bool n1c_ensure_locks() {
     if (!ok) return false;
     __atomic_store_n(&gSlot[0], &gSess, __ATOMIC_RELEASE);
     n1c_utcl2_init();
+    {
+        ScopedLock vp(gVramPoolLock);
+        pt_shadow_ensure_init_locked();
+    }
     __atomic_store_n(&gLocksReady, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -927,7 +959,12 @@ void pt_release_session_blocks(Session *s, bool leak) {
             }
         }
     } else {
-        s->nblk = 0u;
+        ScopedLock vp(gVramPoolLock);
+        PtShadowPool *const sh = pt_shadow_active();
+        while (s->nblk > 0u) {
+            const uint16_t bIdx = s->blk[--s->nblk];
+            if (sh) sh->release_slot(bIdx);
+        }
     }
     s->pagesInBlk = 4u;
     s->ptPages = 0u;
@@ -1148,6 +1185,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
 
     {
         ScopedLock vp(gVramPoolLock);
+        pt_shadow_ensure_init_locked();
         PtMem mem{ chosen };
         chosen->rootPa = mem.alloc_page();
     }
@@ -1404,6 +1442,8 @@ void n1c_shutdown() {
     if (gCtx) {
         ScopedLock vp(gVramPoolLock);
         s3_evict_discard_locked();
+        __atomic_store_n(&rdna4native::s1c::gPtShadowPool, nullptr, __ATOMIC_RELEASE);
+        gPtShadowStorage.destroy();
         if (!n1c_hung()) {
             deferred_frees_drain_locked(~0ull, ~0ull);
             for (uint32_t i = 0u; i < gPtN; ++i) {

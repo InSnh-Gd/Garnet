@@ -29,9 +29,15 @@ constexpr IOReturn kIOReturnIOError = garnet_dalshim::make_common_err(0x2ca);
 constexpr IOReturn kIOReturnBusy = garnet_dalshim::make_common_err(0x2d5);
 constexpr IOReturn kIOReturnTimeout = garnet_dalshim::make_common_err(0x2d6);
 constexpr IOReturn kIOReturnNotReady = garnet_dalshim::make_common_err(0x2d8);
+#ifndef kIOReturnNotAttached
+constexpr IOReturn kIOReturnNotAttached = garnet_dalshim::make_common_err(0x2d9);
+#endif
 constexpr IOReturn kIOReturnNoSpace = garnet_dalshim::make_common_err(0x2db);
 constexpr IOReturn kIOReturnNotPermitted = garnet_dalshim::make_common_err(0x2e2);
 constexpr IOReturn kIOReturnUnderrun = garnet_dalshim::make_common_err(0x2e7);
+#ifndef kIOReturnDeviceError
+constexpr IOReturn kIOReturnDeviceError = garnet_dalshim::make_common_err(0x2e9);
+#endif
 constexpr IOReturn kIOReturnAborted = garnet_dalshim::make_common_err(0x2eb);
 constexpr IOReturn kIOReturnNotFound = garnet_dalshim::make_common_err(0x2f0);
 

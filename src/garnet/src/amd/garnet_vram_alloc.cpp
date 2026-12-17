@@ -1670,6 +1670,13 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
             ++bar0Chunks;
         }
         restored += c.size;
+        if (!c.hi && srcCpu != nullptr && c.size == kArenaBlockBytes && c.mc >= ctx.gmc.vram_start) {
+            ScopedLock vp(gVramPoolLock);
+            if (PtShadowPool *sh = pt_shadow_active()) {
+                const uint64_t pa = ctx.gmc.vram_base_offset + (c.mc - ctx.gmc.vram_start);
+                (void)sh->sync_block_from_host(pa, srcCpu, c.size);
+            }
+        }
     }
     if (resRc == kIOReturnSuccess) {
         storeFence();

@@ -152,11 +152,13 @@ kern_return_t sdma_gfx_stop_instance(const DeviceContext &dev, uint32_t instance
 kern_return_t sdma_quiesce_for_teardown(const DeviceContext &dev, SDMAInstance &inst) {
     if (!inst.inited) return kIOReturnSuccess;
     if (inst.unresolved_fence) return kIOReturnTimeout;
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
     if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
 
     const uint32_t statusReg = sdma_reg_offset(dev, inst.instance, sdma_regs(dev).STATUS_REG);
     const uint32_t preStatus = RREG32(dev, statusReg);
+    if (pcie_check_mmio_val(dev, statusReg, preStatus)) return kIOReturnNotAttached;
     if (preStatus == UINT32_MAX) return kIOReturnIOError;
 
     const kern_return_t stopRc = sdma_gfx_stop_instance(dev, inst.instance);
@@ -165,6 +167,7 @@ kern_return_t sdma_quiesce_for_teardown(const DeviceContext &dev, SDMAInstance &
     bool idle = false;
     for (uint32_t elapsed = 0; elapsed < 500000u; ) {
         const uint32_t st = RREG32(dev, statusReg);
+        if (pcie_check_mmio_val(dev, statusReg, st)) return kIOReturnNotAttached;
         if (st == UINT32_MAX) return kIOReturnIOError;
         if ((st & 1u) != 0u) {
             idle = true;
@@ -353,11 +356,20 @@ kern_return_t sdma_ring_test(const DeviceContext &dev, SDMAInstance &inst, uint6
     if (kr != kIOReturnSuccess) return kr;
 
     uint64_t elapsed = 0;
+    uint64_t nextLinkProbeUs = garnet_pcie::kSlowWaitProbeUs;
     while (true) {
         if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
             inst.doorbell_test_passed = true;
             return kIOReturnSuccess;
         }
+        if (pcie_link_lost(dev) ||
+            (elapsed >= nextLinkProbeUs && pcie_poll_link_lost(dev))) {
+            inst.doorbell_test_passed = false;
+            inst.unresolved_fence     = true;
+            inst.dma_unconfirmed      = true;
+            return kIOReturnNotAttached;
+        }
+        if (elapsed >= nextLinkProbeUs) nextLinkProbeUs += garnet_pcie::kSlowWaitProbeUs;
         if (elapsed >= timeout_us) break;
         if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
         else                 { IOSleep(1);  elapsed += 1000u; }
@@ -443,12 +455,21 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
         }
 
         uint64_t elapsed = 0;
+        uint64_t nextLinkProbeUs = garnet_pcie::kSlowWaitProbeUs;
         bool retired = false;
         while (true) {
             if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
                 retired = true;
                 break;
             }
+            if (pcie_link_lost(dev) ||
+                (elapsed >= nextLinkProbeUs && pcie_poll_link_lost(dev))) {
+                inst.doorbell_test_passed = false;
+                inst.unresolved_fence     = true;
+                inst.dma_unconfirmed      = true;
+                return kIOReturnNotAttached;
+            }
+            if (elapsed >= nextLinkProbeUs) nextLinkProbeUs += garnet_pcie::kSlowWaitProbeUs;
             if (elapsed >= timeout_us) break;
             if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
             else                 { IOSleep(1);  elapsed += 1000u; }
@@ -524,12 +545,21 @@ kern_return_t sdma_copy_tiled_sub_window(const DeviceContext &dev, SDMAInstance 
     }
 
     uint64_t elapsed = 0ull;
+    uint64_t nextLinkProbeUs = garnet_pcie::kSlowWaitProbeUs;
     bool retired = false;
     while (true) {
         if (sdma_wb_read32(dev, inst, kSDMAWBFenceOffset) == kFenceValue) {
             retired = true;
             break;
         }
+        if (pcie_link_lost(dev) ||
+            (elapsed >= nextLinkProbeUs && pcie_poll_link_lost(dev))) {
+            inst.doorbell_test_passed = false;
+            inst.unresolved_fence     = true;
+            inst.dma_unconfirmed      = true;
+            return kIOReturnNotAttached;
+        }
+        if (elapsed >= nextLinkProbeUs) nextLinkProbeUs += garnet_pcie::kSlowWaitProbeUs;
         if (elapsed >= timeout_us) break;
         if (elapsed < 2000u) { IODelay(20); elapsed += 20u; }
         else                 { IOSleep(1);  elapsed += 1000u; }
@@ -979,7 +1009,9 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
     const SDMARegOffsets &t = sdma_regs(dev);
     auto qreg = [&](uint32_t r) { return sdma_reg_offset(dev, instance, r + qStride); };
 
-    if (RREG32(dev, qreg(t.QUEUE0_RB_CNTL)) == UINT32_MAX) return kIOReturnIOError;
+    const uint32_t rbCtlPre = RREG32(dev, qreg(t.QUEUE0_RB_CNTL));
+    if (pcie_check_mmio_val(dev, qreg(t.QUEUE0_RB_CNTL), rbCtlPre)) return kIOReturnNotAttached;
+    if (rbCtlPre == UINT32_MAX) return kIOReturnIOError;
 
     // Stop accepting new doorbell writes before draining pending packets.
     WREG32(dev, qreg(t.QUEUE0_DOORBELL), 0u);
@@ -992,6 +1024,10 @@ kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance
         rptrHi = RREG32(dev, qreg(t.QUEUE0_RB_RPTR_HI));
         wptrLo = RREG32(dev, qreg(t.QUEUE0_RB_WPTR));
         wptrHi = RREG32(dev, qreg(t.QUEUE0_RB_WPTR_HI));
+        if (pcie_check_mmio_val(dev, qreg(t.QUEUE0_RB_RPTR), rptrLo) ||
+            pcie_check_mmio_val(dev, qreg(t.QUEUE0_RB_WPTR), wptrLo)) {
+            return kIOReturnNotAttached;
+        }
         if (rptrLo == UINT32_MAX || wptrLo == UINT32_MAX) return kIOReturnIOError;
         if (rptrLo == wptrLo && rptrHi == wptrHi) {
             drained = true;

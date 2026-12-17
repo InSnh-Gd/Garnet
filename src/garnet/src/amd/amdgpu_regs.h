@@ -16,6 +16,7 @@
 
 #include "amdgpu_ip.h"
 #include "amdgpu_asic.h"
+#include "garnet_pcie_linkloss_pure.h"
 #include "ipdiscovery.hpp"
 
 #define REG_SET_FIELD(value, reg, field, val) \
@@ -74,6 +75,14 @@ struct DeviceContext {
     // Cached BAR5 dword offset of REMAP_HDP_MEM_FLUSH_CNTL (0 = uncached; invalidated on NBIF remap).
     mutable uint32_t     hdpFlushRemapOff { 0u };
 
+    // Optional PCI config 32-bit read callback (offset 0x00 = Vendor/Device ID) and
+    // per-device atomic PCIe link-loss latch for fail-closed MMIO polling.
+    using PciConfigRead32Fn = uint32_t (*)(void *opaque, uint8_t offset);
+    PciConfigRead32Fn          pciConfigRead32 { nullptr };
+    void                      *pciConfigCtx    { nullptr };
+    uint32_t                   linkConfirmReg  { BootstrapRegs::RCC_CONFIG_MEMSIZE };
+    garnet_pcie::LinkLossState linkLoss        {};
+
     uint64_t vramMC(uint64_t vramOffset) const { return vramMcBase + vramOffset; }
 
     bool graphicsPowerQuarantined() const {
@@ -112,9 +121,71 @@ static inline uint32_t SOC15_REG_OFFSET_BIDX(const DeviceContext &ctx, IPBlock b
     return ctx.ip.getBase(block, baseIdx) + reg;
 }
 
+// ---- Lightweight PCIe 0xFFFFFFFF link-loss fail-closed guard ----
+
+static inline bool pcie_link_lost(const DeviceContext &ctx) {
+    return ctx.linkLoss.is_lost();
+}
+
+static inline void pcie_link_reset(const DeviceContext &ctx) {
+    ctx.linkLoss.reset();
+}
+
+static inline uint32_t pcie_confirm_reg_of(const DeviceContext &ctx) {
+    return (ctx.linkConfirmReg != 0u) ? ctx.linkConfirmReg : BootstrapRegs::RCC_CONFIG_MEMSIZE;
+}
+
+static inline garnet_pcie::RegProbeResult pcie_read_confirm_raw(const DeviceContext &ctx) {
+    const uint32_t reg = pcie_confirm_reg_of(ctx);
+    if (!ctx.rmmio) return { false, garnet_pcie::kMmioAllOnes };
+    const uint64_t byteOff = static_cast<uint64_t>(reg) * 4ull;
+    if (byteOff + 4ull > static_cast<uint64_t>(ctx.rmmioSize)) {
+        return { false, garnet_pcie::kMmioAllOnes };
+    }
+    return { true, ctx.rmmio[reg] };
+}
+
+static inline garnet_pcie::PciProbeResult pcie_read_pci_viddid(const DeviceContext &ctx) {
+    if (!ctx.pciConfigRead32) return { false, 0u };
+    return { true, ctx.pciConfigRead32(ctx.pciConfigCtx, 0x00u) };
+}
+
+static inline bool pcie_check_mmio_val(const DeviceContext &ctx, uint32_t polledReg,
+                                       uint32_t observedVal) {
+    return garnet_pcie::confirm_link_lost(
+        ctx.linkLoss, polledReg, observedVal, ctx.pciDeviceId,
+        [&]() { return pcie_read_confirm_raw(ctx); },
+        [&]() { return pcie_read_pci_viddid(ctx); });
+}
+
+// Live link verification for clean init / S3 resume re-probe.
+static inline bool pcie_link_probe_alive(const DeviceContext &ctx) {
+    return garnet_pcie::probe_link_alive(
+        ctx.linkLoss, pcie_confirm_reg_of(ctx), ctx.pciDeviceId,
+        [&]() { return pcie_read_confirm_raw(ctx); },
+        [&]() { return pcie_read_pci_viddid(ctx); });
+}
+
+// Slow-path probe for stalled SysMem fence waits (not called on fast sub-ms spins).
+static inline bool pcie_poll_link_lost(const DeviceContext &ctx) {
+    if (__builtin_expect(pcie_link_lost(ctx), 0)) return true;
+    const uint32_t confirmReg = pcie_confirm_reg_of(ctx);
+    const auto reg = pcie_read_confirm_raw(ctx);
+    if (reg.readable) {
+        return pcie_check_mmio_val(ctx, confirmReg, reg.val);
+    }
+    const auto pci = pcie_read_pci_viddid(ctx);
+    if (pci.available && !garnet_pcie::pci_viddid_valid(pci.vidDid, ctx.pciDeviceId)) {
+        ctx.linkLoss.latch(confirmReg, garnet_pcie::kMmioAllOnes, pci.vidDid);
+        return true;
+    }
+    return false;
+}
+
 // ---- BAR5 MMIO (32-bit bounds-checked volatile access) ----
 
 static inline uint32_t RREG32(const DeviceContext &ctx, uint32_t reg) {
+    if (__builtin_expect(pcie_link_lost(ctx), 0)) return 0xFFFFFFFFu;
     if (!ctx.rmmio) return 0xFFFFFFFFu;
     const uint64_t byteOff = static_cast<uint64_t>(reg) * 4ull;
     if (byteOff + 4ull > static_cast<uint64_t>(ctx.rmmioSize)) return 0xFFFFFFFFu;
@@ -122,6 +193,7 @@ static inline uint32_t RREG32(const DeviceContext &ctx, uint32_t reg) {
 }
 
 static inline void WREG32(const DeviceContext &ctx, uint32_t reg, uint32_t value) {
+    if (__builtin_expect(pcie_link_lost(ctx), 0)) return;
     if (!ctx.rmmio) return;
     const uint64_t byteOff = static_cast<uint64_t>(reg) * 4ull;
     if (byteOff + 4ull > static_cast<uint64_t>(ctx.rmmioSize)) return;
@@ -408,11 +480,17 @@ static inline void amdgpu_hdp_invalidate(const DeviceContext &ctx) {
 // Canonical sleep-based poll preserved for callers expecting fixed 1 ms step accounting.
 static inline bool poll_reg(const DeviceContext &ctx, uint32_t reg, uint32_t mask, uint32_t expected,
                             uint64_t timeout_us, uint32_t *outValue = nullptr) {
+    if (pcie_link_lost(ctx) || !ctx.rmmio) {
+        if (outValue) *outValue = 0xFFFFFFFFu;
+        return false;
+    }
     uint64_t elapsed_us = 0; uint32_t v = 0;
     while (true) {
         v = RREG32(ctx, reg);
-        if ((v & mask) == expected) { if (outValue) *outValue = v; return true; }
-        if (elapsed_us >= timeout_us) { if (outValue) *outValue = v; return false; }
+        if (outValue) *outValue = v;
+        if (pcie_check_mmio_val(ctx, reg, v)) return false;
+        if ((v & mask) == expected) return true;
+        if (elapsed_us >= timeout_us) return false;
         IOSleep(1); elapsed_us += 1000;
     }
 }
@@ -435,11 +513,15 @@ static inline uint32_t adaptive_wait_step_us(uint64_t elapsed_us) {
 static inline bool poll_reg_adaptive(const DeviceContext &ctx, uint32_t reg,
                                      uint32_t mask, uint32_t expected,
                                      uint64_t timeout_us, uint32_t *outValue = nullptr) {
+    if (pcie_link_lost(ctx) || !ctx.rmmio) {
+        if (outValue) *outValue = 0xFFFFFFFFu;
+        return false;
+    }
     uint64_t elapsed_us = 0;
     while (true) {
         const uint32_t v = RREG32(ctx, reg);
         if (outValue) *outValue = v;
-        if (v == 0xFFFFFFFFu) return false;
+        if (pcie_check_mmio_val(ctx, reg, v)) return false;
         if ((v & mask) == expected) return true;
         if (elapsed_us >= timeout_us) return false;
         elapsed_us += adaptive_wait_step_us(elapsed_us);
@@ -450,10 +532,19 @@ static inline kern_return_t poll_psp_response(const DeviceContext &ctx, uint32_t
                                               uint32_t mask, uint32_t expected,
                                               uint64_t timeout_us, uint32_t *outValue = nullptr) {
     constexpr uint32_t kPSPStatusMask = 0x0000FFFFu;
+    if (pcie_link_lost(ctx)) {
+        if (outValue) *outValue = 0xFFFFFFFFu;
+        return kIOReturnNotAttached;
+    }
+    if (!ctx.rmmio) {
+        if (outValue) *outValue = 0xFFFFFFFFu;
+        return kIOReturnNoDevice;
+    }
     uint64_t elapsed_us = 0;
     while (true) {
         const uint32_t v = RREG32(ctx, reg);
         if (outValue) *outValue = v;
+        if (pcie_check_mmio_val(ctx, reg, v)) return kIOReturnNotAttached;
         if (v == 0xFFFFFFFFu) return kIOReturnNoDevice;
         if ((v & 0x80000000u) != 0u && (v & kPSPStatusMask) != 0u) return kIOReturnIOError;
         if ((v & mask) == expected) return kIOReturnSuccess;

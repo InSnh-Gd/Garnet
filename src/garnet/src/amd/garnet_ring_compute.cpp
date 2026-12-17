@@ -52,6 +52,7 @@ IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
 
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
     const uint64_t t0 = n1c_now_ns();
+    uint64_t nextLinkProbeNs = garnet_pcie::kSlowWaitProbeUs * 1000ull;
     for (;;) {
         const uint64_t ep = n1c_irq_epoch();
         sysmem_rmb();
@@ -59,8 +60,13 @@ IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
         const uint32_t freeDw = ring_free64(rptr, cq.wptr, cq.ring_ptr_mask);
         const uint64_t emCheck = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
         if (ring_has_space(freeDw, n) || kcq_seq_read() >= emCheck) break;
+        if (pcie_link_lost(dev)) return kIOReturnNotAttached;
         if (dev.graphicsPowerQuarantined()) return kIOReturnNotReady;
         const uint64_t el = n1c_now_ns() - t0;
+        if (el >= nextLinkProbeNs) {
+            if (pcie_poll_link_lost(dev)) return kIOReturnNotAttached;
+            nextLinkProbeNs += garnet_pcie::kSlowWaitProbeUs * 1000ull;
+        }
         if (el >= kWaitCapNs) return kIOReturnBusy;
         n1c_irq_relax(irqOn, el, kWaitCapNs - el, ep);
     }
@@ -227,6 +233,7 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
+    uint64_t nextLinkProbeNs = garnet_pcie::kSlowWaitProbeUs * 1000ull;
 
     for (;;) {
         const uint64_t epoch = n1c_irq_epoch();
@@ -241,10 +248,15 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
             hang_note(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs);
             return kIOReturnSuccess;
         }
+        if (gCtx && gCtx->dev && pcie_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
         if (n1c_hung()) return kIOReturnAborted;
         if (abortFlag && __atomic_load_n(abortFlag, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
+        if (elapsed >= nextLinkProbeNs && gCtx && gCtx->dev) {
+            if (pcie_poll_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
+            nextLinkProbeNs += garnet_pcie::kSlowWaitProbeUs * 1000ull;
+        }
         if (elapsed >= capNs) {
             if (capNs > 0ull) {
                 __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);

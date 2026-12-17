@@ -1,0 +1,93 @@
+# Kernel GPUVM, MMIO Link-Loss Protection, and GFX12 DCC Zeroing
+
+## 1. Keep Verified GFX12 Inline DCC Zeroing Defaults and Defer `SDMA_OP_CONST_FILL(COMPRESS=1)` to an Opt-In Live RX 9060 XT A/B Experiment
+
+- **Status**: Accepted (`SDMA_OP_CONST_FILL(COMPRESS=1)` deferred; opt-in live hardware A/B required before considering replacement)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/amd/garnet_buffer_ops.cpp`, `src/garnet/src/amd/garnet_vram_alloc.cpp`, `src/garnet/src/amd/garnet_ioaccel_res.cpp`, `src/garnet/src/amd/sdma_dcc.h`, `src/garnet/src/amd/sdma_tiled_pure.h`)
+
+### Context
+GFX12 Inline DCC requires hardware compression metadata to be initialized coherently before a BO is first read by shaders or DCN 4.01 HUBP scanout. Live RX 9060 XT A/B bisection (`ad5469e9`, `19c194e5`) previously exposed 8×8/16×16 tiled flicker and garbled bands whenever DCC BOs were zeroed through `PTE.DCC=0` linear SDMA writes or paths that ignore `PTE.D`.
+
+Two live-verified production zeroing paths are active on `cutting-edge`:
+1. **Native `'GRNT'` BO creation (`n1c_bo_create` in `garnet_vram_alloc.cpp`)**: routes `dcc=true` BOs through `bo_zero_gfx_pt_unlocked(..., dcc=true)` (`ad5469e9`), while non-DCC BOs use batched `SDMA_OP_COPY` / `COPY_LINEAR` in `bo_zero_sdma_unlocked()` (explicitly avoiding `SDMA_OP_CONST_FILL`).
+2. **Shared `GarnetSharedVramBo` `SW_64KB_2D` Inline DCC scanout BOs (`ensure_vram_bo_unlocked` in `garnet_ioaccel_res.cpp`)**: routes tiled Inline DCC scanout BOs through `bo_zero_sdma7_dcc_unlocked()` (`19c194e5`), issuing SDMA 7.0 `COPY_TILED_SUB_WINDOW` (`WRITE_CM=2`) over the dedicated `PTE.DCC=1` VMID 0 GART window (`gDccGartBaseMc`) from a dedicated read-only zeroed SysMem page (`gDccZeroLinearMc`), enforcing 256 KiB alignment (`FRAG=6` for MMHUB VMID 15) and async GL2 writeback/invalidation on free/recycle.
+
+A recurring optimization question is whether `SDMA_OP_CONST_FILL(COMPRESS=1)` can replace `bo_zero_gfx_pt_unlocked()` (or `bo_zero_sdma7_dcc_unlocked()`) to clear DCC BOs with a single SDMA packet and zero source-page bandwidth.
+
+### Decision
+- **Keep `bo_zero_gfx_pt_unlocked()` (`ad5469e9`) as the default for `'GRNT'` `n1c_bo_create` DCC BOs, keep `bo_zero_sdma7_dcc_unlocked()` (`19c194e5`) as the default for `SW_64KB_2D` Inline DCC shared scanout BOs, and keep `bo_zero_sdma_unlocked()` (`COPY_LINEAR`) as the default for non-DCC BOs.**
+- **Defer `SDMA_OP_CONST_FILL(COMPRESS=1)` as a future opt-in live RX 9060 XT (Navi 44) and Navi 48 A/B experiment.** It must NOT become the default unless a live hardware experiment passes all three gates:
+  1. **Zero tiled DCC scanout flicker**: bit-exact visual and fault-free verification across `SW_64KB_2D` tiled Inline DCC scanout (both `128B` and `256B` `dcc_max_compressed_block` modes, single-pipe and 2:1 ODM HUBP mcache).
+  2. **Explicit `SDMA0_DCC_CNTL` / `SDMA1_DCC_CNTL` interaction proof**: Garnet clears `NOPTE_COMP_EN` bits (`RDNA4_DCC_NOPTE_COMP_EN_MASK = 0x00015554u`) in `SDMA0_DCC_CNTL` (`0x0034`) / `SDMA1_DCC_CNTL` (`0x0634`, Navi 48) by default (`sdma_dcc.h`) so no-PTE VMID 0 / physical transfers never silently compress linear VRAM. Any `CONST_FILL(COMPRESS=1)` path must prove clean behavior under both default cleared `SDMA*_DCC_CNTL` and `PTE.DCC=1` GART/VMID mappings without breaking non-DCC linear SDMA transfers.
+  3. **Measurable end-to-end win**: unconfounded multi-run live measurements demonstrating clear allocation-latency or throughput improvement over the existing `bo_zero_gfx_pt_unlocked` / `bo_zero_sdma7_dcc_unlocked` paths without introducing SDMA ring contention or timeout regressions.
+
+### Alternatives Considered
+- **Switch DCC BO zeroing directly to `SDMA_OP_CONST_FILL(COMPRESS=1)` offline without silicon verification**:
+  - Rejected: `SW_64KB_2D` Inline DCC metadata encoding, `WRITE_CM` semantics, and `SDMA0_DCC_CNTL` no-PTE override interactions are silicon-sensitive on GFX12; shipping unverified compressed fills risks reintroducing 8×8/16×16 scanout flicker or stale GL2 metadata corruption.
+
+### Consequences
+- Preserves proven, flicker-free GFX12 Inline DCC coherence on both Navi 44 and Navi 48 while documenting the exact hardware verification gates required before revisiting `SDMA_OP_CONST_FILL(COMPRESS=1)`.
+
+---
+
+## 2. Host-RAM GPUVM Page-Table Shadow (`PtShadowPool` + `PtMem`)
+
+- **Status**: Accepted and Implemented (`0.3.0`, default-ON with `garnet-pt-shadow=0` triage kill-switch; offline ASan+UBSan verified, live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/amd/garnet_gpuvm_shadow_pure.h`, `src/garnet/src/amd/garnet_submit_internal.hpp`, `src/garnet/src/amd/garnet_session_vm.cpp`, `src/garnet/src/amd/garnet_vram_alloc.cpp`, `src/garnet/tests/gpuvm_shadow_test.cpp`)
+
+### Context
+4-level GFX12 GPUVM operations (`pt_map_tx`, `pt_unmap_tx`, `pt_replace_tx`, `pt_fill_tx`, 2 MiB huge-page splits, and `PtMem::rollback`) read intermediate directory entries (`PDB2 -> PDB1 -> PDB0`) and child leaf `PTE[0]` via `PtMem::rd()`. Previously, every `PtMem::rd()` performed an uncached PCIe BAR0 WC read (`RBAR0_64`), stalling for a non-posted PCIe round-trip and flushing CPU write-combining buffers on every directory lookup (6 uncached BAR0 reads per 2 MiB span in `pt_map`).
+
+### Decision
+- Maintain a strictly bounded, lazily allocated Host-RAM 1:1 mirror of 16 KiB PT blocks (`PtShadowPool` in `garnet_gpuvm_shadow_pure.h`), default-ON with a `garnet-pt-shadow=0` triage kill-switch:
+  - **Strict memory bound**: blocks are allocated lazily on demand (16 KiB per `gPt[bIdx]` block) and strictly capped at `kPtShadowDefaultCapBlocks = 4096` blocks (`64 MiB` max Host RAM, matching `kPtGlobalCapMax`), indexed by a `16384`-slot backward-shift open-addressing hash table (`32 KiB` BSS, zero tombstones) plus a 4-entry stack MRU cache inside `PtMem` (covering `PDB2`/`PDB1`/`PDB0`/`PTB`).
+  - **Lockstep coherence**: `PtMem::alloc_page()`, `PtMem::wr()`, and `PtMem::rollback()` keep Host-RAM shadow and BAR0 WC VRAM bit-identical with zero extra `storeFence()` calls on normal `wr()` batches and zero `RBAR0_64` reads on normal `rd()` paths.
+  - **Fail-safe OOM / cap fallback**: if `IOMalloc(16384)` fails or `maxBlocks` is reached, `ensure_slot()` declines shadowing for that whole 16 KiB block (never creating half-shadowed blocks) and `PtMem::rd()` flushes any pending WC store and falls back cleanly to `RBAR0_64`.
+  - **Zero-leak lifecycle & S3 resume**: `PtMem::quarantine_rollback()`, `pt_release_session_blocks(s, leak=true)`, and `n1c_shutdown()` immediately free Host-RAM shadow blocks via `IOFree`. Across S3 suspend/resume, `n1c_s3_restore_vram()` continues restoring VRAM from `S3EvictChunk` (preserving VCN sealed IB pages allocated in `gPt` and written via `bar0_memcpy_to_vram`) and refreshes shadowed PT blocks directly from the Host-RAM `S3EvictChunk` buffer (`sync_block_from_host()`, zero BAR0 reads).
+  - **Production extraction parity**: `PtSnap` + `PtMem` remain verbatim-extractable by `test-native-ptmem-production.py`, preserving `native_ptmem_production_test` and `native_prt_sparse_test` alongside the new differential `gpuvm_shadow_test`.
+
+### Alternatives Considered
+- **Per-PT-page valid-entry / frag64k bitmasks only**:
+  - Rejected: `PtMem::rd()` must return full 64-bit PDEs (child table PA) and 2 MiB huge leaves (PA + RWX/MTYPE/DCC flags for split and rollback reconstruction); a bitmask alone cannot eliminate BAR0 WC reads on directory walks or huge-page splits.
+- **Overwrite VRAM from Host-RAM shadow on S3 resume**:
+  - Rejected: `garnet_ring_gfx.cpp` allocates VCN 5.0 sealed IB staging pages (`videoIbPa`/`videoProbPa`) from `PtMem::alloc_page()` and populates them via `bar0_memcpy_to_vram()`; overwriting all `gPt` VRAM from shadow would wipe VCN IB contents. Syncing shadow from Host-RAM `S3EvictChunk` buffers on restore keeps both PT pages and VCN IB pages intact with zero BAR0 reads.
+
+### Consequences
+- Eliminates BAR0 WC read stalls from steady-state GPUVM map/unmap/replace/split/rollback paths while keeping kernel RAM bounded, leak-free, and fallback-safe on OOM.
+
+---
+
+## 3. Lightweight PCIe `0xFFFFFFFF` Link-Loss Fail-Closed Protection
+
+- **Status**: Accepted and Implemented (`0.3.0`; offline ASan+UBSan verified, live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/amd/garnet_pcie_linkloss_pure.h`, `src/garnet/src/amd/amdgpu_regs.h`, `src/garnet/src/GarnetDriverStages.cpp`, `src/garnet/src/amd/amdgpu_init.cpp`, `src/garnet/src/amd/{gmc_v12_0,smu_v14_0,smu_dal,cp_v12_0,rlc_v12_0,mes_v12_1,sdma_v7_0,garnet_ring_gfx,garnet_ring_compute}.cpp`, `src/garnet/tests/pcie_linkloss_test.cpp`)
+
+### Context
+On PCIe AER reset or unexpected GPU disconnect, BAR5 MMIO reads return `0xFFFFFFFFu`. Previously:
+- `poll_reg()` waiting for `(v & mask) == expected` with `expected == mask` (e.g., semaphore/ACK bits) could return `true` (fake success) on `0xFFFFFFFFu`, while loops waiting for bits to clear spun for their full timeout (100 ms – 10 s).
+- Unconfirmed `v == 0xFFFFFFFFu` early exits risked false positives whenever a polled register legitimately held `0xFFFFFFFFu`.
+- SysMem fence wait loops (`wait_gfx_seq`, `kcq_wait`, `mes_submit_pkt`, SDMA copy waits) did not detect mid-wait link loss until multi-second timeouts expired.
+
+### Decision
+- Introduce lightweight per-device atomic link-loss confirmation (`garnet_pcie::LinkLossState` on `DeviceContext`, exposed via `pcie_link_lost()`, `pcie_check_mmio_val()`, `pcie_link_probe_alive()`, `pcie_poll_link_lost()`, and `pcie_link_reset()`):
+  - **Zero hot-path overhead**: normal non-`0xFFFFFFFFu` reads check only a single predicted-not-taken atomic bool load (`0` extra MMIO or PCI config reads).
+  - **Confirmation read prevents false positives**: when a polled MMIO read returns `0xFFFFFFFFu`, `pcie_check_mmio_val()` confirms against PCI config Vendor/Device ID (`0x1002` + expected `pciDeviceId`, wired from `IOPCIDevice::configRead32` in `GarnetDriverStages.cpp`) and always-on NBIF `RCC_CONFIG_MEMSIZE` (`0x0DE3u`). A register legitimately holding `0xFFFFFFFFu` on a live GPU never triggers or latches link loss.
+  - **Fail-closed latch & live re-probe reset**: confirmed link loss latches `DeviceContext::linkLoss.latched = true` (`__ATOMIC_RELEASE`), short-circuiting `RREG32`/`WREG32`, `poll_reg`, `poll_reg_adaptive`, `poll_psp_response`, and GMC/SMU/DALSMC/CP/RLC/MES/SDMA/GFX/KCQ wait loops immediately fail-closed (`kIOReturnNotAttached` / `false`) with zero spin loops. Stalled SysMem fence waits probe `pcie_poll_link_lost()` at a 50 ms slow-path cadence (zero MMIO reads on normal sub-50 ms waits). `linkLoss.latched` is cleared ONLY on clean device init or when `pcie_link_probe_alive()` passes live PCI + BAR5 confirmation in `bringup_hw_resume()`.
+  - **Strict scope**: covers lightweight fail-closed link-loss protection only; full Thunderbolt `SafeEject` / hot-unplug teardown remains explicitly out of scope.
+
+### Alternatives Considered
+- **Treat any single `RREG32() == 0xFFFFFFFFu` as link loss without confirmation**:
+  - Rejected: causes false positives on counters, masks, or scratch registers that legitimately read `0xFFFFFFFFu`.
+- **Implement full Thunderbolt hot-unplug / `SafeEject` teardown in `0.3.0`**:
+  - Rejected for scope: hot-unplug service/display/Metal teardown is a separate multi-layer lifecycle contract outside lightweight fail-closed MMIO protection.
+
+### Consequences
+- Prevents multi-second kernel stalls and `poll_reg` fake-success hazards during PCIe AER resets or unexpected GPU disconnects across Navi 44 and Navi 48, with zero false positives and zero fast-path overhead.
+
+---
+
+## Change Log
+- `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.

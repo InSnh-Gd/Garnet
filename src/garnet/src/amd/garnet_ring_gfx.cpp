@@ -235,18 +235,25 @@ bool n1c_kcq_busy() {
 // Caller holds ScopedGfxOffGuard OUTSIDE gRingLock.
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->cp.inited || !dw || n == 0u || n > 512u) return kIOReturnNotReady;
+    if (pcie_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
     if (!gCtx->dev->gfxoffAwakeForMmio()) return kIOReturnNotReady;
     auto &cp = gCtx->cp;
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
     const uint64_t t0 = n1c_now_ns();
+    uint64_t nextLinkProbeNs = garnet_pcie::kSlowWaitProbeUs * 1000ull;
     for (;;) {
         const uint64_t ep = n1c_irq_epoch();
         sysmem_rmb();
         const uint32_t rptr = cp.rptr_cpu ? (*cp.rptr_cpu & cp.ring_ptr_mask) : 0u;
         const uint32_t freeDw = ring_free64(rptr, cp.wptr, cp.ring_ptr_mask);
         if (ring_has_space(freeDw, n)) break;
+        if (pcie_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
         if (gCtx->dev->graphicsPowerQuarantined()) return kIOReturnNotReady;
         const uint64_t el = n1c_now_ns() - t0;
+        if (el >= nextLinkProbeNs) {
+            if (pcie_poll_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
+            nextLinkProbeNs += garnet_pcie::kSlowWaitProbeUs * 1000ull;
+        }
         if (el >= kWaitCapNs) return kIOReturnBusy;
         n1c_irq_relax(irqOn, el, kWaitCapNs - el, ep);
     }
@@ -443,6 +450,7 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
     const uint64_t startNs = n1c_now_ns();
     const uint64_t capNs = wait_timeout_ns(timeoutNs);
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
+    uint64_t nextLinkProbeNs = garnet_pcie::kSlowWaitProbeUs * 1000ull;
 
     for (;;) {
         const uint64_t epoch = n1c_irq_epoch();
@@ -457,10 +465,15 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
             hang_note(gHang, retired, __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE), nowNs);
             return kIOReturnSuccess;
         }
+        if (gCtx && gCtx->dev && pcie_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
         if (n1c_hung()) return kIOReturnAborted;
         if (abortFlag && __atomic_load_n(abortFlag, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
+        if (elapsed >= nextLinkProbeNs && gCtx && gCtx->dev) {
+            if (pcie_poll_link_lost(*gCtx->dev)) return kIOReturnNotAttached;
+            nextLinkProbeNs += garnet_pcie::kSlowWaitProbeUs * 1000ull;
+        }
         if (elapsed >= capNs) {
             if (capNs >= kHangNs) {
                 return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");

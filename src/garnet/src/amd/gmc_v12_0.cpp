@@ -770,6 +770,7 @@ static IOLock *ensure_mmhub_invalidate_lock() {
 static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
                                  uint32_t req_reg, uint32_t req,
                                  uint32_t ack_reg, uint32_t vmidMask) {
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     IOLock *const lock = ensure_mmhub_invalidate_lock();
     if (!lock) return kIOReturnNoResources;
     IOLockLock(lock);
@@ -782,7 +783,11 @@ static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
         WREG32(dev, sem_reg, 0u);
     }
     IOLockUnlock(lock);
-    if (value == 0xFFFFFFFFu) return kIOReturnNotAttached;
+    if (value == 0xFFFFFFFFu) {
+        (void)pcie_check_mmio_val(dev, acquired ? ack_reg : sem_reg, value);
+        return kIOReturnNotAttached;
+    }
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
     if (!acked) {
         GMC_LOG("MMHUB TLB flush timed out waiting for %s (request=%#x, value=%#x)",
                 acquired ? "ACK" : "semaphore", (unsigned)req, (unsigned)value);
@@ -801,6 +806,7 @@ gmc_flush_gpu_tlb_mask_awake(DeviceContext &dev, const GMCContext &gmc,
     (void)gmc;
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
     if (vmid_mask == 0u || flush_type > 7u) return kIOReturnBadArgument;
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
 
     // Caller holds an outer ScopedGfxOffGuard before gTlbLock when hub is GC.
     if (hub.ip == IPBlock::GC && !dev.gfxoffAwakeForMmio()) {
@@ -848,6 +854,10 @@ gmc_flush_gpu_tlb_mask_awake(DeviceContext &dev, const GMCContext &gmc,
     const uint64_t elapsed_us = call_end_us >= call_start_us ? call_end_us - call_start_us : 0ull;
 
     if (value == 0xFFFFFFFFu) {
+        (void)pcie_check_mmio_val(dev, ack_reg, value);
+        return kIOReturnNotAttached;
+    }
+    if (pcie_link_lost(dev)) {
         return kIOReturnNotAttached;
     }
 
@@ -873,6 +883,7 @@ gmc_flush_gpu_tlb_mask(DeviceContext &dev, const GMCContext &gmc,
 {
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
     if (vmid_mask == 0u || flush_type > 7u) return kIOReturnBadArgument;
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
 
     ScopedGfxOffGuard gfxGuard(dev, hub.ip == IPBlock::GC);
     if (!gfxGuard.ok()) return gfxGuard.status();

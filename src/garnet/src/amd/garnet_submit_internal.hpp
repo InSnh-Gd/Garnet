@@ -395,6 +395,7 @@ extern volatile uint64_t gIrqEpoch;
 extern uint32_t          gIrqWaitLatch;
 extern uint32_t          gDccLatch;
 extern uint32_t          gHugePageLatch;
+extern uint32_t          gPtShadowLatch;
 extern uint32_t          gAsyncComputeLatch;
 extern uint32_t          gMultiLatch;
 extern uint32_t          gG1Latch;
@@ -429,6 +430,17 @@ static inline bool n1c_hugepage_on() {
         const bool present = PE_parse_boot_argn("garnet-hugepage", &arg, sizeof(arg));
         v = hugepage_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
         __atomic_store_n(&gHugePageLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == rdna4latch::kLatchOn;
+}
+
+static inline bool n1c_pt_shadow_on() {
+    uint32_t v = __atomic_load_n(&gPtShadowLatch, __ATOMIC_ACQUIRE);
+    if (v == rdna4latch::kLatchUnset) {
+        uint32_t arg = 1u;
+        const bool present = PE_parse_boot_argn("garnet-pt-shadow", &arg, sizeof(arg));
+        v = pt_shadow_boot_enabled(present, arg) ? rdna4latch::kLatchOn : rdna4latch::kLatchOff;
+        __atomic_store_n(&gPtShadowLatch, v, __ATOMIC_RELEASE);
     }
     return v == rdna4latch::kLatchOn;
 }
@@ -512,10 +524,43 @@ struct PtSnap {
 struct PtMem {
     Session *s;
     uint32_t lastRollbackReturned { 0u };
-    bool     dirtyWc              { false };
+    mutable bool dirtyWc          { false };
+    mutable uint64_t  mruBasePa[4] { 0ull, 0ull, 0ull, 0ull };
+    mutable uint64_t *mruData[4]   { nullptr, nullptr, nullptr, nullptr };
+    mutable uint32_t  mruNext      { 0u };
 
     ~PtMem() {
         if (dirtyWc) storeFence();
+    }
+
+    void invalidate_mru() const {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            mruBasePa[i] = 0ull;
+            mruData[i]   = nullptr;
+        }
+        mruNext = 0u;
+    }
+
+    uint64_t *lookup_shadow_page(uint64_t pa) const {
+        if ((pa & (kPage - 1ull)) != 0ull) return nullptr;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (mruData[i] != nullptr &&
+                pa >= mruBasePa[i] &&
+                (pa - mruBasePa[i]) < kArenaBlockBytes) {
+                const uint32_t pg = static_cast<uint32_t>((pa - mruBasePa[i]) >> kPageShift);
+                return mruData[i] + static_cast<size_t>(pg) * kPtShadowEntriesPerPage;
+            }
+        }
+        PtShadowPool *const sh = pt_shadow_active();
+        if (!sh) return nullptr;
+        uint64_t basePa = 0ull;
+        uint64_t *const blkData = sh->find_block(pa, &basePa);
+        if (!blkData) return nullptr;
+        mruBasePa[mruNext] = basePa;
+        mruData[mruNext]   = blkData;
+        mruNext = (mruNext + 1u) & 3u;
+        const uint32_t pg = static_cast<uint32_t>((pa - basePa) >> kPageShift);
+        return blkData + static_cast<size_t>(pg) * kPtShadowEntriesPerPage;
     }
 
     PtSnap snapshot() const {
@@ -524,15 +569,30 @@ struct PtMem {
 
     uint64_t rd(uint64_t pa, uint32_t idx) const {
         if (!gCtx || !gCtx->dev || pa < gCtx->gmc.vram_base_offset) return 0ull;
+        if (idx >= kPtShadowEntriesPerPage) return 0ull;
         const uint64_t off = (pa - gCtx->gmc.vram_base_offset) + static_cast<uint64_t>(idx) * 8ull;
         if (!bar0_range_ok(*gCtx->dev, off, 8ull)) return 0ull;
+        if (const uint64_t *page = lookup_shadow_page(pa)) {
+            if (PtShadowPool *sh = pt_shadow_active()) ++sh->rdHits;
+            return page[idx];
+        }
+        if (dirtyWc) {
+            storeFence();
+            dirtyWc = false;
+        }
+        if (PtShadowPool *sh = pt_shadow_active()) ++sh->rdFallbacks;
         return RBAR0_64(*gCtx->dev, off);
     }
 
     void wr(uint64_t pa, uint32_t idx, uint64_t v) {
         if (!gCtx || !gCtx->dev || pa < gCtx->gmc.vram_base_offset) return;
+        if (idx >= kPtShadowEntriesPerPage) return;
         const uint64_t off = (pa - gCtx->gmc.vram_base_offset) + static_cast<uint64_t>(idx) * 8ull;
         if (!bar0_range_ok(*gCtx->dev, off, 8ull)) return;
+        if (uint64_t *page = lookup_shadow_page(pa)) {
+            page[idx] = v;
+            if (PtShadowPool *sh = pt_shadow_active()) ++sh->wrMirrored;
+        }
         WBAR0_64_WC(*gCtx->dev, off, v);
         dirtyWc = true;
     }
@@ -541,11 +601,15 @@ struct PtMem {
         if (!s || !gCtx || !gCtx->dev) return 0ull;
         if (static_cast<uint64_t>(s->ptPages) * kPage >= kPtCap) return 0ull;
 
+        PtShadowPool *const sh = pt_shadow_active();
         if (s->pagesInBlk >= 4u) {
             if (s->nblk >= kArenaBlocks) return 0ull;
             uint16_t bIdx = 0u;
             if (gPtFreeN > 0u) {
                 bIdx = gPtFree[--gPtFreeN];
+                if (sh) {
+                    (void)sh->ensure_slot(bIdx, pa_of_mc(gPt[bIdx].gpu_va));
+                }
             } else {
                 if (gPtN >= kArenaReserve) return 0ull;
                 const uint64_t globalUsed = static_cast<uint64_t>(gPtN) * kArenaBlockBytes;
@@ -565,6 +629,9 @@ struct PtMem {
                 }
                 bIdx = static_cast<uint16_t>(gPtN);
                 gPt[gPtN++] = a;
+                if (sh) {
+                    (void)sh->ensure_slot(bIdx, pa_of_mc(a.gpu_va));
+                }
                 telemetry_v2_sync_vram(gCtx);
             }
             s->blk[s->nblk++] = bIdx;
@@ -572,13 +639,18 @@ struct PtMem {
         }
 
         const uint16_t curBlk = s->blk[s->nblk - 1u];
-        const uint64_t pageMc = gPt[curBlk].gpu_va + static_cast<uint64_t>(s->pagesInBlk) * kPage;
+        const uint32_t pageIdx = s->pagesInBlk;
+        const uint64_t pageMc = gPt[curBlk].gpu_va + static_cast<uint64_t>(pageIdx) * kPage;
         const uint64_t vramOff = pageMc - gCtx->gmc.vram_start;
         if (!bar0_range_ok(*gCtx->dev, vramOff, kPage)) return 0ull;
         bar0_memset_vram(*gCtx->dev, vramOff, 0u, kPage);
+        const uint64_t pagePa = pa_of_mc(pageMc);
+        if (sh) {
+            sh->zero_page(curBlk, pageIdx, pagePa);
+        }
         ++s->pagesInBlk;
         ++s->ptPages;
-        return pa_of_mc(pageMc);
+        return pagePa;
     }
 
     bool is_new_page(const PtSnap &snap, uint64_t pa) const {
@@ -649,14 +721,19 @@ struct PtMem {
         }
         s->pagesInBlk = snap.pagesInBlk;
         s->ptPages = snap.ptPages;
+        invalidate_mru();
         storeFence();
+        dirtyWc = false;
     }
 
     // If a subsequent TLB invalidation fails, pop the blocks just returned to gPtFree
     // so no other session can reuse potentially stale hardware-cached page tables.
     void quarantine_rollback() {
+        invalidate_mru();
+        PtShadowPool *const sh = pt_shadow_active();
         while (lastRollbackReturned > 0u && gPtFreeN > 0u) {
             --gPtFreeN;
+            if (sh) sh->release_slot(gPtFree[gPtFreeN]);
             --lastRollbackReturned;
         }
     }

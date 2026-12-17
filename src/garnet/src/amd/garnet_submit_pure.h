@@ -15,6 +15,7 @@
 #include "../GarnetNativeABI.h"
 #include "amdgpu_pm4.h"
 #include "cp_pm4_gfx12.h"
+#include "garnet_gpuvm_shadow_pure.h"
 #include "garnet_native_boot_pure.h"
 
 namespace rdna4native { namespace s1c {

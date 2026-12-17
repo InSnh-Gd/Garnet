@@ -121,6 +121,7 @@ rlc_wait_for_autoload_complete(const DeviceContext &dev, RLCContext &rlc)
     if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
+    if (pcie_link_lost(dev)) return kIOReturnNotAttached;
 
     const uint32_t cpStatReg   = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 0, GCRegs::CP_STAT);
     const uint32_t bootloadReg = SOC15_REG_OFFSET_BIDX(dev, IPBlock::GC, 1, GCRegs::RLC_RLCS_BOOTLOAD_STATUS);
@@ -134,7 +135,11 @@ rlc_wait_for_autoload_complete(const DeviceContext &dev, RLCContext &rlc)
     while (elapsed < kBudgetUs) {
         cpStat = RREG32(dev, cpStatReg);
         bs     = RREG32(dev, bootloadReg);
-        if (cpStat == 0xFFFFFFFFu || bs == 0xFFFFFFFFu) return kIOReturnNotAttached;
+        if (pcie_check_mmio_val(dev, cpStatReg, cpStat) ||
+            pcie_check_mmio_val(dev, bootloadReg, bs) ||
+            cpStat == 0xFFFFFFFFu || bs == 0xFFFFFFFFu) {
+            return kIOReturnNotAttached;
+        }
         if (cpStat == 0u && (bs & kRLC_RLCS_BOOTLOAD_STATUS__BOOTLOAD_COMPLETE_MASK) != 0u) {
             rlc.bootload_complete = true;
             RLC_LOG("RLC autoload complete (cp_stat=%#x bootload=%#x after %llu us)",
