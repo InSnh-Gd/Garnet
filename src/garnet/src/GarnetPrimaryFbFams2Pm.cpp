@@ -1748,6 +1748,29 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
         IOLockLock(fFbLock);
         if (mmioOk) {
             teardownAudioAndVrrLocked(drv, "s5-shutdown");
+            if (fActiveOutput.found && (fHdrActive || fHdrExitDefer.pending) && rdna4dcn::bind(drv) == 0u) {
+                fHdrExitDefer.cancel();
+                rdna4_display_txn hdrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (hdrTxn.ok) {
+                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-s5-hdr",
+                                             fMaxDispClkKhz, fMaxDppClkKhz };
+                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                    if (fActiveOutput.isDp) {
+                        // Keep GSP3 armed transmitting EOTF=0 SDR HDR-SMD across remaining shutdown
+                        // frames instead of clearing GSP3 immediately (0 us).
+                        (void)rdna4modeset::beginHdr10Exit(hw, fActiveOutput);
+                    } else {
+                        rdna4edidmodes::DetailedTiming curT {};
+                        const uint8_t curVic = rdna4fbprimary::modeForId(fModes, fCurrentMode, &curT)
+                                                   ? rdna4edidmodes::matchCtaVic(curT)
+                                                   : 0u;
+                        (void)rdna4hdmi::sync_hdmi_hdr10_signaling(
+                            hw, activeOtg(), fActiveOutput.dig, false, fHdrMeta,
+                            fHdmiPrior.pixelEncoding, activeOtg(), curVic);
+                    }
+                    fHdrActive = false;
+                }
+            }
         }
         IOLockUnlock(fFbLock);
     }

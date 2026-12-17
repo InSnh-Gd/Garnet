@@ -952,7 +952,10 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
 
         const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(s.fmt, s.bpe);
         const uint32_t flipPitchPx = (fs.bpe != 0u) ? (bo.vramPitch / fs.bpe) : 0u;
-        const bool hdr10Fp16 = fs.isFp16 && hw.hdr10Active;
+        // While AGDC 0x711 advertises FLAT_ONLY (0x4000) without HW CSC/Degamma,
+        // CoreDisplay already outputs BT.2020 ST.2084 PQ in 'RGhA' (matching 'l10r');
+        // enabling CM_HDR_MULT + P3->BT2020 + MPCC_OGAM PQ here double-encodes PQ.
+        const bool hdr10Fp16 = false;
         uint64_t flipAddr = bo.gpuMc;
         uint32_t flipVmid = 0u;
         bool mappedDispVm = false;

@@ -718,8 +718,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
                                             : static_cast<uint32_t>(clearBytes64);
             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+            // Zero console BEFORE switching ARGB8888 <-> ARGB2101010 so 0xFFxxxxxx boot logo /
+            // progress bar pixels are never scanned out as red-shifted 10-bit RGB during clear.
+            clearConsoleVram(clearBytes);
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
-                clearConsoleVram(clearBytes);
                 rc = kIOReturnSuccess;
                 RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
                          otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt);
@@ -1413,6 +1415,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t otg = activeOtg();
     const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
+    if (needConsoleClear) {
+        // Clear console BEFORE switching plane depth or geometry so stale-format pixels never flash.
+        clearConsoleVram(clearBytes);
+    }
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
 
@@ -1582,9 +1588,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     if (rc == kIOReturnSuccess) {
-        if (needConsoleClear) {
-            clearConsoleVram(clearBytes);
-        }
         if (targetPx.activeWidth != fConsoleW || targetPx.activeHeight != fConsoleH ||
             targetPx.bytesPerRow != fConsoleRow) {
             fConsoleW              = targetPx.activeWidth;

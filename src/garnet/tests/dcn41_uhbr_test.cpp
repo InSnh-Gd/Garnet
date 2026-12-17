@@ -1108,6 +1108,13 @@ void testHpoPacketsAudioVrrAndDmub() {
 	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] & 1u) != 0u &&
 	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0VidMsa0 + 7u + hoff] & (0x40u << 24)) != 0u,
 	       "HPO HDR10 enables GSP0+GSP3 and sets VID_MSA7 MISC1[6]");
+	// beginHdr10Exit must re-arm HPO GSP3 to transmit EOTF=0 even if an 8-bpc modeset disabled it first.
+	mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] = 0u;
+	expect(beginHdr10Exit(hw, hpoOut), "HPO beginHdr10Exit succeeds after GSP3 cleared");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0VidMsa0 + 7u + hoff] & (0x40u << 24)) == 0u,
+	       "HPO beginHdr10Exit clears GSP0 + MISC1[6] and re-arms GSP3 for EOTF=0");
 	expect(exitHdr10Signaling(hw, hpoOut, 1000u), "HPO exitHdr10Signaling succeeds");
 	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + hoff] & 1u) == 0u &&
 	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] & 1u) == 0u &&

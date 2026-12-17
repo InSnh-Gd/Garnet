@@ -1578,12 +1578,17 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			const uint32_t pCb = pipe * rdna4modeset::kSeg2CnvcStride;
 
 			// Delayed UPDATE_LOCK_STATUS (3 polls) must be waited on before programming format.
+			// Also seed stale ABGR HUBPRET crossbar + CNVC_BYPASS=1 to prove ARGB & standard CNVC restore.
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + pHb] = 0x00b40032u;
+			mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + pCb] = 0x00000001u;
 			mock.otgLockDelayPolls = 3u;
 			mock.otgLockPollsSeen = 0u;
 			assert(rdna4modeset::programPlaneFormat(mock.makeHw(), pipe, 1));
 			assert(mock.otgLockPollsSeen == 4u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + pHb] == 0x00e40032u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + pHb] & 0x7fu) == 10u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + pCb] & 0x17fu) == 10u);
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + pCb] == 0x24000100u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + pCb] == 0xffaa5500u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + pOb] == 0u);
 
@@ -1651,9 +1656,11 @@ void testTenBitSdrLinkAndPlaneFormat() {
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] & 0x17fu) == 10u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] == 0xffaa5500u);
 
-			// Partner HUBPRET_CONTROL unreadable (0xffffffff) -> fails and rolls back HUBP0.
+			// Partner HUBPRET_CONTROL unreadable (0xffffffff) -> fails and rolls back HUBP0 (including HUBPRET crossbar).
+			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb0] = 0x00b40032u;
 			mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb1] = 0xffffffffu;
 			assert(!rdna4modeset::programPlaneFormat(mock.makeHw(), 0u, 0));
+			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb0] == 0x00b40032u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb0] & 0x7fu) == 10u);
 			assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb0] & 0x17fu) == 10u);
 			assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock] == 0u);

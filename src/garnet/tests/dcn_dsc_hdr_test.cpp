@@ -468,8 +468,10 @@ void testSdrExitOrderingAndAllowlist() {
 	assert(idxImm3 >= 0 && idxDelay > idxImm3 && idxMiscClr > idxDelay && idxSecClr > idxMiscClr);
 
 	// Two-phase lock-free deferred HDR10 exit: beginHdr10Exit() emits zero delayUs calls, uploads EOTF=0,
-	// clears MISC1[6] and GSP0, and keeps GSP3 + STREAM_ENABLE active until finishHdr10ExitGsp3Disable().
+	// clears MISC1[6] and GSP0, and ensures STREAM_ENABLE + GSP3 are armed even if an 8-bpc modeset
+	// already cleared GSP3 first.
 	assert(rdna4modeset::enterHdr10Signaling(hw, out, dpcd, 10u, rdna4modeset::defaultBt2020HdrMeta(), &usedVsc) && usedVsc);
+	st.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] = 0u;
 	st.events.clear();
 	assert(rdna4modeset::beginHdr10Exit(hw, out));
 	assert(!st.ppsTouched && st.denied == 0u);
