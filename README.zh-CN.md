@@ -12,7 +12,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 ## 功能概览
 
-| 模块 | 核心能力（`v0.2.7b2`） |
+| 模块 | 核心能力（`v0.2.7`） |
 | --- | --- |
 | 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR 与被动 DP++ 转接器）与默认开启的 HDMI 2.1 FRL + DSC（及 TMDS YCbCr 4:2:0）输出，支持至 4K@160Hz、10 位 SDR 与原生 HDR10、5 档 HiDPI、主副屏硬件光标、系统设置与命令行旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
 | 图形与游戏 | 原生 Metal 2、3、4（含硬件光追、GFX12 Inline DCC 显存压缩与零拷贝平铺显存扫描输出）；基于 Metal 的 OpenGL 4.1（可选 Zink OpenGL 4.6）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；FSR 3.1.6 MetalFX 超分与可选 AFMF/WMMA 帧生成。 |
@@ -66,7 +66,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 支持的显卡
 
-| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.2.7b2`） |
+| 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.2.7`） |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（BootKC Full SIP 与 AuxKC） |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持 |
@@ -95,7 +95,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | VCN 5.0 1080p 硬编 | H.264 `70.1 fps`，HEVC `312.4 fps` |
 | 待机功耗（FAMS2 v2.1 + MES 用户态队列） | `26–29 W`、`0 RPM`（`31 MHz`、`2%` 占用） |
 
-## 已知限制（`v0.2.7b2`）
+## 已知限制（`v0.2.7`）
 
 * 运行时电源管理（`garnet-runpm=1`）目前默认关闭；运行时 GFXOFF（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠（`garnet-s3=0` 可关闭）现已默认开启。
 * 如果主板开启了未被 macOS 接管的集成显卡，进入系统休眠前可能触发 macOS 约 90 秒的等待超时；建议在 BIOS 中关闭闲置核显，或为其加载对应驱动。
@@ -108,11 +108,11 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 > [!WARNING]
 > 安装任何 macOS 系统更新前，请先使用 `garnet=0` 禁用 Garnet 或卸载驱动。系统更新会重建内核集合，在对应适配版本发布前可能导致无法启动。Full-BAR 用户在系统更新前建议先切回 Small-BAR；若更新后 Full-BAR 无法启动，可在 OpenCore 菜单使用 `GarnetRecover.efi` 选项 `[4]` 切回 Small-BAR。
 
-BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.2.5`、`0.2.6` 测试版或 `0.2.7b1` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.2.7b2` 用户态版本匹配。
+BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）或解锁 SIP 均可运行，不修改 `/Library/Extensions`；AuxKC（`SIP 0x0003`）安装到 `/Library/Extensions`，作为兼容模式保留。从 `0.2.5`、`0.2.6` 测试版或 `0.2.7b1`/`0.2.7b2` 升级的 BootKC 用户，必须在重启前同步更新 OpenCore EFI 中的 kext，确保与 `0.2.7` 用户态版本匹配。
 
 ### 1. 准备 BIOS 与 `Garnet.app`
 
-在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) 下载 `Garnet-0.2.7b2-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
+在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) 下载 `Garnet-0.2.7-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app

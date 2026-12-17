@@ -6,6 +6,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-18
+
+Stable `0.2.7` release for RDNA 4 GPUs on macOS 26. This release builds on `0.2.7b1` and `0.2.7b2` (including every user-visible change since `0.2.5`), turns runtime GFXOFF on by default, and adds boot handoff, display, Metal, video, and sensor fixes.
+
+### Upgrade notes
+- BootKC users upgrading from `0.2.5`, a `0.2.6` beta, `0.2.7b1`, or `0.2.7b2` must update OpenCore EFI before rebooting. This release needs matching `0.2.7` kexts in `EFI/OC/Kexts/`. `Garnet.app` reminds you after installation and offers a one-click OpenCore EFI update. If you reboot with an older kext anyway, Garnet falls back to software graphics instead of a black screen with only a cursor.
+- Full SIP users need to unlock filesystem protection in `Garnet.app` (or run `garnetctl sip unlock-fs`), reboot, install the update and update OpenCore EFI, then reboot again. You can re-lock Full SIP afterward.
+- Disable Garnet (`garnet=0`) or uninstall it before installing a macOS update. If you use Full-BAR, switch back to Small-BAR first (or use `GarnetRecover.efi` option `[4]` if a macOS update breaks Full-BAR booting).
+
+### Changes since 0.2.7b2
+- Runtime GPU idle power gating (GFXOFF) is now on by default, with 1,000 ms idle hysteresis and sleep/wake safeguards. If your system hits wake issues, turn off Idle GPU Sleep in `Garnet.app` or add `garnet-gfxoff=0` to boot arguments. (6e8be13f)
+- Display clocks (`DISPCLK` and `DPPCLK`) now track per-pipe minimum floors and step down safely when display demand drops (`garnet-dispclk-lower=0` disables lowering). Dual-display DPMS also unpins memory clocks (`UCLK`) once the secondary display finishes blanking. (cfa6652d, 398d926d)
+- Boot handoff to the desktop now publishes `AAPL,boot-display`, clears the console framebuffer with a write barrier, and coalesces WindowServer display updates during transitions (`WSAA Defer`). This keeps the Apple boot logo, progress bar colors, and cursor handoff clean without duplicate DisplayPort HDR10 syncs or multi-second blanking on same-timing SDR/HDR10 switches, and adds bounded lease retries plus a lock-free transition watchdog so secondary displays come up cleanly. (56cf4022, d7cde941, b07e2d0a, 522ec2b6, afcb9f8f)
+- DisplayPipe tiled scanout (`SW_64KB_2D`) now applies matching 4-BPP (SDR/10-bit) and 8-BPP (FP16 HDR10) DML 2.1 snapshots on depth flips. This release also fixes washed-out HDR10 (`RGhA`) output from double-PQ encoding and sends an explicit SDR (`EOTF=0`) InfoFrame on DisplayPort when exiting HDR10. (00355bf9, 55c0edb7)
+- Fixed DCN 4.01 color-management and output-format edge cases across displays: odd horizontal timings (`OTG_H_TIMING_DIV_MODE_MANUAL`), 6-bpc links, DVI-TMDS detection, HDMI YCbCr 4:2:0 random dithering and unplug state resets, 2:1 ODM partner-pipe rollback, color-matrix register setup, and deferred SDR gamma/CLUT updates during HDR10 and display switches. (48d078ca, 305d5b7e, c0d14efa, b07e2d0a)
+- Rotating a primary display 90, 180, or 270 degrees no longer hides the pointer (macOS falls back to its rotated software cursor cleanly across sleep and wake), and the display mode table cap increased from 512 to 1,024 so high-refresh HiDPI, HDR, and rotated mode lists are not truncated. (7ed2b30f)
+- Periodic software VBL fallback now schedules against absolute Mach deadlines to avoid timing drift, and multi-VMID MES TLB invalidation combines flushes into one hardware request. (a5b91e34, 836fcce3)
+- Metal updates: implemented `-[MTLTexture newTextureViewWithDescriptor:]`, fixed `Depth32Float_Stencil8` and `X32_Stencil8` copy byte sizing with 4-byte-aligned temporary scratch copies for unaligned depth/stencil uploads and readbacks, and closed a `waitUntilScheduled` synchronization edge case on non-`ioaccel_vram` (`host_import` and Small-BAR) IOSurface writes. (6d3c20ba, 6a4001cf, 7124b863)
+- Hardware video fixes: added H.264 dynamic IDR resolution resize and in-band SPS/PPS updates in VideoToolbox (`libgarnetvt.dylib`), and added AppleGVA HEVC Main Still Picture, SPS/PPS scaling lists, and SPS long-term reference picture support so macOS 26 HEIC wallpapers and still images decode without black thumbnails. (22b80fac, 6588cef9, 9ca838a6)
+- `SMCGarnetGPU.kext` now exposes lowercase per-GPU temperature aliases (`TG{i}d`, `TG{i}p`) alongside uppercase `TG{i}D`/`TG{i}P` and maps `TG1d` to GPU 0 VRAM temperature on single-GPU setups for iStat Menus compatibility. (8b20f294)
+- Updated `README.md`, `README.zh-CN.md`, and architecture docs to cover default-on GFX12 Inline DCC VRAM compression (`garnet-dcc=0`, `garnet-dcc-scanout=0`) and clarify that macOS `AppleVTD` drives Intel VT-d (`DMAR`) only (AMD hosts run verified physical passthrough over the 1 GiB `VMID 0` GART, while bare-metal Intel VT-d remains untested). (fcacb263, 5f8a2d0d)
+
+### Highlights in 0.2.7 (since 0.2.5)
+- ACPI S3 deep sleep and wake are on by default (`garnet-s3=0` or `Garnet.app` disables them), with SDMA7 VRAM save/restore and post-D3cold display recovery.
+- DisplayPort 2.0/2.1 (UHBR), default-on HDMI 2.1 (FRL with DSC), passive DisplayPort-to-HDMI (DP++) adapters, and HDMI TMDS YCbCr 4:2:0 output with automatic link-rate or TMDS fallback, supporting up to 4K at 160 Hz with HDR10.
+- Zero-copy tiled VRAM display pipeline (`GarnetDisplayPipe`) with default-on GFX12 Inline DCC VRAM compression, hardware cursors on primary and secondary displays, System Settings and `garnetctl display-rotate` rotation, FreeSync VRR (standby until enabled in System Settings), DDC/CI brightness on primary and secondary displays, and standalone `GarnetHDAU.kext` display audio.
+- 5-point custom fan curve, Zero-RPM temperature and hysteresis, GPU power limit (PPT) offset (including `-30%` minimum on macOS 26), Activity Monitor GPU usage stats, and optional `SMCGarnetGPU.kext` VirtualSMC telemetry (Stats, iStat Menus) that leaves fan keys to `SMCSuperIO` when present.
+- Apple MLX FP16 and BF16 matrix math on RDNA 4 matrix units (about 7x to 10x faster than scalar shaders, up to about 38 TFLOP/s on an RX 9060 XT 16 GB, reporting `amdgpu_gfx12`), Full-BAR immediate Metal buffer placement in VRAM, and updated bundled Mesa RADV and `metal2vulkan` builds.
+- Unified Vulkan Video hardware decode/encode backend across VideoToolbox, AppleGVA, and MediaExtension with direct GPU frame writeback, fixes for H.264/HEVC VBR, dynamic resolution changes, alpha-channel video, and AV1 film grain, and non-interference with Wine/CrossOver.
+- Expanded 1 GiB `VMID 0` GART and persistent `IODMACommand::kMapped` DMA mappings (physical passthrough verified on AMD AM5; bare-metal Intel VT-d compatibility untested).
+- Radeon RX 9070 (16 GB), RX 9070 GRE (12 GB), and RX 9060 XT (8 GB) are now supported instead of experimental alongside RX 9060 XT (16 GB) and RX 9070 XT (16 GB).
+- Redesigned `Garnet.app` with plain-language tabs and post-install guidance, BootKC kext-mismatch fallback to software graphics, `GarnetRecover.efi` option `[4]` Small-BAR boot fallback, quarantine-free installs, and privacy-scrubbed diagnostics export capped at 200 MiB.
+
+### Known issues
+- Runtime power management (`garnet-runpm=1`) stays off by default. Runtime GFXOFF (`garnet-gfxoff=0` disables) and ACPI S3 deep sleep (`garnet-s3=0` disables) are on by default.
+- Systems with an unclaimed integrated GPU enabled in BIOS can wait about 90 seconds before entering sleep. Disable the unused iGPU in BIOS or load a driver for it to avoid the delay.
+- Hardware IOMMU (`AppleVTD`): macOS drives Intel VT-d (`DMAR`) only and has no native AMD-Vi (`IVRS`) driver. AMD hosts run verified physical passthrough over the 1 GiB `VMID 0` GART (`Garnet,IommuStatus = "off-no-iommu"`); bare-metal Intel VT-d (`DisableIoMapper = false`) has not been tested on real hardware yet.
+- Passive DisplayPort-to-HDMI (DP++) adapters and HDMI TMDS YCbCr 4:2:0 modes have not been verified on physical displays yet.
+- Radeon RX 9060 and Radeon AI PRO R9700 / R9700S are still experimental and untested on real hardware. Radeon AI PRO R9600D is still blocked.
+
+## [0.2.7b2] - 2026-12-17
+
+### Changed
+- Enabled ACPI S3 deep sleep and wake by default (`garnet-s3=0` kill-switch) with faster VRAM save/restore and post-D3cold display recovery. (d79750a9, 056b67cc, ea61f90a, a9a8888b, 15bf3944, af37b363)
+- Added passive DisplayPort-to-HDMI (DP++) and HDMI YCbCr 4:2:0 support, exposed display rotation in macOS System Settings and `garnetctl display-rotate`, and graduated Radeon RX 9070 (16 GB) out of experimental. (8620cdde, a4b57752, 86f5dcb5, d9fe9e6f, 02c43254)
+- Fixed dual-monitor 4K 160 Hz HDMI 2.1 drag stutter and glitches, rapid primary DisplayPort rotation failures, desktop sync-timeout freezes, Finder/Dock unplug deadlocks, and concurrent graphics resource teardown panics; upgraded diagnostics export with tail-retained logs, crash/hang digests, sleep/power context, and a 200 MiB archive cap. (cbe90daa, 087d40d0, be3cfbfd, c3a348de, 8c2841da, 189c00d7)
+
 ## [0.2.7b1] - 2026-12-17
 
 This section covers every user-visible change since `0.2.5`. The `0.2.6` betas were never published as a stable release, so their changes are included here.

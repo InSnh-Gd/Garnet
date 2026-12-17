@@ -5,9 +5,9 @@
     "minor": 2,
     "patch": 7
   },
-  "channel": "beta",
-  "prerelease": "b2",
-  "bundle_build": 207,
+  "channel": "stable",
+  "prerelease": "",
+  "bundle_build": 208,
   "abi": {
     "native_grnt": "2.2",
     "metal_ops": 7,

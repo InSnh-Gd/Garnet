@@ -12,7 +12,7 @@ Garnet is an open-source macOS 26 graphics, display, compute, audio, and video d
 
 ## Features at a glance
 
-| Area | Capabilities (`v0.2.7b2`) |
+| Area | Capabilities (`v0.2.7`) |
 | --- | --- |
 | Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR and passive DP++ adapters) and HDMI (default-on HDMI 2.1 FRL with DSC and TMDS YCbCr 4:2:0), up to 4K@160Hz, 10-bit SDR and native HDR10, 5-tile HiDPI, primary and secondary hardware cursors, System Settings and CLI rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
 | Graphics and gaming | Native Metal 2, 3, and 4 with hardware ray tracing, GFX12 Inline DCC VRAM compression, and zero-copy tiled VRAM scanout; hardware OpenGL 4.1 on Metal (plus optional Zink OpenGL 4.6); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; MetalFX upscaling (FSR 3.1.6) and optional AFMF/WMMA frame generation. |
@@ -66,7 +66,7 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 ## Supported GPUs
 
-| Graphics card | PCI ID | Silicon | Status (`v0.2.7b2`) |
+| Graphics card | PCI ID | Silicon | Status (`v0.2.7`) |
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (BootKC Full SIP and AuxKC) |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported |
@@ -95,7 +95,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 | VCN 5.0 1080p hardware encode | H.264 `70.1 fps`, HEVC `312.4 fps` |
 | Idle power (FAMS2 v2.1 + MES UMQ) | `26-29 W`, `0 RPM` (`31 MHz`, `2%` busy) |
 
-## Known limits (`v0.2.7b2`)
+## Known limits (`v0.2.7`)
 
 * Runtime PM (`garnet-runpm=1`) remains opt-in (default off); runtime GFXOFF (`garnet-gfxoff=0` disables) and ACPI S3 sleep/wake (`garnet-s3=0` disables) are on by default.
 * Hosts with an unclaimed integrated GPU enabled in BIOS can hit a ~90 s macOS sleep delay before entering S3; disable the unused iGPU in BIOS or load an iGPU driver for instant sleep entry.
@@ -108,11 +108,11 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 > [!WARNING]
 > Disable Garnet with `garnet=0` or uninstall it before installing any macOS Software Update. System updates rebuild the kernel collection and can prevent booting until a matching Garnet release is ready. If you use Full-BAR, switch back to Small-BAR first or use `GarnetRecover.efi` option `[4]` if an update breaks Full-BAR booting.
 
-BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.2.5`, a `0.2.6` beta, or `0.2.7b1` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.2.7b2` userspace stack.
+BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x00000000`) or unlocked SIP without modifying `/Library/Extensions`; AuxKC (`SIP 0x0003`) installs into `/Library/Extensions` as a compatibility fallback. BootKC users upgrading from `0.2.5`, a `0.2.6` beta, or `0.2.7b1`/`0.2.7b2` must update OpenCore EFI before rebooting so EFI kexts match the installed `0.2.7` userspace stack.
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.2.7b2-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.2.7-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
