@@ -59,3 +59,4 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [third-party/fidelityfx-fsr3/README.md](../third-party/fidelityfx-fsr3/README.md) | Pinned FidelityFX FSR 3.1.6 shader and host-library build instructions |
 | [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin, `metal2vulkan`, Khronos `Vulkan-Loader`, and `GLFW` revisions |
 | [tests/radv/](../tests/radv/) | RADV host ABI, runtime, and selector tests against the pinned Mesa checkout |
+| [docs/development/v030-garnetrx-discoverability-plan.md](development/v030-garnetrx-discoverability-plan.md) | Deferred `v0.3.0` `InSnh-Gd/GarnetRX` repository rename, SEO metadata, bilingual GitHub Pages, and cutover plan |
