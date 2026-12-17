@@ -1832,8 +1832,10 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u,
             "primary 8-bpc RGhA fallback resumes cleanly");
 
-    // 2e. HDR10 linear FP16 ('RGhA') CPU fallback applies 203-nit ST.2084 PQ OETF instead of
-    //     clamping 1.0 linear to 1023 (10,000 nits) while SDR mode preserves linear rgha_to_l10r.
+    // 2e. Under AGDC FLAT_ONLY (0x4000), CoreDisplay already writes wire-format BT.2020 ST.2084 PQ
+    //     [0..1] values into 'RGhA' (identical to 'l10r'), so HDR10 CPU fallback quantizes directly via
+    //     rgha_to_l10r without double-encoding PQ. Keep pure fp16_linear_to_pq10 / rgha_to_l10r_pq
+    //     helpers unit-tested for future linear FP16 offloading.
     s.check(fp16_linear_to_pq10(0x0000u) == 0u &&      // 0.0 -> 0
             fp16_linear_to_pq10(0xB800u) == 0u &&      // negative -> 0
             fp16_linear_to_pq10(0x7E00u) == 0u &&      // NaN -> 0
@@ -1856,13 +1858,17 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
 
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
     env.hwByDisp[0].hdr10Active = true;
+    const uint32_t wantDirectA = rgha_to_l10r(0x4000u, 0x3800u, 0xB800u, 0x3C00u);
+    const uint32_t wantDirectB = rgha_to_l10r(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u);
+    s.check(copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB2101010, true) == kCopyRghaToL10r,
+            "copy_op_for_formats keeps HDR10 RGhA on direct rgha_to_l10r (no double-PQ)");
     std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfCopied &&
-            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == wantPqA &&
-            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == wantPqB &&
-            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == wantPqA,
-            "disp:perform RGhA CPU fallback uses ST.2084 PQ OETF when pipe HDR10 is active");
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == wantDirectA &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == wantDirectB &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == wantDirectA,
+            "disp:perform RGhA CPU fallback avoids double-PQ when pipe HDR10 is active");
     env.hwByDisp[0].hdr10Active = false;
 }
 
@@ -2613,7 +2619,8 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
                 "HDMI secondary teardown restores original 10-bpc fallbackFmt=10 cleanly");
     }
 
-    // 2. Display 0 HDR10 linear FP16 ('RGhA') -> 8-BPP DML upgrade -> CNVC=25 + swapRb + hdr10Fp16
+    // 2. Display 0 HDR10 FP16 ('RGhA') -> 8-BPP DML upgrade -> CNVC=25 + swapRb + hdr10Fp16=false
+    //    (CoreDisplay already writes BT.2020 ST.2084 PQ into 'RGhA' under AGDC FLAT_ONLY)
     //    -> switch to 'w30r' (CNVC=10, hdr10Fp16=false) -> deferred 4-BPP DML reclaim only AFTER HUBP leaves FP16
     //    -> fallback to SysMem copy uses console fallbackFmt=8 (never stale 25) and restores fallbackFmt=8.
     {
@@ -2656,9 +2663,9 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
                 env.lastPerfReason == kPfVramFlipped && env.consoleWrites == 0ull &&
                 env.hwLastMc[0] == kMcFp16 && env.hwLastPitchPx[0] == 64u &&
                 env.hwLastCnvcFmt[0] == kPlaneFmtABGR16161616F &&
-                env.hwLastSwapRb[0] && env.hwLastHdr10Fp16[0] &&
+                env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0] &&
                 env.flipTable.s[0].fallbackFmt == kPlaneFmtARGB8888,
-                "RGhA on HDR10 pipe programs CNVC=25 + HUBPRET swapRb + hardware PQ/gamut (hdr10Fp16=true) and retains fallbackFmt=8");
+                "RGhA on HDR10 pipe programs CNVC=25 + HUBPRET swapRb with hdr10Fp16=false (no double-PQ) and retains fallbackFmt=8");
 
         // Switch to pre-encoded PQ 'w30r' (4-BPP): first submit keeps 8-BPP DML until HUBP flips off FP16!
         env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
@@ -2831,8 +2838,8 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
                 hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, arg, 1u, &ret) == 1 &&
                 env.lastPerfReason == kPfVramFlipped &&
                 env.hwLastCnvcFmt[0] == kPlaneFmtABGR16161616F &&
-                env.hwLastSwapRb[0] && env.hwLastHdr10Fp16[0],
-                "Frame 2 flips native 8-BPP HDR10 FP16 zero-copy once async DML worker finishes");
+                env.hwLastSwapRb[0] && !env.hwLastHdr10Fp16[0],
+                "Frame 2 flips native 8-BPP HDR10 FP16 zero-copy without double-PQ once async DML worker finishes");
     }
 }
 

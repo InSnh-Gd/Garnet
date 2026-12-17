@@ -2198,23 +2198,32 @@ inline uint32_t resolveOtgHubpPipes(const Hw &hw, uint32_t otg, uint32_t pipesOu
 
 // Program a single HUBP + DPP/CNVC pipe's surface pixel format for depth 0 (ARGB8888, fmt 8) or
 // depth 1 (ARGB2101010, fmt 10). Caller must hold OTG_MASTER_UPDATE_LOCK for the owning OTG.
-// Preserves HUBPRET crossbar (non-swapped ARGB order).
+// Restores non-swapped ARGB HUBPRET crossbar (B=2/R=3) and standard CNVC_FORMAT_CONTROL.
 inline bool programPlaneFormatLocked(const Hw &hw, uint32_t pipe, int32_t depth) {
 	if (!hw.rdSeg || !hw.wrSeg || pipe >= 4u || (depth != 0 && depth != 1)) return false;
+	constexpr uint32_t kHubpRetCbCrMask     = 0x00f00000u;
+	constexpr uint32_t kHubpRetArgbBar      = (2u << 20) | (3u << 22);
+	constexpr uint32_t kCnvcFmtCntlStandard = 0x24000100u; // ALPHA_EN=1, CROSSBAR R=0/G=1/B=2, CNVC_BYPASS=0, CNV16=0
 	const uint32_t fmt = (depth == 1) ? 10u : 8u;
 	const uint32_t hb = pipe * kSeg2HubpStride;
 	const uint32_t cb = pipe * kSeg2CnvcStride;
 
-	// Verify HUBPRET_CONTROL is live; both ARGB8888 and ARGB2101010 share non-swapped B=2/R=3 crossbar.
-	if (hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb) == 0xffffffffu) return false;
+	const uint32_t hubpRet = hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb);
 	const uint32_t surfCfg = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
 	const uint32_t cnvcPix = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
 	const uint32_t cnvcCtl = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
-	if (surfCfg == 0xffffffffu || cnvcPix == 0xffffffffu || cnvcCtl == 0xffffffffu) return false;
+	if (hubpRet == 0xffffffffu || surfCfg == 0xffffffffu || cnvcPix == 0xffffffffu || cnvcCtl == 0xffffffffu) {
+		return false;
+	}
 
+	if ((hubpRet & kHubpRetCbCrMask) != kHubpRetArgbBar) {
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb, (hubpRet & ~kHubpRetCbCrMask) | kHubpRetArgbBar)) {
+			return false;
+		}
+	}
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, (surfCfg & ~0x7fu) | fmt)) return false;
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, (cnvcPix & ~0x17fu) | fmt)) return false;
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, cnvcCtl | (1u << 8))) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, kCnvcFmtCntlStandard)) return false;
 	if (depth == 1) {
 		// Map 2-bit alpha {0,1,2,3} -> {0x00, 0x55, 0xAA, 0xFF} (Linux cnv_alpha_2bit_lut defaults).
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, 0xffaa5500u)) return false;
@@ -2230,6 +2239,7 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	const uint32_t nPipes = resolveOtgHubpPipes(hw, otg, pipes);
 	if (nPipes == 0u) return false;
 
+	uint32_t origRet[4] {};
 	uint32_t origSurf[4] {};
 	uint32_t origPix[4] {};
 	uint32_t origCtl[4] {};
@@ -2237,11 +2247,13 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	for (uint32_t i = 0u; i < nPipes; ++i) {
 		const uint32_t hb = pipes[i] * kSeg2HubpStride;
 		const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+		origRet[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb);
 		origSurf[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
 		origPix[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
 		origCtl[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
 		origLut[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
-		if (origSurf[i] == 0xffffffffu || origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu) {
+		if (origRet[i] == 0xffffffffu || origSurf[i] == 0xffffffffu ||
+		    origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu) {
 			return false;
 		}
 	}
@@ -2271,6 +2283,7 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 		for (uint32_t i = 0u; i < nPipes; ++i) {
 			const uint32_t hb = pipes[i] * kSeg2HubpStride;
 			const uint32_t cb = pipes[i] * kSeg2CnvcStride;
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb, origRet[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb, origSurf[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb, origPix[i]);
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl[i]);
@@ -2510,9 +2523,9 @@ struct HdrExitGsp3DeferState {
 	}
 };
 
-// Phase 1 of DP 1.4 HDR10 exit (non-blocking): upload EOTF=0 SDR HDR-SMD to VPG slot 3 and clear
-// DP_MSA_MISC[6] + GSP0 while leaving GSP3 enabled so the sink receives EOTF=0 frames during the
-// deferred CTA-861.3 hold window. Preserves DP_SEC_STREAM_ENABLE (shared with DSC PPS) and PPS 11..14.
+// Phase 1 of DP 1.4/2.1 HDR10 exit (non-blocking): upload EOTF=0 SDR HDR-SMD to VPG slot 3, clear
+// DP_MSA_MISC[6] + GSP0, and ensure STREAM_ENABLE + GSP3 remain armed (even if an 8-bpc applyMode
+// cleared GSP3 first) so the sink actually receives EOTF=0 frames during the CTA-861.3 hold window.
 inline bool beginHdr10Exit(const Hw &hw, const rdna4aux::ActiveOutput &out) {
 	if (!hw.rdSeg || !hw.wrSeg || !out.found || !out.isDp || out.dig >= 4u) return false;
 
@@ -2532,7 +2545,8 @@ inline bool beginHdr10Exit(const Hw &hw, const rdna4aux::ActiveOutput &out) {
 		const uint32_t msa7Reg = rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + se * rdna4uhbr::kSeg2HpoStride + 7u;
 		const uint32_t msa7 = hw.rdSeg(hw.cookie, 2u, msa7Reg);
 		if (msa7 == 0xffffffffu || !hw.wrSeg(hw.cookie, 2u, msa7Reg, msa7 & ~(0x40u << 24))) return false;
-		return rdna4uhbr::configureHpoGsp(hpoHw, se, 0u, false);
+		return rdna4uhbr::configureHpoGsp(hpoHw, se, 0u, false) &&
+		       rdna4uhbr::configureHpoGsp(hpoHw, se, 3u, true);
 	}
 
 	const uint32_t db = out.dig * kSeg2DigStride;
@@ -2546,7 +2560,8 @@ inline bool beginHdr10Exit(const Hw &hw, const rdna4aux::ActiveOutput &out) {
 
 	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
 	if (sec == 0xffffffffu) return false;
-	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, sec & ~kDpSecGsp0Enable);
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db,
+	                (sec & ~kDpSecGsp0Enable) | kDpSecStreamEnable | kDpSecGsp3Enable);
 }
 
 // Phase 2 of DP 1.4/2.1 HDR10 exit: disable GSP3 once the deferred hold window has elapsed (or immediately

@@ -544,9 +544,11 @@ constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt, bool hd
         return kCopyReject;
     }
     if (planeFmt == kPlaneFmtARGB2101010) {
+        (void)hdr10Active;
         if (srcFmt == kFmtL10R) return kCopyRaw;
         if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
-        if (srcFmt == kFmtRGhA) return hdr10Active ? kCopyRghaToL10rPq : kCopyRghaToL10r;
+        // CoreDisplay emits wire-format ST.2084 PQ [0..1] in 'RGhA' under AGDC FLAT_ONLY.
+        if (srcFmt == kFmtRGhA) return kCopyRghaToL10r;
         return kCopyReject;
     }
     return kCopyReject;
