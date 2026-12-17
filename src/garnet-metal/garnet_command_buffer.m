@@ -16,7 +16,18 @@
 #include "garnet_buffer_ranges.h"
 #include "garnet_fsr3_metal.h"
 #include "core/gm_frame_pacing.h"
+#include "pm4/gm_pm4_blit.h"
 #include "../garnet-fx/garnet_fx_image_plan.h"
+
+#ifndef GARNET_PM4_BLIT_CB_CAT_DECL
+#define GARNET_PM4_BLIT_CB_CAT_DECL 1
+@interface RDNA4CommandBuffer (GarnetPM4BlitCrossTU)
+- (gm_pm4_status_t)rdna4NotePM4BlitEnter:(gm_pm4_blit_encoder_t *)enc;
+- (void)rdna4NotePM4BlitWrite;
+- (gm_pm4_status_t)rdna4LeavePM4Blit:(gm_pm4_blit_encoder_t *)enc;
+- (void)rdna4FlushPM4BlitPostBarrierIfNeeded;
+@end
+#endif
 #include <IOSurface/IOSurface.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -449,6 +460,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     NSMutableArray<RDNA4Texture *> *_ioAccelWrittenTextures;
     BOOL _ioAccelSharedWritesPublished;
     NSMutableArray *_committedSharedSignals;
+    gm_pm4_blit_cb_sync_t _pm4BlitSync;
 }
 
 + (void)load {
@@ -540,6 +552,7 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
     _argumentIntents = [NSMutableArray array];
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
+    gm_pm4_blit_cb_sync_init(&_pm4BlitSync);
     gm_cb_res_sync_init(&_resSyncList);
     gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
@@ -707,6 +720,8 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
     }
     gm_cb_sync_hic_host_writes(cmd, _core.uses_compute_queue ? YES : NO,
                                &_hicSyncedGen, &_hicSyncedCompute);
+    [self rdna4FlushPM4BlitPostBarrierIfNeeded];
+    gm_pm4_blit_cb_note_radv_work(&_pm4BlitSync);
     return YES;
 }
 
@@ -860,6 +875,54 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
         _dbRingsBound = NO;
     }
     return gm_cb_seg_push_pm4(&_segQueue, ibDw, lenDw, hwIp, ctxId, isKgq ? true : false) ? YES : NO;
+}
+
+- (gm_pm4_status_t)rdna4NotePM4BlitEnter:(gm_pm4_blit_encoder_t *)enc {
+    if (!enc) return GM_PM4_ERR_INVALID_ARG;
+    if ((_recording && _vk != VK_NULL_HANDLE) || _hasWork || _core.segment_work_mask != 0u) {
+        gm_pm4_blit_cb_note_radv_work(&_pm4BlitSync);
+    }
+    return gm_pm4_blit_cb_enter_pm4(&_pm4BlitSync, enc);
+}
+
+- (void)rdna4NotePM4BlitWrite {
+    gm_pm4_blit_cb_note_pm4_write(&_pm4BlitSync);
+    _hasWork = YES;
+}
+
+- (gm_pm4_status_t)rdna4LeavePM4Blit:(gm_pm4_blit_encoder_t *)enc {
+    if (!enc) return GM_PM4_ERR_INVALID_ARG;
+    gm_pm4_status_t st = gm_pm4_blit_cb_leave_pm4_for_radv(
+        &_pm4BlitSync, enc, false, 0ull, 0ull, false);
+    if (st == GM_PM4_OK) {
+        _pendingBarrierMask |= GARNET_SEG_DIRTY_TRANSFER;
+        _pendingIndirectBarrierMask |= GARNET_SEG_DIRTY_TRANSFER;
+        gm_hazard_on_barrier(&_hazard, true);
+        gm_hazard_mark_indirect_saturated(&_hazard);
+    }
+    return st;
+}
+
+- (void)rdna4FlushPM4BlitPostBarrierIfNeeded {
+    if (_vk == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    if (!gm_pm4_blit_cb_consume_radv_post_barrier(&_pm4BlitSync)) return;
+    if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        };
+        const VkPipelineStageFlags dstStage = _core.uses_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+            _vk, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
+            0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    }
+    _pendingBarrierMask &= ~GARNET_SEG_DIRTY_TRANSFER;
+    _pendingIndirectBarrierMask &= ~GARNET_SEG_DIRTY_TRANSFER;
+    gm_hazard_on_barrier(&_hazard, true);
 }
 
 - (void)rdna4DeferFramebuffer:(VkFramebuffer)fb renderPass:(VkRenderPass)rp {
@@ -4316,6 +4379,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     _argumentIntents = [NSMutableArray array];
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
+    gm_pm4_blit_cb_sync_init(&_pm4BlitSync);
     gm_cb_res_sync_init(&_resSyncList);
     gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);

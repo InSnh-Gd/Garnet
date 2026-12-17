@@ -14,7 +14,18 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_mps_wmma_spv.h"
+#include "pm4/gm_pm4_blit.h"
 #include <string.h>
+
+#ifndef GARNET_PM4_BLIT_CB_CAT_DECL
+#define GARNET_PM4_BLIT_CB_CAT_DECL 1
+@interface RDNA4CommandBuffer (GarnetPM4BlitCrossTU)
+- (gm_pm4_status_t)rdna4NotePM4BlitEnter:(gm_pm4_blit_encoder_t *)enc;
+- (void)rdna4NotePM4BlitWrite;
+- (gm_pm4_status_t)rdna4LeavePM4Blit:(gm_pm4_blit_encoder_t *)enc;
+- (void)rdna4FlushPM4BlitPostBarrierIfNeeded;
+@end
+#endif
 
 #ifndef GARNET_SEG_DIRTY_COMPUTE
 #define GARNET_SEG_DIRTY_COMPUTE    (1u << 0)
@@ -2246,6 +2257,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     RDNA4CounterSampleBuffer *_csbEnd[RDNA4CNT_MAX_PASS_ATTACHMENTS];
     NSUInteger _csbEndIdx[RDNA4CNT_MAX_PASS_ATTACHMENTS];
     uint32_t _nCsbEnd;
+    gm_pm4_blit_encoder_t _pm4BlitEnc;
+    BOOL _pm4BlitActive;
+    BOOL _pm4BlitFallback;
+    BOOL _hasCounterSampling;
 }
 
 + (void)load {
@@ -2294,12 +2309,14 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
             if (!att || !att.sampleBuffer) continue;
             RDNA4CounterSampleBuffer *csb = (RDNA4CounterSampleBuffer *)att.sampleBuffer;
             if (att.startOfEncoderSampleIndex != MTLCounterDontSample && _vkCmd != VK_NULL_HANDLE) {
+                _hasCounterSampling = YES;
                 [csb rdna4SampleOnCommandBuffer:_cb vkCommandBuffer:_vkCmd
                                     sampleIndex:att.startOfEncoderSampleIndex barrier:NO
                                      stageFlags:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
                                             who:"blit-pass-start"];
             }
             if (att.endOfEncoderSampleIndex != MTLCounterDontSample && _nCsbEnd < RDNA4CNT_MAX_PASS_ATTACHMENTS) {
+                _hasCounterSampling = YES;
                 _csbEnd[_nCsbEnd] = csb;
                 _csbEndIdx[_nCsbEnd] = att.endOfEncoderSampleIndex;
                 _nCsbEnd++;
@@ -2366,6 +2383,190 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     return s_disabled;
 }
 
+static BOOL gm_pm4_blit_encoder_can_try(RDNA4CommandBuffer *cb,
+                                        BOOL hasCounterSampling,
+                                        BOOL pm4Fallback,
+                                        NSUInteger bufTexDirtyCount) {
+    if (pm4Fallback || hasCounterSampling || bufTexDirtyCount > 0u) return NO;
+    if (!cb || cb->_isMetal4 || [cb rdna4Error] != nil) return NO;
+    if (cb->_eventSegments.count > 0u || cb->_core.ext_wait_count > 0u ||
+        cb->_fenceWaits.count > 0u || cb->_fenceUpdates.count > 0u) return NO;
+    if ([cb rdna4CurrentSegmentIsCompute] && (cb->_hasWork || cb->_core.segment_work_mask != 0u)) {
+        return NO;
+    }
+    if (!RDNA4R.ok || !RDNA4R.hotpathRouter.pm4_compute_enabled ||
+        !RDNA4R.hotpathRouter.dedicated_compute_queue_ok || RDNA4R.pm4CtxId == 0u) {
+        return NO;
+    }
+    if (!RDNA4R.hotpathRouter.submit_ops.submit_ib_fn &&
+        !RDNA4R.hotpathRouter.submit_ops.submit_ib_timeline_fn) {
+        return NO;
+    }
+    return gm_pm4_blit_runtime_enabled("1", garnet_getenv("GARNET_NATIVE_PM4_BLIT")) ? YES : NO;
+}
+
+static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
+                                     RDNA4Buffer *buf,
+                                     NSUInteger bufOff,
+                                     NSUInteger bpr,
+                                     NSUInteger bpi,
+                                     RDNA4Texture *tex,
+                                     const RDNA4Fmt *f,
+                                     VkImageAspectFlags copyAspect,
+                                     uint32_t bpp,
+                                     uint32_t blockDim,
+                                     NSUInteger slice,
+                                     NSUInteger level,
+                                     MTLOrigin origin,
+                                     MTLSize size,
+                                     MTLBlitOption options,
+                                     BOOL dstReadOnly,
+                                     gm_pm4_blit_buf_tex_desc_t *outDesc) {
+    memset(outDesc, 0, sizeof(*outDesc));
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+
+    const BOOL texLinear = (root != nil && gm_tex_is_buf_linear(root) &&
+                            root->_parentBuf != nil && ![root rdna4IsTexel] &&
+                            !tex->_isView && !root->_isView &&
+                            root->_swizzlePacked == 0u &&
+                            root->_parentLevel == 0u && root->_parentSlice == 0u);
+    /* Fail closed on any tiled, optimal, or shared-VRAM texture to protect GFX12 Inline DCC. */
+    const BOOL texHasDcc = (!texLinear || root->_ioAccelSharedVram ||
+                            root->_vsOwned || root->_disp);
+
+    uint64_t texVa = 0ull;
+    uint64_t texBackingLen = 0ull;
+    if (texLinear && root->_parentBuf) {
+        const uint64_t pva = [root->_parentBuf rdna4InternalGpuAddress];
+        const uint64_t poff = (uint64_t)root->_bufOff;
+        if (pva != 0ull && poff <= (uint64_t)root->_parentBuf->_len &&
+            poff <= UINT64_MAX - pva) {
+            texVa = pva + poff;
+            texBackingLen = (uint64_t)root->_parentBuf->_len - poff;
+        }
+    }
+
+    const BOOL bufHostSync = (buf->_ios != NULL || (buf->_mem.hostImported && !buf->_mem.devLocal));
+    const BOOL pbufHostSync = (root && root->_parentBuf &&
+                               (root->_parentBuf->_ios != NULL ||
+                                (root->_parentBuf->_mem.hostImported && !root->_parentBuf->_mem.devLocal)));
+    const BOOL texHostSync = (root &&
+                              (atomic_load_explicit(&root->_hicHostDirty, memory_order_acquire) ||
+                               [root rdna4LinearNeedsInit] ||
+                               root->_shadowWaitSem != VK_NULL_HANDLE));
+
+    outDesc->gc_version             = RDNA4R.hotpathRouter.gc_version;
+    outDesc->dir                    = dir;
+    outDesc->buf_gpu_va             = [buf rdna4InternalGpuAddress];
+    outDesc->buf_offset             = (uint64_t)bufOff;
+    outDesc->buf_len                = (uint64_t)buf->_len;
+    outDesc->buf_bytes_per_row      = (uint64_t)bpr;
+    outDesc->buf_bytes_per_image    = (uint64_t)bpi;
+    outDesc->tex_gpu_va             = texVa;
+    outDesc->tex_backing_len        = texBackingLen;
+    outDesc->tex_bytes_per_row      = root ? (uint64_t)root->_bufBpr : 0ull;
+    outDesc->tex_width              = (uint32_t)tex->_w;
+    outDesc->tex_height             = (uint32_t)tex->_h;
+    outDesc->tex_depth              = (uint32_t)(tex->_d ?: 1u);
+    outDesc->mip_level              = (uint32_t)(level + tex->_parentLevel);
+    outDesc->array_slice            = (uint32_t)(slice + tex->_parentSlice);
+    outDesc->sample_count           = (uint32_t)(tex->_samples ?: 1u);
+    outDesc->bpp                    = bpp;
+    outDesc->block_dim              = blockDim;
+    outDesc->swizzle_mode           = texLinear ? 0u : 1u;
+    outDesc->blit_options           = (uint32_t)options;
+    outDesc->origin_x               = (uint32_t)origin.x;
+    outDesc->origin_y               = (uint32_t)origin.y;
+    outDesc->origin_z               = (uint32_t)origin.z;
+    outDesc->extent_w               = (uint32_t)size.width;
+    outDesc->extent_h               = (uint32_t)size.height;
+    outDesc->extent_d               = (uint32_t)(size.depth ?: 1u);
+    outDesc->tex_is_linear          = texLinear ? true : false;
+    outDesc->tex_has_dcc            = texHasDcc ? true : false;
+    outDesc->is_3d                  = (tex->_tt == MTLTextureType3D) ? true : false;
+    outDesc->is_compressed          = ([tex isCompressed] || (root && [root isCompressed]) ||
+                                       (f && ((f->flags & RDNA4F_BC) != 0u || f->blockDim > 1u))) ? true : false;
+    outDesc->is_depth_stencil       = ([tex rdna4IsDS] || (root && [root rdna4IsDS]) ||
+                                       tex->_pf == MTLPixelFormatX32_Stencil8 ||
+                                       (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u)
+                                          ? true : false;
+    outDesc->is_planar_or_yuv       = gm_fmt_is_422((uint32_t)tex->_pf);
+    outDesc->is_cross_format        = false;
+    outDesc->is_iosurface           = ([tex rdna4IsIOS] || (root && ([root rdna4IsIOS] ||
+                                       root->_ios != NULL || root->_iosLinear || root->_ioAccelSharedVram)))
+                                          ? true : false;
+    outDesc->dst_read_only          = dstReadOnly ? true : false;
+    outDesc->needs_host_import_sync = (bufHostSync || pbufHostSync || texHostSync) ? true : false;
+    outDesc->global_env_override    = RDNA4R.hotpathRouter.pm4_compute_enabled ? "1" : "0";
+    outDesc->blit_env_override      = garnet_getenv("GARNET_NATIVE_PM4_BLIT");
+}
+
+- (BOOL)rdna4PM4BlitHasRoomForDwords:(uint32_t)estDw {
+    const uint32_t maxDw = 65536u;
+    const uint32_t tailDw = 32u; /* preamble + leave GL2 barrier + 8-dw NOP pad */
+    if (estDw > maxDw - tailDw) return NO;
+    if (_pm4BlitActive && _pm4BlitEnc.len_dw + estDw + tailDw > _pm4BlitEnc.max_dw) {
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)rdna4EnsurePM4BlitActive {
+    if (_pm4BlitActive) return YES;
+    if (gm_pm4_blit_encoder_init_growable(&_pm4BlitEnc,
+                                          RDNA4R.hotpathRouter.gc_version,
+                                          GM_PM4_BLIT_QUEUE_COMPUTE,
+                                          256u, 65536u) != GM_PM4_OK) {
+        return NO;
+    }
+    if (!_cb || [_cb rdna4NotePM4BlitEnter:&_pm4BlitEnc] != GM_PM4_OK) {
+        gm_pm4_blit_encoder_destroy(&_pm4BlitEnc);
+        return NO;
+    }
+    _pm4BlitActive = YES;
+    return YES;
+}
+
+- (BOOL)rdna4FlushNativePM4BlitForRadvFallback:(BOOL)reopenRadv {
+    if (!_pm4BlitActive) return YES;
+    if (_pm4BlitEnc.ops_emitted == 0u) {
+        gm_pm4_blit_encoder_destroy(&_pm4BlitEnc);
+        _pm4BlitActive = NO;
+        if (reopenRadv) _pm4BlitFallback = YES;
+        return YES;
+    }
+    BOOL queued = NO;
+    if (_cb) {
+        if ([_cb rdna4LeavePM4Blit:&_pm4BlitEnc] == GM_PM4_OK &&
+            gm_pm4_blit_encoder_finalize(&_pm4BlitEnc) == GM_PM4_OK) {
+            const uint32_t hwIp = (_pm4BlitEnc.queue == GM_PM4_BLIT_QUEUE_COMPUTE)
+                ? RDNA4N_HW_IP_COMPUTE : RDNA4N_HW_IP_GFX;
+            const BOOL isKgq = (_pm4BlitEnc.queue == GM_PM4_BLIT_QUEUE_GFX) ? YES : NO;
+            queued = [_cb rdna4QueuePM4IB:_pm4BlitEnc.buf length:_pm4BlitEnc.len_dw
+                                     hwIp:hwIp ctxId:RDNA4R.pm4CtxId isKgq:isKgq];
+        }
+        if (!queued) {
+            [_cb rdna4Fail:rdna4_err(52, @"native PM4 blit segment enqueue failed")];
+        }
+    }
+    gm_pm4_blit_encoder_destroy(&_pm4BlitEnc);
+    _pm4BlitActive = NO;
+    if (queued && reopenRadv && _cb) {
+        _pm4BlitFallback = YES;
+        if ([_cb rdna4EnsureRecording]) {
+            _vkCmd = [_cb vk];
+            [_cb rdna4FlushPM4BlitPostBarrierIfNeeded];
+        } else {
+            _vkCmd = VK_NULL_HANDLE;
+            return NO;
+        }
+    } else if (queued && !reopenRadv) {
+        _vkCmd = VK_NULL_HANDLE;
+    }
+    return queued;
+}
+
 - (void)rdna4EmitIntraBlitBarrierIfNeeded {
     if (!_transferWriteDirty || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
@@ -2397,6 +2598,37 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4TouchManaged:sb];
     [_cb rdna4TouchManaged:db];
     _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
+    if (gm_pm4_blit_encoder_can_try(_cb, _hasCounterSampling, _pm4BlitFallback, _bufTexDirty.count)) {
+        const gm_pm4_blit_buf_copy_desc_t pm4Copy = {
+            .gc_version             = RDNA4R.hotpathRouter.gc_version,
+            .src_gpu_va             = [sb rdna4InternalGpuAddress],
+            .src_offset             = (uint64_t)soff,
+            .src_buffer_len         = (uint64_t)sb->_len,
+            .dst_gpu_va             = [db rdna4InternalGpuAddress],
+            .dst_offset             = (uint64_t)doff,
+            .dst_buffer_len         = (uint64_t)db->_len,
+            .size                   = (uint64_t)size,
+            .dst_read_only          = db->_hostReadOnly ? true : false,
+            .needs_host_import_sync = (sb->_ios != NULL || db->_ios != NULL ||
+                                       (sb->_mem.hostImported && !sb->_mem.devLocal) ||
+                                       (db->_mem.hostImported && !db->_mem.devLocal)) ? true : false,
+            .global_env_override    = RDNA4R.hotpathRouter.pm4_compute_enabled ? "1" : "0",
+            .blit_env_override      = garnet_getenv("GARNET_NATIVE_PM4_BLIT"),
+        };
+        if (gm_pm4_blit_classify_buf_copy(&pm4Copy) == GM_PM4_BLIT_OK) {
+            const uint64_t pkts = ((uint64_t)size + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                                  (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES;
+            const uint32_t estDw = (pkts <= 9000ull) ? (uint32_t)(pkts * GM_PM4_BLIT_DMA_PKT_DWORDS) : UINT32_MAX;
+            if ([self rdna4PM4BlitHasRoomForDwords:estDw] &&
+                [self rdna4EnsurePM4BlitActive] &&
+                gm_pm4_blit_copy_buffer(&_pm4BlitEnc, &pm4Copy, NULL) == GM_PM4_OK) {
+                [_cb rdna4NotePM4BlitWrite];
+                _blittedAny = YES;
+                return;
+            }
+        }
+    }
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     const BOOL envDisabled = gm_sdma_blit_env_disabled();
     const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
         &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
@@ -2433,6 +2665,34 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
     _cb->_core.segment_work_mask &= ~GARNET_SEG_DIRTY_MANAGED_SYNC;
+    if (gm_pm4_blit_encoder_can_try(_cb, _hasCounterSampling, _pm4BlitFallback, _bufTexDirty.count)) {
+        const gm_pm4_blit_buf_fill_desc_t pm4Fill = {
+            .gc_version             = RDNA4R.hotpathRouter.gc_version,
+            .dst_gpu_va             = [db rdna4InternalGpuAddress],
+            .dst_offset             = (uint64_t)range.location,
+            .dst_buffer_len         = (uint64_t)db->_len,
+            .size                   = (uint64_t)range.length,
+            .value                  = val,
+            .dst_read_only          = db->_hostReadOnly ? true : false,
+            .needs_host_import_sync = (db->_ios != NULL ||
+                                       (db->_mem.hostImported && !db->_mem.devLocal)) ? true : false,
+            .global_env_override    = RDNA4R.hotpathRouter.pm4_compute_enabled ? "1" : "0",
+            .blit_env_override      = garnet_getenv("GARNET_NATIVE_PM4_BLIT"),
+        };
+        if (gm_pm4_blit_classify_buf_fill(&pm4Fill) == GM_PM4_BLIT_OK) {
+            const uint64_t pkts = ((uint64_t)range.length + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                                  (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES;
+            const uint32_t estDw = (pkts <= 9000ull) ? (uint32_t)(pkts * GM_PM4_BLIT_DMA_PKT_DWORDS) : UINT32_MAX;
+            if ([self rdna4PM4BlitHasRoomForDwords:estDw] &&
+                [self rdna4EnsurePM4BlitActive] &&
+                gm_pm4_blit_fill_buffer(&_pm4BlitEnc, &pm4Fill, NULL) == GM_PM4_OK) {
+                [_cb rdna4NotePM4BlitWrite];
+                _blittedAny = YES;
+                return;
+            }
+        }
+    }
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
     const uint64_t dstVkOff = dstVkBase + (uint64_t)range.location;
     const uint64_t dstVkLen = dstVkBase + (uint64_t)db->_len;
@@ -2475,6 +2735,43 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4Retain:sb];
     [_cb rdna4Retain:dt];
     [_cb rdna4TouchManaged:sb];
+    const RDNA4Fmt *f = dt->_fmt ?: rdna4_fmt(dt->_pf);
+    const VkImageAspectFlags copyAspect = gm_blit_aspect_tex(dt, f, options);
+    const uint32_t bpp = gm_tex_copy_bpp(f ? f->vk : VK_FORMAT_UNDEFINED, f ? f->bpp : 0u, copyAspect);
+    const uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    if (gm_pm4_blit_encoder_can_try(_cb, _hasCounterSampling, _pm4BlitFallback, _bufTexDirty.count)) {
+        RDNA4Texture *drootPm4 = dt;
+        while (drootPm4 && drootPm4->_parentTex) drootPm4 = drootPm4->_parentTex;
+        if (drootPm4 && gm_tex_is_buf_linear(drootPm4) && drootPm4->_parentBuf != nil &&
+            !drootPm4->_hostReadOnly && !drootPm4->_parentBuf->_hostReadOnly) {
+            gm_pm4_blit_buf_tex_desc_t pm4Bt;
+            gm_pm4_blit_buf_tex_plan_t pm4Plan;
+            gm_fill_pm4_buf_tex_desc(GM_PM4_BLIT_DIR_BUF_TO_TEX, sb, soff, bpr, bpi,
+                                     dt, f, copyAspect, bpp, bd, slice, level, origin, size,
+                                     options, dt->_hostReadOnly || drootPm4->_parentBuf->_hostReadOnly,
+                                     &pm4Bt);
+            if (gm_pm4_blit_classify_buf_tex(&pm4Bt, &pm4Plan) == GM_PM4_BLIT_OK) {
+                const uint64_t pkts = pm4Plan.coalesced_1d
+                    ? ((pm4Plan.total_bytes + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                       (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES)
+                    : (((pm4Plan.row_bytes + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                        (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES) * (uint64_t)pm4Plan.row_count);
+                const uint32_t estDw = (pkts <= 9000ull) ? (uint32_t)(pkts * GM_PM4_BLIT_DMA_PKT_DWORDS) : UINT32_MAX;
+                if ([self rdna4PM4BlitHasRoomForDwords:estDw] &&
+                    [self rdna4EnsurePM4BlitActive] &&
+                    gm_pm4_blit_copy_buf_tex(&_pm4BlitEnc, &pm4Bt, NULL) == GM_PM4_OK) {
+                    [sb rdna4NotePreEncodeWrite:NO optimalTex:NO];
+                    [drootPm4->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
+                    [_cb rdna4TouchManaged:drootPm4->_parentBuf];
+                    [_cb rdna4NotePM4BlitWrite];
+                    rdna4_cb_mark_texture_written(_cb, dt);
+                    _blittedAny = YES;
+                    return;
+                }
+            }
+        }
+    }
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     if (gm_tex_incompatible_with_async_compute(dt)) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
@@ -2492,10 +2789,6 @@ static BOOL gm_sdma_blit_env_disabled(void) {
             }
         }
     }
-    const RDNA4Fmt *f = dt->_fmt ?: rdna4_fmt(dt->_pf);
-    const VkImageAspectFlags copyAspect = gm_blit_aspect_tex(dt, f, options);
-    const uint32_t bpp = gm_tex_copy_bpp(f ? f->vk : VK_FORMAT_UNDEFINED, f ? f->bpp : 0u, copyAspect);
-    const uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     const BOOL fullLvl0 = (level == 0u && slice == 0u &&
                            origin.x == 0u && origin.y == 0u && origin.z == 0u &&
@@ -2601,7 +2894,32 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (sroot && gm_tex_parent_buf_should_touch_managed(sroot->_parentBuf != nil)) {
             [_cb rdna4TouchManaged:sroot->_parentBuf];
         }
+        if (gm_pm4_blit_encoder_can_try(_cb, _hasCounterSampling, _pm4BlitFallback, _bufTexDirty.count) &&
+            sroot && gm_tex_is_buf_linear(sroot) && sroot->_parentBuf != nil) {
+            gm_pm4_blit_buf_tex_desc_t pm4Bt;
+            gm_pm4_blit_buf_tex_plan_t pm4Plan;
+            gm_fill_pm4_buf_tex_desc(GM_PM4_BLIT_DIR_TEX_TO_BUF, db, doff, bpr, bpi,
+                                     st, f, copyAspect, bpp, bd, slice, level, origin, size,
+                                     options, db->_hostReadOnly, &pm4Bt);
+            if (gm_pm4_blit_classify_buf_tex(&pm4Bt, &pm4Plan) == GM_PM4_BLIT_OK) {
+                const uint64_t pkts = pm4Plan.coalesced_1d
+                    ? ((pm4Plan.total_bytes + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                       (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES)
+                    : (((pm4Plan.row_bytes + (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES - 1ull) /
+                        (uint64_t)GM_PM4_BLIT_DMA_MAX_CHUNK_BYTES) * (uint64_t)pm4Plan.row_count);
+                const uint32_t estDw = (pkts <= 9000ull) ? (uint32_t)(pkts * GM_PM4_BLIT_DMA_PKT_DWORDS) : UINT32_MAX;
+                if ([self rdna4PM4BlitHasRoomForDwords:estDw] &&
+                    [self rdna4EnsurePM4BlitActive] &&
+                    gm_pm4_blit_copy_buf_tex(&_pm4BlitEnc, &pm4Bt, NULL) == GM_PM4_OK) {
+                    [sroot->_parentBuf rdna4NotePreEncodeWrite:NO optimalTex:NO];
+                    [_cb rdna4NotePM4BlitWrite];
+                    _blittedAny = YES;
+                    return;
+                }
+            }
+        }
     }
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     [_cb rdna4TouchLinearTexture:st];
     gm_cb_attach_shadow_tex_wait(_cb, st,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
@@ -2757,6 +3075,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .ext_d               = (uint64_t)size.depth,
     };
     if (!gm_blit_copy_image_compatible(&cp)) return;
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     [_cb rdna4Retain:st];
     [_cb rdna4Retain:dt];
     if (gm_tex_incompatible_with_async_compute(st) || gm_tex_incompatible_with_async_compute(dt)) {
@@ -2890,6 +3209,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         [_cb rdna4Fail:rdna4_err(68, @"read-only NoCopy mipmap generation rejected")];
         return;
     }
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     /* vkCmdBlitImage requires VK_QUEUE_GRAPHICS_BIT; transition this CB to a GFX segment
      * when running on the async compute queue before recording mipmap blits. */
     if ([_cb rdna4CurrentSegmentIsCompute]) {
@@ -2998,6 +3318,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
 }
 
 - (void)synchronizeResource:(id<MTLResource>)res {
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     RDNA4Buffer *b = nil;
     if ([res isKindOfClass:RDNA4Buffer.class]) {
         b = (RDNA4Buffer *)res;
@@ -3062,6 +3383,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier {
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     if (![sampleBuffer isKindOfClass:RDNA4CounterSampleBuffer.class] || !_cb || _vkCmd == VK_NULL_HANDLE) return;
     [(RDNA4CounterSampleBuffer *)sampleBuffer rdna4SampleOnCommandBuffer:_cb
                                                          vkCommandBuffer:_vkCmd
@@ -3079,6 +3401,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         ? (RDNA4CounterSampleBuffer *)sampleBuffer : nil;
     RDNA4Buffer *db = [destinationBuffer isKindOfClass:RDNA4Buffer.class]
         ? (RDNA4Buffer *)destinationBuffer : nil;
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     if (!csb || !db || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     if (rdna4nc_drop_write(db->_hostReadOnly ? 1 : 0)) {
         [_cb rdna4Fail:rdna4_err(69, @"read-only NoCopy counter resolve destination rejected")];
@@ -3120,11 +3443,13 @@ static BOOL gm_sdma_blit_env_disabled(void) {
  * live in RDNA4BlitEncoder (RDNA4IndirectCommands) in garnet_icb_execute.m. */
 
 - (void)updateFence:(id<MTLFence>)fence {
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
     if (_vkCmd != VK_NULL_HANDLE) _transferWriteDirty = NO;
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
+    if (_pm4BlitActive && ![self rdna4FlushNativePM4BlitForRadvFallback:YES]) return;
     [_cb rdna4WaitForFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
     if (_vkCmd != VK_NULL_HANDLE) _transferWriteDirty = NO;
 }
@@ -3135,6 +3460,9 @@ static BOOL gm_sdma_blit_env_disabled(void) {
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    if (_pm4BlitActive) {
+        (void)[self rdna4FlushNativePM4BlitForRadvFallback:NO];
+    }
     if (_blittedAny) {
         if (_bufTexDirty.count && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
             BOOL needPre = YES;
@@ -3174,6 +3502,13 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     }
     [_cb rdna4ArgumentCheckpoint];
     [super endEncoding];
+}
+
+- (void)dealloc {
+    if (_pm4BlitActive) {
+        gm_pm4_blit_encoder_destroy(&_pm4BlitEnc);
+        _pm4BlitActive = NO;
+    }
 }
 
 @end
