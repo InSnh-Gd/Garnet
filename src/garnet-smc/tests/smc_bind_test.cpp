@@ -240,9 +240,11 @@ static void test_multi_gpu_binding_sensors_and_fan_isolation() {
     ctx0->v2.temp_c = 52;
     ctx0->v2.total_power_w = 180u;
     ctx0->v2.fan_rpm = 1200u;
-    ctx0->v3.valid_mask = GARNET_TELEM3_HOTSPOT_TEMP | GARNET_TELEM3_SOCKET_POWER |
-                          GARNET_TELEM3_GFX_VOLTAGE | GARNET_TELEM3_GFX_CURRENT;
+    ctx0->v3.valid_mask = GARNET_TELEM3_HOTSPOT_TEMP | GARNET_TELEM3_VRAM_TEMP |
+                          GARNET_TELEM3_SOCKET_POWER | GARNET_TELEM3_GFX_VOLTAGE |
+                          GARNET_TELEM3_GFX_CURRENT;
     ctx0->v3.hotspot_temp_c = 68;
+    ctx0->v3.vram_temp_c = 74;
     ctx0->v3.socket_power_w = 155u;
     ctx0->v3.gfx_voltage_mv = 925u;
     ctx0->v3.gfx_current_ma = 42500u;
@@ -305,6 +307,29 @@ static void test_multi_gpu_binding_sensors_and_fan_isolation() {
     assert(smc_decode_sp78_int(b2) == 52);
     smc_eval_key_read_multi(multi, 2u, 1u, SmcKeyKind::TempProximity, b2, 2u);
     assert(smc_decode_sp78_int(b2) == 44);
+
+    // Lowercase alias resolution: single-GPU TG1d maps to GPU 0 VRAM (74 C), while
+    // 2-GPU TG1d maps to GPU 1 die/hotspot (59 C).
+    auto eval_collected = [&](uint8_t n_gpus, uint32_t key) -> int16_t {
+        SmcKeyDesc descs[kSmcMaxKeyCount]{};
+        const size_t cnt = smc_collect_keys_multi(n_gpus, false, false, descs, kSmcMaxKeyCount);
+        for (size_t i = 0; i < cnt; ++i) {
+            if (descs[i].key == key) {
+                uint8_t tmp[2]{};
+                smc_eval_key_read_multi(multi, n_gpus, descs[i].gpu_index, descs[i].kind, tmp, 2u);
+                return smc_decode_sp78_int(tmp);
+            }
+        }
+        assert(false && "expected SMC key missing");
+        return 0;
+    };
+    assert(eval_collected(1u, kKeyTG0d) == 68);
+    assert(eval_collected(1u, kKeyTG0p) == 52);
+    assert(eval_collected(1u, kKeyTG1d) == 74);
+    assert(eval_collected(2u, kKeyTG0d) == 68);
+    assert(eval_collected(2u, kKeyTG0p) == 52);
+    assert(eval_collected(2u, kKeyTG1d) == 59);
+    assert(eval_collected(2u, smc_gpu_key('T', 'G', 1u, 'p')) == 44);
 
     smc_eval_key_read_multi(multi, 2u, 0u, SmcKeyKind::PowerCore, b4, 4u);
     memcpy(&f, b4, 4u);

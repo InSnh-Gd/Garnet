@@ -27,9 +27,9 @@ Optional VirtualSMC plugin (`org.garnet.smc`) that exposes multi-GPU RDNA 4 ther
 - Default sensor keys (registered for every detected RDNA 4 GPU `i = 0..gpu_count-1`, up to 4 GPUs, unless `garnet=0` or `-garnet-smcoff`):
   - `TGDD` (`sp78`): Primary GPU edge temperature (legacy alias for GPU 0)
   - `PGTR` (`flt `): Aggregate GPU rail power in watts across all bound GPUs
-  - `TG{i}D` (`sp78`): GPU `i` hotspot/die temperature
-  - `TG{i}P` (`sp78`): GPU `i` proximity/edge temperature
-  - `TG{i}M` (`sp78`): GPU `i` VRAM temperature
+  - `TG{i}D`, `TG{i}d` (`sp78`): GPU `i` hotspot/die temperature (uppercase + lowercase aliases)
+  - `TG{i}P`, `TG{i}p` (`sp78`): GPU `i` proximity/edge temperature (uppercase + lowercase aliases)
+  - `TG{i}M` (`sp78`): GPU `i` VRAM temperature (`TG1d` is additionally aliased to GPU 0 VRAM temperature only when `gpu_count == 1` for MacPro7,1 iStat Menus compatibility; on multi-GPU rigs `TG1d` is GPU 1 die/hotspot)
   - `TG{i}V` (`sp78`): GPU `i` VR temperature
   - `PG{i}R` (`flt `): GPU `i` total board power in watts (falls back to socket power when TBP is 0)
   - `PG{i}C` (`flt `): GPU `i` core/socket power in watts
