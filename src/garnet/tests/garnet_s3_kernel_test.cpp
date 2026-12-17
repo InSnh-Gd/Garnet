@@ -38,16 +38,16 @@ static std::string slurp(const std::string &path) {
 
 static void test_opt_in_gates() {
     using namespace garnets3;
-    expect(!s3_opt_in(false, 0u) && !s3_opt_in(false, 1u), "garnet-s3 absent defaults OFF");
-    expect(!s3_opt_in(true, 0u) && !s3_opt_in(true, 2u), "garnet-s3 non-1 stays OFF");
-    expect(s3_opt_in(true, 1u), "garnet-s3=1 opts in");
+    expect(s3_opt_in(false, 0u) && s3_opt_in(false, 1u), "garnet-s3 absent defaults ON");
+    expect(!s3_opt_in(true, 0u), "garnet-s3=0 kill-switch disables S3");
+    expect(s3_opt_in(true, 1u) && s3_opt_in(true, 2u), "garnet-s3 nonzero keeps S3 ON");
 
     expect(!runpm_opt_in(false, 0u) && !runpm_opt_in(false, 1u), "garnet-runpm absent defaults OFF");
     expect(!runpm_opt_in(true, 0u) && !runpm_opt_in(true, 2u), "garnet-runpm non-1 stays OFF");
     expect(runpm_opt_in(true, 1u), "garnet-runpm=1 opts in");
 
-    expect(prevent_system_sleep(false), "kIOPMPreventSystemSleep preserved when garnet-s3 OFF");
-    expect(!prevent_system_sleep(true), "kIOPMPreventSystemSleep cleared when garnet-s3=1");
+    expect(prevent_system_sleep(false), "kIOPMPreventSystemSleep preserved when garnet-s3=0");
+    expect(!prevent_system_sleep(true), "kIOPMPreventSystemSleep cleared when garnet-s3 enabled");
 }
 
 static void test_suspend_barrier() {

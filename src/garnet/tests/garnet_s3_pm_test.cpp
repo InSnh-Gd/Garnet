@@ -97,11 +97,11 @@ void populate_mock_gpu(MockPciCfg &cfg,
 
 void test_boot_arg_and_sleep_veto() {
     using namespace garnet_s3;
-    expect(!s3_boot_enabled(false, 0u), "garnet-s3 absent defaults OFF");
-    expect(!s3_boot_enabled(false, 1u), "garnet-s3 absent with value=1 stays OFF");
-    expect(!s3_boot_enabled(true, 0u), "garnet-s3=0 stays OFF");
-    expect(!s3_boot_enabled(true, 2u), "garnet-s3=2 rejected (only =1 enables)");
-    expect(s3_boot_enabled(true, 1u), "garnet-s3=1 enables S3");
+    expect(s3_boot_enabled(false, 0u), "garnet-s3 absent defaults ON");
+    expect(s3_boot_enabled(false, 1u), "garnet-s3 absent with value=1 defaults ON");
+    expect(!s3_boot_enabled(true, 0u), "garnet-s3=0 kill-switch disables S3");
+    expect(s3_boot_enabled(true, 2u), "garnet-s3 nonzero keeps S3 ON");
+    expect(s3_boot_enabled(true, 1u), "garnet-s3=1 keeps S3 ON");
 
     expect(prevent_system_sleep(false), "S3 off retains kIOPMPreventSystemSleep");
     expect(!prevent_system_sleep(true), "S3 on lifts kIOPMPreventSystemSleep");

@@ -2248,7 +2248,7 @@ struct GarnetCoreTestsRunner {
             "garnet-vt=0", "garnet-gva=1", "garnet-cold-post=1", "garnet-pcie-atomic=0",
             "garnet-fams2=0", "garnet-mall=0", "garnet-dpms=0", "garnet-irq-wait=0",
             "garnet-vbl-irq=0", "garnet-gfx-cg=0", "garnet-det0=0", "garnet-synth-modes=0",
-            "garnet-s3=1"
+            "garnet-s3=0"
         ]
         check("OC emergencyKillSwitchesText lists all current runtime kill-switches",
               requiredKillTokens.allSatisfy { killText.contains($0) })
@@ -3036,7 +3036,7 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-vcn-dpg=0")
               && killText.contains("garnet-jpeg=0")
               && killText.contains("garnet-mes-umq=0")
-              && killText.contains("garnet-s3=1")
+              && killText.contains("garnet-s3=0")
               && killText.contains("garnet-runpm=1")
               && killText.contains("garnet-pat-wc=0")
               && killText.contains("garnet-linkbpc=")
@@ -3451,11 +3451,11 @@ struct GarnetCoreTestsRunner {
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {
-        // 1. PowerFeatureOptions defaults: displayPowerFirmware ON, opt-ins (gfxoff, subvp, s3, runpm) OFF, zero boot-arg tokens
+        // 1. PowerFeatureOptions defaults: displayPowerFirmware & acpiS3Sleep ON, opt-ins (gfxoff, subvp, runpm) OFF, zero boot-arg tokens
         let defaults = OpenCoreValidator.PowerFeatureOptions()
-        check("PowerFeatureOptions defaults: dmcub-fw ON, opt-ins OFF",
+        check("PowerFeatureOptions defaults: dmcub-fw & s3 ON, opt-ins OFF",
               !defaults.idleGpuSleep && defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving
-              && !defaults.acpiS3Sleep && !defaults.runtimePM)
+              && defaults.acpiS3Sleep && !defaults.runtimePM)
         check("PowerFeatureOptions defaults produce no boot-arg tokens",
               defaults.bootArgTokens.isEmpty)
 
@@ -3465,13 +3465,13 @@ struct GarnetCoreTestsRunner {
         check("PowerFeatureOptions.from reads dmcub-fw", parsed.displayPowerFirmware)
         check("PowerFeatureOptions.from reads subvp", parsed.highRefreshMemorySaving)
 
-        // 3. Absent power tokens parse as default-ON dmcub-fw and opt-ins OFF; explicit =0 disables dmcub-fw
+        // 3. Absent power tokens parse as default-ON dmcub-fw & s3 and opt-ins OFF; explicit =0 disables each
         let parsedDefault = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
-        check("PowerFeatureOptions.from absent tokens leave dmcub-fw ON and opt-ins OFF",
-              !parsedDefault.idleGpuSleep && parsedDefault.displayPowerFirmware && !parsedDefault.highRefreshMemorySaving)
-        let parsedDmubOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-dmcub-fw=0")
-        check("PowerFeatureOptions.from honors garnet-dmcub-fw=0 kill-switch",
-              !parsedDmubOff.displayPowerFirmware && !parsedDmubOff.highRefreshMemorySaving)
+        check("PowerFeatureOptions.from absent tokens leave dmcub-fw & s3 ON and opt-ins OFF",
+              !parsedDefault.idleGpuSleep && parsedDefault.displayPowerFirmware && parsedDefault.acpiS3Sleep && !parsedDefault.highRefreshMemorySaving)
+        let parsedDmubOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-dmcub-fw=0 garnet-s3=0")
+        check("PowerFeatureOptions.from honors garnet-dmcub-fw=0 and garnet-s3=0 kill-switches",
+              !parsedDmubOff.displayPowerFirmware && !parsedDmubOff.highRefreshMemorySaving && !parsedDmubOff.acpiS3Sleep)
 
         // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware (without emitting redundant =1)
         var opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
@@ -3504,13 +3504,15 @@ struct GarnetCoreTestsRunner {
         let gfxOnly = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true)
         check("PowerFeatureOptions gfxoff-only token", gfxOnly.bootArgTokens == ["garnet-gfxoff=1"])
 
-        // 7b. S3 / RunPM power options round-trip and garnet-mall=0 override on SubVP
-        let s3RunPmOpts = OpenCoreValidator.PowerFeatureOptions(acpiS3Sleep: true, runtimePM: true)
-        check("PowerFeatureOptions emits garnet-s3=1 and garnet-runpm=1",
-              s3RunPmOpts.bootArgTokens == ["garnet-s3=1", "garnet-runpm=1"])
+        // 7b. S3 (default ON, =0 kill-switch) / RunPM power options round-trip and garnet-mall=0 override on SubVP
+        let s3OffRunPmOpts = OpenCoreValidator.PowerFeatureOptions(acpiS3Sleep: false, runtimePM: true)
+        check("PowerFeatureOptions emits garnet-s3=0 when S3 disabled and garnet-runpm=1 when RunPM enabled",
+              s3OffRunPmOpts.bootArgTokens == ["garnet-s3=0", "garnet-runpm=1"])
         let parsedS3RunPm = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet-s3=1 garnet-runpm=1 garnet-subvp=1 garnet-mall=0")
-        check("PowerFeatureOptions.from parses S3/RunPM and honors garnet-mall=0 kill-switch",
-              parsedS3RunPm.acpiS3Sleep && parsedS3RunPm.runtimePM && !parsedS3RunPm.highRefreshMemorySaving)
+        let parsedS3Off = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet-s3=0 garnet-runpm=1")
+        check("PowerFeatureOptions.from parses S3/RunPM and honors garnet-s3=0 and garnet-mall=0 kill-switches",
+              parsedS3RunPm.acpiS3Sleep && parsedS3RunPm.runtimePM && !parsedS3RunPm.highRefreshMemorySaving
+              && !parsedS3Off.acpiS3Sleep && parsedS3Off.runtimePM)
 
         // 8. Validate with power tokens should PASS (not flagged as errors)
         let withPowerPlist = makeOCPlist(
@@ -3600,31 +3602,34 @@ struct GarnetCoreTestsRunner {
         check("OC readPowerOptions returns default PowerFeatureOptions after default configure",
               readOff == OpenCoreValidator.PowerFeatureOptions())
 
-        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw (no redundant =1) and writes opt-in tokens
+        // 11b. Enabling gfxoff + subvp + runpm auto-enables dmcub-fw & keeps default-ON S3 without redundant =1
         let enableOpts = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: false, highRefreshMemorySaving: true, acpiS3Sleep: true, runtimePM: true)
         let resOn = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: enableOpts)
         let argsOn = try readBootArgs(rtConfigURL)
-        check("OC configure with power options writes opt-in tokens without redundant dmcub-fw=1",
+        check("OC configure with power options writes opt-in tokens without redundant dmcub-fw=1 or garnet-s3=1",
               resOn.report.valid
               && argsOn.contains("keepsyms=1") && argsOn.contains("alcid=11")
               && argsOn.contains("garnet-gfxoff=1")
               && !argsOn.contains("garnet-dmcub-fw=1") && !argsOn.contains("garnet-dmcub-fw=0")
               && argsOn.contains("garnet-subvp=1") && argsOn.contains("garnet-subvp-stage=4")
-              && argsOn.contains("garnet-s3=1") && argsOn.contains("garnet-runpm=1"))
+              && !argsOn.contains("garnet-s3=1") && !argsOn.contains("garnet-s3=0")
+              && argsOn.contains("garnet-runpm=1"))
         let readOn = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
         check("OC readPowerOptions reads enabled power options back accurately",
               readOn.idleGpuSleep && readOn.displayPowerFirmware && readOn.highRefreshMemorySaving
               && readOn.acpiS3Sleep && readOn.runtimePM)
 
-        // 11b2. Disabling displayPowerFirmware explicitly writes garnet-dmcub-fw=0
-        let disableDmubOpts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false)
+        // 11b2. Disabling displayPowerFirmware and acpiS3Sleep explicitly writes garnet-dmcub-fw=0 and garnet-s3=0
+        let disableDmubOpts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, acpiS3Sleep: false)
         let resDmubOff = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: disableDmubOpts)
         let argsDmubOff = try readBootArgs(rtConfigURL)
         let readDmubOff = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
-        check("OC configure disabling displayPowerFirmware writes garnet-dmcub-fw=0 and reads back false",
-              resDmubOff.report.valid && argsDmubOff.contains("garnet-dmcub-fw=0") && !readDmubOff.displayPowerFirmware)
+        check("OC configure disabling displayPowerFirmware & acpiS3Sleep writes =0 kill-switches and reads back false",
+              resDmubOff.report.valid
+              && argsDmubOff.contains("garnet-dmcub-fw=0") && !readDmubOff.displayPowerFirmware
+              && argsDmubOff.contains("garnet-s3=0") && !readDmubOff.acpiS3Sleep)
 
-        // 11c. Re-configuring with defaults strips garnet-dmcub-fw=0 and all opt-in tokens while keeping keepsyms=1
+        // 11c. Re-configuring with defaults strips garnet-dmcub-fw=0, garnet-s3=0, and all opt-in tokens while keeping keepsyms=1
         let resReset = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: OpenCoreValidator.PowerFeatureOptions())
         let argsReset = try readBootArgs(rtConfigURL)
         check("OC configure resetting to defaults strips power args and keeps keepsyms=1",
@@ -3632,7 +3637,7 @@ struct GarnetCoreTestsRunner {
               && argsReset.contains("keepsyms=1") && argsReset.contains("alcid=11")
               && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1") && !argsReset.contains("garnet-dmcub-fw=0")
               && !argsReset.contains("garnet-subvp=1") && !argsReset.contains("garnet-subvp-stage=4")
-              && !argsReset.contains("garnet-s3=1") && !argsReset.contains("garnet-runpm=1"))
+              && !argsReset.contains("garnet-s3=1") && !argsReset.contains("garnet-s3=0") && !argsReset.contains("garnet-runpm=1"))
         let readReset = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
         check("OC readPowerOptions returns default options after reset",
               readReset == OpenCoreValidator.PowerFeatureOptions())
@@ -5363,16 +5368,16 @@ struct GarnetCoreTestsRunner {
         // 2b. Power-only mutator updates only power boot-args without altering Kernel.Add or csr-active-config
         let powerRes = try OpenCoreValidator.setPowerOptions(
             targetURL: cfgURL,
-            powerOptions: OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, acpiS3Sleep: true)
+            powerOptions: OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, acpiS3Sleep: false)
         )
         let afterPowerRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let afterPowerCSR = ((((afterPowerRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["csr-active-config"] as? Data)
         let afterPowerKexts = (((afterPowerRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []).compactMap { $0["BundlePath"] as? String }
         check("OpenCoreValidator.setPowerOptions mutates only power boot-args and preserves BootKC kexts & CSR",
               powerRes.powerOptions.idleGpuSleep
-              && powerRes.powerOptions.acpiS3Sleep
+              && !powerRes.powerOptions.acpiS3Sleep
               && powerRes.bootArgs.contains("garnet-gfxoff=1")
-              && powerRes.bootArgs.contains("garnet-s3=1")
+              && powerRes.bootArgs.contains("garnet-s3=0")
               && afterPowerCSR == Data([0x00, 0x00, 0x00, 0x00])
               && afterPowerKexts == enabledNames)
 

@@ -54,7 +54,8 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 * Clocks and telemetry: dynamic DPM scaling with FAMS2 v2.1 settles idle power to 26-29 W at 0 RPM on RX 9060 XT. GPU utilization, clocks, temperature, power, and fan metrics feed Activity Monitor (`IOReport` and `PerformanceStatistics`).
 * VirtualSMC plugin: optional `SMCGarnetGPU.kext` publishes GPU temperature, power, core voltage, and fan keys to VirtualSMC monitoring apps such as Stats and iStat Menus. When `SMCSuperIO` or another fan plugin is loaded, `SMCGarnetGPU.kext` leaves fan keys to that plugin automatically to avoid conflicts.
 * Fan curve and power limit: `Garnet.app` and `garnetctl` configure a 5-point fan curve, Zero-RPM stop temperature and hysteresis, and a GPU power limit (PPT) offset.
-* Opt-in power features: runtime GFXOFF (`garnet-gfxoff=1`), ACPI S3 deep sleep (`garnet-s3=1`), and runtime PM (`garnet-runpm=1`) stay off by default and can be enabled via boot arguments or `Garnet.app`.
+* ACPI S3 sleep/wake: enabled by default with batched SDMA7 VRAM eviction/restore and post-D3cold display recovery (pass `garnet-s3=0` or turn off in `Garnet.app` to restore the sleep veto).
+* Opt-in power features: runtime GFXOFF (`garnet-gfxoff=1`) and runtime PM (`garnet-runpm=1`) stay off by default and can be enabled via boot arguments or `Garnet.app`.
 
 ### Security, installation, and recovery
 
@@ -98,7 +99,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 * HDMI 2.1 at 4K@160Hz can stutter or tear while dragging windows on dual-monitor setups, and switching into 4K@160Hz at runtime can briefly glitch the display (DisplayPort handles 4K@160Hz cleanly; fixes are queued for `0.2.7b2`).
 * Rotating the primary DisplayPort monitor through multiple angles in quick succession can fail a mode switch until reboot (queued for `0.2.7b2`).
 * Passive DisplayPort-to-HDMI (DP++) adapters and HDMI YCbCr 4:2:0 modes are not yet supported in `0.2.7b1` (queued for `0.2.7b2`).
-* Runtime GFXOFF (`garnet-gfxoff=1`), ACPI S3 deep sleep (`garnet-s3=1`), and runtime PM (`garnet-runpm=1`) remain opt-in (default off); macOS idle sleep prevention stays active by default.
+* Runtime GFXOFF (`garnet-gfxoff=1`) and runtime PM (`garnet-runpm=1`) remain opt-in (default off); ACPI S3 sleep/wake is on by default (`garnet-s3=0` disables it).
 * IOMMU (AppleVTD) support is verified on AMD AM5 and untested on Intel VT-d.
 * RX 9060 (`rev 0xC7`) and Radeon AI PRO R9700 / R9700S (`1002:7551`) have not been tested on physical hardware yet; R9600D (`rev 0xC8`) is blocked.
 * Virtual machines, multi-RDNA 4 setups, and Apple Silicon GPU families are unsupported.
@@ -151,7 +152,8 @@ Re-lock Full SIP (`0x00000000`) from `Garnet.app` afterward if you want Full SIP
 | `garnet-hdr10=0`, `garnet-vrr=0`, `garnet-hwcursor=0` | Individually disable HDR10, FreeSync VRR, or hardware cursors for triage. |
 | `garnet-gva=0`, `garnet-vt=0` | Disable AppleGVA or VideoToolbox hardware video (useful when keeping an Intel iGPU for Quick Sync). |
 | `garnet-gfxoff=1` | Enable opt-in runtime GFXOFF power gating. |
-| `garnet-s3=1`, `garnet-runpm=1` | Enable opt-in ACPI S3 deep sleep or runtime PM (experimental). |
+| `garnet-s3=0` | Disable default-ON ACPI S3 deep sleep and restore the system sleep veto. |
+| `garnet-runpm=1` | Enable opt-in runtime PM (experimental). |
 | `garnet-watchdog=0` | Bypass the 2-failure boot watchdog on the current boot. |
 
 Full boot-arg and `GARNET_*` environment variable tables are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

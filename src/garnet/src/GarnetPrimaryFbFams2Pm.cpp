@@ -1191,7 +1191,7 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
         { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
     };
 
-    uint32_t s3Arg = 0u;
+    uint32_t s3Arg = 1u;
     bool allowS3 = garnet_s3::s3_boot_enabled(
         PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg)), s3Arg);
     if (GarnetDriver *drv = retainOwnerDriver()) {
@@ -1212,7 +1212,7 @@ void AMDGarnetPrimaryFramebuffer::initForPM() {
 }
 
 void AMDGarnetPrimaryFramebuffer::acquireIdleSleepAssertionIfNeeded() {
-    uint32_t s3Arg = 0u;
+    uint32_t s3Arg = 1u;
     const bool s3OptIn = garnet_s3::s3_boot_enabled(
         PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg)), s3Arg);
     (void)garnet_s3::acquire_idle_sleep_assertion(s3OptIn, fIdleSleepAssertion, [this]() -> uint64_t {

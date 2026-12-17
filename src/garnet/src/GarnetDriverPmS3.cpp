@@ -25,14 +25,14 @@
 namespace {
 
 static IOPMPowerState gGarnetPowerStatesS3Off[2] = {
-    // State 0: Running (kIOPMPreventSystemSleep preserved when garnet-s3=0 default OFF)
+    // State 0: Running (kIOPMPreventSystemSleep preserved when garnet-s3=0 disables S3)
     { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    // State 1: Full Power (Running, preventing system sleep while S3 opt-in is off)
+    // State 1: Full Power (Running, preventing system sleep while garnet-s3=0 is active)
     { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable | kIOPMPreventSystemSleep, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
 static IOPMPowerState gGarnetPowerStatesS3On[2] = {
-    // State 0: Off / Suspended (garnet-s3=1)
+    // State 0: Off / Suspended (default ON unless garnet-s3=0)
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
     // State 1: Full Power (Running)
     { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
@@ -52,7 +52,7 @@ void GarnetDriver::initPowerManagement() {
         return;
     }
 
-    uint32_t s3Arg = 0u, runpmArg = 0u, sysSleepArg = 1u;
+    uint32_t s3Arg = 1u, runpmArg = 0u, sysSleepArg = 1u;
     const bool s3Present       = PE_parse_boot_argn("garnet-s3", &s3Arg, sizeof(s3Arg));
     const bool runpmPresent    = PE_parse_boot_argn("garnet-runpm", &runpmArg, sizeof(runpmArg));
     const bool sysSleepPresent = PE_parse_boot_argn("garnet-syssleep", &sysSleepArg, sizeof(sysSleepArg));

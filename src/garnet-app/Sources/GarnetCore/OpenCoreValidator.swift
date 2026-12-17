@@ -475,9 +475,9 @@ public enum OpenCoreValidator {
 
     // MARK: - Power Feature Options
 
-    /// Power feature toggles. displayPowerFirmware (garnet-dmcub-fw) defaults ON;
-    /// idleGpuSleep (garnet-gfxoff), highRefreshMemorySaving (garnet-subvp),
-    /// acpiS3Sleep (garnet-s3), and runtimePM (garnet-runpm) remain opt-in (default OFF).
+    /// Power feature toggles. displayPowerFirmware (garnet-dmcub-fw) and
+    /// acpiS3Sleep (garnet-s3) default ON (=0 disables); idleGpuSleep (garnet-gfxoff),
+    /// highRefreshMemorySaving (garnet-subvp), and runtimePM (garnet-runpm) remain opt-in (default OFF).
     public struct PowerFeatureOptions: Codable, Equatable, Sendable {
         public var idleGpuSleep: Bool
         public var displayPowerFirmware: Bool
@@ -489,7 +489,7 @@ public enum OpenCoreValidator {
             idleGpuSleep: Bool = false,
             displayPowerFirmware: Bool = true,
             highRefreshMemorySaving: Bool = false,
-            acpiS3Sleep: Bool = false,
+            acpiS3Sleep: Bool = true,
             runtimePM: Bool = false
         ) {
             self.idleGpuSleep = idleGpuSleep
@@ -505,11 +505,13 @@ public enum OpenCoreValidator {
             let tokens = Set(ordered)
             let lastDmub = ordered.last(where: { $0.hasPrefix("garnet-dmcub-fw=") })
             let dmubOn = (lastDmub != "garnet-dmcub-fw=0")
+            let lastS3 = ordered.last(where: { $0.hasPrefix("garnet-s3=") })
+            let s3On = (lastS3 != "garnet-s3=0")
             return PowerFeatureOptions(
                 idleGpuSleep: tokens.contains("garnet-gfxoff=1"),
                 displayPowerFirmware: dmubOn,
                 highRefreshMemorySaving: tokens.contains("garnet-subvp=1") && !tokens.contains("garnet-mall=0"),
-                acpiS3Sleep: tokens.contains("garnet-s3=1"),
+                acpiS3Sleep: s3On,
                 runtimePM: tokens.contains("garnet-runpm=1")
             )
         }
@@ -529,8 +531,8 @@ public enum OpenCoreValidator {
         }
 
         /// Boot-arg tokens this option set adds (after resolution).
-        /// Default-ON displayPowerFirmware writes garnet-dmcub-fw=0 only when disabled
-        /// and strips redundant garnet-dmcub-fw=1 when enabled.
+        /// Default-ON displayPowerFirmware and acpiS3Sleep write =0 only when disabled
+        /// and strip redundant =1 when enabled.
         public var bootArgTokens: [String] {
             let r = resolved()
             var tokens: [String] = []
@@ -540,7 +542,7 @@ public enum OpenCoreValidator {
                 tokens.append("garnet-subvp=1")
                 tokens.append("garnet-subvp-stage=4")
             }
-            if r.acpiS3Sleep { tokens.append("garnet-s3=1") }
+            if !r.acpiS3Sleep { tokens.append("garnet-s3=0") }
             if r.runtimePM { tokens.append("garnet-runpm=1") }
             return tokens
         }
@@ -1647,13 +1649,6 @@ public enum OpenCoreValidator {
             ))
         }
 
-        if argSet.contains("garnet-s3=1") {
-            findings.append(OpenCoreFinding(
-                severity: .info,
-                keyPath: "NVRAM.boot-args[garnet-s3]",
-                message: "garnet-s3=1 enables opt-in ACPI S3 deep sleep (remove or set garnet-s3=0 to restore the default sleep veto)."
-            ))
-        }
         if argSet.contains("garnet-runpm=1") {
             findings.append(OpenCoreFinding(
                 severity: .info,
@@ -1695,6 +1690,7 @@ public enum OpenCoreValidator {
             ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
             ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
             ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
+            ("garnet-s3", "ACPI S3 deep sleep"),
             ("garnet-multi-display", "automatic DP / HDMI multi-display (up to 4 displays)"),
             ("garnet-hdmi-frl", "HDMI 2.1 Fixed Rate Link (FRL)"),
             ("garnet-mes-umq", "MES 12.1 user-mode graphics queue (UMQ)")
@@ -3564,7 +3560,7 @@ public enum OpenCoreValidator {
           - garnet-fams2=0        Keeps firmware-assisted display memory-clock switching off.
           - garnet-subvp=1 / garnet-subvp=0 Opt-in SubVP high-refresh memory power saving (default OFF / deprecated).
           - garnet-mall=0         Keeps SubVP and static-screen display caching off.
-          - garnet-s3=1 / =0      Opt-in ACPI S3 deep sleep (default OFF; =0 or removing restores the default sleep veto).
+          - garnet-s3=0 / =1      Disables default-ON ACPI S3 deep sleep and restores the system sleep veto (=1 is redundant).
           - garnet-runpm=1 / =0   Opt-in runtime PCIe D3hot BAMACO/BACO for headless/secondary GPUs (default OFF; =0 disables).
           - garnet-pat-wc=0       Disables default-ON all-core x86_64 IA32_PAT PA6=WC write-combining.
           - garnet-linkbpc=<8|10> Overrides DisplayPort link color depth in bits per channel (0 = auto).
