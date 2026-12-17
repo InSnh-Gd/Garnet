@@ -12,8 +12,8 @@ evidence=$(cd "$evidence" && pwd)
 printf 'scenario\tinvocation\tobservable\tartifact\n' > "$evidence/criteria.tsv"
 root="$evidence/stubs"
 mkdir -p "$root/bin" "$root/usr/bin" "$root/usr/sbin"
-for name in mkdir chmod cat sleep bash; do ln -s "$(command -v "$name")" "$root/bin/$name"; done
-for name in mktemp awk uname tail find; do ln -s "$(command -v "$name")" "$root/usr/bin/$name"; done
+for name in mkdir chmod cat sleep bash rm mv; do ln -s "$(command -v "$name")" "$root/bin/$name"; done
+for name in mktemp awk uname tail find wc; do ln -s "$(command -v "$name")" "$root/usr/bin/$name"; done
 # One dispatcher records actual invocations and supplies native-command failures.
 export FIXTURE_PATH="$PATH"
 export FIXTURE_TAR=$(command -v tar)
@@ -76,7 +76,14 @@ case "$name" in
         [ "$SCENARIO" != no-service ] || { printf 'GarnetDriver not found\n' >&2; exit 1; }
         printf 'driver-ring-%s-sentinel\n' "$1";;
     log)
-        printf 'WindowServer[10:abc] GarnetMetal: FALLBACK VfxU10 / Timg (spvcache miss for fragment: /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/spvcache/%s.spv)\n' "$SHADER_KEY" "$SYMLINK_KEY" "$AIR_ONLY_KEY";;
+        if [ "$SCENARIO" = size-budget ]; then
+            printf 'EARLY_BUDGET_LOG_SENTINEL\n'
+            printf 'WindowServer[10:abc] GarnetMetal: FALLBACK VfxU10 / Timg (spvcache miss for fragment: /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/spvcache/%s.spv)\n' "$SHADER_KEY" "$SYMLINK_KEY" "$AIR_ONLY_KEY"
+            awk 'BEGIN { s = sprintf("%0100d", 0); for (i = 0; i < 400; i++) print "LOGLINE-" i "-" s }'
+            printf 'LATE_BUDGET_LOG_SENTINEL\n'
+        else
+            printf 'WindowServer[10:abc] GarnetMetal: FALLBACK VfxU10 / Timg (spvcache miss for fragment: /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/spvcache/%s.spv)\n' "$SHADER_KEY" "$SYMLINK_KEY" "$AIR_ONLY_KEY"
+        fi;;
     tar) exec "$FIXTURE_TAR" "$@";;
     *) printf '%s diagnostic\n' "$name";;
 esac
@@ -234,7 +241,9 @@ for SCENARIO in recent-boot old-boot boot-failure no-service native-probe missin
             tar -xOf "$saved/cold-air-88.tar" "$XLATE_OK_KEY.air" | grep -qx 'translated-uid88-air'
             grep -qx "$(printf 'cold-air-88\t0')" "$saved/status.tsv"
             grep -qx 'translator-worker-start' "$saved/translate-stdout.txt"
-            [ ! -e "$saved/translate-stderr.txt" ];;
+            [ ! -e "$saved/translate-stderr.txt" ]
+            grep -qx 'budget_max_bytes=209715200' "$saved/budget.txt"
+            grep -qx 'budget_enforced=0' "$saved/budget.txt";;
         old-boot) grep -q '<--start> <epoch-1100>' "$CALLS";;
         boot-failure)
             ! grep -q '^log ' "$CALLS"
@@ -257,6 +266,47 @@ for SCENARIO in recent-boot old-boot boot-failure no-service native-probe missin
         "$SCENARIO" "$invocation" "$CALLS" >> "$evidence/criteria.tsv"
     printf 'PASS %s (%ss): archive, native counters, WS samples, failures, timeouts, log window and modes checked\n' "$SCENARIO" "$elapsed"
 done
+# Verify total export size budget enforcement (drops bulky tarballs first, tail-trims logs) and invalid cap fail-closed.
+SCENARIO=size-budget
+CALLS="$evidence/$SCENARIO.calls"
+ESCAPED="$evidence/$SCENARIO.escaped"
+GARNET_COLLECT_MAX_BYTES=16384 bash "$here/collect-installed.sh" "$evidence/budget-out" \
+    < /dev/null > "$evidence/$SCENARIO.stdout" 2> "$evidence/$SCENARIO.stderr"
+budget_archive=$(cat "$evidence/$SCENARIO.stdout")
+[ -s "$budget_archive" ]
+budget_archive_bytes=$(wc -c < "$budget_archive" | tr -d ' ')
+[ "$budget_archive_bytes" -le 16384 ]
+budget_extracted="$evidence/$SCENARIO-extracted"
+mkdir "$budget_extracted"
+tar -xzf "$budget_archive" -C "$budget_extracted"
+budget_bundle=${budget_archive%.tar.gz}
+budget_saved="$budget_extracted/${budget_bundle##*/}"
+[ -s "$budget_saved/status.tsv" ]
+grep -qx 'budget_max_bytes=16384' "$budget_saved/budget.txt"
+grep -qx 'budget_enforced=1' "$budget_saved/budget.txt"
+grep -q '^budget_dropped=.*cold-shaders\.tar' "$budget_saved/budget.txt"
+grep -q '^budget_trimmed=.*log\.txt' "$budget_saved/budget.txt"
+[ ! -e "$budget_saved/cold-shaders.tar" ]
+[ ! -e "$budget_saved/cold-air-88.tar" ]
+[ ! -e "$budget_saved/present-top-10-88.tar" ]
+grep -q 'LATE_BUDGET_LOG_SENTINEL' "$budget_saved/log.txt"
+! grep -q 'EARLY_BUDGET_LOG_SENTINEL' "$budget_saved/log.txt"
+budget_staged_total=0
+for file in "$budget_saved"/*; do
+    [ "$(stat "$stat_mode" "$fmt" "$file")" = 600 ]
+    sz=$(wc -c < "$file" | tr -d ' ')
+    budget_staged_total=$((budget_staged_total + sz))
+done
+[ "$budget_staged_total" -le 16384 ]
+set +e
+GARNET_COLLECT_MAX_BYTES=0 bash "$here/collect-installed.sh" "$evidence/budget-invalid" \
+    < /dev/null > /dev/null 2> "$evidence/budget-invalid.stderr"
+invalid_rc=$?
+set -e
+[ "$invalid_rc" -eq 2 ]
+printf 'PASS size-budget: archive=%sB staged=%sB <= 16384B; bulky tars dropped; log tail preserved; invalid limit rc=2\n' \
+    "$budget_archive_bytes" "$budget_staged_total"
+
 # By now the first delayed child would have written if its process group escaped.
 sleep 3
 for file in "$evidence"/*.escaped; do [ ! -e "$file" ]; done

@@ -13,6 +13,8 @@ if [ "${RDNA4_TEST_MODE:-}" = 1 ]; then
     limit_override=${RDNA4_TEST_TIMEOUT:-}
     case "$limit_override" in ''|*[!0-9]*|0) exit 2;; esac
 fi
+max_bytes=${GARNET_COLLECT_MAX_BYTES:-209715200}
+case "$max_bytes" in ''|*[!0-9]*|0) printf 'Invalid GARNET_COLLECT_MAX_BYTES: %s\n' "$max_bytes" >&2; exit 2;; esac
 mac() { local path=$1; shift; "$tool_root$path" "$@"; }
 [ "$#" -le 1 ] || { printf 'Usage: %s [output-directory]\n' "$0" >&2; exit 2; }
 base=${1:-/Library/Logs/Garnet}
@@ -222,8 +224,142 @@ else
     printf 'Cannot establish current boot time; logs skipped.\n' > "$bundle/log.stderr"
     printf 'log\t125\n' >> "$status"
 fi
+file_bytes() {
+    local n
+    n=$(mac /usr/bin/wc -c < "$1") || return 1
+    n=${n//[[:space:]]/}
+    printf '%s\n' "${n:-0}"
+}
+bundle_bytes() {
+    local total=0 f sz
+    for f in "$bundle"/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        [ "${f##*/}" = 'budget.txt' ] && continue
+        sz=$(file_bytes "$f") || continue
+        total=$((total + sz))
+    done
+    printf '%s\n' "$total"
+}
+trim_tail_file() {
+    local f=$1 keep=$2 marker marker_len payload tmp="$1.trimtmp"
+    if [ "$keep" -le 0 ]; then
+        : > "$f"
+        return 0
+    fi
+    marker="[truncated to fit ${max_bytes}-byte export limit]"$'\n'
+    marker_len=${#marker}
+    if [ "$keep" -gt "$marker_len" ]; then
+        payload=$((keep - marker_len))
+        if { printf '%s' "$marker"; mac /usr/bin/tail -c "$payload" "$f"; } > "$tmp"; then
+            mac /bin/mv "$tmp" "$f" || { mac /bin/rm -f "$tmp"; return 1; }
+        else
+            mac /bin/rm -f "$tmp"
+            return 1
+        fi
+    else
+        if mac /usr/bin/tail -c "$keep" "$f" > "$tmp"; then
+            mac /bin/mv "$tmp" "$f" || { mac /bin/rm -f "$tmp"; return 1; }
+        else
+            mac /bin/rm -f "$tmp"
+            return 1
+        fi
+    fi
+}
+budget_enforced=0
+budget_dropped=''
+budget_trimmed=''
+append_csv() {
+    local cur=$1 item=$2
+    case ",$cur," in
+        *,"$item",*) printf '%s\n' "$cur";;
+        ,,) printf '%s\n' "$item";;
+        *) printf '%s,%s\n' "$cur" "$item";;
+    esac
+}
+enforce_size_budget() {
+    local limit=$1 total f name sz floor pass_floor excess max_shrink keep new_sz
+    total=$(bundle_bytes)
+    if [ "$total" -gt "$limit" ]; then
+        budget_enforced=1
+        for f in "$bundle"/cold-air-*.tar "$bundle"/cold-shaders.tar "$bundle"/present-top-*.tar; do
+            [ "$total" -gt "$limit" ] || break
+            [ -f "$f" ] && [ ! -L "$f" ] || continue
+            sz=$(file_bytes "$f") || continue
+            mac /bin/rm -f "$f" || continue
+            total=$((total - sz))
+            budget_dropped=$(append_csv "$budget_dropped" "${f##*/}")
+        done
+        floor=$((limit / 16))
+        [ "$floor" -le 4096 ] || floor=4096
+        for pass_floor in "$floor" 0; do
+            [ "$total" -gt "$limit" ] || break
+            for f in \
+                "$bundle/log.txt" \
+                "$bundle"/garnet-cblog.*.txt \
+                "$bundle"/rdna4m-cblog.*.txt \
+                "$bundle/driver-log.txt" \
+                "$bundle"/ioreg-*.txt \
+                "$bundle/kmutil.txt" \
+                "$bundle/displays.txt" \
+                "$bundle"/windowserver-sample-*.txt \
+                "$bundle"/translate-*.txt \
+                "$bundle"/*.txt \
+                "$bundle"/*.stderr; do
+                [ "$total" -gt "$limit" ] || break
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                name=${f##*/}
+                case "$name" in
+                    status.tsv|budget.txt|time.txt|sw_vers.txt|uname.txt|bootargs.txt|osversion.txt|boot-session-uuid.txt|boottime.txt|log-window.txt)
+                        continue;;
+                esac
+                sz=$(file_bytes "$f") || continue
+                [ "$sz" -gt "$pass_floor" ] || continue
+                excess=$((total - limit))
+                max_shrink=$((sz - pass_floor))
+                if [ "$excess" -lt "$max_shrink" ]; then
+                    keep=$((sz - excess))
+                else
+                    keep=$pass_floor
+                fi
+                trim_tail_file "$f" "$keep" || continue
+                new_sz=$(file_bytes "$f") || new_sz=$keep
+                if [ "$new_sz" -lt "$sz" ]; then
+                    total=$((total - (sz - new_sz)))
+                    budget_trimmed=$(append_csv "$budget_trimmed" "$name")
+                fi
+            done
+        done
+    fi
+    {
+        printf 'budget_max_bytes=%s\n' "$max_bytes"
+        printf 'budget_enforced=%s\n' "$budget_enforced"
+        printf 'budget_staged_bytes=%s\n' "$total"
+        [ -z "$budget_dropped" ] || printf 'budget_dropped=%s\n' "$budget_dropped"
+        [ -z "$budget_trimmed" ] || printf 'budget_trimmed=%s\n' "$budget_trimmed"
+    } > "$bundle/budget.txt"
+}
+budget_reserve=512
+[ "$max_bytes" -gt 1024 ] || budget_reserve=0
+enforce_size_budget $((max_bytes - budget_reserve))
 # Keep archive diagnostics outside the directory being archived.
 if capture "$bundle-archive" 60 /usr/bin/tar -czf "$bundle.tar.gz" -C "$base" "${bundle##*/}"; then
+    archive_size=$(file_bytes "$bundle.tar.gz") || archive_size=0
+    if [ "$archive_size" -gt "$max_bytes" ]; then
+        cur_staged=$(bundle_bytes)
+        retry_limit=$((cur_staged - (archive_size - max_bytes) - 4096))
+        [ "$retry_limit" -ge 0 ] || retry_limit=0
+        enforce_size_budget "$retry_limit"
+        if ! capture "$bundle-archive" 60 /usr/bin/tar -czf "$bundle.tar.gz" -C "$base" "${bundle##*/}"; then
+            printf 'Archive failed; raw bundle: %s (see %s-archive.stderr)\n' "$bundle" "$bundle" >&2
+            exit 1
+        fi
+        archive_size=$(file_bytes "$bundle.tar.gz") || archive_size=0
+        if [ "$archive_size" -gt "$max_bytes" ]; then
+            mac /bin/rm -f "$bundle.tar.gz"
+            printf 'Archive exceeds %s-byte export limit (%s bytes); raw bundle: %s\n' "$max_bytes" "$archive_size" "$bundle" >&2
+            exit 1
+        fi
+    fi
     printf '%s\n' "$bundle.tar.gz"
 else
     printf 'Archive failed; raw bundle: %s (see %s-archive.stderr)\n' "$bundle" "$bundle" >&2

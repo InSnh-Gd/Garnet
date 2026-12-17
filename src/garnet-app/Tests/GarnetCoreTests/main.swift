@@ -6877,6 +6877,71 @@ struct GarnetCoreTestsRunner {
               && unifiedText.hasPrefix("[truncated to last 4194304 bytes]\n")
               && unifiedText.contains("LATE_UNIFIED_SENTINEL")
               && !unifiedText.contains("EARLY_UNIFIED_SENTINEL"))
+
+        // 5. Total export size budget defaults to 200 MiB and trims oversized logs tail-first while preserving core files.
+        check("DiagnosticsManager.maxExportArchiveBytes defaults to 200 MiB",
+              DiagnosticsManager.maxExportArchiveBytes == 200 * 1024 * 1024)
+
+        let defaultSummary = (try? String(contentsOf: extractDir.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        check("exportSanitizedDiagnostics records 200 MiB budget metadata when under limit",
+              defaultSummary.contains("budget.max_bytes=209715200")
+              && defaultSummary.contains("budget.enforced=false")
+              && defaultSummary.contains("budget.staged_bytes="))
+
+        let tightLimit = 32 * 1024
+        let cappedArchiveURL = root.appendingPathComponent("capped-diag.tar.gz")
+        baseMock.logUnified30mStdout = "OLD_UNIFIED_BUDGET_SENTINEL\n"
+            + String(repeating: "X", count: 80_000)
+            + "\nNEWEST_UNIFIED_BUDGET_SENTINEL\n"
+        baseMock.logBootHistory24hStdout = "OLD_BOOT24_BUDGET_SENTINEL\n"
+            + String(repeating: "B", count: 40_000)
+            + "\nNEWEST_BOOT24_BUDGET_SENTINEL\n"
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(
+            toArchive: cappedArchiveURL,
+            env: diagEnv,
+            maxArchiveBytes: tightLimit
+        )
+        let cappedArchiveSize = ((try? fm.attributesOfItem(atPath: cappedArchiveURL.path)[.size]) as? NSNumber)?.intValue ?? -1
+        let cappedExtract = root.appendingPathComponent("capped-extract")
+        try fm.createDirectory(at: cappedExtract, withIntermediateDirectories: true)
+        let cappedUntar = runSystemTar(["-xzf", cappedArchiveURL.path, "-C", cappedExtract.path])
+        let cappedSummary = (try? String(contentsOf: cappedExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        let cappedUnified = (try? String(contentsOf: cappedExtract.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""
+        let cappedBoot24 = (try? String(contentsOf: cappedExtract.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
+        let cappedStatus = (try? String(contentsOf: cappedExtract.appendingPathComponent("status.json"), encoding: .utf8)) ?? ""
+        let extractedNames = (try? fm.contentsOfDirectory(atPath: cappedExtract.path)) ?? []
+        let extractedTotalBytes = extractedNames.reduce(0) { acc, name in
+            let p = cappedExtract.appendingPathComponent(name).path
+            let sz = ((try? fm.attributesOfItem(atPath: p)[.size]) as? NSNumber)?.intValue ?? 0
+            return acc + sz
+        }
+
+        check("exportSanitizedDiagnostics enforces total size cap, preserves newest log tails & core status.json",
+              cappedUntar.exitCode == 0
+              && cappedArchiveSize > 0
+              && cappedArchiveSize <= tightLimit
+              && extractedTotalBytes <= tightLimit
+              && cappedSummary.contains("budget.max_bytes=\(tightLimit)")
+              && cappedSummary.contains("budget.enforced=true")
+              && cappedSummary.contains("budget.trimmed_files=")
+              && cappedSummary.contains("unified-logs-30m.txt")
+              && cappedUnified.contains("NEWEST_UNIFIED_BUDGET_SENTINEL")
+              && !cappedUnified.contains("OLD_UNIFIED_BUDGET_SENTINEL")
+              && cappedBoot24.contains("NEWEST_BOOT24_BUDGET_SENTINEL")
+              && !cappedBoot24.contains("OLD_BOOT24_BUDGET_SENTINEL")
+              && cappedStatus.contains("\"driverLoaded\""))
+
+        var rejectedZeroLimit = false
+        do {
+            _ = try DiagnosticsManager.exportSanitizedDiagnostics(
+                toArchive: root.appendingPathComponent("invalid-cap.tar.gz"),
+                env: diagEnv,
+                maxArchiveBytes: 0
+            )
+        } catch {
+            rejectedZeroLimit = true
+        }
+        check("exportSanitizedDiagnostics fails closed on non-positive maxArchiveBytes", rejectedZeroLimit)
     }
 
     static func runDiagnosticsTimeoutTests(tempRoot: URL) throws {
