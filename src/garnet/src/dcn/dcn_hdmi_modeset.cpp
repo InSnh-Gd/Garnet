@@ -197,12 +197,9 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     }
 
     const uint32_t otgIdx = audit ? audit->otg : 0xFFFFFFFFu;
-    const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
-    const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
-    const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
-    const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
-    const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
-    if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+    // Skip SMU RPC only when our last SMU-requested hard-min already covers need
+    // (never live DFS, which can sit transiently above a lowered hard-min).
+    if (amdgpu::smu_dal_requested_clocks_satisfy(dispClkKhz, dppClkKhz)) {
         amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
         return true;
     }
@@ -215,27 +212,39 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
         return false;
     }
 
-    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor, clamping
-    // DFS divider overshoot above nominal DPM MHz to the DPM ceiling.
-    uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
-    uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+    // Never undercut an active or unrecorded boot clock floor during a raise; clamp to DPM ceilings.
+    uint32_t reqDisp = dispClkKhz;
+    uint32_t reqDpp  = dppClkKhz;
+    uint32_t prevReqDisp = 0u, prevReqDpp = 0u;
+    if (amdgpu::smu_dal_requested_display_clocks(&prevReqDisp, &prevReqDpp)) {
+        if (prevReqDisp > reqDisp) reqDisp = prevReqDisp;
+        if (prevReqDpp > reqDpp)   reqDpp  = prevReqDpp;
+    } else {
+        const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
+        const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
+        const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
+        const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
+        const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
+        if (live.ok && live.dispKhz > reqDisp) reqDisp = live.dispKhz;
+        if (live.ok && live.dppKhz > reqDpp)   reqDpp  = live.dppKhz;
+    }
     if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
         reqDisp = audit->maxDispClkKhz;
     }
     if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
         reqDpp = audit->maxDppClkKhz;
     }
-    const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
-        *dev, otgIdx, dispClkKhz, dppClkKhz, audit->maxDispClkKhz, audit->maxDppClkKhz);
-    if (rc == kIOReturnSuccess) {
-        // Ensure we also honor live clock floor if live > dispClkKhz across pipes.
-        if (reqDisp > dispClkKhz || reqDpp > dppClkKhz) {
-            (void)amdgpu::smu_dal_set_display_clocks(*dev, reqDisp, reqDpp,
-                                                     audit->maxDispClkKhz, audit->maxDppClkKhz);
+    if (reqDisp > dispClkKhz || reqDpp > dppClkKhz) {
+        const kern_return_t rc = amdgpu::smu_dal_set_display_clocks(
+            *dev, reqDisp, reqDpp, audit->maxDispClkKhz, audit->maxDppClkKhz);
+        if (rc == kIOReturnSuccess) {
+            amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
+            return true;
         }
-        return true;
+        return false;
     }
-    return false;
+    return amdgpu::smu_dal_set_pipe_display_clocks(
+               *dev, otgIdx, dispClkKhz, dppClkKhz, audit->maxDispClkKhz, audit->maxDppClkKhz) == kIOReturnSuccess;
 }
 
 struct ScdcI2cBus {

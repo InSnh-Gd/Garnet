@@ -33,6 +33,12 @@ volatile uint32_t gLatched  = 0u;
 bool              gE1bDone  = false;
 uint32_t          gMaxDisp  = 0u;
 uint32_t          gMaxDpp   = 0u;
+uint32_t          gMinDisp  = 0u;
+uint32_t          gMinDpp   = 0u;
+uint32_t          gReqDispKhz       = 0u;
+uint32_t          gReqDppKhz        = 0u;
+uint32_t          gBootDispFloorKhz = 0u;
+uint32_t          gBootDppFloorKhz  = 0u;
 HoldCtl           gHold     = { kHsIdle, &gOwner, {}, 0u, 0u };
 constexpr uint32_t kMaxClockPipes = 4u;
 uint32_t          gPipeDispFloorKhz[kMaxClockPipes] = {};
@@ -44,6 +50,13 @@ void clamp_to_active_pipe_floors(uint32_t &dispClkKhz, uint32_t &dppClkKhz) {
         const uint32_t fDpp  = __atomic_load_n(&gPipeDppFloorKhz[i], __ATOMIC_ACQUIRE);
         if (fDisp > dispClkKhz) dispClkKhz = fDisp;
         if (fDpp > dppClkKhz) dppClkKhz = fDpp;
+    }
+}
+
+void snapshot_active_pipe_floors(uint32_t dispOut[kMaxClockPipes], uint32_t dppOut[kMaxClockPipes]) {
+    for (uint32_t i = 0u; i < kMaxClockPipes; ++i) {
+        dispOut[i] = __atomic_load_n(&gPipeDispFloorKhz[i], __ATOMIC_ACQUIRE);
+        dppOut[i]  = __atomic_load_n(&gPipeDppFloorKhz[i], __ATOMIC_ACQUIRE);
     }
 }
 
@@ -93,6 +106,26 @@ uint32_t read_boot_level_arg() {
     uint32_t val = 0u;
     if (!PE_parse_boot_argn("garnet-dalsmc", &val, sizeof(val))) return 4u;
     return (val >= 1u && val <= 4u) ? val : 0u;
+}
+
+bool read_dispclk_lower_enabled() {
+    uint32_t val = 1u;
+    const bool present = PE_parse_boot_argn("garnet-dispclk-lower", &val, sizeof(val));
+    return dispclk_lower_boot_enabled(present, val);
+}
+
+// Capture boot/VBIOS live DFS clocks once under SmuSeq before our first hard-min raise
+// so lowering never drops below an unrecorded UEFI GOP primary pipe's floor.
+void capture_boot_floor_locked(const DeviceContext &dev, uint32_t capDispMhz, uint32_t capDppMhz) {
+    if (gBootDispFloorKhz != 0u && gBootDppFloorKhz != 0u) return;
+    Decoded boot {};
+    if (!read_display_clocks(dev, &boot) || !boot.ok) return;
+    uint32_t bd = boot.dispKhz;
+    uint32_t bp = boot.dppKhz;
+    if (capDispMhz > 0u && bd > capDispMhz * 1000u) bd = capDispMhz * 1000u;
+    if (capDppMhz > 0u && bp > capDppMhz * 1000u)   bp = capDppMhz * 1000u;
+    if (gBootDispFloorKhz == 0u && bd > 0u) gBootDispFloorKhz = bd;
+    if (gBootDppFloorKhz == 0u && bp > 0u)  gBootDppFloorKhz  = bp;
 }
 
 bool native_gate_ready() {
@@ -398,6 +431,7 @@ kern_return_t probe_clk_max_mhz_locked(const DeviceContext &dev, uint32_t clkId,
         return kIOReturnError;
     }
     uint32_t maxMhz = 0u;
+    uint32_t minMhz = 0u;
     for (uint32_t idx = 0u; idx < count; ++idx) {
         DalMsg lm {};
         const kern_return_t lrc = raw_send_locked(
@@ -407,12 +441,18 @@ kern_return_t probe_clk_max_mhz_locked(const DeviceContext &dev, uint32_t clkId,
         }
         const uint32_t mhz = level_mhz(lm.arg);
         if (mhz > maxMhz) maxMhz = mhz;
+        if (mhz >= 100u && (minMhz == 0u || mhz < minMhz)) minMhz = mhz;
     }
     if (maxMhz == 0u || maxMhz > 10000u) {
         return kIOReturnError;
     }
-    if (clkId == kClkDispclk) gMaxDisp = maxMhz;
-    else if (clkId == kClkDppclk) gMaxDpp = maxMhz;
+    if (clkId == kClkDispclk) {
+        gMaxDisp = maxMhz;
+        if (minMhz > 0u) gMinDisp = minMhz;
+    } else if (clkId == kClkDppclk) {
+        gMaxDpp = maxMhz;
+        if (minMhz > 0u) gMinDpp = minMhz;
+    }
     if (gMaxDisp > 0u && gMaxDpp > 0u) gE1bDone = true;
     *maxMhzOut = maxMhz;
     return kIOReturnSuccess;
@@ -430,6 +470,24 @@ bool dal_busy() {
 
 bool smu_dal_clocks_enabled() {
     return read_boot_level_arg() >= 4u;
+}
+
+bool smu_dal_dispclk_lower_enabled() {
+    return read_dispclk_lower_enabled();
+}
+
+bool smu_dal_requested_display_clocks(uint32_t *dispKhzOut, uint32_t *dppKhzOut) {
+    const uint32_t disp = __atomic_load_n(&gReqDispKhz, __ATOMIC_ACQUIRE);
+    const uint32_t dpp  = __atomic_load_n(&gReqDppKhz, __ATOMIC_ACQUIRE);
+    if (dispKhzOut) *dispKhzOut = disp;
+    if (dppKhzOut)  *dppKhzOut  = dpp;
+    return disp > 0u && dpp > 0u;
+}
+
+bool smu_dal_requested_clocks_satisfy(uint32_t dispClkKhz, uint32_t dppClkKhz) {
+    const uint32_t reqDisp = __atomic_load_n(&gReqDispKhz, __ATOMIC_ACQUIRE);
+    const uint32_t reqDpp  = __atomic_load_n(&gReqDppKhz, __ATOMIC_ACQUIRE);
+    return raise_skip_allowed(reqDisp, reqDpp, dispClkKhz, dppClkKhz);
 }
 
 kern_return_t smu_dal_query_clock_max_khz(const DeviceContext &dev, uint32_t clkId,
@@ -454,6 +512,7 @@ kern_return_t smu_dal_query_clock_max_khz(const DeviceContext &dev, uint32_t clk
     const uint64_t deadlineUs = now_us() + kSnapshotDeadlineUs;
     const kern_return_t rc = probe_clk_max_mhz_locked(dev, clkId, deadlineUs, &maxMhz);
     if (rc == kIOReturnSuccess) {
+        capture_boot_floor_locked(dev, gMaxDisp, gMaxDpp);
         *maxKhzOut = maxMhz * 1000u;
     }
     return rc;
@@ -514,11 +573,20 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
         return kIOReturnUnsupported;
     }
 
-    // DCN 4.01 clk_mgr order: raise DISPCLK (clk 6) before DPPCLK (clk 7).
+    capture_boot_floor_locked(dev, capDispMhz, capDppMhz);
+
+    // DCN 4.01 clk_mgr order: raise DISPCLK (clk 6) before DPPCLK (clk 7); when relaxing
+    // below our last SMU-requested hard-min, lower DPPCLK (clk 7) before DISPCLK (clk 6).
     // Never latch experiment-only gLatched on a runtime modeset timeout so transient
     // PMFW busy windows cannot permanently brick future DP/HDMI modesets for the boot.
-    const uint32_t clks[2] = { kClkDispclk, kClkDppclk };
-    const uint32_t reqMhz[2] = { dispMhz, dppMhz };
+    const uint32_t prevReqDispKhz = __atomic_load_n(&gReqDispKhz, __ATOMIC_ACQUIRE);
+    const uint32_t prevReqDppKhz  = __atomic_load_n(&gReqDppKhz, __ATOMIC_ACQUIRE);
+    const bool loweringOrder = (prevReqDispKhz > 0u && dispMhz * 1000u < prevReqDispKhz) ||
+                               (prevReqDppKhz > 0u && dppMhz * 1000u < prevReqDppKhz);
+    const uint32_t clks[2]   = { loweringOrder ? kClkDppclk : kClkDispclk,
+                                 loweringOrder ? kClkDispclk : kClkDppclk };
+    const uint32_t reqMhz[2] = { loweringOrder ? dppMhz : dispMhz,
+                                 loweringOrder ? dispMhz : dppMhz };
     for (uint32_t i = 0u; i < 2u; ++i) {
         DalMsg m {};
         const kern_return_t rc = raw_send_locked(
@@ -533,6 +601,15 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
                     clks[i], reqMhz[i], m.preResp, m.resp, resp_name(m.resp));
             return rc;
         }
+        if (loweringOrder) {
+            // Fail-closed: record a lowered hard-min immediately on PMFW ACK so a later
+            // raise can never skip against a stale higher value.
+            if (clks[i] == kClkDispclk) {
+                __atomic_store_n(&gReqDispKhz, reqMhz[i] * 1000u, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&gReqDppKhz, reqMhz[i] * 1000u, __ATOMIC_RELEASE);
+            }
+        }
     }
 
     const uint32_t wantMask = (1u << kClkDispclk) | (1u << kClkDppclk);
@@ -546,6 +623,8 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
             Decoded afterTo {};
             if (read_display_clocks(dev, &afterTo) &&
                 afterTo.dispKhz >= dispClkKhz && afterTo.dppKhz >= dppClkKhz) {
+                __atomic_store_n(&gReqDispKhz, dispMhz * 1000u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gReqDppKhz, dppMhz * 1000u, __ATOMIC_RELEASE);
                 if (afterOut) *afterOut = afterTo;
                 DAL_LOG("set_clocks: ReturnHardMinStatus timeout but live DFS satisfied disp=%u dpp=%u kHz",
                         afterTo.dispKhz, afterTo.dppKhz);
@@ -565,11 +644,130 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
         ++hmPollIter;
     }
 
+    __atomic_store_n(&gReqDispKhz, dispMhz * 1000u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gReqDppKhz, dppMhz * 1000u, __ATOMIC_RELEASE);
     Decoded after {};
     (void)read_display_clocks(dev, &after);
     if (afterOut) *afterOut = after;
     DAL_LOG("set_clocks: disp=%u dpp=%u MHz -> actual disp=%u dpp=%u kHz",
             dispMhz, dppMhz, after.dispKhz, after.dppKhz);
+    return kIOReturnSuccess;
+}
+
+kern_return_t smu_dal_lower_display_clocks_to_floors(const DeviceContext &dev,
+                                                     uint32_t maxDispKhz,
+                                                     uint32_t maxDppKhz,
+                                                     Decoded *afterOut) {
+    if (afterOut) *afterOut = Decoded {};
+    if (ml_at_interrupt_context()) return kIOReturnNotPermitted;
+    if (!dev.smuOnline) return kIOReturnNotReady;
+    if (!smu_dal_clocks_enabled()) {
+        DAL_LOG("lower_clocks: refused (garnet-dalsmc=0)");
+        return kIOReturnNotPermitted;
+    }
+    if (!smu_dal_dispclk_lower_enabled()) {
+        return kIOReturnNotPermitted;
+    }
+    if (rdna4dcn::displayTransitionBusy()) {
+        return kIOReturnBusy;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+    if (rdna4dcn::displayTransitionBusy()) return kIOReturnBusy;
+
+    const uint64_t deadlineUs = now_us() + kHardminPollUs;
+    uint32_t capDispMhz = maxDispKhz / 1000u;
+    uint32_t capDppMhz  = maxDppKhz / 1000u;
+    if (capDispMhz == 0u) capDispMhz = gMaxDisp;
+    if (capDppMhz == 0u)  capDppMhz  = gMaxDpp;
+    if (capDispMhz == 0u) {
+        const kern_return_t qrc = probe_clk_max_mhz_locked(dev, kClkDispclk, deadlineUs, &capDispMhz);
+        if (qrc != kIOReturnSuccess) return qrc;
+    }
+    if (capDppMhz == 0u) {
+        const kern_return_t qrc = probe_clk_max_mhz_locked(dev, kClkDppclk, deadlineUs, &capDppMhz);
+        if (qrc != kIOReturnSuccess) return qrc;
+    }
+
+    uint32_t pipesDisp[kMaxClockPipes] = {};
+    uint32_t pipesDpp[kMaxClockPipes]  = {};
+    snapshot_active_pipe_floors(pipesDisp, pipesDpp);
+
+    const uint32_t reqDispKhz = __atomic_load_n(&gReqDispKhz, __ATOMIC_ACQUIRE);
+    const uint32_t reqDppKhz  = __atomic_load_n(&gReqDppKhz, __ATOMIC_ACQUIRE);
+    LowerPlan plan = plan_display_clock_lower(
+        reqDispKhz, reqDppKhz, pipesDisp, pipesDpp,
+        gBootDispFloorKhz, gBootDppFloorKhz, gMinDisp, gMinDpp);
+    if (capDispMhz > 0u && plan.targetDispMhz > capDispMhz) plan.targetDispMhz = capDispMhz;
+    if (capDppMhz > 0u && plan.targetDppMhz > capDppMhz)   plan.targetDppMhz  = capDppMhz;
+    const uint32_t reqDispMhz = reqDispKhz / 1000u;
+    const uint32_t reqDppMhz  = reqDppKhz / 1000u;
+    plan.lowerDisp = (reqDispMhz > 0u) && (plan.targetDispMhz < reqDispMhz);
+    plan.lowerDpp  = (reqDppMhz > 0u) && (plan.targetDppMhz < reqDppMhz);
+    if (!plan.lowerDpp && !plan.lowerDisp) {
+        if (afterOut) (void)read_display_clocks(dev, afterOut);
+        return kIOReturnSuccess;
+    }
+
+    // DCN 4.01 clk_mgr lowering order: lower DPPCLK (clk 7) BEFORE DISPCLK (clk 6).
+    // Skipping Linux's pre-lower per-pipe DPP DTO reprogramming is valid specifically
+    // because Garnet enforces unity DPP DTOs (kDppClkDtoUnit = 0x00ff00ff) on every pipe.
+    uint32_t wantMask = 0u;
+    if (plan.lowerDpp) {
+        DalMsg m {};
+        const kern_return_t rc = raw_send_locked(
+            dev, kMsgSetHardMinByFreq, param_hardmin(kClkDppclk, plan.targetDppMhz), deadlineUs, m);
+        if (rc != kIOReturnSuccess) {
+            DAL_LOG("lower_clocks: DPPCLK=%u MHz failed rc=0x%x resp=0x%x (%s)",
+                    plan.targetDppMhz, static_cast<unsigned>(rc), m.resp, resp_name(m.resp));
+            return rc;
+        }
+        __atomic_store_n(&gReqDppKhz, plan.targetDppMhz * 1000u, __ATOMIC_RELEASE);
+        wantMask |= (1u << kClkDppclk);
+    }
+    if (plan.lowerDisp) {
+        DalMsg m {};
+        const kern_return_t rc = raw_send_locked(
+            dev, kMsgSetHardMinByFreq, param_hardmin(kClkDispclk, plan.targetDispMhz), deadlineUs, m);
+        if (rc != kIOReturnSuccess) {
+            DAL_LOG("lower_clocks: DISPCLK=%u MHz failed rc=0x%x resp=0x%x (%s)",
+                    plan.targetDispMhz, static_cast<unsigned>(rc), m.resp, resp_name(m.resp));
+            return rc;
+        }
+        __atomic_store_n(&gReqDispKhz, plan.targetDispMhz * 1000u, __ATOMIC_RELEASE);
+        wantMask |= (1u << kClkDispclk);
+    }
+
+    const uint64_t pollStart = now_us();
+    constexpr uint64_t kLowerClocksPollUs = 200000ull;
+    uint32_t hmPollIter = 0u;
+    while (wantMask != 0u && now_us() - pollStart < kLowerClocksPollUs) {
+        DalMsg pm {};
+        const kern_return_t prc = raw_send_locked(dev, kMsgReturnHardMinStatus, 0u, deadlineUs, pm);
+        if (prc != kIOReturnSuccess) break;
+        if ((pm.arg & wantMask) == wantMask) break;
+        if (hmPollIter < 20u) {
+            IODelay(50u);
+        } else {
+            IOSleep(2u);
+        }
+        ++hmPollIter;
+    }
+
+    Decoded after {};
+    (void)read_display_clocks(dev, &after);
+    if (afterOut) *afterOut = after;
+    DAL_LOG("lower_clocks: req dpp=%u disp=%u MHz (prev=%u/%u) -> actual disp=%u dpp=%u kHz",
+            plan.lowerDpp ? plan.targetDppMhz : reqDppMhz,
+            plan.lowerDisp ? plan.targetDispMhz : reqDispMhz,
+            reqDppMhz, reqDispMhz, after.dispKhz, after.dppKhz);
     return kIOReturnSuccess;
 }
 
@@ -614,6 +812,10 @@ void smu_dal_reset_pipe_display_clocks() {
         __atomic_store_n(&gPipeDispFloorKhz[i], 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gPipeDppFloorKhz[i], 0u, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&gReqDispKhz, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gReqDppKhz, 0u, __ATOMIC_RELEASE);
+    gBootDispFloorKhz = 0u;
+    gBootDppFloorKhz  = 0u;
 }
 
 kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out) {

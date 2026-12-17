@@ -20,6 +20,7 @@
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
+#include "amd/smu_dal.h"
 #include "dcn/dcn.hpp"
 
 namespace {
@@ -111,6 +112,7 @@ IOReturn GarnetDriver::ensureAwakeForDisplay() {
     const bool wasSuspended = runPm.suspended;
     const IOReturn rc = amdgpu::runpm_ensure_awake(runPm);
     if (wasSuspended && rc == kIOReturnSuccess) {
+        amdgpu::smu_dal_reset_pipe_display_clocks();
         rdna4dcn::s3ResetHwIrqCache(this);
     }
     return rc;
@@ -757,6 +759,7 @@ IOReturn GarnetDriver::performS3Resume() {
     // the userspace submission barrier so 4K@160Hz cold-bringup runs free of GPU/UMQ
     // memory-fabric contention (userspace waiters sleep cleanly in ScopedPmAccess until
     // n1c_pm_resume_open() wakes them immediately below).
+    amdgpu::smu_dal_reset_pipe_display_clocks();
     rdna4dcn::s3ResetHwIrqCache(this);
     garnet_primary_fb_resume_system_transitions();
     rdna4dcn::dmubHandoffPrepareS3Resume();
