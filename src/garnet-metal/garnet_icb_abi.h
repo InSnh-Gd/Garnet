@@ -1,5 +1,5 @@
 // Shared binary ABI between GarnetMetal (C/ObjC), GPU compute expander SPIR-V,
-// and garnetxlate / metal2vulkan (Rust) for GPU-visible Indirect Command Buffers.
+// and garnet-m2vrt / metal2vulkan (Rust) for GPU-visible Indirect Command Buffers.
 #ifndef RDNA4_ICB_ABI_H
 #define RDNA4_ICB_ABI_H
 

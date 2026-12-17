@@ -35,7 +35,7 @@ enum {
     RDNA4CNT_DESC_OOM = 2,
 };
 
-// Max supported vertex amplification count is 1 until garnetxlate lowers
+// Max supported vertex amplification count is 1 until garnet-m2vrt lowers
 // [[amplification_id]]/[[amplification_count]] for count > 1 and Vulkan multiview
 // is enabled in the backend; raise once translator and multiview support are verified.
 #define RDNA4AMP_MAX_SUPPORTED_COUNT UINT32_C(1)

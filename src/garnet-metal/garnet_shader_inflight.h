@@ -1,9 +1,9 @@
-// garnet_xlate_inflight.h - In-flight shader translation coalescer.
+// garnet_shader_inflight.h - In-flight shader translation coalescer.
 // Deduplicates concurrent translations of the same cache key so async compile
 // threads (Blender Cycles, games, WindowServer) wait on one leader instead of
 // spawning duplicate 64 MiB worker stacks and running redundant Rust compiles.
-#ifndef GARNET_XLATE_INFLIGHT_H
-#define GARNET_XLATE_INFLIGHT_H
+#ifndef GARNET_SHADER_INFLIGHT_H
+#define GARNET_SHADER_INFLIGHT_H
 
 #include <errno.h>
 #include <pthread.h>
@@ -193,4 +193,4 @@ static inline void garnet_xlate_inflight_finish(garnet_xlate_inflight_t *t,
     pthread_mutex_unlock(&t->mu);
 }
 
-#endif /* GARNET_XLATE_INFLIGHT_H */
+#endif /* GARNET_SHADER_INFLIGHT_H */

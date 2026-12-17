@@ -13,7 +13,7 @@
 #include "garnet_devcaps.h"
 
 // =================================================================================================
-// 1. Locked C ABI shared with garnetxlate (0078) for GFX-ring emulated Object+Mesh
+// 1. Locked C ABI shared with garnet-m2vrt (0078) for GFX-ring emulated Object+Mesh
 // =================================================================================================
 
 #ifndef GARNETX_CAP_MESH_EMULATED_PAYLOAD

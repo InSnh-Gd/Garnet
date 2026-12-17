@@ -1,11 +1,11 @@
 /*
- * garnet_spvrefl.h - Compatibility shim delegating to core/gm_shader_xlate.h.
+ * garnet_spvrefl.h - Compatibility shim delegating to core/gm_shader_cache.h.
  */
 #ifndef GARNET_SPVREFL_H
 #define GARNET_SPVREFL_H
 #define RDNA4_SPVREFL_H
 
-#include "core/gm_shader_xlate.h"
+#include "core/gm_shader_cache.h"
 
 #define RDNA4S_MAX_ID_BOUND (8u * 1024u * 1024u)
 #define RDNA4S_MAXSET                  GM_SPV_MAXSET

@@ -1393,7 +1393,7 @@ static inline int rdna4j_skip_value(rdna4j_cur_t *cur, unsigned depth) {
     return 0;
 }
 
-// Parse garnetx_list_exported_symbols JSON array (`["sym1","sym2"]`) into `out`.
+// Parse exported-symbols JSON array (`["sym1","sym2"]`) into `out`.
 static inline rdna4dl_status_t rdna4dl_parse_symbols_json(const char *json, size_t len,
                                                           rdna4dl_container_t *out) {
     if (!json || len == 0 || !out) return RDNA4DL_ERR_INVALID;
@@ -1594,7 +1594,7 @@ static inline rdna4vft_status_t rdna4vft_parse_vft_object(rdna4j_cur_t *cur,
     return RDNA4VFT_OK;
 }
 
-// Parse top-level garnetxlate reflection JSON (extracting optional `"visible_function_tables"`).
+// Parse top-level garnet-m2vrt reflection JSON (extracting optional `"visible_function_tables"`).
 // When `"visible_function_tables"` is absent or null, returns RDNA4VFT_OK with `out->present == 0`.
 static inline rdna4vft_status_t rdna4vft_parse_reflection_json(const char *json, size_t len,
                                                                rdna4vft_reflection_t *out) {

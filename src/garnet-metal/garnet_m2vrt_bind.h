@@ -1,10 +1,7 @@
 /*
- * garnet_m2vrt_bind.h - Unified metal2vulkan-runtime C11 descriptor-binding,
- * Set-1 bindless slot allocation, push-constant/argument-table packing, and
- * shader metadata reflection bridge for GarnetMetal.
- *
- * Replaces the retired garnet_xlate_v4.h, garnet_xlate_v4_bind.h, and
- * garnet_xlate_v5.h headers as part of the v0.3.0 garnet-m2vrt cutover.
+ * garnet_m2vrt_bind.h - Unified metal2vulkan-runtime C11 ABI v2 shader/pipeline
+ * binding, Set-1 bindless slot allocation, push-constant/argument-table packing,
+ * and shader metadata reflection bridge for GarnetMetal.
  */
 #ifndef GARNET_M2VRT_BIND_H
 #define GARNET_M2VRT_BIND_H
@@ -28,7 +25,7 @@
 
 #include "garnet_m2vrt.h"
 #include "garnet_m2vrt_loader.h"
-#include "core/gm_shader_xlate.h"
+#include "core/gm_shader_cache.h"
 
 /* ============================================================================
  * Runtime Feature Bits, Stage Interface & Descriptor Binding Plans
@@ -61,7 +58,7 @@
 #define RDNA4X_V4_HEAP_BINDING_STORAGE_TEXEL_BUFS 6u
 #define RDNA4X_V4_HEAP_BINDING_COUNT              7u
 
-/* Feature flags matching GARNETX_V4_FEAT_* (0..41). */
+/* Feature flags matching GM2VRT_SHADER_FEAT_* (0..61). */
 #define RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS         (UINT64_C(1) << 0)
 #define RDNA4X_V4_FEAT_SHADER_INT64                  (UINT64_C(1) << 1)
 #define RDNA4X_V4_FEAT_SHADER_FLOAT16                (UINT64_C(1) << 2)
@@ -222,7 +219,7 @@ typedef struct {
     size_t air_len;
 } rdna4x_v4_linked_t;
 
-typedef struct GarnetxV4Module rdna4x_v4_module_t;
+typedef struct gm2vrt_air_module rdna4x_v4_module_t;
 
 typedef struct {
     const uint8_t *symbol;
@@ -290,7 +287,7 @@ typedef struct {
     size_t          tg_count;
 } rdna4x_v4_dispatch_spec_t;
 
-/* Dynamic symbol table for libgarnetxlate.dylib (ABI v4). */
+/* Dynamic shader/AIR/descriptor/RT symbol table for libgarnet_m2vrt.dylib (GM2VRT_ABI_VERSION == 2). */
 typedef struct {
     void *dl;
     uint32_t (*abi_version)(void);
@@ -324,41 +321,44 @@ static inline int rdna4x_v4_xlib_load(rdna4x_v4_xlib *x, const char *path, char 
         return -1;
     }
     x->dl = h;
-    *(void **)&x->abi_version = dlsym(h, "garnetx_abi_version");
-    *(void **)&x->freep = dlsym(h, "garnetx_free");
-    *(void **)&x->profile_fingerprint = dlsym(h, "garnetx_v4_profile_fingerprint");
-    *(void **)&x->inspect_air = dlsym(h, "garnetx_v4_inspect_air");
-    *(void **)&x->translate_stage = dlsym(h, "garnetx_v4_translate_stage");
-    *(void **)&x->translate_matmul2d = dlsym(h, "garnetx_v4_translate_matmul2d");
-    *(void **)&x->translate_render = dlsym(h, "garnetx_v4_translate_render");
-    *(void **)&x->translate_render_linked = dlsym(h, "garnetx_v4_translate_render_linked");
-    *(void **)&x->specialize_spirv = dlsym(h, "garnetx_v4_specialize_spirv");
-    *(void **)&x->texture_word = dlsym(h, "garnetx_v4_texture_word");
-    *(void **)&x->bicubic_texels = dlsym(h, "garnetx_v4_bicubic_texels");
-    *(void **)&x->int_channels = dlsym(h, "garnetx_v4_int_channels");
-    *(void **)&x->sampler_word = dlsym(h, "garnetx_v4_sampler_word");
-    *(void **)&x->rt_pipeline_profile = dlsym(h, "garnetx_v4_rt_pipeline_profile");
-    *(void **)&x->lower_rt_raygen = dlsym(h, "garnetx_v4_lower_rt_raygen");
-    *(void **)&x->lower_rt_stage = dlsym(h, "garnetx_v4_lower_rt_stage");
-    *(void **)&x->module_create = dlsym(h, "garnetx_v4_module_create");
-    *(void **)&x->module_destroy = dlsym(h, "garnetx_v4_module_destroy");
-    *(void **)&x->translate_stage_modules = dlsym(h, "garnetx_v4_translate_stage_modules");
-    *(void **)&x->translate_render_modules = dlsym(h, "garnetx_v4_translate_render_modules");
+    *(void **)&x->abi_version = dlsym(h, "gm2vrt_abi_version");
+    *(void **)&x->freep = dlsym(h, "gm2vrt_bytes_free");
+    *(void **)&x->profile_fingerprint = dlsym(h, "gm2vrt_shader_profile_fingerprint");
+    *(void **)&x->inspect_air = dlsym(h, "gm2vrt_shader_inspect_air");
+    *(void **)&x->translate_stage = dlsym(h, "gm2vrt_shader_translate_stage");
+    *(void **)&x->translate_matmul2d = dlsym(h, "gm2vrt_shader_translate_matmul2d");
+    *(void **)&x->translate_render = dlsym(h, "gm2vrt_shader_translate_render");
+    *(void **)&x->translate_render_linked = dlsym(h, "gm2vrt_shader_translate_render_linked");
+    *(void **)&x->specialize_spirv = dlsym(h, "gm2vrt_shader_specialize_spirv");
+    *(void **)&x->texture_word = dlsym(h, "gm2vrt_desc_texture_word");
+    *(void **)&x->bicubic_texels = dlsym(h, "gm2vrt_desc_bicubic_texels");
+    *(void **)&x->int_channels = dlsym(h, "gm2vrt_desc_int_channels");
+    *(void **)&x->sampler_word = dlsym(h, "gm2vrt_desc_sampler_word");
+    *(void **)&x->rt_pipeline_profile = dlsym(h, "gm2vrt_rt_pipeline_profile");
+    *(void **)&x->lower_rt_raygen = dlsym(h, "gm2vrt_rt_lower_raygen");
+    *(void **)&x->lower_rt_stage = dlsym(h, "gm2vrt_rt_lower_stage");
+    *(void **)&x->module_create = dlsym(h, "gm2vrt_air_module_create");
+    *(void **)&x->module_destroy = dlsym(h, "gm2vrt_air_module_destroy");
+    *(void **)&x->translate_stage_modules = dlsym(h, "gm2vrt_shader_translate_stage_modules");
+    *(void **)&x->translate_render_modules = dlsym(h, "gm2vrt_shader_translate_render_modules");
 
     if (!x->abi_version || !x->freep || !x->profile_fingerprint || !x->inspect_air ||
         !x->translate_stage || !x->translate_render || !x->specialize_spirv ||
         !x->texture_word || !x->sampler_word) {
-        if (err && err_len) snprintf(err, err_len, "missing required ABI v4 symbol");
+        if (err && err_len) snprintf(err, err_len, "missing required gm2vrt ABI v2 symbol");
         return -1;
     }
-    if (x->abi_version() != RDNA4X_V4_ABI_VERSION) {
-        if (err && err_len) snprintf(err, err_len, "ABI version mismatch: got %u", x->abi_version());
+    if (x->abi_version() != GM2VRT_ABI_VERSION) {
+        if (err && err_len) {
+            snprintf(err, err_len, "gm2vrt ABI version mismatch: expected %u got %u",
+                     GM2VRT_ABI_VERSION, x->abi_version());
+        }
         return -1;
     }
     return 0;
 }
 
-/* Inline pure-C helpers expected by garnet_xlate_v4_bind.h and native tests. */
+/* Inline pure-C helpers used by descriptor binding and native tests. */
 static inline uint64_t rdna4x_v4_encode_resource_id(uint32_t slot, uint32_t word) {
     if (slot == 0u) return 0ull;
     return (((uint64_t)word) << 32u) | (uint64_t)slot;
@@ -789,18 +789,18 @@ static inline int rdna4x_v4_arg_bump_alloc(
     return 1;
 }
 
-/* Slot classes matching crates/garnetxlate/src/metadata.rs */
+/* Slot classes matching crates/garnet-m2vrt metadata contract */
 #define RDNA4X_V4_SLOT_BUFFER   0u
 #define RDNA4X_V4_SLOT_TEXTURE  1u
 #define RDNA4X_V4_SLOT_SAMPLER  2u
 
-/* Set-0 descriptor binding source kinds matching metadata.rs */
+/* Set-0 descriptor binding source kinds matching crates/garnet-m2vrt metadata */
 #define RDNA4X_V4_SET0_SRC_BUFFER 1u
 #define RDNA4X_V4_SET0_SRC_AS     2u
 #define RDNA4X_V4_SET0_SRC_INPUT  3u
 #define RDNA4X_V4_SET0_SRC_OTHER  4u
 
-/* PushField kind IDs matching crates/garnetxlate/src/metadata.rs */
+/* PushField kind IDs matching crates/garnet-m2vrt metadata */
 #define RDNA4X_V4_PF_UNKNOWN             0u
 #define RDNA4X_V4_PF_ARG_TABLE_ADDR      1u
 #define RDNA4X_V4_PF_SLOT_GUEST_BASE     2u
@@ -841,7 +841,7 @@ static inline int rdna4x_v4_arg_bump_alloc(
 #define RDNA4X_VK_PIPELINE_CREATE_2_RT_ALLOW_MLAS_AMDX               (UINT64_C(1) << 47)
 #define RDNA4X_VK_STYPE_PD_MLAS_FEATURES_AMDX                        1000648000u
 
-/* Extended SpecKey kind IDs (0..9 match rdna4x_v4_spec_key_kind_t in garnet_xlate_v4.h). */
+/* Extended SpecKey kind IDs (0..9 match rdna4x_v4_spec_key_kind_t above). */
 #define RDNA4X_V4_SPEC_SAMPLE_COUNT      10u
 #define RDNA4X_V4_SPEC_AMP_COUNT         11u
 #define RDNA4X_V4_SPEC_SPARSE_TEXTURE    12u
@@ -1585,7 +1585,7 @@ static inline void rdna4x_v4_pack_stage_in_region(
     memcpy(out, w, sizeof w);
 }
 
-/* Pure-C fallback for garnetx_v4_int_channels (matches metal2vulkan::metal::format::integer_channels_word). */
+/* Pure-C fallback for gm2vrt_desc_int_channels (matches metal2vulkan::metal::format::integer_channels_word). */
 static inline uint32_t rdna4x_v4_int_channels_fallback(uint32_t mtlPixelFormat) {
     switch (mtlPixelFormat) {
     /* 8-bit integer formats: R8/RG8/RGB8/RGBA8/RGBX8 Uint/Sint -> (32 - 8) = 24 per channel. */
@@ -1604,7 +1604,7 @@ static inline uint32_t rdna4x_v4_int_channels_fallback(uint32_t mtlPixelFormat) 
     }
 }
 
-/* Pure-C fallback for garnetx_v4_bicubic_texels (matches metal2vulkan::metal::format::bicubic_texels_word).
+/* Pure-C fallback for gm2vrt_desc_bicubic_texels (matches metal2vulkan::metal::format::bicubic_texels_word).
  * Returns RDNA4X_V4_BICUBIC_TEXELS_UNBOUND when mtlPixelFormat == 0, or 0 for unsupported/sRGB/invalid swizzle. */
 static inline uint32_t rdna4x_v4_bicubic_texels_fallback(uint32_t mtlPixelFormat, uint32_t swzPacked) {
     if (mtlPixelFormat == 0u) return RDNA4X_V4_BICUBIC_TEXELS_UNBOUND;
@@ -2585,7 +2585,7 @@ extern "C" {
 #define RDNA4X_V5_EXRANGE_BGRA10  2u
 #define RDNA4X_V5_EXRANGE_PLANES  3u
 
-/* Wire-ABI C structs (must match crates/garnetxlate/garnetxlate.h byte-for-byte). */
+/* Wire-ABI C structs (must match crates/garnet-m2vrt byte-for-byte). */
 
 typedef struct {
     uint32_t struct_size;
@@ -2784,23 +2784,23 @@ typedef struct {
                           uint8_t *out_sha256, char *err, size_t err_len);
 } rdna4x_v5_xlib;
 
-/* Load optional ABI v5 functions from an already-opened ABI v4 library handle.
- * Returns 1 if ABI v5 is available, 0 cleanly when running against a v4-only dylib. */
+/* Load pipeline-variant compiler symbols from an already-opened libgarnet_m2vrt handle
+ * (GM2VRT_ABI_VERSION == 2). Returns 1 if available, 0 otherwise. */
 static inline int rdna4x_v5_xlib_load(rdna4x_v5_xlib *x5, const rdna4x_v4_xlib *x4) {
     if (!x5) return 0;
     memset(x5, 0, sizeof(*x5));
     if (!x4 || !x4->dl) return 0;
-    *(void **)&x5->v5_abi_version = dlsym(x4->dl, "garnetx_v5_abi_version");
-    if (!x5->v5_abi_version || x5->v5_abi_version() != RDNA4X_V5_ABI_VERSION) {
+    *(void **)&x5->v5_abi_version = dlsym(x4->dl, "gm2vrt_abi_version");
+    if (!x5->v5_abi_version || x5->v5_abi_version() != GM2VRT_ABI_VERSION) {
         memset(x5, 0, sizeof(*x5));
         return 0;
     }
-    *(void **)&x5->profile_fingerprint = dlsym(x4->dl, "garnetx_v5_profile_fingerprint");
-    *(void **)&x5->compile_compute     = dlsym(x4->dl, "garnetx_v5_compile_compute");
-    *(void **)&x5->compile_tile        = dlsym(x4->dl, "garnetx_v5_compile_tile");
-    *(void **)&x5->compile_render      = dlsym(x4->dl, "garnetx_v5_compile_render");
-    *(void **)&x5->compile_mesh        = dlsym(x4->dl, "garnetx_v5_compile_mesh");
-    *(void **)&x5->variant_digest      = dlsym(x4->dl, "garnetx_v5_variant_digest");
+    *(void **)&x5->profile_fingerprint = dlsym(x4->dl, "gm2vrt_pipeline_profile_fingerprint");
+    *(void **)&x5->compile_compute     = dlsym(x4->dl, "gm2vrt_pipeline_compile_compute");
+    *(void **)&x5->compile_tile        = dlsym(x4->dl, "gm2vrt_pipeline_compile_tile");
+    *(void **)&x5->compile_render      = dlsym(x4->dl, "gm2vrt_pipeline_compile_render");
+    *(void **)&x5->compile_mesh        = dlsym(x4->dl, "gm2vrt_pipeline_compile_mesh");
+    *(void **)&x5->variant_digest      = dlsym(x4->dl, "gm2vrt_pipeline_variant_digest");
     if (!x5->profile_fingerprint || !x5->compile_compute || !x5->compile_tile ||
         !x5->compile_render || !x5->compile_mesh || !x5->variant_digest) {
         memset(x5, 0, sizeof(*x5));

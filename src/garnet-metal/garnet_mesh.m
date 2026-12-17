@@ -156,7 +156,7 @@ enum {
 };
 
 // =================================================================================================
-// 1. Lazy VK_EXT_mesh_shader proc loader & garnetxlate mesh/object FFI resolver
+// 1. Lazy VK_EXT_mesh_shader proc loader & garnet-m2vrt mesh/object FFI resolver
 // =================================================================================================
 
 typedef struct {
@@ -335,7 +335,7 @@ static void *rdna4_mesh_v4_worker(void *opaque) {
         &spv, &spvLen, &meta, &metaLen,
         w->err, sizeof w->err);
     if (tr != 0) {
-        if (!w->err[0]) snprintf(w->err, sizeof w->err, "garnetx_v4_translate_stage returned %d", tr);
+        if (!w->err[0]) snprintf(w->err, sizeof w->err, "gm2vrt_shader_translate_stage returned %d", tr);
         rc = RDNA4X_E_REFUSED;
         goto done;
     }
@@ -420,7 +420,7 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
         }
     }
 
-    // 2. Translate in-process via ABI v4 garnetx_v4_translate_stage on a 64 MiB worker stack.
+    // 2. Translate in-process via gm2vrt_shader_translate_stage on a 64 MiB worker stack.
     if (!rdna4x_active()) {
         if (err) *err = rdna4_err(41, [NSString stringWithFormat:@"spvcache miss for %s '%@' and in-process translation is disabled", role, fname]);
         return NO;

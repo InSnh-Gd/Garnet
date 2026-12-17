@@ -1,20 +1,21 @@
 /*
- * gm_shader_xlate.h - ABI v4 libgarnetxlate loader, cached opaque module
- * handles, 64 MiB-stack worker pool & 64-slot coalescer, Seatbelt-safe atomic disk
- * cache & Tier-2 memcache, SPIR-V binary reflection, and WindowServer hot-swap state machine.
+ * gm_shader_cache.h - Pure gm2vrt_* (ABI v2) shader translation coordinator,
+ * cached opaque AIR module handles, 64 MiB-stack worker pool & 64-slot coalescer,
+ * Seatbelt-safe atomic disk cache & Tier-2 memcache, SPIR-V binary reflection,
+ * and WindowServer hot-swap state machine.
  */
-#ifndef GARNET_METAL_CORE_GM_SHADER_XLATE_H
-#define GARNET_METAL_CORE_GM_SHADER_XLATE_H
+#ifndef GARNET_METAL_CORE_GM_SHADER_CACHE_H
+#define GARNET_METAL_CORE_GM_SHADER_CACHE_H
 
 #include "gm_common.h"
-#include "../garnet_xlate_pool.h"
-#include "../garnet_xlate_inflight.h"
+#include "../garnet_shader_pool.h"
+#include "../garnet_shader_inflight.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* ABI v4 contract constants (synced with m2v-v02-v021 crates/garnetxlate/garnetxlate.h). */
+/* Shader cache & metadata contract constants (synced with crates/garnet-m2vrt). */
 #define GM_XLATE_V4_ABI_VERSION          4u
 #define GM_XLATE_WMMA_VERSION            2u
 #define GM_XLATE_V4_KEY_TAG              "rdna4x-v4-m2v02-bindless"
@@ -390,8 +391,110 @@ uint64_t gm_pipecache_save_debounce_ns(size_t blob_bytes);
 int      gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t revision_id,
                                  const char *os_ver, char *out, size_t cap);
 
+/* ---- Shader Cache & Hot-Swap Inline Helpers ---- */
+#define RDNA4X_PATH_MAX      GM_XLATE_PATH_MAX
+#define RDNA4X_MAX_AIR       GM_XLATE_MAX_AIR
+#define RDNA4X_MAX_SPV       (64u * 1024u * 1024u)
+#define RDNA4X_MAX_META      GM_XLATE_MAX_META
+#define RDNA4X_MEMCACHE_CAP  GM_XLATE_MEMCACHE_CAP
+#define RDNA4X_MEMCACHE_DIR  GM_XLATE_MEMCACHE_DIR
+#define RDNA4X_CACHE_CAP     (2048ull * 1024ull * 1024ull)
+#define RDNA4X_EXT_SPV       ".spv"
+#define RDNA4X_EXT_META      ".meta.json"
+#define RDNA4X_OK            0
+#define RDNA4X_E_REFUSED     1
+#define RDNA4X_E_IO          2
+#define RDNA4X_E_CAP         3
+#define RDNA4X_C_PRESENT     1
+
+typedef gm_xlate_memcache_t rdna4x_memcache_t;
+
+static inline void rdna4x_memcache_init(rdna4x_memcache_t *mc, size_t cap) {
+    gm_xlate_memcache_init(mc, cap);
+}
+static inline void rdna4x_memcache_destroy(rdna4x_memcache_t *mc) {
+    gm_xlate_memcache_destroy(mc);
+}
+static inline int rdna4x_memcache_get(rdna4x_memcache_t *mc, const char *sha,
+                                      uint8_t **spv, size_t *spv_len,
+                                      uint8_t **meta, size_t *meta_len,
+                                      char *err, size_t err_cap) {
+    return gm_xlate_memcache_get(mc, sha, spv, spv_len, meta, meta_len, err, err_cap);
+}
+static inline int rdna4x_applies(int is_ws, int admitted, int root_allow,
+                                 int test_inproc, int killed, int env_dirty) {
+    if (killed || env_dirty) return 0;
+    if (is_ws) return 1;
+    if (admitted) return 1;
+    if (root_allow && test_inproc) return 1;
+    return 0;
+}
+static inline int rdna4x_key_ok(const char *key) { return gm_xlate_key_valid(key) ? 1 : 0; }
+static inline int rdna4x_sha_ok(const char *sha) { return gm_xlate_sha_valid(sha) ? 1 : 0; }
+static inline int rdna4x_air_size_ok(size_t n) { return (n >= 4u && n <= RDNA4X_MAX_AIR) ? 1 : 0; }
+static inline int rdna4x_spv_size_ok(size_t n) { return (n >= 20u && (n & 3u) == 0u && n <= RDNA4X_MAX_SPV) ? 1 : 0; }
+static inline int rdna4x_meta_size_ok(size_t n) { return (n >= 2u && n <= RDNA4X_MAX_META) ? 1 : 0; }
+static inline int rdna4x_is_mem_dir(const char *dir) {
+    return (!dir || strcmp(dir, RDNA4X_MEMCACHE_DIR) == 0) ? 1 : 0;
+}
+static inline int rdna4x_write_atomic(const char *path, const void *data, size_t len) {
+    return gm_xlate_write_atomic(path, data, len);
+}
+static inline int rdna4x_select_disk_cache(const char *user_dir, const char *tmp_dir,
+                                           const char *key, char *out_dir, size_t cap) {
+    return gm_xlate_select_disk_cache(user_dir, tmp_dir, "org.garnet.xlate", key, out_dir, cap);
+}
+static inline uint32_t rdna4x_trim_dir(const char *dir, size_t max_bytes) {
+    return gm_xlate_trim_dir(dir, max_bytes, 30ull * 86400ull);
+}
+static inline void rdna4x_hex(char *out, const uint8_t *in, size_t n) {
+    gm_hex_encode(in, n, out);
+}
+
+typedef gm_hotswap_entry_t rdna4hs_entry;
+
+#define RDNA4HS_FALLBACK GM_HS_FALLBACK
+#define RDNA4HS_BUILDING GM_HS_BUILDING
+#define RDNA4HS_SWAPPED  GM_HS_SWAPPED
+#define RDNA4HS_GAVEUP   GM_HS_GAVEUP
+
+static inline void rdna4hs_init(rdna4hs_entry *e, uintptr_t fb, uint64_t now_ns) {
+    if (!e) return;
+    memset(e, 0, sizeof(*e));
+    e->st = GM_HS_FALLBACK;
+    e->created_ns = now_ns;
+    e->last_poll_ns = now_ns;
+    e->poll_interval_ns = UINT64_C(250000000);
+    e->min_age_ns = UINT64_C(500000000);
+    e->meta_grace_ns = UINT64_C(1000000000);
+    atomic_init(&e->refcnt, 0u);
+    atomic_init(&e->active_handle, fb);
+}
+
+static inline int rdna4hs_build_done(rdna4hs_entry *e, int ok, int64_t now_ns) {
+    if (!e || e->st != GM_HS_BUILDING) return 0;
+    e->last_poll_ns = (uint64_t)(now_ns > 0 ? now_ns : 0);
+    if (ok) {
+        e->st = GM_HS_SWAPPED;
+        return 1;
+    }
+    e->st = (e->attempts >= GM_HS_MAX_ATTEMPTS) ? GM_HS_GAVEUP : GM_HS_FALLBACK;
+    return 0;
+}
+
+static inline uintptr_t rdna4hs_load(const _Atomic uintptr_t *slot) {
+    return slot ? atomic_load_explicit(slot, memory_order_acquire) : 0u;
+}
+
+static inline int rdna4hs_install(_Atomic uintptr_t *slot, uintptr_t h) {
+    if (!slot) return 0;
+    uintptr_t expected = 0u;
+    return atomic_compare_exchange_strong_explicit(slot, &expected, h,
+                                                   memory_order_acq_rel, memory_order_acquire) ? 1 : 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* GARNET_METAL_CORE_GM_SHADER_XLATE_H */
+#endif /* GARNET_METAL_CORE_GM_SHADER_CACHE_H */

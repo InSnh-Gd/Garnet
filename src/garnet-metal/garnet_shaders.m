@@ -1,6 +1,6 @@
 /*
- * garnet_shaders.m - Production ObjC ABI shell over core/gm_shader_xlate.
- * Bridges ABI v4 libgarnetxlate dynamic loading, GLCoreIR/GLESIR -> AIR lowering,
+ * garnet_shaders.m - Production ObjC ABI shell over core/gm_shader_cache.
+ * Bridges pure gm2vrt_* (ABI v2) libgarnet_m2vrt dynamic loading, GLCoreIR/GLESIR -> AIR lowering,
  * persistent 64 MiB-stack worker pool, 64-slot coalescer, WindowServer bounded
  * sync-wait recovery, render-pair & matmul2d translation, AIR reflection classes,
  * and dynamic-library/VFT Stage-2 linkage.
@@ -2299,7 +2299,7 @@ static void *gm_xlate_render_pair_job_fn(void *arg) {
             &j->meta, &j->metaLen,
             j->ebuf, sizeof(j->ebuf));
     } else {
-        snprintf(j->ebuf, sizeof(j->ebuf), "garnetx_v4_translate_render unavailable");
+        snprintf(j->ebuf, sizeof(j->ebuf), "gm2vrt_shader_translate_render unavailable");
         j->rc = -1;
     }
     return NULL;
@@ -2970,7 +2970,7 @@ GARNET_INTERNAL BOOL rdna4x_v5_translate_tile_pipeline(id descriptor, id<MTLFunc
     const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
     if (!xl5) {
         if (variantJson.length) {
-            if (err) *err = rdna4_err(42, @"ABI v5 tile VariantKey requires v5 libgarnetxlate");
+            if (err) *err = rdna4_err(42, @"tile VariantKey requires gm2vrt pipeline compiler symbols in libgarnet_m2vrt");
             return NO;
         }
         return gm_v4_translate_stage_cached(tileFn, lctx, spvOut, metaDataOut, NULL, err);
@@ -3277,7 +3277,7 @@ GARNET_INTERNAL BOOL rdna4x_v5_translate_compute_variant(id fn, RDNA4LinkCtx *lc
     const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
     if (!xl5) {
         if (variantJson.length) {
-            rdna4x_translation_error(err, @"ABI v5 compute VariantKey requires v5 libgarnetxlate");
+            rdna4x_translation_error(err, @"compute VariantKey requires gm2vrt pipeline compiler symbols in libgarnet_m2vrt");
             return NO;
         }
         return gm_v4_translate_compute_with_extra_opt(fn, lctx, extraOpts, ":v4-var",

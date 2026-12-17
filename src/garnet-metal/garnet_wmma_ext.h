@@ -4,7 +4,7 @@
  *
  * Uses only standard MTLBuffer bindings and a complete pure-MSL scalar fallback
  * body so Apple MTLCompiler and AIR validation succeed unmodified. On GFX12
- * with RDNA4X_V4_FEAT_SHADER_FLOAT8 (bit 33), libgarnetxlate recognizes the
+ * with RDNA4X_V4_FEAT_SHADER_FLOAT8 (bit 33), libgarnet_m2vrt recognizes the
  * entry signatures below and emits native Tier::BDirect FP8 cooperative-matrix
  * WMMA SPIR-V; without that capability bit, execution falls back safely to the
  * portable scalar implementation.
@@ -65,7 +65,7 @@ inline float garnet_fp8_e5m2_to_f32(uint8_t bits) {
     return as_type<float>(sign | f32_exp | f32_mant);
 }
 
-/* Portable scalar fallback bodies; libgarnetxlate matches entry prefix
+/* Portable scalar fallback bodies; libgarnet_m2vrt matches entry prefix
  * `garnet_fp8_gemm_e4m3` / `garnet_fp8_gemm_e5m2` (optional _nn/_nt/_tn/_tt)
  * and emits native GFX12 Tier::BDirect FP8 WMMA when FEAT_SHADER_FLOAT8 is set. */
 inline void garnet_fp8_gemm_scalar_impl(

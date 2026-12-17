@@ -10,13 +10,12 @@
 #include "garnet_shaders_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_buffer_registry.h"
-#include "garnet_hotswap.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_luma_workgroup.h"
 #include "garnet_indirect_compute.h"
 #include "garnet_tensor_pure.h"
 #include "garnet_tensor_matrix_pure.h"
-#include "core/gm_shader_xlate.h"
+#include "core/gm_shader_cache.h"
 
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4ComputePipelineState (11e R2): SPIR-V + meta sidecar from spvcache; ThreadsDynamic modules take the local size as spec ids 0..2.

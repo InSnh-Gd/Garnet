@@ -5,7 +5,7 @@
  * Uses only standard MTLBuffer bindings (`buffer(0)=A_compressed`, `buffer(1)=B`,
  * `buffer(2)=C`, `buffer(3)=idx`, `buffer(4)=GarnetSparseGemmParams`) with a
  * complete pure-MSL scalar fallback body so Apple MTLCompiler accepts it cleanly.
- * When RDNA4X_V4_FEAT_GARNET_SWMMAC (bit 38) is present, libgarnetxlate matches
+ * When RDNA4X_V4_FEAT_GARNET_SWMMAC (bit 38) is present, libgarnet_m2vrt matches
  * `garnet_sparse_gemm_2_4_{f16_f32,bf16_f32,f16_f16,bf16_bf16,i8_i32,u8_i32,e4m3_f32,e5m2_f32}`
  * and emits native SPV_GARNET_rdna4_swmmac ops (0,1,2,3,4(s),4(u),7,10).
  */

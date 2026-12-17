@@ -1,6 +1,6 @@
 /*
  * garnet_backend.m - Production ObjC ABI shell over core/gm_gate_policy,
- * core/gm_vk_device, and core/gm_shader_xlate persistent cache management.
+ * core/gm_vk_device, and core/gm_shader_cache persistent cache management.
  * Populates the full RADV gm_vk_dispatch_t table via dlopen/vkGet*ProcAddr,
  * manages live PCI/OS identity, one-shot submissions, and pipeline cache I/O.
  */

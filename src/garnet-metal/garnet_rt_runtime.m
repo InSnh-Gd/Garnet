@@ -34,7 +34,7 @@
 //      b) In rdna4s_reflect(): map `else if (x->op == 5341) dt = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;`.
 //   3. rdna4_shader_runtime_impl.inc:
 //      a) When MTLLinkedFunctions contains `MTLFunctionTypeIntersection` functions, resolve
-//         ABI v4 `garnetx_v4_translate_stage` via `rdna4x_v4_ensure_xlib(...)`, passing linked AIR
+//         gm2vrt_shader_translate_stage via `rdna4x_v4_ensure_xlib(...)`, passing linked AIR
 //         modules alongside deps/dynlibs/visFns.
 //   4. rdna4_stage_bindings_impl.inc & rdna4_encoder_bindings.inc:
 //      a) Add `RDNA4RTStageSlots rt;` to `RDNA4StageState`.

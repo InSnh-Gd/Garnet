@@ -1,7 +1,7 @@
 #pragma once
-/* garnet_xlate_pool.h - Lazy persistent 64 MiB-stack worker pool for in-process shader translation. */
-#ifndef GARNET_XLATE_POOL_H
-#define GARNET_XLATE_POOL_H
+/* garnet_shader_pool.h - Lazy persistent 64 MiB-stack worker pool for in-process shader translation. */
+#ifndef GARNET_SHADER_POOL_H
+#define GARNET_SHADER_POOL_H
 
 #include <pthread.h>
 #include <stddef.h>
@@ -173,4 +173,4 @@ static inline void garnet_xlate_pool_shutdown(garnet_xlate_pool_t *p) {
     pthread_mutex_destroy(&p->mu);
 }
 
-#endif /* GARNET_XLATE_POOL_H */
+#endif /* GARNET_SHADER_POOL_H */

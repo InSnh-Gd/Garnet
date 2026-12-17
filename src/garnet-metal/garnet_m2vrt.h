@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define GM2VRT_ABI_VERSION          1u
+#define GM2VRT_ABI_VERSION          2u
 #define GM2VRT_GRBA_VERSION         2u
 #define GM2VRT_MAX_TENSOR_RANK      16u
 #define GM2VRT_MAX_ERROR_MSG        512u

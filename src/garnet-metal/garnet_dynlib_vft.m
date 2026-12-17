@@ -10,7 +10,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4DynamicLibrary (Metal 3 MTLDynamicLibrary) and
 // RDNA4FunctionHandle / RDNA4VisibleFunctionTable (Metal 3 MTLVisibleFunctionTable).
-// Backed by '.grdl' container codec (garnet_dynlib_vft.h), garnetxlate dynamic-library/VFT FFI,
+// Backed by '.grdl' container codec (garnet_dynlib_vft.h), garnet-m2vrt dynamic-library/VFT FFI,
 // and host-coherent Shared RDNA4Buffer storage (`word[0]=slot_count, word[1+slot]=handle_id`).
 //
 // GarnetDevice integration notes:
@@ -319,7 +319,7 @@ static BOOL rdna4_dl_append_unique_module(rdna4dl_container_t *container,
         return nil;
     }
 
-    // Enumerate exported symbols via ABI v4 garnetx_v4_inspect_air when the translator is available.
+    // Enumerate exported symbols via gm2vrt_shader_inspect_air when libgarnet_m2vrt is available.
     BOOL translatorEnumerated = NO;
     for (uint32_t i = 0; i < _container.module_count; i++) {
         const rdna4dl_module_t *m = &_container.modules[i];

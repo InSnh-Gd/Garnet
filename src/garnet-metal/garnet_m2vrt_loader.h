@@ -1,8 +1,6 @@
 /*
  * garnet_m2vrt_loader.h - Dynamic dlopen + optional static-link loader for
- * libgarnet_m2vrt (C11 ABI over the deep-forked metal2vulkan-runtime).
- *
- * Replaces the retired ABI v4/v5 libgarnetxlate dynamic loaders.
+ * libgarnet_m2vrt (C11 ABI v2 over the deep-forked metal2vulkan-runtime).
  */
 #ifndef GARNET_M2VRT_LOADER_H
 #define GARNET_M2VRT_LOADER_H
@@ -26,7 +24,7 @@ extern "C" {
 #define GM2VRT_LIB_NAME "libgarnet_m2vrt.so"
 #endif
 
-/* Complete function-pointer table for libgarnet_m2vrt (GM2VRT_ABI_VERSION == 1). */
+/* Complete function-pointer table for libgarnet_m2vrt (GM2VRT_ABI_VERSION == 2). */
 typedef struct gm2vrt_api {
     void *dl;
     bool  loaded;

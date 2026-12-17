@@ -1,12 +1,12 @@
 /*
- * garnet_spvcache.m - Production ObjC ABI shell over core/gm_shader_xlate
+ * garnet_spvcache.m - Production ObjC ABI shell over core/gm_shader_cache
  * Tier-1 persistent disk cache (with 24h throttled APFS mtime touch on hit),
  * Tier-2 in-memory cache, VkShaderModule creation, and WindowServer hot-swap watcher.
  */
 #include "garnet_metal_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
-#include "garnet_hotswap.h"
+#include "core/gm_shader_cache.h"
 #import <os/lock.h>
 #include <fcntl.h>
 #include <sys/stat.h>

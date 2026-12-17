@@ -15,7 +15,7 @@
 #include <string.h>
 
 // =================================================================================================
-// 1. Constants, ABI mirrors (0077 garnetxlate / Metal 3 / Vulkan KHR), and status codes
+// 1. Constants, ABI mirrors (0077 garnet-m2vrt / Metal 3 / Vulkan KHR), and status codes
 // =================================================================================================
 
 // metal2vulkan buffer binding band (BUFFER_BINDING_BASE = 0, MAX_BUFFER_SLOTS = 31).
@@ -30,7 +30,7 @@
 #define RDNA4RTR_MAX_NESTED_VFTS        UINT32_C(31)
 #define RDNA4RTR_JSON_MAX_DEPTH         UINT32_C(64)
 
-// Exact 0077 garnetxlate.h RDNA4xIntersectionFunction::kind constants.
+// Exact 0077 garnet-m2vrt RDNA4xIntersectionFunction::kind constants.
 #define RDNA4RTR_IFT_KIND_BOUNDING_BOX      UINT32_C(0)
 #define RDNA4RTR_IFT_KIND_TRIANGLE_ANY_HIT  UINT32_C(1)
 #define RDNA4RTR_IFT_KIND_CURVE             UINT32_C(2)
@@ -54,7 +54,7 @@
 #define GARNETX_CAP_RT_MOTION_BLUR          (1u << 14)
 #endif
 
-// Exact RT primitiveDataBuffer lookup table ABI (shared bit-for-bit with garnetxlate).
+// Exact RT primitiveDataBuffer lookup table ABI (shared bit-for-bit with garnet-m2vrt).
 #define RDNA4RT_PRIM_DATA_BINDING            UINT32_C(676)
 #define RDNA4RT_PRIM_DATA_STAGE_TABLE_BYTES  UINT32_C(264)
 #define RDNA4RT_PRIM_TABLE_CAP               UINT32_C(4096)
@@ -71,7 +71,7 @@
 #define RDNA4RT_PRIM_TLAS_REF_OFFSET         UINT32_C(56)
 
 _Static_assert(RDNA4RT_PRIM_HASH_MULT == UINT64_C(7046029254386353131),
-               "RT prim hash multiplier must match garnetxlate decimal constant");
+               "RT prim hash multiplier must match garnet-m2vrt decimal constant");
 _Static_assert((RDNA4RT_PRIM_TABLE_CAP & (RDNA4RT_PRIM_TABLE_CAP - 1u)) == 0u &&
                RDNA4RT_PRIM_TABLE_MASK == RDNA4RT_PRIM_TABLE_CAP - 1u,
                "RT prim table capacity must be power-of-two");
@@ -204,7 +204,7 @@ typedef struct {
     uint8_t ray_query_supported;      // VK_KHR_ray_query
     uint8_t buffer_device_address;    // VK_KHR_buffer_device_address
     uint8_t deferred_host_ops;        // VK_KHR_deferred_host_operations
-    uint8_t translator_stage3_ready;  // in-process garnetx_translate_stage3 available
+    uint8_t translator_stage3_ready;  // in-process gm2vrt_rt_lower_stage available
     uint8_t motion_blur_ext_supported;// VK_NV_ray_tracing_motion_blur (0 on RADV GFX12)
     uint8_t curve_geometry_supported; // Metal 3.1 curve RT (0 on RADV GFX12)
     uint8_t multi_level_rt_supported; // VK_AMDX_multi_level_acceleration_structure
@@ -981,7 +981,7 @@ fail:
 }
 
 // Parses both "acceleration_structures" and "intersection_function_tables" from a single
-// garnetxlate reflection JSON document in one pass. Non-RT documents succeed with present=0.
+// garnet-m2vrt reflection JSON document in one pass. Non-RT documents succeed with present=0.
 static inline rdna4rtr_status_t rdna4rtr_parse_reflection_json(const char *json, size_t len,
                                                                rdna4rtr_reflection_t *out) {
     if (!out) return RDNA4RTR_ERR_INVALID;
@@ -1063,7 +1063,7 @@ static inline rdna4rtr_status_t rdna4rtr_parse_ift_json(const char *json, size_t
 }
 
 // =================================================================================================
-// 5. AIR/LLVM IR Intersection Function Kind Inference (for garnetx_translate_stage3)
+// 5. AIR/LLVM IR Intersection Function Kind Inference (for gm2vrt_rt_lower_stage)
 // =================================================================================================
 static inline int rdna4rtr_slice_has_lit(const char *beg, const char *end,
                                          const char *lit, size_t lit_len) {

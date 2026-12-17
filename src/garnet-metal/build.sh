@@ -101,8 +101,8 @@ if [ "${GARNET_DRY_RUN}" != "1" ]; then
     fi
     if [ -n "${M2VRT_LIB}" ]; then
         [ -f "${M2VRT_LIB}" ] || { echo "ERROR: libgarnet_m2vrt dylib not found: ${M2VRT_LIB}" >&2; exit 1; }
-        if [ -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]; then
-            bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi m2vrt "${REPO_ROOT}" "${M2VRT_LIB}"
+        if [ -x "${REPO_ROOT}/tools/rdna4/m2vrt-guard.sh" ]; then
+            bash "${REPO_ROOT}/tools/rdna4/m2vrt-guard.sh" verify "${REPO_ROOT}" "${M2VRT_LIB}"
         fi
     fi
     if [ -n "${VT_LIB}" ]; then
@@ -145,7 +145,7 @@ ${SCRIPT_DIR}/core/gm_bytes_ring.c
 ${SCRIPT_DIR}/core/gm_managed_lifecycle.c
 ${SCRIPT_DIR}/core/gm_texture_format.c
 ${SCRIPT_DIR}/core/gm_surface_display.c
-${SCRIPT_DIR}/core/gm_shader_xlate.c
+${SCRIPT_DIR}/core/gm_shader_cache.c
 ${SCRIPT_DIR}/core/gm_pipeline_core.c
 ${SCRIPT_DIR}/core/gm_mlx_wmma.c
 ${SCRIPT_DIR}/core/gm_binding_encode.c

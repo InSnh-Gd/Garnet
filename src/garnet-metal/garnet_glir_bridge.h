@@ -399,7 +399,7 @@ static inline garnet_glir_lower_rc_t garnet_glir_lower_with_ops(
     return rc;
 }
 
-/* Pure-C classifiers for garnetx_v4_inspect_air reflection argument JSON strings. */
+/* Pure-C classifiers for gm2vrt_shader_inspect_air reflection argument JSON strings. */
 typedef enum {
     GARNET_GLIR_ARG_UNKNOWN = 0,
     GARNET_GLIR_ARG_BUFFER = 1,
@@ -508,7 +508,7 @@ static inline garnet_glir_tex_type_t garnet_glir_parse_tex_type(const char *s) {
     return GARNET_GLIR_TEX_2D;
 }
 
-/* OpenCL-on-Metal (openCLModeEnabled) hidden buffer layout matching libgarnetxlate OPENCL_MODE. */
+/* OpenCL-on-Metal (openCLModeEnabled) hidden buffer layout matching libgarnet_m2vrt OPENCL_MODE. */
 #define GARNET_OPENCL_HIDDEN_BUF_COUNT 3u
 
 typedef struct {
