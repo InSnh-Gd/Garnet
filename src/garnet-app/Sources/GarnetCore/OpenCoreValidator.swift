@@ -645,6 +645,8 @@ public enum OpenCoreValidator {
         public var dpUhbr: Bool
         public var vrrMode: Int
         public var hdmiFrlOptIn: Bool
+        public var hdrRefWhiteNits: Int
+        public var hdrBrightnessSlider: Bool
 
         public init(
             hdrEnabled: Bool = true,
@@ -653,7 +655,9 @@ public enum OpenCoreValidator {
             hidpiScaler: Bool = true,
             dpUhbr: Bool = true,
             vrrMode: Int = 1,
-            hdmiFrlOptIn: Bool = true
+            hdmiFrlOptIn: Bool = true,
+            hdrRefWhiteNits: Int = 0,
+            hdrBrightnessSlider: Bool = true
         ) {
             self.hdrEnabled = hdrEnabled
             self.linkBpcCap = linkBpcCap
@@ -662,6 +666,8 @@ public enum OpenCoreValidator {
             self.dpUhbr = dpUhbr
             self.vrrMode = vrrMode
             self.hdmiFrlOptIn = hdmiFrlOptIn
+            self.hdrRefWhiteNits = hdrRefWhiteNits
+            self.hdrBrightnessSlider = hdrBrightnessSlider
         }
 
         private static func lastValue(in tokens: [String], prefix: String) -> String? {
@@ -693,6 +699,10 @@ public enum OpenCoreValidator {
             }
 
             let frlOn = lastValue(in: ordered, prefix: "garnet-hdmi-frl=") != "0"
+            let refWhite = GarnetHdrRefWhiteControl.parseBootArgNits(
+                lastValue(in: ordered, prefix: "garnet-hdr-refwhite=")
+            )
+            let hdrSliderOn = lastValue(in: ordered, prefix: "garnet-hdr-slider=") != "0"
 
             return DisplayFeatureOptions(
                 hdrEnabled: !hdrAdvOff && !hdr10Off && !fb30Off && normBpc >= 10,
@@ -701,7 +711,9 @@ public enum OpenCoreValidator {
                 hidpiScaler: scalerOn,
                 dpUhbr: uhbrOn,
                 vrrMode: vrrMode,
-                hdmiFrlOptIn: frlOn
+                hdmiFrlOptIn: frlOn,
+                hdrRefWhiteNits: refWhite,
+                hdrBrightnessSlider: hdrSliderOn
             )
         }
 
@@ -714,6 +726,7 @@ public enum OpenCoreValidator {
             if opts.vrrMode < 0 || opts.vrrMode > 2 {
                 opts.vrrMode = 1
             }
+            opts.hdrRefWhiteNits = GarnetHdrRefWhiteControl.normalizeBootArgNits(opts.hdrRefWhiteNits)
             return opts
         }
 
@@ -742,6 +755,12 @@ public enum OpenCoreValidator {
             if !r.hdmiFrlOptIn {
                 tokens.append("garnet-hdmi-frl=0")
             }
+            if r.hdrRefWhiteNits != 0 {
+                tokens.append("garnet-hdr-refwhite=\(r.hdrRefWhiteNits)")
+            }
+            if !r.hdrBrightnessSlider {
+                tokens.append("garnet-hdr-slider=0")
+            }
             return tokens
         }
     }
@@ -749,7 +768,7 @@ public enum OpenCoreValidator {
     static let displayManagedPrefixes = [
         "garnet-hdradv=", "garnet-hdr10=", "garnet-fb30=", "garnet-linkbpc=",
         "garnet-synth-modes=", "garnet-scaler=", "garnet-uhbr=", "garnet-vrr=",
-        "garnet-hdmi-frl=",
+        "garnet-hdmi-frl=", "garnet-hdr-refwhite=", "garnet-hdr-slider=",
     ]
 
     public static func readDisplayOptions(configURL: URL) throws -> DisplayFeatureOptions {
@@ -1837,10 +1856,23 @@ public enum OpenCoreValidator {
                 ))
             }
         }
+        for tok in argTokens where tok.hasPrefix("garnet-hdr-refwhite=") {
+            let val = String(tok.dropFirst("garnet-hdr-refwhite=".count))
+            let parsed = Int(val)
+            let ok = (parsed == 0) || (parsed != nil && parsed! >= GarnetHdrRefWhiteControl.minNits && parsed! <= GarnetHdrRefWhiteControl.maxNits)
+            if !ok {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[garnet-hdr-refwhite]",
+                    message: "Unexpected \(tok) value; expected 0 (default 203 nits) or \(GarnetHdrRefWhiteControl.minNits)..\(GarnetHdrRefWhiteControl.maxNits) nits."
+                ))
+            }
+        }
         for (key, label) in [
             ("garnet-fb30", "10-bit RGB30 framebuffer"),
             ("garnet-hdradv", "HDR capability advertisement"),
             ("garnet-hdr10", "HDR10 signaling"),
+            ("garnet-hdr-slider", "HDR10 locked-brightness slider bridge"),
             ("garnet-scaler", "HiDPI scaled resolutions"),
             ("garnet-uhbr", "DisplayPort 2.1 UHBR link rates"),
             ("garnet-hdmi-frl", "HDMI 2.1 FRL")
@@ -3609,6 +3641,8 @@ public enum OpenCoreValidator {
           - garnet-fb30=<0|1>     Controls 10-bit RGB30 framebuffer mode (=0 forces 8-bit).
           - garnet-hdradv=<0|1>   Controls HDR capability advertisement (=0 disables HDR advertisement).
           - garnet-hdr10=<0|1>    Controls HDR10 ST2084/BT.2020 signaling (=0 disables HDR10 output).
+          - garnet-hdr-refwhite=<80..1000> Sets HDR10 SDR reference white in nits (0 or unset = 203 nits hardware bypass).
+          - garnet-hdr-slider=<0|1> Bridges macOS brightness slider to HDR10 SDR reference white when monitor locks DDC/CI brightness in HDR10 (default ON; =0 disables).
           - garnet-audio=1 / =0   DCN 4.0.1 DisplayPort/HDMI display audio output (default ON; =0 disables).
           - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
           - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.

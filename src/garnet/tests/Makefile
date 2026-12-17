@@ -68,6 +68,7 @@ TESTS += $(BUILD)/dcn_vrr_test
 TESTS += $(BUILD)/fw_vfs_loader_test
 TESTS += $(BUILD)/syskc_latebind_test
 TESTS += $(BUILD)/dcn41_gamma_test
+TESTS += $(BUILD)/dcn_hdr_refwhite_test
 TESTS += $(BUILD)/sdma_user_ring_test
 TESTS += $(BUILD)/kernel_tiers_test
 TESTS += $(BUILD)/native_disp_test
@@ -258,7 +259,7 @@ $(BUILD)/vmid_pool_test: vmid_pool_test.cpp $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/
 $(BUILD)/dcn41_ddc_sleep_test: dcn41_ddc_sleep_test.cpp $(SRC)/dcn/dcn41_ddc_pad_pure.h $(SRC)/amd/rdna4_sleep_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_ddc_sleep_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
 
-$(BUILD)/dcn41_ddc_ci_test: dcn41_ddc_ci_test.cpp $(SRC)/dcn/dcn41_ddc_ci_pure.h $(SRC)/dcn/dispread.h $(SRC)/dcn/dcn41_hazard_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_ddc_ci_test: dcn41_ddc_ci_test.cpp $(SRC)/dcn/dcn41_ddc_ci_pure.h $(SRC)/dcn/dcn_hdr_refwhite_pure.h $(SRC)/dcn/dcn41_gamma_pure.h $(SRC)/GarnetUserClientABI.h $(SRC)/dcn/dispread.h $(SRC)/dcn/dcn41_hazard_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -pthread dcn41_ddc_ci_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
 
 $(BUILD)/garnet_irq_wait_test: garnet_irq_wait_test.cpp $(SRC)/amd/garnet_irq_wait_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/amdgpu_pm4.h $(SRC)/amd/cp_pm4_gfx12.h | $(BUILD)
@@ -534,7 +535,10 @@ $(BUILD)/syskc_latebind_test: syskc_latebind_test.cpp $(SRC)/syskc_latebind_pure
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/dcn41_gamma_test: dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp $(SRC)/dcn/dcn41_gamma_hw.hpp $(SRC)/dcn/dcn41_gamma_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp -x c++ ../../dcn41/dcn41_allow.c -lm -o $@
+
+$(BUILD)/dcn_hdr_refwhite_test: dcn_hdr_refwhite_test.cpp $(SRC)/dcn/dcn_hdr_refwhite_pure.h $(SRC)/dcn/dcn41_gamma_pure.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) dcn_hdr_refwhite_test.cpp -o $@
 
 $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_user_ring.hpp $(SRC)/amd/sdma_user_ring_pure.h $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
@@ -542,7 +546,7 @@ $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.
 $(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/mes_umq.cpp -o $@
 
-$(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/GarnetMetalOps.h | $(BUILD)
+$(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/dcn/dcn41_gamma_pure.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/utcl2_fault_test: utcl2_fault_test.cpp $(SRC)/amd/utcl2_fault_pure.h $(SRC)/amd/rdna4_vmid_pool.h | $(BUILD)

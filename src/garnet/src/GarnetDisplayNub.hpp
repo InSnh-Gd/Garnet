@@ -92,6 +92,7 @@ public:
 	static bool timingForIndex(uint32_t index, uint32_t *otgOut, uint64_t *pixHzOut);
 	static void notifyHardwareVbl(uint32_t otg);
 	static bool vblArmedForIndex(uint32_t index);
+	static void publishHdrRefWhite(uint32_t index, uint32_t effNits);
 
 private:
 	static const GarnetDispOps kDispOps;

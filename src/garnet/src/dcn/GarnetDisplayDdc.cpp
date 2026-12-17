@@ -6,6 +6,7 @@
 
 #include "GarnetDisplayDdc.hpp"
 #include "dcn41_i2c_aux_xfer.hpp"
+#include "dcn_hdr_refwhite.hpp"
 #include "../amd/rdna4_log.h"
 #if GARNET_BOOTKC_LATEBIND
 #include "../syskc_latebind.hpp"
@@ -39,10 +40,13 @@ rdna4ddc::BootPolicy read_boot_policy() {
     uint32_t i2cVal = 1u;
     uint32_t ddcVal = 1u;
     uint32_t edmVal = 1u;
+    uint32_t hdrSliderVal = 1u;
     const bool hasI2c = PE_parse_boot_argn("garnet-i2c", &i2cVal, sizeof(i2cVal));
     const bool hasDdc = PE_parse_boot_argn("garnet-ddc", &ddcVal, sizeof(ddcVal));
     const bool hasEdm = PE_parse_boot_argn("garnet-ddc-edm", &edmVal, sizeof(edmVal));
-    return rdna4ddc::compute_boot_policy(hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal);
+    const bool hasHdrSlider = PE_parse_boot_argn("garnet-hdr-slider", &hdrSliderVal, sizeof(hdrSliderVal));
+    return rdna4ddc::compute_boot_policy(
+        hasI2c, i2cVal, hasDdc, ddcVal, hasEdm, edmVal, hasHdrSlider, hdrSliderVal);
 }
 
 IOReturn xfer_status_to_ioreturn(rdna4ddc::XferStatus st) {
@@ -513,6 +517,12 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
     bool sawTransient = false;
     for (uint32_t i = 0u; i < 3u; ++i) {
         if (h.quiesce.is_stopping()) return false;
+        if (kContinuous[i].param == rdna4ddc::kParamBrightness) {
+            IOLockLock(lk);
+            const bool skipLockedHdrBr = h.ddc.hdr10Active && h.ddc.hdrBrightnessLocked;
+            IOLockUnlock(lk);
+            if (skipLockedHdrBr) continue;
+        }
         rdna4ddc::VcpReply reply {};
         rdna4ddc::XferStatus st = rdna4dcn::ddc_get_vcp(bus, kContinuous[i].vcp, &reply);
         if (st == rdna4ddc::XferStatus::kBadChecksum && !h.quiesce.is_stopping()) {
@@ -692,12 +702,14 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             IOLockLock(io);
             const bool ready = wait_for_ddc_slot(h) && !h.quiesce.is_stopping();
             bool needSyncDisplay = false;
+            bool hdrLockedNow = false;
+            uint32_t bridgeTargetNits = 0u;
             if (ready) {
                 const rdna4ddc::XferStatus st =
                     rdna4dcn::ddc_set_vcp(bus, pw.vcp, pw.wireValue);
                 const uint64_t doneMs = ddc_now_ms();
                 IOLockLock(lk);
-                h.ddc.complete_write(pw, st, doneMs);
+                h.ddc.complete_write(pw, st, doneMs, &hdrLockedNow, &bridgeTargetNits);
                 h.pacing.after_set_vcp(doneMs);
                 const rdna4ddc::VerifiedParamsSnapshot snap =
                     rdna4ddc::snapshot_verified_params(h.ddc);
@@ -707,6 +719,14 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
                 IOLockUnlock(lk);
             }
             IOLockUnlock(io);
+            if (hdrLockedNow) {
+                rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, true);
+                DDCLOG("head %u HDR10 VCP 0x10 locked -> slider bridge=%s target=%u nits",
+                       headIndex, bridgeTargetNits ? "active" : "disabled", bridgeTargetNits);
+            }
+            if (bridgeTargetNits != 0u && !h.quiesce.is_stopping()) {
+                rdna4dcn::hdrRefWhiteApplyFromSlider(headIndex, bridgeTargetNits);
+            }
             if (needSyncDisplay && !h.quiesce.is_stopping()) {
                 publish_params_to_display(h, /*includeCapabilityTag=*/false);
             }
@@ -956,9 +976,17 @@ bool param_handler_do_integer_set(uint32_t headIndex, OSDictionary *params,
     uint32_t newSig = 0u;
     bool wasPublished = false;
     bool secondaryParamChanged = false;
+    bool bridgedHdrSlider = false;
+    uint32_t sliderTargetNits = 0u;
     IOLockLock(lk);
     const uint16_t prevMuteVal = h.ddc.ch[rdna4ddc::kParamAudioMute].cachedValue;
-    const bool accepted = h.ddc.request_set_param(pid, value, nowMs, &clamped);
+    bool accepted = false;
+    if (pid == rdna4ddc::kParamBrightness && h.ddc.is_hdr_slider_bridged()) {
+        accepted = h.ddc.request_set_hdr_slider(value, &clamped, &sliderTargetNits);
+        bridgedHdrSlider = accepted;
+    } else {
+        accepted = h.ddc.request_set_param(pid, value, nowMs, &clamped);
+    }
     if (accepted) {
         newSig = rdna4ddc::snapshot_verified_params(h.ddc).signature;
         wasPublished = h.paramsPublished;
@@ -997,7 +1025,11 @@ bool param_handler_do_integer_set(uint32_t headIndex, OSDictionary *params,
     } else {
         publish_params_to_display(h, /*includeCapabilityTag=*/false, /*forceRepublish=*/true);
     }
-    schedule_head_worker(h, 0u);
+    if (bridgedHdrSlider) {
+        rdna4dcn::hdrRefWhiteApplyFromSlider(headIndex, sliderTargetNits);
+    } else {
+        schedule_head_worker(h, 0u);
+    }
     return true;
 }
 
@@ -1194,6 +1226,9 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
     h.policy = policy;
     h.interfaceId = ifaceId;
     h.ddc.reset_for_disconnect();
+    h.ddc.hdrSliderBridgeEnabled = policy.hdrSliderEnabled;
+    (void)h.ddc.sync_hdr_refwhite_slider(rdna4dcn::hdrRefWhiteEffectiveNits(cfg.headIndex),
+                                         rdna4dcn::hdrRefWhiteSliderMaxNits(cfg.headIndex));
     h.pacing = {};
     h.ddc.set_hdr10_active(cfg.hdr10Active);
     h.paramsPublished = false;
@@ -1359,6 +1394,7 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected, const GarnetDdcHeadCo
             disp->retain();
         }
         IOLockUnlock(lk);
+        rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, false);
         if (disp) {
             remove_capability_tag(disp);
             strip_managed_ddc_params(disp);
@@ -1423,6 +1459,7 @@ void garnet_ddc_on_s3_resume(uint32_t headIndex) {
     IOLockUnlock(lk);
 
     if (rearm) {
+        rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, false);
         h.quiesce.rearm();
         if (wantProbe) {
             schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
@@ -1461,6 +1498,7 @@ void garnet_ddc_on_dpms(uint32_t headIndex, bool blanked) {
     IOLockUnlock(lk);
 
     if (rearm) {
+        rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, false);
         h.quiesce.rearm();
         if (wantProbe) schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
     }
@@ -1497,9 +1535,16 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
     if (!lk) return;
 
     const uint64_t nowMs = ddc_now_ms();
+    const uint32_t effNits = rdna4dcn::hdrRefWhiteEffectiveNits(headIndex);
+    const uint32_t sliderMax = rdna4dcn::hdrRefWhiteSliderMaxNits(headIndex);
     bool wantProbe = false;
+    bool wasBridged = false;
     IOLockLock(lk);
+    wasBridged = h.ddc.is_hdr_slider_bridged();
     const bool exitedHdr = h.ddc.set_hdr10_active(hdr10Active);
+    if (hdr10Active) {
+        (void)h.ddc.sync_hdr_refwhite_slider(effNits, sliderMax);
+    }
     if (exitedHdr && h.attached && !h.dpmsBlanked && !h.quiesce.is_stopping() &&
         h.policy.ddcParamHandlerEnabled) {
         h.probePending = true;
@@ -1508,8 +1553,30 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
     }
     IOLockUnlock(lk);
 
+    if (!hdr10Active) {
+        rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, false);
+        if (wasBridged && !h.quiesce.is_stopping()) {
+            publish_params_to_display(h, /*includeCapabilityTag=*/false, /*forceRepublish=*/true);
+        }
+    }
     if (wantProbe) {
         schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
+    }
+}
+
+void garnet_ddc_sync_hdr_refwhite(uint32_t headIndex, uint32_t effNits, uint32_t sliderMaxNits) {
+    if (headIndex >= rdna4ddc::kMaxHeads) return;
+    HeadSlot &h = gHeads[headIndex];
+    IOLock *lk = ensure_head_lock(h);
+    if (!lk) return;
+
+    bool bridged = false;
+    IOLockLock(lk);
+    bridged = h.ddc.sync_hdr_refwhite_slider(effNits, sliderMaxNits);
+    IOLockUnlock(lk);
+
+    if (bridged && !h.quiesce.is_stopping()) {
+        publish_params_to_display(h, /*includeCapabilityTag=*/false);
     }
 }
 

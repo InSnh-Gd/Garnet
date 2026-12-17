@@ -13,6 +13,7 @@ extern "C" {
 }
 
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1211,6 +1212,188 @@ void testDeferredSdrStagingAndCmCoefFormatReset() {
     EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in deferred staging and CM_COEF_FORMAT test");
 }
 
+void testHdr10RefWhitePqScaleAndSoftShoulder() {
+    auto pqToNits = [](double pq) -> double {
+        if (pq <= 0.0) return 0.0;
+        if (pq >= 1.0) return 10000.0;
+        constexpr double m1 = 2610.0 / 16384.0;
+        constexpr double m2 = 2523.0 / 32.0;
+        constexpr double c1 = 3424.0 / 4096.0;
+        constexpr double c2 = 2413.0 / 128.0;
+        constexpr double c3 = 2392.0 / 128.0;
+        const double p = std::pow(pq, 1.0 / m2);
+        const double num = (p > c1) ? (p - c1) : 0.0;
+        const double den = c2 - c3 * p;
+        return 10000.0 * std::pow(num / den, 1.0 / m1);
+    };
+    auto nitsToPq = [](double nits) -> double {
+        if (nits <= 0.0) return 0.0;
+        if (nits >= 10000.0) return 1.0;
+        constexpr double m1 = 2610.0 / 16384.0;
+        constexpr double m2 = 2523.0 / 32.0;
+        constexpr double c1 = 3424.0 / 4096.0;
+        constexpr double c2 = 2413.0 / 128.0;
+        constexpr double c3 = 2392.0 / 128.0;
+        const double y = std::pow(nits / 10000.0, m1);
+        return std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+    };
+    auto decodeE6m12 = [](uint32_t code) -> double {
+        const uint32_t exp = (code >> 12) & 0x3Fu;
+        const uint32_t mant = code & 0xFFFu;
+        if (exp == 0u && mant == 0u) return 0.0;
+        return std::ldexp(1.0 + static_cast<double>(mant) / 4096.0, static_cast<int>(exp) - 31);
+    };
+    auto evalPwl = [&](const dcn41_gamma_pwl_t &pwl, double pqIn) -> double {
+        if (pwl.is_identity) return pqIn;
+        if (pqIn <= 0.0) return decodeE6m12(pwl.start_base[0]);
+        if (pqIn >= 1.0) return decodeE6m12(pwl.lut_data[0][255]);
+        // DCN41 uniform PWL maps [0, 1/256] via start_base -> lut_data[0],
+        // and lut_data[k] represents x = (k + 1) / 256 for k = 0..255.
+        const double pos = pqIn * 256.0;
+        if (pos < 1.0) {
+            const double y0 = decodeE6m12(pwl.start_base[0]);
+            const double y1 = decodeE6m12(pwl.lut_data[0][0]);
+            return y0 + (y1 - y0) * pos;
+        }
+        const uint32_t k = static_cast<uint32_t>(pos) - 1u;
+        if (k >= 255u) return decodeE6m12(pwl.lut_data[0][255]);
+        const double frac = pos - static_cast<double>(k + 1u);
+        const double y0 = decodeE6m12(pwl.lut_data[0][k]);
+        const double y1 = decodeE6m12(pwl.lut_data[0][k + 1u]);
+        return y0 + (y1 - y0) * frac;
+    };
+
+    // 1. Default 203 nits (and 0) MUST build exact identity bypass PWL and bit-exact CM_HDR_MULT_203NITS.
+    dcn41_gamma_pwl_t pwl203 {};
+    EXPECT(dcn41_gamma_build_hdr_pq_scale_pwl(203u, 1000u, &pwl203) == DCN41_GAMMA_OK &&
+               pwl203.is_identity,
+           "203-nit HDR PQ scale builds exact identity BYPASS PWL");
+    EXPECT(dcn41_gamma_build_hdr_pq_scale_pwl(0u, 1000u, &pwl203) == DCN41_GAMMA_OK &&
+               pwl203.is_identity,
+           "0-nit (default) HDR PQ scale builds exact identity BYPASS PWL");
+    EXPECT(dcn41_cm_hdr_mult_for_nits(203u) == DCN41_CM_HDR_MULT_203NITS &&
+               dcn41_cm_hdr_mult_for_nits(0u) == DCN41_CM_HDR_MULT_203NITS &&
+               dcn41_cm_hdr_mult_for_nits(350u) > DCN41_CM_HDR_MULT_203NITS &&
+               dcn41_cm_hdr_mult_for_nits(80u) < DCN41_CM_HDR_MULT_203NITS,
+           "dcn41_cm_hdr_mult_for_nits is bit-exact at 203 nits and monotonic across 80..1000");
+
+    // 2. Boost (350 nits, peak=1000 nits): exact 0->0, 203->350, monotonic, smooth shoulder to peak, identity above peak.
+    dcn41_gamma_pwl_t pwl350 {};
+    EXPECT(dcn41_gamma_build_hdr_pq_scale_pwl(350u, 1000u, &pwl350) == DCN41_GAMMA_OK &&
+               !pwl350.is_identity && pwl350.channels_identical,
+           "350-nit HDR PQ scale builds non-identity identical-channel PWL");
+    EXPECT(pwl350.start_base[0] == 0u && pwl350.lut_data[0][255] == DCN41_E6M12_ONE,
+           "350-nit HDR PQ scale pins exact 0.0 black (start_base) and 1.0 (10000 nits) top");
+    bool mono350 = true;
+    for (uint32_t i = 1u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
+        if (pwl350.lut_data[0][i] < pwl350.lut_data[0][i - 1u]) { mono350 = false; break; }
+    }
+    const double outAt203 = pqToNits(evalPwl(pwl350, nitsToPq(203.0)));
+    const double outAt100 = pqToNits(evalPwl(pwl350, nitsToPq(100.0)));
+    const double outAt500 = pqToNits(evalPwl(pwl350, nitsToPq(500.0)));
+    const double outAt1000 = pqToNits(evalPwl(pwl350, nitsToPq(1000.0)));
+    const double outAt4000 = pqToNits(evalPwl(pwl350, nitsToPq(4000.0)));
+    EXPECT(mono350 &&
+               std::fabs(outAt203 - 350.0) < 3.0 &&
+               std::fabs(outAt100 - (100.0 * 350.0 / 203.0)) < 3.0 &&
+               outAt500 > 500.0 && outAt500 < 980.0 &&
+               std::fabs(outAt1000 - 1000.0) < 12.0 &&
+               std::fabs(outAt4000 - 4000.0) < 40.0,
+           "350-nit soft-shoulder PWL scales 0..203 linearly, rolls highlights smoothly to 1000 nits, and keeps >peak identity");
+
+    // 3. Dimming (100 nits): monotonic, 0->0, 203->~100 nits.
+    dcn41_gamma_pwl_t pwl100 {};
+    EXPECT(dcn41_gamma_build_hdr_pq_scale_pwl(100u, 1000u, &pwl100) == DCN41_GAMMA_OK &&
+               !pwl100.is_identity && pwl100.start_base[0] == 0u,
+           "100-nit dimming HDR PQ scale builds cleanly");
+    bool mono100 = true;
+    for (uint32_t i = 1u; i < DCN41_GAMMA_PWL_ENTRIES; ++i) {
+        if (pwl100.lut_data[0][i] < pwl100.lut_data[0][i - 1u]) { mono100 = false; break; }
+    }
+    const double dimAt203 = pqToNits(evalPwl(pwl100, nitsToPq(203.0)));
+    EXPECT(mono100 && std::fabs(dimAt203 - 100.0) < 2.0,
+           "100-nit dimming PWL is monotonic and lands 203-nit SDR white at ~100 nits");
+
+    // 4. DisplayGammaController integration: 2:1 ODM pipes, live update, 203 BYPASS, S3/HPD preserve, SDR restore.
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((v * 80u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((v * 65u) / 100u);
+    }
+    const uint32_t odmPipes[2] = { 0u, 1u };
+    EXPECT(ctl.applyGammaTableForPipes(odmPipes, 2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "install SDR warm LUT on ODM pipes 0 and 1");
+    hw.latchVUpdate();
+
+    // Setting HDR refWhite while in SDR must NOT touch HW or disturb SDR gamma.
+    hw.clearWriteLog();
+    EXPECT(ctl.setHdr10RefWhiteForPipes(odmPipes, 2u, 350u, 1000u) == DCN41_GAMMA_OK,
+           "stage 350-nit HDR refWhite while in SDR");
+    EXPECT(hw.writes.empty(), "staging HDR refWhite in SDR performs zero HW writes");
+
+    // Entering HDR10 activates 350-nit PQ scale LUT on BOTH ODM pipes with CM_POST_CSC BYPASS.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK,
+           "enter HDR10 across ODM pipes with 350-nit refWhite");
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(p, DCN41_MPCC_OGAM_REL_CONTROL);
+        const uint32_t cscCtrlAbs = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(p, DCN41_CM_POST_CSC_REL_CONTROL);
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && st.hdr10_active && st.hdr10_pq_scale_active &&
+                   st.hdr10_ref_white_nits == 350u && st.hdr10_peak_nits == 1000u &&
+                   (hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM &&
+                   hw.regs[cscCtrlAbs] == DCN41_CM_POST_CSC_MODE_BYPASS,
+               "HDR10 enter programs 350-nit PQ scale RAM + CSC BYPASS symmetrically on both ODM pipes");
+    }
+
+    // Live update to 450 nits ping-pongs inactive RAM bank; reset to 203 flips cleanly to BYPASS.
+    hw.latchVUpdate();
+    EXPECT(ctl.setHdr10RefWhiteForPipes(odmPipes, 2u, 450u, 1000u) == DCN41_GAMMA_OK,
+           "live HDR refWhite update 350 -> 450 succeeds");
+    dcn41_gamma_pipe_state_t stLive {};
+    EXPECT(ctl.getPipeState(0u, &stLive) && stLive.hdr10_pq_scale_active && stLive.hdr10_ref_white_nits == 450u,
+           "live HDR refWhite update tracks 450 nits");
+
+    // S3 quiesce & resume preserves 450-nit PQ scale LUT.
+    ctl.quiesceAllForS3();
+    hw.resetHardwareRegs();
+    EXPECT(ctl.syncTransitionForPipes(odmPipes, 2u, /*reconnect=*/false) == DCN41_GAMMA_OK,
+           "S3 resume restores 450-nit HDR PQ scale LUT across ODM pipes");
+    const uint32_t ogam0CtrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL);
+    const uint32_t ogam1CtrlAbs = DCN41_GAMMA_SEG3_BASE + dcn41_mpcc_ogam_off(1u, DCN41_MPCC_OGAM_REL_CONTROL);
+    EXPECT((hw.regs[ogam0CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM &&
+               (hw.regs[ogam1CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "S3 resume re-enables PQ scale RAM on both ODM pipes");
+
+    // HPD reconnect preserves 450-nit PQ scale LUT.
+    hw.resetHardwareRegs();
+    EXPECT(ctl.syncTransitionForPipes(odmPipes, 2u, /*reconnect=*/true) == DCN41_GAMMA_OK,
+           "HPD reconnect preserves 450-nit HDR PQ scale LUT");
+    EXPECT((hw.regs[ogam0CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "HPD reconnect restores PQ scale RAM");
+
+    // Resetting live refWhite back to 203 nits restores exact MPCC_OGAM BYPASS.
+    EXPECT(ctl.setHdr10RefWhiteForPipes(odmPipes, 2u, 203u, 1000u) == DCN41_GAMMA_OK,
+           "live reset to 203 nits succeeds");
+    EXPECT(ctl.getPipeState(0u, &stLive) && !stLive.hdr10_pq_scale_active &&
+               hw.regs[ogam0CtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS &&
+               hw.regs[ogam1CtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS,
+           "203 nits restores exact MPCC_OGAM BYPASS on both ODM pipes");
+
+    // Exiting HDR10 restores saved SDR Night Shift LUT.
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, false) == DCN41_GAMMA_OK,
+           "exit HDR10 restores SDR LUT");
+    EXPECT((hw.regs[ogam0CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM &&
+               (hw.regs[ogam1CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "HDR10 exit restores SDR Night Shift LUT on both ODM pipes");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in HDR refWhite PQ scale tests");
+}
+
 }  // namespace
 
 int main() {
@@ -1229,6 +1412,7 @@ int main() {
     testHdr10Fp16GamutAndPqOetf();
     testOdmPartnerPipeMirroringAndRelease();
     testDeferredSdrStagingAndCmCoefFormatReset();
+    testHdr10RefWhitePqScaleAndSoftShoulder();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);

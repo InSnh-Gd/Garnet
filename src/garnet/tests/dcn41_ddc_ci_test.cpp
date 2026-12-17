@@ -1298,6 +1298,90 @@ int test_multihead_hdr_isolation_and_secondary_rebind() {
     return 0;
 }
 
+int test_hdr10_locked_brightness_slider_bridge() {
+    // 1. BootPolicy: garnet-hdr-slider defaults ON; =0 disables bridge while keeping DDC active.
+    const BootPolicy pDef = compute_boot_policy(false, 1u, false, 1u, false, 1u);
+    const BootPolicy pOff = compute_boot_policy(false, 1u, false, 1u, false, 1u, true, 0u);
+    const BootPolicy pNoDdc = compute_boot_policy(false, 1u, true, 0u, false, 1u, true, 1u);
+    CHECK(pDef.hdrSliderEnabled);
+    CHECK(!pOff.hdrSliderEnabled && pOff.ddcParamHandlerEnabled);
+    CHECK(!pNoDdc.hdrSliderEnabled);
+
+    // 2. SDR probe establishes physical brightness=45/100; entering HDR10 saves 45 without bridging yet.
+    DisplayDdcState ddc {};
+    ddc.hdrSliderBridgeEnabled = true;
+    const VcpReply rBr45 { true, 0u, kVcpBrightness, 0u, 100u, 45u };
+    CHECK(ddc.apply_continuous_probe(kParamBrightness, rBr45, 1000u));
+    CHECK(ddc.hasSavedSdrBrightness && ddc.savedSdrBrightness == 45u);
+    CHECK(!ddc.is_hdr_slider_bridged());
+
+    CHECK(!ddc.set_hdr10_active(true));
+    CHECK(ddc.hdr10Active && !ddc.hdrBrightnessLocked && !ddc.is_hdr_slider_bridged());
+    CHECK(ddc.savedSdrBrightness == 45u);
+
+    // 3. First HDR brightness move queues physical VCP 0x10; monitor NAK locks & immediately bridges.
+    uint16_t clamped = 0u;
+    CHECK(ddc.request_set_param(kParamBrightness, 75u, 2000u, &clamped));
+    CHECK(clamped == 75u);
+    PendingWrite pw {};
+    CHECK(ddc.pop_next_pending_write(2010u, &pw));
+    CHECK(pw.isHdrBrightness && pw.logicalValue == 75u);
+
+    bool lockedNow = false;
+    uint32_t bridgeTargetNits = 0u;
+    ddc.complete_write(pw, XferStatus::kNack, 2050u, &lockedNow, &bridgeTargetNits);
+    CHECK(lockedNow && ddc.hdrBrightnessLocked && ddc.is_hdr_slider_bridged());
+    CHECK(!ddc.breaker.tripped && ddc.breaker.consecutiveFailures == 0u);
+    CHECK(ddc.ch[kParamBrightness].cachedValue == 45u && ddc.savedSdrBrightness == 45u);
+    CHECK(ddc.hdrSliderValue == 75u);
+    CHECK(bridgeTargetNits == rdna4hdr::slider_to_refwhite_nits(75u, 100u, DCN41_HDR_SLIDER_MAX_DEFAULT_NITS));
+    CHECK(snapshot_verified_params(ddc).entries[kParamBrightness].value == 75);
+
+    // 4. Subsequent HDR slider drags hit exact 203-nit anchor and never queue DDC I/O or corrupt SDR 45.
+    const uint16_t anchor = rdna4hdr::slider_anchor_for_range(100u, DCN41_HDR_SLIDER_MAX_DEFAULT_NITS);
+    uint32_t targetNits = 0u;
+    CHECK(ddc.request_set_hdr_slider(anchor, &clamped, &targetNits));
+    CHECK(clamped == anchor && targetNits == DCN41_HDR_REFWHITE_DEFAULT_NITS);
+    CHECK(!ddc.ch[kParamBrightness].pendingDirty);
+    CHECK(ddc.ch[kParamBrightness].cachedValue == 45u && ddc.savedSdrBrightness == 45u);
+    CHECK(snapshot_verified_params(ddc).entries[kParamBrightness].value == static_cast<int32_t>(anchor));
+
+    // Probe/refresh while locked must not drop brightness support or clobber hdrSliderValue.
+    CHECK(!ddc.should_refresh_read_cache(kParamBrightness, 10000u));
+    const VcpReply badReply {};
+    CHECK(ddc.apply_continuous_probe(kParamBrightness, badReply, 10000u));
+    CHECK(ddc.ch[kParamBrightness].supported && ddc.hdrSliderValue == anchor);
+
+    // 5. External live refWhite change reverse-syncs slider position while keeping SDR 45 intact.
+    CHECK(ddc.sync_hdr_refwhite_slider(350u, 600u));
+    const uint16_t want350 = rdna4hdr::refwhite_nits_to_slider(350u, 100u, 600u);
+    CHECK(ddc.hdrSliderValue == want350);
+    CHECK(snapshot_verified_params(ddc).entries[kParamBrightness].value == static_cast<int32_t>(want350));
+    CHECK(ddc.ch[kParamBrightness].cachedValue == 45u && ddc.savedSdrBrightness == 45u);
+
+    // 6. Exiting HDR10 restores SDR physical brightness (45) cleanly and clears lock.
+    CHECK(ddc.set_hdr10_active(false));
+    CHECK(!ddc.hdr10Active && !ddc.hdrBrightnessLocked && !ddc.is_hdr_slider_bridged());
+    CHECK(ddc.ch[kParamBrightness].cachedValue == 45u);
+    CHECK(snapshot_verified_params(ddc).entries[kParamBrightness].value == 45);
+
+    // 7. Kill-switch (hdrSliderBridgeEnabled=false / garnet-hdr-slider=0): NAK locks without bridging.
+    DisplayDdcState ddcOff {};
+    ddcOff.hdrSliderBridgeEnabled = false;
+    CHECK(ddcOff.apply_continuous_probe(kParamBrightness, rBr45, 1000u));
+    CHECK(!ddcOff.set_hdr10_active(true));
+    CHECK(ddcOff.request_set_param(kParamBrightness, 80u, 2000u, &clamped));
+    CHECK(ddcOff.pop_next_pending_write(2010u, &pw));
+    lockedNow = false;
+    bridgeTargetNits = 999u;
+    ddcOff.complete_write(pw, XferStatus::kNack, 2050u, &lockedNow, &bridgeTargetNits);
+    CHECK(lockedNow && ddcOff.hdrBrightnessLocked && !ddcOff.is_hdr_slider_bridged());
+    CHECK(bridgeTargetNits == 0u);
+    CHECK(!ddcOff.request_set_hdr_slider(50u, &clamped, &targetNits));
+    CHECK(!ddcOff.request_set_param(kParamBrightness, 50u, 2100u, &clamped));
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1312,6 +1396,7 @@ int main() {
     if (test_probe_retry_backoff_modeset_rearm_and_update_recovery() != 0) return 1;
     if (test_brightness_write_readback_persistence() != 0) return 1;
     if (test_multihead_hdr_isolation_and_secondary_rebind() != 0) return 1;
+    if (test_hdr10_locked_brightness_slider_bridge() != 0) return 1;
 
     std::printf("dcn41_ddc_ci_test: PASS (%u checks)\n", gChecks);
     return 0;

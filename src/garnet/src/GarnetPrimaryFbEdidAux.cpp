@@ -582,6 +582,9 @@ void AMDGarnetPrimaryFramebuffer::decodeEdidCapsLocked() {
     if (fEdidLen >= 256u) {
         rdna4edidmodes::parseCtaColorCaps(fEdid, fEdidLen, &fCtaCaps);
     }
+    rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked,
+                                       fHdrActive, fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                       fCtaCaps.maxLum);
     (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
     if (fDpDualMode.passiveDpPlus) {
         rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&fHdmiCaps, fDpDualMode);

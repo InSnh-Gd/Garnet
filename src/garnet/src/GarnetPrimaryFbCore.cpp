@@ -532,6 +532,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fHdrRequested = false;
     fHdrActive = false;
     fHdrPayloadDirty = false;
+    rdna4dcn::hdrRefWhiteInitBootArgs();
+    __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
     fConsoleClean = false;
     fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
     fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
@@ -561,6 +563,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         (void)loadProviderEdidLocked();
     }
     decodeEdidCapsLocked();
+    rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected, false, 0u, fCtaCaps.maxLum);
+    __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
     rebuildModeTableLocked();
     fCurrentMode              = static_cast<IODisplayModeID>(fModes.activeModeId);
     fCurrentDepth             = 0;
@@ -598,6 +602,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
     publishEdidProperty();
     publishTimingRangeProperty();
+    setProperty("Garnet,HdrRefWhiteNits",
+                static_cast<uint64_t>(rdna4dcn::hdrRefWhiteEffectiveNits(0u)), 32u);
     // IOFramebuffer::start() reads these before the first setGammaTable().
     // CoreDisplay also probes the per-channel gamma-scale properties when it
     // rebuilds a display; extGetAttribute() returns kIOReturnNotReadable when
@@ -1227,6 +1233,8 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
 
     publishEdidProperty();
     publishTimingRangeProperty();
+    setProperty("Garnet,HdrRefWhiteNits",
+                static_cast<uint64_t>(rdna4dcn::hdrRefWhiteEffectiveNits(0u)), 32u);
     (void)initCursorSlot(driver);
     if (connected) {
         syncHardwareVbl(true, driver);
@@ -3294,10 +3302,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
             IOLockUnlock(fFbLock);
             return kIOReturnBadArgument;
         }
-        uint32_t refWhite = 203u;
         const rdna4modeset::HdrMeta prevMeta = fHdrMeta;
-        rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, &refWhite);
-        __atomic_store_n(&fHdrRefWhiteNits, refWhite, __ATOMIC_RELEASE);
+        rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, nullptr);
+        rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked,
+                                           fHdrActive, fHdrMeta.maxLuminance, fCtaCaps.maxLum);
+        __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
         if (memcmp(&prevMeta, &fHdrMeta, sizeof(fHdrMeta)) != 0) {
             fHdrPayloadDirty = true;
         }
@@ -3305,7 +3314,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
         fHdrRequested = true;
     } else {
         fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
-        __atomic_store_n(&fHdrRefWhiteNits, 203u, __ATOMIC_RELEASE);
+        rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked,
+                                           fHdrActive, 0u, fCtaCaps.maxLum);
+        __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
         fHdrMetaValid = false;
         fHdrRequested = false;
         fHdrPayloadDirty = false;
@@ -3328,8 +3339,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     IOLockUnlock(fFbLock);
 
     rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+    const uint32_t effRw = rdna4dcn::hdrRefWhiteEffectiveNits(0u);
+    setProperty("Garnet,HdrRefWhiteNits", static_cast<uint64_t>(effRw), 32u);
     if (hdrChanged) {
         garnet_ddc_set_hdr_active(0u, hdrActive);
+    } else if (hdrActive) {
+        garnet_ddc_sync_hdr_refwhite(0u, effRw, rdna4dcn::hdrRefWhiteSliderMaxNits(0u));
     }
     syncHdrExitTimer();
     publishAttrTelemetry();
@@ -3346,9 +3361,45 @@ IOReturn AMDGarnetPrimaryFramebuffer::doI2CRequest(UInt32 bus, struct IOI2CBusTi
 bool AMDGarnetPrimaryFramebuffer::hdrState(uint32_t *refWhiteNitsOut) const {
     const bool active = __atomic_load_n(&fHdrActive, __ATOMIC_ACQUIRE);
     if (refWhiteNitsOut) {
-        *refWhiteNitsOut = active ? __atomic_load_n(&fHdrRefWhiteNits, __ATOMIC_ACQUIRE) : 0u;
+        *refWhiteNitsOut = active ? rdna4dcn::hdrRefWhiteEffectiveNits(0u) : 0u;
     }
     return active;
+}
+
+void AMDGarnetPrimaryFramebuffer::applyHdrRefWhite(uint32_t effNits, uint32_t peakNits) {
+    if (!fFbLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    const uint32_t clamped = dcn41_hdr_refwhite_clamp(effNits);
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    uint32_t gammaPipeCount = 0u;
+    bool canProgramHw = false;
+    bool hdrActive = false;
+
+    IOLockLock(fFbLock);
+    __atomic_store_n(&fHdrRefWhiteNits, clamped, __ATOMIC_RELEASE);
+    hdrActive = fHdrActive;
+    gammaPipeCount = activeGammaPipes(gammaPipes);
+    canProgramHw = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+                   (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u) &&
+                   !fDpmsBlanked && fActiveOutput.found;
+    IOLockUnlock(fFbLock);
+
+    setProperty("Garnet,HdrRefWhiteNits", static_cast<uint64_t>(clamped), 32u);
+
+    if (canProgramHw && hdrActive) {
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            if (rdna4dcn::bind(drv) == 0u) {
+                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (txn.ok) {
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                        gammaPipes, gammaPipeCount, clamped, peakNits, /*applyHwNow=*/true);
+                }
+            }
+            drv->release();
+        }
+    } else if (gammaPipeCount > 0u) {
+        (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+            gammaPipes, gammaPipeCount, clamped, peakNits, /*applyHwNow=*/false);
+    }
 }
 
 // ---- Cross-module C++ hooks declared in GarnetPrimaryFramebuffer.hpp -------
@@ -3462,12 +3513,19 @@ uint32_t garnet_primary_fb_active_otg() {
 
 bool garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut) {
     bool active = false;
-    if (refWhiteNitsOut) *refWhiteNitsOut = 203u;
+    if (refWhiteNitsOut) *refWhiteNitsOut = rdna4dcn::hdrRefWhiteEffectiveNits(0u);
     if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
         active = fb->hdrState(refWhiteNitsOut);
         fb->release();
     }
     return active;
+}
+
+void garnet_primary_fb_apply_hdr_refwhite(uint32_t effNits, uint32_t peakNits) {
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        fb->applyHdrRefWhite(effNits, peakNits);
+        fb->release();
+    }
 }
 
 bool garnet_primary_fb_dpms_blanked() {

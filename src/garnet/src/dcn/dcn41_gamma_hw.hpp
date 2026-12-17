@@ -65,14 +65,24 @@ public:
                                       const dcn41_csc_matrix_q16_t *matrix);
 
     // Toggle HDR10 PQ lock guard for a pipe.
-    // Entering HDR10 forces MPCC_OGAM / CM_POST_CSC to clean BYPASS while preserving
-    // the SDR snapshot; leaving HDR10 restores the preserved SDR LUT/CSC if valid.
+    // Entering HDR10 forces CM_POST_CSC to BYPASS and applies either MPCC_OGAM BYPASS
+    // (at 203 nits) or the configured PQ-domain SDR reference-white scale LUT while
+    // preserving the SDR snapshot; leaving HDR10 restores the SDR LUT/CSC if valid.
     dcn41_gamma_status_t setHdr10Active(uint32_t pipe, bool hdr10Active);
 
-    // Toggle fixed pure-integer HDR10 linear-FP16 pipeline (CM_HDR_MULT 203-nit scale +
+    // Update HDR10 SDR reference white (80..1000 nits; 0/203 = BYPASS) and panel peak
+    // ceiling across lead + optional 2:1 ODM partner pipes. Programs hardware immediately
+    // only while HDR10 is active on each pipe; leaves SDR gamma untouched.
+    dcn41_gamma_status_t setHdr10RefWhiteForPipes(const uint32_t *pipes,
+                                                  uint32_t pipeCount,
+                                                  uint32_t refWhiteNits,
+                                                  uint32_t peakNits = 0u,
+                                                  bool applyHwNow = true);
+
+    // Toggle fixed HDR10 linear-FP16 pipeline (CM_HDR_MULT refWhite scale +
     // CM_POST_CSC Rec.2020 gamut + MPCC_OGAM ST.2084 PQ OETF) across one or more pipes
     // (including 2:1 ODM partner pipes). Requires HDR10 active on the primary pipe;
-    // disabling restores CM_HDR_MULT=1.0 and BYPASS (for PQ-encoded w30r) or SDR state.
+    // disabling restores CM_HDR_MULT=1.0 and PQ scale/BYPASS (for PQ-encoded w30r) or SDR state.
     dcn41_gamma_status_t setHdr10Fp16Mode(const uint32_t *pipes,
                                           uint32_t pipeCount,
                                           bool enable,
@@ -142,6 +152,7 @@ private:
     dcn41_gamma_status_t programOgamLocked(uint32_t pipe, const dcn41_gamma_pwl_t &pwl);
     dcn41_gamma_status_t programCscLocked(uint32_t pipe, const dcn41_csc_encoded_t &csc);
     dcn41_gamma_status_t programHdrMultLocked(uint32_t pipe, uint32_t multE6m12, bool clearCmBypass);
+    dcn41_gamma_status_t programHdr10PqScaleLocked(uint32_t pipe);
     dcn41_gamma_status_t programHdr10Fp16Locked(uint32_t pipe, dcn41_hdr_gamut_t gamut);
     dcn41_gamma_status_t forceBypassLocked(uint32_t pipe);
 

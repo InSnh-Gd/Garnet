@@ -11,6 +11,7 @@
 #include "dcn41_fams2_runtime_pure.h"
 #include "dcn41_gamma_hw.hpp"
 #include "dcn41_hdcp_hw.hpp"
+#include "dcn_hdr_refwhite.hpp"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_hpd_pure.h"
 #include "dcn41_i2c_aux_xfer.hpp"
@@ -48,6 +49,7 @@ struct ActiveSecondarySlot {
 	uint32_t                          plannedDetSegs { 0u };
 	uint32_t                          plannedDetSegsPartner { 0u };
 	int32_t                           planeDepth { 0 };
+	uint8_t                           ctaMaxLumCode { 0u };
 	rdna4hdmiauto::SecondaryScanoutSlot scanout {};
 };
 
@@ -2963,15 +2965,28 @@ bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *o
 	return found;
 }
 
-void sync_secondary_hdr10_gamma_locked(uint32_t leadOtg,
+void sync_secondary_hdr10_gamma_locked(uint32_t displayIndex,
+                                       uint32_t leadOtg,
                                        uint32_t activePartner,
                                        uint32_t priorPartner,
-                                       bool hdr10Active) {
+                                       bool hdr10Active,
+                                       uint32_t metaMaxLumNits,
+                                       uint8_t ctaMaxLumCode) {
 	if (leadOtg >= DCN41_NUM_PIPES) return;
+	if (displayIndex < RDNA4_HDR_REFWHITE_MAX_HEADS) {
+		hdrRefWhiteNoteHeadState(displayIndex, true, hdr10Active, metaMaxLumNits, ctaMaxLumCode);
+	}
 	uint32_t pipes[2] { leadOtg, 0xFFFFFFFFu };
 	uint32_t pipeCount = 1u;
 	if (activePartner < DCN41_NUM_PIPES && activePartner != leadOtg) {
 		pipes[pipeCount++] = activePartner;
+	}
+	if (hdr10Active && displayIndex < RDNA4_HDR_REFWHITE_MAX_HEADS) {
+		(void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+		    pipes, pipeCount,
+		    hdrRefWhiteEffectiveNits(displayIndex),
+		    hdrRefWhitePeakNits(displayIndex),
+		    /*applyHwNow=*/false);
 	}
 	(void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
 	    pipes, pipeCount, hdr10Active);
@@ -3323,6 +3338,11 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	const uint8_t cappedBpc = (linkBpcCap >= 10u) ? ((linkBpcCap >= 12u) ? 12u : 10u) : 8u;
 	const uint8_t desiredBpc = ((depth == 1 || wantHdr10) && sinkMaxBpc >= 10u && cappedBpc >= 10u) ? 10u : 8u;
 	const auto hdrMeta = hdrMetaOverride ? *hdrMetaOverride : rdna4modeset::defaultBt2020HdrMeta();
+	rdna4edidmodes::CtaColorCaps secCtaCaps {};
+	if (edid && edidLen >= 256u) {
+		rdna4edidmodes::parseCtaColorCaps(edid, edidLen, &secCtaCaps);
+	}
+	const uint8_t secCtaMaxLum = (secCtaCaps.maxLum != 0u) ? secCtaCaps.maxLum : sl.ctaMaxLumCode;
 	const uint32_t targetDisplayId = 1u + displayIndex;
 
 	uint8_t nextLinkBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
@@ -3408,8 +3428,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				return false;
 			}
 			sync_secondary_hdr10_gamma_locked(
-			    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-			    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
+			    displayIndex, sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+			    rdna4multi::kPipeNone, effectiveHdr && hdrOk,
+			    hdrMeta.maxLuminance, secCtaMaxLum);
 			lease.release();
 			nextLinkBpc = hdmiPlan.bpc;
 			nextHdrActive = effectiveHdr && hdrOk;
@@ -3742,9 +3763,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				SecDpLeaseHolder gammaLease;
 				if (gammaLease.ensure()) {
 					sync_secondary_hdr10_gamma_locked(
-					    sl.otg, activePartnerPipe,
+					    displayIndex, sl.otg, activePartnerPipe,
 					    sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-					    effectiveHdrMut);
+					    effectiveHdrMut, hdrMeta.maxLuminance, secCtaMaxLum);
 					gammaLease.release();
 				}
 			}
@@ -3815,8 +3836,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			}
 			if (lease.ensure()) {
 				sync_secondary_hdr10_gamma_locked(
-				    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-				    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
+				    displayIndex, sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+				    rdna4multi::kPipeNone, effectiveHdr && hdrOk,
+				    hdrMeta.maxLuminance, secCtaMaxLum);
 			}
 			lease.release();
 			nextLinkBpc = dpBpc;
@@ -3955,9 +3977,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 				}
 				if (lease.ensure()) {
 					sync_secondary_hdr10_gamma_locked(
-					    sl.otg, rdna4multi::kPipeNone,
+					    displayIndex, sl.otg, rdna4multi::kPipeNone,
 					    sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-					    effectiveHdr && hdrOk);
+					    effectiveHdr && hdrOk, hdrMeta.maxLuminance, secCtaMaxLum);
 				}
 				lease.release();
 			}
@@ -4023,6 +4045,7 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.plannedDetSegs = nextPlannedDetSegs;
 		live.plannedDetSegsPartner = nextPlannedDetSegsPartner;
 		live.planeDepth = depth;
+		live.ctaMaxLumCode = secCtaMaxLum;
 		if (planeReplaced) {
 			live.scanout = rdna4hdmiauto::SecondaryScanoutSlot {};
 			live.scanout.active = true;
@@ -4138,8 +4161,8 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 	const bool finalHdr = effectiveHdr && hdrOk;
 	if (lease.ensure()) {
 		sync_secondary_hdr10_gamma_locked(
-		    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-		    rdna4multi::kPipeNone, finalHdr);
+		    displayIndex, sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+		    rdna4multi::kPipeNone, finalHdr, hdrMeta.maxLuminance, sl.ctaMaxLumCode);
 	}
 	lease.release();
 
@@ -4156,6 +4179,60 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 	         displayIndex, sl.otg, finalHdr ? "HDR10" : "SDR",
 	         wantHdr10 ? 1u : 0u, static_cast<unsigned>(curBpc), hdrOk ? 1u : 0u);
 	return !wantHdr10 || finalHdr;
+}
+
+bool autoSecondaryApplyHdrRefWhite(GarnetDriver *owner,
+                                   uint32_t displayIndex,
+                                   uint32_t effNits,
+                                   uint32_t peakNits) {
+	if (displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) {
+		return false;
+	}
+	const uint32_t clamped = dcn41_hdr_refwhite_clamp(effNits);
+	uint32_t otg = 0xFFFFFFFFu;
+	uint32_t partner = rdna4multi::kPipeNone;
+	bool active = false;
+	bool hdrActive = false;
+
+	IOLockLock(gAutoLock);
+	const ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
+	if (sl.active && sl.otg < DCN41_NUM_PIPES) {
+		active = true;
+		otg = sl.otg;
+		partner = sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone;
+		hdrActive = sl.mode.hdrEnabled;
+	}
+	IOLockUnlock(gAutoLock);
+
+	if (!active || otg >= DCN41_NUM_PIPES) {
+		return false;
+	}
+
+	uint32_t pipes[2] { otg, 0xFFFFFFFFu };
+	uint32_t pipeCount = 1u;
+	if (partner < DCN41_NUM_PIPES && partner != otg) {
+		pipes[pipeCount++] = partner;
+	}
+
+	if (!hdrActive || !owner ||
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked() ||
+	    owner->ensureAwakeForDisplay() != kIOReturnSuccess ||
+	    bind(owner) != 0u) {
+		(void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+		    pipes, pipeCount, clamped, peakNits, /*applyHwNow=*/false);
+		return true;
+	}
+
+	SecDpLeaseHolder lease;
+	if (!lease.ensure()) {
+		return false;
+	}
+	const dcn41_gamma_status_t st =
+	    garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+	        pipes, pipeCount, clamped, peakNits, /*applyHwNow=*/true);
+	lease.release();
+	return st == DCN41_GAMMA_OK;
 }
 
 namespace {

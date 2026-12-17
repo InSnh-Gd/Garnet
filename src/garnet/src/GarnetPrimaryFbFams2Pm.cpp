@@ -1110,6 +1110,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         if (fHdrActive) {
                             __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
                             fHdrPayloadDirty = false;
+                            rdna4dcn::hdrRefWhiteNoteHeadState(0u, false, false,
+                                                               fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                                               fCtaCaps.maxLum);
                             // syncHdr10SignalingLocked() early-returns when both sides are
                             // already false, so release the gamma controller and DDC locks here
                             // or post-DPMS SDR gamma and brightness stay HDR10-locked.

@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "../GarnetMetalOps.h"
+#include "../dcn/dcn41_gamma_pure.h"
 #include "../dcn/dcn_display_pipe_pure.h"
 #include "garnet_boot_default_pure.h"
 #include "garnet_latch_pure.h"
@@ -601,13 +602,35 @@ constexpr uint32_t rgha_to_l10r(uint16_t r16, uint16_t g16, uint16_t b16, uint16
     return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
 }
 
-// Pure integer (zero-FP/SIMD) linear extended FP16 (1.0 == 203 nits SDR white) ->
-// 10-bit SMPTE ST.2084 PQ OETF [0..1023]. Indexed by (h >> 6) over [0x0000..0x5240]
-// (0..50.0 linear, clamping >= 49.28125 / 10,000 nits to 1023 and negatives/NaN to 0).
-inline uint32_t fp16_linear_to_pq10(uint16_t h) {
+// Pure integer linear extended FP16 (1.0 == refWhiteNits SDR white, default 203) ->
+// 10-bit SMPTE ST.2084 PQ OETF [0..1023]. At 203 nits, indexed by (h >> 6) over [0x0000..0x5240]
+// (clamping >= 10,000 nits / +Inf to 1023 and negatives/NaN to 0); non-203 nits scales in log2 space.
+inline uint32_t fp16_linear_to_pq10(uint16_t h, uint32_t refWhiteNits = DCN41_HDR_REFWHITE_DEFAULT_NITS) {
     if ((h & 0x8000u) != 0u) return 0u;
     if ((h & 0x7FFFu) > 0x7C00u) return 0u;  // NaN -> 0
-    if (h >= 0x5229u) return 1023u;          // >= 49.28125 (>= 10,000 nits) or +Inf -> 1023
+    if (h == 0x7C00u) return 1023u;          // +Inf -> 1023
+    if (h == 0x0000u) return 0u;             // +0.0 -> 0
+    const uint32_t effRw = dcn41_hdr_refwhite_clamp(refWhiteNits);
+    if (effRw != DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+        const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+        const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+        int32_t e = 0;
+        uint32_t m10 = 0u;
+        if (exp == 0u) {
+            const uint32_t msb = dcn41_gamma_msb64(static_cast<uint64_t>(mant));
+            e = static_cast<int32_t>(msb) - 24;
+            m10 = (mant << (10u - msb)) & 0x3FFu;
+        } else {
+            e = static_cast<int32_t>(exp) - 15;
+            m10 = mant;
+        }
+        const int32_t log2H = (e << 16) + dcn41_hdr_log2_mant10_q16(m10);
+        const int32_t log2Y = log2H + dcn41_hdr_log2_u32_q16(effRw) - DCN41_HDR_LOG2_10000_Q16;
+        const uint32_t pq16 = static_cast<uint32_t>(dcn41_hdr_log2_q16_to_pq16(log2Y));
+        const uint32_t pq10 = (pq16 * 1023u + 32768u) >> 16;
+        return (pq10 > 1023u) ? 1023u : pq10;
+    }
+    if (h >= 0x5229u) return 1023u;          // >= 49.28125 (>= 10,000 nits) -> 1023
     static constexpr uint16_t kFp16ToPq16[330] = {
             0u,   358u,   527u,   657u,   767u,   864u,   951u,  1030u,  1104u,  1173u,
          1238u,  1299u,  1357u,  1413u,  1466u,  1517u,  1566u,  1614u,  1660u,  1704u,
@@ -652,19 +675,20 @@ inline uint32_t fp16_linear_to_pq10(uint16_t h) {
     return (pq10 > 1023u) ? 1023u : pq10;
 }
 
-// Pure integer 64-bit linear RGBA16F ('RGhA') -> 10-bit ST.2084 PQ ARGB2101010 ('l10r')
-// for HDR10 CPU fallback frames so 203-nit linear white encodes to ~594/1023 instead of 10,000 nits.
-inline uint32_t rgha_to_l10r_pq(uint16_t r16, uint16_t g16, uint16_t b16, uint16_t a16) {
-    const uint32_t r10 = fp16_linear_to_pq10(r16);
-    const uint32_t g10 = fp16_linear_to_pq10(g16);
-    const uint32_t b10 = fp16_linear_to_pq10(b16);
+// Linear RGBA16F ('RGhA') -> 10-bit ST.2084 PQ ARGB2101010 ('l10r') for HDR10 CPU fallback.
+inline uint32_t rgha_to_l10r_pq(uint16_t r16, uint16_t g16, uint16_t b16, uint16_t a16,
+                                uint32_t refWhiteNits = DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+    const uint32_t r10 = fp16_linear_to_pq10(r16, refWhiteNits);
+    const uint32_t g10 = fp16_linear_to_pq10(g16, refWhiteNits);
+    const uint32_t b10 = fp16_linear_to_pq10(b16, refWhiteNits);
     const uint32_t a2  = (fp16_to_unorm16(a16) * 3u + 32768u) >> 16;
     return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
 }
 
 // Convert 8 Bpp 'RGhA' pixels in buf[0..pixelCount*8) in-place into 4 Bpp buf[0..pixelCount*4).
 // Safe in-place because destination index i*4 <= source index i*8 for all i >= 0.
-inline void convert_rgha_chunk_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
+inline void convert_rgha_chunk_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op,
+                                       uint32_t refWhiteNits = DCN41_HDR_REFWHITE_DEFAULT_NITS) {
     if (op != kCopyRghaToBgra && op != kCopyRghaToL10r && op != kCopyRghaToL10rPq) return;
     for (uint64_t i = 0ull; i < pixelCount; ++i) {
         const uint8_t *s = buf + i * 8ull;
@@ -672,7 +696,7 @@ inline void convert_rgha_chunk_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp
         const uint16_t g16 = static_cast<uint16_t>(static_cast<uint32_t>(s[2]) | (static_cast<uint32_t>(s[3]) << 8));
         const uint16_t b16 = static_cast<uint16_t>(static_cast<uint32_t>(s[4]) | (static_cast<uint32_t>(s[5]) << 8));
         const uint16_t a16 = static_cast<uint16_t>(static_cast<uint32_t>(s[6]) | (static_cast<uint32_t>(s[7]) << 8));
-        const uint32_t dst = (op == kCopyRghaToL10rPq) ? rgha_to_l10r_pq(r16, g16, b16, a16)
+        const uint32_t dst = (op == kCopyRghaToL10rPq) ? rgha_to_l10r_pq(r16, g16, b16, a16, refWhiteNits)
                            : (op == kCopyRghaToL10r)   ? rgha_to_l10r(r16, g16, b16, a16)
                                                        : rgha_to_bgra8(r16, g16, b16, a16);
         uint8_t *d = buf + i * 4ull;

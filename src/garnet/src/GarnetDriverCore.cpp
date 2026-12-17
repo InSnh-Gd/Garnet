@@ -44,6 +44,7 @@
 #include "GarnetSmcOps.h"
 #include "GarnetUserClient.hpp"
 #include "amd/garnet_display_vm.h"
+#include "dcn/dcn_hdr_refwhite.hpp"
 #include "amd/garnet_display_vm_pure.h"
 #include "garnet_version.h"
 #include "syskc_latebind.hpp"
@@ -1459,6 +1460,8 @@ bool GarnetDriver::start(IOService *provider) {
     smcOpsActivate();
 
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
+    rdna4dcn::hdrRefWhiteInitBootArgs();
+    rdna4dcn::hdrRefWhitePublishDriverSummary(this);
     rdna4dcn::attach(this);
     garnet::dcn::sharedDisplayHdcpController().attachDriver(this);
 

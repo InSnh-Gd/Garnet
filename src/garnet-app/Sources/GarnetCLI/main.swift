@@ -465,14 +465,17 @@ struct GarnetCLI {
             valueFlags: [
                 "--config", "--sysroot", "--hdr", "--link-bpc", "--high-refresh-synth",
                 "--scaler", "--uhbr", "--vrr", "--hdmi-frl",
+                "--hdr-refwhite", "--hdr-slider", "--display",
             ],
-            boolFlags: ["--json", "--defaults"]
+            boolFlags: ["--json", "--defaults", "--live"]
         )
         switch sub {
         case "status":
             let env = buildEnv(sysRoot: parsed.options["--sysroot"])
             let rep = DiagnosticsManager.collectStatus(env: env)
             let liveOpts = OpenCoreValidator.DisplayFeatureOptions.from(bootArgs: rep.bootArgs ?? "")
+            let ioregHdr = GarnetHdrRefWhiteControl.collectIoregSnapshot(env: env)
+            let liveHdrState = HdrRefWhiteCLI.queryLiveState(silent: true)
             var configPath: String?
             var configOpts: OpenCoreValidator.DisplayFeatureOptions?
             if let target = parsed.options["--config"] ?? parsed.positional.first {
@@ -485,13 +488,26 @@ struct GarnetCLI {
                     let live: OpenCoreValidator.DisplayFeatureOptions
                     let configPath: String?
                     let config: OpenCoreValidator.DisplayFeatureOptions?
+                    let ioregHdrRefWhite: GarnetHdrRefWhiteIoregSnapshot
+                    let liveHdrRefWhite: RDNA4HdrRefWhiteStateSnapshot?
                 }
-                try emitJSON(DisplayOptionsStatusJSON(live: liveOpts, configPath: configPath, config: configOpts))
+                try emitJSON(DisplayOptionsStatusJSON(
+                    live: liveOpts,
+                    configPath: configPath,
+                    config: configOpts,
+                    ioregHdrRefWhite: ioregHdr,
+                    liveHdrRefWhite: liveHdrState
+                ))
             } else {
                 let show = configOpts ?? liveOpts
                 let source = configPath != nil ? "OpenCore config (\(configPath!))" : "Live boot-args"
                 print("Display, High-Refresh & HDR (\(source)):")
                 print("  HDR10 & 10-bit:           \(show.hdrEnabled ? "ON (default)" : "OFF")")
+                let rwLabel = show.hdrRefWhiteNits == 0
+                    ? "Auto (203 nits hardware bypass)"
+                    : "\(show.hdrRefWhiteNits) nits"
+                print("  HDR SDR reference white:  \(rwLabel)")
+                print("  HDR brightness slider:    \(show.hdrBrightnessSlider ? "ON (default)" : "OFF (garnet-hdr-slider=0)")")
                 print("  Link color depth cap:     \(show.linkBpcCap) bpc")
                 print("  High-refresh synthesis:   \(show.highRefreshSynth ? "ON (default)" : "OFF")")
                 print("  HiDPI scaler:             \(show.hidpiScaler ? "ON (default)" : "OFF")")
@@ -499,63 +515,132 @@ struct GarnetCLI {
                 let vrrStr = show.vrrMode == 0 ? "off" : (show.vrrMode == 2 ? "force" : "standby (default)")
                 print("  Adaptive Sync / VRR:      \(vrrStr)")
                 print("  HDMI 2.1 FRL:             \(show.hdmiFrlOptIn ? "ON (default)" : "OFF (garnet-hdmi-frl=0)")")
+                if let st = liveHdrState {
+                    let onlineHeads = st.heads.filter { $0.online }
+                    let summaryHeads = onlineHeads.isEmpty ? Array(st.heads.prefix(1)) : onlineHeads
+                    print("  Live driver HDR refwhite:")
+                    for h in summaryHeads {
+                        let modeStr = h.hdrActive ? (h.lutActive ? "HDR10 LUT" : "HDR10 bypass") : "SDR"
+                        let lockStr = h.sliderLocked ? " slider-bridged(max \(h.sliderMaxNits) nits)" : ""
+                        print("    Display \(h.displayIndex): \(h.effectiveNits) nits [\(h.source), \(modeStr), peak \(h.peakNits) nits\(lockStr)]")
+                    }
+                } else if ioregHdr.available {
+                    print("  Live driver HDR refwhite: \(ioregHdr.effectiveNits) nits (IORegistry)")
+                }
             }
             return 0
         case "set":
-            guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
+            let wantLive = parsed.flags.contains("--live")
+            let targetPath = parsed.options["--config"] ?? parsed.positional.first
+            guard targetPath != nil || wantLive else {
                 throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "display-options set requires --config <EFI-or-config.plist>"
+                    NSLocalizedDescriptionKey: "display-options set requires --config <EFI-or-config.plist> or --live"
                 ])
             }
-            let targetURL = URL(fileURLWithPath: targetPath)
-            var opts = parsed.flags.contains("--defaults")
-                ? OpenCoreValidator.DisplayFeatureOptions()
-                : try OpenCoreValidator.readDisplayOptions(configURL: targetURL)
-            if let bpcRaw = parsed.options["--link-bpc"] {
-                guard let bpc = Int(bpcRaw), bpc == 8 || bpc == 10 || bpc == 12 else {
-                    throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Invalid --link-bpc '\(bpcRaw)' (expected 8, 10, or 12)"
-                    ])
+            let parsedRefWhite: Int? = try parsed.options["--hdr-refwhite"].map {
+                try GarnetHdrRefWhiteControl.parseRefWhiteArg($0)
+            }
+            let targetDisplay: UInt32 = try parsed.options["--display"].map {
+                try GarnetHdrRefWhiteControl.parseDisplayTarget($0)
+            } ?? GarnetHdrRefWhiteControl.displayAll
+            if parsed.options["--display"] != nil && !wantLive {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "--display applies only with --live"
+                ])
+            }
+            if wantLive && parsedRefWhite == nil && !parsed.flags.contains("--defaults") {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "--live requires --hdr-refwhite <80..1000|auto> or --defaults"
+                ])
+            }
+
+            var configResult: DisplayOptionsUpdateResult?
+            if let targetPath {
+                let targetURL = URL(fileURLWithPath: targetPath)
+                var opts = parsed.flags.contains("--defaults")
+                    ? OpenCoreValidator.DisplayFeatureOptions()
+                    : try OpenCoreValidator.readDisplayOptions(configURL: targetURL)
+                if let bpcRaw = parsed.options["--link-bpc"] {
+                    guard let bpc = Int(bpcRaw), bpc == 8 || bpc == 10 || bpc == 12 else {
+                        throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid --link-bpc '\(bpcRaw)' (expected 8, 10, or 12)"
+                        ])
+                    }
+                    opts.linkBpcCap = bpc
+                    if bpc < 10 { opts.hdrEnabled = false }
                 }
-                opts.linkBpcCap = bpc
-                if bpc < 10 { opts.hdrEnabled = false }
-            }
-            if let hdrRaw = parsed.options["--hdr"] {
-                let on = try parseOnOff(hdrRaw, flag: "--hdr")
-                opts.hdrEnabled = on
-                if on && opts.linkBpcCap < 10 { opts.linkBpcCap = 10 }
-            }
-            if let synthRaw = parsed.options["--high-refresh-synth"] {
-                opts.highRefreshSynth = try parseOnOff(synthRaw, flag: "--high-refresh-synth")
-            }
-            if let scalerRaw = parsed.options["--scaler"] {
-                opts.hidpiScaler = try parseOnOff(scalerRaw, flag: "--scaler")
-            }
-            if let uhbrRaw = parsed.options["--uhbr"] {
-                opts.dpUhbr = try parseOnOff(uhbrRaw, flag: "--uhbr")
-            }
-            if let vrrRaw = parsed.options["--vrr"] {
-                switch vrrRaw.lowercased() {
-                case "off", "0": opts.vrrMode = 0
-                case "standby", "1", "default": opts.vrrMode = 1
-                case "force", "2": opts.vrrMode = 2
-                default:
-                    throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Invalid --vrr '\(vrrRaw)' (expected off, standby, or force)"
-                    ])
+                if let hdrRaw = parsed.options["--hdr"] {
+                    let on = try parseOnOff(hdrRaw, flag: "--hdr")
+                    opts.hdrEnabled = on
+                    if on && opts.linkBpcCap < 10 { opts.linkBpcCap = 10 }
                 }
+                if let synthRaw = parsed.options["--high-refresh-synth"] {
+                    opts.highRefreshSynth = try parseOnOff(synthRaw, flag: "--high-refresh-synth")
+                }
+                if let scalerRaw = parsed.options["--scaler"] {
+                    opts.hidpiScaler = try parseOnOff(scalerRaw, flag: "--scaler")
+                }
+                if let uhbrRaw = parsed.options["--uhbr"] {
+                    opts.dpUhbr = try parseOnOff(uhbrRaw, flag: "--uhbr")
+                }
+                if let vrrRaw = parsed.options["--vrr"] {
+                    switch vrrRaw.lowercased() {
+                    case "off", "0": opts.vrrMode = 0
+                    case "standby", "1", "default": opts.vrrMode = 1
+                    case "force", "2": opts.vrrMode = 2
+                    default:
+                        throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid --vrr '\(vrrRaw)' (expected off, standby, or force)"
+                        ])
+                    }
+                }
+                if let frlRaw = parsed.options["--hdmi-frl"] {
+                    opts.hdmiFrlOptIn = try parseOnOff(frlRaw, flag: "--hdmi-frl")
+                }
+                if let rw = parsedRefWhite {
+                    opts.hdrRefWhiteNits = rw
+                }
+                if let sliderRaw = parsed.options["--hdr-slider"] {
+                    opts.hdrBrightnessSlider = try parseOnOff(sliderRaw, flag: "--hdr-slider")
+                }
+                configResult = try OpenCoreValidator.setDisplayOptions(targetURL: targetURL, displayOptions: opts)
             }
-            if let frlRaw = parsed.options["--hdmi-frl"] {
-                opts.hdmiFrlOptIn = try parseOnOff(frlRaw, flag: "--hdmi-frl")
+
+            var liveState: RDNA4HdrRefWhiteStateSnapshot?
+            if wantLive {
+                let liveNits = parsedRefWhite ?? 0
+                liveState = try HdrRefWhiteCLI.applyLive(displayIndex: targetDisplay, refWhiteNits: liveNits)
             }
-            let res = try OpenCoreValidator.setDisplayOptions(targetURL: targetURL, displayOptions: opts)
+
             if parsed.flags.contains("--json") {
-                try emitJSON(res)
+                if let res = configResult, liveState == nil {
+                    try emitJSON(res)
+                } else {
+                    struct DisplayOptionsSetJSON: Codable {
+                        let config: DisplayOptionsUpdateResult?
+                        let liveHdrRefWhite: RDNA4HdrRefWhiteStateSnapshot?
+                    }
+                    try emitJSON(DisplayOptionsSetJSON(config: configResult, liveHdrRefWhite: liveState))
+                }
             } else {
-                print("Updated display/HDR settings in \(res.configPath)")
-                print("  Backup:    \(res.backupPath)")
-                print("  boot-args: \(res.bootArgs)")
-                print("  Reboot required for changes to take effect.")
+                if let st = liveState {
+                    let dispLabel = (targetDisplay == GarnetHdrRefWhiteControl.displayAll) ? "all displays" : "display \(targetDisplay)"
+                    let reqNits = parsedRefWhite ?? 0
+                    let effLabel = (reqNits == 0 || reqNits == GarnetHdrRefWhiteControl.defaultNits)
+                        ? "203 nits (hardware bypass)"
+                        : "\(reqNits) nits"
+                    print("Applied live HDR SDR reference white on \(dispLabel): \(effLabel)")
+                    for h in st.heads where h.online || (targetDisplay != GarnetHdrRefWhiteControl.displayAll && UInt32(h.displayIndex) == targetDisplay) {
+                        let stateStr = h.hdrActive ? (h.lutActive ? "HDR10 LUT active" : "HDR10 bypass") : "SDR (staged for next HDR10 session)"
+                        print("  Display \(h.displayIndex): \(h.effectiveNits) nits (\(stateStr), peak \(h.peakNits) nits)")
+                    }
+                }
+                if let res = configResult {
+                    print("Updated display/HDR settings in \(res.configPath)")
+                    print("  Backup:    \(res.backupPath)")
+                    print("  boot-args: \(res.bootArgs)")
+                    print("  Reboot required for config.plist boot-arg changes to take effect.")
+                }
             }
             return 0
         default:
@@ -1249,8 +1334,8 @@ struct GarnetCLI {
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           multi-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             Toggle automatic DP / HDMI multi-display for up to 4 displays (enabled by default; sets garnet-multi-display=0 to disable, reboot required; alias: dual-display).
-          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
-            Inspect or update display, high-refresh, HiDPI, and HDR10 boot-args without modifying kexts, power settings, or SIP.
+          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--hdr-refwhite <80..1000|auto>] [--hdr-slider on|off] [--live] [--display <0..3|all>] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
+            Inspect or update display, high-refresh, HiDPI, and HDR10 options (pass --live with --hdr-refwhite to update active HDR10 displays immediately without rebooting).
           display-rotate <status|list|set> [<0|90|180|270>] [--display <index|0xHEX|main>] [--json]
             Inspect online displays or rotate a display (0, 90, 180, or 270 degrees) via IOKit framebuffer transform.
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]

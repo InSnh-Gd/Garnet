@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetUserClient.cpp: Root-only diagnostic user client (selectors 0..25,
+// GarnetUserClient.cpp: Root-only diagnostic & control user client (selectors 0..27,
 // per-client VRAM allocation table, legacy refusal when native VM is armed,
 // and strictly read-only 'FBSC'/'FBVR' diagnostic memory mappings).
 
@@ -22,6 +22,7 @@
 #include "amd/rdna4_log.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_hazard_pure.h"
+#include "dcn/dcn_hdr_refwhite.hpp"
 #include "dcn41_allow.h"
 
 #define super IOUserClient
@@ -592,6 +593,38 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
                 memcpy(args->structureOutput, &st, sizeof(st));
                 args->structureOutputSize = sizeof(st);
             }
+        }
+        return kr;
+    }
+
+    case kRDNA4SelHdrRefWhiteGet: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4HdrRefWhiteState)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4HdrRefWhiteState st {};
+        const IOReturn kr = rdna4dcn::hdrRefWhiteGetUcState(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelHdrRefWhiteSet: {
+        if (!fTask ||
+            IOUserClient::clientHasPrivilege(fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+            return kIOReturnNotPrivileged;
+        }
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4HdrRefWhiteRequest)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4HdrRefWhiteRequest req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        RDNA4HdrRefWhiteState st {};
+        const IOReturn kr = rdna4dcn::hdrRefWhiteSetUcRequest(fDriver, req, &st);
+        if (kr == kIOReturnSuccess && args->structureOutput &&
+            args->structureOutputSize >= sizeof(RDNA4HdrRefWhiteState)) {
+            memcpy(args->structureOutput, &st, sizeof(st));
+            args->structureOutputSize = sizeof(st);
         }
         return kr;
     }

@@ -22,6 +22,7 @@
 #include "dcn/dcn41_gamma_hw.hpp"
 #include "dcn/dcn41_hdcp_hw.hpp"
 #include "dcn/dcn41_hdmi_auto.h"
+#include "dcn/dcn_hdr_refwhite.hpp"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
@@ -2430,7 +2431,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 					return kIOReturnUnsupported;
 				}
 				fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
-				fHdrRefWhiteNits = 203u;
+				fHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(dispIdx);
 				fHdrMetaValid = false;
 				fHdrRequested = false;
 				rc = kIOReturnSuccess;
@@ -2451,15 +2452,14 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 						IOLockUnlock(gNubLock);
 						return kIOReturnUnsupported;
 					}
-					uint32_t refWhite = 203u;
 					rdna4modeset::hdrMetaFromAppleV1(
-					    static_cast<const uint8_t *>(req->buf), &fHdrMeta, &refWhite);
-					fHdrRefWhiteNits = refWhite;
+					    static_cast<const uint8_t *>(req->buf), &fHdrMeta, nullptr);
+					fHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(dispIdx);
 					fHdrMetaValid = true;
 					fHdrRequested = true;
 				} else {
 					fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
-					fHdrRefWhiteNits = 203u;
+					fHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(dispIdx);
 					fHdrMetaValid = false;
 					fHdrRequested = false;
 				}
@@ -2474,6 +2474,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			              fHdrAdvOn && fHdr10Gate, fCtaCaps, effBpc, fCurrentDepth,
 			              modeWantsHdr || fHdrRequested);
 			metaCopy = fHdrMeta;
+			const uint8_t ctaMaxLumCopy = fCtaCaps.maxLum;
 			owner = fOwner;
 			owner->retain();
 			IOLockUnlock(gNubLock);
@@ -2483,7 +2484,15 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			bool newHdrActive = false;
 			(void)rdna4dcn::autoSecondarySyncHdrMeta(owner, dispIdx, wantHdr, metaCopy, &newHdrActive);
 			if (dispIdx > 0u && dispIdx < rdna4ddc::kMaxHeads) {
+				rdna4dcn::hdrRefWhiteNoteHeadState(dispIdx, true, newHdrActive,
+				                                   newHdrActive ? metaCopy.maxLuminance : 0u,
+				                                   ctaMaxLumCopy);
+				const uint32_t effRw = rdna4dcn::hdrRefWhiteEffectiveNits(dispIdx);
+				GarnetDisplayNub::publishHdrRefWhite(dispIdx, effRw);
 				garnet_ddc_set_hdr_active(dispIdx, newHdrActive);
+				if (newHdrActive) {
+					garnet_ddc_sync_hdr_refwhite(dispIdx, effRw, rdna4dcn::hdrRefWhiteSliderMaxNits(dispIdx));
+				}
 			}
 			owner->release();
 
@@ -4327,12 +4336,20 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	nub->fIsDp = isDp;
 	nub->fSnapValid = true;
 	nub->rebuildModesLocked(effectiveLinkInfo, allowDualDsc);
+	const uint8_t pubCtaMaxLum = nub->fCtaCaps.maxLum;
+	const bool pubHdrActive = nub->fHdrActive;
+	const uint32_t pubMetaMaxLum = nub->fHdrMetaValid ? nub->fHdrMeta.maxLuminance : 0u;
 	++nub->fGeneration;
 	nub->setProperty("Garnet,DisplayTransport", isDp ? "DP" : "HDMI");
 	nub->setProperty("Garnet,DisplayOTG", snap.otg, 32);
 	nub->setProperty("Garnet,Online", kOSBooleanTrue);
 	recount_published_locked();
 	IOLockUnlock(gNubLock);
+
+	if (snap.index > 0u && snap.index < rdna4ddc::kMaxHeads) {
+		rdna4dcn::hdrRefWhiteNoteHeadState(snap.index, true, pubHdrActive, pubMetaMaxLum, pubCtaMaxLum);
+		GarnetDisplayNub::publishHdrRefWhite(snap.index, rdna4dcn::hdrRefWhiteEffectiveNits(snap.index));
+	}
 
 	NUBLOG("online index=%u otg=%u %ux%u pitch=%u %s gen=%llu",
 	       snap.index, snap.otg, snap.w, snap.h, snap.pitchBytes, isDp ? "DP" : "HDMI",
@@ -4384,7 +4401,7 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		nub->fHdrMetaValid = false;
 		nub->fHdrRequested = false;
 		nub->fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
-		nub->fHdrRefWhiteNits = 203u;
+		nub->fHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(index);
 		++nub->fGeneration;
 		nub->setProperty("Garnet,Online", kOSBooleanFalse);
 		nub->removeProperty("Garnet,DisplayOTG");
@@ -4402,6 +4419,10 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		}
 		if (nub) nub->publishHdcpStateProperties(nullptr);
 	}
+	if (index > 0u && index < rdna4ddc::kMaxHeads) {
+		rdna4dcn::hdrRefWhiteNoteHeadState(index, false, false, 0u, 0u);
+	}
+
 	if (wasDdc && index < rdna4ddc::kMaxHeads) {
 		if (notifyOs) {
 			garnet_ddc_on_hpd(index, false, nullptr);
@@ -4653,4 +4674,21 @@ bool GarnetDisplayNub::timingForIndex(uint32_t index, uint32_t *otgOut, uint64_t
 	if (pixHzOut) *pixHzOut = nub->fSnap.pixHz;
 	IOLockUnlock(gNubLock);
 	return true;
+}
+
+void GarnetDisplayNub::publishHdrRefWhite(uint32_t index, uint32_t effNits) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
+	const uint32_t clamped = dcn41_hdr_refwhite_clamp(effNits);
+	GarnetDisplayNub *nub = nullptr;
+	IOLockLock(gNubLock);
+	nub = gNubs[index - 1u];
+	if (nub) {
+		nub->fHdrRefWhiteNits = clamped;
+		nub->retain();
+	}
+	IOLockUnlock(gNubLock);
+	if (nub) {
+		nub->setProperty("Garnet,HdrRefWhiteNits", static_cast<uint64_t>(clamped), 32u);
+		nub->release();
+	}
 }

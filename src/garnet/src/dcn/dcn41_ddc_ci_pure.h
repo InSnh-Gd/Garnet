@@ -14,6 +14,7 @@
 
 #include "dispread.h"
 #include "dcn41_hazard_pure.h"
+#include "dcn_hdr_refwhite_pure.h"
 
 namespace rdna4ddc {
 
@@ -327,18 +328,25 @@ struct BootPolicy {
     bool i2cEnabled = true;
     bool ddcParamHandlerEnabled = true;
     bool edmCapabilityTag = true;
+    bool hdrSliderEnabled = true;
 };
 
 // garnet-i2c=0 disables both GarnetI2CInterface and GarnetDisplayParameterHandler.
 // garnet-ddc=0 disables GarnetDisplayParameterHandler while keeping GarnetI2CInterface active.
 // garnet-ddc-edm=0/1 toggles "(model(EDM))" OSData in IODisplayCapabilityString (default ON).
+// garnet-hdr-slider=0/1 bridges macOS brightness slider to HDR10 SDR reference white ONLY when
+// hdr10Active && hdrBrightnessLocked (default ON).
 constexpr BootPolicy compute_boot_policy(bool hasI2cArg, uint32_t i2cVal,
                                          bool hasDdcArg, uint32_t ddcVal,
-                                         bool hasEdmArg, uint32_t edmVal) {
+                                         bool hasEdmArg, uint32_t edmVal,
+                                         bool hasHdrSliderArg = false,
+                                         uint32_t hdrSliderVal = 1u) {
     BootPolicy p {};
     p.i2cEnabled = (!hasI2cArg || i2cVal != 0u);
     p.ddcParamHandlerEnabled = p.i2cEnabled && (!hasDdcArg || ddcVal != 0u);
     p.edmCapabilityTag = p.ddcParamHandlerEnabled && (!hasEdmArg || edmVal != 0u);
+    p.hdrSliderEnabled = p.ddcParamHandlerEnabled &&
+                         rdna4hdr::boot_arg_hdr_slider_enabled(hasHdrSliderArg, hdrSliderVal);
     return p;
 }
 
@@ -450,6 +458,12 @@ struct DisplayDdcState {
     uint64_t lastProbeAttemptMs = 0u;
     bool hdr10Active = false;
     bool hdrBrightnessLocked = false;
+    bool hdrSliderBridgeEnabled = true;
+    bool hasSavedSdrBrightness = false;
+    uint16_t savedSdrBrightness = 0u;
+    uint32_t hdrRefWhiteNits = DCN41_HDR_REFWHITE_DEFAULT_NITS;
+    uint32_t hdrSliderMaxNits = DCN41_HDR_SLIDER_MAX_DEFAULT_NITS;
+    uint16_t hdrSliderValue = 0u;
     bool muteViaVcp8D = false;
     bool muteFallbackToVol62 = false;
     bool muted = false;
@@ -458,6 +472,11 @@ struct DisplayDdcState {
     uint64_t lastCommitRequestMs = 0u;
     uint64_t lastSaveSentMs = 0u;
 
+    bool is_hdr_slider_bridged() const {
+        return hdr10Active && hdrBrightnessLocked && hdrSliderBridgeEnabled &&
+               ch[kParamBrightness].supported && ch[kParamBrightness].maxValue > 0u;
+    }
+
     void reset_for_disconnect() {
         for (uint32_t i = 0u; i < kParamCount; ++i) ch[i] = VcpChannelState {};
         breaker.reset();
@@ -465,6 +484,9 @@ struct DisplayDdcState {
         probeRetryCount = 0u;
         lastProbeAttemptMs = 0u;
         hdrBrightnessLocked = false;
+        hasSavedSdrBrightness = false;
+        savedSdrBrightness = 0u;
+        hdrSliderValue = 0u;
         muteViaVcp8D = false;
         muteFallbackToVol62 = false;
         muted = false;
@@ -543,16 +565,60 @@ struct DisplayDdcState {
     }
 
     bool set_hdr10_active(bool active) {
+        const bool enteredHdr = !hdr10Active && active;
         const bool exitedHdr = hdr10Active && !active;
         hdr10Active = active;
-        if (!active) {
+        if (enteredHdr && ch[kParamBrightness].supported && ch[kParamBrightness].maxValue > 0u) {
+            savedSdrBrightness = ch[kParamBrightness].cachedValue;
+            hasSavedSdrBrightness = true;
+            hdrSliderValue = rdna4hdr::refwhite_nits_to_slider(
+                hdrRefWhiteNits, ch[kParamBrightness].maxValue, hdrSliderMaxNits);
+        } else if (!active) {
             hdrBrightnessLocked = false;
+            if (hasSavedSdrBrightness && ch[kParamBrightness].supported) {
+                const uint16_t restored = (savedSdrBrightness > ch[kParamBrightness].maxValue)
+                                              ? ch[kParamBrightness].maxValue
+                                              : savedSdrBrightness;
+                ch[kParamBrightness].cachedValue = restored;
+                ch[kParamBrightness].targetValue = restored;
+            }
+            hasSavedSdrBrightness = false;
             if (exitedHdr) {
                 breaker.reset();
                 reset_probe_retries();
             }
         }
         return exitedHdr;
+    }
+
+    // Reverse-sync macOS brightness slider position when refWhite or panel peak changes externally.
+    // Returns true when the HDR locked-brightness slider bridge is active and IODisplayParameters
+    // should reflect the updated slider value.
+    bool sync_hdr_refwhite_slider(uint32_t effNits, uint32_t sliderMaxNits) {
+        hdrRefWhiteNits = dcn41_hdr_refwhite_clamp(effNits);
+        hdrSliderMaxNits = (sliderMaxNits > DCN41_HDR_REFWHITE_DEFAULT_NITS &&
+                            sliderMaxNits <= DCN41_HDR_REFWHITE_MAX_NITS)
+                               ? sliderMaxNits
+                               : DCN41_HDR_SLIDER_MAX_DEFAULT_NITS;
+        if (ch[kParamBrightness].supported && ch[kParamBrightness].maxValue > 0u) {
+            hdrSliderValue = rdna4hdr::refwhite_nits_to_slider(
+                hdrRefWhiteNits, ch[kParamBrightness].maxValue, hdrSliderMaxNits);
+        }
+        return is_hdr_slider_bridged();
+    }
+
+    // Handle macOS brightness slider moves ONLY while hdr10Active && hdrBrightnessLocked.
+    // Never mutates saved SDR physical brightness or queues DDC/I2C writes.
+    bool request_set_hdr_slider(uint32_t rawValue, uint16_t *outClamped, uint32_t *outTargetNits) {
+        if (!is_hdr_slider_bridged()) return false;
+        const uint16_t maxV = ch[kParamBrightness].maxValue;
+        const uint16_t clamped = static_cast<uint16_t>((rawValue > maxV) ? maxV : rawValue);
+        hdrSliderValue = clamped;
+        const uint32_t targetNits = rdna4hdr::slider_to_refwhite_nits(clamped, maxV, hdrSliderMaxNits);
+        hdrRefWhiteNits = targetNits;
+        if (outClamped) *outClamped = clamped;
+        if (outTargetNits) *outTargetNits = targetNits;
+        return true;
     }
 
     bool has_any_verified_param() const {
@@ -573,6 +639,9 @@ struct DisplayDdcState {
     // Never clobbers cachedValue/targetValue while a write is pending, in flight, or settling.
     bool apply_continuous_probe(ParamId p, const VcpReply &reply, uint64_t nowMs) {
         if (p != kParamBrightness && p != kParamContrast && p != kParamSpeakerVolume) return false;
+        if (p == kParamBrightness && hdr10Active && hdrBrightnessLocked) {
+            return ch[p].supported;
+        }
         const bool busy = ch[p].pendingDirty || ch[p].writeInFlight;
         if (!vcp_reply_sane(reply)) {
             if (busy) {
@@ -593,6 +662,14 @@ struct DisplayDdcState {
             if (!ch[p].pendingDirty) {
                 ch[p].targetValue = ch[p].maxValue;
             }
+        }
+        if (p == kParamBrightness) {
+            if (!hdr10Active || !hasSavedSdrBrightness) {
+                savedSdrBrightness = ch[p].cachedValue;
+                hasSavedSdrBrightness = true;
+            }
+            hdrSliderValue = rdna4hdr::refwhite_nits_to_slider(
+                hdrRefWhiteNits, ch[p].maxValue, hdrSliderMaxNits);
         }
         if (p == kParamSpeakerVolume && ch[p].cachedValue > 0u) {
             savedVolumeBeforeMute = ch[p].cachedValue;
@@ -764,7 +841,11 @@ struct DisplayDdcState {
         return false;
     }
 
-    void complete_write(const PendingWrite &w, XferStatus st, uint64_t nowMs) {
+    void complete_write(const PendingWrite &w, XferStatus st, uint64_t nowMs,
+                        bool *outHdrLockedNow = nullptr,
+                        uint32_t *outBridgeTargetNits = nullptr) {
+        if (outHdrLockedNow) *outHdrLockedNow = false;
+        if (outBridgeTargetNits) *outBridgeTargetNits = 0u;
         if (w.param < kParamCount) {
             ch[w.param].writeInFlight = false;
         }
@@ -772,6 +853,10 @@ struct DisplayDdcState {
             if (w.param < kParamCount) {
                 ch[w.param].lastWriteMs = nowMs;
                 ch[w.param].lastProbeMs = nowMs;
+            }
+            if (w.param == kParamBrightness && !hdr10Active) {
+                savedSdrBrightness = w.logicalValue;
+                hasSavedSdrBrightness = true;
             }
             if (w.param == kParamAudioMute && muteFallbackToVol62 &&
                 ch[kParamSpeakerVolume].supported &&
@@ -786,10 +871,29 @@ struct DisplayDdcState {
             return;
         }
         if (w.isHdrBrightness && (st == XferStatus::kNack || st == XferStatus::kVcpUnsupported)) {
-            // Many HDR10 monitors lock OSD luminance; gate HDR brightness without tripping global breaker.
+            // Many HDR10 monitors lock OSD luminance; gate HDR physical DDC brightness without
+            // tripping the global breaker, preserve SDR physical brightness, and bridge slider
+            // moves to HDR10 SDR reference white when enabled.
             if (hdr10Active) {
                 hdrBrightnessLocked = true;
                 ch[kParamBrightness].pendingDirty = false;
+                if (hasSavedSdrBrightness && ch[kParamBrightness].supported) {
+                    const uint16_t restored = (savedSdrBrightness > ch[kParamBrightness].maxValue)
+                                                  ? ch[kParamBrightness].maxValue
+                                                  : savedSdrBrightness;
+                    ch[kParamBrightness].cachedValue = restored;
+                    ch[kParamBrightness].targetValue = restored;
+                }
+                if (outHdrLockedNow) *outHdrLockedNow = true;
+                if (is_hdr_slider_bridged()) {
+                    const uint16_t maxV = ch[kParamBrightness].maxValue;
+                    const uint16_t clamped = (w.logicalValue > maxV) ? maxV : w.logicalValue;
+                    hdrSliderValue = clamped;
+                    const uint32_t targetNits =
+                        rdna4hdr::slider_to_refwhite_nits(clamped, maxV, hdrSliderMaxNits);
+                    hdrRefWhiteNits = targetNits;
+                    if (outBridgeTargetNits) *outBridgeTargetNits = targetNits;
+                }
             }
             return;
         }
@@ -802,6 +906,7 @@ struct DisplayDdcState {
     // and suppressed while a write is pending, in flight, or settling.
     bool should_refresh_read_cache(ParamId p, uint64_t nowMs) const {
         if (p >= kParamCount || !ch[p].supported || !breaker.allows_io(nowMs)) return false;
+        if (p == kParamBrightness && hdr10Active && hdrBrightnessLocked) return false;
         if (ch[p].pendingDirty || ch[p].writeInFlight || in_write_cooldown(p, nowMs)) return false;
         if (ch[p].lastProbeMs == 0u) return true;
         return nowMs >= ch[p].lastProbeMs + kReadCacheThrottleMs;
@@ -900,11 +1005,13 @@ inline VerifiedParamsSnapshot snapshot_verified_params(const DisplayDdcState &dd
         sig = (sig ^ static_cast<uint32_t>(ch.supported)) * 16777619u;
         if (!ch.supported) continue;
         snap.hasAny = true;
+        const uint16_t reportedVal =
+            (p == kParamBrightness && ddc.is_hdr_slider_bridged()) ? ddc.hdrSliderValue : ch.cachedValue;
         snap.entries[i].minValue = (p == kParamAudioMute) ? static_cast<int32_t>(kAudioMuteOn) : 0;
         snap.entries[i].maxValue = static_cast<int32_t>(ch.maxValue);
-        snap.entries[i].value    = static_cast<int32_t>(ch.cachedValue);
+        snap.entries[i].value    = static_cast<int32_t>(reportedVal);
         sig = (sig ^ static_cast<uint32_t>(ch.maxValue)) * 16777619u;
-        sig = (sig ^ static_cast<uint32_t>(ch.cachedValue)) * 16777619u;
+        sig = (sig ^ static_cast<uint32_t>(reportedVal)) * 16777619u;
     }
     snap.signature = sig;
     return snap;

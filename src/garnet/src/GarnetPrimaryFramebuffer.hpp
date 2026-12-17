@@ -34,6 +34,7 @@ bool     garnet_primary_fb_transitions_blocked();
 void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
+void     garnet_primary_fb_apply_hdr_refwhite(uint32_t effNits, uint32_t peakNits);
 bool     garnet_primary_fb_dpms_blanked();
 bool     garnet_primary_fb_vbl_armed();
 bool     garnet_primary_fb_wsaa_deferred();
@@ -178,6 +179,7 @@ public:
     void     drainSystemTransitions();
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
+    void     applyHdrRefWhite(uint32_t effNits, uint32_t peakNits);
     bool     dpmsBlanked() const { return __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u; }
     bool     vblArmed() const {
         return (__atomic_load_n(&fVblArmedAtomic, __ATOMIC_ACQUIRE) != 0u) &&
