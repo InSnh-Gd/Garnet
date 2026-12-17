@@ -499,6 +499,10 @@ struct KernelEnv {
         gD.adoptedPipe = 0ull;
     }
 
+    void reset_primary_wsaa_defer() {
+        garnet_primary_fb_reset_wsaa_defer();
+    }
+
     // -- perform --
     bool console(uint64_t pipe, rdna4disp::ConsoleInfo *c) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
@@ -543,7 +547,11 @@ struct KernelEnv {
         if (dispIdx != 0u) {
             return GarnetDisplayNub::writeRegion(dispIdx, off, src, static_cast<size_t>(len));
         }
-        return rdna4_console_write(off, src, static_cast<size_t>(len));
+        const bool ok = rdna4_console_write(off, src, static_cast<size_t>(len));
+        if (ok) {
+            garnet_primary_fb_note_console_dirty();
+        }
+        return ok;
     }
 
     uint64_t now_ns() { return disp_now_ns(); }

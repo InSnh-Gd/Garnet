@@ -2764,14 +2764,74 @@ int main() {
 		       "DeferStart -> DeferEnd remains in Defer");
 		expect(classify_wsaa_transition(0x13u, 0x11u) == WsaaTransitionAction::CommitFlush,
 		       "DeferEnd -> Accelerated|Transactional flushes one coalesced commit");
-		expect(classify_wsaa_transition(0x14u, 0x00u) == WsaaTransitionAction::CommitFlush,
-		       "DeferToOpen -> Unaccelerated flushes/exits Defer");
+		expect(classify_wsaa_transition(0x12u, 0x01u) == WsaaTransitionAction::CommitFlush &&
+		       classify_wsaa_transition(0x14u, 0x11u) == WsaaTransitionAction::CommitFlush,
+		       "DeferStart/DeferToOpen -> Accelerated flushes one coalesced commit");
+		expect(classify_wsaa_transition(0x14u, 0x00u) == WsaaTransitionAction::AbortDefer,
+		       "DeferToOpen -> Unaccelerated aborts Defer instead of committing crashed client state");
+		expect(classify_wsaa_transition(0x12u, 0x00u) == WsaaTransitionAction::AbortDefer &&
+		       classify_wsaa_transition(0x12u, 0x10u) == WsaaTransitionAction::AbortDefer &&
+		       classify_wsaa_transition(0x13u, 0x00u) == WsaaTransitionAction::AbortDefer &&
+		       classify_wsaa_transition(0x02u, 0x400u) == WsaaTransitionAction::AbortDefer,
+		       "all Defer -> Unaccelerated transitions return AbortDefer");
 		expect(classify_wsaa_transition(0x11u, 0x10u) == WsaaTransitionAction::ActiveOnly,
 		       "Accelerated -> Unaccelerated outside Defer does not trigger Defer flush");
 		expect(classify_wsaa_transition(0x00u, 0x10u) == WsaaTransitionAction::NoChange,
 		       "same low nibble (0x00 -> 0x10) is NoChange");
 		expect(classify_wsaa_transition(0x11u, 0x15u) == WsaaTransitionAction::Invalid,
 		       "out-of-range WSAA state 5 returns Invalid");
+
+		// Bounded monotonic WSAA Defer hold watchdog.
+		expect(!wsaa_defer_expired(/*deferred=*/false, 1000ull, 1000ull + kWsaaDeferMaxHoldNs),
+		       "wsaa_defer_expired stays false when Defer is not active");
+		expect(!wsaa_defer_expired(true, /*enterNs=*/0ull, kWsaaDeferMaxHoldNs + 1000ull),
+		       "wsaa_defer_expired stays false when entry timestamp is zero");
+		expect(!wsaa_defer_expired(true, 10000ull, 5000ull),
+		       "wsaa_defer_expired tolerates non-monotonic timestamps safely");
+		expect(!wsaa_defer_expired(true, 1000ull, 1000ull + kWsaaDeferMaxHoldNs - 1ull),
+		       "wsaa_defer_expired stays false strictly below 5s deadline");
+		expect(wsaa_defer_expired(true, 1000ull, 1000ull + kWsaaDeferMaxHoldNs),
+		       "wsaa_defer_expired triggers at exact 5s deadline");
+		expect(wsaa_defer_expired(true, 1000ull, 1000ull + kWsaaDeferMaxHoldNs + 500000000ull),
+		       "wsaa_defer_expired triggers past 5s deadline");
+
+		// DP blanked SDR<->HDR10 routing via classify_primary_modeset(hdrReqChanged, isDp).
+		expect(classify_primary_modeset(true, false, false, false, false, true,
+		                                /*hdrReqChanged=*/false, /*isDp=*/true) ==
+		       PrimaryModesetKind::NoHwChange,
+		       "DP same-timing without HDR change stays NoHwChange");
+		expect(classify_primary_modeset(true, false, false, false, false, true,
+		                                /*hdrReqChanged=*/true, /*isDp=*/true) ==
+		       PrimaryModesetKind::FullModeset,
+		       "DP same-timing SDR<->HDR10 routes through FullModeset blank dwell");
+		expect(classify_primary_modeset(true, false, true, false, false, true,
+		                                /*hdrReqChanged=*/true, /*isDp=*/true) ==
+		       PrimaryModesetKind::FullModeset,
+		       "DP same-timing depth+HDR10 change routes through FullModeset instead of DepthOnly");
+		expect(classify_primary_modeset(true, false, false, false, false, true,
+		                                /*hdrReqChanged=*/true, /*isDp=*/false) ==
+		       PrimaryModesetKind::NoHwChange,
+		       "HDMI same-timing HDR10 change preserves NoHwChange path");
+		expect(classify_primary_modeset(true, false, true, false, false, true,
+		                                /*hdrReqChanged=*/true, /*isDp=*/false) ==
+		       PrimaryModesetKind::DepthOnly,
+		       "HDMI same-timing depth+HDR10 change preserves DepthOnly path");
+
+		// GOP-lit DVI / passive DP++-DVI classification helper.
+		expect(!output_is_dvi_tmds(/*isDp=*/true, true, true, true, true, true, false),
+		       "DisplayPort output never reports DVI-TMDS");
+		expect(output_is_dvi_tmds(false, /*priorKnown=*/true, /*priorIsDvi=*/true, false, false, true, true),
+		       "recorded DviTmds prior transport reports DVI-TMDS");
+		expect(!output_is_dvi_tmds(false, /*priorKnown=*/true, /*priorIsDvi=*/false, true, true, true, false),
+		       "recorded non-DVI prior transport overrides fallback hints");
+		expect(output_is_dvi_tmds(false, /*priorKnown=*/false, false, /*digModeIsDvi=*/true, false, false, false),
+		       "GOP-lit DVI DIG mode reports DVI-TMDS before first modeset");
+		expect(output_is_dvi_tmds(false, /*priorKnown=*/false, false, false, /*dpDualForceDvi=*/true, false, false),
+		       "passive DP++ forceDvi reports DVI-TMDS before first modeset");
+		expect(output_is_dvi_tmds(false, /*priorKnown=*/false, false, false, false, /*hdmiCapsValid=*/true, /*isHdmi=*/false),
+		       "non-HDMI EDID reports DVI-TMDS before first modeset");
+		expect(!output_is_dvi_tmds(false, /*priorKnown=*/false, false, false, false, /*hdmiCapsValid=*/true, /*isHdmi=*/true),
+		       "HDMI sink with no prior modeset does not report DVI-TMDS");
 
 		expect(!gamma_should_noop_success(/*hdrActive=*/false, /*wsaaState=*/0x11u),
 		       "SDR outside WSAA Defer programs hardware gamma");
@@ -2811,6 +2871,50 @@ int main() {
 		expect(modeInfoForId(tbl, static_cast<int32_t>(imHdr.modeId), &miHdrInst, /*allow30=*/true) &&
 		       (miHdrInst.flags & 0x02000000u) == 0u && (miHdrInst.flags & 0x4u) == 0u,
 		       "installed unscaled 4K@60Hz HDR10 mode omits kDisplayModeNativeFlag and Default");
+
+		// Unified isNativeSdrMode() policy: EDID preferred dims win over smaller GOP boot console
+		// (e.g., 1024x768 console on 1920x1080 panel), rotated/scaled/HDR10 modes are excluded,
+		// and non-EDID fallback uses console dims.
+		uint8_t edidNative[256] {};
+		make_sample_edid(edidNative); // DTD #0 preferred = 1920x1080@60
+		ModeTable edidTbl {};
+		buildModeTable(edidNative, sizeof(edidNative), 1024u, 768u, 1024u * 4u, &edidTbl,
+		               600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/false,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes);
+		uint32_t natW = 0u, natH = 0u;
+		nativeModeDimensions(edidTbl, &natW, &natH);
+		expect_u("nativeModeDimensions prefers EDID preferred width over 1024x768 console", natW, 1920u);
+		expect_u("nativeModeDimensions prefers EDID preferred height over 1024x768 console", natH, 1080u);
+		expect(isNativeSdrMode(edidTbl, 1920u, 1080u, false, false, false),
+		       "isNativeSdrMode accepts unscaled unrotated EDID preferred SDR mode");
+		expect(!isNativeSdrMode(edidTbl, 1024u, 768u, false, false, false),
+		       "isNativeSdrMode rejects boot-console size when EDID preferred differs");
+		expect(!isNativeSdrMode(edidTbl, 1920u, 1080u, /*isScaled=*/true, false, false),
+		       "isNativeSdrMode excludes scaled native-timing modes");
+		expect(!isNativeSdrMode(edidTbl, 1920u, 1080u, false, /*isRotated=*/true, false),
+		       "isNativeSdrMode excludes unscaled rotated modes");
+		expect(!isNativeSdrMode(edidTbl, 1920u, 1080u, false, false, /*isHdr10=*/true),
+		       "isNativeSdrMode excludes HDR10 modes");
+
+		InstalledMode imNativeSdr {};
+		imNativeSdr.modeId = 0x80002001u;
+		imNativeSdr.timing = rdna4edidmodes::makeCvtRb2Timing(1920u, 1080u, 60u);
+		imNativeSdr.color.dynamicRange = 0x0001u;
+		InstalledMode imRotSdr = imNativeSdr;
+		imRotSdr.modeId = 0x80002002u;
+		imRotSdr.scalerFlags = kRotate90;
+		expect(upsertInstalledMode(edidTbl, imNativeSdr) && upsertInstalledMode(edidTbl, imRotSdr),
+		       "upsert installed unrotated and 90-deg rotated 1080p SDR modes on 1024x768 console");
+		ModeInfoSummary miNat {}, miRot {};
+		expect(modeInfoForId(edidTbl, static_cast<int32_t>(imNativeSdr.modeId), &miNat, true) &&
+		       (miNat.flags & 0x02000000u) != 0u,
+		       "modeInfoForId stamps kDisplayModeNativeFlag on EDID-preferred SDR mode despite 1024x768 console");
+		expect(modeInfoForId(edidTbl, static_cast<int32_t>(imRotSdr.modeId), &miRot, true) &&
+		       (miRot.flags & 0x02000000u) == 0u,
+		       "modeInfoForId omits kDisplayModeNativeFlag on rotated unscaled SDR mode");
+		expect(isNativeSdrMode(tbl, 3840u, 2160u, false, false, false) &&
+		       !isNativeSdrMode(tbl, 3840u, 2160u, false, true, false),
+		       "non-EDID ModeTable falls back to console dimensions while excluding rotation");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

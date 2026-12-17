@@ -282,6 +282,7 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     fDdcLine = (live.link < 4u) ? live.link : ((live.dig < 4u) ? live.dig : hpdPin);
 
     if (live.isDp) {
+        fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
         if (live.isHpo && live.hpoStreamEnc < 4u) {
             const uint32_t hpf = mmio.rdSeg(
                 2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt + live.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
@@ -306,6 +307,17 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
             }
         }
     } else if (live.dig < 4u) {
+        if (live.digMode == rdna4dpms::kDigModeDviTmds) {
+            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+        } else if (live.digMode == rdna4dpms::kDigModeHdmiFrl) {
+            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
+        } else if (live.digMode == rdna4dpms::kDigModeHdmiTmds) {
+            if (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::None) {
+                fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiTmds;
+            }
+        } else {
+            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+        }
         const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
         const uint32_t hdmiCtrl = mmio.rdSeg(2u, rdna4hdmi::kSeg2Dig0HdmiControl + db);
         if (hdmiCtrl != 0xFFFFFFFFu) {
@@ -385,6 +397,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 fEdidLen = copyLen;
                 fIsDp    = true;
                 fDpDualMode = rdna4dppp::DpDualModeCaps {};
+                fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
                 fAuxInst = live.aux;
                 __atomic_store_n(&fHpdPin, live.hpd < 4u ? live.hpd : 0u, __ATOMIC_RELEASE);
                 fDdcLine = (live.link < 4u) ? live.link : live.aux;
@@ -414,6 +427,10 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                     if (fDpDualMode.passiveDpPlus) {
                         rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&fHdmiCaps, fDpDualMode);
                     }
+                    fHdmiPrior.transport = (fDpDualMode.forceDvi || (fHdmiCaps.valid && !fHdmiCaps.isHdmi) ||
+                                            fActiveOutput.digMode == rdna4dpms::kDigModeDviTmds)
+                                               ? rdna4hdmi::HdmiTransport::DviTmds
+                                               : rdna4hdmi::HdmiTransport::HdmiTmds;
                     fScdcProbe = rdna4hdmiauto::ScdcProbe{};
                     if (driver && fHdmiCaps.valid && fHdmiCaps.scdcPresent) {
                         uint8_t scdcVer = 0u;
@@ -458,6 +475,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                     reset_degraded_link_cap(aux);
                     fIsDp    = true;
                     fDpDualMode = rdna4dppp::DpDualModeCaps {};
+                    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
                     fAuxInst = aux;
                     __atomic_store_n(&fHpdPin, aux, __ATOMIC_RELEASE);
                     fDdcLine = aux;
@@ -515,6 +533,15 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 if (fDpDualMode.passiveDpPlus) {
                     rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&fHdmiCaps, fDpDualMode);
                 }
+                if (fDpDualMode.forceDvi || (fHdmiCaps.valid && !fHdmiCaps.isHdmi) ||
+                    (haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeDviTmds)) {
+                    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+                } else if (haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeHdmiFrl) {
+                    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiFrl;
+                } else if ((haveLive && fActiveOutput.digMode == rdna4dpms::kDigModeHdmiTmds) ||
+                           (fHdmiCaps.valid && fHdmiCaps.isHdmi)) {
+                    fHdmiPrior.transport = rdna4hdmi::HdmiTransport::HdmiTmds;
+                }
                 fScdcProbe = rdna4hdmiauto::ScdcProbe{};
                 if (driver && fHdmiCaps.valid && fHdmiCaps.scdcPresent) {
                     uint8_t scdcVer = 0u;
@@ -551,6 +578,9 @@ void AMDGarnetPrimaryFramebuffer::decodeEdidCapsLocked() {
         rdna4dppp::apply_dp_dual_mode_to_hdmi_caps(&fHdmiCaps, fDpDualMode);
     }
     const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    if (!isDp && (fDpDualMode.forceDvi || (fHdmiCaps.valid && !fHdmiCaps.isHdmi))) {
+        fHdmiPrior.transport = rdna4hdmi::HdmiTransport::DviTmds;
+    }
     const bool dpAdaptive = fDpcdCaps.valid && fDpcdCaps.msaTimingParIgnore;
     const bool dpAsSdp = dpAdaptive && fDpcdCaps.adaptiveSyncSdpSupported;
     (void)rdna4vrr::parseEdidVrrCaps(fEdid, fEdidLen, &fVrr.caps, dpAdaptive, dpAsSdp, isDp);

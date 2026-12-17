@@ -750,11 +750,17 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
             // Clear stale HDR10 request/metadata state on unplug so a newly hotplugged
             // monitor never inherits HDR10 PQ signaling from the unplugged monitor.
+            fWsaaDeferredModePending = false;
             fHdrExitDefer.cancel();
             fHdrMetaValid = false;
             fHdrRequested = false;
             fHdrPayloadDirty = false;
             fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+            fHwCommittedHdrReq = false;
+            fHwCommittedHdrMetaValid = false;
+            fHwCommittedHdrRefWhiteNits = 203u;
+            fHwCommittedHdrMeta = fHdrMeta;
+            fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
             if (fHdrActive) {
                 fHdrActive = false;
                 hdrChanged = true;
@@ -794,6 +800,10 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     if (haveTiming) {
                         syncAudioAndVrrLocked(drv, activeTiming);
                     }
+                    if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
+                        fWsaaDeferredModePending = false;
+                    }
+                    recordHwCommittedLocked();
                     optimizeDet0AndUclkLocked(drv);
                 } else {
                     connected = false;
@@ -861,7 +871,9 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                                 syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
                                 hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
                                 hdrActive = fHdrActive;
-                                fWsaaDeferredModePending = false;
+                                fWsaaDeferredModePending = rdna4fbprimary::wsaa_state_is_defer(fWsaaState)
+                                                               ? fWsaaDeferredModePending
+                                                               : false;
                                 recordHwCommittedLocked();
                                 optimizeDet0AndUclkLocked(drv);
                                 didRecover = true;
@@ -907,6 +919,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     }
                     decodeEdidCapsLocked();
                     rebuildModeTableLocked();
+                    clampModesAfterRebuildLocked();
                     edidUpdated = true;
                 }
                 if (!fDpmsBlanked) {
@@ -930,7 +943,9 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
                         hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
                         hdrActive = fHdrActive;
-                        fWsaaDeferredModePending = false;
+                        if (!rdna4fbprimary::wsaa_state_is_defer(fWsaaState)) {
+                            fWsaaDeferredModePending = false;
+                        }
                         recordHwCommittedLocked();
                         optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
