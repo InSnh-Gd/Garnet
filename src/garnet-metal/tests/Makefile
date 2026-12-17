@@ -12,8 +12,8 @@ CFLAGS := -I$(VK_INCLUDE) $(CFLAGS)
 endif
 LDFLAGS := -lm -ldl -lpthread
 
-PM4_SRCS  := $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_compute.c $(SRC)/pm4/gm_pm4_ws2d.c $(SRC)/pm4/gm_pm4_blit.c
-PM4_HDRS  := $(SRC)/pm4/gm_pm4_gfx12_defs.h $(SRC)/pm4/gm_pm4_shader_cache.h $(SRC)/pm4/gm_pm4_compute.h $(SRC)/pm4/gm_pm4_ws2d.h $(SRC)/pm4/gm_pm4_blit.h
+PM4_SRCS  := $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_compute.c $(SRC)/pm4/gm_pm4_ws2d.c $(SRC)/pm4/gm_pm4_blit.c $(SRC)/pm4/gm_pm4_gfx3d.c
+PM4_HDRS  := $(SRC)/pm4/gm_pm4_gfx12_defs.h $(SRC)/pm4/gm_pm4_shader_cache.h $(SRC)/pm4/gm_pm4_compute.h $(SRC)/pm4/gm_pm4_ws2d.h $(SRC)/pm4/gm_pm4_blit.h $(SRC)/pm4/gm_pm4_gfx3d.h
 PM4_OBJS  := $(addprefix $(BUILD)/core_obj/,$(notdir $(PM4_SRCS:.c=.o)))
 CORE_SRCS := $(wildcard $(SRC)/core/gm_*.c) mock_vk_device.c
 CORE_OBJS := $(addprefix $(BUILD)/core_obj/,$(notdir $(CORE_SRCS:.c=.o))) $(PM4_OBJS)
@@ -132,15 +132,19 @@ ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS)
 
 all: core pm4 host assembled py
 
-pm4: $(BUILD)/test_pm4_fastpath $(BUILD)/test_pm4_blit
+pm4: $(BUILD)/test_pm4_fastpath $(BUILD)/test_pm4_blit $(BUILD)/test_pm4_gfx3d
 	"$(abspath $(BUILD))/test_pm4_fastpath"
 	"$(abspath $(BUILD))/test_pm4_blit"
+	"$(abspath $(BUILD))/test_pm4_gfx3d"
 
 $(BUILD)/test_pm4_fastpath: test_pm4_fastpath.c $(PM4_SRCS) $(PM4_HDRS) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test_pm4_fastpath.c $(PM4_SRCS) $(LDFLAGS) -o $@
 
 $(BUILD)/test_pm4_blit: test_pm4_blit.c $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_blit.c $(SRC)/pm4/gm_pm4_gfx12_defs.h $(SRC)/pm4/gm_pm4_shader_cache.h $(SRC)/pm4/gm_pm4_blit.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) test_pm4_blit.c $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_blit.c $(LDFLAGS) -o $@
+
+$(BUILD)/test_pm4_gfx3d: test_pm4_gfx3d.c $(PM4_SRCS) $(PM4_HDRS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) test_pm4_gfx3d.c $(PM4_SRCS) $(LDFLAGS) -o $@
 
 core: $(addprefix $(BUILD)/,$(CORE_TESTS))
 	@set -e; for t in $(CORE_TESTS); do "$(abspath $(BUILD))/$$t"; done
