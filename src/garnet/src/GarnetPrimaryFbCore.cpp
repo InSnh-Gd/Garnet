@@ -262,6 +262,12 @@ bool AMDGarnetPrimaryFramebuffer::activeOutputIsDviLocked() const {
         fDpDualMode.forceDvi, fHdmiCaps.valid, fHdmiCaps.isHdmi);
 }
 
+bool AMDGarnetPrimaryFramebuffer::activeOutputIsRgbLocked() const {
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    const bool y420 = (fHdmiPrior.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420);
+    return rdna4fbprimary::output_is_rgb(isDp, y420);
+}
+
 static_assert(rdna4fbprimary::kDesktopMetalMinStage == static_cast<uint32_t>(amdgpu::BringupStage::ComputeDispatch),
               "kDesktopMetalMinStage must match BringupStage::ComputeDispatch");
 
@@ -530,6 +536,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fHdrPayloadDirty = false;
     fConsoleClean = false;
     fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
+    fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;

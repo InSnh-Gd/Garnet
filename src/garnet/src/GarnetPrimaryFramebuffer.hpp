@@ -212,6 +212,7 @@ private:
     bool                captureBootConsole();
     bool                canUpgradeLinkBpcLocked() const;
     bool                activeOutputIsDviLocked() const;
+    bool                activeOutputIsRgbLocked() const;
     bool                desktopMetalBackedLocked() const;
     bool                allow30BitLocked() const;
     void                syncAccelUnavailableLocked();

@@ -2833,6 +2833,14 @@ int main() {
 		expect(!output_is_dvi_tmds(false, /*priorKnown=*/false, false, false, false, /*hdmiCapsValid=*/true, /*isHdmi=*/true),
 		       "HDMI sink with no prior modeset does not report DVI-TMDS");
 
+		// FMT RGB vs HDMI YCbCr 4:2:0 classification helper.
+		expect(output_is_rgb(/*isDp=*/true, /*hdmiY420Active=*/true),
+		       "DisplayPort output always uses RGB FMT dithering even if HDMI Y420 bit was stale");
+		expect(output_is_rgb(/*isDp=*/false, /*hdmiY420Active=*/false),
+		       "HDMI/DVI RGB444 output uses RGB FMT dithering");
+		expect(!output_is_rgb(/*isDp=*/false, /*hdmiY420Active=*/true),
+		       "HDMI YCbCr 4:2:0 output clears RGB FMT random dithering");
+
 		expect(!gamma_should_noop_success(/*hdrActive=*/false, /*wsaaState=*/0x11u),
 		       "SDR outside WSAA Defer programs hardware gamma");
 		expect(gamma_should_noop_success(/*hdrActive=*/true, /*wsaaState=*/0x11u),
