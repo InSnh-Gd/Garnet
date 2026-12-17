@@ -592,11 +592,12 @@ enum class PrimaryModesetKind : uint8_t {
 };
 
 // Classify a primary setDisplayMode() transition:
-//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, VRR mode, and
-//    DP HDR10 state (e.g., 4-way rotation 90/180/270/0 or HiDPI scaled mode ID) -> skip OTG/link/SMU/lease work.
-//  - DepthOnly: identical wire timing/geometry/link/VRR (and no DP HDR10 state change) with depth change -> lightweight HUBP/CNVC format switch.
-//  - FullModeset: timing, geometry, link-bpc upgrade, VRR mode change, inactive output, or
-//    DP SDR<->HDR10 transition -> full OTG/link modeset with pre-unblank MSA+SDP and blank dwell.
+//  - NoHwChange: identical wire timing, console geometry, depth, link bpc, and VRR mode
+//    (including same-timing SDR<->HDR10 switches, 4-way rotation, and HiDPI scaled mode IDs) ->
+//    keep DP_VID_STREAM_ENABLE=1 and update wire VSC/HDR-SMD online without stream blanking.
+//  - DepthOnly: identical wire timing/geometry/link/VRR with depth change -> lightweight HUBP/CNVC format switch.
+//  - FullModeset: timing, geometry, link-bpc upgrade, VRR mode change, or inactive output ->
+//    full OTG/link modeset with pre-unblank MSA+SDP.
 constexpr PrimaryModesetKind classify_primary_modeset(bool sameTiming,
                                                       bool geomChanged,
                                                       bool depthChanged,
@@ -605,8 +606,9 @@ constexpr PrimaryModesetKind classify_primary_modeset(bool sameTiming,
                                                       bool activeOutputFound,
                                                       bool hdrReqChanged = false,
                                                       bool isDp = true) {
-	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged ||
-	    !activeOutputFound || (isDp && hdrReqChanged)) {
+	(void)hdrReqChanged;
+	(void)isDp;
+	if (!sameTiming || geomChanged || needLinkUpgrade || vrrModeChanged || !activeOutputFound) {
 		return PrimaryModesetKind::FullModeset;
 	}
 	return depthChanged ? PrimaryModesetKind::DepthOnly : PrimaryModesetKind::NoHwChange;

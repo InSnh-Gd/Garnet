@@ -2836,19 +2836,24 @@ int main() {
 			       "WsaaDeferMirror set(false) clears active state immediately");
 		}
 
-		// DP blanked SDR<->HDR10 routing via classify_primary_modeset(hdrReqChanged, isDp).
+		// Same-timing DP and HDMI SDR<->HDR10 switches stay on continuous DepthOnly/NoHwChange
+		// (zero DP stream blanking); only real timing/link-upgrade/VRR changes use FullModeset.
 		expect(classify_primary_modeset(true, false, false, false, false, true,
 		                                /*hdrReqChanged=*/false, /*isDp=*/true) ==
 		       PrimaryModesetKind::NoHwChange,
 		       "DP same-timing without HDR change stays NoHwChange");
 		expect(classify_primary_modeset(true, false, false, false, false, true,
 		                                /*hdrReqChanged=*/true, /*isDp=*/true) ==
-		       PrimaryModesetKind::FullModeset,
-		       "DP same-timing SDR<->HDR10 routes through FullModeset blank dwell");
+		       PrimaryModesetKind::NoHwChange,
+		       "DP same-timing SDR<->HDR10 stays NoHwChange for online VSC/HDR-SMD without stream blanking");
 		expect(classify_primary_modeset(true, false, true, false, false, true,
 		                                /*hdrReqChanged=*/true, /*isDp=*/true) ==
+		       PrimaryModesetKind::DepthOnly,
+		       "DP same-timing depth+HDR10 change stays DepthOnly without stream blanking");
+		expect(classify_primary_modeset(true, false, false, /*needLinkUpgrade=*/true, false, true,
+		                                /*hdrReqChanged=*/true, /*isDp=*/true) ==
 		       PrimaryModesetKind::FullModeset,
-		       "DP same-timing depth+HDR10 change routes through FullModeset instead of DepthOnly");
+		       "DP HDR10 requiring 8->10 bpc link upgrade still routes through FullModeset");
 		expect(classify_primary_modeset(true, false, false, false, false, true,
 		                                /*hdrReqChanged=*/true, /*isDp=*/false) ==
 		       PrimaryModesetKind::NoHwChange,

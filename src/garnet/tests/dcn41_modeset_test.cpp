@@ -58,7 +58,6 @@ struct MockDcn {
 	uint32_t firstVidStreamDisableSeq = 0u;
 	uint32_t lastVidStreamEnableSeq = 0u;
 	uint32_t maxSingleDelayUs = 0u;
-	uint32_t lastHdrDwellSeq = 0u;
 	uint32_t deniedWrites = 0u;
 	uint32_t hazard52efTouches = 0u;
 	uint32_t maxLiveCrbSum = 0u;
@@ -250,7 +249,6 @@ struct MockDcn {
 
 	void advanceTime(uint32_t us) {
 		if (us > maxSingleDelayUs) maxSingleDelayUs = us;
-		if (us >= rdna4modeset::kDpHdrBlankDwellUs) lastHdrDwellSeq = totalWrites;
 		nowUs += us;
 		if (injectFrameStall) return;
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
@@ -3104,8 +3102,9 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 		assert(mock.deniedWrites == 0u);
 	}
 
-	// 5. enterHdr10Signaling clears DP_MSA_MISC bit 7 (and HPO msa7 bit 31), and hdrStateChanged=true
-	//    performs 60 ms DP blank dwell + pre-unblank HDR enter/exit without forcing link retrain.
+	// 5. enterHdr10Signaling clears DP_MSA_MISC bit 7 (and HPO msa7 bit 31), and real applyMode()
+	//    transitions use standard blank_idle_us(sameLinkNoDsc) (no 60 ms dwell) while still
+	//    programming pre-unblank HDR enter/exit cleanly without forcing link retrain.
 	{
 		const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
 		const auto meta = defaultBt2020HdrMeta();
@@ -3121,18 +3120,17 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 		                              true, true, false, 10u, 10u, 1, nullptr, false, nullptr,
 		                              &meta, /*hdrStateChanged=*/true);
 		assert(rEnter.status == kOk && !rEnter.rolledBack && rEnter.hdr10Applied && rEnter.hdr10UsedVsc);
-		assert(rEnter.blankIdleUs == kDpHdrBlankDwellUs);
+		assert(rEnter.blankIdleUs == blank_idle_us(/*sameLinkNoDsc=*/true));
 		assert(mock.phyEnableCalls == 0u); // no link retrain on matching link!
-		assert(mock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
-		assert(mock.firstVidStreamDisableSeq > 0u && mock.lastHdrDwellSeq >= mock.firstVidStreamDisableSeq &&
-		       mock.lastHdrSecWriteSeq > mock.lastHdrDwellSeq &&
+		assert(mock.maxSingleDelayUs < 60000u);
+		assert(mock.firstVidStreamDisableSeq > 0u &&
+		       mock.lastHdrSecWriteSeq > mock.firstVidStreamDisableSeq &&
 		       mock.lastVidStreamEnableSeq > mock.lastHdrSecWriteSeq);
 		assert(mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] == 0x00000041u); // bit 7 cleared, bit 6 set, bit 0 kept
 
-		// Same-timing 10-bpc HDR10 -> 10-bpc SDR exit with hdrStateChanged=true:
-		// 60 ms DP blank dwell, zero link retrain, EOTF=0 + MISC[6]=0 + GSP0=0 + GSP3=1 BEFORE unblank.
+		// Real applyMode 10-bpc HDR10 -> 10-bpc SDR exit with hdrStateChanged=true:
+		// standard blank_idle_us(sameLinkNoDsc), zero link retrain, EOTF=0 + MISC[6]=0 + GSP0=0 + GSP3=1 BEFORE unblank.
 		mock.maxSingleDelayUs = 0u;
-		mock.lastHdrDwellSeq = 0u;
 		mock.lastHdrSecWriteSeq = 0u;
 		mock.firstVidStreamDisableSeq = 0u;
 		mock.lastVidStreamEnableSeq = 0u;
@@ -3140,20 +3138,20 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 		                             true, true, false, 10u, 10u, 1, nullptr, false, nullptr,
 		                             /*hdrMeta=*/nullptr, /*hdrStateChanged=*/true);
 		assert(rExit.status == kOk && !rExit.rolledBack && !rExit.hdr10Applied && !rExit.hdr10UsedVsc);
-		assert(rExit.blankIdleUs == kDpHdrBlankDwellUs);
+		assert(rExit.blankIdleUs == blank_idle_us(/*sameLinkNoDsc=*/true));
 		assert(mock.phyEnableCalls == 0u);
-		assert(mock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+		assert(mock.maxSingleDelayUs < 60000u);
 		assert(mock.vpgSlots[3][6] == kHdrEotfSdr);
 		assert((mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] & kDpMsaMiscVscColorimetry) == 0u);
 		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & kDpSecGsp0Enable) == 0u);
 		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & (kDpSecStreamEnable | kDpSecGsp3Enable)) ==
 		       (kDpSecStreamEnable | kDpSecGsp3Enable));
-		assert(mock.firstVidStreamDisableSeq > 0u && mock.lastHdrDwellSeq >= mock.firstVidStreamDisableSeq &&
-		       mock.lastHdrSecWriteSeq > mock.lastHdrDwellSeq &&
+		assert(mock.firstVidStreamDisableSeq > 0u &&
+		       mock.lastHdrSecWriteSeq > mock.firstVidStreamDisableSeq &&
 		       mock.lastVidStreamEnableSeq > mock.lastHdrSecWriteSeq);
 
-		// HPO UHBR applyMode with hdrStateChanged=true: 60 ms blank dwell, zero HPO link retrain,
-		// pre-unblank enter + exit + frame-stall rollback restoring prior HPO msa7/GSP0/GSP3/SdpCntl.
+		// HPO UHBR applyMode with hdrStateChanged=true: standard blank_idle_us(false) without 60 ms dwell,
+		// zero HPO link retrain, pre-unblank enter + exit + frame-stall rollback restoring prior HPO msa7/GSP0/GSP3/SdpCntl.
 		{
 			const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
 			MockDcn hpoMock;
@@ -3193,12 +3191,11 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 			                                 nullptr, &meta, /*hdrStateChanged=*/true);
 			assert(rHpoEnter.status == kOk && !rHpoEnter.rolledBack && rHpoEnter.uhbrActive);
 			assert(rHpoEnter.hdr10Applied && rHpoEnter.hdr10UsedVsc);
-			assert(rHpoEnter.blankIdleUs == kDpHdrBlankDwellUs);
+			assert(rHpoEnter.blankIdleUs == blank_idle_us(/*sameLinkNoDsc=*/false));
 			assert(hpoMock.hpoPhyEnableCalls == 0u && hpoMock.phyEnableCalls == 0u);
-			assert(hpoMock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+			assert(hpoMock.maxSingleDelayUs < 60000u);
 			assert(hpoMock.firstHpoStreamDisableSeq > 0u &&
-			       hpoMock.lastHdrDwellSeq >= hpoMock.firstHpoStreamDisableSeq &&
-			       hpoMock.lastHpoHdrGspSeq > hpoMock.lastHdrDwellSeq &&
+			       hpoMock.lastHpoHdrGspSeq > hpoMock.firstHpoStreamDisableSeq &&
 			       hpoMock.lastHpoStreamEnableSeq > hpoMock.lastHpoHdrGspSeq);
 			assert((hpoMock.regs[kSeg2 + msa7Reg] & (0xc0u << 24)) == (0x40u << 24));
 			assert((hpoMock.regs[kSeg2 + gsp0Reg] & 1u) == 1u && (hpoMock.regs[kSeg2 + gsp3Reg] & 1u) == 1u);
@@ -3206,7 +3203,6 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 
 			// HPO HDR10 -> 10-bpc SDR exit with hdrStateChanged=true: clears msa7[30] + GSP0 while keeping GSP3 armed.
 			hpoMock.maxSingleDelayUs = 0u;
-			hpoMock.lastHdrDwellSeq = 0u;
 			hpoMock.lastHpoHdrGspSeq = 0u;
 			hpoMock.firstHpoStreamDisableSeq = 0u;
 			hpoMock.lastHpoStreamEnableSeq = 0u;
@@ -3215,15 +3211,14 @@ void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
 			                                nullptr, /*hdrMeta=*/nullptr, /*hdrStateChanged=*/true);
 			assert(rHpoExit.status == kOk && !rHpoExit.rolledBack && rHpoExit.uhbrActive);
 			assert(!rHpoExit.hdr10Applied && !rHpoExit.hdr10UsedVsc);
-			assert(rHpoExit.blankIdleUs == kDpHdrBlankDwellUs);
+			assert(rHpoExit.blankIdleUs == blank_idle_us(/*sameLinkNoDsc=*/false));
 			assert(hpoMock.hpoPhyEnableCalls == 0u);
-			assert(hpoMock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+			assert(hpoMock.maxSingleDelayUs < 60000u);
 			assert((hpoMock.regs[kSeg2 + msa7Reg] & (0x40u << 24)) == 0u);
 			assert((hpoMock.regs[kSeg2 + gsp0Reg] & 1u) == 0u && (hpoMock.regs[kSeg2 + gsp3Reg] & 1u) == 1u);
 			assert((hpoMock.regs[kSeg2 + sdpReg] & 1u) == 1u);
 			assert(hpoMock.firstHpoStreamDisableSeq > 0u &&
-			       hpoMock.lastHdrDwellSeq >= hpoMock.firstHpoStreamDisableSeq &&
-			       hpoMock.lastHpoHdrGspSeq > hpoMock.lastHdrDwellSeq &&
+			       hpoMock.lastHpoHdrGspSeq > hpoMock.firstHpoStreamDisableSeq &&
 			       hpoMock.lastHpoStreamEnableSeq > hpoMock.lastHpoHdrGspSeq);
 
 			// HPO frame stall during HDR10 enter rolls back msa7, GSP0, GSP3, and SDP_CNTL cleanly.
