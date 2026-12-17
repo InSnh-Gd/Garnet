@@ -1443,7 +1443,7 @@ struct HdmiModesetSnapshot {
 	uint32_t vTotal, vTotalMin, vTotalMax, vBlankSE, vSyncA, vSyncACntl;
 	uint32_t vStartup, vUpdate, vReady, pstateReg, otgCtrl, vtgCtrl;
 	uint32_t optcDataSrc, optcWidthCtrl, optcMemCfg;
-	uint32_t fmtBitDepth, symClkEn;
+	uint32_t fmtBitDepth, fmtDynExp, symClkEn;
 	uint32_t dtbclkPCntl, dpDtoPhase, dpDtoModulo, pixRateDiv, otgPixRateCntl;
 	uint32_t digFeCntl, digFeClk, digFeEn, digClkPat, digFifo0, digBeCntl, digStreamMap;
 	uint32_t hdmiCtrl, hdmiVbiPktCtrl, hdmiGc, hdmiGen0, hdmiGen1, hdmiGen2, hdmiDbCtrl;
@@ -1697,6 +1697,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		snap.optcWidthCtrl = rd2(rdna4modeset::kSeg2OptcWidthCtrl + odmOff);
 		snap.optcMemCfg    = rd2(rdna4modeset::kSeg2OptcMemCfg + odmOff);
 		snap.fmtBitDepth = rd2(rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff);
+		snap.fmtDynExp   = rd2(rdna4modeset::kSeg2Fmt0DynExpCntl + fmtOff);
 		snap.symClkEn    = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig);
 		snap.dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DtbclkPCntl);
 		snap.dpDtoPhase  = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1DpDto0Phase + route.otg * 4u);
@@ -2195,6 +2196,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		if (snap.fmtBitDepth != 0xFFFFFFFFu) {
 			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff, snap.fmtBitDepth);
 		}
+		if (snap.fmtDynExp != 0xFFFFFFFFu) {
+			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0DynExpCntl + fmtOff, snap.fmtDynExp);
+		}
 		if (snap.symClkEn != 0xFFFFFFFFu) {
 			(void)safe_wr(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig, snap.symClkEn);
 		}
@@ -2652,8 +2656,11 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg,
 	                (tr.vtgCtrl & 0x7FFF7FFFu) | (1u << 31));
 	touchedVtg = true;
+	const bool isDviPlan = (plan.transport == HdmiTransport::DviTmds);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff,
 	                rdna4modeset::fmtBitDepthControl(plan.bpc));
+	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0DynExpCntl + fmtOff,
+	                rdna4modeset::fmtDynamicExpControl(plan.bpc, isDviPlan));
 	if (isY420 || priorWasY420) {
 		touchedY420Pipe = true;
 		wrOk &= rdna4hdmi420::program_mpc_output_csc(hw, primaryPipe, isY420, plan.hdr10);
@@ -2894,6 +2901,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			detOdmOk &= safe_wr(hw, 2u,
 			                    rdna4modeset::kSeg2Fmt0BitDepthCntl + targetPartner * rdna4modeset::kSeg2FmtStride,
 			                    rdna4modeset::fmtBitDepthControl(plan.bpc));
+			detOdmOk &= safe_wr(hw, 2u,
+			                    rdna4modeset::kSeg2Fmt0DynExpCntl + targetPartner * rdna4modeset::kSeg2FmtStride,
+			                    rdna4modeset::fmtDynamicExpControl(plan.bpc, isDviPlan));
 			detOdmOk &= rdna4modeset::dpgSetDimensions(rio, primaryPipe, segW, target.height);
 			detOdmOk &= rdna4modeset::dpgSetBlank(rio, primaryPipe, true);
 			detOdmOk &= rdna4modeset::dpgSetDimensions(rio, targetPartner, segW, target.height);
@@ -3067,6 +3077,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			commitOk &= safe_wr(hw, 2u,
 			                    rdna4modeset::kSeg2Fmt0BitDepthCntl + targetPartner * rdna4modeset::kSeg2FmtStride,
 			                    rdna4modeset::fmtBitDepthControl(plan.bpc));
+			commitOk &= safe_wr(hw, 2u,
+			                    rdna4modeset::kSeg2Fmt0DynExpCntl + targetPartner * rdna4modeset::kSeg2FmtStride,
+			                    rdna4modeset::fmtDynamicExpControl(plan.bpc, isDviPlan));
 			commitOk &= rdna4modeset::dpgSetDimensions(rio, targetPartner, vpW, target.height);
 			commitOk &= rdna4modeset::resizeWr(
 			    rio, 2u, rdna4modeset::kSeg2Dpg0Control + targetPartner * rdna4modeset::kSeg2DpgStride, 0u);

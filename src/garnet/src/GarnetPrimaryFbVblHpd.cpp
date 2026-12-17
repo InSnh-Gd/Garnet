@@ -861,6 +861,8 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                                 syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
                                 hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
                                 hdrActive = fHdrActive;
+                                fWsaaDeferredModePending = false;
+                                recordHwCommittedLocked();
                                 optimizeDet0AndUclkLocked(drv);
                                 didRecover = true;
                                 shortRetry.retries = 0u;
@@ -928,6 +930,8 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
                         hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
                         hdrActive = fHdrActive;
+                        fWsaaDeferredModePending = false;
+                        recordHwCommittedLocked();
                         optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }

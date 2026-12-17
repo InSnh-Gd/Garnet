@@ -307,7 +307,8 @@ struct FakeHdmiHw {
 		if (segIdx == 2u) {
 			if (off == rdna4modeset::kSeg2OptcInClkCtrl + odmB ||
 			    off == rdna4modeset::kSeg2Otg0ClkCtrl + ob ||
-			    off == rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff) {
+			    off == rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff ||
+			    off == rdna4modeset::kSeg2Fmt0DynExpCntl + fmtOff) {
 				ok = pgOn && dccgOn;
 			} else if (off == rdna4modeset::kSeg2Otg0HTotal + ob ||
 			           off == rdna4modeset::kSeg2Otg0HBlankSE + ob ||

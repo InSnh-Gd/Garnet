@@ -158,6 +158,7 @@ IOReturn gamma_status_to_ioreturn(dcn41_gamma_status_t st) {
 	switch (st) {
 	case DCN41_GAMMA_OK:
 	case DCN41_GAMMA_ERR_HW_UNAVAILABLE:
+	case DCN41_GAMMA_ERR_HDR10_LOCKED:
 		return kIOReturnSuccess;
 	case DCN41_GAMMA_ERR_NULL:
 	case DCN41_GAMMA_ERR_BAD_PIPE:
@@ -165,8 +166,6 @@ IOReturn gamma_status_to_ioreturn(dcn41_gamma_status_t st) {
 	case DCN41_GAMMA_ERR_BAD_COUNT:
 	case DCN41_GAMMA_ERR_BAD_WIDTH:
 		return kIOReturnBadArgument;
-	case DCN41_GAMMA_ERR_HDR10_LOCKED:
-		return kIOReturnNotPermitted;
 	case DCN41_GAMMA_ERR_QUIESCED:
 		return kIOReturnNotReady;
 	default:
@@ -550,7 +549,7 @@ IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
 	}
 	if (hdrLocked) {
 		owner->release();
-		return kIOReturnNotPermitted;
+		return kIOReturnSuccess;
 	}
 
 	uint32_t gammaPipes[2] { pipe, 0xFFFFFFFFu };
@@ -2037,7 +2036,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
 			                               kDisplayModeValidForHiResFlag |
 			                               kDisplayModeAcceleratorBackedFlag;
-			if (!validated.isScaled() &&
+			if (!validated.isScaled() && !validated.isHdr10() &&
 			    validated.timing.width == consW && validated.timing.height == consH) {
 				modeDesc->info.flags |= kDisplayModeNativeFlag;
 			}

@@ -1443,7 +1443,7 @@ int main() {
 			expect_u("HDR10 sibling nominalHeight = 2160", miHdr.nominalHeight, 2160u);
 			expect_u("HDR10 sibling maxDepthIndex = 1", miHdr.maxDepthIndex, 1u);
 			expect((miHdr.flags & 0x4u) == 0u, "HDR10 sibling NEVER sets kDisplayModeDefaultFlag");
-			expect((miHdr.flags & 0x02000000u) != 0u, "native 4K HDR10 sibling sets kDisplayModeNativeFlag");
+			expect((miHdr.flags & 0x02000000u) == 0u, "HDR10 sibling NEVER sets kDisplayModeNativeFlag");
 
 			PixelSpec pxHdr {};
 			expect(pixelSpecForMode(hdrTbl, hdrId, 1, true, &pxHdr, /*allow30=*/true) &&
@@ -2731,6 +2731,86 @@ int main() {
 		       "geometry change always clears console VRAM");
 		expect(should_clear_console_vram(false, true, /*pipeArmed=*/false),
 		       "SW fallback (!DisplayPipe armed) always clears console VRAM on depth change");
+	}
+
+	// Native IOGraphicsFamily boot-display / 'vrsv' handoff, WSAA transactional Defer state
+	// machine ('wsrv' / 'wsaa'), HDR10/Defer silent gamma no-op, and installed HDR10 Native-flag exclusion.
+	{
+		expect(should_publish_boot_display(/*ownsBootConsole=*/true, 0xe0000000ull),
+		       "boot-console primary FB publishes AAPL,boot-display");
+		expect(!should_publish_boot_display(/*ownsBootConsole=*/false, 0xe0000000ull),
+		       "non-console GPU does not publish AAPL,boot-display");
+		expect(!should_publish_boot_display(/*ownsBootConsole=*/true, 0ull),
+		       "null console phys does not publish AAPL,boot-display");
+
+		expect_u("boot-console connected FB reports vrsv=1",
+		         vram_save_attribute_value(true, true), 1u);
+		expect_u("disconnected or non-console FB reports vrsv=0",
+		         vram_save_attribute_value(true, false) | vram_save_attribute_value(false, true), 0u);
+
+		expect(wsaa_state_valid(0x00u) && wsaa_state_valid(0x11u) && wsaa_state_valid(0x14u),
+		       "WSAA states 0..4 (with transactional bit 0x10) are valid");
+		expect(!wsaa_state_valid(0x05u) && !wsaa_state_valid(0x15u),
+		       "WSAA state > 4 fails closed");
+		expect(!wsaa_state_is_defer(0x00u) && !wsaa_state_is_defer(0x11u) &&
+		       wsaa_state_is_defer(0x12u) && wsaa_state_is_defer(0x13u) && wsaa_state_is_defer(0x14u),
+		       "WSAA Defer covers states {2, 3, 4} only");
+
+		expect(classify_wsaa_transition(0x00u, 0x14u) == WsaaTransitionAction::EnterDefer,
+		       "Unaccelerated -> DeferToOpen|Transactional enters Defer");
+		expect(classify_wsaa_transition(0x14u, 0x12u) == WsaaTransitionAction::EnterDefer,
+		       "DeferToOpen -> DeferStart remains in Defer");
+		expect(classify_wsaa_transition(0x12u, 0x13u) == WsaaTransitionAction::EnterDefer,
+		       "DeferStart -> DeferEnd remains in Defer");
+		expect(classify_wsaa_transition(0x13u, 0x11u) == WsaaTransitionAction::CommitFlush,
+		       "DeferEnd -> Accelerated|Transactional flushes one coalesced commit");
+		expect(classify_wsaa_transition(0x14u, 0x00u) == WsaaTransitionAction::CommitFlush,
+		       "DeferToOpen -> Unaccelerated flushes/exits Defer");
+		expect(classify_wsaa_transition(0x11u, 0x10u) == WsaaTransitionAction::ActiveOnly,
+		       "Accelerated -> Unaccelerated outside Defer does not trigger Defer flush");
+		expect(classify_wsaa_transition(0x00u, 0x10u) == WsaaTransitionAction::NoChange,
+		       "same low nibble (0x00 -> 0x10) is NoChange");
+		expect(classify_wsaa_transition(0x11u, 0x15u) == WsaaTransitionAction::Invalid,
+		       "out-of-range WSAA state 5 returns Invalid");
+
+		expect(!gamma_should_noop_success(/*hdrActive=*/false, /*wsaaState=*/0x11u),
+		       "SDR outside WSAA Defer programs hardware gamma");
+		expect(gamma_should_noop_success(/*hdrActive=*/true, /*wsaaState=*/0x11u),
+		       "HDR10 returns silent kIOReturnSuccess no-op for legacy gamma/CLUT");
+		expect(gamma_should_noop_success(/*hdrActive=*/false, /*wsaaState=*/0x12u),
+		       "WSAA Defer suppresses legacy gamma/CLUT hardware writes silently");
+
+		expect(!primary_pipe_should_hold_flips(/*displayTransitionBusy=*/false, /*wsaaDeferActive=*/false),
+		       "primary DisplayPipe flips proceed outside transition and WSAA Defer");
+		expect(primary_pipe_should_hold_flips(/*displayTransitionBusy=*/true, /*wsaaDeferActive=*/false),
+		       "primary DisplayPipe flips hold during active display transition");
+		expect(primary_pipe_should_hold_flips(/*displayTransitionBusy=*/false, /*wsaaDeferActive=*/true),
+		       "primary DisplayPipe flips hold during WSAA Defer until plane+HDR10 commit");
+		expect(primary_pipe_should_hold_flips(/*displayTransitionBusy=*/true, /*wsaaDeferActive=*/true),
+		       "primary DisplayPipe flips hold when both transition and WSAA Defer are active");
+
+		// Installed unscaled 4K@60Hz HDR10 mode (CoreDisplay 0x80003001 pattern) must NEVER
+		// stamp kDisplayModeNativeFlag, while its SDR twin keeps kDisplayModeNativeFlag.
+		ModeTable tbl {};
+		buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &tbl, 1600000000ULL,
+		               /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/false,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes);
+		InstalledMode imSdr {};
+		imSdr.modeId = 0x80001001u;
+		imSdr.timing = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		imSdr.color.dynamicRange = 0x0001u;
+		InstalledMode imHdr = imSdr;
+		imHdr.modeId = 0x80003001u;
+		imHdr.color.dynamicRange = 0x0002u;
+		expect(upsertInstalledMode(tbl, imSdr) && upsertInstalledMode(tbl, imHdr),
+		       "upsert installed 4K@60Hz SDR and HDR10 modes");
+		ModeInfoSummary miSdr {}, miHdrInst {};
+		expect(modeInfoForId(tbl, static_cast<int32_t>(imSdr.modeId), &miSdr, /*allow30=*/true) &&
+		       (miSdr.flags & 0x02000000u) != 0u,
+		       "installed unscaled 4K@60Hz SDR mode keeps kDisplayModeNativeFlag");
+		expect(modeInfoForId(tbl, static_cast<int32_t>(imHdr.modeId), &miHdrInst, /*allow30=*/true) &&
+		       (miHdrInst.flags & 0x02000000u) == 0u && (miHdrInst.flags & 0x4u) == 0u,
+		       "installed unscaled 4K@60Hz HDR10 mode omits kDisplayModeNativeFlag and Default");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

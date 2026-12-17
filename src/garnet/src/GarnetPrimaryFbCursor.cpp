@@ -632,6 +632,17 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
     if (drv) drv->release();
 }
 
+void AMDGarnetPrimaryFramebuffer::flushDeferredCursorAfterWsaa() {
+    if (!fCursorLock) return;
+    bool needsProgram = false;
+    IOLockLock(fCursorLock);
+    needsProgram = fCursorNeedsProgram;
+    IOLockUnlock(fCursorLock);
+    if (needsProgram) {
+        reprogramCursorAfterModeset();
+    }
+}
+
 IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     if (!fCursorLock ||
         __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
@@ -718,6 +729,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     fCursorRawHotX = info.cursorHotSpotX;
     fCursorRawHotY = info.cursorHotSpotY;
 
+    // Match Apple's native WSAA Defer semantics: stage the converted image but defer VRAM
+    // upload and HW programming until the WSAA transaction exits Defer.
+    if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+        fCursorNeedsProgram  = true;
+        fCursorPackedTimingW = 0u;
+        fCursorPackedTimingH = 0u;
+        fCursorPackedScaledW = 0u;
+        fCursorPackedScaledH = 0u;
+        IOLockUnlock(fCursorLock);
+        if (drv) drv->release();
+        return kIOReturnSuccess;
+    }
+
     uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
     loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
     const bool uploaded = packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
@@ -801,6 +825,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
 
     fCursorVisible = visible;
     fDpmsSavedCursorVisible = visible;
+    if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+        fCursorNeedsProgram = true;
+        IOLockUnlock(fCursorLock);
+        return kIOReturnSuccess;
+    }
     if (((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) ||
         (!visibilityChanged && !fCursorNeedsProgram && (!visible || !posChanged))) {
         IOLockUnlock(fCursorLock);
