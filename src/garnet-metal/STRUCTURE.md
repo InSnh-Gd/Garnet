@@ -3,7 +3,7 @@
 `GarnetMetal.bundle` separates its runtime into three parts:
 
 1. Core runtime (`core/gm_*.{h,c}`): 20 `.c` and 22 `.h` files with zero Objective-C or Cocoa/Foundation dependencies. Every core module compiles and runs offline on Linux under AddressSanitizer and UndefinedBehaviorSanitizer against the mock Vulkan driver (`tests/mock_vk_device.{h,c}`).
-2. Native GFX12 PM4 fast-path builders (`pm4/gm_pm4_*.{h,c}`): 3 `.c` and 4 `.h` files implementing opt-in direct compute and WindowServer 2D PM4 packet emission (`GARNET_NATIVE_PM4`) with progressive fallback to RADV.
+2. Native GFX12 PM4 fast-path builders (`pm4/gm_pm4_*.{h,c}`): 5 `.c` and 6 `.h` files implementing opt-in direct compute, blit (`CP_DMA`), common 3D (`VS+FS`), and WindowServer 2D PM4 packet emission (`GARNET_NATIVE_PM4`) with fail-closed fallback to RADV.
 3. Thin Objective-C ABI shell (`garnet_*.m`) and Metal 3/4, Ray Tracing, MetalFX/FSR 3.1.6, ICB, IOQueue, Dynamic Library/VFT, and Argument Buffer units: Cocoa/Metal selector dispatchers translating Apple's Objective-C Metal protocol calls into the flat core structs while maintaining the `RDNA4R` runtime facade.
 
 ## Core runtime modules (`core/`)
@@ -37,9 +37,11 @@
 
 | Module | Responsibilities |
 | --- | --- |
-| `pm4/gm_pm4_gfx12_defs.h` | AMD GFX12 (`gfx1200` / `gfx1201`) PM4 Type-3 packet opcodes, register byte offsets, bitfields, and status codes shared by the compute and WS2D builders. |
-| `pm4/gm_pm4_shader_cache.{h,c}` | Shared RADV/ACO GFX12 shader binary feeder (`ELF64` / `VK_KHR_pipeline_binary` / `libaco`), single-BO VRAM code-heap suballocator, persistent SHA-256 disk cache, and `GARNET_NATIVE_PM4` kill-switch. |
+| `pm4/gm_pm4_gfx12_defs.h` | AMD GFX12 (`gfx1200` / `gfx1201`) PM4 Type-3 packet opcodes, register byte offsets, bitfields, and status codes shared by the compute, blit, GFX3D, and WS2D builders. |
+| `pm4/gm_pm4_shader_cache.{h,c}` | Shared RADV/ACO GFX12 shader binary feeder (compute and paired VS+PS graphics `ELF64` / `VK_KHR_pipeline_binary` / `libaco`), single-BO VRAM code-heap suballocator, persistent SHA-256 disk cache, and `GARNET_NATIVE_PM4` kill-switch. |
 | `pm4/gm_pm4_compute.{h,c}` | Direct GFX12 KCQ/UMQ compute PM4 IB builder bypassing `VkCommandBuffer` and `VkDescriptorSet`, with dirty-state elision, bounds-checked IB growth, per-encoder RADV fallback classification, and `RDNA4N_SEL_SUBMIT` framing. |
+| `pm4/gm_pm4_blit.{h,c}` | Direct GFX12 `PKT3_DMA_DATA` (`CP_DMA`) blit PM4 IB builder for `MTLBlitCommandEncoder` (`GARNET_NATIVE_PM4_BLIT=0` kill-switch) with fail-closed eligibility classification, 32736-byte chunked buffer copies and 4-byte-aligned constant fills, provably-linear non-DCC 2D buffer-texture copies, and per-CB RADV/PM4 GL2 writeback+invalidate handoff tracking. |
+| `pm4/gm_pm4_gfx3d.{h,c}` | Direct GFX12 common 3D (`VS+FS`) PM4 IB builder (`GARNET_NATIVE_PM4_GFX3D=0` kill-switch) consuming RADV-exported pipeline templates and CB/DB/FDCC/HiZ surface descriptors with fail-closed pass/draw eligibility, dirty-state elision, indexed/instanced/indirect draws, GFX12 HiZ partial workaround BOP packets, and full CB/DB/GL2 RADV handoff barriers. |
 | `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and SDMA direct-copy present planning. |
 
 ## Objective-C ABI shell units (`garnet_*.m`)
@@ -58,7 +60,7 @@ Production builds (`build.sh`) compile 41 independent Objective-C units with `-D
 
 ## Pure-logic headers and host test pairs
 
-Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpath.c`) suites, standalone pure-logic headers pair with host ASan+UBSan tests under `tests/`:
+Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpath.c`, `tests/test_pm4_blit.c`, `tests/test_pm4_gfx3d.c`) suites, standalone pure-logic headers pair with host ASan+UBSan tests under `tests/`:
 
 | Pure-logic header | Host test file (`tests/`) |
 | --- | --- |
