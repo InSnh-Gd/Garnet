@@ -6,7 +6,7 @@
 > Garnet 仅支持运行 macOS 26.x 的 x86_64 物理机。虚拟机、Apple Silicon、同机多张 RDNA 4 显卡以及 Radeon AI PRO R9600D（`1002:7551 rev 0xC8`）会被预检拦截。配置 OpenCore 前请先挂载 EFI 分区。
 
 > [!NOTE]
-> 单张 RDNA 4 独显可以与一张无头 Intel 或 AMD 核显共存。在 BIOS 中把 Primary Display（或 Initial Display Output）设为 PCIe / PEG，让 RDNA 4 接管显示输出。Intel 平台需在 OpenCore 开启 `Kernel -> Quirks -> DisableIoMapper = true`（或传 `dart=0`），防止 VT-d DMA 异常。使用 `iMac19,1`、`iMac20,1` 或 `iMac20,2` 机型时需保留 `WhateverGreen.kext` 与 `agdpmod=pikera`（BootKC 下与 `WhateverGreen.kext` 共存尚未实机验证；无驱动的 Ryzen 核显可在 `MacPro7,1` 下直接使用）。如果保留 Intel 核显供 Quick Sync 使用，请加上 `garnet-gva=0`；若希望 Quick Sync 同时接管 VideoToolbox 的 H.264 与 HEVC，再加 `garnet-vt=0`。
+> 单张 RDNA 4 独显可以与一张无头 Intel 或 AMD 核显共存。在 BIOS 中把 Primary Display（或 Initial Display Output）设为 PCIe / PEG，让 RDNA 4 接管显示输出。Intel 平台目前仍建议在 OpenCore 开启 `Kernel -> Quirks -> DisableIoMapper = true`（或传 `dart=0`），因为 Garnet 的 `AppleVTD`（Intel VT-d）硬件 IOVA 路径尚未在 Intel 实机验证（且无需兼容 VT-d 外设时，开启 VT-d 会增加地址翻译开销）。AMD 平台下 macOS 没有原生 AMD-Vi（`IVRS`）驱动，无论 `DisableIoMapper` 如何设置，GPU DMA 均运行在物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`）。使用 `iMac19,1`、`iMac20,1` 或 `iMac20,2` 机型时需保留 `WhateverGreen.kext` 与 `agdpmod=pikera`（BootKC 下与 `WhateverGreen.kext` 共存尚未实机验证；无驱动的 Ryzen 核显可在 `MacPro7,1` 下直接使用）。如果保留 Intel 核显供 Quick Sync 使用，请加上 `garnet-gva=0`；若希望 Quick Sync 同时接管 VideoToolbox 的 H.264 与 HEVC，再加 `garnet-vt=0`。
 
 > [!WARNING]
 > 安装任何 macOS 系统更新（包括小版本更新）前，请先通过 `garnet=0` 禁用 Garnet 或卸载驱动。系统更新会重建内核集合，在对应适配版本发布前可能导致无法启动。

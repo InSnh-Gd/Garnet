@@ -19,7 +19,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | AI 与计算 | Apple MLX 的 FP16/BF16 RDNA 4 WMMA 矩阵加速、Metal 4 `matmul2d` WMMA（`FP16`/`BF16`/`INT8`/`UINT8`）、MPS、Core ML、每会话 MES 12.1 用户态队列，以及 Full-BAR 显存直接驻留。 |
 | 硬件视频 | 基于 VCN 5.0 与 JPEG 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
 | 电源、传感器与风扇 | FAMS2 v2.1 动态调频与节能、活动监视器 GPU 统计、可选 `SMCGarnetGPU.kext` VirtualSMC 传感器（Stats、iStat Menus）、5 点自定义风扇曲线、Zero-RPM 控制与 GPU 功耗墙（PPT）调节。 |
-| 安全、安装与恢复 | Full SIP（`0x00000000`）BootKC 与 `AMFIAnchor`、AppleVTD/IOMMU 支持（已在 AMD AM5 验证）、`Garnet.app` 与 `garnetctl`、自动脱敏诊断导出、两次失败看门狗，以及 `GarnetRecover.efi` OpenCore 菜单恢复。 |
+| 安全、安装与恢复 | Full SIP（`0x00000000`）BootKC 与 `AMFIAnchor`、1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA（物理地址直通已在 AMD AM5 验证，Intel AppleVTD/VT-d 兼容路径尚未实机验证）、`Garnet.app` 与 `garnetctl`、自动脱敏诊断导出、两次失败看门狗，以及 `GarnetRecover.efi` OpenCore 菜单恢复。 |
 
 ### 显示与音频
 
@@ -61,7 +61,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 ### 安全、安装与恢复
 
 * Full SIP BootKC：`Garnet.kext`、`GarnetAccel.kext`、`GarnetHDAU.kext`、`GarnetPCIBarCompat.kext`、`AMFIAnchor.kext` 与 `GarnetAnchorInjector.kext` 直接从 `EFI/OC/Kexts/` 加载，可在 Full SIP（`0x00000000`）、已封存系统卷与 AMFI 开启下运行；AuxKC（`SIP 0x0003`）保留作为兼容模式。
-* IOMMU 与 Full-BAR：`GarnetPCIBarCompat.kext` 用于 macOS 26 下的 8/16/32 GB Full-BAR 空间兼容；直通 IOVA `VMID 0` DMA 支持 AppleVTD/IOMMU（已在 AMD AM5 平台验证）。
+* DMA、IOMMU 与 Full-BAR：`GarnetPCIBarCompat.kext` 用于 macOS 26 下的 8/16/32 GB Full-BAR 空间兼容。GPU DMA 通过 `IODMACommand::kMapped` 与扩展至 1 GiB 的 `VMID 0` GART 运行（`32 x 16 MiB` 并发分页槽、延迟 TLB 失效、256 项持久 DMA 缓存、挂起隔离与 S3 休眠清理）。macOS 的 `AppleVTD` 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动，因此 AMD 平台运行在无 IOMMU 开销的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证 0 次 CPU 中转回退与 0 次 VM 故障）；开启 `DisableIoMapper = false` 的 Intel 平台通过同一路径与依赖 VT-d 的外设兼容（Intel VT-d 实机尚未验证，详见 [docs/rdna4/applevtd-iommu.md](docs/rdna4/applevtd-iommu.md)）。
 * 管理与保护：`Garnet.app` 与 `garnetctl` 提供 OpenCore 配置、安装、校验、自动脱敏诊断打包（自动抹去用户名、主机名、硬件标识与局域网 IP）及单应用配置。两次失败看门狗在启动失败后自动停泊驱动，`GarnetRecover.efi` 支持在 OpenCore 启动菜单直接进入安全启动、卸载或使用选项 `[4]` 切回 Small-BAR。
 
 ## 支持的显卡
@@ -99,7 +99,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 * 运行时电源管理（`garnet-runpm=1`）目前默认关闭；运行时 GFXOFF（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠（`garnet-s3=0` 可关闭）现已默认开启。
 * 如果主板开启了未被 macOS 接管的集成显卡，进入系统休眠前可能触发 macOS 约 90 秒的等待超时；建议在 BIOS 中关闭闲置核显，或为其加载对应驱动。
-* IOMMU（AppleVTD）支持已在 AMD AM5 验证，Intel VT-d 尚未实机验证。
+* 硬件 IOMMU（`AppleVTD`）：macOS 仅驱动 Intel VT-d（`DMAR`），没有原生 AMD-Vi（`IVRS`）驱动。AMD 平台（含 AM5）下 GPU DMA 运行在 1 GiB `VMID 0` GART 的物理地址直通模式（`Garnet,IommuStatus = "off-no-iommu"`，已在 AMD AM5 实机验证）；Intel VT-d（`DisableIoMapper = false`）硬件 IOVA 兼容路径尚未在 Intel 实机验证。
 * RX 9060（`rev 0xC7`）与 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
 * 不支持虚拟机、同机多张 RDNA 4 显卡以及 Apple Silicon GPU 特性族。
 

@@ -19,7 +19,7 @@ Garnet is an open-source macOS 26 graphics, display, compute, audio, and video d
 | AI and compute | Apple MLX FP16 and BF16 matrix math on RDNA 4 WMMA units, Metal 4 `matmul2d` WMMA (`FP16`/`BF16`/`INT8`/`UINT8`), MPS, Core ML, per-session MES 12.1 user-mode queues, and Full-BAR VRAM residency. |
 | Hardware video | Unified Vulkan Video backend on VCN 5.0 and JPEG 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
 | Power, sensors, and fans | Dynamic DPM clocks with FAMS2 v2.1, Activity Monitor GPU stats, optional `SMCGarnetGPU.kext` VirtualSMC telemetry (Stats, iStat Menus), 5-point custom fan curve, Zero-RPM control, and GPU power limit offset. |
-| Security, install, and recovery | Full SIP (`0x00000000`) BootKC with `AMFIAnchor`, AppleVTD/IOMMU support (verified on AMD AM5), `Garnet.app` and `garnetctl`, privacy-scrubbed diagnostics, 2-failure boot watchdog, and `GarnetRecover.efi` OpenCore Picker recovery. |
+| Security, install, and recovery | Full SIP (`0x00000000`) BootKC with `AMFIAnchor`, 1 GiB `VMID 0` GART `IODMACommand::kMapped` DMA (physical passthrough verified on AMD AM5; Intel AppleVTD/VT-d compatibility untested), `Garnet.app` and `garnetctl`, privacy-scrubbed diagnostics, 2-failure boot watchdog, and `GarnetRecover.efi` OpenCore Picker recovery. |
 
 ### Display and audio
 
@@ -61,7 +61,7 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 ### Security, installation, and recovery
 
 * Full SIP BootKC: `Garnet.kext`, `GarnetAccel.kext`, `GarnetHDAU.kext`, `GarnetPCIBarCompat.kext`, `AMFIAnchor.kext`, and `GarnetAnchorInjector.kext` load from `EFI/OC/Kexts/` under Full SIP (`0x00000000`), a sealed System Volume, and AMFI enabled. AuxKC (`SIP 0x0003`) stays available as a fallback.
-* IOMMU and Full-BAR: `GarnetPCIBarCompat.kext` preserves 8/16/32 GB Full-BAR apertures on macOS 26, and direct-IOVA `VMID 0` DMA supports AppleVTD/IOMMU (verified on AMD AM5).
+* DMA, IOMMU, and Full-BAR: `GarnetPCIBarCompat.kext` preserves 8/16/32 GB Full-BAR apertures on macOS 26. GPU DMA routes through `IODMACommand::kMapped` and a 1 GiB `VMID 0` GART (`32 x 16 MiB` paging slots, lazy TLB invalidation, 256-entry persistent DMA cache, hang quarantine, and S3 teardown). Because macOS `AppleVTD` only drives Intel VT-d (`DMAR`) and lacks a native AMD-Vi (`IVRS`) driver, AMD hosts run physical passthrough with no IOMMU overhead (`Garnet,IommuStatus = "off-no-iommu"`, verified on AMD AM5 with 0 bounce fallbacks and 0 VM faults). Intel hosts with `DisableIoMapper = false` use the same path for hardware IOVA compatibility alongside VT-d peripherals (untested on bare-metal Intel VT-d; see [docs/rdna4/applevtd-iommu.md](docs/rdna4/applevtd-iommu.md)).
 * Management and safety: `Garnet.app` and `garnetctl` handle OpenCore configuration, installation, verification, privacy-scrubbed diagnostics export (removing usernames, hostnames, hardware IDs, and private IPs), and per-app controls. A 2-failure boot watchdog pauses the driver after failed boots, and `GarnetRecover.efi` provides Safe Boot, uninstall, and option `[4]` Small-BAR fallback directly from the OpenCore Picker.
 
 ## Supported GPUs
@@ -99,7 +99,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 
 * Runtime PM (`garnet-runpm=1`) remains opt-in (default off); runtime GFXOFF (`garnet-gfxoff=0` disables) and ACPI S3 sleep/wake (`garnet-s3=0` disables) are on by default.
 * Hosts with an unclaimed integrated GPU enabled in BIOS can hit a ~90 s macOS sleep delay before entering S3; disable the unused iGPU in BIOS or load an iGPU driver for instant sleep entry.
-* IOMMU (AppleVTD) support is verified on AMD AM5 and untested on Intel VT-d.
+* Hardware IOMMU (`AppleVTD`): macOS only drives Intel VT-d (`DMAR`) and has no native AMD-Vi (`IVRS`) driver. On AMD hosts (including AM5), GPU DMA runs in physical passthrough mode (`Garnet,IommuStatus = "off-no-iommu"`) over the 1 GiB `VMID 0` GART (verified on AMD AM5). Garnet's hardware IOVA path for Intel VT-d (`DisableIoMapper = false`) is untested on bare-metal Intel hardware.
 * RX 9060 (`rev 0xC7`) and Radeon AI PRO R9700 / R9700S (`1002:7551`) have not been tested on physical hardware yet; R9600D (`rev 0xC8`) is blocked.
 * Virtual machines, multi-RDNA 4 setups, and Apple Silicon GPU families are unsupported.
 

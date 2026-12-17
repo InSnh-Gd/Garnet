@@ -24,7 +24,7 @@ This section covers every user-visible change since `0.2.5`. The `0.2.6` betas w
 - Apple MLX FP16 and BF16 matrix math now runs on the RDNA 4 matrix units under Metal 3. In our tests this was about 7x to 10x faster than scalar shaders, reaching about 38 TFLOP/s on an RX 9060 XT 16 GB. MLX now reports the GPU architecture as `amdgpu_gfx12` instead of `Unknown`. (6efd17ae, a20bf540)
 - Exported diagnostics from `Garnet.app` have usernames, hostnames, hardware IDs, and private IP addresses removed automatically. (ef128fbf, b8d9eafd)
 - `GarnetRecover.efi` has a new option `[4]` that switches OpenCore to Small-BAR from the boot menu, for when a macOS update breaks Full-BAR patching. (fe143052)
-- Support for systems with the IOMMU (AppleVTD) enabled. This was tested on AMD AM5; Intel VT-d systems have not been tested yet. (7c5765e6, d0b857c8, dd4be832)
+- Persistent `IODMACommand::kMapped` DMA mappings and an expanded 1 GiB `VMID 0` GART (`32 x 16 MiB` paging slots, lazy TLB invalidation, 256-entry LRU mapping cache, hang quarantine, and S3 teardown) for AppleVTD (Intel VT-d) compatibility. Because macOS has no native AMD-Vi (`IVRS`) driver, AMD AM5 testing verified the physical-passthrough + 1 GiB GART path (`Garnet,IommuStatus = "off-no-iommu"`); bare-metal Intel VT-d (`DisableIoMapper = false`) has not been tested yet. (7c5765e6, d0b857c8, dd4be832)
 - GPU usage statistics are now reported to Activity Monitor. (3ced94ac)
 - Radeon RX 9070 GRE and RX 9060 XT 8 GB are now supported instead of experimental. (ff1ee26b)
 

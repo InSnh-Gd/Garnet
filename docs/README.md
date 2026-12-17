@@ -25,6 +25,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [docs/decisions/README.md](decisions/README.md) | Functional-domain architecture decisions (`compute-and-compiler`, `display-and-scanout`, `metal-and-surfaces`, `video-and-media`) and superseded fallback retirement ledger (`legacy-retirement`) |
 | [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Historical ADR retiring userspace direct native VCN 5.0 decode in favor of Vulkan Video |
 | [full-bar-aperture.md](rdna4/full-bar-aperture.md) | Pre-PCI Full-BAR compatibility (`GarnetPCIBarCompat.kext`), 8/16/32 GiB VRAM apertures, and SKU notes |
+| [applevtd-iommu.md](rdna4/applevtd-iommu.md) | `IODMACommand::kMapped` DMA, 1 GiB `VMID 0` GART paging/LRU cache, Intel `AppleVTD` compatibility, AMD physical passthrough, and deferred out-of-tree AMD-Vi notes |
 | [memory-reports.md](rdna4/memory-reports.md) | Native VRAM/GART reporting, large-memory budgets, `GARNET_SHARED_VRAM=auto`, and `Garnet,MemoryCaps` |
 | [large-buffer-backing.md](rdna4/large-buffer-backing.md) | Multi-gigabyte buffers, composite backing, and 64-bit BDA addressing |
 | [automatic-heaps.md](rdna4/automatic-heaps.md) | `MTLHeapTypeAutomatic` and `MTLHeapTypePlacement` backing and aliasing rules |
