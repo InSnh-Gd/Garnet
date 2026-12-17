@@ -767,6 +767,9 @@ struct GarnetCoreTestsRunner {
         var scutilValues: [String: String] = [:]
         var logUnified30mStdout: String?
         var logBootHistory24hStdout: String?
+        var pmsetAssertionsStdout = "Assertion status system-wide:\n   PreventUserIdleDisplaySleep 0\n"
+        var pmsetCustomStdout = "AC Power:\n sleep 10\n"
+        var pmsetLogStdout = "2026-12-17 11:00:00 +0800 Wake  Wake from Deep Idle [CDNVA]\n"
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
         var lsregisterExitCode: Int32 = 0
@@ -1034,6 +1037,18 @@ struct GarnetCoreTestsRunner {
                     return CommandResult(exitCode: 0, stdout: unified, stderr: "")
                 }
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
+            }
+            if executable == "/usr/bin/pmset" {
+                if arguments == ["-g", "assertions"] {
+                    return CommandResult(exitCode: 0, stdout: pmsetAssertionsStdout, stderr: "")
+                }
+                if arguments == ["-g", "custom"] {
+                    return CommandResult(exitCode: 0, stdout: pmsetCustomStdout, stderr: "")
+                }
+                if arguments == ["-g", "log"] {
+                    return CommandResult(exitCode: 0, stdout: pmsetLogStdout, stderr: "")
+                }
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if executable == GarnetPaths.lsregisterPath {
                 if lsregisterExitCode == 0, let after = pluginkitStdoutAfterRegister {
@@ -2631,7 +2646,7 @@ struct GarnetCoreTestsRunner {
         let expectedDiagFiles = [
             "capture-summary.txt", "system-info.txt", "activation-state.txt",
             "translate.stderr", "launchctl-com.garnet.native-translate.txt",
-            "ioreg-accel-display.txt", "displays.txt", "processes.txt",
+            "ioreg-accel-display.txt", "displays.txt", "processes.txt", "power-sleep.txt",
             "kernel-logs-15m.txt", "unified-logs-30m.txt", "boot-history-24h.txt",
             "garnet-nvram.txt", "diagnostic-reports.txt", "app-action-log.txt"
         ]
@@ -4956,9 +4971,9 @@ struct GarnetCoreTestsRunner {
         let u1Idx = userSummary.range(of: "LauncherApp-2026-12-09-120000.ips")?.lowerBound
         let u2Idx = userSummary.range(of: "java-2026-12-08-180000.crash")?.lowerBound
         let userOrderedNewestFirst = (u1Idx != nil && u2Idx != nil && u1Idx! < u2Idx!)
-        check("collectDiagnosticReportsSummary captures bounded recent user ~/Library/Logs/DiagnosticReports (*.ips, *.crash) with sanitization and symlink safety",
-              userSummary.contains("=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===")
-              && userSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===")
+        check("collectDiagnosticReportsSummary captures bounded recent user ~/Library/Logs/DiagnosticReports (*.ips, *.crash, *.hang, *.spin) with sanitization and symlink safety",
+              userSummary.contains("=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*, Desktop/Watchdog/GPU, *.hang, *.spin) ===")
+              && userSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, *.hang, *.spin, last 7d) ===")
               && userSummary.contains("matched=3 listed=2")
               && userOrderedNewestFirst
               && !userSummary.contains("RendererHelper-2026-12-07-090000.ips")
@@ -4994,7 +5009,7 @@ struct GarnetCoreTestsRunner {
             now: fixedNow
         )
         check("collectDiagnosticReportsSummary refuses symlinked user DiagnosticReports directory fail-closed",
-              symDirSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===\n(directory absent or unreadable)")
+              symDirSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, *.hang, *.spin, last 7d) ===\n(directory absent or unreadable)")
               && !symDirSummary.contains("LauncherApp-2026-12-09-120000.ips"))
     }
 
@@ -6444,6 +6459,424 @@ struct GarnetCoreTestsRunner {
         check("ProcessCommandRunner enforces maxOutputBytes cap without stalling child",
               !capRes.timedOut && capRes.exitCode == 0 && capRes.stdout.utf8.count == 4096,
               detail: "exit=\(capRes.exitCode) stdoutBytes=\(capRes.stdout.utf8.count)")
+
+        // retainTail: true retains the newest tail bytes and drops early prefix without stalling the child.
+        let tailSmallRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "printf 'HEAD_SENTINEL\\n'; dd if=/dev/zero bs=1024 count=64 2>/dev/null | LC_ALL=C tr '\\000' 'A'; printf 'TAIL_SENTINEL\\n'"],
+            timeoutSeconds: 5.0,
+            maxOutputBytes: 4096,
+            retainTail: true
+        )
+        check("ProcessCommandRunner retainTail: true retains tail sentinel and drops prefix (cap < read chunk)",
+              !tailSmallRes.timedOut
+              && tailSmallRes.exitCode == 0
+              && tailSmallRes.stdout.utf8.count == 4096
+              && tailSmallRes.stdout.hasSuffix("TAIL_SENTINEL\n")
+              && !tailSmallRes.stdout.contains("HEAD_SENTINEL"),
+              detail: "exit=\(tailSmallRes.exitCode) stdoutBytes=\(tailSmallRes.stdout.utf8.count)")
+
+        // Exercise the 2x rolling compaction path (cap > 16 KiB read chunk, stream > 2 * cap).
+        let tailCompactRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "printf 'HEAD_COMPACT\\n'; dd if=/dev/zero bs=1024 count=64 2>/dev/null | LC_ALL=C tr '\\000' 'B'; printf 'TAIL_COMPACT\\n'"],
+            timeoutSeconds: 5.0,
+            maxOutputBytes: 20_000,
+            retainTail: true
+        )
+        check("ProcessCommandRunner retainTail: true compacts rolling buffer cleanly and retains exact tail (cap > read chunk)",
+              !tailCompactRes.timedOut
+              && tailCompactRes.exitCode == 0
+              && tailCompactRes.stdout.utf8.count == 20_000
+              && tailCompactRes.stdout.hasSuffix("TAIL_COMPACT\n")
+              && !tailCompactRes.stdout.contains("HEAD_COMPACT"),
+              detail: "exit=\(tailCompactRes.exitCode) stdoutBytes=\(tailCompactRes.stdout.utf8.count)")
+    }
+
+    private final class TailRecordingRunner: CommandRunning, @unchecked Sendable {
+        let base: MockCommandRunner
+        var recorded: [(exe: String, args: [String], timeout: TimeInterval?, maxBytes: Int?, retainTail: Bool)] = []
+
+        init(base: MockCommandRunner) {
+            self.base = base
+        }
+
+        func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
+            recorded.append((executable, arguments, nil, nil, false))
+            return base.run(executable, arguments: arguments, environment: environment)
+        }
+
+        func run(
+            _ executable: String,
+            arguments: [String],
+            environment: [String: String]?,
+            timeoutSeconds: TimeInterval?,
+            maxOutputBytes: Int?
+        ) -> CommandResult {
+            recorded.append((executable, arguments, timeoutSeconds, maxOutputBytes, false))
+            return base.run(
+                executable,
+                arguments: arguments,
+                environment: environment,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputBytes: maxOutputBytes
+            )
+        }
+
+        func run(
+            _ executable: String,
+            arguments: [String],
+            environment: [String: String]?,
+            timeoutSeconds: TimeInterval?,
+            maxOutputBytes: Int?,
+            retainTail: Bool
+        ) -> CommandResult {
+            recorded.append((executable, arguments, timeoutSeconds, maxOutputBytes, retainTail))
+            return base.run(
+                executable,
+                arguments: arguments,
+                environment: environment,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputBytes: maxOutputBytes
+            )
+        }
+    }
+
+    static func runDiagnosticsCaptureUpgradeTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("diag-capture-upgrade")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func hasBalancedParens(_ text: String) -> Bool {
+            var depth = 0
+            for ch in text {
+                if ch == "(" {
+                    depth += 1
+                } else if ch == ")" {
+                    depth -= 1
+                    if depth < 0 { return false }
+                }
+            }
+            return depth == 0
+        }
+
+        // 1. Validate upgraded log predicates: noise exclusions, expanded captures, balanced parens, no magic ints.
+        let k15 = DiagnosticsManager.kernelLogs15mPredicate
+        let u30 = DiagnosticsManager.unifiedLogs30mPredicate
+        let b24 = DiagnosticsManager.bootHistory24hPredicate
+
+        check("kernelLogs15mPredicate filters sandbox/amfi noise and captures display/watchdog/panic/PMRD",
+              hasBalancedParens(k15)
+              && k15.contains("process == \"kernel\"")
+              && k15.contains("subsystem != \"com.apple.sandbox.reporting\"")
+              && k15.contains("NOT (eventMessage CONTAINS \"unable to accelerate context\")")
+              && k15.contains("IOAccel")
+              && k15.contains("IOFramebuffer")
+              && k15.contains("AGDC")
+              && k15.contains("watchdog")
+              && k15.contains("panic")
+              && k15.contains("shutdownstall")
+              && k15.contains("PMRD"))
+
+        check("unifiedLogs30mPredicate excludes WindowServer HID/BackBoard/Multitouch/amfi spam and captures desktop/watchdog/crash signals",
+              hasBalancedParens(u30)
+              && u30.contains("subsystem != \"com.apple.Multitouch\"")
+              && u30.contains("subsystem != \"com.apple.BackBoard\"")
+              && u30.contains("subsystem != \"com.apple.iohid\"")
+              && u30.contains("subsystem != \"com.apple.runningboard\"")
+              && u30.contains("subsystem != \"com.apple.FuseBoard\"")
+              && u30.contains("subsystem != \"com.apple.SkyLight.processes\"")
+              && u30.contains("category == \"packages\"")
+              && u30.contains("category == \"KeyboardEvent\"")
+              && u30.contains("category == \"RemoteViewEvent\"")
+              && u30.contains("Clearing datagram buffer")
+              && u30.contains("NOT (eventMessage CONTAINS \"unable to accelerate context\")")
+              && u30.contains("process == \"kernelmanagerd\"")
+              && u30.contains("process == \"watchdogd\"")
+              && u30.contains("category != \"service-monitoring-thread\"")
+              && u30.contains("process == \"ReportCrash\"")
+              && u30.contains("Saved crash report")
+              && u30.contains("process == \"spindump\"")
+              && u30.contains("process == \"Finder\"")
+              && u30.contains("process == \"Dock\"")
+              && u30.contains("process == \"WallpaperAerialsExtension\"")
+              && u30.contains("process == \"loginwindow\"")
+              && u30.contains("messageType == error")
+              && u30.contains("messageType == fault")
+              && !u30.contains("messageType >= 16")
+              && u30.contains("subsystem == \"org.garnet.metal\"")
+              && u30.contains("IOAccelerator")
+              && u30.contains("IOAccelDisplayPipe")
+              && u30.contains("IOFramebuffer")
+              && u30.contains("userspace_watchdog"))
+
+        check("bootHistory24hPredicate filters amfi/BackBoard noise and adds watchdog/ReportCrash/panic/shutdownstall",
+              hasBalancedParens(b24)
+              && b24.contains("NOT (eventMessage CONTAINS \"unable to accelerate context\")")
+              && b24.contains("subsystem != \"com.apple.BackBoard\"")
+              && b24.contains("subsystem != \"com.apple.SkyLight.processes\"")
+              && b24.contains("process == \"watchdogd\"")
+              && b24.contains("category != \"service-monitoring-thread\"")
+              && b24.contains("process == \"ReportCrash\"")
+              && b24.contains("Saved crash report")
+              && b24.contains("IOAccelDisplayPipe")
+              && b24.contains("watchdog")
+              && b24.contains("panic")
+              && b24.contains("shutdownstall")
+              && b24.contains("process == \"amfid\"")
+              && b24.contains("SecTrustCopyAppleTrustAnchors")
+              && b24.contains("displaypipe")
+              && b24.contains("signature"))
+
+        // 2. Structured .ips JSON extraction (2-part crash, panicString, single-object faultingThread==0, symlink refusal).
+        let sysReportsDir = root.appendingPathComponent("Library/Logs/DiagnosticReports")
+        let userReportsDir = root.appendingPathComponent("Users/alice/Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: sysReportsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: userReportsDir, withIntermediateDirectories: true)
+
+        let ipsHeaderObj: [String: Any] = [
+            "app_name": "WindowServer",
+            "bundleID": "com.apple.WindowServer",
+            "bug_type": "309",
+            "os_version": "macOS 26.7.3 (25G342)",
+            "timestamp": "2026-12-17 11:20:00.00 +0800"
+        ]
+        var crashedFrames: [[String: Any]] = [
+            ["imageIndex": 0, "symbol": "garnet_encode_present", "symbolLocation": 148, "imageOffset": 0x1a204],
+            ["imageIndex": 1, "symbol": "WSDisplayPresent", "symbolLocation": 84, "imageOffset": 0x44120]
+        ]
+        for i in 2..<45 {
+            crashedFrames.append(["imageIndex": 2, "symbol": "frame_\(i)", "symbolLocation": i * 4, "imageOffset": i * 16])
+        }
+        let mainFrames: [[String: Any]] = [
+            ["imageIndex": 2, "symbol": "mach_msg2_trap", "symbolLocation": 8, "imageOffset": 0x10a8],
+            ["imageIndex": 1, "symbol": "CGXRunOneServicesPass", "symbolLocation": 312, "imageOffset": 0x22010]
+        ]
+        let ipsBodyObj: [String: Any] = [
+            "procName": "WindowServer",
+            "pid": 182,
+            "procPath": "/Users/alice/Debug/WindowServer",
+            "captureTime": "2026-12-17 11:20:00.0000 +0800",
+            "uptime": 1840,
+            "osVersion": ["train": "macOS 26.7.3", "build": "25G342"],
+            "exception": [
+                "type": "EXC_BAD_ACCESS",
+                "signal": "SIGSEGV",
+                "subtype": "KERN_INVALID_ADDRESS at 0x18",
+                "codes": "0x0000000000000001, 0x0000000000000018"
+            ],
+            "termination": [
+                "namespace": "SIGNAL",
+                "code": 11,
+                "indicator": "Segmentation fault: 11",
+                "byProc": "exc handler",
+                "reasons": ["Segmentation fault: 11"]
+            ],
+            "asi": [
+                "GarnetMetal": ["Unexpected command buffer fault for /Users/alice/app"]
+            ],
+            "faultingThread": 1,
+            "threads": [
+                ["name": "com.apple.main-thread", "frames": mainFrames],
+                ["name": "com.apple.SkyLight.render", "triggered": true, "frames": crashedFrames]
+            ],
+            "usedImages": [
+                ["name": "GarnetMetal", "path": "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"],
+                ["name": "SkyLight", "path": "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight"],
+                ["name": "libunrelated.dylib", "path": "/usr/lib/system/libunrelated.dylib"],
+                ["name": "libvulkan_radeon.dylib", "path": "/Users/alice/dev/radv/libvulkan_radeon.dylib"]
+            ]
+        ]
+        var wsIpsData = try JSONSerialization.data(withJSONObject: ipsHeaderObj, options: [.sortedKeys])
+        wsIpsData.append(0x0A)
+        wsIpsData.append(try JSONSerialization.data(withJSONObject: ipsBodyObj, options: [.sortedKeys]))
+        let wsIpsURL = sysReportsDir.appendingPathComponent("WindowServer-2026-12-17-112000.ips")
+        try wsIpsData.write(to: wsIpsURL)
+
+        let redactCtx = DiagnosticRedactionContext(homeDirectories: ["/Users/alice"], usernames: ["alice"], hostnames: ["lab-pro.local"])
+        let wsDigest = DiagnosticsManager.extractDiagnosticReportDigest(
+            at: wsIpsURL,
+            name: wsIpsURL.lastPathComponent,
+            redactionContext: redactCtx
+        ) ?? ""
+        check("extractDiagnosticReportDigest parses 2-part .ips JSON with faulting thread, main thread, graphics images, and redaction",
+              wsDigest.contains("app=WindowServer")
+              && wsDigest.contains("bundleID=com.apple.WindowServer")
+              && wsDigest.contains("os=macOS 26.7.3 (25G342)")
+              && wsDigest.contains("uptime=1840")
+              && wsDigest.contains("procPath: /Users/<USER>/Debug/WindowServer")
+              && wsDigest.contains("exception: type=EXC_BAD_ACCESS, signal=SIGSEGV")
+              && wsDigest.contains("termination: namespace=SIGNAL, code=11")
+              && wsDigest.contains("Unexpected command buffer fault for /Users/<USER>/app")
+              && wsDigest.contains("faultingThread 1 (name=com.apple.SkyLight.render):")
+              && wsDigest.contains("#0  GarnetMetal  garnet_encode_present + 148 (0x1a204)")
+              && wsDigest.contains("#1  SkyLight  WSDisplayPresent + 84 (0x44120)")
+              && wsDigest.contains("... (5 more frames)")
+              && wsDigest.contains("thread 0 (main) (name=com.apple.main-thread):")
+              && wsDigest.contains("CGXRunOneServicesPass + 312 (0x22010)")
+              && wsDigest.contains("loaded graphics images (3):")
+              && wsDigest.contains("GarnetMetal  /Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal")
+              && wsDigest.contains("libvulkan_radeon.dylib  /Users/<USER>/dev/radv/libvulkan_radeon.dylib")
+              && !wsDigest.contains("libunrelated.dylib  /usr/lib/system/libunrelated.dylib")
+              && !wsDigest.contains("alice"))
+
+        // Panic .ips JSON with >40 lines of panicString
+        var panicTextLines = ["panic(cpu 0 caller 0xffffff8000112233): Garnet watchdog timeout", "Anonymous UUID: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"]
+        for i in 1...45 { panicTextLines.append("frame \(i): /Users/alice/kext") }
+        let panicHeaderBytes = try JSONSerialization.data(withJSONObject: ["bug_type": "210", "os_version": "macOS 26.7.3 (25G342)"], options: [.sortedKeys])
+        let panicBodyBytes = try JSONSerialization.data(withJSONObject: ["panicString": panicTextLines.joined(separator: "\n")], options: [.sortedKeys])
+        var panicIpsData = Data(panicHeaderBytes)
+        panicIpsData.append(0x0A)
+        panicIpsData.append(panicBodyBytes)
+        let panicIpsURL = sysReportsDir.appendingPathComponent("panic-full-2026-12-17-111900.ips")
+        try panicIpsData.write(to: panicIpsURL)
+        let panicDigest = DiagnosticsManager.extractDiagnosticReportDigest(
+            at: panicIpsURL,
+            name: panicIpsURL.lastPathComponent,
+            redactionContext: redactCtx
+        ) ?? ""
+        check("extractDiagnosticReportDigest extracts bounded redacted panicString from panic-*.ips",
+              panicDigest.contains("panicString:")
+              && panicDigest.contains("Garnet watchdog timeout")
+              && panicDigest.contains("Anonymous UUID: [REDACTED]")
+              && panicDigest.contains("... (7 more panic lines)")
+              && !panicDigest.contains("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+              && !panicDigest.contains("alice"))
+
+        // Single-JSON .ips with faultingThread == 0 does not duplicate thread 0 (main)
+        let singleObj: [String: Any] = [
+            "procName": "Finder",
+            "faultingThread": 0,
+            "threads": [["frames": [["imageIndex": 0, "symbol": "finder_draw", "symbolLocation": 12, "imageOffset": 0x100]]]],
+            "usedImages": [["name": "Finder", "path": "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"]]
+        ]
+        let finderIpsURL = sysReportsDir.appendingPathComponent("Finder-2026-12-17-111800.ips")
+        try JSONSerialization.data(withJSONObject: singleObj).write(to: finderIpsURL)
+        let finderDigest = DiagnosticsManager.extractDiagnosticReportDigest(
+            at: finderIpsURL,
+            name: finderIpsURL.lastPathComponent,
+            redactionContext: redactCtx
+        ) ?? ""
+        check("extractDiagnosticReportDigest parses single-object .ips and does not duplicate thread 0 when faultingThread == 0",
+              finderDigest.contains("faultingThread 0:")
+              && finderDigest.contains("finder_draw + 12 (0x100)")
+              && !finderDigest.contains("thread 0 (main)"))
+
+        // Symlinked .ips refused via O_NOFOLLOW
+        let symIpsURL = sysReportsDir.appendingPathComponent("Dock-symlink.ips")
+        try fm.createSymbolicLink(at: symIpsURL, withDestinationURL: finderIpsURL)
+        check("extractDiagnosticReportDigest refuses symlinked report file via O_NOFOLLOW",
+              DiagnosticsManager.extractDiagnosticReportDigest(at: symIpsURL, name: symIpsURL.lastPathComponent, redactionContext: redactCtx) == nil)
+
+        // 3. Plain-text .hang and .crash reports preserve header + deep key marker excerpts beyond line 80.
+        var hangLines = [
+            "Event:            hang",
+            "Duration:         12.50s",
+            "Action taken:     none",
+            "Path:             /Users/alice/Apps/Dock"
+        ]
+        for i in 1...95 { hangLines.append("metadata line \(i)") }
+        hangLines.append("Heaviest stack for the main thread of the target process:")
+        hangLines.append("  1000  garnet_present + 42 (/Users/alice/libGarnet.dylib)")
+        hangLines.append("  1000  CFRunLoopRunSpecific + 100")
+        let dockHangURL = sysReportsDir.appendingPathComponent("Dock_2026-12-17-111700.hang")
+        try hangLines.joined(separator: "\n").write(to: dockHangURL, atomically: true, encoding: .utf8)
+
+        var crashLines = ["Process: WallpaperAerialsExtension [510]", "Crashed Thread: 3"]
+        for i in 1...95 { crashLines.append("thread0 frame \(i)") }
+        crashLines.append("Thread 3 Crashed:: Dispatch queue: com.apple.metal")
+        crashLines.append("0   GarnetMetal   0x1234 garnet_submit + 64")
+        let wallpaperCrashURL = sysReportsDir.appendingPathComponent("WallpaperAerialsExtension-2026-12-17-111600.crash")
+        try crashLines.joined(separator: "\n").write(to: wallpaperCrashURL, atomically: true, encoding: .utf8)
+
+        let anySpinURL = sysReportsDir.appendingPathComponent("CustomApp_2026-12-17-111500.spin")
+        try "Event: spin\nDuration: 5.0s\n".write(to: anySpinURL, atomically: true, encoding: .utf8)
+        let unrelatedSafariURL = sysReportsDir.appendingPathComponent("Safari-2026-12-17-112100.ips")
+        try "unrelated safari\n".write(to: unrelatedSafariURL, atomically: true, encoding: .utf8)
+
+        let userHangURL = userReportsDir.appendingPathComponent("UserApp_2026-12-17-111900.hang")
+        let userSpinURL = userReportsDir.appendingPathComponent("UserApp_2026-12-17-111800.spin")
+        let userDiagURL = userReportsDir.appendingPathComponent("SystemStats-2026-12-17.diag")
+        try "Event: user hang\n".write(to: userHangURL, atomically: true, encoding: .utf8)
+        try "Event: user spin\n".write(to: userSpinURL, atomically: true, encoding: .utf8)
+        try "excluded diag\n".write(to: userDiagURL, atomically: true, encoding: .utf8)
+
+        let baseMock = MockCommandRunner()
+        let recRunner = TailRecordingRunner(base: baseMock)
+        let diagEnv = HostEnvironment(
+            sysRoot: root,
+            runner: recRunner,
+            effectiveUID: 0,
+            userHomeDirectories: ["/Users/alice"]
+        )
+        let summary = DiagnosticsManager.collectDiagnosticReportsSummary(
+            env: diagEnv,
+            now: Date(),
+            redactionContext: redactCtx
+        )
+        check("collectDiagnosticReportsSummary matches Finder/Dock/Wallpaper/*.hang/*.spin, excludes Safari.ips & user *.diag, and preserves deep stacks",
+              summary.contains("Finder-2026-12-17-111800.ips")
+              && summary.contains("Dock_2026-12-17-111700.hang")
+              && summary.contains("WallpaperAerialsExtension-2026-12-17-111600.crash")
+              && summary.contains("CustomApp_2026-12-17-111500.spin")
+              && !summary.contains("Safari-2026-12-17-112100.ips")
+              && summary.contains("UserApp_2026-12-17-111900.hang")
+              && summary.contains("UserApp_2026-12-17-111800.spin")
+              && !summary.contains("SystemStats-2026-12-17.diag")
+              && summary.contains("Event:            hang")
+              && summary.contains("Heaviest stack for the main thread of the target process:")
+              && summary.contains("garnet_present + 42 (/Users/<USER>/libGarnet.dylib)")
+              && summary.contains("Thread 3 Crashed:: Dispatch queue: com.apple.metal")
+              && summary.contains("garnet_submit + 64")
+              && !summary.contains("alice"))
+
+        // 4. End-to-end exportSanitizedDiagnostics wires retainTail=true, 4 MiB unified cap, and power-sleep.txt.
+        baseMock.pmsetAssertionsStdout = "Assertion status system-wide:\n   PreventUserIdleDisplaySleep 1 (/Users/alice/app)\n"
+        baseMock.pmsetCustomStdout = "AC Power:\n displaysleep 15\n"
+        baseMock.pmsetLogStdout = "EARLY_PMSET_SENTINEL\n"
+            + String(repeating: "P", count: 160_000)
+            + "\nLATE_PMSET_SENTINEL /Users/alice/wake\n"
+        baseMock.logUnified30mStdout = "EARLY_UNIFIED_SENTINEL\n"
+            + String(repeating: "U", count: 4_300_000)
+            + "\nLATE_UNIFIED_SENTINEL\n"
+        recRunner.recorded.removeAll()
+
+        let archiveURL = root.appendingPathComponent("upgrade-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: diagEnv)
+        let extractDir = root.appendingPathComponent("upgrade-extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let powerText = (try? String(contentsOf: extractDir.appendingPathComponent("power-sleep.txt"), encoding: .utf8)) ?? ""
+        let unifiedText = (try? String(contentsOf: extractDir.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""
+
+        let dmesgRec = recRunner.recorded.first(where: { $0.exe == "/sbin/dmesg" })
+        let k15Rec = recRunner.recorded.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("15m") })
+        let u30Rec = recRunner.recorded.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("30m") })
+        let b24Rec = recRunner.recorded.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("24h") })
+        let pmsetLogRec = recRunner.recorded.first(where: { $0.exe == "/usr/bin/pmset" && $0.args == ["-g", "log"] })
+
+        check("exportSanitizedDiagnostics wires retainTail=true, upgraded log caps, and redacted tail-capped power-sleep.txt",
+              untarRes.exitCode == 0
+              && dmesgRec?.retainTail == true && dmesgRec?.maxBytes == 2 * 1024 * 1024
+              && k15Rec?.retainTail == true && k15Rec?.maxBytes == 4 * 1024 * 1024
+              && u30Rec?.retainTail == true && u30Rec?.maxBytes == 12 * 1024 * 1024
+              && u30Rec?.args.last == DiagnosticsManager.unifiedLogs30mPredicate
+              && (u30Rec?.args.contains("--info") ?? false)
+              && b24Rec?.retainTail == true && b24Rec?.maxBytes == 8 * 1024 * 1024
+              && pmsetLogRec?.retainTail == true && pmsetLogRec?.maxBytes == 512 * 1024
+              && powerText.contains("=== pmset -g assertions (exit=0) ===")
+              && powerText.contains("PreventUserIdleDisplaySleep 1 (/Users/<USER>/app)")
+              && powerText.contains("=== pmset -g custom (exit=0) ===")
+              && powerText.contains("displaysleep 15")
+              && powerText.contains("=== pmset -g log (exit=0) ===")
+              && powerText.contains("[truncated to last 131072 bytes]")
+              && powerText.contains("LATE_PMSET_SENTINEL /Users/<USER>/wake")
+              && !powerText.contains("EARLY_PMSET_SENTINEL")
+              && !powerText.contains("alice")
+              && unifiedText.hasPrefix("[truncated to last 4194304 bytes]\n")
+              && unifiedText.contains("LATE_UNIFIED_SENTINEL")
+              && !unifiedText.contains("EARLY_UNIFIED_SENTINEL"))
     }
 
     static func runDiagnosticsTimeoutTests(tempRoot: URL) throws {
@@ -7587,6 +8020,7 @@ struct GarnetCoreTestsRunner {
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runDiagnosticsTimeoutTests(tempRoot: tempRoot)
+            try runDiagnosticsCaptureUpgradeTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
             try runBootKCUpgradeGuardTests(tempRoot: tempRoot)

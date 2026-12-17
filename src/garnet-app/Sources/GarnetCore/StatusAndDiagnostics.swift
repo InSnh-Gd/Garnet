@@ -714,11 +714,72 @@ public enum DiagnosticsManager {
     public static let recoverEspStatusNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus"
 
-    public static let kernelLogs15mPredicate =
-        "process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\")"
+    public static let kernelLogs15mPredicate = """
+        process == "kernel" AND subsystem != "com.apple.sandbox.reporting" \
+        AND NOT (eventMessage CONTAINS "unable to accelerate context") AND (\
+        eventMessage CONTAINS[c] "garnet" \
+        OR eventMessage CONTAINS[c] "rdna4" \
+        OR eventMessage CONTAINS "IOAccel" \
+        OR eventMessage CONTAINS "IOFramebuffer" \
+        OR eventMessage CONTAINS "AGDC" \
+        OR eventMessage CONTAINS[c] "watchdog" \
+        OR eventMessage CONTAINS[c] "panic" \
+        OR eventMessage CONTAINS "shutdownstall" \
+        OR eventMessage CONTAINS "PMRD")
+        """
 
-    public static let bootHistory24hPredicate =
-        "(process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
+    public static let unifiedLogs30mPredicate = """
+        NOT (eventMessage CONTAINS "unable to accelerate context") AND (\
+        (process == "WindowServer" \
+        AND subsystem != "com.apple.Multitouch" \
+        AND subsystem != "com.apple.BackBoard" \
+        AND subsystem != "com.apple.iohid" \
+        AND subsystem != "com.apple.runningboard" \
+        AND subsystem != "com.apple.FuseBoard" \
+        AND subsystem != "com.apple.SkyLight.processes" \
+        AND NOT (subsystem == "com.apple.SkyLight" AND (category == "packages" OR category == "KeyboardEvent" OR category == "RemoteViewEvent")) \
+        AND NOT (eventMessage CONTAINS "Clearing datagram buffer")) \
+        OR process == "kernelmanagerd" \
+        OR (process == "watchdogd" AND category != "service-monitoring-thread") \
+        OR (process == "ReportCrash" AND (eventMessage CONTAINS[c] "Saved crash report" OR eventMessage CONTAINS[c] "Saved spin report" OR eventMessage CONTAINS[c] "Saved hang report")) \
+        OR process == "spindump" \
+        OR ((process == "Finder" OR process == "Dock" OR process == "WallpaperAerialsExtension" OR process == "loginwindow") \
+        AND (messageType == error OR messageType == fault \
+        OR eventMessage CONTAINS[c] "garnet" OR eventMessage CONTAINS[c] "metal" \
+        OR eventMessage CONTAINS[c] "hang" OR eventMessage CONTAINS[c] "unresponsive" \
+        OR eventMessage CONTAINS[c] "timeout" OR eventMessage CONTAINS[c] "deadlock")) \
+        OR subsystem == "org.garnet.metal" \
+        OR eventMessage CONTAINS[c] "garnet" \
+        OR eventMessage CONTAINS[c] "rdna4" \
+        OR eventMessage CONTAINS "IOAccelerator" \
+        OR eventMessage CONTAINS "IOAccelDisplayPipe" \
+        OR eventMessage CONTAINS "IOFramebuffer" \
+        OR eventMessage CONTAINS "userspace_watchdog")
+        """
+
+    public static let bootHistory24hPredicate = """
+        (process == "kernel" AND subsystem != "com.apple.sandbox.reporting" \
+        AND NOT (eventMessage CONTAINS "unable to accelerate context") AND (\
+        eventMessage CONTAINS[c] "garnet" \
+        OR eventMessage CONTAINS[c] "rdna4" \
+        OR eventMessage CONTAINS[c] "amfi" \
+        OR eventMessage CONTAINS[c] "lilu" \
+        OR eventMessage CONTAINS[c] "displaypipe" \
+        OR eventMessage CONTAINS "IOAccelDisplayPipe" \
+        OR eventMessage CONTAINS[c] "watchdog" \
+        OR eventMessage CONTAINS[c] "panic" \
+        OR eventMessage CONTAINS "shutdownstall")) \
+        OR (process == "amfid" AND NOT (eventMessage CONTAINS "SecTrustCopyAppleTrustAnchors")) \
+        OR (process == "watchdogd" AND category != "service-monitoring-thread") \
+        OR (process == "ReportCrash" AND (eventMessage CONTAINS[c] "Saved crash report" OR eventMessage CONTAINS[c] "Saved spin report" OR eventMessage CONTAINS[c] "Saved hang report")) \
+        OR (process == "WindowServer" \
+        AND subsystem != "com.apple.BackBoard" \
+        AND subsystem != "com.apple.SkyLight.processes" \
+        AND (eventMessage CONTAINS[c] "garnet" \
+        OR eventMessage CONTAINS[c] "metal" \
+        OR eventMessage CONTAINS[c] "amfi" \
+        OR eventMessage CONTAINS[c] "signature"))
+        """
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
@@ -1494,8 +1555,8 @@ public enum DiagnosticsManager {
         return truncated ? "[truncated to last \(maxBytes) bytes]\n\(text)" : text
     }
 
-    private static func readRegularFileHead(at url: URL, maxBytes: Int) -> String? {
-        guard maxBytes > 0 else { return "" }
+    private static func readRegularFilePrefix(at url: URL, maxBytes: Int) -> (data: Data, fileSize: Int64)? {
+        guard maxBytes > 0 else { return (Data(), 0) }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -1504,7 +1565,7 @@ public enum DiagnosticsManager {
             return nil
         }
         var data = Data()
-        var buf = [UInt8](repeating: 0, count: min(maxBytes, 4096))
+        var buf = [UInt8](repeating: 0, count: min(maxBytes, 16384))
         while data.count < maxBytes {
             let remaining = min(buf.count, maxBytes - data.count)
             let n = buf.withUnsafeMutableBytes { raw -> Int in
@@ -1521,22 +1582,57 @@ public enum DiagnosticsManager {
                 return nil
             }
         }
-        let text = String(decoding: data, as: UTF8.self)
-        return st.st_size > Int64(maxBytes) ? "\(text)\n[truncated to first \(maxBytes) bytes]" : text
+        return (data, Int64(st.st_size))
     }
+
+    private static func truncateUTF8Head(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        let utf8 = Array(text.utf8)
+        guard utf8.count > maxBytes else { return text }
+        var end = maxBytes
+        // Back up past UTF-8 continuation bytes (10xxxxxx) so slicing never splits a scalar.
+        while end > 0 && (utf8[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        return String(decoding: utf8[..<end], as: UTF8.self)
+    }
+
+    private static let relevantSystemReportPrefixes = [
+        "WindowServer",
+        "panic-",
+        "Garnet",
+        "garnet",
+        "Finder",
+        "Dock",
+        "loginwindow",
+        "ControlCenter",
+        "SystemUIServer",
+        "Wallpaper",
+        "VTDecoder",
+        "Watchdog",
+        "userspace_watchdog",
+        "shutdownstall",
+        "ShutdownStall",
+        "gpuRestart",
+        "GPUEvent"
+    ]
 
     private static func isRelevantDiagnosticReportName(_ name: String) -> Bool {
         guard !name.isEmpty && !name.hasPrefix(".") else { return false }
-        return name.hasPrefix("WindowServer")
-            || name.hasPrefix("panic-")
-            || name.hasPrefix("Garnet")
-            || name.hasPrefix("garnet")
+        let lower = name.lowercased()
+        if lower.hasSuffix(".hang") || lower.hasSuffix(".spin") {
+            return true
+        }
+        return relevantSystemReportPrefixes.contains { name.hasPrefix($0) }
     }
 
     private static func isUserDiagnosticReportName(_ name: String) -> Bool {
         guard !name.isEmpty && !name.hasPrefix(".") else { return false }
         let lower = name.lowercased()
-        return lower.hasSuffix(".ips") || lower.hasSuffix(".crash")
+        return lower.hasSuffix(".ips")
+            || lower.hasSuffix(".crash")
+            || lower.hasSuffix(".hang")
+            || lower.hasSuffix(".spin")
     }
 
     private static func isRealDirectoryNoFollow(_ url: URL) -> Bool {
@@ -1544,19 +1640,393 @@ public enum DiagnosticsManager {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private static func sanitizeDiagnosticHeader(
-        _ raw: String,
-        context: DiagnosticRedactionContext = .current
+    private static let threadCrashedRegex = try? NSRegularExpression(
+        pattern: #"Thread\s+.*Crashed"#
+    )
+
+    private static let graphicsImageKeywords = [
+        "garnet", "radv", "vulkan", "m2vrt", "xlate", "metal", "ioaccelerator", "skylight"
+    ]
+
+    private static func isDiagnosticKeyMarkerLine(_ line: String) -> Bool {
+        if line.contains("Heaviest stack")
+            || line.contains("Application Specific Information")
+            || line.contains("Termination Reason")
+            || line.contains("panic(cpu") {
+            return true
+        }
+        if let regex = threadCrashedRegex {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if regex.firstMatch(in: line, range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func jsonScalarString(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let i = value as? Int {
+            return String(i)
+        }
+        if let d = value as? Double {
+            return String(d)
+        }
+        if let n = value as? NSNumber {
+            return n.stringValue
+        }
+        return nil
+    }
+
+    private static func jsonInt(_ value: Any?) -> Int? {
+        guard let value else { return nil }
+        if let i = value as? Int { return i }
+        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private static func formatIPSReportDigest(data: Data) -> String? {
+        var headerDict: [String: Any]?
+        var bodyDict: [String: Any]?
+
+        if let nl = data.firstIndex(of: 0x0A) {
+            let firstLine = Data(data[data.startIndex..<nl])
+            let rest = Data(data[data.index(after: nl)...])
+            if let obj = try? JSONSerialization.jsonObject(with: firstLine),
+               let hdr = obj as? [String: Any] {
+                headerDict = hdr
+            }
+            if !rest.isEmpty,
+               let obj = try? JSONSerialization.jsonObject(with: rest),
+               let body = obj as? [String: Any] {
+                bodyDict = body
+            }
+        }
+        if bodyDict == nil,
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let single = obj as? [String: Any] {
+            bodyDict = single
+            if headerDict == nil {
+                headerDict = single
+            }
+        }
+
+        guard let body = bodyDict else { return nil }
+        let hasIPSBodyKey = body["exception"] != nil
+            || body["termination"] != nil
+            || body["threads"] != nil
+            || body["faultingThread"] != nil
+            || body["panicString"] != nil
+            || body["macOSPanicString"] != nil
+            || body["usedImages"] != nil
+        guard hasIPSBodyKey else { return nil }
+
+        var out: [String] = []
+
+        let appName = jsonScalarString(body["procName"])
+            ?? jsonScalarString(headerDict?["app_name"])
+            ?? jsonScalarString(headerDict?["name"])
+        let bundleInfo = body["bundleInfo"] as? [String: Any]
+        let bundleID = jsonScalarString(headerDict?["bundleID"])
+            ?? jsonScalarString(body["bundleID"])
+            ?? jsonScalarString(bundleInfo?["CFBundleIdentifier"])
+        let procPath = jsonScalarString(body["procPath"]) ?? jsonScalarString(headerDict?["procPath"])
+        let captureTime = jsonScalarString(body["captureTime"]) ?? jsonScalarString(headerDict?["timestamp"])
+        let uptime = jsonScalarString(body["uptime"])
+        let bugType = jsonScalarString(headerDict?["bug_type"]) ?? jsonScalarString(body["bug_type"])
+        let pid = jsonScalarString(body["pid"])
+        let osVersion: String? = {
+            if let osDict = body["osVersion"] as? [String: Any] {
+                let train = jsonScalarString(osDict["train"])
+                let build = jsonScalarString(osDict["build"])
+                if let train, let build { return "\(train) (\(build))" }
+                return train ?? build
+            }
+            return jsonScalarString(body["osVersion"]) ?? jsonScalarString(headerDict?["os_version"])
+        }()
+
+        var metaParts: [String] = []
+        if let appName { metaParts.append("app=\(appName)") }
+        if let bundleID { metaParts.append("bundleID=\(bundleID)") }
+        if let pid { metaParts.append("pid=\(pid)") }
+        if let bugType { metaParts.append("bug_type=\(bugType)") }
+        if let osVersion { metaParts.append("os=\(osVersion)") }
+        if let captureTime { metaParts.append("captureTime=\(captureTime)") }
+        if let uptime { metaParts.append("uptime=\(uptime)") }
+        out.append(metaParts.isEmpty ? "[ips-digest]" : "[ips-digest] \(metaParts.joined(separator: " "))")
+        if let procPath {
+            out.append("procPath: \(procPath)")
+        }
+
+        if let panicRaw = (body["panicString"] as? String) ?? (body["macOSPanicString"] as? String) {
+            let trimmedPanic = panicRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPanic.isEmpty {
+                let panicLines = trimmedPanic.components(separatedBy: .newlines)
+                out.append("panicString:")
+                for line in panicLines.prefix(40) {
+                    out.append("  \(line)")
+                }
+                if panicLines.count > 40 {
+                    out.append("  ... (\(panicLines.count - 40) more panic lines)")
+                }
+            }
+        }
+
+        if let exc = body["exception"] as? [String: Any] {
+            var parts: [String] = []
+            if let t = jsonScalarString(exc["type"]) { parts.append("type=\(t)") }
+            if let sig = jsonScalarString(exc["signal"]) { parts.append("signal=\(sig)") }
+            if let sub = jsonScalarString(exc["subtype"]) { parts.append("subtype=\(sub)") }
+            if let codes = jsonScalarString(exc["codes"]) { parts.append("codes=\(codes)") }
+            if !parts.isEmpty {
+                out.append("exception: \(parts.joined(separator: ", "))")
+            }
+        }
+
+        if let term = body["termination"] as? [String: Any] {
+            var parts: [String] = []
+            if let ns = jsonScalarString(term["namespace"]) { parts.append("namespace=\(ns)") }
+            if let code = jsonScalarString(term["code"]) { parts.append("code=\(code)") }
+            if let ind = jsonScalarString(term["indicator"]) { parts.append("indicator=\(ind)") }
+            if let byProc = jsonScalarString(term["byProc"]) { parts.append("byProc=\(byProc)") }
+            if let reasons = term["reasons"] as? [String] {
+                let joined = reasons
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "; ")
+                if !joined.isEmpty { parts.append("reasons=\(joined)") }
+            } else if let reason = jsonScalarString(term["reasons"]) {
+                parts.append("reasons=\(reason)")
+            }
+            if !parts.isEmpty {
+                out.append("termination: \(parts.joined(separator: ", "))")
+            }
+        }
+
+        var asiLines: [String] = []
+        if let asiDict = body["asi"] as? [String: Any] {
+            for key in asiDict.keys.sorted() {
+                if let msgs = asiDict[key] as? [String] {
+                    for msg in msgs {
+                        let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { asiLines.append("  \(key): \(trimmed)") }
+                    }
+                } else if let msg = jsonScalarString(asiDict[key]) {
+                    asiLines.append("  \(key): \(msg)")
+                }
+            }
+        } else if let asiArr = body["asi"] as? [String] {
+            for msg in asiArr {
+                let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { asiLines.append("  \(trimmed)") }
+            }
+        } else if let asiStr = jsonScalarString(body["asi"]) {
+            asiLines.append("  \(asiStr)")
+        }
+        if !asiLines.isEmpty {
+            out.append("asi:")
+            out.append(contentsOf: asiLines.prefix(20))
+            if asiLines.count > 20 {
+                out.append("  ... (\(asiLines.count - 20) more asi lines)")
+            }
+        }
+
+        let usedImages = (body["usedImages"] as? [[String: Any]]) ?? []
+        func resolveImageName(at index: Int?) -> String {
+            guard let index, index >= 0, index < usedImages.count else {
+                return index.map { "image[\($0)]" } ?? "???"
+            }
+            let img = usedImages[index]
+            if let name = jsonScalarString(img["name"]) { return name }
+            if let path = jsonScalarString(img["path"]) { return processBasename(from: path) }
+            return "image[\(index)]"
+        }
+
+        func appendThreadFrames(_ thread: [String: Any], header: String, maxFrames: Int) {
+            var descParts: [String] = []
+            if let tName = jsonScalarString(thread["name"]) { descParts.append("name=\(tName)") }
+            if let queue = jsonScalarString(thread["queue"]) { descParts.append("queue=\(queue)") }
+            let suffix = descParts.isEmpty ? "" : " (\(descParts.joined(separator: ", ")))"
+            out.append("\(header)\(suffix):")
+            guard let frames = thread["frames"] as? [[String: Any]], !frames.isEmpty else {
+                out.append("  (no frames)")
+                return
+            }
+            for (idx, frame) in frames.prefix(maxFrames).enumerated() {
+                let imgName = resolveImageName(at: jsonInt(frame["imageIndex"]))
+                let symbol = jsonScalarString(frame["symbol"])
+                let symLoc = jsonInt(frame["symbolLocation"])
+                let imgOff = jsonInt(frame["imageOffset"])
+                let offsetStr = imgOff.map { $0 >= 0 ? "0x\(String($0, radix: 16))" : "\($0)" }
+                if let symbol {
+                    let locPart = symLoc.map { " + \($0)" } ?? ""
+                    let offPart = offsetStr.map { " (\($0))" } ?? ""
+                    out.append("  #\(idx)  \(imgName)  \(symbol)\(locPart)\(offPart)")
+                } else if let offsetStr {
+                    out.append("  #\(idx)  \(imgName)  +\(offsetStr)")
+                } else {
+                    out.append("  #\(idx)  \(imgName)")
+                }
+            }
+            if frames.count > maxFrames {
+                out.append("  ... (\(frames.count - maxFrames) more frames)")
+            }
+        }
+
+        let threads = (body["threads"] as? [[String: Any]]) ?? []
+        let faultingThreadIdx: Int? = jsonInt(body["faultingThread"])
+            ?? threads.firstIndex(where: { ($0["triggered"] as? Bool) == true })
+
+        if let ft = faultingThreadIdx, ft >= 0, ft < threads.count {
+            appendThreadFrames(threads[ft], header: "faultingThread \(ft)", maxFrames: 40)
+        } else if let ft = faultingThreadIdx {
+            out.append("faultingThread: \(ft)")
+        }
+
+        if faultingThreadIdx != 0, !threads.isEmpty {
+            appendThreadFrames(threads[0], header: "thread 0 (main)", maxFrames: 25)
+        }
+
+        var graphicsImages: [String] = []
+        for img in usedImages {
+            let name = jsonScalarString(img["name"]) ?? ""
+            let path = jsonScalarString(img["path"]) ?? ""
+            let combinedLower = "\(name) \(path)".lowercased()
+            guard graphicsImageKeywords.contains(where: { combinedLower.contains($0) }) else {
+                continue
+            }
+            let label = !name.isEmpty ? name : processBasename(from: path)
+            graphicsImages.append(path.isEmpty ? "  \(label)" : "  \(label)  \(path)")
+            if graphicsImages.count >= 20 {
+                break
+            }
+        }
+        if !graphicsImages.isEmpty {
+            out.append("loaded graphics images (\(graphicsImages.count)):")
+            out.append(contentsOf: graphicsImages)
+        }
+
+        return out.joined(separator: "\n")
+    }
+
+    private static func formatPlainTextReportDigest(
+        data: Data,
+        fileSize: Int64,
+        maxHeaderLines: Int,
+        maxHeaderBytes: Int
     ) -> String {
-        DiagnosticRedaction.redact(raw, context: context)
+        let text = String(decoding: data, as: UTF8.self)
+        let allLines = text.components(separatedBy: .newlines)
+
+        var outLines: [String] = []
+        var headBytes = 0
+        var includedCount = 0
+        for line in allLines.prefix(maxHeaderLines) {
+            let sepBytes = outLines.isEmpty ? 0 : 1
+            let lineBytes = line.utf8.count
+            if !outLines.isEmpty && headBytes + sepBytes + lineBytes > maxHeaderBytes {
+                break
+            }
+            if outLines.isEmpty && lineBytes > maxHeaderBytes {
+                outLines.append(truncateUTF8Head(line, maxBytes: maxHeaderBytes))
+                headBytes = maxHeaderBytes
+                includedCount += 1
+                break
+            }
+            outLines.append(line)
+            headBytes += sepBytes + lineBytes
+            includedCount += 1
+        }
+
+        var excerptReachedEnd = (includedCount >= allLines.count) && (fileSize <= Int64(data.count))
+        if includedCount < allLines.count,
+           let markerIdx = (includedCount..<allLines.count).first(where: { isDiagnosticKeyMarkerLine(allLines[$0]) }) {
+            var excerptLines: [String] = []
+            var excerptBytes = 0
+            let excerptLimitLines = 50
+            let excerptLimitBytes = 8 * 1024
+            var excerptConsumed = 0
+            for line in allLines[markerIdx...].prefix(excerptLimitLines) {
+                let sepBytes = excerptLines.isEmpty ? 0 : 1
+                let lineBytes = line.utf8.count
+                if !excerptLines.isEmpty && excerptBytes + sepBytes + lineBytes > excerptLimitBytes {
+                    break
+                }
+                if excerptLines.isEmpty && lineBytes > excerptLimitBytes {
+                    excerptLines.append(truncateUTF8Head(line, maxBytes: excerptLimitBytes))
+                    excerptBytes = excerptLimitBytes
+                    excerptConsumed += 1
+                    break
+                }
+                excerptLines.append(line)
+                excerptBytes += sepBytes + lineBytes
+                excerptConsumed += 1
+            }
+            if !excerptLines.isEmpty {
+                outLines.append("... [key section excerpt from line \(markerIdx + 1)] ...")
+                outLines.append(contentsOf: excerptLines)
+                excerptReachedEnd = (markerIdx + excerptConsumed >= allLines.count) && (fileSize <= Int64(data.count))
+            }
+        }
+
+        if !excerptReachedEnd {
+            outLines.append("[truncated: total \(fileSize) bytes]")
+        }
+        return outLines.joined(separator: "\n")
+    }
+
+    public static func extractDiagnosticReportDigest(
+        at url: URL,
+        name: String,
+        maxHeaderLines: Int = 120,
+        maxHeaderBytes: Int = 20480,
+        redactionContext: DiagnosticRedactionContext = .current
+    ) -> String? {
+        let lineLimit = max(1, maxHeaderLines)
+        let byteLimit = max(1, maxHeaderBytes)
+
+        if name.lowercased().hasSuffix(".ips") {
+            guard let prefix = readRegularFilePrefix(at: url, maxBytes: 512 * 1024) else {
+                return nil
+            }
+            if let digest = formatIPSReportDigest(data: prefix.data) {
+                return DiagnosticRedaction.redact(digest, context: redactionContext)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let plain = formatPlainTextReportDigest(
+                data: prefix.data.prefix(max(64 * 1024, byteLimit)),
+                fileSize: prefix.fileSize,
+                maxHeaderLines: lineLimit,
+                maxHeaderBytes: byteLimit
+            )
+            return DiagnosticRedaction.redact(plain, context: redactionContext)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let readLimit = max(64 * 1024, byteLimit)
+        guard let prefix = readRegularFilePrefix(at: url, maxBytes: readLimit) else {
+            return nil
+        }
+        let plain = formatPlainTextReportDigest(
+            data: prefix.data,
+            fileSize: prefix.fileSize,
+            maxHeaderLines: lineLimit,
+            maxHeaderBytes: byteLimit
+        )
+        return DiagnosticRedaction.redact(plain, context: redactionContext)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func collectDiagnosticReportsSummary(
         env: HostEnvironment,
         maxListed: Int = 20,
         maxHeaders: Int = 10,
-        maxHeaderLines: Int = 20,
-        maxHeaderBytes: Int = 2048,
+        maxHeaderLines: Int = 120,
+        maxHeaderBytes: Int = 20480,
         userMaxListed: Int = 15,
         userMaxHeaders: Int = 5,
         userMaxAgeDays: Int = 7,
@@ -1605,11 +2075,14 @@ public enum DiagnosticsManager {
                 let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
                 lines.append("")
                 lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
-                if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
-                    let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
-                    let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"), context: redactionCtx)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
+                if let digest = extractDiagnosticReportDigest(
+                    at: entry.url,
+                    name: entry.name,
+                    maxHeaderLines: lineLimit,
+                    maxHeaderBytes: maxHeaderBytes,
+                    redactionContext: redactionCtx
+                ) {
+                    lines.append(digest.isEmpty ? "(empty)" : digest)
                 } else {
                     lines.append("(unreadable)")
                 }
@@ -1662,14 +2135,14 @@ public enum DiagnosticsManager {
             sortNewestFirst(&sysEntries)
         }
         appendReportSection(
-            title: "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===",
+            title: "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*, Desktop/Watchdog/GPU, *.hang, *.spin) ===",
             directoryAvailable: sysDirAvailable,
             entries: sysEntries,
             listedLimit: maxListed,
             headerLimit: maxHeaders
         )
 
-        // 2. Per-user DiagnosticReports (~/Library/Logs/DiagnosticReports) for user-process .ips/.crash reports.
+        // 2. Per-user DiagnosticReports (~/Library/Logs/DiagnosticReports) for user-process .ips/.crash/.hang/.spin reports.
         let cutoffSec: Int64? = userMaxAgeDays > 0
             ? Int64(now.timeIntervalSince1970) - Int64(userMaxAgeDays) * 86_400
             : nil
@@ -1703,8 +2176,8 @@ public enum DiagnosticsManager {
         }
         sortNewestFirst(&userEntries)
         let userSectionTitle = userMaxAgeDays > 0
-            ? "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last \(userMaxAgeDays)d) ==="
-            : "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash) ==="
+            ? "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, *.hang, *.spin, last \(userMaxAgeDays)d) ==="
+            : "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, *.hang, *.spin) ==="
         appendReportSection(
             title: userSectionTitle,
             directoryAvailable: userDirAvailable,
@@ -2103,14 +2576,16 @@ public enum DiagnosticsManager {
             _ executable: String,
             _ arguments: [String],
             timeoutSeconds: TimeInterval,
-            maxOutputBytes: Int = 4 * 1024 * 1024
+            maxOutputBytes: Int = 4 * 1024 * 1024,
+            retainTail: Bool = false
         ) -> CommandResult {
             let res = env.runner.run(
                 executable,
                 arguments: arguments,
                 environment: nil,
                 timeoutSeconds: timeoutSeconds,
-                maxOutputBytes: maxOutputBytes
+                maxOutputBytes: maxOutputBytes,
+                retainTail: retainTail
             )
             if res.timedOut {
                 timedOutCount += 1
@@ -2193,7 +2668,7 @@ public enum DiagnosticsManager {
         writeText("system-info.txt", sysInfoParts.joined(separator: "\n"))
 
         if env.effectiveUID == 0 {
-            let dmesgRes = runDiag("dmesg", "/sbin/dmesg", [], timeoutSeconds: 15, maxOutputBytes: 2 * 1024 * 1024)
+            let dmesgRes = runDiag("dmesg", "/sbin/dmesg", [], timeoutSeconds: 15, maxOutputBytes: 2 * 1024 * 1024, retainTail: true)
             let dmesgBody = truncateUTF8Tail(formatCommandDump(title: "dmesg", result: dmesgRes), maxBytes: 512 * 1024)
             writeText("dmesg.txt", dmesgBody)
         } else {
@@ -2261,22 +2736,53 @@ public enum DiagnosticsManager {
         let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
-        let logShowRes = runDiag("log-show-15m", "/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate], timeoutSeconds: 20, maxOutputBytes: 4 * 1024 * 1024)
+        let pmsetAssertionsRes = runDiag("pmset-assertions", "/usr/bin/pmset", ["-g", "assertions"], timeoutSeconds: 10)
+        let pmsetCustomRes = runDiag("pmset-custom", "/usr/bin/pmset", ["-g", "custom"], timeoutSeconds: 10)
+        let pmsetLogRes = runDiag("pmset-log", "/usr/bin/pmset", ["-g", "log"], timeoutSeconds: 10, maxOutputBytes: 512 * 1024, retainTail: true)
+        let pmsetLogTruncated = CommandResult(
+            exitCode: pmsetLogRes.exitCode,
+            stdout: truncateUTF8Tail(pmsetLogRes.stdout, maxBytes: 128 * 1024),
+            stderr: pmsetLogRes.stderr,
+            timedOut: pmsetLogRes.timedOut
+        )
+        let powerSleepParts = [
+            formatCommandDump(title: "pmset -g assertions", result: pmsetAssertionsRes),
+            formatCommandDump(title: "pmset -g custom", result: pmsetCustomRes),
+            formatCommandDump(title: "pmset -g log", result: pmsetLogTruncated)
+        ]
+        writeText("power-sleep.txt", powerSleepParts.joined(separator: "\n"))
+
+        let logShowRes = runDiag(
+            "log-show-15m",
+            "/usr/bin/log",
+            ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate],
+            timeoutSeconds: 20,
+            maxOutputBytes: 4 * 1024 * 1024,
+            retainTail: true
+        )
         writeText("kernel-logs-15m.txt", logShowRes.timedOut ? formatCommandDump(title: "log show --last 15m", result: logShowRes) : logShowRes.stdout)
 
-        let unifiedRes = runDiag("log-show-30m", "/usr/bin/log", [
-            "show", "--last", "30m", "--style", "compact", "--info", "--predicate",
-            "process == \"WindowServer\" OR process == \"kernelmanagerd\" OR eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS \"IOAccelerator\""
-        ], timeoutSeconds: 20, maxOutputBytes: 8 * 1024 * 1024)
-        let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 2 * 1024 * 1024)
+        let unifiedRes = runDiag(
+            "log-show-30m",
+            "/usr/bin/log",
+            ["show", "--last", "30m", "--style", "compact", "--info", "--predicate", unifiedLogs30mPredicate],
+            timeoutSeconds: 20,
+            maxOutputBytes: 12 * 1024 * 1024,
+            retainTail: true
+        )
+        let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 4 * 1024 * 1024)
         writeText("unified-logs-30m.txt", unifiedBody)
 
         // Omit --info on the 24h window so log show scans only default/error/fault persisted
         // entries instead of multi-GB .tracev3 info archives.
-        let bootHistoryRes = runDiag("log-show-24h", "/usr/bin/log", [
-            "show", "--last", "24h", "--style", "compact", "--predicate",
-            bootHistory24hPredicate
-        ], timeoutSeconds: 25, maxOutputBytes: 8 * 1024 * 1024)
+        let bootHistoryRes = runDiag(
+            "log-show-24h",
+            "/usr/bin/log",
+            ["show", "--last", "24h", "--style", "compact", "--predicate", bootHistory24hPredicate],
+            timeoutSeconds: 25,
+            maxOutputBytes: 8 * 1024 * 1024,
+            retainTail: true
+        )
         let bootHistoryBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 24h", result: bootHistoryRes), maxBytes: 1024 * 1024)
         writeText("boot-history-24h.txt", bootHistoryBody)
 
