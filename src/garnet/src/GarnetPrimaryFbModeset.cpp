@@ -687,7 +687,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
     if (!drv) return kIOReturnNotReady;
     (void)drv->ensureAwakeForDisplay();
 
-    if (depth == 0 && fHdrActive) {
+    if (rdna4fbprimary::should_exit_hdr10_before_depth_switch(
+            static_cast<int32_t>(depth), fHdrActive, fHdrRequested)) {
         bool chg = false, act = false;
         const IOIndex prevDepth = fCurrentDepth;
         fCurrentDepth = 0;
@@ -719,8 +720,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             // Zero console BEFORE switching ARGB8888 <-> ARGB2101010 so 0xFFxxxxxx boot logo /
-            // progress bar pixels are never scanned out as red-shifted 10-bit RGB during clear.
-            clearConsoleVram(clearBytes);
+            // progress bar pixels are never scanned out as red-shifted 10-bit RGB; skip repeated
+            // 33 MB WC clears once already clean while DisplayPipe owns scanout.
+            if (rdna4fbprimary::should_clear_console_vram(/*geomChanged=*/false, fConsoleClean,
+                                                          rdna4disp_is_armed())) {
+                clearConsoleVram(clearBytes);
+            }
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
                 rc = kIOReturnSuccess;
                 RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
@@ -1132,7 +1137,9 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
 IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID modeId,
                                                               IOIndex depth,
                                                               bool forceRetrain,
-                                                              bool deferPostModePolicy) {
+                                                              bool deferPostModePolicy,
+                                                              bool *outHdrChanged) {
+    if (outHdrChanged) *outHdrChanged = false;
     rdna4edidmodes::DetailedTiming timing {};
     if (!rdna4fbprimary::modeForId(fModes, modeId, &timing)) {
         return kIOReturnBadArgument;
@@ -1415,7 +1422,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     const uint32_t otg = activeOtg();
     const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
-    if (needConsoleClear) {
+    if (needConsoleClear &&
+        rdna4fbprimary::should_clear_console_vram(geomChanged, fConsoleClean, rdna4disp_is_armed())) {
         // Clear console BEFORE switching plane depth or geometry so stale-format pixels never flash.
         clearConsoleVram(clearBytes);
     }
@@ -1440,12 +1448,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
         }
 
+        const uint8_t dpPlanBpc = prePlan.bpc ? prePlan.bpc : 8u;
+        const bool dpWantHdr = rdna4fbprimary::hdr10_preconditions_met(
+            fHdr10Gate, fCtaCaps, dpPlanBpc, static_cast<int32_t>(depth), fHdrRequested);
         const int32_t planeDepth = static_cast<int32_t>(depth);
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
             fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr,
-            allowUhbr, degradedCap);
+            allowUhbr, degradedCap, dpWantHdr ? &fHdrMeta : nullptr);
 
         if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
             rdna4aux::DpcdCaps postCaps {};
@@ -1479,6 +1490,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner && modeLease.ensure()) {
                 (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
             }
+            if (ar.hdr10Applied) {
+                fHdrExitDefer.cancel();
+                if (!fHdrActive && outHdrChanged) *outHdrChanged = true;
+                fHdrActive = true;
+                fHdrPayloadDirty = false;
+                if (modeLease.ensure()) {
+                    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                        gammaPipes, gammaPipeCount, true);
+                }
+            } else if (dpWantHdr && fLinkBpc >= 10u) {
+                fHdrPayloadDirty = true;
+            }
             fActiveOutput.isHpo  = ar.uhbrActive;
             fActiveOutput.outMux = ar.uhbrActive ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
             if (ar.uhbrActive) {
@@ -1486,13 +1511,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 fActiveOutput.hpoLinkEnc   = ((fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig) & 3u;
             }
             rc = kIOReturnSuccess;
-            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u uhbr=%u fb=%u dml=%u",
+            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u uhbr=%u hdr=%u(vsc=%u) fb=%u dml=%u",
                      otg, timing.width, timing.height,
                      refreshMilliHz / 1000u, refreshMilliHz % 1000u, ar.measuredMilliHz,
                      static_cast<unsigned>(fLinkBpc), static_cast<unsigned>(fTrainedLinkRate),
                      static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u,
-                     ar.odmCombined ? 1u : 0u, ar.uhbrActive ? 1u : 0u, ar.fallbackSteps,
-                     dmlSolved ? 1u : 0u);
+                     ar.odmCombined ? 1u : 0u, ar.uhbrActive ? 1u : 0u,
+                     ar.hdr10Applied ? 1u : 0u, ar.hdr10UsedVsc ? 1u : 0u,
+                     ar.fallbackSteps, dmlSolved ? 1u : 0u);
         } else {
             RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u",
                      otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u,
@@ -1562,6 +1588,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
                 if (priorPartner < DCN41_NUM_PIPES && priorPartner != nextPartner) {
                     (void)garnet::dcn::sharedDisplayGammaController().releaseOdmPartner(priorPartner);
+                }
+                if (planeOk && hdmiWantHdr && hr.hdrInfoUploaded) {
+                    if (!fHdrActive && outHdrChanged) *outHdrChanged = true;
+                    fHdrActive = true;
+                    fHdrPayloadDirty = false;
+                    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+                    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                        gammaPipes, gammaPipeCount, true);
                 }
             }
             if (!planeOk) {
@@ -1651,7 +1686,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     return rc;
 }
 
-void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive) {
+void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged,
+                                                           bool *outHdrActive,
+                                                           bool forceReprogram) {
     if (outHdrChanged) *outHdrChanged = false;
     if (outHdrActive) *outHdrActive = fHdrActive;
 
@@ -1662,15 +1699,37 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     bool gammaHdrActive = false;
     (void)garnet::dcn::sharedDisplayGammaController().getHdr10Flags(
         activeOtg(), &gammaHdrActive, nullptr);
-    if (want == fHdrActive && !want && !gammaHdrActive) return;
+    const rdna4fbprimary::HdrSyncAction action = rdna4fbprimary::classify_hdr10_sync_action(
+        want, fHdrActive, gammaHdrActive, fHdrPayloadDirty, forceReprogram);
+    if (action == rdna4fbprimary::HdrSyncAction::NoOp) return;
+
+    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
+    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+    if (action == rdna4fbprimary::HdrSyncAction::SyncGammaOnly) {
+        bool gammaSynced = false;
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found) {
+                PrimaryLeaseHolder lease(getRegistryEntryID());
+                if (lease.ensure()) {
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                        gammaPipes, gammaPipeCount, fHdrActive);
+                    gammaSynced = true;
+                }
+            }
+            drv->release();
+        }
+        if (!gammaSynced && !fActiveOutput.found) {
+            (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
+                gammaPipes, gammaPipeCount, fHdrActive);
+        }
+        return;
+    }
 
     GarnetDriver *drv = retainOwnerDriver();
     if (!drv) return;
 
     bool hwOk = false;
     bool gammaSynced = false;
-    uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
-    const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found) {
         PrimaryLeaseHolder lease(getRegistryEntryID());
         if (lease.ensure()) {
@@ -1712,9 +1771,12 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
                          (fHdmiPrior.pixelEncoding == rdna4hdmi::HdmiPixelEncoding::YCbCr420) ? 1u : 0u);
             }
 
-            if (hwOk && want != fHdrActive) {
-                fHdrActive = want;
-                if (outHdrChanged) *outHdrChanged = true;
+            if (hwOk) {
+                fHdrPayloadDirty = false;
+                if (want != fHdrActive) {
+                    fHdrActive = want;
+                    if (outHdrChanged) *outHdrChanged = true;
+                }
             }
             // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC (mirroring 2:1 ODM partner
             // pipe) inside the same display lease so dual-display lease contention can never

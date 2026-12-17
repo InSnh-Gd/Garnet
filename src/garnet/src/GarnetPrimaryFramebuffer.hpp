@@ -232,9 +232,11 @@ private:
                                    bool *outHdrActive, bool *outSameEdid);
     IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
                                      bool forceRetrain = false,
-                                     bool deferPostModePolicy = false);
+                                     bool deferPostModePolicy = false,
+                                     bool *outHdrChanged = nullptr);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
-    void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
+    void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive,
+                                      bool forceReprogram = false);
     void     syncHdrExitTimer();
     void     teardownHdrExitTimer();
     void     onHdrExitTimer();
@@ -416,6 +418,8 @@ private:
     bool                        fHdrRequested { false };
     bool                        fHdrMetaValid { false };
     bool                        fHdrActive    { false };
+    bool                        fHdrPayloadDirty { false };
+    bool                        fConsoleClean { false };
     uint32_t                    fHdrRefWhiteNits { 203u };
     rdna4modeset::HdrExitGsp3DeferState fHdrExitDefer {};
 

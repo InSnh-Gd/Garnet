@@ -49,6 +49,8 @@ struct MockDcn {
 	uint32_t lastDppClkKhz = 0u;
 	uint32_t raiseClocksCalls = 0u;
 	uint32_t totalWrites = 0u;
+	uint32_t lastHdrSecWriteSeq = 0u;
+	uint32_t lastVidStreamEnableSeq = 0u;
 	uint32_t deniedWrites = 0u;
 	uint32_t hazard52efTouches = 0u;
 	uint32_t maxLiveCrbSum = 0u;
@@ -459,7 +461,15 @@ struct MockDcn {
 			if (sum > maxLiveCrbSum) maxLiveCrbSum = sum;
 			return true;
 		}
+		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db &&
+		    (val & (rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecStreamEnable)) ==
+		        (rdna4modeset::kDpSecGsp3Enable | rdna4modeset::kDpSecStreamEnable)) {
+			lastHdrSecWriteSeq = totalWrites;
+		}
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db) {
+			if ((val & 1u) != 0u) {
+				lastVidStreamEnableSeq = totalWrites;
+			}
 			if ((val & 1u) == 0u && wedgeDeferredBlank) {
 				if (((val >> 8) & 3u) != 0u) {
 					++blankDeferredAttempts;
@@ -2826,6 +2836,63 @@ __attribute__((noinline)) void testOddHorizontalTimingManualDivModeAndRollback()
 	assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
 }
 
+void testAtomicPreUnblankHdr10ModesetAndRollback() {
+	using namespace rdna4modeset;
+	const auto out = makeOut();
+	auto dpcd = makeMiMonitorDpcd(0x14u);
+	dpcd.dprxFeature = 0x08u; // VSC SDP colorimetry supported
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u);
+	const auto meta = defaultBt2020HdrMeta(1000u, 50u, 1000u, 400u);
+	const uint32_t db = out.dig * kSeg2DigStride;
+
+	// 1. 4K60 SDR -> 4K160 10-bpc DSC HDR10 programs VPG0 (VSC) + VPG3 (HDR SMD) + MSA_MISC[6] +
+	//    DP_SEC_CNTL (GSP0|GSP3) STRICTLY BEFORE DP_VID_STREAM_CNTL unblank.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto r = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                         /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		                         /*sinkMaxBpc=*/10u, /*capBpc=*/10u, /*planeDepth=*/1,
+		                         nullptr, /*allowUhbr=*/false, nullptr, &meta);
+		assert(r.status == kOk && !r.rolledBack && r.bpcUsed == 10u && r.dscBppX16 != 0u);
+		assert(r.hdr10Applied && r.hdr10UsedVsc);
+		assert(mock.vpgSlotWrites[0] >= 1u && mock.vpgSlotWrites[3] >= 1u);
+		assert(mock.vpgSlots[3][6] == kHdrEotfPq);
+		assert((mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] & kDpMsaMiscVscColorimetry) != 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] &
+		        (kDpSecStreamEnable | kDpSecGsp0Enable | kDpSecGsp3Enable)) ==
+		       (kDpSecStreamEnable | kDpSecGsp0Enable | kDpSecGsp3Enable));
+		assert(mock.lastHdrSecWriteSeq > 0u && mock.lastVidStreamEnableSeq > mock.lastHdrSecWriteSeq);
+		assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+	}
+
+	// 2. 8-bpc cap fallback refuses pre-unblank HDR10 cleanly (hdr10Applied == false) and leaves GSP0/GSP3 off.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		const auto r = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                         true, true, false, /*sinkMaxBpc=*/10u, /*capBpc=*/8u, /*planeDepth=*/0,
+		                         nullptr, false, nullptr, &meta);
+		assert(r.status == kOk && r.bpcUsed == 8u && !r.hdr10Applied && !r.hdr10UsedVsc);
+		assert((mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] & kDpMsaMiscVscColorimetry) == 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & (kDpSecGsp0Enable | kDpSecGsp3Enable)) == 0u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 3. Frame stall during HDR10 modeset rolls back DP_MSA_MISC and DP_SEC_CNTL to pre-modeset SDR values.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.injectFrameStall = true;
+		const auto r = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                         true, true, false, 10u, 10u, 1, nullptr, false, nullptr, &meta);
+		assert(r.status == kRateMismatch && r.rolledBack && !r.hdr10Applied);
+		assert((mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] & kDpMsaMiscVscColorimetry) == 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & (kDpSecGsp0Enable | kDpSecGsp3Enable)) == 0u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2856,6 +2923,7 @@ int main() {
 	testBlankDeferredFallbackAndDpDtoRestore();
 	testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf();
 	testOddHorizontalTimingManualDivModeAndRollback();
+	testAtomicPreUnblankHdr10ModesetAndRollback();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }
