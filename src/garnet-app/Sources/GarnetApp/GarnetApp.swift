@@ -295,6 +295,8 @@ final class GarnetAppModel: ObservableObject {
     @Published var displayOptionsEditedByUser: Bool = false
     @Published var displayOptionsUpdateResult: DisplayOptionsUpdateResult?
     @Published var displayOptionsUpdateError: String?
+    @Published var hdrRefWhiteLiveMessage: String?
+    @Published var hdrRefWhiteLiveError: String?
     @Published var multiDisplayEnabled: Bool = true
     @Published var multiDisplayToggleResult: MultiDisplayToggleResult?
     @Published var multiDisplayToggleError: String?
@@ -1353,6 +1355,27 @@ final class GarnetAppModel: ObservableObject {
             displayOptionsUpdateError = "Failed to save display settings: \(error)"
             appendLog("ERROR [Display Settings]: \(error)")
         }
+    }
+
+    func applyHdrRefWhiteLive(nits: Int) {
+        hdrRefWhiteLiveMessage = nil
+        hdrRefWhiteLiveError = nil
+        let normalized = GarnetHdrRefWhiteControl.normalizeBootArgNits(nits)
+        let arg = (normalized == 0) ? "auto" : "\(normalized)"
+        let label = (normalized == 0) ? "Auto (203 nits bypass)" : "\(normalized) nits"
+        guard Self.locateBundledCLI() != nil else {
+            hdrRefWhiteLiveError = "Bundled garnetctl executable not found."
+            return
+        }
+        runCLI(
+            args: ["display-options", "set", "--hdr-refwhite", arg, "--live"],
+            requiresAdmin: true,
+            title: "Apply HDR SDR Reference White Live",
+            onSuccess: { [weak self] in
+                self?.hdrRefWhiteLiveMessage = "Applied \(label) live to active HDR10 displays."
+                self?.hdrRefWhiteLiveError = nil
+            }
+        )
     }
 
     func restoreOpenCore(at url: URL, stripOnly: Bool = false) {

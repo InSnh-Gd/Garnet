@@ -7159,12 +7159,13 @@ struct GarnetCoreTestsRunner {
         try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 alcid=11 garnet-gfxoff=0"), to: cfgURL)
 
         let initial = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
-        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, HDMI 2.1 FRL ON)",
+        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, HDMI 2.1 FRL ON, HDR refWhite Auto, HDR slider ON)",
               initial.hdrEnabled && initial.linkBpcCap == 10 && initial.highRefreshSynth
               && initial.hidpiScaler && initial.dpUhbr && initial.vrrMode == 1 && initial.hdmiFrlOptIn
+              && initial.hdrRefWhiteNits == 0 && initial.hdrBrightnessSlider
               && initial.bootArgTokens.isEmpty)
 
-        // Disable HDR + cap 8 bpc + disable synth + force VRR + disable FRL; verify non-display args preserved.
+        // Disable HDR + cap 8 bpc + disable synth + force VRR + disable FRL + set refWhite + disable HDR slider.
         let custom = OpenCoreValidator.DisplayFeatureOptions(
             hdrEnabled: true, // resolved() must drop hdrEnabled when linkBpcCap == 8
             linkBpcCap: 8,
@@ -7172,14 +7173,18 @@ struct GarnetCoreTestsRunner {
             hidpiScaler: false,
             dpUhbr: false,
             vrrMode: 2,
-            hdmiFrlOptIn: false
+            hdmiFrlOptIn: false,
+            hdrRefWhiteNits: 350,
+            hdrBrightnessSlider: false
         )
         let res = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: custom)
         let readBack = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
         let toks = Set(res.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides (including garnet-hdmi-frl=0), and preserves unrelated boot-args",
+        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides (including garnet-hdr-refwhite & garnet-hdr-slider=0), and preserves unrelated boot-args",
               !res.displayOptions.hdrEnabled
               && !res.displayOptions.hdmiFrlOptIn
+              && res.displayOptions.hdrRefWhiteNits == 350
+              && !res.displayOptions.hdrBrightnessSlider
               && readBack == res.displayOptions
               && FileManager.default.fileExists(atPath: res.backupPath)
               && toks.contains("alcid=11")
@@ -7189,7 +7194,14 @@ struct GarnetCoreTestsRunner {
               && toks.contains("garnet-scaler=0")
               && toks.contains("garnet-uhbr=0")
               && toks.contains("garnet-vrr=2")
-              && toks.contains("garnet-hdmi-frl=0"))
+              && toks.contains("garnet-hdmi-frl=0")
+              && toks.contains("garnet-hdr-refwhite=350")
+              && toks.contains("garnet-hdr-slider=0"))
+
+        // 203 nits normalizes cleanly to 0 (Auto / hardware bypass) and emits no redundant boot-arg.
+        let bypassOpts = OpenCoreValidator.DisplayFeatureOptions(hdrRefWhiteNits: 203).resolved()
+        check("HDR refWhite 203 normalizes to Auto (0) without redundant boot-arg token",
+              bypassOpts.hdrRefWhiteNits == 0 && bypassOpts.bootArgTokens.isEmpty)
 
         // Reset back to defaults: strips all display tokens cleanly.
         let resetRes = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: .init())
@@ -7204,6 +7216,72 @@ struct GarnetCoreTestsRunner {
                   || $0.hasPrefix("garnet-uhbr=") || $0.hasPrefix("garnet-vrr=")
                   || $0.hasPrefix("garnet-hdmi-frl=")
               }))
+
+        // GarnetHdrRefWhiteControl parser, binary ABI codec, and IORegistry parser.
+        check("GarnetHdrRefWhiteControl parses auto/0/valid nits and rejects out-of-range inputs",
+              (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("auto")) == 0
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("0")) == 0
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("350nits")) == 350
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("80")) == 80
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("1000")) == 1000
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("79")) == nil
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("1001")) == nil
+              && (try? GarnetHdrRefWhiteControl.parseRefWhiteArg("abc")) == nil)
+
+        check("GarnetHdrRefWhiteControl display target parsing accepts 0..3 and all, rejects others",
+              (try? GarnetHdrRefWhiteControl.parseDisplayTarget("all")) == GarnetHdrRefWhiteControl.displayAll
+              && (try? GarnetHdrRefWhiteControl.parseDisplayTarget("0")) == 0
+              && (try? GarnetHdrRefWhiteControl.parseDisplayTarget("3")) == 3
+              && (try? GarnetHdrRefWhiteControl.parseDisplayTarget("4")) == nil)
+
+        let reqBytes = GarnetHdrRefWhiteControl.encodeRequest(
+            displayIndex: GarnetHdrRefWhiteControl.displayAll,
+            refWhiteNits: 350
+        )
+        check("GarnetHdrRefWhiteControl request encoding matches 16-byte LE ABI",
+              reqBytes.count == GarnetHdrRefWhiteControl.requestStructSize
+              && reqBytes[0] == 1 && reqBytes[4] == 0xFF
+              && (UInt32(reqBytes[8]) | (UInt32(reqBytes[9]) << 8)) == 350
+              && reqBytes[12] == 0)
+
+        var rawState = [UInt8](repeating: 0, count: GarnetHdrRefWhiteControl.stateStructSize)
+        func put32(_ off: Int, _ v: UInt32) {
+            rawState[off] = UInt8(v & 0xFF)
+            rawState[off + 1] = UInt8((v >> 8) & 0xFF)
+            rawState[off + 2] = UInt8((v >> 16) & 0xFF)
+            rawState[off + 3] = UInt8((v >> 24) & 0xFF)
+        }
+        put32(0, 1); put32(4, 300); put32(8, 1); put32(12, 4)
+        // Head 0 at offset 16: online, HDR active, 350 nits live, peak 1000, sliderMax 600, lut+sliderLocked flags
+        put32(16 + 0, 0); put32(16 + 4, 1); put32(16 + 8, 1); put32(16 + 12, 350)
+        put32(16 + 16, 350); put32(16 + 20, 1000); put32(16 + 24, 600); put32(16 + 28, 2)
+        put32(16 + 32, GarnetHdrRefWhiteControl.flagHdrActive | GarnetHdrRefWhiteControl.flagLutActive
+              | GarnetHdrRefWhiteControl.flagSliderEnabled | GarnetHdrRefWhiteControl.flagSliderLocked
+              | GarnetHdrRefWhiteControl.flagOnline)
+        let decodedState = GarnetHdrRefWhiteControl.decodeState(rawState)
+        check("GarnetHdrRefWhiteControl decodes 176-byte state snapshot accurately",
+              decodedState != nil
+              && decodedState!.bootArgNits == 300
+              && decodedState!.sliderAllowed
+              && decodedState!.heads.count == 4
+              && decodedState!.heads[0].online
+              && decodedState!.heads[0].hdrActive
+              && decodedState!.heads[0].effectiveNits == 350
+              && decodedState!.heads[0].peakNits == 1000
+              && decodedState!.heads[0].sliderMaxNits == 600
+              && decodedState!.heads[0].source == "live"
+              && decodedState!.heads[0].lutActive
+              && decodedState!.heads[0].sliderLocked)
+
+        let fakeIoreg = """
+        "Garnet,HdrRefWhiteNits" = 350
+        "Garnet,HdrRefWhiteBootArgNits" = 300
+        "Garnet,HdrSliderEnabled" = Yes
+        """
+        let ioregSnap = GarnetHdrRefWhiteControl.parseIoregSnapshot(driverIoreg: fakeIoreg)
+        check("GarnetHdrRefWhiteControl parses unprivileged IORegistry telemetry",
+              ioregSnap.available && ioregSnap.effectiveNits == 350
+              && ioregSnap.bootArgNits == 300 && ioregSnap.sliderEnabled)
     }
 
     static func runESPFreeSpacePreflightTests(tempRoot: URL) throws {

@@ -1874,6 +1874,20 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             rgha_to_l10r_pq(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == wantPqB,
             "rgha_to_l10r_pq packs PQ-encoded channels with 2-bit alpha and preserves near-black shadow detail");
 
+    // Parameterized refWhite parity for linear FP16 -> PQ10 fallback (203 bit-identical, 80..1000 monotonic).
+    const uint32_t pq80   = fp16_linear_to_pq10(0x3C00u, 80u);
+    const uint32_t pq203  = fp16_linear_to_pq10(0x3C00u, 203u);
+    const uint32_t pq350  = fp16_linear_to_pq10(0x3C00u, 350u);
+    const uint32_t pq1000 = fp16_linear_to_pq10(0x3C00u, 1000u);
+    s.check(pq203 == 594u && pq80 >= 490u && pq80 <= 505u &&
+            pq350 >= 648u && pq350 <= 660u &&
+            pq1000 >= 765u && pq1000 <= 775u &&
+            pq80 < pq203 && pq203 < pq350 && pq350 < pq1000 &&
+            fp16_linear_to_pq10(0x0000u, 350u) == 0u &&
+            fp16_linear_to_pq10(0x7E00u, 350u) == 0u &&
+            fp16_linear_to_pq10(0x7C00u, 350u) == 1023u,
+            "fp16_linear_to_pq10 supports configurable refWhite (80..1000 nits) with exact 203-nit parity");
+
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
     env.hwByDisp[0].hdr10Active = true;
     const uint32_t wantDirectA = rgha_to_l10r(0x4000u, 0x3800u, 0xB800u, 0x3C00u);

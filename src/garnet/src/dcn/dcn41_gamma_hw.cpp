@@ -381,6 +381,34 @@ dcn41_gamma_status_t DisplayGammaController::programHdrMultLocked(uint32_t pipe,
     return DCN41_GAMMA_OK;
 }
 
+dcn41_gamma_status_t DisplayGammaController::programHdr10PqScaleLocked(uint32_t pipe) {
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    const uint32_t effRw = dcn41_hdr_refwhite_clamp(st.hdr10_ref_white_nits);
+    if (effRw == DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+        st.hdr10_pq_scale_active = false;
+        return forceBypassLocked(pipe);
+    }
+    if (!hasMmioLocked()) {
+        st.hdr10_pq_scale_active = false;
+        return DCN41_GAMMA_OK;
+    }
+    // Always keep CM_POST_CSC bypassed in wire-format HDR10 PQ mode so no stale SDR CSC applies.
+    const uint32_t cscCtrlOff = dcn41_cm_post_csc_off(pipe, DCN41_CM_POST_CSC_REL_CONTROL);
+    if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, cscCtrlOff, dcn41_gamma_make_csc_control(true, 0u))) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+    const dcn41_gamma_status_t bld =
+        dcn41_gamma_build_hdr_pq_scale_pwl(effRw, st.hdr10_peak_nits, &fScratchPwl);
+    if (bld != DCN41_GAMMA_OK) {
+        return bld;
+    }
+    const dcn41_gamma_status_t res = programOgamLocked(pipe, fScratchPwl);
+    if (res == DCN41_GAMMA_OK) {
+        st.hdr10_pq_scale_active = !fScratchPwl.is_identity;
+    }
+    return res;
+}
+
 dcn41_gamma_status_t DisplayGammaController::programHdr10Fp16Locked(uint32_t pipe,
                                                                     dcn41_hdr_gamut_t gamut) {
     if (!hasMmioLocked()) {
@@ -391,10 +419,12 @@ dcn41_gamma_status_t DisplayGammaController::programHdr10Fp16Locked(uint32_t pip
     res = dcn41_gamma_build_pq_oetf_pwl(&fScratchPwl);
     if (res != DCN41_GAMMA_OK) return res;
 
-    res = programHdrMultLocked(pipe, DCN41_CM_HDR_MULT_203NITS, /*clearCmBypass=*/true);
+    const uint32_t mult = dcn41_cm_hdr_mult_for_nits(fPipes[pipe].hdr10_ref_white_nits);
+    res = programHdrMultLocked(pipe, mult, /*clearCmBypass=*/true);
     if (res != DCN41_GAMMA_OK) return res;
     res = programCscLocked(pipe, fScratchCsc);
     if (res != DCN41_GAMMA_OK) return res;
+    fPipes[pipe].hdr10_pq_scale_active = false;
     return programOgamLocked(pipe, fScratchPwl);
 }
 
@@ -566,14 +596,15 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10Active(uint32_t pipe, bool 
     st.hdr10_active = hdr10Active;
     if (!hdr10Active) {
         st.hdr10_fp16_active = false;
+        st.hdr10_pq_scale_active = false;
     }
 
     dcn41_gamma_status_t res = DCN41_GAMMA_OK;
     if (!st.quiesced) {
         if (hdr10Active && (!wasHdr || (!st.hdr10_fp16_active && hasMmioLocked()))) {
-            // Entering HDR10 (or re-enforcing after a modeset): cleanly bypass SDR OGAM/CSC
-            // so PQ transfer is untouched.
-            res = forceBypassLocked(pipe);
+            // Entering HDR10 (or re-enforcing after a modeset): bypass SDR OGAM/CSC at
+            // 203 nits, or program the configured PQ-domain reference-white LUT.
+            res = programHdr10PqScaleLocked(pipe);
         } else if (!hdr10Active && wasHdr) {
             if (wasFp16 && hasMmioLocked()) {
                 res = programHdrMultLocked(pipe, DCN41_CM_HDR_MULT_ONE, /*clearCmBypass=*/false);
@@ -594,6 +625,46 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10Active(uint32_t pipe, bool 
                 st.ogam_black = false;
                 st.csc_black = false;
             }
+        }
+    }
+    unlock();
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::setHdr10RefWhiteForPipes(const uint32_t *pipes,
+                                                                      uint32_t pipeCount,
+                                                                      uint32_t refWhiteNits,
+                                                                      uint32_t peakNits,
+                                                                      bool applyHwNow) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        if (pipes[i] >= DCN41_GAMMA_MAX_PIPES) {
+            return DCN41_GAMMA_ERR_BAD_PIPE;
+        }
+    }
+
+    const uint32_t effRw = dcn41_hdr_refwhite_clamp(refWhiteNits);
+    lock();
+    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        bool dup = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (pipes[j] == pipes[i]) { dup = true; break; }
+        }
+        if (dup) continue;
+        const uint32_t p = pipes[i];
+        dcn41_gamma_pipe_state_t &st = fPipes[p];
+        st.hdr10_ref_white_nits = effRw;
+        st.hdr10_peak_nits = peakNits;
+        if (applyHwNow && !st.quiesced && st.hdr10_active && hasMmioLocked()) {
+            const dcn41_gamma_status_t pr = st.hdr10_fp16_active
+                ? programHdr10Fp16Locked(p, st.hdr10_gamut)
+                : programHdr10PqScaleLocked(p);
+            if (pr != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = pr;
+        } else if (!st.hdr10_active) {
+            st.hdr10_pq_scale_active = false;
         }
     }
     unlock();
@@ -640,9 +711,10 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10Fp16Mode(const uint32_t *pi
                     programHdrMultLocked(p, DCN41_CM_HDR_MULT_ONE, /*clearCmBypass=*/false);
                 if (mr != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = mr;
                 if (st.hdr10_active) {
-                    const dcn41_gamma_status_t br = forceBypassLocked(p);
+                    const dcn41_gamma_status_t br = programHdr10PqScaleLocked(p);
                     if (br != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = br;
                 } else {
+                    st.hdr10_pq_scale_active = false;
                     dcn41_gamma_status_t sr = st.ogam_valid ? programOgamLocked(p, st.last_pwl)
                                                             : forceBypassLocked(p);
                     if (sr == DCN41_GAMMA_OK && st.csc_valid) {
@@ -692,7 +764,7 @@ dcn41_gamma_status_t DisplayGammaController::restorePipeAfterResume(uint32_t pip
     if (st.hdr10_active) {
         const dcn41_gamma_status_t res = st.hdr10_fp16_active
             ? programHdr10Fp16Locked(pipe, st.hdr10_gamut)
-            : forceBypassLocked(pipe);
+            : programHdr10PqScaleLocked(pipe);
         if (res == DCN41_GAMMA_OK) {
             st.s3_restores++;
         }
@@ -733,6 +805,11 @@ dcn41_gamma_status_t DisplayGammaController::resetForHpdReconnect(uint32_t pipe)
         if (st.hdr10_active) {
             if (st.hdr10_fp16_active) {
                 res = programHdr10Fp16Locked(pipe, st.hdr10_gamut);
+            } else if (dcn41_hdr_refwhite_clamp(st.hdr10_ref_white_nits) !=
+                       DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+                res = programHdr10PqScaleLocked(pipe);
+            } else {
+                st.hdr10_pq_scale_active = false;
             }
         } else {
             if (st.ogam_valid) {
@@ -884,6 +961,18 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10ActiveForPipes(const uint32
     if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
         return DCN41_GAMMA_ERR_BAD_PIPE;
     }
+    if (hdr10Active && pipeCount > 1u && pipes[0] < DCN41_GAMMA_MAX_PIPES) {
+        lock();
+        const uint32_t leadRw = fPipes[pipes[0]].hdr10_ref_white_nits;
+        const uint32_t leadPeak = fPipes[pipes[0]].hdr10_peak_nits;
+        for (uint32_t i = 1u; i < pipeCount; ++i) {
+            const uint32_t p = pipes[i];
+            if (p >= DCN41_GAMMA_MAX_PIPES || p == pipes[0]) continue;
+            fPipes[p].hdr10_ref_white_nits = leadRw;
+            fPipes[p].hdr10_peak_nits = leadPeak;
+        }
+        unlock();
+    }
     dcn41_gamma_status_t res = DCN41_GAMMA_OK;
     for (uint32_t i = 0u; i < pipeCount; ++i) {
         const dcn41_gamma_status_t st = setHdr10Active(pipes[i], hdr10Active);
@@ -942,6 +1031,9 @@ dcn41_gamma_status_t DisplayGammaController::releaseOdmPartner(uint32_t partnerP
     const bool wasFp16 = st.hdr10_fp16_active;
     st.hdr10_active = false;
     st.hdr10_fp16_active = false;
+    st.hdr10_pq_scale_active = false;
+    st.hdr10_ref_white_nits = DCN41_HDR_REFWHITE_DEFAULT_NITS;
+    st.hdr10_peak_nits = 0u;
     st.ogam_valid = false;
     st.csc_valid = false;
     st.ogam_black = false;

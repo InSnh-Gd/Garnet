@@ -16,6 +16,7 @@
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/dcn_audio_pure.h"
+#include "dcn/dcn_hdr_refwhite.hpp"
 
 namespace garnet_primary_fb_internal {
 

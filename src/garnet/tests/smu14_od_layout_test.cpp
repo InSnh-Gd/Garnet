@@ -25,11 +25,16 @@ static_assert(kGarnetUcFanGet == 22u && kRDNA4SelFanGet == 22u, "FanGet selector
 static_assert(kGarnetUcFanSet == 23u && kRDNA4SelFanSet == 23u, "FanSet selector must be 23");
 static_assert(kGarnetUcOdGet == 24u && kRDNA4SelOdGet == 24u, "OdGet selector must be 24");
 static_assert(kGarnetUcOdSet == 25u && kRDNA4SelOdSet == 25u, "OdSet selector must be 25");
-static_assert(kGarnetUcSelectorCount == 26u && kRDNA4SelCount == 26u, "Selector count must be 26");
+static_assert(kGarnetUcHdrRefWhiteGet == 26u && kRDNA4SelHdrRefWhiteGet == 26u, "HdrRefWhiteGet selector must be 26");
+static_assert(kGarnetUcHdrRefWhiteSet == 27u && kRDNA4SelHdrRefWhiteSet == 27u, "HdrRefWhiteSet selector must be 27");
+static_assert(kGarnetUcSelectorCount == 28u && kRDNA4SelCount == 28u, "Selector count must be 28");
 static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState must be 64 B");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest must be 16 B");
 static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest must be 48 B");
 static_assert(sizeof(RDNA4OdState) == 128u, "RDNA4OdState must be 128 B");
+static_assert(sizeof(RDNA4HdrRefWhiteRequest) == 16u, "RDNA4HdrRefWhiteRequest must be 16 B");
+static_assert(sizeof(RDNA4HdrRefWhiteHeadState) == 40u, "RDNA4HdrRefWhiteHeadState must be 40 B");
+static_assert(sizeof(RDNA4HdrRefWhiteState) == 176u, "RDNA4HdrRefWhiteState must be 176 B");
 static_assert(offsetof(RDNA4OdRequest, curve_temp_c) == 16u, "RDNA4OdRequest.curve_temp_c offset");
 static_assert(offsetof(RDNA4OdRequest, curve_pwm_pct) == 24u, "RDNA4OdRequest.curve_pwm_pct offset");
 static_assert(offsetof(RDNA4OdRequest, zero_rpm_enable) == 32u, "RDNA4OdRequest.zero_rpm_enable offset");

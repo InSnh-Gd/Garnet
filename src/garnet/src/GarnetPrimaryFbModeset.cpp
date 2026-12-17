@@ -1501,9 +1501,18 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 if (!fHdrActive && outHdrChanged) *outHdrChanged = true;
                 fHdrActive = true;
                 fHdrPayloadDirty = false;
+                rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked, true,
+                                                   fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                                   fCtaCaps.maxLum);
+                __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
                 if (modeLease.ensure()) {
                     uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
                     const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                        gammaPipes, gammaPipeCount,
+                        rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                        rdna4dcn::hdrRefWhitePeakNits(0u),
+                        /*applyHwNow=*/false);
                     (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
                         gammaPipes, gammaPipeCount, true);
                 }
@@ -1602,8 +1611,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                     if (!fHdrActive && outHdrChanged) *outHdrChanged = true;
                     fHdrActive = true;
                     fHdrPayloadDirty = false;
+                    rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked, true,
+                                                       fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                                       fCtaCaps.maxLum);
+                    __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
                     uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
                     const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
+                    (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                        gammaPipes, gammaPipeCount,
+                        rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                        rdna4dcn::hdrRefWhitePeakNits(0u),
+                        /*applyHwNow=*/false);
                     (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
                         gammaPipes, gammaPipeCount, true);
                 }
@@ -1715,11 +1733,22 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged,
     uint32_t gammaPipes[2] { 0u, 0xFFFFFFFFu };
     const uint32_t gammaPipeCount = activeGammaPipes(gammaPipes);
     if (action == rdna4fbprimary::HdrSyncAction::SyncGammaOnly) {
+        rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked, fHdrActive,
+                                           fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                           fCtaCaps.maxLum);
+        __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
         bool gammaSynced = false;
         if (GarnetDriver *drv = retainOwnerDriver()) {
             if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found) {
                 PrimaryLeaseHolder lease(getRegistryEntryID());
                 if (lease.ensure()) {
+                    if (fHdrActive) {
+                        (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                            gammaPipes, gammaPipeCount,
+                            rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                            rdna4dcn::hdrRefWhitePeakNits(0u),
+                            /*applyHwNow=*/false);
+                    }
                     (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
                         gammaPipes, gammaPipeCount, fHdrActive);
                     gammaSynced = true;
@@ -1728,6 +1757,13 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged,
             drv->release();
         }
         if (!gammaSynced && !fActiveOutput.found) {
+            if (fHdrActive) {
+                (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                    gammaPipes, gammaPipeCount,
+                    rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                    rdna4dcn::hdrRefWhitePeakNits(0u),
+                    /*applyHwNow=*/false);
+            }
             (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
                 gammaPipes, gammaPipeCount, fHdrActive);
         }
@@ -1787,9 +1823,20 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged,
                     if (outHdrChanged) *outHdrChanged = true;
                 }
             }
+            rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked, fHdrActive,
+                                               fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                               fCtaCaps.maxLum);
+            __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
             // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC (mirroring 2:1 ODM partner
             // pipe) inside the same display lease so dual-display lease contention can never
             // leave SDR gamma unlocked on top of HDR10 PQ.
+            if (fHdrActive) {
+                (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                    gammaPipes, gammaPipeCount,
+                    rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                    rdna4dcn::hdrRefWhitePeakNits(0u),
+                    /*applyHwNow=*/false);
+            }
             (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
                 gammaPipes, gammaPipeCount, fHdrActive);
             gammaSynced = true;
@@ -1802,6 +1849,17 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged,
 
     if (outHdrActive) *outHdrActive = fHdrActive;
     if (!gammaSynced && !fActiveOutput.found) {
+        rdna4dcn::hdrRefWhiteNoteHeadState(0u, fDisplayConnected && !fDpmsBlanked, fHdrActive,
+                                           fHdrMetaValid ? fHdrMeta.maxLuminance : 0u,
+                                           fCtaCaps.maxLum);
+        __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
+        if (fHdrActive) {
+            (void)garnet::dcn::sharedDisplayGammaController().setHdr10RefWhiteForPipes(
+                gammaPipes, gammaPipeCount,
+                rdna4dcn::hdrRefWhiteEffectiveNits(0u),
+                rdna4dcn::hdrRefWhitePeakNits(0u),
+                /*applyHwNow=*/false);
+        }
         (void)garnet::dcn::sharedDisplayGammaController().setHdr10ActiveForPipes(
             gammaPipes, gammaPipeCount, fHdrActive);
     }

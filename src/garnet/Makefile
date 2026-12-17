@@ -125,7 +125,8 @@ DCN_CPP_SRCS := \
 	src/dcn/garnet_display_lease.cpp \
 	src/dcn/dcn41_i2c_aux_xfer.cpp \
 	src/dcn/GarnetDisplayDdc.cpp \
-	src/dcn/dcn41_gamma_hw.cpp
+	src/dcn/dcn41_gamma_hw.cpp \
+	src/dcn/dcn_hdr_refwhite.cpp
 
 KERNEL_CPP_SRCS := $(CORE_CPP_SRCS) $(FB_CPP_SRCS) $(AMD_CPP_SRCS) $(VCN_CPP_SRCS) $(DCN_CPP_SRCS)
 

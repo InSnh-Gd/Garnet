@@ -413,6 +413,71 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.secondary)
                     }
 
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("HDR SDR Reference White")
+                            Spacer()
+                            Text(model.displayOptions.hdrRefWhiteNits == 0
+                                 ? "Auto (203 nits)"
+                                 : "\(model.displayOptions.hdrRefWhiteNits) nits")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        HStack(spacing: 6) {
+                            ForEach([0, 250, 300, 350, 400, 500], id: \.self) { preset in
+                                Button(preset == 0 ? "Auto (203)" : "\(preset)") {
+                                    model.displayOptions.hdrRefWhiteNits = preset
+                                    model.markDisplayOptionsEdited()
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(model.displayOptions.hdrRefWhiteNits == preset ? .accentColor : .secondary)
+                                .controlSize(.small)
+                            }
+                            Spacer()
+                            Button("Apply Live") {
+                                model.applyHdrRefWhiteLive(nits: model.displayOptions.hdrRefWhiteNits)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(model.isBusy)
+                        }
+
+                        Slider(
+                            value: Binding<Double>(
+                                get: {
+                                    let cur = model.displayOptions.hdrRefWhiteNits
+                                    return Double(cur == 0 ? GarnetHdrRefWhiteControl.defaultNits : cur)
+                                },
+                                set: { raw in
+                                    let snapped = Int((raw / 5.0).rounded()) * 5
+                                    let normalized = (abs(snapped - GarnetHdrRefWhiteControl.defaultNits) <= 3)
+                                        ? 0
+                                        : GarnetHdrRefWhiteControl.normalizeBootArgNits(snapped)
+                                    model.displayOptions.hdrRefWhiteNits = normalized
+                                    model.markDisplayOptionsEdited()
+                                }
+                            ),
+                            in: Double(GarnetHdrRefWhiteControl.minNits)...Double(GarnetHdrRefWhiteControl.maxNits),
+                            step: 5
+                        )
+
+                        Text("Sets SDR desktop white luminance in HDR10 mode with a soft highlight roll-off to panel peak. Auto (203 nits) uses hardware bypass.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
+                        if let liveMsg = model.hdrRefWhiteLiveMessage {
+                            Text(liveMsg)
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+                        if let liveErr = model.hdrRefWhiteLiveError {
+                            Text(liveErr)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        }
+                    }
+
                     Picker("Adaptive Sync (VRR)", selection: Binding(
                         get: { model.displayOptions.vrrMode },
                         set: { newValue in
@@ -492,6 +557,19 @@ struct OpenCoreAssistantView: View {
                                     }
                                 ))
                                 Text("Enables high-bandwidth HDMI 2.1 modes (such as 4K 120 Hz and above) on compatible displays. Turn off to fall back to HDMI 2.0.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Toggle("Bridge macOS Brightness Slider in HDR10", isOn: Binding(
+                                    get: { model.displayOptions.hdrBrightnessSlider },
+                                    set: { newValue in
+                                        model.displayOptions.hdrBrightnessSlider = newValue
+                                        model.markDisplayOptionsEdited()
+                                    }
+                                ))
+                                Text("When an HDR10 display locks DDC/CI backlight brightness, maps the macOS brightness slider to HDR SDR reference white without modifying SDR backlight settings.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }

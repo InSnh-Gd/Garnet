@@ -43,6 +43,19 @@
 #define RDNA4_OD_FLAG_PPT_RESET_STOCK (1u << 6)
 #define RDNA4_OD_FLAG_VALID_MASK      0x7Fu
 
+#define RDNA4_HDR_REFWHITE_ABI_VERSION          1u
+#define RDNA4_HDR_REFWHITE_MAX_HEADS            4u
+#define RDNA4_HDR_REFWHITE_DISP_ALL             0xFFu
+#define RDNA4_HDR_REFWHITE_SRC_DEFAULT          0u
+#define RDNA4_HDR_REFWHITE_SRC_BOOTARG          1u
+#define RDNA4_HDR_REFWHITE_SRC_LIVE             2u
+#define RDNA4_HDR_REFWHITE_SRC_SLIDER           3u
+#define RDNA4_HDR_REFWHITE_FLAG_HDR_ACTIVE      (1u << 0)
+#define RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED  (1u << 1)
+#define RDNA4_HDR_REFWHITE_FLAG_SLIDER_LOCKED   (1u << 2)
+#define RDNA4_HDR_REFWHITE_FLAG_ONLINE          (1u << 3)
+#define RDNA4_HDR_REFWHITE_FLAG_LUT_ACTIVE      (1u << 4)
+
 enum GarnetUserClientSelector : uint32_t {
     kGarnetUcGetInfo             = 0u,
     kGarnetUcReadReg             = 1u,
@@ -70,7 +83,9 @@ enum GarnetUserClientSelector : uint32_t {
     kGarnetUcFanSet              = 23u,
     kGarnetUcOdGet               = 24u,
     kGarnetUcOdSet               = 25u,
-    kGarnetUcSelectorCount       = 26u,
+    kGarnetUcHdrRefWhiteGet      = 26u,
+    kGarnetUcHdrRefWhiteSet      = 27u,
+    kGarnetUcSelectorCount       = 28u,
 };
 
 // Back-compatible selector aliases used by diagnostic clients.
@@ -102,6 +117,8 @@ enum RDNA4Selector : uint32_t {
     kRDNA4SelFanSet              = kGarnetUcFanSet,
     kRDNA4SelOdGet               = kGarnetUcOdGet,
     kRDNA4SelOdSet               = kGarnetUcOdSet,
+    kRDNA4SelHdrRefWhiteGet      = kGarnetUcHdrRefWhiteGet,
+    kRDNA4SelHdrRefWhiteSet      = kGarnetUcHdrRefWhiteSet,
     kRDNA4SelCount               = kGarnetUcSelectorCount,
 };
 
@@ -211,6 +228,34 @@ struct RDNA4OdState {
     uint32_t reserved[6];
 };
 
+struct RDNA4HdrRefWhiteRequest {
+    uint32_t version;        // RDNA4_HDR_REFWHITE_ABI_VERSION (1) or RDNA4_UC_ABI_VERSION (8)
+    uint32_t display_index;  // 0..3 or RDNA4_HDR_REFWHITE_DISP_ALL (0xFF)
+    uint32_t ref_white_nits; // 0 = auto/default (203 nits BYPASS), or [80..1000]
+    uint32_t flags;          // reserved; must be 0
+};
+
+struct RDNA4HdrRefWhiteHeadState {
+    uint32_t display_index;   // 0..3
+    uint32_t online;          // 0 or 1
+    uint32_t hdr_active;      // 0 or 1
+    uint32_t effective_nits;  // active reference white [80..1000] (203 = BYPASS)
+    uint32_t configured_nits; // 0 = auto/default (203), else [80..1000]
+    uint32_t peak_nits;       // resolved highlight shoulder peak [refWhite+1..10000]
+    uint32_t slider_max_nits; // locked-HDR slider ceiling [203..600]
+    uint32_t source;          // RDNA4_HDR_REFWHITE_SRC_*
+    uint32_t flags;           // RDNA4_HDR_REFWHITE_FLAG_*
+    uint32_t reserved;
+};
+
+struct RDNA4HdrRefWhiteState {
+    uint32_t version;         // RDNA4_HDR_REFWHITE_ABI_VERSION (1)
+    uint32_t boot_arg_nits;   // 0 if unset, else clamped [80..1000]
+    uint32_t slider_allowed;  // 1 unless garnet-hdr-slider=0
+    uint32_t head_count;      // RDNA4_HDR_REFWHITE_MAX_HEADS (4)
+    struct RDNA4HdrRefWhiteHeadState heads[RDNA4_HDR_REFWHITE_MAX_HEADS];
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(RDNA4Metrics) == 80u, "RDNA4Metrics ABI size mismatch");
 static_assert(sizeof(RDNA4ComputeTelemetry) == 128u, "RDNA4ComputeTelemetry ABI size mismatch");
@@ -218,4 +263,7 @@ static_assert(sizeof(RDNA4FanState) == 64u, "RDNA4FanState ABI size mismatch");
 static_assert(sizeof(RDNA4FanRequest) == 16u, "RDNA4FanRequest ABI size mismatch");
 static_assert(sizeof(RDNA4OdRequest) == 48u, "RDNA4OdRequest ABI size mismatch");
 static_assert(sizeof(RDNA4OdState) == 128u, "RDNA4OdState ABI size mismatch");
+static_assert(sizeof(RDNA4HdrRefWhiteRequest) == 16u, "RDNA4HdrRefWhiteRequest ABI size mismatch");
+static_assert(sizeof(RDNA4HdrRefWhiteHeadState) == 40u, "RDNA4HdrRefWhiteHeadState ABI size mismatch");
+static_assert(sizeof(RDNA4HdrRefWhiteState) == 176u, "RDNA4HdrRefWhiteState ABI size mismatch");
 #endif

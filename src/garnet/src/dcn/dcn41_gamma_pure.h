@@ -4,9 +4,10 @@
 // dcn41_gamma_pure.h: fixed-point DCN 4.1 hardware gamma (MPCC_OGAM)
 // and post-CSC color matrix (CM_POST_CSC) encoder and per-pipe state machine.
 //
-// Strictly for macOS ColorSync ICC / Night Shift / IOFramebuffer::setGammaTable
-// and setCLUTWithEntries hardware correctness. Never used to fake brightness
-// for displays without hardware DDC/CI.
+// Handles macOS ColorSync ICC / Night Shift / IOFramebuffer::setGammaTable and
+// setCLUTWithEntries in SDR (never used to fake SDR brightness for displays
+// without hardware DDC/CI), and optional PQ-domain SDR reference-white scaling
+// in HDR10 mode when configured away from the 203-nit ITU-R BT.2408 baseline.
 //
 // Register offsets and bitfields follow DCN 4.1.0 (dcn_4_1_0_offset.h and
 // dcn_4_1_0_sh_mask.h, MIT) and fall inside src/dcn41/dcn41_allow_ranges.h.
@@ -153,6 +154,16 @@ extern "C" {
 #define DCN41_E6M12_EXP_M24                     0x07000u     /* 2^-24 = (31-24)<<12 */
 #define DCN41_PQ_START_SLOPE_E6M12              0x2f345u     /* PQ(2^-24) * 2^24 */
 
+/* ---- HDR10 SDR reference white & PQ soft-shoulder bounds ---- */
+#define DCN41_HDR_REFWHITE_DEFAULT_NITS         203u         /* ITU-R BT.2408 baseline */
+#define DCN41_HDR_REFWHITE_MIN_NITS             80u
+#define DCN41_HDR_REFWHITE_MAX_NITS             1000u
+#define DCN41_HDR_SLIDER_MAX_DEFAULT_NITS       600u
+#define DCN41_HDR_PEAK_DEFAULT_NITS             10000u
+#define DCN41_HDR_PQ_203_U16                    38055u       /* round(65535 * PQ(203/10000)) */
+#define DCN41_HDR_LOG2_203_Q16                  502355       /* round(65536 * log2(203)) */
+#define DCN41_HDR_LOG2_10000_Q16                870824       /* round(65536 * log2(10000)) */
+
 typedef enum dcn41_hdr_gamut {
     DCN41_HDR_GAMUT_P3_TO_BT2020 = 0,
     DCN41_HDR_GAMUT_BT709_TO_BT2020 = 1,
@@ -282,6 +293,9 @@ typedef struct dcn41_gamma_pipe_state {
     bool hdr10_active;
     bool hdr10_fp16_active;
     dcn41_hdr_gamut_t hdr10_gamut;
+    uint32_t hdr10_ref_white_nits; /* 0 or 203 = bypass; [80..1000] = PQ scale / CM_HDR_MULT */
+    uint32_t hdr10_peak_nits;      /* resolved panel peak for soft shoulder (0 -> 10000) */
+    bool hdr10_pq_scale_active;    /* true when MPCC_OGAM holds non-bypass HDR PQ scale LUT */
     bool quiesced;
     bool ogam_valid;            /* last_pwl holds a non-black SDR LUT */
     bool csc_valid;             /* last_csc holds a non-black SDR matrix */
@@ -887,6 +901,322 @@ static inline dcn41_gamma_status_t dcn41_gamma_build_pq_oetf_pwl(dcn41_gamma_pwl
     out->src_channels       = 1u;
     out->src_count          = DCN41_GAMMA_PQ_KNOT_COUNT;
     out->src_width          = 16u;
+    return DCN41_GAMMA_OK;
+}
+
+/* ---- HDR10 Reference White Clamping, S1.6.12 Gain & PQ-Domain Soft-Shoulder LUT ---- */
+
+static inline uint32_t dcn41_hdr_refwhite_clamp(uint32_t raw_nits) {
+    if (raw_nits == 0u) {
+        return DCN41_HDR_REFWHITE_DEFAULT_NITS;
+    }
+    if (raw_nits < DCN41_HDR_REFWHITE_MIN_NITS) {
+        return DCN41_HDR_REFWHITE_MIN_NITS;
+    }
+    if (raw_nits > DCN41_HDR_REFWHITE_MAX_NITS) {
+        return DCN41_HDR_REFWHITE_MAX_NITS;
+    }
+    return raw_nits;
+}
+
+/* Strict runtime validator: 0 (auto/default 203) or [80..1000] nits; fails closed otherwise. */
+static inline bool dcn41_hdr_refwhite_request_valid(uint32_t raw_nits) {
+    return (raw_nits == 0u) ||
+           (raw_nits >= DCN41_HDR_REFWHITE_MIN_NITS && raw_nits <= DCN41_HDR_REFWHITE_MAX_NITS);
+}
+
+/* Decode CTA-861-G Desired Content Max Luminance code (50 * 2^(code/32) cd/m^2). */
+static inline uint32_t dcn41_hdr_cta_max_lum_to_nits(uint8_t code) {
+    static const uint32_t kCtaPow2Q16[32] = {
+        65536u, 66971u, 68438u, 69936u, 71468u, 73032u, 74632u, 76266u,
+        77936u, 79642u, 81386u, 83169u, 84990u, 86851u, 88752u, 90696u,
+        92682u, 94711u, 96785u, 98905u, 101070u, 103283u, 105545u, 107856u,
+        110218u, 112631u, 115098u, 117618u, 120194u, 122825u, 125515u, 128263u
+    };
+    if (code == 0u) {
+        return 0u;
+    }
+    const uint32_t oct = (uint32_t)code >> 5;
+    const uint32_t rem = (uint32_t)code & 31u;
+    if (oct >= 8u) {
+        return DCN41_HDR_PEAK_DEFAULT_NITS;
+    }
+    const uint64_t scaled = (50ull * (uint64_t)kCtaPow2Q16[rem]) << oct;
+    const uint64_t nits = (scaled + 32768ull) >> 16;
+    return (nits > DCN41_HDR_PEAK_DEFAULT_NITS) ? DCN41_HDR_PEAK_DEFAULT_NITS : (uint32_t)nits;
+}
+
+/* Resolve effective highlight shoulder ceiling: explicit metadata > EDID CTA maxLum > 10,000 nits. */
+static inline uint32_t dcn41_hdr_resolve_peak_nits(uint32_t meta_max_lum_nits,
+                                                   uint8_t cta_max_lum_code,
+                                                   uint32_t ref_white_nits) {
+    const uint32_t eff_rw = dcn41_hdr_refwhite_clamp(ref_white_nits);
+    if (meta_max_lum_nits > eff_rw && meta_max_lum_nits <= DCN41_HDR_PEAK_DEFAULT_NITS) {
+        return meta_max_lum_nits;
+    }
+    const uint32_t cta_nits = dcn41_hdr_cta_max_lum_to_nits(cta_max_lum_code);
+    if (cta_nits > eff_rw && cta_nits <= DCN41_HDR_PEAK_DEFAULT_NITS) {
+        return cta_nits;
+    }
+    return DCN41_HDR_PEAK_DEFAULT_NITS;
+}
+
+/* Resolve upper luminance bound for the locked-HDR brightness slider ([203..600] nits). */
+static inline uint32_t dcn41_hdr_resolve_slider_max_nits(uint32_t meta_max_lum_nits,
+                                                         uint8_t cta_max_lum_code) {
+    uint32_t panel_peak = 0u;
+    if (meta_max_lum_nits > DCN41_HDR_REFWHITE_DEFAULT_NITS &&
+        meta_max_lum_nits <= DCN41_HDR_PEAK_DEFAULT_NITS) {
+        panel_peak = meta_max_lum_nits;
+    } else {
+        const uint32_t cta_nits = dcn41_hdr_cta_max_lum_to_nits(cta_max_lum_code);
+        if (cta_nits > DCN41_HDR_REFWHITE_DEFAULT_NITS &&
+            cta_nits <= DCN41_HDR_PEAK_DEFAULT_NITS) {
+            panel_peak = cta_nits;
+        }
+    }
+    if (panel_peak == 0u || panel_peak > DCN41_HDR_SLIDER_MAX_DEFAULT_NITS) {
+        return DCN41_HDR_SLIDER_MAX_DEFAULT_NITS;
+    }
+    return panel_peak;
+}
+
+/* Encode (ref_white_nits / 10000.0) into 19-bit S1.6.12 CM_HDR_MULT_COEF. */
+static inline uint32_t dcn41_cm_hdr_mult_for_nits(uint32_t ref_white_nits) {
+    const uint32_t eff = dcn41_hdr_refwhite_clamp(ref_white_nits);
+    if (eff == DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+        return DCN41_CM_HDR_MULT_203NITS;
+    }
+    const uint64_t val_q32 = ((((uint64_t)eff) << 32) + 5000ull) / 10000ull;
+    return dcn41_gamma_encode_u_cfloat(val_q32, 32u, 12u) & DCN41_CM_HDR_MULT_MASK;
+}
+
+/* Fixed-point log2(1 + mant10 / 1024) in Q16.16 for mant10 in [0..1023]. */
+static inline int32_t dcn41_hdr_log2_mant10_q16(uint32_t mant10) {
+    static const uint32_t kLog2MantQ16[65] = {
+            0u,  1466u,  2909u,  4331u,  5732u,  7112u,  8473u,  9814u,
+        11136u, 12440u, 13727u, 14996u, 16248u, 17484u, 18704u, 19909u,
+        21098u, 22272u, 23433u, 24579u, 25711u, 26830u, 27936u, 29029u,
+        30109u, 31178u, 32234u, 33279u, 34312u, 35334u, 36346u, 37346u,
+        38336u, 39316u, 40286u, 41246u, 42196u, 43137u, 44068u, 44990u,
+        45904u, 46809u, 47705u, 48593u, 49472u, 50344u, 51207u, 52063u,
+        52911u, 53751u, 54584u, 55410u, 56229u, 57040u, 57845u, 58643u,
+        59434u, 60219u, 60997u, 61769u, 62534u, 63294u, 64047u, 64794u,
+        65536u
+    };
+    if (mant10 >= 1024u) {
+        return 65536;
+    }
+    const uint32_t idx = mant10 >> 4;   /* 0..63 */
+    const uint32_t sub = mant10 & 15u;  /* 0..15 */
+    const uint32_t lo = kLog2MantQ16[idx];
+    const uint32_t hi = kLog2MantQ16[idx + 1u];
+    return (int32_t)(lo + (((hi - lo) * sub + 8u) >> 4));
+}
+
+/* Fixed-point log2(x) in Q16.16 for x >= 1. */
+static inline int32_t dcn41_hdr_log2_u32_q16(uint32_t x) {
+    if (x <= 1u) {
+        return 0;
+    }
+    const uint32_t e = dcn41_gamma_msb64((uint64_t)x);
+    const uint32_t rem = x - (1u << e);
+    const uint32_t frac16 = (e <= 16u) ? (rem << (16u - e)) : (rem >> (e - 16u));
+    const uint32_t mant10 = (frac16 + 32u) >> 6;
+    return (int32_t)(e << 16) + dcn41_hdr_log2_mant10_q16(mant10);
+}
+
+/* Evaluate ST.2084 PQ OETF(2^(log2_y_q16 / 65536)) as normalized 16-bit [0..65535]. */
+static inline uint16_t dcn41_hdr_log2_q16_to_pq16(int32_t log2_y_q16) {
+    static const uint16_t kLog2ToPq16[257] = {
+           12u,    13u,    14u,    14u,    15u,    16u,    17u,    17u,    18u,    19u,
+           20u,    21u,    22u,    23u,    25u,    26u,    27u,    29u,    30u,    32u,
+           33u,    35u,    37u,    39u,    41u,    43u,    45u,    47u,    50u,    52u,
+           55u,    58u,    61u,    64u,    68u,    71u,    75u,    79u,    83u,    87u,
+           92u,    97u,   102u,   107u,   113u,   119u,   125u,   131u,   138u,   145u,
+          153u,   161u,   169u,   178u,   187u,   197u,   207u,   218u,   229u,   240u,
+          253u,   266u,   279u,   293u,   308u,   324u,   340u,   357u,   375u,   394u,
+          414u,   434u,   456u,   478u,   502u,   526u,   552u,   579u,   607u,   636u,
+          667u,   699u,   732u,   767u,   803u,   841u,   880u,   921u,   964u,  1008u,
+         1055u,  1103u,  1153u,  1206u,  1260u,  1316u,  1375u,  1436u,  1499u,  1565u,
+         1633u,  1704u,  1778u,  1854u,  1933u,  2015u,  2099u,  2187u,  2278u,  2372u,
+         2469u,  2570u,  2674u,  2782u,  2893u,  3008u,  3126u,  3248u,  3375u,  3505u,
+         3639u,  3777u,  3920u,  4067u,  4218u,  4374u,  4534u,  4699u,  4868u,  5043u,
+         5222u,  5406u,  5595u,  5789u,  5988u,  6192u,  6401u,  6616u,  6836u,  7062u,
+         7293u,  7529u,  7771u,  8019u,  8272u,  8532u,  8796u,  9067u,  9344u,  9626u,
+         9914u, 10209u, 10509u, 10815u, 11127u, 11445u, 11770u, 12100u, 12436u, 12779u,
+        13127u, 13482u, 13842u, 14209u, 14582u, 14961u, 15345u, 15736u, 16133u, 16536u,
+        16944u, 17359u, 17779u, 18205u, 18637u, 19075u, 19518u, 19967u, 20422u, 20882u,
+        21347u, 21818u, 22295u, 22776u, 23263u, 23754u, 24251u, 24753u, 25260u, 25771u,
+        26287u, 26808u, 27333u, 27863u, 28397u, 28935u, 29478u, 30024u, 30575u, 31129u,
+        31687u, 32249u, 32814u, 33383u, 33955u, 34530u, 35109u, 35690u, 36274u, 36861u,
+        37451u, 38043u, 38638u, 39235u, 39834u, 40435u, 41038u, 41643u, 42250u, 42859u,
+        43469u, 44080u, 44693u, 45307u, 45921u, 46537u, 47154u, 47772u, 48390u, 49008u,
+        49627u, 50247u, 50866u, 51486u, 52105u, 52725u, 53344u, 53963u, 54581u, 55199u,
+        55816u, 56433u, 57049u, 57664u, 58277u, 58890u, 59502u, 60112u, 60721u, 61329u,
+        61935u, 62539u, 63142u, 63743u, 64342u, 64940u, 65535u
+    };
+    const int32_t kMinQ16 = -(32 << 16);
+    if (log2_y_q16 >= 0) {
+        return 65535u;
+    }
+    if (log2_y_q16 <= kMinQ16) {
+        return 0u;
+    }
+    const uint64_t scaled = (uint64_t)(int64_t)(log2_y_q16 - kMinQ16) * 8ull;
+    const uint32_t idx = (uint32_t)(scaled >> 16);
+    const uint32_t frac = (uint32_t)(scaled & 0xffffull);
+    if (idx >= 256u) {
+        return 65535u;
+    }
+    const uint32_t lo = (uint32_t)kLog2ToPq16[idx];
+    const uint32_t hi = (uint32_t)kLog2ToPq16[idx + 1u];
+    const uint32_t v = lo + (((hi - lo) * frac + 32768u) >> 16);
+    return (uint16_t)((v > 65535u) ? 65535u : v);
+}
+
+/*
+ * Build a 256-knot uniform MPCC_OGAM PWL LUT scaling wire-format ST.2084 PQ
+ * inputs from the 203-nit ITU-R BT.2408 baseline to ref_white_nits:
+ * - ref_white_nits == 203: exact identity (out->is_identity = true -> BYPASS).
+ * - ref_white_nits < 203: monotonic linear luminance scaling PQ((W/203)*PQ^-1(p)).
+ * - ref_white_nits > 203: exact linear scaling over [0..203 nits] (203 -> W),
+ *   followed by a C1 hyperbolic soft highlight shoulder converging smoothly to
+ *   peak_nits (or 10,000 nits) and identity above peak_nits.
+ */
+static inline dcn41_gamma_status_t dcn41_gamma_build_hdr_pq_scale_pwl(
+    uint32_t ref_white_nits, uint32_t peak_nits, dcn41_gamma_pwl_t *out) {
+    static const int32_t kPqKnotToLog2Q16[257] = {
+         -2097152,  -1603565,  -1487440,  -1416901,  -1365276,  -1324146,  -1289731,  -1259999,
+         -1233730,  -1210128,  -1188648,  -1168898,  -1150588,  -1133494,  -1117444,  -1102298,
+         -1087945,  -1074291,  -1061261,  -1048790,  -1036822,  -1025312,  -1014217,  -1003503,
+          -993139,   -983097,   -973353,   -963885,   -954676,   -945706,   -936961,   -928426,
+          -920089,   -911938,   -903962,   -896153,   -888499,   -880995,   -873631,   -866401,
+          -859298,   -852316,   -845450,   -838695,   -832045,   -825496,   -819044,   -812684,
+          -806413,   -800228,   -794124,   -788099,   -782150,   -776274,   -770468,   -764731,
+          -759058,   -753449,   -747900,   -742411,   -736978,   -731601,   -726277,   -721005,
+          -715782,   -710608,   -705481,   -700400,   -695363,   -690369,   -685416,   -680504,
+          -675632,   -670797,   -666000,   -661239,   -656513,   -651821,   -647163,   -642537,
+          -637942,   -633379,   -628845,   -624341,   -619865,   -615416,   -610995,   -606600,
+          -602231,   -597887,   -593568,   -589273,   -585001,   -580751,   -576524,   -572319,
+          -568135,   -563972,   -559829,   -555706,   -551602,   -547517,   -543451,   -539402,
+          -535372,   -531359,   -527362,   -523382,   -519418,   -515470,   -511538,   -507621,
+          -503718,   -499830,   -495956,   -492096,   -488249,   -484415,   -480595,   -476787,
+          -472992,   -469208,   -465437,   -461677,   -457929,   -454191,   -450465,   -446749,
+          -443043,   -439348,   -435662,   -431987,   -428320,   -424663,   -421015,   -417376,
+          -413746,   -410124,   -406510,   -402905,   -399307,   -395717,   -392135,   -388560,
+          -384992,   -381431,   -377877,   -374330,   -370789,   -367254,   -363726,   -360204,
+          -356687,   -353176,   -349671,   -346172,   -342677,   -339188,   -335704,   -332224,
+          -328749,   -325279,   -321814,   -318352,   -314895,   -311442,   -307992,   -304547,
+          -301105,   -297667,   -294232,   -290800,   -287372,   -283946,   -280524,   -277104,
+          -273687,   -270273,   -266861,   -263451,   -260044,   -256638,   -253235,   -249834,
+          -246435,   -243037,   -239641,   -236246,   -232852,   -229460,   -226069,   -222680,
+          -219291,   -215903,   -212515,   -209129,   -205743,   -202357,   -198972,   -195587,
+          -192202,   -188817,   -185433,   -182048,   -178663,   -175277,   -171891,   -168505,
+          -165118,   -161730,   -158342,   -154952,   -151562,   -148171,   -144778,   -141384,
+          -137989,   -134592,   -131194,   -127794,   -124392,   -120989,   -117584,   -114176,
+          -110767,   -107355,   -103941,   -100525,    -97106,    -93685,    -90261,    -86835,
+           -83405,    -79973,    -76537,    -73098,    -69657,    -66211,    -62763,    -59311,
+           -55855,    -52396,    -48933,    -45466,    -41995,    -38520,    -35041,    -31558,
+           -28070,    -24578,    -21081,    -17580,    -14074,    -10563,     -7047,     -3526,
+                0
+    };
+    if (out == NULL) {
+        return DCN41_GAMMA_ERR_NULL;
+    }
+    const uint32_t eff_rw = dcn41_hdr_refwhite_clamp(ref_white_nits);
+    out->start_sample16[0] = 0u;
+    out->start_sample16[1] = 0u;
+    out->start_sample16[2] = 0u;
+
+    if (eff_rw == DCN41_HDR_REFWHITE_DEFAULT_NITS) {
+        for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+            const uint16_t idv = (uint16_t)((((k + 1u) * 65535u) + 128u) >> 8);
+            out->base16[0][k] = idv;
+            out->base16[1][k] = idv;
+            out->base16[2][k] = idv;
+        }
+        out->src_channels = 1u;
+        out->src_count = DCN41_GAMMA_PWL_ENTRIES;
+        out->src_width = 16u;
+        dcn41_gamma_finalize_pwl(out, 2u);
+        out->is_identity = true;
+        return DCN41_GAMMA_OK;
+    }
+
+    const int32_t log2_rw = dcn41_hdr_log2_u32_q16(eff_rw);
+    const int32_t gain_log2 = log2_rw - DCN41_HDR_LOG2_203_Q16;
+
+    uint32_t shoulder_pP = 65535u;
+    uint32_t shoulder_q0 = DCN41_HDR_PQ_203_U16;
+    uint32_t shoulder_dp = 1u;
+    uint32_t shoulder_dq = 1u;
+    uint64_t shoulder_m0_q16 = 65536ull;
+    const bool use_shoulder = (eff_rw > DCN41_HDR_REFWHITE_DEFAULT_NITS);
+    if (use_shoulder) {
+        const uint32_t eff_peak =
+            (peak_nits > eff_rw && peak_nits <= DCN41_HDR_PEAK_DEFAULT_NITS)
+                ? peak_nits
+                : DCN41_HDR_PEAK_DEFAULT_NITS;
+        shoulder_q0 = (uint32_t)dcn41_hdr_log2_q16_to_pq16(log2_rw - DCN41_HDR_LOG2_10000_Q16);
+        shoulder_pP = (eff_peak >= DCN41_HDR_PEAK_DEFAULT_NITS)
+                          ? 65535u
+                          : (uint32_t)dcn41_hdr_log2_q16_to_pq16(
+                                dcn41_hdr_log2_u32_q16(eff_peak) - DCN41_HDR_LOG2_10000_Q16);
+        if (shoulder_pP <= shoulder_q0) {
+            shoulder_pP = 65535u;
+        }
+        const uint32_t y_a = (uint32_t)dcn41_hdr_log2_q16_to_pq16(kPqKnotToLog2Q16[148] + gain_log2);
+        const uint32_t y_b = (uint32_t)dcn41_hdr_log2_q16_to_pq16(kPqKnotToLog2Q16[149] + gain_log2);
+        const uint64_t s0_q16 = (y_b > y_a) ? ((uint64_t)(y_b - y_a) * 256ull) : 65536ull;
+        const uint64_t s0_clamped = (s0_q16 > 65536ull) ? s0_q16 : 65536ull;
+        shoulder_dp = (shoulder_pP > DCN41_HDR_PQ_203_U16) ? (shoulder_pP - DCN41_HDR_PQ_203_U16) : 1u;
+        shoulder_dq = (shoulder_pP > shoulder_q0) ? (shoulder_pP - shoulder_q0) : 1u;
+        const uint64_t m0 = (s0_clamped * (uint64_t)shoulder_dp + ((uint64_t)shoulder_dq / 2ull)) /
+                            (uint64_t)shoulder_dq;
+        shoulder_m0_q16 = (m0 > 65536ull) ? m0 : 65536ull;
+    }
+
+    uint16_t prev = 0u;
+    for (uint32_t k = 0u; k < DCN41_GAMMA_PWL_ENTRIES; ++k) {
+        const uint32_t knot = k + 1u; /* 1..256 -> p = knot / 256 */
+        const uint32_t p_u16 = (knot * 65535u + 128u) >> 8;
+        uint32_t v = 0u;
+        if (!use_shoulder || p_u16 <= DCN41_HDR_PQ_203_U16) {
+            v = (uint32_t)dcn41_hdr_log2_q16_to_pq16(kPqKnotToLog2Q16[knot] + gain_log2);
+        } else if (p_u16 >= shoulder_pP) {
+            v = p_u16;
+        } else {
+            const uint64_t t_q16 = (((uint64_t)(p_u16 - DCN41_HDR_PQ_203_U16)) << 16) /
+                                   (uint64_t)shoulder_dp;
+            const uint64_t num = shoulder_m0_q16 * t_q16;
+            const uint64_t den = 65536ull + (((shoulder_m0_q16 - 65536ull) * t_q16) >> 16);
+            uint64_t u_q16 = (den != 0ull) ? (num / den) : 65536ull;
+            if (u_q16 > 65536ull) {
+                u_q16 = 65536ull;
+            }
+            v = shoulder_q0 + (uint32_t)(((uint64_t)shoulder_dq * u_q16 + 32768ull) >> 16);
+            if (v > shoulder_pP) {
+                v = shoulder_pP;
+            }
+        }
+        if (v > 65535u) {
+            v = 65535u;
+        }
+        if (v < (uint32_t)prev) {
+            v = (uint32_t)prev;
+        }
+        prev = (uint16_t)v;
+        out->base16[0][k] = prev;
+        out->base16[1][k] = prev;
+        out->base16[2][k] = prev;
+    }
+
+    out->src_channels = 1u;
+    out->src_count = DCN41_GAMMA_PWL_ENTRIES;
+    out->src_width = 16u;
+    dcn41_gamma_finalize_pwl(out, 2u);
+    out->is_identity = false;
     return DCN41_GAMMA_OK;
 }
 

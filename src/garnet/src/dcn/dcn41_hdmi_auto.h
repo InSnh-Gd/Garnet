@@ -82,5 +82,9 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
                               bool wantHdr10,
                               const rdna4modeset::HdrMeta &hdrMeta,
                               bool *outHdrActive);
+bool autoSecondaryApplyHdrRefWhite(GarnetDriver *owner,
+                                   uint32_t displayIndex,
+                                   uint32_t effNits,
+                                   uint32_t peakNits);
 
 } // namespace rdna4dcn

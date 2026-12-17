@@ -756,9 +756,11 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             fHdrRequested = false;
             fHdrPayloadDirty = false;
             fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+            rdna4dcn::hdrRefWhiteNoteHeadState(0u, false, false, 0u, 0u);
+            __atomic_store_n(&fHdrRefWhiteNits, rdna4dcn::hdrRefWhiteEffectiveNits(0u), __ATOMIC_RELEASE);
             fHwCommittedHdrReq = false;
             fHwCommittedHdrMetaValid = false;
-            fHwCommittedHdrRefWhiteNits = 203u;
+            fHwCommittedHdrRefWhiteNits = rdna4dcn::hdrRefWhiteEffectiveNits(0u);
             fHwCommittedHdrMeta = fHdrMeta;
             fHdmiPrior.transport = rdna4hdmi::HdmiTransport::None;
             fHdmiPrior.pixelEncoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
