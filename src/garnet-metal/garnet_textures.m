@@ -2242,6 +2242,19 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
     return NO;
 }
 
+/* Informal descriptor contract for macOS 26 MTLTextureViewDescriptor so
+ * min_darwin_kernel=24 builds never hard-link OBJC_CLASS_$_MTLTextureViewDescriptor. */
+@protocol GarnetMTLTextureViewDescriptor <NSObject>
+@optional
+@property (readonly, nonatomic) MTLPixelFormat pixelFormat;
+@property (readonly, nonatomic) MTLTextureType textureType;
+@property (readonly, nonatomic) NSRange levelRange;
+@property (readonly, nonatomic) NSRange sliceRange;
+@property (readonly, nonatomic) NSRange levels;
+@property (readonly, nonatomic) NSRange slices;
+@property (readonly, nonatomic) MTLTextureSwizzleChannels swizzle;
+@end
+
 @implementation RDNA4Texture
 
 + (void)load {
@@ -3644,6 +3657,33 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
                                          levels:(NSRange)levelRange slices:(NSRange)sliceRange {
     return [self newTextureViewWithPixelFormat:pf textureType:tt levels:levelRange slices:sliceRange
                                        swizzle:MTLTextureSwizzleChannelsDefault];
+}
+
+/* macOS 26 MTLTextureViewDescriptor initializes pixelFormat=RGBA8Unorm(70),
+ * textureType=2D, levelRange={0,1}, sliceRange={0,1}, swizzle=Default (no 0-inherit sentinels).
+ * Accepts id to avoid hard-linking MTLTextureViewDescriptor on macOS 15; ARC new* family
+ * returns +1 retained, non-autoreleased ownership matching newTextureViewWithPixelFormat:. */
+- (id<MTLTexture>)newTextureViewWithDescriptor:(id)descriptor {
+    if (!descriptor || ![descriptor respondsToSelector:@selector(pixelFormat)]) {
+        return nil;
+    }
+    id<GarnetMTLTextureViewDescriptor> vd = (id<GarnetMTLTextureViewDescriptor>)descriptor;
+    const MTLPixelFormat pf = [vd pixelFormat];
+    const MTLTextureType tt = [vd respondsToSelector:@selector(textureType)]
+        ? [vd textureType] : _tt;
+    const NSRange levelRange = [vd respondsToSelector:@selector(levelRange)]
+        ? [vd levelRange]
+        : ([vd respondsToSelector:@selector(levels)] ? [vd levels] : NSMakeRange(0u, _mips));
+    const NSRange sliceRange = [vd respondsToSelector:@selector(sliceRange)]
+        ? [vd sliceRange]
+        : ([vd respondsToSelector:@selector(slices)] ? [vd slices] : NSMakeRange(0u, _arr));
+    const MTLTextureSwizzleChannels swizzle = [vd respondsToSelector:@selector(swizzle)]
+        ? [vd swizzle] : MTLTextureSwizzleChannelsDefault;
+    return [self newTextureViewWithPixelFormat:pf
+                                   textureType:tt
+                                        levels:levelRange
+                                        slices:sliceRange
+                                       swizzle:swizzle];
 }
 
 static VkImageAspectFlags gm_tex_single_copy_aspect(RDNA4Texture *tex, const RDNA4Fmt *f) {
