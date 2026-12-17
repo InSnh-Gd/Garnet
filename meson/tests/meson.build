@@ -440,6 +440,16 @@ emu_topology_matrix_test = executable(
 )
 test('emu-rdna4-topology-matrix', emu_topology_matrix_test, suite: ['host', 'emu'])
 
+emu_qemu_device_test = executable(
+  'garnet-emu-qemu-device-test',
+  files('../../tools/emu/qemu/test_qemu_device.c'),
+  include_directories: [inc_emu_rdna4, inc_emu_qemu, inc_dcn41],
+  c_args: emu_rdna4_c_args + ['-DGARNET_QEMU_CI_MOCK'],
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_qemu_mock_lib, emu_rdna4_lib],
+)
+test('emu-qemu-device', emu_qemu_device_test, suite: ['host', 'emu', 'qemu'])
+
 # ---------------------------------------------------------------------------
 # 11. src/garnet/v030 & v030_kern_wire_test
 # ---------------------------------------------------------------------------
@@ -592,3 +602,43 @@ if has_vk_video_headers
   )
   test('va-gva', va_gva_test, suite: ['host', 'va-gva'])
 endif
+
+# ---------------------------------------------------------------------------
+# 13. src/garnet-metal/pm4 (GFX12 PM4 fast-path builders)
+# ---------------------------------------------------------------------------
+pm4_host_c_args = garnet_host_test_c_args + ['-D_GNU_SOURCE', '-D_DARWIN_C_SOURCE']
+
+pm4_core_lib = static_library(
+  'garnet_metal_pm4_test',
+  files(
+    '../../src/garnet-metal/pm4/gm_pm4_shader_cache.c',
+    '../../src/garnet-metal/pm4/gm_pm4_compute.c',
+    '../../src/garnet-metal/pm4/gm_pm4_ws2d.c',
+    '../../src/garnet-metal/pm4/gm_pm4_blit.c',
+    '../../src/garnet-metal/pm4/gm_pm4_gfx3d.c',
+  ),
+  include_directories: [inc_garnet_metal, inc_garnet_src],
+  c_args: pm4_host_c_args,
+)
+
+pm4_blit_test = executable(
+  'garnet-pm4-blit-test',
+  files('../../src/garnet-metal/tests/test_pm4_blit.c'),
+  include_directories: [inc_garnet_metal, inc_garnet_src],
+  c_args: pm4_host_c_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [pm4_core_lib],
+  dependencies: [dep_m, dep_dl, dep_threads],
+)
+test('pm4-blit', pm4_blit_test, suite: ['host', 'metal', 'pm4'])
+
+pm4_gfx3d_test = executable(
+  'garnet-pm4-gfx3d-test',
+  files('../../src/garnet-metal/tests/test_pm4_gfx3d.c'),
+  include_directories: [inc_garnet_metal, inc_garnet_src],
+  c_args: pm4_host_c_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [pm4_core_lib],
+  dependencies: [dep_m, dep_dl, dep_threads],
+)
+test('pm4-gfx3d', pm4_gfx3d_test, suite: ['host', 'metal', 'pm4'])
