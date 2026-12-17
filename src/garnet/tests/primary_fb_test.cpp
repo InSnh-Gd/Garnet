@@ -2317,6 +2317,17 @@ int main() {
 		       scRot.maxVerticalPixels == kScalerMaxRotatedDimension,
 		       "ScalerInfoSpec advertises kScalerFeatureRotate with symmetric 7680 portrait bounds");
 
+		// IOFBProbeOptions (kIOFBSetTransform = 0x400): enabled iff scaler is published with kScalerFeatureRotate.
+		expect(kProbeOptionSetTransform == 0x00000400u,
+		       "kProbeOptionSetTransform matches IOGraphics kIOFBSetTransform bit 10 (0x400)");
+		expect(probe_options_for_scaler(true, scRot.scalerFeatures) == kProbeOptionSetTransform,
+		       "probe_options_for_scaler advertises kIOFBSetTransform when publishScaler=true and allowRotate=true");
+		expect(probe_options_for_scaler(true, scNoRot.scalerFeatures) == 0u,
+		       "probe_options_for_scaler returns 0 when allowRotate=false");
+		expect(probe_options_for_scaler(false, scRot.scalerFeatures) == 0u &&
+		       probe_options_for_scaler(false, scNoRot.scalerFeatures) == 0u,
+		       "probe_options_for_scaler fails closed to 0 when publishScaler=false");
+
 		// DetailedTimingCandidate 4-way rotation across diverse arbitrary resolutions (zero hardcoding).
 		struct ResCase { uint32_t w; uint32_t h; uint32_t hz; };
 		const ResCase cases[] = {

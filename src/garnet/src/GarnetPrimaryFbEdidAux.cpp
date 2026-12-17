@@ -811,6 +811,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
                   "IODisplayScalerInformation maxHorizontalPixels offset drift");
     static_assert(__builtin_offsetof(IODisplayScalerInformation, maxVerticalPixels) == 0x18u,
                   "IODisplayScalerInformation maxVerticalPixels offset drift");
+    uint32_t probeOpts = 0u;
     if (publishScaler) {
         IODisplayScalerInformation si {};
         bzero(&si, sizeof(si));
@@ -824,8 +825,14 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
             setProperty(kIOFBScalerInfoKey, sd);
             sd->release();
         }
+        probeOpts = rdna4fbprimary::probe_options_for_scaler(true, ss.scalerFeatures);
     } else {
         removeProperty(kIOFBScalerInfoKey);
+    }
+    if (probeOpts != 0u) {
+        setProperty("IOFBProbeOptions", static_cast<uint64_t>(probeOpts), 32);
+    } else {
+        removeProperty("IOFBProbeOptions");
     }
 }
 

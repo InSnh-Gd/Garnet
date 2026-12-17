@@ -28,6 +28,7 @@ constexpr uint32_t kScalerMaxRotatedDimension = 7680u;
 constexpr uint32_t kScalerFeatureUpSample     = 0x00000002u; // kIOScaleCanUpSamplePixels
 constexpr uint32_t kScalerFeatureDownSample   = 0x00000004u; // kIOScaleCanDownSamplePixels
 constexpr uint32_t kScalerFeatureRotate       = 0x00000020u; // kIOScaleCanRotate
+constexpr uint32_t kProbeOptionSetTransform   = 0x00000400u; // kIOFBSetTransform (IOFBProbeOptions bit 10)
 
 // IOGraphics display transform / VRR attribute selectors and 4-way rotation flags.
 constexpr uint32_t kFbAttrTransform = 0x7472666du; // 'trfm' (kIOFBTransformAttribute)
@@ -139,6 +140,12 @@ constexpr ScalerInfoSpec buildScalerInfoSpec(bool fullBar = true,
 		maxW,
 		maxH,
 	};
+}
+
+constexpr uint32_t probe_options_for_scaler(bool publishScaler, uint32_t scalerFeatures) {
+	return (publishScaler && ((scalerFeatures & kScalerFeatureRotate) != 0u))
+	           ? kProbeOptionSetTransform
+	           : 0u;
 }
 
 // Small-BAR (<= 256 MiB BAR0, ReBAR OFF) has limited visible VRAM for scanout slots,
