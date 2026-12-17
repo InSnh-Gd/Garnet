@@ -292,10 +292,12 @@ void test_kernel_hardening_contracts(const std::string &root) {
 
     // Multi-display DPMS UCLK unpin + VCN/escape-hatch/awake guards + default sleep safeguards.
     expect(pfb.find("autoSecondaryIsActive()") != std::string::npos &&
-           pfb.find("dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive,") != std::string::npos &&
+           pfb.find("autoSecondaryScanoutLit()") != std::string::npos &&
+           pfb.find("dpms_may_unpin_uclk(fDpmsBlanked, secondaryLit,") != std::string::npos &&
+           drv.find("autoSecondaryScanoutLit()") != std::string::npos &&
            pfb.find("amdgpu::vcn5::is_active(") != std::string::npos &&
            pfb.find("\"primaryfb-dpms-unpin\", true") != std::string::npos,
-           "GarnetPrimaryFramebuffer guards DPMS UCLK unpin against secondary, VCN, force-pin, and sleep");
+           "GarnetPrimaryFramebuffer and GarnetDriver guard DPMS UCLK unpin and RunPM via autoSecondaryScanoutLit while preserving autoSecondaryIsActive");
     expect(drv.find("kIOPMPreventSystemSleep") != std::string::npos &&
            accel.find("kIOPMPreventSystemSleep") != std::string::npos,
            "Default garnet-s3=0 system-sleep safeguards remain intact");

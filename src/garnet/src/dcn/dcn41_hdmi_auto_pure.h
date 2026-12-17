@@ -2951,4 +2951,124 @@ struct DualDisplayStateMachine {
 		return isFrl ? "HDMI-FRL" : "HDMI";
 	}
 
+	// Secondary scanout-lit state tracking for dual-display DPMS UCLK unpin and RunPM.
+	// Separate from autoSecondaryIsActive() (which tracks pipe/CRB ownership for DET0,
+	// FAMS2, and DSC/ODM), a secondary slot drops out of scanout-lit only once live flips
+	// are retired AND HUBP_BLANK_EN is asserted and drained (never via audio state).
+	// On unblank or hotplug, the slot marks lit and re-pins UCLK strictly before clearing
+	// HUBP_BLANK_EN.
+	static constexpr uint32_t kMaxSecondaryScanoutSlots = 4u;
+
+	struct SecondaryScanoutSlot {
+		bool active { false };
+		bool flipsRetired { false };
+		bool hubpBlanked { false };
+		bool unblankPending { false };
+		bool prevFlipsRetired { false };
+		bool prevHubpBlanked { false };
+	};
+
+	constexpr bool secondary_slot_scanout_lit(const SecondaryScanoutSlot &slot) {
+		return slot.active && (slot.unblankPending || !(slot.flipsRetired && slot.hubpBlanked));
+	}
+
+	struct SecondaryScanoutTracker {
+		bool s3Suspended { false };
+		bool probing { false };
+		bool teardownInProgress { false };
+		SecondaryScanoutSlot slots[kMaxSecondaryScanoutSlots] {};
+
+		void reset() {
+			s3Suspended = false;
+			probing = false;
+			teardownInProgress = false;
+			for (uint32_t i = 0u; i < kMaxSecondaryScanoutSlots; ++i) {
+				slots[i] = SecondaryScanoutSlot {};
+			}
+		}
+
+		void set_slot_active(uint32_t slotIdx) {
+			if (slotIdx >= kMaxSecondaryScanoutSlots) return;
+			slots[slotIdx] = SecondaryScanoutSlot {};
+			slots[slotIdx].active = true;
+		}
+
+		void clear_slot(uint32_t slotIdx) {
+			if (slotIdx >= kMaxSecondaryScanoutSlots) return;
+			slots[slotIdx] = SecondaryScanoutSlot {};
+		}
+
+		// Marks slot scanout-lit strictly BEFORE UCLK re-pin and HUBP_BLANK_EN clear
+		// so concurrent DPMS UCLK unpin or RunPM suspend cannot race ahead of unblank.
+		bool begin_unblank(uint32_t slotIdx) {
+			if (slotIdx >= kMaxSecondaryScanoutSlots || !slots[slotIdx].active) return false;
+			SecondaryScanoutSlot &sl = slots[slotIdx];
+			sl.prevFlipsRetired = sl.flipsRetired;
+			sl.prevHubpBlanked = sl.hubpBlanked;
+			sl.unblankPending = true;
+			sl.flipsRetired = false;
+			sl.hubpBlanked = false;
+			return true;
+		}
+
+		void finish_unblank(uint32_t slotIdx, bool ok) {
+			if (slotIdx >= kMaxSecondaryScanoutSlots || !slots[slotIdx].active) return;
+			SecondaryScanoutSlot &sl = slots[slotIdx];
+			sl.unblankPending = false;
+			if (ok) {
+				sl.flipsRetired = false;
+				sl.hubpBlanked = false;
+				sl.prevFlipsRetired = false;
+				sl.prevHubpBlanked = false;
+			} else {
+				sl.flipsRetired = sl.prevFlipsRetired;
+				sl.hubpBlanked = sl.prevHubpBlanked;
+			}
+		}
+
+		// Called strictly after flip retirement and HUBP_BLANK_EN drain finish and
+		// display lease is released. Fails closed (stays lit) unless both succeeded.
+		void record_blank_result(uint32_t slotIdx, bool flipsRetired, bool hubpBlankedOk) {
+			if (slotIdx >= kMaxSecondaryScanoutSlots || !slots[slotIdx].active) return;
+			SecondaryScanoutSlot &sl = slots[slotIdx];
+			sl.unblankPending = false;
+			if (flipsRetired && hubpBlankedOk) {
+				sl.flipsRetired = true;
+				sl.hubpBlanked = true;
+			} else {
+				sl.flipsRetired = false;
+				sl.hubpBlanked = false;
+			}
+		}
+
+		bool any_active() const {
+			if (s3Suspended) return false;
+			if (probing || teardownInProgress) return true;
+			for (uint32_t i = 0u; i < kMaxSecondaryScanoutSlots; ++i) {
+				if (slots[i].active) return true;
+			}
+			return false;
+		}
+
+		bool any_scanout_lit() const {
+			if (s3Suspended) return false;
+			if (probing || teardownInProgress) return true;
+			for (uint32_t i = 0u; i < kMaxSecondaryScanoutSlots; ++i) {
+				if (secondary_slot_scanout_lit(slots[i])) return true;
+			}
+			return false;
+		}
+	};
+
+	// UCLK pin + GPU wake must succeed strictly before clearing secondary HUBP_BLANK_EN.
+	constexpr bool secondary_unblank_requires_uclk_pin(bool slotActive) {
+		return slotActive;
+	}
+
+	// RunPM runtime-suspend fails closed whenever primary is active or any secondary
+	// OTG/link is still unblanked (scanout-lit).
+	constexpr bool runpm_may_suspend_displays(bool primaryActive, bool secondaryScanoutLit) {
+		return !primaryActive && !secondaryScanoutLit;
+	}
+
 } // namespace rdna4hdmiauto

@@ -401,7 +401,8 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
 
     // 1. Pin UCLK strictly outside any display lease so SmuSeq never nests inside rdna4_display_txn.
     auto *dev = driver->deviceContext();
-    if (dev && dev->smuOnline && fUclkFloor != UclkFloor::Pinned) {
+    if (dev && dev->smuOnline &&
+        (fUclkFloor != UclkFloor::Pinned || amdgpu::smu_uclk_is_unpinned(*dev))) {
         if (!pinUclkForModesetLocked(driver)) {
             IOLockUnlock(fFbLock);
             return false;
@@ -413,6 +414,14 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
         disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/false);
     }
     ++fUclkWatchGeneration;
+
+    // secondarySegs == 0u: UCLK re-pin and FAMS2 disarm only (used before unblanking a
+    // secondary plane whose DET segments are already allocated, even while primary is blanked).
+    if (secondarySegs == 0u) {
+        IOLockUnlock(fFbLock);
+        syncUclkWatchdog();
+        return true;
+    }
 
     // 2b. Disarm active primary VRR before shrinking DET or activating a secondary display head
     //     so multi-head CRB/DET updates never race extended VRR vtotal or corrupt secondary bringup.
@@ -521,25 +530,37 @@ void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *drive
     }
 
     bool reoptimized = false;
+    bool notifyDriverPm = false;
+    bool dpmsBlankedSnap = false;
     IOLockLock(fFbLock);
-    if (fPci && fDriverReady && !fDpmsBlanked &&
+    if (fPci && fDriverReady &&
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
-        !garnet_primary_fb_transitions_blocked() &&
-        !rdna4dcn::autoSecondaryIsActive()) {
-        if (rdna4hdmiauto::should_rearm_primary_vrr_after_secondary(
-                /*secondaryActive=*/false, fVrr.active, fVrr.caps.supported,
-                rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm))) {
-            rdna4edidmodes::DetailedTiming curTiming {};
-            if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
-                syncAudioAndVrrLocked(driver, curTiming);
+        !garnet_primary_fb_transitions_blocked()) {
+        dpmsBlankedSnap = fDpmsBlanked;
+        notifyDriverPm = true;
+        if (fDpmsBlanked) {
+            // Re-evaluate DPMS UCLK unpin once secondary scanout finishes blanking or unplugs.
+            updateUclkPolicyLocked(driver);
+            reoptimized = true;
+        } else if (!rdna4dcn::autoSecondaryIsActive()) {
+            if (rdna4hdmiauto::should_rearm_primary_vrr_after_secondary(
+                    /*secondaryActive=*/false, fVrr.active, fVrr.caps.supported,
+                    rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm))) {
+                rdna4edidmodes::DetailedTiming curTiming {};
+                if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+                    syncAudioAndVrrLocked(driver, curTiming);
+                }
             }
+            fDet0Expanded = false;
+            optimizeDet0AndUclkLocked(driver);
+            reoptimized = true;
         }
-        fDet0Expanded = false;
-        optimizeDet0AndUclkLocked(driver);
-        reoptimized = true;
     }
     IOLockUnlock(fFbLock);
 
+    if (notifyDriverPm) {
+        driver->notePrimaryDisplayActive(!dpmsBlankedSnap);
+    }
     if (reoptimized) {
         syncUclkWatchdog();
     }
@@ -628,10 +649,15 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     if (!dev || !dev->smuOnline) return;
 
     const bool secondaryActive = rdna4dcn::autoSecondaryIsActive();
+    const bool secondaryLit = rdna4dcn::autoSecondaryScanoutLit();
     const bool vcnActive = (driver->bringupContext() != nullptr) &&
                            amdgpu::vcn5::is_active(*driver->bringupContext());
-    if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive,
+    if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryLit,
                                       fDpmsAllowed, fUclkForcePin, vcnActive)) {
+        if (fUclkFloor == UclkFloor::MayBeLowered && !fUclkPinned &&
+            amdgpu::smu_uclk_is_unpinned(*dev)) {
+            return;
+        }
         PrimaryUclkPstateCtx pctx {
             driver, &fActiveOutput, getRegistryEntryID(),
             fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-dpms-unpin", true

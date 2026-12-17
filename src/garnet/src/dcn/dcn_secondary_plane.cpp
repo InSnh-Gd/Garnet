@@ -6,6 +6,7 @@
 #include "dcn_secondary_plane.h"
 #include "dcn_internal.hpp"
 #include "dcn41_dml21_soc.h"
+#include "dcn41_hdmi_auto.h"
 #include "dcn41_hdmi_auto_pure.h"
 #include "../amd/native_disp.h"
 
@@ -469,25 +470,25 @@ bool setSecondaryPlanePower(GarnetDriver *owner, uint32_t displayIndex, bool on)
 	}
 	if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
 	if (!info.active) return false;
-	(void)owner;
 
+	bool flipsRetired = false;
 	if (!on) {
 		rdna4disp_on_secondary_dpms_off(displayIndex);
+		flipsRetired = true;
+	} else {
+		// Re-pin UCLK and wake RunPM strictly outside display leases BEFORE clearing HUBP_BLANK_EN.
+		if (!autoSecondaryBeforePlaneUnblank(owner, displayIndex)) {
+			return false;
+		}
 	}
 
-	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) {
-		if (!on) {
-			if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
-			if (gSecSlots[displayIndex - 1u].info.active &&
-			    gSecSlots[displayIndex - 1u].info.pipe == info.pipe) {
-				gSecSlots[displayIndex - 1u].info.blanked = prevBlanked;
-			}
-			if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
+	bool ok = false;
+	{
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		if (txn.ok) {
+			ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on, info.partnerPipe);
 		}
-		return false;
 	}
-	const bool ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on, info.partnerPipe);
 	if (ok || !on) {
 		if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
 		if (gSecSlots[displayIndex - 1u].info.active &&
@@ -496,6 +497,9 @@ bool setSecondaryPlanePower(GarnetDriver *owner, uint32_t displayIndex, bool on)
 		}
 		if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
 	}
+	// Notify secondary scanout-lit state & trigger async UCLK/RunPM recompute strictly outside
+	// display lease and plane lock.
+	autoSecondaryOnPlanePowerDone(owner, displayIndex, on, flipsRetired, ok);
 	return ok;
 }
 

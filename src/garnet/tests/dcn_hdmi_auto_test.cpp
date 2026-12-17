@@ -1,6 +1,7 @@
 // Host unit tests for automatic DP + HDMI dual-display policy, EDID/CTA/SCDC
 // mode negotiation, dynamic CRB/DET dual-pipe arbitration, parameterized HDMI
 // DPMS/HPD/S3 state machine, and primary-DP isolation on every failure path.
+#include "amd/garnet_s3_driver_pure.h"
 #include "dcn/dcn41_hdmi_auto_pure.h"
 #include "dcn/dispread_flow.h"
 #include "dcn41_allow_ranges.h"
@@ -2690,6 +2691,104 @@ void test_primary_hotplug_secondary_isolation_and_otg_reset() {
 	}
 }
 
+void test_secondary_scanout_lit_dpms_and_runpm() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Single-display (no secondary active): DPMS blank immediately allows UCLK unpin & RunPM.
+	SecondaryScanoutTracker tr {};
+	expect(!tr.any_active() && !tr.any_scanout_lit(),
+	       "empty SecondaryScanoutTracker reports neither active nor scanout-lit");
+	expect(garnets3::dpms_may_unpin_uclk(/*primaryBlanked=*/true, tr.any_scanout_lit()) &&
+	       garnets3::gpu_active_display_count(/*primaryActive=*/false, tr.any_scanout_lit()) == 0u &&
+	       runpm_may_suspend_displays(/*primaryActive=*/false, tr.any_scanout_lit()),
+	       "single-display DPMS blank unpins UCLK and allows RunPM");
+
+	// 2. Dual-display DPMS blank (primary blanks FIRST, then secondary retires flips + asserts HUBP_BLANK_EN):
+	tr.set_slot_active(0u);
+	expect(tr.any_active() && tr.any_scanout_lit(),
+	       "newly brought-up secondary slot is both active and scanout-lit");
+
+	// Primary blanks while secondary is still scanning out (or audio stopped without HUBP_BLANK_EN).
+	expect(!garnets3::dpms_may_unpin_uclk(/*primaryBlanked=*/true, tr.any_scanout_lit()) &&
+	       garnets3::gpu_active_display_count(/*primaryActive=*/false, tr.any_scanout_lit()) == 1u &&
+	       !runpm_may_suspend_displays(/*primaryActive=*/false, tr.any_scanout_lit()),
+	       "unblanked secondary keeps UCLK pinned and refuses RunPM even when primary is blanked");
+
+	// Fail closed if flips retired without HUBP_BLANK_EN or HUBP_BLANK_EN without flip retirement.
+	tr.record_blank_result(0u, /*flipsRetired=*/true, /*hubpBlankedOk=*/false);
+	expect(tr.any_active() && tr.any_scanout_lit() &&
+	       !garnets3::dpms_may_unpin_uclk(true, tr.any_scanout_lit()),
+	       "failed HUBP_BLANK_EN keeps secondary scanout-lit fail-closed");
+	tr.record_blank_result(0u, /*flipsRetired=*/false, /*hubpBlankedOk=*/true);
+	expect(tr.any_active() && tr.any_scanout_lit() &&
+	       !garnets3::dpms_may_unpin_uclk(true, tr.any_scanout_lit()),
+	       "unretired flips keep secondary scanout-lit fail-closed");
+
+	// Both flips retired AND HUBP_BLANK_EN drained -> scanout_lit drops false while any_active() stays true!
+	tr.record_blank_result(0u, /*flipsRetired=*/true, /*hubpBlankedOk=*/true);
+	expect(tr.any_active() && !tr.any_scanout_lit(),
+	       "completed secondary DPMS blank clears scanout-lit while keeping pipe ownership active");
+	expect(garnets3::dpms_may_unpin_uclk(/*primaryBlanked=*/true, tr.any_scanout_lit()) &&
+	       garnets3::gpu_active_display_count(/*primaryActive=*/false, tr.any_scanout_lit()) == 0u &&
+	       runpm_may_suspend_displays(/*primaryActive=*/false, tr.any_scanout_lit()),
+	       "dual-display DPMS blank unpins UCLK and clears RunPM display-active once secondary HUBP blank completes");
+
+	// 3. Reverse transition: secondary wakes FIRST while primary remains DPMS-blanked.
+	//    Order: begin_unblank() -> scanout_lit=true (RunPM refused, UCLK pin required) -> pin UCLK -> clear HUBP_BLANK_EN -> finish_unblank().
+	expect(secondary_unblank_requires_uclk_pin(tr.slots[0].active),
+	       "secondary unblank requires UCLK re-pin before clearing HUBP_BLANK_EN");
+	expect(tr.begin_unblank(0u), "begin_unblank succeeds on active blanked slot");
+	expect(tr.any_scanout_lit() &&
+	       !garnets3::dpms_may_unpin_uclk(/*primaryBlanked=*/true, tr.any_scanout_lit()) &&
+	       garnets3::gpu_active_display_count(/*primaryActive=*/false, tr.any_scanout_lit()) == 1u &&
+	       !runpm_may_suspend_displays(/*primaryActive=*/false, tr.any_scanout_lit()),
+	       "begin_unblank immediately marks slot lit and blocks DPMS UCLK unpin / RunPM before HUBP unblanks");
+
+	// Failed UCLK pin or failed HUBP unblank rolls back cleanly to blanked state.
+	tr.finish_unblank(0u, /*ok=*/false);
+	expect(tr.any_active() && !tr.any_scanout_lit(),
+	       "failed secondary unblank restores prior blanked scanout state");
+
+	// Successful secondary unblank keeps slot lit after finish_unblank(true).
+	expect(tr.begin_unblank(0u), "retry begin_unblank succeeds");
+	tr.finish_unblank(0u, /*ok=*/true);
+	expect(tr.any_active() && tr.any_scanout_lit() &&
+	       !garnets3::dpms_may_unpin_uclk(true, tr.any_scanout_lit()),
+	       "completed secondary unblank stays scanout-lit");
+
+	// 4. Triple-display DPMS & hotplug: blanking slot 0 while slot 1 stays unblanked keeps scanout-lit true.
+	tr.set_slot_active(1u);
+	tr.record_blank_result(0u, true, true);
+	expect(tr.any_scanout_lit() &&
+	       !runpm_may_suspend_displays(false, tr.any_scanout_lit()) &&
+	       !garnets3::dpms_may_unpin_uclk(true, tr.any_scanout_lit()),
+	       "one remaining unblanked secondary slot keeps UCLK pinned and refuses RunPM");
+	tr.record_blank_result(1u, true, true);
+	expect(tr.any_active() && !tr.any_scanout_lit() &&
+	       garnets3::dpms_may_unpin_uclk(true, tr.any_scanout_lit()),
+	       "blanking all active secondary slots clears scanout-lit");
+
+	// Hotplug probe or active teardown while displays are blank immediately fails closed (scanout-lit = true).
+	tr.probing = true;
+	expect(tr.any_scanout_lit() && !runpm_may_suspend_displays(false, tr.any_scanout_lit()),
+	       "secondary hotplug probe immediately marks scanout-lit and refuses RunPM");
+	tr.probing = false;
+	tr.teardownInProgress = true;
+	expect(tr.any_scanout_lit() && !runpm_may_suspend_displays(false, tr.any_scanout_lit()),
+	       "in-progress secondary teardown fails closed on DPMS UCLK unpin and RunPM");
+	tr.teardownInProgress = false;
+	tr.clear_slot(0u);
+	tr.clear_slot(1u);
+	expect(!tr.any_active() && !tr.any_scanout_lit(),
+	       "clearing all secondary slots leaves tracker inactive and unlit");
+
+	// 5. S3 suspend clears both active and scanout-lit.
+	tr.set_slot_active(0u);
+	tr.s3Suspended = true;
+	expect(!tr.any_active() && !tr.any_scanout_lit(),
+	       "S3 suspend suppresses secondary active and scanout-lit predicates");
+}
+
 } // namespace
 
 int main() {
@@ -2705,6 +2804,7 @@ int main() {
 	test_primary_cold_routes_pcon_and_dp_plus_fallback();
 	test_multiblock_hfeeodb_hfscdb_and_eddc_i2c();
 	test_primary_hotplug_secondary_isolation_and_otg_reset();
+	test_secondary_scanout_lit_dpms_and_runpm();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

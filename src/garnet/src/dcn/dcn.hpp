@@ -181,6 +181,7 @@ void autoSecondarySuspendForS3(GarnetDriver *drv);
 void autoSecondaryPrepareShutdown(GarnetDriver *drv, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *drv);
 bool autoSecondaryIsActive();
+bool autoSecondaryScanoutLit();
 uint32_t autoSecondaryOwnedHpdMask();
 void autoSecondaryOwnedResourceMasks(uint32_t *hpdMask,
                                      uint32_t *digMask,
