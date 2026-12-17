@@ -46,7 +46,30 @@
 - **Process-wide import budget & staging spill**: `garnet_vt_import` enforces a `768 MiB` process-wide cap (`GARNET_VT_PROCESS_IMPORT_BUDGET`) with cross-session LRU eviction, single-retry OOM self-reclaim (covering `-ENOMEM` mapped to `VK_ERROR_INVALID_EXTERNAL_HANDLE`), and staging spill from cached GTT to visible VRAM.
 - **Fail-closed pre-submit DPB invalidation**: All three decode frontends (`garnet_vt_engine.c`, `garnet_vt_decoder.c`, `GarnetMediaExtDecoder.m`) inspect failed pre-submit frames across H.264, HEVC, VP9, and AV1. Failures on DPB-mutating frames reset DPB state so decode resyncs cleanly at the next IDR/keyframe; failures on non-reference or non-VCL units leave DPB intact.
 
+## 4. AppleGVA HEVC Long-Term Reference SPS Synthesis Layout (macOS 26)
+
+- **Status**: Accepted (offline verified; live HEVC LTR conformance stream check pending hardware run)
+- **Date**: 2026-12-17
+- **Repos**: `Garnet` (`src/garnet-va-gva/garnet_va_gva_parameters.c`, `src/garnet-va-gva/tests/test-va-gva.c`)
+
+### Context & Verification Evidence
+- AppleGVA passes parsed HEVC sequence and picture parameter records to `GarnetVADriver.bundle` instead of raw VPS/SPS/PPS NAL units. `garnet_avd_hevc_headers()` reconstructs Annex-B headers for RADV Vulkan Video, and previously rejected any stream with `long_term_ref_pics_present_flag` set at SPS record offset `0x8dd8`.
+- Read-only disassembly of `/System/Library/PrivateFrameworks/AppleGVA.framework/Versions/A/AppleGVA` on macOS 26.7.2 confirmed the exact layout written by the HEVC SPS parser (`__text+0xb239c..0xb259a`) and read by the HEVC slice-header parser (`__text+0xb5a5a..0xb5c76`):
+  - `+0x0e34` (`uint32_t`): `log2_max_pic_order_cnt_lsb_minus4` (`0..12`; POC LSB bit width is `value + 4`).
+  - `+0x8dd8` (`uint8_t`): `long_term_ref_pics_present_flag` (`0` or `1`).
+  - `+0x8ddc` (`uint32_t`): `num_long_term_ref_pics_sps` (`0..32`; AppleGVA rejects values `> 32`).
+  - `+0x8de0` (`uint32_t[32]`): `lt_ref_pic_poc_lsb_sps[32]` (`0x8de0..0x8e5f`).
+  - `+0x8e60` (`uint8_t[32]`): `used_by_curr_pic_lt_sps_flag[32]` (`0x8e60..0x8e7f`).
+  - `+0x8e80` (`uint8_t`): `sps_temporal_mvp_enabled_flag`.
+  - `+0x8e81` (`uint8_t`): `strong_intra_smoothing_enabled_flag`.
+
+### Decision
+- Synthesize the SPS long-term reference picture table directly inside `garnet_avd_hevc_headers()` using the verified offsets, guarded by compile-time `_Static_assert` checks against the `0x8e82`-byte record snapshot.
+- Fail closed before emitting an SPS if `log2_max_pic_order_cnt_lsb_minus4 > 12`, `num_long_term_ref_pics_sps > 32`, any flag byte exceeds `1`, or any `lt_ref_pic_poc_lsb_sps[i] >= (1u << (log2_max_pic_order_cnt_lsb_minus4 + 4))`.
+- Keep macOS version/struct-size gating in `garnet_gva_guard_pure.h` strict so future OS upgrades cannot silently read shifted AppleGVA record offsets.
+
 ## Change Log
+- `2026-12-17`: Recorded verified macOS 26 `AppleGVA.framework` HEVC LTR SPS layout (`0x8dd8`/`0x8ddc`/`0x8de0`/`0x8e60`) and fail-closed synthesis rules.
 - `2026-12-12`: Documented adaptive `GarnetVT` memory placement, `768 MiB` process-wide import budget, global `QueryInfo.gtt_used` reporting, and pre-submit DPB invalidation.
 - `2026-12-12`: Documented flat 2-B H.264 default decision based on Premiere Pro / MainConcept `mc_mux_mp4` `sdtp` hardware evidence.
 - `2026-12-10`: Created functional-domain wrapper indexing existing [ADR-0001](../adr/0001-defer-vcn5-native-decode.md) without breaking legacy links.
