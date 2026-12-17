@@ -112,11 +112,13 @@ static void test_fpe2_encoding() {
 static void test_key_table_order_and_fan_gate() {
     SmcKeyDesc keys[kSmcMaxKeyCount]{};
 
-    // Single GPU without fans: TGDD, PGTR + TG0D/P/M/V, PG0R/C, VG0C (9 keys), zero F* keys.
+    // Single GPU without fans: TGDD, PGTR + TG0D/d/P/p/M/V, PG0R/C, VG0C + single-GPU TG1d (12 keys), zero F* keys.
     size_t n_default = smc_collect_keys(false, keys, kSmcMaxKeyCount);
     assert(n_default == kSmcDefaultKeyCount);
-    bool has_tgdd = false, has_tg0d = false, has_tg0p = false, has_tg0m = false, has_tg0v = false;
+    bool has_tgdd = false, has_tg0d = false, has_tg0d_lo = false, has_tg0p = false, has_tg0p_lo = false;
+    bool has_tg0m = false, has_tg0v = false, has_tg1d_vram = false;
     bool has_pg0r = false, has_pg0c = false, has_pgtr = false, has_vg0c = false;
+    size_t tg1d_count = 0u;
     for (size_t i = 0; i < n_default; ++i) {
         if (i > 0) {
             assert(smc_key_compare(keys[i - 1].key, keys[i].key) < 0);
@@ -124,16 +126,23 @@ static void test_key_table_order_and_fan_gate() {
         char first = static_cast<char>(keys[i].key & 0xFFu);
         assert(first != 'F');
         if (keys[i].key == kKeyTGDD) has_tgdd = true;
-        if (keys[i].key == kKeyTG0D) has_tg0d = true;
-        if (keys[i].key == kKeyTG0P) has_tg0p = true;
+        if (keys[i].key == kKeyTG0D) { has_tg0d = true; assert(keys[i].kind == SmcKeyKind::TempHotspot && keys[i].gpu_index == 0u); }
+        if (keys[i].key == kKeyTG0d) { has_tg0d_lo = true; assert(keys[i].kind == SmcKeyKind::TempHotspot && keys[i].gpu_index == 0u); }
+        if (keys[i].key == kKeyTG0P) { has_tg0p = true; assert(keys[i].kind == SmcKeyKind::TempProximity && keys[i].gpu_index == 0u); }
+        if (keys[i].key == kKeyTG0p) { has_tg0p_lo = true; assert(keys[i].kind == SmcKeyKind::TempProximity && keys[i].gpu_index == 0u); }
         if (keys[i].key == kKeyTG0M) has_tg0m = true;
         if (keys[i].key == kKeyTG0V) has_tg0v = true;
+        if (keys[i].key == kKeyTG1d) {
+            ++tg1d_count;
+            has_tg1d_vram = (keys[i].kind == SmcKeyKind::TempVram && keys[i].gpu_index == 0u);
+        }
         if (keys[i].key == kKeyPG0R) has_pg0r = true;
         if (keys[i].key == kKeyPG0C) has_pg0c = true;
         if (keys[i].key == kKeyPGTR) has_pgtr = true;
         if (keys[i].key == kKeyVG0C) has_vg0c = true;
     }
-    assert(has_tgdd && has_tg0d && has_tg0p && has_tg0m && has_tg0v);
+    assert(has_tgdd && has_tg0d && has_tg0d_lo && has_tg0p && has_tg0p_lo && has_tg0m && has_tg0v);
+    assert(tg1d_count == 1u && has_tg1d_vram);
     assert(has_pg0r && has_pg0c && has_pgtr && has_vg0c);
 
     // Single GPU with fans: strictly sorted, unique, contains all fan keys.
@@ -164,12 +173,25 @@ static void test_key_table_order_and_fan_gate() {
     assert(has_fnum && has_f0ac && has_f0id && has_f0tg && has_f0md && has_fs);
 
     // Multi-GPU (2 GPUs + fans + optional current): strictly sorted, unique, contains GPU 0 & GPU 1 keys.
+    // On multi-GPU systems TG1d belongs to GPU 1 die/hotspot (never duplicated with GPU 0 VRAM).
     size_t n_dual = smc_collect_keys_multi(2u, true, true, keys, kSmcMaxKeyCount);
-    assert(n_dual == 2u + 2u * 8u + 2u + 2u * 7u);
+    assert(n_dual == kSmcGlobalSensorKeys + 2u * (kSmcPerGpuSensorKeys + 1u) + kSmcGlobalFanKeys + 2u * kSmcPerGpuFanKeys);
+    bool has_tg0d_dual = false, has_tg0p_dual = false;
+    bool has_tg1d_dual = false, has_tg1p_lo = false;
     bool has_tg1p = false, has_pg1c = false, has_vg1c = false, has_ig1c = false, has_f1ac = false;
+    size_t dual_tg1d_count = 0u;
     for (size_t i = 0; i < n_dual; ++i) {
         if (i > 0) {
             assert(smc_key_compare(keys[i - 1].key, keys[i].key) < 0);
+        }
+        if (keys[i].key == kKeyTG0d) { has_tg0d_dual = (keys[i].kind == SmcKeyKind::TempHotspot && keys[i].gpu_index == 0u); }
+        if (keys[i].key == kKeyTG0p) { has_tg0p_dual = (keys[i].kind == SmcKeyKind::TempProximity && keys[i].gpu_index == 0u); }
+        if (keys[i].key == kKeyTG1d) {
+            ++dual_tg1d_count;
+            has_tg1d_dual = (keys[i].kind == SmcKeyKind::TempHotspot && keys[i].gpu_index == 1u);
+        }
+        if (keys[i].key == smc_gpu_key('T', 'G', 1u, 'p')) {
+            has_tg1p_lo = (keys[i].kind == SmcKeyKind::TempProximity && keys[i].gpu_index == 1u);
         }
         if (keys[i].key == smc_gpu_key('T', 'G', 1u, 'P')) { has_tg1p = true; assert(keys[i].gpu_index == 1u); }
         if (keys[i].key == smc_gpu_key('P', 'G', 1u, 'C')) { has_pg1c = true; assert(keys[i].gpu_index == 1u); }
@@ -177,6 +199,7 @@ static void test_key_table_order_and_fan_gate() {
         if (keys[i].key == smc_gpu_key('I', 'G', 1u, 'C')) { has_ig1c = true; assert(keys[i].gpu_index == 1u); }
         if (keys[i].key == smc_fan_key(1u, 'A', 'c'))      { has_f1ac = true; assert(keys[i].gpu_index == 1u); }
     }
+    assert(has_tg0d_dual && has_tg0p_dual && dual_tg1d_count == 1u && has_tg1d_dual && has_tg1p_lo);
     assert(has_tg1p && has_pg1c && has_vg1c && has_ig1c && has_f1ac);
 
     // Max 4 GPUs fits cleanly within kSmcMaxKeyCount and remains strictly sorted.

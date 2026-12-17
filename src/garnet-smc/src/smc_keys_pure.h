@@ -70,9 +70,9 @@ constexpr bool smc_is_supported_gpu_pci(uint16_t vendor_id, uint16_t device_id) 
 
 enum class SmcKeyKind : uint8_t {
     TempEdge = 0,       // TGDD (legacy GPU 0 edge)
-    TempProximity,      // TG{i}P (GPU i proximity / edge)
-    TempHotspot,        // TG{i}D (GPU i die / hotspot)
-    TempVram,           // TG{i}M (GPU i VRAM)
+    TempProximity,      // TG{i}P / TG{i}p (GPU i proximity / edge)
+    TempHotspot,        // TG{i}D / TG{i}d (GPU i die / hotspot)
+    TempVram,           // TG{i}M (GPU i VRAM; plus TG1d on single-GPU MacPro7,1 compat)
     TempVr,             // TG{i}V (GPU i VR)
     PowerTbp,           // PG{i}R (GPU i rail / TBP)
     PowerCore,          // PG{i}C (GPU i core / socket)
@@ -112,9 +112,12 @@ struct SmcKeyDesc {
 // Standard single-GPU key constants (for tests and callers).
 constexpr uint32_t kKeyTGDD = smc_make_key('T', 'G', 'D', 'D');
 constexpr uint32_t kKeyTG0D = smc_gpu_key('T', 'G', 0u, 'D');
+constexpr uint32_t kKeyTG0d = smc_gpu_key('T', 'G', 0u, 'd');
 constexpr uint32_t kKeyTG0P = smc_gpu_key('T', 'G', 0u, 'P');
+constexpr uint32_t kKeyTG0p = smc_gpu_key('T', 'G', 0u, 'p');
 constexpr uint32_t kKeyTG0M = smc_gpu_key('T', 'G', 0u, 'M');
 constexpr uint32_t kKeyTG0V = smc_gpu_key('T', 'G', 0u, 'V');
+constexpr uint32_t kKeyTG1d = smc_gpu_key('T', 'G', 1u, 'd');
 constexpr uint32_t kKeyPG0R = smc_gpu_key('P', 'G', 0u, 'R');
 constexpr uint32_t kKeyPG0C = smc_gpu_key('P', 'G', 0u, 'C');
 constexpr uint32_t kKeyPGTR = smc_make_key('P', 'G', 'T', 'R');
@@ -132,16 +135,20 @@ constexpr uint32_t kKeyF0Tg = smc_fan_key(0u, 'T', 'g');
 constexpr uint32_t kKeyFS   = smc_make_key('F', 'S', '!', ' ');
 
 // Upper bound on keys across kSmcMaxGpus:
-// per GPU: up to 8 sensor keys (TG{i}D/P/M/V, PG{i}R/C, VG{i}C, IG{i}C) + 7 fan keys = 15
+// per GPU: up to 10 sensor keys (TG{i}D/d/P/p/M/V, PG{i}R/C, VG{i}C, IG{i}C) + 7 fan keys = 17
 // global: TGDD, PGTR, FNum, FS!  = 4
-constexpr size_t kSmcPerGpuSensorKeys = 7u; // without optional IG{i}C
-constexpr size_t kSmcPerGpuFanKeys    = 7u;
-constexpr size_t kSmcGlobalSensorKeys = 2u; // TGDD, PGTR
-constexpr size_t kSmcGlobalFanKeys    = 2u; // FNum, FS!
-constexpr size_t kSmcDefaultKeyCount  = kSmcPerGpuSensorKeys + kSmcGlobalSensorKeys; // 9 (single GPU)
-constexpr size_t kSmcFanKeyCount      = kSmcPerGpuFanKeys + kSmcGlobalFanKeys;       // 9 (single GPU)
-constexpr size_t kSmcMaxKeyCount      = static_cast<size_t>(kSmcMaxGpus) * (kSmcPerGpuSensorKeys + 1u + kSmcPerGpuFanKeys) +
-                                        kSmcGlobalSensorKeys + kSmcGlobalFanKeys;    // 64
+// single-GPU compat: TG1d (GPU 0 VRAM temp for MacPro7,1 iStat Menus; owned by GPU 1 die when gpu_count > 1) = 1
+constexpr size_t kSmcPerGpuSensorKeys    = 9u; // without optional IG{i}C
+constexpr size_t kSmcPerGpuFanKeys       = 7u;
+constexpr size_t kSmcGlobalSensorKeys    = 2u; // TGDD, PGTR
+constexpr size_t kSmcSingleGpuCompatKeys = 1u; // TG1d (GPU 0 VRAM temp when gpu_count == 1)
+constexpr size_t kSmcGlobalFanKeys       = 2u; // FNum, FS!
+constexpr size_t kSmcDefaultKeyCount     = kSmcPerGpuSensorKeys + kSmcGlobalSensorKeys + kSmcSingleGpuCompatKeys; // 12 (single GPU)
+constexpr size_t kSmcFanKeyCount         = kSmcPerGpuFanKeys + kSmcGlobalFanKeys;       // 9 (single GPU)
+constexpr size_t kSmcMaxKeyCount         = static_cast<size_t>(kSmcMaxGpus) * (kSmcPerGpuSensorKeys + 1u + kSmcPerGpuFanKeys) +
+                                           kSmcGlobalSensorKeys + kSmcGlobalFanKeys;    // 72
+static_assert(kSmcMaxKeyCount >= kSmcDefaultKeyCount + 1u + kSmcFanKeyCount,
+              "kSmcMaxKeyCount must hold single-GPU sensors, compat alias, current, and fans");
 
 // Fan policy arbitration: VirtualSMC/Info.plist seeds FNum in core dataStorage and
 // VirtualSMCKeystore::loadPlugin panics ("attempt to override twice") if a second
@@ -200,7 +207,9 @@ inline size_t smc_collect_keys_multi(uint8_t gpu_count,
     // Per-GPU sensor keys (0 .. n_gpus-1).
     for (uint8_t g = 0u; g < n_gpus; ++g) {
         push({smc_gpu_key('T', 'G', g, 'D'), SmcKeyKind::TempHotspot,   SmcWireType::Sp78, 2u, g, false, false});
+        push({smc_gpu_key('T', 'G', g, 'd'), SmcKeyKind::TempHotspot,   SmcWireType::Sp78, 2u, g, false, false});
         push({smc_gpu_key('T', 'G', g, 'P'), SmcKeyKind::TempProximity, SmcWireType::Sp78, 2u, g, false, false});
+        push({smc_gpu_key('T', 'G', g, 'p'), SmcKeyKind::TempProximity, SmcWireType::Sp78, 2u, g, false, false});
         push({smc_gpu_key('T', 'G', g, 'M'), SmcKeyKind::TempVram,      SmcWireType::Sp78, 2u, g, false, false});
         push({smc_gpu_key('T', 'G', g, 'V'), SmcKeyKind::TempVr,        SmcWireType::Sp78, 2u, g, false, false});
         push({smc_gpu_key('P', 'G', g, 'R'), SmcKeyKind::PowerTbp,      SmcWireType::Flt,  4u, g, false, false});
@@ -209,6 +218,12 @@ inline size_t smc_collect_keys_multi(uint8_t gpu_count,
         if (include_current) {
             push({smc_gpu_key('I', 'G', g, 'C'), SmcKeyKind::CurrentCore, SmcWireType::Flt, 4u, g, false, false});
         }
+    }
+
+    // Single-GPU iStat Menus MacPro7,1 memory-temperature compatibility alias:
+    // on multi-GPU systems TG1d belongs to GPU 1 die/hotspot above (zero collision).
+    if (n_gpus == 1u) {
+        push({kKeyTG1d, SmcKeyKind::TempVram, SmcWireType::Sp78, 2u, 0u, false, false});
     }
 
     if (enable_fans) {
