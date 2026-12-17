@@ -597,6 +597,46 @@ bool resolve_pmap_symbols_locked() {
 // Dynamically resolve __ZNK13IOAccelMemory9getLengthEv from SystemKernelExtensions.kc
 // and verify the unique matching vtable slot across both IOAccelSysMemory and
 // IOAccelVidMemory live vtables (eliminates blind hardcoded vt[36] indirect calls).
+__attribute__((noinline))
+bool verify_accel_lock_pair_live(const uint64_t *diskLocks, uint32_t lockCount,
+                                 const uint64_t *diskUnlocks, uint32_t unlockCount,
+                                 uint64_t slide, uint64_t textLo, uint64_t textHi,
+                                 uint64_t lbFn, uint64_t ulbFn,
+                                 uint64_t *outLockFn, uint64_t *outUnlockFn,
+                                 uint32_t *outLockOff) {
+    constexpr size_t kProbeBytes = 96u;
+    uint8_t lockBuf[kProbeBytes] {};
+    uint8_t unlockBuf[kProbeBytes] {};
+    auto live_ok = [&](uint64_t diskFn, uint64_t *outFn) {
+        if (diskFn == 0ull) return false;
+        const uint64_t fn = diskFn + slide;
+        if (fn < textLo || fn >= textHi || !kptr_ok_u64(fn) || !safe_kv_mapped(fn, 16u)) return false;
+        *outFn = fn;
+        return true;
+    };
+    for (uint32_t li = 0u; li < lockCount; ++li) {
+        uint64_t lFn = 0ull;
+        if (!live_ok(diskLocks[li], &lFn)) continue;
+        const size_t lMax = static_cast<size_t>((textHi - lFn < kProbeBytes) ? (textHi - lFn) : kProbeBytes);
+        if (lMax < 32u || !safe_kv_read(lFn, lockBuf, lMax)) continue;
+        for (uint32_t ui = 0u; ui < unlockCount; ++ui) {
+            uint64_t uFn = 0ull;
+            if (!live_ok(diskUnlocks[ui], &uFn)) continue;
+            const size_t uMax = static_cast<size_t>((textHi - uFn < kProbeBytes) ? (textHi - uFn) : kProbeBytes);
+            if (uMax < 32u || !safe_kv_read(uFn, unlockBuf, uMax)) continue;
+            uint32_t off = 0u;
+            if (validate_accel_lock_pair(lockBuf, lMax, lFn, unlockBuf, uMax, uFn,
+                                         lbFn, ulbFn, &off)) {
+                *outLockFn   = lFn;
+                *outUnlockFn = uFn;
+                *outLockOff  = off;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool resolve_ioaccel_get_length_locked() {
     if (!gMeta.accel2 || !gMeta.res2) return false;
     vfs_context_t ctx = vfs_context_current();
@@ -822,32 +862,12 @@ bool resolve_ioaccel_get_length_locked() {
         // Fail closed unless we find a machine-code verified acceleratorLock/acceleratorUnlock pair
         // wrapping IOLockLock/IOLockUnlock + lock_busy/unlock_busy at the exact same IOLock* offset.
         // Never fall back to bare lock_busy()/unlock_busy() (which are non-mutex atomic counters).
-        constexpr size_t kProbeBytes = 96u;
-        uint8_t lockBuf[kProbeBytes] {};
-        uint8_t unlockBuf[kProbeBytes] {};
         uint64_t verifiedLockFn = 0ull, verifiedUnlockFn = 0ull;
         uint32_t verifiedLockOff = 0u;
-        for (uint32_t li = 0u; li < accelLockCount && !verifiedLockFn; ++li) {
-            uint64_t lFn = 0ull;
-            if (!lifecycle_ok(diskAccelLocks[li], &lFn)) continue;
-            const size_t lMax = static_cast<size_t>((textHi - lFn < kProbeBytes) ? (textHi - lFn) : kProbeBytes);
-            if (lMax < 32u || !safe_kv_read(lFn, lockBuf, lMax)) continue;
-            for (uint32_t ui = 0u; ui < accelUnlockCount; ++ui) {
-                uint64_t uFn = 0ull;
-                if (!lifecycle_ok(diskAccelUnlocks[ui], &uFn)) continue;
-                const size_t uMax = static_cast<size_t>((textHi - uFn < kProbeBytes) ? (textHi - uFn) : kProbeBytes);
-                if (uMax < 32u || !safe_kv_read(uFn, unlockBuf, uMax)) continue;
-                uint32_t off = 0u;
-                if (validate_accel_lock_pair(lockBuf, lMax, lFn, unlockBuf, uMax, uFn,
-                                             lbFn, ulbFn, &off)) {
-                    verifiedLockFn   = lFn;
-                    verifiedUnlockFn = uFn;
-                    verifiedLockOff  = off;
-                    break;
-                }
-            }
-        }
-        if (verifiedLockFn && verifiedUnlockFn) {
+        if (verify_accel_lock_pair_live(diskAccelLocks, accelLockCount,
+                                        diskAccelUnlocks, accelUnlockCount,
+                                        slide1, textLo, textHi, lbFn, ulbFn,
+                                        &verifiedLockFn, &verifiedUnlockFn, &verifiedLockOff)) {
             gMeta.accelLockFn       = verifiedLockFn;
             gMeta.accelUnlockFn     = verifiedUnlockFn;
             gMeta.accelLockOffset   = verifiedLockOff;
