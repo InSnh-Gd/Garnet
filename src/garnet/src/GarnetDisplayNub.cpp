@@ -2122,7 +2122,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		vcaps.allowVrr               = fVrrGateSnap && fVrrCapsSnap.valid && fVrrCapsSnap.supported;
 		vcaps.smallBar               = false;
 
-		for (unsigned int i = 0u; i < n && i < 1024u && fModes->installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
+		for (unsigned int i = 0u; i < n && i < 2048u && fModes->installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
 			OSData *d = OSDynamicCast(OSData, array->getObject(i));
 			if (!d || !d->getBytesNoCopy()) continue;
 			const unsigned int dlen = d->getLength();
