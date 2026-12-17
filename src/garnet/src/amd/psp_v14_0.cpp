@@ -367,10 +367,19 @@ kern_return_t psp_ring_create(DeviceContext &dev, PSPContext &psp) {
 }
 
 kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp) {
-    if (!psp.ringCreated) return kIOReturnSuccess;
+    if (!psp.ringCreated) {
+        psp.taSessions.invalidate_all_after_reset();
+        return kIOReturnSuccess;
+    }
     if (!dev.ip.isResolved(IPBlock::MP0)) {
+        psp.taSessions.invalidate_all_after_reset();
         psp.ringCreated = false;
         return kIOReturnNotReady;
+    }
+
+    // Unload active TAs (HDCP before DTM) before destroying the PSP ring for S3/reset.
+    if (psp.taSessions.has_active_sessions()) {
+        (void)psp_ta_unload_all(dev, psp);
     }
 
     const uint32_t reg64 = SOC15_REG_OFFSET(dev, IPBlock::MP0, MP0Regs::C2PMSG_64);
@@ -380,6 +389,7 @@ kern_return_t psp_ring_destroy(DeviceContext &dev, PSPContext &psp) {
     uint32_t v = 0;
     const kern_return_t pr = poll_psp_response(dev, reg64, kPSPMboxRespMask, kPSPMboxRespFlag,
                                                2ull * 1000000ull, &v);
+    psp.taSessions.invalidate_all_after_reset();
     psp.ringCreated  = false;
     psp.fenceCounter = 0;
     if (pr != kIOReturnSuccess) {
@@ -933,6 +943,228 @@ kern_return_t psp_load_non_psp_fw(DeviceContext &dev, PSPContext &psp,
     psp.firmwareLoadComplete = true;
     PSP_LOG("load_non_psp_fw: complete");
     return kIOReturnSuccess;
+}
+
+namespace {
+
+kern_return_t ta_status_to_kr(psp_ta::TaStatus st) {
+    switch (st) {
+    case psp_ta::TaStatus::Ok:                 return kIOReturnSuccess;
+    case psp_ta::TaStatus::NotFound:           return kIOReturnNotFound;
+    case psp_ta::TaStatus::AlreadyLoaded:      return kIOReturnBusy;
+    case psp_ta::TaStatus::NotLoaded:          return kIOReturnNotReady;
+    case psp_ta::TaStatus::KillSwitchDisabled: return kIOReturnNotPermitted;
+    case psp_ta::TaStatus::MisalignedAddress:  return kIOReturnNotAligned;
+    case psp_ta::TaStatus::UnsupportedVersion: return kIOReturnUnsupported;
+    case psp_ta::TaStatus::PspError:           return kIOReturnError;
+    default:                                   return kIOReturnBadArgument;
+    }
+}
+
+bool ta_blocked_by_hdcp_killswitch(const PSPContext &psp, psp_ta::TaFwType fwType) {
+    return psp.hdcpDisabledByKillSwitch &&
+           (fwType == psp_ta::TaFwType::Hdcp || fwType == psp_ta::TaFwType::Dtm);
+}
+
+} // anonymous namespace
+
+void psp_ta_set_hdcp_policy(PSPContext &psp, bool argPresent, uint32_t argValue) {
+    psp.hdcpDisabledByKillSwitch = !psp_ta::hdcp_policy_enabled(argPresent, argValue);
+}
+
+kern_return_t psp_ta_load(DeviceContext &dev, PSPContext &psp,
+                          psp_ta::TaFwType fwType,
+                          const uint8_t *taContainer, uint64_t taContainerSize,
+                          uint64_t shmemBusAddr, uint32_t shmemSize,
+                          uint32_t *outSessionId, uint32_t *outRespStatus) {
+    if (outSessionId) *outSessionId = 0u;
+    if (outRespStatus) *outRespStatus = 0u;
+
+    if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp || psp.fwPriSize == 0ull) {
+        return kIOReturnNotReady;
+    }
+    if (!psp_ta::is_known_ta_type(fwType)) {
+        return kIOReturnBadArgument;
+    }
+    if (ta_blocked_by_hdcp_killswitch(psp, fwType)) {
+        PSP_LOG("ta_load(type=%u): blocked by garnet-hdcp=0 kill-switch",
+                static_cast<unsigned>(fwType));
+        return kIOReturnNotPermitted;
+    }
+    if (!psp.taSessions.can_load(fwType)) {
+        return kIOReturnBusy;
+    }
+
+    const uint8_t *blobPtr = taContainer;
+    uint64_t blobSize      = taContainerSize;
+    if (blobPtr == nullptr && blobSize == 0ull) {
+        blobPtr  = psp.ta_fw_blob;
+        blobSize = psp.ta_fw_blob_size;
+    }
+    if (blobPtr == nullptr || blobSize == 0ull) {
+        PSP_LOG("ta_load(type=%u): TA firmware container absent",
+                static_cast<unsigned>(fwType));
+        return kIOReturnNotFound;
+    }
+
+    psp_ta::TaBinarySlice slice {};
+    const psp_ta::TaStatus parseSt = psp_ta::extract_ta_binary(
+        blobPtr, static_cast<size_t>(blobSize), fwType, slice);
+    if (parseSt != psp_ta::TaStatus::Ok) {
+        PSP_LOG("ta_load(type=%u): TA validation failed (st=%u)",
+                static_cast<unsigned>(fwType), static_cast<unsigned>(parseSt));
+        return ta_status_to_kr(parseSt);
+    }
+
+    const psp_ta::TaStatus shmSt = psp_ta::validate_shmem_for_ta(fwType, shmemBusAddr, shmemSize);
+    if (shmSt != psp_ta::TaStatus::Ok) {
+        return ta_status_to_kr(shmSt);
+    }
+    if (slice.size > psp.fwPriSize) {
+        return kIOReturnNoSpace;
+    }
+
+    uint64_t zeroLen = (static_cast<uint64_t>(slice.size) + (psp_ta::kTaBufAlignBytes - 1ull)) &
+                       ~static_cast<uint64_t>(psp_ta::kTaBufAlignBytes - 1ull);
+    if (zeroLen > psp.fwPriSize) zeroLen = psp.fwPriSize;
+    if (!bar0_range_ok(dev, psp.fwPriVramOff, zeroLen)) {
+        return kIOReturnNoSpace;
+    }
+
+    psp_ta::PspGfxCmdResp cmd {};
+    const psp_ta::TaStatus buildSt = psp_ta::build_load_ta_cmd(
+        psp.fwPriBusAddr, slice.size, shmemBusAddr, shmemSize, cmd);
+    if (buildSt != psp_ta::TaStatus::Ok) {
+        return ta_status_to_kr(buildSt);
+    }
+
+    bar0_memset_vram(dev, psp.fwPriVramOff, 0u, zeroLen);
+    bar0_memcpy_to_vram(dev, psp.fwPriVramOff, slice.data, slice.size);
+    amdgpu_hdp_flush(dev);
+
+    uint32_t resp = 0u;
+    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    if (outRespStatus) *outRespStatus = resp;
+    if (r != kIOReturnSuccess) {
+        PSP_LOG("ta_load(type=%u): ring submit failed kr=%#x resp=%#x",
+                static_cast<unsigned>(fwType), static_cast<unsigned>(r), resp);
+        return r;
+    }
+
+    const uint32_t sessionId = RBAR0_32(dev, psp.cmdVramOff + psp_ta::kPspGfxRespSessionOff);
+    const psp_ta::TaStatus respSt = psp_ta::validate_load_response(resp, sessionId);
+    if (respSt != psp_ta::TaStatus::Ok) {
+        PSP_LOG("ta_load(type=%u): invalid PSP load response resp=%#x sid=%#x",
+                static_cast<unsigned>(fwType), resp, sessionId);
+        return ta_status_to_kr(respSt);
+    }
+
+    const psp_ta::TaStatus recSt = psp.taSessions.record_loaded(
+        fwType, sessionId, slice.fw_version, shmemBusAddr, shmemSize);
+    if (recSt != psp_ta::TaStatus::Ok) {
+        return ta_status_to_kr(recSt);
+    }
+    if (outSessionId) *outSessionId = sessionId;
+
+    PSP_LOG("ta_load(type=%u): loaded sid=%#x ver=%#x size=%u",
+            static_cast<unsigned>(fwType), sessionId, slice.fw_version, slice.size);
+    return kIOReturnSuccess;
+}
+
+kern_return_t psp_ta_invoke(DeviceContext &dev, PSPContext &psp,
+                            psp_ta::TaFwType fwType, uint32_t taCmdId,
+                            const psp_ta::PspGfxBufDesc *extraDescs,
+                            uint32_t numExtraDescs,
+                            uint32_t *outRespStatus) {
+    if (outRespStatus) *outRespStatus = 0u;
+
+    if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp) {
+        return kIOReturnNotReady;
+    }
+    if (ta_blocked_by_hdcp_killswitch(psp, fwType)) {
+        return kIOReturnNotPermitted;
+    }
+
+    const psp_ta::TaSessionSlot *slot = psp.taSessions.get(fwType);
+    if (!slot || !slot->is_loaded()) {
+        return kIOReturnNotReady;
+    }
+
+    psp_ta::PspGfxCmdResp cmd {};
+    const psp_ta::TaStatus buildSt = psp_ta::build_invoke_ta_cmd(
+        slot->session_id, taCmdId, extraDescs, numExtraDescs, cmd);
+    if (buildSt != psp_ta::TaStatus::Ok) {
+        return ta_status_to_kr(buildSt);
+    }
+
+    amdgpu_hdp_flush(dev);
+
+    uint32_t resp = 0u;
+    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    if (outRespStatus) *outRespStatus = resp;
+    const uint32_t recordedStatus = (r == kIOReturnSuccess) ? 0u : ((resp != 0u) ? resp : 0xFFFFFFFFu);
+    psp.taSessions.record_invoke_result(fwType, recordedStatus);
+
+    if (r != kIOReturnSuccess) {
+        PSP_LOG("ta_invoke(type=%u cmd=%#x sid=%#x): failed kr=%#x resp=%#x",
+                static_cast<unsigned>(fwType), taCmdId, slot->session_id,
+                static_cast<unsigned>(r), resp);
+        return r;
+    }
+
+    amdgpu_hdp_invalidate(dev);
+    return kIOReturnSuccess;
+}
+
+kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
+                            psp_ta::TaFwType fwType,
+                            uint32_t *outRespStatus) {
+    if (outRespStatus) *outRespStatus = 0u;
+
+    const psp_ta::TaSessionSlot *slot = psp.taSessions.get(fwType);
+    if (!slot) return kIOReturnBadArgument;
+    if (!slot->is_loaded()) return kIOReturnSuccess;
+
+    const uint32_t sid = slot->session_id;
+    if (!psp.sosAlive || !psp.ringCreated) {
+        psp.taSessions.mark_unloaded(fwType, 0xFFFFFFFFu);
+        return kIOReturnNotReady;
+    }
+
+    psp_ta::PspGfxCmdResp cmd {};
+    const psp_ta::TaStatus buildSt = psp_ta::build_unload_ta_cmd(sid, cmd);
+    if (buildSt != psp_ta::TaStatus::Ok) {
+        psp.taSessions.mark_unloaded(fwType, 0xFFFFFFFFu);
+        return ta_status_to_kr(buildSt);
+    }
+
+    uint32_t resp = 0u;
+    const kern_return_t r = psp_ring_cmd_submit(dev, psp, &cmd, sizeof(cmd), &resp);
+    if (outRespStatus) *outRespStatus = resp;
+
+    // Always clear session ownership so unloaded or failed session IDs cannot leak.
+    psp.taSessions.mark_unloaded(fwType, resp);
+    if (r != kIOReturnSuccess) {
+        PSP_LOG("ta_unload(type=%u sid=%#x): failed kr=%#x resp=%#x",
+                static_cast<unsigned>(fwType), sid, static_cast<unsigned>(r), resp);
+        return r;
+    }
+
+    PSP_LOG("ta_unload(type=%u sid=%#x): ok", static_cast<unsigned>(fwType), sid);
+    return kIOReturnSuccess;
+}
+
+kern_return_t psp_ta_unload_all(DeviceContext &dev, PSPContext &psp) {
+    psp_ta::TaFwType order[psp_ta::kMaxTaSlots] {};
+    const uint32_t count = psp.taSessions.build_unload_order(order);
+    kern_return_t firstErr = kIOReturnSuccess;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const kern_return_t r = psp_ta_unload(dev, psp, order[i], nullptr);
+        if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess) {
+            firstErr = r;
+        }
+    }
+    return firstErr;
 }
 
 } // namespace amdgpu

@@ -84,6 +84,8 @@ TESTS += $(BUILD)/garnet_dma_mapper_pure_test
 TESTS += $(BUILD)/display_vm_test
 TESTS += $(BUILD)/sdma_tiled_test
 TESTS += $(BUILD)/v030_kern_wire_test
+TESTS += $(BUILD)/psp_ta_test
+TESTS += $(BUILD)/dcn41_hdcp_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -570,5 +572,11 @@ $(BUILD)/sdma_tiled_test: sdma_tiled_test.cpp $(SRC)/amd/sdma_tiled_pure.h | $(B
 
 $(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu_psp.h $(SRC)/amd/psp_v14_0.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_ucode_psp.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 psp_ta_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+
+$(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_test.cpp -o $@
 
 test: all

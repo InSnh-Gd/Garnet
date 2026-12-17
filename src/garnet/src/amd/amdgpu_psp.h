@@ -14,6 +14,7 @@
 #include "amdgpu_gart.h"
 #include "amdgpu_regs.h"
 #include "amdgpu_sysmem.h"
+#include "psp_ta_pure.h"
 
 namespace amdgpu {
 
@@ -120,6 +121,12 @@ struct PSPContext {
     // TMR destination MC address returned by PSP in psp_gfx_resp.fw_addr_{lo,hi}
     // for each loaded PSPGfxFwType (consumed by VCN 5.0.0 boot setup).
     uint64_t tmr_fw_addr_by_type[128] = {};
+
+    // Active Trusted Application (HDCP/DTM/ASD/RAS) session table and policy state.
+    psp_ta::TaSessionTable taSessions {};
+    const uint8_t         *ta_fw_blob               = nullptr;
+    uint64_t               ta_fw_blob_size          = 0;
+    bool                   hdcpDisabledByKillSwitch = false;
 };
 
 // Subset of enum psp_gfx_fw_type (drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h).
@@ -228,5 +235,22 @@ kern_return_t psp_load_dmub_fw(DeviceContext &dev, PSPContext &psp,
 kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
                                const void *bytes, uint32_t size,
                                uint64_t *outMcAddr);
+
+void          psp_ta_set_hdcp_policy(PSPContext &psp, bool argPresent, uint32_t argValue);
+kern_return_t psp_ta_load(DeviceContext &dev, PSPContext &psp,
+                          psp_ta::TaFwType fwType,
+                          const uint8_t *taContainer, uint64_t taContainerSize,
+                          uint64_t shmemBusAddr, uint32_t shmemSize,
+                          uint32_t *outSessionId = nullptr,
+                          uint32_t *outRespStatus = nullptr);
+kern_return_t psp_ta_invoke(DeviceContext &dev, PSPContext &psp,
+                            psp_ta::TaFwType fwType, uint32_t taCmdId,
+                            const psp_ta::PspGfxBufDesc *extraDescs = nullptr,
+                            uint32_t numExtraDescs = 0u,
+                            uint32_t *outRespStatus = nullptr);
+kern_return_t psp_ta_unload(DeviceContext &dev, PSPContext &psp,
+                            psp_ta::TaFwType fwType,
+                            uint32_t *outRespStatus = nullptr);
+kern_return_t psp_ta_unload_all(DeviceContext &dev, PSPContext &psp);
 
 } // namespace amdgpu
