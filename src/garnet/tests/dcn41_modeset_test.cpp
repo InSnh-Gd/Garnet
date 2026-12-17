@@ -2739,6 +2739,86 @@ void testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf() {
 	runCase(6u, 15u, 4u, 3u);
 }
 
+__attribute__((noinline)) void testOddHorizontalTimingManualDivModeAndRollback() {
+	using namespace rdna4modeset;
+
+	// Generic 2560x1440@144Hz with odd HFP=21 (Htotal=2720, HblankStart=2699, HblankEnd=139, Hsync=32).
+	rdna4edidmodes::DetailedTiming tOddHfp = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 144u);
+	tOddHfp.hBlank = 160u;
+	tOddHfp.hSyncOffset = 21u;
+	tOddHfp.hSyncWidth = 32u;
+	tOddHfp.pixelClockHz = 592000000ULL;
+
+	rdna4edidmodes::DetailedTiming tOddSync = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 120u);
+	tOddSync.hSyncWidth = 33u;
+
+	rdna4edidmodes::DetailedTiming tOddTotal = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 120u);
+	tOddTotal.hBlank = 81u;
+
+	const auto tEven60 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+	const auto tEven120 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 120u);
+
+	assert(!h_timing_divisible_by_2(tOddHfp));
+	assert(otg_h_timing_manual_bit(tOddHfp) == kOtgHDivModeManualBit);
+	assert(!h_timing_divisible_by_2(tOddSync));
+	assert(otg_h_timing_manual_bit(tOddSync) == kOtgHDivModeManualBit);
+	assert(!h_timing_divisible_by_2(tOddTotal));
+	assert(otg_h_timing_manual_bit(tOddTotal) == kOtgHDivModeManualBit);
+	assert(h_timing_divisible_by_2(tEven60));
+	assert(otg_h_timing_manual_bit(tEven60) == 0u);
+	assert(h_timing_divisible_by_2(tEven120));
+	assert(otg_h_timing_manual_bit(tEven120) == 0u);
+
+	TimingRegs trOdd {}, trEven {};
+	assert(computeTimingRegs(tOddHfp, 720000000u, 0u, 0u, &trOdd));
+	assert(trOdd.hTimingManualBit == kOtgHDivModeManualBit);
+	assert(computeTimingRegs(tEven60, 720000000u, 0u, 0u, &trEven));
+	assert(trEven.hTimingManualBit == 0u);
+
+	// Odd horizontal timing forbids 2:1 ODM combine (matches DML2.1 PMO divisibility-by-2 gate).
+	const auto dpcd = makeMiMonitorDpcd(0x14u);
+	rdna4edidmodes::DetailedTiming tOddHigh = tOddHfp;
+	tOddHigh.pixelClockHz = 1350000000ULL;
+	const auto pNoOdm = planMode(tOddHigh, dpcd, 1000000u, 1000000u, true, true, 8u, 8u, true);
+	assert(pNoOdm.tier == LinkTier::Unsupported);
+
+	// Even -> Odd -> Even -> Odd round-trip + rollback restore on DP modeset (no resize/topology change).
+	MockDcn mock;
+	initUefiGop2kScaledState(mock, 0u);
+	const auto hw = mock.makeHw();
+	const auto out = makeOut();
+	const uint32_t hTimingKey = kSeg2 + kSeg2Otg0HTimingCntl;
+
+	const auto rOdd = applyMode(hw, out, dpcd, tOddHfp, 1900000u, 1800000u, true, true, false, 8u, 8u);
+	assert(rOdd.status == kOk && !rOdd.rolledBack);
+	assert((mock.regs[hTimingKey] & kOtgHDivModeManualBit) == kOtgHDivModeManualBit);
+
+	// Odd -> failed Even rolls back and restores bit 8 cleanly.
+	mock.injectUnderflow = true;
+	const auto rOddRb = applyMode(hw, out, dpcd, tEven60, 1900000u, 1800000u, true, true, false, 8u, 8u);
+	assert(rOddRb.status != kOk && rOddRb.rolledBack);
+	assert((mock.regs[hTimingKey] & kOtgHDivModeManualBit) == kOtgHDivModeManualBit);
+	mock.injectUnderflow = false;
+
+	// Odd -> Even clears bit 8.
+	const auto rEven = applyMode(hw, out, dpcd, tEven60, 1900000u, 1800000u, true, true, false, 8u, 8u);
+	assert(rEven.status == kOk && !rEven.rolledBack);
+	assert((mock.regs[hTimingKey] & kOtgHDivModeManualBit) == 0u);
+
+	// Even -> failed Odd rolls back and leaves bit 8 cleared.
+	mock.injectUnderflow = true;
+	const auto rEvenRb = applyMode(hw, out, dpcd, tOddHfp, 1900000u, 1800000u, true, true, false, 8u, 8u);
+	assert(rEvenRb.status != kOk && rEvenRb.rolledBack);
+	assert((mock.regs[hTimingKey] & kOtgHDivModeManualBit) == 0u);
+	mock.injectUnderflow = false;
+
+	// Even -> Odd re-sets bit 8 cleanly.
+	const auto rOdd2 = applyMode(hw, out, dpcd, tOddHfp, 1900000u, 1800000u, true, true, false, 8u, 8u);
+	assert(rOdd2.status == kOk && !rOdd2.rolledBack);
+	assert((mock.regs[hTimingKey] & kOtgHDivModeManualBit) == kOtgHDivModeManualBit);
+	assert(mock.deniedWrites == 0u && mock.hazard52efTouches == 0u);
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2768,6 +2848,7 @@ int main() {
 	testPconLinkPlanningAndClockCeiling();
 	testBlankDeferredFallbackAndDpDtoRestore();
 	testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf();
+	testOddHorizontalTimingManualDivModeAndRollback();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

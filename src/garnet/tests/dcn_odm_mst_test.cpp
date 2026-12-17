@@ -381,6 +381,12 @@ void test_odm_combine_planning_dml_and_regs() {
 	expect(hw.regs[seg2 + rdna4multi::kSeg2Otg0HTimingCntl] == 0u, "OTG_H_TIMING_CNTL back to 1 px/clk");
 	expect(hw.regs[seg3 + rdna4multi::kSeg3Mpcc0OppId + rdna4multi::kSeg3MpccStride] == rdna4multi::kMpccSrcNone,
 	       "partner MPCC1 detached");
+
+	// RMW preserves OTG_H_TIMING_DIV_MODE_MANUAL (bit 8) when switching back to 1:1 bypass
+	hw.regs[seg2 + rdna4multi::kSeg2Otg0HTimingCntl] = rdna4multi::kOtgHDivModeManualBit | rdna4multi::kOtgHDivMode2Px;
+	expect(rdna4multi::program_odm_combine(hw.iface(), bypass), "1:1 bypass RMW succeeds with manual bit set");
+	expect(hw.regs[seg2 + rdna4multi::kSeg2Otg0HTimingCntl] == rdna4multi::kOtgHDivModeManualBit,
+	       "program_odm_combine clears DIV_MODE[1:0] while preserving bit 8 (OTG_H_TIMING_DIV_MODE_MANUAL)");
 }
 
 void test_dp_mst_sideband_and_vcpi() {

@@ -896,6 +896,24 @@ void test_dcn41_hw_programming_switch_hdr_rollback_dpms() {
 		}
 		expect(foundRgbPixClk, "Y420 -> RGB sent 148.5 MHz DMUB SET_PIXEL_CLOCK with miscInfo=0");
 	}
+
+	// 4. Snapshot/restore preserves and restores OTG_H_TIMING_DIV_MODE_MANUAL (bit 8) alongside DIV_MODE[1:0].
+	{
+		FakeDcn41Hw hw;
+		hw.initRgbLive(0u, 0u, 0u);
+		const uint32_t otgBase = hw.otg * rdna4hdmi420::kSeg2OtgStride;
+		const uint32_t regKey = FakeDcn41Hw::absReg(2u, rdna4hdmi420::kSeg2Otg0HTimingCntl + otgBase);
+		hw.regs[regKey] = rdna4hdmi420::kOtgHTimingDivModeManualBit; // odd prior mode (0x100)
+		rdna4hdmi420::PipeY420Snapshot snap {};
+		rdna4hdmi420::capture_pipe_y420_snapshot(hw.hdmiHw(), hw.pipe, hw.otg, &snap);
+		expect(snap.valid && snap.otgHTimingCntl == rdna4hdmi420::kOtgHTimingDivModeManualBit,
+		       "Y420 snapshot captures OTG_H_TIMING_DIV_MODE_MANUAL bit 8");
+		// Simulate mutating to even Y420 (bit 8 cleared, DIV_MODE=1).
+		hw.regs[regKey] = 0x00000001u;
+		rdna4hdmi420::restore_pipe_y420_snapshot(hw.hdmiHw(), hw.pipe, hw.otg, snap);
+		expect(hw.regs[regKey] == rdna4hdmi420::kOtgHTimingDivModeManualBit,
+		       "Y420 restore restores OTG_H_TIMING_DIV_MODE_MANUAL bit 8 alongside DIV_MODE[1:0]");
+	}
 }
 
 template <size_t Count>

@@ -73,6 +73,7 @@ constexpr uint32_t kOptcSegSrcNone            = 0xFu;
 constexpr uint32_t kOtgHDivMode1Px            = 0u; // 1 pixel/clock (bypass)
 constexpr uint32_t kOtgHDivMode2Px            = 1u; // 2 pixels/clock (2:1 ODM combine)
 constexpr uint32_t kOtgHDivModeMask           = 0x00000003u;
+constexpr uint32_t kOtgHDivModeManualBit      = rdna4modeset::kOtgHDivModeManualBit;
 constexpr uint32_t kOtgLockSelShift           = 25u;
 constexpr uint32_t kOtgLockSelMask            = 0x0E000000u;
 constexpr uint32_t kHubpVtgSelShift           = 4u;

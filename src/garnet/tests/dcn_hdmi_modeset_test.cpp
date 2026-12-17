@@ -3544,6 +3544,96 @@ void test_hdmi_odm_clock_floor_halving_and_rollback() {
 	}
 }
 
+void test_hdmi_odd_horizontal_timing_manual_div_mode() {
+	using namespace rdna4hdmi;
+
+	// Generic 2560x1440@144Hz with odd HFP=21 (Htotal=2720, HblankStart=2699, HblankEnd=139, Hsync=32).
+	auto tOdd144 = make_timing(2560u, 1440u, 160u, 41u, 592000000ULL);
+	tOdd144.hSyncOffset = 21u;
+	tOdd144.hSyncWidth = 32u;
+	const auto tEven60 = make_timing(2560u, 1440u, 160u, 41u, 241500000ULL);
+	const auto scdc = make_scdc_ok();
+	const auto capsTmds = make_hdmi21_caps(0u, 600000u);
+	const auto planOdd = plan_hdmi_mode(tOdd144, capsTmds, scdc, 8u, false, false);
+	const auto planEven = plan_hdmi_mode(tEven60, capsTmds, scdc, 8u, false, false);
+	expect(planOdd.status == HdmiPlanStatus::Ok && planEven.status == HdmiPlanStatus::Ok,
+	       "odd-HFP 1440p144 and even 1440p60 HDMI plans succeed");
+
+	const HdmiRoute route { 2u, 2u, 2u, 2u, 2u, 2u };
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
+	AviInfoParams avi {};
+	avi.quantRange = HdmiQuantRange::Full;
+
+	// 1. Cold-start HDMI with odd HFP sets OTG_H_TIMING_DIV_MODE_MANUAL (bit 8).
+	FakeHdmiHw hw {};
+	hw.otgIdx = route.otg;
+	hw.digIdx = route.dig;
+	hw.linkIdx = route.link;
+	hw.strictColdStartHw = true;
+	const uint64_t oddFrameUs = 1000000000ULL / tOdd144.refreshMilliHz();
+	const uint64_t evenFrameUs = 1000000000ULL / tEven60.refreshMilliHz();
+	hw.activeFramePeriodUs = oddFrameUs;
+	hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + route.otg * 2u] = 0x80000000u;
+	hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + route.otg * 2u] = (1u << 8);
+	hw.regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] = 0u;
+	hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + otgOff] = 0u;
+	hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + route.otg] = 0u;
+	hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + route.otg * rdna4modeset::kSeg2OdmStride] = 0u;
+	hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + otgOff] = 0u;
+	hw.regs[seg2 + rdna4hdmiauto::kSeg2OppPipe0Control + route.otg * rdna4hdmiauto::kSeg2OppPipeStride] = 0u;
+	hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + route.link * rdna4modeset::kSeg2DigStride] = 0x5u;
+	HdmiPriorLink prior {};
+	const auto rCold = switch_hdmi_mode(hw.iface(), route, tOdd144, planOdd, prior, avi,
+	                                    nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+	expect(rCold.status == HdmiSwitchStatus::Ok &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] == rdna4modeset::kOtgHDivModeManualBit,
+	       "cold-start HDMI odd-HFP sets OTG_H_TIMING_DIV_MODE_MANUAL (0x100)");
+	hw.strictColdStartHw = false;
+
+	// 2. Warm HDMI odd -> failed even rolls back and restores bit 8 (0x100).
+	prior.transport = HdmiTransport::HdmiTmds;
+	prior.pixelClockKhz = 592000u;
+	prior.bpc = 8u;
+	prior.scdcPresent = true;
+	prior.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+	hw.activeFramePeriodUs = 0ULL; // force RateMismatch rollback
+	const auto rRb = switch_hdmi_mode(hw.iface(), route, tEven60, planEven, prior, avi,
+	                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/false);
+	expect(rRb.status == HdmiSwitchStatus::RateMismatch && rRb.rolledBack &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] == rdna4modeset::kOtgHDivModeManualBit,
+	       "warm HDMI rollback from even target restores prior odd OTG_H_TIMING_DIV_MODE_MANUAL");
+
+	// 3. Warm HDMI odd -> even clears bit 8, then even -> odd re-sets bit 8.
+	hw.activeFramePeriodUs = evenFrameUs;
+	const auto rEven = switch_hdmi_mode(hw.iface(), route, tEven60, planEven, prior, avi,
+	                                    nullptr, /*verifyFrames=*/true, /*coldStart=*/false);
+	expect(rEven.status == HdmiSwitchStatus::Ok &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] == 0u,
+	       "warm HDMI switch odd -> even clears OTG_H_TIMING_DIV_MODE_MANUAL");
+
+	prior.pixelClockKhz = 241500u;
+	prior.scdcTmdsConfig = 0u;
+	hw.activeFramePeriodUs = oddFrameUs;
+	const auto rOdd2 = switch_hdmi_mode(hw.iface(), route, tOdd144, planOdd, prior, avi,
+	                                    nullptr, /*verifyFrames=*/true, /*coldStart=*/false);
+	expect(rOdd2.status == HdmiSwitchStatus::Ok &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] == rdna4modeset::kOtgHDivModeManualBit,
+	       "warm HDMI switch even -> odd re-sets OTG_H_TIMING_DIV_MODE_MANUAL");
+
+	// 4. Non-ODM FRL switch onto odd HFP keeps bit 8 intact (no full 0u clobber in Step 6).
+	const auto capsFrl = make_hdmi21_caps(6u);
+	auto planFrlOdd = plan_hdmi_mode(tOdd144, capsFrl, scdc, 8u, false, true);
+	planFrlOdd.detachedPlane = true;
+	hw.frlScript = { { 0x00u, 0x00u } };
+	prior.pixelClockKhz = 592000u;
+	const auto rFrlOdd = switch_hdmi_mode(hw.iface(), route, tOdd144, planFrlOdd, prior, avi,
+	                                      nullptr, /*verifyFrames=*/true, /*coldStart=*/false);
+	expect(rFrlOdd.status == HdmiSwitchStatus::Ok &&
+	       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTimingCntl + otgOff] == rdna4modeset::kOtgHDivModeManualBit,
+	       "warm non-ODM HDMI FRL switch on odd HFP preserves OTG_H_TIMING_DIV_MODE_MANUAL");
+}
+
 } // namespace
 
 int main() {
@@ -3562,6 +3652,7 @@ int main() {
 	test_hpo_frl_dsc_teardown_dual_odm_and_boot_args();
 	test_avi_itc_and_hf_vsif_allm();
 	test_hdmi_odm_clock_floor_halving_and_rollback();
+	test_hdmi_odd_horizontal_timing_manual_div_mode();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

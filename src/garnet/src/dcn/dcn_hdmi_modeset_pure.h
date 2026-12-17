@@ -1996,7 +1996,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			if (snap.optcMemCfg != 0xFFFFFFFFu) {
 				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, snap.optcMemCfg & 0xFFFFu);
 			}
-			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, snap.hTimingCntl);
+			if (snap.hTimingCntl != 0xFFFFFFFFu) {
+				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, snap.hTimingCntl);
+			}
 		}
 		bool frlPhyDisabledInRollback = false;
 		if (touchedHpoClocks) {
@@ -2038,6 +2040,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				}
 			}
 			if (touchedVtg) {
+				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, 0u);
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, 1u << 31, 0u);
 			}
 			if (touchedY420Pipe) {
@@ -2173,7 +2176,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HBlankSE + otgOff, snap.hBlankSE);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HSyncA + otgOff, snap.hSyncA);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HSyncACntl + otgOff, snap.hSyncACntl);
-		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, snap.hTimingCntl);
+		if (snap.hTimingCntl != 0xFFFFFFFFu) {
+			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, snap.hTimingCntl);
+		}
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VTotal + otgOff, snap.vTotal);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VTotalMin + otgOff, snap.vTotalMin);
 		(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VTotalMax + otgOff, snap.vTotalMax);
@@ -2623,7 +2628,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	// 4. Program OTG timing, global sync, VTG (with VTG_ENABLE bit 31), FMT bit depth, and DIG_HDMI_CONTROL.
 	bool wrOk = true;
 	if (coldStart) {
-		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, 0u);
+		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, tr.hTimingManualBit);
+	} else {
+		wrOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+		                 rdna4modeset::kOtgHDivModeManualBit, tr.hTimingManualBit);
 	}
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTotal + otgOff, tr.hTotal);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HBlankSE + otgOff, tr.hBlankSE);
@@ -2900,7 +2908,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			detOdmOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, mem2);
 			detOdmOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, src2);
 			detOdmOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcWidthCtrl + odmOff, wid2);
-			detOdmOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, 1u);
+			detOdmOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+			                     rdna4modeset::kOtgHDivModeMask | rdna4modeset::kOtgHDivModeManualBit,
+			                     1u | tr.hTimingManualBit);
 			if (!detOdmOk) {
 				res.status = HdmiSwitchStatus::ResizeFailed;
 				res.failSubstage = HdmiFailSubstage::ResizeGeometry;
@@ -2952,7 +2962,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcWidthCtrl + odmOff,
 				              rdna4modeset::optcWidthControlValue(target.width, plan.useDsc, sliceW));
 			}
-			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, 0u);
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff,
+			               rdna4modeset::kOtgHDivModeMask | rdna4modeset::kOtgHDivModeManualBit,
+			               tr.hTimingManualBit);
 		} else {
 			(void)rdna4modeset::programOdmTopologyLocked(
 			    rio, route.otg, primaryPipe, priorPartner, /*enableCombine=*/false,

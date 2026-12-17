@@ -695,6 +695,23 @@ inline bool selectMinUhbrLink(const rdna4aux::DpcdCaps &dpcd, uint64_t requiredK
 	return false;
 }
 
+// Horizontal timing divisibility by 2 (matches dcn401_hwseq enable_stream_timing_calc
+// and dml2_pmo_dcn4_fams2 is_h_timing_divisible_by): any odd Htotal, Hblank start/end,
+// or Hsync width requires OTG_H_TIMING_DIV_MODE_MANUAL (bit 8) and forbids 2:1 ODM.
+constexpr bool h_timing_divisible_by_2(const rdna4edidmodes::DetailedTiming &t) {
+	if (t.hSyncOffset > t.hBlank) return false;
+	const uint32_t hTotal = static_cast<uint32_t>(t.hTotal());
+	const uint32_t hBlankStart = hTotal - t.hSyncOffset;
+	if (t.width > hBlankStart) return false;
+	const uint32_t hBlankEnd = hBlankStart - t.width;
+	return ((hTotal & 1u) == 0u) && ((hBlankStart & 1u) == 0u) &&
+	       ((hBlankEnd & 1u) == 0u) && ((t.hSyncWidth & 1u) == 0u);
+}
+
+constexpr uint32_t otg_h_timing_manual_bit(const rdna4edidmodes::DetailedTiming &t) {
+	return h_timing_divisible_by_2(t) ? 0u : kOtgHDivModeManualBit;
+}
+
 // Build a capability-driven, strictly monotonic fallback ladder for `target` from live sink DPCD + GPU caps.
 // ZERO hardcoded rates/monitors/timings. Rung 0 is the primary optimal plan:
 //   - Preserves 8b/10b DIO uncompressed when the mode already fits cleanly in 8b/10b;
@@ -721,7 +738,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	const bool singleDispOk = (maxDispClkKhz == 0u || needDisp1 <= maxDispClkKhz);
 	const bool singleDppOk  = (maxDppClkKhz == 0u || needDpp1 <= maxDppClkKhz);
 	const bool singleWidthOk = (t.width <= kDcn41MaxSliceWidth);
-	const bool odmClksOk = allowOdmCombine && ((t.width & 1u) == 0u) &&
+	const bool odmClksOk = allowOdmCombine && h_timing_divisible_by_2(t) &&
 	                       (t.width / 2u <= kDcn41MaxSliceWidth) &&
 	                       (maxDispClkKhz == 0u || needDisp2 <= maxDispClkKhz) &&
 	                       (maxDppClkKhz == 0u || needDpp2 <= maxDppClkKhz);
@@ -1433,7 +1450,7 @@ inline rdna4uhbr::HpoHw makeHpoHw(const Hw &hw) {
 }
 
 struct TimingRegs {
-	uint32_t hTotal, hBlankSE, hSyncA, hSyncACntl;
+	uint32_t hTotal, hBlankSE, hSyncA, hSyncACntl, hTimingManualBit;
 	uint32_t vTotal, vTotalMin, vTotalMax, vBlankSE, vSyncA, vSyncACntl;
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t msa1, msa2, msa3, msa4;
@@ -1468,6 +1485,7 @@ inline bool computeTimingRegs(const rdna4edidmodes::DetailedTiming &t,
 	out->hSyncA = (t.hSyncWidth << 16);
 	out->hBlankSE = (hBlankEnd << 16) | hBlankStart;
 	out->hSyncACntl = t.hPositive ? 0u : 1u;
+	out->hTimingManualBit = otg_h_timing_manual_bit(t);
 	out->vTotal = vTotal - 1u;
 	out->vTotalMin = vTotal - 1u;
 	out->vTotalMax = vTotal - 1u;
@@ -2605,7 +2623,7 @@ struct Snapshot {
 	uint32_t hpoStreamEnc, hpoLinkEnc, otgCtrl;
 	uint32_t dtoPhase, dtoModulo, pixRateDiv;
 	uint32_t symClkEn, digBeClk, digBeCntl, digBeEn, digFeClk, digFeCntl, digFeEn, digStreamMap;
-	uint32_t hTotal, hBlankSE, hSyncA, hSyncACntl;
+	uint32_t hTotal, hBlankSE, hSyncA, hSyncACntl, hTimingCntl;
 	uint32_t vTotal, vTotalMin, vTotalMax, vBlankSE, vSyncA, vSyncACntl;
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t optcDataSrc, optcMemCfg, optcDataFmt, optcBytesPerPx, optcWidthCtrl;
@@ -2670,6 +2688,7 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->hBlankSE   = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HBlankSE + ob);
 	s->hSyncA     = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob);
 	s->hSyncACntl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HSyncACntl + ob);
+	s->hTimingCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob);
 	s->vTotal     = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotal + ob);
 	s->vTotalMin  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob);
 	s->vTotalMax  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob);
@@ -3021,7 +3040,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	uint32_t targetPartner = kNoPartnerPipe;
 	if (plan.useOdmCombine) {
-		if (!resizeActive || (target.width & 1u) != 0u) {
+		if (!resizeActive || !h_timing_divisible_by_2(target)) {
 			res.status = kUnsupported;
 			return res;
 		}
@@ -3462,7 +3481,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			restore(2u, kSeg2OptcBytesPerPx + odmB, snap.optcBytesPerPx);
 			restore(2u, kSeg2OptcWidthCtrl + odmB, snap.optcWidthCtrl);
 		}
-		if (topologyTouched) restore(2u, kSeg2Otg0HTimingCntl + ob, resizeSnap.otgHTimingCntl);
+		restore(2u, kSeg2Otg0HTimingCntl + ob, topologyTouched ? resizeSnap.otgHTimingCntl : snap.hTimingCntl);
 		restore(2u, kSeg2Otg0HTotal + ob, snap.hTotal);
 		restore(2u, kSeg2Otg0HBlankSE + ob, snap.hBlankSE);
 		restore(2u, kSeg2Otg0HSyncA + ob, snap.hSyncA);
@@ -3637,6 +3656,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	startOtgClocks();
 	if (activeUseDsc != snap.dscWasOn || activeUseDsc) {
 		configureOptcDsc(hw, out.otg, activeUseDsc, activeUseDsc ? &dscParams : nullptr);
+	}
+	const uint32_t curHTiming = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob);
+	if (curHTiming != 0xffffffffu) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob,
+		               (curHTiming & ~kOtgHDivModeManualBit) | tr.hTimingManualBit);
 	}
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
 	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
