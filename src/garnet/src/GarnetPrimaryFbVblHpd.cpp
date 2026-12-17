@@ -753,6 +753,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             fHdrExitDefer.cancel();
             fHdrMetaValid = false;
             fHdrRequested = false;
+            fHdrPayloadDirty = false;
             fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
             if (fHdrActive) {
                 fHdrActive = false;
@@ -851,10 +852,15 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                             syncHardwareVbl(false, drv);
                             vblDispatchDrain();
                             markCursorNeedsProgram();
+                            const bool prevHpdHdrActive = fHdrActive;
+                            bool modeHdrChanged = false;
                             if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
-                                                        /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
+                                                        /*forceRetrain=*/true, /*deferPostModePolicy=*/true,
+                                                        &modeHdrChanged) ==
                                 kIOReturnSuccess) {
                                 syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                                hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
+                                hdrActive = fHdrActive;
                                 optimizeDet0AndUclkLocked(drv);
                                 didRecover = true;
                                 shortRetry.retries = 0u;
@@ -911,12 +917,17 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                     syncHardwareVbl(false, drv);
                     vblDispatchDrain();
                     markCursorNeedsProgram();
+                    const bool prevHpdHdrActive = fHdrActive;
+                    bool modeHdrChanged = false;
                     if (applyHardwareModeLocked(targetMode, fCurrentDepth,
-                                                /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
+                                                /*forceRetrain=*/true, /*deferPostModePolicy=*/true,
+                                                &modeHdrChanged) ==
                         kIOReturnSuccess) {
                         fCurrentMode = targetMode;
                         publishActiveModeDimsLocked();
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                        hdrChanged = hdrChanged || modeHdrChanged || (fHdrActive != prevHpdHdrActive);
+                        hdrActive = fHdrActive;
                         optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }

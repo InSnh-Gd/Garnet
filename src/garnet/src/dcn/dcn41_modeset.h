@@ -2780,6 +2780,8 @@ struct ApplyResult {
 	rdna4det::Status crbStatus { rdna4det::kOk };
 	bool uhbrActive { false };
 	uint32_t fallbackSteps { 0u };
+	bool hdr10Applied { false };
+	bool hdr10UsedVsc { false };
 };
 
 struct LinkLadderExecOut {
@@ -2967,7 +2969,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
                              int32_t planeDepth = -1,
                              const ModeGeometry *geom = nullptr,
                              bool allowUhbr = true,
-                             DegradedLinkCap *degradedCap = nullptr) {
+                             DegradedLinkCap *degradedCap = nullptr,
+                             const HdrMeta *hdrMeta = nullptr) {
 	ApplyResult res { kInvalid, 0u, LinkTier::Unsupported, false };
 	if (!hw.rdSeg || !hw.wrSeg || !hw.nowUs || !hw.delayUs || !out.found || !out.isDp || out.otg >= 4u || out.dig >= 4u)
 		return res;
@@ -3878,10 +3881,19 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 	}
 
-	// 7 & 8. Program MSA + pixel format and unblank stream (HPO 128b/132b OR DIO 8b/10b).
+	// 7 & 8. Program MSA + pixel format, optional pre-unblank HDR10 SDP/VSC, and unblank stream.
+	bool hdr10Applied = false;
+	bool hdr10UsedVsc = false;
 	if (activeUseUhbr) {
-		if (!rdna4uhbr::programHpoStreamMsa(hpoHw, activeSe, target, activeBpc, activeUseDsc, false, false) ||
-		    !rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg)) {
+		if (!rdna4uhbr::programHpoStreamMsa(hpoHw, activeSe, target, activeBpc, activeUseDsc, false, false)) {
+			res.status = kUnblankTimeout;
+			rollback();
+			return res;
+		}
+		if (hdrMeta != nullptr && activeBpc >= 10u) {
+			hdr10Applied = enterHdr10Signaling(hw, targetOut, dpcd, activeBpc, *hdrMeta, &hdr10UsedVsc);
+		}
+		if (!rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg)) {
 			res.status = kUnblankTimeout;
 			rollback();
 			return res;
@@ -3912,6 +3924,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 		}
 		programVidMN(target.pixelClockHz, activeLinkRate, targetPixCode);
+
+		// Program VSC + HDR SMD before unblanking so the sink latches mode + HDR10 in one transition.
+		if (hdrMeta != nullptr && activeBpc >= 10u) {
+			hdr10Applied = enterHdr10Signaling(hw, targetOut, dpcd, activeBpc, *hdrMeta, &hdr10UsedVsc);
+		}
 
 		if (!resyncAndUnblank(targetPixCode)) {
 			res.status = kUnblankTimeout;
@@ -3983,6 +4000,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	res.odmCombined = activeUseOdm;
 	res.partnerPipe = activeUseOdm ? targetPartner : kNoPartnerPipe;
 	res.uhbrActive = activeUseUhbr;
+	res.hdr10Applied = hdr10Applied;
+	res.hdr10UsedVsc = hdr10Applied && hdr10UsedVsc;
 	if (hw.raiseClocks && (holdDisp != plan.needDispClkKhz || holdDpp != plan.needDppClkKhz)) {
 		(void)hw.raiseClocks(hw.cookie, plan.needDispClkKhz, plan.needDppClkKhz);
 	}

@@ -320,8 +320,10 @@ void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
     if (!mem) return;
     IOMemoryMap *map = mem->map(kIOMapWriteCombineCache);
     if (!map) map = mem->map();
+    bool cleared = false;
     if (map && map->getVirtualAddress() && map->getLength() >= len) {
         bzero(reinterpret_cast<void *>(map->getVirtualAddress()), static_cast<size_t>(len));
+        cleared = true;
     }
     if (map) map->release();
     mem->release();
@@ -330,6 +332,15 @@ void AMDGarnetPrimaryFramebuffer::clearConsoleVram(uint32_t bytes) {
             amdgpu::amdgpu_hdp_flush(*dev);
         }
         drv->release();
+    }
+    if (cleared) {
+        const uint64_t activePlaneBytes =
+            (fConsoleRow != 0u && fConsoleH != 0u)
+                ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
+                : fConsoleLen;
+        if (len >= activePlaneBytes || len >= fConsoleLen) {
+            fConsoleClean = true;
+        }
     }
 }
 
@@ -485,6 +496,8 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     fHdrMetaValid = false;
     fHdrRequested = false;
     fHdrActive = false;
+    fHdrPayloadDirty = false;
+    fConsoleClean = false;
     fDet0Expanded = false;
     fUclkFloor = UclkFloor::Unmanaged;
     fUclkPinned = false;
@@ -1424,6 +1437,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     fTransform      = targetTransform;
     __atomic_store_n(&fTransformAtomic, targetTransform, __ATOMIC_RELEASE);
 
+    const bool prevHdrActive = fHdrActive;
+    bool modesetHdrChanged = false;
     IOReturn rc = kIOReturnSuccess;
     {
         rdna4dcn::ScopedDisplayTransition transGuard;
@@ -1431,7 +1446,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
             rc = applyPlaneDepthOnlyLocked(depth);
         } else {
             rc = applyHardwareModeLocked(displayMode, depth, /*forceRetrain=*/false,
-                                         /*deferPostModePolicy=*/true);
+                                         /*deferPostModePolicy=*/true, &modesetHdrChanged);
         }
 
         if (rc == kIOReturnSuccess) {
@@ -1468,6 +1483,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     rdna4_agdc_port_state agdcSnap {};
     if (rc == kIOReturnSuccess) {
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+        hdrChanged = hdrChanged || modesetHdrChanged || (fHdrActive != prevHdrActive);
+        hdrActive = fHdrActive;
         if (!depthOnly) {
             optimizeDet0AndUclkLocked(drv);
         }
@@ -1779,7 +1796,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
         rdna4edidmodes::DetailedTiming curTmp {};
         if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTmp)) {
             fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-            if (!fHdrMetaValid) fHdrRequested = false;
+            if (!fHdrMetaValid && !fHdrActive) fHdrRequested = false;
             resetCurrent = true;
             agdcSnap = make_primary_agdc_state(
                 fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
@@ -1890,7 +1907,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     rdna4edidmodes::DetailedTiming curTmp {};
     if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTmp)) {
         fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
-        if (!fHdrMetaValid) fHdrRequested = false;
+        if (!fHdrMetaValid && !fHdrActive) fHdrRequested = false;
         resetCurrent = true;
         agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
@@ -2048,6 +2065,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         IOLockLock(fFbLock);
         fHdrMetaValid = false;
         fHdrRequested = false;
+        fHdrPayloadDirty = false;
         fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
         rdna4fbprimary::fbTelemetryRecordHdrm(fTelem, false);
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
@@ -2237,6 +2255,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         IOLockLock(fFbLock);
         fHdrMetaValid = false;
         fHdrRequested = false;
+        fHdrPayloadDirty = false;
         fHdrMeta = rdna4modeset::defaultBt2020HdrMeta();
         rdna4fbprimary::fbTelemetryRecordHdrm(fTelem, false);
         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
@@ -2577,8 +2596,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
             return kIOReturnBadArgument;
         }
         uint32_t refWhite = 203u;
+        const rdna4modeset::HdrMeta prevMeta = fHdrMeta;
         rdna4modeset::hdrMetaFromAppleV1(raw64, &fHdrMeta, &refWhite);
         __atomic_store_n(&fHdrRefWhiteNits, refWhite, __ATOMIC_RELEASE);
+        if (memcmp(&prevMeta, &fHdrMeta, sizeof(fHdrMeta)) != 0) {
+            fHdrPayloadDirty = true;
+        }
         fHdrMetaValid = true;
         fHdrRequested = true;
     } else {
@@ -2586,6 +2609,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
         __atomic_store_n(&fHdrRefWhiteNits, 203u, __ATOMIC_RELEASE);
         fHdrMetaValid = false;
         fHdrRequested = false;
+        fHdrPayloadDirty = false;
     }
     rdna4fbprimary::fbTelemetryRecordHdrm(fTelem, act == rdna4fbprimary::HdrMetaPayloadAction::Apply);
     syncHdr10SignalingLocked(&hdrChanged, &hdrActive);

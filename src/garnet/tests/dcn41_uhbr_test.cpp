@@ -971,6 +971,25 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       "DPCD 0x0108=0x02 and 0x0100=UHBR13.5 active");
 		expect(mock.deniedWrites == 0u, "DIO->HPO modeset zero denied writes");
 
+		// Pre-unblank HPO HDR10 in applyMode(): programs HPO VPG0/VPG3 + VID_MSA7 MISC1[6] + GSP0/GSP3 atomically.
+		{
+			MockUhbrDcn hdrMock;
+			hdrMock.initLiveDio4k60();
+			auto dpcdVsc = dpcd;
+			dpcdVsc.dprxFeature = 0x08u;
+			const HdrMeta meta = defaultBt2020HdrMeta();
+			const ApplyResult rHdr = applyMode(hdrMock.makeHw(), out, dpcdVsc, t4k160, 1900000u, 1800000u,
+			                                   true, true, false, 10u, 10u, 1, nullptr, true, nullptr, &meta);
+			expect(rHdr.status == rdna4modeset::kOk && !rHdr.rolledBack && rHdr.uhbrActive &&
+			       rHdr.hdr10Applied && rHdr.hdr10UsedVsc,
+			       "HPO UHBR applyMode with hdrMeta applies HDR10 + VSC atomically before unblank");
+			expect((hdrMock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0] & 1u) != 0u &&
+			       (hdrMock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 3u] & 1u) != 0u &&
+			       (hdrMock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + 7u] & (0x40u << 24)) != 0u &&
+			       hdrMock.deniedWrites == 0u,
+			       "HPO applyMode leaves GSP0+GSP3+VID_MSA7 MISC1[6] armed with zero denied writes");
+		}
+
 		// Transition HPO -> DIO back to 4K@60Hz (fits HBR2 8b/10b)
 		auto hpoOut = out;
 		hpoOut.isHpo = true;

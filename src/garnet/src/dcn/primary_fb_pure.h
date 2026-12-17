@@ -603,6 +603,44 @@ constexpr bool hdr10_preconditions_met(bool hdr10Gate, const rdna4edidmodes::Cta
 	       (depth == 0 || depth == 1) && hdrRequested;
 }
 
+// Classify whether syncHdr10SignalingLocked() must reprogram wire HDR10 packets (VPG/SDP/InfoFrame),
+// only reconcile the gamma HDR10 lock, or skip completely to avoid redundant VPG re-uploads.
+enum class HdrSyncAction : uint8_t {
+	NoOp            = 0u,
+	SyncGammaOnly   = 1u,
+	ProgramHardware = 2u,
+};
+
+constexpr HdrSyncAction classify_hdr10_sync_action(bool want, bool hwActive,
+                                                   bool gammaHdrActive,
+                                                   bool payloadDirty,
+                                                   bool forceReprogram) {
+	if (want != hwActive || (want && (payloadDirty || forceReprogram))) {
+		return HdrSyncAction::ProgramHardware;
+	}
+	if (gammaHdrActive != want) {
+		return HdrSyncAction::SyncGammaOnly;
+	}
+	return HdrSyncAction::NoOp;
+}
+
+// Pre-depth-switch HDR10 exit only applies when switching to depth=0 while transitioning out of
+// HDR10 (!hdrRequested); hdr10_preconditions_met() permits depth=0/1 so calling sync while
+// hdrRequested==true would spuriously re-enter HDR10 instead of exiting.
+constexpr bool should_exit_hdr10_before_depth_switch(int32_t targetDepth,
+                                                     bool hdrActive,
+                                                     bool hdrRequested) {
+	return targetDepth == 0 && hdrActive && !hdrRequested;
+}
+
+// Skip repeated 33 MB WC boot-console clears once already zeroed while DisplayPipe owns scanout;
+// always clear on geometry change, first depth transition from boot console, or SW fallback.
+constexpr bool should_clear_console_vram(bool geomChanged,
+                                         bool consoleClean,
+                                         bool displayPipeArmed) {
+	return geomChanged || !consoleClean || !displayPipeArmed;
+}
+
 inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
 	if (!out) return false;
 	if (depth == 0) {

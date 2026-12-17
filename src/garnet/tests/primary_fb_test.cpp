@@ -2686,6 +2686,53 @@ int main() {
 		       "upsertInstalledMode rejects 1025th distinct mode cleanly at kMaxInstalledModes");
 	}
 
+	// Idempotent HDR10 sync classification, pre-depth-switch HDR exit gating, and boot console clear dedup.
+	{
+		// Already-active HDR10 with matching gamma and clean payload must be a complete no-op (zero VPG re-uploads).
+		expect(classify_hdr10_sync_action(/*want=*/true, /*hwActive=*/true, /*gamma=*/true,
+		                                  /*dirty=*/false, /*force=*/false) == HdrSyncAction::NoOp,
+		       "classify_hdr10_sync_action returns NoOp when HDR10 and gamma lock already match");
+		// Drifted gamma lock on already-active HDR10 reconciles gamma only without touching wire VPG/SDP.
+		expect(classify_hdr10_sync_action(true, true, false, false, false) == HdrSyncAction::SyncGammaOnly,
+		       "classify_hdr10_sync_action returns SyncGammaOnly when only gamma lock drifted");
+		// Metadata update or wake force-reprogram re-uploads wire HDR10 packets.
+		expect(classify_hdr10_sync_action(true, true, true, /*dirty=*/true, false) == HdrSyncAction::ProgramHardware,
+		       "classify_hdr10_sync_action reprograms wire when HDR metadata payload changed");
+		expect(classify_hdr10_sync_action(true, true, true, false, /*force=*/true) == HdrSyncAction::ProgramHardware,
+		       "classify_hdr10_sync_action reprograms wire when wake/retrain forces HDR10 refresh");
+		// Entering or exiting HDR10 always programs wire hardware.
+		expect(classify_hdr10_sync_action(true, false, false, false, false) == HdrSyncAction::ProgramHardware,
+		       "classify_hdr10_sync_action programs wire on HDR10 enter");
+		expect(classify_hdr10_sync_action(false, true, true, false, false) == HdrSyncAction::ProgramHardware,
+		       "classify_hdr10_sync_action programs wire on HDR10 exit");
+		// Already SDR must never emit spurious EOTF=0 exit even with forceReprogram or dirty flags.
+		expect(classify_hdr10_sync_action(false, false, false, true, true) == HdrSyncAction::NoOp,
+		       "classify_hdr10_sync_action stays NoOp on SDR display even when forceReprogram=true");
+		expect(classify_hdr10_sync_action(false, false, true, false, false) == HdrSyncAction::SyncGammaOnly,
+		       "classify_hdr10_sync_action unlocks stale gamma on SDR without touching wire");
+
+		// Pre-depth-switch HDR exit only fires when leaving HDR10 (!hdrRequested) to depth=0.
+		expect(!should_exit_hdr10_before_depth_switch(0, /*hdrActive=*/true, /*hdrRequested=*/true),
+		       "depth=0 switch while hdrRequested=true must not trigger bogus pre-depth HDR10 sync");
+		expect(should_exit_hdr10_before_depth_switch(0, true, false),
+		       "depth=0 switch while leaving HDR10 (!hdrRequested) exits HDR10 before plane switch");
+		expect(!should_exit_hdr10_before_depth_switch(1, true, false),
+		       "depth=1 switch does not trigger pre-depth HDR10 exit");
+		expect(!should_exit_hdr10_before_depth_switch(0, false, false),
+		       "depth=0 switch when already SDR does not trigger pre-depth HDR10 exit");
+
+		// Boot console VRAM clear runs once on first depth switch, always on geometry change or SW fallback,
+		// and skips repeated 33 MB WC clears once already clean while DisplayPipe owns scanout.
+		expect(should_clear_console_vram(/*geomChanged=*/false, /*clean=*/false, /*pipeArmed=*/true),
+		       "first boot depth switch clears dirty boot console VRAM");
+		expect(!should_clear_console_vram(false, /*clean=*/true, /*pipeArmed=*/true),
+		       "subsequent depth switch skips redundant clear while console is clean and DisplayPipe armed");
+		expect(should_clear_console_vram(/*geomChanged=*/true, true, true),
+		       "geometry change always clears console VRAM");
+		expect(should_clear_console_vram(false, true, /*pipeArmed=*/false),
+		       "SW fallback (!DisplayPipe armed) always clears console VRAM on depth change");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

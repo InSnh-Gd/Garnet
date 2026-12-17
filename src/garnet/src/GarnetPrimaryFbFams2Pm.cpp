@@ -1030,6 +1030,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                         }
                         if (fHdrActive) {
                             __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
+                            fHdrPayloadDirty = false;
                             // syncHdr10SignalingLocked() early-returns when both sides are
                             // already false, so release the gamma controller and DDC locks here
                             // or post-DPMS SDR gamma and brightness stay HDR10-locked.
@@ -1165,7 +1166,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                     syncAudioAndVrrLocked(drv, curTiming);
                 }
                 bool hdrChg = false, hdrAct = false;
-                syncHdr10SignalingLocked(&hdrChg, &hdrAct);
+                syncHdr10SignalingLocked(&hdrChg, &hdrAct, /*forceReprogram=*/!needFullRetrain);
                 garnet_ddc_set_hdr_active(0u, hdrAct);
             }
         }
@@ -1532,13 +1533,16 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
         !hadBroughtUp ||
         !rdna4fbprimary::timing_matches_for_wake(broughtUpTiming, targetTiming));
 
+    const bool prevColdHdrActive = fHdrActive;
+    bool coldModeHdrChanged = false;
     if (needSwitch) {
         RDNA4LOG("primary-fb: post-D3cold restoring pre-S3 mode=%#x depth=%d (%ux%u@%ukHz)",
                  static_cast<unsigned>(targetModeId), static_cast<int>(targetDepth),
                  targetTiming.width, targetTiming.height,
                  static_cast<unsigned>((targetTiming.pixelClockHz + 500ull) / 1000ull));
         if (applyHardwareModeLocked(targetModeId, targetDepth,
-                                    /*forceRetrain=*/false, /*deferPostModePolicy=*/true) == kIOReturnSuccess) {
+                                    /*forceRetrain=*/false, /*deferPostModePolicy=*/true,
+                                    &coldModeHdrChanged) == kIOReturnSuccess) {
             fCurrentMode  = targetModeId;
             fCurrentDepth = targetDepth;
             publishActiveModeDimsLocked();
@@ -1559,6 +1563,10 @@ bool AMDGarnetPrimaryFramebuffer::coldWakePrimaryLocked(GarnetDriver *driver,
         syncAudioAndVrrLocked(driver, activeTiming);
     }
     syncHdr10SignalingLocked(outHdrChanged, outHdrActive);
+    if (outHdrChanged && (coldModeHdrChanged || (fHdrActive != prevColdHdrActive))) {
+        *outHdrChanged = true;
+    }
+    if (outHdrActive) *outHdrActive = fHdrActive;
     optimizeDet0AndUclkLocked(driver);
     markCursorNeedsProgram();
     freeSnapshots();
@@ -1592,6 +1600,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     if (driver && fFbLock && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         IOLockLock(fFbLock);
         // S3 resume may reset CRB/DET back to firmware defaults; re-verify DET, FAMS2, and UCLK.
+        fConsoleClean = false;
         fDet0Expanded = false;
         resetFams2AfterWakeLocked();
         ++fUclkWatchGeneration;
@@ -1652,17 +1661,22 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
                     }
                 }
             }
+            const bool prevWakeHdrActive = fHdrActive;
+            bool wakeHdrChanged = false;
             if (wakeNeedsRetrain) {
                 RDNA4LOG("primary-fb: S3 wake detected DIG FIFO/stream fault on otg=%u — retraining", activeOtg());
                 (void)applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
-                                              /*forceRetrain=*/true, /*deferPostModePolicy=*/true);
+                                              /*forceRetrain=*/true, /*deferPostModePolicy=*/true,
+                                              &wakeHdrChanged);
             } else {
                 rdna4edidmodes::DetailedTiming curTiming {};
                 if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
                     syncAudioAndVrrLocked(driver, curTiming);
                 }
             }
-            syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+            syncHdr10SignalingLocked(&hdrChanged, &hdrActive, /*forceReprogram=*/!wakeNeedsRetrain);
+            hdrChanged = hdrChanged || wakeHdrChanged || (fHdrActive != prevWakeHdrActive);
+            hdrActive = fHdrActive;
             optimizeDet0AndUclkLocked(driver);
             markCursorNeedsProgram();
         }
@@ -1769,6 +1783,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
                             fHdmiPrior.pixelEncoding, activeOtg(), curVic);
                     }
                     fHdrActive = false;
+                    fHdrPayloadDirty = false;
                 }
             }
         }
