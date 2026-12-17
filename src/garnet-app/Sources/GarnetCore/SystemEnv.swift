@@ -29,6 +29,14 @@ public protocol CommandRunning: Sendable {
         timeoutSeconds: TimeInterval?,
         maxOutputBytes: Int?
     ) -> CommandResult
+    func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int?,
+        retainTail: Bool
+    ) -> CommandResult
 }
 
 public extension CommandRunning {
@@ -40,14 +48,16 @@ public extension CommandRunning {
         _ executable: String,
         _ arguments: [String],
         timeoutSeconds: TimeInterval?,
-        maxOutputBytes: Int? = nil
+        maxOutputBytes: Int? = nil,
+        retainTail: Bool = false
     ) -> CommandResult {
         run(
             executable,
             arguments: arguments,
             environment: nil,
             timeoutSeconds: timeoutSeconds,
-            maxOutputBytes: maxOutputBytes
+            maxOutputBytes: maxOutputBytes,
+            retainTail: retainTail
         )
     }
 
@@ -60,12 +70,36 @@ public extension CommandRunning {
     ) -> CommandResult {
         run(executable, arguments: arguments, environment: environment)
     }
+
+    func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int? = nil,
+        retainTail: Bool
+    ) -> CommandResult {
+        run(
+            executable,
+            arguments: arguments,
+            environment: environment,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxOutputBytes
+        )
+    }
 }
 
 private final class PipeDataBox: @unchecked Sendable {
     private let lock = NSLock()
+    private let maxBytes: Int?
+    private let retainTail: Bool
     private var data = Data()
     private var stopRequested = false
+
+    init(maxBytes: Int? = nil, retainTail: Bool = false) {
+        self.maxBytes = maxBytes
+        self.retainTail = retainTail
+    }
 
     func requestStop() {
         lock.lock()
@@ -80,25 +114,49 @@ private final class PipeDataBox: @unchecked Sendable {
         return v
     }
 
-    func append(_ bytes: UnsafeRawPointer, count: Int, maxBytes: Int?) {
+    func append(_ bytes: UnsafeRawPointer, count: Int) {
         guard count > 0 else { return }
+        let ptr = bytes.assumingMemoryBound(to: UInt8.self)
         lock.lock()
-        if let maxBytes {
+        defer { lock.unlock() }
+        guard let maxBytes else {
+            data.append(ptr, count: count)
+            return
+        }
+        guard maxBytes > 0 else { return }
+        if !retainTail {
             if data.count < maxBytes {
                 let take = min(count, maxBytes - data.count)
-                data.append(bytes.assumingMemoryBound(to: UInt8.self), count: take)
+                data.append(ptr, count: take)
             }
-        } else {
-            data.append(bytes.assumingMemoryBound(to: UInt8.self), count: count)
+            return
         }
-        lock.unlock()
+        if count >= maxBytes {
+            data = Data(bytes: ptr.advanced(by: count - maxBytes), count: maxBytes)
+            return
+        }
+        data.append(ptr, count: count)
+        // Compact once buffer reaches 2x cap so peak memory stays bounded while keeping amortized O(1) appends.
+        if data.count >= maxBytes && data.count - maxBytes >= maxBytes {
+            let dropCount = data.count - maxBytes
+            data = data.withUnsafeBytes { raw -> Data in
+                guard let base = raw.baseAddress else { return Data() }
+                return Data(bytes: base.advanced(by: dropCount), count: maxBytes)
+            }
+        }
     }
 
     func snapshotData() -> Data {
         lock.lock()
-        let copy = data
-        lock.unlock()
-        return copy
+        defer { lock.unlock() }
+        if retainTail, let maxBytes, maxBytes > 0, data.count > maxBytes {
+            let dropCount = data.count - maxBytes
+            return data.withUnsafeBytes { raw -> Data in
+                guard let base = raw.baseAddress else { return Data() }
+                return Data(bytes: base.advanced(by: dropCount), count: maxBytes)
+            }
+        }
+        return data
     }
 }
 
@@ -108,7 +166,6 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
     private static func drainPipe(
         _ handle: FileHandle,
         into box: PipeDataBox,
-        maxBytes: Int?,
         pollEnabled: Bool
     ) {
         let fd = handle.fileDescriptor
@@ -136,7 +193,7 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
             if n > 0 {
                 buffer.withUnsafeBytes { rawBuf in
                     if let base = rawBuf.baseAddress {
-                        box.append(base, count: n, maxBytes: maxBytes)
+                        box.append(base, count: n)
                     }
                 }
             } else if n == 0 {
@@ -154,7 +211,8 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
             arguments: arguments,
             environment: environment,
             timeoutSeconds: nil,
-            maxOutputBytes: nil
+            maxOutputBytes: nil,
+            retainTail: false
         )
     }
 
@@ -164,6 +222,24 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
         environment: [String: String]? = nil,
         timeoutSeconds: TimeInterval?,
         maxOutputBytes: Int? = nil
+    ) -> CommandResult {
+        run(
+            executable,
+            arguments: arguments,
+            environment: environment,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxOutputBytes,
+            retainTail: false
+        )
+    }
+
+    public func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int? = nil,
+        retainTail: Bool
     ) -> CommandResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -190,17 +266,17 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
         // Drain stdout and stderr concurrently so >64 KiB output never deadlocks termination,
         // while polling when timeout-bounded so inherited grandchild FDs cannot block forever.
         let pollEnabled = timeoutSeconds != nil
-        let outBox = PipeDataBox()
-        let errBox = PipeDataBox()
+        let outBox = PipeDataBox(maxBytes: maxOutputBytes, retainTail: retainTail)
+        let errBox = PipeDataBox(maxBytes: maxOutputBytes, retainTail: retainTail)
         let ioGroup = DispatchGroup()
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            Self.drainPipe(outPipe.fileHandleForReading, into: outBox, maxBytes: maxOutputBytes, pollEnabled: pollEnabled)
+            Self.drainPipe(outPipe.fileHandleForReading, into: outBox, pollEnabled: pollEnabled)
             ioGroup.leave()
         }
         ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            Self.drainPipe(errPipe.fileHandleForReading, into: errBox, maxBytes: maxOutputBytes, pollEnabled: pollEnabled)
+            Self.drainPipe(errPipe.fileHandleForReading, into: errBox, pollEnabled: pollEnabled)
             ioGroup.leave()
         }
 
