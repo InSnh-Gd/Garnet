@@ -13,16 +13,16 @@ constexpr uint64_t kDefaultHostReserveBytes = 2ull * kGiB;
 constexpr uint64_t kDefaultMaxChunkBytes    = 16ull * kMiB;
 constexpr uint64_t kEvictionPageSize        = 4096ull;
 
-// Boot-arg helpers: S3 stays opt-in (=1); IA32_PAT PA6=WC defaults ON (=0 disables).
+// Boot-arg helpers: ACPI S3 and IA32_PAT PA6=WC both default ON (=0 disables).
 constexpr bool s3_boot_enabled(bool present, uint32_t value) {
-    return present && value == 1u;
+    return garnetboot::on_unless_zero(present, value);
 }
 
 constexpr bool pat_wc_boot_enabled(bool present, uint32_t value) {
     return garnetboot::on_unless_zero(present, value);
 }
 
-// Framebuffers retain kIOPMPreventSystemSleep whenever garnet-s3 != 1.
+// Framebuffers retain kIOPMPreventSystemSleep only when garnet-s3=0 disables S3.
 constexpr bool prevent_system_sleep(bool s3OptIn) {
     return !s3OptIn;
 }

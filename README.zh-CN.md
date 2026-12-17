@@ -54,7 +54,8 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 * 频率与监测：动态 DPM 调频配合 FAMS2 v2.1 可在 RX 9060 XT 待机时回落至 26–29 W、0 RPM。GPU 占用率、频率、温度、功耗与风扇指标接入活动监视器（`IOReport` 与 `PerformanceStatistics`）。
 * VirtualSMC 插件：可选的 `SMCGarnetGPU.kext` 向 Stats、iStat Menus 等工具输出 GPU 温度、功耗、核心电压与风扇读数。检测到 `SMCSuperIO` 或其他风扇插件时，会自动让出风扇键位避免冲突。
 * 风扇曲线与功耗墙：可通过 `Garnet.app` 与 `garnetctl` 配置 5 点风扇曲线、Zero-RPM 停转温度与迟滞，以及 GPU 功耗上限（PPT）偏移。
-* 可选节能项：运行时 GFXOFF（`garnet-gfxoff=1`）、ACPI S3 深度休眠（`garnet-s3=1`）与运行时电源管理（`garnet-runpm=1`）默认关闭，可按需通过启动参数或 `Garnet.app` 开启。
+* ACPI S3 深度休眠与唤醒：默认开启，支持 SDMA7 显存批量换出/恢复与 D3cold 唤醒后显示重建（如遇唤醒异常可通过 `garnet-s3=0` 或在 `Garnet.app` 中关闭）。
+* 可选节能项：运行时 GFXOFF（`garnet-gfxoff=1`）与运行时电源管理（`garnet-runpm=1`）默认关闭，可按需通过启动参数或 `Garnet.app` 开启。
 
 ### 安全、安装与恢复
 
@@ -98,7 +99,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 * 双屏环境下，HDMI 2.1 在 4K@160Hz 下拖动窗口仍可能出现卡顿或撕裂，运行时切入 4K@160Hz 也可能短暂异常（DisplayPort 4K@160Hz 正常；修复已排入 `0.2.7b2`）。
 * 短时间内连续多角度旋转主 DisplayPort 显示器可能导致模式切换失败并需重启（修复已排入 `0.2.7b2`）。
 * 被动 DP++ 转接器与 HDMI YCbCr 4:2:0 模式尚未在 `0.2.7b1` 中支持（已排入 `0.2.7b2`）。
-* 运行时 GFXOFF（`garnet-gfxoff=1`）、ACPI S3（`garnet-s3=1`）与运行时电源管理（`garnet-runpm=1`）目前默认关闭；系统空闲休眠阻止保持开启。
+* 运行时 GFXOFF（`garnet-gfxoff=1`）与运行时电源管理（`garnet-runpm=1`）目前默认关闭；ACPI S3 深度休眠现已默认开启（`garnet-s3=0` 可关闭）。
 * IOMMU（AppleVTD）支持已在 AMD AM5 验证，Intel VT-d 尚未实机验证。
 * RX 9060（`rev 0xC7`）与 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
 * 不支持虚拟机、同机多张 RDNA 4 显卡以及 Apple Silicon GPU 特性族。
@@ -151,7 +152,8 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 | `garnet-hdr10=0`、`garnet-vrr=0`、`garnet-hwcursor=0` | 分别关闭 HDR10、FreeSync VRR 或硬件光标，用于问题排查。 |
 | `garnet-gva=0`、`garnet-vt=0` | 关闭 AppleGVA 或 VideoToolbox 硬件视频（保留 Intel 核显使用 Quick Sync 时常用）。 |
 | `garnet-gfxoff=1` | 开启可选的运行时 GFXOFF 节能。 |
-| `garnet-s3=1`、`garnet-runpm=1` | 开启可选的 ACPI S3 深度休眠或运行时电源管理（实验性）。 |
+| `garnet-s3=0` | 关闭默认开启的 ACPI S3 深度休眠，恢复系统休眠阻止。 |
+| `garnet-runpm=1` | 开启可选的运行时电源管理（实验性）。 |
 | `garnet-watchdog=0` | 本次启动跳过两次失败看门狗停泊限制。 |
 
 完整启动参数与 `GARNET_*` 环境变量列表见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

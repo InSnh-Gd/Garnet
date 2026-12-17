@@ -350,8 +350,9 @@ void GarnetFramebuffer::initForPM() {
     if (fPmRegistered) return;
     fPmRegistered = true;
 
-    uint32_t s3Val = 0u;
-    const bool allowS3 = PE_parse_boot_argn("garnet-s3", &s3Val, sizeof(s3Val)) && s3Val == 1u;
+    uint32_t s3Val = 1u;
+    const bool s3Present = PE_parse_boot_argn("garnet-s3", &s3Val, sizeof(s3Val));
+    const bool allowS3 = !s3Present || s3Val != 0u;
 
     static IOPMPowerState powerStates[3] = {
         { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep,                     0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },

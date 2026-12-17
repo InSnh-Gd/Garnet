@@ -6,18 +6,21 @@
 
 #include <stdint.h>
 
+#include "garnet_boot_default_pure.h"
+
 namespace garnets3 {
 
-// Strict opt-in boot-arg gates (default OFF until explicitly enabled with =1).
+// ACPI S3 deep sleep defaults ON (explicit garnet-s3=0 kill-switch disables);
+// Runtime PM (BACO/BAMACO) stays strict opt-in (garnet-runpm=1).
 constexpr bool s3_opt_in(bool present, uint32_t value) {
-    return present && value == 1u;
+    return garnetboot::on_unless_zero(present, value);
 }
 
 constexpr bool runpm_opt_in(bool present, uint32_t value) {
     return present && value == 1u;
 }
 
-// Keep kIOPMPreventSystemSleep whenever garnet-s3=1 is not opted in.
+// Keep kIOPMPreventSystemSleep only when ACPI S3 is explicitly disabled (garnet-s3=0).
 constexpr bool prevent_system_sleep(bool s3OptIn) {
     return !s3OptIn;
 }

@@ -4019,9 +4019,9 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 
 	nub->PMinit();
 	nub->fPmInited = true;
-	// Under garnet-s3=1, parent secondary display nubs under GarnetDriver so all
-	// GarnetFramebuffers power down before GarnetDriver::setPowerState(0) and wake
-	// after GarnetDriver::setPowerState(1).
+	// When ACPI S3 is enabled (default ON unless garnet-s3=0), parent secondary display
+	// nubs under GarnetDriver so all GarnetFramebuffers power down before
+	// GarnetDriver::setPowerState(0) and wake after GarnetDriver::setPowerState(1).
 	if (!owner->registerFramebufferPowerChild(nub)) {
 		pci->joinPMtree(nub);
 	}

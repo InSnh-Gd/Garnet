@@ -561,6 +561,19 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(.secondary)
                     }
 
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("ACPI S3 Deep Sleep", isOn: Binding(
+                            get: { model.powerOptions.acpiS3Sleep },
+                            set: { newValue in
+                                model.powerOptions.acpiS3Sleep = newValue
+                                model.markPowerOptionsEdited()
+                            }
+                        ))
+                        Text("Allows macOS system sleep and wake. On by default; turn off if your system has wake issues.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
                     DisclosureGroup("Experimental Power Options", isExpanded: $showExperimentalPower) {
                         VStack(alignment: .leading, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -584,19 +597,6 @@ struct OpenCoreAssistantView: View {
                                     }
                                 }
                                 Text("May cause occasional horizontal flicker during 4K high-refresh memory clock switches. Leave off for daily use.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Toggle("ACPI S3 Deep Sleep", isOn: Binding(
-                                    get: { model.powerOptions.acpiS3Sleep },
-                                    set: { newValue in
-                                        model.powerOptions.acpiS3Sleep = newValue
-                                        model.markPowerOptionsEdited()
-                                    }
-                                ))
-                                Text("Allows system S3 sleep and wake. Off by default to avoid wake black screens; enable only for testing.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -750,7 +750,6 @@ struct OpenCoreAssistantView: View {
 
     private var hasActiveExperimentalPower: Bool {
         model.powerOptions.highRefreshMemorySaving
-            || model.powerOptions.acpiS3Sleep
             || model.powerOptions.runtimePM
     }
 
