@@ -1,0 +1,1133 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+public enum BootKCMigrationAction: String, Codable, Equatable, Sendable {
+    case stageBootKC = "stage-bootkc"
+    case verifyAndPurgeLegacy = "verify-and-purge-legacy"
+    case tightenFullSIP = "tighten-full-sip"
+    case completed = "completed"
+    case blocked = "blocked"
+}
+
+public struct BootKCMigrationHostStatus: Codable, Equatable, Sendable {
+    public let state: BootKCMigrationStepState
+    public let persistedState: BootKCMigrationPersistedState?
+    public let stateFilePath: String
+    public let stateLoadError: String?
+    public let darwinRelease: String
+    public let darwinMajor: Int?
+    public let macOSLabel: String?
+    public let darwin24Warning: String?
+    public let currentCSRConfig: UInt32?
+    public let currentCSRHex: String?
+    public let fsProtectionsDisabled: Bool
+    public let liveVerification: BootKCLiveVerification
+    public let legacyAuxKCPathsPresent: [String]
+    public let staleAuxKCPresent: Bool
+    public let espRecovery: BootKCESPRecoveryState?
+    public let configPath: String?
+    public let nextAction: BootKCMigrationAction
+    public let nextActionSummary: String
+    public let rollbackGuidance: String
+
+    public init(
+        state: BootKCMigrationStepState,
+        persistedState: BootKCMigrationPersistedState?,
+        stateFilePath: String,
+        stateLoadError: String?,
+        darwinRelease: String,
+        darwinMajor: Int?,
+        macOSLabel: String?,
+        darwin24Warning: String?,
+        currentCSRConfig: UInt32?,
+        currentCSRHex: String?,
+        fsProtectionsDisabled: Bool,
+        liveVerification: BootKCLiveVerification,
+        legacyAuxKCPathsPresent: [String],
+        staleAuxKCPresent: Bool,
+        espRecovery: BootKCESPRecoveryState?,
+        configPath: String?,
+        nextAction: BootKCMigrationAction,
+        nextActionSummary: String,
+        rollbackGuidance: String
+    ) {
+        self.state = state
+        self.persistedState = persistedState
+        self.stateFilePath = stateFilePath
+        self.stateLoadError = stateLoadError
+        self.darwinRelease = darwinRelease
+        self.darwinMajor = darwinMajor
+        self.macOSLabel = macOSLabel
+        self.darwin24Warning = darwin24Warning
+        self.currentCSRConfig = currentCSRConfig
+        self.currentCSRHex = currentCSRHex
+        self.fsProtectionsDisabled = fsProtectionsDisabled
+        self.liveVerification = liveVerification
+        self.legacyAuxKCPathsPresent = legacyAuxKCPathsPresent
+        self.staleAuxKCPresent = staleAuxKCPresent
+        self.espRecovery = espRecovery
+        self.configPath = configPath
+        self.nextAction = nextAction
+        self.nextActionSummary = nextActionSummary
+        self.rollbackGuidance = rollbackGuidance
+    }
+}
+
+public struct BootKCMigrationExecutionResult: Codable, Equatable, Sendable {
+    public let executed: Bool
+    public let dryRun: Bool
+    public let stepName: String
+    public let darwinMajor: Int
+    public let macOSLabel: String
+    public let darwin24Warning: String?
+    public let fromState: BootKCMigrationStepState
+    public let nextState: BootKCMigrationPersistedState
+    public let requiresReboot: Bool
+    public let steps: [BootKCMigrationStep]
+    public let verifiedArtifacts: [String]
+    public let bootKCKextsToStage: [String]
+    public let legacyPathsToPurge: [String]
+    public let diffSummary: [String]
+    public let configPath: String?
+    public let backupPath: String?
+    public let stateFilePath: String
+    public let message: String
+
+    public init(
+        executed: Bool,
+        dryRun: Bool,
+        stepName: String,
+        darwinMajor: Int,
+        macOSLabel: String,
+        darwin24Warning: String?,
+        fromState: BootKCMigrationStepState,
+        nextState: BootKCMigrationPersistedState,
+        requiresReboot: Bool,
+        steps: [BootKCMigrationStep],
+        verifiedArtifacts: [String],
+        bootKCKextsToStage: [String],
+        legacyPathsToPurge: [String],
+        diffSummary: [String],
+        configPath: String?,
+        backupPath: String?,
+        stateFilePath: String,
+        message: String
+    ) {
+        self.executed = executed
+        self.dryRun = dryRun
+        self.stepName = stepName
+        self.darwinMajor = darwinMajor
+        self.macOSLabel = macOSLabel
+        self.darwin24Warning = darwin24Warning
+        self.fromState = fromState
+        self.nextState = nextState
+        self.requiresReboot = requiresReboot
+        self.steps = steps
+        self.verifiedArtifacts = verifiedArtifacts
+        self.bootKCKextsToStage = bootKCKextsToStage
+        self.legacyPathsToPurge = legacyPathsToPurge
+        self.diffSummary = diffSummary
+        self.configPath = configPath
+        self.backupPath = backupPath
+        self.stateFilePath = stateFilePath
+        self.message = message
+    }
+}
+
+public enum BootKCMigrateCLIAction: Equatable, Sendable {
+    case help
+    case status(configPath: String?, sysRoot: String?, json: Bool)
+    case stage(
+        configPath: String,
+        payloadPath: String?,
+        useAMFIAnchor: Bool,
+        includeOptionalHDAUKext: Bool?,
+        dryRun: Bool,
+        sysRoot: String?,
+        allowNonRootSandbox: Bool,
+        json: Bool
+    )
+    case purgeLegacy(
+        payloadPath: String?,
+        dryRun: Bool,
+        sysRoot: String?,
+        noCodesignVerify: Bool,
+        allowNonRootSandbox: Bool,
+        json: Bool
+    )
+    case tightenSip(
+        configPath: String,
+        dryRun: Bool,
+        sysRoot: String?,
+        allowNonRootSandbox: Bool,
+        json: Bool
+    )
+    case resetState(sysRoot: String?, allowNonRootSandbox: Bool, json: Bool)
+}
+
+public enum BootKCMigrateCLIArgsError: Error, CustomStringConvertible, Equatable, Sendable {
+    case invalid(String)
+
+    public var description: String {
+        switch self {
+        case .invalid(let msg): return msg
+        }
+    }
+}
+
+public enum BootKCMigrateCLIArgs {
+    public static func parse(_ args: [String]) throws -> BootKCMigrateCLIAction {
+        guard let sub = args.first else {
+            throw BootKCMigrateCLIArgsError.invalid(
+                "migrate-bootkc requires a subcommand: status, stage, purge-legacy, tighten-sip, or reset-state"
+            )
+        }
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            return .help
+        }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "status":
+            var configPath: String?
+            var sysRoot: String?
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                if a == "-h" || a == "--help" { return .help }
+                else if a == "--json" { json = true; i += 1 }
+                else if a == "--config" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --config") }
+                    configPath = rest[i + 1]; i += 2
+                } else if a == "--sysroot" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --sysroot") }
+                    sysRoot = rest[i + 1]; i += 2
+                } else if !a.hasPrefix("--") && configPath == nil {
+                    configPath = a; i += 1
+                } else {
+                    throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc status: unexpected argument '\(a)'")
+                }
+            }
+            return .status(configPath: configPath, sysRoot: sysRoot, json: json)
+
+        case "stage":
+            var configPath: String?
+            var payloadPath: String?
+            var useAMFIAnchor = true
+            var includeHDAU: Bool? = nil
+            var dryRun = false
+            var sysRoot: String?
+            var allowSandbox = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                if a == "-h" || a == "--help" { return .help }
+                else if a == "--dry-run" { dryRun = true; i += 1 }
+                else if a == "--json" { json = true; i += 1 }
+                else if a == "--no-amfi-anchor" { useAMFIAnchor = false; i += 1 }
+                else if a == "--with-hdau" { includeHDAU = true; i += 1 }
+                else if a == "--without-hdau" { includeHDAU = false; i += 1 }
+                else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
+                else if a == "--config" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --config") }
+                    configPath = rest[i + 1]; i += 2
+                } else if a == "--payload" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --payload") }
+                    payloadPath = rest[i + 1]; i += 2
+                } else if a == "--sysroot" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --sysroot") }
+                    sysRoot = rest[i + 1]; i += 2
+                } else if !a.hasPrefix("--") && configPath == nil {
+                    configPath = a; i += 1
+                } else {
+                    throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc stage: unexpected argument '\(a)'")
+                }
+            }
+            guard let cfg = configPath, !cfg.isEmpty else {
+                throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc stage requires --config <EFI-or-config.plist>")
+            }
+            return .stage(
+                configPath: cfg,
+                payloadPath: payloadPath,
+                useAMFIAnchor: useAMFIAnchor,
+                includeOptionalHDAUKext: includeHDAU,
+                dryRun: dryRun,
+                sysRoot: sysRoot,
+                allowNonRootSandbox: allowSandbox,
+                json: json
+            )
+
+        case "purge-legacy":
+            var payloadPath: String?
+            var dryRun = false
+            var sysRoot: String?
+            var noCodesignVerify = false
+            var allowSandbox = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                if a == "-h" || a == "--help" { return .help }
+                else if a == "--dry-run" { dryRun = true; i += 1 }
+                else if a == "--json" { json = true; i += 1 }
+                else if a == "--no-codesign-verify" { noCodesignVerify = true; i += 1 }
+                else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
+                else if a == "--payload" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --payload") }
+                    payloadPath = rest[i + 1]; i += 2
+                } else if a == "--sysroot" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --sysroot") }
+                    sysRoot = rest[i + 1]; i += 2
+                } else {
+                    throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc purge-legacy: unexpected argument '\(a)'")
+                }
+            }
+            return .purgeLegacy(
+                payloadPath: payloadPath,
+                dryRun: dryRun,
+                sysRoot: sysRoot,
+                noCodesignVerify: noCodesignVerify,
+                allowNonRootSandbox: allowSandbox,
+                json: json
+            )
+
+        case "tighten-sip":
+            var configPath: String?
+            var dryRun = false
+            var sysRoot: String?
+            var allowSandbox = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                if a == "-h" || a == "--help" { return .help }
+                else if a == "--dry-run" { dryRun = true; i += 1 }
+                else if a == "--json" { json = true; i += 1 }
+                else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
+                else if a == "--config" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --config") }
+                    configPath = rest[i + 1]; i += 2
+                } else if a == "--sysroot" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --sysroot") }
+                    sysRoot = rest[i + 1]; i += 2
+                } else if !a.hasPrefix("--") && configPath == nil {
+                    configPath = a; i += 1
+                } else {
+                    throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc tighten-sip: unexpected argument '\(a)'")
+                }
+            }
+            guard let cfg = configPath, !cfg.isEmpty else {
+                throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc tighten-sip requires --config <EFI-or-config.plist>")
+            }
+            return .tightenSip(
+                configPath: cfg,
+                dryRun: dryRun,
+                sysRoot: sysRoot,
+                allowNonRootSandbox: allowSandbox,
+                json: json
+            )
+
+        case "reset-state":
+            var sysRoot: String?
+            var allowSandbox = false
+            var json = false
+            var i = 0
+            while i < rest.count {
+                let a = rest[i]
+                if a == "-h" || a == "--help" { return .help }
+                else if a == "--json" { json = true; i += 1 }
+                else if a == "--allow-nonroot-sandbox" { allowSandbox = true; i += 1 }
+                else if a == "--sysroot" {
+                    guard i + 1 < rest.count else { throw BootKCMigrateCLIArgsError.invalid("Missing value for --sysroot") }
+                    sysRoot = rest[i + 1]; i += 2
+                } else {
+                    throw BootKCMigrateCLIArgsError.invalid("migrate-bootkc reset-state: unexpected argument '\(a)'")
+                }
+            }
+            return .resetState(sysRoot: sysRoot, allowNonRootSandbox: allowSandbox, json: json)
+
+        default:
+            throw BootKCMigrateCLIArgsError.invalid(
+                "Unknown migrate-bootkc subcommand '\(sub)' (expected status, stage, purge-legacy, tighten-sip, or reset-state)"
+            )
+        }
+    }
+}
+
+public enum BootKCMigrationRunner {
+    private static let legacyExtensionPaths: [String] = [
+        GarnetPaths.extensionsDir + "/Garnet.kext",
+        GarnetPaths.extensionsDir + "/GarnetHDAU.kext",
+        GarnetPaths.extensionsDir + "/GarnetAccel.kext"
+    ]
+
+    public static func resolvedStatePath(env: HostEnvironment, explicitStatePath: String? = nil) -> String {
+        if let explicitStatePath, !explicitStatePath.isEmpty {
+            return explicitStatePath
+        }
+        return env.url(forSystemPath: BootKCMigrator.stateFilePath).path
+    }
+
+    public static func parseLiveVerification(
+        driverIoreg: String,
+        pciIoreg: String,
+        accelIoreg: String,
+        loadedKextsOutput: String,
+        legacyAuxKCPresent: Bool
+    ) -> BootKCLiveVerification {
+        var bootKCLateBind = "not-loaded"
+        for rawLine in driverIoreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("\"Garnet,BootKCLateBind\""),
+               let val = extractQuotedIoregString(from: line) {
+                bootKCLateBind = val
+                break
+            }
+        }
+
+        // Parse Garnet,Tier strictly from a linked IOPCIDevice node (Garnet,AccelLink = Yes) when available.
+        var linkedTier: String?
+        var fallbackTier: String?
+        var blockHasAccelLink = false
+        var blockTier: String?
+        func flushBlock() {
+            if let tier = blockTier {
+                if blockHasAccelLink && linkedTier == nil {
+                    linkedTier = tier
+                } else if fallbackTier == nil {
+                    fallbackTier = tier
+                }
+            }
+            blockHasAccelLink = false
+            blockTier = nil
+        }
+        for rawLine in pciIoreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("+-o ") {
+                flushBlock()
+                continue
+            }
+            if line.contains("\"Garnet,AccelLink\""), line.lowercased().contains("yes") {
+                blockHasAccelLink = true
+            } else if line.contains("\"Garnet,Tier\""), let val = extractQuotedIoregString(from: line) {
+                blockTier = val
+            }
+        }
+        flushBlock()
+
+        let tier = linkedTier ?? fallbackTier ?? "unknown"
+        let tierLower = tier.lowercased()
+        let accelLoaded = loadedKextsOutput.contains("org.garnet.accel")
+        let accelServiceActive = accelIoreg.contains("GarnetAccelerator")
+            || accelIoreg.contains("\"Garnet,DisplayPipeScanout\"")
+        let accelArmed = (tierLower == "full" || tierLower == "display-only")
+            || (accelLoaded && accelServiceActive)
+
+        return BootKCLiveVerification(
+            bootKCLateBindStatus: bootKCLateBind,
+            accelVerdict: accelArmed ? "ARMED" : "UNARMED",
+            garnetTier: tier,
+            legacyAuxKCPresent: legacyAuxKCPresent
+        )
+    }
+
+    public static func inspectESPRecovery(configURL: URL) -> BootKCESPRecoveryState {
+        let resolvedConfig = (try? OpenCoreValidator.resolveConfigURL(from: configURL)) ?? configURL
+        let ocDir = resolvedConfig.deletingLastPathComponent()
+        let recoverURL = ocDir.appendingPathComponent("Tools/\(BootKCMigrator.recoverToolFilename)")
+        let prevSlotConfig = ocDir.appendingPathComponent(".garnet-prev/config.plist")
+        let baselineBackup = ocDir.appendingPathComponent("config.plist.garnet-pre-garnet")
+
+        let recoverPresent = isRegularFileNoFollow(recoverURL.path)
+        let prevSlotPresent = isRegularFileNoFollow(prevSlotConfig.path)
+        let baselinePresent = isRegularFileNoFollow(baselineBackup.path)
+
+        return BootKCESPRecoveryState(
+            recoverEFIPresent: recoverPresent,
+            dualSlotRollbackBackupPresent: prevSlotPresent || baselinePresent,
+            rollbackSlotPath: prevSlotPresent ? "EFI/OC/.garnet-prev" : "EFI/OC/config.plist.garnet-pre-garnet"
+        )
+    }
+
+    public static func prepareESPRecoverySlot(configURL: URL, payloadURL: URL?) throws -> BootKCESPRecoveryState {
+        let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        let ocDir = resolvedConfig.deletingLastPathComponent()
+        let fm = FileManager.default
+
+        try rejectSymlinkPath(ocDir.path)
+        try rejectSymlinkPath(resolvedConfig.path)
+
+        let prevDir = ocDir.appendingPathComponent(".garnet-prev")
+        if lstatExists(prevDir.path) {
+            try rejectSymlinkPath(prevDir.path)
+        } else {
+            try fm.createDirectory(at: prevDir, withIntermediateDirectories: true)
+        }
+
+        let prevConfigURL = prevDir.appendingPathComponent("config.plist")
+        try rejectSymlinkPath(prevConfigURL.path)
+        if !isRegularFileNoFollow(prevConfigURL.path) {
+            let cfgData = try Data(contentsOf: resolvedConfig)
+            try cfgData.write(to: prevConfigURL, options: .atomic)
+        }
+
+        let baselineURL = ocDir.appendingPathComponent("config.plist.garnet-pre-garnet")
+        if !lstatExists(baselineURL.path) {
+            let cfgData = try Data(contentsOf: resolvedConfig)
+            try cfgData.write(to: baselineURL, options: .atomic)
+        } else {
+            try rejectSymlinkPath(baselineURL.path)
+        }
+
+        let toolsDir = ocDir.appendingPathComponent("Tools")
+        let recoverURL = toolsDir.appendingPathComponent(BootKCMigrator.recoverToolFilename)
+        if !isRegularFileNoFollow(recoverURL.path), let payloadURL {
+            if lstatExists(toolsDir.path) {
+                try rejectSymlinkPath(toolsDir.path)
+            }
+            _ = try SystemDiskInstaller.exportRecoverEFI(fromPayload: payloadURL, toDestination: toolsDir)
+        }
+
+        return inspectESPRecovery(configURL: resolvedConfig)
+    }
+
+    public static func collectPayloadBootKCDigests(
+        payloadURL: URL,
+        includeOptionalHDAUKext: Bool
+    ) throws -> [BootKCPayloadDigest] {
+        let rootURL = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
+        let sumsURL = rootURL.appendingPathComponent("SHA256SUMS")
+        try rejectSymlinkPath(sumsURL.path)
+        let sumsText: String
+        do {
+            sumsText = try String(contentsOf: sumsURL, encoding: .utf8)
+        } catch {
+            throw BootKCMigrationError.payloadVerificationFailed("Cannot read payload SHA256SUMS: \(error)")
+        }
+
+        let allowedPrefixes: [(sourcePrefix: String, normalizedPrefix: String)] = {
+            var pairs: [(String, String)] = [
+                ("optional/GarnetPCIBarCompat.kext/", "GarnetPCIBarCompat.kext/"),
+                ("optional/bootkc/Garnet.kext/", "Garnet.kext/"),
+                ("optional/bootkc/GarnetAccel.kext/", "GarnetAccel.kext/")
+            ]
+            if includeOptionalHDAUKext {
+                pairs.append(("optional/bootkc/GarnetHDAU.kext/", "GarnetHDAU.kext/"))
+            }
+            return pairs
+        }()
+
+        let entries = try ChannelReleaseManager.parseSHA256Sums(sumsText)
+        var digests: [BootKCPayloadDigest] = []
+        for entry in entries {
+            guard let mapping = allowedPrefixes.first(where: { entry.relativePath.hasPrefix($0.sourcePrefix) }) else {
+                continue
+            }
+            let fileURL = rootURL.appendingPathComponent(entry.relativePath)
+            guard isRegularFileNoFollow(fileURL.path) else {
+                throw BootKCMigrationError.payloadVerificationFailed("Missing or non-regular BootKC artifact: \(entry.relativePath)")
+            }
+            let actual: String
+            do {
+                actual = try PayloadVerifier.sha256Hex(fileURL: fileURL)
+            } catch {
+                throw BootKCMigrationError.payloadVerificationFailed("Failed hashing \(entry.relativePath): \(error)")
+            }
+            let suffix = String(entry.relativePath.dropFirst(mapping.sourcePrefix.count))
+            digests.append(BootKCPayloadDigest(
+                artifactName: mapping.normalizedPrefix + suffix,
+                expectedSHA256: entry.digestHex,
+                actualSHA256: actual
+            ))
+        }
+        return digests
+    }
+
+    public static func collectHostStatus(
+        env: HostEnvironment = HostEnvironment(),
+        configURL: URL? = nil,
+        statePath: String? = nil
+    ) -> BootKCMigrationHostStatus {
+        let resolvedPath = resolvedStatePath(env: env, explicitStatePath: statePath)
+        let requireRoot = (env.sysRoot.path == "/")
+        var persisted: BootKCMigrationPersistedState?
+        var loadError: String?
+        do {
+            persisted = try BootKCMigrator.loadPersistedState(from: resolvedPath, requireRootOwnership: requireRoot)
+        } catch {
+            loadError = "\(error)"
+        }
+
+        let darwinRelease = env.runner.run("/usr/sbin/sysctl", ["-n", "kern.osrelease"], timeoutSeconds: 5)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let darwinMajor = try? BootKCMigrator.parseDarwinMajor(from: darwinRelease)
+        let macOSLabel = darwinMajor.flatMap { try? BootKCMigrator.validateDarwinMajor($0) }
+        let darwin24Warn = darwinMajor.flatMap { BootKCMigrator.darwin24UntestedWarning(for: $0) }
+
+        let sip = env.readSIPStatus()
+        let legacyPaths = detectLegacyExtensionPaths(env: env)
+        let staleAuxKC = detectGarnetInAuxKC(env: env)
+        let legacyPresent = !legacyPaths.isEmpty || staleAuxKC
+
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
+        let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1"], timeoutSeconds: 10).stdout
+        let accelIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"], timeoutSeconds: 10).stdout
+        let loadedKexts = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 10).stdout
+
+        let live = parseLiveVerification(
+            driverIoreg: drvIoreg,
+            pciIoreg: pciIoreg,
+            accelIoreg: accelIoreg,
+            loadedKextsOutput: loadedKexts,
+            legacyAuxKCPresent: legacyPresent
+        )
+
+        let resolvedCfgURL = configURL.flatMap { try? OpenCoreValidator.resolveConfigURL(from: $0) }
+        let espState = resolvedCfgURL.map { inspectESPRecovery(configURL: $0) }
+        let currentState = persisted?.state ?? .notStarted
+
+        let (nextAction, summary): (BootKCMigrationAction, String) = {
+            if let err = loadError {
+                return (.blocked, "Migration state file failed validation: \(err)")
+            }
+            guard let major = darwinMajor, macOSLabel != nil else {
+                return (.blocked, "Unsupported Darwin release '\(darwinRelease)'; Pure BootKC requires Darwin 24 or 25.")
+            }
+            switch currentState {
+            case .notStarted:
+                if !sip.fsProtectionsDisabled {
+                    return (.blocked, "Step 1 requires Filesystem Protections unlocked (csr-active-config bit 0x0002) so legacy AuxKC kexts can be purged in Step 2.")
+                }
+                return (.stageBootKC, "Step 1 of 3: Stage BootKC kexts onto EFI/OC/Kexts/ and patch OpenCore while keeping SIP unlocked (Darwin \(major)).")
+            case .bootKCStagedPendingReboot:
+                if !live.isBootKCArmed || !live.isAccelArmed {
+                    return (.blocked, "Reboot required (or verify BootKC boot): waiting for Garnet,BootKCLateBind=armed (got '\(live.bootKCLateBindStatus)') and GarnetAccel ARMED (got '\(live.accelVerdict)').")
+                }
+                if !sip.fsProtectionsDisabled {
+                    return (.blocked, "Step 2 requires Filesystem Protections unlocked (0x0002) before purging legacy /Library/Extensions kexts.")
+                }
+                return (.verifyAndPurgeLegacy, "Step 2 of 3: Live BootKC is armed. Verify Tier 1 userspace bundles and purge legacy /Library/Extensions AuxKC kexts.")
+            case .legacyPurgedPendingReboot:
+                if !live.isBootKCArmed || !live.isAccelArmed || !live.isTierFull || live.legacyAuxKCPresent {
+                    return (.blocked, "Reboot and confirm Garnet,BootKCLateBind=armed, GarnetAccel ARMED, Garnet,Tier=full (got '\(live.garnetTier)'), and zero legacy AuxKC kexts before tightening Full SIP.")
+                }
+                return (.tightenFullSIP, "Step 3 of 3: Live BootKC and Garnet,Tier=full verified with zero legacy AuxKC kexts. Ready to tighten csr-active-config to 0x00000000 (Full SIP).")
+            case .completed:
+                return (.completed, "Pure BootKC migration completed (Full SIP 0x00000000).")
+            }
+        }()
+
+        return BootKCMigrationHostStatus(
+            state: currentState,
+            persistedState: persisted,
+            stateFilePath: resolvedPath,
+            stateLoadError: loadError,
+            darwinRelease: darwinRelease,
+            darwinMajor: darwinMajor,
+            macOSLabel: macOSLabel,
+            darwin24Warning: darwin24Warn,
+            currentCSRConfig: sip.csrValue,
+            currentCSRHex: sip.csrActiveConfigHex,
+            fsProtectionsDisabled: sip.fsProtectionsDisabled,
+            liveVerification: live,
+            legacyAuxKCPathsPresent: legacyPaths,
+            staleAuxKCPresent: staleAuxKC,
+            espRecovery: espState,
+            configPath: resolvedCfgURL?.path,
+            nextAction: nextAction,
+            nextActionSummary: summary,
+            rollbackGuidance: BootKCMigrator.rollbackGuidance
+        )
+    }
+
+    public static func stageBootKC(
+        configURL: URL,
+        payloadURL: URL,
+        useAMFIAnchor: Bool = true,
+        includeOptionalHDAUKext: Bool? = nil,
+        dryRun: Bool = false,
+        allowNonRootSandbox: Bool = false,
+        env: HostEnvironment = HostEnvironment(),
+        statePath: String? = nil
+    ) throws -> BootKCMigrationExecutionResult {
+        let isSandbox = env.sysRoot.path != "/"
+        let requireRoot = !isSandbox || !allowNonRootSandbox
+        if !dryRun && requireRoot && env.effectiveUID != 0 {
+            throw BootKCMigrationError.statePersistenceFailed("Step 1 (stage BootKC) requires root privileges")
+        }
+
+        let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
+        let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot)
+        let currentState = persisted?.state ?? .notStarted
+
+        let darwinRelease = env.runner.run("/usr/sbin/sysctl", ["-n", "kern.osrelease"], timeoutSeconds: 5)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let darwinMajor = try BootKCMigrator.parseDarwinMajor(from: darwinRelease)
+        let sip = env.readSIPStatus()
+        let effectiveCSR: UInt32 = sip.csrValue ?? (sip.fsProtectionsDisabled ? BootKCMigrator.csrAllowUnrestrictedFSBit : 0)
+
+        let payloadRoot = payloadURL.standardizedFileURL
+        let hdauPayloadExists = FileManager.default.fileExists(
+            atPath: payloadRoot.appendingPathComponent("optional/bootkc/GarnetHDAU.kext/Contents/Info.plist").path
+        )
+        let includeHDAU = includeOptionalHDAUKext ?? hdauPayloadExists
+        let digests = try collectPayloadBootKCDigests(payloadURL: payloadRoot, includeOptionalHDAUKext: includeHDAU)
+
+        let espRecovery: BootKCESPRecoveryState
+        if dryRun {
+            let inspected = inspectESPRecovery(configURL: resolvedConfig)
+            var recoverReady = inspected.recoverEFIPresent
+            if !recoverReady {
+                let payloadRecover = payloadRoot.appendingPathComponent("optional/\(BootKCMigrator.recoverToolFilename)")
+                if isRegularFileNoFollow(payloadRecover.path) {
+                    try PayloadVerifier.verifyPE32PlusEFI(at: payloadRecover)
+                    recoverReady = true
+                }
+            }
+            let backupReady = inspected.dualSlotRollbackBackupPresent || isRegularFileNoFollow(resolvedConfig.path)
+            espRecovery = BootKCESPRecoveryState(
+                recoverEFIPresent: recoverReady,
+                dualSlotRollbackBackupPresent: backupReady,
+                rollbackSlotPath: inspected.dualSlotRollbackBackupPresent ? inspected.rollbackSlotPath : "EFI/OC/.garnet-prev"
+            )
+        } else {
+            espRecovery = try prepareESPRecoverySlot(configURL: resolvedConfig, payloadURL: payloadRoot)
+        }
+
+        let configData = try Data(contentsOf: resolvedConfig)
+        let legacyPaths = detectLegacyExtensionPaths(env: env)
+        let staleAux = detectGarnetInAuxKC(env: env)
+
+        let plan = try BootKCMigrator.planStep1StageBootKC(BootKCStep1Input(
+            darwinMajor: darwinMajor,
+            currentCSRConfig: effectiveCSR,
+            payloadDigests: digests,
+            useAMFIAnchor: useAMFIAnchor,
+            includeOptionalHDAUKext: includeHDAU,
+            espRecovery: espRecovery,
+            legacyAuxKCExtensionPaths: legacyPaths,
+            staleAuxKCPresent: staleAux,
+            openCoreConfigData: configData,
+            currentState: currentState,
+            dryRun: dryRun
+        ))
+
+        var backupPath: String?
+        if !dryRun {
+            guard let patch = plan.openCorePatch else {
+                throw BootKCMigrationError.invalidOpenCorePlist("Step 1 plan did not produce an OpenCore patch")
+            }
+            let ocDir = resolvedConfig.deletingLastPathComponent()
+            let kextsDir = ocDir.appendingPathComponent("Kexts")
+            try rejectSymlinkPath(kextsDir.path)
+            try FileManager.default.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+
+            // Verify every BootKC kext bundle before copying onto EFI/OC/Kexts/.
+            var bundlesToCopy: [(src: URL, dstName: String, verifyBootKC: (bundleID: String, exec: String)?)] = [
+                (payloadRoot.appendingPathComponent("optional/GarnetPCIBarCompat.kext"), "GarnetPCIBarCompat.kext", nil),
+                (payloadRoot.appendingPathComponent("optional/bootkc/Garnet.kext"), "Garnet.kext", (SystemDiskInstaller.garnetBundleID, "Garnet")),
+                (payloadRoot.appendingPathComponent("optional/bootkc/GarnetAccel.kext"), "GarnetAccel.kext", (SystemDiskInstaller.accelBundleID, "GarnetAccel"))
+            ]
+            if includeHDAU {
+                bundlesToCopy.append((
+                    payloadRoot.appendingPathComponent("optional/bootkc/GarnetHDAU.kext"),
+                    "GarnetHDAU.kext",
+                    (SystemDiskInstaller.hdauBundleID, "GarnetHDAU")
+                ))
+            }
+            if useAMFIAnchor {
+                let injSrc = payloadRoot.appendingPathComponent("optional/GarnetAnchorInjector.kext")
+                if FileManager.default.fileExists(atPath: injSrc.path) {
+                    bundlesToCopy.append((injSrc, "GarnetAnchorInjector.kext", nil))
+                }
+                let amfiSrc = payloadRoot.appendingPathComponent("optional/AMFIAnchor.kext")
+                if FileManager.default.fileExists(atPath: amfiSrc.path) {
+                    bundlesToCopy.append((amfiSrc, "AMFIAnchor.kext", nil))
+                }
+            }
+
+            for item in bundlesToCopy {
+                if let check = item.verifyBootKC {
+                    try OpenCoreValidator.verifyBootKCLateBindKext(
+                        at: item.src,
+                        expectedBundleID: check.bundleID,
+                        expectedExecutable: check.exec
+                    )
+                }
+                let dst = kextsDir.appendingPathComponent(item.dstName)
+                try replaceBundleSafely(from: item.src, to: dst)
+            }
+
+            backupPath = try writePatchedConfigAtomically(patch.patchedPlistData, to: resolvedConfig)
+            try BootKCMigrator.savePersistedState(
+                plan.nextState,
+                to: resolvedStatePath,
+                requireRootOwnership: requireRoot
+            )
+        }
+
+        let msg = dryRun
+            ? "Dry-run Step 1 passed: verified \(plan.verifiedArtifacts.count) BootKC artifacts and prepared OpenCore Kernel.Add patch (CSR preserved, reboot required after applying)."
+            : "Step 1 complete: staged Pure BootKC kexts onto EFI/OC/Kexts/ and patched OpenCore (SIP preserved). Reboot now, then run Step 2 (purge-legacy)."
+
+        return BootKCMigrationExecutionResult(
+            executed: !dryRun,
+            dryRun: dryRun,
+            stepName: "stage-bootkc",
+            darwinMajor: plan.darwinMajor,
+            macOSLabel: plan.macOSLabel,
+            darwin24Warning: plan.darwin24UntestedWarning,
+            fromState: plan.fromState,
+            nextState: plan.nextState,
+            requiresReboot: plan.requiresReboot,
+            steps: plan.steps,
+            verifiedArtifacts: plan.verifiedArtifacts,
+            bootKCKextsToStage: plan.bootKCKextsToStage,
+            legacyPathsToPurge: plan.legacyPathsToPurge,
+            diffSummary: plan.diffSummary,
+            configPath: resolvedConfig.path,
+            backupPath: backupPath,
+            stateFilePath: resolvedStatePath,
+            message: msg
+        )
+    }
+
+    public static func verifyAndPurgeLegacy(
+        payloadURL: URL? = nil,
+        dryRun: Bool = false,
+        verifyCodeSignatures: Bool = true,
+        allowNonRootSandbox: Bool = false,
+        env: HostEnvironment = HostEnvironment(),
+        statePath: String? = nil
+    ) throws -> BootKCMigrationExecutionResult {
+        let isSandbox = env.sysRoot.path != "/"
+        let requireRoot = !isSandbox || !allowNonRootSandbox
+        if !dryRun && requireRoot && env.effectiveUID != 0 {
+            throw BootKCMigrationError.statePersistenceFailed("Step 2 (purge legacy AuxKC) requires root privileges")
+        }
+
+        let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
+        guard let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot) else {
+            throw BootKCMigrationError.invalidStateTransition(
+                expected: .bootKCStagedPendingReboot,
+                actual: .notStarted,
+                action: "verify-and-purge-legacy"
+            )
+        }
+
+        let status = collectHostStatus(env: env, configURL: nil, statePath: resolvedStatePath)
+        let effectiveCSR: UInt32 = status.currentCSRConfig ?? (status.fsProtectionsDisabled ? BootKCMigrator.csrAllowUnrestrictedFSBit : 0)
+        let plan = try BootKCMigrator.planStep2VerifyAndPurgeLegacy(BootKCStep2Input(
+            persistedState: persisted,
+            currentCSRConfig: effectiveCSR,
+            liveVerification: status.liveVerification,
+            dryRun: dryRun
+        ))
+
+        if !dryRun {
+            if let payloadURL {
+                let opts = InstallOptions(
+                    installVulkanICD: true,
+                    dryRun: false,
+                    verifyCodeSignatures: verifyCodeSignatures,
+                    allowNonRootSandbox: allowNonRootSandbox,
+                    installMode: .bootkc
+                )
+                _ = try SystemDiskInstaller.install(payloadURL: payloadURL, options: opts, env: env)
+            } else {
+                let metalBundle = env.url(forSystemPath: GarnetPaths.gpuBundlesDir + "/GarnetMetal.bundle")
+                guard FileManager.default.fileExists(atPath: metalBundle.path) else {
+                    throw BootKCMigrationError.liveVerificationFailed(
+                        detail: "Tier 1 bundle missing at \(metalBundle.path); pass --payload <dir> to install Tier 1 bundles during Step 2",
+                        rollbackGuidance: BootKCMigrator.rollbackGuidance
+                    )
+                }
+                for relPath in legacyExtensionPaths {
+                    let target = env.url(forSystemPath: relPath)
+                    try rejectSymlinkPath(target.path)
+                    if FileManager.default.fileExists(atPath: target.path) {
+                        try FileManager.default.removeItem(at: target)
+                    }
+                }
+                let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
+                if FileManager.default.fileExists(atPath: auxURL.path), detectGarnetInAuxKC(env: env) {
+                    try rejectSymlinkPath(auxURL.path)
+                    let foreignKexts = collectForeignAuxKCKexts(env: env)
+                    if foreignKexts.isEmpty {
+                        try FileManager.default.removeItem(at: auxURL)
+                    } else {
+                        let tmpAux = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("garnet-bootkc-purge-\(UUID().uuidString).kc")
+                        defer { try? FileManager.default.removeItem(at: tmpAux) }
+                        var kmArgs = [
+                            "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                            "-B", env.url(forSystemPath: env.bootKCPath).path,
+                            "-S", env.url(forSystemPath: env.systemKCPath).path,
+                            "-A", tmpAux.path
+                        ]
+                        for bundlePath in foreignKexts {
+                            kmArgs.append("-p")
+                            kmArgs.append(bundlePath)
+                        }
+                        let res = env.runner.run("/usr/bin/kmutil", kmArgs)
+                        guard res.exitCode == 0 else {
+                            throw BootKCMigrationError.statePersistenceFailed(
+                                "kmutil foreign-only AuxKC rebuild failed (exit \(res.exitCode)): \(res.stderr)"
+                            )
+                        }
+                        try replaceFileAtomically(from: tmpAux, to: auxURL, mode: 0o600)
+                    }
+                }
+            }
+
+            try BootKCMigrator.savePersistedState(
+                plan.nextState,
+                to: resolvedStatePath,
+                requireRootOwnership: requireRoot
+            )
+        }
+
+        let msg = dryRun
+            ? "Dry-run Step 2 passed: live BootKC armed and CSR 0x0002 unlocked; ready to verify Tier 1 userspace and purge legacy AuxKC."
+            : "Step 2 complete: verified Tier 1 userspace and purged legacy AuxKC kexts. Reboot now and confirm Garnet,Tier=full before running Step 3 (tighten-sip)."
+
+        return BootKCMigrationExecutionResult(
+            executed: !dryRun,
+            dryRun: dryRun,
+            stepName: "verify-and-purge-legacy",
+            darwinMajor: plan.darwinMajor,
+            macOSLabel: plan.macOSLabel,
+            darwin24Warning: plan.darwin24UntestedWarning,
+            fromState: plan.fromState,
+            nextState: plan.nextState,
+            requiresReboot: plan.requiresReboot,
+            steps: plan.steps,
+            verifiedArtifacts: plan.verifiedArtifacts,
+            bootKCKextsToStage: plan.bootKCKextsToStage,
+            legacyPathsToPurge: plan.legacyPathsToPurge,
+            diffSummary: plan.diffSummary,
+            configPath: nil,
+            backupPath: nil,
+            stateFilePath: resolvedStatePath,
+            message: msg
+        )
+    }
+
+    public static func tightenFullSIP(
+        configURL: URL,
+        dryRun: Bool = false,
+        allowNonRootSandbox: Bool = false,
+        env: HostEnvironment = HostEnvironment(),
+        statePath: String? = nil
+    ) throws -> BootKCMigrationExecutionResult {
+        let isSandbox = env.sysRoot.path != "/"
+        let requireRoot = !isSandbox || !allowNonRootSandbox
+        if !dryRun && requireRoot && env.effectiveUID != 0 {
+            throw BootKCMigrationError.statePersistenceFailed("Step 3 (tighten Full SIP) requires root privileges")
+        }
+
+        let resolvedConfig = try OpenCoreValidator.resolveConfigURL(from: configURL)
+        let resolvedStatePath = resolvedStatePath(env: env, explicitStatePath: statePath)
+        guard let persisted = try BootKCMigrator.loadPersistedState(from: resolvedStatePath, requireRootOwnership: requireRoot) else {
+            throw BootKCMigrationError.invalidStateTransition(
+                expected: .legacyPurgedPendingReboot,
+                actual: .notStarted,
+                action: "tighten-full-sip"
+            )
+        }
+
+        let status = collectHostStatus(env: env, configURL: resolvedConfig, statePath: resolvedStatePath)
+        let espRecovery = inspectESPRecovery(configURL: resolvedConfig)
+        let configData = try Data(contentsOf: resolvedConfig)
+
+        let plan = try BootKCMigrator.planStep3TightenFullSIP(BootKCStep3Input(
+            persistedState: persisted,
+            liveVerification: status.liveVerification,
+            espRecovery: espRecovery,
+            openCoreConfigData: configData,
+            dryRun: dryRun
+        ))
+
+        var backupPath: String?
+        if !dryRun {
+            guard let patch = plan.openCorePatch else {
+                throw BootKCMigrationError.invalidOpenCorePlist("Step 3 plan did not produce an OpenCore patch")
+            }
+            backupPath = try writePatchedConfigAtomically(patch.patchedPlistData, to: resolvedConfig)
+            try BootKCMigrator.savePersistedState(
+                plan.nextState,
+                to: resolvedStatePath,
+                requireRootOwnership: requireRoot
+            )
+        }
+
+        let msg = dryRun
+            ? "Dry-run Step 3 passed: live BootKC armed, Garnet,Tier=full, and zero legacy AuxKC kexts; ready to set csr-active-config to 00000000."
+            : "Step 3 complete: tightened OpenCore csr-active-config to 00000000 (Full SIP) and scrubbed legacy boot-args. Reboot into Full SIP."
+
+        return BootKCMigrationExecutionResult(
+            executed: !dryRun,
+            dryRun: dryRun,
+            stepName: "tighten-full-sip",
+            darwinMajor: plan.darwinMajor,
+            macOSLabel: plan.macOSLabel,
+            darwin24Warning: plan.darwin24UntestedWarning,
+            fromState: plan.fromState,
+            nextState: plan.nextState,
+            requiresReboot: plan.requiresReboot,
+            steps: plan.steps,
+            verifiedArtifacts: plan.verifiedArtifacts,
+            bootKCKextsToStage: plan.bootKCKextsToStage,
+            legacyPathsToPurge: plan.legacyPathsToPurge,
+            diffSummary: plan.diffSummary,
+            configPath: resolvedConfig.path,
+            backupPath: backupPath,
+            stateFilePath: resolvedStatePath,
+            message: msg
+        )
+    }
+
+    @discardableResult
+    public static func resetPersistedState(
+        allowNonRootSandbox: Bool = false,
+        env: HostEnvironment = HostEnvironment(),
+        statePath: String? = nil
+    ) throws -> Bool {
+        let isSandbox = env.sysRoot.path != "/"
+        let requireRoot = !isSandbox || !allowNonRootSandbox
+        if requireRoot && env.effectiveUID != 0 {
+            throw BootKCMigrationError.statePersistenceFailed("Resetting migration state requires root privileges")
+        }
+        let resolvedPath = resolvedStatePath(env: env, explicitStatePath: statePath)
+        var st = stat()
+        if lstat(resolvedPath, &st) != 0 {
+            if errno == ENOENT { return false }
+            throw BootKCMigrationError.statePersistenceFailed("Cannot stat migration state \(resolvedPath): errno \(errno)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw BootKCMigrationError.statePersistenceFailed("Refusing to remove non-regular/symlink migration state: \(resolvedPath)")
+        }
+        guard unlink(resolvedPath) == 0 else {
+            throw BootKCMigrationError.statePersistenceFailed("Cannot unlink migration state \(resolvedPath): errno \(errno)")
+        }
+        return true
+    }
+
+    // MARK: - Private helpers
+
+    private static func detectLegacyExtensionPaths(env: HostEnvironment) -> [String] {
+        let fm = FileManager.default
+        return legacyExtensionPaths.filter {
+            fm.fileExists(atPath: env.url(forSystemPath: $0).path)
+        }
+    }
+
+    private static func detectGarnetInAuxKC(env: HostEnvironment) -> Bool {
+        let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
+        guard FileManager.default.fileExists(atPath: auxURL.path) else {
+            return false
+        }
+        let res = env.runner.run(
+            "/usr/bin/kmutil",
+            ["inspect", "-A", auxURL.path, "--show-prelink-info", "--no-header"],
+            timeoutSeconds: 15
+        )
+        guard res.exitCode == 0 else { return false }
+        if let entries = try? SystemDiskInstaller.parsePrelinkInfoEntries(from: res.stdout) {
+            return entries.contains(where: { SystemDiskInstaller.ourAuxKCBundleIDs.contains($0.bundleID) })
+        }
+        for bid in SystemDiskInstaller.ourAuxKCBundleIDs {
+            if res.stdout.contains(bid) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func collectForeignAuxKCKexts(env: HostEnvironment) -> [String] {
+        let auxURL = env.url(forSystemPath: GarnetPaths.auxKCPath)
+        guard FileManager.default.fileExists(atPath: auxURL.path) else { return [] }
+        let res = env.runner.run(
+            "/usr/bin/kmutil",
+            ["inspect", "-A", auxURL.path, "--show-prelink-info", "--no-header"],
+            timeoutSeconds: 15
+        )
+        guard res.exitCode == 0,
+              let entries = try? SystemDiskInstaller.parsePrelinkInfoEntries(from: res.stdout) else {
+            return []
+        }
+        return entries
+            .filter { !SystemDiskInstaller.ourAuxKCBundleIDs.contains($0.bundleID) }
+            .map(\.bundlePath)
+    }
+
+    private static func extractQuotedIoregString(from line: String) -> String? {
+        guard let eq = line.range(of: "=") else { return nil }
+        var rhs = String(line[eq.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if rhs.hasPrefix("\"") && rhs.hasSuffix("\"") && rhs.count >= 2 {
+            rhs = String(rhs.dropFirst().dropLast())
+        }
+        return rhs.isEmpty ? nil : rhs
+    }
+
+    private static func lstatExists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    private static func isRegularFileNoFollow(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private static func rejectSymlinkPath(_ path: String) throws {
+        var st = stat()
+        if lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            throw BootKCMigrationError.statePersistenceFailed("Refusing symlink path: \(path)")
+        }
+    }
+
+    private static func replaceBundleSafely(from src: URL, to dst: URL) throws {
+        let fm = FileManager.default
+        try rejectSymlinkPath(src.path)
+        try rejectSymlinkPath(dst.path)
+        let parent = dst.deletingLastPathComponent()
+        let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-stage-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.copyItem(at: src, to: tmp)
+        if lstatExists(dst.path) {
+            try fm.removeItem(at: dst)
+        }
+        try fm.moveItem(at: tmp, to: dst)
+    }
+
+    private static func replaceFileAtomically(from src: URL, to dst: URL, mode: Int) throws {
+        let fm = FileManager.default
+        try rejectSymlinkPath(dst.path)
+        let tmp = dst.deletingLastPathComponent()
+            .appendingPathComponent(".\(dst.lastPathComponent).garnet-next-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.copyItem(at: src, to: tmp)
+        try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: tmp.path)
+        guard rename(tmp.path, dst.path) == 0 else {
+            throw BootKCMigrationError.statePersistenceFailed("Atomic rename to \(dst.path) failed: errno \(errno)")
+        }
+    }
+
+    private static func writePatchedConfigAtomically(_ data: Data, to configURL: URL) throws -> String {
+        try rejectSymlinkPath(configURL.path)
+        let ts = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
+        let backupURL = configURL.deletingLastPathComponent()
+            .appendingPathComponent("config.plist.garnet-migrate-\(ts)")
+        let existing = try Data(contentsOf: configURL)
+        try existing.write(to: backupURL, options: .atomic)
+        try data.write(to: configURL, options: .atomic)
+        return backupURL.path
+    }
+}

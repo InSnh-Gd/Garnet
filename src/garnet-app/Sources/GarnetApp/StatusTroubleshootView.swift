@@ -9,6 +9,7 @@ struct StatusTroubleshootView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualProcName: String = ""
     @State private var showClearDenylistConfirm: Bool = false
+    @State private var showClearSavedTuningConfirm: Bool = false
     @State private var showTechnicalDetails: Bool = false
     @State private var showVideoCheckDetails: Bool = false
     @State private var showPowerDetails: Bool = false
@@ -178,6 +179,9 @@ struct StatusTroubleshootView: View {
 
                     if let fan = st.fanStatus {
                         fanControlSection(fan)
+                    } else if let saved = model.savedTuningStatus,
+                              saved.profileExists || saved.daemon.installed {
+                        savedTuningFallbackSection(saved)
                     }
 
                     powerManagementSection(st)
@@ -326,6 +330,18 @@ struct StatusTroubleshootView: View {
                     model.clearDenylist()
                 }
                 Button("Cancel", role: .cancel) {}
+            }
+            .confirmationDialog(
+                "Clear saved fan and power profile?",
+                isPresented: $showClearSavedTuningConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Clear Saved Profile", role: .destructive) {
+                    model.clearSavedTuningProfile()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Deletes /Library/Application Support/Garnet/tuning-profile.json and removes the com.garnet.fan-profile boot daemon. Live driver settings remain active until reset or reboot.")
             }
         }
     }
@@ -752,10 +768,142 @@ struct StatusTroubleshootView: View {
                     .foregroundColor(.secondary)
             }
 
+            if fan.allowed || (fan.od?.available == true) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Save fan and power changes across reboots", isOn: $model.persistFanSettingsAcrossReboots)
+                        .disabled(model.isBusy)
+                    Text("Stores custom curves, Zero-RPM, fan floor, and power limit in /Library/Application Support/Garnet/tuning-profile.json and installs the com.garnet.fan-profile boot daemon. S3 sleep wake is restored automatically by the driver.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+
             if let od = fan.od, od.available {
                 overDriveControlsSection(od)
             }
+
+            if let saved = model.savedTuningStatus {
+                Divider()
+                savedTuningStatusBlock(saved, allowApplyNow: fan.allowed || (fan.od?.available == true))
+            }
         }
+    }
+
+    @ViewBuilder
+    private func savedTuningFallbackSection(_ saved: GarnetTuningSavedStatus) -> some View {
+        Section("Saved Fan & Power Profile") {
+            savedTuningStatusBlock(saved, allowApplyNow: false)
+        }
+    }
+
+    @ViewBuilder
+    private func savedTuningStatusBlock(_ saved: GarnetTuningSavedStatus, allowApplyNow: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let loadErr = saved.profileLoadError {
+                Label("Saved tuning profile is invalid and will not be applied at boot: \(loadErr)", systemImage: "xmark.octagon.fill")
+                    .font(.caption)
+                    .foregroundColor(.red)
+            } else if let file = saved.profileFile, !file.profiles.isEmpty {
+                HStack(spacing: 8) {
+                    Label(
+                        "Saved Boot Profile (\(file.profiles.count) GPU\(file.profiles.count == 1 ? "" : "s"))",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption).bold()
+                    .foregroundColor(.green)
+
+                    Text(savedDaemonStatusLabel(saved.daemon))
+                        .font(.caption)
+                        .foregroundColor(savedDaemonStatusColor(saved.daemon))
+                    Spacer()
+                }
+
+                ForEach(file.profiles.indices, id: \.self) { idx in
+                    Text(savedProfileSummaryLine(file.profiles[idx]))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("No saved boot tuning profile.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if saved.daemon.installed || saved.daemon.isSymlink {
+                        Text(savedDaemonStatusLabel(saved.daemon))
+                            .font(.caption)
+                            .foregroundColor(savedDaemonStatusColor(saved.daemon))
+                    }
+                    Spacer()
+                }
+            }
+
+            if saved.profileExists || saved.daemon.installed || saved.daemon.isSymlink {
+                HStack(spacing: 10) {
+                    if allowApplyNow {
+                        Button {
+                            model.applySavedTuningProfile()
+                        } label: {
+                            Label("Apply Saved Now", systemImage: "play.circle")
+                        }
+                        .controlSize(.small)
+                        .disabled(model.isBusy || saved.profileFile == nil)
+                    }
+
+                    Button(role: .destructive) {
+                        showClearSavedTuningConfirm = true
+                    } label: {
+                        Label("Clear Saved Profile…", systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isBusy)
+
+                    Spacer()
+                }
+            }
+        }
+    }
+
+    private func savedDaemonStatusLabel(_ daemon: GarnetFanDaemonStatus) -> String {
+        if daemon.isSymlink {
+            return "Boot daemon blocked (symlink)"
+        }
+        if daemon.installed && daemon.loaded {
+            return "Boot daemon active"
+        }
+        if daemon.installed {
+            return "Boot daemon installed (runs at boot)"
+        }
+        return "Boot daemon not installed"
+    }
+
+    private func savedDaemonStatusColor(_ daemon: GarnetFanDaemonStatus) -> Color {
+        if daemon.isSymlink { return .red }
+        if daemon.installed { return .green }
+        return .orange
+    }
+
+    private func savedProfileSummaryLine(_ profile: GarnetGpuTuningProfile) -> String {
+        var parts: [String] = []
+        if let curve = profile.fanCurve {
+            parts.append("curve=\(curve.formatSpec())")
+        }
+        if let floor = profile.fanFloorPct {
+            parts.append("floor=\(floor)%")
+        }
+        if let zr = profile.zeroRpm {
+            if zr.enable {
+                let stopText = zr.stopTempC.map { "\($0)C" } ?? "stock"
+                parts.append("zero-rpm=on(\(stopText), hyst=\(zr.hysteresisC)C)")
+            } else {
+                parts.append("zero-rpm=off")
+            }
+        }
+        if let ppt = profile.pptOffsetPct {
+            parts.append("ppt=\(ppt > 0 ? "+" : "")\(ppt)%")
+        }
+        let body = parts.isEmpty ? "empty" : parts.joined(separator: ", ")
+        return "\(profile.gpu.displayLabel): \(body)"
     }
 
     @ViewBuilder

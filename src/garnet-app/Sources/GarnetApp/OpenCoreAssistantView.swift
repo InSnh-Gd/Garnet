@@ -344,6 +344,8 @@ struct OpenCoreAssistantView: View {
                     .font(.caption)
                 }
 
+                BootKCMigrationSectionView(model: model)
+
                 Section("3. Display Settings") {
                     VStack(alignment: .leading, spacing: 4) {
                         Toggle("Automatic Multi-Display (DP & HDMI)", isOn: Binding(

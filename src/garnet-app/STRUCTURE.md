@@ -10,7 +10,9 @@
 | --- | --- |
 | `GarnetPaths.swift`, `SystemEnv.swift` | Canonical system-disk runtime paths, legacy cleanup paths, shell/command runners, and `launchctl` environment helpers |
 | `MachOKCParser.swift`, `PCIBarCompatCheck.swift`, `PreflightChecker.swift`, `PayloadVerifier.swift` | Kernel-collection Mach-O/vtable fingerprint parsing, Full-BAR compatibility checks, host preflight, and `SHA256SUMS` / `garnet-delivery-v1` manifest validation |
-| `OpenCoreValidator.swift`, `SystemDiskInstaller.swift` | OpenCore `config.plist` inspection and editing (BootKC Full SIP vs AuxKC, `AMFIAnchor`, `GarnetRecover.efi`), backup/restore, and system-disk install/uninstall |
+| `OpenCoreValidator.swift`, `SystemDiskInstaller.swift`, `BootKCMigrator.swift`, `BootKCMigrationRunner.swift` | OpenCore `config.plist` inspection and editing (BootKC Full SIP vs AuxKC, `AMFIAnchor`, `GarnetRecover.efi`), backup/restore, guided 3-step reboot-verified Pure BootKC migration, and system-disk install/uninstall |
+| `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `VERSION.json` (`m2vrt_abi` + legacy `xlate_v4` fallback) and `SHA256SUMS` verification, SemVer/CE release ordering, channel preference persistence (`stable` vs `cutting-edge`), and HTTPS release feed update checks |
+| `FanControl.swift`, `TuningProfileStore.swift`, `DisplayRotation.swift` | GPU fan/OverDrive ABI encoding & IORegistry parsing, versioned multi-GPU fan/Zero-RPM/PPT persistence (`tuning-profile.json`), root `com.garnet.fan-profile` LaunchDaemon management, and display rotation helpers |
 | `StatusAndDiagnostics.swift`, `DenylistManager.swift`, `HardwareVideoSelfcheck.swift`, `VideoToolboxLaunch.swift` | Live IORegistry and SMU telemetry reading, `GarnetBootWatchdog` reset/status, diagnostic bundle export, per-app denylist sync, and VideoToolbox selfcheck/launch helpers |
 | `AppColdCacheConfig.swift`, `CacheJanitor.swift` | Per-app performance profiles (`app-profiles.json`: async PSO, GPL, AFMF) and shader/pipeline cache inspection and pruning |
 | `VulkanRoutingManager.swift`, `VulkanAppScannerAndBottles.swift`, `OpenGLRoutingManager.swift`, `FXPluginManager.swift` | Vulkan ICD/WSI routing, Wine/CrossOver bottle scanning, Zink OpenGL session toggles, and external `.garnetfx` plugin install/verify |
@@ -19,7 +21,8 @@
 
 | Files | Responsibilities |
 | --- | --- |
-| `main.swift` | Entrypoint dispatching `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `multi-display`, `display-options`, `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog`, `vt-run`, `app-profile`, `launch`, `denylist`, and `export-*` |
+| `main.swift` | Entrypoint dispatching `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `migrate-bootkc`, `channel`, `multi-display`, `display-options`, `display-rotate`, `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog`, `fan` / `tuning`, `vt-run`, `app-profile`, `launch`, `denylist`, and `export-*` |
+| `BootKCMigrateCLI.swift`, `ChannelCLI.swift`, `FanCLI.swift`, `DisplayRotateCLI.swift` | Subcommand handlers for guided Pure BootKC migration, release channel/update checks, persistent multi-GPU fan/Zero-RPM/PPT control, and display rotation |
 | `CacheCLI.swift`, `FXCLI.swift`, `OpenGLCLI.swift`, `VulkanCLI.swift` | Subcommand handlers for `cache`, `fx` / `plugin`, `opengl`, and `vulkan` management |
 | `TraceCLI.swift` | `garnetctl trace` reader for `'GRNT'` ABI 2.1 dual-clock GPU timeline trace ring (selectors `57` and `58`) |
 
@@ -28,7 +31,7 @@
 | Files | Responsibilities |
 | --- | --- |
 | `GarnetApp.swift`, `Resources/Info.plist` | App lifecycle, navigation shell, shared view-model state, and bundle metadata |
-| `InstallView.swift`, `OpenCoreAssistantView.swift`, `StatusTroubleshootView.swift` | Guided payload install/uninstall, OpenCore ESP validation/patching, live GPU telemetry, watchdog recovery, and diagnostic export |
+| `InstallView.swift`, `OpenCoreAssistantView.swift`, `BootKCMigrationSectionView.swift`, `StatusTroubleshootView.swift` | Guided payload install/uninstall, release channel & update checks, OpenCore ESP validation/patching, guided Pure BootKC migration, live GPU telemetry, persistent fan/PPT tuning, watchdog recovery, and diagnostic export |
 | `AppsTuningView.swift`, `CacheManagementSectionView.swift`, `VulkanRoutingView.swift`, `MetalFXPluginsView.swift`, `FileDropRow.swift` | Per-app Metal/AFMF tuning, shader cache janitor UI, Vulkan/Wine bottle routing, and `.garnetfx` plugin manager |
 
 ## Core logic and test suite pairing (`Tests/GarnetCoreTests/`)
@@ -39,7 +42,12 @@
 | --- | --- |
 | `PCIBarCompatCheck`, `MachOKCParser`, `PreflightChecker`, `PayloadVerifier`, `OpenCoreValidator`, `SystemDiskInstaller`, `DenylistManager`, `StatusAndDiagnostics` | `main.swift` (BootKC Full SIP, AuxKC SIP `0x0003`, AMFI/watchdog arming, power features, dual display, and command runner suites) |
 | `AppColdCacheConfig.swift` | `AppColdCacheTests.swift` |
+| `BootKCMigrator.swift`, `BootKCMigrationRunner.swift` | `BootKCMigratorTests.swift` |
 | `CacheJanitor.swift` | `CacheJanitorTests.swift` |
+| `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `ChannelReleaseManagerTests.swift` |
+| `DisplayRotation.swift` | `DisplayRotationTests.swift` |
+| `FanControl.swift` | `FanControlTests.swift` |
+| `TuningProfileStore.swift`, `FanControl.swift`, `SystemDiskInstaller.swift` | `TuningProfileStoreTests.swift` |
 | `FXPluginManager.swift` | `FXPluginManagerTests.swift` |
 | `HardwareVideoSelfcheck.swift` | `HardwareVideoSelfcheckTests.swift` |
 | `OpenGLRoutingManager.swift` | `OpenGLRoutingTests.swift` |

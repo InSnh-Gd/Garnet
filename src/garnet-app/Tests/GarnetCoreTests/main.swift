@@ -8412,6 +8412,7 @@ struct GarnetCoreTestsRunner {
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runChannelReleaseManagerTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runTuningProfileStoreTests(tempRoot: tempRoot) { name, result in check(name, result) }
             runDisplayRotationTests { name, ok in check(name, ok) }
             try runOptionalRealKCChecks()
         } catch {

@@ -143,6 +143,95 @@ struct InstallView: View {
                     }
                 }
 
+                Section("Release Channel & Updates") {
+                    Picker("Release Channel", selection: Binding(
+                        get: { model.selectedReleaseChannel },
+                        set: { model.setReleaseChannel($0) }
+                    )) {
+                        Text("Stable").tag(ReleaseChannel.stable)
+                        Text("Cutting Edge").tag(ReleaseChannel.cuttingEdge)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(model.isCheckingForUpdates || model.isBusy)
+
+                    Text(
+                        model.selectedReleaseChannel == .stable
+                            ? "Stable tracks signed production releases and is recommended for daily use."
+                            : "Cutting Edge tracks prerelease builds with newer features and automatically graduates to Stable GA releases."
+                    )
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                    if let ch = model.channelStatus {
+                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                            GridRow {
+                                Text("Installed:").bold()
+                                Text(ch.installed.map { "\($0.version.canonicalString) (\($0.channel.displayName))" } ?? "Not installed")
+                                    .font(.system(.caption, design: .monospaced))
+                                Text("Bundled:").bold()
+                                Text(ch.bundled.map { "\($0.version.canonicalString) (\($0.channel.displayName))" } ?? "Unavailable")
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                            if let lastVer = ch.lastKnownLatestVersion {
+                                GridRow {
+                                    Text("Latest Known:").bold()
+                                    Text(lastVer)
+                                        .font(.system(.caption, design: .monospaced))
+                                    Text("Last Checked:").bold()
+                                    Text(ch.lastCheckedISO8601 ?? "Saved")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .font(.caption)
+
+                        if let cfgErr = ch.configLoadError {
+                            Label(cfgErr, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        }
+
+                        if let transition = ch.bundledTransition {
+                            Text("Bundled payload vs installed: \(transition.reason)")
+                                .font(.caption)
+                                .foregroundColor(
+                                    !transition.allowed ? .orange : (transition.kind == .upToDate ? .secondary : .green)
+                                )
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.checkForChannelUpdates()
+                        } label: {
+                            Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(model.isCheckingForUpdates || model.isBusy)
+
+                        if let releaseURL = model.channelUpdateResult?.releaseURL ?? model.channelStatus?.lastKnownReleaseURL {
+                            Button {
+                                model.openVerifiedReleaseURL(releaseURL)
+                            } label: {
+                                Label("Open Release Page", systemImage: "safari")
+                            }
+                        }
+
+                        if model.isCheckingForUpdates {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+
+                    if !model.channelActionMessage.isEmpty {
+                        Text(model.channelActionMessage)
+                            .font(.caption)
+                            .foregroundColor(model.channelActionFailed ? .red : .green)
+                            .textSelection(.enabled)
+                    }
+                }
+
                 Section("Install & Upgrade") {
                     Picker("Install Mode", selection: Binding(
                         get: { model.selectedInstallMode },

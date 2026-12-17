@@ -44,6 +44,10 @@ struct GarnetCLI {
                 return DisplayRotateCLI.run(args: rest)
             case "sip":
                 return try cmdSIP(rest)
+            case "migrate-bootkc":
+                return try cmdMigrateBootKC(rest)
+            case "channel":
+                return try cmdChannel(rest)
             case "install":
                 return try cmdInstall(rest)
             case "rebuild-aux":
@@ -76,7 +80,7 @@ struct GarnetCLI {
                 return try cmdFX(rest)
             case "trace":
                 return TraceCLI.run(args: rest)
-            case "fan":
+            case "fan", "tuning":
                 return FanCLI.run(args: rest)
             case "ppt":
                 return FanCLI.runPptCommand(args: rest)
@@ -1251,6 +1255,10 @@ struct GarnetCLI {
             Inspect online displays or rotate a display (0, 90, 180, or 270 degrees) via IOKit framebuffer transform.
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
             Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
+          migrate-bootkc <status|stage|purge-legacy|tighten-sip|reset-state> [--config <EFI-or-config.plist>] [--payload <dir>] [--dry-run] [--sysroot <dir>] [--json]
+            Guided three-step Pure BootKC migration with reboot-verified SIP tightening (Darwin 24/25).
+          channel <status|set|check> [stable|cutting-edge] [--candidate <dir-or-file>] [--releases-url <https-url>] [--force-channel] [--config <path>] [--json]
+            Inspect or change release channel (default stable) and check for verified updates.
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Auto-detects active BootKC installations when --mode is omitted; pass --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
@@ -1297,14 +1305,18 @@ struct GarnetCLI {
           fx status [--app <bundle-id-or-exec>] [--config <path>] [--json]
           fx set [--upscaler auto|fsr3|apple|off] [--framegen auto|fsr3|mlfg|plugin|off] [--plugin <id>] [--app <id>] [--clear-app <id>] [--config <path>] [--json]
           trace [--duration <seconds>] [--out <file.pftrace>]
-          fan status [--json]
-          fan set <0-100>% [--lease]
-          fan curve <t1:p1,t2:p2,t3:p3,t4:p4,t5:p5> [--zero-rpm on|off] [--stop-temp <C>] [--hysteresis <C>] [--lease]
-          fan zero-rpm <on|off> [--stop-temp <C>] [--hysteresis <C>]
-          fan ppt <signed-pct>% | reset
-          fan auto
-          fan reset
-          ppt status [--json] | <signed-pct>% | reset
+          fan status [--gpu <index>] [--json]
+          fan set <0-100>% [--lease] [--save] [--gpu <index>]
+          fan curve <t1:p1,t2:p2,t3:p3,t4:p4,t5:p5> [--zero-rpm on|off] [--stop-temp <C>] [--hysteresis <C>] [--lease] [--save] [--gpu <index>]
+          fan zero-rpm <on|off> [--stop-temp <C>] [--hysteresis <C>] [--save] [--gpu <index>]
+          fan ppt <signed-pct>% | reset [--save] [--gpu <index>]
+          fan auto [--save] [--gpu <index>]
+          fan reset [--gpu <index>]
+          fan saved-status [--profile-path <path>] [--json]
+          fan apply-saved [--gpu <index>] [--wait-seconds <0-120>] [--dry-run] [--profile-path <path>]
+          fan clear-saved [--gpu <index>] [--profile-path <path>] [--json]
+          tuning <status|set|curve|zero-rpm|ppt|auto|reset|saved-status|apply-saved|clear-saved> [...]
+          ppt status [--json] | <signed-pct>% | reset [--save] [--gpu <index>]
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]
