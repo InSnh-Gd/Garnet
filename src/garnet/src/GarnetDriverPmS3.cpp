@@ -22,6 +22,7 @@
 #include "amd/native_s1c.h"
 #include "amd/smu_dal.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_hdcp_hw.hpp"
 
 namespace {
 
@@ -188,6 +189,7 @@ IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService 
                 garnet_primary_fb_drain_system_transitions();
                 garnet_primary_fb_disarm_fams2_for_sleep(this);
                 garnet_primary_fb_notify_sleep(this, true);
+                garnet::dcn::sharedDisplayHdcpController().onS3Suspend();
                 rdna4dcn::dmubHandoffSuspend();
                 IOLockLock(pmLock);
                 (void)s3Machine.on_fb_power_off();
@@ -204,6 +206,7 @@ IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService 
                     }
                     amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
                     IOLockUnlock(pmLock);
+                    garnet::dcn::sharedDisplayHdcpController().onS3Resume();
                     rdna4dcn::dmubHandoffPrepareS3Resume();
                     rdna4dcn::handoffDalDmub(this);
                     garnet_primary_fb_resume_system_transitions();
@@ -345,6 +348,10 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     }
     teardownInterrupts();
 
+    // 5b. Tear down all active HDCP sessions and unload PSP HDCP/DTM TAs cleanly
+    //     while the GPCOM ring is still live, before bringup_hw_suspend() tears down PSP.
+    garnet::dcn::sharedDisplayHdcpController().onShutdown();
+
     // 6. Best-effort hardware quiesce: halt VCN/SDMA/MES/CP/MEC/IH/PSP and notify MP1
     //    (PPSMC::PrepareMp1ForUnload = 0x2E) without IOMalloc GART backup.
     if (mmioOk && bringup.dev != nullptr) {
@@ -390,6 +397,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             rdna4dcn::autoSecondarySuspendForS3(this);
             garnet_primary_fb_block_system_transitions(true);
             garnet_primary_fb_disarm_fams2_for_sleep(this);
+            garnet::dcn::sharedDisplayHdcpController().onS3Suspend();
             rdna4dcn::dmubHandoffSuspend();
             if (pmLock) IOLockLock(pmLock);
             (void)amdgpu::vcn5::quiesce(bringup);
@@ -413,6 +421,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
                 }
             }
             if (pmLock) IOLockUnlock(pmLock);
+            garnet::dcn::sharedDisplayHdcpController().onS3Resume();
             garnet_primary_fb_resume_system_transitions();
             rdna4dcn::dmubHandoffPrepareS3Resume();
             rdna4dcn::handoffDalDmub(this);
@@ -457,6 +466,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
                 }
             }
             if (pmLock) IOLockUnlock(pmLock);
+            garnet::dcn::sharedDisplayHdcpController().onS3Resume();
             garnet_primary_fb_resume_system_transitions();
             rdna4dcn::dmubHandoffPrepareS3Resume();
             rdna4dcn::handoffDalDmub(this);
@@ -549,6 +559,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         if (pmLock) IOLockUnlock(pmLock);
         if (act == garnet_s3::WillNotSleepAction::UnwindEarlySuspend ||
             act == garnet_s3::WillNotSleepAction::UnwindFbOnly) {
+            garnet::dcn::sharedDisplayHdcpController().onS3Resume();
             garnet_primary_fb_resume_system_transitions();
             rdna4dcn::dmubHandoffPrepareS3Resume();
             rdna4dcn::handoffDalDmub(this);
@@ -714,6 +725,12 @@ IOReturn GarnetDriver::performS3Resume() {
         return rkr;
     }
 
+    {
+        uint32_t hdcpArg = 1u;
+        const bool hdcpPresent = PE_parse_boot_argn("garnet-hdcp", &hdcpArg, sizeof(hdcpArg));
+        amdgpu::psp_ta_set_hdcp_policy(bringup.psp, hdcpPresent, hdcpArg);
+    }
+
     // Verify live SMU responsiveness and resolve GFXOFF wake state BEFORE SDMA7 VRAM
     // restore, context restore, VCN FW reload, and UMQ/SDMA-user re-arming, then hold
     // ScopedGfxOffGuard across the entire restore block so GC never power-gates mid-restore.
@@ -798,6 +815,7 @@ IOReturn GarnetDriver::performS3Resume() {
     // n1c_pm_resume_open() wakes them immediately below).
     amdgpu::smu_dal_reset_pipe_display_clocks();
     rdna4dcn::s3ResetHwIrqCache(this);
+    garnet::dcn::sharedDisplayHdcpController().onS3Resume();
     garnet_primary_fb_resume_system_transitions();
     rdna4dcn::dmubHandoffPrepareS3Resume();
     rdna4dcn::handoffDalDmub(this);

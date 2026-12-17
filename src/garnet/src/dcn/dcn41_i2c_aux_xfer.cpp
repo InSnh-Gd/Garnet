@@ -8,6 +8,7 @@
 
 #include "dcn41_i2c_aux_xfer.hpp"
 #include "dcn41_ddc_pad_pure.h"
+#include "dcn41_hdcp_hw_pure.h"
 #include "dcn_internal.hpp"
 #include "amd/native_disp.h"
 
@@ -441,6 +442,165 @@ rdna4ddc::XferStatus ddc_save_settings(const DdcBusTarget &target) {
     req.sendBytes = sizeof(tx);
 
     return ddc_execute_xfer(target, req).status;
+}
+
+bool hdcp_dpcd_read(const DdcBusTarget &target, uint32_t dpcdAddr, uint8_t *buf, uint32_t len) {
+    if (!target.isDp || !buf || len == 0u || dpcdAddr > 0xFFFFFu) return false;
+    uint32_t off = 0u;
+    while (off < len) {
+        const uint32_t rem = len - off;
+        const uint32_t chunk = (rem > rdna4ddc::kAuxMaxChunk) ? rdna4ddc::kAuxMaxChunk : rem;
+        if (dpcdAddr + off + chunk > 0x100000u) return false;
+        rdna4ddc::TransportReq req {};
+        req.sendType      = rdna4ddc::kTxnNone;
+        req.replyType     = rdna4ddc::kTxnDpNative;
+        req.replyAddress  = dpcdAddr + off;
+        req.replyBuf      = buf + off;
+        req.replyBytes    = chunk;
+        req.fromUserspace = false;
+        const rdna4ddc::TransportResult r = ddc_execute_xfer(target, req);
+        if (r.status != rdna4ddc::XferStatus::kOk || r.replyBytesDone != chunk) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+bool hdcp_dpcd_write(const DdcBusTarget &target, uint32_t dpcdAddr, const uint8_t *buf, uint32_t len) {
+    if (!target.isDp || !buf || len == 0u || dpcdAddr > 0xFFFFFu) return false;
+    uint32_t off = 0u;
+    while (off < len) {
+        const uint32_t rem = len - off;
+        const uint32_t chunk = (rem > rdna4ddc::kAuxMaxChunk) ? rdna4ddc::kAuxMaxChunk : rem;
+        if (dpcdAddr + off + chunk > 0x100000u) return false;
+        rdna4ddc::TransportReq req {};
+        req.sendType      = rdna4ddc::kTxnDpNative;
+        req.replyType     = rdna4ddc::kTxnNone;
+        req.sendAddress   = dpcdAddr + off;
+        req.sendBuf       = buf + off;
+        req.sendBytes     = chunk;
+        req.fromUserspace = false;
+        const rdna4ddc::TransportResult r = ddc_execute_xfer(target, req);
+        if (r.status != rdna4ddc::XferStatus::kOk || r.sendBytesDone != chunk) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+bool hdcp_i2c_read(uint8_t ddcLine, uint8_t addr7, uint8_t offset, uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0u || ddcLine >= rdna4ddcpad::kMaxDdcLines) return false;
+    if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
+        !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev) {
+        return false;
+    }
+    if (__atomic_load_n(&gI2cModesetActive[ddcLine], __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+
+    garnet::dcn::hdcp_hw::HdcpI2cChunkPlan plan {};
+    if (!garnet::dcn::hdcp_hw::plan_hdmi_i2c_chunks(offset, len, /*isWrite=*/false, plan)) {
+        return false;
+    }
+
+    IOLock *i2cLock = ensure_lock(&gDcnI2cLock);
+    if (!i2cLock) return false;
+    ensure_hdmi_pad_i2c_mode(i2cLock, ddcLine);
+
+    DcI2cKernelCookie cookie { i2cLock, ddcLine };
+    rdna4ddc::DcI2cHw hw {};
+    hw.cookie      = &cookie;
+    hw.lock        = &i2c_cb_lock;
+    hw.unlock      = &i2c_cb_unlock;
+    hw.rd          = &i2c_cb_rd;
+    hw.wr2         = &i2c_cb_wr2;
+    hw.nowUs       = &common_cb_now_us;
+    hw.delayUs     = &common_cb_delay_us;
+    hw.sleepMs     = &common_cb_sleep_ms;
+    hw.isPreempted = &i2c_cb_preempted;
+
+    const uint8_t norm7 = rdna4ddc::normalize_i2c_addr7(addr7);
+    const uint8_t wr8 = rdna4ddc::i2c_write_addr8(norm7);
+    const uint8_t rd8 = rdna4ddc::i2c_read_addr8(norm7);
+
+    bool ok = true;
+    i2c_cb_lock(&cookie);
+    if (i2c_cb_preempted(&cookie)) {
+        ok = false;
+    } else {
+        for (uint32_t i = 0u; i < plan.count; ++i) {
+            const auto &c = plan.chunks[i];
+            const rdna4ddc::XferStatus st = rdna4ddc::detail::dc_i2c_run_burst_locked(
+                hw, ddcLine, rdna4ddc::kStandardI2cSpeedKhz,
+                /*hasWrite=*/c.hasSubAddr, wr8, /*hasSubAddr=*/c.hasSubAddr, c.subAddr,
+                nullptr, 0u,
+                /*hasRead=*/true, rd8, buf + c.bufOffset, c.len);
+            if (st != rdna4ddc::XferStatus::kOk) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    i2c_cb_unlock(&cookie);
+    return ok;
+}
+
+bool hdcp_i2c_write(uint8_t ddcLine, uint8_t addr7, uint8_t offset, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0u || ddcLine >= rdna4ddcpad::kMaxDdcLines) return false;
+    if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
+        !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || !gDcn.dev) {
+        return false;
+    }
+    if (__atomic_load_n(&gI2cModesetActive[ddcLine], __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+
+    garnet::dcn::hdcp_hw::HdcpI2cChunkPlan plan {};
+    if (!garnet::dcn::hdcp_hw::plan_hdmi_i2c_chunks(offset, len, /*isWrite=*/true, plan)) {
+        return false;
+    }
+
+    IOLock *i2cLock = ensure_lock(&gDcnI2cLock);
+    if (!i2cLock) return false;
+    ensure_hdmi_pad_i2c_mode(i2cLock, ddcLine);
+
+    DcI2cKernelCookie cookie { i2cLock, ddcLine };
+    rdna4ddc::DcI2cHw hw {};
+    hw.cookie      = &cookie;
+    hw.lock        = &i2c_cb_lock;
+    hw.unlock      = &i2c_cb_unlock;
+    hw.rd          = &i2c_cb_rd;
+    hw.wr2         = &i2c_cb_wr2;
+    hw.nowUs       = &common_cb_now_us;
+    hw.delayUs     = &common_cb_delay_us;
+    hw.sleepMs     = &common_cb_sleep_ms;
+    hw.isPreempted = &i2c_cb_preempted;
+
+    const uint8_t norm7 = rdna4ddc::normalize_i2c_addr7(addr7);
+    const uint8_t wr8 = rdna4ddc::i2c_write_addr8(norm7);
+
+    bool ok = true;
+    i2c_cb_lock(&cookie);
+    if (i2c_cb_preempted(&cookie)) {
+        ok = false;
+    } else {
+        for (uint32_t i = 0u; i < plan.count; ++i) {
+            const auto &c = plan.chunks[i];
+            const rdna4ddc::XferStatus st = rdna4ddc::detail::dc_i2c_run_burst_locked(
+                hw, ddcLine, rdna4ddc::kStandardI2cSpeedKhz,
+                /*hasWrite=*/true, wr8, /*hasSubAddr=*/c.hasSubAddr, c.subAddr,
+                buf + c.bufOffset, c.len,
+                /*hasRead=*/false, 0u, nullptr, 0u);
+            if (st != rdna4ddc::XferStatus::kOk) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    i2c_cb_unlock(&cookie);
+    return ok;
 }
 
 }  // namespace rdna4dcn

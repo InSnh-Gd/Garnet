@@ -294,6 +294,36 @@ static inline void vram_memcpy(const DeviceContext &ctx, uint64_t vramByteOffset
     bar0_memcpy_to_vram(ctx, vramByteOffset, src, sizeBytes);
 }
 
+static inline bool bar0_memcpy_from_vram(const DeviceContext &ctx, uint64_t vramByteOffset,
+                                         void *dst, uint64_t sizeBytes) {
+    if (!ctx.bar0 || !dst || sizeBytes == 0ull) return false;
+    const uint64_t bound = bar0_cpu_bound(ctx);
+    if (vramByteOffset > bound || sizeBytes > bound - vramByteOffset) return false;
+    uint8_t *bytes = static_cast<uint8_t *>(dst);
+    uint64_t off = 0ull;
+
+    while (((vramByteOffset + off) & 7ull) != 0ull && off + 4ull <= sizeBytes) {
+        const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(ctx.bar0 + vramByteOffset + off);
+        memcpy(bytes + off, &v, 4);
+        off += 4ull;
+    }
+    while (off + 8ull <= sizeBytes) {
+        const uint64_t v = *reinterpret_cast<const volatile uint64_t *>(ctx.bar0 + vramByteOffset + off);
+        memcpy(bytes + off, &v, 8);
+        off += 8ull;
+    }
+    while (off + 4ull <= sizeBytes) {
+        const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(ctx.bar0 + vramByteOffset + off);
+        memcpy(bytes + off, &v, 4);
+        off += 4ull;
+    }
+    while (off < sizeBytes) {
+        bytes[off] = ctx.bar0[vramByteOffset + off];
+        ++off;
+    }
+    return true;
+}
+
 static inline void bar0_memset_vram(const DeviceContext &ctx, uint64_t vramByteOffset,
                                     uint32_t pattern, uint64_t sizeBytes) {
     if (!ctx.bar0 || sizeBytes == 0ull) return;

@@ -211,10 +211,40 @@ kern_return_t fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderSta
         }
     }
 
+    // 9. Optional PSP Trusted Application container (psp_14_0_2_ta.bin / psp_14_0_3_ta.bin).
+    // Validated fail-closed via signed $PS1 TOC extraction without blocking core GPU boot;
+    // when absent or corrupt, psp.ta_fw_blob remains null so psp_ta_load() fails closed with kIOReturnNotFound.
+    const uint8_t *validatedTaBlob     = nullptr;
+    uint64_t       validatedTaBlobSize = 0ull;
+    const FwBlob  *bPspTa              = fw_get(FwId::PSP_TA);
+    if (bPspTa && bPspTa->data && bPspTa->size > 0u) {
+        psp_ta::TaBinarySlice hdcpSlice {};
+        psp_ta::TaBinarySlice dtmSlice {};
+        const psp_ta::TaStatus hdcpSt = psp_ta::extract_ta_binary(
+            bPspTa->data, bPspTa->size, psp_ta::TaFwType::Hdcp, hdcpSlice);
+        const psp_ta::TaStatus dtmSt = psp_ta::extract_ta_binary(
+            bPspTa->data, bPspTa->size, psp_ta::TaFwType::Dtm, dtmSlice);
+        if (hdcpSt == psp_ta::TaStatus::Ok && hdcpSlice.valid()) {
+            next.pspTaHdcpPresent = true;
+            next.pspTaHdcpVersion = hdcpSlice.fw_version;
+        }
+        if (dtmSt == psp_ta::TaStatus::Ok && dtmSlice.valid()) {
+            next.pspTaDtmPresent = true;
+            next.pspTaDtmVersion = dtmSlice.fw_version;
+        }
+        if (next.pspTaHdcpPresent || next.pspTaDtmPresent) {
+            next.pspTaPresent   = true;
+            validatedTaBlob     = bPspTa->data;
+            validatedTaBlobSize = bPspTa->size;
+        }
+    }
+
     // Commit atomically and reset the PSP staging bump pointer for fresh lazy staging.
     next.dev = &dev;
     next.psp = &psp;
     psp.fwBufBumpOffset = 0ull;
+    psp.ta_fw_blob      = validatedTaBlob;
+    psp.ta_fw_blob_size = validatedTaBlobSize;
     state = next;
     return kIOReturnSuccess;
 }

@@ -1077,6 +1077,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank,
                 rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
             }
             garnet_ddc_on_dpms(0u, true);
+            garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(0u);
             // Pause HW VBL + drain callbacks, suspend cursor, disarm FAMS2, then blank stream & PHY.
             syncHardwareVbl(false, drv);
             vblDispatchDrain();
@@ -1445,6 +1446,8 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
             }
         }
         garnet_ddc_on_s3_resume(0u);
+        garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+        publishHdcpStateProperty();
         syncUclkWatchdog();
         return;
     }
@@ -1455,9 +1458,11 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     drainSystemTransitions();
     disarmFams2ForSleep(driver);
 
-    // Notify GarnetDisplayDdc and DisplayGammaController strictly OUTSIDE fFbLock.
+    // Notify GarnetDisplayDdc, DisplayGammaController, and DisplayHdcpController strictly OUTSIDE fFbLock.
     garnet_ddc_on_s3_suspend(0u);
     garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
+    garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(0u);
+    publishHdcpStateProperty();
 
     syncHardwareVbl(false, driver);
     scheduleVblTimerIfEnabled();
@@ -1803,7 +1808,13 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
             markCursorNeedsProgram();
         }
         resetWsaaDeferStateLocked();
+        bool wakeHdcpIsHpo = false, wakeHdcpIsFrl = false;
+        const rdna4hdcp::DisplayBinding wakeHdcpBinding = buildHdcpBindingLocked(&wakeHdcpIsHpo, &wakeHdcpIsFrl);
+        const bool wakeHdcpConn = fDisplayConnected;
         IOLockUnlock(fFbLock);
+
+        garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+        syncHdcpBindingUnlocked(wakeHdcpConn, wakeHdcpBinding, wakeHdcpIsHpo, wakeHdcpIsFrl);
 
         if (coldBroughtUp) {
             finishColdWakeUnlocked(driver, hdrActive);
@@ -1875,9 +1886,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
 
     const bool mmioOk = drv && drv->mmioAccessibleForShutdown();
 
-    // Quiesce DDC and gamma strictly OUTSIDE fFbLock (pure software state).
+    // Quiesce DDC, gamma, and HDCP strictly OUTSIDE fFbLock.
     garnet_ddc_on_s3_suspend(0u);
     garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
+    garnet::dcn::sharedDisplayHdcpController().onHpdUnplug(0u);
 
     // Permanently cancel and remove UCLK, HDR exit, VBL, and HPD timers (strictly outside locks).
     teardownUclkWatchdog();

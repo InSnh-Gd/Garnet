@@ -732,6 +732,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     bool attemptedRecovery = false;
     bool edidUpdated = false;
     bool coldBroughtUp = false;
+    bool sawCpIrq = false;
     GarnetDdcHeadConfig ddcCfg {};
 
     IOLockLock(fFbLock);
@@ -830,13 +831,17 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
                                                      fMaxDispClkKhz, fMaxDppClkKhz };
                             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-                            uint8_t st[3] {};
+                            uint8_t st[4] {};
                             if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux,
-                                                   fActiveOutput.hpd, 0x0202u, st, 3u)) {
+                                                   fActiveOutput.hpd,
+                                                   rdna4hdcp::kDpcdDeviceServiceIrq, st, 4u)) {
+                                if ((st[0] & rdna4hdcp::kDpcdIrqCpBit) != 0u) {
+                                    sawCpIrq = true;
+                                }
                                 const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
                                                           ? fTrainedLanes
                                                           : 4u;
-                                linkHealthy = rdna4hpd::dpcd_link_ok(st, lanes);
+                                linkHealthy = rdna4hpd::dpcd_link_ok(&st[1], lanes);
                             } else {
                                 linkHealthy = false;
                             }
@@ -964,6 +969,8 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     }
 
     ddcCfg = buildDdcHeadConfigLocked();
+    bool hdcpIsHpo = false, hdcpIsFrl = false;
+    const rdna4hdcp::DisplayBinding hdcpBinding = buildHdcpBindingLocked(&hdcpIsHpo, &hdcpIsFrl);
     IOLockUnlock(fFbLock);
 
     // Recover any latched level-triggered HPD IRQ (pins 0..3) outside fFbLock.
@@ -991,8 +998,16 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         publishTimingRangeProperty();
     }
 
-    // Notify GarnetDisplayDdc strictly OUTSIDE fFbLock.
+    // Notify GarnetDisplayDdc and DisplayHdcpController strictly OUTSIDE fFbLock.
     garnet_ddc_on_hpd(0u, connected, &ddcCfg);
+    if (!connected) {
+        garnet::dcn::sharedDisplayHdcpController().onHpdUnplug(0u);
+    } else if (onlineEdge || coldBroughtUp || didRecover) {
+        garnet::dcn::sharedDisplayHdcpController().bindHead(0u, hdcpBinding, true, hdcpIsHpo, hdcpIsFrl);
+    } else if (sawCpIrq) {
+        (void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(0u);
+    }
+    publishHdcpStateProperty();
     if (hdrChanged) {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }

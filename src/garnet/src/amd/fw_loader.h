@@ -34,9 +34,14 @@ struct FwLoaderState {
     bool           rlcPresent  = false;
     bool           cpPresent   = false;
     bool           mesPresent  = false;
-    bool           sdmaPresent = false;
-    bool           dmubPresent = false;
-    bool           vcnPresent  = false;
+    bool           sdmaPresent      = false;
+    bool           dmubPresent      = false;
+    bool           vcnPresent       = false;
+    bool           pspTaPresent     = false;
+    bool           pspTaHdcpPresent = false;
+    bool           pspTaDtmPresent  = false;
+    uint32_t       pspTaHdcpVersion = 0;
+    uint32_t       pspTaDtmVersion  = 0;
 };
 
 kern_return_t         fw_loader_prepare(DeviceContext &dev, PSPContext &psp, FwLoaderState &state);

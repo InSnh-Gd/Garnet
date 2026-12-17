@@ -557,6 +557,8 @@ constexpr uint32_t kFbAttrPower        = 0x706F7772u; // 'powr'
 constexpr uint32_t kFbAttrVrr          = 0x7672723Fu; // 'vrr?' (kIOFBVariableRefreshRate)
 constexpr uint32_t kFbAttrTransform    = 0x7472666Du; // 'trfm' (kIOFBTransformAttribute)
 constexpr uint32_t kFbAttrHdrMeta      = 0x6864726Du; // 'hdrm' (kIOFBHDRMetaDataAttribute)
+constexpr uint32_t kFbAttrHdcp         = 0x68646370u; // 'hdcp' (kIOFBLimitHDCPAttribute)
+constexpr uint32_t kFbAttrHdcpState    = 0x73484443u; // 'sHDC' (kIOFBLimitHDCPStateAttribute)
 constexpr uint32_t kFbIrqConnect       = 0x64636920u; // 'dci '
 
 // Exact-size validation for secondary Garnet,HdrMetaV1 (64-byte IOFBHDRMetaDataV1) payloads.
@@ -592,7 +594,8 @@ constexpr uint32_t fb_probe_options_for_scaler(uint32_t hasScaler, const uint8_t
 }
 
 constexpr bool fb_attr_forwards_to_nub(uint32_t attr) {
-    return attr == kFbAttrVrr || attr == kFbAttrTransform || attr == kFbAttrHdrMeta;
+    return attr == kFbAttrVrr || attr == kFbAttrTransform || attr == kFbAttrHdrMeta ||
+           attr == kFbAttrHdcp || attr == kFbAttrHdcpState;
 }
 
 constexpr uint32_t kFbGammaWidthBits   = 16u;

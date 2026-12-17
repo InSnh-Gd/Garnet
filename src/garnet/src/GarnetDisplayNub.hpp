@@ -147,6 +147,8 @@ private:
 	void teardownSecondaryVrr(const char *reason, bool touchHw = true);
 	void mirrorVrrPropertiesToFb(IOService *fb);
 	void publishTransformProperties(IOService *fb, uint32_t transform);
+	void syncSecondaryHdcpBinding(bool connected);
+	void publishHdcpStateProperties(IOService *fb);
 
 	GarnetDriver           *fOwner { nullptr };
 	GarnetDispSnap          fSnap {};

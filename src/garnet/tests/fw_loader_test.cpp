@@ -555,6 +555,78 @@ void fw_status_bringup_gate() {
         CHECK(fw_status_blocks_bringup(st) == expectedBlock);
     }
 }
+
+void optional_psp_ta() {
+    auto writeLe32 = [](uint8_t *p, uint32_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto writeLe16 = [](uint8_t *p, uint16_t v) { std::memcpy(p, &v, sizeof(v)); };
+
+    // 1. Absent PSP_TA leaves GPU boot intact and psp.ta_fw_blob null (fail-closed).
+    {
+        Fixture f;
+        active = &f;
+        f.absent[Fixture::index(FwId::PSP_TA)] = true;
+        CHECK(fw_loader_prepare(f.dev, f.psp, f.state) == kIOReturnSuccess);
+        CHECK(!f.state.pspTaPresent && !f.state.pspTaHdcpPresent && !f.state.pspTaDtmPresent);
+        CHECK(f.psp.ta_fw_blob == nullptr && f.psp.ta_fw_blob_size == 0ull);
+    }
+
+    // 2. Corrupt / unsigned PSP_TA fails closed without blocking GPU bringup.
+    {
+        Fixture f;
+        active = &f;
+        uint8_t junk[128] {};
+        f.blobs[Fixture::index(FwId::PSP_TA)] = { junk, sizeof(junk), "bad_ta", FwId::PSP_TA };
+        f.absent[Fixture::index(FwId::PSP_TA)] = false;
+        CHECK(fw_loader_prepare(f.dev, f.psp, f.state) == kIOReturnSuccess);
+        CHECK(!f.state.pspTaPresent && f.psp.ta_fw_blob == nullptr && f.psp.ta_fw_blob_size == 0ull);
+    }
+
+    // 3. Valid signed ta_firmware_header_v2_0 container with HDCP (4) + DTM (5) binds psp.ta_fw_blob.
+    {
+        constexpr uint32_t kUcodeOff = 256u;
+        constexpr uint32_t kSubSize  = 576u; // 256 B hdr + 64 B body + 256 B sig
+        constexpr uint32_t kTotal    = kUcodeOff + 2u * kSubSize;
+        uint8_t taImg[kTotal] {};
+        writeLe32(taImg + 0u, kTotal);
+        writeLe32(taImg + 4u, 36u);
+        writeLe16(taImg + 8u, 2u);
+        writeLe16(taImg + 10u, 0u);
+        writeLe16(taImg + 12u, 14u);
+        writeLe16(taImg + 14u, 0u);
+        writeLe32(taImg + 20u, 2u * kSubSize);
+        writeLe32(taImg + 24u, kUcodeOff);
+        writeLe32(taImg + 32u, 2u); // 2 TOC entries
+
+        // Entry 0: HDCP (type 4)
+        writeLe32(taImg + 36u + 0u, static_cast<uint32_t>(psp_ta::TaFwType::Hdcp));
+        writeLe32(taImg + 36u + 4u, 0x17000053u);
+        writeLe32(taImg + 36u + 8u, 0u);
+        writeLe32(taImg + 36u + 12u, kSubSize);
+
+        // Entry 1: DTM (type 5)
+        writeLe32(taImg + 52u + 0u, static_cast<uint32_t>(psp_ta::TaFwType::Dtm));
+        writeLe32(taImg + 52u + 4u, 0x1200001Fu);
+        writeLe32(taImg + 52u + 8u, kSubSize);
+        writeLe32(taImg + 52u + 12u, kSubSize);
+
+        for (uint32_t e = 0u; e < 2u; ++e) {
+            uint8_t *sub = taImg + kUcodeOff + e * kSubSize;
+            writeLe32(sub + psp_ta::kPspSignedMagicOff, psp_ta::kPspSignedMagicPs1);
+            writeLe32(sub + psp_ta::kPspSignedSizeOff, 64u);
+            writeLe32(sub + psp_ta::kPspSignedFlagOff, 1u);
+        }
+
+        Fixture f;
+        active = &f;
+        f.blobs[Fixture::index(FwId::PSP_TA)] = { taImg, sizeof(taImg), "psp_ta", FwId::PSP_TA };
+        f.absent[Fixture::index(FwId::PSP_TA)] = false;
+        CHECK(fw_loader_prepare(f.dev, f.psp, f.state) == kIOReturnSuccess);
+        CHECK(f.state.pspTaPresent && f.state.pspTaHdcpPresent && f.state.pspTaDtmPresent);
+        CHECK(f.state.pspTaHdcpVersion == 0x17000053u);
+        CHECK(f.state.pspTaDtmVersion == 0x1200001Fu);
+        CHECK(f.psp.ta_fw_blob == taImg && f.psp.ta_fw_blob_size == sizeof(taImg));
+    }
+}
 } // namespace
 
 namespace amdgpu {
@@ -592,6 +664,7 @@ int main(int argc, char **argv) {
         {"vcn_firmware_header", vcn_firmware_header},
         {"optional_vcn_payloads", optional_vcn_payloads},
         {"fw_status_bringup_gate", fw_status_bringup_gate},
+        {"optional_psp_ta", optional_psp_ta},
     };
     unsigned ran = 0;
     for (const Test &test : tests) {

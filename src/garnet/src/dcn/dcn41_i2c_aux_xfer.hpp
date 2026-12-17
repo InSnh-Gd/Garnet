@@ -70,6 +70,15 @@ rdna4ddc::XferStatus ddc_get_vcp(const DdcBusTarget &target, uint8_t vcp,
 rdna4ddc::XferStatus ddc_set_vcp(const DdcBusTarget &target, uint8_t vcp, uint16_t value);
 rdna4ddc::XferStatus ddc_save_settings(const DdcBusTarget &target);
 
+// Lock-serialized HDCP 1.4 / 2.3 hardware transport helpers.
+// - DP AUX: native DPCD 0x68000..0x6803B and 0x69000..0x6951F in <= 16 B chunks.
+// - HDMI I2C: DDC port 0x74 (addr7 0x3A) serialized under gDcnI2cLock with EDID/SCDC/DDC-CI,
+//   supporting multi-chunk FIFO reads > 128 B (e.g. 534 B AKE_Send_Cert, 635 B KSV FIFO).
+bool hdcp_dpcd_read(const DdcBusTarget &target, uint32_t dpcdAddr, uint8_t *buf, uint32_t len);
+bool hdcp_dpcd_write(const DdcBusTarget &target, uint32_t dpcdAddr, const uint8_t *buf, uint32_t len);
+bool hdcp_i2c_read(uint8_t ddcLine, uint8_t addr7, uint8_t offset, uint8_t *buf, uint32_t len);
+bool hdcp_i2c_write(uint8_t ddcLine, uint8_t addr7, uint8_t offset, const uint8_t *buf, uint32_t len);
+
 }  // namespace rdna4dcn
 
 #endif  // RDNA4_DCN41_I2C_AUX_XFER_HPP

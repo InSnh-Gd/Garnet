@@ -127,7 +127,8 @@ DCN_CPP_SRCS := \
 	src/dcn/garnet_display_lease.cpp \
 	src/dcn/dcn41_i2c_aux_xfer.cpp \
 	src/dcn/GarnetDisplayDdc.cpp \
-	src/dcn/dcn41_gamma_hw.cpp
+	src/dcn/dcn41_gamma_hw.cpp \
+	src/dcn/dcn41_hdcp_hw.cpp
 
 KERNEL_CPP_SRCS := $(CORE_CPP_SRCS) $(FB_CPP_SRCS) $(AMD_CPP_SRCS) $(VCN_CPP_SRCS) $(DCN_CPP_SRCS)
 
@@ -380,7 +381,7 @@ check-embed-dual: $(EXEC)
 		'if embed_fw != 1 or not ({"navi48", "navi44"} <= chips):' \
 		'    print(f"check-embed-dual: skipped (CHIPS={chips_str}, GARNET_EMBED_FW={embed_fw})")' \
 		'    sys.exit(0)' \
-		'req = ["fw_psp_14_0_2_sos", "fw_psp_14_0_3_sos", "fw_smu_14_0_2", "fw_smu_14_0_3", "fw_dcn_4_0_1_dmcub", "fw_vcn_5_0_0"]' \
+		'req = ["fw_psp_14_0_2_sos", "fw_psp_14_0_3_sos", "fw_psp_14_0_2_ta", "fw_psp_14_0_3_ta", "fw_smu_14_0_2", "fw_smu_14_0_3", "fw_dcn_4_0_1_dmcub", "fw_vcn_5_0_0"]' \
 		'raw = Path(exe).read_bytes()' \
 		'magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw, 0)' \
 		'assert magic == 0xFEEDFACF, f"unexpected Mach-O magic: {magic:#x}"' \

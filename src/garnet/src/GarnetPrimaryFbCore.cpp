@@ -653,7 +653,8 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
     setWsaaDeferAtomic(false);
 
-    // Detach GarnetDisplayDdc BEFORE locking fFbLock or tearing down hardware.
+    // Detach GarnetDisplayDdc and tear down primary HDCP BEFORE locking fFbLock or tearing down hardware.
+    garnet::dcn::sharedDisplayHdcpController().unbindHead(0u);
     detachDdcUnlocked();
 
     if (fFbLock) {
@@ -1005,6 +1006,77 @@ void AMDGarnetPrimaryFramebuffer::detachDdcUnlocked() {
     }
 }
 
+rdna4hdcp::DisplayBinding AMDGarnetPrimaryFramebuffer::buildHdcpBindingLocked(
+    bool *outIsHpo, bool *outIsFrl) const {
+    rdna4hdcp::DisplayBinding b {};
+    const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    b.otg        = activeOtg();
+    b.dig        = fActiveOutput.found
+                       ? (fActiveOutput.isHpo ? fActiveOutput.hpoStreamEnc : fActiveOutput.dig)
+                       : 0u;
+    b.link       = fActiveOutput.found
+                       ? (fActiveOutput.isHpo ? fActiveOutput.hpoLinkEnc : fActiveOutput.link)
+                       : 0u;
+    b.hpd        = fActiveOutput.found
+                       ? fActiveOutput.hpd
+                       : __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+    b.aux_or_ddc = isDp ? ((fActiveOutput.found && fActiveOutput.auxValid) ? fActiveOutput.aux : fAuxInst)
+                        : fDdcLine;
+    b.display_id = 1u;
+    b.transport  = isDp ? rdna4hdcp::LinkTransport::DisplayPortAux
+                        : rdna4hdcp::LinkTransport::HdmiI2c;
+    if (outIsHpo) *outIsHpo = fActiveOutput.found && fActiveOutput.isHpo;
+    if (outIsFrl) *outIsFrl = !isDp && (fHdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+    return b;
+}
+
+void AMDGarnetPrimaryFramebuffer::publishHdcpStateProperty() {
+    char buf[192] {};
+    if (garnet::dcn::sharedDisplayHdcpController().formatStateTelemetry(0u, buf, sizeof(buf)) > 0u) {
+        setProperty("Garnet,HdcpState", buf);
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::syncHdcpBindingUnlocked(bool connected,
+                                                          const rdna4hdcp::DisplayBinding &binding,
+                                                          bool isHpo, bool isFrl) {
+    garnet::dcn::sharedDisplayHdcpController().bindHead(0u, binding, connected, isHpo, isFrl);
+    publishHdcpStateProperty();
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::handleHdcpGetAttrUnlocked(IOSelect attribute, uintptr_t *value) {
+    auto &ctrl = garnet::dcn::sharedDisplayHdcpController();
+    garnet::dcn::HdcpAttrResult res {};
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp) {
+        res = ctrl.getHdcpLimitAttr(0u);
+    } else if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        res = ctrl.getHdcpStateAttr(0u);
+    } else {
+        return kIOReturnUnsupported;
+    }
+    publishHdcpStateProperty();
+    if (!res.supported || !res.ok) {
+        return kIOReturnUnsupported;
+    }
+    if (value) *value = static_cast<uintptr_t>(res.value);
+    return kIOReturnSuccess;
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::handleHdcpSetAttrUnlocked(IOSelect attribute, uintptr_t value) {
+    auto &ctrl = garnet::dcn::sharedDisplayHdcpController();
+    garnet::dcn::HdcpAttrResult res {};
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp) {
+        res = ctrl.setHdcpLimitAttr(0u, static_cast<uint32_t>(value));
+    } else if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        res = ctrl.setHdcpStateAttr(0u, static_cast<uint32_t>(value));
+    } else {
+        return kIOReturnUnsupported;
+    }
+    publishHdcpStateProperty();
+    if (!res.supported) return kIOReturnUnsupported;
+    return res.ok ? kIOReturnSuccess : kIOReturnNotPermitted;
+}
+
 // ---- Peer registration with GarnetDriver -----------------------------------
 void AMDGarnetPrimaryFramebuffer::registerPeerWithDriver(GarnetDriver *driver) {
     if (!driver || !fFbLock) return;
@@ -1139,7 +1211,11 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (connected) {
         optimizeDet0AndUclkLocked(driver);
     }
+    bool hdcpIsHpo = false, hdcpIsFrl = false;
+    const rdna4hdcp::DisplayBinding hdcpBinding = buildHdcpBindingLocked(&hdcpIsHpo, &hdcpIsFrl);
     IOLockUnlock(fFbLock);
+
+    syncHdcpBindingUnlocked(connected, hdcpBinding, hdcpIsHpo, hdcpIsFrl);
 
     if (coldBroughtUp) {
         driver->notePrimaryDisplayActive(true);
@@ -1776,6 +1852,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         if (depthOnly) {
             rc = applyPlaneDepthOnlyLocked(depth);
         } else {
+            // Immediately disable active HDCP encryption and scrub secrets before reprogramming link/OTG.
+            garnet::dcn::sharedDisplayHdcpController().onModesetBegin(0u);
             rc = applyHardwareModeLocked(displayMode, depth, /*forceRetrain=*/false,
                                          /*deferPostModePolicy=*/true, &modesetHdrChanged,
                                          /*hdrStateChanged=*/hdrReqChanged);
@@ -1878,7 +1956,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::commitDisplayModeUnlocked(IODisplayModeID 
         publishActiveModeDimsLocked();
     }
     const uint32_t finalTransform = fTransform;
+    bool hdcpIsHpo = false, hdcpIsFrl = false;
+    const rdna4hdcp::DisplayBinding hdcpBinding = buildHdcpBindingLocked(&hdcpIsHpo, &hdcpIsFrl);
+    const bool hdcpConnected = fDisplayConnected && (rc == kIOReturnSuccess);
     IOLockUnlock(fFbLock);
+
+    if (!depthOnly) {
+        garnet::dcn::sharedDisplayHdcpController().onModesetComplete(
+            0u, hdcpBinding, hdcpConnected, hdcpIsHpo, hdcpIsFrl);
+        publishHdcpStateProperty();
+    }
 
     syncHardwareVbl(true, drv);
     scheduleVblTimerIfEnabled();
@@ -2363,6 +2450,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {
+            if (!blank && wasBlank && rc == kIOReturnSuccess) {
+                garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+                publishHdcpStateProperty();
+            } else if (blank) {
+                publishHdcpStateProperty();
+            }
             if (dpmsColdWoke) {
                 GarnetDriver *drv = retainOwnerDriver();
                 finishColdWakeUnlocked(drv, dpmsColdHdrActive);
@@ -2377,6 +2470,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         }
         return rc;
+    }
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+        attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        IOLockLock(fFbLock);
+        rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
+        IOLockUnlock(fFbLock);
+        return handleHdcpSetAttrUnlocked(attribute, value);
     }
 
     IOLockLock(fFbLock);
@@ -2679,6 +2779,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t
         if (value) *value = static_cast<uintptr_t>(curRot);
         return kIOReturnSuccess;
     }
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+        attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        IOLockUnlock(fFbLock);
+        return handleHdcpGetAttrUnlocked(attribute, value);
+    }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttribute(this, attribute, value);
 }
@@ -2710,6 +2815,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         }
         IOLockUnlock(fFbLock);
         if (hwAllowed) {
+            if (!blank && wasBlank && rc == kIOReturnSuccess) {
+                garnet::dcn::sharedDisplayHdcpController().onDpmsWake(0u);
+                publishHdcpStateProperty();
+            } else if (blank) {
+                publishHdcpStateProperty();
+            }
             if (dpmsColdWoke) {
                 GarnetDriver *drv = retainOwnerDriver();
                 finishColdWakeUnlocked(drv, dpmsColdHdrActive);
@@ -2723,6 +2834,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             syncHdrExitTimer();
         }
         return rc;
+    }
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+        attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        IOLockUnlock(fFbLock);
+        return handleHdcpSetAttrUnlocked(attribute, value);
     }
     if (attribute == kConnectionColorMode) {
         const bool ok = rdna4fbprimary::connectionColorModeRequestAllowed(static_cast<uint64_t>(value));
@@ -2918,6 +3034,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::getAttributeForConnection(IOIndex connectI
         if (!ok) return kIOReturnUnsupported;
         if (value) *value = static_cast<uintptr_t>(curRot);
         return kIOReturnSuccess;
+    }
+    if (attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+        attribute == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+        IOLockUnlock(fFbLock);
+        return handleHdcpGetAttrUnlocked(attribute, value);
     }
     IOLockUnlock(fFbLock);
     return fbSuperGetAttributeForConnection(this, connectIndex, attribute, value);

@@ -1,19 +1,19 @@
 # HDCP 1.4 / 2.3 PSP Trusted Application and DCN 4.01 Architecture
 
 > **Verification Status**:
-> - **Offline verification**: Linux host ASan+UBSan unit tests (`psp_ta_test`, `dcn41_hdcp_test`, plus full `src/garnet/tests` regression suite), real RDNA 4 TA container binary parsing (`psp_14_0_2_ta.bin` and `psp_14_0_3_ta.bin`), and unsigned MacKernelSDK `Garnet.kext` cross-builds (`GARNET_BOOTKC_LATEBIND=0` and `1`, zero FP/SSE, zero red-zone, zero unresolved KPI imports) pass.
-> - **Live RDNA 4 hardware verification**: **`UNTESTED / RELEASE-BLOCKING`**. Live bare-metal verification of PSP `LOAD_TA` / `INVOKE_CMD` / `UNLOAD_TA` on Navi 44 (PSP `14.0.2`) and Navi 48 (PSP `14.0.3`), live DisplayPort AUX and HDMI I2C port `0x74` handshakes against physical HDCP 1.4/2.3 monitors and repeaters, and live S3 sleep/wake TA teardown have not been executed on bare-metal macOS hardware yet.
+> - **Offline verification**: Linux host ASan+UBSan unit tests (`psp_ta_test`, `dcn41_hdcp_test`, `dcn41_hdcp_hw_test`, `fw_loader_test`, plus full `src/garnet/tests` and Meson test suites), real RDNA 4 TA container binary parsing (`psp_14_0_2_ta.bin` and `psp_14_0_3_ta.bin`), and unsigned MacKernelSDK `Garnet.kext` cross-builds (`GARNET_BOOTKC_LATEBIND=0` and `1`, `check-embed-dual` verifying both `fw_psp_14_0_2_ta` and `fw_psp_14_0_3_ta`, zero FP/SSE, zero red-zone, zero unresolved KPI imports) pass.
+> - **Live RDNA 4 hardware verification**: **`UNTESTED / RELEASE-BLOCKING`**. Live bare-metal verification of PSP `LOAD_TA` / `INVOKE_CMD` / `UNLOAD_TA` on Navi 44 (PSP `14.0.2`) and Navi 48 (PSP `14.0.3`), live TA shared-memory ABI round-trips, live DisplayPort AUX and HDMI I2C port `0x74` handshakes against physical HDCP 1.4/2.3 monitors and repeaters, macOS CoreDisplay `'hdcp'`/`'sHDC'` negotiation, and live S3 sleep/wake TA teardown have not been executed on bare-metal macOS hardware yet.
 
 ## 1. Security Boundary: Link-Layer HDCP vs macOS FairPlay CDM
 
-Garnet's HDCP foundation implements **link-layer content protection** between the GPU's DCN 4.01 display transmitters and an external DisplayPort or HDMI sink, backed by AMD's signed Platform Security Processor (PSP) Trusted Applications (`TA_FW_TYPE_PSP_HDCP` and `TA_FW_TYPE_PSP_DTM`).
+Garnet's HDCP subsystem implements **link-layer content protection** between the GPU's DCN 4.01 display transmitters and an external DisplayPort or HDMI sink, backed by AMD's signed Platform Security Processor (PSP) Trusted Applications (`TA_FW_TYPE_PSP_HDCP` and `TA_FW_TYPE_PSP_DTM`).
 
 Link-layer HDCP is distinct from macOS FairPlay Streaming and CoreMedia Content Decryption Modules (CDM):
 
 | Capability | Owner | Garnet Status |
 | --- | --- | --- |
-| Physical DisplayPort / HDMI link encryption (HDCP 1.4 & 2.2/2.3) | AMD PSP HDCP/DTM TAs + DCN 4.01 DIG/HPO encryption hardware + `dcn41_hdcp_pure.h` | Foundation implemented; live hardware **`UNTESTED / RELEASE-BLOCKING`** |
-| macOS FairPlay / CoreMedia CDM (Safari 4K HDR, Apple TV+, DRM decryption keys) | Apple-signed FairPlay CDM, system entitlements, and protected media attestation | **Not provided** (`HdcpCapabilityReport::fairplay_cdm_capable` always reports `false`) |
+| Physical DisplayPort / HDMI link encryption (HDCP 1.4 & 2.2/2.3) | AMD PSP HDCP/DTM TAs + DCN 4.01 DIO/HPO encryption control + `dcn41_hdcp_hw.{hpp,cpp}` | Live hardware wiring complete; bare-metal verification **`UNTESTED / RELEASE-BLOCKING`** |
+| macOS FairPlay / CoreMedia CDM (Safari 4K HDR, Apple TV+, DRM decryption keys) | Apple-signed FairPlay CDM, system entitlements, and protected media attestation | **Not provided** (`HdcpCapabilityReport::fairplay_cdm_capable` always reports `false`; `Garnet,HdcpState` explicitly publishes `fairplay=0`) |
 
 Garnet enforces a strict fail-closed contract: the driver never reports HDCP as authenticated or encrypted unless both signed AMD TAs (`HDCP` and `DTM`) load with valid non-zero PSP session IDs and the sink cryptographic handshake completes without error.
 
@@ -96,14 +96,31 @@ stateDiagram-v2
 - **Type 1 enforcement**: `ContentType::Type1` forbids HDCP 1.4 fallback and fails closed if any repeater advertises `HDCP1_DEVICE_DOWNSTREAM` or `HDCP2_0_REPEATER_DOWNSTREAM`.
 - **Immediate teardown**: `on_hpd_unplug()`, `on_modeset_begin()`, and `on_s3_suspend()` disable encryption immediately, destroy the active PSP HDCP session handle, clear DTM topology, zero all session buffers (`cert_rx`, `bksv`, `downstream_ids`, `hdmi_msg_buf`), and transition to `Disabled`.
 
-## 5. Policy and Kill-Switch (`garnet-hdcp=0`)
+## 5. Live Hardware Controller and `IOFramebuffer` Integration
+
+`src/garnet/src/dcn/dcn41_hdcp_hw_pure.h` and `src/garnet/src/dcn/dcn41_hdcp_hw.{hpp,cpp}` wire the freestanding `rdna4hdcp` state machine to live DCN 4.01 and PSP hardware across up to 4 display heads (`0` = primary, `1..3` = secondary) without pulling any SysKC (`IOFramebuffer`/`IODisplay`) symbols into `GARNET_BOOTKC_LATEBIND=1` BootKC builds:
+
+- **Firmware loading & packaging**: `fw_loader_prepare()` (`src/garnet/src/amd/fw_loader.cpp`) validates `FwId::PSP_TA` (`psp_14_0_2_ta.bin` on Navi 44, `psp_14_0_3_ta.bin` on Navi 48) via `psp_ta::extract_ta_binary()` for both `HDCP` and `DTM` and populates `psp.ta_fw_blob` / `psp.ta_fw_blob_size` (leaving them null fail-closed if absent or corrupt without blocking core GPU boot). `src/garnet/Makefile`'s `check-embed-dual` target verifies both `fw_psp_14_0_2_ta_size` and `fw_psp_14_0_3_ta_size` are non-zero in dual-chip embedded builds.
+- **Transport wiring (`src/garnet/src/dcn/dcn41_i2c_aux_xfer.{hpp,cpp}`)**:
+  - `hdcp_dpcd_read()` / `hdcp_dpcd_write()` transfer native DPCD `0x68000`–`0x6803B` and `0x69000`–`0x6951F` in `<= 16 B` chunks through `ddc_execute_xfer()` (`kTxnDpNative`), serialized by `gDcnAuxLock[auxInst]` and yielding immediately on modeset, DPMS blank, or shutdown.
+  - `hdcp_i2c_read()` / `hdcp_i2c_write()` serialize DDC port `0x74` (7-bit `0x3A`) transfers under `gDcnI2cLock` alongside EDID, SCDC, and DDC/CI, splitting multi-hundred-byte HDMI FIFO reads (534 B `AKE_Send_Cert` at `0x80`, up to 635 B KSV FIFO at `0x43`) into `<= 240 B` `DC_I2C` bursts while keeping `129 B` `AKE_No_Stored_km` writes (`0x60`) atomic in a single burst.
+- **PSP TA bridge & DIO/HPO encryption control**:
+  - Allocates two 4 KiB-aligned 16 KiB VRAM shared-memory buffers (`ta_dtm_shared_memory` and `ta_hdcp_shared_memory`) via `n1c_vram_alloc_excl`, flanked by `amdgpu_hdp_flush()` / `amdgpu_hdp_invalidate()`.
+  - Loads `TA_FW_TYPE_PSP_DTM` first, then `TA_FW_TYPE_PSP_HDCP`, then invokes `TA_HDCP_COMMAND__INITIALIZE` (unloading cleanly on any partial failure).
+  - Programs DIO/HPO link encryption strictly via PSP TA (`TA_DTM_COMMAND__TOPOLOGY_UPDATE_V3` with automatic `V2` fallback, `HDCP1_ENABLE_ENCRYPTION` / `HDCP2_SET_ENCRYPTION`, plus `HDCP1_ENABLE_DP_STREAM_ENCRYPTION` / `HDCP2_ENABLE_DP_STREAM_ENCRYPTION` on DisplayPort), then verifies live hardware protection via `GET_ENCRYPTION_STATUS` (`protection_level != 0`) before reporting authenticated.
+- **macOS `IOFramebuffer` attributes, telemetry, and lifecycle hooks**:
+  - Primary `AMDGarnetPrimaryFramebuffer` (`GarnetPrimaryFbCore.cpp`) and secondary `GarnetDisplayNub` (`GarnetDisplayNub.cpp`, forwarded by `garnetaccel::fb_attr_forwards_to_nub()` in `garnetaccel_pure.h`) handle `'hdcp'` (`kIOFBLimitHDCPAttribute`) and `'sHDC'` (`kIOFBLimitHDCPStateAttribute`) outside `fFbLock` / `gNubLock`, failing closed whenever `garnet-hdcp=0`, TA firmware is unavailable, or the display is disconnected/blanked/sleeping.
+  - Honest read-only IORegistry telemetry is published under `Garnet,HdcpState` on display nodes (always carrying `fairplay=0`) plus `Garnet,HdcpPolicy` and `Garnet,PspTa*` on `GarnetDriver`.
+  - HPD unplug, DP short-pulse `CP_IRQ` (DPCD `0x00201` bit 2), modeset begin, DPMS blank, S3 suspend (`HdcpDestroyAllSessions` + `HDCP -> DTM` TA unload strictly before `bringup_hw_suspend()` / `psp_ring_destroy()`), and S5 shutdown all tear down active sessions and zero-scrub both host scratch buffers and VRAM shared memory immediately.
+
+## 6. Policy and Kill-Switch (`garnet-hdcp=0`)
 
 Following Garnet's default-ON policy with explicit triage kill-switches:
 
 - Absent boot-arg or `garnet-hdcp=1`: HDCP TA loading and protocol authentication are permitted when signed firmware is present.
-- `garnet-hdcp=0`: `psp_ta_set_hdcp_policy()` and `HdcpPolicy::from_boot_arg()` block both `TA_FW_TYPE_PSP_HDCP` / `TA_FW_TYPE_PSP_DTM` loading (`kIOReturnNotPermitted`) and DCN HDCP state-machine activation (`Disabled` / `KillSwitchDisabled`) with zero PSP ring, DP AUX, or HDMI I2C traffic.
+- `garnet-hdcp=0`: Parsed in `GarnetDriverStages.cpp` (and re-applied on S3 resume in `GarnetDriverPmS3.cpp`) into both `psp_ta_set_hdcp_policy()` and `sharedDisplayHdcpController().setBootPolicy()`, blocking `TA_FW_TYPE_PSP_HDCP` / `TA_FW_TYPE_PSP_DTM` loading (`kIOReturnNotPermitted`), `'hdcp'`/`'sHDC'` activation, and DCN HDCP state-machine transitions with zero PSP ring, DP AUX, or HDMI I2C traffic.
 
-## 6. Live Hardware Sign-Off Gates (`UNTESTED / RELEASE-BLOCKING`)
+## 7. Live Hardware Sign-Off Gates (`UNTESTED / RELEASE-BLOCKING`)
 
 Before enabling live HDCP encryption in a release build, bare-metal verification on both Navi 44 and Navi 48 must confirm all of the following:
 

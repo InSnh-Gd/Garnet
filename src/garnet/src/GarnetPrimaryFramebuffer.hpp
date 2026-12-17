@@ -61,6 +61,7 @@ void     garnet_primary_fb_set_late_display_callback(void (*callback)(GarnetDriv
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
 #include "dcn/dcn41_gamma_hw.hpp"
+#include "dcn/dcn41_hdcp_hw.hpp"
 #include "dcn/dcn41_hdmi_auto_pure.h"
 #include "dcn/dcn41_hpd_pure.h"
 #include "dcn/dcn41_modeset.h"
@@ -239,6 +240,13 @@ private:
     GarnetDdcHeadConfig buildDdcHeadConfigLocked() const;
     void                attachDdcUnlocked();
     void                detachDdcUnlocked();
+    rdna4hdcp::DisplayBinding buildHdcpBindingLocked(bool *outIsHpo, bool *outIsFrl) const;
+    void                publishHdcpStateProperty();
+    void                syncHdcpBindingUnlocked(bool connected,
+                                                const rdna4hdcp::DisplayBinding &binding,
+                                                bool isHpo, bool isFrl);
+    IOReturn            handleHdcpGetAttrUnlocked(IOSelect attribute, uintptr_t *value);
+    IOReturn            handleHdcpSetAttrUnlocked(IOSelect attribute, uintptr_t value);
     void                publishAttrTelemetry();
     void                syncGammaForDisplayTransition(bool reconnect);
     bool                readRegistryTransformUnlocked(uint32_t *outTransform);

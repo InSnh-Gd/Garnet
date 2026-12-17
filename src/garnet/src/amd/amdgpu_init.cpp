@@ -691,6 +691,7 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
         ih_fini(dev, ctx.ih);
     }
     if (ctx.psp.ringCreated) {
+        (void)psp_ta_unload_all(dev, ctx.psp);
         (void)psp_ring_destroy(dev, ctx.psp);
     }
 
@@ -724,6 +725,7 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     ctx.psp.tmrSetUp             = false;
     ctx.psp.ringCreated          = false;
     ctx.psp.fenceCounter         = 0u;
+    ctx.psp.taSessions.invalidate_all_after_reset();
     ctx.rlc.bootload_complete    = false;
     ctx.rlc.csb_populated        = false;
     ctx.rlc.csib_programmed      = false;
@@ -825,6 +827,7 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
     ctx.psp.fenceCounter    = 0u;
     ctx.psp.ringCreated     = false;
     ctx.psp.ringUnconfirmed = false;
+    ctx.psp.taSessions.invalidate_all_after_reset();
     ctx.kgqMapped           = false;
     ctx.kcqMapped           = false;
 }

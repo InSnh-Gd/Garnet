@@ -86,6 +86,7 @@ TESTS += $(BUILD)/sdma_tiled_test
 TESTS += $(BUILD)/v030_kern_wire_test
 TESTS += $(BUILD)/psp_ta_test
 TESTS += $(BUILD)/dcn41_hdcp_test
+TESTS += $(BUILD)/dcn41_hdcp_hw_test
 TESTS += $(BUILD)/gpuvm_shadow_test
 TESTS += $(BUILD)/pcie_linkloss_test
 HOST_ARCH := $(shell uname -m)
@@ -586,5 +587,8 @@ $(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu
 
 $(BUILD)/dcn41_hdcp_test: dcn41_hdcp_test.cpp $(SRC)/dcn/dcn41_hdcp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_test.cpp -o $@
+
+$(BUILD)/dcn41_hdcp_hw_test: dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp $(SRC)/dcn/dcn41_hdcp_hw.hpp $(SRC)/dcn/dcn41_hdcp_hw_pure.h $(SRC)/dcn/dcn41_hdcp_pure.h $(SRC)/amd/psp_ta_pure.h ../../garnet-accel/src/garnetaccel_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hdcp_hw_test.cpp $(SRC)/dcn/dcn41_hdcp_hw.cpp -o $@
 
 test: all

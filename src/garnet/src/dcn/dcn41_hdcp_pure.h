@@ -1815,7 +1815,7 @@ inline bool step_link_integrity_poll(HdcpSession &s, const LinkTransportOps &io,
 
 inline void init(HdcpSession &s, const DisplayBinding &binding,
                  const HdcpPolicy &policy, const HdcpTimeouts &timeouts = HdcpTimeouts{}) {
-    s = {};
+    memset(&s, 0, sizeof(s));
     s.binding  = binding;
     s.policy   = policy;
     s.timeouts = timeouts;

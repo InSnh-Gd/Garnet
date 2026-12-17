@@ -66,6 +66,7 @@
 #include "amd/sdma_dcc.h"
 #include "amd/thm_telemetry_pure.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_hdcp_hw.hpp"
 #include "dcn/primary_fb_pure.h"
 #include "fw/fw_table.h"
 
@@ -1457,6 +1458,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
+    garnet::dcn::sharedDisplayHdcpController().attachDriver(this);
 
     // Mark display peer READY BEFORE exposing gReadyDriver so primary-fb / DDC-AUX
     // callers observing gReadyDriver immediately see an active display-peer gate.
@@ -1623,6 +1625,7 @@ void GarnetDriver::stop(IOService *provider) {
     rdna4dcn::primaryVblShutdown();
     rdna4dcn::primaryHpdShutdown();
     rdna4dcn::dmubHandoffShutdown();
+    garnet::dcn::sharedDisplayHdcpController().detachDriver();
     rdna4dcn::detach(this);
 
     const bool leasesDrained = waitForDisplayLeasesAndReleasePrimary();

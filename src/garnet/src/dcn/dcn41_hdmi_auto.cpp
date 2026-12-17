@@ -10,6 +10,7 @@
 #include "dcn_internal.hpp"
 #include "dcn41_fams2_runtime_pure.h"
 #include "dcn41_gamma_hw.hpp"
+#include "dcn41_hdcp_hw.hpp"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_hpd_pure.h"
 #include "dcn41_i2c_aux_xfer.hpp"
@@ -2299,7 +2300,23 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 		};
 
 		uint8_t laneSt[3] {};
-		if (readLinkStatus(laneSt) != rdna4hdmiauto::SecondaryDpLinkCheck::LinkLost) continue;
+		const rdna4hdmiauto::SecondaryDpLinkCheck chk = readLinkStatus(laneSt);
+		if (chk != rdna4hdmiauto::SecondaryDpLinkCheck::LinkLost) {
+			// Link is up: check DPCD 0x00201 bit 2 (CP_IRQ) so HDCP link integrity or
+			// repeater topology events on secondary DP heads are serviced immediately.
+			if (sl.displayIndex > 0u && sl.displayIndex < garnet::dcn::hdcp_hw::kMaxHeads) {
+				uint8_t irqVec = 0u;
+				rdna4dcn::DdcBusTarget cpTarget {};
+				cpTarget.isDp    = true;
+				cpTarget.auxInst = static_cast<uint8_t>(activeRt.auxLine);
+				cpTarget.hpdInst = static_cast<uint8_t>(activeRt.hpd);
+				if (rdna4dcn::hdcp_dpcd_read(cpTarget, rdna4hdcp::kDpcdDeviceServiceIrq, &irqVec, 1u) &&
+				    (irqVec & rdna4hdcp::kDpcdIrqCpBit) != 0u) {
+					(void)garnet::dcn::sharedDisplayHdcpController().onCpIrq(sl.displayIndex);
+				}
+			}
+			continue;
+		}
 
 		// Confirm link loss after a 100 ms settle so transient sink glitches never disrupt desktop.
 		IOSleep(100);

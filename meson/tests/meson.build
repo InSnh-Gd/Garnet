@@ -493,6 +493,18 @@ dcn41_hdcp_test = executable(
 )
 test('dcn41-hdcp', dcn41_hdcp_test, suite: ['host', 'v030', 'dcn'])
 
+dcn41_hdcp_hw_test = executable(
+  'garnet-dcn41-hdcp-hw-test',
+  files(
+    '../../src/garnet/tests/dcn41_hdcp_hw_test.cpp',
+    '../../src/garnet/src/dcn/dcn41_hdcp_hw.cpp',
+  ),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args + ['-Wframe-larger-than=2048'],
+  link_args: garnet_host_test_link_args,
+)
+test('dcn41-hdcp-hw', dcn41_hdcp_hw_test, suite: ['host', 'v030', 'dcn'])
+
 native_ptmem_inc = custom_target(
   'garnet-native-ptmem-actual-inc',
   input: files(

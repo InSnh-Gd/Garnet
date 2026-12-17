@@ -36,6 +36,7 @@
 #include "amd/garnet_trace_ring.hpp"
 #include "amd/mes_kern_gfx.hpp"
 #include "amd/vbios_rom.h"
+#include "dcn/dcn41_hdcp_hw.hpp"
 
 namespace {
 
@@ -452,6 +453,16 @@ void GarnetDriver::runStages() {
     rdna4disp_latch_boot_args();
     setProperty("Garnet,StageTarget", static_cast<uint64_t>(stageArg), 32);
 
+    uint32_t hdcpArg = 1u;
+    const bool hdcpPresent = PE_parse_boot_argn("garnet-hdcp", &hdcpArg, sizeof(hdcpArg));
+    amdgpu::psp_ta_set_hdcp_policy(bringup.psp, hdcpPresent, hdcpArg);
+    garnet::dcn::sharedDisplayHdcpController().setBootPolicy(hdcpPresent, hdcpArg);
+    const bool hdcpPolicyOn = amdgpu::psp_ta::hdcp_policy_enabled(hdcpPresent, hdcpArg);
+    setProperty("Garnet,HdcpPolicy", hdcpPolicyOn ? "enabled" : "disabled-by-boot-arg");
+    if (!hdcpPolicyOn) {
+        RDNA4LOG("stages: garnet-hdcp=0 — HDCP 1.4/2.3 disabled by boot-arg kill-switch");
+    }
+
     bringup.adoptProvisioned = pciDevice && pciDevice->getProperty("Garnet,ProvisionedThisBoot") != nullptr;
     if (bringup.adoptProvisioned) {
         RDNA4LOG("stages: refusing re-init — GPU already provisioned this boot");
@@ -470,6 +481,15 @@ void GarnetDriver::runStages() {
     setProperty("Garnet,StageResult", static_cast<uint64_t>(kr), 32);
     if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
         amdgpu::vram_slab_publish_ioreg(this, bringup.gmc);
+    }
+    setProperty("Garnet,PspTaPresent", bringup.fw.pspTaPresent);
+    setProperty("Garnet,PspTaHdcpPresent", bringup.fw.pspTaHdcpPresent);
+    setProperty("Garnet,PspTaDtmPresent", bringup.fw.pspTaDtmPresent);
+    if (bringup.fw.pspTaHdcpVersion != 0u) {
+        setProperty("Garnet,PspTaHdcpVersion", static_cast<uint64_t>(bringup.fw.pspTaHdcpVersion), 32);
+    }
+    if (bringup.fw.pspTaDtmVersion != 0u) {
+        setProperty("Garnet,PspTaDtmVersion", static_cast<uint64_t>(bringup.fw.pspTaDtmVersion), 32);
     }
     publishGfxOffProperties();
     if (kr != kIOReturnSuccess) {

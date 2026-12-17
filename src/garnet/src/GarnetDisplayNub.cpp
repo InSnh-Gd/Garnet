@@ -18,6 +18,7 @@
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_gamma_hw.hpp"
+#include "dcn/dcn41_hdcp_hw.hpp"
 #include "dcn/dcn41_hdmi_auto.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn_audio.h"
@@ -1770,6 +1771,9 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		}
 
 		suspendCursorForModeset();
+		if (dispIdx > 0u && dispIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
+			garnet::dcn::sharedDisplayHdcpController().onModesetBegin(dispIdx);
+		}
 		teardownSecondaryVrr("modeset", /*touchHw=*/true);
 		teardownSecondaryAudio("modeset", /*touchHw=*/true);
 		syncHardwareVbl(false);
@@ -1799,6 +1803,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			}
 			syncSecondaryAudio();
 			syncSecondaryVrr();
+			syncSecondaryHdcpBinding(true);
 			reprogramCursorAfterModeset();
 			return kIOReturnUnsupported;
 		}
@@ -1880,6 +1885,7 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 			publishTransformProperties(fbForProps, targetRot);
 			syncSecondaryAudio();
 			syncSecondaryVrr();
+			syncSecondaryHdcpBinding(true);
 			if (targetRot != 0u) {
 				suspendCursorForRotation();
 			} else if (prevRot != 0u) {
@@ -2207,6 +2213,36 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 	}
 
 	case GARNET_DISP_MODE_OP_CONN_GET: {
+		if (req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+		    req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+			uint32_t headIdx = 0u;
+			IOService *fb = nullptr;
+			bool valid = false;
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, &headIdx) && fSnapValid &&
+			    headIdx > 0u && headIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
+				valid = true;
+				if (fFb) {
+					fb = fFb;
+					fb->retain();
+				}
+			}
+			IOLockUnlock(gNubLock);
+			if (!valid) {
+				if (fb) fb->release();
+				return kIOReturnUnsupported;
+			}
+			auto &ctrl = garnet::dcn::sharedDisplayHdcpController();
+			const garnet::dcn::HdcpAttrResult hres =
+			    (req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcp)
+			        ? ctrl.getHdcpLimitAttr(headIdx)
+			        : ctrl.getHdcpStateAttr(headIdx);
+			publishHdcpStateProperties(fb);
+			if (fb) fb->release();
+			if (!hres.supported || !hres.ok) return kIOReturnUnsupported;
+			req->value = hres.value;
+			return kIOReturnSuccess;
+		}
 		IOLockLock(gNubLock);
 		if (!nub_owned_locked(this, nullptr) || !fSnapValid) {
 			IOLockUnlock(gNubLock);
@@ -2264,6 +2300,36 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 	}
 
 	case GARNET_DISP_MODE_OP_CONN_SET: {
+		if (req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcp ||
+		    req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcpState) {
+			uint32_t headIdx = 0u;
+			IOService *fb = nullptr;
+			bool valid = false;
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, &headIdx) && fSnapValid &&
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+			    headIdx > 0u && headIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
+				valid = true;
+				if (fFb) {
+					fb = fFb;
+					fb->retain();
+				}
+			}
+			IOLockUnlock(gNubLock);
+			if (!valid) {
+				if (fb) fb->release();
+				return kIOReturnUnsupported;
+			}
+			auto &ctrl = garnet::dcn::sharedDisplayHdcpController();
+			const garnet::dcn::HdcpAttrResult hres =
+			    (req->attr == garnet::dcn::hdcp_hw::kAttrLimitHdcp)
+			        ? ctrl.setHdcpLimitAttr(headIdx, static_cast<uint32_t>(req->value))
+			        : ctrl.setHdcpStateAttr(headIdx, static_cast<uint32_t>(req->value));
+			publishHdcpStateProperties(fb);
+			if (fb) fb->release();
+			if (!hres.supported) return kIOReturnUnsupported;
+			return hres.ok ? kIOReturnSuccess : kIOReturnNotPermitted;
+		}
 		if (req->attr == kIOFBVariableRefreshRate) {
 			bool wantArm = false;
 			IOReturn rc = kIOReturnUnsupported;
@@ -3478,6 +3544,51 @@ void GarnetDisplayNub::publishTransformProperties(IOService *fb, uint32_t transf
 	}
 }
 
+void GarnetDisplayNub::publishHdcpStateProperties(IOService *fb) {
+	if (fSlotIndex == 0u || fSlotIndex >= garnet::dcn::hdcp_hw::kMaxHeads) return;
+	char buf[192] {};
+	if (garnet::dcn::sharedDisplayHdcpController().formatStateTelemetry(fSlotIndex, buf, sizeof(buf)) > 0u) {
+		setProperty("Garnet,HdcpState", buf);
+		if (fb) {
+			fb->setProperty("Garnet,HdcpState", buf);
+		}
+	}
+}
+
+void GarnetDisplayNub::syncSecondaryHdcpBinding(bool connected) {
+	if (!gNubLock) return;
+	uint32_t headIdx = 0u;
+	rdna4hdcp::DisplayBinding binding {};
+	bool online = false;
+	IOService *fb = nullptr;
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, &headIdx) && headIdx > 0u &&
+	    headIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
+		online = fSnapValid && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+		binding.otg        = fSnap.otg;
+		binding.dig        = fDig;
+		binding.link       = fLink;
+		binding.hpd        = fHpdInst;
+		binding.aux_or_ddc = fIsDp ? fAuxInst : static_cast<uint8_t>(fSnap.ddcLine);
+		binding.display_id = headIdx + 1u;
+		binding.transport  = fIsDp ? rdna4hdcp::LinkTransport::DisplayPortAux
+		                           : rdna4hdcp::LinkTransport::HdmiI2c;
+		if (fFb) {
+			fb = fFb;
+			fb->retain();
+		}
+	}
+	IOLockUnlock(gNubLock);
+	if (headIdx == 0u || headIdx >= garnet::dcn::hdcp_hw::kMaxHeads) {
+		if (fb) fb->release();
+		return;
+	}
+	garnet::dcn::sharedDisplayHdcpController().bindHead(
+	    headIdx, binding, online && connected, /*isHpo=*/false, /*isFrl=*/false);
+	publishHdcpStateProperties(fb);
+	if (fb) fb->release();
+}
+
 void GarnetDisplayNub::mirrorVrrPropertiesToFb(IOService *fb) {
 	if (!fb || !fVrrLock) return;
 	IOLockLock(fVrrLock);
@@ -3989,6 +4100,10 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 	const bool powerOn = (state >= 2u);
 	if (!powerOn) {
 		self->suspendCursorForDpms();
+		if (idx < garnet::dcn::hdcp_hw::kMaxHeads) {
+			garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(idx);
+			self->publishHdcpStateProperties(nullptr);
+		}
 		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, true);
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, true);
 		self->teardownSecondaryVrr("dpms-off", /*touchHw=*/true);
@@ -3998,6 +4113,10 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 	if (powerOn && ok) {
 		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, false);
 		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, false);
+		if (idx < garnet::dcn::hdcp_hw::kMaxHeads) {
+			garnet::dcn::sharedDisplayHdcpController().onDpmsWake(idx);
+			self->publishHdcpStateProperties(nullptr);
+		}
 		self->syncSecondaryAudio();
 		self->syncSecondaryVrr();
 		self->restoreCursorAfterDpms();
@@ -4201,6 +4320,7 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	nub->syncDdcAfterOnline(nullptr, /*forceAttach=*/false);
 	nub->syncSecondaryAudio();
 	nub->syncSecondaryVrr();
+	nub->syncSecondaryHdcpBinding(true);
 	nub->publishTransformProperties(nullptr, 0u);
 	nub->reprogramCursorAfterModeset();
 	nub->dispatchConnectChange();
@@ -4251,6 +4371,14 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	}
 	IOLockUnlock(gNubLock);
 
+	if (index < garnet::dcn::hdcp_hw::kMaxHeads) {
+		if (notifyOs) {
+			garnet::dcn::sharedDisplayHdcpController().onHpdUnplug(index);
+		} else {
+			garnet::dcn::sharedDisplayHdcpController().onDpmsBlank(index);
+		}
+		if (nub) nub->publishHdcpStateProperties(nullptr);
+	}
 	if (wasDdc && index < rdna4ddc::kMaxHeads) {
 		if (notifyOs) {
 			garnet_ddc_on_hpd(index, false, nullptr);
@@ -4299,6 +4427,9 @@ void GarnetDisplayNub::quiesceAllForShutdown() {
 	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
 		if (dropTargets[i]) dropTargets[i]->release();
 		const uint32_t slotIdx = i + 1u;
+		if (slotIdx < garnet::dcn::hdcp_hw::kMaxHeads) {
+			garnet::dcn::sharedDisplayHdcpController().unbindHead(slotIdx);
+		}
 		if (ddcQuiesce[i] && slotIdx < rdna4ddc::kMaxHeads) {
 			garnet_ddc_on_s3_suspend(slotIdx);
 		}
@@ -4345,6 +4476,9 @@ void GarnetDisplayNub::withdraw(uint32_t index) {
 	if (!nub) return;
 	nub->teardownVbl(/*destroyWorkLoop=*/true);
 	const bool blocked = garnet_primary_fb_transitions_blocked();
+	if (index < garnet::dcn::hdcp_hw::kMaxHeads) {
+		garnet::dcn::sharedDisplayHdcpController().unbindHead(index);
+	}
 	if (wasDdc && index < rdna4ddc::kMaxHeads) {
 		if (blocked) {
 			garnet_ddc_on_s3_suspend(index);
