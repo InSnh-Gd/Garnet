@@ -50,7 +50,6 @@ struct LateFbExtra {
     uint32_t             fIndex;
     uint32_t             fPowerState;
     uint32_t             fConnPower;
-    bool                 fSleepNotified;
     bool                 fHasStateFn;
     bool                 fHasModesFn;
     bool                 fHasCursorFn;

@@ -637,27 +637,19 @@ IOReturn late_fb_set_attr(void *self, IOSelect attribute, uintptr_t value) {
     if (garnetaccel::fb_power_attr(attribute)) {
         const uint32_t prev = fe->fPowerState;
         const uint32_t next = static_cast<uint32_t>(value);
-        const bool stopping   = (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u);
-        const bool online     = !stopping && late_fb_refresh_state(self, fe);
-        const bool goingOff   = (next < 2u && prev >= 2u);
-        const bool goingOn    = (next >= 2u && prev < 2u);
-        const bool goingSleep = (next == 0u && prev != 0u);
-        if (goingSleep) fe->fSleepNotified = true;
-        const bool emitWake   = (goingOn && fe->fSleepNotified);
-        if (emitWake) fe->fSleepNotified = false;
-        if (!stopping && gLate.fbHandleEventFn) {
-            if (goingOff)   (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOff, nullptr);
-            if (goingSleep) (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
-            if (goingOn)    (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOn, nullptr);
+        const bool stopping = (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u);
+        const bool online   = !stopping && late_fb_refresh_state(self, fe);
+        const bool goingOff = (next < 2u && prev >= 2u);
+        const bool goingOn  = (next >= 2u && prev < 2u);
+        if (!stopping && goingOff && gLate.fbHandleEventFn) {
+            (void)gLate.fbHandleEventFn(self, kIOFBNotifyWillPowerOff, nullptr);
         }
         fe->fPowerState = next;
         const uint32_t eff = garnetaccel::fb_effective_power(fe->fPowerState, fe->fConnPower);
         if (online && fe->fOps && fe->fOps->power) (void)fe->fOps->power(fe->fNub, eff);
         if (!stopping && fe->fOps && fe->fOps->trace) fe->fOps->trace(GARNET_DTR_POWER, eff, fe->fIndex);
-        if (!stopping && gLate.fbHandleEventFn) {
-            if (goingOff) (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOff, nullptr);
-            if (emitWake) (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
-            if (goingOn)  (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOn, nullptr);
+        if (!stopping && goingOn && gLate.fbHandleEventFn) {
+            (void)gLate.fbHandleEventFn(self, kIOFBNotifyDidPowerOn, nullptr);
         }
         return kIOReturnSuccess;
     }

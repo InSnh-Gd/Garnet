@@ -1049,8 +1049,9 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                         planeOk = (pr.status == rdna4secplane::Status::Ok);
                         mmioUnavailable = pr.status == rdna4secplane::Status::MmioUnavailable;
                         if (!planeOk) {
-                            RDNA4LOG("primary-fb: cold-bringup plane FAILED on OTG%u (%s)",
-                                     cand.otg, rdna4secplane::status_name(pr.status));
+                            RDNA4LOG("primary-fb: cold-bringup plane FAILED on OTG%u (%s, optc=%#x hubp=%#x)",
+                                     cand.otg, rdna4secplane::status_name(pr.status),
+                                     pr.observedOptcGlobal, pr.observedHubpCntl);
                         }
                     }
                 }

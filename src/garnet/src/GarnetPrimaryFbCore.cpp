@@ -1929,17 +1929,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             true);
         IOLockLock(fFbLock);
         const uint32_t prev = fPowerState;
-        const bool goingOff   = (next < 2u && prev >= 2u);
-        const bool goingOn    = (next >= 2u && prev < 2u);
-        const bool goingSleep = (next == 0u && prev != 0u);
-        if (goingSleep) fSleepNotified = true;
-        const bool emitWake   = (goingOn && hwAllowed && fSleepNotified);
-        if (emitWake) fSleepNotified = false;
+        const bool goingOff = (next < 2u && prev >= 2u);
+        const bool goingOn  = (next >= 2u && prev < 2u);
         rdna4fbprimary::fbTelemetryRecordAttr(fTelem, 'S', attribute, static_cast<uint64_t>(value));
         IOLockUnlock(fFbLock);
-        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
-        if (goingSleep) (void)fbParentHandleEvent(this, kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
-        if (goingOn && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOn, nullptr);
+        if (goingOff && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyWillPowerOff, nullptr);
 
         IOLockLock(fFbLock);
         const bool wasBlank = fDpmsBlanked;
@@ -1967,10 +1961,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             scheduleVblTimerIfEnabled();
             syncUclkWatchdog();
             syncHdrExitTimer();
+            if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         }
-        if (goingOff) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOff, nullptr);
-        if (emitWake && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
-        if (goingOn && hwAllowed) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         return rc;
     }
 

@@ -642,18 +642,12 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
     if (garnetaccel::fb_power_attr(attribute)) {
         const uint32_t prev = fPowerState;
         const uint32_t next = static_cast<uint32_t>(value);
-        const bool stopping   = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
-        const bool online     = !stopping && refreshState();
-        const bool goingOff   = (next < 2u && prev >= 2u);
-        const bool goingOn    = (next >= 2u && prev < 2u);
-        const bool goingSleep = (next == 0u && prev != 0u);
-        if (goingSleep) fSleepNotified = true;
-        const bool emitWake   = (goingOn && fSleepNotified);
-        if (emitWake) fSleepNotified = false;
-        if (!stopping) {
-            if (goingOff)   handleEvent(kIOFBNotifyWillPowerOff, nullptr);
-            if (goingSleep) handleEvent(kIOFBNotifyWillSleep, reinterpret_cast<void *>(1));
-            if (goingOn)    handleEvent(kIOFBNotifyWillPowerOn, nullptr);
+        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+        const bool online   = !stopping && refreshState();
+        const bool goingOff = (next < 2u && prev >= 2u);
+        const bool goingOn  = (next >= 2u && prev < 2u);
+        if (!stopping && goingOff) {
+            handleEvent(kIOFBNotifyWillPowerOff, nullptr);
         }
         fPowerState = next;
         const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
@@ -663,10 +657,8 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
         if (!stopping && fOps && fOps->trace) {
             fOps->trace(GARNET_DTR_POWER, eff, fIndex);
         }
-        if (!stopping) {
-            if (goingOff) handleEvent(kIOFBNotifyDidPowerOff, nullptr);
-            if (emitWake) handleEvent(kIOFBNotifyDidWake, reinterpret_cast<void *>(1));
-            if (goingOn)  handleEvent(kIOFBNotifyDidPowerOn, nullptr);
+        if (!stopping && goingOn) {
+            handleEvent(kIOFBNotifyDidPowerOn, nullptr);
         }
         return kIOReturnSuccess;
     }

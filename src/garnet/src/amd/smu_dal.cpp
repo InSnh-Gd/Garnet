@@ -1317,4 +1317,69 @@ kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow
     return rc;
 }
 
+kern_return_t smu_dal_set_dcfclk_floor(const DeviceContext &dev, uint32_t mhz,
+                                       uint32_t *respOut, uint32_t *appliedMhzOut) {
+    if (respOut) *respOut = 0u;
+    if (appliedMhzOut) *appliedMhzOut = 0u;
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+    if (!smu_dal_clocks_enabled()) {
+        return kIOReturnNotPermitted;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
+    const uint64_t deadlineUs = now_us() + kHardminPollUs;
+    uint32_t reqMhz = (mhz < 100u) ? 100u : mhz;
+    uint32_t capDcfMhz = 0u;
+    if (probe_clk_max_mhz_locked(dev, kClkDcfclk, deadlineUs, &capDcfMhz) == kIOReturnSuccess &&
+        capDcfMhz >= 100u && capDcfMhz <= 3000u && reqMhz > capDcfMhz) {
+        reqMhz = capDcfMhz;
+    }
+    if (appliedMhzOut) *appliedMhzOut = reqMhz;
+
+    DalMsg m {};
+    const kern_return_t rc = raw_send_locked(
+        dev, kMsgSetHardMinByFreq, param_hardmin(kClkDcfclk, reqMhz), deadlineUs, m);
+    if (respOut) *respOut = m.resp;
+    if (rc != kIOReturnSuccess) {
+        DAL_LOG("set_dcfclk_floor(%u MHz, cap=%u) failed rc=0x%x resp=0x%x (%s) preResp=0x%x refuse=%u",
+                reqMhz, capDcfMhz, static_cast<unsigned>(rc), m.resp, resp_name(m.resp),
+                m.preResp, m.refuse);
+        return rc;
+    }
+
+    const uint32_t wantMask = (1u << kClkDcfclk);
+    const uint64_t pollStart = now_us();
+    constexpr uint64_t kDcfPollUs = 200000ull;
+    uint32_t iter = 0u;
+    while (now_us() - pollStart < kDcfPollUs) {
+        DalMsg pm {};
+        const kern_return_t prc = raw_send_locked(dev, kMsgReturnHardMinStatus, 0u, deadlineUs, pm);
+        if (prc != kIOReturnSuccess) break;
+        if ((pm.arg & wantMask) == wantMask) break;
+        if (iter < 20u) {
+            IODelay(250u);
+        } else {
+            IOSleep(1u);
+        }
+        ++iter;
+    }
+    DAL_LOG("set_dcfclk_floor(%u MHz, cap=%u) OK resp=0x%x", reqMhz, capDcfMhz, m.resp);
+    return kIOReturnSuccess;
+}
+
 } // namespace amdgpu

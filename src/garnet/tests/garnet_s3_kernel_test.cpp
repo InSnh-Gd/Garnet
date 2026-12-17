@@ -1,4 +1,5 @@
 #include "garnet_s3_driver_pure.h"
+#include "dcn/dcn41_det_pure.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdint>
@@ -733,11 +734,13 @@ static void test_source_contracts(const std::string &root) {
     //    - finishColdWakeUnlocked uses async pipe refresh (no sync requestProbe AB-BA deadlock).
     //    - ScopedPmAccess sleeps on n1c_pm_wait_for_open across S3 instead of returning ENXIO.
     //    - performS3Resume brings up primary & secondary DCN BEFORE n1c_timeline_s3_resume / n1c_pm_resume_open.
-    //    - smu_repin_uclk_after_wake raises PPCLK::DCFCLK floor after D3cold.
+    //    - coldWakePrimaryLocked raises DCFCLK via DALSMC and restores DCHUBBUB S3 snapshot before cold-bringup.
+    //    - No manual kIOFBNotifyWillSleep/DidWake in primary or secondary framebuffer (avoids 30s+90s PM timeout).
     {
         const std::string pmS3   = slurp(srcDir + "/GarnetDriverPmS3.cpp");
         const std::string subInt = slurp(srcDir + "/amd/garnet_submit_internal.hpp");
-        const std::string smu    = slurp(srcDir + "/amd/smu_v14_0.cpp");
+        const std::string pfbCore = slurp(srcDir + "/GarnetPrimaryFbCore.cpp");
+        const std::string dal    = slurp(srcDir + "/amd/smu_dal.cpp");
         const auto resumePos = pmS3.find("IOReturn GarnetDriver::performS3Resume()");
         const std::string resumeBody = (resumePos != std::string::npos) ? pmS3.substr(resumePos) : std::string();
         const auto pfbWakePos  = resumeBody.find("garnet_primary_fb_notify_wake(this);");
@@ -747,7 +750,11 @@ static void test_source_contracts(const std::string &root) {
         expect(pfb.find("rdna4disp_refresh_pipes_async();") != std::string::npos &&
                subInt.find("n1c_pm_wait_for_open()") != std::string::npos &&
                ring.find("n1c_pm_wake_waiters()") != std::string::npos &&
-               smu.find("PPCLK::DCFCLK") != std::string::npos &&
+               pfb.find("snapshot_dchubbub_for_s3(") != std::string::npos &&
+               pfb.find("restore_dchubbub_after_s3(") != std::string::npos &&
+               pfb.find("smu_dal_set_dcfclk_floor(") != std::string::npos &&
+               dal.find("param_hardmin(kClkDcfclk, reqMhz)") != std::string::npos &&
+               pfbCore.find("kIOFBNotifyWillSleep") == std::string::npos &&
                pfbWakePos != std::string::npos &&
                secWakePos != std::string::npos &&
                umqResPos != std::string::npos &&
@@ -755,8 +762,73 @@ static void test_source_contracts(const std::string &root) {
                pfbWakePos < umqResPos &&
                secWakePos < umqResPos &&
                umqResPos < openResPos,
-               "S3 wake avoids sync requestProbe deadlock, waits cleanly in ScopedPmAccess, raises DCFCLK, and lights DCN before UMQ/open");
+               "S3 wake avoids sync requestProbe deadlock, waits in ScopedPmAccess, restores DCHUBBUB+DALSMC DCFCLK, avoids WillSleep timeout, and lights DCN before UMQ/open");
     }
+}
+
+static void test_dchubbub_s3_snapshot_and_restore() {
+    using namespace rdna4det;
+    struct FakeDchubbub {
+        uint32_t regs[0x2000] {};
+        uint32_t wmChangeWrites = 0u;
+        uint32_t wmUrgAWrites = 0u;
+    } fake {};
+
+    fake.regs[kSeg2CompbufRsvSpace] = 0x00000100u;
+    fake.regs[kSeg2ArbSatLevel]     = 0x0000ea60u;
+    for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
+        fake.regs[kSeg2WmUrgA + i] = 0x00010000u + i;
+    }
+    fake.regs[kSeg2WmChangeCntl]    = 0x00000123u; // includes transient request|done bits 0x120
+    fake.regs[kSeg2GlobalTimerCntl] = 0x00000001u; // timer enable bit 0x1000 initially clear
+    fake.regs[kSeg2CtrlStatus]      = 0x00000208u; // includes W1C ROB overflow bit 0x8
+    fake.regs[kSeg2TimeoutDetect2]  = 0x00004000u;
+
+    Hw hw {};
+    hw.cookie = &fake;
+    hw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t {
+        auto *f = static_cast<FakeDchubbub *>(c);
+        return (off < 0x2000u) ? f->regs[off] : UINT32_MAX;
+    };
+    hw.wrSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+        auto *f = static_cast<FakeDchubbub *>(c);
+        if (off >= 0x2000u) return false;
+        if (off == kSeg2WmChangeCntl) ++f->wmChangeWrites;
+        if (off == kSeg2WmUrgA) ++f->wmUrgAWrites;
+        f->regs[off] = val;
+        return true;
+    };
+    hw.delayUs = [](void *, uint32_t) {};
+
+    DchubbubS3Snapshot snap {};
+    expect(snapshot_dchubbub_for_s3(hw, &snap) && snap.valid, "DCHUBBUB S3 snapshot captures valid registers");
+    expect_u("snapshot masks WM transient bits", snap.wmChangeCntl, 0x00000003u);
+    expect_u("snapshot forces global timer enable bit", snap.globalTimerCntl, 0x00001001u);
+    expect_u("snapshot masks W1C ROB overflow bit", snap.ctrlStatus, 0x00000200u);
+
+    // Simulate D3cold hardware POR reset zeroing all DCHUBBUB registers.
+    std::memset(fake.regs, 0, sizeof(fake.regs));
+    fake.wmChangeWrites = 0u;
+    fake.wmUrgAWrites = 0u;
+    expect(restore_dchubbub_after_s3(hw, snap), "DCHUBBUB S3 restore succeeds");
+    expect_u("restored COMPBUF_RESERVED_SPACE", fake.regs[kSeg2CompbufRsvSpace], 0x00000100u);
+    expect_u("restored ARB_SAT_LEVEL", fake.regs[kSeg2ArbSatLevel], 0x0000ea60u);
+    expect_u("restored GLOBAL_TIMER_CNTL", fake.regs[kSeg2GlobalTimerCntl], 0x00001001u);
+    expect_u("restored CTRL_STATUS without W1C bit", fake.regs[kSeg2CtrlStatus], 0x00000200u);
+    expect_u("restored TIMEOUT_DETECTION_CTRL2", fake.regs[kSeg2TimeoutDetect2], 0x00004000u);
+    bool allWmOk = true;
+    for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
+        if (fake.regs[kSeg2WmUrgA + i] != 0x00010000u + i) allWmOk = false;
+    }
+    expect(allWmOk, "restored all 38 Bank A/B watermark registers");
+    expect_u("restore writes WM_CHANGE_CNTL cleanly once", fake.wmChangeWrites, 1u);
+    expect_u("restore writes WM_URG_A and triggers propagate rewrite", fake.wmUrgAWrites, 2u);
+
+    // Fallback when snapshot is invalid still enables DCHUBBUB_GLOBAL_TIMER_ENABLE.
+    DchubbubS3Snapshot emptySnap {};
+    fake.regs[kSeg2GlobalTimerCntl] = 0x00000004u;
+    expect(restore_dchubbub_after_s3(hw, emptySnap), "invalid snapshot fallback succeeds");
+    expect_u("fallback enables GLOBAL_TIMER_ENABLE", fake.regs[kSeg2GlobalTimerCntl], 0x00001004u);
 }
 
 int main(int argc, char **argv) {
@@ -767,6 +839,7 @@ int main(int argc, char **argv) {
     test_aborted_s3_and_runpm();
     test_pci_s5_quiesce();
     test_sdma7_eviction_policy_and_ring_seed();
+    test_dchubbub_s3_snapshot_and_restore();
     if (argc > 1) test_source_contracts(argv[1]);
     std::printf("garnet_s3_kernel_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;
