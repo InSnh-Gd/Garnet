@@ -1958,7 +1958,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
-            scheduleVblTimerIfEnabled();
+            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/blank && !wasBlank);
             syncUclkWatchdog();
             syncHdrExitTimer();
             if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
@@ -2123,7 +2123,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
             if (!blank && wasBlank && rc == kIOReturnSuccess) {
                 syncGammaForDisplayTransition(false);
             }
-            scheduleVblTimerIfEnabled();
+            scheduleVblTimerIfEnabled(/*beginBlankDrain=*/blank && !wasBlank);
             syncUclkWatchdog();
             syncHdrExitTimer();
         }

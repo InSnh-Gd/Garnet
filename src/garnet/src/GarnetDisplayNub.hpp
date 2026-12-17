@@ -108,7 +108,7 @@ private:
 	void vblDispatchDrain();
 	void updateVblArmedLocked();
 	void syncHardwareVbl(bool want);
-	void updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs);
+	void updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs, bool allowOfflineDrain = false);
 	void onHardwareVbl(uint32_t otg);
 	void onVblTimer();
 	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo, bool allowDualDsc = false);
@@ -212,6 +212,7 @@ private:
 	uint64_t                 fLastHwVblNs { 0ull };
 	uint64_t                 fLastVblDispatchNs { 0ull };
 	rdna4vbl::RateStormGuard fVblStorm {};
+	rdna4vbl::OfflineVblDrain fVblOfflineDrain {};
 	volatile uint32_t        fVblInFlight { 0u };
 	volatile uint32_t        fVblOtg { 0xFFFFFFFFu };
 	volatile uint32_t        fVblPeriodUs { 16667u };

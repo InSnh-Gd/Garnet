@@ -777,16 +777,27 @@ void GarnetDisplayNub::syncHardwareVbl(bool want) {
 	}
 }
 
-void GarnetDisplayNub::updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs) {
+void GarnetDisplayNub::updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs,
+                                            bool allowOfflineDrain) {
 	if (!fVblLock) return;
 	const uint32_t prevOtg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
 	if (!online) {
+		const uint32_t drainPeriodUs = periodUs ? periodUs : rdna4vbl::kOfflineVblDrainPeriodUs;
 		__atomic_store_n(&fVblOnline, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&fVblOtg, 0xFFFFFFFFu, __ATOMIC_RELEASE);
+		__atomic_store_n(&fVblPeriodUs, drainPeriodUs, __ATOMIC_RELEASE);
 		IOTimerEventSource *vblTimer = nullptr;
+		bool enterDrain = false;
 		IOLockLock(fVblLock);
+		const bool stoppingNow = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
 		fHwVblArmed = false;
 		fLastHwVblNs = 0ull;
-		fLastVblDispatchNs = 0ull;
+		enterDrain = rdna4vbl::offline_drain_begin(
+		    fVblOfflineDrain, allowOfflineDrain && !garnet_primary_fb_transitions_blocked(),
+		    stoppingNow, fVblUsed, fVblEnabled, fVblProc != nullptr && fVblTarget != nullptr);
+		if (!enterDrain) {
+			fLastVblDispatchNs = 0ull;
+		}
 		if (fVblTimer) {
 			vblTimer = fVblTimer;
 			vblTimer->retain();
@@ -799,8 +810,28 @@ void GarnetDisplayNub::updateVblOnlineState(bool online, uint32_t otg, uint32_t 
 		if (vblTimer) {
 			vblTimer->cancelTimeout();
 			vblTimer->release();
+			vblTimer = nullptr;
 		}
 		vblDispatchDrain();
+		if (enterDrain) {
+			ensureVblTimer();
+			IOLockLock(fVblLock);
+			if (fVblOfflineDrain.active && fVblTimer && fVblUsed && fVblEnabled &&
+			    fVblProc && fVblTarget &&
+			    __atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u &&
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+			    !garnet_primary_fb_transitions_blocked()) {
+				vblTimer = fVblTimer;
+				vblTimer->retain();
+			} else if (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u) {
+				rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+			}
+			IOLockUnlock(fVblLock);
+			if (vblTimer) {
+				(void)vblTimer->setTimeoutUS(rdna4vbl::kOfflineVblDrainPeriodUs);
+				vblTimer->release();
+			}
+		}
 		return;
 	}
 
@@ -815,6 +846,7 @@ void GarnetDisplayNub::updateVblOnlineState(bool online, uint32_t otg, uint32_t 
 	bool wantTimer = false;
 	IOTimerEventSource *vblTimer = nullptr;
 	IOLockLock(fVblLock);
+	rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
 	if (prevOtg != otg) {
 		fHwVblArmed = false;
 		fLastHwVblNs = 0ull;
@@ -851,11 +883,13 @@ void GarnetDisplayNub::teardownVbl(bool destroyWorkLoop) {
 	if (!fVblLock) return;
 	const uint32_t prevOtg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
 	__atomic_store_n(&fVblOnline, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&fVblOtg, 0xFFFFFFFFu, __ATOMIC_RELEASE);
 
 	IOTimerEventSource *vbl = nullptr;
 	IOWorkLoop *wl = nullptr;
 	OSObject *dropTarget = nullptr;
 	IOLockLock(fVblLock);
+	rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
 	fVblUsed = false;
 	fVblEnabled = false;
 	fVblProc = nullptr;
@@ -952,8 +986,7 @@ void GarnetDisplayNub::onHardwareVbl(uint32_t otg) {
 }
 
 void GarnetDisplayNub::onVblTimer() {
-	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
-	    __atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u || !fVblLock) {
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fVblLock) {
 		return;
 	}
 	const uint64_t nowNs = nub_now_ns();
@@ -964,21 +997,24 @@ void GarnetDisplayNub::onVblTimer() {
 	void *ref = nullptr;
 	uint32_t nextUs = periodUs;
 	bool needAckRecover = false;
+	bool notifyPipeVbl = false;
+	uint32_t notifyOtg = 0xFFFFFFFFu;
 	IOTimerEventSource *vblTimer = nullptr;
 
 	IOLockLock(fVblLock);
-	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
-	    __atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u) {
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+		rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
 		IOLockUnlock(fVblLock);
 		return;
 	}
-	const bool hwActive = fHwVblArmed;
-	const bool suppressed = rdna4vbl::should_suppress_timer(hwActive, nowNs, fLastHwVblNs, periodUs);
-	nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
-	if (!suppressed) {
-		needAckRecover = hwActive;
-		if (fVblUsed && fVblEnabled && fVblProc && fVblTarget &&
-		    rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+	if (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u) {
+		// Bounded software VBL drain while offline so IOAccelDisplayPipe::finishTransactionQueue()
+		// completes cleanly during HPD unplug suspend(); never touch DCN HW or rdna4disp_notify_vbl.
+		const rdna4vbl::OfflineVblTickAction drainAct = rdna4vbl::offline_drain_on_timer(
+		    fVblOfflineDrain, garnet_primary_fb_transitions_blocked(),
+		    fVblUsed, fVblEnabled, fVblProc != nullptr && fVblTarget != nullptr);
+		if (drainAct.dispatchCallback &&
+		    rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, drainAct.nextPeriodUs)) {
 			fLastVblDispatchNs = nowNs;
 			proc = fVblProc;
 			target = fVblTarget;
@@ -986,15 +1022,40 @@ void GarnetDisplayNub::onVblTimer() {
 			target->retain();
 			__atomic_fetch_add(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
 		}
+		nextUs = drainAct.nextPeriodUs;
+		if (drainAct.rearmTimer && fVblTimer) {
+			vblTimer = fVblTimer;
+			vblTimer->retain();
+		}
+		IOLockUnlock(fVblLock);
+	} else {
+		rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+		const bool hwActive = fHwVblArmed;
+		const bool suppressed = rdna4vbl::should_suppress_timer(hwActive, nowNs, fLastHwVblNs, periodUs);
+		nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
+		if (!suppressed) {
+			needAckRecover = hwActive;
+			if (fVblUsed && fVblEnabled && fVblProc && fVblTarget &&
+			    rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+				fLastVblDispatchNs = nowNs;
+				proc = fVblProc;
+				target = fVblTarget;
+				ref = fVblRef;
+				target->retain();
+				__atomic_fetch_add(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
+				notifyPipeVbl = true;
+				notifyOtg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
+			}
+		}
+		const bool rearm = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+		                   (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) != 0u) &&
+		                   fVblUsed && fVblEnabled;
+		if (rearm && fVblTimer) {
+			vblTimer = fVblTimer;
+			vblTimer->retain();
+		}
+		IOLockUnlock(fVblLock);
 	}
-	const bool rearm = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
-	                   (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) != 0u) &&
-	                   fVblUsed && fVblEnabled;
-	if (rearm && fVblTimer) {
-		vblTimer = fVblTimer;
-		vblTimer->retain();
-	}
-	IOLockUnlock(fVblLock);
 
 	if (needAckRecover) {
 		const uint32_t otg = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
@@ -1007,7 +1068,9 @@ void GarnetDisplayNub::onVblTimer() {
 		proc(target, ref);
 		if (target) target->release();
 		__atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
-		rdna4disp_notify_vbl(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE));
+		if (notifyPipeVbl && notifyOtg < DCN41_NUM_PIPES) {
+			rdna4disp_notify_vbl(notifyOtg);
+		}
 	}
 	if (vblTimer) {
 		(void)vblTimer->setTimeoutUS(nextUs);
@@ -1022,6 +1085,7 @@ IOReturn GarnetDisplayNub::handleVblIrqRequest(const GarnetDispIrqReg *reg) {
 		OSObject *oldTarget = nullptr;
 		IOTimerEventSource *vblTimer = nullptr;
 		IOLockLock(fVblLock);
+		rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
 		oldTarget = fVblTarget;
 		fVblUsed = false;
 		fVblEnabled = false;
@@ -1059,6 +1123,7 @@ IOReturn GarnetDisplayNub::handleVblIrqRequest(const GarnetDispIrqReg *reg) {
 		bool armNow = false;
 
 		IOLockLock(fVblLock);
+		rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
 		oldTarget = fVblTarget;
 		fVblUsed = true;
 		fVblEnabled = (reg->enabled != 0u);
@@ -1101,6 +1166,7 @@ IOReturn GarnetDisplayNub::handleVblIrqRequest(const GarnetDispIrqReg *reg) {
 
 	if (reg->action == 2u) {
 		bool armVbl = false;
+		bool armOfflineDrain = false;
 		bool needArmHw = false;
 		bool disarmHw = false;
 		IOTimerEventSource *vblTimer = nullptr;
@@ -1115,7 +1181,17 @@ IOReturn GarnetDisplayNub::handleVblIrqRequest(const GarnetDispIrqReg *reg) {
 		armVbl = fVblEnabled && onlineNow && !stoppingNow;
 		needArmHw = armVbl && !fHwVblArmed;
 		disarmHw = !armVbl && rdna4vbl::should_disarm_hw_vbl_on_state_toggle(onlineNow, stoppingNow);
-		if (!armVbl && fVblTimer) {
+		if (armVbl) {
+			rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+		} else if (!onlineNow && fVblEnabled && !stoppingNow &&
+		           !garnet_primary_fb_transitions_blocked()) {
+			armOfflineDrain = rdna4vbl::offline_drain_begin(
+			    fVblOfflineDrain, /*allowDrain=*/true, stoppingNow,
+			    fVblUsed, fVblEnabled, fVblProc != nullptr && fVblTarget != nullptr);
+		} else {
+			rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+		}
+		if (!armVbl && !armOfflineDrain && fVblTimer) {
 			vblTimer = fVblTimer;
 			vblTimer->retain();
 		}
@@ -1140,6 +1216,27 @@ IOReturn GarnetDisplayNub::handleVblIrqRequest(const GarnetDispIrqReg *reg) {
 			IOLockUnlock(fVblLock);
 			if (vblTimer) {
 				(void)vblTimer->setTimeoutUS(initUs);
+				vblTimer->release();
+			}
+		} else if (armOfflineDrain) {
+			if (disarmHw) {
+				syncHardwareVbl(false);
+			}
+			ensureVblTimer();
+			IOLockLock(fVblLock);
+			if (fVblOfflineDrain.active && fVblTimer && fVblUsed && fVblEnabled &&
+			    fVblProc && fVblTarget &&
+			    __atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u &&
+			    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
+			    !garnet_primary_fb_transitions_blocked()) {
+				vblTimer = fVblTimer;
+				vblTimer->retain();
+			} else if (__atomic_load_n(&fVblOnline, __ATOMIC_ACQUIRE) == 0u) {
+				rdna4vbl::offline_drain_cancel(fVblOfflineDrain);
+			}
+			IOLockUnlock(fVblLock);
+			if (vblTimer) {
+				(void)vblTimer->setTimeoutUS(rdna4vbl::kOfflineVblDrainPeriodUs);
 				vblTimer->release();
 			}
 		} else {
@@ -4091,7 +4188,8 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 		NUBLOG("offline index=%u (notify=%u)", index, notifyOs ? 1u : 0u);
 	}
 	if (nub) {
-		nub->updateVblOnlineState(false, 0xFFFFFFFFu, 16667u);
+		nub->updateVblOnlineState(false, 0xFFFFFFFFu, rdna4vbl::kOfflineVblDrainPeriodUs,
+		                          /*allowOfflineDrain=*/doNotify);
 		if (doNotify) {
 			nub->dispatchConnectChange();
 		}
