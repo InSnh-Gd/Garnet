@@ -163,6 +163,12 @@ kern_return_t gmc_mmhub_gart_enable(DeviceContext &dev, GMCContext &gmc);
 kern_return_t gmc_gfxhub_gart_enable(DeviceContext &dev, GMCContext &gmc);
 kern_return_t gmc_set_fault_enable_default(DeviceContext &dev, const HubContext &hub, bool value);
 kern_return_t gmc_init(DeviceContext &dev, GMCContext &gmc);
+kern_return_t gmc_flush_gpu_tlb_mask(DeviceContext &dev, const GMCContext &gmc,
+                                     const HubContext &hub, uint16_t vmid_mask,
+                                     uint32_t flush_type = 0);
+kern_return_t gmc_flush_gpu_tlb_mask_awake(DeviceContext &dev, const GMCContext &gmc,
+                                           const HubContext &hub, uint16_t vmid_mask,
+                                           uint32_t flush_type = 0);
 kern_return_t gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
                                 const HubContext &hub, uint32_t vmid,
                                 uint32_t flush_type = 0);
