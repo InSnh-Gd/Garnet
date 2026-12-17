@@ -11,7 +11,7 @@
 
 namespace rdna4fbprimary {
 
-constexpr size_t kMaxInstalledModes = 512u;
+constexpr size_t kMaxInstalledModes = 1024u;
 constexpr uint32_t kDetailedTimingModeIdBit = 0x80000000u;
 // Positive non-colliding sibling mode ID flag for built-in DisplayID / CVT-RB2 HDR10 modes
 // (bit 31 stays 0 so it never collides with CoreDisplay's 0x80001xxx installed IDs).
@@ -65,6 +65,75 @@ constexpr uint32_t rotate_degrees(uint32_t flags) {
 	case kRotate270: return 270u;
 	default:         return 0u;
 	}
+}
+
+// Normalize IOFBTransform values across low-nibble (0x3/0x5/0x6) and high-nibble
+// kIOScaleRotateFlags (0x30/0x50/0x60) encodings into canonical kRotate0/90/180/270.
+constexpr bool normalize_iofb_transform_checked(uint32_t raw, uint32_t *outFlags) {
+	if ((raw & ~0x000000ffu) != 0u) return false;
+	const uint32_t hi = raw & kRotateFlagsMask;
+	const uint32_t lo = (raw & 0x0000000fu) << 4;
+	if (hi != 0u && lo != 0u && hi != lo) return false;
+	const uint32_t norm = hi | lo;
+	if (!rotate_flags_valid(norm)) return false;
+	if (outFlags) *outFlags = norm;
+	return true;
+}
+
+constexpr uint32_t normalize_iofb_transform(uint32_t raw) {
+	uint32_t norm = kRotate0;
+	return normalize_iofb_transform_checked(raw, &norm) ? norm : kRotate0;
+}
+
+// Resolve target transform for setDisplayMode(): installed modes carry authoritative
+// scalerFlags, while built-in modes adopt normalized registry IOFBTransform written by
+// IOFramebuffer::requestProbe(kIOFBSetTransform) so rotated built-in modes do not drift.
+constexpr uint32_t resolve_display_mode_transform(bool targetIsInstalled,
+                                                  uint32_t installedRotateFlags,
+                                                  bool haveRegTransform,
+                                                  uint32_t regTransform,
+                                                  uint32_t currentTransform,
+                                                  bool rotateAllowed) {
+	if (targetIsInstalled) return installedRotateFlags;
+	if (haveRegTransform && (rotateAllowed || regTransform == kRotate0)) {
+		return regTransform;
+	}
+	return currentTransform;
+}
+
+// Primary HW cursor rotation and DPMS admission policy.
+// Rotation stays independent of DPMS blanking: while rotated (activeTransform != 0),
+// setCursorImage/setCursorState return kIOReturnUnsupported (RejectUnsupported) so
+// WindowServer renders a rotated software/compositor cursor, and DPMS wake / modeset
+// reprogram leave HW cursor off until rotated back to 0 degrees.
+enum class CursorRequestAction : uint8_t {
+	RejectUnsupported = 0u,
+	DeferDpmsBlanked  = 1u,
+	ProgramHardware   = 2u,
+};
+
+constexpr bool cursor_hw_advertised(bool cursorReady, bool stopping, uint32_t activeTransform) {
+	return cursorReady && !stopping && activeTransform == kRotate0;
+}
+
+constexpr CursorRequestAction eval_cursor_request_action(bool cursorReady,
+                                                         bool stopping,
+                                                         uint32_t activeTransform,
+                                                         bool dpmsSuspended) {
+	if (!cursorReady || stopping || activeTransform != kRotate0) {
+		return CursorRequestAction::RejectUnsupported;
+	}
+	if (dpmsSuspended) {
+		return CursorRequestAction::DeferDpmsBlanked;
+	}
+	return CursorRequestAction::ProgramHardware;
+}
+
+constexpr bool cursor_hw_restore_allowed(bool cursorReady,
+                                         bool stopping,
+                                         uint32_t activeTransform,
+                                         bool dpmsSuspended) {
+	return cursorReady && !stopping && activeTransform == kRotate0 && !dpmsSuspended;
 }
 
 // Scanout rotation admission policy for 4-way display rotation (0/90/180/270 deg).

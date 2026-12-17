@@ -215,6 +215,7 @@ private:
     void                detachDdcUnlocked();
     void                publishAttrTelemetry();
     void                syncGammaForDisplayTransition(bool reconnect);
+    bool                readRegistryTransformUnlocked(uint32_t *outTransform);
 
     // EDID & AUX/I2C readback (GarnetPrimaryFbEdidAux.cpp)
     bool detectLiveOutputLocked(GarnetDriver *driver, rdna4aux::ActiveOutput *out);
@@ -307,6 +308,8 @@ private:
     void     disableCursorLocked(GarnetDriver *driver);
     void     suspendCursorForDpms(GarnetDriver *driver);
     void     restoreCursorAfterDpms(GarnetDriver *driver);
+    void     suspendCursorForRotation(GarnetDriver *driver);
+    void     restoreCursorAfterRotation(GarnetDriver *driver);
     void     markCursorNeedsProgram();
     bool     packAndUploadCursorLocked(GarnetDriver *driver,
                                        uint32_t timingW, uint32_t timingH,

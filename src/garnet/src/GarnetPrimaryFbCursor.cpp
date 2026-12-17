@@ -203,6 +203,8 @@ void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
     if (fCursorLock) {
         IOLockLock(fCursorLock);
         fCursorVisible = false;
+        fCursorDpmsSuspended = false;
+        fDpmsSavedCursorVisible = false;
         __atomic_store_n(&fCursorReady, 0u, __ATOMIC_RELEASE);
         a = fCursorVram;
         fCursorVram = amdgpu::VRAMAllocation{};
@@ -311,7 +313,9 @@ void AMDGarnetPrimaryFramebuffer::disableCursorLocked(GarnetDriver *driver) {
 void AMDGarnetPrimaryFramebuffer::suspendCursorForDpms(GarnetDriver *driver) {
     if (!fCursorLock) return;
     IOLockLock(fCursorLock);
-    if (!fCursorDpmsSuspended) {
+    // Do not overwrite pre-rotation saved visibility when DPMS blanks an already-rotated display.
+    if (!fCursorDpmsSuspended &&
+        __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE) == rdna4fbprimary::kRotate0) {
         fDpmsSavedCursorVisible = fCursorVisible;
     }
     fCursorDpmsSuspended = true;
@@ -326,16 +330,65 @@ void AMDGarnetPrimaryFramebuffer::restoreCursorAfterDpms(GarnetDriver *driver) {
     if (!fCursorLock) return;
     IOLockLock(fCursorLock);
     fCursorDpmsSuspended = false;
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+    const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    if (ready) {
+        fCursorNeedsProgram = true;
+    }
+    if (rdna4fbprimary::cursor_hw_restore_allowed(ready, stopping, transform, /*dpmsSuspended=*/false)) {
         uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
         loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
+        bool uploaded = true;
         if (fCursorRawW > 0u && fCursorRawH > 0u && fCursorStage && fCursorPacked &&
             (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
              scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
-            packAndUploadCursorLocked(driver, timingW, timingH, scaledW, scaledH);
+            uploaded = packAndUploadCursorLocked(driver, timingW, timingH, scaledW, scaledH);
         }
+        if (uploaded && fDpmsSavedCursorVisible && fCursorW > 0u && fCursorH > 0u) {
+            fCursorVisible = true;
+            (void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
+        }
+    }
+    IOLockUnlock(fCursorLock);
+}
+
+void AMDGarnetPrimaryFramebuffer::suspendCursorForRotation(GarnetDriver *driver) {
+    if (!fCursorLock) return;
+    IOLockLock(fCursorLock);
+    if (fCursorVisible) {
+        fDpmsSavedCursorVisible = true;
+    }
+    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) {
+        disableCursorLocked(driver);
         fCursorNeedsProgram = true;
-        if (fDpmsSavedCursorVisible && fCursorW > 0u && fCursorH > 0u) {
+    } else {
+        fCursorVisible = false;
+    }
+    IOLockUnlock(fCursorLock);
+}
+
+void AMDGarnetPrimaryFramebuffer::restoreCursorAfterRotation(GarnetDriver *driver) {
+    if (!fCursorLock) return;
+    IOLockLock(fCursorLock);
+    const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    const bool dpmsBlanked = fCursorDpmsSuspended ||
+                             (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
+    if (ready) {
+        fCursorNeedsProgram = true;
+    }
+    if (rdna4fbprimary::cursor_hw_restore_allowed(ready, stopping, transform, dpmsBlanked)) {
+        uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
+        loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
+        bool uploaded = true;
+        if (fCursorRawW > 0u && fCursorRawH > 0u && fCursorStage && fCursorPacked &&
+            (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
+             scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
+            uploaded = packAndUploadCursorLocked(driver, timingW, timingH, scaledW, scaledH);
+        }
+        if (uploaded && fDpmsSavedCursorVisible && fCursorW > 0u && fCursorH > 0u) {
             fCursorVisible = true;
             (void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
         }
@@ -544,8 +597,12 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
     bool curVis = false;
     uint32_t curW = 0u, curH = 0u;
     IOLockLock(fCursorLock);
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
-        !fCursorDpmsSuspended) {
+    const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    const bool dpmsBlanked = fCursorDpmsSuspended ||
+                             (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
+    if (rdna4fbprimary::cursor_hw_restore_allowed(ready, stopping, transform, dpmsBlanked)) {
         const uint32_t prevW = fCursorW;
         const uint32_t prevH = fCursorH;
         uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
@@ -564,6 +621,9 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
             curH = fCursorH;
             dimsChanged = (curW != prevW || curH != prevH);
         }
+    } else if (ready && transform != rdna4fbprimary::kRotate0 && fCursorVisible) {
+        disableCursorLocked(drv);
+        fCursorNeedsProgram = true;
     }
     IOLockUnlock(fCursorLock);
     if (dimsChanged && curVis) {
@@ -573,16 +633,36 @@ void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fCursorLock) {
+    if (!fCursorLock ||
+        __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnUnsupported;
+    }
+    if (__atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE) != rdna4fbprimary::kRotate0) {
+        IOLockLock(fCursorLock);
+        if (fCursorVisible) {
+            disableCursorLocked(nullptr);
+            fCursorNeedsProgram = true;
+        }
+        IOLockUnlock(fCursorLock);
         return kIOReturnUnsupported;
     }
 
     GarnetDriver *drv = retainOwnerDriver();
     IOLockLock(fCursorLock);
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+    const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    const bool dpmsBlanked = fCursorDpmsSuspended ||
+                             (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
+    const auto preAction = rdna4fbprimary::eval_cursor_request_action(
+        ready, stopping, transform, dpmsBlanked);
+    if (preAction == rdna4fbprimary::CursorRequestAction::RejectUnsupported ||
         !fCursorStage || !fCursorPacked) {
+        if (transform != rdna4fbprimary::kRotate0 && fCursorVisible) {
+            disableCursorLocked(drv);
+            fCursorNeedsProgram = true;
+        }
         IOLockUnlock(fCursorLock);
         if (drv) drv->release();
         return kIOReturnUnsupported;
@@ -625,6 +705,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
         fCursorPackedTimingH = 0u;
         fCursorPackedScaledW = 0u;
         fCursorPackedScaledH = 0u;
+        fDpmsSavedCursorVisible = false;
         disableCursorLocked(drv);
         IOLockUnlock(fCursorLock);
         if (drv) drv->release();
@@ -651,14 +732,28 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
         return kIOReturnError;
     }
 
+    const auto postAction = rdna4fbprimary::eval_cursor_request_action(
+        __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE),
+        fCursorDpmsSuspended || (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u));
+    if (postAction == rdna4fbprimary::CursorRequestAction::RejectUnsupported) {
+        if (fCursorVisible) {
+            disableCursorLocked(drv);
+            fCursorNeedsProgram = true;
+        }
+        IOLockUnlock(fCursorLock);
+        if (drv) drv->release();
+        return kIOReturnUnsupported;
+    }
+
     bool ok = true;
-    const bool dpmsBlanked = fCursorDpmsSuspended ||
-                             (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
-    if (fCursorVisible && !dpmsBlanked) {
+    const bool hwActive = (postAction == rdna4fbprimary::CursorRequestAction::ProgramHardware);
+    if (fCursorVisible && hwActive) {
         ok = programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/false);
     }
 
-    const bool curVis = fCursorVisible && !dpmsBlanked;
+    const bool curVis = fCursorVisible && hwActive;
     const uint32_t curW = fCursorW;
     const uint32_t curH = fCursorH;
     IOLockUnlock(fCursorLock);
@@ -669,14 +764,25 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible) {
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fCursorLock) {
+    if (!fCursorLock ||
+        __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
         return kIOReturnUnsupported;
     }
 
     IOLockLock(fCursorLock);
-    if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u ||
-        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+    const bool ready = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t transform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+    const bool dpmsBlanked = fCursorDpmsSuspended ||
+                             (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u);
+    const auto action = rdna4fbprimary::eval_cursor_request_action(
+        ready, stopping, transform, dpmsBlanked);
+    if (action == rdna4fbprimary::CursorRequestAction::RejectUnsupported) {
+        if (transform != rdna4fbprimary::kRotate0 && fCursorVisible) {
+            disableCursorLocked(nullptr);
+            fCursorNeedsProgram = true;
+        }
         IOLockUnlock(fCursorLock);
         return kIOReturnUnsupported;
     }
@@ -686,7 +792,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
     fCursorX = x;
     fCursorY = y;
 
-    if (fCursorDpmsSuspended || __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u) {
+    if (action == rdna4fbprimary::CursorRequestAction::DeferDpmsBlanked) {
         fDpmsSavedCursorVisible = visible;
         fCursorNeedsProgram = true;
         IOLockUnlock(fCursorLock);
@@ -694,6 +800,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
     }
 
     fCursorVisible = visible;
+    fDpmsSavedCursorVisible = visible;
     if (((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) ||
         (!visibilityChanged && !fCursorNeedsProgram && (!visible || !posChanged))) {
         IOLockUnlock(fCursorLock);

@@ -1,7 +1,8 @@
 // primary_fb_test.cpp — Host tests for AMDGarnetPrimaryFramebuffer pure helpers.
 #include <cstdint>
-#include <cstring>
 #include <cstdio>
+#include <cstring>
+#include <memory>
 
 #include "amd/rebar_pure.h"
 #include "dcn/dcn_audio_pure.h"
@@ -1652,7 +1653,7 @@ int main() {
 		expect((sc.scalerFeatures & 0x30u) == 0u, "IODisplayScalerInformation never advertises Inset/Rotate");
 		expect_u("IODisplayScalerInformation maxHorizontalPixels == 7680", sc.maxHorizontalPixels, 7680u);
 		expect_u("IODisplayScalerInformation maxVerticalPixels == 4320", sc.maxVerticalPixels, 4320u);
-		expect_u("kMaxInstalledModes raised to 512", kMaxInstalledModes, 512u);
+		expect_u("kMaxInstalledModes raised to 1024", kMaxInstalledModes, 1024u);
 
 		DetailedTimingValidationCaps vcaps {};
 		vcaps.maxPixelClockHz        = 2720000000ULL;
@@ -1786,13 +1787,13 @@ int main() {
 		expect(!validateDetailedTimingCandidate(bad, vcaps, &im),
 		       "scalerFlags=0x1 rejected when horizontalScaled/verticalScaled are 0");
 
-		// Verify 512-mode installed table capacity (>256 modes without truncation).
+		// Verify installed table capacity beyond 256 without truncation.
 		clearInstalledModes(scTbl);
 		for (uint32_t k = 0u; k < 320u; ++k) {
 			InstalledMode m {};
 			m.modeId = 0x80002000u + k;
 			m.timing.width = 3840u; m.timing.height = 2160u;
-			expect(upsertInstalledMode(scTbl, m), "upsertInstalledMode accepts >256 scaled+HDR modes up to 512");
+			expect(upsertInstalledMode(scTbl, m), "upsertInstalledMode accepts >256 scaled+HDR modes");
 		}
 		expect_u("installedCount reaches 320 without 256 truncation", scTbl.installedCount, 320u);
 
@@ -2546,6 +2547,143 @@ int main() {
 		       classify_primary_modeset(true, false, false, false, true, true) == PrimaryModesetKind::FullModeset &&
 		       classify_primary_modeset(true, false, false, false, false, false) == PrimaryModesetKind::FullModeset,
 		       "timing, geometry, link-bpc upgrade, VRR change, or inactive output requires FullModeset");
+	}
+
+	// 19. Primary rotation cursor gate, IOFBTransform normalization, and 1024-mode catalog ceiling.
+	{
+		// Cursor rotation-gate policy keeps rotation strictly independent of DPMS blanking.
+		const uint32_t rotAngles[] = { kRotate90, kRotate180, kRotate270 };
+		expect(cursor_hw_advertised(true, false, kRotate0),
+		       "HW cursor advertised at 0 degrees when ready and running");
+		expect(eval_cursor_request_action(true, false, kRotate0, false) == CursorRequestAction::ProgramHardware,
+		       "unrotated awake cursor request programs HW cursor");
+		expect(cursor_hw_restore_allowed(true, false, kRotate0, false),
+		       "unrotated awake cursor restore allowed");
+
+		// DPMS blank while unrotated suspends without conflating rotation; wake restores HW cursor.
+		expect(eval_cursor_request_action(true, false, kRotate0, true) == CursorRequestAction::DeferDpmsBlanked,
+		       "DPMS blank while unrotated defers HW writes without returning unsupported");
+		expect(!cursor_hw_restore_allowed(true, false, kRotate0, true),
+		       "cursor restore blocked while DPMS-blanked");
+
+		for (uint32_t rot : rotAngles) {
+			expect(!cursor_hw_advertised(true, false, rot),
+			       "HW cursor attribute reports 0 while rotated");
+			expect(eval_cursor_request_action(true, false, rot, false) == CursorRequestAction::RejectUnsupported,
+			       "rotated cursor request returns RejectUnsupported so WindowServer draws rotated SW cursor");
+			expect(eval_cursor_request_action(true, false, rot, true) == CursorRequestAction::RejectUnsupported,
+			       "rotated + DPMS-blanked cursor request still returns RejectUnsupported");
+			expect(!cursor_hw_restore_allowed(true, false, rot, false),
+			       "DPMS wake / post-modeset restore refuses HW cursor while display remains rotated");
+			expect(!cursor_hw_restore_allowed(true, false, rot, true),
+			       "rotated + DPMS-blanked restore stays disabled");
+		}
+
+		// Rotate back to 0 degrees: awake allows HW cursor again; still-blanked stays deferred.
+		expect(eval_cursor_request_action(true, false, kRotate0, false) == CursorRequestAction::ProgramHardware &&
+		       cursor_hw_restore_allowed(true, false, kRotate0, false),
+		       "rotating back to 0 degrees re-enables HW cursor when awake");
+		expect(eval_cursor_request_action(true, false, kRotate0, true) == CursorRequestAction::DeferDpmsBlanked &&
+		       !cursor_hw_restore_allowed(true, false, kRotate0, true),
+		       "rotating back to 0 degrees while DPMS-blanked stays deferred until DPMS wake");
+
+		// Not-ready or stopping fails closed to RejectUnsupported.
+		expect(!cursor_hw_advertised(false, false, kRotate0) &&
+		       !cursor_hw_advertised(true, true, kRotate0) &&
+		       eval_cursor_request_action(false, false, kRotate0, false) == CursorRequestAction::RejectUnsupported &&
+		       eval_cursor_request_action(true, true, kRotate0, false) == CursorRequestAction::RejectUnsupported &&
+		       !cursor_hw_restore_allowed(false, false, kRotate0, false) &&
+		       !cursor_hw_restore_allowed(true, true, kRotate0, false),
+		       "not-ready or stopping cursor requests and restores fail closed");
+
+		// IOFBTransform normalization across low-nibble (0x3/0x5/0x6) and high-nibble (0x30/0x50/0x60).
+		struct TransformCase { uint32_t raw; bool valid; uint32_t want; };
+		const TransformCase tfCases[] = {
+			{ 0x0u, true, kRotate0 },
+			{ 0x3u, true, kRotate90 },
+			{ 0x5u, true, kRotate270 },
+			{ 0x6u, true, kRotate180 },
+			{ 0x30u, true, kRotate90 },
+			{ 0x50u, true, kRotate270 },
+			{ 0x60u, true, kRotate180 },
+			{ 0x33u, true, kRotate90 },
+			{ 0x1u, false, kRotate0 },
+			{ 0x2u, false, kRotate0 },
+			{ 0x4u, false, kRotate0 },
+			{ 0x7u, false, kRotate0 },
+			{ 0x10u, false, kRotate0 },
+			{ 0x12u, false, kRotate0 },
+			{ 0x35u, false, kRotate0 },
+			{ 0x70u, false, kRotate0 },
+			{ 0x80u, false, kRotate0 },
+			{ 0x100u, false, kRotate0 },
+			{ 0x130u, false, kRotate0 },
+			{ 0xFFFFFFFFu, false, kRotate0 },
+		};
+		for (const auto &tc : tfCases) {
+			uint32_t out = 0xDEADBEEFu;
+			const bool ok = normalize_iofb_transform_checked(tc.raw, &out);
+			expect(ok == tc.valid && (!ok || out == tc.want),
+			       "normalize_iofb_transform_checked validates and canonicalizes low/high nibble encodings");
+			expect_u("normalize_iofb_transform returns canonical flags or kRotate0",
+			         normalize_iofb_transform(tc.raw), tc.want);
+		}
+
+		// resolve_display_mode_transform: installed modes stay authoritative; built-in modes adopt registry transform.
+		expect_u("installed rotated mode overrides stale registry transform",
+		         resolve_display_mode_transform(true, kRotate270, true, kRotate0, kRotate0, true), kRotate270);
+		expect_u("installed unrotated mode clears prior rotation",
+		         resolve_display_mode_transform(true, kRotate0, true, kRotate90, kRotate90, true), kRotate0);
+		expect_u("built-in mode picks up normalized registry transform from requestProbe",
+		         resolve_display_mode_transform(false, kRotate0, true, kRotate90, kRotate0, true), kRotate90);
+		expect_u("built-in mode clears rotation when registry transform returns to 0",
+		         resolve_display_mode_transform(false, kRotate0, true, kRotate0, kRotate90, true), kRotate0);
+		expect_u("built-in mode keeps current transform when registry property absent",
+		         resolve_display_mode_transform(false, kRotate0, false, kRotate0, kRotate180, true), kRotate180);
+		expect_u("built-in mode ignores non-zero registry transform when rotation disabled",
+		         resolve_display_mode_transform(false, kRotate0, true, kRotate90, kRotate0, false), kRotate0);
+		expect_u("built-in mode still allows returning to 0 even when rotation gate drops",
+		         resolve_display_mode_transform(false, kRotate0, true, kRotate0, kRotate90, false), kRotate0);
+
+		// kMaxInstalledModes == 1024u capacity: >512 rotated HiDPI/HDR modes install cleanly up to 1024.
+		std::unique_ptr<ModeTable> bigTbl(new ModeTable {});
+		buildModeTable(nullptr, 0u, 2560u, 1440u, 2560u * 4u, bigTbl.get(),
+		               1200000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, /*allowScaledModes=*/true);
+		const uint32_t allRots[4] = { kRotate0, kRotate90, kRotate180, kRotate270 };
+		bool allInserted = true;
+		for (uint32_t k = 0u; k < kMaxInstalledModes; ++k) {
+			InstalledMode m {};
+			const uint32_t rot = allRots[k & 3u];
+			m.modeId = 0x80003000u + k;
+			m.timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u + (k % 60u));
+			m.scalerFlags = rot;
+			m.horizontalScaled = rotate_swaps_axes(rot) ? (1440u + (k & 7u) * 8u) : (2560u + (k & 7u) * 8u);
+			m.verticalScaled   = rotate_swaps_axes(rot) ? (2560u + (k & 7u) * 8u) : (1440u + (k & 7u) * 8u);
+			m.color.dynamicRange = (k & 4u) ? 0x0002u : 0x0001u;
+			size_t slot = 0u;
+			if (!upsertInstalledMode(*bigTbl, m, &slot) || slot != k) {
+				allInserted = false;
+				break;
+			}
+		}
+		expect(allInserted, "upsertInstalledMode accepts 1024 distinct rotated HiDPI/HDR modes (>512)");
+		expect_u("installedCount reaches full kMaxInstalledModes (1024)", bigTbl->installedCount, 1024u);
+
+		// Verify lookup past slot 512 preserves rotated nominal dimensions and in-place dedup works at full capacity.
+		InstalledMode probe700 {};
+		expect(installedModeForId(*bigTbl, static_cast<int32_t>(0x80003000u + 701u), &probe700) &&
+		       probe700.rotateFlags() == kRotate90 && probe700.isSwappedAxes(),
+		       "installedModeForId resolves rotated HiDPI mode beyond old 512 ceiling");
+		size_t dedupSlot = 0u;
+		expect(upsertInstalledMode(*bigTbl, probe700, &dedupSlot) && dedupSlot == 701u &&
+		       bigTbl->installedCount == kMaxInstalledModes,
+		       "upsertInstalledMode deduplicates existing mode in-place at 1024 capacity");
+		InstalledMode overflow {};
+		overflow.modeId = 0x80009999u;
+		overflow.timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+		expect(!upsertInstalledMode(*bigTbl, overflow) && bigTbl->installedCount == kMaxInstalledModes,
+		       "upsertInstalledMode rejects 1025th distinct mode cleanly at kMaxInstalledModes");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

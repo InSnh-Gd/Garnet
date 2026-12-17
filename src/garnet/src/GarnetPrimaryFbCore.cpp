@@ -342,6 +342,20 @@ void AMDGarnetPrimaryFramebuffer::publishAttrTelemetry() {
     setProperty("Garnet,FbAttrSeen", buf);
 }
 
+bool AMDGarnetPrimaryFramebuffer::readRegistryTransformUnlocked(uint32_t *outTransform) {
+    if (!outTransform) return false;
+    OSObject *obj = copyProperty("IOFBTransform");
+    if (!obj) return false;
+    OSNumber *num = OSDynamicCast(OSNumber, obj);
+    uint32_t norm = rdna4fbprimary::kRotate0;
+    const bool ok = num && rdna4fbprimary::normalize_iofb_transform_checked(
+                               num->unsigned32BitValue(), &norm);
+    obj->release();
+    if (!ok) return false;
+    *outTransform = norm;
+    return true;
+}
+
 // ---- IOKit lifecycle -------------------------------------------------------
 IOService *AMDGarnetPrimaryFramebuffer::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -1196,6 +1210,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     }
 
     __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+    uint32_t regTransform = rdna4fbprimary::kRotate0;
+    const bool haveRegTransform = readRegistryTransformUnlocked(&regTransform);
     IOLockLock(fFbLock);
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
         IOLockUnlock(fFbLock);
@@ -1233,7 +1249,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     const bool targetIsInstalled = rdna4fbprimary::installedModeForId(fModes, displayMode, &targetIm);
     const bool targetWantsVrr = targetIsInstalled && targetIm.isVrr() &&
                                 fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
-    const uint32_t targetTransform = targetIsInstalled ? targetIm.rotateFlags() : fTransform;
+    const bool rotateActive = fRotateAllowed && desktopMetalBackedLocked();
+    const uint32_t targetTransform = rdna4fbprimary::resolve_display_mode_transform(
+        targetIsInstalled, targetIm.rotateFlags(),
+        haveRegTransform, regTransform, fTransform, rotateActive);
     const bool transformChanged = (targetTransform != fTransform);
     const bool vrrModeChanged = (targetWantsVrr != fVrrModeEnabled);
 
@@ -1265,7 +1284,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
             desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         if (transformChanged) {
-            setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            if (!haveRegTransform || regTransform != targetTransform) {
+                setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            }
             setProperty("Garnet,RotationDeg",
                         static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
         }
@@ -1331,19 +1352,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         GarnetDriver *drv = retainOwnerDriver();
         IOLockUnlock(fFbLock);
 
-        if (drv) {
-            if (targetTransform != 0u) {
-                suspendCursorForDpms(drv);
-            } else if (prevTransform != 0u) {
-                restoreCursorAfterDpms(drv);
-            }
-            drv->release();
-        }
         if (transformChanged) {
-            setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            if (!haveRegTransform || regTransform != targetTransform) {
+                setProperty("IOFBTransform", static_cast<uint64_t>(targetTransform), 32);
+            }
             setProperty("Garnet,RotationDeg",
                         static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(targetTransform)), 32);
         }
+        if (targetTransform != 0u) {
+            suspendCursorForRotation(drv);
+        } else if (prevTransform != 0u) {
+            restoreCursorAfterRotation(drv);
+        }
+        if (drv) drv->release();
         if (agdcSnap.valid) {
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
@@ -1484,19 +1505,21 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
 
     syncHardwareVbl(true, drv);
     scheduleVblTimerIfEnabled();
+    if (rc == kIOReturnSuccess && transformChanged) {
+        if (!haveRegTransform || regTransform != finalTransform) {
+            setProperty("IOFBTransform", static_cast<uint64_t>(finalTransform), 32);
+        }
+        setProperty("Garnet,RotationDeg",
+                    static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(finalTransform)), 32);
+    }
     if (rc == kIOReturnSuccess && finalTransform != 0u) {
-        suspendCursorForDpms(drv);
+        suspendCursorForRotation(drv);
     } else if (rc == kIOReturnSuccess && prevTransform != 0u && finalTransform == 0u) {
-        restoreCursorAfterDpms(drv);
+        restoreCursorAfterRotation(drv);
     }
     drv->release();
 
     if (rc == kIOReturnSuccess) {
-        if (transformChanged) {
-            setProperty("IOFBTransform", static_cast<uint64_t>(finalTransform), 32);
-            setProperty("Garnet,RotationDeg",
-                        static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(finalTransform)), 32);
-        }
         if (agdcSnap.valid) {
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         }
@@ -1505,7 +1528,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
             // Update DDC HDR10 state strictly OUTSIDE fFbLock.
             garnet_ddc_set_hdr_active(0u, hdrActive);
         }
-        reprogramCursorAfterModeset();
+        if (finalTransform == 0u && prevTransform == 0u) {
+            reprogramCursorAfterModeset();
+        }
         syncUclkWatchdog();
         syncHdrExitTimer();
     }
@@ -1828,7 +1853,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.allowRotate            = vcaps.allowScaledModes && fRotateAllowed;
     vcaps.allowVrr               = fVrr.gateEnabled && fVrr.caps.valid && fVrr.caps.supported;
 
-    for (unsigned int i = 0u; i < n && i < 1024u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
+    for (unsigned int i = 0u; i < n && i < 2048u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));
         if (!d || !d->getBytesNoCopy()) continue;
         const unsigned int dlen = d->getLength();
@@ -1987,12 +2012,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
     }
 
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
-        const uint32_t nextRot = static_cast<uint32_t>(value);
+        uint32_t nextRot = rdna4fbprimary::kRotate0;
+        const bool validRot = rdna4fbprimary::normalize_iofb_transform_checked(
+            static_cast<uint32_t>(value), &nextRot);
         uint32_t prevRot = 0u;
         bool allowed = false;
         IOLockLock(fFbLock);
         allowed = fRotateAllowed && desktopMetalBackedLocked();
-        if (allowed && rdna4fbprimary::rotate_flags_valid(nextRot)) {
+        if (allowed && validRot) {
             prevRot = fTransform;
             fTransform = nextRot;
             __atomic_store_n(&fTransformAtomic, nextRot, __ATOMIC_RELEASE);
@@ -2001,16 +2028,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         }
         IOLockUnlock(fFbLock);
         if (!allowed) {
-            return rdna4fbprimary::rotate_flags_valid(nextRot) ? kIOReturnUnsupported : kIOReturnBadArgument;
+            return validRot ? kIOReturnUnsupported : kIOReturnBadArgument;
         }
         setProperty("IOFBTransform", static_cast<uint64_t>(nextRot), 32);
         setProperty("Garnet,RotationDeg",
                     static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(nextRot)), 32);
-        if (GarnetDriver *drv = retainOwnerDriver()) {
-            if (nextRot != 0u) suspendCursorForDpms(drv);
-            else if (prevRot != 0u) restoreCursorAfterDpms(drv);
-            drv->release();
-        }
+        GarnetDriver *drv = retainOwnerDriver();
+        if (nextRot != 0u) suspendCursorForRotation(drv);
+        else if (prevRot != 0u) restoreCursorAfterRotation(drv);
+        if (drv) drv->release();
         return kIOReturnSuccess;
     }
 
@@ -2044,8 +2070,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
 IOReturn AMDGarnetPrimaryFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
     if (!fFbLock) return kIOReturnNotReady;
     if (attribute == kIOHardwareCursorAttribute) {
-        const bool hwCursorOk = (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u) &&
-                                (__atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE) == 0u);
+        uint32_t regTransform = rdna4fbprimary::kRotate0;
+        const bool haveReg = fRotateAllowed && readRegistryTransformUnlocked(&regTransform);
+        const uint32_t curTransform = __atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE);
+        const uint32_t effTransform = (curTransform != rdna4fbprimary::kRotate0)
+                                          ? curTransform
+                                          : (haveReg ? regTransform : rdna4fbprimary::kRotate0);
+        const bool hwCursorOk = rdna4fbprimary::cursor_hw_advertised(
+            __atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u,
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            effTransform);
         if (value) *value = hwCursorOk ? 1u : 0u;
         return kIOReturnSuccess;
     }
@@ -2167,12 +2201,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
     }
 
     if (attribute == rdna4fbprimary::kFbAttrTransform) {
-        const uint32_t nextRot = static_cast<uint32_t>(value);
+        uint32_t nextRot = rdna4fbprimary::kRotate0;
+        const bool validRot = rdna4fbprimary::normalize_iofb_transform_checked(
+            static_cast<uint32_t>(value), &nextRot);
         uint32_t prevRot = 0u;
         bool allowed = false;
         IOLockLock(fFbLock);
         allowed = fRotateAllowed && desktopMetalBackedLocked();
-        if (allowed && rdna4fbprimary::rotate_flags_valid(nextRot)) {
+        if (allowed && validRot) {
             prevRot = fTransform;
             fTransform = nextRot;
             __atomic_store_n(&fTransformAtomic, nextRot, __ATOMIC_RELEASE);
@@ -2181,16 +2217,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         }
         IOLockUnlock(fFbLock);
         if (!allowed) {
-            return rdna4fbprimary::rotate_flags_valid(nextRot) ? kIOReturnUnsupported : kIOReturnBadArgument;
+            return validRot ? kIOReturnUnsupported : kIOReturnBadArgument;
         }
         setProperty("IOFBTransform", static_cast<uint64_t>(nextRot), 32);
         setProperty("Garnet,RotationDeg",
                     static_cast<uint64_t>(rdna4fbprimary::rotate_degrees(nextRot)), 32);
-        if (GarnetDriver *drv = retainOwnerDriver()) {
-            if (nextRot != 0u) suspendCursorForDpms(drv);
-            else if (prevRot != 0u) restoreCursorAfterDpms(drv);
-            drv->release();
-        }
+        GarnetDriver *drv = retainOwnerDriver();
+        if (nextRot != 0u) suspendCursorForRotation(drv);
+        else if (prevRot != 0u) restoreCursorAfterRotation(drv);
+        if (drv) drv->release();
         return kIOReturnSuccess;
     }
 
