@@ -377,6 +377,10 @@ cleanup_residual_vadriver() {
     cleanup_residual_gpubundle "GarnetVADriver.bundle" "org.garnet.GarnetVADriver" "GarnetVADriver" "recovery-vadriver"
 }
 
+cleanup_residual_zink_gl_bundle() {
+    cleanup_residual_gpubundle "GarnetZinkGLDriver.bundle" "org.garnet.GarnetZinkGLDriver" "GarnetZinkGLDriver" "recovery-zink-gl"
+}
+
 cleanup_residual_metal_bundle() {
     cleanup_residual_gpubundle "GarnetMetal.bundle" "org.garnet.metal" "GarnetMetal" "recovery-metal"
 }
@@ -431,6 +435,10 @@ run_uninstall_phase() {
 
     if ! cleanup_residual_vadriver; then
         log_line "ERROR: residual GarnetVADriver.bundle cleanup failed"
+        exit 1
+    fi
+    if ! cleanup_residual_zink_gl_bundle; then
+        log_line "ERROR: residual GarnetZinkGLDriver.bundle cleanup failed"
         exit 1
     fi
     if ! cleanup_residual_hdau_and_smc; then

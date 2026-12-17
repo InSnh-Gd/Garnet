@@ -185,7 +185,11 @@ VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *host, garnet_fx_prov
 #endif
         .destroy = destroy_fx,
         .provider_capabilities = GARNET_FX_PROV_CAP_FP8_WMMA | GARNET_FX_PROV_CAP_PAIRED_SCALER |
-                                 GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION | GARNET_FX_PROV_CAP_METAL4_FX,
+                                 GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION | GARNET_FX_PROV_CAP_METAL4_FX
+#if defined(FIXTURE_denoised) || defined(FIXTURE_fake_denoised_cap)
+                                 | GARNET_FX_PROV_CAP_DENOISED_UPSCALER
+#endif
+                                 ,
         .provider_version_id = 0x80040102u,
         .provider_name = "garnet-fixture-v2",
         .configure = configure_fx,

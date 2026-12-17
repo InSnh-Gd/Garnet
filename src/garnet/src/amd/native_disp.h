@@ -23,7 +23,6 @@ void exclusive_wait(bool enter);
 
 // Display latch (default ON unless garnet-metal-disp=0).
 bool     rdna4disp_latched_on(void);
-bool     rdna4disp_vram_flip_enabled(void);
 void     rdna4disp_latch_boot_args(void);
 uint32_t rdna4disp_fact_bits(void);
 uint32_t garnetmetal_factory_mask_now(void);

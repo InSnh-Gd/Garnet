@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[3]
 CHECKER = REPO / "tools/rdna4/check-dep-abi.py"
 MESA_HEADER = "include/darwin/rdna4_native_abi.h"
 MESA_PM4_HEADER = "src/amd/vulkan/winsys/amdgpu/radv_darwin_pm4.h"
-M2V_HEADER = "crates/garnetxlate/garnetxlate.h"
+M2VRT_HEADER = "crates/garnet-m2vrt/garnet_m2vrt.h"
 
 
 def run(mesa, m2v, expected=None, checker=CHECKER):
@@ -31,13 +31,13 @@ def main():
     m2v_src = Path(os.environ["GARNET_M2V_SRC"])
     with TemporaryDirectory(prefix="check-dep-abi-test.") as work:
         mesa, m2v = Path(work) / "mesa", Path(work) / "m2v"
-        kernel, translator = mesa / MESA_HEADER, m2v / M2V_HEADER
+        kernel, runtime_hdr = mesa / MESA_HEADER, m2v / M2VRT_HEADER
         kernel.parent.mkdir(parents=True)
-        translator.parent.mkdir(parents=True)
+        runtime_hdr.parent.mkdir(parents=True)
         kernel_text = (mesa_src / MESA_HEADER).read_text()
-        translator_text = (m2v_src / M2V_HEADER).read_text()
+        runtime_text = (m2v_src / M2VRT_HEADER).read_text()
         kernel.write_text(kernel_text)
-        translator.write_text(translator_text)
+        runtime_hdr.write_text(runtime_text)
         pm4_header = mesa / MESA_PM4_HEADER
         pm4_header.parent.mkdir(parents=True, exist_ok=True)
         for rel in ("radv_darwin_pm4.h", "radv_darwin_pm4.c", "radv_darwin_scanout.h"):
@@ -48,19 +48,6 @@ def main():
                    and "radv_darwin_compute_pm4_v1" in (mesa / "src/amd/vulkan/winsys/amdgpu" / r).read_text()
                    for r in ("radv_darwin_pm4.h", "radv_darwin_pm4.c", "radv_darwin_scanout.h")):
             pm4_header.write_text((REPO / "src/garnet-metal/core/gm_radv_darwin_abi.h").read_text())
-        if "GARNETX_V4_OPT_NATIVE_FASTPATH" not in translator_text:
-            translator_text = translator_text.replace(
-                "#define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)",
-                "#define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)\n"
-                "#define GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)",
-            )
-            translator.write_text(translator_text)
-        for rel in ("crates/garnetxlate/src/lib.rs", "crates/garnetxlate/src/device_profile.rs"):
-            src = m2v_src / rel
-            if src.is_file():
-                dst = m2v / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(src.read_bytes())
         run(mesa, m2v)
 
         cases = (
@@ -82,23 +69,10 @@ def main():
             run(mesa, m2v, expected)
         kernel.write_text(kernel_text)
 
-        translator.write_text(translator_text.replace("int garnetx_v4_specialize_spirv(", "void garnetx_v4_specialize_spirv("))
-        run(mesa, m2v, "garnetx_v4_specialize_spirv")
-        translator.write_text(translator_text.replace("int garnetx_v4_translate_matmul2d(", "void garnetx_v4_translate_matmul2d("))
-        run(mesa, m2v, "garnetx_v4_translate_matmul2d")
-        translator.write_text(translator_text.replace("int garnetx_v4_lower_rt_raygen(", "void garnetx_v4_lower_rt_raygen("))
-        run(mesa, m2v, "garnetx_v4_lower_rt_raygen")
-        translator.write_text(translator_text.replace("(1ull << 31)", "(1ull << 30)"))
-        run(mesa, m2v, "COOPERATIVE_MATRIX")
-        translator.write_text(translator_text.replace("uint64_t feature_flags;", "uint32_t feature_flags;"))
-        run(mesa, m2v, "rdna4x_v4_device_profile_t")
-        translator.write_text(translator_text.replace("#define GARNETX_ABI_VERSION 4u", "#define GARNETX_ABI_VERSION 5u"))
-        run(mesa, m2v, "GARNETX_ABI_VERSION")
-        translator.write_text(re.sub(r"#define\s+GARNETX_V4_OPT_NATIVE_FASTPATH\s+\(1u << 7\)", "", translator_text))
-        run(mesa, m2v, "GARNETX_V4_OPT_NATIVE_FASTPATH")
-        translator.write_text(re.sub(r"(GARNETX_V4_OPT_NATIVE_FASTPATH\s+)\(1u << 7\)", r"\g<1>(1u << 9)", translator_text))
-        run(mesa, m2v, "translator v4 opt bit")
-        translator.write_text(translator_text)
+        # Header drift in crates/garnet-m2vrt/garnet_m2vrt.h must be caught.
+        runtime_hdr.write_text(runtime_text.replace("GM2VRT_ABI_VERSION          1u", "GM2VRT_ABI_VERSION          9u"))
+        run(mesa, m2v, "garnet_m2vrt.h drift")
+        runtime_hdr.write_text(runtime_text)
 
         pm4_orig = pm4_header.read_text()
         pm4_header.write_text(pm4_orig.replace("uint64_t pipeline_hash;", "uint32_t pipeline_hash;"))
@@ -112,18 +86,20 @@ def main():
         v3_hdr.write_text("#define GARNETX_ABI_VERSION 3u\n")
         run(mesa, m2v_v3, "legacy ABI v3 checkout")
 
-        # Consumer binding drift in garnet_xlate_v4.h must be caught.
+        # Consumer binding drift in garnet_m2vrt_loader.h must be caught.
         fixture = Path(work) / "consumer"
         for relative in ("tools/rdna4/check-dep-abi.py", "tools/rdna4/xlate-guard.sh",
-                         "src/garnet/src/GarnetNativeABI.h", "src/garnet-metal/garnet_xlate_v4.h",
+                         "src/garnet/src/GarnetNativeABI.h",
+                         "src/garnet-metal/garnet_m2vrt.h",
+                         "src/garnet-metal/garnet_m2vrt_loader.h",
                          "src/garnet-metal/core/gm_radv_darwin_abi.h"):
             target = fixture / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((REPO / relative).read_bytes())
-        v4_hdr = fixture / "src/garnet-metal/garnet_xlate_v4.h"
-        v4_hdr.write_text(v4_hdr.read_text().replace('"garnetx_v4_texture_word"', '"garnetx_v4_sampler_word"'))
-        run(mesa, m2v, "garnetx_v4_texture_word", fixture / CHECKER.relative_to(REPO))
-    print("check-dep-abi-test: 19 checks passed")
+        ldr = fixture / "src/garnet-metal/garnet_m2vrt_loader.h"
+        ldr.write_text(ldr.read_text().replace('"gm2vrt_abi_version"', '"gm2vrt_bytes_free"'))
+        run(mesa, m2v, "gm2vrt_abi_version", fixture / CHECKER.relative_to(REPO))
+    print("check-dep-abi-test: 15 checks passed")
 
 
 if __name__ == "__main__":

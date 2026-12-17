@@ -17,6 +17,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
     public var disableDiskCache: Bool
     public var experimentalAFMF: Bool
     public var afmfStrict: Bool
+    public var fpsCap: Int?
+    public var gameMode: Bool?
 
     public init(
         id: String,
@@ -29,7 +31,9 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         disableGPL: Bool = false,
         disableDiskCache: Bool = false,
         experimentalAFMF: Bool = false,
-        afmfStrict: Bool = true
+        afmfStrict: Bool = true,
+        fpsCap: Int? = nil,
+        gameMode: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -42,6 +46,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         self.disableDiskCache = disableDiskCache
         self.experimentalAFMF = experimentalAFMF
         self.afmfStrict = afmfStrict
+        self.fpsCap = AppColdCacheConfig.normalizeFpsCap(fpsCap)
+        self.gameMode = gameMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -56,6 +62,8 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         case disableDiskCache
         case experimentalAFMF
         case afmfStrict
+        case fpsCap
+        case gameMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,6 +80,9 @@ public struct AppPerformanceProfile: Codable, Equatable, Identifiable, Sendable 
         self.disableDiskCache = try c.decodeIfPresent(Bool.self, forKey: .disableDiskCache) ?? false
         self.experimentalAFMF = try c.decodeIfPresent(Bool.self, forKey: .experimentalAFMF) ?? false
         self.afmfStrict = try c.decodeIfPresent(Bool.self, forKey: .afmfStrict) ?? true
+        let decodedFps = try c.decodeIfPresent(Int.self, forKey: .fpsCap)
+        self.fpsCap = AppColdCacheConfig.normalizeFpsCap(decodedFps)
+        self.gameMode = try c.decodeIfPresent(Bool.self, forKey: .gameMode)
     }
 }
 
@@ -82,6 +93,8 @@ public struct AppProfilePatch: Equatable, Sendable {
     public var disableDiskCache: Bool?
     public var experimentalAFMF: Bool?
     public var afmfStrict: Bool?
+    public var fpsCap: Int?
+    public var gameMode: Bool?
 
     public init(
         asyncPSO: Bool? = nil,
@@ -89,7 +102,9 @@ public struct AppProfilePatch: Equatable, Sendable {
         disableGPL: Bool? = nil,
         disableDiskCache: Bool? = nil,
         experimentalAFMF: Bool? = nil,
-        afmfStrict: Bool? = nil
+        afmfStrict: Bool? = nil,
+        fpsCap: Int? = nil,
+        gameMode: Bool? = nil
     ) {
         self.asyncPSO = asyncPSO
         self.disableAsyncPrewarm = disableAsyncPrewarm
@@ -97,6 +112,8 @@ public struct AppProfilePatch: Equatable, Sendable {
         self.disableDiskCache = disableDiskCache
         self.experimentalAFMF = experimentalAFMF
         self.afmfStrict = afmfStrict
+        self.fpsCap = fpsCap
+        self.gameMode = gameMode
     }
 }
 
@@ -194,6 +211,15 @@ public enum AppColdCacheConfig {
     public static let envNoDiskCache = "GARNET_NO_DISK_CACHE"
     public static let envAFMF = "GARNET_AFMF"
     public static let envAFMFStrict = "GARNET_AFMF_STRICT"
+    public static let envFpsCap = "GARNET_FPS_CAP"
+    public static let envGameMode = "GARNET_GAME_MODE"
+    public static let minFpsCap = 15
+    public static let maxFpsCap = 1000
+
+    public static func normalizeFpsCap(_ raw: Int?) -> Int? {
+        guard let v = raw, v > 0 else { return nil }
+        return min(max(v, minFpsCap), maxFpsCap)
+    }
 
     private static let maxStoreFileBytes: Int64 = 4 * 1024 * 1024
 
@@ -300,6 +326,7 @@ public enum AppColdCacheConfig {
         var seen: Set<String> = []
         for var profile in profiles {
             profile.id = try validateIdentifier(profile.id)
+            profile.fpsCap = normalizeFpsCap(profile.fpsCap)
             if profile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 profile.displayName = profile.id
             }
@@ -594,6 +621,18 @@ public enum AppColdCacheConfig {
                 overrides[envAFMFStrict] = "0"
             }
         }
+
+        if baseEnv[envFpsCap] == "0" {
+            overrides[envFpsCap] = "0"
+        } else if let cap = normalizeFpsCap(profile?.fpsCap) {
+            overrides[envFpsCap] = "\(cap)"
+        }
+
+        if baseEnv[envGameMode] == "0" {
+            overrides[envGameMode] = "0"
+        } else if profile?.gameMode == true {
+            overrides[envGameMode] = "1"
+        }
         return overrides
     }
 
@@ -772,6 +811,24 @@ public enum AppColdCacheConfig {
             } else if tok.hasPrefix("--store=") {
                 storePath = String(tok.dropFirst("--store=".count))
                 i += 1
+            } else if tok == "--fps-cap" || tok.hasPrefix("--fps-cap=") {
+                guard sub == "set" else {
+                    throw AppColdCacheError.invalidArgument("Flag --fps-cap is only valid for 'app-profile set'")
+                }
+                let rawVal: String
+                let consumed: Int
+                if tok.hasPrefix("--fps-cap=") {
+                    rawVal = String(tok.dropFirst("--fps-cap=".count))
+                    consumed = 1
+                } else {
+                    guard i + 1 < rest.count else {
+                        throw AppColdCacheError.invalidArgument("Missing value for --fps-cap")
+                    }
+                    rawVal = rest[i + 1]
+                    consumed = 2
+                }
+                patch.fpsCap = try parseFpsCap(rawVal)
+                i += consumed
             } else if let (flagName, rawVal, consumed) = splitBoolOption(rest, at: i) {
                 guard sub == "set" else {
                     throw AppColdCacheError.invalidArgument("Flag \(flagName) is only valid for 'app-profile set'")
@@ -784,6 +841,7 @@ public enum AppColdCacheConfig {
                 case "--no-disk-cache": patch.disableDiskCache = parsed
                 case "--afmf": patch.experimentalAFMF = parsed
                 case "--afmf-strict": patch.afmfStrict = parsed
+                case "--game-mode": patch.gameMode = parsed
                 default:
                     throw AppColdCacheError.invalidArgument("Unknown flag \(flagName)")
                 }
@@ -884,8 +942,22 @@ public enum AppColdCacheConfig {
         "--no-gpl",
         "--no-disk-cache",
         "--afmf",
-        "--afmf-strict"
+        "--afmf-strict",
+        "--game-mode"
     ]
+
+    private static func parseFpsCap(_ raw: String) throws -> Int {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "0" || trimmed == "off" || trimmed == "none" || trimmed == "unlimited" {
+            return 0
+        }
+        guard let v = Int(trimmed), v >= minFpsCap, v <= maxFpsCap else {
+            throw AppColdCacheError.invalidArgument(
+                "Expected 0/off or \(minFpsCap)...\(maxFpsCap) for --fps-cap, got '\(raw)'"
+            )
+        }
+        return v
+    }
 
     private static func splitBoolOption(
         _ args: [String],
@@ -923,6 +995,8 @@ public enum AppColdCacheConfig {
         if let v = patch.disableDiskCache { profile.disableDiskCache = v }
         if let v = patch.experimentalAFMF { profile.experimentalAFMF = v }
         if let v = patch.afmfStrict { profile.afmfStrict = v }
+        if let v = patch.fpsCap { profile.fpsCap = normalizeFpsCap(v) }
+        if let v = patch.gameMode { profile.gameMode = v }
     }
 
     private static func nonEmpty(_ s: String?) -> String? {

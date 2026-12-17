@@ -4,7 +4,7 @@
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
 #include "gm_shader_xlate.h"
-#include "../garnet_xlate_v4_bind.h"
+#include "../garnet_m2vrt_bind.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -938,6 +938,7 @@ void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
     gm_mc_parsed_v4_t *pv = (gm_mc_parsed_v4_t *)calloc(1u, sizeof(*pv));
     if (!pv) return;
     pv->bind_plan = *plan;
+    pv->bind_plan.ro_slots = ro_slots;
     pv->needs_json_dict = needs_json_dict;
     pv->has_ro_slots = has_ro_slots;
     pv->ro_slots = ro_slots;
@@ -1001,6 +1002,7 @@ int gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
                  (rdna4x_v4_meta_needs_json_dict((const char *)meta, meta_len) != 0);
     ro_slots = (spv && spv_len >= 20u && (spv_len & 3u) == 0u)
         ? gm_spv_readonly_compute_slots((const uint32_t *)spv, spv_len, out_plan) : 0u;
+    out_plan->ro_slots = ro_slots;
     free(spv);
     free(meta);
 

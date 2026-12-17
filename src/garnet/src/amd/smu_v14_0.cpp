@@ -514,10 +514,10 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
         // raises DCFCLK). Best-effort raise DCFCLK floor so post-S3 4K@160Hz cold-bringup
         // and concurrent UMQ traffic never starve DCHUBBUB into OPTC underflow.
         uint32_t dcfTopMhz = 0u;
-        if (query_dpm_top_mhz_locked(dev, PPCLK::DCFCLK, dcfTopMhz) && dcfTopMhz <= 3000u) {
+        if (query_dpm_top_mhz_locked(dev, SMUClk::DCFCLK, dcfTopMhz) && dcfTopMhz <= 3000u) {
             const uint32_t dcfFloorMhz = (dcfTopMhz > 800u) ? 800u : dcfTopMhz;
             const kern_return_t dcfKr = smu_send_msg_with_param(
-                dev, PPSMC::SetHardMinByFreq, (PPCLK::DCFCLK << 16) | dcfFloorMhz, nullptr);
+                dev, PPSMC::SetHardMinByFreq, (SMUClk::DCFCLK << 16) | dcfFloorMhz, nullptr);
             SMU_LOG("wake: UCLK=%u MHz DCFCLK floor=%u MHz (top=%u MHz, kr=0x%x)",
                     topMhz, dcfFloorMhz, dcfTopMhz, (unsigned)dcfKr);
         }

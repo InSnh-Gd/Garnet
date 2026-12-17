@@ -74,6 +74,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let plannedPaths: [String]
     public let vulkanICDInstalled: Bool
     public let vaDriverInstalled: Bool
+    public let zinkGLBundleInstalled: Bool
     public let denylistPreservedOnUpgrade: Bool
     public let firmwareStagedCount: Int
     public let legacyAuxKCKextsDetected: Bool
@@ -93,6 +94,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         plannedPaths: [String],
         vulkanICDInstalled: Bool,
         vaDriverInstalled: Bool = false,
+        zinkGLBundleInstalled: Bool = false,
         denylistPreservedOnUpgrade: Bool,
         firmwareStagedCount: Int = 0,
         legacyAuxKCKextsDetected: Bool = false,
@@ -111,6 +113,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         self.plannedPaths = plannedPaths
         self.vulkanICDInstalled = vulkanICDInstalled
         self.vaDriverInstalled = vaDriverInstalled
+        self.zinkGLBundleInstalled = zinkGLBundleInstalled
         self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
         self.firmwareStagedCount = firmwareStagedCount
         self.legacyAuxKCKextsDetected = legacyAuxKCKextsDetected
@@ -274,11 +277,11 @@ public enum SystemDiskInstaller {
         "default-app-denylist.txt"
     ]
 
-    /// Removes retired native-translate sockets and legacy rdna4m temp artifacts (skipping symlinks).
+    /// Removes retired native-translate sockets (skipping symlinks).
     private static func removeLegacyTranslateSockets(env: HostEnvironment) {
         let fm = FileManager.default
         let dirs = ["/private/tmp", "/private/var/tmp"]
-        let prefixes = ["garnet-translate", "rdna4m-"]
+        let prefixes = ["garnet-translate"]
         for dir in dirs {
             let dirURL = env.url(forSystemPath: dir)
             guard let items = try? fm.contentsOfDirectory(atPath: dirURL.path) else { continue }
@@ -635,19 +638,19 @@ public enum SystemDiskInstaller {
         for p in [pathA, pathB] {
             var st = stat()
             guard lstat(p, &st) == 0 else {
-                throw SystemInstallError.ioFailed("swap-dir target does not exist: \(p)")
+                throw SystemInstallError.transactionFailed("swap-dir target does not exist: \(p)")
             }
             guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw SystemInstallError.ioFailed("swap-dir target must be a regular directory (not symlink/file): \(p)")
+                throw SystemInstallError.transactionFailed("swap-dir target must be a regular directory (not symlink/file): \(p)")
             }
         }
         #if canImport(Darwin)
         if renamex_np(pathA, pathB, UInt32(RENAME_SWAP)) != 0 {
             let err = errno
-            throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) failed for \(pathA) <-> \(pathB): \(String(cString: strerror(err))) (errno=\(err))")
+            throw SystemInstallError.transactionFailed("renamex_np(RENAME_SWAP) failed for \(pathA) <-> \(pathB): \(String(cString: strerror(err))) (errno=\(err))")
         }
         #else
-        throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) is only supported on macOS")
+        throw SystemInstallError.transactionFailed("renamex_np(RENAME_SWAP) is only supported on macOS")
         #endif
     }
 
@@ -886,6 +889,28 @@ public enum SystemDiskInstaller {
             try verifyManagedVADriverIdentity(at: vaDriverDstURL)
         }
 
+        let zinkBundleSrcURL = payloadRootResolved.appendingPathComponent(GarnetPaths.zinkGLPayloadRelPath)
+        let zinkBundleDstURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
+        try assertNotSymlink(url: zinkBundleDstURL)
+        if FileManager.default.fileExists(atPath: zinkBundleDstURL.path) {
+            try verifyManagedZinkGLBundleIdentity(at: zinkBundleDstURL)
+        }
+        var zinkSrcSt = stat()
+        var hasZinkGLBundle = false
+        var zinkBundleGalliumName: String? = nil
+        if lstat(zinkBundleSrcURL.path, &zinkSrcSt) == 0 {
+            try assertNotSymlink(url: zinkBundleSrcURL)
+            let discoveredBundleGallium = try verifyZinkGLBundlePayload(at: zinkBundleSrcURL)
+            if useSigVerify {
+                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", zinkBundleSrcURL.path])
+                if cs.exitCode != 0 {
+                    throw SystemInstallError.payloadInvalid("\(GarnetPaths.zinkGLPayloadRelPath) code signature failed: \(cs.stderr)")
+                }
+            }
+            zinkBundleGalliumName = discoveredBundleGallium
+            hasZinkGLBundle = true
+        }
+
         let displayAudioSrcURL = payloadRootResolved.appendingPathComponent(GarnetPaths.displayAudioPayloadRelPath)
         var displayAudioIsDir: ObjCBool = false
         let hasDisplayAudio = fmForPlan.fileExists(atPath: displayAudioSrcURL.path, isDirectory: &displayAudioIsDir)
@@ -998,6 +1023,9 @@ public enum SystemDiskInstaller {
         if hasVADriver {
             planned.append(GarnetPaths.vaDriverBundlePath)
         }
+        if hasZinkGLBundle {
+            planned.append(GarnetPaths.zinkGLBundlePath)
+        }
         if hasDisplayAudio {
             planned.append(GarnetPaths.displayAudioBundlePath)
         }
@@ -1095,10 +1123,10 @@ public enum SystemDiskInstaller {
             planned.append(GarnetPaths.vulkanRoutingConfigPath)
             planned.append(radvAppBinPath)
         }
-        if hasPayloadOpenGL {
+        if hasPayloadOpenGL || hasZinkGLBundle {
             planned.append(GarnetPaths.openglRootDir)
             planned.append(GarnetPaths.openglEnvAgentPath)
-            planned.append(GarnetPaths.openglRoutingConfigPath)
+            planned.append(GarnetPaths.openGLRoutingConfigPath)
         }
         if !isBootKC {
             planned.append(auxKCPath)
@@ -1117,6 +1145,7 @@ public enum SystemDiskInstaller {
                 plannedPaths: planned,
                 vulkanICDInstalled: options.installVulkanICD,
                 vaDriverInstalled: hasVADriver,
+                zinkGLBundleInstalled: hasZinkGLBundle,
                 denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
                 firmwareStagedCount: payloadFwFiles.count,
                 legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
@@ -1188,7 +1217,7 @@ public enum SystemDiskInstaller {
             usrLocalVulkanIsSymlink ||
             isSymlink(url: env.url(forSystemPath: GarnetPaths.usrLocalVulkanICDDir))
         )
-        if hasPayloadOpenGL {
+        if hasPayloadOpenGL || hasZinkGLBundle {
             for abs in [
                 GarnetPaths.vulkanRootDir, GarnetPaths.openglRootDir,
                 GarnetPaths.openglWin64Dir, GarnetPaths.launchAgentsDir
@@ -1505,6 +1534,10 @@ public enum SystemDiskInstaller {
                 try recordAndBackup(target: vaDriverDstURL)
                 try fm.removeItem(at: vaDriverDstURL)
             }
+            if hasZinkGLBundle {
+                try recordAndBackup(target: zinkBundleDstURL)
+                try replaceItem(from: zinkBundleSrcURL, to: zinkBundleDstURL)
+            }
             if hasDisplayAudio {
                 try recordAndBackup(target: displayAudioDstURL)
                 try replaceItem(from: displayAudioSrcURL, to: displayAudioDstURL)
@@ -1700,7 +1733,7 @@ public enum SystemDiskInstaller {
             }
 
             // Copy optional OpenGL 4.6 Zink runtime (/Library/Vulkan/gl/) + com.garnet.opengl-env.plist
-            if hasPayloadOpenGL {
+            if hasPayloadOpenGL || hasZinkGLBundle {
                 let glDstDir = env.url(forSystemPath: GarnetPaths.openglRootDir)
                 try assertNotSymlink(url: glDstDir)
                 try recordAndBackup(target: glDstDir)
@@ -1711,43 +1744,73 @@ public enum SystemDiskInstaller {
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: glDstDir.path)
                 try fm.createDirectory(at: env.url(forSystemPath: GarnetPaths.launchAgentsDir), withIntermediateDirectories: true)
 
-                var glDylibsToCopy = OpenGLRoutingManager.fixedNativeDylibNames
-                if let galliumName = payloadGLGalliumName {
-                    glDylibsToCopy.append(galliumName)
-                }
-                for libName in glDylibsToCopy {
-                    let src = payloadGLDir.appendingPathComponent(libName)
-                    let dst = glDstDir.appendingPathComponent(libName)
-                    try replaceItem(from: src, to: dst)
-                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
-                }
-                try fm.createSymbolicLink(
-                    atPath: glDstDir.appendingPathComponent("libEGL.dylib").path,
-                    withDestinationPath: "libEGL.1.dylib"
-                )
-                try fm.createSymbolicLink(
-                    atPath: glDstDir.appendingPathComponent("libGLESv2.dylib").path,
-                    withDestinationPath: "libGLESv2.2.dylib"
-                )
-                try fm.createSymbolicLink(
-                    atPath: glDstDir.appendingPathComponent("libglfw.dylib").path,
-                    withDestinationPath: "libglfw.3.dylib"
-                )
-                if hasPayloadOpenGLTest {
-                    let dst = glDstDir.appendingPathComponent("garnet-gl-test")
-                    try replaceItem(from: payloadGLTestSrc, to: dst)
-                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
-                }
-                if hasPayloadOpenGLWin64 {
-                    let win64DstDir = glDstDir.appendingPathComponent("win64")
-                    try fm.createDirectory(at: win64DstDir, withIntermediateDirectories: true)
-                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: win64DstDir.path)
-                    for fname in OpenGLRoutingManager.win64DLLNames + ["MANIFEST.sha256"] {
-                        let src = payloadGLWin64Dir.appendingPathComponent(fname)
-                        let dst = win64DstDir.appendingPathComponent(fname)
-                        try replaceItem(from: src, to: dst)
-                        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dst.path)
+                if hasPayloadOpenGL {
+                    var glDylibsToCopy = OpenGLRoutingManager.fixedNativeDylibNames
+                    if let galliumName = payloadGLGalliumName {
+                        glDylibsToCopy.append(galliumName)
                     }
+                    for libName in glDylibsToCopy {
+                        let src = payloadGLDir.appendingPathComponent(libName)
+                        let dst = glDstDir.appendingPathComponent(libName)
+                        try replaceItem(from: src, to: dst)
+                        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+                    }
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libEGL.dylib").path,
+                        withDestinationPath: "libEGL.1.dylib"
+                    )
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libGLESv2.dylib").path,
+                        withDestinationPath: "libGLESv2.2.dylib"
+                    )
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libglfw.dylib").path,
+                        withDestinationPath: "libglfw.3.dylib"
+                    )
+                    if hasPayloadOpenGLTest {
+                        let dst = glDstDir.appendingPathComponent("garnet-gl-test")
+                        try replaceItem(from: payloadGLTestSrc, to: dst)
+                        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+                    }
+                    if hasPayloadOpenGLWin64 {
+                        let win64DstDir = glDstDir.appendingPathComponent("win64")
+                        try fm.createDirectory(at: win64DstDir, withIntermediateDirectories: true)
+                        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: win64DstDir.path)
+                        for fname in OpenGLRoutingManager.win64DLLNames + ["MANIFEST.sha256"] {
+                            let src = payloadGLWin64Dir.appendingPathComponent(fname)
+                            let dst = win64DstDir.appendingPathComponent(fname)
+                            try replaceItem(from: src, to: dst)
+                            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dst.path)
+                        }
+                    }
+                } else {
+                    // Compatibility symlinks into /Library/GPUBundles/GarnetZinkGLDriver.bundle
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libGLzink.dylib").path,
+                        withDestinationPath: GarnetPaths.zinkGLExecutablePath
+                    )
+                    var bundleResLinks = ["libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib"]
+                    if let galliumName = zinkBundleGalliumName {
+                        bundleResLinks.append(galliumName)
+                    }
+                    for libName in bundleResLinks {
+                        try fm.createSymbolicLink(
+                            atPath: glDstDir.appendingPathComponent(libName).path,
+                            withDestinationPath: "\(GarnetPaths.zinkGLResourcesDir)/\(libName)"
+                        )
+                    }
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libEGL.dylib").path,
+                        withDestinationPath: "libEGL.1.dylib"
+                    )
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libGLESv2.dylib").path,
+                        withDestinationPath: "libGLESv2.2.dylib"
+                    )
+                    try fm.createSymbolicLink(
+                        atPath: glDstDir.appendingPathComponent("libglfw.dylib").path,
+                        withDestinationPath: "libglfw.3.dylib"
+                    )
                 }
 
                 let glAgentData = try OpenGLRoutingManager.generateLaunchAgentPlist()
@@ -1756,11 +1819,16 @@ public enum SystemDiskInstaller {
                 try writeDataReplacingItem(glAgentData, to: glAgentDst)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: glAgentDst.path)
 
-                let glCfgURL = env.url(forSystemPath: GarnetPaths.openglRoutingConfigPath)
+                let glCfgURL = env.url(forSystemPath: GarnetPaths.openGLRoutingConfigPath)
                 if !fm.fileExists(atPath: glCfgURL.path) {
                     try recordAndBackup(target: glCfgURL)
                     try OpenGLRoutingManager.saveConfig(
-                        OpenGLRoutingConfig(enabled: true, globalLWJGLEnabled: false),
+                        OpenGLRoutingConfig(
+                            version: 2,
+                            enabled: true,
+                            globalLWJGLEnabled: false,
+                            mode: .whitelist
+                        ),
                         env: env,
                         scope: .system
                     )
@@ -1781,6 +1849,9 @@ public enum SystemDiskInstaller {
                 if hasVADriver {
                     chownPaths.append(vaDriverDstURL.path)
                 }
+                if hasZinkGLBundle {
+                    chownPaths.append(zinkBundleDstURL.path)
+                }
                 if hasDisplayAudio {
                     chownPaths.append(displayAudioDstURL.path)
                 }
@@ -1800,7 +1871,7 @@ public enum SystemDiskInstaller {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
                     chownPaths.append(env.url(forSystemPath: radvAppBinPath).path)
                 }
-                if hasPayloadOpenGL {
+                if hasPayloadOpenGL || hasZinkGLBundle {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.openglRootDir).path)
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.openglEnvAgentPath).path)
                 }
@@ -1832,6 +1903,13 @@ public enum SystemDiskInstaller {
                     throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(vaDriverDstURL.path) failed: \(vaChmod.stderr)")
                 }
                 try enforceVADriverPermissions(at: vaDriverDstURL)
+            }
+            if hasZinkGLBundle {
+                let zinkChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", zinkBundleDstURL.path])
+                if zinkChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(zinkBundleDstURL.path) failed: \(zinkChmod.stderr)")
+                }
+                try enforceZinkGLBundlePermissions(at: zinkBundleDstURL)
             }
             if hasDisplayAudio {
                 let audioChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", displayAudioDstURL.path])
@@ -1931,6 +2009,7 @@ public enum SystemDiskInstaller {
             plannedPaths: planned,
             vulkanICDInstalled: options.installVulkanICD,
             vaDriverInstalled: hasVADriver,
+            zinkGLBundleInstalled: hasZinkGLBundle,
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
             firmwareStagedCount: payloadFwFiles.count,
             legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
@@ -1970,11 +2049,15 @@ public enum SystemDiskInstaller {
             "\(extensionsDir)/GarnetAccel.kext",
             "\(gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.vaDriverBundlePath,
+            GarnetPaths.zinkGLBundlePath,
             GarnetPaths.displayAudioBundlePath,
+            "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver",
             openclDylibPath,
             openclPaths.icdPath,
             afmfLayerManifestPath,
+            "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
             afmfDylibPath,
+            "/Library/Vulkan/lib/libgarnet_afmf_layer.dylib",
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
             "\(launchDaemonsDir)/org.garnet.cache-janitor.plist",
             "\(GarnetPaths.launchAgentsDir)/org.garnet.cache-janitor.plist",
@@ -2035,7 +2118,7 @@ public enum SystemDiskInstaller {
         for tmpDir in ["/private/tmp", "/private/var/tmp"] {
             let tmpURL = env.url(forSystemPath: tmpDir)
             if let names = try? fm.contentsOfDirectory(atPath: tmpURL.path) {
-                for name in names.sorted() where name.hasPrefix("garnet-") || name.hasPrefix("rdna4m-") {
+                for name in names.sorted() where name.hasPrefix("garnet-") {
                     let candidate = "\(tmpDir)/\(name)"
                     let candURL = env.url(forSystemPath: candidate)
                     if let attrs = try? fm.attributesOfItem(atPath: candURL.path),
@@ -2057,9 +2140,14 @@ public enum SystemDiskInstaller {
 
         let vaUninstallURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
         try assertNotSymlink(url: vaUninstallURL)
+        let zinkUninstallURL = env.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
+        try assertNotSymlink(url: zinkUninstallURL)
         let existingTargets = managedPaths.filter { fm.fileExists(atPath: env.url(forSystemPath: $0).path) }
         if existingTargets.contains(GarnetPaths.vaDriverBundlePath) {
             try verifyManagedVADriverIdentity(at: vaUninstallURL)
+        }
+        if existingTargets.contains(GarnetPaths.zinkGLBundlePath) {
+            try verifyManagedZinkGLBundleIdentity(at: zinkUninstallURL)
         }
         let auxRemoved = needsAuxKCMutation && foreignKexts.isEmpty
 
@@ -2671,6 +2759,65 @@ public enum SystemDiskInstaller {
         }
     }
 
+    private static func verifyManagedZinkGLBundleIdentity(at bundleURL: URL) throws {
+        let contentsURL = bundleURL.appendingPathComponent("Contents")
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let execURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)")
+        try assertNotSymlink(url: bundleURL)
+        try assertNotSymlink(url: contentsURL)
+        try assertNotSymlink(url: plistURL)
+        try assertNotSymlink(url: execURL)
+        var execSt = stat()
+        guard lstat(execURL.path, &execSt) == 0, (execSt.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              (dict["CFBundleIdentifier"] as? String) == GarnetPaths.zinkGLBundleID,
+              (dict["CFBundleExecutable"] as? String) == GarnetPaths.zinkGLExecutableName else {
+            throw SystemInstallError.preflightFailed(
+                "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.zinkGLBundleID))"
+            )
+        }
+    }
+
+    private static func verifyZinkGLBundlePayload(at bundleURL: URL) throws -> String {
+        var st = stat()
+        guard lstat(bundleURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw SystemInstallError.payloadInvalid("\(GarnetPaths.zinkGLPayloadRelPath) must be a directory")
+        }
+        try verifyManagedZinkGLBundleIdentity(at: bundleURL)
+        let fm = FileManager.default
+        if let enumr = fm.enumerator(atPath: bundleURL.path) {
+            while let rel = enumr.nextObject() as? String {
+                let itemURL = bundleURL.appendingPathComponent(rel)
+                try assertNotSymlink(url: itemURL)
+                let base = itemURL.lastPathComponent
+                if base == "libvulkan_radeon.dylib" || base == "libgarnetxlate.dylib" {
+                    throw SystemInstallError.payloadInvalid(
+                        "\(GarnetPaths.zinkGLBundleName) must load shared /Library/Vulkan/lib instead of bundling duplicate \(rel)"
+                    )
+                }
+            }
+        }
+        let resDir = bundleURL.appendingPathComponent("Contents/Resources")
+        var resSt = stat()
+        guard lstat(resDir.path, &resSt) == 0, (resSt.st_mode & S_IFMT) == S_IFDIR else {
+            throw SystemInstallError.payloadInvalid("\(GarnetPaths.zinkGLBundleName) missing Contents/Resources directory")
+        }
+        for reqLib in ["libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib"] {
+            let libURL = resDir.appendingPathComponent(reqLib)
+            try assertNotSymlink(url: libURL)
+            var libSt = stat()
+            guard lstat(libURL.path, &libSt) == 0, (libSt.st_mode & S_IFMT) == S_IFREG else {
+                throw SystemInstallError.payloadInvalid("\(GarnetPaths.zinkGLBundleName) missing Contents/Resources/\(reqLib)")
+            }
+        }
+        do {
+            return try OpenGLRoutingManager.discoverSingleGalliumDylibName(inDirectory: resDir)
+        } catch {
+            throw SystemInstallError.payloadInvalid("\(GarnetPaths.zinkGLBundleName) Contents/Resources libgallium-*.dylib discovery failed: \(error)")
+        }
+    }
+
     private static func verifyManagedDisplayAudioIdentity(at bundleURL: URL) throws {
         let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
         let execURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.displayAudioExecutableName)")
@@ -2786,6 +2933,41 @@ public enum SystemDiskInstaller {
         }
     }
 
+    private static func enforceZinkGLBundlePermissions(at bundleURL: URL) throws {
+        let fm = FileManager.default
+        let dirPaths = [
+            bundleURL.path,
+            bundleURL.appendingPathComponent("Contents").path,
+            bundleURL.appendingPathComponent("Contents/MacOS").path,
+            bundleURL.appendingPathComponent("Contents/Resources").path
+        ]
+        for dirPath in dirPaths {
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirPath)
+        }
+        try fm.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)").path
+        )
+        try fm.setAttributes(
+            [.posixPermissions: 0o644],
+            ofItemAtPath: bundleURL.appendingPathComponent("Contents/Info.plist").path
+        )
+        if let enumr = fm.enumerator(atPath: bundleURL.path) {
+            while let rel = enumr.nextObject() as? String {
+                let itemURL = bundleURL.appendingPathComponent(rel)
+                var st = stat()
+                guard lstat(itemURL.path, &st) == 0 else { continue }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFDIR {
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: itemURL.path)
+                } else if ftype == S_IFREG {
+                    let isExec = (rel == "Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)") || rel.hasSuffix(".dylib")
+                    try fm.setAttributes([.posixPermissions: isExec ? 0o755 : 0o644], ofItemAtPath: itemURL.path)
+                }
+            }
+        }
+    }
+
     private static func isSymlink(url: URL) -> Bool {
         var st = stat()
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
@@ -2887,6 +3069,8 @@ public enum SystemDiskInstaller {
                     _ = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", p])
                     if target.lastPathComponent == GarnetPaths.vaDriverBundleName {
                         try? enforceVADriverPermissions(at: target)
+                    } else if target.lastPathComponent == GarnetPaths.zinkGLBundleName {
+                        try? enforceZinkGLBundlePermissions(at: target)
                     }
                 } else if isLaunchPlist {
                     _ = env.runner.run("/usr/sbin/chown", ["root:wheel", p])

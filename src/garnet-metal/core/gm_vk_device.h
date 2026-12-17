@@ -208,6 +208,27 @@ typedef struct VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT {
 } VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT;
 #endif
 
+#ifndef VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME
+#define VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME "VK_EXT_shader_replicated_composites"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT ((VkStructureType)1000564000)
+typedef struct VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderReplicatedComposites;
+} VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT;
+#endif
+
+#ifndef VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME
+#define VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME "VK_KHR_ray_tracing_maintenance1"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR ((VkStructureType)1000386000)
+typedef struct VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 rayTracingMaintenance1;
+    VkBool32 rayTracingPipelineTraceRaysIndirect2;
+} VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR;
+#endif
+
 #define GM_PIPECACHE_MAGIC        0x474D5043u /* 'GMPC' */
 #define GM_PIPECACHE_VERSION      1u
 #define GM_PIPECACHE_CAP_WS       (64u * 1024u * 1024u)
@@ -296,6 +317,7 @@ typedef struct {
     bool shader_bfloat16;
     bool shader_bfloat16_dot_product;
     bool shader_float8;
+    bool shader_replicated_composites;
     bool garnet_swmmac;
     bool null_descriptor;
     bool extended_dynamic_state3;
@@ -346,6 +368,8 @@ typedef struct {
     bool accel_indirect_build;
     bool accel_uab;
     bool ray_tracing_position_fetch;
+    bool ray_tracing_maintenance1;
+    bool ray_tracing_pipeline_trace_rays_indirect2;
     bool multi_level_ray_tracing;
     bool task_shader;
     bool frag_interlock;

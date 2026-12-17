@@ -3,7 +3,7 @@
 # Compatible with both zsh (invoked by tools/rdna4/build-all.sh) and bash.
 # Compiles the Core C and PM4 modules alongside the GarnetMetal
 # Objective-C compilation units, stages Contents/Resources/{libvulkan_radeon,
-# libgarnetxlate}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
+# libgarnet_m2vrt}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.
 #
 # Optimization env vars:
@@ -83,7 +83,7 @@ fi
 
 # Accept both tools/rdna4/build-all.sh and standalone env var names.
 RADV_LIB="${GARNET_RADV_LIB:-${RADV_DYLIB:-}}"
-XLATE_LIB="${GARNET_XLATE_LIB:-${XLATE_DYLIB:-}}"
+M2VRT_LIB="${GARNET_M2VRT_LIB:-${M2VRT_DYLIB:-${GARNET_XLATE_LIB:-${XLATE_DYLIB:-}}}}"
 VT_LIB="${GARNET_VT_LIB:-${VT_DYLIB:-}}"
 VK_INC_RAW="${RDNA4_VK_INC:-${VULKAN_INC:-${MESA_DIR:+${MESA_DIR}/include}}}"
 
@@ -99,10 +99,10 @@ if [ "${GARNET_DRY_RUN}" != "1" ]; then
             bash "${REPO_ROOT}/tools/rdna4/radv-guard.sh" verify "${REPO_ROOT}" "${RADV_LIB}"
         fi
     fi
-    if [ -n "${XLATE_LIB}" ]; then
-        [ -f "${XLATE_LIB}" ] || { echo "ERROR: libgarnetxlate dylib not found: ${XLATE_LIB}" >&2; exit 1; }
+    if [ -n "${M2VRT_LIB}" ]; then
+        [ -f "${M2VRT_LIB}" ] || { echo "ERROR: libgarnet_m2vrt dylib not found: ${M2VRT_LIB}" >&2; exit 1; }
         if [ -x "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" ]; then
-            bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi 4 "${REPO_ROOT}" "${XLATE_LIB}"
+            bash "${REPO_ROOT}/tools/rdna4/xlate-guard.sh" verify --abi m2vrt "${REPO_ROOT}" "${M2VRT_LIB}"
         fi
     fi
     if [ -n "${VT_LIB}" ]; then
@@ -159,6 +159,9 @@ ${SCRIPT_DIR}/core/gm_dynamic_render.c
 ${SCRIPT_DIR}/core/gm_shader_object.c
 ${SCRIPT_DIR}/core/gm_desc_buffer.c
 ${SCRIPT_DIR}/core/gm_hotpath_dispatch.c
+${SCRIPT_DIR}/core/gm_hazard.c
+${SCRIPT_DIR}/core/gm_pretranslate.c
+${SCRIPT_DIR}/core/gm_frame_pacing.c
 ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
@@ -388,8 +391,8 @@ build_arch() {
     fi
     if [ "${arch}" = "x86_64" ] && [ -n "${RADV_LIB}" ]; then
         set -- "$@" "${RADV_LIB}"
-        if [ -n "${XLATE_LIB}" ]; then
-            set -- "$@" "${XLATE_LIB}"
+        if [ -n "${M2VRT_LIB}" ]; then
+            set -- "$@" "${M2VRT_LIB}"
         fi
     else
         set -- "$@" -Wl,-undefined,dynamic_lookup
@@ -443,8 +446,8 @@ build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal" "${OUT_DIR}/GarnetMetal
 if [ -n "${RADV_LIB}" ]; then
     cp "${RADV_LIB}" "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib"
 fi
-if [ -n "${XLATE_LIB}" ]; then
-    cp "${XLATE_LIB}" "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib"
+if [ -n "${M2VRT_LIB}" ]; then
+    cp "${M2VRT_LIB}" "${BUNDLE}/Contents/Resources/libgarnet_m2vrt.dylib"
 fi
 if [ -d "${SCRIPT_DIR}/spvcache" ]; then
     find "${SCRIPT_DIR}/spvcache" -maxdepth 1 -type f \( -name '*.spv' -o -name '*.meta.json' \) \
@@ -553,7 +556,7 @@ verify_bundle_dylib_paths() {
                     return 1
                     ;;
                 @rpath/*|@loader_path/*) ;;
-                */libgarnetxlate.dylib|libgarnetxlate.dylib|\
+                */libgarnet_m2vrt.dylib|libgarnet_m2vrt.dylib|\
                 */libvulkan_radeon.dylib|libvulkan_radeon.dylib|\
                 */libgarnetvt.dylib|libgarnetvt.dylib|\
                 */libgarnetfx.dylib|libgarnetfx.dylib)
@@ -575,7 +578,7 @@ if [ "${SIGN}" = "1" ]; then
     else
         for dylib in \
             "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib" \
-            "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib" \
+            "${BUNDLE}/Contents/Resources/libgarnet_m2vrt.dylib" \
             "${BUNDLE}/Contents/Resources/libgarnetfx.dylib" \
             "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"; do
             if [ -f "${dylib}" ]; then

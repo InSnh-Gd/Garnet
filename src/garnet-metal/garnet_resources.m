@@ -930,24 +930,34 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 return nil;
             }
         } else {
-            /* Full-BAR tiered auto placement: >= 1.5 MiB user Shared buffers prefer BAR0 VRAM
-             * with GTT fallback; internal CPU-readback/staging buffers tagged RDNA4_OPT_HOST_CACHED
-             * prefer HOST_CACHED GTT first and spill to Full-BAR VRAM on GTT OOM unless
+            /* Full-BAR tiered auto placement: non-WS >= 64 KiB Shared compute weight buffers
+             * prefer BAR0 VRAM with GTT fallback when GARNET_MLX_VRAM_RESIDENCY is active
+             * (default-ON, GARNET_MLX_VRAM_RESIDENCY=0 restores baseline GTT threshold);
+             * internal CPU-readback/staging buffers tagged RDNA4_OPT_HOST_CACHED prefer
+             * HOST_CACHED GTT first and spill to Full-BAR VRAM on GTT OOM unless
              * GARNET_SHARED_VRAM=0 (GM_SHARED_VRAM_FORCE_OFF) is explicitly set. */
+            static bool s_mlxVramRes = true;
+            static dispatch_once_t s_mlxVramOnce;
+            dispatch_once(&s_mlxVramOnce, ^{
+                s_mlxVramRes = gm_mlx_vram_residency_env_enabled(garnet_getenv("GARNET_MLX_VRAM_RESIDENCY"));
+            });
             gm_mem_alloc_t a;
             bool fellBack = false;
             bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
             gm_shared_vram_mode_t svMode = RDNA4R.coreDev.bar.shared_vram_mode;
+            bool allowMlxRes = s_mlxVramRes;
             if ((_opts & RDNA4_OPT_HOST_CACHED) && svMode != GM_SHARED_VRAM_FORCE_OFF) {
                 svMode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+                allowMlxRes = false;
             }
-            VkResult sr = gm_memory_pool_alloc_shared_buffer_mode(&RDNA4P.core, mr.memoryTypeBits, false,
-                                                                  (uint32_t)_sm,
-                                                                  (uint64_t)mr.size,
-                                                                  (uint64_t)(mr.alignment ? mr.alignment : 256u),
-                                                                  svMode,
-                                                                  wantZero,
-                                                                  &a, &fellBack);
+            VkResult sr = gm_memory_pool_alloc_shared_buffer_mlx(&RDNA4P.core, mr.memoryTypeBits, false,
+                                                                 (uint32_t)_sm,
+                                                                 (uint64_t)mr.size,
+                                                                 (uint64_t)(mr.alignment ? mr.alignment : 256u),
+                                                                 svMode,
+                                                                 allowMlxRes,
+                                                                 wantZero,
+                                                                 &a, &fellBack);
             if (sr != VK_SUCCESS) {
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;

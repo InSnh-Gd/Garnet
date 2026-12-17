@@ -7,7 +7,7 @@
 #define GARNET_METAL_CORE_GM_BINDING_ENCODE_H
 
 #include "gm_managed_lifecycle.h"
-#include "../garnet_xlate_v4_bind.h"
+#include "../garnet_m2vrt_bind.h"
 
 #ifdef __cplusplus
 extern "C" {

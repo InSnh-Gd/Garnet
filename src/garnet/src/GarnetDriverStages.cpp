@@ -18,6 +18,7 @@
 #include "regs.hpp"
 #include "fw/fw_table.h"
 #include "amd/amdgpu_discovery.h"
+#include "amd/amdgpu_ip_dispatch.hpp"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/cold_post.h"
@@ -29,6 +30,7 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
+#include "amd/garnet_vram_slab.hpp"
 #include "amd/native_disp.h"
 #include "amd/native_s1b.h"
 #include "amd/garnet_trace_ring.hpp"
@@ -252,7 +254,66 @@ bool GarnetDriver::assembleDeviceContext() {
     }
 
     bringup.dev = &devCtx;
+    bringup.v030IpOps = garnet::v030::ResolvedIpOps {};
+    bringup.v030IpDispatchActive = false;
+
+    const bool ipDispOn = amdgpu::ip_dispatch_boot_on();
+    setProperty("Garnet,IpDispatchEnabled", ipDispOn);
+    if (!ipDispOn) {
+        setProperty("Garnet,IpDispatchStatus", "disabled-by-boot-arg");
+        RDNA4LOG("dev: garnet-ip-dispatch=0 — bypassing v0.3.0 multi-GPU IP dispatch table");
+    } else {
+        amdgpu::ip_dispatch_unregister_gpu(engineHandle);
+        const uint64_t totalVram = static_cast<uint64_t>(vramMB) << 20;
+        const uint64_t visVram = rdna4rebar::visible_size(
+            bar0Limit, bar0Size, totalVram, amdgpu::kFallbackVisibleVRAM);
+        amdgpu::IpDispatchRegisterIn regIn {};
+        regIn.pciRegistryId    = pciRegistryEntryId;
+        regIn.pciDomain        = 0u;
+        regIn.pciBus           = static_cast<uint8_t>((pciBdf >> 16u) & 0xFFu);
+        regIn.pciDevice        = static_cast<uint8_t>((pciBdf >> 8u) & 0x1Fu);
+        regIn.pciFunction      = static_cast<uint8_t>(pciBdf & 0x07u);
+        regIn.pciVendorId      = pciVendor;
+        regIn.pciDeviceId      = pciDeviceId;
+        regIn.pciRevId         = pciRevId;
+        regIn.totalVramBytes   = totalVram;
+        regIn.visibleVramBytes = visVram;
+        regIn.bar0Phys         = bar0Phys;
+        regIn.bar0Size         = (bar0Size >= visVram) ? bar0Size : visVram;
+        regIn.hasActiveVcn     = (devCtx.vcnDiscovery.activeMask != 0u);
+        regIn.hasDcn           = devCtx.ip.isResolved(amdgpu::IPBlock::DMU);
+        regIn.ipTable          = &devCtx.ip;
+        regIn.driverCtx        = this;
+        regIn.bringupCtx       = &bringup;
+
+        amdgpu::IpDispatchRegisterOut regOut {};
+        if (!amdgpu::ip_dispatch_register_gpu(regIn, regOut)) {
+            setProperty("Garnet,IpDispatchStatus", regOut.statusLabel ? regOut.statusLabel : "failed");
+            RDNA4LOG("dev: v0.3.0 IP dispatch registration failed (%s) — failing closed",
+                     regOut.statusLabel ? regOut.statusLabel : "unknown");
+            return false;
+        }
+        engineHandle = regOut.handle;
+        bringup.v030IpOps = regOut.resolvedOps;
+        bringup.v030IpDispatchActive = true;
+        setProperty("Garnet,IpDispatchStatus", "active");
+        setProperty("Garnet,EngineInstanceSlot", static_cast<uint64_t>(regOut.handle.index), 32);
+        setProperty("Garnet,EngineGeneration", regOut.handle.generation, 64);
+        setProperty("Garnet,EngineCapabilities", regOut.capabilities, 64);
+        setProperty("Garnet,EngineActiveCount", static_cast<uint64_t>(regOut.activeCount), 32);
+        if (regOut.sku && regOut.sku->marketingName) {
+            setProperty("Garnet,EngineSkuName", regOut.sku->marketingName);
+        }
+        const auto *gfxOps = regOut.resolvedOps.get(garnet::v030::IpBlockKind::kGfx);
+        const auto *dcnOps = regOut.resolvedOps.get(garnet::v030::IpBlockKind::kDcn);
+        setProperty("Garnet,IpGfxBackend", (gfxOps && gfxOps->name) ? gfxOps->name : "none");
+        setProperty("Garnet,IpDcnBackend", (dcnOps && dcnOps->name) ? dcnOps->name : "none");
+    }
+
     if (amdgpu::bringup_ip_discovery(bringup) != kIOReturnSuccess) {
+        amdgpu::ip_dispatch_unregister_gpu(engineHandle);
+        bringup.v030IpDispatchActive = false;
+        bringup.v030IpOps = garnet::v030::ResolvedIpOps {};
         RDNA4LOG("dev: bringup_ip_discovery failed");
         return false;
     }
@@ -398,6 +459,9 @@ void GarnetDriver::runStages() {
     setProperty("Garnet,StageReached", static_cast<uint64_t>(bringup.reached), 32);
     setProperty("Garnet,StageReachedName", amdgpu::stage_name(bringup.reached));
     setProperty("Garnet,StageResult", static_cast<uint64_t>(kr), 32);
+    if (bringup.reached >= amdgpu::BringupStage::GMCInit) {
+        amdgpu::vram_slab_publish_ioreg(this, bringup.gmc);
+    }
     publishGfxOffProperties();
     if (kr != kIOReturnSuccess) {
         setProperty("Garnet,StageFailed", amdgpu::stage_name(bringup.failedAt));

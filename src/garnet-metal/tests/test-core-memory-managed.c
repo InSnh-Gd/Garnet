@@ -1918,6 +1918,98 @@ static void test_oom_wait_idle_bounded_fence_drain(void) {
     g_bd = NULL;
 }
 
+static void test_mlx_fullbar_vram_residency_policy(void) {
+    /* Env helper: default-ON, GARNET_MLX_VRAM_RESIDENCY=0 disables. */
+    assert(gm_mlx_vram_residency_env_enabled(NULL) == true);
+    assert(gm_mlx_vram_residency_env_enabled("") == true);
+    assert(gm_mlx_vram_residency_env_enabled("1") == true);
+    assert(gm_mlx_vram_residency_env_enabled("0") == false);
+
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Full-BAR non-WindowServer (16 GiB host-visible VRAM >= 1 GiB). */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    dev.bar = gm_vk_derive_bar_policy(16ull << 30, 16ull << 30, false);
+    /* Ensure host-visible VRAM heap reports >= 1 GiB in Vulkan mem_props. */
+    for (uint32_t i = 0u; i < dev.mem_props.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags fl = dev.mem_props.memoryTypes[i].propertyFlags;
+        if ((fl & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+            (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            dev.mem_props.memoryHeaps[dev.mem_props.memoryTypes[i].heapIndex].size = 16ull << 30;
+        }
+    }
+    assert(gm_vk_host_visible_vram_bytes(&dev) >= GM_MLX_FULL_BAR_MIN_BYTES);
+    assert(gm_mlx_vram_residency_active(&dev, true) == true);
+    assert(gm_mlx_vram_residency_active(&dev, false) == false);
+
+    /* Managed MTLHeap >= 64 KiB lands in Full-BAR BAR0 VRAM with GTT fallback when enabled. */
+    gm_heap_placement_t mg_vram = gm_heap_plan_placement_mlx(
+        &dev, 0ull, GM_STORAGE_MANAGED, GM_HEAP_AUTOMATIC, 128ull << 10, true);
+    assert(mg_vram.valid && mg_vram.use_device_local_vram && mg_vram.host_visible &&
+           mg_vram.fallback_mem_type >= 0);
+
+    /* GARNET_MLX_VRAM_RESIDENCY=0 kill-switch restores cached GTT for Managed MTLHeap. */
+    gm_heap_placement_t mg_off = gm_heap_plan_placement_mlx(
+        &dev, 0ull, GM_STORAGE_MANAGED, GM_HEAP_AUTOMATIC, 128ull << 10, false);
+    assert(mg_off.valid && !mg_off.use_device_local_vram && mg_off.host_visible);
+
+    /* Shared compute weight buffer >= 64 KiB lands in Full-BAR VRAM when MLX residency ON,
+     * while < 64 KiB stays in cached GTT pool and GARNET_MLX_VRAM_RESIDENCY=0 reverts 256 KiB to GTT. */
+    gm_shared_buf_plan_t sh_256k_on = gm_buffer_plan_shared_placement_mlx(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, 256ull << 10, GM_SHARED_VRAM_AUTO, true);
+    assert(sh_256k_on.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && sh_256k_on.allow_oom_fallback);
+
+    gm_shared_buf_plan_t sh_32k_on = gm_buffer_plan_shared_placement_mlx(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, 32ull << 10, GM_SHARED_VRAM_AUTO, true);
+    assert(sh_32k_on.strategy == GM_BUF_PLACE_POOL_GTT);
+
+    gm_shared_buf_plan_t sh_256k_off = gm_buffer_plan_shared_placement_mlx(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, 256ull << 10, GM_SHARED_VRAM_AUTO, false);
+    assert(sh_256k_off.strategy == GM_BUF_PLACE_POOL_GTT);
+
+    /* Staging/readback (GTT_PREFER_FALLBACK) stays cached GTT even with MLX residency ON. */
+    gm_shared_buf_plan_t stg_plan = gm_buffer_plan_shared_placement_mlx(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, 4ull << 20,
+        GM_SHARED_VRAM_GTT_PREFER_FALLBACK, true);
+    assert(stg_plan.strategy == GM_BUF_PLACE_POOL_GTT);
+
+    /* WindowServer MUST stay off MLX Full-BAR VRAM residency. */
+    dev.is_ws = true;
+    assert(gm_mlx_vram_residency_active(&dev, true) == false);
+    gm_heap_placement_t mg_ws = gm_heap_plan_placement_mlx(
+        &dev, 0ull, GM_STORAGE_MANAGED, GM_HEAP_AUTOMATIC, 64ull << 20, true);
+    assert(mg_ws.valid && !mg_ws.use_device_local_vram);
+    dev.is_ws = false;
+
+    /* Small-BAR (256 MiB host-visible VRAM < 1 GiB) MUST stay off MLX VRAM residency. */
+    dev.bar = gm_vk_derive_bar_policy(256ull << 20, 16ull << 30, false);
+    for (uint32_t i = 0u; i < dev.mem_props.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags fl = dev.mem_props.memoryTypes[i].propertyFlags;
+        if ((fl & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+            (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            dev.mem_props.memoryHeaps[dev.mem_props.memoryTypes[i].heapIndex].size = 256ull << 20;
+        }
+    }
+    assert(gm_vk_host_visible_vram_bytes(&dev) < GM_MLX_FULL_BAR_MIN_BYTES);
+    assert(gm_mlx_vram_residency_active(&dev, true) == false);
+    gm_heap_placement_t mg_sbar = gm_heap_plan_placement_mlx(
+        &dev, 0ull, GM_STORAGE_MANAGED, GM_HEAP_AUTOMATIC, 64ull << 20, true);
+    assert(mg_sbar.valid && !mg_sbar.use_device_local_vram);
+    gm_shared_buf_plan_t sh_sbar = gm_buffer_plan_shared_placement_mlx(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, 256ull << 10, GM_SHARED_VRAM_AUTO, true);
+    assert(sh_sbar.strategy == GM_BUF_PLACE_POOL_GTT);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 static void test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
@@ -2027,6 +2119,7 @@ int main(void) {
     test_managed_adaptive_readonly_compute_skip();
     test_azero_drain_deadline_helpers();
     test_oom_wait_idle_bounded_fence_drain();
+    test_mlx_fullbar_vram_residency_policy();
     test_encode_cb_retire_serial_abandoned_reap_and_bar0_flush();
     puts("PASS test-core-memory-managed");
     return 0;

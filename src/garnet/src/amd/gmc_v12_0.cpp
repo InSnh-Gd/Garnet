@@ -19,6 +19,7 @@
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
 #include "garnet_dma_mapper.h"
+#include "garnet_vram_slab.hpp"
 #include "rebar_pure.h"
 
 namespace amdgpu {
@@ -202,6 +203,7 @@ gmc_vram_alloc_init(DeviceContext &dev, GMCContext &gmc)
             (unsigned long long)visBaseMc,
             (unsigned long long)(gmc.vram_hi_size >> 20),
             (unsigned long long)gmc.vram_hi_base);
+    vram_slab_init(dev, gmc);
     return kIOReturnSuccess;
 }
 
@@ -394,6 +396,7 @@ gmc_alloc_resources(const DeviceContext &dev, GMCContext &gmc)
 void
 gmc_release_resources(GMCContext &gmc)
 {
+    vram_slab_destroy(gmc);
     sysmem_free(gmc.dummy_page);
     gmc.dummy_page_bus          = 0ull;
     gmc.gart_pt_vram_offset     = 0ull;

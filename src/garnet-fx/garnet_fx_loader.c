@@ -19,7 +19,12 @@ static bool garnet_fx_ops_valid(const garnet_fx_provider_t *ops, uint32_t max_ab
                max_abi >= GARNET_FX_PROVIDER_ABI_VERSION_2) {
         header_ok = ops->struct_size == sizeof(*ops);
     }
+    const bool denoised_cap_ok =
+        ops->abi_version < GARNET_FX_PROVIDER_ABI_VERSION_2 ||
+        !(ops->provider_capabilities & GARNET_FX_PROV_CAP_DENOISED_UPSCALER) ||
+        (ops->create_denoised_upscaler != NULL && ops->encode_denoised_upscaler != NULL);
     return header_ok &&
+           denoised_cap_ok &&
            ops->destroy &&
            (ops->create_temporal_upscaler || ops->create_denoised_upscaler || ops->create_frame_interpolator) &&
            (!!ops->create_temporal_upscaler == !!ops->encode_temporal_upscaler) &&

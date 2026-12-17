@@ -107,20 +107,28 @@ mkdir -p "$OUT"
 if [ "$PGO_MODE" = "generate" ]; then
     mkdir -p "$PGO_DIR/profraw"
 fi
-[ -f "$SRC/crates/garnetxlate/garnetxlate.h" ] || \
-    dep_fail "ABI v4 metal2vulkan checkout required (missing crates/garnetxlate/garnetxlate.h under $SRC; ABI v3 is removed)"
+M2VRT_CRATE="garnet-m2vrt"
+M2VRT_LIB_NAME="libgarnet_m2vrt.dylib"
+GUARD_ABI="m2vrt"
+if [ ! -f "$SRC/crates/garnet-m2vrt/garnet_m2vrt.h" ]; then
+    [ -f "$SRC/crates/garnetxlate/garnetxlate.h" ] || \
+        dep_fail "garnet-m2vrt checkout required (missing crates/garnet-m2vrt/garnet_m2vrt.h under $SRC)"
+    M2VRT_CRATE="garnetxlate"
+    M2VRT_LIB_NAME="libgarnetxlate.dylib"
+    GUARD_ABI="4"
+fi
 rustc_ver=$(rustc --version | awk '{print $2}')
 rustc_maj=${rustc_ver%%.*}
 rustc_rest=${rustc_ver#*.}
 rustc_min=${rustc_rest%%.*}
 if [ "${rustc_maj:-0}" -lt 1 ] || { [ "${rustc_maj:-0}" -eq 1 ] && [ "${rustc_min:-0}" -lt 98 ]; }; then
-    dep_fail "ABI v4 metal2vulkan requires stable rustc >= 1.98 (found ${rustc_ver:-unknown})"
+    dep_fail "metal2vulkan requires stable rustc >= 1.98 (found ${rustc_ver:-unknown})"
 fi
 
 orig_pwd=$(pwd)
 cd "$SRC"
 if [ -n "$CARGO_CGU" ]; then
-    garnet_opt_run_timed libgarnetxlate.dylib env \
+    garnet_opt_run_timed "$M2VRT_LIB_NAME" env \
         RUSTC_WRAPPER= \
         CARGO_TARGET_DIR="$OUT/target" \
         MACOSX_DEPLOYMENT_TARGET=12.0 \
@@ -128,22 +136,22 @@ if [ -n "$CARGO_CGU" ]; then
         CARGO_PROFILE_RELEASE_LTO="$CARGO_LTO" \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$CARGO_CGU" \
         CARGO_PROFILE_RELEASE_PANIC="$CARGO_PANIC" \
-        cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
+        cargo build --release -p "$M2VRT_CRATE" --target x86_64-apple-darwin >&2
 else
-    garnet_opt_run_timed libgarnetxlate.dylib env \
+    garnet_opt_run_timed "$M2VRT_LIB_NAME" env \
         RUSTC_WRAPPER= \
         CARGO_TARGET_DIR="$OUT/target" \
         MACOSX_DEPLOYMENT_TARGET=12.0 \
         CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="$TARGET_RUSTFLAGS" \
         CARGO_PROFILE_RELEASE_LTO="$CARGO_LTO" \
         CARGO_PROFILE_RELEASE_PANIC="$CARGO_PANIC" \
-        cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
+        cargo build --release -p "$M2VRT_CRATE" --target x86_64-apple-darwin >&2
 fi
 cd "$orig_pwd"
-LIB="$OUT/target/x86_64-apple-darwin/release/libgarnetxlate.dylib"
+LIB="$OUT/target/x86_64-apple-darwin/release/$M2VRT_LIB_NAME"
 [ "$(lipo -archs "$LIB")" = x86_64 ] || dep_fail "$LIB is not thin x86_64"
-install_name_tool -id @rpath/libgarnetxlate.dylib "$LIB"
+install_name_tool -id "@rpath/$M2VRT_LIB_NAME" "$LIB"
 dep_write_rev "$LIB" metal2vulkan
-bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$LIB"
-garnet_opt_report_binary libgarnetxlate.dylib "$LIB" "$LTO_MODE" "$PGO_MODE"
+bash "$repo/tools/rdna4/xlate-guard.sh" verify --abi "$GUARD_ABI" "$repo" "$LIB"
+garnet_opt_report_binary "$M2VRT_LIB_NAME" "$LIB" "$LTO_MODE" "$PGO_MODE"
 echo "$LIB"

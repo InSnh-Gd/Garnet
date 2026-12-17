@@ -625,7 +625,10 @@ GARNET_INTERNAL BOOL rdna4_vs_cache_has_iosurface(uint32_t iosId) {
 }
 
 GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym) {
-    if (!tex || !tex->_ios || tex->_iosPlane > 0u || tex->_ioAccelSharedVram || !RDNA4R.ok) return NO;
+    /* _disp display swapchain surfaces never enter g_vsCache (retired in 0.3.0):
+     * unified GarnetDisplayPipe ioaccel_vram handles zero-copy GFX12 SW_64KB_2D + Inline DCC
+     * scanout, and non-ioaccel fallback uses generic host_import CPU staging directly. */
+    if (!tex || !tex->_ios || tex->_iosPlane > 0u || tex->_ioAccelSharedVram || tex->_disp || !RDNA4R.ok) return NO;
     if (!gm_surface_ensure_init()) return NO;
 
     const uint64_t nowNs = rdna4_now();
@@ -674,7 +677,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             if (wantShaderWrite && !cachedHasStorage) {
                 /* Fail closed to host_import when caller requests ShaderWrite on a non-storage slot;
                  * keep needs_read_barrier armed since this wrapper was not attached. */
-                rdna4_vs_flush_one(vsId);
+                (void)gm_vs_cache_flush_one(&g_vsCache, vsId, gm_surface_flush_cb, NULL);
                 gm_vs_cache_put(&g_vsCache, vsId);
                 return NO;
             }
@@ -697,40 +700,6 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
                     gm_vs_cache_clear_read_barrier(&g_vsCache, vsId, cachedWriteGen);
                 }
             }
-            return YES;
-        }
-    }
-
-    /* Class 1 WindowServer display swapchain surfaces (_disp) bind persistently in VRAM
-     * (default ON unless GARNET_WS_VRAM_SURF=0 or /private/tmp/garnet-no-vram-surf),
-     * keeping coherent VRAM pixels + DCC with zero DRAM round-trips. */
-    if (tex->_disp && wantWrite && tex->_pf != MTLPixelFormatA8Unorm && vsAllowed) {
-        bool isNew = false;
-        VkImageLayout cachedLay = VK_IMAGE_LAYOUT_UNDEFINED;
-        VkImageUsageFlags slotUsage = 0u;
-        VkImageCreateFlags slotFlags = 0u;
-        bool slotHasStorage = false;
-        VkResult dr = gm_vs_cache_bind_display_owned_ex(&g_vsCache, tex->_iosId,
-                                                        (uint32_t)tex->_w, (uint32_t)tex->_h,
-                                                        (uint32_t)tex->_pf, nowNs,
-                                                        wantShaderWrite ? true : false,
-                                                        (void *)CFRetain(tex->_ios), gm_imp_cf_release,
-                                                        &optImg, &vsId, &isNew, &cachedLay,
-                                                        &slotUsage, &slotFlags, &slotHasStorage);
-        if (dr == VK_SUCCESS && vsId != 0ull && optImg != VK_NULL_HANDLE) {
-            if (isNew || !gm_vs_cache_seed_matches(&g_vsCache, vsId, curSeed)) {
-                if (!gm_surface_upload_ios_to_opt(tex, optImg, initLay)) {
-                    gm_vs_cache_put(&g_vsCache, vsId);
-                    return NO;
-                }
-                gm_vs_cache_set_layout(&g_vsCache, vsId, initLay);
-                gm_vs_cache_set_seed(&g_vsCache, vsId, curSeed, false, nowNs);
-                cachedLay = initLay;
-            } else if (cachedLay == VK_IMAGE_LAYOUT_UNDEFINED) {
-                cachedLay = initLay;
-            }
-            gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
-                                      slotUsage, slotFlags, slotHasStorage ? YES : NO);
             return YES;
         }
     }
@@ -854,11 +823,6 @@ GARNET_INTERNAL void rdna4_vs_note_barrier(RDNA4Texture *tex, VkImageLayout layo
 GARNET_INTERNAL void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed) {
     if (!vsId || !gm_surface_ensure_init()) return;
     gm_vs_cache_set_seed(&g_vsCache, vsId, seed, true, rdna4_now());
-}
-
-GARNET_INTERNAL void rdna4_vs_flush_one(uint64_t vsId) {
-    if (!vsId || !gm_surface_ensure_init()) return;
-    (void)gm_vs_cache_flush_one(&g_vsCache, vsId, gm_surface_flush_cb, NULL);
 }
 
 GARNET_INTERNAL void rdna4_vs_put(uint64_t vsId) {

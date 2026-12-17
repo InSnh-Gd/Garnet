@@ -602,7 +602,6 @@ inline bool submit_expects_direct_vram_flip(E &e, uint64_t pipe, uint64_t surf, 
                                             VramFlipFmtSpec *outFmt = nullptr,
                                             uint32_t *outPitchPx = nullptr,
                                             DispPipeHwFlow *outHw = nullptr) {
-    if (!e.vram_flip_on()) return false;
     uint64_t sw = 0ull, sh = 0ull, sbpr = 0ull, base = 0ull;
     uint16_t bpe16 = 0u, rw = 0u, rh = 0u;
     uint32_t fmt = 0u, planes = 0u;
@@ -798,7 +797,10 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
 
     bool pipeHdr10 = false;
     bool queriedHw = false;
-    if (e.vram_flip_on()) {
+    // Unified DisplayPipe zero-copy VRAM flip hot path (unconditional on 0.3.0).
+    // Falls through to the recovery rail below only when prober fails, no BO
+    // exists, format/geometry mismatches, or VBL is unarmed.
+    {
         const int slotIdx = e.flip_slot(pipe);
         bool needPoll = false;
         uint32_t pollHubps[kMaxSlotHubps] { 0u, 0u };
@@ -834,7 +836,6 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         pipeHdr10 = gotHw && hw.hdr10Active;
 
         VramFlipIn vin {};
-        vin.enabled       = true;
         vin.hasBo         = gotBo;
         vin.vramValid     = bo.vramValid;
         vin.writeGen      = bo.writeGen;
@@ -1094,14 +1095,16 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         mdc_release(e.mdc(), ci);
         return kPfNoScratch;
     }
+    // Recovery rail: unified chunked SysMem -> BAR0 copy (works for any width
+    // without a 16 KiB single-row HiDPI ceiling; never executes on the VRAM-flip hot path).
     const bool isRgha = (copyOp == kCopyRghaToBgra || copyOp == kCopyRghaToL10r ||
                          copyOp == kCopyRghaToL10rPq);
-    const uint64_t row = s.sw * 4ull;
+    const uint64_t srcBpe = isRgha ? 8ull : 4ull;
     uint32_t reason = kPfCopied;
-    if (!buf || (!isRgha && cap < row) || (isRgha && cap < 8u)) {
+    if (!buf || cap < srcBpe) {
         reason = kPfNoScratch;
-    } else if (isRgha) {
-        const uint64_t maxChunkPx = static_cast<uint64_t>(cap) / 8ull;
+    } else {
+        const uint64_t maxChunkPx = static_cast<uint64_t>(cap) / srcBpe;
         for (uint64_t y = 0ull; y < s.sh && reason == kPfCopied; ++y) {
             for (uint64_t x = 0ull; x < s.sw; ) {
                 const uint64_t chunkPx = ((s.sw - x) < maxChunkPx) ? (s.sw - x) : maxChunkPx;
@@ -1109,11 +1112,15 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                     reason = kPfTransition;
                     break;
                 }
-                if (!e.src_read(md, y * s.sbpr + x * 8ull, buf, chunkPx * 8ull)) {
+                if (!e.src_read(md, y * s.sbpr + x * srcBpe, buf, chunkPx * srcBpe)) {
                     reason = kPfSrcRead;
                     break;
                 }
-                convert_rgha_chunk_inplace(buf, chunkPx, copyOp);
+                if (isRgha) {
+                    convert_rgha_chunk_inplace(buf, chunkPx, copyOp);
+                } else if (copyOp != kCopyRaw) {
+                    convert_row_inplace(buf, chunkPx, copyOp);
+                }
                 if (e.transition_busy(pipe)) {
                     reason = kPfTransition;
                     break;
@@ -1125,29 +1132,6 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 *bytesOut += chunkPx * 4ull;
                 x += chunkPx;
             }
-        }
-    } else {
-        for (uint64_t y = 0ull; y < s.sh; ++y) {
-            if (e.transition_busy(pipe)) {
-                reason = kPfTransition;
-                break;
-            }
-            if (!e.src_read(md, y * s.sbpr, buf, row)) {
-                reason = kPfSrcRead;
-                break;
-            }
-            if (copyOp != kCopyRaw) {
-                convert_row_inplace(buf, s.sw, copyOp);
-            }
-            if (e.transition_busy(pipe)) {
-                reason = kPfTransition;
-                break;
-            }
-            if (!e.console_write(pipe, y * c.stride, buf, row)) {
-                reason = kPfDstWrite;
-                break;
-            }
-            *bytesOut += row;
         }
     }
     e.scratch_release();
@@ -1283,9 +1267,8 @@ inline int init_fb_flow(E &e, uint64_t pipe, uint64_t res, uint64_t *ret) {
 
 template <class E>
 inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
-    if (!e.vram_flip_on()) return iscomplete_result();
     const int slotIdx = e.flip_slot(pipe);
-    if (slotIdx < 0) return iscomplete_result();
+    if (slotIdx < 0) return 1ull;
 
     bool needPoll = false;
     uint32_t hubps[kMaxSlotHubps] { 0u, 0u };
@@ -1300,7 +1283,7 @@ inline uint64_t iscomplete_flow(E &e, uint64_t pipe, uint64_t txn) {
     expMc    = sl0.pendingMc;
     e.flip_unlock();
 
-    if (!needPoll) return iscomplete_result();
+    if (!needPoll) return 1ull;
 
     bool hwLatched = false;
     uint64_t earliestMc = 0ull;

@@ -46,6 +46,7 @@ typedef enum {
     GM_SDMA_REASON_UNALIGNED       = 6,
     GM_SDMA_REASON_HOST_ONLY       = 7,
     GM_SDMA_REASON_OVERLAP         = 8,
+    GM_SDMA_REASON_UNSUPPORTED_IMG = 9,
 } gm_sdma_blit_reason_t;
 
 typedef struct {
@@ -119,6 +120,81 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
                                       VkSemaphore wait_sem, uint64_t wait_val,
                                       VkSemaphore signal_sem, uint64_t signal_val,
                                       VkFence fence);
+
+/* ---- Async Buffer <-> Texture Transfer Routing & Timeline Handoff ---- */
+
+typedef enum {
+    GM_SDMA_DIR_BUF_TO_TEX = 0,
+    GM_SDMA_DIR_TEX_TO_BUF = 1,
+} gm_sdma_buf_tex_dir_t;
+
+typedef struct {
+    gm_sdma_buf_tex_dir_t dir;
+    VkBuffer              buf;
+    uint64_t              buf_off;
+    uint64_t              buf_len;
+    uint64_t              bytes_per_row;
+    uint64_t              bytes_per_image;
+    VkImage               img;
+    VkImageLayout         img_layout;
+    VkImageAspectFlags    aspect_mask;
+    uint32_t              mip_level;
+    uint32_t              array_slice;
+    int32_t               origin_x;
+    int32_t               origin_y;
+    int32_t               origin_z;
+    uint32_t              width;
+    uint32_t              height;
+    uint32_t              depth;
+    uint32_t              bpp;          /* Bytes per pixel (or compressed block) */
+    uint32_t              block_dim;    /* 1 for uncompressed, 4 for BC/ASTC */
+    uint32_t              sample_count; /* 1 for single-sampled */
+    bool                  is_3d;
+    bool                  is_depth_stencil;
+    bool                  dst_read_only;
+    bool                  host_only;
+} gm_sdma_buf_tex_req_t;
+
+typedef struct {
+    gm_sdma_blit_route_t  route;
+    gm_sdma_blit_reason_t reason;
+    int                   err_code;
+    uint64_t              total_bytes;
+    uint64_t              row_stride_bytes;
+    uint64_t              slice_stride_bytes;
+    uint32_t              rows_per_chunk;
+    uint64_t              segment_count;
+    bool                  needs_timeline_handoff;
+} gm_sdma_buf_tex_plan_t;
+
+typedef int (*gm_sdma_async_buf_tex_fn)(void *ctx,
+                                        const gm_sdma_buf_tex_req_t *req,
+                                        const VkBufferImageCopy *region,
+                                        uint64_t seg_index,
+                                        uint64_t seg_total);
+
+/* Pure deterministic routing & chunk planner for >= 1 MiB Buffer <-> Texture copies. */
+gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps,
+                                                 const gm_sdma_buf_tex_req_t *req);
+
+/* Record or submit a Buffer <-> Texture copy with optional async segment callback. */
+bool gm_sdma_blit_record_buf_tex(gm_vk_device_t *vkd,
+                                 gm_cb_state_t *cb,
+                                 VkCommandBuffer cmd,
+                                 const gm_sdma_blit_caps_t *caps,
+                                 const gm_sdma_buf_tex_req_t *req,
+                                 gm_sdma_async_buf_tex_fn async_fn,
+                                 void *async_ctx,
+                                 gm_sdma_blit_stats_t *stats_out,
+                                 gm_sdma_buf_tex_plan_t *plan_out);
+
+/* Submit an async Buffer <-> Texture transfer CB with strict timeline-semaphore handoff. */
+VkResult gm_sdma_blit_submit_buf_tex_handoff(gm_vk_device_t *vkd,
+                                             VkCommandBuffer transfer_cmd,
+                                             VkSemaphore timeline_sem,
+                                             uint64_t wait_val,
+                                             uint64_t signal_val,
+                                             VkFence fence);
 
 #ifdef __cplusplus
 }

@@ -549,14 +549,8 @@ static bool video_allowed_internal(bool forceRefresh) {
     const int primary = garnet_vt_probe_path_checked(
         GM_PATH_KILL_PRIMARY, garnet_vt_darwin_sandbox_check, NULL,
         garnet_vt_darwin_stat_cb, &status, &primaryError);
-    int legacy = -1, legacyError = ENOENT;
-    if (garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT) {
-        legacy = garnet_vt_probe_path_checked(
-            GM_PATH_KILL_LEGACY, garnet_vt_darwin_sandbox_check, NULL,
-            garnet_vt_darwin_stat_cb, &status, &legacyError);
-    }
-    const gm_kill_state_t killState = garnet_vt_kill_state_pair(primary, primaryError, legacy, legacyError, NULL);
-    const int killErr = garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT ? legacyError : primaryError;
+    const gm_kill_state_t killState = garnet_vt_kill_state(primary, primaryError);
+    const int killErr = primaryError;
     if (killState == GM_KILL_PRESENT) return false;
 
     char identifier[512] = {0};

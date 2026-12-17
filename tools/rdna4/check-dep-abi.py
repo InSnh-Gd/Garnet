@@ -328,13 +328,37 @@ def check_xlate_v5(header, layouts):
     compare("translator v5 layout", local_v5, {local_name: remote_v5.get(name) for name, local_name in v5_only.items()})
 
 
+def check_m2vrt(root):
+    remote_hdr = root / "crates/garnet-m2vrt/garnet_m2vrt.h"
+    local_hdr = METAL / "garnet_m2vrt.h"
+    loader_hdr = METAL / "garnet_m2vrt_loader.h"
+    if not local_hdr.is_file():
+        raise ValueError(f"missing vendored {local_hdr}")
+    if remote_hdr.read_bytes() != local_hdr.read_bytes():
+        raise ValueError("garnet_m2vrt.h drift: src/garnet-metal/garnet_m2vrt.h != crates/garnet-m2vrt/garnet_m2vrt.h")
+    remote_code = code(remote_hdr)
+    exported = set(re.findall(r"\b(gm2vrt_[A-Za-z0-9_]+)\s*\(", remote_code))
+    if not exported:
+        raise ValueError("no gm2vrt_* prototypes found in crates/garnet-m2vrt/garnet_m2vrt.h")
+    if loader_hdr.is_file():
+        loader_syms = set(re.findall(r'"(gm2vrt_[A-Za-z0-9_]+)"', loader_hdr.read_text(encoding="utf-8")))
+        missing = exported - loader_syms
+        extra = loader_syms - exported
+        if missing:
+            raise ValueError(f"garnet_m2vrt_loader.h missing dlsym bindings: {', '.join(sorted(missing))}")
+        if extra:
+            raise ValueError(f"garnet_m2vrt_loader.h binds unknown gm2vrt symbols: {', '.join(sorted(extra))}")
+
+
 def check_xlate(root):
-    if (root / "crates/garnetxlate/garnetxlate.h").is_file():
+    if (root / "crates/garnet-m2vrt/garnet_m2vrt.h").is_file():
+        check_m2vrt(root)
+    elif (root / "crates/garnetxlate/garnetxlate.h").is_file() and (METAL / "garnet_xlate_v4.h").is_file():
         check_xlate_v4(root)
     elif (root / "garnetxlate/garnetxlate.h").is_file():
-        raise ValueError(f"legacy ABI v3 checkout ({root}/garnetxlate/garnetxlate.h) is removed; ABI v4 crates/garnetxlate/garnetxlate.h required")
+        raise ValueError(f"legacy ABI v3 checkout ({root}/garnetxlate/garnetxlate.h) is removed; crates/garnet-m2vrt/garnet_m2vrt.h required")
     else:
-        raise ValueError(f"missing ABI v4 crates/garnetxlate/garnetxlate.h under {root}")
+        raise ValueError(f"missing crates/garnet-m2vrt/garnet_m2vrt.h under {root}")
 
 
 def main():

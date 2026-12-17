@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: MIT
 #
 # Build thin x86_64 macOS OpenGL 4.6 / GLES 3.2 Zink runtime artifacts:
+#   - GarnetZinkGLDriver.bundle (org.garnet.GarnetZinkGLDriver, Full-SIP + AMFIAnchor bundle
+#     staged under /Library/GPUBundles/GarnetZinkGLDriver.bundle with Contents/MacOS/GarnetZinkGLDriver
+#     and Contents/Resources/{libgallium-*.dylib,libEGL.1.dylib,libGLESv2.2.dylib,libglfw.3.dylib})
 #   - libgallium-<mesa-version>.dylib (Zink-only, zero LLVM, rpath /Library/Vulkan/lib)
 #   - libEGL.1.dylib (+ libEGL.dylib symlink, _EGL_PLATFORM_MACOS)
 #   - libGLESv2.2.dylib (+ libGLESv2.dylib symlink)
-#   - libGLzink.dylib (OSMesaGetProcAddress shim for LWJGL 3 + denylist fallback)
+#   - libGLzink.dylib (OSMesaGetProcAddress shim for LWJGL 3 + whitelist-default routing)
 #   - libglfw.3.dylib (+ libglfw.dylib symlink, GLFW 3.4 + desktop-GL-over-EGL patch)
 #   - garnet-gl-test (offscreen + onscreen OpenGL 4.6 Core self-test)
 #
@@ -147,7 +150,7 @@ strip_foreign_rpaths() {
     while IFS= read -r rpath; do
         [ -n "$rpath" ] || continue
         case "$rpath" in
-            /Library/Vulkan/lib|/Library/Vulkan/gl|@loader_path) ;;
+            /Library/Vulkan/lib|/Library/Vulkan/gl|@loader_path|@loader_path/../Resources) ;;
             *) install_name_tool -delete_rpath "$rpath" "$bin" ;;
         esac
     done < <(otool -l "$bin" | awk '
@@ -227,6 +230,49 @@ sign_artifact() {
     esac
 }
 
+sign_bundle() {
+    local bundle=$1
+    local dylib
+    case "$SIGN" in
+        1)
+            bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$bundle"
+            if command -v codesign >/dev/null 2>&1; then
+                codesign --verify --deep --strict "$bundle" >/dev/null \
+                    || dep_fail "codesign deep-strict verify failed for CA-signed $bundle"
+            fi
+            ;;
+        0)
+            if [ "$AD_HOC_SIGN" = 1 ] && command -v codesign >/dev/null 2>&1; then
+                while IFS= read -r -d '' dylib; do
+                    codesign --force -s - "$dylib" >/dev/null 2>&1 \
+                        || dep_fail "ad-hoc codesign failed for $dylib"
+                done < <(LC_ALL=C find "$bundle/Contents/Resources" -maxdepth 1 -type f -name '*.dylib' -print0)
+                codesign --force --deep -s - "$bundle" >/dev/null 2>&1 \
+                    || dep_fail "ad-hoc codesign failed for $bundle"
+                codesign --verify --deep --strict "$bundle" >/dev/null \
+                    || dep_fail "codesign deep-strict verify failed for $bundle"
+            fi
+            ;;
+        *)
+            dep_fail "invalid SIGN value '$SIGN' (expected 0 or 1)"
+            ;;
+    esac
+}
+
+resolve_bundle_version() {
+    local vfile="$repo/VERSION.json"
+    if [ -f "$vfile" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$vfile" <<'PY' 2>/dev/null || printf '0.3.0\n'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+sv = doc.get("semver") or {}
+print(f"{sv.get('major', 0)}.{sv.get('minor', 3)}.{sv.get('patch', 0)}")
+PY
+    else
+        printf '0.3.0\n'
+    fi
+}
 # ---------------------------------------------------------------------------
 # 1. Build Mesa 27 Zink-only Gallium + macOS EGL + GLESv2
 # ---------------------------------------------------------------------------
@@ -271,6 +317,7 @@ ninja -C "$MESA_BUILD" -j "$JOBS" \
     "$GLES2_REL" >&2
 
 mkdir -p "$OUT_DIR"
+rm -rf "$OUT_DIR/GarnetZinkGLDriver.bundle"
 rm -f "$OUT_DIR/$GALLIUM_NAME" \
       "$OUT_DIR/libEGL.1.dylib" "$OUT_DIR/libEGL.dylib" \
       "$OUT_DIR/libGLESv2.2.dylib" "$OUT_DIR/libGLESv2.dylib" \
@@ -371,7 +418,76 @@ ln -s "libglfw.3.dylib" "$OUT_DIR/libglfw.dylib"
 chmod 755 "$OUT_DIR/garnet-gl-test"
 
 # ---------------------------------------------------------------------------
-# 5. Audit Mach-O dependencies, exports, and sign every binary
+# 5. Package GarnetZinkGLDriver.bundle (Full-SIP + AMFIAnchor bundle layout)
+# ---------------------------------------------------------------------------
+BUNDLE_DIR="$OUT_DIR/GarnetZinkGLDriver.bundle"
+BUNDLE_EXEC="$BUNDLE_DIR/Contents/MacOS/GarnetZinkGLDriver"
+BUNDLE_RES="$BUNDLE_DIR/Contents/Resources"
+BUNDLE_VER=$(resolve_bundle_version)
+
+mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_RES"
+chmod 755 "$BUNDLE_DIR" "$BUNDLE_DIR/Contents" "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_RES"
+
+cat > "$BUNDLE_DIR/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>GarnetZinkGLDriver</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.garnet.GarnetZinkGLDriver</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>GarnetZinkGLDriver</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>${BUNDLE_VER}</string>
+	<key>CFBundleVersion</key>
+	<string>${BUNDLE_VER}</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>${MIN_MACOS}</string>
+</dict>
+</plist>
+EOF
+chmod 644 "$BUNDLE_DIR/Contents/Info.plist"
+
+# Stage regular dylib files inside Contents/Resources (zero symlinks inside bundle).
+for res_lib in "$GALLIUM_NAME" libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib; do
+    cp -f "$OUT_DIR/$res_lib" "$BUNDLE_RES/$res_lib"
+    chmod 755 "$BUNDLE_RES/$res_lib"
+    strip_foreign_rpaths "$BUNDLE_RES/$res_lib"
+    ensure_rpath "$BUNDLE_RES/$res_lib" "@loader_path"
+    ensure_rpath "$BUNDLE_RES/$res_lib" "/Library/Vulkan/lib"
+done
+
+"$CC_BIN" -arch x86_64 "-mmacosx-version-min=$MIN_MACOS" -O2 -std=c11 \
+    -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib \
+    "$repo/src/garnet-gl/libGLzink.c" \
+    "$repo/src/garnet-gl/garnet_gl_denylist.c" \
+    "$BUNDLE_RES/libEGL.1.dylib" \
+    -framework CoreFoundation \
+    -install_name "@loader_path/GarnetZinkGLDriver" \
+    -compatibility_version 1.0.0 \
+    -current_version 1.0.0 \
+    -Wl,-rpath,@loader_path/../Resources \
+    -Wl,-rpath,/Library/Vulkan/lib \
+    -o "$BUNDLE_EXEC" >&2
+chmod 755 "$BUNDLE_EXEC"
+old_egl=$(otool -L "$BUNDLE_EXEC" | awk '/libEGL\.1\.dylib/ { print $1; exit }')
+if [ -n "$old_egl" ] && [ "$old_egl" != "@loader_path/../Resources/libEGL.1.dylib" ]; then
+    install_name_tool -change "$old_egl" "@loader_path/../Resources/libEGL.1.dylib" "$BUNDLE_EXEC"
+fi
+strip_foreign_rpaths "$BUNDLE_EXEC"
+ensure_rpath "$BUNDLE_EXEC" "@loader_path/../Resources"
+ensure_rpath "$BUNDLE_EXEC" "/Library/Vulkan/lib"
+
+# ---------------------------------------------------------------------------
+# 6. Audit Mach-O dependencies, exports, bundle layout, and sign every artifact
 # ---------------------------------------------------------------------------
 verify_macho_clean "$OUT_DIR/$GALLIUM_NAME" "@loader_path/$GALLIUM_NAME"
 verify_macho_clean "$OUT_DIR/libEGL.1.dylib" "@loader_path/libEGL.1.dylib"
@@ -380,14 +496,31 @@ verify_macho_clean "$OUT_DIR/libGLzink.dylib" "@loader_path/libGLzink.dylib"
 verify_macho_clean "$OUT_DIR/libglfw.3.dylib" "@loader_path/libglfw.3.dylib"
 verify_macho_clean "$OUT_DIR/garnet-gl-test" ""
 
-otool -l "$OUT_DIR/$GALLIUM_NAME" | awk '
-    /cmd LC_RPATH/ { in_rpath = 1; next }
-    in_rpath && /^[[:space:]]*path / {
-        if ($2 == "/Library/Vulkan/lib") found = 1
-        in_rpath = 0
-    }
-    END { exit !found }
-' || dep_fail "$GALLIUM_NAME missing LC_RPATH /Library/Vulkan/lib"
+verify_macho_clean "$BUNDLE_EXEC" "@loader_path/GarnetZinkGLDriver"
+verify_macho_clean "$BUNDLE_RES/$GALLIUM_NAME" "@loader_path/$GALLIUM_NAME"
+verify_macho_clean "$BUNDLE_RES/libEGL.1.dylib" "@loader_path/libEGL.1.dylib"
+verify_macho_clean "$BUNDLE_RES/libGLESv2.2.dylib" "@loader_path/libGLESv2.2.dylib"
+verify_macho_clean "$BUNDLE_RES/libglfw.3.dylib" "@loader_path/libglfw.3.dylib"
+
+bundle_links=$(find "$BUNDLE_DIR" -type l -print)
+[ -z "$bundle_links" ] || dep_fail "GarnetZinkGLDriver.bundle must not contain symlinks: $bundle_links"
+
+for rpath_check in \
+    "$OUT_DIR/$GALLIUM_NAME:/Library/Vulkan/lib" \
+    "$BUNDLE_RES/$GALLIUM_NAME:/Library/Vulkan/lib" \
+    "$BUNDLE_EXEC:@loader_path/../Resources" \
+    "$BUNDLE_EXEC:/Library/Vulkan/lib"; do
+    bin_path=${rpath_check%%:*}
+    want_rpath=${rpath_check#*:}
+    otool -l "$bin_path" | awk -v want="$want_rpath" '
+        /cmd LC_RPATH/ { in_rpath = 1; next }
+        in_rpath && /^[[:space:]]*path / {
+            if ($2 == want) found = 1
+            in_rpath = 0
+        }
+        END { exit !found }
+    ' || dep_fail "$bin_path missing LC_RPATH $want_rpath"
+done
 
 dep_check_exports "$OUT_DIR/libEGL.1.dylib" \
     eglGetProcAddress \
@@ -396,6 +529,9 @@ dep_check_exports "$OUT_DIR/libEGL.1.dylib" \
     eglSwapBuffers
 
 dep_check_exports "$OUT_DIR/libGLzink.dylib" \
+    OSMesaGetProcAddress
+
+dep_check_exports "$BUNDLE_EXEC" \
     OSMesaGetProcAddress
 
 dep_check_exports "$OUT_DIR/libGLESv2.2.dylib" \
@@ -416,6 +552,8 @@ for bin in \
     sign_artifact "$bin"
 done
 
+sign_bundle "$BUNDLE_DIR"
+
 (
     cd "$OUT_DIR"
     shasum -a 256 \
@@ -424,8 +562,15 @@ done
         libGLESv2.2.dylib \
         libGLzink.dylib \
         libglfw.3.dylib \
-        garnet-gl-test > MANIFEST.sha256
+        garnet-gl-test \
+        GarnetZinkGLDriver.bundle/Contents/Info.plist \
+        GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver \
+        "GarnetZinkGLDriver.bundle/Contents/Resources/$GALLIUM_NAME" \
+        GarnetZinkGLDriver.bundle/Contents/Resources/libEGL.1.dylib \
+        GarnetZinkGLDriver.bundle/Contents/Resources/libGLESv2.2.dylib \
+        GarnetZinkGLDriver.bundle/Contents/Resources/libglfw.3.dylib > MANIFEST.sha256
 )
 
 printf 'ZINK_GL_OUT=%s\n' "$OUT_DIR"
+printf 'ZINK_GL_BUNDLE=%s\n' "$BUNDLE_DIR"
 printf 'MANIFEST=%s/MANIFEST.sha256\n' "$OUT_DIR"

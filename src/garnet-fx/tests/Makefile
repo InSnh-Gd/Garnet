@@ -10,7 +10,7 @@ SHARED := -shared
 LDLIBS := -ldl
 endif
 
-FIXTURES := valid denoised legacy-v1 wrong-version wrong-size incomplete no-symbol
+FIXTURES := valid denoised legacy-v1 wrong-version wrong-size incomplete no-symbol fake-denoised-cap
 LIBRARIES := $(addprefix $(BUILD)/,$(addsuffix .provider,$(FIXTURES))) $(BUILD)/invalid.provider $(BUILD)/symlink.provider $(BUILD)/afmf-ext-mock.provider
 SOURCES := ../garnet_fx_loader.c ../garnet_fx_loader.h ../garnet_fx_provider.h
 MLFG_SOURCES := ../garnet_mlfg.cpp ../garnet_mlfg_weights.cpp ../garnet_fx_loader.c

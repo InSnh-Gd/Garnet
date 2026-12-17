@@ -2721,17 +2721,14 @@ struct GarnetCoreTestsRunner {
         let legacyNativeDir = migRoot.appendingPathComponent("Library/Application Support/RDNA4/native")
         let hwBackupDir = migRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/20261125T000000Z")
         let legacyXlate = migRoot.appendingPathComponent("private/tmp/rdna4m")
-        let legacySpv = migRoot.appendingPathComponent("private/var/tmp/rdna4m-spv")
         try fm.createDirectory(at: legacyNativeDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: hwBackupDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: legacyXlate, withIntermediateDirectories: true)
-        try fm.createDirectory(at: legacySpv, withIntermediateDirectories: true)
         try Data("# v0.1.0 custom denylist\nbundle:com.example.MigratedApp\nproc:MigratedTool\n".utf8)
             .write(to: legacyNativeDir.appendingPathComponent("app-denylist.txt"))
         try Data("hardware-test-backup-sentinel\n".utf8)
             .write(to: hwBackupDir.appendingPathComponent("sentinel.txt"))
         try Data("stale-air\n".utf8).write(to: legacyXlate.appendingPathComponent("old.air"))
-        try Data("stale-spv\n".utf8).write(to: legacySpv.appendingPathComponent("old.spv"))
 
         let migMock = MockCommandRunner()
         let migEnv = HostEnvironment(sysRoot: migRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: migMock, effectiveUID: 501)
@@ -2751,8 +2748,7 @@ struct GarnetCoreTestsRunner {
               && postEntries.contains(where: { $0.kind == .proc && $0.value == "MigratedTool" }))
         check("v0.1.0 legacy runtime dirs removed",
               !fm.fileExists(atPath: legacyNativeDir.path)
-              && !fm.fileExists(atPath: legacyXlate.path)
-              && !fm.fileExists(atPath: legacySpv.path))
+              && !fm.fileExists(atPath: legacyXlate.path))
         check("RDNA4 hardware-test backup preserved untouched",
               (try? String(contentsOf: hwBackupDir.appendingPathComponent("sentinel.txt"), encoding: .utf8)) == "hardware-test-backup-sentinel\n")
         check("New Garnet runtime dirs created",
@@ -2787,7 +2783,7 @@ struct GarnetCoreTestsRunner {
 
         // Critical #2 + Important #1 regression: uninstalling an unmigrated v0.1.0 host with
         // removeDenylist=false preserves app-denylist.txt by migrating it to Garnet/native and
-        // removes stale /private/tmp/{garnet,rdna4m}-* and /private/var/tmp/{garnet,rdna4m}-* markers.
+        // removes stale /private/tmp/garnet-* and /private/var/tmp/garnet-* markers.
         let unmigRoot = tempRoot.appendingPathComponent("v010-uninstall-root")
         try fm.createDirectory(at: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/native"), withIntermediateDirectories: true)
         try fm.createDirectory(at: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native"), withIntermediateDirectories: true)
@@ -2802,10 +2798,8 @@ struct GarnetCoreTestsRunner {
             to: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/keep/sentinel.txt")
         )
         let markerGarnetOff = unmigRoot.appendingPathComponent("private/tmp/garnet-off")
-        let markerLegacyOff = unmigRoot.appendingPathComponent("private/tmp/rdna4m-off")
         let markerPcache = unmigRoot.appendingPathComponent("private/var/tmp/garnet-pipecache.bin")
         try Data("1\n".utf8).write(to: markerGarnetOff)
-        try Data("1\n".utf8).write(to: markerLegacyOff)
         try Data("pc\n".utf8).write(to: markerPcache)
         let unmigEnv = HostEnvironment(sysRoot: unmigRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: migMock, effectiveUID: 501)
         let unmigRes = try SystemDiskInstaller.uninstall(
@@ -2817,10 +2811,9 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/native").path)
               && fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/app-denylist.txt").path)
               && ((try? String(contentsOf: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/app-denylist.txt"), encoding: .utf8)) ?? "").contains("com.example.KeepOnUninstall"))
-        check("Uninstall cleans /private/tmp and /private/var/tmp garnet-* and rdna4m-* markers while preserving hardware-test backups",
+        check("Uninstall cleans /private/tmp and /private/var/tmp garnet-* markers while preserving hardware-test backups",
               !fm.fileExists(atPath: unmigRoot.appendingPathComponent("Library/Application Support/Garnet/native/profile").path)
               && !fm.fileExists(atPath: markerGarnetOff.path)
-              && !fm.fileExists(atPath: markerLegacyOff.path)
               && !fm.fileExists(atPath: markerPcache.path)
               && (try? String(contentsOf: unmigRoot.appendingPathComponent("Library/Application Support/RDNA4/hardware-test/backups/keep/sentinel.txt"), encoding: .utf8)) == "keep-hw-bak\n")
 
@@ -2916,7 +2909,6 @@ struct GarnetCoreTestsRunner {
         try Data("legacy-plist\n".utf8).write(to: legacyLD.appendingPathComponent("com.garnet.native-translate.plist"))
         try Data("legacy-bin\n".utf8).write(to: legacyBinDir.appendingPathComponent("native-translate"))
         try Data("legacy-sock\n".utf8).write(to: legacyTmpDir.appendingPathComponent("garnet-translate.sock"))
-        try Data("legacy-rdna4m\n".utf8).write(to: legacyTmpDir.appendingPathComponent("rdna4m-old"))
         let onDemandMock = MockCommandRunner()
         let onDemandEnv = HostEnvironment(
             sysRoot: onDemandRoot,
@@ -2938,7 +2930,6 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: legacyLD.appendingPathComponent("com.garnet.native-translate.plist").path)
               && !fm.fileExists(atPath: legacyBinDir.appendingPathComponent("native-translate").path)
               && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("garnet-translate.sock").path)
-              && !fm.fileExists(atPath: legacyTmpDir.appendingPathComponent("rdna4m-old").path)
               && !launchctlBootstrapCalled)
 
         check("OpenCoreMode and OpenCoreInstallMode displayName and CLI parsing use standardized labels",
@@ -5235,11 +5226,12 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let bootKCBuildUUID = "0123456789abcdef0123456789abcdef"
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
             "CFBundleExecutable": "Garnet",
             "GarnetBootKCLateBind": true,
-            "GarnetBuildUUID": "0123456789abcdef0123456789abcdef",
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
@@ -5247,6 +5239,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleIdentifier": "org.garnet.hdau",
             "CFBundleExecutable": "GarnetHDAU",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: hKext.appendingPathComponent("Contents/Info.plist"))
         try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
@@ -5254,7 +5247,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleIdentifier": "org.garnet.accel",
             "CFBundleExecutable": "GarnetAccel",
             "GarnetBootKCLateBind": true,
-            "GarnetBuildUUID": "0123456789abcdef0123456789abcdef",
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
         ], to: aKext.appendingPathComponent("Contents/Info.plist"))
         try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
@@ -5520,7 +5513,7 @@ struct GarnetCoreTestsRunner {
         check("Live-root /Library/GPUBundles SIP check allows 0x0002 FS-only unlock", live0002GPUBundlesOK)
 
         // 4f. OpenCoreValidator rejects mismatched GarnetBuildUUID between EFI/OC/Kexts/{Garnet,GarnetAccel}.kext
-        let ocUuidRoot = tmpDir.appendingPathComponent("oc-uuid-check/EFI/OC")
+        let ocUuidRoot = root.appendingPathComponent("oc-uuid-check/EFI/OC")
         let ocUuidKexts = ocUuidRoot.appendingPathComponent("Kexts")
         try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("Garnet.kext/Contents"), withIntermediateDirectories: true)
         try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("GarnetAccel.kext/Contents"), withIntermediateDirectories: true)
@@ -5769,12 +5762,13 @@ struct GarnetCoreTestsRunner {
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        let bootKCBuildUUID = "0123456789abcdef0123456789abcdef"
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
             "CFBundleExecutable": "Garnet",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
-            "GarnetBuildUUID": "0123456789abcdef0123456789abcdef",
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
@@ -5783,6 +5777,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleExecutable": "GarnetHDAU",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: hKext.appendingPathComponent("Contents/Info.plist"))
         try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
@@ -5791,7 +5786,7 @@ struct GarnetCoreTestsRunner {
             "CFBundleExecutable": "GarnetAccel",
             "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
-            "GarnetBuildUUID": "0123456789abcdef0123456789abcdef",
+            "GarnetBuildUUID": bootKCBuildUUID,
             "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
         ], to: aKext.appendingPathComponent("Contents/Info.plist"))
         try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
@@ -6182,15 +6177,19 @@ struct GarnetCoreTestsRunner {
         let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
 
         // Build v1 and v2 payloads with GarnetMetal.bundle, GarnetVADriver.bundle, and externalized firmware/.
-        let markExternalFirmware: (URL) throws -> Void = { payloadDir in
-            let plistURL = payloadDir.appendingPathComponent("Garnet.kext/Contents/Info.plist")
-            var obj = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil) as! [String: Any]
-            obj["GarnetExternalFirmware"] = true
-            try PropertyListSerialization.data(fromPropertyList: obj, format: .xml, options: 0).write(to: plistURL)
+        func markExternalFirmware(at payloadRoot: URL) throws {
+            for rel in ["Garnet.kext/Contents/Info.plist", "optional/bootkc/Garnet.kext/Contents/Info.plist"] {
+                let plistURL = payloadRoot.appendingPathComponent(rel)
+                guard fm.fileExists(atPath: plistURL.path) else { continue }
+                var plistObj = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil) as! [String: Any]
+                plistObj["GarnetExternalFirmware"] = true
+                try PropertyListSerialization.data(fromPropertyList: plistObj, format: .xml, options: 0).write(to: plistURL)
+            }
         }
+
         let payloadV1 = root.appendingPathComponent("payload-v1")
         try makeCompleteReleasePayload(at: payloadV1, fingerprint: fp, includeVADriver: true, version: "0.2.6-b1")
-        try markExternalFirmware(payloadV1)
+        try markExternalFirmware(at: payloadV1)
         let fwV1Dir = payloadV1.appendingPathComponent("firmware")
         try fm.createDirectory(at: fwV1Dir, withIntermediateDirectories: true)
         let fwV1Blob = Data("v1-psp-firmware-blob".utf8)
@@ -6201,7 +6200,7 @@ struct GarnetCoreTestsRunner {
 
         let payloadV2 = root.appendingPathComponent("payload-v2")
         try makeCompleteReleasePayload(at: payloadV2, fingerprint: fp, includeVADriver: true, version: "0.2.6-b2")
-        try markExternalFirmware(payloadV2)
+        try markExternalFirmware(at: payloadV2)
         let fwV2Dir = payloadV2.appendingPathComponent("firmware")
         try fm.createDirectory(at: fwV2Dir, withIntermediateDirectories: true)
         let fwV2Blob = Data("v2-psp-firmware-blob".utf8)
@@ -7595,6 +7594,215 @@ struct GarnetCoreTestsRunner {
               && !verMatchRep.runningKextVersionMismatch)
     }
 
+    private static func writeSyntheticZinkGLBundle(
+        at bundleURL: URL,
+        bundleId: String = GarnetPaths.zinkGLBundleID,
+        execName: String = GarnetPaths.zinkGLExecutableName,
+        galliumName: String = "libgallium-27.0.0-devel.dylib"
+    ) throws {
+        let fm = FileManager.default
+        let macOSDir = bundleURL.appendingPathComponent("Contents/MacOS")
+        let resDir = bundleURL.appendingPathComponent("Contents/Resources")
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+        <key>CFBundleIdentifier</key><string>\(bundleId)</string>
+        <key>CFBundleExecutable</key><string>\(execName)</string>
+        <key>CFBundleName</key><string>\(execName)</string>
+        <key>CFBundlePackageType</key><string>BNDL</string>
+        <key>CFBundleShortVersionString</key><string>0.3.0</string>
+        </dict></plist>
+        """
+        try plist.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
+        try Data("zink-gl-driver-exec\n".utf8).write(to: macOSDir.appendingPathComponent(execName))
+        for resLib in ["libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib", galliumName] {
+            try Data("\(resLib)-fixture\n".utf8).write(to: resDir.appendingPathComponent(resLib))
+        }
+    }
+
+    private static func runZinkGLBundleAndWhitelistTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("zink-gl-v2-bundle-tests")
+        let fakeHome = root.appendingPathComponent("Users/tester")
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        // 1. Canonical GarnetPaths constants
+        check("GarnetPaths defines canonical zinkGLBundlePath and openGLRoutingConfigPath",
+              GarnetPaths.zinkGLBundlePath == "/Library/GPUBundles/GarnetZinkGLDriver.bundle"
+              && GarnetPaths.openGLRoutingConfigPath == "/Library/Application Support/Garnet/opengl-routing.json")
+
+        let mock = MockCommandRunner()
+        mock.pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\""
+        let env = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/tester"]
+        )
+
+        // 2. Default whitelist mode without any config files on disk
+        check("OpenGLRoutingManager defaults to whitelist mode when no config exists",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .whitelist)
+        check("Built-in whitelist allows PrismLauncher, Minecraft, Blender, and explicit LWJGL Java while falling back others",
+              OpenGLRoutingManager.shouldUseZink(bundleId: "org.prismlauncher.PrismLauncher", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "net.minecraft.client", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.mojang.minecraftlauncher", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "org.blenderfoundation.blender", env: env)
+              && OpenGLRoutingManager.shouldUseZink(basename: "java", explicitLWJGLZink: true, env: env)
+              && !OpenGLRoutingManager.shouldUseZink(basename: "java", explicitLWJGLZink: false, env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        // 3. Legacy v1 opengl-routing.json decoding & legacy opengl-denylist.json fallback
+        let legacyV1Data = Data("{\"version\":1,\"enabled\":true,\"globalLWJGLEnabled\":false}".utf8)
+        let decodedV1 = try JSONDecoder().decode(OpenGLRoutingConfig.self, from: legacyV1Data)
+        check("OpenGLRoutingConfig decodes legacy v1 JSON with whitelist default and empty allowed/denied",
+              decodedV1.version == 1 && decodedV1.enabled && !decodedV1.globalLWJGLEnabled
+              && decodedV1.mode == .whitelist && decodedV1.allowed.isEmpty && decodedV1.denied.isEmpty)
+
+        _ = try OpenGLRoutingManager.addDenylistTarget(
+            "com.example.LegacyBrokenGL",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:00:00Z"
+        )
+        check("Without v2 opengl-routing.json, legacy opengl-denylist.json engages backwards-compatible denylist mode",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .denylist
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.LegacyBrokenGL", env: env)
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        // 4. Adding a custom whitelist entry upgrades opengl-routing.json to v2 whitelist mode
+        let addWL = try OpenGLRoutingManager.addWhitelistTarget(
+            "com.example.CustomOpenGLCAD",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:01:00Z"
+        )
+        let cfgRaw = try Data(contentsOf: env.url(forSystemPath: GarnetPaths.openGLRoutingConfigPath))
+        let cfgJSON = try JSONSerialization.jsonObject(with: cfgRaw) as? [String: Any]
+        check("addWhitelistTarget persists v2 whitelist config and enables custom app while non-whitelisted apps fall back",
+              (cfgJSON?["version"] as? Int) == 2
+              && (cfgJSON?["mode"] as? String) == "whitelist"
+              && addWL.entry.bundleId == "com.example.CustomOpenGLCAD"
+              && OpenGLRoutingManager.effectiveRoutingMode(env: env) == .whitelist
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.CustomOpenGLCAD", env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        let remWL = try OpenGLRoutingManager.removeWhitelistTarget("com.example.CustomOpenGLCAD", scope: .system, env: env)
+        check("removeWhitelistTarget removes custom whitelist entry cleanly",
+              remWL.removed == 1
+              && remWL.entries.isEmpty
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.CustomOpenGLCAD", env: env))
+
+        _ = try OpenGLRoutingManager.setRoutingMode(.denylist, scope: .system, env: env)
+        check("setRoutingMode(.denylist) switches v2 routing config to denylist mode",
+              OpenGLRoutingManager.effectiveRoutingMode(env: env) == .denylist
+              && OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+        _ = try OpenGLRoutingManager.setRoutingMode(.whitelist, scope: .system, env: env)
+
+        // 4b. Explicit disabled opengl-routing.json stays disabled across setRoutingMode/addWhitelistTarget
+        let disabledCfg = OpenGLRoutingConfig(version: 2, enabled: false, globalLWJGLEnabled: false, mode: .whitelist)
+        try OpenGLRoutingManager.saveConfig(disabledCfg, env: env, scope: .system)
+        _ = try OpenGLRoutingManager.addWhitelistTarget(
+            "com.example.DisabledHostApp",
+            scope: .system,
+            env: env,
+            timestamp: "2026-12-15T00:02:00Z"
+        )
+        let afterDisabledMode = try OpenGLRoutingManager.setRoutingMode(.denylist, scope: .system, env: env)
+        check("addWhitelistTarget and setRoutingMode preserve explicit enabled=false on an existing config",
+              !afterDisabledMode.enabled
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.DisabledHostApp", env: env)
+              && !OpenGLRoutingManager.shouldUseZink(bundleId: "com.example.RandomOpenGLApp", env: env))
+
+        // 5. SystemDiskInstaller installs, hardens, verifies, and uninstalls GarnetZinkGLDriver.bundle
+        let instRoot = root.appendingPathComponent("installer-sandbox")
+        try fm.createDirectory(at: instRoot, withIntermediateDirectories: true)
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let kcFix = try buildSyntheticKCsAndPayload(root: instRoot, iopciData: iopci)
+        let fpData = try Data(contentsOf: kcFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
+        let payloadDir = root.appendingPathComponent("payload-zink-bundle")
+        try makeCompleteReleasePayload(at: payloadDir, fingerprint: fp, version: "0.3.0")
+        let zinkPayloadURL = payloadDir.appendingPathComponent(GarnetPaths.zinkGLPayloadRelPath)
+        try writeSyntheticZinkGLBundle(at: zinkPayloadURL)
+        try regenerateSHA256SUMS(at: payloadDir)
+
+        let instEnv = HostEnvironment(
+            sysRoot: instRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+        let instRes = try SystemDiskInstaller.install(
+            payloadURL: payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: instEnv
+        )
+        let installedBundle = instEnv.url(forSystemPath: GarnetPaths.zinkGLBundlePath)
+        let installedExec = installedBundle.appendingPathComponent("Contents/MacOS/\(GarnetPaths.zinkGLExecutableName)")
+        let installedPlist = installedBundle.appendingPathComponent("Contents/Info.plist")
+        let execMode = (try? fm.attributesOfItem(atPath: installedExec.path)[.posixPermissions] as? NSNumber)?.intValue
+        let plistMode = (try? fm.attributesOfItem(atPath: installedPlist.path)[.posixPermissions] as? NSNumber)?.intValue
+        let compatLink = instEnv.url(forSystemPath: GarnetPaths.openglZinkShimDylibPath)
+        let compatTarget = try? fm.destinationOfSymbolicLink(atPath: compatLink.path)
+        let instStatus = OpenGLRoutingManager.collectStatus(env: instEnv)
+        check("SystemDiskInstaller installs GarnetZinkGLDriver.bundle with 0755/0644 modes, /Library/Vulkan/gl compat symlinks, and v2 whitelist config",
+              instRes.zinkGLBundleInstalled
+              && fm.fileExists(atPath: installedExec.path)
+              && execMode == 0o755 && plistMode == 0o644
+              && compatTarget == GarnetPaths.zinkGLExecutablePath
+              && instStatus.zinkBundleInstalled
+              && instStatus.routingMode == .whitelist
+              && instStatus.nativeRuntimeComplete)
+
+        // 5b. Symlink inside payload GarnetZinkGLDriver.bundle is refused
+        let badLinkPayload = root.appendingPathComponent("payload-zink-symlink")
+        try fm.copyItem(at: payloadDir, to: badLinkPayload)
+        try fm.createSymbolicLink(
+            atPath: badLinkPayload.appendingPathComponent("\(GarnetPaths.zinkGLPayloadRelPath)/Contents/Resources/libEGL.dylib").path,
+            withDestinationPath: "libEGL.1.dylib"
+        )
+        var threwBundleLink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: badLinkPayload,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: instEnv
+            )
+        } catch {
+            threwBundleLink = true
+        }
+        check("SystemDiskInstaller refuses symlinks inside GarnetZinkGLDriver.bundle payload", threwBundleLink)
+
+        // 5c. Clean uninstall removes GarnetZinkGLDriver.bundle
+        let unRes = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: false, dryRun: false, allowNonRootSandbox: true),
+            env: instEnv
+        )
+        check("SystemDiskInstaller uninstall removes GarnetZinkGLDriver.bundle cleanly",
+              unRes.executed && !fm.fileExists(atPath: installedBundle.path))
+
+        // 5d. Symlinked destination /Library/GPUBundles/GarnetZinkGLDriver.bundle is refused on uninstall/install
+        try fm.createDirectory(at: installedBundle.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: installedBundle.path, withDestinationPath: "/tmp")
+        var threwDstSymlink = false
+        do {
+            _ = try SystemDiskInstaller.uninstall(
+                options: UninstallOptions(removeDenylist: false, dryRun: true, allowNonRootSandbox: true),
+                env: instEnv
+            )
+        } catch {
+            threwDstSymlink = true
+        }
+        check("SystemDiskInstaller refuses symlinked destination GarnetZinkGLDriver.bundle", threwDstSymlink)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -7630,6 +7838,7 @@ struct GarnetCoreTestsRunner {
             try runAppColdCacheTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runVulkanRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runZinkGLBundleAndWhitelistTests(tempRoot: tempRoot)
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }

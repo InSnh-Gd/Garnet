@@ -18,6 +18,13 @@ public enum GarnetPaths {
     public static let vaDriverBundlePath = gpuBundlesDir + "/GarnetVADriver.bundle"
     public static let vaDriverExecutablePath = vaDriverBundlePath + "/Contents/MacOS/GarnetVADriver"
     public static let vaDriverPayloadRelPath = "optional/GarnetVADriver.bundle"
+    public static let zinkGLBundleName = "GarnetZinkGLDriver.bundle"
+    public static let zinkGLBundleID = "org.garnet.GarnetZinkGLDriver"
+    public static let zinkGLExecutableName = "GarnetZinkGLDriver"
+    public static let zinkGLBundlePath = gpuBundlesDir + "/GarnetZinkGLDriver.bundle"
+    public static let zinkGLExecutablePath = zinkGLBundlePath + "/Contents/MacOS/GarnetZinkGLDriver"
+    public static let zinkGLResourcesDir = zinkGLBundlePath + "/Contents/Resources"
+    public static let zinkGLPayloadRelPath = "optional/GarnetZinkGLDriver.bundle"
     public static let audioHalDir = "/Library/Audio/Plug-Ins/HAL"
     public static let displayAudioBundleName = "GarnetDisplayAudio.driver"
     public static let displayAudioBundleID = "org.garnet.GarnetDisplayAudio"
@@ -124,6 +131,7 @@ public enum GarnetPaths {
     public static let openglDenylistPath = "/Library/Application Support/Garnet/opengl-denylist.json"
     public static let userOpenGLDenylistRelPath = "Library/Application Support/Garnet/opengl-denylist.json"
     public static let openglRoutingConfigPath = "/Library/Application Support/Garnet/opengl-routing.json"
+    public static let openGLRoutingConfigPath = openglRoutingConfigPath
     public static let userOpenGLRoutingConfigRelPath = "Library/Application Support/Garnet/opengl-routing.json"
 
     // macOS icon-services & Dock icon cache locations cleared best-effort on install/uninstall.
@@ -139,11 +147,9 @@ public enum GarnetPaths {
     public static let legacyLogsDir = "/Library/Logs/RDNA4"
     public static let legacyTranslateLogsDir = "/Library/Logs/RDNA4Translate"
     public static let legacyXlateDumpDir = "/private/tmp/rdna4m"
-    public static let legacySpvCacheDir = "/private/var/tmp/rdna4m-spv"
 
     public static let legacyRuntimeCleanupPaths: [String] = [
         legacyNativeSupportDir,
-        legacyXlateDumpDir,
-        legacySpvCacheDir
+        legacyXlateDumpDir
     ]
 }

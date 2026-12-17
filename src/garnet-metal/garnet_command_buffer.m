@@ -15,9 +15,57 @@
 #include "garnet_sparse_internal.h"
 #include "garnet_buffer_ranges.h"
 #include "garnet_fsr3_metal.h"
+#include "core/gm_frame_pacing.h"
 #include "../garnet-fx/garnet_fx_image_plan.h"
 #include <IOSurface/IOSurface.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
+
+static gm_frame_pacing_state_t g_cbFramePacing;
+static pthread_mutex_t g_cbFramePacingMu = PTHREAD_MUTEX_INITIALIZER;
+static BOOL g_cbFramePacingEnabled = NO;
+static BOOL g_cbGameModeEnabled = NO;
+
+static inline void gm_cb_frame_pacing_ensure_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const bool isWs = rdna4_is_ws() ? true : false;
+        const char *bid = nil;
+        const char *prog = getprogname();
+        const uint32_t euid = (uint32_t)geteuid();
+        char profilePath[PATH_MAX];
+        const char *pathPtr = NULL;
+        if (!isWs && euid != 0u) {
+            NSString *nsBid = [[NSBundle mainBundle] bundleIdentifier];
+            if (nsBid) bid = [nsBid UTF8String];
+            if (gm_frame_pacing_default_profile_path(getenv("HOME"), profilePath, sizeof(profilePath))) {
+                pathPtr = profilePath;
+            }
+        }
+        gm_frame_pacing_policy_t pol;
+        gm_frame_pacing_resolve_policy(isWs, bid, prog, euid,
+                                       getenv("GARNET_FPS_CAP"),
+                                       getenv("GARNET_GAME_MODE"),
+                                       pathPtr, &pol);
+        gm_frame_pacing_init(&g_cbFramePacing, &pol);
+        g_cbFramePacingEnabled = (!pol.exempt && pol.max_fps > 0u) ? YES : NO;
+        g_cbGameModeEnabled = (!pol.exempt && pol.game_mode != 0u) ? YES : NO;
+    });
+}
+
+static inline void gm_cb_apply_game_mode_if_active(void) {
+    if (__builtin_expect(!g_cbGameModeEnabled, 1)) return;
+    gm_frame_pacing_apply_thread_qos(&g_cbFramePacing.policy);
+}
+
+static inline void gm_cb_pace_present_if_active(void) {
+    if (__builtin_expect(!g_cbFramePacingEnabled, 1)) return;
+    pthread_mutex_lock(&g_cbFramePacingMu);
+    (void)gm_frame_pacing_pace_now(&g_cbFramePacing);
+    pthread_mutex_unlock(&g_cbFramePacingMu);
+}
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
 
@@ -259,25 +307,14 @@ static BOOL gm_cb_publish_iosurface_staging(RDNA4CommandBuffer *cb,
 
 static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
                                       NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
+    (void)iow;
     (void)writes;
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
 
-    /* Flush fallback WindowServer OPTIMAL VRAM display surfaces to IOSurface DRAM
-     * when DisplayPipe owns presentation; ioaccel_vram surfaces flip directly in VRAM. */
+    /* Keep WindowServer Class-2 idle-flush cadence ticking; _disp surfaces flip directly
+     * in VRAM via ioaccel_vram or publish via generic host_import CPU staging above. */
     if (!rdna4_is_ws()) return;
     rdna4_vs_note_submit();
-    for (RDNA4Texture *t in iow) {
-        if (!t) continue;
-        RDNA4Texture *it = t;
-        while (it && it->_parentTex) it = it->_parentTex;
-        if (!it || !it->_ios) continue;
-        if (gm_disp_publish_needs_vs_flush(it->_ioAccelSharedVram ? true : false,
-                                           it->_vsOwned ? true : false,
-                                           it->_vsId,
-                                           [it rdna4IsDisp] ? true : false)) {
-            rdna4_vs_flush_one(it->_vsId);
-        }
-    }
 }
 
 static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {
@@ -296,6 +333,15 @@ static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {
         }
     }
     return NO;
+}
+
+static bool gm_cb_hazard_track_enabled(void) {
+    static bool s_enabled = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_enabled = gm_hazard_env_enabled(garnet_getenv("GARNET_HAZARD_TRACK"));
+    });
+    return s_enabled;
 }
 
 static BOOL gm_cb_uc_inflight_enabled(void) {
@@ -453,8 +499,12 @@ static inline void gm_cb_end_encode_tracking(RDNA4CommandBuffer *cb, BOOL abando
 }
 
 static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
+    if (rdna4_is_ws()) {
+        return dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    gm_cb_frame_pacing_ensure_init();
     return dispatch_get_global_queue(
-        rdna4_is_ws() ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+        g_cbGameModeEnabled ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
 }
 
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained {
@@ -491,6 +541,7 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
     gm_cb_res_sync_init(&_resSyncList);
+    gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     if (q) {
@@ -565,6 +616,7 @@ static inline dispatch_queue_t gm_cb_submit_qos_queue(void) {
     [self rdna4ReleaseCommittedSharedSignals];
     [self rdna4PoolDone];
     gm_cb_res_sync_destroy(&_resSyncList);
+    gm_hazard_destroy(&_hazard);
     if (_renderPassBuf && !_renderPassBufInUse) {
         gm_rpbuf_give(_renderPassBuf);
         _renderPassBuf = NULL;
@@ -1481,6 +1533,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(0), @(0.0) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -1488,6 +1541,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(1), @(presentationTime) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -1495,6 +1549,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    if (!rdna4_is_ws()) gm_cb_frame_pacing_ensure_init();
     if (drawable) [_presentDrawables addObject:@[ drawable, @(2), @(duration) ]];
     if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
         [_q rdna4FlushHeldCommandBuffers];
@@ -1569,6 +1624,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     [self rdna4Retain:event];
     RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
     [seg->signals addObject:@[ event, @(value) ]];
+    gm_hazard_on_barrier(&_hazard);
     if (![self rdna4SealCurrentEventSegment]) return;
     _curSegment = [RDNA4CommandSegment new];
     [_eventSegments addObject:_curSegment];
@@ -1600,6 +1656,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
     uint64_t timeoutNs = (timeoutMs > 0u) ? ((uint64_t)timeoutMs * UINT64_C(1000000)) : UINT64_C(5000000000);
     [seg->waits addObject:@[ event, @(value), @(timeoutNs) ]];
+    gm_hazard_on_barrier(&_hazard);
     if (rdna4_event_is_shared(event)) _followsSharedWait = YES;
 }
 
@@ -2900,7 +2957,13 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
 }
 
 - (BOOL)rdna4SubmitCommitted:(NSError **)err GM_OBJC_DIRECT {
-    if (rdna4_is_ws()) rdna4_vs_note_submit();
+    if (rdna4_is_ws()) {
+        rdna4_vs_note_submit();
+    } else {
+        gm_cb_frame_pacing_ensure_init();
+        gm_cb_apply_game_mode_if_active();
+        if (_presentDrawables.count > 0u) gm_cb_pace_present_if_active();
+    }
 
     if (_scheduleAfterPublish && _eventDirty.count && _vk == VK_NULL_HANDLE)
         (void)[self rdna4EnsureRecording];
@@ -4252,6 +4315,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
     gm_cb_res_sync_init(&_resSyncList);
+    gm_hazard_init(&_hazard, gm_cb_hazard_track_enabled());
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
@@ -4300,6 +4364,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
     }
+    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     [self rdna4UpdateFence:fence emitBarrier:YES];
@@ -4325,6 +4390,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
     }
+    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4WaitForFence:(id<MTLFence>)fence {
     [self rdna4WaitForFence:fence emitBarrier:YES];
@@ -4823,6 +4889,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                                indirect ? true : false,
                                vkIndBuf, vkIndOff, vkIndSz);
     _pendingBarrierMask &= ~dirty;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
@@ -4849,6 +4916,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForGraphics {
@@ -4861,6 +4929,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (void)rdna4FlushPendingBarrierForAll {
@@ -4876,6 +4945,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard);
 }
 
 - (id)rdna4TrackFXEncoder:(id)encoder {

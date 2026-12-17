@@ -1400,13 +1400,32 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
     gm_retire_cb_list_run(&cbs);
 }
 
-/* ---- MTLHeapTypeAutomatic VRAM vs Cached-GTT Separation & Placement Validation ---- */
+/* ---- MLX Full-BAR VRAM Weight Residency Policy & MTLHeap Placement ---- */
 
-gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
-                                                    uint64_t vram_used_bytes,
-                                                    uint32_t storage_mode,
-                                                    uint32_t heap_type,
-                                                    uint64_t requested_size) {
+bool gm_mlx_vram_residency_env_enabled(const char *env_val) {
+    if (!env_val || !env_val[0]) return true;
+    return strcmp(env_val, "0") != 0;
+}
+
+bool gm_mlx_vram_residency_active(const gm_vk_device_t *vkd, bool env_enabled) {
+    if (!vkd || vkd->is_ws || !env_enabled) return false;
+    if (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF) return false;
+    if (!vkd->bar.full_bar) return false;
+    if (gm_vk_host_visible_vram_bytes(vkd) < GM_MLX_FULL_BAR_MIN_BYTES) return false;
+    int vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
+                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                           0u, 0u);
+    return vram_host_mt >= 0;
+}
+
+gm_heap_placement_t gm_heap_plan_placement_mlx(const gm_vk_device_t *vkd,
+                                               uint64_t vram_used_bytes,
+                                               uint32_t storage_mode,
+                                               uint32_t heap_type,
+                                               uint64_t requested_size,
+                                               bool mlx_vram_residency) {
     gm_heap_placement_t out;
     memset(&out, 0, sizeof(out));
     out.mem_type = -1;
@@ -1450,10 +1469,16 @@ gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                      0u, 0u);
     }
+
+    const bool mlx_active = gm_mlx_vram_residency_active(vkd, mlx_vram_residency);
+    const bool allow_vram_heap =
+        (storage_mode == GM_STORAGE_SHARED && vkd->bar.full_bar &&
+         vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF &&
+         (!vkd->is_ws || vkd->bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK)) ||
+        (storage_mode == GM_STORAGE_MANAGED && mlx_active);
+
     int vram_host_mt = -1;
-    if (vkd->bar.full_bar && storage_mode == GM_STORAGE_SHARED &&
-        vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF &&
-        (!vkd->is_ws || vkd->bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK)) {
+    if (allow_vram_heap) {
         vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -1468,9 +1493,14 @@ gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
                             (vram_used_bytes < vram_budget && rounded <= vram_budget - vram_used_bytes));
     if (!fits_vram) vram_host_mt = -1;
 
+    const uint64_t auto_threshold = mlx_active
+        ? GM_MLX_VRAM_RESIDENCY_MIN_BYTES
+        : GM_SHARED_VRAM_AUTO_THRESHOLD;
     const bool prefer_vram = fits_vram && !vkd->is_ws &&
-        (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON ||
-         (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_AUTO && rounded >= GM_SHARED_VRAM_AUTO_THRESHOLD));
+        ((storage_mode == GM_STORAGE_MANAGED && mlx_active && rounded >= GM_MLX_VRAM_RESIDENCY_MIN_BYTES) ||
+         (storage_mode == GM_STORAGE_SHARED &&
+          (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON ||
+           (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_AUTO && rounded >= auto_threshold))));
 
     int primary_mt = prefer_vram ? vram_host_mt : gtt_mt;
     int fallback_mt = prefer_vram ? gtt_mt : vram_host_mt;
@@ -1485,6 +1515,14 @@ gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
     out.fallback_mem_type = fallback_mt;
     out.rounded_size = rounded;
     return out;
+}
+
+gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
+                                                    uint64_t vram_used_bytes,
+                                                    uint32_t storage_mode,
+                                                    uint32_t heap_type,
+                                                    uint64_t requested_size) {
+    return gm_heap_plan_placement_mlx(vkd, vram_used_bytes, storage_mode, heap_type, requested_size, false);
 }
 
 gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
@@ -1571,13 +1609,14 @@ bool gm_nocopy_validate_import(const void *host_ptr, uint64_t length,
     return true;
 }
 
-gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *vkd,
-                                                          uint64_t vram_used_bytes,
-                                                          uint32_t mem_type_bits,
-                                                          bool in_heap,
-                                                          uint32_t storage_mode,
-                                                          uint64_t length,
-                                                          gm_shared_vram_mode_t mode) {
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mlx(const gm_vk_device_t *vkd,
+                                                         uint64_t vram_used_bytes,
+                                                         uint32_t mem_type_bits,
+                                                         bool in_heap,
+                                                         uint32_t storage_mode,
+                                                         uint64_t length,
+                                                         gm_shared_vram_mode_t mode,
+                                                         bool mlx_vram_residency) {
     (void)in_heap;
     gm_shared_buf_plan_t out = {
         .strategy = (length > GM_SHARED_HOST_IMPORT_THRESHOLD)
@@ -1630,13 +1669,29 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
         out.allow_oom_fallback = true;
     }
 
+    const bool mlx_active = gm_mlx_vram_residency_active(vkd, mlx_vram_residency) &&
+                            mode != GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+    const uint64_t auto_threshold = mlx_active
+        ? GM_MLX_VRAM_RESIDENCY_MIN_BYTES
+        : GM_SHARED_VRAM_AUTO_THRESHOLD;
     bool want_vram_first = !vkd->is_ws &&
                            ((mode == GM_SHARED_VRAM_FORCE_ON) ||
-                            (mode == GM_SHARED_VRAM_AUTO && length >= GM_SHARED_VRAM_AUTO_THRESHOLD));
+                            (mode == GM_SHARED_VRAM_AUTO && length >= auto_threshold));
     if (fits_vram && want_vram_first) {
         out.strategy = GM_BUF_PLACE_VRAM_HOST_FIRST;
     }
     return out;
+}
+
+gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *vkd,
+                                                          uint64_t vram_used_bytes,
+                                                          uint32_t mem_type_bits,
+                                                          bool in_heap,
+                                                          uint32_t storage_mode,
+                                                          uint64_t length,
+                                                          gm_shared_vram_mode_t mode) {
+    return gm_buffer_plan_shared_placement_mlx(vkd, vram_used_bytes, mem_type_bits,
+                                               in_heap, storage_mode, length, mode, false);
 }
 
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement_bits(const gm_vk_device_t *vkd,
@@ -1661,23 +1716,24 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement(const gm_vk_device_t *vkd,
                                                 in_heap, storage_mode, length, force_shared_vram);
 }
 
-VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
-                                                 uint32_t mem_type_bits,
-                                                 bool in_heap,
-                                                 uint32_t storage_mode,
-                                                 uint64_t length,
-                                                 uint64_t align,
-                                                 gm_shared_vram_mode_t mode,
-                                                 bool zero_fill,
-                                                 gm_mem_alloc_t *out,
-                                                 bool *fell_back_out) {
+VkResult gm_memory_pool_alloc_shared_buffer_mlx(gm_memory_pool_t *p,
+                                                uint32_t mem_type_bits,
+                                                bool in_heap,
+                                                uint32_t storage_mode,
+                                                uint64_t length,
+                                                uint64_t align,
+                                                gm_shared_vram_mode_t mode,
+                                                bool mlx_vram_residency,
+                                                bool zero_fill,
+                                                gm_mem_alloc_t *out,
+                                                bool *fell_back_out) {
     if (fell_back_out) *fell_back_out = false;
     if (!p || !p->vkd || !out || length == 0ull) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     gm_pool_poll_extra_unlocked(p);
     uint64_t vram_used = atomic_load_explicit(&p->vram_alloc_total, memory_order_acquire);
-    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_mode(
-        p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, mode);
+    gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_mlx(
+        p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, mode, mlx_vram_residency);
     const bool suballoc = (length <= GM_POOL_SUBALLOC_MAX_BYTES);
 
     if (plan.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && plan.vram_host_mem_type >= 0) {
@@ -1711,6 +1767,21 @@ VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
                                     true, zero_fill, suballoc, out);
     }
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
+                                                 uint32_t mem_type_bits,
+                                                 bool in_heap,
+                                                 uint32_t storage_mode,
+                                                 uint64_t length,
+                                                 uint64_t align,
+                                                 gm_shared_vram_mode_t mode,
+                                                 bool zero_fill,
+                                                 gm_mem_alloc_t *out,
+                                                 bool *fell_back_out) {
+    return gm_memory_pool_alloc_shared_buffer_mlx(p, mem_type_bits, in_heap, storage_mode,
+                                                  length, align, mode, false,
+                                                  zero_fill, out, fell_back_out);
 }
 
 VkResult gm_memory_pool_alloc_shared_buffer_ex(gm_memory_pool_t *p,

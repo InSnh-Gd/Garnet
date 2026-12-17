@@ -372,48 +372,51 @@ else
 endif
 
 check-embed-dual: $(EXEC)
-	@python3 -c 'import struct, subprocess, sys; from pathlib import Path; \
-		nm, exe, chips_str, embed_fw = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]); \
-		chips = set(chips_str.split()); \
-		if embed_fw != 1 or not ({"navi48", "navi44"} <= chips): \
-			print(f"check-embed-dual: skipped (CHIPS={chips_str}, GARNET_EMBED_FW={embed_fw})"); \
-			sys.exit(0); \
-		req = ["fw_psp_14_0_2_sos", "fw_psp_14_0_3_sos", "fw_smu_14_0_2", "fw_smu_14_0_3", "fw_dcn_4_0_1_dmcub", "fw_vcn_5_0_0"]; \
-		raw = Path(exe).read_bytes(); \
-		magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw, 0); \
-		assert magic == 0xFEEDFACF, f"unexpected Mach-O magic: {magic:#x}"; \
-		segs = []; off = 32; end = 32 + sizeofcmds; \
-		while off < end: \
-			cmd, cmdsize = struct.unpack_from("<II", raw, off); \
-			if cmd == 0x19 and cmdsize >= 72: \
-				_, vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<16sQQQQ", raw, off + 8); \
-				segs.append((vmaddr, vmsize, fileoff, filesize)); \
-			off += cmdsize; \
-		syms = {}; \
-		for line in subprocess.run([nm, "-n", exe], capture_output=True, text=True, check=True).stdout.splitlines(): \
-			parts = line.split(); \
-			if len(parts) >= 3 and parts[1] in "DdSsRrGgTt": \
-				syms[parts[2]] = int(parts[0], 16); \
-		bad = []; \
-		for base in req: \
-			sname = "_" + base + "_size"; \
-			if sname not in syms: \
-				bad.append(f"{sname}:missing"); continue; \
-			addr = syms[sname]; \
-			foff = None; \
-			for vmaddr, vmsize, fileoff, filesize in segs: \
-				if vmaddr <= addr and addr + 8 <= vmaddr + filesize: \
-					foff = fileoff + (addr - vmaddr); break; \
-			if foff is None or foff + 8 > len(raw): \
-				bad.append(f"{sname}:unmapped"); continue; \
-			val = struct.unpack_from("<Q", raw, foff)[0]; \
-			if val == 0: \
-				bad.append(f"{sname}:zero"); \
-		if bad: \
-			sys.stderr.write("FAIL: check-embed-dual failed: " + ", ".join(bad) + "\n"); \
-			sys.exit(1); \
-		print(f"check-embed-dual: PASS ({len(req)} dual-chip embedded firmware symbols non-zero)")' \
-		"$(NM)" "$(EXEC)" "$(CHIPS)" "$(GARNET_EMBED_FW)"
+	@printf '%s\n' \
+		'import struct, subprocess, sys' \
+		'from pathlib import Path' \
+		'nm, exe, chips_str, embed_fw = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])' \
+		'chips = set(chips_str.split())' \
+		'if embed_fw != 1 or not ({"navi48", "navi44"} <= chips):' \
+		'    print(f"check-embed-dual: skipped (CHIPS={chips_str}, GARNET_EMBED_FW={embed_fw})")' \
+		'    sys.exit(0)' \
+		'req = ["fw_psp_14_0_2_sos", "fw_psp_14_0_3_sos", "fw_smu_14_0_2", "fw_smu_14_0_3", "fw_dcn_4_0_1_dmcub", "fw_vcn_5_0_0"]' \
+		'raw = Path(exe).read_bytes()' \
+		'magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw, 0)' \
+		'assert magic == 0xFEEDFACF, f"unexpected Mach-O magic: {magic:#x}"' \
+		'segs = []' \
+		'off, end = 32, 32 + sizeofcmds' \
+		'while off < end:' \
+		'    cmd, cmdsize = struct.unpack_from("<II", raw, off)' \
+		'    if cmd == 0x19 and cmdsize >= 72:' \
+		'        _, vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<16sQQQQ", raw, off + 8)' \
+		'        segs.append((vmaddr, vmsize, fileoff, filesize))' \
+		'    off += cmdsize' \
+		'syms = {}' \
+		'for line in subprocess.run([nm, "-n", exe], capture_output=True, text=True, check=True).stdout.splitlines():' \
+		'    parts = line.split()' \
+		'    if len(parts) >= 3 and parts[1] in "DdSsRrGgTt":' \
+		'        syms[parts[2]] = int(parts[0], 16)' \
+		'bad = []' \
+		'for base in req:' \
+		'    sname = "_" + base + "_size"' \
+		'    if sname not in syms:' \
+		'        bad.append(f"{sname}:missing"); continue' \
+		'    addr = syms[sname]' \
+		'    foff = None' \
+		'    for vmaddr, vmsize, fileoff, filesize in segs:' \
+		'        if vmaddr <= addr and addr + 8 <= vmaddr + filesize:' \
+		'            foff = fileoff + (addr - vmaddr); break' \
+		'    if foff is None or foff + 8 > len(raw):' \
+		'        bad.append(f"{sname}:unmapped"); continue' \
+		'    val = struct.unpack_from("<Q", raw, foff)[0]' \
+		'    if val == 0:' \
+		'        bad.append(f"{sname}:zero")' \
+		'if bad:' \
+		'    sys.stderr.write("FAIL: check-embed-dual failed: " + ", ".join(bad) + "\n")' \
+		'    sys.exit(1)' \
+		'print(f"check-embed-dual: PASS ({len(req)} dual-chip embedded firmware symbols non-zero)")' \
+		| python3 - "$(NM)" "$(EXEC)" "$(CHIPS)" "$(GARNET_EMBED_FW)"
 
 # ---- Mandatory binary hygiene audits ----
 check-no-hdau-class: $(EXEC)

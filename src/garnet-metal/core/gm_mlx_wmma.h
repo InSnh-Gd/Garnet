@@ -20,7 +20,7 @@
 #include <stdint.h>
 
 #include "../garnet_devcaps.h"
-#include "../garnet_xlate_v4_bind.h"
+#include "../garnet_m2vrt_bind.h"
 
 #ifdef __cplusplus
 extern "C" {

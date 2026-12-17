@@ -47,7 +47,12 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.cooperative_matrix && dev.feats.garnet_swmmac);
     assert(dev.feats.cooperative_matrix_maintenance1);
     assert(dev.feats.shader_bfloat16 && dev.feats.shader_bfloat16_dot_product);
+    assert(dev.feats.shader_replicated_composites);
+    assert(dev.feats.ray_query && dev.feats.ray_tracing_pipeline);
+    assert(dev.feats.ray_tracing_maintenance1 && dev.feats.ray_tracing_pipeline_trace_rays_indirect2);
     assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
+    assert(mv.last_rep_comp_enabled == 1u && mv.last_rt_maint1_enabled == 1u &&
+           mv.last_rt_trace_indirect2_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
     assert(dev.async_transfer_on && dev.transfer_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
@@ -85,7 +90,11 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(ws.vulkan14_paths == 0u);
     assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
     assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
+    assert(!ws.feats.shader_replicated_composites);
+    assert(!ws.feats.ray_tracing_maintenance1 && !ws.feats.ray_tracing_pipeline_trace_rays_indirect2);
     assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
+    assert(mv.last_rep_comp_enabled == 0u && mv.last_rt_maint1_enabled == 0u &&
+           mv.last_rt_trace_indirect2_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
     assert(!ws.feats.unified_image_layouts);
     assert(!ws.feats.host_image_copy);
@@ -364,6 +373,8 @@ static void test_restored_extensions_and_spec_dependencies(void) {
         VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
         VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME,
+        VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME,
         VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
         VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME,
         VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
@@ -408,16 +419,24 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.feats.deferred_host_ops && !dev.feats.accel_struct);
     assert(!dev.feats.ray_query && !dev.feats.ray_tracing_pipeline);
+    assert(!dev.feats.ray_tracing_maintenance1 && !dev.feats.ray_tracing_pipeline_trace_rays_indirect2);
+    assert(mv.last_rt_maint1_enabled == 0u && mv.last_rt_trace_indirect2_enabled == 0u);
     assert(!mock_enabled_ext(&mv, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
+    assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME));
     gm_vk_device_close(&dev);
     mv.omit_deferred_host_ops = false;
 
-    /* Omitting VK_KHR_pipeline_library must gate off GPL and ray_tracing_pipeline. */
+    /* Omitting VK_KHR_pipeline_library must gate off GPL, ray_tracing_pipeline, and
+     * rayTracingPipelineTraceRaysIndirect2 while keeping ray_query + rayTracingMaintenance1 active. */
     mv.omit_pipeline_library = true;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.feats.pipeline_library && !dev.feats.gpl && !dev.feats.ray_tracing_pipeline);
+    assert(dev.feats.ray_query && dev.feats.ray_tracing_maintenance1);
+    assert(!dev.feats.ray_tracing_pipeline_trace_rays_indirect2);
+    assert(mv.last_rt_maint1_enabled == 1u && mv.last_rt_trace_indirect2_enabled == 0u);
     assert(!mock_enabled_ext(&mv, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
     assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
+    assert(mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME));
     gm_vk_device_close(&dev);
     mv.omit_pipeline_library = false;
 
@@ -432,6 +451,35 @@ static void test_restored_extensions_and_spec_dependencies(void) {
     gm_vk_device_close(&dev);
     mv.omit_coop_matrix_maint1 = false;
     mv.omit_bf16_dot_product = false;
+
+    /* Omitting VK_EXT_shader_replicated_composites or VK_KHR_ray_tracing_maintenance1 rolls back cleanly. */
+    mv.omit_replicated_composites = true;
+    mv.omit_rt_maint1 = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.cooperative_matrix && dev.feats.ray_query && dev.feats.ray_tracing_pipeline);
+    assert(!dev.feats.shader_replicated_composites);
+    assert(!dev.feats.ray_tracing_maintenance1 && !dev.feats.ray_tracing_pipeline_trace_rays_indirect2);
+    assert(mv.last_rep_comp_enabled == 0u && mv.last_rt_maint1_enabled == 0u &&
+           mv.last_rt_trace_indirect2_enabled == 0u);
+    assert(!mock_enabled_ext(&mv, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME));
+    assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_replicated_composites = false;
+    mv.omit_rt_maint1 = false;
+
+    /* Advertised extension with VK_FALSE feature bit must also fail closed without enabling the extension. */
+    mv.disable_replicated_composites_feat = true;
+    mv.disable_rt_maint1_feat = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.shader_replicated_composites);
+    assert(!dev.feats.ray_tracing_maintenance1 && !dev.feats.ray_tracing_pipeline_trace_rays_indirect2);
+    assert(mv.last_rep_comp_enabled == 0u && mv.last_rt_maint1_enabled == 0u &&
+           mv.last_rt_trace_indirect2_enabled == 0u);
+    assert(!mock_enabled_ext(&mv, VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME));
+    assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.disable_replicated_composites_feat = false;
+    mv.disable_rt_maint1_feat = false;
 
     /* WindowServer and GARNET_NO_ASYNC_COMPUTE=1 must disable async_compute_on and pin compute_qfi == gfx_qfi. */
     assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);

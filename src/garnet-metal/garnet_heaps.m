@@ -68,6 +68,15 @@
 
 @end
 
+static bool gm_heap_mlx_vram_residency_enabled(void) {
+    static bool s_enabled = true;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_enabled = gm_mlx_vram_residency_env_enabled(garnet_getenv("GARNET_MLX_VRAM_RESIDENCY"));
+    });
+    return s_enabled;
+}
+
 typedef struct {
     void    *heap_retained;
     uint64_t alloc_id;
@@ -217,11 +226,12 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     gm_heap_alloc_init(&_alloc, (uint64_t)_size);
     _hb = [RDNA4HeapBacking new];
 
-    /* Allocate Vulkan backing memory using budgeted Dual-BAR placement with OOM fallback. */
+    /* Allocate Vulkan backing memory using budgeted Full-BAR placement with OOM fallback. */
     if (RDNA4R.ok && _size > 0) {
         uint64_t vramUsed = atomic_load_explicit(&RDNA4P.core.vram_alloc_total, memory_order_acquire);
-        gm_heap_placement_t plan = gm_heap_plan_placement_budgeted(
-            &RDNA4R.coreDev, vramUsed, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
+        gm_heap_placement_t plan = gm_heap_plan_placement_mlx(
+            &RDNA4R.coreDev, vramUsed, (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size,
+            gm_heap_mlx_vram_residency_enabled());
         gm_heap_placement_t effPlan = plan;
         if (!gm_heap_alloc_backing(&plan, (uint64_t)_size, &_backing, &effPlan)) {
             return nil;
@@ -306,8 +316,9 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     gm_heap_placement_t plan = _placement;
     if (!plan.valid || plan.mem_type < 0) {
         uint64_t vramUsed = atomic_load_explicit(&RDNA4P.core.vram_alloc_total, memory_order_acquire);
-        plan = gm_heap_plan_placement_budgeted(&RDNA4R.coreDev, vramUsed,
-                                               (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size);
+        plan = gm_heap_plan_placement_mlx(&RDNA4R.coreDev, vramUsed,
+                                          (uint32_t)_sm, (uint32_t)_type, (uint64_t)_size,
+                                          gm_heap_mlx_vram_residency_enabled());
     }
     RDNA4Mem fresh;
     memset(&fresh, 0, sizeof(fresh));

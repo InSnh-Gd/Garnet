@@ -27,6 +27,10 @@ void retry_deferred(IOService *owner);
 // Safe to call unconditionally in stop().
 void uninstall();
 
+// Re-evaluate AMFIAnchor native clearance post-boot (e.g. if Seatbelt clearance
+// is confirmed dynamically, removes any active text patch cleanly).
+void reevaluate_amfi_clearance(IOService *owner);
+
 // Runtime switch for VT XPC / replayd exact-binary executable mmap exemption
 // (defaults ON unless garnet-gva=0 or garnet-webkitgpu=0 disables it).
 void set_vt_xpc_mmap(bool enabled);

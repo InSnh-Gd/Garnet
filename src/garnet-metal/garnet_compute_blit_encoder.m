@@ -126,56 +126,9 @@ static void gm_compute_fill_buf_residuals(const rdna4x_v4_bind_plan_t *plan,
     }
 }
 
-typedef struct {
-    uint32_t gbase[3];
-    uint32_t local[3];
-    uint32_t groups[3];
-} GMComputeRegion;
-
-/* Decompose a Metal thread grid (threads[0..2]) against nominal threadgroup size
- * (nom[0..2]) into 1..8 uniform-workgroup regions so non-uniform dispatchThreads:
- * never executes out-of-bounds lanes on Vulkan. */
-static uint32_t gm_decompose_compute_grid(const uint32_t threads[3], const uint32_t nom[3],
-                                          GMComputeRegion out[8]) {
-    uint32_t nSeg[3];
-    uint32_t segBase[3][2];
-    uint32_t segLocal[3][2];
-    uint32_t segGroups[3][2];
-
-    for (uint32_t d = 0u; d < 3u; ++d) {
-        uint32_t t = threads[d];
-        uint32_t l = nom[d] ? nom[d] : 1u;
-        uint32_t full = t / l;
-        uint32_t rem = t % l;
-        nSeg[d] = 0u;
-        if (full > 0u) {
-            segBase[d][nSeg[d]] = 0u;
-            segLocal[d][nSeg[d]] = l;
-            segGroups[d][nSeg[d]] = full;
-            nSeg[d]++;
-        }
-        if (rem > 0u) {
-            segBase[d][nSeg[d]] = full;
-            segLocal[d][nSeg[d]] = rem;
-            segGroups[d][nSeg[d]] = 1u;
-            nSeg[d]++;
-        }
-        if (nSeg[d] == 0u) return 0u;
-    }
-
-    uint32_t count = 0u;
-    for (uint32_t iz = 0u; iz < nSeg[2]; ++iz) {
-        for (uint32_t iy = 0u; iy < nSeg[1]; ++iy) {
-            for (uint32_t ix = 0u; ix < nSeg[0]; ++ix) {
-                GMComputeRegion *r = &out[count++];
-                r->gbase[0] = segBase[0][ix];     r->gbase[1] = segBase[1][iy];     r->gbase[2] = segBase[2][iz];
-                r->local[0] = segLocal[0][ix];    r->local[1] = segLocal[1][iy];    r->local[2] = segLocal[2][iz];
-                r->groups[0] = segGroups[0][ix];  r->groups[1] = segGroups[1][iy];  r->groups[2] = segGroups[2][iz];
-            }
-        }
-    }
-    return count;
-}
+/* Ragged dispatchThreads: lowering is handled natively by metal2vulkan-runtime
+ * (gm2vrt_plan_compute_threads: single-dispatch partial-TG / grid_tile lowering).
+ * Legacy 8-region grid decomposition is retired. */
 
 /* ---- Native GFX12 WMMA Conv2D pipeline cache (fail-closed, opt-in via GARNET_MPS_WMMA) ---- */
 typedef struct {
@@ -1044,16 +997,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     return queued;
 }
 
-static BOOL gm_partial_tg_enabled(void) {
-    static dispatch_once_t once;
-    static BOOL enabled = YES;
-    dispatch_once(&once, ^{
-        const char *env = garnet_getenv("GARNET_PARTIAL_TG");
-        enabled = !(env && env[0] == '0' && env[1] == '\0');
-    });
-    return enabled;
-}
-
 static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDNA4StageState *st,
                                     uint64_t *loOut, uint64_t *hiOut) {
     uint64_t lo = 0ull, hi = 0ull;
@@ -1129,6 +1072,155 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         }
     }
     return YES;
+}
+
+/* Build the per-dispatch resource access list for gm_hazard_tracker_t.
+ * Falls back conservatively to wild_read/wild_write when the ABI v4 bind plan is
+ * unavailable or argument buffers / indirect BDA / RT / WMMA may alias arbitrary memory. */
+static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
+                                             RDNA4ComputePipelineState *realPso,
+                                             const rdna4x_v4_bind_plan_t *plan,
+                                             const RDNA4StageState *st,
+                                             const gm_stage_slots_t *slots,
+                                             const uint64_t storageMask[2],
+                                             uint32_t readonlySlots,
+                                             BOOL hasArgRes,
+                                             BOOL indirect,
+                                             RDNA4Buffer *indBuf,
+                                             NSUInteger indOff,
+                                             gm_hazard_access_t *outAccesses,
+                                             uint32_t maxAccesses,
+                                             gm_hazard_dispatch_t *outDisp) {
+    memset(outDisp, 0, sizeof(*outDisp));
+    outDisp->accesses = outAccesses;
+
+    const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
+    const BOOL planReady = (plan != NULL && realPso != nil && [realPso rdna4IsV4] && sp != NULL);
+    const BOOL mpsWmmaEligible = (realPso != nil && [realPso rdna4MpsWmmaInfo]->eligible);
+    const BOOL mayAliasWild =
+        !planReady ||
+        realPso->_icb ||
+        realPso->_tracePipeline ||
+        realPso->_tensorMatrix ||
+        realPso->_indirectStorageImages ||
+        realPso->_hasAddressRegistry ||
+        realPso->_fast.wmma.eligible ||
+        mpsWmmaEligible ||
+        (cb != nil && cb->_core.uses_indirect_argbuf_or_rt) ||
+        hasArgRes ||
+        (sp != NULL && sp->argument_table_size > 0u);
+    if (mayAliasWild) {
+        outDisp->wild_read = true;
+        outDisp->wild_write = true;
+    }
+
+    uint32_t n = 0u;
+    for (uint32_t bm = slots->buf_mask; bm && n < maxAccesses; bm &= bm - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(bm);
+        RDNA4Buffer *b = st->buf[i].b;
+        if (!b) continue;
+        RDNA4Heap *hp = [b->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)b->_hpHeap : nil;
+        const BOOL useManagedVram = (b->_mem.mem == VK_NULL_HANDLE && b->_hasManaged &&
+                                     b->_managed.vram_mem.mem != VK_NULL_HANDLE);
+        const VkDeviceMemory rawMem = useManagedVram ? b->_managed.vram_mem.mem : b->_mem.mem;
+        const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+        const uint64_t allocOff = useManagedVram ? (uint64_t)b->_managed.vram_mem.offset : (uint64_t)b->_mem.off;
+        const uint64_t allocSz  = useManagedVram ? (uint64_t)b->_managed.vram_mem.size : (uint64_t)b->_mem.size;
+        const uint64_t bindOff = st->buf[i].off;
+        const uint64_t remLen = (st->buf[i].len > bindOff) ? (st->buf[i].len - bindOff) : 0ull;
+        const uint64_t memOff = memId ? (allocOff + (uint64_t)b->_vkoff + bindOff) : 0ull;
+        const uint64_t memSz  = memId ? (remLen ? remLen : allocSz) : 0ull;
+        const bool isWrite = (((readonlySlots >> i) & 1u) == 0u) && !b->_hostReadOnly;
+        outAccesses[n++] = (gm_hazard_access_t){
+            .res_id = b->_resUid ? b->_resUid : (uint64_t)(uintptr_t)b,
+            .mem_id = memId,
+            .mem_offset = memOff,
+            .mem_size = memSz,
+            .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+            .heap_offset = hp ? (uint64_t)b->_hpOff : 0ull,
+            .heap_size = hp ? (uint64_t)(b->_hpSize ? b->_hpSize : b->_len) : 0ull,
+            .hazard_mode = (uint8_t)b->_hz,
+            .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+            .is_write = isWrite,
+            .aliasable = (b->_aliasable || b->_hpAl) ? true : false,
+        };
+    }
+
+    if (indirect && indBuf && n < maxAccesses) {
+        RDNA4Heap *hp = [indBuf->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)indBuf->_hpHeap : nil;
+        const BOOL useManagedVram = (indBuf->_mem.mem == VK_NULL_HANDLE && indBuf->_hasManaged &&
+                                     indBuf->_managed.vram_mem.mem != VK_NULL_HANDLE);
+        const VkDeviceMemory rawMem = useManagedVram ? indBuf->_managed.vram_mem.mem : indBuf->_mem.mem;
+        const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+        const uint64_t allocOff = useManagedVram ? (uint64_t)indBuf->_managed.vram_mem.offset : (uint64_t)indBuf->_mem.off;
+        const uint64_t memOff = memId ? (allocOff + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
+        outAccesses[n++] = (gm_hazard_access_t){
+            .res_id = indBuf->_resUid ? indBuf->_resUid : (uint64_t)(uintptr_t)indBuf,
+            .mem_id = memId,
+            .mem_offset = memOff,
+            .mem_size = memId ? 12ull : 0ull,
+            .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+            .heap_offset = hp ? (uint64_t)indBuf->_hpOff : 0ull,
+            .heap_size = hp ? (uint64_t)(indBuf->_hpSize ? indBuf->_hpSize : indBuf->_len) : 0ull,
+            .hazard_mode = (uint8_t)indBuf->_hz,
+            .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+            .is_write = false,
+            .aliasable = (indBuf->_aliasable || indBuf->_hpAl) ? true : false,
+        };
+    }
+
+    const uint64_t texMasks[2] = { st->texMaskLo, st->texMaskHi };
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        for (uint64_t tm = texMasks[w]; tm && n < maxAccesses; tm &= tm - 1ull) {
+            const uint32_t idx = w * 64u + (uint32_t)__builtin_ctzll(tm);
+            RDNA4Texture *t = st->tex[idx];
+            if (!t) continue;
+            RDNA4Texture *root = t;
+            while (root->_parentTex) root = root->_parentTex;
+            const bool isWrite = (((storageMask[w] >> (idx % 64u)) & 1ull) != 0ull) &&
+                                 rdna4_texture_shader_writable(t);
+            if (root->_parentBuf) {
+                RDNA4Buffer *pb = root->_parentBuf;
+                RDNA4Heap *hp = [pb->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)pb->_hpHeap : nil;
+                const BOOL useManagedVram = (pb->_mem.mem == VK_NULL_HANDLE && pb->_hasManaged &&
+                                             pb->_managed.vram_mem.mem != VK_NULL_HANDLE);
+                const VkDeviceMemory rawMem = useManagedVram ? pb->_managed.vram_mem.mem : pb->_mem.mem;
+                const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+                const uint64_t allocOff = useManagedVram ? (uint64_t)pb->_managed.vram_mem.offset : (uint64_t)pb->_mem.off;
+                const uint64_t allocSz  = useManagedVram ? (uint64_t)pb->_managed.vram_mem.size : (uint64_t)pb->_mem.size;
+                outAccesses[n++] = (gm_hazard_access_t){
+                    .res_id = pb->_resUid ? pb->_resUid : (uint64_t)(uintptr_t)pb,
+                    .mem_id = memId,
+                    .mem_offset = memId ? (allocOff + (uint64_t)pb->_vkoff + (uint64_t)root->_bufOff) : 0ull,
+                    .mem_size = memId ? (uint64_t)(pb->_len > root->_bufOff ? (pb->_len - root->_bufOff) : allocSz) : 0ull,
+                    .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+                    .heap_offset = hp ? (uint64_t)pb->_hpOff : 0ull,
+                    .heap_size = hp ? (uint64_t)(pb->_hpSize ? pb->_hpSize : pb->_len) : 0ull,
+                    .hazard_mode = (uint8_t)pb->_hz,
+                    .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+                    .is_write = isWrite,
+                    .aliasable = (pb->_aliasable || pb->_hpAl) ? true : false,
+                };
+            } else {
+                RDNA4Heap *hp = [root->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)root->_hpHeap : nil;
+                const uint64_t memId = root->_mem.mem ? (uint64_t)(uintptr_t)root->_mem.mem : 0ull;
+                outAccesses[n++] = (gm_hazard_access_t){
+                    .res_id = root->_resUid ? root->_resUid : (uint64_t)(uintptr_t)root,
+                    .mem_id = memId,
+                    .mem_offset = memId ? (uint64_t)root->_mem.off : 0ull,
+                    .mem_size = memId ? (uint64_t)root->_mem.size : 0ull,
+                    .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+                    .heap_offset = hp ? (uint64_t)root->_hpOff : 0ull,
+                    .heap_size = hp ? (uint64_t)(root->_hpSize ? root->_hpSize : root->_mem.size) : 0ull,
+                    .hazard_mode = (uint8_t)((root->_opts >> 8) & 0x3u),
+                    .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+                    .is_write = isWrite,
+                    .aliasable = (root->_aliasable || root->_hpAl) ? true : false,
+                };
+            }
+        }
+    }
+    outDisp->count = n;
 }
 
 /* Core ABI v4 compute dispatch engine (handles native GFX12 compute PM4 on dedicated
@@ -1222,9 +1314,10 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         return;
     }
 
+    const uint32_t planRoSlots = plan ? (plan->ro_slots | realPso->_readonlyBufferSlots) : 0u;
     const uint32_t readonlySlots = (realPso->_icb || realPso->_tracePipeline || realPso->_tensorMatrix ||
                                     [realPso rdna4MpsWmmaInfo]->eligible || realPso->_fast.wmma.eligible ||
-                                    _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : realPso->_readonlyBufferSlots;
+                                    _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : planRoSlots;
     for (uint32_t slots = _slots.buf_mask & ~readonlySlots; slots; slots &= slots - 1u) {
         RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
         if (b && b->_hasManaged)
@@ -1261,8 +1354,10 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
 
     /* Mark only textures bound to actual storage-image/texel slots (or all writable slots when
      * the kernel uses indirect storage images) so sampled-only ShaderWrite IOSurfaces never trigger writeback. */
+    uint64_t storageMask[2] = { 0ull, 0ull };
     if (_st.texMaskLo || _st.texMaskHi) {
-        uint64_t storageMask[2] = { realPso->_storageSlots[0], realPso->_storageSlots[1] };
+        storageMask[0] = realPso->_storageSlots[0];
+        storageMask[1] = realPso->_storageSlots[1];
         if (realPso->_indirectStorageImages) {
             storageMask[0] = _st.texMaskLo;
             storageMask[1] = _st.texMaskHi;
@@ -1306,6 +1401,20 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             }
         }
     }
+
+    /* Evaluate per-CB resource hazards for serial compute encoders (default-ON;
+     * GARNET_HAZARD_TRACK=0 falls back to conservative _pendingSerialBarrier). */
+    gm_hazard_access_t hzAccesses[GM_HAZARD_MAX_INLINE_ACCESS];
+    gm_hazard_dispatch_t hzDisp;
+    gm_compute_build_hazard_dispatch(_cb, realPso, plan, &_st, &_slots, storageMask,
+                                     readonlySlots,
+                                     (_argumentResources.count > 0u || _argumentWritable.count > 0u),
+                                     indirect, indBuf, indOff,
+                                     hzAccesses, GM_HAZARD_MAX_INLINE_ACCESS, &hzDisp);
+    const BOOL needSerialHazard = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled
+            ? (gm_hazard_needs_barrier(&_cb->_hazard, &hzDisp) ? YES : NO)
+            : _pendingSerialBarrier);
 
     /* 0. Try native GFX12 compute PM4 fast path using Mesa 27 ACO ISA export on dedicated
      * async compute KCQ (GARNET_NATIVE_PM4=0 kill-switch, ICB/RT, or any unsupported SGPR/VA
@@ -1476,8 +1585,9 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                     }
                 }
                 if (_pm4Active) {
-                    if (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier) {
+                    if (needSerialHazard) {
                         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                        gm_hazard_on_barrier(&_cb->_hazard);
                         _pendingSerialBarrier = NO;
                     }
                     gm_pm4_status_t pst = gm_pm4_compute_set_aco_shader(&_pm4Enc, &pm4Info);
@@ -1498,6 +1608,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                     if (pst == GM_PM4_OK) {
                         [_cb rdna4Retain:realPso];
                         _set0Dirty = NO;
+                        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                         return;
                     }
@@ -1519,9 +1630,8 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     /* Flush pending barriers from prior encoders (always strictly ordered in Metal, even for
      * MTLDispatchTypeConcurrent) plus intra-encoder serial dispatch hazards in a single barrier. */
     {
-        const BOOL needSerial = (_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier);
         [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                                   forceCompute:needSerial
+                                   forceCompute:needSerialHazard
                                      concurrent:NO
                                        indirect:indirect
                                     indirectBuf:indBuf
@@ -1536,6 +1646,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             [self rdna4ResetComputeCache];
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
             _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
@@ -1552,6 +1663,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             [self rdna4ResetComputeCache];
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
             _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
@@ -1579,14 +1691,14 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             }
             wreq.grid[0] = g[0]; wreq.grid[1] = g[1]; wreq.grid[2] = g[2];
             wreq.batch = g[2];
-            const uint32_t outSlot = (realPso->_fast.wmma.op_kind >= GM_WMMA_OP_GEMM_FP16 &&
-                                      realPso->_fast.wmma.op_kind <= GM_WMMA_OP_GEMM_FP32) ? 3u : 2u;
+            const uint32_t outSlot = gm_wmma_op_is_gemm(realPso->_fast.wmma.op_kind) ? 3u : 2u;
             wreq.d_read_only = ((_slots.buf_mask >> outSlot) & 1u) ? _slots.bufs[outSlot].read_only : false;
             if (gm_wmma_dispatch_hook(&RDNA4R.pipeMgr, &realPso->_fast, &wreq, _vkCmd,
                                       realPso->_fast.base_pipeline, realPso->_fast.layout, NULL)) {
                 [self rdna4ResetComputeCache];
                 _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
                 _dispatchedAny = YES;
+                gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                 _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                 return;
             }
@@ -1660,6 +1772,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             _cb->_core.segment_work_mask |= GM_SEG_WORK_COMPUTE;
         }
         _dispatchedAny = YES;
+        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
         return;
     }
@@ -1679,12 +1792,13 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
             [self rdna4ResetComputeCache];
             _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
             _dispatchedAny = YES;
+            gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
             _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
             return;
         }
     }
 
-    /* 4. Standard ABI v4 compute dispatch (uniform, lazy partial-TG, or fallback multi-region). */
+    /* 4. metal2vulkan-runtime compute dispatch (uniform or single-dispatch partial-TG / grid_tile). */
     uint32_t threads[3];
     for (uint32_t d = 0u; d < 3u; ++d) {
         if (exact) {
@@ -1698,7 +1812,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
 
     const BOOL isRagged = exact &&
         ((threads[0] % nom[0]) != 0u || (threads[1] % nom[1]) != 0u || (threads[2] % nom[2]) != 0u);
-    if (isRagged && gm_partial_tg_enabled() && [realPso rdna4IsV4]) {
+    if (isRagged) {
         const rdna4x_v4_bind_plan_t *ptgPlan = NULL;
         VkPipelineLayout ptgLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout ptgDsl = VK_NULL_HANDLE;
@@ -1706,86 +1820,82 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         BOOL ptgIndirectStorage = NO;
         const uint64_t *ptgStorageSlots = NULL;
         const uint32_t *ptgCIdx = NULL;
-        if ([realPso rdna4V4PreparePartialPlan:&ptgPlan layout:&ptgLayout dsl:&ptgDsl
-                                      pushDesc:&ptgPushDesc indirectStorage:&ptgIndirectStorage
-                                  storageSlots:&ptgStorageSlots constexprIndices:&ptgCIdx]) {
-            const uint32_t ptgSpecLocal[3] = {
-                ptgPlan->uses_grid_tiles ? 256u : nom[0],
-                ptgPlan->uses_grid_tiles ? 1u : nom[1],
-                ptgPlan->uses_grid_tiles ? 1u : nom[2],
-            };
-            uint32_t ptgNom[3];
-            if (ptgPlan->uses_grid_tiles) {
-                gm_grid_tile(threads, ptgNom);
-            } else {
-                ptgNom[0] = nom[0]; ptgNom[1] = nom[1]; ptgNom[2] = nom[2];
-            }
-            const BOOL ptgStorageAlpha = !ptgIndirectStorage && ptgStorageSlots &&
-                ((ptgStorageSlots[0] & _slots.storage_alpha_mask[0]) ||
-                 (ptgStorageSlots[1] & _slots.storage_alpha_mask[1]));
-            uint64_t ptgSparseLo = 0ull, ptgSparseHi = 0ull;
-            gm_compute_sparse_masks(ptgPlan, &_st, &ptgSparseLo, &ptgSparseHi);
-            VkPipeline ptgPipe = [realPso rdna4V4PartialPipelineForLocal:ptgSpecLocal multiRegion:YES
-                                                               tgLengths:_tgMemLen tgCount:_slots.tg_count
-                                                                sparseLo:ptgSparseLo sparseHi:ptgSparseHi
-                                                            storageAlpha:ptgStorageAlpha];
-            if (ptgPipe != VK_NULL_HANDLE) {
-                const uint32_t z3[3] = { 0u, 0u, 0u };
-                if (ptgCIdx) memcpy(cin.constexpr_samp_idx, ptgCIdx, sizeof(cin.constexpr_samp_idx));
-                else memset(cin.constexpr_samp_idx, 0, sizeof(cin.constexpr_samp_idx));
-                cin.log_buffer_addr = ptgPlan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull;
-                rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, ptgNom, threads, 1u);
-                if (![self rdna4BindComputeV4Layout:ptgLayout dsl:ptgDsl usePush:ptgPushDesc plan:ptgPlan inputs:&cin]) {
-                    return;
-                }
-                if (ptgPipe != _boundPipe && vk->cmd_bind_pipeline) {
-                    vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptgPipe);
-                    _boundPipe = ptgPipe;
-                }
-                if (vk->cmd_dispatch) {
-                    const uint32_t nx = ptgNom[0] ?: 1u;
-                    const uint32_t ny = ptgNom[1] ?: 1u;
-                    const uint32_t nz = ptgNom[2] ?: 1u;
-                    const uint32_t gx = 1u + (threads[0] - 1u) / nx;
-                    const uint32_t gy = 1u + (threads[1] - 1u) / ny;
-                    const uint32_t gz = 1u + (threads[2] - 1u) / nz;
-                    vk->cmd_dispatch(_vkCmd, gx, gy, gz);
-                }
-                _dispatchedAny = YES;
-                _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
-                _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
-                return;
-            }
-        }
-    }
-
-    GMComputeRegion regs[8];
-    uint32_t nr = gm_decompose_compute_grid(threads, nom, regs);
-    if (nr == 0u) return;
-
-    const BOOL multiRegion = (nr > 1u);
-    for (uint32_t r = 0u; r < nr; ++r) {
-        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, regs[r].gbase, nom, threads, 0u);
-        if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+        if (![realPso rdna4IsV4] ||
+            ![realPso rdna4V4PreparePartialPlan:&ptgPlan layout:&ptgLayout dsl:&ptgDsl
+                                       pushDesc:&ptgPushDesc indirectStorage:&ptgIndirectStorage
+                                   storageSlots:&ptgStorageSlots constexprIndices:&ptgCIdx]) {
+            [_cb rdna4Fail:rdna4_err(63, @"failed to prepare partial-threadgroup compute plan")];
             return;
         }
-        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
-                                                 tgLengths:_tgMemLen tgCount:_slots.tg_count
-                                                  sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
-        if (pipe == VK_NULL_HANDLE) {
-            [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
+        gm2vrt_compute_dispatch_plan_t dplan;
+        if (gm2vrt_plan_compute_threads(&RDNA4R.m2vrt.api, threads, nom,
+                                        ptgPlan->uses_grid_tiles ? 0u : 1u, &dplan) != GM2VRT_OK) {
+            [_cb rdna4Fail:rdna4_err(63, @"invalid ragged compute dispatch grid")];
             return;
         }
-        if (pipe != _boundPipe && vk->cmd_bind_pipeline) {
-            vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            _boundPipe = pipe;
+        const uint32_t *ptgNom = ptgPlan->uses_grid_tiles ? dplan.grid_tile : nom;
+        const BOOL ptgStorageAlpha = !ptgIndirectStorage && ptgStorageSlots &&
+            ((ptgStorageSlots[0] & _slots.storage_alpha_mask[0]) ||
+             (ptgStorageSlots[1] & _slots.storage_alpha_mask[1]));
+        uint64_t ptgSparseLo = 0ull, ptgSparseHi = 0ull;
+        gm_compute_sparse_masks(ptgPlan, &_st, &ptgSparseLo, &ptgSparseHi);
+        VkPipeline ptgPipe = [realPso rdna4V4PartialPipelineForLocal:dplan.workgroup_size multiRegion:YES
+                                                           tgLengths:_tgMemLen tgCount:_slots.tg_count
+                                                            sparseLo:ptgSparseLo sparseHi:ptgSparseHi
+                                                        storageAlpha:ptgStorageAlpha];
+        if (ptgPipe == VK_NULL_HANDLE) {
+            [_cb rdna4Fail:rdna4_err(63, @"failed to compile partial-threadgroup compute pipeline")];
+            return;
+        }
+        const uint32_t z3[3] = { 0u, 0u, 0u };
+        if (ptgCIdx) memcpy(cin.constexpr_samp_idx, ptgCIdx, sizeof(cin.constexpr_samp_idx));
+        else memset(cin.constexpr_samp_idx, 0, sizeof(cin.constexpr_samp_idx));
+        cin.log_buffer_addr = ptgPlan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull;
+        rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, ptgNom, threads, 1u);
+        if (![self rdna4BindComputeV4Layout:ptgLayout dsl:ptgDsl usePush:ptgPushDesc plan:ptgPlan inputs:&cin]) {
+            return;
+        }
+        if (ptgPipe != _boundPipe && vk->cmd_bind_pipeline) {
+            vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, ptgPipe);
+            _boundPipe = ptgPipe;
         }
         if (vk->cmd_dispatch) {
-            vk->cmd_dispatch(_vkCmd, regs[r].groups[0], regs[r].groups[1], regs[r].groups[2]);
+            vk->cmd_dispatch(_vkCmd, dplan.group_count[0], dplan.group_count[1], dplan.group_count[2]);
         }
+        _dispatchedAny = YES;
+        _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+        gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
+        _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
+        return;
+    }
+
+    const uint32_t z3[3] = { 0u, 0u, 0u };
+    const uint32_t groups[3] = {
+        threads[0] / (nom[0] ?: 1u),
+        threads[1] / (nom[1] ?: 1u),
+        threads[2] / (nom[2] ?: 1u),
+    };
+    rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, nom, threads, 0u);
+    if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
+        return;
+    }
+    VkPipeline pipe = [realPso rdna4V4PipelineForLocal:nom multiRegion:NO
+                                             tgLengths:_tgMemLen tgCount:_slots.tg_count
+                                              sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
+    if (pipe == VK_NULL_HANDLE) {
+        [_cb rdna4Fail:rdna4_err(63, @"failed to compile compute pipeline variant")];
+        return;
+    }
+    if (pipe != _boundPipe && vk->cmd_bind_pipeline) {
+        vk->cmd_bind_pipeline(_vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        _boundPipe = pipe;
+    }
+    if (vk->cmd_dispatch) {
+        vk->cmd_dispatch(_vkCmd, groups[0], groups[1], groups[2]);
     }
     _dispatchedAny = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_COMPUTE;
+    gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
     _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
 }
 
@@ -1818,10 +1928,12 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     (void)scope;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
+    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
     _pendingSerialBarrier = NO;
 }
 
@@ -1829,10 +1941,12 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
     (void)resources; (void)count;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
+    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
     _pendingSerialBarrier = NO;
 }
 
@@ -1933,8 +2047,11 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                               forceCompute:(_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier)
+                               forceCompute:needIcbSerial
                                  concurrent:NO
                                    indirect:YES];
     if ([icb rdna4UseGPUExecution]) {
@@ -1946,6 +2063,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                               indirectOffset:0
                                  useIndirect:NO];
         _dispatchedAny = YES;
+        gm_hazard_record_dispatch(&_cb->_hazard, &icbHz);
         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
         return;
     }
@@ -2016,8 +2134,11 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
+        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
-                               forceCompute:(_dispatchType == MTLDispatchTypeSerial && _pendingSerialBarrier)
+                               forceCompute:needIcbSerial
                                  concurrent:NO
                                    indirect:YES];
     [self rdna4ResetComputeCache];
@@ -2028,6 +2149,7 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                           indirectOffset:indirectBufferOffset
                              useIndirect:YES];
     _dispatchedAny = YES;
+    gm_hazard_record_dispatch(&_cb->_hazard, &icbHz);
     _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
 }
 
@@ -2185,6 +2307,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     static BOOL s_disabled = YES;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *noAsync = garnet_getenv("GARNET_NO_ASYNC_SDMA");
+        if (noAsync && strcmp(noAsync, "1") == 0) {
+            s_disabled = YES;
+            return;
+        }
         const char *v = garnet_getenv("GARNET_SDMA_BLIT");
         const int enabled = garnet_radv_v021_sdma_blit_enabled(
             (rdna4_is_ws() || RDNA4R.coreDev.is_ws) ? 1 : 0,
@@ -2336,24 +2463,39 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     else rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const BOOL multiDepth = (dt->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [sb rdna4VkOffset] + (VkDeviceSize)soff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + dt->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + dt->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const BOOL envDisabled = gm_sdma_blit_env_disabled();
+    const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
+        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
+    const uint64_t srcVkBase = (uint64_t)[sb rdna4VkOffset];
+    const gm_sdma_buf_tex_req_t btReq = {
+        .dir              = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf              = [sb vkBuffer],
+        .buf_off          = srcVkBase + (uint64_t)soff,
+        .buf_len          = srcVkBase + (uint64_t)sb->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = dt->_img,
+        .img_layout       = dstLay,
+        .aspect_mask      = gm_blit_aspect(f, options),
+        .mip_level        = (uint32_t)(level + dt->_parentLevel),
+        .array_slice      = (uint32_t)(slice + dt->_parentSlice),
+        .origin_x         = (int32_t)origin.x,
+        .origin_y         = (int32_t)origin.y,
+        .origin_z         = (int32_t)origin.z,
+        .width            = (uint32_t)(size.width ?: 1),
+        .height           = (uint32_t)(size.height ?: 1),
+        .depth            = (uint32_t)(size.depth ?: 1),
+        .bpp              = bpp,
+        .block_dim        = bd,
+        .sample_count     = (uint32_t)(dt->_samples ?: 1u),
+        .is_3d            = (dt->_tt == MTLTextureType3D) ? true : false,
+        .is_depth_stencil = [dt rdna4IsDS] ? true : false,
+        .dst_read_only    = dt->_hostReadOnly ? true : false,
+        .host_only        = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_vkCmd, [sb vkBuffer], dt->_img, dstLay, 1u, &bic);
-    }
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
     _transferWriteDirty = YES;
@@ -2408,24 +2550,39 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const BOOL multiDepth = (st->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [db rdna4VkOffset] + (VkDeviceSize)doff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + st->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + st->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const BOOL envDisabled = gm_sdma_blit_env_disabled();
+    const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
+        &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
+    const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
+    const gm_sdma_buf_tex_req_t btReq = {
+        .dir              = GM_SDMA_DIR_TEX_TO_BUF,
+        .buf              = [db vkBuffer],
+        .buf_off          = dstVkBase + (uint64_t)doff,
+        .buf_len          = dstVkBase + (uint64_t)db->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = st->_img,
+        .img_layout       = srcLay,
+        .aspect_mask      = gm_blit_aspect(f, options),
+        .mip_level        = (uint32_t)(level + st->_parentLevel),
+        .array_slice      = (uint32_t)(slice + st->_parentSlice),
+        .origin_x         = (int32_t)origin.x,
+        .origin_y         = (int32_t)origin.y,
+        .origin_z         = (int32_t)origin.z,
+        .width            = (uint32_t)(size.width ?: 1),
+        .height           = (uint32_t)(size.height ?: 1),
+        .depth            = (uint32_t)(size.depth ?: 1),
+        .bpp              = bpp,
+        .block_dim        = bd,
+        .sample_count     = (uint32_t)(st->_samples ?: 1u),
+        .is_3d            = (st->_tt == MTLTextureType3D) ? true : false,
+        .is_depth_stencil = [st rdna4IsDS] ? true : false,
+        .dst_read_only    = db->_hostReadOnly ? true : false,
+        .host_only        = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(_vkCmd, st->_img, srcLay, [db vkBuffer], 1u, &bic);
-    }
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
     _blittedAny = YES;
     _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;

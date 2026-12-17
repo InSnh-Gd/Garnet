@@ -22,7 +22,7 @@
 #include <string.h>
 
 #include "garnet_devcaps.h"
-#include "garnet_xlate_v4_bind.h"
+#include "garnet_m2vrt_bind.h"
 
 #define GARNET_MPS_WMMA_KERNEL_NAME "AMDConvolution::ndArrayConvolution2DAMD_NHWC"
 
@@ -1047,6 +1047,779 @@ static inline void garnet_mps_wmma_eval_host(
                 const uint32_t dst_idx = pc->out_base_el + n * pc->out_stride_c +
                                          ox * pc->out_stride_x + oy * pc->out_stride_y;
                 dst[dst_idx] = val;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Extended GFX12 WMMA Recognition, Validation & Reference Simulation:
+ *   1. FP16 / BF16 / FP8 (E4M3FN, E5M2) MPSGraph / MPSMatrixMultiplication GEMM
+ *   2. NCHW Conv2D (FP32 BF16-split, FP16, BF16)
+ * ============================================================================ */
+
+#define GARNET_MPS_WMMA_NCHW_KERNEL_NAME "AMDConvolution::ndArrayConvolution2DAMD_NCHW"
+
+typedef enum {
+    GARNET_MPS_GEMM_INVALID  = 0u,
+    GARNET_MPS_GEMM_FP16     = 1u,
+    GARNET_MPS_GEMM_F1632    = 2u,
+    GARNET_MPS_GEMM_BF16     = 3u,
+    GARNET_MPS_GEMM_FP8_E4M3 = 4u,
+    GARNET_MPS_GEMM_FP8_E5M2 = 5u,
+} garnet_mps_gemm_dtype_t;
+
+typedef struct {
+    uint8_t eligible;
+    uint8_t dtype;       /* garnet_mps_gemm_dtype_t */
+    uint8_t trans_a;
+    uint8_t trans_b;
+    uint8_t aligned;
+    uint8_t is_ndarray;  /* 1 for MPSNDArrayMatrixMultiplication */
+    uint8_t out_is_f32;  /* 1 for F1632 / FP8 / FP32 output */
+    uint8_t _pad;
+    int8_t  a_slot;      /* 0 */
+    int8_t  b_slot;      /* 1 */
+    int8_t  c_slot;      /* 2 */
+    int8_t  d_slot;      /* 3 */
+    int8_t  params_slot; /* 4 */
+    uint8_t _pad2[3];
+} garnet_mps_gemm_kernel_info_t;
+
+typedef struct {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t lda_bytes;
+    uint32_t ldb_bytes;
+    uint32_t ldc_bytes;
+    uint32_t ldd_bytes;
+    float    alpha;
+    float    beta;
+    uint32_t batch;
+    uint64_t batch_stride_a;
+    uint64_t batch_stride_b;
+    uint64_t batch_stride_c;
+    uint64_t batch_stride_d;
+    uint64_t a_off, a_len;
+    uint64_t b_off, b_len;
+    uint64_t c_off, c_len;
+    uint64_t d_off, d_len;
+    uintptr_t a_id, b_id, c_id, d_id;
+    uint32_t min_ssbo_align;
+    uint8_t  d_read_only;
+    uint8_t  allow_small;
+} garnet_mps_gemm_dispatch_in_t;
+
+typedef struct {
+    uint32_t m, n, k, batch;
+    uint32_t lda_el, ldb_el, ldc_el, ldd_el;
+    uint32_t grid_x, grid_y, grid_z;
+    uint32_t spec_dtype;
+    uint32_t spec_trans_flags;
+    float    alpha;
+    float    beta;
+    uint64_t a_desc_off, b_desc_off, c_desc_off, d_desc_off;
+    uint32_t a_base_el, b_base_el, c_base_el, d_base_el;
+} garnet_mps_gemm_dispatch_out_t;
+
+static inline int garnet_mps_gemm_device_caps_ok(
+    const rdna4dc_matrix_caps *mcaps,
+    garnet_mps_gemm_dtype_t dtype,
+    int subgroup_size_control,
+    int compute_full_subgroups,
+    uint32_t min_subgroup_size,
+    uint32_t max_subgroup_size,
+    int shader_float16,
+    int shader_bfloat16,
+    int shader_float8,
+    uint32_t max_workgroup_invocations) {
+    if (!mcaps || mcaps->count == 0u) return 0;
+    if (!subgroup_size_control || !compute_full_subgroups) return 0;
+    if (min_subgroup_size == 0u || min_subgroup_size > 32u || max_subgroup_size < 32u) return 0;
+    if (max_workgroup_invocations < 128u) return 0;
+
+    switch (dtype) {
+    case GARNET_MPS_GEMM_FP16:
+        if (!shader_float16) return 0;
+        return rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F16) ||
+               rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32);
+    case GARNET_MPS_GEMM_F1632:
+        if (!shader_float16) return 0;
+        return rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_F16, RDNA4DC_MATRIX_F32);
+    case GARNET_MPS_GEMM_BF16:
+        if (!shader_bfloat16) return 0;
+        return rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_BF16, RDNA4DC_MATRIX_F32);
+    case GARNET_MPS_GEMM_FP8_E4M3:
+        if (!shader_float8) return 0;
+        return rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_E4M3, RDNA4DC_MATRIX_F32);
+    case GARNET_MPS_GEMM_FP8_E5M2:
+        if (!shader_float8) return 0;
+        return rdna4dc_tensor_matrix_supported(mcaps, RDNA4DC_MATRIX_E5M2, RDNA4DC_MATRIX_F32);
+    default:
+        return 0;
+    }
+}
+
+static inline int garnet_mps_gemm_parse_trans(const char *fn_name,
+                                              uint8_t *trans_a,
+                                              uint8_t *trans_b,
+                                              uint8_t *aligned) {
+    if (!fn_name || !trans_a || !trans_b || !aligned) return 0;
+    *trans_a = 0u;
+    *trans_b = 0u;
+    *aligned = (strstr(fn_name, "Unaligned") == NULL) ? 1u : 0u;
+    if (strstr(fn_name, "NN") != NULL) { *trans_a = 0u; *trans_b = 0u; return 1; }
+    if (strstr(fn_name, "NT") != NULL) { *trans_a = 0u; *trans_b = 1u; return 1; }
+    if (strstr(fn_name, "TN") != NULL) { *trans_a = 1u; *trans_b = 0u; return 1; }
+    if (strstr(fn_name, "TT") != NULL) { *trans_a = 1u; *trans_b = 1u; return 1; }
+    return 0;
+}
+
+static inline int garnet_mps_gemm_match_spv(
+    const char *fn_name,
+    const rdna4x_v4_bind_plan_t *plan,
+    const uint32_t *words,
+    size_t word_count,
+    garnet_mps_gemm_kernel_info_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!fn_name || !plan || !out) return 0;
+
+    uint8_t is_ndarray = (strstr(fn_name, "NDArrayMatrixMultiply") != NULL ||
+                          strstr(fn_name, "ndArrayMatrixMultiply") != NULL ||
+                          strstr(fn_name, "MPSNDArrayMatrixMultiplication") != NULL) ? 1u : 0u;
+    uint8_t is_mps_mm = (strstr(fn_name, "MatrixMultiply") != NULL ||
+                         strstr(fn_name, "MPSMatrixMultiplication") != NULL ||
+                         is_ndarray) ? 1u : 0u;
+    if (!is_mps_mm) return 0;
+
+    garnet_mps_gemm_dtype_t dtype = GARNET_MPS_GEMM_INVALID;
+    uint8_t out_is_f32 = 0u;
+    if (strstr(fn_name, "fp8e4m3") != NULL || strstr(fn_name, "f8e4m3") != NULL ||
+        strstr(fn_name, "E4M3") != NULL) {
+        dtype = GARNET_MPS_GEMM_FP8_E4M3;
+        out_is_f32 = 1u;
+    } else if (strstr(fn_name, "fp8e5m2") != NULL || strstr(fn_name, "f8e5m2") != NULL ||
+               strstr(fn_name, "E5M2") != NULL) {
+        dtype = GARNET_MPS_GEMM_FP8_E5M2;
+        out_is_f32 = 1u;
+    } else if (strstr(fn_name, "f1632") != NULL) {
+        dtype = GARNET_MPS_GEMM_F1632;
+        out_is_f32 = 1u;
+    } else if (strstr(fn_name, "bf16") != NULL || strstr(fn_name, "BF16") != NULL) {
+        dtype = GARNET_MPS_GEMM_BF16;
+        out_is_f32 = (strstr(fn_name, "bf1632") != NULL) ? 1u : 0u;
+    } else if (strstr(fn_name, "f16") != NULL || strstr(fn_name, "fp16") != NULL ||
+               strstr(fn_name, "FP16") != NULL) {
+        dtype = GARNET_MPS_GEMM_FP16;
+        out_is_f32 = 0u;
+    } else {
+        return 0;
+    }
+
+    uint8_t ta = 0u, tb = 0u, al = 1u;
+    if (!garnet_mps_gemm_parse_trans(fn_name, &ta, &tb, &al)) return 0;
+
+    /* Verify ABI v4 bind plan invariants: wave32, no bindless/arena, 5 storage buffers 0..4. */
+    if (plan->uses_bindless_heap || plan->private_arena_slot_bytes ||
+        plan->needs_zero_address || plan->uses_multi_level_rt || plan->nset0 < 5u)
+        return 0;
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp || sp->required_subgroup_size != 32u || sp->argument_table_size != 0u) return 0;
+
+    uint32_t slot_mask = 0u;
+    for (uint32_t i = 0u; i < plan->nset0; ++i) {
+        const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+        if (b->vk_type != 7u || b->source_kind != RDNA4X_V4_SET0_SRC_BUFFER ||
+            b->slot_stage != RDNA4X_V4_STAGE_KERNEL || b->count != 1u || b->slot_index >= 31u)
+            return 0;
+        slot_mask |= (1u << b->slot_index);
+    }
+    const uint32_t req_mask = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    if ((slot_mask & req_mask) != req_mask) return 0;
+
+    /* Optional SPIR-V structural safety scan (forbid atomics, calls, images). */
+    if (words && word_count >= 5u) {
+        if (words[0] != GMPS_SPV_MAGIC) return 0;
+        for (size_t pos = 5u; pos < word_count;) {
+            const uint32_t wc = words[pos] >> 16u;
+            const uint16_t op = (uint16_t)(words[pos] & 0xffffu);
+            if (wc == 0u || pos + wc > word_count) return 0;
+            if (op == GMPS_SPV_OP_FUNC_CALL || op == GMPS_SPV_OP_TYPE_IMAGE ||
+                op == GMPS_SPV_OP_TYPE_SAMP_IMG ||
+                (op >= GMPS_SPV_OP_ATOMIC_MIN && op <= GMPS_SPV_OP_ATOMIC_MAX)) {
+                return 0;
+            }
+            pos += wc;
+        }
+    }
+
+    out->eligible = 1u;
+    out->dtype = (uint8_t)dtype;
+    out->trans_a = ta;
+    out->trans_b = tb;
+    out->aligned = al;
+    out->is_ndarray = is_ndarray;
+    out->out_is_f32 = out_is_f32;
+    out->a_slot = 0;
+    out->b_slot = 1;
+    out->c_slot = 2;
+    out->d_slot = 3;
+    out->params_slot = 4;
+    return 1;
+}
+
+static inline int garnet_mps_align_elem_offset(
+    uint64_t byte_off,
+    uint64_t buf_len,
+    uint64_t elems_needed,
+    uint32_t elem_bytes,
+    uint32_t min_align,
+    uint64_t *desc_off_out,
+    uint32_t *base_el_out) {
+    if (elem_bytes == 0u || elems_needed == 0ull || elems_needed > UINT64_MAX / (uint64_t)elem_bytes)
+        return 0;
+    const uint64_t bytes_needed = elems_needed * (uint64_t)elem_bytes;
+    if ((byte_off % (uint64_t)elem_bytes) != 0ull) return 0;
+    if (byte_off > buf_len || bytes_needed > buf_len - byte_off) return 0;
+    uint32_t align = min_align ? min_align : 16u;
+    if (align < elem_bytes) align = elem_bytes;
+    if ((align & (align - 1u)) != 0u) return 0;
+    const uint64_t desc_off = byte_off & ~((uint64_t)align - 1ull);
+    const uint64_t delta = byte_off - desc_off;
+    if ((delta % (uint64_t)elem_bytes) != 0ull) return 0;
+    const uint64_t base_el = delta / (uint64_t)elem_bytes;
+    if (base_el > UINT32_MAX) return 0;
+    *desc_off_out = desc_off;
+    *base_el_out = (uint32_t)base_el;
+    return 1;
+}
+
+static inline int garnet_mps_gemm_prepare_dispatch(
+    const garnet_mps_gemm_kernel_info_t *kinfo,
+    const garnet_mps_gemm_dispatch_in_t *in,
+    garnet_mps_gemm_dispatch_out_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!kinfo || !kinfo->eligible || !in || !out) return 0;
+    if (in->d_read_only) return 0;
+    if (!in->a_id || !in->b_id || !in->d_id) return 0;
+    if (in->d_id == in->a_id || in->d_id == in->b_id) return 0;
+
+    if (in->m == 0u || in->n == 0u || in->k == 0u ||
+        in->m > 65536u || in->n > 65536u || in->k > 65536u)
+        return 0;
+    if (!in->allow_small && (in->m < 16u || in->n < 16u || in->k < 16u)) return 0;
+
+    const uint32_t elem_in =
+        (kinfo->dtype == GARNET_MPS_GEMM_FP8_E4M3 || kinfo->dtype == GARNET_MPS_GEMM_FP8_E5M2) ? 1u : 2u;
+    const uint32_t elem_out = kinfo->out_is_f32 ? 4u : 2u;
+    const uint32_t a_rows = kinfo->trans_a ? in->k : in->m;
+    const uint32_t a_cols = kinfo->trans_a ? in->m : in->k;
+    const uint32_t b_rows = kinfo->trans_b ? in->n : in->k;
+    const uint32_t b_cols = kinfo->trans_b ? in->k : in->n;
+
+    if (in->lda_bytes < (uint64_t)a_cols * elem_in || (in->lda_bytes % elem_in) != 0u) return 0;
+    if (in->ldb_bytes < (uint64_t)b_cols * elem_in || (in->ldb_bytes % elem_in) != 0u) return 0;
+    if (in->ldd_bytes < (uint64_t)in->n * elem_out || (in->ldd_bytes % elem_out) != 0u) return 0;
+
+    const int use_c = (in->beta != 0.0f && in->c_id != 0u) ? 1 : 0;
+    if (use_c) {
+        if (in->ldc_bytes < (uint64_t)in->n * elem_out || (in->ldc_bytes % elem_out) != 0u) return 0;
+    }
+
+    const uint32_t batch = in->batch ? in->batch : 1u;
+    if (batch > 1u && (in->batch_stride_a == 0ull || in->batch_stride_b == 0ull || in->batch_stride_d == 0ull))
+        return 0;
+    if (batch > 1u && use_c && in->batch_stride_c == 0ull) return 0;
+
+    const uint32_t lda_el = in->lda_bytes / elem_in;
+    const uint32_t ldb_el = in->ldb_bytes / elem_in;
+    const uint32_t ldc_el = use_c ? (in->ldc_bytes / elem_out) : 0u;
+    const uint32_t ldd_el = in->ldd_bytes / elem_out;
+
+    const uint64_t a_single = (uint64_t)(a_rows - 1u) * lda_el + a_cols;
+    const uint64_t b_single = (uint64_t)(b_rows - 1u) * ldb_el + b_cols;
+    const uint64_t d_single = (uint64_t)(in->m - 1u) * ldd_el + in->n;
+    const uint64_t a_elems = a_single + (uint64_t)(batch - 1u) * (in->batch_stride_a / elem_in);
+    const uint64_t b_elems = b_single + (uint64_t)(batch - 1u) * (in->batch_stride_b / elem_in);
+    const uint64_t d_elems = d_single + (uint64_t)(batch - 1u) * (in->batch_stride_d / elem_out);
+    if (batch > 1u && ((in->batch_stride_a % elem_in) != 0ull ||
+                       (in->batch_stride_b % elem_in) != 0ull ||
+                       (in->batch_stride_d % elem_out) != 0ull))
+        return 0;
+
+    const uint32_t align = in->min_ssbo_align ? in->min_ssbo_align : 16u;
+    if (!garnet_mps_align_elem_offset(in->a_off, in->a_len, a_elems, elem_in, align,
+                                      &out->a_desc_off, &out->a_base_el)) return 0;
+    if (!garnet_mps_align_elem_offset(in->b_off, in->b_len, b_elems, elem_in, align,
+                                      &out->b_desc_off, &out->b_base_el)) return 0;
+    if (!garnet_mps_align_elem_offset(in->d_off, in->d_len, d_elems, elem_out, align,
+                                      &out->d_desc_off, &out->d_base_el)) return 0;
+    if (use_c) {
+        if (batch > 1u && (in->batch_stride_c % elem_out) != 0ull) return 0;
+        const uint64_t c_single = (uint64_t)(in->m - 1u) * ldc_el + in->n;
+        const uint64_t c_elems = c_single + (uint64_t)(batch - 1u) * (in->batch_stride_c / elem_out);
+        if (!garnet_mps_align_elem_offset(in->c_off, in->c_len, c_elems, elem_out, align,
+                                          &out->c_desc_off, &out->c_base_el)) return 0;
+    }
+
+    out->m = in->m;
+    out->n = in->n;
+    out->k = in->k;
+    out->batch = batch;
+    out->lda_el = lda_el;
+    out->ldb_el = ldb_el;
+    out->ldc_el = ldc_el;
+    out->ldd_el = ldd_el;
+    out->grid_x = (in->n + 63u) / 64u;
+    out->grid_y = (in->m + 63u) / 64u;
+    out->grid_z = batch;
+    out->spec_dtype = kinfo->dtype;
+    out->spec_trans_flags = (kinfo->trans_a ? 1u : 0u) | (kinfo->trans_b ? 2u : 0u);
+    out->alpha = in->alpha;
+    out->beta = in->beta;
+    return 1;
+}
+
+/* Host IEEE-754 FP16 & OCP FP8 (E4M3FN / E5M2) round-to-nearest-even helpers for WMMA simulation. */
+static inline uint16_t garnet_mps_f32_to_f16_rne(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    const uint16_t sign = (uint16_t)((u >> 16u) & 0x8000u);
+    const int32_t exp = (int32_t)((u >> 23u) & 0xffu) - 127;
+    const uint32_t frac = u & 0x7fffffu;
+    if (exp == 128) return (uint16_t)(sign | 0x7c00u | (frac ? 0x0200u : 0u));
+    if (exp > 15) return (uint16_t)(sign | 0x7c00u);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        const uint32_t shift = (uint32_t)(-14 - exp);
+        const uint32_t mant = (0x800000u | frac) >> (shift + 13u);
+        return (uint16_t)(sign | (uint16_t)mant);
+    }
+    const uint32_t r = frac + 0xfffu + ((frac >> 13u) & 1u);
+    int32_t e16 = exp + 15;
+    uint32_t m16 = r >> 13u;
+    if (m16 >= 0x400u) { m16 = 0u; e16++; }
+    if (e16 >= 31) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | ((uint16_t)e16 << 10u) | (uint16_t)m16);
+}
+
+static inline float garnet_mps_f16_to_f32(uint16_t h) {
+    const uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16u;
+    const uint32_t exp = (h >> 10u) & 0x1fu;
+    const uint32_t frac = h & 0x3ffu;
+    uint32_t u = 0u;
+    if (exp == 0u) {
+        if (frac == 0u) {
+            u = sign;
+        } else {
+            int32_t e = -14;
+            uint32_t f = frac;
+            while ((f & 0x400u) == 0u) { f <<= 1u; e--; }
+            f &= 0x3ffu;
+            u = sign | ((uint32_t)(e + 127) << 23u) | (f << 13u);
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7f800000u | (frac << 13u);
+    } else {
+        u = sign | ((exp + 112u) << 23u) | (frac << 13u);
+    }
+    float out = 0.0f;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline uint8_t garnet_mps_f32_to_fp8_e4m3_rne(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    const uint8_t sign = (uint8_t)((u >> 24u) & 0x80u);
+    if (isnan(v)) return (uint8_t)(sign | 0x7fu);
+    float av = fabsf(v);
+    if (av > 448.0f) return (uint8_t)(sign | 0x7eu); /* E4M3FN saturates to max finite 448 */
+    if (av < ldexpf(1.0f, -10)) return sign;
+    int e = 0;
+    float m = frexpf(av, &e); /* av = m * 2^e, m in [0.5, 1) */
+    int exp_unbiased = e - 1;
+    if (exp_unbiased < -6) {
+        int q = (int)lrintf(ldexpf(av, 9));
+        if (q < 0) q = 0;
+        if (q > 7) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)q);
+    }
+    int q = (int)lrintf((m * 2.0f - 1.0f) * 8.0f);
+    int e4 = exp_unbiased + 7;
+    if (q >= 8) { q = 0; e4++; }
+    if (e4 > 15 || (e4 == 15 && q >= 7)) return (uint8_t)(sign | 0x7eu);
+    return (uint8_t)(sign | ((uint8_t)e4 << 3u) | (uint8_t)q);
+}
+
+static inline float garnet_mps_fp8_e4m3_to_f32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t e = (b >> 3u) & 0x0fu;
+    const uint32_t m = b & 0x07u;
+    if (e == 15u && m == 7u) return NAN;
+    if (e == 0u) return sign * ldexpf((float)m, -9);
+    return sign * ldexpf(1.0f + (float)m / 8.0f, (int)e - 7);
+}
+
+static inline uint8_t garnet_mps_f32_to_fp8_e5m2_rne(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    const uint8_t sign = (uint8_t)((u >> 24u) & 0x80u);
+    if (isnan(v)) return (uint8_t)(sign | 0x7fu);
+    float av = fabsf(v);
+    if (av > 57344.0f) return (uint8_t)(sign | 0x7bu); /* saturate max finite 57344 */
+    if (av < ldexpf(1.0f, -17)) return sign;
+    int e = 0;
+    float m = frexpf(av, &e);
+    int exp_unbiased = e - 1;
+    if (exp_unbiased < -14) {
+        int q = (int)lrintf(ldexpf(av, 16));
+        if (q < 0) q = 0;
+        if (q > 3) return (uint8_t)(sign | 0x04u);
+        return (uint8_t)(sign | (uint8_t)q);
+    }
+    int q = (int)lrintf((m * 2.0f - 1.0f) * 4.0f);
+    int e5 = exp_unbiased + 15;
+    if (q >= 4) { q = 0; e5++; }
+    if (e5 >= 31) return (uint8_t)(sign | 0x7bu);
+    return (uint8_t)(sign | ((uint8_t)e5 << 2u) | (uint8_t)q);
+}
+
+static inline float garnet_mps_fp8_e5m2_to_f32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t e = (b >> 2u) & 0x1fu;
+    const uint32_t m = b & 0x03u;
+    if (e == 31u) return m ? NAN : (sign * INFINITY);
+    if (e == 0u) return sign * ldexpf((float)m, -16);
+    return sign * ldexpf(1.0f + (float)m / 4.0f, (int)e - 15);
+}
+
+static inline float garnet_mps_quantize_dtype(float v, garnet_mps_gemm_dtype_t dtype) {
+    switch (dtype) {
+    case GARNET_MPS_GEMM_FP16:
+    case GARNET_MPS_GEMM_F1632:
+        return garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(v));
+    case GARNET_MPS_GEMM_BF16:
+        return garnet_mps_bf16_to_f32(garnet_mps_f32_to_bf16_rne(v));
+    case GARNET_MPS_GEMM_FP8_E4M3:
+        return garnet_mps_fp8_e4m3_to_f32(garnet_mps_f32_to_fp8_e4m3_rne(v));
+    case GARNET_MPS_GEMM_FP8_E5M2:
+        return garnet_mps_fp8_e5m2_to_f32(garnet_mps_f32_to_fp8_e5m2_rne(v));
+    default:
+        return v;
+    }
+}
+
+/* Host WMMA GEMM simulation (FP32 accumulation over quantized FP16/BF16/FP8 inputs). */
+static inline void garnet_mps_gemm_eval_host(
+    const garnet_mps_gemm_dispatch_out_t *plan,
+    const float *a,
+    const float *b,
+    const float *c,
+    float *d) {
+    const garnet_mps_gemm_dtype_t dt = (garnet_mps_gemm_dtype_t)plan->spec_dtype;
+    const int ta = (plan->spec_trans_flags & 1u) != 0u;
+    const int tb = (plan->spec_trans_flags & 2u) != 0u;
+    for (uint32_t row = 0u; row < plan->m; ++row) {
+        for (uint32_t col = 0u; col < plan->n; ++col) {
+            float acc = 0.0f;
+            for (uint32_t kk = 0u; kk < plan->k; ++kk) {
+                const uint32_t ai = ta ? (kk * plan->lda_el + row) : (row * plan->lda_el + kk);
+                const uint32_t bi = tb ? (col * plan->ldb_el + kk) : (kk * plan->ldb_el + col);
+                const float av = garnet_mps_quantize_dtype(a[plan->a_base_el + ai], dt);
+                const float bv = garnet_mps_quantize_dtype(b[plan->b_base_el + bi], dt);
+                acc += av * bv;
+            }
+            float val = plan->alpha * acc;
+            if (plan->beta != 0.0f && c) {
+                val += plan->beta * c[plan->c_base_el + row * plan->ldc_el + col];
+            }
+            if (dt == GARNET_MPS_GEMM_FP16) {
+                val = garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(val));
+            }
+            d[plan->d_base_el + row * plan->ldd_el + col] = val;
+        }
+    }
+}
+
+/* ---- NCHW Conv2D WMMA Recognition, Validation & Host Reference ---- */
+
+typedef enum {
+    GARNET_MPS_NCHW_INVALID = 0u,
+    GARNET_MPS_NCHW_FP32    = 1u,
+    GARNET_MPS_NCHW_FP16    = 2u,
+    GARNET_MPS_NCHW_BF16    = 3u,
+} garnet_mps_nchw_dtype_t;
+
+typedef struct {
+    uint8_t eligible;
+    uint8_t dtype;       /* garnet_mps_nchw_dtype_t */
+    uint8_t is_winograd;
+    uint8_t epilogue;    /* garnet_mps_epilogue_t */
+    int8_t  src_slot;
+    int8_t  wt_slot;
+    int8_t  out_slot;
+    int8_t  bias_slot;
+} garnet_mps_nchw_kernel_info_t;
+
+typedef struct {
+    uint32_t batch;
+    uint32_t ic;
+    uint32_t oc;
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t kh;
+    uint32_t kw;
+    uint32_t stride_y;
+    uint32_t stride_x;
+    uint32_t dilation_y;
+    uint32_t dilation_x;
+    int32_t  pad_y;
+    int32_t  pad_x;
+    uint32_t groups;
+    uint64_t src_off, src_len;
+    uint64_t wt_off,  wt_len;
+    uint64_t out_off, out_len;
+    uint64_t bias_off, bias_len;
+    uintptr_t src_id, wt_id, out_id, bias_id;
+    uint32_t min_ssbo_align;
+    uint8_t  out_read_only;
+    uint8_t  allow_small;
+} garnet_mps_nchw_dispatch_in_t;
+
+typedef struct {
+    uint32_t batch, ic, oc;
+    uint32_t in_h, in_w, out_h, out_w;
+    uint32_t kh, kw, stride_y, stride_x, dilation_y, dilation_x;
+    int32_t  pad_y, pad_x;
+    uint32_t m_total, k_total;
+    uint32_t grid_x, grid_y, grid_z;
+    uint32_t spec_dtype;
+    uint32_t spec_split_bf16;
+    uint32_t spec_epilogue;
+    uint64_t src_desc_off, wt_desc_off, out_desc_off, bias_desc_off;
+    uint32_t src_base_el, wt_base_el, out_base_el, bias_base_el;
+} garnet_mps_nchw_dispatch_out_t;
+
+static inline int garnet_mps_nchw_match_spv(
+    const char *fn_name,
+    const rdna4x_v4_bind_plan_t *plan,
+    const uint32_t *words,
+    size_t word_count,
+    garnet_mps_nchw_kernel_info_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!fn_name || !plan || !out) return 0;
+
+    const int is_conv = (strstr(fn_name, "ndArrayConvolution2DAMD_NCHW") != NULL ||
+                         strstr(fn_name, "MPSGraphConvolution2D_NCHW") != NULL);
+    const int is_wino = (strstr(fn_name, "ndArrayWinogradAMD_NCHW") != NULL);
+    if (!is_conv && !is_wino) return 0;
+
+    if (plan->uses_bindless_heap || plan->private_arena_slot_bytes ||
+        plan->needs_zero_address || plan->uses_multi_level_rt || plan->nset0 < 3u)
+        return 0;
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp || sp->required_subgroup_size != 32u || sp->argument_table_size != 0u) return 0;
+
+    uint32_t slot_mask = 0u;
+    for (uint32_t i = 0u; i < plan->nset0; ++i) {
+        const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
+        if (b->vk_type != 7u || b->source_kind != RDNA4X_V4_SET0_SRC_BUFFER ||
+            b->slot_stage != RDNA4X_V4_STAGE_KERNEL || b->count != 1u || b->slot_index >= 31u)
+            return 0;
+        slot_mask |= (1u << b->slot_index);
+    }
+
+    int8_t src_slot = 0, wt_slot = 1, out_slot = 2, bias_slot = -1;
+    const uint32_t amd_nchw_mask = (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);
+    const uint32_t std_nchw_mask = (1u << 0) | (1u << 1) | (1u << 2);
+    if ((slot_mask & amd_nchw_mask) == amd_nchw_mask) {
+        src_slot = 29; wt_slot = 28; out_slot = 27;
+        bias_slot = (slot_mask & (1u << 2)) ? 2 : -1;
+    } else if ((slot_mask & std_nchw_mask) == std_nchw_mask) {
+        src_slot = 0; wt_slot = 1; out_slot = 2;
+        bias_slot = (slot_mask & (1u << 3)) ? 3 : -1;
+    } else {
+        return 0;
+    }
+
+    garnet_mps_nchw_dtype_t dtype = GARNET_MPS_NCHW_FP32;
+    if (strstr(fn_name, "bf16") != NULL || strstr(fn_name, "BF16") != NULL) {
+        dtype = GARNET_MPS_NCHW_BF16;
+    } else if (strstr(fn_name, "f16") != NULL || strstr(fn_name, "fp16") != NULL ||
+               strstr(fn_name, "FP16") != NULL) {
+        dtype = GARNET_MPS_NCHW_FP16;
+    }
+
+    if (words && word_count >= 5u) {
+        if (words[0] != GMPS_SPV_MAGIC) return 0;
+        int has_f16 = 0;
+        for (size_t pos = 5u; pos < word_count;) {
+            const uint32_t wc = words[pos] >> 16u;
+            const uint16_t op = (uint16_t)(words[pos] & 0xffffu);
+            if (wc == 0u || pos + wc > word_count) return 0;
+            if (op == GMPS_SPV_OP_FUNC_CALL || op == GMPS_SPV_OP_TYPE_IMAGE ||
+                op == GMPS_SPV_OP_TYPE_SAMP_IMG ||
+                (op >= GMPS_SPV_OP_ATOMIC_MIN && op <= GMPS_SPV_OP_ATOMIC_MAX)) {
+                return 0;
+            }
+            if (op == GMPS_SPV_OP_TYPE_FLOAT && wc >= 3u && words[pos + 2u] == 16u) {
+                has_f16 = 1;
+            }
+            pos += wc;
+        }
+        if (has_f16 && dtype == GARNET_MPS_NCHW_FP32) dtype = GARNET_MPS_NCHW_FP16;
+    }
+
+    out->eligible = 1u;
+    out->dtype = (uint8_t)dtype;
+    out->is_winograd = is_wino ? 1u : 0u;
+    out->epilogue = (bias_slot >= 0) ? (uint8_t)GARNET_MPS_EPI_BIAS : (uint8_t)GARNET_MPS_EPI_NONE;
+    out->src_slot = src_slot;
+    out->wt_slot = wt_slot;
+    out->out_slot = out_slot;
+    out->bias_slot = bias_slot;
+    return 1;
+}
+
+static inline int garnet_mps_nchw_prepare_dispatch(
+    const garnet_mps_nchw_kernel_info_t *kinfo,
+    garnet_mps_wmma_mode_t mode,
+    const garnet_mps_nchw_dispatch_in_t *in,
+    garnet_mps_nchw_dispatch_out_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!kinfo || !kinfo->eligible || !in || !out) return 0;
+    if (kinfo->dtype == GARNET_MPS_NCHW_FP32 && mode == GARNET_MPS_WMMA_OFF) return 0;
+    if (in->out_read_only) return 0;
+    if (!in->src_id || !in->wt_id || !in->out_id) return 0;
+    if (in->out_id == in->src_id || in->out_id == in->wt_id) return 0;
+
+    const uint32_t batch = in->batch ? in->batch : 1u;
+    const uint32_t groups = in->groups ? in->groups : 1u;
+    if (groups != 1u) return 0; /* Fail-closed on grouped / depthwise convolutions. */
+    if (in->ic == 0u || in->oc == 0u || in->in_h == 0u || in->in_w == 0u ||
+        in->out_h == 0u || in->out_w == 0u || in->kh == 0u || in->kw == 0u)
+        return 0;
+    if (in->kh > 15u || in->kw > 15u || in->in_h > 16384u || in->in_w > 16384u) return 0;
+    const uint32_t sy = in->stride_y ? in->stride_y : 1u;
+    const uint32_t sx = in->stride_x ? in->stride_x : 1u;
+    const uint32_t dy = in->dilation_y ? in->dilation_y : 1u;
+    const uint32_t dx = in->dilation_x ? in->dilation_x : 1u;
+    if (sy > 8u || sx > 8u || dy > 8u || dx > 8u) return 0;
+    if (in->pad_y < -64 || in->pad_y > 64 || in->pad_x < -64 || in->pad_x > 64) return 0;
+
+    const uint64_t m_total64 = (uint64_t)in->out_h * (uint64_t)in->out_w;
+    const uint64_t k_total64 = (uint64_t)in->ic * (uint64_t)in->kh * (uint64_t)in->kw;
+    if (m_total64 == 0ull || m_total64 > UINT32_MAX || k_total64 == 0ull || k_total64 > 65536ull)
+        return 0;
+    if (!in->allow_small && (m_total64 < 16ull || in->oc < 16u || k_total64 < 16ull)) return 0;
+
+    const uint32_t elem_bytes = (kinfo->dtype == GARNET_MPS_NCHW_FP32) ? 4u : 2u;
+    const uint64_t src_elems = (uint64_t)batch * in->ic * in->in_h * in->in_w;
+    const uint64_t wt_elems  = (uint64_t)in->oc * in->ic * in->kh * in->kw;
+    const uint64_t out_elems = (uint64_t)batch * in->oc * in->out_h * in->out_w;
+    const uint32_t align = in->min_ssbo_align ? in->min_ssbo_align : 16u;
+
+    if (!garnet_mps_align_elem_offset(in->src_off, in->src_len, src_elems, elem_bytes, align,
+                                      &out->src_desc_off, &out->src_base_el)) return 0;
+    if (!garnet_mps_align_elem_offset(in->wt_off, in->wt_len, wt_elems, elem_bytes, align,
+                                      &out->wt_desc_off, &out->wt_base_el)) return 0;
+    if (!garnet_mps_align_elem_offset(in->out_off, in->out_len, out_elems, elem_bytes, align,
+                                      &out->out_desc_off, &out->out_base_el)) return 0;
+    if (kinfo->bias_slot >= 0 && in->bias_id != 0u) {
+        if (!garnet_mps_align_elem_offset(in->bias_off, in->bias_len, in->oc, elem_bytes, align,
+                                          &out->bias_desc_off, &out->bias_base_el)) return 0;
+    }
+
+    out->batch = batch;
+    out->ic = in->ic;
+    out->oc = in->oc;
+    out->in_h = in->in_h;
+    out->in_w = in->in_w;
+    out->out_h = in->out_h;
+    out->out_w = in->out_w;
+    out->kh = in->kh;
+    out->kw = in->kw;
+    out->stride_y = sy;
+    out->stride_x = sx;
+    out->dilation_y = dy;
+    out->dilation_x = dx;
+    out->pad_y = in->pad_y;
+    out->pad_x = in->pad_x;
+    out->m_total = (uint32_t)m_total64;
+    out->k_total = (uint32_t)k_total64;
+    out->grid_x = ((uint32_t)m_total64 + 63u) / 64u;
+    out->grid_y = (in->oc + 63u) / 64u;
+    out->grid_z = batch;
+    out->spec_dtype = kinfo->dtype;
+    out->spec_split_bf16 = (kinfo->dtype == GARNET_MPS_NCHW_FP32 && mode == GARNET_MPS_WMMA_FP32_SPLIT) ? 1u : 0u;
+    out->spec_epilogue = kinfo->epilogue;
+    return 1;
+}
+
+/* Host WMMA NCHW Conv2D simulation (FP32 3-term BF16-split, FP16, or BF16 with FP32 acc). */
+static inline void garnet_mps_nchw_eval_host(
+    const garnet_mps_nchw_dispatch_out_t *plan,
+    const float *src,
+    const float *wt,
+    const float *bias,
+    float *dst) {
+    const garnet_mps_nchw_dtype_t dt = (garnet_mps_nchw_dtype_t)plan->spec_dtype;
+    for (uint32_t n = 0u; n < plan->batch; ++n) {
+        for (uint32_t oc = 0u; oc < plan->oc; ++oc) {
+            for (uint32_t oy = 0u; oy < plan->out_h; ++oy) {
+                for (uint32_t ox = 0u; ox < plan->out_w; ++ox) {
+                    float acc = 0.0f;
+                    for (uint32_t ic = 0u; ic < plan->ic; ++ic) {
+                        for (uint32_t ky = 0u; ky < plan->kh; ++ky) {
+                            const int32_t iy = (int32_t)(oy * plan->stride_y) - plan->pad_y +
+                                               (int32_t)(ky * plan->dilation_y);
+                            if (iy < 0 || iy >= (int32_t)plan->in_h) continue;
+                            for (uint32_t kx = 0u; kx < plan->kw; ++kx) {
+                                const int32_t ix = (int32_t)(ox * plan->stride_x) - plan->pad_x +
+                                                   (int32_t)(kx * plan->dilation_x);
+                                if (ix < 0 || ix >= (int32_t)plan->in_w) continue;
+                                const uint64_t si = (uint64_t)plan->src_base_el +
+                                    (((uint64_t)n * plan->ic + ic) * plan->in_h + (uint64_t)iy) * plan->in_w + (uint64_t)ix;
+                                const uint64_t wi = (uint64_t)plan->wt_base_el +
+                                    (((uint64_t)oc * plan->ic + ic) * plan->kh + ky) * plan->kw + kx;
+                                if (dt == GARNET_MPS_NCHW_FP32) {
+                                    float ah, al, bh, bl;
+                                    garnet_mps_f32_split_bf16(src[si], &ah, &al);
+                                    garnet_mps_f32_split_bf16(wt[wi], &bh, &bl);
+                                    acc += ah * bh;
+                                    if (plan->spec_split_bf16) acc = (acc + ah * bl) + al * bh;
+                                } else if (dt == GARNET_MPS_NCHW_FP16) {
+                                    float av = garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(src[si]));
+                                    float bv = garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(wt[wi]));
+                                    acc += av * bv;
+                                } else {
+                                    float av = garnet_mps_bf16_to_f32(garnet_mps_f32_to_bf16_rne(src[si]));
+                                    float bv = garnet_mps_bf16_to_f32(garnet_mps_f32_to_bf16_rne(wt[wi]));
+                                    acc += av * bv;
+                                }
+                            }
+                        }
+                    }
+                    float val = acc;
+                    if (plan->spec_epilogue == GARNET_MPS_EPI_BIAS && bias) {
+                        val += bias[plan->bias_base_el + oc];
+                    } else if (plan->spec_epilogue == GARNET_MPS_EPI_BIAS_RELU && bias) {
+                        val += bias[plan->bias_base_el + oc];
+                        if (val < 0.0f) val = 0.0f;
+                    }
+                    if (dt == GARNET_MPS_NCHW_FP16) {
+                        val = garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(val));
+                    } else if (dt == GARNET_MPS_NCHW_BF16) {
+                        val = garnet_mps_bf16_to_f32(garnet_mps_f32_to_bf16_rne(val));
+                    }
+                    const uint64_t di = (uint64_t)plan->out_base_el +
+                        (((uint64_t)n * plan->oc + oc) * plan->out_h + oy) * plan->out_w + ox;
+                    dst[di] = val;
+                }
             }
         }
     }

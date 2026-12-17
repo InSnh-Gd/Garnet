@@ -44,6 +44,10 @@ typedef struct {
     bool            omit_storage_image_support;
     bool            omit_coop_matrix_maint1;
     bool            omit_bf16_dot_product;
+    bool            omit_replicated_composites;
+    bool            disable_replicated_composites_feat;
+    bool            omit_rt_maint1;
+    bool            disable_rt_maint1_feat;
     bool            omit_eds3_sample_locations;
     bool            expose_lazy_mem_type;
     bool            expose_video_queues;
@@ -86,6 +90,9 @@ typedef struct {
     uint32_t        last_create_dev_had_core10_feats;
     uint32_t        last_bf16_dot_enabled;
     uint32_t        last_cm_maint1_enabled;
+    uint32_t        last_rep_comp_enabled;
+    uint32_t        last_rt_maint1_enabled;
+    uint32_t        last_rt_trace_indirect2_enabled;
     uint32_t        last_enabled_ext_count;
     char            last_enabled_exts[96][64];
     uint32_t        unaligned_fill_errors;

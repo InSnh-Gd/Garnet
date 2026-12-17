@@ -32,6 +32,10 @@ enum {
     GARNET_FX_HOST_FEAT_STORAGE_IMAGE_EXT_FORMATS        = 1ull << 15, /* ExtendedFormats + Read/WriteWithoutFormat */
     GARNET_FX_HOST_FEAT_SCALAR_BLOCK_LAYOUT              = 1ull << 16, /* Vulkan 1.2 scalarBlockLayout */
     GARNET_FX_HOST_FEAT_MAINTENANCE4                     = 1ull << 17, /* Vulkan 1.3 maintenance4 */
+    GARNET_FX_HOST_FEAT_BF16_DOT_PRODUCT                 = 1ull << 18, /* VK_KHR_shader_bfloat16 shaderBFloat16DotProduct */
+    GARNET_FX_HOST_FEAT_COOP_MATRIX_MAINT1               = 1ull << 19, /* VK_EXT_cooperative_matrix_maintenance1 */
+    GARNET_FX_HOST_FEAT_REPLICATED_COMPOSITES            = 1ull << 20, /* VK_EXT_shader_replicated_composites */
+    GARNET_FX_HOST_FEAT_RAY_QUERY                        = 1ull << 21, /* VK_KHR_ray_query */
 };
 
 /* Required host bitmask for full-speed RDNA 4 FP8 FSR 4.1 execution. */
@@ -212,6 +216,7 @@ enum {
     GARNET_FX_PROV_CAP_METAL4_FX          = 1u << 4,
     GARNET_FX_PROV_CAP_MULTI_FRAME_GEN    = 1u << 5, /* Arbitrary phase t in (0, 1) / 2x-4x MFG */
     GARNET_FX_PROV_CAP_COLOR_ONLY_FG      = 1u << 6, /* Color-only AFMF without game MV or depth */
+    GARNET_FX_PROV_CAP_DENOISED_UPSCALER  = 1u << 7, /* Temporal/spatial denoised upscaling (G-buffer) */
 };
 
 /* Standard configure(effect, key, u64, ptr) keys for ABI v2 providers:

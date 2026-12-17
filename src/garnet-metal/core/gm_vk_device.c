@@ -1112,6 +1112,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR rtp_fetch_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
     };
+    VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maint1_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+    };
     VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgc_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT,
     };
@@ -1126,6 +1129,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     };
     VkPhysicalDeviceShaderFloat8FeaturesEXT fp8_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
+    };
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rep_comp_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT,
     };
     VkPhysicalDeviceRobustness2FeaturesEXT rob2_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
@@ -1231,6 +1237,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, rtp_avail);
     GM_CHAIN_AVAIL(VK_KHR_RAY_QUERY_EXTENSION_NAME, rq_avail);
     GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME, rtp_fetch_avail);
+    GM_CHAIN_AVAIL(VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME, rt_maint1_avail);
     GM_CHAIN_AVAIL(VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME, dgc_avail);
     GM_CHAIN_AVAIL(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, cm_avail);
     if (avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
@@ -1240,6 +1247,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     }
     GM_CHAIN_AVAIL(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, bf16_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, fp8_avail);
+    GM_CHAIN_AVAIL(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME, rep_comp_avail);
     GM_CHAIN_AVAIL(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, rob2_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME, af_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME, af2_avail);
@@ -1305,8 +1313,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     uint32_t n_exts = 0u;
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
     bool ext_so = false, ext_desc_buf = false, ext_pbin = false, ext_mesh = false;
-    bool ext_as = false, ext_rtp = false, ext_rq = false, ext_rtp_fetch = false;
+    bool ext_as = false, ext_rtp = false, ext_rq = false, ext_rtp_fetch = false, ext_rt_maint1 = false;
     bool ext_dgc = false, ext_cm = false, ext_cm_maint1 = false, ext_bf16 = false, ext_fp8 = false;
+    bool ext_rep_comp = false;
     bool ext_deriv = false, ext_eds3 = false, ext_bary = false, ext_rob2 = false;
     bool ext_af = false, ext_af2 = false, ext_interlock = false, ext_roaa = false;
     bool ext_sample_loc = false, ext_pipe_rob = false, ext_vdiv = false, ext_drm_mod = false;
@@ -1381,6 +1390,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                !is_ws && ext_as && rq_avail.rayQuery != VK_FALSE);
     GM_TRY_EXT(VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME, ext_rtp_fetch,
                !is_ws && ext_rq && rtp_fetch_avail.rayTracingPositionFetch != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME, ext_rt_maint1,
+               !is_ws && ext_as && (ext_rq || ext_rtp) &&
+               rt_maint1_avail.rayTracingMaintenance1 != VK_FALSE);
     GM_TRY_EXT("VK_AMDX_multi_level_acceleration_structure", ext_mlas,
                !is_ws && ext_rq && mlas_avail.multiLevelAccelerationStructure != VK_FALSE);
     GM_TRY_EXT(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, ext_maint5,
@@ -1407,6 +1419,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, ext_fp8,
                !is_ws && (fp8_avail.shaderFloat8 != VK_FALSE ||
                           fp8_avail.shaderFloat8CooperativeMatrix != VK_FALSE));
+    GM_TRY_EXT(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME, ext_rep_comp,
+               !is_ws && rep_comp_avail.shaderReplicatedComposites != VK_FALSE);
     GM_TRY_EXT(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, ext_deriv,
                deriv_avail.computeDerivativeGroupLinear != VK_FALSE ||
                deriv_avail.computeDerivativeGroupQuads != VK_FALSE);
@@ -1639,6 +1653,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
         .rayTracingPositionFetch = ext_rtp_fetch ? rtp_fetch_avail.rayTracingPositionFetch : VK_FALSE,
     };
+    VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rt_maint1_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR,
+        .rayTracingMaintenance1 =
+            ext_rt_maint1 ? rt_maint1_avail.rayTracingMaintenance1 : VK_FALSE,
+        .rayTracingPipelineTraceRaysIndirect2 =
+            (ext_rt_maint1 && ext_rtp)
+                ? rt_maint1_avail.rayTracingPipelineTraceRaysIndirect2 : VK_FALSE,
+    };
     VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgc_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT,
         .deviceGeneratedCommands = ext_dgc ? dgc_avail.deviceGeneratedCommands : VK_FALSE,
@@ -1666,6 +1688,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
         .shaderFloat8 = ext_fp8 ? fp8_avail.shaderFloat8 : VK_FALSE,
         .shaderFloat8CooperativeMatrix = ext_fp8 ? fp8_avail.shaderFloat8CooperativeMatrix : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT rep_comp_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT,
+        .shaderReplicatedComposites =
+            ext_rep_comp ? rep_comp_avail.shaderReplicatedComposites : VK_FALSE,
     };
     VkPhysicalDeviceRobustness2FeaturesEXT rob2_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
@@ -1841,6 +1868,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_rtp, rtp_en);
     GM_CHAIN_EN(ext_rq, rq_en);
     GM_CHAIN_EN(ext_rtp_fetch, rtp_fetch_en);
+    GM_CHAIN_EN(ext_rt_maint1, rt_maint1_en);
     GM_CHAIN_EN(ext_mlas, mlas_en);
     GM_CHAIN_EN(ext_maint5, maint5_en);
     GM_CHAIN_EN(ext_dgc, dgc_en);
@@ -1848,6 +1876,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_cm_maint1, cm_maint1_en);
     GM_CHAIN_EN(ext_bf16, bf16_en);
     GM_CHAIN_EN(ext_fp8, fp8_en);
+    GM_CHAIN_EN(ext_rep_comp, rep_comp_en);
     GM_CHAIN_EN(ext_rob2, rob2_en);
     GM_CHAIN_EN(ext_af, af_en);
     GM_CHAIN_EN(ext_af2, af2_en);
@@ -2033,6 +2062,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.ray_tracing_pipeline             = ext_rtp && rtp_en.rayTracingPipeline != VK_FALSE;
     d->feats.ray_query                        = ext_rq && rq_en.rayQuery != VK_FALSE;
     d->feats.ray_tracing_position_fetch       = ext_rtp_fetch && rtp_fetch_en.rayTracingPositionFetch != VK_FALSE;
+    d->feats.ray_tracing_maintenance1         = ext_rt_maint1 && rt_maint1_en.rayTracingMaintenance1 != VK_FALSE;
+    d->feats.ray_tracing_pipeline_trace_rays_indirect2 =
+        ext_rt_maint1 && rt_maint1_en.rayTracingPipelineTraceRaysIndirect2 != VK_FALSE;
     d->feats.multi_level_ray_tracing          = ext_mlas && mlas_en.multiLevelAccelerationStructure != VK_FALSE;
     d->feats.dgc                              = ext_dgc && dgc_en.deviceGeneratedCommands != VK_FALSE;
     d->feats.dgc_compute_ies                  = d->feats.dgc &&
@@ -2051,6 +2083,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_bfloat16_dot_product      = ext_bf16 && bf16_en.shaderBFloat16DotProduct != VK_FALSE;
     d->feats.shader_float8                    = ext_fp8 && (fp8_en.shaderFloat8 != VK_FALSE ||
                                                             fp8_en.shaderFloat8CooperativeMatrix != VK_FALSE);
+    d->feats.shader_replicated_composites     =
+        ext_rep_comp && rep_comp_en.shaderReplicatedComposites != VK_FALSE;
     d->feats.extended_dynamic_state3          = ext_eds3 && so_want && eds3_full_hw_ok;
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;

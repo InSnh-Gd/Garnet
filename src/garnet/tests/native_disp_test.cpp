@@ -81,7 +81,6 @@ struct MockEnv {
     bool isHung = false;
     bool transitionBusy = false;
     uint32_t primaryPlaneFmt = kPlaneFmtARGB8888;
-    bool vramFlipEnabled = true;
     bool syncFlipRelease = true;
     bool dispFlipOwned = false;
     bool hasAccel = true;
@@ -484,7 +483,6 @@ struct MockEnv {
         lastPerfReason = reason;
     }
 
-    bool vram_flip_on() { return vramFlipEnabled; }
     bool sync_flip_release() { return syncFlipRelease; }
     int flip_slot(uint64_t pipe) { return pipe_table_find(pipes, nPipes, pipe); }
     PipeFlipTable &flips() { return flipTable; }
@@ -1012,11 +1010,14 @@ void test_pure_helpers(Suite &s) {
     s.check((fl & (kFlagOn | kFlagAdopted | kFlagArmed | kFlagCaps | kFlagShortcut | kFlagBar0Wc | kFlagAutoDisarmed)) != 0u &&
             ((fl >> kFlagCauseShift) & 0xFFu) == kAdHung, "disp_flags encodes all bits and auto-disarm cause");
 
-    // Bounds check edge cases.
+    // Bounds check edge cases (including wide 5K+ HiDPI recovery rows > kScratchBytes).
     const BoundsIn good { 64u, 8u, 256u, 2048u, 64u, 8u, 256u, 2048u };
+    const BoundsIn wide5k { 5120u, 2880u, 5120u * 4u, 5120ull * 2880ull * 4ull,
+                            5120u, 2880u, 5120u * 4u, 5120ull * 2880ull * 4ull };
     const BoundsIn shortSrc { 64u, 8u, 256u, 512u, 64u, 8u, 256u, 2048u };
     const BoundsIn badGeom { 32u, 8u, 128u, 2048u, 64u, 8u, 256u, 2048u };
     s.check(bounds_check(good) == kBOk, "bounds_check accepts matching BGRA8 surface");
+    s.check(bounds_check(wide5k) == kBOk, "bounds_check accepts 5K HiDPI row wider than 16 KiB scratch via chunked recovery");
     s.check(bounds_check(shortSrc) == kBSrc, "bounds_check rejects short SysMemory");
     s.check(bounds_check(badGeom) == kBGeom, "bounds_check rejects mismatched width");
 
@@ -1895,7 +1896,6 @@ void test_atomic_pipe_fb_map_fail_closed(Suite &s) {
 
 VramFlipIn make_valid_vram_flip_in() {
     VramFlipIn in {};
-    in.enabled       = true;
     in.hasBo         = true;
     in.vramValid     = true;
     in.writeGen      = 1ull;
@@ -1931,10 +1931,7 @@ VramFlipIn make_valid_vram_flip_in() {
 }
 
 void test_vram_flip_pure_validation(Suite &s) {
-    // 1. Boot-arg latch & disp_flags bit.
-    s.check(vram_flip_boot_enabled(false, 0u), "garnet-disp-vram-flip defaults ON when absent");
-    s.check(vram_flip_boot_enabled(true, 1u),  "garnet-disp-vram-flip=1 enables VRAM flip");
-    s.check(!vram_flip_boot_enabled(true, 0u), "garnet-disp-vram-flip=0 kill-switch disables VRAM flip");
+    // 1. disp_flags bit (unified DisplayPipe VRAM flip is unconditional on 0.3.0).
     const uint32_t fl = disp_flags(true, true, true, true, false, true, 0u, true);
     s.check((fl & kFlagVramFlip) != 0u, "disp_flags exposes kFlagVramFlip when enabled");
 
@@ -2000,10 +1997,6 @@ void test_vram_flip_pure_validation(Suite &s) {
     }
 
     // 4. Fail-closed rejection cases.
-    {
-        VramFlipIn d = base; d.enabled = false;
-        s.check(vram_flip_validate(d) == kVfDisabled, "disabled kill-switch rejects with kVfDisabled");
-    }
     {
         VramFlipIn d = base; d.hasBo = false;
         s.check(vram_flip_validate(d) == kVfNoBo, "missing BO rejects with kVfNoBo");
@@ -2230,19 +2223,10 @@ void test_vram_flip_primary_and_secondary_flow(Suite &s) {
                 ret == 1ull && env.boRefs[kBoTok] == 0,
                 "retired BO releases after 250 ms bounded retire timeout even without VBLANK poll");
 
-        // Kill-switch garnet-disp-vram-flip=0 forces SysMem BAR0 path even when valid BO exists.
+        // Hang disarm with active VRAM BO queues deferred leak=true release asynchronously.
         env.boByRes[env.resAddr] = ScanoutBoFlow{
             kBoTok, kBoMc, 256ull * 8ull, 256u, 64u, 8u, true, 1ull, true, true, 1u, 1u
         };
-        env.vramFlipEnabled = false;
-        const uint64_t flipsBefore = env.programFlipCalls;
-        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
-                env.lastPerfReason == kPfCopied && env.programFlipCalls == flipsBefore &&
-                env.consoleWrites == 16ull,
-                "garnet-disp-vram-flip=0 kill-switch cleanly disables VRAM flip and uses SysMem BAR0 path");
-
-        // Hang disarm with active VRAM BO queues deferred leak=true release asynchronously.
-        env.vramFlipEnabled = true;
         env.syncFlipRelease = false;
         env.hwFlipLatched[0] = true;
         env.hwEarliestMc[0] = kBoMc;
@@ -2438,15 +2422,15 @@ void test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(Suite &s) {
         env.mem.wr<uint64_t>(env.resAddr + kResBpr, env.consoleStride);
         env.mem.wr<uint64_t>(env.smAddr + kSmLen, sizeof(env.consoleBuf));
 
-        // Kill-switch garnet-disp-vram-flip=0 triggers on-demand pageoff for GPU-dirty BO.
-        env.vramFlipEnabled = false;
+        // Pipe-not-ready Part B recovery fallback triggers on-demand pageoff for GPU-dirty BO.
+        env.hwByDisp[0].ready = false;
         env.boGpuDirty = true;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
                 env.boPageoffCalls == 2u && env.flipTable.fallbackPageoff == 2ull,
-                "garnet-disp-vram-flip=0 triggers on-demand fallback pageoff before SysMem copy");
+                "pipe-not-ready fallback triggers on-demand fallback pageoff before SysMem copy");
 
         // First-frame producerBusy when !sl.vramActive cannot hold -> triggers pageoff + SysMem copy.
-        env.vramFlipEnabled = true;
+        env.hwByDisp[0].ready = true;
         env.prepareProducerBusy = true;
         env.boGpuDirty = true;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, subArg, 1u, &ret) == 1 &&
@@ -2831,7 +2815,6 @@ void test_dynamic_format_switch_and_fp16_hdr10_vram_flip(Suite &s) {
 void test_sw64kb2d_tiled_vram_flip_and_linear_restore(Suite &s) {
     // 1. Pure vram_flip_validate checks for GFX12 SW_64KB_2D (boSwMode=3).
     VramFlipIn vin {};
-    vin.enabled       = true;
     vin.hasBo         = true;
     vin.vramValid     = true;
     vin.writeGen      = 1ull;
@@ -3371,7 +3354,6 @@ void test_odm_dual_hubp_flip_latch_retire_and_teardown(Suite &s) {
     s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk,
             "ODM dual-HUBP test adopts and arms both displays");
 
-    env.vramFlipEnabled = true;
     env.sampleFrameOk = true;
     env.hwByDisp[1].ready = true;
     env.hwByDisp[1].vblArmed = true;

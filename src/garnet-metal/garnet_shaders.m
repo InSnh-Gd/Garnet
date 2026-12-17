@@ -379,14 +379,16 @@ GARNET_INTERNAL BOOL rdna4x_stage2_link_collect(id linkedFns, id preloadedLibs,
 }
 
 GARNET_INTERNAL NSString *rdna4x_xlib_path(void) {
+    const char *envM2vrt = garnet_getenv("GARNET_M2VRT_LIB");
+    if (envM2vrt && envM2vrt[0]) return [NSString stringWithUTF8String:envM2vrt];
     const char *envPath = garnet_getenv("GARNET_XLATE_LIB");
     if (envPath && envPath[0]) return [NSString stringWithUTF8String:envPath];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
-    NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    NSString *rp = b.resourcePath ? [b.resourcePath stringByAppendingPathComponent:@GM2VRT_LIB_NAME] : nil;
     if (rp.length && access(rp.fileSystemRepresentation, R_OK) == 0) return rp;
-    NSString *fp = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@GM_XLATE_V4_LIB_NAME] : nil;
+    NSString *fp = b.privateFrameworksPath ? [b.privateFrameworksPath stringByAppendingPathComponent:@GM2VRT_LIB_NAME] : nil;
     if (fp.length && access(fp.fileSystemRepresentation, R_OK) == 0) return fp;
-    return rp ?: (fp ?: @GM_XLATE_V4_LIB_NAME);
+    return rp ?: (fp ?: @GM2VRT_LIB_NAME);
 }
 
 GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
@@ -409,7 +411,7 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     if (!ok) {
         rdna4x_translation_error(err, loadErr[0]
             ? [NSString stringWithUTF8String:loadErr]
-            : @"libgarnetxlate.dylib unavailable");
+            : @"libgarnet_m2vrt.dylib unavailable");
         return NULL;
     }
     return &g_xlib;
@@ -1808,6 +1810,199 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
     return gm_xlate_stage_job_take_nsdata(&job, sha, spvOut, metaDataOut, metaOut, err);
 }
 
+/* ---- Background Metallib Pre-Translation with Foreground Preemption ---- */
+
+typedef struct {
+    char                       sha[65];
+    uint32_t                   optFlags;
+    uint8_t                    wantMatmul;
+    uint8_t                    pad[3];
+    rdna4x_v4_device_profile_t prof;
+    uint32_t                   airLen;
+    /* Followed immediately by airLen bytes of AIR bitcode. */
+} GMPretranslatePayload;
+
+static pthread_mutex_t g_prexlateMu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t        g_prexlateDevRefs = 0u;
+
+static BOOL gm_pretranslate_build_key(NSData *air, NSString *fnName,
+                                      const rdna4x_v4_device_profile_t *prof,
+                                      uint32_t optFlags,
+                                      gm_pretranslate_key_t *outKey) {
+    if (!air.length || !fnName.length || !prof || !outKey) return NO;
+    const char *nm = fnName.UTF8String;
+    if (!nm || !nm[0] || strlen(nm) >= sizeof(outKey->fn_name)) return NO;
+    memset(outKey, 0, sizeof(*outKey));
+    gm_sha256_hex(air.bytes, air.length, outKey->metallib_hash);
+    snprintf(outKey->fn_name, sizeof(outKey->fn_name), "%s", nm);
+    outKey->profile_fp = gm_pretranslate_hash_bytes(prof, sizeof(*prof));
+    outKey->opt_mask = optFlags;
+    return YES;
+}
+
+static int gm_pretranslate_work_cb(const gm_pretranslate_key_t *key,
+                                   const void *payload,
+                                   size_t payload_len,
+                                   void *user_ctx,
+                                   char *err,
+                                   size_t err_cap) {
+    (void)user_ctx;
+    if (!key || !payload || payload_len < sizeof(GMPretranslatePayload)) {
+        if (err && err_cap) snprintf(err, err_cap, "invalid pretranslate payload");
+        return -EINVAL;
+    }
+    const GMPretranslatePayload *pl = (const GMPretranslatePayload *)payload;
+    if (pl->airLen == 0u || (size_t)pl->airLen > payload_len - sizeof(GMPretranslatePayload)) {
+        if (err && err_cap) snprintf(err, err_cap, "truncated pretranslate AIR payload");
+        return -EINVAL;
+    }
+    if (gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, pl->sha)) {
+        return 0;
+    }
+    const uint8_t *airBytes = (const uint8_t *)(pl + 1);
+    @autoreleasepool {
+        NSString *shaStr = [NSString stringWithUTF8String:pl->sha];
+        if (shaStr.length == 64u &&
+            rdna4_spv_lookup_raw(shaStr, NULL, 0u, NULL, NULL, NULL, NULL) != nil) {
+            return 0;
+        }
+        NSError *xlErr = nil;
+        const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(&xlErr);
+        if (!xl) {
+            if (err && err_cap) {
+                snprintf(err, err_cap, "%s",
+                         xlErr.localizedDescription.UTF8String ?: "ABI v4 translator unavailable");
+            }
+            return -ENODEV;
+        }
+        rdna4x_v4_compile_options_t copts;
+        if (rdna4x_v4_init_stage_compile_options(&copts, pl->optFlags, NULL) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "invalid pretranslate compile options");
+            return -EINVAL;
+        }
+        NSString *cacheDir = rdna4x_v4_user_dir();
+        GMXlateStageJob job;
+        memset(&job, 0, sizeof(job));
+        job.xl = xl;
+        job.cacheDir = cacheDir.UTF8String;
+        job.sha = pl->sha;
+        job.air = airBytes;
+        job.airLen = pl->airLen;
+        job.entry = key->fn_name;
+        job.prof = &pl->prof;
+        job.copts = &copts;
+        job.rc = -1;
+        if (pl->wantMatmul && xl->translate_matmul2d &&
+            (pl->prof.feature_flags & RDNA4X_V4_FEAT_COOPERATIVE_MATRIX) != 0ull) {
+            (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
+        }
+        if (job.rc != 0) {
+            gm_xlate_stage_job_free_out(&job);
+            job.ebuf[0] = '\0';
+            (void)rdna4x_run_on_worker_stack(gm_xlate_stage_job_fn, &job);
+        }
+        const int rc = job.rc;
+        if (rc != 0 && err && err_cap) {
+            snprintf(err, err_cap, "%s", job.ebuf[0] ? job.ebuf : "pretranslate failed");
+        }
+        gm_xlate_stage_job_free_out(&job);
+        return rc;
+    }
+}
+
+GARNET_INTERNAL void rdna4_pretranslate_retain_device(void) {
+    pthread_mutex_lock(&g_prexlateMu);
+    g_prexlateDevRefs++;
+    if (!RDNA4R.pretranslate.initialized) {
+        const bool enable = gm_pretranslate_should_enable(
+            rdna4_is_ws() ? true : false,
+            rdna4x_sandboxed() ? true : false,
+            garnet_getenv("GARNET_PRETRANSLATE"));
+        gm_pretranslate_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.enabled = enable;
+        cfg.ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        cfg.max_queued = GM_PREXLATE_DEFAULT_MAX_QUEUE;
+        cfg.max_entries = GM_PREXLATE_DEFAULT_MAX_TABLE;
+        cfg.work_fn = gm_pretranslate_work_cb;
+        (void)gm_pretranslate_init(&RDNA4R.pretranslate, &cfg);
+    }
+    pthread_mutex_unlock(&g_prexlateMu);
+}
+
+GARNET_INTERNAL void rdna4_pretranslate_release_device(void) {
+    pthread_mutex_lock(&g_prexlateMu);
+    if (g_prexlateDevRefs > 0u) g_prexlateDevRefs--;
+    if (g_prexlateDevRefs == 0u && RDNA4R.pretranslate.initialized) {
+        gm_pretranslate_destroy(&RDNA4R.pretranslate);
+    }
+    pthread_mutex_unlock(&g_prexlateMu);
+}
+
+GARNET_INTERNAL void rdna4_pretranslate_shutdown_all(void) {
+    pthread_mutex_lock(&g_prexlateMu);
+    g_prexlateDevRefs = 0u;
+    if (RDNA4R.pretranslate.initialized) {
+        gm_pretranslate_destroy(&RDNA4R.pretranslate);
+    }
+    pthread_mutex_unlock(&g_prexlateMu);
+}
+
+GARNET_INTERNAL void rdna4_pretranslate_enqueue_library(id<MTLLibrary> lib) {
+    if (!lib || rdna4_is_ws() || rdna4x_sandboxed()) return;
+    if (!RDNA4R.pretranslate.initialized || !RDNA4R.pretranslate.enabled) return;
+    if (!RDNA4R.ok && !rdna4_radv_open(NULL)) return;
+    if (![lib respondsToSelector:@selector(functionNames)]) return;
+    NSArray<NSString *> *names = [lib functionNames];
+    if (!names.count) return;
+
+    const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+    for (NSString *name in names) {
+        if (!name.length) continue;
+        @autoreleasepool {
+            id<MTLFunction> fn = [lib newFunctionWithName:name];
+            if (!fn) continue;
+            if (![fn respondsToSelector:@selector(functionType)] ||
+                fn.functionType != MTLFunctionTypeKernel) {
+                continue;
+            }
+            if ([fn respondsToSelector:@selector(functionConstantsDictionary)] &&
+                fn.functionConstantsDictionary.count > 0u) {
+                continue;
+            }
+            NSData *air = rdna4_fn_bitcode_data(fn);
+            if (!air.length || air.length > GM_XLATE_MAX_AIR) continue;
+            NSString *sha = rdna4_fn_sha(fn);
+            if (sha.length != 64u) continue;
+            if (gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, sha.UTF8String)) continue;
+
+            BOOL wantMatmul = NO;
+            const uint32_t optFlags = gm_v4_stage_opt_flags(fn, nil, air, &wantMatmul);
+            gm_pretranslate_key_t pkey;
+            if (!gm_pretranslate_build_key(air, name, &prof, optFlags, &pkey)) continue;
+
+            const size_t totalLen = sizeof(GMPretranslatePayload) + air.length;
+            GMPretranslatePayload *pl = (GMPretranslatePayload *)malloc(totalLen);
+            if (!pl) break;
+            memset(pl, 0, sizeof(*pl));
+            memcpy(pl->sha, sha.UTF8String, 64u);
+            pl->sha[64] = '\0';
+            pl->optFlags = optFlags;
+            pl->wantMatmul = wantMatmul ? 1u : 0u;
+            pl->prof = prof;
+            pl->airLen = (uint32_t)air.length;
+            memcpy(pl + 1, air.bytes, air.length);
+
+            const gm_pretranslate_enq_rc_t rc = gm_pretranslate_enqueue(
+                &RDNA4R.pretranslate, &pkey, pl, totalLen);
+            free(pl);
+            if (rc == GM_PREXLATE_ENQ_FULL || rc == GM_PREXLATE_ENQ_DISABLED) {
+                break;
+            }
+        }
+    }
+}
+
 static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                                          NSData **spvOut, NSData **metaDataOut,
                                          NSDictionary **metaOut, NSError **err) {
@@ -1836,6 +2031,28 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
     }
     BOOL wantMatmul = NO;
     uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, &wantMatmul);
+    if (!lctx && RDNA4R.pretranslate.initialized && RDNA4R.pretranslate.enabled) {
+        const rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+        gm_pretranslate_key_t pkey;
+        if (gm_pretranslate_build_key(air, fn.name ?: @"", &prof, rtOpts, &pkey)) {
+            int preRc = 0;
+            char preErr[GM_PREXLATE_ERR_MAX] = { 0 };
+            const gm_pretranslate_fg_rc_t fgrc = gm_pretranslate_foreground(
+                &RDNA4R.pretranslate, &pkey, NULL, 0u, &preRc, preErr, sizeof(preErr));
+            if ((fgrc == GM_PREXLATE_FG_HIT || fgrc == GM_PREXLATE_FG_STOLEN ||
+                 fgrc == GM_PREXLATE_FG_JOINED) && preRc == 0) {
+                if (!spvOut && !metaDataOut && !metaOut &&
+                    gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, sha.UTF8String)) {
+                    return YES;
+                }
+                NSData *preCached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+                if (preCached) {
+                    if (spvOut) *spvOut = preCached;
+                    return YES;
+                }
+            }
+        }
+    }
     return rdna4x_v4_translate_worker(air, fn.name ?: @"", sha, lctx,
                                       rtOpts, wantMatmul, spvOut, metaDataOut, metaOut, err);
 }

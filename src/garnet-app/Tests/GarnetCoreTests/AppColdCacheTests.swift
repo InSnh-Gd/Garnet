@@ -448,4 +448,86 @@ func runAppColdCacheTests(tempRoot: URL, check: (String, Bool) -> Void) throws {
           && parsedAFMFShow == .show(target: "com.example.Game", storePath: "/tmp/p.json", json: true)
           && invalidAFMFRejected
           && afmfOnShowRejected)
+
+    // 10. Per-app FPS cap & Game Mode persistence, legacy compatibility, env overrides, and CLI parsing.
+    let pacingStoreURL = workDir.appendingPathComponent("pacing-profiles.json")
+    let legacyNoPacingJSON = """
+    {"schemaVersion":1,"profiles":[{"id":"com.example.LegacyPacing","displayName":"LegacyPacing","asyncPSO":true}]}
+    """
+    try legacyNoPacingJSON.data(using: .utf8)!.write(to: pacingStoreURL)
+    let loadedLegacyPacing = try AppColdCacheConfig.load(from: pacingStoreURL)
+    check("Legacy app-profiles.json decodes with nil fpsCap and nil gameMode",
+          loadedLegacyPacing.count == 1
+          && loadedLegacyPacing[0].fpsCap == nil
+          && loadedLegacyPacing[0].gameMode == nil)
+
+    let pacingUpserted = try AppColdCacheConfig.upsertTarget(
+        "com.example.FastGame",
+        patch: AppProfilePatch(fpsCap: 120, gameMode: true),
+        in: pacingStoreURL
+    )
+    let pacingReloaded = try AppColdCacheConfig.find(target: "com.example.FastGame", in: pacingStoreURL)
+    check("fpsCap and gameMode round-trip cleanly through app-profiles.json",
+          pacingUpserted.profile.fpsCap == 120
+          && pacingUpserted.profile.gameMode == true
+          && pacingReloaded?.fpsCap == 120
+          && pacingReloaded?.gameMode == true)
+
+    let pacingCleared = try AppColdCacheConfig.upsertTarget(
+        "com.example.FastGame",
+        patch: AppProfilePatch(fpsCap: 0, gameMode: false),
+        in: pacingStoreURL
+    )
+    check("fpsCap=0 clears cap to nil and gameMode=false persists cleanly",
+          pacingCleared.profile.fpsCap == nil
+          && pacingCleared.profile.gameMode == false)
+
+    let pacingProfile = AppPerformanceProfile(
+        id: "com.example.Paced",
+        displayName: "Paced",
+        fpsCap: 144,
+        gameMode: true
+    )
+    let pacingEnv = AppColdCacheConfig.profileEnvironmentOverrides(for: pacingProfile, baseEnv: baseClean)
+    let pacingKilledEnv = AppColdCacheConfig.profileEnvironmentOverrides(
+        for: pacingProfile,
+        baseEnv: ["GARNET_FPS_CAP": "0", "GARNET_GAME_MODE": "0"]
+    )
+    let clampedLow = AppPerformanceProfile(id: "com.example.Low", displayName: "Low", fpsCap: 5, gameMode: nil)
+    let clampedHigh = AppPerformanceProfile(id: "com.example.High", displayName: "High", fpsCap: 5000, gameMode: nil)
+    check("fpsCap/gameMode env overrides emit GARNET_FPS_CAP/GARNET_GAME_MODE and respect =0 kill-switches",
+          pacingEnv["GARNET_FPS_CAP"] == "144"
+          && pacingEnv["GARNET_GAME_MODE"] == "1"
+          && pacingKilledEnv["GARNET_FPS_CAP"] == "0"
+          && pacingKilledEnv["GARNET_GAME_MODE"] == "0"
+          && clampedLow.fpsCap == 15
+          && clampedHigh.fpsCap == 1000)
+
+    let parsedPacingSet = try AppColdCacheConfig.parseAppProfileCLIArgs([
+        "set", "com.example.FastGame", "--fps-cap=120", "--game-mode=on"
+    ])
+    let parsedPacingOff = try AppColdCacheConfig.parseAppProfileCLIArgs([
+        "set", "com.example.FastGame", "--fps-cap", "off", "--game-mode=off"
+    ])
+    let invalidLowFps = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["set", "com.example.FastGame", "--fps-cap=5"])) == nil
+    let invalidHighFps = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["set", "com.example.FastGame", "--fps-cap=5000"])) == nil
+    let invalidStrFps = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["set", "com.example.FastGame", "--fps-cap=abc"])) == nil
+    let fpsOnListRejected = (try? AppColdCacheConfig.parseAppProfileCLIArgs(["list", "--fps-cap=60"])) == nil
+    check("CLI parser supports --fps-cap and --game-mode while rejecting invalid values",
+          parsedPacingSet == .set(
+              target: "com.example.FastGame",
+              patch: AppProfilePatch(fpsCap: 120, gameMode: true),
+              storePath: nil,
+              json: false
+          )
+          && parsedPacingOff == .set(
+              target: "com.example.FastGame",
+              patch: AppProfilePatch(fpsCap: 0, gameMode: false),
+              storePath: nil,
+              json: false
+          )
+          && invalidLowFps
+          && invalidHighFps
+          && invalidStrFps
+          && fpsOnListRejected)
 }

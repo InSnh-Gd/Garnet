@@ -515,14 +515,23 @@ bool gm_wmma_classify_kernel(const char *fn_name,
     memset(out, 0, sizeof(*out));
     if (!fn_name || !fn_name[0]) return false;
 
-    /* 1. Apple MPSMatrixMultiplication / MPSGraph / CoreML GEMM kernels. */
-    bool is_f16   = strstr(fn_name, "f16MatrixMultiply") != NULL;
-    bool is_f1632 = strstr(fn_name, "f1632MatrixMultiply") != NULL;
-    bool is_bf16  = strstr(fn_name, "bf16MatrixMultiply") != NULL;
-    bool is_i8    = strstr(fn_name, "i8MatrixMultiply") != NULL;
-    bool is_f32   = (strstr(fn_name, "f32MatrixMultiply") != NULL) ||
-                    (strncmp(fn_name, "MatrixMultiply", 14u) == 0);
-    if (is_f16 || is_f1632 || is_bf16 || is_i8 || is_f32) {
+    /* 1. Apple MPSMatrixMultiplication / MPSNDArrayMatrixMultiplication / CoreML GEMM kernels. */
+    bool is_f16      = strstr(fn_name, "f16MatrixMultiply") != NULL ||
+                       (strstr(fn_name, "NDArrayMatrixMultiply") != NULL &&
+                        (strstr(fn_name, "fp16") != NULL || strstr(fn_name, "f16") != NULL));
+    bool is_f1632    = strstr(fn_name, "f1632MatrixMultiply") != NULL;
+    bool is_bf16     = strstr(fn_name, "bf16MatrixMultiply") != NULL ||
+                       (strstr(fn_name, "NDArrayMatrixMultiply") != NULL && strstr(fn_name, "bf16") != NULL);
+    bool is_fp8_e4m3 = (strstr(fn_name, "MatrixMultiply") != NULL ||
+                        strstr(fn_name, "MatrixMultiplication") != NULL) &&
+                       (strstr(fn_name, "fp8e4m3") != NULL || strstr(fn_name, "f8e4m3") != NULL);
+    bool is_fp8_e5m2 = (strstr(fn_name, "MatrixMultiply") != NULL ||
+                        strstr(fn_name, "MatrixMultiplication") != NULL) &&
+                       (strstr(fn_name, "fp8e5m2") != NULL || strstr(fn_name, "f8e5m2") != NULL);
+    bool is_i8       = strstr(fn_name, "i8MatrixMultiply") != NULL;
+    bool is_f32      = (strstr(fn_name, "f32MatrixMultiply") != NULL) ||
+                       (strncmp(fn_name, "MatrixMultiply", 14u) == 0);
+    if (is_f16 || is_f1632 || is_bf16 || is_fp8_e4m3 || is_fp8_e5m2 || is_i8 || is_f32) {
         if (!gm_parse_gemm_suffix(fn_name, &out->trans_a, &out->trans_b, &out->aligned))
             return false;
         /* Verify 5-buffer binding contract (0=A, 1=B, 2=C, 3=D, 4=params) when plan is provided. */
@@ -537,7 +546,9 @@ bool gm_wmma_classify_kernel(const char *fn_name,
             const uint32_t req = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
             if ((mask & req) != req) return false;
         }
-        if (is_f1632) out->op_kind = GM_WMMA_OP_GEMM_F1632;
+        if (is_fp8_e4m3) out->op_kind = GM_WMMA_OP_GEMM_FP8_E4M3;
+        else if (is_fp8_e5m2) out->op_kind = GM_WMMA_OP_GEMM_FP8_E5M2;
+        else if (is_f1632) out->op_kind = GM_WMMA_OP_GEMM_F1632;
         else if (is_bf16) out->op_kind = GM_WMMA_OP_GEMM_BF16;
         else if (is_f16) out->op_kind = GM_WMMA_OP_GEMM_FP16;
         else if (is_i8) out->op_kind = GM_WMMA_OP_GEMM_INT8;
@@ -546,10 +557,26 @@ bool gm_wmma_classify_kernel(const char *fn_name,
         return true;
     }
 
-    /* 2. CoreML / MPSGraph NCHW FP16 Conv2D / Winograd kernels. */
+    /* 2. CoreML / MPSGraph NCHW Conv2D / Winograd kernels (FP16 and FP32). */
     if (strstr(fn_name, "ndArrayConvolution2DAMD_NCHW") != NULL ||
-        strstr(fn_name, "ndArrayWinogradAMD_NCHW") != NULL) {
-        out->op_kind = GM_WMMA_OP_CONV_NCHW_FP16;
+        strstr(fn_name, "ndArrayWinogradAMD_NCHW") != NULL ||
+        strstr(fn_name, "MPSGraphConvolution2D_NCHW") != NULL) {
+        bool is_f16_nchw = (strstr(fn_name, "half") != NULL || strstr(fn_name, "HALF") != NULL ||
+                            strstr(fn_name, "f16") != NULL || strstr(fn_name, "F16") != NULL ||
+                            strstr(fn_name, "fp16") != NULL || strstr(fn_name, "FP16") != NULL);
+        if (!is_f16_nchw && spv_words && spv_word_count >= 5u && spv_words[0] == 0x07230203u) {
+            for (size_t pos = 5u; pos < spv_word_count;) {
+                uint32_t wc = spv_words[pos] >> 16u;
+                uint32_t op = spv_words[pos] & 0xffffu;
+                if (wc == 0u || pos + wc > spv_word_count) break;
+                if (op == 22u && wc >= 3u && spv_words[pos + 2u] == 16u) {
+                    is_f16_nchw = true;
+                    break;
+                }
+                pos += wc;
+            }
+        }
+        out->op_kind = is_f16_nchw ? GM_WMMA_OP_CONV_NCHW_FP16 : GM_WMMA_OP_CONV_NCHW_FP32;
         out->eligible = true;
         return true;
     }
@@ -599,7 +626,11 @@ bool gm_wmma_plan_dispatch(const gm_pipeline_mgr_t *mgr,
     /* Fail closed on read-only output buffer. */
     if (req->d_read_only) return false;
 
-    if (kmeta->op_kind >= GM_WMMA_OP_GEMM_FP16 && kmeta->op_kind <= GM_WMMA_OP_GEMM_FP32) {
+    if (gm_wmma_op_is_gemm(kmeta->op_kind)) {
+        if ((kmeta->op_kind == GM_WMMA_OP_GEMM_FP8_E4M3 || kmeta->op_kind == GM_WMMA_OP_GEMM_FP8_E5M2) &&
+            !mgr->vkd->feats.shader_float8) {
+            return false;
+        }
         if (!req->params_ptr || req->params_len < sizeof(gm_mps_gemm_params_t)) return false;
         if (!req->ids[0] || !req->ids[1] || !req->ids[3]) return false;
         /* Non-overlapping output D != A, B. */
@@ -611,7 +642,9 @@ bool gm_wmma_plan_dispatch(const gm_pipeline_mgr_t *mgr,
         if (p.result_rows < 16u || p.result_cols < 16u || p.inner_dim < 16u) return false;
         if (p.result_rows > 65536u || p.result_cols > 65536u || p.inner_dim > 65536u) return false;
 
-        uint32_t elem_in = (kmeta->op_kind == GM_WMMA_OP_GEMM_INT8) ? 1u
+        uint32_t elem_in = (kmeta->op_kind == GM_WMMA_OP_GEMM_INT8 ||
+                            kmeta->op_kind == GM_WMMA_OP_GEMM_FP8_E4M3 ||
+                            kmeta->op_kind == GM_WMMA_OP_GEMM_FP8_E5M2) ? 1u
                          : (kmeta->op_kind == GM_WMMA_OP_GEMM_FP32) ? 4u : 2u;
         uint32_t elem_out = (kmeta->op_kind == GM_WMMA_OP_GEMM_FP16) ? 2u : 4u;
         uint32_t min_lda = (kmeta->trans_a ? p.result_rows : p.inner_dim) * elem_in;
@@ -656,7 +689,8 @@ bool gm_wmma_plan_dispatch(const gm_pipeline_mgr_t *mgr,
         return true;
     }
 
-    if (kmeta->op_kind == GM_WMMA_OP_CONV_NHWC_FP32) {
+    if (kmeta->op_kind == GM_WMMA_OP_CONV_NHWC_FP32 ||
+        kmeta->op_kind == GM_WMMA_OP_CONV_NCHW_FP32) {
         if (mgr->wmma_policy.conv_fp32_mode == GARNET_MPS_WMMA_OFF) return false;
         plan_out->op_kind = kmeta->op_kind;
         plan_out->fp32_mode = (mgr->wmma_policy.conv_fp32_mode == GARNET_MPS_WMMA_FP32_SPLIT)
@@ -695,8 +729,7 @@ bool gm_wmma_dispatch_hook(gm_pipeline_mgr_t *mgr,
 
     VkDescriptorBufferInfo dbi[5];
     VkWriteDescriptorSet writes[5];
-    uint32_t nbufs = (local_plan.op_kind >= GM_WMMA_OP_GEMM_FP16 &&
-                      local_plan.op_kind <= GM_WMMA_OP_GEMM_FP32) ? 4u : 3u;
+    uint32_t nbufs = gm_wmma_op_is_gemm(local_plan.op_kind) ? 4u : 3u;
     for (uint32_t i = 0u; i < nbufs; ++i) {
         dbi[i] = (VkDescriptorBufferInfo){
             .buffer = req->bufs[i],

@@ -6,7 +6,7 @@
  * fallback, Tier-2 memcache eviction, and WindowServer hot-swap state machine.
  */
 #include "core/gm_shader_xlate.h"
-#include "garnet_xlate_v4_bind.h"
+#include "garnet_m2vrt_bind.h"
 
 #include <assert.h>
 #include <pthread.h>

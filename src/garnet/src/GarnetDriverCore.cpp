@@ -1392,9 +1392,8 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
-    if (!firmwareReady) {
-        RDNA4LOG("start: firmware unavailable — aborting bringup fail-closed");
-        setProperty("Garnet,StartAbort", "firmware-unavailable");
+    if (garnet_boot_watchdog_is_parked()) {
+        RDNA4LOG("start: parked by post-mount boot watchdog before PSP/GPU/DCN bring-up");
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1405,8 +1404,9 @@ bool GarnetDriver::start(IOService *provider) {
         releaseBootHoldOnFail();
         return false;
     }
-    if (garnet_boot_watchdog_is_parked()) {
-        RDNA4LOG("start: parked by post-mount boot watchdog before PSP/GPU/DCN bring-up");
+    if (!firmwareReady) {
+        RDNA4LOG("start: firmware unavailable — aborting bringup fail-closed");
+        setProperty("Garnet,StartAbort", "firmware-unavailable");
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1648,6 +1648,9 @@ void GarnetDriver::stop(IOService *provider) {
                  leasesDrained ? 1u : 0u, (unsigned)tdKr);
     }
 
+    amdgpu::ip_dispatch_unregister_gpu(engineHandle);
+    bringup.v030IpDispatchActive = false;
+    bringup.v030IpOps = garnet::v030::ResolvedIpOps {};
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
 
@@ -1656,6 +1659,9 @@ void GarnetDriver::stop(IOService *provider) {
 
 void GarnetDriver::free(void) {
     garnet_primary_fb_set_late_display_callback(nullptr);
+    amdgpu::ip_dispatch_unregister_gpu(engineHandle);
+    bringup.v030IpDispatchActive = false;
+    bringup.v030IpOps = garnet::v030::ResolvedIpOps {};
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
     amdgpu::fw_release_runtime();

@@ -4,14 +4,9 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Garnet adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with separate `stable` (`main`) and `cutting-edge` release channels.
 
-## [Unreleased] (cutting-edge -> v0.3.0)
+## [Unreleased] (cutting-edge -> v0.3.0-alpha.0)
 
 ### Added
-- **Repository governance and CI/CD**:
-  - Added root `VERSION.json` (`garnet-version-v1`) as the single source of truth for SemVer, release channel, monotonic `bundle_build`, Darwin kernel bounds, and component ABI numbers.
-  - Added `tools/build/sync-version.py` (with deterministic 128-bit `GARNET_BUILD_UUID` derivation and Apple `CFBundleVersion` validation), `tools/ci/check-public-hygiene.sh`, and `tools/ci/check-all.py`.
-  - Added GitHub Actions workflows for Linux Clang ASan+UBSan CI (`ci-linux.yml`), macOS `x86_64` cross-build and Swift/binary-gate CI (`ci-macos.yml`), rolling pre-releases (`release-cutting-edge.yml`), and approval-gated stable releases (`release-stable.yml`).
-  - Added structured GitHub issue forms, pull request checklist, `CODEOWNERS`, `CONTRIBUTING.md`, `SECURITY.md`, and `docs/development/github-governance.md`.
 - **Kernel and display**:
   - Added UTCL2 fault diagnostics, VRR pacing helpers, and multi-GPU instance-table infrastructure.
   - Gated MES UMQ initialization behind opt-in `garnet-mes-umq=1` boot-arg while hardening bring-up paths.

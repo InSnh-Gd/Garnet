@@ -23,6 +23,7 @@
 #include "ipdiscovery.hpp"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_init.h"
+#include "amd/amdgpu_ip_dispatch.hpp"
 #include "amd/garnet_instance_table.h"
 #include "amd/garnet_pcie_atomic_pure.h"
 #include "amd/garnet_s3_driver_pure.h"
@@ -282,6 +283,7 @@ private:
     const amdgpu::AsicInfo   *asicInfo { nullptr };
     uint32_t                  gpuIndex { garnet_inst::kInvalidGpuIndex };
     uint32_t                  smcSlotIndex { garnet_inst::kInvalidGpuIndex };
+    garnet::v030::InstanceHandle engineHandle {};
     uint32_t                  pciBdf { 0u };
     uint64_t                  pciRegistryEntryId { 0ull };
     uint16_t                  pciVendor { 0u };

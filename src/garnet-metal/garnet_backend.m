@@ -574,7 +574,7 @@ static void gm_init_gate_once(void) {
 
     gm_platform_ops_t plat = gm_default_platform();
     gm_gate_evaluate_admission(&plat, &g_seatbeltLatch, prog, bundleId, (uint32_t)uid,
-                               GM_PATH_KILL_PRIMARY, GM_PATH_KILL_LEGACY,
+                               GM_PATH_KILL_PRIMARY,
                                GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME,
                                GM_PATH_DENY_DIR_LEGACY "/" GM_PATH_DENY_FILENAME,
                                &g_admission);
@@ -1259,6 +1259,7 @@ GARNET_INTERNAL void rdna4_pc_maybe_save_after_compile(uint64_t elapsedNs, const
 }
 
 static void gm_atexit_flush_pipecache(void) {
+    rdna4_pretranslate_shutdown_all();
     if (RDNA4R.ok && RDNA4R.cachePlan.disk_writes_allowed) {
         (void)gm_pipecache_flush_sync(&RDNA4R.coreDev);
     }
@@ -2407,6 +2408,44 @@ static void gm_install_vk_compiler_stack_guards(void) {
     }
 }
 
+static void gm_atexit_close_m2vrt(void) {
+    if (RDNA4R.m2vrt.active) {
+        gm2vrt_runtime_close(&RDNA4R.m2vrt);
+    }
+}
+
+static void gm_open_m2vrt_runtime(void) {
+    if (RDNA4R.m2vrt.active) return;
+    char libPath[PATH_MAX] = { 0 };
+    const char *envLib = garnet_getenv("GARNET_M2VRT_LIB");
+    if (envLib && envLib[0]) {
+        snprintf(libPath, sizeof(libPath), "%s", envLib);
+    } else {
+        char resDir[PATH_MAX] = { 0 };
+        if (gm_darwin_bundle_res_dir(NULL, resDir, sizeof(resDir)) == 0 && resDir[0]) {
+            snprintf(libPath, sizeof(libPath), "%s/%s", resDir, GM2VRT_LIB_NAME);
+        }
+    }
+    if (!libPath[0] || access(libPath, R_OK) != 0) return;
+
+    char errBuf[256] = { 0 };
+    const char *cacheDir = RDNA4R.cachePlan.xlate_dir[0] ? RDNA4R.cachePlan.xlate_dir : NULL;
+    if (gm2vrt_runtime_open_device(&RDNA4R.m2vrt, libPath, cacheDir, errBuf, sizeof(errBuf)) == 0) {
+        atexit(gm_atexit_close_m2vrt);
+        RDNA4LOG("garnet-m2vrt runtime active (abi=%u rt=%u mesh=%u gpl=%u wmma32=%u sparse=%u ext_sync=%u gl_parity=%u)",
+                 RDNA4R.m2vrt.caps.abi_version,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_raytracing,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_mesh_shaders,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_gpl,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_wave32_wmma,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_sparse_binding,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_opaque_fd_timeline,
+                 (unsigned)RDNA4R.m2vrt.caps.supports_gl_render_parity);
+    } else if (errBuf[0]) {
+        RDNA4LOG_WARN("garnet-m2vrt runtime open declined: %s", errBuf);
+    }
+}
+
 static void gm_open_radv_attempt(void) {
     pthread_once(&g_gateOnce, gm_init_gate_once);
 
@@ -2623,6 +2662,7 @@ static void gm_open_radv_attempt(void) {
                                    RDNA4R.cachePlan.xlate_dir, NULL, false);
     gm_install_vk_compiler_stack_guards();
     gm_init_v030_hotpaths();
+    gm_open_m2vrt_runtime();
 
     /* Async background cache hygiene: stale-key UUID pruning + inactive RADV dir pruning + 90%->70% trim. */
     if (RDNA4R.cachePlan.cache_root[0]) {

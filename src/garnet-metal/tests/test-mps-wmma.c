@@ -846,12 +846,296 @@ static void test_embedded_spv_header_integrity(void) {
     assert(n_load >= 8 && n_muladd >= 12 && n_store >= 4);
 }
 
+static void test_gemm_fp16_bf16_fp8_structural_and_numerical(void) {
+    /* 1. Device cap gating across FP16, F1632, BF16, FP8 E4M3, FP8 E5M2 */
+    rdna4dc_matrix_caps mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.types = RDNA4DC_MATRIX_F16 | RDNA4DC_MATRIX_BF16 | RDNA4DC_MATRIX_F32 |
+               RDNA4DC_MATRIX_E4M3 | RDNA4DC_MATRIX_E5M2;
+    mc.count = 5u;
+    mc.rows[0] = (rdna4dc_matrix_row){ .m_size = 16u, .n_size = 16u, .k_size = 16u, .subgroup = 1, .a_type = RDNA4DC_MATRIX_F16,  .b_type = RDNA4DC_MATRIX_F16,  .c_type = RDNA4DC_MATRIX_F16, .result_type = RDNA4DC_MATRIX_F16, .saturating = 0 };
+    mc.rows[1] = (rdna4dc_matrix_row){ .m_size = 16u, .n_size = 16u, .k_size = 16u, .subgroup = 1, .a_type = RDNA4DC_MATRIX_F16,  .b_type = RDNA4DC_MATRIX_F16,  .c_type = RDNA4DC_MATRIX_F32, .result_type = RDNA4DC_MATRIX_F32, .saturating = 0 };
+    mc.rows[2] = (rdna4dc_matrix_row){ .m_size = 16u, .n_size = 16u, .k_size = 16u, .subgroup = 1, .a_type = RDNA4DC_MATRIX_BF16, .b_type = RDNA4DC_MATRIX_BF16, .c_type = RDNA4DC_MATRIX_F32, .result_type = RDNA4DC_MATRIX_F32, .saturating = 0 };
+    mc.rows[3] = (rdna4dc_matrix_row){ .m_size = 16u, .n_size = 16u, .k_size = 16u, .subgroup = 1, .a_type = RDNA4DC_MATRIX_E4M3, .b_type = RDNA4DC_MATRIX_E4M3, .c_type = RDNA4DC_MATRIX_F32, .result_type = RDNA4DC_MATRIX_F32, .saturating = 0 };
+    mc.rows[4] = (rdna4dc_matrix_row){ .m_size = 16u, .n_size = 16u, .k_size = 16u, .subgroup = 1, .a_type = RDNA4DC_MATRIX_E5M2, .b_type = RDNA4DC_MATRIX_E5M2, .c_type = RDNA4DC_MATRIX_F32, .result_type = RDNA4DC_MATRIX_F32, .saturating = 0 };
+
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_FP16,     1, 1, 32u, 64u, 1, 1, 1, 256u) == 1);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_F1632,    1, 1, 32u, 64u, 1, 1, 1, 256u) == 1);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_BF16,     1, 1, 32u, 64u, 1, 1, 1, 256u) == 1);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_FP8_E4M3, 1, 1, 32u, 64u, 1, 1, 1, 256u) == 1);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_FP8_E5M2, 1, 1, 32u, 64u, 1, 1, 1, 256u) == 1);
+    /* Fail-closed when shader_float8 or shader_bfloat16 feature is absent */
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_FP8_E4M3, 1, 1, 32u, 64u, 1, 1, 0, 256u) == 0);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_FP8_E5M2, 1, 1, 32u, 64u, 1, 1, 0, 256u) == 0);
+    assert(garnet_mps_gemm_device_caps_ok(&mc, GARNET_MPS_GEMM_BF16,     1, 1, 32u, 64u, 1, 0, 1, 256u) == 0);
+
+    /* 2. Structural recognition of MPSMatrixMultiplication & MPSNDArrayMatrixMultiplication */
+    const uint32_t slots5[5] = { 0u, 1u, 2u, 3u, 4u };
+    rdna4x_v4_bind_plan_t plan5;
+    build_test_plan(&plan5, slots5, 5u);
+
+    const uint32_t valid_spv[5] = { GMPS_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u };
+    const struct {
+        const char *name;
+        garnet_mps_gemm_dtype_t dtype;
+        uint8_t ta, tb, nd, out_f32;
+    } mcases[] = {
+        { "f16MatrixMultiplyNN",                      GARNET_MPS_GEMM_FP16,     0u, 0u, 0u, 0u },
+        { "f1632MatrixMultiplyNT_Unaligned",          GARNET_MPS_GEMM_F1632,    0u, 1u, 0u, 1u },
+        { "bf16MatrixMultiplyTN",                     GARNET_MPS_GEMM_BF16,     1u, 0u, 0u, 0u },
+        { "fp8e4m3MatrixMultiplyTT",                  GARNET_MPS_GEMM_FP8_E4M3, 1u, 1u, 0u, 1u },
+        { "fp8e5m2MatrixMultiplyNN",                  GARNET_MPS_GEMM_FP8_E5M2, 0u, 0u, 0u, 1u },
+        { "MPSNDArrayMatrixMultiplication_fp16_NT",   GARNET_MPS_GEMM_FP16,     0u, 1u, 1u, 0u },
+        { "MPSNDArrayMatrixMultiplication_bf16_NN",   GARNET_MPS_GEMM_BF16,     0u, 0u, 1u, 0u },
+        { "MPSNDArrayMatrixMultiplication_fp8e4m3_TN",GARNET_MPS_GEMM_FP8_E4M3, 1u, 0u, 1u, 1u },
+    };
+    for (size_t i = 0u; i < sizeof(mcases) / sizeof(mcases[0]); ++i) {
+        garnet_mps_gemm_kernel_info_t gi;
+        assert(garnet_mps_gemm_match_spv(mcases[i].name, &plan5, valid_spv, 5u, &gi) == 1);
+        assert(gi.eligible == 1u && gi.dtype == mcases[i].dtype);
+        assert(gi.trans_a == mcases[i].ta && gi.trans_b == mcases[i].tb);
+        assert(gi.is_ndarray == mcases[i].nd && gi.out_is_f32 == mcases[i].out_f32);
+    }
+
+    /* Fail-closed structural rejections */
+    garnet_mps_gemm_kernel_info_t bad_gi;
+    assert(garnet_mps_gemm_match_spv("f16MatrixMultiplyXX", &plan5, valid_spv, 5u, &bad_gi) == 0);
+    assert(garnet_mps_gemm_match_spv("unknownKernelNN", &plan5, valid_spv, 5u, &bad_gi) == 0);
+    rdna4x_v4_bind_plan_t bad_plan = plan5;
+    bad_plan.uses_bindless_heap = 1u;
+    assert(garnet_mps_gemm_match_spv("f16MatrixMultiplyNN", &bad_plan, valid_spv, 5u, &bad_gi) == 0);
+    const uint32_t atomic_spv[6] = { GMPS_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u, (1u << 16u) | GMPS_SPV_OP_ATOMIC_MIN };
+    assert(garnet_mps_gemm_match_spv("f16MatrixMultiplyNN", &plan5, atomic_spv, 6u, &bad_gi) == 0);
+
+    /* 3. Dispatch validation & fail-closed checks + numerical reference across FP16/BF16/FP8 E4M3/E5M2 */
+    const garnet_mps_gemm_dtype_t dtypes[4] = {
+        GARNET_MPS_GEMM_FP16,
+        GARNET_MPS_GEMM_BF16,
+        GARNET_MPS_GEMM_FP8_E4M3,
+        GARNET_MPS_GEMM_FP8_E5M2,
+    };
+    const float tol[4] = { 5e-3f, 5e-2f, 3.5e-1f, 1.0f };
+    const float qtol[4] = { 2e-3f, 1e-5f, 1e-5f, 1e-5f };
+    const char *names[4] = {
+        "f16MatrixMultiplyNT", "bf16MatrixMultiplyNN",
+        "fp8e4m3MatrixMultiplyTN", "fp8e5m2MatrixMultiplyTT"
+    };
+
+    for (size_t di = 0u; di < 4u; ++di) {
+        garnet_mps_gemm_kernel_info_t gi;
+        assert(garnet_mps_gemm_match_spv(names[di], &plan5, valid_spv, 5u, &gi) == 1);
+
+        const uint32_t M = 24u, N = 20u, K = 32u;
+        const uint32_t elem_in = (dtypes[di] == GARNET_MPS_GEMM_FP8_E4M3 || dtypes[di] == GARNET_MPS_GEMM_FP8_E5M2) ? 1u : 2u;
+        const uint32_t elem_out = gi.out_is_f32 ? 4u : 2u;
+        const uint32_t a_rows = gi.trans_a ? K : M, a_cols = gi.trans_a ? M : K;
+        const uint32_t b_rows = gi.trans_b ? N : K, b_cols = gi.trans_b ? K : N;
+
+        garnet_mps_gemm_dispatch_in_t din;
+        memset(&din, 0, sizeof(din));
+        din.m = M; din.n = N; din.k = K;
+        din.lda_bytes = a_cols * elem_in;
+        din.ldb_bytes = b_cols * elem_in;
+        din.ldc_bytes = N * elem_out;
+        din.ldd_bytes = N * elem_out;
+        din.alpha = 1.25f; din.beta = 0.5f; din.batch = 1u;
+        din.a_len = (uint64_t)a_rows * din.lda_bytes;
+        din.b_len = (uint64_t)b_rows * din.ldb_bytes;
+        din.c_len = (uint64_t)M * din.ldc_bytes;
+        din.d_len = (uint64_t)M * din.ldd_bytes;
+        din.a_id = 1u; din.b_id = 2u; din.c_id = 3u; din.d_id = 4u;
+        din.min_ssbo_align = 16u;
+
+        garnet_mps_gemm_dispatch_out_t dout;
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &din, &dout) == 1);
+        assert(dout.grid_x == 1u && dout.grid_y == 1u && dout.grid_z == 1u);
+
+        /* Fail-closed checks: read-only D, aliased D==A, tiny M<16 without allow_small, OOB */
+        garnet_mps_gemm_dispatch_in_t bad = din; bad.d_read_only = 1u;
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &bad, &dout) == 0);
+        bad = din; bad.d_id = bad.a_id;
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &bad, &dout) == 0);
+        bad = din; bad.m = 8u;
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &bad, &dout) == 0);
+        bad = din; bad.d_len -= elem_out;
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &bad, &dout) == 0);
+
+        /* Re-prepare valid plan and run numerical accuracy comparison vs IEEE FP32 reference */
+        assert(garnet_mps_gemm_prepare_dispatch(&gi, &din, &dout) == 1);
+        float *A = (float *)calloc((size_t)a_rows * a_cols, sizeof(float));
+        float *B = (float *)calloc((size_t)b_rows * b_cols, sizeof(float));
+        float *C = (float *)calloc((size_t)M * N, sizeof(float));
+        float *D_wmma = (float *)calloc((size_t)M * N, sizeof(float));
+        float *D_ref  = (float *)calloc((size_t)M * N, sizeof(float));
+        assert(A && B && C && D_wmma && D_ref);
+
+        uint32_t rng = 0x12345678u + (uint32_t)di * 97u;
+        for (size_t i = 0u; i < (size_t)a_rows * a_cols; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            A[i] = ((float)((int32_t)(rng >> 16u) % 64 - 32)) * 0.03125f;
+        }
+        for (size_t i = 0u; i < (size_t)b_rows * b_cols; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            B[i] = ((float)((int32_t)(rng >> 16u) % 64 - 32)) * 0.03125f;
+        }
+        for (size_t i = 0u; i < (size_t)M * N; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            C[i] = ((float)((int32_t)(rng >> 16u) % 32 - 16)) * 0.0625f;
+        }
+
+        garnet_mps_gemm_eval_host(&dout, A, B, C, D_wmma);
+        for (uint32_t r = 0u; r < M; ++r) {
+            for (uint32_t c = 0u; c < N; ++c) {
+                double acc = 0.0;
+                double qacc = 0.0;
+                for (uint32_t kk = 0u; kk < K; ++kk) {
+                    const uint32_t ai = gi.trans_a ? (kk * a_cols + r) : (r * a_cols + kk);
+                    const uint32_t bi = gi.trans_b ? (c * b_cols + kk) : (kk * b_cols + c);
+                    acc += (double)A[ai] * (double)B[bi];
+                    qacc += (double)garnet_mps_quantize_dtype(A[ai], dtypes[di]) *
+                            (double)garnet_mps_quantize_dtype(B[bi], dtypes[di]);
+                }
+                D_ref[r * N + c] = (float)((double)din.alpha * acc + (double)din.beta * (double)C[r * N + c]);
+                float d_qref = (float)((double)din.alpha * qacc + (double)din.beta * (double)C[r * N + c]);
+                assert(fabsf(D_wmma[r * N + c] - d_qref) < qtol[di]);
+                float err = fabsf(D_wmma[r * N + c] - D_ref[r * N + c]);
+                assert(err < tol[di]);
+            }
+        }
+        free(A); free(B); free(C); free(D_wmma); free(D_ref);
+    }
+
+    /* Exact FP8 round-trip sanity on clean representable powers/values */
+    assert(fabsf(garnet_mps_fp8_e4m3_to_f32(garnet_mps_f32_to_fp8_e4m3_rne(1.5f)) - 1.5f) == 0.0f);
+    assert(fabsf(garnet_mps_fp8_e4m3_to_f32(garnet_mps_f32_to_fp8_e4m3_rne(-448.0f)) - (-448.0f)) == 0.0f);
+    assert(fabsf(garnet_mps_fp8_e5m2_to_f32(garnet_mps_f32_to_fp8_e5m2_rne(-2.5f)) - (-2.5f)) == 0.0f);
+    assert(fabsf(garnet_mps_f16_to_f32(garnet_mps_f32_to_f16_rne(3.25f)) - 3.25f) == 0.0f);
+}
+
+static void test_nchw_conv2d_structural_and_numerical(void) {
+    const uint32_t amd_slots[5] = { 2u, 26u, 27u, 28u, 29u };
+    rdna4x_v4_bind_plan_t plan_amd;
+    build_test_plan(&plan_amd, amd_slots, 5u);
+
+    const uint32_t valid_f32_spv[5] = { GMPS_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u };
+    const uint32_t valid_f16_spv[8] = {
+        GMPS_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+        (3u << 16u) | GMPS_SPV_OP_TYPE_FLOAT, 5u, 16u
+    };
+
+    /* 1. Structural recognition: FP32 NCHW, FP16 NCHW (from SPIR-V), BF16 NCHW, Winograd NCHW */
+    garnet_mps_nchw_kernel_info_t ni_f32, ni_f16, ni_bf16, ni_wino;
+    assert(garnet_mps_nchw_match_spv(GARNET_MPS_WMMA_NCHW_KERNEL_NAME, &plan_amd, valid_f32_spv, 5u, &ni_f32) == 1);
+    assert(ni_f32.eligible && ni_f32.dtype == GARNET_MPS_NCHW_FP32 && ni_f32.bias_slot == 2);
+    assert(garnet_mps_nchw_match_spv(GARNET_MPS_WMMA_NCHW_KERNEL_NAME, &plan_amd, valid_f16_spv, 8u, &ni_f16) == 1);
+    assert(ni_f16.eligible && ni_f16.dtype == GARNET_MPS_NCHW_FP16);
+    assert(garnet_mps_nchw_match_spv("MPSGraphConvolution2D_NCHW_bf16", &plan_amd, valid_f32_spv, 5u, &ni_bf16) == 1);
+    assert(ni_bf16.eligible && ni_bf16.dtype == GARNET_MPS_NCHW_BF16);
+    assert(garnet_mps_nchw_match_spv("ndArrayWinogradAMD_NCHW_fp16", &plan_amd, valid_f16_spv, 8u, &ni_wino) == 1);
+    assert(ni_wino.eligible && ni_wino.is_winograd == 1u && ni_wino.dtype == GARNET_MPS_NCHW_FP16);
+
+    /* Fail-closed rejection on NHWC name */
+    garnet_mps_nchw_kernel_info_t bad_ni;
+    assert(garnet_mps_nchw_match_spv(GARNET_MPS_WMMA_KERNEL_NAME, &plan_amd, valid_f32_spv, 5u, &bad_ni) == 0);
+
+    /* 2. Dispatch parameter validation & numerical reference across FP32 BF16-split, FP16, BF16 */
+    const garnet_mps_nchw_kernel_info_t *kis[3] = { &ni_f32, &ni_f16, &ni_bf16 };
+    const float tols[3] = { 1e-4f, 5e-3f, 8e-2f };
+
+    for (size_t ci = 0u; ci < 3u; ++ci) {
+        const uint32_t batch = 2u, ic = 16u, oc = 16u, in_h = 8u, in_w = 8u;
+        const uint32_t kh = 3u, kw = 3u, sy = 2u, sx = 2u;
+        const int32_t py = 1, px = 1;
+        const uint32_t out_h = 4u, out_w = 4u;
+        const uint32_t eb = (kis[ci]->dtype == GARNET_MPS_NCHW_FP32) ? 4u : 2u;
+
+        garnet_mps_nchw_dispatch_in_t din;
+        memset(&din, 0, sizeof(din));
+        din.batch = batch; din.ic = ic; din.oc = oc;
+        din.in_h = in_h; din.in_w = in_w; din.out_h = out_h; din.out_w = out_w;
+        din.kh = kh; din.kw = kw; din.stride_y = sy; din.stride_x = sx;
+        din.dilation_y = 1u; din.dilation_x = 1u;
+        din.pad_y = py; din.pad_x = px; din.groups = 1u;
+        din.src_len  = (uint64_t)batch * ic * in_h * in_w * eb;
+        din.wt_len   = (uint64_t)oc * ic * kh * kw * eb;
+        din.out_len  = (uint64_t)batch * oc * out_h * out_w * eb;
+        din.bias_len = (uint64_t)oc * eb;
+        din.src_id = 10u; din.wt_id = 11u; din.out_id = 12u; din.bias_id = 13u;
+        din.min_ssbo_align = 16u;
+
+        garnet_mps_nchw_dispatch_out_t dout;
+        assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_FP32_SPLIT, &din, &dout) == 1);
+        assert(dout.grid_x == 1u && dout.grid_y == 1u && dout.grid_z == batch);
+
+        /* Fail-closed: groups != 1, read-only output, aliasing output==src, FP32 with mode OFF */
+        garnet_mps_nchw_dispatch_in_t bad = din; bad.groups = 2u;
+        assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_FP32_SPLIT, &bad, &dout) == 0);
+        bad = din; bad.out_read_only = 1u;
+        assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_FP32_SPLIT, &bad, &dout) == 0);
+        bad = din; bad.out_id = bad.src_id;
+        assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_FP32_SPLIT, &bad, &dout) == 0);
+        if (kis[ci]->dtype == GARNET_MPS_NCHW_FP32) {
+            assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_OFF, &din, &dout) == 0);
+        }
+
+        assert(garnet_mps_nchw_prepare_dispatch(kis[ci], GARNET_MPS_WMMA_FP32_SPLIT, &din, &dout) == 1);
+        const size_t nsrc = (size_t)batch * ic * in_h * in_w;
+        const size_t nwt  = (size_t)oc * ic * kh * kw;
+        const size_t nout = (size_t)batch * oc * out_h * out_w;
+        float *src  = (float *)calloc(nsrc, sizeof(float));
+        float *wt   = (float *)calloc(nwt, sizeof(float));
+        float *bias = (float *)calloc(oc, sizeof(float));
+        float *dst  = (float *)calloc(nout, sizeof(float));
+        assert(src && wt && bias && dst);
+
+        uint32_t rng = 0x51525354u + (uint32_t)ci * 131u;
+        for (size_t i = 0u; i < nsrc; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            src[i] = ((float)((int32_t)(rng >> 16u) % 128 - 64)) * 0.015625f;
+        }
+        for (size_t i = 0u; i < nwt; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            wt[i] = ((float)((int32_t)(rng >> 16u) % 128 - 64)) * 0.015625f;
+        }
+        for (uint32_t i = 0u; i < oc; ++i) bias[i] = 0.05f * (float)(i & 7u) - 0.15f;
+
+        garnet_mps_nchw_eval_host(&dout, src, wt, bias, dst);
+        for (uint32_t n = 0u; n < batch; ++n) {
+            for (uint32_t o = 0u; o < oc; ++o) {
+                for (uint32_t oy = 0u; oy < out_h; ++oy) {
+                    for (uint32_t ox = 0u; ox < out_w; ++ox) {
+                        double ref = (double)bias[o];
+                        for (uint32_t c = 0u; c < ic; ++c) {
+                            for (uint32_t ky = 0u; ky < kh; ++ky) {
+                                int32_t iy = (int32_t)(oy * sy) - py + (int32_t)ky;
+                                if (iy < 0 || iy >= (int32_t)in_h) continue;
+                                for (uint32_t kx = 0u; kx < kw; ++kx) {
+                                    int32_t ix = (int32_t)(ox * sx) - px + (int32_t)kx;
+                                    if (ix < 0 || ix >= (int32_t)in_w) continue;
+                                    size_t si = (((size_t)n * ic + c) * in_h + (size_t)iy) * in_w + (size_t)ix;
+                                    size_t wi = (((size_t)o * ic + c) * kh + ky) * kw + kx;
+                                    ref += (double)src[si] * (double)wt[wi];
+                                }
+                            }
+                        }
+                        size_t di = (((size_t)n * oc + o) * out_h + oy) * out_w + ox;
+                        assert(fabsf(dst[di] - (float)ref) < tols[ci]);
+                    }
+                }
+            }
+        }
+        free(src); free(wt); free(bias); free(dst);
+    }
+}
+
 int main(void) {
     test_env_mode_and_caps();
     test_spv_recognizer_and_fail_closed();
     test_dispatch_param_validator_and_fail_closed();
     test_bf16_split_fp32_accuracy_all_shapes();
     test_embedded_spv_header_integrity();
-    printf("test-mps-wmma: PASS (mode/caps, SPIR-V matcher, fail-closed, BF16-split FP32 < 1e-4, SPV header)\n");
+    test_gemm_fp16_bf16_fp8_structural_and_numerical();
+    test_nchw_conv2d_structural_and_numerical();
+    printf("test-mps-wmma: PASS (mode/caps, SPIR-V matcher, fail-closed, BF16-split FP32 < 1e-4, FP16/BF16/FP8 GEMM, NCHW Conv2D, SPV header)\n");
     return 0;
 }

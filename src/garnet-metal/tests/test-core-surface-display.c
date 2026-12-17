@@ -932,6 +932,8 @@ static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
     mock_vk_destroy(&mock);
 }
 
+static char *read_text_file_alloc(const char *path);
+
 static void test_display_pipe_sync_and_iosurface_policy(void) {
     /* 1. Unified DisplayPipe sync: WindowServer CBs with non-ioaccel_vram display surfaces
      *    wait for completion so fallback host_import / vs_flush writes reach DRAM before flip;
@@ -960,13 +962,26 @@ static void test_display_pipe_sync_and_iosurface_policy(void) {
     assert(!gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/true, /*in_ioaccel_vram_cache=*/true));
     assert(!gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/true, /*in_ioaccel_vram_cache=*/false));
 
-    /* 4. Fallback vs_cache display DRAM flush predicate: skip ioaccel_vram shared surfaces,
-     *    require vs_owned + non-zero vs_id + is_disp for fallback standin surfaces. */
-    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/true, true, 10u, true));
-    assert(gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 10u, true));
-    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, false, 10u, true));
-    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 0u, true));
-    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 10u, false));
+    /* 4. Retired 0.3.0 _disp g_vsCache OPTIMAL+DCC standin & rdna4_vs_flush_one linear copyback:
+     *    verify garnet_surface.m excludes tex->_disp from rdna4_vs_try_bind and drops rdna4_vs_flush_one
+     *    while keeping generic host_import and DisplayPipe sync intact. */
+    {
+        char *surf_src = read_text_file_alloc("../garnet_surface.m");
+        if (!surf_src) surf_src = read_text_file_alloc("src/garnet-metal/garnet_surface.m");
+        assert(surf_src != NULL);
+        assert(strstr(surf_src, "tex->_disp") != NULL);
+        assert(strstr(surf_src, "gm_vs_cache_bind_display_owned_ex") == NULL);
+        assert(strstr(surf_src, "rdna4_vs_flush_one") == NULL);
+        free(surf_src);
+
+        char *cb_src = read_text_file_alloc("../garnet_command_buffer.m");
+        if (!cb_src) cb_src = read_text_file_alloc("src/garnet-metal/garnet_command_buffer.m");
+        assert(cb_src != NULL);
+        assert(strstr(cb_src, "rdna4_vs_flush_one") == NULL);
+        assert(strstr(cb_src, "gm_disp_publish_needs_vs_flush") == NULL);
+        assert(strstr(cb_src, "gm_cb_needs_display_pipe_sync(") != NULL);
+        free(cb_src);
+    }
 }
 
 static void test_impcache_byte_cap_lru_idle_and_active_protection(void) {
@@ -1495,13 +1510,15 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(preflight != NULL && lazy != NULL && shared_ref != NULL && super_init != NULL);
         assert(preflight < lazy && lazy < shared_ref && shared_ref < super_init);
 
-        /* Source pin: gm_ioaccel_vram_import_vk_resources tries DRM_FORMAT_MOD_LINEAR directly
-         * before VK_IMAGE_TILING_LINEAR fallback (zero wasted probe create/destroy). */
+        /* Source pin: gm_ioaccel_vram_import_vk_resources creates images unconditionally via
+         * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT (retired VK_IMAGE_TILING_LINEAR fallback in 0.3.0). */
         const char *imp_fn = strstr(buf, "static BOOL gm_ioaccel_vram_import_vk_resources(");
         assert(imp_fn != NULL);
+        const char *imp_end = strstr(imp_fn, "\nstatic ");
         const char *drm_pos = strstr(imp_fn, "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
         const char *lin_pos = strstr(imp_fn, "if (img == VK_NULL_HANDLE");
-        assert(drm_pos != NULL && lin_pos != NULL && drm_pos < lin_pos);
+        assert(drm_pos != NULL && (!imp_end || drm_pos < imp_end));
+        assert(lin_pos == NULL || (imp_end && lin_pos > imp_end));
         free(buf);
     }
 
@@ -2805,7 +2822,9 @@ static void test_ioaccel_tiled_64k_2d_policy_and_modifier(void) {
     assert(strstr(imp_fn, "RDNA4N_IOACCEL_IMPORT_F_ALLOW_DCC_128B") != NULL);
     assert(strstr(imp_fn, "radvImportVramBoV2") != NULL);
     assert(strstr(imp_fn, "gm_ioaccel_import_select_modifier_ex(") != NULL);
-    assert(strstr(imp_fn, "swizzleMode == GM_IOACCEL_SWIZZLE_LINEAR") != NULL);
+    const char *imp_end = strstr(imp_fn, "\nstatic ");
+    const char *lin_tiling = strstr(imp_fn, ".tiling = VK_IMAGE_TILING_LINEAR");
+    assert(lin_tiling == NULL || (imp_end && lin_tiling > imp_end));
     free(tex_src);
 }
 
