@@ -162,16 +162,11 @@ bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     if (!dev.smuOnline) return false;
 
     const uint32_t otgIdx = (c->out && c->out->found) ? c->out->otg : 0u;
-    if (dev.rmmio) {
-        const uint32_t pllReq = amdgpu::RREG32(dev, rdna4dal::kRegPllReq);
-        const uint32_t dfs0   = amdgpu::RREG32(dev, rdna4dal::kRegDfs0);
-        const uint32_t dfs1   = amdgpu::RREG32(dev, rdna4dal::kRegDfs1);
-        const uint32_t dent   = rdna4dcn::readSeg(1u, rdna4dal::kDmuDentistOff);
-        const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
-        if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
-            amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
-            return true;
-        }
+    // Skip SMU RPC only when our last SMU-requested hard-min already covers need
+    // (never live DFS, which can reflect transient PMFW policy above a lowered hard-min).
+    if (amdgpu::smu_dal_requested_clocks_satisfy(dispClkKhz, dppClkKhz)) {
+        amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
+        return true;
     }
     if (c->maxDispClkKhz > 0u && dispClkKhz > c->maxDispClkKhz) return false;
     if (c->maxDppClkKhz > 0u && dppClkKhz > c->maxDppClkKhz) return false;
@@ -1416,6 +1411,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                     : static_cast<uint32_t>(clearBytes64);
 
     const uint32_t otg = activeOtg();
+    const uint32_t modesetPriorPartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
     rdna4dcn::vblInvalidateOtg(otg);
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
@@ -1619,10 +1615,31 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     transGuard.release();
 
     if (rc == kIOReturnSuccess) {
+        const uint32_t finalPclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+        uint32_t finalDispKhz = 0u, finalDppKhz = 0u;
+        rdna4dal::pipe_clock_floors_for_mode(finalPclkKhz, fOdmCombined, &finalDispKhz, &finalDppKhz);
+        amdgpu::smu_dal_record_pipe_display_clocks(otg, finalDispKhz, finalDppKhz);
+        const uint32_t activePartner = __atomic_load_n(&fPartnerPipe, __ATOMIC_ACQUIRE);
+        if (modesetPriorPartner < DCN41_NUM_PIPES && modesetPriorPartner != activePartner &&
+            modesetPriorPartner != otg) {
+            amdgpu::smu_dal_clear_pipe_display_clocks(modesetPriorPartner);
+        }
+        if (fOdmCombined && activePartner < DCN41_NUM_PIPES && activePartner != otg) {
+            amdgpu::smu_dal_record_pipe_display_clocks(activePartner, finalDispKhz, finalDppKhz);
+        }
+
         syncAudioAndVrrLocked(drv, timing, vrrAuxHeld);
         if (!deferPostModePolicy) {
             configureDmlFams2AndDetLocked(drv, &timing, fDscOn);
             updateUclkPolicyLocked(drv, &timing, fDscOn);
+        }
+        // Lower DISPCLK/DPPCLK to active pipe + boot floors strictly outside display lease
+        // and outside S3/wake/transition windows.
+        if (!deferPostModePolicy && !drv->s3SuspendedOrQuarantined() &&
+            !garnet_primary_fb_transitions_blocked()) {
+            if (const auto *dev = drv->deviceContext()) {
+                (void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev, fMaxDispClkKhz, fMaxDppClkKhz);
+            }
         }
     }
 

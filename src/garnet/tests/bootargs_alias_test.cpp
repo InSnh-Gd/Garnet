@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
     expect(garnet_legacy_boot_arg_name("garnet", o, sizeof(o)) && !std::strcmp(o, "rdna4bringup"), "garnet -> rdna4bringup");
     expect(garnet_legacy_boot_arg_name("garnet-stage", o, sizeof(o)) && !std::strcmp(o, "rdna4-stage"), "garnet-stage -> rdna4-stage");
     expect(garnet_legacy_boot_arg_name("garnet-metal-ws", o, sizeof(o)) && !std::strcmp(o, "rdna4-metal-ws"), "garnet-metal-ws -> rdna4-metal-ws");
+    expect(garnet_legacy_boot_arg_name("garnet-dispclk-lower", o, sizeof(o)) && !std::strcmp(o, "rdna4-dispclk-lower"), "garnet-dispclk-lower -> rdna4-dispclk-lower");
     expect(!garnet_legacy_boot_arg_name("garnet-", o, sizeof(o)) && !o[0], "garnet- alone has no legacy name");
     expect(!garnet_legacy_boot_arg_name("garnetx", o, sizeof(o)), "garnetx has no legacy name");
     expect(!garnet_legacy_boot_arg_name("garnetbringupx", o, sizeof(o)), "garnetbringupx has no legacy name");

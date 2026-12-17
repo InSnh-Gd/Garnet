@@ -94,6 +94,8 @@ struct VirtualPmfw {
     bool stall_frames = false;
     bool at_interrupt = false;
     bool boot_present = true;
+    bool lower_boot_present = false;
+    uint32_t lower_boot_val = 1u;
     uint32_t dal_busy_rejects_left = 0u;
     uint32_t dal_pre_drain_polls_left = 0u;
     uint32_t boot_level = 4u;
@@ -170,6 +172,8 @@ struct VirtualPmfw {
         stall_frames = false;
         at_interrupt = false;
         boot_present = has_arg;
+        lower_boot_present = false;
+        lower_boot_val = 1u;
         dal_busy_rejects_left = 0u;
         dal_pre_drain_polls_left = 0u;
         boot_level = level;
@@ -423,6 +427,10 @@ extern "C" bool PE_parse_boot_argn(const char *name, void *out, int sz) {
     }
     if (std::strcmp(name, "garnet-dalsmc") == 0 && gPmfw.boot_present) {
         std::memcpy(out, &gPmfw.boot_level, 4);
+        return true;
+    }
+    if (std::strcmp(name, "garnet-dispclk-lower") == 0 && gPmfw.lower_boot_present) {
+        std::memcpy(out, &gPmfw.lower_boot_val, 4);
         return true;
     }
     return false;
@@ -1565,6 +1573,142 @@ void test_runtime_dalsmc_non_latching_and_resilience(Suite &s) {
     amdgpu::smu_dal_reset_pipe_display_clocks();
 }
 
+void test_display_clock_lowering_and_requested_hardmin(Suite &s) {
+    // 1. Pure helpers: kill-switch parsing, raise-skip vs requested hard-min, and LowerPlan.
+    s.check(dispclk_lower_boot_enabled(false, 0u) &&
+            dispclk_lower_boot_enabled(true, 1u) &&
+            !dispclk_lower_boot_enabled(true, 0u),
+            "garnet-dispclk-lower defaults ON and disables strictly on =0");
+    s.check(!raise_skip_allowed(0u, 0u, 300000u, 300000u) &&
+            !raise_skip_allowed(624000u, 612000u, 900000u, 880000u) &&
+            raise_skip_allowed(900000u, 880000u, 624000u, 612000u),
+            "raise_skip_allowed requires tracked SMU hard-min >= need");
+    {
+        const uint32_t pipesDisp[4] = { 624000u, 0u, 780000u, 0u };
+        const uint32_t pipesDpp[4]  = { 612000u, 0u, 765000u, 0u };
+        const LowerPlan lp = plan_display_clock_lower(
+            1480000u, 1450000u, pipesDisp, pipesDpp, 273000u, 273000u, 273u, 273u);
+        s.check(lp.lowerDisp && lp.lowerDpp &&
+                lp.targetDispMhz == 780u && lp.targetDppMhz == 765u,
+                "plan_display_clock_lower clamps to max active pipe floor across heads");
+    }
+
+    // 2. Runtime raise -> lower (DPPCLK first, then DISPCLK) -> re-raise while live DFS stays high.
+    gPmfw.reset(0u, false);
+    const uint32_t hiDisp[5] = { 273u, 600u, 1000u, 1200u, 1600u };
+    const uint32_t hiDpp[5]  = { 273u, 600u, 1000u, 1200u, 1600u };
+    std::memcpy(gPmfw.dpm_disp, hiDisp, sizeof(hiDisp));
+    std::memcpy(gPmfw.dpm_dpp, hiDpp, sizeof(hiDpp));
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+
+    uint32_t reqDisp = 0u, reqDpp = 0u;
+    s.check(!amdgpu::smu_dal_requested_display_clocks(&reqDisp, &reqDpp) &&
+            !amdgpu::smu_dal_requested_clocks_satisfy(300000u, 300000u),
+            "fresh/reset state has no requested hard-min and never skips initial raise");
+
+    // Raise pipe 0 to 1480/1450 MHz (captures 273 MHz boot floor first).
+    gPmfw.hardmin_clk_order.clear();
+    Decoded after {};
+    IOReturn rc = amdgpu::smu_dal_set_pipe_display_clocks(
+        gPmfw.dev, 0u, 1480000u, 1450000u, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess &&
+            amdgpu::smu_dal_requested_display_clocks(&reqDisp, &reqDpp) &&
+            reqDisp == 1480000u && reqDpp == 1450000u &&
+            gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDispclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDppclk,
+            "raise sends DISPCLK before DPPCLK and tracks requested hard-min");
+
+    // Record slower mode on pipe 0 (624/612 MHz) and active ODM partner on pipe 1 (780/765 MHz):
+    // lowering must clamp to pipe 1 (780/765 MHz) and send DPPCLK (7) BEFORE DISPCLK (6).
+    amdgpu::smu_dal_record_pipe_display_clocks(0u, 624000u, 612000u);
+    amdgpu::smu_dal_record_pipe_display_clocks(1u, 780000u, 765000u);
+    gPmfw.hardmin_clk_order.clear();
+    rc = amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess &&
+            gPmfw.hardmin_disp == 780u && gPmfw.hardmin_dpp == 765u &&
+            gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDppclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDispclk &&
+            amdgpu::smu_dal_requested_display_clocks(&reqDisp, &reqDpp) &&
+            reqDisp == 780000u && reqDpp == 765000u,
+            "lower clamps to active sibling/ODM/phantom pipe floor and sends DPPCLK before DISPCLK");
+
+    // Clear pipe 1 (partner/secondary/phantom) -> lowers further to pipe 0 (624/612 MHz).
+    amdgpu::smu_dal_clear_pipe_display_clocks(1u);
+    gPmfw.hardmin_clk_order.clear();
+    rc = amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess &&
+            gPmfw.hardmin_disp == 624u && gPmfw.hardmin_dpp == 612u &&
+            gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDppclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDispclk,
+            "clearing higher pipe floor allows lowering to remaining active pipe floor");
+
+    // Simulate PMFW holding live DFS high (1500 MHz) despite lowered 624/612 MHz hard-min:
+    // (a) repeated lower MUST be a zero-RPC no-op (never loops on live DFS);
+    // (b) re-raise to 900/880 MHz MUST NOT skip on high live DFS and sends DISPCLK then DPPCLK.
+    gPmfw.disp_did = gPmfw.mhz_to_did(1500u);
+    gPmfw.dpp_did  = gPmfw.mhz_to_did(1500u);
+    gPmfw.sync_clock_regs();
+    gPmfw.hardmin_clk_order.clear();
+    rc = amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_clk_order.empty(),
+            "repeated lower with high live DFS is a zero-RPC no-op");
+    s.check(!amdgpu::smu_dal_requested_clocks_satisfy(900000u, 880000u),
+            "re-raise never skips when requested hard-min (624/612) < need (900/880) despite 1500 MHz live DFS");
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(
+        gPmfw.dev, 0u, 900000u, 880000u, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess &&
+            gPmfw.hardmin_disp == 900u && gPmfw.hardmin_dpp == 880u &&
+            gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDispclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDppclk,
+            "re-raise issues DISPCLK before DPPCLK and restores hard-min to 900/880 MHz");
+
+    // 3. Kill-switches & transition guard: garnet-dispclk-lower=0, garnet-dalsmc=0, displayTransitionBusy().
+    amdgpu::smu_dal_clear_pipe_display_clocks(0u);
+    gPmfw.lower_boot_present = true;
+    gPmfw.lower_boot_val = 0u;
+    gPmfw.hardmin_clk_order.clear();
+    s.check(!amdgpu::smu_dal_dispclk_lower_enabled() &&
+            amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev) == kIOReturnNotPermitted &&
+            gPmfw.hardmin_clk_order.empty(),
+            "garnet-dispclk-lower=0 refuses lowering with zero mailbox writes");
+    gPmfw.lower_boot_present = false;
+
+    gPmfw.boot_present = true;
+    gPmfw.boot_level = 0u;
+    gPmfw.hardmin_clk_order.clear();
+    s.check(amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev) == kIOReturnNotPermitted &&
+            gPmfw.hardmin_clk_order.empty(),
+            "garnet-dalsmc=0 refuses lowering with zero mailbox writes");
+    gPmfw.boot_present = false;
+
+    gTrialBusy = true;
+    gPmfw.hardmin_clk_order.clear();
+    s.check(amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev) == kIOReturnBusy &&
+            gPmfw.hardmin_clk_order.empty(),
+            "displayTransitionBusy() blocks lowering with zero mailbox writes");
+    gTrialBusy = false;
+
+    // 4. Clearing all pipes lowers to boot/VBIOS floor (273 MHz), never below it.
+    gPmfw.hardmin_clk_order.clear();
+    rc = amdgpu::smu_dal_lower_display_clocks_to_floors(gPmfw.dev, 1600000u, 1600000u, &after);
+    s.check(rc == kIOReturnSuccess &&
+            gPmfw.hardmin_disp == 273u && gPmfw.hardmin_dpp == 273u &&
+            gPmfw.hardmin_clk_order.size() == 2u &&
+            gPmfw.hardmin_clk_order[0] == kClkDppclk &&
+            gPmfw.hardmin_clk_order[1] == kClkDispclk,
+            "clearing all pipe floors lowers cleanly down to boot/VBIOS floor (273 MHz)");
+
+    // 5. S3 resume reset clears requested hard-min cleanly.
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+    s.check(!amdgpu::smu_dal_requested_display_clocks(&reqDisp, &reqDpp) &&
+            reqDisp == 0u && reqDpp == 0u,
+            "smu_dal_reset_pipe_display_clocks resets requested hard-min on init/S3 resume");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1575,6 +1719,7 @@ int main(int argc, char **argv) {
     test_pure_decoders_and_allowlist(s);
     test_default_boot_clocks_and_snapshot(s);
     test_runtime_dalsmc_non_latching_and_resilience(s);
+    test_display_clock_lowering_and_requested_hardmin(s);
     test_dal_steps_hold_and_fams2(s);
     test_gfxoff_breaker_and_scoped_guard(s);
     test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(s);

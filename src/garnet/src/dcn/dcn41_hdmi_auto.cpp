@@ -481,12 +481,9 @@ bool sec_dp_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) 
 	if (!dev || !dev->rmmio || !dev->smuOnline) return true;
 
 	const uint32_t otgIdx = c ? c->out.otg : 0xFFFFFFFFu;
-	const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
-	const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
-	const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
-	const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
-	const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
-	if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+	// Skip SMU RPC only when our last SMU-requested hard-min already covers need
+	// (never live DFS, which can sit transiently above a lowered hard-min).
+	if (amdgpu::smu_dal_requested_clocks_satisfy(dispClkKhz, dppClkKhz)) {
 		amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
 		return true;
 	}
@@ -495,22 +492,35 @@ bool sec_dp_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) 
 	if (c->maxDispClkKhz > 0u && dispClkKhz > c->maxDispClkKhz) return false;
 	if (c->maxDppClkKhz > 0u && dppClkKhz > c->maxDppClkKhz) return false;
 
-	// Never lower global DISPCLK/DPPCLK below any live pipe's clock floor, clamping
-	// DFS divider overshoot above nominal DPM MHz to the DPM ceiling.
-	uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
-	uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+	// Never undercut an active or unrecorded boot clock floor during a raise; clamp to DPM ceilings.
+	uint32_t reqDisp = dispClkKhz;
+	uint32_t reqDpp  = dppClkKhz;
+	uint32_t prevReqDisp = 0u, prevReqDpp = 0u;
+	if (amdgpu::smu_dal_requested_display_clocks(&prevReqDisp, &prevReqDpp)) {
+		if (prevReqDisp > reqDisp) reqDisp = prevReqDisp;
+		if (prevReqDpp > reqDpp)   reqDpp  = prevReqDpp;
+	} else {
+		const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
+		const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
+		const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
+		const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
+		const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
+		if (live.ok && live.dispKhz > reqDisp) reqDisp = live.dispKhz;
+		if (live.ok && live.dppKhz > reqDpp)   reqDpp  = live.dppKhz;
+	}
 	if (c->maxDispClkKhz > 0u && reqDisp > c->maxDispClkKhz) reqDisp = c->maxDispClkKhz;
 	if (c->maxDppClkKhz > 0u && reqDpp > c->maxDppClkKhz) reqDpp = c->maxDppClkKhz;
-	const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
-	    *dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz);
-	if (rc == kIOReturnSuccess) {
-		if (reqDisp > dispClkKhz || reqDpp > dppClkKhz) {
-			(void)amdgpu::smu_dal_set_display_clocks(*dev, reqDisp, reqDpp,
-			                                         c->maxDispClkKhz, c->maxDppClkKhz);
+	if (reqDisp > dispClkKhz || reqDpp > dppClkKhz) {
+		const kern_return_t rc = amdgpu::smu_dal_set_display_clocks(
+		    *dev, reqDisp, reqDpp, c->maxDispClkKhz, c->maxDppClkKhz);
+		if (rc == kIOReturnSuccess) {
+			amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
+			return true;
 		}
-		return true;
+		return false;
 	}
-	return false;
+	return amdgpu::smu_dal_set_pipe_display_clocks(
+	           *dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz) == kIOReturnSuccess;
 }
 
 bool sec_dp_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
@@ -729,6 +739,9 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 			vblInvalidateOtg(sl.otg);
 			amdgpu::smu_dal_clear_pipe_display_clocks(sl.otg);
 		}
+		if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES && sl.partnerPipe != sl.otg) {
+			amdgpu::smu_dal_clear_pipe_display_clocks(sl.partnerPipe);
+		}
 		if (sl.displayIndex >= 1u && sl.displayIndex <= GARNET_DISP_INDEX_MAX) {
 			// Transition persistent slot offline in place (never call synchronous
 			// terminate() on unplug, S3, or S5).
@@ -784,6 +797,12 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 	}
 	if (refreshPipes && anyNubQuiesced) {
 		(void)rdna4disp_refresh_pipes();
+	}
+	if (!forPowerEvent && tearCount > 0u && owner && !owner->s3SuspendedOrQuarantined() &&
+	    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
+		if (const auto *dev = owner->deviceContext()) {
+			(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
+		}
 	}
 }
 
@@ -1228,6 +1247,12 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
 		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
 		rollback_secondary_det_hw(owner, secPipe->hubp);
+		if (owner && !owner->s3SuspendedOrQuarantined() &&
+		    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
+			if (const auto *dev = owner->deviceContext()) {
+				(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
+			}
+		}
 	}
 	if (hubpAndNubReadyOut) *hubpAndNubReadyOut = ready;
 	return ready ? rdna4hdmiauto::Reason::Ok : pubFail;
@@ -3859,6 +3884,26 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		sync_owned_resource_masks_locked();
 	}
 	IOLockUnlock(gAutoLock);
+
+	if (sl.otg < DCN41_NUM_PIPES) {
+		const uint32_t secPclkKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
+		uint32_t secDispKhz = 0u, secDppKhz = 0u;
+		rdna4dal::pipe_clock_floors_for_mode(secPclkKhz, nextOdmCombined, &secDispKhz, &secDppKhz);
+		amdgpu::smu_dal_record_pipe_display_clocks(sl.otg, secDispKhz, secDppKhz);
+		if (sl.odmCombined && sl.partnerPipe < DCN41_NUM_PIPES &&
+		    sl.partnerPipe != nextPartnerPipe && sl.partnerPipe != sl.otg) {
+			amdgpu::smu_dal_clear_pipe_display_clocks(sl.partnerPipe);
+		}
+		if (nextOdmCombined && nextPartnerPipe < DCN41_NUM_PIPES && nextPartnerPipe != sl.otg) {
+			amdgpu::smu_dal_record_pipe_display_clocks(nextPartnerPipe, secDispKhz, secDppKhz);
+		}
+		if (!owner->s3SuspendedOrQuarantined() &&
+		    !garnet_primary_fb_transitions_blocked() && !displayTransitionBusy()) {
+			if (const auto *dev = owner->deviceContext()) {
+				(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
+			}
+		}
+	}
 
 	(void)rdna4disp_refresh_pipes();
 	publish_sm_properties(owner);

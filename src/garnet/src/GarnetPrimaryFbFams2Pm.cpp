@@ -167,10 +167,14 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
     }
     GarnetDriver *d = driver ? driver : retainOwnerDriver();
     const bool ownDrv = (driver == nullptr && d != nullptr);
+    const uint32_t oldPhantomPipe = fFams2.phantomPipe;
     PrimaryHwCookie cookie { d, &fActiveOutput, "primaryfb-fams2-disarm", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4det::Hw hw = make_det_hw(&cookie);
     const rdna4fams2rt::DisarmResult dr =
         rdna4fams2rt::kernel_disarm(fFams2, d, getRegistryEntryID(), hw, reason, pinUclk);
+    if (oldPhantomPipe < rdna4det::kNumPipes && oldPhantomPipe != activeOtg()) {
+        amdgpu::smu_dal_clear_pipe_display_clocks(oldPhantomPipe);
+    }
     if (pinUclk) {
         if (dr.uclkPinned) {
             fUclkFloor = UclkFloor::Pinned;
@@ -320,6 +324,12 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
     }
 
     const rdna4fams2rt::ArmResult arm = rdna4fams2rt::kernel_configure_mode(fFams2, params);
+    if (fFams2.subvpArmed && fFams2.phantomPipe < rdna4det::kNumPipes && fFams2.phantomPipe != otg) {
+        const uint32_t phPclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+        uint32_t phDispKhz = 0u, phDppKhz = 0u;
+        rdna4dal::pipe_clock_floors_for_mode(phPclkKhz, false, &phDispKhz, &phDppKhz);
+        amdgpu::smu_dal_record_pipe_display_clocks(fFams2.phantomPipe, phDispKhz, phDppKhz);
+    }
     syncFams2AtomicsLocked();
     publishSubvpStatusLocked(driver, rdna4fams2rt::subvp_status_string(
                                          fSubvpStage, arm.outcome,
