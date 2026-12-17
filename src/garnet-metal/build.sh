@@ -165,6 +165,7 @@ ${SCRIPT_DIR}/core/gm_frame_pacing.c
 ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
+${SCRIPT_DIR}/pm4/gm_pm4_gfx3d.c
 ${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c
 ${REPO_ROOT}/src/garnet-fx/garnet_fx_loader.c
 EOF

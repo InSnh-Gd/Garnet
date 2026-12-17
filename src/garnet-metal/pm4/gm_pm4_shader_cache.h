@@ -140,6 +140,34 @@ gm_pm4_status_t gm_pm4_shader_cache_ingest_elf(gm_pm4_shader_cache_t *cache,
                                                const gm_pm4_shader_meta_t *meta_override,
                                                const gm_pm4_shader_entry_t **out_entry);
 
+/* Ingest a GFX12 graphics ELF64 binary (VS or PS: .text + .AMDGPU.config or explicit metadata). */
+gm_pm4_status_t gm_pm4_shader_cache_ingest_gfx_elf(gm_pm4_shader_cache_t *cache,
+                                                   const uint8_t key[GM_PM4_SHA256_BYTES],
+                                                   gm_pm4_shader_stage_t stage,
+                                                   const uint8_t *elf_bytes,
+                                                   size_t elf_len,
+                                                   const gm_pm4_shader_meta_t *meta_override,
+                                                   const gm_pm4_shader_entry_t **out_entry);
+
+/* Paired VS+PS graphics shader cache lookup/ingest derived from a pipeline key. */
+void gm_pm4_shader_cache_derive_stage_key(const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                          gm_pm4_shader_stage_t stage,
+                                          uint8_t out_stage_key[GM_PM4_SHA256_BYTES]);
+bool gm_pm4_shader_cache_lookup_gfx_pair(gm_pm4_shader_cache_t *cache,
+                                         const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                         const gm_pm4_shader_entry_t **out_vs,
+                                         const gm_pm4_shader_entry_t **out_ps);
+gm_pm4_status_t gm_pm4_shader_cache_ingest_gfx_pair(gm_pm4_shader_cache_t *cache,
+                                                    const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                                    const uint8_t *vs_elf,
+                                                    size_t vs_elf_len,
+                                                    const gm_pm4_shader_meta_t *vs_meta_override,
+                                                    const uint8_t *ps_elf,
+                                                    size_t ps_elf_len,
+                                                    const gm_pm4_shader_meta_t *ps_meta_override,
+                                                    const gm_pm4_shader_entry_t **out_vs,
+                                                    const gm_pm4_shader_entry_t **out_ps);
+
 /* Ingest a VK_KHR_pipeline_binary structured payload (gm_pm4_vk_binary_hdr_t + code). */
 gm_pm4_status_t gm_pm4_shader_cache_ingest_vk_binary(gm_pm4_shader_cache_t *cache,
                                                      const uint8_t key[GM_PM4_SHA256_BYTES],

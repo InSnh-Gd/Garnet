@@ -11,7 +11,17 @@
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_gl_surface_pure.h"
+#include "pm4/gm_pm4_gfx3d.h"
+#include <dlfcn.h>
 #include <string.h>
+
+typedef int (*gm_radv_export_gfx3d_pm4_v1_fn)(VkDevice device, VkPipeline pipeline,
+                                              radv_darwin_gfx3d_pso_v1 *out);
+typedef int (*gm_radv_export_surface_pm4_v1_fn)(VkDevice device, VkImageView image_view,
+                                                uint32_t aspect_flags,
+                                                radv_darwin_surface_desc_v1 *out);
+static gm_radv_export_gfx3d_pm4_v1_fn g_radvExportGfx3dPm4V1 = NULL;
+static gm_radv_export_surface_pm4_v1_fn g_radvExportSurfacePm4V1 = NULL;
 
 @interface RDNA4CommandBuffer (GarnetRenderEncoderCrossTU)
 - (uint64_t)rdna4LogBufferAddress;
@@ -32,6 +42,20 @@ static void gm_render_resolve_ext_procs(void) {
     g_vkCmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdBindVertexBuffers2");
     if (!g_vkCmdBindVertexBuffers2) {
         g_vkCmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdBindVertexBuffers2EXT");
+    }
+    if (RDNA4R.coreDev.vk.radv_export_compute_pm4_v1) {
+        Dl_info dli;
+        memset(&dli, 0, sizeof(dli));
+        if (dladdr((const void *)RDNA4R.coreDev.vk.radv_export_compute_pm4_v1, &dli) && dli.dli_fname) {
+            void *h = dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_LOCAL);
+            if (h) {
+                g_radvExportGfx3dPm4V1 =
+                    (gm_radv_export_gfx3d_pm4_v1_fn)dlsym(h, "radv_darwin_export_gfx3d_pm4_v1");
+                g_radvExportSurfacePm4V1 =
+                    (gm_radv_export_surface_pm4_v1_fn)dlsym(h, "radv_darwin_export_surface_pm4_v1");
+                dlclose(h);
+            }
+        }
     }
 }
 
@@ -329,6 +353,30 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     return (VkRect2D){ { (int32_t)r.x, (int32_t)r.y }, { (uint32_t)r.width, (uint32_t)r.height } };
 }
 
+static inline gm_pm4_gfx3d_load_op_t gm_dr_load_to_gfx3d(gm_mtl_load_action_t a) {
+    if (a == GM_MTL_LOAD_LOAD) return GM_PM4_GFX3D_LOAD_LOAD;
+    if (a == GM_MTL_LOAD_CLEAR) return GM_PM4_GFX3D_LOAD_CLEAR;
+    return GM_PM4_GFX3D_LOAD_DONT_CARE;
+}
+
+static inline gm_pm4_gfx3d_store_op_t gm_dr_store_to_gfx3d(gm_mtl_store_action_t a) {
+    if (a == GM_MTL_STORE_STORE) return GM_PM4_GFX3D_STORE_STORE;
+    if (a == GM_MTL_STORE_MS_RESOLVE) return GM_PM4_GFX3D_STORE_RESOLVE;
+    if (a == GM_MTL_STORE_STORE_AND_MS_RESOLVE) return GM_PM4_GFX3D_STORE_STORE_AND_RESOLVE;
+    return GM_PM4_GFX3D_STORE_DONT_CARE;
+}
+
+static inline gm_pm4_gfx3d_topology_t gm_mtl_prim_to_gfx3d(MTLPrimitiveType t) {
+    switch (t) {
+        case MTLPrimitiveTypePoint:         return GM_PM4_GFX3D_TOPO_POINT_LIST;
+        case MTLPrimitiveTypeLine:          return GM_PM4_GFX3D_TOPO_LINE_LIST;
+        case MTLPrimitiveTypeLineStrip:     return GM_PM4_GFX3D_TOPO_LINE_STRIP;
+        case MTLPrimitiveTypeTriangle:      return GM_PM4_GFX3D_TOPO_TRIANGLE_LIST;
+        case MTLPrimitiveTypeTriangleStrip: return GM_PM4_GFX3D_TOPO_TRIANGLE_STRIP;
+        default:                            return GM_PM4_GFX3D_TOPO_PATCH_LIST;
+    }
+}
+
 @implementation RDNA4RenderEncoder {
     RDNA4RenderScratch *_sc;
     BOOL _scOwned;
@@ -391,6 +439,15 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     uint64_t _fAttAliasMask[2];
     BOOL _passAttAliased;
     BOOL _pendingFenceBarrier;
+    BOOL _gfx3dCandidate;
+    BOOL _gfx3dPassBegun;
+    BOOL _gfx3dSubmitted;
+    BOOL _gfx3dPsoValid;
+    gm_pm4_gfx3d_encoder_t *_gfx3dEnc;
+    gm_pm4_gfx3d_pass_desc_t _gfx3dPass;
+    radv_darwin_surface_desc_v1 _gfx3dColorSurfs[RADV_DARWIN_GFX3D_MAX_RTS];
+    radv_darwin_surface_desc_v1 _gfx3dDsSurf;
+    radv_darwin_gfx3d_pso_v1 _gfx3dPso;
 }
 
 + (void)load {
@@ -423,6 +480,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _hostWriteDropped = dropped ? YES : NO;
     _vkCmd = cmd;
     _ws2dCandidate = NO;
+    _gfx3dCandidate = NO;
+    _gfx3dPassBegun = NO;
+    _gfx3dPsoValid = NO;
+    if (_gfx3dEnc) {
+        gm_pm4_gfx3d_encoder_destroy(_gfx3dEnc);
+        free(_gfx3dEnc);
+        _gfx3dEnc = NULL;
+    }
     _attCount = 0u;
     _colorCount = 0u;
     _na = 0u;
@@ -972,6 +1037,75 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         }
     }
 
+    /* Tier-3 common 3D (VS+FS) direct GFX12 PM4 candidate setup.
+     * Exports RADV-computed CB/DB/FDCC/HiZ descriptors from VkImageView and fails
+     * closed to RADV for any unsupported attachment, clear/resolve, or missing export. */
+    if (!_ws2dCandidate && !rdna4_is_ws() && RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE &&
+        RDNA4R.pm4CtxId != 0u && RDNA4R.hotpathRouter.submit_ops.submit_ib_fn != NULL &&
+        g_radvExportGfx3dPm4V1 != NULL && g_radvExportSurfacePm4V1 != NULL &&
+        gm_pm4_gfx3d_runtime_enabled(NULL, NULL, NULL) &&
+        _encSamples == 1u && !hasResolve && !_hasDsResolve && !_hasSamplePos && !_visBuf &&
+        _nCsbEnd == 0u && (_rtLayers <= 1u) && colorCount <= RADV_DARWIN_GFX3D_MAX_RTS &&
+        (colorCount > 0u || _hasDepthAtt || _hasStencilAtt) &&
+        !_yInvDepthDst && !_yInvStencilDst && !_lateDepthDst && !_lateStencilDst) {
+        BOOL surfOk = YES;
+        memset(&_gfx3dPass, 0, sizeof(_gfx3dPass));
+        _gfx3dPass.gc_version = RDNA4R.hotpathRouter.gc_version;
+        _gfx3dPass.render_width = _rtW;
+        _gfx3dPass.render_height = _rtH;
+        _gfx3dPass.color_target_count = colorCount;
+        _gfx3dPass.sample_count = 1u;
+        _gfx3dPass.layer_count = 1u;
+
+        for (uint32_t i = 0u; i < colorCount && surfOk; ++i) {
+            if (_yInvColorDst[i] || _lateColorDst[i] || _colorAttViews[i] == VK_NULL_HANDLE) {
+                surfOk = NO;
+                break;
+            }
+            memset(&_gfx3dColorSurfs[i], 0, sizeof(_gfx3dColorSurfs[i]));
+            _gfx3dColorSurfs[i].struct_size = sizeof(_gfx3dColorSurfs[i]);
+            if (g_radvExportSurfacePm4V1(RDNA4R.dev, _colorAttViews[i],
+                                         VK_IMAGE_ASPECT_COLOR_BIT, &_gfx3dColorSurfs[i]) != 0) {
+                surfOk = NO;
+                break;
+            }
+            _gfx3dPass.color_targets[i] = &_gfx3dColorSurfs[i];
+            _gfx3dPass.color_load_ops[i] = gm_dr_load_to_gfx3d(_pb->dr_desc.color[i].load_action);
+            _gfx3dPass.color_store_ops[i] = gm_dr_store_to_gfx3d(_pb->dr_desc.color[i].store_action);
+        }
+
+        if (surfOk && (_hasDepthAtt || _hasStencilAtt)) {
+            VkImageView dsViewExport = _hasDepthAtt ? _pb->dr_desc.depth.view : _pb->dr_desc.stencil.view;
+            VkImageAspectFlags dsAsp = (_hasDepthAtt ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+                                       (_hasStencilAtt ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+            memset(&_gfx3dDsSurf, 0, sizeof(_gfx3dDsSurf));
+            _gfx3dDsSurf.struct_size = sizeof(_gfx3dDsSurf);
+            if (dsViewExport == VK_NULL_HANDLE ||
+                g_radvExportSurfacePm4V1(RDNA4R.dev, dsViewExport, dsAsp, &_gfx3dDsSurf) != 0) {
+                surfOk = NO;
+            } else {
+                _gfx3dPass.has_depth_stencil = true;
+                _gfx3dPass.depth_stencil_target = &_gfx3dDsSurf;
+                _gfx3dPass.depth_load_op = _hasDepthAtt
+                    ? gm_dr_load_to_gfx3d(_pb->dr_desc.depth.load_action)
+                    : GM_PM4_GFX3D_LOAD_DONT_CARE;
+                _gfx3dPass.depth_store_op = _hasDepthAtt
+                    ? gm_dr_store_to_gfx3d(_pb->dr_desc.depth.store_action)
+                    : GM_PM4_GFX3D_STORE_DONT_CARE;
+                _gfx3dPass.stencil_load_op = _hasStencilAtt
+                    ? gm_dr_load_to_gfx3d(_pb->dr_desc.stencil.load_action)
+                    : GM_PM4_GFX3D_LOAD_DONT_CARE;
+                _gfx3dPass.stencil_store_op = _hasStencilAtt
+                    ? gm_dr_store_to_gfx3d(_pb->dr_desc.stencil.store_action)
+                    : GM_PM4_GFX3D_STORE_DONT_CARE;
+            }
+        }
+
+        if (surfOk && gm_pm4_gfx3d_check_pass_eligibility(&_gfx3dPass, NULL) == GM_PM4_OK) {
+            _gfx3dCandidate = YES;
+        }
+    }
+
     memset(_attViews, 0, sizeof(_attViews));
     for (uint32_t i = 0u; i < nAtts && i < 18u; ++i) _attViews[i] = views[i];
 
@@ -1203,6 +1337,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     free(_occ);        _occ = NULL;
     free(_eds3);       _eds3 = NULL;
     free(_ws2dLayers); _ws2dLayers = NULL;
+    if (_gfx3dEnc) {
+        gm_pm4_gfx3d_encoder_destroy(_gfx3dEnc);
+        free(_gfx3dEnc);
+        _gfx3dEnc = NULL;
+    }
     free(_extraVps);   _extraVps = NULL;
     free(_extraSrs);   _extraSrs = NULL;
     free(_vRt);        _vRt = NULL;
@@ -1676,6 +1815,29 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
     if (_ws2dCandidate) {
         _ws2dPass.vs_shader = rp->_pm4VsShader;
         _ws2dPass.ps_shader = rp->_pm4PsShader;
+    }
+    if (_gfx3dCandidate) {
+        _gfx3dPsoValid = NO;
+        if (!rp->_isTess && !rp->_fetch && !rp->_icb && !rp->_rastOff && !rp->_rasterizerDisabled &&
+            !rp->_logicOpEnabled && !rp->_isRenderFallback && !rp->_hasAddressRegistry &&
+            rp->_hasFrag && rp->_maxAmp <= 1u && rp->_v5Facts.mask == 0ull &&
+            !rp->_rtV.as.present && !rp->_rtV.ift.present &&
+            !rp->_rtF.as.present && !rp->_rtF.ift.present &&
+            g_radvExportGfx3dPm4V1 != NULL && RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
+            VkPipeline gfx3dVkp = [rp rdna4VkPipelineForDynamicRendering:_useDynamicRendering
+                                                        sampleLocations:_hasSamplePos];
+            if (gfx3dVkp != VK_NULL_HANDLE) {
+                radv_darwin_gfx3d_pso_v1 tmpPso;
+                memset(&tmpPso, 0, sizeof(tmpPso));
+                tmpPso.struct_size = sizeof(tmpPso);
+                if (g_radvExportGfx3dPm4V1(RDNA4R.dev, gfx3dVkp, &tmpPso) == 0 &&
+                    gm_pm4_gfx3d_check_pso_eligibility(&tmpPso, RDNA4R.hotpathRouter.gc_version,
+                                                       _colorCount, NULL) == GM_PM4_OK) {
+                    _gfx3dPso = tmpPso;
+                    _gfx3dPsoValid = YES;
+                }
+            }
+        }
     }
     if (gm_eds3_is_enabled(&RDNA4R.coreDev)) {
         gm_sync_eds3_from_pso([self rdna4EnsureEds3], rp, _colorCount);
@@ -2812,10 +2974,134 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     return NO;
 }
 
+- (BOOL)rdna4FlushGfx3dPM4 GM_OBJC_DIRECT {
+    BOOL queued = NO;
+    if (_gfx3dEnc && _gfx3dPassBegun && _gfx3dEnc->draws_emitted > 0u && !_gfx3dSubmitted && _cb) {
+        gm_pm4_gfx3d_build_result_t res;
+        memset(&res, 0, sizeof(res));
+        if (gm_pm4_gfx3d_end_pass(_gfx3dEnc, false, 0ull, 0ull, false, &res) == GM_PM4_OK &&
+            res.len_dw > 0u) {
+            queued = [_cb rdna4QueuePM4IB:_gfx3dEnc->buf length:res.len_dw
+                                     hwIp:res.hw_ip_type ctxId:RDNA4R.pm4CtxId
+                                    isKgq:YES];
+            if (queued) _gfx3dSubmitted = YES;
+        }
+    }
+    if (_gfx3dEnc) {
+        gm_pm4_gfx3d_encoder_destroy(_gfx3dEnc);
+        free(_gfx3dEnc);
+        _gfx3dEnc = NULL;
+    }
+    _gfx3dPassBegun = NO;
+    _gfx3dCandidate = NO;
+    _gfx3dPsoValid = NO;
+    return queued;
+}
+
+- (void)rdna4HandoffGfx3dToRadv GM_OBJC_DIRECT {
+    if (_gfx3dEnc && _gfx3dPassBegun && _gfx3dEnc->draws_emitted > 0u) {
+        (void)[self rdna4FlushGfx3dPM4];
+        if ([_cb rdna4EnsureRecording]) {
+            _vkCmd = [_cb vk];
+            _boundShaderObj = NO;
+            _boundVsSo = VK_NULL_HANDLE;
+            _boundFsSo = VK_NULL_HANDLE;
+            gm_draw_cache_reset(&_dc);
+            rdna4dc_enc_reset_bound(&_encCache.dc);
+            gm_resync_eds3_after_reset(_eds3, _pso, _colorCount, _fillLine, _depthClamp);
+            _dynDirty = GARNET_DYN_ALL;
+            _dsStateEmitted = NO;
+        }
+    } else if (_gfx3dEnc) {
+        gm_pm4_gfx3d_encoder_destroy(_gfx3dEnc);
+        free(_gfx3dEnc);
+        _gfx3dEnc = NULL;
+        _gfx3dPassBegun = NO;
+    }
+    _gfx3dCandidate = NO;
+    _gfx3dPsoValid = NO;
+}
+
+- (BOOL)rdna4PrepareGfx3dDrawWithTopology:(MTLPrimitiveType)type GM_OBJC_DIRECT {
+    if (!_gfx3dCandidate || !_gfx3dPsoValid || _passStartedOnce || _passAttAliased ||
+        _visBuf || _nvp > 1u || _nsr > 1u || _viewportTransformDisabled ||
+        _primRestartOverride || _provokingVertexActive || _ampCount > 1u ||
+        _dsState != nil || _bias[0] != 0.0f || _bias[2] != 0.0f || !_cb || !_pb) {
+        return NO;
+    }
+    const gm_pm4_gfx3d_topology_t gtopo = gm_mtl_prim_to_gfx3d(type);
+    if (gtopo == GM_PM4_GFX3D_TOPO_PATCH_LIST) return NO;
+
+    /* Fail closed if the exported PSO requires descriptor/vertex/push SGPRs that
+     * cannot be populated directly from Metal slot state without RADV descriptor sets. */
+    const radv_darwin_gfx3d_stage_sgprs_v1 *vsL = &_gfx3dPso.vs_sgprs;
+    const radv_darwin_gfx3d_stage_sgprs_v1 *psL = &_gfx3dPso.ps_sgprs;
+    if (vsL->descriptor_sets_enabled != 0u || psL->descriptor_sets_enabled != 0u ||
+        vsL->indirect_descriptors.sgpr_idx >= 0 || psL->indirect_descriptors.sgpr_idx >= 0 ||
+        vsL->push_constants.sgpr_idx >= 0 || psL->push_constants.sgpr_idx >= 0 ||
+        vsL->inline_push_constants.sgpr_idx >= 0 || psL->inline_push_constants.sgpr_idx >= 0 ||
+        vsL->dynamic_descriptors.sgpr_idx >= 0 || psL->dynamic_descriptors.sgpr_idx >= 0 ||
+        vsL->dynamic_descriptors_offset_addr.sgpr_idx >= 0 ||
+        psL->dynamic_descriptors_offset_addr.sgpr_idx >= 0 ||
+        vsL->vs_vertex_buffers.sgpr_idx >= 0 ||
+        vsL->ngg_state.sgpr_idx >= 0 || psL->ps_state.sgpr_idx >= 0) {
+        return NO;
+    }
+
+    if (!_gfx3dEnc) {
+        _gfx3dEnc = (gm_pm4_gfx3d_encoder_t *)calloc(1u, sizeof(gm_pm4_gfx3d_encoder_t));
+        if (!_gfx3dEnc) return NO;
+        if (gm_pm4_gfx3d_encoder_init_growable(_gfx3dEnc, RDNA4R.hotpathRouter.gc_version,
+                                               1024u, GM_GFX12_MAX_IB_DWORDS) != GM_PM4_OK) {
+            free(_gfx3dEnc);
+            _gfx3dEnc = NULL;
+            return NO;
+        }
+    }
+    if (!_gfx3dPassBegun) {
+        if (gm_pm4_gfx3d_begin_pass(_gfx3dEnc, &_gfx3dPass, NULL) != GM_PM4_OK) {
+            return NO;
+        }
+        _gfx3dPassBegun = YES;
+    }
+
+    if (gm_pm4_gfx3d_set_pso(_gfx3dEnc, &_gfx3dPso, NULL) != GM_PM4_OK) return NO;
+    gm_pm4_gfx3d_viewport_t gvp = gm_pm4_gfx3d_viewport_from_metal(
+        _vp.originX, _vp.originY, _vp.width, _vp.height, _vp.znear, _vp.zfar,
+        _depthClamp ? true : false);
+    if (gm_pm4_gfx3d_set_viewport(_gfx3dEnc, &gvp) != GM_PM4_OK) return NO;
+    gm_pm4_gfx3d_scissor_t gsc = {
+        (int32_t)_sr.x, (int32_t)_sr.y, (uint32_t)_sr.width, (uint32_t)_sr.height
+    };
+    if (gm_pm4_gfx3d_set_scissor(_gfx3dEnc, &gsc) != GM_PM4_OK) return NO;
+    gm_pm4_gfx3d_cull_mode_t gcull = (_cull == VK_CULL_MODE_FRONT_BIT) ? GM_PM4_GFX3D_CULL_FRONT :
+                                     (_cull == VK_CULL_MODE_BACK_BIT) ? GM_PM4_GFX3D_CULL_BACK :
+                                     GM_PM4_GFX3D_CULL_NONE;
+    gm_pm4_gfx3d_front_face_t gfront = (_front == VK_FRONT_FACE_CLOCKWISE)
+                                           ? GM_PM4_GFX3D_FRONT_CW
+                                           : GM_PM4_GFX3D_FRONT_CCW;
+    if (gm_pm4_gfx3d_set_cull_and_front_face(_gfx3dEnc, gcull, gfront, _fillLine ? true : false) != GM_PM4_OK)
+        return NO;
+    if (gm_pm4_gfx3d_set_blend_constants(_gfx3dEnc, _blend) != GM_PM4_OK) return NO;
+    if (_hasStencilAtt) {
+        if (gm_pm4_gfx3d_set_stencil_ref_masks(_gfx3dEnc,
+                                               (uint8_t)(_sref[0] & 0xFFu),
+                                               (uint8_t)(_sref[1] & 0xFFu),
+                                               0xFFu, 0xFFu, 0xFFu, 0xFFu) != GM_PM4_OK) {
+            return NO;
+        }
+    }
+    if (gm_pm4_gfx3d_set_primitive_topology(_gfx3dEnc, gtopo, NULL) != GM_PM4_OK) return NO;
+    return YES;
+}
+
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst GM_OBJC_DIRECT {
     if (!_cb || !_pb || !gm_render_should_emit_commands(_ended ? true : false, _hostWriteDropped ? true : false, _vkCmd))
         return NO;
+    if (_gfx3dCandidate || _gfx3dPassBegun) {
+        [self rdna4HandoffGfx3dToRadv];
+    }
     if (_ws2dLayerCount > 0u) {
         (void)[self rdna4FlushWS2DPM4];
         if ([_cb rdna4EnsureRecording]) {
@@ -3263,6 +3549,13 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         _ws2dPass.layer_count = _ws2dLayerCount;
     }
 
+    if (_gfx3dCandidate && [self rdna4PrepareGfx3dDrawWithTopology:type]) {
+        if (gm_pm4_gfx3d_draw(_gfx3dEnc, (uint32_t)count, (uint32_t)instCount,
+                              (uint32_t)start, (uint32_t)baseInst, NULL) == GM_PM4_OK) {
+            return;
+        }
+    }
+
     if (![self rdna4PrepareDrawTopology:rdna4_topo(type) baseVertex:(uint32_t)start baseInstance:(uint32_t)baseInst])
         return;
     if (RDNA4R.coreDev.vk.cmd_draw) {
@@ -3274,6 +3567,16 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     RDNA4Buffer *ib = [indirectBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indirectBuffer : nil;
+    if (ib && _gfx3dCandidate && [self rdna4PrepareGfx3dDrawWithTopology:type]) {
+        const uint64_t baseVa = [ib rdna4InternalGpuAddress];
+        if (baseVa != 0ull && indirectBufferOffset <= ib->_len && (ib->_len - indirectBufferOffset) >= 16u &&
+            gm_pm4_gfx3d_draw_indirect(_gfx3dEnc, baseVa + (uint64_t)indirectBufferOffset,
+                                       1u, 16u, 0ull, NULL) == GM_PM4_OK) {
+            [_cb rdna4Retain:ib];
+            [_cb rdna4TouchManaged:ib];
+            return;
+        }
+    }
     if (!ib || ![self rdna4PrepareDrawTopology:rdna4_topo(type)]) return;
     [_cb rdna4Retain:ib];
     [_cb rdna4TouchManaged:ib];
@@ -3302,6 +3605,22 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount
                    baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
     RDNA4Buffer *ib = [indexBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indexBuffer : nil;
+    if (ib && _gfx3dCandidate && [self rdna4PrepareGfx3dDrawWithTopology:type]) {
+        const uint64_t baseVa = [ib rdna4InternalGpuAddress];
+        const size_t elemSz = (indexType == MTLIndexTypeUInt32) ? 4u : 2u;
+        const gm_pm4_gfx3d_index_type_t git = (indexType == MTLIndexTypeUInt32)
+            ? GM_PM4_GFX3D_INDEX_UINT32 : GM_PM4_GFX3D_INDEX_UINT16;
+        if (baseVa != 0ull && indexBufferOffset <= ib->_len) {
+            const uint32_t maxIdx = (uint32_t)((ib->_len - indexBufferOffset) / elemSz);
+            if (gm_pm4_gfx3d_draw_indexed(_gfx3dEnc, baseVa + (uint64_t)indexBufferOffset,
+                                          maxIdx, git, (uint32_t)indexCount, (uint32_t)instanceCount,
+                                          (int32_t)baseVertex, (uint32_t)baseInstance, NULL) == GM_PM4_OK) {
+                [_cb rdna4Retain:ib];
+                [_cb rdna4TouchManaged:ib];
+                return;
+            }
+        }
+    }
     if (!ib || ![self rdna4PrepareDrawTopology:rdna4_topo(type) baseVertex:(uint32_t)baseVertex baseInstance:(uint32_t)baseInstance])
         return;
     [_cb rdna4Retain:ib];
@@ -3362,6 +3681,26 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     RDNA4Buffer *ib = [indexBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indexBuffer : nil;
     RDNA4Buffer *ind = [indirectBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indirectBuffer : nil;
+    if (ib && ind && _gfx3dCandidate && [self rdna4PrepareGfx3dDrawWithTopology:type]) {
+        const uint64_t ibVa = [ib rdna4InternalGpuAddress];
+        const uint64_t indVa = [ind rdna4InternalGpuAddress];
+        const size_t elemSz = (indexType == MTLIndexTypeUInt32) ? 4u : 2u;
+        const gm_pm4_gfx3d_index_type_t git = (indexType == MTLIndexTypeUInt32)
+            ? GM_PM4_GFX3D_INDEX_UINT32 : GM_PM4_GFX3D_INDEX_UINT16;
+        if (ibVa != 0ull && indVa != 0ull && indexBufferOffset <= ib->_len &&
+            indirectBufferOffset <= ind->_len && (ind->_len - indirectBufferOffset) >= 20u) {
+            const uint32_t maxIdx = (uint32_t)((ib->_len - indexBufferOffset) / elemSz);
+            if (gm_pm4_gfx3d_draw_indexed_indirect(_gfx3dEnc, ibVa + (uint64_t)indexBufferOffset,
+                                                   maxIdx, git, indVa + (uint64_t)indirectBufferOffset,
+                                                   1u, 20u, 0ull, NULL) == GM_PM4_OK) {
+                [_cb rdna4Retain:ib];
+                [_cb rdna4Retain:ind];
+                [_cb rdna4TouchManaged:ib];
+                [_cb rdna4TouchManaged:ind];
+                return;
+            }
+        }
+    }
     if (!ib || !ind || ![self rdna4PrepareDrawTopology:rdna4_topo(type)]) return;
     [_cb rdna4Retain:ib];
     [_cb rdna4Retain:ind];
@@ -3664,6 +4003,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     if (_vkCmd != VK_NULL_HANDLE && _inPass) {
         _pendingFenceBarrier = YES;
         [_cb rdna4UpdateFence:fence emitBarrier:NO];
@@ -3674,6 +4014,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     (void)stages;
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     if (_vkCmd != VK_NULL_HANDLE && _inPass) [self rdna4EndPass];
     [_cb rdna4WaitForFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
 }
@@ -3681,6 +4022,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
                  atSampleIndex:(NSUInteger)sampleIndex
                    withBarrier:(BOOL)barrier {
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     if (![sampleBuffer isKindOfClass:RDNA4CounterSampleBuffer.class] || !_cb || _vkCmd == VK_NULL_HANDLE) return;
     if (_inPass) [self rdna4EndPass];
     [(RDNA4CounterSampleBuffer *)sampleBuffer rdna4SampleOnCommandBuffer:_cb
@@ -3692,6 +4034,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 - (void)textureBarrier {
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     if (_ended || _hostWriteDropped || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok ||
         !RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
         return;
@@ -3760,6 +4103,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
 }
 
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     if (_ended || _hostWriteDropped || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_pipeline_barrier)
         return;
     if (scope == 0u) scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets;
@@ -3944,6 +4288,7 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
 }
 
 - (void)rdna4BeginPass {
+    if (_gfx3dCandidate || _gfx3dPassBegun) [self rdna4HandoffGfx3dToRadv];
     [self rdna4EnsurePass];
 }
 
@@ -4340,6 +4685,21 @@ static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuff
         [super endEncoding];
         return;
     }
+    if (_gfx3dEnc && _gfx3dPassBegun && _gfx3dEnc->draws_emitted > 0u && [self rdna4FlushGfx3dPM4]) {
+        [self rdna4ReleaseScratch];
+        [self rdna4ReleasePassBuf];
+        _ownedRes = nil;
+        [super endEncoding];
+        return;
+    }
+    if (_gfx3dEnc) {
+        gm_pm4_gfx3d_encoder_destroy(_gfx3dEnc);
+        free(_gfx3dEnc);
+        _gfx3dEnc = NULL;
+        _gfx3dPassBegun = NO;
+    }
+    _gfx3dCandidate = NO;
+    _gfx3dPsoValid = NO;
     /* Ensure clear-only render passes (0 draws) still execute their MTLLoadActionClear. */
     BOOL hasTarget = _useDynamicRendering
         ? (_pb && (_pb->dr_built.color_count > 0u || _pb->dr_built.has_depth || _pb->dr_built.has_stencil))

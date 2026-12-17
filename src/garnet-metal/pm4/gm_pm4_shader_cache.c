@@ -563,6 +563,234 @@ gm_pm4_status_t gm_pm4_shader_cache_ingest_elf(gm_pm4_shader_cache_t *cache,
     return insert_internal(cache, key, &meta, text_ptr, text_len, true, out_entry);
 }
 
+/* ---- Graphics VS/PS AMDGPU GFX12 ELF64 parser (.text + .AMDGPU.config) ---- */
+void gm_pm4_shader_cache_derive_stage_key(const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                          gm_pm4_shader_stage_t stage,
+                                          uint8_t out_stage_key[GM_PM4_SHA256_BYTES]) {
+    if (!pipeline_key || !out_stage_key) return;
+    uint8_t buf[GM_PM4_SHA256_BYTES + 4u];
+    memcpy(buf, pipeline_key, GM_PM4_SHA256_BYTES);
+    buf[GM_PM4_SHA256_BYTES + 0u] = 'G';
+    buf[GM_PM4_SHA256_BYTES + 1u] = 'S';
+    buf[GM_PM4_SHA256_BYTES + 2u] = 'T';
+    buf[GM_PM4_SHA256_BYTES + 3u] = (uint8_t)stage;
+    gm_pm4_sha256(buf, sizeof(buf), out_stage_key);
+}
+
+gm_pm4_status_t gm_pm4_shader_cache_ingest_gfx_elf(gm_pm4_shader_cache_t *cache,
+                                                   const uint8_t key[GM_PM4_SHA256_BYTES],
+                                                   gm_pm4_shader_stage_t stage,
+                                                   const uint8_t *elf_bytes,
+                                                   size_t elf_len,
+                                                   const gm_pm4_shader_meta_t *meta_override,
+                                                   const gm_pm4_shader_entry_t **out_entry) {
+    if (out_entry) *out_entry = NULL;
+    if (!cache || !key || !elf_bytes || elf_len < 64u) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+    if (stage != GM_PM4_STAGE_VS && stage != GM_PM4_STAGE_PS) {
+        return GM_PM4_ERR_INVALID_ARG;
+    }
+
+    if (elf_bytes[0] != 0x7Fu || elf_bytes[1] != 'E' ||
+        elf_bytes[2] != 'L'   || elf_bytes[3] != 'F') {
+        return GM_PM4_ERR_CORRUPT;
+    }
+    if (elf_bytes[4] != 2u || elf_bytes[5] != 1u) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+    if (read_u16_le(elf_bytes + 18u) != GM_PM4_ELF_MACHINE_AMDGPU) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
+    uint32_t e_flags = read_u32_le(elf_bytes + 48u);
+    uint32_t elf_mach = e_flags & GM_PM4_EF_AMDGPU_MACH_MASK;
+    uint32_t want_mach = gm_pm4_elf_mach_for_gc(cache->gc_version);
+    if (want_mach == 0u || elf_mach != want_mach) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
+    uint64_t e_shoff     = read_u64_le(elf_bytes + 40u);
+    uint16_t e_shentsize = read_u16_le(elf_bytes + 58u);
+    uint16_t e_shnum     = read_u16_le(elf_bytes + 60u);
+    uint16_t e_shstrndx  = read_u16_le(elf_bytes + 62u);
+
+    if (e_shentsize < 64u || e_shnum == 0u || e_shstrndx >= e_shnum) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+    uint64_t sh_table_bytes = (uint64_t)e_shentsize * (uint64_t)e_shnum;
+    if (e_shoff > elf_len || sh_table_bytes > elf_len - e_shoff) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
+    const uint8_t *shstr_hdr = elf_bytes + e_shoff + (size_t)e_shstrndx * (size_t)e_shentsize;
+    uint64_t shstr_off  = read_u64_le(shstr_hdr + 24u);
+    uint64_t shstr_size = read_u64_le(shstr_hdr + 32u);
+    if (shstr_off > elf_len || shstr_size > elf_len - shstr_off) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+    const char *shstrtab = (const char *)(elf_bytes + shstr_off);
+
+    const uint8_t *text_ptr = NULL;
+    size_t text_len = 0u;
+    const uint8_t *cfg_ptr = NULL;
+    size_t cfg_len = 0u;
+
+    for (uint16_t i = 0u; i < e_shnum; ++i) {
+        const uint8_t *sh = elf_bytes + e_shoff + (size_t)i * (size_t)e_shentsize;
+        uint32_t sh_name = read_u32_le(sh + 0u);
+        uint32_t sh_type = read_u32_le(sh + 4u);
+        uint64_t sh_off  = read_u64_le(sh + 24u);
+        uint64_t sh_size = read_u64_le(sh + 32u);
+        if (sh_type == 0u || sh_type == 8u) continue;
+        if (sh_off > elf_len || sh_size > elf_len - sh_off) {
+            return GM_PM4_ERR_CORRUPT;
+        }
+        if (sh_name >= shstr_size) continue;
+        size_t max_name = (size_t)(shstr_size - sh_name);
+        const char *name = shstrtab + sh_name;
+        if (strnlen(name, max_name) == max_name) continue;
+
+        if (strcmp(name, ".text") == 0) {
+            text_ptr = elf_bytes + sh_off;
+            text_len = (size_t)sh_size;
+        } else if (strcmp(name, ".AMDGPU.config") == 0) {
+            cfg_ptr = elf_bytes + sh_off;
+            cfg_len = (size_t)sh_size;
+        }
+    }
+
+    if (!text_ptr || text_len < 4u || (text_len & 3u) != 0u || text_len > GM_PM4_MAX_SHADER_BYTES) {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
+    gm_pm4_shader_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    if (meta_override) {
+        if (meta_override->stage != (uint32_t)stage) {
+            return GM_PM4_ERR_INVALID_ARG;
+        }
+        meta = *meta_override;
+        meta.code_size = (uint32_t)text_len;
+    } else if (cfg_ptr && cfg_len >= 16u && (cfg_len & 7u) == 0u) {
+        const uint32_t want_rsrc1 = (stage == GM_PM4_STAGE_VS)
+            ? GM_R_00B228_SPI_SHADER_PGM_RSRC1_GS
+            : GM_R_00B028_SPI_SHADER_PGM_RSRC1_PS;
+        const uint32_t want_rsrc2 = (stage == GM_PM4_STAGE_VS)
+            ? GM_R_00B22C_SPI_SHADER_PGM_RSRC2_GS
+            : GM_R_00B02C_SPI_SHADER_PGM_RSRC2_PS;
+        const uint32_t want_rsrc4 = (stage == GM_PM4_STAGE_VS)
+            ? GM_R_00B220_SPI_SHADER_PGM_RSRC4_GS
+            : GM_R_00B01C_SPI_SHADER_PGM_RSRC4_PS;
+        bool found_rsrc1 = false;
+        bool found_rsrc2 = false;
+        uint32_t rsrc1 = 0u, rsrc2 = 0u, rsrc4 = 0u;
+        uint32_t wave32 = 1u;
+
+        for (size_t off = 0u; off + 8u <= cfg_len; off += 8u) {
+            uint32_t reg = read_u32_le(cfg_ptr + off);
+            uint32_t val = read_u32_le(cfg_ptr + off + 4u);
+            if (reg == want_rsrc1) {
+                rsrc1 = val;
+                found_rsrc1 = true;
+            } else if (reg == want_rsrc2) {
+                rsrc2 = val;
+                found_rsrc2 = true;
+            } else if (reg == want_rsrc4) {
+                rsrc4 = val;
+            } else if (stage == GM_PM4_STAGE_VS && reg == GM_R_028A98_VGT_SHADER_STAGES_EN) {
+                wave32 = (val & GM_VGT_STAGES_GS_W32_EN) ? 1u : 0u;
+            } else if (stage == GM_PM4_STAGE_PS && reg == GM_R_028640_SPI_PS_IN_CONTROL) {
+                wave32 = (val & (1u << 29)) ? 1u : 0u;
+            }
+        }
+        if (!found_rsrc1 || !found_rsrc2) {
+            return GM_PM4_ERR_CORRUPT;
+        }
+        if ((rsrc2 & GM_GFX12_RSRC2_SCRATCH_EN) != 0u) {
+            return GM_PM4_FALLBACK_RADV;
+        }
+        /* GFX12 SPI_SHADER_PGM_RSRC2_{GS,PS}: USER_SGPR=[1:5], USER_SGPR_MSB=[27:27]. */
+        uint32_t user_sgprs = ((rsrc2 >> 1) & 0x1Fu) | (((rsrc2 >> 27) & 0x1u) << 5);
+        meta.gc_version      = cache->gc_version;
+        meta.stage           = (uint32_t)stage;
+        meta.rsrc1           = rsrc1;
+        meta.rsrc2           = rsrc2;
+        meta.rsrc3           = rsrc4;
+        meta.lds_blocks      = (stage == GM_PM4_STAGE_VS) ? ((rsrc2 >> 19) & 0xFFu) : ((rsrc2 >> 8) & 0xFFu);
+        meta.vgpr_count      = (uint16_t)(((rsrc1 & GM_GFX12_RSRC1_VGPRS_MASK) + 1u) * 8u);
+        meta.sgpr_count      = (uint16_t)((((rsrc1 >> GM_GFX12_RSRC1_SGPRS_SHIFT) & 0xFu) + 1u) * 8u);
+        if (meta.sgpr_count > 106u) meta.sgpr_count = 106u;
+        meta.user_sgpr_count = (uint8_t)user_sgprs;
+        meta.wave32          = (uint8_t)wave32;
+        meta.entry_offset    = 0u;
+        meta.code_size       = (uint32_t)text_len;
+    } else {
+        return GM_PM4_ERR_CORRUPT;
+    }
+
+    return insert_internal(cache, key, &meta, text_ptr, text_len, true, out_entry);
+}
+
+bool gm_pm4_shader_cache_lookup_gfx_pair(gm_pm4_shader_cache_t *cache,
+                                         const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                         const gm_pm4_shader_entry_t **out_vs,
+                                         const gm_pm4_shader_entry_t **out_ps) {
+    if (out_vs) *out_vs = NULL;
+    if (out_ps) *out_ps = NULL;
+    if (!cache || !pipeline_key) return false;
+
+    uint8_t vs_key[GM_PM4_SHA256_BYTES];
+    uint8_t ps_key[GM_PM4_SHA256_BYTES];
+    gm_pm4_shader_cache_derive_stage_key(pipeline_key, GM_PM4_STAGE_VS, vs_key);
+    gm_pm4_shader_cache_derive_stage_key(pipeline_key, GM_PM4_STAGE_PS, ps_key);
+
+    const gm_pm4_shader_entry_t *vs = gm_pm4_shader_cache_lookup(cache, vs_key);
+    const gm_pm4_shader_entry_t *ps = gm_pm4_shader_cache_lookup(cache, ps_key);
+    if (!vs || !ps || vs->meta.stage != GM_PM4_STAGE_VS || ps->meta.stage != GM_PM4_STAGE_PS) {
+        return false;
+    }
+    if (out_vs) *out_vs = vs;
+    if (out_ps) *out_ps = ps;
+    return true;
+}
+
+gm_pm4_status_t gm_pm4_shader_cache_ingest_gfx_pair(gm_pm4_shader_cache_t *cache,
+                                                    const uint8_t pipeline_key[GM_PM4_SHA256_BYTES],
+                                                    const uint8_t *vs_elf,
+                                                    size_t vs_elf_len,
+                                                    const gm_pm4_shader_meta_t *vs_meta_override,
+                                                    const uint8_t *ps_elf,
+                                                    size_t ps_elf_len,
+                                                    const gm_pm4_shader_meta_t *ps_meta_override,
+                                                    const gm_pm4_shader_entry_t **out_vs,
+                                                    const gm_pm4_shader_entry_t **out_ps) {
+    if (out_vs) *out_vs = NULL;
+    if (out_ps) *out_ps = NULL;
+    if (!cache || !pipeline_key || !vs_elf || !ps_elf) {
+        return GM_PM4_ERR_INVALID_ARG;
+    }
+
+    uint8_t vs_key[GM_PM4_SHA256_BYTES];
+    uint8_t ps_key[GM_PM4_SHA256_BYTES];
+    gm_pm4_shader_cache_derive_stage_key(pipeline_key, GM_PM4_STAGE_VS, vs_key);
+    gm_pm4_shader_cache_derive_stage_key(pipeline_key, GM_PM4_STAGE_PS, ps_key);
+
+    const gm_pm4_shader_entry_t *vs = NULL;
+    const gm_pm4_shader_entry_t *ps = NULL;
+    gm_pm4_status_t st = gm_pm4_shader_cache_ingest_gfx_elf(
+        cache, vs_key, GM_PM4_STAGE_VS, vs_elf, vs_elf_len, vs_meta_override, &vs);
+    if (st != GM_PM4_OK) return st;
+
+    st = gm_pm4_shader_cache_ingest_gfx_elf(
+        cache, ps_key, GM_PM4_STAGE_PS, ps_elf, ps_elf_len, ps_meta_override, &ps);
+    if (st != GM_PM4_OK) return st;
+
+    if (out_vs) *out_vs = vs;
+    if (out_ps) *out_ps = ps;
+    return GM_PM4_OK;
+}
+
 /* ---- VK_KHR_pipeline_binary container parser ---- */
 gm_pm4_status_t gm_pm4_shader_cache_ingest_vk_binary(gm_pm4_shader_cache_t *cache,
                                                      const uint8_t key[GM_PM4_SHA256_BYTES],
