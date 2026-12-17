@@ -280,7 +280,8 @@ static void s5_source_pins(const std::string &root) {
            "host import checks dynamic system-memory cap");
     expect(imp.find("session_unchanged(savedId, s->id)") != std::string::npos &&
            imp.find("rollbackPending();") != std::string::npos &&
-           count_of(imp, "rollbackPending();") >= 4u,
+           count_of(imp, "rollbackPending();") >= 3u &&
+           imp.find("gSysPendingBytes = gSysPendingBytes >= size ? (gSysPendingBytes - size) : 0ull;", pReLock) != std::string::npos,
            "session identity is rechecked under lock and every pre-commit failure rolls back gSysPendingBytes");
     expect(imp.find("gSysHeldBytes += size;") != std::string::npos &&
            imp.find("gSysPendingBytes = gSysPendingBytes >= size ? (gSysPendingBytes - size) : 0ull;") != std::string::npos,
@@ -298,9 +299,11 @@ static void s5_source_pins(const std::string &root) {
     const std::string gttAlloc = fn_body(eng, "IOReturn gtt_alloc_pages(");
     expect(create.find("gtt_limits(host_physmem_bytes(), isWs)") != std::string::npos &&
            create.find("gSysPendingBytes += p.size;") != std::string::npos &&
-           create.find("gtt_alloc_pages(p.size, &gmd, &pages, &pageCount)") != std::string::npos &&
+           create.find("gtt_alloc_pages(p.size, &gmd, &dma)") != std::string::npos &&
            create.find("gSysHeldBytes += p.size;") != std::string::npos &&
-           gttAlloc.find("IOBufferMemoryDescriptor::inTaskWithOptions(") != std::string::npos,
+           gttAlloc.find("IOBufferMemoryDescriptor::inTaskWithOptions(") != std::string::npos &&
+           gttAlloc.find("GarnetDmaMapping") != std::string::npos &&
+           gttAlloc.find("dma.mapScatterGather(") != std::string::npos,
            "GTT creation shares dynamic host cap (pending -> held) and allocates pages outside locks");
     expect(eng.find("gSysHeldBytes") != std::string::npos &&
            eng.find("gSysPendingBytes") != std::string::npos,
