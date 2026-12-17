@@ -9,6 +9,7 @@
 #include "core/gm_command_sched.h"
 #include "core/gm_binding_encode.h"
 #include "core/gm_pipeline_core.h"
+#include "garnet_census.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -107,10 +108,45 @@ static void test_managed_watermarks_and_draw_dedupe(void) {
     gm_res_track_destroy(&rtl);
 }
 
+static void test_census_optional_selector_filter(void) {
+    /* Null/empty names fail safe (ignored). */
+    assert(gm_census_optional_selector_ignored("MTLDevice", NULL));
+    assert(gm_census_optional_selector_ignored("MTLDevice", ""));
+
+    /* Apple-GPU-only families are explicitly ignored. */
+    assert(gm_census_optional_selector_ignored("MTLDeviceSPI", "newRenderPipelineStateWithTileDescriptor:error:"));
+    assert(gm_census_optional_selector_ignored("MTLRenderCommandEncoder", "dispatchThreadsPerTile:"));
+    assert(gm_census_optional_selector_ignored("MTLRenderCommandEncoder", "setTileBuffer:offset:atIndex:"));
+    assert(gm_census_optional_selector_ignored("MTLRenderCommandEncoder", "tileWidth"));
+    assert(gm_census_optional_selector_ignored("MTLRenderCommandEncoder", "tileHeight"));
+    assert(gm_census_optional_selector_ignored("MTLComputeCommandEncoder", "setImageblockWidth:height:"));
+    assert(gm_census_optional_selector_ignored("MTLDevice", "newResidencySetWithDescriptor:error:"));
+    assert(gm_census_optional_selector_ignored("MTLCommandBuffer", "useResidencySet:"));
+    assert(gm_census_optional_selector_ignored("MTLDevice", "newTensorWithDescriptor:error:"));
+    assert(gm_census_optional_selector_ignored("MTLBlitCommandEncoder", "copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions:"));
+    assert(gm_census_optional_selector_ignored("MTLDeviceSPI", "isASTCPixelFormatsSupported"));
+    assert(gm_census_optional_selector_ignored("MTLBlitCommandEncoder", "getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:"));
+    assert(gm_census_optional_selector_ignored("MTLComputeCommandEncoderSPI", "beginVirtualSubstream"));
+    assert(gm_census_optional_selector_ignored("MTLCommandBufferSPI", "encodeCacheHintTag:resourceGroups:count:"));
+    assert(gm_census_optional_selector_ignored("MTLDeviceSPI", "newMotionEstimationPipelineWithDescriptor:"));
+    assert(gm_census_optional_selector_ignored("MTLTextureSPI", "newCompressedTextureViewWithPixelFormat:textureType:level:slice:"));
+
+    /* Non-Apple-GPU optional selectors (including sparse-texture tile helpers) stay audited. */
+    assert(!gm_census_optional_selector_ignored("MTLDevice", "convertSparseTileRegions:toPixelRegions:withTileSize:numRegions:"));
+    assert(!gm_census_optional_selector_ignored("MTLDevice", "convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions:"));
+    assert(!gm_census_optional_selector_ignored("MTLDeviceSPI", "tileSizeWithSparsePageSize:textureType:pixelFormat:sampleCount:"));
+    assert(!gm_census_optional_selector_ignored("MTLTexture", "isSparse"));
+    assert(!gm_census_optional_selector_ignored("MTLTexture", "firstMipmapInTail"));
+    assert(!gm_census_optional_selector_ignored("MTLTexture", "newTextureViewWithDescriptor:"));
+    assert(!gm_census_optional_selector_ignored("MTLRenderCommandEncoderSPI", "setColorResolveTexture:slice:depthPlane:level:atIndex:"));
+    assert(!gm_census_optional_selector_ignored("MTLCommandBufferSPI", "commitAndHold"));
+}
+
 int main(void) {
     test_t1_and_cblog();
     test_pipecache_framing_and_corruption_rejection();
     test_managed_watermarks_and_draw_dedupe();
+    test_census_optional_selector_filter();
     printf("PASS test-host-runtime\n");
     return 0;
 }
