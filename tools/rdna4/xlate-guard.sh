@@ -29,6 +29,15 @@ if [ "$abi" = m2vrt ]; then
         gm2vrt_compute_plan_threads
         gm2vrt_mtl4_compiler_create
         gm2vrt_mtl4_compiler_supports_gpl
+        garnetx_abi_version
+        garnetx_free
+        garnetx_v4_profile_fingerprint
+        garnetx_v4_inspect_air
+        garnetx_v4_translate_stage
+        garnetx_v4_translate_render
+        garnetx_v4_specialize_spirv
+        garnetx_v4_texture_word
+        garnetx_v4_sampler_word
     )
     loader_hdr="$1/src/garnet-metal/garnet_m2vrt_loader.h"
     if [ -f "$loader_hdr" ]; then
@@ -42,6 +51,20 @@ if [ "$abi" = m2vrt ]; then
             {
                 grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$loader_hdr" || [ "$?" -eq 1 ]
             } | tr -d '"' | sort -u
+        )
+    fi
+    bind_hdr="$1/src/garnet-metal/garnet_m2vrt_bind.h"
+    if [ -f "$bind_hdr" ]; then
+        while IFS= read -r sym; do
+            [ -n "$sym" ] || continue
+            case " ${REQUIRED_SYMBOLS[*]} " in
+                *" $sym "*) ;;
+                *) REQUIRED_SYMBOLS+=("$sym") ;;
+            esac
+        done < <(
+            {
+                grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$bind_hdr" || [ "$?" -eq 1 ]
+            } | grep -oE 'garnetx_[A-Za-z0-9_]+' | sort -u
         )
     fi
 else

@@ -10,12 +10,18 @@ case $(uname -s) in
     *) shared=(-shared -fPIC) ;;
 esac
 
-# Generate stub exports covering every gm2vrt_* symbol loaded by garnet_m2vrt_loader.h.
+# Generate stub exports covering every gm2vrt_* and garnetx_* symbol loaded by GarnetMetal.
 {
-    grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_loader.h" | tr -d '"' | sort -u | \
+    {
+        grep -oE '"gm2vrt_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_loader.h" | tr -d '"'
+        grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$repo/src/garnet-metal/garnet_m2vrt_bind.h" \
+            | grep -oE 'garnetx_[A-Za-z0-9_]+'
+    } | sort -u | \
     while IFS= read -r sym; do
         if [ "$sym" = "gm2vrt_compute_plan_threads" ]; then
             printf '#ifndef OMIT_COMPUTE_PLAN\nvoid %s(void) {}\n#endif\n' "$sym"
+        elif [ "$sym" = "garnetx_v4_translate_render" ]; then
+            printf '#ifndef OMIT_TRANSLATE_RENDER\nvoid %s(void) {}\n#endif\n' "$sym"
         else
             printf 'void %s(void) {}\n' "$sym"
         fi
@@ -55,6 +61,8 @@ stamp metal2vulkan "$pin" 0
 RDNA4_ALLOW_STALE_XLATE=1 reject 'use GARNET_ALLOW_STALE_XLATE'
 build -DOMIT_COMPUTE_PLAN
 GARNET_ALLOW_STALE_XLATE=1 reject 'gm2vrt_compute_plan_threads'
+build -DOMIT_TRANSLATE_RENDER
+GARNET_ALLOW_STALE_XLATE=1 reject 'garnetx_v4_translate_render'
 
 # Synthetic header checks dynamic dlsym derivation for m2vrt.
 synth="$work/synth"

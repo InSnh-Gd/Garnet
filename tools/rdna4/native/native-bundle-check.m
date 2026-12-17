@@ -64,7 +64,12 @@ static int checkBundle(const char *argument) {
     const char *m2vrtSymbols[] = {"gm2vrt_abi_version", "gm2vrt_last_error",
         "gm2vrt_clear_last_error", "gm2vrt_bytes_free", "gm2vrt_instance_create",
         "gm2vrt_device_create", "gm2vrt_device_query_caps", "gm2vrt_compute_plan_threads",
-        "gm2vrt_mtl4_compiler_create", "gm2vrt_mtl4_compiler_supports_gpl", NULL};
+        "gm2vrt_mtl4_compiler_create", "gm2vrt_mtl4_compiler_supports_gpl",
+        "garnetx_abi_version", "garnetx_free",
+        "garnetx_v4_profile_fingerprint", "garnetx_v4_inspect_air",
+        "garnetx_v4_translate_stage", "garnetx_v4_translate_render",
+        "garnetx_v4_specialize_spirv", "garnetx_v4_texture_word",
+        "garnetx_v4_sampler_word", NULL};
     const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_free",
         "garnetx_v4_profile_fingerprint", "garnetx_v4_translate_stage",
         "garnetx_v4_translate_render", "garnetx_v4_texture_word",
