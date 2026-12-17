@@ -120,10 +120,8 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 							in3.pcieGen         = smuRes.metrics.PcieRate;
 							in3.pcieWidth       = smuRes.metrics.PcieWidth;
 							in3.gfxVoltageMv    = smuRes.metrics.AvgVoltage[SMUSviPlane::VDD_GFX];
-							// shortcut: SMU 14.0.2/14.0.3 AvgCurrent[] scaling is not exposed in upstream
-							// smu_v14_0_2_ppt.c; keep gfxCurrentMa=0 (fail-closed) until live silicon unit
-							// calibration from smu_log_metrics confirms exact mA/A scale.
-							in3.gfxCurrentMa    = 0u;
+							in3.gfxCurrentMa    = garnet_telem::decode_smu14_avg_current_ma(
+							    smuRes.metrics.AvgCurrent[SMUSviPlane::VDD_GFX]);
 							GarnetTelemetryV3 snap3 {};
 							if (garnet_telem::decode_smu_sample_v3(in3, &snap3)) {
 								garnet_telem::cache_write_v3(gTelemCacheV3, snap3);

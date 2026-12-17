@@ -26,13 +26,18 @@ Domain ledger for SMU 14.0.2/14.0.3 telemetry decoding, `GarnetAccelerator::Perf
 
 ## 3. Real SVI3 Core Voltage (`VG{i}C`) & Fail-Closed Current (`IG{i}C`)
 
-- **Status**: Active (live `AvgCurrent[]` unit calibration pending)
-- **Context**: Monitoring tools (`Stats`, `iStat Menus`) read `TG0P`, `PG0C`, `PGTR`, and `VG0C` (IEEE-754 `flt ` in volts) alongside `TG0D`/`PG0R`. Upstream Linux `smu_v14_0_2_ppt.c` reads `metrics->AvgVoltage[SVI_PLANE_VDD_GFX]` directly in millivolts (`AMDGPU_PP_SENSOR_VDDGFX`), whereas `AvgCurrent[]` is not exposed by upstream Linux `smu_v14_0_2_ppt.c` and its raw scale/units on SMU 14.0.2/14.0.3 silicon are unverified.
+- **Status**: Active (live `AvgCurrent[]` unit calibration pending; re-audited `2026-12-18`)
+- **Context**: Monitoring tools (`Stats`, `iStat Menus`) read `TG0P`, `PG0C`, `PGTR`, and `VG0C` (IEEE-754 `flt ` in volts) alongside `TG0D`/`PG0R`. Upstream Linux `drivers/gpu/drm/amd/pm/swsmu/smu14/smu_v14_0_2_ppt.c` reads `metrics->AvgVoltage[SVI_PLANE_VDD_GFX]` directly in millivolts (`AMDGPU_PP_SENSOR_VDDGFX` and `gpu_metrics_v1_3->voltage_gfx`), whereas:
+  - `drivers/gpu/drm/amd/pm/swsmu/inc/pmfw_if/smu14_driver_if_v14_0.h` declares `uint16_t AvgCurrent[SVI_PLANE_COUNT]` with no unit annotation or scale macro.
+  - `smu_v14_0_2_ppt.c` never reads `AvgCurrent[]`, and `struct gpu_metrics_v1_3` has no current field.
+  - A `uint16_t` (`0..65535`) cannot represent full-load Navi 48/44 `VDD_GFX` current (~250–390 A, or `250,000–390,000 mA`) in 1 mA units, so assuming 1 mA/LSB or any unverified multiplier would overflow or publish bogus amps.
 - **Decision**:
   1. Extend `GarnetTelemetryV3` (keeping `sizeof == 80` bytes by consuming `reserved0` and half of `reserved1`) with `GARNET_TELEM3_GFX_VOLTAGE` (`gfx_voltage_mv`) and `GARNET_TELEM3_GFX_CURRENT` (`gfx_current_ma`), and mirror `"Core Voltage(mV)"` into `GarnetAccelerator::PerformanceStatistics`.
   2. Validate `AvgVoltage[SMUSviPlane::VDD_GFX]` fail-closed to `200..2000 mV` and encode `VG{i}C` using pure-integer bit-exact IEEE-754 `smc_encode_flt_milli` (zero kernel FPU/SSE instructions).
-  3. Keep `gfx_current_ma = 0` (`GARNET_TELEM3_GFX_CURRENT` unset, `IG{i}C` omitted from SMC key table) until raw `AvgCurrent[SMUSviPlane::VDD_GFX]` values are logged by `smu_log_metrics` under idle/load on live RDNA 4 hardware and calibrated against measured `SocketPower / VddGfx`.
-- **Consequences**: No synthetic or uncalibrated current values are ever published to userspace; enabling `IG{i}C` after live calibration only requires filling the verified unit conversion and toggling `include_current`.
+  3. Route `smuRes.metrics.AvgCurrent[SMUSviPlane::VDD_GFX]` through `garnet_telem::decode_smu14_avg_current_ma()` (`src/garnet/src/amd/garnet_telemetry_pure.h`), which fails closed to `0u` (`GARNET_TELEM3_GFX_CURRENT` unset, `IG{i}C` omitted from the VirtualSMC key table) until raw `AvgCurrent[SMUSviPlane::VDD_GFX]` values are logged by `smu_log_metrics` (`vddgfx=%u curr=%u`) under idle and load on live RDNA 4 hardware and calibrated against measured rail telemetry.
+- **Alternatives Considered**:
+  - *Synthesize `VDD_GFX` current from `AverageSocketPower / AvgVoltage[VDD_GFX]`*: Rejected. `AverageSocketPower` sums all ASIC power domains (`VDD_GFX`, `VDD_SOC`, `VDDCI_MEM`, `VDDIO_MEM`, display/PHY), not isolated `VDD_GFX` power. At desktop idle or GFXOFF (~25–30 W total socket power at ~0.75–0.90 V `VDD_GFX`), dividing socket power by core voltage would fabricate ~30–40 A of core current when the GFX rail is nearly idle.
+- **Consequences**: No synthetic or uncalibrated current values are published to VirtualSMC or IORegistry (`garnet_telemetry_test` verifies every raw `AvgCurrent[]` sample fails closed to `0 mA`). Enabling `IG{i}C` after live silicon calibration only requires filling the verified unit conversion inside `decode_smu14_avg_current_ma()` and toggling `include_current`.
 
 ## 4. Runtime Power Management (GFXOFF Default ON, `garnet-gfxoff=0` Kill-Switch), `IODMACommand::kMapped` / 1 GiB `VMID 0` GART & AppleVTD Status, and ACPI S3 Deep Sleep (Default ON, `garnet-s3=0` Kill-Switch)
 

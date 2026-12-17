@@ -337,6 +337,42 @@ void test_wire_builders(Suite &s) {
             (gammaFlagsIop & 0x10000u) == 0u,
             "GammaArray flags reject non-constant EOTF/PQ curves (unscaled 1:1 HDR10 stays on GPU PQ) and atomic updates");
 
+    // Verify the WindowServer-owned EOTF invariant (FLAT_ONLY GammaArray + zeroed CSC/Degamma/Cursor)
+    // holds uniformly across representative 1:1 and scaled panel geometries and pixel-format gates.
+    const uint32_t gammaGeoms[][2] = {
+        { 1920u, 1080u },
+        { 2560u, 1440u },
+        { 3840u, 2160u },
+        { 5120u, 2880u },
+        { 6016u, 3384u },
+    };
+    const uint32_t fmtMasks[] = {
+        RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8,
+        RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC,
+        RDNA4_AGDC_PLANE0_PIXEL_FORMATS,
+    };
+    bool gammaInvariantOk = true;
+    for (const auto &g : gammaGeoms) {
+        for (uint32_t fmts : fmtMasks) {
+            rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
+            gammaInvariantOk &=
+                (rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), g[0], g[1], fmts) == 0) &&
+                (rdna4_agdc_rd32(pc, 0x08u) == 1u) &&
+                (rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY) &&
+                (rdna4_agdc_rd64(pc, 0x24u) == 0ull) &&
+                (rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT);
+            for (uint32_t zeroType : { 0x1u, 0x4u, RDNA4_AGDC_CURSOR_TYPE }) {
+                rdna4_le32(pc, 0x04u, zeroType);
+                gammaInvariantOk &=
+                    (rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), g[0], g[1], fmts) == 0) &&
+                    (rdna4_agdc_rd32(pc, 0x08u) == 0u) &&
+                    (rdna4_agdc_rd32(pc, 0x0cu) == 0u);
+            }
+        }
+    }
+    s.check(gammaInvariantOk,
+            "GammaArray FLAT_ONLY and zeroed CSC/Degamma/Cursor invariants hold across 1080p..6K and all format gates");
+
     // CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain untouched (zeroed) by rdna4_agdc_fill_pipeline_caps.
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_CURSOR_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 2560u, 1440u) == 0 &&

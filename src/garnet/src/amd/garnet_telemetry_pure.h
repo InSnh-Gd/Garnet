@@ -291,6 +291,19 @@ struct SmuTelemetryV3Input {
     uint32_t gfxCurrentMa    { 0u };
 };
 
+// Upstream Linux smu14_driver_if_v14_0.h declares uint16_t AvgCurrent[4] with no
+// unit comment, smu_v14_0_2_ppt.c never reads it, and gpu_metrics_v1_3 has no
+// current field. Because uint16_t cannot hold >65.5 A in 1 mA units on high-power
+// Navi 48/44 rails and AverageSocketPower sums all rails rather than isolated
+// VDD_GFX, keep raw AvgCurrent[] fail-closed to 0 mA so GARNET_TELEM3_GFX_CURRENT
+// stays unset and SMCGarnetGPU omits IG{i}C.
+// shortcut: SMU 14.0.2/14.0.3 AvgCurrent[] scaling awaits live silicon unit
+// calibration via smu_log_metrics (see docs/decisions/telemetry-and-smc.md #3).
+constexpr uint32_t decode_smu14_avg_current_ma(uint16_t rawAvgCurrent) {
+    (void)rawAvgCurrent;
+    return 0u;
+}
+
 inline bool decode_smu_sample_v3(const SmuTelemetryV3Input &in, GarnetTelemetryV3 *out) {
     if (!out) return false;
     *out = GarnetTelemetryV3 {};
