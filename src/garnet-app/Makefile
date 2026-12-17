@@ -31,7 +31,7 @@ cli: $(CLI_BIN)
 
 $(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(CLI_SRCS) \
-		-framework Foundation -framework CryptoKit -framework IOKit -framework Security \
+		-framework Foundation -framework CoreGraphics -framework CryptoKit -framework IOKit -framework Security \
 		-o $@
 	strip -x $@
 	xattr -cr $@ 2>/dev/null || true
