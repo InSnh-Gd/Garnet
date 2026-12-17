@@ -2311,6 +2311,97 @@ static void test_hevc_parsed_parameters(void) {
     assert(decoded.sps.sps_video_parameter_set_id == 3 && decoded.pps.pps_pic_parameter_set_id == 6);
     assert(decoded.shortTermCount == 1 && decoded.shortTerm[0].used_by_curr_pic_s0_flag == 1);
     assert(decoded.shortTerm[0].delta_poc_s0_minus1[0] == 1 && decoded.shortTerm[0].delta_poc_s1_minus1[0] == 3);
+    assert(!decoded.sps.flags.long_term_ref_pics_present_flag && decoded.sps.num_long_term_ref_pics_sps == 0);
+
+    /* Valid SPS long-term reference pictures (bits = log2_max_poc_lsb_minus4 + 4 = 8). */
+    uint8_t *seqBytes = (uint8_t *)sequence;
+    sequence[0xe34 / 4] = 4u; /* 8-bit POC LSB (range 0..255) */
+    seqBytes[0x8dd8] = 1u;    /* long_term_ref_pics_present_flag */
+    sequence[0x8ddc / 4] = 3u;
+    sequence[0x8de0 / 4 + 0] = 0u;
+    sequence[0x8de0 / 4 + 1] = 17u;
+    sequence[0x8de0 / 4 + 2] = 255u;
+    seqBytes[0x8e60 + 0] = 1u;
+    seqBytes[0x8e60 + 1] = 0u;
+    seqBytes[0x8e60 + 2] = 1u;
+    seqBytes[0x8e80] = 1u;    /* sps_temporal_mvp_enabled_flag */
+    seqBytes[0x8e81] = 1u;    /* strong_intra_smoothing_enabled_flag */
+    assert(garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.flags.long_term_ref_pics_present_flag == 1);
+    assert(decoded.sps.num_long_term_ref_pics_sps == 3);
+    assert(decoded.sps.pLongTermRefPicsSps != NULL);
+    assert(decoded.sps.pLongTermRefPicsSps->lt_ref_pic_poc_lsb_sps[0] == 0u &&
+           decoded.sps.pLongTermRefPicsSps->lt_ref_pic_poc_lsb_sps[1] == 17u &&
+           decoded.sps.pLongTermRefPicsSps->lt_ref_pic_poc_lsb_sps[2] == 255u);
+    assert(decoded.sps.pLongTermRefPicsSps->used_by_curr_pic_lt_sps_flag == (1u | (1u << 2)));
+    assert(decoded.sps.flags.sps_temporal_mvp_enabled_flag == 1 &&
+           decoded.sps.flags.strong_intra_smoothing_enabled_flag == 1);
+
+    /* Present flag with 0 SPS LTR entries (inline slice LTRs only) is legal. */
+    sequence[0x8ddc / 4] = 0u;
+    assert(garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.flags.long_term_ref_pics_present_flag == 1 &&
+           decoded.sps.num_long_term_ref_pics_sps == 0);
+
+    /* Max 32 LTR entries with 16-bit POC LSB (log2_max_poc_lsb_minus4 == 12). */
+    sequence[0xe34 / 4] = 12u;
+    sequence[0x8ddc / 4] = 32u;
+    for (unsigned i = 0; i < 32u; ++i) {
+        sequence[0x8de0 / 4 + i] = (i == 31u) ? 65535u : (i * 100u);
+        seqBytes[0x8e60 + i] = (uint8_t)(i & 1u);
+    }
+    assert(garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.num_long_term_ref_pics_sps == 32 &&
+           decoded.sps.pLongTermRefPicsSps->lt_ref_pic_poc_lsb_sps[31] == 65535u &&
+           decoded.sps.pLongTermRefPicsSps->used_by_curr_pic_lt_sps_flag == 0xAAAAAAAAu);
+
+    /* Fail closed: count > 32. */
+    sequence[0x8ddc / 4] = 33u;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+
+    /* Fail closed: POC LSB >= (1u << bits). */
+    sequence[0xe34 / 4] = 4u; /* bits = 8, limit = 256 */
+    sequence[0x8ddc / 4] = 2u;
+    sequence[0x8de0 / 4 + 0] = 42u;
+    sequence[0x8de0 / 4 + 1] = 256u;
+    seqBytes[0x8e60 + 0] = 0u;
+    seqBytes[0x8e60 + 1] = 1u;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+
+    /* Fail closed: log2_max_pic_order_cnt_lsb_minus4 > 12 and non-boolean LTR flags. */
+    sequence[0x8de0 / 4 + 1] = 255u;
+    sequence[0xe34 / 4] = 13u;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    sequence[0xe34 / 4] = 4u;
+    seqBytes[0x8e60 + 1] = 2u;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    seqBytes[0x8e60 + 1] = 1u;
+    seqBytes[0x8dd8] = 2u;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+
+    /* Fail closed: inconsistent ST-RPS count. */
+    seqBytes[0x8dd8] = 0u;
     sequence[0x2b34 / 4] = 3;
     assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
 }

@@ -2,6 +2,21 @@
 #include "../garnet-vt/garnet_vt_rbsp_writer.h"
 
 /* Offsets are relative to AppleGVA's active sequence and picture parameter records. */
+enum {
+    hevcSpsRecordBytes       = 0x8e82u,
+    hevcSpsPocLsbMinus4Off   = 0x0e34u,
+    hevcSpsLtrPresentFlagOff = 0x8dd8u,
+    hevcSpsLtrCountOff       = 0x8ddcu,
+    hevcSpsLtrPocLsbOff      = 0x8de0u,
+    hevcSpsLtrUsedFlagOff    = 0x8e60u,
+    hevcSpsMaxLtrPics        = 32u,
+};
+
+_Static_assert(hevcSpsLtrPocLsbOff + hevcSpsMaxLtrPics * sizeof(uint32_t) == hevcSpsLtrUsedFlagOff,
+               "HEVC LTR POC LSB table must meet used_by_curr_pic_lt_sps_flag");
+_Static_assert(hevcSpsLtrUsedFlagOff + hevcSpsMaxLtrPics <= hevcSpsRecordBytes,
+               "HEVC LTR tables must fit inside AppleGVA SPS record");
+
 static uint32_t word(const uint8_t *record, size_t offset) {
     uint32_t result;
     memcpy(&result, record + offset, sizeof(result));
@@ -49,6 +64,27 @@ static bool short_term_sets(struct vcn5_rbsp_writer *w, const uint8_t *sps) {
     return true;
 }
 
+static bool long_term_sets(struct vcn5_rbsp_writer *w, const uint8_t *sps) {
+    const uint8_t present = sps[hevcSpsLtrPresentFlagOff];
+    if (present > 1u) return false;
+    rw_put_bits(w, present, 1);
+    if (!present) return true;
+    const uint32_t pocLsbMinus4 = word(sps, hevcSpsPocLsbMinus4Off);
+    const uint32_t count = word(sps, hevcSpsLtrCountOff);
+    if (pocLsbMinus4 > 12u || count > hevcSpsMaxLtrPics) return false;
+    const uint32_t bits = pocLsbMinus4 + 4u;
+    const uint32_t limit = 1u << bits;
+    rw_put_ue(w, count);
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t pocLsb = word(sps, hevcSpsLtrPocLsbOff + i * sizeof(uint32_t));
+        const uint8_t used = sps[hevcSpsLtrUsedFlagOff + i];
+        if (pocLsb >= limit || used > 1u) return false;
+        rw_put_bits(w, pocLsb, bits);
+        rw_put_bits(w, used, 1);
+    }
+    return true;
+}
+
 static size_t emit(struct vcn5_rbsp_writer *w, uint8_t type, struct garnet_avd_headers *out, size_t offset) {
     const uint8_t header[] = {(uint8_t)(type << 1), 1};
     rw_trailing_bits(w);
@@ -58,7 +94,7 @@ static size_t emit(struct vcn5_rbsp_writer *w, uint8_t type, struct garnet_avd_h
 bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, uint32_t depth,
                              struct garnet_avd_headers *out) {
     const void *seq, *pic;
-    uint8_t s[0x8e82], p[0x19e5];
+    uint8_t s[hevcSpsRecordBytes], p[0x19e5];
     if (!garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF, &seq, sizeof(seq)) ||
         !garnet_avd_safe_read_at(cp, GARNET_AVD_HEVC_DEC_PPS_OFF, &pic, sizeof(pic)) ||
         !garnet_avd_safe_read(seq, s, sizeof(s)) || !garnet_avd_safe_read(pic, p, sizeof(p))) return false;
@@ -68,8 +104,9 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
     if (layers > 6 || vps > 15 || sps > 15 || word(p, 0) > 63 || word(p, 4) != sps ||
         (profileId != 1 && profileId != 2) || word(s, 0xe08) != 1 || s[0xe0c] ||
         lumaDepth != word(s, 0xe30) || (lumaDepth != 0 && lumaDepth != 2) || depth != 8 + lumaDepth ||
+        word(s, hevcSpsPocLsbMinus4Off) > 12u ||
         width != word(s, 0xe10) || height != word(s, 0xe14) || s[0x1154] || p[0xfc] || s[0x2a36] ||
-        s[0x8dd8] || word(p, 0x38) > 19 || word(p, 0x3c) > 21) return false;
+        word(p, 0x38) > 19 || word(p, 0x3c) > 21) return false;
 
     uint8_t rbsp[4096];
     struct vcn5_rbsp_writer w;
@@ -111,7 +148,7 @@ bool garnet_avd_hevc_headers(const void *cp, uint32_t width, uint32_t height, ui
     rw_put_bits(&w, s[0x2a35], 1);
     rw_put_bits(&w, 0, 1); /* pcm_enabled_flag */
     if (!short_term_sets(&w, s)) return false;
-    rw_put_bits(&w, 0, 1); /* long_term_ref_pics_present_flag */
+    if (!long_term_sets(&w, s)) return false;
     rw_put_bits(&w, s[0x8e80], 1);
     rw_put_bits(&w, s[0x8e81], 1);
     rw_put_bits(&w, 0, 2); /* VUI and SPS extensions */
