@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -278,6 +280,82 @@ class SyncVersionTests(unittest.TestCase):
         for bad in bad_cases:
             with self.assertRaises(sv.VersionError):
                 sv.validate_version_data(bad)
+
+    def test_check_with_print_json_emits_pure_stdout_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_fixture_repo(root, BASE_VER)
+            sha = "a" * 40
+
+            # --check --print-json (with pending bundle notes) must emit only valid JSON on stdout.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SYNC_SCRIPT),
+                    "--repo-root",
+                    str(root),
+                    "--git-sha",
+                    sha,
+                    "--check",
+                    "--ce-stamp",
+                    "20261218",
+                    "--print-json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["semver_str"], "0.3.0")
+            self.assertEqual(parsed["display_version"], "0.3.0-ce.20261218.aaaaaaa")
+            self.assertEqual(parsed["abi"]["m2vrt_abi"], 2)
+            self.assertIn("sync-version.py: NOTE:", proc.stderr)
+            self.assertIn("sync-version.py: PASS (", proc.stderr)
+
+            # --generate --sync-plists --check --print-json must also keep stdout pure JSON.
+            proc_sync = subprocess.run(
+                [
+                    sys.executable,
+                    str(SYNC_SCRIPT),
+                    "--repo-root",
+                    str(root),
+                    "--git-sha",
+                    sha,
+                    "--generate",
+                    "--sync-plists",
+                    "--check",
+                    "--strict-bundles",
+                    "--print-json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_sync.returncode, 0, proc_sync.stderr)
+            parsed_sync = json.loads(proc_sync.stdout)
+            self.assertEqual(parsed_sync["semver_str"], "0.3.0")
+            self.assertIn("sync-version.py: synced ", proc_sync.stderr)
+            self.assertIn("sync-version.py: PASS (", proc_sync.stderr)
+
+            # Without --print-json, --check status remains on stdout.
+            proc_plain = subprocess.run(
+                [
+                    sys.executable,
+                    str(SYNC_SCRIPT),
+                    "--repo-root",
+                    str(root),
+                    "--git-sha",
+                    sha,
+                    "--check",
+                    "--strict-bundles",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_plain.returncode, 0, proc_plain.stderr)
+            self.assertIn("sync-version.py: PASS (", proc_plain.stdout)
 
 
 if __name__ == "__main__":

@@ -572,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
+    status_stream = sys.stderr if args.print_json else sys.stdout
+
     if args.generate:
         if args.out_header:
             args.out_header.parent.mkdir(parents=True, exist_ok=True)
@@ -581,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out_swift.write_text(render_swift_file(meta), encoding="utf-8")
         if args.sync_plists:
             updated = sync_plists(repo_root, meta)
-            print(f"sync-version.py: synced {len(updated)} file(s)")
+            print(f"sync-version.py: synced {len(updated)} file(s)", file=status_stream)
 
     if args.check:
         errors: list[str] = []
@@ -598,11 +600,13 @@ def main(argv: list[str] | None = None) -> int:
         if bundle_notes:
             print(
                 f"sync-version.py: NOTE: {len(bundle_notes)} bundle plist(s) pending version alignment "
-                "(pass --strict-bundles after version cutover)"
+                "(pass --strict-bundles after version cutover)",
+                file=status_stream,
             )
         print(
             f"sync-version.py: PASS ({meta['display_version']}, channel={meta['channel']}, "
-            f"kext={meta['apple_kext_version']}, build={meta['bundle_build']}, uuid={meta['build_uuid']})"
+            f"kext={meta['apple_kext_version']}, build={meta['bundle_build']}, uuid={meta['build_uuid']})",
+            file=status_stream,
         )
 
     if args.print_json:
