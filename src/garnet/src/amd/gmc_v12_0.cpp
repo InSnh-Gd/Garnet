@@ -769,7 +769,7 @@ static IOLock *ensure_mmhub_invalidate_lock() {
 
 static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
                                  uint32_t req_reg, uint32_t req,
-                                 uint32_t ack_reg, uint32_t vmidBit) {
+                                 uint32_t ack_reg, uint32_t vmidMask) {
     IOLock *const lock = ensure_mmhub_invalidate_lock();
     if (!lock) return kIOReturnNoResources;
     IOLockLock(lock);
@@ -778,7 +778,7 @@ static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
     bool acked = false;
     if (acquired) {
         WREG32(dev, req_reg, req);
-        acked = poll_reg(dev, ack_reg, vmidBit, vmidBit, 100000u, &value) && value != 0xFFFFFFFFu;
+        acked = poll_reg(dev, ack_reg, vmidMask, vmidMask, 100000u, &value) && value != 0xFFFFFFFFu;
         WREG32(dev, sem_reg, 0u);
     }
     IOLockUnlock(lock);
@@ -794,21 +794,22 @@ static kern_return_t flush_mmhub(DeviceContext &dev, uint32_t sem_reg,
 // ---- TLB invalidation (engine 17, Switch 83 bounded spin-poll + fallback) ----
 
 kern_return_t
-gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
-                        const HubContext &hub, uint32_t vmid, uint32_t flush_type)
+gmc_flush_gpu_tlb_mask_awake(DeviceContext &dev, const GMCContext &gmc,
+                             const HubContext &hub, uint16_t vmid_mask, uint32_t flush_type)
 {
     const uint64_t call_start_us = tlb83_now_us(nullptr);
     (void)gmc;
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
-    if (vmid >= 16u || flush_type > 7u) return kIOReturnBadArgument;
+    if (vmid_mask == 0u || flush_type > 7u) return kIOReturnBadArgument;
 
     // Caller holds an outer ScopedGfxOffGuard before gTlbLock when hub is GC.
     if (hub.ip == IPBlock::GC && !dev.gfxoffAwakeForMmio()) {
         return kIOReturnNotReady;
     }
 
+    const uint32_t expected = static_cast<uint32_t>(vmid_mask);
     uint32_t req = 0u;
-    req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, 1u << vmid);
+    req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, PER_VMID_INVALIDATE_REQ, expected);
     req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, FLUSH_TYPE, flush_type & 0x7u);
     req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PTES, 1);
     req = REG_SET_FIELD(req, MMVM_INVALIDATE_ENG0_REQ, INVALIDATE_L2_PDE0, 1);
@@ -829,11 +830,10 @@ gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
         const uint32_t sem_reg =
             SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_invalidate_eng0_sem) +
             kFlushEng * hub.eng_distance;
-        return flush_mmhub(dev, sem_reg, req_reg, req, ack_reg, 1u << vmid);
+        return flush_mmhub(dev, sem_reg, req_reg, req, ack_reg, expected);
     }
 
     uint32_t value = 0u;
-    uint32_t expected = (1u << vmid);
     bool acked = false;
     if (__atomic_load_n(&gTlb83On, __ATOMIC_ACQUIRE) == RDNA4_TLB83_ON) {
         acked = tlb83_request_and_wait(dev, req_reg, req, ack_reg, expected, &value);
@@ -852,19 +852,40 @@ gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
     }
 
     if (!acked) {
-        GMC_LOG("flush_gpu_tlb: ack timeout (req=%#x ack=%#x ip=%u eng=%u) vmid=%u type=%u call_start_us=%llu elapsed_us=%llu (includes leaf-lock wait)",
+        GMC_LOG("flush_gpu_tlb: ack timeout (req=%#x ack=%#x ip=%u eng=%u) vmid_mask=%#x type=%u call_start_us=%llu elapsed_us=%llu (includes leaf-lock wait)",
                 (unsigned)req, (unsigned)value, (unsigned)hub.ip,
-                (unsigned)kFlushEng, (unsigned)vmid, (unsigned)flush_type,
+                (unsigned)kFlushEng, (unsigned)vmid_mask, (unsigned)flush_type,
                 (unsigned long long)call_start_us, (unsigned long long)elapsed_us);
         return kIOReturnTimeout;
     }
 
     if (rdna4_tlb83_ack_line(&gTlb83S))
-        GMC_LOG("flush_gpu_tlb(ip=%u vmid=%u type=%u): req=%#x acked call_start_us=%llu elapsed_us=%llu (includes leaf-lock wait)",
-                (unsigned)hub.ip, (unsigned)vmid, (unsigned)flush_type,
+        GMC_LOG("flush_gpu_tlb(ip=%u vmid_mask=%#x type=%u): req=%#x acked call_start_us=%llu elapsed_us=%llu (includes leaf-lock wait)",
+                (unsigned)hub.ip, (unsigned)vmid_mask, (unsigned)flush_type,
                 (unsigned)req, (unsigned long long)call_start_us, (unsigned long long)elapsed_us);
     dma_telemetry_note_tlb_flush();
     return kIOReturnSuccess;
+}
+
+kern_return_t
+gmc_flush_gpu_tlb_mask(DeviceContext &dev, const GMCContext &gmc,
+                       const HubContext &hub, uint16_t vmid_mask, uint32_t flush_type)
+{
+    if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
+    if (vmid_mask == 0u || flush_type > 7u) return kIOReturnBadArgument;
+
+    ScopedGfxOffGuard gfxGuard(dev, hub.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    return gmc_flush_gpu_tlb_mask_awake(dev, gmc, hub, vmid_mask, flush_type);
+}
+
+kern_return_t
+gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
+                        const HubContext &hub, uint32_t vmid, uint32_t flush_type)
+{
+    if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
+    if (vmid >= 16u || flush_type > 7u) return kIOReturnBadArgument;
+    return gmc_flush_gpu_tlb_mask_awake(dev, gmc, hub, static_cast<uint16_t>(1u << vmid), flush_type);
 }
 
 kern_return_t
@@ -873,10 +894,7 @@ gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
 {
     if (!hub.inited || !dev.ip.isResolved(hub.ip)) return kIOReturnNotReady;
     if (vmid >= 16u || flush_type > 7u) return kIOReturnBadArgument;
-
-    ScopedGfxOffGuard gfxGuard(dev, hub.ip == IPBlock::GC);
-    if (!gfxGuard.ok()) return gfxGuard.status();
-    return gmc_flush_gpu_tlb_awake(dev, gmc, hub, vmid, flush_type);
+    return gmc_flush_gpu_tlb_mask(dev, gmc, hub, static_cast<uint16_t>(1u << vmid), flush_type);
 }
 
 } // namespace amdgpu

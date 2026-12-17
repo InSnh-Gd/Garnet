@@ -675,16 +675,18 @@ IOReturn flush_mes_vmids() {
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*gCtx->dev);
-    IOReturn firstErr = kIOReturnSuccess;
-    for (uint32_t vmid = 1u; vmid <= 7u; ++vmid) {
-        if ((rdna4vmid::kMesGfxhubVmidMask & (1u << vmid)) == 0u) continue;
-        const kern_return_t kr = gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, vmid, 0u);
-        if (kr != kIOReturnSuccess) {
-            AMDGPU_LOG("native", "flush_mes_vmids(%u) FAILED kr=0x%x", vmid, kr);
-            if (firstErr == kIOReturnSuccess) firstErr = kr;
-        }
+    static_assert(rdna4vmid::kMesGfxhubVmidMask != 0u &&
+                  (rdna4vmid::kMesGfxhubVmidMask & ~0xFFFFu) == 0u,
+                  "kMesGfxhubVmidMask must fit in uint16_t VMID bitmask");
+    const kern_return_t kr = gmc_flush_gpu_tlb_mask_awake(
+        *gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub,
+        static_cast<uint16_t>(rdna4vmid::kMesGfxhubVmidMask), 0u);
+    if (kr != kIOReturnSuccess) {
+        AMDGPU_LOG("native", "flush_mes_vmids(mask=0x%x) FAILED kr=0x%x",
+                   (unsigned)rdna4vmid::kMesGfxhubVmidMask, kr);
+        return kr;
     }
-    return firstErr;
+    return kIOReturnSuccess;
 }
 
 IOReturn gart_write_ptes(uint64_t gartMc, const uint64_t *physPages, uint32_t pageCount) {
