@@ -3009,6 +3009,42 @@ static void test_issue18_sync_seed_wait_attach_and_source_pins(void) {
     free(surf_src);
 }
 
+static void test_webkit_small_bar_sync_and_full_bar_async_policy(void) {
+    /* WebKit / Chromium GPU helpers must never be forced onto unconditional
+     * drawn-first waitUntilScheduled sync (which would serialize Full-BAR ioaccel_vram). */
+    assert(!gm_cb_proc_requires_drawn_first_sched("com.apple.WebKit.GPU"));
+    assert(!gm_cb_proc_requires_drawn_first_sched(
+        "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"));
+    assert(!gm_cb_proc_requires_drawn_first_sched("Google Chrome Helper (GPU)"));
+    assert(!gm_cb_sync_wait_sched_policy("com.apple.WebKit.GPU", NULL));
+    assert(!gm_cb_sync_wait_sched_policy("Google Chrome Helper (GPU)", NULL));
+
+    /* Full-BAR (and timeline-published) pure ioaccel_vram IOSurface writes stay async. */
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        /*force_sync_env=*/false, /*has_ios_handoff=*/false,
+        /*schedule_after_publish=*/false, /*allow_ws_async_sched=*/false,
+        /*has_non_ioaccel_ios_write=*/false, /*has_ioaccel_writes=*/true,
+        /*ioaccel_shared_writes_published=*/true,
+        /*has_unsubmitted_event_segments=*/false, /*has_sched_handlers=*/false));
+
+    /* Small-BAR / fallback host_import IOSurface writes always wait for completion before
+     * waitUntilScheduled returns (both with _iosHandoff staging and without _iosHandoff,
+     * even if schedule_after_publish were false). */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, true, true, false, true, false, false, false, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, true, false, false, false, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, true, false, false, false, false));
+
+    /* Unpublished ioaccel_vram (e.g. missing/failed GPU timeline publish) and mixed
+     * ioaccel_vram + host_import CBs fail closed to completion wait. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, false, false, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, true, true, true, false, false));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -3035,6 +3071,7 @@ int main(void) {
     test_vs_cache_cross_wrapper_write_gen_and_gfx_att();
     test_submit_resync_att_fetch_view_and_memoryless_zero();
     test_issue18_sync_seed_wait_attach_and_source_pins();
+    test_webkit_small_bar_sync_and_full_bar_async_policy();
     printf("PASS test-core-surface-display\n");
     return 0;
 }
