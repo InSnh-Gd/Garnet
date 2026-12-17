@@ -8,6 +8,7 @@ import GarnetCore
 struct VulkanRoutingView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualDenyTarget: String = ""
+    @State private var manualOpenGLAllowTarget: String = ""
     @State private var manualOpenGLDenyTarget: String = ""
     @State private var showVulkanDetails: Bool = false
     @State private var showOpenGLDetails: Bool = false
@@ -268,6 +269,7 @@ struct VulkanRoutingView: View {
                 Section("OpenGL 4.6 (Zink)") {
                     let glEnabled = model.openglStatus?.enabled ?? false
                     let lwjglEnabled = model.openglStatus?.globalLWJGLEnabled ?? false
+                    let glMode = model.openglStatus?.routingMode ?? .whitelist
 
                     Toggle(
                         "Enable OpenGL 4.6 (Zink)",
@@ -277,6 +279,23 @@ struct VulkanRoutingView: View {
                         )
                     )
                     .disabled(model.isBusy)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Picker("Routing Mode", selection: Binding<OpenGLRoutingMode>(
+                            get: { glMode },
+                            set: { model.setOpenGLRoutingMode($0) }
+                        )) {
+                            Text("Whitelist (Recommended)").tag(OpenGLRoutingMode.whitelist)
+                            Text("Denylist (All Except Fallback)").tag(OpenGLRoutingMode.denylist)
+                        }
+                        .disabled(model.isBusy)
+
+                        Text(glMode == .whitelist
+                             ? "Only built-in defaults (Minecraft, Blender) and apps on the allowlist below use Zink OpenGL 4.6."
+                             : "All OpenGL apps use Zink OpenGL 4.6 unless listed in OpenGL 4.1 Fallback below.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
 
                     VStack(alignment: .leading, spacing: 2) {
                         Toggle(
@@ -341,6 +360,7 @@ struct VulkanRoutingView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             if let gl = model.openglStatus {
                                 HStack(spacing: 8) {
+                                    statusPill("GarnetZinkGLDriver", ok: gl.zinkBundleInstalled)
                                     statusPill("libEGL.1", ok: gl.eglInstalled)
                                     statusPill("Gallium Zink", ok: gl.galliumInstalled)
                                     statusPill("libGLESv2.2", ok: gl.glesv2Installed)
@@ -348,7 +368,7 @@ struct VulkanRoutingView: View {
                                     statusPill("GLFW 3.4", ok: gl.glfwInstalled)
                                     statusPill("Win64 WGL", ok: gl.win64WGLInstalled && gl.win64ManifestValid)
                                 }
-                                Text("LaunchAgent: \(gl.launchAgentInstalled ? "installed" : "not installed") · GARNET_GL_ZINK: \(gl.sessionEnv.garnetGLZink ?? "unset") · LWJGL tokens: \(gl.sessionEnv.hasGarnetLWJGLTokens ? "active" : "inactive")")
+                                Text("Mode: \(gl.routingMode.rawValue) · LaunchAgent: \(gl.launchAgentInstalled ? "installed" : "not installed") · GARNET_GL_ZINK: \(gl.sessionEnv.garnetGLZink ?? "unset") · LWJGL tokens: \(gl.sessionEnv.hasGarnetLWJGLTokens ? "active" : "inactive")")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -371,6 +391,72 @@ struct VulkanRoutingView: View {
                             .font(.caption)
                             .foregroundColor(model.openglActionFailed ? .red : .green)
                             .textSelection(.enabled)
+                    }
+                }
+
+                Section("OpenGL 4.6 Allowlist (Whitelist Mode)") {
+                    Text("Apps on this list use Zink OpenGL 4.6 when Whitelist mode is active. Built-in defaults stay active automatically.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    FileDropRow(
+                        systemImage: "checkmark.seal",
+                        message: "Drop an app here or choose one to use Zink OpenGL 4.6",
+                        buttonTitle: "Choose App…",
+                        disabled: model.isBusy,
+                        onPick: pickAppForOpenGLWhitelist,
+                        onDropURL: { model.addOpenGLWhitelistTarget($0.path) }
+                    )
+
+                    HStack {
+                        TextField("Bundle ID, app path, or executable name", text: $manualOpenGLAllowTarget)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Add App") {
+                            let value = manualOpenGLAllowTarget
+                            manualOpenGLAllowTarget = ""
+                            model.addOpenGLWhitelistTarget(value)
+                        }
+                        .disabled(model.isBusy || manualOpenGLAllowTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    let allowEntries = model.openglStatus?.whitelistEntries ?? []
+                    if allowEntries.isEmpty {
+                        Text("No apps on the OpenGL 4.6 allowlist.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(allowEntries) { entry in
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.displayLabel)
+                                        .fontWeight(.medium)
+                                    if !entry.executablePath.isEmpty {
+                                        Text(entry.executablePath)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer()
+                                if entry.addedAt == "built-in" {
+                                    Text("Built-in")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.14))
+                                        .foregroundColor(.secondary)
+                                        .cornerRadius(4)
+                                } else {
+                                    Button("Remove", role: .destructive) {
+                                        model.removeOpenGLWhitelistEntry(entry)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .controlSize(.small)
+                                    .disabled(model.isBusy)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -525,6 +611,18 @@ struct VulkanRoutingView: View {
             return "Uses Metal blit presentation for broad compatibility."
         case .vramShadow:
             return "Compatibility alias for Direct IOSurface presentation."
+        }
+    }
+
+    private func pickAppForOpenGLWhitelist() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowedContentTypes = [UTType.applicationBundle, UTType.unixExecutable]
+        panel.prompt = "Add App"
+        if panel.runModal() == .OK, let url = panel.url {
+            model.addOpenGLWhitelistTarget(url.path)
         }
     }
 

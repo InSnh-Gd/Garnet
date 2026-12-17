@@ -1010,6 +1010,12 @@ struct GarnetCLI {
         if p.experimentalAFMF || !p.afmfStrict {
             flags.append("afmf-strict=\(p.afmfStrict ? "on" : "off")")
         }
+        if let cap = AppColdCacheConfig.normalizeFpsCap(p.fpsCap) {
+            flags.append("fps-cap=\(cap)")
+        }
+        if p.gameMode == true {
+            flags.append("game-mode=on")
+        }
         if p.disableAsyncPrewarm { flags.append("no-async-prewarm=on") }
         if p.disableGPL { flags.append("no-gpl=on") }
         if p.disableDiskCache { flags.append("no-disk-cache=on") }
@@ -1044,6 +1050,12 @@ struct GarnetCLI {
                 print("Profile: \(formatProfileSummary(profile))")
                 print("  Display Name: \(profile.displayName)")
                 print("  Experimental AFMF: \(profile.experimentalAFMF ? "on" : "off") (adaptive guard: \(profile.afmfStrict ? "on" : "off"))")
+                if let cap = AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) {
+                    print("  Frame Rate Cap: \(cap) FPS")
+                }
+                if profile.gameMode == true {
+                    print("  Game Mode: on")
+                }
                 let overrides = AppColdCacheConfig.profileEnvironmentOverrides(for: profile, baseEnv: [:])
                 if overrides.isEmpty {
                     print("  Scoped overrides: none (default synchronous rendering)")
@@ -1247,7 +1259,7 @@ struct GarnetCLI {
           vt-run -- <command> [args...]
           app-profile list [--store <path>] [--json]
           app-profile show <app-or-id> [--store <path>] [--json]
-          app-profile set <app-or-id> [--async-pso=on|off] [--afmf=on|off] [--afmf-strict=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
+          app-profile set <app-or-id> [--async-pso=on|off] [--afmf=on|off] [--afmf-strict=on|off] [--fps-cap=<N|off>] [--game-mode=on|off] [--no-async-prewarm=on|off] [--no-gpl=on|off] [--no-disk-cache=on|off] [--store <path>] [--json]
           app-profile remove <app-or-id> [--store <path>] [--json]
           launch [--async-pso] [--store <path>] [--dry-run] [--json] <app-or-bundle-id> [-- args...]
           denylist <list|add-app|add-bundle|add-proc|remove-bundle|remove-proc|clear|sync> [...]
@@ -1265,6 +1277,8 @@ struct GarnetCLI {
           opengl disable [--sysroot <dir>] [--json]
           opengl apply-session-env [--sysroot <dir>] [--json]
           opengl global-lwjgl <on|off> [--sysroot <dir>] [--json]
+          opengl mode <whitelist|denylist> [--scope system|user|merged] [--sysroot <dir>] [--json]
+          opengl allow <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
           opengl deny <add|remove|list> [target] [--scope system|user|merged] [--sysroot <dir>] [--json]
           opengl minecraft-args [--json]
           opengl test [--onscreen] [--sysroot <dir>] [--json]

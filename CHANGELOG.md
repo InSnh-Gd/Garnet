@@ -7,12 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased] (cutting-edge -> v0.3.0-alpha.0)
 
 ### Added
-- **Kernel and display**:
-  - Added UTCL2 fault diagnostics, VRR pacing helpers, and multi-GPU instance-table infrastructure.
-  - Gated MES UMQ initialization behind opt-in `garnet-mes-umq=1` boot-arg while hardening bring-up paths.
-- **Metal, MetalFX, and build optimizations**:
-  - Added opt-in native PM4 fast-paths (`GARNET_NATIVE_PM4=1`), AIR pattern fast-path, modern graphics pipeline/hotpath wiring, and the public MetalFX plugin SDK (`sdk/include/garnet_plugin_v1.h`, `garnet_framegen_v1.h`).
-  - Added x86-64-v3 / ThinLTO / PGO build optimization tooling with `GARNET_OPT_BASELINE=1` fallback.
+- **Direct Metal-to-Vulkan runtime (`libgarnet_m2vrt.dylib`)**: Cut over Metal shader translation and pipeline compilation to the consolidated `metal2vulkan` runtime, adding background pre-translation, per-resource hazard tracking, and per-app frame pacing controls (Frame Rate Cap and Game Mode) in `Garnet.app` and `garnetctl`.
+- **OpenGL 4.6 Zink whitelist routing and driver bundle**: Added `GarnetZinkGLDriver.bundle` and whitelist-first OpenGL 4.6 routing (with built-in Minecraft and Blender defaults) configurable in `Garnet.app` and `garnetctl opengl mode|allow`.
+- **Kernel VRAM slab allocator and IP dispatch**: Added a fast sub-page VRAM slab allocator, IP-block dispatch table, and safer WebKit `mmap` hook prologue handling in `Garnet.kext`.
+- **MetalFX temporal/spatial denoising and MLX WMMA**: Extended MetalFX provider routing with temporal and spatial denoising passes, expanded RDNA 4 WMMA matrix coverage for MLX/MPS workloads, and added VKD3D ray-tracing readiness verification.
+
+### Changed
+- **Zero-copy display pipeline unconditional**: Removed the legacy bounce-buffer copy path in the zero-copy display presentation pipeline.
+- **Version SSOT**: Bumped the `cutting-edge` channel to `0.3.0-alpha.0` (`kext=0.3.0d165`, `build=30000`).
 
 ## [0.2.7b1] - 2026-12-17
 

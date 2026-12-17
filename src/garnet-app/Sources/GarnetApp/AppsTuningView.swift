@@ -16,7 +16,7 @@ struct AppsTuningView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("App Tuning")
                         .font(.title2).bold()
-                    Text("Optional shader and frame generation settings for individual apps.")
+                    Text("Optional shader, frame pacing, and frame generation settings for individual apps.")
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 }
@@ -100,7 +100,7 @@ struct AppsTuningView: View {
                 }
             } message: {
                 if let target = pendingDeleteProfile {
-                    Text("This deletes the saved profile for \(target.displayName) (\(target.id)) and removes both its Async PSO and AFMF settings.")
+                    Text("This deletes the saved profile for \(target.displayName) (\(target.id)) and removes its Async PSO, AFMF, frame rate cap, and Game Mode settings.")
                 }
             }
         }
@@ -214,6 +214,39 @@ private struct AppTuningProfileRow: View {
                     .foregroundColor(.secondary)
             }
 
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 16) {
+                    Toggle("Game Mode", isOn: Binding(
+                        get: { profile.gameMode == true },
+                        set: { next in
+                            var updated = profile
+                            updated.gameMode = next ? true : nil
+                            onUpdate(updated)
+                        }
+                    ))
+                    .disabled(disabled)
+
+                    Picker("Frame Rate Cap", selection: Binding<Int>(
+                        get: { AppColdCacheConfig.normalizeFpsCap(profile.fpsCap) ?? 0 },
+                        set: { next in
+                            var updated = profile
+                            updated.fpsCap = next > 0 ? next : nil
+                            onUpdate(updated)
+                        }
+                    )) {
+                        Text("Unlimited").tag(0)
+                        ForEach(fpsCapOptions(current: profile.fpsCap), id: \.self) { cap in
+                            Text("\(cap) FPS").tag(cap)
+                        }
+                    }
+                    .frame(maxWidth: 230)
+                    .disabled(disabled)
+                }
+                Text("Game Mode prioritizes low-latency frame pacing. Frame Rate Cap limits Metal presentation to hold steady frame times.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             DisclosureGroup("Troubleshooting Overrides") {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle("Disable Async Prewarm", isOn: Binding(
@@ -248,5 +281,14 @@ private struct AppTuningProfileRow: View {
             .font(.caption)
         }
         .padding(.vertical, 4)
+    }
+
+    private func fpsCapOptions(current: Int?) -> [Int] {
+        var presets = [30, 60, 90, 120, 144, 160, 240]
+        if let cap = AppColdCacheConfig.normalizeFpsCap(current), !presets.contains(cap) {
+            presets.append(cap)
+            presets.sort()
+        }
+        return presets
     }
 }

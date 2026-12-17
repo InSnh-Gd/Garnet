@@ -1012,6 +1012,60 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func setOpenGLRoutingMode(_ mode: OpenGLRoutingMode) {
+        do {
+            _ = try OpenGLRoutingManager.setRoutingMode(mode, env: env)
+            openglActionFailed = false
+            openglActionMessage = mode == .whitelist
+                ? "OpenGL 4.6 Zink set to Whitelist mode (only listed apps use Zink)."
+                : "OpenGL 4.6 Zink set to Denylist mode (all OpenGL apps use Zink unless opted out)."
+            appendLog(openglActionMessage)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to update OpenGL routing mode: \(error)"
+            appendLog("ERROR [OpenGL Mode]: \(error)")
+        }
+    }
+
+    func addOpenGLWhitelistTarget(_ target: String) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        do {
+            let res = try OpenGLRoutingManager.addWhitelistTarget(clean, env: env)
+            openglActionFailed = false
+            openglActionMessage = "Added \(res.entry.displayLabel) to OpenGL 4.6 Zink allowlist."
+            appendLog(openglActionMessage)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to add OpenGL allowlist target: \(error)"
+            appendLog("ERROR [OpenGL Allowlist]: \(error)")
+        }
+    }
+
+    func removeOpenGLWhitelistEntry(_ entry: OpenGLDenylistEntry) {
+        do {
+            let target = !entry.bundleId.isEmpty ? entry.bundleId : (!entry.executablePath.isEmpty ? entry.executablePath : entry.basename)
+            var totalRemoved = 0
+            if let userRes = try? OpenGLRoutingManager.removeWhitelistTarget(target, scope: .user, env: env) {
+                totalRemoved += userRes.removed
+            }
+            if totalRemoved == 0 {
+                let sysRes = try OpenGLRoutingManager.removeWhitelistTarget(target, scope: .system, env: env)
+                totalRemoved += sysRes.removed
+            }
+            openglActionFailed = false
+            openglActionMessage = "Removed \(entry.displayLabel) from OpenGL 4.6 Zink allowlist (\(totalRemoved) entry removed)."
+            appendLog(openglActionMessage)
+            refreshAll()
+        } catch {
+            openglActionFailed = true
+            openglActionMessage = "Failed to remove OpenGL allowlist entry (system entries may require sudo garnetctl opengl allow remove): \(error)"
+            appendLog("ERROR [OpenGL Allowlist]: \(error)")
+        }
+    }
+
     func addOpenGLDenylistTarget(_ target: String) {
         let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }

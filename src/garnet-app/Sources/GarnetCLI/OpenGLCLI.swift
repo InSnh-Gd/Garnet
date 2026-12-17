@@ -7,7 +7,7 @@ extension GarnetCLI {
     static func cmdOpenGL(_ args: [String]) throws -> Int32 {
         guard let sub = args.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "opengl requires a subcommand: status | enable | disable | apply-session-env | global-lwjgl | deny | minecraft-args | test"
+                NSLocalizedDescriptionKey: "opengl requires a subcommand: status | enable | disable | apply-session-env | global-lwjgl | mode | allow | deny | minecraft-args | test"
             ])
         }
         let rest = Array(args.dropFirst())
@@ -22,6 +22,10 @@ extension GarnetCLI {
             return try cmdOpenGLApplySessionEnv(rest)
         case "global-lwjgl":
             return try cmdOpenGLGlobalLWJGL(rest)
+        case "mode":
+            return try cmdOpenGLMode(rest)
+        case "allow":
+            return try cmdOpenGLAllow(rest)
         case "deny":
             return try cmdOpenGLDeny(rest)
         case "minecraft-args":
@@ -52,12 +56,13 @@ extension GarnetCLI {
         if parsed.flags.contains("--json") {
             try emitJSON(st)
         } else {
-            print("OpenGL 4.6 Zink Runtime: \(st.enabled ? "enabled" : "disabled") (LaunchAgent: \(st.launchAgentInstalled ? "installed" : "not installed"))")
+            print("OpenGL 4.6 Zink Runtime: \(st.enabled ? "enabled" : "disabled") (mode: \(st.routingMode.rawValue), LaunchAgent: \(st.launchAgentInstalled ? "installed" : "not installed"))")
             print("Global LWJGL 3 Auto-Routing (JAVA_TOOL_OPTIONS): \(st.globalLWJGLEnabled ? "on" : "off")")
+            print("Zink GL Bundle (GarnetZinkGLDriver.bundle): \(st.zinkBundleInstalled ? "installed" : "missing")")
             print("Native Runtime Dylibs: EGL=\(st.eglInstalled ? "ok" : "missing"), GalliumZink=\(st.galliumInstalled ? "ok" : "missing"), GLESv2=\(st.glesv2Installed ? "ok" : "missing"), GLzink=\(st.glZinkShimInstalled ? "ok" : "missing"), GLFW=\(st.glfwInstalled ? "ok" : "missing")")
             print("Self-Test Binary: \(st.selfTestBinaryInstalled ? "installed" : "missing") | Win64 WGL Zink: \(st.win64WGLInstalled ? "installed" : "missing") (manifestValid=\(st.win64ManifestValid))")
             print("Session Env: GARNET_GL_ZINK=\(st.sessionEnv.garnetGLZink ?? "unset"), LWJGL_ACTIVE=\(st.sessionEnv.hasGarnetLWJGLTokens)")
-            print("OpenGL Denylist Entries: \(st.denylistEntries.count)")
+            print("OpenGL Allowlist Entries: \(st.whitelistEntries.count) | OpenGL Denylist Entries: \(st.denylistEntries.count)")
         }
         return 0
     }
@@ -114,6 +119,90 @@ extension GarnetCLI {
             print(res.message)
         }
         return 0
+    }
+
+    private static func cmdOpenGLMode(_ args: [String]) throws -> Int32 {
+        let parsed = try parse(args, valueFlags: ["--scope", "--sysroot"], boolFlags: ["--json"])
+        guard let raw = parsed.positional.first?.lowercased(),
+              let mode = OpenGLRoutingMode(rawValue: raw) else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "opengl mode requires <whitelist|denylist>"
+            ])
+        }
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let scope = try parseOpenGLDenylistScope(parsed.options["--scope"])
+        let cfg = try OpenGLRoutingManager.setRoutingMode(mode, scope: scope, env: env)
+        if parsed.flags.contains("--json") {
+            try emitJSON(cfg)
+        } else {
+            print("OpenGL 4.6 Zink routing mode set to \(cfg.mode.rawValue).")
+        }
+        return 0
+    }
+
+    private static func cmdOpenGLAllow(_ args: [String]) throws -> Int32 {
+        guard let action = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "opengl allow requires subcommand: add | remove | list"
+            ])
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--scope", "--sysroot"], boolFlags: ["--json"])
+        let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        let scope = try parseOpenGLDenylistScope(parsed.options["--scope"])
+
+        switch action {
+        case "list":
+            let entries = try OpenGLRoutingManager.loadWhitelist(scope: scope ?? .merged, includeBuiltIn: true, env: env)
+            if parsed.flags.contains("--json") {
+                try emitJSON(entries)
+            } else if entries.isEmpty {
+                print("No apps in Garnet OpenGL 4.6 Zink allowlist.")
+            } else {
+                for item in entries {
+                    let origin = (item.addedAt == "built-in") ? " [built-in]" : ""
+                    print("\(item.displayLabel)\(origin) | bundleId=\(item.bundleId) | basename=\(item.basename) | executablePath=\(item.executablePath)")
+                }
+            }
+            return 0
+        case "add":
+            guard let target = parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "opengl allow add requires <bundle-id-or-app-path>"
+                ])
+            }
+            let res = try OpenGLRoutingManager.addWhitelistTarget(target, scope: scope, env: env)
+            if parsed.flags.contains("--json") {
+                struct AddOut: Encodable {
+                    let entry: OpenGLDenylistEntry
+                    let entries: [OpenGLDenylistEntry]
+                }
+                try emitJSON(AddOut(entry: res.entry, entries: res.entries))
+            } else {
+                print("Added to OpenGL 4.6 Zink allowlist: \(res.entry.displayLabel)")
+            }
+            return 0
+        case "remove":
+            guard let target = parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "opengl allow remove requires <bundle-id-or-app-path>"
+                ])
+            }
+            let res = try OpenGLRoutingManager.removeWhitelistTarget(target, scope: scope, env: env)
+            if parsed.flags.contains("--json") {
+                struct RemoveOut: Encodable {
+                    let removed: Int
+                    let entries: [OpenGLDenylistEntry]
+                }
+                try emitJSON(RemoveOut(removed: res.removed, entries: res.entries))
+            } else {
+                print("Removed \(res.removed) matching OpenGL allowlist entry(ies) for \(target).")
+            }
+            return 0
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown opengl allow subcommand '\(action)' (expected add, remove, or list)"
+            ])
+        }
     }
 
     private static func cmdOpenGLDeny(_ args: [String]) throws -> Int32 {
