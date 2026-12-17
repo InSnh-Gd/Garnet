@@ -71,6 +71,131 @@ void test_vbl_timer_and_storm_guard() {
     expect(tripped, "VBL rate storm guard trips on runaway IRQ burst");
 }
 
+void test_offline_vbl_drain_lifecycle() {
+    using namespace rdna4vbl;
+
+    // 1. Offline transition with vblUsed && vblEnabled enters bounded software VBL drain
+    //    while keeping vbl_armed_for_flip strictly false (no VRAM flip can arm offline).
+    expect(vbl_armed_for_flip(true, true, true, true, true, /*online=*/true, /*stopping=*/false),
+           "online display with HW VBL is flip-armed before unplug");
+    OfflineVblDrain drain {};
+    expect(offline_drain_begin(drain, /*allowDrain=*/true, /*stopping=*/false,
+                               /*vblUsed=*/true, /*vblEnabled=*/true, /*hasCallback=*/true),
+           "offline unplug with active OS VBL enters bounded SW drain");
+    expect(drain.active && drain.remainingTicks == kOfflineVblDrainMaxTicks,
+           "offline drain starts with full bounded tick budget");
+    expect(!vbl_armed_for_flip(true, true, true, false, true, /*online=*/false, /*stopping=*/false),
+           "vbl_armed_for_flip stays false during offline SW VBL drain");
+    expect(!vbl_armed_for_flip(true, true, true, true, true, /*online=*/false, /*stopping=*/false),
+           "vbl_armed_for_flip stays false whenever online==false");
+
+    // 2. Drain ticks deliver 60 Hz callbacks until setInterruptState(false) clears drain immediately.
+    uint64_t nowNs = 1000000000ull;
+    uint64_t lastDispNs = nowNs - static_cast<uint64_t>(kOfflineVblDrainPeriodUs) * 1000ull;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const OfflineVblTickAction act =
+            offline_drain_on_timer(drain, false, true, true, true);
+        expect(act.dispatchCallback && act.rearmTimer && act.nextPeriodUs == kOfflineVblDrainPeriodUs,
+               "offline drain tick dispatches callback and rearms at 60 Hz");
+        expect(should_dispatch_vbl_edge(nowNs, lastDispNs, act.nextPeriodUs),
+               "60 Hz drain tick passes VBL edge debounce");
+        lastDispNs = nowNs;
+        nowNs += static_cast<uint64_t>(act.nextPeriodUs) * 1000ull;
+    }
+    expect(drain.remainingTicks == kOfflineVblDrainMaxTicks - 3u,
+           "3 drain ticks decrement remaining tick budget by 3");
+
+    // Sub-frame collision right after dispatch is suppressed by edge debounce.
+    expect(!should_dispatch_vbl_edge(lastDispNs + 1000000ull, lastDispNs, kOfflineVblDrainPeriodUs),
+           "1 ms sub-frame collision during drain is suppressed by edge debounce");
+
+    // setInterruptState(false) cancels drain immediately (both via explicit cancel and via vblEnabled=false).
+    const OfflineVblTickAction disabledAct =
+        offline_drain_on_timer(drain, false, true, /*vblEnabled=*/false, true);
+    expect(!disabledAct.dispatchCallback && !disabledAct.rearmTimer && !drain.active && drain.remainingTicks == 0u,
+           "setInterruptState(false) immediately cancels offline drain and stops rearm");
+
+    // 3. Explicit cancel on online transition resumes normal HW+SW VBL cleanly.
+    expect(offline_drain_begin(drain, true, false, true, true, true),
+           "re-enter drain for online-replug check");
+    (void)offline_drain_on_timer(drain, false, true, true, true);
+    offline_drain_cancel(drain);
+    expect(!drain.active && drain.remainingTicks == 0u,
+           "online transition cancels offline drain immediately");
+    expect(vbl_armed_for_flip(true, true, true, true, true, /*online=*/true, /*stopping=*/false),
+           "online transition resumes flip-armed HW+SW VBL");
+    const OfflineVblTickAction afterCancel = offline_drain_on_timer(drain, false, true, true, true);
+    expect(!afterCancel.dispatchCallback && !afterCancel.rearmTimer,
+           "cancelled drain emits zero further ticks");
+
+    // 4. Stopping / transition-blocked / unregister / null-callback cancel drain immediately.
+    expect(offline_drain_begin(drain, true, false, true, true, true), "arm drain for stopping check");
+    const OfflineVblTickAction stopAct = offline_drain_on_timer(drain, /*stopping=*/true, true, true, true);
+    expect(!stopAct.dispatchCallback && !stopAct.rearmTimer && !drain.active && drain.remainingTicks == 0u,
+           "stopping immediately cancels drain without dispatching callback");
+
+    expect(offline_drain_begin(drain, true, false, true, true, true), "arm drain for unregister check");
+    const OfflineVblTickAction unregAct = offline_drain_on_timer(drain, false, /*vblUsed=*/false, true, true);
+    expect(!unregAct.dispatchCallback && !unregAct.rearmTimer && !drain.active,
+           "unregistering VBL immediately cancels drain");
+
+    expect(offline_drain_begin(drain, true, false, true, true, true), "arm drain for null callback check");
+    const OfflineVblTickAction noCbAct = offline_drain_on_timer(drain, false, true, true, /*hasCallback=*/false);
+    expect(!noCbAct.dispatchCallback && !noCbAct.rearmTimer && !drain.active,
+           "missing callback immediately cancels drain");
+
+    // 5. Fail-closed begin guards: S3 (allowDrain=false), stopping, unregistered, disabled, no callback, zero budget.
+    expect(!offline_drain_begin(drain, /*allowDrain=*/false, false, true, true, true) && !drain.active,
+           "S3 / power-event quiesce (allowDrain=false) never starts offline drain");
+    expect(!offline_drain_begin(drain, true, /*stopping=*/true, true, true, true) && !drain.active,
+           "stopping prevents starting offline drain");
+    expect(!offline_drain_begin(drain, true, false, /*vblUsed=*/false, true, true) && !drain.active,
+           "unregistered VBL prevents starting offline drain");
+    expect(!offline_drain_begin(drain, true, false, true, /*vblEnabled=*/false, true) && !drain.active,
+           "idle disabled VBL prevents starting offline drain on quiesce");
+    expect(!offline_drain_begin(drain, true, false, true, true, /*hasCallback=*/false) && !drain.active,
+           "null VBL callback prevents starting offline drain");
+    expect(!offline_drain_begin(drain, true, false, true, true, true, /*maxTicks=*/0u) && !drain.active,
+           "zero tick budget fails closed");
+
+    // 6. Idle-before-unplug race: offline with vblEnabled=false stays idle, then late setInterruptState(1)
+    //    while offline arms bounded drain, delivers ticks, and setInterruptState(0) cancels immediately.
+    expect(!offline_drain_begin(drain, true, false, true, /*vblEnabled=*/false, true),
+           "idle unplug starts no timer");
+    expect(offline_drain_begin(drain, true, false, true, /*vblEnabled=*/true, true),
+           "late setInterruptState(1) while offline arms bounded drain");
+    const OfflineVblTickAction lateTick = offline_drain_on_timer(drain, false, true, true, true);
+    expect(lateTick.dispatchCallback && lateTick.rearmTimer,
+           "late offline enable delivers VBL callback to unblock finishTransactionQueue");
+    offline_drain_cancel(drain);
+    expect(!drain.active && drain.remainingTicks == 0u,
+           "subsequent setInterruptState(0) clears late offline drain");
+
+    // 7. Bounded drain budget expires cleanly (zero eternal background timer wakeups if OS never suspends).
+    expect(offline_drain_begin(drain, true, false, true, true, true), "arm full-budget drain");
+    uint32_t delivered = 0u;
+    uint32_t rearms = 0u;
+    for (uint32_t i = 0u; i < kOfflineVblDrainMaxTicks + 10u; ++i) {
+        const OfflineVblTickAction act = offline_drain_on_timer(drain, false, true, true, true);
+        if (act.dispatchCallback) ++delivered;
+        if (act.rearmTimer) ++rearms;
+    }
+    expect(delivered == kOfflineVblDrainMaxTicks,
+           "bounded drain delivers exactly kOfflineVblDrainMaxTicks callbacks");
+    expect(rearms == kOfflineVblDrainMaxTicks - 1u,
+           "final bounded drain tick does not rearm timer");
+    expect(!drain.active && drain.remainingTicks == 0u,
+           "bounded drain self-deactivates upon budget exhaustion");
+
+    // Single-tick budget boundary: 1 dispatch, 0 rearms, 2nd tick is no-op.
+    expect(offline_drain_begin(drain, true, false, true, true, true, 1u), "1-tick budget begins");
+    const OfflineVblTickAction one = offline_drain_on_timer(drain, false, true, true, true);
+    const OfflineVblTickAction two = offline_drain_on_timer(drain, false, true, true, true);
+    expect(one.dispatchCallback && !one.rearmTimer && !drain.active &&
+           !two.dispatchCallback && !two.rearmTimer,
+           "1-tick budget dispatches once and never rearms");
+}
+
 void test_uclk_and_fams2_policy() {
     // Multi-pipe / high-rate / forced-pin UCLK policy decisions.
     expect(rdna4pwr::uclk_force_pin(true, 1u), "garnet-uclk-pin=1 forces UCLK pinned");
@@ -143,6 +268,29 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
            "disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
     expect(rdna4dcn::resolve_hubp_from_optc_src_sel(4u, 0u) == 0xFFFFFFFFu,
            "out-of-range OTG rejected");
+
+    // 6. Offline / blanked VBL drain wiring in GarnetDisplayNub and PrimaryFb (no premature VBL kill,
+    //    no unguarded rdna4disp_notify_vbl(0xFFFFFFFFu) broadcast across sibling pipes).
+    const std::string nubSrc = garnet_test_ver::read_all(srcDir + "/GarnetDisplayNub.cpp");
+    expect(!nubSrc.empty(), "GarnetDisplayNub.cpp readable");
+    expect(nubSrc.find("rdna4vbl::offline_drain_begin(") != std::string::npos &&
+           nubSrc.find("rdna4vbl::offline_drain_on_timer(") != std::string::npos &&
+           nubSrc.find("rdna4vbl::offline_drain_cancel(") != std::string::npos,
+           "GarnetDisplayNub wires pure OfflineVblDrain begin/timer/cancel");
+    expect(nubSrc.find("/*allowOfflineDrain=*/doNotify") != std::string::npos,
+           "GarnetDisplayNub::quiesce enables offline VBL drain on HPD unplug (doNotify) and skips it on S3");
+    expect(nubSrc.find("__atomic_store_n(&fVblOtg, 0xFFFFFFFFu, __ATOMIC_RELEASE)") != std::string::npos,
+           "GarnetDisplayNub clears stale fVblOtg to 0xFFFFFFFFu on offline/teardown");
+    expect(nubSrc.find("if (notifyPipeVbl && notifyOtg < DCN41_NUM_PIPES)") != std::string::npos &&
+           nubSrc.find("rdna4disp_notify_vbl(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE))") == std::string::npos,
+           "GarnetDisplayNub guards rdna4disp_notify_vbl against offline/invalid OTG 0xFFFFFFFFu");
+    expect(fbAll.find("rdna4vbl::offline_drain_begin(") != std::string::npos &&
+           fbAll.find("rdna4vbl::offline_drain_on_timer(") != std::string::npos &&
+           fbAll.find("rdna4vbl::offline_drain_cancel(") != std::string::npos,
+           "PrimaryFb wires pure OfflineVblDrain begin/timer/cancel for DPMS blank transitions");
+    expect(fbAll.find("if (notifyPipeVbl && notifyOtg < DCN41_NUM_PIPES)") != std::string::npos &&
+           fbAll.find("rdna4disp_notify_vbl(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE))") == std::string::npos,
+           "PrimaryFb guards rdna4disp_notify_vbl against blanked/invalid OTG");
 }
 
 void test_display_pipe_plane_format_resolution() {
@@ -246,6 +394,7 @@ void test_primary_short_hpd_link_loss_and_port_swap() {
 int main(int argc, char **argv) {
     const std::string garnetDir = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : "..";
     test_vbl_timer_and_storm_guard();
+    test_offline_vbl_drain_lifecycle();
     test_uclk_and_fams2_policy();
     test_production_fb_and_ddc_contracts(garnetDir);
     test_display_pipe_plane_format_resolution();

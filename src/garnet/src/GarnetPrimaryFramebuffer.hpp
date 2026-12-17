@@ -294,7 +294,7 @@ private:
     void     onConnectReplayTimer();
     void     syncHardwareVbl(bool want, GarnetDriver *knownDriver = nullptr);
     void     syncHardwareHpd(bool want, GarnetDriver *knownDriver = nullptr);
-    void     scheduleVblTimerIfEnabled();
+    void     scheduleVblTimerIfEnabled(bool beginBlankDrain = false);
     void     armHardwareVblIfReady(GarnetDriver *driver);
     void     armHardwareHpdIfReady(GarnetDriver *driver);
     static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
@@ -455,6 +455,7 @@ private:
     bool                        fHpdPendingShort { false };
     bool                        fHpdSawDisconnect { false };
     rdna4vbl::RateStormGuard    fVblStorm       {};
+    rdna4vbl::OfflineVblDrain   fVblOfflineDrain {};
     rdna4vbl::RateStormGuard    fHpdStorm[rdna4hpd::kMaxHpdPins] {};
 
     // FAMS2 / DET / UCLK / Idle sleep assertion state

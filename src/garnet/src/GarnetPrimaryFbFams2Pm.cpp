@@ -1319,6 +1319,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
     garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
 
     syncHardwareVbl(false, driver);
+    scheduleVblTimerIfEnabled();
     vblDispatchDrain();
     syncHardwareHpd(false, driver);
 

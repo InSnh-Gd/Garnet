@@ -119,6 +119,63 @@ constexpr bool should_disarm_hw_vbl_on_state_toggle(bool online, bool stopping) 
 	return !online || stopping;
 }
 
+// Bounded software VBL drain for displays that transition offline or DPMS-blanked
+// while IOFramebuffer still has kIOFBVBLInterruptType enabled (e.g. WindowServer
+// draining IOAccelDisplayPipe::finishTransactionQueue() during HPD unplug suspend()).
+// 120 ticks at 60 Hz (~2.0 s) guarantees ample VBL edges to drain in-flight
+// transactions while preventing eternal idle timer wakeups if OS never calls
+// setInterruptState(0). vbl_armed_for_flip() stays false throughout so no VRAM
+// flips can arm against an offline or blanked pipe.
+constexpr uint32_t kOfflineVblDrainPeriodUs = 16667u;
+constexpr uint32_t kOfflineVblDrainMaxTicks = 120u;
+
+struct OfflineVblDrain {
+	bool     active         { false };
+	uint32_t remainingTicks { 0u };
+};
+
+inline void offline_drain_cancel(OfflineVblDrain &d) {
+	d.active = false;
+	d.remainingTicks = 0u;
+}
+
+inline bool offline_drain_begin(OfflineVblDrain &d, bool allowDrain, bool stopping,
+                                bool vblUsed, bool vblEnabled, bool hasCallback,
+                                uint32_t maxTicks = kOfflineVblDrainMaxTicks) {
+	if (!allowDrain || stopping || !vblUsed || !vblEnabled || !hasCallback || maxTicks == 0u) {
+		offline_drain_cancel(d);
+		return false;
+	}
+	d.active = true;
+	d.remainingTicks = maxTicks;
+	return true;
+}
+
+struct OfflineVblTickAction {
+	bool     dispatchCallback { false };
+	bool     rearmTimer       { false };
+	uint32_t nextPeriodUs     { kOfflineVblDrainPeriodUs };
+};
+
+inline OfflineVblTickAction offline_drain_on_timer(OfflineVblDrain &d, bool stopping,
+                                                   bool vblUsed, bool vblEnabled,
+                                                   bool hasCallback) {
+	OfflineVblTickAction act {};
+	if (!d.active || stopping || !vblUsed || !vblEnabled || !hasCallback || d.remainingTicks == 0u) {
+		offline_drain_cancel(d);
+		return act;
+	}
+	act.dispatchCallback = true;
+	--d.remainingTicks;
+	if (d.remainingTicks > 0u) {
+		act.rearmTimer = true;
+		act.nextPeriodUs = kOfflineVblDrainPeriodUs;
+	} else {
+		d.active = false;
+	}
+	return act;
+}
+
 constexpr uint32_t kMaxOtgPipes = 4u;
 constexpr uint32_t kAllOtgMask  = (1u << kMaxOtgPipes) - 1u;
 

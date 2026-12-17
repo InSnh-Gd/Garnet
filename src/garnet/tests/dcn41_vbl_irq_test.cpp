@@ -180,6 +180,32 @@ int main() {
 	expect(should_disarm_hw_vbl_on_state_toggle(true, true),
 	       "stopping setInterruptState(0) disarms hardware VBL");
 
+	// Bounded offline software VBL drain state machine (secondary unplug / DPMS blank queue drain).
+	OfflineVblDrain od {};
+	expect(!offline_drain_begin(od, false, false, true, true, true) && !od.active,
+	       "allowDrain=false does not start offline VBL drain");
+	expect(offline_drain_begin(od, true, false, true, true, true) &&
+	           od.active && od.remainingTicks == kOfflineVblDrainMaxTicks,
+	       "offline transition with active OS VBL starts bounded drain");
+	expect(!vbl_armed_for_flip(true, true, true, false, true, false, false),
+	       "offline drain keeps vbl_armed_for_flip false");
+	const OfflineVblTickAction t1 = offline_drain_on_timer(od, false, true, true, true);
+	expect(t1.dispatchCallback && t1.rearmTimer && t1.nextPeriodUs == kOfflineVblDrainPeriodUs &&
+	           od.remainingTicks == kOfflineVblDrainMaxTicks - 1u,
+	       "offline drain tick delivers callback and rearms at 60Hz");
+	offline_drain_cancel(od);
+	const OfflineVblTickAction tAfter = offline_drain_on_timer(od, false, true, true, true);
+	expect(!od.active && !tAfter.dispatchCallback && !tAfter.rearmTimer,
+	       "offline_drain_cancel halts drain immediately");
+	expect(offline_drain_begin(od, true, false, true, true, true, 2u), "2-tick drain starts");
+	const OfflineVblTickAction b1 = offline_drain_on_timer(od, false, true, true, true);
+	const OfflineVblTickAction b2 = offline_drain_on_timer(od, false, true, true, true);
+	const OfflineVblTickAction b3 = offline_drain_on_timer(od, false, true, true, true);
+	expect(b1.dispatchCallback && b1.rearmTimer &&
+	           b2.dispatchCallback && !b2.rearmTimer && !od.active &&
+	           !b3.dispatchCallback && !b3.rearmTimer,
+	       "bounded drain stops rearming on final tick and stays silent afterward");
+
 	std::printf("dcn41_vbl_irq_test: %d checks, %d failed\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }
