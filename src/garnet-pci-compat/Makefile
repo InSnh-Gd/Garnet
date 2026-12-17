@@ -87,9 +87,9 @@ LINK_FLAGS := \
 
 FORBIDDEN_UNDEF_RE := Garnet|garnet::|garnet_pci|RDNA4|rdna4|pcibarcompat|Lilu|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
 
-.PHONY: all test clean
+.PHONY: all check-kext-kpi test clean
 
-all: $(KEXT_DIR)
+all: $(KEXT_DIR) check-kext-kpi
 
 $(OBJ_DIR):
 	@mkdir -p $@
@@ -126,6 +126,9 @@ ifeq ($(SIGN),1)
 	codesign --force --sign - $@
 	@test -f $@/Contents/_CodeSignature/CodeResources
 endif
+
+check-kext-kpi: $(KEXT_EXEC)
+	@python3 ../../tools/ci/verify-kext-kpi.py --allow-local-text-relocs=0 --require-kmod-entry "$(KEXT_EXEC)"
 
 test:
 	@mkdir -p $(BUILD)

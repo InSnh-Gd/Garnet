@@ -97,9 +97,9 @@ LIBKMOD_CPP := $(wildcard $(KMOD_LIBDIR)/libkmodc++.a)
 
 FORBIDDEN_UNDEF_RE := Garnet|garnet|RDNA4|rdna4|amdgpu|Lilu|IOFramebuffer|IOGraphics|IOAccel|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
 
-.PHONY: all bootkc test check-mksdk check-version clean
+.PHONY: all bootkc test check-mksdk check-version check-kext-kpi clean
 
-all: check-mksdk check-version $(KEXT_DIR)
+all: check-mksdk check-version $(KEXT_DIR) check-kext-kpi
 
 bootkc:
 	$(MAKE) all GARNET_BOOTKC_LATEBIND=1
@@ -188,6 +188,9 @@ ifeq ($(SIGN),1)
 	@test -f "$@/Contents/_CodeSignature/CodeResources" || { echo "FAIL: missing CodeResources after codesign" >&2; exit 1; }
 endif
 	@echo "Built $@ (LATEBIND=$(GARNET_BOOTKC_LATEBIND), SIGN=$(SIGN))"
+
+check-kext-kpi: $(KEXT_EXEC)
+	@python3 ../../tools/ci/verify-kext-kpi.py --allow-local-text-relocs=0 --require-kmod-entry "$(KEXT_EXEC)"
 
 test:
 	$(MAKE) -C tests test
