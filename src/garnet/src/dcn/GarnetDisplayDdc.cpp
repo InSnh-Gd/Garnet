@@ -519,7 +519,7 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
         if (h.quiesce.is_stopping()) return false;
         if (kContinuous[i].param == rdna4ddc::kParamBrightness) {
             IOLockLock(lk);
-            const bool skipLockedHdrBr = h.ddc.hdr10Active && h.ddc.hdrBrightnessLocked;
+            const bool skipLockedHdrBr = h.ddc.is_hdr_physical_brightness_gated();
             IOLockUnlock(lk);
             if (skipLockedHdrBr) continue;
         }
@@ -1227,6 +1227,7 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
     h.interfaceId = ifaceId;
     h.ddc.reset_for_disconnect();
     h.ddc.hdrSliderBridgeEnabled = policy.hdrSliderEnabled;
+    h.ddc.hdrSliderBridgeForce = policy.hdrSliderForce;
     (void)h.ddc.sync_hdr_refwhite_slider(rdna4dcn::hdrRefWhiteEffectiveNits(cfg.headIndex),
                                          rdna4dcn::hdrRefWhiteSliderMaxNits(cfg.headIndex));
     h.pacing = {};
@@ -1308,13 +1309,14 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
         schedule_head_worker(h, 0u);
     }
 
-    DDCLOG("head %u attached (%s %s=%u id=%#llx nativeParams=%u edm=%u)",
+    DDCLOG("head %u attached (%s %s=%u id=%#llx nativeParams=%u edm=%u hdrSlider=%s)",
            cfg.headIndex, cfg.isDp ? "DP" : "HDMI",
            cfg.isDp ? "aux" : "ddc",
            cfg.isDp ? static_cast<unsigned>(cfg.auxInst) : static_cast<unsigned>(cfg.ddcLine),
            static_cast<unsigned long long>(ifaceId),
            policy.ddcParamHandlerEnabled ? 1u : 0u,
-           policy.edmCapabilityTag ? 1u : 0u);
+           policy.edmCapabilityTag ? 1u : 0u,
+           !policy.hdrSliderEnabled ? "off" : (policy.hdrSliderForce ? "force" : "auto"));
     return true;
 }
 
@@ -1539,11 +1541,12 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
     const uint32_t sliderMax = rdna4dcn::hdrRefWhiteSliderMaxNits(headIndex);
     bool wantProbe = false;
     bool wasBridged = false;
+    bool nowBridged = false;
     IOLockLock(lk);
     wasBridged = h.ddc.is_hdr_slider_bridged();
     const bool exitedHdr = h.ddc.set_hdr10_active(hdr10Active);
     if (hdr10Active) {
-        (void)h.ddc.sync_hdr_refwhite_slider(effNits, sliderMax);
+        nowBridged = h.ddc.sync_hdr_refwhite_slider(effNits, sliderMax);
     }
     if (exitedHdr && h.attached && !h.dpmsBlanked && !h.quiesce.is_stopping() &&
         h.policy.ddcParamHandlerEnabled) {
@@ -1555,9 +1558,10 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
 
     if (!hdr10Active) {
         rdna4dcn::hdrRefWhiteNoteSliderLocked(headIndex, false);
-        if (wasBridged && !h.quiesce.is_stopping()) {
-            publish_params_to_display(h, /*includeCapabilityTag=*/false, /*forceRepublish=*/true);
-        }
+    }
+    if ((wasBridged || nowBridged) && !h.quiesce.is_stopping()) {
+        publish_params_to_display(h, /*includeCapabilityTag=*/false,
+                                  /*forceRepublish=*/(wasBridged != nowBridged));
     }
     if (wantProbe) {
         schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);

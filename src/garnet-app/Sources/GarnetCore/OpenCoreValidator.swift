@@ -646,7 +646,12 @@ public enum OpenCoreValidator {
         public var vrrMode: Int
         public var hdmiFrlOptIn: Bool
         public var hdrRefWhiteNits: Int
-        public var hdrBrightnessSlider: Bool
+        public var hdrSliderMode: Int
+
+        public var hdrBrightnessSlider: Bool {
+            get { hdrSliderMode != 0 }
+            set { hdrSliderMode = newValue ? 1 : 0 }
+        }
 
         public init(
             hdrEnabled: Bool = true,
@@ -657,7 +662,7 @@ public enum OpenCoreValidator {
             vrrMode: Int = 1,
             hdmiFrlOptIn: Bool = true,
             hdrRefWhiteNits: Int = 0,
-            hdrBrightnessSlider: Bool = true
+            hdrSliderMode: Int = 1
         ) {
             self.hdrEnabled = hdrEnabled
             self.linkBpcCap = linkBpcCap
@@ -667,7 +672,7 @@ public enum OpenCoreValidator {
             self.vrrMode = vrrMode
             self.hdmiFrlOptIn = hdmiFrlOptIn
             self.hdrRefWhiteNits = hdrRefWhiteNits
-            self.hdrBrightnessSlider = hdrBrightnessSlider
+            self.hdrSliderMode = hdrSliderMode
         }
 
         private static func lastValue(in tokens: [String], prefix: String) -> String? {
@@ -702,7 +707,15 @@ public enum OpenCoreValidator {
             let refWhite = GarnetHdrRefWhiteControl.parseBootArgNits(
                 lastValue(in: ordered, prefix: "garnet-hdr-refwhite=")
             )
-            let hdrSliderOn = lastValue(in: ordered, prefix: "garnet-hdr-slider=") != "0"
+            let hdrSliderRaw = lastValue(in: ordered, prefix: "garnet-hdr-slider=")
+            let hdrSliderMode: Int
+            if hdrSliderRaw == "0" {
+                hdrSliderMode = 0
+            } else if hdrSliderRaw == "2" {
+                hdrSliderMode = 2
+            } else {
+                hdrSliderMode = 1
+            }
 
             return DisplayFeatureOptions(
                 hdrEnabled: !hdrAdvOff && !hdr10Off && !fb30Off && normBpc >= 10,
@@ -713,7 +726,7 @@ public enum OpenCoreValidator {
                 vrrMode: vrrMode,
                 hdmiFrlOptIn: frlOn,
                 hdrRefWhiteNits: refWhite,
-                hdrBrightnessSlider: hdrSliderOn
+                hdrSliderMode: hdrSliderMode
             )
         }
 
@@ -727,6 +740,9 @@ public enum OpenCoreValidator {
                 opts.vrrMode = 1
             }
             opts.hdrRefWhiteNits = GarnetHdrRefWhiteControl.normalizeBootArgNits(opts.hdrRefWhiteNits)
+            if opts.hdrSliderMode < 0 || opts.hdrSliderMode > 2 {
+                opts.hdrSliderMode = 1
+            }
             return opts
         }
 
@@ -758,8 +774,8 @@ public enum OpenCoreValidator {
             if r.hdrRefWhiteNits != 0 {
                 tokens.append("garnet-hdr-refwhite=\(r.hdrRefWhiteNits)")
             }
-            if !r.hdrBrightnessSlider {
-                tokens.append("garnet-hdr-slider=0")
+            if r.hdrSliderMode != 1 {
+                tokens.append("garnet-hdr-slider=\(r.hdrSliderMode)")
             }
             return tokens
         }

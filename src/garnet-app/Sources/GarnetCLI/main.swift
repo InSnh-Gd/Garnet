@@ -507,7 +507,10 @@ struct GarnetCLI {
                     ? "Auto (203 nits hardware bypass)"
                     : "\(show.hdrRefWhiteNits) nits"
                 print("  HDR SDR reference white:  \(rwLabel)")
-                print("  HDR brightness slider:    \(show.hdrBrightnessSlider ? "ON (default)" : "OFF (garnet-hdr-slider=0)")")
+                let sliderStr = show.hdrSliderMode == 0
+                    ? "OFF (garnet-hdr-slider=0)"
+                    : (show.hdrSliderMode == 2 ? "FORCE in HDR10 (garnet-hdr-slider=2)" : "AUTO (default, locked HDR10 only)")
+                print("  HDR brightness slider:    \(sliderStr)")
                 print("  Link color depth cap:     \(show.linkBpcCap) bpc")
                 print("  High-refresh synthesis:   \(show.highRefreshSynth ? "ON (default)" : "OFF")")
                 print("  HiDPI scaler:             \(show.hidpiScaler ? "ON (default)" : "OFF")")
@@ -521,7 +524,14 @@ struct GarnetCLI {
                     print("  Live driver HDR refwhite:")
                     for h in summaryHeads {
                         let modeStr = h.hdrActive ? (h.lutActive ? "HDR10 LUT" : "HDR10 bypass") : "SDR"
-                        let lockStr = h.sliderLocked ? " slider-bridged(max \(h.sliderMaxNits) nits)" : ""
+                        let lockStr: String
+                        if h.hdrActive && h.sliderLocked {
+                            lockStr = " slider-bridged(locked, max \(h.sliderMaxNits) nits)"
+                        } else if h.hdrActive && h.sliderForced {
+                            lockStr = " slider-bridged(forced, max \(h.sliderMaxNits) nits)"
+                        } else {
+                            lockStr = ""
+                        }
                         print("    Display \(h.displayIndex): \(h.effectiveNits) nits [\(h.source), \(modeStr), peak \(h.peakNits) nits\(lockStr)]")
                     }
                 } else if ioregHdr.available {
@@ -601,7 +611,15 @@ struct GarnetCLI {
                     opts.hdrRefWhiteNits = rw
                 }
                 if let sliderRaw = parsed.options["--hdr-slider"] {
-                    opts.hdrBrightnessSlider = try parseOnOff(sliderRaw, flag: "--hdr-slider")
+                    switch sliderRaw.lowercased() {
+                    case "off", "0", "false", "no": opts.hdrSliderMode = 0
+                    case "auto", "on", "1", "default", "true", "yes": opts.hdrSliderMode = 1
+                    case "force", "2": opts.hdrSliderMode = 2
+                    default:
+                        throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid --hdr-slider '\(sliderRaw)' (expected off, auto, or force)"
+                        ])
+                    }
                 }
                 configResult = try OpenCoreValidator.setDisplayOptions(targetURL: targetURL, displayOptions: opts)
             }
@@ -1334,7 +1352,7 @@ struct GarnetCLI {
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           multi-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             Toggle automatic DP / HDMI multi-display for up to 4 displays (enabled by default; sets garnet-multi-display=0 to disable, reboot required; alias: dual-display).
-          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--hdr-refwhite <80..1000|auto>] [--hdr-slider on|off] [--live] [--display <0..3|all>] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
+          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--hdr-refwhite <80..1000|auto>] [--hdr-slider off|auto|force] [--live] [--display <0..3|all>] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
             Inspect or update display, high-refresh, HiDPI, and HDR10 options (pass --live with --hdr-refwhite to update active HDR10 displays immediately without rebooting).
           display-rotate <status|list|set> [<0|90|180|270>] [--display <index|0xHEX|main>] [--json]
             Inspect online displays or rotate a display (0, 90, 180, or 270 degrees) via IOKit framebuffer transform.

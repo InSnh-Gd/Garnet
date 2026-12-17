@@ -32,9 +32,29 @@ constexpr uint32_t boot_arg_refwhite_nits(bool present, uint32_t rawVal) {
     return rawVal;
 }
 
-// Boot-arg `garnet-hdr-slider=<0|1>`: default ON unless explicitly disabled with 0.
+// Boot-arg `garnet-hdr-slider=<0|1|2>`:
+//   0 = disabled (kill-switch)
+//   1 / absent = auto (bridge ONLY when hdr10Active && hdrBrightnessLocked; default)
+//   2 = force (always bridge in HDR10 even if VCP 0x10 is unlocked; SDR DDC stays isolated)
+constexpr uint32_t boot_arg_hdr_slider_mode(bool present, uint32_t rawVal) {
+    if (!present) {
+        return RDNA4_HDR_SLIDER_MODE_AUTO;
+    }
+    if (rawVal == RDNA4_HDR_SLIDER_MODE_OFF) {
+        return RDNA4_HDR_SLIDER_MODE_OFF;
+    }
+    if (rawVal == RDNA4_HDR_SLIDER_MODE_FORCE) {
+        return RDNA4_HDR_SLIDER_MODE_FORCE;
+    }
+    return RDNA4_HDR_SLIDER_MODE_AUTO;
+}
+
 constexpr bool boot_arg_hdr_slider_enabled(bool present, uint32_t rawVal) {
-    return !(present && rawVal == 0u);
+    return boot_arg_hdr_slider_mode(present, rawVal) != RDNA4_HDR_SLIDER_MODE_OFF;
+}
+
+constexpr bool boot_arg_hdr_slider_forced(bool present, uint32_t rawVal) {
+    return boot_arg_hdr_slider_mode(present, rawVal) == RDNA4_HDR_SLIDER_MODE_FORCE;
 }
 
 // Strict UserClient validation: accept ABI v1/v8, zero reserved flags, valid display target,
@@ -166,12 +186,23 @@ struct HeadPolicy {
 
 struct PolicyTable {
     uint32_t bootArgNits = 0u; // 0 = unset, else [80..1000]
-    bool sliderAllowed = true;
+    uint32_t sliderMode = RDNA4_HDR_SLIDER_MODE_AUTO;
     HeadPolicy heads[kMaxHeads] {};
 
-    void configure_boot(uint32_t bootNits, bool allowSlider) {
+    bool slider_allowed() const {
+        return sliderMode != RDNA4_HDR_SLIDER_MODE_OFF;
+    }
+
+    bool slider_forced() const {
+        return sliderMode == RDNA4_HDR_SLIDER_MODE_FORCE;
+    }
+
+    void configure_boot(uint32_t bootNits, uint32_t mode) {
         bootArgNits = (bootNits == 0u) ? 0u : dcn41_hdr_refwhite_clamp(bootNits);
-        sliderAllowed = allowSlider;
+        sliderMode = (mode == RDNA4_HDR_SLIDER_MODE_OFF)
+                         ? RDNA4_HDR_SLIDER_MODE_OFF
+                         : ((mode == RDNA4_HDR_SLIDER_MODE_FORCE) ? RDNA4_HDR_SLIDER_MODE_FORCE
+                                                                  : RDNA4_HDR_SLIDER_MODE_AUTO);
         for (uint32_t i = 0u; i < kMaxHeads; ++i) {
             if (!heads[i].hasLiveOverride) {
                 heads[i].source = (bootArgNits != 0u) ? RDNA4_HDR_REFWHITE_SRC_BOOTARG
@@ -266,7 +297,7 @@ struct PolicyTable {
         if (!out) return;
         out->version = RDNA4_HDR_REFWHITE_ABI_VERSION;
         out->boot_arg_nits = bootArgNits;
-        out->slider_allowed = sliderAllowed ? 1u : 0u;
+        out->slider_allowed = sliderMode;
         out->head_count = kMaxHeads;
         for (uint32_t i = 0u; i < kMaxHeads; ++i) {
             const HeadPolicy &h = heads[i];
@@ -285,7 +316,8 @@ struct PolicyTable {
                                                     : RDNA4_HDR_REFWHITE_SRC_DEFAULT);
             uint32_t flags = 0u;
             if (h.hdrActive) flags |= RDNA4_HDR_REFWHITE_FLAG_HDR_ACTIVE;
-            if (sliderAllowed) flags |= RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED;
+            if (sliderMode != RDNA4_HDR_SLIDER_MODE_OFF) flags |= RDNA4_HDR_REFWHITE_FLAG_SLIDER_ENABLED;
+            if (sliderMode == RDNA4_HDR_SLIDER_MODE_FORCE) flags |= RDNA4_HDR_REFWHITE_FLAG_SLIDER_FORCED;
             if (h.sliderLocked) flags |= RDNA4_HDR_REFWHITE_FLAG_SLIDER_LOCKED;
             if (h.online) flags |= RDNA4_HDR_REFWHITE_FLAG_ONLINE;
             if (h.hdrActive && eff != DCN41_HDR_REFWHITE_DEFAULT_NITS) {
