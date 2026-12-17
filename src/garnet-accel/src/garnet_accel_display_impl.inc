@@ -81,6 +81,7 @@ void GarnetFramebuffer::syncDisplayProperties() {
         fAllow30Bit = false;
         removeProperty(kIOFBTimingRangeKey);
         removeProperty(kIOFBScalerInfoKey);
+        removeProperty("IOFBProbeOptions");
         removeProperty(kIOFBDetailedTimingsKey);
         removeProperty("DDC,EDID");
         fSyncedPropsGen = fState.generation;
@@ -107,8 +108,16 @@ void GarnetFramebuffer::syncDisplayProperties() {
                 setProperty(kIOFBScalerInfoKey, d);
                 d->release();
             }
+            const uint32_t probeOpts =
+                garnetaccel::fb_probe_options_for_scaler(props.hasScaler, props.scalerInfo);
+            if (probeOpts != 0u) {
+                setProperty("IOFBProbeOptions", static_cast<uint64_t>(probeOpts), 32);
+            } else {
+                removeProperty("IOFBProbeOptions");
+            }
         } else {
             removeProperty(kIOFBScalerInfoKey);
+            removeProperty("IOFBProbeOptions");
         }
         if (props.edidLen >= 128u && props.edidLen <= sizeof(props.edid)) {
             if (OSData *d = OSData::withBytes(props.edid, props.edidLen)) {

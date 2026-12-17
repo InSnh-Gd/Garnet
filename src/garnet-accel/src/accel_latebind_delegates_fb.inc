@@ -43,6 +43,7 @@ void late_fb_sync_display_properties(IOService *svc, LateFbExtra *fe) {
         fe->fAllow30Bit = false;
         svc->removeProperty(kIOFBTimingRangeKey);
         svc->removeProperty(kIOFBScalerInfoKey);
+        svc->removeProperty("IOFBProbeOptions");
         svc->removeProperty(kIOFBDetailedTimingsKey);
         svc->removeProperty("DDC,EDID");
         fe->fSyncedPropsGen = fe->fState.generation;
@@ -69,8 +70,16 @@ void late_fb_sync_display_properties(IOService *svc, LateFbExtra *fe) {
                 svc->setProperty(kIOFBScalerInfoKey, d);
                 d->release();
             }
+            const uint32_t probeOpts =
+                garnetaccel::fb_probe_options_for_scaler(props.hasScaler, props.scalerInfo);
+            if (probeOpts != 0u) {
+                svc->setProperty("IOFBProbeOptions", static_cast<uint64_t>(probeOpts), 32);
+            } else {
+                svc->removeProperty("IOFBProbeOptions");
+            }
         } else {
             svc->removeProperty(kIOFBScalerInfoKey);
+            svc->removeProperty("IOFBProbeOptions");
         }
         if (props.edidLen >= 128u && props.edidLen <= sizeof(props.edid)) {
             if (OSData *d = OSData::withBytes(props.edid, props.edidLen)) {

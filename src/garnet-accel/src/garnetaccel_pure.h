@@ -578,6 +578,19 @@ constexpr bool fb_rotate_flags_valid(uint32_t flags) {
     return flags == 0x00u || flags == 0x30u || flags == 0x60u || flags == 0x50u;
 }
 
+constexpr uint32_t kFbProbeOptionSetTransform = 0x00000400u; // kIOFBSetTransform (IOFBProbeOptions bit 10)
+constexpr uint32_t kFbScalerFeatureRotate     = 0x00000020u; // kIOScaleCanRotate
+
+constexpr uint32_t fb_probe_options_for_scaler(uint32_t hasScaler, const uint8_t scalerInfo[48]) {
+    if (hasScaler == 0u || !scalerInfo) return 0u;
+    const uint32_t features =
+        static_cast<uint32_t>(scalerInfo[16]) |
+        (static_cast<uint32_t>(scalerInfo[17]) << 8u) |
+        (static_cast<uint32_t>(scalerInfo[18]) << 16u) |
+        (static_cast<uint32_t>(scalerInfo[19]) << 24u);
+    return ((features & kFbScalerFeatureRotate) != 0u) ? kFbProbeOptionSetTransform : 0u;
+}
+
 constexpr bool fb_attr_forwards_to_nub(uint32_t attr) {
     return attr == kFbAttrVrr || attr == kFbAttrTransform || attr == kFbAttrHdrMeta;
 }

@@ -883,6 +883,25 @@ void test_secondary_vrr_rotation_and_hdrm_parity() {
           !fb_rotate_flags_valid(0x40u) && !fb_rotate_flags_valid(0x70u) &&
           !fb_rotate_flags_valid(0x80u));
 
+    // 2b. Secondary IOFBProbeOptions derivation from IODisplayScalerInformation.scalerFeatures @ +0x10.
+    uint8_t scalerWithRotate[48] {};
+    scalerWithRotate[16] = static_cast<uint8_t>(0x02u | 0x04u | kFbScalerFeatureRotate);
+    uint8_t scalerNoRotate[48] {};
+    scalerNoRotate[16] = 0x06u;
+    uint8_t scalerWrongOffset[48] {};
+    scalerWrongOffset[17] = static_cast<uint8_t>(kFbScalerFeatureRotate);
+    check("secondary fb_probe_options_for_scaler returns kIOFBSetTransform (0x400) when rotate bit set at +0x10",
+          kFbProbeOptionSetTransform == 0x00000400u &&
+          kFbScalerFeatureRotate == 0x00000020u &&
+          fb_probe_options_for_scaler(1u, scalerWithRotate) == kFbProbeOptionSetTransform);
+    check("secondary fb_probe_options_for_scaler returns 0 when rotate bit is absent",
+          fb_probe_options_for_scaler(1u, scalerNoRotate) == 0u &&
+          fb_probe_options_for_scaler(1u, scalerWrongOffset) == 0u);
+    check("secondary fb_probe_options_for_scaler fails closed to 0 when hasScaler=0 or scalerInfo is null",
+          fb_probe_options_for_scaler(0u, scalerWithRotate) == 0u &&
+          fb_probe_options_for_scaler(1u, nullptr) == 0u &&
+          fb_probe_options_for_scaler(0u, nullptr) == 0u);
+
     // 3. Attribute forwarding filter to GarnetDisplayNub.
     check("fb_attr_forwards_to_nub matches 'vrr?', 'trfm', 'hdrm' only",
           fb_attr_forwards_to_nub(kFbAttrVrr) &&
