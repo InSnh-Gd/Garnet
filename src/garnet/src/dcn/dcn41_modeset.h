@@ -73,13 +73,11 @@ constexpr uint32_t kSeg2DppCmBiasYgCbB   = 0x0d76u; // CM0_CM_BIAS_Y_G_CB_B
 constexpr uint32_t kSeg2DppCmGamcorCntl  = 0x0d77u; // CM0_CM_GAMCOR_CONTROL
 constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u; // CM0_CM_HDR_MULT_COEF
 constexpr uint32_t kSeg2DppCmDealpha     = 0x0dc5u; // CM0_CM_DEALPHA
+constexpr uint32_t kSeg2DppCmCoefFormat  = 0x0dc6u; // CM0_CM_COEF_FORMAT
 constexpr uint32_t kSeg2CnvcStride       = 0x016bu; // CNVC_CFG0..3 / DPP0..3 stride (0x0ccf, 0x0e3a, 0x0fa5, 0x1110)
 
-constexpr uint32_t kSeg2Fmt0DynExpCntl   = 0x183fu; // FMT0_FMT_DYNAMIC_EXP_CNTL (abs 0x4cff, stride 0x5a)
 constexpr uint32_t kSeg2Fmt0Control      = 0x1840u; // FMT0_FMT_CONTROL (stride 0x5a)
-constexpr uint32_t kSeg2Fmt0BitDepthCntl = 0x1841u; // FMT0_FMT_BIT_DEPTH_CONTROL (0x1841, 0x189b, 0x18f5, 0x194f)
 constexpr uint32_t kSeg2Fmt0ClampCntl    = 0x1845u; // FMT0_FMT_CLAMP_CNTL
-constexpr uint32_t kSeg2FmtStride        = 0x005au; // FMT instance stride
 
 constexpr uint32_t kSeg2Dscrm0Forward    = 0x1a64u; // DSCRM0_DSCRM_DSC_FORWARD_CONFIG (stride 1)
 constexpr uint32_t kSeg2OptcInGlobal     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a, stride 0x10)
@@ -311,14 +309,16 @@ inline uint32_t dpMsaColorimetryValue(uint32_t prev, uint8_t bpc) {
 	return (prev & ~0xff000000u) | (msaMisc0(bpc) << 24);
 }
 
-// Linux dc_resource default FMT_BIT_DEPTH_CONTROL (0x1841) for RGB outputs:
+// Linux dc_resource default FMT_BIT_DEPTH_CONTROL (0x1841):
 // SPATIAL8 (depth=1) for 8 bpc, SPATIAL10 (depth=2) for 10 bpc, disabled for >=12 bpc.
-inline uint32_t fmtBitDepthControl(uint8_t bpc) {
-	constexpr uint32_t kSpatialBase = (1u << 8) | (1u << 14) | (1u << 15); // EN | RGB_RANDOM | HIGHPASS_RANDOM
+// Omit FMT_RGB_RANDOM_ENABLE (bit 14) on non-RGB (e.g. YCbCr 4:2:0) outputs to avoid
+// chroma dither speckle before subsampling.
+inline uint32_t fmtBitDepthControl(uint8_t bpc, bool isRgb = true) {
+	const uint32_t spatialBase = (1u << 8) | (isRgb ? (1u << 14) : 0u) | (1u << 15);
 	if (bpc >= 12u) return 0u;
-	if (bpc >= 10u) return kSpatialBase | (2u << 11); // SPATIAL10 (0x0000d100)
-	if (bpc <= 6u)  return 0x00000023u | kSpatialBase; // TRUNCATE10_ROUND + SPATIAL6
-	return kSpatialBase | (1u << 11); // SPATIAL8 (0x0000c900)
+	if (bpc >= 10u) return spatialBase | (2u << 11); // SPATIAL10 (0x0000d100 RGB, 0x00009100 YCbCr)
+	if (bpc <= 6u)  return 0x00000023u | spatialBase; // TRUNCATE10_ROUND + SPATIAL6
+	return spatialBase | (1u << 11); // SPATIAL8 (0x0000c900 RGB, 0x00008900 YCbCr)
 }
 
 // Linux dcn10_opp.c::opp1_set_dyn_expansion (used by DCN 4.01 via dcn20_opp_funcs):
@@ -334,6 +334,7 @@ inline uint32_t fmtDynamicExpControl(uint8_t bpc, bool isDvi = false) {
 inline uint8_t normalizeLinkBpc(uint8_t bpc) {
 	if (bpc >= 12u) return 12u;
 	if (bpc >= 10u) return 10u;
+	if (bpc == 6u)  return 6u;
 	return 8u;
 }
 
@@ -2220,11 +2221,12 @@ inline uint32_t resolveOtgHubpPipes(const Hw &hw, uint32_t otg, uint32_t pipesOu
 inline bool ensureCmEnabledLocked(const Hw &hw, uint32_t pipe) {
 	if (!hw.rdSeg || !hw.wrSeg || pipe >= 4u) return false;
 	constexpr uint32_t kCmControlBypassBit = 0x00000001u;
-	constexpr uint32_t kCmHdrMultMask      = 0x0003ffffu;
-	constexpr uint32_t kCmHdrMultOne       = 0x0001f000u; // 1.0 in DCN E6M12
+	constexpr uint32_t kCmHdrMultMask      = 0x0007ffffu; // 19-bit S1.6.12 including sign bit 18
+	constexpr uint32_t kCmHdrMultOne       = 0x0001f000u; // +1.0 in DCN S1.6.12
 	const uint32_t cb = pipe * kSeg2CnvcStride;
 	const uint32_t cmCtl = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmControl + cb);
-	if (cmCtl == 0xffffffffu || (cmCtl & kCmControlBypassBit) == 0u) return true;
+	if (cmCtl == 0xffffffffu) return false;
+	if ((cmCtl & kCmControlBypassBit) == 0u) return true;
 	const uint32_t hdrVal = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmHdrMultCoef + cb);
 	if (hdrVal == 0xffffffffu) return false;
 	const uint32_t regs[] = {
@@ -2232,11 +2234,13 @@ inline bool ensureCmEnabledLocked(const Hw &hw, uint32_t pipe) {
 		kSeg2DppCmBiasCrR + cb,
 		kSeg2DppCmBiasYgCbB + cb,
 		kSeg2DppCmDealpha + cb,
+		kSeg2DppCmCoefFormat + cb,
 		kSeg2DppCmGamcorCntl + cb,
 		kSeg2DppCmHdrMultCoef + cb,
 		kSeg2DppCmControl + cb,
 	};
 	const uint32_t vals[] = {
+		0u,
 		0u,
 		0u,
 		0u,
@@ -2293,7 +2297,8 @@ inline bool programPlaneFormatLocked(const Hw &hw, uint32_t pipe, int32_t depth)
 // When fmtLinkBpc != 0, also synchronizes FMT_BIT_DEPTH_CONTROL and FMT_DYNAMIC_EXP_CNTL on each
 // pipe inside the same OTG lock so same-timing 60 Hz depth switches never inherit raw GOP FMT=0.
 inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth,
-                               uint8_t fmtLinkBpc = 0u, bool fmtIsDvi = false) {
+                               uint8_t fmtLinkBpc = 0u, bool fmtIsDvi = false,
+                               bool fmtIsRgb = true) {
 	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || (depth != 0 && depth != 1)) return false;
 	uint32_t pipes[4] {};
 	const uint32_t nPipes = resolveOtgHubpPipes(hw, otg, pipes);
@@ -2304,23 +2309,26 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth,
 	uint32_t origPix[4] {};
 	uint32_t origCtl[4] {};
 	uint32_t origLut[4] {};
+	uint32_t origCmCtl[4] {};
 	uint32_t origFmtBpc[4] {};
 	uint32_t origFmtDyn[4] {};
 	for (uint32_t i = 0u; i < nPipes; ++i) {
 		const uint32_t hb = pipes[i] * kSeg2HubpStride;
 		const uint32_t cb = pipes[i] * kSeg2CnvcStride;
 		const uint32_t fb = pipes[i] * kSeg2FmtStride;
-		origRet[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb);
-		origSurf[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
-		origPix[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
-		origCtl[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
-		origLut[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+		origRet[i]   = hw.rdSeg(hw.cookie, 2u, kSeg2HubpRet0Control + hb);
+		origSurf[i]  = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+		origPix[i]   = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+		origCtl[i]   = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+		origLut[i]   = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+		origCmCtl[i] = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmControl + cb);
 		if (fmtLinkBpc != 0u) {
 			origFmtBpc[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
 			origFmtDyn[i] = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb);
 		}
 		if (origRet[i] == 0xffffffffu || origSurf[i] == 0xffffffffu ||
-		    origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu) {
+		    origPix[i] == 0xffffffffu || origCtl[i] == 0xffffffffu ||
+		    origCmCtl[i] == 0xffffffffu) {
 			return false;
 		}
 	}
@@ -2347,7 +2355,7 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth,
 		ok = programPlaneFormatLocked(hw, pipes[i], depth);
 		if (ok && fmtLinkBpc != 0u) {
 			const uint32_t fb = pipes[i] * kSeg2FmtStride;
-			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(fmtLinkBpc)) &&
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(fmtLinkBpc, fmtIsRgb)) &&
 			     hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, fmtDynamicExpControl(fmtLinkBpc, fmtIsDvi));
 		}
 	}
@@ -2362,6 +2370,9 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth,
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb, origCtl[i]);
 			if (origLut[i] != 0xffffffffu) {
 				(void)hw.wrSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb, origLut[i]);
+			}
+			if (origCmCtl[i] != 0xffffffffu) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DppCmControl + cb, origCmCtl[i]);
 			}
 			if (fmtLinkBpc != 0u) {
 				if (origFmtBpc[i] != 0xffffffffu) {
@@ -2537,7 +2548,10 @@ inline bool enterHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (!rdna4uhbr::uploadHpoVpgGenericPacket(hpoHw, se, 0u, vscPkt, vscPkt + 4u, true)) return false;
 			const uint32_t msa7Reg = rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + se * rdna4uhbr::kSeg2HpoStride + 7u;
 			const uint32_t msa7 = hw.rdSeg(hw.cookie, 2u, msa7Reg);
-			if (msa7 == 0xffffffffu || !hw.wrSeg(hw.cookie, 2u, msa7Reg, msa7 | (0x40u << 24))) return false;
+			if (msa7 == 0xffffffffu ||
+			    !hw.wrSeg(hw.cookie, 2u, msa7Reg, (msa7 & ~(0x80u << 24)) | (0x40u << 24))) {
+				return false;
+			}
 			if (!rdna4uhbr::configureHpoGsp(hpoHw, se, 0u, true)) return false;
 		}
 		if (!rdna4uhbr::configureHpoGsp(hpoHw, se, 3u, true)) return false;
@@ -2554,7 +2568,10 @@ inline bool enterHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (!uploadVpgGenericPacket(hw, out.dig, 0u, vscPkt)) return false;
 		const uint32_t msaMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db);
 		if (msaMisc == 0xffffffffu) return false;
-		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db, msaMisc | kDpMsaMiscVscColorimetry)) return false;
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db,
+		              (msaMisc & ~0x80u) | kDpMsaMiscVscColorimetry)) {
+			return false;
+		}
 	}
 
 	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
@@ -2568,7 +2585,20 @@ inline bool enterHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 // CTA-861.3 recommends transmitting EOTF=0 SDR HDR-SMD for ~2 s on HDR exit before stopping GSP3.
 // Kernel callers split HDR exit into beginHdr10Exit() (lock-free, zero busy-wait) + a timer-deferred
 // finishHdr10ExitGsp3Disable() gated by HdrExitGsp3DeferState so no kernel lock is held across sleep.
-constexpr uint32_t kHdrExitGsp3HoldMs = 2000u;
+constexpr uint32_t kHdrExitGsp3HoldMs   = 2000u;
+// Blank dwell after DP stream disable on SDR<->HDR10 transitions so external DP sinks cleanly
+// mute their panel across TCON / 3D-LUT re-lock instead of showing transitional frames.
+constexpr uint32_t kDpHdrBlankDwellUs   = 60000u;
+constexpr uint32_t kHdrExitMinSdrHoldUs = 35000u;
+constexpr uint32_t kHdrExitMaxSdrHoldUs = 120000u;
+
+// Bounded >=2-frame (+4 ms margin) SDR HDR-SMD transmission hold for synchronous DP HDR10 exits.
+constexpr uint32_t hdr_exit_sdr_hold_us(uint32_t refreshMilliHz) {
+	const uint32_t hold = frame_period_us(refreshMilliHz) * 2u + 4000u;
+	if (hold < kHdrExitMinSdrHoldUs) return kHdrExitMinSdrHoldUs;
+	if (hold > kHdrExitMaxSdrHoldUs) return kHdrExitMaxSdrHoldUs;
+	return hold;
+}
 
 struct HdrExitGsp3DeferState {
 	bool     pending    { false };
@@ -2681,6 +2711,11 @@ inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		if (rdna4uhbr::wakeHpoVpgSram(hpoHw, se)) {
 			(void)rdna4uhbr::uploadHpoVpgGenericPacket(hpoHw, se, 3u, sdrPkt, sdrPkt + 4u, true);
 		}
+		const uint32_t gsp3Reg = rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 3u + se * rdna4uhbr::kSeg2HpoStride;
+		const uint32_t gsp3Cur = hw.rdSeg(hw.cookie, 2u, gsp3Reg);
+		if (gsp3Cur != 0xffffffffu && (gsp3Cur & 1u) == 0u) {
+			(void)rdna4uhbr::configureHpoGsp(hpoHw, se, 3u, true);
+		}
 		if (hw.delayUs) hw.delayUs(hw.cookie, sdrHoldUs);
 		const uint32_t msa7Reg = rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + se * rdna4uhbr::kSeg2HpoStride + 7u;
 		const uint32_t msa7 = hw.rdSeg(hw.cookie, 2u, msa7Reg);
@@ -2690,6 +2725,12 @@ inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	}
 	const uint32_t db = out.dig * kSeg2DigStride;
 	(void)uploadVpgGenericPacket(hw, out.dig, 3u, sdrPkt);
+	const uint32_t secPre = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+	if (secPre != 0xffffffffu &&
+	    (secPre & (kDpSecStreamEnable | kDpSecGsp3Enable)) != (kDpSecStreamEnable | kDpSecGsp3Enable)) {
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db,
+		               secPre | kDpSecStreamEnable | kDpSecGsp3Enable);
+	}
 	if (hw.delayUs) hw.delayUs(hw.cookie, sdrHoldUs);
 
 	const uint32_t msaMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db);
@@ -2708,6 +2749,7 @@ struct PlaneFormatSnap {
 	uint32_t cnvcPixFmt;
 	uint32_t cnvcFmtCntl;
 	uint32_t cnvcAlpha2BitLut;
+	uint32_t cmControl;
 };
 
 struct Snapshot {
@@ -2724,7 +2766,9 @@ struct Snapshot {
 	uint32_t vStartup, vUpdate, vReady, pstateReg, vtgCtrl;
 	uint32_t optcDataSrc, optcMemCfg, optcDataFmt, optcBytesPerPx, optcWidthCtrl;
 	uint32_t msa1, msa2, msa3, msa4, pixelFmt, msaColorim, msaMisc, secCntl, vidTiming, vidN, vidM, msaVbidMisc;
+	uint32_t hpoMsa7, hpoSdpCntl, hpoGsp0, hpoGsp3;
 	uint32_t hubpBlank0, fmtBitDepth, fmtDynExp;
+	uint32_t partnerPipe, partnerFmtBitDepth, partnerFmtDynExp;
 	uint32_t hubpSurfCfg, cnvcPixFmt, cnvcFmtCntl, cnvcAlpha2BitLut;
 	uint32_t planePipeCount;
 	PlaneFormatSnap planeSnaps[4];
@@ -2739,6 +2783,7 @@ inline PlaneFormatSnap capturePlaneFormatSnap(const Hw &hw, uint32_t pipe) {
 	ps.cnvcPixFmt       = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
 	ps.cnvcFmtCntl      = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
 	ps.cnvcAlpha2BitLut = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+	ps.cmControl        = hw.rdSeg(hw.cookie, 2u, kSeg2DppCmControl + cb);
 	return ps;
 }
 
@@ -2813,9 +2858,32 @@ __attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4a
 	s->vidN        = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidN + db);
 	s->vidM        = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidM + db);
 	s->msaVbidMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
+	s->hpoMsa7     = 0xffffffffu;
+	s->hpoSdpCntl  = 0xffffffffu;
+	s->hpoGsp0     = 0xffffffffu;
+	s->hpoGsp3     = 0xffffffffu;
+	if (s->wasHpo && s->hpoStreamEnc < 4u) {
+		const uint32_t seBase = s->hpoStreamEnc * rdna4uhbr::kSeg2HpoStride;
+		s->hpoMsa7    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + 7u);
+		s->hpoSdpCntl = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + seBase);
+		s->hpoGsp0    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 0u);
+		s->hpoGsp3    = hw.rdSeg(hw.cookie, 2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 3u);
+	}
 	s->hubpBlank0  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb);
 	s->fmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
 	s->fmtDynExp   = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb);
+	s->partnerPipe = kNoPartnerPipe;
+	s->partnerFmtBitDepth = 0xffffffffu;
+	s->partnerFmtDynExp   = 0xffffffffu;
+	if (s->optcDataSrc != 0xffffffffu && (s->optcDataSrc & 3u) == kOptcNumSeg2) {
+		const uint32_t seg1 = (s->optcDataSrc >> 20u) & 0xfu;
+		if (seg1 < 4u && seg1 != primaryPipe) {
+			s->partnerPipe = seg1;
+			const uint32_t pfb = seg1 * kSeg2FmtStride;
+			s->partnerFmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + pfb);
+			s->partnerFmtDynExp   = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + pfb);
+		}
+	}
 	s->planePipeCount = nPipes;
 	for (uint32_t i = 0u; i < nPipes; ++i) {
 		s->planeSnaps[i] = capturePlaneFormatSnap(hw, resolvedPipes[i]);
@@ -3052,7 +3120,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
                              const ModeGeometry *geom = nullptr,
                              bool allowUhbr = true,
                              DegradedLinkCap *degradedCap = nullptr,
-                             const HdrMeta *hdrMeta = nullptr) {
+                             const HdrMeta *hdrMeta = nullptr,
+                             bool hdrStateChanged = false) {
 	ApplyResult res { kInvalid, 0u, LinkTier::Unsupported, false };
 	if (!hw.rdSeg || !hw.wrSeg || !hw.nowUs || !hw.delayUs || !out.found || !out.isDp || out.otg >= 4u || out.dig >= 4u)
 		return res;
@@ -3483,7 +3552,10 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const bool sameLinkNoDsc = !snap.wasHpo && !plan.useUhbr && same_link_no_dsc(
 	    forceRetrain, snap.linkRate, plan.targetLinkRate, snap.lanes, plan.targetLanes,
 	    snap.fecWasOn, plan.useFec, snap.dscWasOn, plan.useDsc);
-	const uint32_t forwardBlankIdleUs = blank_idle_us(sameLinkNoDsc);
+	const uint32_t baseBlankIdleUs = blank_idle_us(sameLinkNoDsc);
+	const uint32_t forwardBlankIdleUs = (hdrStateChanged && baseBlankIdleUs < kDpHdrBlankDwellUs)
+	                                        ? kDpHdrBlankDwellUs
+	                                        : baseBlankIdleUs;
 	res.blankIdleUs = forwardBlankIdleUs;
 
 	uint8_t activeLinkRate = plan.targetLinkRate;
@@ -3512,8 +3584,9 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	};
 
 	const uint64_t modesetStartUs = hw.nowUs(hw.cookie);
-	const uint64_t totalDeadlineUs = modesetStartUs + kModesetTotalBudgetUs;
-	const uint64_t ladderDeadlineUs = modesetStartUs + (kModesetTotalBudgetUs - kRollbackMinBudgetUs);
+	const uint64_t hdrDwellExtraUs = hdrStateChanged ? static_cast<uint64_t>(kDpHdrBlankDwellUs) : 0ULL;
+	const uint64_t totalDeadlineUs = modesetStartUs + kModesetTotalBudgetUs + hdrDwellExtraUs;
+	const uint64_t ladderDeadlineUs = modesetStartUs + (kModesetTotalBudgetUs - kRollbackMinBudgetUs) + hdrDwellExtraUs;
 
 	auto rollback = [&]() {
 		if (resizeActive) (void)dpgSetBlank(rio, primaryPipe, true);
@@ -3615,6 +3688,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (!resizeActive) restore(2u, kSeg2HubpReq0Blank0 + hb, snap.hubpBlank0);
 			restore(2u, kSeg2Fmt0BitDepthCntl + fb, snap.fmtBitDepth);
 			restore(2u, kSeg2Fmt0DynExpCntl + fb, snap.fmtDynExp);
+			if (snap.partnerPipe < 4u && snap.partnerPipe != primaryPipe) {
+				const uint32_t pfb = snap.partnerPipe * kSeg2FmtStride;
+				restore(2u, kSeg2Fmt0BitDepthCntl + pfb, snap.partnerFmtBitDepth);
+				restore(2u, kSeg2Fmt0DynExpCntl + pfb, snap.partnerFmtDynExp);
+			}
 			if (planeDepth >= 0) {
 				auto restorePlaneSnap = [&](const PlaneFormatSnap &ps) {
 					const uint32_t phb = ps.pipe * kSeg2HubpStride;
@@ -3625,12 +3703,22 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 					if (ps.cnvcAlpha2BitLut != UINT32_MAX) {
 						restore(2u, kSeg2Cnvc0Alpha2BitLut + pcb, ps.cnvcAlpha2BitLut);
 					}
+					if (ps.cmControl != UINT32_MAX) {
+						restore(2u, kSeg2DppCmControl + pcb, ps.cmControl);
+					}
 				};
 				for (uint32_t i = 0u; i < snap.planePipeCount; ++i) {
 					restorePlaneSnap(snap.planeSnaps[i]);
 				}
 				if (partnerPlaneSaved) {
 					restorePlaneSnap(partnerPlaneSnap);
+				}
+			} else {
+				for (uint32_t i = 0u; i < snap.planePipeCount; ++i) {
+					const PlaneFormatSnap &ps = snap.planeSnaps[i];
+					if (ps.cmControl != UINT32_MAX) {
+						restore(2u, kSeg2DppCmControl + ps.pipe * kSeg2CnvcStride, ps.cmControl);
+					}
 				}
 			}
 			if (resizeActive) {
@@ -3645,6 +3733,21 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			restored &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0GlobalCtrl2 + ob, resizeSnap.otgGlobalCtrl2);
 		}
 		if (snap.wasHpo) {
+			if (activeSe < 4u) {
+				const uint32_t seBase = activeSe * rdna4uhbr::kSeg2HpoStride;
+				if (snap.hpoMsa7 != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + seBase + 7u, snap.hpoMsa7);
+				}
+				if (snap.hpoGsp0 != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 0u, snap.hpoGsp0);
+				}
+				if (snap.hpoGsp3 != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seBase + 3u, snap.hpoGsp3);
+				}
+				if (snap.hpoSdpCntl != UINT32_MAX) {
+					restore(2u, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + seBase, snap.hpoSdpCntl);
+				}
+			}
 			res.rolledBack = restored && rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg);
 		} else {
 			restore(2u, kSeg2Dp0MsaParam1 + db, snap.msa1);
@@ -3874,10 +3977,6 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 				commitOk &= programDsclUnityBypass(
 				    rio, targetPartner, vpW, target.height,
 				    hBlankStart, tr.hBlankEnd, vBlankStart, tr.vBlankEnd);
-				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + targetPartner * kSeg2FmtStride,
-				                    fmtBitDepthControl(activeBpc));
-				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + targetPartner * kSeg2FmtStride,
-				                    fmtDynamicExpControl(activeBpc));
 				if (planeDepth >= 0) {
 					commitOk &= programPlaneFormatLocked(hw, targetPartner, planeDepth);
 				}
@@ -3921,13 +4020,29 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
 		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + fb, fmtDynamicExpControl(activeBpc));
+		if (activeUseOdm) {
+			const uint32_t fmtPartner = (targetPartner < 4u && targetPartner != primaryPipe)
+			                                ? targetPartner
+			                                : ((priorPartner < 4u && priorPartner != primaryPipe) ? priorPartner : kNoPartnerPipe);
+			if (fmtPartner < 4u) {
+				const uint32_t pfb = fmtPartner * kSeg2FmtStride;
+				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + pfb, fmtBitDepthControl(activeBpc));
+				commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0DynExpCntl + pfb, fmtDynamicExpControl(activeBpc));
+			}
+		}
 		bool planeOk = true;
-		if (planeDepth >= 0) {
+		{
 			uint32_t pipes[4] {};
 			const uint32_t nPipes = resolveOtgHubpPipes(hw, out.otg, pipes);
-			planeOk = (nPipes > 0u);
-			for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
-				planeOk = programPlaneFormatLocked(hw, pipes[i], planeDepth);
+			if (planeDepth >= 0) {
+				planeOk = (nPipes > 0u);
+				for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
+					planeOk = programPlaneFormatLocked(hw, pipes[i], planeDepth);
+				}
+			} else {
+				for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
+					planeOk = ensureCmEnabledLocked(hw, pipes[i]);
+				}
 			}
 		}
 		commitOk &= planeOk;
@@ -3978,6 +4093,8 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 		if (hdrMeta != nullptr && activeBpc >= 10u) {
 			hdr10Applied = enterHdr10Signaling(hw, targetOut, dpcd, activeBpc, *hdrMeta, &hdr10UsedVsc);
+		} else if (hdrStateChanged && hdrMeta == nullptr) {
+			(void)beginHdr10Exit(hw, targetOut);
 		}
 		if (!rdna4uhbr::unblankHpoStream(hpoHw, activeSe, out.otg)) {
 			res.status = kUnblankTimeout;
@@ -4011,9 +4128,12 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		}
 		programVidMN(target.pixelClockHz, activeLinkRate, targetPixCode);
 
-		// Program VSC + HDR SMD before unblanking so the sink latches mode + HDR10 in one transition.
+		// Program VSC + HDR SMD (or SDR EOTF=0 exit) before unblanking so the sink latches
+		// mode + dynamic range in one transition.
 		if (hdrMeta != nullptr && activeBpc >= 10u) {
 			hdr10Applied = enterHdr10Signaling(hw, targetOut, dpcd, activeBpc, *hdrMeta, &hdr10UsedVsc);
+		} else if (hdrStateChanged && hdrMeta == nullptr) {
+			(void)beginHdr10Exit(hw, targetOut);
 		}
 
 		if (!resyncAndUnblank(targetPixCode)) {

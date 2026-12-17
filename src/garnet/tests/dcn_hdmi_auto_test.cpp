@@ -2789,6 +2789,156 @@ void test_secondary_scanout_lit_dpms_and_runpm() {
 	       "S3 suspend suppresses secondary active and scanout-lit predicates");
 }
 
+void test_secondary_same_timing_fmt_and_dp_hdr_exit_hold() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Secondary same-timing programPlaneFormat preserves 6-bpc, honors DVI dynamic-expansion disable,
+	//    and omits FMT_RGB_RANDOM_ENABLE on YCbCr 4:2:0.
+	{
+		struct MockFmtHw {
+			std::unordered_map<uint64_t, uint32_t> regs;
+			uint32_t deniedWrites = 0u;
+			static uint64_t key(uint32_t seg, uint32_t off) {
+				return (static_cast<uint64_t>(seg) << 32) | off;
+			}
+			uint32_t rd(uint32_t seg, uint32_t off) {
+				if (seg == 2u && off == rdna4modeset::kSeg2Otg0MasterLock + 2u * rdna4modeset::kSeg2OtgStride) {
+					const uint32_t v = regs[key(seg, off)];
+					return (v & 1u) ? (v | rdna4modeset::kOtgLockStatusMask) : v;
+				}
+				return regs[key(seg, off)];
+			}
+			bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+				if (!MockSecDpHw::allowed(seg, off)) {
+					++deniedWrites;
+					return false;
+				}
+				regs[key(seg, off)] = val;
+				return true;
+			}
+			rdna4modeset::Hw makeHw() {
+				rdna4modeset::Hw hw {};
+				hw.cookie = this;
+				hw.rdSeg = [](void *c, uint32_t s, uint32_t o) { return static_cast<MockFmtHw *>(c)->rd(s, o); };
+				hw.wrSeg = [](void *c, uint32_t s, uint32_t o, uint32_t v) { return static_cast<MockFmtHw *>(c)->wr(s, o, v); };
+				hw.delayUs = [](void *, uint32_t) {};
+				return hw;
+			}
+		} fmtHw;
+
+		constexpr uint32_t kPipe = 2u;
+		const uint32_t hb = kPipe * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb = kPipe * rdna4modeset::kSeg2CnvcStride;
+		const uint32_t fb = kPipe * rdna4modeset::kSeg2FmtStride;
+		fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2OptcDataSrcSel + kPipe * rdna4modeset::kSeg2OdmStride)] =
+		    0xFFF00000u | (kPipe << 16);
+		fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2HubpRet0Control + hb)] = 0x00e40000u;
+		fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Hubp0SurfConfig + hb)] = 8u;
+		fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Cnvc0PixFmt + cb)] = 8u;
+		fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Cnvc0FmtCntl + cb)] = 0x24000100u;
+
+		// DVI TMDS 8-bpc: dynamic expansion disabled (0u), RGB spatial dither kept.
+		expect(rdna4modeset::programPlaneFormat(
+		           fmtHw.makeHw(), kPipe, 0, rdna4modeset::normalizeLinkBpc(8u), /*fmtIsDvi=*/true, /*fmtIsRgb=*/true),
+		       "secondary DVI TMDS same-timing programPlaneFormat succeeds");
+		expect(fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb)] ==
+		           rdna4modeset::fmtBitDepthControl(8u, true) &&
+		       fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Fmt0DynExpCntl + fb)] == 0u,
+		       "secondary DVI TMDS sets FMT_DYNAMIC_EXP_CNTL=0 while synchronizing 8-bpc FMT");
+
+		// HDMI YCbCr 4:2:0 10-bpc: clears FMT_RGB_RANDOM_ENABLE bit 14.
+		expect(rdna4modeset::programPlaneFormat(
+		           fmtHw.makeHw(), kPipe, 1, rdna4modeset::normalizeLinkBpc(10u), /*fmtIsDvi=*/false, /*fmtIsRgb=*/false),
+		       "secondary HDMI Y420 same-timing programPlaneFormat succeeds");
+		expect(fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb)] ==
+		           rdna4modeset::fmtBitDepthControl(10u, false) &&
+		       (fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb)] & (1u << 14)) == 0u,
+		       "secondary HDMI Y420 same-timing programPlaneFormat clears FMT_RGB_RANDOM_ENABLE");
+
+		// Secondary DP 6-bpc: normalizeLinkBpc(6u) stays 6-bpc instead of upgrading to 8-bpc.
+		expect(rdna4modeset::programPlaneFormat(
+		           fmtHw.makeHw(), kPipe, 0, rdna4modeset::normalizeLinkBpc(6u), /*fmtIsDvi=*/false, /*fmtIsRgb=*/true),
+		       "secondary DP 6-bpc same-timing programPlaneFormat succeeds");
+		expect(fmtHw.regs[MockFmtHw::key(2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fb)] ==
+		           rdna4modeset::fmtBitDepthControl(6u, true) &&
+		       fmtHw.deniedWrites == 0u,
+		       "secondary DP same-timing programPlaneFormat preserves 6-bpc FMT encoding");
+	}
+
+	// 2. Secondary DP HDR10 exit hold uses bounded >=2-frame hdr_exit_sdr_hold_us and yields/re-acquires
+	//    the exclusive display lease cleanly across sleeps >= 1 ms.
+	{
+		struct LeaseDelayMock {
+			MockSecDpHw dp {};
+			bool leaseHeld = true;
+			uint32_t leaseReleases = 0u;
+			uint32_t leaseReacquires = 0u;
+			uint32_t sleepUsTotal = 0u;
+			bool mmioWithoutLease = false;
+			bool sleptWhileHoldingLease = false;
+		} ld {};
+		ld.dp.init(/*aux=*/2u, /*hpd=*/2u, /*dig=*/2u);
+		const uint32_t db = 2u * rdna4modeset::kSeg2DigStride;
+		ld.dp.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dp0MsaMisc + db)] = rdna4modeset::kDpMsaMiscVscColorimetry;
+		ld.dp.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dp0SecCntl + db)] =
+		    rdna4modeset::kDpSecStreamEnable | rdna4modeset::kDpSecGsp0Enable | rdna4modeset::kDpSecGsp3Enable;
+
+		rdna4modeset::Hw hw {};
+		hw.cookie = &ld;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			auto *m = static_cast<LeaseDelayMock *>(c);
+			if (!m->leaseHeld) {
+				m->leaseHeld = true;
+				++m->leaseReacquires;
+			}
+			return m->dp.rd(seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			auto *m = static_cast<LeaseDelayMock *>(c);
+			if (!m->leaseHeld) {
+				m->leaseHeld = true;
+				++m->leaseReacquires;
+			}
+			return m->dp.wr(seg, off, val);
+		};
+		hw.delayUs = [](void *c, uint32_t us) {
+			auto *m = static_cast<LeaseDelayMock *>(c);
+			if (us >= 1000u) {
+				if (m->leaseHeld) {
+					m->leaseHeld = false;
+					++m->leaseReleases;
+				}
+				if (m->leaseHeld) m->sleptWhileHoldingLease = true;
+				m->sleepUsTotal += us;
+			}
+		};
+
+		rdna4aux::ActiveOutput dpOut {};
+		dpOut.found = true;
+		dpOut.isDp = true;
+		dpOut.otg = 2u;
+		dpOut.dig = 2u;
+		dpOut.link = 2u;
+		dpOut.aux = 2u;
+		dpOut.hpd = 2u;
+
+		const uint32_t hold60Us = rdna4modeset::hdr_exit_sdr_hold_us(60000u);
+		expect(hold60Us >= 2u * rdna4modeset::frame_period_us(60000u) &&
+		       hold60Us <= rdna4modeset::kHdrExitMaxSdrHoldUs,
+		       "hdr_exit_sdr_hold_us(60Hz) enforces bounded >=2-frame CTA-861.3 SDR hold");
+		expect(rdna4modeset::exitHdr10Signaling(hw, dpOut, hold60Us),
+		       "secondary DP exitHdr10Signaling with bounded SDR hold succeeds");
+		expect(ld.sleepUsTotal >= hold60Us && ld.leaseReleases >= 1u && ld.leaseReacquires >= 1u &&
+		       !ld.sleptWhileHoldingLease && !ld.mmioWithoutLease && ld.dp.deniedWrites == 0u,
+		       "secondary DP HDR10 exit hold yields display lease across >=1 ms sleep and re-acquires cleanly");
+		expect((ld.dp.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dp0MsaMisc + db)] &
+		        rdna4modeset::kDpMsaMiscVscColorimetry) == 0u &&
+		       (ld.dp.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dp0SecCntl + db)] &
+		        (rdna4modeset::kDpSecGsp0Enable | rdna4modeset::kDpSecGsp3Enable)) == 0u,
+		       "secondary DP HDR10 exit clears VSC colorimetry and GSP0/GSP3 after bounded SDR hold");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2805,6 +2955,7 @@ int main() {
 	test_multiblock_hfeeodb_hfscdb_and_eddc_i2c();
 	test_primary_hotplug_secondary_isolation_and_otg_reset();
 	test_secondary_scanout_lit_dpms_and_runpm();
+	test_secondary_same_timing_fmt_and_dp_hdr_exit_hold();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

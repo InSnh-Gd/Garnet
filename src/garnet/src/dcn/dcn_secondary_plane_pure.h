@@ -119,6 +119,16 @@ constexpr uint32_t kSeg2Dscl0RecoutSize     = 0x0d1fu;
 constexpr uint32_t kSeg2Dscl0MpcSize        = 0x0d20u;
 constexpr uint32_t kSeg2Dscl0LbMemCtrl      = 0x0d22u;
 constexpr uint32_t kSeg2Cm0Control          = 0x0d67u;
+constexpr uint32_t kSeg2Cm0PostCscCntl      = rdna4modeset::kSeg2DppCmPostCscCntl;
+constexpr uint32_t kSeg2Cm0BiasCrR          = rdna4modeset::kSeg2DppCmBiasCrR;
+constexpr uint32_t kSeg2Cm0BiasYgCbB        = rdna4modeset::kSeg2DppCmBiasYgCbB;
+constexpr uint32_t kSeg2Cm0GamcorCntl       = rdna4modeset::kSeg2DppCmGamcorCntl;
+constexpr uint32_t kSeg2Cm0HdrMultCoef      = rdna4modeset::kSeg2DppCmHdrMultCoef;
+constexpr uint32_t kSeg2Cm0Dealpha          = rdna4modeset::kSeg2DppCmDealpha;
+constexpr uint32_t kSeg2Cm0CoefFormat       = rdna4modeset::kSeg2DppCmCoefFormat;
+constexpr uint32_t kCmControlBypassBit      = 0x00000001u;
+constexpr uint32_t kCmHdrMultMask           = 0x0007ffffu; // 19-bit S1.6.12 including sign bit 18
+constexpr uint32_t kCmHdrMultOne            = 0x0001f000u; // +1.0 in DCN S1.6.12
 constexpr uint32_t kDppClockEnableBit       = 0x00000010u;
 
 // OPP / DPG / OTG (seg2)
@@ -737,7 +747,8 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		}
 		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 		const uint32_t cmCtl = safe_rd(hw, 2u, kSeg2Cm0Control + db);
-		if (cmCtl == 0xFFFFFFFFu) {
+		const uint32_t cmHdrMult = safe_rd(hw, 2u, kSeg2Cm0HdrMultCoef + db);
+		if (cmCtl == 0xFFFFFFFFu || cmHdrMult == 0xFFFFFFFFu) {
 			return fail(Status::ProgrammingFailed);
 		}
 		progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PixFmt + db, pixFmt);
@@ -749,7 +760,21 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		progOk &= rdna4modeset::programDsclUnityBypass(
 		    rio, p, segW, cfg.height,
 		    cfg.hBlankStart, cfg.hBlankEnd, cfg.vBlankStart, cfg.vBlankEnd);
-		progOk &= safe_wr(hw, 2u, kSeg2Cm0Control + db, cmCtl | 1u);
+		// Initialize DPP CM sub-blocks to identity before clearing CM_BYPASS so cursor
+		// composition (CM_CUR0) and CM_POST_CSC work deterministically on every pipe.
+		bool cmInitOk = true;
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0PostCscCntl + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0BiasCrR + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0BiasYgCbB + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0Dealpha + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0CoefFormat + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0GamcorCntl + db, 0u);
+		cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0HdrMultCoef + db,
+		                    (cmHdrMult & ~kCmHdrMultMask) | kCmHdrMultOne);
+		if (cmInitOk) {
+			cmInitOk &= safe_wr(hw, 2u, kSeg2Cm0Control + db, cmCtl & ~kCmControlBypassBit);
+		}
+		progOk &= cmInitOk;
 
 		// Enable OPP pipe clock before programming DPG solid blank.
 		const uint32_t oppCtl = safe_rd(hw, 2u, kSeg2OppPipe0Control + dpgB);

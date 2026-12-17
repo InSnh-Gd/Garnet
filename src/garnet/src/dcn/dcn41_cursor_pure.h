@@ -57,6 +57,7 @@ constexpr uint32_t kSeg2DppCmBiasYgCbB = 0x0d76u;
 constexpr uint32_t kSeg2DppCmGamcorControl = 0x0d77u;
 constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u;
 constexpr uint32_t kSeg2DppCmDealpha = 0x0dc5u;
+constexpr uint32_t kSeg2DppCmCoefFormat = 0x0dc6u;
 constexpr uint32_t kSeg2OtgMasterUpdateLock = 0x1b89u;
 
 // DMU Segment 3 (BASE_IDX 3, default 0x9000): MPCC_UPDATE_LOCK_SEL and MPC CUR_VUPDATE_LOCK_SET0..3.
@@ -447,11 +448,13 @@ inline bool ensure_cursor_cm_enabled(const CursorHw &hw, uint32_t pipe) {
         dpp_reg(pipe, kSeg2DppCmBiasCrR),
         dpp_reg(pipe, kSeg2DppCmBiasYgCbB),
         dpp_reg(pipe, kSeg2DppCmDealpha),
+        dpp_reg(pipe, kSeg2DppCmCoefFormat),
         dpp_reg(pipe, kSeg2DppCmGamcorControl),
         hdrReg,
         cmCtlReg,
     };
     const uint32_t vals[] = {
+        0u,
         0u,
         0u,
         0u,

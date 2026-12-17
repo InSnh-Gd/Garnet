@@ -87,7 +87,10 @@ constexpr uint32_t kSeg2Dscl0EasfHMode      = 0x0d28u; // DSCL0_DSCL_EASF_H_MODE
 constexpr uint32_t kSeg2Dscl0EasfVMode      = 0x0d29u; // DSCL0_DSCL_EASF_V_MODE
 constexpr uint32_t kSeg2DppStride           = 0x016bu;
 
-// Segment 2 — DPG / OPP / OTG global control
+// Segment 2 — FMT / DPG / OPP / OTG global control
+constexpr uint32_t kSeg2Fmt0DynExpCntl      = 0x183fu; // FMT0_FMT_DYNAMIC_EXP_CNTL (abs 0x4cff, stride 0x5a)
+constexpr uint32_t kSeg2Fmt0BitDepthCntl    = 0x1841u; // FMT0_FMT_BIT_DEPTH_CONTROL (0x1841, 0x189b, 0x18f5, 0x194f)
+constexpr uint32_t kSeg2FmtStride           = 0x005au; // FMT instance stride
 constexpr uint32_t kSeg2Dpg0Control         = 0x1854u; // DPG0_DPG_CONTROL (stride 0x5a)
 constexpr uint32_t kSeg2Dpg0RampCtrl        = 0x1855u; // DPG0_DPG_RAMP_CONTROL
 constexpr uint32_t kSeg2Dpg0Dimensions      = 0x1856u; // DPG0_DPG_DIMENSIONS
@@ -698,6 +701,7 @@ struct ResizeSnapshot {
 	uint32_t prevPartnerPipe { kNoPartnerPipe };
 
 	uint32_t dpgCtrl { 0u }, dpgDim { 0u }, hubpCtrl { 0u }, hubpBlank0 { 0u };
+	uint32_t fmtBitDepth { 0xffffffffu }, fmtDynExp { 0xffffffffu };
 	uint32_t otgHTimingCntl { 0u }, otgGlobalCtrl2 { 0u };
 	uint32_t mpcRoute[5] {};
 
@@ -740,6 +744,7 @@ __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, 
 	const uint32_t hb = effPipe * rdna4det::kSeg2HubpStride;
 	const uint32_t dp = effPipe * kSeg2DppStride;
 	const uint32_t dpgOff = effPipe * kSeg2DpgStride;
+	const uint32_t fmtOff = effPipe * kSeg2FmtStride;
 	const uint32_t ob = otg * 0x0080u;
 
 	if (optcDataSrc != 0xffffffffu && (optcDataSrc & 3u) == kOptcNumSeg2) {
@@ -752,6 +757,8 @@ __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, 
 
 	s->dpgCtrl = resizeRd(io, 2u, kSeg2Dpg0Control + dpgOff);
 	s->dpgDim = resizeRd(io, 2u, kSeg2Dpg0Dimensions + dpgOff);
+	s->fmtBitDepth = resizeRd(io, 2u, kSeg2Fmt0BitDepthCntl + fmtOff);
+	s->fmtDynExp = resizeRd(io, 2u, kSeg2Fmt0DynExpCntl + fmtOff);
 	s->otgHTimingCntl = resizeRd(io, 2u, 0x1b2eu + ob);
 	s->otgGlobalCtrl2 = resizeRd(io, 2u, kSeg2Otg0GlobalCtrl2 + ob);
 	const uint32_t mp = effPipe * kSeg3MpccStride;
@@ -852,6 +859,7 @@ __attribute__((noinline)) inline bool restoreResizeSnapshotLocked(const ResizeIo
 	const uint32_t hb = effPipe * rdna4det::kSeg2HubpStride;
 	const uint32_t dp = effPipe * kSeg2DppStride;
 	const uint32_t dpgOff = effPipe * kSeg2DpgStride;
+	const uint32_t fmtOff = effPipe * kSeg2FmtStride;
 	bool ok = true;
 	auto wrIf = [&](uint32_t off, uint32_t val) {
 		if (val != 0xffffffffu) ok &= resizeWr(io, 2u, off, val);
@@ -924,6 +932,8 @@ __attribute__((noinline)) inline bool restoreResizeSnapshotLocked(const ResizeIo
 	wrIf(kSeg2Dscl0MpcSize + dp, s.mpcSize);
 	wrIf(kSeg2Dscl0LbMemoryCtrl + dp, s.lbMemCtrl);
 
+	wrIf(kSeg2Fmt0BitDepthCntl + fmtOff, s.fmtBitDepth);
+	wrIf(kSeg2Fmt0DynExpCntl + fmtOff, s.fmtDynExp);
 	wrIf(kSeg2Dpg0Dimensions + dpgOff, s.dpgDim);
 	wrIf(kSeg2Dpg0Control + dpgOff, s.dpgCtrl);
 	if (restoreRoute) {

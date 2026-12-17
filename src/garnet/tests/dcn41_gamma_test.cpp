@@ -47,6 +47,7 @@ struct MockDcnHw {
     std::unordered_map<uint32_t, uint32_t> regs;
     std::vector<WriteRecord> writes;
     uint32_t allowRefusals { 0u };
+    uint32_t readCount { 0u };
     bool failWrites { false };
 
     // Captured LUT SRAM per pipe, bank (0=A, 1=B), channel (0=R, 1=G, 2=B), index (0..511)
@@ -77,6 +78,7 @@ struct MockDcnHw {
 
     void clearWriteLog() {
         writes.clear();
+        readCount = 0u;
     }
 
     // Simulate hardware VUpdate latching pending MPCC_OGAM_MODE/SELECT and CM_POST_CSC_MODE
@@ -113,6 +115,7 @@ struct MockDcnHw {
 
     static uint32_t cbRead32(void *ctx, uint32_t segIdx, uint32_t regOff) {
         auto *self = static_cast<MockDcnHw *>(ctx);
+        ++self->readCount;
         const uint32_t absAddr = segBase(segIdx) + regOff;
         if (segIdx == DCN41_GAMMA_SEG3_IDX) {
             for (uint32_t pipe = 0u; pipe < DCN41_GAMMA_MAX_PIPES; ++pipe) {
@@ -1063,6 +1066,151 @@ void testOdmPartnerPipeMirroringAndRelease() {
     EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across 2:1 ODM gamma mirroring");
 }
 
+void testDeferredSdrStagingAndCmCoefFormatReset() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warmA[3u * 256u];
+    uint16_t warmB[3u * 256u];
+    uint16_t black[3u * 256u] = {};
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        warmA[0u * 256u + i] = v;
+        warmA[1u * 256u + i] = static_cast<uint16_t>((v * 90u) / 100u);
+        warmA[2u * 256u + i] = static_cast<uint16_t>((v * 80u) / 100u);
+        warmB[0u * 256u + i] = v;
+        warmB[1u * 256u + i] = static_cast<uint16_t>((v * 70u) / 100u);
+        warmB[2u * 256u + i] = static_cast<uint16_t>((v * 50u) / 100u);
+    }
+    const uint32_t expBlueB = dcn41_gamma_u16_to_e6m12(warmB[2u * 256u + 255u]);
+
+    // 1. Stage deferred SDR gamma during HDR10 on 2:1 ODM pipes {2, 3}: zero MMIO reads/writes,
+    //    replayed symmetrically when leaving HDR10.
+    const uint32_t odmPipes[2] = { 2u, 3u };
+    EXPECT(ctl.applyGammaTableForPipes(odmPipes, 2u, 3u, 256u, 16u, warmA) == DCN41_GAMMA_OK,
+           "install initial SDR warmA on pipes 2 and 3");
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, true) == DCN41_GAMMA_OK,
+           "enter HDR10 on pipes 2 and 3");
+    hw.clearWriteLog();
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(odmPipes, 2u, 3u, 256u, 16u, warmB) == DCN41_GAMMA_OK,
+           "stageDeferredSdrGammaForPipes succeeds during HDR10");
+    EXPECT(hw.writes.empty() && hw.readCount == 0u,
+           "stageDeferredSdrGammaForPipes performs zero MMIO reads or writes");
+
+    // Black fade staged during HDR10 counts fade without overwriting retained warmB snapshot.
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(odmPipes, 2u, 3u, 256u, 16u, black) == DCN41_GAMMA_OK,
+           "black fade table accepted by stageDeferredSdrGammaForPipes");
+    EXPECT(hw.writes.empty() && hw.readCount == 0u,
+           "black fade staging performs zero MMIO reads or writes");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && st.ogam_valid && st.ogam_black && st.black_fades == 1u &&
+                   st.last_pwl.lut_data[2][255] == expBlueB,
+               "black fade staging preserves warmB last_pwl on both ODM pipes");
+    }
+
+    hw.clearWriteLog();
+    EXPECT(ctl.setHdr10ActiveForPipes(odmPipes, 2u, false) == DCN41_GAMMA_OK,
+           "exit HDR10 replays staged warmB LUT");
+    for (uint32_t p : odmPipes) {
+        dcn41_gamma_pipe_state_t st {};
+        EXPECT(ctl.getPipeState(p, &st) && !st.hdr10_active && !st.ogam_black,
+               "HDR10 exit clears hdr10_active and fade state");
+        EXPECT(hw.lutRam[p][st.active_ogam_bank][2][255] == expBlueB,
+               "HDR10 exit programs newly staged warmB endpoint rather than stale pre-HDR10 warmA");
+    }
+
+    // 2. stageDeferredSdrClutForPipes during non-HDR defer (WSAA / quiesced), then restorePipeAfterResume.
+    dcn41_clut_entry_t clut[DCN41_GAMMA_CLUT_ENTRIES] {};
+    for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
+        const uint16_t v = static_cast<uint16_t>((i * 65535u) / 255u);
+        clut[i] = { static_cast<uint16_t>(i), v, static_cast<uint16_t>((v * 65u) / 100u),
+                    static_cast<uint16_t>((v * 35u) / 100u) };
+    }
+    const uint32_t expClutB = dcn41_gamma_u16_to_e6m12(clut[255].blue);
+    const uint32_t pipe0[1] = { 0u };
+    ctl.quiesceForS3(0u);
+    hw.clearWriteLog();
+    EXPECT(ctl.stageDeferredSdrClutForPipes(pipe0, 1u, clut, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_OK,
+           "stageDeferredSdrClutForPipes succeeds while quiesced");
+    EXPECT(hw.writes.empty() && hw.readCount == 0u,
+           "stageDeferredSdrClutForPipes performs zero MMIO reads or writes");
+    hw.resetHardwareRegs();
+    EXPECT(ctl.restorePipeAfterResume(0u) == DCN41_GAMMA_OK,
+           "restorePipeAfterResume replays staged deferred CLUT");
+    {
+        dcn41_gamma_pipe_state_t st0 {};
+        EXPECT(ctl.getPipeState(0u, &st0) && st0.ogam_valid &&
+                   hw.lutRam[0][st0.active_ogam_bank][2][255] == expClutB,
+               "restorePipeAfterResume programs exact staged deferred CLUT endpoint");
+    }
+
+    // 3. Invalid arguments fail closed with zero MMIO and zero state mutation.
+    hw.clearWriteLog();
+    const uint32_t badPipe[1] = { DCN41_GAMMA_MAX_PIPES };
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(nullptr, 1u, 3u, 256u, 16u, warmA) == DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrGammaForPipes rejects null pipes");
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(pipe0, 1u, 3u, 256u, 16u, nullptr) == DCN41_GAMMA_ERR_NULL,
+           "stageDeferredSdrGammaForPipes rejects null data");
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(pipe0, 0u, 3u, 256u, 16u, warmA) == DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrGammaForPipes rejects pipeCount == 0");
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(pipe0, DCN41_GAMMA_MAX_PIPES + 1u, 3u, 256u, 16u, warmA) ==
+               DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrGammaForPipes rejects pipeCount > MAX_PIPES");
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(badPipe, 1u, 3u, 256u, 16u, warmA) == DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrGammaForPipes rejects out-of-range pipe");
+    EXPECT(ctl.stageDeferredSdrGammaForPipes(pipe0, 1u, 2u, 256u, 16u, warmA) == DCN41_GAMMA_ERR_BAD_CHANNELS,
+           "stageDeferredSdrGammaForPipes rejects invalid channel count");
+    EXPECT(ctl.stageDeferredSdrClutForPipes(nullptr, 1u, clut, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrClutForPipes rejects null pipes");
+    EXPECT(ctl.stageDeferredSdrClutForPipes(pipe0, 1u, nullptr, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_ERR_NULL,
+           "stageDeferredSdrClutForPipes rejects null entries");
+    EXPECT(ctl.stageDeferredSdrClutForPipes(pipe0, 0u, clut, DCN41_GAMMA_CLUT_ENTRIES) == DCN41_GAMMA_ERR_BAD_PIPE,
+           "stageDeferredSdrClutForPipes rejects pipeCount == 0");
+    EXPECT(ctl.stageDeferredSdrClutForPipes(pipe0, 1u, clut, 0u) == DCN41_GAMMA_ERR_BAD_COUNT,
+           "stageDeferredSdrClutForPipes rejects invalid CLUT count");
+    EXPECT(hw.writes.empty() && hw.readCount == 0u, "invalid deferred staging performs zero MMIO");
+
+    // 4. CM_COEF_FORMAT reset (seg2 + 0x0dc6 + p*0x16b) before enabling non-identity CM_POST_CSC
+    //    and before clearing CM_BYPASS in setHdr10Fp16Mode (programHdrMultLocked).
+    const uint32_t coefFmtAbs1 = DCN41_GAMMA_SEG2_BASE + (0x0dc6u + 1u * DCN41_CM_POST_CSC_STRIDE);
+    const uint32_t cscCtrlAbs1 = DCN41_GAMMA_SEG2_BASE + dcn41_cm_post_csc_off(1u, DCN41_CM_POST_CSC_REL_CONTROL);
+    const uint32_t cmCtlAbs1   = DCN41_GAMMA_SEG2_BASE + dcn41_cm_control_off(1u);
+    hw.regs[coefFmtAbs1] = 0x10u; // dirty non-zero CM_COEF_FORMAT
+    hw.clearWriteLog();
+    dcn41_csc_matrix_q16_t mat {};
+    mat.coeff[0] = DCN41_CSC_Q16_ONE;
+    mat.coeff[5] = (DCN41_CSC_Q16_ONE * 9) / 10;
+    mat.coeff[10] = (DCN41_CSC_Q16_ONE * 8) / 10;
+    EXPECT(ctl.applyPostCsc(1u, &mat) == DCN41_GAMMA_OK, "non-identity applyPostCsc succeeds");
+    int idxCoef = -1, idxCscCtl = -1;
+    for (size_t i = 0u; i < hw.writes.size(); ++i) {
+        if (hw.writes[i].absAddr == coefFmtAbs1) idxCoef = static_cast<int>(i);
+        if (hw.writes[i].absAddr == cscCtrlAbs1) idxCscCtl = static_cast<int>(i);
+    }
+    EXPECT(hw.regs[coefFmtAbs1] == 0u && idxCoef >= 0 && idxCscCtl > idxCoef,
+           "non-identity applyPostCsc clears CM_COEF_FORMAT=0 strictly before enabling CM_POST_CSC");
+
+    // setHdr10Fp16Mode with CM_BYPASS=1 also clears CM_COEF_FORMAT=0 strictly before clearing CM_BYPASS.
+    const uint32_t pipe1[1] = { 1u };
+    EXPECT(ctl.setHdr10Active(1u, true) == DCN41_GAMMA_OK, "lock pipe 1 HDR10");
+    hw.regs[cmCtlAbs1] = DCN41_CM_CONTROL_BYPASS_BIT;
+    hw.regs[coefFmtAbs1] = 0x10u;
+    hw.clearWriteLog();
+    EXPECT(ctl.setHdr10Fp16Mode(pipe1, 1u, true, DCN41_HDR_GAMUT_IDENTITY_BT2020) == DCN41_GAMMA_OK,
+           "HDR10 FP16 identity gamut clears CM_BYPASS via programHdrMultLocked");
+    int idxMultCoef = -1, idxCmCtl = -1;
+    for (size_t i = 0u; i < hw.writes.size(); ++i) {
+        if (hw.writes[i].absAddr == coefFmtAbs1) idxMultCoef = static_cast<int>(i);
+        if (hw.writes[i].absAddr == cmCtlAbs1) idxCmCtl = static_cast<int>(i);
+    }
+    EXPECT(hw.regs[coefFmtAbs1] == 0u && (hw.regs[cmCtlAbs1] & DCN41_CM_CONTROL_BYPASS_BIT) == 0u &&
+               idxMultCoef >= 0 && idxCmCtl > idxMultCoef,
+           "programHdrMultLocked clears CM_COEF_FORMAT=0 strictly before clearing CM_BYPASS");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in deferred staging and CM_COEF_FORMAT test");
+}
+
 }  // namespace
 
 int main() {
@@ -1080,6 +1228,7 @@ int main() {
     testHdrExitNeverRestoresBlack();
     testHdr10Fp16GamutAndPqOetf();
     testOdmPartnerPipeMirroringAndRelease();
+    testDeferredSdrStagingAndCmCoefFormatReset();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);

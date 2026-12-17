@@ -1175,6 +1175,106 @@ void test_secondary_odm_2to1_bringup_blank_and_rollback() {
 	       "rollback_secondary_plane drains, zeroes DET, detaches MPCC, and gates clocks on both PIPE2 and PIPE3");
 }
 
+void test_secondary_plane_cm_identity_init_and_fail_closed() {
+	using namespace rdna4secplane;
+
+	auto seedDirtyCm = [](MockPlaneHw &m, uint32_t pipe) {
+		const uint32_t db = pipe * kSeg2DppStride;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0Control + db)] = 0x00000101u; // CM_BYPASS=1 + upper bits
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0PostCscCntl + db)] = 0x3u;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0BiasCrR + db)] = 0x1234u;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0BiasYgCbB + db)] = 0x5678u;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0Dealpha + db)] = 0x3u;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0CoefFormat + db)] = 0x10u;
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0GamcorCntl + db)] = 0x2u;
+		// S1.6.12 negative sign bit (bit 18) + upper reserved bits [31:19] set
+		m.regs[MockPlaneHw::key(2u, kSeg2Cm0HdrMultCoef + db)] = 0xfffc0000u;
+	};
+
+	auto verifyIdentityCmEnabled = [](const MockPlaneHw &m, uint32_t pipe, const char *label) {
+		const uint32_t db = pipe * kSeg2DppStride;
+		expect(m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0Control + db)) == 0x00000100u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0PostCscCntl + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0BiasCrR + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0BiasYgCbB + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0Dealpha + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0CoefFormat + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0GamcorCntl + db)) == 0u &&
+		       m.regs.at(MockPlaneHw::key(2u, kSeg2Cm0HdrMultCoef + db)) == 0xfff9f000u,
+		       label);
+		const int iCmCtl = m.findWriteIndex(2u, kSeg2Cm0Control + db);
+		const uint32_t subs[7] = {
+			kSeg2Cm0PostCscCntl + db, kSeg2Cm0BiasCrR + db, kSeg2Cm0BiasYgCbB + db,
+			kSeg2Cm0Dealpha + db, kSeg2Cm0CoefFormat + db, kSeg2Cm0GamcorCntl + db,
+			kSeg2Cm0HdrMultCoef + db
+		};
+		bool allBefore = (iCmCtl >= 0);
+		for (uint32_t off : subs) {
+			const int idx = m.findWriteIndex(2u, off);
+			if (idx < 0 || idx >= iCmCtl) allBefore = false;
+		}
+		expect(allBefore, "all 7 DPP CM sub-blocks initialized strictly before clearing CM_BYPASS");
+	};
+
+	// 1. Single-pipe secondary bringup initializes identity CM and clears CM_BYPASS=0.
+	{
+		MockPlaneHw mock;
+		mock.init(1u, 1u, /*primaryPipe=*/0u, /*detPri=*/14u, /*detSec=*/3u);
+		seedDirtyCm(mock, 1u);
+		const BringupResult r = bringup_secondary_plane(mock.hw(), makeValidConfig(1u, 1u));
+		expect(r.status == Status::Ok && mock.deniedWrites == 0u && mock.gatedDppReads == 0u,
+		       "single-pipe secondary bringup with dirty CM succeeds");
+		verifyIdentityCmEnabled(mock, 1u,
+		    "single-pipe secondary bringup resets all 7 CM sub-blocks (19-bit HDR_MULT sign bit) and clears CM_BYPASS");
+	}
+
+	// 2. 2:1 ODM secondary bringup initializes identity CM on BOTH lead PIPE2 and partner PIPE3.
+	{
+		const TimingProfile prof {
+			"3840x2160@160-cm-odm", 3840u, 2160u, 4000u, 2275u, 3920u, 80u, 2260u, 100u,
+			1462630u, 2u, 2u, 6u, 50000u, 1
+		};
+		MockPlaneHw mock;
+		mock.init(2u, 2u, /*primaryPipe=*/0u, /*detPri=*/6u, /*detSec=*/6u);
+		mock.regs[MockPlaneHw::key(2u, rdna4det::kSeg2Det0Ctrl + 3u)] = (6u << rdna4det::kDetCurShift) | 6u;
+		mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0Cntl + 3u * kSeg2HubpStride)] =
+		    kHubpBlankEnMask | kHubpNoOutstandingReq;
+		mock.regs[MockPlaneHw::key(3u, kSeg3Mpcc0Status + 3u * kSeg3MpccStride)] = kMpccStatusIdleDisVal;
+		seedDirtyCm(mock, 2u);
+		seedDirtyCm(mock, 3u);
+		BringupConfig cfg = makeProfileConfig(prof);
+		cfg.partnerPipe = 3u;
+		cfg.plannedDetSegs = 6u;
+		cfg.plannedDetSegsPartner = 6u;
+		const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+		expect(r.status == Status::Ok && mock.deniedWrites == 0u,
+		       "2:1 ODM secondary bringup with dirty CM succeeds");
+		verifyIdentityCmEnabled(mock, 2u, "2:1 ODM lead PIPE2 CM initialized to identity with CM_BYPASS=0");
+		verifyIdentityCmEnabled(mock, 3u, "2:1 ODM partner PIPE3 CM initialized to identity with CM_BYPASS=0");
+	}
+
+	// 3. Dead CM_CONTROL (0xFFFFFFFF) and dead CM_HDR_MULT_COEF (0xFFFFFFFF) fail closed without clearing CM_BYPASS.
+	{
+		MockPlaneHw deadCtl;
+		deadCtl.init(1u, 1u);
+		const uint32_t db = 1u * kSeg2DppStride;
+		deadCtl.regs[MockPlaneHw::key(2u, kSeg2Cm0Control + db)] = 0xFFFFFFFFu;
+		const BringupResult rCtl = bringup_secondary_plane(deadCtl.hw(), makeValidConfig(1u, 1u));
+		expect(rCtl.status == Status::MmioUnavailable && !rCtl.rolledBack &&
+		       deadCtl.regs[MockPlaneHw::key(2u, kSeg2Cm0Control + db)] == 0xFFFFFFFFu,
+		       "dead CM_CONTROL (0xFFFFFFFF) fails closed with MmioUnavailable");
+
+		MockPlaneHw deadMult;
+		deadMult.init(1u, 1u);
+		deadMult.regs[MockPlaneHw::key(2u, kSeg2Cm0Control + db)] = 0x1u;
+		deadMult.regs[MockPlaneHw::key(2u, kSeg2Cm0HdrMultCoef + db)] = 0xFFFFFFFFu;
+		const BringupResult rMult = bringup_secondary_plane(deadMult.hw(), makeValidConfig(1u, 1u));
+		expect(rMult.status == Status::MmioUnavailable && !rMult.rolledBack &&
+		       deadMult.regs[MockPlaneHw::key(2u, kSeg2Cm0Control + db)] == 0x1u,
+		       "dead CM_HDR_MULT_COEF (0xFFFFFFFF) fails closed without clearing CM_BYPASS");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1188,6 +1288,7 @@ int main() {
 	test_cold_start_primary_plane_bringup();
 	test_dml21_and_fallback_across_profiles();
 	test_secondary_odm_2to1_bringup_blank_and_rollback();
+	test_secondary_plane_cm_identity_init_and_fail_closed();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }
