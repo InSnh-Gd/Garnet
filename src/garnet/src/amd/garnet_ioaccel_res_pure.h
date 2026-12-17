@@ -1351,4 +1351,144 @@ constexpr uint32_t display_plane_sync_flags(bool primaryPlane,
     return 0u;
 }
 
+// ---- Fail-closed x86-64 verifier for IOGraphicsAccelerator2::{acceleratorLock,acceleratorUnlock} ----
+// IOGraphicsAccelerator2::lock_busy()/unlock_busy() are atomic busy counters, NOT mutexes.
+// Calling IOAccelResource2::{retain,release,prepare,complete,dirtyLevel} without acceleratorLock()
+// races on accel->fVidMemoryList (+0xb48) and non-atomic refcounts. This verifier proves both
+// symbols wrap lock_busy/unlock_busy with an IOLock* load at the exact same object offset.
+namespace accel_lock_detail {
+
+inline uint32_t rd_le32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+inline bool match_mov_rdi_from_base(const uint8_t *code, size_t len, size_t pos,
+                                    uint32_t *outOff, size_t *outInstLen) {
+    if (!code || !outOff || !outInstLen || pos + 4u > len) return false;
+    const uint8_t rex = code[pos];
+    if ((rex != 0x48u && rex != 0x49u) || code[pos + 1u] != 0x8Bu) return false;
+    const uint8_t modrm = code[pos + 2u];
+    const uint8_t mod = (modrm >> 6u) & 0x3u;
+    const uint8_t reg = (modrm >> 3u) & 0x7u;
+    const uint8_t rm  = modrm & 0x7u;
+    if (reg != 7u || rm == 4u) return false; // must load into rdi, no SIB/rsp base
+    if (mod == 1u) {
+        const int8_t d8 = static_cast<int8_t>(code[pos + 3u]);
+        if (d8 < 0x20) return false;
+        const uint32_t off = static_cast<uint32_t>(d8);
+        if ((off & 7u) != 0u) return false;
+        *outOff = off;
+        *outInstLen = 4u;
+        return true;
+    }
+    if (mod == 2u) {
+        if (pos + 7u > len) return false;
+        const uint32_t off = rd_le32(code + pos + 3u);
+        if (off < 0x20u || off > 0x400u || (off & 7u) != 0u) return false;
+        *outOff = off;
+        *outInstLen = 7u;
+        return true;
+    }
+    return false;
+}
+
+inline bool find_rel32_call_target(const uint8_t *code, size_t len, uint64_t fnVm,
+                                   uint64_t wantTarget, size_t *outPos) {
+    if (!code || !outPos || wantTarget == 0ull || len < 5u) return false;
+    for (size_t i = 0u; i + 5u <= len; ++i) {
+        if (code[i] != 0xE8u) continue;
+        const int32_t rel = static_cast<int32_t>(rd_le32(code + i + 1u));
+        const uint64_t target = fnVm + static_cast<uint64_t>(i) + 5ull +
+                                static_cast<uint64_t>(static_cast<int64_t>(rel));
+        if (target == wantTarget) {
+            *outPos = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace accel_lock_detail
+
+inline bool validate_accel_lock_pair(const uint8_t *lockCode, size_t lockLen, uint64_t lockVm,
+                                     const uint8_t *unlockCode, size_t unlockLen, uint64_t unlockVm,
+                                     uint64_t lockBusyVm, uint64_t unlockBusyVm,
+                                     uint32_t *outLockOff) {
+    if (outLockOff) *outLockOff = 0u;
+    if (!lockCode || !unlockCode || lockLen < 32u || unlockLen < 32u) return false;
+    if (lockVm == 0ull || unlockVm == 0ull || lockBusyVm == 0ull || unlockBusyVm == 0ull) return false;
+    if (lockVm == lockBusyVm || unlockVm == unlockBusyVm || lockVm == unlockVm) return false;
+    // Standard x86-64 frame prologue: push rbp; mov rbp, rsp
+    if (lockCode[0] != 0x55u || lockCode[1] != 0x48u || lockCode[2] != 0x89u || lockCode[3] != 0xE5u) return false;
+    if (unlockCode[0] != 0x55u || unlockCode[1] != 0x48u || unlockCode[2] != 0x89u || unlockCode[3] != 0xE5u) return false;
+
+    const size_t scanLockLen   = (lockLen > 96u) ? 96u : lockLen;
+    const size_t scanUnlockLen = (unlockLen > 96u) ? 96u : unlockLen;
+
+    size_t lockBusyPos = 0u;
+    if (!accel_lock_detail::find_rel32_call_target(lockCode, scanLockLen, lockVm, lockBusyVm, &lockBusyPos)) {
+        return false;
+    }
+    size_t unlockBusyPos = 0u;
+    if (!accel_lock_detail::find_rel32_call_target(unlockCode, scanUnlockLen, unlockVm, unlockBusyVm, &unlockBusyPos)) {
+        return false;
+    }
+
+    // In acceleratorLock: mov rdi, [base + lockOff]; call IOLockLock BEFORE call lock_busy.
+    for (size_t i = 4u; i + 9u <= lockBusyPos; ++i) {
+        uint32_t lockOff = 0u;
+        size_t instLen = 0u;
+        if (!accel_lock_detail::match_mov_rdi_from_base(lockCode, lockBusyPos, i, &lockOff, &instLen)) {
+            continue;
+        }
+        bool hasLockCall = false;
+        const size_t callWindowEnd = (i + instLen + 16u < lockBusyPos) ? (i + instLen + 16u) : lockBusyPos;
+        for (size_t c = i + instLen; c + 5u <= callWindowEnd; ++c) {
+            if (lockCode[c] == 0xE8u) {
+                hasLockCall = true;
+                break;
+            }
+        }
+        if (!hasLockCall) continue;
+
+        // In acceleratorUnlock: AFTER call unlock_busy, mov rdi, [base + SAME lockOff]
+        // followed by E9/E8 (IOLockUnlock).
+        for (size_t j = unlockBusyPos + 5u; j + 9u <= scanUnlockLen; ++j) {
+            uint32_t unlockOff = 0u;
+            size_t uInstLen = 0u;
+            if (!accel_lock_detail::match_mov_rdi_from_base(unlockCode, scanUnlockLen, j, &unlockOff, &uInstLen)) {
+                continue;
+            }
+            if (unlockOff != lockOff) continue;
+            const size_t tailEnd = (j + uInstLen + 16u < scanUnlockLen) ? (j + uInstLen + 16u) : scanUnlockLen;
+            for (size_t t = j + uInstLen; t + 5u <= tailEnd; ++t) {
+                if (unlockCode[t] == 0xE9u || unlockCode[t] == 0xE8u) {
+                    if (outLockOff) *outLockOff = lockOff;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+constexpr bool res_entry_matches_token(bool inUse,
+                                       const void *resSelf,
+                                       uint64_t seq,
+                                       const void *accelPtr,
+                                       const void *wantRes,
+                                       uint64_t wantSeq,
+                                       const void *wantAccel) {
+    return inUse &&
+           wantRes != nullptr &&
+           wantSeq != 0ull &&
+           wantAccel != nullptr &&
+           resSelf == wantRes &&
+           seq == wantSeq &&
+           accelPtr == wantAccel;
+}
+
 } // namespace garnet_ioaccel

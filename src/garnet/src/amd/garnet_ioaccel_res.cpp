@@ -160,7 +160,7 @@ struct GarnetResEntry {
 
 using SurfU64GetterFn  = uint64_t (*)(const void *);
 using SurfU32GetterFn  = uint32_t (*)(const void *);
-using AccelLockBusyFn  = void (*)(void *);
+using AccelLockFn      = void (*)(void *);
 using ResPrepareFn     = bool (*)(void *);
 using ResCompleteFn    = void (*)(void *);
 using ResDirtyLevelFn  = void (*)(void *, uint32_t, uint32_t);
@@ -178,8 +178,9 @@ struct MetaCache {
     uint32_t           memGetLenSlot     { 0u };
     uint64_t           sysMemGetLenFn    { 0ull };
     uint64_t           vidMemGetLenFn    { 0ull };
-    uint64_t           accelLockBusyFn   { 0ull };
-    uint64_t           accelUnlockBusyFn { 0ull };
+    uint64_t           accelLockFn       { 0ull };
+    uint64_t           accelUnlockFn     { 0ull };
+    uint32_t           accelLockOffset   { 0u };
     uint64_t           resPrepareFn      { 0ull };
     uint64_t           resCompleteFn     { 0ull };
     uint64_t           resDirtyLevelFn   { 0ull };
@@ -399,13 +400,13 @@ void log_prober_transition(const GarnetOffsetProber &p) {
     } else if (p.is_valid() && OSCompareAndSwap(0u, 1u, &gValidLogged)) {
         IORES_LOG("offset prober VALID: res_sz=0x%x vm_sz=0x%x sm_sz=0x%x surf_sz=0x%x "
                   "sysmem=+0x%x vidmem=+0x%x vm_alt=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x "
-                  "stor=+0x%x acc=+0x%x vm_res=+0x%x getlen_slot=%u life=%u seed=%u "
+                  "stor=+0x%x acc=+0x%x vm_res=+0x%x getlen_slot=%u life=%u(lock=+0x%x) seed=%u "
                   "surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
                   p.off.res_size, p.off.vm_size, p.off.sm_size, p.off.surf_size,
                   p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_res_vidmem_alt,
                   p.off.off_sm_md, p.off.off_res_dc, p.off.off_dc_surf,
                   p.off.off_res_storage, p.off.off_res_accel, p.off.off_vm_res,
-                  gMeta.memGetLenSlot, gMeta.resLifecycleReady ? 1u : 0u,
+                  gMeta.memGetLenSlot, gMeta.resLifecycleReady ? 1u : 0u, gMeta.accelLockOffset,
                   gMeta.surfGetSeedFn ? 1u : 0u,
                   p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
     }
@@ -662,9 +663,13 @@ bool resolve_ioaccel_get_length_locked() {
         return false;
     }
 
+    constexpr uint32_t kMaxAccelLockCands = 16u;
     uint64_t diskAccelMeta = 0ull, diskResMeta = 0ull;
     uint64_t diskSmVt = 0ull, diskVmVt = 0ull;
     uint64_t diskLockBusy = 0ull, diskUnlockBusy = 0ull;
+    uint64_t diskAccelLocks[kMaxAccelLockCands] {};
+    uint64_t diskAccelUnlocks[kMaxAccelLockCands] {};
+    uint32_t accelLockCount = 0u, accelUnlockCount = 0u;
     uint64_t diskResPrepare = 0ull, diskResComplete = 0ull, diskResDirtyLevel = 0ull;
     uint64_t diskGetLens[kMaxGetLenCands] {};
     uint32_t getLenCount = 0u;
@@ -707,6 +712,24 @@ bool resolve_ioaccel_get_length_locked() {
             } else if (!diskUnlockBusy && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator211unlock_busyEv")) {
                 diskUnlockBusy = val;
+            } else if (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator215acceleratorLockEv")) {
+                bool dup = false;
+                for (uint32_t j = 0u; j < accelLockCount; ++j) {
+                    if (diskAccelLocks[j] == val) { dup = true; break; }
+                }
+                if (!dup && accelLockCount < kMaxAccelLockCands) {
+                    diskAccelLocks[accelLockCount++] = val;
+                }
+            } else if (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator217acceleratorUnlockEv")) {
+                bool dup = false;
+                for (uint32_t j = 0u; j < accelUnlockCount; ++j) {
+                    if (diskAccelUnlocks[j] == val) { dup = true; break; }
+                }
+                if (!dup && accelUnlockCount < kMaxAccelLockCands) {
+                    diskAccelUnlocks[accelUnlockCount++] = val;
+                }
             } else if (!diskResPrepare && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZN16IOAccelResource27prepareEv")) {
                 diskResPrepare = val;
@@ -796,12 +819,46 @@ bool resolve_ioaccel_get_length_locked() {
         lifecycle_ok(diskResPrepare, &prepFn) &&
         lifecycle_ok(diskResComplete, &compFn) &&
         lifecycle_ok(diskResDirtyLevel, &dirtyFn)) {
-        gMeta.accelLockBusyFn   = lbFn;
-        gMeta.accelUnlockBusyFn = ulbFn;
-        gMeta.resPrepareFn      = prepFn;
-        gMeta.resCompleteFn     = compFn;
-        gMeta.resDirtyLevelFn   = dirtyFn;
-        gMeta.resLifecycleReady = true;
+        // Fail closed unless we find a machine-code verified acceleratorLock/acceleratorUnlock pair
+        // wrapping IOLockLock/IOLockUnlock + lock_busy/unlock_busy at the exact same IOLock* offset.
+        // Never fall back to bare lock_busy()/unlock_busy() (which are non-mutex atomic counters).
+        constexpr size_t kProbeBytes = 96u;
+        uint8_t lockBuf[kProbeBytes] {};
+        uint8_t unlockBuf[kProbeBytes] {};
+        uint64_t verifiedLockFn = 0ull, verifiedUnlockFn = 0ull;
+        uint32_t verifiedLockOff = 0u;
+        for (uint32_t li = 0u; li < accelLockCount && !verifiedLockFn; ++li) {
+            uint64_t lFn = 0ull;
+            if (!lifecycle_ok(diskAccelLocks[li], &lFn)) continue;
+            const size_t lMax = static_cast<size_t>((textHi - lFn < kProbeBytes) ? (textHi - lFn) : kProbeBytes);
+            if (lMax < 32u || !safe_kv_read(lFn, lockBuf, lMax)) continue;
+            for (uint32_t ui = 0u; ui < accelUnlockCount; ++ui) {
+                uint64_t uFn = 0ull;
+                if (!lifecycle_ok(diskAccelUnlocks[ui], &uFn)) continue;
+                const size_t uMax = static_cast<size_t>((textHi - uFn < kProbeBytes) ? (textHi - uFn) : kProbeBytes);
+                if (uMax < 32u || !safe_kv_read(uFn, unlockBuf, uMax)) continue;
+                uint32_t off = 0u;
+                if (validate_accel_lock_pair(lockBuf, lMax, lFn, unlockBuf, uMax, uFn,
+                                             lbFn, ulbFn, &off)) {
+                    verifiedLockFn   = lFn;
+                    verifiedUnlockFn = uFn;
+                    verifiedLockOff  = off;
+                    break;
+                }
+            }
+        }
+        if (verifiedLockFn && verifiedUnlockFn) {
+            gMeta.accelLockFn       = verifiedLockFn;
+            gMeta.accelUnlockFn     = verifiedUnlockFn;
+            gMeta.accelLockOffset   = verifiedLockOff;
+            gMeta.resPrepareFn      = prepFn;
+            gMeta.resCompleteFn     = compFn;
+            gMeta.resDirtyLevelFn   = dirtyFn;
+            gMeta.resLifecycleReady = true;
+        } else {
+            IORES_LOG("resLifecycle fail-closed: acceleratorLock/Unlock unverified (lockCands=%u unlockCands=%u)",
+                      accelLockCount, accelUnlockCount);
+        }
     }
     return true;
 }
@@ -4330,7 +4387,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     void *lazyVmSelf = nullptr;
     void *lazyStorageRes = nullptr;
     void *lazyClientRes = nullptr;
-    OSObject *prepResObj = nullptr;
+    void *prepResKey = nullptr;
+    uint64_t prepResSeq = 0ull;
     OSObject *prepAccelObj = nullptr;
     uint64_t lazyAllocBytes = 0ull;
     uint64_t lazyAllocAlign = kVramPageSize;
@@ -4468,9 +4526,11 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyWidth      = in->width;
             lazyHeight     = in->height;
             lazyVramPitch  = wantPitch;
-            if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr) {
-                prepResObj = static_cast<OSObject *>(e->res_self);
-                prepResObj->retain();
+            if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr && e->seq != 0ull) {
+                // Never call non-atomic IOAccelResource2::retain() outside acceleratorLock();
+                // retain only IOService-derived accel_ptr (atomic) + snapshot (res_self, seq).
+                prepResKey   = e->res_self;
+                prepResSeq   = e->seq;
                 prepAccelObj = static_cast<OSObject *>(e->accel_ptr);
                 prepAccelObj->retain();
             }
@@ -4486,7 +4546,6 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyAllocAlign, lazySwizzle, lazyBpe, lazyDcc, lazyDccMaxBlk,
             lazyWidth, lazyHeight, lazyVramPitch);
         if (brc != kIOReturnSuccess || !lazyBo) {
-            if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
             if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
             out->status = (brc == kIOReturnNoMemory || brc == kIOReturnNoResources)
                               ? RDNA4N_IOACCEL_RES_ERR_NO_MEM
@@ -4512,22 +4571,34 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             }
         }
         // Wire IOAccelVidMemory cleanly through Apple's IOAccelResource2::prepare/complete
-        // (under IOGraphicsAccelerator2::lock_busy, strictly outside gResRegLock & Session::lock)
-        // so IOAccelVidMemory's resident/wired flag bit (0x2) and vidmemList state are valid
-        // for subsequent IOSurfaceLock(ReadOnly) -> deviceCacheControl -> pageoff (slot 57).
-        if (prepResObj && prepAccelObj && gMeta.resLifecycleReady) {
-            const auto lockBusy   = reinterpret_cast<AccelLockBusyFn>(static_cast<uintptr_t>(gMeta.accelLockBusyFn));
-            const auto unlockBusy = reinterpret_cast<AccelLockBusyFn>(static_cast<uintptr_t>(gMeta.accelUnlockBusyFn));
-            const auto resPrep    = reinterpret_cast<ResPrepareFn>(static_cast<uintptr_t>(gMeta.resPrepareFn));
-            const auto resComp    = reinterpret_cast<ResCompleteFn>(static_cast<uintptr_t>(gMeta.resCompleteFn));
-            lockBusy(prepAccelObj);
-            const bool prepOk = resPrep(prepResObj);
-            if (prepOk) {
-                resComp(prepResObj);
+        // under IOGraphicsAccelerator2::acceleratorLock() (strict lock order:
+        // acceleratorLock -> gResRegLock) so fVidMemoryList (+0xb48) and non-atomic
+        // IOAccelResource2::{retain,release} are serialized with WindowServer & IOAccel.
+        if (prepResKey && prepAccelObj && gMeta.resLifecycleReady) {
+            const auto accelLock   = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelLockFn));
+            const auto accelUnlock = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelUnlockFn));
+            const auto resPrep     = reinterpret_cast<ResPrepareFn>(static_cast<uintptr_t>(gMeta.resPrepareFn));
+            const auto resComp     = reinterpret_cast<ResCompleteFn>(static_cast<uintptr_t>(gMeta.resCompleteFn));
+            accelLock(prepAccelObj);
+            OSObject *prepResObj = nullptr;
+            {
+                ScopedLock lk(gResRegLock);
+                GarnetResEntry *e2 = find_res_locked(prepResKey);
+                if (e2 && res_entry_matches_token(e2->inUse, e2->res_self, e2->seq, e2->accel_ptr,
+                                                  prepResKey, prepResSeq, prepAccelObj)) {
+                    prepResObj = static_cast<OSObject *>(prepResKey);
+                    prepResObj->retain();
+                }
             }
-            unlockBusy(prepAccelObj);
+            if (prepResObj) {
+                const bool prepOk = resPrep(prepResObj);
+                if (prepOk) {
+                    resComp(prepResObj);
+                }
+                prepResObj->release();
+            }
+            accelUnlock(prepAccelObj);
         }
-        if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
         if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
     }
 
@@ -4829,7 +4900,9 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 
         bool permDenied = false;
-        OSObject *dirtyResObj = nullptr;
+        void *dirtyResKey = nullptr;
+        uint64_t dirtyResSeq = 0ull;
+        OSObject *dirtyAccelObj = nullptr;
         OSObject *surfObj = nullptr;
         GarnetSharedVramBo *dirtyBo = nullptr;
         uint64_t myWriteGen = 0ull;
@@ -4878,9 +4951,13 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                                                                RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
             out->status             = RDNA4N_IOACCEL_RES_OK;
 
-            if (gMeta.resLifecycleReady && e->res_self) {
-                dirtyResObj = static_cast<OSObject *>(e->res_self);
-                dirtyResObj->retain();
+            if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr && e->seq != 0ull) {
+                // Never call non-atomic IOAccelResource2::retain() outside acceleratorLock();
+                // retain only IOService-derived accel_ptr (atomic) + snapshot (res_self, seq).
+                dirtyResKey   = e->res_self;
+                dirtyResSeq   = e->seq;
+                dirtyAccelObj = static_cast<OSObject *>(e->accel_ptr);
+                dirtyAccelObj->retain();
                 retain_bo(bo);
                 dirtyBo = bo;
                 __atomic_add_fetch(&bo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
@@ -4892,16 +4969,37 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         }
 
         // Notify IOSurfaceDeviceCache::setCurrent() + mark A's dirty-level bits via
-        // IOAccelResource2::dirtyLevel(0, 0) strictly OUTSIDE all Garnet locks (preserving
-        // IOSurface::fLock -> Garnet lock hierarchy). Because publish_dirty_inflight > 0
-        // across this window, concurrent IMPORT/SYNC_SEED serialize and never fire a spurious
-        // SDMA pageon from stale CPU SysMem before postSeed is recorded.
-        if (dirtyResObj && dirtyBo) {
-            const auto resDirty = reinterpret_cast<ResDirtyLevelFn>(
+        // IOAccelResource2::dirtyLevel(0, 0) strictly INSIDE IOGraphicsAccelerator2::acceleratorLock()
+        // and OUTSIDE all Garnet locks (strict lock order: acceleratorLock -> gResRegLock).
+        // Because publish_dirty_inflight > 0 across this window, concurrent IMPORT/SYNC_SEED
+        // serialize and never fire a spurious SDMA pageon from stale CPU SysMem before postSeed.
+        if (dirtyResKey && dirtyAccelObj && dirtyBo) {
+            const auto accelLock   = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelLockFn));
+            const auto accelUnlock = reinterpret_cast<AccelLockFn>(static_cast<uintptr_t>(gMeta.accelUnlockFn));
+            const auto resDirty    = reinterpret_cast<ResDirtyLevelFn>(
                 static_cast<uintptr_t>(gMeta.resDirtyLevelFn));
-            resDirty(dirtyResObj, 0u, 0u);
+            bool calledDirty = false;
+            accelLock(dirtyAccelObj);
+            OSObject *dirtyResObj = nullptr;
+            {
+                ScopedLock lk(gResRegLock);
+                GarnetResEntry *e2 = find_res_locked(dirtyResKey);
+                if (e2 && res_entry_matches_token(e2->inUse, e2->res_self, e2->seq, e2->accel_ptr,
+                                                  dirtyResKey, dirtyResSeq, dirtyAccelObj)) {
+                    dirtyResObj = static_cast<OSObject *>(dirtyResKey);
+                    dirtyResObj->retain();
+                }
+            }
+            if (dirtyResObj) {
+                resDirty(dirtyResObj, 0u, 0u);
+                dirtyResObj->release();
+                calledDirty = true;
+            }
+            accelUnlock(dirtyAccelObj);
+            dirtyAccelObj->release();
+
             uint32_t postSeed = 0u;
-            if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+            if (calledDirty && surfObj && gMeta.surfGetSeedFn != 0ull) {
                 const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
                     static_cast<uintptr_t>(gMeta.surfGetSeedFn));
                 postSeed = getSeed(surfObj);
@@ -4917,7 +5015,6 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 __atomic_sub_fetch(&dirtyBo->publish_dirty_inflight, 1u, __ATOMIC_ACQ_REL);
             }
             if (surfObj) surfObj->release();
-            dirtyResObj->release();
             release_bo_internal(dirtyBo, n1c_hung());
         }
         return kIOReturnSuccess;

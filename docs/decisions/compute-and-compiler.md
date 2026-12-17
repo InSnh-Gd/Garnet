@@ -74,7 +74,7 @@ Default `adaptive_enabled = false` (eager creation-time VRAM promotion within he
 - **Repos**: `Garnet` (`src/garnet/src/amd/mes_umq.cpp`, `src/garnet-metal/core/gm_timeline_sync.{h,c}`), `mesa` (`src/amd/darwin/`)
 
 ### Context
-The stock macOS `IOAcceleratorFamily2` path routes all Metal submissions through `IOAccelCommandQueue::submit_command_buffers`, taking `IOGraphicsAccelerator2::lock_busy()`, iterating `IOAccelShared2::lookupResource`, and dispatching through `IOAccelEventMachineFast2`.
+The stock macOS `IOAcceleratorFamily2` path routes all Metal submissions through `IOAccelCommandQueue::submit_command_buffers`, taking `IOGraphicsAccelerator2::acceleratorLock()` (acquiring `accel->_lock` and incrementing `lock_busy()`), iterating `IOAccelShared2::lookupResource`, and dispatching through `IOAccelEventMachineFast2`.
 
 ### Decision
 Retain Garnet's direct `'GRNT'` MES 12.1 UMQ (`RDNA4N_SEL_UMQ_CREATE` + BAR2 Page >= 1 doorbell), per-session read-only seqno page (`0x80000001`), timeline syncobjs (`RDNA4N_SEL_SUBMIT_TIMELINE`), and RADV GFX12 L2 writeback/idle optimizations.

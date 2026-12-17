@@ -1604,6 +1604,82 @@ static void test_dcc_zero_path_seed_publish_and_pageon_status() {
     assert(!should_scanout_prepare_pageon(true, false, 0u, false, 0u, 0u));
 }
 
+static void test_accel_lock_pair_verifier_and_token_match() {
+    // Real x86-64 IOAcceleratorFamily2::acceleratorLock / acceleratorUnlock machine bytes
+    // (lock_busy at 0x14ba6da2, unlock_busy at 0x14ba6db4, IOLock* at +0x88).
+    static const uint8_t kLockCode[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xfb, 0x4c, 0x8d, 0xb7, 0x90, 0x00, 0x00,
+        0x00, 0x4c, 0x89, 0xf7, 0xe8, 0x73, 0x39, 0x4a, 0xeb, 0x48, 0x8b, 0xbb, 0x88, 0x00, 0x00, 0x00,
+        0xe8, 0x47, 0x38, 0x4a, 0xeb, 0x4c, 0x89, 0xf7, 0xe8, 0x59, 0x39, 0x4a, 0xeb, 0x48, 0x89, 0xdf,
+        0xe8, 0xc7, 0xa5, 0x03, 0x00, 0x48, 0x8b, 0x03, 0x48, 0x8b, 0x80, 0x50, 0x08, 0x00, 0x00, 0x48,
+        0x8d, 0x35, 0xfc, 0x09, 0x05, 0x00, 0x48, 0x89, 0xdf, 0x31, 0xd2, 0x5b, 0x41, 0x5e, 0x5d, 0xff,
+        0xe0, 0x90,
+    };
+    static const uint8_t kUnlockCode[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x48, 0x89, 0xfb, 0x48, 0x8b, 0x07, 0x48, 0x8d, 0x35, 0xdd,
+        0x09, 0x05, 0x00, 0x31, 0xd2, 0xff, 0x90, 0x58, 0x08, 0x00, 0x00, 0x48, 0x89, 0xdf, 0xe8, 0x99,
+        0xa5, 0x03, 0x00, 0x48, 0x8b, 0xbb, 0x88, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0x5d,
+        0xe9, 0xeb, 0x37, 0x4a, 0xeb, 0x90,
+    };
+    static const uint8_t kBareLockBusy[] = {
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xc7, 0x58, 0x01, 0x00, 0x00, 0x5d, 0xe9, 0x7f, 0x93, 0x46,
+        0xeb, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    };
+    constexpr uint64_t kSlide = 0xffffff7fa0000000ull;
+    constexpr uint64_t kLockVm = kSlide + 0x14b6c7a6ull;
+    constexpr uint64_t kUnlockVm = kSlide + 0x14b6c7f8ull;
+    constexpr uint64_t kLockBusyVm = kSlide + 0x14ba6da2ull;
+    constexpr uint64_t kUnlockBusyVm = kSlide + 0x14ba6db4ull;
+
+    uint32_t off = 0u;
+    assert(garnet_ioaccel::validate_accel_lock_pair(
+        kLockCode, sizeof(kLockCode), kLockVm,
+        kUnlockCode, sizeof(kUnlockCode), kUnlockVm,
+        kLockBusyVm, kUnlockBusyVm, &off));
+    assert(off == 0x88u);
+
+    // Must fail closed on bare lock_busy/unlock_busy stubs.
+    off = 0xdeadbeefu;
+    assert(!garnet_ioaccel::validate_accel_lock_pair(
+        kBareLockBusy, sizeof(kBareLockBusy), kLockBusyVm,
+        kUnlockCode, sizeof(kUnlockCode), kUnlockVm,
+        kLockBusyVm, kUnlockBusyVm, &off));
+    assert(off == 0u);
+
+    // Must fail closed on mismatched IOLock* offset between lock and unlock.
+    uint8_t badUnlock[sizeof(kUnlockCode)];
+    std::memcpy(badUnlock, kUnlockCode, sizeof(badUnlock));
+    badUnlock[0x26] = 0x90u; // 0x88 -> 0x90
+    assert(!garnet_ioaccel::validate_accel_lock_pair(
+        kLockCode, sizeof(kLockCode), kLockVm,
+        badUnlock, sizeof(badUnlock), kUnlockVm,
+        kLockBusyVm, kUnlockBusyVm, &off));
+
+    // Must fail closed on wrong lock_busy target address.
+    assert(!garnet_ioaccel::validate_accel_lock_pair(
+        kLockCode, sizeof(kLockCode), kLockVm,
+        kUnlockCode, sizeof(kUnlockCode), kUnlockVm,
+        kLockBusyVm + 0x10ull, kUnlockBusyVm, &off));
+
+    // Must fail closed if mov rdi,[base+off] is missing before call lock_busy.
+    uint8_t noMutexLock[sizeof(kLockCode)];
+    std::memcpy(noMutexLock, kLockCode, sizeof(noMutexLock));
+    noMutexLock[0x19] = 0x90u;
+    assert(!garnet_ioaccel::validate_accel_lock_pair(
+        noMutexLock, sizeof(noMutexLock), kLockVm,
+        kUnlockCode, sizeof(kUnlockCode), kUnlockVm,
+        kLockBusyVm, kUnlockBusyVm, &off));
+
+    // ABA-safe (res_self, seq, accel_ptr) re-validation under acceleratorLock -> gResRegLock.
+    int resA = 1, resB = 2, accelA = 3, accelB = 4;
+    assert(garnet_ioaccel::res_entry_matches_token(true, &resA, 42ull, &accelA, &resA, 42ull, &accelA));
+    assert(!garnet_ioaccel::res_entry_matches_token(false, &resA, 42ull, &accelA, &resA, 42ull, &accelA));
+    assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 43ull, &accelA, &resA, 42ull, &accelA));
+    assert(!garnet_ioaccel::res_entry_matches_token(true, &resB, 42ull, &accelA, &resA, 42ull, &accelA));
+    assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 42ull, &accelB, &resA, 42ull, &accelA));
+    assert(!garnet_ioaccel::res_entry_matches_token(true, &resA, 0ull, &accelA, &resA, 0ull, &accelA));
+}
+
 int main() {
     struct Descriptor {
         unsigned depth = 1u;
@@ -1642,6 +1718,7 @@ int main() {
     test_primary_surface_set();
     test_tiled_64k_2d_layout_and_negotiation();
     test_dcc_zero_path_seed_publish_and_pageon_status();
+    test_accel_lock_pair_verifier_and_token_match();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }
