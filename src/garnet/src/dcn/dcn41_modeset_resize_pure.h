@@ -130,6 +130,7 @@ constexpr uint32_t kOtgMasterLockSelMask    = 0x0e000000u;
 constexpr uint32_t kOtgLockStatusMask       = (1u << 8);
 constexpr uint32_t kOtgUpdatePendingMask    = (1u << 4);
 constexpr uint32_t kOtgHDivModeMask         = 0x00000003u;
+constexpr uint32_t kOtgHDivModeManualBit    = 0x00000100u; // bit 8: OTG_H_TIMING_DIV_MODE_MANUAL
 constexpr uint32_t kOptcNumSeg1             = 0u;
 constexpr uint32_t kOptcNumSeg2             = 1u;
 constexpr uint32_t kOptcSegSrcNone          = 0x0fu;

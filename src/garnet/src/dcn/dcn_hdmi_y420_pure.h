@@ -72,6 +72,8 @@ constexpr uint32_t kOptcDataFmtMask            = 0x00000003u; // 0=RGB/444, 1=42
 constexpr uint32_t kSeg2Otg0HTimingCntl        = 0x1b2eu; // OTG0_OTG_H_TIMING_CNTL (stride 0x80)
 constexpr uint32_t kSeg2OtgStride              = 0x0080u;
 constexpr uint32_t kOtgHTimingDivModeMask      = 0x00000003u; // 0=1px/clk, 1=2px/clk (Y420 or 2:1 ODM)
+constexpr uint32_t kOtgHTimingDivModeManualBit = 0x00000100u; // bit 8: OTG_H_TIMING_DIV_MODE_MANUAL
+constexpr uint32_t kOtgHTimingCntlRestoreMask  = kOtgHTimingDivModeMask | kOtgHTimingDivModeManualBit;
 
 constexpr uint32_t kDigFifoPixPerCycleShift    = 8u;
 constexpr uint32_t kDigFifoPixPerCycleMask     = 0x00000300u; // 0=1px/clk, 1=2px/clk
@@ -610,7 +612,7 @@ inline void restore_pipe_y420_snapshot(const HwT &hw, uint32_t pipe, uint32_t ot
 	}
 	if (snap.otgHTimingCntl != 0xFFFFFFFFu) {
 		(void)hwdetail::safe_rmw(hw, 2u, kSeg2Otg0HTimingCntl + otgOff,
-		                         kOtgHTimingDivModeMask, snap.otgHTimingCntl);
+		                         kOtgHTimingCntlRestoreMask, snap.otgHTimingCntl);
 	}
 	if (snap.otgPixRateDiv != 0xFFFFFFFFu) {
 		const uint32_t divBit = otg_tmds_div_bit(otg);

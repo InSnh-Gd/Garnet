@@ -1572,6 +1572,27 @@ void test_secondary_dp_cold_start_and_rollback() {
 			       (syncMock.rd(2u, rdna4modeset::kSeg2Otg0PstateReg + ob) & 0x7FFFu) == 9u,
 			       "bringup_secondary_dp_link programs explicit DML 2.1 GlobalSync onto secondary OTG");
 		}
+
+		// Odd-HFP secondary DP timing (2560x1440@144Hz HFP=21) sets OTG_H_TIMING_DIV_MODE_MANUAL (bit 8).
+		{
+			MockSecDpHw oddMock;
+			oddMock.init(tc.aux, tc.hpd, tc.dig, tc.link, tc.otg);
+			seedLivePrimary(oddMock, /*priOtg=*/0u, /*priDig=*/0u, /*priLink=*/1u);
+			HdmiNegotiatedMode oddMode = mode1440;
+			oddMode.timing.hBlank = 160u;
+			oddMode.timing.hSyncOffset = 21u;
+			oddMode.timing.hSyncWidth = 32u;
+			oddMode.timing.pixelClockHz = 592000000ULL;
+			oddMode.dpLinkRate = 0x1Eu;
+			uint8_t oddRate = 0u;
+			SecondaryDpBringupDiag oddDiag {};
+			const bool oddOk = bringup_secondary_dp_link(
+			    oddMock.makeHw(), sec, dpcd, oddMode, kDefaultDprefClkHz, &oddRate, &oddDiag);
+			const uint32_t ob = tc.otg * rdna4modeset::kSeg2OtgStride;
+			expect(oddOk && oddMock.deniedWrites == 0u &&
+			       oddMock.rd(2u, rdna4modeset::kSeg2Otg0HTimingCntl + ob) == rdna4modeset::kOtgHDivModeManualBit,
+			       "bringup_secondary_dp_link sets OTG_H_TIMING_DIV_MODE_MANUAL (0x100) for odd-HFP timing");
+		}
 	}
 
 	// 3. Failure injection across every critical stage verifies exact SecondaryDpFailStage,
