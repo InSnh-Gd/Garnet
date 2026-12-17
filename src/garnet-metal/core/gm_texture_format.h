@@ -97,6 +97,7 @@ enum {
     GM_PF_Stencil8              = 253u,
     GM_PF_Depth24Unorm_Stencil8 = 255u,
     GM_PF_Depth32Float_Stencil8 = 260u,
+    GM_PF_X32_Stencil8          = 261u,
 };
 
 typedef enum {
@@ -168,6 +169,11 @@ bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_422(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
+uint32_t             gm_tex_copy_bpp(VkFormat vk_fmt, uint32_t raw_bpp, VkImageAspectFlags copy_aspect);
+VkImageAspectFlags   gm_tex_blit_copy_aspect(uint32_t mtl_pixel_format,
+                                             VkImageAspectFlags fmt_copy_aspect,
+                                             bool opt_depth,
+                                             bool opt_stencil);
 
 /* Integer render target clear saturation & color write-mask mapping. */
 bool     gm_intfmt_clear_value(uint32_t mtl_pixel_format, const double rgba[4], VkClearColorValue *out);

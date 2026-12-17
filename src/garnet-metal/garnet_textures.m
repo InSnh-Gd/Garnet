@@ -3659,12 +3659,6 @@ static VkImageAspectFlags gm_tex_single_copy_aspect(RDNA4Texture *tex, const RDN
     return VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
-static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspect) {
-    if (copyAspect == VK_IMAGE_ASPECT_STENCIL_BIT) return 1u;
-    if (copyAspect == VK_IMAGE_ASPECT_DEPTH_BIT && f && f->vk == VK_FORMAT_D32_SFLOAT_S8_UINT) return 4u;
-    return (f && f->bpp) ? (NSUInteger)f->bpp : 4u;
-}
-
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pf textureType:(MTLTextureType)tt
                                          levels:(NSRange)levelRange slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle {
@@ -3835,7 +3829,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     const RDNA4Fmt *f = _fmt ?: rdna4_fmt(_pf);
     if (!f) return;
     const VkImageAspectFlags copyAspect = gm_tex_single_copy_aspect(self, f);
-    const NSUInteger bpp = gm_tex_copy_bpp(f, copyAspect);
+    const NSUInteger bpp = (NSUInteger)gm_tex_copy_bpp(f->vk, f->bpp, copyAspect);
     const NSUInteger bd = f->blockDim ? (NSUInteger)f->blockDim : 1u;
     const NSUInteger blockCols = (region.size.width + bd - 1u) / bd;
     const NSUInteger blockRows = (region.size.height + bd - 1u) / bd;
@@ -4098,7 +4092,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     const RDNA4Fmt *f = _fmt ?: rdna4_fmt(_pf);
     if (!f) return;
     const VkImageAspectFlags copyAspect = gm_tex_single_copy_aspect(self, f);
-    const NSUInteger bpp = gm_tex_copy_bpp(f, copyAspect);
+    const NSUInteger bpp = (NSUInteger)gm_tex_copy_bpp(f->vk, f->bpp, copyAspect);
     const NSUInteger bd = f->blockDim ? (NSUInteger)f->blockDim : 1u;
     const NSUInteger blockCols = (region.size.width + bd - 1u) / bd;
     const NSUInteger blockRows = (region.size.height + bd - 1u) / bd;

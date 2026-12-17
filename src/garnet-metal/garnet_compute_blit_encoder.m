@@ -2313,17 +2313,38 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 
-static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption options) {
-    if (options & MTLBlitOptionDepthFromDepthStencil) return VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (options & MTLBlitOptionStencilFromDepthStencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+static VkImageAspectFlags gm_blit_aspect_tex(RDNA4Texture *tex, const RDNA4Fmt *f, MTLBlitOption options) {
+    return gm_tex_blit_copy_aspect(tex ? (uint32_t)tex->_pf : 0u,
+                                   f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+                                   (options & MTLBlitOptionDepthFromDepthStencil) != 0u,
+                                   (options & MTLBlitOptionStencilFromDepthStencil) != 0u);
 }
 
-static VkImageAspectFlags gm_blit_aspect_tex(RDNA4Texture *tex, const RDNA4Fmt *f, MTLBlitOption options) {
-    if (options & MTLBlitOptionDepthFromDepthStencil) return VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (options & MTLBlitOptionStencilFromDepthStencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    if (tex && tex->_pf == MTLPixelFormatX32_Stencil8) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+typedef struct {
+    __unsafe_unretained RDNA4CommandBuffer *cb;
+    __unsafe_unretained id                  dev;
+} gm_blit_ds_scratch_ctx_t;
+
+static bool gm_blit_ds_scratch_alloc(void *ctx, uint64_t size, gm_sdma_scratch_slice_t *out_slice) {
+    gm_blit_ds_scratch_ctx_t *sc = (gm_blit_ds_scratch_ctx_t *)ctx;
+    if (!sc || !sc->cb || !sc->dev || !out_slice || size == 0ull || size > UINT64_MAX - 3ull) {
+        return false;
+    }
+    const uint64_t alignedSize = (size + 3ull) & ~3ull;
+    if (alignedSize > (uint64_t)NSUIntegerMax) return false;
+    RDNA4Buffer *tmp = [[RDNA4Buffer alloc] initWithDevice:sc->dev
+                                                    length:(NSUInteger)alignedSize
+                                                   options:MTLResourceStorageModePrivate
+                                                     error:NULL];
+    if (!tmp) return false;
+    const VkBuffer vkBuf = [tmp vkBuffer];
+    const uint64_t vkOff = (uint64_t)[tmp rdna4VkOffset];
+    if (vkBuf == VK_NULL_HANDLE || (vkOff & 3ull) != 0ull) return false;
+    [sc->cb rdna4Retain:tmp];
+    out_slice->buf = vkBuf;
+    out_slice->offset = vkOff;
+    out_slice->size = alignedSize;
+    return true;
 }
 
 static BOOL gm_sdma_blit_env_disabled(void) {
@@ -2471,9 +2492,10 @@ static BOOL gm_sdma_blit_env_disabled(void) {
             }
         }
     }
-    const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
-    uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
-    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    const RDNA4Fmt *f = dt->_fmt ?: rdna4_fmt(dt->_pf);
+    const VkImageAspectFlags copyAspect = gm_blit_aspect_tex(dt, f, options);
+    const uint32_t bpp = gm_tex_copy_bpp(f ? f->vk : VK_FORMAT_UNDEFINED, f ? f->bpp : 0u, copyAspect);
+    const uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     const BOOL fullLvl0 = (level == 0u && slice == 0u &&
                            origin.x == 0u && origin.y == 0u && origin.z == 0u &&
@@ -2490,16 +2512,26 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
         &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
     const uint64_t srcVkBase = (uint64_t)[sb rdna4VkOffset];
+    uint64_t srcVkOff = 0ull, srcVkLen = 0ull;
+    if (__builtin_add_overflow(srcVkBase, (uint64_t)soff, &srcVkOff) ||
+        __builtin_add_overflow(srcVkBase, (uint64_t)sb->_len, &srcVkLen)) {
+        [_cb rdna4Fail:rdna4_err(70, @"blit buffer-to-texture offset overflow")];
+        return;
+    }
+    gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
+    const bool isDS = ([dt rdna4IsDS] || dt->_pf == MTLPixelFormatX32_Stencil8 ||
+                       (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_BUF_TO_TEX,
         .buf              = [sb vkBuffer],
-        .buf_off          = srcVkBase + (uint64_t)soff,
-        .buf_len          = srcVkBase + (uint64_t)sb->_len,
+        .buf_off          = srcVkOff,
+        .buf_len          = srcVkLen,
         .bytes_per_row    = (uint64_t)bpr,
         .bytes_per_image  = (uint64_t)bpi,
         .img              = dt->_img,
+        .img_vk_fmt       = f ? f->vk : VK_FORMAT_UNDEFINED,
         .img_layout       = dstLay,
-        .aspect_mask      = gm_blit_aspect(f, options),
+        .aspect_mask      = copyAspect,
         .mip_level        = (uint32_t)(level + dt->_parentLevel),
         .array_slice      = (uint32_t)(slice + dt->_parentSlice),
         .origin_x         = (int32_t)origin.x,
@@ -2512,13 +2544,21 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .block_dim        = bd,
         .sample_count     = (uint32_t)(dt->_samples ?: 1u),
         .is_3d            = (dt->_tt == MTLTextureType3D) ? true : false,
-        .is_depth_stencil = [dt rdna4IsDS] ? true : false,
+        .is_depth_stencil = isDS,
         .dst_read_only    = dt->_hostReadOnly ? true : false,
         .host_only        = (sb->_mem.hostImported && !sb->_mem.devLocal) ? true : false,
+        .scratch_alloc    = gm_blit_ds_scratch_alloc,
+        .scratch_ctx      = &dsScratch,
     };
     [self rdna4EmitIntraBlitBarrierIfNeeded];
-    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
+    gm_sdma_buf_tex_plan_t btPlan = { 0 };
+    if (!gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                     &sdmaCaps, &btReq, NULL, NULL, NULL, &btPlan)) {
+        if (btPlan.needs_ds_align_staging && _cb->_core.error_code == -ENOMEM) {
+            [_cb rdna4Fail:rdna4_err(70, @"unaligned depth/stencil staging buffer allocation failed")];
+        }
+        return;
+    }
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
     _transferWriteDirty = YES;
@@ -2551,9 +2591,10 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4Retain:db];
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
-    const RDNA4Fmt *f = rdna4_fmt(st->_pf);
-    uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
-    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    const RDNA4Fmt *f = st->_fmt ?: rdna4_fmt(st->_pf);
+    const VkImageAspectFlags copyAspect = gm_blit_aspect_tex(st, f, options);
+    const uint32_t bpp = gm_tex_copy_bpp(f ? f->vk : VK_FORMAT_UNDEFINED, f ? f->bpp : 0u, copyAspect);
+    const uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
     {
         RDNA4Texture *sroot = st;
         while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
@@ -2577,16 +2618,26 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     const gm_sdma_blit_caps_t sdmaCaps = gm_sdma_blit_caps_from_device(
         &RDNA4R.coreDev, RDNA4R.sdmaRingFlags, envDisabled ? true : false);
     const uint64_t dstVkBase = (uint64_t)[db rdna4VkOffset];
+    uint64_t dstVkOff = 0ull, dstVkLen = 0ull;
+    if (__builtin_add_overflow(dstVkBase, (uint64_t)doff, &dstVkOff) ||
+        __builtin_add_overflow(dstVkBase, (uint64_t)db->_len, &dstVkLen)) {
+        [_cb rdna4Fail:rdna4_err(70, @"blit texture-to-buffer offset overflow")];
+        return;
+    }
+    gm_blit_ds_scratch_ctx_t dsScratch = { .cb = _cb, .dev = _dev };
+    const bool isDS = ([st rdna4IsDS] || st->_pf == MTLPixelFormatX32_Stencil8 ||
+                       (copyAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
     const gm_sdma_buf_tex_req_t btReq = {
         .dir              = GM_SDMA_DIR_TEX_TO_BUF,
         .buf              = [db vkBuffer],
-        .buf_off          = dstVkBase + (uint64_t)doff,
-        .buf_len          = dstVkBase + (uint64_t)db->_len,
+        .buf_off          = dstVkOff,
+        .buf_len          = dstVkLen,
         .bytes_per_row    = (uint64_t)bpr,
         .bytes_per_image  = (uint64_t)bpi,
         .img              = st->_img,
+        .img_vk_fmt       = f ? f->vk : VK_FORMAT_UNDEFINED,
         .img_layout       = srcLay,
-        .aspect_mask      = gm_blit_aspect(f, options),
+        .aspect_mask      = copyAspect,
         .mip_level        = (uint32_t)(level + st->_parentLevel),
         .array_slice      = (uint32_t)(slice + st->_parentSlice),
         .origin_x         = (int32_t)origin.x,
@@ -2599,13 +2650,21 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .block_dim        = bd,
         .sample_count     = (uint32_t)(st->_samples ?: 1u),
         .is_3d            = (st->_tt == MTLTextureType3D) ? true : false,
-        .is_depth_stencil = [st rdna4IsDS] ? true : false,
+        .is_depth_stencil = isDS,
         .dst_read_only    = db->_hostReadOnly ? true : false,
         .host_only        = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
+        .scratch_alloc    = gm_blit_ds_scratch_alloc,
+        .scratch_ctx      = &dsScratch,
     };
     [self rdna4EmitIntraBlitBarrierIfNeeded];
-    (void)gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
-                                      &sdmaCaps, &btReq, NULL, NULL, NULL, NULL);
+    gm_sdma_buf_tex_plan_t btPlan = { 0 };
+    if (!gm_sdma_blit_record_buf_tex(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
+                                     &sdmaCaps, &btReq, NULL, NULL, NULL, &btPlan)) {
+        if (btPlan.needs_ds_align_staging && _cb->_core.error_code == -ENOMEM) {
+            [_cb rdna4Fail:rdna4_err(70, @"unaligned depth/stencil staging buffer allocation failed")];
+        }
+        return;
+    }
     _blittedAny = YES;
     _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;

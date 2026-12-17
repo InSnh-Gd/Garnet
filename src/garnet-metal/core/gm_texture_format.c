@@ -127,7 +127,7 @@ bool gm_fmt_is_422(uint32_t mtl_pixel_format) {
 }
 
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
-    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
+    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == GM_PF_X32_Stencil8) return true;
     if (gm_fmt_is_422(base_fmt) || gm_fmt_is_422(view_fmt)) {
         return gm_fmt_is_422(base_fmt) && gm_fmt_is_422(view_fmt);
     }
@@ -145,6 +145,24 @@ bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
         return a->srgb_partner == b->vk_fmt;
     }
     return a->bytes_per_block == b->bytes_per_block;
+}
+
+uint32_t gm_tex_copy_bpp(VkFormat vk_fmt, uint32_t raw_bpp, VkImageAspectFlags copy_aspect) {
+    if (copy_aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return 1u;
+    if (copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT && vk_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) return 4u;
+    return raw_bpp ? raw_bpp : 4u;
+}
+
+VkImageAspectFlags gm_tex_blit_copy_aspect(uint32_t mtl_pixel_format,
+                                           VkImageAspectFlags fmt_copy_aspect,
+                                           bool opt_depth,
+                                           bool opt_stencil) {
+    if (opt_depth) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (opt_stencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (mtl_pixel_format == GM_PF_X32_Stencil8 || mtl_pixel_format == GM_PF_Stencil8) {
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return fmt_copy_aspect ? fmt_copy_aspect : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
 static uint32_t gm_clamp_u32_from_double(double v, uint32_t hi) {

@@ -290,6 +290,17 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
 
 /* ---- Async Buffer <-> Texture Transfer Routing & Timeline Handoff ---- */
 
+static inline uint32_t gm_sdma_buf_tex_effective_bpp(const gm_sdma_buf_tex_req_t *req) {
+    if (!req || req->bpp == 0u) return 0u;
+    const VkImageAspectFlags aspect = req->aspect_mask ? req->aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkFormat vk_fmt = req->img_vk_fmt;
+    if (vk_fmt == VK_FORMAT_UNDEFINED && req->is_depth_stencil && req->bpp == 8u &&
+        aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+        vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    }
+    return gm_tex_copy_bpp(vk_fmt, req->bpp, aspect);
+}
+
 static void gm_sdma_fill_buf_img_region(const gm_sdma_buf_tex_req_t *req,
                                         uint64_t buf_off,
                                         int32_t oy,
@@ -298,7 +309,8 @@ static void gm_sdma_fill_buf_img_region(const gm_sdma_buf_tex_req_t *req,
                                         uint32_t d,
                                         VkBufferImageCopy *out) {
     const uint32_t bd = req->block_dim ? req->block_dim : 1u;
-    const uint32_t bpp = req->bpp ? req->bpp : 4u;
+    const uint32_t eff_bpp = gm_sdma_buf_tex_effective_bpp(req);
+    const uint32_t bpp = eff_bpp ? eff_bpp : 4u;
     const bool multi_depth = req->is_3d && d > 1u;
     *out = (VkBufferImageCopy){
         .bufferOffset = (VkDeviceSize)buf_off,
@@ -334,8 +346,9 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
         plan.err_code = -EACCES;
         return plan;
     }
+    const uint32_t eff_bpp = gm_sdma_buf_tex_effective_bpp(req);
     if (req->buf == VK_NULL_HANDLE || req->img == VK_NULL_HANDLE ||
-        req->width == 0u || req->height == 0u || req->depth == 0u || req->bpp == 0u) {
+        req->width == 0u || req->height == 0u || req->depth == 0u || eff_bpp == 0u) {
         plan.route = GM_SDMA_ROUTE_REJECT;
         plan.reason = GM_SDMA_REASON_INVALID_ARGS;
         plan.err_code = -EINVAL;
@@ -346,13 +359,13 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     const uint64_t row_blocks = ((uint64_t)req->width + (uint64_t)(bd - 1u)) / (uint64_t)bd;
     const uint64_t col_blocks = ((uint64_t)req->height + (uint64_t)(bd - 1u)) / (uint64_t)bd;
     if (row_blocks == 0ull || col_blocks == 0ull ||
-        row_blocks > UINT64_MAX / (uint64_t)req->bpp) {
+        row_blocks > UINT64_MAX / (uint64_t)eff_bpp) {
         plan.route = GM_SDMA_ROUTE_REJECT;
         plan.reason = GM_SDMA_REASON_OUT_OF_BOUNDS;
         plan.err_code = -ERANGE;
         return plan;
     }
-    const uint64_t min_row_bytes = row_blocks * (uint64_t)req->bpp;
+    const uint64_t min_row_bytes = row_blocks * (uint64_t)eff_bpp;
     const uint64_t row_bytes = req->bytes_per_row ? req->bytes_per_row : min_row_bytes;
     const uint64_t prior_rows = col_blocks - 1ull;
     if (row_bytes < min_row_bytes ||
@@ -403,19 +416,24 @@ gm_sdma_buf_tex_plan_t gm_sdma_blit_plan_buf_tex(const gm_sdma_blit_caps_t *caps
     }
 
     const uint64_t total_bytes = min_required_bytes;
+    const bool is_ds = req->is_depth_stencil ||
+        ((req->aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
 
     plan.total_bytes = total_bytes;
     plan.row_stride_bytes = row_bytes;
     plan.slice_stride_bytes = slice_bytes;
     plan.rows_per_chunk = req->height;
     plan.segment_count = 1ull;
+    /* VUID-vkCmdCopy{BufferToImage,ImageToBuffer}-bufferOffset-07978: depth/stencil copies require
+     * a 4-byte aligned total Vulkan bufferOffset regardless of host-only or inline routing. */
+    plan.needs_ds_align_staging = is_ds && ((req->buf_off & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull);
 
     if (req->host_only) {
         plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
         plan.reason = GM_SDMA_REASON_HOST_ONLY;
         return plan;
     }
-    if (req->is_depth_stencil || req->sample_count > 1u) {
+    if (is_ds || req->sample_count > 1u) {
         plan.route = GM_SDMA_ROUTE_INLINE_FALLBACK;
         plan.reason = GM_SDMA_REASON_UNSUPPORTED_IMG;
         return plan;
@@ -507,6 +525,109 @@ bool gm_sdma_blit_record_buf_tex(gm_vk_device_t *vkd,
     }
 
     if (plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK) {
+        if (plan.needs_ds_align_staging) {
+            if (!vkd->vk.cmd_copy_buffer || !vkd->vk.cmd_pipeline_barrier ||
+                (req->dir == GM_SDMA_DIR_BUF_TO_TEX && !vkd->vk.cmd_copy_buffer_to_image) ||
+                (req->dir == GM_SDMA_DIR_TEX_TO_BUF && !vkd->vk.cmd_copy_image_to_buffer)) {
+                gm_cb_fail(cb, -EINVAL);
+                if (stats_out) stats_out->rejected_copies++;
+                return false;
+            }
+            gm_sdma_scratch_slice_t sc;
+            memset(&sc, 0, sizeof(sc));
+            if (!req->scratch_alloc ||
+                !req->scratch_alloc(req->scratch_ctx, plan.total_bytes, &sc) ||
+                sc.buf == VK_NULL_HANDLE ||
+                (sc.offset & (GM_SDMA_BLIT_ALIGN_BYTES - 1ull)) != 0ull ||
+                sc.size < plan.total_bytes) {
+                gm_cb_fail(cb, -ENOMEM);
+                if (stats_out) stats_out->rejected_copies++;
+                return false;
+            }
+            VkBufferImageCopy bic;
+            gm_sdma_fill_buf_img_region(req, sc.offset, req->origin_y, req->origin_z,
+                                        req->height, req->depth, &bic);
+            VkMemoryBarrier mb = {
+                .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            if (req->dir == GM_SDMA_DIR_BUF_TO_TEX) {
+                VkBufferCopy bc = {
+                    .srcOffset = req->buf_off,
+                    .dstOffset = sc.offset,
+                    .size      = plan.total_bytes,
+                };
+                vkd->vk.cmd_copy_buffer(cmd, req->buf, sc.buf, 1u, &bc);
+                vkd->vk.cmd_pipeline_barrier(cmd,
+                                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+                vkd->vk.cmd_copy_buffer_to_image(cmd, sc.buf, req->img, req->img_layout, 1u, &bic);
+            } else {
+                vkd->vk.cmd_copy_image_to_buffer(cmd, req->img, req->img_layout, sc.buf, 1u, &bic);
+                vkd->vk.cmd_pipeline_barrier(cmd,
+                                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+                const uint32_t eff_bpp = gm_sdma_buf_tex_effective_bpp(req);
+                const uint32_t bd = req->block_dim ? req->block_dim : 1u;
+                const uint64_t row_blocks = ((uint64_t)req->width + (uint64_t)(bd - 1u)) / (uint64_t)bd;
+                const uint64_t col_blocks = ((uint64_t)req->height + (uint64_t)(bd - 1u)) / (uint64_t)bd;
+                const uint64_t min_row_bytes = row_blocks * (uint64_t)eff_bpp;
+                const uint64_t tight_slice_bytes = (col_blocks - 1ull) * plan.row_stride_bytes + min_row_bytes;
+                if (plan.row_stride_bytes == min_row_bytes &&
+                    (req->depth <= 1u || plan.slice_stride_bytes == tight_slice_bytes)) {
+                    VkBufferCopy bc = {
+                        .srcOffset = sc.offset,
+                        .dstOffset = req->buf_off,
+                        .size      = plan.total_bytes,
+                    };
+                    vkd->vk.cmd_copy_buffer(cmd, sc.buf, req->buf, 1u, &bc);
+                } else {
+                    /* Preserve caller's inter-row/inter-slice padding bytes instead of
+                     * copying uninitialized scratch padding into the destination buffer. */
+                    VkBufferCopy batch[GM_SDMA_BLIT_REGION_BATCH];
+                    uint32_t bn = 0u;
+                    for (uint32_t z = 0u; z < req->depth; ++z) {
+                        const uint64_t z_off = (uint64_t)z * plan.slice_stride_bytes;
+                        if (plan.row_stride_bytes == min_row_bytes) {
+                            batch[bn++] = (VkBufferCopy){
+                                .srcOffset = sc.offset + z_off,
+                                .dstOffset = req->buf_off + z_off,
+                                .size      = tight_slice_bytes,
+                            };
+                            if (bn == GM_SDMA_BLIT_REGION_BATCH) {
+                                vkd->vk.cmd_copy_buffer(cmd, sc.buf, req->buf, bn, batch);
+                                bn = 0u;
+                            }
+                        } else {
+                            for (uint64_t y = 0u; y < col_blocks; ++y) {
+                                const uint64_t off = z_off + y * plan.row_stride_bytes;
+                                batch[bn++] = (VkBufferCopy){
+                                    .srcOffset = sc.offset + off,
+                                    .dstOffset = req->buf_off + off,
+                                    .size      = min_row_bytes,
+                                };
+                                if (bn == GM_SDMA_BLIT_REGION_BATCH) {
+                                    vkd->vk.cmd_copy_buffer(cmd, sc.buf, req->buf, bn, batch);
+                                    bn = 0u;
+                                }
+                            }
+                        }
+                    }
+                    if (bn > 0u) {
+                        vkd->vk.cmd_copy_buffer(cmd, sc.buf, req->buf, bn, batch);
+                    }
+                }
+            }
+            cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+            if (stats_out) {
+                stats_out->fallback_copies++;
+                stats_out->fallback_bytes += plan.total_bytes;
+            }
+            return true;
+        }
         VkBufferImageCopy bic;
         gm_sdma_fill_buf_img_region(req, req->buf_off, req->origin_y, req->origin_z,
                                     req->height, req->depth, &bic);

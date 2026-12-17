@@ -129,30 +129,44 @@ typedef enum {
 } gm_sdma_buf_tex_dir_t;
 
 typedef struct {
-    gm_sdma_buf_tex_dir_t dir;
-    VkBuffer              buf;
-    uint64_t              buf_off;
-    uint64_t              buf_len;
-    uint64_t              bytes_per_row;
-    uint64_t              bytes_per_image;
-    VkImage               img;
-    VkImageLayout         img_layout;
-    VkImageAspectFlags    aspect_mask;
-    uint32_t              mip_level;
-    uint32_t              array_slice;
-    int32_t               origin_x;
-    int32_t               origin_y;
-    int32_t               origin_z;
-    uint32_t              width;
-    uint32_t              height;
-    uint32_t              depth;
-    uint32_t              bpp;          /* Bytes per pixel (or compressed block) */
-    uint32_t              block_dim;    /* 1 for uncompressed, 4 for BC/ASTC */
-    uint32_t              sample_count; /* 1 for single-sampled */
-    bool                  is_3d;
-    bool                  is_depth_stencil;
-    bool                  dst_read_only;
-    bool                  host_only;
+    VkBuffer buf;
+    uint64_t offset; /* Must be 4-byte aligned ((offset & 3ull) == 0ull) */
+    uint64_t size;   /* Must be >= requested size */
+} gm_sdma_scratch_slice_t;
+
+/* Allocator callback for 4-byte-aligned scratch buffers used by unaligned depth/stencil copies. */
+typedef bool (*gm_sdma_scratch_alloc_fn)(void *ctx,
+                                         uint64_t size,
+                                         gm_sdma_scratch_slice_t *out_slice);
+
+typedef struct {
+    gm_sdma_buf_tex_dir_t    dir;
+    VkBuffer                 buf;
+    uint64_t                 buf_off;         /* Total Vulkan buffer offset ([buf rdna4VkOffset] + off) */
+    uint64_t                 buf_len;         /* Total Vulkan buffer end ([buf rdna4VkOffset] + len) */
+    uint64_t                 bytes_per_row;
+    uint64_t                 bytes_per_image;
+    VkImage                  img;
+    VkFormat                 img_vk_fmt;      /* Optional VkFormat (e.g., VK_FORMAT_D32_SFLOAT_S8_UINT) */
+    VkImageLayout            img_layout;
+    VkImageAspectFlags       aspect_mask;
+    uint32_t                 mip_level;
+    uint32_t                 array_slice;
+    int32_t                  origin_x;
+    int32_t                  origin_y;
+    int32_t                  origin_z;
+    uint32_t                 width;
+    uint32_t                 height;
+    uint32_t                 depth;
+    uint32_t                 bpp;             /* Format or aspect bytes per pixel (or compressed block) */
+    uint32_t                 block_dim;       /* 1 for uncompressed, 4 for BC/ASTC */
+    uint32_t                 sample_count;    /* 1 for single-sampled */
+    bool                     is_3d;
+    bool                     is_depth_stencil;
+    bool                     dst_read_only;
+    bool                     host_only;
+    gm_sdma_scratch_alloc_fn scratch_alloc;   /* Required when depth/stencil copy has (buf_off & 3) != 0 */
+    void                    *scratch_ctx;
 } gm_sdma_buf_tex_req_t;
 
 typedef struct {
@@ -165,6 +179,7 @@ typedef struct {
     uint32_t              rows_per_chunk;
     uint64_t              segment_count;
     bool                  needs_timeline_handoff;
+    bool                  needs_ds_align_staging; /* True when DS copy total buf_off % 4 != 0 */
 } gm_sdma_buf_tex_plan_t;
 
 typedef int (*gm_sdma_async_buf_tex_fn)(void *ctx,

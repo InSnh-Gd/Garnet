@@ -526,11 +526,385 @@ static void test_buf_tex_async_routing_and_timeline_handoff(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef enum {
+    DS_OP_COPY_BUF = 1,
+    DS_OP_BARRIER  = 2,
+    DS_OP_B2I      = 3,
+    DS_OP_I2B      = 4,
+} ds_op_kind_t;
+
+typedef struct {
+    ds_op_kind_t       ops[16];
+    uint32_t           op_count;
+    VkBuffer           last_copy_src;
+    VkBuffer           last_copy_dst;
+    VkBufferCopy       last_copy;
+    VkBufferCopy       copy_regions[32];
+    uint32_t           copy_region_count;
+    VkPipelineStageFlags last_bar_src_stage;
+    VkPipelineStageFlags last_bar_dst_stage;
+    VkAccessFlags      last_bar_src_access;
+    VkAccessFlags      last_bar_dst_access;
+    VkBuffer           last_img_buf;
+    VkBufferImageCopy  last_bic;
+} ds_trace_t;
+
+static ds_trace_t g_ds_trace;
+
+static void ds_trace_reset(void) {
+    memset(&g_ds_trace, 0, sizeof(g_ds_trace));
+}
+
+static VKAPI_ATTR void VKAPI_CALL ds_rec_copy_buf(VkCommandBuffer cmd,
+                                                  VkBuffer src, VkBuffer dst,
+                                                  uint32_t count, const VkBufferCopy *regions) {
+    (void)cmd;
+    assert(count >= 1u && regions != NULL);
+    assert(g_ds_trace.op_count < 16u);
+    g_ds_trace.ops[g_ds_trace.op_count++] = DS_OP_COPY_BUF;
+    g_ds_trace.last_copy_src = src;
+    g_ds_trace.last_copy_dst = dst;
+    g_ds_trace.last_copy = regions[0];
+    for (uint32_t i = 0u; i < count && g_ds_trace.copy_region_count < 32u; ++i) {
+        g_ds_trace.copy_regions[g_ds_trace.copy_region_count++] = regions[i];
+    }
+}
+
+static VKAPI_ATTR void VKAPI_CALL ds_rec_barrier(VkCommandBuffer cmd,
+                                                 VkPipelineStageFlags srcStage,
+                                                 VkPipelineStageFlags dstStage,
+                                                 VkDependencyFlags flags,
+                                                 uint32_t memCount, const VkMemoryBarrier *memBars,
+                                                 uint32_t bufCount, const VkBufferMemoryBarrier *bufBars,
+                                                 uint32_t imgCount, const VkImageMemoryBarrier *imgBars) {
+    (void)cmd; (void)flags; (void)bufCount; (void)bufBars; (void)imgCount; (void)imgBars;
+    assert(memCount == 1u && memBars != NULL);
+    assert(g_ds_trace.op_count < 16u);
+    g_ds_trace.ops[g_ds_trace.op_count++] = DS_OP_BARRIER;
+    g_ds_trace.last_bar_src_stage = srcStage;
+    g_ds_trace.last_bar_dst_stage = dstStage;
+    g_ds_trace.last_bar_src_access = memBars[0].srcAccessMask;
+    g_ds_trace.last_bar_dst_access = memBars[0].dstAccessMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL ds_rec_b2i(VkCommandBuffer cmd,
+                                             VkBuffer src, VkImage dst, VkImageLayout lay,
+                                             uint32_t count, const VkBufferImageCopy *regions) {
+    (void)cmd; (void)dst; (void)lay;
+    assert(count == 1u && regions != NULL);
+    assert(g_ds_trace.op_count < 16u);
+    g_ds_trace.ops[g_ds_trace.op_count++] = DS_OP_B2I;
+    g_ds_trace.last_img_buf = src;
+    g_ds_trace.last_bic = regions[0];
+}
+
+static VKAPI_ATTR void VKAPI_CALL ds_rec_i2b(VkCommandBuffer cmd,
+                                             VkImage src, VkImageLayout lay, VkBuffer dst,
+                                             uint32_t count, const VkBufferImageCopy *regions) {
+    (void)cmd; (void)src; (void)lay;
+    assert(count == 1u && regions != NULL);
+    assert(g_ds_trace.op_count < 16u);
+    g_ds_trace.ops[g_ds_trace.op_count++] = DS_OP_I2B;
+    g_ds_trace.last_img_buf = dst;
+    g_ds_trace.last_bic = regions[0];
+}
+
+typedef struct {
+    VkBuffer buf;
+    uint64_t offset;
+    uint64_t force_size; /* 0 => honor requested size rounded up to 4 */
+    bool     fail_oom;
+    uint32_t calls;
+    uint64_t last_req_size;
+} ds_scratch_mock_t;
+
+static bool ds_scratch_alloc_cb(void *ctx, uint64_t size, gm_sdma_scratch_slice_t *out) {
+    ds_scratch_mock_t *m = (ds_scratch_mock_t *)ctx;
+    m->calls++;
+    m->last_req_size = size;
+    if (m->fail_oom) return false;
+    out->buf = m->buf;
+    out->offset = m->offset;
+    out->size = m->force_size ? m->force_size : ((size + 3ull) & ~3ull);
+    return true;
+}
+
+static void test_depth_stencil_bpp_view_aspect_and_unaligned_staging(void) {
+    /* 1. Core gm_tex_copy_bpp and gm_tex_blit_copy_aspect unit checks. */
+    assert(gm_tex_copy_bpp(VK_FORMAT_D32_SFLOAT_S8_UINT, 8u, VK_IMAGE_ASPECT_STENCIL_BIT) == 1u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_D32_SFLOAT_S8_UINT, 8u, VK_IMAGE_ASPECT_DEPTH_BIT) == 4u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_S8_UINT, 1u, VK_IMAGE_ASPECT_STENCIL_BIT) == 1u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_D16_UNORM, 2u, VK_IMAGE_ASPECT_DEPTH_BIT) == 2u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_D32_SFLOAT, 4u, VK_IMAGE_ASPECT_DEPTH_BIT) == 4u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_R8G8B8A8_UNORM, 4u, VK_IMAGE_ASPECT_COLOR_BIT) == 4u);
+
+    /* X32_Stencil8 view without explicit stencil option resolves STENCIL aspect (not DEPTH/COLOR). */
+    assert(gm_tex_blit_copy_aspect(GM_PF_X32_Stencil8, VK_IMAGE_ASPECT_DEPTH_BIT, false, false) ==
+           VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_X32_Stencil8, 0u, false, false) ==
+           VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_Depth32Float_Stencil8, VK_IMAGE_ASPECT_DEPTH_BIT, false, true) ==
+           VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_Depth32Float_Stencil8, VK_IMAGE_ASPECT_DEPTH_BIT, true, false) ==
+           VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_Stencil8, VK_IMAGE_ASPECT_STENCIL_BIT, false, false) ==
+           VK_IMAGE_ASPECT_STENCIL_BIT);
+
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.cmd_copy_buffer = ds_rec_copy_buf;
+    vk.cmd_pipeline_barrier = ds_rec_barrier;
+    vk.cmd_copy_buffer_to_image = ds_rec_b2i;
+    vk.cmd_copy_image_to_buffer = ds_rec_i2b;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    memset(&cb, 0, sizeof(cb));
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x8001u;
+    const VkBuffer userBuf = (VkBuffer)(uintptr_t)0x8101u;
+    const VkBuffer scratchBuf = (VkBuffer)(uintptr_t)0x8201u;
+    const VkImage dsImg = (VkImage)(uintptr_t)0x8301u;
+    const gm_sdma_blit_caps_t caps = gm_sdma_blit_caps_from_device(&dev, GARNET_SDMA_RING_F_KERNEL_ASYNC, false);
+
+    ds_scratch_mock_t sm = { .buf = scratchBuf, .offset = 64ull, .fail_oom = false };
+    gm_sdma_buf_tex_plan_t plan;
+    gm_sdma_blit_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    /* 2. Depth32Float_Stencil8 stencil-only (1 B): tight & non-tight bytesPerRow even with raw bpp=8. */
+    gm_sdma_buf_tex_req_t d32s8_s_tight = {
+        .dir = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf = userBuf, .buf_off = 0ull, .buf_len = 85ull, /* 17 * 5 * 1 B exact */
+        .bytes_per_row = 17u, .bytes_per_image = 0u,
+        .img = dsImg, .img_vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT,
+        .width = 17u, .height = 5u, .depth = 1u, .bpp = 8u, .block_dim = 1u, .sample_count = 1u,
+        .is_depth_stencil = true,
+        .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+    };
+    ds_trace_reset();
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d32s8_s_tight, NULL, NULL, &stats, &plan));
+    assert(plan.route == GM_SDMA_ROUTE_INLINE_FALLBACK && !plan.needs_ds_align_staging);
+    assert(plan.total_bytes == 85ull && sm.calls == 0u);
+    assert(g_ds_trace.op_count == 1u && g_ds_trace.ops[0] == DS_OP_B2I);
+    assert(g_ds_trace.last_bic.bufferRowLength == 17u);
+    assert(g_ds_trace.last_bic.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+
+    gm_sdma_buf_tex_req_t d32s8_s_padded = d32s8_s_tight;
+    d32s8_s_padded.bytes_per_row = 32u;
+    d32s8_s_padded.buf_len = 4ull * 32ull + 17ull; /* 145 B exact tight last row */
+    ds_trace_reset();
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d32s8_s_padded, NULL, NULL, &stats, &plan));
+    assert(plan.total_bytes == 145ull && g_ds_trace.last_bic.bufferRowLength == 32u);
+
+    /* 3. Depth32Float_Stencil8 depth-only (4 B): tight & non-tight bytesPerRow with raw bpp=8. */
+    gm_sdma_buf_tex_req_t d32s8_d_tight = {
+        .dir = GM_SDMA_DIR_TEX_TO_BUF,
+        .buf = userBuf, .buf_off = 0ull, .buf_len = 160ull, /* 10 * 4 * 4 B exact */
+        .bytes_per_row = 40u, .bytes_per_image = 0u,
+        .img = dsImg, .img_vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT,
+        .width = 10u, .height = 4u, .depth = 1u, .bpp = 8u, .block_dim = 1u, .sample_count = 1u,
+        .is_depth_stencil = true,
+        .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+    };
+    ds_trace_reset();
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d32s8_d_tight, NULL, NULL, &stats, &plan));
+    assert(plan.total_bytes == 160ull && !plan.needs_ds_align_staging && sm.calls == 0u);
+    assert(g_ds_trace.op_count == 1u && g_ds_trace.ops[0] == DS_OP_I2B);
+    assert(g_ds_trace.last_bic.bufferRowLength == 10u);
+
+    gm_sdma_buf_tex_req_t d32s8_d_padded = d32s8_d_tight;
+    d32s8_d_padded.bytes_per_row = 64u;
+    d32s8_d_padded.buf_len = 3ull * 64ull + 40ull; /* 232 B */
+    ds_trace_reset();
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d32s8_d_padded, NULL, NULL, &stats, &plan));
+    assert(plan.total_bytes == 232ull && g_ds_trace.last_bic.bufferRowLength == 16u);
+
+    /* 4. Stencil8 unaligned offsets (1 and 3) in BOTH directions: staged through 4B-aligned scratch. */
+    const uint64_t stencil_offs[2] = { 1ull, 3ull };
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        const uint64_t off = stencil_offs[k];
+        gm_sdma_buf_tex_req_t s8_b2t = {
+            .dir = GM_SDMA_DIR_BUF_TO_TEX,
+            .buf = userBuf, .buf_off = off, .buf_len = off + 15ull,
+            .bytes_per_row = 5u, .bytes_per_image = 0u,
+            .img = dsImg, .img_vk_fmt = VK_FORMAT_S8_UINT,
+            .img_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT,
+            .width = 5u, .height = 3u, .depth = 1u, .bpp = 1u, .block_dim = 1u, .sample_count = 1u,
+            .is_depth_stencil = true,
+            .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+        };
+        ds_trace_reset();
+        sm.calls = 0u;
+        assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &s8_b2t, NULL, NULL, &stats, &plan));
+        assert(plan.needs_ds_align_staging && plan.total_bytes == 15ull && sm.calls == 1u);
+        assert(g_ds_trace.op_count == 3u);
+        assert(g_ds_trace.ops[0] == DS_OP_COPY_BUF);
+        assert(g_ds_trace.ops[1] == DS_OP_BARRIER);
+        assert(g_ds_trace.ops[2] == DS_OP_B2I);
+        assert(g_ds_trace.last_copy_src == userBuf && g_ds_trace.last_copy_dst == scratchBuf);
+        assert(g_ds_trace.last_copy.srcOffset == off && g_ds_trace.last_copy.dstOffset == sm.offset);
+        assert(g_ds_trace.last_copy.size == 15ull);
+        assert(g_ds_trace.last_bar_src_stage == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+               g_ds_trace.last_bar_dst_stage == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        assert(g_ds_trace.last_bar_src_access == VK_ACCESS_TRANSFER_WRITE_BIT &&
+               g_ds_trace.last_bar_dst_access == VK_ACCESS_TRANSFER_READ_BIT);
+        assert(g_ds_trace.last_img_buf == scratchBuf);
+        assert(g_ds_trace.last_bic.bufferOffset == sm.offset && (g_ds_trace.last_bic.bufferOffset & 3ull) == 0ull);
+        assert(g_ds_trace.last_bic.bufferRowLength == 5u);
+
+        /* Symmetric TEX_TO_BUF direction: I2B -> barrier -> COPY_BUF back to unaligned user offset. */
+        gm_sdma_buf_tex_req_t s8_t2b = s8_b2t;
+        s8_t2b.dir = GM_SDMA_DIR_TEX_TO_BUF;
+        s8_t2b.img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ds_trace_reset();
+        sm.calls = 0u;
+        assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &s8_t2b, NULL, NULL, &stats, &plan));
+        assert(plan.needs_ds_align_staging && sm.calls == 1u);
+        assert(g_ds_trace.op_count == 3u);
+        assert(g_ds_trace.ops[0] == DS_OP_I2B);
+        assert(g_ds_trace.ops[1] == DS_OP_BARRIER);
+        assert(g_ds_trace.ops[2] == DS_OP_COPY_BUF);
+        assert(g_ds_trace.last_img_buf == scratchBuf);
+        assert(g_ds_trace.last_bic.bufferOffset == sm.offset && (g_ds_trace.last_bic.bufferOffset & 3ull) == 0ull);
+        assert(g_ds_trace.last_copy_src == scratchBuf && g_ds_trace.last_copy_dst == userBuf);
+        assert(g_ds_trace.last_copy.srcOffset == sm.offset && g_ds_trace.last_copy.dstOffset == off);
+        assert(g_ds_trace.last_copy.size == 15ull);
+    }
+
+    /* 4b. Strided Stencil8 TEX_TO_BUF at unaligned offset=3 copies only active row bytes,
+     * preserving caller's inter-row padding instead of clobbering it with scratch garbage. */
+    gm_sdma_buf_tex_req_t s8_t2b_strided = {
+        .dir = GM_SDMA_DIR_TEX_TO_BUF,
+        .buf = userBuf, .buf_off = 3ull, .buf_len = 3ull + 2ull * 16ull + 5ull,
+        .bytes_per_row = 16u, .bytes_per_image = 0u,
+        .img = dsImg, .img_vk_fmt = VK_FORMAT_S8_UINT,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT,
+        .width = 5u, .height = 3u, .depth = 1u, .bpp = 1u, .block_dim = 1u, .sample_count = 1u,
+        .is_depth_stencil = true,
+        .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+    };
+    ds_trace_reset();
+    sm.calls = 0u;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &s8_t2b_strided, NULL, NULL, &stats, &plan));
+    assert(plan.needs_ds_align_staging && plan.total_bytes == 37ull && sm.calls == 1u);
+    assert(g_ds_trace.op_count == 3u && g_ds_trace.ops[0] == DS_OP_I2B && g_ds_trace.ops[2] == DS_OP_COPY_BUF);
+    assert(g_ds_trace.copy_region_count == 3u);
+    for (uint32_t r = 0u; r < 3u; ++r) {
+        assert(g_ds_trace.copy_regions[r].srcOffset == sm.offset + (uint64_t)r * 16ull);
+        assert(g_ds_trace.copy_regions[r].dstOffset == 3ull + (uint64_t)r * 16ull);
+        assert(g_ds_trace.copy_regions[r].size == 5ull);
+    }
+
+    /* 5. Depth16Unorm at offset=2 (2B aligned, not 4B aligned) in both directions. */
+    gm_sdma_buf_tex_req_t d16 = {
+        .dir = GM_SDMA_DIR_BUF_TO_TEX,
+        .buf = userBuf, .buf_off = 2ull, .buf_len = 2ull + 30ull,
+        .bytes_per_row = 10u, .bytes_per_image = 0u,
+        .img = dsImg, .img_vk_fmt = VK_FORMAT_D16_UNORM,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT,
+        .width = 5u, .height = 3u, .depth = 1u, .bpp = 2u, .block_dim = 1u, .sample_count = 1u,
+        .is_depth_stencil = true,
+        .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+    };
+    ds_trace_reset();
+    sm.calls = 0u;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d16, NULL, NULL, &stats, &plan));
+    assert(plan.needs_ds_align_staging && plan.total_bytes == 30ull && sm.calls == 1u);
+    assert(g_ds_trace.op_count == 3u && g_ds_trace.ops[0] == DS_OP_COPY_BUF && g_ds_trace.ops[2] == DS_OP_B2I);
+    assert(g_ds_trace.last_bic.bufferRowLength == 5u);
+
+    /* 6. Non-zero base rdna4VkOffset (including host_only NoCopy buffers!):
+     * base=2 + metal_off=0 -> total=2 (staged!); base=1 + metal_off=3 -> total=4 (direct!). */
+    gm_sdma_buf_tex_req_t base_unaligned = d16;
+    base_unaligned.buf_off = 2ull + 0ull; /* rdna4VkOffset=2, metal_off=0 */
+    base_unaligned.buf_len = 2ull + 64ull;
+    base_unaligned.host_only = true;
+    ds_trace_reset();
+    sm.calls = 0u;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &base_unaligned, NULL, NULL, &stats, &plan));
+    assert(plan.reason == GM_SDMA_REASON_HOST_ONLY && plan.needs_ds_align_staging && sm.calls == 1u);
+    assert(g_ds_trace.op_count == 3u && g_ds_trace.ops[2] == DS_OP_B2I);
+
+    gm_sdma_buf_tex_req_t base_cancels = d16;
+    base_cancels.buf_off = 1ull + 3ull; /* rdna4VkOffset=1, metal_off=3 => total=4 (aligned!) */
+    base_cancels.buf_len = 1ull + 64ull;
+    ds_trace_reset();
+    sm.calls = 0u;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &base_cancels, NULL, NULL, &stats, &plan));
+    assert(!plan.needs_ds_align_staging && sm.calls == 0u);
+    assert(g_ds_trace.op_count == 1u && g_ds_trace.ops[0] == DS_OP_B2I);
+    assert(g_ds_trace.last_bic.bufferOffset == 4ull);
+
+    /* 7. X32_Stencil8 view copy with aspect_mask=STENCIL_BIT stages even if is_depth_stencil=false. */
+    gm_sdma_buf_tex_req_t x32_view = {
+        .dir = GM_SDMA_DIR_TEX_TO_BUF,
+        .buf = userBuf, .buf_off = 5ull, .buf_len = 5ull + 12ull,
+        .bytes_per_row = 4u, .bytes_per_image = 0u,
+        .img = dsImg, .img_vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .aspect_mask = gm_tex_blit_copy_aspect(GM_PF_X32_Stencil8, VK_IMAGE_ASPECT_DEPTH_BIT, false, false),
+        .width = 4u, .height = 3u, .depth = 1u,
+        .bpp = gm_tex_copy_bpp(VK_FORMAT_D32_SFLOAT_S8_UINT, 8u, VK_IMAGE_ASPECT_STENCIL_BIT),
+        .block_dim = 1u, .sample_count = 1u,
+        .is_depth_stencil = false,
+        .scratch_alloc = ds_scratch_alloc_cb, .scratch_ctx = &sm,
+    };
+    ds_trace_reset();
+    sm.calls = 0u;
+    assert(gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &x32_view, NULL, NULL, &stats, &plan));
+    assert(plan.needs_ds_align_staging && plan.total_bytes == 12ull && sm.calls == 1u);
+    assert(g_ds_trace.op_count == 3u && g_ds_trace.ops[0] == DS_OP_I2B && g_ds_trace.ops[2] == DS_OP_COPY_BUF);
+    assert(g_ds_trace.last_bic.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT);
+
+    /* 8. Scratch OOM (callback failure, missing callback, or misaligned scratch) fails closed with -ENOMEM. */
+    memset(&cb, 0, sizeof(cb));
+    sm.fail_oom = true;
+    sm.calls = 0u;
+    ds_trace_reset();
+    const uint64_t rej_before = stats.rejected_copies;
+    assert(!gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d16, NULL, NULL, &stats, &plan));
+    assert(sm.calls == 1u && g_ds_trace.op_count == 0u);
+    assert(cb.status == GM_CB_STATUS_ERROR && cb.error_code == -ENOMEM);
+    assert(stats.rejected_copies == rej_before + 1ull);
+
+    memset(&cb, 0, sizeof(cb));
+    sm.fail_oom = false;
+    sm.offset = 2ull; /* misaligned scratch returned by broken allocator must fail closed */
+    ds_trace_reset();
+    assert(!gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &d16, NULL, NULL, &stats, &plan));
+    assert(g_ds_trace.op_count == 0u && cb.status == GM_CB_STATUS_ERROR && cb.error_code == -ENOMEM);
+
+    memset(&cb, 0, sizeof(cb));
+    gm_sdma_buf_tex_req_t no_alloc = d16;
+    no_alloc.scratch_alloc = NULL;
+    ds_trace_reset();
+    assert(!gm_sdma_blit_record_buf_tex(&dev, &cb, cmd, &caps, &no_alloc, NULL, NULL, &stats, &plan));
+    assert(g_ds_trace.op_count == 0u && cb.status == GM_CB_STATUS_ERROR && cb.error_code == -ENOMEM);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_transfer_queue_discovery_and_killswitch();
     test_routing_segmentation_and_edges();
     test_transfer_queue_caps_and_timeline_sync();
     test_buf_tex_async_routing_and_timeline_handoff();
+    test_depth_stencil_bpp_view_aspect_and_unaligned_staging();
     printf("PASS test-core-sdma-blit\n");
     return 0;
 }
