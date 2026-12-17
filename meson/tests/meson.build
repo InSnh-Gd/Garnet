@@ -90,7 +90,7 @@ if has_vulkan_headers and prog_spirv_as.found()
     ),
     include_directories: inc_opencl,
     override_options: ['b_lundef=false'],
-    c_args: garnet_host_test_c_args + ['-fvisibility=hidden'] + opencl_darwin_defs,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args + ['-fvisibility=hidden'] + opencl_darwin_defs,
     link_args: garnet_host_test_link_args,
     dependencies: [dep_dl, dep_threads],
   )
@@ -99,7 +99,7 @@ if has_vulkan_headers and prog_spirv_as.found()
     files('../../src/garnet-opencl/tests/mock_vulkan_icd.c'),
     include_directories: inc_opencl,
     override_options: ['b_lundef=false'],
-    c_args: garnet_host_test_c_args + ['-fvisibility=hidden'] + opencl_darwin_defs,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args + ['-fvisibility=hidden'] + opencl_darwin_defs,
     link_args: garnet_host_test_link_args,
     dependencies: [dep_dl, dep_threads],
   )
@@ -113,7 +113,7 @@ if has_vulkan_headers and prog_spirv_as.found()
     'garnet-opencl-icd-test',
     files('../../src/garnet-opencl/tests/test-opencl-icd.c'),
     include_directories: inc_opencl,
-    c_args: garnet_host_test_c_args + opencl_darwin_defs,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args + opencl_darwin_defs,
     link_args: garnet_host_test_link_args,
     link_with: opencl_lib_test,
     dependencies: [dep_dl, dep_m, dep_threads],
@@ -233,7 +233,7 @@ if has_vk_layer_header
       '../../src/garnet-fx/garnet_plugin_host.c',
     ),
     include_directories: [inc_afmf, inc_fx, inc_sdk],
-    c_args: garnet_host_test_c_args,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args,
     link_args: garnet_host_test_link_args,
     dependencies: [dep_dl, dep_m, dep_threads],
   )
@@ -246,8 +246,9 @@ endif
 gl_platform_defs = garnet_host_system == 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []
 gl_platform_deps = garnet_host_system == 'darwin' ? [dependency('appleframeworks', modules: ['CoreFoundation'])] : [dep_dl]
 
+# Binary name must match the whitelist fixture basename in test_gl_denylist.c.
 gl_denylist_test = executable(
-  'garnet-gl-denylist-test',
+  'test_gl_denylist',
   files(
     '../../src/garnet-gl/tests/test_gl_denylist.c',
     '../../src/garnet-gl/garnet_gl_denylist.c',
@@ -340,7 +341,7 @@ if has_vulkan_headers
     'garnet-fx-image-plan-test',
     files('../../src/garnet-fx/tests/test-image-plan.c'),
     include_directories: inc_fx,
-    c_args: garnet_host_test_c_args,
+    c_args: garnet_host_test_c_args + garnet_vk_c_args,
     link_args: garnet_host_test_link_args,
   )
   test('fx-image-plan', fx_image_plan_test, suite: ['host', 'fx'])
@@ -369,3 +370,168 @@ latebind_contract_test = executable(
   link_args: garnet_host_test_link_args,
 )
 test('test_latebind_contract', latebind_contract_test, suite: ['host', 'latebind'])
+
+# ---------------------------------------------------------------------------
+# 10. tools/emu/rdna4 (virtual RDNA 4 hardware & multi-display stress suites)
+# ---------------------------------------------------------------------------
+emu_rdna4_c_args = garnet_host_test_c_args + ['-Wshadow']
+
+emu_rdna4_lib = static_library(
+  'garnet_rdna4_emu_test',
+  files(
+    '../../tools/emu/rdna4/rdna4_pci_rom.c',
+    '../../tools/emu/rdna4/rdna4_psp_smu.c',
+    '../../tools/emu/rdna4/rdna4_gmc_iommu.c',
+    '../../tools/emu/rdna4/rdna4_mes_ring.c',
+    '../../tools/emu/rdna4/rdna4_dcn4.c',
+    '../../tools/emu/rdna4/rdna4_vcn5_hdau.c',
+    '../../tools/emu/rdna4/rdna4_emu_device.c',
+    '../../src/dcn41/dcn41_hdmi_frl.c',
+  ),
+  include_directories: [inc_emu_rdna4, inc_emu_qemu, inc_dcn41],
+  c_args: emu_rdna4_c_args,
+)
+
+emu_qemu_mock_lib = static_library(
+  'garnet_rdna4_qemu_mock_test',
+  files('../../tools/emu/qemu/garnet_rdna4_qemu.c'),
+  include_directories: [inc_emu_rdna4, inc_emu_qemu, inc_dcn41],
+  c_args: emu_rdna4_c_args + ['-DGARNET_QEMU_CI_MOCK'],
+)
+
+emu_core_test = executable(
+  'garnet-emu-rdna4-core-test',
+  files('../../tools/emu/rdna4/tests/test_emu_core.c'),
+  include_directories: [inc_emu_rdna4, inc_emu_qemu, inc_dcn41, inc_garnet_dcn],
+  c_args: emu_rdna4_c_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_qemu_mock_lib, emu_rdna4_lib],
+)
+test('emu-rdna4-core', emu_core_test, suite: ['host', 'emu'])
+
+emu_multidisplay_test = executable(
+  'garnet-emu-rdna4-multidisplay-test',
+  files('../../tools/emu/rdna4/tests/test_multidisplay_stress.cpp'),
+  include_directories: [inc_emu_rdna4, inc_garnet_src, inc_garnet_dcn, inc_dcn41],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('emu-rdna4-multidisplay-stress', emu_multidisplay_test, suite: ['host', 'emu'])
+
+emu_topology_matrix_test = executable(
+  'garnet-emu-rdna4-topology-matrix-test',
+  files(
+    '../../tools/emu/rdna4/tests/test_topology_matrix.cpp',
+    '../../src/garnet/src/amd/amdgpu_asic.cpp',
+  ),
+  include_directories: [inc_emu_rdna4, inc_garnet_src, inc_garnet_dcn, inc_dcn41],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('emu-rdna4-topology-matrix', emu_topology_matrix_test, suite: ['host', 'emu'])
+
+# ---------------------------------------------------------------------------
+# 11. src/garnet/v030 & v030_kern_wire_test
+# ---------------------------------------------------------------------------
+v030_foundations_test = executable(
+  'garnet-v030-foundations-test',
+  files('../../src/garnet/v030/test_v030_foundations.cpp'),
+  include_directories: [inc_garnet_v030],
+  override_options: ['cpp_std=c++20'],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('v030-foundations', v030_foundations_test, suite: ['host', 'v030'])
+
+v030_kern_wire_test = executable(
+  'garnet-v030-kern-wire-test',
+  files('../../src/garnet/tests/v030_kern_wire_test.cpp'),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('v030-kern-wire', v030_kern_wire_test, suite: ['host', 'v030'])
+
+# ---------------------------------------------------------------------------
+# 12. src/garnet-vt & src/garnet-va-gva (Linux/macOS Vulkan Video host suites)
+# ---------------------------------------------------------------------------
+if has_vk_video_headers
+  vt_platform_deps = garnet_host_system == 'darwin' ? [dependency('appleframeworks', modules: ['IOKit', 'CoreFoundation'])] : []
+  vt_host_c_args = garnet_host_test_c_args + garnet_vk_c_args + ['-D_GNU_SOURCE']
+
+  vt_core_lib = static_library(
+    'garnet_vt_host_test',
+    files(
+      '../../src/garnet-vt/garnet_vt_import.c',
+      '../../src/garnet-vt/garnet_vt_device.c',
+      '../../src/garnet-vt/garnet_vt_session.c',
+      '../../src/garnet-vt/garnet_vt_pipeline.c',
+      '../../src/garnet-vt/garnet_vt_engine.c',
+      '../../src/garnet-vt/garnet_vt_nal.c',
+      '../../src/garnet-vt/garnet_vt_h264.c',
+      '../../src/garnet-vt/garnet_vt_h265.c',
+      '../../src/garnet-vt/garnet_vt_h264_encode.c',
+      '../../src/garnet-vt/garnet_vt_h265_encode.c',
+      '../../src/garnet-vt/garnet_vt_av1_encode.c',
+      '../../src/garnet-vt/garnet_vt_reorder.c',
+      '../../src/garnet-vt/garnet_vt_vp9.c',
+      '../../src/garnet-vt/garnet_vt_images.c',
+      '../../src/garnet-vt/garnet_vt_av1.c',
+      '../../src/garnet-vt/garnet_vt_av1_decode.c',
+      '../../src/garnet-vt/garnet_vt_jpeg.c',
+    ),
+    include_directories: [inc_garnet_vt, inc_garnet_metal, inc_garnet_src],
+    c_args: vt_host_c_args,
+  )
+
+  vt_codecs_test = executable(
+    'garnet-vt-codecs-test',
+    files('../../src/garnet-vt/tests/test-vt-codecs.c'),
+    include_directories: [inc_garnet_vt, inc_garnet_metal, inc_garnet_src],
+    c_args: vt_host_c_args,
+    link_args: garnet_host_test_link_args,
+    link_with: [vt_core_lib],
+    dependencies: [dep_m, dep_dl, dep_threads] + vt_platform_deps,
+  )
+  test('vt-codecs', vt_codecs_test, suite: ['host', 'vt'])
+
+  vt_hardening_test = executable(
+    'garnet-vt-hardening-test',
+    files('../../src/garnet-vt/tests/test-vt-hardening.c'),
+    include_directories: [inc_garnet_vt, inc_garnet_metal, inc_garnet_src],
+    c_args: vt_host_c_args,
+    link_args: garnet_host_test_link_args,
+    link_with: [vt_core_lib],
+    dependencies: [dep_m, dep_dl, dep_threads] + vt_platform_deps,
+  )
+  test('vt-hardening', vt_hardening_test, suite: ['host', 'vt'])
+
+  va_gva_test = executable(
+    'garnet-va-gva-test',
+    files(
+      '../../src/garnet-va-gva/tests/test-va-gva.c',
+      '../../src/garnet-va-gva/garnet_va_gva_parameters.c',
+      '../../src/garnet-va-gva/garnet_va_gva_bridge.c',
+      '../../src/garnet-vt/garnet_vt_h264.c',
+      '../../src/garnet-vt/garnet_vt_h265.c',
+      '../../src/garnet-vt/garnet_vt_av1.c',
+      '../../src/garnet-vt/garnet_vt_av1_decode.c',
+      '../../src/garnet-vt/garnet_vt_session.c',
+      '../../src/garnet-vt/garnet_vt_images.c',
+      '../../src/garnet-vt/garnet_vt_import.c',
+    ),
+    include_directories: [
+      inc_garnet_va_gva,
+      inc_garnet_media_ext,
+      inc_garnet_metal,
+      inc_garnet_vt,
+      inc_garnet_src,
+    ],
+    c_args: vt_host_c_args,
+    link_args: garnet_host_test_link_args,
+    dependencies: [dep_m, dep_threads] + vt_platform_deps,
+  )
+  test('va-gva', va_gva_test, suite: ['host', 'va-gva'])
+endif

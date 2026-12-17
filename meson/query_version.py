@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         "abi_native_grnt": str(abi["native_grnt"]),
         "abi_metal_ops": str(abi["metal_ops"]),
         "abi_display_ops": str(abi["display_ops"]),
-        "abi_xlate_v4": str(abi["xlate_v4"]),
+        "abi_m2vrt_abi": str(abi["m2vrt_abi"]),
         "abi_fx_plugin": str(abi["fx_plugin"]),
     }
 

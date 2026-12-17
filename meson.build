@@ -84,6 +84,7 @@ garnet_lto = get_option('garnet_lto')
 garnet_pgo = get_option('garnet_pgo')
 garnet_pgo_profdata = get_option('garnet_pgo_profdata')
 garnet_enable_asan = get_option('garnet_enable_asan')
+garnet_embed_fw = get_option('garnet_embed_fw')
 garnet_sign_ca_dir = get_option('garnet_sign_ca_dir')
 
 # Userspace release targets: -march=x86-64-v3 on x86_64 + opt-in LTO/PGO.
@@ -221,8 +222,23 @@ garnet_host_test_link_args = garnet_host_test_san_args
 dep_m = cc.find_library('m', required: false)
 dep_dl = cc.find_library('dl', required: false)
 dep_threads = dependency('threads', required: true)
-has_vulkan_headers = cc.has_header('vulkan/vulkan_core.h')
-has_vk_layer_header = cc.has_header('vulkan/vk_layer.h')
+garnet_vk_include_dir = get_option('garnet_vk_include_dir')
+garnet_vk_c_args = []
+if garnet_vk_include_dir != ''
+  if not fs.is_dir(garnet_vk_include_dir)
+    error('garnet_vk_include_dir directory not found: ' + garnet_vk_include_dir)
+  endif
+  garnet_vk_c_args = ['-I' + garnet_vk_include_dir]
+endif
+has_vulkan_headers = cc.has_header('vulkan/vulkan_core.h', args: garnet_vk_c_args)
+has_vk_layer_header = cc.has_header('vulkan/vk_layer.h', args: garnet_vk_c_args)
+has_vk_video_headers = cc.has_header('vulkan/vulkan.h', args: garnet_vk_c_args) and cc.has_header(
+  'vk_video/vulkan_video_codec_av1std_decode.h',
+  args: garnet_vk_c_args,
+) and cc.has_header(
+  'vk_video/vulkan_video_codec_vp9std_decode.h',
+  args: garnet_vk_c_args,
+)
 prog_spirv_as = find_program('spirv-as', required: false)
 
 # Shared include directories rooted at project source root.
@@ -235,6 +251,18 @@ inc_fx = include_directories('src/garnet-fx')
 inc_sdk = include_directories('sdk/include')
 inc_pci_compat_src = include_directories('src/garnet-pci-compat/src')
 inc_shared_latebind = include_directories('shared/latebind')
+inc_emu_rdna4 = include_directories('tools/emu/rdna4')
+inc_emu_qemu = include_directories('tools/emu/qemu')
+inc_dcn41 = include_directories('src/dcn41')
+inc_garnet_src = include_directories('src/garnet/src')
+inc_garnet_amd = include_directories('src/garnet/src/amd')
+inc_garnet_dcn = include_directories('src/garnet/src/dcn')
+inc_garnet_hosttest_shim = include_directories('src/garnet/hosttest/shim')
+inc_garnet_v030 = include_directories('src/garnet/v030')
+inc_garnet_metal = include_directories('src/garnet-metal')
+inc_garnet_vt = include_directories('src/garnet-vt')
+inc_garnet_va_gva = include_directories('src/garnet-va-gva')
+inc_garnet_media_ext = include_directories('src/garnet-media-ext')
 
 # Pure-C userspace release libraries exercising x86-64-v3 + LTO/PGO flags on host builds.
 garnet_display_audio_core_release = shared_library(
@@ -286,7 +314,7 @@ summary(
     'ABI native_grnt': garnet_ver['abi_native_grnt'],
     'ABI metal_ops': garnet_ver['abi_metal_ops'],
     'ABI display_ops': garnet_ver['abi_display_ops'],
-    'ABI xlate_v4': garnet_ver['abi_xlate_v4'],
+    'ABI m2vrt_abi': garnet_ver['abi_m2vrt_abi'],
     'ABI fx_plugin': garnet_ver['abi_fx_plugin'],
   },
   section: 'Version & ABI (VERSION.json SSOT)',
@@ -298,12 +326,14 @@ summary(
     'C Compiler': cc.get_id() + ' ' + cc.version(),
     'C++ Compiler': cpp.get_id() + ' ' + cpp.version(),
     'Target Chips': ', '.join(garnet_chips),
+    'Kernel Embed Firmware': garnet_embed_fw ? 'enabled (GARNET_EMBED_FW=1)' : 'disabled (GARNET_EMBED_FW=0)',
     'Userspace x86-64-v3': garnet_userspace_v3_active,
     'Userspace LTO Option': garnet_lto + ' (' + garnet_lto_effective + ', GARNET_LTO_MODE=' + garnet_lto_env_mode + '/' + garnet_lto_rust_mode + ')',
     'Userspace PGO': garnet_pgo + ' (' + garnet_pgo_effective + ')',
     'Kernel FP/SIMD Policy': ' '.join(garnet_kernel_nofp_args) + ' (LTO disabled)',
     'Host Tests ASan+UBSan': garnet_enable_asan ? 'enabled (LTO disabled)' : 'disabled (LTO disabled)',
     'Vulkan Headers': has_vulkan_headers,
+    'Vulkan Video Headers': has_vk_video_headers,
     'macOS Targets': garnet_macos_targets_active ? 'enabled' : 'gated (non-darwin host)',
     'Signing CA Dir': garnet_sign_ca_dir != '' ? garnet_sign_ca_dir : 'unset',
   },

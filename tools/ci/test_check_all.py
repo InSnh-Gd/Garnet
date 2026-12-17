@@ -24,7 +24,7 @@ BASE_VERSION = {
         "native_grnt": "2.0",
         "metal_ops": 6,
         "display_ops": 3,
-        "xlate_v4": 4,
+        "m2vrt_abi": 2,
         "fx_plugin": 1,
     },
     "min_darwin_kernel": "24.0.0",
@@ -73,6 +73,7 @@ def make_clean_fixture(root: Path) -> None:
     write_text(root, "src/garnet-accel/src/GarnetMetalOps.h", metal_ops)
     write_text(root, "src/garnet/src/GarnetDisplayOps.h", disp_ops)
     write_text(root, "src/garnet-accel/src/GarnetDisplayOps.h", disp_ops)
+    write_text(root, "src/garnet-metal/garnet_m2vrt.h", "#define GM2VRT_ABI_VERSION 2u\n")
     write_text(
         root,
         "shared/abi/garnet_types.h",
@@ -121,6 +122,27 @@ class CheckAllTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertEqual(check_map(report)["version-ssot"]["status"], "fail")
             self.assertIn("metal_ops", check_map(report)["version-ssot"]["detail"])
+
+            # Mutate GM2VRT_ABI_VERSION header -> direct drift check fails closed.
+            write_text(root, "src/garnet/src/GarnetMetalOps.h", "#include <stdint.h>\n#define GARNET_METAL_ABI 6u\n")
+            write_text(root, "src/garnet-accel/src/GarnetMetalOps.h", "#include <stdint.h>\n#define GARNET_METAL_ABI 6u\n")
+            write_text(root, "src/garnet-metal/garnet_m2vrt.h", "#define GM2VRT_ABI_VERSION 99u\n")
+            rc, report = run_check_all("--repo", str(root), "--skip-hygiene")
+            self.assertEqual(rc, 1)
+            self.assertEqual(check_map(report)["version-ssot"]["status"], "fail")
+            self.assertIn("m2vrt_abi", check_map(report)["version-ssot"]["detail"])
+            write_text(root, "src/garnet-metal/garnet_m2vrt.h", "#define GM2VRT_ABI_VERSION 2u\n")
+
+            # Retired xlate_v4 key fails closed.
+            write_text(
+                root,
+                "VERSION.json",
+                json.dumps({**BASE_VERSION, "abi": {**BASE_VERSION["abi"], "xlate_v4": 4}}),
+            )
+            rc, report = run_check_all("--repo", str(root), "--skip-hygiene")
+            self.assertEqual(rc, 1)
+            self.assertEqual(check_map(report)["version-ssot"]["status"], "fail")
+            self.assertIn("xlate_v4", check_map(report)["version-ssot"]["detail"])
 
             # Invalid schema fails closed.
             write_text(root, "VERSION.json", json.dumps({**BASE_VERSION, "schema": "bad"}))

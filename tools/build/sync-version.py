@@ -121,7 +121,9 @@ def validate_version_data(data: Any) -> dict[str, Any]:
     native_grnt = abi.get("native_grnt")
     if not isinstance(native_grnt, str) or not re.fullmatch(r"\d+\.\d+", native_grnt):
         raise VersionError(f"abi.native_grnt must match 'X.Y', got {native_grnt!r}")
-    for key in ("metal_ops", "display_ops", "xlate_v4", "fx_plugin"):
+    if "xlate_v4" in abi:
+        raise VersionError("abi.xlate_v4 is retired; use abi.m2vrt_abi")
+    for key in ("metal_ops", "display_ops", "m2vrt_abi", "fx_plugin"):
         if not _is_pos_int(abi.get(key)):
             raise VersionError(f"abi.{key} must be a positive integer")
     if "core_hw_ops" in abi and not _is_pos_int(abi["core_hw_ops"]):
@@ -301,7 +303,7 @@ def check_abi_headers(repo_root: Path, abi: dict[str, Any]) -> list[str]:
     checks = (
         ("metal_ops", repo_root / "src/garnet/src/GarnetMetalOps.h", "GARNET_METAL_ABI"),
         ("display_ops", repo_root / "src/garnet/src/GarnetDisplayOps.h", "GARNET_DISP_ABI"),
-        ("xlate_v4", repo_root / "src/garnet-metal/garnet_m2vrt_bind.h", "RDNA4X_V4_ABI_VERSION"),
+        ("m2vrt_abi", repo_root / "src/garnet-metal/garnet_m2vrt.h", "GM2VRT_ABI_VERSION"),
         ("fx_plugin", repo_root / "sdk/include/garnet_plugin_v1.h", "GARNET_PLUGIN_ABI_V1"),
     )
     for key, hdr, macro in checks:

@@ -41,6 +41,8 @@ jobs:
             clang \
             llvm \
             make \
+            meson \
+            ninja-build \
             python3 \
             python3-yaml \
             openssl \
@@ -58,6 +60,11 @@ jobs:
       - name: Run kernel and accelerator ASan+UBSan suites
         run: |
           make -C src/garnet/tests BUILD="$RUNNER_TEMP/garnet-tests" all large-pt system-memory prt-sparse
+          make -C src/garnet/v030 BUILD="$RUNNER_TEMP/v030-tests" test
+          make -C tools/emu/rdna4 CC=clang BUILD_DIR="$RUNNER_TEMP/emu-tests" all
+          "$RUNNER_TEMP/emu-tests/test_emu_core"
+          "$RUNNER_TEMP/emu-tests/test_multidisplay_stress"
+          "$RUNNER_TEMP/emu-tests/test_topology_matrix"
           make -C src/garnet-accel/tests BUILD="$RUNNER_TEMP/accel-tests" test
           make -C src/garnet-pci-compat BUILD="$RUNNER_TEMP/pci-tests" test
           make -C src/garnet-recover-efi BUILD="$RUNNER_TEMP/recover-efi-tests" test
@@ -84,12 +91,22 @@ jobs:
 
       - name: Run Video, GL, Display Audio, Media Extension, and Tet-Cages suites
         run: |
-          make -C src/garnet-vt/tests CC=clang BUILD="$RUNNER_TEMP/vt-tests" test
-          make -C src/garnet-va-gva/tests BUILD="$RUNNER_TEMP/vagva-tests" test
+          C_INCLUDE_PATH="$RUNNER_TEMP/Vulkan-Headers/include${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}" \
+            make -C src/garnet-vt/tests CC=clang BUILD="$RUNNER_TEMP/vt-tests" test
+          C_INCLUDE_PATH="$RUNNER_TEMP/Vulkan-Headers/include${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}" \
+            make -C src/garnet-va-gva/tests BUILD="$RUNNER_TEMP/vagva-tests" test
           make -C src/garnet-gl BUILD_DIR="$RUNNER_TEMP/gl-tests" test
           make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio-tests" test
           make -C src/garnet-media-ext/tests BUILD="$RUNNER_TEMP/media-ext-tests" test
           make -C src/garnet-tet-cages BUILD="$RUNNER_TEMP/tet-tests" test
+
+      - name: Run Meson + Ninja build and ASan+UBSan test parity suite
+        run: |
+          meson setup "$RUNNER_TEMP/meson-build" \
+            --native-file meson/native-linux-asan.ini \
+            -Dgarnet_vk_include_dir="$RUNNER_TEMP/Vulkan-Headers/include"
+          ninja -C "$RUNNER_TEMP/meson-build"
+          meson test -C "$RUNNER_TEMP/meson-build" --print-errorlogs
 
       - name: Run tools/rdna4 and layout offline script suites
         env:

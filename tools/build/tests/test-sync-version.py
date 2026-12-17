@@ -59,8 +59,8 @@ def make_fixture_repo(root: Path, ver_data: dict, mesa_sha: str = "a" * 40) -> N
         f"#define GARNET_DISP_ABI {abi['display_ops']}u\n", encoding="utf-8"
     )
     (root / "src/garnet-metal").mkdir(parents=True, exist_ok=True)
-    (root / "src/garnet-metal/garnet_m2vrt_bind.h").write_text(
-        f"#define RDNA4X_V4_ABI_VERSION {abi['xlate_v4']}u\n", encoding="utf-8"
+    (root / "src/garnet-metal/garnet_m2vrt.h").write_text(
+        f"#define GM2VRT_ABI_VERSION {abi['m2vrt_abi']}u\n", encoding="utf-8"
     )
     (root / "sdk/include").mkdir(parents=True, exist_ok=True)
     (root / "sdk/include/garnet_plugin_v1.h").write_text(
@@ -87,7 +87,7 @@ BASE_VER = {
         "native_grnt": "2.0",
         "metal_ops": 6,
         "display_ops": 3,
-        "xlate_v4": 4,
+        "m2vrt_abi": 2,
         "fx_plugin": 1,
     },
     "min_darwin_kernel": "24.0.0",
@@ -212,6 +212,11 @@ class SyncVersionTests(unittest.TestCase):
             (root / "src/garnet/src/GarnetMetalOps.h").write_text("#define GARNET_METAL_ABI 99u\n", encoding="utf-8")
             self.assertEqual(sv.main(["--repo-root", str(root), "--git-sha", sha, "--check"]), 1)
 
+            # Mutate GM2VRT_ABI_VERSION header -> must fail closed.
+            make_fixture_repo(root, BASE_VER)
+            (root / "src/garnet-metal/garnet_m2vrt.h").write_text("#define GM2VRT_ABI_VERSION 99u\n", encoding="utf-8")
+            self.assertEqual(sv.main(["--repo-root", str(root), "--git-sha", sha, "--check"]), 1)
+
             # Fix ABI header and switch to stable -> expect-tag v0.3.0 passes, v0.3.1 fails.
             stable = {**BASE_VER, "channel": "stable", "prerelease": ""}
             make_fixture_repo(root, stable)
@@ -264,6 +269,11 @@ class SyncVersionTests(unittest.TestCase):
             {**BASE_VER, "min_darwin_kernel": "26.0.0", "max_darwin_kernel": "25.0.0"},
             {**BASE_VER, "bundle_build": 0},
             {**BASE_VER, "semver": {"major": True, "minor": 3, "patch": 0}},
+            {**BASE_VER, "abi": {**BASE_VER["abi"], "xlate_v4": 4}},
+            {
+                **BASE_VER,
+                "abi": {k: v for k, v in BASE_VER["abi"].items() if k != "m2vrt_abi"} | {"xlate_v4": 4},
+            },
         ]
         for bad in bad_cases:
             with self.assertRaises(sv.VersionError):

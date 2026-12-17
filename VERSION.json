@@ -12,7 +12,7 @@
     "native_grnt": "2.2",
     "metal_ops": 7,
     "display_ops": 3,
-    "xlate_v4": 4,
+    "m2vrt_abi": 2,
     "fx_plugin": 1
   },
   "min_darwin_kernel": "24.0.0",
