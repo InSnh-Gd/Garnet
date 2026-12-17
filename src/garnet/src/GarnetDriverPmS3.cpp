@@ -120,8 +120,8 @@ IOReturn GarnetDriver::ensureAwakeForDisplay() {
 
 void GarnetDriver::notePrimaryDisplayActive(bool active) {
     primaryActive = active;
-    const bool secondaryActive = rdna4dcn::autoSecondaryIsActive();
-    const uint32_t activeCount = garnets3::gpu_active_display_count(primaryActive, secondaryActive);
+    const bool secondaryLit = rdna4dcn::autoSecondaryScanoutLit();
+    const uint32_t activeCount = garnets3::gpu_active_display_count(primaryActive, secondaryLit);
     amdgpu::runpm_note_active_displays(runPm, activeCount);
 }
 

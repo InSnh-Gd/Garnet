@@ -47,6 +47,7 @@ struct ActiveSecondarySlot {
 	uint32_t                          plannedDetSegs { 0u };
 	uint32_t                          plannedDetSegsPartner { 0u };
 	int32_t                           planeDepth { 0 };
+	rdna4hdmiauto::SecondaryScanoutSlot scanout {};
 };
 
 struct ScopedJointPlan {
@@ -61,6 +62,9 @@ constexpr uint32_t kMaxSecondarySlots = GARNET_DISP_INDEX_MAX;
 
 void quiesce_pipe_bpp_dml_worker(bool freeCall);
 void resume_pipe_bpp_dml_worker();
+void schedule_sec_pm_sync_async();
+void quiesce_sec_pm_sync_worker(bool freeCall);
+void resume_sec_pm_sync_worker();
 
 IOLock *gAutoLock = nullptr;
 IOLock *gAutoHwLock = nullptr;
@@ -803,6 +807,7 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 		if (const auto *dev = owner->deviceContext()) {
 			(void)amdgpu::smu_dal_lower_display_clocks_to_floors(*dev);
 		}
+		schedule_sec_pm_sync_async();
 	}
 }
 
@@ -1676,21 +1681,28 @@ bool plan_and_try_rung(GarnetDriver *owner,
 		return false;
 	}
 
-	// 2. Prepare primary (auto-disarm FAMS2/VRR, pin UCLK, shrink primary DET if needed)
-	//    only after joint DML 2.1 certified this rung feasible.
+	// 2. Wake RunPM and prepare primary (pin UCLK strictly before bringing up secondary HUBP,
+	//    auto-disarm FAMS2/VRR, shrink primary DET if needed) after joint DML 2.1 certified this rung.
+	if (owner->ensureAwakeForDisplay() != kIOReturnSuccess) {
+		if (allowFrl) frlBudget.release(cand.dig);
+		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::MmioUnavailable;
+		if (abortLoopOut) *abortLoopOut = true;
+		return false;
+	}
 	const uint32_t solvedSecDetTotal = rdna4mhdml::secondary_det_total(*jointPlan.ptr, 1u);
 	const uint32_t neededSecDet = (solvedSecDetTotal > 0u)
 	                                  ? solvedSecDetTotal
 	                                  : rdna4hdmiauto::kMinSecondaryDetSegs;
-	if (preparedSecDetSegs && neededSecDet > *preparedSecDetSegs) {
-		if (!garnet_primary_fb_prepare_for_secondary(owner, neededSecDet)) {
-			if (allowFrl) frlBudget.release(cand.dig);
-			RDNA4LOG("multi-display: primary FB prepare for %u secondary head(s) (%u DET segs) failed",
-			         activeSnapCount + 1u, neededSecDet);
-			if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::CrbBudgetInsufficient;
-			if (abortLoopOut) *abortLoopOut = true;
-			return false;
-		}
+	const bool needDetShrink = (preparedSecDetSegs != nullptr && neededSecDet > *preparedSecDetSegs);
+	if (!garnet_primary_fb_prepare_for_secondary(owner, needDetShrink ? neededSecDet : 0u)) {
+		if (allowFrl) frlBudget.release(cand.dig);
+		RDNA4LOG("multi-display: primary FB prepare for %u secondary head(s) (%u DET segs) failed",
+		         activeSnapCount + 1u, needDetShrink ? neededSecDet : 0u);
+		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::CrbBudgetInsufficient;
+		if (abortLoopOut) *abortLoopOut = true;
+		return false;
+	}
+	if (needDetShrink) {
 		*preparedSecDetSegs = neededSecDet;
 	}
 
@@ -1714,6 +1726,7 @@ bool plan_and_try_rung(GarnetDriver *owner,
 		if (slotOut) {
 			ActiveSecondarySlot slot {};
 			slot.active = true;
+			slot.scanout.active = true;
 			slot.displayIndex = dispIdx;
 			slot.otg = secPipe.otg;
 			slot.hubp = secPipe.hubp;
@@ -1929,7 +1942,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	}
 
 	do {
-		if (bind(owner) != 0u) {
+		if (owner->ensureAwakeForDisplay() != kIOReturnSuccess || bind(owner) != 0u) {
 			IOLockLock(gAutoLock);
 			ensure_sm_inited_locked();
 			if (!probeStarted || gAutoSm.can_commit_probe(probeGen)) {
@@ -2225,6 +2238,8 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 		if (finalActiveCount == 0u) {
 			// Restore primary DET0 whenever zero secondary displays remain active.
 			garnet_primary_fb_notify_secondary_inactive(owner);
+		} else if (broughtUpNew) {
+			schedule_sec_pm_sync_async();
 		}
 	} while (false);
 
@@ -2685,12 +2700,14 @@ void autoSecondarySuspendForS3(GarnetDriver *owner) {
 		}
 	}
 	quiesce_pipe_bpp_dml_worker(/*freeCall=*/false);
+	quiesce_sec_pm_sync_worker(/*freeCall=*/false);
 	teardown_active_secondary(owner, /*refreshPipes=*/false, /*forPowerEvent=*/true);
 	if (owner) publish_sm_properties(owner);
 }
 
 void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 	quiesce_pipe_bpp_dml_worker(/*freeCall=*/false);
+	quiesce_sec_pm_sync_worker(/*freeCall=*/false);
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
@@ -2727,6 +2744,7 @@ void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 
 void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 	resume_pipe_bpp_dml_worker();
+	resume_sec_pm_sync_worker();
 	if (!owner || !multiDisplayLatchedOn()) return;
 	ensure_auto_lock();
 	if (!gAutoLock) return;
@@ -2799,6 +2817,104 @@ bool autoSecondaryIsActive() {
 	}
 	IOLockUnlock(gAutoLock);
 	return active;
+}
+
+bool autoSecondaryScanoutLit() {
+	if (!multiDisplayLatchedOn() || !gAutoLock) return false;
+	bool lit = false;
+	IOLockLock(gAutoLock);
+	if (gAutoSmInited && !gAutoSm.s3Suspended) {
+		if (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing ||
+		    gAutoTeardownInProgress) {
+			lit = true;
+		} else {
+			for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
+				if (!gActiveSlots[i].active) continue;
+				rdna4hdmiauto::SecondaryScanoutSlot st = gActiveSlots[i].scanout;
+				st.active = true;
+				if (rdna4hdmiauto::secondary_slot_scanout_lit(st)) {
+					lit = true;
+					break;
+				}
+			}
+		}
+	}
+	IOLockUnlock(gAutoLock);
+	return lit;
+}
+
+bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex) {
+	if (!owner || displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock ||
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return false;
+	}
+	IOLockLock(gAutoLock);
+	ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
+	if (!sl.active) {
+		IOLockUnlock(gAutoLock);
+		return false;
+	}
+	sl.scanout.active = true;
+	sl.scanout.prevFlipsRetired = sl.scanout.flipsRetired;
+	sl.scanout.prevHubpBlanked = sl.scanout.hubpBlanked;
+	sl.scanout.unblankPending = true;
+	sl.scanout.flipsRetired = false;
+	sl.scanout.hubpBlanked = false;
+	IOLockUnlock(gAutoLock);
+
+	// Wake RunPM, raise active display count, and re-pin UCLK strictly outside gAutoLock
+	// and strictly before clearing secondary HUBP_BLANK_EN.
+	bool ok = (owner->ensureAwakeForDisplay() == kIOReturnSuccess);
+	if (ok) {
+		owner->notePrimaryDisplayActive(!garnet_primary_fb_dpms_blanked());
+		ok = garnet_primary_fb_prepare_for_secondary(owner, /*secondarySegs=*/0u);
+	}
+	if (!ok) {
+		IOLockLock(gAutoLock);
+		ActiveSecondarySlot &cur = gActiveSlots[displayIndex - 1u];
+		if (cur.active) {
+			cur.scanout.unblankPending = false;
+			cur.scanout.flipsRetired = cur.scanout.prevFlipsRetired;
+			cur.scanout.hubpBlanked = cur.scanout.prevHubpBlanked;
+		}
+		IOLockUnlock(gAutoLock);
+		schedule_sec_pm_sync_async();
+		return false;
+	}
+	return true;
+}
+
+void autoSecondaryOnPlanePowerDone(GarnetDriver *owner, uint32_t displayIndex,
+                                   bool powerOn, bool flipsRetired, bool hwOk) {
+	(void)owner;
+	if (displayIndex < 1u || displayIndex > kMaxSecondarySlots || !gAutoLock) return;
+	IOLockLock(gAutoLock);
+	ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
+	if (sl.active) {
+		sl.scanout.active = true;
+		sl.scanout.unblankPending = false;
+		if (!powerOn) {
+			if (flipsRetired && hwOk) {
+				sl.scanout.flipsRetired = true;
+				sl.scanout.hubpBlanked = true;
+			} else {
+				sl.scanout.flipsRetired = false;
+				sl.scanout.hubpBlanked = false;
+			}
+		} else if (hwOk) {
+			sl.scanout.flipsRetired = false;
+			sl.scanout.hubpBlanked = false;
+			sl.scanout.prevFlipsRetired = false;
+			sl.scanout.prevHubpBlanked = false;
+		} else {
+			sl.scanout.flipsRetired = sl.scanout.prevFlipsRetired;
+			sl.scanout.hubpBlanked = sl.scanout.prevHubpBlanked;
+		}
+	}
+	IOLockUnlock(gAutoLock);
+	// Dispatch UCLK / RunPM recompute asynchronously via thread_call outside gAutoLock and lease.
+	schedule_sec_pm_sync_async();
 }
 
 uint32_t autoSecondaryOwnedHpdMask() {
@@ -3129,7 +3245,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		return false;
 	}
 	if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
-	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
+	    garnet_primary_fb_transitions_blocked() ||
+	    owner->ensureAwakeForDisplay() != kIOReturnSuccess ||
+	    bind(owner) != 0u) {
 		return false;
 	}
 
@@ -3877,6 +3995,10 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		live.plannedDetSegs = nextPlannedDetSegs;
 		live.plannedDetSegsPartner = nextPlannedDetSegsPartner;
 		live.planeDepth = depth;
+		if (planeReplaced) {
+			live.scanout = rdna4hdmiauto::SecondaryScanoutSlot {};
+			live.scanout.active = true;
+		}
 		live.agdcState = rdna4hdmiauto::build_secondary_agdc_port_state(
 		    live.route, live.mode, edid, edidLen,
 		    live.route.isDp ? &live.dpcd : nullptr, nextTrainedRate, DCN41_NUM_PIPES);
@@ -3884,6 +4006,9 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 		sync_owned_resource_masks_locked();
 	}
 	IOLockUnlock(gAutoLock);
+	if (planeReplaced) {
+		schedule_sec_pm_sync_async();
+	}
 
 	if (sl.otg < DCN41_NUM_PIPES) {
 		const uint32_t secPclkKhz = static_cast<uint32_t>((target.pixelClockHz + 500ULL) / 1000ULL);
@@ -3927,7 +4052,9 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 		return false;
 	}
 	if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
-	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
+	    garnet_primary_fb_transitions_blocked() ||
+	    owner->ensureAwakeForDisplay() != kIOReturnSuccess ||
+	    bind(owner) != 0u) {
 		return false;
 	}
 
@@ -4589,6 +4716,88 @@ void quiesce_pipe_bpp_dml_worker(bool freeCall) {
 		}
 	}
 }
+
+thread_call_t     gSecPmSyncCall         = nullptr;
+volatile uint32_t gSecPmSyncPending      = 0u;
+volatile uint32_t gSecPmSyncStopping     = 0u;
+volatile uint32_t gSecPmSyncInFlight     = 0u;
+volatile uint32_t gSecPmSyncWorkerActive = 0u;
+
+void sec_pm_sync_worker_cb(thread_call_param_t, thread_call_param_t) {
+	__atomic_fetch_add(&gSecPmSyncInFlight, 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&gSecPmSyncStopping, __ATOMIC_SEQ_CST) == 0u &&
+	    __atomic_exchange_n(&gSecPmSyncWorkerActive, 1u, __ATOMIC_ACQ_REL) == 0u) {
+		for (;;) {
+			const uint32_t pending = __atomic_exchange_n(&gSecPmSyncPending, 0u, __ATOMIC_ACQ_REL);
+			if (pending == 0u ||
+			    __atomic_load_n(&gSecPmSyncStopping, __ATOMIC_SEQ_CST) != 0u ||
+			    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+				__atomic_store_n(&gSecPmSyncWorkerActive, 0u, __ATOMIC_SEQ_CST);
+				if (__atomic_load_n(&gSecPmSyncPending, __ATOMIC_SEQ_CST) != 0u &&
+				    __atomic_load_n(&gSecPmSyncStopping, __ATOMIC_SEQ_CST) == 0u &&
+				    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) == 0u &&
+				    __atomic_exchange_n(&gSecPmSyncWorkerActive, 1u, __ATOMIC_ACQ_REL) == 0u) {
+					continue;
+				}
+				break;
+			}
+			if (!garnet_primary_fb_transitions_blocked()) {
+				if (IOService *svc = garnet_driver_service_retained()) {
+					auto *drv = static_cast<GarnetDriver *>(svc);
+					if (!drv->isDriverStopping() && !drv->s3SuspendedOrQuarantined()) {
+						garnet_primary_fb_notify_secondary_inactive(drv);
+						drv->notePrimaryDisplayActive(!garnet_primary_fb_dpms_blanked());
+					}
+					svc->release();
+				}
+			}
+		}
+	}
+	__atomic_fetch_sub(&gSecPmSyncInFlight, 1u, __ATOMIC_RELEASE);
+}
+
+void schedule_sec_pm_sync_async() {
+	if (__atomic_load_n(&gSecPmSyncStopping, __ATOMIC_SEQ_CST) != 0u ||
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	__atomic_store_n(&gSecPmSyncPending, 1u, __ATOMIC_RELEASE);
+	thread_call_t call = __atomic_load_n(&gSecPmSyncCall, __ATOMIC_ACQUIRE);
+	if (!call) {
+		thread_call_t created = thread_call_allocate(&sec_pm_sync_worker_cb, nullptr);
+		if (created &&
+		    !OSCompareAndSwapPtr(nullptr, created,
+		                         reinterpret_cast<void *volatile *>(&gSecPmSyncCall))) {
+			(void)thread_call_free(created);
+		}
+		call = __atomic_load_n(&gSecPmSyncCall, __ATOMIC_ACQUIRE);
+	}
+	if (!call || __atomic_load_n(&gSecPmSyncStopping, __ATOMIC_SEQ_CST) != 0u) return;
+	(void)thread_call_enter(call);
+}
+
+void resume_sec_pm_sync_worker() {
+	__atomic_store_n(&gSecPmSyncStopping, 0u, __ATOMIC_SEQ_CST);
+}
+
+void quiesce_sec_pm_sync_worker(bool freeCall) {
+	__atomic_store_n(&gSecPmSyncStopping, 1u, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&gSecPmSyncPending, 0u, __ATOMIC_RELEASE);
+	thread_call_t call = freeCall
+	    ? __atomic_exchange_n(&gSecPmSyncCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL)
+	    : __atomic_load_n(&gSecPmSyncCall, __ATOMIC_ACQUIRE);
+	if (call) {
+		(void)thread_call_cancel(call);
+		for (uint32_t i = 0u;
+		     i < 2000u && __atomic_load_n(&gSecPmSyncInFlight, __ATOMIC_ACQUIRE) != 0u;
+		     ++i) {
+			IOSleep(1);
+		}
+		if (freeCall && __atomic_load_n(&gSecPmSyncInFlight, __ATOMIC_ACQUIRE) == 0u) {
+			(void)thread_call_free(call);
+		}
+	}
+}
 } // namespace
 
 uint8_t dispQueryPipeBppDml(uint32_t dispIdx) {
@@ -4700,6 +4909,7 @@ bool dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPix
 void autoSecondaryResetStop() {
 	ensure_auto_lock();
 	__atomic_store_n(&gPipeDmlStopping, 0u, __ATOMIC_SEQ_CST);
+	resume_sec_pm_sync_worker();
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 0u, __ATOMIC_RELEASE);
@@ -4711,6 +4921,7 @@ void autoSecondaryResetStop() {
 
 void autoSecondaryShutdown() {
 	quiesce_pipe_bpp_dml_worker(/*freeCall=*/true);
+	quiesce_sec_pm_sync_worker(/*freeCall=*/true);
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);

@@ -49,6 +49,10 @@ void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
 bool autoSecondaryIsActive();
+bool autoSecondaryScanoutLit();
+bool autoSecondaryBeforePlaneUnblank(GarnetDriver *owner, uint32_t displayIndex);
+void autoSecondaryOnPlanePowerDone(GarnetDriver *owner, uint32_t displayIndex,
+                                   bool powerOn, bool flipsRetired, bool hwOk);
 uint32_t autoSecondaryOwnedHpdMask();
 void autoSecondaryOwnedResourceMasks(uint32_t *hpdMask,
                                      uint32_t *digMask,
