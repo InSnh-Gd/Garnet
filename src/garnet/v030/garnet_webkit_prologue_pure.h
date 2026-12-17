@@ -395,7 +395,8 @@ inline bool encode_trampoline(uint8_t *out, size_t outCap,
     return true;
 }
 
-// Consumer and bundle allowlists aligned with src/garnet/src/webkit_mmap_hook_pure.h.
+// Consumer and pure v0.3.0 bundle allowlists (permits libgarnet_m2vrt.dylib
+// and active Garnet bundle binaries only; retired translator dylibs fail closed).
 inline bool is_webkit_consumer(const char *procName) {
     return detail::str_has_prefix(procName, "com.apple.WebKit");
 }
@@ -426,7 +427,6 @@ inline bool is_allowlisted_garnet_bundle_binary(const char *path) {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib",
-        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",
         "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver",
     };
