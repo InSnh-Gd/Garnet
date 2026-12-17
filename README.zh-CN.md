@@ -54,8 +54,8 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 * 频率与监测：动态 DPM 调频配合 FAMS2 v2.1 可在 RX 9060 XT 待机时回落至 26–29 W、0 RPM。GPU 占用率、频率、温度、功耗与风扇指标接入活动监视器（`IOReport` 与 `PerformanceStatistics`）。
 * VirtualSMC 插件：可选的 `SMCGarnetGPU.kext` 向 Stats、iStat Menus 等工具输出 GPU 温度、功耗、核心电压与风扇读数。检测到 `SMCSuperIO` 或其他风扇插件时，会自动让出风扇键位避免冲突。
 * 风扇曲线与功耗墙：可通过 `Garnet.app` 与 `garnetctl` 配置 5 点风扇曲线、Zero-RPM 停转温度与迟滞，以及 GPU 功耗上限（PPT）偏移。
-* ACPI S3 深度休眠与唤醒：默认开启，支持 SDMA7 显存批量换出/恢复与 D3cold 唤醒后显示重建（如遇唤醒异常可通过 `garnet-s3=0` 或在 `Garnet.app` 中关闭）。
-* 可选节能项：运行时 GFXOFF（`garnet-gfxoff=1`）与运行时电源管理（`garnet-runpm=1`）默认关闭，可按需通过启动参数或 `Garnet.app` 开启。
+* 运行时 GFXOFF 与 ACPI S3 休眠：空闲 GPU 门控节能（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠/唤醒（含 SDMA7 显存批量换出恢复与 D3cold 唤醒后显示重建，`garnet-s3=0` 可关闭）均已默认开启，可在 `Garnet.app` 中按需开关。
+* 可选节能项：运行时电源管理（`garnet-runpm=1`）默认关闭，可按需通过启动参数或 `Garnet.app` 开启。
 
 ### 安全、安装与恢复
 
@@ -96,7 +96,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 ## 已知限制（`v0.2.7b2`）
 
-* 运行时 GFXOFF（`garnet-gfxoff=1`）与运行时电源管理（`garnet-runpm=1`）目前默认关闭；ACPI S3 深度休眠现已默认开启（`garnet-s3=0` 可关闭）。
+* 运行时电源管理（`garnet-runpm=1`）目前默认关闭；运行时 GFXOFF（`garnet-gfxoff=0` 可关闭）与 ACPI S3 深度休眠（`garnet-s3=0` 可关闭）现已默认开启。
 * 如果主板开启了未被 macOS 接管的集成显卡，进入系统休眠前可能触发 macOS 约 90 秒的等待超时；建议在 BIOS 中关闭闲置核显，或为其加载对应驱动。
 * IOMMU（AppleVTD）支持已在 AMD AM5 验证，Intel VT-d 尚未实机验证。
 * RX 9060（`rev 0xC7`）与 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
@@ -149,7 +149,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 | `garnet-multi-display=0` | 关闭自动副屏 DisplayPort/HDMI 点亮（仅保留主屏）。 |
 | `garnet-hdr10=0`、`garnet-vrr=0`、`garnet-hwcursor=0` | 分别关闭 HDR10、FreeSync VRR 或硬件光标，用于问题排查。 |
 | `garnet-gva=0`、`garnet-vt=0` | 关闭 AppleGVA 或 VideoToolbox 硬件视频（保留 Intel 核显使用 Quick Sync 时常用）。 |
-| `garnet-gfxoff=1` | 开启可选的运行时 GFXOFF 节能。 |
+| `garnet-gfxoff=0` | 关闭默认开启的运行时 GFXOFF 空闲节能。 |
 | `garnet-s3=0` | 关闭默认开启的 ACPI S3 深度休眠，恢复系统休眠阻止。 |
 | `garnet-runpm=1` | 开启可选的运行时电源管理（实验性）。 |
 | `garnet-watchdog=0` | 本次启动跳过两次失败看门狗停泊限制。 |

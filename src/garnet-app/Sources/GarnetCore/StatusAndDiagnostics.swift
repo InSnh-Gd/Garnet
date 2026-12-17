@@ -18,7 +18,7 @@ public struct SmuMetricsParseResult: Equatable, Sendable {
 }
 
 public struct PowerFeatureStatus: Codable, Equatable, Sendable {
-    public let gfxOff: String?         // "armed", "off", "refused:<reason>", "faulted", nil
+    public let gfxOff: String?         // "armed", "off", "disabled", "blocked", "quarantined", "disabled-late-allow", "refused:<reason>", "faulted", nil
     public let dalDmub: String?        // "active", "vbios:<reason>", nil
     public let dalDmubFams2Ver: String? // e.g. "FAMS2 2.1", nil
     public let subVP: String?          // "active", "staged:<1..3>", "off", "not-needed", "fallback:<reason>", nil
@@ -34,7 +34,8 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     public var gfxOffBadge: String {
         switch gfxOff {
         case "armed": return "Active"
-        case "off", nil: return "Off"
+        case "off", "disabled", nil: return "Off"
+        case "blocked", "quarantined", "disabled-late-allow": return "Refused"
         case let s? where s.hasPrefix("refused:"): return "Refused"
         case "faulted": return "Faulted"
         default: return "Off"

@@ -194,9 +194,9 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
         }
     }
 
-    uint32_t goArg = 0u;
+    uint32_t goArg = 1u;
     const bool goPresent = PE_parse_boot_argn("garnet-gfxoff", &goArg, sizeof(goArg));
-    const bool goOptIn   = rdna4pwr::gfxoff_opt_in(goPresent, goArg);
+    const bool goEnabled = rdna4pwr::gfxoff_opt_in(goPresent, goArg);
     const bool goSafe    = plan.allowGfxOff && ctx.gfxOffBootDisallowed &&
                            ctx.gfxOffSleepObserved && ctx.doorbellPathReady &&
                            sdma_doorbells_proven(dev, ctx.sdma) &&
@@ -210,9 +210,9 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
         ctx.gfxOffStatus = "armed";
     } else if (ctx.smu.gfxoff.late_disabled) {
         ctx.gfxOffStatus = "disabled-late-allow";
-    } else if (goPresent && goArg == 0u) {
+    } else if (!goEnabled) {
         ctx.gfxOffStatus = "disabled";
-    } else if (goOptIn && !goSafe) {
+    } else if (!goSafe) {
         ctx.gfxOffStatus = "blocked";
     } else {
         ctx.gfxOffStatus = "off";

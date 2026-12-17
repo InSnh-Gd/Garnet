@@ -1076,7 +1076,7 @@ struct StatusTroubleshootView: View {
             case "Active": return "GPU enters low-power sleep when idle."
             case "Refused": return "Driver kept idle sleep off for safety on this system."
             case "Faulted": return "Disabled after a wake issue. Turn off Idle GPU Sleep on the OpenCore tab."
-            default: return "Enable on the OpenCore tab to reduce idle GPU temperature."
+            default: return "Disabled in OpenCore settings. Re-enable on the OpenCore tab to reduce idle GPU power draw."
             }
         case "dmub":
             switch badge {
