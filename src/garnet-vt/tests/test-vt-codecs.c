@@ -82,6 +82,9 @@ static struct {
     unsigned liveSessions, liveParams, liveMemories, liveImages, liveViews;
     unsigned createImageCalls, failCreateImageAt;
     unsigned createSessionCalls, failCreateSessionAt;
+    unsigned createParamsCalls, failCreateParamsAt;
+    VkVideoSessionKHR lastParamsSession;
+    uint32_t lastParamsSpsCount, lastParamsPpsCount, lastParamsSps0Width;
     VkExtent2D lastSessionExtent;
     uint32_t lastSessionDpbSlots;
     unsigned beginCount, controlCount, decodeCount, encodeCount, endCount;
@@ -280,8 +283,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_create_params(VkDevice dev, const VkV
                                                         const VkAllocationCallbacks *alloc,
                                                         VkVideoSessionParametersKHR *out) {
     (void)dev;
-    (void)info;
     (void)alloc;
+    ++mock.createParamsCalls;
+    if (mock.failCreateParamsAt && mock.createParamsCalls == mock.failCreateParamsAt)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    mock.lastParamsSession = info ? info->videoSession : VK_NULL_HANDLE;
+    mock.lastParamsSpsCount = 0;
+    mock.lastParamsPpsCount = 0;
+    mock.lastParamsSps0Width = 0;
+    if (info && info->pNext) {
+        const VkBaseInStructure *base = info->pNext;
+        if (base->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR) {
+            const VkVideoDecodeH264SessionParametersCreateInfoKHR *h264 = (const void *)base;
+            if (h264->pParametersAddInfo) {
+                mock.lastParamsSpsCount = h264->pParametersAddInfo->stdSPSCount;
+                mock.lastParamsPpsCount = h264->pParametersAddInfo->stdPPSCount;
+                if (h264->pParametersAddInfo->stdSPSCount && h264->pParametersAddInfo->pStdSPSs) {
+                    mock.lastParamsSps0Width =
+                        (h264->pParametersAddInfo->pStdSPSs[0].pic_width_in_mbs_minus1 + 1u) * 16u;
+                }
+            }
+        }
+    }
     *out = (VkVideoSessionParametersKHR)(uintptr_t)(++mock.nextHandle);
     ++mock.liveParams;
     return VK_SUCCESS;
@@ -3444,6 +3467,250 @@ static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
            mock.liveViews == 0 && mock.liveMemories == 0);
 }
 
+static void test_h264_idr_resize_and_inband_sps_pps(void) {
+    mock_reset();
+    const struct garnet_video_device dev = make_mock_device();
+
+    uint8_t sps360[512], sps360Vui[512], sps720[512], ppsBase[512], ppsScale[512];
+    const size_t sps360Len = build_h264_sps(sps360, sizeof(sps360), 0, 40, 23, 2, false, false);
+    const size_t sps360VuiLen = build_h264_sps(sps360Vui, sizeof(sps360Vui), 0, 40, 23, 2, true, true);
+    const size_t sps720Len = build_h264_sps(sps720, sizeof(sps720), 0, 80, 45, 4, false, false);
+    const size_t ppsBaseLen = build_h264_pps(ppsBase, sizeof(ppsBase), 0, 0, false);
+    const size_t ppsScaleLen = build_h264_pps(ppsScale, sizeof(ppsScale), 0, 0, true);
+
+    uint8_t idrSlice[128], pSlice[128];
+    const size_t idrLen = build_h264_slice_mmco(idrSlice, sizeof(idrSlice), 3, 5, 2, 0, 0, 0, false, NULL, 0);
+    const size_t pLen = build_h264_slice_mmco(pSlice, sizeof(pSlice), 2, 1, 0, 0, 1, 2, false, NULL, 0);
+
+    struct garnet_vt_h264_parameters params = {0};
+    assert(garnet_vt_h264_parameters_init(&params, sps360, sps360Len, ppsBase, ppsBaseLen) == VK_SUCCESS);
+
+    struct garnet_vt_profile profile = {0};
+    assert(garnet_vt_init_profile(&profile, 'avc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+    struct garnet_vt_session session = {0};
+    struct garnet_vt_dpb_image dpbImg = {0};
+    struct garnet_vt_h264_dpb h264Dpb = {0}, pending = {0};
+    VkExtent2D coded = {640, 368};
+    bool initializedDpb = true;
+    assert(garnet_vt_h264_decode_session(&dev, &params, &session) == VK_SUCCESS);
+    assert(session.maxCodedExtent.width == 640 && session.maxCodedExtent.height == 368 &&
+           session.maxDpbSlots == 3 && session.bitDepth == 8 && !session.fullRange);
+    assert(garnet_vt_create_dpb(&dev, &profile.info, coded, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                3, false, &dpbImg) == VK_SUCCESS);
+
+    uint8_t sampleBuf[2048], bsBuf[2048];
+    uint32_t offsets[4];
+    size_t packedBytes = 0;
+    uint32_t sliceCount = 0;
+    const struct garnet_vt_bitstream bs = { .buffer = (VkBuffer)(uintptr_t)9, .mapping = bsBuf, .bytes = sizeof(bsBuf) };
+    VkVideoPictureResourceInfoKHR dst = { .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+        .codedExtent = coded, .imageViewBinding = (VkImageView)(uintptr_t)10 };
+    VkVideoPictureResourceInfoKHR slots[17];
+    for (int i = 0; i < 17; ++i) slots[i] = dst;
+
+    /* 1. Initial 360p IDR + P decode; identical repeated in-band SPS/PPS on IDR is a zero-rebuild no-op. */
+    size_t pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps360, sps360Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps360, sps360Len); /* identical dup */
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+
+    struct garnet_vt_h264_inband_update *inband = malloc(sizeof(*inband));
+    assert(inband != NULL);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(inband->hasParamSets && inband->hasIdr && !inband->changed && inband->activeSpsValid && inband->activeSpsId == 0);
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(sliceCount == 1);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+
+    /* Fast path: P-slice with no in-band SPS/PPS. */
+    pos = append_avcc_nal(sampleBuf, 0, sizeof(sampleBuf), pSlice, pLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(!inband->hasParamSets && !inband->hasIdr && !inband->changed);
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+    assert(h264Dpb.active == 0x3u);
+
+    /* 2. Fail-closed checks: changed SPS on non-IDR, conflicting same-ID SPS in one AU, param-set-only AU. */
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps720, sps720Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), pSlice, pLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps360, sps360Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps720, sps720Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps720, sps720Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) ==
+           VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR);
+
+    /* 3. 360p -> 720p growth via same-ID (sps_id=0, pps_id=0) in-band IDR sample. */
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps720, sps720Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(inband->hasParamSets && inband->hasIdr && inband->changed && inband->activeSpsValid && inband->activeSpsId == 0);
+    VkExtent2D nextCoded = {0}, nextVis = {0};
+    uint32_t nextLayers = 0;
+    StdVideoH264ProfileIdc nextProf = STD_VIDEO_H264_PROFILE_IDC_INVALID;
+    assert(garnet_vt_h264_needs_session_resize(coded, &inband->params, &nextCoded, &nextVis, &nextLayers, &nextProf));
+    assert(nextCoded.width == 1280 && nextCoded.height == 720 && nextVis.width == 1280 && nextVis.height == 720 &&
+           nextLayers == 5 && nextProf == STD_VIDEO_H264_PROFILE_IDC_HIGH);
+
+    /* OOM during DPB creation on growth must leave old 360p session/params/DPB intact with zero leaks. */
+    const VkVideoSessionKHR sess360 = session.handle;
+    const VkVideoSessionParametersKHR params360 = session.parameters;
+    const VkImage dpb360 = dpbImg.image;
+    mock.failCreateImageAt = mock.createImageCalls + 1;
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(session.handle == sess360 && session.parameters == params360 && dpbImg.image == dpb360);
+    assert(coded.width == 640 && coded.height == 368 && initializedDpb && h264Dpb.active == 0x3u);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Growth succeeds atomically: rebuilds VkVideoSessionKHR, VkVideoSessionParametersKHR, and DPB. */
+    mock.failCreateImageAt = 0;
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) == VK_SUCCESS);
+    assert(session.handle != sess360 && session.parameters != params360 && dpbImg.image != dpb360);
+    assert(session.maxCodedExtent.width == 1280 && session.maxCodedExtent.height == 720 && session.maxDpbSlots == 5);
+    assert(coded.width == 1280 && coded.height == 720 && !initializedDpb && h264Dpb.active == 0);
+    assert(mock.lastParamsSps0Width == 1280 && mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Decode 720p IDR + P frame (packer skips in-band SPS/PPS unchanged). */
+    dst.codedExtent = coded;
+    for (int i = 0; i < 17; ++i) slots[i] = dst;
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(sliceCount == 1);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+    initializedDpb = true;
+    pos = append_avcc_nal(sampleBuf, 0, sizeof(sampleBuf), pSlice, pLen);
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+    assert(h264Dpb.active == 0x3u);
+
+    /* 4. 720p -> 360p shrink via same-ID (sps_id=0, pps_id=0) in-band IDR sample. */
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps360, sps360Len);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsBase, ppsBaseLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(inband->hasParamSets && inband->hasIdr && inband->changed && inband->activeSpsValid && inband->activeSpsId == 0);
+
+    const VkVideoSessionKHR sess720 = session.handle;
+    const VkVideoSessionParametersKHR params720 = session.parameters;
+    const VkImage dpb720 = dpbImg.image;
+
+    /* OOM on VkVideoSessionParametersKHR creation during shrink rolls back cleanly. */
+    mock.failCreateParamsAt = mock.createParamsCalls + 1;
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(session.handle == sess720 && session.parameters == params720 && dpbImg.image == dpb720);
+    assert(coded.width == 1280 && coded.height == 720 && initializedDpb && mock.liveParams == 1);
+
+    /* OOM on DPB creation during shrink frees the new VkVideoSessionParametersKHR and rolls back cleanly. */
+    mock.failCreateParamsAt = 0;
+    mock.failCreateImageAt = mock.createImageCalls + 1;
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) ==
+           VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(session.handle == sess720 && session.parameters == params720 && dpbImg.image == dpb720);
+    assert(coded.width == 1280 && coded.height == 720 && initializedDpb &&
+           mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Shrink succeeds: reuses VkVideoSessionKHR (maxCodedExtent stays 1280x720), creates a NEW
+     * VkVideoSessionParametersKHR (never vkUpdateVideoSessionParametersKHR), and rebuilds DPB to 640x368. */
+    mock.failCreateImageAt = 0;
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) == VK_SUCCESS);
+    assert(session.handle == sess720);
+    assert(session.parameters != params720 && mock.lastParamsSession == sess720 && mock.lastParamsSps0Width == 640);
+    assert(dpbImg.image != dpb720 && coded.width == 640 && coded.height == 368 && !initializedDpb && h264Dpb.active == 0);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Decode 360p IDR + P after shrink. */
+    dst.codedExtent = coded;
+    for (int i = 0; i < 17; ++i) slots[i] = dst;
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+    initializedDpb = true;
+    pos = append_avcc_nal(sampleBuf, 0, sizeof(sampleBuf), pSlice, pLen);
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+    h264Dpb = pending;
+    assert(h264Dpb.active == 0x3u);
+
+    /* 5. Same-size (360p -> 360p) same-ID SPS-only update (VUI fullRange + scaling) on IDR:
+     *    reuses BOTH VkVideoSessionKHR AND DPB (preserving initializedDpb==true), rebuilds VkVideoSessionParametersKHR. */
+    const VkVideoSessionParametersKHR params360Plain = session.parameters;
+    const VkImage dpb360Shrink = dpbImg.image;
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), sps360Vui, sps360VuiLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(inband->hasParamSets && inband->hasIdr && inband->changed && inband->params.ppsCount == 1);
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) == VK_SUCCESS);
+    assert(session.handle == sess720 && dpbImg.image == dpb360Shrink && initializedDpb == true);
+    assert(session.parameters != params360Plain && session.fullRange == true && h264Dpb.active == 0);
+    assert(params.sps.flags.seq_scaling_matrix_present_flag == 1 && params.sps.pScalingLists != NULL);
+
+    /* 6. Same-size (360p -> 360p) same-ID PPS-only update (custom scaling lists) on IDR. */
+    const VkVideoSessionParametersKHR params360Vui = session.parameters;
+    pos = 0;
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), ppsScale, ppsScaleLen);
+    pos = append_avcc_nal(sampleBuf, pos, sizeof(sampleBuf), idrSlice, idrLen);
+    assert(garnet_vt_h264_inspect_inband_sample(&params, 4, test_mem_sample_reader, sampleBuf, pos, inband) == VK_SUCCESS);
+    assert(inband->hasParamSets && inband->hasIdr && inband->changed && inband->params.spsCount == 1);
+    assert(garnet_vt_h264_resize_session(&dev, &profile, &inband->params, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &params, &session, &dpbImg, &h264Dpb, &coded, &initializedDpb) == VK_SUCCESS);
+    assert(session.handle == sess720 && dpbImg.image == dpb360Shrink && initializedDpb == true);
+    assert(session.parameters != params360Vui && params.pps.flags.pic_scaling_matrix_present_flag == 1 &&
+           params.pps.pScalingLists != NULL && params.pps.pScalingLists->ScalingList4x4[1][0] == 30);
+
+    assert(garnet_vt_pack_nal_sample('avc1', 4, test_mem_sample_reader, sampleBuf, pos,
+                                     bsBuf, sizeof(bsBuf), offsets, 4, &packedBytes, &sliceCount) == VK_SUCCESS);
+    assert(garnet_vt_record_h264(&dev, &session, &params, (VkCommandBuffer)(uintptr_t)11, &bs, packedBytes,
+                                 offsets, sliceCount, &dst, slots, &h264Dpb, &pending) == VK_SUCCESS);
+
+    free(inband);
+    garnet_vt_destroy_dpb(&dev, &dpbImg);
+    garnet_vt_destroy_session(&dev, &session);
+    assert(mock.liveSessions == 0 && mock.liveParams == 0 && mock.liveImages == 0 &&
+           mock.liveViews == 0 && mock.liveMemories == 0);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3471,7 +3738,9 @@ int main(void) {
     test_presubmit_failure_dpb_mutation_matrix();
     puts("PASS 12/13 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
     test_screen_sharing_444_av1_grain_and_hevc_resize();
-    puts("PASS 13/13 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
-    puts("ALL 13/13 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    puts("PASS 13/14 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
+    test_h264_idr_resize_and_inband_sps_pps();
+    puts("PASS 14/14 H.264 IDR 360p->720p->360p resize, same-ID in-band SPS/PPS updates, and OOM rollback");
+    puts("ALL 14/14 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

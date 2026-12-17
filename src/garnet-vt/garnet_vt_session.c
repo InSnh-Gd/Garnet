@@ -770,6 +770,9 @@ VkResult garnet_vt_create_session(const struct garnet_video_device *device, cons
     session->handle = handle;
     session->operation = info->pVideoProfile->videoCodecOperation;
     session->pictureFormat = info->pictureFormat;
+    session->maxCodedExtent = info->maxCodedExtent;
+    session->maxDpbSlots = info->maxDpbSlots;
+    session->maxActiveReferencePictures = info->maxActiveReferencePictures;
     session->bitstreamOffsetAlignment = videoCapabilities.minBitstreamBufferOffsetAlignment;
     session->bitstreamSizeAlignment = videoCapabilities.minBitstreamBufferSizeAlignment;
 
