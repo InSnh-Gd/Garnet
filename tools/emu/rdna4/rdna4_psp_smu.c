@@ -549,18 +549,49 @@ static void smu_execute_ppsmc(rdna4_psp_smu_ctx_t *ctx, uint32_t msg) {
             s->gfxoff_entered = false;
             s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
             break;
-        case RDNA4_PPSMC_ARM_D3:
-            s->d3_armed = true;
-            s->d3_seq = param;
+        case RDNA4_PPSMC_BACO_AUDIO_D3_PME:
+            s->audio_d3_pme_armed = true;
             s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
             break;
+        case RDNA4_PPSMC_ARM_D3:
+            if (param == RDNA4_D3HOT_SEQ_ULPS) {
+                s->baco_entered = false;
+                s->d3_armed = false;
+                s->audio_d3_pme_armed = false;
+                s->d3_seq = param;
+                s->baco_exit_count++;
+                s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
+            } else {
+                if (ctx->baco_precond_fn &&
+                    !ctx->baco_precond_fn(ctx->baco_precond_ctx, msg, param)) {
+                    s->baco_reject_count++;
+                    s->c2pmsg_90 = RDNA4_SMU_RESP_REJECTED_PREREQ;
+                    break;
+                }
+                s->d3_armed = true;
+                s->baco_entered = true;
+                s->d3_seq = param;
+                s->baco_enter_count++;
+                s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
+            }
+            break;
         case RDNA4_PPSMC_ENTER_BACO:
+            if (ctx->baco_precond_fn &&
+                !ctx->baco_precond_fn(ctx->baco_precond_ctx, msg, param)) {
+                s->baco_reject_count++;
+                s->c2pmsg_90 = RDNA4_SMU_RESP_REJECTED_PREREQ;
+                break;
+            }
             s->baco_entered = true;
+            s->d3_seq = param;
+            s->baco_enter_count++;
             s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
             break;
         case RDNA4_PPSMC_EXIT_BACO:
             s->baco_entered = false;
             s->d3_armed = false;
+            s->audio_d3_pme_armed = false;
+            s->baco_exit_count++;
             s->c2pmsg_90 = RDNA4_SMU_RESP_OK;
             break;
         case RDNA4_PPSMC_POWER_UP_VCN:

@@ -137,6 +137,9 @@ typedef enum rdna4_trap_code {
     RDNA4_TRAP_ODM_OGAM_ASYMMETRY,     /* 2:1 ODM partner pipes diverged on MPCC_OGAM mode/bank */
     RDNA4_TRAP_MCACHE_COLLISION,       /* Independent active DCC heads share an MCACHE ID */
     RDNA4_TRAP_HPO_FRL_BUDGET,         /* Single HPO_HDMI0 FRL encoder claimed by >1 port */
+    RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION, /* FAMS2 stream mask mismatches lit OTGs or OTG mutated while armed */
+    RDNA4_TRAP_BACO_PRECONDITION,      /* ENTER_BACO / ARM_D3 attempted with active DCN/HDAU/VCN/MES/FAMS2 */
+    RDNA4_TRAP_BACO_MMIO,              /* Non-MP1 BAR5 MMIO or BAR2 doorbell attempted while in BACO */
     RDNA4_TRAP_COUNT
 } rdna4_trap_code_t;
 

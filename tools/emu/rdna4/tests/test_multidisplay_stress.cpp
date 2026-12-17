@@ -1169,6 +1169,109 @@ void test_three_display_mixed_spec_crb_storm_and_non_hijack() {
     rdna4_emu_destroy(&dev);
 }
 
+/* ---- Test 12: Dual 4K160 + 4K120 FAMS2 v2.1 Multi-Stream Traps & Safe Ordering ---- */
+static void test_dual_4k_fams2_v21_traps_and_safe_transitions() {
+    const rdna4_sku_id_t skus[2] = {
+        RDNA4_SKU_NAVI44_FULL_BAR,
+        RDNA4_SKU_NAVI48_16G_FULL_BAR,
+    };
+
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        rdna4_emu_device_t dev;
+        CHECK(rdna4_emu_init(&dev, skus[s], nullptr));
+
+        const auto edid4k160 = preset_4k160_frl_dsc();
+        auto edid4k120 = preset_4k160_frl_dsc();
+        edid4k120.refresh_hz = 120u;
+        CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 0u, RDNA4_PORT_DP_SST, &edid4k160, RDNA4_FRL_NONE));
+        CHECK(rdna4_dcn4_attach_sink(&dev.dcn, 1u, RDNA4_PORT_HDMI_FRL, &edid4k120, RDNA4_FRL_4X12));
+        rdna4_dcn4_set_link_trained(&dev.dcn, 0u, true, 0x1Eu, 4u);
+        rdna4_dcn4_set_link_trained(&dev.dcn, 1u, true, 0u, 4u);
+
+        power_on_pipe(&dev, 1u);
+        /* Legal dual-stream CRB budget: COMPBUF=3, DET0=9, DET1=9 -> 21 <= 21 */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x04BAu, 3u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x04BBu, 9u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x04BCu, 9u));
+
+        const uint64_t fb0 = RDNA4_VRAM_MC_BASE + 0x04000000ULL;
+        const uint64_t fb1 = RDNA4_VRAM_MC_BASE + 0x08000000ULL;
+        enable_pipe_scanout(&dev, 0u, 0u, fb0, 3840u, RDNA4_PIXFMT_ARGB8888, 2250u);
+        enable_pipe_scanout(&dev, 1u, 1u, fb1, 3840u, RDNA4_PIXFMT_ARGB8888, 2250u);
+
+        /* Unpin UCLK and arm dual-stream FAMS2 (OTG0 + OTG1 = 0x3) */
+        rdna4_emu_mmio_write32(&dev, RDNA4_MP1_SEG1_BASE + RDNA4_MP1_C2PMSG_82,
+                               (RDNA4_PPCLK_UCLK << 16) | 96u);
+        rdna4_emu_mmio_write32(&dev, RDNA4_MP1_SEG1_BASE + RDNA4_MP1_C2PMSG_66,
+                               RDNA4_PPSMC_SET_HARD_MIN_BY_FREQ);
+        CHECK(rdna4_emu_mmio_read32(&dev, RDNA4_MP1_SEG1_BASE + RDNA4_MP1_C2PMSG_90) ==
+              RDNA4_SMU_RESP_OK);
+
+        /* Verify INBOX0 lock + unlock ACK via SCRATCH17 with exact driver wire words */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubScratch17, 0u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubInbox0Wptr,
+                                   rdna4fams2::encode_inbox0_hw_lock(true)));
+        CHECK(rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubScratch17) != 0u);
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x3u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubScratch17, 0u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubInbox0Wptr,
+                                   rdna4fams2::encode_inbox0_hw_lock(false)));
+        CHECK(rdna4_dcn4_read_seg(&dev.dcn, 2u, rdna4fams2::kSeg2DmubScratch17) != 0u);
+
+        CHECK(rdna4_smu_fams2_is_active(&dev.psp_smu));
+        CHECK(dev.psp_smu.smu.curr_clk_mhz[RDNA4_PPCLK_UCLK] == 96u);
+        CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+        rdna4_emu_tick_frame(&dev);
+        CHECK(dev.traps.total_recorded == 0u);
+
+        /* VRR on SECONDARY OTG1 while dual-stream FAMS2 is armed MUST trap! */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u,
+                                   rdna4vrr::kSeg2Otg0VTotalControl + 0x80u,
+                                   rdna4vrr::kOtgVTotalMinSel | rdna4vrr::kOtgVTotalMaxSel));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_VRR_CONFLICT) == 1u);
+        /* Clear VRR on OTG1 */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, rdna4vrr::kSeg2Otg0VTotalControl + 0x80u, 0u));
+
+        /* Disabling OTG1 (modeset/unplug/DPMS) while FAMS2 is armed MUST trap! */
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u + 0x80u, 0u));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION) == 1u);
+
+        /* Safe transition: disarm FAMS2 first -> re-enable OTG1 -> re-arm 0x3 -> zero new traps */
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, false, 0u));
+        const uint32_t topo_before =
+            rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION);
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u + 0x80u, 1u));
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x3u));
+        CHECK(rdna4_dcn4_check_invariants(&dev.dcn));
+        rdna4_emu_tick_frame(&dev);
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION) ==
+              topo_before);
+
+        /* Stale subset mask (0x1 when 0x3 lit) MUST trap on check_invariants */
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x1u));
+        CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION) ==
+              topo_before + 1u);
+
+        /* Unlit OTG in stream mask (0x7 when only 0x3 lit) MUST trap on check_invariants */
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x7u));
+        CHECK(!rdna4_dcn4_check_invariants(&dev.dcn));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION) ==
+              topo_before + 2u);
+
+        /* Enabling OTG2 while FAMS2 is armed for 0x3 MUST trap! */
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x3u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u + 2u * 0x80u, 1u));
+        CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION) ==
+              topo_before + 3u);
+
+        /* Clean disarm before teardown */
+        CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, false, 0u));
+        CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u + 2u * 0x80u, 0u));
+        rdna4_emu_destroy(&dev);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1184,6 +1287,7 @@ int main() {
     RUN_TEST(test_dp_unplug_replug_preserves_hdmi_dig_and_crb);
     RUN_TEST(test_hdmi_frl_transient_scdc_nack_and_tmds_fallback);
     RUN_TEST(test_three_display_mixed_spec_crb_storm_and_non_hijack);
+    RUN_TEST(test_dual_4k_fams2_v21_traps_and_safe_transitions);
     std::printf("Multi-Display Stress CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }

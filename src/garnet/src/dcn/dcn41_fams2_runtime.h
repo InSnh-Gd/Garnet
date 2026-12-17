@@ -31,6 +31,9 @@ struct KernelArmParams {
 	uint8_t       dscSlices { 0u };
 	uint16_t      dscBppX16 { 0u };
 	bool          dscEnabled { false };
+	bool          isHdmiFrl { false };
+	bool          odmCombined { false };
+	uint32_t      partnerPipe { kNoPipe };
 	bool          det0Allowed { true };
 	bool          fams2Allowed { true };
 	bool          mallAllowed { false };

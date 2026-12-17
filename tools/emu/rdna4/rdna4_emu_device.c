@@ -6,7 +6,70 @@
  */
 #include "rdna4_emu_device.h"
 
+#include <stdio.h>
 #include <string.h>
+
+static bool is_mp1_smu_mailbox_reg(uint32_t reg_dw) {
+    return reg_dw >= RDNA4_MP1_SEG1_BASE && reg_dw < RDNA4_MP1_SEG1_BASE + 0x200u;
+}
+
+static bool emu_check_baco_preconditions(void *cb_ctx, uint32_t msg, uint32_t param) {
+    rdna4_emu_device_t *dev = (rdna4_emu_device_t *)cb_ctx;
+    if (!dev) return true;
+
+    for (uint32_t p = 0u; p < RDNA4_DCN_MAX_PIPES; ++p) {
+        if (dev->dcn.pipes[p].otg_enabled) {
+            char m[128];
+            snprintf(m, sizeof(m),
+                     "BACO/ArmD3 (msg=0x%x param=%u) attempted while DCN OTG%u is still enabled",
+                     msg, param, p);
+            rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                                   p, msg, param, "emu/baco", m);
+            return false;
+        }
+    }
+    if (rdna4_smu_fams2_is_active(&dev->psp_smu)) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                               dev->psp_smu.smu.fams2_stream_mask, msg, param, "emu/baco",
+                               "BACO/ArmD3 attempted while FAMS2 v2.1 is still armed");
+        return false;
+    }
+    if (dev->vcn_hdau.hdau.pm_state < 3u) {
+        char m[128];
+        snprintf(m, sizeof(m),
+                 "BACO/ArmD3 attempted while Func 1 GarnetHDAU is in D%u (must be in D3hot)",
+                 dev->vcn_hdau.hdau.pm_state);
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                               dev->vcn_hdau.hdau.pm_state, msg, param, "emu/baco", m);
+        return false;
+    }
+    if ((dev->vcn_hdau.hdau.sd0_ctl & 2u) != 0u) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                               1u, msg, dev->vcn_hdau.hdau.sd0_ctl, "emu/baco",
+                               "BACO/ArmD3 attempted while Func 1 GarnetHDAU SD0 DMA stream is running");
+        return false;
+    }
+    if (dev->psp_smu.smu.vcn_powered ||
+        dev->vcn_hdau.vcn.rb_rptr != dev->vcn_hdau.vcn.rb_wptr) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                               0u, msg, param, "emu/baco",
+                               "BACO/ArmD3 attempted while VCN 5.0 is powered or has pending work");
+        return false;
+    }
+    for (uint32_t q = 0u; q < RDNA4_MES_MAX_QUEUES; ++q) {
+        const rdna4_ring_queue_t *rq = &dev->mes.queues[q];
+        if (rq->active || rq->rptr != rq->wptr) {
+            char m[128];
+            snprintf(m, sizeof(m),
+                     "BACO/ArmD3 attempted while MES/UMQ queue %u (id=%u) is active or has pending work",
+                     q, rq->queue_id);
+            rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_PRECONDITION, true,
+                                   rq->queue_id, msg, param, "emu/baco", m);
+            return false;
+        }
+    }
+    return true;
+}
 
 bool rdna4_emu_init(rdna4_emu_device_t *dev, rdna4_sku_id_t sku_id,
                     const rdna4_host_dma_ops_t *host_ops) {
@@ -24,6 +87,8 @@ bool rdna4_emu_init(rdna4_emu_device_t *dev, rdna4_sku_id_t sku_id,
         return false;
     }
     rdna4_psp_smu_init(&dev->psp_smu, sku, &dev->pci, &dev->traps);
+    dev->psp_smu.baco_precond_fn = emu_check_baco_preconditions;
+    dev->psp_smu.baco_precond_ctx = dev;
     rdna4_gmc_iommu_init(&dev->gmc, sku, &dev->pci, &dev->traps, host_ops);
     rdna4_mes_ring_init(&dev->mes, &dev->gmc, &dev->psp_smu, &dev->traps);
     rdna4_dcn4_init(&dev->dcn, sku, &dev->psp_smu, &dev->traps, host_ops);
@@ -94,7 +159,7 @@ void rdna4_emu_pci_cfg_write(rdna4_emu_device_t *dev, uint32_t func, uint32_t of
 }
 
 bool rdna4_emu_bar0_read(const rdna4_emu_device_t *dev, uint64_t off, void *dst, size_t len) {
-    if (!dev || dev->in_d3cold) {
+    if (!dev || dev->in_d3cold || dev->psp_smu.smu.baco_entered) {
         if (dst && len > 0u) memset(dst, 0xFF, len);
         return false;
     }
@@ -102,18 +167,30 @@ bool rdna4_emu_bar0_read(const rdna4_emu_device_t *dev, uint64_t off, void *dst,
 }
 
 bool rdna4_emu_bar0_write(rdna4_emu_device_t *dev, uint64_t off, const void *src, size_t len) {
-    if (!dev || dev->in_d3cold) return false;
+    if (!dev || dev->in_d3cold || dev->psp_smu.smu.baco_entered) return false;
     return rdna4_bar0_write(&dev->pci, off, src, len);
 }
 
 bool rdna4_emu_bar2_write(rdna4_emu_device_t *dev, uint64_t off, uint64_t val) {
     if (!dev || dev->in_d3cold) return false;
+    if (dev->psp_smu.smu.baco_entered) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_MMIO, true,
+                               0u, off, (uint32_t)val, "emu/baco",
+                               "BAR2 doorbell write attempted while GPU is in BACO/BAMACO");
+        return false;
+    }
     dev->doorbell_writes++;
     return rdna4_mes_ring_doorbell(&dev->mes, off, val);
 }
 
 uint32_t rdna4_emu_mmio_read32(rdna4_emu_device_t *dev, uint32_t reg_dw) {
     if (!dev || dev->in_d3cold) return 0xFFFFFFFFu;
+    if (dev->psp_smu.smu.baco_entered && !is_mp1_smu_mailbox_reg(reg_dw)) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_MMIO, true,
+                               0u, reg_dw, 0u, "emu/baco",
+                               "Non-MP1 BAR5 MMIO read attempted while GPU is in BACO/BAMACO");
+        return 0xFFFFFFFFu;
+    }
     dev->mmio_reads++;
     uint32_t val = 0u;
     if (rdna4_pci_mmio_read(&dev->pci, reg_dw, &val)) return val;
@@ -127,6 +204,12 @@ uint32_t rdna4_emu_mmio_read32(rdna4_emu_device_t *dev, uint32_t reg_dw) {
 
 void rdna4_emu_mmio_write32(rdna4_emu_device_t *dev, uint32_t reg_dw, uint32_t val) {
     if (!dev || dev->in_d3cold) return;
+    if (dev->psp_smu.smu.baco_entered && !is_mp1_smu_mailbox_reg(reg_dw)) {
+        rdna4_trap_record_push(&dev->traps, RDNA4_TRAP_BACO_MMIO, true,
+                               0u, reg_dw, val, "emu/baco",
+                               "Non-MP1 BAR5 MMIO write attempted while GPU is in BACO/BAMACO");
+        return;
+    }
     dev->mmio_writes++;
     if (rdna4_pci_mmio_write(&dev->pci, reg_dw, val)) return;
     if (rdna4_dcn4_mmio_write(&dev->dcn, reg_dw, val)) return;

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "garnet_baco_pure.h"
+#include "garnet_s3_driver_pure.h"
 
 namespace {
 
@@ -301,6 +302,133 @@ void test_runtime_wake_barrier_and_concurrency() {
     }
 }
 
+void test_runpm_driver_pure_interlocks_and_stress() {
+    using namespace garnets3;
+
+    // 1. Keep garnet-runpm=1 strict opt-in intact.
+    expect(!runpm_opt_in(false, 0u) && !runpm_opt_in(false, 1u) &&
+           !runpm_opt_in(true, 0u) && !runpm_opt_in(true, 2u) && runpm_opt_in(true, 1u),
+           "garnets3::runpm_opt_in keeps strict =1 opt-in policy");
+
+    // 2. MACO without BACO MUST fail closed to RunPmMode::None (matches garnet_baco_pure.h).
+    expect(select_runpm_mode(0u) == RunPmMode::None, "no platform caps -> None");
+    expect(select_runpm_mode(kPlatformCapMaco) == RunPmMode::None,
+           "MACO without BACO fails closed to None");
+    expect(select_runpm_mode(kPlatformCapBaco) == RunPmMode::Baco,
+           "BACO-only selects Baco");
+    expect(select_runpm_mode(kPlatformCapBaco | kPlatformCapMaco) == RunPmMode::Bamaco,
+           "BACO+MACO selects Bamaco");
+
+    // 3. PCI Func 1 HDAU detection & PMCSR D3 check fail closed on dead-link 0xFFFF / 0xFFFFFFFF.
+    expect(!pmcsr_is_d3(0xFFFFu), "pmcsr_is_d3(0xFFFF) fails closed on dead PCI link");
+    expect(!pmcsr_is_d3(0x0000u) && !pmcsr_is_d3(0x0001u) && !pmcsr_is_d3(0x0002u),
+           "D0/D1/D2 PMCSR not treated as D3");
+    expect(pmcsr_is_d3(0x0003u) && pmcsr_is_d3(0x8103u), "D3hot PMCSR recognized");
+    expect(!pci_func1_is_amd_audio(0xFFFFu, 0x04030000u) &&
+           !pci_func1_is_amd_audio(kAmdVendorId, 0xFFFFFFFFu) &&
+           !pci_func1_is_amd_audio(kAmdVendorId, 0x03000000u) &&
+           pci_func1_is_amd_audio(kAmdVendorId, 0x04030000u),
+           "pci_func1_is_amd_audio guards 0xFFFF/0xFFFFFFFF and non-multimedia classes");
+
+    // 4. Every RunPmGateInput interlock (display, BAR0 mmap, UMQ/SDMA, compute, VCN, S3, HDAU D0 + active refcount).
+    auto ready = []() {
+        RunPmGateInput g {};
+        g.optInEnabled = true;
+        g.mode = RunPmMode::Bamaco;
+        g.audioFuncPresent = true;
+        g.audioFuncInD3 = true;
+        return g;
+    };
+    expect(evaluate_runpm_gate(ready()) == RunPmGateReason::Allow,
+           "quiesced RunPmGateInput allows BAMACO");
+    {
+        auto g = ready();
+        g.audioActiveRefCount = 1u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::AudioInD0,
+               "active GarnetHDAU audio refcount blocks BACO/BAMACO even if PMCSR reports D3");
+    }
+    {
+        auto g = ready();
+        g.audioFuncInD3 = false;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::AudioInD0,
+               "Func 1 HDAU in D0 blocks BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.inFlightSubmits = 1u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::SubmitsInFlight,
+               "pending UMQ/SDMA submits block BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.computeInFlight = 2u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::ComputeInFlight,
+               "pending compute dispatches block BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.vcnActiveSubmits = 1u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::VcnActive,
+               "active VCN decode submits block BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.liveUserBar0MmapCount = 1u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::UserBar0Mapped,
+               "live user BAR0 mmap blocks BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.activeDisplayCount = 1u;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::DisplayActive,
+               "active display blocks BACO/BAMACO");
+    }
+    {
+        auto g = ready();
+        g.s3InProgress = true;
+        expect(evaluate_runpm_gate(g) == RunPmGateReason::S3InProgress,
+               "S3 in progress blocks BACO/BAMACO");
+    }
+
+    // 5. Rapid display blank/unblank stress storm: hysteresis MUST reset on every unblank.
+    {
+        RunPmHysteresis hyst {};
+        constexpr uint64_t kThreshNs = 5000000000ull; // 5 s
+        uint64_t nowNs = 1000000000ull;
+        for (uint32_t cyc = 0u; cyc < 50u; ++cyc) {
+            auto blanked = ready();
+            expect(!hyst.ready(nowNs, evaluate_runpm_gate(blanked) == RunPmGateReason::Allow, kThreshNs),
+                   "blank start arms hysteresis without immediate entry");
+            nowNs += 4500000000ull; // 4.5 s (< 5 s)
+            expect(!hyst.ready(nowNs, evaluate_runpm_gate(blanked) == RunPmGateReason::Allow, kThreshNs),
+                   "4.5 s blank still below 5 s threshold");
+            // Rapid unblank before threshold -> resets idleSinceNs to 0.
+            auto lit = ready();
+            lit.activeDisplayCount = gpu_active_display_count(true, (cyc & 1u) != 0u);
+            nowNs += 100000000ull;
+            expect(!hyst.ready(nowNs, evaluate_runpm_gate(lit) == RunPmGateReason::Allow, kThreshNs) &&
+                   hyst.idleSinceNs == 0ull,
+                   "unblank clears RunPmHysteresis idleSinceNs immediately");
+            nowNs += 200000000ull;
+        }
+        // Sustained 5 s blank finally allows entry.
+        expect(!hyst.ready(nowNs, true, kThreshNs), "sustained blank arms idleSinceNs");
+        expect(hyst.ready(nowNs + kThreshNs, true, kThreshNs),
+               "sustained 5 s blank crosses hysteresis threshold");
+    }
+
+    // 6. Mid-entry wake race detection (runpm_wake_needs_display_reset).
+    expect(!runpm_wake_needs_display_reset(false, 4u, 4u, true),
+           "awake GPU with unchanged wakeCount needs no display reset");
+    expect(runpm_wake_needs_display_reset(true, 4u, 5u, true),
+           "suspended GPU wake requires display clock & IRQ cache reset");
+    expect(runpm_wake_needs_display_reset(false, 4u, 5u, true),
+           "mid-entry wake serialization (wasSuspendedBefore=false, wakeCount incremented) still resets display");
+    expect(!runpm_wake_needs_display_reset(true, 4u, 4u, false) &&
+           !runpm_wake_needs_display_reset(false, 4u, 5u, false),
+           "failed RunPM wake never triggers post-wake MMIO display reset");
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +436,7 @@ int main() {
     test_func1_audio_interlock_and_mmap_counters();
     test_four_way_entry_gate_blockers();
     test_runtime_wake_barrier_and_concurrency();
+    test_runpm_driver_pure_interlocks_and_stress();
 
     if (gFail != 0) {
         std::fprintf(stderr, "garnet_baco_test: %d/%d FAILED\n", gFail, gRun);

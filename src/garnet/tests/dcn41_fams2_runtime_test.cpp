@@ -157,6 +157,60 @@ struct MockRuntime {
 		regs[rdna4fams2rt::kSeg2HubpRet0Control + mh] = 0x00e40000u;
 	}
 
+	void activate_live_pipe(uint32_t pipe, const rdna4fams2rt::PrimaryModeInput &m,
+	                        uint32_t partnerPipe = rdna4fams2rt::kNoPipe) {
+		const uint32_t ob = pipe * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odmB = pipe * rdna4modeset::kSeg2OdmStride;
+		const uint32_t mb = pipe * rdna4fams2rt::kSeg3MpccStride;
+		const uint32_t hBlankStart = m.hTotal - m.hFront;
+		const uint32_t hBlankEnd = hBlankStart - m.hActive;
+		const uint32_t vBlankStart = m.vTotal - m.vFront;
+		const uint32_t vBlankEnd = vBlankStart - m.vActive;
+		regs[rdna4det::kSeg2Otg0Control + ob] = rdna4det::kOtgActiveMask;
+		regs[rdna4modeset::kSeg2Otg0Status + ob] = rdna4fams2rt::kOtgStatusVActiveMask;
+		regs[rdna4modeset::kSeg2Otg0HTimingCntl + ob] = 0x00000101u;
+		regs[rdna4modeset::kSeg2Otg0HTotal + ob] = m.hTotal - 1u;
+		regs[rdna4modeset::kSeg2Otg0HBlankSE + ob] = (hBlankEnd << 16) | hBlankStart;
+		regs[rdna4modeset::kSeg2Otg0HSyncA + ob] = m.hSync << 16;
+		regs[rdna4modeset::kSeg2Otg0HSyncACntl + ob] = m.hPositive ? 0u : 1u;
+		regs[rdna4modeset::kSeg2Otg0VTotal + ob] = m.vTotal - 1u;
+		regs[rdna4modeset::kSeg2Otg0VBlankSE + ob] = (vBlankEnd << 16) | vBlankStart;
+		regs[rdna4modeset::kSeg2Otg0VSyncA + ob] = m.vSync << 16;
+		regs[rdna4modeset::kSeg2Otg0VSyncACntl + ob] = m.vPositive ? 0u : 1u;
+		regs[rdna4modeset::kSeg2Otg0VStartup + ob] = 35u;
+		regs[rdna4modeset::kSeg2Otg0VUpdate + ob] = 0x014003e8u;
+		regs[rdna4modeset::kSeg2Otg0VReady + ob] = 0x0000012cu;
+		regs[rdna4fams2rt::kSeg2Otg0GlobalCtrl2 + ob] = 0x00010400u;
+		regs[rdna4modeset::kSeg2Otg0PstateReg + ob] = 0x05100022u;
+		regs[rdna4fams2rt::kSeg2Otg0VTotalControl + ob] = 0u;
+		regs[rdna4modeset::kSeg2Vtg0Control + pipe] = (1u << 31) | (vBlankStart << 16);
+		regs[DCN41_HUBP_DCHUBP_CNTL(pipe)] =
+		    (pipe << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
+		    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
+		seg1Regs[rdna4modeset::kSeg1Otg0PixRateCntl + pipe * 4u] = 0x0000d010u;
+		seg3Regs[rdna4fams2rt::kSeg3Mpcc0Control + mb] = 0xff000001u;
+		seg3Regs[rdna4fams2rt::kSeg3MpcOut0Mux + pipe * rdna4fams2rt::kSeg3MpcOutStride] = pipe;
+		seed_main_hubp_surface(pipe, m.hActive, m.vActive, m.pitchPixels);
+		const uint32_t mh = pipe * rdna4det::kSeg2HubpStride;
+		regs[rdna4fams2rt::kSeg2HubpReq0PriAddrLo + mh] = 0x10000000u + pipe * 0x04000000u;
+		regs[rdna4fams2rt::kSeg2Hubp0TilingConfig + mh] = (m.swizzleMode & 0x7u) | 0x80u;
+		regs[rdna4fams2rt::kSeg2HubpReq0SurfCtrl + mh] =
+		    m.dccEnable ? DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK : 0u;
+		regs[rdna4modeset::kSeg2Cnvc0PixFmt + pipe * rdna4modeset::kSeg2CnvcStride] =
+		    (m.srcBytesPerPixel == 8u) ? rdna4fams2rt::kCnvcPixFmtArgb16161616F : 8u;
+		if (partnerPipe != rdna4fams2rt::kNoPipe) {
+			regs[rdna4modeset::kSeg2OptcDataSrcSel + odmB] =
+			    1u | (pipe << 16) | (partnerPipe << 20);
+			regs[DCN41_HUBP_DCHUBP_CNTL(partnerPipe)] =
+			    (pipe << DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL__SHIFT) &
+			    DCN41_HUBP_DCHUBP_CNTL__HUBP_VTG_SEL_MASK;
+			seed_main_hubp_surface(partnerPipe, m.hActive / 2u, m.vActive, m.pitchPixels);
+		} else {
+			regs[rdna4modeset::kSeg2OptcDataSrcSel + odmB] =
+			    rdna4fams2rt::kOptcDataSrcBypassMask | (pipe << 16);
+		}
+	}
+
 	void reset_single_pipe(uint32_t mainPipe = 0u) {
 		regs.clear();
 		seg1Regs.clear();
@@ -2061,6 +2115,296 @@ void test_vm_mirror_compbuf_rsv_and_subvp_status() {
 	}
 }
 
+void test_multistream_fams2_v21_dual_4k_and_invariants() {
+	// Helper: 4K120 HDMI 2.1 FRL stream matching dual 4K160 DP DSC + 4K120 HDMI 2.1 FRL desktop.
+	auto mode_4k120_hdmi_frl = []() {
+		rdna4fams2rt::PrimaryModeInput m {};
+		m.hActive = 3840u; m.hTotal = 4000u; m.hFront = 48u; m.hSync = 32u;
+		m.vActive = 2160u; m.vTotal = 2222u; m.vFront = 3u;  m.vSync = 5u;
+		m.pixelKHz = 1066500u; m.pitchPixels = 3840u;
+		m.isDp = false; m.isHdmiFrl = true; m.bpc = 8u;
+		return m;
+	};
+	auto mode_4k60_hdmi = []() {
+		rdna4fams2rt::PrimaryModeInput m {};
+		m.hActive = 3840u; m.hTotal = 4400u; m.hFront = 176u; m.hSync = 88u;
+		m.vActive = 2160u; m.vTotal = 2250u; m.vFront = 8u;   m.vSync = 10u;
+		m.pixelKHz = 594000u; m.pitchPixels = 3840u;
+		m.isDp = false; m.isHdmiFrl = false; m.bpc = 8u;
+		return m;
+	};
+
+	// 1. Live OTG timing decode & negative validation (blanked HUBP, TMZ, bad swizzle, 2:1 ODM).
+	{
+		MockRuntime hw(0u);
+		auto m0 = mode_uhd_high_refresh_dsc();
+		m0.srcBytesPerPixel = 8u; // FP16
+		m0.swizzleMode = 3u;
+		m0.dccEnable = true;
+		hw.activate_live_pipe(0u, m0, /*partnerPipe=*/1u);
+		rdna4fams2rt::PrimaryModeInput decoded {};
+		uint32_t partner = rdna4fams2rt::kNoPipe;
+		expect(rdna4fams2rt::read_live_otg_timing(hw.ops().hw, 0u, m0.pixelKHz, decoded, &partner) &&
+		       decoded.hActive == 3840u && decoded.hTotal == 4000u && decoded.hFront == 48u &&
+		       decoded.hSync == 32u && decoded.vActive == 2160u && decoded.vTotal == 2222u &&
+		       decoded.vFront == 3u && decoded.vSync == 5u && decoded.pitchPixels == 3840u &&
+		       decoded.odmCombined && partner == 1u && decoded.srcBytesPerPixel == 8u &&
+		       decoded.swizzleMode == 3u && decoded.dccEnable,
+		       "read_live_otg_timing decodes exact timing, FP16, DCC/SW_64KB_2D, and 2:1 ODM partner");
+
+		// Blanked partner HUBP fails closed.
+		hw.regs[DCN41_HUBP_DCHUBP_CNTL(1u)] |= DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK;
+		expect(!rdna4fams2rt::read_live_otg_timing(hw.ops().hw, 0u, m0.pixelKHz, decoded, &partner),
+		       "read_live_otg_timing rejects blanked ODM partner pipe");
+
+		// TMZ surface fails closed.
+		hw.regs[DCN41_HUBP_DCHUBP_CNTL(1u)] &= ~DCN41_HUBP_DCHUBP_CNTL__HUBP_BLANK_EN_MASK;
+		hw.regs[rdna4fams2rt::kSeg2HubpReq0SurfCtrl] |=
+		    DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_TMZ_MASK;
+		expect(!rdna4fams2rt::read_live_otg_timing(hw.ops().hw, 0u, m0.pixelKHz, decoded, &partner),
+		       "read_live_otg_timing rejects TMZ surface");
+	}
+
+	// 2. Dual 4K160 DP DSC + 4K120 HDMI 2.1 FRL across BOTH Navi 44 (32 MiB) & Navi 48 (64 MiB)!
+	struct SkuCase {
+		amdgpu::AsicId asic;
+		uint32_t channels;
+		const char *label;
+	};
+	const SkuCase skus[] = {
+		{ amdgpu::AsicId::Navi44, 8u,  "Navi44 (32 MiB MALL)" },
+		{ amdgpu::AsicId::Navi48, 16u, "Navi48 (64 MiB MALL)" },
+	};
+	for (const auto &sc : skus) {
+		const auto m0 = mode_uhd_high_refresh_dsc(); // 4K ~144/160Hz DP DSC
+		const auto m1 = mode_4k120_hdmi_frl();       // 4K120 HDMI 2.1 FRL
+
+		auto req = make_req(sc.asic, sc.channels, m0);
+		req.extraStreamCount = 1u;
+		req.extraModes[0] = m1;
+		rdna4fams2rt::SolvePlan plan {};
+		rdna4fams2rt::Phase1Fail fail = rdna4fams2rt::Phase1Fail::kNone;
+		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan, &fail) &&
+		       plan.valid && plan.input.count == 2u && plan.solved.uclkPstateSupported &&
+		       plan.solved.fams2Required,
+		       "dual 4K160 DP DSC + 4K120 HDMI 2.1 FRL solves cleanly via real DML 2.1");
+
+		MockRuntime hw(0u);
+		hw.activate_live_pipe(0u, m0);
+		hw.activate_live_pipe(1u, m1);
+
+		auto ctx = make_ctx(m0, 0u, 201u);
+		ctx.disp2Active = true;
+		ctx.requireCommittedOtgTiming = true;
+		ctx.extraStreamCount = 1u;
+		ctx.extraStreams[0].otg = 1u;
+		ctx.extraStreams[0].mode = m1;
+
+		rdna4fams2rt::RuntimeState state {};
+		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
+		const bool expectSubvp = plan.solved.streams[0].phantom || plan.solved.streams[1].phantom;
+		expect((arm.outcome == (expectSubvp ? rdna4fams2rt::ArmOutcome::kSubvpArmed
+		                                    : rdna4fams2rt::ArmOutcome::kFams2Armed)) &&
+		       arm.streamCount == 2u && arm.activeOtgMask == 0x3u &&
+		       arm.fams2CmdCount == 5u && hw.dmubCmds.size() == 5u &&
+		       rdna4fams2rt::verify_fams21_ring_commands(hw.dmubCmds.data(), 5u) &&
+		       state.fams2Armed && state.dalsmcArmed && state.uclkUnpinAllowed &&
+		       state.armedStreamCount == 2u && state.activeOtgMask == 0x3u &&
+		       state.mainPipeMask == 0x3u && (state.phantomPipeMask & state.mainPipeMask) == 0u &&
+		       !hw.allowlistViolation && !hw.touchedOdmMemPwrCtrl2 && !hw.crbBudgetOverflow,
+		       "dual 4K FAMS2 v2.1 arms 2-stream DML2.1 config with 5-cmd DMUB batch, disjoint phantoms, and valid CRB");
+
+		// Verify generation-bound proof allows dual-display UCLK unpin, stale gen invalidates.
+		const auto proof = state.build_proof(true, hw.dalActive, hw.dalFaulted, hw.dalFams2Ver, 201u, false);
+		expect(rdna4pwr::fams2_proof_valid(proof), "dual-display Fams2ModeProof valid for matching gen");
+		const auto stale = state.build_proof(true, hw.dalActive, hw.dalFaulted, hw.dalFams2Ver, 202u, false);
+		expect(!rdna4pwr::fams2_proof_valid(stale), "dual-display Fams2ModeProof invalidated on gen mismatch");
+
+		// Verify clean multi-stream disarm tears down ALL armed phantoms & resets multi-stream state.
+		hw.dmubCmds.clear();
+		hw.inbox0Writes.clear();
+		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Modeset, true);
+		expect(dr.uclkPinned && dr.dmubDisabled && dr.dalsmcDisarmed &&
+		       (!expectSubvp || dr.pipesCleared) &&
+		       !state.fams2Armed && !state.subvpArmed &&
+		       state.armedStreamCount == 0u && state.activeOtgMask == 0u &&
+		       state.mainPipeMask == 0u && state.phantomPipeMask == 0u &&
+		       !hw.allowlistViolation,
+		       "dual 4K disarm cleanly tears down DMUB, all phantom pipes, DALSMC, and multi-stream state");
+
+		// Strict FAMS2 <-> VRR mutual exclusion across ALL active pipes:
+		// (a) HW VRR on SECONDARY OTG1 blocks arming with ZERO writes!
+		{
+			MockRuntime vrrHw(0u);
+			vrrHw.activate_live_pipe(0u, m0);
+			vrrHw.activate_live_pipe(1u, m1);
+			vrrHw.regs[rdna4fams2rt::kSeg2Otg0VTotalControl + 1u * rdna4modeset::kSeg2OtgStride] = 0x3u;
+			vrrHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState vrrSt {};
+			const auto r = rdna4fams2rt::arm_hardware(vrrSt, vrrHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+			       !vrrSt.fams2Armed && vrrHw.dmubBatches == 0u && vrrHw.writeLog.empty(),
+			       "HW VRR active on secondary OTG1 blocks dual-stream FAMS2 with zero writes");
+		}
+		// (b) HW VRR on PRIMARY OTG0 blocks arming with ZERO writes!
+		{
+			MockRuntime vrrHw(0u);
+			vrrHw.activate_live_pipe(0u, m0);
+			vrrHw.activate_live_pipe(1u, m1);
+			vrrHw.regs[rdna4fams2rt::kSeg2Otg0VTotalControl] = 0x1u;
+			vrrHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState vrrSt {};
+			const auto r = rdna4fams2rt::arm_hardware(vrrSt, vrrHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+			       !vrrSt.fams2Armed && vrrHw.dmubBatches == 0u && vrrHw.writeLog.empty(),
+			       "HW VRR active on primary OTG0 blocks dual-stream FAMS2 with zero writes");
+		}
+		// (c) SW garnet-fams2=0 or SW VRR (fams2Allowed=false) blocks dual-stream FAMS2 with ZERO writes!
+		{
+			MockRuntime offHw(0u);
+			offHw.activate_live_pipe(0u, m0);
+			offHw.activate_live_pipe(1u, m1);
+			offHw.writeLog.clear();
+			auto offCtx = ctx;
+			offCtx.fams2Allowed = false;
+			rdna4fams2rt::RuntimeState offSt {};
+			const auto r = rdna4fams2rt::arm_hardware(offSt, offHw.ops(), offCtx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+			       !offSt.fams2Armed && offHw.dmubBatches == 0u && offHw.writeLog.empty(),
+			       "garnet-fams2=0 / SW VRR leaves dual-display CRB/DET untouched and emits zero DMUB cmds");
+		}
+		// (d) Safe transition ordering: live OTG1 timing drift fails closed with ZERO writes!
+		{
+			MockRuntime driftHw(0u);
+			driftHw.activate_live_pipe(0u, m0);
+			driftHw.activate_live_pipe(1u, m1);
+			driftHw.regs[rdna4modeset::kSeg2Otg0VTotal + 1u * rdna4modeset::kSeg2OtgStride] = 2299u; // drifted!
+			driftHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState driftSt {};
+			const auto r = rdna4fams2rt::arm_hardware(driftSt, driftHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+			       !driftSt.fams2Armed && driftHw.dmubBatches == 0u && driftHw.writeLog.empty(),
+			       "secondary OTG timing drift fails closed with zero writes before arming");
+		}
+		// (e) Unaccounted 3rd lit OTG (OTG2) fails closed with ZERO writes!
+		{
+			MockRuntime extraHw(0u);
+			extraHw.activate_live_pipe(0u, m0);
+			extraHw.activate_live_pipe(1u, m1);
+			extraHw.activate_live_pipe(2u, mode_4k60_hdmi());
+			extraHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState extraSt {};
+			const auto r = rdna4fams2rt::arm_hardware(extraSt, extraHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kLegacyFallback &&
+			       !extraSt.fams2Armed && extraHw.dmubBatches == 0u && extraHw.writeLog.empty(),
+			       "unaccounted 3rd lit OTG fails closed with zero writes");
+		}
+		// (f) SubVP pipe exhaustion (pipes 2+3 fused off in CC_DC_PIPE_DIS) fails closed before mutating CRB!
+		if (expectSubvp) {
+			MockRuntime exhHw(0u);
+			exhHw.activate_live_pipe(0u, m0);
+			exhHw.activate_live_pipe(1u, m1);
+			exhHw.regs[DCN41_CC_DC_PIPE_DIS] = 0xCu; // fuse pipes 2 and 3
+			exhHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState exhSt {};
+			const auto r = rdna4fams2rt::arm_hardware(exhSt, exhHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+			       !exhSt.fams2Armed && exhHw.dmubBatches == 0u && exhHw.writeLog.empty(),
+			       "SubVP phantom pipe exhaustion fails closed with zero CRB/DET writes");
+		}
+		// (g) Tiled/DCC surface on secondary stream needing SubVP fails closed before mutating CRB!
+		if (plan.solved.streams[1].phantom) {
+			MockRuntime tileHw(0u);
+			tileHw.activate_live_pipe(0u, m0);
+			tileHw.activate_live_pipe(1u, m1);
+			tileHw.regs[rdna4fams2rt::kSeg2Hubp0TilingConfig + 1u * rdna4det::kSeg2HubpStride] = 3u;
+			tileHw.writeLog.clear();
+			rdna4fams2rt::RuntimeState tileSt {};
+			const auto r = rdna4fams2rt::arm_hardware(tileSt, tileHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+			       !tileSt.fams2Armed && tileHw.dmubBatches == 0u && tileHw.writeLog.empty(),
+			       "tiled secondary SubVP surface fails closed before mutating live dual-display CRB/DET");
+		}
+		// (h) DMUB submit failure / NACK rolls back ALL phantom pipes and leaves FAMS2 disarmed!
+		{
+			MockRuntime nackHw(0u);
+			nackHw.activate_live_pipe(0u, m0);
+			nackHw.activate_live_pipe(1u, m1);
+			nackHw.failDmubSubmit = true;
+			rdna4fams2rt::RuntimeState nackSt {};
+			const auto r = rdna4fams2rt::arm_hardware(nackSt, nackHw.ops(), ctx, plan);
+			expect(r.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+			       !nackSt.fams2Armed && !nackSt.subvpArmed && nackSt.phantomPipeMask == 0u &&
+			       nackHw.inbox0LockCalls == 1u && nackHw.inbox0UnlockCalls == 1u &&
+			       (nackHw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(2u)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u &&
+			       (nackHw.regs[DCN41_HUBP_DCHUBP_MALL_CONFIG(3u)] & rdna4fams2rt::kMallOwnedFieldsMask) == 0u,
+			       "DMUB NACK during dual-stream arm releases INBOX0 lock and rolls back all phantoms");
+		}
+		(void)sc.label;
+	}
+
+	// 3. Combined dual-SubVP MALL budget: overflow fails closed on Navi 44 (32 MiB) BEFORE CRB write,
+	//    while fitting cleanly within Navi 48 (64 MiB)!
+	{
+		const auto m0 = mode_uhd_high_refresh_dsc();
+		const auto m1 = mode_4k120_hdmi_frl();
+		auto reqN44 = make_req(amdgpu::AsicId::Navi44, 8u, m0);
+		reqN44.extraStreamCount = 1u;
+		reqN44.extraModes[0] = m1;
+		rdna4fams2rt::SolvePlan planN44 {};
+		expect(rdna4fams2rt::prepare_and_solve(reqN44, &rdna4dml::solve, planN44) && planN44.valid,
+		       "solve dual 4K plan for MALL budget overflow comparison");
+		// Force combined SubVP MALL demand to 40 MiB (20 MiB + 20 MiB): exceeds Navi 44 32 MiB, fits Navi 48 64 MiB.
+		planN44.solved.streams[0].phantom = true;
+		planN44.solved.streams[1].phantom = true;
+		planN44.solved.streams[0].svpMallBytes = 20u * 1024u * 1024u;
+		planN44.solved.streams[1].svpMallBytes = 20u * 1024u * 1024u;
+		MockRuntime hw(0u);
+		hw.activate_live_pipe(0u, m0);
+		hw.activate_live_pipe(1u, m1);
+		hw.writeLog.clear();
+		auto ctx = make_ctx(m0, 0u, 301u);
+		ctx.disp2Active = true;
+		ctx.requireCommittedOtgTiming = true;
+		ctx.extraStreamCount = 1u;
+		ctx.extraStreams[0].otg = 1u;
+		ctx.extraStreams[0].mode = m1;
+		rdna4fams2rt::RuntimeState st {};
+		const auto r = rdna4fams2rt::arm_hardware(st, hw.ops(), ctx, planN44);
+		expect(r.outcome == rdna4fams2rt::ArmOutcome::kFailedClosed &&
+		       !st.fams2Armed && hw.dmubBatches == 0u && hw.writeLog.empty(),
+		       "40 MiB dual-SubVP MALL demand fails closed on 32 MiB Navi 44 with zero CRB writes");
+	}
+
+	// 4. Dual non-DSC 4K60 (VActive/VBlank) arms cleanly without allocating any phantom pipes.
+	{
+		const auto m0 = mode_standard_non_dsc();
+		const auto m1 = mode_4k60_hdmi();
+		auto req = make_req(amdgpu::AsicId::Navi44, 8u, m0);
+		req.extraStreamCount = 1u;
+		req.extraModes[0] = m1;
+		rdna4fams2rt::SolvePlan plan {};
+		expect(rdna4fams2rt::prepare_and_solve(req, &rdna4dml::solve, plan) &&
+		       plan.valid && plan.input.count == 2u,
+		       "dual 4K60 DP + HDMI solves cleanly via DML 2.1");
+		MockRuntime hw(0u);
+		hw.activate_live_pipe(0u, m0);
+		hw.activate_live_pipe(1u, m1);
+		auto ctx = make_ctx(m0, 0u, 401u);
+		ctx.disp2Active = true;
+		ctx.requireCommittedOtgTiming = true;
+		ctx.extraStreamCount = 1u;
+		ctx.extraStreams[0].otg = 1u;
+		ctx.extraStreams[0].mode = m1;
+		rdna4fams2rt::RuntimeState st {};
+		const auto arm = rdna4fams2rt::arm_hardware(st, hw.ops(), ctx, plan);
+		expect((arm.outcome == rdna4fams2rt::ArmOutcome::kFams2Armed ||
+		        arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed) &&
+		       arm.streamCount == 2u && st.fams2Armed && !hw.allowlistViolation && !hw.crbBudgetOverflow,
+		       "dual 4K60 DP + HDMI arms multi-stream FAMS2 v2.1 cleanly");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2076,6 +2420,7 @@ int main() {
 	test_navi48_uhd_stage4();
 	test_arbiter_inbox0_lock_and_flip_route_guards();
 	test_vm_mirror_compbuf_rsv_and_subvp_status();
+	test_multistream_fams2_v21_dual_4k_and_invariants();
 	std::printf("dcn41_fams2_runtime_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

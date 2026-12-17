@@ -75,7 +75,16 @@ struct SuspendBarrier {
     }
 
     void leave() {
-        __atomic_fetch_sub(&packed, 1ull, __ATOMIC_RELEASE);
+        uint64_t cur = __atomic_load_n(&packed, __ATOMIC_ACQUIRE);
+        for (;;) {
+            const uint32_t cnt = decode_count(cur);
+            if (cnt == 0u) return; // Fail closed: never borrow from upper 32-bit phase on underflow.
+            const uint64_t next = encode(decode_phase(cur), cnt - 1u);
+            if (__atomic_compare_exchange_n(&packed, &cur, next, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        }
     }
 
     bool begin_drain() {
@@ -391,7 +400,13 @@ constexpr WakeVerifyResult verify_wake_pci(const PciConfigSnapshot &saved,
                                            const PciConfigSnapshot &after,
                                            const Pfm64Window &upstreamPfm64,
                                            bool checkPfm64) {
-    if (after.bar[0] == 0xFFFFFFFFu || after.command == 0xFFFFu) {
+    if (after.bar[0] == 0xFFFFFFFFu || after.bar[2] == 0xFFFFFFFFu ||
+        after.bar[5] == 0xFFFFFFFFu || after.command == 0xFFFFu) {
+        return WakeVerifyResult::DeviceDead;
+    }
+    const uint16_t requiredCmdBits = static_cast<uint16_t>(
+        saved.command & (kPciCmdMemoryEnable | kPciCmdBusMasterEnable));
+    if (requiredCmdBits != 0u && (after.command & requiredCmdBits) != requiredCmdBits) {
         return WakeVerifyResult::DeviceDead;
     }
     if (saved.rebarPresent) {
@@ -451,10 +466,11 @@ enum class RunPmMode : uint8_t {
     Bamaco = 2u,
 };
 
+// MACO extends BACO circuitry; fail closed to None if kPlatformCapBaco is absent.
 constexpr RunPmMode select_runpm_mode(uint32_t platformCaps) {
+    if ((platformCaps & kPlatformCapBaco) == 0u) return RunPmMode::None;
     if ((platformCaps & kPlatformCapMaco) != 0u) return RunPmMode::Bamaco;
-    if ((platformCaps & kPlatformCapBaco) != 0u) return RunPmMode::Baco;
-    return RunPmMode::None;
+    return RunPmMode::Baco;
 }
 
 constexpr const char *runpm_mode_name(RunPmMode mode) {
@@ -471,16 +487,17 @@ constexpr uint16_t kAmdVendorId = 0x1002u;
 constexpr uint8_t  kPciClassMultimedia = 0x04u;
 
 constexpr bool pci_func1_is_amd_audio(uint16_t vendorId, uint32_t classRev) {
-    if (vendorId != kAmdVendorId) return false;
+    if (vendorId != kAmdVendorId || classRev == 0xFFFFFFFFu) return false;
     const uint8_t baseClass = static_cast<uint8_t>((classRev >> 24) & 0xFFu);
     return baseClass == kPciClassMultimedia;
 }
 
+// Fail closed on 0xFFFF (dead link / unreadable config space): never treat 0xFFFF as D3.
 constexpr bool pmcsr_is_d3(uint16_t pmcsr) {
-    return (pmcsr & 0x0003u) == 0x0003u;
+    return pmcsr != 0xFFFFu && (pmcsr & 0x0003u) == 0x0003u;
 }
 
-// Four-way runtime PM entry gate (plus S3 inhibit, VCN, and compute interlocks).
+// Four-way runtime PM entry gate (plus S3 inhibit, VCN, compute, and active audio stream interlocks).
 struct RunPmGateInput {
     bool      optInEnabled          = false;
     bool      quarantined           = false;
@@ -493,6 +510,7 @@ struct RunPmGateInput {
     bool      s3InProgress          = false;
     uint32_t  vcnActiveSubmits      = 0u;
     uint32_t  computeInFlight       = 0u;
+    uint32_t  audioActiveRefCount   = 0u;
 };
 
 enum class RunPmGateReason : uint8_t {
@@ -520,8 +538,18 @@ constexpr RunPmGateReason evaluate_runpm_gate(const RunPmGateInput &in) {
     if (in.vcnActiveSubmits != 0u) return RunPmGateReason::VcnActive;
     if (in.computeInFlight != 0u) return RunPmGateReason::ComputeInFlight;
     if (in.inFlightSubmits != 0u) return RunPmGateReason::SubmitsInFlight;
+    if (in.audioActiveRefCount != 0u) return RunPmGateReason::AudioInD0;
     if (in.audioFuncPresent && !in.audioFuncInD3) return RunPmGateReason::AudioInD0;
     return RunPmGateReason::Allow;
+}
+
+// Detect whether a RunPM wake occurred across ensureAwake/noteActive even if entry
+// completed while waiting on runPm.lock (mid-entry wake cancellation / serialization).
+constexpr bool runpm_wake_needs_display_reset(bool wasSuspendedBefore,
+                                              uint32_t wakeCountBefore,
+                                              uint32_t wakeCountAfter,
+                                              bool wakeSucceeded) {
+    return wakeSucceeded && (wasSuspendedBefore || wakeCountAfter != wakeCountBefore);
 }
 
 constexpr const char *runpm_gate_name(RunPmGateReason r) {

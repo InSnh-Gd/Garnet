@@ -2,6 +2,7 @@
 // SubVP phantom-pipe MALL, and cursor MALL.
 #include "dcn41_fams2_runtime.h"
 
+#include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_asic.h"
@@ -11,6 +12,7 @@
 #include "amd/rdna4_log.h"
 #include "amd/smu_dal.h"
 #include "dcn.hpp"
+#include "dcn41_hdmi_auto.h"
 
 #include <IOKit/IOLib.h>
 #include <machine/machine_routines.h>
@@ -81,6 +83,8 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 	out.hPositive = p.timing.hPositive;
 	out.vPositive = p.timing.vPositive;
 	out.isDp = p.output.isDp;
+	out.isHdmiFrl = !p.output.isDp && p.isHdmiFrl;
+	out.odmCombined = p.odmCombined;
 	out.bpc = p.bpc ? p.bpc : 8u;
 	out.cursorEnabled = p.cursor.visible && p.cursor.width > 0u && p.cursor.height > 0u;
 	out.cursorWidth = p.cursor.width;
@@ -88,7 +92,7 @@ bool fill_primary_mode(const KernelArmParams &p, PrimaryModeInput &out) {
 
 	if (!p.output.isDp) {
 		out.lanes = 0u;
-		const bool hdmiDscOk = p.dscEnabled && p.dscSlices > 0u && p.dscBppX16 > 0u;
+		const bool hdmiDscOk = p.isHdmiFrl && p.dscEnabled && p.dscSlices > 0u && p.dscBppX16 > 0u;
 		out.dscEnabled = hdmiDscOk;
 		out.dscSlices = hdmiDscOk ? p.dscSlices : 0u;
 		out.dscBppX16 = hdmiDscOk ? p.dscBppX16 : 0u;
@@ -136,6 +140,171 @@ struct DisplayLeaseGuard {
 	}
 };
 
+// Enumerate all active, committed secondary displays into DML 2.1 extra stream descriptors.
+// Fails closed if any secondary head is mid-probe, mid-teardown, blanked, has active VRR,
+// has mismatched OTG timing, or cannot be mapped cleanly to its owned hardware OTG.
+__attribute__((noinline))
+bool collect_secondary_streams(const KernelArmParams &params,
+                               rdna4dcn::SecondarySlotLinkInfo &linkInfo,
+                               SolveRequest &req,
+                               ArmContext &ctx) {
+	req.extraStreamCount = 0u;
+	ctx.extraStreamCount = 0u;
+	if (!rdna4dcn::autoSecondaryScanoutLit()) return false;
+
+	uint32_t secOtgMask = 0u;
+	rdna4dcn::autoSecondaryOwnedResourceMasks(nullptr, nullptr, nullptr, &secOtgMask);
+	secOtgMask &= rdna4fams2::kPipeMask;
+	if (secOtgMask == 0u) return false;
+
+	const uint32_t primaryOtg = params.output.otg;
+	uint32_t usedPipes = (1u << primaryOtg);
+	if (params.odmCombined && params.partnerPipe < rdna4det::kNumPipes && params.partnerPipe != primaryOtg) {
+		usedPipes |= (1u << params.partnerPipe);
+	}
+
+	constexpr uint32_t kMaxSecondaryDispIdx = rdna4fams2::kPipeCount - 1u;
+	struct SecSwSnap {
+		uint32_t otg { kNoPipe };
+		uint32_t partnerPipe { kNoPipe };
+		uint32_t w { 0u };
+		uint32_t h { 0u };
+		uint32_t hTotal { 0u };
+		uint32_t vTotal { 0u };
+		uint32_t pixKHz { 0u };
+		uint8_t  bpc { 8u };
+		uint8_t  dpRate { 0u };
+		uint8_t  dpLanes { 0u };
+		uint8_t  dscSlices { 0u };
+		uint16_t dscBppX16 { 0u };
+		uint16_t pixelEncoding { 0u };
+		bool     isDp { false };
+		bool     odmCombined { false };
+		bool     dscEnabled { false };
+	};
+	SecSwSnap snaps[kMaxSecondaryDispIdx] {};
+	uint32_t snapCount = 0u;
+	uint32_t seenOtgMask = 0u;
+
+	// Pass A (strictly outside DisplayLeaseGuard so gAutoLock/gNubLock never nest inside display gate):
+	// snapshot software metadata and committed nub geometry for every active secondary slot.
+	for (uint32_t dispIdx = 1u; dispIdx <= kMaxSecondaryDispIdx; ++dispIdx) {
+		linkInfo = rdna4dcn::SecondarySlotLinkInfo {};
+		if (!rdna4dcn::querySecondarySlotLinkInfo(dispIdx, &linkInfo)) continue;
+		if (!GarnetDisplayNub::onlineForIndex(dispIdx)) return false;
+
+		uint32_t secOtg = kNoPipe;
+		uint64_t secPixHz = 0ull;
+		uint32_t secW = 0u, secH = 0u, secHTotal = 0u, secVTotal = 0u;
+		if (!GarnetDisplayNub::timingForIndex(dispIdx, &secOtg, &secPixHz) ||
+		    !GarnetDisplayNub::displayGeometryForIndex(dispIdx, &secW, &secH, nullptr, &secHTotal, &secVTotal) ||
+		    secOtg >= rdna4det::kNumPipes || secPixHz < 1000ull || secW == 0u || secH == 0u) {
+			return false;
+		}
+		if ((secOtgMask & (1u << secOtg)) == 0u || (usedPipes & (1u << secOtg)) != 0u) {
+			return false;
+		}
+		rdna4_agdc_port_state agdc {};
+		if (!rdna4dcn::querySecondaryAgdcPortState(dispIdx, &agdc) || !agdc.valid || !agdc.connected) {
+			return false;
+		}
+		if (snapCount >= kMaxSecondaryDispIdx) return false;
+
+		SecSwSnap &sn = snaps[snapCount++];
+		sn.otg = secOtg;
+		sn.odmCombined = linkInfo.odmCombined;
+		sn.partnerPipe = linkInfo.odmCombined ? linkInfo.partnerPipe : kNoPipe;
+		sn.w = secW;
+		sn.h = secH;
+		sn.hTotal = secHTotal;
+		sn.vTotal = secVTotal;
+		sn.pixKHz = static_cast<uint32_t>((secPixHz + 500ull) / 1000ull);
+		sn.isDp = linkInfo.isDp;
+		sn.bpc = linkInfo.linkBpc ? linkInfo.linkBpc : (agdc.active_bpc ? agdc.active_bpc : 8u);
+		sn.dscEnabled = (agdc.dsc_active != 0u);
+		sn.pixelEncoding = agdc.pixel_encoding;
+		if (sn.dscEnabled) {
+			uint8_t slices = 0u;
+			if (agdc.dsc_slice_w > 0u && (secW % agdc.dsc_slice_w) == 0u) {
+				const uint32_t s = secW / agdc.dsc_slice_w;
+				if (s == 1u || s == 2u || s == 4u || s == 8u) slices = static_cast<uint8_t>(s);
+			}
+			if (slices == 0u && linkInfo.isDp) {
+				slices = static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(secW, linkInfo.dpcd));
+			}
+			sn.dscSlices = slices ? slices : 4u;
+			sn.dscBppX16 = agdc.dsc_bpp_x16 ? agdc.dsc_bpp_x16 : static_cast<uint16_t>(12u * 16u);
+		}
+		if (linkInfo.isDp) {
+			sn.dpRate = linkInfo.trainedLinkRate
+			                ? linkInfo.trainedLinkRate
+			                : (agdc.trained_link_rate ? agdc.trained_link_rate
+			                                          : linkInfo.dpcd.curLinkBwSet);
+			sn.dpLanes = agdc.trained_lanes
+			                 ? agdc.trained_lanes
+			                 : (linkInfo.dpcd.curLaneCountSet ? linkInfo.dpcd.curLaneCountSet : 4u);
+		}
+		usedPipes |= (1u << secOtg);
+		if (sn.odmCombined) {
+			if (sn.partnerPipe >= rdna4det::kNumPipes || (usedPipes & (1u << sn.partnerPipe)) != 0u) {
+				return false;
+			}
+			usedPipes |= (1u << sn.partnerPipe);
+		}
+		seenOtgMask |= (1u << secOtg);
+	}
+	if (snapCount == 0u || seenOtgMask != secOtgMask) return false;
+
+	// Pass B (strictly MMIO reads under local display lease, zero gAutoLock/gNubLock nesting):
+	// read and verify live committed OTG timing, HUBP surface state, ODM partner, and non-VRR HW state.
+	DisplayLeaseGuard snapLease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
+	                            /*allowRide=*/false);
+	if (!snapLease.ok) return false;
+
+	for (uint32_t i = 0u; i < snapCount; ++i) {
+		const SecSwSnap &sn = snaps[i];
+		if (otg_vrr_hw_active(params.hw, sn.otg)) return false;
+
+		PrimaryModeInput secMode {};
+		uint32_t hwPartner = kNoPipe;
+		if (!read_live_otg_timing(params.hw, sn.otg, sn.pixKHz, secMode, &hwPartner)) {
+			return false;
+		}
+		if (secMode.hActive != sn.w || secMode.vActive != sn.h) return false;
+		if (sn.hTotal != 0u && secMode.hTotal != sn.hTotal) return false;
+		if (sn.vTotal != 0u && secMode.vTotal != sn.vTotal) return false;
+		if (sn.odmCombined != (hwPartner != kNoPipe)) return false;
+		if (hwPartner != kNoPipe && hwPartner != sn.partnerPipe) return false;
+
+		secMode.isDp = sn.isDp;
+		secMode.bpc = sn.bpc;
+		secMode.dscEnabled = sn.dscEnabled;
+		secMode.dscSlices = sn.dscSlices;
+		secMode.dscBppX16 = sn.dscBppX16;
+		if (sn.isDp) {
+			secMode.dpLinkRateCode = sn.dpRate;
+			secMode.lanes = sn.dpLanes;
+		} else {
+			const uint32_t otgCtrl = params.hw.rdSeg2(
+				params.hw.cookie, rdna4modeset::kSeg2Otg0Control + sn.otg * rdna4modeset::kSeg2OtgStride);
+			if (otgCtrl == UINT32_MAX) return false;
+			const uint32_t outMux = (otgCtrl >> 20u) & 0x3u;
+			// OTG_OUT_MUX == 2 (HPO) or active DSC / >600 MHz pixel clock identifies HDMI 2.1 FRL.
+			secMode.isHdmiFrl = (outMux == 2u) || sn.dscEnabled || (sn.pixKHz > 600000u);
+			secMode.lanes = 0u;
+			secMode.outputYCbCr420 = !sn.dscEnabled && (sn.pixelEncoding == 0x0008u);
+		}
+
+		req.extraModes[i] = secMode;
+		ctx.extraStreams[i].otg = sn.otg;
+		ctx.extraStreams[i].partnerPipe = hwPartner;
+		ctx.extraStreams[i].mode = secMode;
+	}
+	req.extraStreamCount = snapCount;
+	ctx.extraStreamCount = snapCount;
+	return true;
+}
+
 } // namespace
 
 ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &params) {
@@ -164,7 +333,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		return res;
 	}
 	const bool disp2Active = rdna4dcn::autoSecondaryIsActive();
-	if (disp2Active || !params.det0Allowed) {
+	if (!params.det0Allowed) {
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
@@ -175,10 +344,13 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		return res;
 	}
 
-	// Heap-allocate request + plan to stay far below the 16 KiB XNU kernel stack ceiling.
+	// Heap-allocate request, plan, ArmContext, and secondary link snapshot to stay far
+	// below the 1536-byte per-frame kernel stack ceiling.
 	struct HeapScratch {
-		SolveRequest req;
-		SolvePlan    plan;
+		SolveRequest                    req;
+		SolvePlan                       plan;
+		ArmContext                      ctx;
+		rdna4dcn::SecondarySlotLinkInfo secLink;
 	};
 	auto *scratch = static_cast<HeapScratch *>(IOMalloc(sizeof(HeapScratch)));
 	if (!scratch) {
@@ -187,8 +359,8 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 	}
 	bzero(scratch, sizeof(*scratch));
 
-	// Phase 1: Gather validated VFCT board + 7-domain PMFW clock snapshot + run soft-float
-	// DML2.1 solve strictly outside rdna4_display_txn and SmuSeq.
+	// Phase 1: Gather validated VFCT board + 7-domain PMFW clock snapshot + committed secondary
+	// streams (if any) + run soft-float DML2.1 solve strictly outside rdna4_display_txn and SmuSeq.
 	scratch->req.asic = asic->id;
 	scratch->req.boardValid = params.driver->validatedAtomBoard(&scratch->req.board);
 	scratch->req.clocksValid = rdna4dcn::dcn_dal_clock_snapshot(&scratch->req.clocks);
@@ -210,6 +382,8 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		p1Fail = Phase1Fail::kNoClocks;
 	} else if (!fill_primary_mode(params, scratch->req.mode)) {
 		p1Fail = Phase1Fail::kBadMode;
+	} else if (disp2Active && !collect_secondary_streams(params, scratch->secLink, scratch->req, scratch->ctx)) {
+		p1Fail = Phase1Fail::kBadStream;
 	} else if (!prepare_and_solve(scratch->req, &rdna4dml::solve, scratch->plan, &p1Fail)) {
 		if (p1Fail == Phase1Fail::kNone) p1Fail = Phase1Fail::kSolveFailed;
 	}
@@ -219,8 +393,10 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		                            : (params.activeLinkRate ? params.activeLinkRate : params.dpcd.curLinkBwSet);
 		const uint8_t logLanes = scratch->req.mode.lanes ? scratch->req.mode.lanes : params.dpcd.curLaneCountSet;
 		const uint32_t logPitch = scratch->req.mode.pitchPixels ? scratch->req.mode.pitchPixels : params.pitchPixels;
-		RDNA4LOG("fams2-rt: phase1 fallback (fail=%u board=%u clocks=%u dsc=%u %ux%u@%ukHz rate=0x%02x lanes=%u pitch=%u fams2Ver=0x%02x)",
+		RDNA4LOG("fams2-rt: phase1 fallback (fail=%u streams=%u disp2=%u board=%u clocks=%u dsc=%u %ux%u@%ukHz rate=0x%02x lanes=%u pitch=%u fams2Ver=0x%02x)",
 		         static_cast<unsigned>(p1Fail),
+		         1u + scratch->req.extraStreamCount,
+		         disp2Active ? 1u : 0u,
 		         scratch->req.boardValid ? 1u : 0u,
 		         scratch->req.clocksValid ? 1u : 0u,
 		         params.dscEnabled ? 1u : 0u,
@@ -235,19 +411,22 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		return res;
 	}
 
-	// Phase 2: Acquire a fresh local display lease, re-check sleep/shutdown and Metal scanout
-	// admission under that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
+	// Phase 2: Acquire a fresh local display lease, re-check sleep/shutdown and secondary/VRR
+	// stability under that lease, and program A3 + SubVP + FAMS2 v2.1 atomically.
 	// Release DisplayLeaseGuard BEFORE Phase 3 DALSMC so SmuSeq never nests inside a display lease.
 	bool needSubvp = false;
 	{
 		DisplayLeaseGuard lease(params.driver, params.ownerId, rdna4peer::kLeaseLocalDisplay,
 		                        /*allowRide=*/false);
 		const bool transitionsBlocked = garnet_primary_fb_transitions_blocked();
-		if (!lease.ok || transitionsBlocked) {
-			RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u)",
-			         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u);
+		const bool disp2LiveNow = rdna4dcn::autoSecondaryIsActive();
+		const bool secTopologyChanged = (disp2LiveNow != disp2Active) ||
+		                                (disp2Active && !rdna4dcn::autoSecondaryScanoutLit());
+		if (!lease.ok || transitionsBlocked || secTopologyChanged) {
+			RDNA4LOG("fams2-rt: phase2 blocked (lease=%u transitionsBlocked=%u secChanged=%u)",
+			         lease.ok ? 1u : 0u, transitionsBlocked ? 1u : 0u, secTopologyChanged ? 1u : 0u);
 			IOFree(scratch, sizeof(HeapScratch));
-			res.outcome = ArmOutcome::kFailedClosed;
+			res.outcome = secTopologyChanged ? ArmOutcome::kLegacyFallback : ArmOutcome::kFailedClosed;
 			return res;
 		}
 
@@ -263,18 +442,20 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		ops.noteFams2Armed = ops_note_fams2_armed;
 		ops.publishFlipRoute = ops_publish_flip_route;
 
-		ArmContext ctx {};
+		ArmContext &ctx = scratch->ctx;
 		ctx.ownerId = params.ownerId;
 		ctx.modeGeneration = params.modeGeneration;
 		ctx.mainPipe = params.output.otg;
+		ctx.primaryPartnerPipe = params.odmCombined ? params.partnerPipe : kNoPipe;
 		ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
 		const bool vrrLive = rdna4dcn::vrrAnyPipeActive();
 		ctx.det0Allowed = params.det0Allowed;
-		ctx.disp2Active = disp2Active;
+		ctx.disp2Active = disp2LiveNow;
 		ctx.fams2Allowed = params.fams2Allowed && !vrrLive;
 		ctx.mallAllowed = params.mallAllowed && !vrrLive;
 		ctx.subvpStage = params.subvpStage;
 		ctx.mode = scratch->req.mode;
+		ctx.requireCommittedOtgTiming = (ctx.extraStreamCount > 0u);
 
 		res = arm_hardware(state, ops, ctx, scratch->plan);
 		needSubvp = state.requiresSubvp;
@@ -300,17 +481,21 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 			                    DisarmReason::Modeset, /*pinUclk=*/false);
 			res.outcome = ArmOutcome::kFailedClosed;
 			res.phantomPipe = kNoPipe;
+			res.phantomPipeMask = 0u;
 			res.fams2CmdCount = 0u;
 			res.cabWays = 0u;
 			res.dalsmcPending = false;
 		}
 	}
 
-	RDNA4LOG("fams2-rt: mode=%ux%u@%ukHz dsc=%u stage=%u outcome=%u det=%u compbuf=%u phantom=%d cmds=%u cabWays=%u pstate=%u unpinOk=%u",
+	RDNA4LOG("fams2-rt: streams=%u otgMask=0x%x mode=%ux%u@%ukHz dsc=%u stage=%u outcome=%u det=%u compbuf=%u phantom=%d phMask=0x%x cmds=%u cabWays=%u pstate=%u unpinOk=%u",
+	         res.streamCount ? res.streamCount : (1u + scratch->req.extraStreamCount),
+	         res.activeOtgMask,
 	         scratch->req.mode.hActive, scratch->req.mode.vActive, scratch->req.mode.pixelKHz,
 	         scratch->req.mode.dscEnabled ? 1u : 0u, static_cast<unsigned>(params.subvpStage),
 	         static_cast<unsigned>(res.outcome), res.mainDetSegs, res.compbufSegs,
 	         res.phantomPipe == kNoPipe ? -1 : static_cast<int>(res.phantomPipe),
+	         res.phantomPipeMask,
 	         res.fams2CmdCount, static_cast<unsigned>(res.cabWays),
 	         scratch->plan.solved.uclkPstateSupported ? 1u : 0u,
 	         state.uclkUnpinAllowed ? 1u : 0u);
