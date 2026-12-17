@@ -449,13 +449,15 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
 #define RDNA4_AGDC_GAMMA_PLANE_MASK    0xffull
 #define RDNA4_AGDC_GAMMA_LUT_16BIT     0x2000u
 #define RDNA4_AGDC_GAMMA_ENTRY_COUNT   256ull
-/* Bit 14 inside IOPresentment/CoreDisplay's 0x1f000 curve-monotonicity flag mask
- * (without atomic bit 2): satisfies GammaChannelTableEntryCountAndType() (no "no gamma"
- * log spam) while rejecting every non-constant DisplayPipe EOTF curve (including HDR10
- * ST.2084 PQ) in IsEOTFSupportedInHW() so unscaled 1:1 modes stay on GPU PQ instead of
- * detaching into unhandled IOAccelDisplayPipeTransactionSetPipePostGammaTable.
- * shortcut: keep DisplayPipe EOTF on GPU until perform_inner honors PipePostGammaTable
- * atomically with DisplayGammaController single-owner MPCC_OGAM coordination. */
+/* Architectural invariant (see docs/decisions/display-and-scanout.md, Decision 3):
+ * Bit 14 inside IOPresentment/CoreDisplay's 0x1f000 curve-monotonicity flag mask
+ * (with atomic bit 2 clear) satisfies GammaChannelTableEntryCountAndType() (zero
+ * "no gamma" spam) while making IsEOTFSupportedInHW() reject non-constant
+ * DisplayPipe EOTF curves. WindowServer/CoreDisplay therefore owns GPU-shader
+ * HDR10 PQ, Night Shift, True Tone, and EDR (emitting wire BT.2020 ST.2084 PQ in
+ * both 'l10r' and 'RGhA' across scaled and 1:1 modes), while IOFramebuffer
+ * setGammaTable/setCLUTWithEntries remains the single SDR owner of
+ * DisplayGammaController (MPCC_OGAM/CM_POST_CSC, bypassed in HDR10). */
 #define RDNA4_AGDC_GAMMA_FLAG_FLAT_ONLY 0x4000u
 /* Plane/scaler fourcc bitmasks mapped by IOPresentment:
  * - 0x00010001u: 'ARGB', 0x00020002u: 'l10r', 0x00040004u: 'BGRA', 0x01000000u: 'RGhA'.

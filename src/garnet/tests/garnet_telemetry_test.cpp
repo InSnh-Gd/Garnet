@@ -330,7 +330,7 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     in.pcieGen = 5u;
     in.pcieWidth = 16u;
     in.gfxVoltageMv = 915u;
-    in.gfxCurrentMa = 0u; // unverified -> must stay unset
+    in.gfxCurrentMa = decode_smu14_avg_current_ma(350u); // uncalibrated raw AvgCurrent[] -> fail closed
     expect(decode_smu_sample_v3(in, &v3), "v3 valid sample decodes");
     expect((v3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP) == 0u, "v3 0 C hotspot sensor filtered");
     expect((v3.valid_mask & GARNET_TELEM3_VR_TEMP) == 0u, "v3 0 C VR sensor filtered");
@@ -341,22 +341,75 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     expect_u("v3 pcie width", v3.pcie_width, 16u);
     expect((v3.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) != 0u, "v3 plausible gfx voltage valid");
     expect_u("v3 gfx voltage mv", v3.gfx_voltage_mv, 915u);
-    expect((v3.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u, "v3 zero gfx current stays unset");
+    expect((v3.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u, "v3 uncalibrated gfx current stays unset");
+    expect_u("v3 uncalibrated gfx current ma == 0", v3.gfx_current_ma, 0u);
 
-    // Out-of-bounds voltage (e.g. unscaled or garbage) must fail closed.
+    // Every raw 16-bit SMU AvgCurrent[] payload must fail closed to 0 mA (never fabricated from
+    // an unverified scale constant or from whole-ASIC AverageSocketPower / AvgVoltage).
+    const uint16_t rawCurrentSamples[] = { 0u, 1u, 25u, 350u, 42500u, 65535u };
+    for (uint16_t rawCur : rawCurrentSamples) {
+        expect_u("decode_smu14_avg_current_ma fails closed",
+                 decode_smu14_avg_current_ma(rawCur), 0u);
+        SmuTelemetryV3Input rawIn = in;
+        rawIn.gfxCurrentMa = decode_smu14_avg_current_ma(rawCur);
+        GarnetTelemetryV3 rawOut {};
+        expect(decode_smu_sample_v3(rawIn, &rawOut), "v3 decodes other fields with uncalibrated current");
+        expect((rawOut.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u && rawOut.gfx_current_ma == 0u,
+               "v3 keeps GARNET_TELEM3_GFX_CURRENT unset for every raw AvgCurrent sample");
+    }
+
+    // Out-of-bounds voltage and current must fail closed while valid calibrated bounds pass.
     SmuTelemetryV3Input badVolt = in;
     badVolt.gfxVoltageMv = 3600u;
     GarnetTelemetryV3 v3Bad {};
     expect(decode_smu_sample_v3(badVolt, &v3Bad), "v3 sample still decodes other sensors");
-    expect((v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) == 0u, "v3 implausible voltage filtered");
+    expect((v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) == 0u, "v3 implausible high voltage filtered");
 
-    // Seqlock cache preserves gfx_voltage_mv round-trip.
+    badVolt.gfxVoltageMv = kMinPlausibleGfxVoltMv - 1u;
+    expect(decode_smu_sample_v3(badVolt, &v3Bad) &&
+           (v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) == 0u,
+           "v3 implausible low voltage filtered");
+
+    SmuTelemetryV3Input edgeVolt = in;
+    edgeVolt.gfxVoltageMv = kMinPlausibleGfxVoltMv;
+    expect(decode_smu_sample_v3(edgeVolt, &v3Bad) &&
+           (v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) != 0u &&
+           v3Bad.gfx_voltage_mv == kMinPlausibleGfxVoltMv,
+           "v3 min plausible voltage accepted");
+    edgeVolt.gfxVoltageMv = kMaxPlausibleGfxVoltMv;
+    expect(decode_smu_sample_v3(edgeVolt, &v3Bad) &&
+           (v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) != 0u &&
+           v3Bad.gfx_voltage_mv == kMaxPlausibleGfxVoltMv,
+           "v3 max plausible voltage accepted");
+
+    SmuTelemetryV3Input curTest = in;
+    curTest.gfxCurrentMa = kMaxPlausibleGfxCurrMa + 1u;
+    expect(decode_smu_sample_v3(curTest, &v3Bad) &&
+           (v3Bad.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u &&
+           v3Bad.gfx_current_ma == 0u,
+           "v3 out-of-range current filtered fail-closed");
+
+    curTest.gfxCurrentMa = 42500u;
+    GarnetTelemetryV3 v3Cal {};
+    expect(decode_smu_sample_v3(curTest, &v3Cal) &&
+           (v3Cal.valid_mask & GARNET_TELEM3_GFX_CURRENT) != 0u &&
+           v3Cal.gfx_current_ma == 42500u,
+           "v3 calibrated current within bounds sets GARNET_TELEM3_GFX_CURRENT");
+
+    // Seqlock cache preserves gfx_voltage_mv and fail-closed gfx_current_ma round-trip.
     TelemetryV3Cache v3Cache {};
     cache_write_v3(v3Cache, v3);
     bool hasV3 = false;
     GarnetTelemetryV3 v3Read {};
     expect(cache_read_v3(v3Cache, &hasV3, &v3Read) && hasV3, "v3 cache round-trip ok");
     expect_u("v3 cache gfx voltage mv", v3Read.gfx_voltage_mv, 915u);
+    expect((v3Read.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u && v3Read.gfx_current_ma == 0u,
+           "v3 cache preserves fail-closed gfx_current_ma");
+    cache_write_v3(v3Cache, v3Cal);
+    expect(cache_read_v3(v3Cache, &hasV3, &v3Read) && hasV3 &&
+           (v3Read.valid_mask & GARNET_TELEM3_GFX_CURRENT) != 0u &&
+           v3Read.gfx_current_ma == 42500u,
+           "v3 cache round-trips calibrated gfx_current_ma");
 
     // 3. apply_vram_largest_free sets largest contiguous free span and slab free bytes.
     apply_vram_largest_free(&v3, true, 512ull << 20, 128ull << 20);
