@@ -27,7 +27,7 @@ flowchart TD
     end
 
     subgraph Userspace["Userspace runtimes"]
-        Metal["GarnetMetal.bundle (src/garnet-metal) over RADV Darwin and libgarnetxlate"]
+        Metal["GarnetMetal.bundle (src/garnet-metal) over RADV Darwin and libgarnet_m2vrt"]
         Media["Media: libgarnetvt.dylib, GarnetVideoDecoder.appex, GarnetVADriver.bundle"]
         Audio["GarnetDisplayAudio.driver (src/garnet-display-audio)"]
         FX["GarnetFX (src/garnet-fx) and GarnetAFMF (src/garnet-afmf)"]
@@ -64,7 +64,7 @@ Each directory under `src/` builds one kernel extension, userspace bundle, libra
 | `src/garnet` | C++ / C | Primary GPU, DCN 4.01 display, VCN 5.0, HDA audio, and `'GRNT'` kext (`Garnet.kext`) | `src/GarnetDriverCore.cpp`, `src/GarnetPrimaryFbCore.cpp`, `src/GarnetNativeClient.cpp` | `'GRNT'` ABI 2.2, `GarnetMetalOps.h`, `GarnetDisplayOps.h`, `GarnetUserClientABI.h`, `GarnetHDAUABI.h` | Linux/macOS: `make -C src/garnet/tests all`; Linux kext cross-build with `MacKernelSDK` |
 | `src/dcn41` | C | DCN 4.01/4.1.0 MMIO allowlist, HUBP, OTG, IRQ, and DMUB primitives | `dcn41_core.c`, `dcn41_hubp.c`, `dcn41_otg.c`, `dcn41_dmub.c`, `dcn41_allow.c` | Compiled into `Garnet.kext` over `dcn41_dev` MMIO callbacks | Linux/macOS: `python3 tools/dcn41/build.py` |
 | `src/garnet-accel` | C++ / C | `IOAccelerator2` and secondary `IOFramebuffer` shell (`GarnetAccel.kext`) | `src/GarnetAccel.cpp`, `src/accel_latebind.cpp` | Byte-identical `GarnetMetalOps.h` (`garnet.metal.ops`) and `GarnetDisplayOps.h` (`garnet.disp.ops`) | Linux/macOS: `make -C src/garnet-accel/tests test` |
-| `src/garnet-metal` | C / ObjC | Metal 2/3/4 userspace bundle (`GarnetMetal.bundle`) | `core/gm_*.c`, `pm4/gm_pm4_*.c`, `garnet_device.m`, `garnet_backend.m`, `garnet_surface.m` | `MTLIOAccelDevice`, Mesa RADV Darwin (`libvulkan_radeon.dylib`), `libgarnetxlate.dylib` ABI v4, `'GRNT'` | Linux/macOS: `make -C src/garnet-metal/tests CC=clang all`; macOS live: `src/garnet-metal/tests/run-metal-test.sh` |
+| `src/garnet-metal` | C / ObjC | Metal 2/3/4 userspace bundle (`GarnetMetal.bundle`) | `core/gm_*.c`, `pm4/gm_pm4_*.c`, `garnet_device.m`, `garnet_backend.m`, `garnet_surface.m` | `MTLIOAccelDevice`, Mesa RADV Darwin (`libvulkan_radeon.dylib`), `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`), `'GRNT'` | Linux/macOS: `make -C src/garnet-metal/tests CC=clang all`; macOS live: `src/garnet-metal/tests/run-metal-test.sh` |
 | `src/garnet-vt` | C | VideoToolbox decode/encode library (`libgarnetvt.dylib`) | `garnet_vt_decoder.c`, `garnet_vt_encoder.c`, `garnet_vt_engine.c`, `garnet_vt_device.c` | `spi/VTVideoDecoderSPI.h`, `garnet_video_device.h` bridge, RADV Vulkan Video | Linux/macOS: `make -C src/garnet-vt/tests test`; macOS: `make -C src/garnet-vt` |
 | `src/garnet-media-ext` | ObjC / C | System-wide AV1/VP9 `MediaExtension` decoder (`GarnetVideoDecoder.appex`) | `GarnetMediaExtDecoder.m`, `garnet_me_pure.h`, `garnet_gva_guard_pure.h` | `MEVideoDecoder` SPI, RADV Vulkan Video, `garnet_vt_*` bitstream parsers | Linux/macOS: `make -C src/garnet-media-ext/tests test`; macOS: `make -C src/garnet-media-ext appex` |
 | `src/garnet-va-gva` | C | Legacy AppleGVA H.264/HEVC decode bridge (`GarnetVADriver.bundle`) | `garnet_va_gva_bridge.c`, `garnet_va_gva_vt.c`, `garnet_va_gva_parameters.c` | AppleGVA AVD SPI (`garnet_va_gva_abi.h`), RADV Vulkan Video | Linux/macOS: `make -C src/garnet-va-gva/tests test`; macOS: `make -C src/garnet-va-gva bundle` |
@@ -167,7 +167,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 ### Compute, Metal 3/4, MES UMQ, VM faults, and shaders
 
-- Call path: Metal app -> `garnet_shaders.m` / `core/gm_shader_cache.c` (`libgarnet_m2vrt` pure `gm2vrt_*` ABI v2 AIR-to-SPIR-V) -> `garnet_command_buffer.m` + `core/gm_hotpath_dispatch.c` (RADV Vulkan 1.4 or opt-in `pm4/gm_pm4_compute.c`) -> `'GRNT'` `RDNA4N_SEL_SUBMIT` / `SUBMIT_TIMELINE` / `UMQ_CREATE`.
+- Call path: Metal app -> `garnet_shaders.m` / `core/gm_shader_cache.c` (`libgarnet_m2vrt.dylib` pure `gm2vrt_*` ABI v2, `GM2VRT_ABI_VERSION == 2`, AIR-to-SPIR-V) -> `garnet_command_buffer.m` + `core/gm_hotpath_dispatch.c` (RADV Vulkan 1.4 or opt-in `pm4/gm_pm4_compute.c`) -> `'GRNT'` `RDNA4N_SEL_SUBMIT` / `SUBMIT_TIMELINE` / `UMQ_CREATE`.
 - Kernel execution: `garnet_session_vm.cpp` + `garnet_ring_compute.cpp` / `mes_umq.cpp` -> `gmc_v12_0_vmid.cpp` page tables and `GarnetDriverIrq.cpp` (IH ring drain, CP EOP notify, and `utcl2_fault_pure.h` VM fault decoding).
 - Checks: `Garnet,IRQFaults`, `Garnet,IRQCpErrors`, `Garnet,ComputeDispatch`, and `garnetctl trace` (selectors 57 and 58).
 

@@ -44,8 +44,7 @@
     uint32_t _maxObjThreads, _maxMeshThreads;
     uint32_t _objExecWidth, _meshExecWidth;
     BOOL _objMultExecW, _meshMultExecW;
-    BOOL _alphaToOne;
-    rdna4x_v5_runtime_facts_t _v5Facts;
+    // _alphaToOne and _v5Facts are inherited from RDNA4RenderPipelineState.
 }
 - (instancetype)initWithDevice:(id)dev meshDescriptor:(id)d options:(NSUInteger)options error:(NSError **)err;
 - (BOOL)rdna4IsMeshPipeline;
@@ -480,7 +479,7 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
         free(work.outSpv); free(work.outMeta);
         if (err) {
             *err = rdna4_err(42, [NSString stringWithFormat:@"%s '%@' translation failed: %s",
-                                  role, fname, work.err[0] ? work.err : "v4 mesh worker failed"]);
+                                  role, fname, work.err[0] ? work.err : "gm2vrt mesh stage worker failed"]);
         }
         return NO;
     }
@@ -1059,11 +1058,16 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     rdna4mesh_initial_local_size(_maxMeshThreads, hwMeshInv, caps.workgroup_size[0], _meshExecWidth, _meshMultExecW ? 1 : 0, _initMeshLocal);
 
     const BOOL emul = (execMode == RDNA4MESH_MODE_EMULATED_OBJECT_MESH);
+    const BOOL hasDescLinkage = (objDeps.count || objLibs.count ||
+                                 meshDeps.count || meshLibs.count ||
+                                 fragDeps.count || fragLibs.count) ? YES : NO;
     NSData *osd = nil, *msd = nil, *fsd = nil;
     NSDictionary *mo_ = nil, *mm_ = nil, *mf_ = nil, *preF = nil;
     NSError *te = nil;
     BOOL v5MeshOk = NO;
-    if (!emul && rdna4x_v5_ensure_xlib() != NULL) {
+    // Primary default-ON path: linked gm2vrt_pipeline_compile_mesh for non-emulated
+    // pipelines without descriptor-level privateFunctions/preloadedLibraries.
+    if (!emul && !hasDescLinkage && rdna4x_v5_ensure_xlib() != NULL) {
         NSData *v5MetaData = nil;
         NSError *v5Err = nil;
         if (rdna4x_v5_translate_mesh_pipeline(d,
@@ -1071,8 +1075,10 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
                                               meshFn, rdna4_lk_for(meshFn),
                                               _hasFrag ? fragFn : nil, _hasFrag ? rdna4_lk_for(fragFn) : nil,
                                               nil, &osd, &msd, &fsd, &v5MetaData, &v5Err) &&
-            (!_hasObject || osd.length >= 20u) && msd.length >= 20u &&
-            (!_hasFrag || fsd.length >= 20u) && v5MetaData.length >= 2u) {
+            (!_hasObject || (osd.length >= 20u && (osd.length & 3u) == 0u)) &&
+            (msd.length >= 20u && (msd.length & 3u) == 0u) &&
+            (!_hasFrag || (fsd.length >= 20u && (fsd.length & 3u) == 0u)) &&
+            v5MetaData.length >= 2u) {
             id parsedMeta = [NSJSONSerialization JSONObjectWithData:v5MetaData options:0 error:NULL];
             rdna4mesh_refl_t roV5 = {0}, rmV5 = {0}, rfV5 = {0};
             if ([parsedMeta isKindOfClass:[NSDictionary class]] &&
@@ -1101,14 +1107,22 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             }
         }
         if (!v5MeshOk) {
+            RDNA4LOG_WARN("mesh: linked gm2vrt_pipeline_compile_mesh fell back to single-stage translation (%s)",
+                          (v5Err && v5Err.localizedDescription.UTF8String)
+                              ? v5Err.localizedDescription.UTF8String
+                              : "reflection or SPIR-V stage validation mismatch");
             osd = nil; msd = nil; fsd = nil;
             mo_ = nil; mm_ = nil; mf_ = nil; preF = nil;
             memset(&_objRefl, 0, sizeof(_objRefl));
             memset(&_meshRefl, 0, sizeof(_meshRefl));
             memset(&_fragRefl, 0, sizeof(_fragRefl));
+            memset(&_v5Facts, 0, sizeof(_v5Facts));
         }
     }
 
+    // Strictly gated fallback via gm2vrt_shader_translate_stage for emulated Object+Mesh
+    // (taskShader=false), descriptor-linked privateFunctions/preloadedLibraries, and linked
+    // compiler refusal; retained until live v0.3.0 mesh-shader soak sign-off.
     if (!v5MeshOk && _hasObject) {
         if (!rdna4_mesh_translate_stage(objFn, "object", emul, _initObjLocal, objDeps, objLibs,
                                         &osd, &mo_, &_objRefl, &te)) {
@@ -1167,6 +1181,18 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         if (err) *err = rdna4_err(52, @"fragment SPIR-V header/instruction inspection failed");
         return nil;
     }
+    if (_hasObject && objSpvInfo.has_local_size &&
+        objSpvInfo.local_size[0] > 0u && objSpvInfo.local_size[1] > 0u && objSpvInfo.local_size[2] > 0u) {
+        _initObjLocal[0] = objSpvInfo.local_size[0];
+        _initObjLocal[1] = objSpvInfo.local_size[1];
+        _initObjLocal[2] = objSpvInfo.local_size[2];
+    }
+    if (meshSpvInfo.has_local_size &&
+        meshSpvInfo.local_size[0] > 0u && meshSpvInfo.local_size[1] > 0u && meshSpvInfo.local_size[2] > 0u) {
+        _initMeshLocal[0] = meshSpvInfo.local_size[0];
+        _initMeshLocal[1] = meshSpvInfo.local_size[1];
+        _initMeshLocal[2] = meshSpvInfo.local_size[2];
+    }
 
     rdna4mesh_status_t lst = rdna4mesh_validate_stage_linkage(
         execMode, &caps, &mdesc,
@@ -1182,6 +1208,10 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     // Reflect SPIR-V descriptors for Object, Mesh, and Fragment stages.
     NSData *fsp = _hasFrag ? rdna4_spv_set(fsd, 1u) : nil;
     if (_hasFrag) {
+        if (!fsp || fsp.length < 20u || (fsp.length & 3u) != 0u) {
+            if (err) *err = rdna4_err(52, @"fragment SPIR-V descriptor-set relocation failed");
+            return nil;
+        }
         uint64_t perPrimMask = (_meshRefl.has_mesh ? _meshRefl.mesh.primitive_out_mask : 0u) |
                                meshSpvInfo.per_prim_out_mask;
         if (perPrimMask != 0u) {
@@ -1538,9 +1568,10 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
                                            objLocal:_initObjLocal meshLocal:_initMeshLocal error:err];
     if (!gp0) return nil;
 
-    RDNA4LOG("RDNA4MeshRenderPipelineState %p: mode=%d payload=%u B (stride %u B) maxV=%u maxP=%u topo=%d colorAtt=%u",
-             (__bridge void *)self, (int)_meshExecMode, _linkedInfo.effective_payload_bytes,
-             _linkedInfo.effective_payload_stride, _linkedInfo.max_vertices, _linkedInfo.max_primitives,
+    RDNA4LOG("RDNA4MeshRenderPipelineState %p: mode=%d linked=%u payload=%u B (stride %u B) maxV=%u maxP=%u topo=%d colorAtt=%u",
+             (__bridge void *)self, (int)_meshExecMode, v5MeshOk ? 1u : 0u,
+             _linkedInfo.effective_payload_bytes, _linkedInfo.effective_payload_stride,
+             _linkedInfo.max_vertices, _linkedInfo.max_primitives,
              (int)_linkedInfo.topology, _na);
     return self;
 }
@@ -1551,11 +1582,36 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         for (NSValue *v in _objCompVariants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         for (NSValue *v in _objModCache.allValues) vkDestroyShaderModule(RDNA4R.dev, (VkShaderModule)v.pointerValue, NULL);
         for (NSValue *v in _meshModCache.allValues) vkDestroyShaderModule(RDNA4R.dev, (VkShaderModule)v.pointerValue, NULL);
-        if (_objCompPl) vkDestroyPipelineLayout(RDNA4R.dev, _objCompPl, NULL);
-        if (_objCompDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _objCompDsl, NULL);
-        if (_dslObj) vkDestroyDescriptorSetLayout(RDNA4R.dev, _dslObj, NULL);
-        if (_objMod) vkDestroyShaderModule(RDNA4R.dev, _objMod, NULL);
-        if (_meshMod) vkDestroyShaderModule(RDNA4R.dev, _meshMod, NULL);
+        // RDNA4RenderPipelineState dealloc destroys _fast.layout and _dsl[0];
+        // mesh pipelines own a dedicated _pl and per-pipeline fragment _dsl[1].
+        if (_pl && _pl != _fast.layout) {
+            vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
+            _pl = VK_NULL_HANDLE;
+        }
+        if (_objCompPl) {
+            vkDestroyPipelineLayout(RDNA4R.dev, _objCompPl, NULL);
+            _objCompPl = VK_NULL_HANDLE;
+        }
+        if (_dsl[1]) {
+            vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl[1], NULL);
+            _dsl[1] = VK_NULL_HANDLE;
+        }
+        if (_objCompDsl) {
+            vkDestroyDescriptorSetLayout(RDNA4R.dev, _objCompDsl, NULL);
+            _objCompDsl = VK_NULL_HANDLE;
+        }
+        if (_dslObj) {
+            vkDestroyDescriptorSetLayout(RDNA4R.dev, _dslObj, NULL);
+            _dslObj = VK_NULL_HANDLE;
+        }
+        if (_objMod) {
+            vkDestroyShaderModule(RDNA4R.dev, _objMod, NULL);
+            _objMod = VK_NULL_HANDLE;
+        }
+        if (_meshMod) {
+            vkDestroyShaderModule(RDNA4R.dev, _meshMod, NULL);
+            _meshMod = VK_NULL_HANDLE;
+        }
     }
     free(_pbO); _pbO = NULL; _npbO = 0u;
     free(_pbM); _pbM = NULL; _npbM = 0u;

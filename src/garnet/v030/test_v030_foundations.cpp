@@ -1106,8 +1106,24 @@ void test_amfi_autoskip_state_machine() {
         0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
         0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x28
     };
-    const char *kMetalBin = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
-    const char *kVaBin    = "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver";
+    const char *kMetalBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal";
+    const char *kVtBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib";
+    const char *kRadvBin         = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib";
+    const char *kM2vrtBin        = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib";
+    const char *kFxBin           = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib";
+    const char *kVaBin           = "/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver";
+    const char *kRetiredXlateBin = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib";
+
+    check("pure v0.3.0 allowlist permits libgarnet_m2vrt.dylib and active bundle binaries only",
+          is_allowlisted_garnet_bundle_binary(kMetalBin) &&
+          is_allowlisted_garnet_bundle_binary(kVtBin) &&
+          is_allowlisted_garnet_bundle_binary(kRadvBin) &&
+          is_allowlisted_garnet_bundle_binary(kM2vrtBin) &&
+          is_allowlisted_garnet_bundle_binary(kFxBin) &&
+          is_allowlisted_garnet_bundle_binary(kVaBin) &&
+          !is_allowlisted_garnet_bundle_binary(kRetiredXlateBin) &&
+          !is_allowlisted_garnet_bundle_binary(nullptr) &&
+          !is_allowlisted_garnet_bundle_binary(""));
 
     // 1. Boot-arg kill switch disables hook unconditionally
     AdaptiveWebKitHookMachine m {};
@@ -1184,12 +1200,21 @@ void test_amfi_autoskip_state_machine() {
           m.telemetry().armedWebKit && m.telemetry().armedVtXpc);
 
     // Verify strict runtime security gates while fully armed
-    check("armed allows Safari WebGPU and AppleGVA VT XPC on verified root bundle",
+    check("armed allows Safari WebGPU and AppleGVA VT XPC on verified root bundle including libgarnet_m2vrt.dylib",
           m.shouldExemptMmap(make_valid_mmap_req("com.apple.WebKit.GPU", kMetalBin)) &&
+          m.shouldExemptMmap(make_valid_mmap_req("com.apple.WebKit.GPU", kM2vrtBin)) &&
           m.shouldExemptMmap(make_valid_mmap_req("com.apple.WebKit.WebContent", kMetalBin)) &&
+          m.shouldExemptMmap(make_valid_mmap_req("com.apple.WebKit.WebContent", kM2vrtBin)) &&
           m.shouldExemptMmap(make_valid_mmap_req("VTDecoderXPCServ", kVaBin)) &&
+          m.shouldExemptMmap(make_valid_mmap_req("VTDecoderXPCService", kM2vrtBin)) &&
           m.shouldExemptMmap(make_valid_mmap_req("VTEncoderXPCSer", kVaBin)) &&
           m.shouldExemptMmap(make_valid_mmap_req("replayd", kVaBin)));
+
+    const uint64_t deniesBeforeRetired = m.telemetry().deniedCount;
+    check("retired libgarnetxlate.dylib is rejected fail-closed for WebKit and VT XPC on pure v0.3.0",
+          !m.shouldExemptMmap(make_valid_mmap_req("com.apple.WebKit.GPU", kRetiredXlateBin)) &&
+          !m.shouldExemptMmap(make_valid_mmap_req("VTDecoderXPCService", kRetiredXlateBin)) &&
+          m.telemetry().deniedCount == deniesBeforeRetired + 2ull);
 
     auto unverifiedSig = make_valid_mmap_req("com.apple.WebKit.GPU", kMetalBin);
     unverifiedSig.amfiSignatureVerified = false;

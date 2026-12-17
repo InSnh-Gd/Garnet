@@ -3045,6 +3045,57 @@ static void test_webkit_small_bar_sync_and_full_bar_async_policy(void) {
         false, false, false, false, true, true, true, false, false));
 }
 
+static void test_v030_mesh_linked_and_vscache_hardening_pins(void) {
+    /* 1. garnet_mesh.m: linked gm2vrt_pipeline_compile_mesh is default-ON primary path,
+     *    single-stage fallback stays gated with diagnostics, no shadowed _v5Facts/_alphaToOne
+     *    ivars in RDNA4MeshRenderPipelineState (), and dealloc destroys _pl and _dsl[1]. */
+    char *mesh_src = read_text_file_alloc("../garnet_mesh.m");
+    if (!mesh_src) mesh_src = read_text_file_alloc("src/garnet-metal/garnet_mesh.m");
+    assert(mesh_src != NULL);
+    const char *mesh_ext = strstr(mesh_src, "@interface RDNA4MeshRenderPipelineState ()");
+    const char *mesh_ext_end = mesh_ext ? strstr(mesh_ext, "@end") : NULL;
+    assert(mesh_ext != NULL && mesh_ext_end != NULL);
+    size_t ext_len = (size_t)(mesh_ext_end - mesh_ext);
+    char *ext_slice = (char *)malloc(ext_len + 1u);
+    assert(ext_slice != NULL);
+    memcpy(ext_slice, mesh_ext, ext_len);
+    ext_slice[ext_len] = '\0';
+    assert(strstr(ext_slice, "BOOL _alphaToOne;") == NULL);
+    assert(strstr(ext_slice, "rdna4x_v5_runtime_facts_t _v5Facts;") == NULL);
+    free(ext_slice);
+
+    assert(strstr(mesh_src, "if (!emul && !hasDescLinkage && rdna4x_v5_ensure_xlib() != NULL)") != NULL);
+    assert(strstr(mesh_src, "linked gm2vrt_pipeline_compile_mesh fell back to single-stage translation") != NULL);
+    assert(strstr(mesh_src, "memset(&_v5Facts, 0, sizeof(_v5Facts));") != NULL);
+    assert(strstr(mesh_src, "mode=%d linked=%u") != NULL);
+    assert(strstr(mesh_src, "if (_pl && _pl != _fast.layout)") != NULL);
+    assert(strstr(mesh_src, "vkDestroyDescriptorSetLayout(RDNA4R.dev, _dsl[1], NULL)") != NULL);
+    free(mesh_src);
+
+    /* 2. garnet_surface.m: Class 2 non-_disp g_vsCache attaches OPTIMAL VkImageView fail-closed
+     *    via gm_render_image_view_ready and drops dead g_vsCaptureActiveUntilNs. */
+    char *surf_src = read_text_file_alloc("../garnet_surface.m");
+    if (!surf_src) surf_src = read_text_file_alloc("src/garnet-metal/garnet_surface.m");
+    assert(surf_src != NULL);
+    assert(strstr(surf_src, "static BOOL gm_surface_attach_opt_img(") != NULL);
+    assert(strstr(surf_src, "gm_render_image_view_ready(vr, view)") != NULL);
+    assert(strstr(surf_src, "g_vsCaptureActiveUntilNs") == NULL);
+    free(surf_src);
+
+    /* 3. garnet_textures.m: _disp stays excluded from g_vsCache and non-ioaccel dealloc
+     *    queues VkImageView retirement before releasing g_vsCache ref via rdna4_vs_put. */
+    char *tex_src = read_text_file_alloc("../garnet_textures.m");
+    if (!tex_src) tex_src = read_text_file_alloc("src/garnet-metal/garnet_textures.m");
+    assert(tex_src != NULL);
+    assert(strstr(tex_src, "if (cacheFmt && !_disp && rdna4_is_ws() && RDNA4R.ok && rdna4_vs_try_bind(self, NULL))") != NULL);
+    const char *dealloc_sec = strstr(tex_src, "- (void)dealloc {\n    rdna4_v4_texture_release(self);");
+    assert(dealloc_sec != NULL);
+    const char *defer_view_pos = strstr(dealloc_sec, "} else if (deferView != VK_NULL_HANDLE && RDNA4R.ok) {");
+    const char *vs_put_after = defer_view_pos ? strstr(defer_view_pos, "rdna4_vs_put(_vsId);") : NULL;
+    assert(defer_view_pos != NULL && vs_put_after != NULL);
+    free(tex_src);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_impcache_and_hic_bounds();
@@ -3072,6 +3123,7 @@ int main(void) {
     test_submit_resync_att_fetch_view_and_memoryless_zero();
     test_issue18_sync_seed_wait_attach_and_source_pins();
     test_webkit_small_bar_sync_and_full_bar_async_policy();
+    test_v030_mesh_linked_and_vscache_hardening_pins();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

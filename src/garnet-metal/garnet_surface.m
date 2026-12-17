@@ -41,7 +41,6 @@ static gm_shadow_fence_cache_t    g_shadowFences;
 static pthread_mutex_t            g_vsReadbackStgMu = PTHREAD_MUTEX_INITIALIZER;
 static RDNA4Buffer               *g_vsReadbackStgBuf = nil;
 static size_t                     g_vsReadbackStgCap = 0u;
-static _Atomic uint64_t           g_vsCaptureActiveUntilNs = 0ull;
 
 static void *gm_surface_radv_dlhandle(void) {
     /* garnet_backend.m opens libvulkan_radeon.dylib with RTLD_LOCAL; resolve via dladdr + RTLD_NOLOAD. */
@@ -489,12 +488,21 @@ static BOOL gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
     const BOOL multi = (np > 0u && tex->_iosPlane < np);
     void *src = multi ? IOSurfaceGetBaseAddressOfPlane(tex->_ios, tex->_iosPlane)
                       : IOSurfaceGetBaseAddress(tex->_ios);
+    const size_t surfH = multi ? IOSurfaceGetHeightOfPlane(tex->_ios, tex->_iosPlane)
+                               : IOSurfaceGetHeight(tex->_ios);
     const size_t bpr = multi ? IOSurfaceGetBytesPerRowOfPlane(tex->_ios, tex->_iosPlane)
                              : IOSurfaceGetBytesPerRow(tex->_ios);
+    const size_t allocSz = IOSurfaceGetAllocSize(tex->_ios);
     const size_t h = tex->_h;
     const size_t w = tex->_w;
-    const size_t total = bpr * h;
-    RDNA4Buffer *stg = (src && total > 0u && (bpr % f->bpp) == 0u)
+    size_t tightRow = 0u;
+    size_t total = 0u;
+    const BOOL geomOk = src != NULL && w > 0u && h > 0u && h <= surfH &&
+                        !__builtin_mul_overflow(w, (size_t)f->bpp, &tightRow) &&
+                        bpr >= tightRow && (bpr % f->bpp) == 0u &&
+                        !__builtin_mul_overflow(bpr, h, &total) &&
+                        total > 0u && total <= allocSz;
+    RDNA4Buffer *stg = geomOk
         ? [[RDNA4Buffer alloc] initWithDevice:tex->_dev length:total
                                       options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
                                         bytes:NULL noCopy:NO readOnly:NO heap:nil]
@@ -553,30 +561,15 @@ static BOOL gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
     }, NULL);
 }
 
-static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_t vsId,
+static BOOL gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_t vsId,
                                       VkImageLayout curLay,
                                       VkImageUsageFlags vkUsage,
                                       VkImageCreateFlags imageFlags,
                                       BOOL hasStorage) {
-    tex->_vsId = vsId;
-    if (optImg == VK_NULL_HANDLE) return;
+    if (!tex || optImg == VK_NULL_HANDLE || vsId == 0ull) return NO;
     const RDNA4Fmt *f = rdna4_fmt(tex->_pf);
-    if (!f) return;
+    if (!f) return NO;
 
-    tex->_img = optImg;
-    tex->_vsOwned = YES;
-    tex->_vsSyncedWriteGen = 0ull;
-    tex->_vkUsage = vkUsage;
-    tex->_imageFlags = imageFlags;
-    tex->_hasStorageUsage = hasStorage;
-    tex->_layout = curLay;
-    gm_dr_tracker_init(&tex->_layoutTracker, optImg, f->barrierAspect,
-                       gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
-    tex->_layoutTracker.current_layout = curLay;
-    if (tex->_view != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_image_view) {
-        RDNA4R.coreDev.vk.destroy_image_view(RDNA4R.dev, tex->_view, NULL);
-        tex->_view = VK_NULL_HANDLE;
-    }
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = optImg,
@@ -591,7 +584,27 @@ static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_
             .layerCount = 1u,
         },
     };
-    (void)rdna4_create_image_view(&vci, tex->_vkUsage, tex->_imageFlags, f, &tex->_view);
+    VkImageView view = VK_NULL_HANDLE;
+    const VkResult vr = rdna4_create_image_view(&vci, vkUsage, imageFlags, f, &view);
+    if (!gm_render_image_view_ready(vr, view)) return NO;
+
+    if (tex->_view != VK_NULL_HANDLE && RDNA4R.coreDev.vk.destroy_image_view) {
+        RDNA4R.coreDev.vk.destroy_image_view(RDNA4R.dev, tex->_view, NULL);
+        tex->_view = VK_NULL_HANDLE;
+    }
+    tex->_vsId = vsId;
+    tex->_img = optImg;
+    tex->_view = view;
+    tex->_vsOwned = YES;
+    tex->_vsSyncedWriteGen = 0ull;
+    tex->_vkUsage = vkUsage;
+    tex->_imageFlags = imageFlags;
+    tex->_hasStorageUsage = hasStorage;
+    tex->_layout = curLay;
+    gm_dr_tracker_init(&tex->_layoutTracker, optImg, f->barrierAspect,
+                       gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
+    tex->_layoutTracker.current_layout = curLay;
+    return YES;
 }
 
 static pthread_once_t g_surfEnvOnce = PTHREAD_ONCE_INIT;
@@ -639,11 +652,8 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         callerSym = "CaptureSurface";
     }
     if (gm_vs_caller_is_capture(callerSym)) {
-        /* Record active Screen Sharing / capture window so keepalive flushes dirty display
-         * surfaces only while capture is active, then immediately flush this IOSurface. */
-        atomic_store_explicit(&g_vsCaptureActiveUntilNs,
-                              nowNs + GM_VS_CAPTURE_ACTIVE_WINDOW_NS,
-                              memory_order_release);
+        /* Immediately flush any dirty Class 2 resident entry to DRAM before falling back
+         * to host_import so Screen Sharing / capture callers read coherent pixels. */
         (void)gm_vs_cache_flush_iosurface(&g_vsCache, tex->_iosId, gm_surface_flush_cb, NULL);
         return NO;
     }
@@ -692,8 +702,11 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             } else if (cachedLay == VK_IMAGE_LAYOUT_UNDEFINED) {
                 cachedLay = initLay;
             }
-            gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
-                                      cachedUsage, cachedFlags, cachedHasStorage ? YES : NO);
+            if (!gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
+                                           cachedUsage, cachedFlags, cachedHasStorage ? YES : NO)) {
+                gm_vs_cache_put(&g_vsCache, vsId);
+                return NO;
+            }
             if (needsReadBarrier || cachedWriteGen != 0ull) {
                 tex->_writtenDirty = YES;
                 if (needsReadBarrier) {
@@ -740,8 +753,11 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     } else if (cachedLay == VK_IMAGE_LAYOUT_UNDEFINED) {
         cachedLay = initLay;
     }
-    gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
-                              slotUsage, slotFlags, slotHasStorage ? YES : NO);
+    if (!gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
+                                   slotUsage, slotFlags, slotHasStorage ? YES : NO)) {
+        gm_vs_cache_put(&g_vsCache, vsId);
+        return NO;
+    }
     return YES;
 }
 

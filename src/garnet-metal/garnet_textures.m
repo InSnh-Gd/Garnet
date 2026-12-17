@@ -4343,13 +4343,13 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
 
 - (void)dealloc {
     rdna4_v4_texture_release(self);
-    if (_vsId) rdna4_vs_put(_vsId);
     if (_shadowFenceHeld && _shadowFenceToken) {
         rdna4_shadow_fence_release(_shadowFenceToken);
         _shadowFenceHeld = NO;
     }
     uint64_t ser = gm_memory_pool_retire_serial(&RDNA4P.core);
     if (_ioAccelSharedVram) {
+        if (_vsId) { rdna4_vs_put(_vsId); _vsId = 0ull; }
         /* Defer RADV VkImageView(s), VkImage, and VkDeviceMemory (unmap VA + RDNA4N_SEL_BOFREE)
          * at submitted_serial so in-flight GPU work (including commandBufferWithUnretainedReferences
          * and deferred bindless lifetimes) never UAFs. GarnetSharedVramBo is independently
@@ -4480,6 +4480,12 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
     } else if (deferView != VK_NULL_HANDLE && RDNA4R.ok) {
         gm_memory_pool_defer_image(&RDNA4P.core, VK_NULL_HANDLE, deferView,
                                    VK_NULL_HANDLE, 0ull, 0u, false, ser);
+    }
+    /* Release g_vsCache ref AFTER deferring VkImageView so FIFO retirement always destroys
+     * the view before any concurrent eviction can destroy the cache-owned VkImage. */
+    if (_vsId) {
+        rdna4_vs_put(_vsId);
+        _vsId = 0ull;
     }
     gm_clear_ioaccel_super_iosurface(self);
     if (_ios) CFRelease(_ios);
