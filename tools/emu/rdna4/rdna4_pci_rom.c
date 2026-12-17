@@ -270,6 +270,9 @@ const char *rdna4_trap_code_name(rdna4_trap_code_t code) {
         case RDNA4_TRAP_ODM_OGAM_ASYMMETRY:     return "odm-ogam-asymmetry";
         case RDNA4_TRAP_MCACHE_COLLISION:       return "mcache-collision";
         case RDNA4_TRAP_HPO_FRL_BUDGET:         return "hpo-frl-budget";
+        case RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION: return "fams2-topology-violation";
+        case RDNA4_TRAP_BACO_PRECONDITION:      return "baco-precondition";
+        case RDNA4_TRAP_BACO_MMIO:              return "baco-mmio";
         default:                                return "unknown";
     }
 }

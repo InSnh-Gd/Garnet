@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "garnet_s3_pm_pure.h"
+#include "garnet_s3_driver_pure.h"
 
 namespace {
 
@@ -600,6 +601,150 @@ void test_will_not_sleep_unwind_matrix() {
            "subsequent WillNotSleep/HasPoweredOn sees Running cleanly");
 }
 
+void test_suspend_barrier_underflow_and_wake_pci_hardening() {
+    using namespace garnets3;
+
+    // 1. SuspendBarrier::leave() at count==0 MUST NOT underflow or corrupt BarrierPhase.
+    {
+        SuspendBarrier sb {};
+        sb.reset();
+        sb.leave();
+        expect(sb.phase() == BarrierPhase::Open && sb.in_flight() == 0u,
+               "SuspendBarrier::leave() at 0 in Open does not underflow");
+
+        expect(sb.try_enter() && sb.in_flight() == 1u, "try_enter increments in_flight");
+        expect(sb.begin_drain() && sb.phase() == BarrierPhase::Draining, "begin_drain enters Draining");
+        expect(!sb.try_enter(), "try_enter rejected while Draining");
+        sb.leave();
+        expect(sb.phase() == BarrierPhase::Draining && sb.in_flight() == 0u, "leave drains to 0");
+        // Extra spurious leave in Draining MUST keep Draining (not decrement into Open!).
+        sb.leave();
+        expect(sb.phase() == BarrierPhase::Draining && sb.in_flight() == 0u,
+               "spurious leave() in Draining preserves BarrierPhase::Draining");
+
+        expect(sb.finish_suspend() && sb.phase() == BarrierPhase::Suspended, "finish_suspend succeeds");
+        sb.leave();
+        expect(sb.phase() == BarrierPhase::Suspended && sb.in_flight() == 0u,
+               "spurious leave() in Suspended preserves BarrierPhase::Suspended");
+
+        expect(sb.resume_open() && sb.phase() == BarrierPhase::Open, "resume_open restores Open");
+
+        // Stress 100 rapid drain/abort/suspend/resume cycles.
+        for (uint32_t i = 0u; i < 100u; ++i) {
+            expect(sb.try_enter(), "stress enter");
+            expect(sb.begin_drain(), "stress begin_drain");
+            if ((i & 1u) == 0u) {
+                expect(sb.abort_drain() && sb.phase() == BarrierPhase::Open, "stress abort_drain");
+                sb.leave();
+            } else {
+                sb.leave();
+                expect(sb.finish_suspend() && sb.phase() == BarrierPhase::Suspended, "stress suspend");
+                expect(sb.resume_open() && sb.phase() == BarrierPhase::Open, "stress resume");
+            }
+        }
+
+        // Terminal quarantine preserves Quarantined even across spurious leave().
+        sb.quarantine();
+        sb.leave();
+        expect(sb.phase() == BarrierPhase::Quarantined && sb.in_flight() == 0u && !sb.try_enter(),
+               "quarantined SuspendBarrier stays Quarantined and rejects try_enter");
+    }
+
+    // 2. garnets3::verify_wake_pci() BAR0/BAR2/BAR5, MSE/BME, ReBAR, PFM64, and DEVCTL2 invariants.
+    {
+        PciConfigSnapshot saved {};
+        saved.valid = true;
+        saved.bar[0] = 0x0000000Cu;
+        saved.bar[1] = 0x00000040u; // 0x40_0000_0000 (256 GiB)
+        saved.bar[2] = 0x0000000Cu;
+        saved.bar[3] = 0x00000044u; // 0x44_0000_0000
+        saved.bar[5] = 0xFE800000u;
+        saved.bar0Addr = 0x4000000000ull;
+        saved.bar0Len  = 16ull << 30; // 16 GiB ReBAR
+        saved.bar2Addr = 0x4400000000ull;
+        saved.bar5Addr = 0xFE800000ull;
+        saved.command  = kPciCmdMemoryEnable | kPciCmdBusMasterEnable;
+        saved.rebarPresent = true;
+        saved.rebarCtrl    = (14u << 8); // 16 GiB
+        saved.devCtl2Valid = true;
+        saved.devCtl2      = kPcieDevCtl2AtomicReq;
+
+        const Pfm64Window goodPfm { true, 0x4000000000ull, 0x47FFFFFFFFull };
+
+        expect(verify_wake_pci(saved, saved, goodPfm, true) == WakeVerifyResult::Ok,
+               "identical post-wake PCI snapshot passes verify_wake_pci");
+
+        // Dead BAR2 or BAR5 (0xFFFFFFFF) -> DeviceDead.
+        {
+            auto after = saved;
+            after.bar[2] = 0xFFFFFFFFu;
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::DeviceDead,
+                   "BAR2=0xFFFFFFFF fails closed as DeviceDead");
+        }
+        {
+            auto after = saved;
+            after.bar[5] = 0xFFFFFFFFu;
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::DeviceDead,
+                   "BAR5=0xFFFFFFFF fails closed as DeviceDead");
+        }
+        // Lost MSE or BME command bits -> DeviceDead.
+        {
+            auto after = saved;
+            after.command = kPciCmdBusMasterEnable; // MSE cleared!
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::DeviceDead &&
+                   wake_result_fatal(WakeVerifyResult::DeviceDead),
+                   "lost PCI_COMMAND.MSE fails closed as fatal DeviceDead");
+        }
+        {
+            auto after = saved;
+            after.command = kPciCmdMemoryEnable; // BME cleared!
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::DeviceDead,
+                   "lost PCI_COMMAND.BME fails closed as fatal DeviceDead");
+        }
+        // ReBAR shrink -> fatal RebarShrank.
+        {
+            auto after = saved;
+            after.rebarCtrl = (8u << 8); // 256 MiB
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::RebarShrank &&
+                   wake_result_fatal(WakeVerifyResult::RebarShrank),
+                   "ReBAR shrink detected as fatal RebarShrank");
+        }
+        // BAR0 / BAR2 / BAR5 drift -> fatal mismatch.
+        {
+            auto after = saved;
+            after.bar0Addr += 0x10000000ull;
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::Bar0Mismatch,
+                   "BAR0 drift detected");
+        }
+        {
+            auto after = saved;
+            after.bar2Addr += 0x01000000ull;
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::Bar2Mismatch,
+                   "BAR2 drift detected");
+        }
+        {
+            auto after = saved;
+            after.bar5Addr += 0x00100000ull;
+            expect(verify_wake_pci(saved, after, goodPfm, true) == WakeVerifyResult::Bar5Mismatch,
+                   "BAR5 drift detected");
+        }
+        // Truncated upstream PFM64 -> fatal Pfm64Mismatch.
+        {
+            const Pfm64Window smallPfm { true, 0x4000000000ull, 0x400FFFFFFFull };
+            expect(verify_wake_pci(saved, saved, smallPfm, true) == WakeVerifyResult::Pfm64Mismatch,
+                   "truncated PFM64 detected");
+        }
+        // Lost DEVCTL2.ATOMIC_REQ -> non-fatal warning AtomicReqLost.
+        {
+            auto after = saved;
+            after.devCtl2 = 0u;
+            const auto r = verify_wake_pci(saved, after, goodPfm, true);
+            expect(r == WakeVerifyResult::AtomicReqLost && !wake_result_fatal(r),
+                   "DEVCTL2.ATOMIC_REQ loss reported as non-fatal warning");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -609,6 +754,7 @@ int main() {
     test_pci_rebar_bar_pfm64_and_devctl2_restore();
     test_ia32_pat_pa6_wc_helpers();
     test_will_not_sleep_unwind_matrix();
+    test_suspend_barrier_underflow_and_wake_pci_hardening();
 
     if (gFail != 0) {
         std::fprintf(stderr, "garnet_s3_pm_test: %d/%d FAILED\n", gFail, gRun);

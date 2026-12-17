@@ -930,6 +930,32 @@ static void check_fams2_vrr_conflict(rdna4_dcn4_ctx_t *ctx, uint32_t pipe, uint3
     (void)pipe;
 }
 
+static void check_fams2_topology(rdna4_dcn4_ctx_t *ctx, uint32_t reg_dw) {
+    if (!ctx->psp_smu || !rdna4_smu_fams2_is_active(ctx->psp_smu)) return;
+    uint32_t lit_mask = 0u;
+    for (uint32_t p = 0u; p < RDNA4_DCN_MAX_PIPES; ++p) {
+        if (ctx->pipes[p].otg_enabled) {
+            lit_mask |= (1u << p);
+        }
+    }
+    const uint32_t armed_mask = ctx->psp_smu->smu.fams2_stream_mask;
+    if ((armed_mask & ~lit_mask) != 0u) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "FAMS2 v2.1 stream mask 0x%x includes unlit OTG (lit=0x%x)",
+                 armed_mask, lit_mask);
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION, true,
+                               armed_mask, reg_dw, lit_mask, "dcn4/fams2", msg);
+    } else if (lit_mask != 0u && (lit_mask & ~armed_mask) != 0u) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "Active OTG(s) 0x%x omitted from armed FAMS2 v2.1 stream mask 0x%x",
+                 lit_mask & ~armed_mask, armed_mask);
+        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION, true,
+                               lit_mask, reg_dw, armed_mask, "dcn4/fams2", msg);
+    }
+}
+
 static bool pipes_are_odm_partners(const rdna4_dcn4_ctx_t *ctx, uint32_t a, uint32_t b) {
     for (uint32_t o = 0u; o < RDNA4_DCN_MAX_PIPES; ++o) {
         const rdna4_dcn_pipe_t *op = &ctx->pipes[o];
@@ -1347,6 +1373,7 @@ void rdna4_dcn4_tick_frame(rdna4_dcn4_ctx_t *ctx) {
 
     check_cross_head_hubp_aliasing(ctx);
     check_fams2_vrr_conflict(ctx, 0u, 0u);
+    check_fams2_topology(ctx, 0u);
     check_dsc_odm_mismatch(ctx);
     check_hdmi_frl_format_invariants(ctx);
     check_odm_ogam_asymmetry(ctx);
@@ -1360,6 +1387,7 @@ bool rdna4_dcn4_check_invariants(rdna4_dcn4_ctx_t *ctx) {
     check_det_crb_budget(ctx, RDNA4_DMU_SEG2_BASE + SEG2_COMPBUF_CTRL);
     check_cross_head_hubp_aliasing(ctx);
     check_fams2_vrr_conflict(ctx, 0u, 0u);
+    check_fams2_topology(ctx, 0u);
     check_dsc_odm_mismatch(ctx);
     check_hdmi_frl_format_invariants(ctx);
     check_odm_ogam_asymmetry(ctx);
@@ -1636,10 +1664,13 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
             return true;
         }
 
-        /* 3. DMUB INBOX0 HW lock */
+        /* 3. DMUB INBOX0 HW lock: bit 23 = lock, bit 24 = should_release.
+         * Real DMUB sets SCRATCH17 != 0 as completion ACK for BOTH lock and unlock.
+         */
         if (off == SEG2_DMUB_INBOX0_WPTR) {
             ctx->seg2[off] = val;
-            ctx->seg2[SEG2_DMUB_SCRATCH17] = (val & (1u << 23)) ? 1u : 0u;
+            const bool lock_or_unlock = (val & ((1u << 23) | (1u << 24))) != 0u;
+            ctx->seg2[SEG2_DMUB_SCRATCH17] = lock_or_unlock ? 1u : 0u;
             return true;
         }
 
@@ -1869,9 +1900,29 @@ bool rdna4_dcn4_write_seg(rdna4_dcn4_ctx_t *ctx, uint32_t seg_idx, uint32_t off,
                     check_fams2_vrr_conflict(ctx, pipe, abs_dw);
                 }
             } else if (off == SEG2_OTG0_CONTROL + pipe * SEG2_OTG_STRIDE) {
+                const bool was_en = p->otg_enabled;
                 const bool master_en = (val & 1u) != 0u;
                 p->otg_enabled = master_en;
                 ctx->seg2[off] = master_en ? (val | 0x00010000u) : (val & ~0x00010000u);
+                if (ctx->psp_smu && rdna4_smu_fams2_is_active(ctx->psp_smu)) {
+                    const uint32_t bit = 1u << pipe;
+                    const bool in_mask = (ctx->psp_smu->smu.fams2_stream_mask & bit) != 0u;
+                    if (was_en && !master_en && in_mask) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg),
+                                 "OTG%u disabled while armed in active FAMS2 v2.1 mask 0x%x",
+                                 pipe, ctx->psp_smu->smu.fams2_stream_mask);
+                        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION, true,
+                                               pipe, abs_dw, val, "dcn4/fams2", msg);
+                    } else if (!was_en && master_en && !in_mask) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg),
+                                 "OTG%u enabled while FAMS2 v2.1 armed for stale mask 0x%x",
+                                 pipe, ctx->psp_smu->smu.fams2_stream_mask);
+                        rdna4_trap_record_push(ctx->traps, RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION, true,
+                                               pipe, abs_dw, val, "dcn4/fams2", msg);
+                    }
+                }
                 if (master_en) {
                     if (p->vrr_hw_active) check_fams2_vrr_conflict(ctx, pipe, abs_dw);
                 }

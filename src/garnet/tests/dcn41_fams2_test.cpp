@@ -95,6 +95,94 @@ int main() {
 	expect(richLock == expectedRichLock,
 	       "INBOX0 HW lock preserves exact bit shifts for client, otg/opp/dig instances, and lock flags");
 
+	// Multi-stream FAMS2 v2.1 (2-stream 2:1 ODM + secondary, 3-stream mixed, 4-stream max, phantom overlap checks)
+	{
+		// 2-stream: stream 0 uses 2:1 ODM (pipes 0+1, OTG0) VActive + stream 1 uses pipe 2 (OTG2) VBlank.
+		Config odmDual {};
+		odmDual.global[0] = 90u;
+		odmDual.global[8] = 2u;
+		odmDual.global[12] = 1u;
+		odmDual.stream[0].base[0] = 1u;  // VActive
+		odmDual.stream[0].base[37] = 0u; // OTG0
+		odmDual.stream[0].base[38] = 0x3u; // pipe_mask = pipes 0+1
+		odmDual.stream[0].base[39] = 1u;
+		odmDual.stream[0].base[40] = 0x3u; // plane_mask = pipes 0+1
+		odmDual.stream[1].base[0] = 2u;  // VBlank
+		odmDual.stream[1].base[37] = 2u; // OTG2
+		odmDual.stream[1].base[38] = 0x4u;
+		odmDual.stream[1].base[39] = 1u;
+		odmDual.stream[1].base[40] = 0x4u;
+		ConfigCommands odmBatch {};
+		expect(build_config(odmDual, odmBatch) == 5u &&
+		       (odmBatch[0].header & 0x00020000u) != 0u &&
+		       (odmBatch[4].header & 0x00020000u) == 0u,
+		       "2:1 ODM primary + secondary stream builds 5-packet chained FAMS2 v2.1 batch");
+		// Overlapping partner pipe bit (pipe 1 reused on stream 1) must be rejected.
+		odmDual.stream[1].base[38] = 0x2u;
+		odmDual.stream[1].base[40] = 0x2u;
+		expect(build_config(odmDual, odmBatch) == 0u,
+		       "ODM partner pipe overlap across streams rejected before DMUB submission");
+	}
+	{
+		// 3-stream mixed (SubVP on OTG0 + phantom OTG3, VActive on OTG1, DRR on OTG2) -> 1 + 2*3 = 7 cmds.
+		Config tri {};
+		tri.global[0] = 100u;
+		tri.global[8] = 3u;
+		tri.global[12] = 1u;
+		tri.stream[0].base[0] = 4u;  // SubVP
+		tri.stream[0].base[37] = 0u;
+		tri.stream[0].base[38] = 0x1u;
+		tri.stream[0].base[39] = 1u;
+		tri.stream[0].base[40] = 0x1u;
+		tri.stream[0].sub[13] = 3u;   // phantom OTG3
+		tri.stream[0].sub[14] = 0x8u; // phantom pipe 3
+		tri.stream[0].sub[16] = 0x8u;
+		tri.stream[1].base[0] = 1u;  // VActive
+		tri.stream[1].base[37] = 1u;
+		tri.stream[1].base[38] = 0x2u;
+		tri.stream[1].base[39] = 1u;
+		tri.stream[1].base[40] = 0x2u;
+		tri.stream[2].base[0] = 3u;  // DRR
+		tri.stream[2].base[37] = 2u;
+		tri.stream[2].base[38] = 0x4u;
+		tri.stream[2].base[39] = 1u;
+		tri.stream[2].base[40] = 0x4u;
+		ConfigCommands triBatch {};
+		expect(build_config(tri, triBatch) == 7u &&
+		       triBatch[1].payload[37] == 0u && triBatch[2].payload[37] == 1u &&
+		       triBatch[3].payload[37] == 2u && triBatch[4].payload[13] == 3u &&
+		       (triBatch[5].header & 0x00020000u) != 0u &&
+		       (triBatch[6].header & 0x00020000u) == 0u,
+		       "3-stream mixed SubVP+VActive+DRR builds 7-packet chain with bases before sub-states");
+		// SubVP phantom colliding with stream 2's OTG2 must be rejected.
+		tri.stream[0].sub[13] = 2u;
+		expect(build_config(tri, triBatch) == 0u,
+		       "SubVP phantom OTG colliding with sibling stream OTG rejected");
+		tri.stream[0].sub[13] = 3u;
+		tri.stream[0].sub[14] = 0x4u; // collides with stream 2 pipe 2
+		expect(build_config(tri, triBatch) == 0u,
+		       "SubVP phantom pipe mask colliding with sibling stream pipe rejected");
+	}
+	{
+		// 4-stream max capacity (VActive/VBlank on OTG0..3) -> 1 + 2*4 = 9 cmds.
+		Config quad {};
+		quad.global[0] = 80u;
+		quad.global[8] = 4u;
+		quad.global[12] = 1u;
+		for (uint8_t i = 0u; i < 4u; ++i) {
+			quad.stream[i].base[0] = (i & 1u) ? 2u : 1u;
+			quad.stream[i].base[37] = i;
+			quad.stream[i].base[38] = static_cast<uint8_t>(1u << i);
+			quad.stream[i].base[39] = 1u;
+			quad.stream[i].base[40] = static_cast<uint8_t>(1u << i);
+		}
+		ConfigCommands quadBatch {};
+		expect(build_config(quad, quadBatch) == 9u &&
+		       (quadBatch[7].header & 0x00020000u) != 0u &&
+		       (quadBatch[8].header & 0x00020000u) == 0u,
+		       "4-stream DCN 4.01 capacity builds full 9-packet FAMS2 v2.1 batch");
+	}
+
 	std::printf("dcn41_fams2_test: %d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }

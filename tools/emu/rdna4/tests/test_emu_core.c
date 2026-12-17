@@ -1331,6 +1331,105 @@ static void test_dcn4_mcache_hpo_budget_and_edid_polish(void) {
     rdna4_emu_destroy(&dev);
 }
 
+/* ---- Test 14: BACO/BAMACO RunPM Precondition & MMIO Traps + DMUB INBOX0 Lock/Unlock ---- */
+static void test_baco_bamaco_runpm_traps_and_fams2_inbox0(void) {
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_FAMS2_TOPOLOGY_VIOLATION),
+                 "fams2-topology-violation") == 0);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_BACO_PRECONDITION), "baco-precondition") == 0);
+    CHECK(strcmp(rdna4_trap_code_name(RDNA4_TRAP_BACO_MMIO), "baco-mmio") == 0);
+
+    rdna4_emu_device_t dev;
+    CHECK(rdna4_emu_init(&dev, RDNA4_SKU_NAVI44_FULL_BAR, NULL));
+
+    /* 1. DMUB INBOX0 HW lock acquire (bit 23) AND release (bit 24) both ACK via SCRATCH17 */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x01F4u, 0u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x01D2u, 0x00800001u)); /* acquire */
+    CHECK(rdna4_dcn4_read_seg(&dev.dcn, 2u, 0x01F4u) != 0u);
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x01F4u, 0u));
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x01D2u, 0x01000001u)); /* release */
+    CHECK(rdna4_dcn4_read_seg(&dev.dcn, 2u, 0x01F4u) != 0u);
+
+    /* 2. BACO/BAMACO precondition trap: lit OTG0 blocks ArmD3(BAMACO) & ENTER_BACO */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u, 1u)); /* OTG0_CONTROL MASTER_EN=1 */
+    CHECK(dev.dcn.pipes[0].otg_enabled);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(!dev.psp_smu.smu.baco_entered);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 1u);
+
+    /* 3. Disable OTG0, but leave FAMS2 armed -> still rejected & trapped */
+    CHECK(rdna4_dcn4_write_seg(&dev.dcn, 2u, 0x1B43u, 0u));
+    CHECK(!dev.dcn.pipes[0].otg_enabled);
+    CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, true, 0x1u));
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ENTER_BACO, RDNA4_D3HOT_SEQ_BACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 2u);
+    CHECK(rdna4_smu_fams2_configure(&dev.psp_smu, false, 0u));
+
+    /* 4. Func 1 GarnetHDAU still in D0 -> rejected & trapped */
+    CHECK(dev.vcn_hdau.hdau.pm_state == 0u);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 3u);
+
+    /* 5. Put Func 1 GarnetHDAU in D3hot, but leave SD0 DMA running -> rejected & trapped */
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_CTL, 0x2u, 4u); /* SD0 RUN */
+    rdna4_emu_pci_cfg_write(&dev, 1u, RDNA4_HDA_PM_CAP_OFF + 4u, 2u, 0x0003u); /* D3hot */
+    CHECK(dev.vcn_hdau.hdau.pm_state == 3u);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 4u);
+    rdna4_emu_hdau_bar0_write(&dev, RDNA4_HDA_REG_SD0_CTL, 0x0u, 4u); /* Stop SD0 DMA */
+
+    /* 6. VCN 5.0 powered up -> rejected & trapped */
+    CHECK(smu_send(&dev, RDNA4_PPSMC_POWER_UP_VCN, 0u, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 5u);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_POWER_DOWN_VCN, 0u, NULL) == RDNA4_SMU_RESP_OK);
+
+    /* 7. Active MES/UMQ queue -> rejected & trapped */
+    CHECK(rdna4_mes_add_queue(&dev.mes, 1u, RDNA4_Q_UMQ, 0u, 0x100u,
+                              RDNA4_VRAM_MC_BASE + 0x00200000ULL, 256u));
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) ==
+          RDNA4_SMU_RESP_REJECTED_PREREQ);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 6u);
+    CHECK(rdna4_mes_remove_queue(&dev.mes, 1u));
+    CHECK(dev.psp_smu.smu.baco_reject_count == 6u);
+
+    /* 8. All engines quiesced + HDAU in D3hot: BACO_AUDIO_D3_PME + ArmD3(BAMACO) succeeds */
+    CHECK(smu_send(&dev, RDNA4_PPSMC_BACO_AUDIO_D3_PME, 0u, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(dev.psp_smu.smu.audio_d3_pme_armed);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_BAMACO, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(dev.psp_smu.smu.baco_entered && dev.psp_smu.smu.d3_armed);
+    CHECK(dev.psp_smu.smu.baco_enter_count == 1u);
+
+    /* 9. Non-MP1 BAR5 MMIO, BAR2 doorbell, and BAR0 fail closed / trap while in BAMACO */
+    CHECK(rdna4_emu_mmio_read32(&dev, RDNA4_DMU_SEG2_BASE + 0x1B43u) == 0xFFFFFFFFu);
+    rdna4_emu_mmio_write32(&dev, RDNA4_DMU_SEG2_BASE + 0x1B43u, 1u);
+    CHECK(!rdna4_emu_bar2_write(&dev, 0x100u, 1u));
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_MMIO) == 3u);
+    uint32_t bar0_tmp = 0u;
+    CHECK(!rdna4_emu_bar0_read(&dev, 0u, &bar0_tmp, sizeof(bar0_tmp)));
+    CHECK(bar0_tmp == 0xFFFFFFFFu);
+    CHECK(!rdna4_emu_bar0_write(&dev, 0u, &bar0_tmp, sizeof(bar0_tmp)));
+
+    /* 10. Clean exit via ArmD3(ULPS), followed by legacy ENTER_BACO / EXIT_BACO cycle */
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ARM_D3, RDNA4_D3HOT_SEQ_ULPS, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(!dev.psp_smu.smu.baco_entered && !dev.psp_smu.smu.d3_armed);
+    CHECK(dev.psp_smu.smu.baco_exit_count == 1u);
+    CHECK(rdna4_emu_bar0_read(&dev, 0u, &bar0_tmp, sizeof(bar0_tmp)));
+
+    CHECK(smu_send(&dev, RDNA4_PPSMC_ENTER_BACO, RDNA4_D3HOT_SEQ_BACO, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(dev.psp_smu.smu.baco_entered && dev.psp_smu.smu.baco_enter_count == 2u);
+    CHECK(smu_send(&dev, RDNA4_PPSMC_EXIT_BACO, 0u, NULL) == RDNA4_SMU_RESP_OK);
+    CHECK(!dev.psp_smu.smu.baco_entered && dev.psp_smu.smu.baco_exit_count == 2u);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_MMIO) == 3u);
+    CHECK(rdna4_trap_count_code(&dev.traps, RDNA4_TRAP_BACO_PRECONDITION) == 6u);
+
+    rdna4_emu_destroy(&dev);
+}
+
 int main(void) {
     printf("Virtual RDNA 4 Core Hardware CI:\n");
     RUN_TEST(test_sku_profiles_rebar_and_rom);
@@ -1346,6 +1445,7 @@ int main(void) {
     RUN_TEST(test_dcn4_dsc_odm_and_ogam_invariants);
     RUN_TEST(test_dcn4_hdmi_frl_format_traps_h2_to_h6);
     RUN_TEST(test_dcn4_mcache_hpo_budget_and_edid_polish);
+    RUN_TEST(test_baco_bamaco_runpm_traps_and_fams2_inbox0);
     printf("Core CI summary: %u/%u PASSED\n", g_tests_passed, g_tests_run);
     return (g_tests_passed == g_tests_run) ? 0 : 1;
 }

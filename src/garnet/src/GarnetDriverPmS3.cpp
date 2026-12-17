@@ -47,6 +47,11 @@ void GarnetDriver::initPowerManagement() {
         // once bringup.reached and bringup.smuOnline are populated.
         if (!runPm.owner) {
             (void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnap);
+            const bool priActive = __atomic_load_n(&primaryActive, __ATOMIC_ACQUIRE);
+            const bool secLit = rdna4dcn::autoSecondaryScanoutLit();
+            __atomic_store_n(&runPm.activeDisplays,
+                             garnets3::gpu_active_display_count(priActive, secLit),
+                             __ATOMIC_RELEASE);
             amdgpu::runpm_start(runPm, this, pciDevice, bringup, s3PciSnap,
                                 bringup.reached, &GarnetDriver::coldPspReinitTrampoline, this, runpmOptIn);
         }
@@ -104,14 +109,23 @@ bool GarnetDriver::s3SuspendedOrQuarantined() const {
            s3Machine.state == garnet_s3::S3State::Suspending ||
            s3Machine.state == garnet_s3::S3State::Evicted ||
            s3Machine.state == garnet_s3::S3State::Suspended ||
-           runPm.suspended || runPm.quarantined;
+           __atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE);
 }
 
 IOReturn GarnetDriver::ensureAwakeForDisplay() {
-    if (s3Machine.is_quarantined() || runPm.quarantined) return kIOReturnAborted;
-    const bool wasSuspended = runPm.suspended;
+    if (s3Machine.is_quarantined() || __atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
+    const bool wasSuspended = __atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE);
+    const uint32_t wakesBefore = __atomic_load_n(&runPm.wakeCount, __ATOMIC_ACQUIRE);
     const IOReturn rc = amdgpu::runpm_ensure_awake(runPm);
-    if (wasSuspended && rc == kIOReturnSuccess) {
+    if (__atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE)) {
+        return kIOReturnAborted;
+    }
+    const uint32_t wakesAfter = __atomic_load_n(&runPm.wakeCount, __ATOMIC_ACQUIRE);
+    if (garnets3::runpm_wake_needs_display_reset(wasSuspended, wakesBefore, wakesAfter,
+                                                 rc == kIOReturnSuccess)) {
         amdgpu::smu_dal_reset_pipe_display_clocks();
         rdna4dcn::s3ResetHwIrqCache(this);
     }
@@ -119,10 +133,20 @@ IOReturn GarnetDriver::ensureAwakeForDisplay() {
 }
 
 void GarnetDriver::notePrimaryDisplayActive(bool active) {
-    primaryActive = active;
+    __atomic_store_n(&primaryActive, active, __ATOMIC_RELEASE);
     const bool secondaryLit = rdna4dcn::autoSecondaryScanoutLit();
-    const uint32_t activeCount = garnets3::gpu_active_display_count(primaryActive, secondaryLit);
+    const uint32_t activeCount = garnets3::gpu_active_display_count(active, secondaryLit);
+    const bool wasSuspended = __atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE);
+    const uint32_t wakesBefore = __atomic_load_n(&runPm.wakeCount, __ATOMIC_ACQUIRE);
     amdgpu::runpm_note_active_displays(runPm, activeCount);
+    if (activeCount != 0u && !__atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE)) {
+        const uint32_t wakesAfter = __atomic_load_n(&runPm.wakeCount, __ATOMIC_ACQUIRE);
+        if (garnets3::runpm_wake_needs_display_reset(wasSuspended, wakesBefore, wakesAfter,
+                                                     !__atomic_load_n(&runPm.suspended, __ATOMIC_ACQUIRE))) {
+            amdgpu::smu_dal_reset_pipe_display_clocks();
+            rdna4dcn::s3ResetHwIrqCache(this);
+        }
+    }
 }
 
 IOReturn GarnetDriver::powerStateWillChangeTo(IOPMPowerFlags, unsigned long stateNumber, IOService *) {
@@ -145,7 +169,19 @@ IOReturn GarnetDriver::setPowerState(unsigned long powerStateOrdinal, IOService 
             if (!alreadySuspended) {
                 RDNA4LOG("s3: setPowerState(0) — quiescing display and suspending GPU");
                 amdgpu::runpm_set_s3_inhibit(runPm, true);
-                (void)amdgpu::runpm_ensure_awake(runPm);
+                const IOReturn runpmWakeRc = amdgpu::runpm_ensure_awake(runPm);
+                if (runpmWakeRc != kIOReturnSuccess ||
+                    __atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE)) {
+                    RDNA4LOG("s3: setPowerState(0) aborted — RunPM wake failed (0x%x); quarantining",
+                             static_cast<unsigned>(runpmWakeRc));
+                    IOLockLock(pmLock);
+                    s3Machine.quarantine(garnet_s3::QuarantineReason::HwResumeFailed);
+                    amdgpu::n1c_pm_quarantine();
+                    setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));
+                    setProperty("Garnet,S3Status", "quarantined-runpm-wake");
+                    IOLockUnlock(pmLock);
+                    return kIOPMAckImplied;
+                }
                 // Tear down secondary OTG + DET before blocking system transitions.
                 rdna4dcn::autoSecondarySuspendForS3(this);
                 garnet_primary_fb_block_system_transitions(true);
@@ -433,7 +469,8 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
     if (messageType == kIOMessageCanSystemSleep) {
         bool quarantined = false;
         if (pmLock) IOLockLock(pmLock);
-        quarantined = s3Machine.is_quarantined();
+        quarantined = s3Machine.is_quarantined() ||
+                      __atomic_load_n(&runPm.quarantined, __ATOMIC_ACQUIRE);
         if (pmLock) IOLockUnlock(pmLock);
         if (quarantined) {
             setProperty("Garnet,S3Status", "vetoed-quarantined");

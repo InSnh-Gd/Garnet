@@ -57,7 +57,14 @@ extern "C" {
 #define RDNA4_PPSMC_ENTER_BACO               0x15u
 #define RDNA4_PPSMC_EXIT_BACO                0x16u
 #define RDNA4_PPSMC_ARM_D3                   0x17u
+#define RDNA4_PPSMC_BACO_AUDIO_D3_PME        0x18u
 #define RDNA4_PPSMC_SET_SOFT_MIN_BY_FREQ     0x19u
+
+/* D3HOT sequences for RDNA4_PPSMC_ARM_D3 / RDNA4_PPSMC_ENTER_BACO */
+#define RDNA4_D3HOT_SEQ_BACO                 0u
+#define RDNA4_D3HOT_SEQ_MSR                  1u
+#define RDNA4_D3HOT_SEQ_BAMACO               2u
+#define RDNA4_D3HOT_SEQ_ULPS                 3u
 #define RDNA4_PPSMC_SET_SOFT_MAX_BY_FREQ     0x1Au
 #define RDNA4_PPSMC_SET_HARD_MIN_BY_FREQ     0x1Bu
 #define RDNA4_PPSMC_SET_HARD_MAX_BY_FREQ     0x1Cu
@@ -143,7 +150,11 @@ typedef struct rdna4_smu_state {
     bool                  gfxoff_entered;
     bool                  baco_entered;
     bool                  d3_armed;
+    bool                  audio_d3_pme_armed;
     uint32_t              d3_seq;
+    uint32_t              baco_enter_count;
+    uint32_t              baco_exit_count;
+    uint32_t              baco_reject_count;
     bool                  vcn_powered;
 
     uint32_t              smu_version;
@@ -188,6 +199,8 @@ typedef struct rdna4_psp_smu_ctx {
     const rdna4_sku_profile_t *sku;
     rdna4_pci_rom_state_t     *pci;
     rdna4_trap_log_t          *traps;
+    bool (*baco_precond_fn)(void *cb_ctx, uint32_t msg, uint32_t param);
+    void                      *baco_precond_ctx;
     rdna4_psp_state_t          psp;
     rdna4_smu_state_t          smu;
 } rdna4_psp_smu_ctx_t;
