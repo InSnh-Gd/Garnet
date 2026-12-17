@@ -6,6 +6,7 @@
 // S3/wake transition guards, and lock-free DDC/CI facade call discipline.
 
 #include "GarnetNativeABI.h"
+#include "garnet_sw_vbl_deadline_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -291,6 +292,100 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(fbAll.find("if (notifyPipeVbl && notifyOtg < DCN41_NUM_PIPES)") != std::string::npos &&
            fbAll.find("rdna4disp_notify_vbl(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE))") == std::string::npos,
            "PrimaryFb guards rdna4disp_notify_vbl against blanked/invalid OTG");
+    expect(fbAll.find("rdna4swvbl::advance(") != std::string::npos &&
+           fbAll.find("vblTimer->wakeAtTime(nextAbs)") != std::string::npos &&
+           nubSrc.find("rdna4swvbl::advance(") != std::string::npos &&
+           nubSrc.find("vblTimer->wakeAtTime(nextAbs)") != std::string::npos,
+           "PrimaryFb and GarnetDisplayNub use absolute wakeAtTime deadlines for periodic SW VBL fallback");
+}
+
+void test_sw_vbl_absolute_deadline_schedule() {
+    using namespace rdna4swvbl;
+
+    // 1. Drift-free periodic cadence across 1000 frames with per-tick callback jitter (60/120/160 Hz).
+    const uint64_t periods[] = { 16667000ull, 8333000ull, 6250000ull };
+    for (const uint64_t step : periods) {
+        DeadlineState s {};
+        const uint64_t t0 = 1000000000ull;
+        const uint64_t d0 = advance(s, t0, step);
+        expect(d0 == t0 + step, "initial SW VBL advance anchors at t0 + step");
+
+        uint64_t expected = d0;
+        for (uint32_t i = 1u; i <= 1000u; ++i) {
+            // Simulate varying positive callback latency up to 40% of one period.
+            const uint64_t jitter = (step * ((i % 7u) + 1u)) / 20ull;
+            const uint64_t fireNow = expected + jitter;
+            const uint64_t next = advance(s, fireNow, step);
+            expected += step;
+            if (next != expected) {
+                expect(false, "periodic SW VBL deadline must stay locked to t0 + k*step without drift");
+                break;
+            }
+        }
+        expect(expected == t0 + 1001ull * step && s.nextDeadlineAbs == expected,
+               "1000 jittered SW VBL ticks accumulate zero phase drift");
+    }
+
+    // 2. Slight early timer wake (within 1 period) keeps exact cadence without double-advancing.
+    {
+        DeadlineState s {};
+        const uint64_t step = 16667000ull;
+        const uint64_t d1 = advance(s, 500000000ull, step);
+        const uint64_t d2 = advance(s, d1 - 250000ull, step);
+        expect(d2 == d1 + step, "slight early wake advances one period from prior deadline");
+    }
+
+    // 3. Past-deadline catch-up clamp: stalled workloop resets cleanly from now without storming.
+    {
+        DeadlineState s {};
+        const uint64_t step = 16667000ull;
+        const uint64_t d1 = advance(s, 1000000000ull, step);
+        // Stall across 4 missed frames so d1 + step <= stallNow.
+        const uint64_t stallNow = d1 + 4ull * step + 123456ull;
+        const uint64_t d2 = advance(s, stallNow, step);
+        expect(d2 == stallNow + step && d2 > stallNow,
+               "overdue SW VBL deadline clamps to now + step instead of storming past deadlines");
+        // Subsequent on-time tick resumes drift-free stepping from the re-anchored deadline.
+        const uint64_t d3 = advance(s, d2 + 500000ull, step);
+        expect(d3 == d2 + step, "post-clamp SW VBL resumes drift-free cadence");
+    }
+
+    // 4. Exact boundary: candidate == nowAbs triggers clamp so wakeAtTime never receives <= now.
+    {
+        DeadlineState s {};
+        const uint64_t step = 8333000ull;
+        const uint64_t d1 = advance(s, 200000000ull, step);
+        const uint64_t d2 = advance(s, d1 + step, step);
+        expect(d2 == d1 + 2ull * step, "candidate == nowAbs clamps to nowAbs + step");
+    }
+
+    // 5. Explicit reset (HW VBL arrival / initial arm / watchdog / modeset) re-anchors cleanly.
+    {
+        DeadlineState s {};
+        const uint64_t step = 16667000ull;
+        (void)advance(s, 1000000000ull, step);
+        reset(s);
+        expect(s.nextDeadlineAbs == 0ull && s.lastStepAbs == 0ull,
+               "reset clears absolute SW VBL deadline state");
+        const uint64_t hwRecoveryNow = 1005000000ull;
+        const uint64_t dAfterHw = advance(s, hwRecoveryNow, step);
+        expect(dAfterHw == hwRecoveryNow + step,
+               "first fallback tick after HW VBL reset anchors cleanly at now + step");
+    }
+
+    // 6. Refresh-rate change (e.g. 60 Hz -> 160 Hz) and backward clock jump re-anchor cleanly; step==0 resets.
+    {
+        DeadlineState s {};
+        const uint64_t d60 = advance(s, 1000000000ull, 16667000ull);
+        const uint64_t d160 = advance(s, d60 + 100000ull, 6250000ull);
+        expect(d160 == d60 + 100000ull + 6250000ull,
+               "changed refresh period re-anchors at now + newStep");
+        const uint64_t dBack = advance(s, 500000000ull, 6250000ull);
+        expect(dBack == 500000000ull + 6250000ull,
+               "backward clock jump re-anchors at now + step");
+        expect(advance(s, 600000000ull, 0ull) == 0ull && s.nextDeadlineAbs == 0ull,
+               "zero step resets state and returns 0");
+    }
 }
 
 void test_display_pipe_plane_format_resolution() {
@@ -395,6 +490,7 @@ int main(int argc, char **argv) {
     const std::string garnetDir = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : "..";
     test_vbl_timer_and_storm_guard();
     test_offline_vbl_drain_lifecycle();
+    test_sw_vbl_absolute_deadline_schedule();
     test_uclk_and_fams2_policy();
     test_production_fb_and_ddc_contracts(garnetDir);
     test_display_pipe_plane_format_resolution();
