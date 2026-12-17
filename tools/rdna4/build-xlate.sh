@@ -65,7 +65,8 @@ if [ "$PGO_MODE" != "off" ]; then
 fi
 
 # Target-scoped rustflags only (never global RUSTFLAGS, which would also affect build scripts/proc-macros).
-TARGET_RUSTFLAGS="-C link-arg=-Wl,-dead_strip"
+# -dead_strip_dylibs drops unused Rust std transitive dylibs (e.g. libiconv.2.dylib) so xlate-guard stays strict.
+TARGET_RUSTFLAGS="-C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs"
 if [ "$BASELINE" != "1" ]; then
     TARGET_RUSTFLAGS="-C target-cpu=x86-64-v3 ${TARGET_RUSTFLAGS}"
 fi
