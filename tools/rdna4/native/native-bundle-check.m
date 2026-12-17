@@ -45,9 +45,12 @@ static int checkBundle(const char *argument) {
     if (!bundle || ![bundle.executablePath.stringByResolvingSymlinksInPath
                      isEqualToString:executable.stringByResolvingSymlinksInPath])
         return fail(3, [NSString stringWithFormat:@"NSBundle cannot resolve expected executable: %@", executable]);
-    NSArray<NSString *> *files = @[executable,
-        [path stringByAppendingPathComponent:@"Contents/Resources/libvulkan_radeon.dylib"],
-        [path stringByAppendingPathComponent:@"Contents/Resources/libgarnetxlate.dylib"]];
+    NSString *radvFile = [path stringByAppendingPathComponent:@"Contents/Resources/libvulkan_radeon.dylib"];
+    NSString *m2vrtFile = [path stringByAppendingPathComponent:@"Contents/Resources/libgarnet_m2vrt.dylib"];
+    NSString *legacyXlateFile = [path stringByAppendingPathComponent:@"Contents/Resources/libgarnetxlate.dylib"];
+    BOOL useM2vrt = [fm fileExistsAtPath:m2vrtFile] || ![fm fileExistsAtPath:legacyXlateFile];
+    NSString *translatorFile = useM2vrt ? m2vrtFile : legacyXlateFile;
+    NSArray<NSString *> *files = @[executable, radvFile, translatorFile];
     for (NSString *file in files) {
         NSDictionary *attributes = [fm attributesOfItemAtPath:file.stringByResolvingSymlinksInPath error:&error];
         if (![attributes[NSFileType] isEqual:NSFileTypeRegular] || ![fm isReadableFileAtPath:file])
@@ -58,11 +61,15 @@ static int checkBundle(const char *argument) {
     const char *radvSymbols[] = {"vk_icdGetInstanceProcAddr", "radv_darwin_set_service_class",
         "radv_darwin_get_argument_limits_v1", "radv_darwin_buffer_copy",
         "radv_darwin_buffer_fill", "radv_darwin_buffer_wait", NULL};
+    const char *m2vrtSymbols[] = {"gm2vrt_abi_version", "gm2vrt_last_error",
+        "gm2vrt_clear_last_error", "gm2vrt_bytes_free", "gm2vrt_instance_create",
+        "gm2vrt_device_create", "gm2vrt_device_query_caps", "gm2vrt_compute_plan_threads",
+        "gm2vrt_mtl4_compiler_create", "gm2vrt_mtl4_compiler_supports_gpl", NULL};
     const char *xlateSymbols[] = {"garnetx_abi_version", "garnetx_free",
         "garnetx_v4_profile_fingerprint", "garnetx_v4_translate_stage",
         "garnetx_v4_translate_render", "garnetx_v4_texture_word",
         "garnetx_v4_sampler_word", NULL};
-    const char **symbols[] = {radvSymbols, xlateSymbols};
+    const char **symbols[] = {radvSymbols, useM2vrt ? m2vrtSymbols : xlateSymbols};
     // Keep both handles alive through NSBundle loading; only the pure ABI query is called.
     for (NSUInteger i = 0; i < 2; ++i) {
         NSString *file = files[i + 1];
@@ -82,7 +89,11 @@ static int checkBundle(const char *argument) {
                   isEqualToString:file.stringByResolvingSymlinksInPath])
                 return fail(4, [NSString stringWithFormat:@"symbol %s is not defined by %@", *name, file]);
             printf("PASS export: %s\n", *name);
-            if (strcmp(*name, "garnetx_abi_version") == 0) {
+            if (strcmp(*name, "gm2vrt_abi_version") == 0) {
+                uint32_t abi = ((uint32_t (*)(void))symbol)();
+                if (abi != 1) return fail(4, [NSString stringWithFormat:@"m2vrt ABI expected 1, got %u", abi]);
+                printf("PASS m2vrt ABI: %u\n", abi);
+            } else if (strcmp(*name, "garnetx_abi_version") == 0) {
                 uint32_t abi = ((uint32_t (*)(void))symbol)();
                 if (abi != 4) return fail(4, [NSString stringWithFormat:@"translator ABI expected 4, got %u", abi]);
                 printf("PASS translator ABI: %u\n", abi);

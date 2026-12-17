@@ -546,6 +546,7 @@ inline bool is_garnet_metal_bundle_path(const char *path) {
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib",
+        "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_m2vrt.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetxlate.dylib",
         "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnetfx.dylib",
     };

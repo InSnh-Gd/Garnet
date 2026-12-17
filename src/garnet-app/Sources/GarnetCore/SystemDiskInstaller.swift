@@ -2791,7 +2791,7 @@ public enum SystemDiskInstaller {
                 let itemURL = bundleURL.appendingPathComponent(rel)
                 try assertNotSymlink(url: itemURL)
                 let base = itemURL.lastPathComponent
-                if base == "libvulkan_radeon.dylib" || base == "libgarnetxlate.dylib" {
+                if base == "libvulkan_radeon.dylib" || base == "libgarnet_m2vrt.dylib" || base == "libgarnetxlate.dylib" {
                     throw SystemInstallError.payloadInvalid(
                         "\(GarnetPaths.zinkGLBundleName) must load shared /Library/Vulkan/lib instead of bundling duplicate \(rel)"
                     )

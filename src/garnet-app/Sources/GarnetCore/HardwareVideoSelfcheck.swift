@@ -360,7 +360,7 @@ public enum HardwareVideoSelfcheck {
                     issues.append("symlink inside bundle: \(rel)")
                 }
                 let name = itemURL.lastPathComponent
-                if name == "libvulkan_radeon.dylib" || name == "libgarnetxlate.dylib" {
+                if name == "libvulkan_radeon.dylib" || name == "libgarnet_m2vrt.dylib" || name == "libgarnetxlate.dylib" {
                     issues.append("duplicate \(rel) bundled instead of using shared \(GarnetPaths.sharedRadvDylibPath)")
                 }
             }

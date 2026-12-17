@@ -426,7 +426,7 @@ public enum PayloadVerifier {
                     throw PayloadVerifyError.failed("Refusing symlink inside \(GarnetPaths.vaDriverBundleName): \(rel)")
                 }
                 let name = itemURL.lastPathComponent
-                if name == "libvulkan_radeon.dylib" || name == "libgarnetxlate.dylib" {
+                if name == "libvulkan_radeon.dylib" || name == "libgarnet_m2vrt.dylib" || name == "libgarnetxlate.dylib" {
                     throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverBundleName) must load shared \(GarnetPaths.sharedRadvDylibPath) instead of bundling duplicate \(rel)")
                 }
             }
@@ -445,7 +445,7 @@ public enum PayloadVerifier {
         }
         for rel in vaFiles {
             let name = URL(fileURLWithPath: rel).lastPathComponent
-            if name == "libvulkan_radeon.dylib" || name == "libgarnetxlate.dylib" {
+            if name == "libvulkan_radeon.dylib" || name == "libgarnet_m2vrt.dylib" || name == "libgarnetxlate.dylib" {
                 throw PayloadVerifyError.failed("\(GarnetPaths.vaDriverPayloadRelPath) must not bundle duplicate \(name)")
             }
         }
