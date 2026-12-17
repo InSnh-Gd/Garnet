@@ -457,23 +457,42 @@ void teardownAllSecondaryPlanes(GarnetDriver *owner) {
 }
 
 bool setSecondaryPlanePower(GarnetDriver *owner, uint32_t displayIndex, bool on) {
-	if (displayIndex < 1u || displayIndex > GARNET_DISP_INDEX_MAX) return false;
+	if (displayIndex < 1u || displayIndex > GARNET_DISP_INDEX_MAX || !sec_hw_ready()) return false;
 	ensure_sec_lock();
 	SecondaryPlaneInfo info {};
+	bool prevBlanked = false;
 	if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
 	info = gSecSlots[displayIndex - 1u].info;
+	prevBlanked = info.blanked;
+	if (!on && info.active) {
+		gSecSlots[displayIndex - 1u].info.blanked = true;
+	}
 	if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
-	if (!info.active || !sec_hw_ready()) return false;
+	if (!info.active) return false;
 	(void)owner;
 
+	if (!on) {
+		rdna4disp_on_secondary_dpms_off(displayIndex);
+	}
+
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-	if (!txn.ok) return false;
+	if (!txn.ok) {
+		if (!on) {
+			if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
+			if (gSecSlots[displayIndex - 1u].info.active &&
+			    gSecSlots[displayIndex - 1u].info.pipe == info.pipe) {
+				gSecSlots[displayIndex - 1u].info.blanked = prevBlanked;
+			}
+			if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
+		}
+		return false;
+	}
 	const bool ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on, info.partnerPipe);
-	if (ok) {
+	if (ok || !on) {
 		if (gSecPlaneLock) IOLockLock(gSecPlaneLock);
 		if (gSecSlots[displayIndex - 1u].info.active &&
 		    gSecSlots[displayIndex - 1u].info.pipe == info.pipe) {
-			gSecSlots[displayIndex - 1u].info.blanked = !on;
+			gSecSlots[displayIndex - 1u].info.blanked = ok ? !on : prevBlanked;
 		}
 		if (gSecPlaneLock) IOLockUnlock(gSecPlaneLock);
 	}

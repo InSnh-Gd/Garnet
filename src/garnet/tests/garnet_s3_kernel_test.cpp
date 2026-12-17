@@ -741,12 +741,18 @@ static void test_source_contracts(const std::string &root) {
         const std::string subInt = slurp(srcDir + "/amd/garnet_submit_internal.hpp");
         const std::string pfbCore = slurp(srcDir + "/GarnetPrimaryFbCore.cpp");
         const std::string dal    = slurp(srcDir + "/amd/smu_dal.cpp");
+        const std::string secPl  = slurp(srcDir + "/dcn/dcn_secondary_plane.cpp");
+        const std::string ndisp  = slurp(srcDir + "/amd/native_disp.cpp");
         const auto resumePos = pmS3.find("IOReturn GarnetDriver::performS3Resume()");
         const std::string resumeBody = (resumePos != std::string::npos) ? pmS3.substr(resumePos) : std::string();
         const auto pfbWakePos  = resumeBody.find("garnet_primary_fb_notify_wake(this);");
         const auto secWakePos  = resumeBody.find("autoSecondaryResumeFromS3(this);");
         const auto umqResPos   = resumeBody.find("amdgpu::n1c_timeline_s3_resume();");
         const auto openResPos  = resumeBody.find("amdgpu::n1c_pm_resume_open();");
+        const auto secPowPos   = secPl.find("bool setSecondaryPlanePower(");
+        const std::string secPowBody = (secPowPos != std::string::npos) ? secPl.substr(secPowPos) : std::string();
+        const auto secDpmsRetPos = secPowBody.find("rdna4disp_on_secondary_dpms_off(");
+        const auto secBlankPos   = secPowBody.find("set_secondary_plane_blank(");
         expect(pfb.find("rdna4disp_refresh_pipes_async();") != std::string::npos &&
                subInt.find("n1c_pm_wait_for_open()") != std::string::npos &&
                ring.find("n1c_pm_wake_waiters()") != std::string::npos &&
@@ -755,6 +761,10 @@ static void test_source_contracts(const std::string &root) {
                pfb.find("smu_dal_set_dcfclk_floor(") != std::string::npos &&
                dal.find("param_hardmin(kClkDcfclk, reqMhz)") != std::string::npos &&
                pfbCore.find("kIOFBNotifyWillSleep") == std::string::npos &&
+               ndisp.find("void rdna4disp_on_secondary_dpms_off(") != std::string::npos &&
+               secDpmsRetPos != std::string::npos &&
+               secBlankPos != std::string::npos &&
+               secDpmsRetPos < secBlankPos &&
                pfbWakePos != std::string::npos &&
                secWakePos != std::string::npos &&
                umqResPos != std::string::npos &&
@@ -762,7 +772,7 @@ static void test_source_contracts(const std::string &root) {
                pfbWakePos < umqResPos &&
                secWakePos < umqResPos &&
                umqResPos < openResPos,
-               "S3 wake avoids sync requestProbe deadlock, waits in ScopedPmAccess, restores DCHUBBUB+DALSMC DCFCLK, avoids WillSleep timeout, and lights DCN before UMQ/open");
+               "S3 wake avoids sync requestProbe deadlock, waits in ScopedPmAccess, restores DCHUBBUB+DALSMC DCFCLK, retires secondary flips before DPMS blank, avoids WillSleep timeout, and lights DCN before UMQ/open");
     }
 }
 
@@ -772,6 +782,9 @@ static void test_dchubbub_s3_snapshot_and_restore() {
         uint32_t regs[0x2000] {};
         uint32_t wmChangeWrites = 0u;
         uint32_t wmUrgAWrites = 0u;
+        uint32_t satWrites = 0u;
+        uint32_t holeWrites = 0u;
+        uint32_t holeOff = 0u;
     } fake {};
 
     fake.regs[kSeg2CompbufRsvSpace] = 0x00000100u;
@@ -795,13 +808,16 @@ static void test_dchubbub_s3_snapshot_and_restore() {
         if (off >= 0x2000u) return false;
         if (off == kSeg2WmChangeCntl) ++f->wmChangeWrites;
         if (off == kSeg2WmUrgA) ++f->wmUrgAWrites;
+        if (off == kSeg2ArbSatLevel) ++f->satWrites;
+        if (f->holeOff != 0u && off == f->holeOff) ++f->holeWrites;
         f->regs[off] = val;
         return true;
     };
     hw.delayUs = [](void *, uint32_t) {};
 
     DchubbubS3Snapshot snap {};
-    expect(snapshot_dchubbub_for_s3(hw, &snap) && snap.valid, "DCHUBBUB S3 snapshot captures valid registers");
+    expect(snapshot_dchubbub_for_s3(hw, &snap) && snap.valid && snap.hasArbSatLevel,
+           "DCHUBBUB S3 snapshot captures valid registers including optional SAT_LEVEL");
     expect_u("snapshot masks WM transient bits", snap.wmChangeCntl, 0x00000003u);
     expect_u("snapshot forces global timer enable bit", snap.globalTimerCntl, 0x00001001u);
     expect_u("snapshot masks W1C ROB overflow bit", snap.ctrlStatus, 0x00000200u);
@@ -810,6 +826,7 @@ static void test_dchubbub_s3_snapshot_and_restore() {
     std::memset(fake.regs, 0, sizeof(fake.regs));
     fake.wmChangeWrites = 0u;
     fake.wmUrgAWrites = 0u;
+    fake.satWrites = 0u;
     expect(restore_dchubbub_after_s3(hw, snap), "DCHUBBUB S3 restore succeeds");
     expect_u("restored COMPBUF_RESERVED_SPACE", fake.regs[kSeg2CompbufRsvSpace], 0x00000100u);
     expect_u("restored ARB_SAT_LEVEL", fake.regs[kSeg2ArbSatLevel], 0x0000ea60u);
@@ -823,12 +840,51 @@ static void test_dchubbub_s3_snapshot_and_restore() {
     expect(allWmOk, "restored all 38 Bank A/B watermark registers");
     expect_u("restore writes WM_CHANGE_CNTL cleanly once", fake.wmChangeWrites, 1u);
     expect_u("restore writes WM_URG_A and triggers propagate rewrite", fake.wmUrgAWrites, 2u);
+    expect_u("restore writes ARB_SAT_LEVEL when present", fake.satWrites, 1u);
 
-    // Fallback when snapshot is invalid still enables DCHUBBUB_GLOBAL_TIMER_ENABLE.
+    // DCN 4.01 Navi 44 live silicon case: ARB_SAT_LEVEL (0x04fa) reads UINT32_MAX, optional
+    // WM register hole reads UINT32_MAX, and COMPBUF_RESERVED_SPACE was 0. Snapshot must still
+    // succeed, preserve valid WMs + default 256 COMPBUF_RSV, and never write UINT32_MAX holes.
+    std::memset(fake.regs, 0, sizeof(fake.regs));
+    fake.holeOff = kSeg2WmUrgA + 17u;
+    fake.regs[kSeg2CompbufRsvSpace] = 0x00000000u;
+    fake.regs[kSeg2ArbSatLevel]     = UINT32_MAX;
+    for (uint32_t i = 0u; i < DchubbubS3Snapshot::kWmRegCount; ++i) {
+        fake.regs[kSeg2WmUrgA + i] = (i == 17u) ? UINT32_MAX : (0x00020000u + i);
+    }
+    fake.regs[kSeg2WmChangeCntl]    = 0x00000010u;
+    fake.regs[kSeg2GlobalTimerCntl] = 0x00001002u;
+    fake.regs[kSeg2CtrlStatus]      = 0x00000000u;
+    fake.regs[kSeg2TimeoutDetect2]  = 0x0fffffffu;
+
+    DchubbubS3Snapshot naviSnap {};
+    expect(snapshot_dchubbub_for_s3(hw, &naviSnap) && naviSnap.valid && !naviSnap.hasArbSatLevel,
+           "Navi 44 snapshot succeeds when ARB_SAT_LEVEL and optional WM hole read UINT32_MAX");
+    expect_u("zero COMPBUF_RESERVED_SPACE promotes to DCN 4.01 256 reservation",
+             naviSnap.compbufRsvSpace, kCompbufRsvSpaceDcn401);
+    expect((naviSnap.wmValidMask & (1ull << 17u)) == 0ull && (naviSnap.wmValidMask & 1ull) != 0ull,
+           "wmValidMask skips unreadable WM hole while keeping WM_URG_A");
+
+    std::memset(fake.regs, 0, sizeof(fake.regs));
+    fake.regs[kSeg2ArbSatLevel] = UINT32_MAX;
+    fake.regs[fake.holeOff]     = UINT32_MAX;
+    fake.satWrites = 0u;
+    fake.holeWrites = 0u;
+    expect(restore_dchubbub_after_s3(hw, naviSnap), "Navi 44 DCHUBBUB restore succeeds");
+    expect_u("Navi 44 restore skips ARB_SAT_LEVEL write", fake.satWrites, 0u);
+    expect_u("Navi 44 restore skips WM hole write", fake.holeWrites, 0u);
+    expect_u("Navi 44 restore programs COMPBUF_RESERVED_SPACE=256",
+             fake.regs[kSeg2CompbufRsvSpace], kCompbufRsvSpaceDcn401);
+    expect_u("Navi 44 restore preserves readable WM register", fake.regs[kSeg2WmUrgA + 18u], 0x00020012u);
+
+    // Fallback when snapshot is invalid still enables GLOBAL_TIMER_ENABLE and COMPBUF_RESERVED_SPACE.
     DchubbubS3Snapshot emptySnap {};
     fake.regs[kSeg2GlobalTimerCntl] = 0x00000004u;
+    fake.regs[kSeg2CompbufRsvSpace] = 0x00000000u;
     expect(restore_dchubbub_after_s3(hw, emptySnap), "invalid snapshot fallback succeeds");
     expect_u("fallback enables GLOBAL_TIMER_ENABLE", fake.regs[kSeg2GlobalTimerCntl], 0x00001004u);
+    expect_u("fallback initializes zero COMPBUF_RESERVED_SPACE",
+             fake.regs[kSeg2CompbufRsvSpace], kCompbufRsvSpaceDcn401);
 }
 
 int main(int argc, char **argv) {
