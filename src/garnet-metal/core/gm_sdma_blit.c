@@ -287,3 +287,281 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
     }
     return r;
 }
+
+gm_buf_tex_copy_plan_t gm_buf_tex_plan_copy(const gm_buf_tex_copy_req_t *req) {
+    gm_buf_tex_copy_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+
+    if (!req || req->buf == VK_NULL_HANDLE || req->img == VK_NULL_HANDLE ||
+        req->ext_w == 0u || req->ext_h == 0u || req->ext_d == 0u) {
+        plan.err_code = -EINVAL;
+        return plan;
+    }
+    if (req->buf_vk_base > UINT64_MAX - req->buf_mtl_off) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+
+    const VkImageAspectFlags copy_aspect =
+        gm_tex_blit_copy_aspect(req->tex_mtl_fmt, req->fmt_copy_aspect, req->blit_options);
+    const uint32_t copy_bpp = gm_tex_copy_bpp(req->vk_fmt, req->fmt_bpp, copy_aspect);
+    const uint32_t bd = req->block_dim ? req->block_dim : 1u;
+    const bool is_ds = req->is_depth_stencil ||
+                       ((copy_aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u);
+
+    const uint64_t block_cols = ((uint64_t)req->ext_w + (uint64_t)bd - 1ull) / (uint64_t)bd;
+    const uint64_t block_rows = ((uint64_t)req->ext_h + (uint64_t)bd - 1ull) / (uint64_t)bd;
+    if (copy_bpp == 0u || block_cols == 0ull || block_rows == 0ull ||
+        block_cols > UINT64_MAX / (uint64_t)copy_bpp) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t tight_row = block_cols * (uint64_t)copy_bpp;
+
+    uint32_t buf_row_len = 0u;
+    if (req->bytes_per_row != 0ull) {
+        if (req->bytes_per_row < tight_row) {
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        if (is_ds && (req->bytes_per_row % (uint64_t)copy_bpp) != 0ull) {
+            plan.err_code = -EINVAL;
+            return plan;
+        }
+        const uint64_t row_blocks = req->bytes_per_row / (uint64_t)copy_bpp;
+        if (row_blocks > (uint64_t)UINT32_MAX / (uint64_t)bd) {
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        buf_row_len = (uint32_t)(row_blocks * (uint64_t)bd);
+    }
+    const uint64_t eff_bpr = req->bytes_per_row ? req->bytes_per_row : tight_row;
+    if (eff_bpr > UINT64_MAX / block_rows) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t tight_img = eff_bpr * block_rows;
+
+    const bool multi_depth = req->is_3d && req->ext_d > 1u;
+    uint32_t buf_img_h = 0u;
+    if (multi_depth && req->bytes_per_image != 0ull) {
+        if (req->bytes_per_image < tight_img) {
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        if (is_ds && (req->bytes_per_image % eff_bpr) != 0ull) {
+            plan.err_code = -EINVAL;
+            return plan;
+        }
+        if (eff_bpr != 0ull) {
+            const uint64_t img_blocks = req->bytes_per_image / eff_bpr;
+            if (img_blocks > (uint64_t)UINT32_MAX / (uint64_t)bd) {
+                plan.err_code = -ERANGE;
+                return plan;
+            }
+            buf_img_h = (uint32_t)(img_blocks * (uint64_t)bd);
+        }
+    }
+    const uint64_t eff_bpi = (multi_depth && req->bytes_per_image != 0ull)
+                                 ? req->bytes_per_image
+                                 : tight_img;
+
+    const uint64_t last_slice_off = (block_rows - 1ull) * eff_bpr;
+    if (last_slice_off > UINT64_MAX - tight_row) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t last_slice_bytes = last_slice_off + tight_row;
+    const uint64_t depth_minus_one = (uint64_t)req->ext_d - 1ull;
+    if (depth_minus_one > 0ull && eff_bpi > UINT64_MAX / depth_minus_one) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t prior_slices = depth_minus_one * eff_bpi;
+    if (prior_slices > UINT64_MAX - last_slice_bytes) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t span_bytes = prior_slices + last_slice_bytes;
+
+    if (tight_row > UINT64_MAX / block_rows) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t tight_slice = tight_row * block_rows;
+    if (tight_slice > UINT64_MAX / (uint64_t)req->ext_d) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+    const uint64_t tight_total = tight_slice * (uint64_t)req->ext_d;
+
+    if (req->buf_mtl_off > req->buf_mtl_len ||
+        span_bytes > req->buf_mtl_len - req->buf_mtl_off) {
+        plan.err_code = -ERANGE;
+        return plan;
+    }
+
+    const uint64_t total_off = req->buf_vk_base + req->buf_mtl_off;
+    /* VUID-vkCmdCopy{BufferToImage,ImageToBuffer}-bufferOffset-07978 requires 4-byte
+     * alignment on the total Vulkan bufferOffset for depth/stencil formats. */
+    const bool needs_staging = is_ds && ((total_off & 3ull) != 0ull);
+    uint64_t scratch_bytes = 0ull;
+    if (needs_staging) {
+        const uint64_t raw_scratch =
+            (req->dir == GM_BUF_TEX_DIR_BUF_TO_TEX) ? span_bytes : tight_total;
+        if (raw_scratch == 0ull || raw_scratch > UINT64_MAX - 3ull) {
+            plan.err_code = -ERANGE;
+            return plan;
+        }
+        scratch_bytes = (raw_scratch + 3ull) & ~3ull;
+    }
+
+    plan.valid               = true;
+    plan.err_code            = 0;
+    plan.needs_staging       = needs_staging;
+    plan.tight_layout        = (eff_bpr == tight_row) && (!multi_depth || eff_bpi == tight_img);
+    plan.copy_aspect         = copy_aspect;
+    plan.copy_bpp            = copy_bpp;
+    plan.buffer_row_length   = buf_row_len;
+    plan.buffer_image_height = buf_img_h;
+    plan.total_buf_off       = total_off;
+    plan.tight_row_bytes     = tight_row;
+    plan.eff_bpr             = eff_bpr;
+    plan.eff_bpi             = eff_bpi;
+    plan.block_rows          = block_rows;
+    plan.span_bytes          = span_bytes;
+    plan.tight_total_bytes   = tight_total;
+    plan.scratch_bytes       = scratch_bytes;
+    return plan;
+}
+
+bool gm_buf_tex_record_copy(gm_vk_device_t *vkd,
+                            gm_cb_state_t *cb,
+                            VkCommandBuffer cmd,
+                            const gm_buf_tex_copy_req_t *req,
+                            gm_buf_tex_scratch_alloc_fn scratch_alloc,
+                            void *scratch_ctx,
+                            gm_buf_tex_copy_plan_t *plan_out) {
+    gm_buf_tex_copy_plan_t plan = gm_buf_tex_plan_copy(req);
+    if (plan_out) *plan_out = plan;
+
+    if (!vkd || !cb || cb->status == GM_CB_STATUS_ERROR || cmd == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!plan.valid) {
+        if (plan.err_code != 0) gm_cb_fail(cb, plan.err_code);
+        return false;
+    }
+
+    VkBufferImageCopy bic = {
+        .bufferOffset      = plan.total_buf_off,
+        .bufferRowLength   = plan.buffer_row_length,
+        .bufferImageHeight = plan.buffer_image_height,
+        .imageSubresource  = {
+            .aspectMask     = plan.copy_aspect,
+            .mipLevel       = req->mip_level,
+            .baseArrayLayer = req->base_layer,
+            .layerCount     = 1u,
+        },
+        .imageOffset = { req->ox, req->oy, req->oz },
+        .imageExtent = { req->ext_w, req->ext_h, req->ext_d },
+    };
+
+    if (!plan.needs_staging) {
+        if (req->dir == GM_BUF_TEX_DIR_BUF_TO_TEX) {
+            if (!vkd->vk.cmd_copy_buffer_to_image) {
+                gm_cb_fail(cb, -ENOSYS);
+                return false;
+            }
+            vkd->vk.cmd_copy_buffer_to_image(cmd, req->buf, req->img, req->img_layout, 1u, &bic);
+        } else {
+            if (!vkd->vk.cmd_copy_image_to_buffer) {
+                gm_cb_fail(cb, -ENOSYS);
+                return false;
+            }
+            vkd->vk.cmd_copy_image_to_buffer(cmd, req->img, req->img_layout, req->buf, 1u, &bic);
+        }
+        cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+        return true;
+    }
+
+    if (!vkd->vk.cmd_copy_buffer || !vkd->vk.cmd_pipeline_barrier ||
+        (req->dir == GM_BUF_TEX_DIR_BUF_TO_TEX && !vkd->vk.cmd_copy_buffer_to_image) ||
+        (req->dir == GM_BUF_TEX_DIR_TEX_TO_BUF && !vkd->vk.cmd_copy_image_to_buffer)) {
+        gm_cb_fail(cb, -ENOSYS);
+        return false;
+    }
+
+    VkBuffer scratch_buf = VK_NULL_HANDLE;
+    uint64_t scratch_off = 0ull;
+    if (!scratch_alloc ||
+        !scratch_alloc(scratch_ctx, plan.scratch_bytes, &scratch_buf, &scratch_off) ||
+        scratch_buf == VK_NULL_HANDLE || (scratch_off & 3ull) != 0ull) {
+        gm_cb_fail(cb, -ENOMEM);
+        return false;
+    }
+
+    const VkMemoryBarrier mb = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+    };
+
+    if (req->dir == GM_BUF_TEX_DIR_BUF_TO_TEX) {
+        const VkBufferCopy bc = {
+            .srcOffset = plan.total_buf_off,
+            .dstOffset = scratch_off,
+            .size      = plan.span_bytes,
+        };
+        vkd->vk.cmd_copy_buffer(cmd, req->buf, scratch_buf, 1u, &bc);
+        vkd->vk.cmd_pipeline_barrier(cmd,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0u, 1u, &mb, 0u, NULL, 0u, NULL);
+        bic.bufferOffset = scratch_off;
+        vkd->vk.cmd_copy_buffer_to_image(cmd, scratch_buf, req->img, req->img_layout, 1u, &bic);
+    } else {
+        bic.bufferOffset = scratch_off;
+        bic.bufferRowLength = 0u;
+        bic.bufferImageHeight = 0u;
+        vkd->vk.cmd_copy_image_to_buffer(cmd, req->img, req->img_layout, scratch_buf, 1u, &bic);
+        vkd->vk.cmd_pipeline_barrier(cmd,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0u, 1u, &mb, 0u, NULL, 0u, NULL);
+        if (plan.tight_layout) {
+            const VkBufferCopy bc = {
+                .srcOffset = scratch_off,
+                .dstOffset = plan.total_buf_off,
+                .size      = plan.tight_total_bytes,
+            };
+            vkd->vk.cmd_copy_buffer(cmd, scratch_buf, req->buf, 1u, &bc);
+        } else {
+            /* Copy row-by-row from tightly packed scratch so inter-row padding in dst is preserved. */
+            VkBufferCopy batch[GM_SDMA_BLIT_REGION_BATCH];
+            uint32_t n = 0u;
+            uint64_t s_off = scratch_off;
+            for (uint32_t z = 0u; z < req->ext_d; ++z) {
+                const uint64_t slice_dst = plan.total_buf_off + (uint64_t)z * plan.eff_bpi;
+                for (uint64_t y = 0ull; y < plan.block_rows; ++y) {
+                    batch[n++] = (VkBufferCopy){
+                        .srcOffset = s_off,
+                        .dstOffset = slice_dst + y * plan.eff_bpr,
+                        .size      = plan.tight_row_bytes,
+                    };
+                    s_off += plan.tight_row_bytes;
+                    if (n == GM_SDMA_BLIT_REGION_BATCH) {
+                        vkd->vk.cmd_copy_buffer(cmd, scratch_buf, req->buf, n, batch);
+                        n = 0u;
+                    }
+                }
+            }
+            if (n > 0u) {
+                vkd->vk.cmd_copy_buffer(cmd, scratch_buf, req->buf, n, batch);
+            }
+        }
+    }
+
+    cb->segment_work_mask |= GM_SEG_WORK_BLIT;
+    return true;
+}

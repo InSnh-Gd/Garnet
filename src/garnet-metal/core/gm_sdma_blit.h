@@ -120,6 +120,75 @@ VkResult gm_sdma_blit_submit_transfer(gm_vk_device_t *vkd,
                                       VkSemaphore signal_sem, uint64_t signal_val,
                                       VkFence fence);
 
+typedef enum {
+    GM_BUF_TEX_DIR_BUF_TO_TEX = 0,
+    GM_BUF_TEX_DIR_TEX_TO_BUF = 1,
+} gm_buf_tex_dir_t;
+
+typedef struct {
+    gm_buf_tex_dir_t   dir;
+    VkBuffer           buf;
+    uint64_t           buf_vk_base;     /* [buf rdna4VkOffset] */
+    uint64_t           buf_mtl_off;     /* Metal sourceOffset / destinationOffset */
+    uint64_t           buf_mtl_len;     /* Metal buffer length */
+    uint64_t           bytes_per_row;   /* 0 => tight */
+    uint64_t           bytes_per_image; /* 0 => tight (used when is_3d && ext_d > 1) */
+    VkImage            img;
+    VkImageLayout      img_layout;
+    VkFormat           vk_fmt;
+    uint32_t           tex_mtl_fmt;     /* texture pixelFormat (e.g. GM_PF_X32_Stencil8) */
+    uint32_t           fmt_bpp;         /* format bytes per pixel/block */
+    uint32_t           block_dim;       /* 1 uncompressed, 4 BC */
+    VkImageAspectFlags fmt_copy_aspect; /* default format copy aspect */
+    uint32_t           blit_options;    /* GM_BLIT_OPT_* */
+    bool               is_depth_stencil;
+    bool               is_3d;
+    uint32_t           mip_level;       /* level + parentLevel */
+    uint32_t           base_layer;      /* slice + parentSlice */
+    int32_t            ox, oy, oz;
+    uint32_t           ext_w, ext_h, ext_d;
+} gm_buf_tex_copy_req_t;
+
+typedef struct {
+    bool               valid;
+    int                err_code;            /* 0, -EINVAL, -ERANGE */
+    bool               needs_staging;       /* true iff DS && (total_buf_off & 3) != 0 */
+    bool               tight_layout;
+    VkImageAspectFlags copy_aspect;
+    uint32_t           copy_bpp;            /* aspect-aware bpp from gm_tex_copy_bpp() */
+    uint32_t           buffer_row_length;
+    uint32_t           buffer_image_height;
+    uint64_t           total_buf_off;       /* buf_vk_base + buf_mtl_off */
+    uint64_t           tight_row_bytes;
+    uint64_t           eff_bpr;
+    uint64_t           eff_bpi;
+    uint64_t           block_rows;
+    uint64_t           span_bytes;          /* exact accessed byte span in caller buffer */
+    uint64_t           tight_total_bytes;   /* tight_row_bytes * block_rows * ext_d */
+    uint64_t           scratch_bytes;       /* 4-byte-aligned scratch size when needs_staging */
+} gm_buf_tex_copy_plan_t;
+
+/* Allocates a 4-byte-aligned GPU scratch buffer (>= min_bytes) retained by the caller CB. */
+typedef bool (*gm_buf_tex_scratch_alloc_fn)(void *ctx,
+                                            uint64_t min_bytes,
+                                            VkBuffer *out_buf,
+                                            uint64_t *out_off);
+
+/* Pure deterministic planner for buffer<->texture copies: resolves view/option aspect,
+ * aspect-aware bpp, row/image strides, total Vulkan offset alignment (VUID-07978),
+ * bounds, and scratch sizing. */
+gm_buf_tex_copy_plan_t gm_buf_tex_plan_copy(const gm_buf_tex_copy_req_t *req);
+
+/* Records a buffer<->texture copy, staging unaligned depth/stencil transfers through
+ * scratch_alloc with a TRANSFER_WRITE -> TRANSFER_READ barrier. Fails closed on error/OOM. */
+bool gm_buf_tex_record_copy(gm_vk_device_t *vkd,
+                            gm_cb_state_t *cb,
+                            VkCommandBuffer cmd,
+                            const gm_buf_tex_copy_req_t *req,
+                            gm_buf_tex_scratch_alloc_fn scratch_alloc,
+                            void *scratch_ctx,
+                            gm_buf_tex_copy_plan_t *plan_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -97,6 +97,14 @@ enum {
     GM_PF_Stencil8              = 253u,
     GM_PF_Depth24Unorm_Stencil8 = 255u,
     GM_PF_Depth32Float_Stencil8 = 260u,
+    GM_PF_X32_Stencil8          = 261u,
+};
+
+/* Metal MTLBlitOption depth/stencil aspect selection bits (matching Metal/MTLBlitCommandEncoder.h). */
+enum {
+    GM_BLIT_OPT_NONE                       = 0u,
+    GM_BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL   = 1u << 0,
+    GM_BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL = 1u << 1,
 };
 
 typedef enum {
@@ -168,6 +176,19 @@ bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_422(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
+
+/* Resolves the Vulkan image aspect for buffer<->image and image<->image copies.
+ * Explicit MTLBlitOption depth/stencil flags override defaults; X32_Stencil8 views
+ * select VK_IMAGE_ASPECT_STENCIL_BIT without requiring an explicit blit option. */
+VkImageAspectFlags   gm_tex_blit_copy_aspect(uint32_t tex_mtl_fmt,
+                                             VkImageAspectFlags fmt_copy_aspect,
+                                             uint32_t blit_options);
+
+/* Effective bytes per texel/block for a buffer<->image copy targeting copy_aspect:
+ * stencil aspect is 1 B/texel and depth-only on combined D32S8 is 4 B/texel. */
+uint32_t             gm_tex_copy_bpp(VkFormat vk_fmt,
+                                     uint32_t fmt_bpp,
+                                     VkImageAspectFlags copy_aspect);
 
 /* Integer render target clear saturation & color write-mask mapping. */
 bool     gm_intfmt_clear_value(uint32_t mtl_pixel_format, const double rgba[4], VkClearColorValue *out);

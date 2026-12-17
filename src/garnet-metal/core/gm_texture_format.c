@@ -127,7 +127,7 @@ bool gm_fmt_is_422(uint32_t mtl_pixel_format) {
 }
 
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
-    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
+    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == GM_PF_X32_Stencil8) return true;
     if (gm_fmt_is_422(base_fmt) || gm_fmt_is_422(view_fmt)) {
         return gm_fmt_is_422(base_fmt) && gm_fmt_is_422(view_fmt);
     }
@@ -145,6 +145,32 @@ bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
         return a->srgb_partner == b->vk_fmt;
     }
     return a->bytes_per_block == b->bytes_per_block;
+}
+
+VkImageAspectFlags gm_tex_blit_copy_aspect(uint32_t tex_mtl_fmt,
+                                           VkImageAspectFlags fmt_copy_aspect,
+                                           uint32_t blit_options) {
+    if ((blit_options & GM_BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL) != 0u) {
+        return VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    if ((blit_options & GM_BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL) != 0u) {
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    if (tex_mtl_fmt == GM_PF_X32_Stencil8) {
+        return VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return fmt_copy_aspect ? fmt_copy_aspect : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+uint32_t gm_tex_copy_bpp(VkFormat vk_fmt,
+                         uint32_t fmt_bpp,
+                         VkImageAspectFlags copy_aspect) {
+    if (copy_aspect == VK_IMAGE_ASPECT_STENCIL_BIT) return 1u;
+    if (copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+        (vk_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || vk_fmt == VK_FORMAT_D24_UNORM_S8_UINT)) {
+        return 4u;
+    }
+    return fmt_bpp ? fmt_bpp : 4u;
 }
 
 static uint32_t gm_clamp_u32_from_double(double v, uint32_t hi) {

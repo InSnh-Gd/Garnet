@@ -2168,17 +2168,35 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 
-static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption options) {
-    if (options & MTLBlitOptionDepthFromDepthStencil) return VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (options & MTLBlitOptionStencilFromDepthStencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+static VkImageAspectFlags gm_blit_aspect_tex(RDNA4Texture *tex, const RDNA4Fmt *f, MTLBlitOption options) {
+    return gm_tex_blit_copy_aspect(tex ? (uint32_t)tex->_pf : 0u,
+                                   f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+                                   (uint32_t)options);
 }
 
-static VkImageAspectFlags gm_blit_aspect_tex(RDNA4Texture *tex, const RDNA4Fmt *f, MTLBlitOption options) {
-    if (options & MTLBlitOptionDepthFromDepthStencil) return VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (options & MTLBlitOptionStencilFromDepthStencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    if (tex && tex->_pf == MTLPixelFormatX32_Stencil8) return VK_IMAGE_ASPECT_STENCIL_BIT;
-    return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+typedef struct {
+    __unsafe_unretained id                  dev;
+    __unsafe_unretained RDNA4CommandBuffer *cb;
+} gm_ds_scratch_ctx_t;
+
+static bool gm_ds_scratch_alloc(void *ctx, uint64_t min_bytes,
+                                VkBuffer *out_buf, uint64_t *out_off) {
+    gm_ds_scratch_ctx_t *sc = (gm_ds_scratch_ctx_t *)ctx;
+    if (!sc || !sc->dev || !sc->cb || min_bytes == 0ull || min_bytes > (uint64_t)NSUIntegerMax) {
+        return false;
+    }
+    RDNA4Buffer *scratch = [[RDNA4Buffer alloc] initWithDevice:sc->dev
+                                                        length:(NSUInteger)min_bytes
+                                                       options:(MTLResourceStorageModePrivate | RDNA4_OPT_NOZERO)
+                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
+    if (!scratch) return false;
+    const VkBuffer vkBuf = [scratch vkBuffer];
+    const uint64_t vkOff = (uint64_t)[scratch rdna4VkOffset];
+    if (vkBuf == VK_NULL_HANDLE || (vkOff & 3ull) != 0ull) return false;
+    [sc->cb rdna4Retain:scratch];
+    if (out_buf) *out_buf = vkBuf;
+    if (out_off) *out_off = vkOff;
+    return true;
 }
 
 static BOOL gm_sdma_blit_env_disabled(void) {
@@ -2321,9 +2339,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
             }
         }
     }
-    const RDNA4Fmt *f = rdna4_fmt(dt->_pf);
-    uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
-    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    const RDNA4Fmt *f = dt->_fmt ?: rdna4_fmt(dt->_pf);
     const BOOL isCompQ = [_cb rdna4CurrentSegmentIsCompute];
     const BOOL fullLvl0 = (level == 0u && slice == 0u &&
                            origin.x == 0u && origin.y == 0u && origin.z == 0u &&
@@ -2336,23 +2352,44 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout dstLay = rdna4_use_layout(dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     else rdna4_tex_to(_vkCmd, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const BOOL multiDepth = (dt->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [sb rdna4VkOffset] + (VkDeviceSize)soff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + dt->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + dt->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const gm_buf_tex_copy_req_t copyReq = {
+        .dir              = GM_BUF_TEX_DIR_BUF_TO_TEX,
+        .buf              = [sb vkBuffer],
+        .buf_vk_base      = (uint64_t)[sb rdna4VkOffset],
+        .buf_mtl_off      = (uint64_t)soff,
+        .buf_mtl_len      = (uint64_t)sb->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = dt->_img,
+        .img_layout       = dstLay,
+        .vk_fmt           = f ? f->vk : VK_FORMAT_UNDEFINED,
+        .tex_mtl_fmt      = (uint32_t)dt->_pf,
+        .fmt_bpp          = (f && f->bpp) ? f->bpp : 4u,
+        .block_dim        = (f && f->blockDim) ? f->blockDim : 1u,
+        .fmt_copy_aspect  = f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+        .blit_options     = (uint32_t)options,
+        .is_depth_stencil = (rdna4_fmt_ds(dt->_pf) != NULL || dt->_pf == MTLPixelFormatX32_Stencil8),
+        .is_3d            = (dt->_tt == MTLTextureType3D),
+        .mip_level        = (uint32_t)(level + dt->_parentLevel),
+        .base_layer       = (uint32_t)(slice + dt->_parentSlice),
+        .ox               = (int32_t)origin.x,
+        .oy               = (int32_t)origin.y,
+        .oz               = (int32_t)origin.z,
+        .ext_w            = (uint32_t)(size.width ?: 1u),
+        .ext_h            = (uint32_t)(size.height ?: 1u),
+        .ext_d            = (uint32_t)(size.depth ?: 1u),
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_vkCmd, [sb vkBuffer], dt->_img, dstLay, 1u, &bic);
+    gm_buf_tex_copy_plan_t copyPlan;
+    gm_ds_scratch_ctx_t scratchCtx = { .dev = _dev, .cb = _cb };
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    if (!gm_buf_tex_record_copy(&RDNA4R.coreDev, &_cb->_core, _vkCmd, &copyReq,
+                                gm_ds_scratch_alloc, &scratchCtx, &copyPlan)) {
+        if (copyPlan.valid && copyPlan.needs_staging) {
+            [_cb rdna4Fail:rdna4_err(65, @"unaligned depth/stencil buffer-to-texture scratch allocation failed")];
+        } else {
+            [_cb rdna4Fail:rdna4_err(65, @"buffer-to-texture copy failed")];
+        }
+        return;
     }
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
@@ -2386,9 +2423,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4Retain:db];
     [db rdna4NotePreEncodeWrite:YES optimalTex:NO];
     [_cb rdna4TouchManaged:db];
-    const RDNA4Fmt *f = rdna4_fmt(st->_pf);
-    uint32_t bpp = (f && f->bpp) ? f->bpp : 4u;
-    uint32_t bd = (f && f->blockDim) ? f->blockDim : 1u;
+    const RDNA4Fmt *f = st->_fmt ?: rdna4_fmt(st->_pf);
     {
         RDNA4Texture *sroot = st;
         while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
@@ -2408,23 +2443,44 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout srcLay = rdna4_use_layout(st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (isCompQ) rdna4_tex_to_compute(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     else rdna4_tex_to(_vkCmd, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const BOOL multiDepth = (st->_tt == MTLTextureType3D && size.depth > 1u);
-    VkBufferImageCopy bic = {
-        .bufferOffset = [db rdna4VkOffset] + (VkDeviceSize)doff,
-        .bufferRowLength = bpr ? (uint32_t)((bpr / bpp) * bd) : 0u,
-        .bufferImageHeight = (multiDepth && bpr && bpi) ? (uint32_t)((bpi / bpr) * bd) : 0u,
-        .imageSubresource = {
-            .aspectMask = gm_blit_aspect(f, options),
-            .mipLevel = (uint32_t)(level + st->_parentLevel),
-            .baseArrayLayer = (uint32_t)(slice + st->_parentSlice),
-            .layerCount = 1u,
-        },
-        .imageOffset = { (int32_t)origin.x, (int32_t)origin.y, (int32_t)origin.z },
-        .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+    const gm_buf_tex_copy_req_t copyReq = {
+        .dir              = GM_BUF_TEX_DIR_TEX_TO_BUF,
+        .buf              = [db vkBuffer],
+        .buf_vk_base      = (uint64_t)[db rdna4VkOffset],
+        .buf_mtl_off      = (uint64_t)doff,
+        .buf_mtl_len      = (uint64_t)db->_len,
+        .bytes_per_row    = (uint64_t)bpr,
+        .bytes_per_image  = (uint64_t)bpi,
+        .img              = st->_img,
+        .img_layout       = srcLay,
+        .vk_fmt           = f ? f->vk : VK_FORMAT_UNDEFINED,
+        .tex_mtl_fmt      = (uint32_t)st->_pf,
+        .fmt_bpp          = (f && f->bpp) ? f->bpp : 4u,
+        .block_dim        = (f && f->blockDim) ? f->blockDim : 1u,
+        .fmt_copy_aspect  = f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT,
+        .blit_options     = (uint32_t)options,
+        .is_depth_stencil = (rdna4_fmt_ds(st->_pf) != NULL || st->_pf == MTLPixelFormatX32_Stencil8),
+        .is_3d            = (st->_tt == MTLTextureType3D),
+        .mip_level        = (uint32_t)(level + st->_parentLevel),
+        .base_layer       = (uint32_t)(slice + st->_parentSlice),
+        .ox               = (int32_t)origin.x,
+        .oy               = (int32_t)origin.y,
+        .oz               = (int32_t)origin.z,
+        .ext_w            = (uint32_t)(size.width ?: 1u),
+        .ext_h            = (uint32_t)(size.height ?: 1u),
+        .ext_d            = (uint32_t)(size.depth ?: 1u),
     };
-    if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
-        [self rdna4EmitIntraBlitBarrierIfNeeded];
-        RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(_vkCmd, st->_img, srcLay, [db vkBuffer], 1u, &bic);
+    gm_buf_tex_copy_plan_t copyPlan;
+    gm_ds_scratch_ctx_t scratchCtx = { .dev = _dev, .cb = _cb };
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
+    if (!gm_buf_tex_record_copy(&RDNA4R.coreDev, &_cb->_core, _vkCmd, &copyReq,
+                                gm_ds_scratch_alloc, &scratchCtx, &copyPlan)) {
+        if (copyPlan.valid && copyPlan.needs_staging) {
+            [_cb rdna4Fail:rdna4_err(66, @"unaligned depth/stencil texture-to-buffer scratch allocation failed")];
+        } else {
+            [_cb rdna4Fail:rdna4_err(66, @"texture-to-buffer copy failed")];
+        }
+        return;
     }
     _blittedAny = YES;
     _transferWriteDirty = YES;

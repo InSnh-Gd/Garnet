@@ -25,8 +25,24 @@ int main(void) {
     /* Single-aspect copy mask required by VUID-VkBufferImageCopy-aspectMask-00212. */
     assert(d32s8->copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
     /* X32_Stencil8 (261) stencil-sampling views are permitted on Depth32Float_Stencil8. */
-    assert(gm_fmt_view_compatible(GM_PF_Depth32Float_Stencil8, 261u));
+    assert(gm_fmt_view_compatible(GM_PF_Depth32Float_Stencil8, GM_PF_X32_Stencil8));
     assert(!gm_fmt_view_compatible(GM_PF_Depth32Float_Stencil8, GM_PF_Depth32Float));
+
+    /* Aspect resolution and aspect-aware copy bpp for depth/stencil & X32_Stencil8 views. */
+    assert(gm_tex_blit_copy_aspect(GM_PF_Depth32Float_Stencil8, d32s8->copy_aspect, GM_BLIT_OPT_NONE) ==
+           VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_Depth32Float_Stencil8, d32s8->copy_aspect,
+                                   GM_BLIT_OPT_DEPTH_FROM_DEPTH_STENCIL) == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_Depth32Float_Stencil8, d32s8->copy_aspect,
+                                   GM_BLIT_OPT_STENCIL_FROM_DEPTH_STENCIL) == VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(gm_tex_blit_copy_aspect(GM_PF_X32_Stencil8, d32s8->copy_aspect, GM_BLIT_OPT_NONE) ==
+           VK_IMAGE_ASPECT_STENCIL_BIT);
+    assert(gm_tex_copy_bpp(d32s8->vk_fmt, d32s8->bytes_per_block, VK_IMAGE_ASPECT_STENCIL_BIT) == 1u);
+    assert(gm_tex_copy_bpp(d32s8->vk_fmt, d32s8->bytes_per_block, VK_IMAGE_ASPECT_DEPTH_BIT) == 4u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_S8_UINT, 1u, VK_IMAGE_ASPECT_STENCIL_BIT) == 1u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_D16_UNORM, 2u, VK_IMAGE_ASPECT_DEPTH_BIT) == 2u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_D32_SFLOAT, 4u, VK_IMAGE_ASPECT_DEPTH_BIT) == 4u);
+    assert(gm_tex_copy_bpp(VK_FORMAT_R8G8B8A8_UNORM, 4u, VK_IMAGE_ASPECT_COLOR_BIT) == 4u);
 
     /* Compare & stencil enum conversions. */
     assert(gm_depth_compare_op(0u) == VK_COMPARE_OP_NEVER);
