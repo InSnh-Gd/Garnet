@@ -2546,12 +2546,183 @@ public enum DiagnosticsManager {
         return .auxkc
     }
 
+    public static let maxExportArchiveBytes: Int = 200 * 1024 * 1024
+
+    private static let exportTrimTiers: [[(name: String, keepTail: Bool)]] = [
+        // Tier 1: streaming and rolling logs (preserve newest tail).
+        [
+            ("unified-logs-30m.txt", true),
+            ("boot-history-24h.txt", true),
+            ("kernel-logs-15m.txt", true),
+            ("dmesg.txt", true),
+            ("power-sleep.txt", true),
+            ("app-action-log.txt", true),
+            ("recovery.log", true),
+            ("recovery-complete.txt", true),
+            ("recovery.stdout", true),
+            ("recovery.stderr", true),
+            ("translate.stdout", true),
+            ("translate.stderr", true),
+            ("legacy-translate.stdout", true),
+            ("legacy-translate.stderr", true)
+        ],
+        // Tier 2: verbose snapshots and command dumps.
+        [
+            ("ioreg-accel-display.txt", false),
+            ("ioreg-pci.txt", false),
+            ("ioreg-garnet.txt", false),
+            ("ioreg-amfianchor.txt", false),
+            ("kmutil-showloaded.txt", false),
+            ("displays.txt", false),
+            ("processes.txt", false),
+            ("launchctl-com.garnet.native-translate.txt", false),
+            ("installed-MANIFEST.txt", false),
+            ("garnettest-log.txt", true),
+            ("garnettest-info.txt", false),
+            ("garnettest-counters.txt", false),
+            ("garnettest-metrics.txt", false),
+            ("garnettest-pipestat.txt", false),
+            ("garnettest-vramstat.txt", false),
+            ("garnettest-vcnctl-status.txt", false)
+        ],
+        // Tier 3: newest-first crash/hang/spin summaries.
+        [
+            ("diagnostic-reports.txt", false)
+        ]
+    ]
+
+    private static func regularFileSizes(in dir: URL, excluding: Set<String> = []) -> [String: Int] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return [:] }
+        var sizes: [String: Int] = [:]
+        for name in names where !excluding.contains(name) {
+            let url = dir.appendingPathComponent(name)
+            var st = stat()
+            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            sizes[name] = Int(st.st_size)
+        }
+        return sizes
+    }
+
+    private static func trimFileInPlace(at url: URL, maxBytes: Int, keepTail: Bool, budgetLimitBytes: Int) -> Int {
+        guard let data = try? Data(contentsOf: url) else { return 0 }
+        let currentSize = data.count
+        guard currentSize > maxBytes else { return currentSize }
+        if maxBytes <= 0 {
+            try? Data().write(to: url, options: .atomic)
+            return 0
+        }
+
+        let marker = keepTail
+            ? "[truncated to fit \(budgetLimitBytes)-byte export limit]\n"
+            : "\n[truncated to fit \(budgetLimitBytes)-byte export limit]\n"
+        let markerBytes = Array(marker.utf8)
+        let bytes = [UInt8](data)
+        var out: [UInt8] = []
+
+        if maxBytes <= markerBytes.count {
+            if keepTail {
+                var start = bytes.count - maxBytes
+                while start < bytes.count && (bytes[start] & 0xC0) == 0x80 {
+                    start += 1
+                }
+                out = Array(bytes[start...])
+            } else {
+                var end = maxBytes
+                while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+                    end -= 1
+                }
+                out = Array(bytes[..<end])
+            }
+        } else {
+            let payloadBudget = maxBytes - markerBytes.count
+            if keepTail {
+                var start = bytes.count - payloadBudget
+                while start < bytes.count && (bytes[start] & 0xC0) == 0x80 {
+                    start += 1
+                }
+                out.reserveCapacity(markerBytes.count + (bytes.count - start))
+                out.append(contentsOf: markerBytes)
+                out.append(contentsOf: bytes[start...])
+            } else {
+                var end = payloadBudget
+                while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+                    end -= 1
+                }
+                out.reserveCapacity(end + markerBytes.count)
+                out.append(contentsOf: bytes[..<end])
+                out.append(contentsOf: markerBytes)
+            }
+        }
+
+        try? Data(out).write(to: url, options: .atomic)
+        return out.count
+    }
+
+    private static func enforceExportSizeBudget(
+        stageDir: URL,
+        targetStagedBytes: Int,
+        maxArchiveBytes: Int
+    ) -> (enforced: Bool, stagedBytes: Int, trimmedFiles: [String]) {
+        var sizes = regularFileSizes(in: stageDir, excluding: ["capture-summary.txt"])
+        var total = sizes.values.reduce(0, +)
+        guard total > targetStagedBytes else {
+            return (false, total, [])
+        }
+
+        var trimmedSet: Set<String> = []
+        let pass1Floor = min(4096, max(256, targetStagedBytes / 16))
+        for minFloor in [pass1Floor, 0] {
+            guard total > targetStagedBytes else { break }
+            for tier in exportTrimTiers {
+                guard total > targetStagedBytes else { break }
+                let ordered = tier
+                    .compactMap { entry -> (name: String, keepTail: Bool, size: Int)? in
+                        guard let sz = sizes[entry.name], sz > minFloor else { return nil }
+                        return (entry.name, entry.keepTail, sz)
+                    }
+                    .sorted { a, b in
+                        if a.size != b.size { return a.size > b.size }
+                        return a.name < b.name
+                    }
+                for item in ordered {
+                    guard total > targetStagedBytes else { break }
+                    let excess = total - targetStagedBytes
+                    let maxShrink = item.size - minFloor
+                    guard maxShrink > 0 else { continue }
+                    let targetSize = item.size - min(excess, maxShrink)
+                    let url = stageDir.appendingPathComponent(item.name)
+                    let newSize = trimFileInPlace(
+                        at: url,
+                        maxBytes: targetSize,
+                        keepTail: item.keepTail,
+                        budgetLimitBytes: maxArchiveBytes
+                    )
+                    if newSize < item.size {
+                        total -= (item.size - newSize)
+                        sizes[item.name] = newSize
+                        trimmedSet.insert(item.name)
+                    }
+                }
+            }
+        }
+        return (true, total, trimmedSet.sorted())
+    }
+
     public static func exportSanitizedDiagnostics(
         toArchive archiveURL: URL,
         env: HostEnvironment,
         payloadURL: URL? = nil,
-        appActionLog: String? = nil
+        appActionLog: String? = nil,
+        maxArchiveBytes: Int = DiagnosticsManager.maxExportArchiveBytes
     ) throws -> URL {
+        guard maxArchiveBytes > 0 else {
+            throw NSError(
+                domain: "GarnetDiag",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid diagnostics archive size limit: \(maxArchiveBytes)"]
+            )
+        }
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-diag-\(UUID().uuidString)")
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
@@ -2828,12 +2999,55 @@ public enum DiagnosticsManager {
         }
 
         summaryLines.append("timeouts.count=\(timedOutCount)")
-        try sanitizeText(summaryLines.joined(separator: "\n") + "\n", context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
 
-        try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."], timeoutSeconds: 30)
-        if tarRes.exitCode != 0 {
-            throw NSError(domain: "GarnetDiag", code: Int(tarRes.exitCode), userInfo: [NSLocalizedDescriptionKey: "tar failed: \(tarRes.stderr)"])
+        var budgetEnforced = false
+        var trimmedFiles: Set<String> = []
+        func buildArchive(targetStagedBytes: Int) throws -> Int {
+            let budget = enforceExportSizeBudget(
+                stageDir: stageDir,
+                targetStagedBytes: targetStagedBytes,
+                maxArchiveBytes: maxArchiveBytes
+            )
+            if budget.enforced {
+                budgetEnforced = true
+                trimmedFiles.formUnion(budget.trimmedFiles)
+            }
+            var finalSummary = summaryLines
+            finalSummary.append("budget.max_bytes=\(maxArchiveBytes)")
+            finalSummary.append("budget.enforced=\(budgetEnforced)")
+            if !trimmedFiles.isEmpty {
+                finalSummary.append("budget.trimmed_files=\(trimmedFiles.sorted().joined(separator: ","))")
+            }
+            finalSummary.append("budget.staged_bytes=\(budget.stagedBytes)")
+            try sanitizeText(finalSummary.joined(separator: "\n") + "\n", context: redactionCtx)
+                .data(using: .utf8)?
+                .write(to: stageDir.appendingPathComponent("capture-summary.txt"))
+
+            try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."], timeoutSeconds: 30)
+            if tarRes.exitCode != 0 {
+                throw NSError(domain: "GarnetDiag", code: Int(tarRes.exitCode), userInfo: [NSLocalizedDescriptionKey: "tar failed: \(tarRes.stderr)"])
+            }
+            let attrs = try fm.attributesOfItem(atPath: archiveURL.path)
+            return (attrs[.size] as? NSNumber)?.intValue ?? 0
+        }
+
+        let summaryReserve = sanitizeText(summaryLines.joined(separator: "\n"), context: redactionCtx).utf8.count + 512
+        var targetStagedBytes = max(0, maxArchiveBytes - summaryReserve)
+        var archiveBytes = try buildArchive(targetStagedBytes: targetStagedBytes)
+        for _ in 0..<2 where archiveBytes > maxArchiveBytes {
+            let overshoot = archiveBytes - maxArchiveBytes
+            let currentStaged = regularFileSizes(in: stageDir, excluding: ["capture-summary.txt"]).values.reduce(0, +)
+            targetStagedBytes = max(0, currentStaged - overshoot - 4096)
+            archiveBytes = try buildArchive(targetStagedBytes: targetStagedBytes)
+        }
+        if archiveBytes > maxArchiveBytes {
+            try? fm.removeItem(at: archiveURL)
+            throw NSError(
+                domain: "GarnetDiag",
+                code: 27,
+                userInfo: [NSLocalizedDescriptionKey: "Diagnostics archive exceeds \(maxArchiveBytes)-byte limit (\(archiveBytes) bytes)."]
+            )
         }
         return archiveURL
     }
