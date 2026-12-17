@@ -489,6 +489,7 @@ static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
     if (has_ios_handoff) return true;
     if (has_unsubmitted_event_segments || has_sched_handlers) return true;
     if (has_ioaccel_writes && !ioaccel_shared_writes_published) return true;
+    if (has_non_ioaccel_ios_write && !allow_ws_async_sched) return true;
     const bool only_ioaccel_published =
         ioaccel_shared_writes_published && !has_non_ioaccel_ios_write;
     if (only_ioaccel_published) return false;
