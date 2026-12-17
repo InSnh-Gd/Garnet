@@ -185,12 +185,13 @@ public:
                (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
     }
     bool     wsaaDeferredAtomic() const {
-        return (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) &&
-               (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
-               (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
-    }
-    void     clearWsaaDeferAtomicOnWatchdog() {
-        __atomic_store_n(&fWsaaDeferAtomic, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) == 0u ||
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        return (__atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) ||
+               garnet_primary_fb_wsaa_deferred();
     }
     void     resetWsaaDeferForWsClose();
     void     onHardwareVbl(uint32_t otg);

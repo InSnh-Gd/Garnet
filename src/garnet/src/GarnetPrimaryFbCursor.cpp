@@ -667,7 +667,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     if (__atomic_load_n(&fTransformAtomic, __ATOMIC_ACQUIRE) != rdna4fbprimary::kRotate0) {
         IOLockLock(fCursorLock);
         if (fCursorVisible) {
-            if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+            if (wsaaDeferredAtomic()) {
                 fCursorVisible = false;
             } else {
                 disableCursorLocked(nullptr);
@@ -690,7 +690,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
     if (preAction == rdna4fbprimary::CursorRequestAction::RejectUnsupported ||
         !fCursorStage || !fCursorPacked) {
         if (transform != rdna4fbprimary::kRotate0 && fCursorVisible) {
-            if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+            if (wsaaDeferredAtomic()) {
                 fCursorVisible = false;
             } else {
                 disableCursorLocked(drv);
@@ -740,7 +740,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
         fCursorPackedScaledW = 0u;
         fCursorPackedScaledH = 0u;
         fDpmsSavedCursorVisible = false;
-        if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+        if (wsaaDeferredAtomic()) {
             fCursorVisible = false;
             fCursorNeedsProgram = true;
         } else {
@@ -759,7 +759,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
 
     // Match Apple's native WSAA Defer semantics: stage the converted image but defer VRAM
     // upload and HW programming until the WSAA transaction exits Defer.
-    if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+    if (wsaaDeferredAtomic()) {
         fCursorNeedsProgram  = true;
         fCursorPackedTimingW = 0u;
         fCursorPackedTimingH = 0u;
@@ -793,7 +793,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
         fCursorDpmsSuspended || (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u));
     if (postAction == rdna4fbprimary::CursorRequestAction::RejectUnsupported) {
         if (fCursorVisible) {
-            if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+            if (wsaaDeferredAtomic()) {
                 fCursorVisible = false;
             } else {
                 disableCursorLocked(drv);
@@ -838,7 +838,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
         ready, stopping, transform, dpmsBlanked);
     if (action == rdna4fbprimary::CursorRequestAction::RejectUnsupported) {
         if (transform != rdna4fbprimary::kRotate0 && fCursorVisible) {
-            if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+            if (wsaaDeferredAtomic()) {
                 fCursorVisible = false;
             } else {
                 disableCursorLocked(nullptr);
@@ -863,7 +863,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
 
     fCursorVisible = visible;
     fDpmsSavedCursorVisible = visible;
-    if (__atomic_load_n(&fWsaaDeferAtomic, __ATOMIC_ACQUIRE) != 0u) {
+    if (wsaaDeferredAtomic()) {
         fCursorNeedsProgram = true;
         IOLockUnlock(fCursorLock);
         return kIOReturnSuccess;

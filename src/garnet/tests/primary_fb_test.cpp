@@ -2795,6 +2795,47 @@ int main() {
 		expect(wsaa_defer_expired(true, 1000ull, 1000ull + kWsaaDeferMaxHoldNs + 500000000ull),
 		       "wsaa_defer_expired triggers past 5s deadline");
 
+		// Lock-free WsaaDeferMirror state machine: single-word timestamp, non-extending
+		// re-entry, one-shot CAS expiration, zero-stamp clamping, and clean reset.
+		{
+			WsaaDeferMirror mirror {};
+			bool expired = true;
+			uint64_t elapsedMs = 99ull;
+			expect(!mirror.active() && !mirror.queryAndEnforceWatchdog(1000ull, &expired, &elapsedMs) &&
+			       !expired && elapsedMs == 0ull,
+			       "WsaaDeferMirror starts inactive with zero watchdog expiry");
+
+			const uint64_t t0 = 1000000000ull;
+			mirror.set(true, t0);
+			mirror.set(true, t0 + 3000000000ull); // repeated Defer transitions must not extend deadline
+			expect(mirror.active() &&
+			       mirror.queryAndEnforceWatchdog(t0 + kWsaaDeferMaxHoldNs - 1ull, &expired, &elapsedMs) &&
+			       !expired,
+			       "WsaaDeferMirror stays active up to original deadline without extension");
+			expect(!mirror.queryAndEnforceWatchdog(t0 + kWsaaDeferMaxHoldNs + 250000000ull, &expired, &elapsedMs) &&
+			       expired && elapsedMs == 5250ull && !mirror.active(),
+			       "WsaaDeferMirror clears once via CAS at watchdog expiry and reports elapsed ms");
+			expect(!mirror.queryAndEnforceWatchdog(t0 + kWsaaDeferMaxHoldNs + 500000000ull, &expired, &elapsedMs) &&
+			       !expired && elapsedMs == 0ull,
+			       "WsaaDeferMirror subsequent query after CAS clear does not re-fire expiry");
+
+			// Zero entry timestamp clamps to 1ns so watchdog remains armed.
+			mirror.set(true, 0ull);
+			expect(mirror.active() &&
+			       mirror.queryAndEnforceWatchdog(kWsaaDeferMaxHoldNs, &expired, &elapsedMs) && !expired,
+			       "WsaaDeferMirror clamps zero uptime stamp to 1ns");
+			expect(!mirror.queryAndEnforceWatchdog(kWsaaDeferMaxHoldNs + 1ull, &expired, &elapsedMs) &&
+			       expired && !mirror.active(),
+			       "WsaaDeferMirror zero-stamp entry still expires at 5s deadline");
+
+			// Explicit exit / clear releases immediately before deadline.
+			mirror.set(true, t0);
+			mirror.set(false, 0ull);
+			expect(!mirror.active() && !mirror.queryAndEnforceWatchdog(t0 + 1000ull, &expired, &elapsedMs) &&
+			       !expired,
+			       "WsaaDeferMirror set(false) clears active state immediately");
+		}
+
 		// DP blanked SDR<->HDR10 routing via classify_primary_modeset(hdrReqChanged, isDp).
 		expect(classify_primary_modeset(true, false, false, false, false, true,
 		                                /*hdrReqChanged=*/false, /*isDp=*/true) ==

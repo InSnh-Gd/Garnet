@@ -2352,6 +2352,51 @@ constexpr bool wsaa_defer_expired(bool deferred, uint64_t enterNs, uint64_t nowN
     return deferred && enterNs != 0ull && nowNs >= enterNs && (nowNs - enterNs) >= maxHoldNs;
 }
 
+// Lock-free WSAA Defer mirror evaluated under disp_pipe_lock / ScopedOtgUpdateLock
+// without IOService retain/release. Encodes active state and monotonic entry timestamp
+// in one 64-bit word (0 = inactive) so CAS expiration cannot clobber a newer epoch.
+struct WsaaDeferMirror {
+    alignas(8) volatile uint64_t startNs { 0ull };
+
+    void set(bool deferred, uint64_t nowNs) {
+        if (!deferred) {
+            __atomic_store_n(&startNs, 0ull, __ATOMIC_RELEASE);
+            return;
+        }
+        const uint64_t stamp = (nowNs != 0ull) ? nowNs : 1ull;
+        uint64_t expected = 0ull;
+        (void)__atomic_compare_exchange_n(&startNs, &expected, stamp,
+                                          false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
+    void clear() {
+        __atomic_store_n(&startNs, 0ull, __ATOMIC_RELEASE);
+    }
+
+    bool active() const {
+        return __atomic_load_n(&startNs, __ATOMIC_ACQUIRE) != 0ull;
+    }
+
+    bool queryAndEnforceWatchdog(uint64_t nowNs, bool *expiredOut = nullptr,
+                                 uint64_t *elapsedMsOut = nullptr,
+                                 uint64_t maxHoldNs = kWsaaDeferMaxHoldNs) {
+        if (expiredOut) *expiredOut = false;
+        if (elapsedMsOut) *elapsedMsOut = 0ull;
+        const uint64_t enterNs = __atomic_load_n(&startNs, __ATOMIC_ACQUIRE);
+        if (enterNs == 0ull) return false;
+        if (!wsaa_defer_expired(true, enterNs, nowNs, maxHoldNs)) return true;
+
+        uint64_t expected = enterNs;
+        if (__atomic_compare_exchange_n(&startNs, &expected, 0ull,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (expiredOut) *expiredOut = true;
+            if (elapsedMsOut) *elapsedMsOut = (nowNs - enterNs) / 1000000ull;
+            return false;
+        }
+        return (expected != 0ull) && !wsaa_defer_expired(true, expected, nowNs, maxHoldNs);
+    }
+};
+
 constexpr bool gamma_should_noop_success(bool hdrActive, uint32_t wsaaState) {
     return hdrActive || wsaa_state_is_defer(wsaaState);
 }

@@ -1373,6 +1373,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
 
     __atomic_store_n(&fSystemSleeping, 1u, __ATOMIC_RELEASE);
     garnet_primary_fb_block_system_transitions(true);
+    setWsaaDeferAtomic(false);
     drainSystemTransitions();
     disarmFams2ForSleep(driver);
 
@@ -1775,6 +1776,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
     (void)specifier;
     __atomic_store_n(&fSystemSleeping, 1u, __ATOMIC_RELEASE);
     garnet_primary_fb_block_system_transitions(true);
+    setWsaaDeferAtomic(false);
 
     GarnetDriver *drv = knownDriver ? knownDriver : retainOwnerDriver();
     const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
