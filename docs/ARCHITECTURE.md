@@ -133,14 +133,14 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | --- | --- | --- |
 | Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
 | Power and clocks | `garnet-gfx-cg`, `garnet-gfxoff`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw`, `garnet-s3` | `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-runpm=1` |
-| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
+| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-dcc`, `garnet-dcc-scanout`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
 
 ### Canonical `GARNET_*` runtime environment variables
 
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
 | Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
-| Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
+| Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`), `GARNET_DCC_SCANOUT` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
 | FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
 
 ## Hot-path call maps and symptom routing
@@ -155,7 +155,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 ### Display, scanout, HDR10, and multi-display
 
-- Call path: `WindowServer` -> `GarnetMetal` (`garnet_textures.m`, `garnet_surface.m`, `core/gm_surface_display.c`) rendering directly into `ioaccel_vram` (`GarnetSharedVramBo`) -> `IOAccelDisplayPipe` (`src/garnet/src/amd/native_disp.cpp`, `native_disp_flow.h`) -> `dcn_display_pipe.cpp` and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c` (with native `FP16` `'RGhA'` + hardware ST.2084 PQ OETF for HDR10).
+- Call path: `WindowServer` -> `GarnetMetal` (`garnet_textures.m`, `garnet_surface.m`, `core/gm_surface_display.c`) rendering directly into `ioaccel_vram` (`GarnetSharedVramBo`, GFX12 `SW_64KB_2D` tiled VRAM with Inline DCC `PTE.DCC` mapped on MMHUB VMID 15 and DML 2.1 MCACHE allocation) -> `IOAccelDisplayPipe` (`src/garnet/src/amd/native_disp.cpp`, `native_disp_flow.h`) -> `dcn_display_pipe.cpp` and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c` (with native `FP16` `'RGhA'` + hardware ST.2084 PQ OETF for HDR10).
 - Multi-display and DisplayPipe (up to 4 displays across 4 OTGs): `dcn41_hdmi_auto.cpp`, `GarnetDisplayNub.cpp`, and `GarnetAccelLink.cpp` (`disp_hook`) coordinate persistent secondary slots, multi-display hotplug bring-up, and `GarnetDisplayFramebuffer` handoff.
 - Checks: `Garnet,DisplayActive`, `Garnet,MultiDisplayState`, `Garnet,MultiDisplayActiveCount`, `Garnet,MultiDisplaySlotCount`, and `Garnet,DisplayPeerLastRefusal`.
 

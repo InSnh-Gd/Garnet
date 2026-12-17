@@ -15,7 +15,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | 模块 | 核心能力（`v0.2.7b2`） |
 | --- | --- |
 | 显示与音频 | 最高 4 屏 DisplayPort（含 DP 2.0/2.1 UHBR 与被动 DP++ 转接器）与默认开启的 HDMI 2.1 FRL + DSC（及 TMDS YCbCr 4:2:0）输出，支持至 4K@160Hz、10 位 SDR 与原生 HDR10、5 档 HiDPI、主副屏硬件光标、系统设置与命令行旋转、FreeSync VRR、DDC/CI 亮度调节，以及独立 `GarnetHDAU.kext` 音频。 |
-| 图形与游戏 | 原生 Metal 2、3、4（含硬件光追与零拷贝显存扫描输出）；基于 Metal 的 OpenGL 4.1（可选 Zink OpenGL 4.6）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；FSR 3.1.6 MetalFX 超分与可选 AFMF/WMMA 帧生成。 |
+| 图形与游戏 | 原生 Metal 2、3、4（含硬件光追、GFX12 Inline DCC 显存压缩与零拷贝平铺显存扫描输出）；基于 Metal 的 OpenGL 4.1（可选 Zink OpenGL 4.6）；RADV 原生 Vulkan 1.4；OpenCL 3.0 ICD；FSR 3.1.6 MetalFX 超分与可选 AFMF/WMMA 帧生成。 |
 | AI 与计算 | Apple MLX 的 FP16/BF16 RDNA 4 WMMA 矩阵加速、Metal 4 `matmul2d` WMMA（`FP16`/`BF16`/`INT8`/`UINT8`）、MPS、Core ML、每会话 MES 12.1 用户态队列，以及 Full-BAR 显存直接驻留。 |
 | 硬件视频 | 基于 VCN 5.0 与 JPEG 5.0 的统一 Vulkan Video 后端，覆盖 VideoToolbox、MediaExtension 与 AppleGVA 的硬解（H.264、10 位 HEVC/HEIC、AV1、VP9、JPEG）及硬编（H.264、含 B 帧 HEVC、AV1）。 |
 | 电源、传感器与风扇 | FAMS2 v2.1 动态调频与节能、活动监视器 GPU 统计、可选 `SMCGarnetGPU.kext` VirtualSMC 传感器（Stats、iStat Menus）、5 点自定义风扇曲线、Zero-RPM 控制与 GPU 功耗墙（PPT）调节。 |
@@ -27,12 +27,13 @@ Garnet 直接驱动 DCN 4.01 显示引擎，支持最多 4 路 DisplayPort 与 H
 
 * 链路与高刷新率：支持 DisplayPort 1.4/2.0/2.1（HBR3、UHBR）以及默认开启的 HDMI 2.1 FRL + DSC，最高支持 4K@160Hz。线材或显示器无法稳定握持满速时自动降级到更低链路速率或 TMDS。
 * 色彩与 HDR：支持带抖动的 10 位 SDR、DisplayPort 原生及 HiDPI 缩放分辨率下的 HDR10（PQ 与 BT.2020），并在 HDMI 显示器上保留原生颜色描述文件。
-* 多屏与桌面响应：桌面走 `GarnetDisplayPipe` 全链路零拷贝显存扫描输出，主屏与副屏均支持硬件光标、90°/180°/270° 旋转，以及 FreeSync 可变刷新率（默认待命，在 macOS 系统设置中开启后生效）。
+* 多屏与桌面响应：桌面走 `GarnetDisplayPipe` 的 GFX12 `SW_64KB_2D` 零拷贝平铺显存扫描输出，并默认启用 Inline DCC 显存压缩（经独立 MMHUB VMID 15 `PTE.DCC` 页表映射与 DML 2.1 MCACHE 分配，覆盖主屏、副屏与 2:1 ODM 双管线）；主屏与副屏均支持硬件光标、90°/180°/270° 旋转，以及 FreeSync 可变刷新率（默认待命，在 macOS 系统设置中开启后生效）。
 * 亮度与显示音频：主副屏均支持在系统设置与控制中心直接进行 DDC/CI 亮度调节；DisplayPort/HDMI 音频由独立的 `GarnetHDAU.kext` 与 `GarnetDisplayAudio.driver` 提供。
 
 ### 图形、游戏与超分
 
 * Metal 2、3、4：`GarnetMetal.bundle` 基于 Mesa RADV 与 `libgarnetxlate` 直接在显卡上承载 WindowServer 与 Metal 应用，支持硬件光线追踪（多级加速结构、光线查询与动态模糊）、Raster Order Groups、Argument Buffers、Indirect Command Buffers、Metal Heaps、Safari/WebKit 沙盒 WebGL，以及按应用区分的性能配置与排除列表。
+* Inline DCC 显存压缩：默认开启 RDNA 4（GFX12）硬件无损增量色彩压缩（`PTE.DCC`，无需独立元数据缓冲区），覆盖 GPU 渲染目标、显存纹理及 DCN 4.01 零拷贝显示扫描输出（`SW_64KB_2D`，支持 4-BPP SDR/10 位及 8-BPP FP16 HDR10），降低桌面合成与 3D 渲染的显存带宽占用（`garnet-dcc=0` 全局关闭，`garnet-dcc-scanout=0` 仅关闭显示扫描压缩）。
 * OpenGL、Vulkan 与 OpenCL：默认通过 Metal 承载硬件 OpenGL 4.1（`AppleMetalOpenGLRenderer`）；另提供可选的 Zink OpenGL 4.6 / GLES 3.2（含 Minecraft 启动参数集成）、RADV 原生 Vulkan 1.4（`VK_EXT_metal_surface`，带 Steam 与 CrossOver/Wine WSI 集成）以及独立的 OpenCL 3.0 ICD。
 * MetalFX 与帧生成：`MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX` 基于内置 AMD FidelityFX FSR 3.1.6 计算管线运行；同时支持可选的 AFMF / WMMA 帧生成以及外部 FSR 4 提供商插件接口。
 
@@ -148,6 +149,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 | `garnet-hdmi-frl=0` | 关闭 HDMI 2.1 FRL，强制退回传统 HDMI TMDS 模式。 |
 | `garnet-multi-display=0` | 关闭自动副屏 DisplayPort/HDMI 点亮（仅保留主屏）。 |
 | `garnet-hdr10=0`、`garnet-vrr=0`、`garnet-hwcursor=0` | 分别关闭 HDR10、FreeSync VRR 或硬件光标，用于问题排查。 |
+| `garnet-dcc=0`、`garnet-dcc-scanout=0` | 全局关闭默认开启的 GFX12 Inline DCC 显存压缩，或仅关闭显示扫描输出侧 DCC 压缩。 |
 | `garnet-gva=0`、`garnet-vt=0` | 关闭 AppleGVA 或 VideoToolbox 硬件视频（保留 Intel 核显使用 Quick Sync 时常用）。 |
 | `garnet-gfxoff=0` | 关闭默认开启的运行时 GFXOFF 空闲节能。 |
 | `garnet-s3=0` | 关闭默认开启的 ACPI S3 深度休眠，恢复系统休眠阻止。 |

@@ -15,7 +15,7 @@ Garnet is an open-source macOS 26 graphics, display, compute, audio, and video d
 | Area | Capabilities (`v0.2.7b2`) |
 | --- | --- |
 | Display and audio | Up to 4 displays over DisplayPort (including DP 2.0/2.1 UHBR and passive DP++ adapters) and HDMI (default-on HDMI 2.1 FRL with DSC and TMDS YCbCr 4:2:0), up to 4K@160Hz, 10-bit SDR and native HDR10, 5-tile HiDPI, primary and secondary hardware cursors, System Settings and CLI rotation, FreeSync VRR, DDC/CI brightness, and standalone `GarnetHDAU.kext` audio. |
-| Graphics and gaming | Native Metal 2, 3, and 4 with hardware ray tracing and zero-copy VRAM scanout; hardware OpenGL 4.1 on Metal (plus optional Zink OpenGL 4.6); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; MetalFX upscaling (FSR 3.1.6) and optional AFMF/WMMA frame generation. |
+| Graphics and gaming | Native Metal 2, 3, and 4 with hardware ray tracing, GFX12 Inline DCC VRAM compression, and zero-copy tiled VRAM scanout; hardware OpenGL 4.1 on Metal (plus optional Zink OpenGL 4.6); native Vulkan 1.4 via RADV; OpenCL 3.0 ICD; MetalFX upscaling (FSR 3.1.6) and optional AFMF/WMMA frame generation. |
 | AI and compute | Apple MLX FP16 and BF16 matrix math on RDNA 4 WMMA units, Metal 4 `matmul2d` WMMA (`FP16`/`BF16`/`INT8`/`UINT8`), MPS, Core ML, per-session MES 12.1 user-mode queues, and Full-BAR VRAM residency. |
 | Hardware video | Unified Vulkan Video backend on VCN 5.0 and JPEG 5.0 for decode (H.264, 10-bit HEVC/HEIC, AV1, VP9, JPEG) and encode (H.264, HEVC with B-frames, AV1) across VideoToolbox, MediaExtension, and AppleGVA. |
 | Power, sensors, and fans | Dynamic DPM clocks with FAMS2 v2.1, Activity Monitor GPU stats, optional `SMCGarnetGPU.kext` VirtualSMC telemetry (Stats, iStat Menus), 5-point custom fan curve, Zero-RPM control, and GPU power limit offset. |
@@ -27,12 +27,13 @@ Garnet programs the DCN 4.01 display engine directly for up to four displays acr
 
 * Link protocols and high refresh: DisplayPort 1.4/2.0/2.1 (HBR3 and UHBR) and default-on HDMI 2.1 FRL with DSC up to 4K@160Hz. If a cable or monitor cannot hold full speed, Garnet drops to a lower link rate or TMDS automatically.
 * Color and HDR: 10-bit SDR with dithering, native DisplayPort HDR10 (PQ and BT.2020) across both native and scaled HiDPI resolutions, and native color profile preservation on HDMI monitors.
-* Multi-display and desktop responsiveness: zero-copy VRAM scanout through `GarnetDisplayPipe`, hardware cursors on primary and secondary displays, 90/180/270-degree display rotation, and FreeSync VRR (kept in standby until enabled in macOS System Settings).
+* Multi-display and desktop responsiveness: zero-copy GFX12 `SW_64KB_2D` tiled VRAM scanout with Inline DCC compression through `GarnetDisplayPipe` (using dedicated MMHUB VMID 15 `PTE.DCC` mappings and DML 2.1 MCACHE allocation across primary, secondary, and 2:1 ODM pipes), hardware cursors on primary and secondary displays, 90/180/270-degree display rotation, and FreeSync VRR (kept in standby until enabled in macOS System Settings).
 * Brightness and audio: native DDC/CI brightness control from System Settings and Control Center on primary and secondary monitors, plus DisplayPort and HDMI audio through standalone `GarnetHDAU.kext` and `GarnetDisplayAudio.driver`.
 
 ### Graphics, gaming, and upscaling
 
 * Metal 2, 3, and 4: `GarnetMetal.bundle` runs WindowServer and Metal applications directly on the GPU over Mesa RADV and `libgarnetxlate`. Supported features include hardware ray tracing (multi-level acceleration structures, ray queries, motion blur), Raster Order Groups, argument buffers, indirect command buffers, Metal heaps, Safari/WebKit sandboxed WebGL, and per-app performance profiles and denylists.
+* Inline DCC VRAM compression: RDNA 4 (GFX12) lossless delta color compression (`PTE.DCC`, with no separate metadata surface) is on by default for GPU render targets, VRAM textures, and DCN 4.01 zero-copy display scanout (`SW_64KB_2D`, 4-BPP SDR/10-bit and 8-BPP FP16 HDR10), lowering VRAM bandwidth load in both desktop compositing and 3D workloads (`garnet-dcc=0` disables GPU DCC; `garnet-dcc-scanout=0` disables scanout DCC only).
 * OpenGL, Vulkan, and OpenCL: macOS OpenGL 4.1 runs on Metal (`AppleMetalOpenGLRenderer`) by default. Optional Zink OpenGL 4.6 / GLES 3.2 (with Minecraft launcher helpers), direct Vulkan 1.4 through RADV (`VK_EXT_metal_surface`, plus Steam and CrossOver/Wine WSI integration), and a standalone OpenCL 3.0 ICD are included.
 * MetalFX and frame generation: `MTLFXSpatialScaler`, `MTLFXTemporalScaler`, `MTLFXFrameInterpolator`, and `MTL4FX` run on bundled AMD FidelityFX FSR 3.1.6 compute passes. Optional AFMF and WMMA frame generation and an external FSR 4 provider plugin interface are also supported.
 
@@ -148,6 +149,7 @@ Re-lock Full SIP (`0x00000000`) from `Garnet.app` afterward if you want Full SIP
 | `garnet-hdmi-frl=0` | Disable HDMI 2.1 FRL and force legacy HDMI TMDS mode. |
 | `garnet-multi-display=0` | Disable automatic secondary DisplayPort/HDMI bring-up (primary display only). |
 | `garnet-hdr10=0`, `garnet-vrr=0`, `garnet-hwcursor=0` | Individually disable HDR10, FreeSync VRR, or hardware cursors for triage. |
+| `garnet-dcc=0`, `garnet-dcc-scanout=0` | Disable default-ON GFX12 Inline DCC VRAM compression globally or for display scanout only. |
 | `garnet-gva=0`, `garnet-vt=0` | Disable AppleGVA or VideoToolbox hardware video (useful when keeping an Intel iGPU for Quick Sync). |
 | `garnet-gfxoff=0` | Disable default-ON runtime GFXOFF idle GPU power gating. |
 | `garnet-s3=0` | Disable default-ON ACPI S3 deep sleep and restore the system sleep veto. |
