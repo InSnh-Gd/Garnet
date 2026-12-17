@@ -1624,7 +1624,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     [self rdna4Retain:event];
     RDNA4CommandSegment *seg = [self rdna4EnsureEventSegment];
     [seg->signals addObject:@[ event, @(value) ]];
-    gm_hazard_on_barrier(&_hazard);
+    _pendingIndirectBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard, true);
     if (![self rdna4SealCurrentEventSegment]) return;
     _curSegment = [RDNA4CommandSegment new];
     [_eventSegments addObject:_curSegment];
@@ -1656,7 +1657,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
     uint64_t timeoutNs = (timeoutMs > 0u) ? ((uint64_t)timeoutMs * UINT64_C(1000000)) : UINT64_C(5000000000);
     [seg->waits addObject:@[ event, @(value), @(timeoutNs) ]];
-    gm_hazard_on_barrier(&_hazard);
+    _pendingIndirectBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard, true);
     if (rdna4_event_is_shared(event)) _followsSharedWait = YES;
 }
 
@@ -4363,8 +4365,9 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     if (emitBarrier && _vk != VK_NULL_HANDLE) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
+        _pendingIndirectBarrierMask = 0u;
+        gm_hazard_on_barrier(&_hazard, true);
     }
-    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4UpdateFence:(id<MTLFence>)fence {
     [self rdna4UpdateFence:fence emitBarrier:YES];
@@ -4389,8 +4392,9 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     if (emitBarrier && _vk != VK_NULL_HANDLE) {
         rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
         _pendingBarrierMask = 0u;
+        _pendingIndirectBarrierMask = 0u;
+        gm_hazard_on_barrier(&_hazard, true);
     }
-    gm_hazard_on_barrier(&_hazard);
 }
 - (void)rdna4WaitForFence:(id<MTLFence>)fence {
     [self rdna4WaitForFence:fence emitBarrier:YES];
@@ -4808,6 +4812,10 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
 
 - (void)rdna4NotePendingBarrier:(uint32_t)dirtyMask {
     _pendingBarrierMask |= dirtyMask;
+    _pendingIndirectBarrierMask |= dirtyMask;
+    if ((dirtyMask & ~GARNET_SEG_DIRTY_COMPUTE) != 0u) {
+        gm_hazard_mark_indirect_saturated(&_hazard);
+    }
 }
 
 static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPipelineStageFlags dstStage,
@@ -4869,6 +4877,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                                &_hicSyncedGen, &_hicSyncedCompute);
     uint32_t dirty = _pendingBarrierMask;
     if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
+    if (indirect) dirty |= _pendingIndirectBarrierMask;
     if (forceCompute) dirty |= GARNET_SEG_DIRTY_COMPUTE;
     if (!dirty) return;
     VkBuffer vkIndBuf = VK_NULL_HANDLE;
@@ -4888,8 +4897,12 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                                _core.uses_compute_queue ? true : false,
                                indirect ? true : false,
                                vkIndBuf, vkIndOff, vkIndSz);
+    const bool coversIndirectGlobal = (indirect && (vkIndBuf == VK_NULL_HANDLE || vkIndSz == 0ull));
     _pendingBarrierMask &= ~dirty;
-    gm_hazard_on_barrier(&_hazard);
+    if (coversIndirectGlobal) {
+        _pendingIndirectBarrierMask = 0u;
+    }
+    gm_hazard_on_barrier(&_hazard, coversIndirectGlobal);
 }
 
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
@@ -4916,36 +4929,41 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
-    gm_hazard_on_barrier(&_hazard);
+    gm_hazard_on_barrier(&_hazard, false);
 }
 
 - (void)rdna4FlushPendingBarrierForGraphics {
     if (_vk == VK_NULL_HANDLE) return;
     gm_cb_sync_hic_host_writes(_vk, NO, &_hicSyncedGen, &_hicSyncedCompute);
-    if (!_pendingBarrierMask) return;
+    uint32_t dirty = _pendingBarrierMask | _pendingIndirectBarrierMask;
+    if (!dirty) return;
     gm_cb_emit_pending_barrier(
-        _vk, _pendingBarrierMask,
+        _vk, dirty,
         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         NO);
     _pendingBarrierMask = 0u;
-    gm_hazard_on_barrier(&_hazard);
+    _pendingIndirectBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard, true);
 }
 
 - (void)rdna4FlushPendingBarrierForAll {
     if (_vk == VK_NULL_HANDLE) return;
     gm_cb_sync_hic_host_writes(_vk, _core.uses_compute_queue ? YES : NO,
                                &_hicSyncedGen, &_hicSyncedCompute);
-    if (!_pendingBarrierMask) return;
+    uint32_t dirty = _pendingBarrierMask | _pendingIndirectBarrierMask;
+    if (!dirty) return;
     gm_cb_emit_pending_barrier(
-        _vk, _pendingBarrierMask,
+        _vk, dirty,
         _core.uses_compute_queue
-            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
             : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         _core.uses_compute_queue ? YES : NO);
     _pendingBarrierMask = 0u;
-    gm_hazard_on_barrier(&_hazard);
+    _pendingIndirectBarrierMask = 0u;
+    gm_hazard_on_barrier(&_hazard, true);
 }
 
 - (id)rdna4TrackFXEncoder:(id)encoder {

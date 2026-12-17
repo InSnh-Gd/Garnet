@@ -250,6 +250,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     RDNA4Buffer *_logRingBuf;
     uint64_t _logBufferAddr;
     uint32_t _pendingBarrierMask;
+    uint32_t _pendingIndirectBarrierMask;
     BOOL _hasWork;
 }
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q;

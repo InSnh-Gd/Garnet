@@ -41,6 +41,7 @@ typedef struct {
     uint8_t  heap_mode;       /* Owning heap GM_HAZARD_{DEFAULT,UNTRACKED,TRACKED} */
     bool     is_write;        /* True if shader/op may write; false for read-only */
     bool     aliasable;       /* True if makeAliasable was called on a heap resource */
+    bool     is_indirect;     /* True if read by DRAW_INDIRECT (indirect dispatch buffer) */
 } gm_hazard_access_t;
 
 /* Complete access set for a single compute dispatch. */
@@ -49,22 +50,26 @@ typedef struct {
     uint32_t                  count;
     bool                      wild_read;  /* May read arbitrary tracked memory (e.g., BDA/argbuf/indirect) */
     bool                      wild_write; /* May write arbitrary tracked memory (e.g., BDA/argbuf/ICB/no plan) */
+    bool                      indirect;   /* True for indirect compute dispatch or compute ICB execution */
 } gm_hazard_dispatch_t;
 
-/* Open-addressed per-resource generation marks: marks[res_id] = [read_gen, write_gen]. */
+/* Open-addressed per-resource generation marks: marks[res_id] = [read_gen, write_gen, indirect_write_gen]. */
 typedef struct {
     uint64_t res_id;
     uint64_t read_gen;
     uint64_t write_gen;
+    uint64_t indirect_write_gen; /* Independent epoch for DRAW_INDIRECT visibility */
 } gm_hazard_res_mark_t;
 
 /* Open-addressed per-heap generation marks for MTLHeap aliasing. */
 typedef struct {
     uint64_t heap_id;
-    uint64_t any_read_gen;    /* Any tracked read on this heap in gen */
-    uint64_t any_write_gen;   /* Any tracked write on this heap in gen */
-    uint64_t wild_read_gen;   /* Aliasable or whole-heap read on this heap in gen */
-    uint64_t wild_write_gen;  /* Aliasable or whole-heap write on this heap in gen */
+    uint64_t any_read_gen;            /* Any tracked read on this heap in gen */
+    uint64_t any_write_gen;           /* Any tracked write on this heap in gen */
+    uint64_t wild_read_gen;           /* Aliasable or whole-heap read on this heap in gen */
+    uint64_t wild_write_gen;          /* Aliasable or whole-heap write on this heap in gen */
+    uint64_t indirect_any_write_gen;  /* Any tracked write on this heap in indirect_gen */
+    uint64_t indirect_wild_write_gen; /* Aliasable or whole-heap write on this heap in indirect_gen */
 } gm_hazard_heap_mark_t;
 
 /* Active byte-range record within the current generation (cleared in O(1) on barrier). */
@@ -76,26 +81,32 @@ typedef struct {
 } gm_hazard_range_t;
 
 typedef struct {
-    uint64_t               gen;              /* Monotonic barrier generation (starts at 1) */
+    uint64_t               gen;              /* Monotonic barrier generation for COMPUTE_SHADER (starts at 1) */
+    uint64_t               indirect_gen;     /* Independent barrier epoch covering DRAW_INDIRECT (starts at 1) */
     bool                   enabled;          /* Default true; false when GARNET_HAZARD_TRACK=0 */
+    bool                   indirect_saturated; /* Forced barrier on next indirect dispatch (overflow/wild_write/non-compute write) */
 
-    /* Current-generation summary flags (cleared in O(1) by advancing gen). */
-    uint64_t               any_dispatch_gen; /* Last gen that recorded any dispatch */
-    uint64_t               any_read_gen;     /* Last gen with any tracked resource read */
-    uint64_t               any_write_gen;    /* Last gen with any tracked resource write */
-    uint64_t               wild_read_gen;    /* Last gen with a wild_read dispatch */
-    uint64_t               wild_write_gen;   /* Last gen with a wild_write dispatch */
+    /* Current-generation summary flags (cleared in O(1) by advancing gen / indirect_gen). */
+    uint64_t               any_dispatch_gen;          /* Last gen that recorded any dispatch */
+    uint64_t               indirect_any_dispatch_gen; /* Last indirect_gen that recorded any dispatch */
+    uint64_t               any_read_gen;              /* Last gen with any tracked resource read */
+    uint64_t               any_write_gen;             /* Last gen with any tracked resource write */
+    uint64_t               indirect_any_write_gen;    /* Last indirect_gen with any tracked resource write */
+    uint64_t               wild_read_gen;             /* Last gen with a wild_read dispatch */
+    uint64_t               wild_write_gen;            /* Last gen with a wild_write dispatch */
 
     /* Resource mark table (inline fast storage + optional heap growth). */
     gm_hazard_res_mark_t  *res_table;
     uint32_t               res_cap;
-    uint32_t               res_live;         /* Live entries in current gen (approx) */
+    uint32_t               res_live;          /* Live entries in gen or indirect_gen */
+    uint32_t               indirect_res_live; /* Entries with indirect_write_gen == indirect_gen */
     gm_hazard_res_mark_t   res_inline[GM_HAZARD_INLINE_RES_CAP];
 
     /* Heap mark table (inline fast storage + optional heap growth). */
     gm_hazard_heap_mark_t *heap_table;
     uint32_t               heap_cap;
     uint32_t               heap_live;
+    uint32_t               indirect_heap_live;
     gm_hazard_heap_mark_t  heap_inline[GM_HAZARD_INLINE_HEAP_CAP];
 
     /* Active sub-allocation VkDeviceMemory ranges in current gen (O(1) clear: count = 0). */
@@ -109,6 +120,18 @@ typedef struct {
     uint32_t               heap_range_count;
     uint32_t               heap_range_cap;
     gm_hazard_range_t      heap_ranges_inline[GM_HAZARD_INLINE_RANGE_CAP];
+
+    /* Active write-only VkDeviceMemory ranges in current indirect_gen (O(1) clear on indirect/full barrier). */
+    gm_hazard_range_t     *indirect_mem_ranges;
+    uint32_t               indirect_mem_range_count;
+    uint32_t               indirect_mem_range_cap;
+    gm_hazard_range_t      indirect_mem_ranges_inline[GM_HAZARD_INLINE_RANGE_CAP];
+
+    /* Active write-only non-aliasable MTLHeap ranges in current indirect_gen. */
+    gm_hazard_range_t     *indirect_heap_ranges;
+    uint32_t               indirect_heap_range_count;
+    uint32_t               indirect_heap_range_cap;
+    gm_hazard_range_t      indirect_heap_ranges_inline[GM_HAZARD_INLINE_RANGE_CAP];
 
     /* Telemetry counters. */
     uint64_t               dispatches_checked;
@@ -130,8 +153,13 @@ bool gm_hazard_ranges_overlap(uint64_t off_a, uint64_t size_a, uint64_t off_b, u
 void gm_hazard_init(gm_hazard_tracker_t *t, bool enabled);
 void gm_hazard_destroy(gm_hazard_tracker_t *t);
 
-/* O(1) generation advance when a compute/memory barrier, fence, or shared event sync is emitted. */
-void gm_hazard_on_barrier(gm_hazard_tracker_t *t);
+/* O(1) generation advance on barrier. Direct barriers (covers_indirect == false) advance
+ * gen only, preserving indirect_gen write hazards and indirect_saturated. Global indirect
+ * and full barriers (covers_indirect == true) advance both epochs and clear saturation. */
+void gm_hazard_on_barrier(gm_hazard_tracker_t *t, bool covers_indirect);
+
+/* Force the next indirect dispatch to emit a barrier until a global indirect/full barrier runs. */
+void gm_hazard_mark_indirect_saturated(gm_hazard_tracker_t *t);
 
 /* Pure query: returns true if the dispatch conflicts with recorded accesses in the current gen. */
 GM_HOT bool gm_hazard_needs_barrier(const gm_hazard_tracker_t *t, const gm_hazard_dispatch_t *d);

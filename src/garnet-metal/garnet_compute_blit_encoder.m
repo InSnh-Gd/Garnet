@@ -1093,6 +1093,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                                              gm_hazard_dispatch_t *outDisp) {
     memset(outDisp, 0, sizeof(*outDisp));
     outDisp->accesses = outAccesses;
+    outDisp->indirect = indirect ? true : false;
 
     const rdna4x_v4_stage_plan_t *sp = plan ? rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL) : NULL;
     const BOOL planReady = (plan != NULL && realPso != nil && [realPso rdna4IsV4] && sp != NULL);
@@ -1115,7 +1116,37 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     }
 
     uint32_t n = 0u;
-    for (uint32_t bm = slots->buf_mask; bm && n < maxAccesses; bm &= bm - 1u) {
+    if (indirect) {
+        if (indBuf && n < maxAccesses) {
+            RDNA4Heap *hp = [indBuf->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)indBuf->_hpHeap : nil;
+            const BOOL useManagedVram = (indBuf->_mem.mem == VK_NULL_HANDLE && indBuf->_hasManaged &&
+                                         indBuf->_managed.vram_mem.mem != VK_NULL_HANDLE);
+            const VkDeviceMemory rawMem = useManagedVram ? indBuf->_managed.vram_mem.mem : indBuf->_mem.mem;
+            const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
+            const uint64_t allocOff = useManagedVram ? (uint64_t)indBuf->_managed.vram_mem.offset : (uint64_t)indBuf->_mem.off;
+            const uint64_t memOff = memId ? (allocOff + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
+            outAccesses[n++] = (gm_hazard_access_t){
+                .res_id = indBuf->_resUid ? indBuf->_resUid : (uint64_t)(uintptr_t)indBuf,
+                .mem_id = memId,
+                .mem_offset = memOff,
+                .mem_size = memId ? 12ull : 0ull,
+                .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
+                .heap_offset = hp ? (uint64_t)indBuf->_hpOff : 0ull,
+                .heap_size = hp ? (uint64_t)(indBuf->_hpSize ? indBuf->_hpSize : indBuf->_len) : 0ull,
+                .hazard_mode = (uint8_t)indBuf->_hz,
+                .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
+                .is_write = false,
+                .aliasable = (indBuf->_aliasable || indBuf->_hpAl) ? true : false,
+                .is_indirect = true,
+            };
+        } else {
+            outDisp->wild_read = true;
+        }
+    }
+
+    bool truncated = false;
+    for (uint32_t bm = slots->buf_mask; bm; bm &= bm - 1u) {
+        if (n >= maxAccesses) { truncated = true; break; }
         const uint32_t i = (uint32_t)__builtin_ctz(bm);
         RDNA4Buffer *b = st->buf[i].b;
         if (!b) continue;
@@ -1146,32 +1177,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         };
     }
 
-    if (indirect && indBuf && n < maxAccesses) {
-        RDNA4Heap *hp = [indBuf->_hpHeap isKindOfClass:RDNA4Heap.class] ? (RDNA4Heap *)indBuf->_hpHeap : nil;
-        const BOOL useManagedVram = (indBuf->_mem.mem == VK_NULL_HANDLE && indBuf->_hasManaged &&
-                                     indBuf->_managed.vram_mem.mem != VK_NULL_HANDLE);
-        const VkDeviceMemory rawMem = useManagedVram ? indBuf->_managed.vram_mem.mem : indBuf->_mem.mem;
-        const uint64_t memId = rawMem != VK_NULL_HANDLE ? (uint64_t)(uintptr_t)rawMem : 0ull;
-        const uint64_t allocOff = useManagedVram ? (uint64_t)indBuf->_managed.vram_mem.offset : (uint64_t)indBuf->_mem.off;
-        const uint64_t memOff = memId ? (allocOff + (uint64_t)indBuf->_vkoff + (uint64_t)indOff) : 0ull;
-        outAccesses[n++] = (gm_hazard_access_t){
-            .res_id = indBuf->_resUid ? indBuf->_resUid : (uint64_t)(uintptr_t)indBuf,
-            .mem_id = memId,
-            .mem_offset = memOff,
-            .mem_size = memId ? 12ull : 0ull,
-            .heap_id = hp ? (uint64_t)(uintptr_t)hp : 0ull,
-            .heap_offset = hp ? (uint64_t)indBuf->_hpOff : 0ull,
-            .heap_size = hp ? (uint64_t)(indBuf->_hpSize ? indBuf->_hpSize : indBuf->_len) : 0ull,
-            .hazard_mode = (uint8_t)indBuf->_hz,
-            .heap_mode = hp ? (uint8_t)hp->_hz : (uint8_t)GM_HAZARD_DEFAULT,
-            .is_write = false,
-            .aliasable = (indBuf->_aliasable || indBuf->_hpAl) ? true : false,
-        };
-    }
-
     const uint64_t texMasks[2] = { st->texMaskLo, st->texMaskHi };
-    for (uint32_t w = 0u; w < 2u; ++w) {
-        for (uint64_t tm = texMasks[w]; tm && n < maxAccesses; tm &= tm - 1ull) {
+    for (uint32_t w = 0u; w < 2u && !truncated; ++w) {
+        for (uint64_t tm = texMasks[w]; tm; tm &= tm - 1ull) {
+            if (n >= maxAccesses) { truncated = true; break; }
             const uint32_t idx = w * 64u + (uint32_t)__builtin_ctzll(tm);
             RDNA4Texture *t = st->tex[idx];
             if (!t) continue;
@@ -1219,6 +1228,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                 };
             }
         }
+    }
+    if (truncated) {
+        outDisp->wild_read = true;
+        outDisp->wild_write = true;
     }
     outDisp->count = n;
 }
@@ -1414,7 +1427,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     const BOOL needSerialHazard = (_dispatchType == MTLDispatchTypeSerial) &&
         (_cb->_hazard.enabled
             ? (gm_hazard_needs_barrier(&_cb->_hazard, &hzDisp) ? YES : NO)
-            : _pendingSerialBarrier);
+            : (_pendingSerialBarrier || (indirect && gm_hazard_needs_barrier(&_cb->_hazard, &hzDisp))));
 
     /* 0. Try native GFX12 compute PM4 fast path using Mesa 27 ACO ISA export on dedicated
      * async compute KCQ (GARNET_NATIVE_PM4=0 kill-switch, ICB/RT, or any unsupported SGPR/VA
@@ -1587,7 +1600,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                 if (_pm4Active) {
                     if (needSerialHazard) {
                         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-                        gm_hazard_on_barrier(&_cb->_hazard);
+                        gm_hazard_on_barrier(&_cb->_hazard, true);
                         _pendingSerialBarrier = NO;
                     }
                     gm_pm4_status_t pst = gm_pm4_compute_set_aco_shader(&_pm4Enc, &pm4Info);
@@ -1928,12 +1941,15 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     (void)scope;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, true);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
-    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
+    if (_cb) {
+        if (_dispatchedAny) _cb->_pendingIndirectBarrierMask |= GARNET_SEG_DIRTY_COMPUTE;
+        gm_hazard_on_barrier(&_cb->_hazard, false);
+    }
     _pendingSerialBarrier = NO;
 }
 
@@ -1941,12 +1957,15 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     (void)resources; (void)count;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-        if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, true);
         _pendingSerialBarrier = NO;
         return;
     }
     [self rdna4ICBComputeBarrier];
-    if (_cb) gm_hazard_on_barrier(&_cb->_hazard);
+    if (_cb) {
+        if (_dispatchedAny) _cb->_pendingIndirectBarrierMask |= GARNET_SEG_DIRTY_COMPUTE;
+        gm_hazard_on_barrier(&_cb->_hazard, false);
+    }
     _pendingSerialBarrier = NO;
 }
 
@@ -2047,9 +2066,11 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
-    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true, .indirect = true };
     const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
-        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
+        (_cb->_hazard.enabled
+            ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO)
+            : (_pendingSerialBarrier || gm_hazard_needs_barrier(&_cb->_hazard, &icbHz)));
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
                                forceCompute:needIcbSerial
                                  concurrent:NO
@@ -2134,9 +2155,11 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
         if ([_cb rdna4EnsureRecording]) _vkCmd = [_cb vk];
     }
     if ([_cb rdna4Error]) return;
-    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true };
+    const gm_hazard_dispatch_t icbHz = { .wild_read = true, .wild_write = true, .indirect = true };
     const BOOL needIcbSerial = (_dispatchType == MTLDispatchTypeSerial) &&
-        (_cb->_hazard.enabled ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO) : _pendingSerialBarrier);
+        (_cb->_hazard.enabled
+            ? (gm_hazard_needs_barrier(&_cb->_hazard, &icbHz) ? YES : NO)
+            : (_pendingSerialBarrier || gm_hazard_needs_barrier(&_cb->_hazard, &icbHz)));
     [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
                                forceCompute:needIcbSerial
                                  concurrent:NO
