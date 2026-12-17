@@ -826,6 +826,18 @@ def run_all_checks(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             print(f"yaml-check: {yaml_res.status.upper()}: {yaml_res.detail}", file=stream)
         results.append(yaml_res)
 
+    # 7. Mach-O kext KPI verifier unit tests.
+    if (kpi_test := _first_existing(repo_root, ("tools/ci/test_verify_kext_kpi.py",))) is not None:
+        results.append(
+            _run_cmd(
+                "kext-kpi-tests",
+                "Mach-O kext KPI verifier unit tests",
+                [sys.executable, str(kpi_test)],
+                repo_root,
+                quiet,
+            )
+        )
+
     failed = [r for r in results if r.status == "fail"]
     ok = len(failed) == 0
     report = {

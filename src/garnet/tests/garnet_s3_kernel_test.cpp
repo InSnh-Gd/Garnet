@@ -258,7 +258,7 @@ static void test_aborted_s3_and_runpm() {
     expect(parse_pptable_platform_caps(ppt, sizeof(ppt), &caps) && caps == 0x18u,
            "platform_caps parsed at byte offset 32");
     expect_u("BACO|MACO selects BAMACO", (uint32_t)select_runpm_mode(0x18u), (uint32_t)RunPmMode::Bamaco);
-    expect_u("MACO-only selects BAMACO", (uint32_t)select_runpm_mode(0x10u), (uint32_t)RunPmMode::Bamaco);
+    expect_u("MACO-only without BACO fails closed to None", (uint32_t)select_runpm_mode(0x10u), (uint32_t)RunPmMode::None);
     expect_u("BACO-only selects BACO", (uint32_t)select_runpm_mode(0x08u), (uint32_t)RunPmMode::Baco);
     expect_u("no cap selects None", (uint32_t)select_runpm_mode(0x00u), (uint32_t)RunPmMode::None);
 

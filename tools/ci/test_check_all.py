@@ -102,6 +102,7 @@ class CheckAllTests(unittest.TestCase):
             "include-boundaries",
             "objc-direct",
             "github-yaml",
+            "kext-kpi-tests",
         ):
             self.assertEqual(checks[name]["status"], "pass", checks[name])
 

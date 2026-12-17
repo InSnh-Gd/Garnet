@@ -30,6 +30,14 @@ test(
   suite: ['ci', 'metal'],
 )
 
+test(
+  'kext-kpi-tests',
+  py3,
+  args: [garnet_src_root / 'tools/ci/test_verify_kext_kpi.py'],
+  workdir: garnet_src_root,
+  suite: ['ci', 'kext'],
+)
+
 # ---------------------------------------------------------------------------
 # 2. src/garnet-accel/tests
 # ---------------------------------------------------------------------------
@@ -453,6 +461,55 @@ v030_kern_wire_test = executable(
   link_args: garnet_host_test_link_args,
 )
 test('v030-kern-wire', v030_kern_wire_test, suite: ['host', 'v030'])
+
+psp_ta_test = executable(
+  'garnet-psp-ta-test',
+  files(
+    '../../src/garnet/tests/psp_ta_test.cpp',
+    '../../src/garnet/src/amd/amdgpu_asic.cpp',
+  ),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args + ['-Wframe-larger-than=2048'],
+  link_args: garnet_host_test_link_args,
+)
+test('psp-ta', psp_ta_test, suite: ['host', 'v030', 'psp'])
+
+dcn41_hdcp_test = executable(
+  'garnet-dcn41-hdcp-test',
+  files('../../src/garnet/tests/dcn41_hdcp_test.cpp'),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args + ['-Wframe-larger-than=2048'],
+  link_args: garnet_host_test_link_args,
+)
+test('dcn41-hdcp', dcn41_hdcp_test, suite: ['host', 'v030', 'dcn'])
+
+native_ptmem_inc = custom_target(
+  'garnet-native-ptmem-actual-inc',
+  input: files(
+    '../../src/garnet/tests/test-native-ptmem-production.py',
+    '../../src/garnet/src/amd/garnet_submit_internal.hpp',
+  ),
+  output: 'native_ptmem_actual.inc',
+  command: [py3, '@INPUT0@', '@OUTPUT@', '@INPUT1@'],
+)
+
+gpuvm_shadow_test = executable(
+  'garnet-gpuvm-shadow-test',
+  [files('../../src/garnet/tests/gpuvm_shadow_test.cpp'), native_ptmem_inc],
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('gpuvm-shadow', gpuvm_shadow_test, suite: ['host', 'v030', 'vm'])
+
+pcie_linkloss_test = executable(
+  'garnet-pcie-linkloss-test',
+  files('../../src/garnet/tests/pcie_linkloss_test.cpp'),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('pcie-linkloss', pcie_linkloss_test, suite: ['host', 'v030', 'pcie'])
 
 # ---------------------------------------------------------------------------
 # 12. src/garnet-vt & src/garnet-va-gva (Linux/macOS Vulkan Video host suites)
