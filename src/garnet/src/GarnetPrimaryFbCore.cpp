@@ -47,11 +47,9 @@ OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 
 namespace garnet_primary_fb_internal {
 
-volatile uint32_t gSystemTransitionsBlocked   { 0u };
-volatile uint32_t gPrimaryWsaaDeferred        { 0u };
-volatile uint64_t gPrimaryWsaaDeferSinceNs    { 0ull };
-volatile uint32_t gPrimaryWsaaDeferTimeoutLog { 0u };
-volatile uint32_t gPrimaryConsoleDirty        { 0u };
+volatile uint32_t                gSystemTransitionsBlocked { 0u };
+rdna4fbprimary::WsaaDeferMirror  gPrimaryWsaaDefer         {};
+volatile uint32_t                gPrimaryConsoleDirty      { 0u };
 using LateDisplayCallbackFn = void (*)(GarnetDriver *);
 LateDisplayCallbackFn gLateDisplayCallback { nullptr };
 
@@ -587,13 +585,15 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     const uint64_t pciRegId = fPci->getRegistryEntryID()
                                   ? fPci->getRegistryEntryID()
                                   : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fPci));
-    if (!garnet_registry_claim_primary_fb(pciRegId, this, &fGpuIndex)) {
+    uint32_t claimedGpuIdx = 0xFFFFFFFFu;
+    if (!garnet_registry_claim_primary_fb(pciRegId, this, &claimedGpuIdx)) {
         if (earlyDrv) earlyDrv->release();
         RDNA4LOG("primary-fb: declining RDNA4 GPU framebuffer (registry full or duplicate regId=%#llx)",
                  static_cast<unsigned long long>(pciRegId));
         garnet_boot_deadline_disarm();
         return false;
     }
+    __atomic_store_n(&fGpuIndex, claimedGpuIdx, __ATOMIC_RELEASE);
     setWsaaDeferAtomic(false);
 
     publishEdidProperty();
@@ -629,8 +629,9 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     (void)initCursorSlot(earlyDrv);
     if (earlyDrv) earlyDrv->release();
     if (!fbSuperStart(this, provider)) {
+        setWsaaDeferAtomic(false);
         garnet_registry_release_primary_fb(this);
-        fGpuIndex = 0xFFFFFFFFu;
+        __atomic_store_n(&fGpuIndex, 0xFFFFFFFFu, __ATOMIC_RELEASE);
         garnet_boot_deadline_disarm();
         return false;
     }
@@ -650,6 +651,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
 
 void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    setWsaaDeferAtomic(false);
 
     // Detach GarnetDisplayDdc BEFORE locking fFbLock or tearing down hardware.
     detachDdcUnlocked();
@@ -681,15 +683,17 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     unregisterPeerFromDriver();
     releaseIdleSleepAssertion();
 
+    setWsaaDeferAtomic(false);
     garnet_registry_release_primary_fb(this);
-    fGpuIndex = 0xFFFFFFFFu;
+    __atomic_store_n(&fGpuIndex, 0xFFFFFFFFu, __ATOMIC_RELEASE);
 
     fbSuperStop(this, provider);
 }
 
 void AMDGarnetPrimaryFramebuffer::free(void) {
+    setWsaaDeferAtomic(false);
     garnet_registry_release_primary_fb(this);
-    fGpuIndex = 0xFFFFFFFFu;
+    __atomic_store_n(&fGpuIndex, 0xFFFFFFFFu, __ATOMIC_RELEASE);
     if (fCursorLock) { IOLockFree(fCursorLock); fCursorLock = nullptr; }
     if (fHpdLock)    { IOLockFree(fHpdLock);    fHpdLock    = nullptr; }
     if (fVblLock)    { IOLockFree(fVblLock);    fVblLock    = nullptr; }
@@ -863,20 +867,13 @@ void AMDGarnetPrimaryFramebuffer::recordHwCommittedLocked() {
 }
 
 void AMDGarnetPrimaryFramebuffer::setWsaaDeferAtomic(bool deferred) {
-    const uint32_t v = deferred ? 1u : 0u;
-    __atomic_store_n(&fWsaaDeferAtomic, v, __ATOMIC_RELEASE);
+    const bool allowDefer = deferred &&
+                            (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+                            (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u) &&
+                            !garnet_primary_fb_transitions_blocked();
+    __atomic_store_n(&fWsaaDeferAtomic, allowDefer ? 1u : 0u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&fGpuIndex, __ATOMIC_ACQUIRE) != 0xFFFFFFFFu) {
-        if (deferred) {
-            const uint32_t prev = __atomic_exchange_n(&gPrimaryWsaaDeferred, 1u, __ATOMIC_ACQ_REL);
-            if (prev == 0u) {
-                __atomic_store_n(&gPrimaryWsaaDeferSinceNs, fb_now_ns(), __ATOMIC_RELEASE);
-                __atomic_store_n(&gPrimaryWsaaDeferTimeoutLog, 0u, __ATOMIC_RELEASE);
-            }
-        } else {
-            __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gPrimaryWsaaDeferTimeoutLog, 0u, __ATOMIC_RELEASE);
-        }
+        gPrimaryWsaaDefer.set(allowDefer, allowDefer ? fb_now_ns() : 0ull);
     }
 }
 
@@ -3371,37 +3368,18 @@ bool garnet_primary_fb_vbl_armed() {
 }
 
 bool garnet_primary_fb_wsaa_deferred() {
-    if (__atomic_load_n(&gPrimaryWsaaDeferred, __ATOMIC_ACQUIRE) == 0u) {
+    if (!gPrimaryWsaaDefer.active() || garnet_primary_fb_transitions_blocked()) {
         return false;
     }
-    AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb();
-    if (!fb) {
-        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
-        return false;
+    bool expired = false;
+    uint64_t elapsedMs = 0ull;
+    const bool stillDeferred = gPrimaryWsaaDefer.queryAndEnforceWatchdog(
+        fb_now_ns(), &expired, &elapsedMs);
+    if (expired) {
+        RDNA4LOG("primary-fb: WSAA defer watchdog expired after %llu ms; releasing flip gate",
+                 static_cast<unsigned long long>(elapsedMs));
     }
-    const bool active = fb->wsaaDeferredAtomic();
-    if (!active) {
-        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
-        fb->release();
-        return false;
-    }
-    const uint64_t enterNs = __atomic_load_n(&gPrimaryWsaaDeferSinceNs, __ATOMIC_ACQUIRE);
-    const uint64_t nowNs = fb_now_ns();
-    if (rdna4fbprimary::wsaa_defer_expired(true, enterNs, nowNs)) {
-        fb->clearWsaaDeferAtomicOnWatchdog();
-        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&gPrimaryWsaaDeferTimeoutLog, 1u, __ATOMIC_ACQ_REL) == 0u) {
-            RDNA4LOG("primary-fb: WSAA defer watchdog expired after %llu ms; releasing flip gate",
-                     static_cast<unsigned long long>((nowNs - enterNs) / 1000000ull));
-        }
-        fb->release();
-        return false;
-    }
-    fb->release();
-    return true;
+    return stillDeferred;
 }
 
 void garnet_primary_fb_reset_wsaa_defer() {
@@ -3409,8 +3387,7 @@ void garnet_primary_fb_reset_wsaa_defer() {
         fb->resetWsaaDeferForWsClose();
         fb->release();
     } else {
-        __atomic_store_n(&gPrimaryWsaaDeferred, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gPrimaryWsaaDeferSinceNs, 0ull, __ATOMIC_RELEASE);
+        gPrimaryWsaaDefer.clear();
     }
 }
 

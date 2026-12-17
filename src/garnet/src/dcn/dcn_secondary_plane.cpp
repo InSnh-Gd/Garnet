@@ -8,6 +8,7 @@
 #include "dcn41_dml21_soc.h"
 #include "dcn41_hdmi_auto.h"
 #include "dcn41_hdmi_auto_pure.h"
+#include "garnet_display_lease.h"
 #include "../amd/native_disp.h"
 
 namespace rdna4dcn {
@@ -340,10 +341,12 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 
 	rdna4secplane::BringupResult hwRes {};
 	{
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 		if (!txn.ok) {
 			amdgpu::n1c_vram_free_excl(*ctx, allocB);
 			amdgpu::n1c_vram_free_excl(*ctx, allocA);
+			RDNA4LOG("secplane: index=%u pipe=%u otg=%u bringup FAILED (LockTimeout)",
+			         displayIndex, pipe, otg);
 			return rdna4secplane::Status::LockTimeout;
 		}
 		hwRes = rdna4secplane::bringup_secondary_plane(make_hw(), cfg);
@@ -429,13 +432,15 @@ bool teardownSecondaryPlane(GarnetDriver *owner, uint32_t displayIndex) {
 	GarnetDriver *drv = owner ? owner : snap.owner;
 	bool drained = true;
 	if (snap.info.active && sec_hw_ready()) {
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 		if (txn.ok) {
 			const rdna4secplane::RollbackResult rb = rdna4secplane::rollback_secondary_plane(
 				make_hw(), snap.info.pipe, snap.info.otg, snap.info.width, snap.info.height,
 				snap.info.partnerPipe);
 			drained = rb.drainedOk;
 		} else {
+			RDNA4LOG("secplane: index=%u pipe=%u otg=%u teardown FAILED (LockTimeout)",
+			         displayIndex, snap.info.pipe, snap.info.otg);
 			drained = false;
 		}
 	}
@@ -484,9 +489,12 @@ bool setSecondaryPlanePower(GarnetDriver *owner, uint32_t displayIndex, bool on)
 
 	bool ok = false;
 	{
-		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+		GarnetExclusiveDisplayTxn txn(rdna4peer::kLeaseLocalDisplay);
 		if (txn.ok) {
 			ok = rdna4secplane::set_secondary_plane_blank(make_hw(), info.pipe, !on, info.partnerPipe);
+		} else {
+			RDNA4LOG("secplane: index=%u pipe=%u power(%u) FAILED (LockTimeout)",
+			         displayIndex, info.pipe, on ? 1u : 0u);
 		}
 	}
 	if (ok || !on) {
