@@ -69,9 +69,9 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (BootKC Full SIP and AuxKC) |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported |
 | Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported |
+| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported |
 | Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental (unverified) |
-| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental (unverified) |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental (unverified) |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked |
 
@@ -100,7 +100,7 @@ Measured on a single Radeon RX 9060 XT 16 GB running macOS 26.x with Full-BAR en
 * Passive DisplayPort-to-HDMI (DP++) adapters and HDMI YCbCr 4:2:0 modes are not yet supported in `0.2.7b1` (queued for `0.2.7b2`).
 * Runtime GFXOFF (`garnet-gfxoff=1`), ACPI S3 deep sleep (`garnet-s3=1`), and runtime PM (`garnet-runpm=1`) remain opt-in (default off); macOS idle sleep prevention stays active by default.
 * IOMMU (AppleVTD) support is verified on AMD AM5 and untested on Intel VT-d.
-* RX 9060 (`rev 0xC7`), RX 9070 (`rev 0xC3`), and Radeon AI PRO R9700 / R9700S (`1002:7551`) have not been tested on physical hardware yet; R9600D (`rev 0xC8`) is blocked.
+* RX 9060 (`rev 0xC7`) and Radeon AI PRO R9700 / R9700S (`1002:7551`) have not been tested on physical hardware yet; R9600D (`rev 0xC8`) is blocked.
 * Virtual machines, multi-RDNA 4 setups, and Apple Silicon GPU families are unsupported.
 
 ## Install

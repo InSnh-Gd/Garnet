@@ -69,9 +69,9 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（BootKC Full SIP 与 AuxKC） |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持 |
 | Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持 |
+| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持 |
 | Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持 |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性（未实机验证） |
-| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 实验性（未实机验证） |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性（未实机验证） |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 不支持 |
 
@@ -100,7 +100,7 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 * 被动 DP++ 转接器与 HDMI YCbCr 4:2:0 模式尚未在 `0.2.7b1` 中支持（已排入 `0.2.7b2`）。
 * 运行时 GFXOFF（`garnet-gfxoff=1`）、ACPI S3（`garnet-s3=1`）与运行时电源管理（`garnet-runpm=1`）目前默认关闭；系统空闲休眠阻止保持开启。
 * IOMMU（AppleVTD）支持已在 AMD AM5 验证，Intel VT-d 尚未实机验证。
-* RX 9060（`rev 0xC7`）、RX 9070（`rev 0xC3`）及 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
+* RX 9060（`rev 0xC7`）与 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未实机验证；R9600D（`rev 0xC8`）已被拦截。
 * 不支持虚拟机、同机多张 RDNA 4 显卡以及 Apple Silicon GPU 特性族。
 
 ## 安装
