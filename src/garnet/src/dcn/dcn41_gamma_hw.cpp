@@ -18,6 +18,12 @@ namespace garnet {
 namespace dcn {
 namespace {
 
+constexpr uint32_t kSeg2DppCm0CoefFormatOff = 0x0dc6u; // CM0_CM_COEF_FORMAT (stride 0x16b)
+
+uint32_t cm_coef_format_off(uint32_t pipe) {
+    return kSeg2DppCm0CoefFormatOff + pipe * DCN41_CM_POST_CSC_STRIDE;
+}
+
 void copy_bytes(void *dst, const void *src, size_t len) {
     uint8_t *d = static_cast<uint8_t *>(dst);
     const uint8_t *s = static_cast<const uint8_t *>(src);
@@ -320,6 +326,11 @@ dcn41_gamma_status_t DisplayGammaController::programCscLocked(uint32_t pipe,
         return DCN41_GAMMA_OK;
     }
 
+    // Ensure S2.13 fixed-point coefficient format (bit 4 = 0) before enabling CM_POST_CSC.
+    if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, cm_coef_format_off(pipe), 0u)) {
+        return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
+    }
+
     const uint32_t curCtrl = rd32Locked(DCN41_GAMMA_SEG2_IDX, ctrlOff);
     const uint8_t targetBank = dcn41_gamma_choose_inactive_csc_bank(
         (curCtrl == 0xFFFFFFFFu) ? 0u : curCtrl);
@@ -361,7 +372,8 @@ dcn41_gamma_status_t DisplayGammaController::programHdrMultLocked(uint32_t pipe,
         const uint32_t cmOff = dcn41_cm_control_off(pipe);
         const uint32_t cmCtl = rd32Locked(DCN41_GAMMA_SEG2_IDX, cmOff);
         if (cmCtl != 0xFFFFFFFFu && (cmCtl & DCN41_CM_CONTROL_BYPASS_BIT) != 0u) {
-            if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, cmOff, cmCtl & ~DCN41_CM_CONTROL_BYPASS_BIT)) {
+            if (!wr32Locked(DCN41_GAMMA_SEG2_IDX, cm_coef_format_off(pipe), 0u) ||
+                !wr32Locked(DCN41_GAMMA_SEG2_IDX, cmOff, cmCtl & ~DCN41_CM_CONTROL_BYPASS_BIT)) {
                 return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
             }
         }
@@ -772,6 +784,98 @@ dcn41_gamma_status_t DisplayGammaController::applyClutForPipes(const uint32_t *p
         if (st != DCN41_GAMMA_OK && res == DCN41_GAMMA_OK) res = st;
     }
     return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::stageDeferredSdrGammaForPipes(const uint32_t *pipes,
+                                                                           uint32_t pipeCount,
+                                                                           uint32_t channelCount,
+                                                                           uint32_t dataCount,
+                                                                           uint32_t dataWidth,
+                                                                           const void *data) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        if (pipes[i] >= DCN41_GAMMA_MAX_PIPES) {
+            return DCN41_GAMMA_ERR_BAD_PIPE;
+        }
+    }
+    const dcn41_gamma_status_t valid =
+        dcn41_gamma_validate_table(channelCount, dataCount, dataWidth, data);
+    if (valid != DCN41_GAMMA_OK) {
+        return valid;
+    }
+
+    lock();
+    const dcn41_gamma_status_t enc =
+        dcn41_gamma_encode_table(channelCount, dataCount, dataWidth, data, &fScratchPwl);
+    if (enc != DCN41_GAMMA_OK) {
+        unlock();
+        return enc;
+    }
+
+    const bool black = dcn41_gamma_pwl_is_black(&fScratchPwl);
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        bool dup = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (pipes[j] == pipes[i]) { dup = true; break; }
+        }
+        if (dup) continue;
+        dcn41_gamma_pipe_state_t &st = fPipes[pipes[i]];
+        st.ogam_black = black;
+        if (black) {
+            st.black_fades++;
+        } else {
+            copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+            st.ogam_valid = true;
+        }
+    }
+    unlock();
+    return DCN41_GAMMA_OK;
+}
+
+dcn41_gamma_status_t DisplayGammaController::stageDeferredSdrClutForPipes(const uint32_t *pipes,
+                                                                          uint32_t pipeCount,
+                                                                          const dcn41_clut_entry_t *entries,
+                                                                          uint32_t entryCount) {
+    if (pipes == nullptr || pipeCount == 0u || pipeCount > DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        if (pipes[i] >= DCN41_GAMMA_MAX_PIPES) {
+            return DCN41_GAMMA_ERR_BAD_PIPE;
+        }
+    }
+    const dcn41_gamma_status_t valid = dcn41_gamma_validate_clut(entries, entryCount);
+    if (valid != DCN41_GAMMA_OK) {
+        return valid;
+    }
+
+    lock();
+    const dcn41_gamma_status_t enc = dcn41_gamma_encode_clut(entries, entryCount, &fScratchPwl);
+    if (enc != DCN41_GAMMA_OK) {
+        unlock();
+        return enc;
+    }
+
+    const bool black = dcn41_gamma_pwl_is_black(&fScratchPwl);
+    for (uint32_t i = 0u; i < pipeCount; ++i) {
+        bool dup = false;
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (pipes[j] == pipes[i]) { dup = true; break; }
+        }
+        if (dup) continue;
+        dcn41_gamma_pipe_state_t &st = fPipes[pipes[i]];
+        st.ogam_black = black;
+        if (black) {
+            st.black_fades++;
+        } else {
+            copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+            st.ogam_valid = true;
+        }
+    }
+    unlock();
+    return DCN41_GAMMA_OK;
 }
 
 dcn41_gamma_status_t DisplayGammaController::setHdr10ActiveForPipes(const uint32_t *pipes,

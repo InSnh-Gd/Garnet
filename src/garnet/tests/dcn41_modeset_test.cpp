@@ -43,6 +43,11 @@ struct MockDcn {
 	uint32_t phyEnableCalls = 0u;
 	uint32_t phyDisableCalls = 0u;
 	uint32_t phyDriveCalls = 0u;
+	uint32_t hpoPhyEnableCalls = 0u;
+	uint32_t hpoPhyDisableCalls = 0u;
+	uint32_t firstHpoStreamDisableSeq = 0u;
+	uint32_t lastHpoStreamEnableSeq = 0u;
+	uint32_t lastHpoHdrGspSeq = 0u;
 	uint8_t lastPhyRate = 0u;
 	uint8_t lastPhyLanes = 0u;
 	uint32_t lastDispClkKhz = 0u;
@@ -50,7 +55,10 @@ struct MockDcn {
 	uint32_t raiseClocksCalls = 0u;
 	uint32_t totalWrites = 0u;
 	uint32_t lastHdrSecWriteSeq = 0u;
+	uint32_t firstVidStreamDisableSeq = 0u;
 	uint32_t lastVidStreamEnableSeq = 0u;
+	uint32_t maxSingleDelayUs = 0u;
+	uint32_t lastHdrDwellSeq = 0u;
 	uint32_t deniedWrites = 0u;
 	uint32_t hazard52efTouches = 0u;
 	uint32_t maxLiveCrbSum = 0u;
@@ -241,6 +249,8 @@ struct MockDcn {
 	}
 
 	void advanceTime(uint32_t us) {
+		if (us > maxSingleDelayUs) maxSingleDelayUs = us;
+		if (us >= rdna4modeset::kDpHdrBlankDwellUs) lastHdrDwellSeq = totalWrites;
 		nowUs += us;
 		if (injectFrameStall) return;
 		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
@@ -280,6 +290,11 @@ struct MockDcn {
 		if (cmd == 0x8u) { // Native DPCD write
 			for (uint32_t i = 0u; i < len && (4u + i) < sizeof(auxTx); ++i) {
 				dpcd[addr + i] = auxTx[4u + i];
+			}
+			if (addr == 0x01c0u) {
+				dpcd[0x02c0u] = 0x03u; // VC payload table updated + ACT handled
+			} else if (addr == 0x02c0u && (dpcd[0x02c0u] & 1u) != 0u) {
+				dpcd[0x02c0u] = 0x00u; // W1C
 			}
 			// Update simulated link training status when DPCD 0x0102 is written
 			if (addr <= 0x0102u && addr + len > 0x0102u) {
@@ -470,6 +485,8 @@ struct MockDcn {
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db) {
 			if ((val & 1u) != 0u) {
 				lastVidStreamEnableSeq = totalWrites;
+			} else if (firstVidStreamDisableSeq == 0u) {
+				firstVidStreamDisableSeq = totalWrites;
 			}
 			if ((val & 1u) == 0u && wedgeDeferredBlank) {
 				if (((val >> 8) & 3u) != 0u) {
@@ -485,6 +502,31 @@ struct MockDcn {
 		if (absDw == kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db) {
 			regs[absDw] = (val & 2u) ? (val | (1u << 20)) : (val & ~(1u << 20)); // mirror RESET_DONE
 			return true;
+		}
+		for (uint32_t se = 0u; se < 4u; ++se) {
+			const uint32_t seOff = se * rdna4uhbr::kSeg2HpoStride;
+			if (absDw == kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidStream + seOff) {
+				if ((val & 1u) != 0u) lastHpoStreamEnableSeq = totalWrites;
+				else if (firstHpoStreamDisableSeq == 0u) firstHpoStreamDisableSeq = totalWrites;
+				regs[absDw] = (val & 1u) ? (val | 0x00000100u) : (val & ~0x00000100u);
+				return true;
+			}
+			if (absDw == kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0Control + seOff ||
+			    absDw == kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidFifo + seOff) {
+				regs[absDw] = (val & 0x10u) ? (val | 0x100u) : (val & ~0x100u);
+				return true;
+			}
+			if (absDw == kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0RampFifo0 + seOff) {
+				regs[absDw] = (val & 0x10u) ? (val | 0x100000u) : (val & ~0x100000u);
+				return true;
+			}
+			if (absDw == kSeg2 + rdna4uhbr::kSeg2DpDphySym320SatUpdate + seOff) {
+				regs[absDw] = val & ~3u;
+				return true;
+			}
+			if (absDw == kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + seOff + 3u && (val & 1u) != 0u) {
+				lastHpoHdrGspSeq = totalWrites;
+			}
 		}
 		regs[absDw] = val;
 		return true;
@@ -529,6 +571,12 @@ struct MockDcn {
 			} else if (action == 3u) {
 				++m->phyDriveCalls;
 			}
+			return true;
+		};
+		hw.hpoPhyControl = [](void *c, uint32_t action, uint8_t, uint8_t, uint8_t, uint8_t) -> bool {
+			auto *m = static_cast<MockDcn *>(c);
+			if (action == 1u) ++m->hpoPhyEnableCalls;
+			else if (action == 2u) ++m->hpoPhyDisableCalls;
 			return true;
 		};
 		hw.nowUs = [](void *c) -> uint64_t { return static_cast<MockDcn *>(c)->nowUs; };
@@ -2921,6 +2969,305 @@ void testAtomicPreUnblankHdr10ModesetAndRollback() {
 	}
 }
 
+void testCmHardeningFmtBpcAndDpHdrBlankDwell() {
+	using namespace rdna4modeset;
+	const auto out = makeOut();
+	auto dpcd = makeMiMonitorDpcd(0x14u);
+	dpcd.dprxFeature = 0x08u;
+	const uint32_t db = out.dig * kSeg2DigStride;
+
+	// 1. normalizeLinkBpc preserves 6-bpc and fmtBitDepthControl omits RGB_RANDOM when !isRgb.
+	assert(normalizeLinkBpc(6u) == 6u);
+	assert(normalizeLinkBpc(0u) == 8u);
+	assert(normalizeLinkBpc(8u) == 8u);
+	assert(normalizeLinkBpc(10u) == 10u);
+	assert(normalizeLinkBpc(12u) == 12u);
+	assert(fmtBitDepthControl(8u, true) == 0x0000c900u);
+	assert(fmtBitDepthControl(8u, false) == 0x00008900u);
+	assert(fmtBitDepthControl(10u, true) == 0x0000d100u);
+	assert(fmtBitDepthControl(10u, false) == 0x00009100u);
+	assert(fmtBitDepthControl(12u, false) == 0u);
+	assert((fmtBitDepthControl(6u, true) & (1u << 14)) != 0u);
+	assert((fmtBitDepthControl(6u, false) & (1u << 14)) == 0u);
+
+	// 2. 19-bit S1.6.12 CM_HDR_MULT_COEF sign-bit clear, CM_COEF_FORMAT reset, fail-closed 0xffffffff,
+	//    and programPlaneFormat 2:1 ODM rollback of CM_CONTROL.
+	{
+		for (uint32_t pipe : { 0u, 2u }) {
+			MockDcn mock;
+			mock.otg = pipe;
+			mock.initLiveMiMonitor4k60();
+			const uint32_t cb = pipe * kSeg2CnvcStride;
+			const uint32_t fb = pipe * kSeg2FmtStride;
+			// Seed negative S1.6.12 sign bit (bit 18 = 0x40000), upper bits [31:19], dirty CM_COEF_FORMAT=0x10.
+			mock.regs[kSeg2 + kSeg2DppCmControl + cb] = 0x00000101u;
+			mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef + cb] = 0xfffc0000u;
+			mock.regs[kSeg2 + kSeg2DppCmCoefFormat + cb] = 0x00000010u;
+			assert(programPlaneFormat(mock.makeHw(), pipe, 0, normalizeLinkBpc(6u), false, false));
+			assert(mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef + cb] == 0xfff9f000u); // sign bit 18 cleared!
+			assert(mock.regs[kSeg2 + kSeg2DppCmCoefFormat + cb] == 0u);
+			assert(mock.regs[kSeg2 + kSeg2DppCmControl + cb] == 0x00000100u);
+			assert(mock.regs[kSeg2 + kSeg2Fmt0BitDepthCntl + fb] == fmtBitDepthControl(6u, false));
+			assert(mock.regs[kSeg2 + kSeg2Fmt0DynExpCntl + fb] == 0u);
+
+			// Dead CM_CONTROL == 0xffffffff fails closed in both ensureCmEnabledLocked and programPlaneFormat.
+			mock.regs[kSeg2 + kSeg2DppCmControl + cb] = 0xffffffffu;
+			assert(!ensureCmEnabledLocked(mock.makeHw(), pipe));
+			assert(!programPlaneFormat(mock.makeHw(), pipe, 1, 10u));
+			assert(mock.deniedWrites == 0u);
+		}
+
+		// 2:1 ODM rollback restores pipe 0 CM_CONTROL when pipe 1 fails after pipe 0 cleared CM_BYPASS.
+		MockDcn mock;
+		mock.otg = 0u;
+		mock.initLiveMiMonitor4k60();
+		const uint32_t cb0 = 0u;
+		const uint32_t hb1 = 1u * kSeg2HubpStride;
+		const uint32_t cb1 = 1u * kSeg2CnvcStride;
+		mock.regs[kSeg2 + kSeg2OptcDataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+		mock.regs[kSeg2 + kSeg2DppCmControl + cb0] = 0x1u;
+		mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef + cb0] = 0x00040000u;
+		mock.regs[kSeg2 + kSeg2HubpRet0Control + hb1] = 0x00e40000u;
+		mock.regs[kSeg2 + kSeg2Hubp0SurfConfig + hb1] = 8u;
+		mock.regs[kSeg2 + kSeg2Cnvc0PixFmt + cb1] = 8u;
+		mock.regs[kSeg2 + kSeg2Cnvc0FmtCntl + cb1] = 0x24000100u;
+		mock.regs[kSeg2 + kSeg2DppCmControl + cb1] = 0x1u;
+		mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef + cb1] = 0xffffffffu; // fails pipe 1 after pipe 0 cleared CM_BYPASS
+		assert(!programPlaneFormat(mock.makeHw(), 0u, 1, 10u));
+		assert(mock.regs[kSeg2 + kSeg2DppCmControl + cb0] == 0x1u);
+		assert(mock.regs[kSeg2 + kSeg2Otg0MasterLock] == 0u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 3. applyMode with planeDepth < 0 still initializes identity CM and clears CM_BYPASS (and rolls back on failure).
+	{
+		const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.regs[kSeg2 + kSeg2DppCmControl] = 0x1u;
+		mock.regs[kSeg2 + kSeg2DppCmPostCscCntl] = 0x3u;
+		mock.regs[kSeg2 + kSeg2DppCmCoefFormat] = 0x10u;
+		mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef] = 0x00040000u;
+		const auto ok = applyMode(mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+		                          true, true, false, 8u, 8u, /*planeDepth=*/-1);
+		assert(ok.status == kOk && !ok.rolledBack);
+		assert((mock.regs[kSeg2 + kSeg2DppCmControl] & 1u) == 0u);
+		assert(mock.regs[kSeg2 + kSeg2DppCmPostCscCntl] == 0u);
+		assert(mock.regs[kSeg2 + kSeg2DppCmCoefFormat] == 0u);
+		assert(mock.regs[kSeg2 + kSeg2DppCmHdrMultCoef] == 0x0001f000u);
+
+		mock.regs[kSeg2 + kSeg2DppCmControl] = 0x1u;
+		mock.injectFrameStall = true;
+		const auto rb = applyMode(mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+		                          true, true, false, 8u, 8u, /*planeDepth=*/-1);
+		assert(rb.status == kRateMismatch && rb.rolledBack);
+		assert(mock.regs[kSeg2 + kSeg2DppCmControl] == 0x1u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 4. Failed 2:1 ODM -> 2:1 ODM switch restores partner pipe FMT_BIT_DEPTH_CONTROL & FMT_DYNAMIC_EXP_CNTL.
+	{
+		MockDcn mock;
+		initUefiGop2kScaledState(mock, 2u);
+		auto out2 = out;
+		out2.otg = 2u;
+		auto dpcd2 = makeMiMonitorDpcd(0x14u);
+		const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		ModeGeometry geom {};
+		geom.enableResize = true;
+		geom.allowOdmCombine = true;
+		geom.partnerPipe = 3u;
+		geom.pitchPixels = 3840u;
+		geom.compbufSegs = 3u;
+		geom.detSegsPrimary = 9u;
+		geom.detSegsPartner = 9u;
+		const auto enter10 = applyMode(mock.makeHw(), out2, dpcd2, t4k160, 1900000u, 1150000u,
+		                               true, true, false, 10u, 10u, 1, &geom);
+		assert(enter10.status == kOk && enter10.odmCombined && enter10.partnerPipe == 3u && enter10.bpcUsed == 10u);
+		const uint32_t fb2 = 2u * kSeg2FmtStride;
+		const uint32_t fb3 = 3u * kSeg2FmtStride;
+		assert(mock.regs[kSeg2 + kSeg2Fmt0BitDepthCntl + fb2] == fmtBitDepthControl(10u));
+		assert(mock.regs[kSeg2 + kSeg2Fmt0BitDepthCntl + fb3] == fmtBitDepthControl(10u));
+		assert(mock.regs[kSeg2 + kSeg2Fmt0DynExpCntl + fb3] == fmtDynamicExpControl(10u));
+
+		// Now attempt 10-bpc -> 8-bpc 2:1 ODM switch with same partner=3 and inject frame stall -> rollback!
+		dpcd2.curLinkBwSet = mock.dpcd[0x0100u];
+		dpcd2.curDscEnable = mock.dpcd[0x0160u];
+		mock.injectFrameStall = true;
+		const auto fail8 = applyMode(mock.makeHw(), out2, dpcd2, t4k160, 1900000u, 1150000u,
+		                             true, true, false, 8u, 8u, 0, &geom);
+		assert(fail8.status == kRateMismatch && fail8.rolledBack);
+		assert(mock.regs[kSeg2 + kSeg2Fmt0BitDepthCntl + fb2] == fmtBitDepthControl(10u));
+		assert(mock.regs[kSeg2 + kSeg2Fmt0DynExpCntl + fb2] == fmtDynamicExpControl(10u));
+		assert(mock.regs[kSeg2 + kSeg2Fmt0BitDepthCntl + fb3] == fmtBitDepthControl(10u));
+		assert(mock.regs[kSeg2 + kSeg2Fmt0DynExpCntl + fb3] == fmtDynamicExpControl(10u));
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 5. enterHdr10Signaling clears DP_MSA_MISC bit 7 (and HPO msa7 bit 31), and hdrStateChanged=true
+	//    performs 60 ms DP blank dwell + pre-unblank HDR enter/exit without forcing link retrain.
+	{
+		const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		const auto meta = defaultBt2020HdrMeta();
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		// Pre-train link to HBR3 so 4K60 10-bpc fits without link retrain, and seed DP_MSA_MISC bit 7 = 1.
+		dpcd.curLinkBwSet = 0x1eu;
+		dpcd.curLaneCountSet = 4u;
+		mock.dpcd[0x0100u] = 0x1eu;
+		mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] = 0x00000081u;
+
+		const auto rEnter = applyMode(mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+		                              true, true, false, 10u, 10u, 1, nullptr, false, nullptr,
+		                              &meta, /*hdrStateChanged=*/true);
+		assert(rEnter.status == kOk && !rEnter.rolledBack && rEnter.hdr10Applied && rEnter.hdr10UsedVsc);
+		assert(rEnter.blankIdleUs == kDpHdrBlankDwellUs);
+		assert(mock.phyEnableCalls == 0u); // no link retrain on matching link!
+		assert(mock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+		assert(mock.firstVidStreamDisableSeq > 0u && mock.lastHdrDwellSeq >= mock.firstVidStreamDisableSeq &&
+		       mock.lastHdrSecWriteSeq > mock.lastHdrDwellSeq &&
+		       mock.lastVidStreamEnableSeq > mock.lastHdrSecWriteSeq);
+		assert(mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] == 0x00000041u); // bit 7 cleared, bit 6 set, bit 0 kept
+
+		// Same-timing 10-bpc HDR10 -> 10-bpc SDR exit with hdrStateChanged=true:
+		// 60 ms DP blank dwell, zero link retrain, EOTF=0 + MISC[6]=0 + GSP0=0 + GSP3=1 BEFORE unblank.
+		mock.maxSingleDelayUs = 0u;
+		mock.lastHdrDwellSeq = 0u;
+		mock.lastHdrSecWriteSeq = 0u;
+		mock.firstVidStreamDisableSeq = 0u;
+		mock.lastVidStreamEnableSeq = 0u;
+		const auto rExit = applyMode(mock.makeHw(), out, dpcd, t4k60, 1900000u, 1800000u,
+		                             true, true, false, 10u, 10u, 1, nullptr, false, nullptr,
+		                             /*hdrMeta=*/nullptr, /*hdrStateChanged=*/true);
+		assert(rExit.status == kOk && !rExit.rolledBack && !rExit.hdr10Applied && !rExit.hdr10UsedVsc);
+		assert(rExit.blankIdleUs == kDpHdrBlankDwellUs);
+		assert(mock.phyEnableCalls == 0u);
+		assert(mock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+		assert(mock.vpgSlots[3][6] == kHdrEotfSdr);
+		assert((mock.regs[kSeg2 + kSeg2Dp0MsaMisc + db] & kDpMsaMiscVscColorimetry) == 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & kDpSecGsp0Enable) == 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & (kDpSecStreamEnable | kDpSecGsp3Enable)) ==
+		       (kDpSecStreamEnable | kDpSecGsp3Enable));
+		assert(mock.firstVidStreamDisableSeq > 0u && mock.lastHdrDwellSeq >= mock.firstVidStreamDisableSeq &&
+		       mock.lastHdrSecWriteSeq > mock.lastHdrDwellSeq &&
+		       mock.lastVidStreamEnableSeq > mock.lastHdrSecWriteSeq);
+
+		// HPO UHBR applyMode with hdrStateChanged=true: 60 ms blank dwell, zero HPO link retrain,
+		// pre-unblank enter + exit + frame-stall rollback restoring prior HPO msa7/GSP0/GSP3/SdpCntl.
+		{
+			const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+			MockDcn hpoMock;
+			hpoMock.initLiveMiMonitor4k60();
+			rdna4aux::ActiveOutput hpoOut = out;
+			hpoOut.isHpo = true;
+			hpoOut.outMux = rdna4uhbr::kOtgOutMuxHpoDp;
+			hpoOut.hpoStreamEnc = 0u;
+			hpoOut.hpoLinkEnc = 0u;
+			rdna4aux::DpcdCaps uhbrDpcd = dpcd;
+			uhbrDpcd.dpcdRev = 0x14u;
+			uhbrDpcd.codingCap = 0x03u; // 128b/132b supported
+			uhbrDpcd.extCapPresent = 1u;
+			uhbrDpcd.extDpcdRev = 0x14u;
+			uhbrDpcd.extMaxLinkRate = 0x1eu;
+			uhbrDpcd.extMaxLaneCountRaw = 0xc4u;
+			uhbrDpcd.extMaxLaneCount = 4u;
+			uhbrDpcd.uhbrValid = true;
+			uhbrDpcd.uhbrRates = 0x07u; // UHBR10/13.5/20
+			uhbrDpcd.uhbrAuxRdInt = 0x81u;
+			uhbrDpcd.curLinkBwSet = rdna4aux::kDpLinkRateUhbr13_5;
+			uhbrDpcd.curLaneCountSet = 4u;
+			hpoMock.dpcd[0x0100u] = rdna4aux::kDpLinkRateUhbr13_5;
+			const uint32_t msa7Reg = rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + 7u;
+			const uint32_t sdpReg = rdna4uhbr::kSeg2DpSym32Enc0SdpCntl;
+			const uint32_t gsp0Reg = rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 0u;
+			const uint32_t gsp3Reg = rdna4uhbr::kSeg2DpSym32Enc0SdpGsp0 + 3u;
+			hpoMock.regs[kSeg2 + msa7Reg] = 0x80000001u;
+			hpoMock.regs[kSeg2 + rdna4uhbr::kSeg2Vpg5MemPwr] = 0u;
+			hpoMock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidStream] = 0x101u;
+			hpoMock.regs[kSeg2 + sdpReg] = 0u;
+			hpoMock.regs[kSeg2 + gsp0Reg] = 0u;
+			hpoMock.regs[kSeg2 + gsp3Reg] = 0u;
+
+			const auto rHpoEnter = applyMode(hpoMock.makeHw(), hpoOut, uhbrDpcd, t4k160, 1900000u, 1800000u,
+			                                 true, true, false, 10u, 10u, 1, nullptr, /*allowUhbr=*/true,
+			                                 nullptr, &meta, /*hdrStateChanged=*/true);
+			assert(rHpoEnter.status == kOk && !rHpoEnter.rolledBack && rHpoEnter.uhbrActive);
+			assert(rHpoEnter.hdr10Applied && rHpoEnter.hdr10UsedVsc);
+			assert(rHpoEnter.blankIdleUs == kDpHdrBlankDwellUs);
+			assert(hpoMock.hpoPhyEnableCalls == 0u && hpoMock.phyEnableCalls == 0u);
+			assert(hpoMock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+			assert(hpoMock.firstHpoStreamDisableSeq > 0u &&
+			       hpoMock.lastHdrDwellSeq >= hpoMock.firstHpoStreamDisableSeq &&
+			       hpoMock.lastHpoHdrGspSeq > hpoMock.lastHdrDwellSeq &&
+			       hpoMock.lastHpoStreamEnableSeq > hpoMock.lastHpoHdrGspSeq);
+			assert((hpoMock.regs[kSeg2 + msa7Reg] & (0xc0u << 24)) == (0x40u << 24));
+			assert((hpoMock.regs[kSeg2 + gsp0Reg] & 1u) == 1u && (hpoMock.regs[kSeg2 + gsp3Reg] & 1u) == 1u);
+			assert((hpoMock.regs[kSeg2 + sdpReg] & 1u) == 1u);
+
+			// HPO HDR10 -> 10-bpc SDR exit with hdrStateChanged=true: clears msa7[30] + GSP0 while keeping GSP3 armed.
+			hpoMock.maxSingleDelayUs = 0u;
+			hpoMock.lastHdrDwellSeq = 0u;
+			hpoMock.lastHpoHdrGspSeq = 0u;
+			hpoMock.firstHpoStreamDisableSeq = 0u;
+			hpoMock.lastHpoStreamEnableSeq = 0u;
+			const auto rHpoExit = applyMode(hpoMock.makeHw(), hpoOut, uhbrDpcd, t4k160, 1900000u, 1800000u,
+			                                true, true, false, 10u, 10u, 1, nullptr, /*allowUhbr=*/true,
+			                                nullptr, /*hdrMeta=*/nullptr, /*hdrStateChanged=*/true);
+			assert(rHpoExit.status == kOk && !rHpoExit.rolledBack && rHpoExit.uhbrActive);
+			assert(!rHpoExit.hdr10Applied && !rHpoExit.hdr10UsedVsc);
+			assert(rHpoExit.blankIdleUs == kDpHdrBlankDwellUs);
+			assert(hpoMock.hpoPhyEnableCalls == 0u);
+			assert(hpoMock.maxSingleDelayUs >= kDpHdrBlankDwellUs);
+			assert((hpoMock.regs[kSeg2 + msa7Reg] & (0x40u << 24)) == 0u);
+			assert((hpoMock.regs[kSeg2 + gsp0Reg] & 1u) == 0u && (hpoMock.regs[kSeg2 + gsp3Reg] & 1u) == 1u);
+			assert((hpoMock.regs[kSeg2 + sdpReg] & 1u) == 1u);
+			assert(hpoMock.firstHpoStreamDisableSeq > 0u &&
+			       hpoMock.lastHdrDwellSeq >= hpoMock.firstHpoStreamDisableSeq &&
+			       hpoMock.lastHpoHdrGspSeq > hpoMock.lastHdrDwellSeq &&
+			       hpoMock.lastHpoStreamEnableSeq > hpoMock.lastHpoHdrGspSeq);
+
+			// HPO frame stall during HDR10 enter rolls back msa7, GSP0, GSP3, and SDP_CNTL cleanly.
+			hpoMock.regs[kSeg2 + msa7Reg] = 0x00000001u;
+			hpoMock.regs[kSeg2 + gsp0Reg] = 0u;
+			hpoMock.regs[kSeg2 + gsp3Reg] = 0u;
+			hpoMock.regs[kSeg2 + sdpReg] = 0u;
+			hpoMock.injectFrameStall = true;
+			const auto rHpoRb = applyMode(hpoMock.makeHw(), hpoOut, uhbrDpcd, t4k160, 1900000u, 1800000u,
+			                              true, true, false, 10u, 10u, 1, nullptr, /*allowUhbr=*/true,
+			                              nullptr, &meta, /*hdrStateChanged=*/true);
+			assert(rHpoRb.status == kRateMismatch && rHpoRb.rolledBack && !rHpoRb.hdr10Applied);
+			assert(hpoMock.regs[kSeg2 + msa7Reg] == 0x00000001u);
+			assert(hpoMock.regs[kSeg2 + gsp0Reg] == 0u && hpoMock.regs[kSeg2 + gsp3Reg] == 0u);
+			assert(hpoMock.regs[kSeg2 + sdpReg] == 0u);
+			assert(hpoMock.deniedWrites == 0u);
+		}
+
+		// Direct HPO enterHdr10Signaling clears msa7 bit 31 while setting bit 30.
+		rdna4aux::ActiveOutput hpoOut = out;
+		hpoOut.isHpo = true;
+		hpoOut.hpoStreamEnc = 0u;
+		hpoOut.hpoLinkEnc = 0u;
+		const uint32_t msa7Reg = rdna4uhbr::kSeg2DpSym32Enc0VidMsa0 + 7u;
+		mock.regs[kSeg2 + msa7Reg] = 0x80000001u;
+		mock.regs[kSeg2 + rdna4uhbr::kSeg2Vpg5MemPwr] = 0u;
+		assert(enterHdr10Signaling(mock.makeHw(), hpoOut, dpcd, 10u, meta));
+		assert(mock.regs[kSeg2 + msa7Reg] == 0x40000001u);
+
+		// hdr_exit_sdr_hold_us bounds across refresh rates and post-retrain GSP3 arming.
+		assert(hdr_exit_sdr_hold_us(240000u) == kHdrExitMinSdrHoldUs);
+		assert(hdr_exit_sdr_hold_us(60000u) >= 2u * frame_period_us(60000u));
+		assert(hdr_exit_sdr_hold_us(24000u) >= 2u * frame_period_us(24000u));
+		assert(hdr_exit_sdr_hold_us(0u) == kHdrExitMaxSdrHoldUs);
+		mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] = 0u; // simulate freshly retrained link with GSP3 off
+		mock.maxSingleDelayUs = 0u;
+		assert(exitHdr10Signaling(mock.makeHw(), out, hdr_exit_sdr_hold_us(60000u)));
+		assert(mock.maxSingleDelayUs == hdr_exit_sdr_hold_us(60000u));
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & (kDpSecGsp3Enable | kDpSecGsp0Enable)) == 0u);
+		assert((mock.regs[kSeg2 + kSeg2Dp0SecCntl + db] & kDpSecStreamEnable) != 0u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2952,6 +3299,7 @@ int main() {
 	testPrimaryResizePreservesSiblingOdmPartnerDetAndTrimsCompbuf();
 	testOddHorizontalTimingManualDivModeAndRollback();
 	testAtomicPreUnblankHdr10ModesetAndRollback();
+	testCmHardeningFmtBpcAndDpHdrBlankDwell();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

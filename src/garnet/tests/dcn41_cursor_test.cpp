@@ -656,8 +656,9 @@ void test_cm_bypass_enable_for_cursor() {
 	mock.regs[kSeg2DppCmBiasCrR] = 0x1234u;
 	mock.regs[kSeg2DppCmBiasYgCbB] = 0x5678u;
 	mock.regs[kSeg2DppCmDealpha] = 3u;
+	mock.regs[kSeg2DppCmCoefFormat] = 0x10u;
 	mock.regs[kSeg2DppCmGamcorControl] = 2u;
-	mock.regs[kSeg2DppCmHdrMultCoef] = 0xfff80000u;
+	mock.regs[kSeg2DppCmHdrMultCoef] = 0xfffc0000u; // bit 18 sign bit + upper [31:19]
 
 	check(program_cursor_plane(mock.hw(), cfg), "program_cursor_plane clears GOP CM_BYPASS=1");
 	check(mock.regs[kSeg2DppCmControl] == 0u, "CM_CONTROL.CM_BYPASS cleared to 0");
@@ -665,12 +666,13 @@ void test_cm_bypass_enable_for_cursor() {
 	      mock.regs[kSeg2DppCmBiasCrR] == 0u &&
 	      mock.regs[kSeg2DppCmBiasYgCbB] == 0u &&
 	      mock.regs[kSeg2DppCmDealpha] == 0u &&
+	      mock.regs[kSeg2DppCmCoefFormat] == 0u &&
 	      mock.regs[kSeg2DppCmGamcorControl] == 0u,
-	      "all CM sub-blocks initialized to identity before leaving CM bypass");
+	      "all CM sub-blocks (including CM_COEF_FORMAT) initialized to identity before leaving CM bypass");
 	check(mock.regs[kSeg2DppCmHdrMultCoef] == 0xfff9f000u,
 	      "CM_HDR_MULT_COEF preserves upper bits [31:19] and sets 1.0 (0x1f000) in [18:0]");
 
-	// Verify ordering: lock=1 -> all 6 CM sub-blocks -> CM_CONTROL=0 -> unlock=0.
+	// Verify ordering: lock=1 -> all 7 CM sub-blocks -> CM_CONTROL=0 -> unlock=0.
 	int idxLock = -1, idxUnlock = -1, idxCmCtl = -1, idxLastSub = -1;
 	int subCount = 0;
 	for (size_t i = 0; i < mock.writes.size(); ++i) {
@@ -682,12 +684,13 @@ void test_cm_bypass_enable_for_cursor() {
 		if (off == kSeg2DppCmControl) idxCmCtl = static_cast<int>(i);
 		if (off == kSeg2DppCmPostCscControl || off == kSeg2DppCmBiasCrR ||
 		    off == kSeg2DppCmBiasYgCbB || off == kSeg2DppCmDealpha ||
-		    off == kSeg2DppCmGamcorControl || off == kSeg2DppCmHdrMultCoef) {
+		    off == kSeg2DppCmCoefFormat || off == kSeg2DppCmGamcorControl ||
+		    off == kSeg2DppCmHdrMultCoef) {
 			++subCount;
 			idxLastSub = static_cast<int>(i);
 		}
 	}
-	check(subCount == 6 && idxLock == 0 && idxLastSub > idxLock &&
+	check(subCount == 7 && idxLock == 0 && idxLastSub > idxLock &&
 	      idxCmCtl > idxLastSub && idxUnlock > idxCmCtl,
 	      "CM sub-blocks written strictly before clearing CM_BYPASS inside OTG update lock");
 
@@ -698,7 +701,7 @@ void test_cm_bypass_enable_for_cursor() {
 	check(program_cursor_plane(mock.hw(), cfg), "re-program with CM_BYPASS=0 succeeds");
 	bool wroteAnyCm = false;
 	for (const auto &w : mock.writes) {
-		if (w.offset >= kSeg2DppCmControl && w.offset <= kSeg2DppCmDealpha) wroteAnyCm = true;
+		if (w.offset >= kSeg2DppCmControl && w.offset <= kSeg2DppCmCoefFormat) wroteAnyCm = true;
 	}
 	check(!wroteAnyCm && mock.regs[kSeg2DppCmPostCscControl] == 1u &&
 	      mock.regs[kSeg2DppCmHdrMultCoef] == 0x12345u,

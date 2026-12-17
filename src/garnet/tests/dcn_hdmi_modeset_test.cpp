@@ -3635,6 +3635,110 @@ void test_hdmi_odd_horizontal_timing_manual_div_mode() {
 	       "warm non-ODM HDMI FRL switch on odd HFP preserves OTG_H_TIMING_DIV_MODE_MANUAL");
 }
 
+void test_hdmi_odm_partner_fmt_rollback_and_y420_dither() {
+	using namespace rdna4hdmi;
+
+	const HdmiRoute route { 0u, 0u, 0u, 0u, 0u, 0u };
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t fb0 = 0u;
+	const uint32_t fb1 = 1u * rdna4modeset::kSeg2FmtStride;
+	const auto scdcOk = make_scdc_ok();
+
+	auto caps8sl = make_hdmi21_caps(6u, 600000u);
+	caps8sl.dsc12Supported = true;
+	caps8sl.dsc10bpc = true;
+	caps8sl.dscMaxFrlRateCode = 6u;
+	caps8sl.dscMaxSlicesCode = 4u; // 8 slices @ 340 MHz/slice -> 4K240 requires 2:1 ODM Dual-DSC
+	caps8sl.dscTotalChunkKBytesValid = true;
+	caps8sl.dscTotalChunkKBytes = 30u;
+
+	const auto t4k240 = make_timing(3840u, 2160u, 160u, 160u, 2227200000ULL);
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto planDual10 = plan_hdmi_mode(t4k240, caps8sl, scdcOk, 10u, true, true, 0u, /*allowDualDsc=*/true);
+	const auto planDual8 = plan_hdmi_mode(t4k240, caps8sl, scdcOk, 8u, false, true, 0u, /*allowDualDsc=*/true);
+	expect(planDual10.status == HdmiPlanStatus::Ok && planDual10.dscDualEngine && planDual10.bpc == 10u &&
+	       planDual8.status == HdmiPlanStatus::Ok && planDual8.dscDualEngine && planDual8.bpc == 8u,
+	       "4K240 10-bpc and 8-bpc plans both select 2:1 ODM Dual-DSC");
+
+	// 1. Non-resize (!resizeActive, !detachedPlane) 2:1 ODM Dual-DSC programs partner pipe FMT regs,
+	//    and a failed 10-bpc -> 8-bpc 2:1 ODM switch rolls back BOTH primary and partner pipe FMT regs.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 4167ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb1] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb1] = 0x11u;
+
+		const HdmiPriorLink priorTmds { HdmiTransport::HdmiTmds, 594000u, 8u, 0x03u, FrlRate::None, true };
+		AviInfoParams aviHdr {};
+		aviHdr.colorimetry = HdmiColorimetry::Bt2020Rgb;
+		const auto hdrMeta = rdna4modeset::defaultBt2020HdrMeta();
+
+		const auto res10 = switch_hdmi_mode(hw.iface(), route, t4k240, planDual10, priorTmds, aviHdr, &hdrMeta);
+		expect(res10.status == HdmiSwitchStatus::Ok && !res10.rolledBack &&
+		       res10.odmCombined && res10.partnerPipe == 1u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0] == rdna4modeset::fmtBitDepthControl(10u, true) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb0] == rdna4modeset::fmtDynamicExpControl(10u, false) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb1] == rdna4modeset::fmtBitDepthControl(10u, true) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb1] == rdna4modeset::fmtDynamicExpControl(10u, false),
+		       "non-resize 2:1 ODM Dual-DSC switch programs partner pipe FMT_BIT_DEPTH_CONTROL and FMT_DYNAMIC_EXP_CNTL");
+
+		// Failed 10-bpc -> 8-bpc 2:1 ODM switch with underflow must roll back primary AND partner FMT regs.
+		HdmiPriorLink priorDual10 { HdmiTransport::HdmiFrl, 2227200u, 10u, 0u, res10.trainedFrlRate, true };
+		priorDual10.odmCombined = true;
+		hw.frlStepCursor = 0u;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		hw.forceUnderflow = true;
+		AviInfoParams aviSdr {};
+		const auto resFail = switch_hdmi_mode(hw.iface(), route, t4k240, planDual8, priorDual10, aviSdr);
+		expect(resFail.status == HdmiSwitchStatus::Underflow && resFail.rolledBack &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0] == rdna4modeset::fmtBitDepthControl(10u, true) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb0] == rdna4modeset::fmtDynamicExpControl(10u, false) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb1] == rdna4modeset::fmtBitDepthControl(10u, true) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Fmt0DynExpCntl + fb1] == rdna4modeset::fmtDynamicExpControl(10u, false) &&
+		       !hw.sawHazard && !hw.sawDisallowed,
+		       "failed 2:1 ODM -> 2:1 ODM switch rolls back both primary and partner pipe FMT registers");
+	}
+
+	// 2. YCbCr 4:2:0 HDMI switch omits FMT_RGB_RANDOM_ENABLE (bit 14), while RGB 4:4:4 sets bit 14.
+	{
+		const auto capsTmds = make_hdmi21_caps(0u, 600000u);
+		const HdmiPriorLink priorTmds { HdmiTransport::HdmiTmds, 594000u, 8u, 0x03u, FrlRate::None, true };
+		for (uint8_t bpc : { static_cast<uint8_t>(8u), static_cast<uint8_t>(10u) }) {
+			HdmiModePlan planY420 = plan_hdmi_mode(t4k60, capsTmds, scdcOk, 8u, false, false);
+			expect(planY420.status == HdmiPlanStatus::Ok, "4K60 baseline plan succeeds");
+			planY420.pixelEncoding = HdmiPixelEncoding::YCbCr420;
+			planY420.bpc = bpc;
+			if (bpc == 10u) {
+				planY420.scrambling = true;
+				planY420.clockRatio1to40 = true;
+				planY420.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+			}
+			FakeHdmiHw hw {};
+			hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+			hw.activeFramePeriodUs = 16667ULL;
+			AviInfoParams aviY420 {};
+			aviY420.encoding = HdmiPixelEncoding::YCbCr420;
+			const auto resY = switch_hdmi_mode(hw.iface(), route, t4k60, planY420, priorTmds, aviY420);
+			const uint32_t fmtY = hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0];
+			const uint32_t wantY = (bpc == 10u) ? 0x00009100u : 0x00008900u;
+			expect(resY.status == HdmiSwitchStatus::Ok && fmtY == wantY && (fmtY & (1u << 14)) == 0u,
+			       "YCbCr 4:2:0 HDMI switch clears FMT_RGB_RANDOM_ENABLE bit 14");
+
+			HdmiModePlan planRgb = planY420;
+			planRgb.pixelEncoding = HdmiPixelEncoding::Rgb444;
+			AviInfoParams aviRgb {};
+			aviRgb.encoding = HdmiPixelEncoding::Rgb444;
+			const auto resRgb = switch_hdmi_mode(hw.iface(), route, t4k60, planRgb, priorTmds, aviRgb);
+			const uint32_t fmtRgb = hw.regs[seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0];
+			const uint32_t wantRgb = (bpc == 10u) ? 0x0000d100u : 0x0000c900u;
+			expect(resRgb.status == HdmiSwitchStatus::Ok && fmtRgb == wantRgb && (fmtRgb & (1u << 14)) != 0u,
+			       "RGB 4:4:4 HDMI switch keeps FMT_RGB_RANDOM_ENABLE bit 14 set");
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -3654,6 +3758,7 @@ int main() {
 	test_avi_itc_and_hf_vsif_allm();
 	test_hdmi_odm_clock_floor_halving_and_rollback();
 	test_hdmi_odd_horizontal_timing_manual_div_mode();
+	test_hdmi_odm_partner_fmt_rollback_and_y420_dither();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

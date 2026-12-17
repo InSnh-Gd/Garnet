@@ -106,6 +106,18 @@ public:
                                            uint32_t pipeCount,
                                            const dcn41_clut_entry_t *entries,
                                            uint32_t entryCount);
+    // Validate and stage a deferred SDR LUT/CLUT snapshot across pipes without MMIO
+    // (used during HDR10 or WSAA Defer so the latest ColorSync/Night Shift curve replays on exit).
+    dcn41_gamma_status_t stageDeferredSdrGammaForPipes(const uint32_t *pipes,
+                                                       uint32_t pipeCount,
+                                                       uint32_t channelCount,
+                                                       uint32_t dataCount,
+                                                       uint32_t dataWidth,
+                                                       const void *data);
+    dcn41_gamma_status_t stageDeferredSdrClutForPipes(const uint32_t *pipes,
+                                                      uint32_t pipeCount,
+                                                      const dcn41_clut_entry_t *entries,
+                                                      uint32_t entryCount);
     dcn41_gamma_status_t setHdr10ActiveForPipes(const uint32_t *pipes,
                                                 uint32_t pipeCount,
                                                 bool hdr10Active);

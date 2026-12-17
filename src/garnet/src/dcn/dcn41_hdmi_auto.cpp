@@ -3368,10 +3368,13 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(sl.route, sl.mode.isHdmiMode),
 			                   &lease, 0u, 0u };
 			const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
-			// programPlaneFormat(hw, sl.otg, depth) already resolves and atomically updates all
-			// 2:1 ODM HUBP/CNVC pipes feeding sl.otg under OTG{sl.otg}_MASTER_UPDATE_LOCK;
+			// programPlaneFormat(hw, sl.otg, depth, ...) already resolves and atomically updates all
+			// 2:1 ODM HUBP/CNVC/FMT pipes feeding sl.otg under OTG{sl.otg}_MASTER_UPDATE_LOCK;
 			// never pass sl.partnerPipe (its OTG is disabled in 2:1 ODM).
-			const bool fmtOk = rdna4modeset::programPlaneFormat(hw, sl.otg, depth);
+			const bool fmtOk = rdna4modeset::programPlaneFormat(
+			    hw, sl.otg, depth, rdna4modeset::normalizeLinkBpc(hdmiPlan.bpc),
+			    hdmiPlan.transport == rdna4hdmi::HdmiTransport::DviTmds,
+			    hdmiPlan.pixelEncoding != rdna4hdmi::HdmiPixelEncoding::YCbCr420);
 			if (!fmtOk) {
 				lease.release();
 				RDNA4LOG("multi-display: HDMI index=%u otg=%u same-timing format program failed (depth=%d odm=%u)",
@@ -3772,7 +3775,8 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 			if (!lease.ensure()) return false;
 			SecDpHwCookie ck { owner, dpOut, &lease, 0u, 0u };
 			const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
-			const bool fmtOk = rdna4modeset::programPlaneFormat(hw, sl.otg, depth);
+			const bool fmtOk = rdna4modeset::programPlaneFormat(
+			    hw, sl.otg, depth, rdna4modeset::normalizeLinkBpc(dpBpc), false);
 			if (!fmtOk) {
 				lease.release();
 				return false;
@@ -3783,16 +3787,20 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					bool usedVsc = false;
 					hdrOk = rdna4modeset::enterHdr10Signaling(hw, dpOut, sl.dpcd, dpBpc, hdrMeta, &usedVsc);
 				} else {
-					hdrOk = rdna4modeset::exitHdr10Signaling(hw, dpOut, 0u);
+					// Hold EOTF=0 SDR HDR-SMD for >=2 live frames; sec_dp_delay_us yields the display lease.
+					hdrOk = rdna4modeset::exitHdr10Signaling(
+					    hw, dpOut, rdna4modeset::hdr_exit_sdr_hold_us(target.refreshMilliHz()));
 				}
 			}
 			if (wantHdr10 && !hdrOk) {
 				lease.release();
 				return false;
 			}
-			sync_secondary_hdr10_gamma_locked(
-			    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-			    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
+			if (lease.ensure()) {
+				sync_secondary_hdr10_gamma_locked(
+				    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+				    rdna4multi::kPipeNone, effectiveHdr && hdrOk);
+			}
 			lease.release();
 			nextLinkBpc = dpBpc;
 			nextHdrActive = effectiveHdr && hdrOk;
@@ -3925,12 +3933,15 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 					bool usedVsc = false;
 					hdrOk = rdna4modeset::enterHdr10Signaling(dpHw, dpOut, sl.dpcd, dpBpc, hdrMeta, &usedVsc);
 				} else if (sl.mode.hdrEnabled) {
-					(void)rdna4modeset::exitHdr10Signaling(dpHw, dpOut, 0u);
+					(void)rdna4modeset::exitHdr10Signaling(
+					    dpHw, dpOut, rdna4modeset::hdr_exit_sdr_hold_us(target.refreshMilliHz()));
 				}
-				sync_secondary_hdr10_gamma_locked(
-				    sl.otg, rdna4multi::kPipeNone,
-				    sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-				    effectiveHdr && hdrOk);
+				if (lease.ensure()) {
+					sync_secondary_hdr10_gamma_locked(
+					    sl.otg, rdna4multi::kPipeNone,
+					    sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+					    effectiveHdr && hdrOk);
+				}
 				lease.release();
 			}
 			if (auxTxn.held()) ddc_aux_set_modeset_active(sl.route.auxLine, false);
@@ -4102,12 +4113,17 @@ bool autoSecondarySyncHdrMeta(GarnetDriver *owner,
 		bool usedVsc = false;
 		hdrOk = rdna4modeset::enterHdr10Signaling(hw, out, sl.dpcd, curBpc, hdrMeta, &usedVsc);
 	} else {
-		hdrOk = rdna4modeset::exitHdr10Signaling(hw, out, 0u);
+		const uint32_t exitHoldUs = sl.mode.hdrEnabled
+		    ? rdna4modeset::hdr_exit_sdr_hold_us(sl.mode.timing.refreshMilliHz())
+		    : 0u;
+		hdrOk = rdna4modeset::exitHdr10Signaling(hw, out, exitHoldUs);
 	}
 	const bool finalHdr = effectiveHdr && hdrOk;
-	sync_secondary_hdr10_gamma_locked(
-	    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
-	    rdna4multi::kPipeNone, finalHdr);
+	if (lease.ensure()) {
+		sync_secondary_hdr10_gamma_locked(
+		    sl.otg, sl.odmCombined ? sl.partnerPipe : rdna4multi::kPipeNone,
+		    rdna4multi::kPipeNone, finalHdr);
+	}
 	lease.release();
 
 	IOLockLock(gAutoLock);
