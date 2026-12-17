@@ -93,9 +93,9 @@ LINK_FLAGS := \
 # (standard XNU IOKit base class method) is not falsely rejected.
 FORBIDDEN_UNDEF_RE := GarnetDriver|GarnetHDAU|garnet_fan_|RDNA4|rdna4|(^|[[:space:]])operator delete\(void\*, unsigned long\)|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
 
-.PHONY: all check-vendor test clean
+.PHONY: all check-vendor check-kext-kpi test clean
 
-all: check-vendor $(KEXT_DIR)
+all: check-vendor $(KEXT_DIR) check-kext-kpi
 
 check-vendor:
 	@python3 -c 'import hashlib, pathlib, sys; \
@@ -156,6 +156,9 @@ ifeq ($(SIGN),1)
 	codesign --force --sign - $@
 	@test -f $@/Contents/_CodeSignature/CodeResources
 endif
+
+check-kext-kpi: $(KEXT_EXEC)
+	@python3 ../../tools/ci/verify-kext-kpi.py --allow-local-text-relocs=0 --require-kmod-entry "$(KEXT_EXEC)"
 
 test: check-vendor
 	$(MAKE) -C tests BUILD=$(abspath $(BUILD))/tests test

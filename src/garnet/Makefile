@@ -216,9 +216,9 @@ LIBKMOD := $(MKSDK)/Library/x86_64/libkmod.a
 LIBKMOD_CPP := $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a)
 
 # ---- Primary Targets ----
-.PHONY: all check-mksdk check-version check-firmware check-embed-dual check-no-hdau-class check-kernel-fp check-dml21-kernel clean
+.PHONY: all check-mksdk check-version check-firmware check-embed-dual check-no-hdau-class check-kext-kpi check-kernel-fp check-dml21-kernel clean
 
-ALL_DEPS := check-mksdk check-version check-firmware $(EXEC) check-no-hdau-class $(PLIST_OUT)
+ALL_DEPS := check-mksdk check-version check-firmware $(EXEC) check-no-hdau-class check-kext-kpi $(PLIST_OUT)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 ALL_DEPS += check-embed-dual
 endif
@@ -427,6 +427,9 @@ check-no-hdau-class: $(EXEC)
 		exit 1; \
 	fi; \
 	echo "check-no-hdau-class: PASS (0 GarnetHDAU/GarnetHDAUUserClient symbols)"
+
+check-kext-kpi: $(EXEC)
+	@python3 ../../tools/ci/verify-kext-kpi.py --allow-local-text-relocs=0 --require-kmod-entry "$(EXEC)"
 
 check-kernel-fp: $(EXEC)
 	@fp=$$(python3 ../../tools/dcn41/fpu_count.py --fail-redzone "$(OBJDUMP)" "$(EXEC)"); \

@@ -76,9 +76,9 @@ else
 OBJS := $(OBJ_DIR)/kmod_info.o $(OBJ_DIR)/GarnetAccel.o
 endif
 
-.PHONY: all gates test clean check-mksdk
+.PHONY: all gates check-kext-kpi test clean check-mksdk
 
-all: $(KEXT) gates
+all: $(KEXT) check-kext-kpi gates
 
 check-mksdk:
 	@if [ -z "$(MKSDK)" ] || [ ! -d "$(MKSDK)/Headers" ]; then \
@@ -149,6 +149,9 @@ endif
 $(HOST_GATE): gates/layout_gate_host.cpp src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Isrc $< -o $@
+
+check-kext-kpi: $(BIN)
+	@$(PYTHON) ../../tools/ci/verify-kext-kpi.py --allow-local-text-relocs=0 --require-kmod-entry "$(BIN)"
 
 gates: $(BIN) $(if $(filter 1,$(GARNET_BOOTKC_LATEBIND)),,$(HOST_GATE))
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
