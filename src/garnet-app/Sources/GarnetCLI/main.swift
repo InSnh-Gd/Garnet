@@ -40,6 +40,8 @@ struct GarnetCLI {
                 return try cmdMultiDisplay(rest)
             case "display-options":
                 return try cmdDisplayOptions(rest)
+            case "display-rotate":
+                return DisplayRotateCLI.run(args: rest)
             case "sip":
                 return try cmdSIP(rest)
             case "install":
@@ -1221,6 +1223,8 @@ struct GarnetCLI {
             Toggle automatic DP / HDMI multi-display for up to 4 displays (enabled by default; sets garnet-multi-display=0 to disable, reboot required; alias: dual-display).
           display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
             Inspect or update display, high-refresh, HiDPI, and HDR10 boot-args without modifying kexts, power settings, or SIP.
+          display-rotate <status|list|set> [<0|90|180|270>] [--display <index|0xHEX|main>] [--json]
+            Inspect online displays or rotate a display (0, 90, 180, or 270 degrees) via IOKit framebuffer transform.
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
             Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]

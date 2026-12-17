@@ -7602,6 +7602,7 @@ struct GarnetCoreTestsRunner {
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            runDisplayRotationTests { name, ok in check(name, ok) }
             try runOptionalRealKCChecks()
         } catch {
             failed += 1
