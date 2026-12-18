@@ -16,11 +16,15 @@
 #import <Metal/Metal.h>
 
 #include "gm_native_compute_runner.h"
+#include "gm_native_gfx_runner.h"
+#include "gm_native_iosurface.h"
 #include "gm_native_mem.h"
 #include "gm_native_mtl_state.h"
+#include "gm_native_surface.h"
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -33,10 +37,19 @@ namespace gm::native::mtl {
 struct GarnetDeviceCore {
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
     std::mutex runnerMutex;
+    std::unique_ptr<gm::native::NativeGfxRunner> gfxRunner;
+    std::mutex gfxMutex;
+    gm::native::NativeSurfaceContext surfaceCtx;
+    bool surfaceCtxReady = false;
+    gm::native::NativeIoAccelNegCache ioAccelNegCache;
     std::atomic<uint64_t> unsupportedCalls{0ull};
+    std::atomic<uint64_t> nextDrawableID{1ull};
     gm::native::BarClassification barInfo = {};
     uint64_t maxWorkingSetBytes = 0ull;
 };
+
+/* Caller holds core.gfxMutex. Lazily initializes NativeGfxRunner on first render use. */
+bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error);
 
 NSError *make_native_objc_error(NSInteger code, NSString *detail);
 
@@ -174,10 +187,24 @@ __attribute__((visibility("hidden")))
 
 - (nullable id)computeCommandEncoder;
 - (nullable id)blitCommandEncoder;
+- (nullable id)renderCommandEncoderWithDescriptor:(id)descriptor;
+- (void)presentDrawable:(id)drawable;
+- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
 - (void)enqueue;
 - (void)commit;
 - (void)waitUntilCompleted;
 - (void)addCompletedHandler:(void (^)(id commandBuffer))block;
+
+/* Internal hooks for modular render/texture/drawable encoders (hidden). */
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
+- (void)gmRecordEncodeError:(NSError *)error;
+- (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
+- (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
+- (BOOL)gmAllocateTransientBytes:(const void *)bytes
+                          length:(uint64_t)length
+                        outGpuVA:(uint64_t &)outVA
+                           error:(NSError * _Nullable * _Nullable)error;
+- (void)gmEndActiveEncoder:(id)encoder;
 
 @end
 
@@ -210,6 +237,33 @@ __attribute__((visibility("hidden")))
               toBuffer:(id)destinationBuffer
      destinationOffset:(NSUInteger)destinationOffset
                   size:(NSUInteger)size;
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
 - (void)endEncoding;
 

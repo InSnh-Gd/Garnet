@@ -16,6 +16,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_SHELL_H
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #include <stdint.h>
 
@@ -87,6 +88,8 @@ __attribute__((visibility("default")))
                             error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newLibraryWithURL:(NSURL *)url
                            error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newLibraryWithFile:(NSString *)filepath
+                            error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
                                              error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
@@ -95,11 +98,30 @@ __attribute__((visibility("default")))
                                              error:(NSError * _Nullable * _Nullable)error;
 
 /*
+ * Implemented pure-native Metal Texture, Sampler, DepthStencil, Render,
+ * IOSurface, and Drawable selectors.
+ */
+- (nullable id)newTextureWithDescriptor:(id)descriptor;
+- (nullable id)newTextureWithDescriptor:(id)descriptor
+                              iosurface:(IOSurfaceRef)iosurface
+                                  plane:(NSUInteger)plane;
+- (nullable id)newSamplerStateWithDescriptor:(id)descriptor;
+- (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor;
+- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
+                                              error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
+                                            options:(MTLPipelineOption)options
+                                         reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
+                                              error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newDrawableWithIOSurface:(IOSurfaceRef)iosurface
+                             descriptor:(id)descriptor
+                                  layer:(nullable id)layer;
+
+/*
  * Fail-closed unimplemented Metal factory selectors. Each increments
  * unsupportedSelectorCalls telemetry and returns nil (with UNSUPPORTED NSError
  * when an error out-pointer is provided). Never returns fake-success objects.
  */
-- (nullable id)newTextureWithDescriptor:(id)descriptor;
 - (nullable id)newHeapWithDescriptor:(id)descriptor;
 - (nullable id)newEvent;
 - (nullable id)newSharedEvent;
@@ -110,8 +132,6 @@ __attribute__((visibility("default")))
 - (nullable id)newLibraryWithSource:(NSString *)source
                             options:(nullable id)options
                               error:(NSError * _Nullable * _Nullable)error;
-- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
-                                              error:(NSError * _Nullable * _Nullable)error;
 
 @end
 

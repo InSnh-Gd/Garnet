@@ -8,6 +8,9 @@
  * NativeMetal-AMD (MTLB/Bitcode/AIR -> NIR -> ACO).
  */
 #import "gm_native_objc_objects.h"
+#import "gm_native_objc_drawable.h"
+#import "gm_native_objc_render.h"
+#import "gm_native_objc_texture.h"
 
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
@@ -22,6 +25,20 @@
 #include <vector>
 
 namespace gm::native::mtl {
+
+bool ensure_gfx_runner(GarnetDeviceCore &core, std::string &out_error) {
+    if (core.gfxRunner && core.gfxRunner->is_initialized()) {
+        return true;
+    }
+    if (!core.gfxRunner) {
+        core.gfxRunner = std::make_unique<gm::native::NativeGfxRunner>();
+    }
+    if (!core.gfxRunner->init(out_error)) {
+        core.gfxRunner.reset();
+        return false;
+    }
+    return true;
+}
 
 NSError *make_native_objc_error(NSInteger code, NSString *detail) {
     /* Code 1 matches GMNativeMetalErrorUnsupported. */
@@ -93,6 +110,12 @@ enum class ExecBatchKind : uint8_t {
     Compute = 0,
     BlitCopy = 1,
     BlitFill = 2,
+    External = 3,
+};
+
+struct PendingDrawable {
+    id drawable = nil;
+    CFTimeInterval presentTime = 0.0;
 };
 
 struct ExecBatch {
@@ -101,6 +124,7 @@ struct ExecBatch {
     std::vector<std::vector<BindingRef>> dispatchBindings;
     std::vector<BlitCopyItem> copies;
     std::vector<BlitFillItem> fills;
+    NSError * _Nullable (^externalBlock)(void) = nil;
 };
 
 struct SlotBinding {
@@ -119,15 +143,9 @@ struct SlotBinding {
  * ------------------------------------------------------------------------- */
 
 @interface GarnetNativeCommandBuffer (InternalRecording)
-- (BOOL)gmAllocateTransientBytes:(const void *)bytes
-                          length:(uint64_t)length
-                        outGpuVA:(uint64_t &)outVA
-                           error:(NSError * _Nullable * _Nullable)error;
-- (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item;
 - (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item;
 - (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item;
-- (void)gmEndActiveEncoder:(id)encoder;
 - (BOOL)gmIsEncoderActive:(id)encoder;
 @end
 
@@ -758,6 +776,7 @@ struct SlotBinding {
     BOOL _completed;
     __weak id _activeEncoder;
     std::vector<gm::native::mtl::ExecBatch> _batches;
+    std::vector<gm::native::mtl::PendingDrawable> _pendingDrawables;
     std::vector<gm::native::NativeBuffer> _transientBuffers;
     std::vector<void (^)(id)> _completedHandlers;
 }
@@ -847,6 +866,68 @@ struct SlotBinding {
         [[GarnetNativeBlitCommandEncoder alloc] initWithCommandBuffer:self device:dev];
     _activeEncoder = enc;
     return enc;
+}
+
+- (nullable id)renderCommandEncoderWithDescriptor:(id)descriptor {
+    GarnetDevice *dev = nil;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (_committed || _activeEncoder != nil) {
+            _encodeError = gm::native::mtl::make_native_objc_error(
+                4, _committed ? @"cannot create encoder on committed command buffer"
+                              : @"another encoder is already active on command buffer");
+            return nil;
+        }
+        dev = self.device;
+        if (!dev) {
+            return nil;
+        }
+    }
+    NSError *encErr = nil;
+    GarnetNativeRenderCommandEncoder *enc =
+        [[GarnetNativeRenderCommandEncoder alloc] initWithCommandBuffer:self
+                                                                 device:dev
+                                                             descriptor:descriptor
+                                                                  error:&encErr];
+    if (!enc) {
+        [self gmRecordEncodeError:encErr ?: gm::native::mtl::make_native_objc_error(
+            5, @"failed to create render command encoder")];
+        return nil;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _activeEncoder = enc;
+    return enc;
+}
+
+- (void)presentDrawable:(id)drawable {
+    [self presentDrawable:drawable atTime:0.0];
+}
+
+- (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime {
+    if (!drawable) {
+        return;
+    }
+    [self gmAppendPendingDrawable:drawable atTime:presentationTime];
+}
+
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore {
+    return _core;
+}
+
+- (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block {
+    if (!block) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::External;
+    batch.externalBlock = [block copy];
+    _batches.push_back(std::move(batch));
+}
+
+- (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _pendingDrawables.push_back({drawable, presentationTime});
 }
 
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
@@ -951,6 +1032,7 @@ struct SlotBinding {
     [self gmReleaseTransientBuffers];
 
     std::vector<void (^)(id)> handlers;
+    std::vector<gm::native::mtl::PendingDrawable> drawables;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
@@ -958,8 +1040,21 @@ struct SlotBinding {
         _completed = YES;
         _batches.clear();
         handlers.swap(_completedHandlers);
+        drawables.swap(_pendingDrawables);
     }
     _stateCV.notify_all();
+
+    if (!err) {
+        for (const auto &pd : drawables) {
+            if (!pd.drawable) continue;
+            if ([pd.drawable isKindOfClass:[GarnetNativeDrawable class]]) {
+                GarnetNativeDrawable *gd = static_cast<GarnetNativeDrawable *>(pd.drawable);
+                [gd gmCompletePresentAtTime:(pd.presentTime > 0.0) ? pd.presentTime : CACurrentMediaTime()];
+            } else if ([pd.drawable respondsToSelector:@selector(present)]) {
+                [pd.drawable present];
+            }
+        }
+    }
 
     for (auto &fn : handlers) {
         if (fn) {
@@ -1130,6 +1225,13 @@ struct SlotBinding {
                 }
                 if (sdmaErr) {
                     return sdmaErr;
+                }
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::External) {
+            if (batch.externalBlock) {
+                NSError *extErr = batch.externalBlock();
+                if (extErr) {
+                    return extErr;
                 }
             }
         }
@@ -1493,6 +1595,52 @@ struct SlotBinding {
     item.dstVA = v.dst_va;
     item.size = v.size;
     [_cmdBuf gmAppendBlitCopy:std::move(item)];
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (_ended) return;
+    gm::native::mtl::record_blit_buf_to_tex(
+        _cmdBuf, sourceBuffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage,
+        sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+               toBuffer:(id)destinationBuffer
+      destinationOffset:(NSUInteger)destinationOffset
+ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+    if (_ended) return;
+    gm::native::mtl::record_blit_tex_to_buf(
+        _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+        sourceSize, destinationBuffer, destinationOffset, destinationBytesPerRow,
+        destinationBytesPerImage);
+}
+
+- (void)copyFromTexture:(id)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin {
+    if (_ended) return;
+    gm::native::mtl::record_blit_tex_to_tex(
+        _cmdBuf, sourceTexture, sourceSlice, sourceLevel, sourceOrigin,
+        sourceSize, destinationTexture, destinationSlice, destinationLevel, destinationOrigin);
 }
 
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {

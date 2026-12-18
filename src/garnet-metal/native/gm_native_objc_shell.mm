@@ -11,7 +11,10 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_drawable.h"
 #import "gm_native_objc_objects.h"
+#import "gm_native_objc_render.h"
+#import "gm_native_objc_texture.h"
 
 #include "gm_native_compute_runner.h"
 #include "gm_native_gfx_runner.h"
@@ -145,6 +148,10 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
             @"library_mtlb_and_bitcode" : @YES,
             @"compute_pipelines" : @YES,
             @"blit_copy_and_fill" : @YES,
+            @"textures_and_iosurface" : @YES,
+            @"samplers_and_depth_stencil" : @YES,
+            @"render_pipelines_and_encoder" : @YES,
+            @"drawable_present" : @YES,
         },
     };
 }
@@ -203,6 +210,10 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     core->barInfo = gm::native::classify_bar_from_radeon_info(core->runner->radeon_info());
     core->maxWorkingSetBytes =
         (core->barInfo.vram_size_kb > 0ull) ? (core->barInfo.vram_size_kb * 1024ull) : 0ull;
+
+    std::string surfErr;
+    core->surfaceCtxReady =
+        core->surfaceCtx.init_from_radeon_info(core->runner->radeon_info(), surfErr);
 
     const std::string &mkt = core->runner->marketing_name();
     _deviceName = mkt.empty()
@@ -594,6 +605,18 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                                                error:error];
 }
 
+- (nullable id)newLibraryWithFile:(NSString *)filepath
+                            error:(NSError * _Nullable * _Nullable)error {
+    if (!filepath || filepath.length == 0) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                       @"library filepath is nil or empty");
+        }
+        return nil;
+    }
+    return [self newLibraryWithURL:[NSURL fileURLWithPath:filepath] error:error];
+}
+
 - (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
                                              error:(NSError * _Nullable * _Nullable)error {
     if (!_core || !_ready) {
@@ -633,6 +656,103 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 }
 
 /* -------------------------------------------------------------------------
+ * Implemented pure-native Metal Texture, Sampler, DepthStencil, Render,
+ * IOSurface, and Drawable factories.
+ * ------------------------------------------------------------------------- */
+
+- (nullable id)newTextureWithDescriptor:(id)descriptor {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeTexture alloc] initWithCore:_core
+                                              device:self
+                                          descriptor:descriptor
+                                               error:nil];
+}
+
+- (nullable id)newTextureWithDescriptor:(id)descriptor
+                              iosurface:(IOSurfaceRef)iosurface
+                                  plane:(NSUInteger)plane {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeTexture alloc] initWithCore:_core
+                                              device:self
+                                          descriptor:descriptor
+                                           iosurface:iosurface
+                                               plane:plane
+                                               error:nil];
+}
+
+- (nullable id)newSamplerStateWithDescriptor:(id)descriptor {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeSamplerState alloc] initWithCore:_core
+                                                   device:self
+                                               descriptor:descriptor
+                                                    error:nil];
+}
+
+- (nullable id)newDepthStencilStateWithDescriptor:(id)descriptor {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeDepthStencilState alloc] initWithDevice:self
+                                                      descriptor:descriptor
+                                                           error:nil];
+}
+
+- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
+                                              error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                       @"GarnetDevice is not initialized");
+        }
+        return nil;
+    }
+    return [[GarnetNativeRenderPipelineState alloc] initWithCore:_core
+                                                          device:self
+                                                      descriptor:descriptor
+                                                           error:error];
+}
+
+- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
+                                            options:(MTLPipelineOption)options
+                                         reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable * _Nullable)reflection
+                                              error:(NSError * _Nullable * _Nullable)error {
+    if (reflection) {
+        *reflection = nil;
+    }
+    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+}
+
+- (nullable id)newDrawableWithIOSurface:(IOSurfaceRef)iosurface
+                             descriptor:(id)descriptor
+                                  layer:(nullable id)layer {
+    if (!_core || !_ready || !iosurface) {
+        return nil;
+    }
+    GarnetNativeTexture *tex =
+        [[GarnetNativeTexture alloc] initWithCore:_core
+                                           device:self
+                                       descriptor:descriptor
+                                        iosurface:iosurface
+                                            plane:0
+                                            error:nil];
+    if (!tex) {
+        return nil;
+    }
+    const NSUInteger drawID =
+        static_cast<NSUInteger>(_core->nextDrawableID.fetch_add(1ull, std::memory_order_relaxed));
+    return [[GarnetNativeDrawable alloc] initWithTexture:tex layer:layer drawableID:drawID];
+}
+
+/* -------------------------------------------------------------------------
  * Fail-closed unimplemented Metal selectors (never fake-success stubs).
  * ------------------------------------------------------------------------- */
 
@@ -647,11 +767,6 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
         *error = make_native_error(GMNativeMetalErrorUnsupported, msg);
     }
     return nil;
-}
-
-- (nullable id)newTextureWithDescriptor:(id)descriptor {
-    (void)descriptor;
-    return [self unsupportedSelector:_cmd error:nil];
 }
 
 - (nullable id)newHeapWithDescriptor:(id)descriptor {
@@ -686,12 +801,6 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
                               error:(NSError * _Nullable * _Nullable)error {
     (void)source;
     (void)options;
-    return [self unsupportedSelector:_cmd error:error];
-}
-
-- (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
-                                              error:(NSError * _Nullable * _Nullable)error {
-    (void)descriptor;
     return [self unsupportedSelector:_cmd error:error];
 }
 

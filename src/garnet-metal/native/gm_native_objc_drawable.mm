@@ -1,0 +1,116 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_drawable.mm - Pure-native Objective-C++ GarnetNativeDrawable
+ * backed by IOSurface + GarnetNativeTexture (gm_native_iosurface / surface).
+ */
+#import "gm_native_objc_drawable.h"
+
+#include <mutex>
+#include <vector>
+
+@implementation GarnetNativeDrawable {
+    std::mutex _mutex;
+    std::vector<void (^)(id)> _presentedHandlers;
+    BOOL _presented;
+    CFTimeInterval _presentedTime;
+}
+
+- (nullable instancetype)initWithTexture:(GarnetNativeTexture *)texture
+                                   layer:(nullable id)layer
+                              drawableID:(NSUInteger)drawableID {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!texture) {
+        return nil;
+    }
+    _texture = texture;
+    _layer = layer;
+    _drawableID = drawableID;
+    _presented = NO;
+    _presentedTime = 0.0;
+    return self;
+}
+
+- (BOOL)isPresented {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _presented;
+}
+
+- (CFTimeInterval)presentedTime {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _presentedTime;
+}
+
+- (void)present {
+    [self gmCompletePresentAtTime:CACurrentMediaTime()];
+}
+
+- (void)presentAtTime:(CFTimeInterval)presentationTime {
+    [self gmCompletePresentAtTime:presentationTime];
+}
+
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
+    [self gmCompletePresentAtTime:CACurrentMediaTime() + duration];
+}
+
+- (void)addPresentedHandler:(void (^)(id drawable))block {
+    if (!block) {
+        return;
+    }
+    void (^copyBlock)(id) = [block copy];
+    bool alreadyPresented = false;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_presented) {
+            alreadyPresented = true;
+        } else {
+            _presentedHandlers.push_back(copyBlock);
+        }
+    }
+    if (alreadyPresented) {
+        copyBlock(self);
+    }
+}
+
+- (void)gmCompletePresentAtTime:(CFTimeInterval)presentationTime {
+    if ([_texture gmHasIoSurface]) {
+        [_texture gmSyncToIoSurfaceWithError:nil];
+    }
+
+    id layerObj = self.layer;
+    IOSurfaceRef surf = [_texture iosurface];
+    if (layerObj && surf && [layerObj isKindOfClass:[CALayer class]]) {
+        CALayer *caLayer = static_cast<CALayer *>(layerObj);
+        id retainedSurf = (__bridge id)surf;
+        if ([NSThread isMainThread]) {
+            caLayer.contents = retainedSurf;
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                caLayer.contents = retainedSurf;
+            });
+        }
+    }
+
+    std::vector<void (^)(id)> handlers;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (_presented) {
+            return;
+        }
+        _presented = YES;
+        _presentedTime = presentationTime;
+        handlers.swap(_presentedHandlers);
+    }
+
+    for (auto &fn : handlers) {
+        if (fn) {
+            fn(self);
+        }
+    }
+}
+
+@end
