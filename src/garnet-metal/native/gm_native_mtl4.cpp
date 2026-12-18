@@ -1,0 +1,225 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ */
+#include "gm_native_mtl4.h"
+
+#include <limits>
+
+namespace gm::native {
+
+namespace {
+
+bool mul_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a == 0ull || b == 0ull) {
+        out = 0ull;
+        return true;
+    }
+    if (a > std::numeric_limits<uint64_t>::max() / b)
+        return false;
+    out = a * b;
+    return true;
+}
+
+bool add_u64(uint64_t a, uint64_t b, uint64_t &out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b)
+        return false;
+    out = a + b;
+    return true;
+}
+
+} // namespace
+
+bool native_mtl4_build_tensor_descriptor(uint32_t rank,
+                                         const uint64_t *extents,
+                                         const uint64_t *elem_strides,
+                                         uint32_t element_bits,
+                                         uint64_t base_gpu_va,
+                                         uint64_t buffer_bytes,
+                                         NativeTensorGpuDescriptor &out_desc) {
+    out_desc = {};
+    if (rank == 0u || rank > kNativeMtl4TensorMaxRank || !extents || base_gpu_va == 0ull)
+        return false;
+    if (element_bits != 4u && element_bits != 8u && element_bits != 16u && element_bits != 32u)
+        return false;
+
+    const uint32_t elem_bytes = (element_bits == 4u) ? 0u : (element_bits / 8u);
+    const uint32_t min_align = (element_bits == 4u) ? 1u : elem_bytes;
+    if ((base_gpu_va % min_align) != 0ull)
+        return false;
+
+    out_desc.address = base_gpu_va;
+    out_desc.rank = rank;
+    out_desc.element_bytes = elem_bytes;
+
+    /* Row-major default strides when elem_strides == nullptr:
+     *   dim (rank - 1) is innermost contiguous (stride = elem_bytes),
+     *   dim 0 is outermost row stride.
+     * Matches air.tensor.read / air.tensor_ops.matmul2d [M, K] row-major ABI. */
+    uint64_t total_span = 0ull;
+    if (element_bits == 4u) {
+        if ((extents[rank - 1u] & 1ull) != 0ull)
+            return false;
+        uint64_t running = extents[rank - 1u] / 2ull;
+        if (running == 0ull)
+            return false;
+        out_desc.extents[rank - 1u] = extents[rank - 1u];
+        out_desc.byte_strides[rank - 1u] = 0u;
+        total_span = running;
+        for (int d = static_cast<int>(rank) - 2; d >= 0; --d) {
+            if (extents[d] == 0ull)
+                return false;
+            uint64_t bs = running;
+            if (elem_strides) {
+                if (elem_strides[d] == 0ull || (elem_strides[d] & 1ull) != 0ull)
+                    return false;
+                bs = elem_strides[d] / 2ull;
+                if (bs < running)
+                    return false;
+            }
+            uint64_t step = 0ull;
+            if (!mul_u64(extents[d] - 1ull, bs, step) || !add_u64(total_span, step, total_span))
+                return false;
+            out_desc.extents[d] = extents[d];
+            out_desc.byte_strides[d] = bs;
+            if (!mul_u64(extents[d], bs, running))
+                return false;
+        }
+    } else {
+        uint64_t running = elem_bytes;
+        total_span = elem_bytes;
+        for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+            if (extents[d] == 0ull)
+                return false;
+            uint64_t bs = running;
+            if (elem_strides) {
+                if (elem_strides[d] == 0ull || !mul_u64(elem_strides[d], elem_bytes, bs))
+                    return false;
+            }
+            uint64_t step = 0ull;
+            if (!mul_u64(extents[d] - 1ull, bs, step) || !add_u64(total_span, step, total_span))
+                return false;
+            out_desc.extents[d] = extents[d];
+            out_desc.byte_strides[d] = bs;
+            if (!mul_u64(extents[d], bs, running))
+                return false;
+        }
+    }
+
+    if (total_span == 0ull || total_span > buffer_bytes)
+        return false;
+    return true;
+}
+
+bool NativeMtl4CommandAllocator::init(uint64_t base_gpu_va, uint64_t capacity_bytes) {
+    if (base_gpu_va == 0ull || capacity_bytes == 0ull || (base_gpu_va & 15ull) != 0ull)
+        return false;
+    base_gpu_va_ = base_gpu_va;
+    capacity_bytes_ = capacity_bytes;
+    cursor_ = 0u;
+    return true;
+}
+
+void NativeMtl4CommandAllocator::reset() {
+    cursor_ = 0u;
+}
+
+bool NativeMtl4CommandAllocator::allocate(uint64_t bytes,
+                                          uint64_t alignment,
+                                          uint64_t &out_gpu_va,
+                                          uint64_t &out_offset) {
+    if (base_gpu_va_ == 0ull || bytes == 0ull)
+        return false;
+    if (alignment == 0u || (alignment & (alignment - 1ull)) != 0ull)
+        return false;
+    const uint64_t aligned = (cursor_ + (alignment - 1ull)) & ~(alignment - 1ull);
+    if (aligned < cursor_ || aligned > capacity_bytes_ || bytes > capacity_bytes_ - aligned)
+        return false;
+    out_offset = aligned;
+    out_gpu_va = base_gpu_va_ + aligned;
+    cursor_ = aligned + bytes;
+    return true;
+}
+
+NativeMtl4ArgumentTable::NativeMtl4ArgumentTable() {
+    reset();
+}
+
+void NativeMtl4ArgumentTable::reset() {
+    for (uint32_t i = 0; i < kNativeMtl4MaxBindings; ++i)
+        addrs_[i] = 0u;
+    bound_mask_ = 0u;
+}
+
+bool NativeMtl4ArgumentTable::set_address(uint32_t index, uint64_t gpu_va) {
+    if (index >= kNativeMtl4MaxBindings)
+        return false;
+    addrs_[index] = gpu_va;
+    if (gpu_va != 0u)
+        bound_mask_ |= (1u << index);
+    else
+        bound_mask_ &= ~(1u << index);
+    return true;
+}
+
+uint64_t NativeMtl4ArgumentTable::address_at(uint32_t index) const {
+    if (index >= kNativeMtl4MaxBindings)
+        return 0u;
+    return addrs_[index];
+}
+
+std::vector<uint64_t> NativeMtl4ArgumentTable::export_buffer_vas(uint32_t count) const {
+    if (count > kNativeMtl4MaxBindings)
+        count = kNativeMtl4MaxBindings;
+    std::vector<uint64_t> out(count, 0u);
+    for (uint32_t i = 0; i < count; ++i)
+        out[i] = addrs_[i];
+    return out;
+}
+
+bool native_mtl4_plan_indirect_threads_expand(uint64_t src_args_va,
+                                              uint64_t dst_cmd_va,
+                                              const uint32_t local_override[3],
+                                              NativeMtl4IndirectExpandPlan &out_plan) {
+    out_plan = {};
+    if (src_args_va == 0ull || dst_cmd_va == 0ull ||
+        (src_args_va & 3ull) != 0ull || (dst_cmd_va & 3ull) != 0ull) {
+        return false;
+    }
+    out_plan.bundle_entry_name = "mtl4_indirect_threads";
+    out_plan.params.src_addr = src_args_va;
+    out_plan.params.dst_addr = dst_cmd_va;
+    if (local_override) {
+        out_plan.params.local_override[0] = local_override[0];
+        out_plan.params.local_override[1] = local_override[1];
+        out_plan.params.local_override[2] = local_override[2];
+    }
+    out_plan.threads[0] = 1u;
+    out_plan.threads[1] = 1u;
+    out_plan.threads[2] = 1u;
+    out_plan.groups[0] = 1u;
+    out_plan.groups[1] = 1u;
+    out_plan.groups[2] = 1u;
+    return true;
+}
+
+NativeGfx12DispatchIndirectCmd native_mtl4_eval_indirect_threads_ref(
+    const NativeMtl4DispatchThreadsIndirectArgs &src,
+    const uint32_t local_override[3]) {
+    NativeGfx12DispatchIndirectCmd out = {};
+    uint32_t *dst_arr[3] = {&out.groups_x, &out.groups_y, &out.groups_z};
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t g = src.threads_per_grid[i];
+        const uint32_t ov = local_override ? local_override[i] : 0u;
+        const uint32_t l = (ov != 0u) ? ov : src.threads_per_threadgroup[i];
+        if (g == 0u || l == 0u) {
+            *dst_arr[i] = 0u;
+        } else {
+            const uint64_t num = static_cast<uint64_t>(g) + static_cast<uint64_t>(l) - 1ull;
+            *dst_arr[i] = static_cast<uint32_t>(num / l);
+        }
+    }
+    return out;
+}
+
+} // namespace gm::native

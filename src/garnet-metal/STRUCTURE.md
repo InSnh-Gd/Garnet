@@ -44,6 +44,19 @@
 | `pm4/gm_pm4_gfx3d.{h,c}` | Direct GFX12 common 3D (`VS+FS`) PM4 IB builder (`GARNET_NATIVE_PM4_GFX3D=0` kill-switch) consuming RADV-exported pipeline templates and CB/DB/FDCC/HiZ surface descriptors with fail-closed pass/draw eligibility, dirty-state elision, indexed/instanced/indirect draws, GFX12 HiZ partial workaround BOP packets, and full CB/DB/GL2 RADV handoff barriers. |
 | `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and SDMA direct-copy present planning. |
 
+## Pure-native AIR -> NIR -> ACO runtime (`native/`)
+
+Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-native GFX12 compute, blit, 3D graphics, AI/WMMA, Metal 4, and serialized-NIR FX modules built over `NativeMetal-AMD` and direct `'GRNT'` PM4/SDMA/UMQ submission:
+
+| Module | Responsibilities |
+| --- | --- |
+| `native/gm_native_compute_pure.h`, `native/gm_native_compute_runner.{h,cpp}` | Direct GFX12 compute PM4/UMQ, `PKT3_DMA_DATA`, SDMA v7.0, AIR/serialized-NIR compilation, hazard tracking, and VRAM code-heap runner. |
+| `native/gm_native_gfx_pure.h`, `native/gm_native_gfx_runner.{h,cpp}` | Direct GFX12 3D graphics PM4 builder (`VS+FS`, CB/DB/FDCC/HiZ, dynamic state elision, IOSurface import/export). |
+| `native/gm_native_nir_bundle.{h,cpp}` | Self-contained `GMNIRB1` serialized-NIR container (`O_NOFOLLOW` `read()`, Mesa ABI hash enforcement, full-file + per-entry FIPS 180-4 SHA-256, volatile-masked zero-SPIR-V-magic scanner). |
+| `native/gm_native_ai_wmma.{h,cpp}` | Native MLX (`steel_gemm_fused_*`) and MPS Conv2D/GEMM WMMA recognizers, WindowServer/kill-switch policy (`GARNET_MLX_WMMA=0`), and fail-closed `64x64`/`128x128` dispatch planner across all 6 RDNA 4 SKUs. |
+| `native/gm_native_mtl4.{h,cpp}` | 272-byte `NativeTensorGpuDescriptor`, `NativeMtl4CommandAllocator`, `NativeMtl4ArgumentTable`, and `mtl4_indirect_threads` planner + CPU oracle. |
+| `native/gm_native_fx_runner.{h,cpp}` | Pure-native `garnet-fx` MLFG Wave32 WMMA (`f16`/`fp8`), spatial denoise, and temporal denoise planners over `GMNIRB1`. |
+
 ## Objective-C ABI shell units (`garnet_*.m`)
 
 Production builds (`build.sh`) compile 41 independent Objective-C units with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden` (`GarnetDevice.m` is a single-TU compatibility bridge for host/mock tests):

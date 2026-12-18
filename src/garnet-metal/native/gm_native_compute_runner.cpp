@@ -540,17 +540,19 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
     }
 
     nir_shader *nir = nir_out.nir;
-    gm_mesa_cleanup_air_nir(nir);
+    if (!nir->info.cs.has_cooperative_matrix) {
+        gm_mesa_cleanup_air_nir(nir);
 
-    /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
-    NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
-             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
-    NIR_PASS(_, nir, ac_nir_lower_indirect_derefs);
-    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-    nir_lower_idiv_options idiv_opts = {};
-    idiv_opts.allow_fp16 = false;
-    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
-    NIR_PASS(_, nir, nir_opt_dce);
+        /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
+        NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
+                 glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+        NIR_PASS(_, nir, ac_nir_lower_indirect_derefs);
+        NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+        nir_lower_idiv_options idiv_opts = {};
+        idiv_opts.allow_fp16 = false;
+        NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+        NIR_PASS(_, nir, nir_opt_dce);
+    }
 
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
@@ -659,6 +661,113 @@ bool NativeComputeRunner::compile_metallib(const uint8_t *mtlb_data,
     }
     return compile_air_bitcode(fn->bitcode_ptr, fn->bitcode_size, entry_name,
                                local_size, out_kernel, out_error);
+}
+
+bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
+                                                 size_t nir_size,
+                                                 const std::string &name,
+                                                 bool require_wave32,
+                                                 NativeCompiledKernel &out_kernel,
+                                                 std::string &out_error) {
+    out_kernel = {};
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)nir_bytes; (void)nir_size; (void)name; (void)require_wave32;
+    out_error = "compile_serialized_nir requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_) {
+        out_error = "NativeComputeRunner not initialized";
+        return false;
+    }
+    if (!nir_bytes || nir_size == 0u) {
+        out_error = "empty serialized NIR payload";
+        return false;
+    }
+
+    nir_shader *nir = gm_mesa_deserialize_nir(nir_bytes, nir_size, &impl_->nir_opts, out_error);
+    if (!nir)
+        return false;
+
+    gm_aco_compute_compile_options aco_opts;
+    aco_opts.family = impl_->rad_info.family;
+    aco_opts.requires_simdgroup_32 = require_wave32 || nir->info.cs.has_cooperative_matrix;
+    aco_opts.gfx12_cs_divergent_wave32 = false;
+    aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.partial_threadgroups = false;
+    aco_opts.enable_inline_buffer_sgprs = true;
+    aco_opts.record_asm = true;
+    aco_opts.record_ir = false;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
+    ralloc_free(nir);
+
+    if (!compiled.ok) {
+        out_error = "gm_mesa_compile_compute_nir_gfx12 failed: " + compiled.error;
+        return false;
+    }
+
+    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
+    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
+    if (needed_end > code_heap_bo_.size) {
+        out_error = "VRAM code heap exhausted";
+        return false;
+    }
+
+    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
+    std::memcpy(dst, compiled.code.data(), code_bytes);
+    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
+        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    cpu_store_fence();
+
+    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+
+    const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    gm_native_shader_rsrc_input_t rsrc_in = {};
+    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    rsrc_in.float_mode = compiled.config.float_mode;
+    rsrc_in.wave_size = compiled.wave_size;
+    rsrc_in.num_user_sgprs = user_sgprs;
+    rsrc_in.lds_bytes = compiled.config.lds_size;
+    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    rsrc_in.exec_size_bytes = compiled.exec_size;
+    rsrc_in.tidig_comp_cnt = 2u;
+    rsrc_in.wgp_mode = compiled.config.wgp_mode;
+    rsrc_in.tgid_x_en = true;
+    rsrc_in.tgid_y_en = true;
+    rsrc_in.tgid_z_en = true;
+    rsrc_in.tg_size_en = compiled.uses_tg_size_sgpr;
+
+    gm_native_shader_rsrc_regs_t regs = {};
+    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
+        out_error = "gm_native_derive_shader_rsrc failed";
+        return false;
+    }
+
+    out_kernel.name = name;
+    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
+    out_kernel.wave_size = compiled.wave_size;
+    out_kernel.num_vgprs = rsrc_in.num_vgprs;
+    out_kernel.num_sgprs = compiled.config.num_sgprs;
+    out_kernel.spilled_vgprs = compiled.config.spilled_vgprs;
+    out_kernel.spilled_sgprs = compiled.config.spilled_sgprs;
+    out_kernel.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    out_kernel.lds_bytes = compiled.config.lds_size;
+    out_kernel.rsrc1 = regs.rsrc1;
+    out_kernel.rsrc2 = regs.rsrc2;
+    out_kernel.rsrc3 = regs.rsrc3;
+    out_kernel.num_user_sgprs = user_sgprs;
+    out_kernel.inline_buffer_mask = compiled.inline_buffer_mask;
+    out_kernel.uses_simdgroup_32 = aco_opts.requires_simdgroup_32;
+    out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
+    out_kernel.is_partial_variant = false;
+    out_kernel.disasm = std::move(compiled.disasm);
+    return true;
+#endif
 }
 
 NativeSubmitResult NativeComputeRunner::run_dispatches(

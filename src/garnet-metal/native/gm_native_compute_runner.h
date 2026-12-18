@@ -145,6 +145,15 @@ public:
                           NativeCompiledKernel &out_kernel,
                           std::string &out_error);
 
+    /* Deserialize a build-time-baked GMNIRB1 NIR payload via Mesa nir_deserialize,
+     * compile through ACO for GFX12, and upload ISA to the VRAM code heap (zero SPIR-V). */
+    bool compile_serialized_nir(const uint8_t *nir_bytes,
+                                size_t nir_size,
+                                const std::string &name,
+                                bool require_wave32,
+                                NativeCompiledKernel &out_kernel,
+                                std::string &out_error);
+
     /* Execute a sequence of compute dispatches in a single IB using per-CB hazard
      * tracking, dirty-state elision, and Stage Binding Table slot reuse. */
     NativeSubmitResult run_dispatches(const std::vector<NativeDispatchSpec> &dispatches,

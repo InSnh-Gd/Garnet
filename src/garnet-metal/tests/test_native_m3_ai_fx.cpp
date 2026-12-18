@@ -1,0 +1,354 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * test_native_m3_ai_fx.cpp - Linux/macOS ASan+UBSan host regression suite for
+ * pure-native GFX12 GMNIRB1 serialized-NIR bundles, MLX/MPS WMMA recognizers &
+ * planners across all 6 RDNA 4 SKUs, Metal 4 tensor/allocator/indirect helpers,
+ * and garnet-fx MLFG/Denoiser dispatch planners (zero Vulkan, zero SPIR-V).
+ */
+#include "native/gm_native_ai_wmma.h"
+#include "native/gm_native_fx_runner.h"
+#include "native/gm_native_mtl4.h"
+#include "native/gm_native_nir_bundle.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define EXPECT(cond, msg)                                                                          \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));                 \
+            ++g_fail;                                                                              \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+gm_native_gpu_profile_t make_sku_profile(uint32_t gc_version, uint32_t cu_count) {
+    gm_native_gpu_profile_t p = {};
+    p.is_gfx12 = true;
+    p.gc_version = gc_version;
+    p.num_cu = cu_count;
+    p.num_se = (cu_count > 32u) ? 4u : 2u;
+    p.max_se = p.num_se;
+    return p;
+}
+
+void test_gmnirb1_container_and_fail_closed() {
+    using namespace gm::native;
+
+    constexpr uint64_t kAbi = 0xDE6024E0690B3CF2ull;
+    Gmnirb1Builder b(kAbi, "6f710eefeb64");
+
+    /* 1. Reject SPIR-V magic in payload (both LE and BE) */
+    Gmnirb1EntryInput bad_spv_le;
+    bad_spv_le.name = "bad_le";
+    bad_spv_le.kind = Gmnirb1ShaderKind::ClassA_Mtl4;
+    bad_spv_le.nir_bytes = {0x00, 0x03, 0x02, 0x23, 0x07, 0x99};
+    EXPECT(b.add_entry(bad_spv_le) == Gmnirb1Status::ForbiddenSpirvMagic, "LE SPIR-V must be rejected");
+
+    Gmnirb1EntryInput bad_spv_be;
+    bad_spv_be.name = "bad_be";
+    bad_spv_be.kind = Gmnirb1ShaderKind::ClassA_Mtl4;
+    bad_spv_be.nir_bytes = {0x07, 0x23, 0x02, 0x03};
+    EXPECT(b.add_entry(bad_spv_be) == Gmnirb1Status::ForbiddenSpirvMagic, "BE SPIR-V must be rejected");
+
+    /* 2. Add valid serialized-NIR-like payloads */
+    Gmnirb1EntryInput e1;
+    e1.name = "mtl4_indirect_threads";
+    e1.kind = Gmnirb1ShaderKind::ClassA_Mtl4;
+    e1.variant_key = 1u;
+    e1.workgroup_size[0] = 1u; e1.workgroup_size[1] = 1u; e1.workgroup_size[2] = 1u;
+    e1.num_ssbos = 1u;
+    e1.nir_bytes = {0x4E, 0x49, 0x52, 0x01, 0x10, 0x20, 0x30, 0x40};
+    EXPECT(b.add_entry(e1) == Gmnirb1Status::Ok, "add e1");
+    EXPECT(b.add_entry(e1) == Gmnirb1Status::DuplicateEntry, "duplicate rejected");
+
+    Gmnirb1EntryInput e2;
+    e2.name = "mlx_gemm_f16_nt_aligned";
+    e2.kind = Gmnirb1ShaderKind::ClassB_AiWmma;
+    e2.variant_key = 0x103u;
+    e2.workgroup_size[0] = 128u; e2.workgroup_size[1] = 1u; e2.workgroup_size[2] = 1u;
+    e2.flags = GMNIRB1_FLAG_REQUIRE_WAVE32 | GMNIRB1_FLAG_USES_WMMA;
+    e2.num_ssbos = 4u;
+    e2.nir_bytes = {0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44, 0x55};
+    EXPECT(b.add_entry(e2) == Gmnirb1Status::Ok, "add e2");
+
+    std::vector<uint8_t> raw;
+    EXPECT(b.finalize(raw) == Gmnirb1Status::Ok, "finalize");
+    EXPECT(!gmnirb1_contains_spirv_magic(raw.data(), raw.size()), "bundle has 0 SPIR-V magic");
+
+    /* 3. Round-trip load */
+    Gmnirb1Bundle loaded;
+    EXPECT(loaded.load_from_bytes(raw, kAbi) == Gmnirb1Status::Ok, "load valid");
+    EXPECT(loaded.is_loaded(), "is_loaded");
+    EXPECT(loaded.mesa_abi_hash() == kAbi, "abi hash");
+    EXPECT(loaded.mesa_commit() == "6f710eefeb64", "mesa commit");
+    const auto *v2 = loaded.find("mlx_gemm_f16_nt_aligned");
+    EXPECT(v2 != nullptr && v2->nir_size == e2.nir_bytes.size(), "find e2");
+    EXPECT(std::memcmp(v2->nir_data, e2.nir_bytes.data(), e2.nir_bytes.size()) == 0, "payload match");
+
+    /* 4. ABI drift fail-closed */
+    Gmnirb1Bundle wrong_abi;
+    EXPECT(wrong_abi.load_from_bytes(raw, kAbi ^ 1ull) == Gmnirb1Status::AbiMismatch, "abi mismatch");
+
+    /* 5. Tamper detection */
+    std::vector<uint8_t> tampered = raw;
+    tampered.back() ^= 0xFFu;
+    Gmnirb1Bundle bad_hash;
+    EXPECT(bad_hash.load_from_bytes(tampered, kAbi) == Gmnirb1Status::CorruptHash, "tamper caught");
+
+    /* 6. Truncation rejection */
+    std::vector<uint8_t> trunc(raw.begin(), raw.begin() + 64);
+    EXPECT(bad_hash.load_from_bytes(trunc, kAbi) == Gmnirb1Status::TruncatedOrOverflow, "trunc caught");
+
+    /* 7. File load + symlink O_NOFOLLOW rejection */
+    const char *tmp_env = std::getenv("TMPDIR");
+    std::string dir = (tmp_env && tmp_env[0]) ? std::string(tmp_env) : "/tmp";
+    std::string fpath = dir + "/test_gmnirb1_" + std::to_string(::getpid()) + ".bin";
+    std::string spath = dir + "/test_gmnirb1_" + std::to_string(::getpid()) + ".sym";
+    {
+        std::ofstream ofs(fpath, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+    Gmnirb1Bundle from_file;
+    EXPECT(from_file.load_from_file(fpath, kAbi) == Gmnirb1Status::Ok, "load_from_file");
+    ::unlink(spath.c_str());
+    if (::symlink(fpath.c_str(), spath.c_str()) == 0) {
+        Gmnirb1Bundle from_sym;
+        EXPECT(from_sym.load_from_file(spath, kAbi) == Gmnirb1Status::SymlinkRefused, "symlink refused");
+        ::unlink(spath.c_str());
+    }
+    ::unlink(fpath.c_str());
+
+    ++g_pass;
+    std::printf("[PASS] test_gmnirb1_container_and_fail_closed\n");
+}
+
+void test_ai_wmma_recognizers_and_all_6_rdna4_skus() {
+    using namespace gm::native;
+
+    /* Policy checks */
+    EXPECT(native_ai_wmma_enabled(false, nullptr), "default ON outside WS");
+    EXPECT(native_ai_wmma_enabled(false, "1"), "explicit 1 ON");
+    EXPECT(!native_ai_wmma_enabled(false, "0"), "GARNET_MLX_WMMA=0 disables");
+    EXPECT(!native_ai_wmma_enabled(true, "1"), "WindowServer always OFF");
+
+    /* MLX recognizer */
+    NativeWmmaFcFlags fcs{};
+    fcs.has_explicit_fcs = true;
+    NativeAirBufferSlotSummary mlx_slots{};
+    mlx_slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
+
+    NativeWmmaKernelMatch m{};
+    EXPECT(native_ai_wmma_match_mlx("steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16_wm2_wn2",
+                                    fcs, mlx_slots, m), "match MLX NT FP16");
+    EXPECT(m.eligible && !m.is_mps && m.dtype == NativeWmmaDtype::Fp16 && !m.trans_a && m.trans_b, "NT FP16 fields");
+
+    EXPECT(native_ai_wmma_match_mlx("steel_gemm_fused_nn_bfloat16_bfloat16_bm64_bn64_bk32",
+                                    fcs, mlx_slots, m), "match MLX NN BF16");
+    EXPECT(m.dtype == NativeWmmaDtype::Bf16 && !m.trans_a && !m.trans_b, "NN BF16 fields");
+
+    /* Fail-closed rejections */
+    NativeWmmaFcFlags bad_fc = fcs;
+    bad_fc.do_axpby = true;
+    EXPECT(!native_ai_wmma_match_mlx("steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16",
+                                     bad_fc, mlx_slots, m), "reject do_axpby");
+    EXPECT(!native_ai_wmma_match_mlx("steel_gemm_fused_nn_float32_float32_bm64_bn64_bk16",
+                                     fcs, mlx_slots, m), "reject fp32");
+    NativeAirBufferSlotSummary bad_slots = mlx_slots;
+    bad_slots.buffer_slot_mask |= (1u << 2u);
+    EXPECT(!native_ai_wmma_match_mlx("steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16",
+                                     fcs, bad_slots, m), "reject extra slot 2");
+
+    /* MPS recognizer */
+    NativeAirBufferSlotSummary mps_slots{};
+    mps_slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 2u) | (1u << 3u) | (1u << 4u);
+    NativeWmmaKernelMatch mps_m{};
+    EXPECT(native_ai_wmma_match_mps("mps_conv2d_f16_bias_relu", mps_slots, mps_m), "match MPS conv2d");
+    EXPECT(mps_m.is_mps && mps_m.has_bias && mps_m.apply_relu, "MPS flags");
+    EXPECT(native_ai_wmma_bundle_name(mps_m, false) == "mps_conv2d_wmma_f16_bias_relu", "MPS bundle name");
+
+    /* Verify dispatch planning across ALL 6 RDNA 4 SKUs (Navi 48 + Navi 44) */
+    struct SkuDef { const char *name; uint32_t family; uint32_t cus; };
+    static constexpr SkuDef kSkus[6] = {
+        {"RX 9070 XT",       1201u, 64u},
+        {"RX 9070",          1201u, 56u},
+        {"RX 9070 GRE",      1201u, 48u},
+        {"RX 9060 XT 16GB",  1200u, 32u},
+        {"RX 9060 XT 8GB",   1200u, 32u},
+        {"RX 9060",          1200u, 28u},
+    };
+    EXPECT(native_ai_wmma_match_mlx("steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16",
+                                    fcs, mlx_slots, m), "re-match NT FP16");
+
+    NativeMlxGemmParams gp{};
+    gp.m = 2048; gp.n = 2048; gp.k = 2048;
+    gp.lda = 2048; gp.ldb = 2048; gp.ldd = 2048;
+    gp.tiles_m = 32; gp.tiles_n = 32;
+    gp.batch_ndim = 0;
+
+    NativeWmmaDispatchInput din{};
+    din.params_ptr = reinterpret_cast<const uint8_t *>(&gp);
+    din.params_len = sizeof(gp);
+    din.orig_grid_z = 1u;
+    const uint64_t mat_bytes = 2048ull * 2048ull * 2ull;
+    din.a_va = 0x10000000ull; din.a_len = mat_bytes;
+    din.b_va = 0x20000000ull; din.b_len = mat_bytes;
+    din.d_va = 0x30000000ull; din.d_len = mat_bytes;
+
+    for (const auto &sku : kSkus) {
+        gm_native_gpu_profile_t prof = make_sku_profile(sku.family, sku.cus);
+        NativeWmmaDispatchPlan plan{};
+        EXPECT(native_ai_wmma_plan_dispatch(m, prof, din, plan), sku.name);
+        EXPECT(plan.aligned_64x64x32 && plan.tile_128x128, "2048^3 selects 128x128 fast path");
+        EXPECT(plan.bundle_entry_name == "mlx_gemm_f16_nt_128x128", "128x128 bundle name");
+        EXPECT(plan.groups[0] == 16u && plan.groups[1] == 16u && plan.groups[2] == 1u, "16x16x1 grid");
+        EXPECT(plan.threads[0] == 256u, "256 threads/WG");
+    }
+
+    /* 64x64 aligned shape selects 64x64 4-wave aligned path */
+    {
+        NativeMlxGemmParams gp64 = gp;
+        gp64.m = 64; gp64.n = 64; gp64.k = 64;
+        gp64.lda = 64; gp64.ldb = 64; gp64.ldd = 64;
+        NativeWmmaDispatchInput din64 = din;
+        din64.params_ptr = reinterpret_cast<const uint8_t *>(&gp64);
+        NativeWmmaDispatchPlan p64{};
+        gm_native_gpu_profile_t prof9060_64 = make_sku_profile(1200u, 32u);
+        EXPECT(native_ai_wmma_plan_dispatch(m, prof9060_64, din64, p64), "64^3 aligned plan");
+        EXPECT(p64.aligned_64x64x32 && !p64.tile_128x128, "64^3 uses 64x64 tile");
+        EXPECT(p64.bundle_entry_name == "mlx_gemm_f16_nt_aligned" && p64.threads[0] == 128u, "64^3 entry");
+    }
+
+    /* Fail-closed: aliasing D with A/B and OOB buffer length */
+    gm_native_gpu_profile_t prof9060 = make_sku_profile(1200u, 32u);
+    NativeWmmaDispatchPlan bad_plan{};
+    NativeWmmaDispatchInput alias_in = din;
+    alias_in.d_aliases_a_or_b = true;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof9060, alias_in, bad_plan), "reject aliasing");
+    NativeWmmaDispatchInput short_in = din;
+    short_in.d_len = mat_bytes - 2u;
+    EXPECT(!native_ai_wmma_plan_dispatch(m, prof9060, short_in, bad_plan), "reject short buffer");
+
+    ++g_pass;
+    std::printf("[PASS] test_ai_wmma_recognizers_and_all_6_rdna4_skus\n");
+}
+
+void test_mtl4_tensor_allocator_and_indirect() {
+    using namespace gm::native;
+
+    /* 1. 2D row-major FP16 tensor descriptor */
+    const uint64_t ext2[2] = {64u, 32u};
+    NativeTensorGpuDescriptor desc{};
+    EXPECT(native_mtl4_build_tensor_descriptor(2u, ext2, nullptr, 16u, 0x40000000ull, 64u * 32u * 2u, desc),
+           "2D fp16 tensor");
+    EXPECT(desc.rank == 2u && desc.element_bytes == 2u, "rank/eb");
+    EXPECT(desc.extents[0] == 64u && desc.extents[1] == 32u, "extents");
+    EXPECT(desc.byte_strides[0] == 64u && desc.byte_strides[1] == 2u, "row-major byte strides");
+    /* Reject too-small backing buffer & misaligned VA */
+    EXPECT(!native_mtl4_build_tensor_descriptor(2u, ext2, nullptr, 16u, 0x40000000ull, 64u * 32u * 2u - 1u, desc),
+           "reject short tensor buf");
+    EXPECT(!native_mtl4_build_tensor_descriptor(2u, ext2, nullptr, 16u, 0x40000001ull, 64u * 32u * 2u, desc),
+           "reject unaligned tensor VA");
+
+    /* 2. Packed 4-bit tensor */
+    const uint64_t ext4[2] = {16u, 32u};
+    EXPECT(native_mtl4_build_tensor_descriptor(2u, ext4, nullptr, 4u, 0x50000000ull, 16u * 16u, desc),
+           "4-bit packed tensor");
+    EXPECT(desc.element_bytes == 0u && desc.byte_strides[0] == 16u, "4-bit stride");
+
+    /* 3. Command allocator & argument table */
+    NativeMtl4CommandAllocator alloc;
+    EXPECT(alloc.init(0x60000000ull, 4096u), "init allocator");
+    uint64_t va0 = 0, off0 = 0, va1 = 0, off1 = 0;
+    EXPECT(alloc.allocate(32u, 16u, va0, off0) && va0 == 0x60000000ull && off0 == 0u, "alloc 0");
+    EXPECT(alloc.allocate(272u, 64u, va1, off1) && off1 == 64u && va1 == 0x60000040ull, "alloc 1 aligned 64");
+    EXPECT(!alloc.allocate(4096u, 16u, va1, off1), "OOM fail-closed");
+    alloc.reset();
+    EXPECT(alloc.used_bytes() == 0u, "reset");
+
+    NativeMtl4ArgumentTable tbl;
+    EXPECT(tbl.set_address(0u, va0) && tbl.set_address(2u, va1), "bind slots");
+    EXPECT(!tbl.set_address(31u, va0), "slot 31 reserved");
+    EXPECT(tbl.bound_mask() == ((1u << 0u) | (1u << 2u)), "bound mask");
+    auto vas = tbl.export_buffer_vas(3u);
+    EXPECT(vas.size() == 3u && vas[0] == va0 && vas[1] == 0u && vas[2] == va1, "export vas");
+
+    /* 4. Class A mtl4_indirect_threads plan + reference math */
+    const uint32_t ov[3] = {64u, 0u, 1u};
+    NativeMtl4IndirectExpandPlan plan{};
+    EXPECT(native_mtl4_plan_indirect_threads_expand(0x70000000ull, 0x70000100ull, ov, plan), "plan indirect");
+    EXPECT(plan.bundle_entry_name == "mtl4_indirect_threads" && plan.threads[0] == 1u, "plan fields");
+    EXPECT(!native_mtl4_plan_indirect_threads_expand(0x70000001ull, 0x70000100ull, ov, plan), "reject unaligned src");
+
+    NativeMtl4DispatchThreadsIndirectArgs src{};
+    src.threads_per_grid[0] = 1000u; src.threads_per_grid[1] = 17u; src.threads_per_grid[2] = 0u;
+    src.threads_per_threadgroup[0] = 32u; src.threads_per_threadgroup[1] = 8u; src.threads_per_threadgroup[2] = 1u;
+    auto cmd = native_mtl4_eval_indirect_threads_ref(src, ov);
+    /* X: ceil(1000/64)=16 (override 64); Y: ceil(17/8)=3 (fallback local 8); Z: 0 (grid 0) */
+    EXPECT(cmd.groups_x == 16u && cmd.groups_y == 3u && cmd.groups_z == 0u, "indirect ceil-div math");
+
+    ++g_pass;
+    std::printf("[PASS] test_mtl4_tensor_allocator_and_indirect\n");
+}
+
+void test_fx_runner_planners() {
+    using namespace gm::native;
+
+    gm_native_gpu_profile_t prof = make_sku_profile(1200u, 32u);
+    NativeFxDispatchPlan plan{};
+
+    NativeMlfgWmmaParams mlfg{};
+    mlfg.width = 1920u; mlfg.height = 1080u;
+    mlfg.layer_flags = 1u; mlfg.dequant_scale = 0.0625f;
+    EXPECT(native_fx_plan_mlfg_wmma_block(prof, mlfg, false, plan), "MLFG FP16 plan");
+    EXPECT(plan.bundle_entry_name == "mlfg_wmma_block_f16" && plan.require_wave32 &&
+           plan.threads[0] == 32u && plan.groups[0] == (1920u * 1080u) / 16u &&
+           plan.mlfg_pc.num_tiles == plan.groups[0], "MLFG FP16 grid + PC num_tiles");
+    EXPECT(native_fx_plan_mlfg_wmma_block(prof, mlfg, true, plan), "MLFG FP8 plan");
+    EXPECT(plan.bundle_entry_name == "mlfg_wmma_block_fp8", "MLFG FP8 entry");
+    mlfg.layer_flags = 4u;
+    EXPECT(!native_fx_plan_mlfg_wmma_block(prof, mlfg, false, plan), "reject unknown layer_flags");
+
+    NativeSpatialDenoiseParams sp{};
+    sp.width = 3840u; sp.height = 2160u; sp.flags = 0u; sp.luma_sigma = 0.25f;
+    EXPECT(native_fx_plan_spatial_denoise(sp, plan), "spatial denoise plan");
+    EXPECT(plan.bundle_entry_name == "spatial_denoise" && plan.groups[0] == 480u && plan.groups[1] == 270u,
+           "4K spatial grid");
+    sp.luma_sigma = -1.0f;
+    EXPECT(!native_fx_plan_spatial_denoise(sp, plan), "reject non-positive sigma");
+
+    NativeTemporalDenoiseParams tp{};
+    tp.width = 1920u; tp.height = 1080u; tp.alpha = 0.15f; tp.reset = 0u;
+    EXPECT(native_fx_plan_temporal_denoise(tp, plan), "temporal denoise plan");
+    EXPECT(plan.bundle_entry_name == "temporal_denoise" && plan.groups[0] == 240u && plan.groups[1] == 135u,
+           "1080p temporal grid");
+    tp.alpha = 1.5f;
+    EXPECT(!native_fx_plan_temporal_denoise(tp, plan), "reject alpha > 1");
+
+    ++g_pass;
+    std::printf("[PASS] test_fx_runner_planners\n");
+}
+
+} // namespace
+
+int main() {
+    test_gmnirb1_container_and_fail_closed();
+    test_ai_wmma_recognizers_and_all_6_rdna4_skus();
+    test_mtl4_tensor_allocator_and_indirect();
+    test_fx_runner_planners();
+    std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
