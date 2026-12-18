@@ -1187,6 +1187,282 @@ static inline bool gm_native_sdma7_build_tiled_sub_window(
     return true;
 }
 
+/* ---- 6. Multi-SKU SDMA Engine Count Helper ---- */
+
+#define GM_NATIVE_SDMA_MAX_INSTANCES               2u
+#define GM_NATIVE_SDMA_ENGINE_0                    0u
+#define GM_NATIVE_SDMA_ENGINE_1                    1u
+
+/*
+ * Return active SDMA engine count for a GFX12 GC version.
+ * Navi 44 (GC 12.0.0 / RX 9060 XT) = 1 (SDMA0 only).
+ * Navi 48 (GC 12.0.1 / RX 9070 XT / 9070 / 9070 GRE) = 2 (SDMA0 + SDMA1).
+ * Unknown / invalid GC version fails closed to 1 (SDMA0 only).
+ */
+static inline uint32_t gm_native_sdma_instance_count_for_gc(uint32_t gc_version) {
+    if (gc_version == GM_NATIVE_GC_12_0_1_NAVI48)
+        return 2u;
+    return 1u;
+}
+
+/* ---- 7. 4B Pitched Compute-Shader Copy (`buf_copy_plane4`) Shared ABI ---- */
+
+#define GM_NATIVE_BUF_COPY_PLANE4_ABI_VERSION      1u
+#define GM_NATIVE_BLIT_PLANE4_ELEM_BYTES           4u
+#define GM_NATIVE_BLIT_PLANE4_WG_X                 64u
+#define GM_NATIVE_BLIT_PLANE4_WG_Y                 1u
+#define GM_NATIVE_BLIT_PLANE4_WG_Z                 1u
+
+#define GM_NATIVE_PLANE4_FLAG_TEMPORAL_NT          (1u << 0)
+#define GM_NATIVE_PLANE4_FLAG_NON_OVERLAP_VERIFIED (1u << 1)
+#define GM_NATIVE_PLANE4_FLAG_HAS_3D_SLICES        (1u << 2)
+
+/*
+ * 64-byte push-constant ABI shared with NativeMetal-AMD `gm_nir_meta_blit`
+ * `buf_copy_plane4` meta-compute kernel.
+ *
+ * Each invocation copies one 4-byte dword at (x_dw, y_row, z_slice):
+ *   src_dw = z_slice * src_slice_pitch_dwords + y_row * src_row_pitch_dwords + x_dw
+ *   dst_dw = z_slice * dst_slice_pitch_dwords + y_row * dst_row_pitch_dwords + x_dw
+ */
+typedef struct gm_native_buf_copy_plane4_push {
+    uint64_t src_va;                 /* offset  0: 4B-aligned canonical 48-bit source VA */
+    uint64_t dst_va;                 /* offset  8: 4B-aligned canonical 48-bit dest VA */
+    uint32_t row_dwords;             /* offset 16: width per row in 4B words (>= 1) */
+    uint32_t row_count;              /* offset 20: rows per slice (>= 1) */
+    uint32_t src_row_pitch_dwords;   /* offset 24: source row stride in 4B words (>= row_dwords) */
+    uint32_t dst_row_pitch_dwords;   /* offset 28: dest row stride in 4B words (>= row_dwords) */
+    uint32_t src_slice_pitch_dwords; /* offset 32: source slice stride in 4B words */
+    uint32_t dst_slice_pitch_dwords; /* offset 36: dest slice stride in 4B words */
+    uint32_t slice_count;            /* offset 40: number of slices (>= 1) */
+    uint32_t flags;                  /* offset 44: GM_NATIVE_PLANE4_FLAG_* */
+    uint32_t reserved[4];            /* offset 48: ABI zero-padding for Track 4 extensions */
+} gm_native_buf_copy_plane4_push_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(gm_native_buf_copy_plane4_push_t) == 64u,
+              "gm_native_buf_copy_plane4_push_t must remain exactly 64 bytes");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_va) == 0u, "src_va offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_va) == 8u, "dst_va offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, row_dwords) == 16u, "row_dwords offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, row_count) == 20u, "row_count offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_row_pitch_dwords) == 24u, "src_row_pitch_dwords offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_row_pitch_dwords) == 28u, "dst_row_pitch_dwords offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_slice_pitch_dwords) == 32u, "src_slice_pitch_dwords offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_slice_pitch_dwords) == 36u, "dst_slice_pitch_dwords offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, slice_count) == 40u, "slice_count offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, flags) == 44u, "flags offset");
+static_assert(offsetof(gm_native_buf_copy_plane4_push_t, reserved) == 48u, "reserved offset");
+#else
+_Static_assert(sizeof(gm_native_buf_copy_plane4_push_t) == 64u,
+               "gm_native_buf_copy_plane4_push_t must remain exactly 64 bytes");
+_Static_assert(offsetof(gm_native_buf_copy_plane4_push_t, flags) == 44u, "flags offset");
+_Static_assert(offsetof(gm_native_buf_copy_plane4_push_t, reserved) == 48u, "reserved offset");
+#endif
+
+typedef struct gm_native_buf_copy_plane4_req {
+    uint64_t src_bo_id;
+    uint64_t src_gpu_va;
+    uint64_t src_offset;
+    uint64_t src_len;
+    uint64_t src_row_pitch_bytes;   /* 0 => tightly packed row_bytes */
+    uint64_t src_slice_pitch_bytes; /* 0 => tight slice (row_count * src_row_pitch_bytes) */
+
+    uint64_t dst_bo_id;
+    uint64_t dst_gpu_va;
+    uint64_t dst_offset;
+    uint64_t dst_len;
+    uint64_t dst_row_pitch_bytes;   /* 0 => tightly packed row_bytes */
+    uint64_t dst_slice_pitch_bytes; /* 0 => tight slice (row_count * dst_row_pitch_bytes) */
+
+    uint64_t row_bytes;             /* Multiple of 4, >= 4 */
+    uint32_t row_count;             /* >= 1 */
+    uint32_t slice_count;           /* 0 => 1 */
+    bool     temporal_nt;
+    bool     dst_read_only;
+} gm_native_buf_copy_plane4_req_t;
+
+typedef struct gm_native_buf_copy_plane4_plan {
+    gm_native_blit_status_t          status;
+    gm_native_buf_copy_plane4_push_t push;
+    uint32_t                         dispatch_groups[3];
+    uint64_t                         src_required_bytes;
+    uint64_t                         dst_required_bytes;
+    uint64_t                         total_copy_bytes;
+} gm_native_buf_copy_plane4_plan_t;
+
+static inline bool gm_native_blit_plane4_span_bytes(uint64_t row_bytes,
+                                                    uint32_t row_count,
+                                                    uint32_t slice_count,
+                                                    uint64_t row_pitch,
+                                                    uint64_t slice_pitch,
+                                                    uint64_t *out_required) {
+    if (row_bytes == 0ull || row_count == 0u || slice_count == 0u || !out_required)
+        return false;
+    if (row_pitch < row_bytes)
+        return false;
+    const uint64_t prior_rows = (uint64_t)(row_count - 1u);
+    if (prior_rows > 0ull && prior_rows > (UINT64_MAX - row_bytes) / row_pitch)
+        return false;
+    const uint64_t tight_slice = prior_rows * row_pitch + row_bytes;
+    if (slice_count == 1u) {
+        *out_required = tight_slice;
+        return true;
+    }
+    if (slice_pitch < tight_slice)
+        return false;
+    const uint64_t prior_slices = (uint64_t)(slice_count - 1u);
+    if (prior_slices > (UINT64_MAX - tight_slice) / slice_pitch)
+        return false;
+    *out_required = prior_slices * slice_pitch + tight_slice;
+    return true;
+}
+
+static inline gm_native_blit_status_t gm_native_blit_plan_buf_copy_plane4(
+    const gm_native_buf_copy_plane4_req_t *req,
+    gm_native_buf_copy_plane4_plan_t *out) {
+    if (!out)
+        return GM_NATIVE_BLIT_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    if (!req || req->row_bytes == 0ull || req->row_count == 0u) {
+        out->status = GM_NATIVE_BLIT_ERR_INVALID_ARG;
+        return out->status;
+    }
+    if (req->dst_read_only) {
+        out->status = GM_NATIVE_BLIT_ERR_READ_ONLY;
+        return out->status;
+    }
+
+    const uint32_t slices = req->slice_count ? req->slice_count : 1u;
+    const uint64_t src_row_pitch = req->src_row_pitch_bytes ? req->src_row_pitch_bytes : req->row_bytes;
+    const uint64_t dst_row_pitch = req->dst_row_pitch_bytes ? req->dst_row_pitch_bytes : req->row_bytes;
+
+    /* Strict 4-byte alignment required for plane4 dword copy ABI. */
+    if (((req->row_bytes | src_row_pitch | dst_row_pitch |
+          req->src_slice_pitch_bytes | req->dst_slice_pitch_bytes) & 3ull) != 0ull) {
+        out->status = GM_NATIVE_BLIT_ERR_UNALIGNED;
+        return out->status;
+    }
+    if (src_row_pitch < req->row_bytes || dst_row_pitch < req->row_bytes) {
+        out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+        return out->status;
+    }
+
+    uint64_t src_slice_pitch = req->src_slice_pitch_bytes;
+    if (src_slice_pitch == 0ull) {
+        if ((uint64_t)req->row_count > UINT64_MAX / src_row_pitch) {
+            out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+            return out->status;
+        }
+        src_slice_pitch = (uint64_t)req->row_count * src_row_pitch;
+    }
+    uint64_t dst_slice_pitch = req->dst_slice_pitch_bytes;
+    if (dst_slice_pitch == 0ull) {
+        if ((uint64_t)req->row_count > UINT64_MAX / dst_row_pitch) {
+            out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+            return out->status;
+        }
+        dst_slice_pitch = (uint64_t)req->row_count * dst_row_pitch;
+    }
+
+    /* Check 32-bit dword field limits in push-constant ABI. */
+    if ((req->row_bytes >> 2) == 0ull || (req->row_bytes >> 2) > 0xFFFFFFFFull ||
+        (src_row_pitch >> 2) > 0xFFFFFFFFull || (dst_row_pitch >> 2) > 0xFFFFFFFFull ||
+        (src_slice_pitch >> 2) > 0xFFFFFFFFull || (dst_slice_pitch >> 2) > 0xFFFFFFFFull) {
+        out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+        return out->status;
+    }
+
+    uint64_t src_req = 0ull, dst_req = 0ull;
+    if (!gm_native_blit_plane4_span_bytes(req->row_bytes, req->row_count, slices,
+                                          src_row_pitch, src_slice_pitch, &src_req) ||
+        !gm_native_blit_plane4_span_bytes(req->row_bytes, req->row_count, slices,
+                                          dst_row_pitch, dst_slice_pitch, &dst_req)) {
+        out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+        return out->status;
+    }
+    if (req->src_offset > req->src_len || src_req > req->src_len - req->src_offset ||
+        req->dst_offset > req->dst_len || dst_req > req->dst_len - req->dst_offset) {
+        out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+        return out->status;
+    }
+
+    uint64_t src_va = 0ull, dst_va = 0ull;
+    if (!gm_native_blit_va_range_valid(req->src_gpu_va, req->src_offset, src_req, &src_va) ||
+        !gm_native_blit_va_range_valid(req->dst_gpu_va, req->dst_offset, dst_req, &dst_va)) {
+        out->status = GM_NATIVE_BLIT_ERR_BAD_VA;
+        return out->status;
+    }
+    if (((src_va | dst_va) & 3ull) != 0ull) {
+        out->status = GM_NATIVE_BLIT_ERR_UNALIGNED;
+        return out->status;
+    }
+    if (gm_native_blit_va_ranges_overlap(src_va, src_req, dst_va, dst_req)) {
+        out->status = GM_NATIVE_BLIT_ERR_OVERLAP;
+        return out->status;
+    }
+
+    const uint64_t row_dwords = req->row_bytes >> 2;
+    const uint32_t groups_x = gm_native_blit_ceil_div_u64(row_dwords, GM_NATIVE_BLIT_PLANE4_WG_X);
+    if (groups_x == 0u) {
+        out->status = GM_NATIVE_BLIT_ERR_OUT_OF_BOUNDS;
+        return out->status;
+    }
+
+    out->push.src_va = src_va;
+    out->push.dst_va = dst_va;
+    out->push.row_dwords = (uint32_t)row_dwords;
+    out->push.row_count = req->row_count;
+    out->push.src_row_pitch_dwords = (uint32_t)(src_row_pitch >> 2);
+    out->push.dst_row_pitch_dwords = (uint32_t)(dst_row_pitch >> 2);
+    out->push.src_slice_pitch_dwords = (uint32_t)(src_slice_pitch >> 2);
+    out->push.dst_slice_pitch_dwords = (uint32_t)(dst_slice_pitch >> 2);
+    out->push.slice_count = slices;
+    out->push.flags = GM_NATIVE_PLANE4_FLAG_NON_OVERLAP_VERIFIED |
+                      (req->temporal_nt ? GM_NATIVE_PLANE4_FLAG_TEMPORAL_NT : 0u) |
+                      ((slices > 1u) ? GM_NATIVE_PLANE4_FLAG_HAS_3D_SLICES : 0u);
+
+    out->dispatch_groups[0] = groups_x;
+    out->dispatch_groups[1] = req->row_count;
+    out->dispatch_groups[2] = slices;
+    out->src_required_bytes = src_req;
+    out->dst_required_bytes = dst_req;
+    out->total_copy_bytes = req->row_bytes * (uint64_t)req->row_count * (uint64_t)slices;
+    out->status = GM_NATIVE_BLIT_OK;
+    return out->status;
+}
+
+static inline gm_native_blit_status_t gm_native_blit_emit_buf_copy_plane4(
+    gm_native_compute_encoder_t *enc,
+    const gm_native_blit_kernel_desc_t *plane4_kernel,
+    const gm_native_buf_copy_plane4_req_t *req,
+    uint64_t push_gpu_va,
+    gm_native_buf_copy_plane4_push_t *out_push,
+    gm_native_buf_copy_plane4_plan_t *out_plan) {
+    if (!enc || !plane4_kernel || !req)
+        return GM_NATIVE_BLIT_ERR_INVALID_ARG;
+
+    gm_native_buf_copy_plane4_plan_t plan;
+    const gm_native_blit_status_t st = gm_native_blit_plan_buf_copy_plane4(req, &plan);
+    if (out_plan)
+        *out_plan = plan;
+    if (st != GM_NATIVE_BLIT_OK)
+        return st;
+    if (out_push)
+        *out_push = plan.push;
+
+    const gm_native_bo_access_t accesses[2] = {
+        {req->src_bo_id ? req->src_bo_id : req->src_gpu_va,
+         req->src_offset, plan.src_required_bytes, GM_NATIVE_HAZARD_ACCESS_READ},
+        {req->dst_bo_id ? req->dst_bo_id : req->dst_gpu_va,
+         req->dst_offset, plan.dst_required_bytes, GM_NATIVE_HAZARD_ACCESS_WRITE},
+    };
+    const gm_native_hazard_op_t h_op = {accesses, 2u, false, false, false, false};
+
+    return gm_native_blit_emit_compute_step(enc, plane4_kernel, plan.dispatch_groups,
+                                            push_gpu_va, 0ull, &h_op);
+}
+
 #ifdef __cplusplus
 }
 #endif
