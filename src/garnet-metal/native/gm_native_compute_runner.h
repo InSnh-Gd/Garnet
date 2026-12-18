@@ -32,6 +32,26 @@ struct NativeBuffer {
     bool     is_vram = false;
 };
 
+struct NativeFuncConstBinding {
+    uint32_t index = 0u;
+    uint32_t type  = 0u;
+    uint32_t size  = 0u;
+    uint8_t  data[32] = {};
+};
+
+struct NativeMlxWmmaCompileDesc {
+    uint8_t     dtype_tag       = 0u; /* 0=f16, 1=bf16, 2=i8, 3=u8, 4=fp8_e4m3, 5=fp8_e5m2 */
+    bool        trans_a         = false;
+    bool        trans_b         = false;
+    bool        aligned_64x64x32 = false;
+    bool        tile_128x128    = false;
+    bool        output_fp32     = false;
+    bool        has_bias        = false;
+    bool        apply_relu      = false;
+    bool        accum_fp16      = false;
+    std::string name;
+};
+
 struct NativeCompiledKernel {
     std::string name;
     uint64_t    code_va = 0;
@@ -171,6 +191,23 @@ public:
                                 NativeCompiledKernel &out_kernel,
                                 std::string &out_error);
 
+    /* Compile a Metal kernel from LLVM/AIR bitcode with real specialized
+     * MTLFunctionConstantValues forwarded into GmAirLoweringOptions::func_constants. */
+    bool compile_air_bitcode_fc(const uint8_t *bc_data,
+                                size_t bc_size,
+                                const std::string &entry_name,
+                                const uint32_t local_size[3],
+                                bool partial_threadgroups,
+                                const std::vector<NativeFuncConstBinding> &func_constants,
+                                NativeCompiledKernel &out_kernel,
+                                std::string &out_error);
+
+    /* Compile a pure-native GFX12 Wave32 16x16x16 WMMA GEMM kernel directly from
+     * NativeMetal-AMD gm_meta_build_mlx_gemm_wmma_nir (zero SPIR-V, zero m2v). */
+    bool compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompileDesc &desc,
+                                      NativeCompiledKernel &out_kernel,
+                                      std::string &out_error);
+
     /* Compile a Metal kernel directly from a .metallib (MTLB or universal FAT32) buffer. */
     bool compile_metallib(const uint8_t *mtlb_data,
                           size_t mtlb_size,
@@ -187,6 +224,15 @@ public:
                                 bool require_wave32,
                                 NativeCompiledKernel &out_kernel,
                                 std::string &out_error);
+
+    /* Deserialize a baked FSR 3.1.6 GMNIRB1 payload, lower its descriptors through
+     * gm_mesa_lower_fsr3_nir_for_gfx12(), compile through ACO for GFX12, and upload. */
+    bool compile_fsr3_nir(const uint8_t *nir_bytes,
+                          size_t nir_size,
+                          const std::string &name,
+                          uint32_t required_subgroup_size,
+                          NativeCompiledKernel &out_kernel,
+                          std::string &out_error);
 
     /* Execute a sequence of compute dispatches in a single IB using per-CB hazard
      * tracking, dirty-state elision, and Stage Binding Table slot reuse. */

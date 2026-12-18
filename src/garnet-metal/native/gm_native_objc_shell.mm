@@ -11,6 +11,7 @@
  * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_compiler.h"
 #import "gm_native_objc_drawable.h"
 #import "gm_native_objc_heap.h"
 #import "gm_native_objc_objects.h"
@@ -884,12 +885,14 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
     return [self unsupportedSelector:_cmd error:nil];
 }
 
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmDeviceCore {
+    return _core;
+}
+
 - (nullable id)newLibraryWithSource:(NSString *)source
                             options:(nullable id)options
                               error:(NSError * _Nullable * _Nullable)error {
-    (void)source;
-    (void)options;
-    return [self unsupportedSelector:_cmd error:error];
+    return [self gmCompileLibraryWithSource:source options:options error:error];
 }
 
 @end

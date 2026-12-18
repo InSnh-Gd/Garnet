@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -83,6 +84,8 @@ static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
 
 struct ComputeDispatchItem {
     GarnetNativeComputePipelineState *pipeline = nil;
+    bool hasPrebuiltKernel = false;
+    gm::native::NativeCompiledKernel prebuiltKernel;
     uint32_t local[3] = {1u, 1u, 1u};
     uint32_t groups[3] = {1u, 1u, 1u};
     uint32_t grid[3] = {0u, 0u, 0u};
@@ -145,6 +148,8 @@ struct SlotBinding {
     uint64_t offset = 0ull;
     uint64_t length = 0ull;
     bool isTransient = false;
+    const uint8_t *cpuPtr = nullptr;
+    std::vector<uint8_t> inlineBytes;
 };
 
 } // namespace gm::native::mtl
@@ -185,6 +190,8 @@ struct SlotBinding {
     MTLCPUCacheMode _cpuCacheMode;
     MTLResourceOptions _options;
     BOOL _aliasable;
+    void *_noCopyUserPtr;
+    void (^_noCopyDeallocator)(void *, NSUInteger);
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -296,6 +303,37 @@ struct SlotBinding {
     return self;
 }
 
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                          bytesNoCopy:(void *)pointer
+                               length:(NSUInteger)length
+                              options:(MTLResourceOptions)options
+                          deallocator:(void (^ _Nullable)(void *pointer, NSUInteger length))deallocator
+                                error:(NSError * _Nullable * _Nullable)error {
+    std::string valErr;
+    if (!gm::native::mtl::validate_nocopy_buffer_params(
+            pointer, static_cast<uint64_t>(length),
+            core ? core->maxWorkingSetBytes : 0ull, valErr)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, [NSString stringWithUTF8String:valErr.c_str()]);
+        }
+        return nil;
+    }
+    self = [self initWithCore:std::move(core)
+                       device:device
+                       length:length
+                        bytes:pointer
+                      options:options
+                        error:error];
+    if (!self) {
+        return nil;
+    }
+    _noCopyUserPtr = pointer;
+    _noCopyDeallocator = deallocator ? [deallocator copy] : nil;
+    return self;
+}
+
 - (void)dealloc {
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
@@ -306,6 +344,10 @@ struct SlotBinding {
         if (_core->runner) {
             _core->runner->free_buffer(_bo);
         }
+    }
+    if (_noCopyDeallocator) {
+        _noCopyDeallocator(_noCopyUserPtr, _logicalLength);
+        _noCopyDeallocator = nil;
     }
 }
 
@@ -393,6 +435,8 @@ struct SlotBinding {
     uint32_t _reqdWG[3];
     uint32_t _maxTotalThreadsPerTG;
     BOOL _requiresSimdgroup32;
+    std::vector<gm::native::NativeFuncConstBinding> _funcConstants;
+    uint64_t _funcConstantsHash;
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -452,6 +496,24 @@ struct SlotBinding {
 
 - (BOOL)gmRequiresSimdgroup32 {
     return _requiresSimdgroup32;
+}
+
+- (void)gmSetFuncConstants:(const std::vector<gm::native::NativeFuncConstBinding> &)fcs
+                      hash:(uint64_t)fcHash {
+    _funcConstants = fcs;
+    _funcConstantsHash = fcHash;
+}
+
+- (const std::vector<gm::native::NativeFuncConstBinding> &)gmFuncConstants {
+    return _funcConstants;
+}
+
+- (uint64_t)gmFuncConstantsHash {
+    return _funcConstantsHash;
+}
+
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore {
+    return _core;
 }
 
 @end
@@ -661,6 +723,7 @@ struct SlotBinding {
     std::unordered_map<gm::native::mtl::PipelineVariantKey,
                        gm::native::NativeCompiledKernel,
                        gm::native::mtl::PipelineVariantKeyHash> _variants;
+    std::unordered_map<std::string, gm::native::NativeCompiledKernel> _wmmaVariants;
     NSUInteger _maxTotalThreads;
     NSUInteger _threadExecutionWidth;
     NSUInteger _staticTGMemLen;
@@ -751,12 +814,14 @@ struct SlotBinding {
             return NO;
         }
         const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
-        if (!_core->runner->compile_air_bitcode_ex(
+        const auto &fcs = [_function gmFuncConstants];
+        if (!_core->runner->compile_air_bitcode_fc(
                 static_cast<const uint8_t *>(bc.bytes),
                 static_cast<size_t>(bc.length),
                 std::string(entry.UTF8String),
                 ls,
                 partial ? true : false,
+                fcs,
                 compiled,
                 err)) {
             if (error) {
@@ -770,6 +835,72 @@ struct SlotBinding {
     _variants.emplace(key, compiled);
     outKernel = std::move(compiled);
     return YES;
+}
+
+- (BOOL)gmGetMlxWmmaKernelWithDesc:(const gm::native::NativeMlxWmmaCompileDesc &)desc
+                         outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                             error:(NSError * _Nullable * _Nullable)error {
+    std::string key = desc.name + "|" + std::to_string(desc.dtype_tag) +
+                      (desc.trans_a ? "T" : "N") + (desc.trans_b ? "T" : "N") +
+                      (desc.aligned_64x64x32 ? "A" : "G") + (desc.tile_128x128 ? "W" : "S") +
+                      (desc.output_fp32 ? "F32" : "F16");
+    std::lock_guard<std::mutex> cacheLock(_cacheMutex);
+    auto it = _wmmaVariants.find(key);
+    if (it != _wmmaVariants.end()) {
+        outKernel = it->second;
+        return YES;
+    }
+
+    gm::native::NativeCompiledKernel compiled;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (!_core->runner || !_core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return NO;
+        }
+        if (!_core->runner->compile_mlx_gemm_wmma_kernel(desc, compiled, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"MLX WMMA compile failed: %s", err.c_str()]);
+            }
+            return NO;
+        }
+    }
+    _wmmaVariants.emplace(key, compiled);
+    outKernel = std::move(compiled);
+    return YES;
+}
+
+- (GarnetNativeFunction *)gmFunction {
+    return _function;
+}
+
+- (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch {
+    outMatch = {};
+    if (!_function) return NO;
+    std::string fnName = [_function gmEntryName].UTF8String ?: "";
+    const std::string base = gm::air::extract_itanium_base_name(fnName);
+    if (!base.empty()) fnName = base;
+
+    gm::native::NativeWmmaFcFlags fcFlags{};
+    const auto &fcs = [_function gmFuncConstants];
+    if (!fcs.empty()) {
+        fcFlags.has_explicit_fcs = true;
+        for (const auto &fc : fcs) {
+            bool bval = false;
+            if (fc.size > 0u) bval = (fc.data[0] != 0u);
+            if (fc.index == 10u) fcFlags.has_batch = bval;
+            if (fc.index == 100u) fcFlags.use_out_source = bval;
+            if (fc.index == 110u) fcFlags.do_axpby = bval;
+        }
+    }
+    /* Slot mask is verified dynamically against encoder bindings during dispatch. */
+    gm::native::NativeAirBufferSlotSummary slots{};
+    slots.buffer_slot_mask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
+    return gm::native::native_ai_wmma_match_mlx(fnName, fcFlags, slots, outMatch) ? YES : NO;
 }
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
@@ -854,6 +985,7 @@ struct SlotBinding {
     std::vector<gm::native::mtl::PendingDrawable> _pendingDrawables;
     std::vector<gm::native::NativeBuffer> _transientBuffers;
     std::vector<void (^)(id)> _completedHandlers;
+    uint32_t _wmmaDispatchCount;
 }
 
 - (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -1171,6 +1303,37 @@ struct SlotBinding {
     }
 }
 
+- (void)gmAppendPrebuiltKernelDispatch:(const gm::native::NativeCompiledKernel &)kernel
+                                 local:(const uint32_t *)local
+                                groups:(const uint32_t *)groups
+                             bufferVAs:(const std::vector<uint64_t> &)bufferVAs
+                           bindingRefs:(const std::vector<gm::native::mtl::BindingRef> &)refs
+                       retainedBuffers:(const std::vector<GarnetNativeBuffer *> &)retained
+                              usedWmma:(BOOL)usedWmma {
+    gm::native::mtl::ComputeDispatchItem item;
+    item.hasPrebuiltKernel = true;
+    item.prebuiltKernel = kernel;
+    item.local[0] = local[0];
+    item.local[1] = local[1];
+    item.local[2] = local[2];
+    item.groups[0] = groups[0];
+    item.groups[1] = groups[1];
+    item.groups[2] = groups[2];
+    item.bufferVAs = bufferVAs;
+    item.bindingRefs = refs;
+    item.retainedBuffers = retained;
+    if (usedWmma) {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _wmmaDispatchCount += 1u;
+    }
+    [self gmAppendComputeDispatch:std::move(item)];
+}
+
+- (uint32_t)gmWmmaDispatchCount {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _wmmaDispatchCount;
+}
+
 - (void)gmFinishWithError:(nullable NSError *)err {
     [self gmReleaseTransientBuffers];
 
@@ -1255,6 +1418,10 @@ struct SlotBinding {
 
             for (size_t i = 0; i < batch.dispatches.size(); ++i) {
                 const auto &item = batch.dispatches[i];
+                if (item.hasPrebuiltKernel) {
+                    kernels[i] = item.prebuiltKernel;
+                    continue;
+                }
                 NSError *compErr = nil;
                 if (![item.pipeline gmGetKernelForLocalSize:item.local
                                                     partial:NO
@@ -1599,6 +1766,10 @@ struct SlotBinding {
     slot.offset = static_cast<uint64_t>(offset);
     slot.length = gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull;
     slot.isTransient = false;
+    slot.inlineBytes.clear();
+    slot.cpuPtr = (gbuf && [gbuf contents])
+                      ? (static_cast<const uint8_t *>([gbuf contents]) + offset)
+                      : nullptr;
     if (index + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
     }
@@ -1656,6 +1827,9 @@ struct SlotBinding {
     slot.offset = 0ull;
     slot.length = static_cast<uint64_t>(length);
     slot.isTransient = true;
+    slot.inlineBytes.assign(static_cast<const uint8_t *>(bytes),
+                            static_cast<const uint8_t *>(bytes) + length);
+    slot.cpuPtr = slot.inlineBytes.data();
     if (index + 1u > _maxBoundSlotPlusOne) {
         _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
     }
@@ -1687,6 +1861,97 @@ struct SlotBinding {
         [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
             4, @"dispatchThreadgroups called without compute pipeline state")];
         return;
+    }
+
+    /* MLX Metal 3 WMMA fast-path (default ON outside WindowServer; GARNET_MLX_WMMA=0 disables). */
+    if (gm::native::native_ai_wmma_enabled(false, std::getenv("GARNET_MLX_WMMA"))) {
+        gm::native::NativeWmmaKernelMatch match;
+        if ([_pipeline gmMatchesMlxWmma:match]) {
+            uint32_t boundMask = 0u;
+            for (uint32_t i = 0u; i < _maxBoundSlotPlusOne && i < 31u; ++i) {
+                if (_slots[i].effectiveVA != 0ull) boundMask |= (1u << i);
+            }
+            constexpr uint32_t kMlxMask = (1u << 0u) | (1u << 1u) | (1u << 3u) | (1u << 4u);
+            if ((boundMask & kMlxMask) == kMlxMask &&
+                _slots[4].cpuPtr && _slots[4].length >= sizeof(gm::native::NativeMlxGemmParams)) {
+                auto core = [_cmdBuf gmCore];
+                gm_native_gpu_profile_t prof{};
+                if (core) {
+                    std::lock_guard<std::mutex> rl(core->runnerMutex);
+                    if (core->runner && core->runner->is_initialized()) {
+                        prof = core->runner->gpu_profile();
+                    }
+                }
+                gm::native::NativeWmmaDispatchInput win{};
+                win.params_ptr = _slots[4].cpuPtr;
+                win.params_len = static_cast<size_t>(_slots[4].length);
+                win.orig_grid_x = static_cast<uint32_t>(threadgroupsPerGrid.width);
+                win.orig_grid_y = static_cast<uint32_t>(threadgroupsPerGrid.height);
+                win.orig_grid_z = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+                win.a_va = _slots[0].baseVA;
+                win.a_off = _slots[0].offset;
+                win.a_len = _slots[0].length;
+                win.b_va = _slots[1].baseVA;
+                win.b_off = _slots[1].offset;
+                win.b_len = _slots[1].length;
+                win.d_va = _slots[3].baseVA;
+                win.d_off = _slots[3].offset;
+                win.d_len = _slots[3].length;
+                win.d_aliases_a_or_b = (_slots[3].baseVA == _slots[0].baseVA) ||
+                                       (_slots[3].baseVA == _slots[1].baseVA);
+
+                gm::native::NativeWmmaDispatchPlan plan;
+                if (gm::native::native_ai_wmma_plan_dispatch(match, prof, win, plan)) {
+                    uint8_t dtTag = gm::native::mtl::wmma_dtype_to_meta_enum(match.dtype);
+                    gm::native::NativeMlxWmmaCompileDesc desc{};
+                    desc.dtype_tag = dtTag;
+                    desc.trans_a = match.trans_a;
+                    desc.trans_b = match.trans_b;
+                    desc.aligned_64x64x32 = plan.aligned_64x64x32;
+                    desc.tile_128x128 = plan.tile_128x128;
+                    desc.output_fp32 = match.output_fp32;
+                    desc.has_bias = false;
+                    desc.apply_relu = false;
+                    desc.accum_fp16 = false;
+                    desc.name = plan.bundle_entry_name;
+
+                    gm::native::NativeCompiledKernel wmmaKernel;
+                    NSError *wErr = nil;
+                    uint64_t pushVA = 0ull;
+                    if (dtTag != 0xFFu &&
+                        [_pipeline gmGetMlxWmmaKernelWithDesc:desc outKernel:wmmaKernel error:&wErr] &&
+                        [_cmdBuf gmAllocateTransientBytes:&plan.push
+                                                   length:sizeof(plan.push)
+                                                 outGpuVA:pushVA
+                                                    error:&wErr]) {
+                        std::vector<uint64_t> vas = {
+                            plan.a_effective_va,
+                            plan.b_effective_va,
+                            plan.d_effective_va,
+                            pushVA,
+                        };
+                        std::vector<gm::native::mtl::BindingRef> refs = {
+                            {_slots[0].baseVA, _slots[0].offset, _slots[0].length},
+                            {_slots[1].baseVA, _slots[1].offset, _slots[1].length},
+                            {_slots[3].baseVA, _slots[3].offset, _slots[3].length},
+                            {pushVA, 0ull, sizeof(plan.push)},
+                        };
+                        std::vector<GarnetNativeBuffer *> ret;
+                        if (_slots[0].buffer) ret.push_back(_slots[0].buffer);
+                        if (_slots[1].buffer) ret.push_back(_slots[1].buffer);
+                        if (_slots[3].buffer) ret.push_back(_slots[3].buffer);
+                        [_cmdBuf gmAppendPrebuiltKernelDispatch:wmmaKernel
+                                                          local:plan.threads
+                                                         groups:plan.groups
+                                                      bufferVAs:vas
+                                                    bindingRefs:refs
+                                                retainedBuffers:ret
+                                                       usedWmma:YES];
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     std::string err;
