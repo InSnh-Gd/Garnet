@@ -385,6 +385,17 @@ GARNET_INTERNAL void rdna4_event_propagate_gpu_signal_async(id ev, uint64_t targ
     RDNA4EventTimelineBox *box = rdna4_event_get_box(ev);
     if (!box || box->_handle == 0u || !RDNA4R.timelineSync.capable) return;
 
+    uint64_t roVal = 0ull;
+    if (gm_timeline_sync_try_read_ro(&RDNA4R.timelineSync, box->_handle, &roVal) && roVal >= target) {
+        atomic_fetch_add_explicit(&RDNA4R.timelineSync.ro_query_hits, 1ull, memory_order_relaxed);
+        rdna4_event_note_observed_val(box, roVal);
+        if ([(id<MTLSharedEvent>)ev signaledValue] < roVal) {
+            [(id<MTLSharedEvent>)ev setSignaledValue:roVal];
+        }
+        rdna4_schedule_kick();
+        return;
+    }
+
     if (RDNA4R.timelineSync.async_capable) {
         rdna4_tl_shared_prop_ctx_t *ctx = (rdna4_tl_shared_prop_ctx_t *)calloc(1u, sizeof(*ctx));
         if (ctx) {

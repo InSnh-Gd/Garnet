@@ -1951,6 +1951,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         }
     }
 
+    (void)gm_bytes_ring_flush_bar0_if_dirty(&_bytesRing);
+
     /* Hold _commitMu + queue lock BEFORE sampling cross-queue waits and incrementing
      * *_signal_seq so Vulkan timeline signal values are strictly monotonic in submit order. */
     if (_q) pthread_mutex_lock(&_q->_commitMu);
@@ -2126,6 +2128,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             rdna4_mem_zero_drain();
         }
     }
+
+    (void)gm_bytes_ring_flush_bar0_if_dirty(&_bytesRing);
 
     pthread_mutex_lock(&_q->_commitMu);
     if (useComp) rdna4_compute_qlock();
@@ -2918,6 +2922,7 @@ static int gm_cb_submit_radv_seg_timeline(void *ctx,
         .signalSemaphoreCount = 1u,
         .pSignalSemaphores = &sigSem,
     };
+    if (sc->cb) (void)gm_bytes_ring_flush_bar0_if_dirty(&sc->cb->_bytesRing);
     gm_mutex_lock(&RDNA4R.coreDev.queue_mu);
     VkResult sr = vk->queue_submit(RDNA4R.coreDev.gfx_q, 1u, &si, VK_NULL_HANDLE);
     gm_mutex_unlock(&RDNA4R.coreDev.queue_mu);
@@ -2937,6 +2942,7 @@ static int gm_cb_submit_radv_seg(void *ctx, VkCommandBuffer cmd, uint64_t *out_w
         .commandBufferCount = 1u,
         .pCommandBuffers = &cmd,
     };
+    if (sc->cb) (void)gm_bytes_ring_flush_bar0_if_dirty(&sc->cb->_bytesRing);
     gm_mutex_lock(&RDNA4R.coreDev.queue_mu);
     VkResult sr = vk->queue_submit(RDNA4R.coreDev.gfx_q, 1u, &si, fence);
     gm_mutex_unlock(&RDNA4R.coreDev.queue_mu);
@@ -3442,6 +3448,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 rdna4_mem_zero_drain();
             }
 
+            (void)gm_bytes_ring_flush_bar0_if_dirty(&_bytesRing);
             gm_cb_seg_radv_ops_t radvOps;
             memset(&radvOps, 0, sizeof(radvOps));
             radvOps.ctx = &segCtx;
@@ -3600,6 +3607,8 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                     [self rdna4FenceIOAccelWriteTargetsBeforeSubmit];
                 }
             }
+
+            (void)gm_bytes_ring_flush_bar0_if_dirty(&_bytesRing);
 
             /* Serialize cross-queue wait sampling + gm_cmd_sched_submit + timeline FIFO enqueue
              * per RDNA4CommandQueue so Metal FIFO order is preserved across GFX + compute_q. */
@@ -4781,6 +4790,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     if (_vk != VK_NULL_HANDLE) {
         rdna4_host_visibility_barrier(_vk);
     }
+    (void)gm_bytes_ring_flush_bar0_if_dirty(&_bytesRing);
     return _encErr == nil;
 }
 
