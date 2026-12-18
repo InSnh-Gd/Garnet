@@ -73,6 +73,7 @@ struct NativeGfxDrawCall {
 
     bool has_pipeline = false;
     gm_native_gfx_pipeline_state_t pipeline = {};
+    const gm_native_gfx_pso_pm4_chunk_t *baked_pso_pm4 = nullptr;
 
     bool has_blend_constants = false;
     float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -95,6 +96,7 @@ struct NativeGfxRenderPassSpec {
     gm_native_gfx_raster_state_t        initial_raster = {};
     gm_native_gfx_depth_stencil_state_t initial_depth_stencil = {};
     gm_native_gfx_pipeline_state_t      initial_pipeline = {};
+    const gm_native_gfx_pso_pm4_chunk_t *initial_baked_pso_pm4 = nullptr;
 
     std::vector<gm_native_gfx_color_target_t> color_targets;
     bool                         has_depth_target = false;

@@ -1753,6 +1753,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 
             GarnetNativeRenderPipelineState *firstPso = draws[0].pipeline;
             spec.initial_pipeline = [firstPso gmGfxPipelineState];
+            spec.initial_baked_pso_pm4 = &[firstPso gmBakedPipelinePm4];
 
             spec.color_targets.resize(gm::native::mtl::kGfx12MaxColorTargets);
             bool anyEnabledColor = false;
@@ -1803,6 +1804,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 if (di > 0) {
                     call.has_pipeline = true;
                     call.pipeline = [rd.pipeline gmGfxPipelineState];
+                    call.baked_pso_pm4 = &[rd.pipeline gmBakedPipelinePm4];
                 }
 
                 /* VS user SGPRs (s[8..23] at SPI_SHADER_USER_DATA_GS_0). */

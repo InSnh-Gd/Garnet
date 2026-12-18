@@ -179,7 +179,13 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         out_result.error = "set_depth_stencil_state failed";
         return false;
     }
-    if (spec.initial_pipeline.gs_code_va != 0ull) {
+    if (spec.initial_baked_pso_pm4 != nullptr && spec.initial_baked_pso_pm4->valid) {
+        if (!gm_native_gfx_encoder_bind_baked_pipeline(&enc, &spec.initial_pipeline,
+                                                       spec.initial_baked_pso_pm4)) {
+            out_result.error = "bind_baked_pipeline failed";
+            return false;
+        }
+    } else if (spec.initial_pipeline.gs_code_va != 0ull) {
         if (!gm_native_gfx_encoder_set_pipeline(&enc, &spec.initial_pipeline)) {
             out_result.error = "set_pipeline failed";
             return false;
@@ -204,9 +210,15 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
             out_result.error = "per-draw set_depth_stencil_state failed";
             return false;
         }
-        if (d.has_pipeline && !gm_native_gfx_encoder_set_pipeline(&enc, &d.pipeline)) {
-            out_result.error = "per-draw set_pipeline failed";
-            return false;
+        if (d.has_pipeline) {
+            const bool pipe_ok = (d.baked_pso_pm4 != nullptr && d.baked_pso_pm4->valid)
+                                     ? gm_native_gfx_encoder_bind_baked_pipeline(
+                                           &enc, &d.pipeline, d.baked_pso_pm4)
+                                     : gm_native_gfx_encoder_set_pipeline(&enc, &d.pipeline);
+            if (!pipe_ok) {
+                out_result.error = "per-draw set_pipeline failed";
+                return false;
+            }
         }
         if (d.has_blend_constants &&
             !gm_native_gfx_encoder_set_blend_constants(&enc,
