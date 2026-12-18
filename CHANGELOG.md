@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.8b1] - 2026-12-18
+
+Pre-release `0.2.8b1` for RDNA 4 GPUs on macOS 26. This beta builds on `0.2.7` with configurable HDR10 SDR reference white and locked-HDR brightness slider bridging, plus fixes for Safari/`WebKit.GPU` sandboxing, multi-process GTT exhaustion, and an early BootKC kernel panic on macOS 26.7.3.
+
+### New features
+- Configurable HDR10 SDR reference white (`80` to `1000` nits; `0`/unset keeps the default `203` nits hardware bypass) across primary, secondary, and 2:1 ODM pipes using a PQ-domain soft-shoulder LUT in `MPCC_OGAM` so SDR desktop content is no longer stuck dim on external HDR10 monitors. Configure live per display or via boot arguments (`garnet-hdr-refwhite=<80..1000>`) in `Garnet.app` Display Options or `garnetctl display-options --hdr-refwhite`. (18460f35, a3322de3, a1447c37)
+- Locked-HDR macOS brightness slider bridging: on HDR10 monitors whose OSD and DDC/CI brightness lock in HDR mode, moving the macOS brightness slider adjusts HDR10 SDR reference white live (`80` to `min(peak, 600)` nits) while keeping physical SDR DDC brightness isolated across HDR10 switches (`garnet-hdr-slider=0` disables, `1`/unset = auto on locked HDR monitors, `2` = force in HDR10 via `Garnet.app` or `garnetctl display-options --hdr-slider off|auto|force`). (18460f35, a3322de3)
+
+### Fixes
+- Fixed `com.apple.WebKit.GPU` (Safari) being misclassified as Small-BAR with stale `128 MiB`/`256 MiB` memory caps when macOS 26 Seatbelt denies IORegistry `iokit-get-properties` reads. Sandboxed Metal clients now derive Full-BAR policy and memory caps from Seatbelt-free Vulkan device properties (`>= 90%` visible VRAM threshold) without triggering `deny(1)` traps. (f0bceec0)
+- Fixed multi-process GTT exhaustion and `WebKit.GPU` / `WindowServer` crashes (`GlyphCache` `SIGSEGV`, `create_pipeline_state` `SIGABRT`, nil client-storage textures, and `0x0` UTCL2 faults): raised the global GTT cap ceiling from `4 GiB` to `8 GiB` with a `256 MiB` reserve for writable host-memory imports, capped per-process non-VRAM GTT recycling at `128 MiB`, added synchronous staging/ring eviction and transient Full-BAR BAR0 spill (never retained in `free_list` after completion) on GTT OOM, made inline argument/bytes OOM fail closed, and added monotonic timeline-value caching to skip redundant `TIMELINE_QUERY` userclient calls. (f0bceec0)
+- Fixed an early (~0.75 s) BootKC kernel panic (`Taking non-sleepable RW lock with preemption enabled`) on macOS 26.7.3 caused by calling `vnode_open()` before `bsd_init()` mounts the root filesystem; all BootKC VFS paths now gate on `IOBSD` + `vfs_rootvnode()` and defer cleanly until root VFS is mounted. (f0bceec0)
+
 ## [0.2.7] - 2026-12-18
 
 Stable `0.2.7` release for RDNA 4 GPUs on macOS 26. This release builds on `0.2.7b1` and `0.2.7b2` (including every user-visible change since `0.2.5`), turns runtime GFXOFF on by default, and adds boot handoff, display, Metal, video, and sensor fixes.

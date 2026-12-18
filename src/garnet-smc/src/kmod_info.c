@@ -10,7 +10,7 @@ extern kern_return_t _stop(kmod_info_t *ki, void *data);
 extern kern_return_t smc_garnet_gpu_kmod_start(kmod_info_t *ki, void *data);
 extern kern_return_t smc_garnet_gpu_kmod_stop(kmod_info_t *ki, void *data);
 
-KMOD_EXPLICIT_DECL(org.garnet.smc, "0.2.7", _start, _stop)
+KMOD_EXPLICIT_DECL(org.garnet.smc, "0.2.8b1", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = smc_garnet_gpu_kmod_start;
 __private_extern__ kmod_stop_func_t  *_antimain = smc_garnet_gpu_kmod_stop;
