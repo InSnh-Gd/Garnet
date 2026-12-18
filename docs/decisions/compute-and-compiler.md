@@ -191,7 +191,7 @@ Long-running graphics IBs on the single GFX12 graphics pipe can delay interactiv
 
 ## 10. Commit to Native Apple MLX + CoreML/MPS GFX12 WMMA (No Vulkan `llama.cpp` Detour) with `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` Co-Design
 
-- **Status**: Accepted (`0.3.0`; MLX WMMA, `gm_hazard`, `gm_pretranslate`, Metal 4 GEMM, and built-in FSR 3.1.6 **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`; GFX12 FP8 WMMA and Navi 48 remain **`UNTESTED / RELEASE-BLOCKING`**)
+- **Status**: Accepted (`0.3.0`; MLX WMMA, `gm_hazard`, `gm_pretranslate`, Metal 4 GEMM, built-in FSR 3.1.6, GFX12 native FP8 WMMA, and Zink OpenGL 4.6 **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`; Navi 48 remains **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-15 (updated 2026-12-18)
 - **Repos**: `Garnet` (`src/garnet-metal/core/{gm_hazard,gm_pretranslate,gm_mlx_wmma}.{h,c}`, `src/garnet-metal/garnet_mps_wmma.{h,m}`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `metal2vulkan` (`crates/metal2vulkan/src/lower/simd/wmma_coalesce.rs`, `crates/metal2vulkan/src/spirv/`, `crates/garnet-m2vrt/`)
 
@@ -230,7 +230,11 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
     - **MLX Metal 3 GFX12 WMMA** (`[mlx-wmma]` on all 4 aligned/unaligned `steel_gemm_fused` FP16/BF16 variants): `20× 4096³` **FP16 `53.66 TFLOP/s`** (`51.22 ms`), **BF16 `70.47 TFLOP/s`** (`39.01 ms`), `512³` `max_err = 0.00047 / 0.00354`, unaligned `643×517×389` `max_err = 0.00045 / 0.00639`; `GARNET_MLX_WMMA=0` kill-switch cleanly falls back (`2.79 TFLOP/s` at `2048³`).
     - **Pure `gm2vrt_*` Suite**: `test-metal4-gemm` 100% `exact=PASS` (`f16 57.49 / bf16 57.36 TFLOP/s`, `u8 110.98 TOPS`), `test-metalfx-native` `PASS`, `test-metalfx-pathtracer` **4/4 `PASS`** (`native 0.378 ms`, `apple 0.400 ms`, built-in FSR 3.1.6 `fsr3-upscale 0.332 ms`, `fsr3-framegen 0.676 ms / 2957.7 effective fps`), `mps_bench` `PASS` (`10.10 TFLOP/s` FP16 matmul / `11.05 TFLOP/s` FP32 CNN), `test-opengl-productivity` `11/11 PASS`, `test-renderbox` `PASS`, `test-nocopy-readonly --reference` `PASS`.
     - **Interleaved Steady-State `garnet_perf_bench` A/B** (3× warmup + 3 interleaved rounds): default `GARNET_HAZARD_TRACK=1` (`draw_wall 9.56–9.69 ms`, `compute 483.8–493.4 GB/s`, `blit 326.2–328.6 GB/s`) matches `GARNET_HAZARD_TRACK=0` (`9.66–9.81 ms`, `488.5–496.6 GB/s`, `325.7–332.5 GB/s`) with zero regression; opt-in `GARNET_NATIVE_PM4=1` achieves draw/blit parity (`9.62–9.76 ms`, `325.4–328.9 GB/s`) with compute at `310.8–334.0 GB/s` (remaining gap tracked for PM4 compute optimization).
-  - GFX12 FP8 WMMA (`ShaderFloat8CooperativeMatrix`) and Navi 48 hardware verification remain **`UNTESTED / RELEASE-BLOCKING`**.
+    - **Supplemental Live RX 9060 XT Verification (`2026-12-18`, `0.3.0` @ `499aa648`, BootKC `0.3.0d165`, AMFI ON, FS-SIP `0x0003`, `IRQFaults = 0`)**:
+      - **GFX12 Native FP8 WMMA (`ShaderFloat8CooperativeMatrix`)**: Live RADV ICD advertises `VK_EXT_shader_float8` (`shaderFloat8=1`, `shaderFloat8CooperativeMatrix=1`, 4× `16×16×16` FP8 CoopMat modes); `garnet_fp8_gemm_e4m3_nn` and `garnet_fp8_gemm_e5m2_nn` (`64×64` tile, 128 threads/WG) execute native `Float8CooperativeMatrixEXT` on RX 9060 XT with `max_abs_err = 0` at `128³` (`GARNET_NO_FOLD_MATMUL2D=1` cleanly falls back to scalar).
+      - **Zink OpenGL 4.6 (`GarnetZinkGLDriver.bundle`)**: Live offscreen EGL 1.5 + `OpenGL 4.6 (Core Profile) Mesa 27.0.0-devel` (`GLSL 4.60`, `zink Vulkan 1.4(AMD Radeon RX 9060 XT (RADV GFX1200))`), complete FBO (`0x8CD5`) clear & `glReadPixels` exact `(64, 128, 191, 255)`, `IRQFaults = 0`.
+      - **App / CLI & Issue #20**: `GarnetCoreTests` **870/870 PASS** (`0 failed`), `garnetctl status` & `garnetctl display-options status` verified (`HDR refwhite = 203 nits` hardware bypass, `HDR brightness slider = AUTO`).
+  - Navi 48 hardware verification (and live physical FairPlay/HDCP monitor encryption + Full SIP `0x0000` DMG sign-off) remain **`UNTESTED / RELEASE-BLOCKING`**.
 
 ---
 
