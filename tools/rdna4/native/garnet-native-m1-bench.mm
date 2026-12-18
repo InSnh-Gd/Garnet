@@ -61,8 +61,17 @@ kernel void k_fill(device uint *out [[buffer(0)]],
 
 kernel void blit_copy_vec16_fast(device const uint4 *src [[buffer(0)]],
                                  device uint4 *dst [[buffer(1)]],
-                                 uint gid [[thread_position_in_grid]]) {
-    dst[gid] = src[gid];
+                                 uint tgid [[threadgroup_position_in_grid]],
+                                 uint lid [[thread_position_in_threadgroup]]) {
+    uint base = tgid * 256u + lid;
+    uint4 v0 = src[base + 0u];
+    uint4 v1 = src[base + 64u];
+    uint4 v2 = src[base + 128u];
+    uint4 v3 = src[base + 192u];
+    dst[base + 0u] = v0;
+    dst[base + 64u] = v1;
+    dst[base + 128u] = v2;
+    dst[base + 192u] = v3;
 }
 
 struct BlitParams {
@@ -280,13 +289,14 @@ int main(int argc, char **argv) {
                                               bc.length, name, local_sz, out_k, err);
         };
 
-        gm::native::NativeCompiledKernel k_fill, k_copy16_fast, k_copy16, k_copy1, k_fill32, k_fill1;
+        gm::native::NativeCompiledKernel k_fill, k_copy16_fast, k_copy16, k_copy1, k_fill32, k_fill1, k_meta_copy;
         if (!compile_native("k_fill", 64u, 1u, 1u, k_fill) ||
             !compile_native("blit_copy_vec16_fast", 64u, 1u, 1u, k_copy16_fast) ||
             !compile_native("blit_copy_vec16", 64u, 1u, 1u, k_copy16) ||
             !compile_native("blit_copy_byte", 64u, 1u, 1u, k_copy1) ||
             !compile_native("blit_fill_u32", 64u, 1u, 1u, k_fill32) ||
-            !compile_native("blit_fill_byte", 64u, 1u, 1u, k_fill1)) {
+            !compile_native("blit_fill_byte", 64u, 1u, 1u, k_fill1) ||
+            !runner.compile_meta_buffer_copy(k_meta_copy, err)) {
             std::fprintf(stderr, "FAIL: kernel compile error: %s\n", err.c_str());
             return 1;
         }
@@ -328,6 +338,7 @@ int main(int argc, char **argv) {
             }
             gm::native::NativeSubmitOptions sub_opts;
             sub_opts.skip_start_barrier = true;
+            sub_opts.skip_end_host_barrier = true;
 
             auto run_metal_compute = [&]() -> double {
                 const uint64_t t0 = now_ns();
@@ -405,33 +416,36 @@ int main(int argc, char **argv) {
             const uint32_t vec16_elems = static_cast<uint32_t>(copy_bytes / 16ull);
 
             id<MTLBuffer> mtl_src =
-                [mtl_dev newBufferWithLength:copy_bytes options:MTLResourceStorageModeShared];
+                [mtl_dev newBufferWithLength:copy_bytes options:MTLResourceStorageModePrivate];
             id<MTLBuffer> mtl_dst =
                 [mtl_dev newBufferWithLength:copy_bytes options:MTLResourceStorageModePrivate];
             gm::native::NativeBuffer nat_src, nat_dst;
             if (!mtl_src || !mtl_dst ||
-                !runner.alloc_buffer(copy_bytes, true, nat_src, err) ||
+                !runner.alloc_private_buffer(copy_bytes, nat_src, err) ||
                 !runner.alloc_private_buffer(copy_bytes, nat_dst, err)) {
                 std::fprintf(stderr, "FAIL [bench-blit %llu MiB] alloc: %s\n",
                              (unsigned long long)(copy_bytes >> 20), err.c_str());
                 return 1;
             }
-            std::memset(mtl_src.contents, 0xA5, static_cast<size_t>(copy_bytes));
-            std::memset(nat_src.cpu, 0xA5, static_cast<size_t>(copy_bytes));
 
             std::vector<gm::native::NativeDispatchSpec> specs(kBlitIters);
+            std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdma_specs(kBlitIters);
             for (uint32_t i = 0; i < kBlitIters; ++i) {
                 specs[i].kernel = &k_copy16_fast;
                 specs[i].threads[0] = 64u;
-                specs[i].groups[0] = vec16_elems / 64u;
+                specs[i].groups[0] = (vec16_elems / 4u) / 64u;
                 specs[i].buffer_vas = {nat_src.gpu_va, nat_dst.gpu_va};
                 specs[i].buffer_access_flags = {
                     GM_NATIVE_HAZARD_ACCESS_READ,
                     GM_NATIVE_HAZARD_ACCESS_WRITE,
                 };
+                sdma_specs[i].src_va = nat_src.gpu_va;
+                sdma_specs[i].dst_va = nat_dst.gpu_va;
+                sdma_specs[i].byte_count = copy_bytes;
             }
             gm::native::NativeSubmitOptions sub_opts;
             sub_opts.skip_start_barrier = true;
+            sub_opts.skip_end_host_barrier = true;
 
             auto run_metal_blit = [&]() -> double {
                 const uint64_t t0 = now_ns();
@@ -449,12 +463,18 @@ int main(int argc, char **argv) {
                 return (cb.status == MTLCommandBufferStatusCompleted) ? ms : -1.0;
             };
 
-            gm::native::NativeSubmitResult last_sub;
+            gm::native::NativeSubmitResult last_sub, last_sdma;
             auto run_native_blit = [&]() -> double {
                 const uint64_t t0 = now_ns();
                 last_sub = runner.run_dispatches_ex(specs, sub_opts);
                 const double ms = static_cast<double>(now_ns() - t0) / 1e6;
                 return last_sub.ok ? ms : -1.0;
+            };
+            auto run_native_sdma = [&]() -> double {
+                const uint64_t t0 = now_ns();
+                last_sdma = runner.run_sdma_copies(sdma_specs);
+                const double ms = static_cast<double>(now_ns() - t0) / 1e6;
+                return last_sdma.ok ? ms : -1.0;
             };
 
             for (int w = 0; w < warmup_rounds; ++w) {
@@ -462,7 +482,7 @@ int main(int argc, char **argv) {
                 (void)run_native_blit();
             }
 
-            std::vector<double> mtl_gbs, nat_gbs;
+            std::vector<double> mtl_gbs, nat_gbs, sdma_gbs;
             const double total_gb = (static_cast<double>(copy_bytes) * kBlitIters) / 1e9;
             for (int r = 0; r < bench_rounds; ++r) {
                 double m_ms = 0.0, n_ms = 0.0;
@@ -474,21 +494,36 @@ int main(int argc, char **argv) {
                     m_ms = run_metal_blit();
                 }
                 if (m_ms <= 0.0 || n_ms <= 0.0) {
-                    std::fprintf(stderr, "FAIL [bench-blit %lluMiB] round %d failed\n",
-                                 (unsigned long long)(copy_bytes >> 20), r);
+                    std::fprintf(stderr, "FAIL [bench-blit %lluMiB] round %d failed (m=%.2f n=%.2f: %s)\n",
+                                 (unsigned long long)(copy_bytes >> 20), r, m_ms, n_ms, last_sub.error.c_str());
                     ++failures;
                     break;
                 }
                 mtl_gbs.push_back(total_gb / (m_ms / 1e3));
                 nat_gbs.push_back(total_gb / (n_ms / 1e3));
             }
+            /* Run SDMA v7.0 COPY_LINEAR separately so its GCR_REQ GL2 invalidate does not perturb compute A/B. */
+            (void)run_native_sdma();
+            for (int r = 0; r < 3; ++r) {
+                const double s_ms = run_native_sdma();
+                if (s_ms <= 0.0) {
+                    std::fprintf(stderr, "FAIL [bench-blit-sdma %lluMiB] failed: %s\n",
+                                 (unsigned long long)(copy_bytes >> 20), last_sdma.error.c_str());
+                    ++failures;
+                    break;
+                }
+                sdma_gbs.push_back(total_gb / (s_ms / 1e3));
+            }
             const double med_m = median_of(mtl_gbs);
             const double med_n = median_of(nat_gbs);
-            std::printf("SUMMARY blit_50x%lluMiB: metal_med=%.2f GB/s native_med=%.2f GB/s ratio=%.4fx "
-                        "(ib_dw=%u, l0_barriers=%u, slot_reuses=%u)\n",
+            const double med_s = median_of(sdma_gbs);
+            std::printf("SUMMARY blit_50x%lluMiB: metal_med=%.2f GB/s compute64_med=%.2f GB/s (%.4fx) "
+                        "sdma7_med=%.2f GB/s (%.4fx) (ib_dw=%u, l0_barriers=%u, sdma_dw=%u, sdma_umq=%d)\n",
                         (unsigned long long)(copy_bytes >> 20),
                         med_m, med_n, med_m > 0.0 ? (med_n / med_m) : 0.0,
-                        last_sub.ib_dwords, last_sub.l0_barriers, last_sub.stage_table_reuses);
+                        med_s, med_m > 0.0 ? (med_s / med_m) : 0.0,
+                        last_sub.ib_dwords, last_sub.l0_barriers, last_sdma.ib_dwords,
+                        last_sdma.used_umq ? 1 : 0);
 
             runner.free_buffer(nat_src);
             runner.free_buffer(nat_dst);
@@ -812,9 +847,21 @@ int main(int argc, char **argv) {
                 blit_ok = sub.ok &&
                           compare_bytes("blit_copy_unaligned", n_dst.cpu, m_dst.contents, kBufBytes) &&
                           compare_bytes("blit_fill_unaligned", n_fill.cpu, m_fill.contents, kBufBytes);
+                /* Also verify NativeMetal-AMD Class A nir_builder gm_meta_buffer_copy byte-exactness
+                 * on the exact same unaligned offset & length (zero MSL, zero SPIR-V). */
+                if (blit_ok) {
+                    std::memset(n_dst.cpu, 0xEE, kBufBytes);
+                    gm::native::NativeSubmitOptions meta_opts;
+                    std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> mcopy = {
+                        {n_src.gpu_va + kSrcOff, n_dst.gpu_va + kDstOff, kCopyLen},
+                    };
+                    auto msub = runner.run_meta_buffer_copies(k_meta_copy, mcopy, meta_opts);
+                    blit_ok = msub.ok &&
+                              compare_bytes("nir_meta_buffer_copy_unaligned", n_dst.cpu, m_dst.contents, kBufBytes);
+                }
             }
 
-            std::printf("[CONFORMANCE 3/3] blit_copy_and_fill (head+vec16+tail & fill canaries): %s\n",
+            std::printf("[CONFORMANCE 3/3] blit_copy_and_fill (head+vec16+tail, nir_meta_copy & fill canaries): %s\n",
                         blit_ok ? "PASS" : "FAIL");
             if (!blit_ok)
                 ++failures;

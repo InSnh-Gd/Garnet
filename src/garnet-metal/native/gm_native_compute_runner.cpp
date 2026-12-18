@@ -10,6 +10,7 @@
 
 /* Lock exact Mesa preprocessor ABI macros before including any Mesa header. */
 #include "gm_mesa_aco_bridge.h"
+#include "gm_nir_meta_compute.h"
 
 #include "gm_air_metadata.h"
 #include "gm_air_to_nir.h"
@@ -897,7 +898,19 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
         }
     }
 
-    if (!gm_native_ib_finalize(&ib)) {
+    if (opts.skip_end_host_barrier) {
+        if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_L0_COHERENT)) {
+            res.error = "IB end compute barrier failed";
+            return res;
+        }
+        while ((ib.len_dw & 7u) != 0u) {
+            if (ib.len_dw >= ib.cap_dw) {
+                res.error = "IB pad overflow";
+                return res;
+            }
+            ib.buf[ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
+        }
+    } else if (!gm_native_ib_finalize(&ib)) {
         res.error = "gm_native_ib_finalize failed";
         return res;
     }
@@ -953,6 +966,285 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
     res.user_sgpr_elisions = enc.user_sgpr_elisions;
     res.scratch_tmpring_size = active_tmpring;
     res.scratch_va = active_scratch_va;
+    return res;
+#endif
+}
+
+NativeSubmitResult NativeComputeRunner::run_sdma_copies(
+    const std::vector<NativeSdmaCopySpec> &copies,
+    uint64_t timeout_ns) {
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)copies;
+    (void)timeout_ns;
+    res.error = "run_sdma_copies requires macOS build with HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "runner is not initialized";
+        return res;
+    }
+    if (copies.empty()) {
+        res.error = "empty SDMA copy list";
+        return res;
+    }
+
+    auto *ib_buf = static_cast<uint32_t *>(ib_bo_.cpu);
+    const uint32_t cap_dw = static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t));
+    uint32_t len_dw = 0u;
+
+    /* Emit GFX12 SDMA v7.0 COPY_LINEAR packets (7 DW each, MALL_POLICY_NT) + end GCR_REQ. */
+    for (const auto &c : copies) {
+        if (len_dw + GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 8u > cap_dw) {
+            res.error = "SDMA IB overflow";
+            return res;
+        }
+        if (!gm_native_sdma7_build_copy_linear(&ib_buf[len_dw], c.src_va, c.dst_va, c.byte_count, false)) {
+            res.error = "gm_native_sdma7_build_copy_linear rejected request";
+            return res;
+        }
+        len_dw += GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS;
+    }
+    len_dw += gm_native_sdma7_build_gcr_req(&ib_buf[len_dw]);
+    while ((len_dw & 7u) != 0u) {
+        ib_buf[len_dw++] = GM_NATIVE_SDMA7_OP_NOP;
+    }
+
+    cpu_full_fence();
+
+    struct drm_amdgpu_cs_chunk_ib ib_data = {};
+    ib_data.va_start = ib_bo_.gpu_va;
+    ib_data.ib_bytes = len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    ib_data.ip_type = AMDGPU_HW_IP_DMA;
+    ib_data.ip_instance = 0u;
+    ib_data.ring = 0u;
+    ib_data.flags = 0u;
+
+    struct drm_amdgpu_cs_chunk chunk = {};
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_data) / sizeof(uint32_t);
+    chunk.chunk_data = reinterpret_cast<uint64_t>(&ib_data);
+
+    uint64_t seqno = 0ull;
+    int r = ac_drm_cs_submit_raw2(impl_->drm_dev, impl_->ctx_id, 0u, 1u, &chunk, &seqno);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "SDMA ac_drm_cs_submit_raw2 failed: %d", r);
+        res.error = msg;
+        return res;
+    }
+
+    uint32_t expired = 0u;
+    r = ac_drm_cs_query_fence_status(impl_->drm_dev, impl_->ctx_id, AMDGPU_HW_IP_DMA,
+                                     0u, 0u, seqno, timeout_ns, 0ull, &expired);
+    if (r != 0 || !expired) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "SDMA ac_drm_cs_query_fence_status(seq=0x%llx) failed: r=%d expired=%u",
+                      (unsigned long long)seqno, r, expired);
+        res.error = msg;
+        return res;
+    }
+
+    cpu_full_fence();
+
+    res.ok = true;
+    res.used_umq = false;
+    res.seqno = seqno;
+    res.ib_dwords = len_dw;
+    res.dispatches_emitted = static_cast<uint32_t>(copies.size());
+    return res;
+#endif
+}
+
+bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_kernel,
+                                                   std::string &out_error) {
+    out_kernel = {};
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    gm_meta_compile_options mopts;
+    mopts.record_asm = true;
+    mopts.record_ir = false;
+    gm_aco_compiled_shader compiled = gm_meta_compile_buffer_copy(impl_->rad_info.family, mopts);
+    if (!compiled.ok) {
+        out_error = "gm_meta_compile_buffer_copy failed: " + compiled.error;
+        return false;
+    }
+
+    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
+    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
+    if (needed_end > code_heap_bo_.size) {
+        out_error = "VRAM code heap exhausted";
+        return false;
+    }
+
+    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
+    std::memcpy(dst, compiled.code.data(), code_bytes);
+    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
+        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    cpu_store_fence();
+    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+
+    gm_native_shader_rsrc_input_t rsrc_in = {};
+    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    rsrc_in.float_mode = compiled.config.float_mode;
+    rsrc_in.wave_size = compiled.wave_size;
+    rsrc_in.num_user_sgprs = 6u;
+    rsrc_in.lds_bytes = compiled.config.lds_size;
+    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    rsrc_in.exec_size_bytes = compiled.exec_size;
+    rsrc_in.tidig_comp_cnt = 2u;
+    rsrc_in.wgp_mode = compiled.config.wgp_mode;
+    rsrc_in.tgid_x_en = true;
+    rsrc_in.tgid_y_en = true;
+    rsrc_in.tgid_z_en = true;
+    rsrc_in.tg_size_en = false;
+
+    gm_native_shader_rsrc_regs_t regs = {};
+    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
+        out_error = "gm_native_derive_shader_rsrc failed for meta_buffer_copy";
+        return false;
+    }
+
+    out_kernel.name = "gm_meta_buffer_copy";
+    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
+    out_kernel.wave_size = compiled.wave_size;
+    out_kernel.num_vgprs = rsrc_in.num_vgprs;
+    out_kernel.num_sgprs = compiled.config.num_sgprs;
+    out_kernel.rsrc1 = regs.rsrc1;
+    out_kernel.rsrc2 = regs.rsrc2;
+    out_kernel.rsrc3 = regs.rsrc3;
+    out_kernel.num_user_sgprs = 6u;
+    out_kernel.disasm = std::move(compiled.disasm);
+    return true;
+}
+
+NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
+    const NativeCompiledKernel &k,
+    const std::vector<NativeSdmaCopySpec> &copies,
+    const NativeSubmitOptions &opts) {
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)k; (void)copies; (void)opts;
+    res.error = "run_meta_buffer_copies requires HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_ || k.code_va == 0ull || copies.empty()) {
+        res.error = "invalid meta buffer copy request";
+        return res;
+    }
+
+    gm_native_compute_ib_t ib;
+    if (!gm_native_ib_init(&ib, static_cast<uint32_t *>(ib_bo_.cpu),
+                           static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t)))) {
+        res.error = "gm_native_ib_init failed";
+        return res;
+    }
+    if (!opts.skip_start_barrier && !gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_HOST_VISIBLE)) {
+        res.error = "IB start barrier failed";
+        return res;
+    }
+    if (!gm_native_ib_emit_preamble(&ib, 0ull, 0u)) {
+        res.error = "IB preamble failed";
+        return res;
+    }
+
+    const bool hazard_enabled = (opts.hazard_track_override >= 0)
+                                    ? (opts.hazard_track_override != 0)
+                                    : gm_native_hazard_env_enabled(nullptr);
+    gm_native_hazard_tracker_t hazard;
+    gm_native_hazard_init(&hazard, hazard_enabled);
+
+    gm_native_compute_encoder_t enc;
+    gm_native_encoder_init(&enc, &ib, &hazard);
+
+    const uint32_t limits = gm_native_derive_compute_resource_limits(&gpu_profile_, 1u, 0u);
+    for (const auto &c : copies) {
+        const gm_native_bo_access_t acc[2] = {
+            {c.src_va, 0ull, c.byte_count, GM_NATIVE_HAZARD_ACCESS_READ},
+            {c.dst_va, 0ull, c.byte_count, GM_NATIVE_HAZARD_ACCESS_WRITE},
+        };
+        const gm_native_hazard_op_t h_op = {acc, 2u, false, false, false, false};
+
+        gm_native_compute_dispatch_t d = {};
+        d.code_va = k.code_va;
+        d.rsrc1 = k.rsrc1;
+        d.rsrc2 = k.rsrc2;
+        d.rsrc3 = k.rsrc3;
+        d.compute_resource_limits = limits;
+        d.wave_size = k.wave_size;
+        d.threads[0] = 64u; d.threads[1] = 1u; d.threads[2] = 1u;
+        d.groups[0] = static_cast<uint32_t>((c.byte_count + 1023ull) / 1024ull);
+        d.groups[1] = 1u; d.groups[2] = 1u;
+        d.user_data[0] = static_cast<uint32_t>(c.src_va & 0xFFFFFFFFull);
+        d.user_data[1] = static_cast<uint32_t>(c.src_va >> 32);
+        d.user_data[2] = static_cast<uint32_t>(c.dst_va & 0xFFFFFFFFull);
+        d.user_data[3] = static_cast<uint32_t>(c.dst_va >> 32);
+        d.user_data[4] = static_cast<uint32_t>(c.byte_count & 0xFFFFFFFFull);
+        d.user_data[5] = static_cast<uint32_t>(c.byte_count >> 32);
+        d.num_user_sgprs = 6u;
+
+        if (!gm_native_encoder_emit_dispatch(&enc, &d, &h_op)) {
+            res.error = "meta buffer copy emit failed";
+            return res;
+        }
+    }
+
+    if (opts.skip_end_host_barrier) {
+        if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_L0_COHERENT)) {
+            res.error = "IB end barrier failed";
+            return res;
+        }
+        while ((ib.len_dw & 7u) != 0u)
+            ib.buf[ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
+    } else if (!gm_native_ib_finalize(&ib)) {
+        res.error = "gm_native_ib_finalize failed";
+        return res;
+    }
+
+    cpu_full_fence();
+
+    struct rdna4n_cs_ib cs_ib = {};
+    cs_ib.va_start = ib_bo_.gpu_va;
+    cs_ib.ib_bytes = ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    struct acd_cs_plan plan = {};
+    plan.ctx_id = impl_->ctx_id;
+    plan.ibs = &cs_ib;
+    plan.n_ibs = 1u;
+    plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                              nullptr, 0u, nullptr, 0u,
+                                              opts.timeout_ns, &submit_out);
+    if (r != 0) {
+        res.error = "meta copy submit failed";
+        return res;
+    }
+    bool busy = false;
+    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, opts.timeout_ns, &busy);
+    if (r != 0 || busy) {
+        res.error = "meta copy wait failed";
+        return res;
+    }
+    cpu_full_fence();
+
+    res.ok = true;
+    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.seqno = submit_out.seqno;
+    res.ib_dwords = ib.len_dw;
+    res.dispatches_emitted = ib.dispatches_emitted;
+    res.l0_barriers = ib.l0_barriers_emitted;
+    res.set_sh_elisions = enc.set_sh_elisions;
+    res.user_sgpr_elisions = enc.user_sgpr_elisions;
     return res;
 #endif
 }

@@ -75,6 +75,7 @@ struct NativeSubmitOptions {
     int      hazard_track_override = -1; /* -1 => GARNET_HAZARD_TRACK env, 0 => off, 1 => on */
     int      partial_tg_override = -1;   /* -1 => GARNET_PARTIAL_TG env, 0 => decomp, 1 => variant */
     bool     skip_start_barrier = false; /* Skip initial host->GPU rinse for GPU-private loops */
+    bool     skip_end_host_barrier = false; /* Use L0/CS flush instead of GL2_INV when no CPU readback */
 };
 
 struct NativeSubmitResult {
@@ -151,6 +152,23 @@ public:
 
     NativeSubmitResult run_dispatches_ex(const std::vector<NativeDispatchSpec> &dispatches,
                                          const NativeSubmitOptions &opts);
+
+    /* Execute a sequence of linear VRAM/GTT buffer copies via GFX12 SDMA v7.0
+     * COPY_LINEAR (gm_native_sdma7_build_copy_linear) directly on ACD_RING_SDMA. */
+    struct NativeSdmaCopySpec {
+        uint64_t src_va = 0;
+        uint64_t dst_va = 0;
+        uint64_t byte_count = 0;
+    };
+    NativeSubmitResult run_sdma_copies(const std::vector<NativeSdmaCopySpec> &copies,
+                                       uint64_t timeout_ns = 5000000000ull);
+
+    /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
+     * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
+    bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);
+    NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
+                                              const std::vector<NativeSdmaCopySpec> &copies,
+                                              const NativeSubmitOptions &opts);
 
 private:
     struct Impl;
