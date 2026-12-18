@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __cplusplus
@@ -293,9 +294,16 @@ struct GmAirCompilerOptions {
     uint32_t default_wave_size = 64u;
     uint32_t simdgroup_wave_size = 32u;
 };
+struct GmAirFuncConstBinding {
+    uint32_t index = 0u;
+    uint32_t type = 0u;
+    uint32_t size = 0u;
+    uint8_t data[32] = {};
+};
 struct GmAirLoweringOptions {
     bool partial_threadgroups = false;
     uint32_t local_size_override[3] = {0, 0, 0};
+    std::unordered_map<uint32_t, GmAirFuncConstBinding> func_constants;
 };
 struct GmAirMeta { bool requires_simdgroup_32 = false; };
 struct GmAirNirOutput {
@@ -322,6 +330,42 @@ GmAirNirOutput lower_air_to_nir(const GmAirCompilerOptions &, const AirModule &,
                                 const AirEntryPointMeta &, const GmAirLoweringOptions &);
 bool parse_mtlb(const uint8_t *, size_t, bool, MtlbArchive &, std::string &);
 } // namespace gm::air
+
+enum gm_wmma_gemm_dtype {
+    GM_WMMA_DTYPE_FP16 = 0,
+    GM_WMMA_DTYPE_BF16 = 1,
+    GM_WMMA_DTYPE_INT8 = 2,
+    GM_WMMA_DTYPE_UINT8 = 3,
+    GM_WMMA_DTYPE_FP8_E4M3 = 4,
+    GM_WMMA_DTYPE_FP8_E5M2 = 5,
+};
+struct gm_mlx_wmma_nir_key {
+    gm_wmma_gemm_dtype dtype = GM_WMMA_DTYPE_FP16;
+    bool trans_a = false;
+    bool trans_b = false;
+    bool aligned_64x64x32 = false;
+    bool tile_128x128 = false;
+    bool output_fp32 = false;
+    bool has_bias = false;
+    bool apply_relu = false;
+    bool accum_fp16 = false;
+};
+inline nir_shader *gm_meta_build_mlx_gemm_wmma_nir(const nir_shader_compiler_options *,
+                                                   const gm_mlx_wmma_nir_key &) {
+    return nullptr;
+}
+struct gm_fsr3_stage_table_map {
+    uint32_t ubo_ssbo_binding_offset = 128u;
+    uint32_t sampled_image_slot_base = 32u;
+    uint32_t storage_image_slot_base = 32u;
+    uint32_t sampler_binding_base = 192u;
+    uint32_t sampler_slot_base = 160u;
+};
+inline bool gm_mesa_lower_fsr3_nir_for_gfx12(nir_shader *,
+                                             const gm_fsr3_stage_table_map & = {},
+                                             std::string * = nullptr) {
+    return false;
+}
 #endif
 
 #endif

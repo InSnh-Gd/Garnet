@@ -597,6 +597,19 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
                                                  bool partial_threadgroups,
                                                  NativeCompiledKernel &out_kernel,
                                                  std::string &out_error) {
+    return compile_air_bitcode_fc(bc_data, bc_size, entry_name, local_size,
+                                  partial_threadgroups, {}, out_kernel, out_error);
+}
+
+bool NativeComputeRunner::compile_air_bitcode_fc(
+    const uint8_t *bc_data,
+    size_t bc_size,
+    const std::string &entry_name,
+    const uint32_t local_size[3],
+    bool partial_threadgroups,
+    const std::vector<NativeFuncConstBinding> &func_constants,
+    NativeCompiledKernel &out_kernel,
+    std::string &out_error) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -649,6 +662,14 @@ bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
         low_opts.local_size_override[0] = local_size[0];
         low_opts.local_size_override[1] = local_size[1];
         low_opts.local_size_override[2] = local_size[2];
+    }
+    for (const auto &fc : func_constants) {
+        gm::air::GmAirFuncConstBinding b{};
+        b.index = fc.index;
+        b.type = fc.type;
+        b.size = fc.size;
+        std::memcpy(b.data, fc.data, std::min<size_t>(fc.size, sizeof(b.data)));
+        low_opts.func_constants[fc.index] = b;
     }
 
     gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, mod, *entry, low_opts);
@@ -781,6 +802,85 @@ bool NativeComputeRunner::compile_metallib(const uint8_t *mtlb_data,
                                local_size, out_kernel, out_error);
 }
 
+bool NativeComputeRunner::compile_mlx_gemm_wmma_kernel(const NativeMlxWmmaCompileDesc &desc,
+                                                       NativeCompiledKernel &out_kernel,
+                                                       std::string &out_error) {
+    out_kernel = {};
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)desc;
+    out_error = "compile_mlx_gemm_wmma_kernel requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_) {
+        out_error = "NativeComputeRunner not initialized";
+        return false;
+    }
+    if (desc.dtype_tag > static_cast<uint8_t>(GM_WMMA_DTYPE_FP8_E5M2)) {
+        out_error = "invalid MLX WMMA dtype tag";
+        return false;
+    }
+
+    gm_mlx_wmma_nir_key key{};
+    key.dtype = static_cast<gm_wmma_gemm_dtype>(desc.dtype_tag);
+    key.trans_a = desc.trans_a;
+    key.trans_b = desc.trans_b;
+    key.aligned_64x64x32 = desc.aligned_64x64x32;
+    key.tile_128x128 = desc.tile_128x128;
+    key.output_fp32 = desc.output_fp32;
+    key.has_bias = desc.has_bias;
+    key.apply_relu = desc.apply_relu;
+    key.accum_fp16 = desc.accum_fp16;
+
+    nir_shader *nir = gm_meta_build_mlx_gemm_wmma_nir(&impl_->nir_opts, key);
+    if (!nir) {
+        out_error = "gm_meta_build_mlx_gemm_wmma_nir returned null";
+        return false;
+    }
+
+    gm_aco_compute_compile_options aco_opts;
+    aco_opts.family = impl_->rad_info.family;
+    aco_opts.requires_simdgroup_32 = true;
+    aco_opts.gfx12_cs_divergent_wave32 = false;
+    aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.partial_threadgroups = false;
+    aco_opts.enable_inline_buffer_sgprs = true;
+    aco_opts.record_asm = true;
+    aco_opts.record_ir = false;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
+    ralloc_free(nir);
+
+    if (!compiled.ok) {
+        out_error = "MLX WMMA ACO compile failed: " + compiled.error;
+        return false;
+    }
+
+    NativeShaderUploadDesc up{};
+    up.name = desc.name.empty() ? "mlx_gemm_wmma" : desc.name;
+    up.code = compiled.code.data();
+    up.code_dwords = compiled.code.size();
+    up.exec_size_bytes = compiled.exec_size;
+    up.wave_size = compiled.wave_size;
+    up.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    up.num_sgprs = compiled.config.num_sgprs;
+    up.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    up.spilled_vgprs = compiled.config.spilled_vgprs;
+    up.spilled_sgprs = compiled.config.spilled_sgprs;
+    up.float_mode = compiled.config.float_mode;
+    up.lds_bytes = compiled.config.lds_size;
+    up.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    up.wgp_mode = compiled.config.wgp_mode;
+    up.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    up.inline_buffer_mask = compiled.inline_buffer_mask;
+    up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    up.uses_simdgroup_32 = true;
+    up.uses_grid_tiles = compiled.uses_grid_tiles;
+    up.disasm = std::move(compiled.disasm);
+    return upload_compiled_shader(up, out_kernel, out_error);
+#endif
+}
+
 bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
                                                  size_t nir_size,
                                                  const std::string &name,
@@ -885,6 +985,80 @@ bool NativeComputeRunner::compile_serialized_nir(const uint8_t *nir_bytes,
     out_kernel.is_partial_variant = false;
     out_kernel.disasm = std::move(compiled.disasm);
     return true;
+#endif
+}
+
+bool NativeComputeRunner::compile_fsr3_nir(const uint8_t *nir_bytes,
+                                           size_t nir_size,
+                                           const std::string &name,
+                                           uint32_t required_subgroup_size,
+                                           NativeCompiledKernel &out_kernel,
+                                           std::string &out_error) {
+    out_kernel = {};
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)nir_bytes; (void)nir_size; (void)name; (void)required_subgroup_size;
+    out_error = "compile_fsr3_nir requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_) {
+        out_error = "NativeComputeRunner not initialized";
+        return false;
+    }
+    if (!nir_bytes || nir_size == 0u) {
+        out_error = "empty serialized FSR3 NIR payload";
+        return false;
+    }
+
+    nir_shader *nir = gm_mesa_deserialize_nir(nir_bytes, nir_size, &impl_->nir_opts, out_error);
+    if (!nir)
+        return false;
+
+    gm_fsr3_stage_table_map st_map{};
+    if (!gm_mesa_lower_fsr3_nir_for_gfx12(nir, st_map, &out_error)) {
+        ralloc_free(nir);
+        return false;
+    }
+
+    gm_aco_compute_compile_options aco_opts;
+    aco_opts.family = impl_->rad_info.family;
+    aco_opts.requires_simdgroup_32 = (required_subgroup_size == 32u);
+    aco_opts.gfx12_cs_divergent_wave32 = false;
+    aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.partial_threadgroups = false;
+    aco_opts.enable_inline_buffer_sgprs = false;
+    aco_opts.record_asm = false;
+    aco_opts.record_ir = false;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
+    ralloc_free(nir);
+
+    if (!compiled.ok) {
+        out_error = "FSR3 ACO compile failed: " + compiled.error;
+        return false;
+    }
+
+    NativeShaderUploadDesc up{};
+    up.name = name;
+    up.code = compiled.code.data();
+    up.code_dwords = compiled.code.size();
+    up.exec_size_bytes = compiled.exec_size;
+    up.wave_size = compiled.wave_size;
+    up.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
+    up.num_sgprs = compiled.config.num_sgprs;
+    up.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    up.spilled_vgprs = compiled.config.spilled_vgprs;
+    up.spilled_sgprs = compiled.config.spilled_sgprs;
+    up.float_mode = compiled.config.float_mode;
+    up.lds_bytes = compiled.config.lds_size;
+    up.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    up.wgp_mode = compiled.config.wgp_mode;
+    up.num_user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
+    up.inline_buffer_mask = compiled.inline_buffer_mask;
+    up.uses_tg_size_sgpr = compiled.uses_tg_size_sgpr;
+    up.uses_simdgroup_32 = aco_opts.requires_simdgroup_32;
+    up.uses_grid_tiles = compiled.uses_grid_tiles;
+    return upload_compiled_shader(up, out_kernel, out_error);
 #endif
 }
 

@@ -15,10 +15,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "gm_native_ai_wmma.h"
 #include "gm_native_compute_runner.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_iosurface.h"
 #include "gm_native_mem.h"
+#include "gm_native_mtl_apps_state.h"
 #include "gm_native_mtl_state.h"
 #include "gm_native_surface.h"
 
@@ -27,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -84,6 +87,14 @@ __attribute__((visibility("hidden")))
                               options:(MTLResourceOptions)options
                                 error:(NSError * _Nullable * _Nullable)error;
 
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                          bytesNoCopy:(void *)pointer
+                               length:(NSUInteger)length
+                              options:(MTLResourceOptions)options
+                          deallocator:(void (^ _Nullable)(void *pointer, NSUInteger length))deallocator
+                                error:(NSError * _Nullable * _Nullable)error;
+
 - (void)didModifyRange:(NSRange)range;
 - (uint64_t)gmBaseGpuVA;
 - (BOOL)gmIsPrivate;
@@ -115,6 +126,11 @@ __attribute__((visibility("hidden")))
 - (void)gmCopyReqdWGSize:(uint32_t *)outWG;
 - (uint32_t)gmMaxTotalThreadsPerTG;
 - (BOOL)gmRequiresSimdgroup32;
+- (void)gmSetFuncConstants:(const std::vector<gm::native::NativeFuncConstBinding> &)fcs
+                      hash:(uint64_t)fcHash;
+- (const std::vector<gm::native::NativeFuncConstBinding> &)gmFuncConstants;
+- (uint64_t)gmFuncConstantsHash;
+- (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 
 @end
 
@@ -153,6 +169,11 @@ __attribute__((visibility("hidden")))
                         partial:(BOOL)partial
                       outKernel:(gm::native::NativeCompiledKernel &)outKernel
                           error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmGetMlxWmmaKernelWithDesc:(const gm::native::NativeMlxWmmaCompileDesc &)desc
+                         outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                             error:(NSError * _Nullable * _Nullable)error;
+- (GarnetNativeFunction *)gmFunction;
+- (BOOL)gmMatchesMlxWmma:(gm::native::NativeWmmaKernelMatch &)outMatch;
 
 @end
 
@@ -205,6 +226,14 @@ __attribute__((visibility("hidden")))
                         outGpuVA:(uint64_t &)outVA
                            error:(NSError * _Nullable * _Nullable)error;
 - (void)gmEndActiveEncoder:(id)encoder;
+- (void)gmAppendPrebuiltKernelDispatch:(const gm::native::NativeCompiledKernel &)kernel
+                                 local:(const uint32_t *)local
+                                groups:(const uint32_t *)groups
+                             bufferVAs:(const std::vector<uint64_t> &)bufferVAs
+                           bindingRefs:(const std::vector<gm::native::mtl::BindingRef> &)refs
+                       retainedBuffers:(const std::vector<GarnetNativeBuffer *> &)retained
+                              usedWmma:(BOOL)usedWmma;
+- (uint32_t)gmWmmaDispatchCount;
 
 @end
 

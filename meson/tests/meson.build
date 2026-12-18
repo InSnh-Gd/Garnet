@@ -812,6 +812,20 @@ native_m5_gfx_state_test = executable(
 )
 test('native-m5-gfx-state', native_m5_gfx_state_test, suite: ['host', 'metal', 'native'])
 
+native_m5_apps_state_test = executable(
+  'garnet-native-m5-apps-state-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m5_apps_state.cpp',
+    '../../src/garnet-metal/native/gm_native_mtl_apps_state.cpp',
+    '../../src/garnet-metal/native/gm_native_mtl4.cpp',
+    '../../src/garnet-metal/native/gm_native_ai_wmma.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('native-m5-apps-state', native_m5_apps_state_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',
