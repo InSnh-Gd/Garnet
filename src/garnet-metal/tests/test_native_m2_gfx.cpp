@@ -1,0 +1,768 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * Host ASan+UBSan unit tests for Garnet's pure-native GFX12 3D graphics PM4
+ * state machine, runtime SKU-derived GE Attribute/Pos/Prim rings, dirty-state
+ * shadow elision, chained INDIRECT_BUFFER splitting, GFX12 HiZ/VRS workarounds,
+ * Metal graphics semantics registers, and IB register-state oracle verification.
+ */
+#include "native/gm_native_gfx_pure.h"
+#include "native/gm_native_gfx_runner.h"
+#include "native/gm_native_gfx_state.h"
+#include "rdna4_emu_types.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+static int g_tests_run = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+            return 1;                                                                    \
+        }                                                                                \
+    } while (0)
+
+static gm_native_gfx_pipeline_state_t make_basic_pipeline(bool exports_vrs) {
+    gm_native_gfx_pipeline_state_t p = {};
+    p.gs_code_va = 0x0000000100100000ull;
+    p.gs_rsrc1 = 0x002C0041u;
+    p.gs_rsrc2 = 0x0000008Cu;
+    p.gs_rsrc3 = 0xFFFFFFFFu;
+    p.gs_rsrc4 = 0x00000000u;
+    p.gs_wave32 = true;
+
+    p.ps_code_va = 0x0000000100110000ull;
+    p.ps_rsrc1 = 0x002C0040u;
+    p.ps_rsrc2 = 0x00000084u;
+    p.ps_rsrc3 = 0xFFFFFFFFu;
+    p.ps_rsrc4 = 0x00000000u;
+    p.ps_wave32 = true;
+
+    p.spi_shader_pos_format = 4u;
+    p.spi_shader_z_format = 0u;
+    p.spi_shader_col_format = 0x04u;
+    p.spi_ps_input_ena = 0x0002u;
+    p.spi_ps_input_addr = 0x0002u;
+    p.spi_ps_in_control = 0x0002u;
+    p.spi_ps_input_cntl[0] = 0x00000000u;
+    p.num_ps_inputs = 1u;
+    p.ge_cntl = 128u | (256u << 9);
+    p.ge_ngg_subgrp_cntl = 1u;
+    p.ge_max_output_per_subgroup = 256u;
+    p.has_vrs_export = exports_vrs;
+    return p;
+}
+
+static gm_native_gfx_raster_state_t make_default_raster() {
+    gm_native_gfx_raster_state_t r = {};
+    r.front_face = GM_NATIVE_WINDING_CCW;
+    r.cull_mode = GM_NATIVE_CULL_NONE;
+    r.fill_mode = GM_NATIVE_FILL_SOLID;
+    r.depth_clip_mode = GM_NATIVE_DEPTH_CLIP;
+    r.provoking_vertex = GM_NATIVE_PROVOKING_FIRST;
+    r.y_flip = true;
+    r.point_size_px = 1.0f;
+    r.point_size_min_px = 1.0f;
+    r.point_size_max_px = 511.0f;
+    r.line_width_px = 1.0f;
+    r.line_diamond_exit = true;
+    return r;
+}
+
+/* 1. Verify runtime SKU-derived GE Attribute/Pos/Prim rings and preamble across all 6 RDNA 4 SKUs. */
+static int test_all_six_rdna4_skus_ge_rings_and_preamble() {
+    ++g_tests_run;
+    CHECK(RDNA4_SKU_COUNT == 6);
+
+    std::vector<uint32_t> ib_buf(4096u, 0u);
+
+    for (int i = 0; i < RDNA4_SKU_COUNT; ++i) {
+        const rdna4_sku_profile_t *sku = rdna4_get_sku_profile(static_cast<rdna4_sku_id_t>(i));
+        CHECK(sku != nullptr);
+
+        const uint32_t gc_ver =
+            (static_cast<uint32_t>(sku->gc_major) << 16) |
+            (static_cast<uint32_t>(sku->gc_minor) << 8) |
+            static_cast<uint32_t>(sku->gc_rev);
+
+        gm_native_gpu_profile_t prof = {};
+        CHECK(gm_native_gpu_profile_from_geometry(&prof, gc_ver, sku->num_se, sku->num_cu_total));
+        CHECK(prof.is_gfx12);
+
+        gm_native_gfx12_ge_ring_layout_t rings = {};
+        CHECK(gm_native_gfx_derive_ge_rings(&prof, &rings));
+        CHECK(rings.valid);
+        CHECK(rings.num_se == sku->num_se);
+        CHECK(rings.max_se == sku->num_se);
+        CHECK((rings.attribute_ring_size_per_se % 65536u) == 0u);
+        CHECK((rings.attribute_ring_size_per_se % 32u) == 0u);
+        CHECK(rings.attribute_ring_total_bytes == rings.attribute_ring_size_per_se * rings.max_se);
+        CHECK(rings.attribute_ring_total_bytes <= GM_NATIVE_GFX12_ATTR_RING_MAX_TOTAL_BYTES);
+        CHECK((rings.pos_ring_size_per_se % 32u) == 0u);
+        CHECK((rings.prim_ring_size_per_se % 32u) == 0u);
+        CHECK((rings.pos_ring_offset % 65536u) == 0u);
+        CHECK((rings.prim_ring_offset % 65536u) == 0u);
+        CHECK(rings.total_ring_bytes ==
+              rings.attribute_ring_total_bytes + rings.pos_ring_total_bytes + rings.prim_ring_total_bytes);
+
+        if (sku->is_navi48) {
+            CHECK(rings.max_se == 4u);
+            CHECK(rings.attribute_ring_total_bytes == 4u * 1408u * 1024u);
+        } else {
+            CHECK(rings.max_se == 2u);
+            CHECK(rings.attribute_ring_total_bytes == 2u * 1408u * 1024u);
+        }
+
+        /* Emit preamble + GFX scratch ring and verify every register with the IB oracle. */
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000110000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+
+        gm_native_gfx12_preamble_config_t pre = {};
+        pre.gpu_profile = prof;
+        pre.attr_ring_va = 0x0000000200000000ull;
+        pre.address32_hi = 0x00000002u;
+        pre.border_color_va = 0x0000000204000000ull;
+        pre.gfx_scratch_va = 0x0000000205000000ull;
+        pre.gfx_scratch_bpw = 4096u;
+        pre.max_render_backends = sku->num_se * 4u;
+        pre.allow_big_page = true;
+        pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+        gm_native_gfx12_ge_ring_layout_t out_rings = {};
+        CHECK(gm_native_gfx_emit_preamble(&chain, &pre, &out_rings));
+        CHECK(out_rings.total_ring_bytes == rings.total_ring_bytes);
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+        CHECK(oracle.out_of_range_regs == 0u);
+        CHECK(oracle.malformed_packets == 0u);
+
+        uint32_t reg_val = 0u;
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_031118_SPI_ATTRIBUTE_RING_BASE, &reg_val));
+        CHECK(reg_val == static_cast<uint32_t>(pre.attr_ring_va >> 16));
+
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_03111C_SPI_ATTRIBUTE_RING_SIZE, &reg_val));
+        CHECK((reg_val & 0xFFu) == ((rings.attribute_ring_size_per_se >> 16) - 1u));
+        CHECK(((reg_val >> 16) & 1u) == 1u); /* BIG_PAGE */
+        CHECK(((reg_val >> 17) & 3u) == 1u); /* L1_POLICY = 1 */
+
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0309A0_GE_POS_RING_BASE, &reg_val));
+        CHECK(reg_val == static_cast<uint32_t>((pre.attr_ring_va + rings.pos_ring_offset) >> 16));
+
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0309A8_GE_PRIM_RING_BASE, &reg_val));
+        CHECK(reg_val == static_cast<uint32_t>((pre.attr_ring_va + rings.prim_ring_offset) >> 16));
+
+        uint32_t expected_tmpring = 0u;
+        uint64_t expected_scratch_bytes = 0ull;
+        CHECK(gm_native_derive_scratch_tmpring_size(&prof, prof.max_scratch_waves,
+                                                    pre.gfx_scratch_bpw,
+                                                    &expected_tmpring,
+                                                    &expected_scratch_bytes));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0286E8_SPI_TMPRING_SIZE, &reg_val));
+        CHECK(reg_val == expected_tmpring);
+
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0286EC_SPI_GFX_SCRATCH_BASE_LO, &reg_val));
+        CHECK(reg_val == static_cast<uint32_t>((pre.gfx_scratch_va >> 8) & 0xFFFFFFFFu));
+
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0286F0_SPI_GFX_SCRATCH_BASE_HI, &reg_val));
+        CHECK(reg_val == static_cast<uint32_t>((pre.gfx_scratch_va >> 40) & 0xFFu));
+
+        /* Reject mismatched address32_hi fail-closed. */
+        pre.address32_hi = 0x00000003u;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, ib_buf.data(), 0x0000000110000000ull,
+                                               static_cast<uint32_t>(ib_buf.size())));
+        CHECK(!gm_native_gfx_emit_preamble(&chain, &pre, nullptr));
+    }
+    return 0;
+}
+
+/* 2. Dirty-state shadow elision + chained INDIRECT_BUFFER TDR draw-cap splitting (1000 draws). */
+static int test_dirty_state_elision_and_chained_ib_splitting() {
+    ++g_tests_run;
+
+    const uint32_t kDraws = 1000u;
+    const uint32_t kMaxDrawsPerIb = 256u; /* 1000 / 256 => 4 chunks (3 chain hops) */
+
+    std::vector<std::vector<uint32_t>> chunks(6u, std::vector<uint32_t>(4096u, 0u));
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, kMaxDrawsPerIb);
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        CHECK(gm_native_gfx_ib_chain_add_chunk(
+            &chain, chunks[i].data(),
+            0x0000000120000000ull + static_cast<uint64_t>(i) * 0x10000ull,
+            static_cast<uint32_t>(chunks[i].size())));
+    }
+
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    const gm_native_gfx_viewport_t vp = {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f, true};
+    const gm_native_gfx_scissor_t sc = {10u, 20u, 800u, 600u};
+    const gm_native_gfx_raster_state_t rs = make_default_raster();
+    const gm_native_gfx_pipeline_state_t pso = make_basic_pipeline(false);
+    const uint32_t gs_user[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+
+    for (uint32_t d = 0u; d < kDraws; ++d) {
+        CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &vp));
+        CHECK(gm_native_gfx_encoder_set_scissor(&enc, 0u, &sc));
+        CHECK(gm_native_gfx_encoder_set_raster_state(&enc, &rs));
+        CHECK(gm_native_gfx_encoder_set_pipeline(&enc, &pso));
+        CHECK(gm_native_gfx_encoder_set_user_data_gs(&enc, 0u, gs_user, 4u));
+        CHECK(gm_native_gfx_encoder_draw_auto(&enc, GM_NATIVE_PRIM_TRILIST, 3u, 1u, 0u, 0u, nullptr));
+    }
+
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, true));
+    CHECK(chain.total_draws_emitted == kDraws);
+    CHECK(chain.ib_splits == 3u);
+    CHECK(chain.active_chunk == 3u);
+
+    /* Verify massive dirty-state elision across Context, SH, Uconfig, PrimType, NumInstances. */
+    CHECK(enc.ctx_reg_elisions > 20000u);
+    CHECK(enc.sh_reg_elisions > 10000u);
+    CHECK(enc.ucfg_reg_elisions > 2500u);
+    CHECK(enc.prim_type_elisions == kDraws - 1u);
+    CHECK(enc.num_instances_elisions == kDraws - 1u);
+
+    /* Walk entire 4-chunk IB chain with the oracle: 0 redundant reg writes, exact chain links! */
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+    CHECK(oracle.chunks_walked == 4u);
+    CHECK(oracle.indirect_chain_pkts == 3u);
+    CHECK(oracle.draw_auto_count == kDraws);
+    CHECK(oracle.redundant_reg_writes == 0u);
+    CHECK(oracle.out_of_range_regs == 0u);
+    CHECK(oracle.malformed_packets == 0u);
+    CHECK(oracle.acquire_host_pkts == 1u);
+
+    /* Also test dword-capacity-triggered splitting with tiny 48-dw chunks. */
+    std::vector<std::vector<uint32_t>> tiny(12u, std::vector<uint32_t>(48u, 0u));
+    gm_native_gfx_ib_chain_t tiny_chain;
+    gm_native_gfx_ib_chain_init(&tiny_chain, 0u); /* No draw cap; force dword capacity split */
+    for (size_t i = 0; i < tiny.size(); ++i) {
+        CHECK(gm_native_gfx_ib_chain_add_chunk(
+            &tiny_chain, tiny[i].data(),
+            0x0000000130000000ull + static_cast<uint64_t>(i) * 0x1000ull,
+            static_cast<uint32_t>(tiny[i].size())));
+    }
+    gm_native_gfx_encoder_t tenc;
+    gm_native_gfx_encoder_init(&tenc, &tiny_chain, nullptr, nullptr);
+    for (uint32_t d = 0u; d < 60u; ++d) {
+        CHECK(gm_native_gfx_encoder_draw_auto(&tenc, GM_NATIVE_PRIM_TRILIST, 3u, 1u, d, 0u, nullptr));
+    }
+    CHECK(gm_native_gfx_ib_chain_finalize(&tiny_chain, false));
+    CHECK(tiny_chain.ib_splits >= 4u);
+
+    gm_native_gfx_ib_oracle_t tiny_oracle;
+    CHECK(gm_native_oracle_parse_chain(&tiny_oracle, &tiny_chain));
+    CHECK(tiny_oracle.draw_auto_count == 60u);
+    CHECK(tiny_oracle.indirect_chain_pkts == tiny_chain.ib_splits);
+    return 0;
+}
+
+/* 3. Verify all Metal Graphics Semantics registers via IB oracle. */
+static int test_metal_graphics_semantics_registers() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(2048u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000140000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    /* Viewport with Metal Y-flip and [0,1] depth range [0.1, 0.9] */
+    const gm_native_gfx_viewport_t vp = {100.0f, 50.0f, 640.0f, 480.0f, 0.1f, 0.9f, true};
+    CHECK(gm_native_gfx_encoder_set_viewport(&enc, 0u, &vp));
+
+    /* Scissor 0 (non-empty inclusive BR = max-1) & Scissor 1 (empty => TL=(1,1) BR=(0,0)) */
+    const gm_native_gfx_scissor_t sc0 = {16u, 32u, 128u, 64u};
+    const gm_native_gfx_scissor_t sc_empty = {50u, 50u, 0u, 100u};
+    CHECK(gm_native_gfx_encoder_set_scissor(&enc, 0u, &sc0));
+    CHECK(gm_native_gfx_encoder_set_scissor(&enc, 1u, &sc_empty));
+
+    /* Raster state: CCW + Y-flip + Cull Back + Provoking Last + Depth Clamp + ClipDist[0,5] + PointSprite */
+    gm_native_gfx_raster_state_t rs = make_default_raster();
+    rs.front_face = GM_NATIVE_WINDING_CCW;
+    rs.cull_mode = GM_NATIVE_CULL_BACK;
+    rs.depth_clip_mode = GM_NATIVE_DEPTH_CLAMP;
+    rs.provoking_vertex = GM_NATIVE_PROVOKING_LAST;
+    rs.y_flip = true;
+    rs.clip_distance_mask = (1u << 0) | (1u << 5);
+    rs.point_sprite_enable = true;
+    rs.vs_writes_point_size = true;
+    rs.point_size_px = 8.0f;
+    rs.point_size_min_px = 1.0f;
+    rs.point_size_max_px = 64.0f;
+    rs.line_width_px = 2.0f;
+    rs.line_diamond_exit = true;
+    CHECK(gm_native_gfx_encoder_set_raster_state(&enc, &rs));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+
+    const auto inv = gm_native_oracle_check_metal_invariants(&oracle);
+    CHECK(inv.passed);
+    CHECK(inv.has_dx_clip_space_def);
+    CHECK(inv.has_vte_3d);
+    CHECK(inv.provoking_vertex_last);
+    CHECK(inv.depth_clamp_enabled);
+    CHECK(inv.clip_dist_mask == ((1u << 0) | (1u << 5)));
+
+    uint32_t v = 0u;
+    /* Check viewport Y-flip: YSCALE = -240.0f, YOFFSET = 50 + 240 = 290.0f, ZSCALE = 0.8f */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028444_PA_CL_VPORT_YSCALE, &v));
+    CHECK(v == gm_native_f32_to_u32(-240.0f));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028448_PA_CL_VPORT_YOFFSET, &v));
+    CHECK(v == gm_native_f32_to_u32(290.0f));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02844C_PA_CL_VPORT_ZSCALE, &v));
+    CHECK(v == gm_native_f32_to_u32(0.9f - 0.1f));
+
+    /* Check GFX12 inclusive scissor bounds */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL, &v));
+    CHECK(v == (16u | (32u << 16)));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028254_PA_SC_VPORT_SCISSOR_0_BR, &v));
+    CHECK(v == ((16u + 128u - 1u) | ((32u + 64u - 1u) << 16)));
+
+    /* Empty scissor encoding on GFX12: TL=(1,1), BR=(0,0) */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028250_PA_SC_VPORT_SCISSOR_0_TL + 8u, &v));
+    CHECK(v == (1u | (1u << 16)));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028254_PA_SC_VPORT_SCISSOR_0_BR + 8u, &v));
+    CHECK(v == 0u);
+
+    /* PA_SU_SC_MODE_CNTL: CCW + Y-flip => FACE_CW=1, CULL_BACK=1, PROVOKING_VTX_LAST=1 */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02881C_PA_SU_SC_MODE_CNTL, &v));
+    CHECK((v & GM_NATIVE_PA_SU_SC_FACE_CW) != 0u);
+    CHECK((v & GM_NATIVE_PA_SU_SC_CULL_BACK) != 0u);
+    CHECK((v & GM_NATIVE_PA_SU_SC_CULL_FRONT) == 0u);
+    CHECK((v & GM_NATIVE_PA_SU_SC_PROVOKING_VTX_LAST) != 0u);
+
+    /* PA_CL_VS_OUT_CNTL: CCDIST0 (bit 0) & CCDIST1 (bit 5) & USE_VTX_POINT_SIZE */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028818_PA_CL_VS_OUT_CNTL, &v));
+    CHECK((v & GM_NATIVE_PA_CL_VS_OUT_CCDIST0_VEC_ENA) != 0u);
+    CHECK((v & GM_NATIVE_PA_CL_VS_OUT_CCDIST1_VEC_ENA) != 0u);
+    CHECK((v & GM_NATIVE_PA_CL_VS_OUT_USE_VTX_POINT_SIZE) != 0u);
+
+    /* PA_SU_POINT_SIZE (8.0px => 64), PA_SU_POINT_MINMAX (1px=8, 64px=512) */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028A00_PA_SU_POINT_SIZE, &v));
+    CHECK(v == (64u | (64u << 16)));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028A04_PA_SU_POINT_MINMAX, &v));
+    CHECK(v == (8u | (512u << 16)));
+
+    /* Metal [[point_coord]] top-left origin: PNT_SPRITE_ENA=1, PNT_SPRITE_TOP_1=0 */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0, &v));
+    CHECK((v & GM_NATIVE_SPI_INTERP_PNT_SPRITE_ENA) != 0u);
+    CHECK((v & GM_NATIVE_SPI_INTERP_PNT_SPRITE_TOP_1) == 0u);
+
+    /* PA_SC_LINE_CNTL diamond exit */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL, &v));
+    CHECK((v & GM_NATIVE_PA_SC_LINE_DX10_DIAMOND_TEST_ENA) != 0u);
+
+    return 0;
+}
+
+/* 4. Depth/Stencil + GFX12 HiZ WA (FULL and PARTIAL) + has_vrs_export_bug WA invariants. */
+static int test_depth_stencil_and_gfx12_workarounds() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(2048u, 0u);
+    gm_native_gfx_depth_target_t dt = {};
+    dt.z_gpu_va = 0x0000000150000000ull;
+    dt.stencil_gpu_va = 0x0000000151000000ull;
+    dt.format = GM_NATIVE_FMT_DEPTH32F_S8;
+    dt.width = 512u;
+    dt.height = 512u;
+    dt.sample_count = 1u;
+    dt.z_swizzle_mode = 3u;
+    dt.s_swizzle_mode = 3u;
+    dt.hiz_enabled = true;
+
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    ds.depth_test_enable = true;
+    ds.depth_write_enable = true;
+    ds.depth_compare_func = GM_NATIVE_CMP_LESS_EQUAL;
+    ds.stencil_enable = true;
+    ds.early_z_enable = true;
+    ds.front_stencil = {GM_NATIVE_CMP_EQUAL, GM_NATIVE_STENCIL_KEEP, GM_NATIVE_STENCIL_ZERO,
+                        GM_NATIVE_STENCIL_REPLACE, 0xF0u, 0x0Fu, 0x42u};
+    ds.back_stencil = {GM_NATIVE_CMP_ALWAYS, GM_NATIVE_STENCIL_KEEP, GM_NATIVE_STENCIL_KEEP,
+                       GM_NATIVE_STENCIL_INCR_SAT, 0xAAu, 0x55u, 0x7Fu};
+
+    /* Case A: GFX12 HiZ FULL WA (default) -> disables HiZ when both depth + stencil active. */
+    {
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000152000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
+
+        CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+        CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &ds));
+        CHECK(enc.hiz_wa_overrides == 1u);
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+
+        uint32_t v = 0u;
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, &v));
+        CHECK((v & GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE) == 0u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE, &v));
+        CHECK(v == GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_DISABLE);
+
+        /* Verify Early-Z DEPTH_BEFORE_SHADER + stencil ref/masks */
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, &v));
+        CHECK((v & GM_NATIVE_DB_SC_DEPTH_BEFORE_SHADER) != 0u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028088_DB_STENCIL_REF, &v));
+        CHECK(v == (0x42u | (0x7Fu << 8)));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028090_DB_STENCIL_READ_MASK, &v));
+        CHECK(v == (0xF0u | (0xAAu << 8)));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028094_DB_STENCIL_WRITE_MASK, &v));
+        CHECK(v == (0x0Fu | (0x55u << 8)));
+    }
+
+    /* Case B: GFX12 HiZ PARTIAL WA -> UPDATE_DB_SUMMARIZER_TIMEOUT(0xFFF) + BOP after draws. */
+    {
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000153000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        gm_native_gpu_profile_t prof = {};
+        CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_0_NAVI44, 2u, 32u));
+        gm_native_gfx12_preamble_config_t pre = {};
+        pre.gpu_profile = prof;
+        pre.attr_ring_va = 0x0000000200000000ull;
+        pre.address32_hi = 0x00000002u;
+        pre.wa.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_PARTIAL;
+        pre.wa.has_vrs_export_bug = true;
+        pre.wa.pfp_fw_version = 2680u;
+        CHECK(gm_native_gfx_emit_preamble(&chain, &pre, nullptr));
+
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, &pre.wa);
+        CHECK(gm_native_gfx_encoder_set_depth_target(&enc, &dt));
+        CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &ds));
+        CHECK(gm_native_gfx_encoder_draw_auto(&enc, GM_NATIVE_PRIM_TRILIST, 3u, 1u, 0u, 0u, nullptr));
+        CHECK(gm_native_gfx_encoder_draw_auto(&enc, GM_NATIVE_PRIM_TRILIST, 3u, 1u, 0u, 0u, nullptr));
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+        CHECK(oracle.db_summ_timeout_pkts == 1u);
+        CHECK(oracle.wa_bop_pkts == 2u);
+        CHECK(enc.wa_bop_emitted == 2u);
+    }
+
+    /* Case C: has_vrs_export_bug WA -> emits BOP even when HiZ is off if pipeline exports VRS. */
+    {
+        gm_native_gfx_ib_chain_t chain;
+        gm_native_gfx_ib_chain_init(&chain, 512u);
+        CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000154000000ull,
+                                               static_cast<uint32_t>(buf.size())));
+        gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+        gm_native_gfx_encoder_t enc;
+        gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
+
+        const auto vrs_pso = make_basic_pipeline(true);
+        CHECK(gm_native_gfx_encoder_set_pipeline(&enc, &vrs_pso));
+        CHECK(gm_native_gfx_encoder_draw_auto(&enc, GM_NATIVE_PRIM_TRILIST, 3u, 1u, 0u, 0u, nullptr));
+        CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+        gm_native_gfx_ib_oracle_t oracle;
+        CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+        CHECK(oracle.wa_bop_pkts == 1u);
+    }
+
+    return 0;
+}
+
+/* 5. Color targets CB_COLOR0..7 (SW_64KB_2D + Inline DCC + formats + Dual-Source Blend + Alpha-to-Coverage). */
+static int test_color_targets_dual_source_and_alpha_to_coverage() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(2048u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000160000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+
+    /* Reject unaligned SW_64KB_2D color target VA fail-closed. */
+    gm_native_gfx_color_target_t bad_rt = {};
+    bad_rt.enabled = true;
+    bad_rt.gpu_va = 0x0000000161000100ull; /* Not 64 KiB aligned */
+    bad_rt.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    bad_rt.width = 256u;
+    bad_rt.height = 256u;
+    bad_rt.swizzle_mode = 3u;
+    CHECK(!gm_native_gfx_encoder_set_color_targets(&enc, &bad_rt, 1u));
+
+    /* Configure 4 MRTs: BGRA8 (dual-source blend), RGBA8, RGB10A2, RGBA16F with Inline DCC + SW_64KB_2D. */
+    gm_native_gfx_color_target_t rts[4] = {};
+    const gm_native_gfx_format_t fmts[4] = {
+        GM_NATIVE_FMT_BGRA8_UNORM,
+        GM_NATIVE_FMT_RGBA8_UNORM,
+        GM_NATIVE_FMT_RGB10A2_UNORM,
+        GM_NATIVE_FMT_RGBA16_FLOAT,
+    };
+    const uint8_t wmasks[4] = {0xFu, 0x7u, 0xBu, 0xFu};
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        rts[i].enabled = true;
+        rts[i].gpu_va = 0x0000000170000000ull + static_cast<uint64_t>(i) * 0x00100000ull;
+        rts[i].format = fmts[i];
+        rts[i].width = 256u;
+        rts[i].height = 256u;
+        rts[i].depth = 1u;
+        rts[i].sample_count = 4u;
+        rts[i].swizzle_mode = 3u; /* SW_64KB_2D */
+        rts[i].dcc_enable = true;
+        rts[i].blend.write_mask = wmasks[i];
+    }
+    rts[0].blend.blend_enable = true;
+    rts[0].blend.src_rgb = GM_NATIVE_BLEND_ONE;
+    rts[0].blend.dst_rgb = GM_NATIVE_BLEND_INV_SRC1_COLOR;
+    rts[0].blend.op_rgb = GM_NATIVE_BLEND_OP_ADD;
+    rts[0].blend.src_alpha = GM_NATIVE_BLEND_ONE;
+    rts[0].blend.dst_alpha = GM_NATIVE_BLEND_INV_SRC1_ALPHA;
+    rts[0].blend.op_alpha = GM_NATIVE_BLEND_OP_ADD;
+
+    CHECK(gm_native_gfx_encoder_set_color_targets(&enc, rts, 4u));
+    CHECK(enc.pass_dual_source_blend);
+
+    /* Enable Alpha-to-Coverage */
+    gm_native_gfx_depth_stencil_state_t ds = {};
+    ds.alpha_to_coverage = true;
+    CHECK(gm_native_gfx_encoder_set_depth_stencil_state(&enc, &ds));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+
+    gm_native_gfx_ib_oracle_t oracle;
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+
+    uint32_t v = 0u;
+    /* MRT0: BGRA8 => COLOR_8_8_8_8 (10) + NUMBER_UNORM (0) + SWAP_ALT (1) */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028EC0_CB_COLOR0_INFO, &v));
+    CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_8_8_8_8);
+    CHECK(((v >> 11) & 3u) == GM_NATIVE_CB_SWAP_ALT);
+
+    /* MRT1: RGBA8 => SWAP_STD (0) */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028EC0_CB_COLOR0_INFO + 4u, &v));
+    CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_8_8_8_8);
+    CHECK(((v >> 11) & 3u) == GM_NATIVE_CB_SWAP_STD);
+
+    /* MRT2: RGB10A2 => COLOR_2_10_10_10 (9) */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028EC0_CB_COLOR0_INFO + 8u, &v));
+    CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_2_10_10_10);
+
+    /* MRT3: RGBA16F => COLOR_16_16_16_16 (12) + NUMBER_FLOAT (7) + SIMPLE_FLOAT */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028EC0_CB_COLOR0_INFO + 12u, &v));
+    CHECK((v & 0x1Fu) == GM_NATIVE_CB_FMT_16_16_16_16);
+    CHECK(((v >> 8) & 7u) == GM_NATIVE_CB_NUM_FLOAT);
+    CHECK((v & GM_NATIVE_CB_INFO_SIMPLE_FLOAT) != 0u);
+
+    /* Inline DCC enabled on MRT0 FDCC_CONTROL */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C70_CB_COLOR0_FDCC_CONTROL, &v));
+    CHECK(((v >> 26) & 3u) == 1u); /* COMPRESSION_MODE=1 */
+    CHECK((v & GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS) == 0u);
+
+    /* Dual-Source Blend on CB_BLEND0_CONTROL */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &v));
+    CHECK((v & GM_NATIVE_CB_BLEND_ENABLE) != 0u);
+    CHECK(((v >> 8) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_COLOR);
+    CHECK(((v >> 24) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_ALPHA);
+
+    /* Target write mask matches wmasks[0..3] */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028850_CB_TARGET_MASK, &v));
+    CHECK(v == (0xFu | (0x7u << 4) | (0xBu << 8) | (0xFu << 12)));
+
+    /* Alpha-to-Coverage enabled */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02807C_DB_ALPHA_TO_MASK, &v));
+    CHECK((v & GM_NATIVE_DB_A2M_ENABLE) != 0u);
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, &v));
+    CHECK((v & GM_NATIVE_DB_SC_ALPHA_TO_MASK_DIS) == 0u);
+
+    /* Single MRT0 with Dual-Source Blend must still enable OUTPUT1 in CB_SHADER_MASK! */
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000160000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+    gm_native_gfx_encoder_init(&enc, &chain, nullptr, nullptr);
+    CHECK(gm_native_gfx_encoder_set_color_targets(&enc, &rts[0], 1u));
+    CHECK(gm_native_gfx_ib_chain_finalize(&chain, false));
+    CHECK(gm_native_oracle_parse_chain(&oracle, &chain));
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028854_CB_SHADER_MASK, &v));
+    CHECK((v & 0xFFu) == 0xFFu); /* OUTPUT0_ENABLE | OUTPUT1_ENABLE */
+
+    return 0;
+}
+
+/* 6. Direct/Indexed/Indirect draws, hazard barriers (L0 vs Indirect vs Host), and Runner encode path. */
+static int test_draw_packets_barriers_and_runner_linux_contract() {
+    ++g_tests_run;
+
+    std::vector<uint32_t> buf(4096u, 0u);
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, 512u);
+    CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000180000000ull,
+                                           static_cast<uint32_t>(buf.size())));
+
+    gm_native_gpu_profile_t prof = {};
+    CHECK(gm_native_gpu_profile_from_geometry(&prof, GM_NATIVE_GC_12_0_1_NAVI48, 4u, 64u));
+
+    gm_native_gfx12_preamble_config_t pre = {};
+    pre.gpu_profile = prof;
+    pre.attr_ring_va = 0x0000000200000000ull;
+    pre.address32_hi = 0x00000002u;
+    pre.border_color_va = 0x0000000201000000ull;
+    pre.max_render_backends = 16u;
+    pre.wa = gm_native_gfx12_default_wa_config(2680u);
+
+    gm::native::NativeGfxRenderPassSpec spec;
+    spec.screen_scissor = {0u, 0u, 1280u, 720u};
+    spec.initial_viewport = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f, true};
+    spec.initial_scissor = {0u, 0u, 1280u, 720u};
+    spec.initial_raster = make_default_raster();
+    spec.initial_pipeline = make_basic_pipeline(false);
+    spec.validate_with_oracle = true;
+
+    gm_native_gfx_color_target_t rt = {};
+    rt.enabled = true;
+    rt.gpu_va = 0x0000000210000000ull;
+    rt.format = GM_NATIVE_FMT_BGRA8_UNORM;
+    rt.width = 1280u;
+    rt.height = 720u;
+    rt.depth = 1u;
+    rt.sample_count = 1u;
+    rt.swizzle_mode = 3u;
+    rt.dcc_enable = true;
+    rt.blend.write_mask = 0xFu;
+    spec.color_targets.push_back(rt);
+
+    /* Draw 1: Auto (writes BO 100) */
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::Auto;
+        d.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d.vertex_count = 3u;
+        d.instance_count = 2u;
+        d.accesses.push_back({100ull, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_WRITE});
+        spec.draws.push_back(d);
+    }
+    /* Draw 2: Indexed (RAW on BO 100 => L0 coherent barrier 0x180, keeps L2 hot!) */
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::Indexed;
+        d.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d.index_type = GM_NATIVE_INDEX_TYPE_U16;
+        d.index_va = 0x0000000220000000ull;
+        d.max_index_count = 6u;
+        d.index_count = 6u;
+        d.instance_count = 4u;
+        d.accesses.push_back({100ull, 0ull, 4096ull, GM_NATIVE_HAZARD_ACCESS_READ});
+        d.accesses.push_back({200ull, 0ull, 256ull, GM_NATIVE_HAZARD_ACCESS_WRITE});
+        spec.draws.push_back(d);
+    }
+    /* Draw 3: Direct Indirect (CP reads BO 200 => Indirect barrier 0x18180 with GL2_WB!) */
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::Indirect;
+        d.prim_type = GM_NATIVE_PRIM_TRILIST;
+        d.indirect_va = 0x0000000221000000ull;
+        d.is_indirect_hazard = true;
+        d.accesses.push_back({200ull, 0ull, 256ull, GM_NATIVE_HAZARD_ACCESS_INDIRECT});
+        spec.draws.push_back(d);
+    }
+    /* Draw 4: Indexed Indirect (independent BO 300 => hazard elided!) */
+    {
+        gm::native::NativeGfxDrawCall d;
+        d.kind = gm::native::NativeGfxDrawKind::IndexedIndirect;
+        d.prim_type = GM_NATIVE_PRIM_TRISTRIP;
+        d.index_type = GM_NATIVE_INDEX_TYPE_U32;
+        d.index_va = 0x0000000222000000ull;
+        d.max_index_count = 128u;
+        d.indirect_va = 0x0000000223000000ull;
+        d.accesses.push_back({300ull, 0ull, 512ull, GM_NATIVE_HAZARD_ACCESS_READ});
+        spec.draws.push_back(d);
+    }
+
+    gm::native::NativeGfxSubmitResult res;
+    CHECK(gm::native::encode_gfx_render_pass(spec, &pre, chain, res));
+    CHECK(res.ok);
+    CHECK(res.draws_emitted == 4u);
+    CHECK(res.oracle.draw_auto_count == 1u);
+    CHECK(res.oracle.draw_indexed_count == 1u);
+    CHECK(res.oracle.draw_indirect_count == 1u);
+    CHECK(res.oracle.draw_index_indirect_count == 1u);
+    CHECK(res.oracle.acquire_l0_pkts == 1u);
+    CHECK(res.oracle.acquire_indirect_pkts == 1u);
+    CHECK(res.oracle.acquire_host_pkts == 1u);
+    CHECK(res.barriers_elided == 2u); /* Draw 1 (initial) and Draw 4 (independent BO 300) */
+    CHECK(res.oracle.out_of_range_regs == 0u);
+    CHECK(res.oracle.malformed_packets == 0u);
+
+    char summary[256];
+    CHECK(gm_native_oracle_format_summary(&res.oracle, summary, sizeof(summary)) > 0u);
+
+    /* Verify no external shader container magic words appear in emitted PM4 stream. */
+    volatile uint32_t m_hi = 0x0723u;
+    volatile uint32_t m_be_hi = 0x0302u;
+    const uint32_t magic_le = (m_hi << 16) | 0x0203u;
+    const uint32_t magic_be = (m_be_hi << 16) | 0x2307u;
+    for (uint32_t c = 0u; c <= chain.active_chunk; ++c) {
+        for (uint32_t w = 0u; w < chain.chunks[c].len_dw; ++w) {
+            CHECK(chain.chunks[c].buf[w] != magic_le);
+            CHECK(chain.chunks[c].buf[w] != magic_be);
+        }
+    }
+
+    /* Non-Darwin host build must fail closed honestly (no fake-success stubs). */
+#ifndef HAVE_AMDGPU_DARWIN
+    gm::native::NativeGfxRunner runner;
+    std::string err;
+    CHECK(!runner.is_initialized());
+    CHECK(!runner.init(err));
+    CHECK(!err.empty());
+    auto live_res = runner.run_render_pass(spec);
+    CHECK(!live_res.ok);
+    CHECK(!live_res.error.empty());
+#endif
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    if (test_all_six_rdna4_skus_ge_rings_and_preamble() != 0)
+        return 1;
+    if (test_dirty_state_elision_and_chained_ib_splitting() != 0)
+        return 1;
+    if (test_metal_graphics_semantics_registers() != 0)
+        return 1;
+    if (test_depth_stencil_and_gfx12_workarounds() != 0)
+        return 1;
+    if (test_color_targets_dual_source_and_alpha_to_coverage() != 0)
+        return 1;
+    if (test_draw_packets_barriers_and_runner_linux_contract() != 0)
+        return 1;
+
+    std::printf("PASS: test_native_m2_gfx (%d/6 suites passed across all 6 RDNA 4 SKUs)\n",
+                g_tests_run);
+    return 0;
+}

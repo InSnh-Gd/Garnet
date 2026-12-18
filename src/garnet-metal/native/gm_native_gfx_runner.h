@@ -1,0 +1,212 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_gfx_runner.h - Standalone pure-native GFX12 3D graphics command
+ * runner directly over Mesa ac_darwin_* (AMDGPU_HW_IP_GFX / ACD_RING_GFX),
+ * gm_native_mem, gm_native_surface, and gm_native_sync.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_GFX_RUNNER_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_GFX_RUNNER_H
+
+#include "gm_native_gfx_pure.h"
+#include "gm_native_gfx_state.h"
+#include "gm_native_mem.h"
+#include "gm_native_surface.h"
+#include "gm_native_sync.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gm::native {
+
+enum class NativeGfxDrawKind : uint8_t {
+    Auto            = 0u,
+    Indexed         = 1u,
+    Indirect        = 2u,
+    IndexedIndirect = 3u,
+};
+
+struct NativeGfxSurface {
+    NativeBo            bo;
+    NativeSurfaceLayout layout;
+    PixelFormat         pixel_format = PixelFormat::Invalid;
+    bool                is_depth_stencil = false;
+};
+
+struct NativeGfxDrawCall {
+    NativeGfxDrawKind kind = NativeGfxDrawKind::Auto;
+    uint32_t          prim_type = GM_NATIVE_PRIM_TRILIST;
+
+    /* Direct / Indexed parameters */
+    uint32_t vertex_count = 0u;
+    uint32_t index_count = 0u;
+    uint32_t instance_count = 1u;
+    int32_t  base_vertex = 0;
+    uint32_t base_instance = 0u;
+
+    /* Indexed buffer binding */
+    uint32_t index_type = GM_NATIVE_INDEX_TYPE_U16;
+    uint64_t index_va = 0ull;
+    uint32_t max_index_count = 0u;
+
+    /* Indirect buffer binding */
+    uint64_t indirect_va = 0ull;
+    uint32_t base_vtx_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0;
+    uint32_t base_inst_sh_reg = GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0 + 4u;
+
+    /* Optional per-draw state overrides (dirty-state shadow elides unchanged writes) */
+    bool has_viewport = false;
+    gm_native_gfx_viewport_t viewport = {};
+
+    bool has_scissor = false;
+    gm_native_gfx_scissor_t scissor = {};
+
+    bool has_raster = false;
+    gm_native_gfx_raster_state_t raster = {};
+
+    bool has_depth_stencil = false;
+    gm_native_gfx_depth_stencil_state_t depth_stencil = {};
+
+    bool has_pipeline = false;
+    gm_native_gfx_pipeline_state_t pipeline = {};
+
+    bool has_blend_constants = false;
+    float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    /* Optional per-draw shader user SGPRs */
+    uint32_t gs_user_start = 0u;
+    std::vector<uint32_t> gs_user_data;
+    uint32_t ps_user_start = 0u;
+    std::vector<uint32_t> ps_user_data;
+
+    /* Optional resource hazard accesses */
+    std::vector<gm_native_bo_access_t> accesses;
+    bool is_indirect_hazard = false;
+};
+
+struct NativeGfxRenderPassSpec {
+    gm_native_gfx_scissor_t             screen_scissor = {};
+    gm_native_gfx_viewport_t            initial_viewport = {};
+    gm_native_gfx_scissor_t             initial_scissor = {};
+    gm_native_gfx_raster_state_t        initial_raster = {};
+    gm_native_gfx_depth_stencil_state_t initial_depth_stencil = {};
+    gm_native_gfx_pipeline_state_t      initial_pipeline = {};
+
+    std::vector<gm_native_gfx_color_target_t> color_targets;
+    bool                         has_depth_target = false;
+    gm_native_gfx_depth_target_t depth_target = {};
+
+    std::vector<NativeGfxDrawCall> draws;
+
+    /* Execution & TDR guard options */
+    uint32_t max_draws_per_ib = GM_NATIVE_GFX_DEFAULT_MAX_DRAWS_PER_IB;
+    uint64_t timeout_ns = 5000000000ull;
+    bool     emit_preamble = true;
+    bool     emit_host_end_barrier = true;
+    bool     enable_hazard_tracking = true;
+    bool     validate_with_oracle = false;
+    gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+
+    /* Optional timeline wait / signal dependencies */
+    std::vector<NativeTimelineSubmitWait>   waits;
+    std::vector<NativeTimelineSubmitSignal> signals;
+};
+
+struct NativeGfxSubmitResult {
+    bool     ok = false;
+    bool     used_umq = false;
+    uint64_t seqno = 0ull;
+    uint32_t chunks_used = 0u;
+    uint32_t total_ib_dwords = 0u;
+    uint32_t draws_emitted = 0u;
+    uint32_t ctx_reg_writes = 0u;
+    uint32_t ctx_reg_elisions = 0u;
+    uint32_t sh_reg_writes = 0u;
+    uint32_t sh_reg_elisions = 0u;
+    uint32_t ucfg_reg_writes = 0u;
+    uint32_t ucfg_reg_elisions = 0u;
+    uint32_t wa_bop_emitted = 0u;
+    uint32_t barriers_elided = 0u;
+    double   encode_us = 0.0;
+    double   submit_wait_us = 0.0;
+    gm_native_gfx_ib_oracle_t oracle = {};
+    std::string error;
+};
+
+/*
+ * Platform-independent render-pass PM4 encoding helper shared between offline
+ * Linux verification and live macOS GFX UMQ execution.
+ */
+bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
+                            const gm_native_gfx12_preamble_config_t *preamble_cfg,
+                            gm_native_gfx_ib_chain_t &chain,
+                            NativeGfxSubmitResult &out_result);
+
+class NativeGfxRunner {
+public:
+    NativeGfxRunner();
+    ~NativeGfxRunner();
+
+    NativeGfxRunner(const NativeGfxRunner &) = delete;
+    NativeGfxRunner &operator=(const NativeGfxRunner &) = delete;
+
+    bool init(std::string &out_error);
+    void shutdown();
+
+    bool is_initialized() const { return initialized_; }
+    const gm_native_gpu_profile_t &gpu_profile() const { return gpu_profile_; }
+    const gm_native_gfx12_ge_ring_layout_t &ge_rings() const { return ge_rings_; }
+    const gm_native_gfx12_preamble_config_t &preamble_config() const { return preamble_cfg_; }
+    const std::string &marketing_name() const { return marketing_name_; }
+    uint64_t attr_ring_va() const { return attr_ring_bo_.gpu_va; }
+    uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
+
+    /* Allocate CPU-accessible or private buffers via PureVramRecyclePool. */
+    bool alloc_buffer(uint64_t size_bytes,
+                      StorageMode storage_mode,
+                      NativeBo &out_bo,
+                      std::string &out_error);
+    void free_buffer(NativeBo &bo);
+
+    /* Allocate a GFX12 color or depth/stencil texture using ac_surface + PureVramRecyclePool. */
+    bool alloc_surface(const NativeTextureDesc &desc,
+                       StorageMode storage_mode,
+                       NativeGfxSurface &out_surf,
+                       std::string &out_error);
+    void free_surface(NativeGfxSurface &surf);
+
+    /* Upload compiled GFX12 graphics shader ISA into executable VRAM code heap. */
+    bool upload_shader_isa(const uint32_t *code_words,
+                           size_t word_count,
+                           uint64_t &out_code_va,
+                           std::string &out_error);
+
+    /* Encode and submit a 3D graphics render pass directly on AMDGPU_HW_IP_GFX / ACD_RING_GFX. */
+    NativeGfxSubmitResult run_render_pass(const NativeGfxRenderPassSpec &spec);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    bool initialized_ = false;
+    gm_native_gpu_profile_t gpu_profile_ = {};
+    gm_native_gfx12_ge_ring_layout_t ge_rings_ = {};
+    gm_native_gfx12_preamble_config_t preamble_cfg_ = {};
+    std::string marketing_name_;
+
+    NativeBo attr_ring_bo_ = {};
+    NativeBo border_color_bo_ = {};
+    NativeBo zero_page_bo_ = {};
+    NativeBo scratch_bo_ = {};
+    std::vector<NativeBo> ib_chunks_;
+
+    bool ensure_gfx_scratch(uint32_t required_bpw, std::string &out_error);
+};
+
+} // namespace gm::native
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_GFX_RUNNER_H */

@@ -1,0 +1,685 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_gfx_runner.cpp - Standalone pure-native GFX12 3D graphics command
+ * runner directly over Mesa ac_darwin_* (AMDGPU_HW_IP_GFX / ACD_RING_GFX),
+ * gm_native_mem, gm_native_surface, and gm_native_sync.
+ */
+#include "gm_native_gfx_runner.h"
+
+#ifdef HAVE_AMDGPU_DARWIN
+#if __has_include("garnet_mesa_abi_flags.h")
+#include "garnet_mesa_abi_flags.h"
+#endif
+#include "amd/common/ac_gpu_info.h"
+#include "amd/common/ac_linux_drm.h"
+#include "amd/common/darwin/ac_darwin_drm.h"
+#include "amd/common/darwin/ac_darwin_kext.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+namespace gm::native {
+
+namespace {
+
+[[maybe_unused]] constexpr uint32_t kGfxIbChunkCount = 8u;
+[[maybe_unused]] constexpr uint64_t kGfxIbChunkBytes = 64ull * 1024ull; /* 64 KiB per chained IB chunk */
+[[maybe_unused]] constexpr uint64_t kBorderColorBytes = 64ull * 1024ull;
+[[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h */
+
+[[maybe_unused]] inline void cpu_full_fence() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_mfence();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+#ifdef HAVE_AMDGPU_DARWIN
+gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &info) {
+    gm_native_gpu_profile_t p = {};
+    p.is_gfx12 = (info.gfx_level == GFX12);
+    p.gc_version = (info.family == CHIP_GFX1200) ? GM_NATIVE_GC_12_0_0_NAVI44
+                                                 : GM_NATIVE_GC_12_0_1_NAVI48;
+    p.num_se = info.num_se ? info.num_se : 2u;
+    p.max_se = info.max_se ? info.max_se : p.num_se;
+    p.max_sa_per_se = info.max_sa_per_se ? info.max_sa_per_se : 2u;
+    p.max_good_cu_per_sa = info.max_good_cu_per_sa ? info.max_good_cu_per_sa : 8u;
+    p.max_good_cu_per_se = info.max_good_cu_per_se
+                               ? info.max_good_cu_per_se
+                               : (p.max_good_cu_per_sa * p.max_sa_per_se);
+    p.num_cu = info.num_cu ? info.num_cu : (p.num_se * p.max_good_cu_per_se);
+    p.scratch_wavesize_granularity_shift = info.scratch_wavesize_granularity_shift
+                                               ? info.scratch_wavesize_granularity_shift
+                                               : 8u;
+    p.max_scratch_waves = info.max_scratch_waves
+                              ? info.max_scratch_waves
+                              : std::max(32u * p.max_good_cu_per_sa * p.max_sa_per_se * p.num_se, 32u);
+    p.instr_prefetch_distance = info.instr_prefetch_distance ? info.instr_prefetch_distance : 3u;
+    return p;
+}
+#endif
+
+} // namespace
+
+bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
+                            const gm_native_gfx12_preamble_config_t *preamble_cfg,
+                            gm_native_gfx_ib_chain_t &chain,
+                            NativeGfxSubmitResult &out_result) {
+    out_result = {};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if (chain.chunk_count == 0u) {
+        out_result.error = "encode_gfx_render_pass: IB chain has no chunks";
+        return false;
+    }
+
+    gm_native_hazard_tracker_t hazard;
+    gm_native_hazard_init(&hazard, spec.enable_hazard_tracking);
+
+    gm_native_gfx_encoder_t enc;
+    gm_native_gfx_encoder_init(&enc, &chain, &hazard, &spec.wa);
+
+    if (spec.emit_preamble && preamble_cfg != nullptr) {
+        if (!gm_native_gfx_emit_preamble(&chain, preamble_cfg, nullptr)) {
+            out_result.error = "gm_native_gfx_emit_preamble failed";
+            return false;
+        }
+    }
+
+    if (spec.screen_scissor.width > 0u && spec.screen_scissor.height > 0u) {
+        if (!gm_native_gfx_encoder_set_screen_scissor(&enc, &spec.screen_scissor)) {
+            out_result.error = "set_screen_scissor failed";
+            return false;
+        }
+    }
+
+    if (!gm_native_gfx_encoder_set_color_targets(
+            &enc,
+            spec.color_targets.empty() ? nullptr : spec.color_targets.data(),
+            static_cast<uint32_t>(spec.color_targets.size()))) {
+        out_result.error = "set_color_targets failed";
+        return false;
+    }
+
+    if (spec.has_depth_target) {
+        if (!gm_native_gfx_encoder_set_depth_target(&enc, &spec.depth_target)) {
+            out_result.error = "set_depth_target failed";
+            return false;
+        }
+    } else {
+        if (!gm_native_gfx_encoder_set_depth_target(&enc, nullptr)) {
+            out_result.error = "clear depth target failed";
+            return false;
+        }
+    }
+
+    if (spec.initial_viewport.width > 0.0f && spec.initial_viewport.height > 0.0f) {
+        if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, &spec.initial_viewport)) {
+            out_result.error = "set_viewport failed";
+            return false;
+        }
+    }
+    if (!gm_native_gfx_encoder_set_scissor(&enc, 0u, &spec.initial_scissor)) {
+        out_result.error = "set_scissor failed";
+        return false;
+    }
+    if (!gm_native_gfx_encoder_set_raster_state(&enc, &spec.initial_raster)) {
+        out_result.error = "set_raster_state failed";
+        return false;
+    }
+    if (!gm_native_gfx_encoder_set_depth_stencil_state(&enc, &spec.initial_depth_stencil)) {
+        out_result.error = "set_depth_stencil_state failed";
+        return false;
+    }
+    if (spec.initial_pipeline.gs_code_va != 0ull && spec.initial_pipeline.ps_code_va != 0ull) {
+        if (!gm_native_gfx_encoder_set_pipeline(&enc, &spec.initial_pipeline)) {
+            out_result.error = "set_pipeline failed";
+            return false;
+        }
+    }
+
+    for (const auto &d : spec.draws) {
+        if (d.has_viewport && !gm_native_gfx_encoder_set_viewport(&enc, 0u, &d.viewport)) {
+            out_result.error = "per-draw set_viewport failed";
+            return false;
+        }
+        if (d.has_scissor && !gm_native_gfx_encoder_set_scissor(&enc, 0u, &d.scissor)) {
+            out_result.error = "per-draw set_scissor failed";
+            return false;
+        }
+        if (d.has_raster && !gm_native_gfx_encoder_set_raster_state(&enc, &d.raster)) {
+            out_result.error = "per-draw set_raster_state failed";
+            return false;
+        }
+        if (d.has_depth_stencil &&
+            !gm_native_gfx_encoder_set_depth_stencil_state(&enc, &d.depth_stencil)) {
+            out_result.error = "per-draw set_depth_stencil_state failed";
+            return false;
+        }
+        if (d.has_pipeline && !gm_native_gfx_encoder_set_pipeline(&enc, &d.pipeline)) {
+            out_result.error = "per-draw set_pipeline failed";
+            return false;
+        }
+        if (d.has_blend_constants &&
+            !gm_native_gfx_encoder_set_blend_constants(&enc,
+                                                       d.blend_constants[0],
+                                                       d.blend_constants[1],
+                                                       d.blend_constants[2],
+                                                       d.blend_constants[3])) {
+            out_result.error = "per-draw set_blend_constants failed";
+            return false;
+        }
+        if (!d.gs_user_data.empty() &&
+            !gm_native_gfx_encoder_set_user_data_gs(&enc, d.gs_user_start,
+                                                    d.gs_user_data.data(),
+                                                    static_cast<uint32_t>(d.gs_user_data.size()))) {
+            out_result.error = "per-draw set_user_data_gs failed";
+            return false;
+        }
+        if (!d.ps_user_data.empty() &&
+            !gm_native_gfx_encoder_set_user_data_ps(&enc, d.ps_user_start,
+                                                    d.ps_user_data.data(),
+                                                    static_cast<uint32_t>(d.ps_user_data.size()))) {
+            out_result.error = "per-draw set_user_data_ps failed";
+            return false;
+        }
+
+        gm_native_hazard_op_t h_op = {};
+        const gm_native_hazard_op_t *h_ptr = nullptr;
+        if (!d.accesses.empty() || d.is_indirect_hazard) {
+            h_op.accesses = d.accesses.empty() ? nullptr : d.accesses.data();
+            h_op.count = static_cast<uint32_t>(d.accesses.size());
+            h_op.is_indirect_dispatch = d.is_indirect_hazard;
+            h_ptr = &h_op;
+        }
+
+        bool ok = false;
+        switch (d.kind) {
+        case NativeGfxDrawKind::Auto:
+            ok = gm_native_gfx_encoder_draw_auto(
+                &enc, d.prim_type, d.vertex_count, d.instance_count,
+                static_cast<uint32_t>(d.base_vertex), d.base_instance, h_ptr);
+            break;
+        case NativeGfxDrawKind::Indexed:
+            ok = gm_native_gfx_encoder_draw_indexed(
+                &enc, d.prim_type, d.index_type, d.index_va, d.max_index_count,
+                d.index_count, d.instance_count, d.base_vertex, d.base_instance, h_ptr);
+            break;
+        case NativeGfxDrawKind::Indirect:
+            ok = gm_native_gfx_encoder_draw_indirect(
+                &enc, d.prim_type, d.indirect_va, d.base_vtx_sh_reg, d.base_inst_sh_reg, h_ptr);
+            break;
+        case NativeGfxDrawKind::IndexedIndirect:
+            ok = gm_native_gfx_encoder_draw_indexed_indirect(
+                &enc, d.prim_type, d.index_type, d.index_va, d.max_index_count,
+                d.indirect_va, d.base_vtx_sh_reg, d.base_inst_sh_reg, h_ptr);
+            break;
+        }
+        if (!ok) {
+            out_result.error = "draw packet emission failed (or IB chain exhausted)";
+            return false;
+        }
+    }
+
+    if (!gm_native_gfx_ib_chain_finalize(&chain, spec.emit_host_end_barrier)) {
+        out_result.error = "gm_native_gfx_ib_chain_finalize failed";
+        return false;
+    }
+
+    if (spec.validate_with_oracle) {
+        if (!gm_native_oracle_parse_chain(&out_result.oracle, &chain)) {
+            out_result.error = "IB register-state oracle validation failed";
+            return false;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_result.encode_us =
+        std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+    uint32_t total_dw = 0u;
+    for (uint32_t i = 0u; i <= chain.active_chunk; ++i)
+        total_dw += chain.chunks[i].len_dw;
+
+    out_result.ok = true;
+    out_result.chunks_used = chain.active_chunk + 1u;
+    out_result.total_ib_dwords = total_dw;
+    out_result.draws_emitted = chain.total_draws_emitted;
+    out_result.ctx_reg_writes = enc.ctx_reg_writes;
+    out_result.ctx_reg_elisions = enc.ctx_reg_elisions;
+    out_result.sh_reg_writes = enc.sh_reg_writes;
+    out_result.sh_reg_elisions = enc.sh_reg_elisions;
+    out_result.ucfg_reg_writes = enc.ucfg_reg_writes;
+    out_result.ucfg_reg_elisions = enc.ucfg_reg_elisions;
+    out_result.wa_bop_emitted = enc.wa_bop_emitted;
+    out_result.barriers_elided = static_cast<uint32_t>(hazard.barriers_elided);
+    return true;
+}
+
+struct NativeGfxRunner::Impl {
+#ifdef HAVE_AMDGPU_DARWIN
+    ac_drm_device *drm_dev = nullptr;
+    uint32_t drm_major = 0u;
+    uint32_t drm_minor = 0u;
+    uint32_t ctx_id = 0u;
+    bool has_ctx = false;
+    struct radeon_info rad_info = {};
+    BarClassification bar_info = {};
+
+    NativeMemBackendOps mem_ops = {};
+    std::unique_ptr<PureVramRecyclePool> pool;
+    NativeCodeHeap code_heap;
+    NativeSurfaceContext surface_ctx;
+    NativeTimelineBackendOps timeline_ops = {};
+#else
+    int placeholder = 0;
+#endif
+};
+
+NativeGfxRunner::NativeGfxRunner() : impl_(std::make_unique<Impl>()) {}
+
+NativeGfxRunner::~NativeGfxRunner() {
+    shutdown();
+}
+
+bool NativeGfxRunner::init(std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    out_error = "NativeGfxRunner::init requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (initialized_)
+        return true;
+
+    int r = ac_drm_device_initialize(-1, &impl_->drm_major, &impl_->drm_minor, &impl_->drm_dev);
+    if (r != 0 || !impl_->drm_dev) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_device_initialize failed: %d", r);
+        out_error = msg;
+        return false;
+    }
+
+    if (ac_query_gpu_info(-1, impl_->drm_dev, &impl_->rad_info, false) != AC_QUERY_GPU_INFO_SUCCESS) {
+        out_error = "ac_query_gpu_info failed";
+        shutdown();
+        return false;
+    }
+
+    gpu_profile_ = gpu_profile_from_radeon_info(impl_->rad_info);
+    if (!gpu_profile_.is_gfx12) {
+        out_error = "NativeGfxRunner requires GFX12 (RDNA 4) hardware";
+        shutdown();
+        return false;
+    }
+
+    if (!gm_native_gfx_derive_ge_rings(&gpu_profile_, &ge_rings_)) {
+        out_error = "gm_native_gfx_derive_ge_rings failed";
+        shutdown();
+        return false;
+    }
+
+    marketing_name_ = impl_->rad_info.marketing_name ? impl_->rad_info.marketing_name : "AMD RDNA 4";
+    impl_->bar_info = classify_bar_from_radeon_info(&impl_->rad_info);
+
+    r = ac_drm_cs_ctx_create2(impl_->drm_dev, AMDGPU_CTX_PRIORITY_NORMAL, &impl_->ctx_id);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_cs_ctx_create2 failed: %d", r);
+        out_error = msg;
+        shutdown();
+        return false;
+    }
+    impl_->has_ctx = true;
+
+    impl_->mem_ops = make_darwin_mem_backend(impl_->drm_dev);
+    impl_->pool = std::make_unique<PureVramRecyclePool>(impl_->mem_ops);
+
+    if (!impl_->code_heap.init(impl_->mem_ops, kDefaultCodeHeapBytes, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    if (!impl_->surface_ctx.init_from_radeon_info(&impl_->rad_info, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    if (struct acd_kext *kext = ac_drm_darwin_get_kext(impl_->drm_dev)) {
+        impl_->timeline_ops = make_darwin_timeline_backend(kext);
+    }
+
+    /* Allocate zero-page sentinel BO, border color table BO, and GE attribute/pos/prim ring BO. */
+    bool reused = false;
+    if (!impl_->pool->acquire(kPageBytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              true, 1ull, true, zero_page_bo_, &reused, out_error)) {
+        shutdown();
+        return false;
+    }
+    if (!impl_->pool->acquire(kBorderColorBytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagMtypeNc,
+                              true, 1ull, true, border_color_bo_, &reused, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    /* GE Attribute/Pos/Prim ring must be 64 KiB aligned with high32 == address32_hi. */
+    if (!impl_->pool->acquire(ge_rings_.total_ring_bytes, GM_NATIVE_GFX12_ATTR_RING_ALIGN_BYTES,
+                              MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              false, 1ull, false, attr_ring_bo_, &reused, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    /* Allocate chained IB chunk BOs (CPU-mapped GTT/VRAM). */
+    ib_chunks_.resize(kGfxIbChunkCount);
+    const PlacementDecision ib_place =
+        choose_memory_placement(impl_->bar_info.bar_class, StorageMode::Shared,
+                                CpuCacheMode::WriteCombined, false);
+    for (uint32_t i = 0u; i < kGfxIbChunkCount; ++i) {
+        if (!impl_->pool->acquire(kGfxIbChunkBytes, kPageBytes,
+                                  ib_place.valid ? ib_place.domain : MemDomain::Gtt,
+                                  kVmFlagReadable | kVmFlagMtypeNc,
+                                  true, 1ull, false, ib_chunks_[i], &reused, out_error)) {
+            shutdown();
+            return false;
+        }
+    }
+
+    preamble_cfg_ = {};
+    preamble_cfg_.gpu_profile = gpu_profile_;
+    preamble_cfg_.attr_ring_va = attr_ring_bo_.gpu_va;
+    preamble_cfg_.address32_hi = static_cast<uint32_t>(attr_ring_bo_.gpu_va >> 32);
+    preamble_cfg_.border_color_va = border_color_bo_.gpu_va;
+    preamble_cfg_.max_render_backends = impl_->rad_info.max_render_backends
+                                            ? impl_->rad_info.max_render_backends
+                                            : (gpu_profile_.num_se * 4u);
+    preamble_cfg_.tile_steering_override = impl_->rad_info.pa_sc_tile_steering_override;
+    preamble_cfg_.allow_big_page = impl_->rad_info.discardable_allows_big_page;
+    preamble_cfg_.wa = gm_native_gfx12_default_wa_config(impl_->rad_info.pfp_fw_version);
+
+    initialized_ = true;
+    return true;
+#endif
+}
+
+void NativeGfxRunner::shutdown() {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (impl_ && impl_->pool) {
+        for (auto &bo : ib_chunks_) {
+            if (bo.gpu_va != 0ull)
+                impl_->pool->recycle(bo);
+        }
+        ib_chunks_.clear();
+        if (scratch_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(scratch_bo_);
+        if (attr_ring_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(attr_ring_bo_);
+        if (border_color_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(border_color_bo_);
+        if (zero_page_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(zero_page_bo_);
+        impl_->pool->flush_all();
+        impl_->pool.reset();
+    }
+    if (impl_) {
+        impl_->code_heap.shutdown();
+        impl_->surface_ctx.shutdown();
+        if (impl_->has_ctx && impl_->drm_dev) {
+            ac_drm_cs_ctx_free(impl_->drm_dev, impl_->ctx_id);
+            impl_->has_ctx = false;
+            impl_->ctx_id = 0u;
+        }
+        if (impl_->drm_dev) {
+            ac_drm_device_deinitialize(impl_->drm_dev);
+            impl_->drm_dev = nullptr;
+        }
+    }
+#endif
+    ib_chunks_.clear();
+    scratch_bo_ = {};
+    attr_ring_bo_ = {};
+    border_color_bo_ = {};
+    zero_page_bo_ = {};
+    initialized_ = false;
+}
+
+bool NativeGfxRunner::ensure_gfx_scratch(uint32_t required_bpw, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)required_bpw;
+    out_error = "ensure_gfx_scratch requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (required_bpw == 0u)
+        return true;
+    const uint64_t total_bytes =
+        static_cast<uint64_t>(required_bpw) * static_cast<uint64_t>(gpu_profile_.max_scratch_waves);
+    if (scratch_bo_.gpu_va != 0ull && scratch_bo_.size >= total_bytes)
+        return true;
+    if (scratch_bo_.gpu_va != 0ull)
+        impl_->pool->recycle(scratch_bo_);
+    bool reused = false;
+    if (!impl_->pool->acquire(total_bytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+                              false, 1ull, false, scratch_bo_, &reused, out_error)) {
+        return false;
+    }
+    preamble_cfg_.gfx_scratch_va = scratch_bo_.gpu_va;
+    preamble_cfg_.gfx_scratch_bpw = required_bpw;
+    return true;
+#endif
+}
+
+bool NativeGfxRunner::alloc_buffer(uint64_t size_bytes,
+                                   StorageMode storage_mode,
+                                   NativeBo &out_bo,
+                                   std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)size_bytes;
+    (void)storage_mode;
+    (void)out_bo;
+    out_error = "NativeGfxRunner::alloc_buffer requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_->pool) {
+        out_error = "NativeGfxRunner is not initialized";
+        return false;
+    }
+    const PlacementDecision p =
+        choose_memory_placement(impl_->bar_info.bar_class, storage_mode,
+                                CpuCacheMode::DefaultCache, false);
+    if (!p.valid) {
+        out_error = "invalid buffer storage mode";
+        return false;
+    }
+    bool reused = false;
+    return impl_->pool->acquire(size_bytes, kPageBytes, p.domain, p.vm_flags,
+                                p.cpu_mapped, 1ull, false, out_bo, &reused, out_error);
+#endif
+}
+
+void NativeGfxRunner::free_buffer(NativeBo &bo) {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (impl_ && impl_->pool && bo.gpu_va != 0ull)
+        impl_->pool->recycle(bo);
+#else
+    (void)bo;
+#endif
+}
+
+bool NativeGfxRunner::alloc_surface(const NativeTextureDesc &desc,
+                                    StorageMode storage_mode,
+                                    NativeGfxSurface &out_surf,
+                                    std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)desc;
+    (void)storage_mode;
+    (void)out_surf;
+    out_error = "NativeGfxRunner::alloc_surface requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_->pool) {
+        out_error = "NativeGfxRunner is not initialized";
+        return false;
+    }
+    if (!impl_->surface_ctx.compute_surface_layout(desc, out_surf.layout, out_error))
+        return false;
+
+    const PlacementDecision p =
+        choose_memory_placement(impl_->bar_info.bar_class, storage_mode,
+                                CpuCacheMode::DefaultCache, false);
+    if (!p.valid) {
+        out_error = "invalid surface storage mode";
+        return false;
+    }
+    const uint64_t align = std::max<uint64_t>(out_surf.layout.alignment,
+                                              out_surf.layout.is_linear ? kPageBytes : kTiled64KAlignBytes);
+    bool reused = false;
+    if (!impl_->pool->acquire(out_surf.layout.total_size, align, p.domain, p.vm_flags,
+                              p.cpu_mapped, 1ull, true, out_surf.bo, &reused, out_error)) {
+        return false;
+    }
+    out_surf.pixel_format = desc.pixel_format;
+    const PixelFormatInfo *fi = lookup_pixel_format(desc.pixel_format);
+    out_surf.is_depth_stencil = fi ? (fi->is_depth || fi->is_stencil) : false;
+    return true;
+#endif
+}
+
+void NativeGfxRunner::free_surface(NativeGfxSurface &surf) {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (impl_ && impl_->pool && surf.bo.gpu_va != 0ull)
+        impl_->pool->recycle(surf.bo);
+#else
+    (void)surf;
+#endif
+}
+
+bool NativeGfxRunner::upload_shader_isa(const uint32_t *code_words,
+                                        size_t word_count,
+                                        uint64_t &out_code_va,
+                                        std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)code_words;
+    (void)word_count;
+    (void)out_code_va;
+    out_error = "NativeGfxRunner::upload_shader_isa requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_) {
+        out_error = "NativeGfxRunner is not initialized";
+        return false;
+    }
+    return impl_->code_heap.upload_isa(code_words, word_count, out_code_va, out_error);
+#endif
+}
+
+NativeGfxSubmitResult NativeGfxRunner::run_render_pass(const NativeGfxRenderPassSpec &spec) {
+    NativeGfxSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)spec;
+    res.error = "NativeGfxRunner::run_render_pass requires macOS build with HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "NativeGfxRunner is not initialized";
+        return res;
+    }
+
+    gm_native_gfx_ib_chain_t chain;
+    gm_native_gfx_ib_chain_init(&chain, spec.max_draws_per_ib);
+    for (const auto &chunk_bo : ib_chunks_) {
+        if (!gm_native_gfx_ib_chain_add_chunk(
+                &chain,
+                static_cast<uint32_t *>(chunk_bo.cpu),
+                chunk_bo.gpu_va,
+                static_cast<uint32_t>(chunk_bo.size / sizeof(uint32_t)))) {
+            res.error = "failed to attach IB chunk BO to chain";
+            return res;
+        }
+    }
+
+    gm_native_gfx12_preamble_config_t pre = preamble_cfg_;
+    pre.wa = spec.wa;
+    if (!encode_gfx_render_pass(spec, spec.emit_preamble ? &pre : nullptr, chain, res))
+        return res;
+
+    cpu_full_fence();
+
+    const auto sub_t0 = std::chrono::steady_clock::now();
+
+    /* Root IB submission on AMDGPU_HW_IP_GFX / ACD_RING_GFX; hardware follows INDIRECT_BUFFER chains. */
+    struct rdna4n_cs_ib cs_ib = {};
+    cs_ib.va_start = chain.chunks[0].gpu_va;
+    cs_ib.ib_bytes = chain.chunks[0].len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ib.ip_type = AMDGPU_HW_IP_GFX;
+    cs_ib.flags = 0u;
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    if ((!spec.waits.empty() || !spec.signals.empty()) && impl_->timeline_ops.submit_timeline) {
+        NativeSubmitIb sub_ib = {};
+        sub_ib.va_start = cs_ib.va_start;
+        sub_ib.ib_bytes = cs_ib.ib_bytes;
+        sub_ib.ip_type = cs_ib.ip_type;
+        sub_ib.flags = cs_ib.flags;
+
+        NativeTimelineSubmitOut tl_out = {};
+        uint32_t elided = 0u;
+        std::string tl_err;
+        if (!submit_with_timelines(impl_->timeline_ops, impl_->ctx_id, &sub_ib, 1u,
+                                   spec.waits, spec.signals, spec.timeout_ns,
+                                   tl_out, &elided, tl_err)) {
+            res.ok = false;
+            res.error = tl_err;
+            return res;
+        }
+        submit_out.seqno = tl_out.seqno;
+    } else {
+        struct acd_cs_plan plan = {};
+        plan.ctx_id = impl_->ctx_id;
+        plan.ibs = &cs_ib;
+        plan.n_ibs = 1u;
+        plan.ring_mask = (1u << ACD_RING_GFX);
+
+        int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                                  nullptr, 0u, nullptr, 0u,
+                                                  spec.timeout_ns, &submit_out);
+        if (r != 0) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline(GFX) failed: %d", r);
+            res.ok = false;
+            res.error = msg;
+            return res;
+        }
+    }
+
+    bool busy = false;
+    int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, spec.timeout_ns, &busy);
+    if (r != 0 || busy) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "ac_drm_darwin_wait_seqno(GFX seq=0x%llx) failed: r=%d busy=%d",
+                      (unsigned long long)submit_out.seqno, r, busy ? 1 : 0);
+        res.ok = false;
+        res.error = msg;
+        return res;
+    }
+
+    cpu_full_fence();
+
+    const auto sub_t1 = std::chrono::steady_clock::now();
+    res.submit_wait_us =
+        std::chrono::duration<double, std::micro>(sub_t1 - sub_t0).count();
+    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.seqno = submit_out.seqno;
+    return res;
+#endif
+}
+
+} // namespace gm::native
