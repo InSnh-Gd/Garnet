@@ -112,6 +112,10 @@ void trace_ring_on_client_close(const void *ownerTag) {
     if (buf) IOFree(buf, trace_ring::kRingBytes);
 }
 
+bool trace_ring_enabled() {
+    return __atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void trace_ring_emit(uint32_t eventType, uint32_t engineId,
                      uint32_t sessionId, uint32_t pid,
                      uint64_t seqno, uint64_t arg0, uint64_t arg1,

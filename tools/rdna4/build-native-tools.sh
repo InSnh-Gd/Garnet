@@ -106,6 +106,8 @@ build_tool mtlprobe-direct "$repo/tools/native/mtlprobe/mtlprobe-direct.m" \
     -framework CoreGraphics -framework ImageIO -framework IOSurface
 build_tool garnettest "$repo/tools/rdna4/native/garnettest.c" \
     -I "$repo/src/garnet/src" -framework IOKit -framework CoreFoundation
+build_tool garnet-framepath "$repo/tools/rdna4/native/garnet-framepath.cpp" \
+    -std=c++17 -lc++ -I "$repo/src/garnet/src" -framework IOKit -framework CoreFoundation
 build_tool coreml-check "$repo/tools/rdna4/native/coreml-check.m" \
     -fobjc-arc -framework CoreML -framework Foundation -framework Metal
 printf '%s\n' "$out"

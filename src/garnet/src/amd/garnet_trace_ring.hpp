@@ -16,6 +16,7 @@ struct BringupContext;
 void trace_ring_init(BringupContext *ctx);
 void trace_ring_teardown();
 void trace_ring_on_client_close(const void *ownerTag);
+bool trace_ring_enabled();
 
 // Fast-path inline check: returns immediately when tracing is disabled (zero alloc).
 void trace_ring_emit(uint32_t eventType, uint32_t engineId,

@@ -15,6 +15,8 @@
 #include "garnet_display_vm.h"
 #include "garnet_ioaccel_res.hpp"
 #include "garnet_ioaccel_res_pure.h"
+#include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 #include "../GarnetAccelLink.hpp"
 #include "../GarnetDisplayNub.hpp"
 #include "../GarnetDriver.hpp"
@@ -305,6 +307,10 @@ void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
 struct KernelEnv {
     rdna4disp::PipeFbMap probedMap {};
     bool syncFallbackRelease { false };
+    uint32_t lastDispIdx { 0u };
+    uint32_t lastOtg { 0u };
+    bool lastDidPageon { false };
+    bool lastUsedDcc { false };
     template <class T>
     bool rdT(uint64_t a, T *o) {
         if (!rdna4disp::kptr_ok(a)) return false;
@@ -506,6 +512,7 @@ struct KernelEnv {
     bool console(uint64_t pipe, rdna4disp::ConsoleInfo *c) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
         if (dispIdx == 0xFFFFFFFFu) return false;
+        lastDispIdx = dispIdx;
         if (dispIdx != 0u) {
             return GarnetDisplayNub::activeRegionForIndex(dispIdx, &c->width, &c->height, &c->stride, &c->bytes);
         }
@@ -564,6 +571,15 @@ struct KernelEnv {
         } else if (r == rdna4disp::kPfVramFlipped || r == rdna4disp::kPfVramHeldBusy) {
             rdna4disp::dur_note(gD.dur, ns);
         }
+        if (amdgpu::trace_ring_enabled()) {
+            uint32_t fflags = 0u;
+            if (r == rdna4disp::kPfVramFlipped)  fflags |= amdgpu::trace_ring::kTraceFlagFlipZeroCopy;
+            if (r == rdna4disp::kPfCopied)       fflags |= amdgpu::trace_ring::kTraceFlagFlipCopied;
+            if (r == rdna4disp::kPfVramHeldBusy) fflags |= amdgpu::trace_ring::kTraceFlagFlipHeldBusy;
+            if (lastDidPageon)                   fflags |= amdgpu::trace_ring::kTraceFlagFlipPageon;
+            if (lastUsedDcc)                     fflags |= amdgpu::trace_ring::kTraceFlagFlipDcc;
+            amdgpu::trace_ring_emit(RDNA4N_TRACE_EV_OTG_FLIP, lastDispIdx, lastOtg, 0u, n, r, ns, fflags);
+        }
         if (n <= 3u || ((r == rdna4disp::kPfCopied || r == rdna4disp::kPfVramFlipped ||
                          r == rdna4disp::kPfVramHeldBusy) && (n & 0x3ffu) == 0u)) {
             DLOG("perform: %s #%llu bytes=%llu ns=%llu",
@@ -603,6 +619,7 @@ struct KernelEnv {
             &didPageon,
             outProducerBusy);
         if (didPageon) {
+            lastDidPageon = true;
             __atomic_add_fetch(&gD.flips.pageonPerTxn, 1ull, __ATOMIC_RELAXED);
         }
         return ok;
@@ -675,6 +692,8 @@ struct KernelEnv {
         out->dmlSlotMask     = hw.dmlSlotMask;
         out->dispIdx         = dispIdx;
         out->otg             = hw.otg;
+        lastDispIdx          = dispIdx;
+        lastOtg              = hw.otg;
         out->nHubps          = hw.nHubps;
         for (uint32_t i = 0u; i < 4u; ++i) out->hubps[i] = hw.hubps[i];
         out->width           = hw.width;
@@ -711,6 +730,9 @@ struct KernelEnv {
                       uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16,
                       uint32_t targetSwizzle = 0u, bool targetDcc = false,
                       uint32_t targetVmid = 0u) {
+        lastDispIdx = dispIdx;
+        lastOtg = otg;
+        lastUsedDcc = targetDcc;
         return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx,
                                          /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16,
                                          targetSwizzle, targetDcc, targetVmid);

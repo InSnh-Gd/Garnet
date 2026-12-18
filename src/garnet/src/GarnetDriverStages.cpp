@@ -485,6 +485,12 @@ void GarnetDriver::runStages() {
     setProperty("Garnet,PspTaPresent", bringup.fw.pspTaPresent);
     setProperty("Garnet,PspTaHdcpPresent", bringup.fw.pspTaHdcpPresent);
     setProperty("Garnet,PspTaDtmPresent", bringup.fw.pspTaDtmPresent);
+    setProperty("Garnet,PspAsdLoaded", bringup.psp.asd.loaded);
+    if (bringup.psp.asd.loaded) {
+        setProperty("Garnet,PspAsdSessionId", static_cast<uint64_t>(bringup.psp.asd.session_id), 32);
+    } else if (bringup.psp.asd.resp_status != 0u) {
+        setProperty("Garnet,PspAsdRespStatus", static_cast<uint64_t>(bringup.psp.asd.resp_status), 32);
+    }
     if (bringup.fw.pspTaHdcpVersion != 0u) {
         setProperty("Garnet,PspTaHdcpVersion", static_cast<uint64_t>(bringup.fw.pspTaHdcpVersion), 32);
     }

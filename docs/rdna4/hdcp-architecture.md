@@ -2,7 +2,7 @@
 
 > **Verification Status**:
 > - **Offline verification**: Linux host ASan+UBSan unit tests (`psp_ta_test`, `dcn41_hdcp_test`, `dcn41_hdcp_hw_test`, `fw_loader_test`, plus full `src/garnet/tests` and Meson test suites), real RDNA 4 TA container binary parsing (`psp_14_0_2_ta.bin` and `psp_14_0_3_ta.bin`), and unsigned MacKernelSDK `Garnet.kext` cross-builds (`GARNET_BOOTKC_LATEBIND=0` and `1`, `check-embed-dual` verifying both `fw_psp_14_0_2_ta` and `fw_psp_14_0_3_ta`, zero FP/SSE, zero red-zone, zero unresolved KPI imports) pass.
-> - **Live RDNA 4 hardware verification**: **`UNTESTED / RELEASE-BLOCKING`**. Live bare-metal verification of PSP `LOAD_TA` / `INVOKE_CMD` / `UNLOAD_TA` on Navi 44 (PSP `14.0.2`) and Navi 48 (PSP `14.0.3`), live TA shared-memory ABI round-trips, live DisplayPort AUX and HDMI I2C port `0x74` handshakes against physical HDCP 1.4/2.3 monitors and repeaters, macOS CoreDisplay `'hdcp'`/`'sHDC'` negotiation, and live S3 sleep/wake TA teardown have not been executed on bare-metal macOS hardware yet.
+> - **Live RDNA 4 hardware verification**: **Partial / `UNTESTED / RELEASE-BLOCKING`**. Navi 44 (PSP `14.0.2`) boot-time `TaFwType::Asd` extraction + `PSPGfxCmd::LOAD_ASD` and 0-based `session_id == 0` acceptance are live-verified on RX 9060 XT (`2026-12-18`: `Garnet,PspAsdLoaded = Yes`, `Garnet,PspAsdSessionId = 0`, `Garnet,PspTaPresent = Yes`, `Garnet,PspTaDtmPresent = Yes`, `Garnet,PspTaHdcpPresent = Yes`). Live bare-metal DTM/HDCP `LOAD_TA` / `INVOKE_CMD` / `UNLOAD_TA` round-trips, DisplayPort AUX and HDMI I2C port `0x74` encryption handshakes against physical HDCP 1.4/2.3 monitors/repeaters, Navi 48 (PSP `14.0.3`), and S3 sleep/wake TA teardown remain **`UNTESTED / RELEASE-BLOCKING`**.
 
 ## 1. Security Boundary: Link-Layer HDCP vs macOS FairPlay CDM
 
@@ -15,7 +15,7 @@ Link-layer HDCP is distinct from macOS FairPlay Streaming and CoreMedia Content 
 | Physical DisplayPort / HDMI link encryption (HDCP 1.4 & 2.2/2.3) | AMD PSP HDCP/DTM TAs + DCN 4.01 DIO/HPO encryption control + `dcn41_hdcp_hw.{hpp,cpp}` | Live hardware wiring complete; bare-metal verification **`UNTESTED / RELEASE-BLOCKING`** |
 | macOS FairPlay / CoreMedia CDM (Safari 4K HDR, Apple TV+, DRM decryption keys) | Apple-signed FairPlay CDM, system entitlements, and protected media attestation | **Not provided** (`HdcpCapabilityReport::fairplay_cdm_capable` always reports `false`; `Garnet,HdcpState` explicitly publishes `fairplay=0`) |
 
-Garnet enforces a strict fail-closed contract: the driver never reports HDCP as authenticated or encrypted unless both signed AMD TAs (`HDCP` and `DTM`) load with valid non-zero PSP session IDs and the sink cryptographic handshake completes without error.
+Garnet enforces a strict fail-closed contract: the driver never reports HDCP as authenticated or encrypted unless `TaFwType::Asd` and both signed AMD TAs (`HDCP` and `DTM`) load with valid PSP session IDs (0-based `session_id != 0xFFFFFFFF`) and the sink cryptographic handshake completes without error.
 
 ## 2. Firmware Prerequisites (Multi-SKU Navi 44 & Navi 48)
 
@@ -39,13 +39,13 @@ In BootKC mode (`GARNET_EMBED_FW=0`), `psp_14_0_*_ta.bin` is additionally verifi
 `src/garnet/src/amd/psp_ta_pure.h` defines the packed 1024-byte `PspGfxCmdResp` ABI (`cmd` at `+28`, `resp.status` at `+864`, `resp.session_id` at `+868`) and pure builders for:
 
 - `GFX_CMD_ID_LOAD_TA` (`0x1`): validates 4 KiB alignment and bounds for both the staged TA binary (`fwPriBusAddr`) and the per-TA shared memory buffer (`>= 16 KiB` for `HDCP` and `DTM`).
-- `GFX_CMD_ID_INVOKE_CMD` (`0x3`): validates active non-zero `session_id`, non-zero `ta_cmd_id`, and up to 4 optional `PspGfxBufDesc` descriptors without 64-bit address wrap.
+- `GFX_CMD_ID_INVOKE_CMD` (`0x3`): validates active `session_id` (`!= kInvalidTaSessionId` `0xFFFFFFFF`), non-zero `ta_cmd_id`, and up to 4 optional `PspGfxBufDesc` descriptors without 64-bit address wrap.
 - `GFX_CMD_ID_UNLOAD_TA` (`0x2`): validates active `session_id` and terminates the PSP TA session.
 
-`src/garnet/src/amd/psp_v14_0.cpp` wires `psp_ta_load`, `psp_ta_invoke`, `psp_ta_unload`, and `psp_ta_unload_all` onto the existing PSP GPCOM ring (`psp_ring_cmd_submit`) without altering existing SOS, TOC/TMR, RLC autoload, or ASD bring-up paths:
+`src/garnet/src/amd/psp_v14_0.cpp` wires `psp_asd_initialize`, `psp_ta_load`, `psp_ta_invoke`, `psp_ta_unload`, and `psp_ta_unload_all` onto the existing PSP GPCOM ring (`psp_ring_cmd_submit`) without altering existing SOS, TOC/TMR, or RLC autoload bring-up paths:
 
 1. **Coherency**: `psp_ta_load` zeros and stages the validated sub-binary into `fwPriVramOff` followed by `amdgpu_hdp_flush(dev)`; `psp_ta_invoke` flanks ring submission with `amdgpu_hdp_flush(dev)` before submit and `amdgpu_hdp_invalidate(dev)` after success so CPU and PSP share consistent command buffers.
-2. **No session leaks**: `TaSessionTable` refuses double-loading an already-active TA (`kIOReturnBusy`), rejects `session_id == 0` or `0xFFFFFFFF` even if `resp.status == 0`, clears session ownership unconditionally on unload, and bumps a per-slot generation counter on every load/unload/reset.
+2. **No session leaks**: `TaSessionTable` refuses double-loading an already-active TA (`kIOReturnBusy`), accepts valid 0-based `session_id == 0` while rejecting `kInvalidTaSessionId` (`0xFFFFFFFF`) even if `resp.status == 0`, clears session ownership unconditionally on unload, and bumps a per-slot generation counter on every load/unload/reset.
 3. **S3 and reset teardown**: `psp_ring_destroy()` checks `psp.taSessions.has_active_sessions()`. When no TAs are loaded, existing S3/reset teardown behavior is untouched. When TAs are active, `psp_ta_unload_all()` automatically unloads **HDCP before DTM** (because HDCP sessions reference DTM display topology), then any remaining TAs, strictly before `PSPCtrlCmd::DESTROY_RINGS`, and invalidates all TA slots afterward.
 
 ## 4. DCN 4.01 HDCP 1.4 / 2.3 Protocol State Machine

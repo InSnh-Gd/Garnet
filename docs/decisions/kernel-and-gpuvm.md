@@ -33,7 +33,7 @@ A recurring optimization question is whether `SDMA_OP_CONST_FILL(COMPRESS=1)` ca
 
 ## 2. Host-RAM GPUVM Page-Table Shadow (`PtShadowPool` + `PtMem`)
 
-- **Status**: Accepted and Implemented (`0.3.0`, default-ON with `garnet-pt-shadow=0` triage kill-switch; offline ASan+UBSan verified, live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Status**: Accepted and Implemented (`0.3.0`, default-ON with `garnet-pt-shadow=0` triage kill-switch; **Live Boot + GPUVM Churn Verified on RX 9060 XT Navi 44**, `2026-12-18`, `IRQFaults = 0`, `IRQCPErrors = 0`, `VramSlabHiFragBps = 0`; live S3 shadow restore and Navi 48 remain **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-18
 - **Repos**: `Garnet` (`src/garnet/src/amd/garnet_gpuvm_shadow_pure.h`, `src/garnet/src/amd/garnet_submit_internal.hpp`, `src/garnet/src/amd/garnet_session_vm.cpp`, `src/garnet/src/amd/garnet_vram_alloc.cpp`, `src/garnet/tests/gpuvm_shadow_test.cpp`)
 
@@ -104,10 +104,30 @@ On PCIe AER reset or unexpected GPU disconnect, BAR5 MMIO reads return `0xFFFFFF
 ### Planned Direction
 1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Scale the global GTT cap dynamically from host RAM (`max(512 MiB, round_up_1GiB(physMem / 3))` with safety clamping) while retaining `kGttHostImportReserve = 256 MiB` for `n1c_bo_import_host` and userland per-process GTT recycle caps.
 2. **Deterministic `IOBSD` matching notification**: Register `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` for deferred BootKC VFS work (`webkit_mmap_hook`, firmware VFS loader, watchdog strikes) while keeping `garnet_vfs::root_mounted()` (`"IOBSD"` + `vfs_rootvnode() != nullptr`) as the fail-closed guard.
-3. **PSP 14.0.x HDCP TA bring-up completion**: Load `TaFwType::Asd` before DTM/HDCP TA invocation and accept valid 0-based `session_id == 0` in `validate_load_response`, then complete live HDCP 1.4/2.3 hardware verification.
+3. **PSP 14.0.x HDCP TA bring-up completion**: Implemented `psp_asd_initialize()` (`TaFwType::Asd` extraction + `PSPGfxCmd::LOAD_ASD`) and 0-based `session_id == 0` support (`kInvalidTaSessionId = 0xFFFFFFFFu`); live RX 9060 XT boot (`2026-12-18`, Navi 44 PSP `14.0.2`) verified `Garnet,PspAsdLoaded = Yes` with `Garnet,PspAsdSessionId = 0`. Live DTM/HDCP TA invocation, DP AUX / HDMI I2C HDCP 1.4/2.3 link encryption, Navi 48 PSP `14.0.3`, and S3 TA teardown remain **`UNTESTED / RELEASE-BLOCKING`**.
+
+---
+
+## 5. Standalone Internal Frame-Path Pipeline Latency CLI Tool (`garnet-framepath`)
+
+- **Status**: Accepted and Implemented (`0.3.0`; **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`, zero `Garnet.app` UI changes)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_framepath_pure.h,garnet_trace_ring_pure.h,garnet_trace_ring.{hpp,cpp},garnet_telemetry_pure.h,garnet_ring_gfx.cpp,garnet_ring_compute.cpp,garnet_vcn_device.cpp,native_disp.cpp}`, `src/garnet/src/{GarnetPrimaryFbVblHpd,GarnetDisplayNub}.cpp`, `src/garnet/tests/garnet_framepath_test.cpp`, `tools/rdna4/native/garnet-framepath.cpp`, `tools/rdna4/build-native-tools.sh`)
+
+### Context
+Diagnosing end-to-end display/compositor/video jitter requires measuring each frame-path hop (VCN/P010 decode -> GFX submit, queue accept, GPU completion confirm, SDMA/copy fallback vs zero-copy flip, per-display flip/VBL rates, frame-budget misses, timeouts, and held-busy retries) without adding UI complexity or always-on overhead to `Garnet.app`.
+
+### Decision
+- Keep frame-path profiling strictly inside standalone internal test tooling (`tools/rdna4/native/garnet-framepath.cpp`, built via `build-native-tools.sh`), never in `Garnet.app` UI.
+- Complete the zero-ABI-break kernel producers for the existing on-demand 4 MiB `garnet_trace_ring` (`RDNA4N_SEL_TRACE_CTRL` / `RDNA4N_SEL_TRACE_READ`, gated by a single atomic `trace_ring_enabled()` check so inactive overhead is zero): `GFX_SUBMIT` (doorbell accept ns + WindowServer flag), `GFX_RETIRE` / `KCQ_SUBMIT` / `KCQ_RETIRE` (per-seqno completion ns + real timeout flag), `VCN_SUBMIT` / `VCN_RETIRE`, `OTG_VBLANK` (period + delta + late/SW-fallback flags), and `OTG_FLIP` (per-display zero-copy / copy-fallback / held-busy / pageon / DCC flags + latency ns).
+- Implement all sliding-window quantiles (`avg/p50/p95/p99/max`), VCN->submit correlation, per-display rates, latest-head chain, and replay ring in freestanding `garnet_framepath_pure.h` (verified offline by Linux ASan+UBSan `garnet_framepath_test`), with text, `--replay`, `--json`, and `--perfetto <file.pftrace>` CLI modes.
+
+### Consequences
+- Live RX 9060 XT verification (`2026-12-18`, dual display `DP 4K@160Hz` + `HDMI 4K@120Hz` under FSR 3.1.6 PathTracer + `garnet_perf_bench`) captured real end-to-end hops (`Queue Accept 0.002–0.004 ms`, `WindowServer GPU Confirm p50 0.055–0.115 ms`, `Zero-Copy Flip 0.043–0.050 ms`, `GPU Copy = 0` pure zero-copy, `GPU>=6.25ms = +0`, `GPU_timeout = +0`, `held_or_stale = +0`, `ring_drop = +0`, `7.7 KiB` Perfetto export, `IRQFaults = 0`).
 
 ---
 
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
+- `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.

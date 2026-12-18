@@ -148,7 +148,7 @@ RADV on GFX12 advertises hardware shader/graphics capabilities (`VK_KHR_shader_f
 
 ## 8. Cut Over `GarnetMetal` to Pure `gm2vrt_*` ABI v2 (`libgarnet_m2vrt.dylib`) and Purge `xlate`/`garnetx_*`
 
-- **Status**: Accepted and Implemented (`0.3.0`, live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
+- **Status**: Accepted and Implemented (`0.3.0`; **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`, macOS 26.x BootKC, AMFI ON, FS-SIP `0x0003`; Navi 48 **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-17 (supersedes 2026-12-11 ABI v5 roadmap)
 - **Repos**: `Garnet` (`src/garnet-metal/{garnet_m2vrt.h,garnet_m2vrt_loader.h,garnet_m2vrt_bind.h,core/gm_shader_cache.{h,c}}`, `tools/rdna4/{build-m2vrt.sh,m2vrt-guard.sh,train-pgo-m2vrt.sh,check-dep-abi.py,native/native-bundle-check.m}`), `metal2vulkan` (`crates/garnet-m2vrt/`)
 
@@ -191,9 +191,9 @@ Long-running graphics IBs on the single GFX12 graphics pipe can delay interactiv
 
 ## 10. Commit to Native Apple MLX + CoreML/MPS GFX12 WMMA (No Vulkan `llama.cpp` Detour) with `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` Co-Design
 
-- **Status**: Accepted (`0.3.0` implementation complete offline; live macOS hardware verification **`UNTESTED / RELEASE-BLOCKING`**)
-- **Date**: 2026-12-15
-- **Repos**: `Garnet` (`src/garnet-metal/core/gm_hazard.{h,c}`, `src/garnet-metal/core/gm_pretranslate.{h,c}`, `src/garnet-metal/garnet_mps_wmma.{h,m}`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `metal2vulkan` (`crates/metal2vulkan/src/lower/simd/wmma_coalesce.rs`, `crates/metal2vulkan/src/spirv/`, `crates/garnetxlate/src/device_profile.rs`)
+- **Status**: Accepted (`0.3.0`; MLX WMMA, `gm_hazard`, `gm_pretranslate`, Metal 4 GEMM, and built-in FSR 3.1.6 **Live-Verified on RX 9060 XT Navi 44**, `2026-12-18`; GFX12 FP8 WMMA and Navi 48 remain **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-15 (updated 2026-12-18)
+- **Repos**: `Garnet` (`src/garnet-metal/core/{gm_hazard,gm_pretranslate,gm_mlx_wmma}.{h,c}`, `src/garnet-metal/garnet_mps_wmma.{h,m}`, `src/garnet-metal/garnet_compute_blit_encoder.m`), `metal2vulkan` (`crates/metal2vulkan/src/lower/simd/wmma_coalesce.rs`, `crates/metal2vulkan/src/spirv/`, `crates/garnet-m2vrt/`)
 
 ### Context
 Local LLM inference and machine-learning workloads on macOS primarily target Apple's native Metal frameworks (`MLX`, `CoreML`, `MPS`, and PyTorch MPS), which rely on Metal 3 `simdgroup_matrix` kernels, large multi-kernel `.metallib` archives, tight compute-to-compute dispatch chains, and non-multiple ragged `dispatchThreads:` tails (including FP16, BF16, and FP8 quantized matmuls). A recurring strategic question is whether to optimize MLX/MPS directly on Metal or divert engineering effort into a standalone Vulkan `llama.cpp` bypass.
@@ -202,7 +202,7 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 1. **Stay on the Native Apple MLX + CoreML/MPS Metal -> GFX12 Wave32 WMMA Path**:
    - Do **not** build or prioritize a separate Vulkan `llama.cpp` detour as a substitute for Metal compute. Accelerating native Metal benefits MLX, CoreML, MPS, and PyTorch MPS transparently through `GarnetMetal.bundle` without maintaining application-specific forks.
 2. **Co-Design Four Coordinated Runtime & Compiler Layers (All Default-ON with Triage Kill-Switches)**:
-   - **Per-CB Resource Hazard Tracking (`gm_hazard`)**: track per-buffer compute/transfer read/write hazards inside each command buffer so independent MLX/MPS dispatches avoid redundant full-pipeline barriers and unnecessary GFX12 L2 cache flushes (`GARNET_HAZARD_TRACKER=0` kill-switch).
+   - **Per-CB Resource Hazard Tracking (`gm_hazard`)**: track per-buffer compute/transfer read/write hazards inside each command buffer so independent MLX/MPS dispatches avoid redundant full-pipeline barriers and unnecessary GFX12 L2 cache flushes (`GARNET_HAZARD_TRACK=0` kill-switch).
    - **Background Metallib Pre-Translation with Foreground Preemption (`gm_pretranslate`)**: translate functions from loaded `.metallib` archives asynchronously into disk `spvcache` on background workers while immediately preempting in favor of foreground PSO compilation (`GARNET_PRETRANSLATE=0` kill-switch), eliminating cold-start stalls across large MLX/MPS shader libraries.
    - **Full-BAR MLX VRAM Residency, Async SDMA Buffer-Texture Routing, and Extended MPS WMMA**: keep MLX buffers resident in Full-BAR `DEVICE_LOCAL` VRAM (preserving Small-BAR adaptive fallback), route eligible buffer-texture copies over async SDMA with strict last-row bounds validation, and extend native MPS WMMA coverage to NCHW Conv2D and FP16/BF16/FP8 GEMM.
    - **`metal2vulkan` `wmma_coalesce` Tail `partial_threadgroups` & Native GFX12 FP8 WMMA**:
@@ -226,7 +226,11 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
     - `float32`: untouched exact FP32 (`62.59 ms` / `5.49 TFLOP/s`, `max_err = 0.000001`).
     - Unaligned (`643×517×389`) and `NN/NT/TN/TT` variants verified exact (`max_err <= 0.000365` FP16 / `<= 0.003906` BF16).
     - `GARNET_MLX_WMMA=0` kill-switch cleanly falls back to the `metal2vulkan` translated shader (`OpCooperativeMatrixMulAddKHR=4`).
-  - `gm_hazard` / `gm_pretranslate` / FP8 WMMA on the cutting-edge `0.3.0` branch remain **`UNTESTED / RELEASE-BLOCKING`** until full `0.3.0` silicon sign-off.
+  - **Live `0.3.0` RX 9060 XT Verification (`2026-12-18`, pure `libgarnet_m2vrt.dylib` + `gm_mlx_wmma` `RDNA4X_V4_PF_ZERO_ADDRESS` fix, BootKC, AMFI ON, FS-SIP `0x0003`, `IRQFaults = 0`)**:
+    - **MLX Metal 3 GFX12 WMMA** (`[mlx-wmma]` on all 4 aligned/unaligned `steel_gemm_fused` FP16/BF16 variants): `20× 4096³` **FP16 `53.66 TFLOP/s`** (`51.22 ms`), **BF16 `70.47 TFLOP/s`** (`39.01 ms`), `512³` `max_err = 0.00047 / 0.00354`, unaligned `643×517×389` `max_err = 0.00045 / 0.00639`; `GARNET_MLX_WMMA=0` kill-switch cleanly falls back (`2.79 TFLOP/s` at `2048³`).
+    - **Pure `gm2vrt_*` Suite**: `test-metal4-gemm` 100% `exact=PASS` (`f16 57.49 / bf16 57.36 TFLOP/s`, `u8 110.98 TOPS`), `test-metalfx-native` `PASS`, `test-metalfx-pathtracer` **4/4 `PASS`** (`native 0.378 ms`, `apple 0.400 ms`, built-in FSR 3.1.6 `fsr3-upscale 0.332 ms`, `fsr3-framegen 0.676 ms / 2957.7 effective fps`), `mps_bench` `PASS` (`10.10 TFLOP/s` FP16 matmul / `11.05 TFLOP/s` FP32 CNN), `test-opengl-productivity` `11/11 PASS`, `test-renderbox` `PASS`, `test-nocopy-readonly --reference` `PASS`.
+    - **Interleaved Steady-State `garnet_perf_bench` A/B** (3× warmup + 3 interleaved rounds): default `GARNET_HAZARD_TRACK=1` (`draw_wall 9.56–9.69 ms`, `compute 483.8–493.4 GB/s`, `blit 326.2–328.6 GB/s`) matches `GARNET_HAZARD_TRACK=0` (`9.66–9.81 ms`, `488.5–496.6 GB/s`, `325.7–332.5 GB/s`) with zero regression; opt-in `GARNET_NATIVE_PM4=1` achieves draw/blit parity (`9.62–9.76 ms`, `325.4–328.9 GB/s`) with compute at `310.8–334.0 GB/s` (remaining gap tracked for PM4 compute optimization).
+  - GFX12 FP8 WMMA (`ShaderFloat8CooperativeMatrix`) and Navi 48 hardware verification remain **`UNTESTED / RELEASE-BLOCKING`**.
 
 ---
 
@@ -237,3 +241,4 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 - `2026-12-15`: Added Decision 10 documenting the native Apple MLX + CoreML/MPS GFX12 WMMA strategy (rejecting a Vulkan `llama.cpp` detour) and the `gm_hazard` / `gm_pretranslate` / `wmma_coalesce` tail `partial_threadgroups` + native FP8 co-design.
 - `2026-12-16`: Recorded live RX 9060 XT MLX Metal 3 GFX12 WMMA benchmark results (`37.83 TFLOP/s` FP16 / `38.31 TFLOP/s` BF16 at `4096³`, `architecture = amdgpu_gfx12`, `0` faults) and MLX 0.32+ suffix + BDA push-slot matching fix.
 - `2026-12-17`: Updated Decision 8 for the completed pure `gm2vrt_*` ABI v2 (`GM2VRT_ABI_VERSION == 2u`) cutover and full `xlate`/`garnetx_*` purge (`feat/v030-purge-xlate`).
+- `2026-12-18`: Recorded live `0.3.0` RX 9060 XT verification for pure `libgarnet_m2vrt.dylib`, MLX `ZERO_ADDRESS` WMMA recovery (`53.66/70.47 TFLOP/s`), built-in FSR 3.1.6 PathTracer 4/4 modes, and interleaved steady-state `GARNET_HAZARD_TRACK` / `GARNET_NATIVE_PM4` A/B benchmarks; corrected `GARNET_HAZARD_TRACK=0` flag name.

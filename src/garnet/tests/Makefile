@@ -62,6 +62,7 @@ TESTS += $(BUILD)/vbios_rom_test
 TESTS += $(BUILD)/atom_exec_test
 TESTS += $(BUILD)/garnet_timestamp_test
 TESTS += $(BUILD)/garnet_trace_ring_test
+TESTS += $(BUILD)/garnet_framepath_test
 TESTS += $(BUILD)/dcn_audio_test
 TESTS += $(BUILD)/dcn_vrr_test
 TESTS += $(BUILD)/fw_vfs_loader_test
@@ -519,6 +520,9 @@ $(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_time
 
 $(BUILD)/garnet_trace_ring_test: garnet_trace_ring_test.cpp $(SRC)/amd/garnet_trace_ring_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/GarnetNativeClient.hpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
+
+$(BUILD)/garnet_framepath_test: garnet_framepath_test.cpp $(SRC)/amd/garnet_framepath_pure.h $(SRC)/amd/garnet_trace_ring_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_audio_test.cpp -o $@

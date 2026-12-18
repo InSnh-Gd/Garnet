@@ -332,7 +332,7 @@ Follow-up static audit and live RX 9060 XT testing of Decision 11's WSAA Defer c
 
 ## 13. Multi-Stream DML 2.1 FAMS2 v2.1 & `garnet-runpm` Graduation Hardening (`v0.3.0`)
 
-- **Status**: **`UNTESTED / RELEASE-BLOCKING`** on physical RX 9060 XT hardware — live dual-display FAMS2 v2.1 UCLK P-state switching (e.g., dual `4K@160Hz` DP DSC + `4K@120Hz` HDMI 2.1 FRL) and `garnet-runpm=1` BACO/BAMACO remain **`UNTESTED / RELEASE-BLOCKING`** until verified on real RX 9060 XT silicon. Verified offline via Linux ASan+UBSan host suites, virtual RDNA 4 hardware emulator traps (`tools/emu/rdna4`), and CI hygiene gates.
+- **Status**: Partial live verification on RX 9060 XT (`2026-12-18`, dual `4K@160Hz` DP DSC + `4K@120Hz` HDMI 2.1 FRL booted cleanly with `Garnet,DalDmubFams2Ver = 65`, `Core Clock = 31 MHz`, `Socket Power = 28 W`, `IRQFaults = 0`, `hubp_uf = 0`); active dual-display FAMS2 v2.1 UCLK downclock switching verification (`Memory Clock` stayed `1258 MHz` on dual high-refresh) and opt-in `garnet-runpm=1` BACO/BAMACO remain **`UNTESTED / RELEASE-BLOCKING`** until full silicon sign-off. Offline Linux ASan+UBSan suites, virtual RDNA 4 hardware emulator traps (`tools/emu/rdna4`), and CI hygiene gates pass.
 - **Date**: 2026-12-18
 - **Repos**: `Garnet` (`src/garnet/src/dcn/dcn41_fams2_runtime_pure.h`, `src/garnet/src/dcn/dcn41_fams2_runtime.{h,cpp}`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet/src/amd/garnet_s3_driver_pure.h`, `src/garnet/src/GarnetDriverPmS3.cpp`, `src/garnet/tests/{dcn41_fams2_test,dcn41_fams2_runtime_test,garnet_baco_test,garnet_s3_pm_test}.cpp`, `tools/emu/rdna4/**`)
 

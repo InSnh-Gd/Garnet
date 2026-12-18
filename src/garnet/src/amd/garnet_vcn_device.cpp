@@ -1,5 +1,6 @@
 #include "garnet_vcn_device.h"
 #include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 #include "garnet_telemetry_pure.h"
 #include "amdgpu_init.h"
 #include "amdgpu_log.h"
@@ -473,6 +474,12 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         const GarnetVcnJobSlot offending = video.userJobs.slots[expSlot];
         const uint32_t instIdx = offending.instance_idx;
         auto &instance = video.instances[instIdx];
+        if (nowNs == 0ull) absolutetime_to_nanoseconds(now, &nowNs);
+        const uint64_t timeoutElapsedNs = (offending.submit_ns != 0ull && nowNs >= offending.submit_ns)
+                                              ? (nowNs - offending.submit_ns)
+                                              : kJobTimeoutNs;
+        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, instIdx, offending.sess_id, offending.owner_pid,
+                        offending.user_seq, timeoutElapsedNs, 0ull, trace_ring::kTraceFlagRetireTimeout);
         n1c_video_strike(offending.app_key);
         AMDGPU_LOG("vcn", "user timeout: idx %u seq %llu rptr %#x wptr %#x host %#x fence %#x expect %#x retired %llu emitted %llu",
                    instIdx, static_cast<unsigned long long>(offending.user_seq),
@@ -856,6 +863,12 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
     }
     auto &video = ctx.vcn;
     if (!submit_mask(ctx)) return kIOReturnNotReady;
+    uint64_t enterUptime = 0ull, enterNs = 0ull;
+    if (trace_ring_enabled()) {
+        clock_get_uptime(&enterUptime);
+        absolutetime_to_nanoseconds(enterUptime, &enterNs);
+    }
+    uint32_t submittedInst = 0u;
     IOLockLock(video.lock);
     const auto result = [&]() -> kern_return_t {
         const uint32_t status = __atomic_load_n(&video.probeStatus, __ATOMIC_ACQUIRE);
@@ -969,9 +982,18 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         if (!garnet_vcn_queue_enqueue(&video.userJobs, &job, &sequence)) return kIOReturnBusy;
         __atomic_store_n(&video.userEmitted, video.userJobs.user_emitted, __ATOMIC_RELEASE);
         if (sessId != 0u) n1c_note_session_submit(sessSlot, sessId, now);
+        submittedInst = index;
         return kIOReturnSuccess;
     }();
     IOLockUnlock(video.lock);
+    if (result == kIOReturnSuccess && trace_ring_enabled()) {
+        uint64_t doneUptime = 0ull, doneNs = 0ull;
+        clock_get_uptime(&doneUptime);
+        absolutetime_to_nanoseconds(doneUptime, &doneNs);
+        const uint64_t acceptNs = (enterNs != 0ull && doneNs >= enterNs) ? (doneNs - enterNs) : 0ull;
+        trace_ring_emit(RDNA4N_TRACE_EV_VCN_SUBMIT, submittedInst, sessId, ownerPid,
+                        sequence, acceptNs, static_cast<uint64_t>(ib.dwords), 0u);
+    }
     return result;
 }
 

@@ -12,6 +12,8 @@
 #include <pexpert/pexpert.h>
 
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_trace_ring.hpp"
+#include "amd/garnet_trace_ring_pure.h"
 #include "amd/native_disp.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
@@ -463,6 +465,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     OSObject *target = nullptr;
     void *ref = nullptr;
     bool stormTripped = false;
+    uint64_t prevVblNs = 0ull;
 
     IOLockLock(fVblLock);
     if (rdna4vbl::record_irq(fVblStorm, nowNs)) {
@@ -474,6 +477,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         rdna4swvbl::reset(sw_vbl_state_for_gpu(fGpuIndex));
         if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
             rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+            prevVblNs = fLastVblDispatchNs;
             fLastVblDispatchNs = nowNs;
             proc   = fVblSlot.proc;
             target = fVblSlot.target;
@@ -497,6 +501,14 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     // any callback lock contention can never delay pending-flip or scanout-retire wakeups.
     rdna4disp_notify_vbl(otg);
     if (proc) {
+        if (amdgpu::trace_ring_enabled()) {
+            const uint64_t periodNs = static_cast<uint64_t>(periodUs) * 1000ull;
+            const uint64_t deltaNs = (prevVblNs != 0ull && nowNs > prevVblNs) ? (nowNs - prevVblNs) : periodNs;
+            const uint32_t vflags = (prevVblNs != 0ull && periodNs > 0ull && deltaNs > periodNs + (periodNs >> 2u))
+                                        ? amdgpu::trace_ring::kTraceFlagVblLate
+                                        : 0u;
+            amdgpu::trace_ring_emit(RDNA4N_TRACE_EV_OTG_VBLANK, otg, 0u, 0u, 0ull, periodNs, deltaNs, vflags);
+        }
         proc(target, ref);
         if (target) target->release();
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);
@@ -524,6 +536,7 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     bool needAckRecover = false;
     bool notifyPipeVbl = false;
     uint32_t notifyOtg = 0xFFFFFFFFu;
+    uint64_t prevVblNs = 0ull;
     IOTimerEventSource *vblTimer = nullptr;
 
     IOLockLock(fVblLock);
@@ -567,6 +580,7 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
             needAckRecover = hwActive;
             if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
                 rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+                prevVblNs = fLastVblDispatchNs;
                 fLastVblDispatchNs = nowNs;
                 proc   = fVblSlot.proc;
                 target = fVblSlot.target;
@@ -600,6 +614,15 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     }
 
     if (proc) {
+        if (notifyPipeVbl && amdgpu::trace_ring_enabled()) {
+            const uint64_t periodNs = static_cast<uint64_t>(periodUs) * 1000ull;
+            const uint64_t deltaNs = (prevVblNs != 0ull && nowNs > prevVblNs) ? (nowNs - prevVblNs) : periodNs;
+            uint32_t vflags = amdgpu::trace_ring::kTraceFlagVblSwFallback;
+            if (prevVblNs != 0ull && periodNs > 0ull && deltaNs > periodNs + (periodNs >> 2u)) {
+                vflags |= amdgpu::trace_ring::kTraceFlagVblLate;
+            }
+            amdgpu::trace_ring_emit(RDNA4N_TRACE_EV_OTG_VBLANK, notifyOtg, 0u, 0u, 0ull, periodNs, deltaNs, vflags);
+        }
         proc(target, ref);
         if (target) target->release();
         __atomic_fetch_sub(&fVblInFlight, 1u, __ATOMIC_ACQ_REL);

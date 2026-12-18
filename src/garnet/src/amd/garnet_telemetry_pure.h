@@ -210,9 +210,10 @@ inline void ring_acct_reset(RingAcctState &st, uint64_t seq = 0ull, uint64_t now
     __atomic_store_n(&st.busy, 0u, __ATOMIC_RELEASE);
 }
 
-template <class CreditFn>
-inline uint64_t account_retired_ring(RingAcctState &st, const rdna4native::g2::OwnerLog &log,
-                                     uint64_t retiredSeq, uint64_t nowNs, CreditFn &&creditFn) {
+template <class CreditFn, class RetireSeqFn>
+inline uint64_t account_retired_ring_traced(RingAcctState &st, const rdna4native::g2::OwnerLog &log,
+                                            uint64_t retiredSeq, uint64_t nowNs,
+                                            CreditFn &&creditFn, RetireSeqFn &&retireSeqFn) {
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&st.busy, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         return 0ull;
@@ -258,6 +259,14 @@ inline uint64_t account_retired_ring(RingAcctState &st, const rdna4native::g2::O
                 totalCredited = totalNs;
             }
         }
+        if (validCount > 0u) {
+            for (uint64_t seq = startSeq; seq <= retiredSeq; ++seq) {
+                const rdna4native::g2::OwnerEnt &e = log.e[seq % rdna4native::g2::kOwnerN];
+                if (e.seq != seq || e.slot >= rdna4native::g2::kMaxSessions || e.sessId == 0u) continue;
+                const uint64_t latNs = (e.submitNs != 0ull && endNs >= e.submitNs) ? (endNs - e.submitNs) : 0ull;
+                retireSeqFn(seq, e.slot, e.sessId, latNs);
+            }
+        }
 
         st.accountedSeq = retiredSeq;
         st.lastRetireNs = endNs;
@@ -265,6 +274,14 @@ inline uint64_t account_retired_ring(RingAcctState &st, const rdna4native::g2::O
 
     __atomic_store_n(&st.busy, 0u, __ATOMIC_RELEASE);
     return totalCredited;
+}
+
+template <class CreditFn>
+inline uint64_t account_retired_ring(RingAcctState &st, const rdna4native::g2::OwnerLog &log,
+                                     uint64_t retiredSeq, uint64_t nowNs, CreditFn &&creditFn) {
+    return account_retired_ring_traced(
+        st, log, retiredSeq, nowNs, creditFn,
+        [](uint64_t, uint32_t, uint32_t, uint64_t) {});
 }
 
 constexpr uint64_t vcn_elapsed_ns(uint64_t submitNs, uint64_t retireNs) {

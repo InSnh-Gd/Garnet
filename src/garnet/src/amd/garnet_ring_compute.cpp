@@ -6,6 +6,8 @@
 // and compute telemetry counters.
 
 #include "garnet_submit_internal.hpp"
+#include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 
 namespace amdgpu {
 
@@ -116,8 +118,10 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
+    const uint64_t enterNs = trace_ring_enabled() ? n1c_now_ns() : 0ull;
     uint64_t nextRaw = 0ull;
     uint64_t taggedSeq = 0ull;
+    uint64_t acceptNs = 0ull;
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
     // Acquire ScopedGfxOffGuard BEFORE gKcqRingLock so DisallowGfxOff never runs under ring lock.
     {
@@ -191,6 +195,7 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         // Kick gKcqHang and record owner BEFORE publishing gKcqEmitted so a concurrent
         // hang_poll() on cold start or post-idle never sees nextRaw with stale tProgress.
         const uint64_t kickNs = n1c_now_ns();
+        if (enterNs != 0ull && kickNs >= enterNs) acceptNs = kickNs - enterNs;
         rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
@@ -217,6 +222,11 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     n1c_note_session_submit(s->slot, s->id, nowAbs);
     s->lastKcqSeq = nextRaw;
     n1c_session_seqno_publish_locked(s);
+    trace_ring_emit(RDNA4N_TRACE_EV_KCQ_SUBMIT, 0u, s->id,
+                    trace_ring::trace_pid_of(s->ownerPid), nextRaw,
+                    (static_cast<uint64_t>(nIbs) << 32u) | static_cast<uint64_t>(vmid),
+                    acceptNs,
+                    s->ws ? trace_ring::kTraceFlagSubmitWs : 0u);
     *outTaggedSeq = taggedSeq;
     return kIOReturnSuccess;
 }
@@ -260,6 +270,10 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
         if (elapsed >= capNs) {
             if (capNs > 0ull) {
                 __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);
+            }
+            if (capNs >= 1000000ull) {
+                trace_ring_emit(RDNA4N_TRACE_EV_KCQ_RETIRE, 0u, 0u, 0u, rawTarget, elapsed, 0ull,
+                                trace_ring::kTraceFlagRetireTimeout);
             }
             if (capNs >= kHangNs) {
                 return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");

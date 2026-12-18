@@ -102,18 +102,46 @@ void n1c_credit_session_gpu_time(uint32_t slot, uint32_t sessId, uint64_t deltaN
 }
 
 void account_retired_gfx(uint64_t retiredSeq, uint64_t nowNs) {
-    (void)garnet_telem::account_retired_ring(
+    const bool traceOn = trace_ring_enabled();
+    (void)garnet_telem::account_retired_ring_traced(
         gGfxAcct, gOwners, retiredSeq, nowNs,
         [](uint32_t slot, uint32_t sessId, uint64_t deltaNs) {
             n1c_credit_session_gpu_time(slot, sessId, deltaNs);
+        },
+        [traceOn](uint64_t seq, uint32_t slot, uint32_t sessId, uint64_t latNs) {
+            if (!traceOn) return;
+            uint32_t pid = 0u;
+            uint32_t flags = 0u;
+            if (slot < kMaxSessions) {
+                Session *s = gSlot[slot];
+                if (s && s->open && s->id == sessId) {
+                    pid = trace_ring::trace_pid_of(s->ownerPid);
+                    if (s->ws) flags |= trace_ring::kTraceFlagSubmitWs;
+                }
+            }
+            trace_ring_emit(RDNA4N_TRACE_EV_GFX_RETIRE, 0u, sessId, pid, seq, latNs, 0ull, flags);
         });
 }
 
 void account_retired_kcq(uint64_t retiredSeq, uint64_t nowNs) {
-    (void)garnet_telem::account_retired_ring(
+    const bool traceOn = trace_ring_enabled();
+    (void)garnet_telem::account_retired_ring_traced(
         gKcqAcct, gKcqOwners, retiredSeq, nowNs,
         [](uint32_t slot, uint32_t sessId, uint64_t deltaNs) {
             n1c_credit_session_gpu_time(slot, sessId, deltaNs);
+        },
+        [traceOn](uint64_t seq, uint32_t slot, uint32_t sessId, uint64_t latNs) {
+            if (!traceOn) return;
+            uint32_t pid = 0u;
+            uint32_t flags = 0u;
+            if (slot < kMaxSessions) {
+                Session *s = gSlot[slot];
+                if (s && s->open && s->id == sessId) {
+                    pid = trace_ring::trace_pid_of(s->ownerPid);
+                    if (s->ws) flags |= trace_ring::kTraceFlagSubmitWs;
+                }
+            }
+            trace_ring_emit(RDNA4N_TRACE_EV_KCQ_RETIRE, 0u, sessId, pid, seq, latNs, 0ull, flags);
         });
 }
 
@@ -290,7 +318,9 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
+    const uint64_t enterNs = trace_ring_enabled() ? n1c_now_ns() : 0ull;
     uint64_t nextSeq = 0ull;
+    uint64_t acceptNs = 0ull;
     {
         ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         if (!gfxGuard.ok()) return gfxGuard.status();
@@ -366,6 +396,7 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
         // Kick gHang and record owner BEFORE publishing gGfxEmitted so a concurrent
         // hang_poll() on cold start or post-idle never sees nextSeq with stale tProgress.
         const uint64_t kickNs = n1c_now_ns();
+        if (enterNs != 0ull && kickNs >= enterNs) acceptNs = kickNs - enterNs;
         rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(nextSeq, s->slot, kickNs);
@@ -393,7 +424,10 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     rdna4native::g2::gfx_qos_note_submit(s->gfxQos, nextSeq);
     n1c_session_seqno_publish_locked(s);
     trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, s->id,
-                    trace_ring::trace_pid_of(s->ownerPid), nextSeq, vmid, nIbs);
+                    trace_ring::trace_pid_of(s->ownerPid), nextSeq,
+                    (static_cast<uint64_t>(nIbs) << 32u) | static_cast<uint64_t>(vmid),
+                    acceptNs,
+                    s->ws ? trace_ring::kTraceFlagSubmitWs : 0u);
     *outSeq = nextSeq;
     return kIOReturnSuccess;
 }
@@ -475,6 +509,10 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
             nextLinkProbeNs += garnet_pcie::kSlowWaitProbeUs * 1000ull;
         }
         if (elapsed >= capNs) {
+            if (capNs >= 1000000ull) {
+                trace_ring_emit(RDNA4N_TRACE_EV_GFX_RETIRE, 0u, 0u, 0u, target, elapsed, 0ull,
+                                trace_ring::kTraceFlagRetireTimeout);
+            }
             if (capNs >= kHangNs) {
                 return hang_from_wait(0u, kMaxSessions, 0u, "gfx-wait-timeout");
             }

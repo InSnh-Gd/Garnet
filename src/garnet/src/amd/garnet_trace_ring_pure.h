@@ -15,10 +15,18 @@
 
 namespace amdgpu::trace_ring {
 
-// Internal flags on RDNA4N_TRACE_EV_GFX_SUBMIT (session_id == 0) so kernel-emitted
-// KGQ seqnos (GL2 WB/INV and kernel VRAM clear) appear on GPU GFX0 without seqno gaps.
-constexpr uint32_t kTraceFlagGfxGl2Inv    = 1u << 0;
-constexpr uint32_t kTraceFlagGfxKernClear = 1u << 1;
+// Internal flags on RDNA4N_TRACE_EV_* records (backward-compatible bitmask in flags).
+constexpr uint32_t kTraceFlagGfxGl2Inv      = 1u << 0;
+constexpr uint32_t kTraceFlagGfxKernClear   = 1u << 1;
+constexpr uint32_t kTraceFlagRetireTimeout  = 1u << 2;
+constexpr uint32_t kTraceFlagVblSwFallback  = 1u << 3;
+constexpr uint32_t kTraceFlagVblLate        = 1u << 4;
+constexpr uint32_t kTraceFlagFlipZeroCopy   = 1u << 5;
+constexpr uint32_t kTraceFlagFlipCopied     = 1u << 6;
+constexpr uint32_t kTraceFlagFlipHeldBusy   = 1u << 7;
+constexpr uint32_t kTraceFlagFlipPageon     = 1u << 8;
+constexpr uint32_t kTraceFlagFlipDcc        = 1u << 9;
+constexpr uint32_t kTraceFlagSubmitWs       = 1u << 10;
 
 constexpr uint32_t trace_pid_of(int32_t ownerPid) {
     return (ownerPid > 0) ? static_cast<uint32_t>(ownerPid) : 0u;
