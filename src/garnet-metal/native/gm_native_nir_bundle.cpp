@@ -174,8 +174,84 @@ bool gmnirb1_contains_spirv_magic(const uint8_t *bytes, size_t len) {
     return false;
 }
 
+std::string gmnirb1_normalize_mesa_commit(const std::string &mesa_commit) {
+    size_t b = 0u;
+    size_t e = mesa_commit.size();
+    auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (b < e && is_ws(mesa_commit[b]))
+        ++b;
+    while (e > b && is_ws(mesa_commit[e - 1u]))
+        --e;
+    if (b == e)
+        return {};
+
+    std::string trimmed = mesa_commit.substr(b, e - b);
+    bool all_hex = (trimmed.size() >= 12u);
+    for (char &c : trimmed) {
+        if (c >= 'A' && c <= 'F')
+            c = static_cast<char>(c - 'A' + 'a');
+        const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!is_hex)
+            all_hex = false;
+    }
+    if (all_hex && trimmed.size() > 12u)
+        trimmed.resize(12u);
+    return trimmed;
+}
+
+uint64_t gmnirb1_compute_wire_abi_hash(const std::string &mesa_commit,
+                                       uint32_t nir_wire_version,
+                                       uint32_t stage_table_abi_version) {
+    const std::string norm = gmnirb1_normalize_mesa_commit(mesa_commit);
+    if (norm.empty() || norm.size() >= kGmnirb1MesaCommitMaxBytes)
+        return 0u;
+
+    auto is_little_endian = []() -> uint32_t {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        return 1u;
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+        return 2u;
+#else
+        const uint16_t probe = 0x0102u;
+        uint8_t first = 0u;
+        std::memcpy(&first, &probe, 1u);
+        return (first == 0x02u) ? 1u : 2u;
+#endif
+    };
+
+    LocalSha256 h;
+    static constexpr char kDomainTag[] = "GMNIRB1-WIRE-ABI-v1\n";
+    h.update(kDomainTag, sizeof(kDomainTag) - 1u);
+
+    auto hash_u32 = [&h](uint32_t v) {
+        uint8_t le[4];
+        put_u32_le(le, v);
+        h.update(le, sizeof(le));
+    };
+
+    hash_u32(kGmnirb1FormatVersion);
+    hash_u32(nir_wire_version);
+    hash_u32(stage_table_abi_version);
+    hash_u32(kGmnirb1Gfx12StageTableBytes);
+    hash_u32(kGmnirb1Gfx12GridSizeOffset);
+    hash_u32(kGmnirb1Gfx12Tier2CountOffset);
+    hash_u32(kGmnirb1Gfx12MaxUserSgprs);
+    hash_u32(kGmnirb1Gfx12MaxInlineBuffers);
+    hash_u32(is_little_endian());
+    hash_u32(static_cast<uint32_t>(sizeof(void *)));
+    hash_u32(static_cast<uint32_t>(norm.size()));
+    h.update(norm.data(), norm.size());
+
+    const Gmnirb1Sha256 digest = h.finish();
+    uint64_t out = 0u;
+    for (size_t i = 0u; i < 8u; ++i)
+        out = (out << 8u) | static_cast<uint64_t>(digest[i]);
+    /* Reserve 0 as the invalid/unset sentinel. */
+    return (out == 0u) ? 1u : out;
+}
+
 Gmnirb1Builder::Gmnirb1Builder(uint64_t mesa_abi_hash, const std::string &mesa_commit)
-    : mesa_abi_hash_(mesa_abi_hash), mesa_commit_(mesa_commit) {}
+    : mesa_abi_hash_(mesa_abi_hash), mesa_commit_(gmnirb1_normalize_mesa_commit(mesa_commit)) {}
 
 Gmnirb1Status Gmnirb1Builder::add_entry(const Gmnirb1EntryInput &entry) {
     if (entry.name.empty() || entry.name.size() >= kGmnirb1NameMaxBytes)
@@ -195,6 +271,8 @@ Gmnirb1Status Gmnirb1Builder::add_entry(const Gmnirb1EntryInput &entry) {
 }
 
 Gmnirb1Status Gmnirb1Builder::finalize(std::vector<uint8_t> &out_bytes) const {
+    if (mesa_abi_hash_ == 0u)
+        return Gmnirb1Status::InvalidArg;
     if (mesa_commit_.size() >= kGmnirb1MesaCommitMaxBytes)
         return Gmnirb1Status::InvalidArg;
 
@@ -248,22 +326,18 @@ Gmnirb1Status Gmnirb1Builder::finalize(std::vector<uint8_t> &out_bytes) const {
         const auto &e = entries_[i];
         uint8_t *toc = out_bytes.data() + toc_offset + i * kGmnirb1TocEntryBytes;
         /* TOC Entry layout (128 bytes):
-         *   [0..63]   name (NUL-terminated ASCII)
-         *   [64..67]  kind
-         *   [68..71]  flags
-         *   [72..79]  variant_key
-         *   [80..83]  wg_x
-         *   [84..87]  wg_y
-         *   [88..91]  wg_z
-         *   [92..95]  num_ssbos
-         *   [96..103] nir_offset
-         *   [104..111] nir_size
-         *   [112..127] nir_sha256[0..15] (truncated? No: use full 32B -> wait: pack cleanly!)
-         * Wait: keep full 32-byte SHA-256! Layout:
-         *   [0..47]   name (48B NUL-terminated) -> or use 48B name? Check max entry name len:
-         *   Longest name is "mlx_gemm_fp8_e4m3_nt_aligned" (28 chars). 48B holds up to 47 chars,
-         *   leaving [48..95] (48B metadata) + [96..127] (full 32B SHA-256)! */
-        if (e.name.size() >= 48u)
+         *   [0..47]   name (48B NUL-terminated ASCII, max 47 chars)
+         *   [48..51]  kind
+         *   [52..55]  flags
+         *   [56..63]  variant_key
+         *   [64..67]  wg_x
+         *   [68..71]  wg_y
+         *   [72..75]  wg_z
+         *   [76..79]  num_ssbos
+         *   [80..87]  nir_offset
+         *   [88..95]  nir_size
+         *   [96..127] nir_sha256 (full 32B FIPS 180-4 SHA-256) */
+        if (e.name.size() >= kGmnirb1NameMaxBytes)
             return Gmnirb1Status::InvalidArg;
         std::memcpy(toc + 0, e.name.data(), e.name.size());
         put_u32_le(toc + 48, static_cast<uint32_t>(e.kind));
@@ -329,6 +403,8 @@ Gmnirb1Status Gmnirb1Bundle::load_from_bytes(std::vector<uint8_t> bytes,
         return Gmnirb1Status::TruncatedOrOverflow;
     }
 
+    if (abi_hash == 0u)
+        return Gmnirb1Status::AbiMismatch;
     if (expected_mesa_abi_hash != 0u && abi_hash != expected_mesa_abi_hash)
         return Gmnirb1Status::AbiMismatch;
 

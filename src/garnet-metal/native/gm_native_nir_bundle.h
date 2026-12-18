@@ -30,10 +30,21 @@ inline constexpr char     kGmnirb1Magic[8]           = {'G', 'M', 'N', 'I', 'R',
 inline constexpr uint32_t kGmnirb1FormatVersion      = 1u;
 inline constexpr uint32_t kGmnirb1HeaderBytes        = 128u;
 inline constexpr uint32_t kGmnirb1TocEntryBytes      = 128u;
-inline constexpr uint32_t kGmnirb1NameMaxBytes       = 64u;
+inline constexpr uint32_t kGmnirb1NameMaxBytes       = 48u; /* [0..47] in 128B TOC entry */
 inline constexpr uint32_t kGmnirb1MesaCommitMaxBytes = 44u;
 inline constexpr uint64_t kGmnirb1MaxBundleBytes     = 128ull * 1024ull * 1024ull;
 inline constexpr uint32_t kGmnirb1MaxEntries         = 8192u;
+
+/* Cross-OS serialized-NIR wire-format & GFX12 Stage Table ABI contract.
+ * Bump these whenever Mesa nir_serialize binary encoding (e.g. shader_info /
+ * nir_variable_data layout) or the GFX12 Stage Table / User-SGPR ABI changes. */
+inline constexpr uint32_t kGmnirb1NirWireVersion        = 1u;
+inline constexpr uint32_t kGmnirb1Gfx12StageTableAbiVer = 1u;
+inline constexpr uint32_t kGmnirb1Gfx12StageTableBytes  = 416u;
+inline constexpr uint32_t kGmnirb1Gfx12GridSizeOffset   = 400u;
+inline constexpr uint32_t kGmnirb1Gfx12Tier2CountOffset = 412u;
+inline constexpr uint32_t kGmnirb1Gfx12MaxUserSgprs     = 16u;
+inline constexpr uint32_t kGmnirb1Gfx12MaxInlineBuffers = 6u;
 
 enum class Gmnirb1ShaderKind : uint32_t {
     Unknown       = 0u,
@@ -73,6 +84,27 @@ const char *gmnirb1_status_name(Gmnirb1Status status);
 
 /* Returns true if `bytes[0..len)` contains little-endian or big-endian SPIR-V magic. */
 bool gmnirb1_contains_spirv_magic(const uint8_t *bytes, size_t len);
+
+/* Normalize a Mesa commit identifier for cross-OS ABI hashing and header storage:
+ * trims ASCII whitespace, and if the input is >= 12 hex digits, returns the
+ * lowercase 12-character hex prefix so short and full SHAs match identically. */
+std::string gmnirb1_normalize_mesa_commit(const std::string &mesa_commit);
+
+/* Compute the deterministic, OS- and Debug/Release-independent GMNIRB1 wire-format
+ * ABI fingerprint (FIPS 180-4 SHA-256 truncated to big-endian uint64_t).
+ *
+ * Intentionally excludes host-local C/C++20 preprocessor-define hashes
+ * (GARNET_MESA_ABI_HASH), build mode (debug vs release), and OS-specific macros
+ * (HAVE_LINUX_*, HAVE_AMDGPU_DARWIN, etc.), while failing closed on any change to:
+ *   - normalized Mesa commit
+ *   - GMNIRB1 container format version
+ *   - nir_serialize wire contract version
+ *   - GFX12 Stage Table / User-SGPR ABI contract
+ *   - host pointer width or endianness (LP64 LE)
+ * Returns 0 on empty/whitespace-only mesa_commit (fail-closed sentinel). */
+uint64_t gmnirb1_compute_wire_abi_hash(const std::string &mesa_commit,
+                                       uint32_t nir_wire_version = kGmnirb1NirWireVersion,
+                                       uint32_t stage_table_abi_version = kGmnirb1Gfx12StageTableAbiVer);
 
 struct Gmnirb1EntryInput {
     std::string          name;

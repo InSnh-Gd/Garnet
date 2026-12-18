@@ -22,6 +22,18 @@
 
 namespace {
 
+/* Compile-time lock between GMNIRB1 wire ABI constants and Mesa ACO bridge Stage Table ABI. */
+static_assert(kGmStageTableGridSizeOffset == gm::native::kGmnirb1Gfx12GridSizeOffset,
+              "Stage table grid_size offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmStageTableTier2HeapCountOffset == gm::native::kGmnirb1Gfx12Tier2CountOffset,
+              "Stage table tier2_count offset drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmStageTableNumWorkgroupsOffset == gm::native::kGmnirb1Gfx12StageTableBytes,
+              "Stage table byte size drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmGfx12MaxUserSgprs == gm::native::kGmnirb1Gfx12MaxUserSgprs,
+              "GFX12 max user SGPRs drift: bump kGmnirb1Gfx12StageTableAbiVer");
+static_assert(kGmGfx12MaxInlineBuffers == gm::native::kGmnirb1Gfx12MaxInlineBuffers,
+              "GFX12 max inline buffers drift: bump kGmnirb1Gfx12StageTableAbiVer");
+
 bool bake_nir(gm::native::Gmnirb1Builder &builder,
               const std::string &name,
               gm::native::Gmnirb1ShaderKind kind,
@@ -64,7 +76,7 @@ bool bake_nir(gm::native::Gmnirb1Builder &builder,
 
 int main(int argc, char **argv) {
     std::string out_path;
-    std::string mesa_commit = "unknown";
+    std::string mesa_commit = GARNET_MESA_COMMIT;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--out") == 0)
             out_path = argv[++i];
@@ -76,6 +88,19 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    const std::string norm_commit = gm::native::gmnirb1_normalize_mesa_commit(mesa_commit);
+    if (norm_commit.empty() || norm_commit == "unknown") {
+        std::fprintf(stderr, "ERROR: refusing to bake GMNIRB1 without valid --mesa-commit (got '%s')\n",
+                     mesa_commit.c_str());
+        return 1;
+    }
+    const uint64_t wire_abi_hash = gm::native::gmnirb1_compute_wire_abi_hash(norm_commit);
+    if (wire_abi_hash == 0u) {
+        std::fprintf(stderr, "ERROR: failed to compute GMNIRB1 wire ABI hash for commit '%s'\n",
+                     norm_commit.c_str());
+        return 1;
+    }
+
     struct radeon_info rad_info = {};
     nir_shader_compiler_options nir_opts = {};
     if (!gm_mesa_init_gfx12_target(CHIP_GFX1200, &rad_info, &nir_opts)) {
@@ -83,7 +108,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const gm_mesa_abi_snapshot snap = gm_mesa_get_abi_snapshot();
-    gm::native::Gmnirb1Builder builder(snap.abi_hash, mesa_commit);
+    gm::native::Gmnirb1Builder builder(wire_abi_hash, norm_commit);
 
     /* Class A: Metal 4 pure nir_builder helpers */
     if (!bake_nir(builder, "mtl4_indirect_threads", gm::native::Gmnirb1ShaderKind::ClassA_Mtl4,
@@ -200,7 +225,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     gm::native::Gmnirb1Bundle verify;
-    const auto vst = verify.load_from_bytes(bundle_bytes, snap.abi_hash);
+    const auto vst = verify.load_from_bytes(bundle_bytes, wire_abi_hash);
     if (vst != gm::native::Gmnirb1Status::Ok || verify.entries().size() != builder.entry_count()) {
         std::fprintf(stderr, "FATAL: GMNIRB1 self-verify failed: %s\n",
                      gm::native::gmnirb1_status_name(vst));
@@ -213,8 +238,10 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "ERROR: failed to write %s\n", out_path.c_str());
         return 1;
     }
-    std::printf("GMNIRB1 BAKED: %s | entries=%zu | bytes=%zu | abi=0x%016llx | spirv_magic=0\n",
+    std::printf("GMNIRB1 BAKED: %s | entries=%zu | bytes=%zu | abi=0x%016llx | host_struct_abi=0x%016llx | commit=%s | spirv_magic=0\n",
                 out_path.c_str(), builder.entry_count(), bundle_bytes.size(),
-                static_cast<unsigned long long>(snap.abi_hash));
+                static_cast<unsigned long long>(wire_abi_hash),
+                static_cast<unsigned long long>(snap.abi_hash),
+                norm_commit.c_str());
     return 0;
 }

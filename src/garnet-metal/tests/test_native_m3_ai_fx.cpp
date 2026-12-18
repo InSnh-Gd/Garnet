@@ -46,6 +46,72 @@ gm_native_gpu_profile_t make_sku_profile(uint32_t gc_version, uint32_t cu_count)
     return p;
 }
 
+void test_gmnirb1_cross_os_wire_abi_fingerprint() {
+    using namespace gm::native;
+
+    /* Exact golden cross-OS LP64-LE wire-format ABI hash for Mesa 27 commit 6f710eefeb64.
+     * Independent of OS preprocessor defines (HAVE_LINUX_*, HAVE_AMDGPU_DARWIN) and Debug/Release. */
+    constexpr uint64_t kGolden = 0xEBB834A05326E448ull;
+
+    const std::string c_short = "6f710eefeb64";
+    const std::string c_full = "6f710eefeb64557308b4e72cf53841be4510c399";
+    const std::string c_upper_ws = "  6F710EEFEB64\t\n";
+
+    EXPECT(gmnirb1_normalize_mesa_commit(c_short) == "6f710eefeb64", "normalize short sha");
+    EXPECT(gmnirb1_normalize_mesa_commit(c_full) == "6f710eefeb64", "normalize full sha");
+    EXPECT(gmnirb1_normalize_mesa_commit(c_upper_ws) == "6f710eefeb64", "normalize upper+ws sha");
+    EXPECT(gmnirb1_normalize_mesa_commit("   ").empty(), "empty commit rejected");
+
+    const uint64_t h_short = gmnirb1_compute_wire_abi_hash(c_short);
+    const uint64_t h_full = gmnirb1_compute_wire_abi_hash(c_full);
+    const uint64_t h_upper = gmnirb1_compute_wire_abi_hash(c_upper_ws);
+    EXPECT(h_short == kGolden, "golden wire ABI hash matches independent SHA-256 vector");
+    EXPECT(h_full == kGolden && h_upper == kGolden, "normalized SHAs produce identical wire ABI hash");
+
+    /* Fail-closed: empty commit returns 0; any commit, NIR wire version, or Stage Table ABI drift changes hash */
+    EXPECT(gmnirb1_compute_wire_abi_hash("") == 0u, "empty commit hash is 0 sentinel");
+    EXPECT(gmnirb1_compute_wire_abi_hash("6f710eefeb65") != kGolden, "Mesa commit change drifts hash");
+    EXPECT(gmnirb1_compute_wire_abi_hash(c_short, kGmnirb1NirWireVersion + 1u, kGmnirb1Gfx12StageTableAbiVer) != kGolden,
+           "NIR wire version change drifts hash");
+    EXPECT(gmnirb1_compute_wire_abi_hash(c_short, kGmnirb1NirWireVersion, kGmnirb1Gfx12StageTableAbiVer + 1u) != kGolden,
+           "Stage Table ABI version change drifts hash");
+
+    /* Builder rejects unset (0) ABI hash; legacy host-define hashes fail closed against wire ABI */
+    {
+        Gmnirb1Builder zero_b(0u, c_short);
+        Gmnirb1EntryInput e;
+        e.name = "probe";
+        e.kind = Gmnirb1ShaderKind::ClassA_Mtl4;
+        e.nir_bytes = {0x4E, 0x49, 0x52, 0x01};
+        EXPECT(zero_b.add_entry(e) == Gmnirb1Status::Ok, "add probe");
+        std::vector<uint8_t> out;
+        EXPECT(zero_b.finalize(out) == Gmnirb1Status::InvalidArg, "finalize rejects abi_hash == 0");
+
+        Gmnirb1Builder valid_b(h_full, c_full);
+        EXPECT(valid_b.add_entry(e) == Gmnirb1Status::Ok, "add probe to valid bundle");
+        EXPECT(valid_b.finalize(out) == Gmnirb1Status::Ok, "finalize valid wire-ABI bundle");
+
+        Gmnirb1Bundle ok_loaded;
+        EXPECT(ok_loaded.load_from_bytes(out, h_short) == Gmnirb1Status::Ok, "cross-SHA wire ABI loads");
+        EXPECT(ok_loaded.mesa_commit() == "6f710eefeb64", "stored commit is normalized");
+
+        /* Simulated Linux Release vs macOS Release GARNET_MESA_ABI_HASH mismatch must fail closed */
+        Gmnirb1Bundle bad_linux;
+        EXPECT(bad_linux.load_from_bytes(out, 0xDE6024E0690B3CF2ull) == Gmnirb1Status::AbiMismatch,
+               "reject legacy Linux Release host-define hash");
+        Gmnirb1Bundle bad_macos;
+        EXPECT(bad_macos.load_from_bytes(out, 0xD993790FDD435CC3ull) == Gmnirb1Status::AbiMismatch,
+               "reject legacy macOS Release host-define hash");
+        Gmnirb1Bundle bad_commit;
+        EXPECT(bad_commit.load_from_bytes(out, gmnirb1_compute_wire_abi_hash("6f710eefeb65")) ==
+                   Gmnirb1Status::AbiMismatch,
+               "reject different Mesa commit wire hash");
+    }
+
+    ++g_pass;
+    std::printf("[PASS] test_gmnirb1_cross_os_wire_abi_fingerprint\n");
+}
+
 void test_gmnirb1_container_and_fail_closed() {
     using namespace gm::native;
 
@@ -482,6 +548,7 @@ void test_fsr3_zero_spirv_layout_and_planner() {
 
 int main() {
     test_gmnirb1_container_and_fail_closed();
+    test_gmnirb1_cross_os_wire_abi_fingerprint();
     test_ai_wmma_recognizers_and_all_6_rdna4_skus();
     test_mtl4_tensor_allocator_and_indirect();
     test_fx_runner_planners();
