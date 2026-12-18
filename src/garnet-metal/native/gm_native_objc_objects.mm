@@ -1037,13 +1037,12 @@ struct SlotBinding {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-        _completed = YES;
         _batches.clear();
-        handlers.swap(_completedHandlers);
         drawables.swap(_pendingDrawables);
     }
-    _stateCV.notify_all();
 
+    /* Present drawables (including IOSurface sync + presentedHandlers) BEFORE waking
+     * waitUntilCompleted so callers see synced IOSurface bytes and presented state. */
     if (!err) {
         for (const auto &pd : drawables) {
             if (!pd.drawable) continue;
@@ -1056,7 +1055,25 @@ struct SlotBinding {
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        handlers.swap(_completedHandlers);
+    }
     for (auto &fn : handlers) {
+        if (fn) {
+            fn(self);
+        }
+    }
+
+    std::vector<void (^)(id)> lateHandlers;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _completed = YES;
+        lateHandlers.swap(_completedHandlers);
+    }
+    _stateCV.notify_all();
+
+    for (auto &fn : lateHandlers) {
         if (fn) {
             fn(self);
         }
