@@ -195,6 +195,7 @@ typedef struct gm_native_gfx_color_target {
     uint32_t                    slice_max;
     uint32_t                    sample_count;   /* 1, 2, 4, 8 */
     uint8_t                     swizzle_mode;   /* 0 = linear, 3 = SW_64KB_2D */
+    uint8_t                     tile_swizzle;
     bool                        dcc_enable;     /* GFX12 Inline DCC */
     bool                        has_dcc_max_compressed_block_size;
     uint8_t                     dcc_max_compressed_block_size; /* Mesa 27: 0=64B, 1=128B, 2=256B */
@@ -293,7 +294,7 @@ typedef struct gm_native_gfx_encoder {
     gm_native_reg_pair_t ucfg_pending[GM_NATIVE_GFX_MAX_PENDING_UCFG];
     uint32_t             ucfg_pending_count;
 
-    /* Active pass tracking for GFX12 HiZ and VRS export workarounds */
+    /* Active pass tracking for GFX12 HiZ, MSAA, and VRS export workarounds */
     bool     pass_has_hiz;
     uint32_t pass_hiz_info_base;
     bool     pass_depth_enabled;
@@ -301,6 +302,7 @@ typedef struct gm_native_gfx_encoder {
     uint32_t pass_db_render_cntl_base;
     bool     pass_pipeline_exports_vrs;
     bool     pass_dual_source_blend;
+    bool     pass_msaa_enable;
 
     /* Telemetry counters */
     uint32_t ctx_reg_writes;
@@ -1104,10 +1106,12 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
         return false;
     }
 
-    /* Enable user viewport scissor intersection + ALTERNATE_RBS_PER_TILE (0x22, matching RADV GFX12). */
-    const bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0,
-                                              GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
-                                              GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE);
+    /* Enable user viewport scissor intersection + ALTERNATE_RBS_PER_TILE (0x22),
+     * plus MSAA_ENABLE (bit 0) whenever active sample_count > 1. */
+    const uint32_t sc_mode0 = GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
+                              GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE |
+                              (enc->pass_msaa_enable ? GM_NATIVE_PA_SC_MODE0_MSAA_EN : 0u);
+    const bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, sc_mode0);
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
@@ -1409,7 +1413,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         }
 
         const uint32_t blk_base = GM_NATIVE_R_028C60_CB_COLOR0_BASE + i * GM_NATIVE_CB_COLOR_BLOCK_STRIDE;
-        const uint32_t base_lo = (uint32_t)((rt->gpu_va >> 8) & 0xFFFFFFFFu);
+        const uint32_t base_lo = (uint32_t)((rt->gpu_va >> 8) & 0xFFFFFFFFu) |
+                                 (is_linear ? 0u : (uint32_t)rt->tile_swizzle);
         const uint32_t view = (rt->slice_start & 0x3FFFu) | ((rt->slice_max & 0x3FFFu) << 14);
         const uint32_t view2 = rt->mip_level & 0x1Fu;
         const uint32_t attrib = gm_native_gfx_encode_samples_log2(rt->sample_count) |
@@ -1523,8 +1528,14 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         locs[1] = gm_native_gfx_pack_sample_loc_word(-5, 5, -7, -1, 3, 7, 7, -7);
     }
 
+    enc->pass_msaa_enable = (sample_count > 1u);
+    const uint32_t sc_mode0 = GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
+                              GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE |
+                              (enc->pass_msaa_enable ? GM_NATIVE_PA_SC_MODE0_MSAA_EN : 0u);
+
     gm_native_gfx_encoder_begin_batch(enc);
     const bool ok =
+        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, sc_mode0) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config) &&
         gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa) &&
         gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u) &&

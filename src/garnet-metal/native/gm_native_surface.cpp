@@ -259,6 +259,7 @@ NativeSurfaceLayout::NativeSurfaceLayout(const NativeSurfaceLayout &other)
       surf_pitch(other.surf_pitch),
       swizzle_mode(other.swizzle_mode),
       stencil_swizzle_mode(other.stencil_swizzle_mode),
+      tile_swizzle(other.tile_swizzle),
       is_linear(other.is_linear),
       has_stencil(other.has_stencil),
       gfx12_dcc_enabled(other.gfx12_dcc_enabled),
@@ -279,6 +280,7 @@ NativeSurfaceLayout &NativeSurfaceLayout::operator=(const NativeSurfaceLayout &o
     surf_pitch = other.surf_pitch;
     swizzle_mode = other.swizzle_mode;
     stencil_swizzle_mode = other.stencil_swizzle_mode;
+    tile_swizzle = other.tile_swizzle;
     is_linear = other.is_linear;
     has_stencil = other.has_stencil;
     gfx12_dcc_enabled = other.gfx12_dcc_enabled;
@@ -515,6 +517,7 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
     out_layout.surf_pitch = surf->u.gfx9.surf_pitch;
     out_layout.swizzle_mode = surf->u.gfx9.swizzle_mode;
     out_layout.stencil_swizzle_mode = surf->has_stencil ? surf->u.gfx9.zs.stencil_swizzle_mode : 0u;
+    out_layout.tile_swizzle = surf->tile_swizzle;
     out_layout.is_linear = (surf->is_linear != 0);
     out_layout.has_stencil = (surf->has_stencil != 0);
     out_layout.gfx12_dcc_enabled = surf->u.gfx9.gfx12_enable_dcc;

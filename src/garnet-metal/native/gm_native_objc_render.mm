@@ -1538,6 +1538,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             rt.slice_max = static_cast<uint32_t>(ct.slice);
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
+            rt.tile_swizzle = sl.valid ? sl.tile_swizzle : 0u;
             rt.dcc_enable = (![ct.texture gmIsLinear] && sl.valid && sl.gfx12_dcc_enabled);
             rt.has_dcc_max_compressed_block_size = rt.dcc_enable;
             rt.dcc_max_compressed_block_size = sl.dcc_max_compressed_block_size;
@@ -1936,6 +1937,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 rt.slice_max = static_cast<uint32_t>(ct.resolveSlice);
                 rt.sample_count = 1u;
                 rt.swizzle_mode = rsl.valid ? rsl.swizzle_mode : ([ct.resolveTexture gmIsLinear] ? 0u : 3u);
+                rt.tile_swizzle = rsl.valid ? rsl.tile_swizzle : 0u;
                 rt.dcc_enable = (![ct.resolveTexture gmIsLinear] && rsl.valid && rsl.gfx12_dcc_enabled);
                 rt.has_dcc_max_compressed_block_size = rt.dcc_enable;
                 rt.dcc_max_compressed_block_size = rsl.dcc_max_compressed_block_size;

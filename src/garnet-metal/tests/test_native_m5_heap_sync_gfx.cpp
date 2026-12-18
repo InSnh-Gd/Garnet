@@ -283,12 +283,24 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
 
     CHECK(!gm_native_gfx_encoder_set_msaa_state(&enc, 3u));
     CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, 4u));
+    CHECK((ctx_val(GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) & GM_NATIVE_PA_SC_MODE0_MSAA_EN) != 0u);
+    gm_native_gfx_raster_state_t rs = {};
+    rs.point_size_px = 1.0f;
+    rs.point_size_min_px = 1.0f;
+    rs.point_size_max_px = 511.0f;
+    rs.line_width_px = 1.0f;
+    CHECK(gm_native_gfx_encoder_set_raster_state(&enc, &rs));
+    CHECK(ctx_val(GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) ==
+          (GM_NATIVE_PA_SC_MODE0_MSAA_EN | GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
+           GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE));
     CHECK(ctx_val(GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG) == (2u | (2u << 20)));
     CHECK(ctx_val(GM_NATIVE_R_028078_DB_EQAA) ==
           ((1u << 16) | (1u << 20) | (2u << 8) | (2u << 12)));
     CHECK(ctx_val(GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0) == 0x622AE6AEu);
 
     CHECK(gm_native_gfx_encoder_set_msaa_state(&enc, 1u));
+    CHECK(ctx_val(GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0) ==
+          (GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN | GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE));
     CHECK(ctx_val(GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG) == 0u);
 
     /* Depth-only pipeline (ps_code_va == 0) sets PS_INVOKE_DIS */
@@ -323,7 +335,31 @@ static int test_depth24_msaa_resolve_and_gfx_packets() {
     ct.blend.write_mask = 0xFu;
     CHECK(!gm_native_gfx_encoder_set_color_targets(&enc, &ct, 1u));
     ct.gpu_va = 0x30010000ull; /* 64 KiB aligned */
+    ct.tile_swizzle = 1u;
+    ct.has_dcc_max_compressed_block_size = true;
+    ct.dcc_max_compressed_block_size = GM_NATIVE_CB_FDCC_MAX_COM_256B;
+    ct.dcc_enable = true;
     CHECK(gm_native_gfx_encoder_set_color_targets(&enc, &ct, 1u));
+    CHECK(ctx_val(GM_NATIVE_R_028C60_CB_COLOR0_BASE) == ((0x30010000ull >> 8) | 1u));
+    CHECK(ctx_val(GM_NATIVE_R_028C70_CB_COLOR0_FDCC_CONTROL) ==
+          (GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
+           GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(GM_NATIVE_CB_FDCC_MAX_COM_256B) |
+           GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD |
+           GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(2u)));
+    CHECK((ctx_val(GM_NATIVE_R_028C70_CB_COLOR0_FDCC_CONTROL) &
+           GM_NATIVE_CB_FDCC_COMPRESSION_MODE(3u)) == 0u);
+    CHECK(gm_native_gfx_encode_fdcc_control(true, false, 8u, GM_NATIVE_CB_FDCC_MAX_COM_128B, -1) ==
+          (GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
+           GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(GM_NATIVE_CB_FDCC_MAX_COM_128B) |
+           GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD |
+           GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(3u)));
+    CHECK(gm_native_gfx_encode_fdcc_control(true, false, 1u, GM_NATIVE_CB_FDCC_MAX_COM_128B, -1) ==
+          (GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
+           GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(GM_NATIVE_CB_FDCC_MAX_COM_128B) |
+           GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD |
+           GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(0u)));
+    CHECK(gm_native_gfx_encode_fdcc_control(true, false, 4u, GM_NATIVE_CB_FDCC_MAX_COM_128B, 0) ==
+          GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS);
 
     /* Tiled depth/stencil target must reject non-64KiB-aligned Z or stencil VA. */
     gm_native_gfx_depth_target_t dt = {};
