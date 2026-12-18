@@ -8,6 +8,7 @@
 //
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"
+#include "garnet_vfs_ready.h"
 #include "amd/native_s1c.h"
 #include "amd/rdna4_log.h"
 
@@ -323,7 +324,7 @@ void publish_telemetry(IOService *owner) {
 
 namespace garnet_webkit {
 
-void install(IOService *owner) {
+static void install_impl(IOService *owner, bool isRetry) {
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) {
         publish_telemetry(owner);
         return;
@@ -335,6 +336,15 @@ void install(IOService *owner) {
         __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
         gStatus = HookStatus::kDisabledByBootArg;
         amdgpu::rdna4_logf("Garnet: webkit-mmap: disabled by boot-arg garnet-webkitgpu=0\n");
+        publish_telemetry(owner);
+        return;
+    }
+
+    if (!garnet_vfs::root_mounted()) {
+        gStatus = HookStatus::kDeferredRootMount;
+        if (!isRetry) {
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: root VFS not yet mounted; deferring until SysKC ready\n");
+        }
         publish_telemetry(owner);
         return;
     }
@@ -425,6 +435,16 @@ void install(IOService *owner) {
                        static_cast<unsigned long long>(gTargets.slide),
                        gPrologue.len, gMpRendezvous ? 1u : 0u, vtMmapOn ? 1u : 0u);
     publish_telemetry(owner);
+}
+
+void install(IOService *owner) {
+    install_impl(owner, /*isRetry=*/false);
+}
+
+void retry_deferred(IOService *owner) {
+    if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!should_retry_deferred(gStatus)) return;
+    install_impl(owner, /*isRetry=*/true);
 }
 
 void uninstall() {

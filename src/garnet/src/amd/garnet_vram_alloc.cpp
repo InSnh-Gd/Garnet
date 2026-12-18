@@ -569,7 +569,7 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
 
     if (p.kind == kPlaceGtt) {
         const GttLimits lim = gtt_limits(host_physmem_bytes(), isWs);
-        const uint64_t sysCap = host_cap_now();
+        const uint64_t sysCap = gtt_bo_global_cap(host_cap_now());
         if (p.size > lim.maxBo || would_exceed(s->gttBytes, p.size, lim.cap)) {
             IOLockUnlock(s->lock);
             return kIOReturnNoMemory;

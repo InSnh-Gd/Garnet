@@ -43,6 +43,7 @@ constexpr char kGarnetBundlePrefix[]   = "/Library/GPUBundles/GarnetMetal.bundle
 enum class HookStatus : uint32_t {
     kNotEvaluated = 0,
     kDisabledByBootArg,
+    kDeferredRootMount,
     kKernelOpenFailed,
     kInvalidMachO,
     kSymbolsMissing,
@@ -57,6 +58,7 @@ inline const char *status_name(HookStatus s) {
     switch (s) {
     case HookStatus::kNotEvaluated:        return "not-evaluated";
     case HookStatus::kDisabledByBootArg:   return "disabled-by-boot-arg";
+    case HookStatus::kDeferredRootMount:   return "deferred-root-mount";
     case HookStatus::kKernelOpenFailed:    return "kernel-open-failed";
     case HookStatus::kInvalidMachO:        return "invalid-macho";
     case HookStatus::kSymbolsMissing:      return "symbols-missing";
@@ -67,6 +69,10 @@ inline const char *status_name(HookStatus s) {
     case HookStatus::kUninstalled:         return "uninstalled";
     }
     return "unknown";
+}
+
+inline bool should_retry_deferred(HookStatus s) {
+    return s == HookStatus::kDeferredRootMount;
 }
 
 // Default ON; boot-arg garnet-webkitgpu=0 disables the hook cleanly.

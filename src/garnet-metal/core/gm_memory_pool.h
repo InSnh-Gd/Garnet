@@ -19,6 +19,7 @@ extern "C" {
 #define GM_POOL_SUBALLOC_MAX_BYTES   (256ull << 10)
 #define GM_POOL_RECYCLE_BLOCK_MAX    (256ull << 20)
 #define GM_POOL_RECYCLE_CAP_DEFAULT  (256ull << 20)
+#define GM_POOL_GTT_RECYCLE_CAP_DEFAULT (128ull << 20)
 #define GM_POOL_IDLE_RELEASE_NS      UINT64_C(2000000000)
 #define GM_POOL_GROW_BACKOFF_NS      UINT64_C(5000000000)
 #define GM_POOL_MAX_KEYS             64u
@@ -180,6 +181,8 @@ typedef struct {
 
     uint64_t             recycle_cap_bytes;
     uint64_t             recycle_bytes;
+    uint64_t             gtt_recycle_cap_bytes;
+    uint64_t             gtt_recycle_bytes;
     uint64_t             retire_backlog_bytes;
     uint64_t             last_grow_fail_ns[GM_POOL_MAX_KEYS];
 

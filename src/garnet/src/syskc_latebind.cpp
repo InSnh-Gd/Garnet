@@ -13,6 +13,7 @@
 #include "syskc_latebind_pure.h"
 #include "GarnetDriver.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "webkit_mmap_hook.hpp"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "amd/rdna4_log.h"
 
@@ -1175,8 +1176,10 @@ void latebind_worker_main(void *arg, wait_result_t) {
 
     if (finalSt == LateBindStatus::kOk && compiled &&
         __atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        garnet_webkit::retry_deferred(driver);
         publish_primary_fb_personality(driver);
     } else if (compiled) {
+        garnet_webkit::retry_deferred(driver);
         release_boot_fb_hold(driver, /*triggerRematch=*/true);
     }
 

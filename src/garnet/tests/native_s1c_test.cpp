@@ -102,10 +102,18 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     // GTT limits scaling (WindowServer scales with host RAM and is never starved below apps)
     const GttLimits zero_lim = gtt_limits(0ull, true);
     s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
+    const GttLimits ram16_lim = gtt_limits(16ull << 30, false);
+    s.check(ram16_lim.cap == (3584ull << 20), "16 GiB host scales GTT cap to 3.5 GiB");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
     const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
-    s.check(app_lim.cap == kGttCapMax && app_lim.maxBo == kGttMaxBoMax, "32 GiB host clamps app GTT cap to 4 GiB / 1 GiB BO");
+    s.check(app_lim.cap == (7680ull << 20) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 7.5 GiB / 1 GiB BO");
     s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
+    const GttLimits ram64_lim = gtt_limits(64ull << 30, false);
+    s.check(ram64_lim.cap == kGttCapMax && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host clamps GTT cap to 8 GiB / 1 GiB BO");
+    s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve,
+            "bulk GTT BOs reserve 256 MiB global headroom for n1c_bo_import_host");
+    s.check(gtt_bo_global_cap(kGttCapLegacy) == kGttCapLegacy,
+            "sub-1 GiB legacy GTT cap does not subtract host-import reserve");
 
     // Placement validation
     s.check(place_decide(0u, 0u, RDNA4N_GEM_DOMAIN_VRAM, 0u).rc == kBadArg, "zero-size BO rejected");

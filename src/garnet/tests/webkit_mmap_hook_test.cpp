@@ -3,6 +3,7 @@
 //  version-independent _mac_file_check_mmap hook (Option B).
 //
 #include "webkit_mmap_hook_pure.h"
+#include "garnet_vfs_ready.h"
 
 #include <cstdio>
 #include <cstring>
@@ -431,6 +432,19 @@ static void test_runtime_policy() {
     check("control char in path refused",
           !should_allow_webkit_mmap(1, true, 0x5, "com.apple.WebKit.GPU", true, false,
                                     "/Library/GPUBundles/GarnetMetal.bundle/a\nb", true, 0u, 0755u, false));
+
+    // Pre-bsd_init / pre-mountroot BootKC VFS gate & deferred retry contract
+    check("VFS gate blocks pre-IOBSD", !garnet_vfs::root_mounted_check(false, false));
+    check("VFS gate blocks pre-IOBSD even if rootvnode flagged", !garnet_vfs::root_mounted_check(false, true));
+    check("VFS gate blocks post-IOBSD pre-mountroot", !garnet_vfs::root_mounted_check(true, false));
+    check("VFS gate opens once IOBSD and rootvnode both present", garnet_vfs::root_mounted_check(true, true));
+    check("kDeferredRootMount status string stable",
+          std::strcmp(status_name(HookStatus::kDeferredRootMount), "deferred-root-mount") == 0);
+    check("should_retry_deferred true only for kDeferredRootMount",
+          should_retry_deferred(HookStatus::kDeferredRootMount) &&
+          !should_retry_deferred(HookStatus::kKernelOpenFailed) &&
+          !should_retry_deferred(HookStatus::kDisabledByBootArg) &&
+          !should_retry_deferred(HookStatus::kInstalled));
 }
 
 int main() {

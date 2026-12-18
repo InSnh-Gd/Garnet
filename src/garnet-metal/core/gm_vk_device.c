@@ -172,9 +172,15 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
     pol.bar0_bytes = bar0_bytes;
     pol.vram_bytes = vram_bytes;
 
-    /* Fail closed to Small-BAR unless BAR0 covers discovered VRAM (>= 1 GiB). */
+    /* Fail closed to Small-BAR unless BAR0 >= 1 GiB and covers >= 90% of discovered VRAM
+     * (matches RADV's visible_vram_size*10 >= vram_size*9 threshold so firmware/pool reserves
+     * in Garnet,MemoryCaps.visible or Vulkan heaps never misclassify Full-BAR as Small-BAR). */
+    const bool bar0_covers_vram =
+        (bar0_bytes >= vram_bytes) ||
+        (bar0_bytes <= (UINT64_MAX / 10ull) && vram_bytes <= (UINT64_MAX / 9ull) &&
+         bar0_bytes * 10ull >= vram_bytes * 9ull);
     if (bar0_bytes == 0ull || vram_bytes == 0ull ||
-        bar0_bytes < (1ull << 30) || bar0_bytes < vram_bytes) {
+        bar0_bytes < (1ull << 30) || !bar0_covers_vram) {
         pol.full_bar = false;
         pol.vram_surf_cap = GM_BAR_SMALL_CAP_BYTES;
         pol.shared_vram_opt_in = false;
@@ -881,6 +887,12 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                     vram_bytes += d->mem_props.memoryHeaps[i].size;
                 }
             }
+        }
+        /* Sandboxed processes (e.g. com.apple.WebKit.GPU on macOS 26) deny IORegistry
+         * iokit-get-properties reads. Fall back to RADV's DEVICE_LOCAL|HOST_VISIBLE heap
+         * size (derived Seatbelt-free from RDNA4N_SEL_QUERYINFO vram_vis_total). */
+        if (bar0_bytes == 0ull) {
+            bar0_bytes = gm_vk_host_visible_vram_bytes(d);
         }
         const char *sv_env = gm_vk_env_str(&d->plat, "GARNET_SHARED_VRAM");
         bool sv_on = false;

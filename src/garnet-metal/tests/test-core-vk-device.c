@@ -134,8 +134,23 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     /* Small-BAR fails closed to 512 MiB cap and refuses shared_vram_opt_in. */
     gm_bar_policy_t sb = gm_vk_derive_bar_policy(256ull << 20, 16ull << 30, true);
     assert(!sb.full_bar && sb.vram_surf_cap == (512ull << 20) && !sb.shared_vram_opt_in);
+    gm_bar_policy_t sb1g = gm_vk_derive_bar_policy(1ull << 30, 8ull << 30, true);
+    assert(!sb1g.full_bar);
     gm_bar_policy_t fb8 = gm_vk_derive_bar_policy(8ull << 30, 8ull << 30, true);
     assert(fb8.full_bar && fb8.vram_surf_cap == (1024ull << 20) && fb8.shared_vram_opt_in);
+    /* Reserve-adjusted visible VRAM (~94% of physical, matching RADV >=90% rule) stays Full-BAR. */
+    gm_bar_policy_t fb_res = gm_vk_derive_bar_policy(15384ull << 20, 16304ull << 20, false);
+    assert(fb_res.full_bar && fb_res.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+
+    /* Sandboxed WebKit.GPU Seatbelt denial (query_bar0_bytes_fn fails -> bar0=0):
+     * Full-BAR must be derived from Seatbelt-immune Vulkan mem_props host-visible VRAM. */
+    mv.bar0_bytes = 0ull;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.bar.full_bar && dev.bar.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+    assert(dev.bar.bar0_bytes >= (1ull << 30));
+    gm_vk_device_close(&dev);
+    mv.bar0_bytes = 16ull << 30;
+    assert(mock_vk_assert_no_leaks(&mv));
 
     mock_vk_destroy(&mv);
 }
@@ -474,14 +489,17 @@ static void test_bar0_sample_resolution_prefers_rebar_property(void) {
     fb = gm_vk_derive_bar_policy(bar0, vram, false);
     assert(fb.full_bar && fb.shared_vram_mode == GM_SHARED_VRAM_AUTO);
 
-    /* Reserve-adjusted caps_visible < caps_physical alone (no ReBAR property) still fails closed. */
+    /* Reserve-adjusted caps_visible (~94% of caps_physical, >=90% RADV threshold) stays Full-BAR,
+     * while partial BAR (e.g. 8 GiB / 16 GiB) still fails closed to Small-BAR. */
     const gm_bar0_probe_sample_t caps_only[1] = {
         { .rebar_bar0_bytes = 0ull, .vram_total_bytes = 0ull,
           .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
     };
     assert(gm_vk_resolve_bar0_samples(caps_only, 1u, &bar0, &vram));
     assert(bar0 == (15384ull << 20) && vram == (16304ull << 20));
-    gm_bar_policy_t sb = gm_vk_derive_bar_policy(bar0, vram, true);
+    gm_bar_policy_t fb_caps = gm_vk_derive_bar_policy(bar0, vram, true);
+    assert(fb_caps.full_bar && fb_caps.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON && fb_caps.shared_vram_opt_in);
+    gm_bar_policy_t sb = gm_vk_derive_bar_policy(8192ull << 20, 16304ull << 20, true);
     assert(!sb.full_bar && sb.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF && !sb.shared_vram_opt_in);
 
     /* True Small-BAR (256 MiB ReBAR) fails closed regardless of service order. */

@@ -226,8 +226,14 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
     if (out_bar0) *out_bar0 = 0ull;
     if (out_vram) *out_vram = 0ull;
 
-    /* IORegistry reads are allowed inside App Sandbox (only IOServiceOpen is gated by Seatbelt).
-     * Keep GarnetDriver first so ReBAR,BAR0,CurrentMB is read directly instead of stopping on
+    /* macOS 26 com.apple.WebKit.GPU Seatbelt profile denies iokit-get-properties on
+     * GarnetDriver/GarnetAccelerator; skip directly to Vulkan mem_props fallback in gm_vk_device_open. */
+    const char *pname = getprogname();
+    if (pname && strncmp(pname, "com.apple.WebKit.GPU", 20u) == 0) {
+        return -1;
+    }
+
+    /* Keep GarnetDriver first so ReBAR,BAR0,CurrentMB is read directly instead of stopping on
      * GarnetAccelerator's reserve-adjusted Garnet,MemoryCaps.visible fallback. */
     static const char *const kServices[2] = { "GarnetDriver", "GarnetAccelerator" };
     gm_bar0_probe_sample_t samples[2];
@@ -910,7 +916,20 @@ static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_lo
         }
         return freedAny;
     }
-    return rdna4_linimg_flush_idle() > 0u;
+    bool freedAny = false;
+    if (rdna4_linimg_flush_idle() > 0u) freedAny = true;
+    if (rdna4_ios_staging_evict_all_sync() > 0u) freedAny = true;
+    uint64_t doneSer = RDNA4P.on
+        ? atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire)
+        : 0ull;
+    if (RDNA4R.bytesPool.initialized && gm_bytes_pool_drain_idle(&RDNA4R.bytesPool, doneSer) > 0u) {
+        freedAny = true;
+    }
+    if (freedAny && RDNA4P.on) {
+        doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+        gm_memory_pool_reap(&RDNA4P.core, doneSer, rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    }
+    return freedAny;
 }
 
 GARNET_INTERNAL void rdna4_verbose_log(const char *fmt, ...) {

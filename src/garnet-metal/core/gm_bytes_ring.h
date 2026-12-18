@@ -104,6 +104,9 @@ bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
 /* Return all chunks leased by this CB to the device pool stamped with `retire_serial`. */
 void gm_bytes_ring_retire(gm_bytes_ring_t *ring, uint64_t retire_serial);
 
+/* Reap completed chunks and destroy all idle chunks in free_list (for GTT OOM pressure). */
+uint32_t gm_bytes_pool_drain_idle(gm_bytes_pool_t *pool, uint64_t completed_serial);
+
 #ifdef __cplusplus
 }
 #endif

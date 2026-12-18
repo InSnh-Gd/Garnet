@@ -2426,6 +2426,9 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
     NSUInteger off = 0;
     if ([_cb rdna4Bytes:bytes length:len buffer:&b offset:&off]) {
         [self setVertexBuffer:(id<MTLBuffer>)b offset:off atIndex:idx];
+    } else if (len > 0u && bytes != NULL) {
+        [_cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                 @"Out of memory allocating inline vertex bytes")];
     }
 }
 
@@ -2615,6 +2618,9 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
     NSUInteger off = 0;
     if ([_cb rdna4Bytes:bytes length:len buffer:&b offset:&off]) {
         [self setFragmentBuffer:(id<MTLBuffer>)b offset:off atIndex:idx];
+    } else if (len > 0u && bytes != NULL) {
+        [_cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                 @"Out of memory allocating inline fragment bytes")];
     }
 }
 

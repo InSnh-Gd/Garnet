@@ -20,6 +20,9 @@ namespace garnet_webkit {
 // fails closed on any verification error without breaking driver startup.
 void install(IOService *owner);
 
+// Retry installation once root VFS / SysKC is ready when early BootKC start deferred.
+void retry_deferred(IOService *owner);
+
 // Restore original _mac_file_check_mmap bytes and drain active hook calls.
 // Safe to call unconditionally in stop().
 void uninstall();

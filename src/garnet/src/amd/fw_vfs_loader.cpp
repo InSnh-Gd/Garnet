@@ -16,6 +16,7 @@
 #if !GARNET_EMBED_FW
 
 #include "../fw/fw_table.h"
+#include "../garnet_vfs_ready.h"
 #include "amdgpu_asic.h"
 #include "garnet_fw_loader_pure.h"
 #include "rdna4_log.h"
@@ -122,6 +123,11 @@ bool kern_stat_dir_once(void *, const char *path, garnet_fw::VnodeAttrs *outAttr
     if (outAttrs) *outAttrs = garnet_fw::VnodeAttrs {};
     if (outTransient) *outTransient = false;
     if (outNotFound) *outNotFound = false;
+    if (!garnet_vfs::root_mounted()) {
+        if (outNotFound) *outNotFound = true;
+        if (outTransient) *outTransient = true;
+        return false;
+    }
     vfs_context_t ctx = vfs_context_current();
     if (!ctx || !path) {
         if (outNotFound) *outNotFound = true;
@@ -170,6 +176,10 @@ void *kern_open_file(void *, const char *path, garnet_fw::VnodeAttrs *outAttrs,
     if (outAttrs) *outAttrs = garnet_fw::VnodeAttrs {};
     if (outNotFound) *outNotFound = false;
     if (outWasSymlink) *outWasSymlink = false;
+    if (!garnet_vfs::root_mounted()) {
+        if (outNotFound) *outNotFound = true;
+        return nullptr;
+    }
     vfs_context_t ctx = vfs_context_current();
     if (!ctx || !path) {
         if (outNotFound) *outNotFound = true;
