@@ -128,6 +128,14 @@ public:
                              NativeCompiledKernel &out_kernel,
                              std::string &out_error);
 
+    bool compile_air_bitcode_ex(const uint8_t *bc_data,
+                                size_t bc_size,
+                                const std::string &entry_name,
+                                const uint32_t local_size[3],
+                                bool partial_threadgroups,
+                                NativeCompiledKernel &out_kernel,
+                                std::string &out_error);
+
     /* Compile a Metal kernel directly from a .metallib (MTLB or universal FAT32) buffer. */
     bool compile_metallib(const uint8_t *mtlb_data,
                           size_t mtlb_size,

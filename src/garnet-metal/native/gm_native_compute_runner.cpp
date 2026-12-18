@@ -62,41 +62,6 @@ inline void cpu_store_fence() {
 #endif
 }
 
-struct StageTableArgs {
-    struct ac_shader_args ac = {};
-    struct ac_arg stage_table_va = {};
-    uint32_t num_user_sgprs = 0;
-};
-
-StageTableArgs build_gfx12_compute_args(const struct radeon_info &rad_info) {
-    StageTableArgs out;
-    /* s[0:1]: 64-bit GPU VA of Garnet Stage Binding Table */
-    ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.stage_table_va);
-    /* s[2:3]: 64-bit GPU VA of {num_work_groups.x, y, z} (matches load_grid_size_from_user_sgpr=false) */
-    ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.ac.num_work_groups);
-    out.num_user_sgprs = 4u;
-
-    /* On GFX12, hardware supplies workgroup IDs in TTMP registers (ttmp9/ttmp7), not SGPRs. */
-    if (rad_info.gfx_level >= GFX12) {
-        out.ac.workgroup_ids[0].used = true;
-        out.ac.workgroup_ids[1].used = true;
-        out.ac.workgroup_ids[2].used = true;
-    } else {
-        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[0]);
-        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[1]);
-        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[2]);
-    }
-
-    if (rad_info.compiler_info.local_invocation_ids_packed) {
-        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_ids_packed);
-    } else {
-        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_x);
-        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_y);
-        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_z);
-    }
-    return out;
-}
-
 [[maybe_unused]] gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &info) {
     gm_native_gpu_profile_t p = {};
     p.is_gfx12 = (info.gfx_level == GFX12);
@@ -502,6 +467,17 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
                                               const uint32_t local_size[3],
                                               NativeCompiledKernel &out_kernel,
                                               std::string &out_error) {
+    return compile_air_bitcode_ex(bc_data, bc_size, entry_name, local_size, false,
+                                  out_kernel, out_error);
+}
+
+bool NativeComputeRunner::compile_air_bitcode_ex(const uint8_t *bc_data,
+                                                 size_t bc_size,
+                                                 const std::string &entry_name,
+                                                 const uint32_t local_size[3],
+                                                 bool partial_threadgroups,
+                                                 NativeCompiledKernel &out_kernel,
+                                                 std::string &out_error) {
     out_kernel = {};
     if (!initialized_) {
         out_error = "runner is not initialized";
@@ -549,6 +525,7 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
     comp_opts.simdgroup_wave_size = 32u;
 
     gm::air::GmAirLoweringOptions low_opts;
+    low_opts.partial_threadgroups = partial_threadgroups;
     if (local_size && local_size[0] > 0 && local_size[1] > 0 && local_size[2] > 0) {
         low_opts.local_size_override[0] = local_size[0];
         low_opts.local_size_override[1] = local_size[1];
@@ -574,30 +551,22 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
     NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
     NIR_PASS(_, nir, nir_opt_dce);
 
-    StageTableArgs args = build_gfx12_compute_args(impl_->rad_info);
-    uint32_t inline_buffer_mask = 0u;
-#ifdef GM_MESA_HAS_INLINE_USER_SGPRS
-    inline_buffer_mask = gm_mesa_lower_stage_table_descriptors_inline(
-        nir, &args.ac, args.stage_table_va, &args.num_user_sgprs);
-#else
-    gm_mesa_lower_stage_table_descriptors(nir, &args.ac, args.stage_table_va);
-#endif
-
     gm_aco_compute_compile_options aco_opts;
     aco_opts.family = impl_->rad_info.family;
     aco_opts.requires_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
     aco_opts.gfx12_cs_divergent_wave32 = false;
     aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.partial_threadgroups = partial_threadgroups;
+    aco_opts.enable_inline_buffer_sgprs = true;
     aco_opts.record_asm = true;
     aco_opts.record_ir = false;
-    aco_opts.num_inline_user_sgprs = args.num_user_sgprs;
 
     gm_aco_compiled_shader compiled =
-        gm_mesa_compile_compute_nir(nir, &impl_->rad_info, &args.ac, aco_opts);
+        gm_mesa_compile_compute_nir_gfx12(nir, &impl_->rad_info, aco_opts);
     ralloc_free(nir);
 
     if (!compiled.ok) {
-        out_error = "gm_mesa_compile_compute_nir failed: " + compiled.error;
+        out_error = "gm_mesa_compile_compute_nir_gfx12 failed: " + compiled.error;
         return false;
     }
 
@@ -619,12 +588,13 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
 
     code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
 
+    const uint32_t user_sgprs = compiled.num_user_sgprs ? compiled.num_user_sgprs : 4u;
     gm_native_shader_rsrc_input_t rsrc_in = {};
-    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, args.ac.num_vgprs_used);
+    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, 1u);
     rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
     rsrc_in.float_mode = compiled.config.float_mode;
     rsrc_in.wave_size = compiled.wave_size;
-    rsrc_in.num_user_sgprs = args.num_user_sgprs;
+    rsrc_in.num_user_sgprs = user_sgprs;
     rsrc_in.lds_bytes = compiled.config.lds_size;
     rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
     rsrc_in.exec_size_bytes = compiled.exec_size;
@@ -633,7 +603,7 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
     rsrc_in.tgid_x_en = true;
     rsrc_in.tgid_y_en = true;
     rsrc_in.tgid_z_en = true;
-    rsrc_in.tg_size_en = false;
+    rsrc_in.tg_size_en = compiled.uses_tg_size_sgpr;
 
     gm_native_shader_rsrc_regs_t regs = {};
     if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
@@ -654,9 +624,11 @@ bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
     out_kernel.rsrc1 = regs.rsrc1;
     out_kernel.rsrc2 = regs.rsrc2;
     out_kernel.rsrc3 = regs.rsrc3;
-    out_kernel.num_user_sgprs = args.num_user_sgprs;
-    out_kernel.inline_buffer_mask = inline_buffer_mask;
+    out_kernel.num_user_sgprs = user_sgprs;
+    out_kernel.inline_buffer_mask = compiled.inline_buffer_mask;
     out_kernel.uses_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
+    out_kernel.uses_grid_tiles = compiled.uses_grid_tiles;
+    out_kernel.is_partial_variant = partial_threadgroups;
     out_kernel.disasm = std::move(compiled.disasm);
     return true;
 }
