@@ -8,6 +8,7 @@
  * and garnet-fx MLFG/Denoiser dispatch planners (zero Vulkan, zero SPIR-V).
  */
 #include "native/gm_native_ai_wmma.h"
+#include "native/gm_native_fsr3_layout.h"
 #include "native/gm_native_fx_runner.h"
 #include "native/gm_native_mtl4.h"
 #include "native/gm_native_nir_bundle.h"
@@ -342,6 +343,141 @@ void test_fx_runner_planners() {
     std::printf("[PASS] test_fx_runner_planners\n");
 }
 
+void test_fsr3_zero_spirv_layout_and_planner() {
+    using namespace gm::native;
+
+    /* 1. Key selection bounds & subgroup policy across all 3 FSR 3.1.6 effects */
+    NativeFsr3Selection sel{};
+    NativeFsr3Selection bad_sel{};
+    EXPECT(native_fsr3_select(NativeFsr3Effect::Upscaler, 0u, 0xC0u, sel), "select upscaler half1 wave64");
+    EXPECT(sel.nir_entry_name == "fsr3:u:0:c0" && sel.meta_entry_name == "fsr3m:u:0:c0" &&
+           sel.required_subgroup_size == 64u && sel.nir_entry_name.size() < 48u, "upscaler key");
+    EXPECT(!native_fsr3_select(NativeFsr3Effect::Upscaler, 11u, 0u, bad_sel), "reject pass 11");
+    EXPECT(!native_fsr3_select(NativeFsr3Effect::Upscaler, 0u, 0x100u, bad_sel), "reject bad opt bit");
+
+    NativeFsr3Selection of_sel{};
+    EXPECT(native_fsr3_select(NativeFsr3Effect::OpticalFlow, 4u, 0x03u, of_sel), "select opticalflow search");
+    EXPECT(of_sel.nir_entry_name == "fsr3:o:4:03" && of_sel.required_subgroup_size == 64u, "of key");
+    EXPECT(!native_fsr3_select(NativeFsr3Effect::OpticalFlow, 7u, 0u, bad_sel), "reject of pass 7");
+
+    NativeFsr3Selection fi_sel{};
+    EXPECT(native_fsr3_select(NativeFsr3Effect::Interpolation, 9u, 0x1Du, fi_sel), "select interp pass 9");
+    EXPECT(fi_sel.nir_entry_name == "fsr3:i:9:1d" && fi_sel.required_subgroup_size == 64u, "fi key");
+    EXPECT(!native_fsr3_select(NativeFsr3Effect::Interpolation, 0u, 0x02u, bad_sel), "reject reserved fi bit 1");
+
+    /* 2. GMFL1 layout encode/decode round-trip + zero-SPIR-V + fail-closed corruption */
+    NativeFsr3Layout lay{};
+    lay.local_size[0] = 8u; lay.local_size[1] = 8u; lay.local_size[2] = 1u;
+    lay.required_subgroup_size = 64u;
+    lay.binding_count = 3u;
+    lay.bindings[0].slot = 0u;
+    lay.bindings[0].kind = NativeFsr3DescKind::UniformBuffer;
+    lay.bindings[0].constant_bytes = 256u;
+    std::snprintf(lay.bindings[0].name, sizeof(lay.bindings[0].name), "cbFSR3Upscaler");
+    lay.bindings[1].slot = 1u;
+    lay.bindings[1].kind = NativeFsr3DescKind::SampledImage;
+    std::snprintf(lay.bindings[1].name, sizeof(lay.bindings[1].name), "r_input_color_jittered");
+    lay.bindings[2].slot = 64u;
+    lay.bindings[2].kind = NativeFsr3DescKind::StorageImage;
+    lay.bindings[2].storage_format = NativeFsr3ImageFormat::Rgba16f;
+    std::snprintf(lay.bindings[2].name, sizeof(lay.bindings[2].name), "rw_upscaled_output");
+
+    std::vector<uint8_t> meta_bytes;
+    EXPECT(native_fsr3_encode_layout(lay, meta_bytes), "encode GMFL1");
+    EXPECT(!gmnirb1_contains_spirv_magic(meta_bytes.data(), meta_bytes.size()), "zero SPIR-V in GMFL1");
+
+    NativeFsr3Layout decoded{};
+    EXPECT(native_fsr3_decode_layout(meta_bytes.data(), meta_bytes.size(), decoded), "decode GMFL1");
+    EXPECT(decoded.local_size[0] == 8u && decoded.local_size[1] == 8u && decoded.required_subgroup_size == 64u &&
+           decoded.binding_count == 3u && decoded.bindings[2].slot == 64u &&
+           decoded.bindings[2].storage_format == NativeFsr3ImageFormat::Rgba16f &&
+           std::string(decoded.bindings[0].name) == "cbFSR3Upscaler", "decoded layout parity");
+
+    /* Truncated / bad-magic GMFL1 fails closed */
+    EXPECT(!native_fsr3_decode_layout(meta_bytes.data(), meta_bytes.size() - 1u, decoded), "reject truncated GMFL1");
+    std::vector<uint8_t> bad_magic = meta_bytes;
+    bad_magic[0] = 'X';
+    EXPECT(!native_fsr3_decode_layout(bad_magic.data(), bad_magic.size(), decoded), "reject bad GMFL1 magic");
+
+    /* 3. End-to-end GMNIRB1 bundle with ClassB_Fx NIR + ClassB_FxMeta layout + optical_search_wave override */
+    Gmnirb1Builder b(0xFEEDFACECAFEBABEull, "6f710eefeb64557308b4e72cf53841be4510c399");
+    Gmnirb1EntryInput nir_in{};
+    nir_in.name = of_sel.nir_entry_name;
+    nir_in.kind = Gmnirb1ShaderKind::ClassB_Fx;
+    nir_in.variant_key = of_sel.variant_key;
+    nir_in.workgroup_size[0] = 8u; nir_in.workgroup_size[1] = 8u; nir_in.workgroup_size[2] = 1u;
+    nir_in.flags = GMNIRB1_FLAG_REQUIRE_WAVE64;
+    nir_in.nir_bytes = {'N', 'I', 'R', 'F', 'S', 'R', '3', 1, 2, 3};
+    EXPECT(b.add_entry(nir_in) == Gmnirb1Status::Ok, "add ClassB_Fx NIR");
+
+    Gmnirb1EntryInput meta_in{};
+    meta_in.name = of_sel.meta_entry_name;
+    meta_in.kind = Gmnirb1ShaderKind::ClassB_FxMeta;
+    meta_in.variant_key = of_sel.variant_key;
+    meta_in.workgroup_size[0] = 8u; meta_in.workgroup_size[1] = 8u; meta_in.workgroup_size[2] = 1u;
+    meta_in.nir_bytes = meta_bytes;
+    EXPECT(b.add_entry(meta_in) == Gmnirb1Status::Ok, "add ClassB_FxMeta");
+
+    std::vector<uint8_t> blob;
+    EXPECT(b.finalize(blob) == Gmnirb1Status::Ok, "finalize fsr3 bundle");
+    EXPECT(!gmnirb1_contains_spirv_magic(blob.data(), blob.size()), "zero SPIR-V in fsr3 bundle");
+
+    Gmnirb1Bundle loaded;
+    EXPECT(loaded.load_from_bytes(blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load fsr3 bundle");
+
+    const uint32_t groups[3] = {120u, 68u, 1u};
+    NativeFsr3DispatchPlan plan{};
+    EXPECT(native_fsr3_plan_dispatch(loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 0u, plan),
+           "plan OF pass 4 wave64 default");
+    EXPECT(plan.required_subgroup_size == 64u && plan.nir_entry != nullptr &&
+           plan.layout.binding_count == 3u && plan.groups[0] == 120u, "plan wave64 fields");
+
+    /* optical_search_wave = 32 and 64 overrides on OpticalFlow pass 4 */
+    EXPECT(native_fsr3_plan_dispatch(loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 32u, plan),
+           "plan OF pass 4 wave32 override");
+    EXPECT(plan.required_subgroup_size == 32u, "optical_search_wave=32 honored");
+    EXPECT(native_fsr3_plan_dispatch(loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 64u, plan),
+           "plan OF pass 4 wave64 override");
+    EXPECT(plan.required_subgroup_size == 64u, "optical_search_wave=64 honored");
+
+    /* Fail-closed: conflicting WAVE32|WAVE64 flags & TOC/GMFL1 workgroup mismatch */
+    {
+        Gmnirb1Builder b_bad(0xFEEDFACECAFEBABEull, "6f710eefeb64");
+        Gmnirb1EntryInput bad_nir = nir_in;
+        bad_nir.flags = GMNIRB1_FLAG_REQUIRE_WAVE32 | GMNIRB1_FLAG_REQUIRE_WAVE64;
+        EXPECT(b_bad.add_entry(bad_nir) == Gmnirb1Status::Ok, "add conflicting flags nir");
+        EXPECT(b_bad.add_entry(meta_in) == Gmnirb1Status::Ok, "add meta for conflicting flags");
+        std::vector<uint8_t> bad_blob;
+        EXPECT(b_bad.finalize(bad_blob) == Gmnirb1Status::Ok, "finalize conflicting flags");
+        Gmnirb1Bundle bad_loaded;
+        EXPECT(bad_loaded.load_from_bytes(bad_blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load conflicting flags");
+        EXPECT(!native_fsr3_plan_dispatch(bad_loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 0u, plan),
+               "reject conflicting WAVE32|WAVE64 flags");
+
+        Gmnirb1Builder b_wg(0xFEEDFACECAFEBABEull, "6f710eefeb64");
+        Gmnirb1EntryInput wg_nir = nir_in;
+        wg_nir.workgroup_size[0] = 16u;
+        EXPECT(b_wg.add_entry(wg_nir) == Gmnirb1Status::Ok, "add mismatched wg nir");
+        EXPECT(b_wg.add_entry(meta_in) == Gmnirb1Status::Ok, "add meta for mismatched wg");
+        std::vector<uint8_t> wg_blob;
+        EXPECT(b_wg.finalize(wg_blob) == Gmnirb1Status::Ok, "finalize mismatched wg");
+        Gmnirb1Bundle wg_loaded;
+        EXPECT(wg_loaded.load_from_bytes(wg_blob, 0xFEEDFACECAFEBABEull) == Gmnirb1Status::Ok, "load mismatched wg");
+        EXPECT(!native_fsr3_plan_dispatch(wg_loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 0u, plan),
+               "reject TOC vs GMFL1 workgroup mismatch");
+    }
+
+    /* Reject zero groups & invalid optical_search_wave */
+    const uint32_t bad_groups[3] = {0u, 68u, 1u};
+    EXPECT(!native_fsr3_plan_dispatch(loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, bad_groups, 0u, plan),
+           "reject zero groups");
+    EXPECT(!native_fsr3_plan_dispatch(loaded, NativeFsr3Effect::OpticalFlow, 4u, 0x03u, groups, 16u, plan),
+           "reject invalid wave size");
+
+    ++g_pass;
+    std::printf("[PASS] test_fsr3_zero_spirv_layout_and_planner\n");
+}
+
 } // namespace
 
 int main() {
@@ -349,6 +485,7 @@ int main() {
     test_ai_wmma_recognizers_and_all_6_rdna4_skus();
     test_mtl4_tensor_allocator_and_indirect();
     test_fx_runner_planners();
+    test_fsr3_zero_spirv_layout_and_planner();
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

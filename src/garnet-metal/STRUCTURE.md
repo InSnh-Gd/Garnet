@@ -56,6 +56,7 @@ Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-nativ
 | `native/gm_native_ai_wmma.{h,cpp}` | Native MLX (`steel_gemm_fused_*`) and MPS Conv2D/GEMM WMMA recognizers, WindowServer/kill-switch policy (`GARNET_MLX_WMMA=0`), and fail-closed `64x64`/`128x128` dispatch planner across all 6 RDNA 4 SKUs. |
 | `native/gm_native_mtl4.{h,cpp}` | 272-byte `NativeTensorGpuDescriptor`, `NativeMtl4CommandAllocator`, `NativeMtl4ArgumentTable`, and `mtl4_indirect_threads` planner + CPU oracle. |
 | `native/gm_native_fx_runner.{h,cpp}` | Pure-native `garnet-fx` MLFG Wave32 WMMA (`f16`/`fp8`), spatial denoise, and temporal denoise planners over `GMNIRB1`. |
+| `native/gm_native_fsr3_layout.{h,cpp}` | Pure-native FSR 3.1.6 key selector, `GMFL1` reflection metadata codec (`ClassB_FxMeta`), and GFX12 compute dispatch planner (`optical_search_wave` policy) over `GMNIRB1`. |
 
 ## Objective-C ABI shell units (`garnet_*.m`)
 

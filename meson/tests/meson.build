@@ -719,6 +719,7 @@ native_m3_ai_fx_test = executable(
     '../../src/garnet-metal/native/gm_native_ai_wmma.cpp',
     '../../src/garnet-metal/native/gm_native_mtl4.cpp',
     '../../src/garnet-metal/native/gm_native_fx_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_fsr3_layout.cpp',
   ),
   include_directories: [inc_garnet_metal, inc_emu_rdna4],
   cpp_args: garnet_host_test_cpp_args,

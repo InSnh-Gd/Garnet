@@ -33,7 +33,7 @@ inline constexpr uint32_t kGmnirb1TocEntryBytes      = 128u;
 inline constexpr uint32_t kGmnirb1NameMaxBytes       = 64u;
 inline constexpr uint32_t kGmnirb1MesaCommitMaxBytes = 44u;
 inline constexpr uint64_t kGmnirb1MaxBundleBytes     = 128ull * 1024ull * 1024ull;
-inline constexpr uint32_t kGmnirb1MaxEntries         = 4096u;
+inline constexpr uint32_t kGmnirb1MaxEntries         = 8192u;
 
 enum class Gmnirb1ShaderKind : uint32_t {
     Unknown       = 0u,
@@ -41,6 +41,7 @@ enum class Gmnirb1ShaderKind : uint32_t {
     ClassB_AiWmma = 2u,
     ClassB_Fx     = 3u,
     ClassB_Mps    = 4u,
+    ClassB_FxMeta = 5u,
 };
 
 enum Gmnirb1EntryFlags : uint32_t {
@@ -50,6 +51,7 @@ enum Gmnirb1EntryFlags : uint32_t {
     GMNIRB1_FLAG_HAS_BIAS       = 1u << 2,
     GMNIRB1_FLAG_APPLY_RELU     = 1u << 3,
     GMNIRB1_FLAG_FP8_INPUT      = 1u << 4,
+    GMNIRB1_FLAG_REQUIRE_WAVE64 = 1u << 5,
 };
 
 enum class Gmnirb1Status : uint8_t {
