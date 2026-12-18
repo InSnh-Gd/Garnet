@@ -185,8 +185,23 @@ public:
                            uint64_t &out_code_va,
                            std::string &out_error);
 
-    /* Encode and submit a 3D graphics render pass directly on AMDGPU_HW_IP_GFX / ACD_RING_GFX. */
+    /* Encode and submit a 3D graphics render pass directly on AMDGPU_HW_IP_GFX / ACD_RING_GFX.
+     * `run_render_pass` is synchronous (submit_async + wait_seqno).
+     * `submit_async` returns a real hardware timeline ticket without blocking unless
+     * GARNET_NATIVE_SYNC_SUBMIT=1 is set. */
     NativeGfxSubmitResult run_render_pass(const NativeGfxRenderPassSpec &spec);
+    NativeGfxSubmitResult submit_async(const NativeGfxRenderPassSpec &spec, uint64_t &out_seq);
+
+    /* Wait for a previously submitted GFX timeline ticket (thread-safe). */
+    bool wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error);
+
+    /* Lock-free monotonic completed seqno query ('GRTL' / RO seqno page when mapped). */
+    uint64_t completed_seq() const;
+    bool has_timeline_ro_page() const;
+    const NativeTimelineRoPage *timeline_ro_page() const;
+    const NativeTimelineBackendOps &timeline_backend() const;
+    uint32_t in_flight_slots() const;
+    uint32_t ib_ring_capacity() const;
 
 private:
     struct Impl;

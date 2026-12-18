@@ -28,6 +28,8 @@ struct ListenerEntry {
 @implementation GarnetNativeEvent {
     uint64_t _eventID;
     gm::native::mtl::TimelineEventState _state;
+    gm::native::NativeTimelineEvent _kernelEvent;
+    std::mutex _kernelMutex;
     std::mutex _listenerMutex;
     std::unordered_map<uint64_t, ListenerEntry> _listeners;
 }
@@ -47,11 +49,85 @@ struct ListenerEntry {
     return self;
 }
 
+- (BOOL)gmBindKernelTimeline:(const gm::native::NativeTimelineBackendOps &)ops
+                      roPage:(nullable const gm::native::NativeTimelineRoPage *)roPage
+                       error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::mutex> lock(_kernelMutex);
+    if (_kernelEvent.is_valid()) {
+        if (roPage) {
+            _kernelEvent.set_ro_page(roPage);
+        }
+        return YES;
+    }
+    if (!ops.create || !ops.destroy || !ops.query || !ops.signal || !ops.wait) {
+        return NO;
+    }
+    const bool isShared = [self isKindOfClass:[GarnetNativeSharedEvent class]];
+    const uint64_t initVal = _state.value();
+    std::string err;
+    if (!_kernelEvent.create(ops, initVal, isShared, err)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"kernel timeline create failed: %s", err.c_str()]);
+        }
+        return NO;
+    }
+    if (roPage) {
+        _kernelEvent.set_ro_page(roPage);
+    }
+    return YES;
+}
+
+- (BOOL)gmHasKernelTimeline {
+    std::lock_guard<std::mutex> lock(_kernelMutex);
+    return _kernelEvent.is_valid() ? YES : NO;
+}
+
+- (nullable gm::native::NativeTimelineEvent *)gmKernelTimelineEvent {
+    std::lock_guard<std::mutex> lock(_kernelMutex);
+    return _kernelEvent.is_valid() ? &_kernelEvent : nullptr;
+}
+
+- (void)gmSyncFromKernelTimeline {
+    [self gmSyncFromKernelTimelineLive:NO];
+}
+
+- (void)gmSyncFromKernelTimelineLive:(BOOL)forceLiveQuery {
+    uint64_t observed = 0ull;
+    bool hasKernel = false;
+    bool poisoned = false;
+    {
+        std::lock_guard<std::mutex> lock(_kernelMutex);
+        if (_kernelEvent.is_valid()) {
+            hasKernel = true;
+            observed = _kernelEvent.completed_seq();
+            if (forceLiveQuery) {
+                uint64_t live = observed;
+                if (_kernelEvent.query_live(live, nullptr) && live > observed) {
+                    observed = live;
+                }
+            }
+            poisoned = _kernelEvent.is_poisoned();
+        }
+    }
+    if (!hasKernel) {
+        return;
+    }
+    if (poisoned) {
+        [self gmPoisonWithReason:@"kernel timeline poisoned"];
+        return;
+    }
+    std::vector<uint64_t> ready;
+    (void)_state.observe_external(observed, ready);
+    [self gmDispatchListenerIDs:ready value:observed];
+}
+
 - (uint64_t)gmEventID {
     return _eventID;
 }
 
 - (uint64_t)gmSignaledValue {
+    [self gmSyncFromKernelTimeline];
     return _state.value();
 }
 
@@ -85,6 +161,19 @@ struct ListenerEntry {
 }
 
 - (BOOL)gmSignalValue:(uint64_t)value error:(NSError * _Nullable * _Nullable)error {
+    {
+        std::lock_guard<std::mutex> lock(_kernelMutex);
+        if (_kernelEvent.is_valid()) {
+            std::string kerr;
+            if (!_kernelEvent.signal_cpu(value, kerr)) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"kernel timeline signal failed: %s", kerr.c_str()]);
+                }
+                return NO;
+            }
+        }
+    }
     std::vector<uint64_t> ready;
     std::string err;
     const auto st = _state.signal(value, ready, err);
@@ -103,6 +192,38 @@ struct ListenerEntry {
 - (gm::native::mtl::EventWaitResult)gmWaitForValue:(uint64_t)value
                                          timeoutMS:(uint64_t)timeoutMS
                                              error:(NSError * _Nullable * _Nullable)error {
+    gm::native::NativeTimelineEvent *ke = [self gmKernelTimelineEvent];
+    if (ke) {
+        const uint64_t timeoutNS = (timeoutMS > UINT64_MAX / 1000000ull)
+                                       ? gm::native::kTimelineTimeoutInfinite
+                                       : (timeoutMS * 1000000ull);
+        uint64_t observed = 0ull;
+        const auto ks = ke->wait(value, timeoutNS, &observed);
+        if (ks == gm::native::TimelineWaitStatus::Satisfied) {
+            std::vector<uint64_t> ready;
+            (void)_state.observe_external(observed >= value ? observed : value, ready);
+            [self gmDispatchListenerIDs:ready value:observed >= value ? observed : value];
+            return gm::native::mtl::EventWaitResult::Satisfied;
+        }
+        if (ks == gm::native::TimelineWaitStatus::DeviceLost) {
+            [self gmPoisonWithReason:@"kernel timeline device lost"];
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"kernel event poisoned before reaching %llu",
+                                                  static_cast<unsigned long long>(value)]);
+            }
+            return gm::native::mtl::EventWaitResult::Poisoned;
+        }
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"kernel event wait timeout waiting for %llu (observed %llu, timeout %llums)",
+                                              static_cast<unsigned long long>(value),
+                                              static_cast<unsigned long long>(observed),
+                                              static_cast<unsigned long long>(timeoutMS)]);
+        }
+        return gm::native::mtl::EventWaitResult::Timeout;
+    }
+
     uint64_t observed = 0ull;
     const auto res = _state.wait_until(value, timeoutMS, observed);
     if (res == gm::native::mtl::EventWaitResult::Poisoned) {

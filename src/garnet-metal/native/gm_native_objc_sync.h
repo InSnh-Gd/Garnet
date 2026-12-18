@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 
 #include "gm_native_mtl_heap_sync_state.h"
+#include "gm_native_sync.h"
 
 #include <cstdint>
 
@@ -37,6 +38,15 @@ __attribute__((visibility("hidden")))
                                          timeoutMS:(uint64_t)timeoutMS
                                              error:(NSError * _Nullable * _Nullable)error;
 - (void)gmPoisonWithReason:(NSString *)reason;
+
+/* Optional kernel 64-bit timeline syncobj + 'GRTL' RO page binding (hidden). */
+- (BOOL)gmBindKernelTimeline:(const gm::native::NativeTimelineBackendOps &)ops
+                      roPage:(nullable const gm::native::NativeTimelineRoPage *)roPage
+                       error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmHasKernelTimeline;
+- (nullable gm::native::NativeTimelineEvent *)gmKernelTimelineEvent;
+- (void)gmSyncFromKernelTimeline;
+- (void)gmSyncFromKernelTimelineLive:(BOOL)forceLiveQuery;
 
 @end
 

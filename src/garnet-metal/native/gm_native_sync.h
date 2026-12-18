@@ -4,26 +4,71 @@
  *
  * gm_native_sync.h - Pure-native 64-bit timeline synchronization for MTLEvent
  * and MTLSharedEvent over Garnet.kext / Mesa ac_darwin_sync
- * (RDNA4N_SEL_SUBMIT_TIMELINE / TIMELINE_QUERY / TIMELINE_WAIT) with a
- * lock-free monotonic cached satisfied-value fast-path.
+ * (RDNA4N_SEL_SUBMIT_TIMELINE / TIMELINE_QUERY / TIMELINE_WAIT),
+ * lock-free 'GRTL' RO timeline counter page (0x80000004), and bounded
+ * in-flight IB / staging ring reclamation helpers.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_SYNC_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_SYNC_H
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
+
+/* Per-session 4 KiB read-only shared timeline counter page ABI ('GRTL', 0x80000004). */
+#ifndef RDNA4N_MEM_TIMELINE_RO_PAGE
+#define RDNA4N_MEM_TIMELINE_RO_PAGE  0x80000004u
+#define RDNA4N_TIMELINE_RO_MAGIC     0x4752544Cu /* 'GRTL' */
+#define RDNA4N_TIMELINE_RO_VERSION   1u
+#define RDNA4N_TIMELINE_RO_MAX_SLOTS 252u
+
+struct rdna4n_timeline_ro_slot {
+    uint64_t value;      /* release-stored latest signaled timeline value */
+    uint64_t handle_gen; /* (uint64_t)handle | ((uint64_t)gen << 32); 0 = unbound */
+};
+static_assert(sizeof(rdna4n_timeline_ro_slot) == 16u, "rdna4n_timeline_ro_slot must be 16 B");
+
+struct rdna4n_timeline_ro_page {
+    uint32_t magic;      /* RDNA4N_TIMELINE_RO_MAGIC */
+    uint32_t version;    /* RDNA4N_TIMELINE_RO_VERSION */
+    uint32_t slot_count; /* RDNA4N_TIMELINE_RO_MAX_SLOTS (252) */
+    uint32_t reserved0;
+    uint64_t reserved[6];
+    rdna4n_timeline_ro_slot slots[RDNA4N_TIMELINE_RO_MAX_SLOTS];
+};
+#endif
+static_assert(sizeof(rdna4n_timeline_ro_page) == 4096u, "rdna4n_timeline_ro_page must be 4 KiB");
 
 namespace gm::native {
 
+inline constexpr uint32_t kMemTimelineRoPage        = RDNA4N_MEM_TIMELINE_RO_PAGE;
+inline constexpr uint32_t kMemBar2DoorbellDeny      = 0x80000002u;
 inline constexpr uint32_t kTimelineMaxDeps          = 8u;
 inline constexpr uint32_t kTimelineCreateSharedFlag = (1u << 0);
 inline constexpr uint32_t kTimelineStatePoisoned    = (1u << 0);
 inline constexpr uint32_t kTimelineStateShared      = (1u << 1);
 inline constexpr uint32_t kTimelineStateGpuPending  = (1u << 2);
 inline constexpr uint64_t kTimelineTimeoutInfinite  = 0xFFFFFFFFFFFFFFFFull;
+inline constexpr uint32_t kDefaultInFlightRingSlots = 8u;
+
+/*
+ * Kill-switch: GARNET_NATIVE_SYNC_SUBMIT=1 restores legacy synchronous submit+wait
+ * behavior for triage. Default (unset or "0") enables zero-blocking async submit.
+ */
+inline bool native_sync_submit_enabled(const char *env_override = nullptr) {
+    const char *val = env_override ? env_override : std::getenv("GARNET_NATIVE_SYNC_SUBMIT");
+    if (!val || val[0] == '\0') {
+        return false;
+    }
+    return std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0 ||
+           std::strcmp(val, "TRUE") == 0 || std::strcmp(val, "yes") == 0;
+}
 
 /* Matches struct rdna4n_timeline_dep wire layout (16 bytes). */
 struct NativeTimelineDep {
@@ -60,6 +105,7 @@ struct NativeTimelineStats {
     uint64_t wait_traps          = 0;
     uint64_t signal_traps        = 0;
     uint64_t fast_path_hits      = 0;
+    uint64_t ro_page_hits        = 0;
     uint64_t elided_submit_waits = 0;
 };
 
@@ -90,7 +136,48 @@ struct NativeTimelineBackendOps {
                            uint32_t num_signals,
                            uint64_t timeout_ns,
                            NativeTimelineSubmitOut *out) = nullptr;
+    /* Optional 'GRTL' (0x80000004) read-only shared timeline counter page mapping. */
+    int (*map_ro_page)(void *ctx, uint32_t mem_handle, void **out_addr, size_t *out_size) = nullptr;
+    int (*unmap_ro_page)(void *ctx, uint32_t mem_handle, void *addr) = nullptr;
     void *ctx = nullptr;
+};
+
+/*
+ * Lock-free reader for the per-session 4 KiB 'GRTL' read-only timeline page
+ * (RDNA4N_MEM_TIMELINE_RO_PAGE = 0x80000004). Uses the exact handle_gen -> value
+ * -> handle_gen acquire protocol so concurrent kernel slot recycling never tears.
+ */
+class NativeTimelineRoPage {
+public:
+    NativeTimelineRoPage() = default;
+    ~NativeTimelineRoPage();
+
+    NativeTimelineRoPage(const NativeTimelineRoPage &) = delete;
+    NativeTimelineRoPage &operator=(const NativeTimelineRoPage &) = delete;
+
+    /* Map and validate 'GRTL' via backend ops; unmaps immediately and returns false on error. */
+    bool attach(const NativeTimelineBackendOps &ops);
+
+    /* Attach an already-mapped borrowed page (caller retains ownership; detach does not unmap). */
+    bool attach_raw(const void *page_ptr, size_t page_size);
+
+    void detach();
+
+    bool is_attached() const { return page_.load(std::memory_order_acquire) != nullptr; }
+    uint32_t slot_count() const { return slot_count_.load(std::memory_order_acquire); }
+
+    /* Lock-free 64-bit monotonic read for timeline handle; returns false on miss/tear/detached. */
+    bool try_read(uint32_t handle, uint64_t &out_value) const;
+
+    /* Returns latest observed value for handle, or 0 if unavailable/unbound. */
+    uint64_t completed_seq(uint32_t handle) const;
+
+private:
+    std::atomic<const rdna4n_timeline_ro_page *> page_{nullptr};
+    std::atomic<uint32_t> slot_count_{0u};
+    bool owned_mapping_ = false;
+    int (*unmap_fn_)(void *, uint32_t, void *) = nullptr;
+    void *unmap_ctx_ = nullptr;
 };
 
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
@@ -132,9 +219,21 @@ public:
     /* Zero-trap cached watermark read (may lag behind GPU progress until queried). */
     uint64_t cached_value() const { return cached_observed_.load(std::memory_order_acquire); }
 
+    /* Attach an optional borrowed 'GRTL' RO timeline page for zero-syscall reads. */
+    void set_ro_page(const NativeTimelineRoPage *ro_page) {
+        ro_page_.store(ro_page, std::memory_order_release);
+    }
+
+    /*
+     * Lock-free 64-bit monotonic completed sequence read:
+     * - Reads the 'GRTL' RO timeline page with 0 syscalls when attached.
+     * - Monotonically advances cached_observed_ and returns the highest seen value.
+     */
+    uint64_t completed_seq() const;
+
     /*
      * Monotonic satisfied check:
-     * - Returns true immediately with 0 userclient traps when cached_observed_ >= target.
+     * - Returns true immediately with 0 userclient traps when cached_observed_ or 'GRTL' >= target.
      * - Otherwise traps once via TIMELINE_QUERY and monotonically advances cached_observed_.
      */
     bool is_satisfied(uint64_t target_value);
@@ -170,12 +269,244 @@ private:
     bool shared_                      = false;
     uint32_t handle_                  = 0;
     NativeTimelineBackendOps ops_     = {};
-    std::atomic<uint64_t> cached_observed_{0};
+    std::atomic<const NativeTimelineRoPage *> ro_page_{nullptr};
+    mutable std::atomic<uint64_t> cached_observed_{0};
     std::atomic<bool> poisoned_{false};
     std::atomic<uint64_t> query_traps_{0};
     std::atomic<uint64_t> wait_traps_{0};
     std::atomic<uint64_t> signal_traps_{0};
-    std::atomic<uint64_t> fast_path_hits_{0};
+    mutable std::atomic<uint64_t> fast_path_hits_{0};
+    mutable std::atomic<uint64_t> ro_page_hits_{0};
+};
+
+/*
+ * Bounded in-flight ring allocator for IB / stage-table / command slots.
+ * Guarantees a slot is never reused until its committed retire_seq completes
+ * on the GPU (is_complete(slot.retire_seq) == true).
+ */
+class NativeInFlightRing {
+public:
+    explicit NativeInFlightRing(uint32_t slot_count = kDefaultInFlightRingSlots) {
+        reset(slot_count);
+    }
+
+    void reset(uint32_t slot_count) {
+        slots_.assign(slot_count ? slot_count : 1u, Slot{});
+        cursor_ = 0u;
+        reclaim_count_ = 0ull;
+        backpressure_waits_ = 0ull;
+    }
+
+    uint32_t capacity() const { return static_cast<uint32_t>(slots_.size()); }
+
+    uint32_t in_flight_count() const {
+        uint32_t n = 0u;
+        for (const auto &s : slots_) {
+            if (s.in_use) ++n;
+        }
+        return n;
+    }
+
+    uint64_t reclaim_count() const { return reclaim_count_; }
+    uint64_t backpressure_waits() const { return backpressure_waits_; }
+
+    uint64_t slot_retire_seq(uint32_t slot) const {
+        return (slot < slots_.size()) ? slots_[slot].retire_seq : 0ull;
+    }
+
+    bool slot_in_use(uint32_t slot) const {
+        return (slot < slots_.size()) ? slots_[slot].in_use : false;
+    }
+
+    uint64_t oldest_in_flight_seq() const {
+        uint64_t oldest = 0ull;
+        for (const auto &s : slots_) {
+            if (s.in_use && s.retire_seq > 0ull) {
+                if (oldest == 0ull || s.retire_seq < oldest) {
+                    oldest = s.retire_seq;
+                }
+            }
+        }
+        return oldest;
+    }
+
+    template <typename CompleteFn>
+    uint32_t reclaim(CompleteFn &&is_complete) {
+        uint32_t reclaimed = 0u;
+        for (auto &s : slots_) {
+            if (s.in_use && s.retire_seq > 0ull && is_complete(s.retire_seq)) {
+                s.in_use = false;
+                s.retire_seq = 0ull;
+                ++reclaimed;
+                ++reclaim_count_;
+            }
+        }
+        return reclaimed;
+    }
+
+    template <typename CompleteFn>
+    bool try_acquire(CompleteFn &&is_complete, uint32_t &out_slot) {
+        const uint32_t cap = static_cast<uint32_t>(slots_.size());
+        if (cap == 0u) return false;
+        (void)reclaim(is_complete);
+        for (uint32_t i = 0u; i < cap; ++i) {
+            const uint32_t idx = (cursor_ + i) % cap;
+            if (!slots_[idx].in_use) {
+                slots_[idx].in_use = true;
+                slots_[idx].retire_seq = 0ull;
+                cursor_ = (idx + 1u) % cap;
+                out_slot = idx;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename CompleteFn, typename WaitOneFn>
+    bool acquire_with_backpressure(CompleteFn &&is_complete,
+                                   WaitOneFn &&wait_one,
+                                   uint64_t timeout_ns,
+                                   uint32_t &out_slot,
+                                   bool *out_waited = nullptr) {
+        if (out_waited) *out_waited = false;
+        if (try_acquire(is_complete, out_slot)) {
+            return true;
+        }
+        ++backpressure_waits_;
+        if (out_waited) *out_waited = true;
+
+        const auto deadline =
+            (timeout_ns == kTimelineTimeoutInfinite)
+                ? std::chrono::steady_clock::time_point::max()
+                : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns));
+
+        while (true) {
+            if (try_acquire(is_complete, out_slot)) {
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const uint64_t oldest = oldest_in_flight_seq();
+            if (oldest == 0ull) {
+                /* All slots are actively held uncommitted by CPU producers; cannot wait on GPU. */
+                return false;
+            }
+            const uint64_t rem_ns =
+                (timeout_ns == kTimelineTimeoutInfinite)
+                    ? kTimelineTimeoutInfinite
+                    : static_cast<uint64_t>(
+                          std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+            if (!wait_one(oldest, rem_ns)) {
+                /* Final reclaim check before failing closed. */
+                return try_acquire(is_complete, out_slot);
+            }
+        }
+    }
+
+    void commit(uint32_t slot, uint64_t retire_seq) {
+        if (slot < slots_.size() && slots_[slot].in_use) {
+            slots_[slot].retire_seq = retire_seq;
+        }
+    }
+
+    void abort(uint32_t slot) {
+        if (slot < slots_.size()) {
+            slots_[slot].in_use = false;
+            slots_[slot].retire_seq = 0ull;
+        }
+    }
+
+    template <typename CompleteFn, typename WaitOneFn>
+    bool drain_all(CompleteFn &&is_complete, WaitOneFn &&wait_one, uint64_t timeout_ns) {
+        const auto deadline =
+            (timeout_ns == kTimelineTimeoutInfinite)
+                ? std::chrono::steady_clock::time_point::max()
+                : (std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns));
+        while (true) {
+            (void)reclaim(is_complete);
+            const uint64_t oldest = oldest_in_flight_seq();
+            if (oldest == 0ull) {
+                return in_flight_count() == 0u;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const uint64_t rem_ns =
+                (timeout_ns == kTimelineTimeoutInfinite)
+                    ? kTimelineTimeoutInfinite
+                    : static_cast<uint64_t>(
+                          std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count());
+            if (!wait_one(oldest, rem_ns)) {
+                (void)reclaim(is_complete);
+                return oldest_in_flight_seq() == 0ull && in_flight_count() == 0u;
+            }
+        }
+    }
+
+private:
+    struct Slot {
+        uint64_t retire_seq = 0ull;
+        bool     in_use     = false;
+    };
+    std::vector<Slot> slots_;
+    uint32_t cursor_ = 0u;
+    uint64_t reclaim_count_ = 0ull;
+    uint64_t backpressure_waits_ = 0ull;
+};
+
+/*
+ * FIFO byte-range ring allocator for transient setBytes: / push-constant staging.
+ * Slices are reclaimed strictly in order after completed_seq >= slice.retire_seq.
+ */
+class NativeStagingRing {
+public:
+    struct Slice {
+        uint64_t offset     = 0ull;
+        uint64_t size       = 0ull;
+        uint64_t ticket_id  = 0ull;
+    };
+
+    NativeStagingRing() = default;
+    explicit NativeStagingRing(uint64_t capacity_bytes, uint64_t alignment = 256ull) {
+        reset(capacity_bytes, alignment);
+    }
+
+    void reset(uint64_t capacity_bytes, uint64_t alignment = 256ull);
+    uint64_t capacity() const { return capacity_; }
+    uint64_t used_bytes() const { return used_; }
+    size_t live_slices() const { return in_flight_.size(); }
+
+    /* Reclaim all head slices whose retire_seq > 0 && completed_seq >= retire_seq. */
+    uint32_t reclaim(uint64_t completed_seq);
+
+    /* Allocate an aligned slice; returns false when ring is full (caller falls back to standalone BO). */
+    bool try_alloc(uint64_t size_bytes, uint64_t completed_seq, Slice &out_slice);
+
+    /* Bind a slice (or ticket_id) to a real hardware retirement sequence number. */
+    void mark_submitted(uint64_t ticket_id, uint64_t retire_seq);
+
+    /* Cancel an uncommitted slice if recording/submit fails (only safe before GPU sees it). */
+    void cancel_uncommitted(uint64_t ticket_id);
+
+private:
+    struct Entry {
+        uint64_t offset     = 0ull;
+        uint64_t size       = 0ull;
+        uint64_t pad        = 0ull;
+        uint64_t ticket_id  = 0ull;
+        uint64_t retire_seq = 0ull; /* 0 = uncommitted (held by CPU encoder) */
+        bool     cancelled  = false;
+    };
+    uint64_t capacity_ = 0ull;
+    uint64_t align_ = 256ull;
+    uint64_t head_ = 0ull;
+    uint64_t tail_ = 0ull;
+    uint64_t used_ = 0ull;
+    uint64_t next_ticket_ = 1ull;
+    std::vector<Entry> in_flight_;
 };
 
 struct NativeTimelineSubmitWait {

@@ -35,13 +35,42 @@ namespace {
 
 constexpr uint64_t kPageBytes = 4096ull;
 [[maybe_unused]] constexpr uint64_t kCodeHeapBytes = 4ull * 1024ull * 1024ull;  /* 4 MiB executable VRAM code heap */
-[[maybe_unused]] constexpr uint64_t kIbBytes = 128ull * 1024ull;                /* 128 KiB compute IB */
+[[maybe_unused]] constexpr uint32_t kIbRingSlots = kDefaultInFlightRingSlots;   /* 8 in-flight IB + stage-table slots */
+[[maybe_unused]] constexpr uint64_t kIbSlotBytes = 128ull * 1024ull;            /* 128 KiB per compute/SDMA IB slot */
+[[maybe_unused]] constexpr uint64_t kIbBytes = kIbSlotBytes * kIbRingSlots;     /* 1 MiB total GTT IB ring */
 [[maybe_unused]] constexpr uint64_t kStageTableSlotStride = 512ull;             /* 416B table + 12B num_wg + pad */
 [[maybe_unused]] constexpr uint32_t kMaxStageTableSlots = 256u;
-[[maybe_unused]] constexpr uint64_t kStageTableBytes = kStageTableSlotStride * kMaxStageTableSlots;
+[[maybe_unused]] constexpr uint64_t kStageTableSliceBytes = kStageTableSlotStride * kMaxStageTableSlots;
+[[maybe_unused]] constexpr uint64_t kStageTableBytes = kStageTableSliceBytes * kIbRingSlots;
 [[maybe_unused]] constexpr uint32_t kNumWorkgroupsOffsetInSlot = 416u;
 constexpr uint32_t kCodeGuardBytes = 64u;
 [[maybe_unused]] constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h ACD_SEQ_RING_UMQ */
+[[maybe_unused]] constexpr uint64_t kSeqRingTagMask = (0x1Full << 59);
+[[maybe_unused]] constexpr uint64_t kShutdownDrainTimeoutNs = 2000000000ull;
+
+[[maybe_unused]] inline bool seqno_tag_ge(uint64_t retired, uint64_t target) {
+    if (retired == 0ull || target == 0ull) return false;
+    if ((retired & kSeqRingTagMask) != (target & kSeqRingTagMask)) return false;
+    return (retired & ~kSeqRingTagMask) >= (target & ~kSeqRingTagMask);
+}
+
+inline void advance_atomic_tagged_seq(std::atomic<uint64_t> &slot, uint64_t seq) {
+    if (seq == 0ull) return;
+    uint64_t cur = slot.load(std::memory_order_acquire);
+    while (true) {
+        if ((cur & kSeqRingTagMask) == (seq & kSeqRingTagMask) &&
+            (cur & ~kSeqRingTagMask) >= (seq & ~kSeqRingTagMask)) {
+            return;
+        }
+        if (slot.compare_exchange_weak(cur, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+extern "C" struct acd_kext *ac_drm_darwin_kext(struct ac_drm_device *dev, uint32_t *abi_minor);
+#endif
 
 inline uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1ull) & ~(a - 1ull);
@@ -115,6 +144,16 @@ struct NativeComputeRunner::Impl {
     bool glsl_types_held = false;
     struct radeon_info rad_info = {};
     nir_shader_compiler_options nir_opts = {};
+
+    enum class SlotKind : uint8_t { Compute = 0, Sdma = 1 };
+    NativeInFlightRing ib_ring{kIbRingSlots};
+    SlotKind slot_kinds[kIbRingSlots] = {};
+    std::atomic<uint64_t> last_retired_compute_seq{0ull};
+    std::atomic<uint64_t> last_retired_sdma_seq{0ull};
+    NativeTimelineBackendOps timeline_ops = {};
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    NativeTimelineRoPage tl_ro_page;
+#endif
 };
 
 NativeComputeRunner::NativeComputeRunner() : impl_(new Impl()) {}
@@ -346,6 +385,18 @@ bool NativeComputeRunner::init(std::string &out_error) {
     }
 
     cpu_full_fence();
+    impl_->ib_ring.reset(kIbRingSlots);
+    for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+        impl_->slot_kinds[i] = Impl::SlotKind::Compute;
+    }
+    impl_->last_retired_compute_seq.store(0ull, std::memory_order_release);
+    impl_->last_retired_sdma_seq.store(0ull, std::memory_order_release);
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
+        impl_->timeline_ops = make_darwin_timeline_backend(k);
+        (void)impl_->tl_ro_page.attach(impl_->timeline_ops);
+    }
+#endif
     initialized_ = true;
     return true;
 #endif
@@ -353,6 +404,35 @@ bool NativeComputeRunner::init(std::string &out_error) {
 
 void NativeComputeRunner::shutdown() {
 #ifdef HAVE_AMDGPU_DARWIN
+    if (initialized_ && impl_) {
+        std::string drain_err;
+        (void)impl_->ib_ring.drain_all(
+            [this](uint64_t seq) {
+                return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+            },
+            [this, &drain_err](uint64_t seq, uint64_t rem_ns) {
+                for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+                    if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                        return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                                   ? wait_sdma_seqno(seq, rem_ns, drain_err)
+                                   : wait_seqno(seq, rem_ns, drain_err);
+                    }
+                }
+                return wait_seqno(seq, rem_ns, drain_err);
+            },
+            kShutdownDrainTimeoutNs);
+    }
+#if defined(__APPLE__)
+    if (impl_) {
+        impl_->tl_ro_page.detach();
+    }
+#endif
+    if (impl_) {
+        impl_->timeline_ops = {};
+        impl_->ib_ring.reset(kIbRingSlots);
+        impl_->last_retired_compute_seq.store(0ull, std::memory_order_release);
+        impl_->last_retired_sdma_seq.store(0ull, std::memory_order_release);
+    }
     free_internal_bo(scratch_bo_);
     scratch_bytes_per_wave_ = 0;
     scratch_tmpring_size_ = 0;
@@ -1062,6 +1142,135 @@ bool NativeComputeRunner::compile_fsr3_nir(const uint8_t *nir_bytes,
 #endif
 }
 
+bool NativeComputeRunner::wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)seqno;
+    (void)timeout_ns;
+    out_error = "wait_seqno requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    if (seqno == 0ull || seqno_tag_ge(completed_seq(), seqno)) {
+        return true;
+    }
+    bool busy = false;
+    const int r = ac_drm_darwin_wait_seqno(impl_->drm_dev, seqno, timeout_ns, &busy);
+    if (r != 0 || busy) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "ac_drm_darwin_wait_seqno(seq=0x%llx) failed: r=%d busy=%d",
+                      (unsigned long long)seqno, r, busy ? 1 : 0);
+        out_error = msg;
+        return false;
+    }
+    advance_atomic_tagged_seq(impl_->last_retired_compute_seq, seqno);
+    cpu_full_fence();
+    return true;
+#endif
+}
+
+bool NativeComputeRunner::wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)seqno;
+    (void)timeout_ns;
+    out_error = "wait_sdma_seqno requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_ || !impl_->drm_dev) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    if (seqno == 0ull || seqno_tag_ge(completed_sdma_seq(), seqno)) {
+        return true;
+    }
+    uint32_t expired = 0u;
+    const int r = ac_drm_cs_query_fence_status(impl_->drm_dev, impl_->ctx_id, AMDGPU_HW_IP_DMA,
+                                               0u, 0u, seqno, timeout_ns, 0ull, &expired);
+    if (r != 0 || !expired) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "SDMA ac_drm_cs_query_fence_status(seq=0x%llx) failed: r=%d expired=%u",
+                      (unsigned long long)seqno, r, expired);
+        out_error = msg;
+        return false;
+    }
+    advance_atomic_tagged_seq(impl_->last_retired_sdma_seq, seqno);
+    cpu_full_fence();
+    return true;
+#endif
+}
+
+uint64_t NativeComputeRunner::completed_seq() const {
+    if (!impl_) return 0ull;
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    if (initialized_ && impl_->drm_dev) {
+        if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
+            if (acd_kext_has_seqno_ro_page(k)) {
+                const uint64_t peek = acd_kext_peek_retired(k, ACD_KEXT_RING_COMPUTE);
+                if (peek != 0ull) {
+                    const uint64_t cur = impl_->last_retired_compute_seq.load(std::memory_order_acquire);
+                    if ((cur & kSeqRingTagMask) == 0ull || (cur & kSeqRingTagMask) == (peek & kSeqRingTagMask)) {
+                        if ((peek & ~kSeqRingTagMask) > (cur & ~kSeqRingTagMask)) {
+                            return peek;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return impl_->last_retired_compute_seq.load(std::memory_order_acquire);
+}
+
+uint64_t NativeComputeRunner::completed_sdma_seq() const {
+    if (!impl_) return 0ull;
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    if (initialized_ && impl_->drm_dev) {
+        if (struct acd_kext *k = ac_drm_darwin_kext(impl_->drm_dev, nullptr)) {
+            if (acd_kext_has_seqno_ro_page(k)) {
+                const uint64_t peek = acd_kext_peek_retired(k, ACD_KEXT_RING_SDMA);
+                if (peek != 0ull && peek > impl_->last_retired_sdma_seq.load(std::memory_order_acquire)) {
+                    return peek;
+                }
+            }
+        }
+    }
+#endif
+    return impl_->last_retired_sdma_seq.load(std::memory_order_acquire);
+}
+
+bool NativeComputeRunner::has_timeline_ro_page() const {
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    return impl_ && impl_->tl_ro_page.is_attached();
+#else
+    return false;
+#endif
+}
+
+const NativeTimelineRoPage *NativeComputeRunner::timeline_ro_page() const {
+#if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
+    return (impl_ && impl_->tl_ro_page.is_attached()) ? &impl_->tl_ro_page : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+const NativeTimelineBackendOps &NativeComputeRunner::timeline_backend() const {
+    static const NativeTimelineBackendOps kEmpty{};
+    return impl_ ? impl_->timeline_ops : kEmpty;
+}
+
+uint32_t NativeComputeRunner::in_flight_slots() const {
+    return impl_ ? impl_->ib_ring.in_flight_count() : 0u;
+}
+
+uint32_t NativeComputeRunner::ib_ring_capacity() const {
+    return impl_ ? impl_->ib_ring.capacity() : 0u;
+}
+
 NativeSubmitResult NativeComputeRunner::run_dispatches(
     const std::vector<NativeDispatchSpec> &dispatches,
     uint64_t timeout_ns) {
@@ -1073,11 +1282,22 @@ NativeSubmitResult NativeComputeRunner::run_dispatches(
 NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
     const std::vector<NativeDispatchSpec> &dispatches,
     const NativeSubmitOptions &opts) {
+    NativeSubmitOptions sync_opts = opts;
+    sync_opts.force_sync_wait = true;
+    uint64_t seq = 0ull;
+    return run_dispatches_async(dispatches, sync_opts, seq);
+}
+
+NativeSubmitResult NativeComputeRunner::run_dispatches_async(
+    const std::vector<NativeDispatchSpec> &dispatches,
+    const NativeSubmitOptions &opts,
+    uint64_t &out_seq) {
+    out_seq = 0ull;
     NativeSubmitResult res;
 #ifndef HAVE_AMDGPU_DARWIN
     (void)dispatches;
     (void)opts;
-    res.error = "run_dispatches requires macOS build with HAVE_AMDGPU_DARWIN";
+    res.error = "run_dispatches_async requires macOS build with HAVE_AMDGPU_DARWIN";
     return res;
 #else
     if (!initialized_) {
@@ -1107,6 +1327,39 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
         }
     }
 
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, opts.timeout_ns, ring_slot)) {
+        res.error = "compute IB ring exhausted (backpressure timeout)";
+        return res;
+    }
+    struct SlotGuard {
+        NativeInFlightRing *ring = nullptr;
+        uint32_t slot = 0u;
+        bool active = true;
+        ~SlotGuard() { if (active && ring) ring->abort(slot); }
+    } slot_guard{&impl_->ib_ring, ring_slot, true};
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Compute;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    const uint64_t st_slot_off = static_cast<uint64_t>(ring_slot) * kStageTableSliceBytes;
+    auto *ib_slot_cpu = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
+    auto *st_slice_cpu = static_cast<uint8_t *>(stage_table_bo_.cpu) + st_slot_off;
+    const uint64_t st_slice_va = stage_table_bo_.gpu_va + st_slot_off;
+
     const bool hazard_enabled = (opts.hazard_track_override >= 0)
                                     ? (opts.hazard_track_override != 0)
                                     : gm_native_hazard_env_enabled(nullptr);
@@ -1115,8 +1368,9 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
                                         : gm_native_partial_tg_env_enabled(nullptr);
 
     gm_native_compute_ib_t ib;
-    if (!gm_native_ib_init(&ib, static_cast<uint32_t *>(ib_bo_.cpu),
-                           static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t)))) {
+    if (!gm_native_ib_init(&ib, ib_slot_cpu,
+                           static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t)))) {
+        impl_->ib_ring.abort(ring_slot);
         res.error = "gm_native_ib_init failed";
         return res;
     }
@@ -1124,6 +1378,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
     if (!opts.skip_start_barrier) {
         /* Invalidate GL2+L0 before first dispatch so CPU-populated MTYPE_NC buffers are fresh. */
         if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_HOST_VISIBLE)) {
+            impl_->ib_ring.abort(ring_slot);
             res.error = "IB start visibility barrier failed";
             return res;
         }
@@ -1132,6 +1387,7 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
     const uint64_t active_scratch_va = (max_scratch > 0u) ? scratch_bo_.gpu_va : 0ull;
     const uint32_t active_tmpring = (max_scratch > 0u) ? scratch_tmpring_size_ : 0u;
     if (!gm_native_ib_emit_preamble(&ib, active_scratch_va, active_tmpring)) {
+        impl_->ib_ring.abort(ring_slot);
         res.error = "gm_native_ib_emit_preamble failed";
         return res;
     }
@@ -1216,18 +1472,19 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
                 res.stage_table_reuses++;
             } else {
                 if (next_stage_slot >= kMaxStageTableSlots) {
+                    impl_->ib_ring.abort(ring_slot);
                     res.error = "stage binding table ring capacity exceeded";
                     return res;
                 }
-                auto *slot_cpu =
-                    static_cast<uint8_t *>(stage_table_bo_.cpu) + next_stage_slot * kStageTableSlotStride;
-                slot_va = stage_table_bo_.gpu_va + next_stage_slot * kStageTableSlotStride;
+                auto *slot_cpu = st_slice_cpu + next_stage_slot * kStageTableSlotStride;
+                slot_va = st_slice_va + next_stage_slot * kStageTableSlotStride;
                 if (!gm_native_build_stage_table(
                         slot_cpu,
                         spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
                         static_cast<uint32_t>(spec.buffer_vas.size()),
                         zero_page_bo_.gpu_va,
                         dt_plan.grid_dims)) {
+                    impl_->ib_ring.abort(ring_slot);
                     res.error = "gm_native_build_stage_table failed";
                     return res;
                 }
@@ -1322,44 +1579,65 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
     cpu_full_fence();
 
     struct rdna4n_cs_ib cs_ib = {};
-    cs_ib.va_start = ib_bo_.gpu_va;
+    cs_ib.va_start = ib_slot_va;
     cs_ib.ib_bytes = ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
     cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
     cs_ib.flags = 0u;
 
-    struct acd_cs_plan plan = {};
-    plan.ctx_id = impl_->ctx_id;
-    plan.ibs = &cs_ib;
-    plan.n_ibs = 1u;
-    plan.ring_mask = (1u << ACD_RING_COMPUTE);
-
     struct rdna4n_cs_timeline_out submit_out = {};
-    int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
-                                              nullptr, 0u, nullptr, 0u,
-                                              opts.timeout_ns, &submit_out);
-    if (r != 0) {
-        char msg[128];
-        std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline failed: %d", r);
-        res.error = msg;
-        return res;
+    if ((!opts.waits.empty() || !opts.signals.empty()) && impl_->timeline_ops.submit_timeline) {
+        NativeSubmitIb sub_ib = {};
+        sub_ib.va_start = cs_ib.va_start;
+        sub_ib.ib_bytes = cs_ib.ib_bytes;
+        sub_ib.ip_type = cs_ib.ip_type;
+        sub_ib.flags = cs_ib.flags;
+        NativeTimelineSubmitOut tl_out = {};
+        uint32_t elided = 0u;
+        std::string tl_err;
+        if (!submit_with_timelines(impl_->timeline_ops, impl_->ctx_id, &sub_ib, 1u,
+                                   opts.waits, opts.signals, opts.timeout_ns,
+                                   tl_out, &elided, tl_err)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.error = tl_err;
+            return res;
+        }
+        submit_out.seqno = tl_out.seqno;
+    } else {
+        struct acd_cs_plan plan = {};
+        plan.ctx_id = impl_->ctx_id;
+        plan.ibs = &cs_ib;
+        plan.n_ibs = 1u;
+        plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+        int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                                  nullptr, 0u, nullptr, 0u,
+                                                  opts.timeout_ns, &submit_out);
+        if (r != 0) {
+            impl_->ib_ring.abort(ring_slot);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline failed: %d", r);
+            res.error = msg;
+            return res;
+        }
     }
 
-    bool busy = false;
-    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, opts.timeout_ns, &busy);
-    if (r != 0 || busy) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg),
-                      "ac_drm_darwin_wait_seqno(seq=0x%llx) failed: r=%d busy=%d",
-                      (unsigned long long)submit_out.seqno, r, busy ? 1 : 0);
-        res.error = msg;
-        return res;
-    }
+    impl_->ib_ring.commit(ring_slot, submit_out.seqno);
+    slot_guard.active = false;
+    out_seq = submit_out.seqno;
 
-    cpu_full_fence();
+    const bool do_sync_wait = opts.force_sync_wait || native_sync_submit_enabled();
+    if (do_sync_wait) {
+        if (!wait_seqno(submit_out.seqno, opts.timeout_ns, res.error)) {
+            return res;
+        }
+        (void)impl_->ib_ring.reclaim(is_slot_complete);
+    }
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.is_sdma = false;
     res.seqno = submit_out.seqno;
+    res.ib_ring_slot = ring_slot;
     res.ib_dwords = ib.len_dw;
     res.dispatches_emitted = ib.dispatches_emitted;
     res.l0_barriers = ib.l0_barriers_emitted;
@@ -1377,11 +1655,31 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
 NativeSubmitResult NativeComputeRunner::run_sdma_copies(
     const std::vector<NativeSdmaCopySpec> &copies,
     uint64_t timeout_ns) {
+    uint64_t seq = 0ull;
+    NativeSubmitResult res = run_sdma_copies_async(copies, timeout_ns, seq);
+    if (!res.ok) {
+        return res;
+    }
+    if (!wait_sdma_seqno(seq, timeout_ns, res.error)) {
+        res.ok = false;
+        return res;
+    }
+    (void)impl_->ib_ring.reclaim([this](uint64_t s) {
+        return seqno_tag_ge(completed_seq(), s) || seqno_tag_ge(completed_sdma_seq(), s);
+    });
+    return res;
+}
+
+NativeSubmitResult NativeComputeRunner::run_sdma_copies_async(
+    const std::vector<NativeSdmaCopySpec> &copies,
+    uint64_t timeout_ns,
+    uint64_t &out_seq) {
+    out_seq = 0ull;
     NativeSubmitResult res;
 #ifndef HAVE_AMDGPU_DARWIN
     (void)copies;
     (void)timeout_ns;
-    res.error = "run_sdma_copies requires macOS build with HAVE_AMDGPU_DARWIN";
+    res.error = "run_sdma_copies_async requires macOS build with HAVE_AMDGPU_DARWIN";
     return res;
 #else
     if (!initialized_) {
@@ -1393,17 +1691,41 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies(
         return res;
     }
 
-    auto *ib_buf = static_cast<uint32_t *>(ib_bo_.cpu);
-    const uint32_t cap_dw = static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t));
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_sdma_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+        res.error = "SDMA IB ring exhausted (backpressure timeout)";
+        return res;
+    }
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Sdma;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    auto *ib_buf = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
+    const uint32_t cap_dw = static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t));
     uint32_t len_dw = 0u;
 
     /* Emit GFX12 SDMA v7.0 COPY_LINEAR packets (7 DW each, MALL_POLICY_NT) + end GCR_REQ. */
     for (const auto &c : copies) {
         if (len_dw + GM_NATIVE_SDMA7_COPY_LINEAR_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 8u > cap_dw) {
+            impl_->ib_ring.abort(ring_slot);
             res.error = "SDMA IB overflow";
             return res;
         }
         if (!gm_native_sdma7_build_copy_linear(&ib_buf[len_dw], c.src_va, c.dst_va, c.byte_count, false)) {
+            impl_->ib_ring.abort(ring_slot);
             res.error = "gm_native_sdma7_build_copy_linear rejected request";
             return res;
         }
@@ -1417,7 +1739,7 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies(
     cpu_full_fence();
 
     struct drm_amdgpu_cs_chunk_ib ib_data = {};
-    ib_data.va_start = ib_bo_.gpu_va;
+    ib_data.va_start = ib_slot_va;
     ib_data.ib_bytes = len_dw * static_cast<uint32_t>(sizeof(uint32_t));
     ib_data.ip_type = AMDGPU_HW_IP_DMA;
     ib_data.ip_instance = 0u;
@@ -1432,29 +1754,28 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies(
     uint64_t seqno = 0ull;
     int r = ac_drm_cs_submit_raw2(impl_->drm_dev, impl_->ctx_id, 0u, 1u, &chunk, &seqno);
     if (r != 0) {
+        impl_->ib_ring.abort(ring_slot);
         char msg[128];
         std::snprintf(msg, sizeof(msg), "SDMA ac_drm_cs_submit_raw2 failed: %d", r);
         res.error = msg;
         return res;
     }
 
-    uint32_t expired = 0u;
-    r = ac_drm_cs_query_fence_status(impl_->drm_dev, impl_->ctx_id, AMDGPU_HW_IP_DMA,
-                                     0u, 0u, seqno, timeout_ns, 0ull, &expired);
-    if (r != 0 || !expired) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg),
-                      "SDMA ac_drm_cs_query_fence_status(seq=0x%llx) failed: r=%d expired=%u",
-                      (unsigned long long)seqno, r, expired);
-        res.error = msg;
-        return res;
-    }
+    impl_->ib_ring.commit(ring_slot, seqno);
+    out_seq = seqno;
 
-    cpu_full_fence();
+    if (native_sync_submit_enabled()) {
+        if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
+            return res;
+        }
+        (void)impl_->ib_ring.reclaim(is_slot_complete);
+    }
 
     res.ok = true;
     res.used_umq = false;
+    res.is_sdma = true;
     res.seqno = seqno;
+    res.ib_ring_slot = ring_slot;
     res.ib_dwords = len_dw;
     res.dispatches_emitted = static_cast<uint32_t>(copies.size());
     return res;
@@ -1544,9 +1865,39 @@ NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
         return res;
     }
 
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, opts.timeout_ns, ring_slot)) {
+        res.error = "compute IB ring exhausted for meta buffer copy";
+        return res;
+    }
+    struct MetaSlotGuard {
+        NativeInFlightRing *ring = nullptr;
+        uint32_t slot = 0u;
+        bool active = true;
+        ~MetaSlotGuard() { if (active && ring) ring->abort(slot); }
+    } slot_guard{&impl_->ib_ring, ring_slot, true};
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Compute;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    auto *ib_slot_cpu = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
+
     gm_native_compute_ib_t ib;
-    if (!gm_native_ib_init(&ib, static_cast<uint32_t *>(ib_bo_.cpu),
-                           static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t)))) {
+    if (!gm_native_ib_init(&ib, ib_slot_cpu,
+                           static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t)))) {
         res.error = "gm_native_ib_init failed";
         return res;
     }
@@ -1615,7 +1966,7 @@ NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
     cpu_full_fence();
 
     struct rdna4n_cs_ib cs_ib = {};
-    cs_ib.va_start = ib_bo_.gpu_va;
+    cs_ib.va_start = ib_slot_va;
     cs_ib.ib_bytes = ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
     cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
 
@@ -1633,13 +1984,12 @@ NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
         res.error = "meta copy submit failed";
         return res;
     }
-    bool busy = false;
-    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, opts.timeout_ns, &busy);
-    if (r != 0 || busy) {
-        res.error = "meta copy wait failed";
+    impl_->ib_ring.commit(ring_slot, submit_out.seqno);
+    slot_guard.active = false;
+    if (!wait_seqno(submit_out.seqno, opts.timeout_ns, res.error)) {
         return res;
     }
-    cpu_full_fence();
+    (void)impl_->ib_ring.reclaim(is_slot_complete);
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
@@ -1679,7 +2029,35 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
         return res;
     }
 
-    auto *base_cpu = static_cast<uint32_t *>(ib_bo_.cpu);
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+        res.error = "compute IB ring exhausted for external IB";
+        return res;
+    }
+    struct ExtSlotGuard {
+        NativeInFlightRing *ring = nullptr;
+        uint32_t slot = 0u;
+        bool active = true;
+        ~ExtSlotGuard() { if (active && ring) ring->abort(slot); }
+    } slot_guard{&impl_->ib_ring, ring_slot, true};
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Compute;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    auto *base_cpu = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
     constexpr uint32_t kPreSlotDw = 64u; /* 256 bytes */
 
     /* IB 0: HOST_VISIBLE start barrier + GFX12 compute preamble, padded to 8 DW. */
@@ -1706,7 +2084,7 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     cpu_full_fence();
 
     struct rdna4n_cs_ib cs_ibs[3] = {};
-    cs_ibs[0].va_start = ib_bo_.gpu_va;
+    cs_ibs[0].va_start = ib_slot_va;
     cs_ibs[0].ib_bytes = pre_ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
     cs_ibs[0].ip_type = AMDGPU_HW_IP_COMPUTE;
 
@@ -1714,7 +2092,7 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
     cs_ibs[1].ib_bytes = child_ib_dwords * static_cast<uint32_t>(sizeof(uint32_t));
     cs_ibs[1].ip_type = AMDGPU_HW_IP_COMPUTE;
 
-    cs_ibs[2].va_start = ib_bo_.gpu_va + static_cast<uint64_t>(kPreSlotDw) * sizeof(uint32_t);
+    cs_ibs[2].va_start = ib_slot_va + static_cast<uint64_t>(kPreSlotDw) * sizeof(uint32_t);
     cs_ibs[2].ib_bytes = post_ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
     cs_ibs[2].ip_type = AMDGPU_HW_IP_COMPUTE;
 
@@ -1734,17 +2112,12 @@ NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
         res.error = msg;
         return res;
     }
-    bool busy = false;
-    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, timeout_ns, &busy);
-    if (r != 0 || busy) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg),
-                      "external IB wait(seq=0x%llx) failed: r=%d busy=%d",
-                      (unsigned long long)submit_out.seqno, r, busy ? 1 : 0);
-        res.error = msg;
+    impl_->ib_ring.commit(ring_slot, submit_out.seqno);
+    slot_guard.active = false;
+    if (!wait_seqno(submit_out.seqno, timeout_ns, res.error)) {
         return res;
     }
-    cpu_full_fence();
+    (void)impl_->ib_ring.reclaim(is_slot_complete);
 
     res.ok = true;
     res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;

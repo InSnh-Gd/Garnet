@@ -841,6 +841,20 @@ native_m5_apps_state_test = executable(
 )
 test('native-m5-apps-state', native_m5_apps_state_test, suite: ['host', 'metal', 'native'])
 
+native_w1_async_timeline_test = executable(
+  'garnet-native-w1-async-timeline-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_w1_async_timeline.cpp',
+    '../../src/garnet-metal/native/gm_native_sync.cpp',
+    '../../src/garnet-metal/native/gm_native_mtl_heap_sync_state.cpp',
+  ),
+  include_directories: [inc_garnet_metal],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_threads],
+)
+test('native-w1-async-timeline', native_w1_async_timeline_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

@@ -12,7 +12,9 @@
 #include "gm_native_blit_pure.h"
 #include "gm_native_compute_pure.h"
 #include "gm_native_hazard.h"
+#include "gm_native_sync.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -122,12 +124,17 @@ struct NativeSubmitOptions {
     int      partial_tg_override = -1;   /* -1 => GARNET_PARTIAL_TG env, 0 => decomp, 1 => variant */
     bool     skip_start_barrier = false; /* Skip initial host->GPU rinse for GPU-private loops */
     bool     skip_end_host_barrier = false; /* Use L0/CS flush instead of GL2_INV when no CPU readback */
+    bool     force_sync_wait = false;    /* Force synchronous wait (overrides async default) */
+    std::vector<NativeTimelineSubmitWait>   waits;
+    std::vector<NativeTimelineSubmitSignal> signals;
 };
 
 struct NativeSubmitResult {
     bool     ok = false;
     bool     used_umq = false;
+    bool     is_sdma = false;
     uint64_t seqno = 0;
+    uint32_t ib_ring_slot = 0u;
     uint32_t ib_dwords = 0;
     uint32_t dispatches_emitted = 0;
     uint32_t l0_barriers = 0;
@@ -235,12 +242,38 @@ public:
                           std::string &out_error);
 
     /* Execute a sequence of compute dispatches in a single IB using per-CB hazard
-     * tracking, dirty-state elision, and Stage Binding Table slot reuse. */
+     * tracking, dirty-state elision, and Stage Binding Table slot reuse.
+     * `run_dispatches` / `run_dispatches_ex` wait for completion (sync compat).
+     * `submit_async` / `run_dispatches_async` return immediately with a hardware
+     * timeline ticket unless GARNET_NATIVE_SYNC_SUBMIT=1 or opts.force_sync_wait. */
     NativeSubmitResult run_dispatches(const std::vector<NativeDispatchSpec> &dispatches,
                                       uint64_t timeout_ns = 5000000000ull);
 
     NativeSubmitResult run_dispatches_ex(const std::vector<NativeDispatchSpec> &dispatches,
                                          const NativeSubmitOptions &opts);
+
+    NativeSubmitResult run_dispatches_async(const std::vector<NativeDispatchSpec> &dispatches,
+                                            const NativeSubmitOptions &opts,
+                                            uint64_t &out_seq);
+
+    NativeSubmitResult submit_async(const std::vector<NativeDispatchSpec> &dispatches,
+                                    const NativeSubmitOptions &opts,
+                                    uint64_t &out_seq) {
+        return run_dispatches_async(dispatches, opts, out_seq);
+    }
+
+    /* Wait for a previously submitted compute/UMQ or SDMA timeline ticket (thread-safe). */
+    bool wait_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error);
+    bool wait_sdma_seqno(uint64_t seqno, uint64_t timeout_ns, std::string &out_error);
+
+    /* Lock-free monotonic completed seqno queries ('GRTL' / RO seqno page if mapped). */
+    uint64_t completed_seq() const;
+    uint64_t completed_sdma_seq() const;
+    bool has_timeline_ro_page() const;
+    const NativeTimelineRoPage *timeline_ro_page() const;
+    const NativeTimelineBackendOps &timeline_backend() const;
+    uint32_t in_flight_slots() const;
+    uint32_t ib_ring_capacity() const;
 
     /* Execute a sequence of linear VRAM/GTT buffer copies via GFX12 SDMA v7.0
      * COPY_LINEAR (gm_native_sdma7_build_copy_linear) directly on ACD_RING_SDMA. */
@@ -251,6 +284,9 @@ public:
     };
     NativeSubmitResult run_sdma_copies(const std::vector<NativeSdmaCopySpec> &copies,
                                        uint64_t timeout_ns = 5000000000ull);
+    NativeSubmitResult run_sdma_copies_async(const std::vector<NativeSdmaCopySpec> &copies,
+                                             uint64_t timeout_ns,
+                                             uint64_t &out_seq);
 
     /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */

@@ -3,7 +3,8 @@
  * Copyright (c) 2026 Garnet Contributors.
  *
  * gm_native_sync.cpp - Pure-native 64-bit timeline synchronization with
- * lock-free monotonic satisfied-value caching and macOS ac_darwin backend.
+ * lock-free 'GRTL' RO timeline page reads (0x80000004), monotonic
+ * satisfied-value caching, ring allocators, and macOS ac_darwin backend.
  */
 #include "gm_native_sync.h"
 
@@ -13,13 +14,118 @@
 
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
 #include "amd/common/darwin/ac_darwin_kext.h"
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
 #endif
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace gm::native {
+
+/* ---- NativeTimelineRoPage ---- */
+
+NativeTimelineRoPage::~NativeTimelineRoPage() {
+    detach();
+}
+
+bool NativeTimelineRoPage::attach(const NativeTimelineBackendOps &ops) {
+    detach();
+    if (!ops.map_ro_page) {
+        return false;
+    }
+    /* Zero-trust guard: only allow the read-only 'GRTL' timeline handle (never BAR2 Page 0). */
+    if (kMemTimelineRoPage == kMemBar2DoorbellDeny) {
+        return false;
+    }
+    void *addr = nullptr;
+    size_t sz = 0u;
+    const int r = ops.map_ro_page(ops.ctx, kMemTimelineRoPage, &addr, &sz);
+    if (r != 0 || !addr || sz != sizeof(rdna4n_timeline_ro_page)) {
+        if (addr && ops.unmap_ro_page) {
+            (void)ops.unmap_ro_page(ops.ctx, kMemTimelineRoPage, addr);
+        }
+        return false;
+    }
+
+    const auto *pg = static_cast<const rdna4n_timeline_ro_page *>(addr);
+    const uint32_t magic = __atomic_load_n(&pg->magic, __ATOMIC_ACQUIRE);
+    const uint32_t version = __atomic_load_n(&pg->version, __ATOMIC_ACQUIRE);
+    const uint32_t sc = __atomic_load_n(&pg->slot_count, __ATOMIC_ACQUIRE);
+    if (magic != RDNA4N_TIMELINE_RO_MAGIC || version != RDNA4N_TIMELINE_RO_VERSION ||
+        sc == 0u || sc > RDNA4N_TIMELINE_RO_MAX_SLOTS) {
+        if (ops.unmap_ro_page) {
+            (void)ops.unmap_ro_page(ops.ctx, kMemTimelineRoPage, addr);
+        }
+        return false;
+    }
+
+    slot_count_.store(sc, std::memory_order_release);
+    owned_mapping_ = true;
+    unmap_fn_ = ops.unmap_ro_page;
+    unmap_ctx_ = ops.ctx;
+    page_.store(pg, std::memory_order_release);
+    return true;
+}
+
+bool NativeTimelineRoPage::attach_raw(const void *page_ptr, size_t page_size) {
+    detach();
+    if (!page_ptr || page_size != sizeof(rdna4n_timeline_ro_page)) {
+        return false;
+    }
+    const auto *pg = static_cast<const rdna4n_timeline_ro_page *>(page_ptr);
+    const uint32_t magic = __atomic_load_n(&pg->magic, __ATOMIC_ACQUIRE);
+    const uint32_t version = __atomic_load_n(&pg->version, __ATOMIC_ACQUIRE);
+    const uint32_t sc = __atomic_load_n(&pg->slot_count, __ATOMIC_ACQUIRE);
+    if (magic != RDNA4N_TIMELINE_RO_MAGIC || version != RDNA4N_TIMELINE_RO_VERSION ||
+        sc == 0u || sc > RDNA4N_TIMELINE_RO_MAX_SLOTS) {
+        return false;
+    }
+    slot_count_.store(sc, std::memory_order_release);
+    owned_mapping_ = false;
+    unmap_fn_ = nullptr;
+    unmap_ctx_ = nullptr;
+    page_.store(pg, std::memory_order_release);
+    return true;
+}
+
+void NativeTimelineRoPage::detach() {
+    const rdna4n_timeline_ro_page *pg = page_.exchange(nullptr, std::memory_order_acq_rel);
+    slot_count_.store(0u, std::memory_order_release);
+    if (pg && owned_mapping_ && unmap_fn_) {
+        (void)unmap_fn_(unmap_ctx_, kMemTimelineRoPage, const_cast<rdna4n_timeline_ro_page *>(pg));
+    }
+    owned_mapping_ = false;
+    unmap_fn_ = nullptr;
+    unmap_ctx_ = nullptr;
+}
+
+bool NativeTimelineRoPage::try_read(uint32_t handle, uint64_t &out_value) const {
+    const rdna4n_timeline_ro_page *pg = page_.load(std::memory_order_acquire);
+    const uint32_t sc = slot_count_.load(std::memory_order_acquire);
+    if (!pg || handle == 0u || handle > sc) {
+        return false;
+    }
+    const rdna4n_timeline_ro_slot *slot = &pg->slots[handle - 1u];
+    const uint64_t g1 = __atomic_load_n(&slot->handle_gen, __ATOMIC_ACQUIRE);
+    if (g1 == 0ull || static_cast<uint32_t>(g1) != handle) {
+        return false;
+    }
+    const uint64_t v = __atomic_load_n(&slot->value, __ATOMIC_ACQUIRE);
+    const uint64_t g2 = __atomic_load_n(&slot->handle_gen, __ATOMIC_ACQUIRE);
+    if (g1 != g2) {
+        return false;
+    }
+    out_value = v;
+    return true;
+}
+
+uint64_t NativeTimelineRoPage::completed_seq(uint32_t handle) const {
+    uint64_t v = 0ull;
+    return try_read(handle, v) ? v : 0ull;
+}
 
 #if defined(__APPLE__) && defined(HAVE_AMDGPU_DARWIN)
 namespace {
@@ -121,6 +227,47 @@ int darwin_tl_submit(void *ctx,
     return r;
 }
 
+int darwin_tl_map_ro_page(void *ctx, uint32_t mem_handle, void **out_addr, size_t *out_size) {
+    if (!ctx || !out_addr || !out_size || mem_handle != kMemTimelineRoPage) {
+        return -EINVAL;
+    }
+    uint32_t raw_conn = 0u;
+    int r = acd_kext_get_conn(static_cast<struct acd_kext *>(ctx), &raw_conn);
+    if (r != 0 || raw_conn == 0u) {
+        return r ? r : -ENODEV;
+    }
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t sz = 0;
+    kern_return_t kr = IOConnectMapMemory64(static_cast<io_connect_t>(raw_conn),
+                                            mem_handle,
+                                            mach_task_self(),
+                                            &addr,
+                                            &sz,
+                                            kIOMapAnywhere | kIOMapReadOnly);
+    if (kr != kIOReturnSuccess) {
+        return acd_kr_to_errno(mem_handle, kr);
+    }
+    *out_addr = reinterpret_cast<void *>(static_cast<uintptr_t>(addr));
+    *out_size = static_cast<size_t>(sz);
+    return 0;
+}
+
+int darwin_tl_unmap_ro_page(void *ctx, uint32_t mem_handle, void *addr) {
+    if (!ctx || !addr || mem_handle != kMemTimelineRoPage) {
+        return -EINVAL;
+    }
+    uint32_t raw_conn = 0u;
+    int r = acd_kext_get_conn(static_cast<struct acd_kext *>(ctx), &raw_conn);
+    if (r != 0 || raw_conn == 0u) {
+        return r ? r : -ENODEV;
+    }
+    kern_return_t kr = IOConnectUnmapMemory64(static_cast<io_connect_t>(raw_conn),
+                                              mem_handle,
+                                              mach_task_self(),
+                                              static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(addr)));
+    return (kr == kIOReturnSuccess) ? 0 : acd_kr_to_errno(mem_handle, kr);
+}
+
 } // namespace
 
 NativeTimelineBackendOps make_darwin_timeline_backend(void *acd_kext_ptr) {
@@ -133,6 +280,8 @@ NativeTimelineBackendOps make_darwin_timeline_backend(void *acd_kext_ptr) {
     ops.export_token = darwin_tl_export;
     ops.import_token = darwin_tl_import;
     ops.submit_timeline = darwin_tl_submit;
+    ops.map_ro_page = darwin_tl_map_ro_page;
+    ops.unmap_ro_page = darwin_tl_unmap_ro_page;
     ops.ctx = acd_kext_ptr;
     return ops;
 }
@@ -215,6 +364,7 @@ bool NativeTimelineEvent::import_shared(NativeTimelineBackendOps ops,
     wait_traps_.store(0u, std::memory_order_relaxed);
     signal_traps_.store(0u, std::memory_order_relaxed);
     fast_path_hits_.store(0u, std::memory_order_relaxed);
+    ro_page_hits_.store(0u, std::memory_order_relaxed);
     return true;
 }
 
@@ -227,12 +377,39 @@ void NativeTimelineEvent::destroy() {
     handle_ = 0u;
     poisoned_.store(false, std::memory_order_release);
     cached_observed_.store(0ull, std::memory_order_release);
+    ro_page_.store(nullptr, std::memory_order_release);
+}
+
+uint64_t NativeTimelineEvent::completed_seq() const {
+    uint64_t cur = cached_observed_.load(std::memory_order_acquire);
+    if (!valid_) {
+        return cur;
+    }
+    const NativeTimelineRoPage *ro = ro_page_.load(std::memory_order_acquire);
+    if (ro) {
+        uint64_t ro_val = 0ull;
+        if (ro->try_read(handle_, ro_val)) {
+            ro_page_hits_.fetch_add(1u, std::memory_order_relaxed);
+            while (ro_val > cur) {
+                if (cached_observed_.compare_exchange_weak(
+                        cur, ro_val, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    cur = ro_val;
+                    break;
+                }
+            }
+        }
+    }
+    return cur;
 }
 
 bool NativeTimelineEvent::is_satisfied(uint64_t target_value) {
     if (!valid_)
         return false;
     if (cached_observed_.load(std::memory_order_acquire) >= target_value) {
+        fast_path_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+    if (completed_seq() >= target_value) {
         fast_path_hits_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
@@ -313,6 +490,13 @@ TimelineWaitStatus NativeTimelineEvent::wait(uint64_t target_value,
             *out_observed = cached;
         return TimelineWaitStatus::Satisfied;
     }
+    const uint64_t ro_seq = completed_seq();
+    if (ro_seq >= target_value) {
+        fast_path_hits_.fetch_add(1u, std::memory_order_relaxed);
+        if (out_observed)
+            *out_observed = ro_seq;
+        return TimelineWaitStatus::Satisfied;
+    }
 
     if (poisoned_.load(std::memory_order_acquire)) {
         if (out_observed)
@@ -379,7 +563,124 @@ NativeTimelineStats NativeTimelineEvent::stats() const {
     s.wait_traps = wait_traps_.load(std::memory_order_relaxed);
     s.signal_traps = signal_traps_.load(std::memory_order_relaxed);
     s.fast_path_hits = fast_path_hits_.load(std::memory_order_relaxed);
+    s.ro_page_hits = ro_page_hits_.load(std::memory_order_relaxed);
     return s;
+}
+
+/* ---- NativeStagingRing ---- */
+
+void NativeStagingRing::reset(uint64_t capacity_bytes, uint64_t alignment) {
+    capacity_ = capacity_bytes;
+    align_ = (alignment > 1u && (alignment & (alignment - 1u)) == 0u) ? alignment : 256ull;
+    head_ = 0ull;
+    tail_ = 0ull;
+    used_ = 0ull;
+    next_ticket_ = 1ull;
+    in_flight_.clear();
+}
+
+uint32_t NativeStagingRing::reclaim(uint64_t completed_seq) {
+    uint32_t reclaimed = 0u;
+    size_t pop_count = 0u;
+    while (pop_count < in_flight_.size()) {
+        const Entry &e = in_flight_[pop_count];
+        const bool retired = e.cancelled || (e.retire_seq > 0ull && completed_seq >= e.retire_seq);
+        if (!retired) {
+            break;
+        }
+        const uint64_t total = e.size + e.pad;
+        used_ = (total <= used_) ? (used_ - total) : 0ull;
+        tail_ = capacity_ ? ((e.offset + e.size) % capacity_) : 0ull;
+        ++pop_count;
+        ++reclaimed;
+    }
+    if (pop_count > 0u) {
+        in_flight_.erase(in_flight_.begin(), in_flight_.begin() + static_cast<ptrdiff_t>(pop_count));
+    }
+    if (in_flight_.empty()) {
+        head_ = 0ull;
+        tail_ = 0ull;
+        used_ = 0ull;
+    }
+    return reclaimed;
+}
+
+bool NativeStagingRing::try_alloc(uint64_t size_bytes, uint64_t completed_seq, Slice &out_slice) {
+    out_slice = {};
+    if (capacity_ == 0ull || size_bytes == 0ull) {
+        return false;
+    }
+    (void)reclaim(completed_seq);
+
+    const uint64_t mask = align_ - 1ull;
+    if (size_bytes > UINT64_MAX - mask) {
+        return false;
+    }
+    const uint64_t aligned_sz = (size_bytes + mask) & ~mask;
+    if (aligned_sz > capacity_) {
+        return false;
+    }
+
+    uint64_t offset = (head_ + mask) & ~mask;
+    uint64_t pad = offset - head_;
+    if (offset + aligned_sz > capacity_) {
+        /* Wrap cleanly to offset 0; charge trailing unused tail bytes as pad. */
+        pad = capacity_ - head_;
+        offset = 0ull;
+    }
+
+    const uint64_t need = aligned_sz + pad;
+    if (used_ + need > capacity_) {
+        return false;
+    }
+    if (!in_flight_.empty() && offset == 0ull && pad == (capacity_ - head_)) {
+        const Entry &oldest = in_flight_.front();
+        if (aligned_sz > oldest.offset) {
+            return false;
+        }
+    }
+
+    const uint64_t tid = next_ticket_++;
+    Entry e{};
+    e.offset = offset;
+    e.size = aligned_sz;
+    e.pad = pad;
+    e.ticket_id = tid;
+    e.retire_seq = 0ull;
+    e.cancelled = false;
+    in_flight_.push_back(e);
+
+    head_ = (offset + aligned_sz) % capacity_;
+    used_ += need;
+
+    out_slice.offset = offset;
+    out_slice.size = aligned_sz;
+    out_slice.ticket_id = tid;
+    return true;
+}
+
+void NativeStagingRing::mark_submitted(uint64_t ticket_id, uint64_t retire_seq) {
+    if (ticket_id == 0ull || retire_seq == 0ull) {
+        return;
+    }
+    for (auto &e : in_flight_) {
+        if (e.ticket_id == ticket_id) {
+            e.retire_seq = retire_seq;
+            return;
+        }
+    }
+}
+
+void NativeStagingRing::cancel_uncommitted(uint64_t ticket_id) {
+    if (ticket_id == 0ull) {
+        return;
+    }
+    for (auto &e : in_flight_) {
+        if (e.ticket_id == ticket_id && e.retire_seq == 0ull) {
+            e.cancelled = true;
+            return;
+        }
+    }
 }
 
 /* ---- Timeline Submission Helper ---- */
@@ -418,8 +719,8 @@ bool submit_with_timelines(const NativeTimelineBackendOps &ops,
             out_error = "submit wait references poisoned timeline event";
             return false;
         }
-        /* Monotonic fast-path: skip kernel wait dep when target is already satisfied. */
-        if (w.event->cached_value() >= w.value) {
+        /* Monotonic fast-path: check cache + 'GRTL' RO timeline page with zero traps. */
+        if (w.event->completed_seq() >= w.value) {
             ++elided;
             continue;
         }
