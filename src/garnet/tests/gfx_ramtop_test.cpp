@@ -51,13 +51,17 @@ struct EfiMapBuilder {
 
 void test_map_addr_and_page_refuse(Suite &s) {
     s.check(rdna4_rt_map_addr_ok(0x100000ull, 4096u) == 1, "low DRAM map addr allowed");
+    s.check(rdna4_rt_map_addr_ok(0xCE000000ull, 4096u) == 1, "Ryzen/AM4 TOLUD DRAM map addr (0xCE000000) allowed");
     s.check(rdna4_rt_map_addr_ok(0ull, 4096u) == 0, "null map addr refused");
     s.check(rdna4_rt_map_addr_ok(0x100004ull, 4096u) == 0, "unaligned map addr refused");
-    s.check(rdna4_rt_map_addr_ok(RDNA4_RT_HOLE_LO, 4096u) == 0, "PCI hole map addr refused");
+    s.check(rdna4_rt_map_addr_ok(RDNA4_RT_FIXED_MMIO_LO, 4096u) == 0, "fixed platform MMIO map addr refused");
+    s.check(rdna4_rt_map_addr_ok(RDNA4_RT_FIXED_MMIO_LO - RDNA4_RT_PAGE, 8192u) == 0,
+            "map addr crossing into fixed platform MMIO refused");
 
     const uint64_t top = 0x840000000ull;
     s.check(rdna4_rt_refuse(0x10000000ull, top) == RDNA4_RT_ACCEPT, "low RAM page accepted");
-    s.check(rdna4_rt_refuse(RDNA4_RT_HOLE_LO, top) == RDNA4_RT_REFUSE_HOLE, "32-bit PCI hole refused");
+    s.check(rdna4_rt_refuse(0xA0000000ull, top) == RDNA4_RT_ACCEPT, "fallback accepts 0xA0000000 DRAM below TOLUD");
+    s.check(rdna4_rt_refuse(RDNA4_RT_FIXED_MMIO_LO, top) == RDNA4_RT_REFUSE_HOLE, "fixed x86 MMIO [0xFEC00000..4G) refused");
     s.check(rdna4_rt_refuse(top - RDNA4_RT_PAGE, top) == RDNA4_RT_ACCEPT, "top-1 page accepted");
     s.check(rdna4_rt_refuse(top, top) == RDNA4_RT_REFUSE_TOP, "page at ramTop refused");
 }
@@ -144,6 +148,63 @@ void test_high_ram_and_per_desc_bounds(Suite &s) {
             "page at 44-bit DMA ceiling refused");
 }
 
+void test_ryzen_am4_high_tolud(Suite &s) {
+    // 1. Ryzen/AM4 32 GiB EFI map with TOLUD = 0xD0000000 (3.25 GiB below 4 GiB)
+    //    Low DRAM: [0x0 .. 0xD0000000), PCIe MMIO: [0xE0000000 .. 0x100000000),
+    //    High DRAM: [0x100000000 .. 0x830000000) (28.75 GiB)
+    EfiMapBuilder mbD0;
+    mbD0.add(RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, 0xD0000000ull / RDNA4_RT_PAGE);
+    mbD0.add(RDNA4_RT_EFI_MMIO, 0xE0000000ull, 0x20000000ull / RDNA4_RT_PAGE);
+    mbD0.add(RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, (0x800000000ull - 0xD0000000ull) / RDNA4_RT_PAGE);
+
+    rdna4_rt_map mapD0{mbD0.buf.data(), mbD0.buf.size(), EfiMapBuilder::kDescSize, 32ull << 30, 0ull};
+    rdna4_rt_res resD0{};
+    s.check(rdna4_rt_eval(&mapD0, &resD0) == RDNA4_RT_OK, "Ryzen/AM4 32 GiB TOLUD=0xD0000000 EFI map succeeds");
+    s.check(rdna4_rt_range_in_ram(&resD0, 0xA0000000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xD0000000 accepts 0xA0000000 EFI DRAM");
+    s.check(rdna4_rt_range_in_ram(&resD0, 0xCFFF0000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xD0000000 accepts 0xCFFF0000 EFI DRAM");
+    s.check(rdna4_rt_range_in_ram(&resD0, 0xD0000000ull, RDNA4_RT_PAGE) == 0,
+            "TOLUD=0xD0000000 refuses 0xD0000000 outside EFI RAM");
+    s.check(rdna4_rt_range_in_ram(&resD0, 0xE0000000ull, RDNA4_RT_PAGE) == 0,
+            "TOLUD=0xD0000000 refuses 0xE0000000 MMIO");
+    s.check(rdna4_rt_range_in_ram(&resD0, RDNA4_RT_FIXED_MMIO_LO, RDNA4_RT_PAGE) == 0,
+            "TOLUD=0xD0000000 refuses 0xFEC00000 fixed MMIO");
+    s.check(rdna4_rt_range_in_ram(&resD0, 0x100000000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xD0000000 accepts 4 GiB high DRAM");
+    s.check(rdna4_rt_map_addr_ok(0xCE000000ull, 4096u) == 1,
+            "bootArgs->MemoryMap at 0xCE000000 accepted");
+
+    // 2. Ryzen/AM4 32 GiB EFI map with TOLUD = 0xE0000000 (3.5 GiB below 4 GiB)
+    EfiMapBuilder mbE0;
+    mbE0.add(RDNA4_RT_EFI_CONVENTIONAL, 0x00000000ull, 0xE0000000ull / RDNA4_RT_PAGE);
+    mbE0.add(RDNA4_RT_EFI_MMIO, 0xE0000000ull, 0x20000000ull / RDNA4_RT_PAGE);
+    mbE0.add(RDNA4_RT_EFI_CONVENTIONAL, 0x100000000ull, (0x800000000ull - 0xE0000000ull) / RDNA4_RT_PAGE);
+
+    rdna4_rt_map mapE0{mbE0.buf.data(), mbE0.buf.size(), EfiMapBuilder::kDescSize, 32ull << 30, 0ull};
+    rdna4_rt_res resE0{};
+    s.check(rdna4_rt_eval(&mapE0, &resE0) == RDNA4_RT_OK, "Ryzen/AM4 32 GiB TOLUD=0xE0000000 EFI map succeeds");
+    s.check(rdna4_rt_range_in_ram(&resE0, 0xA0000000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xE0000000 accepts 0xA0000000 EFI DRAM");
+    s.check(rdna4_rt_range_in_ram(&resE0, 0xCFFF0000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xE0000000 accepts 0xCFFF0000 EFI DRAM");
+    s.check(rdna4_rt_range_in_ram(&resE0, 0xDFFF0000ull, RDNA4_RT_PAGE) == 1,
+            "TOLUD=0xE0000000 accepts 0xDFFF0000 EFI DRAM");
+    s.check(rdna4_rt_range_in_ram(&resE0, 0xE0000000ull, RDNA4_RT_PAGE) == 0,
+            "TOLUD=0xE0000000 refuses 0xE0000000 MMIO");
+    s.check(rdna4_rt_range_in_ram(&resE0, RDNA4_RT_FIXED_MMIO_LO, RDNA4_RT_PAGE) == 0,
+            "TOLUD=0xE0000000 refuses 0xFEC00000 fixed MMIO");
+
+    // 3. <4 GiB EfiMemoryMappedIO overlapping an EFI RAM descriptor fails closed with RDNA4_RT_APERTURE
+    EfiMapBuilder mbLowOverlap = mbD0;
+    mbLowOverlap.add(RDNA4_RT_EFI_MMIO, 0xC0000000ull, (16ull << 20) / RDNA4_RT_PAGE);
+    rdna4_rt_map mapLowOverlap{mbLowOverlap.buf.data(), mbLowOverlap.buf.size(),
+                               EfiMapBuilder::kDescSize, 32ull << 30, 0ull};
+    rdna4_rt_res resLowOverlap{};
+    s.check(rdna4_rt_eval(&mapLowOverlap, &resLowOverlap) == RDNA4_RT_APERTURE,
+            "<4 GiB EfiMemoryMappedIO overlapping low EFI RAM refused with RDNA4_RT_APERTURE");
+}
+
 }  // namespace
 
 int main() {
@@ -151,6 +212,7 @@ int main() {
     test_map_addr_and_page_refuse(s);
     test_efi_ramtop_evaluation(s);
     test_high_ram_and_per_desc_bounds(s);
+    test_ryzen_am4_high_tolud(s);
     std::printf("gfx_ramtop_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

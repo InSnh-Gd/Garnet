@@ -58,6 +58,25 @@ volatile uint64_t         gLruCachedBytes   { 0ull };
 volatile uint32_t         gLruCachedEntries { 0u };
 volatile uint32_t         gGartSlotsTotal   { 0u };
 volatile uint32_t         gGartSlotsInUse   { 0u };
+volatile uint64_t         gSgRefuseLogCount { 0ull };
+
+#ifdef KERNEL
+inline bool should_log_sg_refuse(uint64_t *outSeq) {
+    const uint64_t n = __atomic_add_fetch(&gSgRefuseLogCount, 1ull, __ATOMIC_RELAXED);
+    if (outSeq) *outSeq = n;
+    return (n <= 8ull) || ((n & (n - 1ull)) == 0ull);
+}
+
+inline const char *import_verdict_name(uint32_t v) {
+    switch (v) {
+        case rdna4native::s1c::kPageNoBars:    return "no_pci_bars";
+        case rdna4native::s1c::kPageInBar:     return "in_pci_bar";
+        case rdna4native::s1c::kPageAboveDram: return "above_dram_top";
+        case rdna4native::s1c::kPageBadAddr:   return "bad_page_addr";
+        default:                               return "pci_bar_guard";
+    }
+}
+#endif
 
 garnet_dma::LatencyWindow gSdmaLatency {};
 garnet_dma::LatencyWindow gCpuLatency  {};
@@ -412,10 +431,24 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
     // Physical DRAM / PCI-BAR security checks apply ONLY when AppleVTD is inactive.
     // Under AppleVTD, pageArr[] contains DRHD-validated IOVAs already bounded to 44-bit DMA space.
     if (dma_mapper_use_ramtop()) {
+        const bool hasEfi = (sysmem_ramtop_derived_or_zero() != 0ull);
         if (checkPciBars && pciBars != nullptr && pciBarCount > 0u) {
             const uint64_t firstBad = rdna4native::s1c::import_first_refused(
                 pageArr, totalPages, pciBars, pciBarCount, dramTop);
             if (firstBad < totalPages) {
+                const uint64_t badPa = pageArr[firstBad];
+                const uint32_t verdict = rdna4native::s1c::import_page_verdict(
+                    badPa, pciBars, pciBarCount, dramTop);
+                uint64_t seq = 0ull;
+                if (should_log_sg_refuse(&seq)) {
+                    DMAMAP_LOG("mapScatterGather: refused page[%u/%u] pa=%#llx dramTop=%#llx efi=%u reason=%s (count=%llu)",
+                               static_cast<unsigned>(firstBad), totalPages,
+                               static_cast<unsigned long long>(badPa),
+                               static_cast<unsigned long long>(dramTop),
+                               hasEfi ? 1u : 0u,
+                               import_verdict_name(verdict),
+                               static_cast<unsigned long long>(seq));
+                }
                 (void)dma->complete();
                 (void)dma->clearMemoryDescriptor(false);
                 dma->release();
@@ -424,8 +457,41 @@ kern_return_t GarnetDmaMapping::mapScatterGather(IOMemoryDescriptor *md,
             }
         }
         for (uint32_t i = 0u; i < totalPages; ++i) {
-            if ((dramTop != 0ull && rdna4_rt_refuse(pageArr[i], dramTop) != RDNA4_RT_ACCEPT) ||
-                !sysmem_ramtop_range_allowed(pageArr[i], garnet_dma::kGpuPageSize)) {
+            const uint64_t pa = pageArr[i];
+            const char *refuseReason = nullptr;
+            if (hasEfi) {
+                if (!sysmem_ramtop_range_allowed(pa, garnet_dma::kGpuPageSize)) {
+                    if (pa >= RDNA4_RT_FIXED_MMIO_LO && pa < RDNA4_RT_HOLE_HI) {
+                        refuseReason = "fixed_mmio";
+                    } else if (pa >= RDNA4_RT_DMA_CEILING) {
+                        refuseReason = "above_dma_ceiling";
+                    } else if (dramTop != 0ull && pa >= dramTop) {
+                        refuseReason = "above_dram_top";
+                    } else {
+                        refuseReason = "outside_efi_ram";
+                    }
+                } else if (dramTop != 0ull && pa >= dramTop) {
+                    refuseReason = "above_dram_top";
+                }
+            } else if (dramTop != 0ull) {
+                const uint32_t rv = rdna4_rt_refuse(pa, dramTop);
+                if (rv == RDNA4_RT_REFUSE_HOLE) {
+                    refuseReason = "fixed_mmio";
+                } else if (rv == RDNA4_RT_REFUSE_TOP) {
+                    refuseReason = "above_dram_top";
+                }
+            }
+            if (refuseReason != nullptr) {
+                uint64_t seq = 0ull;
+                if (should_log_sg_refuse(&seq)) {
+                    DMAMAP_LOG("mapScatterGather: refused page[%u/%u] pa=%#llx dramTop=%#llx efi=%u reason=%s (count=%llu)",
+                               i, totalPages,
+                               static_cast<unsigned long long>(pa),
+                               static_cast<unsigned long long>(dramTop),
+                               hasEfi ? 1u : 0u,
+                               refuseReason,
+                               static_cast<unsigned long long>(seq));
+                }
                 (void)dma->complete();
                 (void)dma->clearMemoryDescriptor(false);
                 dma->release();
