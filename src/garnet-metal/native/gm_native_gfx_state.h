@@ -574,25 +574,26 @@ static inline bool gm_native_gfx_encode_cb_color_info(gm_native_gfx_format_t fmt
         return false;
     }
 
+    /* On GFX12, linear vs swizzled CB layout is selected via CB_COLOR0_ATTRIB3.COLOR_SW_MODE;
+     * Mesa ac_init_cb_surface leaves LINEAR_GENERAL=0 and sets SIMPLE_FLOAT=1. */
+    (void)linear_general;
+    (void)simple_float;
     uint32_t info = GM_NATIVE_CB_INFO_FORMAT(hw_fmt) |
                     GM_NATIVE_CB_INFO_NUMBER_TYPE(num_type) |
-                    GM_NATIVE_CB_INFO_COMP_SWAP(swap);
-    if (linear_general)
-        info |= GM_NATIVE_CB_INFO_LINEAR_GENERAL;
+                    GM_NATIVE_CB_INFO_COMP_SWAP(swap) |
+                    GM_NATIVE_CB_INFO_SIMPLE_FLOAT;
     if (blend_clamp)
         info |= GM_NATIVE_CB_INFO_BLEND_CLAMP;
-    if (simple_float)
-        info |= GM_NATIVE_CB_INFO_SIMPLE_FLOAT;
     *out_info = info;
     return true;
 }
 
 static inline uint32_t gm_native_gfx_encode_blend_control(const gm_native_gfx_blend_state_t *b) {
+    /* On GFX12, DISABLE_ROP3 must stay 0 for normal CB_NORMAL + ROP3_COPY writes. */
     if (!b || !b->blend_enable)
-        return GM_NATIVE_CB_BLEND_DISABLE_ROP3;
+        return 0u;
 
     uint32_t reg = GM_NATIVE_CB_BLEND_ENABLE |
-                   GM_NATIVE_CB_BLEND_DISABLE_ROP3 |
                    GM_NATIVE_CB_BLEND_COLOR_SRC(b->src_rgb) |
                    GM_NATIVE_CB_BLEND_COLOR_OP(b->op_rgb) |
                    GM_NATIVE_CB_BLEND_COLOR_DST(b->dst_rgb) |
@@ -695,9 +696,27 @@ static inline bool gm_native_gfx_encoder_set_screen_scissor(gm_native_gfx_encode
                                                             const gm_native_gfx_scissor_t *sc) {
     if (!enc || !sc)
         return false;
-    uint32_t pair[2];
-    gm_native_gfx_encode_scissor_pair(sc, &pair[0], &pair[1]);
-    return gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL, pair, 2u);
+    uint32_t win_pair[2];
+    gm_native_gfx_encode_scissor_pair(sc, &win_pair[0], &win_pair[1]);
+
+    /* PA_SC_SCREEN_SCISSOR_BR is exclusive (x+w, y+h) while WINDOW/VPORT_SCISSOR_BR are inclusive. */
+    uint32_t scr_pair[2];
+    if (sc->width == 0u || sc->height == 0u) {
+        scr_pair[0] = 0u;
+        scr_pair[1] = 0u;
+    } else {
+        const uint32_t minx = (sc->x > 65535u) ? 65535u : sc->x;
+        const uint32_t miny = (sc->y > 65535u) ? 65535u : sc->y;
+        const uint64_t endx = (uint64_t)sc->x + (uint64_t)sc->width;
+        const uint64_t endy = (uint64_t)sc->y + (uint64_t)sc->height;
+        const uint32_t brx = (endx > 65535ull) ? 65535u : (uint32_t)endx;
+        const uint32_t bry = (endy > 65535ull) ? 65535u : (uint32_t)endy;
+        scr_pair[0] = (minx & 0xFFFFu) | ((miny & 0xFFFFu) << 16);
+        scr_pair[1] = (brx & 0xFFFFu) | ((bry & 0xFFFFu) << 16);
+    }
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL, scr_pair, 2u))
+        return false;
+    return gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL, win_pair, 2u);
 }
 
 /* 2. Metal Graphics Semantics (PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, PA_CL_VS_OUT_CNTL, Point/Line) */
@@ -706,9 +725,9 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     if (!enc || !rs)
         return false;
 
-    /* PA_SU_SC_MODE_CNTL: Y-flip inverts screen-space winding (CCW in NDC -> CW in screen). */
-    uint32_t sc_mode = GM_NATIVE_PA_SU_SC_VTX_WINDOW_OFFSET_EN |
-                       GM_NATIVE_PA_SU_SC_MULTI_PRIM_IB_ENA;
+    /* PA_SU_SC_MODE_CNTL: keep VTX_WINDOW_OFFSET_ENABLE=0 (matches RADV GFX12).
+     * Y-flip inverts screen-space winding (CCW in NDC -> CW in screen). */
+    uint32_t sc_mode = 0u;
     if (rs->cull_mode == GM_NATIVE_CULL_FRONT)
         sc_mode |= GM_NATIVE_PA_SU_SC_CULL_FRONT;
     else if (rs->cull_mode == GM_NATIVE_CULL_BACK)
@@ -801,8 +820,10 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0, interp0))
         return false;
 
-    /* Enable user viewport scissor intersection (VPORT_SCISSOR_ENABLE = bit 0 of PA_SC_MODE_CNTL_0). */
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, 1u))
+    /* Enable user viewport scissor intersection + ALTERNATE_RBS_PER_TILE (0x22, matching RADV GFX12). */
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0,
+                                   GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
+                                   GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE))
         return false;
 
     return true;
@@ -845,7 +866,10 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (dt->z_gpu_va == 0ull && dt->stencil_gpu_va == 0ull)) {
         enc->pass_has_hiz = false;
         enc->pass_hiz_info_base = 0u;
-        const uint32_t inv[2] = { 0u, 0u };
+        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2,
+                                       GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1))
+            return false;
+        const uint32_t inv[2] = { 0u, GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE };
         if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028018_DB_Z_INFO, inv, 2u))
             return false;
         return gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u);
@@ -937,8 +961,11 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
         return false;
 
     uint32_t depth_cntl = 0u;
-    if (ds->depth_test_enable)
+    if (ds->depth_test_enable) {
         depth_cntl |= GM_NATIVE_DB_DEPTH_Z_EN | GM_NATIVE_DB_DEPTH_ZFUNC(ds->depth_compare_func);
+    } else {
+        depth_cntl |= GM_NATIVE_DB_DEPTH_ZFUNC(GM_NATIVE_CMP_ALWAYS);
+    }
     if (ds->depth_write_enable)
         depth_cntl |= GM_NATIVE_DB_DEPTH_Z_WRITE_EN;
     if (ds->stencil_enable) {
@@ -946,6 +973,9 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
                       GM_NATIVE_DB_DEPTH_BACKFACE_EN |
                       GM_NATIVE_DB_DEPTH_STENCILFUNC(ds->front_stencil.compare_func) |
                       GM_NATIVE_DB_DEPTH_STENCILFUNC_BF(ds->back_stencil.compare_func);
+    } else {
+        depth_cntl |= GM_NATIVE_DB_DEPTH_STENCILFUNC(GM_NATIVE_CMP_ALWAYS) |
+                      GM_NATIVE_DB_DEPTH_STENCILFUNC_BF(GM_NATIVE_CMP_ALWAYS);
     }
 
     const uint32_t stencil_cntl =
@@ -1020,14 +1050,18 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
 
     uint32_t target_mask = 0u;
     uint32_t shader_mask = 0u;
+    uint32_t sx_downconvert = 0u;
+    uint32_t sx_blend_opt_eps = 0u;
     uint32_t blend_regs[GM_NATIVE_MAX_COLOR_TARGETS];
+    uint32_t sx_opt_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t info_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     uint32_t base_ext_regs[GM_NATIVE_MAX_COLOR_TARGETS];
     bool any_enabled = false;
     bool dual_source = false;
 
     for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
-        blend_regs[i] = GM_NATIVE_CB_BLEND_DISABLE_ROP3;
+        blend_regs[i] = 0u;
+        sx_opt_regs[i] = GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
         info_regs[i] = 0u;
         base_ext_regs[i] = 0u;
     }
@@ -1053,6 +1087,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         target_mask |= (wmask << (i * 4u));
         shader_mask |= (0xFu << (i * 4u));
         blend_regs[i] = gm_native_gfx_encode_blend_control(&rt->blend);
+        sx_opt_regs[i] = rt->blend.blend_enable ? GM_NATIVE_SX_MRT_BLEND_OPT_NO_OPT
+                                                : GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED;
         if (i == 0u && gm_native_gfx_blend_is_dual_source(&rt->blend)) {
             dual_source = true;
             shader_mask |= (0xFu << 4u); /* HW requires OUTPUT1_ENABLE for SRC1 */
@@ -1088,6 +1124,19 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
 
         base_ext_regs[i] = (uint32_t)((rt->gpu_va >> 40) & 0xFFu);
         info_regs[i] = cb_info;
+        /* SX_PS_DOWNCONVERT / SX_BLEND_OPT_EPSILON per-MRT export conversion (matching RADV GFX12). */
+        uint32_t sx_dc = 0u;
+        uint32_t sx_eps = 0u;
+        if (rt->format == GM_NATIVE_FMT_RGBA8_UNORM || rt->format == GM_NATIVE_FMT_RGBA8_SRGB ||
+            rt->format == GM_NATIVE_FMT_BGRA8_UNORM || rt->format == GM_NATIVE_FMT_BGRA8_SRGB) {
+            sx_dc = 5u;  /* SX_RT_EXPORT_8_8_8_8 */
+            sx_eps = 6u; /* 8BIT_FORMAT_0_5 */
+        } else if (rt->format == GM_NATIVE_FMT_RGB10A2_UNORM || rt->format == GM_NATIVE_FMT_BGR10A2_UNORM) {
+            sx_dc = 7u;  /* SX_RT_EXPORT_2_10_10_10 */
+            sx_eps = 5u; /* 10BIT_FORMAT */
+        }
+        sx_downconvert |= (sx_dc << (i * 4u));
+        sx_blend_opt_eps |= (sx_eps << (i * 4u));
     }
 
     if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028E40_CB_COLOR0_BASE_EXT,
@@ -1095,6 +1144,12 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         return false;
     if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028EC0_CB_COLOR0_INFO,
                                        info_regs, GM_NATIVE_MAX_COLOR_TARGETS))
+        return false;
+    const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, 0u };
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, sx_regs, 3u))
+        return false;
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT,
+                                       sx_opt_regs, GM_NATIVE_MAX_COLOR_TARGETS))
         return false;
     if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028780_CB_BLEND0_CONTROL,
                                        blend_regs, GM_NATIVE_MAX_COLOR_TARGETS))
@@ -1134,57 +1189,59 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     }
 
     /* NGG VS/GS stage SH registers (GFX12 silicon ABI:
-     *   0x00B224 SPI_SHADER_PGM_LO_ES = NGG PC (va >> 8);
+     *   0x00B218 SPI_SHADER_PGM_HI_ES = (gs_code_va >> 40) & 0xFF;
+     *   0x00B224 SPI_SHADER_PGM_LO_ES = (gs_code_va >> 8);
      *   0x00B210 SPI_SHADER_PGM_LO_GS is reserved for 64-bit ring_offsets in preamble;
      *   0x00B21C SPI_SHADER_PGM_RSRC3_GS holds CU_EN from preamble — only override if nonzero.) */
+    const uint32_t gs_pgm_hi = (uint32_t)((pso->gs_code_va >> 40) & 0xFFu);
     const uint32_t gs_pgm_lo = (uint32_t)((pso->gs_code_va >> 8) & 0xFFFFFFFFu);
-    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, gs_pgm_lo))
+    const uint32_t gs_rsrc4 = pso->gs_rsrc4
+                                  ? pso->gs_rsrc4
+                                  : ((127u << 16) | (1u << 11) | 0x3FFu);
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, gs_pgm_hi))
         return false;
     if (pso->gs_rsrc3 != 0u) {
         if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, pso->gs_rsrc3))
             return false;
     }
-    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, pso->gs_rsrc4))
-        return false;
-    const uint32_t gs_rsrc12[2] = { pso->gs_rsrc1, pso->gs_rsrc2 };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc12, 2u))
+    const uint32_t gs_blk[4] = { gs_rsrc4, gs_pgm_lo, pso->gs_rsrc1, pso->gs_rsrc2 };
+    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_blk, 4u))
         return false;
 
     /* PS stage SH registers (0x00B018 RSRC3_PS holds CU_EN from preamble — only override if nonzero) */
+    const uint32_t ps_pgm_lo = (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu);
+    const uint32_t ps_pgm_hi = (uint32_t)((pso->ps_code_va >> 40) & 0xFFu);
+    const uint32_t ps_rsrc4 = pso->ps_rsrc4
+                                  ? pso->ps_rsrc4
+                                  : ((1u << 10) | 0x3FFu);
     if (pso->ps_rsrc3 != 0u) {
         if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, pso->ps_rsrc3))
             return false;
     }
-    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, pso->ps_rsrc4))
-        return false;
-    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS,
-                                  (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu)))
-        return false;
-    const uint32_t ps_rsrc12[2] = { pso->ps_rsrc1, pso->ps_rsrc2 };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS, ps_rsrc12, 2u))
+    const uint32_t ps_blk[5] = { ps_rsrc4, ps_pgm_lo, ps_pgm_hi, pso->ps_rsrc1, pso->ps_rsrc2 };
+    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_blk, 5u))
         return false;
     if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS,
                                   pso->spi_gs_out_config_ps))
         return false;
 
-    /* SPI export formats & PS inputs */
+    /* SPI export formats & PS inputs (GFX12 NGG always exports IDX0 >= 1COMP) */
     uint32_t ps_in_cntl = pso->spi_ps_in_control;
     if (pso->ps_wave32)
         ps_in_cntl |= (1u << 15); /* PS_W32_EN */
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl))
         return false;
 
-    const uint32_t spi_fmt[4] = {
-        pso->spi_shader_idx_format,
+    const uint32_t spi_blk[7] = {
+        pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u, /* IDX0 = 1COMP */
         pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u, /* POS0 = 4COMP */
         pso->spi_shader_z_format,
-        pso->spi_shader_col_format
+        pso->spi_shader_col_format,
+        0u, /* SPI_BARYC_CNTL */
+        pso->spi_ps_input_ena,
+        pso->spi_ps_input_addr
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_fmt, 4u))
-        return false;
-
-    const uint32_t ps_ena_addr[2] = { pso->spi_ps_input_ena, pso->spi_ps_input_addr };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, ps_ena_addr, 2u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u))
         return false;
 
     if (pso->num_ps_inputs > 0u && pso->num_ps_inputs <= 32u) {
@@ -1193,14 +1250,21 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
             return false;
     }
 
-    /* VGT_SHADER_STAGES_EN (GFX12 NGG always uses GS stage with PRIMGEN_PASSTHRU_NO_MSG) */
-    uint32_t stages_en = (1u << 5) /* GS_EN */ | (1u << 26) /* PRIMGEN_PASSTHRU_NO_MSG */;
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL,
+                                   GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND))
+        return false;
+
+    /* VGT_SHADER_STAGES_EN: on GFX12 NGG-VS (no GS), GS_EN must be 0 (GS_STAGE_OFF);
+     * setting GS_EN=1 on a pure VS hangs GE waiting for GS amplification. */
+    uint32_t stages_en = (1u << 26) /* PRIMGEN_PASSTHRU_NO_MSG */;
     if (pso->gs_wave32)
         stages_en |= (1u << 22); /* GS_W32_EN */
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en))
         return false;
 
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, pso->vgt_gs_instance_cnt))
+    /* VGT_GS_INSTANCE_CNT: CNT(1) = (1<<2) minimum on GFX12 NGG. */
+    const uint32_t gs_inst_cnt = pso->vgt_gs_instance_cnt ? pso->vgt_gs_instance_cnt : (1u << 2);
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, gs_inst_cnt))
         return false;
 
     if (pso->ge_max_output_per_subgroup != 0u) {
@@ -1208,7 +1272,9 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
                                        pso->ge_max_output_per_subgroup))
             return false;
     }
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, pso->ge_ngg_subgrp_cntl))
+    /* GE_NGG_SUBGRP_CNTL: PRIM_AMP_FACTOR(1) minimum on GFX12 NGG. */
+    const uint32_t subgrp_cntl = pso->ge_ngg_subgrp_cntl ? pso->ge_ngg_subgrp_cntl : 1u;
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, subgrp_cntl))
         return false;
     if (pso->ge_cntl != 0u) {
         if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03096C_GE_CNTL, pso->ge_cntl))
@@ -1244,6 +1310,14 @@ static inline bool gm_native_gfx_encoder_set_user_data_ps(gm_native_gfx_encoder_
 }
 
 /* 6. Primitive Type, Index Type, Instance Count & Post-Draw GFX12 WA */
+static inline uint32_t gm_native_gfx_outprim_for_prim(uint32_t prim_type) {
+    if (prim_type == GM_NATIVE_PRIM_POINTLIST)
+        return GM_NATIVE_OUTPRIM_POINTLIST;
+    if (prim_type == GM_NATIVE_PRIM_LINELIST || prim_type == GM_NATIVE_PRIM_LINESTRIP)
+        return GM_NATIVE_OUTPRIM_LINESTRIP;
+    return GM_NATIVE_OUTPRIM_TRISTRIP;
+}
+
 static inline bool gm_native_gfx_encoder_set_primitive_type(gm_native_gfx_encoder_t *enc,
                                                             uint32_t prim_type) {
     if (!enc || !enc->chain)
@@ -1254,6 +1328,9 @@ static inline bool gm_native_gfx_encoder_set_primitive_type(gm_native_gfx_encode
     }
     if (!gm_native_gfx_emit_set_ucfg_reg_idx(enc->chain, GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE,
                                              GM_NATIVE_UCFG_IDX_PRIM_TYPE, prim_type))
+        return false;
+    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030998_VGT_GS_OUT_PRIM_TYPE,
+                                    gm_native_gfx_outprim_for_prim(prim_type)))
         return false;
     enc->shadow.prim_type_valid = true;
     enc->shadow.prim_type = prim_type;

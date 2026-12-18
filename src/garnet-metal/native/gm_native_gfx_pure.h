@@ -33,15 +33,18 @@ extern "C" {
 
 /* ---- PM4 Type-3 Graphics packet opcodes ---- */
 #define GM_NATIVE_PM4_OP_SET_BASE                   0x11u
+#define GM_NATIVE_PM4_OP_CLEAR_STATE                0x12u
 #define GM_NATIVE_PM4_OP_INDEX_BUFFER_SIZE          0x13u
 #define GM_NATIVE_PM4_OP_DRAW_INDIRECT              0x24u
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_INDIRECT        0x25u
 #define GM_NATIVE_PM4_OP_INDEX_BASE                 0x26u
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_2               0x27u
+#define GM_NATIVE_PM4_OP_CONTEXT_CONTROL            0x28u
 #define GM_NATIVE_PM4_OP_INDEX_TYPE                 0x2Au
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO            0x2Du
 #define GM_NATIVE_PM4_OP_NUM_INSTANCES              0x2Fu
 #define GM_NATIVE_PM4_OP_INDIRECT_BUFFER            0x3Fu
+#define GM_NATIVE_PM4_OP_PFP_SYNC_ME                0x42u
 #define GM_NATIVE_PM4_OP_SET_CONTEXT_REG            0x69u
 #define GM_NATIVE_PM4_OP_SET_UCONFIG_REG            0x79u
 #define GM_NATIVE_PM4_OP_SET_UCONFIG_REG_INDEX      0x7Au
@@ -58,10 +61,17 @@ extern "C" {
 #define GM_NATIVE_IB_CNTL_PRE_ENA                   (1u << 21)
 #define GM_NATIVE_IB_CNTL_VALID                     (1u << 23)
 
-/* ACQUIRE_MEM graphics ring encoding (GFX12 COHER_SIZE_HI=0xFFFFFF) */
+/* ACQUIRE_MEM graphics ring encoding (amd_cp_packets_gfx12.h: PFP=0, ME=1<<31) */
 #define GM_NATIVE_GFX12_ACQUIRE_COHER_SIZE_HI       0x00FFFFFFu
-#define GM_NATIVE_ACQUIRE_ENGINE_ME                 0u
-#define GM_NATIVE_ACQUIRE_ENGINE_PFP                (1u << 31)
+#define GM_NATIVE_ACQUIRE_ENGINE_PFP                0u
+#define GM_NATIVE_ACQUIRE_ENGINE_ME                 (1u << 31)
+
+/* GFX12 PWS (Pixel Wait Sync) bitfields for RELEASE_MEM / ACQUIRE_MEM */
+#define GM_NATIVE_RELEASE_MEM_PWS_ENABLE            (1u << 31)
+#define GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME           (5u << 11)
+#define GM_NATIVE_ACQUIRE_PWS_COUNTER_TS            (0u << 14)
+#define GM_NATIVE_ACQUIRE_PWS_ENA2                  (1u << 17)
+#define GM_NATIVE_ACQUIRE_PWS_ENA                   (1u << 31)
 
 /* SET_BASE base_index for draw indirect */
 #define GM_NATIVE_SET_BASE_DRAW_INDIRECT            1u
@@ -70,16 +80,17 @@ extern "C" {
 #define GM_NATIVE_UCFG_IDX_PRIM_TYPE                1u
 #define GM_NATIVE_UCFG_IDX_INDEX_TYPE               2u
 
-/* ---- GFX12 VGT event types (V_028A90_*) ---- */
+/* ---- GFX12 VGT event types (V_028A90_*, verified against Mesa gfx12.json) ---- */
 #define GM_NATIVE_EVENT_CS_PARTIAL_FLUSH            0x07u
 #define GM_NATIVE_EVENT_VS_PARTIAL_FLUSH            0x0Fu
 #define GM_NATIVE_EVENT_PS_PARTIAL_FLUSH            0x10u
 #define GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV_TS      0x14u
 #define GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV         0x16u
+#define GM_NATIVE_EVENT_VGT_FLUSH                   0x24u
 #define GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS           0x28u
 #define GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV      0x2Au
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_DB_DATA_TS    0x2Bu
-#define GM_NATIVE_EVENT_FLUSH_AND_INV_DB_META       0x2Cu
+#define GM_NATIVE_EVENT_INVALID_GFX12_DB_META       0x2Cu /* Not valid on GFX12 */
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_CB_DATA_TS    0x2Du
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_CB_META       0x2Eu
 #define GM_NATIVE_EVENT_FLUSH_AND_INV_CB_PIXEL_DATA 0x31u
@@ -155,6 +166,7 @@ extern "C" {
 /* Scissor & Viewport */
 #define GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL     0x00028180u
 #define GM_NATIVE_R_028184_PA_SC_SCREEN_SCISSOR_BR     0x00028184u
+#define GM_NATIVE_R_028200_PA_SC_WINDOW_OFFSET         0x00028200u
 #define GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL     0x00028204u
 #define GM_NATIVE_R_028208_PA_SC_WINDOW_SCISSOR_BR     0x00028208u
 #define GM_NATIVE_R_028230_PA_SC_EDGERULE              0x00028230u
@@ -205,6 +217,7 @@ extern "C" {
 #define GM_NATIVE_R_028754_SX_PS_DOWNCONVERT           0x00028754u
 #define GM_NATIVE_R_028758_SX_BLEND_OPT_EPSILON        0x00028758u
 #define GM_NATIVE_R_02875C_SX_BLEND_OPT_CONTROL        0x0002875Cu
+#define GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT           0x00028760u
 #define GM_NATIVE_R_028780_CB_BLEND0_CONTROL           0x00028780u
 #define GM_NATIVE_R_0287D4_PA_CL_POINT_X_RAD           0x000287D4u
 #define GM_NATIVE_R_0287D8_PA_CL_POINT_Y_RAD           0x000287D8u
@@ -249,6 +262,7 @@ extern "C" {
 #define GM_NATIVE_R_028B50_VGT_TESS_DISTRIBUTION       0x00028B50u
 #define GM_NATIVE_R_028B94_PA_SC_HIZ_INFO              0x00028B94u
 #define GM_NATIVE_R_028B98_PA_SC_HIS_INFO              0x00028B98u
+#define GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL          0x00028BBCu
 #define GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE  0x00028BC0u
 #define GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL             0x00028BDCu
 #define GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG             0x00028BE0u
@@ -260,7 +274,23 @@ extern "C" {
 #define GM_NATIVE_R_028C48_PA_SC_BINNER_CNTL_1         0x00028C48u
 #define GM_NATIVE_R_028C4C_PA_SC_BINNER_CNTL_2         0x00028C4Cu
 #define GM_NATIVE_R_028C50_PA_SC_NGG_MODE_CNTL         0x00028C50u
+#define GM_NATIVE_R_028C54_PA_SC_CONSERVATIVE_RAST     0x00028C54u
 #define GM_NATIVE_R_028C58_PA_SC_SHADER_CONTROL        0x00028C58u
+#define GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE          0x0002800Cu
+#define GM_NATIVE_R_028060_DB_COUNT_CONTROL            0x00028060u
+#define GM_NATIVE_R_02820C_PA_SC_CLIPRECT_RULE         0x0002820Cu
+#define GM_NATIVE_R_028234_PA_SU_HW_SCREEN_OFFSET      0x00028234u
+#define GM_NATIVE_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL     0x000283D0u
+#define GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ      0x0002842Cu
+#define GM_NATIVE_R_028754_SX_PS_DOWNCONVERT           0x00028754u
+#define GM_NATIVE_R_028758_SX_BLEND_OPT_EPSILON        0x00028758u
+#define GM_NATIVE_R_02875C_SX_BLEND_OPT_CONTROL        0x0002875Cu
+#define GM_NATIVE_R_028848_PA_CL_VRS_CNTL              0x00028848u
+#define GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0   0x00028BF0u
+#define GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0 0x00028BF8u
+#define GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0 0x00028C08u
+#define GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0 0x00028C18u
+#define GM_NATIVE_R_028C28_PA_SC_AA_SAMPLE_LOCS_X1Y1_0 0x00028C28u
 
 /* Color Targets CB_COLOR0..7 (stride 0x24 for primary block, 0x04 for EXT/INFO/MEM) */
 #define GM_NATIVE_R_028C60_CB_COLOR0_BASE              0x00028C60u
@@ -291,6 +321,7 @@ extern "C" {
 #define GM_NATIVE_R_030980_GE_USER_VGPR_EN             0x00030980u
 #define GM_NATIVE_R_030988_VGT_PRIMITIVEID_EN          0x00030988u
 #define GM_NATIVE_R_03098C_GE_VRS_RATE                 0x0003098Cu
+#define GM_NATIVE_R_030998_VGT_GS_OUT_PRIM_TYPE        0x00030998u
 #define GM_NATIVE_R_0309A0_GE_POS_RING_BASE            0x000309A0u
 #define GM_NATIVE_R_0309A4_GE_POS_RING_SIZE            0x000309A4u
 #define GM_NATIVE_R_0309A8_GE_PRIM_RING_BASE           0x000309A8u
@@ -544,7 +575,7 @@ extern "C" {
 #define GM_NATIVE_CB_BLEND_ENABLE                      (1u << 30)
 #define GM_NATIVE_CB_BLEND_DISABLE_ROP3                (1u << 31)
 
-/* VGT_PRIMITIVE_TYPE (0x030908) */
+/* VGT_PRIMITIVE_TYPE (0x030908) & VGT_GS_OUT_PRIM_TYPE (0x030998) */
 #define GM_NATIVE_PRIM_NONE                            0u
 #define GM_NATIVE_PRIM_POINTLIST                       1u
 #define GM_NATIVE_PRIM_LINELIST                        2u
@@ -554,6 +585,23 @@ extern "C" {
 #define GM_NATIVE_PRIM_TRISTRIP                        6u
 #define GM_NATIVE_PRIM_2D_RECTANGLE                    7u
 #define GM_NATIVE_PRIM_PATCH                           9u
+
+#define GM_NATIVE_OUTPRIM_POINTLIST                    0u
+#define GM_NATIVE_OUTPRIM_LINESTRIP                    1u
+#define GM_NATIVE_OUTPRIM_TRISTRIP                     2u
+
+/* PA_SC_MODE_CNTL_0 (0x028A48), PA_SC_MODE_CNTL_1 (0x028A4C), PA_SC_BINNER_CNTL_0 (0x028C44) */
+#define GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN         (1u << 1)
+#define GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE         (1u << 5)
+#define GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT \
+    ((1u << 2) | (1u << 3) | (3u << 4) | (1u << 7) | (1u << 8) | \
+     (1u << 17) | (1u << 25) | (1u << 26))
+#define GM_NATIVE_PA_SC_BINNER_CNTL_0_DISABLED \
+    (3u | (2u << 4) | (2u << 7) | (1u << 18) | (63u << 19) | (1u << 27) | (1u << 28))
+#define GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1  (1u << 27)
+#define GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND         2u
+#define GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED            ((6u << 8) | (6u << 24))
+#define GM_NATIVE_SX_MRT_BLEND_OPT_NO_OPT              (7u | (7u << 4) | (7u << 16) | (7u << 20))
 
 /* VGT_INDEX_TYPE (0x03090C) */
 #define GM_NATIVE_INDEX_TYPE_U16                       0u
@@ -1032,21 +1080,23 @@ static inline bool gm_native_gfx_emit_barrier(gm_native_gfx_ib_chain_t *chain,
         gcr_cntl = GM_NATIVE_GCR_CNTL_HOST_VISIBLE;
     }
 
-    const uint32_t need_dw = (flush_cb ? 4u : 0u) + (flush_db ? 4u : 0u) + 2u + 8u;
+    const uint32_t need_dw =
+        ((flush_cb || flush_db) ? 2u : 0u) + /* VGT_FLUSH */
+        2u +                                  /* PS_PARTIAL_FLUSH */
+        (flush_db ? 2u : 0u) +                /* DB_CACHE_FLUSH_AND_INV */
+        (flush_cb ? 2u : 0u) +                /* CACHE_FLUSH_AND_INV */
+        8u;                                   /* ACQUIRE_MEM */
     if (!gm_native_gfx_ib_reserve(chain, need_dw))
         return false;
 
-    if (flush_cb) {
-        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_FLUSH_AND_INV_CB_META, 0u);
-        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_FLUSH_AND_INV_CB_PIXEL_DATA, 0u);
-    }
-    if (flush_db) {
-        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_FLUSH_AND_INV_DB_META, 0u);
-        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV, 0u);
-    }
-
-    /* Wait for in-flight pixel shaders before cache invalidation. */
+    /* Match live-proven GFX12 CB/DB handoff sequence (no invalid GFX12 DB_META event). */
+    if (flush_cb || flush_db)
+        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_VGT_FLUSH, 0u);
     gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_PS_PARTIAL_FLUSH, 4u);
+    if (flush_db)
+        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_DB_CACHE_FLUSH_AND_INV, 0u);
+    if (flush_cb)
+        gm_native_gfx_emit_event_write(chain, GM_NATIVE_EVENT_CACHE_FLUSH_AND_INV, 0u);
 
     gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_ACQUIRE_MEM, 6u));
     gm_native_gfx_ib_emit_dw(chain, sync_pfp ? GM_NATIVE_ACQUIRE_ENGINE_PFP : GM_NATIVE_ACQUIRE_ENGINE_ME);
@@ -1116,6 +1166,33 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         }
     }
 
+    /* 0. GFX12 PWS EOP idle wait before updating GE attribute/pos/prim ring registers.
+     * Note: GFX12 MES UMQ manages context shadowing internally (no CONTEXT_CONTROL or CLEAR_STATE). */
+    if (!gm_native_gfx_ib_reserve(chain, 8u + 8u))
+        return false;
+
+    /* Wait for idle via PWS BOTTOM_OF_PIPE_TS before changing attribute/pos/prim ring registers. */
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS, 5u) |
+                                        GM_NATIVE_RELEASE_MEM_PWS_ENABLE);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_ACQUIRE_MEM, 6u));
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_ACQUIRE_PWS_STAGE_CP_ME |
+                                        GM_NATIVE_ACQUIRE_PWS_COUNTER_TS |
+                                        GM_NATIVE_ACQUIRE_PWS_ENA2);
+    gm_native_gfx_ib_emit_dw(chain, 0xFFFFFFFFu);
+    gm_native_gfx_ib_emit_dw(chain, 0x01FFFFFFu);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_ACQUIRE_PWS_ENA);
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+
     /* 1. Attribute ring + GS throttle (4 contiguous uconfig registers). */
     const uint32_t attr_regs[4] = {
         0x12355123u,
@@ -1137,7 +1214,7 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         (uint32_t)(prim_va >> 16),
         ((rings.prim_ring_size_per_se >> 5) & 0x7FFu) |
             (2u << 16) | /* SCOPE = device */
-            (2u << 18) | /* PAF_TEMPORAL = high_temporal_stay_dirty */
+            (3u << 18) | /* PAF_TEMPORAL = 3 (matching RADV GFX12) */
             (3u << 21) | /* PAB_TEMPORAL = last_use_discard */
             (0u << 24) | /* SPEC_DATA_READ = auto */
             (1u << 26) | /* FORCE_SE_SCOPE = 1 */
@@ -1176,12 +1253,13 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         return false;
 
     /* 5. GFX12 SH preamble defaults (matching Mesa ac_cmdbuf.c gfx12_init_graphics_preamble_state). */
-    const uint32_t mem_base_hi = (cfg->address32_hi >> 8) & 0xFFFFu;
+    const uint32_t mem_base_hi = (cfg->address32_hi >> 8) & 0xFFu;
     const uint32_t accum_zero[4] = {0u, 0u, 0u, 0u};
     if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, 0x0000FFFFu))
         return false;
+    /* SOFT_GROUPING_EN=1 [0:0] | NUMBER_OF_REQUESTS_PER_CU=(4-1)=3 [1:4] => 0x7 */
     if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B0C0_SPI_SHADER_REQ_CTRL_PS,
-                                       (1u << 12) | 3u))
+                                       (1u << 0) | (3u << 1)))
         return false;
     if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B0C8_SPI_SHADER_USER_ACCUM_PS_0, accum_zero, 4u))
         return false;
@@ -1210,12 +1288,15 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
             return false;
     }
 
-    /* 6. GFX12 Context preamble defaults (matching Mesa ac_cmdbuf.c gfx12_init_graphics_preamble_state). */
+    /* 6. GFX12 Context preamble defaults (exact bitfields verified against Mesa gfx12.json & ac_cmdbuf.c). */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2,
+                                        GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1))
+        return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028040_DB_GL1_INTERFACE_CONTROL, 0u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028048_DB_MEM_TEMPORAL, 0u))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL, 0u))
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL, 1u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028068_DB_SPI_VRS_CENTER_LOCATION, 0u))
         return false;
@@ -1228,12 +1309,18 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02808C_DB_STENCIL_OPVAL, 0x00000101u))
         return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0280F8_SC_MEM_TEMPORAL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0280FC_SC_MEM_SPEC_READ, 0u))
+        return false;
 
-    /* Fullscreen inclusive screen & generic scissor defaults (0..65535). */
+    /* Fullscreen screen, window, and generic scissor defaults + zero window offset. */
     const uint32_t full_scissor[2] = { 0u, 0xFFFFFFFFu };
     if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL, full_scissor, 2u))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL, 0u))
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028200_PA_SC_WINDOW_OFFSET, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL, full_scissor, 2u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028240_PA_SC_GENERIC_SCISSOR_TL, full_scissor, 2u))
         return false;
@@ -1246,52 +1333,124 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0283E0_PA_SC_VRS_INFO, 0u))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0286E4_SPI_BARYC_SSAA_CNTL, 1u))
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028410_CB_RMI_GL2_CACHE_CONTROL, 0u))
+        return false;
+    /* SPI_BARYC_SSAA_CNTL: COVERED_CENTROID_IS_CENTER = bit 2 */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0286E4_SPI_BARYC_SSAA_CNTL, (1u << 2)))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028750_SX_PS_DOWNCONVERT_CONTROL, 0xFFu))
         return false;
+    const uint32_t pt_rad_zero[4] = {0u, 0u, 0u, 0u};
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_0287D4_PA_CL_POINT_X_RAD, pt_rad_zero, 4u))
+        return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028820_PA_CL_NANINF_CNTL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028824_PA_SU_LINE_STIPPLE_CNTL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028828_PA_SU_LINE_STIPPLE_SCALE, 0u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02882C_PA_SU_PRIM_FILTER_CNTL, 0u))
         return false;
-    /* SMALL_PRIM_FILTER_ENABLE=1 | SC_1XMSAA_COMPATIBLE_DISABLE=1 (bit 16). */
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028830_PA_SU_SMALL_PRIM_FILTER, 0x00010001u))
+    /* SMALL_PRIM_FILTER_ENABLE [0:0] | SC_1XMSAA_COMPATIBLE_DISABLE [6:6] => 0x41 */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028830_PA_SU_SMALL_PRIM_FILTER,
+                                        (1u << 0) | (1u << 6)))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028840_PA_STEREO_CNTL, 1u))
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02883C_PA_SU_OVER_RAST_CNTL, 0u))
+        return false;
+    /* PA_STEREO_CNTL: STEREO_MODE=1 at bits [1:4] => 0x2 */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028840_PA_STEREO_CNTL, (1u << 1)))
+        return false;
+    const uint32_t tess_lvl[2] = { 0x42800000u /* 64.0f */, 0u };
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028A18_VGT_HOS_MAX_TESS_LEVEL, tess_lvl, 2u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A50_GE_SE_ENHANCE, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A70_GE_IA_ENHANCE, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A80_GE_WD_ENHANCE, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A9C_VGT_REUSE_OFF, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028AA0_VGT_DRAW_PAYLOAD_CNTL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028ABC_DB_HTILE_SURFACE, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028B50_VGT_TESS_DISTRIBUTION,
+                                        128u | (128u << 8) | (128u << 16) | (24u << 24) | (6u << 29)))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028B98_PA_SC_HIS_INFO, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL,
+                                        GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE, 0u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C40_PA_SC_BINNER_TIMEOUT, 0x800u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0,
+                                        GM_NATIVE_PA_SC_BINNER_CNTL_0_DISABLED))
         return false;
     const uint32_t aa_mask_all[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
     if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, aa_mask_all, 2u))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, 0u))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BE4_PA_SU_VTX_CNTL, 5u))
+    /* PA_SU_VTX_CNTL: PIX_CENTER=1 [0] | ROUND_MODE=2 [1:2] | QUANT_MODE=5 [3:5] => 0x2D */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BE4_PA_SU_VTX_CNTL, 0x2Du))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028078_DB_EQAA, 0x00020000u))
+    /* DB_EQAA: HIGH_QUALITY_INTERSECTIONS [16] | STATIC_ANCHOR_ASSOCIATIONS [20] */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028078_DB_EQAA, (1u << 16) | (1u << 20)))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, (1u << 25)))
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1,
+                                        GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT))
         return false;
-    /* PA_SC_BINNER_CNTL_1: MAX_ALLOC_COUNT=254, MAX_PRIM_PER_BATCH=511 */
+    /* PA_SC_BINNER_CNTL_1: MAX_ALLOC_COUNT=254 [0:15], MAX_PRIM_PER_BATCH=511 [16:31] */
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C48_PA_SC_BINNER_CNTL_1,
-                                        (254u) | (511u << 8)))
+                                        254u | (511u << 16)))
         return false;
-    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C4C_PA_SC_BINNER_CNTL_2, 1u))
+    /* PA_SC_BINNER_CNTL_2: ENABLE_PING_PONG_BIN_ORDER=1 [23:23] */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C4C_PA_SC_BINNER_CNTL_2, (1u << 23)))
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C50_PA_SC_NGG_MODE_CNTL, 64u))
         return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C54_PA_SC_CONSERVATIVE_RAST, 0x00100000u))
+        return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C58_PA_SC_SHADER_CONTROL, 1u))
+        return false;
+
+    /* Required GFX12 raster/clip/guardband/VRS/MSAA/SX defaults (needed without CLEAR_STATE). */
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE, 0x00001000u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028060_DB_COUNT_CONTROL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_02820C_PA_SC_CLIPRECT_RULE, 0x0000FFFFu))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028234_PA_SU_HW_SCREEN_OFFSET, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_0283D0_PA_SC_VRS_OVERRIDE_CNTL, 0u))
+        return false;
+    const uint32_t gb_adj[4] = { 0x437FFE00u, 0x3F800000u, 0x437FFE00u, 0x3F800000u };
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_02842C_PA_CL_GB_VERT_CLIP_ADJ, gb_adj, 4u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028848_PA_CL_VRS_CNTL, 0x00008000u))
+        return false;
+    const uint32_t centroid_zero[2] = { 0u, 0u };
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028BF0_PA_SC_CENTROID_PRIORITY_0, centroid_zero, 2u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C28_PA_SC_AA_SAMPLE_LOCS_X1Y1_0, 0u))
         return false;
 
     const uint32_t cb_mem_zero[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028F00_CB_MEM0_INFO, cb_mem_zero, 8u))
         return false;
 
-    /* 7. Uconfig preamble defaults. */
+    /* 7. Uconfig preamble defaults (exact bitfields verified against Mesa gfx12.json & ac_cmdbuf.c). */
     const uint32_t ge_idx_defaults[3] = {
         0u,          /* GE_MIN_VTX_INDX */
         0u,          /* GE_INDX_OFFSET */
@@ -1299,23 +1458,39 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
     };
     if (!gm_native_gfx_emit_set_ucfg_reg_seq(chain, GM_NATIVE_R_030924_GE_MIN_VTX_INDX, ge_idx_defaults, 3u))
         return false;
+    /* GE_GS_THROTTLE: T0=1|T1=4|T2=3|STALL=0x40|F1=2|F2=3|EN=0|NUM_INIT=0xff */
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030950_GE_GS_THROTTLE,
+                                         1u | (4u << 3) | (3u << 6) | (0x40u << 9) |
+                                             (2u << 16) | (3u << 19) | (0xFFu << 23)))
+        return false;
     if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030964_GE_MAX_VTX_INDX, 0xFFFFFFFFu))
         return false;
     if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, 0u))
         return false;
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_03097C_GE_STEREO_CNTL, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030980_GE_USER_VGPR_EN, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_0309B4_VGT_PRIMITIVEID_RESET, 0u))
+        return false;
     if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_03098C_GE_VRS_RATE, 0u))
         return false;
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030A00_PA_SU_LINE_STIPPLE_VALUE, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ucfg_reg(chain, GM_NATIVE_R_030A04_PA_SC_LINE_STIPPLE_STATE, 0u))
+        return false;
 
-    /* SPI_GRP_LAUNCH_GUARANTEE_ENABLE/CTRL (GFX12 wave launch fairness). */
+    /* SPI_GRP_LAUNCH_GUARANTEE_ENABLE/CTRL (exact GFX12 bit positions from gfx12.json). */
     const uint32_t launch_regs[2] = {
-        (1u << 0) | (1u << 1) | (1u << 2) | (2u << 4) | (2u << 8) | (1u << 12) | (1u << 16),
-        (3u << 0) | (4u << 4) | (4u << 8) | (4u << 12) | (8u << 16)
+        (1u << 0) | (1u << 2) | (1u << 3) | (2u << 5) | (2u << 8) | (1u << 11) | (1u << 15),
+        (3u << 0) | (4u << 3) | (4u << 6) | (4u << 10) | (8u << 19)
     };
     if (!gm_native_gfx_emit_set_ucfg_reg_seq(chain, GM_NATIVE_R_031128_SPI_GRP_LAUNCH_GUARANTEE_EN,
                                              launch_regs, 2u))
         return false;
 
-    /* PIXEL_PIPE_STAT_CONTROL initialization across active render backends. */
+    /* PIXEL_PIPE_STAT_CONTROL initialization across active render backends
+     * (Mesa sid.h: COUNTER_ID(0)<<3 | STRIDE(2)<<9 | INSTANCE_EN_LO<<11, INSTANCE_EN_HI>>21). */
     const uint32_t rbs = (cfg->max_render_backends > 0u && cfg->max_render_backends <= 32u)
                              ? cfg->max_render_backends
                              : (cfg->gpu_profile.num_se * 4u);
@@ -1324,8 +1499,8 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         return false;
     gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 2u));
     gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_PIXEL_PIPE_STAT_CONTROL, 1u));
-    gm_native_gfx_ib_emit_dw(chain, (2u << 3) | ((uint32_t)(rb_mask & 0xFFFFu) << 16));
-    gm_native_gfx_ib_emit_dw(chain, (uint32_t)((rb_mask >> 16) & 0xFFFFu));
+    gm_native_gfx_ib_emit_dw(chain, (2u << 9) | ((uint32_t)(rb_mask & 0x1FFFFFu) << 11));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(rb_mask >> 21));
 
     if (out_rings)
         *out_rings = rings;
@@ -1577,11 +1752,18 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             break;
         case GM_NATIVE_PM4_OP_EVENT_WRITE:
             o->event_writes++;
+            if (payload_dw >= 1u && (p[0] & 0x3Fu) == GM_NATIVE_EVENT_INVALID_GFX12_DB_META) {
+                o->malformed_packets++;
+                return false;
+            }
             break;
         case GM_NATIVE_PM4_OP_RELEASE_MEM:
             o->release_mem_pkts++;
-            if (payload_dw >= 1u && (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS)
+            if (payload_dw >= 1u &&
+                (p[0] & 0x3Fu) == GM_NATIVE_EVENT_BOTTOM_OF_PIPE_TS &&
+                (p[0] & GM_NATIVE_RELEASE_MEM_PWS_ENABLE) == 0u) {
                 o->wa_bop_pkts++;
+            }
             break;
         case GM_NATIVE_PM4_OP_ACQUIRE_MEM:
             o->acquire_mem_pkts++;

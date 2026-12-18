@@ -356,15 +356,20 @@ bool NativeGfxRunner::init(std::string &out_error) {
     /* Timeline wait/signal deps are forwarded directly to ac_drm_darwin_submit_pm4_timeline. */
 
     /* Allocate zero-page sentinel BO, border color table BO, and GE attribute/pos/prim ring BO. */
+    const PlacementDecision shared_wc =
+        choose_memory_placement(impl_->bar_info.bar_class, StorageMode::Shared,
+                                CpuCacheMode::WriteCombined, false);
+    const MemDomain cpu_dom = shared_wc.valid ? shared_wc.domain : MemDomain::Gtt;
+
     bool reused = false;
-    if (!impl_->pool->acquire(kPageBytes, kPageBytes, MemDomain::Vram,
-                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeNc,
+    if (!impl_->pool->acquire(kPageBytes, kPageBytes, cpu_dom,
+                              kVmFlagReadable | kVmFlagWriteable | kVmFlagMtypeUc,
                               true, 1ull, true, zero_page_bo_, &reused, out_error)) {
         shutdown();
         return false;
     }
-    if (!impl_->pool->acquire(kBorderColorBytes, kPageBytes, MemDomain::Vram,
-                              kVmFlagReadable | kVmFlagMtypeNc,
+    if (!impl_->pool->acquire(kBorderColorBytes, kPageBytes, cpu_dom,
+                              kVmFlagReadable | kVmFlagMtypeUc,
                               true, 1ull, true, border_color_bo_, &reused, out_error)) {
         shutdown();
         return false;
@@ -381,8 +386,8 @@ bool NativeGfxRunner::init(std::string &out_error) {
 
     /* Ring-offsets descriptor table (s[0:1] via R_00B210_SPI_SHADER_PGM_LO_GS):
      * offset 0 holds the 16-byte GFX12 Attribute Ring SQ_BUF_RSRC V# descriptor. */
-    if (!impl_->pool->acquire(kPageBytes, kPageBytes, MemDomain::Vram,
-                              kVmFlagReadable | kVmFlagMtypeNc,
+    if (!impl_->pool->acquire(kPageBytes, kPageBytes, cpu_dom,
+                              kVmFlagReadable | kVmFlagMtypeUc,
                               true, 1ull, true, ring_offsets_bo_, &reused, out_error)) {
         shutdown();
         return false;
@@ -392,22 +397,23 @@ bool NativeGfxRunner::init(std::string &out_error) {
         ac_build_attr_ring_descriptor(GFX12,
                                       impl_->rad_info.compiler_info.has_desc_resource_level,
                                       attr_ring_bo_.gpu_va,
-                                      ge_rings_.total_ring_bytes,
+                                      ge_rings_.attribute_ring_total_bytes,
                                       0u,
                                       attr_desc);
         std::memcpy(ring_offsets_bo_.cpu, attr_desc, sizeof(attr_desc));
         cpu_full_fence();
     }
 
-    /* Allocate chained IB chunk BOs (CPU-mapped GTT/VRAM). */
+    /* Allocate chained IB chunk BOs in GTT with EXECUTABLE + MTYPE_UC PTEs.
+     * GFX12 UTCL2 requires AMDGPU_VM_PAGE_EXECUTABLE on all CP-fetched IB pages
+     * (and MTYPE_UC guarantees CPU IB writes are immediately coherent on UMQ/KGQ). */
     ib_chunks_.resize(kGfxIbChunkCount);
-    const PlacementDecision ib_place =
-        choose_memory_placement(impl_->bar_info.bar_class, StorageMode::Shared,
-                                CpuCacheMode::WriteCombined, false);
+    const uint64_t ib_vm_flags =
+        kVmFlagReadable | kVmFlagWriteable | kVmFlagExecutable | kVmFlagMtypeUc;
     for (uint32_t i = 0u; i < kGfxIbChunkCount; ++i) {
         if (!impl_->pool->acquire(kGfxIbChunkBytes, kPageBytes,
-                                  ib_place.valid ? ib_place.domain : MemDomain::Gtt,
-                                  kVmFlagReadable | kVmFlagMtypeNc,
+                                  MemDomain::Gtt,
+                                  ib_vm_flags,
                                   true, 1ull, false, ib_chunks_[i], &reused, out_error)) {
             shutdown();
             return false;
@@ -568,7 +574,7 @@ bool NativeGfxRunner::alloc_surface(const NativeTextureDesc &desc,
                                               out_surf.layout.is_linear ? kPageBytes : kTiled64KAlignBytes);
     bool reused = false;
     if (!impl_->pool->acquire(out_surf.layout.total_size, align, p.domain, p.vm_flags,
-                              p.cpu_mapped, 1ull, true, out_surf.bo, &reused, out_error)) {
+                              p.cpu_mapped, 1ull, p.cpu_mapped, out_surf.bo, &reused, out_error)) {
         return false;
     }
     out_surf.pixel_format = desc.pixel_format;
@@ -633,6 +639,8 @@ NativeGfxSubmitResult NativeGfxRunner::run_render_pass(const NativeGfxRenderPass
 
     gm_native_gfx12_preamble_config_t pre = preamble_cfg_;
     pre.wa = spec.wa;
+    if (pre.wa.pfp_fw_version == 0u)
+        pre.wa.pfp_fw_version = preamble_cfg_.wa.pfp_fw_version;
     if (!encode_gfx_render_pass(spec, spec.emit_preamble ? &pre : nullptr, chain, res))
         return res;
 

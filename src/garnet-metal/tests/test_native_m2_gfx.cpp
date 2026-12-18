@@ -179,6 +179,55 @@ static int test_all_six_rdna4_skus_ge_rings_and_preamble() {
         CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0286F0_SPI_GFX_SCRATCH_BASE_HI, &reg_val));
         CHECK(reg_val == static_cast<uint32_t>((pre.gfx_scratch_va >> 40) & 0xFFu));
 
+        /* Verify exact GFX12 preamble bitfields against Mesa gfx12.json. */
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_00B0C0_SPI_SHADER_REQ_CTRL_PS, &reg_val));
+        CHECK(reg_val == 0x7u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_0286E4_SPI_BARYC_SSAA_CNTL, &reg_val));
+        CHECK(reg_val == (1u << 2));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028830_PA_SU_SMALL_PRIM_FILTER, &reg_val));
+        CHECK(reg_val == 0x41u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028840_PA_STEREO_CNTL, &reg_val));
+        CHECK(reg_val == 2u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL, &reg_val));
+        CHECK(reg_val == 2u);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C44_PA_SC_BINNER_CNTL_0, &reg_val));
+        CHECK(reg_val == GM_NATIVE_PA_SC_BINNER_CNTL_0_DISABLED);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C48_PA_SC_BINNER_CNTL_1, &reg_val));
+        CHECK(reg_val == (254u | (511u << 16)));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C4C_PA_SC_BINNER_CNTL_2, &reg_val));
+        CHECK(reg_val == (1u << 23));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_031128_SPI_GRP_LAUNCH_GUARANTEE_EN, &reg_val));
+        CHECK(reg_val == ((1u << 0) | (1u << 2) | (1u << 3) | (2u << 5) | (2u << 8) | (1u << 11) | (1u << 15)));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_03112C_SPI_GRP_LAUNCH_GUARANTEE_CT, &reg_val));
+        CHECK(reg_val == ((3u << 0) | (4u << 3) | (4u << 6) | (4u << 10) | (8u << 19)));
+
+        /* Verify GFX12 MES-UMQ preamble emits PWS RELEASE_MEM first (no CONTEXT_CONTROL
+         * or PKT3_CLEAR_STATE), initializes PA_SC_CLIPRECT_RULE=0xFFFF + guardband + VRS,
+         * and PIXEL_PIPE_STAT_CONTROL matches Mesa sid.h shifts. */
+        CHECK(ib_buf[0] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_RELEASE_MEM, 6u));
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02820C_PA_SC_CLIPRECT_RULE, &reg_val));
+        CHECK(reg_val == 0x0000FFFFu);
+        CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028848_PA_CL_VRS_CNTL, &reg_val));
+        CHECK(reg_val == 0x00008000u);
+        bool found_pipe_stat = false;
+        const uint64_t exp_rb_mask = (1ull << pre.max_render_backends) - 1ull;
+        for (uint32_t dw_i = 0u; dw_i + 3u < chain.chunks[0].len_dw; ++dw_i) {
+            if (ib_buf[dw_i] == gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 2u) &&
+                ib_buf[dw_i + 1u] == GM_NATIVE_EVENT_WORD(GM_NATIVE_EVENT_PIXEL_PIPE_STAT_CONTROL, 1u)) {
+                CHECK(ib_buf[dw_i + 2u] == ((2u << 9) | (static_cast<uint32_t>(exp_rb_mask & 0x1FFFFFu) << 11)));
+                CHECK(ib_buf[dw_i + 3u] == static_cast<uint32_t>(exp_rb_mask >> 21));
+                found_pipe_stat = true;
+                break;
+            }
+        }
+        CHECK(found_pipe_stat);
+
+        /* Verify GFX12 CB_COLOR0_INFO leaves LINEAR_GENERAL=0 and sets SIMPLE_FLOAT=1. */
+        uint32_t linear_cb_info = 0u;
+        CHECK(gm_native_gfx_encode_cb_color_info(GM_NATIVE_FMT_RGBA8_UNORM, true, &linear_cb_info));
+        CHECK((linear_cb_info & GM_NATIVE_CB_INFO_LINEAR_GENERAL) == 0u);
+        CHECK((linear_cb_info & GM_NATIVE_CB_INFO_SIMPLE_FLOAT) != 0u);
+
         /* Reject mismatched address32_hi fail-closed. */
         pre.address32_hi = 0x00000003u;
         gm_native_gfx_ib_chain_init(&chain, 512u);
@@ -345,12 +394,13 @@ static int test_metal_graphics_semantics_registers() {
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028254_PA_SC_VPORT_SCISSOR_0_BR + 8u, &v));
     CHECK(v == 0u);
 
-    /* PA_SU_SC_MODE_CNTL: CCW + Y-flip => FACE_CW=1, CULL_BACK=1, PROVOKING_VTX_LAST=1 */
+    /* PA_SU_SC_MODE_CNTL: CCW + Y-flip => FACE_CW=1, CULL_BACK=1, PROVOKING_VTX_LAST=1, VTX_WINDOW_OFFSET_EN=0 */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_02881C_PA_SU_SC_MODE_CNTL, &v));
     CHECK((v & GM_NATIVE_PA_SU_SC_FACE_CW) != 0u);
     CHECK((v & GM_NATIVE_PA_SU_SC_CULL_BACK) != 0u);
     CHECK((v & GM_NATIVE_PA_SU_SC_CULL_FRONT) == 0u);
     CHECK((v & GM_NATIVE_PA_SU_SC_PROVOKING_VTX_LAST) != 0u);
+    CHECK((v & GM_NATIVE_PA_SU_SC_VTX_WINDOW_OFFSET_EN) == 0u);
 
     /* PA_CL_VS_OUT_CNTL: CCDIST0 (bit 0) & CCDIST1 (bit 5) & USE_VTX_POINT_SIZE */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028818_PA_CL_VS_OUT_CNTL, &v));
@@ -369,9 +419,11 @@ static int test_metal_graphics_semantics_registers() {
     CHECK((v & GM_NATIVE_SPI_INTERP_PNT_SPRITE_ENA) != 0u);
     CHECK((v & GM_NATIVE_SPI_INTERP_PNT_SPRITE_TOP_1) == 0u);
 
-    /* PA_SC_LINE_CNTL diamond exit */
+    /* PA_SC_LINE_CNTL diamond exit & PA_SC_MODE_CNTL_0 VPORT_SCISSOR_ENABLE | ALTERNATE_RBS_PER_TILE (0x22) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL, &v));
     CHECK((v & GM_NATIVE_PA_SC_LINE_DX10_DIAMOND_TEST_ENA) != 0u);
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0, &v));
+    CHECK(v == (GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN | GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE));
 
     return 0;
 }
@@ -583,11 +635,18 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK(((v >> 26) & 3u) == 1u); /* COMPRESSION_MODE=1 */
     CHECK((v & GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS) == 0u);
 
-    /* Dual-Source Blend on CB_BLEND0_CONTROL */
+    /* Dual-Source Blend on CB_BLEND0_CONTROL (DISABLE_ROP3 must stay 0) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &v));
     CHECK((v & GM_NATIVE_CB_BLEND_ENABLE) != 0u);
+    CHECK((v & GM_NATIVE_CB_BLEND_DISABLE_ROP3) == 0u);
     CHECK(((v >> 8) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_COLOR);
     CHECK(((v >> 24) & 0x1Fu) == GM_NATIVE_BLEND_INV_SRC1_ALPHA);
+    /* Non-blended MRT1 must encode CB_BLEND1_CONTROL = 0 (DISABLE_ROP3 = 0 for CB_NORMAL ROP3_COPY). */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL + 4u, &v));
+    CHECK(v == 0u);
+    /* Disabled depth/stencil must encode ZFUNC=ALWAYS, STENCILFUNC=ALWAYS, STENCILFUNC_BF=ALWAYS (0x00700770). */
+    CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, &v));
+    CHECK(v == 0x00700770u);
 
     /* Target write mask matches wmasks[0..3] */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028850_CB_TARGET_MASK, &v));
@@ -716,6 +775,30 @@ static int test_draw_packets_barriers_and_runner_linux_contract() {
     CHECK(res.barriers_elided == 2u); /* Draw 1 (initial) and Draw 4 (independent BO 300) */
     CHECK(res.oracle.out_of_range_regs == 0u);
     CHECK(res.oracle.malformed_packets == 0u);
+
+    uint32_t rv = 0u;
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028184_PA_SC_SCREEN_SCISSOR_BR, &rv));
+    CHECK(rv == (1280u | (720u << 16))); /* PA_SC_SCREEN_SCISSOR_BR is exclusive (x+w, y+h) */
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028200_PA_SC_WINDOW_OFFSET, &rv));
+    CHECK(rv == 0u);
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028208_PA_SC_WINDOW_SCISSOR_BR, &rv));
+    CHECK(rv == ((1280u - 1u) | ((720u - 1u) << 16)));
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028064_DB_VIEWPORT_CONTROL, &rv));
+    CHECK(rv == 1u);
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, &rv));
+    CHECK((rv & (1u << 5)) == 0u); /* GS_EN must stay 0 for pure NGG-VS */
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, &rv));
+    CHECK(rv == 5u); /* SX_RT_EXPORT_8_8_8_8 */
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028780_CB_BLEND0_CONTROL, &rv));
+    CHECK(rv == 0u);
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, &rv));
+    CHECK(rv == 1u);
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, &rv));
+    CHECK(rv == (1u << 2));
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_030998_VGT_GS_OUT_PRIM_TYPE, &rv));
+    CHECK(rv == GM_NATIVE_OUTPRIM_TRISTRIP);
+    CHECK(gm_native_oracle_get_reg(&res.oracle, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT, &rv));
+    CHECK(rv == GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED);
 
     char summary[256];
     CHECK(gm_native_oracle_format_summary(&res.oracle, summary, sizeof(summary)) > 0u);
