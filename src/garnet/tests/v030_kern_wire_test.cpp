@@ -193,6 +193,20 @@ static void test_ip_dispatch_bridge() {
           reg->unregisterInstance(h2) == RegistryStatus::kNotFound &&
           reg->activeCount() == 2u &&
           std::strcmp(registry_status_name(RegistryStatus::kOk), "active") == 0);
+
+    // 5. Real VBIOS-carved VRAM registerInstance regression (RX 9070 GRE 12224 MiB)
+    const SkuInfo *greSku = lookup_sku(kVendorAmd, 0x7550u, 0xC2u);
+    InstanceRegisterParams pGre = p0;
+    pGre.pciRegistryId = 0x10000004ull;
+    pGre.bdf           = PciBdf { 0u, 6u, 0u, 0u };
+    pGre.pciRevId      = 0xC2u;
+    pGre.vram          = build_vram_geometry(12224ull << 20, 12224ull << 20, 0xA000000000ull, 16ull << 30, greSku);
+    InstanceHandle hGre {};
+    check("RX 9070 GRE (7550 C2) with VBIOS-carved 12224 MiB VRAM registers cleanly",
+          greSku != nullptr &&
+          reg->registerInstance(pGre, *tbl, hGre) == RegistryStatus::kOk &&
+          hGre.isValid() &&
+          reg->unregisterInstance(hGre) == RegistryStatus::kOk);
 }
 
 static void test_vram_slab_bridge() {

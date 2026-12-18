@@ -117,9 +117,19 @@ void test_rdna4_sku_table_and_r9700() {
           std::strcmp(n9070->marketingName, "Radeon RX 9070") == 0);
 
     const SkuInfo *gre = lookup_sku(kVendorAmd, 0x7550u, 0xC2u);
-    check("7550 C2 RX 9070 GRE 48 CU / 12 GiB / 192-bit",
+    check("7550 C2 RX 9070 GRE 48 CU / 12 GiB / 192-bit / 8 disp chans",
           gre && gre->geometry.activeCus == 48u && gre->minVramGiB == 12u &&
-          gre->maxVramGiB == 12u && gre->geometry.vramBusWidthBits == 192u);
+          gre->maxVramGiB == 12u && gre->geometry.vramBusWidthBits == 192u &&
+          gre->geometry.displayMallChans == 8u);
+    check("VBIOS-carved VRAM accepted across Navi 48 SKUs, out-of-range rejected",
+          sku_vram_plausible(xt, 16304ull << 20) &&
+          !sku_vram_plausible(xt, 15871ull << 20) &&
+          !sku_vram_plausible(xt, 16385ull << 20) &&
+          sku_vram_plausible(n9070, 16304ull << 20) &&
+          sku_vram_plausible(gre, 12224ull << 20) &&
+          !sku_vram_plausible(gre, 11775ull << 20) &&
+          !sku_vram_plausible(gre, 12289ull << 20) &&
+          !sku_vram_plausible(gre, 16ull << 30));
 
     // Navi 48 workstation / AI PRO R9700 32 GB (1002:7551) — unlocked
     const SkuInfo *r9700 = lookup_sku(kVendorAmd, 0x7551u, 0xC0u);
@@ -132,8 +142,12 @@ void test_rdna4_sku_table_and_r9700() {
           r9700->geometry.mallSizeMiB == 64u &&
           r9700->expectedSdma == (IpVersion{7u, 0u, 1u}) &&
           r9700->expectedMp0 == (IpVersion{14u, 0u, 3u}));
-    check("R9700 accepts 32 GiB VRAM, rejects 16 GiB",
-          sku_vram_plausible(r9700, 32ull << 30) && !sku_vram_plausible(r9700, 16ull << 30));
+    check("R9700 accepts 32 GiB and VBIOS-carved 32688 MiB, rejects 16 GiB / overflow",
+          sku_vram_plausible(r9700, 32ull << 30) &&
+          sku_vram_plausible(r9700, 32688ull << 20) &&
+          !sku_vram_plausible(r9700, 32255ull << 20) &&
+          !sku_vram_plausible(r9700, 32769ull << 20) &&
+          !sku_vram_plausible(r9700, 16ull << 30));
 
     const SkuInfo *r9700s = lookup_sku(kVendorAmd, 0x7551u, 0xC1u);
     check("7551 C1 AI PRO R9700S unlocked 32 GB",
@@ -154,15 +168,21 @@ void test_rdna4_sku_table_and_r9700() {
           n9060xt->expectedSdma == (IpVersion{7u, 0u, 0u}) &&
           n9060xt->expectedMp0 == (IpVersion{14u, 0u, 2u}) &&
           n9060xt->pspFwReservMinSos == 0x003b0e0du);
-    check("RX 9060 XT accepts both 8 GiB and 16 GiB, rejects 4 GiB / 32 GiB",
+    check("RX 9060 XT accepts VBIOS-carved 8G/16G and nominal, rejects 4 GiB / 32 GiB",
+          sku_vram_plausible(n9060xt, 8112ull << 20) &&
           sku_vram_plausible(n9060xt, 8ull << 30) &&
+          sku_vram_plausible(n9060xt, 16304ull << 20) &&
           sku_vram_plausible(n9060xt, 16ull << 30) &&
+          !sku_vram_plausible(n9060xt, 7679ull << 20) &&
           !sku_vram_plausible(n9060xt, 4ull << 30) &&
           !sku_vram_plausible(n9060xt, 32ull << 30));
 
     const SkuInfo *n9060 = lookup_sku(kVendorAmd, 0x7590u, 0xC7u);
-    check("7590 C7 RX 9060 28 CU / 8 GiB",
-          n9060 && n9060->geometry.activeCus == 28u && n9060->maxVramGiB == 8u);
+    check("7590 C7 RX 9060 28 CU / 8 GiB accepts VBIOS-carved 8112 MiB",
+          n9060 && n9060->geometry.activeCus == 28u && n9060->maxVramGiB == 8u &&
+          sku_vram_plausible(n9060, 8112ull << 20) &&
+          !sku_vram_plausible(n9060, 7679ull << 20) &&
+          !sku_vram_plausible(n9060, 8193ull << 20));
 
     // Unknown revision fallback still resolves family, while unsupported PCI IDs fail closed
     const SkuInfo *futureRev = lookup_sku(kVendorAmd, 0x7551u, 0xEEu);

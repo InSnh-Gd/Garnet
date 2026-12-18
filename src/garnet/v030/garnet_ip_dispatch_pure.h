@@ -179,7 +179,7 @@ constexpr SkuInfo kRdna4Skus[] = {
         { 12u, 0u, 1u }, { 12u, 0u, 1u }, { 12u, 1u, 0u },
         { 7u, 0u, 1u },  { 5u, 0u, 0u },  { 4u, 0u, 1u }, { 14u, 0u, 3u },
         0x003a0e14u, 12u, 12u,
-        { 4u, 2u, 4u, 8u, 48u, 24u, 192u, 48u, 16u },
+        { 4u, 2u, 4u, 8u, 48u, 24u, 192u, 48u, 8u },
         kBaseRdna4Caps,
     },
     {
@@ -288,7 +288,13 @@ inline const SkuInfo *lookup_sku(uint16_t vendorId, uint16_t deviceId, uint8_t p
 inline bool sku_vram_plausible(const SkuInfo *sku, uint64_t totalVramBytes) {
     if (!sku || totalVramBytes == 0ull) return false;
     constexpr uint64_t kGiB = 1ull << 30;
-    const uint64_t lo = static_cast<uint64_t>(sku->minVramGiB) * kGiB;
+    // VBIOS/firmware carves 64-80 MiB below nominal GiB in RCC_CONFIG_MEMSIZE
+    // (e.g. ~8112, 12224, ~16304, ~32688 MiB); allow bounded slack below minVramGiB.
+    constexpr uint64_t kMaxVbiosReserveBytes = 512ull << 20;
+    const uint64_t minNominal = static_cast<uint64_t>(sku->minVramGiB) * kGiB;
+    const uint64_t lo = (minNominal > kMaxVbiosReserveBytes)
+                            ? (minNominal - kMaxVbiosReserveBytes)
+                            : minNominal;
     const uint64_t hi = static_cast<uint64_t>(sku->maxVramGiB) * kGiB;
     return totalVramBytes >= lo && totalVramBytes <= hi;
 }
