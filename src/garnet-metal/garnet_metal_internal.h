@@ -379,10 +379,19 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_v2_fn)(VkDevice dev,
         RDNA4LOG(__VA_ARGS__); \
     } \
 } while (0)
+/* Default-visible rate-limited failure/fallback diagnostics (first 8 hits + powers of two). */
+#define RDNA4LOG_DIAG_RL(fmt, ...) do { \
+    static _Atomic uint64_t _rdna4_diag_rl_cnt = 0ull; \
+    uint64_t _rdna4_diag_rl_n = 0ull; \
+    if (gm_diag_rate_limit_hit(&_rdna4_diag_rl_cnt, &_rdna4_diag_rl_n)) { \
+        rdna4_diag_log("[#%llu] " fmt, (unsigned long long)_rdna4_diag_rl_n, ##__VA_ARGS__); \
+    } \
+} while (0)
 
 #define RDNA4_OPT_NOZERO ((MTLResourceOptions)(1u << 24))
 #define RDNA4_OPT_HOST_CACHED ((MTLResourceOptions)(1u << 25))
-#define RDNA4_OPT_INTERNAL_MASK (RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED)
+#define RDNA4_OPT_GTT_ONLY ((MTLResourceOptions)(1u << 26))
+#define RDNA4_OPT_INTERNAL_MASK (RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED | RDNA4_OPT_GTT_ONLY)
 #define RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS ((NSUInteger)(1u << 2))
 
 typedef struct {
@@ -804,6 +813,7 @@ GARNET_INTERNAL_EXTERN uint64_t rdna4_now(void);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_resource_uid(_Atomic uint64_t *slot);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_managed_any_dirty_count(void);
 GARNET_INTERNAL_EXTERN GM_COLD void rdna4_verbose_log(const char *fmt, ...);
+GARNET_INTERNAL_EXTERN GM_COLD void rdna4_diag_log(const char *fmt, ...);
 GARNET_INTERNAL_EXTERN int  rdna4_find_mem(uint32_t bits, VkMemoryPropertyFlags req);
 GARNET_INTERNAL_EXTERN BOOL rdna4_requirements2(VkBuffer buf, VkImage img,
                                                 VkMemoryRequirements *mrOut,
@@ -1378,6 +1388,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     uint64_t _ioAccelBoSize;
     uint64_t _ioAccelSyncFenceToken;
     uint64_t _ioAccelSyncFenceVal;
+    _Atomic uint64_t _iosWritebackLatestGen;
     RDNA4_RES_IVARS
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;

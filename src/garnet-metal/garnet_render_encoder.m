@@ -534,7 +534,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const BOOL fullClearOverwrite = (ca.loadAction == MTLLoadActionClear &&
                                          ca.level == 0u && ca.slice == 0u &&
                                          _rtW >= attW && _rtH >= attH);
-        [cb rdna4IOWritten:t skipIoAccelPageon:fullClearOverwrite];
+        if (ca.storeAction != MTLStoreActionDontCare) {
+            [cb rdna4IOWritten:t skipIoAccelPageon:fullClearOverwrite];
+        } else if (!fullClearOverwrite) {
+            [cb rdna4TouchLinearTexture:t skipIoAccelPageon:NO forWrite:NO];
+        }
         [_passAtts addObject:t];
         if (!_encSamples) _encSamples = (uint32_t)(t->_samples ?: 1u);
 

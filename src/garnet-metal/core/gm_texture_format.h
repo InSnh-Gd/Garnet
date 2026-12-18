@@ -320,6 +320,23 @@ bool     gm_buf_tex_fallback_skip_zero_ok(uint32_t tex_type, uint32_t mip_levels
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
 void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);
+/* Streaming-load (MOVNTDQA on x86_64 SSE4.1) row copy for emergency WC BAR0 VRAM readback. */
+void     gm_plane_copy_rows_wc(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);
+
+/* Format-list plan for shared-VRAM IOAccel VkImage creation/probing so mutable
+ * sRGB/linear pairs (e.g. BGRA8/BGRA8_sRGB, RGBA8/RGBA8_sRGB) chain
+ * VkImageFormatListCreateInfo and keep GFX12 DCC enabled in RADV. */
+typedef struct {
+    VkFormat formats[2];
+    uint32_t format_count;
+    bool     attach_format_list;
+    bool     dcc_pair_compatible;
+} gm_ioaccel_format_list_plan_t;
+
+gm_ioaccel_format_list_plan_t gm_ioaccel_format_list_plan(VkFormat base_vk_fmt,
+                                                          VkFormat srgb_partner,
+                                                          VkImageCreateFlags image_flags,
+                                                          VkImageUsageFlags image_usage);
 
 /* Validates whether a Path-3 IOSurface staging buffer can be zero-copy imported via
  * VK_EXT_external_memory_host. macOS IOSurfaces are backed by whole 4 KiB VM pages

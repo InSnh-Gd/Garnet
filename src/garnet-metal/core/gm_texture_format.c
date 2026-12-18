@@ -594,6 +594,78 @@ void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, si
     for (size_t y = 0; y < rows; ++y) memcpy(dst + pitch * y, src + pitch * y, width_bytes);
 }
 
+#if (defined(__x86_64__) || defined(__amd64__)) && defined(__SSE4_1__)
+#include <smmintrin.h>
+static void gm_wc_copy_span(uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t i = 0u;
+    uintptr_t saddr = (uintptr_t)src;
+    size_t misalign = (size_t)(saddr & 15u);
+    if (misalign != 0u) {
+        size_t head = 16u - misalign;
+        if (head > len) head = len;
+        memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        len -= head;
+    }
+    while (i + 64u <= len) {
+        __m128i v0 = _mm_stream_load_si128((const __m128i *)(const void *)(src + i));
+        __m128i v1 = _mm_stream_load_si128((const __m128i *)(const void *)(src + i + 16u));
+        __m128i v2 = _mm_stream_load_si128((const __m128i *)(const void *)(src + i + 32u));
+        __m128i v3 = _mm_stream_load_si128((const __m128i *)(const void *)(src + i + 48u));
+        _mm_storeu_si128((__m128i *)(void *)(dst + i), v0);
+        _mm_storeu_si128((__m128i *)(void *)(dst + i + 16u), v1);
+        _mm_storeu_si128((__m128i *)(void *)(dst + i + 32u), v2);
+        _mm_storeu_si128((__m128i *)(void *)(dst + i + 48u), v3);
+        i += 64u;
+    }
+    while (i + 16u <= len) {
+        __m128i v = _mm_stream_load_si128((const __m128i *)(const void *)(src + i));
+        _mm_storeu_si128((__m128i *)(void *)(dst + i), v);
+        i += 16u;
+    }
+    if (i < len) {
+        memcpy(dst + i, src + i, len - i);
+    }
+}
+#endif
+
+void gm_plane_copy_rows_wc(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
+    if (!dst || !src || width_bytes == 0u || rows == 0u) return;
+#if (defined(__x86_64__) || defined(__amd64__)) && defined(__SSE4_1__)
+    if (width_bytes == pitch) {
+        gm_wc_copy_span(dst, src, pitch * rows);
+        return;
+    }
+    for (size_t y = 0u; y < rows; ++y) {
+        gm_wc_copy_span(dst + pitch * y, src + pitch * y, width_bytes);
+    }
+#else
+    gm_plane_copy_rows(dst, src, width_bytes, pitch, rows);
+#endif
+}
+
+gm_ioaccel_format_list_plan_t gm_ioaccel_format_list_plan(VkFormat base_vk_fmt,
+                                                          VkFormat srgb_partner,
+                                                          VkImageCreateFlags image_flags,
+                                                          VkImageUsageFlags image_usage) {
+    gm_ioaccel_format_list_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    const bool is_mutable = (image_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0u;
+    const bool has_storage = (image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u;
+    const bool has_pair = (base_vk_fmt != VK_FORMAT_UNDEFINED &&
+                           srgb_partner != VK_FORMAT_UNDEFINED &&
+                           srgb_partner != base_vk_fmt);
+    if (is_mutable && has_pair) {
+        plan.formats[0] = base_vk_fmt;
+        plan.formats[1] = srgb_partner;
+        plan.format_count = 2u;
+        plan.attach_format_list = true;
+    }
+    plan.dcc_pair_compatible = !has_storage && (!is_mutable || plan.attach_format_list);
+    return plan;
+}
+
 bool gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out) {
     if (!g || bpp == 0u || g->bytes_per_element != bpp ||
         g->texture_width == 0u || g->texture_width > g->width ||

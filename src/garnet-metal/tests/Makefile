@@ -26,6 +26,7 @@ CORE_TESTS := \
   test-core-draw-dirty \
   test-core-dynamic-render \
   test-core-hotpath-wiring \
+  test-core-issue21-metal \
   test-core-memory-managed \
   test-core-mlx-wmma \
   test-core-pipeline-core \

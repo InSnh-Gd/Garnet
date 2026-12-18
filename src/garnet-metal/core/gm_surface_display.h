@@ -873,6 +873,42 @@ static inline bool gm_ioaccel_sync_should_attach_wait(uint64_t out_token,
     return true;
 }
 
+/* Compute and validate the plane offset from locked IOSurface base addresses
+ * (never from unlocked IOSurfaceGetBaseAddress reads, which may be NULL or shift
+ * upon first IOSurfaceLock). */
+static inline bool gm_ios_standin_locked_import_ok(uintptr_t locked_surf_base,
+                                                   uintptr_t locked_plane_base,
+                                                   uint64_t stage_bytes,
+                                                   size_t alloc_size,
+                                                   size_t *out_plane_offset) {
+    if (out_plane_offset) *out_plane_offset = 0u;
+    if (locked_surf_base == 0u || locked_plane_base == 0u ||
+        locked_plane_base < locked_surf_base) {
+        return false;
+    }
+    const size_t plane_offset = (size_t)(locked_plane_base - locked_surf_base);
+    if (!gm_ios_staging_import_range_ok(locked_surf_base, plane_offset, stage_bytes, alloc_size)) {
+        return false;
+    }
+    if (out_plane_offset) *out_plane_offset = plane_offset;
+    return true;
+}
+
+/* Decide whether an asynchronous IOSurface standin writeback copy can be safely
+ * coalesced (skipped) because a newer writeback for the same IOSurface texture has
+ * already been committed on the queue.
+ * Always returns false (MUST publish) when:
+ *  - force_sync_publish == true (mid-segment event signal, drawable present,
+ *    synchronous waitUntilCompleted waiter, or replaceRegion sync publish)
+ *  - entry_gen == 0 (untracked / direct synchronous publish)
+ *  - entry_gen >= latest_gen (this entry IS the latest committed writeback). */
+static inline bool gm_ios_writeback_should_skip_publish(uint64_t entry_gen,
+                                                        uint64_t latest_gen,
+                                                        bool force_sync_publish) {
+    if (force_sync_publish || entry_gen == 0ull) return false;
+    return entry_gen < latest_gen;
+}
+
 #ifdef __cplusplus
 }
 #endif
