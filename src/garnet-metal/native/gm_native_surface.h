@@ -207,6 +207,8 @@ struct NativeSurfaceLayout {
     uint32_t          surf_pitch      = 0;
     uint8_t           swizzle_mode    = 0;
     uint8_t           stencil_swizzle_mode = 0;
+    uint8_t           tile_swizzle    = 0;
+    uint8_t           dcc_max_compressed_block_size = 0;
     bool              is_linear       = false;
     bool              has_stencil     = false;
     bool              gfx12_dcc_enabled = false;

@@ -522,11 +522,16 @@ extern "C" {
 #define GM_NATIVE_CB_INFO_SIMPLE_FLOAT                 (1u << 17)
 #define GM_NATIVE_CB_INFO_ROUND_MODE                   (1u << 18)
 
-/* CB_COLOR0_FDCC_CONTROL (0x028C70) */
-#define GM_NATIVE_CB_FDCC_MAX_UCOM_256B                (1u << 2) /* 128B/256B flag bit on GFX12 */
+/* CB_COLOR0_FDCC_CONTROL (0x028C70) - aligned with Mesa 27 gfx12.json & ac_descriptors.c */
+#define GM_NATIVE_CB_FDCC_MAX_UCOM_256B                (1u << 2) /* MAX_UNCOMPRESSED_BLOCK_SIZE(1) = 256B */
 #define GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(b)             (((b) & 0x3u) << 5)
+#define GM_NATIVE_CB_FDCC_MAX_COM_64B                  0u
+#define GM_NATIVE_CB_FDCC_MAX_COM_128B                 1u
+#define GM_NATIVE_CB_FDCC_MAX_COM_256B                 2u
 #define GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS            (1u << 24)
 #define GM_NATIVE_CB_FDCC_COMPRESSION_MODE(m)          (((m) & 0x3u) << 26)
+#define GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD        (1u << 28)
+#define GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(f)            (((f) & 0x3u) << 29)
 
 /* CB_COLOR0_ATTRIB3 (0x028C7C) */
 #define GM_NATIVE_CB_ATTRIB3_MIP0_DEPTH(d)             ((d) & 0x3FFFu)
@@ -592,6 +597,7 @@ extern "C" {
 #define GM_NATIVE_OUTPRIM_TRISTRIP                     2u
 
 /* PA_SC_MODE_CNTL_0 (0x028A48), PA_SC_MODE_CNTL_1 (0x028A4C), PA_SC_BINNER_CNTL_0 (0x028C44) */
+#define GM_NATIVE_PA_SC_MODE0_MSAA_EN                  (1u << 0)
 #define GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN         (1u << 1)
 #define GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE         (1u << 5)
 #define GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT \
@@ -639,6 +645,40 @@ GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE - GM_NATIVE_GFX1
                         "GFX12 VGT_PRIMITIVE_TYPE offset");
 GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_03090C_VGT_INDEX_TYPE - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x243u,
                         "GFX12 VGT_INDEX_TYPE offset");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_PA_SC_MODE0_MSAA_EN == (1u << 0),
+                        "Mesa 27 PA_SC_MODE_CNTL_0.MSAA_ENABLE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_UCOM_256B == (1u << 2),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_UNCOMPRESSED_BLOCK_SIZE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(3u) == (3u << 5),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_COMPRESSED_BLOCK_SIZE bits");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS == (1u << 24),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.FRAGMENT_COMPRESS_DISABLE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_COMPRESSION_MODE(3u) == (3u << 26),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.COMPRESSION_MODE bits");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD == (1u << 28),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.ENABLE_MAX_COMP_FRAG_OVERRIDE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(3u) == (3u << 29),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_COMP_FRAGS bits");
+
+/*
+ * GARNET_FDCC_MODE override:
+ *   -1 (unset / default / "mesa27"): Mesa 27 exact encoding (COMPRESSION_MODE=0)
+ *    0 ("0" / "off" / "disable"):    force FRAGMENT_COMPRESS_DISABLE (kill-switch)
+ *    1 ("1" / "legacy"):             legacy COMPRESSION_MODE=1 triage fallback
+ *    2 ("2" / "mode2"):              COMPRESSION_MODE=2 triage mode
+ */
+static inline int gm_native_fdcc_mode_override(void) {
+    const char *env = getenv("GARNET_FDCC_MODE");
+    if (!env || env[0] == '\0')
+        return -1;
+    if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "disable") == 0)
+        return 0;
+    if (strcmp(env, "1") == 0 || strcmp(env, "legacy") == 0)
+        return 1;
+    if (strcmp(env, "2") == 0 || strcmp(env, "mode2") == 0)
+        return 2;
+    return -1;
+}
 
 /* ---- Inline register & packet helpers ---- */
 

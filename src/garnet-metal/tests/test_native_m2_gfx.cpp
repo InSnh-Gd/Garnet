@@ -630,9 +630,10 @@ static int test_color_targets_dual_source_and_alpha_to_coverage() {
     CHECK(((v >> 8) & 7u) == GM_NATIVE_CB_NUM_FLOAT);
     CHECK((v & GM_NATIVE_CB_INFO_SIMPLE_FLOAT) != 0u);
 
-    /* Inline DCC enabled on MRT0 FDCC_CONTROL */
+    /* Inline DCC enabled on MRT0 FDCC_CONTROL (Mesa 27 encoding: COMPRESSION_MODE=0) */
     CHECK(gm_native_oracle_get_reg(&oracle, GM_NATIVE_R_028C70_CB_COLOR0_FDCC_CONTROL, &v));
-    CHECK(((v >> 26) & 3u) == 1u); /* COMPRESSION_MODE=1 */
+    CHECK(((v >> 26) & 3u) == 0u); /* Mesa 27 COMPRESSION_MODE=0 */
+    CHECK((v & GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD) != 0u);
     CHECK((v & GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS) == 0u);
 
     /* Dual-Source Blend on CB_BLEND0_CONTROL (DISABLE_ROP3 must stay 0) */
