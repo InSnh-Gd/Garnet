@@ -698,6 +698,19 @@ native_m1_compblit_test = executable(
 )
 test('native-m1-compblit', native_m1_compblit_test, suite: ['host', 'metal', 'native'])
 
+native_m2_gfx_test = executable(
+  'garnet-native-m2-gfx-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m2_gfx.cpp',
+    '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+  ),
+  include_directories: [inc_garnet_metal, inc_emu_rdna4],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('native-m2-gfx', native_m2_gfx_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

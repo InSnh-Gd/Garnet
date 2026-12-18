@@ -199,6 +199,7 @@ private:
     std::string marketing_name_;
 
     NativeBo attr_ring_bo_ = {};
+    NativeBo ring_offsets_bo_ = {};
     NativeBo border_color_bo_ = {};
     NativeBo zero_page_bo_ = {};
     NativeBo scratch_bo_ = {};

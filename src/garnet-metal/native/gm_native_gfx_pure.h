@@ -97,14 +97,20 @@ extern "C" {
 #define GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS     0x0000B028u
 #define GM_NATIVE_R_00B02C_SPI_SHADER_PGM_RSRC2_PS     0x0000B02Cu
 #define GM_NATIVE_R_00B030_SPI_SHADER_USER_DATA_PS_0   0x0000B030u
+#define GM_NATIVE_R_00B0C0_SPI_SHADER_REQ_CTRL_PS      0x0000B0C0u
+#define GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS 0x0000B0C4u
+#define GM_NATIVE_R_00B0C8_SPI_SHADER_USER_ACCUM_PS_0  0x0000B0C8u
 
-#define GM_NATIVE_R_00B210_SPI_SHADER_PGM_LO_GS        0x0000B210u
-#define GM_NATIVE_R_00B214_SPI_SHADER_PGM_HI_GS        0x0000B214u
+#define GM_NATIVE_R_00B210_SPI_SHADER_PGM_LO_GS        0x0000B210u /* GFX12 NGG s[0:1] ring_offsets LO */
+#define GM_NATIVE_R_00B214_SPI_SHADER_PGM_HI_GS        0x0000B214u /* GFX12 NGG s[0:1] ring_offsets HI */
+#define GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES        0x0000B218u
 #define GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS     0x0000B21Cu
 #define GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS     0x0000B220u
+#define GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES        0x0000B224u /* GFX12 NGG shader PC (va >> 8) */
 #define GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS     0x0000B228u
 #define GM_NATIVE_R_00B22C_SPI_SHADER_PGM_RSRC2_GS     0x0000B22Cu
 #define GM_NATIVE_R_00B230_SPI_SHADER_USER_DATA_GS_0   0x0000B230u
+#define GM_NATIVE_R_00B2C8_SPI_SHADER_USER_ACCUM_ESGS0 0x0000B2C8u
 
 #define GM_NATIVE_R_00B418_SPI_SHADER_PGM_HI_LS        0x0000B418u
 #define GM_NATIVE_R_00B41C_SPI_SHADER_PGM_RSRC3_HS     0x0000B41Cu
@@ -181,6 +187,7 @@ extern "C" {
 /* SPI Interpolation, PS Inputs & GFX Scratch */
 #define GM_NATIVE_R_028640_SPI_PS_IN_CONTROL           0x00028640u
 #define GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0        0x00028644u
+#define GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT       0x00028648u
 #define GM_NATIVE_R_02864C_SPI_SHADER_POS_FORMAT       0x0002864Cu
 #define GM_NATIVE_R_028650_SPI_SHADER_Z_FORMAT         0x00028650u
 #define GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT       0x00028654u
@@ -237,6 +244,7 @@ extern "C" {
 #define GM_NATIVE_R_028A9C_VGT_REUSE_OFF               0x00028A9Cu
 #define GM_NATIVE_R_028AA0_VGT_DRAW_PAYLOAD_CNTL       0x00028AA0u
 #define GM_NATIVE_R_028ABC_DB_HTILE_SURFACE            0x00028ABCu
+#define GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT         0x00028B3Cu
 #define GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL          0x00028B4Cu
 #define GM_NATIVE_R_028B50_VGT_TESS_DISTRIBUTION       0x00028B50u
 #define GM_NATIVE_R_028B94_PA_SC_HIZ_INFO              0x00028B94u
@@ -1065,6 +1073,7 @@ typedef struct gm_native_gfx12_preamble_config {
     gm_native_gpu_profile_t     gpu_profile;
     uint64_t                    attr_ring_va;          /* 64 KiB aligned, high32 == address32_hi */
     uint32_t                    address32_hi;          /* Upper 32 bits for 32-bit base regs */
+    uint64_t                    ring_offsets_va;       /* 16B-aligned Attribute Ring V# table VA (s[0:1]) */
     uint64_t                    border_color_va;       /* 256B aligned border color table VA */
     uint64_t                    gfx_scratch_va;        /* 256B aligned GFX scratch ring VA (0 if unused) */
     uint32_t                    gfx_scratch_bpw;       /* Scratch bytes per wave (0 if unused) */
@@ -1166,12 +1175,40 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
     if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_0286E8_SPI_TMPRING_SIZE, scratch_regs, 3u))
         return false;
 
-    /* 5. SH shader high-address base registers (LS & PS). */
+    /* 5. GFX12 SH preamble defaults (matching Mesa ac_cmdbuf.c gfx12_init_graphics_preamble_state). */
     const uint32_t mem_base_hi = (cfg->address32_hi >> 8) & 0xFFFFu;
+    const uint32_t accum_zero[4] = {0u, 0u, 0u, 0u};
+    if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, 0x0000FFFFu))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B0C0_SPI_SHADER_REQ_CTRL_PS,
+                                       (1u << 12) | 3u))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B0C8_SPI_SHADER_USER_ACCUM_PS_0, accum_zero, 4u))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, mem_base_hi))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0xFFFFFDFDu))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B2C8_SPI_SHADER_USER_ACCUM_ESGS0, accum_zero, 4u))
+        return false;
     if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B418_SPI_SHADER_PGM_HI_LS, mem_base_hi))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B41C_SPI_SHADER_PGM_RSRC3_HS, 0xFFFFFFFFu))
+        return false;
+    if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B4C8_SPI_SHADER_USER_ACCUM_LSHS0, accum_zero, 4u))
         return false;
     if (!gm_native_gfx_emit_set_sh_reg(chain, GM_NATIVE_R_00B024_SPI_SHADER_PGM_HI_PS, mem_base_hi))
         return false;
+    if (cfg->ring_offsets_va != 0ull) {
+        if (!gm_native_va_is_canonical_48(cfg->ring_offsets_va))
+            return false;
+        const uint32_t ring_va[2] = {
+            (uint32_t)(cfg->ring_offsets_va & 0xFFFFFFFFu),
+            (uint32_t)(cfg->ring_offsets_va >> 32)
+        };
+        if (!gm_native_gfx_emit_set_sh_reg_seq(chain, GM_NATIVE_R_00B210_SPI_SHADER_PGM_LO_GS, ring_va, 2u))
+            return false;
+    }
 
     /* 6. GFX12 Context preamble defaults (matching Mesa ac_cmdbuf.c gfx12_init_graphics_preamble_state). */
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028040_DB_GL1_INTERFACE_CONTROL, 0u))

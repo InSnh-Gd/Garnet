@@ -218,6 +218,8 @@ typedef struct gm_native_gfx_pipeline_state {
     bool     ps_wave32;
 
     /* Export & interpolation formats */
+    uint32_t spi_gs_out_config_ps;
+    uint32_t spi_shader_idx_format;
     uint32_t spi_shader_pos_format;
     uint32_t spi_shader_z_format;
     uint32_t spi_shader_col_format;
@@ -226,6 +228,8 @@ typedef struct gm_native_gfx_pipeline_state {
     uint32_t spi_ps_in_control;
     uint32_t spi_ps_input_cntl[32];
     uint32_t num_ps_inputs;
+    uint32_t vgt_gs_instance_cnt;
+    uint32_t vgt_primitiveid_en;
     uint32_t ge_cntl;
     uint32_t ge_ngg_subgrp_cntl;
     uint32_t ge_max_output_per_subgroup;
@@ -1129,31 +1133,38 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         return false;
     }
 
-    /* NGG VS/GS stage SH registers */
-    const uint32_t gs_pgm[2] = {
-        (uint32_t)((pso->gs_code_va >> 8) & 0xFFFFFFFFu),
-        (uint32_t)((pso->gs_code_va >> 40) & 0xFFu)
-    };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B210_SPI_SHADER_PGM_LO_GS, gs_pgm, 2u))
+    /* NGG VS/GS stage SH registers (GFX12 silicon ABI:
+     *   0x00B224 SPI_SHADER_PGM_LO_ES = NGG PC (va >> 8);
+     *   0x00B210 SPI_SHADER_PGM_LO_GS is reserved for 64-bit ring_offsets in preamble;
+     *   0x00B21C SPI_SHADER_PGM_RSRC3_GS holds CU_EN from preamble — only override if nonzero.) */
+    const uint32_t gs_pgm_lo = (uint32_t)((pso->gs_code_va >> 8) & 0xFFFFFFFFu);
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, gs_pgm_lo))
         return false;
-    const uint32_t gs_rsrc34[2] = { pso->gs_rsrc3, pso->gs_rsrc4 };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, gs_rsrc34, 2u))
+    if (pso->gs_rsrc3 != 0u) {
+        if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, pso->gs_rsrc3))
+            return false;
+    }
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, pso->gs_rsrc4))
         return false;
     const uint32_t gs_rsrc12[2] = { pso->gs_rsrc1, pso->gs_rsrc2 };
     if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS, gs_rsrc12, 2u))
         return false;
 
-    /* PS stage SH registers */
-    const uint32_t ps_rsrc34[2] = { pso->ps_rsrc3, pso->ps_rsrc4 };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, ps_rsrc34, 2u))
+    /* PS stage SH registers (0x00B018 RSRC3_PS holds CU_EN from preamble — only override if nonzero) */
+    if (pso->ps_rsrc3 != 0u) {
+        if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, pso->ps_rsrc3))
+            return false;
+    }
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, pso->ps_rsrc4))
         return false;
-    const uint32_t ps_pgm_rsrc[4] = {
-        (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu),
-        (uint32_t)((pso->ps_code_va >> 40) & 0xFFu),
-        pso->ps_rsrc1,
-        pso->ps_rsrc2
-    };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS, ps_pgm_rsrc, 4u))
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS,
+                                  (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu)))
+        return false;
+    const uint32_t ps_rsrc12[2] = { pso->ps_rsrc1, pso->ps_rsrc2 };
+    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS, ps_rsrc12, 2u))
+        return false;
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS,
+                                  pso->spi_gs_out_config_ps))
         return false;
 
     /* SPI export formats & PS inputs */
@@ -1163,12 +1174,13 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl))
         return false;
 
-    const uint32_t spi_fmt[3] = {
+    const uint32_t spi_fmt[4] = {
+        pso->spi_shader_idx_format,
         pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u, /* POS0 = 4COMP */
         pso->spi_shader_z_format,
         pso->spi_shader_col_format
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_02864C_SPI_SHADER_POS_FORMAT, spi_fmt, 3u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_fmt, 4u))
         return false;
 
     const uint32_t ps_ena_addr[2] = { pso->spi_ps_input_ena, pso->spi_ps_input_addr };
@@ -1188,6 +1200,9 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en))
         return false;
 
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, pso->vgt_gs_instance_cnt))
+        return false;
+
     if (pso->ge_max_output_per_subgroup != 0u) {
         if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP,
                                        pso->ge_max_output_per_subgroup))
@@ -1199,6 +1214,8 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03096C_GE_CNTL, pso->ge_cntl))
             return false;
     }
+    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030988_VGT_PRIMITIVEID_EN, pso->vgt_primitiveid_en))
+        return false;
 
     enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
     return true;

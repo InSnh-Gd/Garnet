@@ -12,6 +12,7 @@
 #if __has_include("garnet_mesa_abi_flags.h")
 #include "garnet_mesa_abi_flags.h"
 #endif
+#include "amd/common/ac_descriptors.h"
 #include "amd/common/ac_gpu_info.h"
 #include "amd/common/ac_linux_drm.h"
 #include "amd/common/darwin/ac_darwin_drm.h"
@@ -377,6 +378,26 @@ bool NativeGfxRunner::init(std::string &out_error) {
         return false;
     }
 
+    /* Ring-offsets descriptor table (s[0:1] via R_00B210_SPI_SHADER_PGM_LO_GS):
+     * offset 0 holds the 16-byte GFX12 Attribute Ring SQ_BUF_RSRC V# descriptor. */
+    if (!impl_->pool->acquire(kPageBytes, kPageBytes, MemDomain::Vram,
+                              kVmFlagReadable | kVmFlagMtypeNc,
+                              true, 1ull, true, ring_offsets_bo_, &reused, out_error)) {
+        shutdown();
+        return false;
+    }
+    if (ring_offsets_bo_.cpu_ptr != nullptr) {
+        uint32_t attr_desc[4] = {};
+        ac_build_attr_ring_descriptor(GFX12,
+                                      impl_->rad_info.compiler_info.has_desc_resource_level,
+                                      attr_ring_bo_.gpu_va,
+                                      ge_rings_.total_ring_bytes,
+                                      0u,
+                                      attr_desc);
+        std::memcpy(ring_offsets_bo_.cpu_ptr, attr_desc, sizeof(attr_desc));
+        cpu_full_fence();
+    }
+
     /* Allocate chained IB chunk BOs (CPU-mapped GTT/VRAM). */
     ib_chunks_.resize(kGfxIbChunkCount);
     const PlacementDecision ib_place =
@@ -396,6 +417,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
     preamble_cfg_.gpu_profile = gpu_profile_;
     preamble_cfg_.attr_ring_va = attr_ring_bo_.gpu_va;
     preamble_cfg_.address32_hi = static_cast<uint32_t>(attr_ring_bo_.gpu_va >> 32);
+    preamble_cfg_.ring_offsets_va = ring_offsets_bo_.gpu_va;
     preamble_cfg_.border_color_va = border_color_bo_.gpu_va;
     preamble_cfg_.max_render_backends = impl_->rad_info.max_render_backends
                                             ? impl_->rad_info.max_render_backends
@@ -419,6 +441,8 @@ void NativeGfxRunner::shutdown() {
         ib_chunks_.clear();
         if (scratch_bo_.gpu_va != 0ull)
             impl_->pool->recycle(scratch_bo_);
+        if (ring_offsets_bo_.gpu_va != 0ull)
+            impl_->pool->recycle(ring_offsets_bo_);
         if (attr_ring_bo_.gpu_va != 0ull)
             impl_->pool->recycle(attr_ring_bo_);
         if (border_color_bo_.gpu_va != 0ull)
@@ -444,6 +468,7 @@ void NativeGfxRunner::shutdown() {
 #endif
     ib_chunks_.clear();
     scratch_bo_ = {};
+    ring_offsets_bo_ = {};
     attr_ring_bo_ = {};
     border_color_bo_ = {};
     zero_page_bo_ = {};
