@@ -521,11 +521,16 @@ extern "C" {
 #define GM_NATIVE_CB_INFO_SIMPLE_FLOAT                 (1u << 17)
 #define GM_NATIVE_CB_INFO_ROUND_MODE                   (1u << 18)
 
-/* CB_COLOR0_FDCC_CONTROL (0x028C70) */
-#define GM_NATIVE_CB_FDCC_MAX_UCOM_256B                (1u << 2) /* 128B/256B flag bit on GFX12 */
+/* CB_COLOR0_FDCC_CONTROL (0x028C70) - aligned with Mesa 27 gfx12.json & ac_descriptors.c */
+#define GM_NATIVE_CB_FDCC_MAX_UCOM_256B                (1u << 2) /* MAX_UNCOMPRESSED_BLOCK_SIZE(1) = 256B */
 #define GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(b)             (((b) & 0x3u) << 5)
+#define GM_NATIVE_CB_FDCC_MAX_COM_64B                  0u
+#define GM_NATIVE_CB_FDCC_MAX_COM_128B                 1u
+#define GM_NATIVE_CB_FDCC_MAX_COM_256B                 2u
 #define GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS            (1u << 24)
 #define GM_NATIVE_CB_FDCC_COMPRESSION_MODE(m)          (((m) & 0x3u) << 26)
+#define GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD        (1u << 28)
+#define GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(f)            (((f) & 0x3u) << 29)
 
 /* CB_COLOR0_ATTRIB3 (0x028C7C) */
 #define GM_NATIVE_CB_ATTRIB3_MIP0_DEPTH(d)             ((d) & 0x3FFFu)
@@ -636,6 +641,23 @@ GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE - GM_NATIVE_GFX1
                         "GFX12 VGT_PRIMITIVE_TYPE offset");
 GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_03090C_VGT_INDEX_TYPE - GM_NATIVE_GFX12_UCONFIG_REG_BASE) >> 2) == 0x243u,
                         "GFX12 VGT_INDEX_TYPE offset");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_UCOM_256B == (1u << 2),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_UNCOMPRESSED_BLOCK_SIZE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(3u) == (3u << 5),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_COMPRESSED_BLOCK_SIZE bits");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS == (1u << 24),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.FRAGMENT_COMPRESS_DISABLE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_COMPRESSION_MODE(3u) == (3u << 26),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.COMPRESSION_MODE bits");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD == (1u << 28),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.ENABLE_MAX_COMP_FRAG_OVERRIDE bit");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(3u) == (3u << 29),
+                        "Mesa 27 CB_COLOR0_FDCC_CONTROL.MAX_COMP_FRAGS bits");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS == 0xB8u &&
+                        GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS == 0xBAu &&
+                        GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS == 0xBEu &&
+                        GM_NATIVE_PM4_RESET_FILTER_CAM == (1u << 2),
+                        "Mesa 27 GFX12 SET_*_REG_PAIRS opcodes and RESET_FILTER_CAM");
 
 /* ---- Inline register & packet helpers ---- */
 
@@ -643,6 +665,53 @@ static inline uint32_t gm_native_pm4_pkt3_gfx(uint32_t opcode, uint32_t count_mi
     return (GM_NATIVE_PM4_TYPE3 << 30) |
            ((count_minus1 & 0x3FFFu) << 16) |
            ((opcode & 0xFFu) << 8);
+}
+
+/* GFX12 SET_*_REG_PAIRS header (always sets RESET_FILTER_CAM per Mesa 27 ac_pm4.c:253-281). */
+static inline uint32_t gm_native_pm4_pkt3_pairs(uint32_t opcode, uint32_t count_minus1) {
+    return gm_native_pm4_pkt3_gfx(opcode, count_minus1) | GM_NATIVE_PM4_RESET_FILTER_CAM;
+}
+
+static inline bool gm_native_pm4_op_is_gfx12_pairs(uint32_t opcode) {
+    return opcode == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS ||
+           opcode == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS ||
+           opcode == GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS;
+}
+
+/* GFX11-only PACKED opcodes (0xB9, 0xBB, 0xBD) are FORBIDDEN on GFX12 silicon. */
+static inline bool gm_native_pm4_op_is_forbidden_gfx11_packed(uint32_t opcode) {
+    return opcode == 0xB9u || opcode == 0xBBu || opcode == 0xBDu;
+}
+
+/* Runtime kill-switches (default enabled). */
+static inline bool gm_native_pm4_pairs_enabled(void) {
+    const char *env = getenv("GARNET_NATIVE_PM4_PAIRS");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static inline bool gm_native_pm4_shadow_enabled(void) {
+    const char *env = getenv("GARNET_NATIVE_PM4_SHADOW");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+/*
+ * GARNET_FDCC_MODE override:
+ *   -1 (unset / default / "mesa27"): Mesa 27 exact encoding (COMPRESSION_MODE=0)
+ *    0 ("0" / "off" / "disable"):    force FRAGMENT_COMPRESS_DISABLE (kill-switch)
+ *    1 ("1" / "legacy"):             legacy COMPRESSION_MODE=1 triage fallback
+ *    2 ("2" / "mode2"):              COMPRESSION_MODE=2 triage mode
+ */
+static inline int gm_native_fdcc_mode_override(void) {
+    const char *env = getenv("GARNET_FDCC_MODE");
+    if (!env || env[0] == '\0')
+        return -1;
+    if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "disable") == 0)
+        return 0;
+    if (strcmp(env, "1") == 0 || strcmp(env, "legacy") == 0)
+        return 1;
+    if (strcmp(env, "2") == 0 || strcmp(env, "mode2") == 0)
+        return 2;
+    return -1;
 }
 
 static inline bool gm_native_gfx12_is_ctx_reg(uint32_t byte_addr) {
@@ -1013,6 +1082,198 @@ static inline bool gm_native_gfx_emit_set_ucfg_reg_idx(gm_native_gfx_ib_chain_t 
     gm_native_gfx_ib_emit_dw(chain, gm_native_gfx12_ucfg_reg_off(reg_byte_addr) | (idx << 28));
     gm_native_gfx_ib_emit_dw(chain, value);
     return !chain->overflowed;
+}
+
+/* ---- GFX12 Paired Register Packet Compression (0xB8 / 0xBA / 0xBE + RESET_FILTER_CAM) ---- */
+
+typedef struct gm_native_reg_pair {
+    uint32_t reg_byte_addr;
+    uint32_t value;
+} gm_native_reg_pair_t;
+
+static inline bool gm_native_gfx_emit_reg_pairs_internal(gm_native_gfx_ib_chain_t *chain,
+                                                         uint32_t opcode,
+                                                         uint32_t base_addr,
+                                                         bool (*is_valid_reg)(uint32_t),
+                                                         const gm_native_reg_pair_t *pairs,
+                                                         uint32_t count) {
+    if (!chain || !pairs || count == 0u || !gm_native_pm4_op_is_gfx12_pairs(opcode) ||
+        gm_native_pm4_op_is_forbidden_gfx11_packed(opcode)) {
+        return false;
+    }
+    /* Validate register space and Mesa 27 rule: consecutive offsets must not be equal. */
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!is_valid_reg(pairs[i].reg_byte_addr))
+            return false;
+        if (i > 0u && pairs[i].reg_byte_addr == pairs[i - 1u].reg_byte_addr)
+            return false;
+    }
+    /* Chunk at 8192 pairs so (2 * n - 1) fits in the 14-bit PM4 count field. */
+    uint32_t pos = 0u;
+    while (pos < count) {
+        const uint32_t chunk_n = (count - pos > 8192u) ? 8192u : (count - pos);
+        const uint32_t payload_dw = chunk_n * 2u;
+        if (!gm_native_gfx_ib_reserve(chain, payload_dw + 1u))
+            return false;
+        gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_pairs(opcode, payload_dw - 1u));
+        for (uint32_t k = 0u; k < chunk_n; ++k) {
+            const uint32_t reg_off = (pairs[pos + k].reg_byte_addr - base_addr) >> 2;
+            gm_native_gfx_ib_emit_dw(chain, reg_off);
+            gm_native_gfx_ib_emit_dw(chain, pairs[pos + k].value);
+        }
+        pos += chunk_n;
+    }
+    return !chain->overflowed;
+}
+
+static inline bool gm_native_gfx_emit_set_ctx_reg_pairs(gm_native_gfx_ib_chain_t *chain,
+                                                        const gm_native_reg_pair_t *pairs,
+                                                        uint32_t count) {
+    return gm_native_gfx_emit_reg_pairs_internal(
+        chain, GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS, GM_NATIVE_GFX12_CONTEXT_REG_BASE,
+        gm_native_gfx12_is_ctx_reg, pairs, count);
+}
+
+static inline bool gm_native_gfx_emit_set_sh_reg_pairs(gm_native_gfx_ib_chain_t *chain,
+                                                       const gm_native_reg_pair_t *pairs,
+                                                       uint32_t count) {
+    return gm_native_gfx_emit_reg_pairs_internal(
+        chain, GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS, GM_NATIVE_GFX12_SH_REG_BASE,
+        gm_native_gfx12_is_sh_reg, pairs, count);
+}
+
+static inline bool gm_native_gfx_emit_set_ucfg_reg_pairs(gm_native_gfx_ib_chain_t *chain,
+                                                         const gm_native_reg_pair_t *pairs,
+                                                         uint32_t count) {
+    return gm_native_gfx_emit_reg_pairs_internal(
+        chain, GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS, GM_NATIVE_GFX12_UCONFIG_REG_BASE,
+        gm_native_gfx12_is_ucfg_reg, pairs, count);
+}
+
+/*
+ * Shared optimal PM4 register-batch encoder into a raw dword buffer (used by both
+ * the encoder batch flusher and pre-baked PSO PM4 chunk construction):
+ * - Deduplicates repeated addresses within the batch (last write wins, in-place).
+ * - When use_pairs==true:
+ *   - Contiguous runs of length >= 2 emit SET_*_REG (cost: run + 2 dw).
+ *   - Remaining isolated (length 1) regs merge into a single GFX12 SET_*_REG_PAIRS
+ *     (0xB8 / 0xBA / 0xBE) with RESET_FILTER_CAM set (cost: 1 + 2*k dw, saving k-1 dw).
+ * - When use_pairs==false (GARNET_NATIVE_PM4_PAIRS=0):
+ *   - Standard SET_*_REG packets only (zero 0xB8/0xBA/0xBE opcodes).
+ * Never emits forbidden GFX11 PACKED opcodes (0xB9/0xBB/0xBD).
+ */
+typedef struct gm_native_pm4_batch_stats {
+    uint32_t dwords_written;
+    uint32_t pairs_pkts;
+    uint32_t pairs_regs;
+    uint32_t dwords_saved_vs_unpaired;
+} gm_native_pm4_batch_stats_t;
+
+static inline bool gm_native_pm4_encode_reg_batch(uint32_t *dst,
+                                                  uint32_t dst_cap,
+                                                  uint32_t set_opcode,
+                                                  uint32_t pairs_opcode,
+                                                  uint32_t base_addr,
+                                                  bool (*is_valid_reg)(uint32_t),
+                                                  const gm_native_reg_pair_t *in_pairs,
+                                                  uint32_t in_count,
+                                                  bool use_pairs,
+                                                  gm_native_pm4_batch_stats_t *out_stats) {
+    if (out_stats)
+        memset(out_stats, 0, sizeof(*out_stats));
+    if (!in_pairs || in_count == 0u)
+        return true;
+    if (!dst || !gm_native_pm4_op_is_gfx12_pairs(pairs_opcode))
+        return false;
+
+    /* Deduplicate in-place order (last write wins) into small stack buffer if possible. */
+    enum { kStackCap = 128u };
+    gm_native_reg_pair_t stack_dedup[kStackCap];
+    gm_native_reg_pair_t stack_iso[kStackCap];
+    gm_native_reg_pair_t *dedup = stack_dedup;
+    gm_native_reg_pair_t *iso = stack_iso;
+    if (in_count > kStackCap)
+        return false;
+
+    uint32_t dedup_count = 0u;
+    for (uint32_t i = 0u; i < in_count; ++i) {
+        const uint32_t addr = in_pairs[i].reg_byte_addr;
+        if (!is_valid_reg(addr))
+            return false;
+        bool replaced = false;
+        for (uint32_t j = 0u; j < dedup_count; ++j) {
+            if (dedup[j].reg_byte_addr == addr) {
+                dedup[j].value = in_pairs[i].value;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            dedup[dedup_count++] = in_pairs[i];
+        }
+    }
+
+    uint32_t out_dw = 0u;
+    uint32_t iso_count = 0u;
+    uint32_t pairs_pkts = 0u;
+    uint32_t pairs_regs = 0u;
+    uint32_t saved_dw = 0u;
+
+    uint32_t i = 0u;
+    while (i < dedup_count) {
+        uint32_t j = i + 1u;
+        while (j < dedup_count &&
+               dedup[j].reg_byte_addr == dedup[j - 1u].reg_byte_addr + 4u) {
+            ++j;
+        }
+        const uint32_t run = j - i;
+        if (use_pairs && run == 1u) {
+            iso[iso_count++] = dedup[i];
+        } else {
+            if (out_dw + run + 2u > dst_cap)
+                return false;
+            dst[out_dw++] = gm_native_pm4_pkt3_gfx(set_opcode, run);
+            dst[out_dw++] = (dedup[i].reg_byte_addr - base_addr) >> 2;
+            for (uint32_t k = 0u; k < run; ++k)
+                dst[out_dw++] = dedup[i + k].value;
+        }
+        i = j;
+    }
+
+    if (use_pairs && iso_count > 0u) {
+        if (iso_count == 1u) {
+            if (out_dw + 3u > dst_cap)
+                return false;
+            dst[out_dw++] = gm_native_pm4_pkt3_gfx(set_opcode, 1u);
+            dst[out_dw++] = (iso[0].reg_byte_addr - base_addr) >> 2;
+            dst[out_dw++] = iso[0].value;
+        } else {
+            /* Guard against any consecutive equal offsets (impossible post-dedup, asserted defensively). */
+            for (uint32_t k = 1u; k < iso_count; ++k) {
+                if (iso[k].reg_byte_addr == iso[k - 1u].reg_byte_addr)
+                    return false;
+            }
+            const uint32_t payload_dw = iso_count * 2u;
+            if (out_dw + payload_dw + 1u > dst_cap)
+                return false;
+            dst[out_dw++] = gm_native_pm4_pkt3_pairs(pairs_opcode, payload_dw - 1u);
+            for (uint32_t k = 0u; k < iso_count; ++k) {
+                dst[out_dw++] = (iso[k].reg_byte_addr - base_addr) >> 2;
+                dst[out_dw++] = iso[k].value;
+            }
+            pairs_pkts = 1u;
+            pairs_regs = iso_count;
+            saved_dw = iso_count - 1u; /* 3*k vs 1+2*k */
+        }
+    }
+
+    if (out_stats) {
+        out_stats->dwords_written = out_dw;
+        out_stats->pairs_pkts = pairs_pkts;
+        out_stats->pairs_regs = pairs_regs;
+        out_stats->dwords_saved_vs_unpaired = saved_dw;
+    }
+    return true;
 }
 
 static inline bool gm_native_gfx_emit_event_write(gm_native_gfx_ib_chain_t *chain,
@@ -1577,6 +1838,12 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t out_of_range_regs;
     uint32_t malformed_packets;
 
+    uint32_t ctx_pairs_pkts;
+    uint32_t sh_pairs_pkts;
+    uint32_t ucfg_pairs_pkts;
+    uint32_t pairs_missing_reset_cam;
+    uint32_t forbidden_gfx11_packed_pkts;
+
     uint32_t draw_auto_count;
     uint32_t draw_indexed_count;
     uint32_t draw_indirect_count;
@@ -1733,6 +2000,63 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             }
             break;
         }
+        case GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS:
+        case GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS:
+        case GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS: {
+            if (payload_dw < 2u || (payload_dw & 1u) != 0u) {
+                o->malformed_packets++;
+                return false;
+            }
+            if ((hdr & GM_NATIVE_PM4_RESET_FILTER_CAM) == 0u) {
+                o->pairs_missing_reset_cam++;
+                o->malformed_packets++;
+                return false;
+            }
+            const uint32_t base_addr =
+                (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS) ? GM_NATIVE_GFX12_CONTEXT_REG_BASE
+                : (op == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS)    ? GM_NATIVE_GFX12_SH_REG_BASE
+                                                               : GM_NATIVE_GFX12_UCONFIG_REG_BASE;
+            if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS)
+                o->ctx_pairs_pkts++;
+            else if (op == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS)
+                o->sh_pairs_pkts++;
+            else
+                o->ucfg_pairs_pkts++;
+
+            uint32_t prev_off = 0xFFFFFFFFu;
+            for (uint32_t k = 0u; k < payload_dw; k += 2u) {
+                const uint32_t off = p[k];
+                const uint32_t val = p[k + 1u];
+                if (k > 0u && off == prev_off) {
+                    /* Mesa 27 sid.h:264: consecutive offsets must not be equal. */
+                    o->malformed_packets++;
+                    return false;
+                }
+                prev_off = off;
+                const uint32_t addr = base_addr + (off << 2);
+                const bool ok_reg =
+                    (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS) ? gm_native_gfx12_is_ctx_reg(addr)
+                    : (op == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS)    ? gm_native_gfx12_is_sh_reg(addr)
+                                                                   : gm_native_gfx12_is_ucfg_reg(addr);
+                if (!ok_reg)
+                    o->out_of_range_regs++;
+                else
+                    gm_native_oracle_record_reg(o, addr, val);
+                if (op == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS)
+                    o->ctx_reg_writes++;
+                else if (op == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS)
+                    o->sh_reg_writes++;
+                else
+                    o->ucfg_reg_writes++;
+            }
+            break;
+        }
+        case 0xB9u: /* PKT3_SET_CONTEXT_REG_PAIRS_PACKED - GFX11 ONLY, FORBIDDEN on GFX12 */
+        case 0xBBu: /* PKT3_SET_SH_REG_PAIRS_PACKED - GFX11 ONLY, FORBIDDEN on GFX12 */
+        case 0xBDu: /* PKT3_SET_SH_REG_PAIRS_PACKED_N - GFX11 ONLY, FORBIDDEN on GFX12 */
+            o->forbidden_gfx11_packed_pkts++;
+            o->malformed_packets++;
+            return false;
         case GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO:
             o->draw_auto_count++;
             break;
@@ -1891,11 +2215,14 @@ static inline size_t gm_native_oracle_format_summary(const gm_native_gfx_ib_orac
     const int n = snprintf(
         dst, dst_cap,
         "chunks=%u pkts=%u regs=%u (ctx=%u sh=%u ucfg=%u redundant=%u oor=%u) "
+        "pairs=(ctx=%u sh=%u ucfg=%u no_cam=%u bad_gfx11=%u) "
         "draws=(auto=%u idx=%u ind=%u idx_ind=%u) chains=%u wa_bop=%u "
         "barriers=(l0=%u ind=%u host=%u)",
         o->chunks_walked, o->packets_parsed, o->reg_count,
         o->ctx_reg_writes, o->sh_reg_writes, o->ucfg_reg_writes,
         o->redundant_reg_writes, o->out_of_range_regs,
+        o->ctx_pairs_pkts, o->sh_pairs_pkts, o->ucfg_pairs_pkts,
+        o->pairs_missing_reset_cam, o->forbidden_gfx11_packed_pkts,
         o->draw_auto_count, o->draw_indexed_count,
         o->draw_indirect_count, o->draw_index_indirect_count,
         o->indirect_chain_pkts, o->wa_bop_pkts,

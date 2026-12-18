@@ -262,6 +262,7 @@ NativeSurfaceLayout::NativeSurfaceLayout(const NativeSurfaceLayout &other)
       is_linear(other.is_linear),
       has_stencil(other.has_stencil),
       gfx12_dcc_enabled(other.gfx12_dcc_enabled),
+      dcc_max_compressed_block_size(other.dcc_max_compressed_block_size),
       valid(other.valid),
       storage_(std::make_unique<Storage>(*other.storage_)) {}
 
@@ -281,6 +282,7 @@ NativeSurfaceLayout &NativeSurfaceLayout::operator=(const NativeSurfaceLayout &o
     is_linear = other.is_linear;
     has_stencil = other.has_stencil;
     gfx12_dcc_enabled = other.gfx12_dcc_enabled;
+    dcc_max_compressed_block_size = other.dcc_max_compressed_block_size;
     valid = other.valid;
     storage_ = std::make_unique<Storage>(*other.storage_);
     return *this;
@@ -516,6 +518,10 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
     out_layout.is_linear = (surf->is_linear != 0);
     out_layout.has_stencil = (surf->has_stencil != 0);
     out_layout.gfx12_dcc_enabled = surf->u.gfx9.gfx12_enable_dcc;
+    out_layout.dcc_max_compressed_block_size =
+        surf->u.gfx9.gfx12_enable_dcc
+            ? static_cast<uint8_t>(surf->u.gfx9.color.dcc.max_compressed_block_size & 0x3u)
+            : 0u;
     out_layout.valid = true;
     return true;
 }
