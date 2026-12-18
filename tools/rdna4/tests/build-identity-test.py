@@ -1606,10 +1606,12 @@ class BuildIdentityTests(unittest.TestCase):
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib"',
             'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
             'sign-with-anchor.sh" \\\n            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetZinkGLDriver.bundle"',
             'verify_ca_signed "$bundle"',
             'verify_ca_signed "$payload/$name"',
             'verify_ca_signed "$staged_media_ext"',
             'verify_ca_signed "$payload/optional/GarnetVADriver.bundle"',
+            'verify_ca_signed "$payload/optional/GarnetZinkGLDriver.bundle"',
             'verify_ca_signed "$gl_bin"',
             'verify_ca_signed "$payload/garnetctl"',
             'verify_ca_signed "$payload/optional/GarnetDisplayAudio.driver"',
@@ -1625,6 +1627,7 @@ class BuildIdentityTests(unittest.TestCase):
             'verify_ca_signed_target "$EMBEDDED_APPEX"',
             '$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver',
             '$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle',
+            '$EMBEDDED_PAYLOAD/optional/GarnetZinkGLDriver.bundle',
             '$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib',
             '$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib',
             '$EMBEDDED_PAYLOAD/garnettest',
@@ -1744,6 +1747,17 @@ class BuildIdentityTests(unittest.TestCase):
         gl_dir.mkdir(parents=True, exist_ok=True)
         for lib in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libGLzink.dylib", "libglfw.3.dylib", "libgallium-26.0.0.dylib"):
             (gl_dir / lib).write_bytes(b"gl-lib-" + lib.encode("ascii") + b"\n")
+        zink_bundle = payload / "optional" / "GarnetZinkGLDriver.bundle"
+        make_kext(
+            zink_bundle,
+            "org.garnet.GarnetZinkGLDriver",
+            "GarnetZinkGLDriver",
+            "0.3.0",
+        )
+        zink_res = zink_bundle / "Contents" / "Resources"
+        zink_res.mkdir(parents=True, exist_ok=True)
+        for lib in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib", "libgallium-26.0.0.dylib"):
+            (zink_res / lib).write_bytes(b"zink-bundle-" + lib.encode("ascii") + b"\n")
 
         make_kext(
             payload / "optional" / "GarnetDisplayAudio.driver",
@@ -1811,6 +1825,25 @@ class BuildIdentityTests(unittest.TestCase):
         )
 
         (ocl_dir / "garnet.icd").write_text("/tmp/evil.dylib\n", encoding="utf-8")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        (ocl_dir / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n", encoding="utf-8")
+
+        # Duplicate libvulkan_radeon.dylib inside GarnetZinkGLDriver.bundle must fail closed.
+        dup_vk = zink_res / "libvulkan_radeon.dylib"
+        dup_vk.write_bytes(b"dup-radv\n")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        dup_vk.unlink()
+
+        # Mismatched libgallium-*.dylib between optional/gl and GarnetZinkGLDriver.bundle must fail closed.
+        (zink_res / "libgallium-26.0.0.dylib").rename(zink_res / "libgallium-27.0.0.dylib")
+        self._write_sha256sums(payload)
+        self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+        (zink_res / "libgallium-27.0.0.dylib").rename(zink_res / "libgallium-26.0.0.dylib")
+
+        # Omitting GarnetZinkGLDriver.bundle while optional/gl is shipped must fail closed.
+        shutil.rmtree(zink_bundle)
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
 
