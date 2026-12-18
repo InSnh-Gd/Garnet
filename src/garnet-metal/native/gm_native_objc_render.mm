@@ -404,7 +404,8 @@ static void populate_stage_table(uint8_t *cpu,
 
     if (rpd.vertexDescriptor) {
         MTLVertexDescriptor *vd = rpd.vertexDescriptor;
-        for (uint32_t i = 0u; i < kGmGfx12MaxVertexBuffers; ++i) {
+        const uint32_t maxLayouts = std::min<uint32_t>(kGmGfx12MaxVertexBuffers, 31u);
+        for (uint32_t i = 0u; i < maxLayouts; ++i) {
             MTLVertexBufferLayoutDescriptor *ld = vd.layouts[i];
             if (!ld || ld.stride == 0) continue;
             copts.vertex_descriptor.layouts[i].stride = static_cast<uint32_t>(ld.stride);
@@ -421,7 +422,8 @@ static void populate_stage_table(uint8_t *cpu,
                 break;
             }
         }
-        for (uint32_t i = 0u; i < kGmGfx12MaxVertexAttribs; ++i) {
+        const uint32_t maxAttribs = std::min<uint32_t>(kGmGfx12MaxVertexAttribs, 31u);
+        for (uint32_t i = 0u; i < maxAttribs; ++i) {
             MTLVertexAttributeDescriptor *ad = vd.attributes[i];
             if (!ad || ad.format == MTLVertexFormatInvalid) continue;
             const GmVertexFormat gvf = map_mtl_vertex_format(ad.format);
