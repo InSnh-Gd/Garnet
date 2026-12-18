@@ -1,17 +1,17 @@
 blank_issues_enabled: false
 contact_links:
   - name: Discussions & Hardware Q&A
-    url: https://github.com/InSnh-Gd/Garnet/discussions
+    url: https://github.com/InSnh-Gd/GarnetRX/discussions
     about: Ask general questions, discuss hardware compatibility, or get build help.
   - name: Project Documentation
-    url: https://github.com/InSnh-Gd/Garnet/blob/main/docs/README.md
+    url: https://github.com/InSnh-Gd/GarnetRX/blob/main/docs/README.md
     about: Read installation guides, supported GPUs, architecture docs, and known limits before opening an issue.
   - name: Troubleshooting and Installation Guide
-    url: https://github.com/InSnh-Gd/Garnet/blob/main/README.md#troubleshooting-uninstall-and-recovery
+    url: https://github.com/InSnh-Gd/GarnetRX/blob/main/docs/INSTALL.md
     about: Check installation prerequisites, boot watchdog recovery, and GarnetRecover.efi steps before opening an issue.
   - name: Security Vulnerability Reporting
-    url: https://github.com/InSnh-Gd/Garnet/blob/main/SECURITY.md
+    url: https://github.com/InSnh-Gd/GarnetRX/blob/main/SECURITY.md
     about: Do not disclose kernel memory-safety or signing-chain vulnerabilities in public issues.
   - name: Contributing Guide
-    url: https://github.com/InSnh-Gd/Garnet/blob/main/CONTRIBUTING.md
-    about: Branch routing (`cutting-edge` vs `main`), local build instructions, and PR checklist.
+    url: https://github.com/InSnh-Gd/GarnetRX/blob/main/CONTRIBUTING.md
+    about: Branch routing (`stable` vs `main` vs `cutting-edge`), local build instructions, and PR checklist.

@@ -49,8 +49,8 @@
 		</array>
 	</dict>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0-alpha.0</string>
+	<string>0.3.0b1</string>
 	<key>GarnetChannel</key>
-	<string>cutting-edge</string>
+	<string>beta</string>
 </dict>
 </plist>

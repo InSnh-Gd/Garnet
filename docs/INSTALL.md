@@ -21,7 +21,7 @@
 ## 1. Prepare BIOS and Garnet.app
 
 1. In BIOS, enable Above 4G Decoding and Re-Size BAR Support, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled.
-2. Download `Garnet-<version>-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) and drag `Garnet.app` into `/Applications`.
+2. Download `Garnet-<version>-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) and drag `Garnet.app` into `/Applications`.
 3. Clear the quarantine attribute (or right-click and choose Open) before launching `Garnet.app`:
 
 ```sh

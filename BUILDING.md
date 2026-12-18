@@ -110,11 +110,11 @@ Beyond `Garnet.kext`, `GarnetAccel.kext`, and `GarnetMetal.bundle` (`src/garnet-
 
 ## Runtime shader cache and ABI notes
 
-The native stack (Mesa RADV plus `GarnetMetal.bundle` in `src/garnet-metal/`) translates Metal AIR to SPIR-V in-process through `libgarnetxlate.dylib` and does not use Apple shader-substitution caches. Compiled compute test shaders remain in `src/garnet/shaders/`.
+On `main` (`0.3.0b1`), the Metal stack (`GarnetMetal.bundle` in `src/garnet-metal/` over Mesa RADV) translates Metal AIR to SPIR-V in-process through `libgarnet_m2vrt.dylib` ABI v2 (`GM2VRT_ABI_VERSION == 2`) without Apple shader-substitution caches (the retired `libgarnetxlate.dylib` path was removed in `0.3.0`). On `cutting-edge` (`0.3.0-alpha`), the next-generation pure-native track compiles AIR directly through `InSnh-Gd/NativeMetal-AMD` (`AIR -> NIR -> ACO -> PM4`) with zero runtime SPIR-V. Compiled compute test shaders remain in `src/garnet/shaders/`.
 
 ## Rebuilding matching components together
 
-All layers share the standalone Garnet identity (`Garnet` / `org.garnet.driver`, `GarnetAccel` / `org.garnet.accel`, `GarnetMetal` / `org.garnet.metal`, `libgarnetxlate.dylib`, `garnettest`, and `garnet-*` boot arguments). Rebuild kernel and userspace components together whenever ABI headers or layouts change. Chip selectors remain `navi44` and `navi48`.
+All layers share the standalone Garnet identity (`Garnet` / `org.garnet.driver`, `GarnetAccel` / `org.garnet.accel`, `GarnetMetal` / `org.garnet.metal`, `libgarnet_m2vrt.dylib`, `garnettest`, and `garnet-*` boot arguments). Rebuild kernel and userspace components together whenever ABI headers or layouts change. Chip selectors remain `navi44` and `navi48`.
 
 ## Full matched payload (`build-all.sh`)
 

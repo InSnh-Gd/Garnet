@@ -1,6 +1,6 @@
 # `v0.3.0` GarnetRX repository rename and discoverability plan
 
-Status: deferred until the `v0.3.0` stable release cutover. Do not rename the repository, change GitHub metadata, edit `README*.md` or link references, or publish GitHub Pages during the `v0.2.x` series. Release freeze, offline `AMFIAnchor` signing, and branch protection remain governed by [github-governance.md](github-governance.md).
+Status: active for the `v0.3.0b1` cutover on `main` (local repository docs, URLs, brand assets, Social Preview, and 3D `AppIcon.icns` staged; bilingual GitHub Pages under `site/` remain deferred on branch `docs/v030-discoverability-pages`; live GitHub repository rename, metadata edits, and pushes remain gated on maintainer approval). Release freeze, offline `AMFIAnchor` signing, and three-branch protection (`stable` / `main` / `cutting-edge`) are governed by [github-governance.md](github-governance.md).
 
 ## 1. Timing and execution boundary
 
@@ -27,7 +27,7 @@ Every internal stack identifier remains unchanged so `v0.2.x` users upgrading to
 | Surface | Unchanged canonical identifiers |
 | --- | --- |
 | Kernel extensions | `Garnet.kext`, `GarnetAccel.kext`, `GarnetHDAU.kext`, `GarnetPCIBarCompat.kext`, `SMCGarnetGPU.kext`, `GarnetAnchorInjector.kext` |
-| Userspace bundles, drivers, and tools | `GarnetMetal.bundle`, `Garnet.app`, `garnetctl`, `GarnetDisplayAudio.driver`, `GarnetVADriver.bundle`, `GarnetVideoDecoder.appex`, `libgarnetxlate.dylib`, `libgarnetvt.dylib`, `libgarnetopencl.dylib` |
+| Userspace bundles, drivers, and tools | `GarnetMetal.bundle`, `Garnet.app`, `garnetctl`, `GarnetDisplayAudio.driver`, `GarnetVADriver.bundle`, `GarnetVideoDecoder.appex`, `libgarnet_m2vrt.dylib` (`0.3.0` `main`, replacing retired `libgarnetxlate.dylib`), `libgarnetvt.dylib`, `libgarnetopencl.dylib` |
 | Boot, recovery, and OpenCore | `GarnetRecover.efi`, all `garnet-*` boot arguments (`garnet=0`, `garnet-hdmi-frl=0`, `garnet-dcc=0`, `garnet-gfxoff=0`, `garnet-s3=0`, etc.), all `GARNET_*` env vars, all OpenCore `config.plist` entries |
 | Bundle, daemon, and IORegistry IDs | `org.garnet.*` bundle IDs (`org.garnet.driver`, `org.garnet.accel`, `org.garnet.metal`, `org.garnet.app`, etc.), `com.garnet.*` LaunchDaemon/recovery IDs (`com.garnet.recovery`), user-client type `'GRNT'`, `Garnet,*` and `RDNA4` IORegistry keys |
 | Release archive prefixes | `Garnet-<version>-RDNA4-macOS26.dmg`, `Garnet-<version>-RDNA4-macOS26.zip`, `MANIFEST.txt` (`GARNET_VERSION`) |

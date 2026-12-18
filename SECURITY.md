@@ -4,7 +4,7 @@
 
 Do **not** open a public GitHub issue for security vulnerabilities.
 
-Report suspected vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/InSnh-Gd/Garnet/security/advisories/new). Include:
+Report suspected vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/InSnh-Gd/GarnetRX/security/advisories/new). Include:
 
 - Affected component (`Garnet.kext`, `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle`, `Garnet.app` / `garnetctl`, `GarnetRecover.efi`, or signing/build scripts)
 - Garnet version, channel (`stable` / `cutting-edge`), and macOS build (`sw_vers`)

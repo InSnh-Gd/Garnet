@@ -1,12 +1,19 @@
 # GitHub Governance and Release Operations Guide
 
-This guide documents the one-time GitHub repository settings and release handoff steps required to enforce Garnet's `main` / `cutting-edge` dual-branch model.
+This guide documents the one-time GitHub repository settings and release handoff steps required to enforce GarnetRX (`InSnh-Gd/GarnetRX`) three-branch governance (`stable` `0.2.x`, `main` `0.3.0+`, and `cutting-edge` `0.3.0-alpha`).
 
 ## 1. Branch Protection Rulesets
 
-Configure two GitHub Branch Rulesets under **Settings -> Rules -> Rulesets**:
+Configure three GitHub Branch Rulesets under **Settings -> Rules -> Rulesets**:
 
-### `main` (Stable Releases)
+### `stable` (`0.2.x` Maintenance)
+- **Target branch**: `stable`
+- **Restrictions**:
+  - Restrict deletions and block force pushes.
+  - Require a pull request before merging (verified `0.2.x` maintenance hotfixes only).
+  - Require `Linux CI / Static Checks & Offline Suites` and `macOS CI / Cross-Build & Binary Gates`.
+
+### `main` (`0.3.0+` Active Release Line)
 - **Target branch**: `main` (default branch)
 - **Restrictions**:
   - Restrict deletions and block force pushes.
@@ -49,8 +56,8 @@ Create or align these labels under **Issues -> Labels**:
 | `hardware-report` | Bare-metal GPU / display / macOS compatibility report |
 | `triage` | Newly opened item awaiting maintainer review |
 | `cutting-edge` | Issue or PR specific to the rolling `cutting-edge` channel |
-| `stable-backport` | Fix nominated for backport to `main` via `hotfix/*` |
-| `abi` | Changes affecting `'GRNT'`, `GarnetMetalOps`, `GarnetDisplayOps`, `garnetxlate`, or plugin SDK |
+| `stable-backport` | Fix nominated for backport to `stable` (`0.2.x`) or `main` via `hotfix/*` |
+| `abi` | Changes affecting `'GRNT'`, `GarnetMetalOps`, `GarnetDisplayOps`, `garnet_m2vrt`, or plugin SDK |
 | `security` | Security hardening or advisory follow-up |
 | `ci` | Workflows, build tooling, or test infrastructure |
 

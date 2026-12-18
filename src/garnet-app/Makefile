@@ -56,10 +56,11 @@ test: $(TEST_BIN)
 
 app: $(APP_BUNDLE)
 
-$(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUILD)
+$(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist Resources/AppIcon.icns | $(BUILD)
 	rm -rf $(APP_BUNDLE)
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
 	cp Resources/Info.plist $(APP_BUNDLE)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
 	$(SWIFTC) $(SWIFT_FLAGS) $(CORE_SRCS) $(APP_SRCS) \
 		-framework SwiftUI -framework AppKit -framework Foundation -framework CryptoKit -framework IOKit -framework Security \
 		-o $(APP_BUNDLE)/Contents/MacOS/Garnet

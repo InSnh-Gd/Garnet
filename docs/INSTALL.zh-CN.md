@@ -21,7 +21,7 @@
 ## 1. 准备 BIOS 与 Garnet.app
 
 1. 在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；开启核显时将 Primary Display 设为 PCIe / PEG。
-2. 从 [GitHub Releases](https://github.com/InSnh-Gd/Garnet/releases) 下载 `Garnet-<version>-RDNA4-macOS26.dmg`，将 `Garnet.app` 拖入 `/Applications`。
+2. 从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-<version>-RDNA4-macOS26.dmg`，将 `Garnet.app` 拖入 `/Applications`。
 3. 清除系统隔离属性（或右键选择“打开”）再启动 `Garnet.app`：
 
 ```sh

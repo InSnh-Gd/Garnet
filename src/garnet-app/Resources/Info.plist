@@ -8,6 +8,8 @@
 	<string>Garnet</string>
 	<key>CFBundleExecutable</key>
 	<string>Garnet</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.garnet.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -27,8 +29,8 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>GarnetDisplayVersion</key>
-	<string>0.3.0-alpha.0</string>
+	<string>0.3.0b1</string>
 	<key>GarnetChannel</key>
-	<string>cutting-edge</string>
+	<string>beta</string>
 </dict>
 </plist>

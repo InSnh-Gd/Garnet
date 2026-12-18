@@ -41,7 +41,7 @@ static kern_return_t garnetaccel_stop(kmod_info_t *ki, void *data) {
 }
 
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(org.garnet.accel, "0.3.0d165", _start, _stop)
+KMOD_EXPLICIT_DECL(org.garnet.accel, "0.3.0b1", _start, _stop)
 
 __private_extern__ kmod_start_func_t *_realmain = garnetaccel_start;
 __private_extern__ kmod_stop_func_t  *_antimain = garnetaccel_stop;

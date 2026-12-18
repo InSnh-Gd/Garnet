@@ -5,8 +5,8 @@
     "minor": 3,
     "patch": 0
   },
-  "channel": "cutting-edge",
-  "prerelease": "alpha.0",
+  "channel": "beta",
+  "prerelease": "b1",
   "bundle_build": 30000,
   "abi": {
     "native_grnt": "2.2",

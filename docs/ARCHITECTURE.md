@@ -22,7 +22,7 @@ flowchart TD
     end
 
     subgraph ABI["GRNT ABI boundary"]
-        NativeABI["IOAccelGarnetNativeClient 'GRNT' ABI 2.1 (GarnetNativeABI.h)"]
+        NativeABI["IOAccelGarnetNativeClient 'GRNT' ABI 2.2 (GarnetNativeABI.h)"]
         DiagHDA["GarnetUserClientABI.h and GarnetHDAUABI.h"]
     end
 
@@ -94,22 +94,22 @@ Two kernel deployment modes ship from `tools/rdna4/build-all.sh`:
 
 ### `'GRNT'` IOConnectCallMethod dispatch (`src/garnet/src/GarnetNativeABI.h`)
 
-Userspace opens `IOAccelGarnetNativeClient` via `IOServiceOpen(..., GARNETN_UC_TYPE /* 'GRNT' */, &conn)` and dispatches ABI 2.1 selectors `0` to `58` inside `IOAccelGarnetNativeClient::externalMethod` (`src/garnet/src/GarnetNativeClient.cpp`):
+Userspace opens `IOAccelGarnetNativeClient` via `IOServiceOpen(..., GARNETN_UC_TYPE /* 'GRNT' */, &conn)` and dispatches ABI 2.2 selectors `0` to `58` inside `IOAccelGarnetNativeClient::externalMethod` (`src/garnet/src/GarnetNativeClient.cpp`):
 
 | Selector range | Symbols | Purpose |
 | --- | --- | --- |
 | `0` to `8` | `RDNA4N_SEL_HELLO`, `QUERYINFO`, `READREGS`, `BOCREATE`, `BOFREE`, `GEMVA`, `CTX`, `SUBMIT`, `WAITSEQ` | Session handshake, VRAM/GTT/pressure info, GEM BOs, per-VMID page tables, GFX/Compute/VCN/SDMA command submission |
 | `9` to `14`, `22` to `26` | Reserved (retired sideband scanout selectors) | Retired after unifying all display scanout onto `GarnetDisplayPipe` zero-copy VRAM flips |
 | `15` to `18` | `RDNA4N_SEL_DAL_STEP`, `MODE_TRIAL`, `MODE_HOLD`, `MODE_RELEASE` | DALSMC clock step and display mode trial/hold/release |
-| `21` | `RDNA4N_SEL_BO_IMPORT_HOST` | Host memory import into GPU VA space (`256 MiB` per-BO cap, `4 GiB` total cap) |
+| `21` | `RDNA4N_SEL_BO_IMPORT_HOST` | Host memory import into GPU VA space (`256 MiB` per-BO cap; dynamic `RAM/3` global GTT cap with `256 MiB` writable `host_import` reserve) |
 | `27` to `29`, `32` | `RDNA4N_SEL_BUFFER_COPY`, `BUFFER_FILL`, `QUERY_VIDEO`, `QUERY_TIMESTAMP` | Bounded copy/fill (`<= 1 MiB`), VCN 5.0 codec/DPG capability query, and GPU clock query |
 | `30`, `31`, `39` | `RDNA4N_SEL_BOCREATE_APP`, `BO_IMPORT_HOST_APP`, `BUFFER_COPY_APP` | WebKit GPU sandbox selector aliases remapped in `GarnetNativeClient.cpp` to `3`, `21`, `27` |
 | `40` to `45` | `RDNA4N_SEL_SDMA_*`, `IOSURF_SHADOW_BIND`, `IOSURF_SHADOW_SEED` | Async SDMA 7.0 transfer rings and cross-process IOSurface shared VRAM shadows |
 | `46` to `54` | `RDNA4N_SEL_TIMELINE_*`, `SUBMIT_TIMELINE` | 64-bit timeline syncobj lifecycle, async Mach notify (`51`), import/export, and deferred dependency submit |
 | `55` to `56` | `RDNA4N_SEL_UMQ_CREATE`, `UMQ_DESTROY` | MES 12.1 user-mode queue lifecycle bound to an exclusive BAR2 doorbell page |
-| `57` to `58` | `RDNA4N_SEL_TRACE_CTRL`, `TRACE_READ` | Admin-gated dual-clock GPU timeline trace ring (64 B `rdna4n_trace_record`, 100 MHz GPU TSC) |
+| `57` to `58` | `RDNA4N_SEL_TRACE_CTRL`, `TRACE_READ` | Admin-gated dual-clock GPU timeline trace ring (64 B `rdna4n_trace_record`, 100 MHz GPU TSC; consumed by `garnetctl trace` and `tools/rdna4/native/garnet-framepath.cpp`) |
 
-`clientMemoryForType` exposes BO handles (`1..16383`) plus three reserved handles: `RDNA4N_MEM_SEQNO_RO_PAGE` (`0x80000001`, per-session 4 KiB read-only seqno page), `RDNA4N_MEM_BAR2_DOORBELL_DENY` (`0x80000002`, BAR2 Page 0, always refused), and `RDNA4N_MEM_UMQ_DOORBELL_PAGE` (`0x80000003`, exclusive BAR2 page >= 1 for MES UMQ). Root-only diagnostic selectors `0` to `21` (`kGarnetUcGetInfo` through `kGarnetUcComputeProfile`, ABI v6) live in `src/garnet/src/GarnetUserClientABI.h` (`GarnetUserClient.cpp`), and HDA PCM/codec IPC lives in `src/garnet/src/dcn/GarnetHDAUABI.h`.
+`clientMemoryForType` exposes BO handles (`1..16383`) plus four reserved handles: `RDNA4N_MEM_SEQNO_RO_PAGE` (`0x80000001`, per-session 4 KiB read-only seqno page), `RDNA4N_MEM_BAR2_DOORBELL_DENY` (`0x80000002`, BAR2 Page 0, always refused), `RDNA4N_MEM_UMQ_DOORBELL_PAGE` (`0x80000003`, exclusive BAR2 page >= 1 for MES UMQ), and `RDNA4N_MEM_TIMELINE_RO_PAGE` (`0x80000004`, per-session 4 KiB read-only shared timeline counter page eliminating hot-path `selector 48` ioctls). Root-only diagnostic and control selectors `0` to `27` (`kGarnetUcGetInfo` through `kGarnetUcFanGet/Set`, `kGarnetUcOdGet/Set`, and live HDR10 reference-white / slider controls) live in `src/garnet/src/GarnetUserClientABI.h` (`GarnetUserClient.cpp`), and HDA PCM/codec IPC lives in `src/garnet/src/dcn/GarnetHDAUABI.h`.
 
 ### Byte-identical kernel ops headers
 
@@ -131,15 +131,15 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 | Subsystem | Default-ON (`=0` disables) | Opt-in (`=1` or explicit value required) |
 | --- | --- | --- |
-| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
+| Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-pt-shadow`, `garnet-iommu` (`=0` fails closed if `AppleVTD` is active), `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
 | Power and clocks | `garnet-gfx-cg`, `garnet-gfxoff`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw`, `garnet-s3` | `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-runpm=1` |
-| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-dcc`, `garnet-dcc-scanout`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
+| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-hdr-slider`, `garnet-dcc`, `garnet-dcc-scanout`, `garnet-hdmi-frl`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-hdcp`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdr-refwhite=<80..1000>`, `garnet-hdr-slider=2`, `garnet-odm=1`, `garnet-same-size=1` |
 
 ### Canonical `GARNET_*` runtime environment variables
 
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
-| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
+| Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`), `GARNET_HAZARD_TRACK` (`=0`), `GARNET_PRETRANSLATE` (`=0`), `GARNET_MLX_WMMA` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_BLIT=0`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_GAME_MODE=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
 | Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`), `GARNET_DCC_SCANOUT` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
 | FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
 
