@@ -2,18 +2,20 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_compute_pure.h - Pure, platform-independent AMD GFX12 (RDNA 4)
- * compute PM4 command builder, ELF mach validator, runtime SKU derivation,
- * and Stage Binding Table layout helpers for Garnet's native compute runtime.
- *
- * Zero Vulkan, zero SPIR-V, zero external translation-layer dependencies.
+ * gm_native_compute_pure.h - Platform-independent AMD GFX12 (RDNA 4) compute
+ * PM4 command builder, ELF mach validator, runtime SKU derivation, Stage
+ * Binding Table and inline User-SGPR packing, encoder dirty-state elision,
+ * ragged dispatchThreads planning/decomposition, and indirect dispatch helpers.
  */
 #ifndef GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_PURE_H
 #define GARNET_METAL_NATIVE_GM_NATIVE_COMPUTE_PURE_H
 
+#include "gm_native_hazard.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -34,6 +36,7 @@ extern "C" {
 
 #define GM_NATIVE_PM4_OP_NOP                    0x10u
 #define GM_NATIVE_PM4_OP_DISPATCH_DIRECT        0x15u
+#define GM_NATIVE_PM4_OP_DISPATCH_INDIRECT      0x16u
 #define GM_NATIVE_PM4_OP_EVENT_WRITE            0x46u
 #define GM_NATIVE_PM4_OP_RELEASE_MEM            0x49u
 #define GM_NATIVE_PM4_OP_ACQUIRE_MEM            0x58u
@@ -78,11 +81,14 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
 #define GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0             0x0000B900u
 
 #define GM_NATIVE_COMPUTE_MAX_USER_SGPRS                   16u
+#define GM_NATIVE_COMPUTE_MAX_INLINE_BUFFERS               6u
 #define GM_NATIVE_COMPUTE_DISPATCH_INTERLEAVE_1D_64        64u
 #define GM_NATIVE_GFX12_CODE_ALIGN_BYTES                   256u
 #define GM_NATIVE_GFX12_SCRATCH_ALIGN_BYTES                256u
 #define GM_NATIVE_GFX12_MAX_LDS_BYTES                      (64u * 1024u)
 #define GM_NATIVE_GFX12_ISA_S_CODE_END                     0xBF9F0000u
+#define GM_NATIVE_GRID_TILE_WORKGROUP_X                    256u
+#define GM_NATIVE_MAX_DECOMPOSED_REGIONS                   8u
 
 /* ---- COMPUTE_DISPATCH_INITIATOR bitfields ---- */
 #define GM_NATIVE_DISP_COMPUTE_SHADER_EN                   (1u << 0)
@@ -119,6 +125,11 @@ static inline uint32_t gm_native_gfx12_sh_reg_off(uint32_t byte_addr) {
 #define GM_NATIVE_GCR_CNTL_L0_COHERENT \
     (GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV)
 
+/* Indirect dispatch args barrier: GL2 writeback + L0 invalidate (no GL2_INV). */
+#define GM_NATIVE_GCR_CNTL_INDIRECT \
+    (GM_NATIVE_GCR_SEQ_FORWARD | GM_NATIVE_GCR_GL2_WB | \
+     GM_NATIVE_GCR_GLV_INV | GM_NATIVE_GCR_GLK_INV)
+
 /* IB-end host/external visibility barrier: full GL2 writeback + invalidate + L0/L1/GLI rinse. */
 #define GM_NATIVE_GCR_CNTL_HOST_VISIBLE \
     (GM_NATIVE_GCR_SEQ_FORWARD | GM_NATIVE_GCR_GL2_WB | GM_NATIVE_GCR_GL2_INV | \
@@ -147,6 +158,9 @@ GM_NATIVE_STATIC_ASSERT((GM_NATIVE_DISP_INITIATOR_W32 & GM_NATIVE_DISP_PARTIAL_T
 GM_NATIVE_STATIC_ASSERT((GM_NATIVE_DISP_INITIATOR_W64 & GM_NATIVE_DISP_PARTIAL_TG_EN) == 0u,
                         "PARTIAL_TG_EN must be 0 in W64 initiator");
 GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_L0_COHERENT == 0x00000180u, "GFX12 L0 GLV|GLK inv");
+GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_INDIRECT == 0x00018180u, "GFX12 indirect GL2_WB|L0 inv");
+GM_NATIVE_STATIC_ASSERT((GM_NATIVE_GCR_CNTL_INDIRECT & GM_NATIVE_GCR_GL2_INV) == 0u,
+                        "GFX12 indirect barrier must not invalidate clean GL2 lines");
 GM_NATIVE_STATIC_ASSERT(GM_NATIVE_GCR_CNTL_HOST_VISIBLE == 0x0001C3F1u, "GFX12 host-visible rinse");
 GM_NATIVE_STATIC_ASSERT(((GM_NATIVE_R_00B840_COMPUTE_DISPATCH_SCRATCH_BASE_LO - GM_NATIVE_GFX12_SH_REG_BASE) >> 2) == 0x210u,
                         "COMPUTE_DISPATCH_SCRATCH_BASE_LO offset");
@@ -210,9 +224,12 @@ typedef struct gm_native_compute_dispatch {
 } gm_native_compute_dispatch_t;
 
 typedef enum gm_native_barrier_kind {
-    GM_NATIVE_BARRIER_L0_COHERENT  = 0, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x180 GLV_INV|GLK_INV) */
+    GM_NATIVE_BARRIER_L0_COHERENT  = 0, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x00180 GLV_INV|GLK_INV) */
     GM_NATIVE_BARRIER_HOST_VISIBLE = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x1C3F1 GL2_WB|GL2_INV|L0) */
+    GM_NATIVE_BARRIER_INDIRECT     = 2, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (0x18180 GL2_WB|GLV|GLK) */
 } gm_native_barrier_kind_t;
+
+#define GM_NATIVE_BARRIER_DEVICE GM_NATIVE_BARRIER_HOST_VISIBLE
 
 typedef struct gm_native_compute_ib {
     uint32_t *buf;
@@ -221,8 +238,58 @@ typedef struct gm_native_compute_ib {
     bool      overflowed;
     uint32_t  dispatches_emitted;
     uint32_t  l0_barriers_emitted;
+    uint32_t  indirect_barriers_emitted;
     uint32_t  host_barriers_emitted;
 } gm_native_compute_ib_t;
+
+/* Encoder-level dirty-state shadow tracker for 15-dw steady-state compute dispatches. */
+typedef struct gm_native_compute_encoder {
+    gm_native_compute_ib_t     *ib;
+    gm_native_hazard_tracker_t *hazard; /* Optional per-CB hazard tracker */
+
+    bool     hw_state_valid;
+    uint64_t hw_code_va;
+    uint32_t hw_rsrc1;
+    uint32_t hw_rsrc2;
+    uint32_t hw_rsrc3;
+    uint32_t hw_limits;
+    uint32_t hw_threads[3];
+    uint32_t hw_user_data[GM_NATIVE_COMPUTE_MAX_USER_SGPRS];
+    uint32_t hw_user_valid_mask;
+
+    /* Dirty-state elision counters */
+    uint32_t set_sh_elisions;
+    uint32_t user_sgpr_elisions;
+    uint32_t direct_dispatches;
+    uint32_t indirect_dispatches;
+} gm_native_compute_encoder_t;
+
+/* ---- Ragged dispatchThreads planning & fallback grid decomposition ---- */
+typedef enum gm_native_dispatch_threads_mode {
+    GM_NATIVE_DT_UNIFORM         = 0, /* Exact multiple of nominal threadgroup size */
+    GM_NATIVE_DT_PARTIAL_VARIANT = 1, /* Single dispatch via partial_threadgroups variant */
+    GM_NATIVE_DT_DECOMPOSED      = 2, /* GARNET_PARTIAL_TG=0 fallback: 1..8 exact regions */
+} gm_native_dispatch_threads_mode_t;
+
+typedef struct gm_native_grid_region {
+    uint32_t origin[3]; /* Thread origin in global grid coordinates */
+    uint32_t groups[3]; /* Uniform workgroup counts for this region */
+    uint32_t local[3];  /* Uniform threads-per-threadgroup for this region */
+} gm_native_grid_region_t;
+
+typedef struct gm_native_grid_decomp {
+    gm_native_grid_region_t regions[GM_NATIVE_MAX_DECOMPOSED_REGIONS];
+    uint32_t                count;
+} gm_native_grid_decomp_t;
+
+typedef struct gm_native_dispatch_threads_plan {
+    gm_native_dispatch_threads_mode_t mode;
+    uint32_t                          grid_dims[3]; /* Exact caller thread dimensions */
+    gm_native_grid_decomp_t           decomp;
+    bool                              uses_partial_variant;
+    bool                              uses_grid_tiles;
+    bool                              partial_tg_en; /* Always false on GFX12 */
+} gm_native_dispatch_threads_plan_t;
 
 /* ---- Validation & runtime derivation helpers ---- */
 
@@ -419,6 +486,215 @@ static inline bool gm_native_build_stage_table(uint8_t out_table[GM_NATIVE_STAGE
     return true;
 }
 
+/*
+ * Pack GFX12 inline User-SGPR bindings:
+ *   s[0:1]  : Stage Binding Table 64-bit GPU VA
+ *   s[2:3]  : Tier-2 descriptor heap VA/count (or num_work_groups VA when legacy)
+ *   s[4:15] : Up to 6 inline 64-bit buffer VAs selected by inline_buffer_mask
+ *             in ascending bit order; unbound slots fall back to zero_page_gpu_va.
+ */
+static inline bool gm_native_pack_inline_user_sgprs(uint64_t stage_table_va,
+                                                    uint64_t s2_s3_value,
+                                                    uint32_t inline_buffer_mask,
+                                                    const uint64_t *buffer_vas,
+                                                    uint32_t num_buffers,
+                                                    uint64_t zero_page_gpu_va,
+                                                    uint32_t out_user_data[GM_NATIVE_COMPUTE_MAX_USER_SGPRS],
+                                                    uint32_t *out_num_sgprs) {
+    if (!out_user_data || !out_num_sgprs)
+        return false;
+    if (stage_table_va == 0ull || !gm_native_va_is_canonical_48(stage_table_va))
+        return false;
+    if (zero_page_gpu_va == 0ull || !gm_native_va_is_canonical_48(zero_page_gpu_va))
+        return false;
+    if (num_buffers > GM_NATIVE_STAGE_TABLE_MAX_BUFFERS)
+        return false;
+    if (num_buffers > 0u && !buffer_vas)
+        return false;
+    /* Slot 31 is reserved for the Stage Binding Table itself. */
+    if ((inline_buffer_mask & (1u << 31u)) != 0u)
+        return false;
+
+    uint32_t inline_count = 0u;
+    for (uint32_t m = inline_buffer_mask; m != 0u; m &= (m - 1u))
+        ++inline_count;
+    if (inline_count > GM_NATIVE_COMPUTE_MAX_INLINE_BUFFERS)
+        return false;
+
+    memset(out_user_data, 0, GM_NATIVE_COMPUTE_MAX_USER_SGPRS * sizeof(uint32_t));
+    out_user_data[0] = (uint32_t)(stage_table_va & 0xFFFFFFFFull);
+    out_user_data[1] = (uint32_t)(stage_table_va >> 32);
+    out_user_data[2] = (uint32_t)(s2_s3_value & 0xFFFFFFFFull);
+    out_user_data[3] = (uint32_t)(s2_s3_value >> 32);
+
+    uint32_t sgpr = 4u;
+    for (uint32_t slot = 0u; slot < GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; ++slot) {
+        if ((inline_buffer_mask & (1u << slot)) == 0u)
+            continue;
+        uint64_t va = zero_page_gpu_va;
+        if (slot < num_buffers && buffer_vas[slot] != 0ull) {
+            if (!gm_native_va_is_canonical_48(buffer_vas[slot]))
+                return false;
+            va = buffer_vas[slot];
+        }
+        out_user_data[sgpr++] = (uint32_t)(va & 0xFFFFFFFFull);
+        out_user_data[sgpr++] = (uint32_t)(va >> 32);
+    }
+
+    *out_num_sgprs = sgpr;
+    return true;
+}
+
+/* ---- Ragged dispatchThreads planning & fallback decomposition ---- */
+
+/* Parse GARNET_PARTIAL_TG: default true; "0"/"false"/"off"/"no" select grid decomposition. */
+static inline bool gm_native_partial_tg_env_enabled(const char *env_override) {
+    const char *val = env_override ? env_override : getenv("GARNET_PARTIAL_TG");
+    if (!val || val[0] == '\0')
+        return true;
+    if (strcmp(val, "0") == 0 ||
+        gm_native_hazard_str_eq_nocase(val, "false") ||
+        gm_native_hazard_str_eq_nocase(val, "off") ||
+        gm_native_hazard_str_eq_nocase(val, "no")) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Decompose an arbitrary 3D thread grid into up to 8 exact, non-overlapping
+ * uniform workgroup regions so hardware PARTIAL_TG_EN remains strictly 0 when
+ * GARNET_PARTIAL_TG=0 is selected.
+ */
+static inline bool gm_native_decompose_compute_grid(const uint32_t threads[3],
+                                                    const uint32_t nom_local[3],
+                                                    gm_native_grid_decomp_t *out) {
+    if (!threads || !nom_local || !out)
+        return false;
+    if (threads[0] == 0u || threads[1] == 0u || threads[2] == 0u)
+        return false;
+    if (nom_local[0] == 0u || nom_local[1] == 0u || nom_local[2] == 0u)
+        return false;
+    const uint64_t nom_total =
+        (uint64_t)nom_local[0] * (uint64_t)nom_local[1] * (uint64_t)nom_local[2];
+    if (nom_total > 1024ull)
+        return false;
+
+    typedef struct {
+        uint32_t origin;
+        uint32_t groups;
+        uint32_t local;
+    } axis_span_t;
+
+    axis_span_t spans[3][2];
+    uint32_t span_cnt[3] = {0u, 0u, 0u};
+
+    for (uint32_t a = 0u; a < 3u; ++a) {
+        const uint32_t full = threads[a] / nom_local[a];
+        const uint32_t rem = threads[a] % nom_local[a];
+        if (full > 0u) {
+            spans[a][span_cnt[a]].origin = 0u;
+            spans[a][span_cnt[a]].groups = full;
+            spans[a][span_cnt[a]].local = nom_local[a];
+            span_cnt[a]++;
+        }
+        if (rem > 0u) {
+            spans[a][span_cnt[a]].origin = full * nom_local[a];
+            spans[a][span_cnt[a]].groups = 1u;
+            spans[a][span_cnt[a]].local = rem;
+            span_cnt[a]++;
+        }
+    }
+
+    memset(out, 0, sizeof(*out));
+    for (uint32_t iz = 0u; iz < span_cnt[2]; ++iz) {
+        for (uint32_t iy = 0u; iy < span_cnt[1]; ++iy) {
+            for (uint32_t ix = 0u; ix < span_cnt[0]; ++ix) {
+                gm_native_grid_region_t *r = &out->regions[out->count++];
+                r->origin[0] = spans[0][ix].origin;
+                r->origin[1] = spans[1][iy].origin;
+                r->origin[2] = spans[2][iz].origin;
+                r->groups[0] = spans[0][ix].groups;
+                r->groups[1] = spans[1][iy].groups;
+                r->groups[2] = spans[2][iz].groups;
+                r->local[0] = spans[0][ix].local;
+                r->local[1] = spans[1][iy].local;
+                r->local[2] = spans[2][iz].local;
+            }
+        }
+    }
+    return out->count >= 1u && out->count <= GM_NATIVE_MAX_DECOMPOSED_REGIONS;
+}
+
+static inline bool gm_native_plan_dispatch_threads(const uint32_t threads[3],
+                                                   const uint32_t nom_local[3],
+                                                   bool uses_grid_tiles,
+                                                   bool partial_tg_enabled,
+                                                   gm_native_dispatch_threads_plan_t *out) {
+    if (!threads || !nom_local || !out)
+        return false;
+    if (threads[0] == 0u || threads[1] == 0u || threads[2] == 0u)
+        return false;
+    if (nom_local[0] == 0u || nom_local[1] == 0u || nom_local[2] == 0u)
+        return false;
+    const uint64_t nom_total =
+        (uint64_t)nom_local[0] * (uint64_t)nom_local[1] * (uint64_t)nom_local[2];
+    if (nom_total > 1024ull)
+        return false;
+
+    memset(out, 0, sizeof(*out));
+    out->grid_dims[0] = threads[0];
+    out->grid_dims[1] = threads[1];
+    out->grid_dims[2] = threads[2];
+    out->uses_grid_tiles = uses_grid_tiles;
+    out->partial_tg_en = false; /* Strictly 0 on GFX12. */
+
+    const bool uniform = ((threads[0] % nom_local[0]) == 0u) &&
+                         ((threads[1] % nom_local[1]) == 0u) &&
+                         ((threads[2] % nom_local[2]) == 0u);
+    if (uniform) {
+        out->mode = GM_NATIVE_DT_UNIFORM;
+        out->uses_partial_variant = false;
+        out->decomp.count = 1u;
+        for (uint32_t a = 0u; a < 3u; ++a) {
+            out->decomp.regions[0].origin[a] = 0u;
+            out->decomp.regions[0].groups[a] = threads[a] / nom_local[a];
+            out->decomp.regions[0].local[a] = nom_local[a];
+        }
+        return true;
+    }
+
+    if (partial_tg_enabled) {
+        out->mode = GM_NATIVE_DT_PARTIAL_VARIANT;
+        out->uses_partial_variant = true;
+        out->decomp.count = 1u;
+        gm_native_grid_region_t *r = &out->decomp.regions[0];
+        r->origin[0] = r->origin[1] = r->origin[2] = 0u;
+        if (uses_grid_tiles) {
+            /* Partition-oblivious kernels run at fixed [256, 1, 1] ceil grid. */
+            r->local[0] = GM_NATIVE_GRID_TILE_WORKGROUP_X;
+            r->local[1] = 1u;
+            r->local[2] = 1u;
+            r->groups[0] = (threads[0] + GM_NATIVE_GRID_TILE_WORKGROUP_X - 1u) /
+                           GM_NATIVE_GRID_TILE_WORKGROUP_X;
+            r->groups[1] = threads[1];
+            r->groups[2] = threads[2];
+        } else {
+            /* Partition-observing kernels run at nominal workgroup ceil grid. */
+            for (uint32_t a = 0u; a < 3u; ++a) {
+                r->local[a] = nom_local[a];
+                r->groups[a] = (uint32_t)(((uint64_t)threads[a] + (uint64_t)nom_local[a] - 1ull) /
+                                          (uint64_t)nom_local[a]);
+            }
+        }
+        return true;
+    }
+
+    out->mode = GM_NATIVE_DT_DECOMPOSED;
+    out->uses_partial_variant = false;
+    return gm_native_decompose_compute_grid(threads, nom_local, &out->decomp);
+}
+
 /* ---- Pure GFX12 compute PM4 IB builder ---- */
 
 static inline bool gm_native_ib_init(gm_native_compute_ib_t *ib, uint32_t *buf, uint32_t cap_dw) {
@@ -500,9 +776,9 @@ static inline bool gm_native_ib_emit_preamble(gm_native_compute_ib_t *ib,
     return true;
 }
 
-static inline bool gm_native_ib_emit_dispatch(gm_native_compute_ib_t *ib,
-                                              const gm_native_compute_dispatch_t *d) {
-    if (!ib || !d)
+static inline bool gm_native_validate_dispatch_common(const gm_native_compute_dispatch_t *d,
+                                                      bool check_groups) {
+    if (!d)
         return false;
     /* Hardware PARTIAL_TG_EN is strictly disallowed on GFX12. */
     if (d->partial_tg_requested)
@@ -521,7 +797,14 @@ static inline bool gm_native_ib_emit_dispatch(gm_native_compute_ib_t *ib,
         (uint64_t)d->threads[0] * (uint64_t)d->threads[1] * (uint64_t)d->threads[2];
     if (tg_total > 1024ull)
         return false;
-    if (d->groups[0] == 0u || d->groups[1] == 0u || d->groups[2] == 0u)
+    if (check_groups && (d->groups[0] == 0u || d->groups[1] == 0u || d->groups[2] == 0u))
+        return false;
+    return true;
+}
+
+static inline bool gm_native_ib_emit_dispatch(gm_native_compute_ib_t *ib,
+                                              const gm_native_compute_dispatch_t *d) {
+    if (!ib || !gm_native_validate_dispatch_common(d, true))
         return false;
 
     const uint32_t user_dw = d->num_user_sgprs > 0u ? (2u + d->num_user_sgprs) : 0u;
@@ -564,9 +847,11 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
     if (!gm_native_ib_reserve(ib, 10u))
         return false;
 
-    const uint32_t gcr_cntl = (kind == GM_NATIVE_BARRIER_HOST_VISIBLE)
-                                  ? GM_NATIVE_GCR_CNTL_HOST_VISIBLE
-                                  : GM_NATIVE_GCR_CNTL_L0_COHERENT;
+    uint32_t gcr_cntl = GM_NATIVE_GCR_CNTL_L0_COHERENT;
+    if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE)
+        gcr_cntl = GM_NATIVE_GCR_CNTL_HOST_VISIBLE;
+    else if (kind == GM_NATIVE_BARRIER_INDIRECT)
+        gcr_cntl = GM_NATIVE_GCR_CNTL_INDIRECT;
 
     /* EVENT_WRITE(CS_PARTIAL_FLUSH) */
     gm_native_ib_put(ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u));
@@ -584,6 +869,8 @@ static inline bool gm_native_ib_emit_barrier(gm_native_compute_ib_t *ib,
 
     if (kind == GM_NATIVE_BARRIER_HOST_VISIBLE)
         ib->host_barriers_emitted++;
+    else if (kind == GM_NATIVE_BARRIER_INDIRECT)
+        ib->indirect_barriers_emitted++;
     else
         ib->l0_barriers_emitted++;
     return true;
@@ -598,6 +885,258 @@ static inline bool gm_native_ib_finalize(gm_native_compute_ib_t *ib) {
         return false;
     for (uint32_t i = 0u; i < pad; ++i)
         gm_native_ib_put(ib, GM_NATIVE_PM4_PKT3_NOP1);
+    return true;
+}
+
+/* ---- Stateful compute encoder with dirty-state elision & hazard tracking ---- */
+
+static inline bool gm_native_encoder_init(gm_native_compute_encoder_t *enc,
+                                          gm_native_compute_ib_t *ib,
+                                          gm_native_hazard_tracker_t *hazard) {
+    if (!enc || !ib || !ib->buf)
+        return false;
+    memset(enc, 0, sizeof(*enc));
+    enc->ib = ib;
+    enc->hazard = hazard;
+    return true;
+}
+
+static inline void gm_native_encoder_invalidate_state(gm_native_compute_encoder_t *enc) {
+    if (!enc)
+        return;
+    enc->hw_state_valid = false;
+    enc->hw_user_valid_mask = 0u;
+}
+
+static inline uint32_t gm_native_encoder_user_dirty_dw(uint32_t dirty_mask) {
+    uint32_t dwords = 0u;
+    uint32_t i = 0u;
+    while (i < GM_NATIVE_COMPUTE_MAX_USER_SGPRS) {
+        if ((dirty_mask & (1u << i)) == 0u) {
+            ++i;
+            continue;
+        }
+        uint32_t run = 0u;
+        while (i + run < GM_NATIVE_COMPUTE_MAX_USER_SGPRS &&
+               (dirty_mask & (1u << (i + run))) != 0u) {
+            ++run;
+        }
+        dwords += 2u + run;
+        i += run;
+    }
+    return dwords;
+}
+
+static inline bool gm_native_encoder_emit_hazard_barrier(gm_native_compute_encoder_t *enc,
+                                                         gm_native_hazard_action_t action) {
+    if (action == GM_NATIVE_HAZARD_NONE)
+        return true;
+    gm_native_barrier_kind_t kind = GM_NATIVE_BARRIER_L0_COHERENT;
+    if (action == GM_NATIVE_HAZARD_INDIRECT)
+        kind = GM_NATIVE_BARRIER_INDIRECT;
+    else if (action == GM_NATIVE_HAZARD_DEVICE)
+        kind = GM_NATIVE_BARRIER_HOST_VISIBLE;
+    return gm_native_ib_emit_barrier(enc->ib, kind);
+}
+
+static inline bool gm_native_encoder_flush_state_and_reserve(gm_native_compute_encoder_t *enc,
+                                                             const gm_native_compute_dispatch_t *d,
+                                                             uint32_t dispatch_dw) {
+    const bool need_pgm = !enc->hw_state_valid || (enc->hw_code_va != d->code_va);
+    const bool need_rsrc12 = !enc->hw_state_valid ||
+                             (enc->hw_rsrc1 != d->rsrc1) ||
+                             (enc->hw_rsrc2 != d->rsrc2);
+    const bool need_rsrc3 = !enc->hw_state_valid || (enc->hw_rsrc3 != d->rsrc3);
+    const bool need_limits = !enc->hw_state_valid ||
+                             (enc->hw_limits != d->compute_resource_limits);
+    const bool need_threads = !enc->hw_state_valid ||
+                              (enc->hw_threads[0] != d->threads[0]) ||
+                              (enc->hw_threads[1] != d->threads[1]) ||
+                              (enc->hw_threads[2] != d->threads[2]);
+
+    uint32_t dirty_user_mask = 0u;
+    uint32_t elided_user = 0u;
+    for (uint32_t i = 0u; i < d->num_user_sgprs; ++i) {
+        const uint32_t bit = 1u << i;
+        if ((enc->hw_user_valid_mask & bit) != 0u &&
+            enc->hw_user_data[i] == d->user_data[i]) {
+            ++elided_user;
+            continue;
+        }
+        dirty_user_mask |= bit;
+    }
+
+    uint32_t need_dw = dispatch_dw;
+    if (need_pgm)     need_dw += 4u;
+    if (need_rsrc12)  need_dw += 4u;
+    if (need_rsrc3)   need_dw += 3u;
+    if (need_limits)  need_dw += 3u;
+    if (need_threads) need_dw += 5u;
+    need_dw += gm_native_encoder_user_dirty_dw(dirty_user_mask);
+
+    if (!gm_native_ib_reserve(enc->ib, need_dw))
+        return false;
+
+    if (need_pgm) {
+        const uint32_t pgm[2] = {
+            (uint32_t)(d->code_va >> 8),
+            (uint32_t)(d->code_va >> 40),
+        };
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B830_COMPUTE_PGM_LO, pgm, 2u);
+        enc->hw_code_va = d->code_va;
+    } else {
+        enc->set_sh_elisions++;
+    }
+
+    if (need_rsrc12) {
+        const uint32_t r12[2] = {d->rsrc1, d->rsrc2};
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B848_COMPUTE_PGM_RSRC1, r12, 2u);
+        enc->hw_rsrc1 = d->rsrc1;
+        enc->hw_rsrc2 = d->rsrc2;
+    } else {
+        enc->set_sh_elisions++;
+    }
+
+    if (need_rsrc3) {
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B8A0_COMPUTE_PGM_RSRC3, &d->rsrc3, 1u);
+        enc->hw_rsrc3 = d->rsrc3;
+    } else {
+        enc->set_sh_elisions++;
+    }
+
+    if (need_limits) {
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B854_COMPUTE_RESOURCE_LIMITS,
+                                 &d->compute_resource_limits, 1u);
+        enc->hw_limits = d->compute_resource_limits;
+    } else {
+        enc->set_sh_elisions++;
+    }
+
+    if (need_threads) {
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B81C_COMPUTE_NUM_THREAD_X, d->threads, 3u);
+        enc->hw_threads[0] = d->threads[0];
+        enc->hw_threads[1] = d->threads[1];
+        enc->hw_threads[2] = d->threads[2];
+    } else {
+        enc->set_sh_elisions++;
+    }
+
+    /* Emit coalesced contiguous runs of dirty COMPUTE_USER_DATA registers. */
+    uint32_t i = 0u;
+    while (i < GM_NATIVE_COMPUTE_MAX_USER_SGPRS) {
+        if ((dirty_user_mask & (1u << i)) == 0u) {
+            ++i;
+            continue;
+        }
+        uint32_t run = 0u;
+        while (i + run < GM_NATIVE_COMPUTE_MAX_USER_SGPRS &&
+               (dirty_user_mask & (1u << (i + run))) != 0u) {
+            ++run;
+        }
+        gm_native_ib_emit_sh_seq(enc->ib, GM_NATIVE_R_00B900_COMPUTE_USER_DATA_0 + i * 4u,
+                                 &d->user_data[i], run);
+        for (uint32_t j = 0u; j < run; ++j) {
+            enc->hw_user_data[i + j] = d->user_data[i + j];
+            enc->hw_user_valid_mask |= (1u << (i + j));
+        }
+        i += run;
+    }
+    enc->user_sgpr_elisions += elided_user;
+    enc->hw_state_valid = true;
+    return true;
+}
+
+/*
+ * Emit a direct compute dispatch with dirty-state elision and optional
+ * automatic hazard evaluation. Steady-state unchanged dispatches emit only
+ * 5-dw DISPATCH_DIRECT (+ 10-dw L0 barrier if hazard) = 15 dw/dispatch.
+ */
+static inline bool gm_native_encoder_emit_dispatch(gm_native_compute_encoder_t *enc,
+                                                   const gm_native_compute_dispatch_t *d,
+                                                   const gm_native_hazard_op_t *hazard_op) {
+    if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, true))
+        return false;
+
+    if (enc->hazard && hazard_op) {
+        const gm_native_hazard_action_t act =
+            gm_native_hazard_evaluate_and_record(enc->hazard, hazard_op);
+        if (!gm_native_encoder_emit_hazard_barrier(enc, act))
+            return false;
+    }
+
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 5u))
+        return false;
+
+    const uint32_t initiator =
+        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_DIRECT, 3u));
+    gm_native_ib_put(enc->ib, d->groups[0]);
+    gm_native_ib_put(enc->ib, d->groups[1]);
+    gm_native_ib_put(enc->ib, d->groups[2]);
+    gm_native_ib_put(enc->ib, initiator);
+
+    enc->ib->dispatches_emitted++;
+    enc->direct_dispatches++;
+    return true;
+}
+
+/*
+ * Emit an indirect compute dispatch (DISPATCH_INDIRECT, 4 dwords) with
+ * automatic GM_NATIVE_BARRIER_INDIRECT (0x18180) hazard insertion when the
+ * indirect argument buffer was written earlier in the command buffer.
+ */
+static inline bool gm_native_encoder_emit_dispatch_indirect(gm_native_compute_encoder_t *enc,
+                                                            const gm_native_compute_dispatch_t *d,
+                                                            uint64_t indirect_args_va,
+                                                            uint64_t indirect_bo_id,
+                                                            uint64_t indirect_offset,
+                                                            const gm_native_hazard_op_t *hazard_op) {
+    if (!enc || !enc->ib || !gm_native_validate_dispatch_common(d, false))
+        return false;
+    if (indirect_args_va == 0ull || (indirect_args_va & 3ull) != 0ull ||
+        !gm_native_va_is_canonical_48(indirect_args_va)) {
+        return false;
+    }
+
+    if (enc->hazard) {
+        gm_native_bo_access_t combined[65];
+        uint32_t n = 0u;
+        gm_native_hazard_op_t eff = {};
+        if (hazard_op) {
+            eff = *hazard_op;
+            if (hazard_op->count > 64u)
+                return false;
+            for (uint32_t i = 0u; i < hazard_op->count; ++i)
+                combined[n++] = hazard_op->accesses[i];
+        }
+        combined[n].bo_id = indirect_bo_id ? indirect_bo_id : indirect_args_va;
+        combined[n].offset = indirect_bo_id ? indirect_offset : 0ull;
+        combined[n].size = indirect_bo_id ? 12ull : 0ull; /* 3 x uint32_t indirect args */
+        combined[n].flags = GM_NATIVE_HAZARD_ACCESS_INDIRECT;
+        ++n;
+
+        eff.accesses = combined;
+        eff.count = n;
+        eff.is_indirect_dispatch = true;
+
+        const gm_native_hazard_action_t act =
+            gm_native_hazard_evaluate_and_record(enc->hazard, &eff);
+        if (!gm_native_encoder_emit_hazard_barrier(enc, act))
+            return false;
+    }
+
+    if (!gm_native_encoder_flush_state_and_reserve(enc, d, 4u))
+        return false;
+
+    const uint32_t initiator =
+        (d->wave_size == 32u) ? GM_NATIVE_DISP_INITIATOR_W32 : GM_NATIVE_DISP_INITIATOR_W64;
+    gm_native_ib_put(enc->ib, gm_native_pm4_pkt3_compute(GM_NATIVE_PM4_OP_DISPATCH_INDIRECT, 2u));
+    gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va & 0xFFFFFFFFull));
+    gm_native_ib_put(enc->ib, (uint32_t)(indirect_args_va >> 32));
+    gm_native_ib_put(enc->ib, initiator);
+
+    enc->ib->dispatches_emitted++;
+    enc->indirect_dispatches++;
     return true;
 }
 
