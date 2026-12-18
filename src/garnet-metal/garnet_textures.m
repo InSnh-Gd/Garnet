@@ -1957,8 +1957,10 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
                                                 uint32_t resId,
                                                 BOOL wantStorageLin,
                                                 gm_ioaccel_vram_val_t *outVal,
-                                                BOOL *outImportIoctlFailed) {
+                                                BOOL *outImportIoctlFailed,
+                                                uint32_t *outImportStatus) {
     if (outImportIoctlFailed) *outImportIoctlFailed = NO;
+    if (outImportStatus) *outImportStatus = RDNA4N_IOACCEL_RES_OK;
     if (!outVal || !d || !fmt || resId == 0u) return NO;
     memset(outVal, 0, sizeof(*outVal));
 
@@ -2141,6 +2143,7 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
                                               impOut.vram_pitch, impOut.bo_size,
                                               &swizzleMode, &dccEnabled, &dccMaxBlk, &drmModifier)) {
         if (outImportIoctlFailed) *outImportIoctlFailed = YES;
+        if (outImportStatus && impOutSz == sizeof(impOut)) *outImportStatus = impOut.status;
         return NO;
     }
 
@@ -2321,8 +2324,13 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
         }
     }
 
-    if (img != VK_NULL_HANDLE && vk->destroy_image) {
-        vk->destroy_image(RDNA4R.dev, img, NULL);
+    if (img != VK_NULL_HANDLE) {
+        if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
+    } else {
+        RDNA4LOG_DIAG_RL("ioaccel-import: DRM_FORMAT_MODIFIER create_image failed iosId=%u %lux%lu mod=0x%llx flags=0x%x fmtList=%d usage=0x%x",
+                         iosId, (unsigned long)texW, (unsigned long)texH,
+                         (unsigned long long)drmModifier, (unsigned)lic.flags,
+                         fmtListPlan.attach_format_list ? 1 : 0, (unsigned)linUsage);
     }
     if (vk->free_memory) {
         vk->free_memory(RDNA4R.dev, vramMem, NULL);
@@ -3067,7 +3075,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 }
                 if (!_iosStaging) {
                     _iosStaging = [[RDNA4Buffer alloc] initWithDevice:_dev bytesNoCopy:lockedPlaneBase length:stageSz
-                        options:MTLResourceStorageModeShared deallocator:nil error:NULL];
+                        options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED | RDNA4_OPT_TRUSTED_IOSURFACE_LOCK
+                    deallocator:nil error:NULL];
                     if (_iosStaging) {
                         _iosStaging->_ios = (IOSurfaceRef)CFRetain(iosurface);
                         if (g_iosStagingCacheEnabled && admitStaging && iosId != 0u) {
@@ -3277,11 +3286,12 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     if (tryIoAccelVram) {
         gm_ioaccel_vram_caches_ensure_init();
         const uint64_t nowNs = rdna4_now();
-        if (gm_ioaccel_vram_neg_cache_contains(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
-                                               (uint32_t)texH, (uint32_t)pbpr, nowNs)) {
-            RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram neg-cache -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx",
+        const uint32_t negUsageKey = gm_ioaccel_vram_neg_usage_key((uint32_t)d.usage, wantStorageLin ? true : false);
+        if (gm_ioaccel_vram_neg_cache_contains_ex(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
+                                                  (uint32_t)texH, (uint32_t)pbpr, negUsageKey, nowNs)) {
+            RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram neg-cache -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx negKey=0x%x",
                              iosId, (unsigned long)texW, (unsigned long)texH,
-                             (unsigned long)d.pixelFormat, (unsigned long)d.usage);
+                             (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned)negUsageKey);
             return [self initGarnetStandinWithDevice:dev descriptor:d iosurface:iosurface plane:plane];
         }
 
@@ -3330,8 +3340,10 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                     const uint32_t curSeed = IOSurfaceGetSeed(iosurface);
                     gm_ioaccel_vram_val_t missVal;
                     BOOL importIoctlFailed = NO;
+                    uint32_t importStatus = RDNA4N_IOACCEL_RES_OK;
                     if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
-                                                            resId, wantStorageLin, &missVal, &importIoctlFailed)) {
+                                                            resId, wantStorageLin, &missVal,
+                                                            &importIoctlFailed, &importStatus)) {
                         missVal.anchor = (void *)CFBridgingRetain(anchor);
                         missVal.iosurface = (void *)CFRetain(iosurface);
                         if (gm_ioaccel_vram_cache_insert(&g_ioAccelVramCache, &vramKey, &missVal, nowNs, pressure, NULL)) {
@@ -3372,13 +3384,22 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                         return self;
                     }
                     if (importIoctlFailed && resId != 0u) {
-                        gm_ioaccel_vram_neg_cache_record(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
-                                                         (uint32_t)texH, (uint32_t)pbpr, nowNs);
+                        const BOOL isUnsupported = ((importStatus & 0xFFFFu) == RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED);
+                        gm_ioaccel_vram_neg_cache_record_ex(
+                            &g_ioAccelVramNegCache, iosId, (uint32_t)texW,
+                            (uint32_t)texH, (uint32_t)pbpr,
+                            isUnsupported ? negUsageKey : 0u,
+                            isUnsupported ? GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS : GM_IOACCEL_VRAM_NEG_TTL_NS,
+                            nowNs);
                     }
+                    RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram cached import failed -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx status=0x%x",
+                                     iosId, (unsigned long)texW, (unsigned long)texH,
+                                     (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned)importStatus);
+                } else {
+                    RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram cached anchor init failed -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx",
+                                     iosId, (unsigned long)texW, (unsigned long)texH,
+                                     (unsigned long)d.pixelFormat, (unsigned long)d.usage);
                 }
-                RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram cached import failed -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx",
-                                 iosId, (unsigned long)texW, (unsigned long)texH,
-                                 (unsigned long)d.pixelFormat, (unsigned long)d.usage);
                 return [self initGarnetStandinWithDevice:dev descriptor:d iosurface:iosurface plane:plane];
             }
         }
@@ -3393,6 +3414,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                field:0u
                                 args:args
                             argsSize:(unsigned long long)sizeof(args)];
+        uint32_t uncachedStatus = RDNA4N_IOACCEL_RES_OK;
         if (self) {
             const uint32_t resId = [MTLIOAccelResource instancesRespondToSelector:@selector(resourceID)]
                 ? [super resourceID] : 0u;
@@ -3400,21 +3422,27 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
             gm_ioaccel_vram_val_t val;
             BOOL importIoctlFailed = NO;
             if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
-                                                    resId, wantStorageLin, &val, &importIoctlFailed)) {
+                                                    resId, wantStorageLin, &val,
+                                                    &importIoctlFailed, &uncachedStatus)) {
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
                                              &val, nil, NO, NO);
                 return self;
             }
             if (importIoctlFailed && resId != 0u) {
-                gm_ioaccel_vram_neg_cache_record(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
-                                                 (uint32_t)texH, (uint32_t)pbpr, nowNs);
+                const BOOL isUnsupported = ((uncachedStatus & 0xFFFFu) == RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED);
+                gm_ioaccel_vram_neg_cache_record_ex(
+                    &g_ioAccelVramNegCache, iosId, (uint32_t)texW,
+                    (uint32_t)texH, (uint32_t)pbpr,
+                    isUnsupported ? negUsageKey : 0u,
+                    isUnsupported ? GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS : GM_IOACCEL_VRAM_NEG_TTL_NS,
+                    nowNs);
             }
         }
         /* Clean fallback: release the super-init object (ARC tears down IOAccelResource)
          * and return a fresh standin-initialized RDNA4Texture. */
-        RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram uncached import failed -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx",
+        RDNA4LOG_DIAG_RL("ios-tex: ioaccel_vram uncached import failed -> standin iosId=%u %lux%lu pf=%lu usage=0x%lx status=0x%x",
                          iosId, (unsigned long)texW, (unsigned long)texH,
-                         (unsigned long)d.pixelFormat, (unsigned long)d.usage);
+                         (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned)uncachedStatus);
         return [[RDNA4Texture alloc] initGarnetStandinWithDevice:dev descriptor:d
                                                        iosurface:iosurface plane:plane];
     }

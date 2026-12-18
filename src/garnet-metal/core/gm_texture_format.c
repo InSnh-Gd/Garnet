@@ -407,9 +407,14 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
         if (p->plane >= p->plane_count) return false;
     }
     if (p->plane != 0u || p->plane_count > 1u) return false;
-    /* ioaccel_vram imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
-     * operates on the full plane dimensions); sub-rect descriptor wraps (width < plane_width
-     * or height < plane_height) must fall back cleanly to host_import standin. */
+    /* ioaccel_vram imports the full IOSurface plane into shared VRAM:
+     *   1. Kernel IOACCEL_RES_IMPORT enforces exact live plane geometry equality
+     *      (width == liveW && height == liveH && bpr == liveBpr) and performs pageon/pageoff
+     *      across the full plane.
+     *   2. GFX12 SW_64KB_2D tiled BOs (and Inline DCC metadata blocks) derive their hardware
+     *      tile pitch/height directly from the full plane dimensions; wrapping a sub-rect
+     *      (width < plane_width or height < plane_height) would mismatch the tiled pitch/origin
+     *      and corrupt scanlines. Keep sub-rect wraps strictly fail-closed to host_import standin. */
     if (p->plane_width == 0u || p->plane_height == 0u ||
         p->width != p->plane_width || p->height != p->plane_height) {
         return false;

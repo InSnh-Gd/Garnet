@@ -33,8 +33,9 @@ extern "C" {
 #define GM_IOACCEL_VRAM_ADMIT_WINDOW_NS     UINT64_C(2000000000) /* 2.0 s 2-hit admission window */
 #define GM_IOACCEL_VRAM_MAX_DEAD_BATCH      GM_IOACCEL_VRAM_WS_CAP
 
-#define GM_IOACCEL_VRAM_NEG_CAP             16u
-#define GM_IOACCEL_VRAM_NEG_TTL_NS          UINT64_C(2000000000) /* 2.0 s negative entry TTL */
+#define GM_IOACCEL_VRAM_NEG_CAP                 16u
+#define GM_IOACCEL_VRAM_NEG_TTL_NS              UINT64_C(2000000000)  /* 2.0 s transient negative TTL */
+#define GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS  UINT64_C(10000000000) /* 10.0 s usage/DCC-mismatch TTL */
 
 #define GM_IOS_STAGING_CAP                  32u
 #define GM_IOS_STAGING_WS_BYTES             (256ull << 20)
@@ -645,11 +646,26 @@ static inline uint32_t gm_ioaccel_vram_cache_evict_idle(gm_ioaccel_vram_cache_t 
 
 /* ---- Short-TTL Negative IOAccel VRAM Import Cache ---- */
 
+/* Build a non-zero capability bucket key so usage-specific UNSUPPORTED rejections
+ * (e.g. ShaderWrite / non-DCC storage client attaching to an existing DCC BO)
+ * never poison DCC-capable ShaderRead/RenderTarget imports of the same IOSurface.
+ * usage_key == 0u is reserved for surface-wide failures (e.g. BAD_ARG, NOT_PERM). */
+static inline uint32_t gm_ioaccel_vram_neg_usage_key(uint32_t mtl_usage, bool want_storage) {
+    uint32_t key = 1u; /* non-zero sentinel */
+    if (want_storage) key |= (1u << 1);
+    if ((mtl_usage & 0x02u) != 0u) key |= (1u << 2); /* MTLTextureUsageShaderWrite */
+    if ((mtl_usage & 0x10u) != 0u) key |= (1u << 3); /* MTLTextureUsagePixelFormatView */
+    if (mtl_usage == 0u) key |= (1u << 4);           /* MTLTextureUsageUnknown */
+    return key;
+}
+
 typedef struct {
     uint32_t iosurface_id;
     uint32_t width;
     uint32_t height;
     uint32_t bytes_per_row;
+    uint32_t usage_key; /* 0 = all usages for this surface; non-zero = specific capability bucket */
+    uint64_t ttl_ns;
     uint64_t recorded_ns;
     bool     occupied;
 } gm_ioaccel_vram_neg_entry_t;
@@ -670,40 +686,58 @@ static inline void gm_ioaccel_vram_neg_cache_destroy(gm_ioaccel_vram_neg_cache_t
     gm_mutex_destroy(&nc->mu);
 }
 
-static inline bool gm_ioaccel_vram_neg_cache_contains(gm_ioaccel_vram_neg_cache_t *nc,
-                                                      uint32_t iosurface_id,
-                                                      uint32_t width,
-                                                      uint32_t height,
-                                                      uint32_t bytes_per_row,
-                                                      uint64_t now_ns) {
+static inline bool gm_ioaccel_vram_neg_cache_contains_ex(gm_ioaccel_vram_neg_cache_t *nc,
+                                                         uint32_t iosurface_id,
+                                                         uint32_t width,
+                                                         uint32_t height,
+                                                         uint32_t bytes_per_row,
+                                                         uint32_t usage_key,
+                                                         uint64_t now_ns) {
     if (!nc || iosurface_id == 0u) return false;
     bool hit = false;
     gm_mutex_lock(&nc->mu);
     for (uint32_t i = 0u; i < GM_IOACCEL_VRAM_NEG_CAP; ++i) {
         gm_ioaccel_vram_neg_entry_t *e = &nc->entries[i];
         if (!e->occupied || e->iosurface_id != iosurface_id) continue;
-        if (now_ns >= e->recorded_ns && (now_ns - e->recorded_ns) >= GM_IOACCEL_VRAM_NEG_TTL_NS) {
+        const uint64_t ttl = e->ttl_ns ? e->ttl_ns : GM_IOACCEL_VRAM_NEG_TTL_NS;
+        if (now_ns >= e->recorded_ns && (now_ns - e->recorded_ns) >= ttl) {
             e->occupied = false;
             continue;
         }
-        if (e->width == width && e->height == height && e->bytes_per_row == bytes_per_row) {
+        if (e->width != width || e->height != height || e->bytes_per_row != bytes_per_row) {
+            /* Recycled iosurface_id with different geometry: clear stale negative record. */
+            e->occupied = false;
+            continue;
+        }
+        if (e->usage_key == 0u || usage_key == 0u || e->usage_key == usage_key) {
             hit = true;
             break;
         }
-        /* Recycled iosurface_id with different geometry: clear stale negative record. */
-        e->occupied = false;
     }
     gm_mutex_unlock(&nc->mu);
     return hit;
 }
 
-static inline void gm_ioaccel_vram_neg_cache_record(gm_ioaccel_vram_neg_cache_t *nc,
-                                                    uint32_t iosurface_id,
-                                                    uint32_t width,
-                                                    uint32_t height,
-                                                    uint32_t bytes_per_row,
-                                                    uint64_t now_ns) {
+static inline bool gm_ioaccel_vram_neg_cache_contains(gm_ioaccel_vram_neg_cache_t *nc,
+                                                      uint32_t iosurface_id,
+                                                      uint32_t width,
+                                                      uint32_t height,
+                                                      uint32_t bytes_per_row,
+                                                      uint64_t now_ns) {
+    return gm_ioaccel_vram_neg_cache_contains_ex(nc, iosurface_id, width, height,
+                                                 bytes_per_row, 0u, now_ns);
+}
+
+static inline void gm_ioaccel_vram_neg_cache_record_ex(gm_ioaccel_vram_neg_cache_t *nc,
+                                                       uint32_t iosurface_id,
+                                                       uint32_t width,
+                                                       uint32_t height,
+                                                       uint32_t bytes_per_row,
+                                                       uint32_t usage_key,
+                                                       uint64_t ttl_ns,
+                                                       uint64_t now_ns) {
     if (!nc || iosurface_id == 0u) return;
+    const uint64_t eff_ttl = ttl_ns ? ttl_ns : GM_IOACCEL_VRAM_NEG_TTL_NS;
     gm_mutex_lock(&nc->mu);
     int slot = -1;
     int oldest_slot = 0;
@@ -711,8 +745,16 @@ static inline void gm_ioaccel_vram_neg_cache_record(gm_ioaccel_vram_neg_cache_t 
     for (uint32_t i = 0u; i < GM_IOACCEL_VRAM_NEG_CAP; ++i) {
         gm_ioaccel_vram_neg_entry_t *e = &nc->entries[i];
         if (e->occupied && e->iosurface_id == iosurface_id) {
-            slot = (int)i;
-            break;
+            if (e->width != width || e->height != height || e->bytes_per_row != bytes_per_row) {
+                /* Recycled iosurface_id with different geometry: clear stale records. */
+                e->occupied = false;
+                if (slot < 0) slot = (int)i;
+                continue;
+            }
+            if (e->usage_key == usage_key) {
+                slot = (int)i;
+                break;
+            }
         }
         if (!e->occupied && slot < 0) {
             slot = (int)i;
@@ -727,10 +769,22 @@ static inline void gm_ioaccel_vram_neg_cache_record(gm_ioaccel_vram_neg_cache_t 
         .width = width,
         .height = height,
         .bytes_per_row = bytes_per_row,
+        .usage_key = usage_key,
+        .ttl_ns = eff_ttl,
         .recorded_ns = now_ns,
         .occupied = true,
     };
     gm_mutex_unlock(&nc->mu);
+}
+
+static inline void gm_ioaccel_vram_neg_cache_record(gm_ioaccel_vram_neg_cache_t *nc,
+                                                    uint32_t iosurface_id,
+                                                    uint32_t width,
+                                                    uint32_t height,
+                                                    uint32_t bytes_per_row,
+                                                    uint64_t now_ns) {
+    gm_ioaccel_vram_neg_cache_record_ex(nc, iosurface_id, width, height, bytes_per_row,
+                                        0u, GM_IOACCEL_VRAM_NEG_TTL_NS, now_ns);
 }
 
 /* ---- Standin Zero-Copy Host-Imported IOSurface Staging Buffer Cache ---- */

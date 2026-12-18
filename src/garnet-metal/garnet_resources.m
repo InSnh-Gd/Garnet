@@ -733,17 +733,27 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 
     gm_nocopy_bounds_t noCopyBounds = gm_nocopy_bounds_plan((size_t)len, (size_t)len, false);
     BOOL effectiveRo = ro;
+    const BOOL trustedIosLock = ((_opts & RDNA4_OPT_TRUSTED_IOSURFACE_LOCK) != 0u);
     if (noCopy && bytes != NULL && len > 0u) {
-        const size_t readable = gm_host_ptr_readable_extent(bytes, (size_t)len);
-        if (!effectiveRo && readable > 0u && gm_host_ptr_is_readonly(bytes, readable)) {
-            effectiveRo = YES;
-            _hostReadOnly = YES;
-        }
-        noCopyBounds = gm_nocopy_bounds_plan((size_t)len, readable, !effectiveRo);
-        if (noCopyBounds.fail_closed) {
-            RDNA4LOG_DIAG_RL("buf-init: nocopy bounds fail-closed len=%lu readable=%zu ro=%d sm=%lu",
-                             (unsigned long)len, readable, effectiveRo ? 1 : 0, (unsigned long)_sm);
-            return nil;
+        if (!gm_nocopy_should_probe_vm_region(trustedIosLock ? true : false)) {
+            /* Internal initGarnetStandinWithDevice already locked the IOSurface and validated
+             * [lockedSurfBase, lockedSurfBase + allocSz) via gm_ios_standin_locked_import_ok.
+             * Avoid mach_vm_region_recurse quirks on macOS 26.7.3 while untrusted public
+             * newBufferWithBytesNoCopy: callers strip RDNA4_OPT_INTERNAL_MASK and remain
+             * strictly fail-closed via gm_host_ptr_readable_extent below. */
+            noCopyBounds = gm_nocopy_bounds_plan_trusted_iosurface((size_t)len, !effectiveRo);
+        } else {
+            const size_t readable = gm_host_ptr_readable_extent(bytes, (size_t)len);
+            if (!effectiveRo && readable > 0u && gm_host_ptr_is_readonly(bytes, readable)) {
+                effectiveRo = YES;
+                _hostReadOnly = YES;
+            }
+            noCopyBounds = gm_nocopy_bounds_plan((size_t)len, readable, !effectiveRo);
+            if (noCopyBounds.fail_closed) {
+                RDNA4LOG_DIAG_RL("buf-init: nocopy bounds fail-closed len=%lu readable=%zu ro=%d sm=%lu",
+                                 (unsigned long)len, readable, effectiveRo ? 1 : 0, (unsigned long)_sm);
+                return nil;
+            }
         }
     }
 
@@ -885,7 +895,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                     _vkoff = (VkDeviceSize)hostDelta;
                     _ptr = (void *)bytes;
                     _isImported = YES;
-                    if (!_hostReadOnly && gm_host_ptr_is_readonly(hostBase, (size_t)hostSpan)) {
+                    if (!_hostReadOnly && !trustedIosLock && gm_host_ptr_is_readonly(hostBase, (size_t)hostSpan)) {
                         _hostReadOnly = YES;
                     }
                 } else {

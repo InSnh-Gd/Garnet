@@ -132,6 +132,23 @@ static inline gm_nocopy_bounds_t gm_nocopy_bounds_plan(size_t requested_len,
     return plan;
 }
 
+/* Trusted internal IOSurfaceLock fast-path bounds plan: used ONLY after
+ * IOSurfaceLock + gm_ios_standin_locked_import_ok has already proven the
+ * kernel-mapped backing range [lockedSurfBase, lockedSurfBase + allocSz).
+ * Never exposed to untrusted app newBufferWithBytesNoCopy: callers (which
+ * strip RDNA4_OPT_INTERNAL_MASK and must run gm_host_ptr_readable_extent). */
+static inline gm_nocopy_bounds_t gm_nocopy_bounds_plan_trusted_iosurface(size_t requested_len,
+                                                                         bool is_writable_nocopy) {
+    if (requested_len == 0u) {
+        return gm_nocopy_bounds_plan(0u, 0u, is_writable_nocopy);
+    }
+    return gm_nocopy_bounds_plan(requested_len, requested_len, is_writable_nocopy);
+}
+
+static inline bool gm_nocopy_should_probe_vm_region(bool trusted_iosurface_lock) {
+    return !trusted_iosurface_lock;
+}
+
 #ifdef __cplusplus
 }
 #endif

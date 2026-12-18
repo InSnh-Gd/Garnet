@@ -88,6 +88,14 @@ constexpr uint32_t kMaxGetLenCands      = 16u;
 constexpr uint32_t kMaxMemVtableSlots   = 128u;
 constexpr char     kKernelDiskPath[]    = "/System/Library/Kernels/kernel";
 constexpr char     kSysKcDiskPath[]     = "/System/Library/KernelCollections/SystemKernelExtensions.kc";
+
+volatile uint64_t  gImportMismatchLogCount { 0ull };
+
+inline bool should_log_import_mismatch(uint64_t *outSeq) {
+    const uint64_t n = __atomic_add_fetch(&gImportMismatchLogCount, 1ull, __ATOMIC_RELAXED);
+    if (outSeq) *outSeq = n;
+    return (n <= 8ull) || ((n & (n - 1ull)) == 0ull);
+}
 constexpr char     kBootKcDiskPath[]    = "/System/Library/KernelCollections/BootKernelExtensions.kc";
 constexpr char     kIOAccelBundleId[]   = "com.apple.iokit.IOAcceleratorFamily2";
 constexpr char     kIOSurfaceBundleId[] = "com.apple.iokit.IOSurface";
@@ -4436,6 +4444,10 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     // Phase 1: locate caller-owned entry; if its GarnetVidMemory has not yet had
     // allocPhysical() called (standard for GarnetMetal GRNT clients), capture the
     // opaque keys and allocate the shared VRAM BO outside gResRegLock below.
+    bool mismatchReject = false;
+    ImportSwizzleReject mismatchReason = ImportSwizzleReject::kNone;
+    uint8_t mismatchBoSw = kSwizzleLinear;
+    bool mismatchBoDcc = false;
     {
         bool permDenied = false;
         ScopedLock lk(gResRegLock);
@@ -4501,16 +4513,25 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         uint8_t negSw = kSwizzleLinear;
         bool negDcc = false;
         uint8_t negDccMaxBlk = kDccMaxBlock256B;
+        ImportSwizzleReject negReject = ImportSwizzleReject::kNone;
         if (!resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
                                         clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
                                         e->bo != nullptr, e->bo ? e->bo->swizzle_mode : kSwizzleLinear,
                                         e->bo ? e->bo->dcc : false,
                                         e->bo ? e->bo->dcc_max_block : kDccMaxBlock256B,
                                         in->width, in->height, in->bpr,
-                                        &negBpe, &negSw, &negDcc, &negDccMaxBlk)) {
-            out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
-            return kIOReturnBadArgument;
+                                        &negBpe, &negSw, &negDcc, &negDccMaxBlk, &negReject)) {
+            if (import_swizzle_reject_is_unsupported(negReject)) {
+                mismatchReject = true;
+                mismatchReason = negReject;
+                mismatchBoSw = e->bo ? e->bo->swizzle_mode : kSwizzleLinear;
+                mismatchBoDcc = e->bo ? e->bo->dcc : false;
+            } else {
+                out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                return kIOReturnBadArgument;
+            }
         }
+        if (!mismatchReject) {
         uint64_t wantAllocBytes = wantLinLay.allocSize;
         uint64_t wantAlign = kVramPageSize;
         uint32_t wantPitch = wantLinLay.vramPitch;
@@ -4567,6 +4588,20 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 prepAccelObj->retain();
             }
         }
+        }
+    }
+    if (mismatchReject) {
+        uint64_t seq = 0ull;
+        if (should_log_import_mismatch(&seq)) {
+            IORES_LOG("import unsupported swizzle/DCC mismatch [#%llu]: reason=%u ios=%u %ux%u bpr=%u boSw=%u boDcc=%u clientTiled=%u clientDcc=%u",
+                      static_cast<unsigned long long>(seq),
+                      static_cast<unsigned>(mismatchReason), in->iosurface_id,
+                      in->width, in->height, in->bpr,
+                      static_cast<unsigned>(mismatchBoSw), mismatchBoDcc ? 1u : 0u,
+                      clientAllowsTiled ? 1u : 0u, clientAllowsDcc ? 1u : 0u);
+        }
+        out->status = RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED;
+        return kIOReturnUnsupported;
     }
 
     if (lazyVmSelf) {
@@ -4665,11 +4700,13 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             uint8_t finalDccMaxBlk = kDccMaxBlock256B;
             uint32_t finalPitch = wantLinLay.vramPitch;
             uint64_t finalMinSize = wantLinLay.allocSize;
+            ImportSwizzleReject finalReject = ImportSwizzleReject::kNone;
             bool swOk = resolve_import_swizzle_dcc(kernelTiledOn, kernelDccOn,
                                                    clientAllowsTiled, clientAllowsDcc, clientPrefers128B,
                                                    true, bo->swizzle_mode, bo->dcc, bo->dcc_max_block,
                                                    in->width, in->height, in->bpr,
-                                                   &finalBpe, &finalSw, &finalDcc, &finalDccMaxBlk);
+                                                   &finalBpe, &finalSw, &finalDcc, &finalDccMaxBlk,
+                                                   &finalReject);
             if (swOk && finalSw == kSwizzle64k2d) {
                 const Tiled64k2dLayout tlay = compute_tiled_64k_2d_layout(
                     in->width, in->height, in->bpr, finalBpe, e->sysmem_len, e->plane_count);
@@ -4683,8 +4720,17 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                 }
             }
             if (!swOk || finalMinSize > bo->size) {
-                errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
-                errKr = kIOReturnBadArgument;
+                if (!swOk && import_swizzle_reject_is_unsupported(finalReject)) {
+                    mismatchReject = true;
+                    mismatchReason = finalReject;
+                    mismatchBoSw = bo->swizzle_mode;
+                    mismatchBoDcc = bo->dcc;
+                    errStatus = RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED;
+                    errKr = kIOReturnUnsupported;
+                } else {
+                    errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    errKr = kIOReturnBadArgument;
+                }
             } else {
             if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
                 const uint32_t di = gPrimarySurfaces.display_index(
@@ -4761,6 +4807,17 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         lazyBo = nullptr;
     }
     if (errKr != kIOReturnSuccess) {
+        if (mismatchReject) {
+            uint64_t seq = 0ull;
+            if (should_log_import_mismatch(&seq)) {
+                IORES_LOG("import unsupported swizzle/DCC mismatch [#%llu]: reason=%u ios=%u %ux%u bpr=%u boSw=%u boDcc=%u clientTiled=%u clientDcc=%u",
+                          static_cast<unsigned long long>(seq),
+                          static_cast<unsigned>(mismatchReason), in->iosurface_id,
+                          in->width, in->height, in->bpr,
+                          static_cast<unsigned>(mismatchBoSw), mismatchBoDcc ? 1u : 0u,
+                          clientAllowsTiled ? 1u : 0u, clientAllowsDcc ? 1u : 0u);
+            }
+        }
         out->status = errStatus;
         return errKr;
     }

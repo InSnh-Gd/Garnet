@@ -1468,9 +1468,36 @@ void test_tiled_64k_2d_layout_and_negotiation() {
     assert(resolve_import_swizzle_dcc(true, false, true, true, false, false, 0u, false, 2u,
                                       2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&
            sw == kSwizzle64k2d && !dcc);
-    // Existing DCC BO + non-DCC tiled importer -> MUST REJECT (cross-process PTE.DCC safety!)
+    // Existing DCC BO + non-DCC tiled importer -> MUST REJECT with kClientNoDcc (UNSUPPORTED telemetry)
+    ImportSwizzleReject rej = ImportSwizzleReject::kNone;
     assert(!resolve_import_swizzle_dcc(true, true, true, false, false, true, kSwizzle64k2d, true,
-                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk));
+                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk,
+                                       &rej));
+    assert(rej == ImportSwizzleReject::kClientNoDcc);
+    assert(import_swizzle_reject_is_unsupported(rej));
+    // Existing tiled BO + linear-only importer -> MUST REJECT with kClientNoTiled (UNSUPPORTED telemetry)
+    rej = ImportSwizzleReject::kNone;
+    assert(!resolve_import_swizzle_dcc(true, true, false, false, false, true, kSwizzle64k2d, false,
+                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk,
+                                       &rej));
+    assert(rej == ImportSwizzleReject::kClientNoTiled);
+    assert(import_swizzle_reject_is_unsupported(rej));
+    // Invalid existing BO geometry -> kBadGeom (BAD_ARG, not UNSUPPORTED)
+    rej = ImportSwizzleReject::kNone;
+    assert(!resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzleLinear, true,
+                                       kDccMaxBlock256B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk,
+                                       &rej));
+    assert(rej == ImportSwizzleReject::kBadGeom);
+    assert(!import_swizzle_reject_is_unsupported(rej));
+    // ShaderWrite creator (clientAllowsDcc=false) creates non-DCC tiled BO; WindowServer (clientAllowsDcc=true)
+    // subsequently imports that BO cleanly without DCC!
+    rej = ImportSwizzleReject::kNone;
+    assert(resolve_import_swizzle_dcc(true, true, true, false, false, false, 0u, false, 2u,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk, &rej) &&
+           sw == kSwizzle64k2d && !dcc && rej == ImportSwizzleReject::kNone);
+    assert(resolve_import_swizzle_dcc(true, true, true, true, true, true, sw, dcc, blk,
+                                      2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk, &rej) &&
+           sw == kSwizzle64k2d && !dcc && rej == ImportSwizzleReject::kNone);
     // Existing DCC BO + DCC-aware importer -> succeeds preserving existing block size (128B)
     assert(resolve_import_swizzle_dcc(true, true, true, true, false, true, kSwizzle64k2d, true,
                                       kDccMaxBlock128B, 2560u, 1440u, 10240u, &bpe, &sw, &dcc, &blk) &&

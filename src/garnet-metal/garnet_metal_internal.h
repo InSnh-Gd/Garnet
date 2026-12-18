@@ -219,6 +219,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #define RDNA4N_IOACCEL_RES_ERR_BAD_ARG              4u
 #define RDNA4N_IOACCEL_RES_ERR_NO_MEM               5u
 #define RDNA4N_IOACCEL_RES_ERR_SDMA                 6u
+#define RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED          7u
 
 #define RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS (1u << 0)
 #define RDNA4N_IOACCEL_IMPORT_F_WRITABLE            (1u << 1)
@@ -392,7 +393,9 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_v2_fn)(VkDevice dev,
 #define RDNA4_OPT_NOZERO ((MTLResourceOptions)(1u << 24))
 #define RDNA4_OPT_HOST_CACHED ((MTLResourceOptions)(1u << 25))
 #define RDNA4_OPT_GTT_ONLY ((MTLResourceOptions)(1u << 26))
-#define RDNA4_OPT_INTERNAL_MASK (RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED | RDNA4_OPT_GTT_ONLY)
+#define RDNA4_OPT_TRUSTED_IOSURFACE_LOCK ((MTLResourceOptions)(1u << 27))
+#define RDNA4_OPT_INTERNAL_MASK \
+    (RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED | RDNA4_OPT_GTT_ONLY | RDNA4_OPT_TRUSTED_IOSURFACE_LOCK)
 #define RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS ((NSUInteger)(1u << 2))
 
 typedef struct {

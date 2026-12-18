@@ -326,12 +326,30 @@ constexpr uint32_t encode_import_status(uint32_t code, uint8_t swizzleMode,
     return st;
 }
 
+enum class ImportSwizzleReject : uint8_t {
+    kNone          = 0u,
+    kClientNoTiled = 1u, // existing BO is SW_64KB_2D, importer omitted ALLOW_TILED_64K_2D
+    kClientNoDcc   = 2u, // existing BO has GFX12 Inline DCC, importer omitted ALLOW_DCC_64K_2D
+    kBadGeom       = 3u, // existing BO geometry/bpe invalid or linear BO marked DCC
+};
+
+constexpr bool import_swizzle_reject_is_unsupported(ImportSwizzleReject r) {
+    return r == ImportSwizzleReject::kClientNoTiled || r == ImportSwizzleReject::kClientNoDcc;
+}
+
 // Negotiate swizzle mode and GFX12 Inline DCC on IOACCEL_RES_IMPORT with cross-process safety:
-//   - If an existing BO is SW_64KB_2D and importer omits ALLOW_TILED_64K_2D, reject (return false)
-//     so the linear-only importer falls back to standin + SDMA7 detile pageoff.
-//   - If an existing BO is DCC-compressed and importer omits ALLOW_DCC_64K_2D, reject (return false)
-//     so non-DCC importers never alias a DCC BO without PTE.DCC=1.
-//   - If an existing BO is SW_LINEAR, preserve linear (never reinterpret existing linear as tiled/DCC).
+//   - If an existing BO is SW_64KB_2D and importer omits ALLOW_TILED_64K_2D, reject with
+//     ImportSwizzleReject::kClientNoTiled (RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED) so the linear-only
+//     importer falls back to standin + SDMA7 detile pageoff.
+//   - If an existing BO is DCC-compressed and importer omits ALLOW_DCC_64K_2D (e.g. ShaderWrite
+//     storage image client attaching after a DCC creator), reject with
+//     ImportSwizzleReject::kClientNoDcc (RDNA4N_IOACCEL_RES_ERR_UNSUPPORTED) so non-DCC importers
+//     never alias a DCC BO without PTE.DCC=1. In-place kernel DCC decompress/demotion is
+//     intentionally deferred: an active DCC BO may already be mapped in WindowServer/sibling VMIDs
+//     with PTE.DCC=1 or scanned out by DCN 4.01 HUBP (DCC_EN=1), requiring synchronized cross-VMID
+//     PTE invalidation and DCN flip quiesce validated on live hardware.
+//   - If an existing BO is non-DCC (linear or SW_64KB_2D created by a ShaderWrite/non-DCC client),
+//     preserve non-DCC so WindowServer and DCC-aware clients import cleanly without reinterpreting.
 //   - For new BOs, admit SW_64KB_2D iff kernelTiledOn && clientAllowsTiled && infer_tiled_scanout_bpe != 0,
 //     and admit Inline DCC iff additionally kernelDccOn && clientAllowsDcc.
 constexpr bool resolve_import_swizzle_dcc(bool kernelTiledOn, bool kernelDccOn,
@@ -341,18 +359,29 @@ constexpr bool resolve_import_swizzle_dcc(bool kernelTiledOn, bool kernelDccOn,
                                           bool existingDcc, uint8_t existingDccMaxBlk,
                                           uint32_t width, uint32_t height, uint32_t surfBpr,
                                           uint32_t *outBpe, uint8_t *outSwMode,
-                                          bool *outDcc, uint8_t *outDccMaxBlk) {
+                                          bool *outDcc, uint8_t *outDccMaxBlk,
+                                          ImportSwizzleReject *outReject = nullptr) {
     if (outBpe) *outBpe = 0u;
     if (outSwMode) *outSwMode = kSwizzleLinear;
     if (outDcc) *outDcc = false;
     if (outDccMaxBlk) *outDccMaxBlk = kDccMaxBlock256B;
+    if (outReject) *outReject = ImportSwizzleReject::kNone;
 
     if (hasExistingBo) {
         if (existingSwMode == kSwizzle64k2d) {
-            if (!clientAllowsTiled) return false;
-            if (existingDcc && !clientAllowsDcc) return false;
+            if (!clientAllowsTiled) {
+                if (outReject) *outReject = ImportSwizzleReject::kClientNoTiled;
+                return false;
+            }
+            if (existingDcc && !clientAllowsDcc) {
+                if (outReject) *outReject = ImportSwizzleReject::kClientNoDcc;
+                return false;
+            }
             const uint32_t bpe = infer_tiled_scanout_bpe(width, height, surfBpr);
-            if (bpe == 0u) return false;
+            if (bpe == 0u) {
+                if (outReject) *outReject = ImportSwizzleReject::kBadGeom;
+                return false;
+            }
             if (outBpe) *outBpe = bpe;
             if (outSwMode) *outSwMode = kSwizzle64k2d;
             if (outDcc) *outDcc = existingDcc;
@@ -361,7 +390,10 @@ constexpr bool resolve_import_swizzle_dcc(bool kernelTiledOn, bool kernelDccOn,
             }
             return true;
         }
-        if (existingDcc) return false;
+        if (existingDcc) {
+            if (outReject) *outReject = ImportSwizzleReject::kBadGeom;
+            return false;
+        }
         return true;
     }
     if (kernelTiledOn && clientAllowsTiled) {

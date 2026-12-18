@@ -16,7 +16,9 @@
 #include <string.h>
 
 #include "core/gm_common.h"
+#include "core/gm_ioaccel_vram_cache.h"
 #include "core/gm_memory_pool.h"
+#include "core/gm_nocopy_bounds.h"
 #include "core/gm_surface_display.h"
 #include "core/gm_texture_format.h"
 #include "mock_vk_device.h"
@@ -317,6 +319,105 @@ static void test_diag_rate_limit_predicate(void) {
     }
 }
 
+static void test_trusted_iosurface_lock_nocopy_bounds(void) {
+    /* Internal IOSurfaceLock fast-path skips mach_vm_region_recurse and allows full host import. */
+    assert(!gm_nocopy_should_probe_vm_region(true));
+    assert(gm_nocopy_should_probe_vm_region(false));
+
+    gm_nocopy_bounds_t t = gm_nocopy_bounds_plan_trusted_iosurface(1920u * 1080u * 4u, true);
+    assert(t.fully_mapped);
+    assert(t.allow_host_import);
+    assert(!t.fail_closed);
+    assert(t.copy_bytes == 1920u * 1080u * 4u);
+    assert(t.zero_tail_bytes == 0u);
+
+    /* Untrusted app newBufferWithBytesNoCopy: MUST remain fail-closed when readable < requested. */
+    gm_nocopy_bounds_t u = gm_nocopy_bounds_plan(8192u, 4096u, true);
+    assert(!u.fully_mapped);
+    assert(!u.allow_host_import);
+    assert(u.fail_closed);
+
+    /* Untrusted read-only partial range clamps copy_bytes + zero-fills tail (no OOB read). */
+    gm_nocopy_bounds_t uro = gm_nocopy_bounds_plan(8192u, 4096u, false);
+    assert(!uro.fully_mapped);
+    assert(!uro.allow_host_import);
+    assert(!uro.fail_closed);
+    assert(uro.copy_bytes == 4096u);
+    assert(uro.zero_tail_bytes == 4096u);
+}
+
+static void test_usage_scoped_ioaccel_neg_cache(void) {
+    gm_ioaccel_vram_neg_cache_t nc;
+    gm_ioaccel_vram_neg_cache_init(&nc);
+
+    const uint32_t kShaderWrite = gm_ioaccel_vram_neg_usage_key(0x02u, true);
+    const uint32_t kRenderSample = gm_ioaccel_vram_neg_usage_key(0x01u | 0x04u, false);
+    const uint32_t kUnknown = gm_ioaccel_vram_neg_usage_key(0x00u, true);
+    assert(kShaderWrite != 0u && kRenderSample != 0u && kUnknown != 0u);
+    assert(kShaderWrite != kRenderSample);
+    assert(kShaderWrite != kUnknown);
+
+    const uint64_t t0 = UINT64_C(100000000000);
+    /* Record a ShaderWrite UNSUPPORTED rejection with 10s TTL on IOSurface #99. */
+    gm_ioaccel_vram_neg_cache_record_ex(&nc, 99u, 1920u, 1080u, 7680u,
+                                        kShaderWrite, GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS, t0);
+    /* ShaderWrite hits across the 2s transient window up to 10s (eliminates 2s thrash). */
+    assert(gm_ioaccel_vram_neg_cache_contains_ex(&nc, 99u, 1920u, 1080u, 7680u,
+                                                 kShaderWrite, t0 + GM_IOACCEL_VRAM_NEG_TTL_NS + 1ull));
+    assert(gm_ioaccel_vram_neg_cache_contains_ex(&nc, 99u, 1920u, 1080u, 7680u,
+                                                 kShaderWrite, t0 + GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS - 1ull));
+    /* DCC-capable RenderTarget|ShaderRead on the SAME IOSurface MUST NOT be poisoned! */
+    assert(!gm_ioaccel_vram_neg_cache_contains_ex(&nc, 99u, 1920u, 1080u, 7680u,
+                                                  kRenderSample, t0 + 1000ull));
+    /* Expires cleanly at 10s. */
+    assert(!gm_ioaccel_vram_neg_cache_contains_ex(&nc, 99u, 1920u, 1080u, 7680u,
+                                                  kShaderWrite, t0 + GM_IOACCEL_VRAM_NEG_UNSUPPORTED_TTL_NS));
+
+    /* Surface-wide transient failure (usage_key == 0) still blocks all usages for 2s. */
+    gm_ioaccel_vram_neg_cache_record(&nc, 100u, 1280u, 720u, 5120u, t0);
+    assert(gm_ioaccel_vram_neg_cache_contains_ex(&nc, 100u, 1280u, 720u, 5120u, kRenderSample, t0 + 500ull));
+    assert(gm_ioaccel_vram_neg_cache_contains_ex(&nc, 100u, 1280u, 720u, 5120u, kShaderWrite, t0 + 500ull));
+    /* Recycled iosurface_id with different geometry clears stale record. */
+    assert(!gm_ioaccel_vram_neg_cache_contains_ex(&nc, 100u, 2560u, 1440u, 10240u, kRenderSample, t0 + 600ull));
+    assert(!gm_ioaccel_vram_neg_cache_contains_ex(&nc, 100u, 1280u, 720u, 5120u, kRenderSample, t0 + 700ull));
+
+    gm_ioaccel_vram_neg_cache_destroy(&nc);
+}
+
+static void test_subrect_ioaccel_preflight_fail_closed(void) {
+    gm_ioaccel_tex_preflight_t p = {
+        .texture_type = GM_TEX_2D,
+        .width = 1920u,
+        .height = 1080u,
+        .depth = 1u,
+        .mipmap_level_count = 1u,
+        .array_length = 1u,
+        .sample_count = 1u,
+        .storage_mode = GM_STORAGE_SHARED,
+        .plane = 0u,
+        .plane_count = 1u,
+        .plane_width = 1920u,
+        .plane_height = 1080u,
+        .bytes_per_row = 7680u,
+        .plane_offset = 0ull,
+        .alloc_size = 7680ull * 1080ull,
+        .linear_align = 256ull,
+        .max_dim_2d = 16384u,
+        .bytes_per_block = 4u,
+        .block_dim = 1u,
+        .is_compressed = false,
+        .is_depth_stencil = false,
+    };
+    assert(gm_ioaccel_tex_preflight_ok(&p));
+    /* Sub-rect descriptor wraps MUST fail closed to standin (SW_64KB_2D tile pitch/origin mismatch). */
+    gm_ioaccel_tex_preflight_t sub_w = p;
+    sub_w.width = 1280u;
+    assert(!gm_ioaccel_tex_preflight_ok(&sub_w));
+    gm_ioaccel_tex_preflight_t sub_h = p;
+    sub_h.height = 720u;
+    assert(!gm_ioaccel_tex_preflight_ok(&sub_h));
+}
+
 int main(void) {
     test_locked_standin_import_bounds();
     test_ioaccel_format_list_dcc_plan();
@@ -324,6 +425,9 @@ int main(void) {
     test_writeback_coalescing();
     test_wc_row_copy_fidelity();
     test_diag_rate_limit_predicate();
+    test_trusted_iosurface_lock_nocopy_bounds();
+    test_usage_scoped_ioaccel_neg_cache();
+    test_subrect_ioaccel_preflight_fail_closed();
     printf("test-core-issue21-metal: ALL PASSED\n");
     return 0;
 }
