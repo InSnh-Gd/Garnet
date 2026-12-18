@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  VULKAN_HEADERS_TAG: v1.4.328
+  VULKAN_HEADERS_TAG: v1.4.335
 
 jobs:
   static-and-host-suites:

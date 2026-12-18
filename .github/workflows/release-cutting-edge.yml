@@ -24,7 +24,7 @@ concurrency:
 
 env:
   MAC_KERNEL_SDK_REV: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
-  VULKAN_HEADERS_TAG: v1.4.328
+  VULKAN_HEADERS_TAG: v1.4.335
 
 jobs:
   build-and-publish-ce:
