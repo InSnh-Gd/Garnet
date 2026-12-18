@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.8b2] - 2026-12-18
+
+Pre-release `0.2.8b2` for RDNA 4 GPUs on macOS 26. This beta builds on `0.2.8b1` with kernel DMA/IOSurface and Metal standin-texture fixes for Issue #21.
+
+### Fixes
+- Fixed `<4 GiB` DMA and host-import rejections on systems with `TOLUD > 2.5 GiB` (`ramtop_pure.h` / `garnet_dma_mapper.cpp`): DMA validation now trusts UEFI `EfiConventionalMemory` ranges below 4 GiB and hard-refuses only fixed platform MMIO `[0xFEC00000..0x100000000)`, `EfiMemoryMappedIO` overlaps, and dynamic PCI BAR ranges, with rate-limited refusal logs across DMA mapping and `IOAccelResource2` / host-import paths. (83964c44)
+- Fixed single-plane `IOSurface` shared-VRAM imports with trailing page padding being misclassified as multi-plane surfaces (`garnet_ioaccel_res_pure.h` / `garnet_ioaccel_res.cpp`). (83964c44)
+- Fixed standin `IOSurface` `bytesNoCopy` lock ordering and GFX12 DCC parity in `GarnetMetal`: plane offsets are now computed strictly from locked `IOSurfaceLock` base addresses before reading `pbase`, and `MTLTextureUsagePixelFormatView` textures chain `VkImageFormatListCreateInfo` so RADV keeps Inline DCC enabled. (870e9029)
+- Fixed standin `IOSurface` readback stalls and redundant copies in `GarnetMetal`: standin writeback staging now uses `GM_SHARED_VRAM_GTT_ONLY` (preventing silent write-combined BAR0 VRAM spill, with a `MOVNTDQA` streaming-load fallback for emergency WC reads), superseded async writebacks coalesce before publish, `MTLStoreActionDontCare` attachments skip unnecessary writeback tracking, and read-only `Managed` `NoCopy` buffers can spill to Full-BAR VRAM on GTT OOM while staying cached GTT first. (870e9029)
+
 ## [0.2.8b1] - 2026-12-18
 
 Pre-release `0.2.8b1` for RDNA 4 GPUs on macOS 26. This beta builds on `0.2.7` with configurable HDR10 SDR reference white and locked-HDR brightness slider bridging, plus fixes for Safari/`WebKit.GPU` sandboxing, multi-process GTT exhaustion, and an early BootKC kernel panic on macOS 26.7.3.

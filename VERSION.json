@@ -6,8 +6,8 @@
     "patch": 8
   },
   "channel": "beta",
-  "prerelease": "b1",
-  "bundle_build": 209,
+  "prerelease": "b2",
+  "bundle_build": 210,
   "abi": {
     "native_grnt": "2.2",
     "metal_ops": 7,
