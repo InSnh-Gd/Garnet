@@ -675,7 +675,35 @@ kern_return_t psp_fw_buf_stage(DeviceContext &dev, PSPContext &psp,
 }
 
 kern_return_t psp_asd_initialize(DeviceContext &dev, PSPContext &psp) {
-    if (!psp.ringCreated) return kIOReturnNotReady;
+    if (psp.asd.loaded) return kIOReturnSuccess;
+    if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp || psp.fwPriSize == 0ull) {
+        return kIOReturnNotReady;
+    }
+
+    // Extract and stage signed ASD TA from the TA container into fwPriVramOff whenever
+    // available (fwPriVramOff is shared across firmware loads, so always re-copy fresh bytes).
+    if (psp.ta_fw_blob != nullptr && psp.ta_fw_blob_size > 0ull) {
+        psp_ta::TaBinarySlice asdSlice {};
+        const psp_ta::TaStatus st = psp_ta::extract_ta_binary(
+            psp.ta_fw_blob, static_cast<size_t>(psp.ta_fw_blob_size),
+            psp_ta::TaFwType::Asd, asdSlice);
+        if (st == psp_ta::TaStatus::Ok && asdSlice.size > 0u) {
+            if (asdSlice.size > psp.fwPriSize) return kIOReturnNoSpace;
+            uint64_t zeroLen = (static_cast<uint64_t>(asdSlice.size) + (psp_ta::kTaBufAlignBytes - 1ull)) &
+                               ~(psp_ta::kTaBufAlignBytes - 1ull);
+            if (zeroLen > psp.fwPriSize) zeroLen = psp.fwPriSize;
+            if (!bar0_range_ok(dev, psp.fwPriVramOff, zeroLen)) return kIOReturnNoSpace;
+            bar0_memset_vram(dev, psp.fwPriVramOff, 0u, zeroLen);
+            bar0_memcpy_to_vram(dev, psp.fwPriVramOff, asdSlice.data, asdSlice.size);
+            amdgpu_hdp_flush(dev);
+            psp.asd.parsed         = true;
+            psp.asd.size_bytes     = asdSlice.size;
+            psp.asd.fw_version     = asdSlice.fw_version;
+            psp.asd.ucode_mc_addr  = psp.fwPriBusAddr;
+            psp.asd.ucode_vram_off = psp.fwPriVramOff;
+        }
+    }
+
     if (!psp.asd.parsed || psp.asd.size_bytes == 0u) return kIOReturnSuccess;
 
     uint8_t cmd_buf[kPSPGfxCmdRespSize];
@@ -691,9 +719,20 @@ kern_return_t psp_asd_initialize(DeviceContext &dev, PSPContext &psp) {
     uint32_t resp = 0;
     const kern_return_t r = psp_ring_cmd_submit(dev, psp, cmd_buf, kPSPGfxCmdRespSize, &resp);
     psp.asd.resp_status = resp;
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) {
+        PSP_LOG("asd_init: ring submit failed kr=%#x resp=%#x",
+                static_cast<unsigned>(r), resp);
+        return r;
+    }
+    if (resp != 0u) {
+        PSP_LOG("asd_init: PSP rejected LOAD_ASD resp=%#x", resp);
+        return kIOReturnIOError;
+    }
 
-    psp.asd.session_id = RBAR0_32(dev, psp.cmdVramOff + 864u + 4u);
+    psp.asd.session_id = RBAR0_32(dev, psp.cmdVramOff + psp_ta::kPspGfxRespSessionOff);
+    psp.asd.loaded     = true;
+    PSP_LOG("asd_init: loaded sid=%#x ver=%#x size=%u",
+            psp.asd.session_id, psp.asd.fw_version, psp.asd.size_bytes);
     return kIOReturnSuccess;
 }
 
@@ -977,7 +1016,7 @@ kern_return_t psp_ta_load(DeviceContext &dev, PSPContext &psp,
                           const uint8_t *taContainer, uint64_t taContainerSize,
                           uint64_t shmemBusAddr, uint32_t shmemSize,
                           uint32_t *outSessionId, uint32_t *outRespStatus) {
-    if (outSessionId) *outSessionId = 0u;
+    if (outSessionId) *outSessionId = psp_ta::kInvalidTaSessionId;
     if (outRespStatus) *outRespStatus = 0u;
 
     if (!psp.sosAlive || !psp.ringCreated || !psp.tmrSetUp || psp.fwPriSize == 0ull) {

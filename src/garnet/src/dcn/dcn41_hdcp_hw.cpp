@@ -459,14 +459,24 @@ bool DisplayHdcpController::ensureTasLoadedLocked() {
         return false;
     }
 
+    // Ensure PSP ASD TA (AMD Security Driver) is loaded before DTM/HDCP TAs.
+    // On PSP 14.0.x, HDCP TA INITIALIZE returns TEE_ERROR_GENERIC (0xFFFF0000) without ASD.
+    if (!bc->psp.asd.loaded) {
+        const kern_return_t asdKr = amdgpu::psp_asd_initialize(*dev, bc->psp);
+        if (asdKr != kIOReturnSuccess) {
+            RDNA4LOG("hdcp: PSP ASD TA load failed (kr=0x%x resp=0x%x)",
+                     static_cast<unsigned>(asdKr), bc->psp.asd.resp_status);
+        }
+    }
+
     // Load DTM first (HDCP sessions depend on DTM topology table).
     if (!bc->psp.taSessions.is_loaded(amdgpu::psp_ta::TaFwType::Dtm)) {
-        uint32_t dtmSid = 0u, dtmResp = 0u;
+        uint32_t dtmSid = amdgpu::psp_ta::kInvalidTaSessionId, dtmResp = 0u;
         const kern_return_t kr = amdgpu::psp_ta_load(
             *dev, bc->psp, amdgpu::psp_ta::TaFwType::Dtm,
             nullptr, 0ull, fDtmShmemMc, amdgpu::psp_ta::kTaDtmSharedMemBytes,
             &dtmSid, &dtmResp);
-        if (kr != kIOReturnSuccess || dtmSid == 0u) {
+        if (kr != kIOReturnSuccess || dtmSid == amdgpu::psp_ta::kInvalidTaSessionId) {
             RDNA4LOG("hdcp: PSP DTM TA load failed (kr=0x%x resp=0x%x)",
                      static_cast<unsigned>(kr), dtmResp);
             return false;
@@ -476,12 +486,12 @@ bool DisplayHdcpController::ensureTasLoadedLocked() {
 
     // Load HDCP second.
     if (!bc->psp.taSessions.is_loaded(amdgpu::psp_ta::TaFwType::Hdcp)) {
-        uint32_t hdcpSid = 0u, hdcpResp = 0u;
+        uint32_t hdcpSid = amdgpu::psp_ta::kInvalidTaSessionId, hdcpResp = 0u;
         const kern_return_t kr = amdgpu::psp_ta_load(
             *dev, bc->psp, amdgpu::psp_ta::TaFwType::Hdcp,
             nullptr, 0ull, fHdcpShmemMc, amdgpu::psp_ta::kTaHdcpSharedMemBytes,
             &hdcpSid, &hdcpResp);
-        if (kr != kIOReturnSuccess || hdcpSid == 0u) {
+        if (kr != kIOReturnSuccess || hdcpSid == amdgpu::psp_ta::kInvalidTaSessionId) {
             RDNA4LOG("hdcp: PSP HDCP TA load failed (kr=0x%x resp=0x%x) — unloading DTM",
                      static_cast<unsigned>(kr), hdcpResp);
             (void)amdgpu::psp_ta_unload(*dev, bc->psp, amdgpu::psp_ta::TaFwType::Dtm, nullptr);

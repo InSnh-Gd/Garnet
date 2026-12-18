@@ -62,11 +62,12 @@ struct PSPContext {
 
     struct ASDContext {
         bool     parsed         = false;
+        bool     loaded         = false;
         uint32_t size_bytes     = 0;
         uint32_t fw_version     = 0;
         uint64_t ucode_mc_addr  = 0;
         uint64_t ucode_vram_off = 0;
-        uint32_t session_id     = 0;
+        uint32_t session_id     = psp_ta::kInvalidTaSessionId;
         uint32_t resp_status    = 0;
     };
     ASDContext asd;

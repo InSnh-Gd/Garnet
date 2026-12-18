@@ -192,8 +192,7 @@ bool gm_mlx_wmma_classify_kernel(
      *    `SLOT_BOUNDS`, `SLOT_BIND_OFFSET`). Any presence of slot 2 (C), slot 5
      *    (GEMMAddMMParams), slot 6/7 (batch_shape/strides), bindless heap, argument table,
      *    or texture/extra resource fails closed. */
-    if (plan->uses_bindless_heap || plan->needs_zero_address ||
-        plan->uses_multi_level_rt) {
+    if (plan->uses_bindless_heap || plan->uses_multi_level_rt) {
         return false;
     }
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
@@ -222,6 +221,7 @@ bool gm_mlx_wmma_classify_kernel(
             break;
         case RDNA4X_V4_PF_DISPATCH_REGION:
         case RDNA4X_V4_PF_PRIVATE_ARENA_ADDR:
+        case RDNA4X_V4_PF_ZERO_ADDRESS:
             break;
         default:
             return false;

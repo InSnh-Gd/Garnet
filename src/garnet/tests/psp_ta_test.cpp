@@ -161,8 +161,10 @@ void test_command_builders_and_alignment() {
           cmd.cmd.invoke_cmd.buf.num_desc == 2u &&
           cmd.cmd.invoke_cmd.buf.buf_desc[1].buf_size == 8192u,
           "build_invoke_ta_cmd packs session, ta_cmd_id, and buffer descriptors");
-    check(build_invoke_ta_cmd(0u, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::InvalidSessionId,
-          "build_invoke_ta_cmd rejects zero session_id");
+    check(build_invoke_ta_cmd(0u, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::Ok &&
+          cmd.hdr.cmd_id == kGfxCmdIdInvokeCmd &&
+          cmd.cmd.invoke_cmd.session_id == 0u,
+          "build_invoke_ta_cmd accepts 0-based session_id=0");
     check(build_invoke_ta_cmd(0xFFFFFFFFu, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::InvalidSessionId,
           "build_invoke_ta_cmd rejects 0xFFFFFFFF session_id");
     check(build_invoke_ta_cmd(0x1001u, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::Ok &&
@@ -180,15 +182,19 @@ void test_command_builders_and_alignment() {
           cmd.hdr.cmd_id == kGfxCmdIdUnloadTa &&
           cmd.cmd.unload_ta.session_id == 0x1001u,
           "build_unload_ta_cmd packs session_id");
-    check(build_unload_ta_cmd(0u, cmd) == TaStatus::InvalidSessionId,
-          "build_unload_ta_cmd rejects zero session_id");
-    check(validate_load_response(0u, 0x1001u) == TaStatus::Ok,
-          "validate_load_response accepts status=0 and non-zero session_id");
+    check(build_unload_ta_cmd(0u, cmd) == TaStatus::Ok &&
+          cmd.hdr.cmd_id == kGfxCmdIdUnloadTa &&
+          cmd.cmd.unload_ta.session_id == 0u,
+          "build_unload_ta_cmd accepts 0-based session_id=0");
+    check(build_unload_ta_cmd(0xFFFFFFFFu, cmd) == TaStatus::InvalidSessionId,
+          "build_unload_ta_cmd rejects 0xFFFFFFFF session_id");
+    check(validate_load_response(0u, 0x1001u) == TaStatus::Ok &&
+          validate_load_response(0u, 0u) == TaStatus::Ok,
+          "validate_load_response accepts status=0 with 0-based or non-zero session_id");
     check(validate_load_response(0x307u, 0x1001u) == TaStatus::PspError,
           "validate_load_response fails closed on non-zero PSP status");
-    check(validate_load_response(0u, 0u) == TaStatus::InvalidSessionId &&
-          validate_load_response(0u, 0xFFFFFFFFu) == TaStatus::InvalidSessionId,
-          "validate_load_response rejects 0 and 0xFFFFFFFF session_id");
+    check(validate_load_response(0u, 0xFFFFFFFFu) == TaStatus::InvalidSessionId,
+          "validate_load_response rejects 0xFFFFFFFF sentinel session_id");
 
     check(hdcp_policy_enabled(false, 0u) && hdcp_policy_enabled(true, 1u) &&
           !hdcp_policy_enabled(true, 0u),
@@ -305,9 +311,9 @@ void test_session_lifecycle_and_s3_order() {
     const uint32_t genBefore = tbl.get(TaFwType::Hdcp)->generation;
     tbl.invalidate_all_after_reset();
     check(!tbl.has_active_sessions() && tbl.active_count() == 0u &&
-          tbl.get(TaFwType::Hdcp)->session_id == 0u &&
+          tbl.get(TaFwType::Hdcp)->session_id == kInvalidTaSessionId &&
           tbl.get(TaFwType::Hdcp)->generation == genBefore + 1u,
-          "invalidate_all_after_reset clears all session IDs and increments generation");
+          "invalidate_all_after_reset clears all session IDs to kInvalidTaSessionId and increments generation");
 }
 
 // ---- Deterministic Single-Threaded Wired psp_v14_0.cpp Ring Harness ----
@@ -445,9 +451,11 @@ void test_wired_psp_v14_ta_lifecycle(uint8_t pspMinor, const char *skuTag) {
     check(psp_ring_create(hw.dev, hw.psp) == kIOReturnSuccess, "wired psp_ring_create succeeds");
     check(psp_setup_tmr(hw.dev, hw.psp) == kIOReturnSuccess, "wired psp_setup_tmr succeeds");
 
+    const auto asdBin  = make_signed_ta_blob(4096u, 256u, true, true, 0x90u);
     const auto hdcpBin = make_signed_ta_blob(8192u, 256u, true, true, 0xA1u);
     const auto dtmBin  = make_signed_ta_blob(4096u, 256u, true, true, 0xB2u);
     const auto container = make_ta_container_v2({
+        { static_cast<uint32_t>(TaFwType::Asd),  0x21000119u, asdBin  },
         { static_cast<uint32_t>(TaFwType::Hdcp), 0x17000053u, hdcpBin },
         { static_cast<uint32_t>(TaFwType::Dtm),  0x1200001Fu, dtmBin  },
     });
@@ -457,7 +465,7 @@ void test_wired_psp_v14_ta_lifecycle(uint8_t pspMinor, const char *skuTag) {
     // 1. Missing TA firmware blob fails closed with zero ring commands
     uint32_t sid = 0u, resp = 0u;
     check(psp_ta_load(hw.dev, hw.psp, TaFwType::Hdcp, nullptr, 0u, hdcpShm, kTaHdcpSharedMemBytes, &sid, &resp) == kIOReturnNotFound &&
-          sid == 0u && hw.cmds.empty(),
+          sid == kInvalidTaSessionId && hw.cmds.empty(),
           "wired psp_ta_load fails closed when TA blob is absent");
 
     // 2. Kill-switch garnet-hdcp=0 blocks HDCP/DTM TA load with zero ring commands
@@ -481,19 +489,33 @@ void test_wired_psp_v14_ta_lifecycle(uint8_t pspMinor, const char *skuTag) {
           resp == 0x00000307u && !hw.psp.taSessions.is_loaded(TaFwType::Dtm),
           "wired psp_ta_load fails closed on non-zero PSP response status");
 
-    // 5. PSP bogus zero session_id on status=0 fails closed
-    hw.forcedSessionId = 0xFFFFFFFEu;
+    // 5. PSP invalid sentinel session_id (0xFFFFFFFF) on status=0 fails closed
+    hw.forcedSessionId = kInvalidTaSessionId;
     check(psp_ta_load(hw.dev, hw.psp, TaFwType::Dtm, container.data(), container.size(), dtmShm, kTaDtmSharedMemBytes, &sid, &resp) == kIOReturnBadArgument &&
           !hw.psp.taSessions.is_loaded(TaFwType::Dtm),
-          "wired psp_ta_load fails closed when PSP returns session_id=0");
+          "wired psp_ta_load fails closed when PSP returns 0xFFFFFFFF session_id");
 
-    // 6. Clean DTM + HDCP TA load and staged VRAM verification
-    uint32_t dtmSid = 0u, hdcpSid = 0u;
+    // 5b. Wired psp_asd_initialize stages ASD from ta_fw_blob and submits LOAD_ASD once (idempotent)
+    hw.psp.ta_fw_blob      = container.data();
+    hw.psp.ta_fw_blob_size = container.size();
+    const size_t cmdsBeforeAsd = hw.cmds.size();
+    check(psp_asd_initialize(hw.dev, hw.psp) == kIOReturnSuccess &&
+          hw.psp.asd.loaded && hw.cmds.size() == cmdsBeforeAsd + 1u &&
+          hw.cmds[cmdsBeforeAsd].cmd_id == PSPGfxCmd::LOAD_ASD &&
+          std::memcmp(hw.bar0.data() + hw.psp.fwPriVramOff, asdBin.data(), asdBin.size()) == 0,
+          "wired psp_asd_initialize stages signed ASD from TA container and submits LOAD_ASD");
+    check(psp_asd_initialize(hw.dev, hw.psp) == kIOReturnSuccess &&
+          hw.cmds.size() == cmdsBeforeAsd + 1u,
+          "wired psp_asd_initialize is idempotent once loaded");
+
+    // 6. Clean DTM (including 0-based session_id=0) + HDCP TA load and staged VRAM verification
+    uint32_t dtmSid = kInvalidTaSessionId, hdcpSid = kInvalidTaSessionId;
+    hw.forcedSessionId = 0xFFFFFFFEu; // mock returns 0-based session_id=0
     check(psp_ta_load(hw.dev, hw.psp, TaFwType::Dtm, container.data(), container.size(), dtmShm, kTaDtmSharedMemBytes, &dtmSid, &resp) == kIOReturnSuccess &&
-          dtmSid != 0u && hw.psp.taSessions.is_loaded(TaFwType::Dtm),
-          "wired psp_ta_load succeeds for DTM TA");
+          dtmSid == 0u && hw.psp.taSessions.is_loaded(TaFwType::Dtm),
+          "wired psp_ta_load accepts 0-based session_id=0 for DTM TA");
     check(psp_ta_load(hw.dev, hw.psp, TaFwType::Hdcp, container.data(), container.size(), hdcpShm, kTaHdcpSharedMemBytes, &hdcpSid, &resp) == kIOReturnSuccess &&
-          hdcpSid != 0u && hdcpSid != dtmSid && hw.psp.taSessions.hdcp_and_dtm_ready(),
+          hdcpSid != kInvalidTaSessionId && hdcpSid != dtmSid && hw.psp.taSessions.hdcp_and_dtm_ready(),
           "wired psp_ta_load succeeds for HDCP TA and marks HDCP+DTM ready");
     check(std::memcmp(hw.bar0.data() + hw.psp.fwPriVramOff, hdcpBin.data(), hdcpBin.size()) == 0,
           "wired psp_ta_load staged exact HDCP binary bytes into fwPriVramOff");

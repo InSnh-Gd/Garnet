@@ -179,12 +179,16 @@ static void test_classify_kernel(void) {
         "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_t_align_M_t_align_N_t_align_K_t",
         &clean, NULL, &info) == false);
 
-    /* Accept BDA push-constant buffer bindings: set0={4} + push={0,1,3}, and set0={} + push={0,1,3,4}. */
+    /* Accept BDA push-constant buffer bindings: set0={4} + push={0,1,3} (including
+     * needs_zero_address + RDNA4X_V4_PF_ZERO_ADDRESS null-guard emitted by m2vrt),
+     * and set0={} + push={0,1,3,4}. */
     rdna4x_v4_bind_plan_t bda_mix = make_mlx_plan(1u << 4u);
-    bda_mix.stages[0].npush = 3u;
+    bda_mix.needs_zero_address = 1u;
+    bda_mix.stages[0].npush = 4u;
     bda_mix.stages[0].push[0] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 0u };
     bda_mix.stages[0].push[1] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 1u };
     bda_mix.stages[0].push[2] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_SLOT_GUEST_BASE, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 3u };
+    bda_mix.stages[0].push[3] = (rdna4x_v4_push_entry_t){ .kind = RDNA4X_V4_PF_ZERO_ADDRESS, .slot_stage = 0u, .slot_index = 0u };
     assert(gm_mlx_wmma_classify_kernel(
         "steel_gemm_fused_nn_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_n_use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_t",
         &bda_mix, NULL, &info) == true);

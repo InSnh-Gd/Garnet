@@ -543,11 +543,14 @@ inline TaStatus build_load_ta_cmd(uint64_t app_mc, uint32_t app_len,
     return TaStatus::Ok;
 }
 
+// PSP 14.0.x allocates 0-based TA session IDs (0, 1, 2, ...); 0xFFFFFFFF is the invalid sentinel.
+constexpr uint32_t kInvalidTaSessionId = 0xFFFFFFFFu;
+
 inline TaStatus build_invoke_ta_cmd(uint32_t session_id, uint32_t ta_cmd_id,
                                     const PspGfxBufDesc *extra_descs, uint32_t num_descs,
                                     PspGfxCmdResp &out) {
     memset(&out, 0, sizeof(out));
-    if (session_id == 0u || session_id == 0xFFFFFFFFu) {
+    if (session_id == kInvalidTaSessionId) {
         return TaStatus::InvalidSessionId;
     }
     if (ta_cmd_id == 0xFFFFFFFFu) {
@@ -583,7 +586,7 @@ inline TaStatus build_invoke_ta_cmd(uint32_t session_id, uint32_t ta_cmd_id,
 
 inline TaStatus build_unload_ta_cmd(uint32_t session_id, PspGfxCmdResp &out) {
     memset(&out, 0, sizeof(out));
-    if (session_id == 0u || session_id == 0xFFFFFFFFu) {
+    if (session_id == kInvalidTaSessionId) {
         return TaStatus::InvalidSessionId;
     }
     out.hdr.cmd_id              = kGfxCmdIdUnloadTa;
@@ -597,7 +600,7 @@ inline TaStatus validate_load_response(uint32_t psp_status, uint32_t session_id)
     if (psp_status != 0u) {
         return TaStatus::PspError;
     }
-    if (session_id == 0u || session_id == 0xFFFFFFFFu) {
+    if (session_id == kInvalidTaSessionId) {
         return TaStatus::InvalidSessionId;
     }
     return TaStatus::Ok;
@@ -617,7 +620,7 @@ enum class TaSessionState : uint8_t {
 
 struct TaSessionSlot {
     uint32_t       fw_type         = 0u;
-    uint32_t       session_id      = 0u;
+    uint32_t       session_id      = kInvalidTaSessionId;
     uint32_t       fw_version      = 0u;
     uint64_t       shmem_mc        = 0ull;
     uint32_t       shmem_size      = 0u;
@@ -629,7 +632,7 @@ struct TaSessionSlot {
 
     bool is_loaded() const {
         return state == TaSessionState::Loaded &&
-               session_id != 0u && session_id != 0xFFFFFFFFu &&
+               session_id != kInvalidTaSessionId &&
                shmem_mc != 0ull && shmem_size >= kTaMinSharedMemBytes;
     }
 };
@@ -690,7 +693,7 @@ struct TaSessionTable {
         TaSessionSlot *s = get_mut(type);
         if (!s) return TaStatus::InvalidArg;
         if (s->is_loaded()) return TaStatus::AlreadyLoaded;
-        if (session_id == 0u || session_id == 0xFFFFFFFFu) return TaStatus::InvalidSessionId;
+        if (session_id == kInvalidTaSessionId) return TaStatus::InvalidSessionId;
         const TaStatus shm_st = validate_shmem_for_ta(type, shmem_mc, shmem_size);
         if (shm_st != TaStatus::Ok) return shm_st;
 
@@ -719,7 +722,7 @@ struct TaSessionTable {
         TaSessionSlot *s = get_mut(type);
         if (!s) return;
         const uint32_t next_gen = s->generation + 1u;
-        s->session_id      = 0u;
+        s->session_id      = kInvalidTaSessionId;
         s->shmem_mc        = 0ull;
         s->shmem_size      = 0u;
         s->last_psp_status = last_psp_status;
@@ -732,7 +735,7 @@ struct TaSessionTable {
         TaSessionSlot *s = get_mut(type);
         if (!s) return;
         const uint32_t next_gen = s->generation + 1u;
-        s->session_id      = 0u;
+        s->session_id      = kInvalidTaSessionId;
         s->shmem_mc        = 0ull;
         s->shmem_size      = 0u;
         s->last_psp_status = last_psp_status;

@@ -321,6 +321,10 @@ static kern_return_t run_stage(BringupContext &ctx, BringupStage s) {
         if (ctx.adoptProvisioned) return kIOReturnSuccess;
         kern_return_t r = fw_loader_prepare(dev, ctx.psp, ctx.fw);
         if (r != kIOReturnSuccess) return r;
+        const kern_return_t ar = psp_asd_initialize(dev, ctx.psp);
+        if (ar != kIOReturnSuccess) {
+            INIT_LOG("PSPFwLoad: psp_asd_initialize %#x (non-fatal)", ar);
+        }
         const FirmwareLoader loader = fw_loader_make(ctx.fw);
         r = psp_load_non_psp_fw(dev, ctx.psp, loader);
         if (r != kIOReturnSuccess) return r;
@@ -726,6 +730,8 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     ctx.psp.ringCreated          = false;
     ctx.psp.fenceCounter         = 0u;
     ctx.psp.taSessions.invalidate_all_after_reset();
+    ctx.psp.asd.loaded           = false;
+    ctx.psp.asd.session_id       = psp_ta::kInvalidTaSessionId;
     ctx.rlc.bootload_complete    = false;
     ctx.rlc.csb_populated        = false;
     ctx.rlc.csib_programmed      = false;
@@ -828,6 +834,8 @@ static void reset_ring_pointers_for_resume(BringupContext &ctx) {
     ctx.psp.ringCreated     = false;
     ctx.psp.ringUnconfirmed = false;
     ctx.psp.taSessions.invalidate_all_after_reset();
+    ctx.psp.asd.loaded           = false;
+    ctx.psp.asd.session_id       = psp_ta::kInvalidTaSessionId;
     ctx.kgqMapped           = false;
     ctx.kcqMapped           = false;
 }
@@ -902,6 +910,10 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
         }
         r = fw_loader_prepare(dev, ctx.psp, ctx.fw);
         if (r != kIOReturnSuccess) return r;
+        const kern_return_t asdResume = psp_asd_initialize(dev, ctx.psp);
+        if (asdResume != kIOReturnSuccess) {
+            INIT_LOG("hw_resume: post-fw_loader psp_asd_initialize %#x (non-fatal)", asdResume);
+        }
         const FirmwareLoader loader = fw_loader_make(ctx.fw);
         r = psp_load_non_psp_fw(dev, ctx.psp, loader);
         if (r != kIOReturnSuccess) return r;
