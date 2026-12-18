@@ -561,6 +561,35 @@ MtlStatus TimelineEventState::signal(uint64_t new_value,
     return MtlStatus::Ok;
 }
 
+bool TimelineEventState::observe_external(uint64_t observed_value,
+                                          std::vector<uint64_t> &out_ready_listeners) {
+    out_ready_listeners.clear();
+    bool advanced = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (poisoned_ || observed_value < value_) {
+            return false;
+        }
+        if (observed_value > value_) {
+            value_ = observed_value;
+            advanced = true;
+        }
+        auto it = listeners_.begin();
+        while (it != listeners_.end()) {
+            if (value_ >= it->target_value) {
+                out_ready_listeners.push_back(it->listener_id);
+                it = listeners_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (advanced || !out_ready_listeners.empty()) {
+        cv_.notify_all();
+    }
+    return advanced;
+}
+
 void TimelineEventState::poison(const std::string &reason,
                                 std::vector<uint64_t> &out_cancelled_listeners) {
     out_cancelled_listeners.clear();

@@ -75,6 +75,16 @@ struct GarnetDeviceCore {
     std::atomic<uint64_t> nextDrawableID{1ull};
     gm::native::BarClassification barInfo = {};
     uint64_t maxWorkingSetBytes = 0ull;
+
+    /* Bounded FIFO staging ring for small setBytes: slices (reclaimed after retire_seq). */
+    std::mutex stagingMutex;
+    gm::native::NativeBuffer stagingRingBO = {};
+    gm::native::NativeStagingRing stagingRing;
+    uint64_t nextStagingGen = 1ull;
+    uint64_t retiredStagingGen = 0ull;
+    std::vector<uint64_t> pendingStagingGens;
+
+    ~GarnetDeviceCore();
 };
 
 /* Caller holds core.gfxMutex. Lazily initializes NativeGfxRunner on first render use. */
@@ -234,6 +244,10 @@ __attribute__((visibility("hidden")))
 - (nullable id)commandBuffer;
 - (nullable id)commandBufferWithUnretainedReferences;
 - (dispatch_queue_t)gmExecQueue;
+- (uint64_t)gmLastComputeSeq;
+- (void)gmSetLastComputeSeq:(uint64_t)seq;
+- (uint64_t)gmLastSdmaSeq;
+- (void)gmSetLastSdmaSeq:(uint64_t)seq;
 
 @end
 
@@ -259,6 +273,7 @@ __attribute__((visibility("hidden")))
 - (void)encodeWaitForEvent:(id)event value:(uint64_t)value;
 - (void)enqueue;
 - (void)commit;
+- (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 - (void)addCompletedHandler:(void (^)(id commandBuffer))block;
 

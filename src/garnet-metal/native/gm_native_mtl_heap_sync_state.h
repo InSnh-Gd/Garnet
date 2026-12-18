@@ -196,6 +196,15 @@ public:
                      std::string &out_error);
 
     /*
+     * Advance monotonically from an external kernel timeline observation
+     * ('GRTL' RO page or TIMELINE_QUERY/WAIT completion). Values <= current
+     * are harmless no-ops (unlike signal(), which rejects strictly smaller values).
+     * Never resurrects a poisoned event.
+     */
+    bool observe_external(uint64_t observed_value,
+                          std::vector<uint64_t> &out_ready_listeners);
+
+    /*
      * Poison the event (e.g., GPU fault, command buffer error, timeout abort)
      * and wake all blocked waiters immediately.
      */
