@@ -1,0 +1,447 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_mem.h - Pure-native GFX12 memory pool, Seatbelt-free BAR
+ * classification directly from ac_gpu_info, size-bucketed PureVramRecyclePool
+ * with cross-client zeroing and 128 MiB GTT recycle cap, global zero-page BO,
+ * executable VRAM code heap, and MTLHeap free-list/aliasing sub-allocator.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_MEM_H
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+struct radeon_info;
+
+namespace gm::native {
+
+inline constexpr uint64_t kPageBytes                = 4096ull;
+inline constexpr uint64_t kLinearAlignBytes         = 256ull;
+inline constexpr uint64_t kTiled64KAlignBytes       = 65536ull;
+inline constexpr uint64_t kCodeAlignBytes           = 256ull;
+inline constexpr uint32_t kCodeGuardBytes           = 64u;
+inline constexpr uint32_t kGfx12IsaCodeEnd          = 0xBF9F0000u;
+inline constexpr uint64_t kDefaultCodeHeapBytes     = 4ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDefaultVramRecycleCap    = 256ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDefaultGttRecycleCap     = 128ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMaxRecycleBlockBytes     = 256ull * 1024ull * 1024ull;
+inline constexpr uint32_t kFullBarThresholdPercent  = 90u;
+
+/* Mirrors AMDGPU_VM_PAGE_* / MTYPE bits without requiring DRM headers in callers. */
+inline constexpr uint64_t kVmFlagReadable    = (1ull << 0);
+inline constexpr uint64_t kVmFlagWriteable   = (1ull << 1);
+inline constexpr uint64_t kVmFlagExecutable  = (1ull << 2);
+inline constexpr uint64_t kVmFlagMtypeNc     = (0ull << 5);
+inline constexpr uint64_t kVmFlagMtypeUc     = (2ull << 5);
+
+enum class BarClass : uint8_t {
+    Unknown  = 0,
+    SmallBar = 1, /* Visible VRAM < 90% of total VRAM (e.g. 256 MiB BAR0) */
+    FullBar  = 2, /* Visible VRAM >= 90% of total VRAM (Resizable BAR) */
+};
+
+enum class MemDomain : uint8_t {
+    None = 0,
+    Vram = 1,
+    Gtt  = 2,
+};
+
+enum class StorageMode : uint8_t {
+    Shared     = 0, /* MTLStorageModeShared */
+    Managed    = 1, /* MTLStorageModeManaged */
+    Private    = 2, /* MTLStorageModePrivate */
+    Memoryless = 3, /* MTLStorageModeMemoryless */
+};
+
+enum class CpuCacheMode : uint8_t {
+    DefaultCache  = 0, /* MTLCPUCacheModeDefaultCache */
+    WriteCombined = 1, /* MTLCPUCacheModeWriteCombined */
+};
+
+enum class HeapType : uint8_t {
+    Automatic = 0, /* MTLHeapTypeAutomatic */
+    Placement = 1, /* MTLHeapTypePlacement */
+};
+
+struct BarClassification {
+    BarClass bar_class       = BarClass::Unknown;
+    uint64_t vram_size_kb    = 0;
+    uint64_t vram_vis_size_kb = 0;
+    uint32_t visible_pct     = 0;
+};
+
+struct PlacementDecision {
+    bool      valid       = false;
+    MemDomain domain      = MemDomain::None;
+    bool      cpu_mapped  = false;
+    bool      executable  = false;
+    uint64_t  vm_flags    = 0;
+};
+
+/*
+ * Seatbelt-free Full-BAR vs Small-BAR classification directly from Garnet.kext
+ * ac_gpu_info metrics (never queries IORegistry iokit-get-properties).
+ */
+BarClassification classify_bar_from_kb(uint64_t vram_size_kb, uint64_t vram_vis_size_kb);
+BarClassification classify_bar_from_radeon_info(const struct radeon_info *info);
+
+/*
+ * Adaptive Metal storage-mode placement policy:
+ * - Private: VRAM (non-CPU-mapped) on both Full-BAR and Small-BAR.
+ * - Shared / Managed: GTT on Small-BAR (avoids 256 MiB BAR0 exhaustion),
+ *   CPU-visible VRAM on Full-BAR.
+ * - Memoryless: invalid for backing BO allocation.
+ */
+PlacementDecision choose_memory_placement(BarClass bar_class,
+                                          StorageMode storage_mode,
+                                          CpuCacheMode cpu_cache_mode,
+                                          bool executable = false);
+
+/* Canonical 48-bit GPU virtual address check (bits [63:47] identical). */
+inline bool is_canonical_gpu_va(uint64_t va) {
+    const uint64_t hi = va >> 47;
+    return hi == 0ull || hi == 0x1FFFFull;
+}
+
+inline bool is_power_of_two(uint64_t v) {
+    return v != 0ull && (v & (v - 1ull)) == 0ull;
+}
+
+inline uint64_t align_up_u64(uint64_t v, uint64_t a) {
+    if (!is_power_of_two(a))
+        return 0ull;
+    if (v > UINT64_MAX - (a - 1ull))
+        return 0ull;
+    return (v + a - 1ull) & ~(a - 1ull);
+}
+
+/* Native BO + GPU VA binding handle. */
+struct NativeBo {
+    uint64_t  gpu_va      = 0;
+    uint64_t  size        = 0;
+    void     *cpu         = nullptr;
+    uint32_t  kms_handle  = 0;
+    void     *bo_opaque   = nullptr;
+    void     *va_opaque   = nullptr;
+    MemDomain domain      = MemDomain::None;
+    uint64_t  vm_flags    = 0;
+    uint64_t  owner_id    = 0;
+    bool      cpu_mapped  = false;
+    bool      zeroed      = false;
+};
+
+/*
+ * Pluggable low-level BO/VA/zeroing transport:
+ * - Production macOS uses Mesa ac_darwin_* (Garnet.kext) via make_darwin_mem_backend().
+ * - Offline Linux tests supply a deterministic host-memory mock backend.
+ */
+struct NativeMemBackendOps {
+    bool (*alloc_bo)(void *ctx,
+                     uint64_t size_bytes,
+                     uint64_t alignment,
+                     MemDomain domain,
+                     uint64_t vm_flags,
+                     bool cpu_map,
+                     NativeBo *out_bo,
+                     std::string *out_error) = nullptr;
+    void (*free_bo)(void *ctx, NativeBo *bo) = nullptr;
+    /* Zero the entire BO contents (CPU memset for mapped BOs or GPU SDMA/compute clear). */
+    bool (*zero_bo)(void *ctx, NativeBo *bo) = nullptr;
+    void *ctx = nullptr;
+};
+
+#ifdef HAVE_AMDGPU_DARWIN
+/* Build backend ops backed by an open Mesa ac_drm_device handle (borrowed, not owned). */
+NativeMemBackendOps make_darwin_mem_backend(void *ac_drm_device_ptr);
+#endif
+
+struct RecyclePoolStats {
+    uint64_t vram_cached_bytes  = 0;
+    uint64_t gtt_cached_bytes   = 0;
+    uint64_t vram_cap_bytes     = 0;
+    uint64_t gtt_cap_bytes      = 0;
+    uint64_t total_acquires     = 0;
+    uint64_t same_owner_hits    = 0;
+    uint64_t cross_client_hits  = 0;
+    uint64_t cross_client_zeroes = 0;
+    uint64_t zero_fail_evicts   = 0;
+    uint64_t cap_evictions      = 0;
+    uint64_t direct_frees       = 0;
+};
+
+/*
+ * Size-bucketed VRAM & GTT BO recycle pool:
+ * - Strictly tracks owner_id per recycled BO and zeroes recycled VRAM
+ *   allocations before any cross-client reuse (failing closed by destroying
+ *   the BO if zeroing cannot be guaranteed).
+ * - Enforces a separate per-process 128 MiB GTT recycle cap independent of
+ *   the VRAM recycle cap.
+ */
+class PureVramRecyclePool {
+public:
+    PureVramRecyclePool(NativeMemBackendOps ops,
+                        uint64_t vram_cap_bytes = kDefaultVramRecycleCap,
+                        uint64_t gtt_cap_bytes = kDefaultGttRecycleCap);
+    ~PureVramRecyclePool();
+
+    PureVramRecyclePool(const PureVramRecyclePool &) = delete;
+    PureVramRecyclePool &operator=(const PureVramRecyclePool &) = delete;
+
+    /* Bucket size calculation: rounds up to power-of-two >= 4 KiB. */
+    static uint64_t bucket_size_for(uint64_t req_bytes);
+    static uint32_t bucket_index_for(uint64_t bucket_bytes);
+
+    /*
+     * Acquire a BO of at least size_bytes matching domain, vm_flags, and cpu_map.
+     * Reuses a bucketed BO when available; zeroes before returning across different
+     * owner_id values or when require_zeroed is true.
+     */
+    bool acquire(uint64_t size_bytes,
+                 uint64_t alignment,
+                 MemDomain domain,
+                 uint64_t vm_flags,
+                 bool cpu_map,
+                 uint64_t owner_id,
+                 bool require_zeroed,
+                 NativeBo &out_bo,
+                 bool *out_reused,
+                 std::string &out_error);
+
+    /*
+     * Return a BO to the recycle pool (marks zeroed=false because client may
+     * have written data). Directly frees if oversized or domain cap cannot fit it.
+     */
+    void recycle(NativeBo &bo);
+
+    /* Evict and free all cached blocks (e.g. on OOM, device teardown, or system sleep). */
+    void flush_all();
+    void flush_domain(MemDomain domain);
+
+    RecyclePoolStats stats() const;
+
+private:
+    static constexpr uint32_t kMinBucketShift = 12u; /* 4 KiB */
+    static constexpr uint32_t kMaxBucketShift = 28u; /* 256 MiB */
+    static constexpr uint32_t kNumBuckets     = (kMaxBucketShift - kMinBucketShift) + 1u;
+
+    struct Entry {
+        NativeBo bo;
+        uint64_t lru_seq = 0;
+    };
+
+    void evict_oldest_locked(MemDomain domain, uint64_t target_free_bytes);
+    void destroy_bo(NativeBo &bo);
+
+    NativeMemBackendOps ops_;
+    uint64_t vram_cap_bytes_ = kDefaultVramRecycleCap;
+    uint64_t gtt_cap_bytes_  = kDefaultGttRecycleCap;
+
+    mutable std::mutex mu_;
+    std::deque<Entry> vram_buckets_[kNumBuckets];
+    std::deque<Entry> gtt_buckets_[kNumBuckets];
+    uint64_t vram_cached_bytes_ = 0;
+    uint64_t gtt_cached_bytes_  = 0;
+    uint64_t lru_seq_           = 0;
+    RecyclePoolStats stats_     = {};
+};
+
+/*
+ * Executable VRAM shader code heap with 256-byte ISA alignment and
+ * 64-byte GFX12 s_code_end (0xBF9F0000) prefetch guard tail.
+ */
+class NativeCodeHeap {
+public:
+    NativeCodeHeap() = default;
+    ~NativeCodeHeap();
+
+    NativeCodeHeap(const NativeCodeHeap &) = delete;
+    NativeCodeHeap &operator=(const NativeCodeHeap &) = delete;
+
+    bool init(NativeMemBackendOps ops, uint64_t capacity_bytes, std::string &out_error);
+    void shutdown();
+
+    bool upload_isa(const uint32_t *code_words,
+                    size_t word_count,
+                    uint64_t &out_code_va,
+                    std::string &out_error);
+
+    bool is_initialized() const { return bo_.gpu_va != 0ull; }
+    uint64_t base_va() const { return bo_.gpu_va; }
+    uint64_t capacity_bytes() const { return bo_.size; }
+    uint64_t used_bytes() const { return cursor_; }
+    uint64_t vm_flags() const { return bo_.vm_flags; }
+    MemDomain domain() const { return bo_.domain; }
+
+private:
+    NativeMemBackendOps ops_ = {};
+    NativeBo bo_             = {};
+    uint64_t cursor_         = 0;
+    mutable std::mutex mu_;
+};
+
+struct HeapSuballoc {
+    uint64_t alloc_id  = 0;
+    uint64_t offset    = 0;
+    uint64_t size      = 0;
+    uint64_t req_size  = 0;
+    uint64_t alignment = 0;
+    uint64_t gpu_va    = 0;
+    void    *cpu       = nullptr;
+    bool     aliasable = false;
+    bool     reused    = false;
+};
+
+/*
+ * MTLHeap sub-allocator over a single native BO:
+ * - Free-list first-fit allocation with coalescing and power-of-two offset alignment
+ *   (256B linear, 64 KiB tiled SW_64KB_2D, or stricter caller alignment).
+ * - Explicit resource aliasing (make_aliasable): releases backing interval for reuse
+ *   by subsequent sub-allocations while preserving handle identity until free().
+ * - Optional useHeap deferral gate so aliased spans are never recycled while in-flight.
+ */
+class NativeHeap {
+public:
+    NativeHeap() = default;
+    ~NativeHeap() = default;
+
+    bool init(const NativeBo &backing_bo, HeapType heap_type, StorageMode storage_mode);
+    void reset();
+
+    bool suballocate(uint64_t req_size,
+                     uint64_t alignment,
+                     HeapSuballoc &out_alloc);
+
+    bool suballocate_linear(uint64_t req_size, HeapSuballoc &out_alloc) {
+        return suballocate(req_size, kLinearAlignBytes, out_alloc);
+    }
+
+    bool suballocate_tiled_64k(uint64_t req_size, HeapSuballoc &out_alloc) {
+        return suballocate(req_size, kTiled64KAlignBytes, out_alloc);
+    }
+
+    /* Placement sub-allocation at an explicit offset (MTLHeapTypePlacement). */
+    bool suballocate_at(uint64_t offset,
+                        uint64_t req_size,
+                        uint64_t alignment,
+                        HeapSuballoc &out_alloc);
+
+    /*
+     * Mark a live allocation aliasable (MTLResource.makeAliasable).
+     * When no useHeap gate is active, its interval is returned to the free list
+     * immediately so subsequent allocations may alias the same heap bytes.
+     * Idempotent on already-aliasable allocations.
+     */
+    bool make_aliasable(uint64_t alloc_id);
+    bool is_aliasable(uint64_t alloc_id) const;
+
+    /* Release a live or aliasable allocation handle. */
+    bool free_suballoc(uint64_t alloc_id);
+
+    /* Optional in-flight useHeap / useResidencySet alias deferral gate. */
+    void begin_use_heap();
+    void end_use_heap();
+
+    uint64_t size() const { return backing_bo_.size; }
+    uint64_t base_va() const { return backing_bo_.gpu_va; }
+    uint64_t current_allocated_size() const;
+    uint64_t max_available_size(uint64_t alignment) const;
+    HeapType heap_type() const { return heap_type_; }
+    StorageMode storage_mode() const { return storage_mode_; }
+    bool is_initialized() const { return initialized_; }
+
+private:
+    struct FreeRange {
+        uint64_t offset = 0;
+        uint64_t size   = 0;
+    };
+
+    struct HandleRecord {
+        uint64_t offset           = 0;
+        uint64_t size             = 0;
+        uint64_t req_size         = 0;
+        uint64_t alignment        = 0;
+        bool     aliasable        = false;
+        bool     interval_active  = true; /* False once returned to free_list_ */
+        bool     deferred_release = false;
+    };
+
+    void return_interval_locked(uint64_t offset, uint64_t size);
+    void flush_deferred_locked();
+
+    mutable std::mutex mu_;
+    bool initialized_          = false;
+    NativeBo backing_bo_       = {};
+    HeapType heap_type_        = HeapType::Automatic;
+    StorageMode storage_mode_  = StorageMode::Private;
+    uint64_t next_id_          = 1;
+    uint64_t used_bytes_       = 0;
+    uint64_t high_water_       = 0;
+    uint32_t use_heap_depth_   = 0;
+    std::vector<FreeRange> free_list_;
+    std::unordered_map<uint64_t, HandleRecord> handles_;
+};
+
+/*
+ * Top-level pure-native memory manager owning:
+ * - Seatbelt-free BAR classification
+ * - Global zero-page BO (never 0x0 BDA for unbound slots)
+ * - Executable VRAM code heap
+ * - PureVramRecyclePool (VRAM + 128 MiB GTT cap)
+ */
+class NativeMemoryManager {
+public:
+    NativeMemoryManager() = default;
+    ~NativeMemoryManager();
+
+    NativeMemoryManager(const NativeMemoryManager &) = delete;
+    NativeMemoryManager &operator=(const NativeMemoryManager &) = delete;
+
+    bool init(NativeMemBackendOps ops,
+              const BarClassification &bar_info,
+              uint64_t code_heap_bytes,
+              uint64_t vram_recycle_cap,
+              uint64_t gtt_recycle_cap,
+              std::string &out_error);
+    void shutdown();
+
+    bool is_initialized() const { return initialized_; }
+    const BarClassification &bar_info() const { return bar_info_; }
+    const NativeBo &zero_page_bo() const { return zero_page_bo_; }
+    uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
+    NativeCodeHeap &code_heap() { return code_heap_; }
+    const NativeCodeHeap &code_heap() const { return code_heap_; }
+    PureVramRecyclePool *recycle_pool() { return pool_; }
+    const PureVramRecyclePool *recycle_pool() const { return pool_; }
+
+    /* Allocate a resource BO following Small-BAR / Full-BAR adaptive storage policy. */
+    bool alloc_resource(uint64_t size_bytes,
+                        uint64_t alignment,
+                        StorageMode storage_mode,
+                        CpuCacheMode cpu_cache_mode,
+                        uint64_t owner_id,
+                        bool require_zeroed,
+                        NativeBo &out_bo,
+                        bool *out_reused,
+                        std::string &out_error);
+
+    void free_resource(NativeBo &bo);
+
+private:
+    bool initialized_           = false;
+    NativeMemBackendOps ops_    = {};
+    BarClassification bar_info_ = {};
+    NativeBo zero_page_bo_      = {};
+    NativeCodeHeap code_heap_;
+    PureVramRecyclePool *pool_  = nullptr;
+};
+
+} // namespace gm::native
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_MEM_H */

@@ -1,0 +1,321 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_cache.h - Pure-native "GRBA" v3 atomic disk ISA cache (SHA-256
+ * keyed and integrity-verified, O_CREAT|O_EXCL|O_NOFOLLOW + rename(),
+ * non-fatal Seatbelt fsync, zero mmap, bundle/codesign directory partitioning,
+ * graceful legacy v2 miss/invalidation) and background gm_pretranslate worker
+ * pool with atomic foreground preemption and GARNET_PRETRANSLATE=0 kill-switch.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+struct ac_compiler_info;
+struct ac_shader_config;
+
+namespace gm::native {
+
+inline constexpr char     kGrbaMagic[4]          = {'G', 'R', 'B', 'A'};
+inline constexpr uint32_t kGrbaVersionV2         = 2u;
+inline constexpr uint32_t kGrbaVersionV3         = 3u;
+inline constexpr uint32_t kGrbaV3HeaderBytes     = 128u;
+inline constexpr uint32_t kGrbaV3ShaderCfgBytes  = 64u;
+inline constexpr uint64_t kGrbaV3MaxArchiveBytes = 64ull * 1024ull * 1024ull;
+
+using Sha256Digest = std::array<uint8_t, 32>;
+
+/* Standalone FIPS 180-4 SHA-256 hasher (identical across Linux and macOS). */
+class Sha256 {
+public:
+    Sha256();
+    void update(const void *data, size_t len);
+    void update_u32(uint32_t v);
+    void update_u64(uint64_t v);
+    void update_len_bytes(const void *data, size_t len);
+    void update_len_str(const std::string &s);
+    Sha256Digest finish();
+
+    static Sha256Digest hash_bytes(const void *data, size_t len);
+    static std::string to_hex(const Sha256Digest &d);
+
+private:
+    void transform(const uint8_t block[64]);
+
+    uint32_t state_[8];
+    uint64_t bitlen_;
+    uint8_t  buf_[64];
+    size_t   used_;
+};
+
+/*
+ * Deterministic digest of Mesa struct ac_compiler_info (serializes every
+ * semantic field explicitly; never hashes uninitialized padding bytes).
+ */
+Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info);
+
+/* Fixed little-endian serialization of Mesa struct ac_shader_config (64 bytes). */
+struct NativeShaderConfig {
+    uint32_t num_sgprs              = 0;
+    uint32_t num_vgprs              = 0;
+    uint32_t num_shared_vgprs       = 0;
+    uint32_t spilled_sgprs          = 0;
+    uint32_t spilled_vgprs          = 0;
+    uint32_t lds_size               = 0;
+    uint32_t spi_ps_input_ena       = 0;
+    uint32_t spi_ps_input_addr      = 0;
+    uint32_t float_mode             = 0;
+    uint32_t scratch_bytes_per_wave = 0;
+    uint32_t rsrc1                  = 0;
+    uint32_t rsrc2                  = 0;
+    uint32_t rsrc3                  = 0;
+    uint32_t flags                  = 0; /* bit 0: wgp_mode, bit 1: mem_ordered */
+    uint32_t wave_size              = 64;
+    uint32_t exec_size_bytes        = 0;
+
+    static NativeShaderConfig from_ac_shader_config(const struct ac_shader_config *ac,
+                                                    uint32_t wave_size,
+                                                    uint32_t exec_size_bytes);
+    void to_ac_shader_config(struct ac_shader_config *ac) const;
+};
+static_assert(sizeof(NativeShaderConfig) == kGrbaV3ShaderCfgBytes,
+              "NativeShaderConfig wire size must be 64 bytes");
+
+struct FunctionConstantEntry {
+    uint32_t index = 0;
+    uint32_t type  = 0;
+    std::vector<uint8_t> data;
+};
+
+struct IsaCacheKeyInput {
+    const uint8_t *air_bitcode       = nullptr;
+    size_t         air_bitcode_size  = 0;
+    std::string    function_name;
+    std::vector<FunctionConstantEntry> function_constants;
+    uint32_t       gfx_level         = 0;
+    Sha256Digest   compiler_info_digest = {};
+    std::string    mesa_commit;
+    uint32_t       garnet_abi_version = 1u;
+};
+
+/*
+ * Compute canonical "GRBA" v3 SHA-256 key over:
+ * (AIR bitcode, function name, sorted function constants, gfx_level,
+ *  ac_compiler_info digest, Mesa commit, Garnet ABI version).
+ */
+Sha256Digest compute_isa_cache_key(const IsaCacheKeyInput &in);
+
+struct IsaCacheEntry {
+    Sha256Digest         key = {};
+    uint32_t             gfx_level = 0;
+    uint32_t             garnet_abi_version = 0;
+    NativeShaderConfig   shader_config = {};
+    std::vector<uint8_t> elf_bytes;
+    std::vector<uint8_t> reflection_bytes;
+};
+
+enum class CacheStatus : uint8_t {
+    Ok                = 0,
+    Miss              = 1,
+    LegacyVersionMiss = 2, /* Graceful miss/invalidation on legacy GRBA v1/v2 archives */
+    CorruptDigest     = 3,
+    CorruptFormat     = 4,
+    KeyMismatch       = 5,
+    SymlinkRefused    = 6,
+    IoError           = 7,
+    InvalidArg        = 8,
+};
+
+/* True if errno from fsync() is a Seatbelt/sandbox restriction treated as non-fatal. */
+bool is_seatbelt_nonfatal_fsync_errno(int err);
+
+/* Serialize / deserialize "GRBA" v3 archive buffers directly in memory (zero mmap). */
+CacheStatus serialize_grba_v3(const IsaCacheEntry &entry, std::vector<uint8_t> &out_bytes);
+CacheStatus deserialize_grba_v3(const uint8_t *data,
+                                size_t size,
+                                const Sha256Digest *expected_key,
+                                IsaCacheEntry &out_entry);
+
+/*
+ * Hardened atomic disk ISA cache ("GRBA" v3):
+ * - Partitions cache files by bundle_id + codesign_identity SHA-256 subdirectory.
+ * - Writes atomically via O_CREAT|O_EXCL|O_NOFOLLOW + write() + non-fatal fsync() + rename().
+ * - Reads strictly via O_RDONLY|O_NOFOLLOW + read() (NEVER mmap writable files) with
+ *   full SHA-256 integrity verification.
+ * - Gracefully misses and optionally unlinks legacy "GRBA" v2 archives.
+ */
+class NativeIsaDiskCache {
+public:
+    NativeIsaDiskCache() = default;
+    ~NativeIsaDiskCache() = default;
+
+    bool init(const std::string &root_dir,
+              const std::string &bundle_id,
+              const std::string &codesign_identity,
+              std::string &out_error);
+
+    bool is_initialized() const { return initialized_; }
+    const std::string &partition_dir() const { return partition_dir_; }
+    std::string entry_path(const Sha256Digest &key) const;
+
+    CacheStatus put(const IsaCacheEntry &entry, std::string *out_error = nullptr);
+    CacheStatus get(const Sha256Digest &key,
+                    IsaCacheEntry &out_entry,
+                    bool invalidate_legacy = true);
+
+    /* Optional fsync hook for testing Seatbelt EPERM/ENOTSUP non-fatal handling. */
+    void set_fsync_hook(int (*fn)(int fd)) { fsync_fn_ = fn; }
+
+private:
+    bool initialized_ = false;
+    std::string partition_dir_;
+    std::atomic<uint64_t> tmp_nonce_{0};
+    int (*fsync_fn_)(int fd) = nullptr;
+};
+
+/* ---- Background gm_pretranslate worker pool with atomic foreground preemption ---- */
+
+/* Policy helper: default-ON for apps, OFF for WindowServer, sandboxed daemons, or GARNET_PRETRANSLATE=0. */
+bool pretranslate_should_enable(bool is_windowserver,
+                                bool is_sandboxed,
+                                const char *env_override = nullptr);
+
+enum class PretranslateState : uint8_t {
+    Queued  = 0,
+    Running = 1,
+    Done    = 2,
+};
+
+enum class PretranslateEnqueueRc : uint8_t {
+    Ok       = 0,
+    Duplicate = 1,
+    Full     = 2,
+    Disabled = 3,
+    Invalid  = 4,
+};
+
+enum class PretranslateFgRc : uint8_t {
+    Hit        = 0, /* Already DONE */
+    Stolen     = 1, /* Was QUEUED; stolen and run immediately on foreground */
+    Joined     = 2, /* Was RUNNING; joined condvar with zero duplicate compile */
+    Translated = 3, /* Not in queue; compiled on foreground */
+    Miss       = 4, /* Pool stopped / invalid */
+};
+
+struct PretranslateStats {
+    uint64_t enqueued          = 0;
+    uint64_t dedup_hits        = 0;
+    uint64_t backpressure_drops = 0;
+    uint64_t bg_completed      = 0;
+    uint64_t bg_canceled       = 0;
+    uint64_t fg_hits           = 0;
+    uint64_t fg_steals         = 0;
+    uint64_t fg_joins          = 0;
+    uint64_t fg_translated     = 0;
+    uint64_t fg_preempt_pauses = 0;
+};
+
+using PretranslateWorkFn = std::function<int(const std::string &key_hex,
+                                             const std::vector<uint8_t> &payload,
+                                             std::string &out_error)>;
+
+class NativePretranslatePool {
+public:
+    class ScopedForegroundPreempt {
+    public:
+        explicit ScopedForegroundPreempt(NativePretranslatePool *pool) : pool_(pool) {
+            if (pool_)
+                pool_->foreground_begin();
+        }
+        ~ScopedForegroundPreempt() {
+            if (pool_)
+                pool_->foreground_end();
+        }
+        ScopedForegroundPreempt(const ScopedForegroundPreempt &) = delete;
+        ScopedForegroundPreempt &operator=(const ScopedForegroundPreempt &) = delete;
+
+    private:
+        NativePretranslatePool *pool_ = nullptr;
+    };
+
+    NativePretranslatePool() = default;
+    ~NativePretranslatePool();
+
+    NativePretranslatePool(const NativePretranslatePool &) = delete;
+    NativePretranslatePool &operator=(const NativePretranslatePool &) = delete;
+
+    bool init(bool enabled,
+              uint32_t worker_count,
+              uint32_t max_queued,
+              PretranslateWorkFn work_fn);
+    void shutdown();
+
+    bool is_enabled() const { return enabled_; }
+    uint32_t worker_count() const { return static_cast<uint32_t>(workers_.size()); }
+    uint32_t foreground_active_count() const {
+        return fg_active_.load(std::memory_order_acquire);
+    }
+
+    /* Atomic foreground-preemption counter controls. */
+    void foreground_begin();
+    void foreground_end();
+
+    /* Non-blocking background enqueue with single-flight dedup and bounded queue. */
+    PretranslateEnqueueRc enqueue(const Sha256Digest &key, std::vector<uint8_t> payload);
+
+    /*
+     * Foreground single-flight compile/acquire:
+     * - Automatically increments fg_active_ so background workers pause while foreground runs.
+     * - DONE -> Hit; QUEUED -> Stolen; RUNNING -> Joined; absent -> Translated.
+     */
+    PretranslateFgRc acquire_foreground(const Sha256Digest &key,
+                                        const std::vector<uint8_t> &fallback_payload,
+                                        int &out_work_rc,
+                                        std::string &out_error);
+
+    void wait_idle();
+    PretranslateStats stats() const;
+
+private:
+    struct Job {
+        std::string key_hex;
+        PretranslateState state = PretranslateState::Queued;
+        std::vector<uint8_t> payload;
+        int rc = 0;
+        std::string error;
+    };
+
+    void worker_loop();
+
+    mutable std::mutex mu_;
+    std::condition_variable work_cv_;
+    std::condition_variable state_cv_;
+    std::atomic<uint32_t> fg_active_{0};
+    bool initialized_ = false;
+    bool enabled_     = false;
+    bool stopping_    = false;
+    uint32_t max_queued_ = 128u;
+    uint32_t running_bg_ = 0u;
+    PretranslateWorkFn work_fn_;
+    std::vector<std::thread> workers_;
+    std::unordered_map<std::string, Job> table_;
+    std::deque<std::string> fifo_;
+    PretranslateStats stats_ = {};
+};
+
+} // namespace gm::native
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_CACHE_H */

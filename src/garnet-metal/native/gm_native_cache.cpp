@@ -1,0 +1,1033 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_cache.cpp - Pure-native "GRBA" v3 atomic disk ISA cache and
+ * background gm_pretranslate worker pool with atomic foreground preemption.
+ */
+#include "gm_native_cache.h"
+
+#if __has_include("garnet_mesa_abi_flags.h")
+#include "garnet_mesa_abi_flags.h"
+#endif
+
+#include "amd/common/ac_binary.h"
+#include "amd/common/ac_gpu_info.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace gm::native {
+
+namespace {
+
+inline uint32_t rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+inline uint32_t get_le32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+inline uint64_t get_le64(const uint8_t *p) {
+    return static_cast<uint64_t>(get_le32(p)) |
+           (static_cast<uint64_t>(get_le32(p + 4)) << 32u);
+}
+
+inline void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline void put_le64(uint8_t *p, uint64_t v) {
+    put_le32(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    put_le32(p + 4, static_cast<uint32_t>(v >> 32u));
+}
+
+/*
+ * "GRBA" v3 wire header layout (128 bytes, little-endian):
+ *   0..3   : magic "GRBA"
+ *   4..7   : format_version (3)
+ *   8..11  : header_size (128)
+ *   12..15 : flags (0)
+ *   16..19 : gfx_level
+ *   20..23 : garnet_abi_version
+ *   24..55 : key_sha256 (32 B)
+ *   56..63 : elf_size (uint64_t)
+ *   64..71 : reflection_size (uint64_t)
+ *   72..79 : total_size (uint64_t)
+ *   80..95 : reserved (zero)
+ *   96..127: integrity_sha256 (32 B) covering header[0..96) + body[128..total_size)
+ *
+ * Body immediately follows at offset 128:
+ *   [NativeShaderConfig (64 B)][elf_bytes (elf_size)][reflection_bytes (reflection_size)]
+ */
+constexpr size_t kGrbaDigestOffset = 96u;
+constexpr uint32_t kGrbaFlagHasElf = (1u << 0);
+
+bool mkdir_p(const std::string &path) {
+    if (path.empty())
+        return false;
+    std::string cur;
+    size_t pos = 0;
+    if (path[0] == '/') {
+        cur = "/";
+        pos = 1;
+    }
+    while (pos <= path.size()) {
+        const size_t slash = path.find('/', pos);
+        const std::string part = (slash == std::string::npos)
+                                     ? path.substr(pos)
+                                     : path.substr(pos, slash - pos);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/')
+                cur.push_back('/');
+            cur += part;
+            if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST)
+                return false;
+        }
+        if (slash == std::string::npos)
+            break;
+        pos = slash + 1;
+    }
+    struct stat st = {};
+    return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool write_all(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool read_all(int fd, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false; /* Unexpected EOF / truncation */
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool validate_elf_if_present(const uint8_t *elf, size_t len) {
+    if (len == 0u)
+        return true;
+    /* Minimal ELF64 header check + GFX12 mach validation (0x48 Navi44 or 0x4E Navi48). */
+    if (len < 64u)
+        return false;
+    if (elf[0] != 0x7Fu || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F')
+        return false;
+    if (elf[4] != 2u || elf[5] != 1u) /* ELFCLASS64 + ELFDATA2LSB */
+        return false;
+    const uint32_t e_flags = get_le32(elf + 48u);
+    const uint32_t mach = e_flags & 0xFFu;
+    return mach == 0x48u || mach == 0x4Eu;
+}
+
+void serialize_shader_config(const NativeShaderConfig &cfg, uint8_t out[kGrbaV3ShaderCfgBytes]) {
+    put_le32(out + 0,  cfg.num_sgprs);
+    put_le32(out + 4,  cfg.num_vgprs);
+    put_le32(out + 8,  cfg.num_shared_vgprs);
+    put_le32(out + 12, cfg.spilled_sgprs);
+    put_le32(out + 16, cfg.spilled_vgprs);
+    put_le32(out + 20, cfg.lds_size);
+    put_le32(out + 24, cfg.spi_ps_input_ena);
+    put_le32(out + 28, cfg.spi_ps_input_addr);
+    put_le32(out + 32, cfg.float_mode);
+    put_le32(out + 36, cfg.scratch_bytes_per_wave);
+    put_le32(out + 40, cfg.rsrc1);
+    put_le32(out + 44, cfg.rsrc2);
+    put_le32(out + 48, cfg.rsrc3);
+    put_le32(out + 52, cfg.flags);
+    put_le32(out + 56, cfg.wave_size);
+    put_le32(out + 60, cfg.exec_size_bytes);
+}
+
+NativeShaderConfig deserialize_shader_config(const uint8_t in[kGrbaV3ShaderCfgBytes]) {
+    NativeShaderConfig cfg;
+    cfg.num_sgprs = get_le32(in + 0);
+    cfg.num_vgprs = get_le32(in + 4);
+    cfg.num_shared_vgprs = get_le32(in + 8);
+    cfg.spilled_sgprs = get_le32(in + 12);
+    cfg.spilled_vgprs = get_le32(in + 16);
+    cfg.lds_size = get_le32(in + 20);
+    cfg.spi_ps_input_ena = get_le32(in + 24);
+    cfg.spi_ps_input_addr = get_le32(in + 28);
+    cfg.float_mode = get_le32(in + 32);
+    cfg.scratch_bytes_per_wave = get_le32(in + 36);
+    cfg.rsrc1 = get_le32(in + 40);
+    cfg.rsrc2 = get_le32(in + 44);
+    cfg.rsrc3 = get_le32(in + 48);
+    cfg.flags = get_le32(in + 52);
+    cfg.wave_size = get_le32(in + 56);
+    cfg.exec_size_bytes = get_le32(in + 60);
+    return cfg;
+}
+
+} // namespace
+
+/* ---- SHA-256 ---- */
+
+Sha256::Sha256() {
+    state_[0] = 0x6a09e667u;
+    state_[1] = 0xbb67ae85u;
+    state_[2] = 0x3c6ef372u;
+    state_[3] = 0xa54ff53au;
+    state_[4] = 0x510e527fu;
+    state_[5] = 0x9b05688cu;
+    state_[6] = 0x1f83d9abu;
+    state_[7] = 0x5be0cd19u;
+    bitlen_ = 0ull;
+    used_ = 0u;
+    std::memset(buf_, 0, sizeof(buf_));
+}
+
+void Sha256::transform(const uint8_t block[64]) {
+    static constexpr uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4]) << 24u) |
+               (static_cast<uint32_t>(block[i * 4 + 1]) << 16u) |
+               (static_cast<uint32_t>(block[i * 4 + 2]) << 8u) |
+               static_cast<uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15], 7u) ^ rotr32(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
+        const uint32_t s1 = rotr32(w[i - 2], 17u) ^ rotr32(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
+    uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t sigma1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + sigma1 + ch + k[i] + w[i];
+        const uint32_t sigma0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = sigma0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+}
+
+void Sha256::update(const void *data, size_t len) {
+    if (!data || len == 0u)
+        return;
+    const auto *p = static_cast<const uint8_t *>(data);
+    bitlen_ += static_cast<uint64_t>(len) * 8ull;
+    if (used_ > 0u) {
+        const size_t take = std::min(64u - used_, len);
+        std::memcpy(buf_ + used_, p, take);
+        used_ += take;
+        p += take;
+        len -= take;
+        if (used_ == 64u) {
+            transform(buf_);
+            used_ = 0u;
+        }
+    }
+    while (len >= 64u) {
+        transform(p);
+        p += 64u;
+        len -= 64u;
+    }
+    if (len > 0u) {
+        std::memcpy(buf_, p, len);
+        used_ = len;
+    }
+}
+
+void Sha256::update_u32(uint32_t v) {
+    uint8_t b[4];
+    put_le32(b, v);
+    update(b, sizeof(b));
+}
+
+void Sha256::update_u64(uint64_t v) {
+    uint8_t b[8];
+    put_le64(b, v);
+    update(b, sizeof(b));
+}
+
+void Sha256::update_len_bytes(const void *data, size_t len) {
+    update_u64(static_cast<uint64_t>(len));
+    if (len > 0u && data)
+        update(data, len);
+}
+
+void Sha256::update_len_str(const std::string &s) {
+    update_len_bytes(s.data(), s.size());
+}
+
+Sha256Digest Sha256::finish() {
+    size_t i = used_;
+    buf_[i++] = 0x80u;
+    if (i > 56u) {
+        std::memset(buf_ + i, 0, 64u - i);
+        transform(buf_);
+        i = 0u;
+    }
+    std::memset(buf_ + i, 0, 56u - i);
+    for (int j = 0; j < 8; ++j) {
+        buf_[56 + j] = static_cast<uint8_t>(bitlen_ >> (56 - j * 8));
+    }
+    transform(buf_);
+
+    Sha256Digest out = {};
+    for (int j = 0; j < 8; ++j) {
+        out[static_cast<size_t>(j * 4 + 0)] = static_cast<uint8_t>(state_[j] >> 24u);
+        out[static_cast<size_t>(j * 4 + 1)] = static_cast<uint8_t>(state_[j] >> 16u);
+        out[static_cast<size_t>(j * 4 + 2)] = static_cast<uint8_t>(state_[j] >> 8u);
+        out[static_cast<size_t>(j * 4 + 3)] = static_cast<uint8_t>(state_[j]);
+    }
+    return out;
+}
+
+Sha256Digest Sha256::hash_bytes(const void *data, size_t len) {
+    Sha256 h;
+    h.update(data, len);
+    return h.finish();
+}
+
+std::string Sha256::to_hex(const Sha256Digest &d) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(64u);
+    for (size_t i = 0; i < d.size(); ++i) {
+        out[i * 2u + 0u] = kHex[(d[i] >> 4u) & 0xFu];
+        out[i * 2u + 1u] = kHex[d[i] & 0xFu];
+    }
+    return out;
+}
+
+/* ---- Compiler Info Digest & Shader Config ---- */
+
+Sha256Digest compute_compiler_info_digest(const struct ac_compiler_info *info) {
+    Sha256 h;
+    static constexpr char kTag[] = "GRBA-AC-COMPILER-INFO-V3";
+    h.update(kTag, sizeof(kTag) - 1u);
+    if (!info)
+        return h.finish();
+
+    h.update_u32(static_cast<uint32_t>(info->gfx_level));
+    h.update_u32(info->max_waves_per_simd);
+    h.update_u32(info->num_physical_sgprs_per_simd);
+    h.update_u32(info->num_physical_wave64_vgprs_per_simd);
+    h.update_u32(info->num_simd_per_compute_unit);
+    h.update_u32(info->min_sgpr_alloc);
+    h.update_u32(info->max_sgpr_alloc);
+    h.update_u32(info->sgpr_alloc_granularity);
+    h.update_u32(info->min_wave64_vgpr_alloc);
+    h.update_u32(info->max_vgpr_alloc);
+    h.update_u32(info->wave64_vgpr_alloc_granularity);
+    h.update_u32(info->wave64_vgpr_encode_granularity);
+    h.update_u32(info->hs_offchip_workgroup_dw_size);
+
+    uint64_t flag_bits = 0ull;
+    auto bit = [&](uint32_t v, unsigned pos) {
+        if (v)
+            flag_bits |= (1ull << pos);
+    };
+    bit(info->has_lds_bank_count_16, 0);
+    bit(info->has_sram_ecc_enabled, 1);
+    bit(info->has_point_sample_accel, 2);
+    bit(info->has_fast_fma32, 3);
+    bit(info->has_fma_mix, 4);
+    bit(info->has_mad32, 5);
+    bit(info->has_packed_math_16bit, 6);
+    bit(info->has_unpacked_d16, 7);
+    bit(info->has_accelerated_dot_product, 8);
+    bit(info->has_image_bvh_intersect_ray, 9);
+    bit(info->has_ngg_passthru_no_msg, 10);
+    bit(info->local_invocation_ids_packed, 11);
+    bit(info->has_fmask, 12);
+    bit(info->has_3d_cube_border_color_mipmap, 13);
+    bit(info->conformant_trunc_coord, 14);
+    bit(info->has_attr_ring, 15);
+    bit(info->smaller_tcs_workgroups, 16);
+    bit(info->has_gfx6_mrt_export_bug, 17);
+    bit(info->has_lbpw_tcs_wg_bug, 18);
+    bit(info->has_vtx_format_alpha_adjust_bug, 19);
+    bit(info->has_smem_oob_access_bug, 20);
+    bit(info->has_image_load_dcc_bug, 21);
+    bit(info->has_ls_vgpr_init_bug, 22);
+    bit(info->has_cb_lt16bit_int_clamp_bug, 23);
+    bit(info->has_vrs_frag_pos_z_bug, 24);
+    bit(info->has_ngg_fully_culled_bug, 25);
+    bit(info->has_attr_ring_wait_bug, 26);
+    bit(info->has_primid_instancing_bug, 27);
+    bit(info->has_cs_regalloc_hang_bug, 28);
+    bit(info->has_smem_with_null_prt_bug, 29);
+    bit(info->has_desc_resource_level, 30);
+    bit(info->has_vrs_ds_export_bug, 31);
+    h.update_u64(flag_bits);
+    return h.finish();
+}
+
+NativeShaderConfig NativeShaderConfig::from_ac_shader_config(const struct ac_shader_config *ac,
+                                                             uint32_t wave_size_in,
+                                                             uint32_t exec_size_in) {
+    NativeShaderConfig out;
+    if (!ac)
+        return out;
+    out.num_sgprs = ac->num_sgprs;
+    out.num_vgprs = ac->num_vgprs;
+    out.num_shared_vgprs = ac->num_shared_vgprs;
+    out.spilled_sgprs = ac->spilled_sgprs;
+    out.spilled_vgprs = ac->spilled_vgprs;
+    out.lds_size = ac->lds_size;
+    out.spi_ps_input_ena = ac->spi_ps_input_ena;
+    out.spi_ps_input_addr = ac->spi_ps_input_addr;
+    out.float_mode = ac->float_mode;
+    out.scratch_bytes_per_wave = ac->scratch_bytes_per_wave;
+    out.rsrc1 = ac->rsrc1;
+    out.rsrc2 = ac->rsrc2;
+    out.rsrc3 = ac->rsrc3;
+    out.flags = (ac->wgp_mode ? 1u : 0u) | (ac->mem_ordered ? 2u : 0u);
+    out.wave_size = wave_size_in;
+    out.exec_size_bytes = exec_size_in;
+    return out;
+}
+
+void NativeShaderConfig::to_ac_shader_config(struct ac_shader_config *ac) const {
+    if (!ac)
+        return;
+    std::memset(ac, 0, sizeof(*ac));
+    ac->num_sgprs = num_sgprs;
+    ac->num_vgprs = num_vgprs;
+    ac->num_shared_vgprs = num_shared_vgprs;
+    ac->spilled_sgprs = spilled_sgprs;
+    ac->spilled_vgprs = spilled_vgprs;
+    ac->lds_size = lds_size;
+    ac->spi_ps_input_ena = spi_ps_input_ena;
+    ac->spi_ps_input_addr = spi_ps_input_addr;
+    ac->float_mode = float_mode;
+    ac->scratch_bytes_per_wave = scratch_bytes_per_wave;
+    ac->wgp_mode = (flags & 1u) != 0u;
+    ac->mem_ordered = (flags & 2u) != 0u;
+    ac->rsrc1 = rsrc1;
+    ac->rsrc2 = rsrc2;
+    ac->rsrc3 = rsrc3;
+}
+
+Sha256Digest compute_isa_cache_key(const IsaCacheKeyInput &in) {
+    Sha256 h;
+    static constexpr char kDomain[] = "GARNET-GRBA-V3-KEY";
+    h.update(kDomain, sizeof(kDomain) - 1u);
+    h.update_len_bytes(in.air_bitcode, in.air_bitcode_size);
+    h.update_len_str(in.function_name);
+
+    /* Canonicalize function constants by ascending index so ordering never aliases keys. */
+    std::vector<const FunctionConstantEntry *> sorted;
+    sorted.reserve(in.function_constants.size());
+    for (const auto &fc : in.function_constants)
+        sorted.push_back(&fc);
+    std::sort(sorted.begin(), sorted.end(),
+              [](const FunctionConstantEntry *a, const FunctionConstantEntry *b) {
+                  if (a->index != b->index)
+                      return a->index < b->index;
+                  return a->type < b->type;
+              });
+    h.update_u32(static_cast<uint32_t>(sorted.size()));
+    for (const auto *fc : sorted) {
+        h.update_u32(fc->index);
+        h.update_u32(fc->type);
+        h.update_len_bytes(fc->data.data(), fc->data.size());
+    }
+
+    h.update_u32(in.gfx_level);
+    h.update(in.compiler_info_digest.data(), in.compiler_info_digest.size());
+    h.update_len_str(in.mesa_commit);
+    h.update_u32(in.garnet_abi_version);
+    return h.finish();
+}
+
+/* ---- "GRBA" v3 Codec ---- */
+
+bool is_seatbelt_nonfatal_fsync_errno(int err) {
+    return err == EPERM || err == EACCES || err == EINVAL || err == ENOTSUP || err == EROFS;
+}
+
+CacheStatus serialize_grba_v3(const IsaCacheEntry &entry, std::vector<uint8_t> &out_bytes) {
+    out_bytes.clear();
+    if (!validate_elf_if_present(entry.elf_bytes.data(), entry.elf_bytes.size()))
+        return CacheStatus::InvalidArg;
+
+    const uint64_t body_bytes =
+        static_cast<uint64_t>(kGrbaV3ShaderCfgBytes) +
+        static_cast<uint64_t>(entry.elf_bytes.size()) +
+        static_cast<uint64_t>(entry.reflection_bytes.size());
+    const uint64_t total_bytes = static_cast<uint64_t>(kGrbaV3HeaderBytes) + body_bytes;
+    if (total_bytes > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::InvalidArg;
+
+    out_bytes.assign(static_cast<size_t>(total_bytes), 0u);
+    uint8_t *p = out_bytes.data();
+
+    std::memcpy(p + 0, kGrbaMagic, 4u);
+    put_le32(p + 4, kGrbaVersionV3);
+    put_le32(p + 8, kGrbaV3HeaderBytes);
+    put_le32(p + 12, entry.elf_bytes.empty() ? 0u : kGrbaFlagHasElf);
+    put_le32(p + 16, entry.gfx_level);
+    put_le32(p + 20, entry.garnet_abi_version);
+    std::memcpy(p + 24, entry.key.data(), 32u);
+    put_le64(p + 56, static_cast<uint64_t>(entry.elf_bytes.size()));
+    put_le64(p + 64, static_cast<uint64_t>(entry.reflection_bytes.size()));
+    put_le64(p + 72, total_bytes);
+
+    uint8_t *body = p + kGrbaV3HeaderBytes;
+    serialize_shader_config(entry.shader_config, body);
+    size_t off = kGrbaV3ShaderCfgBytes;
+    if (!entry.elf_bytes.empty()) {
+        std::memcpy(body + off, entry.elf_bytes.data(), entry.elf_bytes.size());
+        off += entry.elf_bytes.size();
+    }
+    if (!entry.reflection_bytes.empty()) {
+        std::memcpy(body + off, entry.reflection_bytes.data(), entry.reflection_bytes.size());
+    }
+
+    Sha256 h;
+    h.update(p, kGrbaDigestOffset);
+    h.update(p + kGrbaV3HeaderBytes, static_cast<size_t>(body_bytes));
+    const Sha256Digest digest = h.finish();
+    std::memcpy(p + kGrbaDigestOffset, digest.data(), 32u);
+    return CacheStatus::Ok;
+}
+
+CacheStatus deserialize_grba_v3(const uint8_t *data,
+                                size_t size,
+                                const Sha256Digest *expected_key,
+                                IsaCacheEntry &out_entry) {
+    out_entry = {};
+    if (!data || size < 12u)
+        return CacheStatus::CorruptFormat;
+    if (std::memcmp(data, kGrbaMagic, 4u) != 0)
+        return CacheStatus::CorruptFormat;
+
+    const uint32_t version = get_le32(data + 4);
+    if (version < kGrbaVersionV3)
+        return CacheStatus::LegacyVersionMiss;
+    if (version != kGrbaVersionV3)
+        return CacheStatus::CorruptFormat;
+
+    if (size < kGrbaV3HeaderBytes + kGrbaV3ShaderCfgBytes || size > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::CorruptFormat;
+
+    const uint32_t hdr_size = get_le32(data + 8);
+    if (hdr_size != kGrbaV3HeaderBytes)
+        return CacheStatus::CorruptFormat;
+
+    const uint64_t elf_size = get_le64(data + 56);
+    const uint64_t refl_size = get_le64(data + 64);
+    const uint64_t total_size = get_le64(data + 72);
+    if (total_size != static_cast<uint64_t>(size))
+        return CacheStatus::CorruptFormat;
+    if (elf_size > kGrbaV3MaxArchiveBytes || refl_size > kGrbaV3MaxArchiveBytes)
+        return CacheStatus::CorruptFormat;
+    if (kGrbaV3HeaderBytes + kGrbaV3ShaderCfgBytes + elf_size + refl_size != total_size)
+        return CacheStatus::CorruptFormat;
+
+    /* Full SHA-256 integrity verification over header prefix + entire payload. */
+    Sha256 h;
+    h.update(data, kGrbaDigestOffset);
+    h.update(data + kGrbaV3HeaderBytes, size - kGrbaV3HeaderBytes);
+    const Sha256Digest computed = h.finish();
+    if (std::memcmp(computed.data(), data + kGrbaDigestOffset, 32u) != 0)
+        return CacheStatus::CorruptDigest;
+
+    Sha256Digest stored_key = {};
+    std::memcpy(stored_key.data(), data + 24, 32u);
+    if (expected_key && stored_key != *expected_key)
+        return CacheStatus::KeyMismatch;
+
+    const uint8_t *body = data + kGrbaV3HeaderBytes;
+    const uint8_t *elf_ptr = body + kGrbaV3ShaderCfgBytes;
+    if (!validate_elf_if_present(elf_ptr, static_cast<size_t>(elf_size)))
+        return CacheStatus::CorruptFormat;
+
+    out_entry.key = stored_key;
+    out_entry.gfx_level = get_le32(data + 16);
+    out_entry.garnet_abi_version = get_le32(data + 20);
+    out_entry.shader_config = deserialize_shader_config(body);
+    out_entry.elf_bytes.assign(elf_ptr, elf_ptr + static_cast<size_t>(elf_size));
+    const uint8_t *refl_ptr = elf_ptr + static_cast<size_t>(elf_size);
+    out_entry.reflection_bytes.assign(refl_ptr, refl_ptr + static_cast<size_t>(refl_size));
+    return CacheStatus::Ok;
+}
+
+/* ---- NativeIsaDiskCache ---- */
+
+bool NativeIsaDiskCache::init(const std::string &root_dir,
+                              const std::string &bundle_id,
+                              const std::string &codesign_identity,
+                              std::string &out_error) {
+    initialized_ = false;
+    partition_dir_.clear();
+    if (root_dir.empty()) {
+        out_error = "empty cache root_dir";
+        return false;
+    }
+
+    /* Partition cache namespace by SHA-256(bundle_id, codesign_identity) to prevent
+     * cross-application collisions and eliminate untrusted path characters (.. / /). */
+    Sha256 h;
+    static constexpr char kPartTag[] = "GARNET-CACHE-PARTITION-V3";
+    h.update(kPartTag, sizeof(kPartTag) - 1u);
+    h.update_len_str(bundle_id.empty() ? std::string("unknown.bundle") : bundle_id);
+    h.update_len_str(codesign_identity);
+    const std::string part_hex = Sha256::to_hex(h.finish()).substr(0u, 32u);
+
+    std::string dir = root_dir;
+    if (!dir.empty() && dir.back() != '/')
+        dir.push_back('/');
+    dir += "grba-v3/";
+    dir += part_hex;
+
+    if (!mkdir_p(dir)) {
+        out_error = "failed to create partitioned ISA cache directory";
+        return false;
+    }
+
+    partition_dir_ = dir;
+    initialized_ = true;
+    return true;
+}
+
+std::string NativeIsaDiskCache::entry_path(const Sha256Digest &key) const {
+    return partition_dir_ + "/" + Sha256::to_hex(key) + ".grba";
+}
+
+CacheStatus NativeIsaDiskCache::put(const IsaCacheEntry &entry, std::string *out_error) {
+    if (!initialized_) {
+        if (out_error)
+            *out_error = "NativeIsaDiskCache is not initialized";
+        return CacheStatus::InvalidArg;
+    }
+
+    std::vector<uint8_t> bytes;
+    const CacheStatus ser = serialize_grba_v3(entry, bytes);
+    if (ser != CacheStatus::Ok) {
+        if (out_error)
+            *out_error = "serialize_grba_v3 failed";
+        return ser;
+    }
+
+    const std::string final_path = entry_path(entry.key);
+    const pid_t pid = ::getpid();
+
+    int fd = -1;
+    std::string tmp_path;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const uint64_t nonce = tmp_nonce_.fetch_add(1u, std::memory_order_relaxed);
+        char suffix[64];
+        std::snprintf(suffix, sizeof(suffix), ".tmp.%ld.%llu",
+                      static_cast<long>(pid), static_cast<unsigned long long>(nonce));
+        tmp_path = final_path + suffix;
+        fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0)
+            break;
+        if (errno != EEXIST) {
+            if (out_error)
+                *out_error = "atomic temp file create failed";
+            return (errno == ELOOP) ? CacheStatus::SymlinkRefused : CacheStatus::IoError;
+        }
+    }
+    if (fd < 0) {
+        if (out_error)
+            *out_error = "exhausted unique temp filenames";
+        return CacheStatus::IoError;
+    }
+
+    const bool wrote = write_all(fd, bytes.data(), bytes.size());
+    if (!wrote) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        if (out_error)
+            *out_error = "write() failed while writing GRBA v3 cache entry";
+        return CacheStatus::IoError;
+    }
+
+    const int fsync_rc = fsync_fn_ ? fsync_fn_(fd) : ::fsync(fd);
+    if (fsync_rc != 0 && !is_seatbelt_nonfatal_fsync_errno(errno)) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        if (out_error)
+            *out_error = "fsync() failed with fatal I/O error";
+        return CacheStatus::IoError;
+    }
+
+    if (::close(fd) != 0) {
+        ::unlink(tmp_path.c_str());
+        if (out_error)
+            *out_error = "close() failed while committing GRBA v3 cache entry";
+        return CacheStatus::IoError;
+    }
+
+    if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        if (out_error)
+            *out_error = "atomic rename() failed for GRBA v3 cache entry";
+        return CacheStatus::IoError;
+    }
+    return CacheStatus::Ok;
+}
+
+CacheStatus NativeIsaDiskCache::get(const Sha256Digest &key,
+                                    IsaCacheEntry &out_entry,
+                                    bool invalidate_legacy) {
+    out_entry = {};
+    if (!initialized_)
+        return CacheStatus::InvalidArg;
+
+    const std::string path = entry_path(key);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT)
+            return CacheStatus::Miss;
+        if (errno == ELOOP)
+            return CacheStatus::SymlinkRefused;
+        return CacheStatus::IoError;
+    }
+
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return CacheStatus::CorruptFormat;
+    }
+    if (st.st_size < 12 || static_cast<uint64_t>(st.st_size) > kGrbaV3MaxArchiveBytes) {
+        ::close(fd);
+        return CacheStatus::CorruptFormat;
+    }
+
+    /* Regular read() into heap buffer; never mmap writable cache files. */
+    std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+    const bool ok = read_all(fd, buf.data(), buf.size());
+    ::close(fd);
+    if (!ok)
+        return CacheStatus::IoError;
+
+    const CacheStatus status = deserialize_grba_v3(buf.data(), buf.size(), &key, out_entry);
+    if (status == CacheStatus::LegacyVersionMiss && invalidate_legacy) {
+        /* Best-effort removal of superseded legacy v1/v2 archive. */
+        ::unlink(path.c_str());
+    }
+    return status;
+}
+
+/* ---- Background gm_pretranslate Worker Pool ---- */
+
+bool pretranslate_should_enable(bool is_windowserver,
+                                bool is_sandboxed,
+                                const char *env_override) {
+    if (is_windowserver || is_sandboxed)
+        return false;
+    const char *env = env_override ? env_override : std::getenv("GARNET_PRETRANSLATE");
+    if (env && env[0] == '0' && env[1] == '\0')
+        return false;
+    return true;
+}
+
+NativePretranslatePool::~NativePretranslatePool() {
+    shutdown();
+}
+
+bool NativePretranslatePool::init(bool enabled,
+                                  uint32_t worker_count,
+                                  uint32_t max_queued,
+                                  PretranslateWorkFn work_fn) {
+    shutdown();
+    if (!work_fn)
+        return false;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    enabled_ = enabled;
+    stopping_ = false;
+    max_queued_ = max_queued ? max_queued : 128u;
+    work_fn_ = std::move(work_fn);
+    table_.clear();
+    fifo_.clear();
+    stats_ = {};
+    running_bg_ = 0u;
+    fg_active_.store(0u, std::memory_order_release);
+    initialized_ = true;
+
+    if (enabled_) {
+        const uint32_t nw = std::clamp(worker_count ? worker_count : 1u, 1u, 4u);
+        workers_.reserve(nw);
+        for (uint32_t i = 0u; i < nw; ++i) {
+            workers_.emplace_back(&NativePretranslatePool::worker_loop, this);
+        }
+    }
+    return true;
+}
+
+void NativePretranslatePool::shutdown() {
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!initialized_)
+            return;
+        stopping_ = true;
+        while (!fifo_.empty()) {
+            const std::string k = std::move(fifo_.front());
+            fifo_.pop_front();
+            auto it = table_.find(k);
+            if (it != table_.end() && it->second.state == PretranslateState::Queued) {
+                stats_.bg_canceled++;
+                table_.erase(it);
+            }
+        }
+        to_join.swap(workers_);
+    }
+    work_cv_.notify_all();
+    state_cv_.notify_all();
+
+    for (auto &t : to_join) {
+        if (t.joinable())
+            t.join();
+    }
+
+    std::lock_guard<std::mutex> lock(mu_);
+    table_.clear();
+    fifo_.clear();
+    initialized_ = false;
+    enabled_ = false;
+    stopping_ = false;
+}
+
+void NativePretranslatePool::foreground_begin() {
+    fg_active_.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void NativePretranslatePool::foreground_end() {
+    const uint32_t prev = fg_active_.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev == 1u) {
+        /* Last foreground compile finished: wake paused background workers. */
+        std::lock_guard<std::mutex> lock(mu_);
+        work_cv_.notify_all();
+    }
+}
+
+PretranslateEnqueueRc NativePretranslatePool::enqueue(const Sha256Digest &key,
+                                                      std::vector<uint8_t> payload) {
+    const std::string key_hex = Sha256::to_hex(key);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_ || stopping_ || !enabled_)
+        return PretranslateEnqueueRc::Disabled;
+
+    if (table_.find(key_hex) != table_.end()) {
+        stats_.dedup_hits++;
+        return PretranslateEnqueueRc::Duplicate;
+    }
+    if (fifo_.size() >= max_queued_) {
+        stats_.backpressure_drops++;
+        return PretranslateEnqueueRc::Full;
+    }
+
+    Job job;
+    job.key_hex = key_hex;
+    job.state = PretranslateState::Queued;
+    job.payload = std::move(payload);
+    table_.emplace(key_hex, std::move(job));
+    fifo_.push_back(key_hex);
+    stats_.enqueued++;
+    work_cv_.notify_one();
+    return PretranslateEnqueueRc::Ok;
+}
+
+PretranslateFgRc NativePretranslatePool::acquire_foreground(const Sha256Digest &key,
+                                                            const std::vector<uint8_t> &fallback_payload,
+                                                            int &out_work_rc,
+                                                            std::string &out_error) {
+    out_work_rc = 0;
+    out_error.clear();
+
+    ScopedForegroundPreempt preempt(this);
+    const std::string key_hex = Sha256::to_hex(key);
+
+    std::vector<uint8_t> work_payload;
+    PretranslateFgRc result_kind = PretranslateFgRc::Miss;
+
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!initialized_ || stopping_)
+            return PretranslateFgRc::Miss;
+
+        auto it = table_.find(key_hex);
+        if (it != table_.end()) {
+            if (it->second.state == PretranslateState::Done) {
+                out_work_rc = it->second.rc;
+                out_error = it->second.error;
+                stats_.fg_hits++;
+                return PretranslateFgRc::Hit;
+            }
+            if (it->second.state == PretranslateState::Running) {
+                stats_.fg_joins++;
+                state_cv_.wait(lock, [&] {
+                    auto cur = table_.find(key_hex);
+                    return stopping_ || cur == table_.end() ||
+                           cur->second.state == PretranslateState::Done;
+                });
+                auto cur = table_.find(key_hex);
+                if (cur != table_.end() && cur->second.state == PretranslateState::Done) {
+                    out_work_rc = cur->second.rc;
+                    out_error = cur->second.error;
+                    return PretranslateFgRc::Joined;
+                }
+                return PretranslateFgRc::Miss;
+            }
+            /* State == Queued: steal immediately on foreground with zero wait. */
+            it->second.state = PretranslateState::Running;
+            work_payload = std::move(it->second.payload);
+            stats_.fg_steals++;
+            result_kind = PretranslateFgRc::Stolen;
+        } else {
+            Job job;
+            job.key_hex = key_hex;
+            job.state = PretranslateState::Running;
+            table_.emplace(key_hex, std::move(job));
+            work_payload = fallback_payload;
+            stats_.fg_translated++;
+            result_kind = PretranslateFgRc::Translated;
+        }
+    }
+
+    std::string err;
+    const int rc = work_fn_(key_hex, work_payload, err);
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = table_.find(key_hex);
+        if (it != table_.end()) {
+            it->second.state = PretranslateState::Done;
+            it->second.rc = rc;
+            it->second.error = err;
+            it->second.payload.clear();
+        }
+    }
+    state_cv_.notify_all();
+
+    out_work_rc = rc;
+    out_error = std::move(err);
+    return result_kind;
+}
+
+void NativePretranslatePool::worker_loop() {
+    while (true) {
+        std::string key_hex;
+        std::vector<uint8_t> payload;
+
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            while (!stopping_) {
+                if (fifo_.empty()) {
+                    work_cv_.wait(lock);
+                    continue;
+                }
+                if (fg_active_.load(std::memory_order_acquire) > 0u) {
+                    /* Yield CPU to active foreground compilations until fg_active_ == 0. */
+                    stats_.fg_preempt_pauses++;
+                    work_cv_.wait(lock, [&] {
+                        return stopping_ || fg_active_.load(std::memory_order_acquire) == 0u;
+                    });
+                    continue;
+                }
+
+                key_hex = std::move(fifo_.front());
+                fifo_.pop_front();
+                auto it = table_.find(key_hex);
+                if (it == table_.end() || it->second.state != PretranslateState::Queued) {
+                    key_hex.clear();
+                    continue; /* Already stolen or completed by foreground. */
+                }
+                it->second.state = PretranslateState::Running;
+                payload = std::move(it->second.payload);
+                ++running_bg_;
+                break;
+            }
+            if (stopping_)
+                return;
+        }
+
+        std::string err;
+        const int rc = work_fn_(key_hex, payload, err);
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = table_.find(key_hex);
+            if (it != table_.end()) {
+                it->second.state = PretranslateState::Done;
+                it->second.rc = rc;
+                it->second.error = std::move(err);
+                it->second.payload.clear();
+            }
+            stats_.bg_completed++;
+            --running_bg_;
+        }
+        state_cv_.notify_all();
+    }
+}
+
+void NativePretranslatePool::wait_idle() {
+    std::unique_lock<std::mutex> lock(mu_);
+    state_cv_.wait(lock, [&] {
+        if (stopping_)
+            return true;
+        if (running_bg_ > 0u)
+            return false;
+        for (const auto &k : fifo_) {
+            auto it = table_.find(k);
+            if (it != table_.end() && it->second.state == PretranslateState::Queued)
+                return false;
+        }
+        return true;
+    });
+}
+
+PretranslateStats NativePretranslatePool::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stats_;
+}
+
+} // namespace gm::native
