@@ -79,28 +79,32 @@ constexpr bool is_known_ta_type(TaFwType t) {
 
 // ---- AMD HDCP & DTM TA Command IDs (ta_hdcp_if.h / ta_dtm_if.h) ----
 
+// Upstream Linux drivers/gpu/drm/amd/display/modules/hdcp/hdcp_psp.h enum ta_hdcp_command
 namespace TaHdcpCmd {
-    constexpr uint32_t Initialize                      = 0x00000001u;
-    constexpr uint32_t Hdcp1CreateSession              = 0x00000002u;
-    constexpr uint32_t Hdcp1DestroySession             = 0x00000003u;
-    constexpr uint32_t Hdcp1FirstPartAuth              = 0x00000004u;
-    constexpr uint32_t Hdcp1SecondPartAuth             = 0x00000005u;
-    constexpr uint32_t Hdcp1EnableEncryption           = 0x00000006u;
-    constexpr uint32_t Hdcp1EnableDpStreamEncryption   = 0x00000007u;
-    constexpr uint32_t Hdcp1GetEncryptionStatus        = 0x00000008u;
+    constexpr uint32_t Initialize                      = 0x00000000u;
+    constexpr uint32_t Hdcp1CreateSession              = 0x00000001u;
+    constexpr uint32_t Hdcp1DestroySession             = 0x00000002u;
+    constexpr uint32_t Hdcp1FirstPartAuth              = 0x00000003u;
+    constexpr uint32_t Hdcp1SecondPartAuth             = 0x00000004u;
+    constexpr uint32_t Hdcp1EnableEncryption           = 0x00000005u;
+    constexpr uint32_t Hdcp1EnableDpStreamEncryption   = 0x00000006u;
+    constexpr uint32_t Hdcp1GetEncryptionStatus        = 0x00000007u;
     constexpr uint32_t Hdcp2DestroySession             = 0x00000009u;
-    constexpr uint32_t Hdcp2SetEncryption              = 0x0000000Au;
-    constexpr uint32_t Hdcp2GetEncryptionStatus        = 0x0000000Bu;
-    constexpr uint32_t Hdcp2CreateSessionV2            = 0x0000000Cu;
-    constexpr uint32_t Hdcp2PrepareProcessAuthMsgV2    = 0x0000000Du;
-    constexpr uint32_t Hdcp2EnableDpStreamEncryption   = 0x0000000Eu;
-    constexpr uint32_t HdcpDestroyAllSessions          = 0x0000000Fu;
+    constexpr uint32_t Hdcp2SetEncryption              = 0x0000000Bu;
+    constexpr uint32_t Hdcp2GetEncryptionStatus        = 0x0000000Cu;
+    constexpr uint32_t Hdcp2CreateSessionV2            = 0x0000000Eu;
+    constexpr uint32_t Hdcp2PrepareProcessAuthMsgV2    = 0x0000000Fu;
+    constexpr uint32_t Hdcp2EnableDpStreamEncryption   = 0x00000010u;
+    constexpr uint32_t HdcpDestroyAllSessions          = 0x00000011u;
+    constexpr uint32_t HdcpSetSrm                      = 0x00000012u;
+    constexpr uint32_t HdcpGetSrm                      = 0x00000013u;
 }
 
+// Upstream Linux drivers/gpu/drm/amd/display/modules/hdcp/hdcp_psp.h enum ta_dtm_command
 namespace TaDtmCmd {
-    constexpr uint32_t TopologyUpdateV2 = 0x00000001u;
-    constexpr uint32_t TopologyAssrEn   = 0x00000002u;
-    constexpr uint32_t TopologyUpdateV3 = 0x00000003u;
+    constexpr uint32_t TopologyUpdateV2 = 0x00000002u;
+    constexpr uint32_t TopologyAssrEn   = 0x00000003u;
+    constexpr uint32_t TopologyUpdateV3 = 0x00000004u;
 }
 
 // ---- Pure Status Codes ----
@@ -546,7 +550,7 @@ inline TaStatus build_invoke_ta_cmd(uint32_t session_id, uint32_t ta_cmd_id,
     if (session_id == 0u || session_id == 0xFFFFFFFFu) {
         return TaStatus::InvalidSessionId;
     }
-    if (ta_cmd_id == 0u) {
+    if (ta_cmd_id == 0xFFFFFFFFu) {
         return TaStatus::InvalidArg;
     }
     if (num_descs > kPspGfxMaxBufDescs) {

@@ -1003,6 +1003,9 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         queued = [_cb rdna4QueuePM4IB:_pm4Enc.buf length:_pm4Enc.len_dw
                                  hwIp:RDNA4N_HW_IP_COMPUTE ctxId:RDNA4R.pm4CtxId isKgq:NO];
     }
+    if (!queued && _cb && _pm4Enc.len_dw > 0u) {
+        [_cb rdna4Fail:rdna4_err(52, @"native PM4 compute segment enqueue failed")];
+    }
     gm_pm4_compute_encoder_destroy(&_pm4Enc);
     _pm4Active = NO;
     return queued;
@@ -1445,6 +1448,8 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
      * fails closed silently back to Modern RADV). */
     if (!_pm4Fallback && RDNA4R.hotpathRouter.pm4_compute_enabled &&
         RDNA4R.hotpathRouter.dedicated_compute_queue_ok &&
+        _cb->_eventSegments.count == 0u &&
+        (![_cb rdna4CurrentSegmentIsCompute] || _cb->_core.segment_work_mask == 0u) &&
         !_cb->_core.uses_indirect_argbuf_or_rt &&
         _cb->_core.ext_wait_count == 0u &&
         [realPso rdna4IsV4] && !realPso->_icb && !realPso->_tracePipeline &&
@@ -2514,6 +2519,10 @@ static void gm_fill_pm4_buf_tex_desc(gm_pm4_blit_tex_dir_t dir,
 
 - (BOOL)rdna4EnsurePM4BlitActive {
     if (_pm4BlitActive) return YES;
+    if (!_cb || _cb->_eventSegments.count > 0u ||
+        ([_cb rdna4CurrentSegmentIsCompute] && _cb->_core.segment_work_mask != 0u)) {
+        return NO;
+    }
     if (gm_pm4_blit_encoder_init_growable(&_pm4BlitEnc,
                                           RDNA4R.hotpathRouter.gc_version,
                                           GM_PM4_BLIT_QUEUE_COMPUTE,

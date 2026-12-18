@@ -260,6 +260,8 @@ private:
     bool          fDtmTaLoaded       = false;
     bool          fHdcpTaLoaded      = false;
     bool          fShmemAllocated    = false;
+    uint32_t      fTaInitFailCount   = 0u;
+    static constexpr uint32_t kMaxTaInitFailures = 3u;
 
     uint64_t      fDtmShmemMc        = 0ull;
     uint64_t      fDtmShmemVramOff   = 0ull;

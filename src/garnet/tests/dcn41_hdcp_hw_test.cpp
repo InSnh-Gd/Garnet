@@ -867,6 +867,39 @@ void test_hdcp_limit_attribute_and_type1() {
     CHECK(garnetaccel::fb_attr_forwards_to_nub(garnetaccel::kFbAttrHdcpState));
 }
 
+void test_ta_init_failure_backoff_and_abi_offsets() {
+    // Upstream Linux drivers/gpu/drm/amd/display/modules/hdcp/hdcp_psp.h ABI invariants.
+    CHECK(TaHdcpCmd::Initialize == 0u);
+    CHECK(TaHdcpCmd::Hdcp1CreateSession == 1u);
+    CHECK(TaHdcpCmd::Hdcp2CreateSessionV2 == 14u);
+    CHECK(TaDtmCmd::TopologyUpdateV2 == 2u);
+    CHECK(TaDtmCmd::TopologyAssrEn == 3u);
+    CHECK(TaDtmCmd::TopologyUpdateV3 == 4u);
+    CHECK(TaDtmDioOutputType::Direct == 1u);
+    CHECK(TaDtmHdcpMaxVer::Hdcp23 == 23u);
+    CHECK(offsetof(TaHdcpSharedMemory, out_msg) == 5136u);
+
+    TestHarness &h = harness();
+    MockHwEnv &env = h.env;
+    DisplayHdcpController &ctrl = h.ctrl;
+    env.failInitialize = true;
+    ctrl.bindHead(0u, makeDpBinding(0u), true);
+
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        CHECK(!ctrl.authenticateHead(0u));
+    }
+    // Latch stops spinning PSP load/unload after 3 consecutive TA INITIALIZE failures.
+    CHECK(env.dtmLoadCalls == 3u && env.hdcpLoadCalls == 3u);
+    CHECK(!env.dtmLoaded && !env.hdcpLoaded);
+
+    // S3 resume clears the failure latch so recovery works on fresh PSP state.
+    env.failInitialize = false;
+    ctrl.onS3Suspend();
+    ctrl.onS3Resume();
+    CHECK(ctrl.authenticateHead(0u));
+    CHECK(ctrl.getHdcpStateAttr(0u).value == 2u);
+}
+
 void test_multi_head_independent_sessions() {
     TestHarness &h = harness();
     DisplayHdcpController &ctrl = h.ctrl;
@@ -903,6 +936,7 @@ int main() {
         { "lifecycle_teardown_and_s3_unload_order", test_lifecycle_teardown_and_s3_unload_order },
         { "kill_switch_garnet_hdcp_0",           test_kill_switch_garnet_hdcp_0 },
         { "hdcp_limit_attribute_and_type1",      test_hdcp_limit_attribute_and_type1 },
+        { "ta_init_failure_backoff_and_abi_offsets", test_ta_init_failure_backoff_and_abi_offsets },
         { "multi_head_independent_sessions",     test_multi_head_independent_sessions },
     };
 

@@ -402,6 +402,7 @@ bool DisplayHdcpController::pspTaReadyLocked() const {
 bool DisplayHdcpController::ensureTasLoadedLocked() {
     if (!fBootPolicyEnabled || fSuspended || fShuttingDown) return false;
     if (pspTaReadyLocked()) return true;
+    if (fTaInitFailCount >= kMaxTaInitFailures) return false;
 
     // Reset cached flags before a fresh load attempt so partial states never masquerade as ready.
     fDtmTaLoaded  = false;
@@ -437,9 +438,11 @@ bool DisplayHdcpController::ensureTasLoadedLocked() {
         hdcp_hw::fill_hdcp_initialize(fHdcpScratch);
         if (!invokeHdcpCmdLocked(amdgpu::psp_ta::TaHdcpCmd::Initialize) ||
             !hdcp_hw::validate_hdcp_status(fHdcpScratch)) {
+            ++fTaInitFailCount;
             unloadTasLocked(/*invokeDestroyAll=*/false);
             return false;
         }
+        fTaInitFailCount = 0u;
         return pspTaReadyLocked();
     }
 
@@ -492,11 +495,13 @@ bool DisplayHdcpController::ensureTasLoadedLocked() {
     hdcp_hw::fill_hdcp_initialize(fHdcpScratch);
     if (!invokeHdcpCmdLocked(amdgpu::psp_ta::TaHdcpCmd::Initialize) ||
         !hdcp_hw::validate_hdcp_status(fHdcpScratch)) {
-        RDNA4LOG("hdcp: PSP HDCP TA INITIALIZE failed (status=0x%x) — unloading TAs",
-                 fHdcpScratch.hdcp_status);
+        ++fTaInitFailCount;
+        RDNA4LOG("hdcp: PSP HDCP TA INITIALIZE failed (status=0x%x attempt=%u/%u) — unloading TAs",
+                 fHdcpScratch.hdcp_status, fTaInitFailCount, kMaxTaInitFailures);
         unloadTasLocked(/*invokeDestroyAll=*/false);
         return false;
     }
+    fTaInitFailCount = 0u;
     RDNA4LOG("hdcp: PSP DTM + HDCP TAs loaded and initialized");
     return pspTaReadyLocked();
 #else
@@ -1138,6 +1143,7 @@ void DisplayHdcpController::setBootPolicy(bool argPresent, uint32_t argValue) {
     lock();
     const bool enabled = rdna4hdcp::boot_arg_enabled(argPresent, argValue);
     fBootPolicyEnabled = enabled;
+    fTaInitFailCount   = 0u;
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         HeadSlot &slot = fHeads[h];
         hdcp_hw::apply_hdcp_limit_mask(slot.limitMask, fBootPolicyEnabled, slot.session.policy);
@@ -1603,9 +1609,10 @@ void DisplayHdcpController::onS3Suspend() {
 
 void DisplayHdcpController::onS3Resume() {
     lock();
-    fSuspended    = false;
-    fHdcpTaLoaded = false;
-    fDtmTaLoaded  = false;
+    fSuspended       = false;
+    fHdcpTaLoaded    = false;
+    fDtmTaLoaded     = false;
+    fTaInitFailCount = 0u;
     zeroAllShmemLocked();
     for (uint32_t h = 0u; h < hdcp_hw::kMaxHeads; ++h) {
         HeadSlot &slot = fHeads[h];

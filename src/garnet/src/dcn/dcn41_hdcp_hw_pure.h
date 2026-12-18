@@ -49,17 +49,18 @@ namespace TaDtmEncoderType {
 }
 
 namespace TaDtmDioOutputType {
-    constexpr uint32_t Direct = 0u;
-    constexpr uint32_t Dpia   = 1u;
+    constexpr uint32_t Invalid = 0u;
+    constexpr uint32_t Direct  = 1u;
+    constexpr uint32_t Dpia    = 2u;
 }
 
 namespace TaDtmHdcpMaxVer {
     constexpr uint32_t None   = 0u;
-    constexpr uint32_t Hdcp1x = 1u;
-    constexpr uint32_t Hdcp20 = 2u;
-    constexpr uint32_t Hdcp21 = 3u;
-    constexpr uint32_t Hdcp22 = 4u;
-    constexpr uint32_t Hdcp23 = 5u;
+    constexpr uint32_t Hdcp1x = 10u;
+    constexpr uint32_t Hdcp20 = 20u;
+    constexpr uint32_t Hdcp21 = 21u;
+    constexpr uint32_t Hdcp22 = 22u;
+    constexpr uint32_t Hdcp23 = 23u;
 }
 
 struct TaDtmTopologyUpdateV2 {
@@ -91,17 +92,20 @@ struct TaDtmTopologyUpdateV3 {
     uint32_t link_hdcp_cap;
     uint32_t dio_output_type;
     uint32_t dio_output_id;
-    uint32_t rfe_index;
+};
+
+struct TaDtmTopologyAssrEnable {
+    uint32_t display_topology_dig_be_index;
 };
 
 union TaDtmCmdInput {
-    TaDtmTopologyUpdateV2 topology_update_v2;
-    TaDtmTopologyUpdateV3 topology_update_v3;
-    uint32_t              raw[64];
+    TaDtmTopologyUpdateV2   topology_update_v2;
+    TaDtmTopologyAssrEnable topology_assr_enable;
+    TaDtmTopologyUpdateV3   topology_update_v3;
 };
 
 union TaDtmCmdOutput {
-    uint32_t reserved[16];
+    uint32_t reserved;
 };
 
 struct TaDtmSharedMemory {
@@ -112,6 +116,8 @@ struct TaDtmSharedMemory {
     TaDtmCmdInput  dtm_in_message;
     TaDtmCmdOutput dtm_out_message;
 };
+static_assert(offsetof(TaDtmSharedMemory, dtm_out_message) == 76u,
+              "TaDtmSharedMemory layout must match upstream Linux ta_dtm_shared_memory");
 static_assert(sizeof(TaDtmSharedMemory) <= amdgpu::psp_ta::kTaDtmSharedMemBytes,
               "TaDtmSharedMemory must fit inside 16 KiB PSP DTM shared buffer");
 
@@ -144,11 +150,19 @@ enum class TaHdcpAuthStatus : uint32_t {
 
 enum class TaHdcp2Version : uint32_t {
     Unknown = 0u,
-    Ver20   = 1u,
-    Ver21   = 2u,
-    Ver22   = 3u,
-    Ver23   = 4u,
+    Ver20   = 20u,
+    Ver21   = 21u,
+    Ver22   = 22u,
+    Ver23   = 23u,
 };
+
+namespace TaHdcp2ContentTypeNeg {
+    constexpr uint32_t ForceType0   = 1u;
+    constexpr uint32_t ForceType1   = 2u;
+    constexpr uint32_t MaxSupported = 3u;
+}
+
+constexpr uint32_t kPspHdcpSrmFirstGenMaxSize = 5120u;
 
 namespace TaHdcp2MsgId {
     constexpr uint32_t NullMessage            = 1u;
@@ -260,8 +274,7 @@ struct TaHdcp1GetEncryptionStatusOutput {
 
 struct TaHdcp2CreateSessionInputV2 {
     uint32_t display_handle;
-    uint32_t hdcp2_version;
-    uint32_t adjust;
+    uint32_t negotiate_content_type;
 };
 
 struct TaHdcp2CreateSessionOutputV2 {
@@ -286,6 +299,7 @@ struct TaHdcp2GetEncryptionStatusInput {
 };
 
 struct TaHdcp2GetEncryptionStatusOutput {
+    uint32_t hdcp2_type;
     uint32_t protection_level;
 };
 
@@ -313,21 +327,43 @@ struct TaHdcp2ProcessPrepareInputV2 {
 };
 
 struct TaHdcp2ProcessAuthMsgOutputV2 {
+    uint32_t hdcp_version;
+    uint32_t is_km_stored;
+    uint32_t is_locality_precompute_support;
+    uint32_t is_repeater;
     uint32_t msg1_status;
     uint32_t msg2_status;
     uint32_t msg3_status;
 };
 
 struct TaHdcp2PrepareAuthMsgOutputV2 {
-    uint32_t msg1_status;
-    uint32_t msg2_status;
-    uint8_t  prepare_message[kTaHdcp2TxBufMaxSize];
+    uint32_t       msg1_status;
+    uint32_t       msg2_status;
+    TaHdcp2MsgDesc msg1_desc;
+    TaHdcp2MsgDesc msg2_desc;
+    uint8_t        prepare_message[kTaHdcp2TxBufMaxSize];
 };
 
 struct TaHdcp2ProcessPrepareOutputV2 {
     uint32_t                      authentication_status;
     TaHdcp2ProcessAuthMsgOutputV2 process;
     TaHdcp2PrepareAuthMsgOutputV2 prepare;
+};
+
+struct TaHdcpSetSrmInput {
+    uint32_t srm_buf_size;
+    uint8_t  srm_buf[kPspHdcpSrmFirstGenMaxSize];
+};
+
+struct TaHdcpSetSrmOutput {
+    uint8_t  valid_signature;
+    uint32_t srm_version;
+};
+
+struct TaHdcpGetSrmOutput {
+    uint32_t srm_version;
+    uint32_t srm_buf_size;
+    uint8_t  srm_buf[kPspHdcpSrmFirstGenMaxSize];
 };
 
 union TaHdcpCmdInput {
@@ -338,12 +374,13 @@ union TaHdcpCmdInput {
     TaHdcp1EnableEncryptionInput         hdcp1_enable_encryption;
     TaHdcp1EnableDpStreamEncryptionInput hdcp1_enable_dp_stream_encryption;
     TaHdcp1GetEncryptionStatusInput      hdcp1_get_encryption_status;
-    TaHdcp2CreateSessionInputV2          hdcp2_create_session_v2;
     TaHdcp2DestroySessionInput           hdcp2_destroy_session;
-    TaHdcp2ProcessPrepareInputV2         hdcp2_prepare_process_authentication_message_v2;
     TaHdcp2SetEncryptionInput            hdcp2_set_encryption;
-    TaHdcp2EnableDpStreamEncryptionInput hdcp2_enable_dp_stream_encryption;
     TaHdcp2GetEncryptionStatusInput      hdcp2_get_encryption_status;
+    TaHdcp2CreateSessionInputV2          hdcp2_create_session_v2;
+    TaHdcp2ProcessPrepareInputV2         hdcp2_prepare_process_authentication_message_v2;
+    TaHdcp2EnableDpStreamEncryptionInput hdcp2_enable_dp_stream_encryption;
+    TaHdcpSetSrmInput                    hdcp_set_srm;
 };
 
 union TaHdcpCmdOutput {
@@ -351,9 +388,11 @@ union TaHdcpCmdOutput {
     TaHdcp1FirstPartAuthOutput       hdcp1_first_part_authentication;
     TaHdcp1SecondPartAuthOutput      hdcp1_second_part_authentication;
     TaHdcp1GetEncryptionStatusOutput hdcp1_get_encryption_status;
+    TaHdcp2GetEncryptionStatusOutput hdcp2_get_encryption_status;
     TaHdcp2CreateSessionOutputV2     hdcp2_create_session_v2;
     TaHdcp2ProcessPrepareOutputV2    hdcp2_prepare_process_authentication_message_v2;
-    TaHdcp2GetEncryptionStatusOutput hdcp2_get_encryption_status;
+    TaHdcpSetSrmOutput               hdcp_set_srm;
+    TaHdcpGetSrmOutput               hdcp_get_srm;
 };
 
 struct TaHdcpSharedMemory {
@@ -363,6 +402,12 @@ struct TaHdcpSharedMemory {
     TaHdcpCmdInput  in_msg;
     TaHdcpCmdOutput out_msg;
 };
+static_assert(offsetof(TaHdcpSharedMemory, hdcp_status) == 4u,
+              "TaHdcpSharedMemory hdcp_status offset must match upstream hdcp_psp.h");
+static_assert(offsetof(TaHdcpSharedMemory, in_msg) == 12u,
+              "TaHdcpSharedMemory in_msg offset must match upstream hdcp_psp.h");
+static_assert(offsetof(TaHdcpSharedMemory, out_msg) == 5136u,
+              "TaHdcpSharedMemory out_msg offset must match upstream hdcp_psp.h (12 + 5124)");
 static_assert(sizeof(TaHdcpSharedMemory) <= amdgpu::psp_ta::kTaHdcpSharedMemBytes,
               "TaHdcpSharedMemory must fit inside 16 KiB PSP HDCP shared buffer");
 
@@ -400,7 +445,6 @@ inline void fill_dtm_topology_v3(TaDtmSharedMemory &shm,
     in.link_hdcp_cap              = allowHdcp23 ? 3u : 1u;
     in.dio_output_type            = TaDtmDioOutputType::Direct;
     in.dio_output_id              = binding.link;
-    in.rfe_index                  = binding.dig;
 }
 
 inline void fill_dtm_topology_v2(TaDtmSharedMemory &shm,
@@ -542,9 +586,8 @@ inline bool parse_hdcp1_encryption_active(const TaHdcpSharedMemory &shm) {
 inline void fill_hdcp2_create_session_v2(TaHdcpSharedMemory &shm, uint32_t displayId) {
     secure_zero(&shm, sizeof(shm));
     shm.cmd_id = amdgpu::psp_ta::TaHdcpCmd::Hdcp2CreateSessionV2;
-    shm.in_msg.hdcp2_create_session_v2.display_handle = displayId;
-    shm.in_msg.hdcp2_create_session_v2.hdcp2_version  = static_cast<uint32_t>(TaHdcp2Version::Ver23);
-    shm.in_msg.hdcp2_create_session_v2.adjust         = 0u;
+    shm.in_msg.hdcp2_create_session_v2.display_handle         = displayId;
+    shm.in_msg.hdcp2_create_session_v2.negotiate_content_type = TaHdcp2ContentTypeNeg::MaxSupported;
 }
 
 inline bool parse_hdcp2_create_session_v2(const TaHdcpSharedMemory &shm, uint32_t *outHandle) {

@@ -847,9 +847,28 @@ static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
 
 - (BOOL)rdna4QueuePM4IB:(const uint32_t *)ibDw length:(uint32_t)lenDw
                    hwIp:(uint32_t)hwIp ctxId:(uint32_t)ctxId isKgq:(BOOL)isKgq {
-    if (!ibDw || lenDw == 0u || _encErr) return NO;
-    [self rdna4EnsureGfxSegment];
-    if (_encErr || _eventSegments.count > 0u) return NO;
+    if (!ibDw || lenDw == 0u || _encErr || _eventSegments.count > 0u) return NO;
+    /* A fresh compute/blit CB on the async compute queue sets _hasWork=YES before encoding any
+     * RADV Vulkan commands. Never call rdna4EnsureGfxSegment there: it would see !_hasWork==false,
+     * convert the empty compute _vk into _eventSegments (dropping the PM4 IB), and pollute _q with
+     * rdna4MarkQueueUsedGfx. Discard an empty compute _vk cleanly instead; refuse only if RADV
+     * compute work was already recorded into _vk (callers guard before encoding PM4). */
+    if (_core.uses_compute_queue) {
+        if (_core.segment_work_mask != 0u) return NO;
+        if (_vk != VK_NULL_HANDLE) {
+            if (_recording && RDNA4R.ok && RDNA4R.coreDev.vk.end_command_buffer) {
+                (void)RDNA4R.coreDev.vk.end_command_buffer(_vk);
+            }
+            if (_q) [_q rdna4FreeCmd:_vk pool:_pool];
+            _vk = VK_NULL_HANDLE;
+            _pool = VK_NULL_HANDLE;
+            _core.vk_cmd = VK_NULL_HANDLE;
+            _recording = NO;
+            _ended = NO;
+            _dbRingsBound = NO;
+        }
+        _core.uses_compute_queue = false;
+    }
     /* If prior RADV commands were recorded into _vk, close that RADV sub-CB into an
      * ordered segment so [cb commit] executes RADV -> wait -> PM4 -> wait -> RADV strictly
      * in Metal encoder order (and an uncommitted CB executes nothing on the GPU). */

@@ -165,8 +165,12 @@ void test_command_builders_and_alignment() {
           "build_invoke_ta_cmd rejects zero session_id");
     check(build_invoke_ta_cmd(0xFFFFFFFFu, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::InvalidSessionId,
           "build_invoke_ta_cmd rejects 0xFFFFFFFF session_id");
-    check(build_invoke_ta_cmd(0x1001u, 0u, nullptr, 0u, cmd) == TaStatus::InvalidArg,
-          "build_invoke_ta_cmd rejects zero ta_cmd_id");
+    check(build_invoke_ta_cmd(0x1001u, TaHdcpCmd::Initialize, nullptr, 0u, cmd) == TaStatus::Ok &&
+          cmd.hdr.cmd_id == kGfxCmdIdInvokeCmd &&
+          cmd.cmd.invoke_cmd.ta_cmd_id == 0u,
+          "build_invoke_ta_cmd accepts TaHdcpCmd::Initialize (ta_cmd_id=0)");
+    check(build_invoke_ta_cmd(0x1001u, 0xFFFFFFFFu, nullptr, 0u, cmd) == TaStatus::InvalidArg,
+          "build_invoke_ta_cmd rejects 0xFFFFFFFF sentinel ta_cmd_id");
     check(build_invoke_ta_cmd(0x1001u, TaHdcpCmd::Initialize, descs, 5u, cmd) == TaStatus::TooManyDescs,
           "build_invoke_ta_cmd rejects > 4 buffer descriptors");
     check(build_invoke_ta_cmd(0x1001u, TaHdcpCmd::Initialize, nullptr, 1u, cmd) == TaStatus::InvalidArg,
