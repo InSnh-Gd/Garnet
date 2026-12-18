@@ -389,18 +389,31 @@ bool NativeComputeRunner::alloc_buffer(uint64_t size_bytes,
                                        bool prefer_vram,
                                        NativeBuffer &out_buf,
                                        std::string &out_error) {
+    return alloc_buffer_aligned(size_bytes, prefer_vram, kPageBytes, out_buf, out_error);
+}
+
+bool NativeComputeRunner::alloc_buffer_aligned(uint64_t size_bytes,
+                                               bool prefer_vram,
+                                               uint64_t alignment,
+                                               NativeBuffer &out_buf,
+                                               std::string &out_error) {
     if (!initialized_) {
         out_error = "runner is not initialized";
+        return false;
+    }
+    const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
+    if ((eff_align & (eff_align - 1ull)) != 0ull) {
+        out_error = "buffer alignment must be a power of two";
         return false;
     }
     const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
     const uint64_t vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
-    if (!alloc_internal_bo(size_bytes, heap, vm_flags, kPageBytes, true, out_buf, out_error)) {
+    if (!alloc_internal_bo(size_bytes, heap, vm_flags, eff_align, true, out_buf, out_error)) {
         if (prefer_vram) {
             /* Fall back cleanly to GTT if visible VRAM window is exhausted. */
             return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                                     kPageBytes, true, out_buf, out_error);
+                                     eff_align, true, out_buf, out_error);
         }
         return false;
     }
@@ -432,16 +445,28 @@ bool NativeComputeRunner::alloc_exec_buffer(uint64_t size_bytes,
 bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
                                                NativeBuffer &out_buf,
                                                std::string &out_error) {
+    return alloc_private_buffer_aligned(size_bytes, kPageBytes, out_buf, out_error);
+}
+
+bool NativeComputeRunner::alloc_private_buffer_aligned(uint64_t size_bytes,
+                                                       uint64_t alignment,
+                                                       NativeBuffer &out_buf,
+                                                       std::string &out_error) {
     if (!initialized_) {
         out_error = "runner is not initialized";
+        return false;
+    }
+    const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
+    if ((eff_align & (eff_align - 1ull)) != 0ull) {
+        out_error = "private buffer alignment must be a power of two";
         return false;
     }
     const uint64_t vm_flags =
         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
     if (!alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
-                           kPageBytes, false, out_buf, out_error)) {
+                           eff_align, false, out_buf, out_error)) {
         return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
-                                 kPageBytes, false, out_buf, out_error);
+                                 eff_align, false, out_buf, out_error);
     }
     return true;
 }

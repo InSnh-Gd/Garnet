@@ -334,11 +334,15 @@ int main(int argc, char **argv) {
         const uint64_t unsup0 = [dev unsupportedSelectorCalls];
         id icb = [dev newIndirectCommandBufferWithDescriptor:(id)[NSObject new] maxCommandCount:1 options:0];
         id as = [dev newAccelerationStructureWithDescriptor:(id)[NSObject new]];
-        NSError *srcErr = nil;
-        id srcLib = [dev newLibraryWithSource:@"kernel void k(){}" options:nil error:&srcErr];
         const uint64_t unsup1 = [dev unsupportedSelectorCalls];
-        if (icb || as || srcLib || (unsup1 - unsup0) != 3ull) {
+        if (icb || as || (unsup1 - unsup0) != 2ull) {
             return fail("still-unsupported selectors must fail closed");
+        }
+        /* Implemented runtime MSL compiler must fail closed on invalid syntax. */
+        NSError *srcErr = nil;
+        id badSrcLib = [dev newLibraryWithSource:@"kernel void broken( {" options:nil error:&srcErr];
+        if (badSrcLib || !srcErr) {
+            return fail("invalid MSL source must fail closed with non-nil NSError");
         }
         if ([dev newTextureWithDescriptor:(id)[NSObject new]] != nil) {
             return fail("invalid texture descriptor must return nil");

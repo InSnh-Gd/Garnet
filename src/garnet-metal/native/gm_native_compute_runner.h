@@ -163,10 +163,14 @@ public:
 
     /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT) with normal cached MTYPE_NC. */
     bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
+    bool alloc_buffer_aligned(uint64_t size_bytes, bool prefer_vram, uint64_t alignment,
+                              NativeBuffer &out_buf, std::string &out_error);
     /* Allocate a CPU-accessible EXECUTABLE GPU buffer (MTYPE_UC) for GPU-written PM4 IBs (e.g. ICB). */
     bool alloc_exec_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
     /* Allocate a GPU-private VRAM buffer (no CPU mapping) matching MTLResourceStorageModePrivate. */
     bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error);
+    bool alloc_private_buffer_aligned(uint64_t size_bytes, uint64_t alignment,
+                                      NativeBuffer &out_buf, std::string &out_error);
     void free_buffer(NativeBuffer &buf);
 
     /* Upload a precompiled GFX12 ACO shader binary directly into the executable VRAM code heap. */

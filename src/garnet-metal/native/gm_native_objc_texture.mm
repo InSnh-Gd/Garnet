@@ -265,11 +265,16 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
             }
             return nil;
         }
+        const uint64_t texAlign =
+            _surfaceLayout.valid
+                ? std::max<uint64_t>(_surfaceLayout.alignment,
+                                     _surfaceLayout.is_linear ? 4096ull : 65536ull)
+                : (_desc.prefer_linear ? 4096ull : 65536ull);
         bool ok = false;
         if (isPrivate) {
-            ok = core->runner->alloc_private_buffer(allocBytes, _bo, err);
+            ok = core->runner->alloc_private_buffer_aligned(allocBytes, texAlign, _bo, err);
         } else {
-            ok = core->runner->alloc_buffer(allocBytes, preferVram, _bo, err);
+            ok = core->runner->alloc_buffer_aligned(allocBytes, preferVram, texAlign, _bo, err);
         }
         if (!ok) {
             if (_iosurface) {

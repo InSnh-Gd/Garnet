@@ -436,11 +436,15 @@ int main(int argc, char **argv) {
         const uint64_t unsupBefore = [dev unsupportedSelectorCalls];
         id badIcb = [dev newIndirectCommandBufferWithDescriptor:(id)[NSObject new] maxCommandCount:1 options:0];
         id badAs = [dev newAccelerationStructureWithDescriptor:(id)[NSObject new]];
-        err = nil;
-        id badSrcLib = [dev newLibraryWithSource:@"kernel void k(){}" options:nil error:&err];
         const uint64_t unsupAfter = [dev unsupportedSelectorCalls];
-        if (badIcb || badAs || badSrcLib || !err || (unsupAfter - unsupBefore) != 3ull) {
+        if (badIcb || badAs || (unsupAfter - unsupBefore) != 2ull) {
             return fail("unsupported selector fail-closed/telemetry check failed");
+        }
+        /* Implemented runtime MSL compiler must fail closed on invalid syntax. */
+        err = nil;
+        id badSrcLib = [dev newLibraryWithSource:@"kernel void broken( {" options:nil error:&err];
+        if (badSrcLib || !err) {
+            return fail("invalid MSL source must fail closed with non-nil NSError");
         }
         /* Implemented heap factory must reject invalid descriptor classes cleanly. */
         if ([dev newHeapWithDescriptor:(id)[NSObject new]] != nil) {
