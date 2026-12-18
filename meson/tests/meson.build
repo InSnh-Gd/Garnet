@@ -784,6 +784,22 @@ native_m5_objc_state_test = executable(
 )
 test('native-m5-objc-state', native_m5_objc_state_test, suite: ['host', 'metal', 'native'])
 
+native_runner_shutdown_test = executable(
+  'garnet-native-runner-shutdown-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_runner_shutdown.cpp',
+    '../../src/garnet-metal/native/gm_native_compute_runner.cpp',
+    '../../src/garnet-metal/native/gm_native_gfx_runner.cpp',
+  ),
+  include_directories: [
+    inc_garnet_metal,
+    include_directories('../../src/garnet-metal/tests/runner_shutdown_stubs'),
+  ],
+  cpp_args: garnet_host_test_cpp_args + ['-DHAVE_AMDGPU_DARWIN=1'],
+  link_args: garnet_host_test_link_args,
+)
+test('native-runner-shutdown', native_runner_shutdown_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',

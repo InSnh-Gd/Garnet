@@ -112,6 +112,7 @@ struct NativeComputeRunner::Impl {
     uint32_t drm_minor = 0;
     uint32_t ctx_id = 0;
     bool has_ctx = false;
+    bool glsl_types_held = false;
     struct radeon_info rad_info = {};
     nir_shader_compiler_options nir_opts = {};
 };
@@ -254,13 +255,19 @@ bool NativeComputeRunner::init(std::string &out_error) {
         return true;
 
     glsl_type_singleton_init_or_ref();
+    impl_->glsl_types_held = true;
 
+    impl_->drm_dev = nullptr;
     int r = ac_drm_device_initialize(-1, false, &impl_->drm_major, &impl_->drm_minor,
                                      &impl_->drm_dev);
     if (r != 0 || !impl_->drm_dev) {
+        /* Mesa ac_linux_drm.c frees *dev without clearing *dev on failure; never keep or
+         * pass the dangling pointer to ac_drm_device_deinitialize(). */
+        impl_->drm_dev = nullptr;
         char msg[128];
         std::snprintf(msg, sizeof(msg), "ac_drm_device_initialize failed: %d", r);
         out_error = msg;
+        shutdown();
         return false;
     }
 
@@ -359,18 +366,22 @@ void NativeComputeRunner::shutdown() {
     if (impl_) {
         if (impl_->drm_dev && impl_->has_ctx) {
             ac_drm_cs_ctx_free(impl_->drm_dev, impl_->ctx_id);
-            impl_->has_ctx = false;
-            impl_->ctx_id = 0;
         }
+        impl_->has_ctx = false;
+        impl_->ctx_id = 0;
         if (impl_->drm_dev) {
-            ac_drm_device_deinitialize(impl_->drm_dev);
+            ac_drm_device *dev = impl_->drm_dev;
             impl_->drm_dev = nullptr;
+            ac_drm_device_deinitialize(dev);
         }
-    }
-    if (initialized_) {
-        glsl_type_singleton_decref();
+        if (impl_->glsl_types_held) {
+            impl_->glsl_types_held = false;
+            glsl_type_singleton_decref();
+        }
     }
 #endif
+    gpu_profile_ = {};
+    marketing_name_.clear();
     initialized_ = false;
 }
 

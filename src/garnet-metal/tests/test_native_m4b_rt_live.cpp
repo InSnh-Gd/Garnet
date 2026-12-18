@@ -562,6 +562,59 @@ gm_aco_compiled_shader compile_ft_caller(const struct radeon_info &rad_info,
     return res;
 }
 
+/* Compile a standalone GFX12 RT callee matching compile_ft_caller(indirect_large=true). */
+gm_aco_compiled_shader compile_rt_table_callee(const struct radeon_info &rad_info,
+                                               bool is_ift,
+                                               unsigned wave_size) {
+    nir_shader_compiler_options nir_opts = {};
+    ac_nir_set_options(&rad_info.compiler_info, false, &nir_opts);
+    const std::vector<gm_rt_param_spec> payload = {{1u, 32u, false}};
+    const gm_gfx12_rt_callee_abi abi =
+        is_ift ? GM_GFX12_RT_CALLEE_ABI_TRAVERSAL : GM_GFX12_RT_CALLEE_ABI_RT_RECURSIVE;
+    nir_shader *nir = gm_mesa_create_rt_table_callee_nir(
+        &nir_opts, "gm_m4b_rt_callee_live", is_ift, payload, 1u, 32u, abi);
+    if (!nir) {
+        gm_aco_compiled_shader bad{};
+        bad.error = "gm_mesa_create_rt_table_callee_nir returned null";
+        return bad;
+    }
+
+    nir_function_impl *cimpl = nullptr;
+    nir_foreach_function_impl (it, nir) { cimpl = it; break; }
+    nir_builder b = nir_builder_create(cimpl);
+    b.cursor = nir_after_block(nir_start_block(b.impl));
+
+    nir_def *arg_va = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 0u);
+    nir_def *slot = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 1u);
+    nir_def *gid = nir_load_param(&b, ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u);
+
+    /* Guard arg_va != 0 because caller wave EXEC may include invalid/OOB lanes when any_valid=true. */
+    nir_def *zero_bias = nir_imm_int(&b, 0);
+    nir_def *has_arg = nir_ine_imm(&b, arg_va, 0);
+    nir_push_if(&b, has_arg);
+    nir_def *loaded_bias = nir_load_global(
+        &b, 1, 32, arg_va, .access = ACCESS_NON_WRITEABLE, .align_mul = 4u);
+    nir_pop_if(&b, nullptr);
+    nir_def *bias = nir_if_phi(&b, loaded_bias, zero_bias);
+
+    nir_def *ret = nir_iadd(
+        &b,
+        nir_iadd(&b, nir_imul_imm(&b, slot, 1000), nir_imul_imm(&b, gid, 7)),
+        nir_iadd_imm(&b, bias, 0x1337));
+
+    const unsigned ret_idx = ACO_NIR_CALL_SYSTEM_ARG_COUNT + 2u + 1u;
+    gm_mesa_emit_rt_callee_return(&b, ret, ret_idx);
+
+    gm_aco_rt_callee_compile_options copts{};
+    copts.family = rad_info.family;
+    copts.abi = abi;
+    copts.wave_size = wave_size;
+    copts.record_asm = true;
+    gm_aco_compiled_shader res = gm_mesa_compile_rt_callee_nir(nir, &rad_info, copts);
+    ralloc_free(nir);
+    return res;
+}
+
 bool run_m4b_compile_checks(const struct radeon_info &rad_info) {
     std::printf("\n=== M4b OFFLINE NIR/ACO ISA CHECKS (GFX12) ===\n");
     {
@@ -599,6 +652,14 @@ bool run_m4b_compile_checks(const struct radeon_info &rad_info) {
                   "large VFT indirect call emits s_swappc_b64");
         std::printf("M4b_COMPILE_FT_DUAL : PASS | inline_calls=%u indirect_calls=%u s_swappc_b64=1\n",
                     c_inl.rt.indirect_call_count, c_ind.rt.indirect_call_count);
+        ++g_pass;
+        auto c_cal = compile_rt_table_callee(rad_info, false, c_ind.wave_size);
+        M4B_CHECK(c_cal.ok && c_cal.wave_size == c_ind.wave_size &&
+                      has_insn(c_cal.disasm, "s_setpc_b64") && !has_insn(c_cal.disasm, "s_endpgm"),
+                  "standalone RT callee emits s_setpc_b64 (matching caller wave_size, no s_endpgm)");
+        std::printf("M4b_COMPILE_CALLEE  : PASS | w%u vgpr=%u scratch=%u dw=%zu s_setpc_b64=1\n",
+                    c_cal.wave_size, c_cal.config.num_vgprs, c_cal.config.scratch_bytes_per_wave,
+                    c_cal.code.size());
         ++g_pass;
     }
     return true;
@@ -912,6 +973,116 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         }
         runner.free_buffer(bt); runner.free_buffer(bs); runner.free_buffer(bo); runner.free_buffer(bp);
         std::printf("M4b_LIVE_FT_INDIRECT: PASS | umq=1 | slots=16 s_swappc_b64=1 fail_closed_guards=1\n");
+        ++g_pass;
+    }
+
+    /* 3c. Live RX 9060 XT s_swappc_b64 remote jump into a standalone ACO-compiled RT callee
+     * uploaded to an executable GPU VA BO (uniform wave + mixed valid/invalid/OOB wave). */
+    {
+        auto cs_caller = compile_ft_caller(rad, true, false, 16u);
+        M4B_CHECK(cs_caller.ok && has_insn(cs_caller.disasm, "s_swappc_b64"),
+                  "caller emits s_swappc_b64");
+        auto cs_callee = compile_rt_table_callee(rad, false, cs_caller.wave_size);
+        M4B_CHECK(cs_callee.ok && cs_callee.wave_size == cs_caller.wave_size &&
+                      has_insn(cs_callee.disasm, "s_setpc_b64") &&
+                      !has_insn(cs_callee.disasm, "s_endpgm"),
+                  "standalone callee emits s_setpc_b64");
+
+        /* Count s_swappc_b64 occurrences in caller disassembly. */
+        uint32_t swappc_count = 0u;
+        for (size_t pos = 0; (pos = cs_caller.disasm.find("s_swappc_b64", pos)) != std::string::npos;
+             pos += 12u) {
+            ++swappc_count;
+        }
+        M4B_CHECK(swappc_count >= 1u, "caller s_swappc_b64 count >= 1");
+
+        /* Ensure caller's COMPUTE_TMPRING_SIZE covers callee scratch frame if non-zero. */
+        if (cs_callee.config.scratch_bytes_per_wave > 0u) {
+            cs_caller.config.scratch_bytes_per_wave =
+                std::max(cs_caller.config.scratch_bytes_per_wave,
+                         cs_caller.config.scratch_bytes_per_wave +
+                             cs_callee.config.scratch_bytes_per_wave);
+        }
+
+        NativeCompiledKernel k_caller{}, k_callee{};
+        M4B_CHECK(upload_aco_shader(runner, "rt_caller_swappc", cs_caller, k_caller, err),
+                  err.c_str());
+        M4B_CHECK(upload_aco_shader(runner, "rt_callee_standalone", cs_callee, k_callee, err),
+                  err.c_str());
+        M4B_CHECK(k_callee.code_va != 0ull && (k_callee.code_va & 0xFFull) == 0ull &&
+                      (k_callee.code_va >> 48) == 0ull,
+                  "callee GPU VA is canonical and 256B-aligned");
+
+        constexpr uint32_t kSlots = 16u;
+        constexpr uint32_t kN = 8u;
+        constexpr uint32_t kValidSlot = 5u;
+        constexpr uint32_t kBias = 42u;
+        NativeBuffer bt{}, barg{}, bs{}, bo{}, bp{};
+        M4B_CHECK(runner.alloc_buffer(kSlots * 64u, true, bt, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(64u, true, barg, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(kN * 4u, true, bs, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(kN * 4u, true, bo, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(64u, true, bp, err), err.c_str());
+
+        std::memcpy(barg.cpu, &kBias, sizeof(kBias));
+        std::memset(bt.cpu, 0, kSlots * 64u);
+        auto *ent = static_cast<uint8_t *>(bt.cpu);
+        uint32_t valid_flag = 1u;
+        /* Slot 5: REAL standalone callee GPU VA + arg_va + valid flag. */
+        std::memcpy(ent + kValidSlot * 64u + 0u, &k_callee.code_va, 8u);
+        std::memcpy(ent + kValidSlot * 64u + 8u, &barg.gpu_va, 8u);
+        std::memcpy(ent + kValidSlot * 64u + 48u, &valid_flag, 4u);
+        /* Slot 1: unaligned VA; Slot 2: non-canonical VA; Slot 3: sflags=0. */
+        uint64_t bad_align = k_callee.code_va + 4ull;
+        std::memcpy(ent + 1u * 64u + 0u, &bad_align, 8u);
+        std::memcpy(ent + 1u * 64u + 48u, &valid_flag, 4u);
+        uint64_t bad_canon = 0x1234000000000000ull | k_callee.code_va;
+        std::memcpy(ent + 2u * 64u + 0u, &bad_canon, 8u);
+        std::memcpy(ent + 2u * 64u + 48u, &valid_flag, 4u);
+        std::memcpy(ent + 3u * 64u + 0u, &k_callee.code_va, 8u);
+
+        struct FtPc { uint64_t tbl; uint64_t sl; uint64_t out; uint32_t cnt; uint32_t pad; };
+        FtPc pc{bt.gpu_va, bs.gpu_va, bo.gpu_va, kN, 0u};
+        std::memcpy(bp.cpu, &pc, sizeof(pc));
+
+        uint32_t mismatches = 0u;
+        /* Pass A: uniform valid wave (all 8 lanes jump to slot 5). */
+        const uint32_t uniform_slots[kN] = {5u, 5u, 5u, 5u, 5u, 5u, 5u, 5u};
+        std::memcpy(bs.cpu, uniform_slots, sizeof(uniform_slots));
+        std::memset(bo.cpu, 0xCC, kN * 4u);
+        M4B_CHECK(run_step(k_caller, bp.gpu_va, 64u, 1u), err.c_str());
+        const auto *out_a = static_cast<const uint32_t *>(bo.cpu);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t exp = kValidSlot * 1000u + i * 7u + kBias + 0x1337u;
+            if (out_a[i] != exp) {
+                ++mismatches;
+                std::fprintf(stderr, "  swappc uniform[%u]: got=0x%x exp=0x%x\n", i, out_a[i], exp);
+            }
+        }
+        /* Pass B: mixed valid + invalid/unaligned/non-canonical/unbound/OOB wave. */
+        const uint32_t mixed_slots[kN] = {5u, 0u, 1u, 2u, 3u, 5u, 16u, 99u};
+        std::memcpy(bs.cpu, mixed_slots, sizeof(mixed_slots));
+        std::memset(bo.cpu, 0xCC, kN * 4u);
+        M4B_CHECK(run_step(k_caller, bp.gpu_va, 64u, 1u), err.c_str());
+        const auto *out_b = static_cast<const uint32_t *>(bo.cpu);
+        for (uint32_t i = 0; i < kN; ++i) {
+            const uint32_t exp =
+                (mixed_slots[i] == kValidSlot)
+                    ? (kValidSlot * 1000u + i * 7u + kBias + 0x1337u)
+                    : 0u;
+            if (out_b[i] != exp) {
+                ++mismatches;
+                std::fprintf(stderr, "  swappc mixed[%u] (slot=%u): got=0x%x exp=0x%x\n",
+                             i, mixed_slots[i], out_b[i], exp);
+            }
+        }
+
+        runner.free_buffer(bt); runner.free_buffer(barg);
+        runner.free_buffer(bs); runner.free_buffer(bo); runner.free_buffer(bp);
+        M4B_CHECK(mismatches == 0u, "M4b_LIVE_RT_CALLEE_SWAPPC exact callee-computed values");
+        std::printf("M4b_LIVE_RT_CALLEE_SWAPPC: PASS | umq=1 | callee_va=0x%llx s_swappc_b64=%u "
+                    "mismatches=0 uniform+mixed=1\n",
+                    (unsigned long long)k_callee.code_va, swappc_count);
         ++g_pass;
     }
 

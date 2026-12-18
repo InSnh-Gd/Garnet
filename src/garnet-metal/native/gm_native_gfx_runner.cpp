@@ -297,11 +297,16 @@ bool NativeGfxRunner::init(std::string &out_error) {
     if (initialized_)
         return true;
 
+    impl_->drm_dev = nullptr;
     int r = ac_drm_device_initialize(-1, false, &impl_->drm_major, &impl_->drm_minor, &impl_->drm_dev);
     if (r != 0 || !impl_->drm_dev) {
+        /* Mesa ac_linux_drm.c frees *dev without clearing *dev on failure; never keep or
+         * pass the dangling pointer to ac_drm_device_deinitialize(). */
+        impl_->drm_dev = nullptr;
         char msg[128];
         std::snprintf(msg, sizeof(msg), "ac_drm_device_initialize failed: %d", r);
         out_error = msg;
+        shutdown();
         return false;
     }
 
@@ -464,12 +469,13 @@ void NativeGfxRunner::shutdown() {
         impl_->surface_ctx.shutdown();
         if (impl_->has_ctx && impl_->drm_dev) {
             ac_drm_cs_ctx_free(impl_->drm_dev, impl_->ctx_id);
-            impl_->has_ctx = false;
-            impl_->ctx_id = 0u;
         }
+        impl_->has_ctx = false;
+        impl_->ctx_id = 0u;
         if (impl_->drm_dev) {
-            ac_drm_device_deinitialize(impl_->drm_dev);
+            ac_drm_device *dev = impl_->drm_dev;
             impl_->drm_dev = nullptr;
+            ac_drm_device_deinitialize(dev);
         }
     }
 #endif
@@ -479,6 +485,10 @@ void NativeGfxRunner::shutdown() {
     attr_ring_bo_ = {};
     border_color_bo_ = {};
     zero_page_bo_ = {};
+    gpu_profile_ = {};
+    ge_rings_ = {};
+    preamble_cfg_ = {};
+    marketing_name_.clear();
     initialized_ = false;
 }
 
