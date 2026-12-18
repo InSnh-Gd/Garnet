@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+struct radeon_info;
+
 namespace gm::native {
 
 struct NativeBuffer {
@@ -66,8 +68,32 @@ struct NativeDispatchSpec {
     uint64_t indirect_args_bo_id = 0;
     uint64_t indirect_args_offset = 0;
     uint64_t tier2_heap_va = 0;
+    uint64_t custom_stage_table_va = 0;          /* Optional caller-populated Stage Table VA (e.g. 8 KiB FSR3 T#/S#) */
     std::vector<uint64_t> buffer_vas;            /* [[buffer(0..N-1)]]; 0 => zero-page BO */
     std::vector<uint32_t> buffer_access_flags;   /* Empty => conservative READ|WRITE */
+};
+
+struct NativeShaderUploadDesc {
+    std::string    name;
+    const uint32_t *code = nullptr;
+    size_t         code_dwords = 0u;
+    uint32_t       exec_size_bytes = 0u;
+    uint32_t       wave_size = 64u;
+    uint32_t       num_vgprs = 1u;
+    uint32_t       num_sgprs = 0u;
+    uint32_t       num_shared_vgprs = 0u;
+    uint32_t       spilled_vgprs = 0u;
+    uint32_t       spilled_sgprs = 0u;
+    uint32_t       float_mode = 0u;
+    uint32_t       lds_bytes = 0u;
+    uint32_t       scratch_bytes_per_wave = 0u;
+    bool           wgp_mode = false;
+    uint32_t       num_user_sgprs = 4u;
+    uint32_t       inline_buffer_mask = 0u;
+    bool           uses_tg_size_sgpr = false;
+    bool           uses_simdgroup_32 = false;
+    bool           uses_grid_tiles = false;
+    std::string    disasm;
 };
 
 struct NativeSubmitOptions {
@@ -110,15 +136,23 @@ public:
     void shutdown();
 
     const gm_native_gpu_profile_t &gpu_profile() const { return gpu_profile_; }
+    const struct radeon_info *radeon_info() const;
     const std::string &marketing_name() const { return marketing_name_; }
     uint64_t zero_page_va() const { return zero_page_bo_.gpu_va; }
     bool is_initialized() const { return initialized_; }
 
     /* Allocate a CPU-accessible GPU buffer (VRAM visible or GTT) with normal cached MTYPE_NC. */
     bool alloc_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
+    /* Allocate a CPU-accessible EXECUTABLE GPU buffer (MTYPE_UC) for GPU-written PM4 IBs (e.g. ICB). */
+    bool alloc_exec_buffer(uint64_t size_bytes, bool prefer_vram, NativeBuffer &out_buf, std::string &out_error);
     /* Allocate a GPU-private VRAM buffer (no CPU mapping) matching MTLResourceStorageModePrivate. */
     bool alloc_private_buffer(uint64_t size_bytes, NativeBuffer &out_buf, std::string &out_error);
     void free_buffer(NativeBuffer &buf);
+
+    /* Upload a precompiled GFX12 ACO shader binary directly into the executable VRAM code heap. */
+    bool upload_compiled_shader(const NativeShaderUploadDesc &desc,
+                                NativeCompiledKernel &out_kernel,
+                                std::string &out_error);
 
     /* Compile a Metal kernel directly from raw LLVM/AIR bitcode (wrapped or raw BC)
      * through NativeMetal-AMD (AIR -> NIR -> ACO) and upload ISA to the VRAM code heap. */
@@ -178,6 +212,13 @@ public:
     NativeSubmitResult run_meta_buffer_copies(const NativeCompiledKernel &meta_copy_kernel,
                                               const std::vector<NativeSdmaCopySpec> &copies,
                                               const NativeSubmitOptions &opts);
+
+    /* Submit a caller- or GPU-generated compute PM4 IB (e.g., GPU-expanded ICB chunk)
+     * bracketed by HOST_VISIBLE start/end barriers and GFX12 compute preamble on UMQ. */
+    NativeSubmitResult run_external_compute_ib(uint64_t child_ib_va,
+                                               uint32_t child_ib_dwords,
+                                               uint32_t max_scratch_bytes_per_wave = 0u,
+                                               uint64_t timeout_ns = 5000000000ull);
 
 private:
     struct Impl;

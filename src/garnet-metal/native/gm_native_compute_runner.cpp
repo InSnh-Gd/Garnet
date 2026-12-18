@@ -124,6 +124,10 @@ NativeComputeRunner::~NativeComputeRunner() {
     impl_ = nullptr;
 }
 
+const struct radeon_info *NativeComputeRunner::radeon_info() const {
+    return (initialized_ && impl_) ? &impl_->rad_info : nullptr;
+}
+
 bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
                                             uint32_t heap_domain,
                                             uint64_t vm_flags,
@@ -392,6 +396,28 @@ bool NativeComputeRunner::alloc_buffer(uint64_t size_bytes,
     return true;
 }
 
+bool NativeComputeRunner::alloc_exec_buffer(uint64_t size_bytes,
+                                            bool prefer_vram,
+                                            NativeBuffer &out_buf,
+                                            std::string &out_error) {
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
+    const uint64_t vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE |
+        AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC;
+    if (!alloc_internal_bo(size_bytes, heap, vm_flags, kPageBytes, true, out_buf, out_error)) {
+        if (prefer_vram) {
+            return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                                     kPageBytes, true, out_buf, out_error);
+        }
+        return false;
+    }
+    return true;
+}
+
 bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
                                                NativeBuffer &out_buf,
                                                std::string &out_error) {
@@ -411,6 +437,87 @@ bool NativeComputeRunner::alloc_private_buffer(uint64_t size_bytes,
 
 void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
     free_internal_bo(buf);
+}
+
+bool NativeComputeRunner::upload_compiled_shader(const NativeShaderUploadDesc &desc,
+                                                 NativeCompiledKernel &out_kernel,
+                                                 std::string &out_error) {
+    out_kernel = {};
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)desc;
+    out_error = "upload_compiled_shader requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (!initialized_ || !impl_) {
+        out_error = "NativeComputeRunner not initialized";
+        return false;
+    }
+    if (!desc.code || desc.code_dwords == 0u) {
+        out_error = "empty shader code buffer";
+        return false;
+    }
+
+    const size_t code_bytes = desc.code_dwords * sizeof(uint32_t);
+    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
+    if (needed_end > code_heap_bo_.size) {
+        out_error = "VRAM code heap exhausted";
+        return false;
+    }
+
+    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
+    std::memcpy(dst, desc.code, code_bytes);
+    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
+        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    cpu_store_fence();
+
+    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+
+    const uint32_t user_sgprs = desc.num_user_sgprs ? desc.num_user_sgprs : 4u;
+    gm_native_shader_rsrc_input_t rsrc_in = {};
+    rsrc_in.num_vgprs = std::max<uint32_t>(desc.num_vgprs, 1u);
+    rsrc_in.num_shared_vgprs = desc.num_shared_vgprs;
+    rsrc_in.float_mode = desc.float_mode;
+    rsrc_in.wave_size = desc.wave_size ? desc.wave_size : 64u;
+    rsrc_in.num_user_sgprs = user_sgprs;
+    rsrc_in.lds_bytes = desc.lds_bytes;
+    rsrc_in.scratch_bytes_per_wave = desc.scratch_bytes_per_wave;
+    rsrc_in.exec_size_bytes = desc.exec_size_bytes ? desc.exec_size_bytes : static_cast<uint32_t>(code_bytes);
+    rsrc_in.tidig_comp_cnt = 2u;
+    rsrc_in.wgp_mode = desc.wgp_mode;
+    rsrc_in.tgid_x_en = true;
+    rsrc_in.tgid_y_en = true;
+    rsrc_in.tgid_z_en = true;
+    rsrc_in.tg_size_en = desc.uses_tg_size_sgpr;
+
+    gm_native_shader_rsrc_regs_t regs = {};
+    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
+        out_error = "gm_native_derive_shader_rsrc failed";
+        return false;
+    }
+
+    out_kernel.name = desc.name;
+    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
+    out_kernel.wave_size = rsrc_in.wave_size;
+    out_kernel.num_vgprs = rsrc_in.num_vgprs;
+    out_kernel.num_sgprs = desc.num_sgprs;
+    out_kernel.spilled_vgprs = desc.spilled_vgprs;
+    out_kernel.spilled_sgprs = desc.spilled_sgprs;
+    out_kernel.scratch_bytes_per_wave = desc.scratch_bytes_per_wave;
+    out_kernel.lds_bytes = desc.lds_bytes;
+    out_kernel.rsrc1 = regs.rsrc1;
+    out_kernel.rsrc2 = regs.rsrc2;
+    out_kernel.rsrc3 = regs.rsrc3;
+    out_kernel.num_user_sgprs = user_sgprs;
+    out_kernel.inline_buffer_mask = desc.inline_buffer_mask;
+    out_kernel.uses_simdgroup_32 = desc.uses_simdgroup_32;
+    out_kernel.uses_grid_tiles = desc.uses_grid_tiles;
+    out_kernel.is_partial_variant = false;
+    out_kernel.disasm = desc.disasm;
+    return true;
+#endif
 }
 
 bool NativeComputeRunner::ensure_scratch_bo(uint32_t required_bytes_per_wave,
@@ -915,7 +1022,10 @@ NativeSubmitResult NativeComputeRunner::run_dispatches_ex(
             uint64_t slot_va = 0ull;
             uint64_t num_wg_va = 0ull;
 
-            if (last_slot.matches(spec.buffer_vas, dt_plan.grid_dims, reg.groups)) {
+            if (spec.custom_stage_table_va != 0ull) {
+                slot_va = spec.custom_stage_table_va;
+                num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
+            } else if (last_slot.matches(spec.buffer_vas, dt_plan.grid_dims, reg.groups)) {
                 slot_va = last_slot.slot_va;
                 num_wg_va = last_slot.num_wg_va;
                 res.stage_table_reuses++;
@@ -1354,6 +1464,108 @@ NativeSubmitResult NativeComputeRunner::run_meta_buffer_copies(
     res.l0_barriers = ib.l0_barriers_emitted;
     res.set_sh_elisions = enc.set_sh_elisions;
     res.user_sgpr_elisions = enc.user_sgpr_elisions;
+    return res;
+#endif
+}
+
+NativeSubmitResult NativeComputeRunner::run_external_compute_ib(
+    uint64_t child_ib_va,
+    uint32_t child_ib_dwords,
+    uint32_t max_scratch_bytes_per_wave,
+    uint64_t timeout_ns) {
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)child_ib_va;
+    (void)child_ib_dwords;
+    (void)max_scratch_bytes_per_wave;
+    (void)timeout_ns;
+    res.error = "run_external_compute_ib requires HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "runner is not initialized";
+        return res;
+    }
+    if (child_ib_va == 0ull || (child_ib_va & 3ull) != 0ull || child_ib_dwords == 0u) {
+        res.error = "invalid external compute IB address/length";
+        return res;
+    }
+    if (max_scratch_bytes_per_wave > 0u && !ensure_scratch_bo(max_scratch_bytes_per_wave, res.error)) {
+        return res;
+    }
+
+    auto *base_cpu = static_cast<uint32_t *>(ib_bo_.cpu);
+    constexpr uint32_t kPreSlotDw = 64u; /* 256 bytes */
+
+    /* IB 0: HOST_VISIBLE start barrier + GFX12 compute preamble, padded to 8 DW. */
+    gm_native_compute_ib_t pre_ib;
+    if (!gm_native_ib_init(&pre_ib, base_cpu, kPreSlotDw) ||
+        !gm_native_ib_emit_barrier(&pre_ib, GM_NATIVE_BARRIER_HOST_VISIBLE) ||
+        !gm_native_ib_emit_preamble(&pre_ib,
+                                    (max_scratch_bytes_per_wave > 0u) ? scratch_bo_.gpu_va : 0ull,
+                                    (max_scratch_bytes_per_wave > 0u) ? scratch_tmpring_size_ : 0u)) {
+        res.error = "external IB preamble emit failed";
+        return res;
+    }
+    while ((pre_ib.len_dw & 7u) != 0u)
+        pre_ib.buf[pre_ib.len_dw++] = GM_NATIVE_PM4_PKT3_NOP1;
+
+    /* IB 2: HOST_VISIBLE end barrier + pad to 8 DW. */
+    gm_native_compute_ib_t post_ib;
+    if (!gm_native_ib_init(&post_ib, base_cpu + kPreSlotDw, kPreSlotDw) ||
+        !gm_native_ib_finalize(&post_ib)) {
+        res.error = "external IB epilogue emit failed";
+        return res;
+    }
+
+    cpu_full_fence();
+
+    struct rdna4n_cs_ib cs_ibs[3] = {};
+    cs_ibs[0].va_start = ib_bo_.gpu_va;
+    cs_ibs[0].ib_bytes = pre_ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ibs[0].ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    cs_ibs[1].va_start = child_ib_va;
+    cs_ibs[1].ib_bytes = child_ib_dwords * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ibs[1].ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    cs_ibs[2].va_start = ib_bo_.gpu_va + static_cast<uint64_t>(kPreSlotDw) * sizeof(uint32_t);
+    cs_ibs[2].ib_bytes = post_ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ibs[2].ip_type = AMDGPU_HW_IP_COMPUTE;
+
+    struct acd_cs_plan plan = {};
+    plan.ctx_id = impl_->ctx_id;
+    plan.ibs = cs_ibs;
+    plan.n_ibs = 3u;
+    plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                              nullptr, 0u, nullptr, 0u,
+                                              timeout_ns, &submit_out);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "external IB submit failed: %d", r);
+        res.error = msg;
+        return res;
+    }
+    bool busy = false;
+    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, timeout_ns, &busy);
+    if (r != 0 || busy) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "external IB wait(seq=0x%llx) failed: r=%d busy=%d",
+                      (unsigned long long)submit_out.seqno, r, busy ? 1 : 0);
+        res.error = msg;
+        return res;
+    }
+    cpu_full_fence();
+
+    res.ok = true;
+    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.seqno = submit_out.seqno;
+    res.ib_dwords = pre_ib.len_dw + child_ib_dwords + post_ib.len_dw;
+    res.host_barriers = pre_ib.host_barriers_emitted + post_ib.host_barriers_emitted;
     return res;
 #endif
 }
