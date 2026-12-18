@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build standalone Mesa 27 zero-libvtn static compiler libraries (libnir, libaco,
-# libamd_common, libaddrlib, libcompiler, libmesa_util*, libblake3) in Release and/or
-# Debug configurations, and auto-generate garnet_mesa_abi_flags.h from compile_commands.json.
+# Build standalone Mesa 27 zero-libvtn static compiler & runtime libraries
+# (libnir, libaco, libamd_common with Darwin ac_darwin_* on macOS, libaddrlib,
+# libcompiler, libmesa_util*, libblake3) in Release and/or Debug configurations,
+# and auto-generate garnet_mesa_abi_flags.h from compile_commands.json.
 #
 # Usage:
 #   build-nir-aco.sh [MESA_SRC] OUT_DIR [--mode release|debug|both]
@@ -10,7 +11,11 @@
 #   GARNET_MESA_SRC           Fallback Mesa source path if only OUT_DIR is given.
 #   GARNET_MESA_BUILD_MODE    Default build mode (both|release|debug). Default: both.
 #   GARNET_OPT_BASELINE=0|1   Omit -march=x86-64-v3 on x86_64 release builds.
+#   MESON / NINJA             Optional meson / ninja binary overrides.
 set -euo pipefail
+
+MESON_BIN="${MESON:-meson}"
+NINJA_BIN="${NINJA:-ninja}"
 
 usage() {
     echo "usage: build-nir-aco.sh [MESA_SRC] OUT_DIR [--mode release|debug|both]" >&2
@@ -69,8 +74,10 @@ UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 
 PLATFORM_OPT="-Dplatforms="
+EXTRA_PLATFORM_MESON_ARGS=()
 if [ "$UNAME_S" = "Darwin" ]; then
     PLATFORM_OPT="-Dplatforms=macos"
+    EXTRA_PLATFORM_MESON_ARGS+=("-Dzstd=disabled")
 fi
 
 AMD_LLVM_OPT="-Damd-use-llvm=false"
@@ -99,7 +106,7 @@ generate_abi_header() {
     local bdir="$1"
     local mode="$2"
     local out_hdr="$bdir/garnet_mesa_abi_flags.h"
-    python3 - "$bdir/compile_commands.json" "$out_hdr" "$mode" "$MESA_COMMIT" <<'PY'
+    python3 - "$bdir/compile_commands.json" "$out_hdr" "$mode" "$MESA_COMMIT" "$UNAME_S" <<'PY'
 import hashlib
 import json
 import shlex
@@ -110,15 +117,18 @@ cc_path = Path(sys.argv[1])
 out_hdr = Path(sys.argv[2])
 mode = sys.argv[3]
 commit = sys.argv[4]
+uname_s = sys.argv[5]
 
 entries = json.loads(cc_path.read_text())
 nir_entry = None
+darwin_entry = None
 for e in entries:
     out_rel = e.get("output", "")
     src_file = e.get("file", "")
-    if out_rel.startswith("src/compiler/nir/libnir.a.p/") and src_file.endswith("/nir.c"):
+    if nir_entry is None and out_rel.startswith("src/compiler/nir/libnir.a.p/") and src_file.endswith("/nir.c"):
         nir_entry = e
-        break
+    if darwin_entry is None and out_rel.startswith("src/amd/common/libamd_common.a.p/") and src_file.endswith("/ac_darwin_drm.c"):
+        darwin_entry = e
 if nir_entry is None:
     raise SystemExit("error: could not locate libnir nir.c entry in compile_commands.json")
 
@@ -126,22 +136,34 @@ args = shlex.split(nir_entry["command"])
 defs = []
 seen = set()
 has_ndebug = False
-for a in args:
-    if not a.startswith("-D"):
-        continue
-    body = a[2:]
-    if not body:
-        continue
-    if "=" in body:
-        name, val = body.split("=", 1)
-    else:
-        name, val = body, "1"
-    if name == "NDEBUG":
-        has_ndebug = True
-    if name in seen:
-        continue
-    seen.add(name)
-    defs.append((name, val))
+def collect_defs(cmd_args, allow_only=None):
+    global has_ndebug
+    for a in cmd_args:
+        if not a.startswith("-D"):
+            continue
+        body = a[2:]
+        if not body:
+            continue
+        if "=" in body:
+            name, val = body.split("=", 1)
+        else:
+            name, val = body, "1"
+        if allow_only is not None and name not in allow_only:
+            continue
+        if name == "NDEBUG":
+            has_ndebug = True
+        if name in seen:
+            continue
+        seen.add(name)
+        defs.append((name, val))
+
+collect_defs(args)
+if uname_s == "Darwin":
+    if darwin_entry is not None:
+        collect_defs(shlex.split(darwin_entry["command"]), allow_only={"HAVE_AMDGPU_DARWIN", "HAVE_TSERVER"})
+    elif "HAVE_AMDGPU_DARWIN" not in seen:
+        seen.add("HAVE_AMDGPU_DARWIN")
+        defs.append(("HAVE_AMDGPU_DARWIN", "1"))
 
 if mode == "debug" and has_ndebug:
     raise SystemExit("error: Debug Mesa build unexpectedly defined NDEBUG (nir_validate_shader would be a no-op)")
@@ -206,13 +228,14 @@ PY
 
 verify_zero_vtn_meson() {
     local bdir="$1"
-    python3 - "$bdir" <<'PY'
+    python3 - "$bdir" "$MESON_BIN" <<'PY'
 import json
 import subprocess
 import sys
 
 bdir = sys.argv[1]
-targets = json.loads(subprocess.check_output(["meson", "introspect", "--targets", bdir]))
+meson_bin = sys.argv[2]
+targets = json.loads(subprocess.check_output([meson_bin, "introspect", "--targets", bdir]))
 wanted = {
     "nir",
     "aco",
@@ -255,9 +278,10 @@ for mode in "${MODES[@]}"; do
         MESON_OPT_ARGS+=("-Dc_args=['-march=x86-64-v3']" "-Dcpp_args=['-march=x86-64-v3']")
     fi
 
-    meson setup "$bdir" "$SRC" \
+    "$MESON_BIN" setup "$bdir" "$SRC" \
         -Dbuildtype="$mode" \
         "${MESON_OPT_ARGS[@]}" \
+        "${EXTRA_PLATFORM_MESON_ARGS[@]}" \
         -Dgallium-drivers= \
         -Dvulkan-drivers=amd \
         "$PLATFORM_OPT" \
@@ -280,16 +304,41 @@ for mode in "${MODES[@]}"; do
 
     BUILD_TARGETS=("${BASE_TARGETS[@]}")
     for cand in "${OPTIONAL_TARGETS[@]}"; do
-        if ninja -C "$bdir" -t query "$cand" >/dev/null 2>&1; then
+        if "$NINJA_BIN" -C "$bdir" -t query "$cand" >/dev/null 2>&1; then
             BUILD_TARGETS+=("$cand")
         fi
     done
 
-    ninja -C "$bdir" "${BUILD_TARGETS[@]}"
+    "$NINJA_BIN" -C "$bdir" "${BUILD_TARGETS[@]}"
 
     if [ -e "$bdir/src/compiler/spirv/libvtn.a" ]; then
         echo "FAIL: forbidden SPIR-V library libvtn.a was built in $bdir" >&2
         exit 1
+    fi
+
+    if [ "$UNAME_S" = "Darwin" ]; then
+        if [ "$UNAME_M" = "x86_64" ] && command -v lipo >/dev/null 2>&1; then
+            for rel in "${BUILD_TARGETS[@]}"; do
+                ar_archs=$(lipo -archs "$bdir/$rel" 2>/dev/null || true)
+                if [ "$ar_archs" != "x86_64" ]; then
+                    echo "FAIL: $bdir/$rel is not thin x86_64 (got '$ar_archs')" >&2
+                    exit 1
+                fi
+            done
+        fi
+        if command -v nm >/dev/null 2>&1; then
+            nm_file="$bdir/.amd_common.nm"
+            nm "$bdir/src/amd/common/libamd_common.a" > "$nm_file" 2>/dev/null || true
+            for sym in acd_device_initialize acd_umq_submit_ex acd_kext_open; do
+                if ! grep -qE " [Tt] _?${sym}$" "$nm_file"; then
+                    rm -f "$nm_file"
+                    echo "FAIL: Darwin libamd_common.a is missing expected symbol ${sym}" >&2
+                    exit 1
+                fi
+            done
+            rm -f "$nm_file"
+            echo "Darwin ac_darwin_* proof PASS: libamd_common.a contains acd_device_initialize, acd_umq_submit_ex, acd_kext_open"
+        fi
     fi
 
     verify_zero_vtn_meson "$bdir"
@@ -297,10 +346,14 @@ for mode in "${MODES[@]}"; do
 
     if [ "$mode" = "debug" ]; then
         if command -v nm >/dev/null 2>&1; then
-            if ! nm "$bdir/src/compiler/nir/libnir.a" | grep -qE ' T _?nir_validate_shader$'; then
+            nir_nm_file="$bdir/.nir.nm"
+            nm "$bdir/src/compiler/nir/libnir.a" > "$nir_nm_file" 2>/dev/null || true
+            if ! grep -qE ' [Tt] _?nir_validate_shader$' "$nir_nm_file"; then
+                rm -f "$nir_nm_file"
                 echo "FAIL: debug libnir.a is missing non-no-op nir_validate_shader symbol" >&2
                 exit 1
             fi
+            rm -f "$nir_nm_file"
             echo "Debug validation proof PASS: nir_validate_shader is a real symbol in libnir.a"
         fi
     fi

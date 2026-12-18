@@ -1,0 +1,830 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_compute_runner.cpp - Pure-native macOS GFX12 compute runtime over
+ * Mesa 27 ac_darwin_* (Garnet.kext MES 12.1 UMQ) and NativeMetal-AMD
+ * (AIR -> NIR -> ACO). Zero Vulkan, zero SPIR-V, zero external translation layers.
+ */
+#include "gm_native_compute_runner.h"
+
+/* Lock exact Mesa preprocessor ABI macros before including any Mesa header. */
+#include "gm_mesa_aco_bridge.h"
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mtlb_parser.h"
+
+#include "amd/common/ac_linux_drm.h"
+#include "amd/common/ac_shader_util.h"
+#ifdef HAVE_AMDGPU_DARWIN
+#include "amd/common/darwin/ac_darwin_drm.h"
+#include "amd/common/darwin/ac_darwin_kext.h"
+#endif
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+
+namespace gm::native {
+
+namespace {
+
+constexpr uint64_t kPageBytes = 4096ull;
+constexpr uint64_t kCodeHeapBytes = 4ull * 1024ull * 1024ull;  /* 4 MiB executable VRAM code heap */
+constexpr uint64_t kIbBytes = 64ull * 1024ull;                 /* 64 KiB compute IB */
+constexpr uint64_t kStageTableSlotStride = 512ull;             /* 416B table + 12B num_wg + pad */
+constexpr uint32_t kMaxDispatchesPerSubmit = 64u;
+constexpr uint64_t kStageTableBytes = kStageTableSlotStride * kMaxDispatchesPerSubmit;
+constexpr uint32_t kNumWorkgroupsOffsetInSlot = 416u;
+constexpr uint32_t kCodeGuardBytes = 64u;
+constexpr uint64_t kAcdSeqRingUmq = 1ull << 59; /* Matches ac_darwin_umq.h ACD_SEQ_RING_UMQ */
+
+inline uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1ull) & ~(a - 1ull);
+}
+
+inline void cpu_store_fence() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+inline void cpu_full_fence() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_mfence();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+struct StageTableArgs {
+    struct ac_shader_args ac = {};
+    struct ac_arg stage_table_va = {};
+    uint32_t num_user_sgprs = 0;
+};
+
+StageTableArgs build_gfx12_compute_args(const struct radeon_info &rad_info) {
+    StageTableArgs out;
+    /* s[0:1]: 64-bit GPU VA of Garnet Stage Binding Table */
+    ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.stage_table_va);
+    /* s[2:3]: 64-bit GPU VA of {num_work_groups.x, y, z} (matches load_grid_size_from_user_sgpr=false) */
+    ac_add_arg(&out.ac, AC_ARG_SGPR, 2, AC_ARG_CONST_ADDR, &out.ac.num_work_groups);
+    out.num_user_sgprs = 4u;
+
+    /* On GFX12, hardware supplies workgroup IDs in TTMP registers (ttmp9/ttmp7), not SGPRs. */
+    if (rad_info.gfx_level >= GFX12) {
+        out.ac.workgroup_ids[0].used = true;
+        out.ac.workgroup_ids[1].used = true;
+        out.ac.workgroup_ids[2].used = true;
+    } else {
+        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[0]);
+        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[1]);
+        ac_add_arg(&out.ac, AC_ARG_SGPR, 1, AC_ARG_VALUE, &out.ac.workgroup_ids[2]);
+    }
+
+    if (rad_info.compiler_info.local_invocation_ids_packed) {
+        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_ids_packed);
+    } else {
+        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_x);
+        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_y);
+        ac_add_arg(&out.ac, AC_ARG_VGPR, 1, AC_ARG_VALUE, &out.ac.local_invocation_id_z);
+    }
+    return out;
+}
+
+gm_native_gpu_profile_t gpu_profile_from_radeon_info(const struct radeon_info &info) {
+    gm_native_gpu_profile_t p = {};
+    p.is_gfx12 = (info.gfx_level == GFX12);
+    p.gc_version = (info.family == CHIP_GFX1200) ? GM_NATIVE_GC_12_0_0_NAVI44
+                                                 : GM_NATIVE_GC_12_0_1_NAVI48;
+    p.num_se = info.num_se ? info.num_se : 2u;
+    p.max_se = info.max_se ? info.max_se : p.num_se;
+    p.max_sa_per_se = info.max_sa_per_se ? info.max_sa_per_se : 2u;
+    p.max_good_cu_per_sa = info.max_good_cu_per_sa ? info.max_good_cu_per_sa : 8u;
+    p.max_good_cu_per_se = info.max_good_cu_per_se
+                               ? info.max_good_cu_per_se
+                               : (p.max_good_cu_per_sa * p.max_sa_per_se);
+    p.num_cu = info.num_cu ? info.num_cu : (p.num_se * p.max_good_cu_per_se);
+    p.scratch_wavesize_granularity_shift = info.scratch_wavesize_granularity_shift
+                                               ? info.scratch_wavesize_granularity_shift
+                                               : 8u;
+    p.max_scratch_waves = info.max_scratch_waves
+                              ? info.max_scratch_waves
+                              : std::max(32u * p.max_good_cu_per_sa * p.max_sa_per_se * p.num_se, 32u);
+    p.instr_prefetch_distance = info.instr_prefetch_distance ? info.instr_prefetch_distance : 3u;
+    return p;
+}
+
+} // namespace
+
+struct NativeComputeRunner::Impl {
+    ac_drm_device *drm_dev = nullptr;
+    uint32_t drm_major = 0;
+    uint32_t drm_minor = 0;
+    uint32_t ctx_id = 0;
+    bool has_ctx = false;
+    struct radeon_info rad_info = {};
+    nir_shader_compiler_options nir_opts = {};
+};
+
+NativeComputeRunner::NativeComputeRunner() : impl_(new Impl()) {}
+
+NativeComputeRunner::~NativeComputeRunner() {
+    shutdown();
+    delete impl_;
+    impl_ = nullptr;
+}
+
+bool NativeComputeRunner::alloc_internal_bo(uint64_t size_bytes,
+                                            uint32_t heap_domain,
+                                            uint64_t vm_flags,
+                                            uint64_t alignment,
+                                            bool cpu_map,
+                                            NativeBuffer &out_buf,
+                                            std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)size_bytes;
+    (void)heap_domain;
+    (void)vm_flags;
+    (void)alignment;
+    (void)cpu_map;
+    (void)out_buf;
+    out_error = "ac_darwin_* runtime is only available on macOS builds";
+    return false;
+#else
+    out_buf = {};
+    const uint64_t aligned_align = std::max(alignment, kPageBytes);
+    const uint64_t aligned_size = align_up(std::max(size_bytes, kPageBytes), kPageBytes);
+
+    struct amdgpu_bo_alloc_request req = {};
+    req.alloc_size = aligned_size;
+    req.phys_alignment = aligned_align;
+    req.preferred_heap = heap_domain;
+    if (cpu_map)
+        req.flags |= AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+
+    ac_drm_bo bo = {};
+    int r = ac_drm_bo_alloc(impl_->drm_dev, &req, &bo);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_bo_alloc(size=%llu, heap=0x%x) failed: %d",
+                      (unsigned long long)aligned_size, heap_domain, r);
+        out_error = msg;
+        return false;
+    }
+
+    uint32_t kms_handle = 0;
+    r = ac_drm_bo_export(impl_->drm_dev, bo, amdgpu_bo_handle_type_kms, &kms_handle);
+    if (r != 0 || kms_handle == 0) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_bo_export(kms) failed";
+        return false;
+    }
+
+    uint64_t gpu_va = 0;
+    amdgpu_va_handle va_handle = nullptr;
+    r = ac_drm_va_range_alloc(impl_->drm_dev, amdgpu_gpu_va_range_general,
+                              aligned_size, aligned_align, 0ull, &gpu_va, &va_handle, 0ull);
+    if (r != 0 || gpu_va == 0ull) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        out_error = "ac_drm_va_range_alloc failed";
+        return false;
+    }
+
+    r = ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, aligned_size,
+                            gpu_va, vm_flags, AMDGPU_VA_OP_MAP);
+    if (r != 0) {
+        ac_drm_va_range_free(va_handle);
+        ac_drm_bo_free(impl_->drm_dev, bo);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_bo_va_op_raw(MAP va=0x%llx) failed: %d",
+                      (unsigned long long)gpu_va, r);
+        out_error = msg;
+        return false;
+    }
+
+    void *cpu = nullptr;
+    if (cpu_map) {
+        r = ac_drm_bo_cpu_map(impl_->drm_dev, bo, &cpu);
+        if (r != 0 || !cpu) {
+            ac_drm_bo_va_op_raw(impl_->drm_dev, kms_handle, 0ull, aligned_size,
+                                gpu_va, 0ull, AMDGPU_VA_OP_UNMAP);
+            ac_drm_va_range_free(va_handle);
+            ac_drm_bo_free(impl_->drm_dev, bo);
+            out_error = "ac_drm_bo_cpu_map failed";
+            return false;
+        }
+    }
+
+    out_buf.gpu_va = gpu_va;
+    out_buf.size = aligned_size;
+    out_buf.cpu = cpu;
+    out_buf.kms_handle = kms_handle;
+    out_buf.bo_opaque = bo.abo;
+    out_buf.va_opaque = va_handle;
+    out_buf.is_vram = (heap_domain == AMDGPU_GEM_DOMAIN_VRAM);
+    return true;
+#endif
+}
+
+void NativeComputeRunner::free_internal_bo(NativeBuffer &buf) {
+#ifdef HAVE_AMDGPU_DARWIN
+    if (!impl_ || !impl_->drm_dev) {
+        buf = {};
+        return;
+    }
+    ac_drm_bo bo = {};
+    bo.abo = static_cast<amdgpu_bo_handle>(buf.bo_opaque);
+    if (buf.cpu && bo.abo) {
+        ac_drm_bo_cpu_unmap(impl_->drm_dev, bo);
+    }
+    if (buf.kms_handle && buf.gpu_va && buf.size) {
+        ac_drm_bo_va_op_raw(impl_->drm_dev, buf.kms_handle, 0ull, buf.size,
+                            buf.gpu_va, 0ull, AMDGPU_VA_OP_UNMAP);
+    }
+    if (buf.va_opaque) {
+        ac_drm_va_range_free(static_cast<amdgpu_va_handle>(buf.va_opaque));
+    }
+    if (bo.abo) {
+        ac_drm_bo_free(impl_->drm_dev, bo);
+    }
+#endif
+    buf = {};
+}
+
+bool NativeComputeRunner::init(std::string &out_error) {
+#ifndef HAVE_AMDGPU_DARWIN
+    out_error = "NativeComputeRunner::init requires macOS build with HAVE_AMDGPU_DARWIN";
+    return false;
+#else
+    if (initialized_)
+        return true;
+
+    glsl_type_singleton_init_or_ref();
+
+    int r = ac_drm_device_initialize(-1, false, &impl_->drm_major, &impl_->drm_minor,
+                                     &impl_->drm_dev);
+    if (r != 0 || !impl_->drm_dev) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_device_initialize failed: %d", r);
+        out_error = msg;
+        return false;
+    }
+
+    std::memset(&impl_->rad_info, 0, sizeof(impl_->rad_info));
+    impl_->rad_info.drm_major = impl_->drm_major;
+    impl_->rad_info.drm_minor = impl_->drm_minor;
+    impl_->rad_info.is_virtio = false;
+    if (!ac_query_gpu_info(-1, impl_->drm_dev, &impl_->rad_info, false, false)) {
+        out_error = "ac_query_gpu_info failed";
+        shutdown();
+        return false;
+    }
+    if (impl_->rad_info.gfx_level != GFX12) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "expected GFX12 GPU, got gfx_level=%d",
+                      (int)impl_->rad_info.gfx_level);
+        out_error = msg;
+        shutdown();
+        return false;
+    }
+
+    std::memset(&impl_->nir_opts, 0, sizeof(impl_->nir_opts));
+    ac_nir_set_options(&impl_->rad_info.compiler_info, false, &impl_->nir_opts);
+
+    gpu_profile_ = gpu_profile_from_radeon_info(impl_->rad_info);
+    marketing_name_ = impl_->rad_info.marketing_name;
+
+    r = ac_drm_cs_ctx_create2(impl_->drm_dev, AMDGPU_CTX_PRIORITY_NORMAL, &impl_->ctx_id);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_cs_ctx_create2 failed: %d", r);
+        out_error = msg;
+        shutdown();
+        return false;
+    }
+    impl_->has_ctx = true;
+
+    /* 1. Executable VRAM code heap (MTYPE_UC so CPU uploads are immediately coherent). */
+    const uint64_t code_vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE |
+        AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC;
+    if (!alloc_internal_bo(kCodeHeapBytes, AMDGPU_GEM_DOMAIN_VRAM, code_vm_flags,
+                           kPageBytes, true, code_heap_bo_, out_error)) {
+        shutdown();
+        return false;
+    }
+    code_heap_cursor_ = 0;
+
+    /* 2. Global zero-page BO bound to every unused Stage Binding Table slot (never 0x0 BDA). */
+    const uint64_t zero_vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    if (!alloc_internal_bo(kPageBytes, AMDGPU_GEM_DOMAIN_GTT, zero_vm_flags,
+                           kPageBytes, true, zero_page_bo_, out_error)) {
+        shutdown();
+        return false;
+    }
+    std::memset(zero_page_bo_.cpu, 0, static_cast<size_t>(zero_page_bo_.size));
+
+    /* 3. Compute IB BO (must have EXECUTABLE PTEs for GFX12 UTCL2 MEC fetch). */
+    const uint64_t ib_vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE |
+        AMDGPU_VM_PAGE_EXECUTABLE | AMDGPU_VM_MTYPE_UC;
+    if (!alloc_internal_bo(kIbBytes, AMDGPU_GEM_DOMAIN_GTT, ib_vm_flags,
+                           kPageBytes, true, ib_bo_, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    /* 4. Per-dispatch Stage Binding Table ring BO (CPU-written, uncached for immediate visibility). */
+    const uint64_t tbl_vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_UC;
+    if (!alloc_internal_bo(kStageTableBytes, AMDGPU_GEM_DOMAIN_GTT, tbl_vm_flags,
+                           kPageBytes, true, stage_table_bo_, out_error)) {
+        shutdown();
+        return false;
+    }
+
+    cpu_full_fence();
+    initialized_ = true;
+    return true;
+#endif
+}
+
+void NativeComputeRunner::shutdown() {
+#ifdef HAVE_AMDGPU_DARWIN
+    free_internal_bo(scratch_bo_);
+    scratch_bytes_per_wave_ = 0;
+    scratch_tmpring_size_ = 0;
+
+    free_internal_bo(stage_table_bo_);
+    free_internal_bo(ib_bo_);
+    free_internal_bo(zero_page_bo_);
+    free_internal_bo(code_heap_bo_);
+    code_heap_cursor_ = 0;
+
+    if (impl_) {
+        if (impl_->drm_dev && impl_->has_ctx) {
+            ac_drm_cs_ctx_free(impl_->drm_dev, impl_->ctx_id);
+            impl_->has_ctx = false;
+            impl_->ctx_id = 0;
+        }
+        if (impl_->drm_dev) {
+            ac_drm_device_deinitialize(impl_->drm_dev);
+            impl_->drm_dev = nullptr;
+        }
+    }
+    if (initialized_) {
+        glsl_type_singleton_decref();
+    }
+#endif
+    initialized_ = false;
+}
+
+bool NativeComputeRunner::alloc_buffer(uint64_t size_bytes,
+                                       bool prefer_vram,
+                                       NativeBuffer &out_buf,
+                                       std::string &out_error) {
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    const uint32_t heap = prefer_vram ? AMDGPU_GEM_DOMAIN_VRAM : AMDGPU_GEM_DOMAIN_GTT;
+    const uint64_t vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    if (!alloc_internal_bo(size_bytes, heap, vm_flags, kPageBytes, true, out_buf, out_error)) {
+        if (prefer_vram) {
+            /* Fall back cleanly to GTT if visible VRAM window is exhausted. */
+            return alloc_internal_bo(size_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                                     kPageBytes, true, out_buf, out_error);
+        }
+        return false;
+    }
+    return true;
+}
+
+void NativeComputeRunner::free_buffer(NativeBuffer &buf) {
+    free_internal_bo(buf);
+}
+
+bool NativeComputeRunner::ensure_scratch_bo(uint32_t required_bytes_per_wave,
+                                            std::string &out_error) {
+    if (required_bytes_per_wave == 0u)
+        return true;
+
+    const uint32_t aligned_bpw =
+        gm_native_align_scratch_bytes_per_wave(&gpu_profile_, required_bytes_per_wave);
+    if (scratch_bo_.gpu_va != 0ull && aligned_bpw <= scratch_bytes_per_wave_)
+        return true;
+
+    uint32_t tmpring = 0u;
+    uint64_t total_bytes = 0ull;
+    if (!gm_native_derive_scratch_tmpring_size(&gpu_profile_, gpu_profile_.max_scratch_waves,
+                                               aligned_bpw, &tmpring, &total_bytes)) {
+        out_error = "failed to derive GFX12 COMPUTE_TMPRING_SIZE";
+        return false;
+    }
+
+    /* Cross-check our pure derivation directly against Mesa ac_get_scratch_tmpring_size(). */
+    uint32_t mesa_tmpring = 0u;
+    ac_get_scratch_tmpring_size(&impl_->rad_info, gpu_profile_.max_scratch_waves,
+                                aligned_bpw, &mesa_tmpring);
+    if (mesa_tmpring != tmpring) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "scratch TMPRING parity mismatch: pure=0x%08x mesa=0x%08x",
+                      tmpring, mesa_tmpring);
+        out_error = msg;
+        return false;
+    }
+
+    NativeBuffer new_scratch = {};
+    const uint64_t vm_flags =
+        AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_MTYPE_NC;
+    if (!alloc_internal_bo(total_bytes, AMDGPU_GEM_DOMAIN_VRAM, vm_flags,
+                           kPageBytes, false, new_scratch, out_error)) {
+        if (!alloc_internal_bo(total_bytes, AMDGPU_GEM_DOMAIN_GTT, vm_flags,
+                               kPageBytes, false, new_scratch, out_error)) {
+            return false;
+        }
+    }
+
+    free_internal_bo(scratch_bo_);
+    scratch_bo_ = new_scratch;
+    scratch_bytes_per_wave_ = aligned_bpw;
+    scratch_tmpring_size_ = tmpring;
+    return true;
+}
+
+bool NativeComputeRunner::compile_air_bitcode(const uint8_t *bc_data,
+                                              size_t bc_size,
+                                              const std::string &entry_name,
+                                              const uint32_t local_size[3],
+                                              NativeCompiledKernel &out_kernel,
+                                              std::string &out_error) {
+    out_kernel = {};
+    if (!initialized_) {
+        out_error = "runner is not initialized";
+        return false;
+    }
+    if (!bc_data || bc_size == 0) {
+        out_error = "empty AIR bitcode buffer";
+        return false;
+    }
+
+    const uint8_t *raw_bc = nullptr;
+    size_t raw_bc_size = 0;
+    if (!gm::air::unwrap_bitcode(bc_data, bc_size, raw_bc, raw_bc_size, out_error)) {
+        return false;
+    }
+
+    gm::air::AirModule mod;
+    if (!gm::air::parse_air_bitcode(raw_bc, raw_bc_size, mod, out_error)) {
+        return false;
+    }
+    if (!gm::air::parse_air_metadata(mod, out_error)) {
+        return false;
+    }
+
+    const gm::air::AirEntryPointMeta *entry = nullptr;
+    for (const auto &ep : mod.entries) {
+        if (ep.func_name == entry_name ||
+            gm::air::extract_itanium_base_name(ep.func_name) == entry_name) {
+            entry = &ep;
+            break;
+        }
+    }
+    if (!entry && mod.entries.size() == 1 && entry_name.empty()) {
+        entry = &mod.entries[0];
+    }
+    if (!entry) {
+        out_error = "AIR entry point not found: " + entry_name;
+        return false;
+    }
+
+    gm::air::GmAirCompilerOptions comp_opts;
+    comp_opts.nir_options = &impl_->nir_opts;
+    comp_opts.max_shared_memory_bytes = GM_NATIVE_GFX12_MAX_LDS_BYTES;
+    comp_opts.default_wave_size = 64u;
+    comp_opts.simdgroup_wave_size = 32u;
+
+    gm::air::GmAirLoweringOptions low_opts;
+    if (local_size && local_size[0] > 0 && local_size[1] > 0 && local_size[2] > 0) {
+        low_opts.local_size_override[0] = local_size[0];
+        low_opts.local_size_override[1] = local_size[1];
+        low_opts.local_size_override[2] = local_size[2];
+    }
+
+    gm::air::GmAirNirOutput nir_out = gm::air::lower_air_to_nir(comp_opts, mod, *entry, low_opts);
+    if (nir_out.status != gm::air::GM_AIR_OK || !nir_out.nir) {
+        out_error = "lower_air_to_nir failed: " + nir_out.error_detail;
+        return false;
+    }
+
+    nir_shader *nir = nir_out.nir;
+    gm_mesa_cleanup_air_nir(nir);
+
+    /* Lower remaining dynamically-indexed private arrays to GFX12 scratch or if-else trees. */
+    NIR_PASS(_, nir, nir_lower_vars_to_scratch, 128,
+             glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+    NIR_PASS(_, nir, ac_nir_lower_indirect_derefs);
+    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+    nir_lower_idiv_options idiv_opts = {};
+    idiv_opts.allow_fp16 = false;
+    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+    NIR_PASS(_, nir, nir_opt_dce);
+
+    StageTableArgs args = build_gfx12_compute_args(impl_->rad_info);
+    gm_mesa_lower_stage_table_descriptors(nir, &args.ac, args.stage_table_va);
+
+    gm_aco_compute_compile_options aco_opts;
+    aco_opts.family = impl_->rad_info.family;
+    aco_opts.requires_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
+    aco_opts.gfx12_cs_divergent_wave32 = false;
+    aco_opts.gfx12_cs_private_stack_opt = true;
+    aco_opts.record_asm = true;
+    aco_opts.record_ir = false;
+    aco_opts.num_inline_user_sgprs = args.num_user_sgprs;
+
+    gm_aco_compiled_shader compiled =
+        gm_mesa_compile_compute_nir(nir, &impl_->rad_info, &args.ac, aco_opts);
+    ralloc_free(nir);
+
+    if (!compiled.ok) {
+        out_error = "gm_mesa_compile_compute_nir failed: " + compiled.error;
+        return false;
+    }
+
+    /* Upload ISA into VRAM executable code heap with 256B alignment + 64B s_code_end guard. */
+    const size_t code_bytes = compiled.code.size() * sizeof(uint32_t);
+    const uint64_t aligned_off = align_up(code_heap_cursor_, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+    const uint64_t needed_end = aligned_off + code_bytes + kCodeGuardBytes;
+    if (needed_end > code_heap_bo_.size) {
+        out_error = "VRAM code heap exhausted";
+        return false;
+    }
+
+    auto *dst = static_cast<uint8_t *>(code_heap_bo_.cpu) + aligned_off;
+    std::memcpy(dst, compiled.code.data(), code_bytes);
+    auto *guard = reinterpret_cast<uint32_t *>(dst + code_bytes);
+    for (uint32_t i = 0u; i < kCodeGuardBytes / 4u; ++i)
+        guard[i] = GM_NATIVE_GFX12_ISA_S_CODE_END;
+    cpu_store_fence();
+
+    code_heap_cursor_ = align_up(needed_end, GM_NATIVE_GFX12_CODE_ALIGN_BYTES);
+
+    gm_native_shader_rsrc_input_t rsrc_in = {};
+    rsrc_in.num_vgprs = std::max<uint32_t>(compiled.config.num_vgprs, args.ac.num_vgprs_used);
+    rsrc_in.num_shared_vgprs = compiled.config.num_shared_vgprs;
+    rsrc_in.float_mode = compiled.config.float_mode;
+    rsrc_in.wave_size = compiled.wave_size;
+    rsrc_in.num_user_sgprs = args.num_user_sgprs;
+    rsrc_in.lds_bytes = compiled.config.lds_size;
+    rsrc_in.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    rsrc_in.exec_size_bytes = compiled.exec_size;
+    rsrc_in.tidig_comp_cnt = 2u; /* Populate packed X/Y/Z local invocation IDs in v0 */
+    rsrc_in.wgp_mode = compiled.config.wgp_mode;
+    rsrc_in.tgid_x_en = true;
+    rsrc_in.tgid_y_en = true;
+    rsrc_in.tgid_z_en = true;
+    rsrc_in.tg_size_en = false;
+
+    gm_native_shader_rsrc_regs_t regs = {};
+    if (!gm_native_derive_shader_rsrc(&gpu_profile_, &rsrc_in, &regs)) {
+        out_error = "gm_native_derive_shader_rsrc failed";
+        return false;
+    }
+
+    out_kernel.name = entry_name.empty() ? entry->func_name : entry_name;
+    out_kernel.code_va = code_heap_bo_.gpu_va + aligned_off;
+    out_kernel.code_size = static_cast<uint32_t>(code_bytes);
+    out_kernel.wave_size = compiled.wave_size;
+    out_kernel.num_vgprs = rsrc_in.num_vgprs;
+    out_kernel.num_sgprs = compiled.config.num_sgprs;
+    out_kernel.spilled_vgprs = compiled.config.spilled_vgprs;
+    out_kernel.spilled_sgprs = compiled.config.spilled_sgprs;
+    out_kernel.scratch_bytes_per_wave = compiled.config.scratch_bytes_per_wave;
+    out_kernel.lds_bytes = compiled.config.lds_size;
+    out_kernel.rsrc1 = regs.rsrc1;
+    out_kernel.rsrc2 = regs.rsrc2;
+    out_kernel.rsrc3 = regs.rsrc3;
+    out_kernel.num_user_sgprs = args.num_user_sgprs;
+    out_kernel.uses_simdgroup_32 = nir_out.meta.requires_simdgroup_32;
+    out_kernel.disasm = std::move(compiled.disasm);
+    return true;
+}
+
+bool NativeComputeRunner::compile_metallib(const uint8_t *mtlb_data,
+                                           size_t mtlb_size,
+                                           const std::string &entry_name,
+                                           const uint32_t local_size[3],
+                                           NativeCompiledKernel &out_kernel,
+                                           std::string &out_error) {
+    gm::air::MtlbArchive archive;
+    if (!gm::air::parse_mtlb(mtlb_data, mtlb_size, true, archive, out_error)) {
+        return false;
+    }
+    const gm::air::MtlbFunctionEntry *fn = archive.find_function(entry_name);
+    if (!fn) {
+        for (const auto &cand : archive.functions) {
+            if (gm::air::extract_itanium_base_name(cand.name) == entry_name) {
+                fn = &cand;
+                break;
+            }
+        }
+    }
+    if (!fn || !fn->has_bitcode || !fn->bitcode_ptr || fn->bitcode_size == 0) {
+        out_error = "metallib function missing bitcode: " + entry_name;
+        return false;
+    }
+    return compile_air_bitcode(fn->bitcode_ptr, fn->bitcode_size, entry_name,
+                               local_size, out_kernel, out_error);
+}
+
+NativeSubmitResult NativeComputeRunner::run_dispatches(
+    const std::vector<NativeDispatchSpec> &dispatches,
+    uint64_t timeout_ns) {
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)dispatches;
+    (void)timeout_ns;
+    res.error = "run_dispatches requires macOS build with HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "runner is not initialized";
+        return res;
+    }
+    if (dispatches.empty() || dispatches.size() > kMaxDispatchesPerSubmit) {
+        res.error = "invalid dispatch count";
+        return res;
+    }
+
+    uint32_t max_scratch = 0u;
+    for (const auto &d : dispatches) {
+        if (!d.kernel || d.kernel->code_va == 0ull) {
+            res.error = "dispatch references invalid compiled kernel";
+            return res;
+        }
+        max_scratch = std::max(max_scratch, d.kernel->scratch_bytes_per_wave);
+    }
+
+    if (max_scratch > 0u) {
+        if (!ensure_scratch_bo(max_scratch, res.error)) {
+            return res;
+        }
+    }
+
+    gm_native_compute_ib_t ib;
+    if (!gm_native_ib_init(&ib, static_cast<uint32_t *>(ib_bo_.cpu),
+                           static_cast<uint32_t>(ib_bo_.size / sizeof(uint32_t)))) {
+        res.error = "gm_native_ib_init failed";
+        return res;
+    }
+
+    /* Invalidate GL2+L0 before first dispatch so CPU-populated MTYPE_NC input buffers are fresh. */
+    if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_HOST_VISIBLE)) {
+        res.error = "IB start visibility barrier failed";
+        return res;
+    }
+
+    const uint64_t active_scratch_va = (max_scratch > 0u) ? scratch_bo_.gpu_va : 0ull;
+    const uint32_t active_tmpring = (max_scratch > 0u) ? scratch_tmpring_size_ : 0u;
+    if (!gm_native_ib_emit_preamble(&ib, active_scratch_va, active_tmpring)) {
+        res.error = "gm_native_ib_emit_preamble failed";
+        return res;
+    }
+
+    for (size_t idx = 0; idx < dispatches.size(); ++idx) {
+        if (idx > 0) {
+            /* Intra-CB barrier: GFX12 L0 GLV_INV | GLK_INV (0x180), keeping GL2 hot. */
+            if (!gm_native_ib_emit_barrier(&ib, GM_NATIVE_BARRIER_L0_COHERENT)) {
+                res.error = "intra-CB L0 barrier failed";
+                return res;
+            }
+        }
+
+        const NativeDispatchSpec &spec = dispatches[idx];
+        const NativeCompiledKernel &k = *spec.kernel;
+
+        uint32_t eff_grid[3] = {
+            spec.grid_size[0] ? spec.grid_size[0] : spec.threads[0] * spec.groups[0],
+            spec.grid_size[1] ? spec.grid_size[1] : spec.threads[1] * spec.groups[1],
+            spec.grid_size[2] ? spec.grid_size[2] : spec.threads[2] * spec.groups[2],
+        };
+
+        auto *slot_cpu = static_cast<uint8_t *>(stage_table_bo_.cpu) + idx * kStageTableSlotStride;
+        const uint64_t slot_va = stage_table_bo_.gpu_va + idx * kStageTableSlotStride;
+        if (!gm_native_build_stage_table(slot_cpu,
+                                         spec.buffer_vas.empty() ? nullptr : spec.buffer_vas.data(),
+                                         static_cast<uint32_t>(spec.buffer_vas.size()),
+                                         zero_page_bo_.gpu_va,
+                                         eff_grid)) {
+            res.error = "gm_native_build_stage_table failed";
+            return res;
+        }
+        std::memcpy(slot_cpu + kNumWorkgroupsOffsetInSlot, spec.groups, sizeof(spec.groups));
+        const uint64_t num_wg_va = slot_va + kNumWorkgroupsOffsetInSlot;
+
+        const uint32_t tg_threads = spec.threads[0] * spec.threads[1] * spec.threads[2];
+        const uint32_t waves_per_wg = (tg_threads + k.wave_size - 1u) / k.wave_size;
+        const uint32_t pure_limits =
+            gm_native_derive_compute_resource_limits(&gpu_profile_, waves_per_wg, 0u);
+        const uint32_t mesa_limits =
+            ac_get_compute_resource_limits(&impl_->rad_info, waves_per_wg, 0u);
+        if (pure_limits != mesa_limits) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "COMPUTE_RESOURCE_LIMITS parity mismatch: pure=0x%08x mesa=0x%08x",
+                          pure_limits, mesa_limits);
+            res.error = msg;
+            return res;
+        }
+
+        gm_native_compute_dispatch_t d = {};
+        d.code_va = k.code_va;
+        d.rsrc1 = k.rsrc1;
+        d.rsrc2 = k.rsrc2;
+        d.rsrc3 = k.rsrc3;
+        d.compute_resource_limits = pure_limits;
+        d.wave_size = k.wave_size;
+        d.threads[0] = spec.threads[0];
+        d.threads[1] = spec.threads[1];
+        d.threads[2] = spec.threads[2];
+        d.groups[0] = spec.groups[0];
+        d.groups[1] = spec.groups[1];
+        d.groups[2] = spec.groups[2];
+        d.user_data[0] = static_cast<uint32_t>(slot_va & 0xFFFFFFFFull);
+        d.user_data[1] = static_cast<uint32_t>(slot_va >> 32);
+        d.user_data[2] = static_cast<uint32_t>(num_wg_va & 0xFFFFFFFFull);
+        d.user_data[3] = static_cast<uint32_t>(num_wg_va >> 32);
+        d.num_user_sgprs = k.num_user_sgprs;
+        d.partial_tg_requested = false;
+
+        if (!gm_native_ib_emit_dispatch(&ib, &d)) {
+            res.error = "gm_native_ib_emit_dispatch failed";
+            return res;
+        }
+    }
+
+    if (!gm_native_ib_finalize(&ib)) {
+        res.error = "gm_native_ib_finalize failed";
+        return res;
+    }
+
+    cpu_full_fence();
+
+    struct rdna4n_cs_ib cs_ib = {};
+    cs_ib.va_start = ib_bo_.gpu_va;
+    cs_ib.ib_bytes = ib.len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    cs_ib.ip_type = AMDGPU_HW_IP_COMPUTE;
+    cs_ib.flags = 0u;
+
+    struct acd_cs_plan plan = {};
+    plan.ctx_id = impl_->ctx_id;
+    plan.ibs = &cs_ib;
+    plan.n_ibs = 1u;
+    plan.ring_mask = (1u << ACD_RING_COMPUTE);
+
+    struct rdna4n_cs_timeline_out submit_out = {};
+    int r = ac_drm_darwin_submit_pm4_timeline(impl_->drm_dev, &plan,
+                                              nullptr, 0u, nullptr, 0u,
+                                              timeout_ns, &submit_out);
+    if (r != 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "ac_drm_darwin_submit_pm4_timeline failed: %d", r);
+        res.error = msg;
+        return res;
+    }
+
+    bool busy = false;
+    r = ac_drm_darwin_wait_seqno(impl_->drm_dev, submit_out.seqno, timeout_ns, &busy);
+    if (r != 0 || busy) {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "ac_drm_darwin_wait_seqno(seq=0x%llx) failed: r=%d busy=%d",
+                      (unsigned long long)submit_out.seqno, r, busy ? 1 : 0);
+        res.error = msg;
+        return res;
+    }
+
+    cpu_full_fence();
+
+    res.ok = true;
+    res.used_umq = (submit_out.seqno & kAcdSeqRingUmq) != 0ull;
+    res.seqno = submit_out.seqno;
+    res.ib_dwords = ib.len_dw;
+    res.l0_barriers = ib.l0_barriers_emitted;
+    res.host_barriers = ib.host_barriers_emitted;
+    res.scratch_tmpring_size = active_tmpring;
+    res.scratch_va = active_scratch_va;
+    return res;
+#endif
+}
+
+} // namespace gm::native

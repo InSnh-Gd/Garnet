@@ -678,6 +678,16 @@ pm4_gfx3d_test = executable(
 )
 test('pm4-gfx3d', pm4_gfx3d_test, suite: ['host', 'metal', 'pm4'])
 
+native_compute_m05_test = executable(
+  'garnet-native-compute-test',
+  files('../../src/garnet-metal/tests/test_native_compute_m05.cpp'),
+  include_directories: [inc_garnet_metal, inc_emu_rdna4],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('native-compute-pure', native_compute_m05_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',
