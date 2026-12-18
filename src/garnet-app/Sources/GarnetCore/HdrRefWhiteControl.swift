@@ -244,7 +244,7 @@ public enum GarnetHdrRefWhiteControl {
         )
     }
 
-    public static func collectIoregSnapshot(env: GarnetEnvironment) -> GarnetHdrRefWhiteIoregSnapshot {
+    public static func collectIoregSnapshot(env: HostEnvironment) -> GarnetHdrRefWhiteIoregSnapshot {
         let driverIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
         return parseIoregSnapshot(driverIoreg: driverIoreg)
     }
