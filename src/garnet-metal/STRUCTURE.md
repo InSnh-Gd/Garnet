@@ -57,6 +57,9 @@ Zero-Vulkan, zero-`metal2vulkan`, zero-runtime-SPIR-V, zero-`libLLVM` pure-nativ
 | `native/gm_native_mtl4.{h,cpp}` | 272-byte `NativeTensorGpuDescriptor`, `NativeMtl4CommandAllocator`, `NativeMtl4ArgumentTable`, and `mtl4_indirect_threads` planner + CPU oracle. |
 | `native/gm_native_fx_runner.{h,cpp}` | Pure-native `garnet-fx` MLFG Wave32 WMMA (`f16`/`fp8`), spatial denoise, and temporal denoise planners over `GMNIRB1`. |
 | `native/gm_native_fsr3_layout.{h,cpp}` | Pure-native FSR 3.1.6 key selector, `GMFL1` reflection metadata codec (`ClassB_FxMeta`), and GFX12 compute dispatch planner (`optical_search_wave` policy) over `GMNIRB1`. |
+| `native/gm_native_mtl_state.{h,cpp}`, `native/gm_native_mtl_gfx_state.{h,cpp}` | Host-testable pure C++17 validation/bounds/layout/region-copy/sampler/depth-stencil/render-pipeline/render-pass/GFX12-RSRC encoding helpers (zero ObjC/Darwin/Mesa deps). |
+| `native/gm_native_objc_shell.{h,mm}`, `native/gm_native_objc_objects.{h,mm}` | Exported `GarnetDevice` principal class + hidden compute/buffer/library/pipeline/queue/command-buffer/compute-encoder/blit-encoder ObjC++ shell (`-fobjc-arc`, `-fvisibility=hidden`). |
+| `native/gm_native_objc_texture.{h,mm}`, `native/gm_native_objc_render.{h,mm}`, `native/gm_native_objc_drawable.{h,mm}` | Hidden ObjC++ `GarnetNativeTexture` (1D/2D/3D/Cube/2DArray/views/IOSurface), `GarnetNativeSamplerState`, `GarnetNativeDepthStencilState`, `GarnetNativeRenderPipelineState` (`AIR -> NIR -> ACO GFX12`), `GarnetNativeRenderCommandEncoder`, `GarnetNativeDrawable`, and texture<->buffer/texture<->texture SDMA blits. |
 
 ## Objective-C ABI shell units (`garnet_*.m`)
 

@@ -59,6 +59,8 @@
                                         reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                              error:(NSError **)error;
 - (nullable id)newTextureWithDescriptor:(id)desc;
+- (nullable id)newHeapWithDescriptor:(id)desc;
+- (nullable id)newEvent;
 - (nullable id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error;
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)desc error:(NSError **)error;
 @end
@@ -430,14 +432,20 @@ int main(int argc, char **argv) {
 
         /* 7. Fail-closed negative checks */
         const uint64_t unsupBefore = [dev unsupportedSelectorCalls];
-        id badTex = [dev newTextureWithDescriptor:(id)[NSObject new]];
+        id badHeap = [dev newHeapWithDescriptor:(id)[NSObject new]];
+        id badEvent = [dev newEvent];
         err = nil;
         id badSrcLib = [dev newLibraryWithSource:@"kernel void k(){}" options:nil error:&err];
-        NSError *rErr = nil;
-        id badRps = [dev newRenderPipelineStateWithDescriptor:(id)[NSObject new] error:&rErr];
         const uint64_t unsupAfter = [dev unsupportedSelectorCalls];
-        if (badTex || badSrcLib || !err || badRps || !rErr || (unsupAfter - unsupBefore) != 3ull) {
+        if (badHeap || badEvent || badSrcLib || !err || (unsupAfter - unsupBefore) != 3ull) {
             return fail("unsupported selector fail-closed/telemetry check failed");
+        }
+        /* Implemented selectors must still reject invalid descriptor classes cleanly. */
+        NSError *rErr = nil;
+        id badTex = [dev newTextureWithDescriptor:(id)[NSObject new]];
+        id badRps = [dev newRenderPipelineStateWithDescriptor:(id)[NSObject new] error:&rErr];
+        if (badTex || badRps || !rErr) {
+            return fail("invalid descriptor passed to texture/render factory must fail closed");
         }
         if ([dev newBufferWithLength:0 options:0] != nil) {
             return fail("zero-length buffer must fail closed");

@@ -1,0 +1,174 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_texture.h - Hidden-visibility Objective-C++ MTLTexture,
+ * MTLSamplerState, and MTLDepthStencilState objects plus texture<->buffer and
+ * texture<->texture blit execution helpers backed by gm_native_surface,
+ * gm_native_iosurface, and gm_native_mtl_gfx_state.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TEXTURE_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TEXTURE_H
+
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <Metal/Metal.h>
+
+#include "gm_native_iosurface.h"
+#include "gm_native_mtl_gfx_state.h"
+#include "gm_native_objc_objects.h"
+#include "gm_native_surface.h"
+
+#include <cstdint>
+#include <memory>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@class GarnetNativeTexture;
+@class GarnetNativeSamplerState;
+@class GarnetNativeDepthStencilState;
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeTexture : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, readonly) MTLTextureType textureType;
+@property (nonatomic, readonly) MTLPixelFormat pixelFormat;
+@property (nonatomic, readonly) NSUInteger width;
+@property (nonatomic, readonly) NSUInteger height;
+@property (nonatomic, readonly) NSUInteger depth;
+@property (nonatomic, readonly) NSUInteger mipmapLevelCount;
+@property (nonatomic, readonly) NSUInteger arrayLength;
+@property (nonatomic, readonly) NSUInteger sampleCount;
+@property (nonatomic, readonly) MTLTextureUsage usage;
+@property (nonatomic, readonly) MTLStorageMode storageMode;
+@property (nonatomic, readonly) MTLCPUCacheMode cpuCacheMode;
+@property (nonatomic, readonly) MTLResourceOptions resourceOptions;
+@property (nonatomic, readonly, getter=isFramebufferOnly) BOOL framebufferOnly;
+@property (nonatomic, readonly, nullable) GarnetNativeTexture *parentTexture;
+@property (nonatomic, readonly) NSUInteger parentRelativeLevel;
+@property (nonatomic, readonly) NSUInteger parentRelativeSlice;
+@property (nonatomic, readonly, nullable) IOSurfaceRef iosurface;
+@property (nonatomic, readonly) NSUInteger iosurfacePlane;
+@property (nonatomic, readonly, nullable) id buffer;
+@property (nonatomic, readonly) NSUInteger bufferOffset;
+@property (nonatomic, readonly) NSUInteger bufferBytesPerRow;
+@property (nonatomic, copy, nullable) NSString *label;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                            iosurface:(IOSurfaceRef)surface
+                                plane:(NSUInteger)plane
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+                slice:(NSUInteger)slice
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+        bytesPerImage:(NSUInteger)bytesPerImage;
+
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow;
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+   bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level
+           slice:(NSUInteger)slice;
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level;
+
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat;
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                 textureType:(MTLTextureType)textureType
+                                      levels:(NSRange)levelRange
+                                      slices:(NSRange)sliceRange;
+
+/* Internal pure-native accessors (hidden). */
+- (uint64_t)gmBaseGpuVA;
+- (uint64_t)gmAllocationSize;
+- (nullable void *)gmCpuPointer;
+- (BOOL)gmIsLinear;
+- (BOOL)gmHasIoSurface;
+- (const gm::native::mtl::ValidatedTexDesc &)gmValidatedDesc;
+- (const gm::native::mtl::LinearTexLayout &)gmLinearLayout;
+- (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout;
+- (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan;
+- (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
+                   error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
+- (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error;
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeSamplerState : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, readonly, copy, nullable) NSString *label;
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (void)gmCopySqImgSamp:(uint32_t *)outDesc4;
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface GarnetNativeDepthStencilState : NSObject
+
+@property (nonatomic, readonly, nullable, weak) GarnetDevice *device;
+@property (nonatomic, readonly, copy, nullable) NSString *label;
+
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device
+                             descriptor:(id)descriptor
+                                  error:(NSError * _Nullable * _Nullable)error;
+
+- (const gm_native_gfx_depth_stencil_state_t &)gmState;
+
+@end
+
+namespace gm::native::mtl {
+
+/* Texture<->buffer and texture<->texture blit recorders (invoked by BlitCommandEncoder). */
+void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceBuffer, NSUInteger sourceOffset,
+                            NSUInteger sourceBytesPerRow, NSUInteger sourceBytesPerImage,
+                            MTLSize sourceSize, id destinationTexture,
+                            NSUInteger destinationSlice, NSUInteger destinationLevel,
+                            MTLOrigin destinationOrigin);
+
+void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceTexture, NSUInteger sourceSlice,
+                            NSUInteger sourceLevel, MTLOrigin sourceOrigin,
+                            MTLSize sourceSize, id destinationBuffer,
+                            NSUInteger destinationOffset, NSUInteger destinationBytesPerRow,
+                            NSUInteger destinationBytesPerImage);
+
+void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceTexture, NSUInteger sourceSlice,
+                            NSUInteger sourceLevel, MTLOrigin sourceOrigin,
+                            MTLSize sourceSize, id destinationTexture,
+                            NSUInteger destinationSlice, NSUInteger destinationLevel,
+                            MTLOrigin destinationOrigin);
+
+} // namespace gm::native::mtl
+
+NS_ASSUME_NONNULL_END
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_OBJC_TEXTURE_H */

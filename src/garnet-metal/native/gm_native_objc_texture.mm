@@ -1,0 +1,1013 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_texture.mm - Pure-native Objective-C++ MTLTexture,
+ * MTLSamplerState, MTLDepthStencilState, IOSurface-backed texture sync, and
+ * texture<->buffer / texture<->texture blit implementations.
+ */
+#import "gm_native_objc_texture.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace {
+
+static gm::native::TextureType to_surface_tex_type(gm::native::mtl::MtlTextureType t) {
+    return static_cast<gm::native::TextureType>(static_cast<uint32_t>(t));
+}
+
+static gm::native::PixelFormat to_surface_pixel_format(uint32_t mtl_fmt) {
+    return static_cast<gm::native::PixelFormat>(mtl_fmt);
+}
+
+static gm::native::NativeTextureDesc make_native_tex_desc(
+    const gm::native::mtl::ValidatedTexDesc &v) {
+    gm::native::NativeTextureDesc d;
+    d.texture_type = to_surface_tex_type(v.texture_type);
+    d.pixel_format = to_surface_pixel_format(v.pixel_format);
+    d.width = v.width;
+    d.height = v.height;
+    d.depth = v.depth;
+    d.mipmap_levels = v.mipmap_levels;
+    d.array_length = v.array_length;
+    d.sample_count = v.sample_count;
+    d.linear = v.prefer_linear;
+    d.allow_dcc = !v.prefer_linear;
+    d.storage_write = (v.usage & static_cast<uint64_t>(gm::native::mtl::MtlTextureUsage::ShaderWrite)) != 0ull;
+    return d;
+}
+
+static uint32_t iosurface_fourcc_from_mtl_fmt(uint32_t mtl_fmt) {
+    switch (mtl_fmt) {
+    case 80u:
+    case 81u:  return gm::native::kIosFourccBGRA;
+    case 70u:
+    case 71u:  return gm::native::kIosFourccRGBA;
+    case 90u:  return gm::native::kIosFourccAB30;
+    case 94u:  return gm::native::kIosFourccL10R;
+    case 115u: return gm::native::kIosFourccRGhA;
+    default:   return 0u;
+    }
+}
+
+static void cpu_barrier_release() {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+static void cpu_barrier_acquire() {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+static NSInteger status_code(gm::native::mtl::MtlStatus st) {
+    switch (st) {
+    case gm::native::mtl::MtlStatus::Unsupported:
+        return 1;
+    case gm::native::mtl::MtlStatus::InvalidArgument:
+    case gm::native::mtl::MtlStatus::OutOfBounds:
+    case gm::native::mtl::MtlStatus::Overlap:
+        return 5;
+    default:
+        return 4;
+    }
+}
+
+} // namespace
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeTexture
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeTexture {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    gm::native::NativeBuffer _bo;
+    BOOL _ownsBO;
+    gm::native::mtl::ValidatedTexDesc _desc;
+    gm::native::mtl::LinearTexLayout _linearLayout;
+    gm::native::NativeSurfaceLayout _surfaceLayout;
+    gm::native::IoSurfaceImportPlan _iosPlan;
+    IOSurfaceRef _iosurface;
+    NSUInteger _iosurfacePlane;
+    uint32_t _iosBytesPerRow;
+    BOOL _hasIoSurface;
+    GarnetNativeTexture *_parentTexture;
+    NSUInteger _parentRelLevel;
+    NSUInteger _parentRelSlice;
+    uint64_t _viewOffsetBytes;
+}
+
+- (nullable instancetype)initCommonWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                                     device:(GarnetDevice *)device
+                                 descriptor:(id)descriptor
+                                  iosurface:(nullable IOSurfaceRef)surface
+                                      plane:(NSUInteger)plane
+                                      error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newTextureWithDescriptor requires a valid MTLTextureDescriptor");
+        }
+        return nil;
+    }
+
+    MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
+    gm::native::mtl::TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(td.textureType);
+    in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    in.width = static_cast<uint64_t>(td.width);
+    in.height = static_cast<uint64_t>(td.height);
+    in.depth = static_cast<uint64_t>(td.depth);
+    in.mipmap_levels = static_cast<uint64_t>(td.mipmapLevelCount);
+    in.array_length = static_cast<uint64_t>(td.arrayLength);
+    in.sample_count = static_cast<uint64_t>(td.sampleCount);
+    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
+    in.usage = static_cast<uint64_t>(td.usage);
+    in.iosurface_backed = (surface != nullptr);
+
+    std::string err;
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    if (vst != gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                status_code(vst), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+
+    if (surface != nullptr) {
+        const size_t planeCount = std::max<size_t>(1u, IOSurfaceGetPlaneCount(surface));
+        if (plane >= planeCount) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(5, @"IOSurface plane index out of bounds");
+            }
+            return nil;
+        }
+        const uint32_t bpr = static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(surface, plane));
+        const size_t iosW = IOSurfaceGetWidthOfPlane(surface, plane);
+        const size_t iosH = IOSurfaceGetHeightOfPlane(surface, plane);
+        const size_t allocSize = IOSurfaceGetAllocSize(surface);
+        if (iosW < _desc.width || iosH < _desc.height ||
+            bpr < static_cast<uint64_t>(_desc.width) * _desc.bpe) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    5, @"IOSurface dimensions or bytesPerRow smaller than MTLTextureDescriptor");
+            }
+            return nil;
+        }
+
+        gm::native::IoSurfaceDesc iosDesc;
+        iosDesc.iosurface_id = IOSurfaceGetID(surface);
+        const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
+        iosDesc.fourcc = fourcc ? fourcc : iosurface_fourcc_from_mtl_fmt(_desc.pixel_format);
+        iosDesc.mtl_format = to_surface_pixel_format(_desc.pixel_format);
+        iosDesc.width = _desc.width;
+        iosDesc.height = _desc.height;
+        iosDesc.bytes_per_row = bpr;
+        iosDesc.bytes_per_elem = _desc.bpe;
+        iosDesc.plane_count = static_cast<uint32_t>(planeCount);
+        iosDesc.plane_index = static_cast<uint32_t>(plane);
+        iosDesc.mtl_usage = static_cast<uint32_t>(_desc.usage);
+        iosDesc.alloc_size = static_cast<uint64_t>(allocSize);
+        iosDesc.is_scanout = true;
+        iosDesc.allow_tiled = false; /* Host-staged CPU-coherent linear mirror for M5 */
+        iosDesc.allow_dcc = false;
+
+        if (core->surfaceCtxReady) {
+            _iosPlan = gm::native::plan_iosurface_import(core->surfaceCtx, iosDesc);
+            if (_iosPlan.path == gm::native::IoSurfaceBackingPath::Rejected) {
+                if (error) {
+                    *error = gm::native::mtl::make_native_objc_error(
+                        5, [NSString stringWithFormat:@"IOSurface import rejected: %s",
+                                                      _iosPlan.diagnostic.c_str()]);
+                }
+                return nil;
+            }
+        }
+        _iosBytesPerRow = bpr;
+        _iosurfacePlane = plane;
+        _iosurface = surface;
+        CFRetain(_iosurface);
+        _hasIoSurface = YES;
+    }
+
+    /* Compute linear layout matching GFX12 CB/SDMA 256B row alignment. */
+    const uint32_t rowAlign = _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+    const auto lst = gm::native::mtl::compute_linear_texture_layout(_desc, rowAlign, _linearLayout, err);
+    if (lst != gm::native::mtl::MtlStatus::Ok) {
+        if (_iosurface) {
+            CFRelease(_iosurface);
+            _iosurface = nullptr;
+        }
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                status_code(lst), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+
+    /* Compute authoritative GFX12 ac_surface layout via Mesa libaddrlib when available. */
+    const gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
+    if (core->surfaceCtxReady) {
+        if (!core->surfaceCtx.compute_layout(surfDesc, _surfaceLayout, err)) {
+            if (_iosurface) {
+                CFRelease(_iosurface);
+                _iosurface = nullptr;
+            }
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"ac_compute_surface failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        /* Keep linear layout pitch synchronized with Mesa surf_pitch (in pixels) when linear. */
+        if (_desc.prefer_linear && _surfaceLayout.is_linear && _surfaceLayout.surf_pitch > 0u &&
+            _desc.mipmap_levels == 1u && _desc.effective_slices == 1u && _desc.depth == 1u) {
+            const uint32_t mesaPitchBytes = _surfaceLayout.surf_pitch * _desc.bpe;
+            if (mesaPitchBytes >= _linearLayout.mips[0].pitch_bytes) {
+                _linearLayout.mips[0].pitch_bytes = mesaPitchBytes;
+                _linearLayout.mips[0].slice_bytes =
+                    static_cast<uint64_t>(mesaPitchBytes) * _linearLayout.mips[0].height;
+                _linearLayout.mips[0].total_bytes = _linearLayout.mips[0].slice_bytes;
+                _linearLayout.slice_stride_bytes = _linearLayout.mips[0].total_bytes;
+                _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
+            }
+        }
+    }
+
+    uint64_t allocBytes = _linearLayout.total_bytes;
+    if (_surfaceLayout.valid && _surfaceLayout.total_size > allocBytes) {
+        allocBytes = _surfaceLayout.total_size;
+    }
+    allocBytes = std::max<uint64_t>(allocBytes, 4096ull);
+    const bool isPrivate = (_desc.storage_mode == gm::native::mtl::MtlStorageMode::Private);
+    const bool preferVram = isPrivate || (core->barInfo.bar_class == gm::native::BarClass::FullBar);
+
+    {
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        if (!core->runner || !core->runner->is_initialized()) {
+            if (_iosurface) {
+                CFRelease(_iosurface);
+                _iosurface = nullptr;
+            }
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return nil;
+        }
+        bool ok = false;
+        if (isPrivate) {
+            ok = core->runner->alloc_private_buffer(allocBytes, _bo, err);
+        } else {
+            ok = core->runner->alloc_buffer(allocBytes, preferVram, _bo, err);
+        }
+        if (!ok) {
+            if (_iosurface) {
+                CFRelease(_iosurface);
+                _iosurface = nullptr;
+            }
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"texture backing alloc failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+    }
+    _ownsBO = YES;
+    _core = std::move(core);
+    _device = device;
+    _framebufferOnly = NO;
+    _label = nil;
+
+    if (_hasIoSurface && _bo.cpu) {
+        /* Initial snapshot from caller-populated IOSurface contents. */
+        [self gmSyncFromIoSurfaceWithError:nil];
+    }
+    return self;
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error {
+    return [self initCommonWithCore:std::move(core)
+                             device:device
+                         descriptor:descriptor
+                          iosurface:nullptr
+                              plane:0
+                              error:error];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                            iosurface:(IOSurfaceRef)surface
+                                plane:(NSUInteger)plane
+                                error:(NSError * _Nullable * _Nullable)error {
+    if (!surface) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"IOSurfaceRef must not be nil");
+        }
+        return nil;
+    }
+    return [self initCommonWithCore:std::move(core)
+                             device:device
+                         descriptor:descriptor
+                          iosurface:surface
+                              plane:plane
+                              error:error];
+}
+
+- (nullable instancetype)initViewFromParent:(GarnetNativeTexture *)parent
+                                  viewDesc:(const gm::native::mtl::ValidatedTexDesc &)vdesc
+                                levelStart:(NSUInteger)levelStart
+                                sliceStart:(NSUInteger)sliceStart {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = parent->_core;
+    _device = parent.device;
+    _parentTexture = parent;
+    _parentRelLevel = levelStart;
+    _parentRelSlice = sliceStart;
+    _desc = vdesc;
+    _bo = parent->_bo;
+    _ownsBO = NO;
+    _surfaceLayout = parent->_surfaceLayout;
+    _iosurface = parent->_iosurface;
+    if (_iosurface) {
+        CFRetain(_iosurface);
+    }
+    _iosurfacePlane = parent->_iosurfacePlane;
+    _iosBytesPerRow = parent->_iosBytesPerRow;
+    _hasIoSurface = parent->_hasIoSurface;
+
+    std::string err;
+    const uint32_t rowAlign = vdesc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+    gm::native::mtl::compute_linear_texture_layout(vdesc, rowAlign, _linearLayout, err);
+    if (levelStart < parent->_linearLayout.mips.size()) {
+        _viewOffsetBytes =
+            static_cast<uint64_t>(sliceStart) * parent->_linearLayout.slice_stride_bytes +
+            parent->_linearLayout.mips[levelStart].byte_offset;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_ownsBO && _core) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(_bo);
+        }
+    }
+    if (_iosurface) {
+        CFRelease(_iosurface);
+        _iosurface = nullptr;
+    }
+}
+
+/* ---- MTLTexture properties ---- */
+- (MTLTextureType)textureType { return static_cast<MTLTextureType>(_desc.texture_type); }
+- (MTLPixelFormat)pixelFormat { return static_cast<MTLPixelFormat>(_desc.pixel_format); }
+- (NSUInteger)width { return _desc.width; }
+- (NSUInteger)height { return _desc.height; }
+- (NSUInteger)depth { return _desc.depth; }
+- (NSUInteger)mipmapLevelCount { return _desc.mipmap_levels; }
+- (NSUInteger)arrayLength { return _desc.array_length; }
+- (NSUInteger)sampleCount { return _desc.sample_count; }
+- (MTLTextureUsage)usage { return static_cast<MTLTextureUsage>(_desc.usage); }
+- (MTLStorageMode)storageMode { return static_cast<MTLStorageMode>(_desc.storage_mode); }
+- (MTLCPUCacheMode)cpuCacheMode { return static_cast<MTLCPUCacheMode>(_desc.cpu_cache); }
+- (MTLResourceOptions)resourceOptions {
+    return (static_cast<MTLResourceOptions>(_desc.storage_mode) << 4) |
+           static_cast<MTLResourceOptions>(_desc.cpu_cache);
+}
+- (nullable GarnetNativeTexture *)parentTexture { return _parentTexture; }
+- (NSUInteger)parentRelativeLevel { return _parentRelLevel; }
+- (NSUInteger)parentRelativeSlice { return _parentRelSlice; }
+- (nullable IOSurfaceRef)iosurface { return _iosurface; }
+- (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+- (nullable id)buffer { return nil; }
+- (NSUInteger)bufferOffset { return 0; }
+- (NSUInteger)bufferBytesPerRow {
+    return _linearLayout.mips.empty() ? 0 : _linearLayout.mips[0].pitch_bytes;
+}
+
+/* ---- Internal accessors ---- */
+- (uint64_t)gmBaseGpuVA { return _bo.gpu_va + _viewOffsetBytes; }
+- (uint64_t)gmAllocationSize { return _bo.size; }
+- (nullable void *)gmCpuPointer {
+    if (!_bo.cpu) return nullptr;
+    return static_cast<uint8_t *>(_bo.cpu) + _viewOffsetBytes;
+}
+- (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
+- (BOOL)gmHasIoSurface { return _hasIoSurface; }
+- (const gm::native::mtl::ValidatedTexDesc &)gmValidatedDesc { return _desc; }
+- (const gm::native::mtl::LinearTexLayout &)gmLinearLayout { return _linearLayout; }
+- (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout { return _surfaceLayout; }
+- (const gm::native::IoSurfaceImportPlan &)gmIoSurfacePlan { return _iosPlan; }
+
+- (BOOL)gmBuildSqImgRsrc:(uint32_t *)outDesc8
+                   error:(NSError * _Nullable * _Nullable)error {
+    if (!outDesc8) {
+        return NO;
+    }
+    if (!_core || !_core->surfaceCtxReady || !_surfaceLayout.valid) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, @"surface context or ac_surface layout unavailable for SQ_IMG_RSRC");
+        }
+        return NO;
+    }
+    gm::native::NativeTextureViewDesc vd;
+    vd.view_type = to_surface_tex_type(_desc.texture_type);
+    vd.view_format = to_surface_pixel_format(_desc.pixel_format);
+    vd.first_level = static_cast<uint32_t>(_parentRelLevel);
+    vd.level_count = _desc.mipmap_levels;
+    vd.first_layer = static_cast<uint32_t>(_parentRelSlice);
+    vd.layer_count = _desc.effective_slices;
+    vd.allow_dcc = _surfaceLayout.gfx12_dcc_enabled;
+    std::string err;
+    if (!_core->surfaceCtx.build_image_descriptor(_surfaceLayout, _bo.gpu_va, vd, outDesc8, err)) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                4, [NSString stringWithFormat:@"build_image_descriptor failed: %s", err.c_str()]);
+        }
+        return NO;
+    }
+    return YES;
+}
+
+/* ---- IOSurface host<->GPU staging sync ---- */
+- (BOOL)gmSyncFromIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
+        return NO;
+    }
+    if (IOSurfaceLock(_iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(read) failed");
+        }
+        return NO;
+    }
+    void *base = IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane);
+    const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
+    const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
+    const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
+    size_t planeOff = 0u;
+    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    const uint64_t span = (static_cast<uint64_t>(_desc.height - 1u) * _iosBytesPerRow) + rowBytes;
+    const bool boundsOk = base && gm::native::iosurface_locked_plane_bounds_ok(
+                                      surfBase, planeBase, span, allocSize, &planeOff);
+    if (boundsOk) {
+        const auto &mip0 = _linearLayout.mips[0];
+        auto *dst = static_cast<uint8_t *>(_bo.cpu);
+        const auto *src = static_cast<const uint8_t *>(base);
+        for (uint32_t y = 0u; y < _desc.height; ++y) {
+            std::memcpy(dst + static_cast<uint64_t>(y) * mip0.pitch_bytes,
+                        src + static_cast<uint64_t>(y) * _iosBytesPerRow,
+                        static_cast<size_t>(rowBytes));
+        }
+        cpu_barrier_release();
+    }
+    IOSurfaceUnlock(_iosurface, kIOSurfaceLockReadOnly, nullptr);
+    if (!boundsOk && error) {
+        *error = gm::native::mtl::make_native_objc_error(5, @"IOSurface locked plane bounds invalid");
+    }
+    return boundsOk ? YES : NO;
+}
+
+- (BOOL)gmSyncToIoSurfaceWithError:(NSError * _Nullable * _Nullable)error {
+    if (!_hasIoSurface || !_iosurface || !_bo.cpu || _linearLayout.mips.empty()) {
+        return NO;
+    }
+    if (IOSurfaceLock(_iosurface, 0, nullptr) != kIOReturnSuccess) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(4, @"IOSurfaceLock(write) failed");
+        }
+        return NO;
+    }
+    void *base = IOSurfaceGetBaseAddressOfPlane(_iosurface, _iosurfacePlane);
+    const size_t allocSize = IOSurfaceGetAllocSize(_iosurface);
+    const uintptr_t surfBase = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(_iosurface));
+    const uintptr_t planeBase = reinterpret_cast<uintptr_t>(base);
+    size_t planeOff = 0u;
+    const uint64_t rowBytes = static_cast<uint64_t>(_desc.width) * _desc.bpe;
+    const uint64_t span = (static_cast<uint64_t>(_desc.height - 1u) * _iosBytesPerRow) + rowBytes;
+    const bool boundsOk = base && gm::native::iosurface_locked_plane_bounds_ok(
+                                      surfBase, planeBase, span, allocSize, &planeOff);
+    if (boundsOk) {
+        cpu_barrier_acquire();
+        const auto &mip0 = _linearLayout.mips[0];
+        const auto *src = static_cast<const uint8_t *>(_bo.cpu);
+        auto *dst = static_cast<uint8_t *>(base);
+        for (uint32_t y = 0u; y < _desc.height; ++y) {
+            std::memcpy(dst + static_cast<uint64_t>(y) * _iosBytesPerRow,
+                        src + static_cast<uint64_t>(y) * mip0.pitch_bytes,
+                        static_cast<size_t>(rowBytes));
+        }
+    }
+    IOSurfaceUnlock(_iosurface, 0, nullptr);
+    if (!boundsOk && error) {
+        *error = gm::native::mtl::make_native_objc_error(5, @"IOSurface locked plane bounds invalid");
+    }
+    return boundsOk ? YES : NO;
+}
+
+/* ---- CPU replaceRegion / getBytes ---- */
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+                slice:(NSUInteger)slice
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+        bytesPerImage:(NSUInteger)bytesPerImage {
+    if (!pixelBytes || !_bo.cpu || !_desc.prefer_linear) {
+        return;
+    }
+    gm::native::mtl::TexRegionInput ri;
+    ri.origin_x = region.origin.x;
+    ri.origin_y = region.origin.y;
+    ri.origin_z = region.origin.z;
+    ri.width = region.size.width;
+    ri.height = region.size.height;
+    ri.depth = region.size.depth;
+    ri.mip_level = level;
+    ri.slice = slice;
+    ri.bytes_per_row = bytesPerRow;
+    ri.bytes_per_image = bytesPerImage;
+    gm::native::mtl::ValidatedTexRegion vr;
+    std::string err;
+    if (gm::native::mtl::validate_texture_region(_desc, ri, true, vr, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        return;
+    }
+    gm::native::mtl::copy_texture_region_cpu(
+        [self gmCpuPointer], _linearLayout, _desc, vr, const_cast<void *>(pixelBytes), true, err);
+    cpu_barrier_release();
+    if (_hasIoSurface) {
+        [self gmSyncToIoSurfaceWithError:nil];
+    }
+}
+
+- (void)replaceRegion:(MTLRegion)region
+          mipmapLevel:(NSUInteger)level
+            withBytes:(const void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow {
+    [self replaceRegion:region
+            mipmapLevel:level
+                  slice:0
+              withBytes:pixelBytes
+            bytesPerRow:bytesPerRow
+          bytesPerImage:0];
+}
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+   bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level
+           slice:(NSUInteger)slice {
+    if (!pixelBytes || !_bo.cpu || !_desc.prefer_linear) {
+        return;
+    }
+    cpu_barrier_acquire();
+    gm::native::mtl::TexRegionInput ri;
+    ri.origin_x = region.origin.x;
+    ri.origin_y = region.origin.y;
+    ri.origin_z = region.origin.z;
+    ri.width = region.size.width;
+    ri.height = region.size.height;
+    ri.depth = region.size.depth;
+    ri.mip_level = level;
+    ri.slice = slice;
+    ri.bytes_per_row = bytesPerRow;
+    ri.bytes_per_image = bytesPerImage;
+    gm::native::mtl::ValidatedTexRegion vr;
+    std::string err;
+    if (gm::native::mtl::validate_texture_region(_desc, ri, true, vr, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        return;
+    }
+    gm::native::mtl::copy_texture_region_cpu(
+        [self gmCpuPointer], _linearLayout, _desc, vr, pixelBytes, false, err);
+}
+
+- (void)getBytes:(void *)pixelBytes
+     bytesPerRow:(NSUInteger)bytesPerRow
+      fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level {
+    [self getBytes:pixelBytes
+       bytesPerRow:bytesPerRow
+     bytesPerImage:0
+        fromRegion:region
+       mipmapLevel:level
+             slice:0];
+}
+
+/* ---- Texture views ---- */
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat {
+    return [self newTextureViewWithPixelFormat:pixelFormat
+                                   textureType:self.textureType
+                                        levels:NSMakeRange(0, self.mipmapLevelCount)
+                                        slices:NSMakeRange(0, _desc.effective_slices)];
+}
+
+- (nullable id)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                 textureType:(MTLTextureType)textureType
+                                      levels:(NSRange)levelRange
+                                      slices:(NSRange)sliceRange {
+    gm::native::mtl::TexViewInput vi;
+    vi.view_format = static_cast<uint32_t>(pixelFormat);
+    vi.view_type = static_cast<uint64_t>(textureType);
+    vi.level_start = levelRange.location;
+    vi.level_count = levelRange.length;
+    vi.slice_start = sliceRange.location;
+    vi.slice_count = sliceRange.length;
+    gm::native::mtl::ValidatedTexDesc vdesc;
+    std::string err;
+    if (gm::native::mtl::validate_texture_view(_desc, vi, vdesc, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        return nil;
+    }
+    return [[GarnetNativeTexture alloc] initViewFromParent:self
+                                                  viewDesc:vdesc
+                                                levelStart:_parentRelLevel + levelRange.location
+                                                sliceStart:_parentRelSlice + sliceRange.location];
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeSamplerState
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeSamplerState {
+    uint32_t _sqSamp[4];
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core || !descriptor || ![descriptor isKindOfClass:[MTLSamplerDescriptor class]]) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newSamplerStateWithDescriptor requires MTLSamplerDescriptor");
+        }
+        return nil;
+    }
+    MTLSamplerDescriptor *sd = static_cast<MTLSamplerDescriptor *>(descriptor);
+    gm::native::mtl::SamplerDescInput in;
+    in.s_address_mode = static_cast<uint32_t>(sd.sAddressMode);
+    in.t_address_mode = static_cast<uint32_t>(sd.tAddressMode);
+    in.r_address_mode = static_cast<uint32_t>(sd.rAddressMode);
+    in.min_filter = static_cast<uint32_t>(sd.minFilter);
+    in.mag_filter = static_cast<uint32_t>(sd.magFilter);
+    in.mip_filter = static_cast<uint32_t>(sd.mipFilter);
+    in.max_anisotropy = static_cast<uint64_t>(sd.maxAnisotropy);
+    in.lod_min_clamp = sd.lodMinClamp;
+    in.lod_max_clamp = sd.lodMaxClamp;
+    in.compare_function = static_cast<uint32_t>(sd.compareFunction);
+    in.border_color = static_cast<uint32_t>(sd.borderColor);
+    in.normalized_coords = sd.normalizedCoordinates ? true : false;
+
+    std::string err;
+    const auto vst = gm::native::mtl::validate_sampler_desc(in, err);
+    if (vst != gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                status_code(vst), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+
+    gm::native::NativeSamplerDesc ns;
+    ns.s_address_mode = static_cast<gm::native::SamplerAddressMode>(in.s_address_mode);
+    ns.t_address_mode = static_cast<gm::native::SamplerAddressMode>(in.t_address_mode);
+    ns.r_address_mode = static_cast<gm::native::SamplerAddressMode>(in.r_address_mode);
+    ns.min_filter = static_cast<gm::native::SamplerMinMagFilter>(in.min_filter);
+    ns.mag_filter = static_cast<gm::native::SamplerMinMagFilter>(in.mag_filter);
+    ns.mip_filter = static_cast<gm::native::SamplerMipFilter>(in.mip_filter);
+    ns.max_anisotropy = static_cast<uint32_t>(in.max_anisotropy);
+    ns.lod_min_clamp = in.lod_min_clamp;
+    ns.lod_max_clamp = in.lod_max_clamp;
+    ns.compare_enable = (in.compare_function != 0u);
+    ns.compare_function = static_cast<gm::native::CompareFunction>(in.compare_function);
+    ns.border_color = static_cast<gm::native::SamplerBorderColor>(in.border_color);
+    ns.normalized_coords = in.normalized_coords;
+
+    std::memset(_sqSamp, 0, sizeof(_sqSamp));
+    if (core->surfaceCtxReady) {
+        if (!core->surfaceCtx.build_sampler_descriptor(ns, _sqSamp, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"build_sampler_descriptor failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+    }
+    _device = device;
+    _label = [sd.label copy];
+    return self;
+}
+
+- (void)gmCopySqImgSamp:(uint32_t *)outDesc4 {
+    if (outDesc4) {
+        std::memcpy(outDesc4, _sqSamp, sizeof(_sqSamp));
+    }
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeDepthStencilState
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeDepthStencilState {
+    gm_native_gfx_depth_stencil_state_t _state;
+}
+
+- (nullable instancetype)initWithDevice:(GarnetDevice *)device
+                             descriptor:(id)descriptor
+                                  error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!descriptor || ![descriptor isKindOfClass:[MTLDepthStencilDescriptor class]]) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newDepthStencilStateWithDescriptor requires MTLDepthStencilDescriptor");
+        }
+        return nil;
+    }
+    MTLDepthStencilDescriptor *dsd = static_cast<MTLDepthStencilDescriptor *>(descriptor);
+    gm::native::mtl::DepthStencilDescInput in;
+    in.depth_compare_func = static_cast<uint64_t>(dsd.depthCompareFunction);
+    in.depth_write_enable = dsd.depthWriteEnabled ? true : false;
+    if (dsd.frontFaceStencil) {
+        in.has_front_stencil = true;
+        in.front_stencil.compare_func = static_cast<uint64_t>(dsd.frontFaceStencil.stencilCompareFunction);
+        in.front_stencil.fail_op = static_cast<uint64_t>(dsd.frontFaceStencil.stencilFailureOperation);
+        in.front_stencil.depth_fail_op = static_cast<uint64_t>(dsd.frontFaceStencil.depthFailureOperation);
+        in.front_stencil.pass_op = static_cast<uint64_t>(dsd.frontFaceStencil.depthStencilPassOperation);
+        in.front_stencil.read_mask = dsd.frontFaceStencil.readMask;
+        in.front_stencil.write_mask = dsd.frontFaceStencil.writeMask;
+    }
+    if (dsd.backFaceStencil) {
+        in.has_back_stencil = true;
+        in.back_stencil.compare_func = static_cast<uint64_t>(dsd.backFaceStencil.stencilCompareFunction);
+        in.back_stencil.fail_op = static_cast<uint64_t>(dsd.backFaceStencil.stencilFailureOperation);
+        in.back_stencil.depth_fail_op = static_cast<uint64_t>(dsd.backFaceStencil.depthFailureOperation);
+        in.back_stencil.pass_op = static_cast<uint64_t>(dsd.backFaceStencil.depthStencilPassOperation);
+        in.back_stencil.read_mask = dsd.backFaceStencil.readMask;
+        in.back_stencil.write_mask = dsd.backFaceStencil.writeMask;
+    }
+
+    std::string err;
+    const auto st = gm::native::mtl::encode_depth_stencil_state(in, _state, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                status_code(st), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    _device = device;
+    _label = [dsd.label copy];
+    return self;
+}
+
+- (const gm_native_gfx_depth_stencil_state_t &)gmState {
+    return _state;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * Texture <-> Buffer and Texture <-> Texture Blit Recorders
+ * ------------------------------------------------------------------------- */
+
+namespace gm::native::mtl {
+
+void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceBuffer, NSUInteger sourceOffset,
+                            NSUInteger sourceBytesPerRow, NSUInteger sourceBytesPerImage,
+                            MTLSize sourceSize, id destinationTexture,
+                            NSUInteger destinationSlice, NSUInteger destinationLevel,
+                            MTLOrigin destinationOrigin) {
+    if (![sourceBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        ![destinationTexture isKindOfClass:[GarnetNativeTexture class]]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"copyFromBuffer:toTexture: requires GarnetNativeBuffer and GarnetNativeTexture")];
+        return;
+    }
+    GarnetNativeBuffer *src = static_cast<GarnetNativeBuffer *>(sourceBuffer);
+    GarnetNativeTexture *dst = static_cast<GarnetNativeTexture *>(destinationTexture);
+    BufTexCopyValidation v;
+    std::string err;
+    const auto st = validate_buf_tex_copy(
+        true, static_cast<uint64_t>(src.length), sourceOffset,
+        sourceBytesPerRow, sourceBytesPerImage, [dst gmValidatedDesc],
+        destinationSlice, destinationLevel,
+        destinationOrigin.x, destinationOrigin.y, destinationOrigin.z,
+        sourceSize.width, sourceSize.height, sourceSize.depth, v, err);
+    if (st != MtlStatus::Ok) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) return;
+
+    auto core = [cmdBuf gmCore];
+    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        if (![dst gmIsLinear]) {
+            return make_native_objc_error(
+                1, @"UNSUPPORTED: copyFromBuffer:toTexture: for Private tiled textures requires compute/SDMA tiled blit");
+        }
+        const auto &td = [dst gmValidatedDesc];
+        const auto &tl = [dst gmLinearLayout];
+        if (destinationLevel >= tl.mips.size()) {
+            return make_native_objc_error(5, @"destination mip level out of bounds");
+        }
+        const auto &ml = tl.mips[destinationLevel];
+        const uint64_t xBlk = destinationOrigin.x / td.blk_w;
+        const uint64_t yBlk = destinationOrigin.y / td.blk_h;
+        const uint64_t sliceBase = destinationSlice * tl.slice_stride_bytes + ml.byte_offset;
+
+        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+            const uint64_t dstZ = sliceBase + (destinationOrigin.z + z) * ml.slice_bytes;
+            const uint64_t srcZ = v.buf_start_offset + z * v.buf_img_stride;
+            for (uint64_t r = 0; r < v.row_count; ++r) {
+                const uint64_t dstOff = dstZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
+                const uint64_t srcOff = srcZ + r * v.buf_row_stride;
+                ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+            }
+        }
+        {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            const auto res = core->runner->run_sdma_copies(ops);
+            if (!res.ok) {
+                return make_native_objc_error(
+                    4, [NSString stringWithFormat:@"SDMA buf->tex copy failed: %s", res.error.c_str()]);
+            }
+        }
+        if ([dst gmHasIoSurface]) {
+            [dst gmSyncToIoSurfaceWithError:nil];
+        }
+        return nil;
+    }];
+}
+
+void record_blit_tex_to_buf(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceTexture, NSUInteger sourceSlice,
+                            NSUInteger sourceLevel, MTLOrigin sourceOrigin,
+                            MTLSize sourceSize, id destinationBuffer,
+                            NSUInteger destinationOffset, NSUInteger destinationBytesPerRow,
+                            NSUInteger destinationBytesPerImage) {
+    if (![sourceTexture isKindOfClass:[GarnetNativeTexture class]] ||
+        ![destinationBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"copyFromTexture:toBuffer: requires GarnetNativeTexture and GarnetNativeBuffer")];
+        return;
+    }
+    GarnetNativeTexture *src = static_cast<GarnetNativeTexture *>(sourceTexture);
+    GarnetNativeBuffer *dst = static_cast<GarnetNativeBuffer *>(destinationBuffer);
+    BufTexCopyValidation v;
+    std::string err;
+    const auto st = validate_buf_tex_copy(
+        false, static_cast<uint64_t>(dst.length), destinationOffset,
+        destinationBytesPerRow, destinationBytesPerImage, [src gmValidatedDesc],
+        sourceSlice, sourceLevel,
+        sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
+        sourceSize.width, sourceSize.height, sourceSize.depth, v, err);
+    if (st != MtlStatus::Ok) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) return;
+
+    auto core = [cmdBuf gmCore];
+    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        if (![src gmIsLinear]) {
+            return make_native_objc_error(
+                1, @"UNSUPPORTED: copyFromTexture:toBuffer: for Private tiled textures requires compute/SDMA detile blit");
+        }
+        const auto &td = [src gmValidatedDesc];
+        const auto &tl = [src gmLinearLayout];
+        if (sourceLevel >= tl.mips.size()) {
+            return make_native_objc_error(5, @"source mip level out of bounds");
+        }
+        const auto &ml = tl.mips[sourceLevel];
+        const uint64_t xBlk = sourceOrigin.x / td.blk_w;
+        const uint64_t yBlk = sourceOrigin.y / td.blk_h;
+        const uint64_t sliceBase = sourceSlice * tl.slice_stride_bytes + ml.byte_offset;
+
+        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+            const uint64_t srcZ = sliceBase + (sourceOrigin.z + z) * ml.slice_bytes;
+            const uint64_t dstZ = v.buf_start_offset + z * v.buf_img_stride;
+            for (uint64_t r = 0; r < v.row_count; ++r) {
+                const uint64_t srcOff = srcZ + (yBlk + r) * ml.pitch_bytes + xBlk * td.bpe;
+                const uint64_t dstOff = dstZ + r * v.buf_row_stride;
+                ops.push_back({[src gmBaseGpuVA] + srcOff, [dst gmBaseGpuVA] + dstOff, v.row_bytes});
+            }
+        }
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        const auto res = core->runner->run_sdma_copies(ops);
+        if (!res.ok) {
+            return make_native_objc_error(
+                4, [NSString stringWithFormat:@"SDMA tex->buf copy failed: %s", res.error.c_str()]);
+        }
+        return nil;
+    }];
+}
+
+void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
+                            id sourceTexture, NSUInteger sourceSlice,
+                            NSUInteger sourceLevel, MTLOrigin sourceOrigin,
+                            MTLSize sourceSize, id destinationTexture,
+                            NSUInteger destinationSlice, NSUInteger destinationLevel,
+                            MTLOrigin destinationOrigin) {
+    if (![sourceTexture isKindOfClass:[GarnetNativeTexture class]] ||
+        ![destinationTexture isKindOfClass:[GarnetNativeTexture class]]) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            5, @"copyFromTexture:toTexture: requires GarnetNativeTexture operands")];
+        return;
+    }
+    GarnetNativeTexture *src = static_cast<GarnetNativeTexture *>(sourceTexture);
+    GarnetNativeTexture *dst = static_cast<GarnetNativeTexture *>(destinationTexture);
+    bool isNoop = false;
+    std::string err;
+    const auto st = validate_tex_tex_copy(
+        [src gmValidatedDesc], sourceSlice, sourceLevel,
+        sourceOrigin.x, sourceOrigin.y, sourceOrigin.z,
+        [dst gmValidatedDesc], destinationSlice, destinationLevel,
+        destinationOrigin.x, destinationOrigin.y, destinationOrigin.z,
+        sourceSize.width, sourceSize.height, sourceSize.depth, isNoop, err);
+    if (st != MtlStatus::Ok) {
+        [cmdBuf gmRecordEncodeError:make_native_objc_error(
+            status_code(st), [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (isNoop) return;
+
+    auto core = [cmdBuf gmCore];
+    [cmdBuf gmAppendExternalBatch:^NSError * _Nullable {
+        if (![src gmIsLinear] || ![dst gmIsLinear]) {
+            return make_native_objc_error(
+                1, @"UNSUPPORTED: copyFromTexture:toTexture: for Private tiled textures requires SDMA T2T/compute blit");
+        }
+        const auto &sd = [src gmValidatedDesc];
+        const auto &sl = [src gmLinearLayout];
+        const auto &dd = [dst gmValidatedDesc];
+        const auto &dl = [dst gmLinearLayout];
+        if (sourceLevel >= sl.mips.size() || destinationLevel >= dl.mips.size()) {
+            return make_native_objc_error(5, @"texture-to-texture mip level out of bounds");
+        }
+        const auto &sml = sl.mips[sourceLevel];
+        const auto &dml = dl.mips[destinationLevel];
+        const uint64_t rowBytes = ((sourceSize.width + sd.blk_w - 1u) / sd.blk_w) * sd.bpe;
+        const uint64_t rowCount = (sourceSize.height + sd.blk_h - 1u) / sd.blk_h;
+        const uint64_t sBase = sourceSlice * sl.slice_stride_bytes + sml.byte_offset;
+        const uint64_t dBase = destinationSlice * dl.slice_stride_bytes + dml.byte_offset;
+
+        std::vector<NativeComputeRunner::NativeSdmaCopySpec> ops;
+        for (uint64_t z = 0; z < sourceSize.depth; ++z) {
+            const uint64_t sZ = sBase + (sourceOrigin.z + z) * sml.slice_bytes;
+            const uint64_t dZ = dBase + (destinationOrigin.z + z) * dml.slice_bytes;
+            for (uint64_t r = 0; r < rowCount; ++r) {
+                const uint64_t sOff =
+                    sZ + ((sourceOrigin.y / sd.blk_h) + r) * sml.pitch_bytes + (sourceOrigin.x / sd.blk_w) * sd.bpe;
+                const uint64_t dOff =
+                    dZ + ((destinationOrigin.y / dd.blk_h) + r) * dml.pitch_bytes + (destinationOrigin.x / dd.blk_w) * dd.bpe;
+                ops.push_back({[src gmBaseGpuVA] + sOff, [dst gmBaseGpuVA] + dOff, rowBytes});
+            }
+        }
+        {
+            std::lock_guard<std::mutex> runLock(core->runnerMutex);
+            const auto res = core->runner->run_sdma_copies(ops);
+            if (!res.ok) {
+                return make_native_objc_error(
+                    4, [NSString stringWithFormat:@"SDMA tex->tex copy failed: %s", res.error.c_str()]);
+            }
+        }
+        if ([dst gmHasIoSurface]) {
+            [dst gmSyncToIoSurfaceWithError:nil];
+        }
+        return nil;
+    }];
+}
+
+} // namespace gm::native::mtl
