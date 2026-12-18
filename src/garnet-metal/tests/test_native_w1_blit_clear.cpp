@@ -1,0 +1,538 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * test_native_w1_blit_clear.cpp - Offline ASan+UBSan unit tests for Wave 1
+ * Track 3/4 Hybrid Blit/Clear Matrix, `buf_copy_plane4` shared push-constant
+ * ABI & PM4 emission, DCC depth copy iron rule, and multi-SKU SDMA0/1 routing.
+ */
+#include "native/gm_native_hybrid_blit.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+using namespace gm::native::hybrid;
+
+static constexpr uint64_t kTestSrcVa   = 0x0000000100100000ull;
+static constexpr uint64_t kTestDstVa   = 0x0000000100200000ull;
+static constexpr uint64_t kTestPushVa  = 0x0000000100300000ull;
+static constexpr uint64_t kTestCodeVa  = 0x0000000100400000ull;
+
+static ClearPassRequest make_fused_clear_req() {
+    ClearPassRequest r{};
+    r.has_color0 = true;
+    r.color0_clear = true;
+    r.color0_width = 1920u;
+    r.color0_height = 1080u;
+    r.color0_layers = 1u;
+    r.color0_samples = 1u;
+    r.color0_mtl_format = 80u; /* BGRA8Unorm */
+    r.color0_gpu_va = kTestSrcVa;
+    r.color0_has_dcc = true;
+    r.color0_rgba[0] = 0.25f;
+    r.color0_rgba[1] = 0.50f;
+    r.color0_rgba[2] = 0.75f;
+    r.color0_rgba[3] = 1.0f;
+
+    r.has_depth = true;
+    r.depth_clear = true;
+    r.has_stencil = true;
+    r.stencil_clear = true;
+    r.ds_width = 1920u;
+    r.ds_height = 1080u;
+    r.ds_layers = 1u;
+    r.ds_samples = 1u;
+    r.ds_mtl_format = 260u; /* Depth32Float_Stencil8 */
+    r.ds_gpu_va = kTestDstVa;
+    r.ds_has_dcc = true;
+    r.clear_depth = 0.0f;
+    r.clear_stencil = 0x5Au;
+    r.hybrid_env_override = "1";
+    return r;
+}
+
+static TexCopyRouteRequest make_tiled_2d_copy_req() {
+    TexCopyRouteRequest r{};
+    r.src.gpu_va = kTestSrcVa;
+    r.src.width = 512u;
+    r.src.height = 512u;
+    r.src.depth = 1u;
+    r.src.array_layers = 1u;
+    r.src.mip_level = 0u;
+    r.src.array_slice = 0u;
+    r.src.sample_count = 1u;
+    r.src.mtl_pixel_format = 70u; /* RGBA8Unorm */
+    r.src.bpp = 4u;
+    r.src.block_dim = 1u;
+    r.src.swizzle_mode = GM_NATIVE_SDMA7_SW_64KB_2D;
+    r.src.is_linear = false;
+    r.src.is_private = true;
+    r.src.has_dcc = true;
+
+    r.dst = r.src;
+    r.dst.gpu_va = kTestDstVa;
+    r.dst.mtl_pixel_format = 71u; /* RGBA8Unorm_sRGB: same 4B bpp, raw view valid */
+
+    r.width = 256u;
+    r.height = 256u;
+    r.depth = 1u;
+    r.slice_count = 1u;
+    r.sdma_active_instance_count = 1u;
+    r.hybrid_env_override = "1";
+    r.sdma_dual_env_override = "1";
+    return r;
+}
+
+static void test_fused_clear_and_split_edges() {
+    /* 1. Matching Color0 + Depth + Stencil fuses into 1 pass, saving 1 flush. */
+    ClearPassRequest req = make_fused_clear_req();
+    ClearPlan plan = plan_clear(req);
+    assert(plan.route == ClearRoute::FusedColor0DsSinglePass);
+    assert(plan.fallback_reason == ClearFallbackReason::None);
+    assert(plan.gfx_pass_count == 1u);
+    assert(plan.cb_db_flushes_saved == 1u);
+    assert(plan.clear_color0 && plan.clear_depth && plan.clear_stencil);
+    assert(plan.ds_aspect_mask == 3u);
+    assert(plan.forbids_cp_dma);
+
+    FusedClearCommand cmd{};
+    assert(build_fused_clear_cmd(req, cmd));
+    assert(cmd.valid && cmd.single_pass_fused);
+    assert(cmd.flush_count_after == 1u);
+    assert(cmd.db_stencil_clear_val == 0x5Au);
+    assert(cmd.forbids_cp_dma);
+    assert(cmd.scissor_rect.width == 1920u && cmd.scissor_rect.height == 1080u);
+
+    /* 2. Kill-switch GARNET_NATIVE_HYBRID_BLIT=0 splits into 2 passes. */
+    ClearPassRequest off = req;
+    off.hybrid_env_override = "0";
+    plan = plan_clear(off);
+    assert(plan.route == ClearRoute::SplitColor0AndDs);
+    assert(plan.fallback_reason == ClearFallbackReason::DisabledByKillSwitch);
+    assert(plan.gfx_pass_count == 2u);
+    assert(plan.cb_db_flushes_saved == 0u);
+    assert(plan.forbids_cp_dma);
+    assert(!build_fused_clear_cmd(off, cmd));
+
+    /* 3. Geometry mismatch splits. */
+    ClearPassRequest geom = req;
+    geom.ds_width = 1280u;
+    plan = plan_clear(geom);
+    assert(plan.route == ClearRoute::SplitColor0AndDs);
+    assert(plan.fallback_reason == ClearFallbackReason::GeometryMismatch);
+
+    /* 4. Layer count mismatch splits. */
+    ClearPassRequest layers = req;
+    layers.ds_layers = 2u;
+    plan = plan_clear(layers);
+    assert(plan.route == ClearRoute::SplitColor0AndDs);
+    assert(plan.fallback_reason == ClearFallbackReason::LayerCountMismatch);
+
+    /* 5. Sample count mismatch splits. */
+    ClearPassRequest samples = req;
+    samples.color0_samples = 4u;
+    plan = plan_clear(samples);
+    assert(plan.route == ClearRoute::SplitColor0AndDs);
+    assert(plan.fallback_reason == ClearFallbackReason::SampleCountMismatch);
+
+    /* 6. Clear rect mismatch splits; identical custom rects fuse. */
+    ClearPassRequest rect_mis = req;
+    rect_mis.color0_has_rect = true;
+    rect_mis.color0_rect = {0u, 0u, 640u, 360u};
+    rect_mis.ds_has_rect = true;
+    rect_mis.ds_rect = {16u, 0u, 640u, 360u};
+    plan = plan_clear(rect_mis);
+    assert(plan.route == ClearRoute::SplitColor0AndDs);
+    assert(plan.fallback_reason == ClearFallbackReason::ClearRectMismatch);
+
+    ClearPassRequest rect_ok = rect_mis;
+    rect_ok.ds_rect = rect_ok.color0_rect;
+    plan = plan_clear(rect_ok);
+    assert(plan.route == ClearRoute::FusedColor0DsSinglePass);
+    assert(plan.color0_effective_rect.width == 640u);
+
+    /* 7. Stencil-only clear on Depth32Float (no stencil aspect) fails closed. */
+    ClearPassRequest bad_aspect = req;
+    bad_aspect.depth_clear = false;
+    bad_aspect.stencil_clear = true;
+    bad_aspect.ds_mtl_format = 252u; /* Depth32Float */
+    plan = plan_clear(bad_aspect);
+    assert(plan.route == ClearRoute::Invalid);
+    assert(plan.fallback_reason == ClearFallbackReason::DepthStencilAspectMissing);
+
+    /* 8. Color0-only, DS-only, and NoOp routes. */
+    ClearPassRequest c_only = req;
+    c_only.depth_clear = false;
+    c_only.stencil_clear = false;
+    plan = plan_clear(c_only);
+    assert(plan.route == ClearRoute::Color0Only && plan.gfx_pass_count == 1u);
+
+    ClearPassRequest ds_only = req;
+    ds_only.color0_clear = false;
+    plan = plan_clear(ds_only);
+    assert(plan.route == ClearRoute::DsOnly && plan.gfx_pass_count == 1u);
+
+    ClearPassRequest noop = req;
+    noop.color0_clear = false;
+    noop.depth_clear = false;
+    noop.stencil_clear = false;
+    plan = plan_clear(noop);
+    assert(plan.route == ClearRoute::NoOp && plan.gfx_pass_count == 0u);
+
+    /* 9. Out-of-bounds rect and non-canonical VA fail closed. */
+    ClearPassRequest oob = req;
+    oob.color0_has_rect = true;
+    oob.color0_rect = {1900u, 0u, 64u, 64u};
+    plan = plan_clear(oob);
+    assert(plan.route == ClearRoute::Invalid);
+    assert(plan.fallback_reason == ClearFallbackReason::RectOutOfBounds);
+
+    ClearPassRequest bad_va = req;
+    bad_va.ds_gpu_va = 0x0001000000000000ull; /* Non-canonical 48-bit VA */
+    plan = plan_clear(bad_va);
+    assert(plan.route == ClearRoute::Invalid);
+    assert(plan.fallback_reason == ClearFallbackReason::NonCanonicalVa);
+
+    std::printf("[PASS] test_fused_clear_and_split_edges\n");
+}
+
+static void test_raw_view_tiled_2d_and_fallbacks() {
+    /* 1. Same-bpp (4B) Private tiled 2D RGBA8Unorm -> RGBA8Unorm_sRGB uses raw-view. */
+    TexCopyRouteRequest req = make_tiled_2d_copy_req();
+    TexCopyRoutePlan plan = plan_tex_copy_route(req);
+    assert(plan.status == GM_NATIVE_BLIT_OK);
+    assert(plan.route == BlitRouteKind::RawViewTiled2DCopy);
+    assert(plan.reason == TexCopyRouteReason::RawViewSameBppTiled2D);
+    assert(plan.raw_view_bpp == 4u);
+    assert(plan.raw_view_mtl_format == 53u); /* R32Uint */
+    assert(plan.avoids_staging_bounce);
+    assert(plan.forbids_cp_dma);
+
+    /* 2. Verify raw-view format mapping for all valid bpp values (1/2/4/8/16). */
+    const uint32_t bpps[5] = {1u, 2u, 4u, 8u, 16u};
+    const uint32_t fmts[5] = {13u, 23u, 53u, 103u, 123u};
+    for (int i = 0; i < 5; ++i) {
+        TexCopyRouteRequest r = req;
+        r.src.bpp = bpps[i];
+        r.dst.bpp = bpps[i];
+        TexCopyRoutePlan p = plan_tex_copy_route(r);
+        assert(p.route == BlitRouteKind::RawViewTiled2DCopy);
+        assert(p.raw_view_mtl_format == fmts[i]);
+    }
+
+    /* 3. Incompatible bpp falls back to ComputeTexCopy. */
+    TexCopyRouteRequest bpp_mis = req;
+    bpp_mis.dst.bpp = 8u;
+    plan = plan_tex_copy_route(bpp_mis);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::BppMismatch);
+    assert(plan.forbids_cp_dma);
+
+    /* 4. Incompatible tile mode falls back to ComputeTexCopy. */
+    TexCopyRouteRequest tile_mis = req;
+    tile_mis.dst.swizzle_mode = 2u; /* Different swizzle mode */
+    plan = plan_tex_copy_route(tile_mis);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::TileModeMismatch);
+
+    /* 5. Incompatible DCC state falls back to ComputeTexCopy. */
+    TexCopyRouteRequest dcc_mis = req;
+    dcc_mis.dst.has_dcc = false;
+    plan = plan_tex_copy_route(dcc_mis);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::DccCompatibilityMismatch);
+
+    /* 6. Mip mismatch falls back to ComputeTexCopy. */
+    TexCopyRouteRequest mip_mis = req;
+    mip_mis.dst.mip_level = 1u;
+    plan = plan_tex_copy_route(mip_mis);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::MipLevelMismatch);
+
+    /* 7. Block dim mismatch (compressed vs uncompressed same bpp=16) falls back. */
+    TexCopyRouteRequest blk_mis = req;
+    blk_mis.src.bpp = 16u;
+    blk_mis.src.block_dim = 4u;
+    blk_mis.dst.bpp = 16u;
+    blk_mis.dst.block_dim = 1u;
+    plan = plan_tex_copy_route(blk_mis);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::BlockDimMismatch);
+
+    /* 8. Kill-switch disables raw-view optimization cleanly to ComputeTexCopy. */
+    TexCopyRouteRequest off = req;
+    off.hybrid_env_override = "0";
+    plan = plan_tex_copy_route(off);
+    assert(plan.route == BlitRouteKind::ComputeTexCopy);
+    assert(plan.reason == TexCopyRouteReason::DisabledByKillSwitch);
+
+    std::printf("[PASS] test_raw_view_tiled_2d_and_fallbacks\n");
+}
+
+static void test_dcc_depth_iron_rule_never_cp_dma() {
+    /* Exhaustive combinations: src/dst depth/stencil + DCC + kill-switch + prefer_cp_dma. */
+    const bool bools[2] = {false, true};
+    for (bool src_ds : bools) {
+        for (bool dst_ds : bools) {
+            if (!src_ds && !dst_ds)
+                continue;
+            for (bool src_dcc : bools) {
+                for (bool dst_dcc : bools) {
+                    if (!src_dcc && !dst_dcc)
+                        continue;
+                    for (bool prefer_cp : bools) {
+                        const char *envs[2] = {"1", "0"};
+                        for (const char *env : envs) {
+                            TexCopyRouteRequest r = make_tiled_2d_copy_req();
+                            r.src.is_depth = src_ds;
+                            r.src.is_stencil = src_ds;
+                            r.dst.is_depth = dst_ds;
+                            r.dst.is_stencil = dst_ds;
+                            r.src.has_dcc = src_dcc;
+                            r.dst.has_dcc = dst_dcc;
+                            /* Even if caller pretends surface is linear + prefers CP DMA: */
+                            r.src.is_linear = !src_dcc;
+                            r.dst.is_linear = !dst_dcc;
+                            r.src.swizzle_mode = src_dcc ? GM_NATIVE_SDMA7_SW_64KB_2D : 0u;
+                            r.dst.swizzle_mode = dst_dcc ? GM_NATIVE_SDMA7_SW_64KB_2D : 0u;
+                            r.prefer_cp_dma_for_linear = prefer_cp;
+                            r.hybrid_env_override = env;
+
+                            TexCopyRoutePlan p = plan_tex_copy_route(r);
+                            assert(p.status == GM_NATIVE_BLIT_OK);
+                            assert(p.route == BlitRouteKind::DbFullscreenDepthDrawCopy);
+                            assert(p.route != BlitRouteKind::CpDmaLinearCopy);
+                            assert(p.reason == TexCopyRouteReason::DccDepthIronRule);
+                            assert(p.forbids_cp_dma);
+                            assert(p.avoids_staging_bounce);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Also confirm defense-in-depth on pitched buffer copy router. */
+    PitchedBufCopyRouteRequest br{};
+    br.copy.src_gpu_va = kTestSrcVa;
+    br.copy.src_len = 4096u;
+    br.copy.dst_gpu_va = kTestDstVa;
+    br.copy.dst_len = 4096u;
+    br.copy.row_bytes = 64u;
+    br.copy.row_count = 4u;
+    br.involves_dcc_depth = true;
+    PitchedBufCopyRoutePlan bp = plan_pitched_buf_copy_route(br);
+    assert(bp.route == BufCopyRouteKind::Invalid);
+    assert(bp.forbids_cp_dma);
+
+    std::printf("[PASS] test_dcc_depth_iron_rule_never_cp_dma\n");
+}
+
+static void test_plane4_abi_dispatch_and_emit() {
+    static_assert(sizeof(gm_native_buf_copy_plane4_push_t) == 64u, "64B push ABI");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_va) == 0u, "src_va");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_va) == 8u, "dst_va");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, row_dwords) == 16u, "row_dwords");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, row_count) == 20u, "row_count");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_row_pitch_dwords) == 24u, "src_pitch");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_row_pitch_dwords) == 28u, "dst_pitch");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, src_slice_pitch_dwords) == 32u, "src_slice");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, dst_slice_pitch_dwords) == 36u, "dst_slice");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, slice_count) == 40u, "slice_count");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, flags) == 44u, "flags");
+    static_assert(offsetof(gm_native_buf_copy_plane4_push_t, reserved) == 48u, "reserved");
+
+    /* Narrow pitched 4B-aligned transfer (132B row, 140B src pitch, 256B dst pitch, 3 slices). */
+    PitchedBufCopyRouteRequest req{};
+    req.copy.src_bo_id = 1u;
+    req.copy.src_gpu_va = kTestSrcVa + 4ull; /* 4B-aligned, non-16B */
+    req.copy.src_offset = 0ull;
+    req.copy.src_len = 16384ull;
+    req.copy.src_row_pitch_bytes = 140ull;
+    req.copy.src_slice_pitch_bytes = 2048ull;
+    req.copy.dst_bo_id = 2u;
+    req.copy.dst_gpu_va = kTestDstVa + 8ull; /* 4B-aligned, non-16B */
+    req.copy.dst_offset = 0ull;
+    req.copy.dst_len = 16384ull;
+    req.copy.dst_row_pitch_bytes = 256ull;
+    req.copy.dst_slice_pitch_bytes = 4096ull;
+    req.copy.row_bytes = 132ull; /* 33 dwords -> ceil_div(33, 64) = 1 group X */
+    req.copy.row_count = 8u;
+    req.copy.slice_count = 3u;
+    req.copy.temporal_nt = true;
+    req.hybrid_env_override = "1";
+
+    PitchedBufCopyRoutePlan plan = plan_pitched_buf_copy_route(req);
+    assert(plan.status == GM_NATIVE_BLIT_OK);
+    assert(plan.route == BufCopyRouteKind::Plane4Compute);
+    assert(plan.forbids_cp_dma);
+    assert(plan.plane4_plan.dispatch_groups[0] == 1u);
+    assert(plan.plane4_plan.dispatch_groups[1] == 8u);
+    assert(plan.plane4_plan.dispatch_groups[2] == 3u);
+    assert(plan.plane4_plan.push.src_va == kTestSrcVa + 4ull);
+    assert(plan.plane4_plan.push.dst_va == kTestDstVa + 8ull);
+    assert(plan.plane4_plan.push.row_dwords == 33u);
+    assert(plan.plane4_plan.push.row_count == 8u);
+    assert(plan.plane4_plan.push.src_row_pitch_dwords == 35u);
+    assert(plan.plane4_plan.push.dst_row_pitch_dwords == 64u);
+    assert(plan.plane4_plan.push.src_slice_pitch_dwords == 512u);
+    assert(plan.plane4_plan.push.dst_slice_pitch_dwords == 1024u);
+    assert(plan.plane4_plan.push.slice_count == 3u);
+    assert((plan.plane4_plan.push.flags & GM_NATIVE_PLANE4_FLAG_NON_OVERLAP_VERIFIED) != 0u);
+    assert((plan.plane4_plan.push.flags & GM_NATIVE_PLANE4_FLAG_TEMPORAL_NT) != 0u);
+    assert((plan.plane4_plan.push.flags & GM_NATIVE_PLANE4_FLAG_HAS_3D_SLICES) != 0u);
+    for (uint32_t pad : plan.plane4_plan.push.reserved) {
+        assert(pad == 0u);
+    }
+
+    /* Emit PM4 dispatch into a compute encoder and verify non-empty packet stream. */
+    uint32_t ib_words[256] = {};
+    gm_native_compute_ib_t ib{};
+    assert(gm_native_ib_init(&ib, ib_words, 256u));
+    gm_native_hazard_tracker_t hazard{};
+    gm_native_hazard_init(&hazard, true);
+    gm_native_compute_encoder_t enc{};
+    assert(gm_native_encoder_init(&enc, &ib, &hazard));
+
+    gm_native_blit_kernel_desc_t k{};
+    k.code_va = kTestCodeVa;
+    k.rsrc1 = 0x00000004u;
+    k.rsrc2 = 0x00000008u;
+    k.wave_size = 32u;
+    k.threads[0] = GM_NATIVE_BLIT_PLANE4_WG_X;
+    k.threads[1] = GM_NATIVE_BLIT_PLANE4_WG_Y;
+    k.threads[2] = GM_NATIVE_BLIT_PLANE4_WG_Z;
+    k.num_user_sgprs = 4u;
+
+    gm_native_buf_copy_plane4_push_t emitted_push{};
+    gm_native_buf_copy_plane4_plan_t emitted_plan{};
+    const gm_native_blit_status_t st = gm_native_blit_emit_buf_copy_plane4(
+        &enc, &k, &req.copy, kTestPushVa, &emitted_push, &emitted_plan);
+    assert(st == GM_NATIVE_BLIT_OK);
+    assert(ib.len_dw > 0u && !ib.overflowed && ib.dispatches_emitted == 1u);
+    assert(std::memcmp(&emitted_push, &plan.plane4_plan.push, sizeof(emitted_push)) == 0);
+
+    /* Unaligned (2B) pitched copy falls back cleanly to ComputeByte. */
+    PitchedBufCopyRouteRequest unaligned = req;
+    unaligned.copy.row_bytes = 130ull;
+    plan = plan_pitched_buf_copy_route(unaligned);
+    assert(plan.status == GM_NATIVE_BLIT_ERR_UNALIGNED);
+    assert(plan.route == BufCopyRouteKind::ComputeByte);
+
+    /* Overlap is rejected fail-closed. */
+    PitchedBufCopyRouteRequest overlap = req;
+    overlap.copy.dst_gpu_va = overlap.copy.src_gpu_va + 16ull;
+    plan = plan_pitched_buf_copy_route(overlap);
+    assert(plan.status == GM_NATIVE_BLIT_ERR_OVERLAP);
+    assert(plan.route == BufCopyRouteKind::Invalid);
+
+    /* Wide tightly contiguous copy routes through SDMA linear on active SKU engine. */
+    PitchedBufCopyRouteRequest contig{};
+    contig.copy.src_gpu_va = kTestSrcVa;
+    contig.copy.src_len = 65536ull;
+    contig.copy.dst_gpu_va = kTestDstVa;
+    contig.copy.dst_len = 65536ull;
+    contig.copy.row_bytes = 65536ull;
+    contig.copy.row_count = 1u;
+    contig.copy.slice_count = 1u;
+    contig.sdma_active_instance_count = 1u;
+    plan = plan_pitched_buf_copy_route(contig);
+    assert(plan.status == GM_NATIVE_BLIT_OK);
+    assert(plan.route == BufCopyRouteKind::SdmaLinear);
+    assert(plan.sdma_engine == GM_NATIVE_SDMA_ENGINE_0);
+    assert(!plan.forbids_cp_dma);
+
+    std::printf("[PASS] test_plane4_abi_dispatch_and_emit\n");
+}
+
+static void test_multi_sku_sdma_routing() {
+    /* Verify GC version -> SKU active SDMA count mapping. */
+    assert(gm_native_sdma_instance_count_for_gc(GM_NATIVE_GC_12_0_0_NAVI44) == 1u);
+    assert(gm_native_sdma_instance_count_for_gc(GM_NATIVE_GC_12_0_1_NAVI48) == 2u);
+    assert(gm_native_sdma_instance_count_for_gc(0u) == 1u); /* Fail-closed */
+    assert(gm_native_sdma_instance_count_for_gc(0xDEADBEEFu) == 1u); /* Fail-closed */
+
+    /* Navi 44 (count=1) strictly emits SDMA0 even when GARNET_NATIVE_SDMA_DUAL=1. */
+    SdmaEngineRouter navi44 = SdmaEngineRouter::for_gc_version(GM_NATIVE_GC_12_0_0_NAVI44, "1");
+    assert(navi44.active_instance_count() == 1u);
+    assert(navi44.effective_instance_count() == 1u);
+    for (int i = 0; i < 32; ++i) {
+        assert(navi44.select_engine(4096ull) == GM_NATIVE_SDMA_ENGINE_0);
+    }
+    assert(navi44.engine_ops(0u) == 32u);
+    assert(navi44.engine_ops(1u) == 0u);
+
+    /* Unknown / 0 reported count fails closed to SDMA0. */
+    SdmaEngineRouter zero_sku(0u, "1");
+    assert(zero_sku.effective_instance_count() == 1u);
+    assert(zero_sku.select_engine(1024ull) == GM_NATIVE_SDMA_ENGINE_0);
+
+    /* Navi 48 (count=2) round-robins equal transfers across SDMA0 and SDMA1. */
+    SdmaEngineRouter navi48 = SdmaEngineRouter::for_gc_version(GM_NATIVE_GC_12_0_1_NAVI48, "1");
+    assert(navi48.active_instance_count() == 2u);
+    assert(navi48.effective_instance_count() == 2u);
+    assert(navi48.dual_enabled());
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t eng = navi48.select_engine(4096ull);
+        assert(eng == static_cast<uint32_t>(i & 1));
+    }
+    assert(navi48.engine_ops(0u) == 8u && navi48.engine_ops(1u) == 8u);
+    assert(navi48.engine_bytes(0u) == 32768ull && navi48.engine_bytes(1u) == 32768ull);
+
+    /* Load balancing: a heavy copy on SDMA0 pushes subsequent small copies to SDMA1. */
+    navi48.reset();
+    assert(navi48.select_engine(1048576ull) == GM_NATIVE_SDMA_ENGINE_0);
+    assert(navi48.select_engine(4096ull) == GM_NATIVE_SDMA_ENGINE_1);
+    assert(navi48.select_engine(4096ull) == GM_NATIVE_SDMA_ENGINE_1);
+    navi48.complete_bytes(0u, 1048576ull);
+    assert(navi48.select_engine(4096ull) == GM_NATIVE_SDMA_ENGINE_0);
+
+    /* Kill-switch GARNET_NATIVE_SDMA_DUAL=0 forces Navi 48 back to SDMA0 only. */
+    SdmaEngineRouter navi48_off = SdmaEngineRouter::for_gc_version(GM_NATIVE_GC_12_0_1_NAVI48, "0");
+    assert(navi48_off.active_instance_count() == 2u);
+    assert(navi48_off.effective_instance_count() == 1u);
+    assert(!navi48_off.dual_enabled());
+    for (int i = 0; i < 16; ++i) {
+        assert(navi48_off.select_engine(4096ull) == GM_NATIVE_SDMA_ENGINE_0);
+    }
+    assert(navi48_off.engine_ops(1u) == 0u);
+
+    /* Confirm linear texture copy router also obeys Navi 44 vs Navi 48 SDMA routing. */
+    TexCopyRouteRequest lin{};
+    lin.src.gpu_va = kTestSrcVa;
+    lin.src.width = 64u;
+    lin.src.height = 64u;
+    lin.src.depth = 1u;
+    lin.src.array_layers = 1u;
+    lin.src.bpp = 4u;
+    lin.src.block_dim = 1u;
+    lin.src.is_linear = true;
+    lin.src.swizzle_mode = 0u;
+    lin.dst = lin.src;
+    lin.dst.gpu_va = kTestDstVa;
+    lin.width = 64u;
+    lin.height = 64u;
+    lin.depth = 1u;
+    lin.slice_count = 1u;
+    lin.sdma_router = &navi48;
+    lin.hybrid_env_override = "1";
+    navi48.reset();
+    TexCopyRoutePlan p0 = plan_tex_copy_route(lin);
+    TexCopyRoutePlan p1 = plan_tex_copy_route(lin);
+    assert(p0.route == BlitRouteKind::SdmaLinearCopy && p0.sdma_engine == 0u);
+    assert(p1.route == BlitRouteKind::SdmaLinearCopy && p1.sdma_engine == 1u);
+
+    std::printf("[PASS] test_multi_sku_sdma_routing\n");
+}
+
+int main() {
+    test_fused_clear_and_split_edges();
+    test_raw_view_tiled_2d_and_fallbacks();
+    test_dcc_depth_iron_rule_never_cp_dma();
+    test_plane4_abi_dispatch_and_emit();
+    test_multi_sku_sdma_routing();
+    std::printf("test_native_w1_blit_clear: ALL 5 TEST SUITES PASS\n");
+    return 0;
+}
