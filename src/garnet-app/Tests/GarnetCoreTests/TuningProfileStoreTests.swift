@@ -319,7 +319,7 @@ func runTuningProfileStoreTests(tempRoot: URL, check: (String, Bool) -> Void) th
         env: uninstEnv
     )
     check("SystemDiskInstaller uninstall boots out and deletes com.garnet.fan-profile.plist, tuning-profile.json, and fan-profile.log",
-          SystemDiskInstaller.bootoutLabelsForUninstall.contains(GarnetPaths.fanProfileDaemonLabel)
+          SystemDiskInstaller.bootoutLabelsForUninstall(skipRecoveryDaemonBootout: false).contains(GarnetPaths.fanProfileDaemonLabel)
           && uninstRes.executed
           && !fm.fileExists(atPath: uninstEnv.url(forSystemPath: GarnetPaths.fanProfileDaemonPath).path)
           && !fm.fileExists(atPath: uninstEnv.url(forSystemPath: GarnetPaths.tuningProfilePath).path)
@@ -364,7 +364,7 @@ func runTuningProfileStoreTests(tempRoot: URL, check: (String, Bool) -> Void) th
           && GarnetFanControl.buildCLIArgsForPpt(offsetPct: -15, save: true)
             == ["fan", "ppt", "-15%", "--save"]
           && GarnetFanControl.buildCLIArgsForApplySaved(gpuIndex: 0, waitSeconds: 30)
-            == ["fan", "apply-saved", "--gpu", "0", "--wait-seconds", "30"]
+            == ["fan", "apply-saved", "--wait-seconds", "30", "--gpu", "0"]
           && GarnetFanControl.buildCLIArgsForClearSaved(gpuIndex: 1)
             == ["fan", "clear-saved", "--gpu", "1"]
           && GarnetFanControl.buildCLIArgsForSavedStatus(json: true)
