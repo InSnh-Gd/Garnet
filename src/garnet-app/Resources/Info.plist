@@ -8,6 +8,8 @@
 	<string>Garnet</string>
 	<key>CFBundleExecutable</key>
 	<string>Garnet</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.garnet.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

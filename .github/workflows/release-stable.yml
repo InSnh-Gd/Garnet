@@ -122,7 +122,7 @@ jobs:
           cp "$RUNNER_TEMP/build-identity.json" "$RUNNER_TEMP/release-meta/BUILD-IDENTITY.json"
           cp deps/deps.lock "$RUNNER_TEMP/release-meta/deps.lock"
           {
-            echo "## Garnet ${TAG} (Stable)"
+            echo "## GarnetRX ${TAG} — AMD RDNA 4 (RX 9070 XT / RX 9060 XT) macOS 26 Driver"
             echo ""
             if [ -n "$SIGN_REF" ]; then
               echo "- **Hardware sign-off reference**: ${SIGN_REF}"
@@ -185,7 +185,7 @@ jobs:
               "$META/BUILD-IDENTITY.json" \
               "$META/deps.lock" \
               --target "${{ needs.verify-release-gate.outputs.target_sha }}" \
-              --title "Garnet ${TAG}" \
+              --title "GarnetRX ${TAG} — AMD RDNA 4 (RX 9070 XT / RX 9060 XT) macOS 26 Driver" \
               --notes-file "$NOTES" \
               --draft
             echo "Created draft release ${TAG}."
@@ -225,7 +225,7 @@ jobs:
           # Upload provenance files alongside verified signed assets and publish immutable Latest Release.
           gh release upload "$TAG" "$META/BUILD-IDENTITY.json" "$META/deps.lock" --clobber
           gh release edit "$TAG" \
-            --title "Garnet ${TAG}" \
+            --title "GarnetRX ${TAG} — AMD RDNA 4 (RX 9070 XT / RX 9060 XT) macOS 26 Driver" \
             --notes-file "$NOTES" \
             --draft=false \
             --prerelease=false \

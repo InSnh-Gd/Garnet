@@ -330,7 +330,7 @@ public enum ChannelCLIArgs {
 }
 
 public extension ChannelReleaseManager {
-    static let defaultGitHubReleasesAPIURL = "https://api.github.com/repos/InSnh-Gd/Garnet/releases"
+    static let defaultGitHubReleasesAPIURL = "https://api.github.com/repos/InSnh-Gd/GarnetRX/releases"
     static let maxChannelConfigBytes = 32768
 
     static func resolveChannelConfigURL(

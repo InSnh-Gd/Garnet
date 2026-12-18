@@ -11,8 +11,8 @@
 | `GarnetPaths.swift`, `SystemEnv.swift` | Canonical system-disk runtime paths, legacy cleanup paths, shell/command runners, and `launchctl` environment helpers |
 | `MachOKCParser.swift`, `PCIBarCompatCheck.swift`, `PreflightChecker.swift`, `PayloadVerifier.swift` | Kernel-collection Mach-O/vtable fingerprint parsing, Full-BAR compatibility checks, host preflight, and `SHA256SUMS` / `garnet-delivery-v1` manifest validation |
 | `OpenCoreValidator.swift`, `SystemDiskInstaller.swift`, `BootKCMigrator.swift`, `BootKCMigrationRunner.swift` | OpenCore `config.plist` inspection and editing (BootKC Full SIP vs AuxKC, `AMFIAnchor`, `GarnetRecover.efi`), backup/restore, guided 3-step reboot-verified Pure BootKC migration, and system-disk install/uninstall |
-| `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `VERSION.json` (`m2vrt_abi` + legacy `xlate_v4` fallback) and `SHA256SUMS` verification, SemVer/CE release ordering, channel preference persistence (`stable` vs `cutting-edge`), and HTTPS release feed update checks |
-| `FanControl.swift`, `TuningProfileStore.swift`, `DisplayRotation.swift` | GPU fan/OverDrive ABI encoding & IORegistry parsing, versioned multi-GPU fan/Zero-RPM/PPT persistence (`tuning-profile.json`), root `com.garnet.fan-profile` LaunchDaemon management, and display rotation helpers |
+| `ChannelReleaseManager.swift`, `ChannelConfigAndUpdate.swift` | `VERSION.json` (`m2vrt_abi`, with legacy `xlate_v4` decode compatibility for `0.2.x` manifests) and `SHA256SUMS` verification, SemVer/CE release ordering, channel preference persistence (`stable` vs `cutting-edge`), and HTTPS release feed update checks against `InSnh-Gd/GarnetRX` |
+| `FanControl.swift`, `TuningProfileStore.swift`, `DisplayRotation.swift`, `HdrRefWhiteControl.swift` | GPU fan/OverDrive ABI encoding & IORegistry parsing, versioned multi-GPU fan/Zero-RPM/PPT persistence (`tuning-profile.json`), root `com.garnet.fan-profile` LaunchDaemon management, display rotation, and HDR10 SDR reference white / locked-HDR brightness slider controls |
 | `StatusAndDiagnostics.swift`, `DenylistManager.swift`, `HardwareVideoSelfcheck.swift`, `VideoToolboxLaunch.swift` | Live IORegistry and SMU telemetry reading, `GarnetBootWatchdog` reset/status, diagnostic bundle export, per-app denylist sync, and VideoToolbox selfcheck/launch helpers |
 | `AppColdCacheConfig.swift`, `CacheJanitor.swift` | Per-app performance profiles (`app-profiles.json`: async PSO, GPL, AFMF) and shader/pipeline cache inspection and pruning |
 | `VulkanRoutingManager.swift`, `VulkanAppScannerAndBottles.swift`, `OpenGLRoutingManager.swift`, `FXPluginManager.swift` | Vulkan ICD/WSI routing, Wine/CrossOver bottle scanning, Zink OpenGL session toggles, and external `.garnetfx` plugin install/verify |
@@ -22,15 +22,15 @@
 | Files | Responsibilities |
 | --- | --- |
 | `main.swift` | Entrypoint dispatching `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `migrate-bootkc`, `channel`, `multi-display`, `display-options`, `display-rotate`, `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog`, `fan` / `tuning`, `vt-run`, `app-profile`, `launch`, `denylist`, and `export-*` |
-| `BootKCMigrateCLI.swift`, `ChannelCLI.swift`, `FanCLI.swift`, `DisplayRotateCLI.swift` | Subcommand handlers for guided Pure BootKC migration, release channel/update checks, persistent multi-GPU fan/Zero-RPM/PPT control, and display rotation |
+| `BootKCMigrateCLI.swift`, `ChannelCLI.swift`, `FanCLI.swift`, `DisplayRotateCLI.swift`, `HdrRefWhiteCLI.swift` | Subcommand handlers for guided Pure BootKC migration, release channel/update checks, persistent multi-GPU fan/Zero-RPM/PPT control, display rotation, and live HDR10 reference white / brightness slider options |
 | `CacheCLI.swift`, `FXCLI.swift`, `OpenGLCLI.swift`, `VulkanCLI.swift` | Subcommand handlers for `cache`, `fx` / `plugin`, `opengl`, and `vulkan` management |
-| `TraceCLI.swift` | `garnetctl trace` reader for `'GRNT'` ABI 2.1 dual-clock GPU timeline trace ring (selectors `57` and `58`) |
+| `TraceCLI.swift` | `garnetctl trace` reader for `'GRNT'` ABI 2.2 dual-clock GPU timeline trace ring (selectors `57` and `58`) |
 
 ### SwiftUI desktop app (`Sources/GarnetApp/` and `Resources/`)
 
 | Files | Responsibilities |
 | --- | --- |
-| `GarnetApp.swift`, `Resources/Info.plist` | App lifecycle, navigation shell, shared view-model state, and bundle metadata |
+| `GarnetApp.swift`, `Resources/Info.plist`, `Resources/AppIcon.icns` | App lifecycle, navigation shell, shared view-model state, bundle metadata, and 8-size macOS app icon |
 | `InstallView.swift`, `OpenCoreAssistantView.swift`, `BootKCMigrationSectionView.swift`, `StatusTroubleshootView.swift` | Guided payload install/uninstall, release channel & update checks, OpenCore ESP validation/patching, guided Pure BootKC migration, live GPU telemetry, persistent fan/PPT tuning, watchdog recovery, and diagnostic export |
 | `AppsTuningView.swift`, `CacheManagementSectionView.swift`, `VulkanRoutingView.swift`, `MetalFXPluginsView.swift`, `FileDropRow.swift` | Per-app Metal/AFMF tuning, shader cache janitor UI, Vulkan/Wine bottle routing, and `.garnetfx` plugin manager |
 

@@ -209,7 +209,7 @@ jobs:
           else
             gh release create "$TAG" "$DIST"/* \
               --target "${{ steps.meta.outputs.target_sha }}" \
-              --title "Garnet ${DISP} (Cutting Edge)" \
+              --title "GarnetRX ${DISP} (Cutting Edge) — AMD RDNA 4 macOS 26 Preview" \
               --notes-file "$NOTES" \
               --prerelease
           fi

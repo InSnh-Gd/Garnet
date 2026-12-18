@@ -336,7 +336,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         lastCheckedISO8601: "2026-12-17T18:00:00Z",
         lastKnownLatestVersion: "0.3.0-ce.20261217.abcdef0",
         lastKnownLatestChannel: .cuttingEdge,
-        lastKnownReleaseURL: "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.0-ce.20261217.abcdef0"
+        lastKnownReleaseURL: "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.3.0-ce.20261217.abcdef0"
     )
     let savedCfgPath = try ChannelReleaseManager.saveChannelConfig(savedCfg, env: chEnv)
     let roundTrippedCfg = try ChannelReleaseManager.loadChannelConfig(env: chEnv)
@@ -376,7 +376,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "name": "Draft CE",
         "prerelease": true,
         "draft": true,
-        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.1-ce.20261218.deadbee",
+        "html_url": "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.3.1-ce.20261218.deadbee",
         "published_at": "2026-12-18T00:00:00Z"
       },
       {
@@ -384,7 +384,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "name": "Garnet 0.2.7",
         "prerelease": false,
         "draft": false,
-        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.2.7",
+        "html_url": "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.2.7",
         "published_at": "2026-12-17T10:00:00Z"
       },
       {
@@ -392,7 +392,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
         "name": "Garnet 0.3.0 CE",
         "prerelease": true,
         "draft": false,
-        "html_url": "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.3.0-ce.20261217.1234abc",
+        "html_url": "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.3.0-ce.20261217.1234abc",
         "published_at": "2026-12-17T12:00:00Z"
       },
       {
@@ -410,7 +410,7 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     check("GitHub release feed parser selects latest non-draft stable and cutting-edge candidates",
           bestStable.descriptor.version.canonicalString == "0.2.7"
           && bestStable.descriptor.channel == .stable
-          && bestStable.releaseURL == "https://github.com/InSnh-Gd/Garnet/releases/tag/v0.2.7"
+          && bestStable.releaseURL == "https://github.com/InSnh-Gd/GarnetRX/releases/tag/v0.2.7"
           && bestCE.descriptor.version.canonicalString == "0.3.0-ce.20261217.1234abc"
           && bestCE.descriptor.channel == .cuttingEdge)
 
@@ -443,14 +443,14 @@ func runChannelReleaseManagerTests(tempRoot: URL, check: (String, Bool) -> Void)
     mockRunner.curlStdout = releasesFeedJSON
     let curlUpdate = try ChannelReleaseManager.checkForUpdates(
         channelOverride: .stable,
-        releasesAPIURL: "https://api.github.com/repos/InSnh-Gd/Garnet/releases",
+        releasesAPIURL: "https://api.github.com/repos/InSnh-Gd/GarnetRX/releases",
         env: chEnv
     )
     var rejectedHTTPFeed = false
     do {
         _ = try ChannelReleaseManager.checkForUpdates(
             channelOverride: .stable,
-            releasesAPIURL: "http://api.github.com/repos/InSnh-Gd/Garnet/releases",
+            releasesAPIURL: "http://api.github.com/repos/InSnh-Gd/GarnetRX/releases",
             env: chEnv
         )
     } catch ChannelConfigError.invalidURL(_) { rejectedHTTPFeed = true }

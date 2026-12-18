@@ -3,8 +3,8 @@
 //
 // Placement Heap VRAM Slab Pool (deterministic O(1) power-of-two buckets from
 // 4 KiB to 64 MiB backed by 3-level bitmaps) and <4 GiB Low-VA Allocator
-// ([0x0010_0000 .. 0xF000_0000)) for 32-bit/low-VA buffers such as NullMoth
-// DAISY placement heaps. All state is caller-owned with no dynamic allocation.
+// ([0x0010_0000 .. 0xF000_0000)) for 32-bit/low-VA buffers and placement heaps.
+// All state is caller-owned with no dynamic allocation.
 
 #pragma once
 
