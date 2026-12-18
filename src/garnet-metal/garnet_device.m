@@ -708,6 +708,10 @@ static NSString *gm_query_ioreg_model_name(uint32_t port) {
 static BOOL gm_query_ioreg_native_memory(uint32_t port, rdna4dc_native_memory *out) {
     if (!port || !out) return NO;
     memset(out, 0, sizeof(*out));
+    const char *pname = getprogname();
+    if (pname && strncmp(pname, "com.apple.WebKit.GPU", 20u) == 0) {
+        return NO;
+    }
     CFTypeRef prop = IORegistryEntrySearchCFProperty(
         (io_registry_entry_t)port, kIOServicePlane, CFSTR(RDNA4DC_MEMORY_CAPS_PROPERTY),
         kCFAllocatorDefault, kIORegistryIterateParents);
@@ -2270,6 +2274,9 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 }
 
 - (rdna4dc_caps)rdna4MemoryCaps {
+    if (!RDNA4R.ok && !_nativeMemoryValid && !gm_device_mock_or_test_mode()) {
+        [self lazyInitialize];
+    }
     if (RDNA4R.ok) return rdna4_device_caps();
     return _nativeMemoryValid ? rdna4dc_from_native_memory(&_nativeMemory, _ws ? 1 : 0) : _caps;
 }

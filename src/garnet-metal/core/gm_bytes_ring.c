@@ -100,6 +100,23 @@ static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t r
     VkResult ar = gm_memory_pool_alloc(pool->mem_pool, (uint32_t)mt,
                                        (uint64_t)mr.size, (uint64_t)mr.alignment,
                                        true, false, allow_suballoc, &ma);
+    if ((ar != VK_SUCCESS || !ma.mapped) &&
+        vkd->bar.full_bar && vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) {
+        if (ar == VK_SUCCESS) {
+            gm_memory_pool_free(pool->mem_pool, &ma, 0ull);
+            memset(&ma, 0, sizeof(ma));
+        }
+        int vram_mt = gm_vk_find_mem_type(&vkd->mem_props, mr.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                          0u, 0u);
+        if (vram_mt >= 0 && vram_mt != mt) {
+            ar = gm_memory_pool_alloc(pool->mem_pool, (uint32_t)vram_mt,
+                                      (uint64_t)mr.size, (uint64_t)mr.alignment,
+                                      true, false, allow_suballoc, &ma);
+        }
+    }
     if (ar != VK_SUCCESS || !ma.mapped) {
         if (ar == VK_SUCCESS) gm_memory_pool_free(pool->mem_pool, &ma, 0ull);
         if (vk->destroy_buffer) vk->destroy_buffer(vkd->dev, vkb, NULL);
@@ -154,8 +171,18 @@ static uint32_t gm_bytes_pool_reap_locked(gm_bytes_pool_t *pool, uint64_t comple
         if (c->retire_serial <= completed_serial) {
             *pp = c->next;
             c->retire_serial = 0ull;
-            c->next = pool->free_list;
-            pool->free_list = c;
+            if (c->mem.is_device_local) {
+                /* Never retain BAR0 OOM-spill chunks in free_list: each alloc on a
+                 * device-local chunk pays a PCIe WC readback flush, so destroy once
+                 * GPU finishes and let subsequent CBs return to HOST_CACHED GTT. */
+                if (pool->cached_bytes >= c->size) pool->cached_bytes -= c->size;
+                else pool->cached_bytes = 0ull;
+                c->next = *trim_list_out;
+                *trim_list_out = c;
+            } else {
+                c->next = pool->free_list;
+                pool->free_list = c;
+            }
             reaped++;
         } else {
             pp = &c->next;
@@ -225,6 +252,26 @@ uint32_t gm_bytes_pool_reap(gm_bytes_pool_t *pool, uint64_t completed_serial) {
     return reaped;
 }
 
+uint32_t gm_bytes_pool_drain_idle(gm_bytes_pool_t *pool, uint64_t completed_serial) {
+    if (!pool || !pool->initialized) return 0u;
+    gm_bytes_chunk_t *trim_list = NULL;
+    gm_bytes_chunk_t *idle_list = NULL;
+    uint32_t drained = 0u;
+    gm_mutex_lock(&pool->mu);
+    (void)gm_bytes_pool_reap_locked(pool, completed_serial, &trim_list);
+    idle_list = pool->free_list;
+    pool->free_list = NULL;
+    for (gm_bytes_chunk_t *c = idle_list; c != NULL; c = c->next) {
+        if (pool->cached_bytes >= c->size) pool->cached_bytes -= c->size;
+        else pool->cached_bytes = 0ull;
+        drained++;
+    }
+    gm_mutex_unlock(&pool->mu);
+    gm_bytes_destroy_list(pool, trim_list);
+    gm_bytes_destroy_list(pool, idle_list);
+    return drained;
+}
+
 static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t min_bytes,
                                                uint64_t completed_serial) {
     if (!pool || !pool->initialized) return NULL;
@@ -288,8 +335,10 @@ static void gm_bytes_pool_return_chunk(gm_bytes_pool_t *pool, gm_bytes_chunk_t *
         return;
     }
     /* Never call vkDestroyBuffer synchronously on an in-flight GPU chunk (retire_serial != 0).
-     * Excess chunks are queued on retired_list and trimmed from free_list once GPU completes. */
-    if (retire_serial == 0ull && pool->cached_bytes + c->size > pool->max_cached_bytes) {
+     * Excess chunks and BAR0 OOM-spill chunks destroy immediately when idle (retire_serial == 0),
+     * or queue on retired_list and trim once GPU completes so BAR0 WC chunks never stick in free_list. */
+    if (retire_serial == 0ull &&
+        (c->mem.is_device_local || pool->cached_bytes + c->size > pool->max_cached_bytes)) {
         gm_mutex_unlock(&pool->mu);
         gm_bytes_chunk_destroy_now(pool, c, 0ull);
         return;
@@ -385,6 +434,9 @@ bool gm_bytes_ring_alloc(gm_bytes_ring_t *ring,
     uint64_t off = ring->cur_offset;
     uint8_t *dst = (uint8_t *)ring->cur_chunk->mapped + off;
     memcpy(dst, bytes, (size_t)len);
+    if (ring->cur_chunk->mem.is_device_local && ring->pool && ring->pool->vkd) {
+        gm_bar0_wc_flush_after_memset(ring->pool->vkd, dst, (size_t)len);
+    }
     ring->cur_offset = off + aligned;
     ring->bytes_allocated += aligned;
     ring->alloc_count++;

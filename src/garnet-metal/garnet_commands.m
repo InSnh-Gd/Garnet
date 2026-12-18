@@ -207,9 +207,18 @@ GARNET_INTERNAL BOOL rdna4_shared_event_timeline_enabled(void) {
     _Atomic uint64_t _committedGpuSig;
     _Atomic uint64_t _submittedGpuSig;
     _Atomic uint64_t _cpuSigVal;
+    _Atomic uint64_t _lastObservedVal;
     _Atomic uint32_t _pendingCommits;
 }
 @end
+
+static void rdna4_event_note_observed_val(RDNA4EventTimelineBox *box, uint64_t val) {
+    if (!box || val == 0ull) return;
+    uint64_t cur = atomic_load_explicit(&box->_lastObservedVal, memory_order_relaxed);
+    while (val > cur &&
+           !atomic_compare_exchange_weak_explicit(&box->_lastObservedVal, &cur, val,
+                                                  memory_order_release, memory_order_relaxed)) {}
+}
 
 @implementation RDNA4EventTimelineBox
 - (void)dealloc {
@@ -255,11 +264,13 @@ static uint64_t rdna4_event_query_timeline_value(id ev) {
     uint64_t qVal = 0ull;
     if (box->_handle != 0u && RDNA4R.timelineSync.capable) {
         if (gm_timeline_query(&RDNA4R.timelineSync, box->_handle, &qVal, NULL)) {
+            rdna4_event_note_observed_val(box, qVal);
             return qVal;
         }
     }
     if (box->_vkSem != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.get_semaphore_counter_value) {
         if (RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, box->_vkSem, &qVal) == VK_SUCCESS) {
+            rdna4_event_note_observed_val(box, qVal);
             return qVal;
         }
     }
@@ -623,7 +634,8 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
     if (!box || box->_vkSem == VK_NULL_HANDLE) {
         return NO;
     }
-    if (rdna4_event_query_timeline_value(ev) >= target) {
+    if (atomic_load_explicit(&box->_lastObservedVal, memory_order_acquire) >= target ||
+        rdna4_event_query_timeline_value(ev) >= target) {
         if (outAlreadySatisfied) *outAlreadySatisfied = YES;
         return YES;
     }
@@ -671,7 +683,8 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
             if (outAlreadySatisfied) *outAlreadySatisfied = YES;
             return YES;
         }
-        if (rdna4_event_query_timeline_value(ev) >= target) {
+        if (atomic_load_explicit(&box->_lastObservedVal, memory_order_acquire) >= target ||
+            rdna4_event_query_timeline_value(ev) >= target) {
             if (outAlreadySatisfied) *outAlreadySatisfied = YES;
             return YES;
         }

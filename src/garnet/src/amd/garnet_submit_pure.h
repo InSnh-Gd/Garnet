@@ -98,8 +98,9 @@ constexpr uint64_t kGttCapLegacy      = 512ull << 20;
 constexpr uint64_t kGttMaxBoLegacy    = 64ull << 20;
 constexpr uint64_t kGttCap            = kGttCapLegacy;
 constexpr uint64_t kGttHostReserve    = 2ull << 30;
-constexpr uint64_t kGttCapMax         = 4ull << 30;
+constexpr uint64_t kGttCapMax         = 8ull << 30;
 constexpr uint64_t kGttMaxBoMax       = 1ull << 30;
+constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
 constexpr uint64_t kPtGlobalCapMax    = 64ull << 20;
 constexpr uint32_t kMaxMaps           = 16384u;
@@ -255,6 +256,15 @@ constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
     if (maxBo > kGttMaxBoMax)    maxBo = kGttMaxBoMax;
     if (maxBo > cap)             maxBo = cap;
     return GttLimits{ cap, maxBo };
+}
+
+// Reserve 256 MiB of global GTT headroom for host-memory imports (CoreAnimation
+// writable client backing) whenever the global GTT cap is >= 1 GiB so bulk GTT
+// BOs trigger userspace flush/BAR0 spill before starving n1c_bo_import_host.
+constexpr uint64_t gtt_bo_global_cap(uint64_t sysCap) {
+    return (sysCap >= (1ull << 30) && sysCap > kGttHostImportReserve)
+               ? (sysCap - kGttHostImportReserve)
+               : sysCap;
 }
 
 // ---- BO placement ----------------------------------------------------------

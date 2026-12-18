@@ -12,6 +12,7 @@
 
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"
+#include "garnet_vfs_ready.h"
 #include "../v030/garnet_webkit_prologue_pure.h"
 #include "amd/native_s1c.h"
 #include "amd/rdna4_log.h"
@@ -478,6 +479,18 @@ void install_impl(IOService *owner, bool isRetry) {
     }
 
     const bool vtMmapOn = vt_xpc_mmap_boot_enabled(present, argVal, gvaPresent, gvaVal);
+
+    /* Never invoke vnode_open() (probe_amfi_native_clearance or read_disk_kernel_symbols)
+     * before bsd_init() + vfs_mountroot() have initialized kernproc->p_fd.fd_dirs_lock
+     * and rootvnode (prevents BootKC 0.75s non-sleepable RW lock panic on x86_64). */
+    if (!garnet_vfs::root_mounted()) {
+        gStatus = HookStatus::kDeferredRootMount;
+        if (!isRetry) {
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: root VFS not yet mounted; deferring until SysKC ready\n");
+        }
+        publish_telemetry(owner);
+        return;
+    }
 
     if (gProloguesOn) {
         garnet::v030::BootHookConfig cfg {};

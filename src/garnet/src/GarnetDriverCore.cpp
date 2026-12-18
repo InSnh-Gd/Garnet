@@ -8,6 +8,7 @@
 // driver-to-subsystem bridges (GarnetDriverInternal.hpp).
 
 #include "GarnetDriver.hpp"
+#include "garnet_vfs_ready.h"
 
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
@@ -352,6 +353,7 @@ bool write_watchdog_nvram_sig(const char *sig) {
 // Non-blocking symlink-safe kernel VFS read of the emulated-NVRAM disk strike
 // file. Degrades cleanly to 0 if rootfs is not yet mounted or the file is absent.
 uint32_t read_watchdog_disk_strikes() {
+    if (!garnet_vfs::root_mounted()) return 0u;
     vfs_context_t ctx = vfs_context_current();
     if (!ctx) return 0u;
 
@@ -1499,17 +1501,9 @@ bool GarnetDriver::start(IOService *provider) {
     }
     const uint64_t tAfterDcn = core_now_ns();
 
-    // Retry WebKit/VT hook once if early BootKC start ran before root VFS mounted.
-    if (OSObject *wkProp = copyProperty("Garnet,WebKitMmapStatus")) {
-        OSString *wkStr = OSDynamicCast(OSString, wkProp);
-        const bool needRetry = (wkStr != nullptr &&
-                                strcmp(wkStr->getCStringNoCopy(), "kernel-open-failed") == 0);
-        wkProp->release();
-        if (needRetry) {
-            garnet_boot_deadline_mark(kBootPhaseWebkit);
-            garnet_webkit::install(this);
-        }
-    }
+    // Retry WebKit/VT hook if early BootKC start ran before root VFS mounted.
+    garnet_boot_deadline_mark(kBootPhaseWebkit);
+    garnet_webkit::retry_deferred(this);
 
     // Optional BootKC latebind (no-op when GARNET_BOOTKC_LATEBIND=0).
     (void)garnet_latebind::on_driver_ready(this);

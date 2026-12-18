@@ -1709,6 +1709,13 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffe
             inCopy->arg_table_addr = [ab rdna4InternalGpuAddress];
             if (argPtrOut) *argPtrOut = (uint8_t *)ab->_ptr;
         }
+        if (inCopy->arg_table_addr == 0ull) {
+            if (cb) {
+                [cb rdna4Fail:rdna4_err(MTLCommandBufferErrorInternal,
+                                        @"Out of memory allocating stage argument table")];
+            }
+            return NO;
+        }
     }
     return YES;
 }

@@ -323,6 +323,97 @@ static void test_async_zero_serial_poll_unsticks_bytes_ring_and_retired(void) {
     assert(atomic_load(&bpool.chunks_recycled) >= 30ull);
     assert(mpool.nretired == 0u);
 
+    /* gm_bytes_pool_drain_idle destroys completed free chunks while keeping zero leaks. */
+    gm_bytes_pool_drain_idle(&bpool, atomic_load(&mpool.completed_serial));
+    assert(bpool.free_list == NULL && bpool.cached_bytes == 0ull);
+
+    gm_bytes_pool_destroy(&bpool);
+    gm_memory_pool_destroy(&mpool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static PFN_vkAllocateMemory g_saved_alloc_mem = NULL;
+static const VkPhysicalDeviceMemoryProperties *g_gtt_oom_mem_props = NULL;
+
+static VKAPI_ATTR VkResult VKAPI_CALL gtt_only_oom_alloc_mem(
+    VkDevice d, const VkMemoryAllocateInfo *ai,
+    const VkAllocationCallbacks *ac, VkDeviceMemory *out) {
+    if (ai && g_gtt_oom_mem_props &&
+        ai->memoryTypeIndex < g_gtt_oom_mem_props->memoryTypeCount &&
+        (g_gtt_oom_mem_props->memoryTypes[ai->memoryTypeIndex].propertyFlags &
+         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0u) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return g_saved_alloc_mem(d, ai, ac, out);
+}
+
+static void test_bar0_oom_spill_not_retained_and_gtt_recycle_cap(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.bar.full_bar);
+
+    /* Separate GTT recycle cap defaults to 128 MiB when VRAM recycle cap is larger. */
+    gm_memory_pool_t mpool;
+    gm_memory_pool_init(&mpool, &dev, 256ull << 20);
+    assert(mpool.recycle_cap_bytes == (256ull << 20));
+    assert(mpool.gtt_recycle_cap_bytes == (128ull << 20));
+    assert(GM_POOL_GTT_RECYCLE_CAP_DEFAULT == (128ull << 20));
+
+    gm_bytes_pool_t bpool;
+    assert(gm_bytes_pool_init(&bpool, &dev, &mpool, 64ull * 1024ull, 4ull << 20) == 0);
+
+    /* Force GTT OOM while keeping Full-BAR DEVICE_LOCAL|HOST_VISIBLE available. */
+    g_saved_alloc_mem = dev.vk.allocate_memory;
+    g_gtt_oom_mem_props = &dev.mem_props;
+    dev.vk.allocate_memory = gtt_only_oom_alloc_mem;
+
+    uint8_t payload[256];
+    memset(payload, 0x5Cu, sizeof(payload));
+    gm_bytes_slice_t sl;
+    uint64_t hic_before = atomic_load(&dev.hic_host_write_gen);
+
+    /* 1. Idle return (retire_serial == 0): BAR0 spill chunk destroys immediately, not cached. */
+    gm_bytes_ring_t ring_idle;
+    gm_bytes_ring_init(&ring_idle, &bpool);
+    assert(gm_bytes_ring_alloc(&ring_idle, payload, sizeof(payload), 0ull, &sl));
+    assert(sl.chunk != NULL && sl.chunk->mem.is_device_local);
+    assert(memcmp(sl.mapped, payload, sizeof(payload)) == 0);
+    assert(atomic_load(&dev.hic_host_write_gen) > hic_before);
+    gm_bytes_ring_retire(&ring_idle, 0ull);
+    assert(bpool.free_list == NULL && bpool.retired_list == NULL && bpool.cached_bytes == 0ull);
+
+    /* 2. In-flight return (retire_serial > 0): stays on retired_list until GPU finishes,
+     *    then reap destroys it rather than moving it into free_list. */
+    gm_bytes_ring_t ring_gpu;
+    gm_bytes_ring_init(&ring_gpu, &bpool);
+    assert(gm_bytes_ring_alloc(&ring_gpu, payload, sizeof(payload), 0ull, &sl));
+    assert(sl.chunk != NULL && sl.chunk->mem.is_device_local);
+    gm_bytes_ring_retire(&ring_gpu, 5ull);
+    assert(bpool.retired_list != NULL && bpool.free_list == NULL && bpool.cached_bytes > 0ull);
+    assert(gm_bytes_pool_reap(&bpool, 4ull) == 0u);
+    assert(bpool.retired_list != NULL);
+    assert(gm_bytes_pool_reap(&bpool, 5ull) == 1u);
+    assert(bpool.retired_list == NULL && bpool.free_list == NULL && bpool.cached_bytes == 0ull);
+
+    /* 3. Once GTT pressure clears, subsequent CBs immediately allocate HOST_CACHED GTT again. */
+    dev.vk.allocate_memory = g_saved_alloc_mem;
+    g_gtt_oom_mem_props = NULL;
+    gm_bytes_ring_t ring_gtt;
+    gm_bytes_ring_init(&ring_gtt, &bpool);
+    assert(gm_bytes_ring_alloc(&ring_gtt, payload, sizeof(payload), 5ull, &sl));
+    assert(sl.chunk != NULL && !sl.chunk->mem.is_device_local);
+    gm_bytes_ring_retire(&ring_gtt, 0ull);
+    assert(bpool.free_list != NULL && bpool.cached_bytes > 0ull);
+
     gm_bytes_pool_destroy(&bpool);
     gm_memory_pool_destroy(&mpool);
     gm_vk_device_close(&dev);
@@ -335,6 +426,7 @@ int main(void) {
     test_oom_fallback_no_leaks();
     test_over_cap_retire_defers_vk_destroy_until_reap();
     test_async_zero_serial_poll_unsticks_bytes_ring_and_retired();
+    test_bar0_oom_spill_not_retained_and_gtt_recycle_cap();
     printf("PASS test-core-bytes-ring\n");
     return 0;
 }

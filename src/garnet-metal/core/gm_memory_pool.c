@@ -240,6 +240,8 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     memset(p, 0, sizeof(*p));
     p->vkd = vkd;
     p->recycle_cap_bytes = recycle_cap ? recycle_cap : GM_POOL_RECYCLE_CAP_DEFAULT;
+    p->gtt_recycle_cap_bytes = p->recycle_cap_bytes < GM_POOL_GTT_RECYCLE_CAP_DEFAULT
+        ? p->recycle_cap_bytes : GM_POOL_GTT_RECYCLE_CAP_DEFAULT;
     gm_mutex_init(&p->pool_mu, GM_LOCK_RANK_POOL, "pool_mu");
     pthread_mutex_init(&p->serial_mu, NULL);
     atomic_init(&p->alloc_total, 0ull);
@@ -455,6 +457,7 @@ void gm_memory_pool_destroy(gm_memory_pool_t *p) {
     p->recycled = NULL;
     p->nrecycled = 0u;
     p->recycle_bytes = 0ull;
+    p->gtt_recycle_bytes = 0ull;
 
     for (size_t i = 0u; i < p->nslabs; ++i) {
         if (p->slabs[i].active) {
@@ -713,6 +716,12 @@ static void gm_pool_reap_locked(gm_memory_pool_t *p, uint64_t completed, uint64_
                 p->recycle_bytes -= p->recycled[i].size;
             else
                 p->recycle_bytes = 0ull;
+            if (!p->recycled[i].is_device_local) {
+                if (p->gtt_recycle_bytes >= p->recycled[i].size)
+                    p->gtt_recycle_bytes -= p->recycled[i].size;
+                else
+                    p->gtt_recycle_bytes = 0ull;
+            }
             gm_pool_collect_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
                                    p->recycled[i].is_device_local, p->recycled[i].mapped, dl);
         } else {
@@ -776,6 +785,12 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
                 p->recycle_bytes -= p->recycled[i].size;
             else
                 p->recycle_bytes = 0ull;
+            if (!p->recycled[i].is_device_local) {
+                if (p->gtt_recycle_bytes >= p->recycled[i].size)
+                    p->gtt_recycle_bytes -= p->recycled[i].size;
+                else
+                    p->gtt_recycle_bytes = 0ull;
+            }
             gm_pool_collect_vk_mem(p, p->recycled[i].mem, p->recycled[i].size,
                                    p->recycled[i].is_device_local, p->recycled[i].mapped, dl);
             freed_any = true;
@@ -1128,6 +1143,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         out->mapped = rb->mapped;
         if (p->recycle_bytes >= rb->size) p->recycle_bytes -= rb->size;
         else p->recycle_bytes = 0ull;
+        if (!rb->is_device_local) {
+            if (p->gtt_recycle_bytes >= rb->size) p->gtt_recycle_bytes -= rb->size;
+            else p->gtt_recycle_bytes = 0ull;
+        }
         p->recycled[i] = p->recycled[p->nrecycled - 1u];
         p->nrecycled--;
         if (zero_fill && out->mapped) {
@@ -1267,10 +1286,16 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
         return;
     }
 
-    /* Standalone block: recycle if within limits, otherwise defer or destroy immediately. */
+    /* Standalone block: recycle if within limits, otherwise defer or destroy immediately.
+     * Cap non-device-local GTT recycling separately so idle processes cannot hoard the global
+     * kernel sysmem/GTT pool across multi-app sessions. */
+    const bool gtt_recycle_ok = alloc->is_device_local ||
+        (p->gtt_recycle_bytes <= p->gtt_recycle_cap_bytes &&
+         alloc->size <= p->gtt_recycle_cap_bytes - p->gtt_recycle_bytes);
     if (!alloc->is_host_imported &&
         alloc->size <= GM_POOL_RECYCLE_BLOCK_MAX &&
-        p->recycle_bytes + alloc->size <= p->recycle_cap_bytes) {
+        p->recycle_bytes + alloc->size <= p->recycle_cap_bytes &&
+        gtt_recycle_ok) {
         if (p->nrecycled == p->recycle_arr_cap) {
             size_t nc = p->recycle_arr_cap ? p->recycle_arr_cap * 2u : 16u;
             gm_recycle_block_t *nr = (gm_recycle_block_t *)realloc(p->recycled, nc * sizeof(*nr));
@@ -1290,6 +1315,7 @@ void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t re
                 .ready_serial = retire_serial,
             };
             p->recycle_bytes += alloc->size;
+            if (!alloc->is_device_local) p->gtt_recycle_bytes += alloc->size;
             gm_mutex_unlock(&p->pool_mu);
             memset(alloc, 0, sizeof(*alloc));
             return;

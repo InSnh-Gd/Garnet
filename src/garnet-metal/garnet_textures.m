@@ -1884,6 +1884,17 @@ GARNET_INTERNAL uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t 
     return evicted;
 }
 
+GARNET_INTERNAL uint32_t rdna4_ios_staging_evict_all_sync(void) {
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return 0u;
+    if (!g_iosStagingCacheEnabled) return 0u;
+    const uint32_t evicted = gm_ios_staging_cache_evict_idle(&g_iosStagingCache, UINT64_MAX, true);
+    /* Complete queued CFRelease -> vkFreeMemory -> kernel n1c_bo_free synchronously before OOM retry. */
+    if (evicted > 0u && g_ioAccelReclaimQ && dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
+        dispatch_sync(g_ioAccelReclaimQ, ^{});
+    }
+    return evicted;
+}
+
 static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
                                                 const RDNA4Fmt *fmt,
                                                 NSUInteger texW,
