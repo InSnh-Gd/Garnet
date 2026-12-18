@@ -173,6 +173,7 @@ collect_nativemetal_sources() {
         "${cdir}/air_to_nir/gm_air_to_nir_intrinsics.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_wmma_tensor.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_mesh_tess_tile.cpp"
+        "${cdir}/air_to_nir/gm_air_to_nir_rt.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_insts.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_ptr_prepass.cpp"
         "${cdir}/air_to_nir/gm_air_to_nir_cfg.cpp"
@@ -180,6 +181,7 @@ collect_nativemetal_sources() {
         "${cdir}/aco_bridge/gm_mesa_aco_descriptors.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_compile.cpp"
         "${cdir}/aco_bridge/gm_mesa_aco_fsr3.cpp"
+        "${cdir}/aco_bridge/gm_mesa_aco_rt.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_abi_io.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_lower.cpp"
         "${cdir}/gfx_bridge/gm_mesa_gfx_mesh_tess.cpp"
@@ -201,7 +203,7 @@ collect_garnet_native_sources() {
     [ -d "${native_dir}" ] || fail "Garnet native runtime directory not found: ${native_dir}"
     GARNET_NATIVE_SRCS=()
     local f
-    for f in "${native_dir}"/gm_native_*.cpp; do
+    for f in "${native_dir}"/gm_native_*.cpp "${native_dir}"/gm_native_*.mm; do
         [ -f "${f}" ] || continue
         GARNET_NATIVE_SRCS+=("${f}")
     done
@@ -585,19 +587,33 @@ validate_export_list "${EXPORTS_FILE}"
 
 MESA_INC_FLAGS=(
     -include "${MESA_ABI_HEADER}"
+    -I"${MESA_BUILD_DIR}"
     -I"${MESA_SRC}/include"
+    -I"${MESA_SRC}/include/darwin"
     -I"${MESA_SRC}/src"
     -I"${MESA_SRC}/src/compiler"
     -I"${MESA_SRC}/src/compiler/nir"
+    -I"${MESA_SRC}/src/amd"
     -I"${MESA_SRC}/src/amd/common"
     -I"${MESA_SRC}/src/amd/compiler"
     -I"${MESA_SRC}/src/amd/addrlib/inc"
     -I"${MESA_SRC}/src/util"
     -I"${MESA_BUILD_DIR}/src"
+    -I"${MESA_BUILD_DIR}/src/compiler"
     -I"${MESA_BUILD_DIR}/src/compiler/nir"
     -I"${MESA_BUILD_DIR}/src/amd/common"
     -I"${MESA_BUILD_DIR}/src/amd/compiler"
     -I"${MESA_BUILD_DIR}/src/util"
+    -I"${MESA_BUILD_DIR}/src/util/format"
+)
+
+NM_INC_FLAGS=(
+    -I"${NATIVEMETAL_SRC}/amd/compiler"
+    -I"${NATIVEMETAL_SRC}/amd/compiler/aco_bridge"
+    -I"${NATIVEMETAL_SRC}/amd/compiler/air_to_nir"
+    -I"${NATIVEMETAL_SRC}/amd/compiler/bitcode"
+    -I"${NATIVEMETAL_SRC}/amd/compiler/gfx_bridge"
+    -I"${NATIVEMETAL_SRC}/amd/compiler/meta_compute"
 )
 
 COMMON_CXX_FLAGS=(
@@ -607,35 +623,67 @@ COMMON_CXX_FLAGS=(
     -fvisibility=hidden
     -fvisibility-inlines-hidden
     -Wall -Wextra
+    -Wno-unused-parameter
+    -Wno-missing-field-initializers
+    -Wno-c99-designator
+    -DHAVE_AMDGPU_DARWIN=1
+    -DGM_AIR_HAS_MESA=1
+    -DGM_AIR_USE_MESA_ABI_FLAGS=1
     -DGARNET_PURE_NATIVE_METAL=1
     "${OPT_FLAGS[@]}"
 )
 
-echo "=== Compiling NativeMetal-AMD C++20 compiler (${#NM_SRCS[@]} units) ==="
+compile_unit() {
+    local src="$1"
+    local obj="$2"
+    shift 2
+    local extra=()
+    case "${src}" in
+        *.mm) extra+=(-fobjc-arc) ;;
+    esac
+    clang++ "${COMMON_CXX_FLAGS[@]}" "${extra[@]+"${extra[@]}"}" "$@" -c "${src}" -o "${obj}"
+}
+
+echo "=== Compiling NativeMetal-AMD C++20 compiler (${#NM_SRCS[@]} units, jobs=${JOBS}) ==="
 idx=0
+pids=()
 for src in "${NM_SRCS[@]}"; do
     base="$(basename "${src}" .cpp)"
     obj="${OBJ_DIR}/nm_${idx}_${base}.o"
-    clang++ "${COMMON_CXX_FLAGS[@]}" \
-        "${MESA_INC_FLAGS[@]}" \
-        -I"${NATIVEMETAL_SRC}/amd/compiler" \
-        -c "${src}" -o "${obj}"
+    compile_unit "${src}" "${obj}" "${MESA_INC_FLAGS[@]}" "${NM_INC_FLAGS[@]}" &
+    pids+=($!)
+    if [ "${#pids[@]}" -ge "${JOBS}" ]; then
+        wait "${pids[0]}"
+        pids=("${pids[@]:1}")
+    fi
     idx=$((idx + 1))
 done
+for pid in "${pids[@]+"${pids[@]}"}"; do
+    wait "${pid}"
+done
 
-echo "=== Compiling src/garnet-metal/native runtime (${#GARNET_NATIVE_SRCS[@]} units) ==="
+echo "=== Compiling src/garnet-metal/native runtime (${#GARNET_NATIVE_SRCS[@]} units, jobs=${JOBS}) ==="
 idx=0
+pids=()
 for src in "${GARNET_NATIVE_SRCS[@]}"; do
-    base="$(basename "${src}" .cpp)"
+    base="$(basename "${src}")"
+    base="${base%.*}"
     obj="${OBJ_DIR}/gm_${idx}_${base}.o"
-    clang++ "${COMMON_CXX_FLAGS[@]}" \
+    compile_unit "${src}" "${obj}" \
         "${MESA_INC_FLAGS[@]}" \
         -I"${REPO_ROOT}/src/garnet-metal" \
         -I"${REPO_ROOT}/src/garnet-metal/native" \
         -I"${REPO_ROOT}/src/garnet/src" \
-        -I"${NATIVEMETAL_SRC}/amd/compiler" \
-        -c "${src}" -o "${obj}"
+        "${NM_INC_FLAGS[@]}" &
+    pids+=($!)
+    if [ "${#pids[@]}" -ge "${JOBS}" ]; then
+        wait "${pids[0]}"
+        pids=("${pids[@]:1}")
+    fi
     idx=$((idx + 1))
+done
+for pid in "${pids[@]+"${pids[@]}"}"; do
+    wait "${pid}"
 done
 
 echo "=== Linking pure-native GarnetMetal.bundle (zero libvtn / zero RADV / zero m2vrt) ==="
@@ -645,7 +693,8 @@ clang++ \
     -mmacosx-version-min=12.0 \
     -bundle \
     -fvisibility=hidden \
-    "${LTO_LINK_FLAGS[@]}" \
+    "${LTO_LINK_FLAGS[@]+"${LTO_LINK_FLAGS[@]}"}" \
+    "-Wl,-dead_strip" \
     "-Wl,-exported_symbols_list,${EXPORTS_FILE}" \
     "-Wl,-map,${LINK_MAP}" \
     "${LINK_OBJS[@]}" \
@@ -699,8 +748,8 @@ if [ "${SIGN}" = "1" ]; then
     if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         bash "${REPO_ROOT}/tools/rdna4/sign-with-anchor.sh" "${GARNET_SIGN_CA_DIR}" "${BUNDLE}"
     else
-        codesign --force --sign - "${BUNDLE}"
-        codesign --verify --strict "${BUNDLE}"
+        codesign --force --deep --sign - "${BUNDLE}"
+        codesign --verify --deep --strict "${BUNDLE}"
     fi
 fi
 

@@ -421,6 +421,53 @@ def audit_link_map(map_path: Path) -> PieceReport:
     seen_sym_hits: set[tuple[str, str]] = set()
     for lineno, sym in symbols:
         norm = sym.lstrip("_")
+        # Darwin ld64 emits __TEXT,__cstring entries inside '# Symbols:' as
+        # 'literal string: ...'. Keep all string/dylib/symbol checks active,
+        # distinguishing only Mesa ac_darwin's uppercase RADV_DARWIN_* env-var
+        # literal names from actual radv_* symbols.
+        if fmt == "darwin-ld64" and norm.startswith("literal string: "):
+            lit_body = norm[len("literal string: ") :]
+            for rule in _match_patterns(lit_body, FORBIDDEN_STRING_PATTERNS):
+                key = (rule, sym)
+                if key in seen_sym_hits:
+                    continue
+                seen_sym_hits.add(key)
+                findings.append(
+                    Finding(
+                        "link-map",
+                        f"forbidden-string:{rule}",
+                        f"{loc}:{lineno}",
+                        f"linked literal string matches forbidden pattern '{rule}': {sym}",
+                    )
+                )
+            for rule in _match_patterns(lit_body, FORBIDDEN_DYLIB_PATTERNS):
+                key = (rule, sym)
+                if key in seen_sym_hits:
+                    continue
+                seen_sym_hits.add(key)
+                findings.append(
+                    Finding(
+                        "link-map",
+                        f"forbidden-string:{rule}",
+                        f"{loc}:{lineno}",
+                        f"linked literal string matches forbidden dylib pattern '{rule}': {sym}",
+                    )
+                )
+            lit_sym_check = re.sub(r"\bRADV_DARWIN_[A-Z0-9_]+\b", "", lit_body)
+            for rule in _match_patterns(lit_sym_check, FORBIDDEN_SYMBOL_PATTERNS):
+                key = (rule, sym)
+                if key in seen_sym_hits:
+                    continue
+                seen_sym_hits.add(key)
+                findings.append(
+                    Finding(
+                        "link-map",
+                        f"forbidden-symbol:{rule}",
+                        f"{loc}:{lineno}",
+                        f"linked literal string matches forbidden symbol pattern '{rule}': {sym}",
+                    )
+                )
+            continue
         for rule in _match_patterns(norm, FORBIDDEN_SYMBOL_PATTERNS):
             key = (rule, sym)
             if key in seen_sym_hits:

@@ -273,6 +273,46 @@ class TestPiece1LinkMap(unittest.TestCase):
             self.assertEqual(rc, 0, rep)
             self.assertEqual(rep["pieces"][0]["stats"]["format"], "llvm-lld")
 
+    def test_darwin_ld64_literal_string_radv_darwin_env_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_hdr = (
+                "# Path: /tmp/GarnetMetal.bundle/Contents/MacOS/GarnetMetal\n"
+                "# Arch: x86_64\n"
+                "# Object files:\n"
+                "[  0] linker synthesized\n"
+                "[  1] obj/gm_native_mem.o\n"
+                "[  2] mesa/src/amd/common/libamd_common.a(ac_darwin_drm.c.o)\n"
+                "# Symbols:\n"
+                "0x00001000\t0x00000040\t[  1] _OBJC_CLASS_$_GarnetDevice\n"
+            )
+
+            clean = root / "ld64-radv-darwin-env.map"
+            clean.write_text(
+                base_hdr
+                + "0x00002000\t0x00000011\t[  2] literal string: RADV_DARWIN_MOCK\n"
+                + "0x00002020\t0x0000002B\t[  2] literal string: radv-darwin: invalid RADV_DARWIN_CHIP '%s'\\n\n"
+                + "0x00002060\t0x00000018\t[  2] literal string: RADV_DARWIN_ALLOW_ADDRCFG\n",
+                encoding="utf-8",
+            )
+            rc, rep = run_gate("--link-map", str(clean))
+            self.assertEqual(rc, 0, rep)
+            self.assertTrue(rep["ok"])
+
+            bad_cases = [
+                ("lit-dylib", "0x00002000\t0x00000017\t[  2] literal string: libvulkan_radeon.dylib\n", "forbidden-string:libvulkan_radeon"),
+                ("lit-radv-sym", "0x00002000\t0x00000013\t[  2] literal string: radv_device_create\n", "forbidden-symbol:radv_"),
+                ("lit-env-plus-dylib", "0x00002000\t0x0000001D\t[  2] literal string: RADV_DARWIN_libvulkan_radeon\n", "forbidden-string:libvulkan_radeon"),
+                ("real-radv-sym", "0x00002000\t0x00000020\t[  2] _radv_darwin_init\n", "forbidden-symbol:radv_"),
+            ]
+            for name, line, expected_rule in bad_cases:
+                with self.subTest(case=name):
+                    p = root / f"{name}.map"
+                    p.write_text(base_hdr + line, encoding="utf-8")
+                    rc, rep = run_gate("--link-map", str(p))
+                    self.assertEqual(rc, 1, f"{name} unexpectedly passed: {rep}")
+                    self.assertIn(expected_rule, all_rules(rep), rep)
+
     def test_missing_empty_unparseable_and_zero_object_maps_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
