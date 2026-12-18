@@ -210,6 +210,7 @@ struct NativeSurfaceLayout {
     bool              is_linear       = false;
     bool              has_stencil     = false;
     bool              gfx12_dcc_enabled = false;
+    uint8_t           dcc_max_compressed_block_size = 0; /* Mesa 27: 0=64B, 1=128B, 2=256B */
     bool              valid           = false;
 
     const struct radeon_surf *radeon_surface() const;

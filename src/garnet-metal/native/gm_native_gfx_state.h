@@ -196,6 +196,8 @@ typedef struct gm_native_gfx_color_target {
     uint32_t                    sample_count;   /* 1, 2, 4, 8 */
     uint8_t                     swizzle_mode;   /* 0 = linear, 3 = SW_64KB_2D */
     bool                        dcc_enable;     /* GFX12 Inline DCC */
+    bool                        has_dcc_max_compressed_block_size;
+    uint8_t                     dcc_max_compressed_block_size; /* Mesa 27: 0=64B, 1=128B, 2=256B */
     bool                        force_dst_alpha_1;
     gm_native_gfx_blend_state_t blend;
 } gm_native_gfx_color_target_t;
@@ -249,6 +251,10 @@ typedef struct gm_native_gfx_pipeline_state {
 #define GM_NATIVE_SHADOW_UCFG_BASE    0x00030900u
 #define GM_NATIVE_SHADOW_UCFG_DWORDS  576u
 
+#define GM_NATIVE_GFX_MAX_PENDING_CTX   96u
+#define GM_NATIVE_GFX_MAX_PENDING_SH    64u
+#define GM_NATIVE_GFX_MAX_PENDING_UCFG  32u
+
 typedef struct gm_native_gfx_shadow_state {
     uint32_t ctx_val[GM_NATIVE_SHADOW_CTX_DWORDS];
     uint64_t ctx_valid[GM_NATIVE_SHADOW_CTX_DWORDS / 64u];
@@ -273,6 +279,20 @@ typedef struct gm_native_gfx_encoder {
     gm_native_gfx12_wa_config_t   wa;
     gm_native_gfx_shadow_state_t  shadow;
 
+    /* Runtime policy flags (initialized from env once in init; overridable in tests) */
+    bool     enable_pairs;       /* Default true; GARNET_NATIVE_PM4_PAIRS=0 disables */
+    bool     enable_shadow;      /* Default true; GARNET_NATIVE_PM4_SHADOW=0 disables */
+    int      fdcc_mode_override; /* Default -1 (Mesa 27); GARNET_FDCC_MODE overrides */
+
+    /* Nested batch collector for GFX12 SET_*_REG_PAIRS (0xB8/0xBA/0xBE) compression */
+    uint32_t             batch_depth;
+    gm_native_reg_pair_t ctx_pending[GM_NATIVE_GFX_MAX_PENDING_CTX];
+    uint32_t             ctx_pending_count;
+    gm_native_reg_pair_t sh_pending[GM_NATIVE_GFX_MAX_PENDING_SH];
+    uint32_t             sh_pending_count;
+    gm_native_reg_pair_t ucfg_pending[GM_NATIVE_GFX_MAX_PENDING_UCFG];
+    uint32_t             ucfg_pending_count;
+
     /* Active pass tracking for GFX12 HiZ and VRS export workarounds */
     bool     pass_has_hiz;
     uint32_t pass_hiz_info_base;
@@ -294,6 +314,14 @@ typedef struct gm_native_gfx_encoder {
     uint32_t num_instances_elisions;
     uint32_t hiz_wa_overrides;
     uint32_t wa_bop_emitted;
+    uint32_t pairs_pkts_emitted;
+    uint32_t ctx_pairs_pkts;
+    uint32_t sh_pairs_pkts;
+    uint32_t ucfg_pairs_pkts;
+    uint32_t pairs_dwords_saved;
+    uint32_t shadow_reset_count;
+    uint32_t pso_chunks_emitted;
+    uint32_t pso_chunk_dwords;
 } gm_native_gfx_encoder_t;
 
 /* ---- Shadow Bitset Helpers ---- */
@@ -306,10 +334,110 @@ static inline void gm_native_shadow_set(uint64_t *bits, uint32_t idx) {
     bits[idx >> 6] |= (1ull << (idx & 63u));
 }
 
+static inline bool gm_native_gfx_encoder_flush_space(gm_native_gfx_encoder_t *enc,
+                                                     uint32_t set_opcode,
+                                                     uint32_t pairs_opcode,
+                                                     uint32_t base_addr,
+                                                     bool (*is_valid_reg)(uint32_t),
+                                                     const gm_native_reg_pair_t *pending,
+                                                     uint32_t *pending_count) {
+    if (!enc || !enc->chain || !pending || !pending_count || *pending_count == 0u)
+        return true;
+    const uint32_t count = *pending_count;
+    *pending_count = 0u;
+
+    /* Max encoded size is 3*count dwords (all isolated unpaired). */
+    uint32_t tmp[GM_NATIVE_GFX_MAX_PENDING_CTX * 3u];
+    gm_native_pm4_batch_stats_t stats;
+    if (!gm_native_pm4_encode_reg_batch(tmp, (uint32_t)(sizeof(tmp) / sizeof(tmp[0])),
+                                        set_opcode, pairs_opcode, base_addr, is_valid_reg,
+                                        pending, count, enc->enable_pairs, &stats)) {
+        return false;
+    }
+    if (stats.dwords_written == 0u)
+        return true;
+    if (!gm_native_gfx_ib_reserve(enc->chain, stats.dwords_written))
+        return false;
+    for (uint32_t i = 0u; i < stats.dwords_written; ++i)
+        gm_native_gfx_ib_emit_dw(enc->chain, tmp[i]);
+
+    enc->pairs_pkts_emitted += stats.pairs_pkts;
+    enc->pairs_dwords_saved += stats.dwords_saved_vs_unpaired;
+    if (pairs_opcode == GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS)
+        enc->ctx_pairs_pkts += stats.pairs_pkts;
+    else if (pairs_opcode == GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS)
+        enc->sh_pairs_pkts += stats.pairs_pkts;
+    else if (pairs_opcode == GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS)
+        enc->ucfg_pairs_pkts += stats.pairs_pkts;
+    return !enc->chain->overflowed;
+}
+
+static inline bool gm_native_gfx_encoder_flush_pending(gm_native_gfx_encoder_t *enc) {
+    if (!enc)
+        return false;
+    bool ok = true;
+    if (enc->sh_pending_count > 0u) {
+        ok = gm_native_gfx_encoder_flush_space(
+                 enc, GM_NATIVE_PM4_OP_SET_SH_REG, GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS,
+                 GM_NATIVE_GFX12_SH_REG_BASE, gm_native_gfx12_is_sh_reg,
+                 enc->sh_pending, &enc->sh_pending_count) && ok;
+    }
+    if (enc->ctx_pending_count > 0u) {
+        ok = gm_native_gfx_encoder_flush_space(
+                 enc, GM_NATIVE_PM4_OP_SET_CONTEXT_REG, GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS,
+                 GM_NATIVE_GFX12_CONTEXT_REG_BASE, gm_native_gfx12_is_ctx_reg,
+                 enc->ctx_pending, &enc->ctx_pending_count) && ok;
+    }
+    if (enc->ucfg_pending_count > 0u) {
+        ok = gm_native_gfx_encoder_flush_space(
+                 enc, GM_NATIVE_PM4_OP_SET_UCONFIG_REG, GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS,
+                 GM_NATIVE_GFX12_UCONFIG_REG_BASE, gm_native_gfx12_is_ucfg_reg,
+                 enc->ucfg_pending, &enc->ucfg_pending_count) && ok;
+    }
+    return ok;
+}
+
+static inline void gm_native_gfx_encoder_begin_batch(gm_native_gfx_encoder_t *enc) {
+    if (enc)
+        enc->batch_depth++;
+}
+
+static inline bool gm_native_gfx_encoder_end_batch(gm_native_gfx_encoder_t *enc) {
+    if (!enc)
+        return false;
+    if (enc->batch_depth > 0u)
+        enc->batch_depth--;
+    if (enc->batch_depth == 0u)
+        return gm_native_gfx_encoder_flush_pending(enc);
+    return true;
+}
+
 static inline void gm_native_gfx_encoder_reset_shadow(gm_native_gfx_encoder_t *enc) {
     if (!enc)
         return;
     memset(&enc->shadow, 0, sizeof(enc->shadow));
+    enc->ctx_pending_count = 0u;
+    enc->sh_pending_count = 0u;
+    enc->ucfg_pending_count = 0u;
+    enc->shadow_reset_count++;
+}
+
+/* Flush pending reg writes, inject raw/external PM4, and invalidate shadow cache cleanly. */
+static inline bool gm_native_gfx_encoder_emit_raw_pm4(gm_native_gfx_encoder_t *enc,
+                                                      const uint32_t *dwords,
+                                                      uint32_t count) {
+    if (!enc || !enc->chain || (count > 0u && !dwords))
+        return false;
+    if (!gm_native_gfx_encoder_flush_pending(enc))
+        return false;
+    if (count > 0u) {
+        if (!gm_native_gfx_ib_reserve(enc->chain, count))
+            return false;
+        for (uint32_t i = 0u; i < count; ++i)
+            gm_native_gfx_ib_emit_dw(enc->chain, dwords[i]);
+    }
+    gm_native_gfx_encoder_reset_shadow(enc);
+    return !enc->chain->overflowed;
 }
 
 static inline void gm_native_gfx_encoder_init(gm_native_gfx_encoder_t *enc,
@@ -322,9 +450,63 @@ static inline void gm_native_gfx_encoder_init(gm_native_gfx_encoder_t *enc,
     enc->chain = chain;
     enc->hazard = hazard;
     enc->wa = wa ? *wa : gm_native_gfx12_default_wa_config(2680u);
+    enc->enable_pairs = gm_native_pm4_pairs_enabled();
+    enc->enable_shadow = gm_native_pm4_shadow_enabled();
+    enc->fdcc_mode_override = gm_native_fdcc_mode_override();
 }
 
-/* ---- Shadowed Register Emitters (Dirty-State Elision) ---- */
+/* ---- Shadowed Register Emitters (Dirty-State Elision + Pairs Batching) ---- */
+
+static inline bool gm_native_gfx_queue_ctx_reg(gm_native_gfx_encoder_t *enc,
+                                               uint32_t reg_addr,
+                                               uint32_t value) {
+    if (enc->ctx_pending_count >= GM_NATIVE_GFX_MAX_PENDING_CTX) {
+        if (!gm_native_gfx_encoder_flush_space(
+                enc, GM_NATIVE_PM4_OP_SET_CONTEXT_REG, GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS,
+                GM_NATIVE_GFX12_CONTEXT_REG_BASE, gm_native_gfx12_is_ctx_reg,
+                enc->ctx_pending, &enc->ctx_pending_count)) {
+            return false;
+        }
+    }
+    enc->ctx_pending[enc->ctx_pending_count].reg_byte_addr = reg_addr;
+    enc->ctx_pending[enc->ctx_pending_count].value = value;
+    enc->ctx_pending_count++;
+    return true;
+}
+
+static inline bool gm_native_gfx_queue_sh_reg(gm_native_gfx_encoder_t *enc,
+                                              uint32_t reg_addr,
+                                              uint32_t value) {
+    if (enc->sh_pending_count >= GM_NATIVE_GFX_MAX_PENDING_SH) {
+        if (!gm_native_gfx_encoder_flush_space(
+                enc, GM_NATIVE_PM4_OP_SET_SH_REG, GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS,
+                GM_NATIVE_GFX12_SH_REG_BASE, gm_native_gfx12_is_sh_reg,
+                enc->sh_pending, &enc->sh_pending_count)) {
+            return false;
+        }
+    }
+    enc->sh_pending[enc->sh_pending_count].reg_byte_addr = reg_addr;
+    enc->sh_pending[enc->sh_pending_count].value = value;
+    enc->sh_pending_count++;
+    return true;
+}
+
+static inline bool gm_native_gfx_queue_ucfg_reg(gm_native_gfx_encoder_t *enc,
+                                                uint32_t reg_addr,
+                                                uint32_t value) {
+    if (enc->ucfg_pending_count >= GM_NATIVE_GFX_MAX_PENDING_UCFG) {
+        if (!gm_native_gfx_encoder_flush_space(
+                enc, GM_NATIVE_PM4_OP_SET_UCONFIG_REG, GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS,
+                GM_NATIVE_GFX12_UCONFIG_REG_BASE, gm_native_gfx12_is_ucfg_reg,
+                enc->ucfg_pending, &enc->ucfg_pending_count)) {
+            return false;
+        }
+    }
+    enc->ucfg_pending[enc->ucfg_pending_count].reg_byte_addr = reg_addr;
+    enc->ucfg_pending[enc->ucfg_pending_count].value = value;
+    enc->ucfg_pending_count++;
+    return true;
+}
 
 static inline bool gm_native_gfx_set_ctx_reg(gm_native_gfx_encoder_t *enc,
                                              uint32_t reg_addr,
@@ -333,19 +515,31 @@ static inline bool gm_native_gfx_set_ctx_reg(gm_native_gfx_encoder_t *enc,
         return false;
     const uint32_t idx = gm_native_gfx12_ctx_reg_off(reg_addr);
     if (idx < GM_NATIVE_SHADOW_CTX_DWORDS) {
-        if (gm_native_shadow_test(enc->shadow.ctx_valid, idx) && enc->shadow.ctx_val[idx] == value) {
+        if (enc->enable_shadow &&
+            gm_native_shadow_test(enc->shadow.ctx_valid, idx) &&
+            enc->shadow.ctx_val[idx] == value) {
             enc->ctx_reg_elisions++;
             return true;
         }
-        if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, reg_addr, value))
-            return false;
+        if (enc->batch_depth > 0u && enc->enable_pairs) {
+            if (!gm_native_gfx_queue_ctx_reg(enc, reg_addr, value))
+                return false;
+        } else {
+            if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, reg_addr, value))
+                return false;
+        }
         enc->shadow.ctx_val[idx] = value;
         gm_native_shadow_set(enc->shadow.ctx_valid, idx);
         enc->ctx_reg_writes++;
         return true;
     }
-    if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, reg_addr, value))
-        return false;
+    if (enc->batch_depth > 0u && enc->enable_pairs) {
+        if (!gm_native_gfx_queue_ctx_reg(enc, reg_addr, value))
+            return false;
+    } else {
+        if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, reg_addr, value))
+            return false;
+    }
     enc->ctx_reg_writes++;
     return true;
 }
@@ -356,12 +550,20 @@ static inline bool gm_native_gfx_set_ctx_reg_seq(gm_native_gfx_encoder_t *enc,
                                                  uint32_t count) {
     if (!enc || !enc->chain || !values || count == 0u)
         return false;
+    if (enc->batch_depth > 0u && enc->enable_pairs) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!gm_native_gfx_set_ctx_reg(enc, base_addr + i * 4u, values[i]))
+                return false;
+        }
+        return true;
+    }
     /* Emit minimal contiguous dirty runs to maximize both elision and sequential packing. */
     uint32_t i = 0u;
     while (i < count) {
         const uint32_t addr = base_addr + i * 4u;
         const uint32_t idx = gm_native_gfx12_ctx_reg_off(addr);
-        if (idx < GM_NATIVE_SHADOW_CTX_DWORDS &&
+        if (enc->enable_shadow &&
+            idx < GM_NATIVE_SHADOW_CTX_DWORDS &&
             gm_native_shadow_test(enc->shadow.ctx_valid, idx) &&
             enc->shadow.ctx_val[idx] == values[i]) {
             enc->ctx_reg_elisions++;
@@ -373,7 +575,8 @@ static inline bool gm_native_gfx_set_ctx_reg_seq(gm_native_gfx_encoder_t *enc,
         while (j < count) {
             const uint32_t jaddr = base_addr + j * 4u;
             const uint32_t jidx = gm_native_gfx12_ctx_reg_off(jaddr);
-            if (jidx < GM_NATIVE_SHADOW_CTX_DWORDS &&
+            if (enc->enable_shadow &&
+                jidx < GM_NATIVE_SHADOW_CTX_DWORDS &&
                 gm_native_shadow_test(enc->shadow.ctx_valid, jidx) &&
                 enc->shadow.ctx_val[jidx] == values[j]) {
                 break;
@@ -403,19 +606,31 @@ static inline bool gm_native_gfx_set_sh_reg(gm_native_gfx_encoder_t *enc,
         return false;
     const uint32_t idx = gm_native_gfx12_sh_reg_off(reg_addr);
     if (idx < GM_NATIVE_SHADOW_SH_DWORDS) {
-        if (gm_native_shadow_test(enc->shadow.sh_valid, idx) && enc->shadow.sh_val[idx] == value) {
+        if (enc->enable_shadow &&
+            gm_native_shadow_test(enc->shadow.sh_valid, idx) &&
+            enc->shadow.sh_val[idx] == value) {
             enc->sh_reg_elisions++;
             return true;
         }
-        if (!gm_native_gfx_emit_set_sh_reg(enc->chain, reg_addr, value))
-            return false;
+        if (enc->batch_depth > 0u && enc->enable_pairs) {
+            if (!gm_native_gfx_queue_sh_reg(enc, reg_addr, value))
+                return false;
+        } else {
+            if (!gm_native_gfx_emit_set_sh_reg(enc->chain, reg_addr, value))
+                return false;
+        }
         enc->shadow.sh_val[idx] = value;
         gm_native_shadow_set(enc->shadow.sh_valid, idx);
         enc->sh_reg_writes++;
         return true;
     }
-    if (!gm_native_gfx_emit_set_sh_reg(enc->chain, reg_addr, value))
-        return false;
+    if (enc->batch_depth > 0u && enc->enable_pairs) {
+        if (!gm_native_gfx_queue_sh_reg(enc, reg_addr, value))
+            return false;
+    } else {
+        if (!gm_native_gfx_emit_set_sh_reg(enc->chain, reg_addr, value))
+            return false;
+    }
     enc->sh_reg_writes++;
     return true;
 }
@@ -426,11 +641,19 @@ static inline bool gm_native_gfx_set_sh_reg_seq(gm_native_gfx_encoder_t *enc,
                                                 uint32_t count) {
     if (!enc || !enc->chain || !values || count == 0u)
         return false;
+    if (enc->batch_depth > 0u && enc->enable_pairs) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!gm_native_gfx_set_sh_reg(enc, base_addr + i * 4u, values[i]))
+                return false;
+        }
+        return true;
+    }
     uint32_t i = 0u;
     while (i < count) {
         const uint32_t addr = base_addr + i * 4u;
         const uint32_t idx = gm_native_gfx12_sh_reg_off(addr);
-        if (idx < GM_NATIVE_SHADOW_SH_DWORDS &&
+        if (enc->enable_shadow &&
+            idx < GM_NATIVE_SHADOW_SH_DWORDS &&
             gm_native_shadow_test(enc->shadow.sh_valid, idx) &&
             enc->shadow.sh_val[idx] == values[i]) {
             enc->sh_reg_elisions++;
@@ -440,7 +663,8 @@ static inline bool gm_native_gfx_set_sh_reg_seq(gm_native_gfx_encoder_t *enc,
         uint32_t j = i + 1u;
         while (j < count) {
             const uint32_t jidx = gm_native_gfx12_sh_reg_off(base_addr + j * 4u);
-            if (jidx < GM_NATIVE_SHADOW_SH_DWORDS &&
+            if (enc->enable_shadow &&
+                jidx < GM_NATIVE_SHADOW_SH_DWORDS &&
                 gm_native_shadow_test(enc->shadow.sh_valid, jidx) &&
                 enc->shadow.sh_val[jidx] == values[j]) {
                 break;
@@ -471,21 +695,32 @@ static inline bool gm_native_gfx_set_ucfg_reg(gm_native_gfx_encoder_t *enc,
     if (reg_addr >= GM_NATIVE_SHADOW_UCFG_BASE) {
         const uint32_t idx = (reg_addr - GM_NATIVE_SHADOW_UCFG_BASE) >> 2;
         if (idx < GM_NATIVE_SHADOW_UCFG_DWORDS) {
-            if (gm_native_shadow_test(enc->shadow.ucfg_valid, idx) &&
+            if (enc->enable_shadow &&
+                gm_native_shadow_test(enc->shadow.ucfg_valid, idx) &&
                 enc->shadow.ucfg_val[idx] == value) {
                 enc->ucfg_reg_elisions++;
                 return true;
             }
-            if (!gm_native_gfx_emit_set_ucfg_reg(enc->chain, reg_addr, value))
-                return false;
+            if (enc->batch_depth > 0u && enc->enable_pairs) {
+                if (!gm_native_gfx_queue_ucfg_reg(enc, reg_addr, value))
+                    return false;
+            } else {
+                if (!gm_native_gfx_emit_set_ucfg_reg(enc->chain, reg_addr, value))
+                    return false;
+            }
             enc->shadow.ucfg_val[idx] = value;
             gm_native_shadow_set(enc->shadow.ucfg_valid, idx);
             enc->ucfg_reg_writes++;
             return true;
         }
     }
-    if (!gm_native_gfx_emit_set_ucfg_reg(enc->chain, reg_addr, value))
-        return false;
+    if (enc->batch_depth > 0u && enc->enable_pairs) {
+        if (!gm_native_gfx_queue_ucfg_reg(enc, reg_addr, value))
+            return false;
+    } else {
+        if (!gm_native_gfx_emit_set_ucfg_reg(enc->chain, reg_addr, value))
+            return false;
+    }
     enc->ucfg_reg_writes++;
     return true;
 }
@@ -626,6 +861,44 @@ static inline uint32_t gm_native_gfx_encode_samples_log2(uint32_t sample_count) 
     return 0u;
 }
 
+/*
+ * Mesa 27 GFX12 CB_COLOR0_FDCC_CONTROL (0x028C70) encoder
+ * (verified against ac_descriptors.c:1551-1555 and gfx12.json:10411-10420):
+ *   - Default (mode_override == -1):
+ *       COMPRESSION_MODE(0) |
+ *       MAX_UNCOMPRESSED_BLOCK_SIZE(1 [256B]) |
+ *       MAX_COMPRESSED_BLOCK_SIZE(max_com_block & 3) |
+ *       ENABLE_MAX_COMP_FRAG_OVERRIDE(1) |
+ *       MAX_COMP_FRAGS(8x->3, 4x->2, 1x/2x->0)
+ *   - mode_override == 0 (GARNET_FDCC_MODE=0/off): FRAGMENT_COMPRESS_DISABLE
+ *   - mode_override == 1 (GARNET_FDCC_MODE=1/legacy): legacy mode 1 triage fallback
+ *   - mode_override == 2 (GARNET_FDCC_MODE=2/mode2): mode 2 with Mesa 27 block/frag fields
+ */
+static inline uint32_t gm_native_gfx_encode_fdcc_control(bool dcc_enable,
+                                                         bool is_linear,
+                                                         uint32_t sample_count,
+                                                         uint8_t max_com_block,
+                                                         int mode_override) {
+    if (!dcc_enable || is_linear || mode_override == 0)
+        return GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS;
+
+    const uint32_t blk = (uint32_t)(max_com_block & 0x3u);
+    if (mode_override == 1) {
+        return GM_NATIVE_CB_FDCC_COMPRESSION_MODE(1u) |
+               GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
+               GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(blk);
+    }
+
+    const uint32_t comp_mode = (mode_override == 2) ? 2u : 0u;
+    const uint32_t max_comp_frags =
+        (sample_count >= 8u) ? 3u : ((sample_count >= 4u) ? 2u : 0u);
+    return GM_NATIVE_CB_FDCC_COMPRESSION_MODE(comp_mode) |
+           GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
+           GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(blk) |
+           GM_NATIVE_CB_FDCC_EN_MAX_COMP_FRAG_OVRD |
+           GM_NATIVE_CB_FDCC_MAX_COMP_FRAGS(max_comp_frags);
+}
+
 /* ---- State Machine Encoders ---- */
 
 /* 1. Viewport & Scissor (Metal [0,1] Z, Y-flip, GFX12 inclusive BR scissor bounds) */
@@ -715,9 +988,10 @@ static inline bool gm_native_gfx_encoder_set_screen_scissor(gm_native_gfx_encode
         scr_pair[0] = (minx & 0xFFFFu) | ((miny & 0xFFFFu) << 16);
         scr_pair[1] = (brx & 0xFFFFu) | ((bry & 0xFFFFu) << 16);
     }
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL, scr_pair, 2u))
-        return false;
-    return gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL, win_pair, 2u);
+    gm_native_gfx_encoder_begin_batch(enc);
+    bool ok = gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028180_PA_SC_SCREEN_SCISSOR_TL, scr_pair, 2u) &&
+              gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028204_PA_SC_WINDOW_SCISSOR_TL, win_pair, 2u);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 /* 2. Metal Graphics Semantics (PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL, PA_CL_VS_OUT_CNTL, Point/Line) */
@@ -725,6 +999,7 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                                                           const gm_native_gfx_raster_state_t *rs) {
     if (!enc || !rs)
         return false;
+    gm_native_gfx_encoder_begin_batch(enc);
 
     /* PA_SU_SC_MODE_CNTL: keep VTX_WINDOW_OFFSET_ENABLE=0 (matches RADV GFX12).
      * Y-flip inverts screen-space winding (CCW in NDC -> CW in screen). */
@@ -786,8 +1061,10 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
         vs_out |= GM_NATIVE_PA_CL_VS_OUT_CCDIST1_VEC_ENA;
 
     const uint32_t clip_seq[4] = { clip_cntl, vte_cntl, vs_out, sc_mode };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, clip_seq, 4u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028810_PA_CL_CLIP_CNTL, clip_seq, 4u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* Point size / min-max & line width / diamond exit rule */
     const uint32_t pt_sz = gm_native_gfx_px_to_12_4_half(rs->point_size_px > 0.0f ? rs->point_size_px : 1.0f);
@@ -800,14 +1077,18 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
         (pt_min & 0xFFFFu) | ((pt_max & 0xFFFFu) << 16),
         line_w & 0xFFFFu
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028A00_PA_SU_POINT_SIZE, pt_line_seq, 3u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028A00_PA_SU_POINT_SIZE, pt_line_seq, 3u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     uint32_t sc_line = 0u;
     if (rs->line_diamond_exit)
         sc_line |= GM_NATIVE_PA_SC_LINE_DX10_DIAMOND_TEST_ENA;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL, sc_line))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL, sc_line)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* SPI_INTERP_CONTROL_0: Metal [[point_coord]] uses top-left (0,0) -> PNT_SPRITE_TOP_1=0. */
     uint32_t interp0 = GM_NATIVE_SPI_INTERP_FLAT_SHADE_ENA;
@@ -818,16 +1099,16 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
                    GM_NATIVE_SPI_INTERP_PNT_OVRD_Z(GM_NATIVE_SPI_PNT_SEL_0) |
                    GM_NATIVE_SPI_INTERP_PNT_OVRD_W(GM_NATIVE_SPI_PNT_SEL_1);
     }
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0, interp0))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028644_SPI_INTERP_CONTROL_0, interp0)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* Enable user viewport scissor intersection + ALTERNATE_RBS_PER_TILE (0x22, matching RADV GFX12). */
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0,
-                                   GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
-                                   GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE))
-        return false;
-
-    return true;
+    const bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A48_PA_SC_MODE_CNTL_0,
+                                              GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN |
+                                              GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 /* 3. Depth / Stencil Attachment & State + GFX12 HiZ Workaround */
@@ -835,6 +1116,8 @@ static inline bool gm_native_gfx_apply_hiz_wa_if_needed(gm_native_gfx_encoder_t 
     if (!enc || !enc->pass_has_hiz)
         return true;
 
+    gm_native_gfx_encoder_begin_batch(enc);
+    bool ok = true;
     if (enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_FULL &&
         enc->pass_depth_enabled && enc->pass_stencil_enabled) {
         /*
@@ -842,20 +1125,17 @@ static inline bool gm_native_gfx_apply_hiz_wa_if_needed(gm_native_gfx_encoder_t 
          * both depth and stencil are simultaneously enabled on a HiZ target.
          */
         const uint32_t disabled_hiz = enc->pass_hiz_info_base & ~GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE;
-        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, disabled_hiz))
-            return false;
-        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
-                                       GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_DISABLE))
-            return false;
-        enc->hiz_wa_overrides++;
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, disabled_hiz) &&
+             gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
+                                       GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_DISABLE);
+        if (ok)
+            enc->hiz_wa_overrides++;
     } else {
-        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, enc->pass_hiz_info_base))
-            return false;
-        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
-                                       GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF))
-            return false;
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, enc->pass_hiz_info_base) &&
+             gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
+                                       GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF);
     }
-    return true;
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_t *enc,
@@ -867,13 +1147,14 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (dt->z_gpu_va == 0ull && dt->stencil_gpu_va == 0ull)) {
         enc->pass_has_hiz = false;
         enc->pass_hiz_info_base = 0u;
-        if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2,
-                                       GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1))
-            return false;
+        gm_native_gfx_encoder_begin_batch(enc);
         const uint32_t inv[2] = { 0u, GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE };
-        if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028018_DB_Z_INFO, inv, 2u))
-            return false;
-        return gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u);
+        const bool ok =
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2,
+                                      GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1) &&
+            gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028018_DB_Z_INFO, inv, 2u) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u);
+        return gm_native_gfx_encoder_end_batch(enc) && ok;
     }
 
     if ((dt->z_gpu_va != 0ull && !gm_native_va_is_canonical_48(dt->z_gpu_va)) ||
@@ -926,19 +1207,28 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         render_cntl |= GM_NATIVE_DB_RC_STENCIL_COMPRESS_DIS;
 
     enc->pass_db_render_cntl_base = render_cntl;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028000_DB_RENDER_CONTROL, render_cntl))
+    gm_native_gfx_encoder_begin_batch(enc);
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028000_DB_RENDER_CONTROL, render_cntl)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     const uint32_t depth_view = (dt->slice_start & 0x3FFFu) | ((dt->slice_max & 0x3FFFu) << 16);
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, 0u))
+    }
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, 0u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
     const uint32_t render_override =
         GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ |
         ((s_fmt != GM_NATIVE_DB_STENCIL_FMT_INVALID) ? GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID : 0u);
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE, render_override))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE, render_override)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     const uint32_t size_xy = ((dt->width - 1u) & 0xFFFFu) | (((dt->height - 1u) & 0xFFFFu) << 16);
     const uint32_t z_seq[11] = {
@@ -954,8 +1244,10 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         (uint32_t)((dt->stencil_gpu_va >> 8) & 0xFFFFFFFFu),    /* 0x028038 DB_STENCIL_WRITE_BASE */
         (uint32_t)((dt->stencil_gpu_va >> 40) & 0xFFu),         /* 0x02803C DB_STENCIL_WRITE_BASE_HI */
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028014_DB_DEPTH_SIZE_XY, z_seq, 11u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028014_DB_DEPTH_SIZE_XY, z_seq, 11u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     enc->pass_has_hiz = dt->hiz_enabled && (z_fmt != GM_NATIVE_DB_Z_FMT_INVALID);
     enc->pass_hiz_info_base = enc->pass_has_hiz
@@ -964,7 +1256,8 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
                                      GM_NATIVE_PA_SC_HIZ_SW_MODE(dt->z_swizzle_mode))
                                   : 0u;
 
-    return gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    const bool ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
@@ -1028,13 +1321,11 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
                         GM_NATIVE_DB_A2M_OFFSET_ROUND;
     }
 
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, db_shader_cntl))
-        return false;
+    gm_native_gfx_encoder_begin_batch(enc);
+    bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, db_shader_cntl);
     const uint32_t ds_pair[2] = { depth_cntl, stencil_cntl };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, ds_pair, 2u))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02807C_DB_ALPHA_TO_MASK, alpha_to_mask))
-        return false;
+    ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028070_DB_DEPTH_CONTROL, ds_pair, 2u);
+    ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02807C_DB_ALPHA_TO_MASK, alpha_to_mask);
 
     const uint32_t s_ref = (uint32_t)ds->front_stencil.ref_value |
                            ((uint32_t)ds->back_stencil.ref_value << 8);
@@ -1042,15 +1333,18 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
                             ((uint32_t)ds->back_stencil.read_mask << 8);
     const uint32_t s_write = (uint32_t)ds->front_stencil.write_mask |
                              ((uint32_t)ds->back_stencil.write_mask << 8);
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028088_DB_STENCIL_REF, s_ref))
-        return false;
+    ok = ok && gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028088_DB_STENCIL_REF, s_ref);
     const uint32_t mask_pair[2] = { s_read, s_write };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028090_DB_STENCIL_READ_MASK, mask_pair, 2u))
+    ok = ok && gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028090_DB_STENCIL_READ_MASK, mask_pair, 2u);
+    if (!ok) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     enc->pass_depth_enabled = ds->depth_test_enable || ds->depth_write_enable;
     enc->pass_stencil_enabled = ds->stencil_enable;
-    return gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
 /* 4. Color Targets CB_COLOR0..7 + Dual-Source Blend + Write Masks + Inline DCC */
@@ -1060,6 +1354,8 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
     uint32_t count) {
     if (!enc || count > GM_NATIVE_MAX_COLOR_TARGETS || (count > 0u && !targets))
         return false;
+
+    gm_native_gfx_encoder_begin_batch(enc);
 
     uint32_t target_mask = 0u;
     uint32_t shader_mask = 0u;
@@ -1085,15 +1381,20 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
             continue;
         if (rt->gpu_va == 0ull || !gm_native_va_is_canonical_48(rt->gpu_va) ||
             rt->width == 0u || rt->height == 0u) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
         }
         const bool is_linear = (rt->swizzle_mode == 0u);
-        if (!is_linear && (rt->gpu_va & 0xFFFFull) != 0ull)
+        if (!is_linear && (rt->gpu_va & 0xFFFFull) != 0ull) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false; /* SW_64KB_2D requires 64 KiB alignment */
+        }
 
         uint32_t cb_info = 0u;
-        if (!gm_native_gfx_encode_cb_color_info(rt->format, is_linear, &cb_info))
+        if (!gm_native_gfx_encode_cb_color_info(rt->format, is_linear, &cb_info)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
 
         any_enabled = true;
         const uint32_t wmask = (uint32_t)(rt->blend.write_mask & 0xFu);
@@ -1113,14 +1414,11 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         const uint32_t view2 = rt->mip_level & 0x1Fu;
         const uint32_t attrib = gm_native_gfx_encode_samples_log2(rt->sample_count) |
                                 (rt->force_dst_alpha_1 ? (1u << 2) : 0u);
-        uint32_t fdcc = 0u;
-        if (rt->dcc_enable && !is_linear) {
-            fdcc = GM_NATIVE_CB_FDCC_COMPRESSION_MODE(1u) |
-                   GM_NATIVE_CB_FDCC_MAX_UCOM_256B |
-                   GM_NATIVE_CB_FDCC_MAX_COM_BLOCK(1u); /* 128B max compressed block */
-        } else {
-            fdcc = GM_NATIVE_CB_FDCC_FRAG_COMPRESS_DIS;
-        }
+        const uint8_t max_com_blk = rt->has_dcc_max_compressed_block_size
+                                        ? (uint8_t)(rt->dcc_max_compressed_block_size & 0x3u)
+                                        : GM_NATIVE_CB_FDCC_MAX_COM_128B;
+        const uint32_t fdcc = gm_native_gfx_encode_fdcc_control(
+            rt->dcc_enable, is_linear, rt->sample_count, max_com_blk, enc->fdcc_mode_override);
         const uint32_t attrib2 = ((rt->height - 1u) & 0xFFFFu) | (((rt->width - 1u) & 0xFFFFu) << 16);
         const uint32_t depth_m1 = (rt->depth > 0u) ? (rt->depth - 1u) : 0u;
         const uint32_t attrib3 = GM_NATIVE_CB_ATTRIB3_MIP0_DEPTH(depth_m1) |
@@ -1129,11 +1427,15 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
                                  GM_NATIVE_CB_ATTRIB3_RSRC_TYPE(rt->depth > 1u ? 2u : 1u);
 
         const uint32_t blk_head[5] = { base_lo, view, view2, attrib, fdcc };
-        if (!gm_native_gfx_set_ctx_reg_seq(enc, blk_base, blk_head, 5u))
+        if (!gm_native_gfx_set_ctx_reg_seq(enc, blk_base, blk_head, 5u)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
         const uint32_t blk_tail[2] = { attrib2, attrib3 };
-        if (!gm_native_gfx_set_ctx_reg_seq(enc, blk_base + 0x18u, blk_tail, 2u))
+        if (!gm_native_gfx_set_ctx_reg_seq(enc, blk_base + 0x18u, blk_tail, 2u)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
 
         base_ext_regs[i] = (uint32_t)((rt->gpu_va >> 40) & 0xFFu);
         info_regs[i] = cb_info;
@@ -1152,26 +1454,22 @@ static inline bool gm_native_gfx_encoder_set_color_targets(
         sx_blend_opt_eps |= (sx_eps << (i * 4u));
     }
 
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028E40_CB_COLOR0_BASE_EXT,
-                                       base_ext_regs, GM_NATIVE_MAX_COLOR_TARGETS))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028EC0_CB_COLOR0_INFO,
-                                       info_regs, GM_NATIVE_MAX_COLOR_TARGETS))
-        return false;
     const uint32_t sx_regs[3] = { sx_downconvert, sx_blend_opt_eps, 0u };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, sx_regs, 3u))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT,
-                                       sx_opt_regs, GM_NATIVE_MAX_COLOR_TARGETS))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028780_CB_BLEND0_CONTROL,
-                                       blend_regs, GM_NATIVE_MAX_COLOR_TARGETS))
-        return false;
-
     const uint32_t cb_color_cntl = (any_enabled ? GM_NATIVE_CB_CC_MODE_NORMAL : GM_NATIVE_CB_CC_MODE_DISABLE) |
                                    GM_NATIVE_CB_CC_ROP3_COPY;
     const uint32_t cb_global[3] = { target_mask, shader_mask, cb_color_cntl };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028850_CB_TARGET_MASK, cb_global, 3u))
+    const bool ok =
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028E40_CB_COLOR0_BASE_EXT,
+                                      base_ext_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028EC0_CB_COLOR0_INFO,
+                                      info_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028754_SX_PS_DOWNCONVERT, sx_regs, 3u) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028760_SX_MRT0_BLEND_OPT,
+                                      sx_opt_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028780_CB_BLEND0_CONTROL,
+                                      blend_regs, GM_NATIVE_MAX_COLOR_TARGETS) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028850_CB_TARGET_MASK, cb_global, 3u);
+    if (!gm_native_gfx_encoder_end_batch(enc) || !ok)
         return false;
 
     enc->pass_dual_source_blend = dual_source;
@@ -1225,20 +1523,323 @@ static inline bool gm_native_gfx_encoder_set_msaa_state(gm_native_gfx_encoder_t 
         locs[1] = gm_native_gfx_pack_sample_loc_word(-5, 5, -7, -1, 3, 7, 7, -7);
     }
 
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0, locs, sample_count == 8u ? 2u : 1u))
-        return false;
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0, locs, sample_count == 8u ? 2u : 1u))
-        return false;
-    return gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C28_PA_SC_AA_SAMPLE_LOCS_X1Y1_0, locs, sample_count == 8u ? 2u : 1u);
+    gm_native_gfx_encoder_begin_batch(enc);
+    const bool ok =
+        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, pa_sc_aa_config) &&
+        gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028078_DB_EQAA, db_eqaa) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028BF8_PA_SC_AA_SAMPLE_LOCS_X0Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C08_PA_SC_AA_SAMPLE_LOCS_X1Y0_0, locs, sample_count == 8u ? 2u : 1u) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C18_PA_SC_AA_SAMPLE_LOCS_X0Y1_0, locs, sample_count == 8u ? 2u : 1u) &&
+        gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028C28_PA_SC_AA_SAMPLE_LOCS_X1Y1_0, locs, sample_count == 8u ? 2u : 1u);
+    return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
-/* 5. Graphics Pipeline & User Data SH Registers */
+/* 5. Graphics Pipeline, Pre-Baked Static PSO PM4 Chunk & User Data SH Registers */
+#define GM_NATIVE_PSO_PM4_MAX_DWORDS 192u
+#define GM_NATIVE_PSO_MAX_CTX_REGS    64u
+#define GM_NATIVE_PSO_MAX_SH_REGS     16u
+#define GM_NATIVE_PSO_MAX_UCFG_REGS    4u
+
+typedef struct gm_native_gfx_pso_bake_extra {
+    bool     has_cb_shader_mask;
+    uint32_t cb_shader_mask;
+    bool     has_cb_blend;
+    uint32_t cb_blend_control[GM_NATIVE_MAX_COLOR_TARGETS];
+    bool     has_db_shader_control;
+    uint32_t db_shader_control;
+    bool     has_pa_cl_vs_out_cntl;
+    uint32_t pa_cl_vs_out_cntl;
+} gm_native_gfx_pso_bake_extra_t;
+
+typedef struct gm_native_gfx_pso_pm4_chunk {
+    uint32_t dwords[GM_NATIVE_PSO_PM4_MAX_DWORDS];
+    uint32_t len_dw;
+    uint32_t pairs_pkts;
+    uint32_t dwords_saved_vs_unpaired;
+    bool     uses_pairs;
+    bool     has_ps;
+    bool     valid;
+
+    gm_native_reg_pair_t sh_regs[GM_NATIVE_PSO_MAX_SH_REGS];
+    uint32_t             sh_reg_count;
+    gm_native_reg_pair_t ctx_regs[GM_NATIVE_PSO_MAX_CTX_REGS];
+    uint32_t             ctx_reg_count;
+    gm_native_reg_pair_t ucfg_regs[GM_NATIVE_PSO_MAX_UCFG_REGS];
+    uint32_t             ucfg_reg_count;
+} gm_native_gfx_pso_pm4_chunk_t;
+
+static inline bool gm_native_gfx_push_reg_pair(gm_native_reg_pair_t *arr,
+                                               uint32_t *count,
+                                               uint32_t cap,
+                                               uint32_t addr,
+                                               uint32_t val) {
+    if (*count >= cap)
+        return false;
+    arr[*count].reg_byte_addr = addr;
+    arr[*count].value = val;
+    (*count)++;
+    return true;
+}
+
+static inline bool gm_native_gfx_collect_pipeline_regs(const gm_native_gfx_pipeline_state_t *pso,
+                                                       const gm_native_gfx_pso_bake_extra_t *extra,
+                                                       gm_native_gfx_pso_pm4_chunk_t *out) {
+    if (!pso || !out || pso->gs_code_va == 0ull)
+        return false;
+    if (!gm_native_va_is_canonical_48(pso->gs_code_va) || (pso->gs_code_va & 0xFFull) != 0ull)
+        return false;
+    const bool has_ps = (pso->ps_code_va != 0ull);
+    if (has_ps && (!gm_native_va_is_canonical_48(pso->ps_code_va) || (pso->ps_code_va & 0xFFull) != 0ull))
+        return false;
+
+    out->sh_reg_count = 0u;
+    out->ctx_reg_count = 0u;
+    out->ucfg_reg_count = 0u;
+    out->has_ps = has_ps;
+
+#define GM_PUSH_SH(a, v) \
+    if (!gm_native_gfx_push_reg_pair(out->sh_regs, &out->sh_reg_count, GM_NATIVE_PSO_MAX_SH_REGS, (a), (v))) return false
+#define GM_PUSH_CTX(a, v) \
+    if (!gm_native_gfx_push_reg_pair(out->ctx_regs, &out->ctx_reg_count, GM_NATIVE_PSO_MAX_CTX_REGS, (a), (v))) return false
+#define GM_PUSH_UCFG(a, v) \
+    if (!gm_native_gfx_push_reg_pair(out->ucfg_regs, &out->ucfg_reg_count, GM_NATIVE_PSO_MAX_UCFG_REGS, (a), (v))) return false
+
+    const uint32_t gs_pgm_hi = (uint32_t)((pso->gs_code_va >> 40) & 0xFFu);
+    const uint32_t gs_pgm_lo = (uint32_t)((pso->gs_code_va >> 8) & 0xFFFFFFFFu);
+    const uint32_t gs_rsrc4 = pso->gs_rsrc4 ? pso->gs_rsrc4 : ((127u << 16) | (1u << 11) | 0x3FFu);
+    GM_PUSH_SH(GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, gs_pgm_hi);
+    if (pso->gs_rsrc3 != 0u) {
+        GM_PUSH_SH(GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, pso->gs_rsrc3);
+    }
+    GM_PUSH_SH(GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_rsrc4);
+    GM_PUSH_SH(GM_NATIVE_R_00B224_SPI_SHADER_PGM_LO_ES, gs_pgm_lo);
+    GM_PUSH_SH(GM_NATIVE_R_00B228_SPI_SHADER_PGM_RSRC1_GS, pso->gs_rsrc1);
+    GM_PUSH_SH(GM_NATIVE_R_00B22C_SPI_SHADER_PGM_RSRC2_GS, pso->gs_rsrc2);
+
+    if (has_ps) {
+        const uint32_t ps_pgm_lo = (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu);
+        const uint32_t ps_pgm_hi = (uint32_t)((pso->ps_code_va >> 40) & 0xFFu);
+        const uint32_t ps_rsrc4 = pso->ps_rsrc4 ? pso->ps_rsrc4 : ((1u << 10) | 0x3FFu);
+        if (pso->ps_rsrc3 != 0u) {
+            GM_PUSH_SH(GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, pso->ps_rsrc3);
+        }
+        GM_PUSH_SH(GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_rsrc4);
+        GM_PUSH_SH(GM_NATIVE_R_00B020_SPI_SHADER_PGM_LO_PS, ps_pgm_lo);
+        GM_PUSH_SH(GM_NATIVE_R_00B024_SPI_SHADER_PGM_HI_PS, ps_pgm_hi);
+        GM_PUSH_SH(GM_NATIVE_R_00B028_SPI_SHADER_PGM_RSRC1_PS, pso->ps_rsrc1);
+        GM_PUSH_SH(GM_NATIVE_R_00B02C_SPI_SHADER_PGM_RSRC2_PS, pso->ps_rsrc2);
+    }
+    GM_PUSH_SH(GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS, pso->spi_gs_out_config_ps);
+
+    uint32_t ps_in_cntl = pso->spi_ps_in_control;
+    if (has_ps && pso->ps_wave32)
+        ps_in_cntl |= (1u << 15);
+    GM_PUSH_CTX(GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl);
+    GM_PUSH_CTX(GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u);
+    GM_PUSH_CTX(GM_NATIVE_R_02864C_SPI_SHADER_POS_FORMAT, pso->spi_shader_pos_format ? pso->spi_shader_pos_format : 4u);
+    GM_PUSH_CTX(GM_NATIVE_R_028650_SPI_SHADER_Z_FORMAT, pso->spi_shader_z_format);
+    GM_PUSH_CTX(GM_NATIVE_R_028654_SPI_SHADER_COL_FORMAT, has_ps ? pso->spi_shader_col_format : 0u);
+    GM_PUSH_CTX(GM_NATIVE_R_028658_SPI_BARYC_CNTL, 0u);
+    GM_PUSH_CTX(GM_NATIVE_R_02865C_SPI_PS_INPUT_ENA, has_ps ? pso->spi_ps_input_ena : 0u);
+    GM_PUSH_CTX(GM_NATIVE_R_028660_SPI_PS_INPUT_ADDR, has_ps ? pso->spi_ps_input_addr : 0u);
+    if (pso->num_ps_inputs > 0u && pso->num_ps_inputs <= 32u) {
+        for (uint32_t i = 0u; i < pso->num_ps_inputs; ++i) {
+            GM_PUSH_CTX(GM_NATIVE_R_028664_SPI_PS_INPUT_CNTL_0 + i * 4u, pso->spi_ps_input_cntl[i]);
+        }
+    }
+    GM_PUSH_CTX(GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL, GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND);
+
+    uint32_t stages_en = (1u << 26); /* PRIMGEN_PASSTHRU_NO_MSG */
+    if (pso->gs_wave32)
+        stages_en |= (1u << 22); /* GS_W32_EN */
+    GM_PUSH_CTX(GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en);
+    GM_PUSH_CTX(GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, pso->vgt_gs_instance_cnt ? pso->vgt_gs_instance_cnt : (1u << 2));
+    if (pso->ge_max_output_per_subgroup != 0u) {
+        GM_PUSH_CTX(GM_NATIVE_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP, pso->ge_max_output_per_subgroup);
+    }
+    GM_PUSH_CTX(GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, pso->ge_ngg_subgrp_cntl ? pso->ge_ngg_subgrp_cntl : 1u);
+
+    if (extra) {
+        if (extra->has_cb_shader_mask) {
+            GM_PUSH_CTX(GM_NATIVE_R_028854_CB_SHADER_MASK, extra->cb_shader_mask);
+        }
+        if (extra->has_cb_blend) {
+            for (uint32_t i = 0u; i < GM_NATIVE_MAX_COLOR_TARGETS; ++i) {
+                GM_PUSH_CTX(GM_NATIVE_R_028780_CB_BLEND0_CONTROL + i * 4u, extra->cb_blend_control[i]);
+            }
+        }
+        if (extra->has_db_shader_control) {
+            GM_PUSH_CTX(GM_NATIVE_R_02806C_DB_SHADER_CONTROL, extra->db_shader_control);
+        }
+        if (extra->has_pa_cl_vs_out_cntl) {
+            GM_PUSH_CTX(GM_NATIVE_R_028818_PA_CL_VS_OUT_CNTL, extra->pa_cl_vs_out_cntl);
+        }
+    }
+
+    if (pso->ge_cntl != 0u) {
+        GM_PUSH_UCFG(GM_NATIVE_R_03096C_GE_CNTL, pso->ge_cntl);
+    }
+    GM_PUSH_UCFG(GM_NATIVE_R_030988_VGT_PRIMITIVEID_EN, pso->vgt_primitiveid_en);
+
+#undef GM_PUSH_SH
+#undef GM_PUSH_CTX
+#undef GM_PUSH_UCFG
+    return true;
+}
+
+static inline bool gm_native_gfx_bake_pipeline_pm4(const gm_native_gfx_pipeline_state_t *pso,
+                                                   const gm_native_gfx_pso_bake_extra_t *extra,
+                                                   bool use_pairs,
+                                                   gm_native_gfx_pso_pm4_chunk_t *out) {
+    if (!pso || !out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    if (!gm_native_gfx_collect_pipeline_regs(pso, extra, out))
+        return false;
+
+    uint32_t pos = 0u;
+    uint32_t pairs_pkts = 0u;
+    uint32_t saved_dw = 0u;
+    gm_native_pm4_batch_stats_t st;
+
+    if (!gm_native_pm4_encode_reg_batch(
+            &out->dwords[pos], GM_NATIVE_PSO_PM4_MAX_DWORDS - pos,
+            GM_NATIVE_PM4_OP_SET_SH_REG, GM_NATIVE_PM4_OP_SET_SH_REG_PAIRS,
+            GM_NATIVE_GFX12_SH_REG_BASE, gm_native_gfx12_is_sh_reg,
+            out->sh_regs, out->sh_reg_count, use_pairs, &st)) {
+        return false;
+    }
+    pos += st.dwords_written;
+    pairs_pkts += st.pairs_pkts;
+    saved_dw += st.dwords_saved_vs_unpaired;
+
+    if (!gm_native_pm4_encode_reg_batch(
+            &out->dwords[pos], GM_NATIVE_PSO_PM4_MAX_DWORDS - pos,
+            GM_NATIVE_PM4_OP_SET_CONTEXT_REG, GM_NATIVE_PM4_OP_SET_CONTEXT_REG_PAIRS,
+            GM_NATIVE_GFX12_CONTEXT_REG_BASE, gm_native_gfx12_is_ctx_reg,
+            out->ctx_regs, out->ctx_reg_count, use_pairs, &st)) {
+        return false;
+    }
+    pos += st.dwords_written;
+    pairs_pkts += st.pairs_pkts;
+    saved_dw += st.dwords_saved_vs_unpaired;
+
+    if (!gm_native_pm4_encode_reg_batch(
+            &out->dwords[pos], GM_NATIVE_PSO_PM4_MAX_DWORDS - pos,
+            GM_NATIVE_PM4_OP_SET_UCONFIG_REG, GM_NATIVE_PM4_OP_SET_UCONFIG_REG_PAIRS,
+            GM_NATIVE_GFX12_UCONFIG_REG_BASE, gm_native_gfx12_is_ucfg_reg,
+            out->ucfg_regs, out->ucfg_reg_count, use_pairs, &st)) {
+        return false;
+    }
+    pos += st.dwords_written;
+    pairs_pkts += st.pairs_pkts;
+    saved_dw += st.dwords_saved_vs_unpaired;
+
+    out->len_dw = pos;
+    out->pairs_pkts = pairs_pkts;
+    out->dwords_saved_vs_unpaired = saved_dw;
+    out->uses_pairs = use_pairs;
+    out->valid = true;
+    return true;
+}
+
+static inline bool gm_native_gfx_encoder_bind_baked_pipeline(
+    gm_native_gfx_encoder_t *enc,
+    const gm_native_gfx_pipeline_state_t *pso,
+    const gm_native_gfx_pso_pm4_chunk_t *baked) {
+    if (!enc || !enc->chain || !baked || !baked->valid)
+        return false;
+
+    /* Dynamic DB_RENDER_CONTROL depends on pass base + PS presence. */
+    const uint32_t db_rc = enc->pass_db_render_cntl_base |
+                           (baked->has_ps ? 0u : GM_NATIVE_DB_RC_PS_INVOKE_DIS);
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028000_DB_RENDER_CONTROL, db_rc))
+        return false;
+
+    /* Determine whether cold bind (no baked register valid in shadow yet) allows direct memcpy. */
+    bool any_valid = false;
+    if (enc->enable_shadow) {
+        for (uint32_t i = 0u; i < baked->sh_reg_count && !any_valid; ++i) {
+            const uint32_t idx = gm_native_gfx12_sh_reg_off(baked->sh_regs[i].reg_byte_addr);
+            if (idx < GM_NATIVE_SHADOW_SH_DWORDS && gm_native_shadow_test(enc->shadow.sh_valid, idx))
+                any_valid = true;
+        }
+        for (uint32_t i = 0u; i < baked->ctx_reg_count && !any_valid; ++i) {
+            const uint32_t idx = gm_native_gfx12_ctx_reg_off(baked->ctx_regs[i].reg_byte_addr);
+            if (idx < GM_NATIVE_SHADOW_CTX_DWORDS && gm_native_shadow_test(enc->shadow.ctx_valid, idx))
+                any_valid = true;
+        }
+        for (uint32_t i = 0u; i < baked->ucfg_reg_count && !any_valid; ++i) {
+            const uint32_t addr = baked->ucfg_regs[i].reg_byte_addr;
+            if (addr >= GM_NATIVE_SHADOW_UCFG_BASE) {
+                const uint32_t idx = (addr - GM_NATIVE_SHADOW_UCFG_BASE) >> 2;
+                if (idx < GM_NATIVE_SHADOW_UCFG_DWORDS && gm_native_shadow_test(enc->shadow.ucfg_valid, idx))
+                    any_valid = true;
+            }
+        }
+    }
+
+    if ((!any_valid || !enc->enable_shadow) && baked->uses_pairs == enc->enable_pairs) {
+        if (!gm_native_gfx_encoder_flush_pending(enc))
+            return false;
+        if (!gm_native_gfx_ib_reserve(enc->chain, baked->len_dw))
+            return false;
+        gm_native_gfx_ib_chunk_t *cur = gm_native_gfx_ib_active(enc->chain);
+        if (!cur)
+            return false;
+        memcpy(&cur->buf[cur->len_dw], baked->dwords, (size_t)baked->len_dw * sizeof(uint32_t));
+        cur->len_dw += baked->len_dw;
+
+        for (uint32_t i = 0u; i < baked->sh_reg_count; ++i) {
+            const uint32_t idx = gm_native_gfx12_sh_reg_off(baked->sh_regs[i].reg_byte_addr);
+            if (idx < GM_NATIVE_SHADOW_SH_DWORDS) {
+                enc->shadow.sh_val[idx] = baked->sh_regs[i].value;
+                gm_native_shadow_set(enc->shadow.sh_valid, idx);
+            }
+            enc->sh_reg_writes++;
+        }
+        for (uint32_t i = 0u; i < baked->ctx_reg_count; ++i) {
+            const uint32_t idx = gm_native_gfx12_ctx_reg_off(baked->ctx_regs[i].reg_byte_addr);
+            if (idx < GM_NATIVE_SHADOW_CTX_DWORDS) {
+                enc->shadow.ctx_val[idx] = baked->ctx_regs[i].value;
+                gm_native_shadow_set(enc->shadow.ctx_valid, idx);
+            }
+            enc->ctx_reg_writes++;
+        }
+        for (uint32_t i = 0u; i < baked->ucfg_reg_count; ++i) {
+            const uint32_t addr = baked->ucfg_regs[i].reg_byte_addr;
+            if (addr >= GM_NATIVE_SHADOW_UCFG_BASE) {
+                const uint32_t idx = (addr - GM_NATIVE_SHADOW_UCFG_BASE) >> 2;
+                if (idx < GM_NATIVE_SHADOW_UCFG_DWORDS) {
+                    enc->shadow.ucfg_val[idx] = baked->ucfg_regs[i].value;
+                    gm_native_shadow_set(enc->shadow.ucfg_valid, idx);
+                }
+            }
+            enc->ucfg_reg_writes++;
+        }
+        enc->pairs_pkts_emitted += baked->pairs_pkts;
+        enc->pairs_dwords_saved += baked->dwords_saved_vs_unpaired;
+        enc->pso_chunks_emitted++;
+        enc->pso_chunk_dwords += baked->len_dw;
+    } else {
+        /* Warm bind or pairs kill-switch mismatch: emit only dirty deltas via batch collector. */
+        gm_native_gfx_encoder_begin_batch(enc);
+        bool ok = true;
+        for (uint32_t i = 0u; i < baked->sh_reg_count && ok; ++i)
+            ok = gm_native_gfx_set_sh_reg(enc, baked->sh_regs[i].reg_byte_addr, baked->sh_regs[i].value);
+        for (uint32_t i = 0u; i < baked->ctx_reg_count && ok; ++i)
+            ok = gm_native_gfx_set_ctx_reg(enc, baked->ctx_regs[i].reg_byte_addr, baked->ctx_regs[i].value);
+        for (uint32_t i = 0u; i < baked->ucfg_reg_count && ok; ++i)
+            ok = gm_native_gfx_set_ucfg_reg(enc, baked->ucfg_regs[i].reg_byte_addr, baked->ucfg_regs[i].value);
+        if (!gm_native_gfx_encoder_end_batch(enc) || !ok)
+            return false;
+    }
+
+    if (pso)
+        enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
+    return !enc->chain->overflowed;
+}
+
 static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *enc,
                                                       const gm_native_gfx_pipeline_state_t *pso) {
     if (!enc || !pso || pso->gs_code_va == 0ull)
@@ -1248,6 +1849,8 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     const bool has_ps = (pso->ps_code_va != 0ull);
     if (has_ps && (!gm_native_va_is_canonical_48(pso->ps_code_va) || (pso->ps_code_va & 0xFFull) != 0ull))
         return false;
+
+    gm_native_gfx_encoder_begin_batch(enc);
 
     /* NGG VS/GS stage SH registers (GFX12 silicon ABI:
      *   0x00B218 SPI_SHADER_PGM_HI_ES = (gs_code_va >> 40) & 0xFF;
@@ -1259,21 +1862,29 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
     const uint32_t gs_rsrc4 = pso->gs_rsrc4
                                   ? pso->gs_rsrc4
                                   : ((127u << 16) | (1u << 11) | 0x3FFu);
-    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, gs_pgm_hi))
+    if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B218_SPI_SHADER_PGM_HI_ES, gs_pgm_hi)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
     if (pso->gs_rsrc3 != 0u) {
-        if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, pso->gs_rsrc3))
+        if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B21C_SPI_SHADER_PGM_RSRC3_GS, pso->gs_rsrc3)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
     }
     const uint32_t gs_blk[4] = { gs_rsrc4, gs_pgm_lo, pso->gs_rsrc1, pso->gs_rsrc2 };
-    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_blk, 4u))
+    if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B220_SPI_SHADER_PGM_RSRC4_GS, gs_blk, 4u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* PS stage SH registers (0x00B018 RSRC3_PS holds CU_EN from preamble — only override if nonzero).
      * When ps_code_va == 0 (depth-only draw), disable PS invocation via DB_RENDER_CONTROL.PS_INVOKE_DIS. */
     const uint32_t db_rc = enc->pass_db_render_cntl_base | (has_ps ? 0u : GM_NATIVE_DB_RC_PS_INVOKE_DIS);
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028000_DB_RENDER_CONTROL, db_rc))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028000_DB_RENDER_CONTROL, db_rc)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     if (has_ps) {
         const uint32_t ps_pgm_lo = (uint32_t)((pso->ps_code_va >> 8) & 0xFFFFFFFFu);
@@ -1282,23 +1893,31 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
                                       ? pso->ps_rsrc4
                                       : ((1u << 10) | 0x3FFu);
         if (pso->ps_rsrc3 != 0u) {
-            if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, pso->ps_rsrc3))
+            if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B018_SPI_SHADER_PGM_RSRC3_PS, pso->ps_rsrc3)) {
+                (void)gm_native_gfx_encoder_end_batch(enc);
                 return false;
+            }
         }
         const uint32_t ps_blk[5] = { ps_rsrc4, ps_pgm_lo, ps_pgm_hi, pso->ps_rsrc1, pso->ps_rsrc2 };
-        if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_blk, 5u))
+        if (!gm_native_gfx_set_sh_reg_seq(enc, GM_NATIVE_R_00B01C_SPI_SHADER_PGM_RSRC4_PS, ps_blk, 5u)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
     }
     if (!gm_native_gfx_set_sh_reg(enc, GM_NATIVE_R_00B0C4_SPI_SHADER_GS_OUT_CONFIG_PS,
-                                  pso->spi_gs_out_config_ps))
+                                  pso->spi_gs_out_config_ps)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* SPI export formats & PS inputs (GFX12 NGG always exports IDX0 >= 1COMP) */
     uint32_t ps_in_cntl = pso->spi_ps_in_control;
     if (has_ps && pso->ps_wave32)
         ps_in_cntl |= (1u << 15); /* PS_W32_EN */
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028640_SPI_PS_IN_CONTROL, ps_in_cntl)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     const uint32_t spi_blk[7] = {
         pso->spi_shader_idx_format ? pso->spi_shader_idx_format : 1u, /* IDX0 = 1COMP */
@@ -1309,46 +1928,64 @@ static inline bool gm_native_gfx_encoder_set_pipeline(gm_native_gfx_encoder_t *e
         has_ps ? pso->spi_ps_input_ena : 0u,
         has_ps ? pso->spi_ps_input_addr : 0u
     };
-    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u))
+    if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028648_SPI_SHADER_IDX_FORMAT, spi_blk, 7u)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     if (pso->num_ps_inputs > 0u && pso->num_ps_inputs <= 32u) {
         if (!gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028664_SPI_PS_INPUT_CNTL_0,
-                                           pso->spi_ps_input_cntl, pso->num_ps_inputs))
+                                           pso->spi_ps_input_cntl, pso->num_ps_inputs)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
     }
 
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL,
-                                   GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND))
+                                   GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* VGT_SHADER_STAGES_EN: on GFX12 NGG-VS (no GS), GS_EN must be 0 (GS_STAGE_OFF);
      * setting GS_EN=1 on a pure VS hangs GE waiting for GS amplification. */
     uint32_t stages_en = (1u << 26) /* PRIMGEN_PASSTHRU_NO_MSG */;
     if (pso->gs_wave32)
         stages_en |= (1u << 22); /* GS_W32_EN */
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A98_VGT_SHADER_STAGES_EN, stages_en)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     /* VGT_GS_INSTANCE_CNT: CNT(1) = (1<<2) minimum on GFX12 NGG. */
     const uint32_t gs_inst_cnt = pso->vgt_gs_instance_cnt ? pso->vgt_gs_instance_cnt : (1u << 2);
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, gs_inst_cnt))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B3C_VGT_GS_INSTANCE_CNT, gs_inst_cnt)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
+    }
 
     if (pso->ge_max_output_per_subgroup != 0u) {
         if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_0287FC_GE_MAX_OUTPUT_PER_SUBGROUP,
-                                       pso->ge_max_output_per_subgroup))
+                                       pso->ge_max_output_per_subgroup)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
             return false;
+        }
     }
     /* GE_NGG_SUBGRP_CNTL: PRIM_AMP_FACTOR(1) minimum on GFX12 NGG. */
     const uint32_t subgrp_cntl = pso->ge_ngg_subgrp_cntl ? pso->ge_ngg_subgrp_cntl : 1u;
-    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, subgrp_cntl))
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B4C_GE_NGG_SUBGRP_CNTL, subgrp_cntl)) {
+        (void)gm_native_gfx_encoder_end_batch(enc);
         return false;
-    if (pso->ge_cntl != 0u) {
-        if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03096C_GE_CNTL, pso->ge_cntl))
-            return false;
     }
-    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030988_VGT_PRIMITIVEID_EN, pso->vgt_primitiveid_en))
+    if (pso->ge_cntl != 0u) {
+        if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_03096C_GE_CNTL, pso->ge_cntl)) {
+            (void)gm_native_gfx_encoder_end_batch(enc);
+            return false;
+        }
+    }
+    const bool ok = gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030988_VGT_PRIMITIVEID_EN,
+                                               pso->vgt_primitiveid_en);
+    if (!gm_native_gfx_encoder_end_batch(enc) || !ok)
         return false;
 
     enc->pass_pipeline_exports_vrs = pso->has_vrs_export;
@@ -1390,10 +2027,12 @@ static inline bool gm_native_gfx_encoder_set_primitive_type(gm_native_gfx_encode
                                                             uint32_t prim_type) {
     if (!enc || !enc->chain)
         return false;
-    if (enc->shadow.prim_type_valid && enc->shadow.prim_type == prim_type) {
+    if (enc->enable_shadow && enc->shadow.prim_type_valid && enc->shadow.prim_type == prim_type) {
         enc->prim_type_elisions++;
         return true;
     }
+    if (!gm_native_gfx_encoder_flush_pending(enc))
+        return false;
     if (!gm_native_gfx_emit_set_ucfg_reg_idx(enc->chain, GM_NATIVE_R_030908_VGT_PRIMITIVE_TYPE,
                                              GM_NATIVE_UCFG_IDX_PRIM_TYPE, prim_type))
         return false;
@@ -1410,10 +2049,12 @@ static inline bool gm_native_gfx_encoder_set_index_type(gm_native_gfx_encoder_t 
                                                         uint32_t index_type) {
     if (!enc || !enc->chain || index_type > GM_NATIVE_INDEX_TYPE_U8)
         return false;
-    if (enc->shadow.index_type_valid && enc->shadow.index_type == index_type) {
+    if (enc->enable_shadow && enc->shadow.index_type_valid && enc->shadow.index_type == index_type) {
         enc->index_type_elisions++;
         return true;
     }
+    if (!gm_native_gfx_encoder_flush_pending(enc))
+        return false;
     if (!gm_native_gfx_emit_set_ucfg_reg_idx(enc->chain, GM_NATIVE_R_03090C_VGT_INDEX_TYPE,
                                              GM_NATIVE_UCFG_IDX_INDEX_TYPE, index_type))
         return false;
@@ -1427,10 +2068,12 @@ static inline bool gm_native_gfx_encoder_set_num_instances(gm_native_gfx_encoder
                                                            uint32_t instance_count) {
     if (!enc || !enc->chain || instance_count == 0u)
         return false;
-    if (enc->shadow.num_instances_valid && enc->shadow.num_instances == instance_count) {
+    if (enc->enable_shadow && enc->shadow.num_instances_valid && enc->shadow.num_instances == instance_count) {
         enc->num_instances_elisions++;
         return true;
     }
+    if (!gm_native_gfx_encoder_flush_pending(enc))
+        return false;
     if (!gm_native_gfx_ib_reserve(enc->chain, 2u))
         return false;
     gm_native_gfx_ib_emit_dw(enc->chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_NUM_INSTANCES, 0u));
@@ -1494,9 +2137,11 @@ static inline bool gm_native_gfx_encoder_draw_auto(gm_native_gfx_encoder_t *enc,
         return false;
     if (!gm_native_gfx_encoder_set_num_instances(enc, instance_count))
         return false;
-    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, base_vertex))
-        return false;
-    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance))
+    gm_native_gfx_encoder_begin_batch(enc);
+    const bool ok_u =
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, base_vertex) &&
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance);
+    if (!gm_native_gfx_encoder_end_batch(enc) || !ok_u)
         return false;
 
     if (!gm_native_gfx_ib_reserve(enc->chain, 3u))
@@ -1534,9 +2179,11 @@ static inline bool gm_native_gfx_encoder_draw_indexed(gm_native_gfx_encoder_t *e
         return false;
     if (!gm_native_gfx_encoder_set_num_instances(enc, instance_count))
         return false;
-    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, (uint32_t)vertex_offset))
-        return false;
-    if (!gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance))
+    gm_native_gfx_encoder_begin_batch(enc);
+    const bool ok_u =
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030928_GE_INDX_OFFSET, (uint32_t)vertex_offset) &&
+        gm_native_gfx_set_ucfg_reg(enc, GM_NATIVE_R_030968_VGT_INSTANCE_BASE_ID, base_instance);
+    if (!gm_native_gfx_encoder_end_batch(enc) || !ok_u)
         return false;
 
     if (!gm_native_gfx_ib_reserve(enc->chain, 6u))

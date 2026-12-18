@@ -427,6 +427,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 @implementation GarnetNativeRenderPipelineState {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     gm_native_gfx_pipeline_state_t _gfxPso;
+    gm_native_gfx_pso_pm4_chunk_t _bakedPsoPm4;
     gm_native_gfx_blend_state_t _blends[gm::native::mtl::kGfx12MaxColorTargets];
     BOOL _hasFragment;
     BOOL _vsUsesStageTable;
@@ -734,6 +735,9 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
     _gfxPso.ge_ngg_subgrp_cntl = 1u;
     _gfxPso.ge_max_output_per_subgroup = 256u;
 
+    /* Pre-bake static GFX12 pipeline registers into a compact PM4 dword chunk (0xB8/0xBA/0xBE pairs). */
+    gm_native_gfx_bake_pipeline_pm4(&_gfxPso, nullptr, gm_native_pm4_pairs_enabled(), &_bakedPsoPm4);
+
     _hasFragment = (fsCodeVA != 0ull);
     _vsUsesStageTable = compiled.vs.uses_stage_table ? YES : NO;
     _fsUsesStageTable = compiled.fs.uses_stage_table ? YES : NO;
@@ -764,6 +768,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
 - (NSUInteger)threadExecutionWidth { return _gfxPso.ps_wave32 ? 32 : 64; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (const gm_native_gfx_pipeline_state_t &)gmGfxPipelineState { return _gfxPso; }
+- (const gm_native_gfx_pso_pm4_chunk_t &)gmBakedPipelinePm4 { return _bakedPsoPm4; }
 - (const gm_native_gfx_blend_state_t &)gmBlendForAttachment:(NSUInteger)index {
     static const gm_native_gfx_blend_state_t kDefault = {false, 1, 0, 0, 1, 0, 0, 0xFu};
     return (index < gm::native::mtl::kGfx12MaxColorTargets) ? _blends[index] : kDefault;
@@ -1534,6 +1539,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             rt.sample_count = targetSamples;
             rt.swizzle_mode = sl.valid ? sl.swizzle_mode : ([ct.texture gmIsLinear] ? 0u : 3u);
             rt.dcc_enable = (![ct.texture gmIsLinear] && sl.valid && sl.gfx12_dcc_enabled);
+            rt.has_dcc_max_compressed_block_size = rt.dcc_enable;
+            rt.dcc_max_compressed_block_size = sl.dcc_max_compressed_block_size;
             rt.blend = blend;
             return rt;
         };
@@ -1928,6 +1935,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
                 rt.sample_count = 1u;
                 rt.swizzle_mode = rsl.valid ? rsl.swizzle_mode : ([ct.resolveTexture gmIsLinear] ? 0u : 3u);
                 rt.dcc_enable = (![ct.resolveTexture gmIsLinear] && rsl.valid && rsl.gfx12_dcc_enabled);
+                rt.has_dcc_max_compressed_block_size = rt.dcc_enable;
+                rt.dcc_max_compressed_block_size = rsl.dcc_max_compressed_block_size;
                 rt.blend = {false, 1, 0, 0, 1, 0, 0, 0xFu};
 
                 gm::native::NativeGfxDrawCall rdraw;
