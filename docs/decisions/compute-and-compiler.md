@@ -234,6 +234,30 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 
 ---
 
+---
+
+## 11. Align Native GFX12 PM4 Compute Barriers, Preamble, and Descriptor Reuse with RADV (`0.3.0`)
+
+- **Status**: Accepted (live RX 9060 XT verified)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet-metal/pm4/gm_pm4_{gfx12_defs.h,compute.c}`, `src/garnet-metal/garnet_compute_blit_encoder.m`, `src/garnet-metal/tests/test_pm4_fastpath.c`)
+
+### Context
+Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARNET_NATIVE_PM4=1` compute lagging RADV (`310.8–334.0 GB/s` vs `483.8–493.4 GB/s`) despite executing the identical RADV-compiled ACO binary (`code_va`). Root-cause inspection against Mesa GFX12 (`radv_gfx12_barrier_opt.h`, `ac_barrier.c`, `radv_queue.c`) isolated three runtime causes:
+1. Intra-CB compute WAW barriers emitted full GL2 writeback + invalidation (`0x1C380`, `COHER_SIZE_HI=0x00FFFFFF`), evicting the 4 MiB working set out of L2 to GDDR6 99 times per run.
+2. Native PM4 compute ignored `_set0Dirty`, reallocating Set-0 descriptor slices and ACO exports on every dispatch (defeating `COMPUTE_USER_DATA` dirty elision and causing GLK scalar misses).
+3. Fresh KCQ preambles omitted `COMPUTE_DISPATCH_INTERLEAVE (0xB8BC) = 64`.
+
+### Decision
+- Narrow intra-CB shader-to-shader `GM_GCR_CNTL_COMPUTE_BUFFER` / `TEXTURE` barriers to GFX12 L0-only (`GLV_INV | GLK_INV`, `0x180`, `COHER_SIZE_HI=0xFF`, leveraging GFX12 unified coherent GL2), add explicit `GM_PM4_BARRIER_INDIRECT` (`GL2_WB | GLV_INV | GLK_INV`, `0x18180`) for CP system-scope indirect dispatch arguments, and retain `GM_PM4_BARRIER_DEVICE` (`0x1C3F1`) for host/external visibility.
+- Cache per-encoder PM4 ACO export, Set-0 descriptor slice VA, and push-constant/grid slices across unchanged dispatches (steady-state dispatch emits 15 dwords total).
+- Program `COMPUTE_DISPATCH_INTERLEAVE = 64` in the compute preamble while keeping hardware `PARTIAL_TG_EN` strictly disabled (Decision 6).
+
+### Consequences
+- **Live RX 9060 XT Verification (`2026-12-18`, BootKC, AMFI ON, FS-SIP `0x0003`, 6× warmup + 7 interleaved rounds, `Garnet,IRQFaults = 0`)**:
+  - `GARNET_NATIVE_PM4=1` (`BLIT=1`, `GFX3D=1`): compute median **`469.57 GB/s`** vs RADV **`474.83 GB/s`** (**`0.9889×`** parity, up ~45% from `310.8–334.0 GB/s`), blit median **`280.61 GB/s`** vs **`280.70 GB/s`** (`0.9997×`), draw median **`10.44 ms`** vs **`11.59 ms`** (~10% faster than RADV).
+  - Offline ASan+UBSan: `test_pm4_fastpath` `1598/1598`, `test_pm4_blit` `536/536`, `test_pm4_gfx3d` `140/140`.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -242,3 +266,4 @@ Local LLM inference and machine-learning workloads on macOS primarily target App
 - `2026-12-16`: Recorded live RX 9060 XT MLX Metal 3 GFX12 WMMA benchmark results (`37.83 TFLOP/s` FP16 / `38.31 TFLOP/s` BF16 at `4096³`, `architecture = amdgpu_gfx12`, `0` faults) and MLX 0.32+ suffix + BDA push-slot matching fix.
 - `2026-12-17`: Updated Decision 8 for the completed pure `gm2vrt_*` ABI v2 (`GM2VRT_ABI_VERSION == 2u`) cutover and full `xlate`/`garnetx_*` purge (`feat/v030-purge-xlate`).
 - `2026-12-18`: Recorded live `0.3.0` RX 9060 XT verification for pure `libgarnet_m2vrt.dylib`, MLX `ZERO_ADDRESS` WMMA recovery (`53.66/70.47 TFLOP/s`), built-in FSR 3.1.6 PathTracer 4/4 modes, and interleaved steady-state `GARNET_HAZARD_TRACK` / `GARNET_NATIVE_PM4` A/B benchmarks; corrected `GARNET_HAZARD_TRACK=0` flag name.
+- `2026-12-18`: Added Decision 11 recording the GFX12 L2-preserving native PM4 compute barrier, Set-0 slice reuse, and `COMPUTE_DISPATCH_INTERLEAVE=64` fix with live RX 9060 XT interleaved A/B parity (`0.9889×` compute, `0.9997×` blit, `10.44 ms` vs `11.59 ms` draw).
