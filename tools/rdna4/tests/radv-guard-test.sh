@@ -23,6 +23,8 @@ void radv_darwin_buffer_wait(void) {}
 #ifndef OMIT_PM4
 void radv_darwin_export_compute_pm4_v1(void) {}
 #endif
+void radv_darwin_export_gfx3d_pm4_v1(void) {}
+void radv_darwin_export_surface_pm4_v1(void) {}
 void radv_darwin_export_timeline_syncobj_v1(void) {}
 void radv_darwin_import_timeline_syncobj_v1(void) {}
 #ifndef OMIT_VRAM_V1
