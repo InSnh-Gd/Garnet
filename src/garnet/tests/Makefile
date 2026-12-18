@@ -280,8 +280,8 @@ $(BUILD)/dcn41_det_test: dcn41_det_test.cpp $(SRC)/dcn/dcn41_det_pure.h ../../dc
 $(BUILD)/dcn41_hpd_test: dcn41_hpd_test.cpp $(SRC)/dcn/dcn41_hpd_pure.h $(SRC)/dcn/dcn41_ddc_pad_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_hpd_test.cpp -x c++ ../../dcn41/dcn41_allow.c -o $@
 
-$(BUILD)/webkit_mmap_hook_test: webkit_mmap_hook_test.cpp $(SRC)/webkit_mmap_hook_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) webkit_mmap_hook_test.cpp -o $@
+$(BUILD)/webkit_mmap_hook_test: webkit_mmap_hook_test.cpp $(SRC)/webkit_mmap_hook_pure.h $(SRC)/garnet_vfs_guard_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread webkit_mmap_hook_test.cpp -o $@
 
 $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_gfxoff_guard_test.cpp -o $@
@@ -587,7 +587,7 @@ $(BUILD)/display_vm_test: display_vm_test.cpp $(SRC)/amd/garnet_display_vm_pure.
 $(BUILD)/sdma_tiled_test: sdma_tiled_test.cpp $(SRC)/amd/sdma_tiled_pure.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -I$(SRC) $< -o $@
 
-$(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
+$(BUILD)/v030_kern_wire_test: v030_kern_wire_test.cpp $(SRC)/amd/amdgpu_ip_dispatch_pure.h $(SRC)/amd/garnet_vram_slab_bridge_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/garnet_vfs_guard_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_vram.h $(SRC)/amd/amdgpu_ip.h $(SRC)/webkit_mmap_hook_pure.h ../v030/garnet_ip_dispatch_pure.h ../v030/garnet_vram_slab_pure.h ../v030/garnet_webkit_prologue_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/psp_ta_test: psp_ta_test.cpp $(SRC)/amd/psp_ta_pure.h $(SRC)/amd/amdgpu_psp.h $(SRC)/amd/psp_v14_0.cpp $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_ucode_psp.h | $(BUILD)

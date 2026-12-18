@@ -97,8 +97,8 @@ constexpr MemoryCapsSnap derive_memory_caps(uint64_t realVramBytes,
 constexpr uint64_t kGttCapLegacy      = 512ull << 20;
 constexpr uint64_t kGttMaxBoLegacy    = 64ull << 20;
 constexpr uint64_t kGttCap            = kGttCapLegacy;
-constexpr uint64_t kGttHostReserve    = 2ull << 30;
-constexpr uint64_t kGttCapMax         = 8ull << 30;
+constexpr uint64_t kGttCapRoundUnit   = 1ull << 30;
+constexpr uint64_t kGttCapMax         = 64ull << 30;
 constexpr uint64_t kGttMaxBoMax       = 1ull << 30;
 constexpr uint64_t kGttHostImportReserve = 256ull << 20;
 constexpr uint64_t kPtCap             = 32ull << 20;
@@ -244,12 +244,20 @@ struct GttLimits {
     uint64_t maxBo;
 };
 
+// Scale global GTT cap dynamically from host physical RAM as
+// max(512 MiB, round_up_1GiB(physMem / 3)), bounded by min(physMem / 2, 64 GiB)
+// so 64/128 GiB workstations are never artificially clamped at 8 GiB while
+// small-RAM hosts never wire more than half of physical memory.
 constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
     (void)ws;
     if (physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
-    const uint64_t eff = physMemBytes > kGttHostReserve ? (physMemBytes - kGttHostReserve) : 0ull;
-    uint64_t cap = (eff / 4ull) & ~(kHuge2mBytes - 1ull);
-    if (cap < kGttCapLegacy) cap = eff >= kGttCapLegacy ? kGttCapLegacy : (eff & ~(kHuge2mBytes - 1ull));
+    const uint64_t third = physMemBytes / 3ull;
+    uint64_t cap = (third > 0ull)
+                       ? ((((third - 1ull) / kGttCapRoundUnit) + 1ull) * kGttCapRoundUnit)
+                       : 0ull;
+    if (cap < kGttCapLegacy) cap = kGttCapLegacy;
+    const uint64_t halfCap = (physMemBytes / 2ull) & ~(kHuge2mBytes - 1ull);
+    if (cap > halfCap)       cap = halfCap;
     if (cap > kGttCapMax)    cap = kGttCapMax;
     uint64_t maxBo = (cap / 2ull) & ~(kHuge2mBytes - 1ull);
     if (maxBo < kGttMaxBoLegacy) maxBo = cap >= kGttMaxBoLegacy ? kGttMaxBoLegacy : cap;

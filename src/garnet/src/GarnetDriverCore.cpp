@@ -84,6 +84,9 @@ namespace {
 IOLock                             *gInstanceRegistryLock { nullptr };
 IOLock                             *gWatchdogLock         { nullptr };
 IOLock                             *gBootDeadlineLock     { nullptr };
+IOLock                             *gIobsdWaitLock        { nullptr };
+volatile uint32_t                   gIobsdSignaled        { 0u };
+int                                 gIobsdWakeEvent       { 0 };
 garnet_inst::GarnetInstanceRegistry gGpuRegistry {};
 GarnetDriver                       *gReadyDriver          { nullptr };
 uint32_t                            gWatchdogArmedThisBoot { 0u };
@@ -199,6 +202,7 @@ void ensure_driver_locks() {
     ensure_lock_once(&gInstanceRegistryLock);
     ensure_lock_once(&gWatchdogLock);
     ensure_lock_once(&gBootDeadlineLock);
+    ensure_lock_once(&gIobsdWaitLock);
     ensure_lock_once(&gVramMmLock);
     ensure_lock_once(&gMmIndexWindowLock);
 }
@@ -1394,10 +1398,16 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhaseWebkit);
     garnet_webkit::install(this);
 
+    // Arm deterministic BootKC IOBSD resource-matching notification so deferred
+    // VFS work (webkit_mmap_hook, external firmware VFS loader, watchdog strikes)
+    // triggers immediately when bsd_init() publishes IOBSD and mounts root.
+    setupIobsdNotifier();
+
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
     if (garnet_boot_watchdog_is_parked()) {
         RDNA4LOG("start: parked by post-mount boot watchdog before PSP/GPU/DCN bring-up");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1411,6 +1421,7 @@ bool GarnetDriver::start(IOService *provider) {
     if (!firmwareReady) {
         RDNA4LOG("start: firmware unavailable — aborting bringup fail-closed");
         setProperty("Garnet,StartAbort", "firmware-unavailable");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1425,6 +1436,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     if (!assembleDeviceContext()) {
         RDNA4LOG("start: assembleDeviceContext failed");
+        teardownIobsdNotifier();
         garnet_webkit::uninstall();
         unmapBars();
         garnet_boot_deadline_disarm();
@@ -1628,6 +1640,7 @@ void GarnetDriver::stop(IOService *provider) {
     const bool leasesDrained = waitForDisplayLeasesAndReleasePrimary();
     publishDisplayPeer(rdna4peer::kStateStopped);
 
+    teardownIobsdNotifier();
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
@@ -1658,6 +1671,7 @@ void GarnetDriver::stop(IOService *provider) {
 }
 
 void GarnetDriver::free(void) {
+    teardownIobsdNotifier();
     garnet_primary_fb_set_late_display_callback(nullptr);
     amdgpu::ip_dispatch_unregister_gpu(engineHandle);
     bringup.v030IpDispatchActive = false;
@@ -1896,5 +1910,154 @@ void GarnetDriver::quiesceThermalTelemetry() {
     while (__atomic_load_n(&telemRefreshing, __ATOMIC_SEQ_CST) != 0u) {
         if (spins++ < 100u) IODelay(10);
         else IOSleep(1);
+    }
+}
+
+// ---- BootKC deterministic IOBSD deferred-VFS notification ------------------
+namespace garnet_vfs {
+
+void notify_iobsd_published() {
+    __atomic_store_n(&gIobsdSignaled, 1u, __ATOMIC_RELEASE);
+    if (gIobsdWaitLock) {
+        IOLockLock(gIobsdWaitLock);
+        IOLockWakeup(gIobsdWaitLock, &gIobsdWakeEvent, /*oneThread=*/false);
+        IOLockUnlock(gIobsdWaitLock);
+    }
+}
+
+void wait_iobsd_or_sleep_ms(uint32_t ms) {
+    if (ms == 0u) return;
+    if (__atomic_load_n(&gIobsdSignaled, __ATOMIC_ACQUIRE) != 0u || !gIobsdWaitLock) {
+        IOSleep(ms);
+        return;
+    }
+    AbsoluteTime deadline = 0;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    IOLockLock(gIobsdWaitLock);
+    if (__atomic_load_n(&gIobsdSignaled, __ATOMIC_ACQUIRE) == 0u) {
+        (void)IOLockSleepDeadline(gIobsdWaitLock, &gIobsdWakeEvent, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(gIobsdWaitLock);
+}
+
+} // namespace garnet_vfs
+
+bool GarnetDriver::iobsdMatchingTrampoline(void *target, void *, IOService *, IONotifier *) {
+    auto *self = static_cast<GarnetDriver *>(target);
+    garnet_vfs::notify_iobsd_published();
+    if (!self) return true;
+    if (self->iobsdVfsGate.on_iobsd_published()) {
+        self->scheduleIobsdDeferredCall(0u);
+    }
+    return true;
+}
+
+void GarnetDriver::iobsdDeferredCallTrampoline(thread_call_param_t p0, thread_call_param_t) {
+    auto *self = static_cast<GarnetDriver *>(p0);
+    if (self) self->handleIobsdDeferredVfs();
+}
+
+void GarnetDriver::scheduleIobsdDeferredCall(uint32_t delayMs) {
+    if (iobsdVfsGate.is_stopping()) return;
+    thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+    if (!call) return;
+    if (__atomic_exchange_n(&iobsdCallPending, 1u, __ATOMIC_SEQ_CST) != 0u) return;
+    if (iobsdVfsGate.is_stopping()) {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (delayMs > 0u) {
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+        (void)thread_call_enter_delayed(call, deadline);
+    } else {
+        (void)thread_call_enter(call);
+    }
+}
+
+void GarnetDriver::handleIobsdDeferredVfs() {
+    if (!iobsdVfsGate.enter_dispatch()) {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const auto act = iobsdVfsGate.try_claim_once(garnet_vfs::root_mounted());
+    if (act == garnet_vfs::DeferredVfsAction::kRunOnce) {
+        garnet_webkit::retry_deferred(this);
+        (void)garnet_recheck_boot_watchdog_after_mount(this);
+        setProperty("Garnet,IobsdVfsReady", true);
+        RDNA4LOG("vfs: IOBSD published and root mounted — deferred BootKC VFS work triggered");
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+    } else if (act == garnet_vfs::DeferredVfsAction::kDeferUntilRootMounted) {
+        thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+        if (call && !iobsdVfsGate.is_stopping()) {
+            AbsoluteTime deadline = 0;
+            clock_interval_to_deadline(50u, kMillisecondScale, &deadline);
+            (void)thread_call_enter_delayed(call, deadline);
+        } else {
+            __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+        }
+    } else {
+        __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+    }
+    iobsdVfsGate.leave_dispatch();
+}
+
+void GarnetDriver::setupIobsdNotifier() {
+    ensure_driver_locks();
+    if (isStopping) return;
+    iobsdVfsGate.reset();
+    if (!iobsdVfsGate.mark_notifier_armed()) return;
+
+    if (!__atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE)) {
+        thread_call_t call = thread_call_allocate(&GarnetDriver::iobsdDeferredCallTrampoline, this);
+        if (!call) {
+            (void)iobsdVfsGate.begin_teardown();
+            return;
+        }
+        __atomic_store_n(&iobsdDeferredCall, call, __ATOMIC_RELEASE);
+    }
+
+    OSDictionary *matching = IOService::resourceMatching("IOBSD");
+    if (!matching) {
+        teardownIobsdNotifier();
+        return;
+    }
+    IONotifier *notifier = IOService::addMatchingNotification(
+        gIOPublishNotification, matching,
+        &GarnetDriver::iobsdMatchingTrampoline, this, nullptr, 0);
+    matching->release();
+    if (!notifier) {
+        teardownIobsdNotifier();
+        return;
+    }
+    __atomic_store_n(&iobsdNotifier, notifier, __ATOMIC_RELEASE);
+    if (iobsdVfsGate.is_stopping()) {
+        if (IONotifier *stale = __atomic_exchange_n(&iobsdNotifier, nullptr, __ATOMIC_ACQ_REL)) {
+            stale->remove();
+        }
+    }
+}
+
+void GarnetDriver::teardownIobsdNotifier() {
+    (void)iobsdVfsGate.begin_teardown();
+    if (IONotifier *n = __atomic_exchange_n(&iobsdNotifier, nullptr, __ATOMIC_ACQ_REL)) {
+        // IONotifier::remove() synchronously unregisters and releases its +1 retain.
+        n->remove();
+    }
+    thread_call_t call = __atomic_load_n(&iobsdDeferredCall, __ATOMIC_ACQUIRE);
+    if (call) {
+        for (uint32_t spins = 0u; spins < 2000u; ++spins) {
+            if (thread_call_cancel(call)) {
+                __atomic_store_n(&iobsdCallPending, 0u, __ATOMIC_RELEASE);
+            }
+            if (__atomic_load_n(&iobsdCallPending, __ATOMIC_ACQUIRE) == 0u &&
+                !iobsdVfsGate.has_in_flight()) {
+                break;
+            }
+            IOSleep(1);
+        }
+        (void)thread_call_cancel(call);
+        __atomic_store_n(&iobsdDeferredCall, nullptr, __ATOMIC_RELEASE);
+        thread_call_free(call);
     }
 }

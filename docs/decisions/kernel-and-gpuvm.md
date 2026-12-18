@@ -89,22 +89,41 @@ On PCIe AER reset or unexpected GPU disconnect, BAR5 MMIO reads return `0xFFFFFF
 
 ---
 
-## 4. Planned `0.3.0` Dynamic GTT Scaling, `IOBSD` Deferred-VFS Notification, and PSP 14.0.x HDCP TA Follow-Up
+## 4. Dynamic `hw.memsize / 3` Global GTT Scaling, Deterministic `IOBSD` Deferred-VFS Notification, and PSP 14.0.x HDCP TA Follow-Up
 
-- **Status**: Planned (`0.3.0`)
+- **Status**: Accepted and Implemented (`0.3.0`; offline ASan+UBSan and Linux dual-chip `LATEBIND={0,1}` cross-build KPI checks verified; live macOS BootKC/AuxKC verification of dynamic GTT scaling and `IOBSD` matching notification remains **`UNTESTED / RELEASE-BLOCKING`**)
 - **Date**: 2026-12-18
-- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_submit_pure.h,garnet_vram_alloc.cpp,psp_ta.cpp}`, `src/garnet/src/{garnet_vfs_ready.h,webkit_mmap_hook.cpp,syskc_latebind.cpp}`)
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_submit_pure.h,garnet_vram_alloc.cpp,fw_vfs_loader.cpp,psp_ta.cpp}`, `src/garnet/src/{garnet_vfs_guard_pure.h,garnet_vfs_ready.h,GarnetDriver.hpp,GarnetDriverCore.cpp,webkit_mmap_hook.cpp,syskc_latebind.cpp}`, `src/garnet/tests/{native_s1c_test.cpp,webkit_mmap_hook_test.cpp,v030_kern_wire_test.cpp}`)
 
 ### Context
 - Raising `kGttCapMax` from `4 GiB` to `8 GiB` with `kGttHostImportReserve = 256 MiB` and gating early BootKC VFS reads on `garnet_vfs::root_mounted()` resolved multi-process GTT exhaustion on 16–32 GiB systems and eliminated pre-`bsd_init()` `vnode_open()` panics.
 - On 64 GiB+ workstations running concurrent browsers, video, and MLX workloads, a fixed `8 GiB` GTT ceiling is still tighter than macOS `IOAcceleratorFamily2`'s `max(512 MiB, round_up_1GiB(hw.memsize / 3))` wired-sysmem budget.
-- Deferred BootKC VFS work currently triggers via `syskc_latebind` / retry hooks rather than an explicit `IOBSD` resource publication callback.
-- Live RX 9060 XT testing of the `0.3.0` PSP 14.0.2 HDCP/DTM TA loader also showed that `psp_ta_load(DTM)` returns a valid 0-based `session_id == 0` (currently rejected by `validate_load_response`) and `ta_invoke(HDCP, cmd=0)` returns `0xFFFF0000` when `TaFwType::Asd` is not loaded beforehand.
+- Deferred BootKC VFS work previously triggered via `syskc_latebind` / retry hooks rather than an explicit `IOBSD` resource publication callback.
+- Live RX 9060 XT testing of the `0.3.0` PSP 14.0.2 HDCP/DTM TA loader also showed that `psp_ta_load(DTM)` returns a valid 0-based `session_id == 0` (previously rejected by `validate_load_response`) and `ta_invoke(HDCP, cmd=0)` returns `0xFFFF0000` when `TaFwType::Asd` is not loaded beforehand.
 
-### Planned Direction
-1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Scale the global GTT cap dynamically from host RAM (`max(512 MiB, round_up_1GiB(physMem / 3))` with safety clamping) while retaining `kGttHostImportReserve = 256 MiB` for `n1c_bo_import_host` and userland per-process GTT recycle caps.
-2. **Deterministic `IOBSD` matching notification**: Register `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` for deferred BootKC VFS work (`webkit_mmap_hook`, firmware VFS loader, watchdog strikes) while keeping `garnet_vfs::root_mounted()` (`"IOBSD"` + `vfs_rootvnode() != nullptr`) as the fail-closed guard.
+### Decision & Implementation
+1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Replaced the fixed `8 GiB` clamp in `gtt_limits()` (`garnet_submit_pure.h`) with `max(512 MiB, round_up_1GiB(physMem / 3))`, bounded by `min(physMem / 2, 64 GiB)` (`6 / 11 / 22 / 43 / 64 GiB` on `16 / 32 / 64 / 128 / 256 GiB` hosts), while preserving `kGttHostImportReserve = 256 MiB` exclusively for writable `n1c_bo_import_host` and `kGttMaxBoMax = 1 GiB` per-BO sanity caps.
+2. **Deterministic `IOBSD` matching notification**: Registered `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` in `GarnetDriver::setupIobsdNotifier()` (zero new SysKC undefs under `GARNET_BOOTKC_LATEBIND=1`), backed by freestanding `garnet_vfs::DeferredVfsState` (`garnet_vfs_guard_pure.h`) with mandatory `garnet_vfs::root_mounted()` fail-closed gating, atomic once-trigger deduplication, serialized `webkit_mmap_hook` lifecycle locking, `garnet_vfs::wait_iobsd_or_sleep_ms()` wakeup for external `fw_vfs_loader`, watchdog post-mount strike re-check, and single-remove/drained teardown in `stop()`, `free()`, and early `start()` failure exits.
 3. **PSP 14.0.x HDCP TA bring-up completion**: Implemented `psp_asd_initialize()` (`TaFwType::Asd` extraction + `PSPGfxCmd::LOAD_ASD`) and 0-based `session_id == 0` support (`kInvalidTaSessionId = 0xFFFFFFFFu`); live RX 9060 XT boot (`2026-12-18`, Navi 44 PSP `14.0.2`) verified `Garnet,PspAsdLoaded = Yes` with `Garnet,PspAsdSessionId = 0`. Live DTM/HDCP TA invocation, DP AUX / HDMI I2C HDCP 1.4/2.3 link encryption, Navi 48 PSP `14.0.3`, and S3 TA teardown remain **`UNTESTED / RELEASE-BLOCKING`**.
+
+---
+
+## 6. Per-Session Read-Only Shared Timeline Counter Page (`RDNA4N_MEM_TIMELINE_RO_PAGE = 0x80000004`)
+
+- **Status**: Accepted and Implemented (`0.3.0`; offline ASan+UBSan and Linux dual-chip cross-build verified; live macOS end-to-end verification remains **`UNTESTED / RELEASE-BLOCKING`**)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/GarnetNativeABI.h`, `src/garnet/src/amd/{session_seqno_page_pure.h,timeline_syncobj_pure.h,timeline_syncobj.{hpp,cpp},garnet_submit_internal.hpp,garnet_session_vm.cpp,garnet_vram_alloc.cpp}`, `src/garnet/tests/{kernel_tiers_test.cpp,v030_kern_wire_test.cpp}`)
+
+### Context
+Polling 64-bit timeline syncobj progress via `IOConnectCallMethod(RDNA4N_SEL_TIMELINE_QUERY)` (selector 48) incurs a Mach trap per query on hot Metal/Vulkan status checks, while directly exposing the global GPU writeback page would break per-session isolation.
+
+### Decision
+- Allocate one zeroed 4 KiB `rdna4n_timeline_ro_page_t` (`magic = 'GRTL'`, `version = 1`, `slot_count = 252`, exact `4096 B`) per `GarnetNativeClient` session in `n1c_open()`, mapped strictly `kIOMapReadOnly` via `clientMemoryForType(RDNA4N_MEM_TIMELINE_RO_PAGE = 0x80000004u)` while keeping `RDNA4N_MEM_BAR2_DOORBELL_DENY` (`0x80000002u`) and all unknown `0x8xxxxxxx` handles fail-closed (`kIOReturnNotPermitted`).
+- Bind active session timeline handles (`(handle - 1) % 252` preferred, linear probe fallback) with a strictly monotonic per-session 32-bit generation counter (`handle_gen = handle | (gen << 32)`):
+  - **Create/import**: store `value = initial_val` before release-storing `handle_gen`.
+  - **Signal/GPU completion/ring reset**: invalidate NBIF HDP 7.0 read cache strictly BEFORE atomic CAS monotonic publication (`value` never decreases).
+  - **Destroy/poison/drain**: release-store `handle_gen = 0` strictly BEFORE freeing the handle (and detach the page pointer inside `TimelineSyncobjManager::drainSession()` strictly BEFORE `n1c_close()` completes/releases the backing `IOBufferMemoryDescriptor`).
+- Preserve `RDNA4N_SEL_TIMELINE_QUERY` (selector 48) and `RDNA4N_SEL_TIMELINE_WAIT` (selector 50) 100% intact for backward compatibility, poisoned state inspection, and handles outside direct slot caching.
 
 ---
 
@@ -131,3 +150,4 @@ Diagnosing end-to-end display/compositor/video jitter requires measuring each fr
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
 - `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.
 - `2026-12-18`: Verified `PtShadowPool` live boot/churn, `Garnet,PspAsdLoaded = Yes (sid=0)` on Navi 44 PSP `14.0.2`, and added Decision 5 documenting the standalone `garnet-framepath` internal CLI profiler.
+- `2026-12-18`: Implemented Decision 4 dynamic `hw.memsize / 3` GTT scaling and deterministic BootKC `IOBSD` matching notification, and added Decision 6 documenting the per-session read-only shared timeline counter page (`0x80000004`).

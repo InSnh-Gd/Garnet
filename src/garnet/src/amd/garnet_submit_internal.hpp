@@ -262,9 +262,11 @@ struct Session {
     uint64_t  accumulatedGpuTimeNs { 0ull };
     uint64_t  lastSubmittedAbsTime { 0ull };
 
-    // Per-session isolated 4 KiB read-only writeback seqno page (ABI 2.0).
-    IOBufferMemoryDescriptor  *seqnoMd   { nullptr };
-    rdna4n_session_seqno_page *seqnoPage { nullptr };
+    // Per-session isolated 4 KiB read-only writeback seqno and timeline counter pages.
+    IOBufferMemoryDescriptor  *seqnoMd        { nullptr };
+    rdna4n_session_seqno_page *seqnoPage      { nullptr };
+    IOBufferMemoryDescriptor  *timelineRoMd   { nullptr };
+    rdna4n_timeline_ro_page_t *timelineRoPage { nullptr };
 };
 
 // ---- RAII lock helper ------------------------------------------------------

@@ -1168,6 +1168,21 @@ IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits 
         return kIOReturnSuccess;
     }
 
+    if (action == GARNET_MEM_ACTION_MAP_TIMELINE_RO) {
+        if (!s->timelineRoMd || !s->timelineRoPage) {
+            IOLockUnlock(s->lock);
+            return kIOReturnNotReady;
+        }
+        s->timelineRoMd->retain();
+        *memory = s->timelineRoMd;
+        if (options) {
+            *options = garnet_seqno_page_map_options(
+                static_cast<uint32_t>(*options), kIOMapReadOnly, kIOMapCacheMask);
+        }
+        IOLockUnlock(s->lock);
+        return kIOReturnSuccess;
+    }
+
     if (action == GARNET_MEM_ACTION_MAP_UMQ_DB) {
         if (!gCtx || !gCtx->dev || gCtx->dev->bar2Phys == 0ull) {
             IOLockUnlock(s->lock);

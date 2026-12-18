@@ -99,18 +99,29 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
     s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
 
-    // GTT limits scaling (WindowServer scales with host RAM and is never starved below apps)
+    // GTT limits scaling: max(512 MiB, round_up_1GiB(physMem / 3)), clamped to min(physMem / 2, 64 GiB)
     const GttLimits zero_lim = gtt_limits(0ull, true);
     s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
+    const GttLimits ram1_lim = gtt_limits(1ull << 30, false);
+    s.check(ram1_lim.cap == kGttCapLegacy && ram1_lim.maxBo == (256ull << 20), "1 GiB host clamps GTT cap to 512 MiB (physMem / 2)");
+    const GttLimits ram8_lim = gtt_limits(8ull << 30, false);
+    s.check(ram8_lim.cap == (3ull << 30) && ram8_lim.maxBo == kGttMaxBoMax, "8 GiB host scales GTT cap to 3 GiB / 1 GiB BO");
     const GttLimits ram16_lim = gtt_limits(16ull << 30, false);
-    s.check(ram16_lim.cap == (3584ull << 20), "16 GiB host scales GTT cap to 3.5 GiB");
+    s.check(ram16_lim.cap == (6ull << 30) && ram16_lim.maxBo == kGttMaxBoMax, "16 GiB host scales GTT cap to 6 GiB / 1 GiB BO");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
     const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
-    s.check(app_lim.cap == (7680ull << 20) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 7.5 GiB / 1 GiB BO");
+    s.check(app_lim.cap == (11ull << 30) && app_lim.maxBo == kGttMaxBoMax, "32 GiB host scales GTT cap to 11 GiB / 1 GiB BO");
     s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
     const GttLimits ram64_lim = gtt_limits(64ull << 30, false);
-    s.check(ram64_lim.cap == kGttCapMax && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host clamps GTT cap to 8 GiB / 1 GiB BO");
-    s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve,
+    s.check(ram64_lim.cap == (22ull << 30) && ram64_lim.maxBo == kGttMaxBoMax, "64 GiB host scales GTT cap to 22 GiB / 1 GiB BO");
+    const GttLimits ram128_lim = gtt_limits(128ull << 30, false);
+    s.check(ram128_lim.cap == (43ull << 30) && ram128_lim.maxBo == kGttMaxBoMax, "128 GiB host scales GTT cap to 43 GiB / 1 GiB BO");
+    const GttLimits ram256_lim = gtt_limits(256ull << 30, false);
+    s.check(ram256_lim.cap == kGttCapMax && ram256_lim.maxBo == kGttMaxBoMax, "256 GiB host clamps GTT cap to 64 GiB architectural safety ceiling");
+    const GttLimits ramMax_lim = gtt_limits(~0ull, false);
+    s.check(ramMax_lim.cap == kGttCapMax && ramMax_lim.maxBo == kGttMaxBoMax, "UINT64_MAX physmem does not overflow and clamps to 64 GiB");
+    s.check(gtt_bo_global_cap(app_lim.cap) == app_lim.cap - kGttHostImportReserve &&
+            gtt_bo_global_cap(ram128_lim.cap) == ram128_lim.cap - kGttHostImportReserve,
             "bulk GTT BOs reserve 256 MiB global headroom for n1c_bo_import_host");
     s.check(gtt_bo_global_cap(kGttCapLegacy) == kGttCapLegacy,
             "sub-1 GiB legacy GTT cap does not subtract host-import reserve");

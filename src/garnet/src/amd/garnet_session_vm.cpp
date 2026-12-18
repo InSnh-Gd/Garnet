@@ -1111,8 +1111,10 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->prtPages   = 0ull;
     __atomic_store_n(&chosen->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&chosen->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
-    chosen->seqnoMd   = nullptr;
-    chosen->seqnoPage = nullptr;
+    chosen->seqnoMd        = nullptr;
+    chosen->seqnoPage      = nullptr;
+    chosen->timelineRoMd   = nullptr;
+    chosen->timelineRoPage = nullptr;
     bzero(chosen->ctxUsed, sizeof(chosen->ctxUsed));
     bzero(chosen->fSlots, sizeof(chosen->fSlots));
     chosen->fWindowMc = (gFenceWinBaseMc != 0ull)
@@ -1132,6 +1134,12 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
             chosen->seqnoMd = nullptr;
         }
         chosen->seqnoPage = nullptr;
+        if (chosen->timelineRoMd) {
+            chosen->timelineRoMd->complete(kIODirectionInOut);
+            chosen->timelineRoMd->release();
+            chosen->timelineRoMd = nullptr;
+        }
+        chosen->timelineRoPage = nullptr;
     };
 
     auto abortOpenLocked = [&]() {
@@ -1178,6 +1186,30 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     }
     n1c_session_seqno_publish_locked(chosen);
 
+    // Allocate per-session isolated 4 KiB read-only timeline counter page.
+    IOBufferMemoryDescriptor *tlRoMd = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+        sizeof(rdna4n_timeline_ro_page_t), kPage);
+    if (!tlRoMd) {
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    if (tlRoMd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        tlRoMd->release();
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    auto *tlRoPage = static_cast<rdna4n_timeline_ro_page_t *>(tlRoMd->getBytesNoCopy());
+    if (!tlRoPage) {
+        tlRoMd->complete(kIODirectionInOut);
+        tlRoMd->release();
+        abortOpenLocked();
+        return kIOReturnNoMemory;
+    }
+    garnet_timeline_ro_page_init(tlRoPage);
+    chosen->timelineRoMd   = tlRoMd;
+    chosen->timelineRoPage = tlRoPage;
+
     if (!session_alloc_tables(chosen)) {
         abortOpenLocked();
         return kIOReturnNoMemory;
@@ -1209,6 +1241,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     IOLockUnlock(chosen->lock);
     out->slot = chosenSlot;
     out->id   = newId;
+    gTimelineMgr.attachSessionRoPage(make_session_token(*out), tlRoPage);
     return kIOReturnSuccess;
 }
 
@@ -1383,6 +1416,12 @@ void n1c_close(const N1cRef &ref, const char *how) {
         s->seqnoMd = nullptr;
     }
     s->seqnoPage = nullptr;
+    // Detach timeline RO page descriptor under s->lock, but complete/release it
+    // strictly AFTER gTimelineMgr.drainSession(sessTok) unbinds and detaches the
+    // page pointer outside s->lock.
+    IOBufferMemoryDescriptor *tlRoMd = s->timelineRoMd;
+    s->timelineRoMd   = nullptr;
+    s->timelineRoPage = nullptr;
 
     // Invalidate s->id under s->lock (blocking session_acquire), then release the slot
     // (s->open/s->ws/gWsSlot) ONLY under gSessionTableLock so concurrent n1c_open()
@@ -1409,9 +1448,14 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: drain any remaining timeline
-    //    syncobj waiters/jobs/handles and flush same-task retired IOAccel VRAM pool entries.
+    //    syncobj waiters/jobs/handles, detach & release the per-session timeline RO page, and
+    //    flush same-task retired IOAccel VRAM pool entries.
     if (sessId != 0u) {
         gTimelineMgr.drainSession(sessTok);
+    }
+    if (tlRoMd) {
+        tlRoMd->complete(kIODirectionInOut);
+        tlRoMd->release();
     }
     if (closingPid > 0) {
         ioaccel_res::flush_recycle_pool_pid(closingPid);
