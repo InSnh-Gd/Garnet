@@ -417,6 +417,31 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     VkPipelineLayout _lastPushLayout;
     BOOL _lastPushValid;
     uint64_t _zeroAddr;
+    /* Native PM4 per-encoder steady-state caches (reused when bindings/payload unchanged
+     * so COMPUTE_USER_DATA dirty-state elision hits and avoids per-dispatch ring churn). */
+    BOOL _pm4ExportCacheValid;
+    RDNA4ComputePipelineState *_pm4ExportPso;
+    uint32_t _pm4ExportLocal[3];
+    uint32_t _pm4ExportTgCount;
+    uint32_t _pm4ExportTgLen[32];
+    radv_darwin_compute_pm4_v1 _pm4ExportInfo;
+    BOOL _pm4Set0CacheValid;
+    VkDescriptorSetLayout _pm4Set0Dsl;
+    const rdna4x_v4_bind_plan_t *_pm4Set0Plan;
+    uint64_t _pm4Set0Va;
+    uint32_t _pm4Set0Residual[31];
+    BOOL _pm4IndDescCacheValid;
+    uint32_t _pm4IndDescMask;
+    uint64_t _pm4IndDescSet0Va;
+    uint64_t _pm4IndDescVa;
+    BOOL _pm4PcCacheValid;
+    uint32_t _pm4PcSize;
+    uint64_t _pm4PcVa;
+    uint8_t _pm4PcBytes[RDNA4X_V4_MAX_PUSH_BYTES];
+    BOOL _pm4GridCacheValid;
+    uint32_t _pm4GridVal[3];
+    uint64_t _pm4GridVa;
+    BOOL _pm4NeedsIndirectWb;
 }
 
 + (void)load {
@@ -524,6 +549,12 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     _boundSet0Plan = NULL;
     _lastPushValid = NO;
     _resSnapDirty = YES;
+    _pm4ExportCacheValid = NO;
+    _pm4ExportPso = nil;
+    _pm4Set0CacheValid = NO;
+    _pm4IndDescCacheValid = NO;
+    _pm4PcCacheValid = NO;
+    _pm4GridCacheValid = NO;
     gm_draw_dirty_on_subcb_rollover(&_dd);
 }
 
@@ -1008,6 +1039,13 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     }
     gm_pm4_compute_encoder_destroy(&_pm4Enc);
     _pm4Active = NO;
+    _pm4ExportCacheValid = NO;
+    _pm4ExportPso = nil;
+    _pm4Set0CacheValid = NO;
+    _pm4IndDescCacheValid = NO;
+    _pm4PcCacheValid = NO;
+    _pm4GridCacheValid = NO;
+    _pm4NeedsIndirectWb = NO;
     return queued;
 }
 
@@ -1489,9 +1527,29 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
 
         radv_darwin_compute_pm4_v1 pm4Info;
         uint32_t tgBytes = 0u;
-        for (uint32_t i = 0u; i < _slots.tg_count && i < 32u; ++i) tgBytes += _tgMemLen[i];
-        if (gridEligible &&
-            [realPso rdna4V4PM4ExportForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:_slots.tg_count outInfo:&pm4Info] &&
+        const uint32_t tgCount = (_slots.tg_count < 32u) ? _slots.tg_count : 32u;
+        for (uint32_t i = 0u; i < tgCount; ++i) tgBytes += _tgMemLen[i];
+        BOOL havePm4Export = NO;
+        if (gridEligible) {
+            if (_pm4ExportCacheValid && _pm4ExportPso == realPso &&
+                _pm4ExportLocal[0] == effLocal[0] && _pm4ExportLocal[1] == effLocal[1] &&
+                _pm4ExportLocal[2] == effLocal[2] && _pm4ExportTgCount == tgCount &&
+                (tgCount == 0u || memcmp(_pm4ExportTgLen, _tgMemLen, tgCount * sizeof(uint32_t)) == 0)) {
+                pm4Info = _pm4ExportInfo;
+                havePm4Export = YES;
+            } else if ([realPso rdna4V4PM4ExportForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:_slots.tg_count outInfo:&pm4Info]) {
+                _pm4ExportInfo = pm4Info;
+                _pm4ExportPso = realPso;
+                _pm4ExportLocal[0] = effLocal[0];
+                _pm4ExportLocal[1] = effLocal[1];
+                _pm4ExportLocal[2] = effLocal[2];
+                _pm4ExportTgCount = tgCount;
+                if (tgCount > 0u) memcpy(_pm4ExportTgLen, _tgMemLen, tgCount * sizeof(uint32_t));
+                _pm4ExportCacheValid = YES;
+                havePm4Export = YES;
+            }
+        }
+        if (havePm4Export &&
             gm_hotpath_select_compute_aco_route(&RDNA4R.hotpathRouter, &pm4Info, tgBytes, NULL) == GM_ROUTE_PM4_COMPUTE) {
             BOOL acoReady = YES;
             if (_zeroAddr == 0ull) {
@@ -1521,40 +1579,67 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
             acoBinds.grid_size[2] = pm4Groups[2];
 
             if (plan->nset0 > 0u) {
-                gm_db_slice_t set0Slice;
-                uint32_t set0BufIdx = 0u;
-                if (!gm_v4_fill_set0_desc_buf_slice(_dev, dsl, plan, NULL, NULL, &_slots,
-                                                    NULL, NULL, &cinPm4, &set0Slice, &set0BufIdx) ||
-                    !gm_db_slice_va_matches_hi(&set0Slice, pm4Info.address32_hi)) {
-                    acoReady = NO;
-                } else {
-                    acoBinds.set_vas[0] = (uint64_t)set0Slice.gpu_va;
+                if (!_set0Dirty && _pm4Set0CacheValid && _pm4Set0Dsl == dsl && _pm4Set0Plan == plan &&
+                    _pm4Set0Va != 0ull && ((uint32_t)(_pm4Set0Va >> 32) == pm4Info.address32_hi)) {
+                    acoBinds.set_vas[0] = _pm4Set0Va;
                     acoBinds.set_valid_mask = 1u;
+                    memcpy(cinPm4.buf_desc_residual, _pm4Set0Residual, sizeof(_pm4Set0Residual));
+                } else {
+                    gm_db_slice_t set0Slice;
+                    uint32_t set0BufIdx = 0u;
+                    if (!gm_v4_fill_set0_desc_buf_slice(_dev, dsl, plan, NULL, NULL, &_slots,
+                                                        NULL, NULL, &cinPm4, &set0Slice, &set0BufIdx) ||
+                        !gm_db_slice_va_matches_hi(&set0Slice, pm4Info.address32_hi)) {
+                        acoReady = NO;
+                    } else {
+                        acoBinds.set_vas[0] = (uint64_t)set0Slice.gpu_va;
+                        acoBinds.set_valid_mask = 1u;
+                        _pm4Set0Va = (uint64_t)set0Slice.gpu_va;
+                        _pm4Set0Dsl = dsl;
+                        _pm4Set0Plan = plan;
+                        memcpy(_pm4Set0Residual, cinPm4.buf_desc_residual, sizeof(_pm4Set0Residual));
+                        _pm4Set0CacheValid = YES;
+                    }
                 }
             }
 
             if (acoReady && pm4Info.user_sgpr_locs.indirect_descriptors.sgpr_idx >= 0) {
-                gm_db_slice_t indDescSlice;
-                uint32_t ptrTbl[RADV_DARWIN_COMPUTE_MAX_SETS];
-                memset(ptrTbl, 0, sizeof(ptrTbl));
-                for (uint32_t s = 0u; s < RADV_DARWIN_COMPUTE_MAX_SETS; ++s) {
-                    if ((pm4Info.user_sgpr_locs.descriptor_sets_enabled & (1u << s)) == 0u) continue;
-                    if (((acoBinds.set_valid_mask >> s) & 1u) == 0u ||
-                        acoBinds.set_vas[s] == 0ull ||
-                        (uint32_t)(acoBinds.set_vas[s] >> 32) != pm4Info.address32_hi) {
-                        acoReady = NO;
-                        break;
-                    }
-                    ptrTbl[s] = (uint32_t)(acoBinds.set_vas[s] & 0xFFFFFFFFull);
-                }
-                if (acoReady &&
-                    gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, sizeof(ptrTbl), &indDescSlice) &&
-                    gm_db_slice_va_matches_hi(&indDescSlice, pm4Info.address32_hi) &&
-                    indDescSlice.cpu_ptr != NULL) {
-                    memcpy(indDescSlice.cpu_ptr, ptrTbl, sizeof(ptrTbl));
-                    acoBinds.indirect_desc_va = (uint64_t)indDescSlice.gpu_va;
+                const uint32_t dsMask = pm4Info.user_sgpr_locs.descriptor_sets_enabled;
+                if (_pm4IndDescCacheValid && dsMask == _pm4IndDescMask &&
+                    ((dsMask & ~1u) == 0u) && acoBinds.set_vas[0] == _pm4IndDescSet0Va &&
+                    _pm4IndDescVa != 0ull && ((uint32_t)(_pm4IndDescVa >> 32) == pm4Info.address32_hi)) {
+                    acoBinds.indirect_desc_va = _pm4IndDescVa;
                 } else {
-                    acoReady = NO;
+                    gm_db_slice_t indDescSlice;
+                    uint32_t ptrTbl[RADV_DARWIN_COMPUTE_MAX_SETS];
+                    memset(ptrTbl, 0, sizeof(ptrTbl));
+                    for (uint32_t s = 0u; s < RADV_DARWIN_COMPUTE_MAX_SETS; ++s) {
+                        if ((dsMask & (1u << s)) == 0u) continue;
+                        if (((acoBinds.set_valid_mask >> s) & 1u) == 0u ||
+                            acoBinds.set_vas[s] == 0ull ||
+                            (uint32_t)(acoBinds.set_vas[s] >> 32) != pm4Info.address32_hi) {
+                            acoReady = NO;
+                            break;
+                        }
+                        ptrTbl[s] = (uint32_t)(acoBinds.set_vas[s] & 0xFFFFFFFFull);
+                    }
+                    if (acoReady &&
+                        gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, sizeof(ptrTbl), &indDescSlice) &&
+                        gm_db_slice_va_matches_hi(&indDescSlice, pm4Info.address32_hi) &&
+                        indDescSlice.cpu_ptr != NULL) {
+                        memcpy(indDescSlice.cpu_ptr, ptrTbl, sizeof(ptrTbl));
+                        acoBinds.indirect_desc_va = (uint64_t)indDescSlice.gpu_va;
+                        if ((dsMask & ~1u) == 0u) {
+                            _pm4IndDescMask = dsMask;
+                            _pm4IndDescSet0Va = acoBinds.set_vas[0];
+                            _pm4IndDescVa = (uint64_t)indDescSlice.gpu_va;
+                            _pm4IndDescCacheValid = YES;
+                        } else {
+                            _pm4IndDescCacheValid = NO;
+                        }
+                    } else {
+                        acoReady = NO;
+                    }
                 }
             }
 
@@ -1575,6 +1660,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                 if (pcBytes == 0u) pcBytes = 16u;
                 if (pcBytes > sizeof(pbufPm4)) {
                     acoReady = NO;
+                } else if (_pm4PcCacheValid && _pm4PcSize == pcBytes &&
+                           _pm4PcVa != 0ull && ((uint32_t)(_pm4PcVa >> 32) == pm4Info.address32_hi) &&
+                           memcmp(_pm4PcBytes, pbufPm4, pcBytes) == 0) {
+                    acoBinds.push_const_va = _pm4PcVa;
                 } else {
                     gm_db_slice_t pcSlice;
                     if (gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, pcBytes, &pcSlice) &&
@@ -1582,6 +1671,10 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                         pcSlice.cpu_ptr != NULL) {
                         memcpy(pcSlice.cpu_ptr, pbufPm4, pcBytes);
                         acoBinds.push_const_va = (uint64_t)pcSlice.gpu_va;
+                        memcpy(_pm4PcBytes, pbufPm4, pcBytes);
+                        _pm4PcSize = pcBytes;
+                        _pm4PcVa = (uint64_t)pcSlice.gpu_va;
+                        _pm4PcCacheValid = YES;
                     } else {
                         acoReady = NO;
                     }
@@ -1594,12 +1687,21 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                     uint64_t indVa = indBuf ? ([indBuf rdna4InternalGpuAddress] + (uint64_t)indOff) : 0ull;
                     if (indVa == 0ull || (indVa & 3ull) != 0ull) acoReady = NO;
                     else acoBinds.grid_size_va = indVa;
+                } else if (_pm4GridCacheValid && _pm4GridVa != 0ull &&
+                           _pm4GridVal[0] == pm4Groups[0] && _pm4GridVal[1] == pm4Groups[1] &&
+                           _pm4GridVal[2] == pm4Groups[2]) {
+                    acoBinds.grid_size_va = _pm4GridVa;
                 } else {
                     gm_db_slice_t gsSlice;
                     if (gm_db_alloc_resource_slice(&RDNA4R.descBufMgr, 16u, &gsSlice) &&
                         gsSlice.cpu_ptr != NULL && gsSlice.gpu_va != 0ull) {
                         memcpy(gsSlice.cpu_ptr, pm4Groups, sizeof(pm4Groups));
                         acoBinds.grid_size_va = (uint64_t)gsSlice.gpu_va;
+                        _pm4GridVal[0] = pm4Groups[0];
+                        _pm4GridVal[1] = pm4Groups[1];
+                        _pm4GridVal[2] = pm4Groups[2];
+                        _pm4GridVa = (uint64_t)gsSlice.gpu_va;
+                        _pm4GridCacheValid = YES;
                     } else {
                         acoReady = NO;
                     }
@@ -1614,9 +1716,16 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                     }
                 }
                 if (_pm4Active) {
-                    if (needSerialHazard) {
-                        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                    if (indirect && (needSerialHazard || _pm4NeedsIndirectWb)) {
+                        /* CP MEC indirect dispatch fetch reads via system scope: write back dirty
+                         * GL2 lines (GL2_WB=1, GL2_INV=0) without evicting clean GL2 lines. */
+                        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_INDIRECT);
                         gm_hazard_on_barrier(&_cb->_hazard, true);
+                        _pendingSerialBarrier = NO;
+                        _pm4NeedsIndirectWb = NO;
+                    } else if (needSerialHazard) {
+                        (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
+                        gm_hazard_on_barrier(&_cb->_hazard, false);
                         _pendingSerialBarrier = NO;
                     }
                     gm_pm4_status_t pst = gm_pm4_compute_set_aco_shader(&_pm4Enc, &pm4Info);
@@ -1637,6 +1746,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
                     if (pst == GM_PM4_OK) {
                         [_cb rdna4Retain:realPso];
                         _set0Dirty = NO;
+                        _pm4NeedsIndirectWb = YES;
                         gm_hazard_record_dispatch(&_cb->_hazard, &hzDisp);
                         _pendingSerialBarrier = (_dispatchType == MTLDispatchTypeSerial);
                         return;
@@ -1957,7 +2067,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     (void)scope;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, true);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, false);
         _pendingSerialBarrier = NO;
         return;
     }
@@ -1973,7 +2083,7 @@ static void gm_compute_build_hazard_dispatch(RDNA4CommandBuffer *cb,
     (void)resources; (void)count;
     if (_pm4Active) {
         (void)gm_pm4_compute_emit_barrier(&_pm4Enc, GM_PM4_BARRIER_BUFFER);
-        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, true);
+        if (_cb) gm_hazard_on_barrier(&_cb->_hazard, false);
         _pendingSerialBarrier = NO;
         return;
     }

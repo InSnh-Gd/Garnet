@@ -178,9 +178,12 @@ static inline uint32_t gm_gfx12_ucfg_reg_off(uint32_t byte_addr) {
 #define GM_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2  0x0000B864u
 #define GM_R_00B868_COMPUTE_STATIC_THREAD_MGMT_SE3  0x0000B868u
 #define GM_R_00B8A0_COMPUTE_PGM_RSRC3               0x0000B8A0u
+#define GM_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE     0x0000B8BCu
 #define GM_R_00B900_COMPUTE_USER_DATA_0             0x0000B900u
 #define GM_R_00B93C_COMPUTE_USER_DATA_15            0x0000B93Cu
 #define GM_GFX12_COMPUTE_MAX_USER_SGPRS             16u
+/* Matches Mesa RADV GFX12 compute preamble (radv_queue.c: S_00B8BC_INTERLEAVE_1D(64)). */
+#define GM_GFX12_COMPUTE_DISPATCH_INTERLEAVE_DEFAULT 64u
 
 /* COMPUTE_DISPATCH_INITIATOR bitfields (GFX12) */
 #define GM_GFX12_DISP_COMPUTE_SHADER_EN             (1u << 0)
@@ -480,20 +483,39 @@ static inline uint32_t gm_gfx12_cb_blend_control(bool enable,
 #define GM_GCR_GL2_WB                               (1u << 15)
 #define GM_GCR_SEQ_FORWARD                          (1u << 16)
 
+/* MEC compute queue ACQUIRE_MEM COHER_SIZE_HI uses [7:0] (matches Mesa ac_cmdbuf_cp.c / ac_darwin_umq.c). */
+#define GM_GFX12_MEC_COHER_SIZE_HI                  0x000000FFu
+
 /* Proven RX 9060 XT full device rinse (matches native_buffer_pure.h = 0x1C3F1). */
 #define GM_GCR_CNTL_DEVICE_FULL \
     (GM_GCR_SEQ_FORWARD | GM_GCR_GL2_WB | GM_GCR_GL2_INV | \
      GM_GCR_GL1_INV | GM_GCR_GLV_INV | GM_GCR_GLK_INV | GM_GCR_GLK_WB | \
      GM_GCR_GLM_INV | GM_GCR_GLM_WB | GM_GCR_GLI_INV_ALL)
 
-/* Compute buffer barrier: L2 WB/INV + GL1/GLV/GLK INV + SEQ_FORWARD (0x1C380). */
+/*
+ * GFX12 intra-compute shader->shader barrier (buffer & texture):
+ * All GFX12 compute WGPs and texture units share a unified coherent TC L2 cache
+ * (tcc_rb_non_coherent == false; GL1 and GLM caches do not exist on GFX12).
+ * Only WGP L0 vector/scalar caches (GLV_INV | GLK_INV = 0x00000180) need
+ * invalidation after CS_PARTIAL_FLUSH — matching Mesa RADV ac_barrier.c +
+ * radv_gfx12_barrier_opt.h (RADV_GFX12_SRC_L2_SKIP). Flushing GL2_WB|GL2_INV
+ * per dispatch evicts hot working sets out of the 4 MiB L2 and throttles
+ * compute bandwidth down to GDDR6 writeback speed.
+ */
 #define GM_GCR_CNTL_COMPUTE_BUFFER \
-    (GM_GCR_SEQ_FORWARD | GM_GCR_GL2_WB | GM_GCR_GL2_INV | \
-     GM_GCR_GL1_INV | GM_GCR_GLV_INV | GM_GCR_GLK_INV)
+    (GM_GCR_GLV_INV | GM_GCR_GLK_INV)
 
-/* Texture/image barrier: adds metadata cache WB/INV (0x1C3B0). */
 #define GM_GCR_CNTL_COMPUTE_TEXTURE \
-    (GM_GCR_CNTL_COMPUTE_BUFFER | GM_GCR_GLM_WB | GM_GCR_GLM_INV)
+    (GM_GCR_GLV_INV | GM_GCR_GLK_INV)
+
+/*
+ * GFX12 shader->CP indirect dispatch barrier (0x00018180):
+ * CP MEC indirect dispatch fetch reads via system memory scope (bypassing GL2),
+ * so write back dirty GL2 lines (GL2_WB=1, GL2_INV=0) plus L0 INV without
+ * invalidating clean lines in GL2 (matches Mesa RADV_GFX12_SRC_L2_WB_ONLY).
+ */
+#define GM_GCR_CNTL_COMPUTE_INDIRECT \
+    (GM_GCR_SEQ_FORWARD | GM_GCR_GL2_WB | GM_GCR_GLV_INV | GM_GCR_GLK_INV)
 
 /* ---- GFX12 RELEASE_MEM bitfields (DW1 & DW2, matches amdgpu_pm4.h) ---- */
 #define GM_RM_GLV_INV                               (1u << 14)
@@ -541,6 +563,11 @@ static inline uint32_t gm_pm4_release_mem_dw2(uint32_t data_sel, uint32_t int_se
 GM_PM4_STATIC_ASSERT(GM_PM4_PKT3_NOP1 == 0xFFFF1000u, "GFX12 1-dword NOP encoding");
 GM_PM4_STATIC_ASSERT(GM_GFX12_DISP_INITIATOR_W32 == 0x8045u, "GFX12 Wave32 dispatch initiator");
 GM_PM4_STATIC_ASSERT(GM_GCR_CNTL_DEVICE_FULL == 0x1C3F1u, "GFX12 full GCR_CNTL rinse");
+GM_PM4_STATIC_ASSERT(GM_GCR_CNTL_COMPUTE_BUFFER == 0x00180u, "GFX12 L2-coherent compute L0 inv");
+GM_PM4_STATIC_ASSERT(GM_GCR_CNTL_COMPUTE_TEXTURE == 0x00180u, "GFX12 L2-coherent texture L0 inv");
+GM_PM4_STATIC_ASSERT(GM_GCR_CNTL_COMPUTE_INDIRECT == 0x18180u, "GFX12 CP indirect GL2 WB + L0 inv");
+GM_PM4_STATIC_ASSERT(((GM_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE - GM_GFX12_SH_REG_BASE_BYTE) >> 2) == 0x22Fu,
+                     "COMPUTE_DISPATCH_INTERLEAVE SH dword offset");
 GM_PM4_STATIC_ASSERT(GM_GFX12_EVENT_WORD_CS_PARTIAL_FLUSH == 0x407u, "GFX12 CS_PARTIAL_FLUSH");
 GM_PM4_STATIC_ASSERT(((GM_R_00B830_COMPUTE_PGM_LO - GM_GFX12_SH_REG_BASE_BYTE) >> 2) == 0x20Cu,
                      "COMPUTE_PGM_LO SH dword offset");

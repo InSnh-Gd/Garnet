@@ -25,9 +25,10 @@ extern "C" {
 
 typedef enum {
     GM_PM4_BARRIER_EXECUTION = 0, /* CS_PARTIAL_FLUSH only */
-    GM_PM4_BARRIER_BUFFER    = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (L2 WB/INV + GL1/GLV/GLK INV) */
-    GM_PM4_BARRIER_TEXTURE   = 2, /* Buffer barrier + GLM metadata WB/INV */
-    GM_PM4_BARRIER_DEVICE    = 3  /* CS_PARTIAL_FLUSH + ACQUIRE_MEM full 0x1C3F1 rinse */
+    GM_PM4_BARRIER_BUFFER    = 1, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (GFX12 L0 GLV/GLK INV; keeps GL2 hot) */
+    GM_PM4_BARRIER_TEXTURE   = 2, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM (GFX12 L0 GLV/GLK INV; unified GL2) */
+    GM_PM4_BARRIER_DEVICE    = 3, /* CS_PARTIAL_FLUSH + ACQUIRE_MEM full 0x1C3F1 rinse */
+    GM_PM4_BARRIER_INDIRECT  = 4  /* CS_PARTIAL_FLUSH + ACQUIRE_MEM GL2_WB + GLV/GLK INV (CP system scope) */
 } gm_pm4_barrier_scope_t;
 
 /* Per-encoder eligibility descriptor evaluated before admitting native compute PM4. */

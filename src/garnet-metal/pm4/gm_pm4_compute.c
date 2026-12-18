@@ -703,7 +703,7 @@ static gm_pm4_status_t flush_compute_state_and_reserve(gm_pm4_compute_encoder_t 
     if (need_rsrc3)   need_dw += 3u; /* header + off + RSRC3 */
     if (need_start)   need_dw += 5u; /* header + off + X + Y + Z */
     if (need_threads) need_dw += 5u; /* header + off + X + Y + Z */
-    if (need_limits)  need_dw += 5u + 4u; /* RESOURCE_LIMITS+SE0+SE1 (5) + SE2+SE3 (4) */
+    if (need_limits)  need_dw += 5u + 4u + 3u; /* RESOURCE_LIMITS+SE0+SE1 (5) + SE2+SE3 (4) + INTERLEAVE (3) */
     need_dw += compute_user_data_dwords(dirty_user_mask);
 
     /* Atomic reserve: if this fails, zero dwords are written and hw_state stays unchanged. */
@@ -751,8 +751,10 @@ static gm_pm4_status_t flush_compute_state_and_reserve(gm_pm4_compute_encoder_t 
     if (need_limits) {
         uint32_t lim_se01[3] = { res_limits, 0xFFFFFFFFu, 0xFFFFFFFFu };
         uint32_t se23[2]     = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+        uint32_t interleave  = GM_GFX12_COMPUTE_DISPATCH_INTERLEAVE_DEFAULT;
         emit_sh_seq(enc, GM_R_00B854_COMPUTE_RESOURCE_LIMITS, lim_se01, 3u);
         emit_sh_seq(enc, GM_R_00B864_COMPUTE_STATIC_THREAD_MGMT_SE2, se23, 2u);
+        emit_sh_seq(enc, GM_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE, &interleave, 1u);
         enc->hw_resource_limits = res_limits;
         enc->hw_limits_emitted = true;
     }
@@ -848,6 +850,9 @@ gm_pm4_status_t gm_pm4_compute_emit_barrier(gm_pm4_compute_encoder_t *enc,
         case GM_PM4_BARRIER_DEVICE:
             gcr_cntl = GM_GCR_CNTL_DEVICE_FULL;
             break;
+        case GM_PM4_BARRIER_INDIRECT:
+            gcr_cntl = GM_GCR_CNTL_COMPUTE_INDIRECT;
+            break;
         default:
             return GM_PM4_ERR_INVALID_ARG;
     }
@@ -861,15 +866,15 @@ gm_pm4_status_t gm_pm4_compute_emit_barrier(gm_pm4_compute_encoder_t *enc,
     ib_put(enc, GM_GFX12_EVENT_WORD_CS_PARTIAL_FLUSH);
 
     if (gcr_cntl != 0u) {
-        /* 8-dword GFX12 ACQUIRE_MEM (matches compute_test.cpp & native_buffer_pure.h) */
+        /* 8-dword GFX12 MEC ACQUIRE_MEM (COHER_SIZE_HI = 0xFF matches Mesa ac_cmdbuf_cp.c). */
         ib_put(enc, gm_pm4_pkt3(GM_PM4_OP_ACQUIRE_MEM, 6u));
-        ib_put(enc, 0u);          /* CP_COHER_CNTL (unused on GFX12 GCR path) */
-        ib_put(enc, 0xFFFFFFFFu); /* GCR_SIZE */
-        ib_put(enc, 0x00FFFFFFu); /* GCR_SIZE_HI */
-        ib_put(enc, 0u);          /* GCR_BASE_LO */
-        ib_put(enc, 0u);          /* GCR_BASE_HI */
-        ib_put(enc, 10u);         /* POLL_INTERVAL */
-        ib_put(enc, gcr_cntl);    /* GCR_CNTL */
+        ib_put(enc, 0u);                         /* CP_COHER_CNTL (unused on GFX12 GCR path) */
+        ib_put(enc, 0xFFFFFFFFu);                /* GCR_SIZE */
+        ib_put(enc, GM_GFX12_MEC_COHER_SIZE_HI); /* GCR_SIZE_HI (MEC [7:0]) */
+        ib_put(enc, 0u);                         /* GCR_BASE_LO */
+        ib_put(enc, 0u);                         /* GCR_BASE_HI */
+        ib_put(enc, 10u);                        /* POLL_INTERVAL */
+        ib_put(enc, gcr_cntl);                   /* GCR_CNTL */
     }
     ++enc->barriers_emitted;
     return GM_PM4_OK;
@@ -919,7 +924,7 @@ gm_pm4_status_t gm_pm4_compute_emit_state_reset(gm_pm4_compute_encoder_t *enc) {
     ib_put(enc, gm_pm4_pkt3(GM_PM4_OP_ACQUIRE_MEM, 6u));
     ib_put(enc, 0u);
     ib_put(enc, 0xFFFFFFFFu);
-    ib_put(enc, 0x00FFFFFFu);
+    ib_put(enc, GM_GFX12_MEC_COHER_SIZE_HI);
     ib_put(enc, 0u);
     ib_put(enc, 0u);
     ib_put(enc, 10u);

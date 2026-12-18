@@ -1025,12 +1025,93 @@ static void test_aco_compute_pm4_abi_and_user_sgpr_encoding(void) {
     CHECK(ib[idx + 3u] == GM_GFX12_DISP_INITIATOR_W64);
 }
 
+static void test_gfx12_l2_preserving_barriers_interleave_and_steady_state(void) {
+    radv_darwin_compute_pm4_v1 pm4 = make_test_aco_pm4(GM_PM4_GC_12_0_0_NAVI44, 2u, 32u);
+    pm4.flags |= RADV_DARWIN_CS_PM4_F_USES_CS_STATE;
+    pm4.user_sgpr_locs.descriptor_sets_enabled = 1u;
+    pm4.user_sgpr_locs.descriptor_sets[0] = (radv_darwin_user_sgpr_loc_v1){ 0, 1u };
+    pm4.user_sgpr_locs.cs_state = (radv_darwin_user_sgpr_loc_v1){ 1, 1u };
+
+    gm_pm4_aco_bindings_t binds;
+    memset(&binds, 0, sizeof(binds));
+    binds.set_vas[0] = 0x0000000120000000ull;
+    binds.set_valid_mask = 1u;
+    binds.is_compute_queue = true;
+
+    gm_pm4_compute_encoder_t enc;
+    CHECK(gm_pm4_compute_encoder_init_growable(&enc, GM_PM4_GC_12_0_0_NAVI44, 256u, 8192u) == GM_PM4_OK);
+
+    /* Simulate garnet_perf_bench steady-state: 100 serial dispatches over 4 MiB buffer. */
+    uint32_t d1_len = 0u;
+    gm_pm4_fallback_reason_t fb = GM_PM4_FB_NONE;
+    for (uint32_t i = 0u; i < 100u; ++i) {
+        if (i > 0u) {
+            uint32_t boff = enc.len_dw;
+            CHECK(gm_pm4_compute_emit_barrier(&enc, GM_PM4_BARRIER_BUFFER) == GM_PM4_OK);
+            CHECK(enc.len_dw - boff == 10u);
+            CHECK(enc.buf[boff + 0u] == 0xC0004600u && enc.buf[boff + 1u] == GM_GFX12_EVENT_WORD_CS_PARTIAL_FLUSH);
+            CHECK(enc.buf[boff + 2u] == 0xC0065800u);
+            CHECK(enc.buf[boff + 5u] == GM_GFX12_MEC_COHER_SIZE_HI);
+            /* Must NOT flush/invalidate GL2 on intra-compute shader->shader barriers (0x180 only). */
+            CHECK(enc.buf[boff + 9u] == GM_GCR_CNTL_COMPUTE_BUFFER);
+            CHECK((enc.buf[boff + 9u] & (GM_GCR_GL2_WB | GM_GCR_GL2_INV | GM_GCR_GL1_INV | GM_GCR_GLM_WB | GM_GCR_GLM_INV)) == 0u);
+        }
+        CHECK(gm_pm4_compute_set_aco_shader(&enc, &pm4) == GM_PM4_OK);
+        CHECK(gm_pm4_compute_encode_aco_user_sgprs(&enc, &pm4, &binds, &fb) == GM_PM4_OK);
+        uint32_t pre_disp = enc.len_dw;
+        CHECK(gm_pm4_compute_dispatch_direct(&enc, 16384u, 1u, 1u, false) == GM_PM4_OK);
+        if (i == 0u) {
+            d1_len = enc.len_dw;
+            /* First dispatch must emit COMPUTE_DISPATCH_INTERLEAVE = 64 (matching RADV GFX12 preamble). */
+            uint32_t idx = 0u;
+            CHECK(find_packet_pair(enc.buf, d1_len, gm_pm4_pkt3_compute(GM_PM4_OP_SET_SH_REG, 1u),
+                                   gm_gfx12_sh_reg_off(GM_R_00B8BC_COMPUTE_DISPATCH_INTERLEAVE), &idx));
+            CHECK(enc.buf[idx + 2u] == GM_GFX12_COMPUTE_DISPATCH_INTERLEAVE_DEFAULT);
+        } else {
+            /* Subsequent identical dispatches emit ONLY 5-dw DISPATCH_DIRECT (all SH regs elided). */
+            CHECK(enc.len_dw - pre_disp == 5u);
+            CHECK(enc.buf[pre_disp + 4u] == GM_GFX12_DISP_INITIATOR_W32);
+            CHECK((enc.buf[pre_disp + 4u] & GM_GFX12_DISP_PARTIAL_TG_EN) == 0u);
+        }
+    }
+    CHECK(enc.dispatches_emitted == 100u);
+    CHECK(enc.pgm_elisions == 99u);
+    CHECK(enc.rsrc_elisions == 99u);
+    CHECK(enc.threads_elisions == 99u);
+    CHECK(enc.user_data_elisions == 198u); /* 2 SGPRs x 99 dispatches */
+
+    /* Texture intra-compute barrier also stays L0-only on GFX12 unified GL2. */
+    uint32_t tb_off = enc.len_dw;
+    CHECK(gm_pm4_compute_emit_barrier(&enc, GM_PM4_BARRIER_TEXTURE) == GM_PM4_OK);
+    CHECK(enc.buf[tb_off + 5u] == GM_GFX12_MEC_COHER_SIZE_HI);
+    CHECK(enc.buf[tb_off + 9u] == GM_GCR_CNTL_COMPUTE_TEXTURE);
+    CHECK((enc.buf[tb_off + 9u] & (GM_GCR_GL2_WB | GM_GCR_GL2_INV)) == 0u);
+
+    /* Indirect dispatch barrier MUST emit GL2_WB (for CP system scope) WITHOUT GL2_INV. */
+    uint32_t ib_off = enc.len_dw;
+    CHECK(gm_pm4_compute_emit_barrier(&enc, GM_PM4_BARRIER_INDIRECT) == GM_PM4_OK);
+    CHECK(enc.buf[ib_off + 5u] == GM_GFX12_MEC_COHER_SIZE_HI);
+    CHECK(enc.buf[ib_off + 9u] == GM_GCR_CNTL_COMPUTE_INDIRECT);
+    CHECK((enc.buf[ib_off + 9u] & GM_GCR_GL2_WB) != 0u);
+    CHECK((enc.buf[ib_off + 9u] & GM_GCR_GL2_INV) == 0u);
+
+    /* Device barrier preserves full 0x1C3F1 rinse with MEC COHER_SIZE_HI = 0xFF. */
+    uint32_t db_off = enc.len_dw;
+    CHECK(gm_pm4_compute_emit_barrier(&enc, GM_PM4_BARRIER_DEVICE) == GM_PM4_OK);
+    CHECK(enc.buf[db_off + 5u] == GM_GFX12_MEC_COHER_SIZE_HI);
+    CHECK(enc.buf[db_off + 9u] == GM_GCR_CNTL_DEVICE_FULL);
+
+    CHECK(gm_pm4_compute_encoder_finalize(&enc) == GM_PM4_OK);
+    gm_pm4_compute_encoder_destroy(&enc);
+}
+
 int main(void) {
     test_sha256_and_kill_switch();
     test_shader_cache_elf_vkbin_and_disk_corruption();
     test_compute_pm4_golden_and_dirty_elision();
     test_ws2d_eligibility_fallback_and_golden_ib();
     test_aco_compute_pm4_abi_and_user_sgpr_encoding();
+    test_gfx12_l2_preserving_barriers_interleave_and_steady_state();
 
     printf("test_pm4_fastpath: %u checks, %u failed\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
