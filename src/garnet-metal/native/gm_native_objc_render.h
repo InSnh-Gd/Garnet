@@ -130,6 +130,8 @@ __attribute__((visibility("hidden")))
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance;
 
+- (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages;
+- (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages;
 - (void)endEncoding;
 
 @end

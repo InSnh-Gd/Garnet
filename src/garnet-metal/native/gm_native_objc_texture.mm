@@ -7,6 +7,7 @@
  * texture<->buffer / texture<->texture blit implementations.
  */
 #import "gm_native_objc_texture.h"
+#import "gm_native_objc_heap.h"
 
 #include <algorithm>
 #include <cstring>
@@ -81,6 +82,10 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 
 @implementation GarnetNativeTexture {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    GarnetNativeHeap *_parentHeap;
+    uint64_t _heapHandle;
+    NSUInteger _heapOffset;
+    BOOL _aliasable;
     gm::native::NativeBuffer _bo;
     BOOL _ownsBO;
     gm::native::mtl::ValidatedTexDesc _desc;
@@ -359,8 +364,99 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     return self;
 }
 
+- (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
+                                 core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                   bo:(const gm::native::NativeBuffer &)subBO
+                               offset:(NSUInteger)offset
+                           heapHandle:(uint64_t)heapHandle
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!heap || !core || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]] ||
+        subBO.gpu_va == 0ull || heapHandle == 0ull) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"invalid heap texture init arguments");
+        }
+        return nil;
+    }
+    MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
+    gm::native::mtl::TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(td.textureType);
+    in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    in.width = static_cast<uint64_t>(td.width);
+    in.height = static_cast<uint64_t>(td.height);
+    in.depth = static_cast<uint64_t>(td.depth);
+    in.mipmap_levels = static_cast<uint64_t>(td.mipmapLevelCount);
+    in.array_length = static_cast<uint64_t>(td.arrayLength);
+    in.sample_count = static_cast<uint64_t>(td.sampleCount);
+    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
+    in.usage = static_cast<uint64_t>(td.usage);
+    in.iosurface_backed = false;
+
+    std::string err;
+    const auto vst = gm::native::mtl::validate_texture_desc(in, core->maxWorkingSetBytes, _desc, err);
+    if (vst != gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                status_code(vst), [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    const uint32_t rowAlign = _desc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+    if (gm::native::mtl::compute_linear_texture_layout(_desc, rowAlign, _linearLayout, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    if (core->surfaceCtxReady) {
+        const gm::native::NativeTextureDesc surfDesc = make_native_tex_desc(_desc);
+        if (!core->surfaceCtx.compute_layout(surfDesc, _surfaceLayout, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"ac_compute_surface failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        if (_desc.prefer_linear && _surfaceLayout.is_linear && _surfaceLayout.surf_pitch > 0u &&
+            _desc.mipmap_levels == 1u && _desc.effective_slices == 1u && _desc.depth == 1u) {
+            const uint32_t mesaPitchBytes = _surfaceLayout.surf_pitch * _desc.bpe;
+            if (mesaPitchBytes >= _linearLayout.mips[0].pitch_bytes) {
+                _linearLayout.mips[0].pitch_bytes = mesaPitchBytes;
+                _linearLayout.mips[0].slice_bytes =
+                    static_cast<uint64_t>(mesaPitchBytes) * _linearLayout.mips[0].height;
+                _linearLayout.mips[0].total_bytes = _linearLayout.mips[0].slice_bytes;
+                _linearLayout.slice_stride_bytes = _linearLayout.mips[0].total_bytes;
+                _linearLayout.total_bytes = _linearLayout.mips[0].total_bytes;
+            }
+        }
+    }
+
+    _core = std::move(core);
+    _device = device;
+    _parentHeap = heap;
+    _heapHandle = heapHandle;
+    _heapOffset = offset;
+    _aliasable = NO;
+    _bo = subBO;
+    _ownsBO = NO;
+    _framebufferOnly = NO;
+    _label = nil;
+    return self;
+}
+
 - (void)dealloc {
-    if (_ownsBO && _core) {
+    if (_parentHeap && _heapHandle != 0ull) {
+        [_parentHeap gmReleaseAllocHandle:_heapHandle];
+        _heapHandle = 0ull;
+        _parentHeap = nil;
+    } else if (_ownsBO && _core) {
         std::lock_guard<std::mutex> runLock(_core->runnerMutex);
         if (_core->runner) {
             _core->runner->free_buffer(_bo);
@@ -371,6 +467,17 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
         _iosurface = nullptr;
     }
 }
+
+- (nullable id)heap { return _parentHeap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
+- (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.size); }
+- (void)makeAliasable {
+    _aliasable = YES;
+    if (_parentHeap && _heapHandle != 0ull) {
+        [_parentHeap gmMarkAllocAliasable:_heapHandle];
+    }
+}
+- (BOOL)isAliasable { return _aliasable; }
 
 /* ---- MTLTexture properties ---- */
 - (MTLTextureType)textureType { return static_cast<MTLTextureType>(_desc.texture_type); }

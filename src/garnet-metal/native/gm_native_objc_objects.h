@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -34,11 +35,36 @@ NS_ASSUME_NONNULL_BEGIN
 
 namespace gm::native::mtl {
 
+struct CachedMetaGfxPipeline {
+    uint64_t vs_code_va = 0ull;
+    uint32_t vs_rsrc1 = 0u, vs_rsrc2 = 0u, vs_rsrc3 = 0u, vs_rsrc4 = 0u;
+    bool vs_wave32 = false;
+    uint64_t ps_code_va = 0ull;
+    uint32_t ps_rsrc1 = 0u, ps_rsrc2 = 0u, ps_rsrc3 = 0u, ps_rsrc4 = 0u;
+    bool ps_wave32 = false;
+    uint32_t spi_gs_out_config_ps = 0u;
+    uint32_t spi_shader_pos_format = 4u;
+    uint32_t spi_shader_z_format = 0u;
+    uint32_t spi_shader_col_format = 0u;
+    uint32_t spi_ps_input_ena = 0u;
+    uint32_t spi_ps_input_addr = 0u;
+    uint32_t spi_ps_in_control = 0u;
+    uint32_t spi_ps_input_cntl[32] = {};
+    uint32_t num_ps_inputs = 0u;
+    uint32_t ge_cntl = 0u;
+    bool fs_uses_stage_table = false;
+    uint8_t fs_inline_count = 0u;
+    uint8_t fs_inline_slots[5] = {};
+    bool valid = false;
+};
+
 struct GarnetDeviceCore {
     std::unique_ptr<gm::native::NativeComputeRunner> runner;
     std::mutex runnerMutex;
     std::unique_ptr<gm::native::NativeGfxRunner> gfxRunner;
     std::mutex gfxMutex;
+    std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaClearCache;
+    std::unordered_map<uint64_t, CachedMetaGfxPipeline> metaResolveCache;
     gm::native::NativeSurfaceContext surfaceCtx;
     bool surfaceCtxReady = false;
     gm::native::NativeIoAccelNegCache ioAccelNegCache;
@@ -64,6 +90,9 @@ NSError *make_native_objc_error(NSInteger code, NSString *detail);
 @class GarnetNativeCommandBuffer;
 @class GarnetNativeComputeCommandEncoder;
 @class GarnetNativeBlitCommandEncoder;
+@class GarnetNativeHeap;
+@class GarnetNativeEvent;
+@class GarnetNativeFence;
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeBuffer : NSObject
@@ -75,6 +104,9 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly) MTLStorageMode storageMode;
 @property (nonatomic, readonly) MTLCPUCacheMode cpuCacheMode;
 @property (nonatomic, readonly) MTLResourceOptions resourceOptions;
+@property (nonatomic, readonly, nullable) id heap;
+@property (nonatomic, readonly) NSUInteger heapOffset;
+@property (nonatomic, readonly) NSUInteger allocatedSize;
 @property (nonatomic, copy, nullable) NSString *label;
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -84,6 +116,18 @@ __attribute__((visibility("hidden")))
                               options:(MTLResourceOptions)options
                                 error:(NSError * _Nullable * _Nullable)error;
 
+- (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
+                                 core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                   bo:(const gm::native::NativeBuffer &)subBO
+                               offset:(NSUInteger)offset
+                               length:(NSUInteger)length
+                              options:(MTLResourceOptions)options
+                           heapHandle:(uint64_t)heapHandle
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (void)makeAliasable;
+- (BOOL)isAliasable;
 - (void)didModifyRange:(NSRange)range;
 - (uint64_t)gmBaseGpuVA;
 - (BOOL)gmIsPrivate;
@@ -190,6 +234,8 @@ __attribute__((visibility("hidden")))
 - (nullable id)renderCommandEncoderWithDescriptor:(id)descriptor;
 - (void)presentDrawable:(id)drawable;
 - (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value;
 - (void)enqueue;
 - (void)commit;
 - (void)waitUntilCompleted;
@@ -199,6 +245,8 @@ __attribute__((visibility("hidden")))
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore;
 - (void)gmRecordEncodeError:(NSError *)error;
 - (void)gmAppendExternalBatch:(NSError * _Nullable (^)(void))block;
+- (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen;
+- (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen;
 - (void)gmAppendPendingDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime;
 - (BOOL)gmAllocateTransientBytes:(const void *)bytes
                           length:(uint64_t)length
@@ -222,6 +270,8 @@ __attribute__((visibility("hidden")))
        threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreads:(MTLSize)threadsPerGrid
   threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)updateFence:(id)fence;
+- (void)waitForFence:(id)fence;
 - (void)endEncoding;
 
 @end
@@ -265,6 +315,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin;
 - (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value;
+- (void)updateFence:(id)fence;
+- (void)waitForFence:(id)fence;
 - (void)endEncoding;
 
 @end

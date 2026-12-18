@@ -118,13 +118,21 @@ __attribute__((visibility("default")))
                                   layer:(nullable id)layer;
 
 /*
+ * Implemented pure-native Metal Heap, Event, SharedEvent, and Fence selectors.
+ */
+- (nullable id)newHeapWithDescriptor:(id)descriptor;
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
+                                            options:(MTLResourceOptions)options;
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor;
+- (nullable id)newEvent;
+- (nullable id)newSharedEvent;
+- (nullable id)newFence;
+
+/*
  * Fail-closed unimplemented Metal factory selectors. Each increments
  * unsupportedSelectorCalls telemetry and returns nil (with UNSUPPORTED NSError
  * when an error out-pointer is provided). Never returns fake-success objects.
  */
-- (nullable id)newHeapWithDescriptor:(id)descriptor;
-- (nullable id)newEvent;
-- (nullable id)newSharedEvent;
 - (nullable id)newIndirectCommandBufferWithDescriptor:(id)descriptor
                                       maxCommandCount:(NSUInteger)maxCount
                                               options:(NSUInteger)options;

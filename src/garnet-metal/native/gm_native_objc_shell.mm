@@ -12,8 +12,10 @@
  */
 #import "gm_native_objc_shell.h"
 #import "gm_native_objc_drawable.h"
+#import "gm_native_objc_heap.h"
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 
 #include "gm_native_compute_runner.h"
@@ -152,6 +154,8 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
             @"samplers_and_depth_stencil" : @YES,
             @"render_pipelines_and_encoder" : @YES,
             @"drawable_present" : @YES,
+            @"heaps" : @YES,
+            @"events_shared_events_fences" : @YES,
         },
     };
 }
@@ -770,16 +774,100 @@ static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
 }
 
 - (nullable id)newHeapWithDescriptor:(id)descriptor {
-    (void)descriptor;
-    return [self unsupportedSelector:_cmd error:nil];
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeHeap alloc] initWithCore:_core
+                                           device:self
+                                       descriptor:descriptor
+                                            error:nil];
+}
+
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length
+                                            options:(MTLResourceOptions)options {
+    (void)options;
+    uint64_t sz = 0ull, al = 256ull;
+    gm::native::mtl::compute_heap_buffer_size_and_align(static_cast<uint64_t>(length), sz, al);
+    MTLSizeAndAlign res = {static_cast<NSUInteger>(sz), static_cast<NSUInteger>(al)};
+    return res;
+}
+
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor {
+    MTLSizeAndAlign zero = {0, 0};
+    if (!_core || !_ready || !descriptor || ![descriptor isKindOfClass:[MTLTextureDescriptor class]]) {
+        return zero;
+    }
+    MTLTextureDescriptor *td = static_cast<MTLTextureDescriptor *>(descriptor);
+    gm::native::mtl::TexDescInput in;
+    in.texture_type = static_cast<uint64_t>(td.textureType);
+    in.pixel_format = static_cast<uint32_t>(td.pixelFormat);
+    in.width = static_cast<uint64_t>(td.width);
+    in.height = static_cast<uint64_t>(td.height);
+    in.depth = static_cast<uint64_t>(td.depth);
+    in.mipmap_levels = static_cast<uint64_t>(td.mipmapLevelCount);
+    in.array_length = static_cast<uint64_t>(td.arrayLength);
+    in.sample_count = static_cast<uint64_t>(td.sampleCount);
+    in.storage_mode = static_cast<uint64_t>(td.storageMode);
+    in.cpu_cache = static_cast<uint64_t>(td.cpuCacheMode);
+    in.usage = static_cast<uint64_t>(td.usage);
+
+    gm::native::mtl::ValidatedTexDesc vdesc;
+    std::string err;
+    if (gm::native::mtl::validate_texture_desc(in, _core->maxWorkingSetBytes, vdesc, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        return zero;
+    }
+    const uint32_t rowAlign = vdesc.prefer_linear ? gm::native::mtl::kGfx12LinearRowAlign : 1u;
+    gm::native::mtl::LinearTexLayout ll;
+    if (gm::native::mtl::compute_linear_texture_layout(vdesc, rowAlign, ll, err) !=
+        gm::native::mtl::MtlStatus::Ok) {
+        return zero;
+    }
+    uint64_t sz = ll.total_bytes;
+    uint64_t align = vdesc.prefer_linear ? 4096ull : 65536ull;
+    if (_core->surfaceCtxReady) {
+        gm::native::NativeTextureDesc sd;
+        sd.texture_type = static_cast<gm::native::TextureType>(static_cast<uint32_t>(vdesc.texture_type));
+        sd.pixel_format = static_cast<gm::native::PixelFormat>(vdesc.pixel_format);
+        sd.width = vdesc.width;
+        sd.height = vdesc.height;
+        sd.depth = vdesc.depth;
+        sd.mipmap_levels = vdesc.mipmap_levels;
+        sd.array_length = vdesc.array_length;
+        sd.sample_count = vdesc.sample_count;
+        sd.linear = vdesc.prefer_linear;
+        sd.allow_dcc = !vdesc.prefer_linear;
+        gm::native::NativeSurfaceLayout sl;
+        if (_core->surfaceCtx.compute_layout(sd, sl, err) && sl.valid) {
+            sz = std::max<uint64_t>(sz, sl.total_size);
+            align = std::max<uint64_t>(align, sl.alignment ? sl.alignment : 4096ull);
+        }
+    }
+    const uint64_t alignedSz = ((sz + align - 1ull) / align) * align;
+    MTLSizeAndAlign res = {static_cast<NSUInteger>(std::max<uint64_t>(alignedSz, align)),
+                           static_cast<NSUInteger>(align)};
+    return res;
 }
 
 - (nullable id)newEvent {
-    return [self unsupportedSelector:_cmd error:nil];
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeEvent alloc] initWithDevice:self initialValue:0ull];
 }
 
 - (nullable id)newSharedEvent {
-    return [self unsupportedSelector:_cmd error:nil];
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeSharedEvent alloc] initWithDevice:self initialValue:0ull];
+}
+
+- (nullable id)newFence {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeFence alloc] initWithDevice:self];
 }
 
 - (nullable id)newIndirectCommandBufferWithDescriptor:(id)descriptor

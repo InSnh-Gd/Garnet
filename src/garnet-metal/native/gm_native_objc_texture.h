@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 @class GarnetNativeTexture;
 @class GarnetNativeSamplerState;
 @class GarnetNativeDepthStencilState;
+@class GarnetNativeHeap;
 
 __attribute__((visibility("hidden")))
 @interface GarnetNativeTexture : NSObject
@@ -44,6 +45,9 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, readonly) MTLStorageMode storageMode;
 @property (nonatomic, readonly) MTLCPUCacheMode cpuCacheMode;
 @property (nonatomic, readonly) MTLResourceOptions resourceOptions;
+@property (nonatomic, readonly, nullable) id heap;
+@property (nonatomic, readonly) NSUInteger heapOffset;
+@property (nonatomic, readonly) NSUInteger allocatedSize;
 @property (nonatomic, readonly, getter=isFramebufferOnly) BOOL framebufferOnly;
 @property (nonatomic, readonly, nullable) GarnetNativeTexture *parentTexture;
 @property (nonatomic, readonly) NSUInteger parentRelativeLevel;
@@ -66,6 +70,18 @@ __attribute__((visibility("hidden")))
                             iosurface:(IOSurfaceRef)surface
                                 plane:(NSUInteger)plane
                                 error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
+                                 core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                           descriptor:(id)descriptor
+                                   bo:(const gm::native::NativeBuffer &)subBO
+                               offset:(NSUInteger)offset
+                           heapHandle:(uint64_t)heapHandle
+                                error:(NSError * _Nullable * _Nullable)error;
+
+- (void)makeAliasable;
+- (BOOL)isAliasable;
 
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level

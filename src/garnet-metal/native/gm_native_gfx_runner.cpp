@@ -120,6 +120,20 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         }
     }
 
+    uint32_t max_samples = 1u;
+    for (const auto &ct : spec.color_targets) {
+        if (ct.enabled && ct.sample_count > max_samples) {
+            max_samples = ct.sample_count;
+        }
+    }
+    if (spec.has_depth_target && spec.depth_target.sample_count > max_samples) {
+        max_samples = spec.depth_target.sample_count;
+    }
+    if (!gm_native_gfx_encoder_set_msaa_state(&enc, max_samples)) {
+        out_result.error = "set_msaa_state failed";
+        return false;
+    }
+
     if (spec.initial_viewport.width > 0.0f && spec.initial_viewport.height > 0.0f) {
         if (!gm_native_gfx_encoder_set_viewport(&enc, 0u, &spec.initial_viewport)) {
             out_result.error = "set_viewport failed";
@@ -138,7 +152,7 @@ bool encode_gfx_render_pass(const NativeGfxRenderPassSpec &spec,
         out_result.error = "set_depth_stencil_state failed";
         return false;
     }
-    if (spec.initial_pipeline.gs_code_va != 0ull && spec.initial_pipeline.ps_code_va != 0ull) {
+    if (spec.initial_pipeline.gs_code_va != 0ull) {
         if (!gm_native_gfx_encoder_set_pipeline(&enc, &spec.initial_pipeline)) {
             out_result.error = "set_pipeline failed";
             return false;

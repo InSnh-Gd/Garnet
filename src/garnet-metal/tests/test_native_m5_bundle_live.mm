@@ -61,6 +61,8 @@
 - (nullable id)newTextureWithDescriptor:(id)desc;
 - (nullable id)newHeapWithDescriptor:(id)desc;
 - (nullable id)newEvent;
+- (nullable id)newIndirectCommandBufferWithDescriptor:(id)desc maxCommandCount:(NSUInteger)maxCount options:(NSUInteger)options;
+- (nullable id)newAccelerationStructureWithDescriptor:(id)desc;
 - (nullable id)newLibraryWithSource:(NSString *)source options:(id)options error:(NSError **)error;
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)desc error:(NSError **)error;
 @end
@@ -430,15 +432,19 @@ int main(int argc, char **argv) {
         mismatches += misD;
         std::printf("TEST_D chained (same-BO diff-offset compute + blit) mismatches=%u\n", misD);
 
-        /* 7. Fail-closed negative checks */
+        /* 7. Fail-closed negative checks (remaining unimplemented selectors) */
         const uint64_t unsupBefore = [dev unsupportedSelectorCalls];
-        id badHeap = [dev newHeapWithDescriptor:(id)[NSObject new]];
-        id badEvent = [dev newEvent];
+        id badIcb = [dev newIndirectCommandBufferWithDescriptor:(id)[NSObject new] maxCommandCount:1 options:0];
+        id badAs = [dev newAccelerationStructureWithDescriptor:(id)[NSObject new]];
         err = nil;
         id badSrcLib = [dev newLibraryWithSource:@"kernel void k(){}" options:nil error:&err];
         const uint64_t unsupAfter = [dev unsupportedSelectorCalls];
-        if (badHeap || badEvent || badSrcLib || !err || (unsupAfter - unsupBefore) != 3ull) {
+        if (badIcb || badAs || badSrcLib || !err || (unsupAfter - unsupBefore) != 3ull) {
             return fail("unsupported selector fail-closed/telemetry check failed");
+        }
+        /* Implemented heap factory must reject invalid descriptor classes cleanly. */
+        if ([dev newHeapWithDescriptor:(id)[NSObject new]] != nil) {
+            return fail("invalid descriptor passed to newHeapWithDescriptor must fail closed");
         }
         /* Implemented selectors must still reject invalid descriptor classes cleanly. */
         NSError *rErr = nil;

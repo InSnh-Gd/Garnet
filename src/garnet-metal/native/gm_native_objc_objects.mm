@@ -9,7 +9,9 @@
  */
 #import "gm_native_objc_objects.h"
 #import "gm_native_objc_drawable.h"
+#import "gm_native_objc_heap.h"
 #import "gm_native_objc_render.h"
+#import "gm_native_objc_sync.h"
 #import "gm_native_objc_texture.h"
 
 #include "gm_air_metadata.h"
@@ -111,6 +113,10 @@ enum class ExecBatchKind : uint8_t {
     BlitCopy = 1,
     BlitFill = 2,
     External = 3,
+    SignalEvent = 4,
+    WaitEvent = 5,
+    SignalFence = 6,
+    WaitFence = 7,
 };
 
 struct PendingDrawable {
@@ -125,7 +131,12 @@ struct ExecBatch {
     std::vector<BlitCopyItem> copies;
     std::vector<BlitFillItem> fills;
     NSError * _Nullable (^externalBlock)(void) = nil;
+    GarnetNativeEvent *event = nil;
+    GarnetNativeFence *fence = nil;
+    uint64_t syncValue = 0ull;
 };
+
+inline constexpr uint64_t kDefaultSyncWaitTimeoutMS = 10000ull;
 
 struct SlotBinding {
     GarnetNativeBuffer *buffer = nil;
@@ -165,11 +176,15 @@ struct SlotBinding {
 
 @implementation GarnetNativeBuffer {
     std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    GarnetNativeHeap *_parentHeap;
+    uint64_t _heapHandle;
+    NSUInteger _heapOffset;
     gm::native::NativeBuffer _bo;
     NSUInteger _logicalLength;
     MTLStorageMode _storageMode;
     MTLCPUCacheMode _cpuCacheMode;
     MTLResourceOptions _options;
+    BOOL _aliasable;
 }
 
 - (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
@@ -248,13 +263,73 @@ struct SlotBinding {
     return self;
 }
 
+- (nullable instancetype)initWithHeap:(GarnetNativeHeap *)heap
+                                 core:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                   bo:(const gm::native::NativeBuffer &)subBO
+                               offset:(NSUInteger)offset
+                               length:(NSUInteger)length
+                              options:(MTLResourceOptions)options
+                           heapHandle:(uint64_t)heapHandle
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!heap || !core || subBO.gpu_va == 0ull || heapHandle == 0ull) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"invalid heap buffer init arguments");
+        }
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _parentHeap = heap;
+    _heapHandle = heapHandle;
+    _heapOffset = offset;
+    _bo = subBO;
+    _logicalLength = length;
+    _storageMode = heap.storageMode;
+    _cpuCacheMode = static_cast<MTLCPUCacheMode>(options & 0x0Full);
+    _options = options;
+    _aliasable = NO;
+    return self;
+}
+
 - (void)dealloc {
-    if (_core && _bo.gpu_va != 0ull) {
+    if (_parentHeap && _heapHandle != 0ull) {
+        [_parentHeap gmReleaseAllocHandle:_heapHandle];
+        _heapHandle = 0ull;
+        _parentHeap = nil;
+    } else if (_core && _bo.gpu_va != 0ull) {
         std::lock_guard<std::mutex> lock(_core->runnerMutex);
         if (_core->runner) {
             _core->runner->free_buffer(_bo);
         }
     }
+}
+
+- (nullable id)heap {
+    return _parentHeap;
+}
+
+- (NSUInteger)heapOffset {
+    return _heapOffset;
+}
+
+- (NSUInteger)allocatedSize {
+    return static_cast<NSUInteger>(_bo.size);
+}
+
+- (void)makeAliasable {
+    _aliasable = YES;
+    if (_parentHeap && _heapHandle != 0ull) {
+        [_parentHeap gmMarkAllocAliasable:_heapHandle];
+    }
+}
+
+- (BOOL)isAliasable {
+    return _aliasable;
 }
 
 - (NSUInteger)length {
@@ -910,6 +985,74 @@ struct SlotBinding {
     [self gmAppendPendingDrawable:drawable atTime:presentationTime];
 }
 
+- (void)encodeSignalEvent:(id)event value:(uint64_t)value {
+    if (!event || ![event isKindOfClass:[GarnetNativeEvent class]]) {
+        [self gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"encodeSignalEvent requires a valid GarnetNativeEvent")];
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_committed || _activeEncoder != nil) {
+        if (!_encodeError) {
+            _encodeError = gm::native::mtl::make_native_objc_error(
+                4, _committed ? @"encodeSignalEvent called on committed command buffer"
+                              : @"encodeSignalEvent cannot be called while an encoder is active");
+        }
+        return;
+    }
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::SignalEvent;
+    batch.event = static_cast<GarnetNativeEvent *>(event);
+    batch.syncValue = value;
+    _batches.push_back(std::move(batch));
+}
+
+- (void)encodeWaitForEvent:(id)event value:(uint64_t)value {
+    if (!event || ![event isKindOfClass:[GarnetNativeEvent class]]) {
+        [self gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"encodeWaitForEvent requires a valid GarnetNativeEvent")];
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_committed || _activeEncoder != nil) {
+        if (!_encodeError) {
+            _encodeError = gm::native::mtl::make_native_objc_error(
+                4, _committed ? @"encodeWaitForEvent called on committed command buffer"
+                              : @"encodeWaitForEvent cannot be called while an encoder is active");
+        }
+        return;
+    }
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::WaitEvent;
+    batch.event = static_cast<GarnetNativeEvent *>(event);
+    batch.syncValue = value;
+    _batches.push_back(std::move(batch));
+}
+
+- (void)gmAppendSignalFence:(id)fence generation:(uint64_t)gen {
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]] || gen == 0ull) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::SignalFence;
+    batch.fence = static_cast<GarnetNativeFence *>(fence);
+    batch.syncValue = gen;
+    _batches.push_back(std::move(batch));
+}
+
+- (void)gmAppendWaitFence:(id)fence generation:(uint64_t)gen {
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]] || gen == 0ull) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    gm::native::mtl::ExecBatch batch;
+    batch.kind = gm::native::mtl::ExecBatchKind::WaitFence;
+    batch.fence = static_cast<GarnetNativeFence *>(fence);
+    batch.syncValue = gen;
+    _batches.push_back(std::move(batch));
+}
+
 - (std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)gmCore {
     return _core;
 }
@@ -1033,12 +1176,24 @@ struct SlotBinding {
 
     std::vector<void (^)(id)> handlers;
     std::vector<gm::native::mtl::PendingDrawable> drawables;
+    std::vector<gm::native::mtl::ExecBatch> leftover;
     {
         std::lock_guard<std::mutex> lock(_stateMutex);
         _error = err;
         _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-        _batches.clear();
+        leftover.swap(_batches);
         drawables.swap(_pendingDrawables);
+    }
+
+    if (err) {
+        NSString *reason = err.localizedDescription ?: @"command buffer failed";
+        for (const auto &b : leftover) {
+            if (b.kind == gm::native::mtl::ExecBatchKind::SignalEvent && b.event) {
+                [b.event gmPoisonWithReason:reason];
+            } else if (b.kind == gm::native::mtl::ExecBatchKind::SignalFence && b.fence) {
+                [b.fence gmPoisonWithReason:reason];
+            }
+        }
     }
 
     /* Present drawables (including IOSurface sync + presentedHandlers) BEFORE waking
@@ -1088,7 +1243,8 @@ struct SlotBinding {
         work.swap(_batches);
     }
 
-    for (const auto &batch : work) {
+    for (size_t batchIdx = 0; batchIdx < work.size(); ++batchIdx) {
+        const auto &batch = work[batchIdx];
         if (batch.kind == gm::native::mtl::ExecBatchKind::Compute) {
             std::vector<gm::native::NativeCompiledKernel> kernels;
             std::vector<gm::native::NativeCompiledKernel> partialKernels;
@@ -1152,8 +1308,10 @@ struct SlotBinding {
                 res = _core->runner->run_dispatches_ex(specs, opts);
             }
             if (!res.ok) {
-                return gm::native::mtl::make_native_objc_error(
+                NSError *ret = gm::native::mtl::make_native_objc_error(
                     4, [NSString stringWithFormat:@"UMQ dispatch failed: %s", res.error.c_str()]);
+                [self gmPoisonRemainingSignalsIn:work afterIndex:batchIdx error:ret];
+                return ret;
             }
         } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy) {
             std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
@@ -1248,12 +1406,63 @@ struct SlotBinding {
             if (batch.externalBlock) {
                 NSError *extErr = batch.externalBlock();
                 if (extErr) {
+                    [self gmPoisonRemainingSignalsIn:work afterIndex:batchIdx error:extErr];
                     return extErr;
+                }
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::SignalEvent) {
+            if (batch.event) {
+                NSError *sigErr = nil;
+                if (![batch.event gmSignalValue:batch.syncValue error:&sigErr]) {
+                    NSError *ret = sigErr ?: gm::native::mtl::make_native_objc_error(4, @"signal event failed");
+                    [self gmPoisonRemainingSignalsIn:work afterIndex:batchIdx error:ret];
+                    return ret;
+                }
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::WaitEvent) {
+            if (batch.event) {
+                NSError *waitErr = nil;
+                const auto wr = [batch.event gmWaitForValue:batch.syncValue
+                                                  timeoutMS:gm::native::mtl::kDefaultSyncWaitTimeoutMS
+                                                      error:&waitErr];
+                if (wr != gm::native::mtl::EventWaitResult::Satisfied) {
+                    NSError *ret = waitErr ?: gm::native::mtl::make_native_objc_error(4, @"event wait failed");
+                    [self gmPoisonRemainingSignalsIn:work afterIndex:batchIdx error:ret];
+                    return ret;
+                }
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::SignalFence) {
+            if (batch.fence) {
+                [batch.fence gmMarkCompletedGeneration:batch.syncValue];
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::WaitFence) {
+            if (batch.fence) {
+                NSError *waitErr = nil;
+                const auto wr = [batch.fence gmWaitForGeneration:batch.syncValue
+                                                       timeoutMS:gm::native::mtl::kDefaultSyncWaitTimeoutMS
+                                                           error:&waitErr];
+                if (wr != gm::native::mtl::EventWaitResult::Satisfied) {
+                    NSError *ret = waitErr ?: gm::native::mtl::make_native_objc_error(4, @"fence wait failed");
+                    [self gmPoisonRemainingSignalsIn:work afterIndex:batchIdx error:ret];
+                    return ret;
                 }
             }
         }
     }
     return nil;
+}
+
+- (void)gmPoisonRemainingSignalsIn:(const std::vector<gm::native::mtl::ExecBatch> &)work
+                        afterIndex:(size_t)idx
+                             error:(NSError *)err {
+    NSString *reason = err.localizedDescription ?: @"prior batch failed";
+    for (size_t j = idx; j < work.size(); ++j) {
+        if (work[j].kind == gm::native::mtl::ExecBatchKind::SignalEvent && work[j].event) {
+            [work[j].event gmPoisonWithReason:reason];
+        } else if (work[j].kind == gm::native::mtl::ExecBatchKind::SignalFence && work[j].fence) {
+            [work[j].fence gmPoisonWithReason:reason];
+        }
+    }
 }
 
 - (void)commit {
@@ -1543,6 +1752,32 @@ struct SlotBinding {
     [self gmSnapshotAndAppendItem:item];
 }
 
+- (void)updateFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"updateFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmReserveNextGeneration];
+    [_cmdBuf gmAppendSignalFence:gf generation:gen];
+}
+
+- (void)waitForFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"waitForFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmPendingGeneration];
+    if (gen > 0ull) {
+        [_cmdBuf gmAppendWaitFence:gf generation:gen];
+    }
+}
+
 - (void)endEncoding {
     if (_ended) {
         return;
@@ -1693,6 +1928,32 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     item.size = v.size;
     item.value = value;
     [_cmdBuf gmAppendBlitFill:std::move(item)];
+}
+
+- (void)updateFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"updateFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmReserveNextGeneration];
+    [_cmdBuf gmAppendSignalFence:gf generation:gen];
+}
+
+- (void)waitForFence:(id)fence {
+    if (_ended) return;
+    if (!fence || ![fence isKindOfClass:[GarnetNativeFence class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"waitForFence requires a valid GarnetNativeFence")];
+        return;
+    }
+    GarnetNativeFence *gf = static_cast<GarnetNativeFence *>(fence);
+    const uint64_t gen = [gf gmPendingGeneration];
+    if (gen > 0ull) {
+        [_cmdBuf gmAppendWaitFence:gf generation:gen];
+    }
 }
 
 - (void)endEncoding {

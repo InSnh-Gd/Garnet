@@ -88,11 +88,12 @@ enum class PixelFormat : uint32_t {
     BC6H_RGBUfloat       = 151u,
     BC7_RGBAUnorm        = 152u,
     BC7_RGBAUnorm_sRGB   = 153u,
-    Depth16Unorm         = 250u,
-    Depth32Float         = 252u,
-    Stencil8             = 253u,
+    Depth16Unorm          = 250u,
+    Depth32Float          = 252u,
+    Stencil8              = 253u,
+    Depth24Unorm_Stencil8 = 255u,
     Depth32Float_Stencil8 = 260u,
-    X32_Stencil8         = 261u,
+    X32_Stencil8          = 261u,
 };
 
 /* Metal texture types (matching MTLTextureType). */

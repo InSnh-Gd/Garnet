@@ -123,6 +123,7 @@ constexpr PixelFormatInfo kPixelFormatTable[] = {
     {PixelFormat::Depth32Float, PIPE_FORMAT_Z32_FLOAT, PIPE_FORMAT_Z32_FLOAT, 4, 1, 1, 1, false, false, true, false, {kSwX, kSw0, kSw0, kSw1}},
     {PixelFormat::Stencil8, PIPE_FORMAT_S8_UINT, PIPE_FORMAT_S8_UINT, 1, 1, 1, 1, false, false, false, true, {kSwX, kSw0, kSw0, kSw1}},
     /* Z32F+S8 allocates a 4B depth plane plus a separate 1B stencil plane in ac_compute_surface. */
+    {PixelFormat::Depth24Unorm_Stencil8, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_Z32_FLOAT, 4, 1, 1, 2, false, false, true, true, {kSwX, kSw0, kSw0, kSw1}},
     {PixelFormat::Depth32Float_Stencil8, PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, PIPE_FORMAT_Z32_FLOAT, 4, 1, 1, 2, false, false, true, true, {kSwX, kSw0, kSw0, kSw1}},
     {PixelFormat::X32_Stencil8, PIPE_FORMAT_S8_UINT, PIPE_FORMAT_S8_UINT, 1, 1, 1, 1, false, false, false, true, {kSwX, kSw0, kSw0, kSw1}},
 };

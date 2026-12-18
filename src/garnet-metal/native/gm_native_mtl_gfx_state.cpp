@@ -111,6 +111,7 @@ constexpr MtlFormatTraits kFormatTable[] = {
     {250u, 2, 1, 1, 1, false, false, true,  false, false, false, kFC_D16},
     {252u, 4, 1, 1, 1, false, false, true,  false, false, true,  kFC_D32F},
     {253u, 1, 1, 1, 1, false, false, false, true,  true,  false, kFC_S8},
+    {255u, 4, 1, 1, 2, false, false, true,  true,  false, true,  kFC_D32F_S8},
     {260u, 4, 1, 1, 2, false, false, true,  true,  false, true,  kFC_D32F_S8},
     {261u, 1, 1, 1, 1, false, false, false, true,  true,  false, kFC_D32F_S8},
 };
@@ -267,6 +268,7 @@ gm_native_gfx_format_t mtl_format_to_gfx_format(uint32_t mtl_pixel_format) {
     case 250u: return GM_NATIVE_FMT_DEPTH16_UNORM;
     case 252u: return GM_NATIVE_FMT_DEPTH32_FLOAT;
     case 253u: return GM_NATIVE_FMT_STENCIL8;
+    case 255u: return GM_NATIVE_FMT_DEPTH32F_S8; /* D24S8 backed by native GFX12 D32F_S8 */
     case 260u: return GM_NATIVE_FMT_DEPTH32F_S8;
     default:   return GM_NATIVE_FMT_INVALID;
     }

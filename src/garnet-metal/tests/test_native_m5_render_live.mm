@@ -47,6 +47,9 @@
 - (nullable id)newHeapWithDescriptor:(id)desc;
 - (nullable id)newEvent;
 - (nullable id)newSharedEvent;
+- (nullable id)newIndirectCommandBufferWithDescriptor:(id)desc maxCommandCount:(NSUInteger)maxCount options:(NSUInteger)options;
+- (nullable id)newAccelerationStructureWithDescriptor:(id)desc;
+- (nullable id)newLibraryWithSource:(NSString *)source options:(nullable id)options error:(NSError **)error;
 - (nullable id)commandBuffer;
 - (nullable id)blitCommandEncoder;
 - (nullable id)renderCommandEncoderWithDescriptor:(id)desc;
@@ -327,13 +330,14 @@ int main(int argc, char **argv) {
         }
         std::printf("IOSURFACE_AND_PRESENT ok\n");
 
-        /* 5. Fail-closed negative checks */
+        /* 5. Fail-closed negative checks (remaining unimplemented selectors) */
         const uint64_t unsup0 = [dev unsupportedSelectorCalls];
-        id h = [dev newHeapWithDescriptor:(id)[NSObject new]];
-        id e1 = [dev newEvent];
-        id e2 = [dev newSharedEvent];
+        id icb = [dev newIndirectCommandBufferWithDescriptor:(id)[NSObject new] maxCommandCount:1 options:0];
+        id as = [dev newAccelerationStructureWithDescriptor:(id)[NSObject new]];
+        NSError *srcErr = nil;
+        id srcLib = [dev newLibraryWithSource:@"kernel void k(){}" options:nil error:&srcErr];
         const uint64_t unsup1 = [dev unsupportedSelectorCalls];
-        if (h || e1 || e2 || (unsup1 - unsup0) != 3ull) {
+        if (icb || as || srcLib || (unsup1 - unsup0) != 3ull) {
             return fail("still-unsupported selectors must fail closed");
         }
         if ([dev newTextureWithDescriptor:(id)[NSObject new]] != nil) {
