@@ -57,8 +57,8 @@ Garnet maintains two long-lived branches:
 
 | Dependency | Repository and branch / tag | Role |
 | --- | --- | --- |
-| Mesa RADV Darwin | `https://github.com/InSnh-Gd/mesa.git` on `garnet-radv-darwin-v27-hardened` | Darwin Vulkan 1.4 RADV driver (`libvulkan_radeon.dylib`) and Zink OpenGL support |
-| `metal2vulkan` | `https://github.com/InSnh-Gd/metal2vulkan.git` on `garnet-v02` | External LGPL-3.0-or-later Metal AIR-to-SPIR-V translator (`libgarnetxlate.dylib`) |
+| Mesa RADV Darwin | `https://github.com/InSnh-Gd/mesa.git` on `garnet-radv-darwin-v27-v030` | Darwin Vulkan 1.4 RADV driver (`libvulkan_radeon.dylib`) and Zink OpenGL support |
+| `metal2vulkan` | `https://github.com/InSnh-Gd/metal2vulkan.git` on `garnet-v030-runtime` | External LGPL-3.0-or-later Metal AIR-to-SPIR-V translator and runtime (`libgarnet_m2vrt.dylib`) |
 | `Vulkan-Loader` | `https://github.com/KhronosGroup/Vulkan-Loader.git` (`v1.4.328`) | Native Vulkan loader |
 | `GLFW` | `https://github.com/glfw/glfw.git` (`3.4`) | Windowing helper for optional Zink OpenGL |
 
