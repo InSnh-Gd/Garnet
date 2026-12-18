@@ -849,7 +849,14 @@ MtlStatus encode_depth_stencil_state(const DepthStencilDescInput &in,
         return true;
     };
 
-    out_ds.stencil_enable = in.has_front_stencil || in.has_back_stencil;
+    auto is_stencil_face_active = [](const StencilDescInput &s) -> bool {
+        return (s.compare_func != 7ull /* Always */) ||
+               (s.fail_op != 0ull /* Keep */) ||
+               (s.depth_fail_op != 0ull /* Keep */) ||
+               (s.pass_op != 0ull /* Keep */);
+    };
+    out_ds.stencil_enable = (in.has_front_stencil && is_stencil_face_active(in.front_stencil)) ||
+                            (in.has_back_stencil && is_stencil_face_active(in.back_stencil));
     if (in.has_front_stencil) {
         if (!encode_face(in.front_stencil, out_ds.front_stencil)) {
             return MtlStatus::InvalidArgument;

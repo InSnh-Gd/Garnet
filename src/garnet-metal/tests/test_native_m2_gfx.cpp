@@ -436,12 +436,17 @@ static int test_depth_stencil_and_gfx12_workarounds() {
     gm_native_gfx_depth_target_t dt = {};
     dt.z_gpu_va = 0x0000000150000000ull;
     dt.stencil_gpu_va = 0x0000000151000000ull;
+    dt.hiz_gpu_va = 0x0000000151800000ull;
+    dt.hiz_metadata_va = 0x0000000151900000ull;
     dt.format = GM_NATIVE_FMT_DEPTH32F_S8;
     dt.width = 512u;
     dt.height = 512u;
     dt.sample_count = 1u;
+    dt.hiz_width_in_tiles = 64u;
+    dt.hiz_height_in_tiles = 64u;
     dt.z_swizzle_mode = 3u;
     dt.s_swizzle_mode = 3u;
+    dt.hiz_swizzle_mode = 3u;
     dt.hiz_enabled = true;
 
     gm_native_gfx_depth_stencil_state_t ds = {};
@@ -462,6 +467,7 @@ static int test_depth_stencil_and_gfx12_workarounds() {
         CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000152000000ull,
                                                static_cast<uint32_t>(buf.size())));
         gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+        wa.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_FULL;
         gm_native_gfx_encoder_t enc;
         gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
 
@@ -529,6 +535,7 @@ static int test_depth_stencil_and_gfx12_workarounds() {
         CHECK(gm_native_gfx_ib_chain_add_chunk(&chain, buf.data(), 0x0000000154000000ull,
                                                static_cast<uint32_t>(buf.size())));
         gm_native_gfx12_wa_config_t wa = gm_native_gfx12_default_wa_config(2680u);
+        wa.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_FULL;
         gm_native_gfx_encoder_t enc;
         gm_native_gfx_encoder_init(&enc, &chain, nullptr, &wa);
 

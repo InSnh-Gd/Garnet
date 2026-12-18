@@ -1807,6 +1807,112 @@ NativeSubmitResult NativeComputeRunner::run_sdma_copies_async(
 #endif
 }
 
+NativeSubmitResult NativeComputeRunner::run_sdma_const_fills(
+    const std::vector<NativeSdmaFillSpec> &fills,
+    uint64_t timeout_ns) {
+    NativeSubmitResult res;
+#ifndef HAVE_AMDGPU_DARWIN
+    (void)fills;
+    (void)timeout_ns;
+    res.error = "run_sdma_const_fills requires macOS build with HAVE_AMDGPU_DARWIN";
+    return res;
+#else
+    if (!initialized_) {
+        res.error = "runner is not initialized";
+        return res;
+    }
+    if (fills.empty()) {
+        res.error = "empty SDMA const fill list";
+        return res;
+    }
+
+    uint32_t ring_slot = 0u;
+    auto is_slot_complete = [this](uint64_t seq) {
+        return seqno_tag_ge(completed_seq(), seq) || seqno_tag_ge(completed_sdma_seq(), seq);
+    };
+    auto wait_slot = [this](uint64_t seq, uint64_t rem_ns) {
+        std::string werr;
+        for (uint32_t i = 0u; i < kIbRingSlots; ++i) {
+            if (impl_->ib_ring.slot_in_use(i) && impl_->ib_ring.slot_retire_seq(i) == seq) {
+                return (impl_->slot_kinds[i] == Impl::SlotKind::Sdma)
+                           ? wait_sdma_seqno(seq, rem_ns, werr)
+                           : wait_seqno(seq, rem_ns, werr);
+            }
+        }
+        return wait_sdma_seqno(seq, rem_ns, werr);
+    };
+    if (!impl_->ib_ring.acquire_with_backpressure(is_slot_complete, wait_slot, timeout_ns, ring_slot)) {
+        res.error = "SDMA IB ring exhausted (backpressure timeout)";
+        return res;
+    }
+    impl_->slot_kinds[ring_slot] = Impl::SlotKind::Sdma;
+    const uint64_t ib_slot_off = static_cast<uint64_t>(ring_slot) * kIbSlotBytes;
+    auto *ib_buf = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(ib_bo_.cpu) + ib_slot_off);
+    const uint64_t ib_slot_va = ib_bo_.gpu_va + ib_slot_off;
+    const uint32_t cap_dw = static_cast<uint32_t>(kIbSlotBytes / sizeof(uint32_t));
+    uint32_t len_dw = 0u;
+
+    /* Emit GFX12 SDMA v7.0 CONSTANT_FILL packets (5 DW each) + trailing GCR_REQ. */
+    for (const auto &f : fills) {
+        if (len_dw + GM_NATIVE_SDMA7_CONST_FILL_DWORDS + GM_NATIVE_SDMA7_GCR_REQ_DWORDS + 8u > cap_dw) {
+            impl_->ib_ring.abort(ring_slot);
+            res.error = "SDMA IB overflow";
+            return res;
+        }
+        if (!gm_native_sdma7_build_const_fill(&ib_buf[len_dw], f.dst_va, f.byte_count, f.u32_value)) {
+            impl_->ib_ring.abort(ring_slot);
+            res.error = "gm_native_sdma7_build_const_fill rejected request";
+            return res;
+        }
+        len_dw += GM_NATIVE_SDMA7_CONST_FILL_DWORDS;
+    }
+    len_dw += gm_native_sdma7_build_gcr_req(&ib_buf[len_dw]);
+    while ((len_dw & 7u) != 0u) {
+        ib_buf[len_dw++] = GM_NATIVE_SDMA7_OP_NOP;
+    }
+
+    cpu_full_fence();
+
+    struct drm_amdgpu_cs_chunk_ib ib_data = {};
+    ib_data.va_start = ib_slot_va;
+    ib_data.ib_bytes = len_dw * static_cast<uint32_t>(sizeof(uint32_t));
+    ib_data.ip_type = AMDGPU_HW_IP_DMA;
+    ib_data.ip_instance = 0u;
+    ib_data.ring = 0u;
+    ib_data.flags = 0u;
+
+    struct drm_amdgpu_cs_chunk chunk = {};
+    chunk.chunk_id = AMDGPU_CHUNK_ID_IB;
+    chunk.length_dw = sizeof(ib_data) / sizeof(uint32_t);
+    chunk.chunk_data = reinterpret_cast<uint64_t>(&ib_data);
+
+    uint64_t seqno = 0ull;
+    int r = ac_drm_cs_submit_raw2(impl_->drm_dev, impl_->ctx_id, 0u, 1u, &chunk, &seqno);
+    if (r != 0) {
+        impl_->ib_ring.abort(ring_slot);
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "SDMA const fill ac_drm_cs_submit_raw2 failed: %d", r);
+        res.error = msg;
+        return res;
+    }
+
+    impl_->ib_ring.commit(ring_slot, seqno);
+    if (!wait_sdma_seqno(seqno, timeout_ns, res.error)) {
+        return res;
+    }
+    (void)impl_->ib_ring.reclaim(is_slot_complete);
+
+    res.ok = true;
+    res.used_umq = false;
+    res.is_sdma = true;
+    res.seqno = seqno;
+    res.ib_ring_slot = ring_slot;
+    res.ib_dwords = len_dw;
+    res.dispatches_emitted = static_cast<uint32_t>(fills.size());
+    return res;
+#endif
+}
+
 bool NativeComputeRunner::compile_meta_buffer_copy(NativeCompiledKernel &out_kernel,
                                                    std::string &out_error) {
     out_kernel = {};

@@ -88,6 +88,9 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     BOOL _aliasable;
     gm::native::NativeBuffer _bo;
     BOOL _ownsBO;
+    gm::native::NativeBuffer _hizMetaBO;
+    BOOL _ownsHiZMetaBO;
+    BOOL _hizNeedsInit;
     gm::native::mtl::ValidatedTexDesc _desc;
     gm::native::mtl::LinearTexLayout _linearLayout;
     gm::native::NativeSurfaceLayout _surfaceLayout;
@@ -289,6 +292,19 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
         }
     }
     _ownsBO = YES;
+    _hizNeedsInit = YES;
+    if (_surfaceLayout.valid && _surfaceLayout.has_hiz && _surfaceLayout.hiz_size > 0u) {
+        std::lock_guard<std::mutex> runLock(core->runnerMutex);
+        if (core->runner && core->runner->is_initialized()) {
+            std::string hizErr;
+            if (core->runner->alloc_buffer_aligned(4096ull, false, 4096ull, _hizMetaBO, hizErr) &&
+                _hizMetaBO.cpu) {
+                *static_cast<uint32_t *>(_hizMetaBO.cpu) = 0u;
+                cpu_barrier_release();
+                _ownsHiZMetaBO = YES;
+            }
+        }
+    }
     _core = std::move(core);
     _device = device;
     _framebufferOnly = NO;
@@ -457,6 +473,13 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 }
 
 - (void)dealloc {
+    if (_ownsHiZMetaBO && _core) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(_hizMetaBO);
+        }
+        _ownsHiZMetaBO = NO;
+    }
     if (_parentHeap && _heapHandle != 0ull) {
         [_parentHeap gmReleaseAllocHandle:_heapHandle];
         _heapHandle = 0ull;
@@ -520,6 +543,41 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
 }
 - (BOOL)gmIsLinear { return _desc.prefer_linear ? YES : NO; }
 - (BOOL)gmHasIoSurface { return _hasIoSurface; }
+- (BOOL)gmHasHiZ {
+    if (_parentTexture) return [_parentTexture gmHasHiZ];
+    return (_surfaceLayout.valid && _surfaceLayout.has_hiz && _surfaceLayout.hiz_size > 0u &&
+            _hizMetaBO.gpu_va != 0ull) ? YES : NO;
+}
+- (uint64_t)gmHiZGpuVA {
+    if (_parentTexture) return [_parentTexture gmHiZGpuVA];
+    if (!_surfaceLayout.valid || !_surfaceLayout.has_hiz) return 0ull;
+    return _bo.gpu_va + _surfaceLayout.hiz_offset;
+}
+- (uint64_t)gmHiZMetadataVA {
+    if (_parentTexture) return [_parentTexture gmHiZMetadataVA];
+    return _hizMetaBO.gpu_va;
+}
+- (BOOL)gmHiZNeedsInit {
+    if (_parentTexture) return [_parentTexture gmHiZNeedsInit];
+    if (![self gmHasHiZ]) return NO;
+    if (_hizNeedsInit) return YES;
+    cpu_barrier_acquire();
+    return (_hizMetaBO.cpu && *static_cast<const uint32_t *>(_hizMetaBO.cpu) == 0u) ? YES : NO;
+}
+- (void)gmSetHiZValid:(BOOL)valid {
+    if (_parentTexture) {
+        [_parentTexture gmSetHiZValid:valid];
+        return;
+    }
+    if (_hizMetaBO.cpu) {
+        *static_cast<uint32_t *>(_hizMetaBO.cpu) = valid ? 1u : 0u;
+        cpu_barrier_release();
+    }
+    _hizNeedsInit = valid ? NO : YES;
+}
+- (void)gmInvalidateHiZ {
+    [self gmSetHiZValid:NO];
+}
 - (const gm::native::mtl::ValidatedTexDesc &)gmValidatedDesc { return _desc; }
 - (const gm::native::mtl::LinearTexLayout &)gmLinearLayout { return _linearLayout; }
 - (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout { return _surfaceLayout; }
@@ -660,6 +718,7 @@ static NSInteger status_code(gm::native::mtl::MtlStatus st) {
     }
     gm::native::mtl::copy_texture_region_cpu(
         [self gmCpuPointer], _linearLayout, _desc, vr, const_cast<void *>(pixelBytes), true, err);
+    [self gmInvalidateHiZ];
     cpu_barrier_release();
     if (_hasIoSurface) {
         [self gmSyncToIoSurfaceWithError:nil];
@@ -974,6 +1033,7 @@ void record_blit_buf_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                     4, [NSString stringWithFormat:@"SDMA buf->tex copy failed: %s", res.error.c_str()]);
             }
         }
+        [dst gmInvalidateHiZ];
         if ([dst gmHasIoSurface]) {
             [dst gmSyncToIoSurfaceWithError:nil];
         }
@@ -1115,6 +1175,7 @@ void record_blit_tex_to_tex(GarnetNativeCommandBuffer *cmdBuf,
                     4, [NSString stringWithFormat:@"SDMA tex->tex copy failed: %s", res.error.c_str()]);
             }
         }
+        [dst gmInvalidateHiZ];
         if ([dst gmHasIoSurface]) {
             [dst gmSyncToIoSurfaceWithError:nil];
         }

@@ -264,6 +264,14 @@ NativeSurfaceLayout::NativeSurfaceLayout(const NativeSurfaceLayout &other)
       has_stencil(other.has_stencil),
       gfx12_dcc_enabled(other.gfx12_dcc_enabled),
       dcc_max_compressed_block_size(other.dcc_max_compressed_block_size),
+      has_hiz(other.has_hiz),
+      hiz_offset(other.hiz_offset),
+      hiz_size(other.hiz_size),
+      hiz_slice_size(other.hiz_slice_size),
+      hiz_width_in_tiles(other.hiz_width_in_tiles),
+      hiz_height_in_tiles(other.hiz_height_in_tiles),
+      hiz_swizzle_mode(other.hiz_swizzle_mode),
+      hiz_alignment_log2(other.hiz_alignment_log2),
       valid(other.valid),
       storage_(std::make_unique<Storage>(*other.storage_)) {}
 
@@ -285,6 +293,14 @@ NativeSurfaceLayout &NativeSurfaceLayout::operator=(const NativeSurfaceLayout &o
     has_stencil = other.has_stencil;
     gfx12_dcc_enabled = other.gfx12_dcc_enabled;
     dcc_max_compressed_block_size = other.dcc_max_compressed_block_size;
+    has_hiz = other.has_hiz;
+    hiz_offset = other.hiz_offset;
+    hiz_size = other.hiz_size;
+    hiz_slice_size = other.hiz_slice_size;
+    hiz_width_in_tiles = other.hiz_width_in_tiles;
+    hiz_height_in_tiles = other.hiz_height_in_tiles;
+    hiz_swizzle_mode = other.hiz_swizzle_mode;
+    hiz_alignment_log2 = other.hiz_alignment_log2;
     valid = other.valid;
     storage_ = std::make_unique<Storage>(*other.storage_);
     return *this;
@@ -344,6 +360,18 @@ bool NativeSurfaceContext::init_for_gfx12_sku(bool is_navi48,
                                               uint64_t vram_bytes,
                                               uint64_t visible_vram_bytes,
                                               std::string &out_error) {
+    /* Retail Navi 44 (0x7590) and Navi 48 (0x7550) are chip_rev=1 (A1). */
+    return init_for_gfx12_sku_rev(is_navi48, 1u, num_se, num_cu,
+                                  vram_bytes, visible_vram_bytes, out_error);
+}
+
+bool NativeSurfaceContext::init_for_gfx12_sku_rev(bool is_navi48,
+                                                  uint32_t chip_rev,
+                                                  uint32_t num_se,
+                                                  uint32_t num_cu,
+                                                  uint64_t vram_bytes,
+                                                  uint64_t visible_vram_bytes,
+                                                  std::string &out_error) {
     if (num_se == 0u || num_cu == 0u || vram_bytes == 0ull) {
         out_error = "invalid GFX12 SKU geometry";
         return false;
@@ -352,6 +380,7 @@ bool NativeSurfaceContext::init_for_gfx12_sku(bool is_navi48,
     info.gfx_level = GFX12;
     info.family = is_navi48 ? CHIP_GFX1201 : CHIP_GFX1200;
     info.family_id = AMDGPU_FAMILY_GC_12_0_0;
+    info.chip_rev = chip_rev;
     info.chip_external_rev = is_navi48 ? 0x51u : 0x41u;
     info.gb_addr_config = 0x08200545u;
     info.num_se = num_se;
@@ -525,6 +554,23 @@ bool NativeSurfaceContext::compute_layout(const NativeTextureDesc &desc,
         surf->u.gfx9.gfx12_enable_dcc
             ? static_cast<uint8_t>(surf->u.gfx9.color.dcc.max_compressed_block_size & 0x3u)
             : 0u;
+    const bool surf_has_hiz =
+        (impl_->info.gfx_level == GFX12 && impl_->info.chip_rev != 0u) &&
+        fmt->is_depth &&
+        (surf->u.gfx9.zs.hiz.offset != 0ull) &&
+        (surf->u.gfx9.zs.hiz.size != 0u) &&
+        (surf->u.gfx9.zs.hiz.width_in_tiles != 0u) &&
+        (surf->u.gfx9.zs.hiz.height_in_tiles != 0u);
+    out_layout.has_hiz = surf_has_hiz;
+    if (surf_has_hiz) {
+        out_layout.hiz_offset = surf->u.gfx9.zs.hiz.offset;
+        out_layout.hiz_size = surf->u.gfx9.zs.hiz.size;
+        out_layout.hiz_slice_size = surf->u.gfx9.zs.hiz.slice_size;
+        out_layout.hiz_width_in_tiles = surf->u.gfx9.zs.hiz.width_in_tiles;
+        out_layout.hiz_height_in_tiles = surf->u.gfx9.zs.hiz.height_in_tiles;
+        out_layout.hiz_swizzle_mode = surf->u.gfx9.zs.hiz.swizzle_mode;
+        out_layout.hiz_alignment_log2 = surf->u.gfx9.zs.hiz.alignment_log2;
+    }
     out_layout.valid = true;
     return true;
 }

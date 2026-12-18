@@ -292,6 +292,16 @@ public:
                                              uint64_t timeout_ns,
                                              uint64_t &out_seq);
 
+    /* Execute GFX12 SDMA v7.0 CONSTANT_FILL (gm_native_sdma7_build_const_fill)
+     * directly on ACD_RING_SDMA (e.g. initializing HiZ surfaces to 0xFFFF0000u). */
+    struct NativeSdmaFillSpec {
+        uint64_t dst_va = 0;
+        uint64_t byte_count = 0;
+        uint32_t u32_value = 0;
+    };
+    NativeSubmitResult run_sdma_const_fills(const std::vector<NativeSdmaFillSpec> &fills,
+                                            uint64_t timeout_ns = 5000000000ull);
+
     /* Compile NativeMetal-AMD Class A zero-SPIR-V nir_builder buffer_copy meta shader
      * (6 user SGPRs: s[0:1]=src_va, s[2:3]=dst_va, s[4:5]=byte_count, ACCESS_NON_TEMPORAL). */
     bool compile_meta_buffer_copy(NativeCompiledKernel &out_kernel, std::string &out_error);

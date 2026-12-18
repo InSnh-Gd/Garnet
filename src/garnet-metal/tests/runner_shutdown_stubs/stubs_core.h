@@ -33,6 +33,7 @@ struct radeon_info {
     bool is_virtio;
     enum amd_gfx_level gfx_level;
     enum radeon_family family;
+    uint32_t chip_rev;
     uint32_t num_se;
     uint32_t max_se;
     uint32_t max_sa_per_se;

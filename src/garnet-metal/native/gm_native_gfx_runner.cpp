@@ -503,6 +503,8 @@ bool NativeGfxRunner::init(std::string &out_error) {
     preamble_cfg_.tile_steering_override = impl_->rad_info.pa_sc_tile_steering_override;
     preamble_cfg_.allow_big_page = impl_->rad_info.discardable_allows_big_page;
     preamble_cfg_.wa = gm_native_gfx12_default_wa_config(impl_->rad_info.pfp_fw_version);
+    preamble_cfg_.wa.is_chip_rev_0 =
+        (impl_->rad_info.gfx_level == GFX12 && impl_->rad_info.chip_rev == 0u);
 
     initialized_ = true;
     return true;
@@ -871,10 +873,13 @@ NativeGfxSubmitResult NativeGfxRunner::submit_async(const NativeGfxRenderPassSpe
     }
 
     gm_native_gfx12_preamble_config_t pre = preamble_cfg_;
-    pre.wa = spec.wa;
+    NativeGfxRenderPassSpec eff_spec = spec;
+    if (preamble_cfg_.wa.is_chip_rev_0)
+        eff_spec.wa.is_chip_rev_0 = true;
+    pre.wa = eff_spec.wa;
     if (pre.wa.pfp_fw_version == 0u)
         pre.wa.pfp_fw_version = preamble_cfg_.wa.pfp_fw_version;
-    if (!encode_gfx_render_pass(spec, spec.emit_preamble ? &pre : nullptr, chain, res)) {
+    if (!encode_gfx_render_pass(eff_spec, eff_spec.emit_preamble ? &pre : nullptr, chain, res)) {
         impl_->ib_ring.abort(ring_slot);
         return res;
     }

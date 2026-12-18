@@ -119,6 +119,12 @@ __attribute__((visibility("hidden")))
 - (nullable void *)gmCpuPointer;
 - (BOOL)gmIsLinear;
 - (BOOL)gmHasIoSurface;
+- (BOOL)gmHasHiZ;
+- (uint64_t)gmHiZGpuVA;
+- (uint64_t)gmHiZMetadataVA;
+- (BOOL)gmHiZNeedsInit;
+- (void)gmSetHiZValid:(BOOL)valid;
+- (void)gmInvalidateHiZ;
 - (const gm::native::mtl::ValidatedTexDesc &)gmValidatedDesc;
 - (const gm::native::mtl::LinearTexLayout &)gmLinearLayout;
 - (const gm::native::NativeSurfaceLayout &)gmSurfaceLayout;

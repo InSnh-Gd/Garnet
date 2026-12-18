@@ -212,6 +212,14 @@ struct NativeSurfaceLayout {
     bool              has_stencil     = false;
     bool              gfx12_dcc_enabled = false;
     uint8_t           dcc_max_compressed_block_size = 0; /* Mesa 27: 0=64B, 1=128B, 2=256B */
+    bool              has_hiz         = false;
+    uint64_t          hiz_offset      = 0;
+    uint32_t          hiz_size        = 0;
+    uint32_t          hiz_slice_size  = 0;
+    uint16_t          hiz_width_in_tiles  = 0;
+    uint16_t          hiz_height_in_tiles = 0;
+    uint8_t           hiz_swizzle_mode    = 0;
+    uint8_t           hiz_alignment_log2  = 0;
     bool              valid           = false;
 
     const struct radeon_surf *radeon_surface() const;
@@ -297,6 +305,13 @@ public:
                             uint64_t vram_bytes,
                             uint64_t visible_vram_bytes,
                             std::string &out_error);
+    bool init_for_gfx12_sku_rev(bool is_navi48,
+                                uint32_t chip_rev,
+                                uint32_t num_se,
+                                uint32_t num_cu,
+                                uint64_t vram_bytes,
+                                uint64_t visible_vram_bytes,
+                                std::string &out_error);
     void shutdown();
 
     bool is_initialized() const;

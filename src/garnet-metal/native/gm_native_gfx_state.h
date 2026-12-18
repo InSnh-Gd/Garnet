@@ -155,18 +155,24 @@ typedef struct gm_native_gfx_depth_stencil_state {
 } gm_native_gfx_depth_stencil_state_t;
 
 typedef struct gm_native_gfx_depth_target {
-    uint64_t               z_gpu_va;         /* 256B/64KiB aligned depth surface VA */
-    uint64_t               stencil_gpu_va;   /* Separate stencil plane VA (0 if none) */
+    uint64_t               z_gpu_va;           /* 256B/64KiB aligned depth surface VA */
+    uint64_t               stencil_gpu_va;     /* Separate stencil plane VA (0 if none) */
+    uint64_t               hiz_gpu_va;         /* GFX12 HiZ metadata surface VA (0 disables HiZ) */
+    uint64_t               hiz_metadata_va;    /* Optional 4B GPU valid flag VA for FULL_REZ COND_EXEC */
     gm_native_gfx_format_t format;
     uint32_t               width;
     uint32_t               height;
-    uint32_t               sample_count;     /* 1, 2, 4, 8 */
-    uint8_t                z_swizzle_mode;   /* 3 = SW_64KB_2D */
-    uint8_t                s_swizzle_mode;   /* 3 = SW_64KB_2D */
+    uint32_t               sample_count;       /* 1, 2, 4, 8 */
+    uint16_t               hiz_width_in_tiles; /* align(ceil(width / 8), 2) */
+    uint16_t               hiz_height_in_tiles;/* align(ceil(height / 8), 2) */
+    uint8_t                z_swizzle_mode;     /* 3 = SW_64KB_2D */
+    uint8_t                s_swizzle_mode;     /* 3 = SW_64KB_2D */
+    uint8_t                hiz_swizzle_mode;   /* From ac_surface gfx12.zs.hiz.swizzle_mode */
     uint32_t               slice_start;
     uint32_t               slice_max;
     uint32_t               max_mip;
-    bool                   hiz_enabled;      /* True if HiZ metadata surface is active */
+    bool                   hiz_enabled;        /* True if HiZ metadata surface is active */
+    bool                   hiz_is_meta_op;     /* Internal meta clear/blit keeps HiZ enabled */
     bool                   z_compress_disable;
     bool                   s_compress_disable;
 } gm_native_gfx_depth_target_t;
@@ -283,6 +289,7 @@ typedef struct gm_native_gfx_encoder {
     /* Runtime policy flags (initialized from env once in init; overridable in tests) */
     bool     enable_pairs;       /* Default true; GARNET_NATIVE_PM4_PAIRS=0 disables */
     bool     enable_shadow;      /* Default true; GARNET_NATIVE_PM4_SHADOW=0 disables */
+    bool     enable_hiz;         /* Default true; GARNET_NATIVE_HIZ=0 disables */
     int      fdcc_mode_override; /* Default -1 (Mesa 27); GARNET_FDCC_MODE overrides */
 
     /* Nested batch collector for GFX12 SET_*_REG_PAIRS (0xB8/0xBA/0xBE) compression */
@@ -296,9 +303,19 @@ typedef struct gm_native_gfx_encoder {
 
     /* Active pass tracking for GFX12 HiZ, MSAA, and VRS export workarounds */
     bool     pass_has_hiz;
+    bool     pass_hiz_info_active;
+    bool     pass_hiz_is_meta_op;
+    bool     pass_ds_state_set;
     uint32_t pass_hiz_info_base;
+    uint32_t pass_hiz_size_xy;
+    uint64_t pass_hiz_gpu_va;
+    uint64_t pass_hiz_meta_va;
+    uint32_t pass_db_shader_control;
     bool     pass_depth_enabled;
+    bool     pass_depth_write_enable;
     bool     pass_stencil_enabled;
+    bool     pass_has_stencil_plane;
+    bool     pass_late_z;
     uint32_t pass_db_render_cntl_base;
     bool     pass_pipeline_exports_vrs;
     bool     pass_dual_source_blend;
@@ -315,6 +332,8 @@ typedef struct gm_native_gfx_encoder {
     uint32_t index_type_elisions;
     uint32_t num_instances_elisions;
     uint32_t hiz_wa_overrides;
+    uint32_t cond_exec_emitted;
+    uint32_t hiz_invalidations_emitted;
     uint32_t wa_bop_emitted;
     uint32_t pairs_pkts_emitted;
     uint32_t ctx_pairs_pkts;
@@ -334,6 +353,19 @@ static inline bool gm_native_shadow_test(const uint64_t *bits, uint32_t idx) {
 
 static inline void gm_native_shadow_set(uint64_t *bits, uint32_t idx) {
     bits[idx >> 6] |= (1ull << (idx & 63u));
+}
+
+static inline void gm_native_shadow_clear(uint64_t *bits, uint32_t idx) {
+    bits[idx >> 6] &= ~(1ull << (idx & 63u));
+}
+
+static inline void gm_native_gfx_invalidate_shadow_ctx(gm_native_gfx_encoder_t *enc,
+                                                       uint32_t reg_addr) {
+    if (!enc || !gm_native_gfx12_is_ctx_reg(reg_addr))
+        return;
+    const uint32_t idx = gm_native_gfx12_ctx_reg_off(reg_addr);
+    if (idx < GM_NATIVE_SHADOW_CTX_DWORDS)
+        gm_native_shadow_clear(enc->shadow.ctx_valid, idx);
 }
 
 static inline bool gm_native_gfx_encoder_flush_space(gm_native_gfx_encoder_t *enc,
@@ -454,6 +486,7 @@ static inline void gm_native_gfx_encoder_init(gm_native_gfx_encoder_t *enc,
     enc->wa = wa ? *wa : gm_native_gfx12_default_wa_config(2680u);
     enc->enable_pairs = gm_native_pm4_pairs_enabled();
     enc->enable_shadow = gm_native_pm4_shadow_enabled();
+    enc->enable_hiz = gm_native_hiz_enabled();
     enc->fdcc_mode_override = gm_native_fdcc_mode_override();
 }
 
@@ -1115,29 +1148,125 @@ static inline bool gm_native_gfx_encoder_set_raster_state(gm_native_gfx_encoder_
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
-/* 3. Depth / Stencil Attachment & State + GFX12 HiZ Workaround */
+/* 3. Depth / Stencil Attachment & State + GFX12 HiZ FULL_REZ Workaround */
+static inline bool gm_native_gfx_emit_mode_cntl_1(gm_native_gfx_encoder_t *enc) {
+    if (!enc)
+        return false;
+    /* Mesa 27 radv_cmd_buffer.c:4954: WALK_ALIGN8_PRIM_FITS_ST = !gfx12_has_hiz. */
+    const uint32_t sc_mode1 =
+        enc->pass_has_hiz
+            ? (GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT & ~GM_NATIVE_PA_SC_MODE1_WALK_ALIGN8_PRIM_FITS_ST)
+            : GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT;
+    return gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, sc_mode1);
+}
+
 static inline bool gm_native_gfx_apply_hiz_wa_if_needed(gm_native_gfx_encoder_t *enc) {
     if (!enc || !enc->pass_has_hiz)
         return true;
 
+    /* Internal meta clear/blit ops keep HiZ enabled so HiZ stays in sync. */
+    if (enc->pass_hiz_is_meta_op) {
+        gm_native_gfx_encoder_begin_batch(enc);
+        const bool ok =
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, enc->pass_hiz_info_base) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
+                                      GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF);
+        if (ok)
+            enc->pass_hiz_info_active = true;
+        return gm_native_gfx_encoder_end_batch(enc) && ok;
+    }
+
+    const bool depth_and_stencil =
+        enc->pass_has_stencil_plane && enc->pass_depth_enabled && enc->pass_stencil_enabled;
+    const uint32_t disabled_hiz = enc->pass_hiz_info_base & ~GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE;
+
+    /*
+     * Mesa 27 GFX12 FULL_REZ path with GPU 4-byte hiz_metadata_va:
+     *   1. Flush pending batched writes so COND_EXEC dword count is exact.
+     *   2. Transiently disable HiZ (and switch EARLY_Z_THEN_LATE_Z -> EARLY_Z_THEN_RE_Z).
+     *   3. If depth+stencil are both active: invalidate hiz_metadata_va (0) on depth write.
+     *      Else: emit CP_COND_EXEC(hiz_metadata_va, block_dw) to conditionally restore HiZ
+     *      (and EARLY_Z_THEN_LATE_Z) on GPU when metadata is valid.
+     *   4. Invalidate shadow cache entries for transient/predicated registers.
+     */
+    if (enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_FULL_REZ && enc->pass_hiz_meta_va != 0ull) {
+        if (!gm_native_gfx_encoder_flush_pending(enc))
+            return false;
+
+        const bool force_rez =
+            !enc->pass_late_z &&
+            ((enc->pass_db_shader_control & GM_NATIVE_DB_SC_Z_ORDER(3u)) ==
+             GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_LATE_Z));
+        const uint32_t rez_db_sc =
+            (enc->pass_db_shader_control & ~GM_NATIVE_DB_SC_Z_ORDER(3u)) |
+            GM_NATIVE_DB_SC_Z_ORDER(GM_NATIVE_DB_SC_Z_ORDER_EARLY_Z_THEN_RE_Z);
+        const uint32_t block_dw = force_rez ? 6u : 3u;
+
+        if (!gm_native_gfx_ib_reserve(enc->chain, block_dw))
+            return false;
+        if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, disabled_hiz))
+            return false;
+        if (force_rez &&
+            !gm_native_gfx_emit_set_ctx_reg(enc->chain, GM_NATIVE_R_02806C_DB_SHADER_CONTROL, rez_db_sc)) {
+            return false;
+        }
+        enc->ctx_reg_writes += force_rez ? 2u : 1u;
+
+        if (depth_and_stencil) {
+            enc->hiz_wa_overrides++;
+            enc->pass_hiz_info_active = false;
+            if (enc->pass_depth_write_enable) {
+                if (!gm_native_gfx_emit_write_data_u32(enc->chain,
+                                                       GM_NATIVE_WRITE_DATA_ENGINE_PFP,
+                                                       enc->pass_hiz_meta_va, 0u)) {
+                    return false;
+                }
+                enc->hiz_invalidations_emitted++;
+            }
+        } else {
+            if (!gm_native_gfx_emit_cond_exec(enc->chain, enc->pass_hiz_meta_va, block_dw))
+                return false;
+            if (!gm_native_gfx_emit_set_ctx_reg(enc->chain, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO,
+                                                enc->pass_hiz_info_base)) {
+                return false;
+            }
+            if (force_rez &&
+                !gm_native_gfx_emit_set_ctx_reg(enc->chain, GM_NATIVE_R_02806C_DB_SHADER_CONTROL,
+                                                enc->pass_db_shader_control)) {
+                return false;
+            }
+            enc->cond_exec_emitted++;
+            enc->pass_hiz_info_active = true;
+        }
+
+        gm_native_gfx_invalidate_shadow_ctx(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO);
+        if (force_rez)
+            gm_native_gfx_invalidate_shadow_ctx(enc, GM_NATIVE_R_02806C_DB_SHADER_CONTROL);
+        return !enc->chain->overflowed;
+    }
+
     gm_native_gfx_encoder_begin_batch(enc);
     bool ok = true;
-    if (enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_FULL &&
-        enc->pass_depth_enabled && enc->pass_stencil_enabled) {
+    if ((enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_FULL ||
+         enc->wa.hiz_wa == GM_NATIVE_GFX12_HIZ_WA_FULL_REZ) &&
+        depth_and_stencil) {
         /*
          * GFX12 full HiZ workaround: conservatively disable HiZ surface when
          * both depth and stencil are simultaneously enabled on a HiZ target.
          */
-        const uint32_t disabled_hiz = enc->pass_hiz_info_base & ~GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE;
         ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, disabled_hiz) &&
              gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
                                        GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_DISABLE);
-        if (ok)
+        if (ok) {
             enc->hiz_wa_overrides++;
+            enc->pass_hiz_info_active = false;
+        }
     } else {
         ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, enc->pass_hiz_info_base) &&
              gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
                                        GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF);
+        if (ok)
+            enc->pass_hiz_info_active = true;
     }
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
@@ -1150,14 +1279,22 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
     if (!dt || dt->format == GM_NATIVE_FMT_INVALID ||
         (dt->z_gpu_va == 0ull && dt->stencil_gpu_va == 0ull)) {
         enc->pass_has_hiz = false;
+        enc->pass_has_stencil_plane = false;
+        enc->pass_hiz_info_active = false;
+        enc->pass_hiz_is_meta_op = false;
         enc->pass_hiz_info_base = 0u;
+        enc->pass_hiz_size_xy = 0u;
+        enc->pass_hiz_gpu_va = 0ull;
+        enc->pass_hiz_meta_va = 0ull;
         gm_native_gfx_encoder_begin_batch(enc);
         const uint32_t inv[2] = { 0u, GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE };
         const bool ok =
             gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2,
                                       GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1) &&
             gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028018_DB_Z_INFO, inv, 2u) &&
-            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u);
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u) &&
+            gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B98_PA_SC_HIS_INFO, 0u) &&
+            gm_native_gfx_emit_mode_cntl_1(enc);
         return gm_native_gfx_encoder_end_batch(enc) && ok;
     }
 
@@ -1191,18 +1328,38 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         return false;
     }
 
-    const uint32_t samples_log2 = gm_native_gfx_encode_samples_log2(dt->sample_count);
-    uint32_t z_info = GM_NATIVE_DB_Z_INFO_FORMAT(z_fmt) |
-                      GM_NATIVE_DB_Z_INFO_NUM_SAMPLES(samples_log2) |
-                      GM_NATIVE_DB_Z_INFO_SW_MODE(dt->z_swizzle_mode) |
-                      GM_NATIVE_DB_Z_INFO_MAXMIP(dt->max_mip);
-    if (dt->hiz_enabled && z_fmt != GM_NATIVE_DB_Z_FMT_INVALID)
-        z_info |= GM_NATIVE_DB_Z_INFO_TILE_SURFACE_EN;
+    /* Validate HiZ surface & apply hardware guards (GARNET_NATIVE_HIZ=0, chip_rev==0). */
+    const bool want_hiz = dt->hiz_enabled && enc->enable_hiz && !enc->wa.is_chip_rev_0 &&
+                          (z_fmt != GM_NATIVE_DB_Z_FMT_INVALID);
+    bool use_hiz = false;
+    if (want_hiz && dt->hiz_gpu_va != 0ull) {
+        if (!gm_native_va_is_canonical_48(dt->hiz_gpu_va) || (dt->hiz_gpu_va & 0xFFull) != 0ull)
+            return false; /* PA_SC_HIZ_BASE encodes 256-byte units */
+        if (dt->hiz_swizzle_mode >= 3u && (dt->hiz_gpu_va & 0xFFFFull) != 0ull)
+            return false; /* SW_64KB_2D HiZ requires 64 KiB alignment */
+        if (dt->hiz_metadata_va != 0ull &&
+            (!gm_native_va_is_canonical_48(dt->hiz_metadata_va) || (dt->hiz_metadata_va & 3ull) != 0ull)) {
+            return false; /* COND_EXEC / WRITE_DATA require 4B-aligned canonical VA */
+        }
+        if (dt->hiz_width_in_tiles == 0u || dt->hiz_height_in_tiles == 0u ||
+            dt->hiz_width_in_tiles > 8192u || dt->hiz_height_in_tiles > 8192u) {
+            return false;
+        }
+        use_hiz = true;
+    }
 
-    uint32_t s_info = GM_NATIVE_DB_STENCIL_INFO_FORMAT(s_fmt) |
-                      GM_NATIVE_DB_STENCIL_INFO_SW_MODE(dt->s_swizzle_mode);
-    if (!dt->hiz_enabled)
-        s_info |= GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE;
+    const uint32_t samples_log2 = gm_native_gfx_encode_samples_log2(dt->sample_count);
+    /* Mesa 27 ac_descriptors.c:1239-1262: GFX12 does NOT set DB_Z_INFO.TILE_SURFACE_ENABLE
+     * (that is HTILE on GFX9-11/13); GFX12 uses separate PA_SC_HIZ_INFO.SURFACE_ENABLE. */
+    const uint32_t z_info = GM_NATIVE_DB_Z_INFO_FORMAT(z_fmt) |
+                            GM_NATIVE_DB_Z_INFO_NUM_SAMPLES(samples_log2) |
+                            GM_NATIVE_DB_Z_INFO_SW_MODE(dt->z_swizzle_mode) |
+                            GM_NATIVE_DB_Z_INFO_MAXMIP(dt->max_mip);
+
+    /* Mesa 27 ac_descriptors.c:1252: GFX12 disables HiS unconditionally. */
+    const uint32_t s_info = GM_NATIVE_DB_STENCIL_INFO_FORMAT(s_fmt) |
+                            GM_NATIVE_DB_STENCIL_INFO_SW_MODE(dt->s_swizzle_mode) |
+                            GM_NATIVE_DB_STENCIL_INFO_TILE_DISABLE;
 
     uint32_t render_cntl = 0u;
     if (dt->z_compress_disable)
@@ -1253,14 +1410,43 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         return false;
     }
 
-    enc->pass_has_hiz = dt->hiz_enabled && (z_fmt != GM_NATIVE_DB_Z_FMT_INVALID);
-    enc->pass_hiz_info_base = enc->pass_has_hiz
+    enc->pass_has_hiz = use_hiz;
+    enc->pass_has_stencil_plane = (s_fmt != GM_NATIVE_DB_STENCIL_FMT_INVALID);
+    enc->pass_hiz_is_meta_op = use_hiz && dt->hiz_is_meta_op;
+    enc->pass_hiz_gpu_va = use_hiz ? dt->hiz_gpu_va : 0ull;
+    enc->pass_hiz_meta_va = use_hiz ? dt->hiz_metadata_va : 0ull;
+    enc->pass_hiz_size_xy = use_hiz
+                                ? GM_NATIVE_PA_SC_HIZ_SIZE_XY(dt->hiz_width_in_tiles,
+                                                              dt->hiz_height_in_tiles)
+                                : 0u;
+    /* Mesa 27 ac_descriptors.c:1259: PA_SC_HIZ_INFO.FORMAT MUST be 0 (UNORM16) even for Z32F! */
+    enc->pass_hiz_info_base = use_hiz
                                   ? (GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE |
-                                     ((z_fmt == GM_NATIVE_DB_Z_FMT_32_FLOAT) ? GM_NATIVE_PA_SC_HIZ_FORMAT_Z32F : 0u) |
-                                     GM_NATIVE_PA_SC_HIZ_SW_MODE(dt->z_swizzle_mode))
+                                     GM_NATIVE_PA_SC_HIZ_FORMAT(GM_NATIVE_PA_SC_HIZ_FORMAT_UNORM16) |
+                                     GM_NATIVE_PA_SC_HIZ_SW_MODE(dt->hiz_swizzle_mode))
                                   : 0u;
+    enc->pass_hiz_info_active = use_hiz;
 
-    const bool ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    bool ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B98_PA_SC_HIS_INFO, 0u) &&
+              gm_native_gfx_emit_mode_cntl_1(enc);
+    if (ok && use_hiz) {
+        const uint32_t hiz_regs[3] = {
+            (uint32_t)((dt->hiz_gpu_va >> 8) & 0xFFFFFFFFu),
+            (uint32_t)((dt->hiz_gpu_va >> 40) & GM_NATIVE_PA_SC_HIZ_BASE_EXT_MASK),
+            enc->pass_hiz_size_xy,
+        };
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, enc->pass_hiz_info_base) &&
+             gm_native_gfx_set_ctx_reg_seq(enc, GM_NATIVE_R_028B9C_PA_SC_HIZ_BASE, hiz_regs, 3u);
+    } else if (ok) {
+        ok = gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028B94_PA_SC_HIZ_INFO, 0u) &&
+             gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE,
+                                       GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF);
+    }
+
+    if (ok && use_hiz && (enc->pass_ds_state_set || enc->wa.hiz_wa != GM_NATIVE_GFX12_HIZ_WA_FULL_REZ ||
+                          enc->pass_hiz_meta_va == 0ull)) {
+        ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
+    }
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }
 
@@ -1345,8 +1531,12 @@ static inline bool gm_native_gfx_encoder_set_depth_stencil_state(
         return false;
     }
 
+    enc->pass_ds_state_set = true;
+    enc->pass_db_shader_control = db_shader_cntl;
     enc->pass_depth_enabled = ds->depth_test_enable || ds->depth_write_enable;
+    enc->pass_depth_write_enable = ds->depth_write_enable;
     enc->pass_stencil_enabled = ds->stencil_enable;
+    enc->pass_late_z = ds->ps_exports_depth;
     ok = gm_native_gfx_apply_hiz_wa_if_needed(enc);
     return gm_native_gfx_encoder_end_batch(enc) && ok;
 }

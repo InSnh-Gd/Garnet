@@ -1504,12 +1504,38 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             return nil;
         }
 
-        /* Grab GFX12 family under runnerMutex before taking gfxMutex. */
+        /* Grab GFX12 family & chip_rev under runnerMutex before taking gfxMutex,
+         * and initialize GFX12 HiZ surface (0xFFFF0000u) via SDMA7 when dirty. */
         enum radeon_family gfxFamily = CHIP_GFX1200;
+        bool isChipRev0 = false;
+        const bool envHizEnabled = gm_native_hiz_enabled();
+        bool hizInitAllowed = false;
         {
             std::lock_guard<std::mutex> runLock(core->runnerMutex);
             if (core->runner && core->runner->radeon_info()) {
-                gfxFamily = core->runner->radeon_info()->family;
+                const auto *ri = core->runner->radeon_info();
+                gfxFamily = ri->family;
+                isChipRev0 = (ri->gfx_level == GFX12 && ri->chip_rev == 0u);
+            }
+            hizInitAllowed = envHizEnabled && !isChipRev0 && effDepthTex != nil &&
+                             [effDepthTex gmHasHiZ] &&
+                             effDepthTex.pixelFormat != MTLPixelFormatStencil8;
+            if (hizInitAllowed && [effDepthTex gmHiZNeedsInit]) {
+                const auto &dsl = [effDepthTex gmSurfaceLayout];
+                const uint64_t hizVA = [effDepthTex gmHiZGpuVA];
+                if (core->runner && dsl.hiz_size > 0u && hizVA != 0ull) {
+                    const auto fres = core->runner->run_sdma_const_fills(
+                        {{hizVA, dsl.hiz_size, GM_NATIVE_GFX12_HIZ_INITIAL_VALUE}});
+                    if (!fres.ok) {
+                        return gm::native::mtl::make_native_objc_error(
+                            4, [NSString stringWithFormat:@"GFX12 HiZ SDMA clear failed: %s",
+                                                          fres.error.c_str()]);
+                    }
+                    [effDepthTex gmSetHiZValid:YES];
+                }
+            } else if (!hizInitAllowed && effDepthTex != nil &&
+                       (needGpuDepthClear || !draws.empty())) {
+                [effDepthTex gmInvalidateHiZ];
             }
         }
 
@@ -1568,9 +1594,21 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             zt.sample_count = targetSamples;
             zt.z_swizzle_mode = sl.valid ? sl.swizzle_mode : 3u;
             zt.s_swizzle_mode = (sl.valid && sl.has_stencil) ? sl.stencil_swizzle_mode : zt.z_swizzle_mode;
-            zt.hiz_enabled = false;
-            zt.z_compress_disable = !zt.hiz_enabled;
-            zt.s_compress_disable = !zt.hiz_enabled;
+            const bool useHiZ = hizInitAllowed && sl.valid && sl.has_hiz &&
+                                [dt gmHasHiZ] && ([dt gmHiZMetadataVA] != 0ull) &&
+                                (dfmt != GM_NATIVE_FMT_STENCIL8);
+            zt.hiz_enabled = useHiZ;
+            if (useHiZ) {
+                zt.hiz_gpu_va = [dt gmHiZGpuVA];
+                zt.hiz_metadata_va = [dt gmHiZMetadataVA];
+                zt.hiz_width_in_tiles = sl.hiz_width_in_tiles;
+                zt.hiz_height_in_tiles = sl.hiz_height_in_tiles;
+                zt.hiz_swizzle_mode = sl.hiz_swizzle_mode;
+            }
+            /* GFX12 HiZ is a separate surface from Z; keep inline Z/S compress disabled
+             * so depth-sampling textures read clean uncompressed Z values directly. */
+            zt.z_compress_disable = true;
+            zt.s_compress_disable = true;
             return zt;
         };
 
@@ -1646,6 +1684,7 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             if (needGpuDepthClear && effDepthTex) {
                 cspec.has_depth_target = true;
                 cspec.depth_target = buildDepthTarget(effDepthTex);
+                cspec.depth_target.hiz_is_meta_op = cspec.depth_target.hiz_enabled;
             }
 
             gm::native::NativeGfxDrawCall cdraw;

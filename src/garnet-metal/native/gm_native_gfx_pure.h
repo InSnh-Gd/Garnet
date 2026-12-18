@@ -35,6 +35,7 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_SET_BASE                   0x11u
 #define GM_NATIVE_PM4_OP_CLEAR_STATE                0x12u
 #define GM_NATIVE_PM4_OP_INDEX_BUFFER_SIZE          0x13u
+#define GM_NATIVE_PM4_OP_COND_EXEC                  0x22u
 #define GM_NATIVE_PM4_OP_DRAW_INDIRECT              0x24u
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_INDIRECT        0x25u
 #define GM_NATIVE_PM4_OP_INDEX_BASE                 0x26u
@@ -43,6 +44,7 @@ extern "C" {
 #define GM_NATIVE_PM4_OP_INDEX_TYPE                 0x2Au
 #define GM_NATIVE_PM4_OP_DRAW_INDEX_AUTO            0x2Du
 #define GM_NATIVE_PM4_OP_NUM_INSTANCES              0x2Fu
+#define GM_NATIVE_PM4_OP_WRITE_DATA                 0x37u
 #define GM_NATIVE_PM4_OP_INDIRECT_BUFFER            0x3Fu
 #define GM_NATIVE_PM4_OP_PFP_SYNC_ME                0x42u
 #define GM_NATIVE_PM4_OP_SET_CONTEXT_REG            0x69u
@@ -263,6 +265,12 @@ extern "C" {
 #define GM_NATIVE_R_028B50_VGT_TESS_DISTRIBUTION       0x00028B50u
 #define GM_NATIVE_R_028B94_PA_SC_HIZ_INFO              0x00028B94u
 #define GM_NATIVE_R_028B98_PA_SC_HIS_INFO              0x00028B98u
+#define GM_NATIVE_R_028B9C_PA_SC_HIZ_BASE              0x00028B9Cu
+#define GM_NATIVE_R_028BA0_PA_SC_HIZ_BASE_EXT          0x00028BA0u
+#define GM_NATIVE_R_028BA4_PA_SC_HIZ_SIZE_XY           0x00028BA4u
+#define GM_NATIVE_R_028BA8_PA_SC_HIS_BASE              0x00028BA8u
+#define GM_NATIVE_R_028BAC_PA_SC_HIS_BASE_EXT          0x00028BACu
+#define GM_NATIVE_R_028BB0_PA_SC_HIS_SIZE_XY           0x00028BB0u
 #define GM_NATIVE_R_028BBC_PA_SC_HISZ_CONTROL          0x00028BBCu
 #define GM_NATIVE_R_028BC0_PA_SC_HISZ_RENDER_OVERRIDE  0x00028BC0u
 #define GM_NATIVE_R_028BDC_PA_SC_LINE_CNTL             0x00028BDCu
@@ -477,13 +485,32 @@ extern "C" {
 #define GM_NATIVE_DB_A2M_OFFSET3(v)                    (((v) & 0x3u) << 14)
 #define GM_NATIVE_DB_A2M_OFFSET_ROUND                  (1u << 16)
 
-/* PA_SC_HIZ_INFO (0x028B94) & PA_SC_HISZ_RENDER_OVERRIDE (0x028BC0) */
+/* PA_SC_HIZ_INFO (0x028B94), PA_SC_HIZ_SIZE_XY (0x028BA4) & PA_SC_HISZ_RENDER_OVERRIDE (0x028BC0) */
 #define GM_NATIVE_PA_SC_HIZ_SURFACE_ENABLE             (1u << 0)
+#define GM_NATIVE_PA_SC_HIZ_FORMAT_UNORM16             0u /* Mesa 27 GFX12: ALWAYS 0 even for Z32F */
+#define GM_NATIVE_PA_SC_HIZ_FORMAT(f)                  (((f) & 0x1u) << 1)
+/* Deprecated alias kept only for source compatibility; NEVER set on GFX12. */
 #define GM_NATIVE_PA_SC_HIZ_FORMAT_Z32F                (1u << 1)
 #define GM_NATIVE_PA_SC_HIZ_SW_MODE(m)                 (((m) & 0x7u) << 2)
+#define GM_NATIVE_PA_SC_HIZ_DST_OUTSIDE_0_TO_1         (1u << 25)
+#define GM_NATIVE_PA_SC_HIZ_SIZE_XY(w_tiles, h_tiles)  \
+    ((((w_tiles) - 1u) & 0x1FFFu) | ((((h_tiles) - 1u) & 0x1FFFu) << 16))
+#define GM_NATIVE_PA_SC_HIZ_BASE_EXT_MASK              0xFFu
+/* GFX12 HiZ initial clear value: zmin = 0x0000 (low16), zmax = 0xFFFF (high16). */
+#define GM_NATIVE_GFX12_HIZ_INITIAL_VALUE              0xFFFF0000u
 #define GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_OFF             0u
 #define GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_ENABLE          1u
 #define GM_NATIVE_PA_SC_HISZ_FORCE_HIZ_DISABLE         2u
+
+/* WRITE_DATA (0x37) control word bitfields (verified against cp_pm4_table_data_gfx12.json) */
+#define GM_NATIVE_WRITE_DATA_DST_SEL(s)                (((s) & 0xFu) << 8)
+#define GM_NATIVE_WRITE_DATA_DST_MMREG                 0u
+#define GM_NATIVE_WRITE_DATA_DST_TC_L2                 2u
+#define GM_NATIVE_WRITE_DATA_DST_MEMORY                5u
+#define GM_NATIVE_WRITE_DATA_WR_CONFIRM                (1u << 20)
+#define GM_NATIVE_WRITE_DATA_ENGINE_SEL(e)             (((e) & 0x3u) << 30)
+#define GM_NATIVE_WRITE_DATA_ENGINE_ME                 0u
+#define GM_NATIVE_WRITE_DATA_ENGINE_PFP                1u
 
 /* CB_COLOR0_INFO (0x028EC0) */
 #define GM_NATIVE_CB_FMT_INVALID                       0u
@@ -600,6 +627,7 @@ extern "C" {
 #define GM_NATIVE_PA_SC_MODE0_MSAA_EN                  (1u << 0)
 #define GM_NATIVE_PA_SC_MODE0_VPORT_SCISSOR_EN         (1u << 1)
 #define GM_NATIVE_PA_SC_MODE0_ALT_RBS_PER_TILE         (1u << 5)
+#define GM_NATIVE_PA_SC_MODE1_WALK_ALIGN8_PRIM_FITS_ST (1u << 2)
 #define GM_NATIVE_PA_SC_MODE1_GFX12_DEFAULT \
     ((1u << 2) | (1u << 3) | (3u << 4) | (1u << 7) | (1u << 8) | \
      (1u << 17) | (1u << 25) | (1u << 26))
@@ -697,6 +725,11 @@ static inline bool gm_native_pm4_pairs_enabled(void) {
 
 static inline bool gm_native_pm4_shadow_enabled(void) {
     const char *env = getenv("GARNET_NATIVE_PM4_SHADOW");
+    return !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static inline bool gm_native_hiz_enabled(void) {
+    const char *env = getenv("GARNET_NATIVE_HIZ");
     return !(env && env[0] == '0' && env[1] == '\0');
 }
 
@@ -830,19 +863,22 @@ static inline bool gm_native_gfx_derive_ge_rings(const gm_native_gpu_profile_t *
 typedef enum gm_native_gfx12_hiz_wa_mode {
     GM_NATIVE_GFX12_HIZ_WA_DISABLED = 0,
     GM_NATIVE_GFX12_HIZ_WA_PARTIAL  = 1, /* UPDATE_DB_SUMMARIZER_TIMEOUT + BOP after draws */
-    GM_NATIVE_GFX12_HIZ_WA_FULL     = 2, /* Default: conservatively disable HiZ on Z+S conflict */
+    GM_NATIVE_GFX12_HIZ_WA_FULL     = 2, /* Conservatively disable HiZ on Z+S conflict */
+    GM_NATIVE_GFX12_HIZ_WA_FULL_REZ = 3, /* Default: FULL + force EARLY_Z_THEN_RE_Z + COND_EXEC */
 } gm_native_gfx12_hiz_wa_mode_t;
 
 typedef struct gm_native_gfx12_wa_config {
     gm_native_gfx12_hiz_wa_mode_t hiz_wa;
-    bool                          has_vrs_export_bug; /* True on all GFX12 silicon */
-    uint32_t                      pfp_fw_version;     /* >= 2680 supports UPDATE_DB_SUMMARIZER_TIMEOUT */
+    bool                          has_vrs_export_bug;  /* True on all GFX12 silicon */
+    bool                          is_chip_rev_0;       /* True on GFX12 A0 (disables HiZ per Mesa 27) */
+    uint32_t                      pfp_fw_version;      /* >= 2680 supports UPDATE_DB_SUMMARIZER_TIMEOUT */
 } gm_native_gfx12_wa_config_t;
 
 static inline gm_native_gfx12_wa_config_t gm_native_gfx12_default_wa_config(uint32_t pfp_fw_version) {
     gm_native_gfx12_wa_config_t cfg;
-    cfg.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_FULL;
+    cfg.hiz_wa = GM_NATIVE_GFX12_HIZ_WA_FULL_REZ;
     cfg.has_vrs_export_bug = true;
+    cfg.is_chip_rev_0 = false;
     cfg.pfp_fw_version = pfp_fw_version;
     return cfg;
 }
@@ -1289,6 +1325,53 @@ static inline bool gm_native_gfx_emit_event_write(gm_native_gfx_ib_chain_t *chai
         return false;
     gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_EVENT_WRITE, 0u));
     gm_native_gfx_ib_emit_dw(chain, GM_NATIVE_EVENT_WORD(event_type, event_index));
+    return !chain->overflowed;
+}
+
+/*
+ * GFX12 PKT3_COND_EXEC (0x22) - matches Mesa 27 ac_emit_cp_cond_exec:
+ * If *(uint32_t *)cond_va != 0, execute the next `exec_count_dw` dwords; otherwise skip them.
+ * Reserves (5 + exec_count_dw) together so packet + guarded body never split across IB chunks.
+ */
+static inline bool gm_native_gfx_emit_cond_exec(gm_native_gfx_ib_chain_t *chain,
+                                                uint64_t cond_va,
+                                                uint32_t exec_count_dw) {
+    if (!chain || cond_va == 0ull || !gm_native_va_is_canonical_48(cond_va) ||
+        (cond_va & 3ull) != 0ull || exec_count_dw > 0x3FFFu) {
+        return false;
+    }
+    if (!gm_native_gfx_ib_reserve(chain, 5u + exec_count_dw))
+        return false;
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_COND_EXEC, 3u));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(cond_va & 0xFFFFFFFCull));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(cond_va >> 32));
+    gm_native_gfx_ib_emit_dw(chain, 0u);
+    gm_native_gfx_ib_emit_dw(chain, exec_count_dw & 0x3FFFu);
+    return !chain->overflowed;
+}
+
+/*
+ * GFX12 PKT3_WRITE_DATA (0x37) - matches Mesa 27 ac_emit_cp_write_data_imm:
+ * Writes a single 32-bit value to 4-byte-aligned GPU memory with WR_CONFIRM.
+ */
+static inline bool gm_native_gfx_emit_write_data_u32(gm_native_gfx_ib_chain_t *chain,
+                                                     uint32_t engine_sel,
+                                                     uint64_t dst_va,
+                                                     uint32_t value) {
+    if (!chain || dst_va == 0ull || !gm_native_va_is_canonical_48(dst_va) ||
+        (dst_va & 3ull) != 0ull || engine_sel > 1u) {
+        return false;
+    }
+    if (!gm_native_gfx_ib_reserve(chain, 5u))
+        return false;
+    const uint32_t ctrl = GM_NATIVE_WRITE_DATA_DST_SEL(GM_NATIVE_WRITE_DATA_DST_MEMORY) |
+                          GM_NATIVE_WRITE_DATA_WR_CONFIRM |
+                          GM_NATIVE_WRITE_DATA_ENGINE_SEL(engine_sel);
+    gm_native_gfx_ib_emit_dw(chain, gm_native_pm4_pkt3_gfx(GM_NATIVE_PM4_OP_WRITE_DATA, 3u));
+    gm_native_gfx_ib_emit_dw(chain, ctrl);
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_va & 0xFFFFFFFCull));
+    gm_native_gfx_ib_emit_dw(chain, (uint32_t)(dst_va >> 32));
+    gm_native_gfx_ib_emit_dw(chain, value);
     return !chain->overflowed;
 }
 
@@ -1864,6 +1947,12 @@ typedef struct gm_native_gfx_ib_oracle {
     uint32_t acquire_host_pkts;
     uint32_t indirect_chain_pkts;
     uint32_t db_summ_timeout_pkts;
+    uint32_t cond_exec_pkts;
+    uint32_t last_cond_exec_count;
+    uint64_t last_cond_exec_va;
+    uint32_t write_data_pkts;
+    uint32_t last_write_data_val;
+    uint64_t last_write_data_va;
     uint32_t last_num_instances;
 } gm_native_gfx_ib_oracle_t;
 
@@ -2109,6 +2198,24 @@ static inline bool gm_native_oracle_parse_chunk(gm_native_gfx_ib_oracle_t *o,
             break;
         case GM_NATIVE_PM4_OP_UPDATE_DB_SUMM_TIMEOUT:
             o->db_summ_timeout_pkts++;
+            break;
+        case GM_NATIVE_PM4_OP_COND_EXEC:
+            if (payload_dw != 4u || (p[0] & 3u) != 0u || (i + 1u + payload_dw + (p[3] & 0x3FFFu) > len_dw)) {
+                o->malformed_packets++;
+                return false;
+            }
+            o->cond_exec_pkts++;
+            o->last_cond_exec_va = (uint64_t)p[0] | ((uint64_t)p[1] << 32);
+            o->last_cond_exec_count = p[3] & 0x3FFFu;
+            break;
+        case GM_NATIVE_PM4_OP_WRITE_DATA:
+            if (payload_dw < 4u) {
+                o->malformed_packets++;
+                return false;
+            }
+            o->write_data_pkts++;
+            o->last_write_data_va = (uint64_t)(p[1] & ~3u) | ((uint64_t)p[2] << 32);
+            o->last_write_data_val = p[3];
             break;
         case GM_NATIVE_PM4_OP_INDIRECT_BUFFER:
             if (payload_dw == 3u) {
