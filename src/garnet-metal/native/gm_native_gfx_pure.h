@@ -1265,6 +1265,17 @@ static inline bool gm_native_gfx_emit_preamble(gm_native_gfx_ib_chain_t *chain,
         return false;
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C40_PA_SC_BINNER_TIMEOUT, 0x800u))
         return false;
+    const uint32_t aa_mask_all[2] = { 0xFFFFFFFFu, 0xFFFFFFFFu };
+    if (!gm_native_gfx_emit_set_ctx_reg_seq(chain, GM_NATIVE_R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, aa_mask_all, 2u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BE0_PA_SC_AA_CONFIG, 0u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028BE4_PA_SU_VTX_CNTL, 5u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028078_DB_EQAA, 0x00020000u))
+        return false;
+    if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028A4C_PA_SC_MODE_CNTL_1, (1u << 25)))
+        return false;
     /* PA_SC_BINNER_CNTL_1: MAX_ALLOC_COUNT=254, MAX_PRIM_PER_BATCH=511 */
     if (!gm_native_gfx_emit_set_ctx_reg(chain, GM_NATIVE_R_028C48_PA_SC_BINNER_CNTL_1,
                                         (254u) | (511u << 8)))

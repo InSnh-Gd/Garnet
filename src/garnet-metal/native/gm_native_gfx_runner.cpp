@@ -297,7 +297,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
     if (initialized_)
         return true;
 
-    int r = ac_drm_device_initialize(-1, &impl_->drm_major, &impl_->drm_minor, &impl_->drm_dev);
+    int r = ac_drm_device_initialize(-1, false, &impl_->drm_major, &impl_->drm_minor, &impl_->drm_dev);
     if (r != 0 || !impl_->drm_dev) {
         char msg[128];
         std::snprintf(msg, sizeof(msg), "ac_drm_device_initialize failed: %d", r);
@@ -305,7 +305,10 @@ bool NativeGfxRunner::init(std::string &out_error) {
         return false;
     }
 
-    if (ac_query_gpu_info(-1, impl_->drm_dev, &impl_->rad_info, false) != AC_QUERY_GPU_INFO_SUCCESS) {
+    impl_->rad_info = {};
+    impl_->rad_info.drm_major = impl_->drm_major;
+    impl_->rad_info.drm_minor = impl_->drm_minor;
+    if (!ac_query_gpu_info(-1, impl_->drm_dev, &impl_->rad_info, false, false)) {
         out_error = "ac_query_gpu_info failed";
         shutdown();
         return false;
@@ -324,7 +327,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
         return false;
     }
 
-    marketing_name_ = impl_->rad_info.marketing_name ? impl_->rad_info.marketing_name : "AMD RDNA 4";
+    marketing_name_ = impl_->rad_info.marketing_name[0] ? impl_->rad_info.marketing_name : "AMD RDNA 4";
     impl_->bar_info = classify_bar_from_radeon_info(&impl_->rad_info);
 
     r = ac_drm_cs_ctx_create2(impl_->drm_dev, AMDGPU_CTX_PRIORITY_NORMAL, &impl_->ctx_id);
@@ -350,9 +353,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
         return false;
     }
 
-    if (struct acd_kext *kext = ac_drm_darwin_get_kext(impl_->drm_dev)) {
-        impl_->timeline_ops = make_darwin_timeline_backend(kext);
-    }
+    /* Timeline wait/signal deps are forwarded directly to ac_drm_darwin_submit_pm4_timeline. */
 
     /* Allocate zero-page sentinel BO, border color table BO, and GE attribute/pos/prim ring BO. */
     bool reused = false;
@@ -386,7 +387,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
         shutdown();
         return false;
     }
-    if (ring_offsets_bo_.cpu_ptr != nullptr) {
+    if (ring_offsets_bo_.cpu != nullptr) {
         uint32_t attr_desc[4] = {};
         ac_build_attr_ring_descriptor(GFX12,
                                       impl_->rad_info.compiler_info.has_desc_resource_level,
@@ -394,7 +395,7 @@ bool NativeGfxRunner::init(std::string &out_error) {
                                       ge_rings_.total_ring_bytes,
                                       0u,
                                       attr_desc);
-        std::memcpy(ring_offsets_bo_.cpu_ptr, attr_desc, sizeof(attr_desc));
+        std::memcpy(ring_offsets_bo_.cpu, attr_desc, sizeof(attr_desc));
         cpu_full_fence();
     }
 
@@ -553,7 +554,7 @@ bool NativeGfxRunner::alloc_surface(const NativeTextureDesc &desc,
         out_error = "NativeGfxRunner is not initialized";
         return false;
     }
-    if (!impl_->surface_ctx.compute_surface_layout(desc, out_surf.layout, out_error))
+    if (!impl_->surface_ctx.compute_layout(desc, out_surf.layout, out_error))
         return false;
 
     const PlacementDecision p =

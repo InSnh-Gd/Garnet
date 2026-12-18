@@ -1095,14 +1095,14 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
     auto *dev = static_cast<ac_drm_device *>(ac_drm_device_ptr);
     struct ac_drm_bo_import_result imp = {};
     const int rc = ac_drm_bo_import(dev, amdgpu_bo_handle_type_kms, kms_handle, &imp);
-    if (rc != 0 || !imp.bo) {
+    if (rc != 0 || !imp.bo.abo) {
         out_error = "ac_drm_bo_import failed for ioaccel_vram handle";
         return false;
     }
     const uint64_t eff_size = std::max<uint64_t>(bo_size, imp.alloc_size);
     const uint64_t eff_align = std::max<uint64_t>(alignment, kPageBytes);
     uint64_t gpu_va = 0ull;
-    void *va_handle = nullptr;
+    amdgpu_va_handle va_handle = nullptr;
     if (ac_drm_va_range_alloc(dev, amdgpu_gpu_va_range_general, eff_size, eff_align, 0ull,
                               &gpu_va, &va_handle, 0u) != 0) {
         ac_drm_bo_free(dev, imp.bo);
@@ -1111,7 +1111,7 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
     }
     /* Always map imported ioaccel_vram BOs GPU-writable to permit Metal blit uploads. */
     const uint64_t eff_vm_flags = vm_flags | kVmFlagReadable | kVmFlagWriteable;
-    if (ac_drm_bo_va_op_raw(dev, imp.bo, 0ull, eff_size, gpu_va, eff_vm_flags,
+    if (ac_drm_bo_va_op_raw(dev, kms_handle, 0ull, eff_size, gpu_va, eff_vm_flags,
                             AMDGPU_VA_OP_MAP) != 0) {
         ac_drm_va_range_free(va_handle);
         ac_drm_bo_free(dev, imp.bo);
@@ -1121,7 +1121,7 @@ bool import_darwin_ioaccel_vram_bo(void *ac_drm_device_ptr,
     out_bo.gpu_va = gpu_va;
     out_bo.size = eff_size;
     out_bo.kms_handle = kms_handle;
-    out_bo.bo_opaque = imp.bo;
+    out_bo.bo_opaque = imp.bo.abo;
     out_bo.va_opaque = va_handle;
     out_bo.domain = MemDomain::Vram;
     out_bo.vm_flags = eff_vm_flags;
