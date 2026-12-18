@@ -89,5 +89,25 @@ On PCIe AER reset or unexpected GPU disconnect, BAR5 MMIO reads return `0xFFFFFF
 
 ---
 
+## 4. Planned `0.3.0` Dynamic GTT Scaling, `IOBSD` Deferred-VFS Notification, and PSP 14.0.x HDCP TA Follow-Up
+
+- **Status**: Planned (`0.3.0`)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet/src/amd/{garnet_submit_pure.h,garnet_vram_alloc.cpp,psp_ta.cpp}`, `src/garnet/src/{garnet_vfs_ready.h,webkit_mmap_hook.cpp,syskc_latebind.cpp}`)
+
+### Context
+- Raising `kGttCapMax` from `4 GiB` to `8 GiB` with `kGttHostImportReserve = 256 MiB` and gating early BootKC VFS reads on `garnet_vfs::root_mounted()` resolved multi-process GTT exhaustion on 16–32 GiB systems and eliminated pre-`bsd_init()` `vnode_open()` panics.
+- On 64 GiB+ workstations running concurrent browsers, video, and MLX workloads, a fixed `8 GiB` GTT ceiling is still tighter than macOS `IOAcceleratorFamily2`'s `max(512 MiB, round_up_1GiB(hw.memsize / 3))` wired-sysmem budget.
+- Deferred BootKC VFS work currently triggers via `syskc_latebind` / retry hooks rather than an explicit `IOBSD` resource publication callback.
+- Live RX 9060 XT testing of the `0.3.0` PSP 14.0.2 HDCP/DTM TA loader also showed that `psp_ta_load(DTM)` returns a valid 0-based `session_id == 0` (currently rejected by `validate_load_response`) and `ta_invoke(HDCP, cmd=0)` returns `0xFFFF0000` when `TaFwType::Asd` is not loaded beforehand.
+
+### Planned Direction
+1. **Dynamic `hw.memsize / 3` global GTT ceiling**: Scale the global GTT cap dynamically from host RAM (`max(512 MiB, round_up_1GiB(physMem / 3))` with safety clamping) while retaining `kGttHostImportReserve = 256 MiB` for `n1c_bo_import_host` and userland per-process GTT recycle caps.
+2. **Deterministic `IOBSD` matching notification**: Register `IOService::addMatchingNotification(gIOPublishNotification, IOService::resourceMatching("IOBSD"), ...)` for deferred BootKC VFS work (`webkit_mmap_hook`, firmware VFS loader, watchdog strikes) while keeping `garnet_vfs::root_mounted()` (`"IOBSD"` + `vfs_rootvnode() != nullptr`) as the fail-closed guard.
+3. **PSP 14.0.x HDCP TA bring-up completion**: Load `TaFwType::Asd` before DTM/HDCP TA invocation and accept valid 0-based `session_id == 0` in `validate_load_response`, then complete live HDCP 1.4/2.3 hardware verification.
+
+---
+
 ## Change Log
 - `2026-12-18`: Created functional-domain kernel/GPUVM decision ledger documenting the SDMA 7.0 `CONST_FILL(COMPRESS=1)` deferral, Host-RAM GPUVM page-table shadow (`PtShadowPool` + `PtMem`), and lightweight PCIe `0xFFFFFFFF` link-loss fail-closed protection.
+- `2026-12-18`: Recorded planned `0.3.0` items for dynamic `RAM / 3` GTT budgeting, `IOBSD` resource-matching notification for deferred BootKC VFS work, and PSP 14.0.x HDCP TA `ASD` + `session_id == 0` follow-up.

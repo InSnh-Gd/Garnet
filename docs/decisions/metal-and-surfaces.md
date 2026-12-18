@@ -78,5 +78,22 @@ Use `Out` for system-to-VRAM paging and `In` for VRAM-to-system paging, with bal
 
 Keep watchdog health criteria and dwell unchanged. Match buffered registry output without an early-exiting pipe consumer: under `pipefail`, a matching `grep -q` or an early `awk` exit can cause the producer to fail with `SIGPIPE` and invert the test. A large registry fixture reproduces this independently of frame rate. The historical failing predicate was not captured.
 
+## 5. Planned `0.3.0` Timeline Shared-Page & BAR0 Spill Coherency Refinements
+
+- **Status**: Planned (`0.3.0`)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`src/garnet-accel/src/`, `src/garnet/src/amd/`, `src/garnet-metal/{garnet_commands.m,core/gm_bytes_ring.c,core/gm_memory_pool.c}`)
+
+### Context
+- Monotonic `_lastObservedVal` caching on `RDNA4EventTimelineBox` avoids redundant `RDNA4N_SEL_TIMELINE_QUERY` (selector `48`) userclient calls once a target value has already been observed, but initial/advancing polls in sandboxed `com.apple.WebKit.GPU` still invoke selector `48` and emit macOS Seatbelt `allow iokit-external-method` audit log entries. By contrast, `IOAcceleratorFamily2` (`IOAccelDevice2::getStampMemory()` / `IOAccelDeviceTestEventFast`) maps a read-only shared counter page into userland so completion checks execute with zero syscalls and zero Seatbelt audit records.
+- On the Full-BAR GTT-OOM spill path in `gm_bytes_ring.c`, BAR0-spilled chunks are now destroyed on retirement rather than retained in `free_list`, preventing post-OOM stickiness. While GTT OOM is actively occurring, however, `gm_bytes_ring_alloc` still calls `gm_bar0_wc_flush_after_memset()` (a 4-byte PCIe BAR0 readback) after each `setVertexBytes:` / `setFragmentBytes:` write instead of flushing once before GPU submission.
+
+### Planned Direction
+1. **Read-only user-mapped timeline counter page**: Map a single read-only shared page (`IOConnectMapMemory`) containing per-timeline monotonic `uint64_t` completed values written by kernel/GPU completion paths. Have `RDNA4EventTimelineBox` poll via `atomic_load_explicit(..., memory_order_acquire)` with zero syscalls, falling back to a kernel wait selector only when blocking on an incomplete value.
+2. **Submit-boundary WC/HDP drain for BAR0-spilled `bytesRing`**: Record a per-CB dirty flag + `gm_vk_note_hic_host_write()` on BAR0 `bytesRing` writes and perform a single `sfence` + HDP/PCIe drain at command-buffer commit instead of per-draw BAR0 readbacks, while keeping BAR0-spilled chunks excluded from `bytesPool.free_list`.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).
+- `2026-12-18`: Recorded planned `0.3.0` refinements for a read-only mapped timeline counter page and submit-boundary BAR0 `bytesRing` WC/HDP draining.
