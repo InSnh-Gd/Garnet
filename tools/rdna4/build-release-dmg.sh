@@ -231,7 +231,8 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
     fi
     for shipped_bundle in \
         "$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver" \
-        "$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle"; do
+        "$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle" \
+        "$EMBEDDED_PAYLOAD/optional/GarnetZinkGLDriver.bundle"; do
         [ -d "$shipped_bundle" ] && [ ! -L "$shipped_bundle" ] || continue
         verify_ca_signed_target "$shipped_bundle"
     done

@@ -483,6 +483,39 @@ verify_zink_gl_payload_layout() {
         fi
     fi
 }
+verify_zink_gl_bundle_layout() {
+    local bundle_dir=$1 expected_gallium=${2:-} links dup lib bundle_gallium
+    [ -d "$bundle_dir" ] && [ ! -L "$bundle_dir" ] \
+        || fail "GarnetZinkGLDriver.bundle missing or symlink: $bundle_dir"
+    [ -f "$bundle_dir/Contents/Info.plist" ] && [ ! -L "$bundle_dir/Contents/Info.plist" ] \
+        || fail "GarnetZinkGLDriver.bundle missing regular Contents/Info.plist: $bundle_dir"
+    [ -f "$bundle_dir/Contents/MacOS/GarnetZinkGLDriver" ] && [ ! -L "$bundle_dir/Contents/MacOS/GarnetZinkGLDriver" ] \
+        || fail "GarnetZinkGLDriver.bundle missing regular executable: $bundle_dir"
+    [ -d "$bundle_dir/Contents/Resources" ] && [ ! -L "$bundle_dir/Contents/Resources" ] \
+        || fail "GarnetZinkGLDriver.bundle missing regular Contents/Resources directory: $bundle_dir"
+    links=$(find "$bundle_dir" -type l -print)
+    [ -z "$links" ] || fail "GarnetZinkGLDriver.bundle must not contain symlinks: $links"
+    dup=$(find "$bundle_dir" \( -name 'libvulkan_radeon.dylib' -o -name 'libgarnet_m2vrt.dylib' -o -name 'libgarnetxlate.dylib' \) -print)
+    [ -z "$dup" ] || fail "GarnetZinkGLDriver.bundle must load shared /Library/Vulkan/lib instead of bundling duplicate dylib: $dup"
+    bundle_gallium=$(resolve_zink_gallium_dylib "$bundle_dir/Contents/Resources")
+    if [ -n "$expected_gallium" ] && [ "$bundle_gallium" != "$expected_gallium" ]; then
+        fail "GarnetZinkGLDriver.bundle libgallium mismatch: got $bundle_gallium, expected $expected_gallium"
+    fi
+    for lib in "$bundle_gallium" libEGL.1.dylib libGLESv2.2.dylib libglfw.3.dylib; do
+        [ -f "$bundle_dir/Contents/Resources/$lib" ] && [ ! -L "$bundle_dir/Contents/Resources/$lib" ] \
+            || fail "GarnetZinkGLDriver.bundle missing regular Contents/Resources/$lib"
+    done
+}
+stage_zink_gl_bundle() {
+    local src_gl=$1 dst_bundle=$2 expected_gallium=${3:-}
+    local src_bundle="$src_gl/GarnetZinkGLDriver.bundle"
+    [ -d "$src_bundle" ] && [ ! -L "$src_bundle" ] \
+        || fail "GarnetZinkGLDriver.bundle missing or symlink in OpenGL Zink source directory: $src_bundle"
+    mkdir -p "$(dirname "$dst_bundle")"
+    rm -rf "$dst_bundle"
+    cp -R "$src_bundle" "$dst_bundle"
+    verify_zink_gl_bundle_layout "$dst_bundle" "$expected_gallium"
+}
 verify_afmf_payload_layout() {
     local afmf_dir=$1 links
     [ -d "$afmf_dir" ] && [ ! -L "$afmf_dir" ] \
@@ -760,6 +793,30 @@ EOF
     if (verify_zink_gl_payload_layout "$work/staged-gl" 1) >/dev/null 2>&1; then
         fail 'verify_zink_gl_payload_layout accepted tampered win64/opengl32.dll'
     fi
+    if (stage_zink_gl_bundle "$work/zink-src" "$work/staged-zink-bundle" 'libgallium-27.1.0-devel.dylib') >/dev/null 2>&1; then
+        fail 'stage_zink_gl_bundle accepted missing GarnetZinkGLDriver.bundle'
+    fi
+    mkdir -p "$work/zink-src/GarnetZinkGLDriver.bundle/Contents/MacOS" \
+        "$work/zink-src/GarnetZinkGLDriver.bundle/Contents/Resources"
+    printf 'plist\n' > "$work/zink-src/GarnetZinkGLDriver.bundle/Contents/Info.plist"
+    printf 'exec\n' > "$work/zink-src/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver"
+    for lib in libEGL.1.dylib libgallium-27.1.0-devel.dylib libGLESv2.2.dylib libglfw.3.dylib; do
+        printf '%s\n' "$lib" > "$work/zink-src/GarnetZinkGLDriver.bundle/Contents/Resources/$lib"
+    done
+    stage_zink_gl_bundle "$work/zink-src" "$work/staged-zink-bundle" 'libgallium-27.1.0-devel.dylib'
+    if (verify_zink_gl_bundle_layout "$work/staged-zink-bundle" 'libgallium-27.2.0-devel.dylib') >/dev/null 2>&1; then
+        fail 'verify_zink_gl_bundle_layout accepted mismatched libgallium version'
+    fi
+    printf 'dup\n' > "$work/staged-zink-bundle/Contents/Resources/libvulkan_radeon.dylib"
+    if (verify_zink_gl_bundle_layout "$work/staged-zink-bundle" 'libgallium-27.1.0-devel.dylib') >/dev/null 2>&1; then
+        fail 'verify_zink_gl_bundle_layout accepted duplicate libvulkan_radeon.dylib'
+    fi
+    rm -f "$work/staged-zink-bundle/Contents/Resources/libvulkan_radeon.dylib"
+    ln -s libEGL.1.dylib "$work/staged-zink-bundle/Contents/Resources/libEGL.dylib"
+    if (verify_zink_gl_bundle_layout "$work/staged-zink-bundle" 'libgallium-27.1.0-devel.dylib') >/dev/null 2>&1; then
+        fail 'verify_zink_gl_bundle_layout accepted symlink inside bundle'
+    fi
+    rm -f "$work/staged-zink-bundle/Contents/Resources/libEGL.dylib"
     printf 'build-all opengl-zink staging self-check passed\n'
     mkdir -p "$work/afmf-ok"
     printf 'afmf-dylib-fixture\n' > "$work/afmf-ok/libgarnet_afmf_layer.dylib"
@@ -1514,6 +1571,7 @@ if [ -n "$zink_gl_dir" ]; then
     stage_opengl_zink_payload "$zink_gl_dir" "$wine_wgl_zink_dir" "$payload/optional/gl"
     verify_zink_gl_payload_layout "$payload/optional/gl" "$([ -n "$wine_wgl_zink_dir" ] && printf 1 || printf 0)"
     zink_gl_gallium=$(resolve_zink_gallium_dylib "$payload/optional/gl")
+    stage_zink_gl_bundle "$zink_gl_dir" "$payload/optional/GarnetZinkGLDriver.bundle" "$zink_gl_gallium"
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     mkdir -p "$payload/optional"
@@ -1606,6 +1664,10 @@ fi
 if [ -n "$va_gva_bundle" ]; then
     check_identity "$payload/optional/GarnetVADriver.bundle" org.garnet.GarnetVADriver GarnetVADriver
     verify_va_gva_bundle_layout "$payload/optional/GarnetVADriver.bundle"
+fi
+if [ -n "$zink_gl_dir" ]; then
+    check_identity "$payload/optional/GarnetZinkGLDriver.bundle" org.garnet.GarnetZinkGLDriver GarnetZinkGLDriver
+    verify_zink_gl_bundle_layout "$payload/optional/GarnetZinkGLDriver.bundle" "$zink_gl_gallium"
 fi
 if [ -n "$display_audio_driver" ]; then
     check_identity "$payload/optional/GarnetDisplayAudio.driver" org.garnet.GarnetDisplayAudio GarnetDisplayAudio
@@ -1734,6 +1796,7 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         if [ -f "$payload/optional/gl/garnet-gl-test" ]; then
             bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/gl/garnet-gl-test" >&2
         fi
+        bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetZinkGLDriver.bundle" >&2
     fi
     if [ -n "$garnetctl_bin" ]; then
         bash "$repo/tools/rdna4/sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/garnetctl" >&2
@@ -1855,7 +1918,15 @@ if [ -n "$zink_gl_dir" ]; then
         fi
     fi
     verify_zink_gl_payload_layout "$payload/optional/gl" "$([ -n "$wine_wgl_zink_dir" ] && printf 1 || printf 0)"
+    ensure_signed "$payload/optional/GarnetZinkGLDriver.bundle" \
+        || fail 'Cannot sign payload bundle: GarnetZinkGLDriver.bundle'
+    codesign --verify --deep --strict "$payload/optional/GarnetZinkGLDriver.bundle"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/GarnetZinkGLDriver.bundle"
+    fi
+    verify_zink_gl_bundle_layout "$payload/optional/GarnetZinkGLDriver.bundle" "$zink_gl_gallium"
     record_input OUTPUT_OPENGL_ZINK_DIR "$payload/optional/gl"
+    record_input OUTPUT_OPENGL_ZINK_BUNDLE "$payload/optional/GarnetZinkGLDriver.bundle"
     if [ -n "$wine_wgl_zink_dir" ]; then
         record_input OUTPUT_OPENGL_WIN64_DIR "$payload/optional/gl/win64"
     fi
@@ -1954,6 +2025,9 @@ if [ -n "$va_gva_bundle" ]; then
     record_input OUTPUT_VA_GVA_BUNDLE "$payload/optional/GarnetVADriver.bundle"
     record_input OUTPUT_VA_GVA_EXECUTABLE "$payload/optional/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
     record_input OUTPUT_VA_GVA_INFO_PLIST "$payload/optional/GarnetVADriver.bundle/Contents/Info.plist"
+fi
+if [ -n "$zink_gl_dir" ]; then
+    check_legacy "$payload/optional/GarnetZinkGLDriver.bundle/Contents/MacOS/GarnetZinkGLDriver"
 fi
 check_legacy "$bundle/Contents/MacOS/GarnetMetal"
 check_legacy "$GARNET_RADV_LIB"

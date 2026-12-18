@@ -67,6 +67,9 @@ VADRIVER_BUNDLE = "GarnetVADriver.bundle"
 VADRIVER_ID = "org.garnet.GarnetVADriver"
 VADRIVER_EXECUTABLE = "GarnetVADriver"
 VADRIVER_REL = "optional/GarnetVADriver.bundle"
+ZINK_GL_BUNDLE = "GarnetZinkGLDriver.bundle"
+ZINK_GL_ID = "org.garnet.GarnetZinkGLDriver"
+ZINK_GL_EXECUTABLE = "GarnetZinkGLDriver"
 FORBIDDEN_VADRIVER_DYLIBS = (
     "libvulkan_radeon.dylib",
     "libgarnet_m2vrt.dylib",
@@ -1052,6 +1055,67 @@ def verify_zink_gl_payload(gl_dir):
             target = win64_dir / fname
             if not target.is_file() or sha256_file(target) != expected_hash:
                 raise IdentityError("optional/gl/win64/{} failed MANIFEST.sha256 check".format(fname))
+    return galliums[0].name
+
+
+def verify_zink_gl_bundle(bundle_path, expected_gallium=None):
+    raw_path = Path(bundle_path)
+    if raw_path.is_symlink() or not raw_path.is_dir():
+        raise IdentityError("{} missing or symlink: {}".format(ZINK_GL_BUNDLE, bundle_path))
+    bundle = raw_path.resolve()
+    if bundle.name != ZINK_GL_BUNDLE:
+        raise IdentityError("Zink GL bundle must be {}, got {}".format(ZINK_GL_BUNDLE, bundle.name))
+    plist = bundle / "Contents/Info.plist"
+    try:
+        info = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException) as error:
+        raise IdentityError("cannot read {}: {}".format(plist, error)) from error
+    if info.get("CFBundleIdentifier") != ZINK_GL_ID:
+        raise IdentityError(
+            "wrong {} CFBundleIdentifier: {!r}".format(ZINK_GL_BUNDLE, info.get("CFBundleIdentifier"))
+        )
+    if info.get("CFBundleExecutable") != ZINK_GL_EXECUTABLE:
+        raise IdentityError(
+            "wrong {} CFBundleExecutable: {!r}".format(ZINK_GL_BUNDLE, info.get("CFBundleExecutable"))
+        )
+    binary = bundle / "Contents/MacOS" / ZINK_GL_EXECUTABLE
+    if not binary.is_file() or binary.stat().st_size == 0:
+        raise IdentityError("missing or empty {} executable: {}".format(ZINK_GL_BUNDLE, binary))
+    for root_dir, dirnames, filenames in os.walk(bundle, followlinks=False):
+        for name in dirnames + filenames:
+            p = Path(root_dir) / name
+            if p.is_symlink():
+                raise IdentityError("{} must not contain symlinks: {}".format(ZINK_GL_BUNDLE, p))
+            if name in FORBIDDEN_VADRIVER_DYLIBS:
+                raise IdentityError(
+                    "{} must load shared /Library/Vulkan/lib instead of bundling duplicate {}".format(
+                        ZINK_GL_BUNDLE, name
+                    )
+                )
+    res_dir = bundle / "Contents/Resources"
+    if not res_dir.is_dir():
+        raise IdentityError("{} missing Contents/Resources directory".format(ZINK_GL_BUNDLE))
+    for lib_name in ("libEGL.1.dylib", "libGLESv2.2.dylib", "libglfw.3.dylib"):
+        p = res_dir / lib_name
+        if not p.is_file() or p.stat().st_size == 0:
+            raise IdentityError("{} missing or empty Contents/Resources/{}".format(ZINK_GL_BUNDLE, lib_name))
+    galliums = [
+        p
+        for p in sorted(res_dir.iterdir())
+        if p.is_file() and p.name.startswith("libgallium-") and p.name.endswith(".dylib")
+    ]
+    if len(galliums) != 1 or galliums[0].stat().st_size == 0:
+        raise IdentityError(
+            "{} Contents/Resources must contain exactly 1 non-empty libgallium-*.dylib, found {}".format(
+                ZINK_GL_BUNDLE, len(galliums)
+            )
+        )
+    if expected_gallium is not None and galliums[0].name != expected_gallium:
+        raise IdentityError(
+            "{} libgallium mismatch: got {}, expected {}".format(
+                ZINK_GL_BUNDLE, galliums[0].name, expected_gallium
+            )
+        )
 
 
 def verify_vulkan_loader_payload(vk_dir):
@@ -1225,8 +1289,12 @@ def command_verify_release_payload(args):
         verify_afmf_payload(afmf_dir)
 
     gl_dir = payload / "optional" / "gl"
+    zink_bundle = payload / "optional" / ZINK_GL_BUNDLE
     if manifest_kv.get("BUILD_ZINK_GL") == "1" or gl_dir.exists():
-        verify_zink_gl_payload(gl_dir)
+        gl_gallium = verify_zink_gl_payload(gl_dir)
+        verify_zink_gl_bundle(zink_bundle, expected_gallium=gl_gallium)
+    elif zink_bundle.exists():
+        verify_zink_gl_bundle(zink_bundle)
 
     display_audio = payload / "optional" / DISPLAY_AUDIO_BUNDLE
     if display_audio.exists():
