@@ -131,6 +131,7 @@ extern "C" {
 /* Depth / Stencil */
 #define GM_NATIVE_R_028000_DB_RENDER_CONTROL           0x00028000u
 #define GM_NATIVE_R_028004_DB_DEPTH_VIEW               0x00028004u
+#define GM_NATIVE_R_028008_DB_DEPTH_VIEW1              0x00028008u
 #define GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE          0x0002800Cu
 #define GM_NATIVE_R_028010_DB_RENDER_OVERRIDE2         0x00028010u
 #define GM_NATIVE_R_028014_DB_DEPTH_SIZE_XY            0x00028014u
@@ -598,7 +599,9 @@ extern "C" {
      (1u << 17) | (1u << 25) | (1u << 26))
 #define GM_NATIVE_PA_SC_BINNER_CNTL_0_DISABLED \
     (3u | (2u << 4) | (2u << 7) | (1u << 18) | (63u << 19) | (1u << 27) | (1u << 28))
-#define GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1  (1u << 27)
+#define GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ  (1u << 12)
+#define GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID (1u << 30)
+#define GM_NATIVE_DB_RENDER_OVERRIDE2_CENTROID_MODE_1    (1u << 27)
 #define GM_NATIVE_PA_SC_HISZ_CONTROL_MIN_ROUND         2u
 #define GM_NATIVE_SX_MRT_BLEND_OPT_DISABLED            ((6u << 8) | (6u << 24))
 #define GM_NATIVE_SX_MRT_BLEND_OPT_NO_OPT              (7u | (7u << 4) | (7u << 16) | (7u << 20))

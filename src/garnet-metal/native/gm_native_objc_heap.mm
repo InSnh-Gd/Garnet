@@ -103,9 +103,10 @@ static uint64_t align_up_u64(uint64_t v, uint64_t align) {
             }
             return nil;
         }
+        static constexpr uint64_t kHeapBackingAlign = 65536ull; /* GFX12 SW_64KB_2D placement alignment */
         const bool ok = isPrivate
-                            ? core->runner->alloc_private_buffer(vhd.aligned_size, _bo, err)
-                            : core->runner->alloc_buffer(vhd.aligned_size, preferVram, _bo, err);
+                            ? core->runner->alloc_private_buffer_aligned(vhd.aligned_size, kHeapBackingAlign, _bo, err)
+                            : core->runner->alloc_buffer_aligned(vhd.aligned_size, preferVram, kHeapBackingAlign, _bo, err);
         if (!ok) {
             if (error) {
                 *error = gm::native::mtl::make_native_objc_error(

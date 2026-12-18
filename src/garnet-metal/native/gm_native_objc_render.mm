@@ -129,7 +129,11 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     compOpts.simdgroup_wave_size = 32u;
 
     gm::air::GmAirLoweringOptions lowOpts;
-    lowOpts.fs_desc_set_1 = (fn.functionType == MTLFunctionTypeFragment);
+    /* Pure-native GFX12 compiles VS and FS separately with independent per-stage
+     * Stage Binding Tables; keep desc_set = 0 so gm_mesa_aco_descriptors.cpp:201
+     * matches gm_mesa_gfx_abi_io.cpp:42 and lowers inline buffer(0..4) SGPRs
+     * instead of reading stage_table_va[slot] from zeroPageVA (NULL deref / GPU fault). */
+    lowOpts.fs_desc_set_1 = false;
 
     out = gm::air::lower_air_to_nir(compOpts, mod, *entry, lowOpts);
     if (out.status != gm::air::GM_AIR_OK || !out.nir) {
@@ -1557,6 +1561,8 @@ static const gm::native::mtl::CachedMetaGfxPipeline *get_resolve_meta_pipeline(
             zt.z_swizzle_mode = sl.valid ? sl.swizzle_mode : 3u;
             zt.s_swizzle_mode = (sl.valid && sl.has_stencil) ? sl.stencil_swizzle_mode : zt.z_swizzle_mode;
             zt.hiz_enabled = false;
+            zt.z_compress_disable = !zt.hiz_enabled;
+            zt.s_compress_disable = !zt.hiz_enabled;
             return zt;
         };
 

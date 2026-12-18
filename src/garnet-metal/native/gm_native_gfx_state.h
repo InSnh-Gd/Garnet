@@ -881,6 +881,10 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
         dt->width == 0u || dt->height == 0u) {
         return false;
     }
+    if (dt->z_swizzle_mode != 0u && dt->z_gpu_va != 0ull && (dt->z_gpu_va & 0xFFFFull) != 0ull)
+        return false; /* SW_64KB_2D depth plane requires 64 KiB alignment */
+    if (dt->s_swizzle_mode != 0u && dt->stencil_gpu_va != 0ull && (dt->stencil_gpu_va & 0xFFFFull) != 0ull)
+        return false; /* SW_64KB_2D stencil plane requires 64 KiB alignment */
 
     uint32_t z_fmt = GM_NATIVE_DB_Z_FMT_INVALID;
     uint32_t s_fmt = GM_NATIVE_DB_STENCIL_FMT_INVALID;
@@ -927,6 +931,13 @@ static inline bool gm_native_gfx_encoder_set_depth_target(gm_native_gfx_encoder_
 
     const uint32_t depth_view = (dt->slice_start & 0x3FFFu) | ((dt->slice_max & 0x3FFFu) << 16);
     if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028004_DB_DEPTH_VIEW, depth_view))
+        return false;
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_028008_DB_DEPTH_VIEW1, 0u))
+        return false;
+    const uint32_t render_override =
+        GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_READ |
+        ((s_fmt != GM_NATIVE_DB_STENCIL_FMT_INVALID) ? GM_NATIVE_DB_RENDER_OVERRIDE_FORCE_STENCIL_VALID : 0u);
+    if (!gm_native_gfx_set_ctx_reg(enc, GM_NATIVE_R_02800C_DB_RENDER_OVERRIDE, render_override))
         return false;
 
     const uint32_t size_xy = ((dt->width - 1u) & 0xFFFFu) | (((dt->height - 1u) & 0xFFFFu) << 16);
