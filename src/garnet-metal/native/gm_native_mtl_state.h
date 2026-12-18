@@ -1,0 +1,246 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_mtl_state.h - Pure C++ validation, bounds checking, fill chunking,
+ * dispatch-batch aliasing detection, and state helpers for the pure-native
+ * Objective-C++ GarnetMetal.bundle compute/buffer/library/blit shell.
+ *
+ * Intentionally free of Objective-C, Darwin, and Mesa headers so every
+ * validation path is exhaustively unit-tested on Linux under ASan+UBSan.
+ */
+#ifndef GARNET_METAL_NATIVE_GM_NATIVE_MTL_STATE_H
+#define GARNET_METAL_NATIVE_GM_NATIVE_MTL_STATE_H
+
+#include "gm_native_blit_pure.h"
+#include "gm_native_compute_pure.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gm::native::mtl {
+
+inline constexpr uint32_t kMaxBufferBindings      = GM_NATIVE_STAGE_TABLE_MAX_BUFFERS; /* 31 */
+inline constexpr uint32_t kMaxSetBytesLength      = 4096u;
+inline constexpr uint32_t kMaxThreadsPerTG        = 1024u;
+inline constexpr uint32_t kMaxThreadgroupAxis     = 1024u;
+inline constexpr uint32_t kFillMinPatternBytes    = 4096u;
+inline constexpr uint32_t kFillMaxPatternBytes    = 256u * 1024u;
+inline constexpr uint32_t kMaxSdmaCopiesPerBatch  = 4096u;
+
+/* Mirrors Apple MTLStorageMode values. */
+enum class MtlStorageMode : uint64_t {
+    Shared     = 0ull,
+    Managed    = 1ull,
+    Private    = 2ull,
+    Memoryless = 3ull,
+};
+
+/* Mirrors Apple MTLCPUCacheMode values. */
+enum class MtlCpuCacheMode : uint64_t {
+    DefaultCache  = 0ull,
+    WriteCombined = 1ull,
+};
+
+/* Mirrors Apple MTLCommandBufferStatus values. */
+enum class MtlCmdBufStatus : uint64_t {
+    NotEnqueued = 0ull,
+    Enqueued    = 1ull,
+    Committed   = 2ull,
+    Scheduled   = 3ull,
+    Completed   = 4ull,
+    Error       = 5ull,
+};
+
+/* Mirrors Apple MTLFunctionType values. */
+enum class MtlFunctionType : uint64_t {
+    Vertex       = 1ull,
+    Fragment     = 2ull,
+    Kernel       = 3ull,
+    Visible      = 5ull,
+    Intersection = 6ull,
+    Mesh         = 7ull,
+    Object       = 8ull,
+};
+
+enum class MtlStatus : int {
+    Ok              = 0,
+    InvalidArgument = 1,
+    OutOfBounds     = 2,
+    Overlap         = 3,
+    Unsupported     = 4,
+    InvalidState    = 5,
+};
+
+enum class LibraryContainerKind : uint8_t {
+    Invalid     = 0,
+    Metallib    = 1, /* "MTLB" */
+    FatMetallib = 2, /* 0xCAFEBABE universal Metal library */
+    LlvmWrapper = 3, /* 0x0B17C0DE 20-byte bitcode wrapper */
+    RawBitcode  = 4, /* "BC\xC0\xDE" raw LLVM bitstream */
+};
+
+struct BufferAllocDecision {
+    MtlStorageMode  storage_mode = MtlStorageMode::Shared;
+    MtlCpuCacheMode cache_mode   = MtlCpuCacheMode::DefaultCache;
+    bool            prefer_vram  = false;
+    bool            is_private   = false;
+};
+
+struct BufferCopyValidation {
+    bool     is_noop  = false;
+    uint64_t src_va   = 0ull;
+    uint64_t dst_va   = 0ull;
+    uint64_t size     = 0ull;
+};
+
+struct BufferFillValidation {
+    bool     is_noop = false;
+    uint64_t dst_va  = 0ull;
+    uint64_t size    = 0ull;
+};
+
+struct SdmaCopyChunk {
+    uint64_t src_va     = 0ull;
+    uint64_t dst_va     = 0ull;
+    uint64_t byte_count = 0ull;
+};
+
+struct BindingRef {
+    uint64_t bo_id  = 0ull; /* Underlying buffer base GPU VA (0 = unbound/nil) */
+    uint64_t offset = 0ull;
+    uint64_t length = 0ull;
+};
+
+struct PipelineVariantKey {
+    uint32_t tg_x       = 0u;
+    uint32_t tg_y       = 0u;
+    uint32_t tg_z       = 0u;
+    bool     partial_tg = false;
+
+    bool operator==(const PipelineVariantKey &o) const {
+        return tg_x == o.tg_x && tg_y == o.tg_y && tg_z == o.tg_z &&
+               partial_tg == o.partial_tg;
+    }
+};
+
+struct PipelineVariantKeyHash {
+    size_t operator()(const PipelineVariantKey &k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(k.tg_x) * 0x9E3779B97F4A7C15ull;
+        h ^= static_cast<uint64_t>(k.tg_y) * 0xBF58476D1CE4E5B9ull;
+        h ^= static_cast<uint64_t>(k.tg_z) * 0x94D049BB133111EBull;
+        h ^= k.partial_tg ? 0xD6E8FEB86659FD93ull : 0ull;
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= (h >> 27);
+        return static_cast<size_t>(h);
+    }
+};
+
+/* Classify a newLibraryWithData: payload without touching the bitcode parser. */
+LibraryContainerKind classify_library_data(const uint8_t *data, size_t size);
+
+/* Honest capability check for MTLDevice supportsFamily:.
+ * Currently returns false because render/texture/heap/RT pipelines are not yet
+ * wired in the pure-native Objective-C++ shell. */
+bool supports_gpu_family(int64_t mtl_gpu_family);
+
+/* Map MtlbFunctionEntry::type (0..8) to Apple MTLFunctionType (0 if unknown). */
+MtlFunctionType map_mtlb_function_type(uint8_t mtlb_type);
+
+/* Decode MTLResourceOptions and validate buffer allocation parameters. */
+MtlStatus validate_buffer_alloc(uint64_t length,
+                                uint64_t resource_options,
+                                uint64_t max_device_bytes,
+                                bool is_full_bar,
+                                BufferAllocDecision &out,
+                                std::string &out_error);
+
+/* Validate setBuffer:offset:atIndex: / setBufferOffset:atIndex:. */
+MtlStatus validate_buffer_binding(uint32_t index,
+                                  bool is_nil_buffer,
+                                  uint64_t buf_base_va,
+                                  uint64_t buf_length,
+                                  uint64_t offset,
+                                  uint64_t &out_effective_va,
+                                  std::string &out_error);
+
+/* Validate setBytes:length:atIndex:. */
+MtlStatus validate_set_bytes(uint32_t index,
+                             bool has_non_null_ptr,
+                             uint64_t length,
+                             std::string &out_error);
+
+/* Validate didModifyRange: bounds and storage mode. */
+MtlStatus validate_did_modify_range(uint64_t buf_length,
+                                    MtlStorageMode storage_mode,
+                                    uint64_t location,
+                                    uint64_t length,
+                                    std::string &out_error);
+
+/* Validate dispatchThreadgroups:threadsPerThreadgroup:. */
+MtlStatus validate_dispatch_threadgroups(uint64_t groups_x,
+                                         uint64_t groups_y,
+                                         uint64_t groups_z,
+                                         uint64_t local_x,
+                                         uint64_t local_y,
+                                         uint64_t local_z,
+                                         uint32_t max_total_threads,
+                                         std::string &out_error);
+
+/* Validate dispatchThreads:threadsPerThreadgroup: and report whether ragged. */
+MtlStatus validate_dispatch_threads(uint64_t grid_x,
+                                    uint64_t grid_y,
+                                    uint64_t grid_z,
+                                    uint64_t local_x,
+                                    uint64_t local_y,
+                                    uint64_t local_z,
+                                    uint32_t max_total_threads,
+                                    bool &out_is_non_uniform,
+                                    std::string &out_error);
+
+/* Validate copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:. */
+MtlStatus validate_buf_copy(uint64_t src_va,
+                            uint64_t src_length,
+                            uint64_t src_offset,
+                            uint64_t dst_va,
+                            uint64_t dst_length,
+                            uint64_t dst_offset,
+                            uint64_t size,
+                            BufferCopyValidation &out,
+                            std::string &out_error);
+
+/* Validate fillBuffer:range:value:. */
+MtlStatus validate_buf_fill(uint64_t dst_va,
+                            uint64_t dst_length,
+                            uint64_t dst_offset,
+                            uint64_t size,
+                            BufferFillValidation &out,
+                            std::string &out_error);
+
+/* Choose pattern BO byte size for SDMA-backed fillBuffer (page-aligned). */
+uint64_t choose_fill_pattern_bytes(uint64_t fill_size);
+
+/* Plan SDMA v7.0 COPY_LINEAR chunks for fillBuffer from a repeated pattern BO. */
+MtlStatus plan_fill_chunks(uint64_t dst_va,
+                           uint64_t pattern_va,
+                           uint64_t total_bytes,
+                           uint64_t pattern_bytes,
+                           std::vector<SdmaCopyChunk> &out_chunks,
+                           std::string &out_error);
+
+/* Return true if cur_bindings references the same underlying BO as any prior
+ * dispatch in the active batch at a DIFFERENT offset. Used to split the batch
+ * with a HOST_VISIBLE barrier because NativeComputeRunner keys hazard tracking
+ * by effective VA rather than base BO handle. */
+bool batch_has_same_bo_diff_offset(const std::vector<std::vector<BindingRef>> &prior_dispatches,
+                                   const std::vector<BindingRef> &cur_bindings);
+
+/* Choose initial compile local_size for a compute function. */
+void choose_default_local_size(const uint32_t reqd_wg[3], uint32_t out_local[3]);
+
+} // namespace gm::native::mtl
+
+#endif /* GARNET_METAL_NATIVE_GM_NATIVE_MTL_STATE_H */

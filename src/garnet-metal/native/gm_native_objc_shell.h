@@ -2,12 +2,13 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_native_objc_shell.h - Minimal pure-native Objective-C++ GarnetMetal.bundle
+ * gm_native_objc_shell.h - Pure-native Objective-C++ GarnetMetal.bundle
  * entrypoint facade backed directly by src/garnet-metal/native/ and
- * NativeMetal-AMD (AIR -> NIR -> ACO -> GFX12 UMQ).
+ * NativeMetal-AMD (MTLB/Bitcode/AIR -> NIR -> ACO -> GFX12 UMQ / SDMA 7.0).
  *
  * Only _OBJC_CLASS_$_GarnetDevice and _OBJC_METACLASS_$_GarnetDevice are
- * exported by the bundle; all C++ / Mesa / NativeMetal-AMD symbols remain hidden.
+ * exported by the bundle; all helper ObjC classes and C++ / Mesa /
+ * NativeMetal-AMD symbols remain hidden.
  * Any unimplemented Metal selector fails closed (returns nil / NO with an
  * NSError tagged UNSUPPORTED) and increments unsupported-selector telemetry.
  */
@@ -15,6 +16,7 @@
 #define GARNET_METAL_NATIVE_GM_NATIVE_OBJC_SHELL_H
 
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -49,7 +51,11 @@ __attribute__((visibility("default")))
 @property (nonatomic, readonly, getter=isRemovable) BOOL removable;
 @property (nonatomic, readonly) BOOL hasUnifiedMemory;
 @property (nonatomic, readonly) uint64_t recommendedMaxWorkingSetSize;
+@property (nonatomic, readonly) MTLSize maxThreadsPerThreadgroup;
 @property (nonatomic, readonly) uint64_t unsupportedSelectorCalls;
+
+/* Honest capability query (NO until render/texture/heap/RT paths are wired). */
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily;
 
 /* Detailed pure-native device, BAR, subsystem, and telemetry snapshot. */
 - (NSDictionary<NSString *, id> *)deviceInfoDictionary;
@@ -69,13 +75,30 @@ __attribute__((visibility("default")))
                                error:(NSError * _Nullable * _Nullable)error;
 
 /*
+ * Implemented pure-native Metal Compute + Buffer + Library + Blit selectors.
+ */
+- (nullable id)newCommandQueue;
+- (nullable id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
+- (nullable id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
+- (nullable id)newBufferWithBytes:(const void *)pointer
+                           length:(NSUInteger)length
+                          options:(MTLResourceOptions)options;
+- (nullable id)newLibraryWithData:(dispatch_data_t)data
+                            error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newLibraryWithURL:(NSURL *)url
+                           error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
+                                             error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
+                                           options:(MTLPipelineOption)options
+                                        reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
+                                             error:(NSError * _Nullable * _Nullable)error;
+
+/*
  * Fail-closed unimplemented Metal factory selectors. Each increments
  * unsupportedSelectorCalls telemetry and returns nil (with UNSUPPORTED NSError
  * when an error out-pointer is provided). Never returns fake-success objects.
  */
-- (nullable id)newCommandQueue;
-- (nullable id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
-- (nullable id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options;
 - (nullable id)newTextureWithDescriptor:(id)descriptor;
 - (nullable id)newHeapWithDescriptor:(id)descriptor;
 - (nullable id)newEvent;
@@ -87,10 +110,6 @@ __attribute__((visibility("default")))
 - (nullable id)newLibraryWithSource:(NSString *)source
                             options:(nullable id)options
                               error:(NSError * _Nullable * _Nullable)error;
-- (nullable id)newLibraryWithData:(dispatch_data_t)data
-                            error:(NSError * _Nullable * _Nullable)error;
-- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
-                                             error:(NSError * _Nullable * _Nullable)error;
 - (nullable id)newRenderPipelineStateWithDescriptor:(id)descriptor
                                               error:(NSError * _Nullable * _Nullable)error;
 

@@ -5,18 +5,20 @@
  * gm_native_objc_shell.mm - Pure-native Objective-C++ GarnetMetal.bundle shell.
  *
  * Wires the exported GarnetDevice ObjC principal class directly onto
- * src/garnet-metal/native/ and NativeMetal-AMD (AIR -> NIR -> ACO -> GFX12 UMQ).
- * Zero external Vulkan ICD, zero translation layer, zero runtime bytecode
- * converter, and zero fake-success stubs: unimplemented Metal selectors fail
- * closed with UNSUPPORTED telemetry.
+ * src/garnet-metal/native/ and NativeMetal-AMD (AIR -> NIR -> ACO -> GFX12 UMQ /
+ * SDMA 7.0). Zero external Vulkan ICD, zero translation layer, zero runtime
+ * bytecode converter, and zero fake-success stubs: unimplemented Metal
+ * selectors fail closed with UNSUPPORTED telemetry.
  */
 #import "gm_native_objc_shell.h"
+#import "gm_native_objc_objects.h"
 
 #include "gm_native_compute_runner.h"
 #include "gm_native_gfx_runner.h"
 #include "gm_native_icb.h"
 #include "gm_native_mem.h"
 #include "gm_native_mesh_tess.h"
+#include "gm_native_mtl_state.h"
 #include "gm_native_nir_bundle.h"
 #include "gm_native_rt_bvh8.h"
 #include "gm_native_rt_ift.h"
@@ -44,14 +46,7 @@
 namespace {
 
 static NSError *make_native_error(GMNativeMetalErrorCode code, NSString *detail) {
-    return [NSError errorWithDomain:GM_NATIVE_METAL_ERROR_DOMAIN
-                               code:code
-                           userInfo:@{
-                               NSLocalizedDescriptionKey : detail ?: @"native metal error",
-                               @"GarnetNativeStatus" : (code == GMNativeMetalErrorUnsupported)
-                                                           ? @"UNSUPPORTED"
-                                                           : @"ERROR",
-                           }];
+    return gm::native::mtl::make_native_objc_error(static_cast<NSInteger>(code), detail);
 }
 
 static NSString *bar_class_name(gm::native::BarClass bc) {
@@ -144,16 +139,37 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
             @"backend" : @"Mesa 27 NIR/ACO GFX12 (static, hidden)",
             @"bitcode_unwrap_probe" : @(bc_unwrap_ok),
         },
+        @"objc_compute_shell" : @{
+            @"compute_queue" : @YES,
+            @"buffers" : @YES,
+            @"library_mtlb_and_bitcode" : @YES,
+            @"compute_pipelines" : @YES,
+            @"blit_copy_and_fill" : @YES,
+        },
     };
+}
+
+static NSData * _Nullable nsdata_from_library_data(dispatch_data_t data) {
+    if (!data) {
+        return nil;
+    }
+    id obj = static_cast<id>(data);
+    if ([obj isKindOfClass:[NSData class]]) {
+        return [static_cast<NSData *>(obj) copy];
+    }
+    const void *mapped = nullptr;
+    size_t size = 0u;
+    dispatch_data_t contig = dispatch_data_create_map(data, &mapped, &size);
+    if (!contig || !mapped || size == 0u) {
+        return nil;
+    }
+    return [NSData dataWithBytes:mapped length:size];
 }
 
 } // namespace
 
 @implementation GarnetDevice {
-    std::unique_ptr<gm::native::NativeComputeRunner> _runner;
-    std::mutex _runnerMutex;
-    std::atomic<uint64_t> _unsupportedCalls;
-    gm::native::BarClassification _barInfo;
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
     NSString *_deviceName;
     uint64_t _registryID;
     BOOL _ready;
@@ -169,41 +185,44 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
         return nil;
     }
 
-    _unsupportedCalls.store(0ull, std::memory_order_relaxed);
-    _runner = std::make_unique<gm::native::NativeComputeRunner>();
+    auto core = std::make_shared<gm::native::mtl::GarnetDeviceCore>();
+    core->unsupportedCalls.store(0ull, std::memory_order_relaxed);
+    core->runner = std::make_unique<gm::native::NativeComputeRunner>();
+
     std::string err;
-    if (!_runner->init(err)) {
+    if (!core->runner->init(err)) {
         NSString *msg = [NSString stringWithFormat:@"NativeComputeRunner::init failed: %s",
                                                    err.c_str()];
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed, msg);
         }
-        _runner.reset();
+        core->runner.reset();
         return nil;
     }
 
-    _barInfo = gm::native::classify_bar_from_radeon_info(_runner->radeon_info());
-    const std::string &mkt = _runner->marketing_name();
+    core->barInfo = gm::native::classify_bar_from_radeon_info(core->runner->radeon_info());
+    core->maxWorkingSetBytes =
+        (core->barInfo.vram_size_kb > 0ull) ? (core->barInfo.vram_size_kb * 1024ull) : 0ull;
+
+    const std::string &mkt = core->runner->marketing_name();
     _deviceName = mkt.empty()
                       ? @"Garnet Native GFX12"
                       : [NSString stringWithUTF8String:mkt.c_str()];
     if (!_deviceName) {
         _deviceName = @"Garnet Native GFX12";
     }
-    const gm_native_gpu_profile_t &prof = _runner->gpu_profile();
+    const gm_native_gpu_profile_t &prof = core->runner->gpu_profile();
     _registryID = (static_cast<uint64_t>(prof.gc_version) << 16) |
                   (static_cast<uint64_t>(prof.num_se) << 8) |
                   static_cast<uint64_t>(prof.num_cu);
+    _core = std::move(core);
     _ready = YES;
     return self;
 }
 
 - (void)dealloc {
-    std::lock_guard<std::mutex> lock(_runnerMutex);
-    if (_runner) {
-        _runner->shutdown();
-        _runner.reset();
-    }
+    /* _core is released via shared_ptr so in-flight buffers/queues stay safe. */
+    _core.reset();
 }
 
 + (nullable GarnetDevice *)createDefaultDeviceWithError:(NSError * _Nullable * _Nullable)error {
@@ -261,25 +280,38 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
 }
 
 - (uint64_t)recommendedMaxWorkingSetSize {
-    if (_barInfo.vram_size_kb == 0) {
-        return 0ull;
-    }
-    return _barInfo.vram_size_kb * 1024ull;
+    return _core ? _core->maxWorkingSetBytes : 0ull;
+}
+
+- (MTLSize)maxThreadsPerThreadgroup {
+    return MTLSizeMake(gm::native::mtl::kMaxThreadgroupAxis,
+                       gm::native::mtl::kMaxThreadgroupAxis,
+                       gm::native::mtl::kMaxThreadgroupAxis);
+}
+
+- (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
+    return gm::native::mtl::supports_gpu_family(static_cast<int64_t>(gpuFamily)) ? YES : NO;
 }
 
 - (uint64_t)unsupportedSelectorCalls {
-    return _unsupportedCalls.load(std::memory_order_relaxed);
+    return _core ? _core->unsupportedCalls.load(std::memory_order_relaxed) : 0ull;
 }
 
 - (NSDictionary<NSString *, id> *)deviceInfoDictionary {
-    std::lock_guard<std::mutex> lock(_runnerMutex);
-    if (!_runner || !_runner->is_initialized()) {
+    if (!_core) {
+        return @{
+            @"ready" : @NO,
+            @"unsupported_selector_calls" : @0,
+        };
+    }
+    std::lock_guard<std::mutex> lock(_core->runnerMutex);
+    if (!_core->runner || !_core->runner->is_initialized()) {
         return @{
             @"ready" : @NO,
             @"unsupported_selector_calls" : @(self.unsupportedSelectorCalls),
         };
     }
-    const gm_native_gpu_profile_t &prof = _runner->gpu_profile();
+    const gm_native_gpu_profile_t &prof = _core->runner->gpu_profile();
     return @{
         @"ready" : @YES,
         @"name" : _deviceName,
@@ -289,13 +321,13 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
         @"num_se" : @(prof.num_se),
         @"num_cu" : @(prof.num_cu),
         @"max_scratch_waves" : @(prof.max_scratch_waves),
-        @"zero_page_va" : @(_runner->zero_page_va()),
-        @"bar_class" : bar_class_name(_barInfo.bar_class),
-        @"vram_size_kb" : @(_barInfo.vram_size_kb),
-        @"vram_vis_size_kb" : @(_barInfo.vram_vis_size_kb),
-        @"visible_pct" : @(_barInfo.visible_pct),
+        @"zero_page_va" : @(_core->runner->zero_page_va()),
+        @"bar_class" : bar_class_name(_core->barInfo.bar_class),
+        @"vram_size_kb" : @(_core->barInfo.vram_size_kb),
+        @"vram_vis_size_kb" : @(_core->barInfo.vram_vis_size_kb),
+        @"visible_pct" : @(_core->barInfo.visible_pct),
         @"unsupported_selector_calls" : @(self.unsupportedSelectorCalls),
-        @"subsystems" : build_subsystem_snapshot(*_runner, _barInfo),
+        @"subsystems" : build_subsystem_snapshot(*_core->runner, _core->barInfo),
     };
 }
 
@@ -319,9 +351,17 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
         }
         return NO;
     }
+    if (!_core) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                       @"GarnetDevice compute runner is not initialized");
+        }
+        return NO;
+    }
 
-    std::lock_guard<std::mutex> lock(_runnerMutex);
-    if (!_runner || !_runner->is_initialized()) {
+    std::lock_guard<std::mutex> lock(_core->runnerMutex);
+    auto *runner = _core->runner.get();
+    if (!runner || !runner->is_initialized()) {
         if (error) {
             *error = make_native_error(GMNativeMetalErrorInitFailed,
                                        @"GarnetDevice compute runner is not initialized");
@@ -335,7 +375,7 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
 
     gm::native::NativeCompiledKernel kernel;
     std::string err;
-    const bool compiled = _runner->compile_air_bitcode(
+    const bool compiled = runner->compile_air_bitcode(
         static_cast<const uint8_t *>(bitcode.bytes),
         static_cast<size_t>(bitcode.length),
         std::string(entryName.UTF8String),
@@ -353,14 +393,14 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
 
     gm::native::NativeBuffer buf_a, buf_b, buf_dst;
     auto cleanup = [&]() {
-        _runner->free_buffer(buf_dst);
-        _runner->free_buffer(buf_b);
-        _runner->free_buffer(buf_a);
+        runner->free_buffer(buf_dst);
+        runner->free_buffer(buf_b);
+        runner->free_buffer(buf_a);
     };
 
-    if (!_runner->alloc_buffer(kBytes, false, buf_a, err) ||
-        !_runner->alloc_buffer(kBytes, false, buf_b, err) ||
-        !_runner->alloc_buffer(kBytes, false, buf_dst, err)) {
+    if (!runner->alloc_buffer(kBytes, false, buf_a, err) ||
+        !runner->alloc_buffer(kBytes, false, buf_b, err) ||
+        !runner->alloc_buffer(kBytes, false, buf_dst, err)) {
         cleanup();
         if (error) {
             *error = make_native_error(
@@ -402,7 +442,7 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
         GM_NATIVE_HAZARD_ACCESS_WRITE,
     };
 
-    const gm::native::NativeSubmitResult res = _runner->run_dispatches({disp});
+    const gm::native::NativeSubmitResult res = runner->run_dispatches({disp});
     if (!res.ok) {
         cleanup();
         if (error) {
@@ -458,33 +498,155 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
 }
 
 /* -------------------------------------------------------------------------
+ * Implemented pure-native Metal Compute + Buffer + Library + Blit factories.
+ * ------------------------------------------------------------------------- */
+
+- (nullable id)newCommandQueue {
+    return [self newCommandQueueWithMaxCommandBufferCount:64];
+}
+
+- (nullable id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeCommandQueue alloc] initWithCore:_core
+                                                   device:self
+                                    maxCommandBufferCount:maxCommandBufferCount];
+}
+
+- (nullable id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+    if (!_core || !_ready) {
+        return nil;
+    }
+    return [[GarnetNativeBuffer alloc] initWithCore:_core
+                                             device:self
+                                             length:length
+                                              bytes:nullptr
+                                            options:options
+                                              error:nil];
+}
+
+- (nullable id)newBufferWithBytes:(const void *)pointer
+                           length:(NSUInteger)length
+                          options:(MTLResourceOptions)options {
+    if (!_core || !_ready || !pointer) {
+        return nil;
+    }
+    return [[GarnetNativeBuffer alloc] initWithCore:_core
+                                             device:self
+                                             length:length
+                                              bytes:pointer
+                                            options:options
+                                              error:nil];
+}
+
+- (nullable id)newLibraryWithData:(dispatch_data_t)data
+                            error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                       @"GarnetDevice is not initialized");
+        }
+        return nil;
+    }
+    NSData *nsData = nsdata_from_library_data(data);
+    if (!nsData || nsData.length == 0) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                       @"library data is nil or empty");
+        }
+        return nil;
+    }
+    return [[GarnetNativeLibrary alloc] initWithCore:_core
+                                              device:self
+                                                data:nsData
+                                               error:error];
+}
+
+- (nullable id)newLibraryWithURL:(NSURL *)url
+                           error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                       @"GarnetDevice is not initialized");
+        }
+        return nil;
+    }
+    if (!url) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                       @"library URL is nil");
+        }
+        return nil;
+    }
+    NSError *ioErr = nil;
+    NSData *nsData = [NSData dataWithContentsOfURL:url options:0 error:&ioErr];
+    if (!nsData || nsData.length == 0) {
+        if (error) {
+            *error = ioErr ?: make_native_error(GMNativeMetalErrorInvalidArgument,
+                                                @"failed to read library URL");
+        }
+        return nil;
+    }
+    return [[GarnetNativeLibrary alloc] initWithCore:_core
+                                              device:self
+                                                data:nsData
+                                               error:error];
+}
+
+- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
+                                             error:(NSError * _Nullable * _Nullable)error {
+    if (!_core || !_ready) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInitFailed,
+                                       @"GarnetDevice is not initialized");
+        }
+        return nil;
+    }
+    if (!computeFunction || ![computeFunction isKindOfClass:[GarnetNativeFunction class]]) {
+        if (error) {
+            *error = make_native_error(GMNativeMetalErrorInvalidArgument,
+                                       @"computeFunction must be a valid GarnetNativeFunction");
+        }
+        return nil;
+    }
+    return [[GarnetNativeComputePipelineState alloc]
+        initWithCore:_core
+              device:self
+            function:static_cast<GarnetNativeFunction *>(computeFunction)
+               error:error];
+}
+
+- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
+                                           options:(MTLPipelineOption)options
+                                        reflection:(MTLAutoreleasedComputePipelineReflection _Nullable * _Nullable)reflection
+                                             error:(NSError * _Nullable * _Nullable)error {
+    if (reflection) {
+        *reflection = nil;
+    }
+    (void)options;
+    /* Do not fabricate fake reflection data when caller asks for reflection. */
+    if (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo))) {
+        return [self unsupportedSelector:_cmd error:error];
+    }
+    return [self newComputePipelineStateWithFunction:computeFunction error:error];
+}
+
+/* -------------------------------------------------------------------------
  * Fail-closed unimplemented Metal selectors (never fake-success stubs).
  * ------------------------------------------------------------------------- */
 
 - (nullable id)unsupportedSelector:(SEL)sel error:(NSError * _Nullable * _Nullable)error {
-    _unsupportedCalls.fetch_add(1ull, std::memory_order_relaxed);
+    if (_core) {
+        _core->unsupportedCalls.fetch_add(1ull, std::memory_order_relaxed);
+    }
     if (error) {
         NSString *msg = [NSString stringWithFormat:
-            @"UNSUPPORTED: selector -%@ is not implemented in the pure-native GarnetMetal prototype",
+            @"UNSUPPORTED: selector -%@ is not implemented in the pure-native GarnetMetal M5 shell",
             NSStringFromSelector(sel)];
         *error = make_native_error(GMNativeMetalErrorUnsupported, msg);
     }
     return nil;
-}
-
-- (nullable id)newCommandQueue {
-    return [self unsupportedSelector:_cmd error:nil];
-}
-
-- (nullable id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount {
-    (void)maxCommandBufferCount;
-    return [self unsupportedSelector:_cmd error:nil];
-}
-
-- (nullable id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options {
-    (void)length;
-    (void)options;
-    return [self unsupportedSelector:_cmd error:nil];
 }
 
 - (nullable id)newTextureWithDescriptor:(id)descriptor {
@@ -524,18 +686,6 @@ static NSDictionary<NSString *, id> *build_subsystem_snapshot(
                               error:(NSError * _Nullable * _Nullable)error {
     (void)source;
     (void)options;
-    return [self unsupportedSelector:_cmd error:error];
-}
-
-- (nullable id)newLibraryWithData:(dispatch_data_t)data
-                            error:(NSError * _Nullable * _Nullable)error {
-    (void)data;
-    return [self unsupportedSelector:_cmd error:error];
-}
-
-- (nullable id)newComputePipelineStateWithFunction:(id)computeFunction
-                                             error:(NSError * _Nullable * _Nullable)error {
-    (void)computeFunction;
     return [self unsupportedSelector:_cmd error:error];
 }
 

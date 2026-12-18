@@ -1,0 +1,247 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * test_native_m5_objc_state.cpp - Host ASan+UBSan unit tests for pure C++
+ * validation, bounds checking, fill chunking, library container detection,
+ * variant hashing, and same-BO-different-offset batch-split tracking used by
+ * the M5 pure-native Objective-C++ GarnetMetal.bundle shell.
+ */
+#include "native/gm_native_mtl_state.h"
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+using namespace gm::native::mtl;
+
+namespace {
+
+constexpr uint64_t kCanonBaseA = 0x0000000100000000ull;
+constexpr uint64_t kCanonBaseB = 0x0000000200000000ull;
+constexpr uint64_t kNonCanonVa = 0x00FF000100000000ull;
+
+void test_library_classification() {
+    const uint8_t mtlb[4] = {'M', 'T', 'L', 'B'};
+    const uint8_t fat[4]  = {0xCAu, 0xFEu, 0xBAu, 0xBEu};
+    const uint8_t wrap[4] = {0xDEu, 0xC0u, 0x17u, 0x0Bu};
+    const uint8_t raw[4]  = {0x42u, 0x43u, 0xC0u, 0xDEu};
+    const uint8_t spv[4]  = {0x03u, 0x02u, 0x23u, 0x07u};
+    const uint8_t tiny[2] = {'M', 'T'};
+
+    assert(classify_library_data(mtlb, sizeof(mtlb)) == LibraryContainerKind::Metallib);
+    assert(classify_library_data(fat, sizeof(fat)) == LibraryContainerKind::FatMetallib);
+    assert(classify_library_data(wrap, sizeof(wrap)) == LibraryContainerKind::LlvmWrapper);
+    assert(classify_library_data(raw, sizeof(raw)) == LibraryContainerKind::RawBitcode);
+    assert(classify_library_data(spv, sizeof(spv)) == LibraryContainerKind::Invalid);
+    assert(classify_library_data(tiny, sizeof(tiny)) == LibraryContainerKind::Invalid);
+    assert(classify_library_data(nullptr, 16) == LibraryContainerKind::Invalid);
+}
+
+void test_honest_capabilities_and_types() {
+    /* M5 compute+buffer+library+blit shell must not claim full GPU family support. */
+    assert(!supports_gpu_family(2002)); /* MTLGPUFamilyMac2 */
+    assert(!supports_gpu_family(3001)); /* MTLGPUFamilyCommon1 */
+    assert(!supports_gpu_family(3003)); /* MTLGPUFamilyCommon3 */
+    assert(!supports_gpu_family(5001)); /* MTLGPUFamilyMetal3 */
+    assert(!supports_gpu_family(5002)); /* MTLGPUFamilyMetal4 */
+
+    assert(map_mtlb_function_type(0) == MtlFunctionType::Vertex);
+    assert(map_mtlb_function_type(1) == MtlFunctionType::Fragment);
+    assert(map_mtlb_function_type(2) == MtlFunctionType::Kernel);
+    assert(map_mtlb_function_type(4) == MtlFunctionType::Visible);
+    assert(map_mtlb_function_type(6) == MtlFunctionType::Intersection);
+    assert(map_mtlb_function_type(7) == MtlFunctionType::Mesh);
+    assert(map_mtlb_function_type(8) == MtlFunctionType::Object);
+    assert(static_cast<uint64_t>(map_mtlb_function_type(255)) == 0ull);
+}
+
+void test_buffer_alloc_validation() {
+    BufferAllocDecision dec;
+    std::string err;
+    constexpr uint64_t kMaxBytes = 16ull * 1024ull * 1024ull * 1024ull;
+
+    /* Shared on Small-BAR -> GTT; Shared on Full-BAR -> VRAM. */
+    assert(validate_buffer_alloc(4096, 0x0ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
+    assert(dec.storage_mode == MtlStorageMode::Shared);
+    assert(!dec.is_private);
+    assert(!dec.prefer_vram);
+
+    assert(validate_buffer_alloc(4096, 0x0ull, kMaxBytes, true, dec, err) == MtlStatus::Ok);
+    assert(dec.prefer_vram);
+
+    /* Private -> VRAM regardless of BAR size. */
+    assert(validate_buffer_alloc(4096, 0x20ull, kMaxBytes, false, dec, err) == MtlStatus::Ok);
+    assert(dec.storage_mode == MtlStorageMode::Private);
+    assert(dec.is_private);
+    assert(dec.prefer_vram);
+
+    /* Memoryless unsupported for buffers. */
+    assert(validate_buffer_alloc(4096, 0x30ull, kMaxBytes, true, dec, err) == MtlStatus::Unsupported);
+
+    /* Zero / overflow / exceeds working set / invalid enum values fail closed. */
+    assert(validate_buffer_alloc(0, 0x0ull, kMaxBytes, true, dec, err) == MtlStatus::InvalidArgument);
+    assert(validate_buffer_alloc(kMaxBytes + 1ull, 0x0ull, kMaxBytes, true, dec, err) == MtlStatus::OutOfBounds);
+    assert(validate_buffer_alloc(std::numeric_limits<uint64_t>::max(), 0x0ull, 0, true, dec, err) == MtlStatus::InvalidArgument);
+    assert(validate_buffer_alloc(4096, 0x50ull, kMaxBytes, true, dec, err) == MtlStatus::InvalidArgument);
+    assert(validate_buffer_alloc(4096, 0x05ull, kMaxBytes, true, dec, err) == MtlStatus::InvalidArgument);
+}
+
+void test_buffer_binding_and_set_bytes() {
+    uint64_t va = 0ull;
+    std::string err;
+
+    /* Valid zero & non-zero offsets. */
+    assert(validate_buffer_binding(0, false, kCanonBaseA, 4096, 0, va, err) == MtlStatus::Ok);
+    assert(va == kCanonBaseA);
+    assert(validate_buffer_binding(3, false, kCanonBaseA, 4096, 256, va, err) == MtlStatus::Ok);
+    assert(va == kCanonBaseA + 256ull);
+    assert(validate_buffer_binding(30, false, kCanonBaseA, 4096, 4095, va, err) == MtlStatus::Ok);
+    assert(va == kCanonBaseA + 4095ull);
+
+    /* Nil buffer valid only with offset 0. */
+    assert(validate_buffer_binding(1, true, 0, 0, 0, va, err) == MtlStatus::Ok);
+    assert(va == 0ull);
+    assert(validate_buffer_binding(1, true, 0, 0, 16, va, err) == MtlStatus::InvalidArgument);
+
+    /* OOB index, OOB offset, non-canonical VA, overflow fail closed. */
+    assert(validate_buffer_binding(31, false, kCanonBaseA, 4096, 0, va, err) == MtlStatus::OutOfBounds);
+    assert(validate_buffer_binding(0, false, kCanonBaseA, 4096, 4096, va, err) == MtlStatus::OutOfBounds);
+    assert(validate_buffer_binding(0, false, kNonCanonVa, 4096, 0, va, err) == MtlStatus::OutOfBounds);
+    assert(validate_buffer_binding(0, false, std::numeric_limits<uint64_t>::max() - 16, 64, 32, va, err) == MtlStatus::OutOfBounds);
+
+    /* setBytes limits: [1, 4096], index < 31, non-null pointer. */
+    assert(validate_set_bytes(0, true, 4, err) == MtlStatus::Ok);
+    assert(validate_set_bytes(30, true, 4096, err) == MtlStatus::Ok);
+    assert(validate_set_bytes(0, true, 0, err) == MtlStatus::InvalidArgument);
+    assert(validate_set_bytes(0, true, 4097, err) == MtlStatus::InvalidArgument);
+    assert(validate_set_bytes(0, false, 4, err) == MtlStatus::InvalidArgument);
+    assert(validate_set_bytes(31, true, 4, err) == MtlStatus::OutOfBounds);
+
+    /* didModifyRange. */
+    assert(validate_did_modify_range(4096, MtlStorageMode::Managed, 1024, 512, err) == MtlStatus::Ok);
+    assert(validate_did_modify_range(4096, MtlStorageMode::Shared, 0, 4096, err) == MtlStatus::Ok);
+    assert(validate_did_modify_range(4096, MtlStorageMode::Private, 0, 64, err) == MtlStatus::InvalidArgument);
+    assert(validate_did_modify_range(4096, MtlStorageMode::Managed, 4000, 200, err) == MtlStatus::OutOfBounds);
+}
+
+void test_dispatch_validation() {
+    std::string err;
+    bool nonUniform = false;
+
+    assert(validate_dispatch_threadgroups(4, 1, 1, 64, 1, 1, 1024, err) == MtlStatus::Ok);
+    assert(validate_dispatch_threadgroups(1, 1, 1, 32, 32, 1, 1024, err) == MtlStatus::Ok);
+    assert(validate_dispatch_threadgroups(0, 1, 1, 64, 1, 1, 1024, err) == MtlStatus::InvalidArgument);
+    assert(validate_dispatch_threadgroups(1, 1, 1, 0, 1, 1, 1024, err) == MtlStatus::InvalidArgument);
+    assert(validate_dispatch_threadgroups(1, 1, 1, 64, 32, 1, 1024, err) == MtlStatus::InvalidArgument);
+    assert(validate_dispatch_threadgroups(1, 1, 1, 512, 1, 1, 256, err) == MtlStatus::InvalidArgument);
+    assert(validate_dispatch_threadgroups(1, 1, 1, 1025, 1, 1, 1024, err) == MtlStatus::InvalidArgument);
+
+    /* Uniform dispatchThreads. */
+    assert(validate_dispatch_threads(256, 1, 1, 64, 1, 1, 1024, nonUniform, err) == MtlStatus::Ok);
+    assert(!nonUniform);
+
+    /* Non-uniform (ragged) dispatchThreads. */
+    assert(validate_dispatch_threads(137, 1, 1, 64, 1, 1, 1024, nonUniform, err) == MtlStatus::Ok);
+    assert(nonUniform);
+    assert(validate_dispatch_threads(64, 17, 1, 64, 8, 1, 1024, nonUniform, err) == MtlStatus::Ok);
+    assert(nonUniform);
+
+    /* Overflowing local multiplication guard. */
+    const uint64_t huge = std::numeric_limits<uint64_t>::max();
+    assert(validate_dispatch_threads(16, 1, 1, huge, 2, 1, 1024, nonUniform, err) == MtlStatus::InvalidArgument);
+    assert(validate_dispatch_threads(huge, 1, 1, 64, 1, 1, 1024, nonUniform, err) == MtlStatus::InvalidArgument);
+}
+
+void test_blit_copy_and_fill_planning() {
+    BufferCopyValidation cv;
+    BufferFillValidation fv;
+    std::string err;
+
+    /* Valid disjoint copy. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 256, kCanonBaseB, 4096, 512, 1024, cv, err) == MtlStatus::Ok);
+    assert(!cv.is_noop && cv.src_va == kCanonBaseA + 256 && cv.dst_va == kCanonBaseB + 512);
+
+    /* Zero-size copy is valid no-op when offsets are in range. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 4096, kCanonBaseB, 4096, 0, 0, cv, err) == MtlStatus::Ok);
+    assert(cv.is_noop);
+
+    /* Non-overlapping same-buffer copy succeeds. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 0, kCanonBaseA, 4096, 1024, 512, cv, err) == MtlStatus::Ok);
+
+    /* Overlapping same-buffer copy fails closed. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 0, kCanonBaseA, 4096, 256, 512, cv, err) == MtlStatus::Overlap);
+
+    /* OOB copy fails closed. */
+    assert(validate_buf_copy(kCanonBaseA, 4096, 3072, kCanonBaseB, 4096, 0, 2048, cv, err) == MtlStatus::OutOfBounds);
+
+    /* Fill validation + chunking. */
+    assert(validate_buf_fill(kCanonBaseA, 4096, 128, 300, fv, err) == MtlStatus::Ok);
+    assert(!fv.is_noop && fv.dst_va == kCanonBaseA + 128 && fv.size == 300);
+    assert(validate_buf_fill(kCanonBaseA, 4096, 4096, 0, fv, err) == MtlStatus::Ok);
+    assert(fv.is_noop);
+    assert(validate_buf_fill(kCanonBaseA, 4096, 4000, 200, fv, err) == MtlStatus::OutOfBounds);
+
+    assert(choose_fill_pattern_bytes(0) == 0ull);
+    assert(choose_fill_pattern_bytes(17) == kFillMinPatternBytes);
+    assert(choose_fill_pattern_bytes(5000) == 8192ull);
+    assert(choose_fill_pattern_bytes(1024ull * 1024ull * 16ull) == kFillMaxPatternBytes);
+
+    std::vector<SdmaCopyChunk> chunks;
+    const uint64_t total = 300000ull;
+    const uint64_t pat = choose_fill_pattern_bytes(total);
+    assert(plan_fill_chunks(kCanonBaseA, kCanonBaseB, total, pat, chunks, err) == MtlStatus::Ok);
+    assert(chunks.size() == 2u);
+    assert(chunks[0].src_va == kCanonBaseB && chunks[0].dst_va == kCanonBaseA && chunks[0].byte_count == pat);
+    assert(chunks[1].src_va == kCanonBaseB && chunks[1].dst_va == kCanonBaseA + pat &&
+           chunks[1].byte_count == total - pat);
+
+    /* Overlapping pattern and destination rejected. */
+    assert(plan_fill_chunks(kCanonBaseA, kCanonBaseA, 8192, 4096, chunks, err) == MtlStatus::Overlap);
+}
+
+void test_batch_aliasing_and_variant_keys() {
+    std::vector<std::vector<BindingRef>> prior;
+    prior.push_back({{kCanonBaseA, 0, 4096}, {kCanonBaseB, 0, 4096}});
+
+    /* Same BO + same offset -> safe to coalesce in same batch. */
+    assert(!batch_has_same_bo_diff_offset(prior, {{kCanonBaseA, 0, 4096}}));
+    /* Disjoint BO -> safe to coalesce. */
+    assert(!batch_has_same_bo_diff_offset(prior, {{kCanonBaseB + 0x10000ull, 0, 4096}}));
+    /* Same BO + DIFFERENT offset -> must split batch so HOST_VISIBLE barrier fires. */
+    assert(batch_has_same_bo_diff_offset(prior, {{kCanonBaseA, 256, 4096}}));
+
+    /* Variant key hashing sanity. */
+    std::unordered_set<PipelineVariantKey, PipelineVariantKeyHash> set;
+    set.insert({64, 1, 1, false});
+    set.insert({64, 1, 1, true});
+    set.insert({32, 1, 1, false});
+    assert(set.size() == 3u);
+
+    uint32_t reqd[3] = {16, 16, 1};
+    uint32_t out[3] = {0, 0, 0};
+    choose_default_local_size(reqd, out);
+    assert(out[0] == 16 && out[1] == 16 && out[2] == 1);
+
+    uint32_t zero[3] = {0, 0, 0};
+    choose_default_local_size(zero, out);
+    assert(out[0] == 64 && out[1] == 1 && out[2] == 1);
+}
+
+} // namespace
+
+int main() {
+    test_library_classification();
+    test_honest_capabilities_and_types();
+    test_buffer_alloc_validation();
+    test_buffer_binding_and_set_bytes();
+    test_dispatch_validation();
+    test_blit_copy_and_fill_planning();
+    test_batch_aliasing_and_variant_keys();
+    std::printf("test_native_m5_objc_state: PASS (all 7 pure-state/bounds suites)\n");
+    return 0;
+}

@@ -1,0 +1,1541 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Garnet Contributors.
+ *
+ * gm_native_objc_objects.mm - Pure-native Objective-C++ Metal compute, buffer,
+ * library, pipeline, queue, command-buffer, compute encoder, and blit encoder
+ * implementations over NativeComputeRunner (MES 12.1 UMQ / SDMA 7.0) and
+ * NativeMetal-AMD (MTLB/Bitcode/AIR -> NIR -> ACO).
+ */
+#import "gm_native_objc_objects.h"
+
+#include "gm_air_metadata.h"
+#include "gm_air_to_nir.h"
+#include "gm_bitcode_reader.h"
+#include "gm_mtlb_parser.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace gm::native::mtl {
+
+NSError *make_native_objc_error(NSInteger code, NSString *detail) {
+    /* Code 1 matches GMNativeMetalErrorUnsupported. */
+    return [NSError errorWithDomain:GM_NATIVE_METAL_ERROR_DOMAIN_INTERNAL
+                               code:code
+                           userInfo:@{
+                               NSLocalizedDescriptionKey : detail ?: @"native metal error",
+                               @"GarnetNativeStatus" : (code == 1) ? @"UNSUPPORTED" : @"ERROR",
+                           }];
+}
+
+static NSInteger status_to_err_code(MtlStatus st) {
+    switch (st) {
+    case MtlStatus::Unsupported:
+        return 1; /* GMNativeMetalErrorUnsupported */
+    case MtlStatus::InvalidArgument:
+    case MtlStatus::OutOfBounds:
+    case MtlStatus::Overlap:
+        return 5; /* GMNativeMetalErrorInvalidArgument */
+    case MtlStatus::InvalidState:
+    default:
+        return 4; /* GMNativeMetalErrorDispatchFailed */
+    }
+}
+
+static MTLFunctionType air_stage_to_mtl_type(gm::air::AirStage stage) {
+    switch (stage) {
+    case gm::air::AirStage::Vertex:       return MTLFunctionTypeVertex;
+    case gm::air::AirStage::Fragment:     return MTLFunctionTypeFragment;
+    case gm::air::AirStage::Compute:      return MTLFunctionTypeKernel;
+    case gm::air::AirStage::Visible:      return MTLFunctionTypeVisible;
+    case gm::air::AirStage::Intersection: return MTLFunctionTypeIntersection;
+    case gm::air::AirStage::Mesh:
+        return static_cast<MTLFunctionType>(gm::native::mtl::MtlFunctionType::Mesh);
+    case gm::air::AirStage::Object:
+        return static_cast<MTLFunctionType>(gm::native::mtl::MtlFunctionType::Object);
+    default:                              return MTLFunctionTypeKernel;
+    }
+}
+
+struct ComputeDispatchItem {
+    GarnetNativeComputePipelineState *pipeline = nil;
+    uint32_t local[3] = {1u, 1u, 1u};
+    uint32_t groups[3] = {1u, 1u, 1u};
+    uint32_t grid[3] = {0u, 0u, 0u};
+    bool useDispatchThreads = false;
+    bool isNonUniform = false;
+    std::vector<uint64_t> bufferVAs;
+    std::vector<BindingRef> bindingRefs;
+    std::vector<GarnetNativeBuffer *> retainedBuffers;
+};
+
+struct BlitCopyItem {
+    GarnetNativeBuffer *srcBuf = nil;
+    GarnetNativeBuffer *dstBuf = nil;
+    uint64_t srcVA = 0ull;
+    uint64_t dstVA = 0ull;
+    uint64_t size = 0ull;
+};
+
+struct BlitFillItem {
+    GarnetNativeBuffer *dstBuf = nil;
+    uint64_t dstVA = 0ull;
+    uint64_t size = 0ull;
+    uint8_t value = 0u;
+};
+
+enum class ExecBatchKind : uint8_t {
+    Compute = 0,
+    BlitCopy = 1,
+    BlitFill = 2,
+};
+
+struct ExecBatch {
+    ExecBatchKind kind = ExecBatchKind::Compute;
+    std::vector<ComputeDispatchItem> dispatches;
+    std::vector<std::vector<BindingRef>> dispatchBindings;
+    std::vector<BlitCopyItem> copies;
+    std::vector<BlitFillItem> fills;
+};
+
+struct SlotBinding {
+    GarnetNativeBuffer *buffer = nil;
+    uint64_t baseVA = 0ull;
+    uint64_t effectiveVA = 0ull;
+    uint64_t offset = 0ull;
+    uint64_t length = 0ull;
+    bool isTransient = false;
+};
+
+} // namespace gm::native::mtl
+
+/* -------------------------------------------------------------------------
+ * Internal command-buffer recording bridge (hidden, file-local categories)
+ * ------------------------------------------------------------------------- */
+
+@interface GarnetNativeCommandBuffer (InternalRecording)
+- (BOOL)gmAllocateTransientBytes:(const void *)bytes
+                          length:(uint64_t)length
+                        outGpuVA:(uint64_t &)outVA
+                           error:(NSError * _Nullable * _Nullable)error;
+- (void)gmRecordEncodeError:(NSError *)error;
+- (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item;
+- (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item;
+- (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item;
+- (void)gmEndActiveEncoder:(id)encoder;
+- (BOOL)gmIsEncoderActive:(id)encoder;
+@end
+
+@interface GarnetNativeComputeCommandEncoder (InternalInit)
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device;
+@end
+
+@interface GarnetNativeBlitCommandEncoder (InternalInit)
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device;
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeBuffer
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeBuffer {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    gm::native::NativeBuffer _bo;
+    NSUInteger _logicalLength;
+    MTLStorageMode _storageMode;
+    MTLCPUCacheMode _cpuCacheMode;
+    MTLResourceOptions _options;
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                               length:(NSUInteger)length
+                                bytes:(nullable const void *)bytes
+                              options:(MTLResourceOptions)options
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(2, @"device core is null");
+        }
+        return nil;
+    }
+
+    const bool isFullBar = (core->barInfo.bar_class == gm::native::BarClass::FullBar);
+    gm::native::mtl::BufferAllocDecision dec;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buffer_alloc(
+        static_cast<uint64_t>(length),
+        static_cast<uint64_t>(options),
+        core->maxWorkingSetBytes,
+        isFullBar,
+        dec,
+        err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                gm::native::mtl::status_to_err_code(st),
+                [NSString stringWithUTF8String:err.c_str()]);
+        }
+        return nil;
+    }
+    if (bytes && dec.is_private) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"newBufferWithBytes is invalid for MTLStorageModePrivate");
+        }
+        return nil;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(core->runnerMutex);
+        if (!core->runner || !core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return nil;
+        }
+        const bool ok = dec.is_private
+                            ? core->runner->alloc_private_buffer(length, _bo, err)
+                            : core->runner->alloc_buffer(length, dec.prefer_vram, _bo, err);
+        if (!ok) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    2, [NSString stringWithFormat:@"buffer alloc failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+    }
+
+    if (bytes && _bo.cpu) {
+        std::memcpy(_bo.cpu, bytes, length);
+    }
+
+    _core = std::move(core);
+    _device = device;
+    _logicalLength = length;
+    _storageMode = static_cast<MTLStorageMode>(dec.storage_mode);
+    _cpuCacheMode = static_cast<MTLCPUCacheMode>(dec.cache_mode);
+    _options = options;
+    return self;
+}
+
+- (void)dealloc {
+    if (_core && _bo.gpu_va != 0ull) {
+        std::lock_guard<std::mutex> lock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(_bo);
+        }
+    }
+}
+
+- (NSUInteger)length {
+    return _logicalLength;
+}
+
+- (nullable void *)contents {
+    return _bo.cpu;
+}
+
+- (uint64_t)gpuAddress {
+    return _bo.gpu_va;
+}
+
+- (MTLStorageMode)storageMode {
+    return _storageMode;
+}
+
+- (MTLCPUCacheMode)cpuCacheMode {
+    return _cpuCacheMode;
+}
+
+- (MTLResourceOptions)resourceOptions {
+    return _options;
+}
+
+- (void)didModifyRange:(NSRange)range {
+    std::string err;
+    const auto st = gm::native::mtl::validate_did_modify_range(
+        static_cast<uint64_t>(_logicalLength),
+        static_cast<gm::native::mtl::MtlStorageMode>(_storageMode),
+        static_cast<uint64_t>(range.location),
+        static_cast<uint64_t>(range.length),
+        err);
+    if (st == gm::native::mtl::MtlStatus::Ok && _bo.cpu) {
+        /* Ensure CPU stores to MTYPE_NC buffer are ordered before subsequent GPU submit. */
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+}
+
+- (uint64_t)gmBaseGpuVA {
+    return _bo.gpu_va;
+}
+
+- (BOOL)gmIsPrivate {
+    return (_storageMode == MTLStorageModePrivate);
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeFunction
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeFunction {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    NSString *_name;
+    NSString *_entryName;
+    MTLFunctionType _functionType;
+    NSData *_bitcodeData;
+    uint32_t _reqdWG[3];
+    uint32_t _maxTotalThreadsPerTG;
+    BOOL _requiresSimdgroup32;
+}
+
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                      device:(GarnetDevice *)device
+                        name:(NSString *)name
+                   entryName:(NSString *)entryName
+                functionType:(MTLFunctionType)functionType
+                 bitcodeData:(NSData *)bitcodeData
+                 reqdWGSize0:(uint32_t)wg0
+                 reqdWGSize1:(uint32_t)wg1
+                 reqdWGSize2:(uint32_t)wg2
+        maxTotalThreadsPerTG:(uint32_t)maxTG
+         requiresSimdgroup32:(BOOL)reqSimd32 {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _name = [name copy];
+    _entryName = [entryName copy];
+    _functionType = functionType;
+    _bitcodeData = [bitcodeData copy];
+    _reqdWG[0] = wg0;
+    _reqdWG[1] = wg1;
+    _reqdWG[2] = wg2;
+    _maxTotalThreadsPerTG = maxTG;
+    _requiresSimdgroup32 = reqSimd32;
+    return self;
+}
+
+- (NSString *)name {
+    return _name;
+}
+
+- (MTLFunctionType)functionType {
+    return _functionType;
+}
+
+- (NSData *)gmBitcodeData {
+    return _bitcodeData;
+}
+
+- (NSString *)gmEntryName {
+    return _entryName;
+}
+
+- (void)gmCopyReqdWGSize:(uint32_t *)outWG {
+    outWG[0] = _reqdWG[0];
+    outWG[1] = _reqdWG[1];
+    outWG[2] = _reqdWG[2];
+}
+
+- (uint32_t)gmMaxTotalThreadsPerTG {
+    return _maxTotalThreadsPerTG;
+}
+
+- (BOOL)gmRequiresSimdgroup32 {
+    return _requiresSimdgroup32;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeLibrary
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeLibrary {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    NSMutableDictionary<NSString *, GarnetNativeFunction *> *_exactFunctions;
+    NSMutableDictionary<NSString *, GarnetNativeFunction *> *_aliasFunctions;
+    NSMutableArray<NSString *> *_functionNames;
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                                 data:(NSData *)data
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!data || data.length == 0) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(5, @"library data is empty");
+        }
+        return nil;
+    }
+
+    _core = core;
+    _device = device;
+    _exactFunctions = [NSMutableDictionary dictionary];
+    _aliasFunctions = [NSMutableDictionary dictionary];
+    _functionNames = [NSMutableArray array];
+
+    NSData *backing = [data copy];
+    const auto *bytes = static_cast<const uint8_t *>(backing.bytes);
+    const size_t size = static_cast<size_t>(backing.length);
+    const auto kind = gm::native::mtl::classify_library_data(bytes, size);
+
+    if (kind == gm::native::mtl::LibraryContainerKind::Invalid) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                3, @"unrecognized library container (expected MTLB, FAT32, or LLVM AIR bitcode)");
+        }
+        return nil;
+    }
+
+    auto registerFunc = [&](GarnetNativeFunction *fn, const std::string &rawName) {
+        NSString *nsRaw = [NSString stringWithUTF8String:rawName.c_str()];
+        if (nsRaw && !_exactFunctions[nsRaw]) {
+            _exactFunctions[nsRaw] = fn;
+            [_functionNames addObject:nsRaw];
+        }
+        const std::string base = gm::air::extract_itanium_base_name(rawName);
+        if (!base.empty() && base != rawName) {
+            NSString *nsBase = [NSString stringWithUTF8String:base.c_str()];
+            if (nsBase && !_aliasFunctions[nsBase]) {
+                _aliasFunctions[nsBase] = fn;
+            }
+        }
+    };
+
+    if (kind == gm::native::mtl::LibraryContainerKind::Metallib ||
+        kind == gm::native::mtl::LibraryContainerKind::FatMetallib) {
+        gm::air::MtlbArchive archive;
+        std::string err;
+        if (!gm::air::parse_mtlb(bytes, size, true, archive, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"parse_mtlb failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        for (const auto &entry : archive.functions) {
+            if (!entry.has_bitcode || !entry.bitcode_ptr || entry.bitcode_size == 0u) {
+                continue;
+            }
+            NSData *bcCopy = [NSData dataWithBytes:entry.bitcode_ptr length:entry.bitcode_size];
+            uint32_t wg[3] = {0u, 0u, 0u};
+            uint32_t maxTG = 0u;
+            BOOL reqSimd32 = NO;
+            MTLFunctionType fnType =
+                static_cast<MTLFunctionType>(gm::native::mtl::map_mtlb_function_type(entry.type));
+
+            const uint8_t *rawBc = nullptr;
+            size_t rawSize = 0u;
+            std::string airErr;
+            if (gm::air::unwrap_bitcode(entry.bitcode_ptr, entry.bitcode_size, rawBc, rawSize, airErr)) {
+                gm::air::AirModule mod;
+                if (gm::air::parse_air_bitcode(rawBc, rawSize, mod, airErr) &&
+                    gm::air::parse_air_metadata(mod, airErr)) {
+                    const std::string base = gm::air::extract_itanium_base_name(entry.name);
+                    for (const auto &ep : mod.entries) {
+                        if (ep.func_name == entry.name ||
+                            gm::air::extract_itanium_base_name(ep.func_name) == base) {
+                            wg[0] = ep.reqd_workgroup_size[0];
+                            wg[1] = ep.reqd_workgroup_size[1];
+                            wg[2] = ep.reqd_workgroup_size[2];
+                            maxTG = ep.max_total_threads_per_threadgroup;
+                            reqSimd32 = ep.requires_simdgroup_32 ? YES : NO;
+                            if (fnType == 0) {
+                                fnType = gm::native::mtl::air_stage_to_mtl_type(ep.stage);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            NSString *nsName = [NSString stringWithUTF8String:entry.name.c_str()];
+            if (!nsName) {
+                continue;
+            }
+            GarnetNativeFunction *fn =
+                [[GarnetNativeFunction alloc] initWithCore:core
+                                                    device:device
+                                                      name:nsName
+                                                 entryName:nsName
+                                              functionType:fnType
+                                               bitcodeData:bcCopy
+                                               reqdWGSize0:wg[0]
+                                               reqdWGSize1:wg[1]
+                                               reqdWGSize2:wg[2]
+                                      maxTotalThreadsPerTG:maxTG
+                                       requiresSimdgroup32:reqSimd32];
+            registerFunc(fn, entry.name);
+        }
+    } else {
+        const uint8_t *rawBc = nullptr;
+        size_t rawSize = 0u;
+        std::string err;
+        if (!gm::air::unwrap_bitcode(bytes, size, rawBc, rawSize, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"unwrap_bitcode failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        gm::air::AirModule mod;
+        if (!gm::air::parse_air_bitcode(rawBc, rawSize, mod, err) ||
+            !gm::air::parse_air_metadata(mod, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"AIR parse failed: %s", err.c_str()]);
+            }
+            return nil;
+        }
+        for (const auto &ep : mod.entries) {
+            NSString *nsEntry = [NSString stringWithUTF8String:ep.func_name.c_str()];
+            if (!nsEntry) {
+                continue;
+            }
+            GarnetNativeFunction *fn =
+                [[GarnetNativeFunction alloc] initWithCore:core
+                                                    device:device
+                                                      name:nsEntry
+                                                 entryName:nsEntry
+                                              functionType:gm::native::mtl::air_stage_to_mtl_type(ep.stage)
+                                               bitcodeData:backing
+                                               reqdWGSize0:ep.reqd_workgroup_size[0]
+                                               reqdWGSize1:ep.reqd_workgroup_size[1]
+                                               reqdWGSize2:ep.reqd_workgroup_size[2]
+                                      maxTotalThreadsPerTG:ep.max_total_threads_per_threadgroup
+                                       requiresSimdgroup32:ep.requires_simdgroup_32 ? YES : NO];
+            registerFunc(fn, ep.func_name);
+        }
+    }
+
+    if (_functionNames.count == 0) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                3, @"library contains no AIR functions with bitcode");
+        }
+        return nil;
+    }
+    return self;
+}
+
+- (NSArray<NSString *> *)functionNames {
+    return [_functionNames copy];
+}
+
+- (nullable id)newFunctionWithName:(NSString *)functionName {
+    if (!functionName || functionName.length == 0) {
+        return nil;
+    }
+    GarnetNativeFunction *fn = _exactFunctions[functionName];
+    if (!fn) {
+        fn = _aliasFunctions[functionName];
+    }
+    return fn;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeComputePipelineState
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeComputePipelineState {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    GarnetNativeFunction *_function;
+    gm::native::NativeCompiledKernel _defaultKernel;
+    std::mutex _cacheMutex;
+    std::unordered_map<gm::native::mtl::PipelineVariantKey,
+                       gm::native::NativeCompiledKernel,
+                       gm::native::mtl::PipelineVariantKeyHash> _variants;
+    NSUInteger _maxTotalThreads;
+    NSUInteger _threadExecutionWidth;
+    NSUInteger _staticTGMemLen;
+}
+
+- (nullable instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                               device:(GarnetDevice *)device
+                             function:(GarnetNativeFunction *)function
+                                error:(NSError * _Nullable * _Nullable)error {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    if (!core || !function || ![function isKindOfClass:[GarnetNativeFunction class]]) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"computeFunction must be a valid GarnetNativeFunction");
+        }
+        return nil;
+    }
+    if (function.functionType != MTLFunctionTypeKernel) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(
+                5, @"computeFunction is not a compute kernel");
+        }
+        return nil;
+    }
+
+    _core = std::move(core);
+    _device = device;
+    _function = function;
+
+    uint32_t reqd[3] = {0u, 0u, 0u};
+    uint32_t defLocal[3] = {64u, 1u, 1u};
+    [function gmCopyReqdWGSize:reqd];
+    gm::native::mtl::choose_default_local_size(reqd, defLocal);
+
+    if (![self gmGetKernelForLocalSize:defLocal
+                               partial:NO
+                             outKernel:_defaultKernel
+                                 error:error]) {
+        return nil;
+    }
+
+    const uint32_t fnMaxTG = [function gmMaxTotalThreadsPerTG];
+    _maxTotalThreads = (fnMaxTG > 0u && fnMaxTG <= gm::native::mtl::kMaxThreadsPerTG)
+                           ? fnMaxTG
+                           : gm::native::mtl::kMaxThreadsPerTG;
+    _threadExecutionWidth = _defaultKernel.wave_size ? _defaultKernel.wave_size : 64u;
+    _staticTGMemLen = _defaultKernel.lds_bytes;
+    _label = [function.name copy];
+    return self;
+}
+
+- (BOOL)gmGetKernelForLocalSize:(const uint32_t *)localSize
+                        partial:(BOOL)partial
+                      outKernel:(gm::native::NativeCompiledKernel &)outKernel
+                          error:(NSError * _Nullable * _Nullable)error {
+    const gm::native::mtl::PipelineVariantKey key{
+        localSize[0], localSize[1], localSize[2], partial ? true : false,
+    };
+
+    /* Lock order: _cacheMutex -> _core->runnerMutex. */
+    std::lock_guard<std::mutex> cacheLock(_cacheMutex);
+    auto it = _variants.find(key);
+    if (it != _variants.end()) {
+        outKernel = it->second;
+        return YES;
+    }
+
+    NSData *bc = [_function gmBitcodeData];
+    NSString *entry = [_function gmEntryName];
+    if (!bc || bc.length == 0 || !entry || entry.length == 0) {
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(3, @"function missing AIR bitcode");
+        }
+        return NO;
+    }
+
+    gm::native::NativeCompiledKernel compiled;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (!_core->runner || !_core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return NO;
+        }
+        const uint32_t ls[3] = {localSize[0], localSize[1], localSize[2]};
+        if (!_core->runner->compile_air_bitcode_ex(
+                static_cast<const uint8_t *>(bc.bytes),
+                static_cast<size_t>(bc.length),
+                std::string(entry.UTF8String),
+                ls,
+                partial ? true : false,
+                compiled,
+                err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    3, [NSString stringWithFormat:@"AIR->NIR->ACO compile failed: %s", err.c_str()]);
+            }
+            return NO;
+        }
+    }
+
+    _variants.emplace(key, compiled);
+    outKernel = std::move(compiled);
+    return YES;
+}
+
+- (NSUInteger)maxTotalThreadsPerThreadgroup {
+    return _maxTotalThreads;
+}
+
+- (NSUInteger)threadExecutionWidth {
+    return _threadExecutionWidth;
+}
+
+- (NSUInteger)staticThreadgroupMemoryLength {
+    return _staticTGMemLen;
+}
+
+- (BOOL)supportIndirectCommandBuffers {
+    return NO;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeCommandQueue
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeCommandQueue {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    dispatch_queue_t _execQueue;
+    NSUInteger _maxCount;
+}
+
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                      device:(GarnetDevice *)device
+       maxCommandBufferCount:(NSUInteger)maxCount {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _maxCount = maxCount;
+    _execQueue = dispatch_queue_create("org.garnet.metal.native.queue", DISPATCH_QUEUE_SERIAL);
+    return self;
+}
+
+- (nullable id)commandBuffer {
+    if (!_core) {
+        return nil;
+    }
+    GarnetDevice *dev = self.device;
+    if (!dev) {
+        return nil;
+    }
+    return [[GarnetNativeCommandBuffer alloc] initWithCore:_core device:dev queue:self];
+}
+
+- (nullable id)commandBufferWithUnretainedReferences {
+    /* Retain safely under ARC to avoid dangling GPU references. */
+    return [self commandBuffer];
+}
+
+- (dispatch_queue_t)gmExecQueue {
+    return _execQueue;
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeCommandBuffer
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeCommandBuffer {
+    std::shared_ptr<gm::native::mtl::GarnetDeviceCore> _core;
+    std::mutex _stateMutex;
+    std::condition_variable _stateCV;
+    MTLCommandBufferStatus _status;
+    NSError *_error;
+    NSError *_encodeError;
+    BOOL _committed;
+    BOOL _completed;
+    __weak id _activeEncoder;
+    std::vector<gm::native::mtl::ExecBatch> _batches;
+    std::vector<gm::native::NativeBuffer> _transientBuffers;
+    std::vector<void (^)(id)> _completedHandlers;
+}
+
+- (instancetype)initWithCore:(std::shared_ptr<gm::native::mtl::GarnetDeviceCore>)core
+                      device:(GarnetDevice *)device
+                       queue:(GarnetNativeCommandQueue *)queue {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _core = std::move(core);
+    _device = device;
+    _commandQueue = queue;
+    _status = MTLCommandBufferStatusNotEnqueued;
+    return self;
+}
+
+- (void)dealloc {
+    [self gmReleaseTransientBuffers];
+}
+
+- (void)gmReleaseTransientBuffers {
+    std::vector<gm::native::NativeBuffer> toFree;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        toFree.swap(_transientBuffers);
+    }
+    if (!toFree.empty() && _core) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            for (auto &bo : toFree) {
+                _core->runner->free_buffer(bo);
+            }
+        }
+    }
+}
+
+- (MTLCommandBufferStatus)status {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _status;
+}
+
+- (nullable NSError *)error {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return _error;
+}
+
+- (void)enqueue {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_status == MTLCommandBufferStatusNotEnqueued) {
+        _status = MTLCommandBufferStatusEnqueued;
+    }
+}
+
+- (nullable id)computeCommandEncoder {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_committed || _activeEncoder != nil) {
+        _encodeError = gm::native::mtl::make_native_objc_error(
+            4, _committed ? @"cannot create encoder on committed command buffer"
+                          : @"another encoder is already active on command buffer");
+        return nil;
+    }
+    GarnetDevice *dev = self.device;
+    if (!dev) {
+        return nil;
+    }
+    GarnetNativeComputeCommandEncoder *enc =
+        [[GarnetNativeComputeCommandEncoder alloc] initWithCommandBuffer:self device:dev];
+    _activeEncoder = enc;
+    return enc;
+}
+
+- (nullable id)blitCommandEncoder {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_committed || _activeEncoder != nil) {
+        _encodeError = gm::native::mtl::make_native_objc_error(
+            4, _committed ? @"cannot create encoder on committed command buffer"
+                          : @"another encoder is already active on command buffer");
+        return nil;
+    }
+    GarnetDevice *dev = self.device;
+    if (!dev) {
+        return nil;
+    }
+    GarnetNativeBlitCommandEncoder *enc =
+        [[GarnetNativeBlitCommandEncoder alloc] initWithCommandBuffer:self device:dev];
+    _activeEncoder = enc;
+    return enc;
+}
+
+- (BOOL)gmAllocateTransientBytes:(const void *)bytes
+                          length:(uint64_t)length
+                        outGpuVA:(uint64_t &)outVA
+                           error:(NSError * _Nullable * _Nullable)error {
+    outVA = 0ull;
+    gm::native::NativeBuffer bo = {};
+    std::string err;
+    {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (!_core->runner || !_core->runner->is_initialized()) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(2, @"compute runner not initialized");
+            }
+            return NO;
+        }
+        if (!_core->runner->alloc_buffer(length, false, bo, err)) {
+            if (error) {
+                *error = gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"setBytes staging alloc failed: %s", err.c_str()]);
+            }
+            return NO;
+        }
+    }
+    if (!bo.cpu) {
+        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+        if (_core->runner) {
+            _core->runner->free_buffer(bo);
+        }
+        if (error) {
+            *error = gm::native::mtl::make_native_objc_error(4, @"setBytes staging buffer not mapped");
+        }
+        return NO;
+    }
+    std::memcpy(bo.cpu, bytes, static_cast<size_t>(length));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    outVA = bo.gpu_va;
+
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    _transientBuffers.push_back(bo);
+    return YES;
+}
+
+- (void)gmRecordEncodeError:(NSError *)error {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (!_encodeError) {
+        _encodeError = error;
+    }
+}
+
+- (void)gmAppendComputeDispatch:(gm::native::mtl::ComputeDispatchItem)item {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    const bool split =
+        _batches.empty() ||
+        _batches.back().kind != gm::native::mtl::ExecBatchKind::Compute ||
+        gm::native::mtl::batch_has_same_bo_diff_offset(_batches.back().dispatchBindings,
+                                                       item.bindingRefs);
+    if (split) {
+        gm::native::mtl::ExecBatch batch;
+        batch.kind = gm::native::mtl::ExecBatchKind::Compute;
+        _batches.push_back(std::move(batch));
+    }
+    auto &batch = _batches.back();
+    batch.dispatchBindings.push_back(item.bindingRefs);
+    batch.dispatches.push_back(std::move(item));
+}
+
+- (void)gmAppendBlitCopy:(gm::native::mtl::BlitCopyItem)item {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitCopy) {
+        gm::native::mtl::ExecBatch batch;
+        batch.kind = gm::native::mtl::ExecBatchKind::BlitCopy;
+        _batches.push_back(std::move(batch));
+    }
+    _batches.back().copies.push_back(std::move(item));
+}
+
+- (void)gmAppendBlitFill:(gm::native::mtl::BlitFillItem)item {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_batches.empty() || _batches.back().kind != gm::native::mtl::ExecBatchKind::BlitFill) {
+        gm::native::mtl::ExecBatch batch;
+        batch.kind = gm::native::mtl::ExecBatchKind::BlitFill;
+        _batches.push_back(std::move(batch));
+    }
+    _batches.back().fills.push_back(std::move(item));
+}
+
+- (BOOL)gmIsEncoderActive:(id)encoder {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    return (_activeEncoder == encoder);
+}
+
+- (void)gmEndActiveEncoder:(id)encoder {
+    std::lock_guard<std::mutex> lock(_stateMutex);
+    if (_activeEncoder == encoder) {
+        _activeEncoder = nil;
+    }
+}
+
+- (void)gmFinishWithError:(nullable NSError *)err {
+    [self gmReleaseTransientBuffers];
+
+    std::vector<void (^)(id)> handlers;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _error = err;
+        _status = err ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+        _completed = YES;
+        _batches.clear();
+        handlers.swap(_completedHandlers);
+    }
+    _stateCV.notify_all();
+
+    for (auto &fn : handlers) {
+        if (fn) {
+            fn(self);
+        }
+    }
+}
+
+- (NSError * _Nullable)gmExecuteBatches {
+    std::vector<gm::native::mtl::ExecBatch> work;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        _status = MTLCommandBufferStatusScheduled;
+        work.swap(_batches);
+    }
+
+    for (const auto &batch : work) {
+        if (batch.kind == gm::native::mtl::ExecBatchKind::Compute) {
+            std::vector<gm::native::NativeCompiledKernel> kernels;
+            std::vector<gm::native::NativeCompiledKernel> partialKernels;
+            std::vector<uint8_t> hasPartial(batch.dispatches.size(), 0u);
+            kernels.resize(batch.dispatches.size());
+            partialKernels.resize(batch.dispatches.size());
+            bool anyPartial = false;
+
+            for (size_t i = 0; i < batch.dispatches.size(); ++i) {
+                const auto &item = batch.dispatches[i];
+                NSError *compErr = nil;
+                if (![item.pipeline gmGetKernelForLocalSize:item.local
+                                                    partial:NO
+                                                  outKernel:kernels[i]
+                                                      error:&compErr]) {
+                    return compErr ?: gm::native::mtl::make_native_objc_error(3, @"pipeline compile failed");
+                }
+                if (item.useDispatchThreads && item.isNonUniform) {
+                    if (![item.pipeline gmGetKernelForLocalSize:item.local
+                                                        partial:YES
+                                                      outKernel:partialKernels[i]
+                                                          error:&compErr]) {
+                        return compErr ?: gm::native::mtl::make_native_objc_error(
+                            3, @"partial threadgroup variant compile failed");
+                    }
+                    hasPartial[i] = 1u;
+                    anyPartial = true;
+                }
+            }
+
+            std::vector<gm::native::NativeDispatchSpec> specs;
+            specs.reserve(batch.dispatches.size());
+            for (size_t i = 0; i < batch.dispatches.size(); ++i) {
+                const auto &item = batch.dispatches[i];
+                gm::native::NativeDispatchSpec spec;
+                spec.kernel = &kernels[i];
+                spec.partial_kernel = hasPartial[i] ? &partialKernels[i] : nullptr;
+                spec.threads[0] = item.local[0];
+                spec.threads[1] = item.local[1];
+                spec.threads[2] = item.local[2];
+                spec.groups[0] = item.groups[0];
+                spec.groups[1] = item.groups[1];
+                spec.groups[2] = item.groups[2];
+                spec.use_dispatch_threads = item.useDispatchThreads;
+                spec.dispatch_threads[0] = item.grid[0];
+                spec.dispatch_threads[1] = item.grid[1];
+                spec.dispatch_threads[2] = item.grid[2];
+                spec.buffer_vas = item.bufferVAs;
+                spec.buffer_access_flags.assign(
+                    item.bufferVAs.size(),
+                    GM_NATIVE_HAZARD_ACCESS_READ | GM_NATIVE_HAZARD_ACCESS_WRITE);
+                specs.push_back(std::move(spec));
+            }
+
+            gm::native::NativeSubmitOptions opts;
+            opts.partial_tg_override = anyPartial ? 1 : -1;
+
+            gm::native::NativeSubmitResult res;
+            {
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                res = _core->runner->run_dispatches_ex(specs, opts);
+            }
+            if (!res.ok) {
+                return gm::native::mtl::make_native_objc_error(
+                    4, [NSString stringWithFormat:@"UMQ dispatch failed: %s", res.error.c_str()]);
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitCopy) {
+            std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
+            for (const auto &c : batch.copies) {
+                uint64_t rem = c.size;
+                uint64_t sVA = c.srcVA;
+                uint64_t dVA = c.dstVA;
+                while (rem > 0ull) {
+                    const uint64_t chunk = std::min<uint64_t>(rem, GM_NATIVE_SDMA7_COPY_LINEAR_MAX_BYTES);
+                    sdmaOps.push_back({sVA, dVA, chunk});
+                    sVA += chunk;
+                    dVA += chunk;
+                    rem -= chunk;
+                    if (sdmaOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch) {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        const auto res = _core->runner->run_sdma_copies(sdmaOps);
+                        if (!res.ok) {
+                            return gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+                        }
+                        sdmaOps.clear();
+                    }
+                }
+            }
+            if (!sdmaOps.empty()) {
+                std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                const auto res = _core->runner->run_sdma_copies(sdmaOps);
+                if (!res.ok) {
+                    return gm::native::mtl::make_native_objc_error(
+                        4, [NSString stringWithFormat:@"SDMA copy failed: %s", res.error.c_str()]);
+                }
+            }
+        } else if (batch.kind == gm::native::mtl::ExecBatchKind::BlitFill) {
+            for (const auto &f : batch.fills) {
+                const uint64_t patBytes = gm::native::mtl::choose_fill_pattern_bytes(f.size);
+                gm::native::NativeBuffer patBO = {};
+                std::string err;
+                {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    if (!_core->runner->alloc_buffer(patBytes, false, patBO, err)) {
+                        return gm::native::mtl::make_native_objc_error(
+                            4, [NSString stringWithFormat:@"fillBuffer pattern alloc failed: %s",
+                                                          err.c_str()]);
+                    }
+                }
+                if (!patBO.cpu) {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    _core->runner->free_buffer(patBO);
+                    return gm::native::mtl::make_native_objc_error(
+                        4, @"fillBuffer pattern buffer not CPU-mapped");
+                }
+                std::memset(patBO.cpu, f.value, static_cast<size_t>(patBytes));
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+
+                std::vector<gm::native::mtl::SdmaCopyChunk> chunks;
+                const auto pst = gm::native::mtl::plan_fill_chunks(
+                    f.dstVA, patBO.gpu_va, f.size, patBytes, chunks, err);
+                if (pst != gm::native::mtl::MtlStatus::Ok) {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    _core->runner->free_buffer(patBO);
+                    return gm::native::mtl::make_native_objc_error(
+                        gm::native::mtl::status_to_err_code(pst),
+                        [NSString stringWithUTF8String:err.c_str()]);
+                }
+
+                NSError *sdmaErr = nil;
+                std::vector<gm::native::NativeComputeRunner::NativeSdmaCopySpec> sdmaOps;
+                for (size_t i = 0; i < chunks.size(); ++i) {
+                    sdmaOps.push_back({chunks[i].src_va, chunks[i].dst_va, chunks[i].byte_count});
+                    if (sdmaOps.size() >= gm::native::mtl::kMaxSdmaCopiesPerBatch ||
+                        i + 1u == chunks.size()) {
+                        std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                        const auto res = _core->runner->run_sdma_copies(sdmaOps);
+                        sdmaOps.clear();
+                        if (!res.ok) {
+                            sdmaErr = gm::native::mtl::make_native_objc_error(
+                                4, [NSString stringWithFormat:@"SDMA fill copy failed: %s",
+                                                              res.error.c_str()]);
+                            break;
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> runLock(_core->runnerMutex);
+                    _core->runner->free_buffer(patBO);
+                }
+                if (sdmaErr) {
+                    return sdmaErr;
+                }
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)commit {
+    NSError *immediateErr = nil;
+    GarnetNativeCommandQueue *queue = self.commandQueue;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (_committed) {
+            return;
+        }
+        _committed = YES;
+        if (_activeEncoder != nil) {
+            immediateErr = gm::native::mtl::make_native_objc_error(
+                4, @"commit called while a command encoder is still active");
+        } else if (_encodeError) {
+            immediateErr = _encodeError;
+        } else if (!queue) {
+            immediateErr = gm::native::mtl::make_native_objc_error(
+                4, @"commandQueue released before commit");
+        } else {
+            _status = MTLCommandBufferStatusCommitted;
+        }
+    }
+
+    if (immediateErr) {
+        [self gmFinishWithError:immediateErr];
+        return;
+    }
+
+    GarnetNativeCommandBuffer *strongSelf = self;
+    dispatch_async([queue gmExecQueue], ^{
+        NSError *execErr = [strongSelf gmExecuteBatches];
+        [strongSelf gmFinishWithError:execErr];
+    });
+}
+
+- (void)waitUntilCompleted {
+    std::unique_lock<std::mutex> lock(_stateMutex);
+    if (!_committed) {
+        return;
+    }
+    _stateCV.wait(lock, [&]() { return _completed; });
+}
+
+- (void)addCompletedHandler:(void (^)(id commandBuffer))block {
+    if (!block) {
+        return;
+    }
+    void (^copyBlock)(id) = [block copy];
+    bool alreadyDone = false;
+    {
+        std::lock_guard<std::mutex> lock(_stateMutex);
+        if (_completed) {
+            alreadyDone = true;
+        } else {
+            _completedHandlers.push_back(copyBlock);
+        }
+    }
+    if (alreadyDone) {
+        copyBlock(self);
+    }
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeComputeCommandEncoder
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeComputeCommandEncoder {
+    GarnetNativeCommandBuffer *_cmdBuf;
+    GarnetNativeComputePipelineState *_pipeline;
+    gm::native::mtl::SlotBinding _slots[gm::native::mtl::kMaxBufferBindings];
+    uint32_t _maxBoundSlotPlusOne;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _cmdBuf = cmdBuf;
+    _device = device;
+    _maxBoundSlotPlusOne = 0u;
+    _ended = NO;
+    return self;
+}
+
+- (void)setComputePipelineState:(id)pipelineState {
+    if (_ended) {
+        return;
+    }
+    if (!pipelineState || ![pipelineState isKindOfClass:[GarnetNativeComputePipelineState class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setComputePipelineState requires GarnetNativeComputePipelineState")];
+        return;
+    }
+    _pipeline = static_cast<GarnetNativeComputePipelineState *>(pipelineState);
+}
+
+- (void)setBuffer:(nullable id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    if (buffer && ![buffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setBuffer requires GarnetNativeBuffer or nil")];
+        return;
+    }
+    GarnetNativeBuffer *gbuf = static_cast<GarnetNativeBuffer *>(buffer);
+    uint64_t effVA = 0ull;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buffer_binding(
+        static_cast<uint32_t>(index),
+        gbuf == nil,
+        gbuf ? [gbuf gmBaseGpuVA] : 0ull,
+        gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull,
+        static_cast<uint64_t>(offset),
+        effVA,
+        err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    auto &slot = _slots[index];
+    slot.buffer = gbuf;
+    slot.baseVA = gbuf ? [gbuf gmBaseGpuVA] : 0ull;
+    slot.effectiveVA = effVA;
+    slot.offset = static_cast<uint64_t>(offset);
+    slot.length = gbuf ? static_cast<uint64_t>(gbuf.length) : 0ull;
+    slot.isTransient = false;
+    if (index + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
+    }
+}
+
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    if (index >= gm::native::mtl::kMaxBufferBindings) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setBufferOffset index exceeds 31")];
+        return;
+    }
+    if (_slots[index].isTransient || !_slots[index].buffer) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"setBufferOffset called with no buffer bound at index")];
+        return;
+    }
+    [self setBuffer:_slots[index].buffer offset:offset atIndex:index];
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    if (_ended) {
+        return;
+    }
+    std::string err;
+    const auto st = gm::native::mtl::validate_set_bytes(
+        static_cast<uint32_t>(index),
+        bytes != nullptr,
+        static_cast<uint64_t>(length),
+        err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    uint64_t gpuVA = 0ull;
+    NSError *allocErr = nil;
+    if (![_cmdBuf gmAllocateTransientBytes:bytes
+                                    length:static_cast<uint64_t>(length)
+                                  outGpuVA:gpuVA
+                                     error:&allocErr]) {
+        [_cmdBuf gmRecordEncodeError:allocErr ?: gm::native::mtl::make_native_objc_error(
+            4, @"setBytes transient upload failed")];
+        return;
+    }
+
+    auto &slot = _slots[index];
+    slot.buffer = nil;
+    slot.baseVA = gpuVA;
+    slot.effectiveVA = gpuVA;
+    slot.offset = 0ull;
+    slot.length = static_cast<uint64_t>(length);
+    slot.isTransient = true;
+    if (index + 1u > _maxBoundSlotPlusOne) {
+        _maxBoundSlotPlusOne = static_cast<uint32_t>(index + 1u);
+    }
+}
+
+- (void)gmSnapshotAndAppendItem:(gm::native::mtl::ComputeDispatchItem &)item {
+    item.pipeline = _pipeline;
+    item.bufferVAs.resize(_maxBoundSlotPlusOne, 0ull);
+    item.bindingRefs.reserve(_maxBoundSlotPlusOne);
+    for (uint32_t i = 0u; i < _maxBoundSlotPlusOne; ++i) {
+        item.bufferVAs[i] = _slots[i].effectiveVA;
+        if (_slots[i].baseVA != 0ull) {
+            item.bindingRefs.push_back(
+                {_slots[i].baseVA, _slots[i].offset, _slots[i].length});
+        }
+        if (_slots[i].buffer) {
+            item.retainedBuffers.push_back(_slots[i].buffer);
+        }
+    }
+    [_cmdBuf gmAppendComputeDispatch:std::move(item)];
+}
+
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) {
+        return;
+    }
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"dispatchThreadgroups called without compute pipeline state")];
+        return;
+    }
+
+    std::string err;
+    const auto st = gm::native::mtl::validate_dispatch_threadgroups(
+        threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
+        threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+        static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    gm::native::mtl::ComputeDispatchItem item;
+    item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    item.local[1] = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    item.local[2] = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+    item.groups[0] = static_cast<uint32_t>(threadgroupsPerGrid.width);
+    item.groups[1] = static_cast<uint32_t>(threadgroupsPerGrid.height);
+    item.groups[2] = static_cast<uint32_t>(threadgroupsPerGrid.depth);
+    item.useDispatchThreads = false;
+    item.isNonUniform = false;
+    [self gmSnapshotAndAppendItem:item];
+}
+
+- (void)dispatchThreads:(MTLSize)threadsPerGrid
+  threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    if (_ended) {
+        return;
+    }
+    if (!_pipeline) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            4, @"dispatchThreads called without compute pipeline state")];
+        return;
+    }
+
+    bool nonUniform = false;
+    std::string err;
+    const auto st = gm::native::mtl::validate_dispatch_threads(
+        threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth,
+        threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+        static_cast<uint32_t>(_pipeline.maxTotalThreadsPerThreadgroup), nonUniform, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+
+    gm::native::mtl::ComputeDispatchItem item;
+    item.local[0] = static_cast<uint32_t>(threadsPerThreadgroup.width);
+    item.local[1] = static_cast<uint32_t>(threadsPerThreadgroup.height);
+    item.local[2] = static_cast<uint32_t>(threadsPerThreadgroup.depth);
+    item.grid[0] = static_cast<uint32_t>(threadsPerGrid.width);
+    item.grid[1] = static_cast<uint32_t>(threadsPerGrid.height);
+    item.grid[2] = static_cast<uint32_t>(threadsPerGrid.depth);
+    item.groups[0] = static_cast<uint32_t>((threadsPerGrid.width + item.local[0] - 1ull) / item.local[0]);
+    item.groups[1] = static_cast<uint32_t>((threadsPerGrid.height + item.local[1] - 1ull) / item.local[1]);
+    item.groups[2] = static_cast<uint32_t>((threadsPerGrid.depth + item.local[2] - 1ull) / item.local[2]);
+    item.useDispatchThreads = true;
+    item.isNonUniform = nonUniform;
+    [self gmSnapshotAndAppendItem:item];
+}
+
+- (void)endEncoding {
+    if (_ended) {
+        return;
+    }
+    _ended = YES;
+    [_cmdBuf gmEndActiveEncoder:self];
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+ * GarnetNativeBlitCommandEncoder
+ * ------------------------------------------------------------------------- */
+
+@implementation GarnetNativeBlitCommandEncoder {
+    GarnetNativeCommandBuffer *_cmdBuf;
+    BOOL _ended;
+}
+
+- (instancetype)initWithCommandBuffer:(GarnetNativeCommandBuffer *)cmdBuf
+                               device:(GarnetDevice *)device {
+    self = [super init];
+    if (!self) {
+        return nil;
+    }
+    _cmdBuf = cmdBuf;
+    _device = device;
+    _ended = NO;
+    return self;
+}
+
+- (void)copyFromBuffer:(id)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+              toBuffer:(id)destinationBuffer
+     destinationOffset:(NSUInteger)destinationOffset
+                  size:(NSUInteger)size {
+    if (_ended) {
+        return;
+    }
+    if (![sourceBuffer isKindOfClass:[GarnetNativeBuffer class]] ||
+        ![destinationBuffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"copyFromBuffer requires valid GarnetNativeBuffer operands")];
+        return;
+    }
+    auto *src = static_cast<GarnetNativeBuffer *>(sourceBuffer);
+    auto *dst = static_cast<GarnetNativeBuffer *>(destinationBuffer);
+    gm::native::mtl::BufferCopyValidation v;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buf_copy(
+        [src gmBaseGpuVA], static_cast<uint64_t>(src.length), static_cast<uint64_t>(sourceOffset),
+        [dst gmBaseGpuVA], static_cast<uint64_t>(dst.length), static_cast<uint64_t>(destinationOffset),
+        static_cast<uint64_t>(size), v, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) {
+        return;
+    }
+    gm::native::mtl::BlitCopyItem item;
+    item.srcBuf = src;
+    item.dstBuf = dst;
+    item.srcVA = v.src_va;
+    item.dstVA = v.dst_va;
+    item.size = v.size;
+    [_cmdBuf gmAppendBlitCopy:std::move(item)];
+}
+
+- (void)fillBuffer:(id)buffer range:(NSRange)range value:(uint8_t)value {
+    if (_ended) {
+        return;
+    }
+    if (![buffer isKindOfClass:[GarnetNativeBuffer class]]) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            5, @"fillBuffer requires valid GarnetNativeBuffer operand")];
+        return;
+    }
+    auto *dst = static_cast<GarnetNativeBuffer *>(buffer);
+    gm::native::mtl::BufferFillValidation v;
+    std::string err;
+    const auto st = gm::native::mtl::validate_buf_fill(
+        [dst gmBaseGpuVA],
+        static_cast<uint64_t>(dst.length),
+        static_cast<uint64_t>(range.location),
+        static_cast<uint64_t>(range.length),
+        v, err);
+    if (st != gm::native::mtl::MtlStatus::Ok) {
+        [_cmdBuf gmRecordEncodeError:gm::native::mtl::make_native_objc_error(
+            gm::native::mtl::status_to_err_code(st),
+            [NSString stringWithUTF8String:err.c_str()])];
+        return;
+    }
+    if (v.is_noop) {
+        return;
+    }
+    gm::native::mtl::BlitFillItem item;
+    item.dstBuf = dst;
+    item.dstVA = v.dst_va;
+    item.size = v.size;
+    item.value = value;
+    [_cmdBuf gmAppendBlitFill:std::move(item)];
+}
+
+- (void)endEncoding {
+    if (_ended) {
+        return;
+    }
+    _ended = YES;
+    [_cmdBuf gmEndActiveEncoder:self];
+}
+
+@end
