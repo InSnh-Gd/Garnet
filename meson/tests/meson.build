@@ -757,6 +757,21 @@ native_m4a_features_test = executable(
 )
 test('native-m4a-features', native_m4a_features_test, suite: ['host', 'metal', 'native'])
 
+native_m4b_rt_test = executable(
+  'garnet-native-m4b-rt-test',
+  files(
+    '../../src/garnet-metal/tests/test_native_m4b_rt.cpp',
+    '../../src/garnet-metal/native/gm_native_rt_bvh8.cpp',
+    '../../src/garnet-metal/native/gm_native_rt_ift.cpp',
+    '../../src/garnet-metal/native/gm_native_nir_bundle.cpp',
+  ),
+  include_directories: [inc_garnet_metal, inc_emu_rdna4],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  link_with: [emu_rdna4_lib],
+)
+test('native-m4b-rt', native_m4b_rt_test, suite: ['host', 'metal', 'native'])
+
 if has_vulkan_headers
   issue21_metal_core_test = executable(
     'test-core-issue21-metal',
