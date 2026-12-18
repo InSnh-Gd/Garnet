@@ -100,6 +100,26 @@ run_target(
   },
 )
 
+# Pure-native static-link GarnetMetal.bundle (zero libvtn / zero RADV / zero m2vrt).
+# Requires GARNET_MESA_SRC, GARNET_MESA_BUILD_DIR, and GARNET_NATIVEMETAL_SRC in the environment.
+native_metal_env = {
+  'GARNET_OPT_BASELINE': metal_opt_baseline,
+  'GARNET_LTO_MODE': garnet_lto_env_mode,
+}
+if garnet_sign_ca_dir != ''
+  native_metal_env += {'GARNET_SIGN_CA_DIR': garnet_sign_ca_dir}
+endif
+
+run_target(
+  'garnet-native-metal',
+  command: [
+    prog_bash,
+    garnet_src_root / 'tools/rdna4/build-native-metal.sh',
+    '--out-dir', macos_stage / 'garnet-native-metal',
+  ],
+  env: native_metal_env,
+)
+
 # Garnet.app + garnetctl (Swift CLI + SwiftUI app).
 run_target(
   'garnet-app',
