@@ -108,7 +108,8 @@ static nir_shader * _Nullable lower_air_func_to_nir(GarnetNativeFunction *fn,
     const std::string wantBase = gm::air::extract_itanium_base_name(want);
     const gm::air::AirEntryPointMeta *entry = nullptr;
     for (const auto &ep : mod.entries) {
-        if (ep.func_name == want || gm::air::extract_itanium_base_name(ep.func_name) == wantBase) {
+        if (ep.func_name == want ||
+            (!wantBase.empty() && gm::air::extract_itanium_base_name(ep.func_name) == wantBase)) {
             entry = &ep;
             break;
         }

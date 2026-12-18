@@ -697,35 +697,22 @@ bool run_suite_m3_fsr3_live(gm::native::NativeComputeRunner &runner,
             LIVE_CHECK(false, err.c_str());
         }
 
-        /*
-         * Fold vulkan_resource_index .binding into src[0] so gm_mesa_aco_descriptors
-         * (decode_vulkan_res_index, which reads src[0] as the Stage Table slot) loads
-         * the exact T#/S#/UBO slots instead of slot 0 (kExtDescBase = 0x1800).
-         */
+        /* gm_mesa_lower_fsr3_nir_for_gfx12 already folds Stage Table slot offsets
+         * into vulkan_resource_index src[0] with .binding = 0; assert no residual
+         * non-zero .binding exists so slots can never be double-counted. */
         nir_foreach_function_impl (impl, nir) {
-            nir_builder fb = nir_builder_create(impl);
-            bool fchanged = false;
             nir_foreach_block (block, impl) {
                 nir_foreach_instr (instr, block) {
                     if (instr->type != nir_instr_type_intrinsic)
                         continue;
                     nir_intrinsic_instr *vri = nir_instr_as_intrinsic(instr);
-                    if (vri->intrinsic != nir_intrinsic_vulkan_resource_index)
-                        continue;
-                    const uint32_t bind = nir_intrinsic_binding(vri);
-                    if (bind == 0u)
-                        continue;
-                    fb.cursor = nir_before_instr(instr);
-                    nir_def *folded = nir_iadd_imm(&fb, vri->src[0].ssa, static_cast<int>(bind));
-                    nir_src_rewrite(&vri->src[0], folded);
-                    nir_intrinsic_set_binding(vri, 0u);
-                    fchanged = true;
+                    if (vri->intrinsic == nir_intrinsic_vulkan_resource_index) {
+                        LIVE_CHECK(nir_intrinsic_binding(vri) == 0u,
+                                   "FSR3 vulkan_resource_index must have .binding == 0 after lowering");
+                    }
                 }
             }
-            if (fchanged)
-                nir_progress(true, impl, nir_metadata_control_flow);
         }
-        NIR_PASS(_, nir, nir_opt_constant_folding);
 
         gm_aco_compute_compile_options copts{};
         copts.family = rad_info.family;

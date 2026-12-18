@@ -473,7 +473,7 @@ struct SlotBinding {
                     const std::string base = gm::air::extract_itanium_base_name(entry.name);
                     for (const auto &ep : mod.entries) {
                         if (ep.func_name == entry.name ||
-                            gm::air::extract_itanium_base_name(ep.func_name) == base) {
+                            (!base.empty() && gm::air::extract_itanium_base_name(ep.func_name) == base)) {
                             wg[0] = ep.reqd_workgroup_size[0];
                             wg[1] = ep.reqd_workgroup_size[1];
                             wg[2] = ep.reqd_workgroup_size[2];
