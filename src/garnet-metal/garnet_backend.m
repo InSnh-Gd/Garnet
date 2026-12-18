@@ -15,6 +15,7 @@
 #include <limits.h>
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
+#include <os/log.h>
 #endif
 #include <stdarg.h>
 #include <stdio.h>
@@ -939,6 +940,24 @@ GARNET_INTERNAL void rdna4_verbose_log(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
+}
+
+GARNET_INTERNAL void rdna4_diag_log(const char *fmt, ...) {
+    if (!fmt) return;
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+#ifdef __APPLE__
+    static os_log_t s_diagLog = NULL;
+    static dispatch_once_t s_diagOnce;
+    dispatch_once(&s_diagOnce, ^{ s_diagLog = os_log_create("org.garnet.metal", "diag"); });
+    os_log_with_type(s_diagLog, OS_LOG_TYPE_DEFAULT, "%{public}s", buf);
+#endif
+    if (g_verboseOn) {
+        fprintf(stderr, "[garnet-metal] %s\n", buf);
+    }
 }
 
 GARNET_INTERNAL NSError *rdna4_err(NSInteger code, NSString *msg) {

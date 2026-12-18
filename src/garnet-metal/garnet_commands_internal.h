@@ -60,6 +60,13 @@ typedef struct {
     rdna4dc_enc dc;
 } RDNA4RenderEncCache;
 
+@interface GarnetIOSWriteback : NSObject {
+@public
+    RDNA4Buffer *buffer;
+    uint64_t gen;
+}
+@end
+
 @interface RDNA4CommandSegment : NSObject {
 @public
     VkCommandBuffer _vk;
@@ -73,7 +80,7 @@ typedef struct {
     NSMutableArray *signals;
     NSMutableArray<RDNA4FenceCheckpoint *> *fenceUpdates;
     NSMutableArray<RDNA4FenceCheckpoint *> *fenceWaits;
-    NSMapTable<RDNA4Texture *, RDNA4Buffer *> *iosWritebacks;
+    NSMapTable<RDNA4Texture *, GarnetIOSWriteback *> *iosWritebacks;
     NSMapTable *iosUploads;
     NSMutableSet<RDNA4Texture *> *iosWritten;
     NSMutableSet *argumentRefs;
@@ -238,7 +245,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     NSMutableArray<RDNA4Texture *> *_linearInitTextures;
     NSMutableArray<RDNA4Texture *> *_eventDirty;
     NSMutableSet<RDNA4Texture *> *_eventFlushed;
-    NSMapTable<RDNA4Texture *, RDNA4Buffer *> *_iosWritebacks;
+    NSMapTable<RDNA4Texture *, GarnetIOSWriteback *> *_iosWritebacks;
+    _Atomic bool _syncWaiterWaiting;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceUpdates;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceWaits;
     NSUInteger _fenceUpdatesSealedCount;
@@ -590,6 +598,8 @@ GARNET_INTERNAL_EXTERN void rdna4_cb_mark_texture_written(RDNA4CommandBuffer *cb
 GARNET_INTERNAL_EXTERN BOOL rdna4_cb_needs_texture_upload(RDNA4CommandBuffer *cb, RDNA4Texture *tex, uint64_t cbId);
 GARNET_INTERNAL_EXTERN void rdna4_cb_sync_texture_upload(RDNA4CommandBuffer *cb, VkCommandBuffer cmd, RDNA4Texture *tex, BOOL compute, uint64_t cbId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_publish_staging(RDNA4Texture *tex, RDNA4Buffer *staging);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ios_publish_staging_gen(RDNA4Texture *tex, RDNA4Buffer *staging,
+                                                          uint64_t entryGen, BOOL forceSyncPublish);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_record_writeback(VkCommandBuffer cmd, RDNA4Texture *tex,
                                                        RDNA4Buffer *staging, BOOL isComputeQueue);
 GARNET_INTERNAL_EXTERN NSArray<id<MTLCounterSet>> *rdna4_device_counter_sets(void);

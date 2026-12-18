@@ -269,6 +269,7 @@ typedef enum {
     GM_SHARED_VRAM_FORCE_OFF           = 1,
     GM_SHARED_VRAM_FORCE_ON            = 2,
     GM_SHARED_VRAM_GTT_PREFER_FALLBACK = 3,
+    GM_SHARED_VRAM_GTT_ONLY            = 4,
 } gm_shared_vram_mode_t;
 
 typedef struct {

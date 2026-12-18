@@ -93,6 +93,9 @@ GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKi
 }
 @end
 
+@implementation GarnetIOSWriteback
+@end
+
 static BOOL gm_cb_record_linear_init(VkCommandBuffer cmd, NSArray<RDNA4Texture *> *textures, BOOL isCompute) {
     if (cmd == VK_NULL_HANDLE || !textures.count || !RDNA4R.ok) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
@@ -306,18 +309,28 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_ex(VkCommandBuffer cmd, RDNA4Texture *t
 }
 
 static BOOL gm_cb_publish_iosurface_staging(RDNA4CommandBuffer *cb,
-                                             NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
+                                             NSMapTable<RDNA4Texture *, GarnetIOSWriteback *> *writes,
+                                             BOOL forceSyncPublish) {
+    if (!writes || !writes.count) return YES;
+    const BOOL syncWaiter = (cb && atomic_load_explicit(&cb->_syncWaiterWaiting, memory_order_acquire)) ? YES : NO;
+    const BOOL mustPublish = forceSyncPublish || syncWaiter;
     for (RDNA4Texture *t in writes.keyEnumerator) {
-        if (!rdna4_ios_publish_staging(t, [writes objectForKey:t])) {
+        GarnetIOSWriteback *wb = [writes objectForKey:t];
+        if (!wb || !wb->buffer) continue;
+        if (!rdna4_ios_publish_staging_gen(t, wb->buffer, wb->gen, mustPublish)) {
             [cb rdna4Fail:rdna4_err(51, @"IOSurface writeback publication failed")];
             return NO;
         }
+        if (cb && cb->_iosWritebacks && cb->_iosWritebacks != writes) {
+            [cb->_iosWritebacks removeObjectForKey:t];
+        }
     }
+    [writes removeAllObjects];
     return YES;
 }
 
 static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
-                                      NSMapTable<RDNA4Texture *, RDNA4Buffer *> *writes) {
+                                      NSMapTable<RDNA4Texture *, GarnetIOSWriteback *> *writes) {
     (void)iow;
     (void)writes;
     if (cb) rdna4_ios_end_pending_publish(cb->_core.cb_id);
@@ -1577,15 +1590,42 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (!staging || !rdna4_ios_record_writeback(cmd, root, staging, _core.uses_compute_queue)) return NO;
     if (staging == root->_iosStaging) [self rdna4RetainEncoded:staging];
     _hasIOSWritebacks = YES;
+    GarnetIOSWriteback *wb = [GarnetIOSWriteback new];
+    wb->buffer = staging;
+    wb->gen = 0ull;
 
     if (_curSegment) {
         if (!_curSegment->iosWritebacks) _curSegment->iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
-        [_curSegment->iosWritebacks setObject:staging forKey:root];
+        [_curSegment->iosWritebacks setObject:wb forKey:root];
     } else {
         if (!_iosWritebacks) _iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
-        [_iosWritebacks setObject:staging forKey:root];
+        [_iosWritebacks setObject:wb forKey:root];
     }
     return YES;
+}
+
+- (void)rdna4StampCommittedWritebackGens GM_OBJC_DIRECT {
+    if (_eventSegments.count > 0u) {
+        for (RDNA4CommandSegment *seg in _eventSegments) {
+            if (!seg || !seg->iosWritebacks.count) continue;
+            for (RDNA4Texture *root in seg->iosWritebacks.keyEnumerator) {
+                GarnetIOSWriteback *wb = [seg->iosWritebacks objectForKey:root];
+                if (wb && wb->gen == 0ull) {
+                    wb->gen = atomic_fetch_add_explicit(&root->_iosWritebackLatestGen, 1ull,
+                                                        memory_order_acq_rel) + 1ull;
+                }
+            }
+        }
+    }
+    if (_iosWritebacks && _iosWritebacks.count > 0u) {
+        for (RDNA4Texture *root in _iosWritebacks.keyEnumerator) {
+            GarnetIOSWriteback *wb = [_iosWritebacks objectForKey:root];
+            if (wb && wb->gen == 0ull) {
+                wb->gen = atomic_fetch_add_explicit(&root->_iosWritebackLatestGen, 1ull,
+                                                    memory_order_acq_rel) + 1ull;
+            }
+        }
+    }
 }
 
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd {
@@ -2721,14 +2761,14 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
             if (seg->iosWritebacks.count) {
                 if (_priorIOSurfaceHandoff)
                     dispatch_group_wait(_priorIOSurfaceHandoff, DISPATCH_TIME_FOREVER);
-                if (!gm_cb_publish_iosurface_staging(self, seg->iosWritebacks)) {
+                if (!gm_cb_publish_iosurface_staging(self, seg->iosWritebacks, YES)) {
                     [self rdna4FailAllEventSegmentSignalsFrom:i];
                     [self rdna4RetireCompleted];
                     return;
                 }
-                if (!_iosWritebacks) _iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
-                for (RDNA4Texture *t in seg->iosWritebacks.keyEnumerator)
-                    [_iosWritebacks setObject:[seg->iosWritebacks objectForKey:t] forKey:t];
+                /* Mid-segment publish already copied and cleared seg->iosWritebacks (and
+                 * removed matching keys from _iosWritebacks); do not re-add them so final
+                 * rdna4RetireCompleted never performs a duplicate CPU copy. */
                 seg->iosWritebacks = nil;
             }
             if (seg->fenceUpdates.count > 0u) {
@@ -3093,6 +3133,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         if (err) *err = _encErr;
         return NO;
     }
+    [self rdna4StampCommittedWritebackGens];
 
     if (_q && RDNA4R.ok) {
         const BOOL useCompQ = (_core.uses_compute_queue && _eventSegments.count == 0u && !_segQueue.has_pm4) ? YES : NO;
@@ -3805,6 +3846,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
     const BOOL needPublish = (_iow.count > 0u && !_iowPublished && !_encErr) ? YES : NO;
+    const BOOL forceSyncPub = (_pendingEventSignals.count > 0u || _presentDrawables.count > 0u) ? YES : NO;
     const uint64_t pubCbId = _core.cb_id;
     pthread_mutex_unlock(&_retireMu);
 
@@ -3825,7 +3867,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     BOOL didPublish = NO;
     if (needPublish) {
         const BOOL needStagePub = (!_eventSegments.count || _pendingTailIOSWritebackPublish) ? YES : NO;
-        if (!needStagePub || gm_cb_publish_iosurface_staging(self, _iosWritebacks)) {
+        if (!needStagePub || gm_cb_publish_iosurface_staging(self, _iosWritebacks, forceSyncPub)) {
             gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
             didPublish = YES;
         }
@@ -4268,6 +4310,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
 }
 
 - (void)waitUntilCompleted {
+    atomic_store_explicit(&_syncWaiterWaiting, true, memory_order_release);
     if (!_committed) [self commit];
     gm_cb_wait_submission(self);
     if (_asyncCommitted && _retireDoneSem) {
@@ -4808,6 +4851,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch
                        syncobjHandle:(uint32_t)syncobjHandle
                           fenceValue:(uint64_t)fenceValue {
+    [self rdna4StampCommittedWritebackGens];
     if (_core.linear_init_cmd != VK_NULL_HANDLE) {
         for (RDNA4Texture *t in _linearInitTextures) {
             if ([t rdna4LinearNeedsInit]) [t rdna4LinearDidSubmit];
@@ -4848,7 +4892,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
 
 - (void)rdna4RetireMetal4Recording {
     const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR) &&
-        gm_cb_publish_iosurface_staging(self, _iosWritebacks);
+        gm_cb_publish_iosurface_staging(self, _iosWritebacks, NO);
     if (rdna4mtl4_ioaccel_publish_on_retire(_ioAccelWrittenTextures.count > 0u,
                                             _ioAccelSharedWritesPublished ? true : false,
                                             ok ? true : false)) {

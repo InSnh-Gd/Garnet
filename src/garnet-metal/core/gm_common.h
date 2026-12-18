@@ -55,6 +55,15 @@ static inline void gm_wc_sfence(void) {
 #endif
 }
 
+/* Rate-limit predicate for default-visible failure/fallback diagnostics:
+ * returns true for the first 8 hits (1..8) and every power-of-two hit thereafter
+ * (16, 32, 64, ...). Thread-safe via relaxed atomic increment. */
+static inline bool gm_diag_rate_limit_hit(_Atomic uint64_t *counter, uint64_t *out_count) {
+    const uint64_t n = atomic_fetch_add_explicit(counter, 1ull, memory_order_relaxed) + 1ull;
+    if (out_count) *out_count = n;
+    return (n <= 8ull) || ((n & (n - 1ull)) == 0ull);
+}
+
 /* Acyclic lock hierarchy (Ranks 1..5). Lower rank must always be acquired before higher rank. */
 typedef enum {
     GM_LOCK_RANK_NONE     = 0,

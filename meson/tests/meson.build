@@ -677,3 +677,23 @@ pm4_gfx3d_test = executable(
   dependencies: [dep_m, dep_dl, dep_threads],
 )
 test('pm4-gfx3d', pm4_gfx3d_test, suite: ['host', 'metal', 'pm4'])
+
+if has_vulkan_headers
+  issue21_metal_core_test = executable(
+    'test-core-issue21-metal',
+    files(
+      '../../src/garnet-metal/tests/test-core-issue21-metal.c',
+      '../../src/garnet-metal/tests/mock_vk_device.c',
+      '../../src/garnet-metal/core/gm_gate_policy.c',
+      '../../src/garnet-metal/core/gm_memory_pool.c',
+      '../../src/garnet-metal/core/gm_surface_display.c',
+      '../../src/garnet-metal/core/gm_texture_format.c',
+      '../../src/garnet-metal/core/gm_vk_device.c',
+    ),
+    include_directories: [inc_garnet_metal, inc_garnet_src],
+    c_args: pm4_host_c_args + garnet_vk_c_args,
+    link_args: garnet_host_test_link_args,
+    dependencies: [dep_m, dep_dl, dep_threads],
+  )
+  test('test-core-issue21-metal', issue21_metal_core_test, suite: ['host', 'metal', 'v030'])
+endif

@@ -383,6 +383,12 @@ typedef struct {
     bool                     allow_oom_fallback;
 } gm_shared_buf_plan_t;
 
+gm_shared_vram_mode_t gm_buffer_select_shared_vram_mode(gm_shared_vram_mode_t device_mode,
+                                                        uint32_t storage_mode,
+                                                        bool opt_host_cached,
+                                                        bool opt_gtt_only,
+                                                        bool is_nocopy_ro_fallback);
+
 gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mlx(const gm_vk_device_t *vkd,
                                                          uint64_t vram_used_bytes,
                                                          uint32_t mem_type_bits,

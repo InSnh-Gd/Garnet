@@ -28,6 +28,7 @@ CORE_TESTS := \
   test-core-frame-pacing \
   test-core-hazard \
   test-core-hotpath-wiring \
+  test-core-issue21-metal \
   test-core-memory-managed \
   test-core-mlx-wmma \
   test-core-pipeline-core \

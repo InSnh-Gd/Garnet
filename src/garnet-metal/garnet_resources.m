@@ -741,6 +741,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         }
         noCopyBounds = gm_nocopy_bounds_plan((size_t)len, readable, !effectiveRo);
         if (noCopyBounds.fail_closed) {
+            RDNA4LOG_DIAG_RL("buf-init: nocopy bounds fail-closed len=%lu readable=%zu ro=%d sm=%lu",
+                             (unsigned long)len, readable, effectiveRo ? 1 : 0, (unsigned long)_sm);
             return nil;
         }
     }
@@ -887,14 +889,23 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                         _hostReadOnly = YES;
                     }
                 } else {
+                    RDNA4LOG_DIAG_RL("buf-init: host-import alloc/bind failed vk=%d len=%lu span=%llu mt=%d ro=%d sm=%lu",
+                                     (int)impR, (unsigned long)len, (unsigned long long)hostSpan,
+                                     mt, effectiveRo ? 1 : 0, (unsigned long)_sm);
                     if (_mem.mem != VK_NULL_HANDLE) vk->free_memory(RDNA4R.dev, _mem.mem, NULL);
                     _mem.mem = VK_NULL_HANDLE;
                     wantHostImport = NO;
                 }
             } else {
+                RDNA4LOG_DIAG_RL("buf-init: host-import no compatible memtype len=%lu bits=0x%x hpBits=0x%x ro=%d sm=%lu",
+                                 (unsigned long)len, mr.memoryTypeBits, hp.memoryTypeBits,
+                                 effectiveRo ? 1 : 0, (unsigned long)_sm);
                 wantHostImport = NO;
             }
         } else {
+            RDNA4LOG_DIAG_RL("buf-init: host-import props/size rejected len=%lu mr=%llu span=%llu ro=%d sm=%lu",
+                             (unsigned long)len, (unsigned long long)mr.size, (unsigned long long)hostSpan,
+                             effectiveRo ? 1 : 0, (unsigned long)_sm);
             wantHostImport = NO;
         }
     }
@@ -902,6 +913,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     if (!heap && !wantHostImport) {
         if (noCopy && !effectiveRo) {
             /* Writable NoCopy buffer MUST alias caller memory; fail closed instead of dropping writeback. */
+            RDNA4LOG_DIAG_RL("buf-init: writable nocopy host-import failed; returning nil len=%lu sm=%lu",
+                             (unsigned long)len, (unsigned long)_sm);
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
             return nil;
@@ -933,9 +946,9 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             /* Full-BAR tiered auto placement: non-WS >= 64 KiB Shared compute weight buffers
              * prefer BAR0 VRAM with GTT fallback when GARNET_MLX_VRAM_RESIDENCY is active
              * (default-ON, GARNET_MLX_VRAM_RESIDENCY=0 restores baseline GTT threshold);
-             * internal CPU-readback/staging buffers tagged RDNA4_OPT_HOST_CACHED prefer
-             * HOST_CACHED GTT first and spill to Full-BAR VRAM on GTT OOM unless
-             * GARNET_SHARED_VRAM=0 (GM_SHARED_VRAM_FORCE_OFF) is explicitly set. */
+             * RDNA4_OPT_GTT_ONLY stays strictly in host-cached GTT (never WC BAR0);
+             * RDNA4_OPT_HOST_CACHED and read-only Managed NoCopy fallbacks prefer HOST_CACHED GTT
+             * first and spill to Full-BAR VRAM only on GTT OOM unless GARNET_SHARED_VRAM=0 is set. */
             static bool s_mlxVramRes = true;
             static dispatch_once_t s_mlxVramOnce;
             dispatch_once(&s_mlxVramOnce, ^{
@@ -944,12 +957,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             gm_mem_alloc_t a;
             bool fellBack = false;
             bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
-            gm_shared_vram_mode_t svMode = RDNA4R.coreDev.bar.shared_vram_mode;
-            bool allowMlxRes = s_mlxVramRes;
-            if ((_opts & RDNA4_OPT_HOST_CACHED) && svMode != GM_SHARED_VRAM_FORCE_OFF) {
-                svMode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
-                allowMlxRes = false;
-            }
+            gm_shared_vram_mode_t svMode = gm_buffer_select_shared_vram_mode(
+                RDNA4R.coreDev.bar.shared_vram_mode,
+                (uint32_t)_sm,
+                (_opts & RDNA4_OPT_HOST_CACHED) != 0u,
+                (_opts & RDNA4_OPT_GTT_ONLY) != 0u,
+                (noCopy && effectiveRo) ? true : false);
+            bool allowMlxRes = s_mlxVramRes &&
+                               svMode != GM_SHARED_VRAM_GTT_PREFER_FALLBACK &&
+                               svMode != GM_SHARED_VRAM_GTT_ONLY;
             VkResult sr = gm_memory_pool_alloc_shared_buffer_mlx(&RDNA4P.core, mr.memoryTypeBits, false,
                                                                  (uint32_t)_sm,
                                                                  (uint64_t)mr.size,
@@ -959,6 +975,9 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                                                                  wantZero,
                                                                  &a, &fellBack);
             if (sr != VK_SUCCESS) {
+                RDNA4LOG_DIAG_RL("buf-init: shared pool alloc failed vk=%d len=%lu mr=%llu sm=%lu mode=%d opts=0x%lx",
+                                 (int)sr, (unsigned long)len, (unsigned long long)mr.size,
+                                 (unsigned long)_sm, (int)svMode, (unsigned long)_opts);
                 vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
                 _buf = VK_NULL_HANDLE;
                 return nil;
