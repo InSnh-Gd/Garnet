@@ -622,24 +622,26 @@ bool run_suite_m3_fsr3_live(gm::native::NativeComputeRunner &runner,
     std::string err;
     std::printf("\n=== SUITE 2: M3 BAKED ZERO-SPIR-V FSR 3.1.6 GMNIRB1 LIVE GPU ===\n");
 
-    const gm_mesa_abi_snapshot snap = gm_mesa_get_abi_snapshot();
     struct radeon_info rad_info = *runner.radeon_info();
     nir_shader_compiler_options nir_opts = {};
     ac_nir_set_options(&rad_info.compiler_info, false, &nir_opts);
 
-    /* Load with full SHA-256 + zero-SPIR-V verification, then verify fail-closed AbiMismatch. */
+    /* Load with full SHA-256 + deterministic wire ABI + zero-SPIR-V verification. */
     Gmnirb1Bundle bundle;
     const auto st = bundle.load_from_file(fsr3_bundle_path, 0ull);
     LIVE_CHECK(st == Gmnirb1Status::Ok, gmnirb1_status_name(st));
+    const uint64_t expected_wire_abi = gmnirb1_compute_wire_abi_hash(bundle.mesa_commit());
+    LIVE_CHECK(expected_wire_abi != 0ull && bundle.mesa_abi_hash() == expected_wire_abi,
+               "FSR3 bundle must match deterministic cross-OS wire ABI hash");
     {
         Gmnirb1Bundle bad_b;
-        const auto bst = bad_b.load_from_file(fsr3_bundle_path, bundle.mesa_abi_hash() ^ 1ull);
+        const auto bst = bad_b.load_from_file(fsr3_bundle_path, expected_wire_abi ^ 1ull);
         LIVE_CHECK(bst == Gmnirb1Status::AbiMismatch, "FSR3 bundle must reject ABI mismatch");
     }
-    std::printf("M3_FSR3_BUNDLE      : PASS | entries=%zu bundle_abi=0x%016llx host_abi=0x%016llx commit=%s spirv_magic=0\n",
+    std::printf("M3_FSR3_BUNDLE      : PASS | entries=%zu bundle_abi=0x%016llx wire_abi=0x%016llx commit=%s spirv_magic=0\n",
                 bundle.entries().size(),
                 static_cast<unsigned long long>(bundle.mesa_abi_hash()),
-                static_cast<unsigned long long>(snap.abi_hash),
+                static_cast<unsigned long long>(expected_wire_abi),
                 bundle.mesa_commit().c_str());
 
     NativeSurfaceContext surf_ctx;
@@ -1282,16 +1284,14 @@ struct Bvh8LeafArgs {
 };
 static_assert(sizeof(Bvh8LeafArgs) == 72u, "leaf_args size");
 
-struct Bvh8IrTriangleQuadNode {
+struct Bvh8IrTriangleNode {
     float    aabb_min[3];
     float    aabb_max[3];
     float    coords[3][3];
     uint32_t triangle_id;
     uint32_t geometry_id_and_flags;
-    uint32_t quad_triangle_id;
-    float    quad_coords[3];
 };
-static_assert(sizeof(Bvh8IrTriangleQuadNode) == 84u, "vk_ir_triangle_node + quad size");
+static_assert(sizeof(Bvh8IrTriangleNode) == 68u, "vk_ir_triangle_node size");
 
 struct Bvh8HeaderInitData {
     uint64_t src;
@@ -1319,13 +1319,15 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
     std::string err;
     std::printf("\n=== SUITE 4: M4b BAKED ZERO-SPIR-V BVH8 GMNIRB1 LIVE GPU ===\n");
 
-    const gm_mesa_abi_snapshot snap = gm_mesa_get_abi_snapshot();
     Gmnirb1Bundle bundle;
     const auto st = bundle.load_from_file(bvh8_bundle_path, 0ull);
     LIVE_CHECK(st == Gmnirb1Status::Ok, gmnirb1_status_name(st));
+    const uint64_t expected_wire_abi = gmnirb1_compute_wire_abi_hash(bundle.mesa_commit());
+    LIVE_CHECK(expected_wire_abi != 0ull && bundle.mesa_abi_hash() == expected_wire_abi,
+               "BVH8 bundle must match deterministic cross-OS wire ABI hash");
     {
         Gmnirb1Bundle bad_b;
-        const auto bst = bad_b.load_from_file(bvh8_bundle_path, bundle.mesa_abi_hash() ^ 1ull);
+        const auto bst = bad_b.load_from_file(bvh8_bundle_path, expected_wire_abi ^ 1ull);
         LIVE_CHECK(bst == Gmnirb1Status::AbiMismatch, "BVH8 bundle must reject ABI mismatch");
     }
 
@@ -1336,10 +1338,10 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
                        NativeRtBvh8Status::Ok && v != nullptr,
                    "select BVH8 pass entry");
     }
-    std::printf("M4b_BVH8_BUNDLE     : PASS | entries=%zu/20 bundle_abi=0x%016llx host_abi=0x%016llx commit=%s spirv_magic=0\n",
+    std::printf("M4b_BVH8_BUNDLE     : PASS | entries=%zu/20 bundle_abi=0x%016llx wire_abi=0x%016llx commit=%s spirv_magic=0\n",
                 bundle.entries().size(),
                 static_cast<unsigned long long>(bundle.mesa_abi_hash()),
-                static_cast<unsigned long long>(snap.abi_hash),
+                static_cast<unsigned long long>(expected_wire_abi),
                 bundle.mesa_commit().c_str());
 
     /* 1. Class A pure-NIR rt_instance_transpose (128 Metal 4x3 -> GFX12 3x4 instances) */
@@ -1419,7 +1421,7 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
         constexpr uint32_t kTris = 64u;
         NativeBuffer b_verts{}, b_ir{}, b_hdr{}, b_ids{}, b_pc{};
         LIVE_CHECK(runner.alloc_buffer(kTris * 36u, true, b_verts, err), err.c_str());
-        LIVE_CHECK(runner.alloc_buffer(kTris * sizeof(Bvh8IrTriangleQuadNode), true, b_ir, err), err.c_str());
+        LIVE_CHECK(runner.alloc_buffer(kTris * sizeof(Bvh8IrTriangleNode), true, b_ir, err), err.c_str());
         LIVE_CHECK(runner.alloc_buffer(256u, true, b_hdr, err), err.c_str());
         LIVE_CHECK(runner.alloc_buffer(kTris * 4u, true, b_ids, err), err.c_str());
         LIVE_CHECK(runner.alloc_buffer(256u, true, b_pc, err), err.c_str());
@@ -1448,7 +1450,7 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
                 }
             }
         }
-        std::memset(b_ir.cpu, 0, kTris * sizeof(Bvh8IrTriangleQuadNode));
+        std::memset(b_ir.cpu, 0, kTris * sizeof(Bvh8IrTriangleNode));
         std::memset(b_ids.cpu, 0xFF, kTris * 4u);
 
         Bvh8VkIrHeader hdr{};
@@ -1485,7 +1487,7 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
 
         Bvh8VkIrHeader got_hdr{};
         std::memcpy(&got_hdr, b_hdr.cpu, sizeof(got_hdr));
-        const auto *got_nodes = static_cast<const Bvh8IrTriangleQuadNode *>(b_ir.cpu);
+        const auto *got_nodes = static_cast<const Bvh8IrTriangleNode *>(b_ir.cpu);
         const auto *got_ids = static_cast<const uint32_t *>(b_ids.cpu);
 
         uint32_t mismatches = 0u;
@@ -1495,10 +1497,9 @@ bool run_suite_m4b_bvh8_live(gm::native::NativeComputeRunner &runner,
             if (got_hdr.max_bounds[a] != to_emulated_float(ref_max[a])) ++mismatches;
         }
         for (uint32_t i = 0; i < kTris; ++i) {
-            if (got_ids[i] != (i * sizeof(Bvh8IrTriangleQuadNode))) ++mismatches;
+            if (got_ids[i] != (i * sizeof(Bvh8IrTriangleNode))) ++mismatches;
             if (got_nodes[i].triangle_id != i ||
-                got_nodes[i].geometry_id_and_flags != args.geom_data.geometry_id ||
-                got_nodes[i].quad_triangle_id != 0xFFFFFFFFu) {
+                got_nodes[i].geometry_id_and_flags != args.geom_data.geometry_id) {
                 ++mismatches;
             }
             for (int c = 0; c < 3; ++c)

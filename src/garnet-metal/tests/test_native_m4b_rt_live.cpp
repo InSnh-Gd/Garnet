@@ -115,6 +115,12 @@ struct Bvh8LbvhGenIrArgs {
 };
 static_assert(sizeof(Bvh8LbvhGenIrArgs) == 32u, "lbvh_generate_ir_args size");
 
+struct Bvh8Key32IdPair {
+    uint32_t id;
+    uint32_t key;
+};
+static_assert(sizeof(Bvh8Key32IdPair) == 8u, "key32_id_pair size");
+
 struct Bvh8EncodeGfx12Args {
     uint64_t intermediate_bvh;
     uint64_t output_base;
@@ -125,6 +131,21 @@ struct Bvh8EncodeGfx12Args {
     uint32_t geometry_type;
 };
 static_assert(sizeof(Bvh8EncodeGfx12Args) == 40u, "encode_gfx12_args size");
+
+struct Bvh8EncodeTrianglesGfx12Args {
+    uint64_t intermediate_bvh;
+    uint64_t output_base;
+    uint64_t header;
+    uint32_t output_bvh_offset;
+    uint32_t leaf_node_offsets_offset;
+    uint32_t batches_size;
+    uint32_t pad;
+};
+static_assert(sizeof(Bvh8EncodeTrianglesGfx12Args) == 40u, "encode_triangles_gfx12_args size");
+
+constexpr uint32_t kVkIrTriangleNodeBytes = 68u;
+constexpr uint32_t kRadvTriangleEncodeTaskBytes = 68u;
+constexpr uint32_t kRadvGfx12BoxNodeBytes = 128u;
 
 struct Bvh8HeaderInitData {
     uint64_t src;
@@ -324,6 +345,9 @@ bool compile_bvh8_entry(const struct radeon_info &rad_info,
     NIR_PASS(_, nir, nir_opt_dce);
 
     const bool require_w64 = (entry->flags & gm::native::GMNIRB1_FLAG_REQUIRE_WAVE64) != 0u;
+    /* Internal BVH8 passes may execute with unaligned COMPUTE_NUM_THREAD_X < 64
+     * (e.g. leaf, encode_triangles_gfx12, header); preserve partial HW EXEC mask. */
+    nir->info.internal = true;
     if (require_w64) {
         nir->info.min_subgroup_size = 64u;
         nir->info.max_subgroup_size = 64u;
@@ -378,7 +402,8 @@ nir_shader *build_ray_query_shader(const nir_shader_compiler_options *nir_opts,
     };
     (void)slot_va;
 
-    nir_def *args_va = nir_pack_64_2x32(&b, nir_load_scalar_arg_amd(&b, 2u, .base = 0u));
+    /* s[2:3] (arg_index = 1 in gm_mesa_build_gfx12_compute_args) carries spec.tier2_heap_va. */
+    nir_def *args_va = nir_pack_64_2x32(&b, nir_load_scalar_arg_amd(&b, 2u, .base = 1u));
     nir_def *as_va = nir_pack_64_2x32(
         &b, nir_load_global(&b, 2, 32, args_va, .align_mul = 8));
     nir_def *rays_va = nir_pack_64_2x32(
@@ -447,6 +472,12 @@ gm_aco_compiled_shader compile_rq_shader(const struct radeon_info &rad_info,
 
     gm_gfx12_compute_args gargs = {};
     gm_mesa_build_gfx12_compute_args(nir, &rad_info, false, &gargs);
+    if (gargs.tier2_heap_va.arg_index != 1u) {
+        ralloc_free(nir);
+        gm_aco_compiled_shader bad{};
+        bad.error = "unexpected tier2_heap_va arg_index (expected 1)";
+        return bad;
+    }
 
     gm_aco_compute_compile_options copts{};
     copts.family = rad_info.family;
@@ -462,6 +493,8 @@ gm_aco_compiled_shader compile_rq_shader(const struct radeon_info &rad_info,
     gm_aco_compiled_shader res = gm_mesa_compile_compute_nir(nir, &rad_info, &gargs.ac, copts);
     ralloc_free(nir);
     res.num_user_sgprs = gargs.num_user_sgprs;
+    res.inline_buffer_mask = 0u;
+    res.uses_tg_size_sgpr = gargs.uses_tg_size_sgpr;
     return res;
 }
 
@@ -482,7 +515,8 @@ gm_aco_compiled_shader compile_ft_caller(const struct radeon_info &rad_info,
     b.shader->info.workgroup_size[2] = 1;
     b.shader->info.num_ssbos = 2;
 
-    nir_def *pc_va = nir_pack_64_2x32(&b, nir_load_scalar_arg_amd(&b, 2u, .base = 0u));
+    /* s[2:3] (arg_index = 1 in gm_mesa_build_gfx12_compute_args) carries spec.tier2_heap_va. */
+    nir_def *pc_va = nir_pack_64_2x32(&b, nir_load_scalar_arg_amd(&b, 2u, .base = 1u));
     nir_def *table_va = nir_pack_64_2x32(&b, nir_load_global(&b, 2, 32, pc_va, .align_mul = 8));
     nir_def *slots_va = nir_pack_64_2x32(&b, nir_load_global(&b, 2, 32, nir_iadd_imm(&b, pc_va, 8), .align_mul = 8));
     nir_def *out_va = nir_pack_64_2x32(&b, nir_load_global(&b, 2, 32, nir_iadd_imm(&b, pc_va, 16), .align_mul = 8));
@@ -511,12 +545,20 @@ gm_aco_compiled_shader compile_ft_caller(const struct radeon_info &rad_info,
 
     gm_gfx12_compute_args gargs = {};
     gm_mesa_build_gfx12_compute_args(b.shader, &rad_info, false, &gargs);
+    if (gargs.tier2_heap_va.arg_index != 1u) {
+        ralloc_free(b.shader);
+        gm_aco_compiled_shader bad{};
+        bad.error = "unexpected tier2_heap_va arg_index (expected 1)";
+        return bad;
+    }
     gm_aco_compute_compile_options copts{};
     copts.family = rad_info.family;
     copts.record_asm = true;
     gm_aco_compiled_shader res = gm_mesa_compile_compute_nir(b.shader, &rad_info, &gargs.ac, copts);
     ralloc_free(b.shader);
     res.num_user_sgprs = gargs.num_user_sgprs;
+    res.inline_buffer_mask = 0u;
+    res.uses_tg_size_sgpr = gargs.uses_tg_size_sgpr;
     return res;
 }
 
@@ -575,6 +617,9 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
     Gmnirb1Bundle bundle;
     const auto bst = bundle.load_from_file(bvh8_bundle_path, 0ull);
     M4B_CHECK(bst == Gmnirb1Status::Ok, gmnirb1_status_name(bst));
+    const uint64_t wire_abi = gmnirb1_compute_wire_abi_hash(bundle.mesa_commit());
+    M4B_CHECK(wire_abi != 0ull && bundle.mesa_abi_hash() == wire_abi,
+              "bvh8_gfx12.gmnirb1 must match deterministic cross-OS wire ABI hash");
 
     auto load_pass = [&](NativeRtBvh8Pass pass, NativeCompiledKernel &out_k) -> bool {
         const Gmnirb1EntryView *v = nullptr;
@@ -586,11 +631,13 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         return upload_aco_shader(runner, v->name, cs, out_k, err);
     };
 
-    NativeCompiledKernel k_leaf{}, k_lbvh{}, k_genir{}, k_enc{}, k_hdr{};
+    NativeCompiledKernel k_leaf{}, k_lbvh{}, k_genir{}, k_enc{}, k_enc_tri{}, k_enc_retry{}, k_hdr{};
     M4B_CHECK(load_pass(NativeRtBvh8Pass::Leaf, k_leaf), err.c_str());
     M4B_CHECK(load_pass(NativeRtBvh8Pass::LbvhMain, k_lbvh), err.c_str());
     M4B_CHECK(load_pass(NativeRtBvh8Pass::LbvhGenerateIr, k_genir), err.c_str());
     M4B_CHECK(load_pass(NativeRtBvh8Pass::Encode, k_enc), err.c_str());
+    M4B_CHECK(load_pass(NativeRtBvh8Pass::EncodeCompact, k_enc_tri), err.c_str());
+    M4B_CHECK(load_pass(NativeRtBvh8Pass::EncodeCompactRetry, k_enc_retry), err.c_str());
     M4B_CHECK(load_pass(NativeRtBvh8Pass::HeaderInit, k_hdr), err.c_str());
 
     static constexpr uint32_t kTris = 4u;
@@ -601,25 +648,36 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         {{{-0.5f, -0.5f, 3.0f}, { 0.5f, -0.5f, 3.0f}, { 0.0f,  0.5f, 3.0f}}},
     };
 
-    NativeBuffer b_verts{}, b_ir{}, b_hdr{}, b_ids{}, b_nodeinfo{}, b_as{}, b_pc{};
+    NativeBuffer b_verts{}, b_ir{}, b_hdr{}, b_ids{}, b_sorted_ids{}, b_nodeinfo{}, b_as{}, b_pc{};
     M4B_CHECK(runner.alloc_buffer(kTris * 36u, true, b_verts, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(4096u, true, b_ir, err), err.c_str());
-    M4B_CHECK(runner.alloc_buffer(256u, true, b_hdr, err), err.c_str());
+    /* b_hdr holds vk_ir_header (108B) + triangle encode tasks (kTris * 68B) + retry indices. */
+    M4B_CHECK(runner.alloc_buffer(8192u, true, b_hdr, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(256u, true, b_ids, err), err.c_str());
+    M4B_CHECK(runner.alloc_buffer(256u, true, b_sorted_ids, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(1024u, true, b_nodeinfo, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(16384u, true, b_as, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(4096u, true, b_pc, err), err.c_str());
 
     std::memcpy(b_verts.cpu, kScene, sizeof(kScene));
     std::memset(b_ir.cpu, 0, 4096u);
+    std::memset(b_hdr.cpu, 0, 8192u);
     std::memset(b_ids.cpu, 0xFF, 256u);
+    std::memset(b_sorted_ids.cpu, 0xFF, 256u);
     std::memset(b_nodeinfo.cpu, 0, 1024u);
     std::memset(b_as.cpu, 0, 16384u);
 
+    /* Match Mesa radv_acceleration_structure.c:606-621 vk_ir_header init for GFX12 BVH8. */
     Bvh8VkIrHeader ir_hdr{};
     const int32_t epi = to_emulated_float(std::numeric_limits<float>::infinity());
     const int32_t eni = to_emulated_float(-std::numeric_limits<float>::infinity());
     for (int a = 0; a < 3; ++a) { ir_hdr.min_bounds[a] = epi; ir_hdr.max_bounds[a] = eni; }
+    ir_hdr.dispatch_size_y = 1u;
+    ir_hdr.dispatch_size_z = 1u;
+    ir_hdr.dst_node_offset = kRadvGfx12BoxNodeBytes; /* root box lives at bvh_offset + 0..127 */
+    ir_hdr.dst_leaf_node_offset = 0u;
+    ir_hdr.driver_internal[0] = 0u; ir_hdr.driver_internal[1] = 1u; ir_hdr.driver_internal[2] = 1u;
+    ir_hdr.driver_internal[3] = 0u; ir_hdr.driver_internal[4] = 1u; ir_hdr.driver_internal[5] = 1u;
     std::memcpy(b_hdr.cpu, &ir_hdr, sizeof(ir_hdr));
 
     auto *pc_bytes = static_cast<uint8_t *>(b_pc.cpu);
@@ -630,17 +688,28 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
     la.geom_data.vertex_format = 106u; la.geom_data.index_format = 1000165000u;
     std::memcpy(pc_bytes + 0u, &la, sizeof(la));
 
-    const uint32_t internal_base = kTris * 84u;
-    Bvh8LbvhMainArgs lma{b_ir.gpu_va, b_ids.gpu_va, b_nodeinfo.gpu_va, b_hdr.gpu_va, internal_base, 0u};
+    const uint32_t internal_base = kTris * kVkIrTriangleNodeBytes;
+    Bvh8LbvhMainArgs lma{b_ir.gpu_va, b_sorted_ids.gpu_va, b_nodeinfo.gpu_va, b_hdr.gpu_va,
+                         internal_base, 0u};
     std::memcpy(pc_bytes + 256u, &lma, sizeof(lma));
 
     Bvh8LbvhGenIrArgs lga{b_ir.gpu_va, b_nodeinfo.gpu_va, b_hdr.gpu_va, internal_base, 0u};
     std::memcpy(pc_bytes + 512u, &lga, sizeof(lga));
 
-    Bvh8EncodeGfx12Args ea{b_ir.gpu_va, b_as.gpu_va, b_hdr.gpu_va, 256u, 192u, kTris, 0u};
+    constexpr uint32_t kBvhOffset = 256u;
+    constexpr uint32_t kLeafNodeOffsetsOffset = 192u;
+    Bvh8EncodeGfx12Args ea{b_ir.gpu_va, b_as.gpu_va, b_hdr.gpu_va,
+                           kBvhOffset, kLeafNodeOffsetsOffset, kTris, 0u};
     std::memcpy(pc_bytes + 768u, &ea, sizeof(ea));
 
-    Bvh8HeaderInitData hi{b_hdr.gpu_va, b_as.gpu_va, 256u, 384u, kTris, 1u, 0u, 1u, 192u, 0u};
+    Bvh8EncodeTrianglesGfx12Args eta{b_ir.gpu_va, b_as.gpu_va, b_hdr.gpu_va,
+                                     kBvhOffset, kLeafNodeOffsetsOffset,
+                                     kTris * kRadvTriangleEncodeTaskBytes, 0u};
+    std::memcpy(pc_bytes + 1536u, &eta, sizeof(eta));
+
+    /* radv_acceleration_structure.c:1063: internal_nodes_offset is relative to bvh_offset (128B). */
+    Bvh8HeaderInitData hi{b_hdr.gpu_va, b_as.gpu_va, kBvhOffset, kRadvGfx12BoxNodeBytes,
+                          kTris, 1u, 0u, 1u, kLeafNodeOffsetsOffset, 0u};
     std::memcpy(pc_bytes + 1024u, &hi, sizeof(hi));
     const uint64_t hdr_arr_va = b_pc.gpu_va + 1024u;
     std::memcpy(pc_bytes + 1280u, &hdr_arr_va, sizeof(hdr_arr_va));
@@ -656,11 +725,53 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         return true;
     };
 
-    M4B_CHECK(run_step(k_leaf,  b_pc.gpu_va + 0u,    64u, 1u), err.c_str());
-    M4B_CHECK(run_step(k_lbvh,  b_pc.gpu_va + 256u,  64u, 1u), err.c_str());
-    M4B_CHECK(run_step(k_genir, b_pc.gpu_va + 512u,  64u, 1u), err.c_str());
-    M4B_CHECK(run_step(k_enc,   b_pc.gpu_va + 768u,  64u, 1u), err.c_str());
-    M4B_CHECK(run_step(k_hdr,   b_pc.gpu_va + 1280u, 64u, 1u), err.c_str());
+    /* 1a. leaf.h has no global_id bounds check -> exact unaligned dispatch of kTris threads. */
+    M4B_CHECK(run_step(k_leaf, b_pc.gpu_va + 0u, kTris, 1u), err.c_str());
+    std::memcpy(&ir_hdr, b_hdr.cpu, sizeof(ir_hdr));
+    M4B_CHECK(ir_hdr.active_leaf_count == kTris, "k_leaf active_leaf_count == kTris");
+
+    /* Pack GPU-generated uint32_t leaf IDs into sorted key32_id_pair[] for lbvh_main. */
+    const auto *leaf_ids = static_cast<const uint32_t *>(b_ids.cpu);
+    auto *sorted_pairs = static_cast<Bvh8Key32IdPair *>(b_sorted_ids.cpu);
+    for (uint32_t i = 0u; i < kTris; ++i) {
+        M4B_CHECK(leaf_ids[i] == i * kVkIrTriangleNodeBytes, "k_leaf packed IR leaf ID exact");
+        sorted_pairs[i].id = leaf_ids[i];
+        sorted_pairs[i].key = i;
+    }
+
+    /* 1b. lbvh_main + lbvh_generate_ir */
+    M4B_CHECK(run_step(k_lbvh,  b_pc.gpu_va + 256u, 64u, 1u), err.c_str());
+    M4B_CHECK(run_step(k_genir, b_pc.gpu_va + 512u, 64u, 1u), err.c_str());
+    std::memcpy(&ir_hdr, b_hdr.cpu, sizeof(ir_hdr));
+    M4B_CHECK(ir_hdr.ir_internal_node_count == kTris - 1u,
+              "k_genir ir_internal_node_count == kTris - 1");
+
+    /* 1c. encode_gfx12 (emits box nodes + triangle compression tasks in b_hdr + 108) */
+    M4B_CHECK(run_step(k_enc, b_pc.gpu_va + 768u, 64u, 1u), err.c_str());
+    std::memcpy(&ir_hdr, b_hdr.cpu, sizeof(ir_hdr));
+    const uint32_t enc_tri_invocs = ir_hdr.driver_internal[0];
+    M4B_CHECK(enc_tri_invocs > 0u && enc_tri_invocs <= 64u && (enc_tri_invocs % 8u) == 0u,
+              "k_enc emitted valid triangle compression task invocations");
+
+    /* 1d. encode_triangles_gfx12 (unaligned exact task invocations; optional retry pass) */
+    M4B_CHECK(run_step(k_enc_tri, b_pc.gpu_va + 1536u, enc_tri_invocs, 1u), err.c_str());
+    std::memcpy(&ir_hdr, b_hdr.cpu, sizeof(ir_hdr));
+    const uint32_t retry_invocs = ir_hdr.driver_internal[3];
+    if (retry_invocs > 0u) {
+        M4B_CHECK(retry_invocs <= 64u && (retry_invocs % 8u) == 0u,
+                  "encode_triangles_gfx12 retry invocations valid");
+        M4B_CHECK(run_step(k_enc_retry, b_pc.gpu_va + 1536u, retry_invocs, 1u), err.c_str());
+        std::memcpy(&ir_hdr, b_hdr.cpu, sizeof(ir_hdr));
+    }
+
+    /* 1e. header.comp has no global_id bounds check -> exact 1-thread unaligned dispatch. */
+    M4B_CHECK(run_step(k_hdr, b_pc.gpu_va + 1280u, 1u, 1u), err.c_str());
+    const uint32_t hdr_bvh_off = *static_cast<const uint32_t *>(b_as.cpu);
+    M4B_CHECK(hdr_bvh_off == kBvhOffset, "AS header bvh_offset == 256");
+    std::printf("M4b_LIVE_BVH8_BUILD : PASS | umq=1 | tris=%u ir_nodes=%u dst_off=%u tri_inv=%u retry=%u bvh_off=%u\n",
+                kTris, ir_hdr.ir_internal_node_count, ir_hdr.dst_node_offset,
+                enc_tri_invocs, retry_invocs, hdr_bvh_off);
+    ++g_pass;
 
     /* 2. Trace 8 deterministic test rays (hits + closest-hit occlusion + misses) */
     static constexpr uint32_t kRays = 8u;
@@ -677,11 +788,10 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
     RayOutput ref_out[kRays] = {};
     for (uint32_t ri = 0; ri < kRays; ++ri) {
         float best_t = rays[ri].tmax;
-        bool any = false;
         for (uint32_t ti = 0; ti < kTris; ++ti) {
             float t = 0.0f, u = 0.0f, v = 0.0f;
             if (cpu_ray_tri(rays[ri], kScene[ti], t, u, v) && t < best_t) {
-                best_t = t; any = true;
+                best_t = t;
                 ref_out[ri].hit = 1u; ref_out[ri].prim_id = ti;
                 ref_out[ri].t = t; ref_out[ri].u = u; ref_out[ri].v = v;
             }
@@ -693,8 +803,9 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
     M4B_CHECK(runner.alloc_buffer(sizeof(ref_out), true, b_out, err), err.c_str());
     M4B_CHECK(runner.alloc_buffer(64u, true, b_tpc, err), err.c_str());
     std::memcpy(b_rays.cpu, rays, sizeof(rays));
+    /* gm_mesa_lower_ray_queries_gfx12 reads header.bvh_offset at as_va + 0 and adds it. */
     struct TracePc { uint64_t as_va; uint64_t rays_va; uint64_t out_va; uint32_t count; uint32_t pad; };
-    TracePc tpc{b_as.gpu_va + 256u, b_rays.gpu_va, b_out.gpu_va, kRays, 0u};
+    TracePc tpc{b_as.gpu_va, b_rays.gpu_va, b_out.gpu_va, kRays, 0u};
     std::memcpy(b_tpc.cpu, &tpc, sizeof(tpc));
 
     for (bool allow_mlas : {false, true}) {
@@ -707,14 +818,21 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         const auto *got = static_cast<const RayOutput *>(b_out.cpu);
         uint32_t mismatches = 0u;
         for (uint32_t ri = 0; ri < kRays; ++ri) {
-            if (got[ri].hit != ref_out[ri].hit) { ++mismatches; continue; }
-            if (got[ri].hit) {
-                if (got[ri].prim_id != ref_out[ri].prim_id ||
-                    std::fabs(got[ri].t - ref_out[ri].t) > 1e-3f ||
-                    std::fabs(got[ri].u - ref_out[ri].u) > 1e-3f ||
-                    std::fabs(got[ri].v - ref_out[ri].v) > 1e-3f) {
-                    ++mismatches;
-                }
+            bool bad = (got[ri].hit != ref_out[ri].hit);
+            if (!bad && got[ri].hit) {
+                bad = (got[ri].prim_id != ref_out[ri].prim_id ||
+                       std::fabs(got[ri].t - ref_out[ri].t) > 1e-3f ||
+                       std::fabs(got[ri].u - ref_out[ri].u) > 1e-3f ||
+                       std::fabs(got[ri].v - ref_out[ri].v) > 1e-3f);
+            }
+            if (bad) {
+                ++mismatches;
+                std::fprintf(stderr,
+                             "  ray[%u] mismatch (%s): got(hit=%u prim=%u t=%.4f uv=%.4f,%.4f) "
+                             "ref(hit=%u prim=%u t=%.4f uv=%.4f,%.4f)\n",
+                             ri, allow_mlas ? "MLAS" : "HW_LDS",
+                             got[ri].hit, got[ri].prim_id, got[ri].t, got[ri].u, got[ri].v,
+                             ref_out[ri].hit, ref_out[ri].prim_id, ref_out[ri].t, ref_out[ri].u, ref_out[ri].v);
             }
         }
         M4B_CHECK(mismatches == 0u, allow_mlas ? "MLAS ray query exact" : "HW LDS ray query exact");
@@ -724,11 +842,11 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
     }
 
     runner.free_buffer(b_verts); runner.free_buffer(b_ir); runner.free_buffer(b_hdr);
-    runner.free_buffer(b_ids); runner.free_buffer(b_nodeinfo); runner.free_buffer(b_as);
-    runner.free_buffer(b_pc); runner.free_buffer(b_rays); runner.free_buffer(b_out);
-    runner.free_buffer(b_tpc);
+    runner.free_buffer(b_ids); runner.free_buffer(b_sorted_ids); runner.free_buffer(b_nodeinfo);
+    runner.free_buffer(b_as); runner.free_buffer(b_pc);
+    runner.free_buffer(b_rays); runner.free_buffer(b_out); runner.free_buffer(b_tpc);
 
-    /* 3. Small-table inline dispatch verification */
+    /* 3a. Small-table inline dispatch verification */
     {
         auto cs_inl = compile_ft_caller(rad, false, false, 4u);
         NativeCompiledKernel k_inl{};
@@ -752,6 +870,48 @@ bool run_m4b_live_suite(gm::native::NativeComputeRunner &runner,
         }
         runner.free_buffer(bs); runner.free_buffer(bo); runner.free_buffer(bp);
         std::printf("M4b_LIVE_FT_INLINE  : PASS | umq=1 | slots=4 oob_guard=1 s_swappc_b64=0\n");
+        ++g_pass;
+    }
+
+    /* 3b. Large 16-slot ACO s_swappc_b64 caller live fail-closed guard verification
+     * (unbound null / unaligned / non-canonical / flag=0 / OOB slots must never fault). */
+    {
+        auto cs_ind = compile_ft_caller(rad, true, false, 16u);
+        NativeCompiledKernel k_ind{};
+        M4B_CHECK(upload_aco_shader(runner, "ft_indirect_guard", cs_ind, k_ind, err), err.c_str());
+        constexpr uint32_t kSlots = 16u;
+        constexpr uint32_t kN = 8u;
+        const uint32_t slots[kN] = {0u, 1u, 2u, 3u, 15u, 16u, 99u, 0xFFFFFFFFu};
+        NativeBuffer bt{}, bs{}, bo{}, bp{};
+        M4B_CHECK(runner.alloc_buffer(kSlots * 64u, true, bt, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(sizeof(slots), true, bs, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(kN * 4u, true, bo, err), err.c_str());
+        M4B_CHECK(runner.alloc_buffer(64u, true, bp, err), err.c_str());
+        std::memset(bt.cpu, 0, kSlots * 64u);
+        auto *ent = static_cast<uint8_t *>(bt.cpu);
+        /* Slot 1: unaligned VA (must fail 256B align check); Slot 2: non-canonical high bits;
+         * Slot 3: valid aligned VA but sflags=0 (unbound); others: null. */
+        uint64_t bad_align = 0x10000104ull;
+        uint32_t valid_flag = 1u;
+        std::memcpy(ent + 1u * 64u + 0u, &bad_align, 8u);
+        std::memcpy(ent + 1u * 64u + 48u, &valid_flag, 4u);
+        uint64_t bad_canon = 0x1234000100000100ull;
+        std::memcpy(ent + 2u * 64u + 0u, &bad_canon, 8u);
+        std::memcpy(ent + 2u * 64u + 48u, &valid_flag, 4u);
+        uint64_t unbound_va = 0x10000100ull;
+        std::memcpy(ent + 3u * 64u + 0u, &unbound_va, 8u);
+        std::memcpy(bs.cpu, slots, sizeof(slots));
+        std::memset(bo.cpu, 0xFF, kN * 4u);
+        struct FtPc { uint64_t tbl; uint64_t sl; uint64_t out; uint32_t cnt; uint32_t pad; };
+        FtPc pc{bt.gpu_va, bs.gpu_va, bo.gpu_va, kN, 0u};
+        std::memcpy(bp.cpu, &pc, sizeof(pc));
+        M4B_CHECK(run_step(k_ind, bp.gpu_va, 64u, 1u), err.c_str());
+        const auto *out_p = static_cast<const uint32_t *>(bo.cpu);
+        for (uint32_t i = 0; i < kN; ++i) {
+            M4B_CHECK(out_p[i] == 0u, "indirect s_swappc_b64 fail-closed guard returns 0");
+        }
+        runner.free_buffer(bt); runner.free_buffer(bs); runner.free_buffer(bo); runner.free_buffer(bp);
+        std::printf("M4b_LIVE_FT_INDIRECT: PASS | umq=1 | slots=16 s_swappc_b64=1 fail_closed_guards=1\n");
         ++g_pass;
     }
 

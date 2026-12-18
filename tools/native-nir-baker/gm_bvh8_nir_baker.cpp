@@ -49,7 +49,6 @@ static_assert(kGmGfx12MaxInlineBuffers == gm::native::kGmnirb1Gfx12MaxInlineBuff
 /* Exact Mesa BVH8 build flag constants (mirroring src/amd/vulkan/bvh/bvh_defines.h). */
 constexpr uint32_t kVkBuildFlagPropagateCullFlags        = 1u << 1;
 constexpr uint32_t kVkBuildFlag64BitKeys                 = 1u << 2;
-constexpr uint32_t kVkBuildFlagHasQuads                  = 1u << 3;
 constexpr uint32_t kVkBuildFlagCount                     = 4u;
 constexpr uint32_t kRadvBuildFlagBvh8                    = 1u << (kVkBuildFlagCount + 0u);
 constexpr uint32_t kRadvBuildFlagUpdateInPlace           = 1u << (kVkBuildFlagCount + 1u);
@@ -405,9 +404,12 @@ int main(int argc, char **argv) {
         uint64_t                     variant_key;
     };
 
+    /* Match RADV GFX12 BVH8 build flags (radv_acceleration_structure.c):
+     * RADV NEVER sets VK_BUILD_FLAG_HAS_QUADS because encode_triangles_gfx12.comp
+     * indexes args.intermediate_bvh strictly by sizeof(vk_ir_triangle_node) = 68B. */
     static constexpr Bvh8ShaderSpec kMesaBvh8Specs[] = {
         {gm::native::NativeRtBvh8Pass::Leaf, "radv_leaf.spv",
-         kVkBuildFlagPropagateCullFlags | kVkBuildFlagHasQuads, 0x101ull},
+         kVkBuildFlagPropagateCullFlags, 0x101ull},
         {gm::native::NativeRtBvh8Pass::MortonSort32, "morton_sort_32.spv",
          0u, 0x102ull},
         {gm::native::NativeRtBvh8Pass::MortonSort64, "morton_sort_64.spv",
@@ -425,7 +427,7 @@ int main(int argc, char **argv) {
         {gm::native::NativeRtBvh8Pass::Hploc, "hploc_internal.spv",
          kVkBuildFlagPropagateCullFlags | kVkBuildFlag64BitKeys, 0x109ull},
         {gm::native::NativeRtBvh8Pass::Encode, "encode_gfx12.spv",
-         kVkBuildFlagHasQuads | kRadvBuildFlagBatchCompressTriangles, 0x10Aull},
+         kRadvBuildFlagBatchCompressTriangles, 0x10Aull},
         {gm::native::NativeRtBvh8Pass::EncodeCompact, "encode_triangles_gfx12.spv",
          0u, 0x10Bull},
         {gm::native::NativeRtBvh8Pass::EncodeCompactRetry, "encode_triangles_gfx12.spv",
@@ -491,7 +493,9 @@ int main(int argc, char **argv) {
             return false;
         }
 
-        /* Enforce requiredSubgroupSize=64 metadata in NIR before serialization. */
+        /* Enforce requiredSubgroupSize=64 and internal=true (allows unaligned dispatch
+         * with COMPUTE_NUM_THREAD_X < 64 without ACO assuming EXEC == -1). */
+        nir->info.internal = true;
         nir->info.min_subgroup_size = 64u;
         nir->info.max_subgroup_size = 64u;
         nir->info.api_subgroup_size = 64u;
