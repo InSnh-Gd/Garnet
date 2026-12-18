@@ -505,6 +505,29 @@ dcn41_hdcp_hw_test = executable(
 )
 test('dcn41-hdcp-hw', dcn41_hdcp_hw_test, suite: ['host', 'v030', 'dcn'])
 
+dcn_hdr_refwhite_test = executable(
+  'garnet-dcn-hdr-refwhite-test',
+  files('../../src/garnet/tests/dcn_hdr_refwhite_test.cpp'),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_dcn, inc_garnet_hosttest_shim],
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+)
+test('dcn-hdr-refwhite', dcn_hdr_refwhite_test, suite: ['host', 'v030', 'dcn'])
+
+dcn41_ddc_ci_test = executable(
+  'garnet-dcn41-ddc-ci-test',
+  files(
+    '../../src/garnet/tests/dcn41_ddc_ci_test.cpp',
+    '../../src/dcn41/dcn41_allow.c',
+  ),
+  include_directories: [inc_garnet_src, inc_garnet_amd, inc_garnet_dcn, inc_dcn41, inc_garnet_hosttest_shim],
+  c_args: garnet_host_test_c_args,
+  cpp_args: garnet_host_test_cpp_args,
+  link_args: garnet_host_test_link_args,
+  dependencies: [dep_threads],
+)
+test('dcn41-ddc-ci', dcn41_ddc_ci_test, suite: ['host', 'v030', 'dcn'])
+
 native_ptmem_inc = custom_target(
   'garnet-native-ptmem-actual-inc',
   input: files(
