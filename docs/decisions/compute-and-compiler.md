@@ -258,6 +258,39 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
   - `GARNET_NATIVE_PM4=1` (`BLIT=1`, `GFX3D=1`): compute median **`469.57 GB/s`** vs RADV **`474.83 GB/s`** (**`0.9889×`** parity, up ~45% from `310.8–334.0 GB/s`), blit median **`280.61 GB/s`** vs **`280.70 GB/s`** (`0.9997×`), draw median **`10.44 ms`** vs **`11.59 ms`** (~10% faster than RADV).
   - Offline ASan+UBSan: `test_pm4_fastpath` `1598/1598`, `test_pm4_blit` `536/536`, `test_pm4_gfx3d` `140/140`.
 
+---
+
+## 12. Pure-Native `AIR -> NIR -> ACO -> GFX12 PM4` Compiler Stack (Zero `metal2vulkan`, Zero Runtime SPIR-V, Zero Vulkan)
+
+- **Status**: Accepted (compiler toolchain bring-up in progress; live RX 9060 XT execution and WindowServer soak remain **`UNTESTED / RELEASE-BLOCKING`** until verified on hardware)
+- **Date**: 2026-12-18
+- **Repos**: `Garnet` (`deps/deps.lock`, `tools/rdna4/build-nir-aco.sh`, `third-party/THIRD-PARTY-LICENSES.txt`), `InSnh-Gd/NativeMetal-AMD` (`amd/compiler/`, `amd/tests/`, `amd/docs/`), `mesa` (`src/amd/common/nir/ac_nir_{lower_cooperative_matrix,wave_policy}.c`, `src/amd/common/nir/ac_nir.h`, `src/amd/compiler/`)
+
+### Context
+With `0.3.0` proving native GFX12 PM4 compute/blit/draw parity against RADV (`Decision 11`), retaining both a Metal-to-SPIR-V translator (`libgarnet_m2vrt.dylib`) and an embedded Vulkan driver (`libvulkan_radeon.dylib`) inside `GarnetMetal.bundle` duplicates command encoding, virtual-address management, surface tiling (`ac_surface`/`addrlib`), shader reflection, and Mesa runtime memory while keeping an unnecessary SPIR-V translation hop between Apple AIR bitcode and Mesa NIR/ACO.
+
+### Decision
+1. **Pure-Native Metal Architecture on `cutting-edge` (`AIR -> NIR -> ACO -> GFX12 PM4`)**:
+   - Compile Metal AIR directly to Mesa NIR via a standalone zero-`libLLVM` C++20 frontend and Mesa NIR/ACO bridge maintained in the dedicated `InSnh-Gd/NativeMetal-AMD` fork (`amd/compiler/`, adapted under `BSD-2-Clause-Patent` from `UniXNU/NativeMetal` and pinned via `NATIVEMETAL_AMD_REPO` / `NATIVEMETAL_AMD_COMMIT` in `deps/deps.lock`), then lower/compile through Mesa 27 `libnir` + `libamd_common` + `libaco` directly into GFX12 ISA and native PM4 command streams over `ac_darwin_{drm,kext,umq,sync}` + `amdgpu_vamgr` + `ac_surface`/`addrlib` + `ac_descriptors`.
+   - Keep `Garnet` itself lean (no duplicated `NativeMetal-AMD` compiler source tree inside `src/garnet-metal/`), and keep `GarnetMetal.bundle` free of `metal2vulkan`, `libvtn`, SPIR-V translation, and Vulkan runtime calls/fallbacks.
+   - Retain RADV (`libvulkan_radeon.dylib`) strictly as an independent native Vulkan ICD and `GarnetZinkGLDriver` (OpenGL 4.6) backend, completely decoupled from Metal execution.
+2. **Two-Class Zero-Runtime-SPIR-V Built-In Shaders**:
+   - **Class A (Small utilities & dynamic generators)**: ICB expansion (replacing runtime SPIR-V emission), Metal 4 indirect helpers, argument-summary kernels, RT instance transpose, and blit/clear/copy/MSAA-resolve (`ac_nir_meta_*`) are constructed directly as NIR via Mesa `nir_builder` C code (zero SPIR-V even at build time).
+   - **Class B (Large third-party shaders)**: AMD FSR 3.1.6 HLSL, `libgarnetfx` MLFG/denoise, Mesa GFX12 BVH8 kernels (`encode*`/`update`/`leaf`/`morton_sort_{32,64}`/`pair_triangles`/`id_prefix_sum`/`ploc`/`lbvh`/`hploc`), `mlx_gemm_wmma`, `mps_conv2d_wmma`, and RT curves/motion shaders are compiled offline at build time and stored via `nir_serialize` with explicit specialization permutation manifests and compiler ABI version headers. At runtime, `GarnetMetal` only runs `nir_deserialize -> native ABI lowering -> aco_compile_shader` (zero runtime `libvtn` / SPIR-V magic).
+   - Enforce a 3-piece zero-SPIR-V CI gate on linked compiler/driver binaries: (a) linker map (`-Wl,-Map` / `-Wl,-map`) confirms 0 objects from `src/compiler/spirv/`, (b) binary byte scan confirms 0 occurrences of SPIR-V magic `0x07230203` (little- and big-endian), and (c) Meson dependency graph inspection confirms no `idep_vtn` dependency.
+3. **Dual-Track Native MLX / MPS GFX12 WMMA**:
+   - Preserve both the native AIR-reflection recognizer + Class B `nir_serialize` replacement kernels (defending the `53.66 / 70.47 TFLOP/s` FP16/BF16 peak with `GARNET_MLX_WMMA=0` kill-switch) and the NIR `wmma_coalesce` compiler path (targeting the `37.83 / 38.31 TFLOP/s` baseline via hoisted `ac_nir_lower_cooperative_matrix`, with `GARNET_NO_SIMD_WMMA=1` kill-switch).
+   - Hoist cooperative matrix lowering (`ac_nir_lower_cooperative_matrix`, `ac_nir_opt_cooperative_matrix`) and compute/subgroup wave-size policy (`ac_nir_swmmac_required_wave_size`, `ac_nir_cs_is_subgroup_invariant`, `ac_nir_choose_subgroup_size`) into Mesa `src/amd/common/nir/` so RADV and `GarnetMetal` share a single upstreamable implementation (enforcing Metal `simdgroup=32` when subgroup ops or cooperative matrices are used while preserving GFX12 default Wave64 and `GARNET_GFX12_CS_DIVERGENT_WAVE32` / `GARNET_GFX12_CS_PRIVATE_STACK_OPT`).
+4. **Static Linking into `GarnetMetal` Main Binary (`-fvisibility=hidden`)**:
+   - Statically link `libnir.a`, `libaco.a`, `libamd_common.a`, `libamdgpu_addrlib.a`, `libcompiler.a`, `libmesa_util*.a`, `libblake3.a`, and the C++20 AIR frontend directly into the `GarnetMetal` main binary with `-fvisibility=hidden` and an explicit export allowlist, adding no new `.dylib` and requiring no changes to `Garnet.kext` mmap allowlists or BootKC.
+5. **Dual Release/Debug Mesa Validation Build & ABI Lock**:
+   - `tools/rdna4/build-nir-aco.sh` builds both a **Release ABI** (`-Dbuildtype=release`) and a **Full-Stack Debug** (`-Dbuildtype=debug`, without `NDEBUG` so `nir_validate_shader` executes real IR validation rather than compiling to a no-op) static compiler library set from the same Mesa commit (`-Dllvm=disabled`, zero `libvtn`).
+   - Auto-generate `garnet_mesa_abi_flags.h` from Mesa's `compile_commands.json` capturing the exact `-D` preprocessor macro set (`HAVE_FUNC_ATTRIBUTE_PACKED=1`, `UTIL_ARCH_LITTLE_ENDIAN=1`, etc.), and enforce C++20 (`-std=gnu++20`) `static_assert` layout/offset checks across `nir_instr_type`, `nir_instr`, `nir_def`, `nir_intrinsic_instr`, `nir_alu_instr`, `nir_shader`, and `glsl_type` in `gm_mesa_aco_bridge.{h,cpp}`. All NIR/ACO validation gates run against the Debug build with `ACO_DEBUG=validateir,validatera`.
+
+### Consequences
+- Eliminates the Vulkan/SPIR-V translation layer, duplicate memory/VA/surface management, and `libvtn` footprint from `GarnetMetal` while preserving RADV cleanly for standalone Vulkan and OpenGL 4.6 (Zink).
+- Guarantees bit-exact C/C++20 struct ABI compatibility with Mesa 27 NIR/ACO headers and eliminates false-green `NDEBUG` validation passes.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
@@ -267,3 +300,4 @@ Interleaved steady-state `garnet_perf_bench` A/B runs on RX 9060 XT showed `GARN
 - `2026-12-17`: Updated Decision 8 for the completed pure `gm2vrt_*` ABI v2 (`GM2VRT_ABI_VERSION == 2u`) cutover and full `xlate`/`garnetx_*` purge (`feat/v030-purge-xlate`).
 - `2026-12-18`: Recorded live `0.3.0` RX 9060 XT verification for pure `libgarnet_m2vrt.dylib`, MLX `ZERO_ADDRESS` WMMA recovery (`53.66/70.47 TFLOP/s`), built-in FSR 3.1.6 PathTracer 4/4 modes, and interleaved steady-state `GARNET_HAZARD_TRACK` / `GARNET_NATIVE_PM4` A/B benchmarks; corrected `GARNET_HAZARD_TRACK=0` flag name.
 - `2026-12-18`: Added Decision 11 recording the GFX12 L2-preserving native PM4 compute barrier, Set-0 slice reuse, and `COMPUTE_DISPATCH_INTERLEAVE=64` fix with live RX 9060 XT interleaved A/B parity (`0.9889×` compute, `0.9997×` blit, `10.44 ms` vs `11.59 ms` draw).
+- `2026-12-18`: Added Decision 12 establishing the pure-native `AIR -> NIR -> ACO -> GFX12 PM4` compiler architecture (zero `metal2vulkan`, zero runtime SPIR-V/`libvtn`, zero Vulkan in `GarnetMetal`), 2-class built-in shader delivery, dual-track MLX/MPS WMMA, static linking with `-fvisibility=hidden`, and dual Release/Debug Mesa validation builds with ABI macro/layout lock.
