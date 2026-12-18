@@ -103,7 +103,7 @@ struct GarnetSharedVramBo {
     uint32_t          width                  { 0u };
     uint32_t          height                 { 0u };
     uint32_t          surf_bpr               { 0u };
-    uint32_t          plane_count            { 1u };
+    uint32_t          plane_count            { 0u }; // 0=unknown/unprobed, 1=confirmed single-plane, >1=multi-plane
     uint32_t          iosurface_id           { 0u };
     uint8_t           swizzle_mode           { kSwizzleLinear };
     uint8_t           bpe                    { 4u };
@@ -152,7 +152,7 @@ struct GarnetResEntry {
     uint32_t            height        { 0u };
     uint32_t            surf_bpr      { 0u };
     uint32_t            vram_pitch    { 0u };
-    uint32_t            plane_count   { 1u };
+    uint32_t            plane_count   { 0u }; // 0=unknown/unprobed, 1=confirmed single-plane, >1=multi-plane
     bool                is_multiplane { false };
     uint32_t            prepare_depth { 0u };
     GarnetSharedVramBo *bo            { nullptr };
@@ -2208,7 +2208,7 @@ struct PagingSnap {
     uint32_t            surf_bpr    { 0u };
     uint32_t            width       { 0u };
     uint32_t            height      { 0u };
-    uint32_t            plane_count { 1u };
+    uint32_t            plane_count { 0u };
     uint8_t             swizzle_mode{ kSwizzleLinear };
     uint8_t             bpe         { 4u };
     bool                dcc         { false };
@@ -3352,13 +3352,14 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     uint64_t allocSize = 0ull;
     uint32_t vramPitch = 0u;
     if (hasVerifiedGeom) {
-        if (is_multiplane_iosurface(havePlanes ? planeCount : 1u, surfBpr, h, smLen)) {
+        const uint32_t knownPlanes = havePlanes ? planeCount : 0u;
+        if (is_multiplane_iosurface(knownPlanes, surfBpr, h, smLen)) {
             ScopedLock lk(gResRegLock);
             if (GarnetResEntry *e = find_res_locked(resSelf)) e->is_multiplane = true;
             return 0;
         }
         const LinearLayout lay = compute_linear_layout(
-            w, h, surfBpr, 0u, smLen, havePlanes ? planeCount : 1u);
+            w, h, surfBpr, 0u, smLen, knownPlanes);
         if (!lay.ok) return 0;
         allocSize = lay.allocSize;
         vramPitch = lay.vramPitch;
@@ -3435,7 +3436,7 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     void *resSelf = nullptr;
     bool isIosurfaceRes = false;
     bool isMultiplane = false;
-    uint32_t recH = 0u, recBpr = 0u, recPlanes = 1u;
+    uint32_t recH = 0u, recBpr = 0u, recPlanes = 0u;
     if (ensure_meta_cache()) {
         KernelMetaReader rd {};
         const uint64_t vmAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vmSelf));
@@ -3468,7 +3469,7 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
                 isMultiplane = re->is_multiplane;
                 recH = re->height;
                 recBpr = re->surf_bpr;
-                recPlanes = re->plane_count ? re->plane_count : 1u;
+                recPlanes = re->plane_count;
             }
             if (!isIosurfaceRes) {
                 extract_res_ptrs_locked(resSelf, nullptr, nullptr, nullptr, &surfPtr);
@@ -3476,9 +3477,15 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
             }
             if (surfPtr) {
                 uint32_t pc = 0u;
-                if (read_surf_plane_count_locked(surfPtr, &pc) && pc > 1u) {
-                    isMultiplane = true;
+                if (read_surf_plane_count_locked(surfPtr, &pc)) {
                     recPlanes = pc;
+                    if (pc > 1u) {
+                        isMultiplane = true;
+                    }
+                    if (GarnetResEntry *re = find_res_locked(resSelf)) {
+                        re->plane_count = pc;
+                        if (pc > 1u) re->is_multiplane = true;
+                    }
                 }
                 if (recH == 0u || recBpr == 0u) {
                     uint32_t lw = 0u, lh = 0u, lb = 0u;
@@ -3654,7 +3661,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                 bo->primary_plane = (di == 0u);
             }
         }
-        const uint32_t effPlanes = havePlanes ? planeCount : 1u;
+        const uint32_t effPlanes = havePlanes ? planeCount : 0u;
         const uint32_t alignedPitch = haveGeom
             ? ((effPlanes > 1u) ? bpr : align_up_256(bpr))
             : 0u;
@@ -3669,6 +3676,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
 
         // Keep storage resource (0xC0) registered so deviceCacheControl -> pageoff(A) finds it.
         uint64_t storageSysMemLen = 0ull;
+        uint32_t storagePlaneCount = 0u;
         bool storageMultiplane = false;
         if (storageRes != resSelf) {
             if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
@@ -3692,6 +3700,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                 }
                 if (haveId)   { se->iosurface_id = sid; }
                 storageSysMemLen = se->sysmem_len;
+                storagePlaneCount = se->plane_count;
                 storageMultiplane = se->is_multiplane;
             }
         }
@@ -3712,6 +3721,9 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         e->owner_task  = ownerTask;
         if (storageSysMemLen != 0ull && e->sysmem_len == 0ull) {
             e->sysmem_len = storageSysMemLen;
+        }
+        if (storagePlaneCount != 0u && e->plane_count == 0u) {
+            e->plane_count = storagePlaneCount;
         }
         if (storageMultiplane) {
             e->is_multiplane = true;
@@ -3840,7 +3852,7 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         sn.surf_bpr     = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
         sn.width        = e->bo->width ? e->bo->width : e->width;
         sn.height       = e->bo->height ? e->bo->height : e->height;
-        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : e->plane_count;
         sn.swizzle_mode = e->bo->swizzle_mode;
         sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
         sn.dcc          = e->bo->dcc;
@@ -3902,7 +3914,7 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
         sn.surf_bpr     = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
         sn.width        = e->bo->width ? e->bo->width : e->width;
         sn.height       = e->bo->height ? e->bo->height : e->height;
-        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.plane_count  = e->bo->plane_count ? e->bo->plane_count : e->plane_count;
         sn.swizzle_mode = e->bo->swizzle_mode;
         sn.bpe          = e->bo->bpe ? e->bo->bpe : 4u;
         sn.dcc          = e->bo->dcc;
@@ -4702,6 +4714,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             bo->height       = in->height;
             bo->surf_bpr     = in->bpr;
             bo->vram_pitch   = finalPitch;
+            if (e->plane_count != 0u && bo->plane_count == 0u) bo->plane_count = e->plane_count;
             if (finalBpe != 0u) bo->bpe = static_cast<uint8_t>(finalBpe);
 
             if (lazyBo == bo) {
@@ -4719,7 +4732,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             sn.surf_bpr     = bo->surf_bpr;
             sn.width        = bo->width;
             sn.height       = bo->height;
-            sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+            sn.plane_count  = bo->plane_count ? bo->plane_count : e->plane_count;
             sn.swizzle_mode  = bo->swizzle_mode;
             sn.bpe           = bo->bpe ? bo->bpe : 4u;
             sn.dcc           = bo->dcc;
@@ -5077,7 +5090,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.surf_bpr      = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
         sn.width         = bo->width ? bo->width : e->width;
         sn.height        = bo->height ? bo->height : e->height;
-        sn.plane_count   = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.plane_count   = bo->plane_count ? bo->plane_count : e->plane_count;
         sn.swizzle_mode  = bo->swizzle_mode;
         sn.bpe           = bo->bpe ? bo->bpe : 4u;
         sn.dcc           = bo->dcc;
@@ -5312,7 +5325,7 @@ bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
         sn.surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
         sn.width        = bo->width ? bo->width : e->width;
         sn.height       = bo->height ? bo->height : e->height;
-        sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.plane_count  = bo->plane_count ? bo->plane_count : e->plane_count;
         sn.swizzle_mode  = bo->swizzle_mode;
         sn.bpe           = bo->bpe ? bo->bpe : 4u;
         sn.dcc           = bo->dcc;
@@ -5445,7 +5458,7 @@ bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr) {
         sn.surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
         sn.width        = bo->width ? bo->width : e->width;
         sn.height       = bo->height ? bo->height : e->height;
-        sn.plane_count  = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.plane_count  = bo->plane_count ? bo->plane_count : e->plane_count;
         sn.swizzle_mode  = bo->swizzle_mode;
         sn.bpe           = bo->bpe ? bo->bpe : 4u;
         sn.dcc           = bo->dcc;

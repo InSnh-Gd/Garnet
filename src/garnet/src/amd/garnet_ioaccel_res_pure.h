@@ -110,9 +110,13 @@ constexpr uint64_t align_up_page(uint64_t v) {
 
 // Detect multi-plane / multi-slice IOSurfaces (e.g. NV12/P010) whose SysMem backing spans
 // beyond plane 0 (`align_up_page(height * surfBpr)`), so single-plane vramPitch expansion never drops chroma.
+// When `planeCount == 1u` is positively confirmed from the live IOSurface, do not falsely reject
+// single-plane surfaces with extra allocation padding (e.g. kIOSurfaceAllocSize / 64K alignment).
+// When `planeCount == 0u` (unknown / getter unavailable), retain the conservative size heuristic.
 constexpr bool is_multiplane_iosurface(uint32_t planeCount, uint32_t surfBpr,
                                        uint32_t height, uint64_t sysMemLen) {
     if (planeCount > 1u) return true;
+    if (planeCount == 1u) return false;
     if (surfBpr != 0u && height != 0u && sysMemLen != 0ull) {
         const uint64_t plane0Bytes = static_cast<uint64_t>(surfBpr) * static_cast<uint64_t>(height);
         const uint64_t plane0Aligned = align_up_page(plane0Bytes);
@@ -127,9 +131,12 @@ constexpr bool is_multiplane_iosurface(uint32_t planeCount, uint32_t surfBpr,
 
 // VidMemory-side multi-plane check: GarnetVidMemory allocates `align_up_page(align_up_256(surfBpr) * height)`
 // for single-plane 64B/16B-aligned IOSurfaces, so compare against pitched VRAM bytes rather than raw surfBpr.
+// When `planeCount == 1u` is positively confirmed from the live IOSurface, skip the size heuristic so
+// padded single-plane surfaces (e.g. kIOSurfaceAllocSize / 64K-aligned padding) are not falsely rejected.
 constexpr bool is_multiplane_vidmem(uint32_t planeCount, uint32_t surfBpr,
                                     uint32_t height, uint64_t vidMemLen) {
     if (planeCount > 1u) return true;
+    if (planeCount == 1u) return false;
     if (surfBpr != 0u && height != 0u && vidMemLen != 0ull) {
         const uint32_t pitch = align_up_256(surfBpr);
         if (pitch == 0u) return true;
@@ -153,7 +160,7 @@ struct LinearLayout {
 constexpr LinearLayout compute_linear_layout(uint32_t width, uint32_t height,
                                              uint32_t surfBpr, uint32_t bpp,
                                              uint64_t sysMemLen,
-                                             uint32_t planeCount = 1u) {
+                                             uint32_t planeCount = 0u) {
     if (width == 0u || height == 0u || width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
         return LinearLayout {};
     }
@@ -264,7 +271,7 @@ struct Tiled64k2dLayout {
 constexpr Tiled64k2dLayout compute_tiled_64k_2d_layout(uint32_t width, uint32_t height,
                                                        uint32_t surfBpr, uint32_t bpe,
                                                        uint64_t sysMemLen = 0ull,
-                                                       uint32_t planeCount = 1u) {
+                                                       uint32_t planeCount = 0u) {
     if (width < kTiledMinDimPx || height < kTiledMinDimPx ||
         width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
         return Tiled64k2dLayout {};
@@ -556,7 +563,7 @@ struct TransferPlan {
 
 constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr,
                                             uint32_t height, uint64_t boSize, uint64_t mdLen,
-                                            uint32_t planeCount = 1u) {
+                                            uint32_t planeCount = 0u) {
     if (boSize == 0ull || mdLen == 0ull) return TransferPlan {};
     if (vramPitch == surfBpr || (vramPitch == 0u && surfBpr == 0u)) {
         const uint64_t bytes = (boSize < mdLen) ? boSize : mdLen;

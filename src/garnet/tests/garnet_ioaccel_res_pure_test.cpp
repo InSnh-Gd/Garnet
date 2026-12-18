@@ -1273,26 +1273,48 @@ void test_zero_quarantine_producer_wait_and_multiplane() {
     assert(producer_wait_result(true, true, kIoTimeout, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
 
     // Multi-plane IOSurface guard prevents dropping chroma planes while allowing single-plane
-    // 64B/16B-aligned surfaces whose GarnetVidMemory length is padded to align_up_256(surfBpr).
+    // 64B/16B-aligned and padded (kIOSurfaceAllocSize / 64 KiB-aligned) surfaces when planeCount == 1u
+    // is positively confirmed from the live IOSurface.
     const uint64_t nv12SmLen = 1920ull * 1080ull + 1920ull * 540ull; // 3,110,400 bytes
     assert(is_multiplane_iosurface(2u, 1920u, 1080u, nv12SmLen));
-    assert(is_multiplane_iosurface(0u, 1920u, 1080u, nv12SmLen)); // Caught even when planeCount getter absent!
+    assert(is_multiplane_iosurface(3u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_iosurface(0u, 1920u, 1080u, nv12SmLen)); // Caught when planeCount unknown (0u)!
     assert(is_multiplane_vidmem(2u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_vidmem(3u, 1920u, 1080u, nv12SmLen));
     assert(is_multiplane_vidmem(0u, 1920u, 1080u, nv12SmLen));
     assert(!is_multiplane_iosurface(1u, 7680u, 1080u, align_up_page(7680ull * 1080ull)));
     assert(!is_multiplane_iosurface(1u, 12400u, 1800u, align_up_page(12400ull * 1800ull)));
+    // Confirmed single-plane (planeCount == 1u) with kIOSurfaceAllocSize / 64K-aligned padding
+    // exceeding align_up_page(bpr*h) + 4096 MUST NOT be falsely classified as multi-plane.
+    const uint64_t padded64kSysLen = align_up_64k(7680ull * 1080ull) + 65536ull;
+    const uint64_t padded64kVmLen  = align_up_64k(4608ull * 700ull) + 65536ull;
+    assert(!is_multiplane_iosurface(1u, 7680u, 1080u, padded64kSysLen));
+    assert(!is_multiplane_vidmem(1u, 4416u, 700u, padded64kVmLen));
+    assert(is_multiplane_iosurface(0u, 7680u, 1080u, padded64kSysLen)); // Unknown planeCount keeps heuristic
+    assert(is_multiplane_vidmem(0u, 4416u, 700u, padded64kVmLen));
     // Non-256B resize widths (64B-aligned IOSurfaces) have vmLen = align_up_page(align_up_256(bpr) * h).
     assert(!is_multiplane_vidmem(1u, 4416u, 700u, align_up_page(4608ull * 700ull)));
     assert(!is_multiplane_vidmem(0u, 8832u, 1400u, align_up_page(8960ull * 1400ull)));
     assert(!is_multiplane_vidmem(1u, 5952u, 691u, align_up_page(6144ull * 691ull)));
     assert(!is_multiplane_vidmem(1u, 4160u, 1025u, align_up_page(4352ull * 1025ull)));
 
-    // compute_linear_layout fails closed on multi-plane so slot 62 falls back to legacy SysMem.
+    // compute_linear_layout fails closed on multi-plane (planeCount > 1 or unknown planeCount == 0),
+    // while accepting confirmed single-plane (planeCount == 1) padded IOSurfaces.
     assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 2u).ok);
-    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 1u).ok);
-    // plan_paging_transfer rejects mismatched vramPitch on multi-plane surfaces, while pitch==bpr copies full mdLen.
+    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 0u).ok);
+    const LinearLayout paddedSingleLin = compute_linear_layout(1920u, 1080u, 7680u, 4u, padded64kSysLen, 1u);
+    assert(paddedSingleLin.ok && paddedSingleLin.vramPitch == 7680u &&
+           paddedSingleLin.allocSize == align_up_page(padded64kSysLen));
+    // compute_tiled_64k_2d_layout accepts confirmed single-plane padded IOSurfaces and rejects multi-plane.
+    assert(compute_tiled_64k_2d_layout(1920u, 1080u, 7680u, 4u, padded64kSysLen, 1u).ok);
+    assert(!compute_tiled_64k_2d_layout(1920u, 1080u, 7680u, 4u, padded64kSysLen, 2u).ok);
+    assert(!compute_tiled_64k_2d_layout(1920u, 1080u, 7680u, 4u, padded64kSysLen, 0u).ok);
+    // plan_paging_transfer rejects mismatched vramPitch on multi-plane (or unknown-plane) surfaces,
+    // accepts confirmed single-plane padded surfaces, and pitch==bpr copies full mdLen.
     assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u).ok);
-    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 1u).ok);
+    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 0u).ok);
+    const TransferPlan paddedSinglePlan = plan_paging_transfer(4608u, 4416u, 700u, padded64kVmLen, padded64kVmLen, 1u);
+    assert(paddedSinglePlan.ok && !paddedSinglePlan.bulkLinear && paddedSinglePlan.rows == 700u);
     const TransferPlan nv12Full = plan_paging_transfer(1920u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u);
     assert(nv12Full.ok && nv12Full.bulkLinear && nv12Full.totalBytes == nv12SmLen);
 }

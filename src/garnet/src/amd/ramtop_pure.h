@@ -9,6 +9,7 @@
 
 #define RDNA4_RT_PAGE            4096ull
 #define RDNA4_RT_HOLE_LO         0xA0000000ull
+#define RDNA4_RT_FIXED_MMIO_LO   0xFEC00000ull
 #define RDNA4_RT_HOLE_HI         0x100000000ull
 #define RDNA4_RT_LEGACY_TOP      0x800000000ull
 #define RDNA4_RT_DMA_CEILING     (1ull << 44)
@@ -227,12 +228,12 @@ static inline int rdna4_rt_map_addr_ok(uint64_t physAddr, uint64_t lenBytes) {
     if (physAddr > UINT64_MAX - lenBytes) return 0;
     const uint64_t end = physAddr + lenBytes;
     if (end > RDNA4_RT_ADDR_MAX) return 0;
-    if (physAddr < RDNA4_RT_HOLE_HI && end > RDNA4_RT_HOLE_LO) return 0;
+    if (physAddr < RDNA4_RT_HOLE_HI && end > RDNA4_RT_FIXED_MMIO_LO) return 0;
     return 1;
 }
 
 static inline uint32_t rdna4_rt_refuse(uint64_t pagePhys, uint64_t ramTop) {
-    if (pagePhys >= RDNA4_RT_HOLE_LO && pagePhys < RDNA4_RT_HOLE_HI) {
+    if (pagePhys >= RDNA4_RT_FIXED_MMIO_LO && pagePhys < RDNA4_RT_HOLE_HI) {
         return RDNA4_RT_REFUSE_HOLE;
     }
     if (pagePhys >= ramTop) {
@@ -244,7 +245,7 @@ static inline uint32_t rdna4_rt_refuse(uint64_t pagePhys, uint64_t ramTop) {
 static inline int rdna4_rt_range_in_ram(const struct rdna4_rt_res *r, uint64_t phys, uint64_t len) {
     if (!r || r->reason != RDNA4_RT_OK || len == 0ull || phys > UINT64_MAX - len) return 0;
     const uint64_t end = phys + len;
-    if (phys < RDNA4_RT_HOLE_HI && end > RDNA4_RT_HOLE_LO) return 0;
+    if (phys < RDNA4_RT_HOLE_HI && end > RDNA4_RT_FIXED_MMIO_LO) return 0;
     if (end > r->value || end > RDNA4_RT_DMA_CEILING) return 0;
     if (r->ram_range_overflow != 0u || r->ram_range_count == 0u) {
         return (rdna4_rt_refuse(phys, r->value) == RDNA4_RT_ACCEPT) ? 1 : 0;
@@ -379,9 +380,9 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
         return r->reason;
     }
 
-    // Refuse if any EFI MMIO/device aperture above 4 GiB overlaps an EFI RAM descriptor.
-    // Non-overlapping high MMIO holes (e.g. Ryzen/Threadripper TOM2 or Mac Pro 7,1 >4 GiB
-    // holes between DRAM banks) are allowed because per-descriptor DRAM ranges exclude them.
+    // Refuse if any EFI MMIO/device aperture (below or above 4 GiB) overlaps an EFI RAM descriptor.
+    // Non-overlapping MMIO holes (e.g. <4 GiB PCI hole or Ryzen/Threadripper TOM2 / Mac Pro 7,1
+    // >4 GiB holes between DRAM banks) are allowed because per-descriptor DRAM ranges exclude them.
     for (uint64_t i = 0ull; i < count; ++i) {
         const uint8_t *p = m->desc + i * static_cast<uint64_t>(m->desc_size);
         const uint32_t type  = rdna4_rt_ld32(p + RDNA4_RT_OFF_TYPE);
@@ -389,7 +390,7 @@ static inline uint32_t rdna4_rt_eval(const struct rdna4_rt_map *m, struct rdna4_
         const uint64_t pages = rdna4_rt_ld64(p + RDNA4_RT_OFF_PAGES);
         if (pages == 0ull || !rdna4_rt_is_device(type)) continue;
         const uint64_t end = start + pages * RDNA4_RT_PAGE;
-        if (end <= RDNA4_RT_HOLE_HI || start >= r->derived) continue;
+        if (start >= r->derived) continue;
         bool overlapsRam = false;
         if (r->ram_range_overflow != 0u) {
             overlapsRam = true;

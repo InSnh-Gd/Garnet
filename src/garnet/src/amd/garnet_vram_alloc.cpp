@@ -58,6 +58,18 @@ uint32_t gMappedLeakBos   = 0u;
 uint64_t gMappedLeakBytes = 0ull;
 uint32_t gFlushLeakBos    = 0u;
 uint64_t gFlushLeakBytes  = 0ull;
+volatile uint64_t gHostImportRefuseLogCount = 0ull;
+
+void log_host_import_refused(IOReturn rc, uint64_t size, const char *reason) {
+    const uint64_t n = __atomic_add_fetch(&gHostImportRefuseLogCount, 1ull, __ATOMIC_RELAXED);
+    if (n <= 8ull || (n & (n - 1ull)) == 0ull) {
+        RDNA4LOG("n1c: BoImportHost refused: rc=0x%x size=%llu reason=%s (count=%llu)",
+                 static_cast<uint32_t>(rc),
+                 static_cast<unsigned long long>(size),
+                 reason ? reason : "unknown",
+                 static_cast<unsigned long long>(n));
+    }
+}
 
 } // namespace
 
@@ -939,7 +951,9 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     const IOReturn gateRc = gpu_gate(s);
     if (gateRc != kIOReturnSuccess || !gCtx || !gCtx->dev) {
         IOLockUnlock(s->lock);
-        return gateRc != kIOReturnSuccess ? gateRc : kIOReturnNotReady;
+        const IOReturn rc = gateRc != kIOReturnSuccess ? gateRc : kIOReturnNotReady;
+        log_host_import_refused(rc, size, "gpu_gate");
+        return rc;
     }
 
     const uint64_t sysCap = host_cap_now();
@@ -949,10 +963,13 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         chk = import_check_sys(hostVa, size, flags, gpuVa, gSysHeldBytes + gSysPendingBytes, sysCap);
         if (chk.rc != kOk) {
             IOLockUnlock(s->lock);
-            return static_cast<IOReturn>(chk.rc);
+            const IOReturn rc = static_cast<IOReturn>(chk.rc);
+            log_host_import_refused(rc, size, (chk.rc == kNoMemory) ? "sys_cap" : "args_check");
+            return rc;
         }
         if (gPciBarCount == 0u) {
             IOLockUnlock(s->lock);
+            log_host_import_refused(kIOReturnNotPermitted, size, "no_pci_bars");
             return kIOReturnNotPermitted;
         }
         // Reserve quota before dropping locks to wire caller pages.
@@ -985,7 +1002,9 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
     if (prepRc != kIOReturnSuccess || !hmd) {
         if (hmd) hmd->release();
         rollbackPending();
-        return prepRc != kIOReturnSuccess ? prepRc : kIOReturnNoMemory;
+        const IOReturn rc = prepRc != kIOReturnSuccess ? prepRc : kIOReturnNoMemory;
+        log_host_import_refused(rc, size, "wire_prepare");
+        return rc;
     }
 
     // Snapshot latched PCI BARs outside IODMACommand::prepare() for non-IOMMU ramtop guard.
@@ -995,6 +1014,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         rollbackPending();
+        log_host_import_refused(kIOReturnNoMemory, size, "pci_snap_nomem");
         return kIOReturnNoMemory;
     }
     bzero(pciBarsSnap, kPciBarsSnapBytes);
@@ -1018,7 +1038,9 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
         rollbackPending();
-        return (mkr != kIOReturnSuccess) ? mkr : kIOReturnNotAligned;
+        const IOReturn rc = (mkr != kIOReturnSuccess) ? mkr : kIOReturnNotAligned;
+        log_host_import_refused(rc, size, (mkr != kIOReturnSuccess) ? "dma_map_sg" : "dma_page_count");
+        return rc;
     }
 
     // Re-acquire session lock, commit reservation, install BO, and optionally map at gpuVa.
@@ -1034,6 +1056,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         dma.release();
         hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
+        log_host_import_refused(kIOReturnAborted, size, "session_closed_or_hung");
         return kIOReturnAborted;
     }
 
@@ -1047,6 +1070,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
         dma.release();
         hmd->complete(hostRo ? kIODirectionOut : kIODirectionInOut);
         hmd->release();
+        log_host_import_refused(kIOReturnNoResources, size, "bo_table_full");
         return kIOReturnNoResources;
     }
 
@@ -1069,6 +1093,7 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
             bo_release_locked(s, handle, kRelNormal, &d);
             IOLockUnlock(s->lock);
             detached_sys_release(d, kRelNormal);
+            log_host_import_refused(kIOReturnExclusiveAccess, size, "va_overlap_or_full");
             return kIOReturnExclusiveAccess;
         }
         const uint32_t effFlags = host_vm_flags(static_cast<uint32_t>(flags), hostRo);
@@ -1085,7 +1110,9 @@ IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
             bo_release_locked(s, handle, kRelNormal, &d);
             IOLockUnlock(s->lock);
             detached_sys_release(d, kRelNormal);
-            return static_cast<IOReturn>(ptRc);
+            const IOReturn rc = static_cast<IOReturn>(ptRc);
+            log_host_import_refused(rc, size, "pt_map_tx");
+            return rc;
         }
         const uint32_t slot = va_idx_alloc_slot(s->maps, kMaxMaps, s->vaFreeHint);
         va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->vaHighWater, slot,
