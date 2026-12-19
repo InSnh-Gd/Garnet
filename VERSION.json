@@ -6,7 +6,7 @@
     "patch": 0
   },
   "channel": "beta",
-  "prerelease": "b1",
+  "prerelease": "b2",
   "bundle_build": 30000,
   "abi": {
     "native_grnt": "2.2",

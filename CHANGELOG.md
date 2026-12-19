@@ -4,6 +4,21 @@ All notable user-visible changes to Garnet are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and GarnetRX (`InSnh-Gd/GarnetRX`) adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) across three branches: `stable` (`0.2.x` maintenance), `main` (`0.3.0+` active release line), and `cutting-edge` (`0.3.0-alpha` pure-native `NativeMetal-AMD` track).
 
+## [0.3.0b2] - 2026-12-19
+
+Maintenance beta of the `0.3.0` architecture series for RDNA 4 GPUs on macOS 26 (`main` branch). Compared against `0.3.0b1`, this release fixes the multi-SKU VBIOS-reserved VRAM attachment rejection reported in Issue #22, hardens S5 warm restarts after a latched `GPU declared HUNG` state, fixes two Navi 48 / single-SDMA boundary bugs, tightens `gm_sdma_blit` depth/stencil and pitched-copy guards, and stabilizes GitHub CI.
+
+### Upgrade notes
+- **Upgrading from `0.3.0b1`**: `'GRNT'` user-kernel ABI remains `2.2` and `libgarnet_m2vrt.dylib` remains ABI v2. BootKC users should update OpenCore `EFI/OC/Kexts/` alongside the app/bundle payload and reboot.
+- **Issue #22 workaround**: Users who added `garnet-ip-dispatch=0` on `0.3.0b1` can remove it after upgrading to `0.3.0b2`.
+
+### Fixed and improved since `0.3.0b1`
+- **Multi-SKU VBIOS-reserved VRAM attach fix (Issue #22)**: Allow bounded `512 MiB` VBIOS reservation slack strictly below `minVramGiB * 1 GiB` in `sku_vram_plausible()` while preserving the exact `maxVramGiB * 1 GiB` ceiling, fixing `ip-dispatch: invalid-vram-geometry` on RX 9070 GRE (`12224 MiB`), RX 9070 / XT, AI PRO R9700, RX 9060, and 8 GB RX 9060 XT. Aligned RX 9070 GRE (`0x7550 rev 0xC2`) `displayMallChans` from `16` to `8` to match `dcn_odm_mst_pure.h`. (a903ba62)
+- **GPU HUNG S5 warm-restart hardening**: On a latched `GPU declared HUNG` warm restart, `GarnetDriver::systemWillShutdown()` skips blocking ring waits, HDCP TA unload (retaining shmem), and HDR10 exit MMIO, performs immediate best-effort halts, and issues a bounded `smu_mode1_reset()` with PCI/ReBAR restore and `cold_post_wait_early_ready()` before PCIe quiesce (`garnet-s5-hung-reset=0` kill-switch, default ON). (865ffdca, b9f2fd77)
+- **Navi 48 and single-SDMA boundary fixes**: Gate `sdma_ext_queue_quiesce()` on `sdma_active_instance_count(dev)` so single-SDMA Navi 44 never touches absent `SDMA1` MMIO, derive `gmc_vram_alloc_init()` pool sizes from `gmc.real_vram_size` so `hiPool` is never silently disabled, and add multi-SKU offline tests covering RX 9070 XT, RX 9070, RX 9070 GRE, AI PRO R9700/S/R9600D, and RX 9060 XT 8 GB / 16 GB. (58ebf982)
+- **Metal `gm_sdma_blit` DCC depth/stencil and pitched-copy guards**: Enforce `gm_sdma_vk_fmt_is_depth_stencil()` and `img_has_dcc` (plus defense-in-depth refusal in `gm_sdma_blit_record_buf_tex()`) so depth/stencil and DCC depth/stencil surfaces never route through async SDMA/CP DMA, and reject non-3D `depth > 1`, non-divisible `bytes_per_row`/`bytes_per_image`, and 32-bit stride/origin overflows. (58ebf982)
+- **Build and CI fixes**: Pin Khronos `Vulkan-Headers` to `v1.4.335` across CI workflows (providing `VK_EXT_present_timing` for `garnet-afmf`), define `_XOPEN_SOURCE 700` for strict C99 `realpath()` in `garnet_gl_denylist.c`, fix `EarlyReadyResult::elapsedMs`, and include `radv_darwin_export_gfx3d_pm4_v1` / `radv_darwin_export_surface_pm4_v1` in `radv-guard-test.sh`. (b9f2fd77, e92470f4, 8146440c)
+
 ## [0.3.0b1] - 2026-12-18
 
 First beta of the `0.3.0` architecture series for RDNA 4 GPUs on macOS 26 (`main` branch). Compared against `0.2.8b2` (`stable`), `0.3.0b1` includes all `0.2.8b1` and `0.2.8b2` fixes (HDR10 SDR reference white, locked-HDR brightness slider bridging, Safari/`WebKit.GPU` sandboxing, high-TOLUD `<4 GiB` EFI RAM validation, and Electron/Chromium standin `IOSurface` stability) and adds the unified `libgarnet_m2vrt.dylib` ABI v2 Metal runtime, rebased Mesa 27 and `metal2vulkan`, GFX12 WMMA/FP8 acceleration, whitelist Zink OpenGL 4.6, built-in FSR 3.1.6 MetalFX, `'GRNT'` ABI `2.2` kernel hardening, and the `GarnetRX` brand and 3D app icon refresh.
