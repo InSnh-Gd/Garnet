@@ -24,7 +24,7 @@ Garnet（仓库地址 `InSnh-Gd/GarnetRX`）是面向裸机 x86_64 OpenCore macO
 
 | 分支 | 版本线 | 定位 |
 | --- | --- | --- |
-| `main` | `0.3.0b1` | 当前 Beta 主线，包含 `libgarnet_m2vrt.dylib` ABI v2、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、HDR10 SDR 参考白调节、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限与 Host-RAM GPUVM 页表影子副本。 |
+| `main` | `0.3.0b2` | 当前 Beta 主线，包含 `libgarnet_m2vrt.dylib` ABI v2、内置 FSR 3.1.6 MetalFX、GFX12 WMMA（FP16/BF16/INT8/UINT8/FP8）、HDR10 SDR 参考白调节、BootKC 迁移器、`'GRNT'` ABI `2.2` 只读 Timeline 页、动态 `RAM/3` GTT 上限、Host-RAM GPUVM 页表影子副本、Issue #22 VBIOS 保留显存修复与 S5 挂死暖重启 Mode-1 复位（`garnet-s5-hung-reset`，默认开启）。 |
 | `stable` | `0.2.x` | `v0.2.x` 稳定性与缺陷修复维护分支。 |
 | `cutting-edge` | `alpha`（下一代纯原生） | 基于独立仓库 [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) 的纯原生 `AIR -> NIR -> ACO -> PM4` 编译器与运行时研发分支（`0.3.0-alpha`，在 `GarnetMetal.bundle` 内彻底去除 `metal2vulkan` 与 Vulkan 依赖，RADV 仅保留为独立的 Vulkan 1.4 与 Zink OpenGL 4.6 ICD）。 |
 
@@ -87,11 +87,11 @@ VideoToolbox（`libgarnetvt.dylib`）、系统媒体扩展（`GarnetVideoDecoder
 
 | 显卡型号 | PCI 设备 ID | 核心 | 状态（`v0.3.0`） |
 | --- | --- | --- | --- |
-| Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.0b1` AuxKC / BootKC `SIP 0x0003`；Full SIP `0x0000` DMG 冷启签收待完成；`0.2.7` Full SIP 已验证） |
-| Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持 |
-| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0` 实机验收待完成） |
-| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0` 实机验收待完成） |
-| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（实机验收待完成） |
+| Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已实机验证（`0.3.0b2` BootKC `SIP 0x0003`，含挂死 S5 Mode-1 暖重启；Full SIP `0x0000` DMG 冷启签收待完成；`0.2.7` Full SIP 已验证） |
+| Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已支持（`0.3.0b2` 修复 VBIOS 保留显存余量） |
+| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0b2` 实机验收待完成） |
+| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（社区已验证；`0.3.0b2` 实机验收待完成） |
+| Radeon RX 9070 GRE（12 GB，rev `0xC2`） | `1002:7550` | Navi 48（`gfx1201`） | 已支持（`0.3.0b2` 修复 Issue #22；实机验收待完成） |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性（未实机测试） |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性（未实机测试） |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 不支持 |
@@ -132,7 +132,7 @@ BootKC（推荐）直接从 `EFI/OC/Kexts/` 加载，Full SIP（`0x00000000`）�
 
 ### 1. 准备 BIOS 与 `Garnet.app`
 
-在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.0b1-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
+在主板 BIOS 中开启 Above 4G Decoding 与 Re-Size BAR Support，关闭 CSM；同时开启核显时将 Primary Display 设为 PCIe / PEG。从 [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases) 下载 `Garnet-0.3.0b2-RDNA4-macOS26.dmg`，把 `Garnet.app` 拖入 `/Applications` 并清除隔离属性：
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app

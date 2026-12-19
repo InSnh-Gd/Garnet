@@ -24,7 +24,7 @@ Garnet loads through BootKC under Full SIP (`0x00000000`) or unlocked SIP withou
 
 | Branch | Track | Role |
 | --- | --- | --- |
-| `main` | `0.3.0b1` | Active beta branch with `libgarnet_m2vrt.dylib` ABI v2, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, and Host-RAM GPUVM PT shadow. |
+| `main` | `0.3.0b2` | Active beta branch with `libgarnet_m2vrt.dylib` ABI v2, FSR 3.1.6 MetalFX, GFX12 WMMA (FP16/BF16/INT8/UINT8/FP8), HDR10 reference white, BootKC migrator, `'GRNT'` ABI `2.2` read-only timeline page, dynamic `RAM/3` GTT cap, Host-RAM GPUVM PT shadow, Issue #22 VBIOS-reserved VRAM fix, and S5 hung warm-restart Mode-1 reset (`garnet-s5-hung-reset`, default ON). |
 | `stable` | `0.2.x` | Stability and bugfix maintenance branch for `v0.2.x` releases. |
 | `cutting-edge` | `alpha` (Next-gen native) | Next-generation pure-native `AIR -> NIR -> ACO -> PM4` compiler and runtime track (`0.3.0-alpha`) backed by [InSnh-Gd/NativeMetal-AMD](https://github.com/InSnh-Gd/NativeMetal-AMD) (removes `metal2vulkan` and Vulkan from inside `GarnetMetal.bundle`, keeping RADV as a standalone Vulkan 1.4 and Zink OpenGL 4.6 ICD). |
 
@@ -87,11 +87,11 @@ VideoToolbox (`libgarnetvt.dylib`), system MediaExtension (`GarnetVideoDecoder.a
 
 | Graphics card | PCI ID | Silicon | Status (`v0.3.0`) |
 | --- | --- | --- | --- |
-| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.0b1` AuxKC / BootKC `SIP 0x0003`; Full SIP `0x0000` DMG sign-off pending; `0.2.7` Full SIP verified) |
-| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported |
-| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
-| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0` sign-off pending) |
-| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (hardware sign-off pending) |
+| Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified (`0.3.0b2` BootKC `SIP 0x0003`, incl. hung S5 Mode-1 warm restart; Full SIP `0x0000` DMG sign-off pending; `0.2.7` Full SIP verified) |
+| Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Supported (`0.3.0b2` VBIOS-reserved VRAM slack fix) |
+| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0b2` sign-off pending) |
+| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (community-verified; `0.3.0b2` sign-off pending) |
+| Radeon RX 9070 GRE (12 GB, rev `0xC2`) | `1002:7550` | Navi 48 (`gfx1201`) | Supported (`0.3.0b2` fixes Issue #22; live sign-off pending) |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental (untested) |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental (untested) |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked |
@@ -132,7 +132,7 @@ BootKC (recommended) loads from `EFI/OC/Kexts/` and runs under Full SIP (`0x0000
 
 ### 1. Prepare BIOS and `Garnet.app`
 
-Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.0b1-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
+Enable Above 4G Decoding and Re-Size BAR Support in BIOS, disable CSM, and set Primary Display to PCIe / PEG if an iGPU is enabled. Download `Garnet-0.3.0b2-RDNA4-macOS26.dmg` from [GitHub Releases](https://github.com/InSnh-Gd/GarnetRX/releases), drag `Garnet.app` to `/Applications`, and clear quarantine:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/Garnet.app
